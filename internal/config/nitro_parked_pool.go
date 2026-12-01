@@ -18,7 +18,8 @@ type NitroParkedPoolEntry struct {
 	VCPUs    int    `json:"vcpus"`
 	MemoryMB int    `json:"memory_mb"`
 	// DiskGB is the root disk's size floor, as a create's disk_gb; 0 is
-	// the image's own size.
+	// the size a create that names no disk_gb gets (models.DefaultDiskGB),
+	// so such a create matches the entry.
 	DiskGB int `json:"disk_gb,omitempty"`
 	Count  int `json:"count"`
 }
