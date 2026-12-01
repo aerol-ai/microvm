@@ -2,10 +2,16 @@ package firecracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -22,7 +28,8 @@ import (
 //     at InstanceStart. The CPU template is what hides nested
 //     virtualization on KVM (nested_virt.go), so it is skipped here.
 //   - No memory snapshots and no paused state: no template snapshots, no
-//     warm VMM pool, no memory moves, and Stop cannot keep memory.
+//     warm VMM pool, no memory moves. Stop keeps the disks and ends the VM;
+//     Start boots it again from them (stopNitro, startNitro).
 //   - The guest kernel is an EFI bzImage that needs PCI, so the boot line
 //     drops pci=off.
 //
@@ -65,8 +72,8 @@ func errNitroUnsupported(op string) error {
 }
 
 // errNitroNotYet is the answer to an operation a Nitro VM could do but this
-// build does not yet: Stop keeping the disk and Start cold-booting from it
-// (plan §4.3), and a disk snapshot.
+// build does not yet: a disk snapshot (its export boots a helper VM the
+// KVM way).
 func errNitroNotYet(op string) error {
 	return fmt.Errorf("runtime %q cannot %s yet on this build: %w",
 		models.RuntimeFirecrackerNitro, op, models.ErrRuntimeNotImplemented)
@@ -116,4 +123,291 @@ func withoutBootArg(args, drop string) string {
 // a snapshot clone; a Nitro VM is never restored, so it does not apply.
 func (d *Driver) nitroHealth(ctx context.Context) error {
 	return d.requireFirecrackerVersion(ctx, "the Nitro backend", nitroMinFirecracker[0], nitroMinFirecracker[1], nitroMinFirecracker[2])
+}
+
+// adoptRemedyColdStart is the remedy when a Nitro start's agent cannot be
+// adopted: its disk holds an agent from before identity delivery.
+const adoptRemedyColdStart = "this stopped sandbox's disk holds the old agent; destroy it and create a new one"
+
+// errNitroStartNeedsEnv: a Nitro start boots the guest afresh, so it must
+// hand the agent the sandbox's env again (StartWithIdentityEnv). A start
+// that cannot is refused, never given a sandbox without its env.
+var errNitroStartNeedsEnv = fmt.Errorf("runtime %q: a start must carry the sandbox's env (StartWithIdentityEnv): %w",
+	models.RuntimeFirecrackerNitro, models.ErrRuntimeNotImplemented)
+
+// stopNitro is Stop on the Nitro backend: the guest flushes and freezes its
+// root filesystem, the VM is ended, and its disks are kept with the VM's
+// shape, so Start can boot it again (startNitro). Its memory and running
+// programs end, as a container's do; the TAP slot stays the sandbox's, so
+// it comes back with the same address.
+//
+// The freeze must work. A KVM stop goes on without it (the saved memory
+// holds the writes not yet on disk); a Nitro stop has no memory to save,
+// so it would lose them. A stop whose freeze failed is refused and the
+// sandbox runs on; destroying it is always possible.
+//
+// The VM ends before its disks are copied: a Nitro VM cannot be paused, and
+// only its root filesystem is frozen, so an overlay disk could change under
+// a copy taken while it runs. Two rules keep a failed copy safe (review of
+// #1497):
+//   - The stopped folder an earlier stop left is removed before the VM
+//     ends: the running VM's disks are newer, so neither a retried Stop nor
+//     a later Start can ever pick up the old ones.
+//   - Until the copy succeeds the VM stays recorded, ended (nitroEnded,
+//     and its record's nitro_ended, so a sandboxd restart keeps it too):
+//     Inspect says stopped, so reconcile does not reap it; a retried Stop
+//     copies again from the run folder (its disks are whole: the root was
+//     frozen when the VM ended); Destroy removes the run folder as usual.
+func (d *Driver) stopNitro(ctx context.Context, sandboxID string) error {
+	if err := validateSandboxID(sandboxID); err != nil {
+		return fmt.Errorf("firecracker runtime: stop: %w", err)
+	}
+	if _, err := d.sandboxSnapshotBase(); err != nil {
+		return err
+	}
+	if d.pool == nil || d.tapHost == nil {
+		return fmt.Errorf("firecracker runtime: stop: TAP pool or host manager not registered (main.go must call SetPool and SetTapHost): %w",
+			models.ErrRuntimeNotImplemented)
+	}
+	d.mu.Lock()
+	client, hasClient := d.clients[sandboxID]
+	handle, hasHandle := d.vmms[sandboxID]
+	guestCID := d.guestCID[sandboxID]
+	d.mu.Unlock()
+	if !hasClient || !hasHandle {
+		if _, err := d.readSandboxSnapshotManifest(sandboxID); err == nil {
+			return nil // already stopped: a retry
+		}
+		return fmt.Errorf("firecracker runtime: stop %s: VMM is not registered and no stopped disk exists", sandboxID)
+	}
+	slot, err := d.pool.Get(ctx, sandboxID)
+	if err != nil {
+		return fmt.Errorf("firecracker runtime: stop %s: tap lookup: %w", sandboxID, err)
+	}
+	if slot == nil {
+		return fmt.Errorf("firecracker runtime: stop %s: tap slot missing; refusing a stop it could not start again", sandboxID)
+	}
+	if guestCID < 3 {
+		guestCID = slot.VsockCID
+	}
+	if mc, ended := d.nitroEndedShape(sandboxID); ended {
+		// A Stop that ended the VM but could not keep its disks: keep them
+		// now, from the run folder.
+		return d.keepNitroDisks(ctx, sandboxID, handle, slot, guestCID, mc)
+	}
+	vsockPath := filepath.Join(handle.RunDir(), hostVsockUDSName)
+	if err := d.sendVsockOp(ctx, vsockPath, guestCID, "pre_snapshot", nil); err != nil {
+		d.logger.Warn("firecracker stop: pre_snapshot send failed (continuing)", "sandbox_id", sandboxID, "error", err)
+	}
+	flush := d.freezeForStop(ctx, sandboxID, vsockPath, guestCID)
+	if flush != guestFlushDone {
+		// freezeForStop already thawed a failed freeze.
+		return fmt.Errorf("firecracker runtime: stop %s: the guest did not flush its disk (%s), so the sandbox keeps running rather than lose its last writes; try again, or destroy it", sandboxID, flush)
+	}
+	mc, err := client.GetMachineConfig(ctx)
+	if err != nil || mc.VcpuCount < 1 || mc.MemSizeMib < 1 {
+		d.thawGuest(sandboxID, vsockPath, guestCID)
+		if err == nil {
+			err = fmt.Errorf("the VMM reported %d vCPUs and %d MiB", mc.VcpuCount, mc.MemSizeMib)
+		}
+		return fmt.Errorf("firecracker runtime: stop %s: read the VM's shape: %w", sandboxID, err)
+	}
+	if err := d.removeStoppedFolder(sandboxID); err != nil {
+		d.thawGuest(sandboxID, vsockPath, guestCID)
+		return fmt.Errorf("firecracker runtime: stop %s: remove the earlier stop's disks: %w", sandboxID, err)
+	}
+	// No paused state and no Ctrl-Alt-Del on Nitro: the VM ends with its
+	// process. Its root filesystem is frozen, so the disk is whole.
+	if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
+		if killErr := handle.Kill(); killErr != nil {
+			d.thawGuest(sandboxID, vsockPath, guestCID)
+			return fmt.Errorf("firecracker runtime: stop %s: shutdown failed: %w; kill failed: %v", sandboxID, err, killErr)
+		}
+	}
+	d.mu.Lock()
+	d.nitroEnded[sandboxID] = *mc
+	d.mu.Unlock()
+	if err := d.markVMMRecordEnded(sandboxID, handle, guestCID, *mc); err != nil {
+		d.logger.Error("firecracker stop: the VM's record does not say it ended; if its disks cannot be kept now, a sandboxd restart loses them",
+			"sandbox_id", sandboxID, "error", err)
+	}
+	return d.keepNitroDisks(ctx, sandboxID, handle, slot, guestCID, *mc)
+}
+
+// keepNitroDisks writes the ended VM's stopped folder from its run folder,
+// then forgets the VM: its record, its TAP and its run folder. On a failed
+// write the VM stays recorded and ended, and the error is returned: nothing
+// is deleted (stopNitro).
+func (d *Driver) keepNitroDisks(ctx context.Context, sandboxID string, handle VMMHandle, slot *TapSlot, guestCID uint32, mc firecracker.MachineConfig) error {
+	if err := d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(string) (sandboxSnapshotManifest, []string, error) {
+		return sandboxSnapshotManifest{
+			Version:    1,
+			SandboxID:  sandboxID,
+			VsockCID:   guestCID,
+			CreatedAt:  time.Now().UTC(),
+			GuestFlush: guestFlushDone,
+			Cold:       true,
+			VcpuCount:  mc.VcpuCount,
+			MemSizeMib: mc.MemSizeMib,
+		}, nil, nil
+	}); err != nil {
+		d.logger.Error("firecracker stop: the VM ended but its disks could not be kept yet; a retried stop keeps them, a destroy removes them",
+			"sandbox_id", sandboxID, "run_dir", handle.RunDir(), "error", err)
+		return err
+	}
+	d.unregister(sandboxID)
+	if err := d.tapHost.Remove(ctx, slot.TapName); err != nil {
+		d.logger.Warn("firecracker stop: tap remove failed", "sandbox_id", sandboxID, "tap", slot.TapName, "error", err)
+	}
+	if err := handle.Cleanup(); err != nil {
+		d.logger.Warn("firecracker stop: vmm cleanup failed", "sandbox_id", sandboxID, "error", err)
+	}
+	return nil
+}
+
+// nitroEndedShape is the shape of a Nitro VM that Stop ended before keeping
+// its disks; ok=false for any other VM.
+func (d *Driver) nitroEndedShape(sandboxID string) (firecracker.MachineConfig, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	mc, ok := d.nitroEnded[sandboxID]
+	return mc, ok
+}
+
+// removeStoppedFolder removes the stopped folder (and its rotation leftovers)
+// an earlier stop of sandboxID wrote.
+func (d *Driver) removeStoppedFolder(sandboxID string) error {
+	dir := d.sandboxSnapshotDir(sandboxID)
+	for _, p := range []string{dir, dir + ".old", dir + ".tmp"} {
+		// ENOTDIR: a parent is a plain file, so no folder can be there.
+		if err := os.RemoveAll(p); err != nil && !errors.Is(err, syscall.ENOTDIR) {
+			return err
+		}
+	}
+	return nil
+}
+
+// startNitro is Start of a stopped Nitro sandbox: the cold boot Create
+// does, from the disks stopNitro kept, on the sandbox's own TAP slot, then
+// the same post-boot steps (network re-applied, env, the sandbox's token).
+// The kept disks stay until the next Stop replaces them or Destroy; the VM
+// boots from copies, so a failed start leaves them as they were.
+func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
+	if loadEnv == nil {
+		return nil, errNitroStartNeedsEnv
+	}
+	if strings.TrimSpace(toolboxToken) == "" {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, errGuestTokenMissing)
+	}
+	manifest, err := d.readSandboxSnapshotManifest(sandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	if !manifest.Cold || manifest.VcpuCount < 1 || manifest.MemSizeMib < 1 {
+		return nil, fmt.Errorf("firecracker runtime: start %s: it was not stopped by a Nitro node (no kept disk and VM shape); destroy it and create a new one", sandboxID)
+	}
+	_, _, _, keptRootfs, keptOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
+	if _, err := os.Stat(keptRootfs); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: kept rootfs missing: %w", sandboxID, err)
+	}
+	if manifest.HasOverlay {
+		if _, err := os.Stat(keptOverlay); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: kept overlay missing: %w", sandboxID, err)
+		}
+	}
+	slot, err := d.pool.Get(ctx, sandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: tap lookup: %w", sandboxID, err)
+	}
+	if slot == nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: tap slot missing; cannot start with the sandbox's address", sandboxID)
+	}
+	handle, err := d.spawn(d.cfg, sandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: spawn handle: %w", sandboxID, err)
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		_ = handle.Shutdown(context.Background(), 3*time.Second)
+		if err := handle.Cleanup(); err != nil {
+			d.logger.Warn("firecracker start: vmm cleanup after error failed", "sandbox_id", sandboxID, "error", err)
+		}
+	}()
+	if err := os.MkdirAll(handle.RunDir(), 0o755); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: create runDir %s: %w", sandboxID, handle.RunDir(), err)
+	}
+	rootfsPath := filepath.Join(stageDirOf(handle), rootfsFileName)
+	if err := copyFile(keptRootfs, rootfsPath); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: stage kept rootfs: %w", sandboxID, err)
+	}
+	var overlayPath string
+	if manifest.HasOverlay {
+		overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
+		if err := copyFile(keptOverlay, overlayPath); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: stage kept overlay: %w", sandboxID, err)
+		}
+	}
+	if err := d.tapHost.Ensure(ctx, *slot); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: tap host ensure %s: %w", sandboxID, slot.TapName, err)
+	}
+	tapCommitted := false
+	defer func() {
+		if tapCommitted {
+			return
+		}
+		if err := d.tapHost.Remove(context.Background(), slot.TapName); err != nil {
+			d.logger.Warn("firecracker start: tap remove after error failed", "sandbox_id", sandboxID, "tap", slot.TapName, "error", err)
+		}
+	}()
+	if err := handle.Start(ctx); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: vmm start: %w", sandboxID, err)
+	}
+	if err := handle.WaitSocket(ctx, 5*time.Second); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: wait api socket: %w (stderr: %s)", sandboxID, err, handle.StderrTail())
+	}
+	client := d.newClient(handle.APISocket())
+	// vcpuFromRequest(n) is n for a whole n: the VM gets the shape it had.
+	shape := models.CreateSandboxRequest{CPU: float64(manifest.VcpuCount), MemoryMB: manifest.MemSizeMib}
+	if err := d.configureVMM(ctx, client, shape, rootfsPath, slot, overlayPath); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	if err := client.Action(ctx, firecracker.Action{ActionType: firecracker.ActionInstanceStart}); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: action InstanceStart: %w", sandboxID, err)
+	}
+	if err := shareSockets(ctx, handle); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: share the VM's sockets: %w", sandboxID, err)
+	}
+	vsockPath := filepath.Join(handle.RunDir(), hostVsockUDSName)
+	if err := d.vsockHandshake(ctx, vsockPath, slot.VsockCID); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: vsock handshake: %w", sandboxID, err)
+	}
+	postCtx, cancel := context.WithTimeout(ctx, d.cfg.PostResumeTimeout)
+	if err := d.sendVsockOp(postCtx, vsockPath, slot.VsockCID, "post_resume", postResumeData(slot)); err != nil {
+		d.logger.Warn("firecracker start: post_resume send failed (continuing)", "sandbox_id", sandboxID, "error", err)
+	}
+	cancel()
+	env, err := loadEnv(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: load env: %w", sandboxID, err)
+	}
+	if err := d.deliverGuestEnv(ctx, vsockPath, slot.VsockCID, sandboxID, env); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	if err := d.adoptGuest(ctx, vsockPath, slot.VsockCID, sandboxID, toolboxToken, adoptRemedyColdStart); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+	}
+	d.scheduleToolboxTCPProbe("start", sandboxID, slot, false)
+	d.register(sandboxID, client, handle, slot.VsockCID, true, d.hostNestedVirt())
+	tapCommitted = true
+	committed = true
+	d.logger.Info("firecracker start: booted again from its kept disk (nitro)", "sandbox_id", sandboxID, "guest_ip", slot.GuestIP, "tap", slot.TapName)
+	return &models.SandboxRuntimeState{
+		SandboxID:   sandboxID,
+		ContainerID: handle.APISocket(),
+		ContainerIP: slot.GuestIP,
+		Status:      models.SandboxStatusStarted,
+	}, nil
 }
