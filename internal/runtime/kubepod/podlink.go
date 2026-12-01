@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/podtrust"
@@ -25,7 +26,7 @@ import (
 // pod asks who it is (podtrust.IdentityPath) and checks the answer
 // (podidentity.go) before anything secret is sent; that connection's key
 // is then pinned, and every later call to the pod (the adopt, the toolbox
-// API, PR 5's lease renewals) goes over TLS to that key only
+// API, the lease renewals of lease.go) goes over TLS to that key only
 // (podtrust.PinnedClientConfig). A pod made again (a start) has a new UID
 // and a new toolboxd key, so it is proved again.
 
@@ -44,6 +45,11 @@ type podLink struct {
 	uid    string
 	base   string // https://<pod IP>:<adopt port>
 	client *http.Client
+
+	// mu guards anchor: the pod's last clock reading, which a lease
+	// renewal maps this worker's lease end through (lease.go).
+	mu     sync.Mutex
+	anchor *leaseAnchor
 }
 
 // link returns the pinned channel to pod name (uid at ip), proving the pod

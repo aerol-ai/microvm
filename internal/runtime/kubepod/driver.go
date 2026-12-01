@@ -10,9 +10,10 @@
 // still exists, on this worker or any other (plan D17).
 //
 // Nothing secret goes into a pod spec, which etcd stores in the clear: the
-// toolbox token and env reach toolboxd over the worker's mTLS link instead
-// (plan D8). That link is a later PR of the M4 stack; until it lands, a
-// create with env is refused and the driver is not wired into sandboxd.
+// toolbox token and env reach toolboxd over the worker's pinned mTLS link
+// instead (plan D8, podlink.go). In cluster mode a failover.policy=recreate
+// sandbox's pod also holds a lease its worker renews over that link, and
+// ends itself when the lease runs out (plan D17, lease.go).
 package kubepod
 
 import (
@@ -80,6 +81,17 @@ type Config struct {
 	// AdoptPort is toolboxd's mTLS port in the pod
 	// (podtrust.DefaultAdoptPort when zero).
 	AdoptPort int
+	// Lease turns the lease fence on (plan D17, lease.go): the most one
+	// renewal gives a failover.policy=recreate sandbox's pod, which ends
+	// itself when its lease runs out. The cluster's ownership lease in
+	// cluster mode. Zero: off, for single-node mode, where no other worker
+	// can be handed a sandbox and no pod gets a lease.
+	Lease time.Duration
+	// LeaseEnd is until when this worker may let a sandbox's pod run: the
+	// end of its own ownership lease, on its own clock (internal/service
+	// PodLeaseEnd). false: nothing to grant now, and the pod's lease runs
+	// down. Required when Lease is set.
+	LeaseEnd func(sandboxID string) (time.Time, bool)
 }
 
 const (
@@ -100,8 +112,15 @@ const (
 // ErrOldPodPresent is a create or start that found an earlier pod of the
 // same sandbox still there: another worker's, or one still stopping. The
 // new pod is made only once that one is gone, so two copies of a sandbox
-// never run at once (plan D17). A later try may succeed.
-var ErrOldPodPresent = errors.New("kubepod: an earlier pod of this sandbox still exists")
+// never run at once (plan D17). A later try may succeed: it is a
+// models.ErrEarlierCopyPresent, which the cluster's owner watcher waits out
+// instead of moving the sandbox on.
+var ErrOldPodPresent error = oldPodError{}
+
+type oldPodError struct{}
+
+func (oldPodError) Error() string { return "kubepod: an earlier pod of this sandbox still exists" }
+func (oldPodError) Unwrap() error { return models.ErrEarlierCopyPresent }
 
 // Driver implements runtime.Runtime with one pod per sandbox. Safe for
 // concurrent use; the service serializes calls for one sandbox.
@@ -129,7 +148,19 @@ type Driver struct {
 	linkMu   sync.Mutex
 	links    map[string]*podLink
 	// handOverFn is handOver; unit tests that run no toolboxd replace it.
-	handOverFn func(ctx context.Context, name, uid, ip, sandboxID, token string, env map[string]string) error
+	handOverFn func(ctx context.Context, p *Pod, ip, sandboxID, token string, env map[string]string) error
+	// renewMu guards renewals, each fenced pod's renewal state (lease.go),
+	// and takeovers, the earlier pods of sandboxes this worker is taking
+	// over, with when it first met each.
+	renewMu   sync.Mutex
+	renewals  map[string]*renewal
+	takeovers map[string]takeover
+	// lastLeased is the fenced pods of the last list that worked, renewed
+	// while the API server cannot be listed; listFailing logs that once.
+	lastLeased  []*Pod
+	listFailing bool
+	// renewNow asks RunLease for a pass at once (RenewNow).
+	renewNow chan struct{}
 }
 
 var _ sbruntime.Runtime = (*Driver)(nil)
@@ -208,6 +239,12 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 	if cfg.ClientCertificate == nil {
 		return nil, errors.New("kubepod: this worker's node certificate is required: toolboxd adopts only the worker it names")
 	}
+	switch {
+	case cfg.Lease < 0 || cfg.Lease > 0 && cfg.Lease < time.Millisecond || cfg.Lease > podtrust.MaxLease:
+		return nil, fmt.Errorf("kubepod: lease %s is out of range (1ms to %s)", cfg.Lease, podtrust.MaxLease)
+	case cfg.Lease > 0 && cfg.LeaseEnd == nil:
+		return nil, errors.New("kubepod: the lease fence needs this worker's ownership lease end (LeaseEnd)")
+	}
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = defaultStartTimeout
 	}
@@ -238,6 +275,9 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 		shortWatch: shortWatch,
 		verifier:   newTokenVerifier(client),
 		links:      map[string]*podLink{},
+		renewals:   map[string]*renewal{},
+		takeovers:  map[string]takeover{},
+		renewNow:   make(chan struct{}, 1),
 	}
 	d.handOverFn = d.handOver
 	return d, nil
@@ -344,21 +384,28 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// This worker made this sandbox before; it is running or stopped.
 		return nil, fmt.Errorf("%w: sandbox %s already has a pod on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID)
 	}
+	// A fenced pod is made only with a grant to give it (a worker that
+	// has just started has none before its first read): never a pod that
+	// would run, unadopted, and be undone.
+	if err := d.requireGrant(p, sandboxID); err != nil {
+		return nil, err
+	}
 	if err := d.specs.put(p); err != nil {
 		return nil, err
 	}
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, p)
 	if err != nil {
 		if isAlreadyExists(err) {
-			return nil, d.nameTaken(ctx, name, sandboxID)
+			return nil, d.nameTaken(ctx, name, sandboxID, d.fenced(req))
 		}
 		d.undoUnanswered(ctx, err, name, sandboxID)
 		d.forget(name)
 		return nil, err
 	}
+	d.forgetTakeover(name)
 	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
 	if err == nil {
-		err = d.handOverFn(ctx, name, created.Metadata.UID, state.ContainerIP, sandboxID, toolboxToken, req.Env)
+		err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env)
 	}
 	if err != nil {
 		d.undo(ctx, name, created.Metadata.UID, true)
@@ -367,13 +414,19 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	return state, nil
 }
 
-// handOver proves the pod at ip is pod name with uid, then adopts it with
-// the sandbox's toolbox token and env, all on the pod's pinned channel
-// (podlink.go). Nothing secret leaves the worker before the proof holds.
-func (d *Driver) handOver(ctx context.Context, name, uid, ip, sandboxID, token string, env map[string]string) error {
-	l, err := d.link(ctx, name, uid, ip)
+// handOver proves the pod at ip is p, then adopts it with the sandbox's
+// toolbox token and env, all on the pod's pinned channel (podlink.go).
+// Nothing secret leaves the worker before the proof holds. A fenced pod
+// gets its lease first: it takes no adopt without one (lease.go).
+func (d *Driver) handOver(ctx context.Context, p *Pod, ip, sandboxID, token string, env map[string]string) error {
+	l, err := d.link(ctx, p.Metadata.Name, p.Metadata.UID, ip)
 	if err != nil {
 		return err
+	}
+	if leaseOf(p) > 0 {
+		if err := d.renew(ctx, l, sandboxID); err != nil {
+			return err
+		}
 	}
 	return d.adopt(ctx, l, sandboxID, token, env)
 }
@@ -414,7 +467,7 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	name := state.ContainerID
 	p, err := d.getPod(ctx, name)
 	if err == nil {
-		err = d.handOverFn(ctx, name, p.Metadata.UID, state.ContainerIP, sandboxID, toolboxToken, env)
+		err = d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
 		if err != nil {
 			d.undo(ctx, name, p.Metadata.UID, false)
 		}
@@ -428,8 +481,10 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 // nameTaken explains a create the API server refused because a pod of that
 // name exists. Only this worker's own running pod for the same sandbox is a
 // duplicate create, the error the service answers with the sandbox it
-// already has; anything else is refused without touching that pod.
-func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string) error {
+// already has. Another worker's pod of the same sandbox, met by a create
+// that takes the sandbox over (takeover: a fenced create), is retired
+// (lease.go); anything else is refused without touching that pod.
+func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string, takeover bool) error {
 	existing, err := d.client.GetPod(ctx, d.cfg.Namespace, name)
 	if err != nil {
 		d.forget(name)
@@ -444,9 +499,19 @@ func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string) error {
 		return fmt.Errorf("kubepod: pod name %s is held by sandbox %q", name, other)
 	case !d.owns(existing):
 		d.forget(name)
+		if takeover && existing.Metadata.Labels[LabelComponent] == componentSandbox {
+			return d.retire(ctx, existing)
+		}
 		return fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, existing.Metadata.Labels[LabelWorker])
 	case existing.Metadata.DeletionTimestamp != nil:
 		d.forget(name)
+		if takeover && leaseOf(existing) > 0 {
+			// This worker's own fenced pod, stuck stopping on a node that
+			// cannot be reached: no longer renewed (a stopping pod is not
+			// leased), so retire removes it once its lease surely ran out,
+			// rather than the recreate waiting on it for good.
+			return d.retire(ctx, existing)
+		}
 		return fmt.Errorf("%w: pod %s is still stopping", ErrOldPodPresent, name)
 	}
 	// Ours and live: a retried or concurrent create. The spec just kept is
@@ -488,6 +553,9 @@ func (d *Driver) Start(ctx context.Context, containerRef string) (*models.Sandbo
 	}
 	fresh, err := d.rebuild(kept, name)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.requireGrant(fresh, sandboxIDOf(fresh)); err != nil {
 		return nil, err
 	}
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, fresh)
@@ -573,6 +641,8 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 			return err
 		}
 	}
+	// The sandbox is gone here, and so is any takeover of it.
+	d.forgetTakeover(name)
 	return d.specs.remove(name)
 }
 

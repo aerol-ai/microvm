@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 
@@ -31,6 +32,10 @@ const (
 	// AnnotationRuntime is the AerolVM runtime name the create asked for;
 	// spec.runtimeClassName holds the RuntimeClass it maps to.
 	AnnotationRuntime = "aerolvm.io/runtime"
+	// AnnotationFailover is "recreate" on a failover.policy=recreate
+	// sandbox's pod, so a start renders its lease fence again from the kept
+	// spec (sandboxRequestOf).
+	AnnotationFailover = "aerolvm.io/failover"
 
 	componentSandbox = "sandbox"
 	managedByWorker  = "aerolvm-worker"
@@ -209,6 +214,18 @@ func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*
 	if d.cfg.ToolboxPort != defaultToolboxPort {
 		env = append(env, EnvVar{Name: "SB_TOOLBOX_PORT", Value: strconv.Itoa(d.cfg.ToolboxPort)})
 	}
+	if d.fenced(req) {
+		// The lease fence (lease.go): toolboxd ends the sandbox when the
+		// lease its worker renews runs out.
+		env = append(env, EnvVar{Name: podtrust.LeaseEnv, Value: strconv.FormatInt(d.cfg.Lease.Milliseconds(), 10)})
+	}
+	annotations := map[string]string{
+		AnnotationSandboxID: sandboxID,
+		AnnotationRuntime:   runtimeName,
+	}
+	if req.ShouldRecreateOnFailover() {
+		annotations[AnnotationFailover] = models.FailoverPolicyRecreate
+	}
 
 	name := podName(sandboxID)
 	return &Pod{
@@ -223,10 +240,7 @@ func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*
 				LabelManagedBy: managedByWorker,
 				LabelWorker:    d.cfg.WorkerID,
 			},
-			Annotations: map[string]string{
-				AnnotationSandboxID: sandboxID,
-				AnnotationRuntime:   runtimeName,
-			},
+			Annotations: annotations,
 		},
 		Spec: PodSpec{
 			RuntimeClassName: class,
@@ -306,6 +320,33 @@ const (
 	// shortest (10 minutes); the kubelet refreshes it well before.
 	identityTokenSeconds = 600
 )
+
+// fenced reports whether req's pod gets the lease fence: a sandbox the
+// cluster may recreate on another worker (failover.policy=recreate), on a
+// worker with the fence on (cluster mode).
+func (d *Driver) fenced(req models.CreateSandboxRequest) bool {
+	return d.cfg.Lease > 0 && req.ShouldRecreateOnFailover()
+}
+
+// leaseOf is the most one renewal gives p's lease, read from its sandbox
+// container's spec (what its toolboxd enforces); zero for a pod with no
+// fence.
+func leaseOf(p *Pod) time.Duration {
+	for _, c := range p.Spec.Containers {
+		if c.Name != sandboxContainer {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name != podtrust.LeaseEnv {
+				continue
+			}
+			if n, err := strconv.ParseInt(e.Value, 10, 64); err == nil && n > 0 {
+				return time.Duration(n) * time.Millisecond
+			}
+		}
+	}
+	return 0
+}
 
 // sandboxSecurity is the sandbox container's security settings. With
 // nonRoot (the operator's create policy, RequireNonRootUser) the kubelet

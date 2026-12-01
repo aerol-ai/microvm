@@ -122,8 +122,8 @@ func (s *specStore) list() (pods []*Pod, bad []string, err error) {
 }
 
 // sandboxRequestOf reads back, from a pod renderPod made, the sandbox's own
-// create inputs: its ID and runtime (annotations), and its image, command,
-// size and no-root rule (the sandbox container). Anything it cannot read
+// create inputs: its ID, runtime and failover policy (annotations), and its
+// image, command, size and no-root rule (the sandbox container). Anything it cannot read
 // exactly as renderPod writes it is an error, never a guess.
 func sandboxRequestOf(p *Pod) (models.CreateSandboxRequest, string, error) {
 	var req models.CreateSandboxRequest
@@ -159,6 +159,13 @@ func sandboxRequestOf(p *Pod) (models.CreateSandboxRequest, string, error) {
 	}
 	if sc := c.SecurityContext; sc != nil && sc.RunAsNonRoot != nil {
 		req.RequireNonRootUser = *sc.RunAsNonRoot
+	}
+	switch f := p.Metadata.Annotations[AnnotationFailover]; f {
+	case "":
+	case models.FailoverPolicyRecreate:
+		req.Failover = &models.Failover{Policy: f}
+	default:
+		return req, "", fmt.Errorf("failover annotation %q", f)
 	}
 	return req, id, nil
 }
