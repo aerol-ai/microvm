@@ -98,6 +98,11 @@ var (
 	metricNitroParkEvictions = expvar.NewInt("aerolvm_nitro_pool_evictions_total")
 	// parked: VMs ready to be claimed now.
 	metricNitroParked = expvar.NewInt("aerolvm_nitro_pool_parked")
+	// skips: creates a parked VM could not serve, by reason (nitroParkKey
+	// reasons, and "shape" for an image and shape the pool does not park).
+	// With a log line each, so a pool that fills and serves nothing says
+	// why (M2 run m2-nitro-1201a: 0 of 3 claims, and no line).
+	metricNitroParkSkips = expvar.NewMap("aerolvm_nitro_pool_skips_total")
 )
 
 // nitroParkedClaimPing bounds the claim's first ping. A parked agent
@@ -143,18 +148,45 @@ type nitroParkKey struct {
 }
 
 // nitroParkKeyFor is the key a create would be served under, or false when
-// a parked VM cannot serve it: each excluded field is one the cold path
-// acts on before or during the boot, which a parked VM has already done
-// without it.
+// a parked VM cannot serve it (nitroParkKeyOrReason).
 func nitroParkKeyFor(req models.CreateSandboxRequest) (nitroParkKey, bool) {
+	key, reason := nitroParkKeyOrReason(req)
+	return key, reason == ""
+}
+
+// nitroParkKeyOrReason is the key a create would be served under, or why a
+// parked VM cannot serve it: each excluded field is one the cold path acts
+// on before or during the boot, which a parked VM has already done without
+// it.
+//
+// A disk of 0 is the create default, models.DefaultDiskGB: the service
+// gives every create that names no disk_gb that size before the driver
+// sees it (normalizeCreateRequest), and the cold path builds its disk with
+// that floor. So a pool entry with no disk_gb parks VMs of that size, and a
+// create with no disk_gb matches them. Keyed as written, the entry's 0
+// never met the create's 10, and the pool served none (M2 run
+// m2-nitro-1201a).
+func nitroParkKeyOrReason(req models.CreateSandboxRequest) (nitroParkKey, string) {
 	image := strings.TrimSpace(req.Image)
 	switch {
-	case image == "", req.TemplateID != "", req.ImageRegistryRef != "", req.Registry != nil,
-		dockerpkg.IsSnapshotImageRef(image), req.OverlaySizeGB != 0,
-		req.NetworkBlockAll, len(req.NetworkAllowOut) > 0, len(req.NetworkDenyOut) > 0:
-		return nitroParkKey{}, false
+	case image == "":
+		return nitroParkKey{}, "no_image"
+	case req.TemplateID != "":
+		return nitroParkKey{}, "template"
+	case req.ImageRegistryRef != "", req.Registry != nil:
+		return nitroParkKey{}, "registry"
+	case dockerpkg.IsSnapshotImageRef(image):
+		return nitroParkKey{}, "snapshot_image"
+	case req.OverlaySizeGB != 0:
+		return nitroParkKey{}, "overlay"
+	case req.NetworkBlockAll, len(req.NetworkAllowOut) > 0, len(req.NetworkDenyOut) > 0:
+		return nitroParkKey{}, "egress"
 	}
-	return nitroParkKey{image: ociImageRefFor(image), vcpus: vcpuFromRequest(req.CPU), memMiB: req.MemoryMB, diskGB: req.DiskGB}, true
+	disk := req.DiskGB
+	if disk <= 0 {
+		disk = models.DefaultDiskGB
+	}
+	return nitroParkKey{image: ociImageRefFor(image), vcpus: vcpuFromRequest(req.CPU), memMiB: req.MemoryMB, diskGB: disk}, ""
 }
 
 // nitroParkTarget is one configured shape: its key, the image as the
@@ -683,14 +715,23 @@ func (d *Driver) claimParked(ctx context.Context, req models.CreateSandboxReques
 	if p == nil {
 		return nil, false
 	}
-	key, ok := nitroParkKeyFor(req)
-	if !ok || !p.parks(key) {
+	key, reason := nitroParkKeyOrReason(req)
+	if reason == "" && !p.parks(key) {
+		reason = "shape"
+	}
+	if reason != "" {
+		metricNitroParkSkips.Add(reason, 1)
+		d.logger.Info("firecracker create: parked pool skipped",
+			"sandbox_id", sandboxID, "reason", reason, "image", key.image,
+			"vcpus", key.vcpus, "memory_mib", key.memMiB, "disk_gb", key.diskGB)
 		return nil, false
 	}
 	start := time.Now()
 	vm := p.take(key)
 	if vm == nil {
 		metricNitroParkMisses.Add(1)
+		d.logger.Info("firecracker create: parked pool miss: none ready",
+			"sandbox_id", sandboxID, "image", key.image, "vcpus", key.vcpus, "memory_mib", key.memMiB, "disk_gb", key.diskGB)
 		return nil, false
 	}
 	metricNitroParked.Add(-1)

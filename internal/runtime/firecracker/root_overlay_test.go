@@ -1031,3 +1031,53 @@ func TestRootOverlayHelperFailures(t *testing.T) {
 		t.Fatalf("copy after a messy reflink: %v", err)
 	}
 }
+
+// TestWarmClaim_WritableRootWithEgress: a warm claim of a writable-root
+// template under a CIDR egress policy (the chart's private-range default)
+// gets both: the rules on the slot's guest IP before the VM's first
+// resume (#1541), and the slot's own copy of the overlay image, patched in
+// as it is, never replaced. The overlay PATCH, the rules and the resume
+// come in that order.
+func TestWarmClaim_WritableRootWithEgress(t *testing.T) {
+	f := newDriverFixture(t)
+	pool, handle := stageWarmFixture(t, f)
+	pool.handle = rootOverlayHandle{handle}
+	tpl, checksum := writableRootSnapshot(t)
+	f.driver.SetTemplateResolver(&fakeTemplateResolver{rootfsPath: tpl.rootfs, hasSnapshot: true, hasOverlay: true,
+		snapshotMemoryPath: tpl.mem, snapshotStatePath: tpl.state, snapshotChecksum: checksum, snapshotVsockCID: 200,
+		snapshotOverlayPath: tpl.overlay})
+	rules := &orderedRules{fakeNetRules: &fakeNetRules{}, f: f}
+	f.driver.SetNetRules(rules)
+	slotDisk := filepath.Join(handle.runDir, overlayFileName)
+	if err := copyOverlayImage(tpl.overlay, slotDisk); err != nil {
+		t.Fatal(err)
+	}
+	var patchedBeforeRules bool
+	f.client.patchDriveHook = func(id string, _ firecracker.DrivePatch) error {
+		if id == overlayDriveID {
+			patchedBeforeRules = len(rules.events) == 0
+		}
+		return nil
+	}
+	ctx, timing := createtiming.With(context.Background())
+	if _, err := f.driver.Create(ctx, privateDefault, "sb-rw-egress", "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var hit bool
+	for _, st := range timing.Stages() {
+		hit = hit || (st.Name == "fc_warm" && st.Desc == "hit")
+	}
+	if !hit || len(pool.releaseCalls) != 0 {
+		t.Fatalf("not a warm hit: stages %+v, releases %v", timing.Stages(), pool.releaseCalls)
+	}
+	if len(rules.events) != 1 || rules.events[0] != "policy resumes=0 releases=0" {
+		t.Fatalf("rule order %v, want the policy before the first resume", rules.events)
+	}
+	if !patchedBeforeRules {
+		t.Fatal("the overlay drive was not patched before the rules went on")
+	}
+	if patch := f.client.drivePatches[overlayDriveID]; patch.PathOnHost != slotDisk {
+		t.Fatalf("PatchDrive overlay = %+v, want the slot's own disk %s", patch, slotDisk)
+	}
+	assertOwnOverlayCopy(t, slotDisk, tpl.overlay)
+}

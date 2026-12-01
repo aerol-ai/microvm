@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // The M2 spike kit (k8s/m2: spa.sh, spb.sh, leak-check.sh) spends real AWS
@@ -290,6 +291,12 @@ type m2StandIn struct {
 	n      int
 	broken func(n int) bool
 	sb     map[string]*m2Guest
+	// unreachable: a guest of this creation number answers its first exec
+	// after each start with 502 "toolbox unavailable", the way a restored
+	// guest with a stale gateway MAC did (m2a-pod-1201b).
+	unreachable func(n int) bool
+	// vars is what GET /debug/vars answers (nil: 404).
+	vars map[string]any
 }
 
 type m2Guest struct {
@@ -298,6 +305,7 @@ type m2Guest struct {
 	marker  bool
 	busy    bool
 	counter int
+	stale   bool
 }
 
 func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -312,6 +320,8 @@ func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/health":
 		reply(200, map[string]bool{"ok": true})
+	case r.URL.Path == "/debug/vars" && s.vars != nil:
+		reply(200, s.vars)
 	case r.Method == "POST" && r.URL.Path == "/v1/templates":
 		reply(201, map[string]string{"id": "tpl-standin"})
 	case r.Method == "GET" && len(parts) == 3 && parts[1] == "templates":
@@ -334,7 +344,15 @@ func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.boot = fmt.Sprintf("%032x", g.n*1000+g.counter+7)
 			g.marker, g.counter = false, 0
 		}
+		g.stale = s.unreachable != nil && s.unreachable(g.n)
 		reply(200, map[string]string{})
+	case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute") && s.sb[parts[2]].stale:
+		// Slower than the bench's SPA_EXEC_WAIT (0.2 s here), as the live
+		// 15-30 s were than its 5 s: the first answer is the last.
+		s.sb[parts[2]].stale = false
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("toolbox unavailable\n"))
 	case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 		g := s.sb[parts[2]]
 		var body struct {
@@ -420,6 +438,80 @@ func TestM2BenchFailsWhenAResumeLosesTheGuestsMemory(t *testing.T) {
 				t.Errorf("verdict.py: want %q\n%s", c.verdict, vout)
 			}
 		})
+	}
+}
+
+// A failed pause/resume verdict says why: the first exec after each resume
+// with its time, tries and last answer (HTTP code and body), the spread of
+// those answers, and the pool and toolbox counters from /debug/vars.
+// m2a-pod-1201b printed only "20 of 40 intact" and p50 30,002 ms.
+func TestM2BenchPrintsWhyPauseResumeFailed(t *testing.T) {
+	needTools(t, "python3")
+	srv := httptest.NewServer(&m2StandIn{broken: func(int) bool { return false }, sb: map[string]*m2Guest{},
+		unreachable: func(int) bool { return true },
+		vars: map[string]any{"aerolvm_vmm_pool_acquire_total": map[string]int{"miss": 20},
+			"aerolvm_firecracker_warm_skips_total":            map[string]int{"egress_block_all": 3},
+			"aerolvm_vmm_pool_acquire_latency_seconds_bucket": map[string]int{"0.005": 1}, "memstats": map[string]int{"Alloc": 1}}})
+	defer srv.Close()
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "pat"), []byte("standin-token-never-printed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", k8sFile(t, "m2", "spa-bench.py"), "base",
+		"--samples", "1", "--cycles", "3", "--idle-cycles", "1", "--leg", "standin")
+	cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home, "SPA_CYCLE_GAP=0", "SPA_EXEC_WAIT=0.2")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("spa-bench.py: %v\n%s", err, out)
+	}
+	o := string(out)
+	for _, want := range []string{
+		"SPA VERDICT pause/resume",
+		`SPA pause/resume (busy) first exec after resume, last answer by HTTP code: {"502": 3}`,
+		"SPA pause/resume (busy) cycle 0: stop ",
+		` in 1 tries, last HTTP 502 "{\"raw\": \"toolbox unavailable\\n\"}"; not intact`,
+		"-> FAIL",
+		`SPA pause/resume vars {"aerolvm_firecracker_warm_skips_total":{"egress_block_all":3},"aerolvm_vmm_pool_acquire_total":{"miss":20}}`,
+	} {
+		if !strings.Contains(o, want) {
+			t.Errorf("no %q in the bench's output:\n%s", want, o)
+		}
+	}
+	if strings.Contains(o, "standin-token-never-printed") {
+		t.Error("the bench printed its token")
+	}
+}
+
+// A failed warm verdict says why: the first samples' Server-Timing stages
+// (a miss has no fc_warm, and shows the cold load it took) and the pool's
+// counters from /debug/vars. m2a-pod-1201b printed only "0 hits of 20".
+func TestM2BenchPrintsWhyWarmFailed(t *testing.T) {
+	needTools(t, "python3")
+	srv := httptest.NewServer(&m2StandIn{broken: func(int) bool { return false }, sb: map[string]*m2Guest{},
+		vars: map[string]any{"aerolvm_vmm_pool_slots": map[string]int{"tpl-standin:loaded": 4},
+			"aerolvm_firecracker_warm_skips_total": map[string]int{"egress_block_all": 2}}})
+	defer srv.Close()
+	home := t.TempDir()
+	for name, body := range map[string]string{"pat": "standin\n", "spa-state.json": `{"template": "tpl-standin"}`} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("python3", "-I", k8sFile(t, "m2", "spa-bench.py"), "warm", "--samples", "2", "--depth", "4", "--leg", "standin")
+	cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home,
+		"SPA_WARM_FIRST_HIT_WAIT=0.1", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0", "SPA_WARM_GAP=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("spa-bench.py: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"SPA VERDICT warm create p50 None ms over 0 hits of 2 (go: under 100 ms) -> FAIL",
+		`SPA warm sample 0: `, `{"create": 50.0}`,
+		`SPA warm vars {"aerolvm_firecracker_warm_skips_total":{"egress_block_all":2},"aerolvm_vmm_pool_slots":{"tpl-standin:loaded":4}}`,
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("no %q in the bench's output:\n%s", want, out)
+		}
 	}
 }
 
