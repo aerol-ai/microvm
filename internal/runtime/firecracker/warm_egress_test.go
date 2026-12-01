@@ -280,3 +280,22 @@ func TestCreate_WarmEgressFailureFailsTheClaim(t *testing.T) {
 		t.Fatalf("TAP slot releases %d, want 1", f.pool.release)
 	}
 }
+
+// A rollback whose slot release fails still clears the rules first and
+// only logs the failed release (the TAP pool's own sweep frees the slot).
+func TestCreate_WarmRollbackWithAFailedSlotRelease(t *testing.T) {
+	f, pool, rules := warmEgressFixture(t)
+	f.client.patchVMErr = errors.New("synthetic resume failure")
+	f.pool.relErr = errors.New("database is locked")
+	if _, err := f.driver.Create(context.Background(), privateDefault, "sb-warm-relerr", "tok", nil); err == nil || !strings.Contains(err.Error(), "synthetic resume failure") {
+		t.Fatalf("Create: %v, want the resume error, not the release's", err)
+	}
+	if len(pool.releaseCalls) != 1 || len(rules.events) != 2 {
+		t.Fatalf("warm releases %v, rule order %v", pool.releaseCalls, rules.events)
+	}
+	f.pool.mu.Lock()
+	defer f.pool.mu.Unlock()
+	if f.pool.release != 1 {
+		t.Fatalf("TAP slot release tries %d, want 1", f.pool.release)
+	}
+}
