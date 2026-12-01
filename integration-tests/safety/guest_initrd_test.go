@@ -754,3 +754,19 @@ func TestGuestImageWorkflow(t *testing.T) {
 		t.Errorf("the hand-over runs if %q; it must run only when every check passed", check.Steps[handOver].If)
 	}
 }
+
+// TestGuestPCRDocs: the docs and RELEASE-VERIFICATION.md tell a reader how
+// to check a release's PCRs, with the file and commands that exist.
+func TestGuestPCRDocs(t *testing.T) {
+	for _, doc := range []string{
+		filepath.Join("docs", "src", "content", "docs", "firecracker-architecture.mdx"),
+		"RELEASE-VERIFICATION.md",
+	} {
+		text := string(mustRead(t, filepath.Join(repoRoot(t), doc)))
+		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s lacks %q", doc, want)
+			}
+		}
+	}
+}
