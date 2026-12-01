@@ -171,6 +171,9 @@ jobs:
               - 'integration-tests/**'
               - 'Terraform/**'
               - '.github/workflows/test.yml'
+              # eks_stack*_test.go run the one-click EKS stack's installer
+              # and its Nitro machines' node script against stubs.
+              - 'packaging/eks/**'
               # k8s_images_test.go checks the Kubernetes image pins and the
               # release job that builds them.
               - 'packaging/images/**'
@@ -199,10 +202,12 @@ jobs:
               - 'internal/supervisor/**'
               # The chart's privilegeMode refusals follow sandboxd's.
               - 'pkg/daemon/privilege_mode.go'
-              - 'pkg/daemon/chart_split_test.go'
-              # So do its pod-mode ones (install.mode: pod, M4 PR 7), and
-              # the default install's renders stay as recorded.
-              - 'pkg/daemon/chart_podmode_test.go'
+              - 'pkg/daemon/chart_*_test.go'
+              # TestChartNitroEKSStackValues renders the EKS stack's values.
+              - 'packaging/eks/aerolvm-eks.yaml'
+              # The pod-mode refusals follow sandboxd's too (install.mode:
+              # pod, M4 PR 7), and the default install's renders stay as
+              # recorded.
               - 'pkg/daemon/testdata/chart-default-renders.txt'
               - 'internal/config/kubepod.go'
               - 'integration-tests/k8s/podmode.sh'

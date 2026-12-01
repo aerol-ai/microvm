@@ -8,6 +8,7 @@
 #                          [--zones 2] [--system 1] [--system-type t3.medium]
 #                          [--imds-hop-limit 1] [--ebs-csi] [--ecr aerolvm,aerolvm-runtime]
 #                          [--network-policy] [--bank-drills] [--teardown]
+#                          [--nitro 1] [--nitro-type m7i.xlarge] [--nitro-pool 6G@0]
 #   cluster.sh down <name>
 #   cluster.sh kubeconfig <name>      # prints the kubeconfig path
 #   cluster.sh allow-ip <name>        # let this machine's current address in
@@ -22,6 +23,9 @@
 # audit buckets and their role, the load balancer controller's role.
 # --teardown has AWS itself tear the compute down at the TTL
 # (terraform/teardown.tf), so a dead laptop cannot leave it running.
+# --nitro N adds a node group of N machines launched with Nitro Enclaves on,
+# for Firecracker on Nitro (terraform/nitro.tf); --nitro-pool is each one's
+# Nitro memory pool.
 #
 # Once the cluster is made, `up` waits until every address its API name
 # resolves to has answered from this machine three rounds in a row
@@ -40,7 +44,7 @@ KARPENTER_VERSION=1.15.1
 
 die() { echo "cluster.sh: $*" >&2; exit 1; }
 
-usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # ttl_from_now turns "3h" or "90m" into an RFC 3339 UTC time. macOS date and
 # GNU date spell the offset differently.
@@ -223,6 +227,7 @@ cmd_up() {
   # The Phase 2 cell (cell.sh); the defaults are the spikes' shape.
   local zones=2 system=1 system_type="t3.medium" hop=0 ebs=false ecr="" netpol=false
   local bank=false teardown=false
+  local nitro=0 nitro_type="m7i.xlarge" nitro_pool="6G@0"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       # The worker node group's AMI release; S5 starts one behind to upgrade.
@@ -243,11 +248,15 @@ cmd_up() {
       --network-policy) netpol=true; shift ;;
       --bank-drills) bank=true; shift ;;
       --teardown) teardown=true; shift ;;
+      --nitro) nitro="$2"; shift 2 ;;
+      --nitro-type) nitro_type="$2"; shift 2 ;;
+      --nitro-pool) nitro_pool="$2"; shift 2 ;;
       *) die "unknown flag $1" ;;
     esac
   done
   [[ "$name" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || die "name must be 3-31 chars of a-z, 0-9 and -"
   [[ "$workers" =~ ^[0-9]+$ ]] || die "--workers wants a number"
+  [[ "$nitro" =~ ^[0-9]+$ ]] || die "--nitro wants a number"
   region_only
   # Before anything is made: the API probe's tools and settings.
   local tool
@@ -271,6 +280,7 @@ cmd_up() {
     --argjson zones "$zones" --argjson system "$system" --arg system_type "$system_type" \
     --argjson hop "$hop" --argjson ebs "$ebs" --arg ecr "$ecr" --argjson netpol "$netpol" \
     --argjson bank "$bank" --arg teardown_at "$teardown_at" --arg account "$account" \
+    --argjson nitro "$nitro" --arg nitro_type "$nitro_type" --arg nitro_pool "$nitro_pool" \
     '{name: $name, ttl: $ttl, worker_ami_type: $ami, worker_instance_type: $type,
       aws_account: $account, region: "us-east-1",
       bank_drills: $bank, teardown_at: $teardown_at,
@@ -278,6 +288,7 @@ cmd_up() {
       worker_release_version: $release, karpenter: $karpenter,
       zone_count: $zones, system_count: $system, system_instance_type: $system_type,
       worker_imds_hop_limit: $hop, ebs_csi: $ebs, network_policy: $netpol,
+      nitro_count: $nitro, nitro_instance_type: $nitro_type, nitro_mempool: $nitro_pool,
       ecr_repos: ($ecr | split(",") | map(select(length > 0)))}' \
     > "$sd/run.tfvars.json"
   tf "$name" init -input=false -backend=false >/dev/null

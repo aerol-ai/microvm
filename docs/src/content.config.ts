@@ -129,6 +129,7 @@ const getDocsSidebarConfig = (): NavigationGroup[] => [
       link('/gpu-sandboxes', '- GPU'),
       link('/gvisor-sandbox', '- gVisor'),
       link('/firecracker-sandbox', '- Firecracker'),
+      link('/hardware-isolation-on-eks', '- Hardware isolation on EKS'),
       link('/wasm-sandbox', '- WebAssembly (WASM)'),
       // link('/wasm-networking', 'WASM networking'),
       link('/isolate-sandbox', '- V8 isolate'),
