@@ -373,6 +373,52 @@ func TestNitroFailedStopCopyGivesTheShareBack(t *testing.T) {
 	}
 }
 
+// After a sandboxd restart, a VM a Stop ended but whose disks it could not
+// keep holds no share (its enclave is gone), and the Start that finishes
+// the stop takes the share again.
+func TestNitroEndedVMHoldsNoShareAfterARestart(t *testing.T) {
+	stubVMMHost(t)
+	f := nitroFixture(t, 1)
+	nitroRunning(t, f, "sb-rs") // 2 vCPUs
+	f.driver.mu.Lock()
+	handle := f.driver.vmms["sb-rs"]
+	f.driver.mu.Unlock()
+	// The record a running VM has: its share included.
+	if err := writeRecordFile(f.driver.vmmRecordDir(), vmmRecord{SandboxID: "sb-rs", PID: 4242, RunDir: handle.RunDir(), OwnsRunDir: true, NitroVcpus: 2, NitroMemMiB: 770}); err != nil {
+		t.Fatal(err)
+	}
+	base, err := f.driver.sandboxSnapshotBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, []byte("not a folder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.driver.Stop(context.Background(), "sb-rs"); err == nil {
+		t.Fatal("Stop with a broken base succeeded")
+	}
+	d := restartedDriver(t, f)
+	d.cfg.Backend = "nitro"
+	d.budget = budgetFor(1, 0, 0)
+	d.SetSpawner(func(cfg Config, sandboxID string) (VMMHandle, error) {
+		_ = os.MkdirAll(filepath.Join(cfg.RunDir, sandboxID), 0o755)
+		return f.vmm, nil
+	})
+	d.AdoptRunningVMs(context.Background(), func(context.Context, string) (bool, error) { return false, nil })
+	if h, ok := d.budget.holding("sb-rs"); ok {
+		t.Fatalf("an ended VM holds %+v after the restart", h)
+	}
+	if err := os.Remove(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartWithIdentityEnv(context.Background(), "sb-rs", "sb-rs", "tok", func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if h, ok := d.budget.holding("sb-rs"); !ok || h.vcpus != 2 || h.memMiB != 770 {
+		t.Fatalf("started VM holds %+v, %v; want its saved shape", h, ok)
+	}
+}
+
 // Firecracker refuses odd or tiny memory on Nitro at InstanceStart; the
 // driver says so before any work.
 func TestCreate_NitroMemoryShape(t *testing.T) {

@@ -153,7 +153,8 @@ var errNitroStartNeedsEnv = fmt.Errorf("runtime %q: a start must carry the sandb
 //   - The stopped folder an earlier stop left is removed before the VM
 //     ends: the running VM's disks are newer, so neither a retried Stop nor
 //     a later Start can ever pick up the old ones.
-//   - Until the copy succeeds the VM stays recorded, ended (nitroEnded):
+//   - Until the copy succeeds the VM stays recorded, ended (nitroEnded,
+//     and its record's nitro_ended, so a sandboxd restart keeps it too):
 //     Inspect says stopped, so reconcile does not reap it; a retried Stop
 //     copies again from the run folder (its disks are whole: the root was
 //     frozen when the VM ended); Destroy removes the run folder as usual.
@@ -227,6 +228,10 @@ func (d *Driver) stopNitro(ctx context.Context, sandboxID string) error {
 	d.mu.Lock()
 	d.nitroEnded[sandboxID] = *mc
 	d.mu.Unlock()
+	if err := d.markVMMRecordEnded(sandboxID, handle, guestCID, *mc); err != nil {
+		d.logger.Error("firecracker stop: the VM's record does not say it ended; if its disks cannot be kept now, a sandboxd restart loses them",
+			"sandbox_id", sandboxID, "error", err)
+	}
 	return d.keepNitroDisks(ctx, sandboxID, handle, slot, guestCID, *mc)
 }
 
