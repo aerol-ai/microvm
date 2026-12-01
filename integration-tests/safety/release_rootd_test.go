@@ -32,7 +32,7 @@ func TestReleaseWorkflowSignsTheRootHelper(t *testing.T) {
 		`"$RUNNER_TEMP/aerolvm-rootd-sign" -key "$key" -version "$VERSION" -no-exec dist/aerolvm-rootd_linux_amd64 dist/aerolvm-rootd_linux_arm64`,
 		`"$RUNNER_TEMP/aerolvm-rootd-sign" -verify internal/rootswap/release-keys.pub dist/aerolvm-rootd_linux_amd64 dist/aerolvm-rootd_linux_arm64`,
 		"name: dist-rootd-signatures",
-		"needs: [hold-latest, build, cli, sign-rootd]",
+		"needs: [hold-latest, build, cli, sign-rootd, guest-kernel]",
 	} {
 		if !strings.Contains(wf, want) {
 			t.Errorf("release.yml lacks %q", want)
