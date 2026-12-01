@@ -224,6 +224,7 @@ func (d *Driver) stopNitro(ctx context.Context, sandboxID string) error {
 			return fmt.Errorf("firecracker runtime: stop %s: shutdown failed: %w; kill failed: %v", sandboxID, err, killErr)
 		}
 	}
+	d.budget.release(sandboxID) // its enclave ended with it
 	d.mu.Lock()
 	d.nitroEnded[sandboxID] = *mc
 	d.mu.Unlock()
@@ -322,11 +323,20 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	if slot == nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: tap slot missing; cannot start with the sandbox's address", sandboxID)
 	}
+	took, err := d.budget.reserve(sandboxID, manifest.VcpuCount, d.nitroNeed(manifest.MemSizeMib, manifest.HasOverlay))
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed && took {
+			d.budget.release(sandboxID)
+		}
+	}()
 	handle, err := d.spawn(d.cfg, sandboxID)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: spawn handle: %w", sandboxID, err)
 	}
-	committed := false
 	defer func() {
 		if committed {
 			return
@@ -375,6 +385,9 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	if err := client.Action(ctx, firecracker.Action{ActionType: firecracker.ActionInstanceStart}); err != nil {
+		if full := d.nitroOutOfResources(sandboxID, err); full != nil {
+			return nil, full
+		}
 		return nil, fmt.Errorf("firecracker runtime: start %s: action InstanceStart: %w", sandboxID, err)
 	}
 	if err := shareSockets(ctx, handle); err != nil {
