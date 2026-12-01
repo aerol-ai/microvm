@@ -365,13 +365,21 @@ func (w *warmHandle) Shutdown(ctx context.Context, grace time.Duration) error {
 				"slot_id", w.slotID, "tap", w.tapName, "error", err)
 		}
 	}
-	if w.driver != nil && w.driver.pool != nil {
-		w.ownerMu.Lock()
-		owner := w.tapOwner
-		w.ownerMu.Unlock()
-		if owner == "" {
-			owner = w.slotID
-		}
+	// A slot still in the pool gives its TAP slot back here. Once a
+	// sandbox claimed it (setTapOwner), the TAP slot is the sandbox's, as
+	// a cold-booted sandbox's is: Destroy clears the rules keyed by its
+	// guest IP and then releases it, Stop keeps it for the next Start, and
+	// a failed claim releases it in tryAcquireWarm's rollback. Released
+	// here, a destroy found no slot (and left the guest IP's egress rules
+	// in place), and a stopped sandbox could not start again ("tap slot
+	// missing").
+	w.ownerMu.Lock()
+	owner := w.tapOwner
+	w.ownerMu.Unlock()
+	if owner == "" {
+		owner = w.slotID
+	}
+	if w.driver != nil && w.driver.pool != nil && owner == w.slotID {
 		if err := w.driver.pool.Release(ctx, owner); err != nil {
 			w.driver.logger.Warn("firecracker warm-spawn: tap release on shutdown failed",
 				"slot_id", w.slotID, "tap_owner", owner, "error", err)
