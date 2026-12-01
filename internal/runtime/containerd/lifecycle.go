@@ -12,6 +12,7 @@ import (
 	"time"
 
 	cntr "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/oci"
@@ -265,15 +266,34 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	}()
 
 	if d.helper != nil {
-		// Privilege mode split: the container's snapshot, its files, its
-		// disk limit and the image's user, in one helper call
-		// (split_create.go). From here a failure removes the snapshot.
+		// Privilege mode split: the image lease first, and the snapshot
+		// prepared under it, so the snapshot needs no lease of its own: one
+		// lease made and deleted fewer per create, each a containerd
+		// metadata write through the gate. The lease already outlives the
+		// container (Destroy releases it), and the container holds the
+		// snapshot from NewContainer on. Its time is containerd_lease's, so
+		// containerd_spec keeps its meaning.
+		leaseStart := time.Now()
+		leaseID, err = d.pinImageLease(ctx, client, image)
+		if err != nil {
+			return nil, err
+		}
+		leaseTook := time.Since(leaseStart)
+		createtiming.From(ctx).RecordStage("containerd_lease", leaseTook)
+		specStart = specStart.Add(leaseTook)
+		pctx := ctx
+		if leaseID != "" {
+			pctx = leases.WithLease(ctx, leaseID)
+		}
+		// The container's snapshot, its files, its disk limit and the
+		// image's user, in one helper call (split_create.go). From here a
+		// failure removes the snapshot.
 		parts := createParts{OCIRuntime: ociRuntime, Restore: restore}
 		if d.cfg.DiskQuota && req.DiskGB > 0 {
 			parts.DiskBytes = uint64(req.DiskGB) << 30
 		}
 		prepStart := time.Now()
-		split, err = d.prepareSplitCreate(ctx, client, image, sandboxID, toolboxToken, parts)
+		split, err = d.prepareSplitCreate(pctx, client, image, sandboxID, toolboxToken, parts)
 		createtiming.From(ctx).RecordStage("containerd_split_prepare", time.Since(prepStart))
 		if errors.Is(err, errSplitSnapshotExists) {
 			lostRace = true
@@ -371,12 +391,15 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		containerLabels[containerIPLabelKey] = ip
 	}
 	createtiming.From(ctx).RecordStage("containerd_spec", time.Since(specStart))
-	leaseStart := time.Now()
-	leaseID, err = d.pinImageLease(ctx, client, image)
-	if err != nil {
-		return nil, err
+	if split == nil {
+		// Split mode pinned it before its snapshot (above).
+		leaseStart := time.Now()
+		leaseID, err = d.pinImageLease(ctx, client, image)
+		if err != nil {
+			return nil, err
+		}
+		createtiming.From(ctx).RecordStage("containerd_lease", time.Since(leaseStart))
 	}
-	createtiming.From(ctx).RecordStage("containerd_lease", time.Since(leaseStart))
 	if leaseID != "" {
 		containerLabels[imageLeaseLabelKey] = leaseID
 	}
@@ -384,7 +407,8 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	snapshotOpt := cntr.WithNewSnapshot(sandboxID, image)
 	createCtx := ctx
 	if split != nil {
-		// The snapshot is there, under the split create's own lease.
+		// The snapshot is there, under the image lease (or, with no lease
+		// manager, a lease of its own).
 		snapshotOpt, createCtx = withPreparedSnapshot(sandboxID), split.leaseCtx
 	}
 	containerOpts := []cntr.NewContainerOpts{

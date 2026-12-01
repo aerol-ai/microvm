@@ -16,6 +16,7 @@ import (
 	"github.com/containerd/containerd/v2/defaults"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
+	"github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/identity"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/opencontainers/runtime-spec/specs-go"
@@ -36,9 +37,9 @@ import (
 // container:
 //
 //  1. the agent prepares the container's snapshot itself, through the
-//     gate, under a lease of its own until the container holds it
-//     (prepareSplitSnapshotFn), where single mode's NewContainer prepares
-//     it under NewContainer's lease;
+//     gate, on the layers of the config it read (prepareSplitSnapshotFn),
+//     under the create's image lease until the container holds it, where
+//     single mode's NewContainer prepares it under NewContainer's lease;
 //  2. it binds the ready socket;
 //  3. one call: the helper makes the files, limits the layer it finds
 //     from the snapshot containerd names, and resolves the image's user
@@ -49,7 +50,12 @@ import (
 //
 // The agent caches the image's user by the image config's digest and the
 // USER string, so a create of an image it has created before sends no
-// image_user part: the warm path reads no image file at all.
+// image_user part: the warm path reads no image file at all. It caches the
+// image's config too, by the image's target digest (splitImageConfig), so
+// such a create reads none of the image's blobs either. Each containerd
+// call in split mode takes one more hop (agent, gate, containerd) than in
+// single mode, so the calls a create does not make are what keep it close
+// to single mode's time.
 
 // splitSnapshotter is the snapshotter of a split create's snapshot:
 // containerd's default, which the helper's policy requires (overlayfs), as
@@ -61,12 +67,14 @@ const splitSnapshotter = defaults.DefaultSnapshotter
 // another create of the same ID's.
 var errSplitSnapshotExists = errors.New("the container's snapshot already exists")
 
-// prepareSplitSnapshotFn prepares container key's snapshot from image's
-// layers, as cntr.WithNewSnapshot does, under a lease of its own that keeps
-// containerd's collector off it until the container holds it. It returns
-// the lease's context, which the container's create must use, and the
-// lease's end. Tests replace it.
-var prepareSplitSnapshotFn = func(ctx context.Context, client *Client, key string, image cntr.Image) (context.Context, func(context.Context) error, error) {
+// prepareSplitSnapshotFn prepares container key's snapshot on parent, the
+// chain ID of the image's layers, as cntr.WithNewSnapshot does, under a
+// lease that keeps containerd's collector off it until the container holds
+// it: the lease ctx already carries (the create's image lease), or else one
+// of its own. It returns the lease's context, which the container's create
+// must use, and the lease's end (nothing to do for ctx's own lease). Tests
+// replace it.
+var prepareSplitSnapshotFn = func(ctx context.Context, client *Client, key, parent string) (context.Context, func(context.Context) error, error) {
 	raw := client.Raw()
 	if raw == nil {
 		return nil, nil, errors.New("containerd: no client to prepare a snapshot with")
@@ -75,10 +83,7 @@ var prepareSplitSnapshotFn = func(ctx context.Context, client *Client, key strin
 	if err != nil {
 		return nil, nil, fmt.Errorf("lease for the snapshot: %w", err)
 	}
-	diffIDs, err := image.RootFS(lctx)
-	if err == nil {
-		_, err = raw.SnapshotService(splitSnapshotter).Prepare(lctx, key, identity.ChainID(diffIDs).String())
-	}
+	_, err = raw.SnapshotService(splitSnapshotter).Prepare(lctx, key, parent)
 	if err != nil {
 		_ = done(context.WithoutCancel(lctx))
 		return nil, nil, err
@@ -131,13 +136,17 @@ func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image c
 	// their sum). Boot-path (pr-review §2): a timer read and a RecordStage
 	// per step, and nothing at all for a create nobody times (a park).
 	clock := createtiming.StartClock(ctx)
-	cfgDigest, cfg, err := readSplitImageConfig(ctx, client, image)
+	cfgDigest, cfg, err := d.splitImageConfig(ctx, client, image)
 	if err != nil {
 		return nil, fmt.Errorf("read image config: %w", err)
 	}
 	clock.Mark("containerd_split_config")
 	s := &splitCreate{config: cfg}
-	if s.leaseCtx, s.done, err = prepareSplitSnapshotFn(ctx, client, sandboxID, image); err != nil {
+	// The layers' chain ID from the config just read: image.RootFS would
+	// read the same config again, through the gate, for the same answer
+	// (containerd's images.RootFS is the config's rootfs.diff_ids).
+	parent := identity.ChainID(cfg.RootFS.DiffIDs).String()
+	if s.leaseCtx, s.done, err = prepareSplitSnapshotFn(ctx, client, sandboxID, parent); err != nil {
 		if errdefs.IsAlreadyExists(err) {
 			return nil, errSplitSnapshotExists
 		}
@@ -225,9 +234,34 @@ type createParts struct {
 	Park bool
 }
 
+// splitImageConfig is readSplitImageConfig through the agent's cache, by
+// the image's target digest. An index or manifest is content-addressed, so
+// the config it names for this client's platform never changes: a create
+// of an image this agent has created before reads none of the image's
+// blobs, which in split mode are six calls through the gate (the index,
+// the manifest and the config, each an Info and a Read). A tag moved to
+// another image has another target digest. Callers never change the
+// config they get, which other creates share (withImageConfigAnswer,
+// imageCommandOf).
+func (d *Driver) splitImageConfig(ctx context.Context, client *Client, image cntr.Image) (string, ocispec.Image, error) {
+	key := image.Target().Digest
+	if c, ok := d.imageConfigs.get(key); ok {
+		return c.digest, c.config, nil
+	}
+	cfgDigest, cfg, err := readSplitImageConfig(ctx, client, image)
+	if err != nil {
+		return "", cfg, err
+	}
+	if key != "" {
+		d.imageConfigs.put(key, splitConfig{digest: cfgDigest, config: cfg})
+	}
+	return cfgDigest, cfg, nil
+}
+
 // readSplitImageConfig reads image's config once, for the whole split
-// create: its digest (the agent's image-user cache key), its USER, and
-// what withImageConfigAnswer sets.
+// create: its digest (the agent's image-user cache key), its USER, its
+// layers' diff IDs (the snapshot's parent) and what withImageConfigAnswer
+// sets.
 func readSplitImageConfig(ctx context.Context, client *Client, image cntr.Image) (string, ocispec.Image, error) {
 	var cfg ocispec.Image
 	desc, err := image.Config(ctx)
@@ -282,7 +316,9 @@ func withImageConfigAnswer(cfg ocispec.Image, u *rootdpb.ImageUserAnswer) oci.Sp
 		if err := oci.WithEnv(own)(ctx, client, c, s); err != nil {
 			return err
 		}
-		s.Process.Args = append(config.Entrypoint, config.Cmd...)
+		// Clipped: the config is shared with other creates (the agent's
+		// cache), and append must never write into its Entrypoint's room.
+		s.Process.Args = append(slices.Clip(config.Entrypoint), config.Cmd...)
 		s.Process.Cwd = config.WorkingDir
 		if s.Process.Cwd == "" {
 			s.Process.Cwd = "/"
@@ -316,6 +352,38 @@ func (c *imageUserCache) put(key string, a *rootdpb.ImageUserAnswer) {
 		c.m = map[string]*rootdpb.ImageUserAnswer{}
 	}
 	c.m[key] = a
+}
+
+// splitConfig is one image's config as a split create reads it.
+type splitConfig struct {
+	digest string
+	config ocispec.Image
+}
+
+// imageConfigCache is the agent's own cache of image configs, by image
+// target digest (splitImageConfig): a fixed bound, cleared when full. A
+// config is a few kilobytes, so the bound keeps it to a few megabytes.
+type imageConfigCache struct {
+	mu sync.Mutex
+	m  map[digest.Digest]splitConfig
+}
+
+const maxImageConfigs = 512
+
+func (c *imageConfigCache) get(key digest.Digest) (splitConfig, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[key]
+	return v, ok
+}
+
+func (c *imageConfigCache) put(key digest.Digest, v splitConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil || len(c.m) >= maxImageConfigs {
+		c.m = map[digest.Digest]splitConfig{}
+	}
+	c.m[key] = v
 }
 
 // helperHostFiles are the helper's host files as the spec builder takes

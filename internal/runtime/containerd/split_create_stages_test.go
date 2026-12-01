@@ -11,8 +11,9 @@ import (
 )
 
 // TestSplitCreateRecordsItsSteps: a timed split create records the four
-// steps of its prepare back to back, inside containerd_split_prepare, and
-// the task's create and the F10 mark apart from the stages that hold them. These are what a live
+// steps of its prepare back to back, inside containerd_split_prepare; the
+// image lease before them, outside containerd_spec; the task's create and
+// the F10 mark apart from the stages that hold them. These are what a live
 // run reads to tell where a split create spends its time.
 func TestSplitCreateRecordsItsSteps(t *testing.T) {
 	r := newSplitCreateRig(t)
@@ -30,9 +31,9 @@ func TestSplitCreateRecordsItsSteps(t *testing.T) {
 		seen[st.Name] = st.DurMS
 	}
 	want := []string{
-		"containerd_image",
+		"containerd_image", "containerd_lease",
 		"containerd_split_config", "containerd_split_snapshot", "containerd_split_ready", "containerd_split_helper",
-		"containerd_split_prepare", "containerd_spec", "containerd_lease", "containerd_container",
+		"containerd_split_prepare", "containerd_spec", "containerd_container",
 		"containerd_new_task", "containerd_task", "containerd_create",
 		"containerd_oom_mark", "containerd_start",
 	}
