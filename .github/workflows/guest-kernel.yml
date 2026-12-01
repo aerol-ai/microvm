@@ -38,14 +38,17 @@ jobs:
       fail-fast: false
       matrix:
         # Two builds that share nothing but the tree: different runner
-        # images, different `make -j`.
+        # images, different `make -j` (all 4 CPUs, then 3). A build takes
+        # about 11 minutes on 4 CPUs; in a release it runs beside test and
+        # build, which took 15 minutes before the v0.7.7 release job could
+        # start.
         include:
           - n: 1
             runner: ubuntu-latest
             jobs: ""
           - n: 2
             runner: ubuntu-24.04
-            jobs: "2"
+            jobs: "3"
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
