@@ -176,6 +176,22 @@ func (p *Pool) Release(ctx context.Context, sandboxID string) error {
 	return p.st.ReleaseFirecrackerTapSlot(ctx, sandboxID)
 }
 
+// ReleaseOwnerPrefix returns every slot whose owner starts with prefix and
+// reports them, so the caller can remove their host TAP devices. The Nitro
+// parked pool frees its slots ("nitro-parked:<vm>") this way at boot. The
+// prefix must hold a ':' (store.ReleaseFirecrackerTapSlotsByOwnerPrefix).
+func (p *Pool) ReleaseOwnerPrefix(ctx context.Context, prefix string) ([]*Slot, error) {
+	raw, err := p.st.ReleaseFirecrackerTapSlotsByOwnerPrefix(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Slot, 0, len(raw))
+	for i := range raw {
+		out = append(out, slotFromStore(&raw[i]))
+	}
+	return out, nil
+}
+
 // Transfer re-keys a claimed slot from fromID to toID. Used by the
 // Firecracker warm-VMM pool: warm slots allocate TAPs under their pool slot id,
 // then a create transfers that same TAP to the sandbox id on warm hit.

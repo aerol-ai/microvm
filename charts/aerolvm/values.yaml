@@ -259,11 +259,19 @@ worker:
   # (nitro_enclaves.mempool on the kernel line); the preflight checks all
   # three. amd64 only for now. nitroMode: direct (the host can read a VM's
   # memory) or confidential (it cannot).
+  # nitroParkedPool (nitro only, off when empty): VMs each worker keeps
+  # booted ahead, per image and shape. A create of exactly that image,
+  # vcpus, memory and disk (no registry login, overlay or egress policy)
+  # takes one and skips the boot. Parked VMs count toward the machine's
+  # Nitro limits, and a real create ends them when it needs the room. For
+  # example:
+  #   - { image: "python:3.12-slim", vcpus: 1, memoryMB: 512, count: 2 }
   firecracker:
     enabled: false
     jailerUID: 990
     backend: kvm
     nitroMode: direct
+    nitroParkedPool: []
   # External storage in a create's mounts (S3, NFS, SSHFS, rclone; docs page
   # "External storage"). sandboxd runs each mount's helper (mount-s3,
   # rclone, sshfs) in the runtime container's group, below a mounts folder
