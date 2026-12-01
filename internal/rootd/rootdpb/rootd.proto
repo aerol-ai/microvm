@@ -364,6 +364,12 @@ message VersionResponse {
   // using the helper, and starts again to read the new one
   // (internal/rootclient). Unset by a helper older than this field.
   optional string cgroup_parent = 6;
+  // The helper reads EnsureTapRequest.host_mac: set by a helper that
+  // serves Firecracker's TAPs, from the release that added that field. An
+  // older helper refuses any request with a field it does not know
+  // (Unimplemented), so the agent sends host_mac only when this is set,
+  // and to an older helper sends the request without it.
+  bool tap_host_mac = 7;
 }
 
 message EnsureHostRequest {}
@@ -1058,8 +1064,9 @@ message EnsureTapRequest {
   // its own snapshot: the one its TAP had at the stop, which the saved
   // memory holds in the guest's ARP cache as its gateway's. Empty: the
   // kernel's. A locally administered unicast MAC, or the call is
-  // refused. A helper from before this field ignores it, and the TAP
-  // gets the kernel's MAC, as before.
+  // refused. A helper from before this field refuses a request that sets
+  // it (an unknown field), so the agent sets it only for a helper whose
+  // handshake sets VersionResponse.tap_host_mac.
   string host_mac = 3;
 }
 

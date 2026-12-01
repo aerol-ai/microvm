@@ -2,6 +2,7 @@ package rootclient
 
 import (
 	"context"
+	"errors"
 
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 )
@@ -37,14 +38,38 @@ func (c *Client) EnsureTap(ctx context.Context, name string) (*rootdpb.EnsureTap
 // 14b): the TAP's neighbor entry gets the MAC the snapshot froze, which
 // the helper works out from the snapshot's guest CID. An older helper,
 // whose handshake does not list the snapshot calls, would refuse the
-// field: it is not sent one (UnsupportedError). hostMAC, when not empty,
-// is the MAC the TAP's host end gets: a stopped VM's own, from its stop
-// (EnsureTapRequest.host_mac; a helper from before it ignores it).
+// field: it is not sent one (UnsupportedError).
+//
+// hostMAC, when not empty, is the MAC the TAP's host end gets: a stopped
+// VM's own, from its stop (EnsureTapRequest.host_mac). A helper older than
+// that field refuses any request that sets it, so it is sent only to a
+// helper whose handshake says it reads it (Info.TapHostMAC); an older one
+// gets the request without it, and the TAP the kernel's MAC, as before the
+// field. The start then works, with the old stall on the guest's first
+// connections, instead of failing until the helper is swapped too (agent
+// N with helper N-1). A helper a supervisor went back to answers the call
+// Unimplemented: the handshake is asked again, and the request sent again
+// without the MAC if the helper now running does not read it (EnsureTap
+// is safe to repeat).
 func (c *Client) EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32, hostMAC string) (*rootdpb.EnsureTapResponse, error) {
-	if err := c.Require(ctx, rootdpb.FeatureShareFirecrackerFiles); err != nil {
+	s, err := c.require(ctx, rootdpb.FeatureShareFirecrackerFiles)
+	if err != nil {
 		return nil, err
 	}
-	return call(ctx, c, rootdpb.FeatureEnsureTap, &rootdpb.EnsureTapRequest{Name: name, GuestCid: guestCID, HostMac: hostMAC}, rootdpb.RootHelperClient.EnsureTap)
+	ensure := func(mac string) (*rootdpb.EnsureTapResponse, error) {
+		return call(ctx, c, rootdpb.FeatureEnsureTap, &rootdpb.EnsureTapRequest{Name: name, GuestCid: guestCID, HostMac: mac}, rootdpb.RootHelperClient.EnsureTap)
+	}
+	if hostMAC == "" || !s.info.TapHostMAC {
+		return ensure("")
+	}
+	resp, err := ensure(hostMAC)
+	if err == nil || !errors.Is(err, ErrUnsupported) {
+		return resp, err
+	}
+	if s, rerr := c.require(ctx, rootdpb.FeatureShareFirecrackerFiles); rerr != nil || s.info.TapHostMAC {
+		return nil, err
+	}
+	return ensure("")
 }
 
 // ShareFirecrackerFiles has the helper link files sandboxd put in a VM's

@@ -127,6 +127,9 @@ type Info struct {
 	// CgroupParent is the parent the helper holds every sandbox's group
 	// to; empty from a helper older than the field.
 	CgroupParent string
+	// TapHostMAC: the helper reads EnsureTapRequest.host_mac. False from a
+	// helper older than the field, which refuses a request that sets it.
+	TapHostMAC bool
 }
 
 // HasHost reports whether the helper serves host kind k.
@@ -143,7 +146,7 @@ func (i Info) HasPart(part string) bool { return slices.Contains(i.Parts, part) 
 
 func infoOf(resp *rootdpb.VersionResponse) Info {
 	return Info{HelperVersion: resp.GetHelperVersion(), API: resp.GetApi(), Features: resp.GetFeatures(), Parts: resp.GetParts(),
-		Hosts: resp.GetHosts(), CgroupParent: resp.GetCgroupParent()}
+		Hosts: resp.GetHosts(), CgroupParent: resp.GetCgroupParent(), TapHostMAC: resp.GetTapHostMac()}
 }
 
 // UnsupportedError is a call or a helper this agent cannot use.

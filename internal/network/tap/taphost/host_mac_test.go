@@ -71,9 +71,10 @@ func TestValidHostMAC(t *testing.T) {
 		{"02:aa:bb:cc:dd:01", "02:aa:bb:cc:dd:01", true},
 		{" 06:F5:84:57:DE:5D\n", "06:f5:84:57:de:5d", true}, // sysfs, with its newline
 		{"02-aa-bb-cc-dd-01", "02:aa:bb:cc:dd:01", true},
-		{"00:16:3e:00:00:01", "", false},       // universally administered
-		{"03:aa:bb:cc:dd:01", "", false},       // multicast
-		{"00:00:00:00:00:00", "", false},       // zero
+		{"00:16:3e:00:00:01", "", false}, // universally administered
+		{"03:aa:bb:cc:dd:01", "", false}, // multicast
+		{"00:00:00:00:00:00", "", false},
+		{"ff:ff:ff:ff:ff:ff", "", false},       // broadcast       // zero
 		{"02:00:5e:10:00:00:00:01", "", false}, // eight bytes
 		{"not a mac", "", false},
 		{"", "", false},
