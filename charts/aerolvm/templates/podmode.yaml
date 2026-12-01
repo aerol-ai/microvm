@@ -1,0 +1,287 @@
+{{- if eq (include "aerolvm.installMode" .) "pod" }}
+{{- include "aerolvm.podModeChecks" . }}
+{{- $name := include "aerolvm.name" . }}
+{{- $p := .Values.podMode }}
+{{- $ns := $p.sandboxNamespace }}
+{{- $sa := include "aerolvm.podWorkerServiceAccount" . }}
+{{- $audit := ((.Values.audit | default dict).credentials | default dict).serviceAccount | default dict }}
+# Pod mode (install.mode: pod; plans/security-gaps-m1-m4.md §6, M4): the
+# worker is sandboxd alone, in a pod with no rights on its machine (Pod
+# Security restricted). Each sandbox is a pod of its own in {{ $ns }}.
+#
+# updateStrategy OnDelete, as in the default install: a chart upgrade never
+# replaces the worker pod. On an emptyDir state volume a new worker pod
+# starts with an empty database and removes the sandbox pods it no longer
+# knows; on a PersistentVolume it finds them again.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      {{- include "aerolvm.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aerolvm.selector" . | nindent 8 }}
+    spec:
+      {{- include "aerolvm.podWorkerPodSpec" . | nindent 6 }}
+---
+# The worker's own account, with the rights below and no others.
+{{- if $audit.create }}
+# It also carries the audit store's role (audit.credentials.serviceAccount),
+# as the default install's node account does: the worker pod has one
+# container, sandboxd.
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+  {{- if and $audit.create $audit.annotations }}
+  annotations:
+    {{- toYaml $audit.annotations | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+{{- if $p.createSandboxNamespace }}
+---
+# The sandbox pods' namespace. Pod Security baseline: no privileged pod, no
+# host path, no host network, no added capability outside baseline's list;
+# images that run as root still work. Nothing else runs here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+{{- end }}
+---
+# The worker's rights: pods in the sandbox namespace, and nothing else.
+# Each sandbox pod gets no service-account token (automount off), and the
+# worker never reads or writes a Secret or ConfigMap: what a sandbox needs
+# from it (the toolbox token, the env) goes over the pinned mTLS link.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, delete, get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}-worker
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- if $p.issuerDiscovery }}
+---
+# A sandbox pod proves who it is with a token the kubelet projects into it;
+# the worker checks it against the cluster's own service-account keys, read
+# from the API server's OIDC discovery document and /openid/v1/jwks
+# (internal/runtime/kubepod podidentity.go). Kubernetes lets every service
+# account read those two by default (this same ClusterRole, bound to
+# system:serviceaccounts); this binding keeps the worker's read where a
+# cluster removed that default. It grants nothing else: no TokenReview.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}-worker-issuer-discovery
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:service-account-issuer-discovery
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+---
+# Every pod in the sandbox namespace names one of the RuntimeClasses this
+# install offers (podMode.runtimeClasses), or it is refused: a pod made
+# there by anyone, the worker or not, never runs on the cluster's default
+# runtime by leaving the class out.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}-sandbox-runtime-class
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $ns }}
+    resourceRules:
+      # A pod's runtimeClassName cannot change once it is made.
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  validations:
+    - expression: {{ printf "has(object.spec.runtimeClassName) && object.spec.runtimeClassName in %s" (include "aerolvm.podAllowedClasses" .) | quote }}
+      message: {{ printf "AerolVM sandbox pods in %s must name one of the RuntimeClasses %s (podMode.runtimeClasses)" $ns (include "aerolvm.podAllowedClasses" . | fromJsonArray | join ", ") | quote }}
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}-sandbox-runtime-class
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}-sandbox-runtime-class
+  validationActions: [Deny]
+{{- if .Values.networkPolicy.enabled }}
+---
+# Sandbox traffic leaves from each sandbox pod's own address, and pod mode
+# has no firewall on the worker: this policy is the wall. Only the worker
+# reaches a sandbox pod, on toolboxd's ports (2280 health, 2281 the pinned
+# mTLS link). A sandbox reaches the cluster DNS and the internet, without
+# the private ranges (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16,
+# the cloud metadata address with it), worker.egressPrivateRanges and
+# worker.egressDenyFloor. Per-sandbox egress rules come with M4 PR 8; until
+# then a create that sets any is refused.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-sandboxes
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "aerolvm.selector" . | nindent 14 }}
+      ports:
+        - { protocol: TCP, port: 2280 }
+        - { protocol: TCP, port: 2281 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dns.podLabels | nindent 14 }}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              {{- range concat (.Values.worker.egressPrivateRanges | default list) (.Values.worker.egressDenyFloor | default list) }}
+              {{- if not (contains ":" .) }}
+              - {{ include "aerolvm.cidr" . }}
+              {{- end }}
+              {{- end }}
+    {{- with .Values.networkPolicy.extraEgressCIDRs }}
+    # Ranges opened on purpose (networkPolicy.extraEgressCIDRs).
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ include "aerolvm.cidr" . }}
+        {{- end }}
+    {{- end }}
+{{- end }}
+{{- $cert := $p.workerCertificate | default dict }}
+{{- if not $cert.existingSecret }}
+{{- /* The worker CA and the worker's certificate, made by the chart. The CA
+is kept across upgrades (its Secret is read back), so every running sandbox
+pod keeps trusting the worker; the worker's certificate is signed again at
+each install and upgrade, and sandboxd reads it again when the Secret
+changes. helm template and GitOps tools cannot read the Secret back and
+would make a new CA each time: give your own with
+podMode.workerCertificate there. */}}
+{{- $caName := printf "%s-worker-ca" $name }}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $caName }}
+{{- $ca := dict }}
+{{- if and $old $old.data (index $old.data "tls.crt") (index $old.data "tls.key") }}
+{{- $ca = buildCustomCert (index $old.data "tls.crt") (index $old.data "tls.key") }}
+{{- else }}
+{{- $ca = genCA (printf "%s pod-mode worker CA" $name) 3650 }}
+{{- end }}
+{{- $id := include "aerolvm.podWorkerID" . }}
+{{- $leaf := genSignedCert $id nil (list (printf "node:%s" $id)) 730 $ca }}
+---
+# The worker CA, with its key, so an upgrade can sign the worker's next
+# certificate. No pod mounts it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $caName }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $ca.Cert | b64enc }}
+  tls.key: {{ $ca.Key | b64enc }}
+---
+# The worker CA's certificate (public), which each sandbox pod mounts and
+# checks the worker against: toolboxd takes a call only from a certificate
+# this CA signed that names its worker (internal/podtrust).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aerolvm.podWorkerCAConfigMap" . }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+data:
+  ca.crt: |
+    {{- $ca.Cert | nindent 4 }}
+---
+# The worker's certificate (node:{{ $id }}), for client use, valid two
+# years; each helm upgrade signs a new one.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "aerolvm.podWorkerCertSecret" . }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $leaf.Cert | b64enc }}
+  tls.key: {{ $leaf.Key | b64enc }}
+{{- end }}
+{{- end }}

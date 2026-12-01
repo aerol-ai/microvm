@@ -1,4 +1,47 @@
-{{- if eq .Values.mode "cluster" -}}
+{{- if eq (include "aerolvm.installMode" .) "pod" -}}
+{{- $p := .Values.podMode -}}
+AerolVM is starting in {{ .Release.Namespace }} (pod mode): each sandbox is a pod of its own in
+{{ $p.sandboxNamespace }}, and the worker has no rights on its machine.
+
+1. Wait until the worker is ready (the first start pulls its image):
+
+   kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "aerolvm.name" . }}-0 --timeout=5m
+
+2. Reach the API from this machine:
+
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "aerolvm.name" . }} 21212:{{ .Values.service.port }}
+
+3. Read the API token, then point an SDK at http://127.0.0.1:21212 with it:
+
+   kubectl -n {{ .Release.Namespace }} get secret {{ include "aerolvm.tokenSecret" . }} -o jsonpath='{.data.SB_PAT_TOKEN}' | base64 -d
+
+Each RuntimeClass in podMode.runtimeClasses must exist, or creates of its
+runtime wait and fail:
+
+   kubectl get runtimeclass {{ include "aerolvm.podAllowedClasses" . | fromJsonArray | join " " }}
+
+The worker pod passes Pod Security restricted: label this namespace for it
+(pod-security.kubernetes.io/enforce=restricted).
+{{- if not $p.createSandboxNamespace }} Label {{ $p.sandboxNamespace }}
+pod-security.kubernetes.io/enforce=baseline.
+{{- end }}
+{{- if not ($p.workerCertificate | default dict).existingSecret }}
+
+The worker's certificate is signed again at each helm upgrade and lasts two
+years: upgrade the release before then. Its CA is kept in Secret
+{{ include "aerolvm.name" . }}-worker-ca; deleting it makes every running sandbox refuse the worker.
+{{- end }}
+
+Upgrading: a chart upgrade never restarts the worker pod. To move sandboxd
+to a new image, change its container in place; it restarts with its
+database, and the sandbox pods keep running:
+
+   kubectl -n {{ .Release.Namespace }} set image pod/{{ include "aerolvm.name" . }}-0 agent=<image>
+
+Deleting the worker pod loses its database on the default emptyDir state
+volume, and the next worker removes every sandbox pod; put
+worker.stateVolume on a PersistentVolume to keep them.
+{{- else if eq .Values.mode "cluster" -}}
 {{- $enterprise := (.Values.enterprise | default dict).enabled -}}
 AerolVM is starting in {{ .Release.Namespace }} (cluster mode{{ if $enterprise }}, enterprise mode on{{ end }}). The operator builds
 the cluster: the first server, the other servers, then gateways and workers.

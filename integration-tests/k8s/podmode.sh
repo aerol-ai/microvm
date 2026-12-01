@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# podmode.sh: the Helm chart's pod mode (install.mode: pod;
+# plans/security-gaps-m1-m4.md §6, M4 PR 7) on a local kind cluster. It
+# installs the chart, then uses one sandbox through the API the way an SDK
+# would, and checks the walls around it.
+#
+#   kind create cluster --name aerolvm-podmode --kubeconfig /path/to/kubeconfig
+#   AEROL_KIND_CLUSTER=aerolvm-podmode KUBECONFIG=/path/to/kubeconfig \
+#     integration-tests/k8s/podmode.sh
+#
+# The image: AEROL_PODMODE_IMAGE_TAG=<tag> uses ghcr.io/aerol-ai/aerolvm:<tag>
+# from Docker (make k8s-dev builds it). Without it, this builds
+# a small image with what pod mode runs and nothing else: sandboxd (in a
+# golang container, as scripts/k8s-dev.sh builds it, for its glibc) and
+# toolboxd, at the release image's paths. AEROL_PODMODE_GO_IMAGE names the
+# golang image (default golang:1.26), run for the kind node's platform.
+#
+# What it does:
+#   - a namespace with Pod Security "restricted" for the release, and the
+#     chart in pod mode there, runc allowed (kind has no gVisor);
+#   - Pod Security baseline and the admission policy refuse a privileged
+#     pod and pods without an allowed RuntimeClass in the sandbox namespace;
+#   - the worker's service account can manage pods there and nothing else;
+#   - through the API: create (timed), exec, the create's env in the
+#     sandbox and not in its pod spec, stop (the pod goes), start (a new
+#     pod), a helm upgrade (the CA stays, the worker's certificate is new),
+#     a worker restart (the running sandbox still answers, over a link
+#     proved again with the new certificate), the NetworkPolicy (the
+#     sandbox reaches DNS, not a private address), destroy twice;
+#   - helm uninstall, and nothing left.
+# AEROL_PODMODE_KEEP=1 keeps the install for a look afterwards. Exits 0 when
+# every step passed. It refuses any cluster but a local kind one.
+# Each step reads the result of the test just before it.
+# shellcheck disable=SC2319
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+cluster="${AEROL_KIND_CLUSTER:-aerolvm-podmode}"
+kc="${KUBECONFIG:?set KUBECONFIG to the kubeconfig file of the kind cluster}"
+helm="${HELM:-helm}"
+release=podmode
+ns=aerolvm-podmode
+sns=aerolvm-podmode-sandboxes
+sandbox_image="${AEROL_PODMODE_SANDBOX_IMAGE:-busybox:1.36.1}"
+
+if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
+  echo "podmode.sh: no kind cluster named $cluster; it runs only on a local kind cluster" >&2
+  exit 2
+fi
+k() { kubectl --kubeconfig "$kc" --context "kind-$cluster" "$@"; }
+h() { "$helm" --kubeconfig "$kc" --kube-context "kind-$cluster" "$@"; }
+now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
+
+# The image.
+if [[ -n "${AEROL_PODMODE_IMAGE_TAG:-}" ]]; then
+  registry=ghcr.io/aerol-ai
+  tag="$AEROL_PODMODE_IMAGE_TAG"
+  kind load docker-image --name "$cluster" "$registry/aerolvm:$tag" >/dev/null
+else
+  case "$(docker info --format '{{.Architecture}}')" in
+    aarch64 | arm64) arch=arm64 ;;
+    x86_64 | amd64) arch=amd64 ;;
+    *) echo "podmode.sh: unknown Docker architecture" >&2; exit 2 ;;
+  esac
+  registry=aerolvm.local
+  tag="podmode-$(date +%s)"
+  dist="$ROOT/dist/podmode"
+  mkdir -p "$dist/image" "$dist/go-build"
+  echo "== build sandboxd and toolboxd (linux/$arch)"
+  (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$dist/image/toolboxd" ./cmd/toolboxd)
+  docker run --rm --platform "linux/$arch" --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOPATH=/tmp/go -e GOMODCACHE=/go/pkg/mod \
+    -e GOCACHE=/tmp/go-build -e GOTOOLCHAIN=auto -e CGO_ENABLED=1 \
+    -v "$ROOT":/src -v "$(go env GOMODCACHE)":/go/pkg/mod -v "$dist/go-build":/tmp/go-build -v "$dist/image":/out -w /src \
+    "${AEROL_PODMODE_GO_IMAGE:-golang:1.26}" go build -buildvcs=false -trimpath -o /out/sandboxd ./cmd/sandboxd
+  # The release image's base and paths (packaging/images/aerolvm.Dockerfile).
+  cat >"$dist/image/Dockerfile" <<'EOF'
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+COPY sandboxd toolboxd /usr/local/bin/
+ENTRYPOINT ["/usr/local/bin/sandboxd"]
+EOF
+  docker build -q -t "$registry/aerolvm:$tag" "$dist/image" >/dev/null
+  kind load docker-image --name "$cluster" "$registry/aerolvm:$tag" >/dev/null
+fi
+docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
+kind load docker-image --name "$cluster" "$sandbox_image" >/dev/null
+
+failed=0
+step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; failed=1; fi; }
+
+# RuntimeClass is cluster-wide: one named runc that was already there is
+# used as it is, and left in place at the end.
+made_runtimeclass=0
+if ! k get runtimeclass runc >/dev/null 2>&1; then
+  printf 'apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata: {name: runc}\nhandler: runc\n' | k apply -f - >/dev/null
+  made_runtimeclass=1
+fi
+# A RuntimeClass that exists but the install does not offer: Kubernetes'
+# own RuntimeClass check would refuse one that does not exist first.
+unoffered=podmode-not-offered
+printf 'apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata: {name: %s}\nhandler: runc\n' "$unoffered" | k apply -f - >/dev/null
+pf=""
+# shellcheck disable=SC2329 # called from the EXIT trap below
+cleanup() {
+  [[ -n "$pf" ]] && kill "$pf" 2>/dev/null || true
+  if [[ "$failed" != 0 ]]; then
+    echo "== the worker's log"
+    k -n "$ns" logs "$release-0" --tail=60 2>&1 || true
+  fi
+  [[ "${AEROL_PODMODE_KEEP:-}" == 1 ]] && return 0
+  h uninstall "$release" -n "$ns" --wait >/dev/null 2>&1 || true
+  k delete namespace "$ns" "$sns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  k delete runtimeclass "$unoffered" --ignore-not-found >/dev/null 2>&1 || true
+  if [[ "$made_runtimeclass" == 1 ]]; then
+    k delete runtimeclass runc --ignore-not-found >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+echo "== install (pod mode) in $ns, Pod Security restricted"
+k create namespace "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null
+k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
+flags=(--set install.mode=pod --set podMode.sandboxNamespace="$sns"
+  --set podMode.runtimeClasses.docker=runc --set podMode.runtimeClasses.gvisor=null --set podMode.allowRunc=true
+  --set image.registry="$registry" --set image.tag="$tag" --set image.pullPolicy=Never
+  --set worker.agent.resources.requests.cpu=250m --set worker.agent.resources.limits.cpu=250m
+  --set worker.agent.resources.requests.memory=512Mi --set worker.agent.resources.limits.memory=512Mi)
+t0=$(now_ms)
+h upgrade --install "$release" "$ROOT/charts/aerolvm" -n "$ns" "${flags[@]}" >/dev/null
+for _ in $(seq 1 30); do k -n "$ns" get pod "$release-0" >/dev/null 2>&1 && break; sleep 1; done
+if ! k -n "$ns" wait --for=condition=Ready "pod/$release-0" --timeout=3m >/dev/null; then
+  k -n "$ns" describe pod "$release-0" | tail -n 20
+  k -n "$ns" logs "$release-0" --tail=40 || true
+  step "the worker starts in a restricted namespace" 1 "not ready"
+  exit 1
+fi
+step "the worker starts in a restricted namespace ($(($(now_ms) - t0)) ms from helm install to Ready)" 0
+# From here on a failed step is reported, and the next one runs.
+set +e
+
+echo "== the sandbox namespace's walls"
+pod_yaml() { # name, RuntimeClass ("" for none), container securityContext ("" for none)
+  printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: %s}\nspec:\n' "$1" "$sns"
+  [[ -n "$2" ]] && printf '  runtimeClassName: %s\n' "$2"
+  printf '  containers:\n    - name: c\n      image: %s\n' "$sandbox_image"
+  [[ -n "$3" ]] && printf '      securityContext: %s\n' "$3"
+  return 0
+}
+refused() { # what, wanted words, pod yaml args...
+  local what="$1" want="$2" out rc=0
+  shift 2
+  if out="$(pod_yaml "$@" | k apply --dry-run=server -f - 2>&1)"; then rc=1; fi
+  grep -q "$want" <<<"$out" || rc=1
+  step "$what" "$rc" "$out"
+}
+refused "Pod Security baseline refuses a privileged pod" "violates PodSecurity" privileged runc '{privileged: true}'
+refused "the admission policy refuses a pod with no RuntimeClass" "RuntimeClasses" no-class "" ""
+refused "the admission policy refuses a RuntimeClass the install does not offer" "RuntimeClasses" other-class "$unoffered" ""
+out="$(pod_yaml offered runc "" | k apply --dry-run=server -f - 2>&1)" && rc=0 || rc=1
+step "a pod with an offered RuntimeClass is admitted" "$rc" "$out"
+
+as="system:serviceaccount:$ns:$release-worker"
+can() { k auth can-i --as="$as" "$@" 2>/dev/null || true; }
+rbac=""
+for v in create delete get list watch; do [[ "$(can "$v" pods -n "$sns")" == yes ]] || rbac="$rbac $v-pods"; done
+for denied in "update pods -n $sns" "patch pods -n $sns" "create pods --subresource=exec -n $sns" "get secrets -n $sns" "get configmaps -n $sns" \
+  "create pods -n $ns" "get secrets -n $ns" "list pods -n default" "list nodes" "create tokenreviews" "create serviceaccounts/token -n $ns"; do
+  # shellcheck disable=SC2086 # the words are kubectl's arguments
+  [[ "$(can $denied)" == no ]] || rbac="$rbac [$denied]"
+done
+[[ -z "$rbac" ]]; step "the worker's account: pods create, delete, get, list, watch in $sns, and nothing else" $? "$rbac"
+
+echo "== one sandbox through the API"
+port="${AEROL_PODMODE_PORT:-31219}"
+start_pf() {
+  # kubectl itself, not the k function: $! must be kubectl's PID, or the
+  # kill below would leave it holding the port.
+  kubectl --kubeconfig "$kc" --context "kind-$cluster" -n "$ns" port-forward "pod/$release-0" "$port:21212" >/dev/null 2>&1 &
+  pf=$!
+  for _ in $(seq 1 30); do
+    kill -0 "$pf" 2>/dev/null || return 1
+    curl -sf -o /dev/null "http://127.0.0.1:$port/ready" && return 0
+    sleep 1
+  done
+  return 1
+}
+start_pf || { step "port-forward to the worker on $port" 1 "is the port in use?"; exit 1; }
+api="http://127.0.0.1:$port/v1"
+token="$(k -n "$ns" get secret "$release-api-token" -o jsonpath='{.data.SB_PAT_TOKEN}' | base64 -d)"
+auth="Authorization: Bearer $token"
+j() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+create() {
+  curl -s -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes" -d "$1"
+}
+run() { # sandbox, shell command
+  local body
+  body="$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1]}))' "$2")"
+  curl -s -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body"
+}
+canary="env-canary-podmode-$RANDOM"
+t0=$(now_ms)
+out="$(create '{"image":"'"$sandbox_image"'","cpu":0.25,"memory_mb":128,"container_command":["sleep","3600"],"env":{"PM_CANARY":"'"$canary"'"}}')"
+create_ms=$(($(now_ms) - t0))
+id="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
+engine="$(j "d.get('engine')" <<<"$out" 2>/dev/null || true)"
+[[ -n "$id" && "$engine" == kubepod ]]; step "create: engine kubepod, $id, $create_ms ms" $? "$out"
+
+out="$(run "$id" 'echo pod-mode-hello')"
+grep -q pod-mode-hello <<<"$out"; step "exec through the API (the pinned mTLS link)" $? "$out"
+# shellcheck disable=SC2016 # the sandbox's shell expands it
+out="$(run "$id" 'echo $PM_CANARY')"
+grep -q "$canary" <<<"$out"; step "the create's env is in the sandbox" $? "$out"
+spec="$(k -n "$sns" get pod "$id" -o json)"
+leak=0
+grep -q -e "$canary" -e SB_TOOLBOX_TOKEN <<<"$spec" && leak=1
+step "the pod spec holds neither the env nor a toolbox token" "$leak" "found in the spec"
+rc="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["spec"]; print(s.get("runtimeClassName",""), s.get("automountServiceAccountToken"))' <<<"$spec")"
+[[ "$rc" == "runc False" ]]; step "the pod names its RuntimeClass and gets no API token ($rc)" $? "$rc"
+
+code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/stop")"
+gone="$(k -n "$sns" get pod "$id" -o name 2>&1 || true)"
+[[ "$code" == 200 && "$gone" == *NotFound* ]]; step "stop: the pod is deleted" $? "$code $gone"
+t0=$(now_ms)
+code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/start")"
+start_ms=$(($(now_ms) - t0))
+out="$(run "$id" 'echo after-start')"
+[[ "$code" == 200 ]] && grep -q after-start <<<"$out"; step "start: a new pod, $start_ms ms, exec works" $? "$code $out"
+
+echo "== upgrade: the CA stays, the worker gets a new certificate"
+ca_before="$(k -n "$sns" get configmap "$release-worker-ca" -o jsonpath='{.data.ca\.crt}')"
+cert_before="$(k -n "$ns" get secret "$release-worker-cert" -o jsonpath='{.data.tls\.crt}')"
+h upgrade "$release" "$ROOT/charts/aerolvm" -n "$ns" "${flags[@]}" >/dev/null
+ca_after="$(k -n "$sns" get configmap "$release-worker-ca" -o jsonpath='{.data.ca\.crt}')"
+cert_after="$(k -n "$ns" get secret "$release-worker-cert" -o jsonpath='{.data.tls\.crt}')"
+[[ -n "$ca_before" && "$ca_before" == "$ca_after" && "$cert_before" != "$cert_after" ]]
+step "helm upgrade keeps the worker CA and signs a new worker certificate" $? ""
+# The kubelet brings the Secret's new content into the worker pod.
+new_cert="$(base64 -d <<<"$cert_after")"
+synced=1
+for _ in $(seq 1 90); do
+  [[ "$(k -n "$ns" exec "$release-0" -- cat /etc/aerolvm/worker-cert/tls.crt 2>/dev/null)" == "$new_cert" ]] && { synced=0; break; }
+  sleep 2
+done
+step "the worker pod sees the new certificate" "$synced" "the mounted file did not change"
+
+echo "== worker restart: the sandbox keeps running"
+restarts="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+now="$restarts"
+k -n "$ns" exec "$release-0" -- /bin/sh -c 'kill 1' >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do
+  now="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+  [[ "$now" != "$restarts" ]] && break
+  sleep 1
+done
+k -n "$ns" wait --for=condition=Ready "pod/$release-0" --timeout=2m >/dev/null
+kill "$pf" 2>/dev/null
+wait "$pf" 2>/dev/null
+start_pf
+out="$(run "$id" 'echo after-worker-restart')"
+grep -q after-worker-restart <<<"$out"
+step "after a worker restart (restarts $restarts -> $now) the running sandbox answers, proved again with the new certificate" $? "$out"
+
+echo "== the sandbox's NetworkPolicy"
+worker_ip="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.podIP}')"
+# The worker answers /ready (its readiness probe): a refused or answered
+# request would mean the packets got through; only a timeout is the policy.
+out="$(run "$id" "wget -q -T 3 -O- http://$worker_ip:21212/ready 2>&1 && echo REACHED")"
+grep -q "timed out" <<<"$out" && ! grep -q REACHED <<<"$out"
+step "the sandbox cannot reach a private address (the worker's API, $worker_ip:21212: the request times out)" $? "$out"
+# The control: the same request from a pod outside the sandbox namespace
+# (no policy there) is answered, so the timeout above is the policy's.
+k apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: podmode-probe, namespace: $ns}
+spec:
+  restartPolicy: Never
+  securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+  containers:
+    - name: probe
+      image: $sandbox_image
+      command: [wget, -q, -T, "3", -O-, "http://$worker_ip:21212/ready"]
+      securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+EOF
+k -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded pod/podmode-probe --timeout=60s >/dev/null 2>&1
+step "control: from the release namespace the worker's API answers" $? "$(k -n "$ns" logs podmode-probe 2>&1 | tail -2)"
+k -n "$ns" delete pod podmode-probe --wait=false >/dev/null 2>&1
+out="$(run "$id" 'nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1 && echo RESOLVED || echo NODNS')"
+grep -q RESOLVED <<<"$out"; step "the sandbox reaches the cluster DNS" $? "$out"
+
+echo "== more creates, for the numbers"
+times="$create_ms"
+for n in 2 3; do
+  t0=$(now_ms)
+  out="$(create '{"image":"'"$sandbox_image"'","cpu":0.25,"memory_mb":128,"container_command":["sleep","3600"]}')"
+  ms=$(($(now_ms) - t0))
+  extra="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
+  [[ -n "$extra" ]]; step "create $n: $extra, $ms ms" $? "$out"
+  times="$times $ms"
+  [[ -n "$extra" ]] && curl -s -o /dev/null -H "$auth" -X DELETE "$api/sandboxes/$extra"
+done
+echo "creates (ms): $times"
+
+code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$id")"
+code2="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$id")"
+[[ ( "$code" == 200 || "$code" == 204 ) && "$code2" == 404 ]]; step "destroy, then again ($code, $code2)" $? ""
+left=""
+for _ in $(seq 1 30); do
+  left="$(k -n "$sns" get pods -o name 2>&1)"
+  [[ -z "$left" ]] && break
+  sleep 1
+done
+[[ -z "$left" ]]; step "no sandbox pods left" $? "$left"
+exit "$failed"
