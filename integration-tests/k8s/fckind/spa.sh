@@ -37,7 +37,8 @@ proof_spa() {
 }
 
 # spa_cpu prints a worker pod container's CPU limit and counters, read from
-# the kind node's cgroup files (the agent image has no shell to exec):
+# the kind node's cgroup files (one way for every container, and no process
+# exec'd into the container it measures):
 # "max=<quota>/<period> usage_usec=N nr_periods=N nr_throttled=N
 # throttled_usec=N", or "unknown". The chart caps the agent (sandboxd) at
 # worker.agent.resources (500m by default), a host install not at all: the
