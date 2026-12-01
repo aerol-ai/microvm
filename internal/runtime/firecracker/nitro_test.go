@@ -544,7 +544,79 @@ func TestNitroStopFailures(t *testing.T) {
 		if !f.vmm.shutdown || f.vmm.cleaned {
 			t.Fatalf("VM ended %v, run folder cleaned %v; want ended and kept", f.vmm.shutdown, f.vmm.cleaned)
 		}
+		// Ended, not gone: reconcile must not reap it, and Destroy can
+		// still find its run folder.
+		if st, err := f.driver.Inspect(ctx, "sb-s"); err != nil || st == nil || st.Status != models.SandboxStatusStopped {
+			t.Fatalf("Inspect after the failed copy = %+v, %v; want stopped", st, err)
+		}
+		if list, _ := f.driver.ListManaged(ctx); list["sb-s"] == nil || list["sb-s"].Status != models.SandboxStatusStopped {
+			t.Fatalf("ListManaged = %+v; want sb-s stopped", list)
+		}
+		if _, ok := f.driver.vmms["sb-s"]; !ok {
+			t.Fatal("the ended VM was forgotten before its disks were kept")
+		}
+		// The disk is fixed: a retried stop keeps the disks, with no VM
+		// to freeze, and forgets the VM.
+		if err := os.Remove(base); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.driver.Stop(ctx, "sb-s"); err != nil {
+			t.Fatalf("retried Stop: %v", err)
+		}
+		if m, err := f.driver.readSandboxSnapshotManifest("sb-s"); err != nil || !m.Cold || m.MemSizeMib != 256 {
+			t.Fatalf("after the retry: manifest %+v, %v", m, err)
+		}
+		if _, ok := f.driver.vmms["sb-s"]; ok || !f.vmm.cleaned {
+			t.Fatalf("after the retry the VM is still recorded or its run folder kept")
+		}
 	})
+}
+
+// A stop/start cycle leaves a stopped folder behind. A later Stop whose copy
+// fails must not let a retry, or the next Start, pick up those older disks
+// (review of #1497): the old folder goes before the VM ends.
+func TestNitroStopNeverHandsBackOlderDisks(t *testing.T) {
+	f := newDriverFixture(t)
+	nitroStopped(t, f, "sb-cycle")
+	ctx := context.Background()
+	env := func(context.Context) (map[string]string, error) { return nil, nil }
+	if _, err := f.driver.StartWithIdentityEnv(ctx, "sb-cycle", "sb-cycle", "tok", env); err != nil {
+		t.Fatal(err)
+	}
+	// The running VM writes something newer than the kept disk.
+	if err := os.WriteFile(filepath.Join(f.vmm.runDir, rootfsFileName), []byte("newer disk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base, err := f.driver.sandboxSnapshotBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Copies into a new folder fail (the base is read-only); removing the
+	// old folder still works.
+	if err := os.Chmod(base, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(base, 0o755) })
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only folder")
+	}
+	if err := f.driver.Stop(ctx, "sb-cycle"); err == nil {
+		t.Fatal("the stop's copy failed, but Stop succeeded")
+	}
+	if err := f.driver.Stop(ctx, "sb-cycle"); err == nil {
+		t.Fatal("a retried Stop succeeded without keeping the newer disk")
+	}
+	if _, err := f.driver.readSandboxSnapshotManifest("sb-cycle"); err == nil {
+		t.Fatal("the earlier stop's folder is still there for a Start to boot")
+	}
+	_ = os.Chmod(base, 0o755)
+	if err := f.driver.Stop(ctx, "sb-cycle"); err != nil {
+		t.Fatalf("Stop once the disk works: %v", err)
+	}
+	_, _, _, kept, _, _ := f.driver.sandboxSnapshotPaths("sb-cycle")
+	if b, err := os.ReadFile(kept); err != nil || string(b) != "newer disk" {
+		t.Fatalf("kept disk = %q, %v; want the newer one", b, err)
+	}
 }
 
 // StartWithIdentityEnv checks the reference names the sandbox, on either
