@@ -201,6 +201,7 @@ At the end of the install, the stack did these checks:
 - It created a gVisor sandbox, ran a command in it, and deleted it. If that failed, the stack failed.
 - It ran `aerolvm k8s verify`, the [security check](/kubernetes/security/#check-a-live-install). Its result is the **InstallCheck** output: `passed`, or `failed` with where to read why. A failed check does not fail the stack.
 - With **Firecracker VMs on AWS Nitro** on, it also created one `firecracker-nitro` sandbox. **InstallCheck** then ends with `a firecracker-nitro sandbox ran`, or `failed` with where to read why. This check does not fail the stack either.
+- With **Firecracker VMs with nested virtualization** on, `aerolvm k8s verify` also checked the network walls from inside a Firecracker VM. Its result is part of **InstallCheck**.
 
 The stack skips one check: image signatures, because it has no `cosign`. To run every check, install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and run:
 

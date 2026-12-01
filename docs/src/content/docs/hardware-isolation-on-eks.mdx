@@ -25,6 +25,77 @@ That matters on Amazon EKS. KVM needs a bare-metal machine, or one with nested v
 
 A node offers `firecracker` or `firecracker-nitro`, never both. Nitro nodes still run gVisor sandboxes next to their VMs.
 
+## KVM with nested virtualization, or Nitro
+
+On EKS there are two ways to get a VM wall without metal machines. Both run Firecracker. They differ in what holds the wall, and in what the VM can do.
+
+- **KVM with nested virtualization** (`firecracker`). The node is an ordinary Intel machine, such as an `m8i.xlarge`, launched with nested virtualization turned on. That one launch setting gives the node KVM, so Firecracker runs as it does on metal, one layer down.
+- **Nitro** (`firecracker-nitro`). The node is launched with Nitro Enclaves turned on, and AWS Nitro holds the wall instead of KVM.
+
+| | KVM with nested virtualization | Nitro |
+|---|---|---|
+| Runtime | `firecracker` | `firecracker-nitro` |
+| EKS machines | Intel m7i, c7i, r7i, m8i, c8i or r8i. The one-click stack uses m8i. | x86 M5 to M9, C5 to C9 or R5 to R9, `xlarge` or bigger |
+| Node setup | One launch setting. No reboot. | Nitro Enclaves at launch, a memory pool, and one reboot |
+| Create from an image | About 1.6 s | About 1.1 s |
+| Create from a template | About 90 ms, or about 75 ms from the warm pool | No templates |
+| Stop | Saves the whole VM, memory too | Keeps the disk; a start boots again |
+| Moves to another node | With its memory | No |
+| How many VMs | As many as the memory holds | At most 5 per vCPU, at least 256 MiB each |
+| Extra cost | An m8i costs about 5% more than an m7i | None, but the memory pool is set aside for VMs |
+| Hides VM memory from the machine | No | Yes, with `nitroMode: confidential` |
+
+The times are medians from our tests, measured on the node: an `m8i.xlarge` with nested virtualization, and an `m7i.xlarge` for Nitro.
+
+- **Choose KVM with nested virtualization** when you want everything Firecracker does on metal: [templates](/firecracker-templates/), the warm pool, a stop that keeps memory, and moves. Creates from a template are the fastest of any VM option here.
+- **Choose Nitro** when your machine types cannot use nested virtualization, such as AMD machines or Intel ones older than the 7th generation. Choose it too when the machine must not be able to read a VM's memory.
+
+A machine has one or the other: AWS does not allow nested virtualization and Nitro Enclaves on the same machine. And in a cluster, every worker pool shares one Firecracker setting, so a cluster runs one of the two. Both run gVisor sandboxes next to their VMs.
+
+### Turn on KVM with nested virtualization in the one-click EKS stack
+
+The [one-click EKS stack](/kubernetes/eks/) has a setting for it. It is off by default.
+
+1. Set **Firecracker VMs with nested virtualization** to `Enabled`. From the AWS CLI, add `ParameterKey=NestedVirtSandboxes,ParameterValue=Enabled` to `--parameters`.
+2. Pick an **AerolVM version** newer than 0.7.7. The stack checks this first, before it buys any machine.
+3. Leave **Firecracker VMs on AWS Nitro** at `Disabled`. Turn on one of the two, never both.
+
+Then every worker machine is the m8i of the size you picked, with nested virtualization on. The stack's worker pool, `firecracker-kvm`, runs both gVisor and `firecracker` sandboxes, and keeps 4 VMs ready for each template. To use them, make a [template](/firecracker-templates/) and create sandboxes from it. At the end, `aerolvm k8s verify` also checks the network walls from inside a Firecracker VM. Its result is in the stack's **InstallCheck** output.
+
+Choose it when you create the stack. Changing it later replaces every worker machine.
+
+### Turn on KVM with nested virtualization in your own EKS cluster
+
+Launch the worker machines with nested virtualization on. In a Karpenter `EC2NodeClass`, add one line to the [production install's](/kubernetes/production/#karpenter) worker class. Karpenter 1.15.1 has it, and then buys only machine types that support it:
+
+```yaml title="EC2NodeClass (part)"
+spec:
+  cpuOptions: { nestedVirtualization: enabled }
+```
+
+Then turn on Firecracker and its warm pool, and give the pool both runtimes:
+
+```yaml title="values-kvm.yaml"
+worker:
+  firecracker:
+    enabled: true
+    warmPool: { depth: 4 }
+cluster:
+  workerPools:
+    - name: firecracker-kvm
+      runtimes: [gvisor, firecracker]
+      nodeSelector: { aerolvm.io/pool: firecracker-kvm }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 4, memoryGiB: 16 }
+      minWorkers: 3
+      maxWorkers: 6
+      headroomPercent: 15
+      provisioner: karpenter
+      maxMachineAge: 720h
+```
+
+Use one machine type per pool. A VM's saved memory moves only between machines with the same CPU. Each worker checks for `/dev/kvm` before it starts. On a machine without it, the worker's state is `Failed`, and its `AerolNode` says why.
+
 ## Create a sandbox
 
 Ask for `runtime: "firecracker-nitro"`. Give it at least 256 MiB of memory, as an even number. Without a size it gets 1 GiB.
