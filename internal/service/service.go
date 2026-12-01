@@ -3424,6 +3424,9 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		}
 	}
 
+	// svc_persist as on the container path: the row, its domains and the
+	// read back. Timer reads only.
+	persistStart := time.Now()
 	sandbox.OwnerRef = s.ownerRefForCreateOrRecreate(ctx, idOverride)
 	if err := s.persistSandboxCreate(ctx, sandbox); err != nil {
 		_ = s.deleteSandboxPublicRoutes(rollback.Context(), sandbox)
@@ -3474,6 +3477,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		return nil, err
 	}
 	stored.AuditIncarnationID = sandbox.AuditIncarnationID
+	createtiming.From(ctx).RecordStage("svc_persist", time.Since(persistStart))
 	return &models.CreateSandboxResponse{
 		Sandbox:       *stored,
 		SSHPrivateKey: privateKeyPEM,

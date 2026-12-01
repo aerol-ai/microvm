@@ -148,7 +148,15 @@ func (d *Driver) tryAcquireWarm(
 			req.TemplateID)
 	}
 
+	// Each step of the claim is a stage of its own (fc_warm_* and
+	// fc_register here; fc_env and fc_adopt in their helpers): in a
+	// Kubernetes worker pod the claim spent ~46 ms outside the stages it
+	// had, against ~9 ms on a host (M2 (a), runs m2a-pod-1202 and
+	// m2-spa-fix-1126). Timer reads only.
+	timing := createtiming.From(ctx)
+	stepStart := time.Now()
 	slot, handle, err := d.warmPool.AcquireWithHandle(ctx, req.TemplateID, sandboxID, time.Now().UTC())
+	timing.RecordStage("fc_warm_acquire", time.Since(stepStart))
 	if err != nil {
 		if errors.Is(err, vmmpool.ErrNoLoadedSlot) {
 			// Empty pool — fall through to cold spawn. Not an error
@@ -166,7 +174,9 @@ func (d *Driver) tryAcquireWarm(
 		"slot_id", slot.ID, "api_socket", slot.APISocket,
 		"vsock_cid", slot.VsockCID)
 
+	stepStart = time.Now()
 	transferredSlot, err := d.pool.Transfer(ctx, slot.ID, sandboxID, time.Now().UTC())
+	timing.RecordStage("fc_warm_transfer", time.Since(stepStart))
 	if err == nil && transferredSlot == nil {
 		// Defensive: the TapPool contract returns a slot on success, but a
 		// nil/nil answer must still roll back — returning without cleanup
@@ -248,6 +258,7 @@ func (d *Driver) tryAcquireWarm(
 		}
 		warmDir = stage
 	}
+	stepStart = time.Now()
 	warmOverlayPath := overlayPath
 	// warmOverlayInChroot: a split claim with no overlay of its own takes
 	// the placeholder the refill moved in, unwritten as the VM never ran.
@@ -279,6 +290,9 @@ func (d *Driver) tryAcquireWarm(
 			return nil, false, fmt.Errorf("firecracker runtime: overlay placeholder alloc (warm): %w", err)
 		}
 	}
+
+	timing.RecordStage("fc_warm_overlay", time.Since(stepStart))
+	stepStart = time.Now()
 
 	// Construct a REST client against the warm slot's live API socket.
 	// The pool already loaded the snapshot; this client only issues the
@@ -331,7 +345,7 @@ func (d *Driver) tryAcquireWarm(
 		}
 	}
 
-	timing := createtiming.From(ctx)
+	timing.RecordStage("fc_warm_drives", time.Since(stepStart))
 	// The create's CIDR egress policy on the slot's guest IP, before the
 	// VM first runs (see the eligibility check above). No policy: nothing
 	// runs and no stage is recorded.
@@ -428,10 +442,12 @@ func (d *Driver) tryAcquireWarm(
 	// sampler metrics (and Destroy's eventual Unregister(sandboxID)) need
 	// to follow the sandbox. The pid is unchanged — same firecracker
 	// process. The run dir stays the pool's.
+	stepStart = time.Now()
 	d.rssUnregister(slot.ID)
 	// The pool warms only templates whose record matches this node (the
 	// daemon's template lister), so the VM booted with this node's setting.
 	d.register(sandboxID, client, wrapped, slot.VsockCID, false, d.hostNestedVirt())
+	timing.RecordStage("fc_register", time.Since(stepStart))
 
 	committed = true
 	// A create served by a paused VMM from the pool is warm (O1).

@@ -23,13 +23,55 @@ proof_spa() {
     return
   fi
   say "worker: $($k get pod $pod -o jsonpath='{range .spec.containers[?(@.name=="agent")].env[*]}{.name}={.value} {end}' | tr ' ' '\n' | grep -E '^SB_(ENABLE_FIRECRACKER|FIRECRACKER_VMM_POOL_[A-Z_]+)=' | tr '\n' ' ')"
+  local cpu0a cpu0r
+  cpu0a=$(spa_cpu "$k" $pod agent) cpu0r=$(spa_cpu "$k" $pod runtime)
   KUBECTL="kubectl --context kind-aerolvm" bash integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm.aerolvm:21212 \
     --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i --depth 4 2>&1 | sed -u 's/^/FCK /'
   rc=${PIPESTATUS[0]}
+  say "cpu agent over the bench: $(spa_cpu_delta "$cpu0a" "$(spa_cpu "$k" $pod agent)")"
+  say "cpu runtime over the bench: $(spa_cpu_delta "$cpu0r" "$(spa_cpu "$k" $pod runtime)")"
   # The first warm spawn that failed, in short.
   $k logs $pod -c agent 2>&1 | grep -m1 'vmm pool: spawn failed' | grep -o 'error=.*' | cut -c1-400 | sed 's/^/FCK   warm spawn: /'
   [ "$rc" = 0 ] || spa_agent_log "$k" $pod
   if [ "$rc" = 0 ]; then say "RESULT PASS: SP-A in the worker pod"; else say "RESULT FAIL: SP-A in the worker pod"; fi
+}
+
+# spa_cpu prints a worker pod container's CPU limit and counters, read from
+# the kind node's cgroup files (one way for every container, and no process
+# exec'd into the container it measures):
+# "max=<quota>/<period> usage_usec=N nr_periods=N nr_throttled=N
+# throttled_usec=N", or "unknown". The chart caps the agent (sandboxd) at
+# worker.agent.resources (500m by default), a host install not at all: the
+# warm claim's untimed part was ~46 ms in a pod and ~9 ms on a host (M2
+# (a), m2a-pod-1202), and throttling is the first thing to rule in or out.
+spa_cpu() {
+  local k="$1" pod="$2" c="$3" id
+  id=$($k get pod "$pod" -o jsonpath="{.status.containerStatuses[?(@.name==\"$c\")].containerID}" 2>/dev/null)
+  id=${id#*://}
+  [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || { echo unknown; return; }
+  docker exec "${SPA_KIND_NODE:-aerolvm-control-plane}" sh -c '
+    f=$(find /sys/fs/cgroup -path "*$1*" -name cpu.stat 2>/dev/null | head -1)
+    [ -n "$f" ] || { echo unknown; exit 0; }
+    d=${f%/cpu.stat}
+    printf "max=%s " "$(tr " " / <"$d/cpu.max")"
+    grep -E "^(usage_usec|nr_periods|nr_throttled|throttled_usec) " "$f" | tr " " = | tr "\n" " "
+    echo' sh "$id" 2>/dev/null || echo unknown
+}
+
+# spa_cpu_delta prints the second spa_cpu reading less the first: the limit
+# and how much the container ran and was throttled in between.
+spa_cpu_delta() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    if (a == "unknown" || b == "unknown" || a == "" || b == "") { print "unknown"; exit }
+    n = split(a, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); before[kv[1]] = kv[2] }
+    n = split(b, y, " "); out = ""
+    for (i = 1; i <= n; i++) {
+      split(y[i], kv, "=")
+      if (kv[1] == "max") out = out "max=" kv[2]
+      else out = out " " kv[1] "=" (kv[2] - before[kv[1]])
+    }
+    print out
+  }'
 }
 
 # spa_agent_log prints, after a failed verdict, what the agent logged about
