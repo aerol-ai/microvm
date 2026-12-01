@@ -20,6 +20,10 @@
 #                     redial, plans §4.2 "nested resume"); it changes no code
 #                     in the repo. Run it only with the owner's yes for it.
 #   move-c5metal      opt-in: the move proof on c5.metal
+#   pod-m8i           opt-in, M2 (a) (§4.4): m8i.2xlarge, nested: fckind's spa
+#                     proof (kind, single mode, the chart's worker.firecracker
+#                     with its warm pool on); the same bench, from a pod in
+#                     the cluster against the worker pod (spa-pod.sh)
 # Default legs: bench-m8i,bench-c5metal,move-m8i.
 #
 # Settings: AEROL_BUILD_REF (default HEAD), AEROL_PYTHON (a python whose
@@ -37,7 +41,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$here/lib.sh"
 
-usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; }
 
 run="m2-spa-$(date -u +%m%d%H%M)"
 ceiling=10
@@ -59,6 +63,7 @@ leg_spec() {
     # fckind's user data powers off after 100 minutes on its own.
     move-m8i) L_TYPE=m8i.4xlarge L_AMI=$AL2023 L_ROOT=/dev/xvda L_DISK=60 L_NESTED=1 L_KIND=move L_TTL=100 L_PLAN=60 L_PATCH=none ;;
     move-c5metal) L_TYPE=c5.metal L_AMI=$AL2023 L_ROOT=/dev/xvda L_DISK=60 L_NESTED=0 L_KIND=move L_TTL=100 L_PLAN=60 L_PATCH=none ;;
+    pod-m8i) L_TYPE=m8i.2xlarge L_AMI=$AL2023 L_ROOT=/dev/xvda L_DISK=60 L_NESTED=1 L_KIND=pod L_TTL=100 L_PLAN=70 L_PATCH=none ;;
     *) return 1 ;;
   esac
 }
@@ -67,7 +72,7 @@ IFS=, read -r -a want <<<"$legs"
 cost_args=()
 max_ttl=0
 for l in "${want[@]}"; do
-  leg_spec "$l" || { echo "unknown leg \"$l\" (bench-m8i, bench-c5metal, move-m8i, bench-m8i-redial, move-c5metal)" >&2; exit 2; }
+  leg_spec "$l" || { echo "unknown leg \"$l\" (bench-m8i, bench-c5metal, move-m8i, bench-m8i-redial, move-c5metal, pod-m8i)" >&2; exit 2; }
   [[ " ${cost_args[*]-} " != *" --leg $l:"* ]] || { echo "leg \"$l\" is named twice" >&2; exit 2; }
   cost_args+=(--leg "$l:$L_TYPE:$L_PLAN:$L_TTL:$L_DISK")
   ((L_TTL > max_ttl)) && max_ttl=$L_TTL
@@ -108,7 +113,11 @@ for l in "${want[@]}"; do
       PATCH="$L_PATCH" LEG="$l"
     m2_launch "$l" "$L_TYPE" "$L_AMI" "$ud" "$L_ROOT" "$L_DISK" "$L_NESTED" 0 "$L_TTL" SPA
   else
-    m2_render "$K8S/fckind/userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" PROOF=move
+    # move and pod legs run fckind's user data: its move proof, or its spa
+    # proof (SP-A in the worker pod).
+    proof=move
+    [[ "$L_KIND" == pod ]] && proof=spa
+    m2_render "$K8S/fckind/userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" PROOF="$proof"
     m2_launch "$l" "$L_TYPE" "$L_AMI" "$ud" "$L_ROOT" "$L_DISK" "$L_NESTED" 0 "$L_TTL" FCK
   fi
 done
