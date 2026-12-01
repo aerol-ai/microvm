@@ -302,17 +302,20 @@ func TestCreateCallerContextEnds(t *testing.T) {
 	}
 }
 
-// TestCreateGetsNoAnswer: the caller's deadline ends the create call after
+// TestCreateGetsNoAnswer: the caller's context ends the create call after
 // the API server made the pod but before its answer came. The pod must not
-// be left behind with no spec.
+// be left behind with no spec. The context ends from the fake once the pod
+// is stored, never on a timer: a short deadline could run out first on a
+// loaded machine, and the create would then have made nothing.
 func TestCreateGetsNoAnswer(t *testing.T) {
 	f := newFakeAPI(t)
-	f.setCreateDelay(200 * time.Millisecond)
+	f.setCreateDelay(time.Minute) // the answer never comes in time
 	d := newTestDriver(t, f, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := d.Create(ctx, testReq, testID, "tok", nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Create = %v, want the caller's deadline", err)
+	f.onStored(cancel)
+	if _, err := d.Create(ctx, testReq, testID, "tok", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Create = %v, want the caller's context", err)
 	}
 	if dc := f.deleteCalls(); len(dc) != 1 || dc[0].uid != "uid-1" {
 		t.Errorf("deletes = %+v, want the unanswered pod deleted by its UID", dc)
@@ -323,13 +326,14 @@ func TestCreateGetsNoAnswer(t *testing.T) {
 
 	t.Run("start", func(t *testing.T) {
 		f := newFakeAPI(t)
-		f.setCreateDelay(200 * time.Millisecond)
+		f.setCreateDelay(time.Minute)
 		d := newTestDriver(t, f, nil)
 		keepSpec(t, d, testID)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		if _, err := d.Start(ctx, testID); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Start = %v, want the caller's deadline", err)
+		f.onStored(cancel)
+		if _, err := d.Start(ctx, testID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Start = %v, want the caller's context", err)
 		}
 		if dc := f.deleteCalls(); len(dc) != 1 {
 			t.Errorf("deletes = %+v, want the unanswered pod deleted", dc)

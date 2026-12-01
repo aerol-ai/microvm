@@ -39,6 +39,13 @@ type fakeAPI struct {
 	// until cut or the client gives up. endWatch: a watch is answered 200
 	// and ended at once, empty.
 	hangWatch, endWatch bool
+	// silentWatch: a watch is answered 200 and then sends nothing, not
+	// even its backlog, until cut or the client gives up: an API server
+	// that went away, or a network that dropped the open stream.
+	silentWatch bool
+	// stored, when set, runs once a create has stored its pod, before the
+	// answer is sent.
+	stored func()
 	// kubelet, when set, runs on each GET of a pod (under mu), and on each
 	// tick of runKubelet.
 	kubelet func(p *Pod)
@@ -296,6 +303,18 @@ func (f *fakeAPI) setHangWatch(on bool) {
 	f.mu.Unlock()
 }
 
+func (f *fakeAPI) setSilentWatch(on bool) {
+	f.mu.Lock()
+	f.silentWatch = on
+	f.mu.Unlock()
+}
+
+func (f *fakeAPI) onStored(fn func()) {
+	f.mu.Lock()
+	f.stored = fn
+	f.mu.Unlock()
+}
+
 func (f *fakeAPI) setEndWatch(on bool) {
 	f.mu.Lock()
 	f.endWatch = on
@@ -415,10 +434,20 @@ func (f *fakeAPI) create(w http.ResponseWriter, r *http.Request, ns string) {
 	p.Status = &PodStatus{Phase: PhasePending}
 	f.putLocked(&p)
 	raw, _ := json.Marshal(&p)
-	delay := f.createDelay
+	delay, stored := f.createDelay, f.stored
 	f.mu.Unlock()
-	// The pod exists; the answer is late (a slow API server or network).
-	time.Sleep(delay)
+	if stored != nil {
+		stored()
+	}
+	// The pod exists; the answer is late (a slow API server or network),
+	// and never comes to a client that gave up first.
+	late := time.NewTimer(delay)
+	defer late.Stop()
+	select {
+	case <-late.C:
+	case <-r.Context().Done():
+		return
+	}
 	_, _ = w.Write(raw)
 }
 
@@ -482,8 +511,14 @@ func (f *fakeAPI) remove(w http.ResponseWriter, r *http.Request, ns, name string
 		delete(f.pods, key)
 		f.recordLocked("DELETED", p)
 	default:
-		now := time.Now().UTC()
-		p.Metadata.DeletionTimestamp = &now
+		// As the API server stamps it: the time the pod is due to be gone,
+		// the delete's time plus its grace.
+		if grace < 0 {
+			grace = 30 // the pod's default terminationGracePeriodSeconds
+		}
+		due := time.Now().UTC().Add(time.Duration(grace) * time.Second)
+		p.Metadata.DeletionTimestamp = &due
+		p.Metadata.DeletionGracePeriodSeconds = &grace
 		f.recordLocked("MODIFIED", p)
 	}
 	f.mu.Unlock()
@@ -550,7 +585,7 @@ func (f *fakeAPI) watch(w http.ResponseWriter, r *http.Request, ns string) {
 	}
 	expired := from < f.compacted
 	cut := f.cut
-	hang, end := f.hangWatch, f.endWatch
+	hang, end, silent := f.hangWatch, f.endWatch, f.silentWatch
 	f.mu.Unlock()
 	if hang {
 		select {
@@ -569,6 +604,14 @@ func (f *fakeAPI) watch(w http.ResponseWriter, r *http.Request, ns string) {
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
 		}
+	}
+	if silent {
+		flush() // the 200 reaches the client
+		select {
+		case <-cut:
+		case <-r.Context().Done():
+		}
+		return
 	}
 	if expired {
 		_ = enc.Encode(map[string]any{"type": "ERROR", "object": map[string]any{
