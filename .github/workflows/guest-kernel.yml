@@ -1,29 +1,34 @@
-name: Guest kernel
+name: Nitro guest
 
-# The guest kernel for Firecracker on AWS Nitro, the firecracker-nitro
-# runtime (packaging/guest-kernel; plans/security-gaps-m1-m4.md §4.3). It
-# is built twice, on two runners, each in a fresh container of the pinned
-# toolchain; then one job checks that both builds gave the same bytes and
-# that those are the bytes packaging/guest-kernel/nitro.env pins. M3's
-# measured boot needs exactly that: anyone can rebuild the kernel and get
-# the same file.
+# The guest for Firecracker on AWS Nitro, the firecracker-nitro runtime:
+# the kernel (packaging/guest-kernel; plans/security-gaps-m1-m4.md §4.3)
+# and, for confidential sandboxes, the measured guest built on it, the
+# initrd and the EIF, with the PCRs the Nitro System measures for it
+# (packaging/guest-initrd; §5.2). Each is built twice, on two runners, in
+# fresh containers of the pinned toolchains; then one job checks that both
+# builds gave the same bytes and that those are the bytes (and PCRs) the
+# two nitro.env files pin. M3's measured boot needs exactly that: anyone
+# can rebuild the guest and get the same files, so the PCRs a release
+# publishes name what its tagged source builds.
 #
-# A pull request runs this only when it changes the kernel's files, so
+# A pull request runs this only when it changes the guest's files, so
 # every other pull request skips it. Every release runs it through
-# release.yml, from the tagged tree, and attaches the three files it hands
-# over in the dist-nitro-guest-kernel artifact.
+# release.yml, from the tagged tree, and attaches the files it hands over
+# in the dist-nitro-guest-kernel and dist-nitro-guest-image artifacts.
 on:
   pull_request:
     paths:
       - 'packaging/guest-kernel/**'
       - '.github/workflows/guest-kernel.yml'
+      - 'packaging/guest-initrd/**'
+      - 'cmd/aerolvm-guest-init/**'
   workflow_call:
   workflow_dispatch:
 
 # A new push to a pull request cancels that pull request's older run. A
 # release (workflow_call) or a manual run has a group of its own.
 concurrency:
-  group: guest-kernel-${{ github.event.pull_request.number || github.run_id }}
+  group: nitro-guest-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -68,9 +73,52 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The measured guest, once on each build's own kernel, on that build's
+  # runner. build.sh takes the kernel only with the SHA-256 that
+  # packaging/guest-kernel/nitro.env pins, so a kernel change shows up in
+  # check (with its new pins) before the guest can be rebuilt on it.
+  image:
+    name: initrd and EIF ${{ matrix.n }} (${{ matrix.runner }})
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - n: 1
+            runner: ubuntu-latest
+          - n: 2
+            runner: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download this build's kernel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: nitro-guest-kernel-build-${{ matrix.n }}
+          path: ${{ runner.temp }}/kernel
+
+      - name: Build the initrd and the EIF
+        run: packaging/guest-initrd/build.sh --kernel "$RUNNER_TEMP/kernel" --out "$RUNNER_TEMP/guest"
+
+      - name: Keep this build's files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nitro-guest-image-build-${{ matrix.n }}
+          path: ${{ runner.temp }}/guest/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Runs when the kernel builds did, even if a guest build failed, so a
+  # run on new kernel pins still prints them.
   check:
     name: same bytes, and the pinned ones
-    needs: build
+    needs: [build, image]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -78,7 +126,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download both builds
+      - name: Download both kernel builds
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: nitro-guest-kernel-build-*
@@ -94,6 +142,24 @@ jobs:
           printf '### Nitro guest kernel\n```\n%s\n```\n' "$out" >>"$GITHUB_STEP_SUMMARY"
           exit "$rc"
 
+      - name: Download both initrd and EIF builds
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: nitro-guest-image-build-*
+          path: builds
+
+      # The PCRs are computed again here, from each EIF, with the recipe in
+      # build.sh, and must equal the published pcrs.json and the pins.
+      - name: Both initrd and EIF builds are the same bytes, and the pinned ones
+        if: ${{ !cancelled() }}
+        run: |
+          rc=0
+          out="$(packaging/guest-initrd/build.sh --verify builds/nitro-guest-image-build-1 builds/nitro-guest-image-build-2 2>&1)" || rc=$?
+          echo "$out"
+          printf '### Nitro measured guest (initrd, EIF, PCRs)\n```\n%s\n```\n' "$out" >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
       # The release attaches these (release.yml downloads dist-*), and its
       # agent image takes the kernel from here.
       - name: Hand the files to the release
@@ -101,4 +167,12 @@ jobs:
         with:
           name: dist-nitro-guest-kernel
           path: builds/nitro-guest-kernel-build-1/
+          if-no-files-found: error
+
+      # The release attaches these too: the initrd, the EIF and its PCRs.
+      - name: Hand the initrd, EIF and PCRs to the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-nitro-guest-image
+          path: builds/nitro-guest-image-build-1/
           if-no-files-found: error
