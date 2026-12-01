@@ -463,3 +463,73 @@ func rewriteTar(t *testing.T, raw []byte, name string, body []byte) []byte {
 	}
 	return out.Bytes()
 }
+
+// TestTemplateArtifactTar_OverlayImageFailures: an image that cannot be
+// read, or a tar that cannot be written, fails the push's tar instead of
+// sending a snapshot without its image.
+func TestTemplateArtifactTar_OverlayImageFailures(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{}
+	for _, name := range []string{templateRootfsFilename, snapshotMemoryFilename, snapshotStateFilename} {
+		files[name] = filepath.Join(dir, name)
+		if err := os.WriteFile(files[name], []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- writeTemplateArtifactTar(pw, TemplateArtifactManifest{SchemaVersion: TemplateArtifactSchemaVersion, TemplateID: "tpl"},
+			files[templateRootfsFilename], files[snapshotMemoryFilename], files[snapshotStateFilename], filepath.Join(dir, "missing.overlay"))
+	}()
+	_, _ = io.ReadAll(pr)
+	if err := <-errCh; err == nil || !strings.Contains(err.Error(), templateOverlayEntry) {
+		t.Fatalf("tar with a missing overlay image = %v", err)
+	}
+
+	image := filepath.Join(dir, "snapshot.overlay")
+	if _, err := writeOverlayImage(image); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTarSparse(tar.NewWriter(failingWriter{err: errors.New("tar write failed")}), templateOverlayEntry, image); err == nil {
+		t.Fatal("writeTarSparse into a writer that fails succeeded")
+	}
+}
+
+// TestTemplatePull_WritableRootFromAProducerWithoutTheImage: a tar from a
+// producer that did not send the image (its manifest does not promise it)
+// for a template whose checksum needs one is refused when the image is
+// checked, and leaves nothing behind.
+func TestTemplatePull_WritableRootFromAProducerWithoutTheImage(t *testing.T) {
+	raw, pushed := pushWritableRootTemplate(t)
+	stripped := stripTarEntry(t, raw, templateOverlayEntry)
+	var manifest TemplateArtifactManifest
+	tr := tar.NewReader(bytes.NewReader(stripped))
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Name == templateManifestFilename {
+			if err := json.NewDecoder(tr).Decode(&manifest); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	manifest.SnapshotOverlay = false
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	older := replaceTarEntry(t, stripped, templateManifestFilename, body)
+	tplDir := t.TempDir()
+	puller := newTestPuller(t, &fakeTemplatePullDocker{exportBody: wrapDockerSave(t, older)}, tplDir)
+	row := &models.Template{ID: "tpl-rw", RegistryRef: "r", SnapshotChecksum: pushed.SnapshotChecksum}
+	if err := puller.PullOnce(context.Background(), row); err == nil || !strings.Contains(err.Error(), "overlay image") {
+		t.Fatalf("PullOnce = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tplDir, "tpl-rw")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a refused pull left the template's folder")
+	}
+}
