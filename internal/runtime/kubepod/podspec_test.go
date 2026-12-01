@@ -1,6 +1,8 @@
 package kubepod
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,22 +14,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 func testConfig(t *testing.T) Config {
 	return Config{
-		Namespace:      "aerolvm-sandboxes",
-		WorkerID:       "worker-0",
-		RuntimeClasses: map[string]string{models.RuntimeGvisor: "gvisor", models.RuntimeDocker: "runc"},
-		DefaultRuntime: models.RuntimeGvisor,
-		ToolboxImage:   "ghcr.io/aerol-ai/aerolvm:test",
-		SpecDir:        t.TempDir(),
-		StartTimeout:   2 * time.Second,
-		StopTimeout:    2 * time.Second,
+		Namespace:         "aerolvm-sandboxes",
+		WorkerID:          "worker-0",
+		RuntimeClasses:    map[string]string{models.RuntimeGvisor: "gvisor", models.RuntimeDocker: "runc"},
+		DefaultRuntime:    models.RuntimeGvisor,
+		ToolboxImage:      "ghcr.io/aerol-ai/aerolvm:test",
+		SpecDir:           t.TempDir(),
+		StartTimeout:      2 * time.Second,
+		StopTimeout:       2 * time.Second,
+		WorkerCAConfigMap: "aerolvm-worker-ca",
+		ClientCertificate: func() (*tls.Certificate, error) { return &tls.Certificate{}, nil },
 	}
 }
 
+// newTestDriver is a driver on the fake API server whose hand-over to the
+// pod is a recorder: these tests run no toolboxd. podlink_test.go uses the
+// real hand-over against a fake toolboxd.
 func newTestDriver(t *testing.T, f *fakeAPI, edit func(*Config)) *Driver {
 	t.Helper()
 	cfg := testConfig(t)
@@ -39,6 +47,8 @@ func newTestDriver(t *testing.T, f *fakeAPI, edit func(*Config)) *Driver {
 		t.Fatalf("New: %v", err)
 	}
 	d.pollMin, d.pollMax = time.Millisecond, 5*time.Millisecond
+	d.listenWait = time.Second
+	d.handOverFn = func(context.Context, *Pod, string, string, string, map[string]string) error { return nil }
 	return d
 }
 
@@ -68,6 +78,11 @@ func TestNewChecksConfig(t *testing.T) {
 		{"bad port", func(c *Config) { c.ToolboxPort = 70000 }, "out of range"},
 		{"relative spec dir", func(c *Config) { c.SpecDir = "specs" }, "absolute"},
 		{"spec dir under a file", func(c *Config) { c.SpecDir = filepath.Join(notADir, "specs") }, "spec folder"},
+		{"no worker CA ConfigMap", func(c *Config) { c.WorkerCAConfigMap = "" }, "worker CA ConfigMap"},
+		{"bad worker CA ConfigMap", func(c *Config) { c.WorkerCAConfigMap = "CA_map" }, "worker CA ConfigMap"},
+		{"no worker certificate", func(c *Config) { c.ClientCertificate = nil }, "node certificate"},
+		{"adopt port out of range", func(c *Config) { c.AdoptPort = 70000 }, "adopt port"},
+		{"adopt port is the toolbox port", func(c *Config) { c.AdoptPort = 2280 }, "adopt port"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,8 +167,17 @@ func TestRenderPodShape(t *testing.T) {
 	if s.SecurityContext == nil || s.SecurityContext.SeccompProfile.Type != "RuntimeDefault" {
 		t.Error("seccomp must be RuntimeDefault")
 	}
-	if len(s.Volumes) != 1 || s.Volumes[0].EmptyDir == nil || s.Volumes[0].EmptyDir.SizeLimit != toolboxVolumeLimit {
-		t.Errorf("volumes = %+v: want only the toolbox emptyDir", s.Volumes)
+	wantVolumes := []Volume{
+		{Name: toolboxVolume, EmptyDir: &EmptyDir{SizeLimit: toolboxVolumeLimit}},
+		{Name: workerCAVolume, ConfigMap: &ConfigMapVolume{Name: "aerolvm-worker-ca", Items: []KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}, DefaultMode: int32Ptr(0o444)}},
+		{Name: tokenVolume, Projected: &ProjectedVolume{
+			Sources:     []ProjectedSource{{ServiceAccountToken: &ServiceAccountTokenProjection{Audience: "aerolvm-adopt", ExpirationSeconds: int64Ptr(600), Path: "token"}}},
+			DefaultMode: int32Ptr(0o444),
+		}},
+	}
+	if !reflect.DeepEqual(s.Volumes, wantVolumes) {
+		got, _ := json.Marshal(s.Volumes)
+		t.Errorf("volumes = %s: want toolboxd's emptyDir, the worker CA ConfigMap and the pod-bound token", got)
 	}
 
 	if len(s.InitContainers) != 1 {
@@ -179,19 +203,49 @@ func TestRenderPodShape(t *testing.T) {
 	if c.Image != "python:3.12" || !reflect.DeepEqual(c.Command, []string{toolboxBinary}) || !reflect.DeepEqual(c.Args, []string{"sleep", "infinity"}) {
 		t.Errorf("sandbox = %s %v %v", c.Image, c.Command, c.Args)
 	}
-	if !reflect.DeepEqual(c.Env, []EnvVar{{Name: "SB_SANDBOX_ID", Value: "sb-0011223344556677"}}) {
-		t.Errorf("env = %v: want only the sandbox ID", c.Env)
+	// Every SB_POD_* value toolboxd reads is set by the spec, so the image's
+	// own ENV cannot choose one; nothing secret is among them.
+	wantEnv := []EnvVar{
+		{Name: "SB_SANDBOX_ID", Value: "sb-0011223344556677"},
+		{Name: "SB_POD_MODE", Value: "1"},
+		{Name: "SB_POD_WORKER", Value: "worker-0"},
+		{Name: "SB_POD_ADOPT_PORT", Value: "2281"},
+	}
+	if !reflect.DeepEqual(c.Env, wantEnv) {
+		t.Errorf("env = %v, want %v", c.Env, wantEnv)
 	}
 	want := map[string]string{"cpu": "1500m", "memory": "512Mi", "ephemeral-storage": "4Gi"}
 	if !reflect.DeepEqual(c.Resources.Limits, want) || !reflect.DeepEqual(c.Resources.Requests, want) {
 		t.Errorf("resources = %+v, want requests = limits = %v", c.Resources, want)
 	}
-	if len(c.VolumeMounts) != 1 || !c.VolumeMounts[0].ReadOnly || c.VolumeMounts[0].MountPath != toolboxMountDir {
-		t.Errorf("sandbox mounts = %+v: want the toolbox volume read-only", c.VolumeMounts)
+	wantMounts := []VolumeMount{
+		{Name: toolboxVolume, MountPath: toolboxMountDir, ReadOnly: true},
+		{Name: workerCAVolume, MountPath: "/aerolvm/worker-ca", ReadOnly: true},
+		{Name: tokenVolume, MountPath: "/aerolvm/adopt-token", ReadOnly: true},
+	}
+	if !reflect.DeepEqual(c.VolumeMounts, wantMounts) {
+		t.Errorf("sandbox mounts = %+v: want all three read-only at the fixed paths", c.VolumeMounts)
 	}
 	sc := c.SecurityContext
-	if *sc.Privileged || *sc.AllowPrivilegeEscalation || !reflect.DeepEqual(sc.Capabilities.Drop, []string{"NET_RAW"}) || sc.Capabilities.Add != nil {
+	if *sc.Privileged || *sc.AllowPrivilegeEscalation || !reflect.DeepEqual(sc.Capabilities.Drop, []string{"ALL"}) || sc.RunAsNonRoot != nil {
 		t.Errorf("sandbox security = %+v", sc)
+	}
+	// An allow-list: the default install's sandbox set, every entry of
+	// which Pod Security "baseline" allows a pod to add.
+	baselineAllowed := map[string]bool{
+		"AUDIT_WRITE": true, "CHOWN": true, "DAC_OVERRIDE": true, "FOWNER": true, "FSETID": true, "KILL": true, "MKNOD": true,
+		"NET_BIND_SERVICE": true, "SETFCAP": true, "SETGID": true, "SETPCAP": true, "SETUID": true, "SYS_CHROOT": true,
+	}
+	if len(sc.Capabilities.Add) != len(rootpolicy.SandboxCapabilities()) {
+		t.Errorf("added %v, want the sandbox set %v", sc.Capabilities.Add, rootpolicy.SandboxCapabilities())
+	}
+	for _, capName := range sc.Capabilities.Add {
+		if !baselineAllowed[capName] {
+			t.Errorf("adds %s, which Pod Security baseline refuses", capName)
+		}
+		if capName == "NET_RAW" {
+			t.Error("adds NET_RAW")
+		}
 	}
 
 	raw, _ := json.Marshal(p)
@@ -227,7 +281,7 @@ func TestRenderPodChoices(t *testing.T) {
 	if c.Args != nil {
 		t.Errorf("args = %v, want none", c.Args)
 	}
-	if !reflect.DeepEqual(c.Env[1], EnvVar{Name: "SB_TOOLBOX_PORT", Value: "3390"}) {
+	if !reflect.DeepEqual(c.Env[len(c.Env)-1], EnvVar{Name: "SB_TOOLBOX_PORT", Value: "3390"}) {
 		t.Errorf("env = %v", c.Env)
 	}
 	if p.Spec.InitContainers[0].Command[0] != "/toolboxd" {
@@ -246,7 +300,6 @@ func TestRenderPodRefuses(t *testing.T) {
 		want error
 		text string
 	}{
-		{"env", models.CreateSandboxRequest{Image: "alpine", Env: map[string]string{"K": "v"}}, ErrEnvNotSupported, ""},
 		{"gpus", models.CreateSandboxRequest{Image: "alpine", GPUs: &models.GPURequest{}}, ErrGPUsNotSupported, ""},
 		{"registry", models.CreateSandboxRequest{Image: "alpine", Registry: &models.RegistryAuth{}}, ErrRegistryAuthNotSupported, ""},
 		{"no image", models.CreateSandboxRequest{Image: " "}, nil, "image is required"},

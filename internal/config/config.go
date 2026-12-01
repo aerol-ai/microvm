@@ -251,8 +251,12 @@ type Config struct {
 	// are "docker" (default), "gvisor", or "kata"; validation lives in Load().
 	Runtime string
 	// ContainerEngine selects the host daemon that realizes OCI sandboxes
-	// (dockerd vs native containerd). SB_CONTAINER_ENGINE; default docker.
+	// (dockerd vs native containerd), or pod mode (kubepod: each sandbox a
+	// Kubernetes pod; Kubepod below). SB_CONTAINER_ENGINE; default docker.
 	ContainerEngine string
+	// Kubepod is pod mode's settings, read only with
+	// SB_CONTAINER_ENGINE=kubepod (kubepod.go).
+	Kubepod KubepodConfig
 	// PrivilegeMode is single (sandboxd does its root work itself, as root)
 	// or split (sandboxd runs with no rights and the root helper does it,
 	// plans/security-gaps-m1-m4.md D22). SB_PRIVILEGE_MODE; absent is
@@ -1209,11 +1213,16 @@ type Config struct {
 	// /srv/jailer matches the jailer docs. SB_JAILER_CHROOT_BASE.
 	JailerChrootBase string
 	// JailerUID / JailerGID are the UID/GID the firecracker process drops
-	// to inside the jail. The pair must exist on the host before the
-	// daemon starts (jailer setresuid()s into them; a nonexistent UID is
-	// accepted on Linux but is a security smell — assume the operator has
-	// created a `firecracker` system user). Defaults 1000/1000 are
-	// nominal; production setups override.
+	// to inside the jail: every VM on the node runs as them. They should
+	// be a system user of its own, sandboxd-jailer, which install.sh
+	// --with-firecracker and Ansible's configure-ops.yml make and write
+	// here. Under the jailer, root (0) is refused here. The 1000/1000
+	// default is kept: the Terraform bootstrap writes it in single, and a
+	// changed start script would replace the node. At start, in single,
+	// sandboxd replaces a user with a login shell or in an admin group
+	// (uid 1000 on many cloud images) with sandboxd-jailer, making it if
+	// needed; in split it refuses such a user
+	// (firecracker.EnsureJailerUser).
 	// SB_JAILER_UID / SB_JAILER_GID.
 	JailerUID int
 	JailerGID int
@@ -1351,6 +1360,19 @@ type Config struct {
 	// (it cannot; the road to M3). Checked on every node so a typo fails at
 	// start; only a Nitro node reads it. SB_FIRECRACKER_NITRO_MODE.
 	FirecrackerNitroMode string
+	// FirecrackerNitroParkedPool is a Nitro node's parked pool (eng review
+	// D21): per image and VM shape, how many VMs to keep booted ahead of
+	// time with the agent waiting inside, so a create of that image and
+	// shape skips the boot. Parked VMs count toward the node's Nitro
+	// limits; a real create always comes first. Empty (the default) is
+	// off. A JSON list, e.g.
+	// [{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}].
+	// SB_FIRECRACKER_NITRO_PARKED_POOL.
+	FirecrackerNitroParkedPool []NitroParkedPoolEntry
+	// FirecrackerNitroParkedPoolRefillInterval is how often the parked pool
+	// tops itself up. Default 5s. A claim also starts a refill at once.
+	// SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL.
+	FirecrackerNitroParkedPoolRefillInterval time.Duration
 	// FirecrackerOverlayMkfs makes the host run `mkfs.ext4 -F` on each
 	// per-sandbox overlay.ext4 right after the sparse allocation and
 	// before PutDrive/PatchDrive. Default false — the guest is normally
@@ -2985,12 +3007,13 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerSnapshotVerifyOnLoad:     getEnvBool("SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD", true),
 		FirecrackerSnapshotVerifyMode:       strings.ToLower(getEnv("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE", "once")),
 
-		FirecrackerOverlayEnabled:            getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
-		FirecrackerNestedVirt:                getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
-		FirecrackerBackend:                   strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
-		FirecrackerNitroMode:                 strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
-		FirecrackerOverlayMkfs:               getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
-		FirecrackerSnapshotPostResumeTimeout: getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),
+		FirecrackerOverlayEnabled:                getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
+		FirecrackerNestedVirt:                    getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
+		FirecrackerBackend:                       strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
+		FirecrackerNitroMode:                     strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
+		FirecrackerNitroParkedPoolRefillInterval: getEnvDuration("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", 5*time.Second),
+		FirecrackerOverlayMkfs:                   getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
+		FirecrackerSnapshotPostResumeTimeout:     getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),
 
 		// Phase 4 PR-A — warm-VMM pool. Inert in this commit: nothing
 		// reads these knobs yet. They land here so PR 4-B's wiring is
@@ -3075,6 +3098,14 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, errors.New("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE must be either once or always")
 	}
 	if err := validateFirecrackerBackend(cfg); err != nil {
+		return Config{}, err
+	}
+	parked, err := parseNitroParkedPool(os.Getenv("SB_FIRECRACKER_NITRO_PARKED_POOL"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FirecrackerNitroParkedPool = parked
+	if err := validateNitroParkedPool(cfg); err != nil {
 		return Config{}, err
 	}
 	if cfg.AutoImportEnabled {
@@ -3190,6 +3221,9 @@ func load(keyTool bool) (Config, error) {
 	if cfg.PrivilegeMode, err = privmode.Parse(os.Getenv("SB_PRIVILEGE_MODE")); err != nil {
 		return Config{}, err
 	}
+	if err := validateNitroPrivilege(cfg); err != nil {
+		return Config{}, err
+	}
 	if err := resolveBuildKitMode(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -3289,6 +3323,12 @@ func load(keyTool bool) (Config, error) {
 			}
 			if cfg.JailerUID < 0 || cfg.JailerGID < 0 {
 				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must be >= 0 (got %d/%d)", cfg.JailerUID, cfg.JailerGID)
+			}
+			// 0 is root: the jailer would drop no privilege, and every VM
+			// would run as root.
+			if cfg.JailerUID == 0 || cfg.JailerGID == 0 {
+				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got %d/%d): every VM runs as this user; "+
+					"use a system user of its own, such as the sandboxd-jailer user install.sh --with-firecracker makes", cfg.JailerUID, cfg.JailerGID)
 			}
 		}
 		if cfg.FirecrackerTapBaseCIDR == "" {
@@ -3717,6 +3757,9 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.loadDockerEnabled(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadKubepod(); err != nil {
 		return Config{}, err
 	}
 	if err := validateSandboxTokens(&cfg); err != nil {
@@ -4331,8 +4374,8 @@ func (c *Config) loadDockerEnabled() error {
 	if on {
 		return nil
 	}
-	if models.ResolveContainerEngineOrDocker(c.ContainerEngine) != models.ContainerEngineContainerd {
-		return errors.New("SB_DOCKER_ENABLED=false needs SB_CONTAINER_ENGINE=containerd: the docker engine runs sandboxes in Docker")
+	if eng := models.ResolveContainerEngineOrDocker(c.ContainerEngine); eng != models.ContainerEngineContainerd && eng != models.ContainerEngineKubepod {
+		return errors.New("SB_DOCKER_ENABLED=false needs SB_CONTAINER_ENGINE=containerd or kubepod: the docker engine runs sandboxes in Docker")
 	}
 	for _, f := range []struct {
 		on   bool

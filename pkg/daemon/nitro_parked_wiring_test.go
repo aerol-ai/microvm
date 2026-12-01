@@ -1,0 +1,113 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/network/tap"
+)
+
+type fakeParkedPool struct {
+	calls    []string
+	startErr error
+	entries  []config.NitroParkedPoolEntry
+	interval time.Duration
+	drained  int
+}
+
+func (f *fakeParkedPool) SweepNitroParked(context.Context) int {
+	f.calls = append(f.calls, "sweep")
+	return 0
+}
+
+func (f *fakeParkedPool) StartNitroParkedPool(_ context.Context, entries []config.NitroParkedPoolEntry, interval time.Duration) error {
+	f.calls = append(f.calls, "start")
+	f.entries, f.interval = entries, interval
+	return f.startErr
+}
+
+func (f *fakeParkedPool) StopNitroParkedPool(context.Context) int {
+	f.calls = append(f.calls, "stop")
+	return f.drained
+}
+
+// The parked pool's boot wiring (eng review D21): a KVM node runs none of
+// it; a Nitro node always frees what an earlier sandboxd's parked VMs left,
+// and starts the pool only when shapes are configured; a pool that cannot
+// start stops the daemon; shutdown drains the parked VMs.
+func TestWireNitroParkedPool(t *testing.T) {
+	entries := []config.NitroParkedPoolEntry{{Image: "python:3.12-slim", VCPUs: 1, MemoryMB: 512, Count: 2}}
+	for _, tc := range []struct {
+		name      string
+		backend   string
+		entries   []config.NitroParkedPoolEntry
+		startErr  error
+		wantCalls []string // after stop() runs
+		wantErr   string
+		wantLog   string
+	}{
+		{name: "kvm node: nothing", backend: config.FirecrackerBackendKVM, entries: entries},
+		{name: "nitro, pool off: the sweep only", backend: config.FirecrackerBackendNitro, wantCalls: []string{"sweep"}},
+		{name: "nitro, pool on", backend: config.FirecrackerBackendNitro, entries: entries,
+			wantCalls: []string{"sweep", "start", "stop"}, wantLog: "drained on shutdown"},
+		{name: "nitro, the pool cannot start", backend: config.FirecrackerBackendNitro, entries: entries,
+			startErr: errors.New("needs SB_TOOLBOX_BINARY_PATH"), wantCalls: []string{"sweep", "start"}, wantErr: "needs SB_TOOLBOX_BINARY_PATH"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			pool := &fakeParkedPool{startErr: tc.startErr, drained: 2}
+			cfg := config.Config{FirecrackerBackend: tc.backend, FirecrackerNitroParkedPool: tc.entries,
+				FirecrackerNitroParkedPoolRefillInterval: 7 * time.Second}
+			stop, err := wireNitroParkedPool(context.Background(), cfg, slog.New(slog.NewTextHandler(&logs, nil)), pool)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("err = %v", err)
+				}
+				stop()
+			}
+			if !slices.Equal(pool.calls, tc.wantCalls) {
+				t.Fatalf("calls %v, want %v", pool.calls, tc.wantCalls)
+			}
+			if slices.Contains(pool.calls, "start") && (len(pool.entries) != 1 || pool.interval != 7*time.Second) {
+				t.Fatalf("started with %+v every %s", pool.entries, pool.interval)
+			}
+			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
+				t.Fatalf("logs %q lack %q", logs.String(), tc.wantLog)
+			}
+		})
+	}
+}
+
+// The TAP pool adapter frees the parked pool's slots by owner prefix and
+// hands back their names, so the driver can remove the TAP devices.
+func TestFirecrackerPoolAdapter_ReleaseOwnerPrefix(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	pool := tap.New(st)
+	if err := pool.Seed(ctx, tap.SeedConfig{BaseCIDR: "172.21.0.0/29", PoolSize: 2}, time.Now()); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	adapter := &firecrackerPoolAdapter{inner: pool}
+	parked, err := adapter.Allocate(ctx, "nitro-parked:nitropark-0123456789abcdef", time.Now())
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	freed, err := adapter.ReleaseOwnerPrefix(ctx, "nitro-parked:")
+	if err != nil || len(freed) != 1 || freed[0].TapName != parked.TapName {
+		t.Fatalf("freed %+v err=%v, want %s", freed, err, parked.TapName)
+	}
+	if _, err := adapter.ReleaseOwnerPrefix(ctx, "sb-"); err == nil {
+		t.Fatal("a prefix a sandbox ID can start with was taken")
+	}
+}

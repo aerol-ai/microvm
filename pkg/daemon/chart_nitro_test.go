@@ -231,3 +231,55 @@ func renderedWorkerPools(t *testing.T, rendered string) []map[string]any {
 	t.Fatal("rendered no AerolCluster")
 	return nil
 }
+
+// worker.firecracker.nitroParkedPool (eng review D21): a Nitro pool renders
+// the parked pool as the JSON sandboxd reads, and sandboxd takes it; a pool
+// without it renders no setting; a KVM pool with it fails at helm install.
+func TestChartNitroParkedPool(t *testing.T) {
+	helm := chartHelm(t)
+	nitro := []string{"--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro"}
+	parked := []string{
+		"--set", "worker.firecracker.nitroParkedPool[0].image=python:3.12-slim",
+		"--set", "worker.firecracker.nitroParkedPool[0].vcpus=1",
+		"--set", "worker.firecracker.nitroParkedPool[0].memoryMB=512",
+		"--set", "worker.firecracker.nitroParkedPool[0].count=2",
+		"--set", "worker.firecracker.nitroParkedPool[1].image=alpine:3.20",
+		"--set", "worker.firecracker.nitroParkedPool[1].vcpus=2",
+		"--set", "worker.firecracker.nitroParkedPool[1].memoryMB=1024",
+		"--set", "worker.firecracker.nitroParkedPool[1].diskGB=4",
+		"--set", "worker.firecracker.nitroParkedPool[1].count=1",
+	}
+	out, err := renderChart(helm, append(nitro, parked...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := workerEnv(t, out, "agent")
+	t.Setenv("SB_PAT_TOKEN", "chart-test")
+	for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_PARKED_POOL"} {
+		t.Setenv(k, env[k])
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("sandboxd refuses the chart's parked pool %q: %v", env["SB_FIRECRACKER_NITRO_PARKED_POOL"], err)
+	}
+	want := []config.NitroParkedPoolEntry{
+		{Image: "python:3.12-slim", VCPUs: 1, MemoryMB: 512, Count: 2},
+		{Image: "alpine:3.20", VCPUs: 2, MemoryMB: 1024, DiskGB: 4, Count: 1},
+	}
+	if !slices.Equal(cfg.FirecrackerNitroParkedPool, want) {
+		t.Fatalf("pool = %+v, want %+v", cfg.FirecrackerNitroParkedPool, want)
+	}
+
+	out, err = renderChart(helm, nitro...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := workerEnv(t, out, "agent")["SB_FIRECRACKER_NITRO_PARKED_POOL"]; ok {
+		t.Fatalf("no parked pool configured, but %q rendered", v)
+	}
+
+	_, err = renderChart(helm, append([]string{"--set", "worker.firecracker.enabled=true"}, parked...)...)
+	if err == nil || !strings.Contains(err.Error(), "nitroParkedPool needs worker.firecracker.enabled and backend: nitro") {
+		t.Fatalf("a KVM pool with a parked pool: err = %v", err)
+	}
+}

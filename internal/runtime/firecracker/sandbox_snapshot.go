@@ -434,6 +434,11 @@ func (d *Driver) startChecks(ctx context.Context, sandboxID string) (*models.San
 		return nil, fmt.Errorf("firecracker runtime: start: vsock dialer not registered (main.go must call SetVsockDialer): %w",
 			models.ErrRuntimeNotImplemented)
 	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		// Only StartWithIdentityEnv can finish that stop; any other start
+		// would report the ended VM as running.
+		return nil, fmt.Errorf("firecracker runtime: start %s: the last stop has not kept its disks yet; stop it again first", sandboxID)
+	}
 	d.mu.Lock()
 	if handle, ok := d.vmms[sandboxID]; ok {
 		d.mu.Unlock()

@@ -120,6 +120,11 @@ var (
 	clusterFailoverRecreateTotal  = expvar.NewInt("aerolvm_cluster_failover_recreate_total")
 	clusterFailoverRecreateErrors = expvar.NewMap("aerolvm_cluster_failover_recreate_errors_total")
 	clusterFailoverReassignTotal  = expvar.NewInt("aerolvm_cluster_failover_reassign_total")
+	// recreate_waits counts recreate ticks that waited for a sandbox's
+	// earlier copy to stop (models.ErrEarlierCopyPresent): not failures,
+	// never reassigned, but a count that keeps rising for one sandbox is a
+	// copy nothing can confirm gone (a pod on a node nobody can reach).
+	clusterFailoverRecreateWaits = expvar.NewInt("aerolvm_cluster_failover_recreate_waits_total")
 
 	schedulerDecisions        = expvar.NewMap("aerolvm_scheduler_decisions_total")
 	schedulerCandidateRejects = expvar.NewMap("aerolvm_scheduler_candidate_rejects_total")

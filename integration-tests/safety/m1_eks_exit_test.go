@@ -35,7 +35,8 @@ import (
 // FAIL_STEP=up FAIL_HOW=cmd. cost_check returns 4 after the step COST_STOP
 // names. The cordon helpers are m1-lib.sh's own, with api and k stubbed.
 // DOWN=real swaps the stubbed step_down for m1-eks.sh's own, whose hm
-// (Helm) stub reads the terminal; refresh_credentials is m1-lib.sh's own.
+// (Helm) stub reads the terminal; refresh_credentials and the bounded it
+// runs aws under are m1-lib.sh's own.
 func m1Harness(t *testing.T) string {
 	t.Helper()
 	src, err := os.ReadFile(k8sFile(t, "m1/m1-eks.sh"))
@@ -102,7 +103,7 @@ behave() {
 	// shellFuncIf: node_cordon, node_uncordon and forget are newer than
 	// this harness; the code before them runs without (and shows what it
 	// did).
-	for _, fn := range []string{"api_cordon", "api_uncordon", "node_cordon", "node_uncordon", "forget", "lift_cordons", "refresh_credentials", "detach"} {
+	for _, fn := range []string{"api_cordon", "api_uncordon", "node_cordon", "node_uncordon", "forget", "lift_cordons", "bounded", "refresh_credentials", "detach"} {
 		b.WriteString(shellFuncIf(t, "m1/m1-lib.sh", fn))
 	}
 	b.WriteString("if [[ \"${DOWN:-}\" == real ]]; then\n" + shellFunc(t, "m1/m1-eks.sh", "step_down") + "fi\n")

@@ -151,14 +151,19 @@ func (p SlotPool) Serves(runtime string) bool {
 }
 
 // SlotPoolFor returns the pool runtime's creates draw from on this host.
-// ok=false means the host reports no bounded pool for it — a runtime without
-// one (isolate, uncapped WASM), or a peer that predates SlotPools — and
+// When more than one serves it (a Nitro node: the TAP pool and the Nitro
+// vCPU budget), a create needs a slot in each, so it returns the tightest:
+// the one with the fewest free slots, the first of those on a tie. ok=false
+// means the host reports no bounded pool for it — a runtime without one
+// (isolate, uncapped WASM), or a peer that predates SlotPools — and
 // placement treats that as "unknown, allow", like an empty SupportedRuntimes.
 func (s Snapshot) SlotPoolFor(runtime string) (SlotPool, bool) {
+	var tightest SlotPool
+	found := false
 	for _, p := range s.SlotPools {
-		if p.Serves(runtime) {
-			return p, true
+		if p.Serves(runtime) && (!found || p.Free < tightest.Free) {
+			tightest, found = p, true
 		}
 	}
-	return SlotPool{}, false
+	return tightest, found
 }
