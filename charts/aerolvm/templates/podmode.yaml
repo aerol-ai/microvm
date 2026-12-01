@@ -230,9 +230,9 @@ spec:
 is kept across upgrades (its Secret is read back), so every running sandbox
 pod keeps trusting the worker; the worker's certificate is signed again at
 each install and upgrade, and sandboxd reads it again when the Secret
-changes. helm template and GitOps tools cannot read the Secret back and
-would make a new CA each time: give your own with
-podMode.workerCertificate there. */}}
+changes. helm template and Argo CD cannot read the Secret back and would
+make a new CA each time (Flux runs helm upgrade, which can): give your own
+with podMode.workerCertificate there. */}}
 {{- $caName := printf "%s-worker-ca" $name }}
 {{- $old := lookup "v1" "Secret" .Release.Namespace $caName }}
 {{- $ca := dict }}

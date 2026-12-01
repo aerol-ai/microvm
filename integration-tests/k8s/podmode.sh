@@ -17,7 +17,9 @@
 #
 # What it does:
 #   - a namespace with Pod Security "restricted" for the release, and the
-#     chart in pod mode there, runc allowed (kind has no gVisor);
+#     chart in pod mode there, runc allowed (kind has no gVisor), and
+#     podMode.networkPolicyEnforced=true (kind's own network plugin
+#     enforces NetworkPolicy; the NetworkPolicy step checks it);
 #   - Pod Security baseline and the admission policy refuse a privileged
 #     pod and pods without an allowed RuntimeClass in the sandbox namespace;
 #   - the worker's service account can manage pods there and nothing else;
@@ -27,7 +29,8 @@
 #     a worker restart (the running sandbox still answers, over a link
 #     proved again with the new certificate), the NetworkPolicy (the
 #     sandbox reaches DNS, not a private address), destroy twice;
-#   - helm uninstall, and nothing left.
+#   - helm uninstall, and nothing left: no sandbox pod, no admission policy
+#     or its binding, no ClusterRoleBinding, no sandbox namespace.
 # AEROL_PODMODE_KEEP=1 keeps the install for a look afterwards. Exits 0 when
 # every step passed. It refuses any cluster but a local kind one.
 # Each step reads the result of the test just before it.
@@ -127,6 +130,9 @@ k create namespace "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null
 k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
 flags=(--set install.mode=pod --set podMode.sandboxNamespace="$sns"
   --set podMode.runtimeClasses.docker=runc --set podMode.runtimeClasses.gvisor=null --set podMode.allowRunc=true
+  # kind's own network plugin (kindnet, kind v0.24 and later) enforces
+  # NetworkPolicy; the private-address step below checks it does.
+  --set podMode.networkPolicyEnforced=true
   --set image.registry="$registry" --set image.tag="$tag" --set image.pullPolicy=Never
   --set worker.agent.resources.requests.cpu=250m --set worker.agent.resources.limits.cpu=250m
   --set worker.agent.resources.requests.memory=512Mi --set worker.agent.resources.limits.memory=512Mi)
@@ -184,7 +190,7 @@ start_pf() {
   pf=$!
   for _ in $(seq 1 30); do
     kill -0 "$pf" 2>/dev/null || return 1
-    curl -sf -o /dev/null "http://127.0.0.1:$port/ready" && return 0
+    curl -sf --max-time 5 -o /dev/null "http://127.0.0.1:$port/ready" && return 0
     sleep 1
   done
   return 1
@@ -195,12 +201,12 @@ token="$(k -n "$ns" get secret "$release-api-token" -o jsonpath='{.data.SB_PAT_T
 auth="Authorization: Bearer $token"
 j() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 create() {
-  curl -s -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes" -d "$1"
+  curl -s --max-time 180 -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes" -d "$1"
 }
 run() { # sandbox, shell command
   local body
   body="$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1]}))' "$2")"
-  curl -s -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body"
+  curl -s --max-time 60 -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body"
 }
 canary="env-canary-podmode-$RANDOM"
 t0=$(now_ms)
@@ -222,11 +228,11 @@ step "the pod spec holds neither the env nor a toolbox token" "$leak" "found in 
 rc="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["spec"]; print(s.get("runtimeClassName",""), s.get("automountServiceAccountToken"))' <<<"$spec")"
 [[ "$rc" == "runc False" ]]; step "the pod names its RuntimeClass and gets no API token ($rc)" $? "$rc"
 
-code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/stop")"
+code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/stop")"
 gone="$(k -n "$sns" get pod "$id" -o name 2>&1 || true)"
 [[ "$code" == 200 && "$gone" == *NotFound* ]]; step "stop: the pod is deleted" $? "$code $gone"
 t0=$(now_ms)
-code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/start")"
+code="$(curl -s --max-time 180 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/start")"
 start_ms=$(($(now_ms) - t0))
 out="$(run "$id" 'echo after-start')"
 [[ "$code" == 200 ]] && grep -q after-start <<<"$out"; step "start: a new pod, $start_ms ms, exec works" $? "$code $out"
@@ -302,12 +308,12 @@ for n in 2 3; do
   extra="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
   [[ -n "$extra" ]]; step "create $n: $extra, $ms ms" $? "$out"
   times="$times $ms"
-  [[ -n "$extra" ]] && curl -s -o /dev/null -H "$auth" -X DELETE "$api/sandboxes/$extra"
+  [[ -n "$extra" ]] && curl -s --max-time 120 -o /dev/null -H "$auth" -X DELETE "$api/sandboxes/$extra"
 done
 echo "creates (ms): $times"
 
-code="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$id")"
-code2="$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$id")"
+code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$id")"
+code2="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$id")"
 [[ ( "$code" == 200 || "$code" == 204 ) && "$code2" == 404 ]]; step "destroy, then again ($code, $code2)" $? ""
 left=""
 for _ in $(seq 1 30); do
@@ -316,4 +322,25 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 [[ -z "$left" ]]; step "no sandbox pods left" $? "$left"
+
+if [[ "${AEROL_PODMODE_KEEP:-}" != 1 ]]; then
+  echo "== uninstall: nothing left, the cluster-wide objects included"
+  kill "$pf" 2>/dev/null
+  wait "$pf" 2>/dev/null
+  pf=""
+  h uninstall "$release" -n "$ns" --wait --timeout 3m >/dev/null
+  step "helm uninstall" $? ""
+  left=""
+  for what in "validatingadmissionpolicy $release-sandbox-runtime-class" "validatingadmissionpolicybinding $release-sandbox-runtime-class" \
+    "clusterrolebinding $release-worker-issuer-discovery"; do
+    # shellcheck disable=SC2086 # kind and name
+    k get $what -o name >/dev/null 2>&1 && left="$left [$what]"
+  done
+  for _ in $(seq 1 60); do
+    k get namespace "$sns" >/dev/null 2>&1 || break
+    sleep 2
+  done
+  k get namespace "$sns" >/dev/null 2>&1 && left="$left [namespace $sns]"
+  [[ -z "$left" ]]; step "no admission policy, binding, ClusterRoleBinding or sandbox namespace left" $? "$left"
+fi
 exit "$failed"

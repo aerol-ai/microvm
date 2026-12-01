@@ -1191,7 +1191,10 @@ jobs:
       # install.mode: pod, on a kind cluster of its own, with the agent
       # image the split install built: one sandbox through the API, and
       # the walls around it. It prints its worker's log when a step fails.
+      # The script sets podMode.networkPolicyEnforced=true: kind's own
+      # network plugin enforces NetworkPolicy, and a step checks it does.
       - name: Pod mode on kind
+        timeout-minutes: 20
         run: |
           kc="$RUNNER_TEMP/podmode.kubeconfig"
           kind create cluster --name aerolvm-podmode --kubeconfig "$kc"

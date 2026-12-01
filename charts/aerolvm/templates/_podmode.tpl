@@ -114,6 +114,19 @@ chart_podmode_test.go checks each against sandboxd.
 {{- fail (printf "worker.egressDenyFloor and worker.egressPrivateRanges need networkPolicy.enabled=true %s: the sandbox namespace's NetworkPolicy is what holds them." $in) }}
 {{- end }}
 {{- end }}
+{{- /* That NetworkPolicy is the only wall between a sandbox and private
+addresses in pod mode (sandboxd refuses its own firewall there), and a
+network plugin that does not enforce NetworkPolicy ignores it without a
+word: the cloud metadata address, the VPC, every pod and Service, the
+worker's API and the kubelet would all be open. The chart cannot see the
+plugin, so the operator says it: podMode.networkPolicyEnforced. */}}
+{{- $enforced := $p.networkPolicyEnforced }}
+{{- if not (kindIs "bool" $enforced) }}
+{{- fail (printf "podMode.networkPolicyEnforced is true or false, got %v (pod mode)." $enforced) }}
+{{- end }}
+{{- if and (or .Values.worker.blockPrivateByDefault .Values.worker.egressDenyFloor .Values.worker.egressPrivateRanges) (not $enforced) }}
+{{- fail (printf "worker.blockPrivateByDefault, worker.egressDenyFloor and worker.egressPrivateRanges need podMode.networkPolicyEnforced=true %s: the sandbox namespace's NetworkPolicy is the only thing that keeps sandboxes off private addresses (the cloud metadata address, the VPC, every pod and Service, the worker and the kubelet), and a network plugin that does not enforce NetworkPolicy ignores it silently. Calico, Cilium, and the AWS VPC CNI with enableNetworkPolicy=true enforce it; the VPC CNI on its defaults and flannel do not. Set podMode.networkPolicyEnforced=true once your plugin enforces NetworkPolicy, or set worker.blockPrivateByDefault=false (and no egress ranges) to let sandboxes reach private addresses on purpose." $in) }}
+{{- end }}
 {{- /* worker.extraEnv: what sandboxd refuses in pod mode, what the chart
 sets itself, and what the NetworkPolicy does instead. A switch is refused
 only when on (strconv.ParseBool's true, as sandboxd reads it). */}}
@@ -186,6 +199,9 @@ in pod mode; kata is reserved, and every create of it is refused. */}}
 {{- $ns := toString ($p.sandboxNamespace | default "") }}
 {{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}
 {{- fail (printf "podMode.sandboxNamespace %q is not a namespace name (pod mode)." $ns) }}
+{{- end }}
+{{- if or (eq $ns "default") (hasPrefix "kube-" $ns) }}
+{{- fail (printf "podMode.sandboxNamespace cannot be %s in pod mode: the chart puts the sandbox NetworkPolicy, the admission policy and the worker's pod rights on it, which would cut off or take over the cluster's own pods there (cluster DNS among them). Use a namespace of its own." $ns) }}
 {{- end }}
 {{- if eq $ns .Release.Namespace }}
 {{- fail (printf "podMode.sandboxNamespace cannot be the release namespace %s in pod mode: sandbox pods get Pod Security baseline and an admission policy there, and the worker must not run beside them." $ns) }}

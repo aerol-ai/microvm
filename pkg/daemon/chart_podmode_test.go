@@ -188,7 +188,8 @@ func TestChartDefaultRendersUnchanged(t *testing.T) {
 var podModeInert = []string{"--set", "install.mode=default", "--set", "podMode.sandboxNamespace=aerolvm-system",
 	"--set", "podMode.createSandboxNamespace=false", "--set", "podMode.runtimeClasses.kata=kata-qemu", "--set", "podMode.allowRunc=true",
 	"--set", "podMode.toolbox.image=toolbox:1", "--set", "podMode.toolbox.path=/toolboxd", "--set", "podMode.startTimeout=soon",
-	"--set", "podMode.workerCertificate.existingSecret=cert", "--set", "podMode.issuerDiscovery=false"}
+	"--set", "podMode.workerCertificate.existingSecret=cert", "--set", "podMode.issuerDiscovery=false",
+	"--set", "podMode.networkPolicyEnforced=true"}
 
 // The pod-mode values change nothing while install.mode is default.
 func TestChartPodModeValuesAreInertByDefault(t *testing.T) {
@@ -208,9 +209,10 @@ func TestChartPodModeValuesAreInertByDefault(t *testing.T) {
 	}
 }
 
-// podFlags is pod mode on kind's terms: runc allowed and mapped, beside
-// gVisor.
-var podFlags = []string{"--set", "install.mode=pod"}
+// podFlags is pod mode, on a cluster whose network plugin enforces
+// NetworkPolicy (which pod mode needs to keep sandboxes off private
+// addresses).
+var podFlags = []string{"--set", "install.mode=pod", "--set", "podMode.networkPolicyEnforced=true"}
 
 // chartDocs is every object a render holds.
 func chartDocs(t *testing.T, rendered string) []map[string]any {
@@ -486,6 +488,13 @@ func podRefusals() []podRefusal {
 			names: "worker.blockPrivateByDefault", env: "SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT", value: "true"},
 		{name: "a deny floor with no NetworkPolicy", flags: []string{"--set", "networkPolicy.enabled=false", "--set", "worker.blockPrivateByDefault=false",
 			"--set", "worker.egressDenyFloor={10.96.0.1}"}, names: "worker.egressDenyFloor"},
+		// The NetworkPolicy is pod mode's only wall around private
+		// addresses: a plugin that ignores it must not pass unseen.
+		{name: "private ranges blocked, NetworkPolicy not known to be enforced", flags: []string{"--set", "podMode.networkPolicyEnforced=false"},
+			names: "podMode.networkPolicyEnforced=true"},
+		{name: "a deny floor, NetworkPolicy not known to be enforced", flags: []string{"--set", "podMode.networkPolicyEnforced=false",
+			"--set", "worker.blockPrivateByDefault=false", "--set", "worker.egressPrivateRanges={100.64.0.0/16}"}, names: "podMode.networkPolicyEnforced=true"},
+		{name: "enforced is not a yes or no", flags: []string{"--set-string", "podMode.networkPolicyEnforced=yes"}, names: "podMode.networkPolicyEnforced is true or false"},
 		{name: "no RuntimeClass", flags: []string{"--set", "podMode.runtimeClasses=null"}, names: "podMode.runtimeClasses"},
 		{name: "a runtime sandboxd does not name", flags: []string{"--set", "podMode.runtimeClasses.kata=kata-qemu"}, names: "podMode.runtimeClasses.kata"},
 		{name: "a bad RuntimeClass name", flags: []string{"--set", "podMode.runtimeClasses.gvisor=Not_A_Name"}, names: "podMode.runtimeClasses.gvisor"},
@@ -495,6 +504,10 @@ func podRefusals() []podRefusal {
 		{name: "a start timeout sandboxd cannot read", flags: []string{"--set", "podMode.startTimeout=soon"}, names: "podMode.startTimeout"},
 		{name: "sandboxes in the release namespace", flags: []string{"--set", "podMode.sandboxNamespace=aerolvm-system"}, names: "podMode.sandboxNamespace"},
 		{name: "a bad sandbox namespace", flags: []string{"--set", "podMode.sandboxNamespace=Sandboxes"}, names: "podMode.sandboxNamespace"},
+		{name: "sandboxes in kube-system", flags: []string{"--set", "podMode.sandboxNamespace=kube-system", "--set", "podMode.createSandboxNamespace=false"},
+			names: "podMode.sandboxNamespace cannot be kube-system"},
+		{name: "sandboxes in default", flags: []string{"--set", "podMode.sandboxNamespace=default", "--set", "podMode.createSandboxNamespace=false"},
+			names: "podMode.sandboxNamespace cannot be default"},
 		{name: "a certificate with no CA", flags: []string{"--set", "podMode.workerCertificate.existingSecret=c"}, names: "existingCAConfigMap"},
 		{name: "a cluster without ValidatingAdmissionPolicy", flags: []string{"--api-versions", "apps/v1/StatefulSet"}, names: "Kubernetes 1.30"},
 	}
@@ -546,6 +559,13 @@ func TestChartPodModeRefusals(t *testing.T) {
 	t.Run("an install mode the chart does not know", func(t *testing.T) {
 		if _, err := renderChart(helm, "--set", "install.mode=pods"); err == nil || !strings.Contains(err.Error(), "install.mode is default or pod") {
 			t.Fatalf("install.mode=pods: err = %v", err)
+		}
+	})
+	t.Run("private addresses open on purpose, plugin unknown", func(t *testing.T) {
+		// No blocking asked for: nothing relies on the NetworkPolicy, so
+		// the plugin need not be vouched for.
+		if _, err := renderChart(helm, "--set", "install.mode=pod", "--set", "worker.blockPrivateByDefault=false"); err != nil {
+			t.Fatal(err)
 		}
 	})
 	t.Run("switches set off", func(t *testing.T) {
