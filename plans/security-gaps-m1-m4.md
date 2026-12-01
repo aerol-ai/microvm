@@ -1275,6 +1275,30 @@ Firecracker worker pool on EKS, its warm pool turned on in that pool, and
 the numbers from SP-A. The only new part is a docs section that explains
 when to pick (a) or (b).
 
+**Built (2026-12-01, offline; no AWS).**
+
+| Piece | Where |
+|---|---|
+| `worker.firecracker.warmPool.depth`: the chart turns the warm VM pool on (0, the default, renders every existing install byte for byte as before) | `charts/aerolvm/values.yaml`, `templates/_helpers.tpl`, `pkg/daemon/chart_firecracker_warm_test.go` |
+| `NestedVirtSandboxes` in the one-click EKS stack (default `Disabled`): Karpenter machines with `cpuOptions.nestedVirtualization: enabled` on the `m8i` of the chosen size, one `firecracker-kvm` pool running gVisor and Firecracker, warm pool depth 4, `aerolvm k8s verify` probing from a Firecracker VM too; refuses a release whose chart lacks the warm pool setting | `packaging/eks/aerolvm-eks.yaml`, `integration-tests/safety/eks_stack_nested_test.go` |
+| SP-A's bench from a pod in the cluster, and a `pod-m8i` leg that runs it on kind with the chart's settings | `integration-tests/k8s/m2/spa-pod.sh`, `integration-tests/k8s/fckind/spa.sh` (fckind proof `spa`), `integration-tests/k8s/m2/spa.sh` |
+
+- **One Firecracker setting per cluster.** `worker.firecracker` is in the
+  one worker pod template, so every pool's workers run the `--kvm`
+  preflight; a pool's `runtimes` only narrows what it advertises. A gVisor
+  pool on machines without `/dev/kvm` cannot sit beside a Firecracker pool.
+  For (a) this costs little: nested virtualization is one launch setting on
+  the same machine sizes, with no reboot or memory pool, so the stack runs
+  both runtimes in one pool on nested machines. The same limit makes (b)
+  replace the gVisor pool (#1524). A per-pool Firecracker setting would be
+  an operator change of its own.
+- **Left: the live check on EKS**, owner-approved, about $2.20 (about $1.45
+  an hour for 1.5 hours): the stack with `NestedVirtSandboxes` on a release
+  that has it, `spa-pod.sh` for the numbers on EKS, and one move by cordon
+  (`packaging/eks/README.md`). Before it, the cheaper `spa.sh --legs
+  pod-m8i` (about $0.51, at most $0.80) checks the chart's warm pool in the
+  worker pod on one nested m8i.2xlarge.
+
 ---
 
 ## 5. M3: a confidential tier with attestation-gated secrets
