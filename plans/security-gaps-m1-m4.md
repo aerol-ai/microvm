@@ -1506,6 +1506,19 @@ setup, staging and leak check, `owner=aerolvm-spike`, no SSH):
    answer `ERR nsm: …` (no NSM); with `cpu_overcommit: false` the launch
    must fail at `InstanceStart` (flags do not match).
 
+**The kit for it (2026-12-01, offline; not run yet).** `spb.sh` runs this
+check as its steps `eif-attest` and `eif-negative`, next to `kernel-direct`
+and `kernel-confidential` (the guest kernel alone, in both modes, with an
+attestation document in confidential mode) and `sandboxd` (AerolVM on
+Nitro: cold create, stop and start, the vCPU budget's 503, the parked pool,
+delete). The guest files are the "Nitro guest" workflow's (or a release's),
+given with `M2_SPB_GUEST_DIR`; `build.sh --verify` checks them against the
+commit's pins before the run starts and again on the machine. They are
+staged through S3, not built on the machine: the same bytes, minutes less
+machine time, and no snapshot.debian.org, Docker Hub or crates.io during a
+paid run. Dry run: planned $0.16, worst $0.45 (one m7i.xlarge, 45 minutes
+planned, 120 at most).
+
 ---
 
 ## 6. M4: an install with no privileged pod ("pod mode")

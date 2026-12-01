@@ -1,4 +1,5 @@
-# lib.sh: shared by the M2 spike scripts (spa.sh, spb.sh, leak-check.sh).
+# lib.sh: shared by the M2 kit's scripts (spa.sh, spb.sh, fchost.sh,
+# leak-check.sh).
 # Sourced, never run. Works on macOS's bash 3.2.
 #
 # What every launch here does (plans/security-gaps-m1-m4.md §4.2, §7):

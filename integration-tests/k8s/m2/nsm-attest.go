@@ -5,7 +5,9 @@
 // the raw CBOR response base64-encoded on one line. With -vsock <port> it
 // also sends that line to the parent (CID 2) over vsock, which Firecracker
 // forwards to the host socket <vsock uds>_<port>; that is the only way out
-// of a confidential sandbox started without debug_mode. Spike SP-B tool
+// of a confidential sandbox started without debug_mode. With -info <text>
+// it first sends "NSM-INFO <text, base64>" on the same connection (the
+// kernel-confidential step's guest facts). Spike SP-B tool
 // (plans/security-gaps-m1-m4.md §4.2 step 3); spb.py verifies the document.
 //
 // It is built inside the AerolVM module (spb-setup.sh, which drops the
@@ -18,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -69,12 +72,17 @@ func request(nonce []byte) []byte {
 func main() {
 	port := flag.Uint("vsock", 0, "also send the line to the parent on this vsock port")
 	nonce := flag.String("nonce", "spb-nonce", "nonce to bind into the document (at most 64 bytes)")
+	info := flag.String("info", "", "also send this text, base64, as an NSM-INFO line before the document")
 	flag.Parse()
+	var first []string
+	if *info != "" {
+		first = append(first, "NSM-INFO "+base64.StdEncoding.EncodeToString([]byte(*info)))
+	}
 
 	f, err := os.OpenFile("/dev/nsm", os.O_RDWR, 0)
 	if err != nil {
 		fmt.Println("NSM-ERROR open /dev/nsm:", err)
-		send(*port, "NSM-ERROR open /dev/nsm: "+err.Error())
+		send(*port, append(first, "NSM-ERROR open /dev/nsm: "+err.Error())...)
 		os.Exit(1)
 	}
 	req := request([]byte(*nonce))
@@ -86,17 +94,19 @@ func main() {
 	start := time.Now()
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), nsmIoctlRaw, uintptr(unsafe.Pointer(&raw))); errno != 0 {
 		fmt.Println("NSM-ERROR ioctl:", errno)
-		send(*port, "NSM-ERROR ioctl: "+errno.Error())
+		send(*port, append(first, "NSM-ERROR ioctl: "+errno.Error())...)
 		os.Exit(1)
 	}
 	runtime.KeepAlive(req)
 	runtime.KeepAlive(resp)
 	line := fmt.Sprintf("NSM-DOC %d %s", time.Since(start).Microseconds(), base64.StdEncoding.EncodeToString(resp[:raw.response.len]))
 	fmt.Println(line)
-	send(*port, line)
+	send(*port, append(first, line)...)
 }
 
-func send(port uint, line string) {
+// send writes the lines to the parent on one connection, then closes it,
+// so the parent reads to the end.
+func send(port uint, lines ...string) {
 	if port == 0 {
 		return
 	}
@@ -116,7 +126,7 @@ func send(port uint, line string) {
 		fmt.Println("NSM-ERROR vsock connect:", err)
 		return
 	}
-	b := []byte(line + "\n")
+	b := []byte(strings.Join(lines, "\n") + "\n")
 	for len(b) > 0 {
 		n, err := unix.Write(fd, b)
 		if err != nil {
