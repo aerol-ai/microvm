@@ -372,3 +372,118 @@ echo "agent: $(spa_cpu_delta "$a" "$(spa_cpu "$k" aerolvm-0 agent)")"; echo "run
 		}
 	}
 }
+
+// M2_SPA_* reach the pod leg's machine: m2/spa.sh renders them into
+// fckind's user data as M2_SPA, and refuses an agent CPU that is not one.
+func TestSPAPodSettingsReachTheMachine(t *testing.T) {
+	state := t.TempDir()
+	out, code, calls := m2Run(t, "spa.sh", []string{"M2_STATE=" + state, "M2_SPA_CYCLES=0", "M2_SPA_IDLE_CYCLES=0", "M2_SPA_AGENT_CPU_B=2"},
+		"--dry-run", "--run", "m2t-spab", "--legs", "pod-m8i")
+	if code != 0 || calls != "" {
+		t.Fatalf("exit %d, aws calls %q\n%s", code, calls, out)
+	}
+	if !strings.Contains(out, "samples 20, cycles 0 busy + 0 idle; pod B pass with agent cpu 2") {
+		t.Errorf("no settings line:\n%s", out)
+	}
+	ud, err := os.ReadFile(filepath.Join(state, "m2t-spab", "userdata-pod-m8i.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ud), "export M2_SPA='20 0 0 2'") {
+		t.Errorf("the user data does not carry the settings")
+	}
+	for _, bad := range []string{"2; rm -rf /", "0", "two", "1.5"} {
+		out, code, calls := m2Run(t, "spa.sh", []string{"M2_SPA_AGENT_CPU_B=" + bad}, "--dry-run", "--run", "m2t-spab2", "--legs", "pod-m8i")
+		if code != 2 || calls != "" {
+			t.Errorf("M2_SPA_AGENT_CPU_B=%q: exit %d (want 2)\n%s", bad, code, out)
+		}
+	}
+	// fckind.sh renders the same user data on its own, with the defaults.
+	b, _ := os.ReadFile(k8sFile(t, "fckind.sh"))
+	if !strings.Contains(string(b), `.replace("@SPA@", "")`) {
+		t.Error("fckind.sh leaves @SPA@ in its user data")
+	}
+}
+
+// fckind's spa proof reads M2_SPA, and with an agent CPU for B runs a
+// second, warm-only pass after the graded one: the chart upgraded with that
+// CPU (requests equal to limits), the worker made again, the bench's lines
+// relabelled "FCK SPA B agent_cpu=<n>" so verdict.py never reads them.
+func TestSPAPodBPass(t *testing.T) {
+	dir, work := t.TempDir(), t.TempDir()
+	log := filepath.Join(dir, "calls")
+	write := func(path, body string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := "echo \"$(basename \"$0\") $*\" >>" + log + "\n"
+	write(filepath.Join(dir, "helm"), "#!/bin/sh\n"+rec)
+	write(filepath.Join(dir, "docker"), "#!/bin/sh\necho unknown\n")
+	write(filepath.Join(dir, "kubectl"), "#!/bin/sh\n"+rec+"case \"$*\" in *limits.cpu*) echo 2;; esac\n")
+	write(filepath.Join(work, "integration-tests/k8s/m2/spa-pod.sh"), "#!/bin/sh\necho \"spa-pod.sh $*\" >>"+log+"\n"+
+		"echo 'SPA warm stages: {\"fc_warm\": 70.1}'\necho 'SPA VERDICT warm create p50 70.1 ms over 20 hits of 20 (go: under 100 ms) -> PASS'\necho 'SPA-POD PASS: 2 verdicts, all PASS'\n")
+	run := func(spa, code string) string {
+		cmd := exec.Command("bash", "-c", `say() { echo "FCK $*"; }; . "$1"; `+code, "bash", k8sFile(t, "fckind", "spa.sh"))
+		cmd.Dir = work
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "M2_SPA="+spa)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return string(out)
+	}
+	for spa, want := range map[string]string{
+		"20 0 0 2":        "spa settings: samples 20, cycles 0 busy + 0 idle, B pass with agent cpu 2",
+		"5 40 20 1500m":   "spa settings: samples 5, cycles 40 busy + 20 idle, B pass with agent cpu 1500m",
+		"":                "spa settings: samples 20, cycles 40 busy + 20 idle\n",
+		"@SPA@":           "spa settings: samples 20, cycles 40 busy + 20 idle\n",
+		"20 0 0 2;reboot": "spa settings: samples 20, cycles 0 busy + 0 idle\n",
+	} {
+		if out := run(spa, "spa_settings"); !strings.Contains(out, want) {
+			t.Errorf("M2_SPA=%q: %q, want %q", spa, out, want)
+		}
+	}
+
+	out := run("20 0 0 2", `spa_settings; spa_pass_b "kubectl -n aerolvm" aerolvm-0`)
+	calls, _ := os.ReadFile(log)
+	for _, want := range []string{
+		"helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values --set worker.agent.resources.requests.cpu=2 --set worker.agent.resources.limits.cpu=2",
+		"kubectl -n aerolvm delete pod aerolvm-0 --wait=true",
+		"kubectl -n aerolvm wait --for=condition=Ready pod/aerolvm-0 --timeout=300s",
+		"--leg pod-m8i-b --depth 4 --samples 20 --cycles 0 --idle-cycles 0 --warm-only 1 --namespace aerolvm-spa-b",
+	} {
+		if !strings.Contains(string(calls), want) {
+			t.Errorf("no call %q in:\n%s", want, calls)
+		}
+	}
+	for _, want := range []string{
+		"FCK SPA B agent_cpu=2: agent cpu limit now 2",
+		`FCK SPA B agent_cpu=2 warm stages: {"fc_warm": 70.1}`,
+		"FCK SPA B agent_cpu=2 VERDICT warm create p50 70.1 ms",
+		"FCK SPA-POD B PASS",
+		"FCK SPA B agent_cpu=2: cpu agent over the bench: unknown",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+
+	// verdict.py grades the graded pass alone: a B line, even a FAIL, is
+	// not read.
+	needTools(t, "python3")
+	state := t.TempDir()
+	lines := "FCK SPA VERDICT pause/resume: busy 40 of 40 intact (0 lost); idle 20 of 20 intact (0 lost) (go: every cycle intact) -> PASS\n" +
+		"FCK SPA VERDICT warm create p50 90.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\n" +
+		"FCK SPA B agent_cpu=2 VERDICT warm create p50 300.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL\nFCK DONE\n"
+	if err := os.WriteFile(filepath.Join(state, "pod-m8i.txt"), []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vout, _ := exec.Command("python3", "-I", k8sFile(t, "m2", "verdict.py"), state).CombinedOutput()
+	if !strings.Contains(string(vout), "VERDICT SP-A: go") || strings.Contains(string(vout), "300.0") {
+		t.Errorf("verdict.py read a B line:\n%s", vout)
+	}
+}

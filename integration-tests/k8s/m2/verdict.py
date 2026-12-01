@@ -18,7 +18,12 @@ import sys
 
 def bench(lines):
     out = [l[len("SPA VERDICT "):] for l in lines if l.startswith("SPA VERDICT ")]
-    return out, bool(out) and all(l.endswith("PASS") for l in out) and len(out) >= 2
+    ok = bool(out) and all(l.endswith("PASS") for l in out) and len(out) >= 2
+    if any(l.endswith("SKIPPED") for l in out):
+        # A check the run was told to skip (0 pause/resume cycles) is not
+        # a pass: the leg is no go, and the line says why.
+        out.append("a check was skipped, so this leg cannot be go; read each VERDICT line above on its own")
+    return out, ok
 
 
 def move(lines):
