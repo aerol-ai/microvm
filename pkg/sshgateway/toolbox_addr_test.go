@@ -158,3 +158,54 @@ func TestHandleSession_ShellToolboxAddressError(t *testing.T) {
 		t.Fatalf("stderr = %q", channel.stderr.(*bytes.Buffer).String())
 	}
 }
+
+// Review of #1531: a pod-mode sandbox's toolbox is on its worker's pinned
+// link only; the local session paths dial its address in clear and would
+// send its toolbox token there. On a node where pod mode was turned off and
+// its rows kept, a shell or an exec for one is refused, and its address is
+// never called.
+func TestPodModeSandboxGetsNoLocalSession(t *testing.T) {
+	var called []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = append(called, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	host := strings.TrimPrefix(srv.URL, "http://")
+	ip, port, _ := strings.Cut(host, ":")
+	var toolboxPort int
+	for _, c := range port {
+		toolboxPort = toolboxPort*10 + int(c-'0')
+	}
+	sb := &models.Sandbox{ID: "sb-pod", Status: models.SandboxStatusStarted, Engine: models.ContainerEngineKubepod,
+		ContainerID: "sb-pod", ContainerIP: ip, ToolboxToken: "secret-toolbox-token"}
+	for _, engine := range []string{models.ContainerEngineDocker, models.ContainerEngineContainerd} {
+		g := &Gateway{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), dockerCli: &fakeDockerExec{},
+			containerEngine: engine, toolboxPort: toolboxPort, svc: &fakeLookup{sandbox: sb}}
+		if _, err := g.sessionToolboxAddr(context.Background(), sb); !errors.Is(err, errPodModeSSH) {
+			t.Fatalf("%s: sessionToolboxAddr = %v, want errPodModeSSH", engine, err)
+		}
+		for _, req := range []*ssh.Request{{Type: "shell"}, {Type: "exec", Payload: encodeString("echo hi")}} {
+			channel := &fakeChannel{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}}
+			requests := make(chan *ssh.Request, 1)
+			requests <- req
+			close(requests)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				g.handleSession(context.Background(), "sb-pod", "session", "default", false, channel, requests)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handleSession did not return")
+			}
+			if req.Type == "exec" && engine == models.ContainerEngineContainerd && channel.exitStatus() != 1 {
+				t.Fatalf("%s %s: exit status %d, want 1", engine, req.Type, channel.exitStatus())
+			}
+		}
+	}
+	if len(called) > 0 {
+		t.Fatalf("the pod-mode sandbox's address was called: %v", called)
+	}
+}

@@ -85,10 +85,16 @@ func (s *Service) syncSandboxPublicRouteHeld(ctx context.Context, sandbox *model
 // read under rootRouteLocks, which the fence's own swap also takes (via
 // syncSandboxPublicRoute), so a reconcile or start that read the fence just
 // before it went up cannot land its live route after the 503.
+//
+// A pod-mode sandbox gets that 503 shape always: its toolbox is served only
+// on its worker's pinned mTLS link, which Caddy cannot use, and its pod's
+// plain port answers /health alone. Routing there would send each caller's
+// toolbox token across the cluster network in clear. Its toolbox is reached
+// through the API (/v1/sandboxes/{id}/toolbox), as the SDKs reach it.
 func (s *Service) writeSandboxPublicRoute(ctx context.Context, sandbox *models.Sandbox) error {
 	unlock := s.rootRouteLocks.lock(sandbox.ID)
 	defer unlock()
-	if s.OwnershipFenced(sandbox.ID) {
+	if s.OwnershipFenced(sandbox.ID) || models.SandboxEngine(sandbox) == models.ContainerEngineKubepod {
 		return s.publicRoutes().UpsertFencedSandboxRoute(ctx, sandbox.ID, sandboxCustomHostnamesList(sandbox))
 	}
 	return s.publicRoutes().UpsertSandboxRoute(ctx, sandbox.ID, sandbox.ContainerIP, s.cfg.ToolboxPort, sandboxCustomHostnames(sandbox))

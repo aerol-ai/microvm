@@ -16,10 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/podtrust"
+	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/readyproto"
+	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
 
 // The worker's channel to one pod (M4 PR 4). The first connection to a
@@ -36,6 +39,17 @@ const (
 	// linkCallTimeout bounds one call on a pinned channel other than the
 	// toolbox API's (whose calls the caller bounds).
 	linkCallTimeout = 30 * time.Second
+	// linkIdleTimeout closes a pooled connection to a pod that has been
+	// idle this long, so links to quiet or gone pods hold no sockets
+	// (review of #1522). Renewals (every third of a lease) keep a fenced
+	// pod's connection warm.
+	linkIdleTimeout = 90 * time.Second
+	// linkListenTimeout bounds the wait for toolboxd's mTLS listener in a
+	// pod that has just started: the kubelet reports a pod running as soon
+	// as its container starts, a moment before toolboxd has bound the
+	// port, and the first dial was refused (seen on kind, sandboxd in pod
+	// mode). Only a refused connection is tried again.
+	linkListenTimeout = 30 * time.Second
 	// maxIdentityBytes bounds the identity answer: one JWT.
 	maxIdentityBytes = 64 << 10
 )
@@ -65,32 +79,96 @@ func (d *Driver) link(ctx context.Context, name, uid, ip string) (*podLink, erro
 	if l != nil && l.uid == uid && l.base == "https://"+addr {
 		return l, nil
 	}
-	key, err := d.prove(ctx, addr, name, uid)
+	key, err := d.proveWhenListening(ctx, addr, name, uid)
 	if err != nil {
 		return nil, err
 	}
 	l = &podLink{
 		uid:  uid,
 		base: "https://" + addr,
-		client: &http.Client{Transport: &http.Transport{
-			TLSClientConfig:     podtrust.PinnedClientConfig(d.cfg.ClientCertificate, key),
-			DialContext:         (&net.Dialer{Timeout: linkDialTimeout}).DialContext,
+		client: &http.Client{Transport: httpsOnly{next: &http.Transport{
+			TLSClientConfig: podtrust.PinnedClientConfig(d.cfg.ClientCertificate, key),
+			// The toolbox dialer: a pod that dies without closing its
+			// connections is noticed within the dead-peer bound
+			// (SB_TOOLBOX_DEAD_PEER_TIMEOUT), not when the kernel gives up.
+			DialContext:         toolboxhttp.DialContext,
 			TLSHandshakeTimeout: linkDialTimeout,
+			IdleConnTimeout:     linkIdleTimeout,
 			ForceAttemptHTTP2:   false,
-		}},
+		}}},
 	}
 	d.linkMu.Lock()
+	if cur := d.links[name]; cur != nil && cur.uid == uid && cur.base == l.base {
+		// Another caller proved the same pod meanwhile: keep its link (and
+		// its lease anchor), drop this one.
+		d.linkMu.Unlock()
+		l.client.CloseIdleConnections()
+		return cur, nil
+	}
+	old := d.links[name]
 	d.links[name] = l
 	d.linkMu.Unlock()
+	if old != nil {
+		old.client.CloseIdleConnections()
+	}
 	return l, nil
 }
 
-// forgetLink drops the channel to pod name (it was stopped or destroyed).
+// proveWhenListening is prove, tried again with backoff while the pod
+// refuses the connection (toolboxd not listening yet), up to
+// linkListenTimeout (listenWait). Any other failure, a refused proof among them, ends
+// it at once.
+func (d *Driver) proveWhenListening(ctx context.Context, addr, name, uid string) ([32]byte, error) {
+	deadline := time.Now().Add(d.listenWait)
+	for delay := d.pollMin; ; delay = min(delay*2, d.pollMax) {
+		key, err := d.prove(ctx, addr, name, uid)
+		if err == nil || !errors.Is(err, syscall.ECONNREFUSED) || time.Now().Add(delay).After(deadline) {
+			return key, err
+		}
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return key, err
+		case <-t.C:
+		}
+	}
+}
+
+// forgetLink drops the channel to pod name (it was stopped or destroyed,
+// or is not there) and closes its idle connections.
 func (d *Driver) forgetLink(name string) {
 	d.linkMu.Lock()
+	l := d.links[name]
 	delete(d.links, name)
 	d.linkMu.Unlock()
+	if l != nil {
+		l.client.CloseIdleConnections()
+	}
 }
+
+// ErrPlainToolboxCall is a call to a pod-mode sandbox that is not https:
+// its toolbox token would cross the network in clear.
+var ErrPlainToolboxCall = errors.New("kubepod: a pod-mode sandbox's toolbox is reached only over its pinned mTLS link (https)")
+
+// httpsOnly is a pod link's transport: it refuses every request that is
+// not https, so no caller can send a pod's toolbox token in clear by
+// building an http:// URL, and passes the rest to the pinned transport.
+type httpsOnly struct{ next *http.Transport }
+
+func (h httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL == nil || r.URL.Scheme != "https" {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, ErrPlainToolboxCall
+	}
+	return h.next.RoundTrip(r)
+}
+
+// CloseIdleConnections lets http.Client.CloseIdleConnections reach the
+// pinned transport.
+func (h httpsOnly) CloseIdleConnections() { h.next.CloseIdleConnections() }
 
 // prove connects to addr, asks the pod who it is on that one connection,
 // and checks the answer is a token for pod name with uid. It returns the
@@ -210,9 +288,10 @@ func (d *Driver) adopt(ctx context.Context, l *podLink, sandboxID, token string,
 }
 
 // ToolboxEndpoint is how the rest of the worker reaches a pod-mode
-// sandbox's toolbox API (wired in PR 6): an HTTP client pinned to the pod's
-// proved key and the base URL to call, with the toolbox token as usual.
-// The plain port answers /health only.
+// sandbox's toolbox API: an HTTP client pinned to the pod's proved key and
+// the base URL to call, with the toolbox token as usual. The client
+// refuses any request that is not https (httpsOnly). The plain port
+// answers /health only.
 func (d *Driver) ToolboxEndpoint(ctx context.Context, containerRef string) (*http.Client, string, error) {
 	name := podName(strings.TrimSpace(containerRef))
 	p, err := d.getPod(ctx, name)
@@ -227,4 +306,17 @@ func (d *Driver) ToolboxEndpoint(ctx context.Context, containerRef string) (*htt
 		return nil, "", err
 	}
 	return l.client, l.base, nil
+}
+
+var _ sbruntime.ToolboxChannel = (*Driver)(nil)
+
+// ToolboxChannel is runtime.ToolboxChannel: the pinned link's base URL and
+// its https-only transport, for the service's toolbox proxy, identity push
+// and health read.
+func (d *Driver) ToolboxChannel(ctx context.Context, containerRef string) (string, http.RoundTripper, error) {
+	client, base, err := d.ToolboxEndpoint(ctx, containerRef)
+	if err != nil {
+		return "", nil, err
+	}
+	return base, client.Transport, nil
 }

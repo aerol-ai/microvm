@@ -140,6 +140,9 @@ type Driver struct {
 	// undoWait bounds a failed create's clean-up (undoTimeout; tests
 	// shrink it).
 	undoWait time.Duration
+	// listenWait bounds the wait for a new pod's toolboxd to listen
+	// (linkListenTimeout; tests shrink it).
+	listenWait time.Duration
 	// shortWatch is the shortWatch constant; tests shrink it.
 	shortWatch time.Duration
 	// verifier checks a pod's proof of who it is (podidentity.go); links
@@ -272,6 +275,7 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 		retryMin:   watchRetryMin,
 		retryMax:   watchRetryMax,
 		undoWait:   undoTimeout,
+		listenWait: linkListenTimeout,
 		shortWatch: shortWatch,
 		verifier:   newTokenVerifier(client),
 		links:      map[string]*podLink{},
@@ -460,19 +464,12 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 			return nil, fmt.Errorf("kubepod: the sandbox's env: %w", err)
 		}
 	}
-	state, err := d.Start(ctx, containerRef)
+	state, p, err := d.startPod(ctx, containerRef)
 	if err != nil {
 		return nil, err
 	}
-	name := state.ContainerID
-	p, err := d.getPod(ctx, name)
-	if err == nil {
-		err = d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
-		if err != nil {
-			d.undo(ctx, name, p.Metadata.UID, false)
-		}
-	}
-	if err != nil {
+	if err := d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env); err != nil {
+		d.undo(ctx, p.Metadata.Name, p.Metadata.UID, false)
 		return nil, err
 	}
 	return state, nil
@@ -523,56 +520,68 @@ func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string, takeover
 // still runs is left alone (Start is idempotent); one that ended, or is
 // stopping, must be gone first, since the new one takes its name.
 func (d *Driver) Start(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, error) {
+	state, _, err := d.startPod(ctx, containerRef)
+	return state, err
+}
+
+// startPod is Start that also returns the pod it left running: the one it
+// found running, or the one it made. StartWithIdentityEnv hands over to
+// that pod; it used to read the pod again, and a failed second read left
+// the pod running and not adopted (review of #1522).
+func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, *Pod, error) {
 	name := podName(strings.TrimSpace(containerRef))
 	p, err := d.getPod(ctx, name)
 	switch {
 	case err == nil:
 		if !d.owns(p) {
-			return nil, fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, p.Metadata.Labels[LabelWorker])
+			return nil, nil, fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, p.Metadata.Labels[LabelWorker])
 		}
 		if p.Metadata.DeletionTimestamp == nil && !ended(p) {
-			return d.waitRunning(ctx, name, p.Metadata.UID)
+			state, err := d.waitRunning(ctx, name, p.Metadata.UID)
+			return state, p, err
 		}
 		if p.Metadata.DeletionTimestamp == nil {
 			if err := d.client.DeletePod(ctx, d.cfg.Namespace, name, p.Metadata.UID, d.cfg.StopGrace); err != nil && !isNotFound(err) && !isConflict(err) {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if err := d.waitGone(ctx, name, p.Metadata.UID, d.cfg.StopTimeout); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	case !isNotFound(err):
-		return nil, err
+		return nil, nil, err
 	}
+	// Whatever link this worker held to the pod of that name is stale now.
+	d.forgetLink(name)
 	kept, err := d.specs.get(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("kubepod: sandbox %s has no pod and no kept spec: %w", containerRef, sbruntime.ErrInstanceNotFound)
+		return nil, nil, fmt.Errorf("kubepod: sandbox %s has no pod and no kept spec: %w", containerRef, sbruntime.ErrInstanceNotFound)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fresh, err := d.rebuild(kept, name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := d.requireGrant(fresh, sandboxIDOf(fresh)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, fresh)
 	if err != nil {
 		if isAlreadyExists(err) {
-			return nil, fmt.Errorf("%w: pod %s came back while starting", ErrOldPodPresent, name)
+			return nil, nil, fmt.Errorf("%w: pod %s came back while starting", ErrOldPodPresent, name)
 		}
 		d.undoUnanswered(ctx, err, name, sandboxIDOf(fresh))
-		return nil, err
+		return nil, nil, err
 	}
 	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
 	if err != nil {
 		// The sandbox still exists, stopped: keep its spec.
 		d.undo(ctx, name, created.Metadata.UID, false)
-		return nil, err
+		return nil, nil, err
 	}
-	return state, nil
+	return state, created, nil
 }
 
 // rebuild makes a start's pod from a kept spec: it reads back only the
@@ -607,6 +616,8 @@ func (d *Driver) Stop(ctx context.Context, containerRef string) error {
 	name := podName(strings.TrimSpace(containerRef))
 	p, err := d.getPod(ctx, name)
 	if isNotFound(err) {
+		// No pod: whatever link this worker held to one is stale.
+		d.forgetLink(name)
 		return nil
 	}
 	if err != nil {
@@ -614,7 +625,8 @@ func (d *Driver) Stop(ctx context.Context, containerRef string) error {
 	}
 	if !d.owns(p) {
 		// Another worker's pod of this name (the sandbox was recreated
-		// there): not this worker's to stop.
+		// there): not this worker's to stop, and not this worker's link.
+		d.forgetLink(name)
 		return nil
 	}
 	return d.deleteAndWait(ctx, p, d.cfg.StopGrace)
@@ -641,7 +653,10 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 			return err
 		}
 	}
+	// deleteAndWait forgot the link of a pod it deleted; with no pod of
+	// this worker's, a link held to an earlier one is stale all the same.
 	// The sandbox is gone here, and so is any takeover of it.
+	d.forgetLink(name)
 	d.forgetTakeover(name)
 	return d.specs.remove(name)
 }
@@ -877,14 +892,18 @@ func (d *Driver) waitRunning(ctx context.Context, name, uid string) (*models.San
 // deleteAndWait deletes p (by UID, so never a newer pod of its name) and
 // waits until it is gone.
 func (d *Driver) deleteAndWait(ctx context.Context, p *Pod, grace time.Duration) error {
-	d.forgetLink(p.Metadata.Name)
 	err := d.client.DeletePod(ctx, d.cfg.Namespace, p.Metadata.Name, p.Metadata.UID, grace)
-	if isNotFound(err) || isConflict(err) {
-		// Gone, or already replaced by another pod: the one meant is gone.
-		return nil
-	}
-	if err != nil {
+	if err != nil && !isNotFound(err) && !isConflict(err) {
+		// The delete did not land (the API server is down, say): the pod
+		// still runs, and its lease is still renewed over its link, which
+		// is kept. Dropping it here ended healthy pods (review of #1531).
 		return err
+	}
+	// Deleted, gone, or replaced by another pod: it is no longer renewed
+	// (a stopping pod is not leased), and its link is stale.
+	d.forgetLink(p.Metadata.Name)
+	if err != nil {
+		return nil
 	}
 	return d.waitGone(ctx, p.Metadata.Name, p.Metadata.UID, d.cfg.StopTimeout)
 }
@@ -926,10 +945,13 @@ func (d *Driver) waitGone(ctx context.Context, name, uid string, timeout time.Du
 // reconcile's orphan sweep finishes it. It runs on a context of its own:
 // the caller's may be the one that ran out.
 func (d *Driver) undo(ctx context.Context, name, uid string, forgetSpec bool) {
-	d.forgetLink(name)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.undoWait)
 	defer cancel()
 	err := d.client.DeletePod(ctx, d.cfg.Namespace, name, uid, destroyGrace)
+	if err == nil || isNotFound(err) || isConflict(err) {
+		// Only once the delete landed: a pod still running keeps its link.
+		d.forgetLink(name)
+	}
 	if err == nil {
 		err = d.waitGone(ctx, name, uid, d.undoWait)
 	} else if isNotFound(err) || isConflict(err) {

@@ -6,6 +6,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/runtime"
 	containerdruntime "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
+	"github.com/aerol-ai/microvm/internal/runtime/kubepod"
 	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/pkg/docker"
 )
@@ -13,6 +14,20 @@ import (
 func TestAsToolboxAddresserAbsent(t *testing.T) {
 	if _, ok := runtime.AsToolboxAddresser(nil); ok {
 		t.Fatal("nil runtime has no toolbox address")
+	}
+}
+
+// Only pod mode reaches its toolbox over a channel of its own; every other
+// driver is reached at its address.
+func TestAsToolboxChannel(t *testing.T) {
+	if _, ok := runtime.AsToolboxChannel(nil); ok {
+		t.Fatal("nil runtime has no toolbox channel")
+	}
+	if _, ok := runtime.AsToolboxChannel((*docker.Client)(nil)); ok {
+		t.Fatal("Docker has no toolbox channel")
+	}
+	if _, ok := runtime.AsToolboxChannel((*kubepod.Driver)(nil)); !ok {
+		t.Fatal("the pod-mode driver lost its toolbox channel")
 	}
 }
 

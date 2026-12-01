@@ -207,7 +207,7 @@ func (h *handlers) runtimeProxy(w http.ResponseWriter, r *http.Request) {
 	// The shared toolbox proxy transport: no connection pooled past its
 	// sandbox, a dead sandbox noticed within the dead-peer bound, and a dial
 	// tried again while envd refuses the connection (I1).
-	proxy.Transport = toolboxhttp.ProxyTransport
+	proxy.Transport = endpoint.RoundTripper(toolboxhttp.ProxyTransport)
 	originalDirector := proxy.Director
 	toolboxToken := endpoint.Token
 	proxy.Director = func(req *http.Request) {
