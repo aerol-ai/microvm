@@ -47,7 +47,7 @@ func newTestDriver(t *testing.T, f *fakeAPI, edit func(*Config)) *Driver {
 		t.Fatalf("New: %v", err)
 	}
 	d.pollMin, d.pollMax = time.Millisecond, 5*time.Millisecond
-	d.handOverFn = func(context.Context, string, string, string, string, string, map[string]string) error { return nil }
+	d.handOverFn = func(context.Context, *Pod, string, string, string, map[string]string) error { return nil }
 	return d
 }
 

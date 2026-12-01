@@ -531,7 +531,9 @@ func (f *fakeAPI) remove(w http.ResponseWriter, r *http.Request, ns, name string
 		f.mu.Unlock()
 		f.status(w, http.StatusConflict, "Conflict", "Precondition failed: UID in precondition does not match")
 		return
-	case f.goneAfter == 0:
+	case f.goneAfter == 0 || grace == 0:
+		// Gone at once; a zero grace is a force delete, which removes the
+		// object whatever its node says.
 		delete(f.pods, key)
 		f.recordLocked("DELETED", p)
 	default:

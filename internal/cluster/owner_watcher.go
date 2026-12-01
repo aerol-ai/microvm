@@ -193,6 +193,18 @@ func recreateOwnedPlacement(ctx context.Context, deps ownerRecreateDeps, id stri
 	} else {
 		err = deps.recreator.RecreateSandbox(ctx, id, spec, sealed, ports)
 	}
+	// An earlier copy still holds the sandbox: in pod mode its old pod,
+	// being stopped or waiting out its lease fence (D17). Waiting is the
+	// fix, and any other node would meet the same copy, so it is neither a
+	// failure nor a reason to reassign. Counted, five ticks of waiting would
+	// move the placement on, and the next node would start its wait over.
+	if errors.Is(err, models.ErrEarlierCopyPresent) {
+		if deps.logger != nil {
+			deps.logger.Info("cluster: recreate waits for the sandbox's earlier copy to stop",
+				"sandbox_id", id, "reason", err)
+		}
+		return
+	}
 	if attempted || err != nil {
 		recordFailoverRecreate(err)
 	}

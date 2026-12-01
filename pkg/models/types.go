@@ -196,6 +196,14 @@ var ErrSnapshotSourceNotReady = errors.New("sandbox cannot be snapshotted in its
 // already exists. Distinct from name conflicts (store.ErrSandboxNameConflict).
 var ErrSandboxExists = errors.New("sandbox already exists")
 
+// ErrEarlierCopyPresent is a recreate that must wait: an earlier copy of the
+// sandbox has not stopped yet (in pod mode, its old pod, being stopped or
+// waiting out its lease fence; plans/security-gaps-m1-m4.md D17). Only time
+// ends it, and every node would meet the same copy, so the cluster's owner
+// watcher tries again later and never counts it as a failure to move on
+// from.
+var ErrEarlierCopyPresent = errors.New("an earlier copy of the sandbox has not stopped yet")
+
 // ErrIdempotencyKeyReused is returned when a create's Idempotency-Key was
 // already used with a different request. It is answered 422
 // (ErrorCodeIdempotencyKeyReused) with no sandbox data.
