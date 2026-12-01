@@ -3117,6 +3117,7 @@ function normalizeRuntime(value: string | undefined): Sandbox["runtime"] {
     value === "gvisor" ||
     value === "kata" ||
     value === "firecracker" ||
+    value === "firecracker-nitro" ||
     value === "wasm" ||
     value === "isolate"
   ) {

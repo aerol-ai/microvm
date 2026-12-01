@@ -167,8 +167,11 @@ const (
 	RuntimeGvisor      = models.RuntimeGvisor
 	RuntimeKata        = models.RuntimeKata
 	RuntimeFirecracker = models.RuntimeFirecracker
-	RuntimeWasm        = models.RuntimeWasm
-	RuntimeIsolate     = models.RuntimeIsolate
+	// RuntimeFirecrackerNitro is a Firecracker VM through AWS Nitro on an
+	// ordinary EC2 machine: no snapshots, pause or memory moves.
+	RuntimeFirecrackerNitro = models.RuntimeFirecrackerNitro
+	RuntimeWasm             = models.RuntimeWasm
+	RuntimeIsolate          = models.RuntimeIsolate
 )
 
 const (

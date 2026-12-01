@@ -837,7 +837,8 @@ pub struct Sandbox {
     /// a pre-migration row that resolves to the host default at start time.
     #[serde(default)]
     pub runtime: String,
-    /// The hardware a VM runtime runs on: `"kvm"` for Firecracker. `None`
+    /// The hardware a VM runtime runs on: `"kvm"` for `firecracker`,
+    /// `"nitro"` for `firecracker-nitro`. `None`
     /// for runtimes that are not VMs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,

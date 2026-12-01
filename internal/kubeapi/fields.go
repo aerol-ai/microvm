@@ -322,8 +322,10 @@ func RuntimeFor(class string) (string, error) {
 		return models.RuntimeGvisor, nil
 	case models.RuntimeFirecracker:
 		return models.RuntimeFirecracker, nil
+	case models.RuntimeFirecrackerNitro:
+		return models.RuntimeFirecrackerNitro, nil
 	}
-	return "", fmt.Errorf("%q is not one of: gvisor (or runsc), firecracker, docker (or runc)", class)
+	return "", fmt.Errorf("%q is not one of: gvisor (or runsc), firecracker, firecracker-nitro, docker (or runc)", class)
 }
 
 // ParseCPU reads a Kubernetes CPU quantity ("500m", "2", "1.5") as cores.
