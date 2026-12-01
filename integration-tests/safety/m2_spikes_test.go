@@ -29,6 +29,13 @@ import (
 // calls the fake aws received.
 func m2Run(t *testing.T, script string, env []string, args ...string) (string, int, string) {
 	t.Helper()
+	return m2RunAt(t, k8sFile(t, "m2", script), env, args...)
+}
+
+// m2RunAt is m2Run for a script at any path (a kit copied into a repo of
+// the test's own).
+func m2RunAt(t *testing.T, script string, env []string, args ...string) (string, int, string) {
+	t.Helper()
 	needTools(t, "python3", "git")
 	bin := t.TempDir()
 	calls := filepath.Join(t.TempDir(), "aws-calls")
@@ -36,7 +43,7 @@ func m2Run(t *testing.T, script string, env []string, args ...string) (string, i
 	if err := os.WriteFile(filepath.Join(bin, "aws"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", append([]string{k8sFile(t, "m2", script)}, args...)...)
+	cmd := exec.Command("bash", append([]string{script}, args...)...)
 	cmd.Env = append(os.Environ(), append([]string{
 		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"FAKE_AWS_CALLS=" + calls,
@@ -153,6 +160,11 @@ func TestM2SpikeRejectsBadInput(t *testing.T) {
 		{"spa.sh", nil, []string{"--dry-run", "--run", "Bad Name"}},
 		{"spb.sh", []string{"M2_SPB_STEPS=step1 rm"}, []string{"--dry-run", "--run", "m2t-bad"}},
 		{"spb.sh", nil, []string{"--dry-run", "--run", "m2t-bad", "--legs", "x"}},
+		// The Nitro live check's guest steps boot AerolVM's guest files:
+		// none given, or ones that are not the commit's pinned files, and
+		// nothing starts.
+		{"spb.sh", []string{"M2_SPB_STEPS=eif-attest", "M2_SPB_GUEST_DIR="}, []string{"--dry-run", "--run", "m2t-bad"}},
+		{"spb.sh", []string{"M2_SPB_STEPS=kernel-direct sandboxd", "M2_SPB_GUEST_DIR=" + t.TempDir()}, []string{"--dry-run", "--run", "m2t-bad"}},
 	}
 	for _, c := range cases {
 		out, code, calls := m2Run(t, c.script, c.env, c.args...)
@@ -522,7 +534,7 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 			}
 		}
 	}
-	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh"} {
+	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh", "spb-attest-init.sh"} {
 		if out, err := exec.Command("bash", "-n", k8sFile(t, "m2", f)).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", f, err, out)
 		}

@@ -11,7 +11,7 @@ say() { echo "SPB $*"; echo "SPB $*" >/dev/console; }
 finish() {
   python3 /opt/spb/kit/spb.py verdict 2>&1 | grep '^SPB ' | while IFS= read -r l; do echo "$l" >/dev/console; done
   mkdir -p /root/spb-out
-  cp /root/spb-results.jsonl /root/spb-doc-*.b64 /root/meminfo-nopool.txt /var/log/spb.log /root/spb-out/ 2>/dev/null
+  cp /root/spb-results.jsonl /root/spb-doc-*.b64 /root/meminfo-nopool.txt /var/log/spb.log /opt/spb/guest-verify.txt /root/spb-out/ 2>/dev/null
   # sandboxd's log and setup log, with the admin token masked.
   for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do
     [ -s "$f" ] && sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" "$f" | gzip -c >"/root/spb-out/$(basename "$f").gz"
@@ -63,6 +63,12 @@ for step in $(cat /opt/spb/steps); do
     step5) spb step5 ;;
     step6) spb step6 ;;
     parked) spb parked --samples 12 ;;
+    # The Nitro live check (spb_guest.py): AerolVM's own guest kernel and
+    # measured guest, as a release ships them.
+    kernel-direct) spb kernel-direct --samples 10 ;;
+    kernel-confidential) spb kernel-confidential --samples 10 ;;
+    eif-attest) spb eif-attest ;;
+    eif-negative) spb eif-negative ;;
     sandboxd)
       # AerolVM's own sandboxd on the Nitro backend (plan §4.3).
       if bash /opt/spb/kit/spb-sandboxd.sh /opt/spb/src /opt/spb/kit >/root/spb-sandboxd-setup.log 2>&1; then
