@@ -311,10 +311,13 @@ func TestConfigFromEnvRefuses(t *testing.T) {
 		{"V8 jitless that does not parse", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JITLESS": "x", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JITLESS"},
 		{"V8 pids that do not parse", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "x", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX"},
 		{"V8 groups with no pids limit", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "0", "SB_HOST_MEMORY_MB": "1"}, nil, "above 0"},
-		{"V8 groups with a negative pids limit", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "-1", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=-1: want a limit above 0"},
+		{"V8 groups with a negative pids limit", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "-1", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=-1: want a limit above 0 and at most 4194304"},
 		// pids.max is a uint32 in the helper: one past it would wrap to 0,
 		// which is no limit.
-		{"V8 pids limit past uint32", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "4294967296", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=4294967296: want a limit above 0"},
+		{"V8 pids limit past uint32", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "4294967296", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=4294967296: want a limit above 0 and at most 4194304"},
+		// Linux refuses a pids.max past 1<<22 (EINVAL), so the helper would
+		// start and every V8 group start would then fail.
+		{"V8 pids limit past the kernel's", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "4194305", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=4194305: want a limit above 0 and at most 4194304"},
 		{"the V8 chroots in the agent's folder", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_CHROOT_BASE": "/var/lib/sandboxd/jail", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_CHROOT_BASE"},
 		{"a relative V8 chroot base", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_CHROOT_BASE": "jail", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_CHROOT_BASE"},
 		{"a relative workerd", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_WORKERD_PATH": "workerd", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_WORKERD_PATH"},
@@ -652,6 +655,12 @@ func TestHostsFromEnv(t *testing.T) {
 	}
 	if cfg.Hosts.CgroupParent != want.CgroupParent || cfg.Hosts.LogPath != want.LogPath || *cfg.Hosts.Workerd != *want.Workerd {
 		t.Fatalf("hosts %+v %+v, want %+v %+v", cfg.Hosts, cfg.Hosts.Workerd, want, want.Workerd)
+	}
+	// The kernel's own pids limit is the largest a V8 group may have.
+	cfg, err = ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true",
+		"SB_ISOLATE_JAIL_PIDS_MAX": "4194304"}))
+	if err != nil || cfg.Hosts.Workerd == nil || cfg.Hosts.Workerd.PidsMax != 1<<22 {
+		t.Fatalf("pids limit at the kernel's: %+v, %v", cfg.Hosts.Workerd, err)
 	}
 	// The host-process parent may be its own.
 	cfg, err = ConfigFromEnv(env(map[string]string{"SB_ROOTD_SOCKET_GROUP": gid, "SB_ENABLE_ISOLATE": "true",

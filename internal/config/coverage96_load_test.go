@@ -23,6 +23,8 @@ func TestCov96LoadRejectsRemainingBounds(t *testing.T) {
 		want string
 	}{
 		{name: "jail pids", env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_PIDS_MAX": "-1"}), want: "SB_ISOLATE_JAIL_PIDS_MAX"},
+		// Linux refuses a pids.max past 1<<22, so every jailed group would fail.
+		{name: "jail pids past the kernel's", env: mergeEnv(jail, map[string]string{"SB_ISOLATE_JAIL_PIDS_MAX": "4194305"}), want: "SB_ISOLATE_JAIL_PIDS_MAX must be at most 4194304"},
 		{name: "boot verify", env: map[string]string{"SB_SECRET_AUDIT_BOOT_VERIFY": "nope"}, want: "SB_SECRET_AUDIT_BOOT_VERIFY"},
 		{name: "tomb days", env: map[string]string{"SB_SECRET_TOMB_RETENTION_DAYS": "-1"}, want: "SB_SECRET_TOMB_RETENTION_DAYS"},
 		{name: "outbox grace", env: map[string]string{"SB_SECRET_OUTBOX_STANDALONE_GRACE": "-1s"}, want: "SB_SECRET_OUTBOX_STANDALONE_GRACE"},
