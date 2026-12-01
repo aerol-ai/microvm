@@ -68,24 +68,22 @@ tfout() {
 refused=0
 gated=0
 refuse() { echo "m1-eks.sh: refusing to run: $*" >&2; refused=1; exit 2; }
-# refresh_credentials: one STS call in the foreground, at most
-# CRED_REFRESH_SECONDS (120) long, just before the teardown starts with no
-# terminal (detach). With an MFA assume-role profile whose cached
-# credentials have expired, the AWS CLI prompts on the terminal: here the
-# user can answer, and the teardown's own calls (aws eks get-token under
-# kubectl and Helm, cluster.sh down) then find fresh credentials in the
-# CLI's cache. Best effort: the teardown runs either way. The limit is
-# perl's, with aws its child in this (the terminal's) process group: GNU
-# timeout would put it in a group of its own, away from the terminal. Out
-# of time, aws's whole tree goes, a credential_process helper that prompts
-# included (an alarm used to end aws alone, and the helper read on). The
-# terminal's settings are saved before and put back after: a prompt killed
-# half way left echo off.
-refresh_credentials() {
-  [[ "$dry" == 1 ]] && return 0
-  local saved="" rc=0
-  [[ -t 0 ]] && saved="$(stty -g 2>/dev/null || true)"
-  perl -e '
+# bounded <seconds> <command...>: command with a time limit; its own exit
+# status (128 + n when signal n ended it), or 124 (timeout(1)'s) when the
+# limit ended it. macOS has no GNU timeout, and GNU timeout would put the
+# command in a process group of its own, away from the terminal (an MFA
+# prompt in refresh_credentials must reach it). The command is perl's
+# child, polled until the deadline. Out of time, the command's whole tree
+# goes, found while the command still lives (its children would go to init
+# once it is gone): frozen first (STOP), then walked again until a walk
+# finds no new process, so one forked between a walk and the kill cannot
+# get away; then all of it at once with KILL, which no program can catch.
+# Not an alarm that survives exec: kubectl is a Go program, and Go's
+# runtime catches SIGALRM and ignores it, so `alarm; exec kubectl` limited
+# nothing (review of #1490). An alarm also ended only the command itself,
+# and a credential_process helper of aws's prompted on.
+bounded() {
+  perl -MTime::HiRes=time -e '
     my $secs = shift @ARGV;
     my $pid = fork;
     exit 127 unless defined $pid;
@@ -95,22 +93,35 @@ refresh_credentials() {
       if (waitpid($pid, 1) == $pid) { exit($? & 127 ? 128 + ($? & 127) : $? >> 8) }
       select(undef, undef, undef, 0.1);
     }
-    # Out of time: the whole tree, found while aws still lives (its
-    # children would go to init once it is gone). Frozen first (STOP), then
-    # walked again until a walk finds no new process: one forked between a
-    # walk and the kill cannot get away. Then all of it at once.
     my %tree = ($pid => 1);
     for (my $grew = 1; $grew;) {
       kill "STOP", keys %tree;
       $grew = 0;
-      for (`ps -axo pid=,ppid=`) {
+      for (`ps -A -o pid=,ppid=`) {
         my ($c, $pp) = split;
         if ($tree{$pp} && !$tree{$c}) { $tree{$c} = 1; $grew = 1 }
       }
     }
     kill "KILL", keys %tree;
     waitpid($pid, 0);
-    exit 124' "${CRED_REFRESH_SECONDS:-120}" aws sts get-caller-identity --query Account --output text >/dev/null || rc=$?
+    exit 124' "$@"
+}
+# refresh_credentials: one STS call in the foreground, at most
+# CRED_REFRESH_SECONDS (120) long, just before the teardown starts with no
+# terminal (detach). With an MFA assume-role profile whose cached
+# credentials have expired, the AWS CLI prompts on the terminal: here the
+# user can answer, and the teardown's own calls (aws eks get-token under
+# kubectl and Helm, cluster.sh down) then find fresh credentials in the
+# CLI's cache. Best effort: the teardown runs either way. The limit is
+# bounded's, with aws its child in this (the terminal's) process group. Out
+# of time, aws's whole tree goes, a credential_process helper that prompts
+# included. The terminal's settings are saved before and put back after: a
+# prompt killed half way left echo off.
+refresh_credentials() {
+  [[ "$dry" == 1 ]] && return 0
+  local saved="" rc=0
+  [[ -t 0 ]] && saved="$(stty -g 2>/dev/null || true)"
+  bounded "${CRED_REFRESH_SECONDS:-120}" aws sts get-caller-identity --query Account --output text >/dev/null || rc=$?
   # A prompt that was killed leaves the terminal as it set it (echo off).
   [[ -z "$saved" ]] || stty "$saved" 2>/dev/null || true
   [[ "$rc" == 0 ]] || say "could not refresh the AWS credentials (exit $rc); the teardown tries anyway" || true

@@ -388,3 +388,27 @@ func TestAdoptGuestRefusesAnEmptyToken(t *testing.T) {
 		t.Fatalf("an empty token reached the guest (%d dials)", vsock.dials)
 	}
 }
+
+// On KVM, StartWithIdentityEnv is StartWithIdentity: the restored memory
+// already holds the env, so the loader is never called and no set_env goes
+// to the guest. Only a Nitro start, a fresh boot, loads it (nitro.go). The
+// service calls StartWithIdentityEnv whenever a runtime has it, so this
+// keeps a KVM start exactly as it was.
+func TestKVMStartWithIdentityEnvNeverLoadsEnv(t *testing.T) {
+	f, vsock := stopForRestart(t, "sb-kvm-env")
+	loads := 0
+	loader := func(context.Context) (map[string]string, error) {
+		loads++
+		return map[string]string{"A": "1"}, nil
+	}
+	state, err := f.driver.StartWithIdentityEnv(context.Background(), "sb-kvm-env", "sb-kvm-env", tokenCanary, loader)
+	if err != nil || state == nil || state.Status != models.SandboxStatusStarted {
+		t.Fatalf("StartWithIdentityEnv on KVM = %+v, %v", state, err)
+	}
+	if loads != 0 {
+		t.Fatalf("the env loader ran %d time(s) on KVM; the restored memory holds the env", loads)
+	}
+	if got := vsock.opList(); !slices.Equal(got, []string{"ping", "post_resume", "thaw_fs", guestAdoptOp}) {
+		t.Fatalf("restore ops = %v, want the KVM restore's [ping post_resume thaw_fs adopt]", got)
+	}
+}

@@ -16,7 +16,7 @@ That matters on Amazon EKS. KVM needs a bare-metal machine, or one with nested v
 | What keeps sandboxes apart | gVisor's own kernel, in user space. Only a few filtered calls reach the machine's kernel. | A VM with its own kernel. KVM enforces the wall. | A VM with its own kernel. AWS Nitro enforces the wall. |
 | EKS machines it needs | Any | Metal, or an m7i, c7i, r7i, m8i, c8i or r8i node with nested virtualization on | An x86 M5 to M9, C5 to C9 or R5 to R9 machine, `xlarge` or bigger, launched with Nitro Enclaves on. No metal. |
 | Stop and start | A stop ends its programs | A stop saves the whole VM, memory too | A stop keeps the disk; a start boots the VM again |
-| Snapshots, templates, warm pool | No snapshots. Warm pool. | Yes | No |
+| Snapshots, templates, warm pool | No snapshots. Warm pool. | Yes | No snapshots or templates. An optional pool of VMs booted ahead (off by default) |
 | Moves to another node | With its memory | With its memory | No |
 
 - **Choose gVisor** for most untrusted code. It starts in about 0.3 seconds and runs on any node.
@@ -124,7 +124,9 @@ Ask for `runtime: "firecracker-nitro"`. Give it at least 256 MiB of memory, as a
   </TabItem>
 </Tabs>
 
-Every create boots a new VM from your image: there are no templates to start from. In our tests on an `m7i.xlarge`, a create of `alpine:3.20` took about 1.1 seconds (median), measured on the node.
+A create boots a new VM from your image: there are no templates to start from. In our tests on an `m7i.xlarge`, a create of `alpine:3.20` took about 1.1 seconds (median), measured on the node.
+
+To skip that boot, an operator can turn on the [parked pool](/cluster-glossary/#parked-pool-for-nitro) (chart value `worker.firecracker.nitroParkedPool`). Each node then keeps a few VMs of one image and size booted ahead, and a create of exactly that image and size takes one in a few milliseconds. A create with a registry login, an overlay disk or egress rules always boots its own. The pool is off by default, and parked VMs count toward the node's Nitro limits; a real create always comes first.
 
 ## Check that your cluster offers it
 
@@ -255,7 +257,7 @@ Most of these come from AWS Nitro. AerolVM checks the size limits before it star
 - **At most 5 VMs per vCPU.** All Nitro VMs on a machine together get at most 5 vCPUs for each of the machine's vCPUs. An `m7i.xlarge` (4 vCPUs) runs at most 20 one-vCPU VMs.
 - **At least 256 MiB each,** as an even number of MiB. A smaller or odd size is refused before anything starts.
 - **Memory comes from a pool.** Each Nitro machine sets aside a memory pool for its VMs when it boots. Every VM takes its memory, plus a little more, from that pool. A 6 GiB pool holds about 5 VMs of 1 GiB, or 11 of 512 MiB. A stopped VM gives its memory back.
-- **No snapshots, no templates, no warm pool.** A snapshot of a `firecracker-nitro` sandbox fails with HTTP `501` ("not implemented"). Every create boots from the image.
+- **No snapshots and no templates.** A snapshot of a `firecracker-nitro` sandbox fails with HTTP `501` ("not implemented"). A create boots from the image, unless the optional [parked pool](/cluster-glossary/#parked-pool-for-nitro) has a VM of the same image and size ready.
 - **No pause.** A stop does not keep memory. See [Stop and start](#stop-and-start).
 - **No moves.** The cluster cannot move a Nitro VM to another node, with or without its memory.
 - **No resizing and no GPU,** as with `firecracker`.

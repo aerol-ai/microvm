@@ -15,6 +15,12 @@ import (
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
+// res is reserve's error alone.
+func res(b *nitroBudget, id string, vcpus, needMiB int) error {
+	_, err := b.reserve(id, vcpus, needMiB)
+	return err
+}
+
 // budgetFor is a budget for a host of hostVcpus with the device reporting
 // poolMiB and slotsTotal (0: not reported) and no current slot count, so
 // nothing is grown.
@@ -41,43 +47,43 @@ func TestNitroBudgetLimits(t *testing.T) {
 	t.Run("vCPUs: 5 per host vCPU", func(t *testing.T) {
 		b := budgetFor(2, 0, 0) // 10 sandbox vCPUs
 		for i, id := range []string{"a", "b", "c", "d"} {
-			if err := b.reserve(id, 2, 256); err != nil {
+			if err := res(b, id, 2, 256); err != nil {
 				t.Fatalf("reserve %d: %v", i, err)
 			}
 		}
-		err := b.reserve("e", 4, 256)
+		err := res(b, "e", 4, 256)
 		refusedBy(t, err, nitroVcpuPool)
 		if strings.Contains(err.Error(), "10") || strings.Contains(err.Error(), "8") {
 			t.Fatalf("the refusal shows the node's numbers: %v", err)
 		}
-		if err := b.reserve("e", 2, 256); err != nil {
+		if err := res(b, "e", 2, 256); err != nil {
 			t.Fatalf("the last two vCPUs: %v", err)
 		}
 		b.release("a")
-		if err := b.reserve("f", 2, 256); err != nil {
+		if err := res(b, "f", 2, 256); err != nil {
 			t.Fatalf("after a release: %v", err)
 		}
 	})
 	t.Run("memory pool", func(t *testing.T) {
 		b := budgetFor(64, 1024, 0)
-		if err := b.reserve("a", 1, nitroPoolNeed(510, 3, false)); err != nil { // 512 with its page
+		if err := res(b, "a", 1, nitroPoolNeed(510, 3, false)); err != nil { // 512 with its page
 			t.Fatal(err)
 		}
-		if err := b.reserve("b", 1, 512); err != nil { // 1024: full
+		if err := res(b, "b", 1, 512); err != nil { // 1024: full
 			t.Fatal(err)
 		}
-		refusedBy(t, b.reserve("c", 1, 258), nitroMemPool)
+		refusedBy(t, res(b, "c", 1, 258), nitroMemPool)
 	})
 	t.Run("PCIe slots: one per running VM", func(t *testing.T) {
 		b := budgetFor(64, 0, 2)
-		_ = b.reserve("a", 1, 64)
-		_ = b.reserve("b", 1, 64)
-		refusedBy(t, b.reserve("c", 1, 64), nitroSlotsPool)
+		_ = res(b, "a", 1, 64)
+		_ = res(b, "b", 1, 64)
+		refusedBy(t, res(b, "c", 1, 64), nitroSlotsPool)
 	})
 	t.Run("a second reserve for one sandbox holds nothing more", func(t *testing.T) {
 		b := budgetFor(1, 0, 0) // 5
-		_ = b.reserve("a", 5, 64)
-		if err := b.reserve("a", 5, 64); err != nil {
+		_ = res(b, "a", 5, 64)
+		if err := res(b, "a", 5, 64); err != nil {
 			t.Fatalf("a retry was refused: %v", err)
 		}
 		if h, ok := b.holding("a"); !ok || h.vcpus != 5 {
@@ -88,7 +94,7 @@ func TestNitroBudgetLimits(t *testing.T) {
 		b := budgetFor(1, 0, 0)
 		b.adopt("big", nitroHold{vcpus: 8, memMiB: 4096})
 		b.adopt("none", nitroHold{}) // a record without a share: nothing
-		refusedBy(t, b.reserve("a", 1, 64), nitroVcpuPool)
+		refusedBy(t, res(b, "a", 1, 64), nitroVcpuPool)
 		if p := b.slotPool(); p.Total != 5 || p.Free != 0 || p.Name != capacity.SlotPoolNitroVcpus || p.Runtimes[0] != models.RuntimeFirecrackerNitro {
 			t.Fatalf("slot pool = %+v", p)
 		}
@@ -98,7 +104,7 @@ func TestNitroBudgetLimits(t *testing.T) {
 	})
 	t.Run("nil budget (KVM) refuses nothing", func(t *testing.T) {
 		var b *nitroBudget
-		if err := b.reserve("a", 99, 99); err != nil {
+		if err := res(b, "a", 99, 99); err != nil {
 			t.Fatal(err)
 		}
 		b.release("a")
@@ -178,14 +184,14 @@ func TestNitroBudgetGrowsSlots(t *testing.T) {
 		dev := &fakeSlots{cur: 4, total: 20}
 		b := dev.budget(64, 2048)
 		for i := 0; i < 4; i++ {
-			if err := b.reserve(fmt.Sprint("v", i), 1, 258); err != nil {
+			if err := res(b, fmt.Sprint("v", i), 1, 258); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if len(dev.writes) != 0 {
 			t.Fatalf("grew slots with room: %v", dev.writes)
 		}
-		if err := b.reserve("v4", 1, 258); err != nil {
+		if err := res(b, "v4", 1, 258); err != nil {
 			t.Fatal(err)
 		}
 		if len(dev.writes) != 1 || dev.writes[0] != 5 || dev.cur != 12 {
@@ -193,11 +199,11 @@ func TestNitroBudgetGrowsSlots(t *testing.T) {
 		}
 		// 2048 MiB: 128 for the step, 7 VMs of 258 = 1806; the 8th needs 258 more.
 		for i := 5; i < 7; i++ {
-			if err := b.reserve(fmt.Sprint("v", i), 1, 258); err != nil {
+			if err := res(b, fmt.Sprint("v", i), 1, 258); err != nil {
 				t.Fatalf("VM %d: %v", i, err)
 			}
 		}
-		refusedBy(t, b.reserve("v7", 1, 258), nitroMemPool)
+		refusedBy(t, res(b, "v7", 1, 258), nitroMemPool)
 		if len(dev.writes) != 1 {
 			t.Fatalf("grew again inside the step: %v", dev.writes)
 		}
@@ -206,9 +212,9 @@ func TestNitroBudgetGrowsSlots(t *testing.T) {
 		dev := &fakeSlots{cur: 4, total: 20, fail: syscall.ENOMEM}
 		b := dev.budget(64, 8192)
 		for i := 0; i < 4; i++ {
-			_ = b.reserve(fmt.Sprint("v", i), 1, 258)
+			_ = res(b, fmt.Sprint("v", i), 1, 258)
 		}
-		refusedBy(t, b.reserve("v4", 1, 258), nitroMemPool)
+		refusedBy(t, res(b, "v4", 1, 258), nitroMemPool)
 		if _, ok := b.holding("v4"); ok {
 			t.Fatal("a refused VM is held")
 		}
@@ -217,9 +223,9 @@ func TestNitroBudgetGrowsSlots(t *testing.T) {
 		dev := &fakeSlots{cur: 4, total: 20}
 		b := dev.budget(64, 4*258+128) // room for the step, not for a 5th VM
 		for i := 0; i < 4; i++ {
-			_ = b.reserve(fmt.Sprint("v", i), 1, 258)
+			_ = res(b, fmt.Sprint("v", i), 1, 258)
 		}
-		refusedBy(t, b.reserve("v4", 1, 258), nitroMemPool)
+		refusedBy(t, res(b, "v4", 1, 258), nitroMemPool)
 		if len(dev.writes) != 0 {
 			t.Fatalf("donated a step for a VM that did not fit: %v", dev.writes)
 		}
@@ -228,9 +234,9 @@ func TestNitroBudgetGrowsSlots(t *testing.T) {
 		dev := &fakeSlots{cur: 4, total: 4}
 		b := dev.budget(64, 8192)
 		for i := 0; i < 4; i++ {
-			_ = b.reserve(fmt.Sprint("v", i), 1, 258)
+			_ = res(b, fmt.Sprint("v", i), 1, 258)
 		}
-		refusedBy(t, b.reserve("v4", 1, 258), nitroSlotsPool)
+		refusedBy(t, res(b, "v4", 1, 258), nitroSlotsPool)
 		if len(dev.writes) != 0 {
 			t.Fatalf("tried to grow past the total: %v", dev.writes)
 		}
@@ -239,9 +245,9 @@ func TestNitroBudgetGrowsSlots(t *testing.T) {
 		dev := &fakeSlots{cur: 4, total: 20, fail: syscall.EROFS}
 		b := dev.budget(64, 8192)
 		for i := 0; i < 4; i++ {
-			_ = b.reserve(fmt.Sprint("v", i), 1, 258)
+			_ = res(b, fmt.Sprint("v", i), 1, 258)
 		}
-		refusedBy(t, b.reserve("v4", 1, 258), nitroSlotsPool)
+		refusedBy(t, res(b, "v4", 1, 258), nitroSlotsPool)
 	})
 }
 
@@ -314,7 +320,7 @@ func TestNitroStopStartBudget(t *testing.T) {
 	if _, ok := f.driver.budget.holding("sb-a"); ok {
 		t.Fatal("a stopped VM still holds its share")
 	}
-	if err := f.driver.budget.reserve("other", 4, 64); err != nil {
+	if err := res(f.driver.budget, "other", 4, 64); err != nil {
 		t.Fatal(err)
 	}
 	starts := f.vmm.started
@@ -333,6 +339,82 @@ func TestNitroStopStartBudget(t *testing.T) {
 		t.Fatalf("start with room: %v", err)
 	}
 	if h, ok := f.driver.budget.holding("sb-a"); !ok || h.vcpus != 2 || h.memMiB != 770 {
+		t.Fatalf("started VM holds %+v, %v; want its saved shape", h, ok)
+	}
+}
+
+// The share goes back when the VM ends, even when its disks could not be
+// kept yet (the enclave is gone either way); the Start that finishes that
+// stop takes the share again.
+func TestNitroFailedStopCopyGivesTheShareBack(t *testing.T) {
+	f := nitroFixture(t, 1)
+	nitroRunning(t, f, "sb-c") // 2 vCPUs
+	base, err := f.driver.sandboxSnapshotBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, []byte("not a folder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.driver.Stop(context.Background(), "sb-c"); err == nil {
+		t.Fatal("Stop with a broken base succeeded")
+	}
+	if _, ok := f.driver.budget.holding("sb-c"); ok {
+		t.Fatal("an ended VM still holds its share")
+	}
+	if err := os.Remove(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.driver.StartWithIdentityEnv(context.Background(), "sb-c", "sb-c", "tok", func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if h, ok := f.driver.budget.holding("sb-c"); !ok || h.vcpus != 2 || h.memMiB != 770 {
+		t.Fatalf("started VM holds %+v, %v; want its saved shape", h, ok)
+	}
+}
+
+// After a sandboxd restart, a VM a Stop ended but whose disks it could not
+// keep holds no share (its enclave is gone), and the Start that finishes
+// the stop takes the share again.
+func TestNitroEndedVMHoldsNoShareAfterARestart(t *testing.T) {
+	stubVMMHost(t)
+	f := nitroFixture(t, 1)
+	nitroRunning(t, f, "sb-rs") // 2 vCPUs
+	f.driver.mu.Lock()
+	handle := f.driver.vmms["sb-rs"]
+	f.driver.mu.Unlock()
+	// The record a running VM has: its share included.
+	if err := writeRecordFile(f.driver.vmmRecordDir(), vmmRecord{SandboxID: "sb-rs", PID: 4242, RunDir: handle.RunDir(), OwnsRunDir: true, NitroVcpus: 2, NitroMemMiB: 770}); err != nil {
+		t.Fatal(err)
+	}
+	base, err := f.driver.sandboxSnapshotBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, []byte("not a folder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.driver.Stop(context.Background(), "sb-rs"); err == nil {
+		t.Fatal("Stop with a broken base succeeded")
+	}
+	d := restartedDriver(t, f)
+	d.cfg.Backend = "nitro"
+	d.budget = budgetFor(1, 0, 0)
+	d.SetSpawner(func(cfg Config, sandboxID string) (VMMHandle, error) {
+		_ = os.MkdirAll(filepath.Join(cfg.RunDir, sandboxID), 0o755)
+		return f.vmm, nil
+	})
+	d.AdoptRunningVMs(context.Background(), func(context.Context, string) (bool, error) { return false, nil })
+	if h, ok := d.budget.holding("sb-rs"); ok {
+		t.Fatalf("an ended VM holds %+v after the restart", h)
+	}
+	if err := os.Remove(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StartWithIdentityEnv(context.Background(), "sb-rs", "sb-rs", "tok", func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if h, ok := d.budget.holding("sb-rs"); !ok || h.vcpus != 2 || h.memMiB != 770 {
 		t.Fatalf("started VM holds %+v, %v; want its saved shape", h, ok)
 	}
 }
@@ -364,7 +446,7 @@ func TestNitroShareSurvivesARestart(t *testing.T) {
 	d, _, _ := adoptDriver(t)
 	d.cfg.Backend = "nitro"
 	d.budget = budgetFor(1, 0, 0)
-	if err := d.budget.reserve("sb-n", 3, 512); err != nil {
+	if err := res(d.budget, "sb-n", 3, 512); err != nil {
 		t.Fatal(err)
 	}
 	handle := &fakeVMM{pid: 777, apiSocket: "/sock/sb-n", runDir: filepath.Join(d.cfg.RunDir, "sb-n")}
@@ -386,7 +468,7 @@ func TestNitroShareSurvivesARestart(t *testing.T) {
 	if h, ok := d2.budget.holding("sb-n"); !ok || h.vcpus != 3 || h.memMiB != 512 {
 		t.Fatalf("adopted share = %+v, %v", h, ok)
 	}
-	refusedBy(t, d2.budget.reserve("sb-x", 3, 64), nitroVcpuPool)
+	refusedBy(t, res(d2.budget, "sb-x", 3, 64), nitroVcpuPool)
 }
 
 // The driver reports its vCPU budget as a slot pool on a Nitro node only.
@@ -439,4 +521,55 @@ func TestNitroOutOfResourcesIsACapacityRefusal(t *testing.T) {
 			t.Fatal("a non-resource error became a capacity refusal")
 		}
 	})
+}
+
+// A second reserve for a sandbox that holds a share takes nothing, so a
+// caller that then fails must not release the share another call holds
+// (review of #1518).
+func TestNitroReserveSaysWhetherItTook(t *testing.T) {
+	b := budgetFor(8, 0, 0)
+	took, err := b.reserve("sb-a", 2, 512)
+	if err != nil || !took {
+		t.Fatalf("first reserve: took %v, err %v", took, err)
+	}
+	took, err = b.reserve("sb-a", 2, 512)
+	if err != nil || took {
+		t.Fatalf("second reserve: took %v, err %v; want nothing taken", took, err)
+	}
+	var none *nitroBudget
+	if took, err := none.reserve("sb-a", 1, 1); took || err != nil {
+		t.Fatal("a KVM node's nil budget took a share")
+	}
+}
+
+// A create that fails for a sandbox whose start already holds a share
+// leaves that share alone.
+func TestCreate_NitroFailureKeepsAShareItDidNotTake(t *testing.T) {
+	f := nitroFixture(t, 8)
+	if _, err := f.driver.budget.reserve("sb-held", 2, 514); err != nil {
+		t.Fatal(err)
+	}
+	f.client.enclaveErr = errors.New("400")
+	if _, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{Image: "alpine:3.20", Runtime: models.RuntimeFirecrackerNitro, CPU: 2, MemoryMB: 512}, "sb-held", "tok", nil); err == nil {
+		t.Fatal("the enclave failure was lost")
+	}
+	if _, ok := f.driver.budget.holding("sb-held"); !ok {
+		t.Fatal("a failed duplicate create released a share it did not take")
+	}
+}
+
+// The Nitro guide's other resource refusals are capacity refusals too:
+// the machine's slot limit (errno 553) and no slot on the NUMA node
+// (errno 554); a configuration refusal is not.
+func TestNitroOutOfResourcesCoversTheGuidesRefusals(t *testing.T) {
+	f := nitroFixture(t, 8)
+	for _, msg := range []string{
+		"Start microvm error: Enclave VM error: errno=553",
+		"Start microvm error: NE_ERR_NO_MEM_SLOTS_ON_NODE (errno=554)",
+	} {
+		refusedBy(t, f.driver.nitroOutOfResources("sb", errors.New(msg)), nitroHostPool)
+	}
+	if f.driver.nitroOutOfResources("sb", errors.New("NE_ERR_FULL_CORES_NOT_USED")) != nil {
+		t.Fatal("a configuration refusal became a capacity refusal")
+	}
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 
+	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -53,6 +54,17 @@ func validateFirecrackerBackend(c Config) error {
 	// The warm VMM pool restores memory snapshots; a Nitro VM has none.
 	if c.FirecrackerVMMPoolEnabled {
 		return fmt.Errorf("SB_FIRECRACKER_VMM_POOL_ENABLED=true cannot work with SB_FIRECRACKER_BACKEND=%s: the pool restores memory snapshots, and a Nitro VM has none", FirecrackerBackendNitro)
+	}
+	return nil
+}
+
+// validateNitroPrivilege refuses the Nitro backend in privilege mode split:
+// that mode was never built or proven for Nitro VMs, and its Shutdown
+// removes the VM's jail, which holds the disks a Nitro stop must keep
+// (review of #1497). The chart already refuses Firecracker in split.
+func validateNitroPrivilege(c Config) error {
+	if c.FirecrackerBackend == FirecrackerBackendNitro && c.PrivilegeMode == privmode.Split {
+		return fmt.Errorf("SB_FIRECRACKER_BACKEND=%s needs SB_PRIVILEGE_MODE=single for now: split mode does not run Nitro VMs yet", FirecrackerBackendNitro)
 	}
 	return nil
 }
