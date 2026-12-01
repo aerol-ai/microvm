@@ -26,6 +26,10 @@ type ObjectMeta struct {
 	Labels            map[string]string `json:"labels,omitempty"`
 	Annotations       map[string]string `json:"annotations,omitempty"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
+	// DeletionGracePeriodSeconds is the grace the delete gave: the API
+	// server sets DeletionTimestamp to the time the delete was asked for
+	// plus this.
+	DeletionGracePeriodSeconds *int64 `json:"deletionGracePeriodSeconds,omitempty"`
 }
 
 // PodSpec is the part of core/v1 PodSpec the driver sets.
