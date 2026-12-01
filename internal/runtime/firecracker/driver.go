@@ -573,15 +573,17 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if d.nitro() && req.TemplateID != "" {
 		return nil, errNitroUnsupported("start from a template snapshot")
 	}
+	nitroHeld := false
 	if d.nitro() {
 		if err := checkNitroShape(req.MemoryMB); err != nil {
 			return nil, err
 		}
-		if err := d.budget.reserve(allocID, vcpuFromRequest(req.CPU), d.nitroNeed(req.MemoryMB, req.OverlaySizeGB > 0)); err != nil {
+		took, err := d.budget.reserve(allocID, vcpuFromRequest(req.CPU), d.nitroNeed(req.MemoryMB, req.OverlaySizeGB > 0))
+		if err != nil {
 			return nil, err
 		}
+		nitroHeld = took
 	}
-	nitroHeld := d.nitro()
 	defer func() {
 		if nitroHeld {
 			d.budget.release(allocID)

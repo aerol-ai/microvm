@@ -166,17 +166,18 @@ func nitroPoolNeed(memMiB, devices int, confidential bool) int {
 }
 
 // reserve holds a share for id, growing the PCIe slots a step when the VM
-// needs one past them, or refuses with the limit it would pass. A second
-// reserve for the same id holds nothing more.
-func (b *nitroBudget) reserve(id string, vcpus, needMiB int) error {
+// needs one past them, or refuses with the limit it would pass. took says
+// whether this call took the share: a second reserve for the same id takes
+// nothing, and its caller must not release the share it did not take.
+func (b *nitroBudget) reserve(id string, vcpus, needMiB int) (took bool, err error) {
 	if b == nil {
-		return nil
+		return false, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.loadLocked()
 	if _, ok := b.held[id]; ok {
-		return nil
+		return false, nil
 	}
 	used := b.usedLocked()
 	running := len(b.held)
@@ -213,10 +214,10 @@ func (b *nitroBudget) reserve(id string, vcpus, needMiB int) error {
 				"slot_steps_mib", stepsMiB, "running", running, "pcie_slots", slots, "pcie_slots_total", b.slotsTotal,
 				"sandbox_vcpus", b.hostVcpus*nitroVcpusPerHostVcpu, "memory_pool_mib", b.poolMiB)
 		}
-		return capacity.NewSlotPoolExhausted(pool)
+		return false, capacity.NewSlotPoolExhausted(pool)
 	}
 	b.held[id] = nitroHold{vcpus: vcpus, memMiB: needMiB}
-	return nil
+	return true, nil
 }
 
 // adopt takes back the share of a VM that already runs (a restarted
@@ -252,16 +253,29 @@ func (b *nitroBudget) holding(id string) (nitroHold, bool) {
 // nitroHostPool names a refusal by the Nitro System itself.
 const nitroHostPool = "Nitro resources"
 
+// nitroResourceRefusals are Firecracker's words when the Nitro System
+// refuses a VM for want of resources (its Nitro Sandboxes guide): no slot
+// left ("No space left on device"), the machine's slot limit (errno 553),
+// and no slot on the NUMA node the VM asked for (errno 554). The budget
+// counts slots for the whole machine, not per NUMA node, so the last can
+// come while it has room.
+var nitroResourceRefusals = []string{"No space left", "errno=553", "errno=554", "NE_ERR_NO_MEM_SLOTS_ON_NODE"}
+
 // nitroOutOfResources turns the Nitro System refusing a VM at InstanceStart
 // for want of resources into a capacity refusal (503, retried elsewhere),
-// or returns nil for any other error. The budget cannot see every limit:
-// in the live run m2-nitro-adm-1126 the 5th VM after ten deleted ones was
-// refused with ENOSPC ("Failed to create enclave VM: No space left") while
-// the budget had room, most likely because a deleted VM's memory returns
-// to the pool some time after it ends. Firecracker's words go to the log;
-// the caller gets the limit's name, as for the budget's own refusals.
+// or returns nil for any other error. The live run m2-nitro-adm-1126 met
+// the first of them before the budget grew the PCIe slots. Firecracker's
+// words go to the log; the caller gets the limit's name, as for the
+// budget's own refusals.
 func (d *Driver) nitroOutOfResources(sandboxID string, err error) error {
-	if !d.nitro() || err == nil || !strings.Contains(err.Error(), "No space left") {
+	if !d.nitro() || err == nil {
+		return nil
+	}
+	msg, refused := err.Error(), false
+	for _, w := range nitroResourceRefusals {
+		refused = refused || strings.Contains(msg, w)
+	}
+	if !refused {
 		return nil
 	}
 	if d.logger != nil {

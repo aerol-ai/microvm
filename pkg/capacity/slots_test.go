@@ -86,6 +86,24 @@ func TestSnapshotSlotPoolFor(t *testing.T) {
 	}
 }
 
+// A Nitro node lists two pools for firecracker-nitro: its TAP pool first,
+// then its vCPU budget. A create needs both, so the tightest decides, in
+// either order; a tie keeps the first.
+func TestSnapshotSlotPoolForPicksTheTightestPool(t *testing.T) {
+	tap := SlotPool{Name: SlotPoolFirecrackerTap, Runtimes: []string{"firecracker-nitro"}, Total: 256, Free: 250}
+	vcpus := SlotPool{Name: SlotPoolNitroVcpus, Runtimes: []string{"firecracker-nitro"}, Total: 20, Free: 0}
+	for _, pools := range [][]SlotPool{{tap, vcpus}, {vcpus, tap}} {
+		pool, ok := Snapshot{SlotPools: pools}.SlotPoolFor("firecracker-nitro")
+		if !ok || pool.Name != SlotPoolNitroVcpus || pool.Free != 0 {
+			t.Fatalf("SlotPoolFor over %v = %+v, %t; want the full vCPU budget", pools, pool, ok)
+		}
+	}
+	vcpus.Free = 250
+	if pool, _ := (Snapshot{SlotPools: []SlotPool{tap, vcpus}}).SlotPoolFor("firecracker-nitro"); pool.Name != SlotPoolFirecrackerTap {
+		t.Fatalf("a tie took %s, want the first pool", pool.Name)
+	}
+}
+
 // The heartbeat is JSON over /v1/capacity. A snapshot without pools must not
 // grow the payload, and one with pools must round-trip.
 func TestSnapshotSlotPoolsWireShape(t *testing.T) {
