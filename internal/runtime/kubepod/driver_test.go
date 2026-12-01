@@ -33,7 +33,9 @@ func podOf(worker, id string) *Pod {
 		Name: podName(id), Namespace: testNS,
 		Labels:      map[string]string{LabelComponent: componentSandbox, LabelWorker: worker},
 		Annotations: map[string]string{AnnotationSandboxID: id},
-	}, Status: &PodStatus{Phase: PhaseRunning, PodIP: "10.244.9.9"}}
+	}, Status: &PodStatus{Phase: PhaseRunning, PodIP: "10.244.9.9", ContainerStatuses: []ContainerStatus{{
+		Name: sandboxContainer, State: ContainerState{Running: &StateRunning{}},
+	}}}}
 }
 
 func withPhase(p *Pod, phase string) *Pod {
@@ -106,7 +108,7 @@ func TestCreateRefusesBeforeAnyCall(t *testing.T) {
 	}{
 		{"bad id", "../etc", testReq, nil, nil},
 		{"host mounts", testID, testReq, []mounts.ContainerBind{{}}, ErrHostMountsNotSupported},
-		{"env", testID, models.CreateSandboxRequest{Image: "alpine", Env: map[string]string{"A": "b"}}, nil, ErrEnvNotSupported},
+		{"gpus", testID, models.CreateSandboxRequest{Image: "alpine", GPUs: &models.GPURequest{}}, nil, ErrGPUsNotSupported},
 	}
 	for _, tc := range cases {
 		_, err := d.Create(context.Background(), tc.req, tc.id, "tok", tc.binds)
@@ -300,17 +302,20 @@ func TestCreateCallerContextEnds(t *testing.T) {
 	}
 }
 
-// TestCreateGetsNoAnswer: the caller's deadline ends the create call after
+// TestCreateGetsNoAnswer: the caller's context ends the create call after
 // the API server made the pod but before its answer came. The pod must not
-// be left behind with no spec.
+// be left behind with no spec. The context ends from the fake once the pod
+// is stored, never on a timer: a short deadline could run out first on a
+// loaded machine, and the create would then have made nothing.
 func TestCreateGetsNoAnswer(t *testing.T) {
 	f := newFakeAPI(t)
-	f.setCreateDelay(200 * time.Millisecond)
+	f.setCreateDelay(time.Minute) // the answer never comes in time
 	d := newTestDriver(t, f, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := d.Create(ctx, testReq, testID, "tok", nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Create = %v, want the caller's deadline", err)
+	f.onStored(cancel)
+	if _, err := d.Create(ctx, testReq, testID, "tok", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Create = %v, want the caller's context", err)
 	}
 	if dc := f.deleteCalls(); len(dc) != 1 || dc[0].uid != "uid-1" {
 		t.Errorf("deletes = %+v, want the unanswered pod deleted by its UID", dc)
@@ -321,13 +326,14 @@ func TestCreateGetsNoAnswer(t *testing.T) {
 
 	t.Run("start", func(t *testing.T) {
 		f := newFakeAPI(t)
-		f.setCreateDelay(200 * time.Millisecond)
+		f.setCreateDelay(time.Minute)
 		d := newTestDriver(t, f, nil)
 		keepSpec(t, d, testID)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		if _, err := d.Start(ctx, testID); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Start = %v, want the caller's deadline", err)
+		f.onStored(cancel)
+		if _, err := d.Start(ctx, testID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Start = %v, want the caller's context", err)
 		}
 		if dc := f.deleteCalls(); len(dc) != 1 {
 			t.Errorf("deletes = %+v, want the unanswered pod deleted", dc)
@@ -702,6 +708,8 @@ func TestInspect(t *testing.T) {
 		{"node lost", withPhase(podOf("worker-0", testID), "Unknown"), false, models.SandboxStatusStarted, false, false},
 		{"ended", withPhase(podOf("worker-0", testID), PhaseSucceeded), false, models.SandboxStatusStopped, false, false},
 		{"stopping, still running", stopping, false, models.SandboxStatusStarted, true, false},
+		{"stopping, never ran", &Pod{Metadata: stopping.Metadata, Status: &PodStatus{Phase: PhasePending}}, false, models.SandboxStatusStopped, false, false},
+		{"stopping, no status", &Pod{Metadata: stopping.Metadata}, false, models.SandboxStatusStopped, false, false},
 		{"stopped: spec, no pod", nil, true, models.SandboxStatusStopped, false, false},
 		{"gone: no spec, no pod", nil, false, "", false, true},
 		{"another worker's pod, no spec", podOf("worker-7", testID), false, "", false, true},
@@ -784,11 +792,16 @@ func TestListManaged(t *testing.T) {
 		t.Errorf("list calls = %d, want 2 pages", n)
 	}
 
+	// One damaged spec leaves the rest listed; that sandbox's Inspect is an
+	// unknown answer, so reconcile keeps its row.
 	if err := os.WriteFile(d.specs.path("sb-bad"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ListManaged(context.Background()); err == nil {
-		t.Error("ListManaged with an unreadable spec: want an error")
+	if got, err := d.ListManaged(context.Background()); err != nil || len(got) != listPageSize+5+2 {
+		t.Errorf("ListManaged with one damaged spec = %d, %v; want the other %d", len(got), err, listPageSize+5+2)
+	}
+	if st, err := d.Inspect(context.Background(), "sb-bad"); err == nil || sbruntime.InstanceGone(st, err) {
+		t.Errorf("Inspect of the damaged one = %v, %v: want unknown, not gone", st, err)
 	}
 	f.setFail("GET ", 403, false)
 	if _, err := d.ListManaged(context.Background()); err == nil || !strings.Contains(err.Error(), "403") {
