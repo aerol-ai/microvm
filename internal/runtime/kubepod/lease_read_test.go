@@ -46,8 +46,10 @@ func (r *readLoop) ownEnd() time.Time {
 // before the code under test ran. These tests are about renewals after
 // Create, and they time their reads from Create's return, so they still see
 // the same start. This is test scaffolding: in sandboxd a read moves the
-// lease end only on a worker that already holds a recreate-policy sandbox,
-// so a first create on an idle worker gets no such help.
+// lease end only on a worker that already holds another sandbox the read
+// covers (any live one with SB_CLUSTER_OWNER_CACHE on, a worker's default;
+// a recreate-policy one otherwise), so a first create on an empty worker
+// gets no such help.
 func (r *readLoop) create(t *testing.T, h *harness) {
 	t.Helper()
 	fresh := func() {
