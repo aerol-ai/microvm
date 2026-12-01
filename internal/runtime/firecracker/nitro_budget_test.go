@@ -343,6 +343,36 @@ func TestNitroStopStartBudget(t *testing.T) {
 	}
 }
 
+// The share goes back when the VM ends, even when its disks could not be
+// kept yet (the enclave is gone either way); the Start that finishes that
+// stop takes the share again.
+func TestNitroFailedStopCopyGivesTheShareBack(t *testing.T) {
+	f := nitroFixture(t, 1)
+	nitroRunning(t, f, "sb-c") // 2 vCPUs
+	base, err := f.driver.sandboxSnapshotBase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, []byte("not a folder"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.driver.Stop(context.Background(), "sb-c"); err == nil {
+		t.Fatal("Stop with a broken base succeeded")
+	}
+	if _, ok := f.driver.budget.holding("sb-c"); ok {
+		t.Fatal("an ended VM still holds its share")
+	}
+	if err := os.Remove(base); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.driver.StartWithIdentityEnv(context.Background(), "sb-c", "sb-c", "tok", func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if h, ok := f.driver.budget.holding("sb-c"); !ok || h.vcpus != 2 || h.memMiB != 770 {
+		t.Fatalf("started VM holds %+v, %v; want its saved shape", h, ok)
+	}
+}
+
 // Firecracker refuses odd or tiny memory on Nitro at InstanceStart; the
 // driver says so before any work.
 func TestCreate_NitroMemoryShape(t *testing.T) {

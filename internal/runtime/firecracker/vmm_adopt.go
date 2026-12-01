@@ -249,6 +249,7 @@ func (d *Driver) unregister(sandboxID string) (VMMHandle, bool) {
 	delete(d.guestCID, sandboxID)
 	delete(d.nestedVirt, sandboxID)
 	delete(d.frozenAdopted, sandboxID)
+	delete(d.nitroEnded, sandboxID)
 	d.mu.Unlock()
 	d.rssUnregister(sandboxID)
 	d.removeVMMRecord(sandboxID)

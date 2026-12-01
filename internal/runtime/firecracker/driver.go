@@ -169,7 +169,12 @@ type Driver struct {
 	// paused VM, thawing the guest's disk) run once it is thawed
 	// (finishFrozenAdoption).
 	frozenAdopted map[string]frozenAdoption
-	healthMu      sync.Mutex
+	// nitroEnded holds a Nitro VM's shape from the moment Stop ended it
+	// until its disks are kept (nitro.go stopNitro): a retried Stop then
+	// keeps them without a VM to freeze, and Inspect reports it stopped.
+	nitroEnded map[string]firecracker.MachineConfig
+
+	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
 	// binary path and kernel artifact are static for a daemon lifetime, so
 	// recomputing on every /health call just burns a subprocess and disk reads
@@ -356,6 +361,7 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 
 		nestedVirt:    make(map[string]firecracker.NestedVirt),
 		frozenAdopted: make(map[string]frozenAdoption),
+		nitroEnded:    make(map[string]firecracker.MachineConfig),
 	}
 	// Default spawn function wires the real vmm. Tests overwrite via
 	// SetSpawner. The captured logger is used inside newVMM, so the
@@ -1599,6 +1605,14 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	if !d.nitro() {
 		return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
 	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		// The last Stop ended the VM but has not kept its disks yet. The VM
+		// is still recorded, so startChecks would report it running: keep
+		// the disks first, then boot from them.
+		if err := d.stopNitro(ctx, sandboxID); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: the last stop has not kept its disks yet: %w", sandboxID, err)
+		}
+	}
 	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
 		return state, err
 	}
@@ -1777,6 +1791,9 @@ func (d *Driver) Inspect(ctx context.Context, sandboxID string) (*models.Sandbox
 	if !ok {
 		return nil, nil
 	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		return &models.SandboxRuntimeState{SandboxID: sandboxID, Status: models.SandboxStatusStopped}, nil
+	}
 	// A VM the ownership lease froze cannot answer (the call would wait
 	// out the client's 30 s): it is alive, and the fence, not reconcile,
 	// decides what becomes of it.
@@ -1814,6 +1831,12 @@ func (d *Driver) ListManaged(ctx context.Context) (map[string]*models.SandboxRun
 
 	out := make(map[string]*models.SandboxRuntimeState, len(ids))
 	for i, id := range ids {
+		// A Nitro VM whose Stop ended it but could not keep its disks yet
+		// is stopped, not gone (nitro.go stopNitro).
+		if _, ended := d.nitroEndedShape(id); ended {
+			out[id] = &models.SandboxRuntimeState{SandboxID: id, Status: models.SandboxStatusStopped}
+			continue
+		}
 		// A VM the ownership lease froze is alive and cannot answer: not
 		// asked, or reconcile at boot (and every pass of a partition)
 		// pays the timeout for each one in turn.
