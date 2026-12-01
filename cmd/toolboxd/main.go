@@ -221,13 +221,26 @@ func main() {
 		}
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{}))
+	// Never blocks on a stuck console (logsink.go).
+	// Every exit from here on goes through exitAfterLogs, or the line that
+	// says why toolboxd stopped is lost in the queue.
+	logger, logs := newAgentLogger(os.Stdout)
+	defer logs.Flush(logExitWait) // a normal return from main
 
 	// The init of a snapshot export helper VM, not a sandbox's agent
 	// (export_helper.go).
 	if exportHelperRequested(os.Getpid(), os.Getenv) {
-		os.Exit(runExportHelper(logger))
+		exitAfterLogs(logs, runExportHelper(logger))
+		return
 	}
+
+	// Pod mode (pod_mode.go): parked until its worker adopts it over mTLS.
+	pod, err := loadPodModeFn()
+	if err != nil {
+		logger.Error("toolboxd cannot start in pod mode", "error", err)
+		os.Exit(1)
+	}
+	scrubPodEnv()
 
 	srv := &server{
 		logger:       logger,
@@ -235,7 +248,7 @@ func main() {
 		authToken:    strings.TrimSpace(os.Getenv("SB_TOOLBOX_TOKEN")),
 		port:         envInt("SB_TOOLBOX_PORT", 2280),
 		allowedPorts: map[int]struct{}{},
-		parkedMode:   strings.TrimSpace(os.Getenv("SB_POOL_PARKED")) == "1",
+		parkedMode:   strings.TrimSpace(os.Getenv("SB_POOL_PARKED")) == "1" || pod != nil,
 		daytona:      newDaytonaCompat(),
 		envd:         newEnvdCompat(),
 		cloneGen:     clonegen.New(envString("SB_CLONE_GEN_PATH", clonegen.DefaultPath), logger),
@@ -260,15 +273,22 @@ func main() {
 	}
 
 	addr := fmt.Sprintf(":%d", srv.port)
+	api := withTraceLog(logger, srv.routes())
+	plain := api
+	if pod != nil {
+		// Pod mode: the API is on the mTLS listener; this port, /health only.
+		plain = podPlainHandler(api)
+	}
 	httpServer := &http.Server{
-		Handler:           withTraceLog(logger, srv.routes()),
+		Handler:           plain,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	ln, err := netListenFn("tcp", addr)
 	if err != nil {
 		logger.Error("toolboxd listen failed", "error", err)
-		os.Exit(1)
+		exitAfterLogs(logs, 1)
+		return
 	}
 
 	// Snapshot identity fields before the parked handshake goroutine exists:
@@ -284,9 +304,15 @@ func main() {
 	// as /health 200: a client that connects will get a response. Everything
 	// between here and Serve (session dir mkdir, user-command fork/exec) is
 	// deliberately kept off the time-to-ready path.
-	if srv.parkedMode {
+	switch {
+	case pod != nil:
+		if _, err := startPodAdoptFn(logger, srv, pod, api); err != nil {
+			logger.Error("toolboxd cannot start in pod mode", "error", err)
+			os.Exit(1)
+		}
+	case srv.parkedMode:
 		go runParkedReadyHandshake(logger, srv, readySocket, bootstrapToken, readyNonce)
-	} else {
+	default:
 		announceReady(logger, srv.sandboxID, srv.authToken, readyNonce, readySocket)
 	}
 
@@ -340,7 +366,7 @@ func main() {
 	logger.Info("toolboxd listening", "addr", addr, "sandbox_id", listeningID, "version", version.Version)
 	if err := serveHTTPFn(httpServer, ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("toolboxd failed", "error", err)
-		os.Exit(1)
+		exitAfterLogs(logs, 1)
 	}
 }
 
