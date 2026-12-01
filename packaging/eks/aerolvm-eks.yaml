@@ -2,7 +2,8 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   AerolVM on Amazon EKS in one stack: a VPC over three zones, an EKS cluster,
   Karpenter for the worker machines, and AerolVM in cluster mode with gVisor
-  sandboxes. Delete the stack to remove all of it.
+  sandboxes and, if you choose, Firecracker VMs on AWS Nitro. Delete the
+  stack to remove all of it.
   Guide: https://microvm.aerol.ai/kubernetes/eks/
 
 # How it works (packaging/eks/README.md has more):
@@ -30,6 +31,8 @@ Metadata:
         Parameters: [AerolvmVersion, KubernetesVersion]
       - Label: { default: Machines }
         Parameters: [WorkerInstanceType, MaxWorkers, WorkerDiskGiB, SystemInstanceType]
+      - Label: { default: Firecracker VMs on AWS Nitro (optional) }
+        Parameters: [NitroSandboxes, NitroMemoryPoolGiB]
       - Label: { default: Access }
         Parameters: [ApiAccessCidr, AdminPrincipalArn]
     ParameterLabels:
@@ -40,6 +43,8 @@ Metadata:
       MaxWorkers: { default: Most worker machines }
       WorkerDiskGiB: { default: Worker disk (GiB) }
       SystemInstanceType: { default: System machine type }
+      NitroSandboxes: { default: Firecracker VMs on AWS Nitro }
+      NitroMemoryPoolGiB: { default: Memory for Nitro VMs per machine (GiB) }
       ApiAccessCidr: { default: Who may reach the Kubernetes API }
       AdminPrincipalArn: { default: Another cluster admin (optional) }
 
@@ -81,6 +86,30 @@ Parameters:
     Default: m7i.xlarge
     AllowedValues: [m7i.xlarge, m7i.2xlarge, m6i.xlarge, m6i.2xlarge]
     Description: Three machines, one per zone, for the AerolVM servers, gateways and operator, Karpenter and cert-manager. Four CPUs or more.
+  # M2 (b) (plans/security-gaps-m1-m4.md §4.3): the worker machines launch
+  # with Nitro Enclaves on and also run Firecracker VMs, the runtime
+  # firecracker-nitro, next to gVisor. In cluster mode the Firecracker
+  # settings are one for every worker, so all workers become Nitro
+  # machines: one pool, firecracker-nitro, that runs both runtimes.
+  NitroSandboxes:
+    Type: String
+    Default: Disabled
+    AllowedValues: [Disabled, Enabled]
+    Description: >-
+      Enabled: every worker machine is launched with AWS Nitro Enclaves on and
+      also runs Firecracker VMs (runtime firecracker-nitro) next to gVisor
+      sandboxes. No extra AWS charge. It needs an AerolVM release that has
+      Nitro worker pools. Choose it when you create the stack: changing it
+      later replaces every worker machine.
+  NitroMemoryPoolGiB:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 96
+    Description: >-
+      Memory each worker machine sets aside for its Nitro VMs; they all draw
+      from it. 0 sizes it for the machine type (6 GiB on an m7i.xlarge).
+      Used only when Firecracker VMs on AWS Nitro is Enabled.
   ApiAccessCidr:
     Type: String
     Default: 0.0.0.0/0
@@ -94,15 +123,22 @@ Parameters:
 
 Conditions:
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, ""]]
+  NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
 # The worker pod is sized from the machine (operator/internal/controller
 # workerPodSize), so the chart is told each type's CPUs and memory.
+# NitroPool is the Nitro memory pool (nitro_enclaves.mempool) when
+# NitroSandboxes is on: room for the most Nitro VMs a machine may run, 5
+# per vCPU, at AWS's smallest size, 256 MiB, each with its 2 MiB control
+# page, plus the 128 MiB that each 8 more PCIe slots past the first 4 take
+# (internal/runtime/firecracker/nitro_budget.go), rounded up to a GiB. The
+# SP-B spike ran 20 such VMs in 6G on an m7i.xlarge.
 Mappings:
   WorkerMachine:
-    m7i.xlarge: { Cpu: "4", MemoryGiB: "16" }
-    m7i.2xlarge: { Cpu: "8", MemoryGiB: "32" }
-    m7i.4xlarge: { Cpu: "16", MemoryGiB: "64" }
-    m7i.8xlarge: { Cpu: "32", MemoryGiB: "128" }
+    m7i.xlarge: { Cpu: "4", MemoryGiB: "16", NitroPool: "6G@0" }
+    m7i.2xlarge: { Cpu: "8", MemoryGiB: "32", NitroPool: "11G@0" }
+    m7i.4xlarge: { Cpu: "16", MemoryGiB: "64", NitroPool: "22G@0" }
+    m7i.8xlarge: { Cpu: "32", MemoryGiB: "128", NitroPool: "43G@0" }
 
 Resources:
   # ---------------------------------------------------------------- Network
@@ -932,6 +968,196 @@ Resources:
                     CONNECTED=true
                   }
 
+                  # The Nitro worker machines' first-boot setup: the kernel, the Nitro
+                  # memory pool and one reboot before they join. A copy of
+                  # packaging/eks/nitro-node.sh, which integration-tests/safety keeps the
+                  # same. Quoted, so nothing in it is expanded here.
+                  nitro_node_script() {
+                    cat <<'NITRO_NODE'
+                  #!/bin/bash
+                  # nitro-node.sh: the first-boot setup of an AerolVM worker machine that runs
+                  # Firecracker VMs on AWS Nitro (worker.firecracker.backend: nitro,
+                  # plans/security-gaps-m1-m4.md §4.3). It is the user data of the one-click
+                  # EKS stack's Nitro machines (aerolvm-eks.yaml holds a copy, and
+                  # integration-tests/safety keeps the two the same) and of the live
+                  # harness's Nitro node group (integration-tests/k8s/terraform/nitro.tf). It
+                  # does what the SP-B spike did on an m7i.xlarge launched with Nitro
+                  # Enclaves on (integration-tests/k8s/m2/spb-userdata.sh):
+                  #
+                  #   1. It loads br_netfilter. Every AerolVM worker needs it, and stock
+                  #      Amazon Linux 2023 does not load it.
+                  #   2. It makes the machine boot an Amazon Linux 2023 kernel with the Nitro
+                  #      Sandboxes driver, 6.18.51-120.162 or later. The EKS AL2023 image for
+                  #      Kubernetes 1.36 has one. On an older image it installs kernel6.18
+                  #      and makes it the default.
+                  #   3. It reserves the Nitro memory pool: nitro_enclaves.mempool=<size>@<NUMA
+                  #      node> on the kernel line. Every Nitro VM's memory comes from it, and
+                  #      the kernel sets it aside only at boot.
+                  #   4. It reboots once. On the EKS AL2023 image the kubelet starts only after
+                  #      cloud-init's user scripts end (nodeadm-run.service runs after
+                  #      cloud-final.service), and this script waits for the reboot. So the
+                  #      machine joins the cluster after the reboot, with the pool in place.
+                  #
+                  # It does not touch the PCIe slots: sandboxd grows them as VMs need them.
+                  # A step that cannot be done is logged, and the machine joins without it.
+                  # The worker's preflight (sandboxd preflight --pod --nitro) then stops the
+                  # worker and says what is missing and how to fix it. The script reboots at
+                  # most once, and does nothing on a machine that is already set up.
+                  #
+                  # The stack or Terraform writes the pool size in place of the marker below.
+                  set -u
+                  pool='__AEROLVM_NITRO_MEMPOOL__'
+                  min_kernel=6.18.51-120.162
+                  # Tests run the script against a fake machine under this folder.
+                  root="${AEROLVM_NITRO_ROOT:-}"
+
+                  log() {
+                    echo "aerolvm-nitro: $*"
+                    echo "aerolvm-nitro: $*" >>"$root/dev/console" 2>/dev/null || true
+                  }
+
+                  # kernel_ok <release>: an Amazon Linux 2023 kernel at or past min_kernel.
+                  kernel_ok() {
+                    case "$1" in *.amzn2023.*) ;; *) return 1 ;; esac
+                    printf '%s\n%s\n' "$min_kernel" "${1%%.amzn2023*}" | sort -V -C
+                  }
+
+                  # pool_mib <spec>: the pool's whole size in MiB ("6G@0" is 6144).
+                  pool_mib() {
+                    local total=0 part size parts
+                    IFS=, read -ra parts <<<"$1"
+                    for part in "${parts[@]}"; do
+                      size="${part%%@*}"
+                      case "$size" in
+                        *G) total=$((total + ${size%G} * 1024)) ;;
+                        *M) total=$((total + ${size%M})) ;;
+                      esac
+                    done
+                    echo "$total"
+                  }
+
+                  # 1. br_netfilter, now and on every boot.
+                  mkdir -p "$root/etc/modules-load.d"
+                  echo br_netfilter >"$root/etc/modules-load.d/br_netfilter.conf"
+                  modprobe br_netfilter || log "modprobe br_netfilter failed"
+
+                  if [[ ! "$pool" =~ ^[0-9]+[GM](@[0-9]+)?(,[0-9]+[GM](@[0-9]+)?)*$ ]]; then
+                    log "the pool size \"$pool\" is not <size>G@<node>; no Nitro memory pool is set"
+                    exit 0
+                  fi
+                  mem_mib=$(($(awk '/^MemTotal:/ {print $2}' "$root/proc/meminfo" 2>/dev/null || echo 0) / 1024))
+                  if (($(pool_mib "$pool") * 4 > mem_mib * 3)); then
+                    log "a $pool pool is more than three quarters of this machine's $mem_mib MiB; no Nitro memory pool is set"
+                    exit 0
+                  fi
+
+                  arg="nitro_enclaves.mempool=$pool"
+                  running="$(uname -r)"
+                  cmdline=" $(cat "$root/proc/cmdline") "
+                  if kernel_ok "$running" && [[ "$cmdline" == *" $arg "* ]]; then
+                    log "ready: kernel $running, Nitro memory pool $pool"
+                    exit 0
+                  fi
+                  marker="$root/var/lib/aerolvm/nitro-rebooted"
+                  if [ -e "$marker" ]; then
+                    log "this machine rebooted once and is still not ready (kernel $running); not rebooting again"
+                    exit 0
+                  fi
+
+                  # 2. The kernel.
+                  kernel=""
+                  if ! kernel_ok "$running"; then
+                    log "kernel $running has no Nitro Sandboxes driver (it needs Amazon Linux 2023 $min_kernel or later); installing kernel6.18"
+                    if ! dnf -y -q install kernel6.18; then
+                      log "dnf could not install kernel6.18; this machine joins without Nitro"
+                      exit 0
+                    fi
+                    kernel="$(printf '%s\n' "$root"/boot/vmlinuz-6.18.* | sort -V | tail -n 1)"
+                    if ! kernel_ok "${kernel##*/vmlinuz-}"; then
+                      log "no kernel $min_kernel or later in /boot after the install; this machine joins without Nitro"
+                      exit 0
+                    fi
+                    if ! grubby --set-default "${kernel#"$root"}"; then
+                      log "grubby could not make ${kernel##*/vmlinuz-} the default; this machine joins without Nitro"
+                      exit 0
+                    fi
+                  fi
+
+                  # 3. The pool, on every boot entry, so whichever kernel boots has it.
+                  if ! grubby --update-kernel=ALL --args="$arg"; then
+                    log "grubby could not add $arg; this machine joins without a Nitro memory pool"
+                    exit 0
+                  fi
+
+                  # 4. One reboot. cloud-init waits here, so the kubelet cannot start first.
+                  mkdir -p "${marker%/*}" && : >"$marker"
+                  log "rebooting once to reserve the Nitro memory pool ($pool${kernel:+, kernel ${kernel##*/vmlinuz-}})"
+                  sync
+                  if ! systemctl reboot; then
+                    log "systemctl reboot failed; this machine joins without a Nitro memory pool"
+                    exit 0
+                  fi
+                  sleep 600
+                  log "the reboot did not come within 10 minutes"
+                  NITRO_NODE
+                  }
+
+                  # The Nitro workers (NitroSandboxes Enabled): machines launched with Nitro
+                  # Enclaves on, whose user data is nitro_node_script with the pool size in
+                  # it. The label and taint keep every pod but the firecracker-nitro worker
+                  # pool's off them. The rest is the gVisor workers' EC2NodeClass and
+                  # NodePool.
+                  nitro_workers() {
+                    local script
+                    script="$(nitro_node_script | sed -e "s/__AEROLVM_NITRO_MEMPOOL__/${NITRO_MEMPOOL}/" -e '/./s/^/    /')"
+                    cat <<EOF
+                  apiVersion: karpenter.k8s.aws/v1
+                  kind: EC2NodeClass
+                  metadata:
+                    name: aerolvm-nitro-workers
+                  spec:
+                    amiSelectorTerms: [{ alias: al2023@latest }]
+                    role: ${NODE_ROLE}
+                    subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: ${CLUSTER_NAME} } }]
+                    securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
+                    metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+                    enclaveOptions: { enabled: true }
+                    blockDeviceMappings:
+                      - deviceName: /dev/xvda
+                        ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
+                    tags: { aerolvm.io/stack: ${CLUSTER_NAME} }
+                    userData: |
+                      MIME-Version: 1.0
+                      Content-Type: multipart/mixed; boundary="//"
+
+                      --//
+                      Content-Type: text/x-shellscript; charset="us-ascii"
+
+                  ${script}
+
+                      --//--
+                  ---
+                  apiVersion: karpenter.sh/v1
+                  kind: NodePool
+                  metadata:
+                    name: aerolvm-firecracker-nitro
+                  spec:
+                    template:
+                      metadata:
+                        labels: { aerolvm.io/pool: firecracker-nitro }
+                      spec:
+                        nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nitro-workers }
+                        taints: [{ key: aerolvm.io/pool, value: firecracker-nitro, effect: NoSchedule }]
+                        expireAfter: Never
+                        requirements:
+                          - { key: node.kubernetes.io/instance-type, operator: In, values: [${WORKER_INSTANCE_TYPE}] }
+                          - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+                    disruption:
+                      consolidationPolicy: WhenEmpty
+                      consolidateAfter: 5m
+                  EOF
+                  }
+
                   install_aerolvm() {
                     STEP="downloading helm, kubectl and the aerolvm CLI"
                     k8s_tools
@@ -981,6 +1207,17 @@ Resources:
                     # replaces machines itself (maxMachineAge), moving sandboxes first.
                     # The user data loads br_netfilter, which AL2023 does not load and
                     # without which the worker refuses to start.
+                    if [ "$NITRO_SANDBOXES" = Enabled ]; then
+                      # Before any Nitro machine is bought: a release whose chart has no
+                      # Nitro worker pools would start KVM workers there, and each would
+                      # stop at its preflight (no /dev/kvm).
+                      STEP="checking that AerolVM ${AEROLVM_VERSION} has Nitro worker pools (NitroSandboxes needs a newer release)"
+                      [[ "$NITRO_MEMPOOL" =~ ^[0-9]+G@0$ ]]
+                      helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values.yaml
+                      grep -Eq '^ +nitroMode:' /tmp/chart-values.yaml
+                      STEP="adding the Nitro worker NodePool"
+                      nitro_workers | kubectl apply -f -
+                    else
                     STEP="adding the worker NodePool"
                     kubectl apply -f - <<EOF
                   apiVersion: karpenter.k8s.aws/v1
@@ -1029,6 +1266,7 @@ Resources:
                       consolidationPolicy: WhenEmpty
                       consolidateAfter: 5m
                   EOF
+                    fi
 
                     STEP="installing AerolVM ${AEROLVM_VERSION}"
                     kubectl create namespace aerolvm-system --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -1061,8 +1299,33 @@ Resources:
                         provisioner: karpenter
                         maxMachineAge: 720h
                   EOF
+                    # NitroSandboxes: every worker runs Firecracker on Nitro too, in one
+                    # pool on the Nitro machines. A second values file: helm takes its
+                    # workerPools list in place of the first's.
+                    local nitro_values=()
+                    if [ "$NITRO_SANDBOXES" = Enabled ]; then
+                      cat > /tmp/values-nitro.yaml <<EOF
+                  worker:
+                    firecracker:
+                      enabled: true
+                      backend: nitro
+                  cluster:
+                    workerPools:
+                      - name: firecracker-nitro
+                        runtimes: [gvisor, firecracker-nitro]
+                        nodeSelector: { aerolvm.io/pool: firecracker-nitro }
+                        tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB} }
+                        minWorkers: 3
+                        maxWorkers: ${MAX_WORKERS}
+                        headroomPercent: 15
+                        provisioner: karpenter
+                        maxMachineAge: 720h
+                  EOF
+                      nitro_values=(-f /tmp/values-nitro.yaml)
+                    fi
                     helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
-                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml --wait --timeout 10m
+                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${nitro_values[@]+"${nitro_values[@]}"} --wait --timeout 10m
 
                     STEP="waiting for the AerolVM cluster to be Ready"
                     kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
@@ -1085,6 +1348,25 @@ Resources:
                     [ "$out" = hello-from-aerolvm ]
                     echo "A gVisor sandbox ran and was destroyed."
 
+                    # A Firecracker VM on Nitro, when they are on. Its result joins the
+                    # InstallCheck output and does not stop the stack, as verify's does.
+                    local nitro_check=""
+                    if [ "$NITRO_SANDBOXES" = Enabled ]; then
+                      STEP="creating a first Firecracker VM on Nitro"
+                      nitro_check="; a firecracker-nitro sandbox failed: read the installer log (log group ${LOG_GROUP})"
+                      name="launch-check-nitro-$(date +%s)"
+                      for i in 1 2 3; do
+                        if aerolvm create --name "$name" --image "$PROBE_IMAGE" --runtime firecracker-nitro >/dev/null &&
+                          out="$(aerolvm exec "$name" -- echo hello-from-nitro)" && [ "$out" = hello-from-nitro ]; then
+                          nitro_check="; a firecracker-nitro sandbox ran"
+                          echo "A Firecracker VM on Nitro ran and was destroyed."
+                          break
+                        fi
+                        [ "$i" -eq 3 ] || sleep 15
+                      done
+                      aerolvm destroy "$name" >/dev/null 2>&1 || warn "the Nitro check sandbox $name was not destroyed"
+                    fi
+
                     # The security checks of docs/kubernetes/security. They do not stop
                     # the stack: their result is the stack's InstallCheck output.
                     # Image signatures are skipped (no cosign here).
@@ -1097,7 +1379,7 @@ Resources:
 
                     trap - EXIT
                     kill "$PF" 2>/dev/null || true
-                    respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running." "$verify"
+                    respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running." "${verify}${nitro_check}"
                   }
 
                   # Delete: AerolVM first (its operator would otherwise ask for new
@@ -1343,6 +1625,8 @@ Resources:
       WORKER_MEMORY_GIB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
       WORKER_DISK_GIB: !Ref WorkerDiskGiB
       MAX_WORKERS: !Ref MaxWorkers
+      NITRO_SANDBOXES: !Ref NitroSandboxes
+      NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
   ClusterName:

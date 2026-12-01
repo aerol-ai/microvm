@@ -171,6 +171,9 @@ jobs:
               - 'integration-tests/**'
               - 'Terraform/**'
               - '.github/workflows/test.yml'
+              # eks_stack*_test.go run the one-click EKS stack's installer
+              # and its Nitro machines' node script against stubs.
+              - 'packaging/eks/**'
               # k8s_images_test.go checks the Kubernetes image pins and the
               # release job that builds them.
               - 'packaging/images/**'
@@ -199,7 +202,9 @@ jobs:
               - 'internal/supervisor/**'
               # The chart's privilegeMode refusals follow sandboxd's.
               - 'pkg/daemon/privilege_mode.go'
-              - 'pkg/daemon/chart_split_test.go'
+              - 'pkg/daemon/chart_*_test.go'
+              # TestChartNitroEKSStackValues renders the EKS stack's values.
+              - 'packaging/eks/aerolvm-eks.yaml'
               - 'internal/privmode/**'
               - 'internal/rootd/config.go'
               - 'pkg/caddy/cert_reload*.go'
