@@ -103,6 +103,10 @@ type ownershipLease struct {
 	// sandbox up again (OwnerLeaseCheck).
 	owned   map[string]uint64
 	ownedAt time.Time
+
+	// onRead runs after each read that proved the lease (OnOwnershipRead:
+	// in pod mode, the kubepod driver's renewal). Nil otherwise.
+	onRead func()
 }
 
 // OwnerLeaseVerdict is what the owner's last authoritative read says about a
@@ -218,6 +222,7 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 	s.ownership.started = true
 	s.ownership.mu.Unlock()
 	s.beginOwnershipLease(time.Now())
+	s.firstReadForPods(ctx)
 	// The moves a previous process took in but never started (N4).
 	// Independent of the fences below: it holds and starts the target's
 	// rows (movesIn), the fences hold the source's (moves).
@@ -376,6 +381,7 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	if proven && sent.After(s.ownership.read) {
 		s.ownership.read = sent
 	}
+	onRead := s.ownership.onRead
 	if proven && s.ownerFastPathEnabled() && sent.After(s.ownership.ownedAt) {
 		owned := make(map[string]uint64, len(read))
 		for _, sb := range read {
@@ -403,6 +409,11 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 		fenced[id] = f.frozen
 	}
 	s.ownership.mu.Unlock()
+	if proven && onRead != nil {
+		// Pod mode: the pods' leases follow this read now, not at their
+		// next renewal tick (ownership_lease_pod.go).
+		onRead()
+	}
 
 	for _, sb := range rows {
 		frozen, isFenced := fenced[sb.ID]

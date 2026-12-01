@@ -316,7 +316,7 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	step := nestedStackPart(t, script, "NestedVirtSandboxes install step", nestedDispatch)
 	funcs := nestedStackPart(t, script, "nested_workers", nestedWorkersFunc) + "\n" + nestedStackPart(t, script, "nested_values", nestedValuesFunc)
-	if !strings.Contains(script, `-f /tmp/values.yaml ${nested_args[@]+"${nested_args[@]}"} --wait`) {
+	if !strings.Contains(script, `-f /tmp/values.yaml ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait`) {
 		t.Error("helm is not given the nested values file after the stack's own")
 	}
 	if !strings.Contains(script, `--probe-runtimes "$probe_runtimes"`) {
@@ -412,5 +412,34 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 				t.Fatalf("values-nested.yaml (%v):\n%s", err, values)
 			}
 		})
+	}
+}
+
+// NitroSandboxes and NestedVirtSandboxes each make the one worker pool run
+// Firecracker on a different backend. The template's Rules refuse both at
+// once, and the installer refuses them again before it applies any worker
+// NodePool, so no machine is bought for a stack that cannot work.
+func TestEKSStackRefusesBothFirecrackerBackends(t *testing.T) {
+	raw := readRepoFile(t, "packaging", "eks", "aerolvm-eks.yaml")
+	for _, want := range []string{
+		"OneFirecrackerBackend:",
+		"!Not [!And [!Equals [!Ref NitroSandboxes, Enabled], !Equals [!Ref NestedVirtSandboxes, Enabled]]]",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("the template's Rules lack %q", want)
+		}
+	}
+	script := eksInstallerScript(t, eksStack(t))
+	check := strings.Index(script, `if [ "$NITRO_SANDBOXES" = Enabled ] && [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then`)
+	if check < 0 {
+		t.Fatal("the installer does not refuse both options")
+	}
+	for _, apply := range []string{"nitro_workers | kubectl apply -f -", "nested_workers | kubectl apply -f -", `STEP="adding the worker NodePool"`} {
+		if i := strings.Index(script, apply); i < 0 || i < check {
+			t.Fatalf("%q runs before the both-options refusal (at %d, refusal at %d)", apply, i, check)
+		}
+	}
+	if !strings.Contains(script[check:check+400], "exit 1") {
+		t.Fatal("the both-options refusal does not stop the installer")
 	}
 }

@@ -75,6 +75,7 @@ func TestRuntimeConstants(t *testing.T) {
 		{name: "gvisor", got: RuntimeGvisor, want: models.RuntimeGvisor},
 		{name: "kata", got: RuntimeKata, want: models.RuntimeKata},
 		{name: "firecracker", got: RuntimeFirecracker, want: models.RuntimeFirecracker},
+		{name: "firecracker-nitro", got: RuntimeFirecrackerNitro, want: models.RuntimeFirecrackerNitro},
 		{name: "wasm", got: RuntimeWasm, want: models.RuntimeWasm},
 		{name: "isolate", got: RuntimeIsolate, want: models.RuntimeIsolate},
 	}

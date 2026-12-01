@@ -8792,6 +8792,42 @@ func (s *Store) ReleaseFirecrackerTapSlot(ctx context.Context, sandboxID string)
 	return nil
 }
 
+// ReleaseFirecrackerTapSlotsByOwnerPrefix returns to the pool every slot
+// whose owner starts with prefix, and reports them so the caller can remove
+// their host TAP devices. The Nitro parked pool keys its slots
+// "nitro-parked:<vm>" and frees them all at boot: its VMs never outlive a
+// sandboxd, and after a reboot nothing else names them. The prefix must
+// hold a ':', which no sandbox ID can (models.ValidateSandboxID), so a
+// sandbox's slot can never match. One statement: idempotent, and a second
+// call finds nothing.
+func (s *Store) ReleaseFirecrackerTapSlotsByOwnerPrefix(ctx context.Context, prefix string) ([]FirecrackerTapSlot, error) {
+	if !strings.Contains(prefix, ":") {
+		return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %q could match a sandbox ID; the prefix must hold a ':'", prefix)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		UPDATE firecracker_tap_pool
+		SET sandbox_id = NULL, allocated_at = NULL
+		WHERE substr(sandbox_id, 1, ?) = ?
+		RETURNING tap_name, cidr, host_ip, guest_ip, vsock_cid, created_at
+	`, len(prefix), prefix)
+	if err != nil {
+		return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %w", err)
+	}
+	defer rows.Close()
+	var out []FirecrackerTapSlot
+	for rows.Next() {
+		var slot FirecrackerTapSlot
+		if err := rows.Scan(&slot.TapName, &slot.CIDR, &slot.HostIP, &slot.GuestIP, &slot.VsockCID, &slot.CreatedAt); err != nil {
+			return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %w", err)
+		}
+		out = append(out, slot)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %w", err)
+	}
+	return out, nil
+}
+
 // TransferFirecrackerTapSlot re-keys an allocated TAP slot from one owner id
 // to another without changing the TAP name, IPs, or vsock CID. The warm-VMM
 // pool uses this when a parked slot id becomes a real sandbox id. Retrying the

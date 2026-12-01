@@ -89,6 +89,25 @@ func eksInstallerScript(t *testing.T, stack *yaml.Node) string {
 	return spec.Phases.Build.Commands[0]
 }
 
+// withoutQuotedHeredocs drops the body of every <<'WORD' heredoc.
+func withoutQuotedHeredocs(script string) string {
+	var out []string
+	end := ""
+	for _, line := range strings.Split(script, "\n") {
+		if end != "" {
+			if line == end {
+				end = ""
+			}
+			continue
+		}
+		out = append(out, line)
+		if m := regexp.MustCompile(`<<'([A-Za-z_]+)'`).FindStringSubmatch(line); m != nil {
+			end = m[1]
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 func TestEKSStackInstallerIsValidBash(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	path := filepath.Join(t.TempDir(), "installer.sh")
@@ -127,10 +146,11 @@ func TestEKSStackHelperIsValidPython(t *testing.T) {
 // Every upper-case variable the installer reads must be set by the script,
 // the Install custom resource, the CodeBuild project, the Helper Lambda or
 // CodeBuild itself. The script runs under set -u, so a missing one stops a
-// live install halfway.
+// live install halfway. A quoted heredoc's body (the Nitro machines' own
+// script) is text the installer never expands, so it is left out.
 func TestEKSStackInstallerInputsAreAllProvided(t *testing.T) {
 	stack := eksStack(t)
-	script := eksInstallerScript(t, stack)
+	script := withoutQuotedHeredocs(eksInstallerScript(t, stack))
 
 	have := map[string]bool{
 		// Set by CodeBuild in every build.
@@ -285,22 +305,30 @@ func TestEKSStackLaunchCopyWaitsForTheChart(t *testing.T) {
 }
 
 // The values the installer writes name only settings the chart has, so a
-// renamed chart setting fails here and not in a customer's install.
+// renamed chart setting fails here and not in a customer's install. Both
+// files: the stack's own and the one NitroSandboxes adds.
 func TestEKSStackValuesNameChartSettings(t *testing.T) {
 	root := repoRoot(t)
 	script := eksInstallerScript(t, eksStack(t))
-	m := regexp.MustCompile(`(?s)cat > /tmp/values\.yaml <<EOF\n(.*?)\nEOF\n`).FindStringSubmatch(script)
-	if m == nil {
-		t.Fatal("the installer writes no /tmp/values.yaml")
-	}
-	body := regexp.MustCompile(`\$\{[A-Za-z0-9_]+\}`).ReplaceAllString(m[1], "x")
-	var values yaml.Node
-	if err := yaml.Unmarshal([]byte(body), &values); err != nil {
-		t.Fatalf("the installer's values are not YAML: %v", err)
+	found := regexp.MustCompile(`(?s)cat > /tmp/(values(?:-nitro)?\.yaml) <<EOF\n(.*?)\nEOF\n`).FindAllStringSubmatch(script, -1)
+	if len(found) != 2 || found[0][1] != "values.yaml" || found[1][1] != "values-nitro.yaml" {
+		t.Fatalf("the installer writes %d values files, want /tmp/values.yaml then /tmp/values-nitro.yaml", len(found))
 	}
 	chart, err := os.ReadFile(filepath.Join(root, "charts", "aerolvm", "values.yaml"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, m := range found {
+		checkValuesNameChartSettings(t, m[1], m[2], chart)
+	}
+}
+
+func checkValuesNameChartSettings(t *testing.T, file, raw string, chart []byte) {
+	t.Helper()
+	body := regexp.MustCompile(`\$\{[A-Za-z0-9_]+\}`).ReplaceAllString(raw, "x")
+	var values yaml.Node
+	if err := yaml.Unmarshal([]byte(body), &values); err != nil {
+		t.Fatalf("the installer's %s is not YAML: %v", file, err)
 	}
 	var walk func(n *yaml.Node, path []string)
 	walk = func(n *yaml.Node, path []string) {
@@ -311,7 +339,7 @@ func TestEKSStackValuesNameChartSettings(t *testing.T) {
 			p := append(slices.Clone(path), n.Content[i].Value)
 			indent := strings.Repeat("  ", len(p)-1)
 			if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(indent+p[len(p)-1]) + `:`).Match(chart) {
-				t.Errorf("the installer sets %s, which charts/aerolvm/values.yaml does not have", strings.Join(p, "."))
+				t.Errorf("the installer's %s sets %s, which charts/aerolvm/values.yaml does not have", file, strings.Join(p, "."))
 			}
 			walk(n.Content[i+1], p)
 		}

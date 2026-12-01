@@ -367,9 +367,14 @@ func (s *Service) requireNodeGuard(chosenRuntime string) error {
 // guarded in-process.
 func (s *Service) nodeGuardRuntimeName(chosenRuntime string) string {
 	switch chosenRuntime {
-	case models.RuntimeFirecracker:
+	case models.RuntimeFirecracker, models.RuntimeFirecrackerNitro:
 		return models.RuntimeFirecracker
 	case models.RuntimeWasm, models.RuntimeIsolate:
+		return ""
+	}
+	if s.cfg.ContainerEngine == models.ContainerEngineKubepod {
+		// Pod mode: a sandbox is a pod on no host bridge of this
+		// worker's; the cluster's NetworkPolicy is its guard.
 		return ""
 	}
 	if s.cfg.ContainerEngine == models.ContainerEngineContainerd {

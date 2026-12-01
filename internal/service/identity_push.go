@@ -315,7 +315,12 @@ func (s *Service) deliverIdentityToken(ctx context.Context, sb *models.Sandbox, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+endpoint.Token)
-	resp, err := identityPushClient.Do(req)
+	client := identityPushClient
+	if endpoint.Transport != nil {
+		// A pod-mode sandbox: only over its pinned link.
+		client = &http.Client{Transport: endpoint.Transport, Timeout: identityPushTimeout}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("push identity token: %w", err)
 	}

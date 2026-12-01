@@ -27,7 +27,10 @@
 # Since M4 PR 4 every sandbox proves who it is (its projected token,
 # checked against the cluster's own service-account keys) before the
 # worker hands it the toolbox token and env over the pinned mTLS channel.
-# The script makes a cell CA and the worker's certificate on this machine
+# Since M4 PR 5 a failover.policy=recreate sandbox's pod holds a lease its
+# worker renews, and ends by itself when the worker stops renewing it
+# (TestKindDriverLease); a second worker then takes the sandbox over.
+# The script makes a cell CA and both workers' certificates on this machine
 # (TestKindMakeWorkerCerts), and captures the traffic between the worker
 # and the sandbox pods on the kind node: neither the toolbox token, the env
 # nor the pod's identity token may appear in it (tcpdump is installed in
@@ -69,18 +72,20 @@ mkdir -p "$work/toolbox" "$work/test" "$work/certs" "$work/host"
 # The build folder holds only the files named here; they go on any exit.
 cleanup_work() {
   rm -f "$work/toolbox/toolboxd" "$work/toolbox/Dockerfile" "$work/test/kubepod.test" "$work/test/Dockerfile" \
-    "$work/certs/ca.crt" "$work/certs/tls.crt" "$work/certs/tls.key" "$work/host/kubepod.test"
+    "$work/certs/ca.crt" "$work/certs/tls.crt" "$work/certs/tls.key" "$work/certs/peer.crt" "$work/certs/peer.key" \
+    "$work/host/kubepod.test"
   rmdir "$work/toolbox" "$work/test" "$work/certs" "$work/host" "$work" 2>/dev/null || true
 }
 trap cleanup_work EXIT
 worker_id=kind-worker-0
+peer_id=kind-worker-1
 echo "== build ($goarch, static) in $work"
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go build -o "$work/toolbox/toolboxd" ./cmd/toolboxd)
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go test -c -tags integration -o "$work/test/kubepod.test" ./internal/runtime/kubepod)
 # The cell CA and the worker's node certificate, made the cluster's own
 # way (TestKindMakeWorkerCerts), on this machine.
 (cd "$ROOT" && go test -c -tags integration -o "$work/host/kubepod.test" ./internal/runtime/kubepod)
-AEROL_KUBEPOD_MAKE_CERTS="$work/certs" AEROL_KUBEPOD_WORKER="$worker_id" \
+AEROL_KUBEPOD_MAKE_CERTS="$work/certs" AEROL_KUBEPOD_WORKER="$worker_id" AEROL_KUBEPOD_PEER_WORKER="$peer_id" \
   "$work/host/kubepod.test" -test.run '^TestKindMakeWorkerCerts$' >/dev/null
 printf 'FROM scratch\nCOPY toolboxd /toolboxd\n' >"$work/toolbox/Dockerfile"
 printf 'FROM scratch\nCOPY kubepod.test /kubepod.test\n' >"$work/test/Dockerfile"
@@ -160,10 +165,13 @@ subjects:
     namespace: $worker_ns
 EOF
 # The worker CA's certificate (public) where sandbox pods mount it, and the
-# worker's node certificate where the test pod (the worker) mounts it.
+# two workers' node certificates where the test pod (the workers) mounts
+# them.
 k -n "$sandbox_ns" create configmap aerolvm-worker-ca --from-file=ca.crt="$work/certs/ca.crt" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
-k -n "$worker_ns" create secret tls kubepod-worker-cert --cert="$work/certs/tls.crt" --key="$work/certs/tls.key" \
+k -n "$worker_ns" create secret generic kubepod-worker-cert \
+  --from-file=tls.crt="$work/certs/tls.crt" --from-file=tls.key="$work/certs/tls.key" \
+  --from-file=peer.crt="$work/certs/peer.crt" --from-file=peer.key="$work/certs/peer.key" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
 cleanup_work
 
@@ -235,6 +243,7 @@ spec:
         - {name: AEROL_KUBEPOD_KIND, value: "1"}
         - {name: AEROL_KUBEPOD_NAMESPACE, value: $sandbox_ns}
         - {name: AEROL_KUBEPOD_WORKER, value: $worker_id}
+        - {name: AEROL_KUBEPOD_PEER_WORKER, value: $peer_id}
         - {name: AEROL_KUBEPOD_CLASS, value: runc}
         - {name: AEROL_KUBEPOD_TOOLBOX_IMAGE, value: "$toolbox_image"}
         - {name: AEROL_KUBEPOD_TOOLBOX_PATH, value: /toolboxd}

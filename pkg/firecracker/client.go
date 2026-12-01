@@ -101,6 +101,16 @@ func (c *Client) InstanceInfo(ctx context.Context) (*InstanceInfo, error) {
 	return &info, nil
 }
 
+// GetMachineConfig reads the VMM's CPU/memory shape back. A Nitro VM's
+// Stop saves it, so its Start can boot the same VM again from its disk.
+func (c *Client) GetMachineConfig(ctx context.Context) (*MachineConfig, error) {
+	var mc MachineConfig
+	if err := c.do(ctx, http.MethodGet, "/machine-config", nil, &mc); err != nil {
+		return nil, err
+	}
+	return &mc, nil
+}
+
 // PutMachineConfig sets the VMM-wide CPU/memory shape. Must precede
 // InstanceStart on a fresh VMM; ignored on a VMM that loads a snapshot
 // (the snapshot already encodes the shape).
@@ -159,6 +169,14 @@ func (c *Client) PatchNetworkInterface(ctx context.Context, ifaceID string, patc
 // host↔guest channel; TCP over the TAP would tear on resume.
 func (c *Client) PutVsock(ctx context.Context, v Vsock) error {
 	return c.do(ctx, http.MethodPut, "/vsock", v, nil)
+}
+
+// PutEnclave makes the VMM a Nitro Sandbox (Firecracker v1.18+). Pre-boot
+// only, before InstanceStart. A Nitro Sandbox has no snapshots, no paused
+// state, no CPU template and no dirty-page tracking: Firecracker refuses
+// them at InstanceStart.
+func (c *Client) PutEnclave(ctx context.Context, e Enclave) error {
+	return c.do(ctx, http.MethodPut, "/enclave", e, nil)
 }
 
 // PutLogger attaches a file-backed logger to the VMM. Optional but useful

@@ -360,7 +360,7 @@ export interface CreateOptions {
    *
    * GPU access is not supported with `"gvisor"`.
    */
-  runtime?: "docker" | "gvisor" | "kata" | "firecracker" | "wasm" | "isolate";
+  runtime?: "docker" | "gvisor" | "kata" | "firecracker" | "firecracker-nitro" | "wasm" | "isolate";
   /**
    * Survival class across daemon restarts. Omit for the runtime default:
    * `passivatable` for docker/gvisor/firecracker, `ephemeral` for wasm/isolate.
@@ -826,10 +826,10 @@ export interface Sandbox {
    * Container runtime this sandbox is running under. Empty string indicates
    * a pre-migration row that resolves to the host default at start time.
    */
-  runtime: "" | "docker" | "gvisor" | "kata" | "firecracker" | "wasm" | "isolate";
+  runtime: "" | "docker" | "gvisor" | "kata" | "firecracker" | "firecracker-nitro" | "wasm" | "isolate";
   /**
-   * The hardware a VM runtime runs on: `"kvm"` for `firecracker`. Absent for
-   * runtimes that are not VMs.
+   * The hardware a VM runtime runs on: `"kvm"` for `firecracker`, `"nitro"`
+   * for `firecracker-nitro`. Absent for runtimes that are not VMs.
    */
   backend?: string;
   /**

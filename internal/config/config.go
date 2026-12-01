@@ -251,8 +251,12 @@ type Config struct {
 	// are "docker" (default), "gvisor", or "kata"; validation lives in Load().
 	Runtime string
 	// ContainerEngine selects the host daemon that realizes OCI sandboxes
-	// (dockerd vs native containerd). SB_CONTAINER_ENGINE; default docker.
+	// (dockerd vs native containerd), or pod mode (kubepod: each sandbox a
+	// Kubernetes pod; Kubepod below). SB_CONTAINER_ENGINE; default docker.
 	ContainerEngine string
+	// Kubepod is pod mode's settings, read only with
+	// SB_CONTAINER_ENGINE=kubepod (kubepod.go).
+	Kubepod KubepodConfig
 	// PrivilegeMode is single (sandboxd does its root work itself, as root)
 	// or split (sandboxd runs with no rights and the root helper does it,
 	// plans/security-gaps-m1-m4.md D22). SB_PRIVILEGE_MODE; absent is
@@ -1343,6 +1347,32 @@ type Config struct {
 	// x86_64 only (arm64 guests get no EL2 from Firecracker).
 	// SB_FIRECRACKER_NESTED_VIRT.
 	FirecrackerNestedVirt bool
+	// FirecrackerBackend is what this node runs Firecracker VMs on: "kvm"
+	// (the default; /dev/kvm on metal or with nested virtualization) or
+	// "nitro" (Nitro Enclaves' direct mode on ordinary EC2 machines,
+	// plans/security-gaps-m1-m4.md §4.3). Per node: a machine cannot have
+	// both. A KVM node keeps today's whole fast path. A Nitro node offers
+	// the firecracker-nitro runtime instead of firecracker
+	// (FirecrackerRuntime). SB_FIRECRACKER_BACKEND.
+	FirecrackerBackend string
+	// FirecrackerNitroMode is how a Nitro node runs its VMs: "direct" (the
+	// default; the host can still read the VM's memory) or "confidential"
+	// (it cannot; the road to M3). Checked on every node so a typo fails at
+	// start; only a Nitro node reads it. SB_FIRECRACKER_NITRO_MODE.
+	FirecrackerNitroMode string
+	// FirecrackerNitroParkedPool is a Nitro node's parked pool (eng review
+	// D21): per image and VM shape, how many VMs to keep booted ahead of
+	// time with the agent waiting inside, so a create of that image and
+	// shape skips the boot. Parked VMs count toward the node's Nitro
+	// limits; a real create always comes first. Empty (the default) is
+	// off. A JSON list, e.g.
+	// [{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}].
+	// SB_FIRECRACKER_NITRO_PARKED_POOL.
+	FirecrackerNitroParkedPool []NitroParkedPoolEntry
+	// FirecrackerNitroParkedPoolRefillInterval is how often the parked pool
+	// tops itself up. Default 5s. A claim also starts a refill at once.
+	// SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL.
+	FirecrackerNitroParkedPoolRefillInterval time.Duration
 	// FirecrackerOverlayMkfs makes the host run `mkfs.ext4 -F` on each
 	// per-sandbox overlay.ext4 right after the sparse allocation and
 	// before PutDrive/PatchDrive. Default false — the guest is normally
@@ -2977,10 +3007,13 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerSnapshotVerifyOnLoad:     getEnvBool("SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD", true),
 		FirecrackerSnapshotVerifyMode:       strings.ToLower(getEnv("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE", "once")),
 
-		FirecrackerOverlayEnabled:            getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
-		FirecrackerNestedVirt:                getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
-		FirecrackerOverlayMkfs:               getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
-		FirecrackerSnapshotPostResumeTimeout: getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),
+		FirecrackerOverlayEnabled:                getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
+		FirecrackerNestedVirt:                    getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
+		FirecrackerBackend:                       strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
+		FirecrackerNitroMode:                     strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
+		FirecrackerNitroParkedPoolRefillInterval: getEnvDuration("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", 5*time.Second),
+		FirecrackerOverlayMkfs:                   getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
+		FirecrackerSnapshotPostResumeTimeout:     getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),
 
 		// Phase 4 PR-A — warm-VMM pool. Inert in this commit: nothing
 		// reads these knobs yet. They land here so PR 4-B's wiring is
@@ -3063,6 +3096,17 @@ func load(keyTool bool) (Config, error) {
 	}
 	if cfg.FirecrackerSnapshotVerifyMode != "once" && cfg.FirecrackerSnapshotVerifyMode != "always" {
 		return Config{}, errors.New("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE must be either once or always")
+	}
+	if err := validateFirecrackerBackend(cfg); err != nil {
+		return Config{}, err
+	}
+	parked, err := parseNitroParkedPool(os.Getenv("SB_FIRECRACKER_NITRO_PARKED_POOL"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FirecrackerNitroParkedPool = parked
+	if err := validateNitroParkedPool(cfg); err != nil {
+		return Config{}, err
 	}
 	if cfg.AutoImportEnabled {
 		if cfg.AutoImportHooksBaseURL == "" {
@@ -3161,7 +3205,7 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, fmt.Errorf("invalid SB_CONTAINER_RUNTIME=%q (allowed: %s, %s, %s, %s)",
 			cfg.Runtime, models.RuntimeDocker, models.RuntimeGvisor, models.RuntimeKata, models.RuntimeFirecracker)
 	}
-	if cfg.Runtime == models.RuntimeFirecracker {
+	if cfg.Runtime == models.RuntimeFirecracker || cfg.Runtime == models.RuntimeFirecrackerNitro {
 		return Config{}, fmt.Errorf("SB_CONTAINER_RUNTIME=%q is not allowed as the host default; keep the default at %q and select Firecracker per-sandbox via the API once SB_ENABLE_FIRECRACKER=true",
 			cfg.Runtime, models.RuntimeDocker)
 	}
@@ -3175,6 +3219,9 @@ func load(keyTool bool) (Config, error) {
 	}
 
 	if cfg.PrivilegeMode, err = privmode.Parse(os.Getenv("SB_PRIVILEGE_MODE")); err != nil {
+		return Config{}, err
+	}
+	if err := validateNitroPrivilege(cfg); err != nil {
 		return Config{}, err
 	}
 	if err := resolveBuildKitMode(&cfg); err != nil {
@@ -3710,6 +3757,9 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.loadDockerEnabled(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadKubepod(); err != nil {
 		return Config{}, err
 	}
 	if err := validateSandboxTokens(&cfg); err != nil {
@@ -4324,8 +4374,8 @@ func (c *Config) loadDockerEnabled() error {
 	if on {
 		return nil
 	}
-	if models.ResolveContainerEngineOrDocker(c.ContainerEngine) != models.ContainerEngineContainerd {
-		return errors.New("SB_DOCKER_ENABLED=false needs SB_CONTAINER_ENGINE=containerd: the docker engine runs sandboxes in Docker")
+	if eng := models.ResolveContainerEngineOrDocker(c.ContainerEngine); eng != models.ContainerEngineContainerd && eng != models.ContainerEngineKubepod {
+		return errors.New("SB_DOCKER_ENABLED=false needs SB_CONTAINER_ENGINE=containerd or kubepod: the docker engine runs sandboxes in Docker")
 	}
 	for _, f := range []struct {
 		on   bool

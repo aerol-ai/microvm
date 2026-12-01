@@ -36,6 +36,7 @@ var MCPRuntimes = []string{
 	models.RuntimeDocker,
 	models.RuntimeGvisor,
 	models.RuntimeFirecracker,
+	models.RuntimeFirecrackerNitro,
 	models.RuntimeWasm,
 }
 

@@ -432,6 +432,9 @@ worker that leaves it at 0 renders as before. */ -}}
 {{- if not $fc.enabled }}
 {{- fail "worker.firecracker.warmPool.depth needs worker.firecracker.enabled: true" }}
 {{- end -}}
+{{- if eq (toString ($fc.backend | default "kvm")) "nitro" }}
+{{- fail "worker.firecracker.warmPool.depth is the KVM warm pool, which restores snapshots; a Nitro pool (backend: nitro) has none. Use worker.firecracker.nitroParkedPool instead" }}
+{{- end -}}
 # VMs booted ahead from each template's snapshot, per template. sandboxd
 # caps the depth at an eighth of its TAP slots.
 - { name: SB_FIRECRACKER_VMM_POOL_ENABLED, value: "true" }

@@ -75,6 +75,8 @@ aws cloudformation wait stack-create-complete --stack-name aerolvm
 | Firecracker VMs with nested virtualization | `Disabled` | `Enabled` makes every worker machine an `m8i` of the size you picked, with nested virtualization turned on. Each worker then also runs [Firecracker VMs](/firecracker-sandbox/) (`runtime: "firecracker"`) next to gVisor, and keeps 4 VMs ready for each template. An `m8i` costs about 5% more than an `m7i`. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. |
 | Who may reach the Kubernetes API | `0.0.0.0/0` | Addresses that may reach the cluster's API from the internet. EKS still checks credentials. Narrow it to your office or VPN. |
 | Another cluster admin | none | An IAM role or user that also gets cluster admin, such as your team's SSO role. |
+| Firecracker VMs on AWS Nitro | `Disabled` | `Enabled` launches every worker machine with AWS Nitro Enclaves on, so it also runs Firecracker VMs (`firecracker-nitro`) next to gVisor. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. See [Hardware isolation on EKS](/hardware-isolation-on-eks/). |
+| Memory for Nitro VMs per machine (GiB) | `0` | The memory each worker machine sets aside for its Nitro VMs. `0` sizes it for the machine type, such as 6 GiB on an `m7i.xlarge`. Used only with Nitro on. |
 
 ## Step 2: Connect
 
@@ -195,10 +197,11 @@ This sandbox uses gVisor and asks to start again on another machine if its machi
 
 ## What the stack checked
 
-At the end of the install, the stack did two checks:
+At the end of the install, the stack did these checks:
 
 - It created a gVisor sandbox, ran a command in it, and deleted it. If that failed, the stack failed.
 - It ran `aerolvm k8s verify`, the [security check](/kubernetes/security/#check-a-live-install). Its result is the **InstallCheck** output: `passed`, or `failed` with where to read why. A failed check does not fail the stack.
+- With **Firecracker VMs on AWS Nitro** on, it also created one `firecracker-nitro` sandbox. **InstallCheck** then ends with `a firecracker-nitro sandbox ran`, or `failed` with where to read why. This check does not fail the stack either.
 
 The stack skips one check: image signatures, because it has no `cosign`. To run every check, install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and run:
 

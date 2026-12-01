@@ -6,6 +6,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/runtime"
 	containerdruntime "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
+	"github.com/aerol-ai/microvm/internal/runtime/kubepod"
 	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/pkg/docker"
 )
@@ -13,6 +14,20 @@ import (
 func TestAsToolboxAddresserAbsent(t *testing.T) {
 	if _, ok := runtime.AsToolboxAddresser(nil); ok {
 		t.Fatal("nil runtime has no toolbox address")
+	}
+}
+
+// Only pod mode reaches its toolbox over a channel of its own; every other
+// driver is reached at its address.
+func TestAsToolboxChannel(t *testing.T) {
+	if _, ok := runtime.AsToolboxChannel(nil); ok {
+		t.Fatal("nil runtime has no toolbox channel")
+	}
+	if _, ok := runtime.AsToolboxChannel((*docker.Client)(nil)); ok {
+		t.Fatal("Docker has no toolbox channel")
+	}
+	if _, ok := runtime.AsToolboxChannel((*kubepod.Driver)(nil)); !ok {
+		t.Fatal("the pod-mode driver lost its toolbox channel")
 	}
 }
 
@@ -42,17 +57,26 @@ func TestContainerAndFirecrackerDriversStartWithIdentity(t *testing.T) {
 	}
 }
 
-// Only containerd's warm pool hands a create's env to the toolbox in the
-// adopt frame rather than the container spec, so only its start re-sends
-// the env on a re-adopt. Docker keeps env off its pool, and a Firecracker
-// guest restored from its snapshot still holds its env in memory.
-func TestOnlyContainerdStartsWithIdentityEnv(t *testing.T) {
+// A start re-sends the env only where the guest lost it: containerd's warm
+// pool hands a create's env to the toolbox in the adopt frame rather than
+// the container spec, and a Nitro Firecracker start boots the VM afresh from
+// its kept disk (#1497). A KVM Firecracker guest restored from its snapshot
+// still holds its env in memory, so on KVM the loader is never called
+// (TestKVMStartWithIdentityEnvNeverLoadsEnv, internal/runtime/firecracker).
+// Docker keeps env off its pool. A new runtime here must check its pool's
+// env eligibility first.
+func TestEnvIdentityStarters(t *testing.T) {
 	var _ runtime.EnvIdentityStarter = (*containerdruntime.Driver)(nil)
-	if _, ok := runtime.AsEnvIdentityStarter((*containerdruntime.Driver)(nil)); !ok {
-		t.Fatal("containerd must re-send the env on a re-adopt")
+	var _ runtime.EnvIdentityStarter = (*firecracker.Driver)(nil)
+	for name, rt := range map[string]runtime.Runtime{
+		"containerd": (*containerdruntime.Driver)(nil), "firecracker": (*firecracker.Driver)(nil),
+	} {
+		if _, ok := runtime.AsEnvIdentityStarter(rt); !ok {
+			t.Errorf("%s must re-send the env on a start that lost it", name)
+		}
 	}
 	for name, rt := range map[string]runtime.Runtime{
-		"docker": (*docker.Client)(nil), "firecracker": (*firecracker.Driver)(nil), "wasm": (*wasmruntime.Driver)(nil),
+		"docker": (*docker.Client)(nil), "wasm": (*wasmruntime.Driver)(nil),
 	} {
 		if _, ok := runtime.AsEnvIdentityStarter(rt); ok {
 			t.Errorf("%s now re-sends env on start: check its pool's env eligibility", name)

@@ -1,0 +1,110 @@
+aws eks update-kubeconfig --name aerolvm --region us-east-1
+kubectl wait --for=condition=Ready nodes --all --timeout=10m
+kubectl apply -f -
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: aerolvm-gp3
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  encrypted: "true"
+---- end
+kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
+helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
+kubectl apply -f -
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: aerolvm-workers
+spec:
+  amiSelectorTerms: [{ alias: al2023@latest }]
+  role: aerolvm-NodeRole-1
+  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: aerolvm } }]
+  securityGroupSelectorTerms: [{ id: sg-0123456789abcdef0 }]
+  metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs: { volumeSize: 100Gi, volumeType: gp3, encrypted: true }
+  tags: { aerolvm.io/stack: aerolvm }
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="//"
+
+    --//
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
+    modprobe br_netfilter
+
+    --//--
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: aerolvm-gvisor-general
+spec:
+  template:
+    metadata:
+      labels: { aerolvm.io/pool: gvisor-general }
+    spec:
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-workers }
+      taints: [{ key: aerolvm.io/pool, value: gvisor-general, effect: NoSchedule }]
+      expireAfter: Never
+      requirements:
+        - { key: node.kubernetes.io/instance-type, operator: In, values: [m7i.xlarge] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+---- end
+kubectl create namespace aerolvm-system --dry-run=client -o yaml
+kubectl apply -f -
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerolvm-system
+---- end
+kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite
+helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7 --namespace aerolvm-system -f /tmp/values.yaml --wait --timeout 10m
+---- values /tmp/values.yaml
+mode: cluster
+worker:
+  defaultRuntime: gvisor
+cluster:
+  zones: [us-east-1a, us-east-1b, us-east-1c]
+  servers:
+    count: 3
+    storage: { storageClassName: aerolvm-gp3 }
+  gateways:
+    minReplicas: 3
+    # Private: reach the API with kubectl port-forward, or from inside
+    # the cluster, until you turn on HTTPS (docs: kubernetes/networking).
+    service: { type: ClusterIP }
+  workerPools:
+    - name: gvisor-general
+      runtimes: [gvisor]
+      nodeSelector: { aerolvm.io/pool: gvisor-general }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 4, memoryGiB: 16 }
+      minWorkers: 3
+      maxWorkers: 6
+      headroomPercent: 15
+      provisioner: karpenter
+      maxMachineAge: 720h
+---- end
+kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath={.status.phase}=Ready --timeout=25m
+kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath={.data.token}
+aerolvm create --name launch-check-N --image public.ecr.aws/docker/library/alpine:3.20 --runtime gvisor
+aerolvm exec launch-check-N -- echo hello-from-aerolvm
+aerolvm destroy launch-check-N
+aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --skip-signatures --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20
+---- respond
+SUCCESS
+AerolVM 0.7.7 is running.
+passed

@@ -459,6 +459,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			svc.RegisterWarmPool(ctd.warm, cfg.Runtime)
 		}
 	}
+	// Pod mode (SB_CONTAINER_ENGINE=kubepod): sandboxes are Kubernetes
+	// pods. A no-op for every other engine.
+	if _, err := wireKubepod(ctx, cfg, logger, svc); err != nil {
+		return fmt.Errorf("wire pod mode: %w", err)
+	}
 	// Wire the control-plane usage reporter into the service's background loops
 	// (reconcile / event monitor / netstats / live sampler). Under
 	// controlplane.Noop() this is the no-op reporter, so the open-source build
@@ -619,6 +624,13 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// After the adoption, which kills a snapshot's helper VM a crash
 		// left running, so its dir can go.
 		fcDriver.SweepSnapshotExports()
+		// Nitro nodes: the parked pool (eng review D21). Also after the
+		// adoption, which kills the parked VMs an earlier sandboxd left.
+		stopParked, err := wireNitroParkedPool(ctx, cfg, logger, fcDriver)
+		if err != nil {
+			return err
+		}
+		defer stopParked()
 		// Phase 6 PR-A: warm-spawn corruption notifier. WarmSpawn runs
 		// outside any service-side call, so the runtime needs a back-
 		// channel to flip a corrupt template to unhealthy + kick rebuild.
@@ -2214,7 +2226,9 @@ func supportedRuntimesForConfig(cfg config.Config) (runtimes, switchedOff []stri
 		runtimes = appendRuntimeIfMissing(runtimes, models.RuntimeGvisor)
 	}
 	if cfg.EnableFirecracker {
-		runtimes = appendRuntimeIfMissing(runtimes, models.RuntimeFirecracker)
+		// One name per node: firecracker-nitro on the Nitro backend, so a
+		// create that asked for KVM's snapshots and pause never lands here.
+		runtimes = appendRuntimeIfMissing(runtimes, cfg.FirecrackerRuntime())
 	}
 	if cfg.EnableWasm && cfg.IsWorker() {
 		runtimes = appendRuntimeIfMissing(runtimes, models.RuntimeWasm)
@@ -2227,11 +2241,12 @@ func supportedRuntimesForConfig(cfg config.Config) (runtimes, switchedOff []stri
 
 // runtimeSwitchedOff reports whether name is a runtime with its own switch
 // that this node has off. Names with no switch (docker, gvisor, the reserved
-// kata, free text) are never switched off here.
+// kata, free text) are never switched off here. The two Firecracker names
+// are one switch and the backend: only the node's own backend is on.
 func runtimeSwitchedOff(cfg config.Config, name string) bool {
 	switch name {
-	case models.RuntimeFirecracker:
-		return !cfg.EnableFirecracker
+	case models.RuntimeFirecracker, models.RuntimeFirecrackerNitro:
+		return !cfg.EnableFirecracker || name != cfg.FirecrackerRuntime()
 	case models.RuntimeWasm:
 		return !cfg.EnableWasm || !cfg.IsWorker()
 	case models.RuntimeIsolate:
@@ -2246,7 +2261,7 @@ func warnSwitchedOffRuntimes(logger *slog.Logger, switchedOff []string) {
 	if logger == nil || len(switchedOff) == 0 {
 		return
 	}
-	logger.Warn("SB_HOST_RUNTIMES lists runtimes this node cannot run, so it does not advertise them: turn on SB_ENABLE_FIRECRACKER, SB_ENABLE_WASM or SB_ENABLE_ISOLATE (WASM and isolate run only on a worker), or remove them from SB_HOST_RUNTIMES",
+	logger.Warn("SB_HOST_RUNTIMES lists runtimes this node cannot run, so it does not advertise them: turn on SB_ENABLE_FIRECRACKER, SB_ENABLE_WASM or SB_ENABLE_ISOLATE (WASM and isolate run only on a worker; firecracker-nitro only with SB_FIRECRACKER_BACKEND=nitro, firecracker only without it), or remove them from SB_HOST_RUNTIMES",
 		"runtimes", strings.Join(switchedOff, ","))
 }
 
@@ -2322,6 +2337,20 @@ func (a *firecrackerPoolAdapter) Transfer(ctx context.Context, fromID, toID stri
 
 func (a *firecrackerPoolAdapter) Release(ctx context.Context, sandboxID string) error {
 	return a.inner.Release(ctx, sandboxID)
+}
+
+// ReleaseOwnerPrefix frees the Nitro parked pool's leftover slots at boot
+// (fcruntime.Driver SweepNitroParked).
+func (a *firecrackerPoolAdapter) ReleaseOwnerPrefix(ctx context.Context, prefix string) ([]*fcruntime.TapSlot, error) {
+	slots, err := a.inner.ReleaseOwnerPrefix(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*fcruntime.TapSlot, 0, len(slots))
+	for _, s := range slots {
+		out = append(out, adaptTapSlot(s))
+	}
+	return out, nil
 }
 
 func (a *firecrackerPoolAdapter) Get(ctx context.Context, sandboxID string) (*fcruntime.TapSlot, error) {

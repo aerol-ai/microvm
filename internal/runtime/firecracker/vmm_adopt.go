@@ -100,6 +100,16 @@ type vmmRecord struct {
 	// which its stop snapshot saves. Empty in a record from a release before
 	// it: unknown.
 	NestedVirt firecracker.NestedVirt `json:"nested_virt,omitempty"`
+	// NitroVcpus and NitroMemMiB are a Nitro VM's share of the node's Nitro
+	// budget (nitro_budget.go), taken back on adoption. Zero on KVM, and
+	// zero once the VM ended (NitroEnded): its enclave gave the share back.
+	NitroVcpus  int `json:"nitro_vcpus,omitempty"`
+	NitroMemMiB int `json:"nitro_mem_mib,omitempty"`
+	// NitroEnded is set once a Nitro Stop has ended the VM but not yet
+	// kept its disks (nitro.go stopNitro): the VM's shape, which the kept
+	// manifest needs. A restarted sandboxd registers such a VM as ended
+	// (adoptEndedNitroVM) so the disks in its run folder are not lost.
+	NitroEnded *firecracker.MachineConfig `json:"nitro_ended,omitempty"`
 }
 
 func (d *Driver) vmmRecordDir() string {
@@ -196,6 +206,11 @@ func (d *Driver) FenceReady(sandboxID string) error {
 // same group with sandboxd down (FenceGroup). A VM with no group of its own
 // answers sbruntime.ErrCannotFreeze.
 func (d *Driver) Freeze(_ context.Context, sandboxID string) error {
+	if d.nitro() {
+		// The Nitro System runs a Nitro VM's vCPUs; freezing the
+		// Firecracker process's group would not stop the guest.
+		return fmt.Errorf("firecracker VM %s runs on the Nitro backend: %w", sandboxID, sbruntime.ErrCannotFreeze)
+	}
 	if d.split != nil {
 		// The VM's group is root's: the lease stops the VM instead.
 		return fmt.Errorf("firecracker VM %s runs under the root helper: %w", sandboxID, sbruntime.ErrCannotFreeze)
@@ -240,6 +255,7 @@ func (d *Driver) unregister(sandboxID string) (VMMHandle, bool) {
 	delete(d.guestCID, sandboxID)
 	delete(d.nestedVirt, sandboxID)
 	delete(d.frozenAdopted, sandboxID)
+	delete(d.nitroEnded, sandboxID)
 	d.mu.Unlock()
 	d.rssUnregister(sandboxID)
 	d.removeVMMRecord(sandboxID)
@@ -263,10 +279,12 @@ func (d *Driver) writeVMMRecord(sandboxID string, handle VMMHandle, guestCID uin
 	if err != nil {
 		return fmt.Errorf("read boot id: %w", err)
 	}
+	hold, _ := d.budget.holding(sandboxID)
 	return writeRecordFile(dir, vmmRecord{
 		SandboxID: sandboxID, PID: pid, StartTicks: ticks, BootID: boot,
 		APISocket: handle.APISocket(), RunDir: handle.RunDir(), VsockCID: guestCID,
 		OwnsRunDir: ownsRunDir, NestedVirt: nestedVirt,
+		NitroVcpus: hold.vcpus, NitroMemMiB: hold.memMiB,
 	})
 }
 
@@ -333,7 +351,7 @@ func (d *Driver) readVMMRecords() []vmmRecord {
 		if err == nil && isRecord {
 			err = json.Unmarshal(raw, &rec)
 		}
-		if err != nil || !isRecord || rec.SandboxID != id || validateSandboxID(id) != nil || rec.PID <= 0 {
+		if err != nil || !isRecord || rec.SandboxID != id || validateSandboxID(id) != nil || (rec.PID <= 0 && rec.NitroEnded == nil) {
 			_ = os.Remove(path)
 			continue
 		}
@@ -348,11 +366,11 @@ type VMMKeeper func(ctx context.Context, sandboxID string) (bool, error)
 
 // AdoptRunningVMs takes over the VMs a previous sandboxd left running. A VM
 // whose sandbox should still run is registered as if this sandboxd had
-// started it; any other VM in the VMs' cgroup (a warm-pool VM, a template's
-// snapshot VM, a create the restart cut short, a stopped sandbox's) is
-// killed. Call it once at boot, before anything creates, starts or
-// reconciles a sandbox: reconcile reaps a started sandbox whose VM the
-// driver does not know.
+// started it; any other VM in the VMs' cgroup (a warm-pool VM, a Nitro
+// parked VM, a template's snapshot VM, a create the restart cut short, a
+// stopped sandbox's) is killed. Call it once at boot, before anything
+// creates, starts or reconciles a sandbox: reconcile reaps a started
+// sandbox whose VM the driver does not know.
 //
 // A VM is found by its record, or, without one, by its command line: a
 // release before records started its VMs in sandboxd's cgroup, and the
@@ -363,6 +381,12 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 	recorded := map[string]bool{}
 	for _, rec := range d.readVMMRecords() {
 		recorded[rec.SandboxID] = true
+		if rec.NitroEnded != nil {
+			// No process to tell apart from a later one: its disks are
+			// what matter, and they are files.
+			d.adoptEndedNitroVM(rec)
+			continue
+		}
 		if bootErr != nil || rec.BootID != boot {
 			d.removeVMMRecord(rec.SandboxID)
 			continue
@@ -379,7 +403,10 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 		if adopted[pid] {
 			continue
 		}
-		if rec, ok := d.discoverVM(ctx, pid, boot); ok && !recorded[rec.SandboxID] {
+		// A parked VM (nitro_park.go) never has a record and is never
+		// kept, whatever the store says: it is killed as a stray below,
+		// and SweepNitroParked frees its TAP slot and run dir.
+		if rec, ok := d.discoverVM(ctx, pid, boot); ok && !recorded[rec.SandboxID] && !isNitroParkedID(rec.SandboxID) {
 			recorded[rec.SandboxID] = true
 			if d.adoptVM(ctx, rec, keep) {
 				adopted[pid] = true
@@ -481,6 +508,7 @@ func (d *Driver) adoptVM(ctx context.Context, rec vmmRecord, keep VMMKeeper) boo
 		d.frozenAdopted[rec.SandboxID] = frozenAdoption{client: client, runDir: rec.RunDir, cid: rec.VsockCID}
 	}
 	d.mu.Unlock()
+	d.budget.adopt(rec.SandboxID, nitroHold{vcpus: rec.NitroVcpus, memMiB: rec.NitroMemMiB})
 	d.rssRegister(rec.SandboxID, rec.PID)
 	// A release before this one started every VM in the VMs' shared
 	// cgroup: a group of its own lets the ownership lease freeze it alone.
@@ -490,6 +518,58 @@ func (d *Driver) adoptVM(ctx context.Context, rec vmmRecord, keep VMMKeeper) boo
 	}
 	d.logger.Info("firecracker adopt: running VM taken over", "sandbox_id", rec.SandboxID, "pid", rec.PID, "frozen", frozen)
 	return true
+}
+
+// adoptEndedNitroVM registers a Nitro VM a Stop ended but whose disks it
+// had not kept when sandboxd stopped: as ended, as stopNitro left it. Its
+// disks are still in its run folder; Inspect says stopped, and the next
+// Stop or Start keeps them (or Destroy removes them). No process is
+// touched: the VM's pid may belong to anything by now.
+func (d *Driver) adoptEndedNitroVM(rec vmmRecord) {
+	handle := &adoptedVMM{rec: rec, proc: endedProcess{}, cleanupRoot: d.runDirRoot()}
+	client := d.newClient(rec.APISocket)
+	d.mu.Lock()
+	d.clients[rec.SandboxID] = client
+	d.vmms[rec.SandboxID] = handle
+	d.guestCID[rec.SandboxID] = rec.VsockCID
+	d.nitroEnded[rec.SandboxID] = *rec.NitroEnded
+	d.mu.Unlock()
+	d.logger.Info("firecracker adopt: a Nitro VM a stop ended before keeping its disks; the next stop or start keeps them",
+		"sandbox_id", rec.SandboxID, "run_dir", rec.RunDir)
+}
+
+// endedProcess is the process of a VM that has already ended.
+type endedProcess struct{}
+
+func (endedProcess) Signal(syscall.Signal) error { return os.ErrProcessDone }
+func (endedProcess) Done() <-chan struct{}       { return closedDone }
+func (endedProcess) Close() error                { return nil }
+
+var closedDone = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+// markVMMRecordEnded writes into sandboxID's record that its Nitro VM has
+// ended with shape mc but its disks are not kept yet, so a restart keeps
+// them (adoptEndedNitroVM). With no record to update (adoption unsupported
+// on this host, or the record was lost), it writes one.
+func (d *Driver) markVMMRecordEnded(sandboxID string, handle VMMHandle, guestCID uint32, mc firecracker.MachineConfig) error {
+	dir := d.vmmRecordDir()
+	if dir == "" {
+		return nil
+	}
+	// A Nitro VM always owns its run folder: a claimed parked VM's is the
+	// one it was parked in, its own (nitro_park.go).
+	rec := vmmRecord{SandboxID: sandboxID, APISocket: handle.APISocket(), RunDir: handle.RunDir(), VsockCID: guestCID, OwnsRunDir: true}
+	if raw, err := os.ReadFile(filepath.Join(dir, sandboxID+".json")); err == nil {
+		var old vmmRecord
+		if json.Unmarshal(raw, &old) == nil && old.SandboxID == sandboxID {
+			rec = old
+		}
+	}
+	rec.NitroEnded = &mc
+	// The enclave ended with the VM, and stopNitro gave its share back: a
+	// restart must not take it again.
+	rec.NitroVcpus, rec.NitroMemMiB = 0, 0
+	return writeRecordFile(dir, rec)
 }
 
 // thawGuestDisk thaws a guest's disk the sandboxd that died may have left

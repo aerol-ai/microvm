@@ -13,6 +13,62 @@ and installs AerolVM in cluster mode on it. The customer docs are
 | EKS cluster, 3 system machines (managed node group), add-ons, access entries | CloudFormation | IMDSv2 with hop limit 1 everywhere. VPC CNI with network policy on. |
 | cert-manager, Karpenter, the worker NodePool, the AerolVM chart | The installer (CodeBuild) | Same steps as `docs/.../kubernetes/production.mdx`. |
 | A first gVisor sandbox, then `aerolvm k8s verify` | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
+| With `NitroSandboxes` Enabled: Nitro worker machines and a first Firecracker VM on Nitro | The installer | See "Firecracker on AWS Nitro" below. |
+
+## Firecracker on AWS Nitro (`NitroSandboxes`)
+
+Off by default. When it is `Enabled`, every worker machine is launched with
+AWS Nitro Enclaves on and runs Firecracker VMs (the runtime
+`firecracker-nitro`) next to gVisor sandboxes (plans/security-gaps-m1-m4.md
+§4.3). With it `Disabled`, the stack installs exactly what it did before:
+`TestEKSStackDefaultInstallIsPinned` pins every manifest, values file and
+call to `integration-tests/safety/testdata/eks_stack/default_install.golden`.
+
+- **The machines.** Karpenter makes them from the EC2NodeClass
+  `aerolvm-nitro-workers`, which sets `enclaveOptions: { enabled: true }`.
+  Karpenter's EC2NodeClass has that field in 1.15.1, the version the stack
+  installs (its CRD, `karpenter.k8s.aws_ec2nodeclasses.yaml`), so no launch
+  template of our own is needed. (Nitro
+  Enclaves can only be set when a machine launches.) The NodePool
+  `aerolvm-firecracker-nitro` labels and taints them
+  `aerolvm.io/pool=firecracker-nitro`, so only the Nitro worker pool lands
+  there.
+- **Their first boot.** The user data is `nitro-node.sh` (this folder). It
+  loads `br_netfilter`, makes sure the kernel is Amazon Linux 2023
+  6.18.51-120.162 or later (the EKS 1.36 image has one; an older image gets
+  `kernel6.18`), puts `nitro_enclaves.mempool=<size>@0` on the kernel line
+  and reboots once. The kubelet starts only after the reboot, so the
+  machine joins with the pool in place. It does not touch the PCIe slots:
+  `sandboxd` grows them as VMs need them. The template holds a copy of the
+  script in the installer (`nitro_node_script`), and
+  `TestEKSStackNitroNodeScriptIsTheShippedOne` keeps the two the same: edit
+  the file, then paste it into the heredoc.
+- **The pool size.** `NitroMemoryPoolGiB`, or, at 0, the `NitroPool` of the
+  worker type in `Mappings`: room for the most Nitro VMs the type may run
+  (5 per vCPU) at AWS's smallest size (256 MiB), with each VM's 2 MiB
+  control page and the 128 MiB each 8 more PCIe slots take, rounded up to a
+  GiB. That is 6, 11, 22 and 43 GiB for the m7i.xlarge to 8xlarge.
+  `nitro-node.sh` refuses a pool past three quarters of the machine.
+- **The chart.** A second values file, `/tmp/values-nitro.yaml`, sets
+  `worker.firecracker: { enabled: true, backend: nitro }` and replaces the
+  worker pools with one, `firecracker-nitro`, that runs `gvisor` and
+  `firecracker-nitro` on those machines. In cluster mode the Firecracker
+  settings are one for every worker, so the stack cannot keep a plain gVisor
+  pool next to it.
+- **The release.** Before it buys a Nitro machine, the installer checks that
+  the chart of `AerolvmVersion` has `worker.firecracker.nitroMode`. An
+  older release stops the install with "NitroSandboxes needs a newer
+  release".
+- **The check.** After the gVisor sandbox, the installer makes one
+  `firecracker-nitro` sandbox (three tries). Its result joins the
+  `InstallCheck` output and does not stop the stack.
+- **Machine types.** AWS Nitro Sandboxes run on M5 to M9, C5 to C9 and R5 to
+  R9 machines (and more), not on metal. AerolVM's Nitro Firecracker and
+  guest kernel are x86_64 only for now. The stack's four m7i types all fit;
+  SP-B proved the m7i.xlarge.
+- **Changing it later** swaps the worker pool: the operator retires the old
+  pool's workers one zone at a time (moving what it can), and Karpenter buys
+  the new machines.
 
 ## How the installer runs
 
@@ -102,6 +158,14 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
   script reads is set somewhere. It also checks that the Karpenter and
   cert-manager pins match the live harness (`integration-tests/k8s`), and
   that the values it writes name real chart settings.
+- `eks_stack_render_test.go` runs the installer against stub tools and
+  compares a default install with `testdata/eks_stack/default_install.golden`;
+  `eks_stack_nitro_test.go` runs it with `NitroSandboxes` Enabled.
+  A change to the install that is meant shows up in the golden file first:
+  check it, then run the test with `AEROLVM_UPDATE_GOLDEN=1`.
+  `eks_nitro_node_test.go` runs `nitro-node.sh` on a fake machine.
+  `TestChartNitroEKSStackValues` (`pkg/daemon`) renders the chart with the
+  stack's values.
 - Also run `cfn-lint packaging/eks/aerolvm-eks.yaml`.
 - The template is over CloudFormation's 51,200-byte limit for an inline
   body, so test it from S3 (below).
@@ -117,6 +181,7 @@ aws cloudformation create-stack --stack-name aerolvm-test \
   --template-url https://<bucket>.s3.<region>.amazonaws.com/aerolvm-eks.yaml \
   --capabilities CAPABILITY_IAM \
   --parameters ParameterKey=Zones,ParameterValue='us-east-1a\,us-east-1b\,us-east-1c' \
+    ParameterKey=NitroSandboxes,ParameterValue=Disabled \
   --tags Key=aerol:purpose,Value=eks-launch-stack Key=aerol:owner,Value=itest \
     Key=aerol:ttl,Value="$(date -u -v+6H +%Y-%m-%dT%H:%M:%SZ)"
 aws cloudformation wait stack-create-complete --stack-name aerolvm-test
@@ -125,6 +190,9 @@ aws cloudformation delete-stack --stack-name aerolvm-test
 ```
 
 The installer's log is in CloudWatch, log group `/aerolvm/<stack>/installer`.
+For the Nitro machines, use `ParameterValue=Enabled` with an `AerolvmVersion`
+whose chart has Nitro worker pools; a Nitro machine's first-boot lines
+(`aerolvm-nitro: ...`) are on its serial console.
 
 ## How it ships
 

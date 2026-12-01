@@ -47,6 +47,9 @@ func TestChartFirecrackerWarmPool(t *testing.T) {
 			err: `got "four"`},
 		{name: "a fraction", flags: []string{"--set", fcOn, "--set", "worker.firecracker.warmPool.depth=1.5"},
 			err: `got "1.5"`},
+		{name: "a Nitro pool", flags: []string{"--set", fcOn, "--set", "worker.firecracker.backend=nitro", "--set", "worker.firecracker.warmPool.depth=2"},
+			err: "worker.firecracker.warmPool.depth is the KVM warm pool"},
+		{name: "a Nitro pool at depth 0", flags: []string{"--set", fcOn, "--set", "worker.firecracker.backend=nitro", "--set", "worker.firecracker.warmPool.depth=0"}, depth: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := renderChart(helm, tc.flags...)

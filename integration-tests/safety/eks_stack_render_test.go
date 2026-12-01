@@ -1,0 +1,219 @@
+package safety
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The one-click EKS stack's installer, run for real against stub tools:
+// kubectl, helm, aws, aerolvm and curl only log what they are asked, so the
+// test sees every manifest the installer applies, every values file it
+// gives helm and the answer it sends CloudFormation. No network, no AWS.
+
+// eksInstallerEnv is what CodeBuild, the CodeBuild project and the Install
+// custom resource give the installer in a live stack, with plain values.
+func eksInstallerEnv() map[string]string {
+	return map[string]string{
+		// CodeBuild and the project.
+		"AWS_REGION": "us-east-1", "CODEBUILD_BUILD_ID": "aerolvm-installer:build-1",
+		"CLUSTER_NAME": "aerolvm", "NODE_ROLE": "aerolvm-NodeRole-1", "CLUSTER_SECURITY_GROUP": "sg-0123456789abcdef0",
+		"LOG_GROUP": "/aerolvm/aerolvm/installer",
+		// The Helper Lambda.
+		"ACTION": "Create", "RESPONSE_URL": "https://cloudformation.example/response", "STACK_ID": "arn:aws:cloudformation:us-east-1:111122223333:stack/aerolvm/1",
+		"REQUEST_ID": "request-1", "LOGICAL_RESOURCE_ID": "Install", "PHYSICAL_RESOURCE_ID": "Install-1",
+		// The Install custom resource.
+		"INSTALLER_REVISION": "1", "AEROLVM_VERSION": "0.7.7", "ZONES": "us-east-1a,us-east-1b,us-east-1c",
+		"WORKER_INSTANCE_TYPE": "m7i.xlarge", "WORKER_CPU": "4", "WORKER_MEMORY_GIB": "16", "WORKER_DISK_GIB": "100",
+		"MAX_WORKERS": "6", "NITRO_SANDBOXES": "Disabled", "NITRO_MEMPOOL": "6G@0",
+	}
+}
+
+// stackInstallerStubs log each call to $STUB_LOG, with the run's folder
+// written back as /tmp and the time in sandbox names as N, so two runs log
+// the same bytes. The port-forward runs in the background, so it logs
+// nothing: its line could land anywhere among the next calls. An apply
+// reads its input before it logs, so the command piped into it (which
+// logs first) is always above it.
+var stackInstallerStubs = map[string]string{
+	"kubectl": `case " $* " in *" port-forward "*) exec sleep 30 ;; esac
+body=""
+case " $* " in *" -f - "*) body="$(cat)" ;; esac
+log "kubectl $*"
+case " $* " in
+  *" -f - "*) printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; echo "---- end" >>"$STUB_LOG" ;;
+esac
+case " $* " in
+  *" get secret "*) printf 'dG9rZW4=' ;;
+  *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "$3" ;;
+esac`,
+	"helm": `log "helm $*"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = -f ]; then
+    echo "---- values ${a/#$WORK//tmp}" >>"$STUB_LOG"
+    cat "$a" >>"$STUB_LOG"
+    echo "---- end" >>"$STUB_LOG"
+  fi
+  prev="$a"
+done
+case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; esac`,
+	"aerolvm": `log "aerolvm $*"
+case "$1" in
+  create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
+  exec) while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; "$@" ;;
+esac`,
+	"aws": `log "aws $*"`,
+	// A download writes a file whose checksum line names the CLI; the answer
+	// to CloudFormation (a PUT of a file) is kept.
+	"curl": `out="" prev=""
+for a in "$@"; do
+  [ "$prev" = -o ] && out="$a"
+  case "$a" in @*) [[ " $* " == *" -X PUT "* ]] && cp "${a#@}" "$STUB_RESPONSE" ;; esac
+  prev="$a"
+done
+[ -n "$out" ] && echo "0000 aerolvm_linux_amd64" >"$out"
+exit 0`,
+	"sha256sum": `cat >/dev/null; exit 0`,
+	// The retries' waits.
+	"sleep":   `exit 0`,
+	"tar":     `exit 0`,
+	"install": `exit 0`,
+}
+
+type eksInstallerRun struct {
+	log      string
+	response map[string]any
+	err      error
+	output   string
+}
+
+// runEKSInstaller runs the installer script with env and stub tools.
+// chartValues is what `helm show values` of the release prints.
+func runEKSInstaller(t *testing.T, script string, env map[string]string, chartValues string, extra map[string]string) eksInstallerRun {
+	t.Helper()
+	dir := t.TempDir()
+	work, bin := filepath.Join(dir, "work"), filepath.Join(dir, "bin")
+	for _, d := range []string{work, bin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const prelude = "#!/usr/bin/env bash\n" +
+		`log() { printf '%s\n' "$*" | sed -e "s#$WORK#/tmp#g" -e 's/launch-check-\([a-z-]*\)[0-9][0-9]*/launch-check-\1N/g' >>"$STUB_LOG"; }` + "\n"
+	for name, body := range stackInstallerStubs {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(prelude+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	values := filepath.Join(dir, "chart-values.yaml")
+	if err := os.WriteFile(values, []byte(chartValues), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The script writes its files to /tmp, as CodeBuild gives it; here
+	// each run gets its own folder.
+	path := filepath.Join(dir, "installer.sh")
+	if err := os.WriteFile(path, []byte(strings.ReplaceAll(script, "/tmp", work)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logPath, response := filepath.Join(dir, "calls.log"), filepath.Join(dir, "response.json")
+	cmd := exec.Command("bash", path)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values)
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	for k, v := range extra {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	run := eksInstallerRun{err: err, output: string(out)}
+	raw, _ := os.ReadFile(logPath)
+	run.log = string(raw)
+	if raw, rerr := os.ReadFile(response); rerr == nil {
+		if jerr := json.Unmarshal(raw, &run.response); jerr != nil {
+			t.Fatalf("the answer to CloudFormation is not JSON: %v\n%s", jerr, raw)
+		}
+	}
+	return run
+}
+
+func eksRunAnswer(run eksInstallerRun) (status, reason, verify string) {
+	status, _ = run.response["Status"].(string)
+	reason, _ = run.response["Reason"].(string)
+	if d, ok := run.response["Data"].(map[string]any); ok {
+		verify, _ = d["Verify"].(string)
+	}
+	return status, reason, verify
+}
+
+func eksChartValues(t *testing.T) string {
+	t.Helper()
+	return readRepoFile(t, "charts", "aerolvm", "values.yaml")
+}
+
+// eksInstallerRender is one run's in-cluster work as text: every call
+// with its manifests and values, then the answer to CloudFormation.
+func eksInstallerRender(t *testing.T, run eksInstallerRun) string {
+	t.Helper()
+	status, reason, verify := eksRunAnswer(run)
+	return run.log + "---- respond\n" + status + "\n" + reason + "\n" + verify + "\n"
+}
+
+// TestEKSStackDefaultInstallIsPinned pins what a stack with the default
+// settings does in its cluster, byte for byte: every manifest, values file,
+// helm, kubectl and aerolvm call, and the answer to CloudFormation
+// (testdata/eks_stack/default_install.golden). An option added to the stack
+// must leave it alone. A change to the install that is meant shows up here
+// first: check it, then run with AEROLVM_UPDATE_GOLDEN=1.
+func TestEKSStackDefaultInstallIsPinned(t *testing.T) {
+	script := eksInstallerScript(t, eksStack(t))
+	run := runEKSInstaller(t, script, eksInstallerEnv(), eksChartValues(t), nil)
+	if run.err != nil {
+		t.Fatalf("the installer failed: %v\n%s", run.err, run.output)
+	}
+	if status, reason, _ := eksRunAnswer(run); status != "SUCCESS" {
+		t.Fatalf("the installer answered %s: %s\n%s", status, reason, run.output)
+	}
+	got := eksInstallerRender(t, run)
+	golden := filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "default_install.golden")
+	if os.Getenv("AEROLVM_UPDATE_GOLDEN") == "1" {
+		if err := os.MkdirAll(filepath.Dir(golden), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(golden, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatalf("%v (run with AEROLVM_UPDATE_GOLDEN=1 to write it)", err)
+	}
+	if got != string(want) {
+		t.Fatalf("a stack with the default settings now installs differently from %s:\n%s", golden, lineDiff(string(want), got))
+	}
+}
+
+// lineDiff lists the lines only one side has, for a readable failure.
+func lineDiff(want, got string) string {
+	w, g := strings.Split(want, "\n"), strings.Split(got, "\n")
+	var b strings.Builder
+	for _, l := range w {
+		if !slices.Contains(g, l) {
+			b.WriteString("- " + l + "\n")
+		}
+	}
+	for _, l := range g {
+		if !slices.Contains(w, l) {
+			b.WriteString("+ " + l + "\n")
+		}
+	}
+	if b.Len() == 0 {
+		return "(the same lines, in another order)"
+	}
+	return b.String()
+}
