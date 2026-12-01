@@ -313,6 +313,20 @@ func (v *vmm) Pid() int {
 	return v.cmd.Process.Pid
 }
 
+// Exited reports whether the process has ended. The Nitro parked pool asks
+// on each refill, so a parked VM that died is replaced, never handed out.
+func (v *vmm) Exited() bool {
+	if v.waitCh == nil {
+		return false
+	}
+	select {
+	case <-v.waitCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // Wait blocks until the firecracker process exits and returns its exit
 // error (nil for a clean exit). Safe to call from multiple goroutines.
 func (v *vmm) Wait() error {
@@ -424,9 +438,11 @@ func (v *vmm) Cleanup() error {
 // removeJailDir removes the now empty <base>/firecracker/<id> a jailed VM's
 // run dir (its chroot, <id>/root) lived in. Left behind, every destroyed
 // sandbox and every snapshot's helper VM added one. Only an empty dir goes,
-// and only one named for this VM.
+// and only one named for this VM, or for the parked VM a sandbox claimed
+// (its jail keeps the parked ID, nitro_park.go).
 func removeJailDir(runDir, id string) {
-	if filepath.Base(runDir) != "root" || filepath.Base(filepath.Dir(runDir)) != id {
+	jail := filepath.Base(filepath.Dir(runDir))
+	if filepath.Base(runDir) != "root" || (jail != id && !isNitroParkedID(jail)) {
 		return
 	}
 	_ = os.Remove(filepath.Dir(runDir))

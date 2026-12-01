@@ -82,6 +82,33 @@ func TestSelectPlacementSkipsNodeWhoseSlotPoolIsFull(t *testing.T) {
 	}
 }
 
+// A Nitro node advertises its TAP pool and its Nitro vCPU budget for
+// firecracker-nitro, TAP first. Placement skips a node whose budget is used
+// up even though its TAP pool has room (review of #1518: it used to read
+// the first pool only and kept choosing the full node).
+func TestSelectPlacementSkipsNitroNodeWhoseVcpuBudgetIsFull(t *testing.T) {
+	nitro := []string{models.RuntimeDocker, models.RuntimeFirecrackerNitro}
+	pools := func(tapFree, vcpuFree int) []capacity.SlotPool {
+		return []capacity.SlotPool{
+			{Name: capacity.SlotPoolFirecrackerTap, Runtimes: []string{models.RuntimeFirecrackerNitro}, Total: 256, Free: tapFree},
+			{Name: capacity.SlotPoolNitroVcpus, Runtimes: []string{models.RuntimeFirecrackerNitro}, Total: 20, Free: vcpuFree},
+		}
+	}
+	// big has 12x the CPU and memory, so headroom alone would pick it.
+	big := slotWorker("worker-big", 48, nitro, pools(250, 0)...)
+	small := slotWorker("worker-small", 4, nitro, pools(10, 15)...)
+	c := slotCluster(big, small)
+	for i := 0; i < 50; i++ {
+		target, err := c.SelectPlacement(capacity.Request{CPU: 1, MemoryMB: 256, Runtime: models.RuntimeFirecrackerNitro})
+		if err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+		if target.NodeID != "worker-small" {
+			t.Fatalf("placed on %s, whose Nitro vCPU budget is full", target.NodeID)
+		}
+	}
+}
+
 func TestSelectPlacementAllSlotPoolsFullIsClusterAtCapacity(t *testing.T) {
 	c := slotCluster(
 		slotWorker("worker-a", 48, containerAndFC, netnsPool(256, 0), tapPool(256, 0)),

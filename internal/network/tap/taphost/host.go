@@ -36,7 +36,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -84,6 +86,9 @@ type Host struct {
 	// ipv6Off turns IPv6 off on a TAP; nil is hostnet.DisableIPv6OnLink.
 	// Seam for tests.
 	ipv6Off func(tap string) error
+	// tapOwner reads the user and group a TAP was made for; nil is
+	// readTapOwner (sysfs). Seam for tests.
+	tapOwner func(tap string) (uid, gid int, err error)
 	// Owner, when set, owns each TAP it makes: the user and group the
 	// jailed Firecracker runs as. A process without CAP_NET_ADMIN may
 	// attach to a TAP only if it owns it; a TAP with no owner turned the
@@ -185,6 +190,9 @@ func (h *Host) Ensure(ctx context.Context, slot Slot) error {
 		if !looksLikeExists(out) {
 			return fmt.Errorf("tap host: tuntap add %s: %w (%s)", slot.TapName, err, strings.TrimSpace(string(out)))
 		}
+		if err := h.remakeForOwner(ctx, slot.TapName, add); err != nil {
+			return err
+		}
 	}
 
 	// Step 1b: IPv6 off on the host end, before the link comes up, so the
@@ -251,6 +259,56 @@ func (h *Host) Ensure(ctx context.Context, slot Slot) error {
 		}
 	}
 	return nil
+}
+
+// remakeForOwner makes again a TAP an earlier VM left that was made for
+// another user than Owner: the jailed VM could not attach to it. That is
+// a TAP from before sandboxd moved the jailer to a user of its own, which
+// a failed teardown kept (Stop logs and goes on). The slot is this VM's
+// alone and none of its VMs runs (a running sandbox's Start returns before
+// Ensure), so no VM is using the device. A TAP whose owner cannot be read
+// is kept as before. Only this path, after "exists", reads the owner: a
+// create that makes a new TAP pays nothing.
+func (h *Host) remakeForOwner(ctx context.Context, tapName string, add []string) error {
+	if h.Owner == nil {
+		return nil
+	}
+	read := h.tapOwner
+	if read == nil {
+		read = readTapOwner
+	}
+	uid, gid, err := read(tapName)
+	if err != nil || (uid == h.Owner.UID && gid == h.Owner.GID) {
+		return nil
+	}
+	if err := h.Remove(ctx, tapName); err != nil {
+		return fmt.Errorf("tap host: %s was made for %d:%d, not the jailer's %d:%d: %w", tapName, uid, gid, h.Owner.UID, h.Owner.GID, err)
+	}
+	if out, err := h.exec(ctx, add...); err != nil {
+		return fmt.Errorf("tap host: tuntap add %s again for %d:%d: %w (%s)", tapName, h.Owner.UID, h.Owner.GID, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// sysClassNet is where the kernel lists network devices; tests point it
+// at their own folder.
+var sysClassNet = "/sys/class/net"
+
+// readTapOwner reads the user and group a TAP was made for from sysfs;
+// -1 is none.
+func readTapOwner(tapName string) (uid, gid int, err error) {
+	read := func(attr string) (int, error) {
+		b, err := os.ReadFile(filepath.Join(sysClassNet, tapName, attr))
+		if err != nil {
+			return 0, err
+		}
+		return strconv.Atoi(strings.TrimSpace(string(b)))
+	}
+	if uid, err = read("owner"); err != nil {
+		return 0, 0, err
+	}
+	gid, err = read("group")
+	return uid, gid, err
 }
 
 // Remove deletes the TAP device. Idempotent: a missing device returns

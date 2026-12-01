@@ -349,7 +349,8 @@ warm pool (`containerd.pool.enabled`). What changes for them:
   program's own name may be a link, as `mkfs.ext4` is to `mke2fs`). If
   `firecracker.jailer_uid` and `jailer_gid` are unset, the bootstrap writes no
   jailer ids, so the VMs run as `sandboxd-jailer`. In single they stay uid
-  and gid 1000, as before.
+  and gid 1000 in `cluster.env`, as before, and sandboxd moves the VMs to
+  `sandboxd-jailer` at start (see "Firecracker's jailer user" below).
 - **The helper restarts with sandboxd** at the end of the bootstrap. It reads
   `cluster.env` too, and the WASM, Firecracker and volume settings are added
   there after it first starts.
@@ -484,6 +485,48 @@ Notes:
 - `with_firecracker` is validated at plan time and may only be set on worker-capable nodes (`worker`, `server,worker`, `worker,ingress`, or `mixed`).
 - The host default runtime stays Docker; Firecracker is selected per sandbox via `runtime: "firecracker"` or template-backed create calls.
 - The bootstrap writes the runtime env only on nodes with `with_firecracker = true`, so server-only and ingress-only nodes keep the old Docker-only shape.
+
+### Firecracker's jailer user
+
+The jailer runs every microVM on a node as one user. That should be a
+system user of its own: `sandboxd-jailer`, with no login shell, no home and
+a group of its own.
+
+- **Split.** With `firecracker.jailer_uid` and `jailer_gid` unset,
+  `install.sh` makes `sandboxd-jailer` and writes its ids.
+- **Single.** The bootstrap writes `SB_JAILER_UID=1000` and
+  `SB_JAILER_GID=1000` to `/etc/sandboxd/cluster.env`, as it always has, so
+  upgrading this module changes no node's start script and replaces no node.
+  On Ubuntu and Amazon Linux images uid 1000 is the login user (`ubuntu`,
+  `ec2-user`). sandboxd runs as root in single, so at start it does what
+  `install.sh` does: it makes `sandboxd-jailer` if the node has none and
+  runs new microVMs as that user. It logs one line at each start that says
+  so, with the user's ids.
+
+Nothing else changes on an upgraded node. microVMs already running keep
+running as uid 1000, and sandboxd takes them back as before. The disks of
+a stopped sandbox, a template or a snapshot are staged for the new user the
+next time a microVM uses them, as they are on every start. A TAP device a
+microVM left behind for uid 1000 is made again for the new user. No manual
+step is needed.
+
+To make the setting match (and stop the line at each start), run Ansible's
+`configure-ops.yml`, which makes the same user and writes its ids, or on the
+node:
+
+```bash
+sudo sed -i "s/^SB_JAILER_UID=.*/SB_JAILER_UID=$(id -u sandboxd-jailer)/; s/^SB_JAILER_GID=.*/SB_JAILER_GID=$(id -g sandboxd-jailer)/" /etc/sandboxd/cluster.env
+sudo systemctl restart sandboxd
+```
+
+Do not set `jailer_uid` in `terraform.tfvars` for this: a new value changes
+the start script, and the next `terraform apply` replaces the node.
+
+A jailer user that is already a system user of its own is left as it is,
+and so is a uid with no user entry. Root (uid or gid 0) is refused. In
+split sandboxd does not run as root and makes no user: it refuses to start
+Firecracker as a login user or a member of `root`, `sudo`, `wheel`,
+`admin`, `docker` or `lxd`, and the error says how to fix it.
 
 The S3 bucket is private, SSE-encrypted, and `force_destroy = true` by
 default so `terraform destroy` doesn't fail on leftover objects. Flip
