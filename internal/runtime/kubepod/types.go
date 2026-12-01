@@ -100,11 +100,50 @@ type Capabilities struct {
 	Drop []string `json:"drop,omitempty"`
 }
 
-// Volume is a pod volume. Sandbox pods use only emptyDir: never a host path.
+// Volume is a pod volume. Sandbox pods use an emptyDir (toolboxd), a
+// ConfigMap (the worker CA) and a projected service-account token: never a
+// host path.
 type Volume struct {
-	Name     string    `json:"name"`
-	EmptyDir *EmptyDir `json:"emptyDir,omitempty"`
+	Name      string           `json:"name"`
+	EmptyDir  *EmptyDir        `json:"emptyDir,omitempty"`
+	ConfigMap *ConfigMapVolume `json:"configMap,omitempty"`
+	Projected *ProjectedVolume `json:"projected,omitempty"`
 }
+
+// ConfigMapVolume mounts chosen keys of a ConfigMap as files.
+type ConfigMapVolume struct {
+	Name        string      `json:"name"`
+	Items       []KeyToPath `json:"items,omitempty"`
+	DefaultMode *int32      `json:"defaultMode,omitempty"`
+}
+
+// KeyToPath is one ConfigMap key and the file it becomes.
+type KeyToPath struct {
+	Key  string `json:"key"`
+	Path string `json:"path"`
+}
+
+// ProjectedVolume holds projected sources; the sandbox pod uses one, its
+// service-account token.
+type ProjectedVolume struct {
+	Sources     []ProjectedSource `json:"sources"`
+	DefaultMode *int32            `json:"defaultMode,omitempty"`
+}
+
+// ProjectedSource is one source of a projected volume.
+type ProjectedSource struct {
+	ServiceAccountToken *ServiceAccountTokenProjection `json:"serviceAccountToken,omitempty"`
+}
+
+// ServiceAccountTokenProjection is a short-lived token the kubelet mints
+// for the pod (bound to it) and refreshes before it expires.
+type ServiceAccountTokenProjection struct {
+	Audience          string `json:"audience"`
+	ExpirationSeconds *int64 `json:"expirationSeconds,omitempty"`
+	Path              string `json:"path"`
+}
+
+func int32Ptr(n int32) *int32 { return &n }
 
 // EmptyDir is a volume that lives and dies with the pod.
 type EmptyDir struct {

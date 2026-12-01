@@ -27,8 +27,11 @@ import (
 
 func TestLoadPodMode(t *testing.T) {
 	caPEM, _ := testCell(t)
-	files := map[string][]byte{"/ca.crt": caPEM, "/empty.crt": []byte("not pem")}
+	otherCA, _ := testCell(t)
+	files := map[string][]byte{podWorkerCAPath: caPEM, "/elsewhere/ca.crt": otherCA}
+	var asked []string
 	read := func(p string) ([]byte, error) {
+		asked = append(asked, p)
 		if b, ok := files[p]; ok {
 			return b, nil
 		}
@@ -44,28 +47,86 @@ func TestLoadPodMode(t *testing.T) {
 	if cfg, err := loadPodMode(env(), read); cfg != nil || err != nil {
 		t.Fatalf("pod mode off = %+v, %v; want nil, nil", cfg, err)
 	}
-	cfg, err := loadPodMode(env("SB_POD_MODE", "1", "SB_POD_WORKER", " worker-0 ", "SB_POD_WORKER_CA", "/ca.crt", "SB_SANDBOX_ID", "sb-1"), read)
+	// An image's own env naming another CA file changes nothing: the CA
+	// is read from the fixed path the pod spec mounts, and only there.
+	cfg, err := loadPodMode(env("SB_POD_MODE", "1", "SB_POD_WORKER", " worker-0 ", "SB_SANDBOX_ID", "sb-1", "SB_POD_WORKER_CA", "/elsewhere/ca.crt"), read)
 	if err != nil || cfg.worker != "worker-0" || cfg.port != podtrust.DefaultAdoptPort || cfg.sandboxID != "sb-1" || cfg.cas == nil {
 		t.Fatalf("loadPodMode = %+v, %v", cfg, err)
 	}
-	cfg, err = loadPodMode(env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_WORKER_CA", "/ca.crt", "SB_POD_ADOPT_PORT", "3001"), read)
+	if !slices.Equal(asked, []string{podWorkerCAPath}) {
+		t.Fatalf("CA files read = %v, want only the fixed path %s", asked, podWorkerCAPath)
+	}
+	cfg, err = loadPodMode(env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_ADOPT_PORT", "3001"), read)
 	if err != nil || cfg.port != 3001 {
 		t.Fatalf("port = %+v, %v", cfg, err)
 	}
 	bad := []struct {
-		name string
-		env  func(string) string
-		want string
+		name  string
+		env   func(string) string
+		caPEM []byte
+		want  string
 	}{
-		{"no worker", env("SB_POD_MODE", "1", "SB_POD_WORKER_CA", "/ca.crt"), "SB_POD_WORKER"},
-		{"no CA file (default path)", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w"), defaultWorkerCAPath},
-		{"CA file with no certificate", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_WORKER_CA", "/empty.crt"), "no certificate"},
-		{"bad port", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_WORKER_CA", "/ca.crt", "SB_POD_ADOPT_PORT", "70000"), "not a port"},
+		{"no worker", env("SB_POD_MODE", "1"), caPEM, "SB_POD_WORKER"},
+		{"no CA mounted", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w"), nil, podWorkerCAPath},
+		{"CA file with no certificate", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w"), []byte("not pem"), "no certificate"},
+		{"bad port", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_ADOPT_PORT", "70000"), caPEM, "not a port"},
 	}
 	for _, tc := range bad {
+		files[podWorkerCAPath] = tc.caPEM
+		if tc.caPEM == nil {
+			delete(files, podWorkerCAPath)
+		}
 		if _, err := loadPodMode(tc.env, read); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: loadPodMode = %v, want an error with %q", tc.name, err, tc.want)
 		}
+	}
+}
+
+func TestServeIdentity(t *testing.T) {
+	dir := t.TempDir()
+	old := podTokenPath
+	podTokenPath = dir + "/token"
+	t.Cleanup(func() { podTokenPath = old })
+
+	rec := httptest.NewRecorder()
+	serveIdentity(rec, httptest.NewRequest(http.MethodGet, podtrust.IdentityPath, nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("no token file = %d, want 503", rec.Code)
+	}
+	if err := os.WriteFile(podTokenPath, []byte("jwt.from.kubelet\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	serveIdentity(rec, httptest.NewRequest(http.MethodGet, podtrust.IdentityPath, nil))
+	var id podtrust.Identity
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &id) != nil || id.Token != "jwt.from.kubelet" {
+		t.Fatalf("identity = %d %s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Error("identity answer may be cached")
+	}
+	rec = httptest.NewRecorder()
+	serveIdentity(rec, httptest.NewRequest(http.MethodPost, podtrust.IdentityPath, nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST = %d", rec.Code)
+	}
+}
+
+func TestPodPlainHandlerServesHealthOnly(t *testing.T) {
+	var reached []string
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = append(reached, r.URL.Path) })
+	h := podPlainHandler(api)
+	for _, path := range []string{"/health", "/files", "/exec", "/", "/proxy/8080/"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		h.ServeHTTP(rec, req)
+		if want := path == "/health"; (rec.Code == http.StatusNotFound) == want {
+			t.Errorf("%s = %d on the plain port", path, rec.Code)
+		}
+	}
+	if !slices.Equal(reached, []string{"/health"}) {
+		t.Fatalf("the API was reached for %v on the plain port", reached)
 	}
 }
 
@@ -224,19 +285,46 @@ func TestPodAdoptOverMTLS(t *testing.T) {
 	}
 	t.Cleanup(func() { startUserCommandFn = old })
 
-	addr, err := startPodAdopt(logger, srv, &podModeConfig{worker: "worker-0", cas: cas, port: 0, sandboxID: "sb-pod"})
+	dir := t.TempDir()
+	oldToken := podTokenPath
+	podTokenPath = dir + "/token"
+	t.Cleanup(func() { podTokenPath = oldToken })
+	if err := os.WriteFile(podTokenPath, []byte("pod-bound-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, err := startPodAdopt(logger, srv, &podModeConfig{worker: "worker-0", cas: cas, port: 0, sandboxID: "sb-pod"}, srv.routes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	url := "https://127.0.0.1:" + portOf(t, addr) + podtrust.AdoptPath
-	post := func(cert *tls.Certificate) (*http.Response, error) {
-		cfg := &tls.Config{InsecureSkipVerify: true} // the server's own identity is M4 PR 4's
+	base := "https://127.0.0.1:" + portOf(t, addr)
+	url := base + podtrust.AdoptPath
+	clientFor := func(cert *tls.Certificate) *http.Client {
+		cfg := &tls.Config{InsecureSkipVerify: true} // the worker pins this key (kubepod), not tested here
 		if cert != nil {
 			cfg.Certificates = []tls.Certificate{*cert}
 		}
-		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: cfg}}
+		return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: cfg}}
+	}
+	post := func(cert *tls.Certificate) (*http.Response, error) {
 		body, _ := json.Marshal(readyproto.AdoptFrame{SandboxID: "sb-pod", Token: "tok", Nonce: "n", Env: map[string]string{"A": "b"}})
-		return client.Post(url, "application/json", bytes.NewReader(body))
+		return clientFor(cert).Post(url, "application/json", bytes.NewReader(body))
+	}
+
+	// Who the pod is: only for its own worker.
+	if resp, err := clientFor(ptrTo(sign("worker-7"))).Get(base + podtrust.IdentityPath); err == nil {
+		resp.Body.Close()
+		t.Fatalf("another worker got the pod's identity token: %d", resp.StatusCode)
+	}
+	resp, err := clientFor(ptrTo(sign("worker-0"))).Get(base + podtrust.IdentityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id podtrust.Identity
+	_ = json.NewDecoder(resp.Body).Decode(&id)
+	resp.Body.Close()
+	if id.Token != "pod-bound-jwt" {
+		t.Fatalf("identity = %+v", id)
 	}
 
 	for name, cert := range map[string]*tls.Certificate{"no certificate": nil, "another worker": ptrTo(sign("worker-7"))} {
@@ -248,7 +336,7 @@ func TestPodAdoptOverMTLS(t *testing.T) {
 	if srv.servingRequests() {
 		t.Fatal("adopted by a caller that is not its worker")
 	}
-	resp, err := post(ptrTo(sign("worker-0")))
+	resp, err = post(ptrTo(sign("worker-0")))
 	if err != nil {
 		t.Fatalf("its own worker: %v", err)
 	}
@@ -256,6 +344,15 @@ func TestPodAdoptOverMTLS(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !srv.servingRequests() {
 		t.Fatalf("its own worker's adopt = %d, serving=%v", resp.StatusCode, srv.servingRequests())
 	}
+	// The token-protected API is on this listener: with the token, from
+	// the worker.
+	req, _ := http.NewRequest(http.MethodGet, base+"/", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err = clientFor(ptrTo(sign("worker-0"))).Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("the toolbox API over mTLS = %v, %v", resp, err)
+	}
+	resp.Body.Close()
 	deadline := time.Now().Add(5 * time.Second)
 	for started.Load() != 1 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
@@ -278,7 +375,7 @@ func portOf(t *testing.T, addr net.Addr) string {
 
 func TestStartPodAdoptErrors(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if _, err := startPodAdopt(logger, &server{}, &podModeConfig{worker: ""}); err == nil {
+	if _, err := startPodAdopt(logger, &server{}, &podModeConfig{worker: ""}, nil); err == nil {
 		t.Error("no worker: want an error")
 	}
 	caPEM, _ := testCell(t)
@@ -286,7 +383,7 @@ func TestStartPodAdoptErrors(t *testing.T) {
 	old := netListenFn
 	t.Cleanup(func() { netListenFn = old })
 	netListenFn = func(string, string) (net.Listener, error) { return nil, errors.New("port taken") }
-	if _, err := startPodAdopt(logger, &server{}, &podModeConfig{worker: "w", cas: cas}); err == nil || !strings.Contains(err.Error(), "port taken") {
+	if _, err := startPodAdopt(logger, &server{}, &podModeConfig{worker: "w", cas: cas}, nil); err == nil || !strings.Contains(err.Error(), "port taken") {
 		t.Errorf("listen failure = %v", err)
 	}
 }
@@ -315,7 +412,7 @@ func TestMainPodModeHoldsTheCommandUntilAdopted(t *testing.T) {
 		"POD_HOLD_MARKER="+marker,
 		"SB_POD_MODE=1",
 		"SB_POD_WORKER=worker-0",
-		"SB_POD_WORKER_CA="+caPath,
+		"POD_HOLD_CA="+caPath, // read by the helper below, not by toolboxd
 		"SB_POD_ADOPT_PORT="+strconv.Itoa(adoptPort),
 		"SB_TOOLBOX_PORT="+strconv.Itoa(toolboxPort),
 		"SB_SANDBOX_ID=sb-pod",
@@ -370,6 +467,22 @@ func TestMainPodModeHoldsTheCommandUntilAdopted(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("adopt = %d", resp.StatusCode)
 	}
+	// Adopted: the API answers on the mTLS listener, never on the plain
+	// port, token or not.
+	plain, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(toolboxPort)+"/", nil)
+	plain.Header.Set("Authorization", "Bearer tok")
+	if resp, err := http.DefaultClient.Do(plain); err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("the API on the plain port after the adopt = %v, %v; want 404", resp, err)
+	} else {
+		resp.Body.Close()
+	}
+	overTLS, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1:"+strconv.Itoa(adoptPort)+"/", nil)
+	overTLS.Header.Set("Authorization", "Bearer tok")
+	if resp, err := client.Do(overTLS); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("the API over mTLS after the adopt = %v, %v; want 200", resp, err)
+	} else {
+		resp.Body.Close()
+	}
 	for {
 		if _, err := os.Stat(marker); err == nil {
 			return
@@ -385,6 +498,9 @@ func TestHelperProcessMainPodModeHolds(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS_POD_HOLD") != "1" {
 		return
 	}
+	// toolboxd reads the CA only from the fixed path the pod spec mounts;
+	// a test cannot write there, so it moves the path in this process.
+	podWorkerCAPath = os.Getenv("POD_HOLD_CA")
 	os.Args = []string{"toolboxd", "sh", "-c", "touch " + os.Getenv("POD_HOLD_MARKER")}
 	main()
 	os.Exit(0)

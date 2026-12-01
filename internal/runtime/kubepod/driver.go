@@ -17,6 +17,7 @@ package kubepod
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,8 +26,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
@@ -66,6 +69,17 @@ type Config struct {
 	// StopGrace is the pod's termination grace period: how long a stop
 	// gives the sandbox's processes after SIGTERM.
 	StopGrace time.Duration
+	// WorkerCAConfigMap is the ConfigMap in Namespace that holds the
+	// worker CA's certificate under podtrust.WorkerCAFile: what toolboxd
+	// checks this worker's certificate against.
+	WorkerCAConfigMap string
+	// ClientCertificate is this worker's node certificate (signed by that
+	// CA, naming WorkerID), asked for on every handshake so a renewed one
+	// is used.
+	ClientCertificate func() (*tls.Certificate, error)
+	// AdoptPort is toolboxd's mTLS port in the pod
+	// (podtrust.DefaultAdoptPort when zero).
+	AdoptPort int
 }
 
 const (
@@ -109,6 +123,13 @@ type Driver struct {
 	undoWait time.Duration
 	// shortWatch is the shortWatch constant; tests shrink it.
 	shortWatch time.Duration
+	// verifier checks a pod's proof of who it is (podidentity.go); links
+	// are the pinned channels to pods that passed it (podlink.go).
+	verifier *tokenVerifier
+	linkMu   sync.Mutex
+	links    map[string]*podLink
+	// handOverFn is handOver; unit tests that run no toolboxd replace it.
+	handOverFn func(ctx context.Context, name, uid, ip, sandboxID, token string, env map[string]string) error
 }
 
 var _ sbruntime.Runtime = (*Driver)(nil)
@@ -174,6 +195,19 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 	if cfg.ToolboxPort < 1 || cfg.ToolboxPort > 65535 {
 		return nil, fmt.Errorf("kubepod: toolbox port %d is out of range", cfg.ToolboxPort)
 	}
+	if cfg.AdoptPort == 0 {
+		cfg.AdoptPort = podtrust.DefaultAdoptPort
+	}
+	if cfg.AdoptPort < 1 || cfg.AdoptPort > 65535 || cfg.AdoptPort == cfg.ToolboxPort {
+		return nil, fmt.Errorf("kubepod: adopt port %d is out of range or the toolbox port", cfg.AdoptPort)
+	}
+	cfg.WorkerCAConfigMap = strings.TrimSpace(cfg.WorkerCAConfigMap)
+	if len(cfg.WorkerCAConfigMap) > 253 || !dnsName.MatchString(cfg.WorkerCAConfigMap) {
+		return nil, fmt.Errorf("kubepod: the worker CA ConfigMap %q is not a ConfigMap name", cfg.WorkerCAConfigMap)
+	}
+	if cfg.ClientCertificate == nil {
+		return nil, errors.New("kubepod: this worker's node certificate is required: toolboxd adopts only the worker it names")
+	}
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = defaultStartTimeout
 	}
@@ -190,7 +224,7 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Driver{
+	d := &Driver{
 		cfg:        cfg,
 		client:     client,
 		specs:      specs,
@@ -202,7 +236,11 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 		retryMax:   watchRetryMax,
 		undoWait:   undoTimeout,
 		shortWatch: shortWatch,
-	}, nil
+		verifier:   newTokenVerifier(client),
+		links:      map[string]*podLink{},
+	}
+	d.handOverFn = d.handOver
+	return d, nil
 }
 
 // notFound is the answer of the watch's view for a pod it does not hold:
@@ -279,12 +317,16 @@ func sandboxIDOf(p *Pod) string {
 // The pod's spec is kept first, so a crash after the API call still leaves
 // the worker knowing the pod. On a failed start the pod is deleted and its
 // spec forgotten.
-func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, _ string, hostMounts []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
-	// The toolbox token is not used here: it never goes into a pod spec
-	// (plan D8). The worker hands it to toolboxd over mTLS (a later PR).
+func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, hostMounts []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	// The toolbox token and env never go into the pod spec (plan D8):
+	// once the pod runs and has proved who it is, the worker hands them
+	// to toolboxd over the pinned mTLS channel (handOver).
 	sandboxID = strings.TrimSpace(sandboxID)
 	if err := rootpolicy.ValidateID(sandboxID); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(toolboxToken) == "" {
+		return nil, errors.New("kubepod: a toolbox token is required")
 	}
 	if len(hostMounts) > 0 {
 		return nil, ErrHostMountsNotSupported
@@ -315,8 +357,69 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return nil, err
 	}
 	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
+	if err == nil {
+		err = d.handOverFn(ctx, name, created.Metadata.UID, state.ContainerIP, sandboxID, toolboxToken, req.Env)
+	}
 	if err != nil {
 		d.undo(ctx, name, created.Metadata.UID, true)
+		return nil, err
+	}
+	return state, nil
+}
+
+// handOver proves the pod at ip is pod name with uid, then adopts it with
+// the sandbox's toolbox token and env, all on the pod's pinned channel
+// (podlink.go). Nothing secret leaves the worker before the proof holds.
+func (d *Driver) handOver(ctx context.Context, name, uid, ip, sandboxID, token string, env map[string]string) error {
+	l, err := d.link(ctx, name, uid, ip)
+	if err != nil {
+		return err
+	}
+	return d.adopt(ctx, l, sandboxID, token, env)
+}
+
+var (
+	_ sbruntime.IdentityStarter    = (*Driver)(nil)
+	_ sbruntime.EnvIdentityStarter = (*Driver)(nil)
+)
+
+// StartWithIdentity is StartWithIdentityEnv with no env.
+func (d *Driver) StartWithIdentity(ctx context.Context, containerRef, sandboxID, toolboxToken string) (*models.SandboxRuntimeState, error) {
+	return d.StartWithIdentityEnv(ctx, containerRef, sandboxID, toolboxToken, nil)
+}
+
+// StartWithIdentityEnv starts the sandbox's pod (Start) and hands it its
+// toolbox token and env again: a pod made again by a start is a new
+// toolboxd with neither. The env is read first, so a failed read starts
+// nothing; a hand-over that fails stops the pod again, so a failed start
+// leaves the sandbox stopped. For a pod that was already running it
+// re-sends the same token and env (toolboxd keeps the first token and
+// takes the env again). In pod mode a start must come through here: plain
+// Start makes the pod, but it serves nothing until adopted.
+func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
+	if strings.TrimSpace(toolboxToken) == "" {
+		return nil, errors.New("kubepod: a toolbox token is required")
+	}
+	var env map[string]string
+	if loadEnv != nil {
+		var err error
+		if env, err = loadEnv(ctx); err != nil {
+			return nil, fmt.Errorf("kubepod: the sandbox's env: %w", err)
+		}
+	}
+	state, err := d.Start(ctx, containerRef)
+	if err != nil {
+		return nil, err
+	}
+	name := state.ContainerID
+	p, err := d.getPod(ctx, name)
+	if err == nil {
+		err = d.handOverFn(ctx, name, p.Metadata.UID, state.ContainerIP, sandboxID, toolboxToken, env)
+		if err != nil {
+			d.undo(ctx, name, p.Metadata.UID, false)
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	return state, nil
@@ -704,6 +807,7 @@ func (d *Driver) waitRunning(ctx context.Context, name, uid string) (*models.San
 // deleteAndWait deletes p (by UID, so never a newer pod of its name) and
 // waits until it is gone.
 func (d *Driver) deleteAndWait(ctx context.Context, p *Pod, grace time.Duration) error {
+	d.forgetLink(p.Metadata.Name)
 	err := d.client.DeletePod(ctx, d.cfg.Namespace, p.Metadata.Name, p.Metadata.UID, grace)
 	if isNotFound(err) || isConflict(err) {
 		// Gone, or already replaced by another pod: the one meant is gone.
@@ -752,6 +856,7 @@ func (d *Driver) waitGone(ctx context.Context, name, uid string, timeout time.Du
 // reconcile's orphan sweep finishes it. It runs on a context of its own:
 // the caller's may be the one that ran out.
 func (d *Driver) undo(ctx context.Context, name, uid string, forgetSpec bool) {
+	d.forgetLink(name)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.undoWait)
 	defer cancel()
 	err := d.client.DeletePod(ctx, d.cfg.Namespace, name, uid, destroyGrace)

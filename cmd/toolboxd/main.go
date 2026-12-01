@@ -268,8 +268,14 @@ func main() {
 	}
 
 	addr := fmt.Sprintf(":%d", srv.port)
+	api := withTraceLog(logger, srv.routes())
+	plain := api
+	if pod != nil {
+		// Pod mode: the API is on the mTLS listener; this port, /health only.
+		plain = podPlainHandler(api)
+	}
 	httpServer := &http.Server{
-		Handler:           withTraceLog(logger, srv.routes()),
+		Handler:           plain,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -294,7 +300,7 @@ func main() {
 	// deliberately kept off the time-to-ready path.
 	switch {
 	case pod != nil:
-		if _, err := startPodAdoptFn(logger, srv, pod); err != nil {
+		if _, err := startPodAdoptFn(logger, srv, pod, api); err != nil {
 			logger.Error("toolboxd cannot start in pod mode", "error", err)
 			os.Exit(1)
 		}

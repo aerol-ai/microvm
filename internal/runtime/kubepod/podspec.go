@@ -12,6 +12,7 @@ import (
 
 	"github.com/opencontainers/go-digest"
 
+	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -96,8 +97,6 @@ func podName(id string) string {
 // a silent drop, because dropping env or a mount would hand the caller a
 // sandbox other than the one asked for (plan R18).
 var (
-	ErrEnvNotSupported = errors.New("kubepod: env is handed to the sandbox over the worker's mTLS link, which is not built yet; " +
-		"a pod spec is stored in etcd, so env never goes in one")
 	ErrHostMountsNotSupported   = errors.New("kubepod: a sandbox pod has no host paths, so host mounts are refused")
 	ErrGPUsNotSupported         = errors.New("kubepod: GPUs are not offered in pod mode")
 	ErrRegistryAuthNotSupported = errors.New("kubepod: per-create registry credentials are not taken in pod mode: they would need a Kubernetes Secret per sandbox")
@@ -155,12 +154,10 @@ func pinnedImage(image, pin string) (string, error) {
 // renderPod builds the pod for a create. Nothing secret goes in it: the
 // object is stored in etcd and anyone who may read pods in the namespace
 // sees it (plan D8). So the toolbox token and env are not here; the worker
-// hands them to toolboxd over mTLS after the pod starts. Every create
-// input is either put in the pod or refused here: none is dropped.
+// hands them to toolboxd over its pinned mTLS channel after the pod starts
+// and has proved itself (podlink.go). Every other create input is either
+// put in the pod or refused here: none is dropped.
 func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*Pod, error) {
-	if len(req.Env) > 0 {
-		return nil, ErrEnvNotSupported
-	}
 	if req.GPUs != nil {
 		return nil, ErrGPUsNotSupported
 	}
@@ -199,7 +196,16 @@ func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*
 		// emptyDirs together.
 		limits["ephemeral-storage"] = strconv.Itoa(req.DiskGB) + "Gi"
 	}
-	env := []EnvVar{{Name: "SB_SANDBOX_ID", Value: sandboxID}}
+	// Every pod-mode setting toolboxd reads is set here, so the image's own
+	// ENV (which a container spec's env overrides) cannot choose any of
+	// them; the worker CA and the identity token are read from fixed paths
+	// (podtrust), not named by env at all.
+	env := []EnvVar{
+		{Name: "SB_SANDBOX_ID", Value: sandboxID},
+		{Name: "SB_POD_MODE", Value: "1"},
+		{Name: "SB_POD_WORKER", Value: d.cfg.WorkerID},
+		{Name: "SB_POD_ADOPT_PORT", Value: strconv.Itoa(d.cfg.AdoptPort)},
+	}
 	if d.cfg.ToolboxPort != defaultToolboxPort {
 		env = append(env, EnvVar{Name: "SB_TOOLBOX_PORT", Value: strconv.Itoa(d.cfg.ToolboxPort)})
 	}
@@ -261,18 +267,45 @@ func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*
 				// Requests equal limits: the sandbox gets what it asked for
 				// and no more, and the pod is Guaranteed.
 				Resources: &Resources{Requests: limits, Limits: limits},
-				VolumeMounts: []VolumeMount{{
-					Name: toolboxVolume, MountPath: toolboxMountDir, ReadOnly: true,
-				}},
+				VolumeMounts: []VolumeMount{
+					{Name: toolboxVolume, MountPath: toolboxMountDir, ReadOnly: true},
+					{Name: workerCAVolume, MountPath: podtrust.WorkerCADir, ReadOnly: true},
+					{Name: tokenVolume, MountPath: podtrust.TokenDir, ReadOnly: true},
+				},
 				SecurityContext: sandboxSecurity(req.RequireNonRootUser),
 			}},
-			Volumes: []Volume{{
-				Name:     toolboxVolume,
-				EmptyDir: &EmptyDir{SizeLimit: toolboxVolumeLimit},
-			}},
+			Volumes: []Volume{
+				{Name: toolboxVolume, EmptyDir: &EmptyDir{SizeLimit: toolboxVolumeLimit}},
+				// Public: the CA's certificate, never its key.
+				{Name: workerCAVolume, ConfigMap: &ConfigMapVolume{
+					Name:        d.cfg.WorkerCAConfigMap,
+					Items:       []KeyToPath{{Key: podtrust.WorkerCAFile, Path: podtrust.WorkerCAFile}},
+					DefaultMode: int32Ptr(0o444),
+				}},
+				// The pod's proof of who it is: minted by the kubelet for
+				// this pod, never stored in etcd, refreshed before it ends.
+				// Readable by the image's user too (images may run as
+				// non-root): it proves only "this pod", to the worker.
+				{Name: tokenVolume, Projected: &ProjectedVolume{
+					Sources: []ProjectedSource{{ServiceAccountToken: &ServiceAccountTokenProjection{
+						Audience:          podtrust.TokenAudience,
+						ExpirationSeconds: int64Ptr(identityTokenSeconds),
+						Path:              podtrust.TokenFile,
+					}}},
+					DefaultMode: int32Ptr(0o444),
+				}},
+			},
 		},
 	}, nil
 }
+
+const (
+	workerCAVolume = "aerolvm-worker-ca"
+	tokenVolume    = "aerolvm-adopt-token"
+	// identityTokenSeconds is the identity token's life: Kubernetes'
+	// shortest (10 minutes); the kubelet refreshes it well before.
+	identityTokenSeconds = 600
+)
 
 // sandboxSecurity is the sandbox container's security settings. With
 // nonRoot (the operator's create policy, RequireNonRootUser) the kubelet

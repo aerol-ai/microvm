@@ -1,6 +1,7 @@
 package podtrust
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -171,6 +172,56 @@ func TestNodeIDOfAgreesWithTheCluster(t *testing.T) {
 	}
 	if got := NodeIDOf(real.Leaf); got != "worker-3" {
 		t.Errorf("real worker certificate = %q", got)
+	}
+}
+
+// The worker's pinned config talks only to the server holding the pinned
+// key, and presents the worker's certificate.
+func TestPinnedClientConfig(t *testing.T) {
+	home := newCell(t)
+	worker := home.node(t, "worker-0", "worker")
+	serverCfg, err := ServerConfig(home.pool, "worker-0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverLeaf, err := x509.ParseCertificate(serverCfg.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.(*tls.Conn).Handshake()
+			}()
+		}
+	}()
+	dial := func(pinned [32]byte) error {
+		d := &tls.Dialer{Config: PinnedClientConfig(func() (*tls.Certificate, error) { return &worker, nil }, pinned)}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn, err := d.DialContext(ctx, "tcp", ln.Addr().String())
+		if err == nil {
+			conn.Close()
+		}
+		return err
+	}
+	if err := dial(KeyHash(serverLeaf)); err != nil {
+		t.Fatalf("the pinned key's server was refused: %v", err)
+	}
+	var other [32]byte
+	other[0] = 1
+	if err := dial(other); !errors.Is(err, ErrKeyNotPinned) {
+		t.Fatalf("another key = %v, want ErrKeyNotPinned", err)
 	}
 }
 

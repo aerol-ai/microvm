@@ -21,26 +21,37 @@ import (
 
 // Pod mode (plans/security-gaps-m1-m4.md §6.2, eng review D8). The sandbox
 // is a Kubernetes pod whose spec is stored in etcd, so toolboxd boots with
-// no token and no env. It starts parked: the toolbox API answers /health
-// only, and the image's command waits. Its worker adopts it over an mTLS
-// listener (podtrust) that admits only the worker its spec names, signed
-// by the cell's worker CA: the adopt call carries the toolbox token and
-// the env. Then the API serves with that token and the command starts.
+// no token and no env. It starts parked: the image's command waits. Its
+// worker reaches it over an mTLS listener (podtrust) that admits only the
+// worker its spec names, signed by the cell's worker CA. On that listener,
+// before anything secret, the worker asks who this pod is (IdentityPath)
+// and checks the pod-bound service-account token it gets; then it pins
+// this listener's key and adopts the pod: the adopt call carries the
+// toolbox token and the env. The token-protected toolbox API is served on
+// this listener only; the plain port answers /health and nothing else, so
+// no token ever crosses the network in clear.
 //
 // The spec gives toolboxd these, none of them secret:
 //
 //	SB_POD_MODE=1          turns pod mode on
 //	SB_POD_WORKER          the node ID of the worker that made the pod
-//	SB_POD_WORKER_CA       the worker CA's certificate file (PEM, a ConfigMap)
 //	SB_POD_ADOPT_PORT      the mTLS listener's port (podtrust.DefaultAdoptPort)
 //
-// A pod-mode toolboxd that cannot load them exits at once: the pod fails
-// and its create with it, rather than serving with no way to be adopted.
+// and mounts the worker CA (a ConfigMap) and the projected token at fixed
+// paths (podtrust.WorkerCADir, podtrust.TokenDir), which toolboxd reads and
+// nothing in the image's own env can move. A pod-mode toolboxd that cannot
+// load them exits at once: the pod fails and its create with it, rather
+// than serving with no way to be adopted.
 
-var podEnvKeys = []string{"SB_POD_MODE", "SB_POD_WORKER", "SB_POD_WORKER_CA", "SB_POD_ADOPT_PORT"}
+var podEnvKeys = []string{"SB_POD_MODE", "SB_POD_WORKER", "SB_POD_ADOPT_PORT"}
 
-// defaultWorkerCAPath is where the pod's spec mounts the worker CA.
-const defaultWorkerCAPath = "/aerolvm/worker-ca/ca.crt"
+// The fixed paths the pod spec mounts at. Variables only so tests, which
+// cannot write there, can point them elsewhere; nothing in production
+// sets them.
+var (
+	podWorkerCAPath = podtrust.WorkerCADir + "/" + podtrust.WorkerCAFile
+	podTokenPath    = podtrust.TokenDir + "/" + podtrust.TokenFile
+)
 
 type podModeConfig struct {
 	worker string
@@ -64,10 +75,7 @@ func loadPodMode(getenv func(string) string, readFile func(string) ([]byte, erro
 	if cfg.worker == "" {
 		return nil, errors.New("pod mode: SB_POD_WORKER (the worker's node ID) is required")
 	}
-	path := strings.TrimSpace(getenv("SB_POD_WORKER_CA"))
-	if path == "" {
-		path = defaultWorkerCAPath
-	}
+	path := podWorkerCAPath
 	pemBytes, err := readFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("pod mode: worker CA %s: %w", path, err)
@@ -180,12 +188,46 @@ func (a *podAdopter) adopt(frame readyproto.AdoptFrame) (ack readyproto.ReadySig
 	return ack, !adopted, nil
 }
 
+// serveIdentity answers who this pod is: the service-account token the
+// kubelet projects into the pod, bound to it and for podtrust's audience.
+// Only the worker reaches it (the listener checked its certificate), and
+// it is read again on each call: the kubelet refreshes it.
+func serveIdentity(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "identity: GET only", http.StatusMethodNotAllowed)
+		return
+	}
+	raw, err := os.ReadFile(podTokenPath)
+	token := strings.TrimSpace(string(raw))
+	if err != nil || token == "" {
+		http.Error(w, "identity: this pod has no projected token", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(podtrust.Identity{Token: token})
+}
+
+// podPlainHandler is the plain port (2280) in pod mode: /health only. The
+// token-protected API is on the mTLS listener, so a toolbox token never
+// crosses the network in clear.
+func podPlainHandler(api http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.Error(w, "pod mode: the toolbox API is served only on the worker's mTLS link", http.StatusNotFound)
+			return
+		}
+		api.ServeHTTP(w, r)
+	})
+}
+
 // startPodAdoptFn is startPodAdopt; tests replace it.
 var startPodAdoptFn = startPodAdopt
 
 // startPodAdopt opens the mTLS adopt listener and serves it in the
 // background. It returns the address it listens on.
-func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig) (net.Addr, error) {
+func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api http.Handler) (net.Addr, error) {
 	tlsCfg, err := podtrust.ServerConfig(cfg.cas, cfg.worker)
 	if err != nil {
 		return nil, err
@@ -207,8 +249,17 @@ func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig) (net.Ad
 			}
 		},
 	}
+	// One listener, the worker's only way in: who the pod is, the adopt,
+	// and the whole token-protected toolbox API (the plain port answers
+	// /health only: podPlainHandler).
+	mux := http.NewServeMux()
+	mux.Handle(podtrust.AdoptPath, adopter)
+	mux.HandleFunc(podtrust.IdentityPath, serveIdentity)
+	if api != nil {
+		mux.Handle("/", api)
+	}
 	hs := &http.Server{
-		Handler:           adopter,
+		Handler:           mux,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		// A refused handshake is the listener doing its job, not news.
