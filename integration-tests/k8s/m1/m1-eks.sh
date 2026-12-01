@@ -36,7 +36,9 @@
 #   shape     the split pod's shape and its signed helper; the first create
 #             after the helper starts; the image user, split against single
 #   n1        N1: paired creates split against single (cold, warm pool,
-#             burst), from a pod in the cluster; n1-stats.py's verdict
+#             burst), from a pod in the cluster; n1-stats.py's verdict;
+#             the runtime containers' CPU limit counters around each phase
+#             and a probe at 0.1 CPU (evidence, not graded)
 #   switch2   worker 2 the same way; verify (mixed)
 #   moves     a gVisor sandbox moved split to split through both helpers
 #             (the single worker cordoned in AerolVM, so it is no target)
@@ -75,7 +77,9 @@
 # M1_COST_LIMIT (6.15), M1_TTL_HOURS (5), M1_KEEP (0|1), HELM (a Helm 3.8+;
 # CI pins 3.22.1), M1_VM_NAME (<name>-vm, vm-n1.sh's run, counted in the
 # cost), M1_VM_HOURS (1.5; 0 when no VM runs), M1_N1_COLD (40), M1_N1_WARM
-# (120), M1_N1_BURST (20), M1_F10_SANDBOXES (5), M1_F10_FILL_MB (3072),
+# (120), M1_N1_BURST (20), M1_N1_COLD_CPU (1, the CPUs of a timed cold
+# create), M1_N1_QUOTA (10 creates a side at 0.1 CPU; 0 skips the probe),
+# M1_F10_SANDBOXES (5), M1_F10_FILL_MB (3072),
 # M1_GW_PORT (21410, the local end of the API's port-forward).
 set -euo pipefail
 # bash 4 or newer: macOS's /bin/bash is 3.2 (`brew install bash`).
@@ -519,18 +523,165 @@ bench_stop() {
     kill -s KILL -- "-$p" 2>/dev/null && echo "N1 stopped $1 at the time limit" >> "/tmp/n1-$1.log"
     true' bash "$1" || true
 }
+# zone_of <pod>: the zone of the machine a worker pod runs on ("" unknown).
+zone_of() {
+  [[ "$dry" == 1 ]] && { echo dry-zone; return 0; }
+  kr get node "$(machine_of "$1")" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}' 2>/dev/null || true
+}
+# pick_single <split pod>: the single worker N1 sets against the split one:
+# one in the same zone when there is one, else the first. In m1d-2 and
+# m1d-3 the worker in us-east-1a was the slower one both times, whichever
+# mode it ran (n1-bench.sh body), so a pair across zones measures the zones
+# too.
+pick_single() {
+  local z p first=""
+  z="$(zone_of "$1")"
+  for p in $(workers_in single); do
+    [[ -n "$first" ]] || first="$p"
+    if [[ -n "$z" && "$(zone_of "$p")" == "$z" ]]; then echo "$p"; return 0; fi
+  done
+  echo "$first"
+}
+# runtime_cpu <pod> [sandbox id]: the runtime container's CPU counters,
+# "usage_usec=.. nr_periods=.. nr_throttled=.. throttled_usec=..", and with
+# an id the same of that sandbox's own group, each key with "box." before
+# it. The container's limit (2 CPUs) covers every sandbox, containerd and,
+# in split, the root helper (internal/supervisor cgroup.go); nr_throttled
+# counts the 100 ms periods it ran out in. PID 1 is the supervisor, in
+# <container>/supervisor, so its path names the container's group with or
+# without a cgroup namespace of its own. Plain sh: the runtime image's.
+runtime_cpu() {
+  [[ "$dry" == 1 ]] && { echo "usage_usec=0 nr_periods=0 nr_throttled=0 throttled_usec=0"; return 0; }
+  # The script expands in the pod, not here.
+  # shellcheck disable=SC2016
+  bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c runtime -- sh -c '
+    g=""
+    while IFS= read -r l; do case "$l" in 0::*) g="${l#0::}" ;; esac; done < /proc/1/cgroup
+    g="/sys/fs/cgroup${g%/supervisor}"
+    f() { while read -r k v; do case "$k" in usage_usec|nr_periods|nr_throttled|throttled_usec) printf "%s%s=%s " "$1" "$k" "$v" ;; esac; done < "$2"; }
+    f "" "$g/cpu.stat"
+    if [ -n "$1" ]; then f box. "$g/sandboxes/$1/cpu.stat"; fi' sh "${2:-}"
+}
+# kv <key> <words>: the value of key=value among the words; fails if none.
+kv() { local w; for w in $2; do [[ "$w" == "$1="* ]] && { echo "${w#*=}"; return 0; }; done; return 1; }
+# cpu_note <when> <phase> <split pod> <single pod>: one line per side to
+# cpu.txt, "<when> <phase> <side> <counters>", or "?" for a read that
+# failed (evidence only, as pool_note).
+cpu_note() {
+  local m pod c
+  for m in split single; do
+    if [[ "$m" == split ]]; then pod="$3"; else pod="$4"; fi
+    c="$(runtime_cpu "$pod")" || c="?"
+    echo "$1 $2 $m ${c:-?}" >> "$sd/evidence/n1/cpu.txt"
+  done
+}
+# cpu_summary <cpu.txt>: per phase and side, the periods the runtime
+# container ran out of CPU in, and for how long, between its "before" and
+# "after" lines.
+cpu_summary() {
+  awk '
+    function val(k,   i, a) { for (i = 4; i <= NF; i++) { split($i, a, "="); if (a[1] == k) return a[2] } return "" }
+    ($1 == "before" || $1 == "after") && NF >= 3 {
+      t[$1, $2, $3] = val("nr_throttled"); u[$1, $2, $3] = val("throttled_usec")
+      if ($1 == "after" && $3 == "split") order[++np] = $2
+    }
+    END {
+      for (i = 1; i <= np; i++) {
+        p = order[i]; line = line (i > 1 ? "; " : "") p ":"
+        for (k = 1; k <= 2; k++) {
+          m = (k == 1) ? "split" : "single"; sep = (k == 1) ? " " : ", "
+          if (t["before", p, m] == "" || t["after", p, m] == "") { line = line sep m " ?"; continue }
+          line = line sprintf("%s%s +%d periods (%.0f ms)", sep, m, t["after", p, m] - t["before", p, m], (u["after", p, m] - u["before", p, m]) / 1000)
+        }
+      }
+      print line
+    }' "$1"
+}
+# n1_quota <split pod> <single pod> <n> <cpu>...: the sandboxes' own limit,
+# seen directly. For each size, n cold creates on each side, each
+# sandbox's own counters read before its delete, with its toolbox_wait and
+# the periods the runtime container ran out in meanwhile. At 0.1 CPU (10 ms
+# in each 100 ms period, the size N1 timed until m1d-3) boots run out; at
+# N1's cold size they should not. Whether a boot's own limit or the runtime
+# container's made m1d-3's slow cold creates is what this shows. One line
+# per create to quota.txt; not graded.
+n1_quota() {
+  local n="$3" i m c pod other hdr bf code id tw before after rt
+  for c in "${@:4}"; do
+  for i in $(seq 1 "$n"); do
+    for m in split single; do
+      if [[ "$m" == split ]]; then pod="$1" other="$2"; else pod="$2" other="$1"; fi
+      api_cordon "$other"; api_uncordon "$pod"
+      [[ "$dry" == 1 ]] && continue
+      sleep 1
+      before="$(runtime_cpu "$pod")" || before=""
+      hdr="$(mktemp)"; bf="$(mktemp)"
+      gw_up || true
+      code="$(curl -sS -m 120 -D "$hdr" -o "$bf" -w '%{http_code}' -X POST -H "@$(auth_header)" -H 'Content-Type: application/json' \
+        -d "{\"runtime\":\"gvisor\",\"image\":\"$BUSYBOX\",\"cpu\":$c,\"memory_mb\":64,\"tags\":{\"m1-n1\":\"quota\"},\"env\":{\"LOGNAME\":\"root\"}}" \
+        "http://127.0.0.1:$gw_lport/v1/sandboxes" 2>/dev/null || true)"
+      id="$(jq -r '.id // ""' "$bf" 2>/dev/null || true)"
+      tw="$(tr -d '\r' < "$hdr" | grep -io 'toolbox_wait;dur=[0-9.]*' | cut -d= -f2 || true)"
+      after=""
+      if [[ -n "$id" ]]; then after="$(runtime_cpu "$pod" "$id")" || after=""; fi
+      rt="?"
+      if kv nr_throttled "$before" >/dev/null && kv nr_throttled "$after" >/dev/null; then
+        rt=$(( $(kv nr_throttled "$after") - $(kv nr_throttled "$before") ))
+      fi
+      echo "Q $m $i cpu=$c code=${code:-000} id=${id:-none} toolbox_wait=${tw:-?} box_periods=$(kv box.nr_periods "$after" || echo ?) box_throttled=$(kv box.nr_throttled "$after" || echo ?) box_cpu_usec=$(kv box.usage_usec "$after" || echo ?) runtime_throttled=$rt" >> "$sd/evidence/n1/quota.txt"
+      if [[ -n "$id" ]]; then api DELETE "/v1/sandboxes/$id" >/dev/null; fi
+      rm -f "$hdr" "$bf"
+    done
+  done
+  done
+  api_uncordon "$1"; api_uncordon "$2"
+}
+# quota_summary <quota.txt>: per size and side, how many boots ran out of
+# their own limit, toolbox_wait's median when they did and when not, and
+# the periods the runtime container ran out in across the probe.
+quota_summary() {
+  awk '
+    function val(k,   i, a) { for (i = 4; i <= NF; i++) { split($i, a, "="); if (a[1] == k) return a[2] } return "?" }
+    function med(a, n,   i, j, x) {
+      if (n == 0) return "-"
+      for (i = 2; i <= n; i++) { x = a[i]; for (j = i - 1; j >= 1 && a[j] > x; j--) a[j + 1] = a[j]; a[j + 1] = x }
+      return sprintf("%.1f", (n % 2) ? a[(n + 1) / 2] : (a[n / 2] + a[n / 2 + 1]) / 2)
+    }
+    $1 == "Q" && val("code") == "201" && val("toolbox_wait") != "?" && val("box_throttled") != "?" {
+      m = val("cpu") " CPU " $2
+      if (!(m in n)) keys[++nk] = m
+      n[m]++
+      if (val("box_throttled") + 0 > 0) tw_w[m, ++w[m]] = val("toolbox_wait") + 0
+      else tw_f[m, ++f[m]] = val("toolbox_wait") + 0
+      if (val("runtime_throttled") != "?") rt[m] += val("runtime_throttled")
+    }
+    END {
+      for (k = 1; k <= nk; k++) {
+        m = keys[k]
+        split("", x); for (j = 1; j <= w[m]; j++) x[j] = tw_w[m, j]; mw = med(x, w[m] + 0)
+        split("", x); for (j = 1; j <= f[m]; j++) x[j] = tw_f[m, j]; mf = med(x, f[m] + 0)
+        line = line (k > 1 ? "; " : "") sprintf("%s: %d of %d boots ran out of their own limit (toolbox_wait p50 %s ms), %d did not (%s ms); runtime container +%d periods", m, w[m] + 0, n[m], mw, f[m] + 0, mf, rt[m] + 0)
+      }
+      print line
+    }' "$1"
+}
 step_n1() {
   gate
+  [[ "${M1_N1_COLD_CPU:-1}" =~ ^[0-9]+(\.[0-9]+)?$ && "${M1_N1_QUOTA:-10}" =~ ^[0-9]+$ ]] ||
+    { result FAIL n1 "M1_N1_COLD_CPU must be a number and M1_N1_QUOTA a count; nothing ran"; return 0; }
   local out="$sd/evidence/n1" open=() p
   mkdir -p "$out"
   bench_up
   # One worker of each mode open; the rest take no new sandbox meanwhile.
-  open+=("$(workers_in split | sed -n 1p)" "$(workers_in single | sed -n 1p)")
+  open+=("$(workers_in split | sed -n 1p)")
+  open+=("$(pick_single "${open[0]}")")
   need n1 "${open[0]}" || return 0
   need n1 "${open[1]}" || return 0
   for p in $(worker_pods); do [[ " ${open[*]} " == *" $p "* ]] || api_cordon "$p"; done
-  echo "split ${open[0]} on $(machine_of "${open[0]}"); single ${open[1]} on $(machine_of "${open[1]}")" > "$out/sides.txt"
+  echo "split ${open[0]} on $(machine_of "${open[0]}") ($(zone_of "${open[0]}")); single ${open[1]} on $(machine_of "${open[1]}") ($(zone_of "${open[1]}"))" > "$out/sides.txt"
   : > "$out/bench.log"
+  : > "$out/cpu.txt"
+  : > "$out/quota.txt"
   local ph name ncold="${M1_N1_COLD:-40}" nwarm="${M1_N1_WARM:-120}" limit="${M1_N1_PHASE_WAIT:-1200}"
   for ph in "cold $ncold" "warm $nwarm" "burst ${M1_N1_BURST:-20}"; do
     name="${ph%% *}"
@@ -544,19 +695,28 @@ step_n1() {
         say "n1: the pools were not steady before $name (pool.txt)"
       pool_note "before $name, waited $(( $(now) - tw ))s" "${open[0]}" "${open[1]}"
     fi
+    cpu_note before "$name" "${open[0]}" "${open[1]}"
     # In the pod, in the background, into a file: a phase runs minutes, and
     # one long exec over this machine's link can drop. In a process group
     # of its own (set -m), its pid in /tmp/n1-<phase>.pid, for bench_stop.
     # shellcheck disable=SC2086
-    k -n m1-bench exec m1-bench -- env SPLIT_NODE="${open[0]}" SINGLE_NODE="${open[1]}" bash -c "set -m; nohup bash /bench/n1-bench.sh $ph > /tmp/n1-$name.log 2>&1 & echo \$! > /tmp/n1-$name.pid"
+    k -n m1-bench exec m1-bench -- env SPLIT_NODE="${open[0]}" SINGLE_NODE="${open[1]}" COLD_CPU="${M1_N1_COLD_CPU:-1}" bash -c "set -m; nohup bash /bench/n1-bench.sh $ph > /tmp/n1-$name.log 2>&1 & echo \$! > /tmp/n1-$name.pid"
     if ! wait_until "$limit" "N1 $name finished" bench_done "$name"; then
       say "n1: stopping phase $name before the next one; what it timed is graded"
       bench_stop "$name"
       api_uncordon "${open[0]}"; api_uncordon "${open[1]}"
     fi
+    cpu_note after "$name" "${open[0]}" "${open[1]}"
     pool_note "after $name" "${open[0]}" "${open[1]}"
     [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m1-bench exec m1-bench -- cat "/tmp/n1-$name.log" >> "$out/bench.log" 2>&1 || true
   done
+  # Evidence, not graded: was either runtime container short of CPU, and
+  # what a boot at 0.1 CPU meets (n1_quota).
+  if [[ "${M1_N1_QUOTA:-10}" -gt 0 ]]; then
+    n1_quota "${open[0]}" "${open[1]}" "${M1_N1_QUOTA:-10}" 0.1 "${M1_N1_COLD_CPU:-1}"
+    [[ "$dry" == 1 ]] || result INFO n1-quota "$(quota_summary "$out/quota.txt")"
+  fi
+  [[ "$dry" == 1 ]] || result INFO n1-runtime-cpu "$(cpu_summary "$out/cpu.txt")"
   for p in $(worker_pods); do [[ " ${open[*]} " == *" $p "* ]] || api_uncordon "$p"; done
   # --need: cold and warm must each have a verdict from at least half the
   # pairs asked for (n1-stats.py), so a log that lost a phase fails.
