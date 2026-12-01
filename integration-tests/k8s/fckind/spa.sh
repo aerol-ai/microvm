@@ -28,5 +28,28 @@ proof_spa() {
   rc=${PIPESTATUS[0]}
   # The first warm spawn that failed, in short.
   $k logs $pod -c agent 2>&1 | grep -m1 'vmm pool: spawn failed' | grep -o 'error=.*' | cut -c1-400 | sed 's/^/FCK   warm spawn: /'
+  [ "$rc" = 0 ] || spa_agent_log "$k" $pod
   if [ "$rc" = 0 ]; then say "RESULT PASS: SP-A in the worker pod"; else say "RESULT FAIL: SP-A in the worker pod"; fi
+}
+
+# spa_agent_log prints, after a failed verdict, what the agent logged about
+# the warm pool and the toolbox calls: how many lines of each kind and the
+# first two of each, so a run shows why without a second run (m2a-pod-1201b
+# showed 0 warm hits and 15-30 s first execs, and its console said neither
+# why). The span tells whether the log still covers the bench (kubelet
+# rotates a container's log).
+spa_agent_log() {
+  local k="$1" pod="$2" log pat n
+  log=$(mktemp)
+  $k logs "$pod" -c agent --tail=-1 >"$log" 2>&1 || true
+  say "agent log: $(wc -l <"$log" | tr -d ' ') lines, $(head -1 "$log" | grep -o 'time=[^ ]*' || echo 'time=?') to $(tail -1 "$log" | grep -o 'time=[^ ]*' || echo 'time=?')"
+  for pat in 'firecracker vmm pool enabled' 'vmm pool depth capped' 'vmm pool: refill tick' 'vmm pool: slot loaded' \
+    'vmm pool: spawn failed' 'refill skipped by tap capacity guard' 'warm pool hit' 'warm pool miss' 'warm pool skipped' \
+    'private-range deny list' 'toolbox tcp reachable' 'toolbox tcp not reachable' 'toolbox proxy failed' \
+    "read the TAP's MAC failed" 'post_resume send failed'; do
+    n=$(grep -c -F -- "$pat" "$log" || true)
+    say "agent log: ${n:-0} lines with \"$pat\""
+    grep -F -- "$pat" "$log" | head -2 | cut -c1-300 | sed 's/^/FCK   /'
+  done
+  rm -f "$log"
 }
