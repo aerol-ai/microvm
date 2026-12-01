@@ -251,7 +251,7 @@ class CreateOptions(TypedDict, total=False):
     # default (SB_CONTAINER_RUNTIME). Use "gvisor" for runsc-backed isolation
     # when running untrusted workloads. "kata" is reserved and rejected by the
     # API today. Not compatible with gpus.
-    runtime: Literal["docker", "gvisor", "kata", "firecracker", "wasm", "isolate"]
+    runtime: Literal["docker", "gvisor", "kata", "firecracker", "firecracker-nitro", "wasm", "isolate"]
     # Survival class across daemon restarts. Omit for the runtime default.
     durability: Literal["ephemeral", "passivatable", "durable"]
     # WASM module / isolate bundle reference. When runtime is wasm or isolate,
@@ -802,9 +802,9 @@ class SandboxData(TypedDict, total=False):
     failover: Failover
     # Container runtime this sandbox is running under. Empty string indicates
     # a pre-migration row that resolves to the host default at start time.
-    runtime: Literal["", "docker", "gvisor", "kata", "firecracker", "wasm", "isolate"]
-    # The hardware a VM runtime runs on: "kvm" for firecracker. Absent for
-    # runtimes that are not VMs.
+    runtime: Literal["", "docker", "gvisor", "kata", "firecracker", "firecracker-nitro", "wasm", "isolate"]
+    # The hardware a VM runtime runs on: "kvm" for firecracker, "nitro" for
+    # firecracker-nitro. Absent for runtimes that are not VMs.
     backend: str
     # How the create that made this sandbox started: "snapshot" (a
     # Firecracker VM the warm pool had already restored), "parked" (a

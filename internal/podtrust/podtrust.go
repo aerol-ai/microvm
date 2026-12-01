@@ -44,6 +44,17 @@ const (
 	// DefaultAdoptPort is the mTLS listener's port, next to the toolbox
 	// API's 2280.
 	DefaultAdoptPort = 2281
+	// LeasePath is the lease fence's renewal (eng review D17): POST a
+	// LeaseGrant, get a LeaseState back. Only on the mTLS listener, after
+	// the pod has proved who it is.
+	LeasePath = "/v1/pod/lease"
+	// LeaseEnv is the pod spec's setting that turns the fence on: the most
+	// one renewal may give, in milliseconds. A pod without it has no lease.
+	LeaseEnv = "SB_POD_LEASE_MS"
+	// MaxLease bounds LeaseEnv: a lease is seconds long (the cluster's
+	// ownership lease); anything past this is a mistake, refused on both
+	// sides.
+	MaxLease = time.Hour
 
 	// TokenAudience is the audience of the service-account token the pod
 	// proves itself with: a token for any other audience is refused.
@@ -71,6 +82,27 @@ var ErrNotThisWorker = errors.New("podtrust: the client certificate does not nam
 // service-account token, as the kubelet wrote it.
 type Identity struct {
 	Token string `json:"token"`
+}
+
+// LeaseGrant is one renewal of a pod's lease. Times are on the pod's own
+// clock (toolboxd's, in milliseconds), never the worker's: the worker maps
+// its own lease end onto it through a reading the pod sent earlier
+// (LeaseState). So a renewal that arrives late, or twice, never runs past
+// the end the worker meant. Boot names the toolboxd process the reading
+// came from; a grant for another one is not applied. A grant with no Boot
+// asks for a reading only.
+type LeaseGrant struct {
+	Boot    string `json:"boot,omitempty"`
+	UntilMs int64  `json:"until_ms,omitempty"`
+}
+
+// LeaseState is the pod's answer to a LeaseGrant: which toolboxd process
+// it is, its clock when it answered, and the end of its lease on that
+// clock (0: no grant yet).
+type LeaseState struct {
+	Boot    string `json:"boot"`
+	NowMs   int64  `json:"now_ms"`
+	UntilMs int64  `json:"until_ms"`
 }
 
 // KeyHash is the SHA-256 of a certificate's public key (its

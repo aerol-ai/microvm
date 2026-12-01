@@ -27,7 +27,9 @@ import (
 // before anything secret, the worker asks who this pod is (IdentityPath)
 // and checks the pod-bound service-account token it gets; then it pins
 // this listener's key and adopts the pod: the adopt call carries the
-// toolbox token and the env. The token-protected toolbox API is served on
+// toolbox token and the env. A fenced sandbox's lease is renewed on this
+// listener too, before the adopt and then while its worker owns it
+// (pod_lease.go). The token-protected toolbox API is served on
 // this listener only; the plain port answers /health and nothing else, so
 // no token ever crosses the network in clear.
 //
@@ -36,6 +38,8 @@ import (
 //	SB_POD_MODE=1          turns pod mode on
 //	SB_POD_WORKER          the node ID of the worker that made the pod
 //	SB_POD_ADOPT_PORT      the mTLS listener's port (podtrust.DefaultAdoptPort)
+//	SB_POD_LEASE_MS        set only for a fenced sandbox: the most one lease
+//	                       renewal may give (pod_lease.go)
 //
 // and mounts the worker CA (a ConfigMap) and the projected token at fixed
 // paths (podtrust.WorkerCADir, podtrust.TokenDir), which toolboxd reads and
@@ -43,7 +47,7 @@ import (
 // load them exits at once: the pod fails and its create with it, rather
 // than serving with no way to be adopted.
 
-var podEnvKeys = []string{"SB_POD_MODE", "SB_POD_WORKER", "SB_POD_ADOPT_PORT"}
+var podEnvKeys = []string{"SB_POD_MODE", "SB_POD_WORKER", "SB_POD_ADOPT_PORT", podtrust.LeaseEnv}
 
 // The fixed paths the pod spec mounts at. Variables only so tests, which
 // cannot write there, can point them elsewhere; nothing in production
@@ -60,6 +64,12 @@ type podModeConfig struct {
 	// sandboxID is the pod's own sandbox (SB_SANDBOX_ID); an adopt must
 	// name it. Empty for a pod parked with no sandbox yet.
 	sandboxID string
+	// lease is the most one lease renewal may give (podtrust.LeaseEnv);
+	// zero: the pod has no lease fence (pod_lease.go).
+	lease time.Duration
+	// exit ends toolboxd once its queued log lines are written (main:
+	// exitAfterLogs); nil is podExitFn.
+	exit func(code int)
 }
 
 // loadPodMode reads the pod-mode settings: nil when pod mode is off.
@@ -89,6 +99,13 @@ func loadPodMode(getenv func(string) string, readFile func(string) ([]byte, erro
 			return nil, fmt.Errorf("pod mode: SB_POD_ADOPT_PORT %q is not a port", p)
 		}
 		cfg.port = n
+	}
+	if v := strings.TrimSpace(getenv(podtrust.LeaseEnv)); v != "" {
+		ms, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || ms < 1 || time.Duration(ms)*time.Millisecond > podtrust.MaxLease {
+			return nil, fmt.Errorf("pod mode: %s %q is not a lease length in milliseconds (1 to %d)", podtrust.LeaseEnv, v, podtrust.MaxLease.Milliseconds())
+		}
+		cfg.lease = time.Duration(ms) * time.Millisecond
 	}
 	return cfg, nil
 }
@@ -122,8 +139,12 @@ type podAdopter struct {
 	// startCommand starts the held-back image command; once, on the first
 	// adopt.
 	startCommand func()
-	mu           sync.Mutex
-	started      sync.Once
+	// lease is the pod's lease fence (nil: it has none). With one, an
+	// adopt needs a live grant, so nothing of the sandbox runs without it.
+	lease *podLease
+
+	mu      sync.Mutex
+	started sync.Once
 }
 
 func (a *podAdopter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +166,9 @@ func (a *podAdopter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, errAdoptedElsewhere), errors.Is(err, errAdoptOtherSandbox):
 		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	case errors.Is(err, errAdoptNoLease):
+		http.Error(w, err.Error(), http.StatusPreconditionFailed)
 		return
 	case err != nil:
 		// Never the env or the token: sandboxenv's errors name neither.
@@ -172,6 +196,9 @@ func (a *podAdopter) adopt(frame readyproto.AdoptFrame) (ack readyproto.ReadySig
 	}
 	if a.sandboxID != "" && frame.SandboxID != a.sandboxID {
 		return ack, false, errAdoptOtherSandbox
+	}
+	if a.lease != nil && !a.lease.live() {
+		return ack, false, errAdoptNoLease
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -225,6 +252,9 @@ func podPlainHandler(api http.Handler) http.Handler {
 // startPodAdoptFn is startPodAdopt; tests replace it.
 var startPodAdoptFn = startPodAdopt
 
+// endPodSandboxFn is endPodSandbox; tests replace it.
+var endPodSandboxFn = endPodSandbox
+
 // startPodAdopt opens the mTLS adopt listener and serves it in the
 // background. It returns the address it listens on.
 func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api http.Handler) (net.Addr, error) {
@@ -236,10 +266,19 @@ func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api htt
 	if err != nil {
 		return nil, fmt.Errorf("pod mode: adopt listener: %w", err)
 	}
+	var lease *podLease
+	if cfg.lease > 0 {
+		exit := cfg.exit
+		if exit == nil {
+			exit = podExitFn
+		}
+		lease = newPodLease(cfg.lease, logger, func(reason string) { endPodSandboxFn(logger, reason, exit) })
+	}
 	adopter := &podAdopter{
 		srv:       srv,
 		logger:    logger,
 		sandboxID: cfg.sandboxID,
+		lease:     lease,
 		startCommand: func() {
 			srv.mu.RLock()
 			deferred := append([]string(nil), srv.deferredCmd...)
@@ -255,6 +294,12 @@ func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api htt
 	mux := http.NewServeMux()
 	mux.Handle(podtrust.AdoptPath, adopter)
 	mux.HandleFunc(podtrust.IdentityPath, serveIdentity)
+	if lease != nil {
+		mux.Handle(podtrust.LeasePath, lease)
+		if api != nil {
+			api = lease.guard(api)
+		}
+	}
 	if api != nil {
 		mux.Handle("/", api)
 	}
@@ -270,6 +315,10 @@ func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api htt
 			logger.Error("pod mode: adopt listener stopped", "error", err)
 		}
 	}()
-	logger.Info("pod mode: waiting to be adopted by the worker", "worker", cfg.worker, "port", cfg.port)
+	if lease != nil {
+		// Never stopped: the lease lives as long as this process.
+		go lease.run(nil, leaseCheckEvery(cfg.lease))
+	}
+	logger.Info("pod mode: waiting to be adopted by the worker", "worker", cfg.worker, "port", cfg.port, "lease", cfg.lease)
 	return ln.Addr(), nil
 }

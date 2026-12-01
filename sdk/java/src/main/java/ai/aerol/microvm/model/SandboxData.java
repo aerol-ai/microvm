@@ -65,7 +65,8 @@ public class SandboxData {
     public Failover failover;
     public String runtime = "";
     /**
-     * The hardware a VM runtime runs on: {@code "kvm"} for firecracker. Null
+     * The hardware a VM runtime runs on: {@code "kvm"} for firecracker,
+     * {@code "nitro"} for firecracker-nitro. Null
      * for runtimes that are not VMs.
      */
     public String backend;

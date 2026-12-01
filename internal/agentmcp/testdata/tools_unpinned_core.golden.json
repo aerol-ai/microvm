@@ -455,6 +455,7 @@
             "docker",
             "gvisor",
             "firecracker",
+            "firecracker-nitro",
             "wasm"
           ],
           "type": "string"

@@ -184,10 +184,19 @@ func (c *Client) GetPod(ctx context.Context, namespace, name string) (*Pod, erro
 // removes the object before the kubelet has stopped anything, and the
 // name is what keeps two copies of a sandbox apart.
 func (c *Client) DeletePod(ctx context.Context, namespace, name, uid string, grace time.Duration) error {
-	secs := int64(grace / time.Second)
-	if secs < 1 {
-		secs = 1
-	}
+	return c.deletePod(ctx, namespace, name, uid, max(int64(grace/time.Second), 1))
+}
+
+// ForceDeletePod removes a pod's object at once (grace 0), without waiting
+// for its kubelet to say its containers stopped. uid is a precondition as
+// in DeletePod. Only for a pod whose own lease fence has surely ended it
+// (lease.go retire): the name is what keeps two copies of a sandbox apart,
+// and this frees it.
+func (c *Client) ForceDeletePod(ctx context.Context, namespace, name, uid string) error {
+	return c.deletePod(ctx, namespace, name, uid, 0)
+}
+
+func (c *Client) deletePod(ctx context.Context, namespace, name, uid string, secs int64) error {
 	opts := map[string]any{
 		"apiVersion":         "v1",
 		"kind":               "DeleteOptions",

@@ -65,8 +65,14 @@ const (
 var nitroSysfsDir = "/sys/class/misc/nitro_enclaves"
 
 // nitroHold is one VM's share: its vCPUs, and the pool memory it takes
-// (memory, control page and device buffers).
-type nitroHold struct{ vcpus, memMiB int }
+// (memory, control page and device buffers). parked marks a parked VM's
+// share (nitro_park.go): it counts against every limit like any other, but
+// placement sees it as free, since a real create here ends a parked VM to
+// take it. A claim moves it to the sandbox (transfer), unparked.
+type nitroHold struct {
+	vcpus, memMiB int
+	parked        bool
+}
 
 type nitroBudget struct {
 	mu        sync.Mutex
@@ -171,6 +177,17 @@ func nitroPoolNeed(memMiB, devices int, confidential bool) int {
 // whether this call took the share: a second reserve for the same id takes
 // nothing, and its caller must not release the share it did not take.
 func (b *nitroBudget) reserve(id string, vcpus, needMiB int) (took bool, err error) {
+	return b.take(id, nitroHold{vcpus: vcpus, memMiB: needMiB})
+}
+
+// reserveParked is reserve for a parked VM (nitro_park.go): the same limits,
+// with the share marked parked.
+func (b *nitroBudget) reserveParked(id string, vcpus, needMiB int) (took bool, err error) {
+	return b.take(id, nitroHold{vcpus: vcpus, memMiB: needMiB, parked: true})
+}
+
+func (b *nitroBudget) take(id string, h nitroHold) (took bool, err error) {
+	vcpus, needMiB := h.vcpus, h.memMiB
 	if b == nil {
 		return false, nil
 	}
@@ -217,8 +234,65 @@ func (b *nitroBudget) reserve(id string, vcpus, needMiB int) (took bool, err err
 		}
 		return false, capacity.NewSlotPoolExhausted(pool)
 	}
-	b.held[id] = nitroHold{vcpus: vcpus, memMiB: needMiB}
+	b.held[id] = h
 	return true, nil
+}
+
+// fitsPastParked reports whether a share of vcpus and needMiB would fit
+// with every parked VM's share given back: whether ending parked VMs can
+// make room for it at all. It counts the PCIe slot steps the running VMs
+// would need, not the steps already taken (slots do not shrink until a
+// reboot), so in that one corner it can say yes where ending VMs will not
+// help; the create is then refused as without the pool.
+func (b *nitroBudget) fitsPastParked(vcpus, needMiB int) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loadLocked()
+	var used nitroHold
+	running := 0
+	for _, h := range b.held {
+		if !h.parked {
+			used.vcpus += h.vcpus
+			used.memMiB += h.memMiB
+			running++
+		}
+	}
+	switch {
+	case used.vcpus+vcpus > b.hostVcpus*nitroVcpusPerHostVcpu:
+		return false
+	case b.slotsTotal > 0 && running+1 > b.slotsTotal:
+		return false
+	case b.poolMiB > 0 && used.memMiB+needMiB+slotStepsMiB(running+1) > b.poolMiB:
+		return false
+	}
+	return true
+}
+
+// transfer moves a parked VM's share to the sandbox that claimed it, in one
+// step under the lock, so the share is never counted twice or not at all,
+// and unmarks it. It refuses when from holds nothing, or when to holds a
+// share already (a second create of the same sandbox): that share is not
+// this VM's to replace.
+func (b *nitroBudget) transfer(from, to string) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h, ok := b.held[from]
+	if !ok {
+		return fmt.Errorf("nitro budget: %s holds no share to hand over", from)
+	}
+	if _, taken := b.held[to]; taken {
+		return fmt.Errorf("nitro budget: %s holds a share already", to)
+	}
+	delete(b.held, from)
+	h.parked = false
+	b.held[to] = h
+	return nil
 }
 
 // adopt takes back the share of a VM that already runs (a restarted
@@ -288,16 +362,23 @@ func (d *Driver) nitroOutOfResources(sandboxID string, err error) error {
 // slotPool is the vCPU budget as a slot pool for placement: one slot per
 // sandbox vCPU, so a node with none left gets no Nitro creates. A node
 // with one left may still refuse a two-vCPU create; the cluster then tries
-// another, as for any capacity refusal.
+// another, as for any capacity refusal. Parked VMs' vCPUs count as free: a
+// real create here ends a parked VM to take them (nitro_park.go).
 func (b *nitroBudget) slotPool() capacity.SlotPool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	total := b.hostVcpus * nitroVcpusPerHostVcpu
+	used := 0
+	for _, h := range b.held {
+		if !h.parked {
+			used += h.vcpus
+		}
+	}
 	return capacity.SlotPool{
 		Name:     capacity.SlotPoolNitroVcpus,
 		Runtimes: []string{models.RuntimeFirecrackerNitro},
 		Total:    total,
-		Free:     max(total-b.usedLocked().vcpus, 0),
+		Free:     max(total-used, 0),
 	}
 }
 

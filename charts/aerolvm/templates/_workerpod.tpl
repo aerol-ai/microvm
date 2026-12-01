@@ -39,6 +39,16 @@ and no shared process namespace. */}}
 {{- fail (printf "worker.firecracker.nitroMode is direct or confidential, got %q" $nitroMode) }}
 {{- end }}
 {{- $nitro := and $root.Values.worker.firecracker.enabled (eq $fcBackend "nitro") }}
+{{- /* The Nitro parked pool (eng review D21): booted VMs kept per image and
+shape. Only a Nitro pool parks VMs; the chart's camelCase keys become the
+JSON SB_FIRECRACKER_NITRO_PARKED_POOL reads (sandboxd checks the values). */}}
+{{- $parked := list }}
+{{- range ($root.Values.worker.firecracker.nitroParkedPool | default list) }}
+{{- $parked = append $parked (dict "image" (toString (.image | default "")) "vcpus" (int .vcpus) "memory_mb" (int .memoryMB) "disk_gb" (int (.diskGB | default 0)) "count" (int .count)) }}
+{{- end }}
+{{- if and $parked (not $nitro) }}
+{{- fail "worker.firecracker.nitroParkedPool needs worker.firecracker.enabled and backend: nitro" }}
+{{- end }}
 {{- /* The V8 jail's chroots. In split the root helper links, mounts and
 removes in them, so they sit outside every folder the agent writes (the
 helper refuses a base inside one): /srv/isolate-jail, the base sandboxd
@@ -635,6 +645,10 @@ containers:
       - { name: SB_FIRECRACKER_BINARY, value: /opt/aerolvm/firecracker-nitro/firecracker }
       - { name: SB_JAILER_BINARY, value: /opt/aerolvm/firecracker-nitro/jailer }
       - { name: SB_FIRECRACKER_KERNEL, value: /opt/aerolvm/firecracker-nitro/bzImage }
+      {{- if $parked }}
+      # VMs booted ahead per image and shape; a create of one takes it.
+      - { name: SB_FIRECRACKER_NITRO_PARKED_POOL, value: {{ toJson $parked | quote }} }
+      {{- end }}
       {{- else }}
       - { name: SB_FIRECRACKER_KERNEL, value: /opt/aerolvm/firecracker/vmlinux }
       {{- end }}

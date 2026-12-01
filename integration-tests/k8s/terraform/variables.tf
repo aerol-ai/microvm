@@ -132,3 +132,39 @@ variable "teardown_at" {
   type        = string
   default     = ""
 }
+
+# --- M2 (b): Firecracker on AWS Nitro (nitro.tf) ----------------------------
+
+variable "nitro_count" {
+  description = "Machines in the Nitro node group, launched with Nitro Enclaves on. 0 (the default) makes no Nitro node group."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.nitro_count >= 0 && floor(var.nitro_count) == var.nitro_count
+    error_message = "nitro_count is a whole number, 0 or more."
+  }
+}
+
+variable "nitro_instance_type" {
+  # AWS Nitro Sandboxes run on M5-M9, C5-C9 and R5-R9 machines (Intel, AMD
+  # and Graviton), never on metal. AerolVM's Nitro Firecracker and guest
+  # kernel are x86_64 only for now, so Graviton (a "g" family) is left out.
+  # SP-B proved m7i.xlarge.
+  description = "The Nitro machines' type: an x86 M, C or R machine, generation 5 to 9, xlarge or bigger, not metal."
+  type        = string
+  default     = "m7i.xlarge"
+  validation {
+    condition     = can(regex("^[mcr][5-9]([a-fh-z][a-z]*)?\\.[0-9]*xlarge$", var.nitro_instance_type))
+    error_message = "nitro_instance_type must be an x86 M, C or R machine, generation 5 to 9, xlarge or bigger, not metal (for example m7i.xlarge)."
+  }
+}
+
+variable "nitro_mempool" {
+  description = "The Nitro memory pool on each Nitro machine, as <size>G@<NUMA node> (nitro_enclaves.mempool). Every Nitro VM's memory comes from it. 6G@0 holds 20 VMs of 256 MiB on an m7i.xlarge (SP-B)."
+  type        = string
+  default     = "6G@0"
+  validation {
+    condition     = can(regex("^[0-9]+[GM](@[0-9]+)?(,[0-9]+[GM](@[0-9]+)?)*$", var.nitro_mempool))
+    error_message = "nitro_mempool looks like 6G@0 (several NUMA nodes: 4G@0,4G@1)."
+  }
+}
