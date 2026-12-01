@@ -665,8 +665,10 @@ func TestFirecrackerThroughTheHelper(t *testing.T) {
 	c := hostClient(r)
 	ctx := callCtx(t)
 	v, err := c.Version(ctx, &rootdpb.VersionRequest{})
+	// It reads EnsureTapRequest.host_mac, and says so: the agent sends that
+	// field to no helper that does not.
 	if err != nil || !slices.Contains(v.GetHosts(), "firecracker") || !slices.Contains(v.GetFeatures(), rootdpb.FeatureEnsureTap) ||
-		!slices.Contains(v.GetFeatures(), rootdpb.FeatureMakeFilesystem) {
+		!slices.Contains(v.GetFeatures(), rootdpb.FeatureMakeFilesystem) || !v.GetTapHostMac() {
 		t.Fatalf("Version = %v, %v", v, err)
 	}
 	// A Firecracker spec on another kind is refused.
