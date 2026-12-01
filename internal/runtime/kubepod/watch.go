@@ -19,6 +19,9 @@ import (
 // no polling while a create or stop waits. While it is not (before the
 // first list, or while it reconnects), every read goes to the API server,
 // exactly as without a watch, so a stale view is never taken for the truth.
+// A watch that stays open but sends nothing, not even a bookmark, is ended
+// after watchIdleTimeout (client.go), and the view is not live until a new
+// one answers.
 //
 // The same stream gives the service its exit and start events
 // (events.go), as containerd's task events do.
@@ -165,7 +168,7 @@ func (c *podCache) replace(pods []Pod, rv string) {
 	}
 	for name, old := range c.pods {
 		if now, ok := next[name]; !ok || now.Metadata.UID != old.Metadata.UID {
-			c.removedLocked(old)
+			c.removedLocked(old, ok)
 		}
 	}
 	c.pods, c.rv, c.synced = next, rv, true
@@ -180,7 +183,7 @@ func (c *podCache) apply(ev WatchEvent) error {
 	switch ev.Type {
 	case "ADDED", "MODIFIED":
 		if old, ok := c.pods[p.Metadata.Name]; ok && old.Metadata.UID != p.Metadata.UID {
-			c.removedLocked(old)
+			c.removedLocked(old, true)
 		}
 		c.pods[p.Metadata.Name] = &p
 		c.observeLocked(&p, true)
@@ -188,7 +191,8 @@ func (c *podCache) apply(ev WatchEvent) error {
 		if old, ok := c.pods[p.Metadata.Name]; ok && old.Metadata.UID == p.Metadata.UID {
 			delete(c.pods, p.Metadata.Name)
 		}
-		c.removedLocked(&p)
+		_, newer := c.pods[p.Metadata.Name]
+		c.removedLocked(&p, newer)
 	case "BOOKMARK":
 	default:
 		return fmt.Errorf("kubepod: watch event of unknown type %q", ev.Type)
@@ -231,11 +235,20 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 
 // removedLocked records that p is gone. A sandbox seen running whose exit
 // was never seen (a pod removed by force, or on a node that went away)
-// exits now, with ExitLost, at the time its deletion was asked for.
-func (c *podCache) removedLocked(p *Pod) {
+// exits now, with ExitLost, stamped with the time its deletion was asked
+// for (deleteAskedAt).
+//
+// With newer, the view already holds a newer pod of p's name, so its
+// sandbox has started again since: the service made that pod, so it
+// already knows p's run is over, and p's exit is not published. It would
+// have no time (a pod that went between two lists was never seen being
+// deleted), and the service handles an exit with no time against the
+// sandbox's current run (internal/service/run_starts.go): it would stop
+// the newer one.
+func (c *podCache) removedLocked(p *Pod, newer bool) {
 	uid := p.Metadata.UID
-	if run := c.runs[uid]; run != nil && run.started && !run.ended {
-		c.publishLocked(eventOf(p, "die", ExitLost, p.Metadata.DeletionTimestamp))
+	if run := c.runs[uid]; run != nil && run.started && !run.ended && !newer {
+		c.publishLocked(eventOf(p, "die", ExitLost, deleteAskedAt(p)))
 	}
 	delete(c.runs, uid)
 	now := c.now()
@@ -245,6 +258,26 @@ func (c *podCache) removedLocked(p *Pod) {
 		}
 	}
 	c.gone[uid] = now
+}
+
+// deleteAskedAt is when p's deletion was asked for, or nil when p was not
+// seen being deleted. It is not DeletionTimestamp itself: the API server
+// sets that to the time the delete was asked for plus its grace period
+// (DeletionGracePeriodSeconds), the time by which the pod is due to be
+// gone, and a pod whose processes stop at once goes well before it. The
+// service tells an exit of an earlier run by its time being before the
+// current run's start (internal/service/run_starts.go), and a new pod of
+// the same name can be made as soon as this one is gone: stamped with
+// DeletionTimestamp, this exit could fall after that pod's start and be
+// taken for its exit. The time the delete was asked for is before the pod
+// went, so before any newer pod of its name started.
+func deleteAskedAt(p *Pod) *time.Time {
+	at := p.Metadata.DeletionTimestamp
+	if at == nil || p.Metadata.DeletionGracePeriodSeconds == nil {
+		return at
+	}
+	asked := at.Add(-time.Duration(*p.Metadata.DeletionGracePeriodSeconds) * time.Second)
+	return &asked
 }
 
 // sandboxStatus is the sandbox container's status, or nil before the
@@ -294,7 +327,12 @@ func (d *Driver) RunWatch(ctx context.Context) {
 		// The view goes live only once the server has answered the watch:
 		// while a new watch is still being opened (it may hang until its
 		// header timeout), reads go to the API server, never to a view
-		// that stopped changing when the last watch failed.
+		// that stopped changing when the last watch failed. The answer
+		// does not make the view current: what changed while no watch was
+		// open, or a 410, comes straight after it (Client.WatchPods), and
+		// reads in that moment see the view as the last watch left it. A
+		// watch that then sends nothing ends at the client's idle limit,
+		// and the view stops being live.
 		err := d.client.WatchPods(ctx, d.cfg.Namespace, d.selector(), d.cache.version(),
 			func() { d.cache.setLive(true) },
 			func(ev WatchEvent) error {
@@ -302,13 +340,20 @@ func (d *Driver) RunWatch(ctx context.Context) {
 				return d.cache.apply(ev)
 			})
 		d.cache.setLive(false)
+		if delivered {
+			// The stream worked: a failure now starts the backoff over.
+			retry = d.retryMin
+		}
 		switch {
 		case ctx.Err() != nil:
 			return
 		case isGone(err):
-			// The version is too old to resume from: list again.
+			// The version is too old to resume from: list again, after the
+			// same backoff as a reconnect. A server that answered every
+			// watch with 410 would otherwise get a list and a watch from
+			// every worker every retryMin.
 			relist = true
-			retry = d.retryAfter(ctx, d.retryMin)
+			retry = d.retryAfter(ctx, retry)
 			continue
 		case err == nil && (delivered || time.Since(began) >= d.shortWatch):
 			// The server's own end of a watch: resume at once.
@@ -320,9 +365,6 @@ func (d *Driver) RunWatch(ctx context.Context) {
 			// watch at once would otherwise get thousands of requests a
 			// second.
 			err = errShortWatch
-		}
-		if delivered {
-			retry = d.retryMin
 		}
 		if code, _ := apiCode(err); code == http.StatusForbidden || code == http.StatusUnauthorized {
 			d.logger.Error("kubepod: this worker may not watch pods in the sandbox namespace; check its Role", "error", err)

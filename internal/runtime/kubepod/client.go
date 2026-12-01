@@ -15,6 +15,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +30,9 @@ type Client struct {
 	// watchHTTP has the same transport and no overall timeout: a watch
 	// streams for minutes. Each watch bounds itself (WatchPods).
 	watchHTTP *http.Client
+	// watchIdle ends a watch stream that sends nothing for this long
+	// (watchIdleTimeout; tests shrink it).
+	watchIdle time.Duration
 }
 
 // NewClient is a Client for the API server at host (https://name:port).
@@ -42,7 +46,7 @@ func NewClient(host string, token func() (string, error), hc *http.Client) *Clie
 	if hc.Timeout == 0 {
 		hc.Timeout = callTimeout
 	}
-	return &Client{host: strings.TrimRight(host, "/"), token: token, http: hc, watchHTTP: watch}
+	return &Client{host: strings.TrimRight(host, "/"), token: token, http: hc, watchHTTP: watch, watchIdle: watchIdleTimeout}
 }
 
 // callTimeout bounds one call other than a watch.
@@ -243,16 +247,45 @@ type WatchEvent struct {
 
 // watchSeconds is how long the API server keeps one watch open before it
 // ends it; the caller then watches again from the last version it saw.
-// Short enough that a connection a network silently dropped is found.
 const watchSeconds = 300
+
+// watchIdleTimeout ends a watch stream that has sent nothing, not even a
+// bookmark, for this long; the caller then opens a new one. A stream can
+// stay open and go silent: the API server it reached went away (one of an
+// HA control plane), or a network cut the open connection while new ones
+// still work. Neither side closes it, so without this limit the caller's
+// view would stay live, and stale, until the read deadline (watchSeconds
+// plus 30 s) ran out.
+//
+// Why 90 s: the API server's watch cache sends a watch that asked for
+// bookmarks (allowWatchBookmarks) one about every minute when nothing
+// changes, and one just before timeoutSeconds ends it, so a healthy stream
+// is never silent for much over 60 s. 90 s leaves 30 s for a busy API
+// server to be late, and is the longest a silent stream keeps the view
+// live: well inside a create's wait (StartTimeout, 3 min by default). A
+// stop's wait (StopTimeout, 1 min) that began in the first 30 s of a
+// silence can still run out; its delete was sent, so a retry finds the
+// pod gone. A watch served without the watch cache may send no bookmarks;
+// on a quiet namespace that only means a new watch every 90 s, from the
+// last version seen, which loses nothing.
+const watchIdleTimeout = 90 * time.Second
+
+// errWatchIdle is a watch stream ended because it sent nothing for the
+// client's idle limit.
+var errWatchIdle = errors.New("kubepod: the pod watch sent nothing for too long; opening a new one")
 
 // WatchPods watches the pods in namespace that match selector, from
 // resourceVersion, and calls fn for each event in order. opened, when set,
 // is called once the server has answered the watch (status 2xx), before
-// any event: only from then on is the stream current. It returns nil when
-// the server ends the watch, the error fn returns, or the stream's error.
-// An expired version is an *APIError with Code 410 (isGone): the caller
-// must list again.
+// any event. That answer says only that the server took the watch, not
+// that the caller's view is current: a watch resumed from an old version
+// first replays what changed since then, and a version the server no
+// longer keeps comes as a 2xx followed by an ERROR event (410). Both come
+// straight after the answer, so a view kept from the events is behind for
+// that moment. It returns nil when the server ends the watch, the error
+// fn returns, errWatchIdle when the stream sent nothing for the client's
+// idle limit (watchIdleTimeout), or the stream's error. An expired version
+// is an *APIError with Code 410 (isGone): the caller must list again.
 func (c *Client) WatchPods(ctx context.Context, namespace, selector, resourceVersion string, opened func(), fn func(WatchEvent) error) error {
 	q := url.Values{}
 	q.Set("watch", "1")
@@ -277,6 +310,16 @@ func (c *Client) WatchPods(ctx context.Context, namespace, selector, resourceVer
 	if resp.StatusCode/100 != 2 {
 		return apiErrorOf(http.MethodGet, path, resp)
 	}
+	// The header timeout covers only the opening; from here the stream is
+	// bounded by the idle limit, re-armed by every event, bookmarks too.
+	// Ending the context is what cuts a read that is waiting on a silent
+	// connection.
+	var idled atomic.Bool
+	idle := time.AfterFunc(c.watchIdle, func() {
+		idled.Store(true)
+		cancel()
+	})
+	defer idle.Stop()
 	if opened != nil {
 		opened()
 	}
@@ -290,8 +333,12 @@ func (c *Client) WatchPods(ctx context.Context, namespace, selector, resourceVer
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
+			if idled.Load() {
+				return fmt.Errorf("%w (%s): %s", errWatchIdle, c.watchIdle, path)
+			}
 			return fmt.Errorf("kubepod: watch %s: %w", path, err)
 		}
+		idle.Reset(c.watchIdle)
 		if raw.Type == "ERROR" {
 			var st struct {
 				Code    int    `json:"code"`
