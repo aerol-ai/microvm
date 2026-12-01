@@ -87,7 +87,9 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
-      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+      # fsGroup: the token Secret's files are owned by root; without it the
+      # bench (uid 65532) cannot read its own token and exits at once.
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
       containers:
         - name: bench
           image: public.ecr.aws/docker/library/python:3.12-slim
@@ -106,7 +108,7 @@ spec:
             - { name: work, mountPath: /work }
       volumes:
         - { name: bench, configMap: { name: spa-bench } }
-        - { name: token, secret: { secretName: spa-token, defaultMode: 0400 } }
+        - { name: token, secret: { secretName: spa-token, defaultMode: 0440 } }
         - { name: work, emptyDir: {} }
 EOF
 echo "SPA-POD bench Job started in namespace $ns against $api (leg $leg)"
@@ -120,7 +122,11 @@ for _ in $(seq 1 $((timeout_min * 6 + 30))); do
 done
 echo "SPA-POD Job ended (succeeded/failed: ${state:-unknown}) on node $(k -n "$ns" get pods -l app=spa-bench -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || echo unknown)"
 logs="$(k -n "$ns" logs job/spa-bench --tail=-1 2>/dev/null || true)"
-grep '^SPA ' <<<"$logs" || echo "SPA-POD the bench printed no SPA lines"
+if ! grep '^SPA ' <<<"$logs"; then
+  echo "SPA-POD the bench printed no SPA lines; its last lines:"
+  # The bench never prints the token; its last lines say why it stopped.
+  tail -15 <<<"$logs" | sed 's/^/SPA-POD   /'
+fi
 verdicts="$(grep -c '^SPA VERDICT ' <<<"$logs" || true)"
 failed="$(grep '^SPA VERDICT ' <<<"$logs" | grep -vc -- '-> PASS$' || true)"
 if [[ "$verdicts" -ge 2 && "$failed" -eq 0 ]]; then

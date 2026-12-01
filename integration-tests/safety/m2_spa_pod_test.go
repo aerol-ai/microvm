@@ -132,6 +132,20 @@ func TestSPAPodRunsTheBenchInAJob(t *testing.T) {
 	if pod["automountServiceAccountToken"] != false || pod["hostNetwork"] != nil || at(pod, "securityContext", "runAsNonRoot") != true {
 		t.Errorf("the bench pod is not a plain unprivileged pod: %v", pod)
 	}
+	// The token Secret's files are owned by root: the bench user can read
+	// its token only through the pod's fsGroup and a group-readable mode
+	// (live run m2a-pod-1201 failed at once without them).
+	if at(pod, "securityContext", "fsGroup") != at(pod, "securityContext", "runAsUser") || at(pod, "securityContext", "fsGroup") == nil {
+		t.Errorf("the bench pod has no fsGroup matching its user, so it cannot read its token: %v", pod["securityContext"])
+	}
+	for _, v := range pod["volumes"].([]any) {
+		vol := v.(map[string]any)
+		if vol["name"] == "token" {
+			if mode := at(vol, "secret", "defaultMode"); mode != 0o440 && mode != 288 {
+				t.Errorf("the token volume's mode is %v, want 0440 (group-readable)", mode)
+			}
+		}
+	}
 	c := pod["containers"].([]any)[0].(map[string]any)
 	if at(c, "securityContext", "allowPrivilegeEscalation") != false || at(c, "securityContext", "readOnlyRootFilesystem") != true {
 		t.Errorf("the bench container's securityContext is %v", c["securityContext"])
@@ -156,9 +170,10 @@ func TestSPAPodRunsTheBenchInAJob(t *testing.T) {
 
 func TestSPAPodFailsUnlessEveryVerdictPasses(t *testing.T) {
 	for name, tc := range map[string]struct{ state, logs, want string }{
-		"a failed verdict": {"1/", strings.Replace(spaPodPass, "75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS", "140.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL", 1), "SPA-POD FAIL: 2 verdicts, 1 not PASS"},
-		"one verdict":      {"1/", "SPA VERDICT pause/resume: ... -> PASS\n", "SPA-POD FAIL: 1 verdicts, 0 not PASS"},
-		"the Job failed":   {"/1", "", "SPA-POD the bench printed no SPA lines"},
+		"a failed verdict":           {"1/", strings.Replace(spaPodPass, "75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS", "140.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL", 1), "SPA-POD FAIL: 2 verdicts, 1 not PASS"},
+		"one verdict":                {"1/", "SPA VERDICT pause/resume: ... -> PASS\n", "SPA-POD FAIL: 1 verdicts, 0 not PASS"},
+		"the Job failed":             {"/1", "", "SPA-POD the bench printed no SPA lines"},
+		"the Job failed, saying why": {"/1", "Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/token/pat'\n", "SPA-POD   PermissionError: [Errno 13] Permission denied"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := runSPAPod(t, tc.state, tc.logs, spaPodArgs...)
