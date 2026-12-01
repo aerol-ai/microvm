@@ -222,12 +222,16 @@ func main() {
 	}
 
 	// Never blocks on a stuck console (logsink.go).
-	logger := newAgentLogger(os.Stdout)
+	// Every exit from here on goes through exitAfterLogs, or the line that
+	// says why toolboxd stopped is lost in the queue.
+	logger, logs := newAgentLogger(os.Stdout)
+	defer logs.Flush(logExitWait) // a normal return from main
 
 	// The init of a snapshot export helper VM, not a sandbox's agent
 	// (export_helper.go).
 	if exportHelperRequested(os.Getpid(), os.Getenv) {
-		os.Exit(runExportHelper(logger))
+		exitAfterLogs(logs, runExportHelper(logger))
+		return
 	}
 
 	srv := &server{
@@ -269,7 +273,8 @@ func main() {
 	ln, err := netListenFn("tcp", addr)
 	if err != nil {
 		logger.Error("toolboxd listen failed", "error", err)
-		os.Exit(1)
+		exitAfterLogs(logs, 1)
+		return
 	}
 
 	// Snapshot identity fields before the parked handshake goroutine exists:
@@ -341,7 +346,7 @@ func main() {
 	logger.Info("toolboxd listening", "addr", addr, "sandbox_id", listeningID, "version", version.Version)
 	if err := serveHTTPFn(httpServer, ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("toolboxd failed", "error", err)
-		os.Exit(1)
+		exitAfterLogs(logs, 1)
 	}
 }
 
