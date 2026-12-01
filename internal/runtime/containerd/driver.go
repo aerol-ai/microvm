@@ -144,8 +144,8 @@ type Driver struct {
 	// imageUsers caches what the helper resolved images' users to
 	// (split_create.go).
 	imageUsers imageUserCache
-	// imageConfigs caches the image configs split creates read
-	// (split_create.go).
+	// imageConfigs caches what split creates use of image configs, bounded
+	// in entries and bytes (split_create.go).
 	imageConfigs imageConfigCache
 	// cgroupMarker marks a started sandbox's group for F10 through the
 	// root helper in privilege mode split (SetCgroupMarker); nil in single

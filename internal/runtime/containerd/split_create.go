@@ -74,6 +74,13 @@ var errSplitSnapshotExists = errors.New("the container's snapshot already exists
 // of its own. It returns the lease's context, which the container's create
 // must use, and the lease's end (nothing to do for ctx's own lease). Tests
 // replace it.
+//
+// A cold create makes no lease of its own here only because containerd's
+// Client.WithLease (client/lease.go) returns ctx as it is, with a no-op end,
+// when ctx already names a lease; with no lease on ctx it makes one, with a
+// 24 hour expiry. A containerd client that stopped reusing the context's
+// lease would bring the extra lease create and delete back, not break the
+// create.
 var prepareSplitSnapshotFn = func(ctx context.Context, client *Client, key, parent string) (context.Context, func(context.Context) error, error) {
 	raw := client.Raw()
 	if raw == nil {
@@ -102,22 +109,28 @@ func withPreparedSnapshot(key string) cntr.NewContainerOpts {
 
 // splitCreate is what a split create's one helper call made for it.
 type splitCreate struct {
-	files  *rootdpb.SandboxFilePaths
-	user   *rootdpb.ImageUserAnswer
+	files *rootdpb.SandboxFilePaths
+	user  *rootdpb.ImageUserAnswer
+	// config is the image config as a split create uses it: only its user,
+	// env, entrypoint, command and working folder (splitConfig).
 	config ocispec.Image
 	// ready is the agent's ready socket, bound before the call named it.
 	ready *dockerpkg.ReadyListener
 	// parkSocket is a warm-pool slot's park socket, named in the helper's
 	// folder (createParts.Park); "" for any other create.
 	parkSocket string
-	// leaseCtx carries the snapshot's lease, for the container's create;
-	// done ends the lease once the container holds the snapshot.
+	// leaseCtx carries the lease the snapshot was prepared under, for the
+	// container's create: the create's image lease, or one the prepare made
+	// for the snapshot alone when ctx had none (a park). done ends that
+	// lease once the container holds the snapshot; it does nothing for the
+	// image lease, which the container keeps.
 	leaseCtx context.Context
 	done     func(context.Context) error
 }
 
-// release ends the snapshot's lease; the container holds the snapshot by
-// then, or the create's undo removes it.
+// release ends the lease the prepare made for the snapshot, if it made one
+// (done); the container holds the snapshot by then, or the create's undo
+// removes it. The image lease is the create's to keep or delete.
 func (s *splitCreate) release(ctx context.Context) {
 	if s != nil && s.done != nil {
 		_ = s.done(context.WithoutCancel(ctx))
@@ -126,27 +139,25 @@ func (s *splitCreate) release(ctx context.Context) {
 }
 
 // prepareSplitCreate does a split create's root work before its container
-// (above). On error it leaves nothing behind: the snapshot it prepared,
-// its lease, the ready socket and the helper's files go. A snapshot that
-// was there already is errSplitSnapshotExists, and stays: it is another
-// create's.
+// (above). The snapshot is prepared under the lease ctx carries (a cold
+// create's image lease), or under a lease of its own when ctx has none (a
+// park). On error it leaves nothing behind: the snapshot it prepared, the
+// lease it made for it if any, the ready socket and the helper's files go;
+// a lease ctx carried is the caller's to delete. A snapshot that was there
+// already is errSplitSnapshotExists, and stays: it is another create's.
 func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image cntr.Image, sandboxID, toolboxToken string,
 	req createParts) (_ *splitCreate, err error) {
 	// The four steps' own stages, back to back (containerd_split_prepare is
 	// their sum). Boot-path (pr-review §2): a timer read and a RecordStage
 	// per step, and nothing at all for a create nobody times (a park).
 	clock := createtiming.StartClock(ctx)
-	cfgDigest, cfg, err := d.splitImageConfig(ctx, client, image)
+	cfg, err := d.splitImageConfig(ctx, client, image)
 	if err != nil {
 		return nil, fmt.Errorf("read image config: %w", err)
 	}
 	clock.Mark("containerd_split_config")
-	s := &splitCreate{config: cfg}
-	// The layers' chain ID from the config just read: image.RootFS would
-	// read the same config again, through the gate, for the same answer
-	// (containerd's images.RootFS is the config's rootfs.diff_ids).
-	parent := identity.ChainID(cfg.RootFS.DiffIDs).String()
-	if s.leaseCtx, s.done, err = prepareSplitSnapshotFn(ctx, client, sandboxID, parent); err != nil {
+	s := &splitCreate{config: cfg.config}
+	if s.leaseCtx, s.done, err = prepareSplitSnapshotFn(ctx, client, sandboxID, cfg.parent); err != nil {
 		if errdefs.IsAlreadyExists(err) {
 			return nil, errSplitSnapshotExists
 		}
@@ -187,8 +198,8 @@ func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image c
 		}
 	}
 	clock.Mark("containerd_split_ready")
-	user := cfg.Config.User
-	cacheKey := cfgDigest + "\x00" + user
+	user := cfg.config.Config.User
+	cacheKey := cfg.digest + "\x00" + user
 	cached, haveUser := d.imageUsers.get(cacheKey)
 	called = true
 	resp, err := d.containerCall(ctx, sandboxID, nonce, runscConfigFor(req.OCIRuntime, req.Restore), func(p *rootdpb.PrepareSandboxRequest) {
@@ -234,54 +245,57 @@ type createParts struct {
 	Park bool
 }
 
-// splitImageConfig is readSplitImageConfig through the agent's cache, by
-// the image's target digest. An index or manifest is content-addressed, so
-// the config it names for this client's platform never changes: a create
-// of an image this agent has created before reads none of the image's
-// blobs, which in split mode are six calls through the gate (the index,
-// the manifest and the config, each an Info and a Read). A tag moved to
-// another image has another target digest. Callers never change the
-// config they get, which other creates share (withImageConfigAnswer,
-// imageCommandOf).
-func (d *Driver) splitImageConfig(ctx context.Context, client *Client, image cntr.Image) (string, ocispec.Image, error) {
+// splitImageConfig is what a split create uses of image's config
+// (splitConfig), through the agent's cache, by the image's target digest.
+// An index or manifest is content-addressed, so the config it names for
+// this client's platform never changes: a create of an image this agent
+// has created before reads none of the image's blobs, which in split mode
+// are six calls through the gate (the index, the manifest and the config,
+// each an Info and a Read). A tag moved to another image has another
+// target digest. A config stored larger than maxCachedConfigBytes is read
+// on every create, as before the cache: the image's author picks its size
+// (history and labels have no limit). Callers never change the config they
+// get, which other creates share (withImageConfigAnswer, imageCommandOf).
+func (d *Driver) splitImageConfig(ctx context.Context, client *Client, image cntr.Image) (splitConfig, error) {
 	key := image.Target().Digest
 	if c, ok := d.imageConfigs.get(key); ok {
-		return c.digest, c.config, nil
+		return c, nil
 	}
-	cfgDigest, cfg, err := readSplitImageConfig(ctx, client, image)
+	cfgDigest, cfg, stored, err := readSplitImageConfig(ctx, client, image)
 	if err != nil {
-		return "", cfg, err
+		return splitConfig{}, err
 	}
-	if key != "" {
-		d.imageConfigs.put(key, splitConfig{digest: cfgDigest, config: cfg})
+	c := trimSplitConfig(cfgDigest, cfg)
+	if key != "" && stored <= maxCachedConfigBytes {
+		d.imageConfigs.put(key, c)
 	}
-	return cfgDigest, cfg, nil
+	return c, nil
 }
 
 // readSplitImageConfig reads image's config once, for the whole split
 // create: its digest (the agent's image-user cache key), its USER, its
 // layers' diff IDs (the snapshot's parent) and what withImageConfigAnswer
-// sets.
-func readSplitImageConfig(ctx context.Context, client *Client, image cntr.Image) (string, ocispec.Image, error) {
+// sets; and the size of the stored config, in bytes.
+func readSplitImageConfig(ctx context.Context, client *Client, image cntr.Image) (string, ocispec.Image, int, error) {
 	var cfg ocispec.Image
 	desc, err := image.Config(ctx)
 	if err != nil {
-		return "", cfg, err
+		return "", cfg, 0, err
 	}
 	if !images.IsConfigType(desc.MediaType) {
-		return "", cfg, fmt.Errorf("unknown image config media type %s", desc.MediaType)
+		return "", cfg, 0, fmt.Errorf("unknown image config media type %s", desc.MediaType)
 	}
 	if client == nil || client.contentProvider() == nil {
-		return "", cfg, errors.New("content store unavailable")
+		return "", cfg, 0, errors.New("content store unavailable")
 	}
 	body, err := content.ReadBlob(ctx, client.contentProvider(), desc)
 	if err != nil {
-		return "", cfg, err
+		return "", cfg, 0, err
 	}
 	if err := json.Unmarshal(body, &cfg); err != nil {
-		return "", cfg, err
+		return "", cfg, 0, err
 	}
-	return desc.Digest.String(), cfg, nil
+	return desc.Digest.String(), cfg, len(body), nil
 }
 
 // imageCommandOf is imageConfigCommand for a config already read.
@@ -354,21 +368,61 @@ func (c *imageUserCache) put(key string, a *rootdpb.ImageUserAnswer) {
 	c.m[key] = a
 }
 
-// splitConfig is one image's config as a split create reads it.
+// splitConfig is what a split create uses of an image's config, and
+// nothing else: the config's digest (the image user cache's key), its
+// layers' chain ID (the snapshot's parent; image.RootFS would read the
+// same config again, through the gate, for the same answer, since
+// containerd's images.RootFS is the config's rootfs.diff_ids), and its
+// user, env, entrypoint, command and working folder (withImageConfigAnswer,
+// imageCommandOf). History, labels and the rest of the config are not
+// kept: their size is the image author's to pick.
 type splitConfig struct {
 	digest string
+	parent string
 	config ocispec.Image
 }
 
-// imageConfigCache is the agent's own cache of image configs, by image
-// target digest (splitImageConfig): a fixed bound, cleared when full. A
-// config is a few kilobytes, so the bound keeps it to a few megabytes.
-type imageConfigCache struct {
-	mu sync.Mutex
-	m  map[digest.Digest]splitConfig
+// trimSplitConfig keeps what a split create uses of cfg, in slices of its
+// own.
+func trimSplitConfig(digest string, cfg ocispec.Image) splitConfig {
+	c := cfg.Config
+	return splitConfig{digest: digest, parent: identity.ChainID(cfg.RootFS.DiffIDs).String(),
+		config: ocispec.Image{Config: ocispec.ImageConfig{User: c.User, WorkingDir: c.WorkingDir,
+			Env: slices.Clone(c.Env), Entrypoint: slices.Clone(c.Entrypoint), Cmd: slices.Clone(c.Cmd)}}}
 }
 
-const maxImageConfigs = 512
+// size is about the bytes an entry holds: its strings, and a string header
+// for each.
+func (c splitConfig) size() int {
+	n := len(c.digest) + len(c.parent) + len(c.config.Config.User) + len(c.config.Config.WorkingDir)
+	for _, list := range [][]string{c.config.Config.Env, c.config.Config.Entrypoint, c.config.Config.Cmd} {
+		for _, v := range list {
+			n += len(v) + 16
+		}
+	}
+	return n
+}
+
+// imageConfigCache is the agent's own cache of what split creates use of
+// image configs, by image target digest (splitImageConfig). It never holds
+// more than maxImageConfigs entries or maxImageConfigCacheBytes of them,
+// and is cleared when the next entry would pass either; no entry comes
+// from a config stored larger than maxCachedConfigBytes.
+type imageConfigCache struct {
+	mu    sync.Mutex
+	m     map[digest.Digest]splitConfig
+	bytes int
+}
+
+const (
+	maxImageConfigs = 512
+	// maxCachedConfigBytes: a config stored larger than this is read on
+	// every create, never cached. Most images' configs are a few
+	// kilobytes; ones with a long history or many labels are larger.
+	maxCachedConfigBytes = 64 << 10
+	// maxImageConfigCacheBytes bounds the whole cache.
+	maxImageConfigCacheBytes = 4 << 20
+)
 
 func (c *imageConfigCache) get(key digest.Digest) (splitConfig, bool) {
 	c.mu.Lock()
@@ -378,12 +432,21 @@ func (c *imageConfigCache) get(key digest.Digest) (splitConfig, bool) {
 }
 
 func (c *imageConfigCache) put(key digest.Digest, v splitConfig) {
+	n := v.size()
+	if n > maxImageConfigCacheBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.m == nil || len(c.m) >= maxImageConfigs {
-		c.m = map[digest.Digest]splitConfig{}
+	if old, ok := c.m[key]; ok {
+		c.bytes -= old.size()
+		delete(c.m, key)
+	}
+	if c.m == nil || len(c.m) >= maxImageConfigs || c.bytes+n > maxImageConfigCacheBytes {
+		c.m, c.bytes = map[digest.Digest]splitConfig{}, 0
 	}
 	c.m[key] = v
+	c.bytes += n
 }
 
 // helperHostFiles are the helper's host files as the spec builder takes

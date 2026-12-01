@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -62,7 +63,13 @@ func (noRootFSImage) RootFS(context.Context) ([]digest.Digest, error) {
 // layeredImage is an image whose config has cfg and these layers.
 func layeredImage(t *testing.T, cfg ocispec.ImageConfig, diffIDs []digest.Digest) (*countingProvider, noRootFSImage) {
 	t.Helper()
-	body, err := json.Marshal(ocispec.Image{Config: cfg, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: diffIDs}})
+	return wholeImage(t, ocispec.Image{Config: cfg, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: diffIDs}})
+}
+
+// wholeImage is an image whose config is full, as stored.
+func wholeImage(t *testing.T, full ocispec.Image) (*countingProvider, noRootFSImage) {
+	t.Helper()
+	body, err := json.Marshal(full)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +163,7 @@ func TestSplitImageConfigReadFailureIsNotCached(t *testing.T) {
 }
 
 // TestImageConfigCacheBound: the cache clears when full, as the image user
-// cache does, so it never holds more than maxImageConfigs configs.
+// cache does, so it never holds more than maxImageConfigs entries.
 func TestImageConfigCacheBound(t *testing.T) {
 	var c imageConfigCache
 	for i := range maxImageConfigs {
@@ -309,4 +316,135 @@ func TestSplitSnapshotUnderTheImageLease(t *testing.T) {
 			t.Fatalf("prepared under %q, own leases ended %d", *seen, r.snap.ended)
 		}
 	})
+}
+
+// bigHistory is image history of about n bytes: the image's author picks
+// its size, and containerd does not limit a config's.
+func bigHistory(n int) []ocispec.History {
+	line := strings.Repeat("x", 1024)
+	h := make([]ocispec.History, 0, n/1024+1)
+	for len(h)*1024 < n {
+		h = append(h, ocispec.History{CreatedBy: line})
+	}
+	return h
+}
+
+// TestSplitCreateDoesNotCacheABigConfig: a config stored larger than
+// maxCachedConfigBytes is read on every create, as before the cache, and
+// the creates still get its command, env and user.
+func TestSplitCreateDoesNotCacheABigConfig(t *testing.T) {
+	r := newSplitCreateRig(t)
+	provider, img := wholeImage(t, ocispec.Image{
+		Config:  ocispec.ImageConfig{User: "app", Entrypoint: []string{"/entry"}, Cmd: []string{"serve"}, Env: []string{"A=1"}},
+		RootFS:  ocispec.RootFS{Type: "layers", DiffIDs: []digest.Digest{digest.FromString("l1")}},
+		History: bigHistory(maxCachedConfigBytes + 1024),
+	})
+	if n := len(provider.blobs[img.configDesc.Digest]); n <= maxCachedConfigBytes {
+		t.Fatalf("the fixture's config is %d bytes, not over the limit", n)
+	}
+	r.tr.provider, r.tr.image = provider, img
+	for _, id := range []string{"sb-1", "sb-2"} {
+		if err := r.create(t, id, models.CreateSandboxRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		spec := r.specs.last(t)
+		if !slices.Equal(spec.Process.Args, []string{r.d.cfg.ToolboxMountPath, "/entry", "serve"}) || !slices.Contains(spec.Process.Env, "A=1") {
+			t.Fatalf("%s: args %q env %q", id, spec.Process.Args, spec.Process.Env)
+		}
+	}
+	if n := provider.count(); n != 2 {
+		t.Fatalf("two creates of a big config read it %d times, want 2", n)
+	}
+	if len(r.d.imageConfigs.m) != 0 || r.d.imageConfigs.bytes != 0 {
+		t.Fatalf("a big config was cached: %d entries, %d bytes", len(r.d.imageConfigs.m), r.d.imageConfigs.bytes)
+	}
+	if want := identity.ChainID([]digest.Digest{digest.FromString("l1")}).String(); !slices.Equal(r.snap.parents, []string{want, want}) {
+		t.Fatalf("parents %q", r.snap.parents)
+	}
+}
+
+// TestImageConfigCacheBytesBound: however large the entries, the cache
+// never holds more than maxImageConfigCacheBytes, its count of bytes is
+// the sum of its entries' sizes, and an entry put again is counted once.
+func TestImageConfigCacheBytesBound(t *testing.T) {
+	var c imageConfigCache
+	check := func(when string) {
+		t.Helper()
+		sum := 0
+		for _, v := range c.m {
+			sum += v.size()
+		}
+		if c.bytes != sum || c.bytes > maxImageConfigCacheBytes || len(c.m) > maxImageConfigs {
+			t.Fatalf("%s: counted %d bytes, entries hold %d, %d entries", when, c.bytes, sum, len(c.m))
+		}
+	}
+	// Entries as large as an uncached config allows: one env of almost
+	// maxCachedConfigBytes each.
+	big := strings.Repeat("v", maxCachedConfigBytes-64)
+	for i := range 3 * maxImageConfigCacheBytes / maxCachedConfigBytes {
+		c.put(digest.FromString(fmt.Sprint(i)), splitConfig{digest: fmt.Sprint(i), config: ocispec.Image{Config: ocispec.ImageConfig{Env: []string{"A=" + big}}}})
+		check(fmt.Sprintf("after put %d", i))
+	}
+	key := digest.FromString("again")
+	for range 3 {
+		c.put(key, splitConfig{digest: "again", config: ocispec.Image{Config: ocispec.ImageConfig{Env: []string{big}}}})
+		check("after a put of the same key")
+	}
+	// One entry larger than the whole cache is never kept.
+	c.put(digest.FromString("huge"), splitConfig{config: ocispec.Image{Config: ocispec.ImageConfig{Env: []string{strings.Repeat("v", maxImageConfigCacheBytes)}}}})
+	if _, ok := c.get(digest.FromString("huge")); ok {
+		t.Fatal("an entry larger than the cache was kept")
+	}
+	check("after a huge entry")
+}
+
+// TestTrimmedConfigAnswersAsTheWholeOne: a create gets the same spec,
+// command, user and snapshot parent from the trimmed config as from the
+// whole one; the trimmed one keeps no history or labels, and shares no
+// slice with the config it came from.
+func TestTrimmedConfigAnswersAsTheWholeOne(t *testing.T) {
+	layers := []digest.Digest{digest.FromString("l1"), digest.FromString("l2")}
+	for _, tc := range []struct {
+		name string
+		cfg  ocispec.ImageConfig
+	}{
+		{"all set", ocispec.ImageConfig{User: "1000:1000", Env: []string{"PATH=/bin", "A=1"}, Entrypoint: []string{"/entry", "-x"},
+			Cmd: []string{"serve"}, WorkingDir: "/srv", Labels: map[string]string{"big": strings.Repeat("l", 4096)},
+			ExposedPorts: map[string]struct{}{"80/tcp": {}}, StopSignal: "SIGTERM"}},
+		{"nothing set", ocispec.ImageConfig{}},
+		{"command only", ocispec.ImageConfig{Cmd: []string{"sh"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := ocispec.Image{Config: tc.cfg, RootFS: ocispec.RootFS{Type: "layers", DiffIDs: layers}, History: bigHistory(8 << 10)}
+			trim := trimSplitConfig("sha256:cfg", full)
+			if trim.parent != identity.ChainID(layers).String() || trim.digest != "sha256:cfg" {
+				t.Fatalf("parent %q digest %q", trim.parent, trim.digest)
+			}
+			if trim.config.History != nil || trim.config.Config.Labels != nil || trim.config.Config.ExposedPorts != nil || trim.config.RootFS.DiffIDs != nil {
+				t.Fatalf("the trimmed config kept more than a create uses: %+v", trim.config)
+			}
+			if trim.config.Config.User != tc.cfg.User || !slices.Equal(imageCommandOf(trim.config), imageCommandOf(full)) {
+				t.Fatalf("user %q command %q", trim.config.Config.User, imageCommandOf(trim.config))
+			}
+			u := &rootdpb.ImageUserAnswer{Uid: 1000, Gid: 1000}
+			spec := func(cfg ocispec.Image) *oci.Spec {
+				s := &oci.Spec{Process: &specs.Process{Env: []string{"OWN=1"}}, Linux: &specs.Linux{}}
+				if err := withImageConfigAnswer(cfg, u)(context.Background(), nil, &containers.Container{}, s); err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			want, got := spec(full), spec(trim.config)
+			if !slices.Equal(got.Process.Args, want.Process.Args) || !slices.Equal(got.Process.Env, want.Process.Env) ||
+				got.Process.Cwd != want.Process.Cwd || got.Process.User.UID != want.Process.User.UID {
+				t.Fatalf("trimmed spec %+v, whole %+v", got.Process, want.Process)
+			}
+			if len(tc.cfg.Env) > 0 {
+				trim.config.Config.Env[0] = "changed"
+				if tc.cfg.Env[0] == "changed" {
+					t.Fatal("the trimmed config shares its env with the whole one")
+				}
+			}
+		})
+	}
 }
