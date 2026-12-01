@@ -311,6 +311,10 @@ func TestConfigFromEnvRefuses(t *testing.T) {
 		{"V8 jitless that does not parse", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JITLESS": "x", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JITLESS"},
 		{"V8 pids that do not parse", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "x", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX"},
 		{"V8 groups with no pids limit", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "0", "SB_HOST_MEMORY_MB": "1"}, nil, "above 0"},
+		{"V8 groups with a negative pids limit", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "-1", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=-1: want a limit above 0"},
+		// pids.max is a uint32 in the helper: one past it would wrap to 0,
+		// which is no limit.
+		{"V8 pids limit past uint32", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_PIDS_MAX": "4294967296", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_PIDS_MAX=4294967296: want a limit above 0"},
 		{"the V8 chroots in the agent's folder", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_CHROOT_BASE": "/var/lib/sandboxd/jail", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_CHROOT_BASE"},
 		{"a relative V8 chroot base", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_JAIL_CHROOT_BASE": "jail", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_CHROOT_BASE"},
 		{"a relative workerd", map[string]string{"SB_ENABLE_ISOLATE": "true", "SB_ISOLATE_WORKERD_PATH": "workerd", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_WORKERD_PATH"},
