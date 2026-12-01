@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"expvar"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -40,6 +41,11 @@ func TestNitroParkedClaimOfTheLiveCheck(t *testing.T) {
 		t.Fatalf("the kit's body names a disk (%d); this test is about one that names none", req.DiskGB)
 	}
 	req.DiskGB = models.DefaultDiskGB // what the service's normalizeCreateRequest does
+	// What the service's NormalizeCreateImageDistribution does to a plain
+	// registry image (pinned by TestNormalizeGivesAPlainImageItsOwnRef in
+	// internal/service). With it, run m2-nitro-1202 skipped every claim as
+	// "registry": the key took the image's own name for a registry copy.
+	req.ImageDistributionMode, req.ImageRegistryRef = models.ImageDistributionExternalRegistry, req.Image
 
 	pf := newParkFixture(t, 4)
 	p := pf.park(t, entries...)
@@ -96,23 +102,40 @@ func TestNitroParkedSkipsSayWhy(t *testing.T) {
 }
 
 // The key's reasons, one per excluded field; a disk of 0 is the default.
+// A plain registry image as the service hands it over (its own name as
+// ImageRegistryRef) is served; a registry copy or a pinned digest is not.
 func TestNitroParkKeyOrReason(t *testing.T) {
 	base := models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 384}
 	if key, reason := nitroParkKeyOrReason(base); reason != "" || key.diskGB != models.DefaultDiskGB {
 		t.Fatalf("no disk: %+v %q, want disk %d", key, reason, models.DefaultDiskGB)
 	}
-	for want, edit := range map[string]func(*models.CreateSandboxRequest){
-		"no_image":       func(r *models.CreateSandboxRequest) { r.Image = " " },
-		"template":       func(r *models.CreateSandboxRequest) { r.TemplateID = "tpl" },
-		"registry":       func(r *models.CreateSandboxRequest) { r.Registry = &models.RegistryAuth{Username: "u"} },
-		"snapshot_image": func(r *models.CreateSandboxRequest) { r.Image = "aerolvm-snapshot/abc:latest" },
-		"overlay":        func(r *models.CreateSandboxRequest) { r.OverlaySizeGB = 1 },
-		"egress":         func(r *models.CreateSandboxRequest) { r.NetworkBlockAll = true },
+	for _, tc := range []struct {
+		name, want string
+		edit       func(*models.CreateSandboxRequest)
+	}{
+		{"plain registry image, as normalized", "", func(r *models.CreateSandboxRequest) {
+			r.ImageDistributionMode, r.ImageRegistryRef = models.ImageDistributionExternalRegistry, r.Image
+		}},
+		{"registry ref, no mode", "", func(r *models.CreateSandboxRequest) { r.ImageRegistryRef = r.Image }},
+		{"no image", "no_image", func(r *models.CreateSandboxRequest) { r.Image = " " }},
+		{"template", "template", func(r *models.CreateSandboxRequest) { r.TemplateID = "tpl" }},
+		{"registry credentials", "registry", func(r *models.CreateSandboxRequest) { r.Registry = &models.RegistryAuth{Username: "u"} }},
+		{"AOCR copy", "registry", func(r *models.CreateSandboxRequest) {
+			r.ImageDistributionMode, r.ImageRegistryRef = models.ImageDistributionAOCR, r.Image
+		}},
+		{"digest-pinned image", "registry", func(r *models.CreateSandboxRequest) {
+			// The tag no longer decides what runs.
+			r.Image = "alpine@sha256:" + strings.Repeat("a", 64)
+			r.ImageDistributionMode, r.ImageRegistryRef = models.ImageDistributionExternalRegistry, "alpine:3.20"
+		}},
+		{"snapshot image", "snapshot_image", func(r *models.CreateSandboxRequest) { r.Image = "aerolvm-snapshot/abc:latest" }},
+		{"overlay", "overlay", func(r *models.CreateSandboxRequest) { r.OverlaySizeGB = 1 }},
+		{"egress", "egress", func(r *models.CreateSandboxRequest) { r.NetworkBlockAll = true }},
 	} {
 		req := base
-		edit(&req)
-		if _, reason := nitroParkKeyOrReason(req); reason != want {
-			t.Errorf("reason %q, want %q", reason, want)
+		tc.edit(&req)
+		if _, reason := nitroParkKeyOrReason(req); reason != tc.want {
+			t.Errorf("%s: reason %q, want %q", tc.name, reason, tc.want)
 		}
 	}
 }
