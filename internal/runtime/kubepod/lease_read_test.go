@@ -40,12 +40,14 @@ func (r *readLoop) ownEnd() time.Time {
 	return r.lastRead.Add(r.lease)
 }
 
-// create runs Create while r's reads keep succeeding, as the service's own
-// reads do meanwhile, then marks a read just done. A 600 ms lease is short:
-// on a loaded CI runner Create alone outlasted it, and the first grant then
-// failed ("this worker's own lease has run out") before the code under test
-// ran. The tests time their reads from Create's return, so they still see
-// the same start.
+// create runs Create while r's reads keep succeeding, then marks a read just
+// done. A 600 ms lease is short: on a loaded CI runner Create alone outlasted
+// it, and the first grant then failed ("this worker's own lease has run out")
+// before the code under test ran. These tests are about renewals after
+// Create, and they time their reads from Create's return, so they still see
+// the same start. This is test scaffolding: in sandboxd a read moves the
+// lease end only on a worker that already holds a recreate-policy sandbox,
+// so a first create on an idle worker gets no such help.
 func (r *readLoop) create(t *testing.T, h *harness) {
 	t.Helper()
 	fresh := func() {
