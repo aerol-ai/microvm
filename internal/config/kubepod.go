@@ -94,6 +94,11 @@ func (c *Config) loadKubepod() error {
 	}
 	c.DockerDisabled = true
 	switch {
+	case c.EgressBlockPrivateByDefault:
+		// Checked against the host firewall before pod mode turned it off
+		// (config.go), so refused here: the cluster's NetworkPolicy keeps
+		// pods off private addresses in pod mode.
+		return fmt.Errorf("SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT=true cannot run in %s: it needs the host firewall", mode)
 	case c.PrivilegeMode == privmode.Split:
 		return fmt.Errorf("SB_PRIVILEGE_MODE=split cannot run in %s: there is no root helper to split off", mode)
 	case c.OwnershipLeaseFile != "":

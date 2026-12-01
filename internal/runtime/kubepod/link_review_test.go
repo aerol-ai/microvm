@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -204,5 +205,83 @@ func TestProofWaitsForToolboxdToListen(t *testing.T) {
 	start = time.Now()
 	if _, err := h2.d.proveWhenListening(context.Background(), addr, testID, "uid-1"); !errors.Is(err, syscall.ECONNREFUSED) || time.Since(start) > h2.d.listenWait+5*time.Second {
 		t.Fatalf("listenWait %s: %v after %s; want the refusal, once the wait is over", h2.d.listenWait, err, time.Since(start))
+	}
+}
+
+// Review of #1531: a running fenced pod's lease is renewed over its link,
+// so the link must not be dropped while the pod runs. A stop or a clean-up
+// whose delete does not land keeps it; two callers proving the same pod at
+// once share one link; and a link that is gone is proved again, with the
+// cluster's keys already known, even with the API server down.
+func TestARunningPodKeepsItsLink(t *testing.T) {
+	wl := &workerLease{}
+	wl.set(time.Now().Add(10*time.Second), true)
+	h := newLeaseHarness(t, 15*time.Second, wl)
+	if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
+		t.Fatal(err)
+	}
+	link := func() *podLink {
+		h.d.linkMu.Lock()
+		defer h.d.linkMu.Unlock()
+		return h.d.links[testID]
+	}
+	l := link()
+	h.f.setFail("DELETE ", 503, false)
+	if err := h.d.Stop(context.Background(), testID); err == nil {
+		t.Fatal("Stop with the delete refused succeeded")
+	}
+	h.d.undo(context.Background(), testID, h.currentUID(), false)
+	if link() != l {
+		t.Fatal("a failed stop or clean-up dropped the running pod's link")
+	}
+	h.f.setFail("DELETE ", 0, false)
+
+	// Two callers prove the same pod at once: one link wins and both use it.
+	h.d.forgetLink(testID)
+	var wg sync.WaitGroup
+	got := make([]*podLink, 4)
+	for i := range got {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			got[i], _ = h.d.link(context.Background(), testID, h.currentUID(), "127.0.0.1")
+		}(i)
+	}
+	wg.Wait()
+	for i := range got {
+		if got[i] == nil || got[i] != link() {
+			t.Fatalf("caller %d got link %p, the cached one is %p", i, got[i], link())
+		}
+	}
+
+	// The link is gone and the API server is down: the renewal proves the
+	// pod again with the keys it already holds, and grants.
+	h.d.renewAll(context.Background(), 5*time.Second)() // a list, while the API server is up
+	h.d.forgetLink(testID)
+	h.f.setFail("GET ", 503, false)
+	grants := len(h.tb.grants())
+	h.d.renewAll(context.Background(), 5*time.Second)()
+	if len(h.tb.grants()) <= grants || link() == nil {
+		t.Fatalf("grants %d → %d, link %v: the pod was not proved again and renewed", grants, len(h.tb.grants()), link() != nil)
+	}
+}
+
+// Only a refused connection is tried again: a pod that answers but fails
+// its proof is asked once.
+func TestAFailedProofIsNotRetried(t *testing.T) {
+	h := newHarness(t)
+	h.tb.identity = func() string {
+		return h.tokenFor(h.currentUID(), func(c map[string]any) {
+			c["kubernetes.io"].(map[string]any)["pod"] = map[string]any{"name": "sb-ffffffffffffffff", "uid": "uid-x"}
+		})
+	}
+	h.d.listenWait = 5 * time.Second
+	start := time.Now()
+	_, err := h.d.proveWhenListening(context.Background(), "127.0.0.1:"+strconv.Itoa(h.tb.port), testID, "uid-1")
+	if !errors.Is(err, ErrNotThisPod) || time.Since(start) > 2*time.Second {
+		t.Fatalf("a failed proof = %v after %s; want ErrNotThisPod at once", err, time.Since(start))
+	}
+	if calls, _, _ := h.tb.snapshot(); countOf(calls, podtrust.IdentityPath) != 1 {
+		t.Fatalf("identity asked %d times, want once", countOf(calls, podtrust.IdentityPath))
 	}
 }

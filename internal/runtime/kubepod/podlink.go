@@ -22,6 +22,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/podtrust"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/readyproto"
+	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
 
 // The worker's channel to one pod (M4 PR 4). The first connection to a
@@ -86,14 +87,24 @@ func (d *Driver) link(ctx context.Context, name, uid, ip string) (*podLink, erro
 		uid:  uid,
 		base: "https://" + addr,
 		client: &http.Client{Transport: httpsOnly{next: &http.Transport{
-			TLSClientConfig:     podtrust.PinnedClientConfig(d.cfg.ClientCertificate, key),
-			DialContext:         (&net.Dialer{Timeout: linkDialTimeout}).DialContext,
+			TLSClientConfig: podtrust.PinnedClientConfig(d.cfg.ClientCertificate, key),
+			// The toolbox dialer: a pod that dies without closing its
+			// connections is noticed within the dead-peer bound
+			// (SB_TOOLBOX_DEAD_PEER_TIMEOUT), not when the kernel gives up.
+			DialContext:         toolboxhttp.DialContext,
 			TLSHandshakeTimeout: linkDialTimeout,
 			IdleConnTimeout:     linkIdleTimeout,
 			ForceAttemptHTTP2:   false,
 		}}},
 	}
 	d.linkMu.Lock()
+	if cur := d.links[name]; cur != nil && cur.uid == uid && cur.base == l.base {
+		// Another caller proved the same pod meanwhile: keep its link (and
+		// its lease anchor), drop this one.
+		d.linkMu.Unlock()
+		l.client.CloseIdleConnections()
+		return cur, nil
+	}
 	old := d.links[name]
 	d.links[name] = l
 	d.linkMu.Unlock()

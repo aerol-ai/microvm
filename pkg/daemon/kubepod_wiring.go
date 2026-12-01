@@ -12,10 +12,12 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 )
 
-// Seams for tests: the in-cluster API client and the driver's constructor.
+// Seams for tests: the in-cluster API client, the driver's constructor,
+// and how the driver's renewal is hooked to the service's ownership read.
 var (
 	kubepodClientFn = kubepod.InClusterClient
 	newKubepodFn    = kubepod.New
+	onReadFn        = (*service.Service).OnOwnershipRead
 )
 
 // wireKubepod registers pod mode's driver (SB_CONTAINER_ENGINE=kubepod,
@@ -24,7 +26,11 @@ var (
 // needs only pods create, delete, get, list and watch there. It starts the
 // driver's pod watch and, in cluster mode, its lease fence (D17): a
 // failover.policy=recreate sandbox's pod ends itself once this worker can
-// no longer prove it owns the sandbox (Service.PodLeaseEnd). Nil, and
+// no longer prove it owns the sandbox (Service.PodLeaseEnd). The pods are
+// renewed right after each ownership read (OnOwnershipRead → RenewNow), and
+// the hook makes StartOwnershipLease, later in Run, read at once. Until
+// that first read no fenced pod is made (the driver's requireGrant), so a
+// create, a start or a boot restart before it is refused, not run. Nil, and
 // nothing done, for every other engine.
 //
 // Boot cost: no API call here. The client reads the pod's service-account
@@ -70,6 +76,9 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 	}
 	svc.SetKubepodRuntime(d)
 	svc.SetEventsSource(d)
+	if cfg.EnableCluster {
+		onReadFn(svc, d.RenewNow)
+	}
 	go d.RunWatch(ctx)
 	go d.RunLease(ctx)
 	logger.Info("pod mode: each sandbox is a Kubernetes pod",

@@ -83,11 +83,17 @@ func fakeKubeAPI(t *testing.T) *kubepod.Client {
 
 func TestWireKubepod(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var hooked bool
 	withSeams := func(t *testing.T, client func() (*kubepod.Client, error)) *kubepod.Config {
 		t.Helper()
-		oldClient, oldNew := kubepodClientFn, newKubepodFn
-		t.Cleanup(func() { kubepodClientFn, newKubepodFn = oldClient, oldNew })
+		oldClient, oldNew, oldRead := kubepodClientFn, newKubepodFn, onReadFn
+		t.Cleanup(func() { kubepodClientFn, newKubepodFn, onReadFn = oldClient, oldNew, oldRead })
 		kubepodClientFn = client
+		hooked = false
+		onReadFn = func(svc *service.Service, fn func()) {
+			hooked = fn != nil
+			oldRead(svc, fn)
+		}
 		var got kubepod.Config
 		newKubepodFn = func(c kubepod.Config, cl *kubepod.Client, l *slog.Logger) (*kubepod.Driver, error) {
 			got = c
@@ -127,6 +133,9 @@ func TestWireKubepod(t *testing.T) {
 			}
 			if c, err := got.ClientCertificate(); err != nil || len(c.Certificate) == 0 {
 				t.Fatalf("client certificate = %v, %v", c, err)
+			}
+			if hooked != tc.cluster {
+				t.Fatalf("renewals hooked to the ownership read = %v, want %v", hooked, tc.cluster)
 			}
 			switch {
 			case tc.cluster && (got.Lease != 15*time.Second || got.LeaseEnd == nil):
@@ -168,4 +177,19 @@ func TestMountsOffInPodMode(t *testing.T) {
 func newTestServiceForWiring(t *testing.T, cfg config.Config) *service.Service {
 	t.Helper()
 	return service.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil, nil, nil, nil, nil, nil)
+}
+
+// The pod driver's read hook must be set before the ownership lease starts
+// (StartOwnershipLease reads at once only with a hook): wireKubepod comes
+// first in Run.
+func TestRunWiresPodModeBeforeTheOwnershipLease(t *testing.T) {
+	src, err := os.ReadFile("daemon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	wire, lease := strings.Index(text, "wireKubepod(ctx"), strings.Index(text, "svc.StartOwnershipLease(ctx)")
+	if wire < 0 || lease < 0 || wire > lease {
+		t.Fatalf("wireKubepod at %d, StartOwnershipLease at %d: pod mode must be wired before the lease starts", wire, lease)
+	}
 }

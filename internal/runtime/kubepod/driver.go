@@ -892,14 +892,18 @@ func (d *Driver) waitRunning(ctx context.Context, name, uid string) (*models.San
 // deleteAndWait deletes p (by UID, so never a newer pod of its name) and
 // waits until it is gone.
 func (d *Driver) deleteAndWait(ctx context.Context, p *Pod, grace time.Duration) error {
-	d.forgetLink(p.Metadata.Name)
 	err := d.client.DeletePod(ctx, d.cfg.Namespace, p.Metadata.Name, p.Metadata.UID, grace)
-	if isNotFound(err) || isConflict(err) {
-		// Gone, or already replaced by another pod: the one meant is gone.
-		return nil
-	}
-	if err != nil {
+	if err != nil && !isNotFound(err) && !isConflict(err) {
+		// The delete did not land (the API server is down, say): the pod
+		// still runs, and its lease is still renewed over its link, which
+		// is kept. Dropping it here ended healthy pods (review of #1531).
 		return err
+	}
+	// Deleted, gone, or replaced by another pod: it is no longer renewed
+	// (a stopping pod is not leased), and its link is stale.
+	d.forgetLink(p.Metadata.Name)
+	if err != nil {
+		return nil
 	}
 	return d.waitGone(ctx, p.Metadata.Name, p.Metadata.UID, d.cfg.StopTimeout)
 }
@@ -941,10 +945,13 @@ func (d *Driver) waitGone(ctx context.Context, name, uid string, timeout time.Du
 // reconcile's orphan sweep finishes it. It runs on a context of its own:
 // the caller's may be the one that ran out.
 func (d *Driver) undo(ctx context.Context, name, uid string, forgetSpec bool) {
-	d.forgetLink(name)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.undoWait)
 	defer cancel()
 	err := d.client.DeletePod(ctx, d.cfg.Namespace, name, uid, destroyGrace)
+	if err == nil || isNotFound(err) || isConflict(err) {
+		// Only once the delete landed: a pod still running keeps its link.
+		d.forgetLink(name)
+	}
 	if err == nil {
 		err = d.waitGone(ctx, name, uid, d.undoWait)
 	} else if isNotFound(err) || isConflict(err) {

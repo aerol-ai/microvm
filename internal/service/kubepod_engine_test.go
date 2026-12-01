@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -132,8 +136,14 @@ func TestPodModeRetriedCreateReplacesALeftoverPod(t *testing.T) {
 			t.Fatalf("retry %d = %+v, %v; want sandbox %s", i, results[i], errs[i], id)
 		}
 	}
-	if !slices.Contains(pod.destroyIDs, id) || pod.createCalls != 2 {
-		t.Fatalf("leftover destroys %v, creates %d: want the leftover removed once and one new pod", pod.destroyIDs, pod.createCalls)
+	destroys := 0
+	for _, d := range pod.destroyIDs {
+		if d == id {
+			destroys++
+		}
+	}
+	if destroys != 1 || pod.createCalls != 2 {
+		t.Fatalf("leftover destroys %v, creates %d: want the leftover removed exactly once and one new pod", pod.destroyIDs, pod.createCalls)
 	}
 }
 
@@ -199,6 +209,68 @@ func TestPodModeToolboxCallsGoOnThePinnedLink(t *testing.T) {
 	}
 	if _, err := svc.readMainProgram(ctx, sb); err == nil {
 		t.Fatal("the health read fell back to the pod's address")
+	}
+}
+
+// Review of #1531: a pod-mode row on a node that cannot open its pinned
+// link (pod mode turned off, the row kept by reconcile; or a runtime with
+// no channel) fell back to http://ContainerIP:ToolboxPort and sent the
+// toolbox token there in clear. Every toolbox call for it now fails, and
+// nothing reaches the pod's plain port.
+func TestPodModeRowWithoutALinkNeverFallsBackToPlainHTTP(t *testing.T) {
+	ctx := context.Background()
+	var mu sync.Mutex
+	var reached []string
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reached = append(reached, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"status":"ok","main_program":{"state":"running"}}`))
+	}))
+	defer plain.Close()
+	_, portStr, _ := net.SplitHostPort(plain.Listener.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	for _, tc := range []struct {
+		name string
+		rt   func(*Service)
+	}{
+		{"no pod driver on this node", func(*Service) {}},
+		{"a pod driver with no channel", func(svc *Service) { svc.SetKubepodRuntime(&recordingRuntime{}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			svc.cfg.ToolboxPort = port
+			tc.rt(svc)
+			row := &models.Sandbox{ID: "sb-podrollback01", Image: "alpine:3.20", Status: models.SandboxStatusStarted,
+				Engine: models.ContainerEngineKubepod, ContainerID: "sb-podrollback01", ContainerIP: "127.0.0.1",
+				ToolboxToken: "secret-toolbox-token", CPU: 1, MemoryMB: 256, OSUser: "root"}
+			if err := st.Create(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.toolboxEndpointForSandbox(ctx, row); err == nil || !strings.Contains(err.Error(), "pinned link") {
+				t.Fatalf("endpoint = %v; want a refusal naming the pinned link", err)
+			}
+			if resp, err := svc.RoundTripToolbox(ctx, row.ID, http.MethodGet, "/files", nil, nil, nil); err == nil {
+				resp.Body.Close()
+				t.Fatal("RoundTripToolbox went through")
+			}
+			in, _ := http.NewRequest(http.MethodGet, "/v1/sandboxes/"+row.ID+"/toolbox/files", nil)
+			if err := svc.ServeToolboxReverseProxy(ctx, row.ID, httptest.NewRecorder(), in, "/files"); err == nil {
+				t.Fatal("the reverse proxy went through")
+			}
+			if err := svc.deliverIdentityToken(ctx, row, "id-token"); err == nil {
+				t.Fatal("the identity push went through")
+			}
+			if _, err := svc.readMainProgram(ctx, row); err == nil {
+				t.Fatal("the health read went through")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(reached) > 0 {
+				t.Fatalf("the pod's plain port was called: %v", reached)
+			}
+		})
 	}
 }
 
@@ -317,4 +389,59 @@ type fenceRouteRecorder struct{ *recordingRouteWriter }
 func (r *fenceRouteRecorder) UpsertFencedSandboxRoute(context.Context, string, []string) error {
 	r.rec("UpsertFencedSandboxRoute")
 	return nil
+}
+
+// leaseGatedPods is the pod driver's grant check (kubepod requireGrant) as
+// the service sees it: a start makes a pod only when the worker has a grant
+// for the sandbox (Service.PodLeaseEnd).
+type leaseGatedPods struct {
+	*podRuntime
+	svc  *Service
+	made []string
+}
+
+func (p *leaseGatedPods) Start(ctx context.Context, ref string) (*models.SandboxRuntimeState, error) {
+	if _, ok := p.svc.PodLeaseEnd(ref); !ok {
+		return nil, errors.New("kubepod: this worker has no lease to give the sandbox's pod")
+	}
+	p.made = append(p.made, ref)
+	return p.podRuntime.Start(ctx, ref)
+}
+
+// Review of #1531 (boot order): a pod-mode worker makes no fenced pod
+// before its first ownership read, the boot's own starts included, and with
+// the driver hooked to the reads (as wireKubepod does before the lease
+// starts) that read comes at once.
+func TestPodModeBootMakesNoFencedPodBeforeTheFirstRead(t *testing.T) {
+	ctx := context.Background()
+	svc, st, lc := newLeaseService(t, newFreezeRuntime())
+	svc.cfg.ContainerEngine = models.ContainerEngineKubepod
+	pods := &leaseGatedPods{podRuntime: &podRuntime{recordingRuntime: &recordingRuntime{}, transport: &recordingTransport{}}, svc: svc}
+	svc.SetKubepodRuntime(pods)
+	row := &models.Sandbox{ID: "sb-podboot0001", Image: "alpine:3.20", Status: models.SandboxStatusStopped, Engine: models.ContainerEngineKubepod,
+		ContainerID: "sb-podboot0001", AuditIncarnationID: "inc-sb-podboot0001", CPU: 1, MemoryMB: 256, OSUser: "root",
+		Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}
+	if err := st.Create(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	lc.up(selfPlacement(row.ID))
+
+	if _, err := svc.StartSandbox(ctx, row.ID); err == nil || len(pods.made) != 0 {
+		t.Fatalf("start before the first read = %v, pods made %v; want a refusal and no pod", err, pods.made)
+	}
+	var renewals atomic.Int32
+	svc.OnOwnershipRead(func() { renewals.Add(1) })
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	svc.StartOwnershipLease(lctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for renewals.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if renewals.Load() == 0 {
+		t.Fatal("no read at start: the pods would wait a third of a lease for a grant")
+	}
+	if _, err := svc.StartSandbox(ctx, row.ID); err != nil || len(pods.made) != 1 {
+		t.Fatalf("start after the first read = %v, pods made %v", err, pods.made)
+	}
 }

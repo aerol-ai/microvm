@@ -6422,13 +6422,26 @@ func (s *Service) toolboxEndpointForSandbox(ctx context.Context, sandbox *models
 // toolboxChannel is the sandbox's own toolbox channel when its runtime has
 // one (runtime.ToolboxChannel: pod mode); ok is false for every other
 // runtime, which is reached at its address.
+//
+// A pod-mode row is never reached at its address, whatever this node can
+// resolve: with no pod driver here (pod mode turned off, the row kept by
+// reconcile) or a runtime with no channel, ok is true with an error, so the
+// call fails. Falling back sent the toolbox token in clear to the pod's
+// plain port (review of #1531).
 func (s *Service) toolboxChannel(ctx context.Context, sandbox *models.Sandbox) (base string, transport http.RoundTripper, ok bool, err error) {
+	podMode := models.SandboxEngine(sandbox) == models.ContainerEngineKubepod
 	rt, rerr := s.runtimeForSandbox(sandbox)
 	if rerr != nil {
+		if podMode {
+			return "", nil, true, fmt.Errorf("pod-mode sandbox %s: its toolbox is reached only over its worker's pinned link, and this node cannot open one: %w", sandbox.ID, rerr)
+		}
 		return "", nil, false, nil
 	}
 	ch, ok := runtime.AsToolboxChannel(rt)
 	if !ok {
+		if podMode {
+			return "", nil, true, fmt.Errorf("pod-mode sandbox %s: its runtime here has no pinned link to its toolbox", sandbox.ID)
+		}
 		return "", nil, false, nil
 	}
 	base, transport, err = ch.ToolboxChannel(ctx, s.runtimeRef(sandbox))

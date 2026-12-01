@@ -88,6 +88,7 @@ func TestLoadKubepod(t *testing.T) {
 		{"the SSH gateway asked for", map[string]string{"SB_ENABLE_SSH_GATEWAY": "1"}, "SB_ENABLE_SSH_GATEWAY=true"},
 		{"Docker asked for", map[string]string{"SB_DOCKER_ENABLED": "true"}, "SB_DOCKER_ENABLED=true cannot run in pod mode"},
 		{"split privilege mode", map[string]string{"SB_PRIVILEGE_MODE": "split"}, "SB_PRIVILEGE_MODE=split"},
+		{"private addresses blocked by the host firewall", map[string]string{"SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT": "true"}, "SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT=true cannot run in pod mode"},
 		{"a lease file", map[string]string{"SB_OWNERSHIP_LEASE_FILE": "/run/lease"}, "SB_OWNERSHIP_LEASE_FILE"},
 		{"no node id", map[string]string{"SB_NODE_ID": ""}, "SB_NODE_ID is required"},
 		{"no namespace", map[string]string{"SB_KUBEPOD_NAMESPACE": ""}, "SB_KUBEPOD_NAMESPACE is required"},
