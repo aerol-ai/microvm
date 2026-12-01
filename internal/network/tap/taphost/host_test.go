@@ -646,4 +646,15 @@ func TestReadTapOwner(t *testing.T) {
 			t.Errorf("%s: %d:%d, %v", tc.tap, uid, gid, err)
 		}
 	}
+	// Ensure reads it there by default: fctap-1, left for 1000:1000, is
+	// made again for the jailer's 998:998.
+	r := &recordingRun{plan: []runReply{{out: []byte("File exists"), err: errors.New("exit 2")}}}
+	h := newHostWithRun(r)
+	h.Owner = &Owner{UID: 998, GID: 998}
+	if err := h.Ensure(context.Background(), Slot{TapName: "fctap-1", CIDR: "172.16.0.0/30", HostIP: "172.16.0.1"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.calls) < 3 || !equalStrings(r.calls[1].args, []string{"link", "delete", "fctap-1"}) {
+		t.Fatalf("ip calls %+v, want the TAP deleted and made again", r.calls)
+	}
 }
