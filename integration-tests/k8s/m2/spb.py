@@ -18,9 +18,16 @@ by toolboxd in the guest.
     spb.py step5                   does the parent use the pool's memory?
     spb.py step6                   does the guest see a vmgenid device?
     spb.py parked [--samples N]    parked VMs: time a claim (adopt + set_env)
+    spb.py kernel-direct [--samples N]        AerolVM's own guest kernel, direct mode
+    spb.py kernel-confidential [--samples N]  the same kernel, confidential mode, attested
+    spb.py eif-attest              the measured guest (EIF): its document and PCRs
+    spb.py eif-negative            the EIF in debug mode, direct mode, no overcommit
     spb.py probe --what ...        one-off checks (AerolVM's own boot args etc.)
     spb.py clean                   kill every VM, remove TAPs and chroots
     spb.py verdict [--results F]   plan §4.2's bars, read from the results
+
+The kernel-* and eif-* steps (the Nitro live check, plan §4.3 and §5.4)
+live in spb_guest.py; the sandboxd step in spb_sandboxd.py.
 
 Prints "SPB ..." lines and appends JSON results to /root/spb-results.jsonl.
 """
@@ -131,7 +138,12 @@ class VM:
 
     def __init__(self, idx, mode="direct", vcpus=1, mem=512, dedicated=False, debug=False,
                  kernel="bzImage", rootfs="rootfs.ext4", initrd=None, boot_args=None,
-                 net=True, vsock=True, machine_extra=None, drive_extra=None):
+                 net=True, vsock=True, machine_extra=None, drive_extra=None, eif=False):
+        # eif: kernel is a pre-built EIF, which boots as it is: no boot
+        # args, no initrd, and here no drive or TAP (plan §5.4).
+        if eif:
+            rootfs, initrd, net = None, None, False
+        self.eif = eif
         self.idx, self.mode, self.vcpus, self.mem = idx, mode, vcpus, mem
         self.dedicated, self.debug, self.net, self.vsock = dedicated, debug, net, vsock
         self.kernel, self.rootfs, self.initrd = kernel, rootfs, initrd
@@ -208,7 +220,9 @@ class VM:
             mc = {"vcpu_count": self.vcpus, "mem_size_mib": self.mem}
             mc.update(self.machine_extra)
             self.api("PUT", "/machine-config", mc)
-            bs = {"kernel_image_path": "kernel", "boot_args": self.boot_args}
+            bs = {"kernel_image_path": "kernel"}
+            if not self.eif:
+                bs["boot_args"] = self.boot_args
             if self.initrd:
                 bs["initrd_path"] = "initrd"
             self.api("PUT", "/boot-source", bs)
@@ -600,12 +614,18 @@ def asked_steps(path="/opt/spb/steps"):
         return None
 
 
+CORE = ("step1", "step2", "step3a", "step3b", "step4")
+
+
 def verdict(path, asked=None):
     """Plan §4.2's go for SP-B: steps 1-4 pass and a cold create (process
     start to toolboxd's ping) is under 2 s at the p50. One SPB VERDICT line
     per step, then the overall one. Returns True on go. With asked (the
-    steps the run was asked for), only those are judged: a run of the
-    sandboxd step alone (plan §4.3) is not a failed SP-B."""
+    steps the run was asked for), only those are judged, except that any
+    of steps 1-4 brings in SP-B's whole bar (steps 1-4): a run of the Nitro
+    live check (the kernel-*, eif-* and sandboxd steps) is not a failed
+    SP-B. With no asked (a verdict read off the machine with no --steps),
+    steps 1-4."""
     last = {}
     try:
         for line in open(path):
@@ -622,13 +642,23 @@ def verdict(path, asked=None):
         return ok
 
     oks = []
-    if asked is not None and asked.isdisjoint({"step1", "step2", "step3a", "step3b", "step4"}):
-        if "sandboxd" in asked:
-            import spb_sandboxd
-            oks.append(line("sandboxd", *spb_sandboxd.verdict(last.get("sandboxd"))))
-        go = bool(oks) and all(oks)
-        say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
-        return go
+    if asked is None or not asked.isdisjoint(CORE):
+        oks.extend(core_verdicts(last, line))
+    import spb_guest
+    for step, judge in spb_guest.VERDICTS.items():
+        if asked is not None and step in asked:
+            oks.append(line(step, *judge(last.get(step))))
+    if asked is not None and "sandboxd" in asked:
+        import spb_sandboxd
+        oks.append(line("sandboxd", *spb_sandboxd.verdict(last.get("sandboxd"))))
+    go = bool(oks) and all(oks)
+    say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
+    return go
+
+
+def core_verdicts(last, line):
+    """Steps 1-4's verdict lines (and the parked claim's, as information)."""
+    oks = []
     r = last.get("step1-direct-overcommit-1vcpu")
     if r:
         p50 = (r.get("total_ms") or {}).get("p50_ms")
@@ -665,12 +695,7 @@ def verdict(path, asked=None):
     if r:
         say("VERDICT parked (R19, information): %s booted ahead; claim p50 %s ms, claim + first exec p50 %s ms"
             % (r.get("booted"), (r.get("claim_ms") or {}).get("p50_ms"), (r.get("claim_plus_first_exec_ms") or {}).get("p50_ms")))
-    if asked is not None and "sandboxd" in asked:
-        import spb_sandboxd
-        oks.append(line("sandboxd", *spb_sandboxd.verdict(last.get("sandboxd"))))
-    go = all(oks)
-    say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
-    return go
+    return oks
 
 
 def main():
@@ -711,10 +736,16 @@ def main():
         import spb_attest
         spb_attest.step3b(a, VM, record, say)
         return
-    if fn is None:
+    import spb_guest
+    if fn is None and a.cmd not in spb_guest.STEPS:
         sys.exit("spb.py: unknown step %s" % a.cmd)
     clean()
-    fn(a)
+    if fn is not None:
+        fn(a)
+    else:
+        # The guest steps take this module: VM, boot_series, record, say
+        # and BOOT_BASE.
+        spb_guest.STEPS[a.cmd](a, sys.modules[__name__])
     clean()
 
 

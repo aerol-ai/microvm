@@ -431,8 +431,16 @@ jobs:
   # the release: the published kernel is always the pinned one. The
   # KVM guest kernel is not built here; it stays Firecracker CI's, pinned
   # in scripts/install.sh and packaging/images/versions.env.
+  #
+  # The same run builds the measured guest for confidential sandboxes on
+  # that kernel (packaging/guest-initrd): the initrd, the EIF and
+  # nitro-guest_x86_64.pcrs.json, the PCR0, PCR1 and PCR2 the Nitro System
+  # measures for that EIF. They reach the release in the
+  # dist-nitro-guest-image artifact, so checksums.txt and the provenance
+  # cover them; a build whose bytes or PCRs differ from the pins fails the
+  # release, so the published PCRs are always the pinned ones.
   guest-kernel:
-    name: Guest kernel (Nitro)
+    name: Nitro guest (kernel, initrd, EIF)
     uses: ./.github/workflows/guest-kernel.yml
     permissions:
       contents: read

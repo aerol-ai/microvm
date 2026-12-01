@@ -370,6 +370,48 @@ packaging/guest-kernel/build.sh --out rebuilt --check
 
 `--check` fails unless both files match the SHA-256 pinned for that release. If it passes, `rebuilt/` holds the same kernel the release ships, byte for byte.
 
+## Verify the PCRs of a release
+
+In confidential mode (`SB_FIRECRACKER_NITRO_MODE=confidential`), the machine's owner cannot read a VM's memory. To trust such a VM, you also need to know what it booted. The Nitro hardware records that before the guest starts: it hashes the kernel, the kernel command line and the initrd (the small file system the kernel starts first) into registers called PCRs. An attestation document, signed by AWS, carries those values. A KMS key policy can then release a secret only to a VM with the right PCR0.
+
+Each release ships a measured guest and its PCRs:
+
+- `nitro-guest-initrd_x86_64.cpio.gz`: the initrd. Its first program is AerolVM's guest init.
+- `nitro-guest_x86_64.eif`: the boot image. It holds the Nitro guest kernel above, a fixed command line and the initrd.
+- `nitro-guest_x86_64.pcrs.json`: PCR0, PCR1, PCR2 and PCR6 of that image, and what they cover.
+- `nitro-guest_x86_64.sha256`: the SHA-256 of the three files.
+
+Like the kernel, this guest builds to the same bytes every time. So the published PCRs describe exactly what the release's source builds.
+
+**Confidential sandboxes in this release do not boot this image yet, so their attestation PCRs will not match these values.** A later release switches confidential mode to boot it; until then, do not pin these PCRs in a key policy that a running sandbox must unlock.
+
+To check them, put the four files in one folder and run this from a checkout of the release's tag. It needs only `bash`, `od` and `openssl`, not Docker:
+
+```bash
+packaging/guest-initrd/build.sh --verify path/to/folder
+```
+
+`--verify` computes the PCRs again from the image. It fails unless they match `nitro-guest_x86_64.pcrs.json` and the values pinned at that tag, and unless the image holds the pinned kernel. To print the PCRs of any image:
+
+```bash
+packaging/guest-initrd/build.sh --pcrs nitro-guest_x86_64.eif
+```
+
+To rebuild the guest from source and compare, you need Docker that can run `linux/amd64` containers:
+
+```bash
+packaging/guest-kernel/build.sh --out rebuilt --check
+packaging/guest-initrd/build.sh --kernel rebuilt --out rebuilt --check
+```
+
+A few rules for using these values:
+
+- **Pin PCR0.** It covers the kernel, the command line, the initrd and the image's launch settings. In a KMS key policy, use `kms:RecipientAttestation:ImageSha384` or `kms:RecipientAttestation:PCR0`.
+- **Never accept a PCR0 of all zeros.** Debug mode sets PCR0, PCR1 and PCR2 (and PCR5 and PCR6) to zero.
+- **Never pin PCR3 or PCR4 alone.** They name only the parent machine, and keep their values in debug mode.
+
+This release publishes the image and its PCRs, so you can check them now. Confidential sandboxes boot this image starting with a later release; until then, they boot the kernel with a command line that differs for each sandbox.
+
 ## Further reading
 
 These are the primary sources behind the design on this page and on [Firecracker snapshot restore](/firecracker-hydration/):

@@ -163,7 +163,9 @@ if [[ "$edge" == 1 || "$mode" == cluster ]]; then
   # cert-manager: the edge's certificate, and in cluster mode the
   # operator's webhook certificate too.
   if ! kubectl --context "kind-$cluster" get crd certificates.cert-manager.io >/dev/null 2>&1; then
-    curl -fsSL -o "$dist/cert-manager.yaml" \
+    # Retried as the image builds retry: GitHub's release downloads
+    # sometimes answer a CI runner with a bad status for a moment.
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 -o "$dist/cert-manager.yaml" \
       "https://github.com/cert-manager/cert-manager/releases/download/$cert_manager_version/cert-manager.yaml"
     echo "$cert_manager_sha256  $dist/cert-manager.yaml" | shasum -a 256 -c - >/dev/null
     kubectl --context "kind-$cluster" apply -f "$dist/cert-manager.yaml" >/dev/null

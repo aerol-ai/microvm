@@ -1,0 +1,27 @@
+//go:build !linux
+
+package main
+
+import (
+	"errors"
+	"io"
+	"os"
+	"time"
+)
+
+// errLinuxOnly: the measured guest is a Linux VM. This file lets the
+// module build and test on a developer's Mac.
+var errLinuxOnly = errors.New("aerolvm-guest-init runs only in a Linux guest")
+
+type otherSystem struct{}
+
+func newSystem() system { return otherSystem{} }
+
+func (otherSystem) pid() int                          { return os.Getpid() }
+func (otherSystem) mount() error                      { return errLinuxOnly }
+func (otherSystem) console() io.Writer                { return os.Stderr }
+func (otherSystem) release() string                   { return "" }
+func (otherSystem) dial() (io.ReadWriteCloser, error) { return nil, errLinuxOnly }
+func (otherSystem) nsm([]byte) ([]byte, error)        { return nil, errLinuxOnly }
+func (otherSystem) sleep(time.Duration)               {}
+func (otherSystem) powerOff() error                   { return errLinuxOnly }
