@@ -636,9 +636,13 @@ func TestNitroStartOrDestroyAfterAFailedCopy(t *testing.T) {
 }
 
 // A stop/start cycle leaves a stopped folder behind. A later Stop whose copy
-// fails must not let a retry, or the next Start, pick up those older disks
-// (review of #1497): the old folder goes before the VM ends.
+// fails, after the VM ended, must not let a retry or the next Start pick up
+// those older disks (review of #1497): the old folder goes before the VM
+// ends, so the only disks left are the newer ones in the run folder.
 func TestNitroStopNeverHandsBackOlderDisks(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file with no read permission")
+	}
 	f := newDriverFixture(t)
 	nitroStopped(t, f, "sb-cycle")
 	ctx := context.Background()
@@ -646,25 +650,22 @@ func TestNitroStopNeverHandsBackOlderDisks(t *testing.T) {
 	if _, err := f.driver.StartWithIdentityEnv(ctx, "sb-cycle", "sb-cycle", "tok", env); err != nil {
 		t.Fatal(err)
 	}
-	// The running VM writes something newer than the kept disk.
-	if err := os.WriteFile(filepath.Join(f.vmm.runDir, rootfsFileName), []byte("newer disk"), 0o644); err != nil {
+	// The running VM writes something newer than the kept disk; then its
+	// disk cannot be read, so the copy fails once the VM has ended.
+	disk := filepath.Join(f.vmm.runDir, rootfsFileName)
+	if err := os.WriteFile(disk, []byte("newer disk"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	base, err := f.driver.sandboxSnapshotBase()
-	if err != nil {
+	if err := os.Chmod(disk, 0o000); err != nil {
 		t.Fatal(err)
 	}
-	// Copies into a new folder fail (the base is read-only); removing the
-	// old folder still works.
-	if err := os.Chmod(base, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(base, 0o755) })
-	if os.Geteuid() == 0 {
-		t.Skip("root ignores the read-only folder")
-	}
+	t.Cleanup(func() { _ = os.Chmod(disk, 0o644) })
+	f.vmm.shutdown = false
 	if err := f.driver.Stop(ctx, "sb-cycle"); err == nil {
 		t.Fatal("the stop's copy failed, but Stop succeeded")
+	}
+	if !f.vmm.shutdown {
+		t.Fatal("the Stop failed before the VM ended; this test needs the copy to fail")
 	}
 	if err := f.driver.Stop(ctx, "sb-cycle"); err == nil {
 		t.Fatal("a retried Stop succeeded without keeping the newer disk")
@@ -672,13 +673,154 @@ func TestNitroStopNeverHandsBackOlderDisks(t *testing.T) {
 	if _, err := f.driver.readSandboxSnapshotManifest("sb-cycle"); err == nil {
 		t.Fatal("the earlier stop's folder is still there for a Start to boot")
 	}
-	_ = os.Chmod(base, 0o755)
+	if err := os.Chmod(disk, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.driver.Stop(ctx, "sb-cycle"); err != nil {
-		t.Fatalf("Stop once the disk works: %v", err)
+		t.Fatalf("Stop once the disk reads: %v", err)
 	}
 	_, _, _, kept, _, _ := f.driver.sandboxSnapshotPaths("sb-cycle")
 	if b, err := os.ReadFile(kept); err != nil || string(b) != "newer disk" {
 		t.Fatalf("kept disk = %q, %v; want the newer one", b, err)
+	}
+}
+
+// restartedDriver is a new Driver over f's run folder and fakes, as after
+// a sandboxd restart: it knows nothing until it adopts.
+func restartedDriver(t *testing.T, f *driverFixture) *Driver {
+	t.Helper()
+	d := New(f.driver.cfg, nil)
+	d.SetPool(f.pool)
+	d.SetRootfsBuilder(f.rootfs)
+	d.SetTapHost(f.tapHost)
+	d.SetVsockDialer(f.vsock)
+	d.SetClientFactory(func(string) VMMClient { return f.client })
+	return d
+}
+
+// A Nitro VM a Stop ended but whose disks it could not keep survives a
+// sandboxd restart (review of #1497): the record says so, the new sandboxd
+// registers it as ended, and it can still be stopped, started or destroyed.
+func TestNitroEndedVMSurvivesARestart(t *testing.T) {
+	ctx := context.Background()
+	stopFails := func(t *testing.T) (*driverFixture, string) {
+		t.Helper()
+		stubVMMHost(t)
+		f := newDriverFixture(t)
+		nitroRunning(t, f, "sb-r")
+		base, err := f.driver.sandboxSnapshotBase()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(base, []byte("not a folder"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.driver.Stop(ctx, "sb-r"); err == nil {
+			t.Fatal("Stop with a broken base succeeded")
+		}
+		return f, base
+	}
+	keep := func(context.Context, string) (bool, error) { return false, nil } // its row says stopped
+	t.Run("stop keeps the disks after the restart", func(t *testing.T) {
+		f, base := stopFails(t)
+		d := restartedDriver(t, f)
+		if n := d.AdoptRunningVMs(ctx, keep); n != 0 {
+			t.Fatalf("adopted %d running VMs, want 0", n)
+		}
+		if st, err := d.Inspect(ctx, "sb-r"); err != nil || st == nil || st.Status != models.SandboxStatusStopped {
+			t.Fatalf("Inspect after the restart = %+v, %v; want stopped", st, err)
+		}
+		if err := os.Remove(base); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Stop(ctx, "sb-r"); err != nil {
+			t.Fatalf("Stop after the restart: %v", err)
+		}
+		if m, err := d.readSandboxSnapshotManifest("sb-r"); err != nil || !m.Cold || m.VcpuCount != 2 || m.MemSizeMib != 768 {
+			t.Fatalf("kept manifest %+v, %v", m, err)
+		}
+		if _, err := os.Stat(filepath.Join(d.vmmRecordDir(), "sb-r.json")); !os.IsNotExist(err) {
+			t.Fatalf("record still there after the disks were kept: %v", err)
+		}
+		if _, err := os.Stat(f.vmm.runDir); !os.IsNotExist(err) {
+			t.Fatalf("run folder not removed after the disks were kept: %v", err)
+		}
+	})
+	t.Run("start keeps the disks, then boots", func(t *testing.T) {
+		f, base := stopFails(t)
+		d := restartedDriver(t, f)
+		d.SetSpawner(func(cfg Config, sandboxID string) (VMMHandle, error) {
+			_ = os.MkdirAll(filepath.Join(cfg.RunDir, sandboxID), 0o755)
+			return f.vmm, nil
+		})
+		d.AdoptRunningVMs(ctx, keep)
+		if err := os.Remove(base); err != nil {
+			t.Fatal(err)
+		}
+		env := func(context.Context) (map[string]string, error) { return nil, nil }
+		if st, err := d.StartWithIdentityEnv(ctx, "sb-r", "sb-r", "tok", env); err != nil || st == nil || st.Status != models.SandboxStatusStarted {
+			t.Fatalf("Start after the restart = %+v, %v", st, err)
+		}
+	})
+	t.Run("destroy removes the run folder", func(t *testing.T) {
+		f, base := stopFails(t)
+		d := restartedDriver(t, f)
+		d.AdoptRunningVMs(ctx, keep)
+		if err := os.Remove(base); err != nil { // the broken base was only there to fail the copy
+			t.Fatal(err)
+		}
+		if err := d.Destroy(ctx, &models.Sandbox{ID: "sb-r", Runtime: models.RuntimeFirecrackerNitro}); err != nil {
+			t.Fatalf("Destroy after the restart: %v", err)
+		}
+		if _, err := os.Stat(f.vmm.runDir); !os.IsNotExist(err) {
+			t.Fatalf("run folder left behind: %v", err)
+		}
+		if st, _ := d.Inspect(ctx, "sb-r"); st != nil {
+			t.Fatalf("Inspect after destroy = %+v; want gone", st)
+		}
+	})
+}
+
+// The ended mark goes into the VM's existing record, keeping what it said;
+// with no record, one is written that adoption accepts.
+func TestMarkVMMRecordEnded(t *testing.T) {
+	stubVMMHost(t)
+	d, _, _ := adoptDriver(t)
+	writeRecord(t, d, vmmRecord{SandboxID: "sb-had", PID: 5, StartTicks: 50, BootID: "boot-1", RunDir: "/r/sb-had", OwnsRunDir: false})
+	mc := firecracker.MachineConfig{VcpuCount: 2, MemSizeMib: 512}
+	h := &fakeVMM{runDir: "/r/sb-new", apiSocket: "/r/sb-new/api.sock"}
+	if err := d.markVMMRecordEnded("sb-had", h, 9, mc); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.markVMMRecordEnded("sb-new", h, 9, mc); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]vmmRecord{}
+	for _, r := range d.readVMMRecords() {
+		got[r.SandboxID] = r
+	}
+	if r := got["sb-had"]; r.PID != 5 || r.RunDir != "/r/sb-had" || r.OwnsRunDir || r.NitroEnded == nil || *r.NitroEnded != mc {
+		t.Fatalf("updated record = %+v", r)
+	}
+	if r := got["sb-new"]; r.PID != 0 || r.RunDir != "/r/sb-new" || !r.OwnsRunDir || r.VsockCID != 9 || r.NitroEnded == nil {
+		t.Fatalf("new record = %+v (read back: %v)", r, got)
+	}
+	d.cfg.RunDir = ""
+	if err := d.markVMMRecordEnded("sb-x", h, 9, mc); err != nil {
+		t.Fatalf("no record folder: %v", err)
+	}
+}
+
+// Only StartWithIdentityEnv finishes a stop that ended the VM; a start
+// without the env must not report the ended VM as running.
+func TestNitroStartWithoutEnvRefusesAnEndedVM(t *testing.T) {
+	f := newDriverFixture(t)
+	nitroRunning(t, f, "sb-e")
+	f.driver.mu.Lock()
+	f.driver.nitroEnded["sb-e"] = firecracker.MachineConfig{VcpuCount: 2, MemSizeMib: 768}
+	f.driver.mu.Unlock()
+	if st, err := f.driver.startChecks(context.Background(), "sb-e"); err == nil || st != nil || !strings.Contains(err.Error(), "has not kept its disks yet") {
+		t.Fatalf("startChecks = %+v, %v; want refused", st, err)
 	}
 }
 
