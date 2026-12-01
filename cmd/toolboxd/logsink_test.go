@@ -227,3 +227,22 @@ func TestMainListenFailureLineIsNotLost(t *testing.T) {
 		}
 	}
 }
+
+// Once the logger exists, every exit in main must go through exitAfterLogs,
+// or the line that says why toolboxd stopped is lost in the queue. Two pod
+// mode exits slipped in as plain os.Exit when #1489 and #1493 met on main.
+func TestMainExitsOnlyThroughExitAfterLogs(t *testing.T) {
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	start := strings.Index(text, "newAgentLogger(")
+	if start < 0 {
+		t.Fatal("main.go no longer makes the logger with newAgentLogger")
+	}
+	if i := strings.Index(text[start:], "os.Exit("); i >= 0 {
+		line := strings.Count(text[:start+i], "\n") + 1
+		t.Fatalf("main.go:%d calls os.Exit after the logger exists; use exitAfterLogs", line)
+	}
+}
