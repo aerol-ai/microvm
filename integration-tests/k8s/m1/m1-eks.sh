@@ -428,7 +428,7 @@ image_user() {
 spec_user() {
   [[ "$dry" == 1 ]] && { echo '{"uid":0,"gid":0}'; return 0; }
   [[ -n "$2" ]] || return 0
-  kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c runtime -- sh -c \
+  bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c runtime -- sh -c \
     "c=\$(ctr -n aerolvm c ls -q | grep -F '$2' | head -1); [ -n \"\$c\" ] && ctr -n aerolvm c info \"\$c\"" 2>/dev/null |
     jq -c '.Spec.process.user' 2>/dev/null || true
 }
@@ -462,7 +462,63 @@ YAML
   k -n m1-bench wait --for=condition=Ready pod/m1-bench --timeout=5m >/dev/null
 }
 
-bench_done() { kubectl --kubeconfig "$sd/kubeconfig" -n m1-bench exec m1-bench -- grep -q "^N1 done $1" "/tmp/n1-$1.log" 2>/dev/null; }
+bench_done() { bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n m1-bench exec m1-bench -- grep -q "^N1 done $1" "/tmp/n1-$1.log" 2>/dev/null; }
+# pool_state <pod>: "<pinned> <learned>", the worker's running park-* tasks
+# (its warm slots, and any claimed one still alive, which keeps its park-
+# id): pinned are gVisor alpine, the image values.yaml pins; learned are
+# any other image or runtime. A pool learns every image a create misses
+# for (dockerpool NoteMiss): in m1d-3 the split worker held 6 learned
+# busybox slots and the single worker 6 more alpine ones (the runc seed's
+# recreate), each refilling beside the creates N1 timed. Only reads.
+pool_state() {
+  [[ "$dry" == 1 ]] && { echo "0 0"; return 0; }
+  bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c runtime -- \
+    sh -c 'ctr -n aerolvm t ls 2>/dev/null; echo ---; ctr -n aerolvm c ls 2>/dev/null' 2>/dev/null |
+    awk -v img="$ALPINE" '
+      $0 == "---" { c = 1; next }
+      !c && $1 ~ /^park-/ && $3 == "RUNNING" { up[$1] = 1; next }
+      c && ($1 in up) { if ($2 == img && $3 ~ /runsc/) p++; else l++ }
+      END { print p + 0, l + 0 }'
+}
+# pools_ready <pod>...: each holds M1_N1_POOL_DEPTH (values.yaml's depth)
+# pinned slots and no learned ones, so no refill runs beside a timed create.
+pools_ready() {
+  local p s
+  for p in "$@"; do
+    s="$(pool_state "$p")"
+    [[ "${s%% *}" -ge "${M1_N1_POOL_DEPTH:-10}" && "${s##* }" == 0 ]] || return 1
+  done
+}
+# pool_note <label> <split pod> <single pod>: both pools' state, to
+# pool.txt; "?" for a pool whose read failed. Evidence only, so a failed
+# read (an exec past its time limit, a worker restarting) is noted and N1
+# goes on: a bare a="$(pool_state ...)" failed under the check's errexit
+# and pipefail and ended all of N1 (review of #1490).
+pool_note() {
+  local a b
+  a="$(pool_state "$2")" || { a="? ?"; say "n1: could not read $2's pool ($1)" || true; }
+  b="$(pool_state "$3")" || { b="? ?"; say "n1: could not read $3's pool ($1)" || true; }
+  echo "$1: split pinned ${a%% *} learned ${a##* }; single pinned ${b%% *} learned ${b##* }" >> "$sd/evidence/n1/pool.txt"
+}
+# bench_stop <phase>: ends a phase still running at its time limit, before
+# the next phase starts. A warm phase whose pool kept missing (a round
+# with a miss takes ~18 s) ran past M1_N1_PHASE_WAIT, and burst then
+# started in the same pod while warm still cordoned and uncordoned both
+# workers (review of #1490). step_n1 starts each phase in a process group
+# of its own (set -m), whose id is the pid in /tmp/n1-<phase>.pid: KILL to
+# that group ends the bench and every curl, sleep and burst create it
+# started, and nothing else in the pod. The caller opens both workers
+# again, the bench's own last step.
+bench_stop() {
+  [[ "$dry" == 1 ]] && return 0
+  # The script expands in the pod, not here.
+  # shellcheck disable=SC2016
+  bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n m1-bench exec m1-bench -- bash -c '
+    p="$(cat "/tmp/n1-$1.pid" 2>/dev/null)"
+    case "$p" in ""|*[!0-9]*) exit 0 ;; esac
+    kill -s KILL -- "-$p" 2>/dev/null && echo "N1 stopped $1 at the time limit" >> "/tmp/n1-$1.log"
+    true' bash "$1" || true
+}
 step_n1() {
   gate
   local out="$sd/evidence/n1" open=() p
@@ -475,23 +531,41 @@ step_n1() {
   for p in $(worker_pods); do [[ " ${open[*]} " == *" $p "* ]] || api_cordon "$p"; done
   echo "split ${open[0]} on $(machine_of "${open[0]}"); single ${open[1]} on $(machine_of "${open[1]}")" > "$out/sides.txt"
   : > "$out/bench.log"
-  local ph
-  local ph name
-  for ph in "cold ${M1_N1_COLD:-40}" "warm ${M1_N1_WARM:-120}" "burst ${M1_N1_BURST:-20}"; do
+  local ph name ncold="${M1_N1_COLD:-40}" nwarm="${M1_N1_WARM:-120}" limit="${M1_N1_PHASE_WAIT:-1200}"
+  for ph in "cold $ncold" "warm $nwarm" "burst ${M1_N1_BURST:-20}"; do
     name="${ph%% *}"
+    # Cold and warm start with steady pools: full of the pinned image and
+    # nothing learned, so neither side refills beside a timed create (a
+    # learned image drains in values.yaml's idle TTL; cold creates never
+    # teach one, n1-bench.sh). The wait and the state are evidence.
+    if [[ "$name" == cold || "$name" == warm ]]; then
+      local tw; tw=$(now)
+      wait_until "${M1_N1_POOL_WAIT:-300}" "both pools full and nothing learned" pools_ready "${open[0]}" "${open[1]}" ||
+        say "n1: the pools were not steady before $name (pool.txt)"
+      pool_note "before $name, waited $(( $(now) - tw ))s" "${open[0]}" "${open[1]}"
+    fi
     # In the pod, in the background, into a file: a phase runs minutes, and
-    # one long exec over this machine's link can drop.
+    # one long exec over this machine's link can drop. In a process group
+    # of its own (set -m), its pid in /tmp/n1-<phase>.pid, for bench_stop.
     # shellcheck disable=SC2086
-    k -n m1-bench exec m1-bench -- env SPLIT_NODE="${open[0]}" SINGLE_NODE="${open[1]}" sh -c "nohup bash /bench/n1-bench.sh $ph > /tmp/n1-$name.log 2>&1 &"
-    wait_until 1200 "N1 $name finished" bench_done "$name" || say "n1: phase $name did not finish in 20 min"
+    k -n m1-bench exec m1-bench -- env SPLIT_NODE="${open[0]}" SINGLE_NODE="${open[1]}" bash -c "set -m; nohup bash /bench/n1-bench.sh $ph > /tmp/n1-$name.log 2>&1 & echo \$! > /tmp/n1-$name.pid"
+    if ! wait_until "$limit" "N1 $name finished" bench_done "$name"; then
+      say "n1: stopping phase $name before the next one; what it timed is graded"
+      bench_stop "$name"
+      api_uncordon "${open[0]}"; api_uncordon "${open[1]}"
+    fi
+    pool_note "after $name" "${open[0]}" "${open[1]}"
     [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m1-bench exec m1-bench -- cat "/tmp/n1-$name.log" >> "$out/bench.log" 2>&1 || true
   done
   for p in $(worker_pods); do [[ " ${open[*]} " == *" $p "* ]] || api_uncordon "$p"; done
-  [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log" >&2; return 0; }
-  if python3 -I "$HERE/n1-stats.py" "$out/bench.log" > "$out/verdict.txt" 2>&1; then
+  # --need: cold and warm must each have a verdict from at least half the
+  # pairs asked for (n1-stats.py), so a log that lost a phase fails.
+  local asked="cold=$ncold,warm=$nwarm"
+  [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $asked" >&2; return 0; }
+  if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$asked" > "$out/verdict.txt" 2>&1; then
     result PASS n1 "$(grep -E 'median|p50 gap' "$out/verdict.txt" | tr '\n' ';')"
   else
-    result FAIL n1 "$(grep -E 'median|p50 gap|no N1' "$out/verdict.txt" | tr '\n' ';')"
+    result FAIL n1 "$(grep -E 'median|p50 gap|no N1|NO DATA' "$out/verdict.txt" | tr '\n' ';')"
   fi
 }
 
@@ -841,7 +915,7 @@ cost_check() {
   local out rc=0
   out="$(python3 -I "$HERE/cost.py" --running --limit "${M1_COST_LIMIT:-6.15}" --vm-hours "${M1_VM_HOURS:-1.5}" \
     --cell-start "$(cat "$sd/cost-start" 2>/dev/null || echo 0)" --cell-end "$(cat "$sd/cost-end" 2>/dev/null || echo 0)" \
-    --done "$(paste -sd, "$sd/done-steps")" \
+    --done "$(paste -sd, "$sd/done-steps")" --plan "$(IFS=,; echo "${steps[*]}")" \
     --vm-start "$(cat "$vm_sd/started-at" 2>/dev/null || echo 0)" --vm-end "$(cat "$vm_sd/ended-at" 2>/dev/null || echo 0)" \
     --vm-hourly "$(cat "$vm_sd/hourly" 2>/dev/null || echo 0)")" || rc=$?
   say "after $1: $out"
