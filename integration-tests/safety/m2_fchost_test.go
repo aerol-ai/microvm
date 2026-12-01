@@ -429,3 +429,33 @@ print(json.dumps({"res": res, "fail": m.data.get("exec_failures", []), "calls": 
 		t.Errorf("calls %v", got.Calls)
 	}
 }
+
+// A template VM's root disk is read-only by design (snapshot.go,
+// SnapshotTemplate step 6), so A6 and A7 check the guest runs with a
+// marker in /tmp and only record the answer to a write to /root.
+func TestFCHostRecordsATemplateRootWrite(t *testing.T) {
+	out := fchPy(t, "", `
+def fake(method, path, body=None, timeout=600):
+    if "/sb-ro/" in path:
+        return 200, {"stdout": "", "stderr": "sh: can't create /root/fch: Read-only file system", "exit_code": 1}, {}, 9.0
+    return 200, {"stdout": body["command"].split()[1] + "\n", "stderr": "", "exit_code": 0}, {}, 9.0
+m.sb.call = fake
+print(json.dumps([m.root_write("sb-ro", "fch-r"), m.root_write("sb-rw", "fch-r")]))
+`)
+	var got []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if len(got) != 2 || !strings.Contains(got[0], "exit 1") || !strings.Contains(got[0], "Read-only file system") || got[1] != "ok" {
+		t.Errorf("root writes: %q", got)
+	}
+	src, err := os.ReadFile(k8sFile(t, "m2", "fchost-check.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`"echo fch-warm-%d > /tmp/fch && cat /tmp/fch" % i`, `"echo fch-load > /tmp/fch && cat /tmp/fch"`} {
+		if !strings.Contains(string(src), w) {
+			t.Errorf("fchost-check.py lacks the template leg's marker in /tmp: %s", w)
+		}
+	}
+}
