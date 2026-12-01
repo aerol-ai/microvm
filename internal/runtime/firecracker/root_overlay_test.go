@@ -1081,3 +1081,24 @@ func TestWarmClaim_WritableRootWithEgress(t *testing.T) {
 	}
 	assertOwnOverlayCopy(t, slotDisk, tpl.overlay)
 }
+
+// A slot of the other overlay kind that cannot be released or shut down is
+// still let go (its row and VM are the pool's GC's then), and the create
+// loads the snapshot itself.
+func TestWarmClaim_OtherKindSlotThatWillNotGo(t *testing.T) {
+	f := newDriverFixture(t)
+	pool, handle := stageWarmFixture(t, f)
+	pool.handle = rootOverlayHandle{handle}
+	pool.releaseErr = errors.New("release failed")
+	handle.shutdownErr = errors.New("shutdown failed")
+	tpl := newRootOverlayTemplate(t, "")
+	f.driver.SetTemplateResolver(&fakeTemplateResolver{rootfsPath: tpl.rootfs, hasSnapshot: true, hasOverlay: true,
+		snapshotMemoryPath: tpl.mem, snapshotStatePath: tpl.state, snapshotVsockCID: 200})
+	if _, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+		Image: "alpine:3.20", CPU: 1, MemoryMB: 128, TemplateID: "tpl-warm"}, "sb-stuck-slot", "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !slices.Equal(pool.releaseCalls, []string{"sb-stuck-slot"}) || handle.shutdowns != 1 || f.client.snapshotLoad == nil {
+		t.Fatalf("releases %v, shutdowns %d, cold load %v", pool.releaseCalls, handle.shutdowns, f.client.snapshotLoad != nil)
+	}
+}
