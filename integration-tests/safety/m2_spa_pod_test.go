@@ -327,3 +327,48 @@ time=2026-12-01T17:30:31.000Z level=WARN msg="toolbox proxy failed" error="dial 
 		t.Errorf("want the first two skip lines only:\n%s", o)
 	}
 }
+
+// fckind's spa proof reads each worker container's CPU limit and
+// throttling from the kind node's cgroup files, before and after the bench,
+// and prints the difference: the M2 (a) warm claim spent ~46 ms outside its
+// stages in a pod and ~9 ms on a host (m2a-pod-1202), and the chart caps
+// sandboxd at 500m by default.
+func TestSPAPodPrintsTheContainersCPU(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := strings.Repeat("ab12", 16)
+	write("kubectl", "#!/bin/sh\ncase \"$*\" in *'@.name==\"agent\"'*) echo containerd://"+id+";; *) echo '';; esac\n")
+	// The node's answer for the agent: the stub stands in for docker exec
+	// on the kind node, and checks it is asked for that container.
+	write("docker", "#!/bin/sh\n[ \"$1 $2\" = \"exec aerolvm-control-plane\" ] && [ \"$7\" = \""+id+"\" ] || { echo unknown; exit 0; }\n"+
+		"n=$(cat \"$0.n\" 2>/dev/null || echo 0); echo $((n+1)) >\"$0.n\"\n"+
+		"if [ \"$n\" = 0 ]; then echo 'max=50000/100000 usage_usec=1000 nr_periods=10 nr_throttled=2 throttled_usec=300 ';\n"+
+		"else echo 'max=50000/100000 usage_usec=91000 nr_periods=4010 nr_throttled=802 throttled_usec=40300 '; fi\n")
+	cmd := exec.Command("bash", "-c", `. "$1"; k="kubectl -n aerolvm"; a=$(spa_cpu "$k" aerolvm-0 agent); r=$(spa_cpu "$k" aerolvm-0 runtime)
+echo "agent: $(spa_cpu_delta "$a" "$(spa_cpu "$k" aerolvm-0 agent)")"; echo "runtime: $(spa_cpu_delta "$r" "$(spa_cpu "$k" aerolvm-0 runtime)")"`,
+		"bash", k8sFile(t, "fckind", "spa.sh"))
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"agent: max=50000/100000 usage_usec=90000 nr_periods=4000 nr_throttled=800 throttled_usec=40000",
+		"runtime: unknown",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
+	}
+	b, _ := os.ReadFile(k8sFile(t, "fckind", "spa.sh"))
+	for _, w := range []string{`cpu0a=$(spa_cpu "$k" $pod agent) cpu0r=$(spa_cpu "$k" $pod runtime)`,
+		`say "cpu agent over the bench: $(spa_cpu_delta "$cpu0a" "$(spa_cpu "$k" $pod agent)")"`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("fckind/spa.sh lacks %q", w)
+		}
+	}
+}
