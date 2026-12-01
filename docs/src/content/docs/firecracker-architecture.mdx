@@ -96,7 +96,7 @@ Each sandbox gets:
 
 A few rules are worth naming up front:
 
-- **Kernel.** The server does not build a kernel. You set the host path to the uncompressed `vmlinux` with `SB_FIRECRACKER_KERNEL` (default `/var/lib/sandboxd/firecracker/vmlinux`). The server checks that path at startup, and the jailer hard-links the file into each sandbox's chroot. Operators supply the kernel; we recommend the build the Firecracker project recommends.
+- **Kernel.** The server does not build a kernel. You set the host path to the uncompressed `vmlinux` with `SB_FIRECRACKER_KERNEL` (default `/var/lib/sandboxd/firecracker/vmlinux`). The server checks that path at startup, and the jailer hard-links the file into each sandbox's chroot. Operators supply the kernel; we recommend the build the Firecracker project recommends. On AWS Nitro machines (the `firecracker-nitro` runtime) the VM boots a different kernel, which AerolVM builds itself: see [The Nitro guest kernel](#the-nitro-guest-kernel).
 - **Devices.** Only MMIO virtio devices: virtio-blk for `rootfs.ext4` and the optional `overlay.ext4`, virtio-net for the TAP, and virtio-vsock for the control channel. There is no PCI bus, so there is no PCI passthrough, no SR-IOV network card and no GPU. Agents that want GPU inference cannot get it inside a Firecracker sandbox today.
 - **Networking.** Each sandbox gets one TAP, one host-side `/30` subnet and one guest IP from its slot. There is no CNI (container network plugin), no second network card and no virtio-balloon (a device for handing memory back to the host). Host-side routing and outbound firewall rules are outside this page.
 - **Randomness.** AerolVM does not attach a virtio-rng device (a virtual device that passes random bytes from the host). Cold-boot guests get their randomness from the kernel's own startup path. Clones from a snapshot or the warm pool would otherwise resume with identical random-number state. Two clones drawing the same `getrandom` bytes is a real correctness problem, not a cosmetic one. TLS session tickets (TLS is the encryption behind HTTPS), JWT nonces and session IDs all depend on it.
@@ -341,6 +341,34 @@ The driver picks the branch from the request alone; there is no separate API. Cr
     ```
   </TabItem>
 </Tabs>
+
+## The Nitro guest kernel
+
+On AWS Nitro machines (the `firecracker-nitro` runtime), a VM boots an EFI `bzImage`, not the `vmlinux` above. AerolVM builds this kernel itself, from Amazon Linux's kernel source, and every release ships three files with it:
+
+- `nitro-guest-kernel_x86_64.bzImage`: the kernel.
+- `nitro-guest-kernel_x86_64.config`: the settings it was built with.
+- `nitro-guest-kernel_x86_64.sha256`: the SHA-256 of both.
+
+The release's `aerolvm` image carries the same kernel for Nitro worker pools on Kubernetes. The image build takes it only if it has the pinned SHA-256.
+
+The build is reproducible: it makes the same bytes every time, on any machine. The source, the compiler and the config are all pinned in [`packaging/guest-kernel/nitro.env`](https://github.com/aerol-ai/microvm/blob/main/packaging/guest-kernel/nitro.env). So you can rebuild the kernel yourself and check that you get the exact file a release ships. This matters most for confidential sandboxes, where the hardware measures the kernel a VM boots.
+
+To check a downloaded kernel, run this in the folder with the three files:
+
+```bash
+sha256sum -c nitro-guest-kernel_x86_64.sha256
+```
+
+To rebuild it from a release's source, you need Docker that can run `linux/amd64` containers. Put the release's tag in place of `vX.Y.Z`:
+
+```bash
+git clone --depth 1 --branch vX.Y.Z https://github.com/aerol-ai/microvm
+cd microvm
+packaging/guest-kernel/build.sh --out rebuilt --check
+```
+
+`--check` fails unless both files match the SHA-256 pinned for that release. If it passes, `rebuilt/` holds the same kernel the release ships, byte for byte.
 
 ## Further reading
 
