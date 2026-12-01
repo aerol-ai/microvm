@@ -283,8 +283,10 @@ func withheldKeys(req *models.CreateSandboxRequest) []string {
 }
 
 // adoptEnvLoader returns the env a start hands a containerd warm-pool
-// container again (runtime.EnvIdentityStarter). That container got its env
-// in the adopt frame, so its spec holds none, and the re-adopt must carry
+// container again (runtime.EnvIdentityStarter), or a Nitro Firecracker VM
+// booted afresh from its kept disk (a KVM restore never calls it: the
+// restored memory holds the env). The container got its env in the adopt
+// frame, so its spec holds none, and the re-adopt must carry
 // exactly what the create's driver request did: the sealed env (which
 // startSandboxLocked has already loaded into sb.Env) with placeholders for
 // the keys the egress gateway injects (P3-2), as createSandbox builds it.

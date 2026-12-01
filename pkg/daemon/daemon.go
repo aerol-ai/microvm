@@ -517,6 +517,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// fields, so any failure is operational (CIDR doesn't fit the pool,
 	// SQLite write failed) and worth crashing for rather than swallowing.
 	if cfg.EnableFirecracker {
+		// Before anything Firecracker starts or reads cfg.JailerUID: the
+		// user every VM runs as.
+		if err := ensureFirecrackerJailerUser(ctx, &cfg, helper != nil, logger); err != nil {
+			return err
+		}
 		pool := tap.New(db)
 		if err := pool.Seed(context.Background(), tap.SeedConfig{
 			BaseCIDR: cfg.FirecrackerTapBaseCIDR,
