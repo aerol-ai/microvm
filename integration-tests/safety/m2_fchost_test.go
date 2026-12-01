@@ -349,3 +349,83 @@ func TestFCHostVerdict(t *testing.T) {
 		})
 	}
 }
+
+// A failed exec must say whether the call failed or the command did
+// (fchost-1201: a template VM's write to /root answered 200 in 9 ms and
+// failed in the guest, and the console showed neither). in_guest keeps the
+// HTTP code, the exit code and the ends of stdout and stderr, prints them,
+// and never prints what it sent: the bearer token is only in the request.
+func TestFCHostRecordsAFailedExec(t *testing.T) {
+	out := fchPy(t, "", `
+calls = []
+def fake(method, path, body=None, timeout=600):
+    calls.append(path)
+    answers = {
+        "sb-ok": (200, {"stdout": "fch-1\n", "stderr": "", "exit_code": 0}),
+        "sb-ro": (200, {"stdout": "", "stderr": "sh: can't create /root/fch: Read-only file system\n", "exit_code": 1}),
+        "sb-gone": (502, {"raw": "toolbox unavailable\n"}),
+        "sb-long": (200, {"stdout": "", "stderr": "x" * 900 + "END", "exit_code": 2, "timed_out": True}),
+    }
+    st, js = answers[path.split("/")[3]]
+    return st, js, {}, 9.0
+m.sb.call = fake
+m.sb.TOKEN = "TOKEN-NEVER-PRINTED"
+res = {sid: m.in_guest(sid, "echo fch-1 > /root/fch && cat /root/fch", "fch-1", "label-" + sid)
+       for sid in ("sb-ok", "sb-ro", "sb-gone", "sb-long")}
+print(json.dumps({"res": res, "fail": m.data.get("exec_failures", []), "calls": calls,
+                  "plain": m.exec_detail(200, None)}))
+`)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	var got struct {
+		Res   map[string][2]any `json:"res"`
+		Fail  []map[string]any  `json:"fail"`
+		Calls []string          `json:"calls"`
+		Plain string            `json:"plain"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got.Res["sb-ok"][0] != true || got.Res["sb-ok"][1] != "fch-1" {
+		t.Errorf("a working exec: %v", got.Res["sb-ok"])
+	}
+	for _, sid := range []string{"sb-ro", "sb-gone", "sb-long"} {
+		if got.Res[sid][0] != false {
+			t.Errorf("%s counted as ok: %v", sid, got.Res[sid])
+		}
+	}
+	if len(got.Fail) != 3 {
+		t.Fatalf("failures kept: %v", got.Fail)
+	}
+	want := map[string][]string{
+		"sb-ro":   {"HTTP 200", "exit 1", `stderr "sh: can't create /root/fch: Read-only file system"`},
+		"sb-gone": {"HTTP 502", `answer {"raw": "toolbox unavailable\n"}`},
+		"sb-long": {"HTTP 200", "exit 2", "timed out", `END"`},
+	}
+	for _, f := range got.Fail {
+		sid, _ := f["sandbox"].(string)
+		detail, _ := f["detail"].(string)
+		if f["label"] != "label-"+sid {
+			t.Errorf("%s label %v", sid, f["label"])
+		}
+		for _, w := range want[sid] {
+			if !strings.Contains(detail, w) {
+				t.Errorf("%s detail %q lacks %q", sid, detail, w)
+			}
+		}
+		if len(detail) > 400 {
+			t.Errorf("%s detail is %d bytes, want it cut short", sid, len(detail))
+		}
+	}
+	if !strings.Contains(out, "FCH exec label-sb-ro in sb-ro failed after 9 ms: HTTP 200, exit 1") {
+		t.Errorf("no console line for the failed exec:\n%s", out)
+	}
+	if strings.Contains(out, "TOKEN-NEVER-PRINTED") {
+		t.Error("the token was printed")
+	}
+	if got.Plain != "HTTP 200, no JSON answer" {
+		t.Errorf("exec_detail with no JSON: %q", got.Plain)
+	}
+	if len(got.Calls) != 4 || got.Calls[0] != "/v1/sandboxes/sb-ok/toolbox/process/execute" {
+		t.Errorf("calls %v", got.Calls)
+	}
+}
