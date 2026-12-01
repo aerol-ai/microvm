@@ -193,6 +193,15 @@ The pool keeps spare microVMs ready ahead of time. It refills itself in the back
 | `SB_FIRECRACKER_VMM_POOL_GC_INTERVAL` | How often the cleanup runs. It stops leftover microVMs from used pool slots, and deletes their records. | `5m` |
 | `SB_FIRECRACKER_VMM_POOL_GC_TTL` | How long a used pool slot waits before the cleanup deletes its record. | `1h` |
 
+### Parked pool for Nitro
+
+A node with `SB_FIRECRACKER_BACKEND=nitro` cannot use the warm pool above: Nitro microVMs have no snapshots. It can keep whole microVMs booted ahead instead. A create of exactly the same image and size takes one, with its env and token handed over in a few milliseconds, and skips the boot. It is off by default.
+
+| Setting | What it does | Default |
+|---|---|---|
+| `SB_FIRECRACKER_NITRO_PARKED_POOL` | Which microVMs to keep booted, as a JSON list, for example `[{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}]`. `disk_gb` is optional. A create with a registry login, an overlay disk or egress rules always boots its own. Parked microVMs count toward the node's Nitro limits; a create that needs the room ends them first. | empty (off) |
+| `SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL` | How often the pool checks itself and boots replacements. A create that takes one also starts a refill. | `5s` |
+
 ### Template and snapshot settings
 
 | Setting | What it does | Default |
