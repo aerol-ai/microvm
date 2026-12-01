@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,10 +38,11 @@ const (
 )
 
 // TestKindMakeWorkerCerts runs on the host, before the kind tests: it
-// makes a cell CA in the cluster's shape and a node certificate for the
-// worker, into AEROL_KUBEPOD_MAKE_CERTS (ca.crt, tls.crt, tls.key). The
-// script puts ca.crt in the sandbox namespace's worker CA ConfigMap and
-// the pair in a Secret the test pod mounts.
+// makes a cell CA in the cluster's shape and node certificates for the
+// worker and for a second worker that takes a sandbox over (the lease
+// fence's test), into AEROL_KUBEPOD_MAKE_CERTS (ca.crt, tls.crt, tls.key,
+// peer.crt, peer.key). The script puts ca.crt in the sandbox namespace's
+// worker CA ConfigMap and the pairs in a Secret the test pod mounts.
 func TestKindMakeWorkerCerts(t *testing.T) {
 	dir := os.Getenv("AEROL_KUBEPOD_MAKE_CERTS")
 	if dir == "" {
@@ -48,7 +50,8 @@ func TestKindMakeWorkerCerts(t *testing.T) {
 	}
 	cell := podtrusttest.NewCell(t)
 	_, certPEM, keyPEM := cell.Node(t, kindEnv(t, "AEROL_KUBEPOD_WORKER"), "worker")
-	for name, b := range map[string][]byte{"ca.crt": cell.CertPEM, "tls.crt": certPEM, "tls.key": keyPEM} {
+	_, peerPEM, peerKeyPEM := cell.Node(t, kindEnv(t, "AEROL_KUBEPOD_PEER_WORKER"), "worker")
+	for name, b := range map[string][]byte{"ca.crt": cell.CertPEM, "tls.crt": certPEM, "tls.key": keyPEM, "peer.crt": peerPEM, "peer.key": peerKeyPEM} {
 		if err := os.WriteFile(filepath.Join(dir, name), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -68,6 +71,13 @@ func kindEnv(t *testing.T, k string) string {
 // the worker's node certificate and the CA ConfigMap the script made.
 func kindDriver(t *testing.T) (*Driver, *Client, string) {
 	t.Helper()
+	return kindDriverAs(t, "AEROL_KUBEPOD_WORKER", "tls", nil)
+}
+
+// kindDriverAs is kindDriver for the worker named by workerEnv, with its
+// certificate pair certName.crt/.key, and edit applied to its config.
+func kindDriverAs(t *testing.T, workerEnv, certName string, edit func(*Config)) (*Driver, *Client, string) {
+	t.Helper()
 	if os.Getenv("AEROL_KUBEPOD_KIND") != "1" {
 		t.Skip("runs inside a kind pod; see integration-tests/k8s/kubepod-driver.sh")
 	}
@@ -76,14 +86,14 @@ func kindDriver(t *testing.T) (*Driver, *Client, string) {
 		t.Fatal(err)
 	}
 	certDir := kindEnv(t, "AEROL_KUBEPOD_WORKER_CERT_DIR")
-	cert, err := tls.LoadX509KeyPair(filepath.Join(certDir, "tls.crt"), filepath.Join(certDir, "tls.key"))
+	cert, err := tls.LoadX509KeyPair(filepath.Join(certDir, certName+".crt"), filepath.Join(certDir, certName+".key"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ns := kindEnv(t, "AEROL_KUBEPOD_NAMESPACE")
-	d, err := New(Config{
+	cfg := Config{
 		Namespace:         ns,
-		WorkerID:          kindEnv(t, "AEROL_KUBEPOD_WORKER"),
+		WorkerID:          kindEnv(t, workerEnv),
 		RuntimeClasses:    map[string]string{models.RuntimeDocker: kindEnv(t, "AEROL_KUBEPOD_CLASS")},
 		ToolboxImage:      kindEnv(t, "AEROL_KUBEPOD_TOOLBOX_IMAGE"),
 		ToolboxPath:       kindEnv(t, "AEROL_KUBEPOD_TOOLBOX_PATH"),
@@ -93,7 +103,11 @@ func kindDriver(t *testing.T) (*Driver, *Client, string) {
 		StopGrace:         2 * time.Second,
 		WorkerCAConfigMap: kindEnv(t, "AEROL_KUBEPOD_WORKER_CA_CONFIGMAP"),
 		ClientCertificate: func() (*tls.Certificate, error) { return &cert, nil },
-	}, client, slog.Default())
+	}
+	if edit != nil {
+		edit(&cfg)
+	}
+	d, err := New(cfg, client, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,4 +394,123 @@ func TestKindDriverWatch(t *testing.T) {
 		return nil
 	})
 	step("destroy", func() error { return d.Destroy(ctx, &models.Sandbox{ID: id}) })
+}
+
+// TestKindDriverLease is the lease fence (plan D17) on a real kubelet: a
+// failover.policy=recreate sandbox's pod runs while its worker renews its
+// lease, ends by itself (every process, then the container, which the
+// kubelet does not start again) once the worker can no longer prove it
+// owns the sandbox, and a second worker taking the sandbox over makes its
+// own pod only after the first one is gone.
+func TestKindDriverLease(t *testing.T) {
+	const lease = 6 * time.Second
+	var owned atomic.Bool
+	owned.Store(true)
+	leaseEnd := func(string) (time.Time, bool) {
+		if !owned.Load() {
+			return time.Time{}, false
+		}
+		// A worker whose authoritative reads succeed.
+		return time.Now().Add(lease), true
+	}
+	d, client, ns := kindDriverAs(t, "AEROL_KUBEPOD_WORKER", "tls", func(c *Config) { c.Lease, c.LeaseEnd = lease, leaseEnd })
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	leaseCtx, stopLease := context.WithCancel(ctx)
+	leaseDone := make(chan struct{})
+	go func() { defer close(leaseDone); d.RunLease(leaseCtx) }()
+	defer func() { stopLease(); <-leaseDone }()
+	step := kindStep(t)
+
+	id := newSandboxID()
+	req := models.CreateSandboxRequest{Image: kindEnv(t, "AEROL_KUBEPOD_IMAGE"), CPU: 0.25, MemoryMB: 128,
+		ContainerCommand: []string{"sleep", "3600"}, Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}
+	t.Cleanup(func() { _ = d.Destroy(context.Background(), &models.Sandbox{ID: id}) })
+	step("create: the pod is leased before its adopt, and carries the fence in its spec", func() error {
+		if _, err := d.Create(ctx, req, id, kindToolboxToken, nil); err != nil {
+			return err
+		}
+		p, err := client.GetPod(ctx, ns, id)
+		if err != nil {
+			return err
+		}
+		if leaseOf(p) != lease {
+			return fmt.Errorf("the pod's lease is %s, want %s", leaseOf(p), lease)
+		}
+		return nil
+	})
+	running := func() (*Pod, error) {
+		p, err := client.GetPod(ctx, ns, id)
+		if err != nil {
+			return nil, err
+		}
+		if p.Status == nil || p.Status.Phase != PhaseRunning {
+			return p, fmt.Errorf("pod phase %v", p.Status)
+		}
+		return p, nil
+	}
+	step("renewed: the pod still runs after three leases", func() error {
+		time.Sleep(3 * lease)
+		_, err := running()
+		return err
+	})
+	step("the worker can no longer prove it owns the sandbox: the pod ends by itself, with the lease as its reason", func() error {
+		owned.Store(false)
+		lost := time.Now()
+		for {
+			p, err := client.GetPod(ctx, ns, id)
+			if err != nil {
+				return err
+			}
+			if p.Status != nil && p.Status.Phase == PhaseFailed {
+				cs := sandboxStatus(p)
+				if cs == nil || cs.State.Terminated == nil || cs.State.Terminated.ExitCode != 75 || !strings.Contains(cs.State.Terminated.Message, "lease ran out") {
+					return fmt.Errorf("the pod ended, but not by its lease: %+v", cs)
+				}
+				t.Logf("the pod ended %s after the worker lost its lease (lease %s)", time.Since(lost).Round(100*time.Millisecond), lease)
+				return nil
+			}
+			if time.Since(lost) > 2*lease+10*time.Second {
+				return fmt.Errorf("the pod still runs %s after the worker lost its lease", time.Since(lost).Round(time.Second))
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	})
+	stopLease()
+	<-leaseDone
+
+	peer, _, _ := kindDriverAs(t, "AEROL_KUBEPOD_PEER_WORKER", "peer", func(c *Config) {
+		c.Lease = lease
+		c.LeaseEnd = func(string) (time.Time, bool) { return time.Now().Add(lease), true }
+	})
+	t.Cleanup(func() { _ = peer.Destroy(context.Background(), &models.Sandbox{ID: id}) })
+	step("a second worker takes the sandbox over: it waits for the first pod to go, then makes its own", func() error {
+		waits := 0
+		for {
+			st, err := peer.Create(ctx, req, id, kindToolboxToken, nil)
+			if err == nil {
+				p, gerr := client.GetPod(ctx, ns, id)
+				if gerr != nil {
+					return gerr
+				}
+				if p.Metadata.Labels[LabelWorker] != kindEnv(t, "AEROL_KUBEPOD_PEER_WORKER") || st.ContainerIP == "" {
+					return fmt.Errorf("the new pod belongs to %q", p.Metadata.Labels[LabelWorker])
+				}
+				if waits == 0 {
+					return errors.New("the new pod was made with no wait for the first")
+				}
+				t.Logf("the takeover waited %d tries for the first pod to go", waits)
+				return nil
+			}
+			if !errors.Is(err, models.ErrEarlierCopyPresent) {
+				return err
+			}
+			waits++
+			if waits > 60 {
+				return fmt.Errorf("still waiting for the first pod: %v", err)
+			}
+			time.Sleep(time.Second)
+		}
+	})
+	step("destroy", func() error { return peer.Destroy(ctx, &models.Sandbox{ID: id}) })
 }

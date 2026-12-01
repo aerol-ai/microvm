@@ -44,6 +44,69 @@ type fakeToolboxd struct {
 	// the adopt's answer.
 	identity func() string
 	ack      func(*readyproto.ReadySignal)
+	// The lease, kept as cmd/toolboxd pod_lease.go keeps it, on a clock of
+	// the pod's own (clockOrigin plus clockOffset), which shares nothing
+	// with the worker's. leaseCap > 0 makes the pod fenced: its adopt then
+	// needs a live lease. leaseStatus answers every renewal with that
+	// status instead; leaseEdit edits an answer; leaseHold, when set, holds
+	// each renewal until it is closed.
+	leaseBoot   string
+	leaseCap    time.Duration
+	leaseUntil  time.Duration
+	clockOrigin time.Time
+	clockOffset time.Duration
+	leaseGrants []podtrust.LeaseGrant
+	leaseStatus int
+	leaseEdit   func(*podtrust.LeaseState)
+	leaseHold   chan struct{}
+}
+
+// podClock is the fake pod's lease clock. Callers hold f.mu.
+func (f *fakeToolboxd) podClock() time.Duration {
+	return time.Since(f.clockOrigin) + f.clockOffset
+}
+
+// leaseEndsAt is when, on the real clock, the fake pod's lease runs out.
+func (f *fakeToolboxd) leaseEndsAt() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.clockOrigin.Add(f.leaseUntil - f.clockOffset)
+}
+
+func (f *fakeToolboxd) grants() []podtrust.LeaseGrant {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]podtrust.LeaseGrant(nil), f.leaseGrants...)
+}
+
+func (f *fakeToolboxd) serveLease(w http.ResponseWriter, body []byte) {
+	var g podtrust.LeaseGrant
+	_ = json.Unmarshal(body, &g)
+	f.mu.Lock()
+	hold := f.leaseHold
+	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.leaseGrants = append(f.leaseGrants, g)
+	if f.leaseStatus != 0 {
+		http.Error(w, "lease refused", f.leaseStatus)
+		return
+	}
+	now := f.podClock()
+	if g.Boot == f.leaseBoot && g.UntilMs > 0 {
+		until := min(time.Duration(g.UntilMs)*time.Millisecond, now+f.leaseCap)
+		if until > now && until > f.leaseUntil {
+			f.leaseUntil = until
+		}
+	}
+	st := podtrust.LeaseState{Boot: f.leaseBoot, NowMs: now.Milliseconds(), UntilMs: f.leaseUntil.Milliseconds()}
+	if f.leaseEdit != nil {
+		f.leaseEdit(&st)
+	}
+	_ = json.NewEncoder(w).Encode(st)
 }
 
 func (f *fakeToolboxd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -61,10 +124,17 @@ func (f *fakeToolboxd) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(podtrust.Identity{Token: tok})
+	case podtrust.LeasePath:
+		f.serveLease(w, body)
 	case podtrust.AdoptPath:
 		var fr readyproto.AdoptFrame
 		_ = json.Unmarshal(body, &fr)
 		f.mu.Lock()
+		if f.leaseCap > 0 && f.leaseUntil <= f.podClock() {
+			f.mu.Unlock()
+			http.Error(w, "adopt: no live lease", http.StatusPreconditionFailed)
+			return
+		}
 		f.frames = append(f.frames, fr)
 		f.mu.Unlock()
 		ack := readyproto.ReadySignal{Event: readyproto.EventReady, SandboxID: fr.SandboxID, Token: fr.Token, Nonce: fr.Nonce, EnvDigest: readyproto.EnvDigest(fr.Nonce, fr.Env)}
@@ -102,13 +172,22 @@ func (f *fakeToolboxd) serve(pool *podtrustPool) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	f.ln = ln
+	// Under mu, and served from a local: a test may start the listener
+	// again from another goroutine (TestProofWaitsForToolboxdToListen).
+	srv := &http.Server{Handler: f, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second}
+	f.mu.Lock()
+	f.ln, f.srv = ln, srv
 	f.port = ln.Addr().(*net.TCPAddr).Port
-	f.srv = &http.Server{Handler: f, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = f.srv.ServeTLS(ln, "", "") }()
+	f.mu.Unlock()
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
 }
 
-func (f *fakeToolboxd) stop() { _ = f.srv.Close() }
+func (f *fakeToolboxd) stop() {
+	f.mu.Lock()
+	srv := f.srv
+	f.mu.Unlock()
+	_ = srv.Close()
+}
 
 // podtrustPool is a cell CA in the cluster's shape, and worker-0's node
 // certificate signed by it. podtrusttest, not internal/cluster: the kind
@@ -145,11 +224,17 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, nil)
+}
+
+// newHarnessWith is newHarness with edit applied to the driver's config.
+func newHarnessWith(t *testing.T, edit func(*Config)) *harness {
+	t.Helper()
 	h := &harness{f: newFakeAPI(t), iss: identitytest.New(t)}
 	h.issuer = "https://kubernetes.default.svc.cluster.local"
 	h.f.setOIDC(h.issuer, h.iss.JWKS(), false)
 	h.pool = newPodtrustPool(t)
-	h.tb = &fakeToolboxd{t: t}
+	h.tb = &fakeToolboxd{t: t, leaseBoot: "boot-1", clockOrigin: time.Now(), clockOffset: 7 * time.Hour}
 	h.tb.identity = func() string { return h.tokenFor(h.currentUID(), nil) }
 	h.tb.serve(h.pool)
 	t.Cleanup(h.tb.stop)
@@ -165,6 +250,9 @@ func newHarness(t *testing.T) *harness {
 		c.AdoptPort = h.tb.port
 		worker := h.pool.worker
 		c.ClientCertificate = func() (*tls.Certificate, error) { return &worker, nil }
+		if edit != nil {
+			edit(c)
+		}
 	})
 	h.d.handOverFn = h.d.handOver
 	return h
@@ -454,7 +542,7 @@ func TestToolboxEndpointRefusals(t *testing.T) {
 	}
 	// A pod that does not answer TLS at all.
 	h.d.cfg.AdoptPort = 1
-	if err := h.d.handOver(context.Background(), testID, "uid-x", "127.0.0.1", testID, secretToken, nil); err == nil {
+	if err := h.d.handOver(context.Background(), &Pod{Metadata: ObjectMeta{Name: testID, UID: "uid-x"}}, "127.0.0.1", testID, secretToken, nil); err == nil {
 		t.Fatal("unreachable pod: want an error")
 	}
 }

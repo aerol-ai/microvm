@@ -162,17 +162,29 @@ func (s *Service) probeProgramExit(ctx context.Context, sb *models.Sandbox) bool
 // readMainProgram GETs the sandbox's toolboxd /health. It is unauthenticated,
 // like the readiness poll, so no toolbox token is read or sent.
 func (s *Service) readMainProgram(ctx context.Context, sb *models.Sandbox) (toolboxMainProgram, error) {
-	addr, err := s.toolboxAddress(ctx, sb)
-	if err != nil {
-		return toolboxMainProgram{}, err
+	client := s.programExitClient()
+	var url string
+	if base, transport, ok, err := s.toolboxChannel(ctx, sb); ok {
+		// Pod mode: every call to the toolbox goes on the pinned link,
+		// /health included.
+		if err != nil {
+			return toolboxMainProgram{}, err
+		}
+		url, client = base+"/health", &http.Client{Transport: transport, Timeout: programExitProbeTimeout}
+	} else {
+		addr, err := s.toolboxAddress(ctx, sb)
+		if err != nil {
+			return toolboxMainProgram{}, err
+		}
+		url = "http://" + addr + "/health"
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, programExitProbeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+addr+"/health", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
 		return toolboxMainProgram{}, err
 	}
-	resp, err := s.programExitClient().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return toolboxMainProgram{}, err
 	}

@@ -14,6 +14,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/netip"
 
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
@@ -324,6 +325,24 @@ type ToolboxAddresser interface {
 func AsToolboxAddresser(rt Runtime) (ToolboxAddresser, bool) {
 	a, ok := rt.(ToolboxAddresser)
 	return a, ok
+}
+
+// ToolboxChannel is a runtime whose sandboxes' toolbox is reached only over
+// a channel of its own, never at ContainerIP:ToolboxPort: a pod-mode
+// sandbox (kubepod), whose plain port answers /health only and whose
+// toolbox API is on the worker's pinned mTLS link. ToolboxChannel returns
+// the base URL to call (https) and the transport to send every toolbox
+// call on; that transport refuses any other scheme, so a toolbox token is
+// never sent in clear.
+type ToolboxChannel interface {
+	ToolboxChannel(ctx context.Context, containerRef string) (base string, transport http.RoundTripper, err error)
+}
+
+// AsToolboxChannel returns the channel surface when rt implements it.
+// Callers fall back to ToolboxAddresser, then ContainerIP:ToolboxPort.
+func AsToolboxChannel(rt Runtime) (ToolboxChannel, bool) {
+	c, ok := rt.(ToolboxChannel)
+	return c, ok
 }
 
 // IdentityStarter is a Runtime whose start must hand the container its

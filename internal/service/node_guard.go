@@ -372,6 +372,11 @@ func (s *Service) nodeGuardRuntimeName(chosenRuntime string) string {
 	case models.RuntimeWasm, models.RuntimeIsolate:
 		return ""
 	}
+	if s.cfg.ContainerEngine == models.ContainerEngineKubepod {
+		// Pod mode: a sandbox is a pod on no host bridge of this
+		// worker's; the cluster's NetworkPolicy is its guard.
+		return ""
+	}
 	if s.cfg.ContainerEngine == models.ContainerEngineContainerd {
 		return models.ContainerEngineContainerd
 	}

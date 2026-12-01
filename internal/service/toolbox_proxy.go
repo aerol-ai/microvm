@@ -109,7 +109,7 @@ func (s *Service) serveToolboxReverseProxy(ctx, callCtx context.Context, sandbox
 	// Dials again while toolboxd refuses the connection (I1): inside the
 	// dial, so no part of the request has gone out and the call is still
 	// counted once below.
-	proxy.Transport = toolboxhttp.ProxyTransport
+	proxy.Transport = endpoint.RoundTripper(toolboxhttp.ProxyTransport)
 	originalDirector := proxy.Director
 	toolboxToken := endpoint.Token
 	proxy.Director = func(req *http.Request) {
@@ -290,13 +290,18 @@ func (s *Service) roundTripToolbox(ctx, callCtx context.Context, sandboxID, meth
 		resp, err := s.roundTripHostToolbox(callCtx, sandbox, host, method, path, query, body, headers)
 		return resp, false, err
 	}
-	req, err := s.newNetworkToolboxRequest(callCtx, sandbox, method, path, query, body, headers)
+	req, transport, err := s.newNetworkToolboxRequest(callCtx, sandbox, method, path, query, body, headers)
 	if err != nil {
 		return nil, false, err
 	}
 	// The same refused-dial retry as the reverse proxy (I1): body is read
-	// only once the connection is made, so it is never sent twice.
-	resp, err := toolboxhttp.ProxyClient(0).Do(req)
+	// only once the connection is made, so it is never sent twice. A
+	// pod-mode sandbox's call goes on its pinned link instead.
+	client := toolboxhttp.ProxyClient(0)
+	if transport != nil {
+		client = &http.Client{Transport: transport}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if stopped := s.toolboxBrokenCause(callCtx, sandbox); stopped != nil {
 			return nil, false, stopped
@@ -365,19 +370,22 @@ func (s *Service) roundTripHostToolbox(ctx context.Context, sandbox *models.Sand
 	return rec.Result(), nil
 }
 
-func (s *Service) newNetworkToolboxRequest(ctx context.Context, sandbox *models.Sandbox, method, path string, query url.Values, body io.Reader, headers http.Header) (*http.Request, error) {
+// newNetworkToolboxRequest builds a toolbox call for sandbox, and returns
+// the transport it must go on: nil for the shared toolbox transport, or a
+// pod-mode sandbox's pinned link (ToolboxEndpoint.Transport).
+func (s *Service) newNetworkToolboxRequest(ctx context.Context, sandbox *models.Sandbox, method, path string, query url.Values, body io.Reader, headers http.Header) (*http.Request, http.RoundTripper, error) {
 	endpoint, err := s.toolboxEndpointForActiveCall(ctx, sandbox)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	target, err := url.Parse(endpoint.URL)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resolved := target.ResolveReference(&url.URL{Path: path, RawQuery: query.Encode()})
 	req, err := http.NewRequestWithContext(ctx, method, resolved.String(), body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for key, values := range headers {
 		for _, value := range values {
@@ -390,5 +398,5 @@ func (s *Service) newNetworkToolboxRequest(ctx context.Context, sandbox *models.
 	// Daytona and Runloop toolbox calls build their request here: the
 	// caller's headers are copied, so the trace context is set last (A3).
 	observability.InjectTraceContext(ctx, req.Header)
-	return req, nil
+	return req, endpoint.Transport, nil
 }
