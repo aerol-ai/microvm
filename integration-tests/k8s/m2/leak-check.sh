@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # leak-check.sh: what an M2 spike run left in AWS. Read-only: describe and
-# list calls only; it deletes nothing. spa.sh and spb.sh run the same check
-# at their end.
+# list calls only; it deletes nothing. spa.sh, spb.sh and fchost.sh run the
+# same check at their end.
 #
 #   leak-check.sh <run name>     # what carries owner=aerolvm-spike and aerol:run=<run name>,
 #                                # and the run's kit in S3 (builds/spike-m2/<run name>/)

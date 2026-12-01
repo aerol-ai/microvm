@@ -1,0 +1,365 @@
+{{- /*
+Pod mode (install.mode: pod; plans/security-gaps-m1-m4.md §6, M4): no
+privileged pod anywhere. Each sandbox is a Kubernetes pod of its own, with a
+RuntimeClass, in a namespace of its own (podMode.sandboxNamespace). The worker
+is sandboxd alone, in a pod that passes Pod Security "restricted", whose only
+Kubernetes rights are pods create, delete, get, list and watch in that
+namespace (internal/runtime/kubepod). Every other install renders as before:
+each template here is gated on install.mode.
+*/ -}}
+
+{{- /* install.mode: "default" (the worker pod holds containerd and every
+sandbox) or "pod". */ -}}
+{{- define "aerolvm.installMode" -}}
+{{- $mode := toString ((.Values.install | default dict).mode | default "default") -}}
+{{- if not (has $mode (list "default" "pod")) -}}
+{{- fail (printf "install.mode is default or pod, got %q" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+
+{{- /* The pod-mode worker's node ID (SB_NODE_ID): it labels the worker's
+sandbox pods, and its certificate names it (node:<id>). The StatefulSet's one
+pod, so it is known when the chart renders the certificate. */ -}}
+{{- define "aerolvm.podWorkerID" -}}
+{{- printf "%s-0" (include "aerolvm.name" .) -}}
+{{- end -}}
+
+{{- define "aerolvm.podWorkerServiceAccount" -}}
+{{- printf "%s-worker" (include "aerolvm.name" .) -}}
+{{- end -}}
+
+{{- /* The worker certificate's Secret (tls.crt, tls.key) and the worker CA's
+ConfigMap (ca.crt, in the sandbox namespace): the operator's own, or the
+chart's. */ -}}
+{{- define "aerolvm.podWorkerCertSecret" -}}
+{{- (((.Values.podMode | default dict).workerCertificate | default dict).existingSecret) | default (printf "%s-worker-cert" (include "aerolvm.name" .)) -}}
+{{- end -}}
+
+{{- define "aerolvm.podWorkerCAConfigMap" -}}
+{{- (((.Values.podMode | default dict).workerCertificate | default dict).existingCAConfigMap) | default (printf "%s-worker-ca" (include "aerolvm.name" .)) -}}
+{{- end -}}
+
+{{- /* The runtime a create that names none gets: worker.defaultRuntime, or
+gvisor when it is offered, or the one runtime offered. */ -}}
+{{- define "aerolvm.podDefaultRuntime" -}}
+{{- $classes := (.Values.podMode | default dict).runtimeClasses | default dict -}}
+{{- $def := toString (.Values.worker.defaultRuntime | default "") | trim -}}
+{{- if and (not $def) (hasKey $classes "gvisor") -}}
+{{- $def = "gvisor" -}}
+{{- else if and (not $def) (eq (len $classes) 1) -}}
+{{- $def = first (keys $classes) -}}
+{{- end -}}
+{{- $def -}}
+{{- end -}}
+
+{{- /* SB_KUBEPOD_RUNTIME_CLASSES: runtime=RuntimeClass, sorted. */ -}}
+{{- define "aerolvm.podRuntimeClassesEnv" -}}
+{{- $classes := (.Values.podMode | default dict).runtimeClasses | default dict -}}
+{{- $pairs := list -}}
+{{- range $rt := keys $classes | sortAlpha -}}
+{{- $pairs = append $pairs (printf "%s=%s" $rt (index $classes $rt)) -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- end -}}
+
+{{- /* The RuntimeClasses sandbox pods may name, sorted, for the admission
+policy. */ -}}
+{{- define "aerolvm.podAllowedClasses" -}}
+{{- $classes := (.Values.podMode | default dict).runtimeClasses | default dict -}}
+{{- $out := list -}}
+{{- range $rt := keys $classes -}}
+{{- $out = append $out (toString (index $classes $rt)) -}}
+{{- end -}}
+{{- $out | uniq | sortAlpha | toJson -}}
+{{- end -}}
+
+{{- /*
+What pod mode cannot run, refused at helm install with what to do instead,
+as sandboxd would refuse it at boot (internal/config/kubepod.go loadKubepod)
+or as it could not work in a pod with no rights. pkg/daemon's
+chart_podmode_test.go checks each against sandboxd.
+*/ -}}
+{{- define "aerolvm.podModeChecks" -}}
+{{- $p := .Values.podMode | default dict }}
+{{- $in := "in pod mode (install.mode: pod)" }}
+{{- if ne .Values.mode "single" }}
+{{- fail (printf "mode=%s cannot run %s yet: in cluster mode the operator makes every worker, and it makes no pod-mode worker until M4 PR 10. Use mode=single, or install.mode=default." .Values.mode $in) }}
+{{- end }}
+{{- if eq (toString .Values.privilegeMode) "split" }}
+{{- fail (printf "privilegeMode=split cannot run %s: split hands the default install's root work to a helper, and a pod-mode worker has no root work at all. Leave privilegeMode at single or auto; pod mode ignores it." $in) }}
+{{- end }}
+{{- if .Values.edge.enabled }}
+{{- fail (printf "edge.enabled cannot run %s yet: Caddy cannot reach a pod-mode sandbox's toolbox, which answers only on the worker's pinned mTLS link, so every sandbox link would answer 503. Reach the API through the Service (service.type)." $in) }}
+{{- end }}
+{{- range $what, $on := dict "worker.wasm.enabled" .Values.worker.wasm.enabled "worker.isolate.enabled" .Values.worker.isolate.enabled "worker.firecracker.enabled" .Values.worker.firecracker.enabled }}
+{{- if $on }}
+{{- fail (printf "%s cannot run %s: these sandboxes run on the worker's own machine, as its processes, and a pod-mode worker has no rights there. Pod mode runs each sandbox as a pod with a RuntimeClass (podMode.runtimeClasses)." $what $in) }}
+{{- end }}
+{{- end }}
+{{- if eq (toString .Values.worker.externalStorage.enabled) "true" }}
+{{- fail (printf "worker.externalStorage.enabled cannot run %s: each mount needs rights on the worker's machine, and sandboxd answers every create with mounts 501 in pod mode. Leave it empty or false." $in) }}
+{{- end }}
+{{- if eq (toString .Values.worker.gvisor.checkpointMoves) "true" }}
+{{- fail (printf "worker.gvisor.checkpointMoves cannot run %s: a sandbox pod is not moved with its memory; a stop deletes the pod and a start makes a new one. Leave it empty or false." $in) }}
+{{- end }}
+{{- if (.Values.worker.stateVolume | default dict).hostPath }}
+{{- fail (printf "worker.stateVolume.hostPath cannot run %s: the worker pod passes Pod Security restricted, which allows no host path. Use an emptyDir or a persistentVolumeClaim." $in) }}
+{{- end }}
+{{- if not .Values.networkPolicy.enabled }}
+{{- if .Values.worker.blockPrivateByDefault }}
+{{- fail (printf "worker.blockPrivateByDefault=true needs networkPolicy.enabled=true %s: with no firewall on the worker, the sandbox namespace's NetworkPolicy is what keeps sandboxes off private addresses. Turn networkPolicy.enabled on, or set worker.blockPrivateByDefault=false to let sandboxes reach private addresses." $in) }}
+{{- end }}
+{{- if or .Values.worker.egressDenyFloor .Values.worker.egressPrivateRanges }}
+{{- fail (printf "worker.egressDenyFloor and worker.egressPrivateRanges need networkPolicy.enabled=true %s: the sandbox namespace's NetworkPolicy is what holds them." $in) }}
+{{- end }}
+{{- end }}
+{{- /* That NetworkPolicy is the only wall between a sandbox and private
+addresses in pod mode (sandboxd refuses its own firewall there), and a
+network plugin that does not enforce NetworkPolicy ignores it without a
+word: the cloud metadata address, the VPC, every pod and Service, the
+worker's API and the kubelet would all be open. The chart cannot see the
+plugin, so the operator says it: podMode.networkPolicyEnforced. */}}
+{{- $enforced := $p.networkPolicyEnforced }}
+{{- if not (kindIs "bool" $enforced) }}
+{{- fail (printf "podMode.networkPolicyEnforced is true or false, got %v (pod mode)." $enforced) }}
+{{- end }}
+{{- if and (or .Values.worker.blockPrivateByDefault .Values.worker.egressDenyFloor .Values.worker.egressPrivateRanges) (not $enforced) }}
+{{- fail (printf "worker.blockPrivateByDefault, worker.egressDenyFloor and worker.egressPrivateRanges need podMode.networkPolicyEnforced=true %s: the sandbox namespace's NetworkPolicy is the only thing that keeps sandboxes off private addresses (the cloud metadata address, the VPC, every pod and Service, the worker and the kubelet), and a network plugin that does not enforce NetworkPolicy ignores it silently. Calico, Cilium, and the AWS VPC CNI with enableNetworkPolicy=true enforce it; the VPC CNI on its defaults and flannel do not. Set podMode.networkPolicyEnforced=true once your plugin enforces NetworkPolicy, or set worker.blockPrivateByDefault=false (and no egress ranges) to let sandboxes reach private addresses on purpose." $in) }}
+{{- end }}
+{{- /* worker.extraEnv: what sandboxd refuses in pod mode, what the chart
+sets itself, and what the NetworkPolicy does instead. A switch is refused
+only when on (strconv.ParseBool's true, as sandboxd reads it). */}}
+{{- $true := list "1" "t" "T" "TRUE" "true" "True" }}
+{{- $host := "it needs rights on the worker's machine, and a pod-mode worker has none" }}
+{{- $noDocker := "there is no Docker in pod mode: each sandbox is a pod" }}
+{{- $hostRuntime := "these sandboxes run on the worker's own machine, as its processes; pod mode runs each sandbox as a pod" }}
+{{- $switches := dict
+  "SB_ENABLE_NETWORK_RULES" (printf "%s; the sandbox namespace's NetworkPolicy keeps sandboxes off private addresses instead (networkPolicy.enabled)" $host)
+  "SB_INGRESS_PROXY_ROUTING" $host
+  "SB_ENABLE_FIRECRACKER" $hostRuntime
+  "SB_DOCKER_ENABLED" $noDocker
+  "SB_DOCKER_POOL_ENABLED" $noDocker
+  "SB_DOCKER_NETNS_POOL_ENABLED" $noDocker
+  "SB_ENABLE_SSH_GATEWAY" "the SSH gateway reaches a sandbox's toolbox in clear, and in pod mode the toolbox answers only on the worker's pinned mTLS link"
+  "SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT" "it needs the worker's firewall; set worker.blockPrivateByDefault, which the sandbox namespace's NetworkPolicy carries out"
+  "SB_ENABLE_WASM" $hostRuntime
+  "SB_ENABLE_ISOLATE" $hostRuntime }}
+{{- $any := dict
+  "SB_PRIVILEGE_MODE" "privilege modes split the default install's root work, and a pod-mode worker has none"
+  "SB_OWNERSHIP_LEASE_FILE" "each sandbox pod holds its own lease, which the worker renews; no supervisor reads a lease file"
+  "SB_EGRESS_DENY_FLOOR_CIDRS" "set worker.egressDenyFloor: the sandbox namespace's NetworkPolicy holds it"
+  "SB_EGRESS_DENY_FLOOR_FILE" "set worker.egressDenyFloor: the sandbox namespace's NetworkPolicy holds it"
+  "SB_EGRESS_PRIVATE_DEFAULT_CIDRS" "set worker.egressPrivateRanges: the sandbox namespace's NetworkPolicy holds it"
+  "SB_TOOLBOX_PORT" "the sandbox namespace's NetworkPolicy lets the worker reach toolboxd on ports 2280 and 2281 only"
+  "SB_CONTAINER_ENGINE" "the chart sets it to kubepod"
+  "SB_NODE_ID" "the chart sets it to the worker pod's name, which its certificate names"
+  "SB_CONTAINER_RUNTIME" "the chart sets it from worker.defaultRuntime"
+  "SB_HOST_RUNTIMES" "the chart sets it from podMode.runtimeClasses" }}
+{{- $env := .Values.worker.extraEnv | default dict }}
+{{- range $k := keys $env | sortAlpha }}
+{{- $v := index $env $k | toString | trim }}
+{{- if and (hasKey $switches $k) (has $v $true) }}
+{{- fail (printf "worker.extraEnv.%s=%s cannot run %s: %s." $k $v $in (index $switches $k)) }}
+{{- end }}
+{{- if hasKey $any $k }}
+{{- fail (printf "worker.extraEnv.%s cannot be set %s: %s. Remove it." $k $in (index $any $k)) }}
+{{- end }}
+{{- if hasPrefix "SB_KUBEPOD_" $k }}
+{{- fail (printf "worker.extraEnv.%s cannot be set %s: the chart sets every SB_KUBEPOD_ setting from podMode. Remove it." $k $in) }}
+{{- end }}
+{{- end }}
+{{- /* The RuntimeClasses. sandboxd names runtimes docker (runc) and gvisor
+in pod mode; kata is reserved, and every create of it is refused. */}}
+{{- $classes := $p.runtimeClasses | default dict }}
+{{- if not $classes }}
+{{- fail (printf "podMode.runtimeClasses is empty %s: map at least one runtime to the RuntimeClass its sandbox pods get, such as gvisor: gvisor." $in) }}
+{{- end }}
+{{- range $rt := keys $classes | sortAlpha }}
+{{- $class := toString (index $classes $rt) }}
+{{- if not (has $rt (list "docker" "gvisor")) }}
+{{- fail (printf "podMode.runtimeClasses.%s cannot run %s: sandboxd offers the runtimes docker and gvisor there (kata is reserved). Map one of them to the RuntimeClass you want, such as gvisor: kata-qemu." $rt $in) }}
+{{- end }}
+{{- if or (gt (len $class) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $class)) }}
+{{- fail (printf "podMode.runtimeClasses.%s=%q is not a RuntimeClass name (pod mode)." $rt $class) }}
+{{- end }}
+{{- if and (or (eq $rt "docker") (eq $class "runc")) (not $p.allowRunc) }}
+{{- fail (printf "podMode.runtimeClasses.%s=%s is plain runc, which pod mode refuses unless podMode.allowRunc=true: it shares the machine's kernel with the sandbox. Allow it only for code you trust, or map gvisor to an isolating RuntimeClass." $rt $class) }}
+{{- end }}
+{{- end }}
+{{- $def := include "aerolvm.podDefaultRuntime" . }}
+{{- if not (hasKey $classes $def) }}
+{{- fail (printf "worker.defaultRuntime=%q has no RuntimeClass %s: set it to one of podMode.runtimeClasses (%s)." $def $in (keys $classes | sortAlpha | join ", ")) }}
+{{- end }}
+{{- with $p.startTimeout }}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$" (toString .)) }}
+{{- fail (printf "podMode.startTimeout %q is not a duration sandboxd reads in pod mode, such as 2m." (toString .)) }}
+{{- end }}
+{{- end }}
+{{- $ns := toString ($p.sandboxNamespace | default "") }}
+{{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}
+{{- fail (printf "podMode.sandboxNamespace %q is not a namespace name (pod mode)." $ns) }}
+{{- end }}
+{{- if or (eq $ns "default") (hasPrefix "kube-" $ns) }}
+{{- fail (printf "podMode.sandboxNamespace cannot be %s in pod mode: the chart puts the sandbox NetworkPolicy, the admission policy and the worker's pod rights on it, which would cut off or take over the cluster's own pods there (cluster DNS among them). Use a namespace of its own." $ns) }}
+{{- end }}
+{{- if eq $ns .Release.Namespace }}
+{{- fail (printf "podMode.sandboxNamespace cannot be the release namespace %s in pod mode: sandbox pods get Pod Security baseline and an admission policy there, and the worker must not run beside them." $ns) }}
+{{- end }}
+{{- $cert := $p.workerCertificate | default dict }}
+{{- if ne (not $cert.existingSecret) (not $cert.existingCAConfigMap) }}
+{{- fail "podMode.workerCertificate.existingSecret and existingCAConfigMap are set together in pod mode: the worker's certificate, and the CA that signed it, which every sandbox pod checks the worker against." }}
+{{- end }}
+{{- /* Against a cluster Helm knows each kind it serves; helm template knows
+only API groups, and is not checked. */}}
+{{- $live := .Capabilities.APIVersions.Has "apps/v1/StatefulSet" }}
+{{- if and $live (not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")) }}
+{{- fail "pod mode needs Kubernetes 1.30 or later: a ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) refuses every sandbox pod without an allowed RuntimeClass, and this cluster does not serve one." }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+The pod-mode worker pod: sandboxd alone, with no rights on its machine. It
+passes Pod Security "restricted": not root, no capabilities, no privilege
+escalation, a read-only root disk, the runtime's seccomp profile, and no
+host path. Its service account may only manage pods in the sandbox
+namespace (podmode.yaml).
+*/ -}}
+{{- define "aerolvm.podWorkerPodSpec" -}}
+{{- $p := .Values.podMode | default dict }}
+{{- $toolbox := $p.toolbox | default dict -}}
+serviceAccountName: {{ include "aerolvm.podWorkerServiceAccount" . }}
+# The driver's API client reads this token: it may only create, delete,
+# get, list and watch pods in {{ $p.sandboxNamespace }}.
+automountServiceAccountToken: true
+enableServiceLinks: false
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65531
+  runAsGroup: 65531
+  # The state volume becomes the agent's group's, so sandboxd can write it.
+  fsGroup: 65531
+  seccompProfile:
+    type: RuntimeDefault
+terminationGracePeriodSeconds: 30
+{{- with .Values.worker.nodeSelector }}
+nodeSelector:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.worker.tolerations }}
+tolerations:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.worker.affinity }}
+affinity:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+containers:
+  - name: agent
+    image: {{ include "aerolvm.image" (dict "root" . "name" "aerolvm") }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    command: ["/usr/local/bin/sandboxd"]
+    securityContext:
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    env:
+      - name: SB_PAT_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: {{ include "aerolvm.tokenSecret" . }}
+            key: SB_PAT_TOKEN
+      - name: SB_NODE_NAME
+        valueFrom:
+          fieldRef:
+            fieldPath: metadata.name
+      # This worker, as its sandbox pods' label and its certificate name it.
+      - { name: SB_NODE_ID, value: {{ include "aerolvm.podWorkerID" . | quote }} }
+      - { name: SB_API_HOST, value: "0.0.0.0" }
+      - { name: SB_API_PORT, value: "21212" }
+      # A folder of the state volume's: sandboxd makes it, owner only, and
+      # the volume's own top stays root's (sandboxd runs as 65531, which
+      # may not change its mode). The kept pod specs go next to the
+      # database, and the server key with them.
+      - { name: SB_DB_PATH, value: /var/lib/sandboxd/state/state.db }
+      - { name: SB_CREDENTIAL_ENCRYPTION_KEY_PATH, value: /var/lib/sandboxd/state/credential_encryption.key }
+      # Pod mode (internal/config/kubepod.go): each sandbox is a pod in
+      # SB_KUBEPOD_NAMESPACE. sandboxd turns off every setting that needs
+      # rights on the machine, and refuses one set on.
+      - { name: SB_CONTAINER_ENGINE, value: kubepod }
+      - { name: SB_DOCKER_ENABLED, value: "false" }
+      - { name: SB_ENABLE_CADDY, value: "false" }
+      - { name: SB_KUBEPOD_NAMESPACE, value: {{ $p.sandboxNamespace | quote }} }
+      - { name: SB_KUBEPOD_RUNTIME_CLASSES, value: {{ include "aerolvm.podRuntimeClassesEnv" . | quote }} }
+      - { name: SB_KUBEPOD_DEFAULT_RUNTIME, value: {{ include "aerolvm.podDefaultRuntime" . | quote }} }
+      # The runtime a create that names none gets, and the runtimes this
+      # worker offers (GET /v1/runtimes).
+      - { name: SB_CONTAINER_RUNTIME, value: {{ include "aerolvm.podDefaultRuntime" . | quote }} }
+      - { name: SB_HOST_RUNTIMES, value: {{ keys ($p.runtimeClasses | default dict) | sortAlpha | join "," | quote }} }
+      # Each sandbox pod's first container copies toolboxd from this image.
+      - { name: SB_KUBEPOD_TOOLBOX_IMAGE, value: {{ $toolbox.image | default (include "aerolvm.image" (dict "root" . "name" "aerolvm")) | quote }} }
+      - { name: SB_KUBEPOD_TOOLBOX_PATH, value: {{ $toolbox.path | default "/usr/local/bin/toolboxd" | quote }} }
+      # The CA every sandbox pod checks this worker against (public), and
+      # this worker's certificate, read again when it is renewed.
+      - { name: SB_KUBEPOD_WORKER_CA_CONFIGMAP, value: {{ include "aerolvm.podWorkerCAConfigMap" . | quote }} }
+      - { name: SB_KUBEPOD_CLIENT_CERT, value: /etc/aerolvm/worker-cert/tls.crt }
+      - { name: SB_KUBEPOD_CLIENT_KEY, value: /etc/aerolvm/worker-cert/tls.key }
+      {{- with $p.startTimeout }}
+      - { name: SB_KUBEPOD_START_TIMEOUT, value: {{ toString . | quote }} }
+      {{- end }}
+      {{- with .Values.worker.registryCA.existingConfigMap }}
+      - { name: SSL_CERT_DIR, value: "/etc/ssl/certs:/etc/aerolvm/registry-ca" }
+      {{- end }}
+      {{- with include "aerolvm.identityEnv" . }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.auditEnv" . }}{{ . | nindent 6 }}{{ end }}
+      {{- range $k, $v := .Values.worker.extraEnv }}
+      - { name: {{ $k }}, value: {{ $v | quote }} }
+      {{- end }}
+    ports:
+      - { name: api, containerPort: 21212 }
+    readinessProbe:
+      httpGet: { path: /ready, port: api }
+      periodSeconds: 5
+    resources:
+      {{- toYaml .Values.worker.agent.resources | nindent 6 }}
+    volumeMounts:
+      - { name: state, mountPath: /var/lib/sandboxd }
+      # Its root disk is read only: a writable /tmp and run folder.
+      - { name: run-sandboxd, mountPath: /run/sandboxd }
+      - { name: tmp, mountPath: /tmp }
+      - { name: worker-cert, mountPath: /etc/aerolvm/worker-cert, readOnly: true }
+      {{- if .Values.worker.registryCA.existingConfigMap }}
+      - { name: registry-ca, mountPath: /etc/aerolvm/registry-ca, readOnly: true }
+      {{- end }}
+      {{- with include "aerolvm.identityFileMount" . }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.auditMount" . }}{{ . | nindent 6 }}{{ end }}
+volumes:
+  {{- with include "aerolvm.identityFileVolume" . }}{{ . | nindent 2 }}{{ end }}
+  {{- with include "aerolvm.auditVolume" . }}{{ . | nindent 2 }}{{ end }}
+  # sandboxd's database and each sandbox's kept pod spec. On a
+  # PersistentVolume, a new worker pod finds its sandboxes again; on an
+  # emptyDir, deleting the pod loses them, and the next worker removes
+  # their pods.
+  - name: state
+    {{- toYaml .Values.worker.stateVolume | nindent 4 }}
+  - { name: run-sandboxd, emptyDir: {} }
+  - { name: tmp, emptyDir: {} }
+  # By key: the certificate and its key, nothing else the Secret holds.
+  # 0440 (288), and the pod's group (fsGroup): the agent alone reads them.
+  - name: worker-cert
+    secret:
+      secretName: {{ include "aerolvm.podWorkerCertSecret" . }}
+      defaultMode: 288
+      items:
+        - { key: tls.crt, path: tls.crt }
+        - { key: tls.key, path: tls.key }
+  {{- with .Values.worker.registryCA.existingConfigMap }}
+  - name: registry-ca
+    configMap:
+      name: {{ . }}
+      items:
+        - { key: {{ $.Values.worker.registryCA.key | default "ca.crt" | quote }}, path: registry-ca.crt }
+  {{- end }}
+{{- end -}}

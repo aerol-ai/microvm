@@ -1,4 +1,6 @@
-{{- if .Values.networkPolicy.enabled }}
+{{- /* Pod mode: the policy is on the sandbox namespace (podmode.yaml). Its
+worker must reach the API server, whose address the chart cannot know. */}}
+{{- if and .Values.networkPolicy.enabled (ne (include "aerolvm.installMode" .) "pod") }}
 # What the worker pod may reach (plans/kubernetes-v2-architecture.md C24).
 # Sandbox traffic leaves with the pod's address, so the bank's rules cannot
 # tell it from AerolVM's own; this is the outer wall, around AerolVM's own

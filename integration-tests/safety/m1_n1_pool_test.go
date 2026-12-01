@@ -538,6 +538,12 @@ log() { echo "$*" >> "$sd/log"; }
 gate() { :; }
 bench_up() { :; }
 workers_in() { echo "w-$1"; }
+pick_single() { echo w-single; }
+zone_of() { echo z-1; }
+cpu_note() { log "cpu_note $*"; }
+cpu_summary() { echo cpu-summary; }
+n1_quota() { log "n1_quota $*"; }
+quota_summary() { echo quota-summary; }
 need() { [[ -n "$2" ]]; }
 worker_pods() { echo w-split w-single w-other; }
 machine_of() { echo machine-1; }
@@ -608,6 +614,19 @@ echo n1-ended
 			t.Fatalf("no %q in the log:\n%s", s, log)
 		}
 		return i
+	}
+	// The cold size reaches the bench, the runtime containers' counters are
+	// read around each phase, and the probe runs after the last phase at
+	// 0.1 CPU and at the cold size (m1d-3's cold gap).
+	launchCold := at("COLD_CPU=1 bash -c set -m; nohup bash /bench/n1-bench.sh cold 40")
+	if before, after := at("cpu_note before cold w-split w-single"), at("cpu_note after cold w-split w-single"); !(before < launchCold && launchCold < after) {
+		t.Errorf("cold's counters not read around its launch:\n%s", log)
+	}
+	if q := at("n1_quota w-split w-single 10 0.1 1"); q < at("cpu_note after burst") {
+		t.Errorf("the probe ran before burst ended:\n%s", log)
+	}
+	for _, r := range []string{"result INFO n1-quota quota-summary", "result INFO n1-runtime-cpu cpu-summary"} {
+		at(r)
 	}
 	launchWarm := at("n1-bench.sh warm 120 > /tmp/n1-warm.log")
 	stop := at("kill -s KILL")

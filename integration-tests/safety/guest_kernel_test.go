@@ -300,8 +300,11 @@ func TestGuestKernelWorkflow(t *testing.T) {
 	for _, p := range pr["paths"].([]any) {
 		paths = append(paths, p.(string))
 	}
-	if want := []string{"packaging/guest-kernel/**", ".github/workflows/guest-kernel.yml"}; !slices.Equal(paths, want) {
-		t.Errorf("guest-kernel.yml pull_request paths = %q, want %q (only the kernel's own files)", paths, want)
+	// The kernel's files, and the measured guest's (guest_initrd_test.go),
+	// which is built on the kernel in the same run.
+	if want := []string{"packaging/guest-kernel/**", ".github/workflows/guest-kernel.yml",
+		"packaging/guest-initrd/**", "cmd/aerolvm-guest-init/**"}; !slices.Equal(paths, want) {
+		t.Errorf("guest-kernel.yml pull_request paths = %q, want %q (only the guest's own files)", paths, want)
 	}
 	if _, ok := wf.On["workflow_call"]; !ok {
 		t.Error("guest-kernel.yml has no workflow_call: release.yml cannot run it")
@@ -325,7 +328,7 @@ func TestGuestKernelWorkflow(t *testing.T) {
 	}
 
 	check := wf.Jobs["check"]
-	if needs, _ := check.Needs.(string); needs != "build" {
+	if needs, _ := check.Needs.([]any); !slices.Contains(needs, any("build")) {
 		t.Errorf("check needs %v, want build", check.Needs)
 	}
 	verify := slices.IndexFunc(check.Steps, func(s workflowStep) bool {
