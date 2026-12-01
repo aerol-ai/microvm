@@ -1615,3 +1615,36 @@ func TestNitroParkedEdges(t *testing.T) {
 		}
 	})
 }
+
+// A start of a stopped sandbox comes before the parked pool, as a create
+// does: with the node full of parked VMs, it ends as many as it needs and
+// boots (review of #1525). Its disks are on this node, so it cannot go
+// elsewhere.
+func TestNitroStartEndsParkedVMsForRoom(t *testing.T) {
+	pf := newParkFixture(t, 1) // 5 sandbox vCPUs
+	ctx := context.Background()
+	two := models.CreateSandboxRequest{Image: "alpine:3.20", Runtime: models.RuntimeFirecrackerNitro, CPU: 2, MemoryMB: 512}
+	if _, err := pf.create(t, ctx, "sb-a", two); err != nil {
+		t.Fatalf("create sb-a: %v", err)
+	}
+	if err := pf.d.Stop(ctx, "sb-a"); err != nil {
+		t.Fatalf("stop sb-a: %v", err)
+	}
+	pf.park(t, config.NitroParkedPoolEntry{Image: parkImage, VCPUs: 1, MemoryMB: 512, Count: 3})
+	if got := len(pf.d.parked.readyIDs()); got != 3 {
+		t.Fatalf("parked %d, want 3", got)
+	}
+	if _, err := pf.create(t, ctx, "sb-b", two); err != nil {
+		t.Fatalf("create sb-b: %v", err)
+	}
+	// The node is full: sb-b's 2 vCPUs and 3 parked VMs.
+	if _, err := pf.d.StartWithIdentityEnv(ctx, "sb-a", "sb-a", "tok-sb-a", func(context.Context) (map[string]string, error) { return nil, nil }); err != nil {
+		t.Fatalf("start sb-a with parked VMs holding the room: %v", err)
+	}
+	if h, ok := pf.d.budget.holding("sb-a"); !ok || h.vcpus != 2 {
+		t.Fatalf("started sandbox holds %+v, %v", h, ok)
+	}
+	if got := len(pf.d.parked.readyIDs()); got > 1 {
+		t.Fatalf("%d parked VMs left; the start needed the room of 2", got)
+	}
+}

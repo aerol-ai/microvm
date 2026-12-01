@@ -325,7 +325,10 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	if slot == nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: tap slot missing; cannot start with the sandbox's address", sandboxID)
 	}
-	took, err := d.budget.reserve(sandboxID, manifest.VcpuCount, d.nitroNeed(manifest.MemSizeMib, manifest.HasOverlay))
+	// Like a create, a start comes before the parked pool: it ends parked
+	// VMs when they hold the room it needs. A stopped sandbox's disks are
+	// on this node, so it cannot be sent to another one instead.
+	took, err := d.reserveNitro(ctx, sandboxID, manifest.VcpuCount, d.nitroNeed(manifest.MemSizeMib, manifest.HasOverlay))
 	if err != nil {
 		return nil, err
 	}
