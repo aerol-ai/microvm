@@ -238,7 +238,8 @@ func main() {
 	pod, err := loadPodModeFn()
 	if err != nil {
 		logger.Error("toolboxd cannot start in pod mode", "error", err)
-		os.Exit(1)
+		exitAfterLogs(logs, 1)
+		return
 	}
 	scrubPodEnv()
 
@@ -308,7 +309,8 @@ func main() {
 	case pod != nil:
 		if _, err := startPodAdoptFn(logger, srv, pod, api); err != nil {
 			logger.Error("toolboxd cannot start in pod mode", "error", err)
-			os.Exit(1)
+			exitAfterLogs(logs, 1)
+			return
 		}
 	case srv.parkedMode:
 		go runParkedReadyHandshake(logger, srv, readySocket, bootstrapToken, readyNonce)
