@@ -624,6 +624,13 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// After the adoption, which kills a snapshot's helper VM a crash
 		// left running, so its dir can go.
 		fcDriver.SweepSnapshotExports()
+		// Nitro nodes: the parked pool (eng review D21). Also after the
+		// adoption, which kills the parked VMs an earlier sandboxd left.
+		stopParked, err := wireNitroParkedPool(ctx, cfg, logger, fcDriver)
+		if err != nil {
+			return err
+		}
+		defer stopParked()
 		// Phase 6 PR-A: warm-spawn corruption notifier. WarmSpawn runs
 		// outside any service-side call, so the runtime needs a back-
 		// channel to flip a corrupt template to unhealthy + kick rebuild.
@@ -2330,6 +2337,20 @@ func (a *firecrackerPoolAdapter) Transfer(ctx context.Context, fromID, toID stri
 
 func (a *firecrackerPoolAdapter) Release(ctx context.Context, sandboxID string) error {
 	return a.inner.Release(ctx, sandboxID)
+}
+
+// ReleaseOwnerPrefix frees the Nitro parked pool's leftover slots at boot
+// (fcruntime.Driver SweepNitroParked).
+func (a *firecrackerPoolAdapter) ReleaseOwnerPrefix(ctx context.Context, prefix string) ([]*fcruntime.TapSlot, error) {
+	slots, err := a.inner.ReleaseOwnerPrefix(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*fcruntime.TapSlot, 0, len(slots))
+	for _, s := range slots {
+		out = append(out, adaptTapSlot(s))
+	}
+	return out, nil
 }
 
 func (a *firecrackerPoolAdapter) Get(ctx context.Context, sandboxID string) (*fcruntime.TapSlot, error) {

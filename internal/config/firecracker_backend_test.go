@@ -27,6 +27,8 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 			wantBackend: "kvm", wantMode: "direct", wantRuntime: "firecracker"},
 		{name: "nitro refuses nested virtualization", backend: "nitro", extra: map[string]string{"SB_FIRECRACKER_NESTED_VIRT": "true"}, wantErr: "SB_FIRECRACKER_NESTED_VIRT"},
 		{name: "nitro refuses the snapshot warm pool", backend: "nitro", extra: map[string]string{"SB_FIRECRACKER_VMM_POOL_ENABLED": "true"}, wantErr: "SB_FIRECRACKER_VMM_POOL_ENABLED"},
+		{name: "nitro in privilege mode single", backend: "nitro", extra: map[string]string{"SB_PRIVILEGE_MODE": "single"}, wantBackend: "nitro", wantMode: "direct", wantRuntime: "firecracker-nitro"},
+		{name: "nitro refuses privilege mode split", backend: "nitro", extra: map[string]string{"SB_PRIVILEGE_MODE": "split"}, wantErr: "SB_PRIVILEGE_MODE=single"},
 		{name: "an unknown backend", backend: "xen", wantErr: "SB_FIRECRACKER_BACKEND"},
 		{name: "an unknown mode", mode: "half", wantErr: "SB_FIRECRACKER_NITRO_MODE"},
 	} {
