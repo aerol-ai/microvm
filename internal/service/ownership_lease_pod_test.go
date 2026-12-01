@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,6 +71,64 @@ func TestPodLeaseEnd(t *testing.T) {
 			got, ok := svc.PodLeaseEnd(tc.id)
 			if ok != tc.wantOK || !got.Equal(tc.want) {
 				t.Fatalf("PodLeaseEnd(%s) = %v, %v; want %v, %v", tc.id, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+// Review of #1530, blocker 1: the pods' renewal follows each read that
+// proved the lease (OnOwnershipRead), not a timer of its own, and a
+// pod-mode worker reads at once on start, so a restart does not wait a
+// third of a lease before its pods get a grant.
+func TestOnOwnershipReadRunsAfterEachProvenRead(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Unix(10_000, 0)
+	svc, st, lc := newLeaseService(t, newFreezeRuntime())
+	var calls atomic.Int32
+	svc.OnOwnershipRead(func() { calls.Add(1) })
+	// No recreate-policy sandbox: nothing to read, nothing proven.
+	if err := svc.confirmOwnership(ctx, t0); err != nil || calls.Load() != 0 {
+		t.Fatalf("idle node: %v, hook calls %d; want no read and no call", err, calls.Load())
+	}
+	seedLeaseRow(t, st, "sb-ha", true, models.SandboxStatusStarted)
+	lc.up(selfPlacement("sb-ha"))
+	if err := svc.confirmOwnership(ctx, t0.Add(time.Second)); err != nil || calls.Load() != 1 {
+		t.Fatalf("proven read: %v, hook calls %d; want 1", err, calls.Load())
+	}
+	lc.down()
+	if err := svc.confirmOwnership(ctx, t0.Add(2*time.Second)); err == nil || calls.Load() != 1 {
+		t.Fatalf("failed read: %v, hook calls %d; want an error and no call", err, calls.Load())
+	}
+}
+
+func TestStartOwnershipLeaseReadsAtOnceInPodMode(t *testing.T) {
+	for _, podMode := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default install: first read a third of a lease in", true: "pod mode: first read at once"}[podMode], func(t *testing.T) {
+			svc, st, lc := newLeaseService(t, newFreezeRuntime())
+			seedLeaseRow(t, st, "sb-ha", true, models.SandboxStatusStarted)
+			lc.up(selfPlacement("sb-ha"))
+			var calls atomic.Int32
+			if podMode {
+				svc.OnOwnershipRead(func() { calls.Add(1) })
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			svc.StartOwnershipLease(ctx)
+			// The lease is 15 s, so the timer's first read is 5 s in.
+			deadline := time.Now().Add(2 * time.Second)
+			for lc.readCount() == 0 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if got := lc.readCount() > 0; got != podMode {
+				t.Fatalf("read within 2 s of start = %v, want %v", got, podMode)
+			}
+			if podMode {
+				for calls.Load() == 0 && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if end, ok := svc.PodLeaseEnd("sb-ha"); calls.Load() == 0 || !ok || time.Until(end) < 10*time.Second {
+					t.Fatalf("after the first read: hook calls %d, grant %v %v; want a grant of about a lease at once", calls.Load(), end, ok)
+				}
 			}
 		})
 	}

@@ -334,16 +334,15 @@ func TestEndPodSandbox(t *testing.T) {
 		t.Helper()
 		var kills []kill
 		exit := -1
-		oldKill, oldExit, oldPid, oldLog := killFn, podExitFn, getpidFn, terminationLogPath
-		t.Cleanup(func() { killFn, podExitFn, getpidFn, terminationLogPath = oldKill, oldExit, oldPid, oldLog })
+		oldKill, oldPid, oldLog := killFn, getpidFn, terminationLogPath
+		t.Cleanup(func() { killFn, getpidFn, terminationLogPath = oldKill, oldPid, oldLog })
 		killFn = func(p int, s syscall.Signal) error { kills = append(kills, kill{p, s}); return nil }
-		podExitFn = func(code int) { exit = code }
 		getpidFn = func() int { return pid }
 		terminationLogPath = t.TempDir() + "/termination-log"
 		oldUser := userCommandPID.Load()
 		userCommandPID.Store(userPID)
 		t.Cleanup(func() { userCommandPID.Store(oldUser) })
-		endPodSandbox(logger, "the worker's lease ran out")
+		endPodSandbox(logger, "the worker's lease ran out", func(code int) { exit = code })
 		msg, _ := os.ReadFile(terminationLogPath)
 		return kills, exit, string(msg)
 	}
@@ -482,6 +481,11 @@ func TestMainPodLeaseEndsTheSandbox(t *testing.T) {
 	}
 	if msg, _ := os.ReadFile(termLog); !strings.Contains(string(msg), "lease ran out") {
 		t.Fatalf("termination message = %q", msg)
+	}
+	// main's logger is asynchronous: the line is written only because the
+	// exit waits for it (exitAfterLogs).
+	if !strings.Contains(out.String(), "ending the sandbox") {
+		t.Fatalf("toolboxd exited without writing why\n%s", out.String())
 	}
 	// The image's command ended with it (it was signalled, then reaped by
 	// whoever took it over).

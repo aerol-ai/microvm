@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -44,6 +45,7 @@ func TestOwnerWatcherWaitsForTheEarlierCopy(t *testing.T) {
 				Spec: &models.CreateSandboxRequest{Image: "alpine", Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}},
 			}
 			before := clusterFailoverRecreateTotal.Value()
+			waitsBefore := clusterFailoverRecreateWaits.Value()
 			waits := 0
 			for _, err := range tc.outcomes {
 				if errors.Is(err, models.ErrEarlierCopyPresent) {
@@ -67,6 +69,9 @@ func TestOwnerWatcherWaitsForTheEarlierCopy(t *testing.T) {
 			if failures.isPermanent("sb-fenced") {
 				t.Fatal("a wait marked the placement permanently failed")
 			}
+			if got := clusterFailoverRecreateWaits.Value() - waitsBefore; got != int64(waits) {
+				t.Fatalf("waits counted = %d, want %d", got, waits)
+			}
 		})
 	}
 }
@@ -77,4 +82,27 @@ func repeat(err error, n int) []error {
 		out[i] = err
 	}
 	return out
+}
+
+// The waits are logged once at the start and then every
+// recreateWaitLogEvery ticks, and a success clears the run.
+func TestRecreateWaitsAreLoggedSparingly(t *testing.T) {
+	var buf strings.Builder
+	rec := newRecordingRecreator()
+	failures := &recreateFailureTracker{counts: map[string]int{}, permanent: map[string]struct{}{}}
+	deps := ownerRecreateDeps{recreator: rec, failures: failures, logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	p := Placement{SandboxID: "sb-w", OwnerNodeID: "worker-b", State: PlacementStatePlaced,
+		Spec: &models.CreateSandboxRequest{Image: "alpine", Failover: &models.Failover{Policy: models.FailoverPolicyRecreate}}}
+	rec.setOutcome(true, models.ErrEarlierCopyPresent)
+	for i := 0; i < 2*recreateWaitLogEvery; i++ {
+		recreateOwnedPlacement(context.Background(), deps, "sb-w", p)
+	}
+	if got := strings.Count(buf.String(), "recreate waits"); got != 3 {
+		t.Fatalf("wait log lines over %d ticks = %d, want 3", 2*recreateWaitLogEvery, got)
+	}
+	rec.setOutcome(true, nil)
+	recreateOwnedPlacement(context.Background(), deps, "sb-w", p)
+	if failures.waited("sb-w") != 1 {
+		t.Fatal("a success did not clear the run of waits")
+	}
 }

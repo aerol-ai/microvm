@@ -369,9 +369,11 @@ func TestRenewAfterAWorkerRestartProvesThePodAgain(t *testing.T) {
 	}
 }
 
-// One pod whose renewal hangs holds up no other tick: the next tick skips
-// it while it runs, and a pod that is gone is forgotten.
-func TestRenewAllSkipsARenewalInFlight(t *testing.T) {
+// One pod whose renewal hangs holds up no other pass: a pass that comes
+// while it runs starts no second renewal of that pod, but marks it to run
+// once more when it ends (the pass may carry a newer read). A pod that is
+// gone is forgotten.
+func TestRenewAllFoldsAPassIntoARenewalInFlight(t *testing.T) {
 	wl := &workerLease{}
 	wl.set(time.Now().Add(10*time.Second), true)
 	h := newLeaseHarness(t, 15*time.Second, wl)
@@ -384,9 +386,9 @@ func TestRenewAllSkipsARenewalInFlight(t *testing.T) {
 	h.tb.mu.Unlock()
 	leaseCalls := func() int { calls, _, _ := h.tb.snapshot(); return countOf(calls, podtrust.LeasePath) }
 	sent := leaseCalls()
+	before := wl.asks.Load()
 	wait := h.d.renewAll(context.Background(), 5*time.Second)
-	// Wait until the renewal is held at the pod: it has asked for its
-	// grant by then.
+	// Wait until the renewal is held at the pod.
 	deadline := time.Now().Add(5 * time.Second)
 	for leaseCalls() == sent {
 		if time.Now().After(deadline) {
@@ -394,12 +396,15 @@ func TestRenewAllSkipsARenewalInFlight(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	before := wl.asks.Load()
 	h.d.renewAll(context.Background(), 5*time.Second)()
+	time.Sleep(50 * time.Millisecond)
+	if got := leaseCalls() - sent; got != 1 {
+		t.Fatalf("renewals at the pod while one was held = %d, want 1 (no second one in parallel)", got)
+	}
 	close(hold)
 	wait()
-	if got := wl.asks.Load() - before; got != 0 {
-		t.Fatalf("a second renewal of a pod in flight started (%d asks)", got)
+	if got, asks := leaseCalls()-sent, wl.asks.Load()-before; got != 2 || asks != 2 {
+		t.Fatalf("after the held renewal: %d renewals, %d asks; want the folded pass run once more (2, 2)", got, asks)
 	}
 	h.f.forceRemove(testNS, testID)
 	h.d.renewAll(context.Background(), 5*time.Second)()
@@ -411,16 +416,75 @@ func TestRenewAllSkipsARenewalInFlight(t *testing.T) {
 	}
 }
 
-func TestRenewAllListFails(t *testing.T) {
-	wl := &workerLease{}
-	wl.set(time.Now().Add(10*time.Second), true)
-	h := newLeaseHarness(t, 15*time.Second, wl)
-	h.f.setFail("GET /api/v1/namespaces/"+testNS+"/pods", 500, false)
-	before := leaseRenewFailures.Value()
-	h.d.renewAll(context.Background(), time.Second)()
-	if leaseRenewFailures.Value() != before+1 || wl.asks.Load() != 0 {
-		t.Fatal("a failed list was not counted, or granted something")
-	}
+// Review of #1530, blocker 2: with the API server down, the pods of the
+// last list are still renewed over their pinned links (no list is needed
+// for that, and the worker's own lease end bounds each grant). With no
+// list ever made, nothing is.
+func TestRenewWhileTheAPIServerIsDown(t *testing.T) {
+	listURL := "GET /api/v1/namespaces/" + testNS + "/pods"
+	t.Run("the last list's pods are renewed", func(t *testing.T) {
+		wl := &workerLease{}
+		wl.set(time.Now().Add(10*time.Second), true)
+		h := newLeaseHarness(t, 15*time.Second, wl)
+		if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
+			t.Fatal(err)
+		}
+		h.d.renewAll(context.Background(), time.Second)()
+		h.f.setFail(listURL, 503, false)
+		before, asks := leaseRenewFailures.Value(), wl.asks.Load()
+		h.d.renewAll(context.Background(), time.Second)()
+		h.d.renewAll(context.Background(), time.Second)()
+		if leaseRenewFailures.Value() != before+2 || wl.asks.Load() != asks+2 {
+			t.Fatalf("failures %d, asks %d: want each failed list counted and the pod renewed anyway",
+				leaseRenewFailures.Value()-before, wl.asks.Load()-asks)
+		}
+		h.d.renewMu.Lock()
+		failing := h.d.listFailing
+		h.d.renewMu.Unlock()
+		if !failing {
+			t.Fatal("the failed list is not remembered (it is logged once a run)")
+		}
+		h.f.setFail(listURL, 0, false)
+		h.d.renewAll(context.Background(), time.Second)()
+		h.d.renewMu.Lock()
+		failing = h.d.listFailing
+		h.d.renewMu.Unlock()
+		if failing {
+			t.Fatal("still failing after the list came back")
+		}
+	})
+	t.Run("no list ever made: nothing to renew", func(t *testing.T) {
+		wl := &workerLease{}
+		wl.set(time.Now().Add(10*time.Second), true)
+		h := newLeaseHarness(t, 15*time.Second, wl)
+		h.f.setFail(listURL, 500, false)
+		h.d.renewAll(context.Background(), time.Second)()
+		if wl.asks.Load() != 0 {
+			t.Fatal("granted something with no pod known")
+		}
+	})
+	t.Run("a healthy pod outlives an API server outage", func(t *testing.T) {
+		const lease = 300 * time.Millisecond
+		wl := &workerLease{}
+		h := newLeaseHarness(t, lease, wl)
+		h.d.cfg.LeaseEnd = func(string) (time.Time, bool) { return time.Now().Add(lease), true }
+		if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { h.d.RunLease(ctx); close(done) }()
+		t.Cleanup(func() { cancel(); <-done })
+		time.Sleep(2 * lease)
+		h.f.setFail(listURL, 503, false)
+		down := time.Now()
+		for time.Since(down) < 4*lease {
+			if time.Until(h.tb.leaseEndsAt()) <= 0 {
+				t.Fatalf("the pod's lease ran out %s into an API server outage, its worker owning it all along", time.Since(down).Round(time.Millisecond))
+			}
+			time.Sleep(lease / 20)
+		}
+	})
 }
 
 // The worker that takes a sandbox over makes its pod only once the earlier
@@ -468,7 +532,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 			d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
 			f.put(tc.old)
 			if tc.seenAgo > 0 {
-				d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-tc.seenAgo)}
+				d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-tc.seenAgo), touched: time.Now()}
 			}
 			_, err := d.Create(context.Background(), tc.req, testID, "tok", nil)
 			if !errors.Is(err, ErrOldPodPresent) || !errors.Is(err, models.ErrEarlierCopyPresent) || !strings.Contains(err.Error(), tc.text) {
@@ -499,7 +563,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 		wl := &workerLease{}
 		wl.set(time.Now().Add(lease), true)
 		d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
-		d.takeovers[testID] = takeover{uid: "uid-of-an-older-pod", seen: time.Now().Add(-time.Hour)}
+		d.takeovers[testID] = takeover{uid: "uid-of-an-older-pod", seen: time.Now().Add(-time.Hour), touched: time.Now()}
 		f.put(fencedOld(true))
 		if _, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil); !errors.Is(err, ErrOldPodPresent) {
 			t.Fatal(err)
@@ -516,7 +580,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 		wl.set(time.Now().Add(lease), true)
 		d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
 		f.put(fencedOld(true))
-		d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-time.Hour)}
+		d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-time.Hour), touched: time.Now()}
 		if _, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil); !errors.Is(err, ErrOldPodPresent) {
 			t.Fatalf("the force delete's try = %v", err)
 		}
@@ -539,7 +603,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 			wl.set(time.Now().Add(lease), true)
 			d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
 			f.put(fencedOld(stopping))
-			d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-time.Hour)}
+			d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-time.Hour), touched: time.Now()}
 			f.setFail("DELETE ", 500, false)
 			if _, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil); err == nil || errors.Is(err, ErrOldPodPresent) {
 				t.Fatalf("stopping=%v: Create = %v, want a plain error", stopping, err)
@@ -656,5 +720,89 @@ func TestTakeoverLeavesThisWorkersOwnPod(t *testing.T) {
 	}
 	if len(f.deleteCalls()) != 0 {
 		t.Fatal("this worker's own pod was deleted")
+	}
+}
+
+// Review of #1530: this worker's own fenced pod stuck stopping (its node
+// cannot be reached) made a recreate wait for good. It is not renewed while
+// stopping, so it is removed by force once twice its lease has passed since
+// the recreate first met it. An unfenced one still waits for its node.
+func TestTakeoverOfThisWorkersOwnStoppingPod(t *testing.T) {
+	const lease = 15 * time.Second
+	stopping := func(fenced bool) *Pod {
+		p := podOf("worker-0", testID)
+		if fenced {
+			p.Spec.Containers = []Container{{Name: sandboxContainer, Env: []EnvVar{{Name: podtrust.LeaseEnv, Value: "15000"}}}}
+		}
+		now := time.Now()
+		p.Metadata.DeletionTimestamp = &now
+		return p
+	}
+	cases := []struct {
+		name    string
+		old     *Pod
+		seenAgo time.Duration
+		text    string
+		graces  []int64
+	}{
+		{"fenced, first met now: waits", stopping(true), 0, "removed by force once", nil},
+		{"fenced, twice its lease since first met: removed by force", stopping(true), 2 * lease, "removed by force", []int64{0}},
+		{"not fenced: waits for its node", stopping(false), time.Hour, "still stopping", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeAPI(t)
+			f.setGoneAfter(-1)
+			d := newTestDriver(t, f, func(c *Config) {
+				c.Lease = lease
+				c.LeaseEnd = func(string) (time.Time, bool) { return time.Now().Add(lease), true }
+			})
+			f.put(tc.old)
+			if tc.seenAgo > 0 {
+				d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-tc.seenAgo), touched: time.Now()}
+			}
+			_, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil)
+			if !errors.Is(err, models.ErrEarlierCopyPresent) || !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("Create = %v, want a wait with %q", err, tc.text)
+			}
+			var graces []int64
+			for _, dc := range f.deleteCalls() {
+				graces = append(graces, dc.grace)
+			}
+			if fmt.Sprint(graces) != fmt.Sprint(tc.graces) {
+				t.Fatalf("deletes with graces %v, want %v", graces, tc.graces)
+			}
+		})
+	}
+}
+
+// A takeover nobody tries again (the recreate moved elsewhere, or was
+// dropped) is forgotten after takeoverForget, and at once when the sandbox
+// is destroyed here.
+func TestAbandonedTakeoversAreForgotten(t *testing.T) {
+	wl := &workerLease{}
+	wl.set(time.Now().Add(time.Minute), true)
+	h := newLeaseHarness(t, 15*time.Second, wl)
+	h.d.renewMu.Lock()
+	h.d.takeovers["sb-old"] = takeover{uid: "u1", seen: time.Now().Add(-time.Hour), touched: time.Now().Add(-takeoverForget - time.Second)}
+	h.d.takeovers["sb-recent"] = takeover{uid: "u2", seen: time.Now().Add(-time.Hour), touched: time.Now()}
+	h.d.takeovers[testID] = takeover{uid: "u3", seen: time.Now(), touched: time.Now()}
+	h.d.renewMu.Unlock()
+	h.d.renewAll(context.Background(), time.Second)()
+	h.d.renewMu.Lock()
+	_, old := h.d.takeovers["sb-old"]
+	_, recent := h.d.takeovers["sb-recent"]
+	h.d.renewMu.Unlock()
+	if old || !recent {
+		t.Fatalf("after a pass: abandoned kept %v, recent kept %v; want only the recent one", old, recent)
+	}
+	if err := h.d.Destroy(context.Background(), &models.Sandbox{ID: testID}); err != nil {
+		t.Fatal(err)
+	}
+	h.d.renewMu.Lock()
+	_, kept := h.d.takeovers[testID]
+	h.d.renewMu.Unlock()
+	if kept {
+		t.Fatal("a destroyed sandbox's takeover is kept")
 	}
 }

@@ -155,6 +155,12 @@ type Driver struct {
 	renewMu   sync.Mutex
 	renewals  map[string]*renewal
 	takeovers map[string]takeover
+	// lastLeased is the fenced pods of the last list that worked, renewed
+	// while the API server cannot be listed; listFailing logs that once.
+	lastLeased  []*Pod
+	listFailing bool
+	// renewNow asks RunLease for a pass at once (RenewNow).
+	renewNow chan struct{}
 }
 
 var _ sbruntime.Runtime = (*Driver)(nil)
@@ -271,6 +277,7 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 		links:      map[string]*podLink{},
 		renewals:   map[string]*renewal{},
 		takeovers:  map[string]takeover{},
+		renewNow:   make(chan struct{}, 1),
 	}
 	d.handOverFn = d.handOver
 	return d, nil
@@ -376,6 +383,12 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if kept {
 		// This worker made this sandbox before; it is running or stopped.
 		return nil, fmt.Errorf("%w: sandbox %s already has a pod on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID)
+	}
+	// A fenced pod is made only with a grant to give it (a worker that
+	// has just started has none before its first read): never a pod that
+	// would run, unadopted, and be undone.
+	if err := d.requireGrant(p, sandboxID); err != nil {
+		return nil, err
 	}
 	if err := d.specs.put(p); err != nil {
 		return nil, err
@@ -492,6 +505,13 @@ func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string, takeover
 		return fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, existing.Metadata.Labels[LabelWorker])
 	case existing.Metadata.DeletionTimestamp != nil:
 		d.forget(name)
+		if takeover && leaseOf(existing) > 0 {
+			// This worker's own fenced pod, stuck stopping on a node that
+			// cannot be reached: no longer renewed (a stopping pod is not
+			// leased), so retire removes it once its lease surely ran out,
+			// rather than the recreate waiting on it for good.
+			return d.retire(ctx, existing)
+		}
 		return fmt.Errorf("%w: pod %s is still stopping", ErrOldPodPresent, name)
 	}
 	// Ours and live: a retried or concurrent create. The spec just kept is
@@ -533,6 +553,9 @@ func (d *Driver) Start(ctx context.Context, containerRef string) (*models.Sandbo
 	}
 	fresh, err := d.rebuild(kept, name)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.requireGrant(fresh, sandboxIDOf(fresh)); err != nil {
 		return nil, err
 	}
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, fresh)
@@ -618,6 +641,8 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 			return err
 		}
 	}
+	// The sandbox is gone here, and so is any takeover of it.
+	d.forgetTakeover(name)
 	return d.specs.remove(name)
 }
 

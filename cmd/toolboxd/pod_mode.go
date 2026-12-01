@@ -67,6 +67,9 @@ type podModeConfig struct {
 	// lease is the most one lease renewal may give (podtrust.LeaseEnv);
 	// zero: the pod has no lease fence (pod_lease.go).
 	lease time.Duration
+	// exit ends toolboxd once its queued log lines are written (main:
+	// exitAfterLogs); nil is podExitFn.
+	exit func(code int)
 }
 
 // loadPodMode reads the pod-mode settings: nil when pod mode is off.
@@ -265,7 +268,11 @@ func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api htt
 	}
 	var lease *podLease
 	if cfg.lease > 0 {
-		lease = newPodLease(cfg.lease, logger, func(reason string) { endPodSandboxFn(logger, reason) })
+		exit := cfg.exit
+		if exit == nil {
+			exit = podExitFn
+		}
+		lease = newPodLease(cfg.lease, logger, func(reason string) { endPodSandboxFn(logger, reason, exit) })
 	}
 	adopter := &podAdopter{
 		srv:       srv,
