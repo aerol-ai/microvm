@@ -182,6 +182,10 @@ jobs:
               # its build script and the workflow that builds it.
               - 'packaging/guest-kernel/**'
               - '.github/workflows/guest-kernel.yml'
+              # guest_initrd_test.go checks the measured guest's pins, its
+              # build script and PCR recipe, and its init's source.
+              - 'packaging/guest-initrd/**'
+              - 'cmd/aerolvm-guest-init/**'
               # caddy_version_test checks the plugin's Caddy pin.
               - 'caddymod/go.mod'
               # chart_values_docs_test checks the Helm values page names

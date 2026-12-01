@@ -98,3 +98,28 @@ cmp rebuilt/nitro-guest-kernel_x86_64.bzImage /path/to/downloaded/nitro-guest-ke
 ```
 
 `--check` fails unless the kernel and its config match the pins. A kernel that rebuilds to the same bytes is the kernel the tagged source describes.
+
+## Nitro measured guest and its PCRs
+
+From the release that adds it, each release also carries the measured guest for confidential Nitro sandboxes, built on the kernel above: `nitro-guest-initrd_x86_64.cpio.gz` (the initrd), `nitro-guest_x86_64.eif` (the boot image: the kernel, a fixed command line and the initrd), `nitro-guest_x86_64.pcrs.json` (the PCR0, PCR1, PCR2 and PCR6 the Nitro hardware measures for that image) and `nitro-guest_x86_64.sha256`. The release workflow builds the guest twice, computes the PCRs from each image, and ships it only when both builds give the bytes and PCRs pinned in `packaging/guest-initrd/nitro.env` at the release tag. The PCRs come from AWS's own `eif_build` and from a second recipe in `build.sh`, and the build stops unless the two agree.
+
+**Confidential sandboxes in this release do not boot this image yet, so their attestation PCRs will not match these values.** A later release switches confidential mode to boot it; until then, do not pin these PCRs in a key policy that a running sandbox must unlock.
+
+1. Check the files with `checksums.txt` and `gh attestation verify`, as for any asset above.
+2. Check the PCRs. Put the four files in one folder and run this from a checkout of the tag. It needs only `bash`, `od` and `openssl`:
+
+```bash
+packaging/guest-initrd/build.sh --verify path/to/folder
+packaging/guest-initrd/build.sh --pcrs path/to/folder/nitro-guest_x86_64.eif
+```
+
+`--verify` computes the PCRs again from the image and fails unless they match `nitro-guest_x86_64.pcrs.json` and the pins; `--pcrs` prints them for any image.
+
+3. Rebuild from the tag and compare (needs Docker that can run `linux/amd64` containers; on an Apple Silicon Mac, turn on Rosetta in Docker Desktop, as the Go step can crash under QEMU emulation):
+
+```bash
+packaging/guest-kernel/build.sh --out rebuilt --check
+packaging/guest-initrd/build.sh --kernel rebuilt --out rebuilt --check
+```
+
+In a key policy, pin PCR0 (`kms:RecipientAttestation:ImageSha384`). Debug mode zeroes PCR0, PCR1 and PCR2 (and PCR5 and PCR6), so never accept a PCR0 of all zeros. PCR3 and PCR4 name only the parent machine and keep their values in debug mode, so never pin them without PCR0.

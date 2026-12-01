@@ -29,6 +29,13 @@ import (
 // calls the fake aws received.
 func m2Run(t *testing.T, script string, env []string, args ...string) (string, int, string) {
 	t.Helper()
+	return m2RunAt(t, k8sFile(t, "m2", script), env, args...)
+}
+
+// m2RunAt is m2Run for a script at any path (a kit copied into a repo of
+// the test's own).
+func m2RunAt(t *testing.T, script string, env []string, args ...string) (string, int, string) {
+	t.Helper()
 	needTools(t, "python3", "git")
 	bin := t.TempDir()
 	calls := filepath.Join(t.TempDir(), "aws-calls")
@@ -36,7 +43,7 @@ func m2Run(t *testing.T, script string, env []string, args ...string) (string, i
 	if err := os.WriteFile(filepath.Join(bin, "aws"), []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", append([]string{k8sFile(t, "m2", script)}, args...)...)
+	cmd := exec.Command("bash", append([]string{script}, args...)...)
 	cmd.Env = append(os.Environ(), append([]string{
 		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"FAKE_AWS_CALLS=" + calls,
@@ -153,6 +160,11 @@ func TestM2SpikeRejectsBadInput(t *testing.T) {
 		{"spa.sh", nil, []string{"--dry-run", "--run", "Bad Name"}},
 		{"spb.sh", []string{"M2_SPB_STEPS=step1 rm"}, []string{"--dry-run", "--run", "m2t-bad"}},
 		{"spb.sh", nil, []string{"--dry-run", "--run", "m2t-bad", "--legs", "x"}},
+		// The Nitro live check's guest steps boot AerolVM's guest files:
+		// none given, or ones that are not the commit's pinned files, and
+		// nothing starts.
+		{"spb.sh", []string{"M2_SPB_STEPS=eif-attest", "M2_SPB_GUEST_DIR="}, []string{"--dry-run", "--run", "m2t-bad"}},
+		{"spb.sh", []string{"M2_SPB_STEPS=kernel-direct sandboxd", "M2_SPB_GUEST_DIR=" + t.TempDir()}, []string{"--dry-run", "--run", "m2t-bad"}},
 	}
 	for _, c := range cases {
 		out, code, calls := m2Run(t, c.script, c.env, c.args...)
@@ -522,7 +534,7 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 			}
 		}
 	}
-	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh"} {
+	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh", "spb-attest-init.sh"} {
 		if out, err := exec.Command("bash", "-n", k8sFile(t, "m2", f)).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", f, err, out)
 		}
@@ -541,15 +553,34 @@ type nitroStandIn struct {
 	// rawRefusal answers a create past the cap as Firecracker would without
 	// AerolVM's budget (a 400 from InstanceStart), not with a capacity 503.
 	rawRefusal bool
-	sb         map[string]*nitroGuest
+	// memRefusal refuses with the memory pool's name before the vCPU budget
+	// is used up.
+	memRefusal bool
+	// noParked: the parked pool never serves a claim (every create boots).
+	noParked bool
+	sb       map[string]*nitroGuest
+	// The parked pool (#1525): its one shape, nitroParkedShape, and its
+	// counters as /debug/vars shows them.
+	parked, hits, misses int
 }
 
-// nitroStandInCap is how many sandboxes the stand-in runs at once.
-const nitroStandInCap = 6
+// nitroStandInVcpus is the stand-in's sandbox vCPU budget: 5 per host vCPU
+// with SPB_HOST_VCPUS=2.
+const nitroStandInVcpus = 10
+
+// nitroParkedShape is the shape the stand-in parks, as the test's pool file
+// names it: image, vCPUs, memory, count.
+var nitroParkedShape = struct {
+	image         string
+	vcpus, memMiB int
+	count         int
+	json          string
+}{"alpine:3.20", 1, 384, 2, `[{"image":"alpine:3.20","vcpus":1,"memory_mb":384,"count":2}]`}
 
 type nitroGuest struct {
-	env, file string
-	boot      int
+	env       map[string]any
+	file      string
+	boot, cpu int
 }
 
 func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -567,6 +598,7 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	if s.sb == nil {
 		s.sb = map[string]*nitroGuest{}
+		s.parked = nitroParkedShape.count
 	}
 	parts := strings.Split(r.URL.Path, "/")
 	var g *nitroGuest
@@ -580,24 +612,53 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"name": "firecracker", "backend": "kvm", "available": false},
 			{"name": "firecracker-nitro", "backend": "nitro", "available": true},
 		}})
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes":
+		list := []map[string]string{}
+		for id := range s.sb {
+			list = append(list, map[string]string{"id": id, "status": "started"})
+		}
+		reply(200, list)
+	case r.Method == http.MethodGet && r.URL.Path == "/debug/vars":
+		reply(200, map[string]any{"cmdline": []string{"sandboxd"}, "aerolvm_nitro_pool_hits_total": s.hits,
+			"aerolvm_nitro_pool_misses_total": s.misses, "aerolvm_nitro_pool_parked": s.parked})
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
 		if body["runtime"] != "firecracker-nitro" {
 			reply(http.StatusNotImplemented, map[string]string{"error": fmt.Sprintf(`runtime %q is not offered here (offered: docker, firecracker-nitro)`, body["runtime"])})
 			return
 		}
-		if len(s.sb) >= nitroStandInCap {
-			if s.rawRefusal {
-				reply(http.StatusBadRequest, map[string]string{"error": "firecracker runtime: action InstanceStart: A Nitro Enclave does not have enough vCPUs"})
-				return
+		cpu, _ := body["cpu"].(float64)
+		mem, _ := body["memory_mb"].(float64)
+		used := 0
+		for _, o := range s.sb {
+			used += o.cpu
+		}
+		switch {
+		case used+int(cpu) > nitroStandInVcpus && s.rawRefusal:
+			reply(http.StatusBadRequest, map[string]string{"error": "firecracker runtime: action InstanceStart: A Nitro Enclave does not have enough vCPUs"})
+			return
+		case used+int(cpu) > nitroStandInVcpus || (s.memRefusal && used+int(cpu) > nitroStandInVcpus/2):
+			pool := "Nitro vCPU budget"
+			if s.memRefusal {
+				pool = "Nitro memory pool"
 			}
-			reply(http.StatusServiceUnavailable, map[string]string{"error": "Nitro vCPU budget: no free slot (host capacity exceeded)"})
+			reply(http.StatusServiceUnavailable, map[string]string{"error": pool + ": no free slot (host capacity exceeded)"})
 			return
 		}
 		s.next++
 		id := fmt.Sprintf("sb-%d", s.next)
 		env, _ := body["env"].(map[string]any)
-		val, _ := env["SPB_ENV"].(string)
-		s.sb[id] = &nitroGuest{env: val}
+		s.sb[id] = &nitroGuest{env: env, cpu: int(cpu)}
+		timing := "create;dur=900.0"
+		if body["image"] == nitroParkedShape.image && int(cpu) == nitroParkedShape.vcpus && int(mem) == nitroParkedShape.memMiB {
+			if s.noParked || s.parked == 0 {
+				s.misses++
+			} else {
+				// A claim; the pool refills at once here.
+				s.hits++
+				timing = "create;dur=5.0, fc_parked;dur=3.2;desc=hit"
+			}
+		}
+		w.Header().Set("Server-Timing", timing)
 		reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro", "backend": "nitro"})
 	case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 		cmd, _ := body["command"].(string)
@@ -616,14 +677,16 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.file = "persist"
 		case cmd == "cat /root/spb-keep.txt":
 			out = g.file
-		case cmd == "echo $SPB_ENV":
-			out = g.env
+		case strings.HasPrefix(cmd, "echo $"):
+			out, _ = g.env[strings.TrimPrefix(cmd, "echo $")].(string)
 		case cmd == "cat /proc/sys/kernel/random/boot_id":
 			out = fmt.Sprintf("boot-%d", g.boot)
 		case strings.HasPrefix(cmd, "ip -4 -o addr show eth0"):
 			out = "172.16.0.2/30"
 		case cmd == "uname -r":
 			out = "6.18.62"
+		case cmd == "head -1 /proc/version":
+			out = "Linux version 6.18.62 (aerolvm@aerolvm) (gcc (Debian 14.2.0-19) 14.2.0) #1 SMP"
 		case cmd == "cat /proc/cmdline":
 			out = "console=ttyS0 reboot=k panic=1 nomodules quiet ipv6.disable_ipv6=1 init=/usr/local/bin/toolboxd-init root=/dev/vda"
 		default:
@@ -635,7 +698,7 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/start"):
 		g.boot++
 		if s.loseEnv {
-			g.env = ""
+			g.env = nil
 		}
 		reply(200, map[string]any{"status": "started"})
 	case strings.HasSuffix(r.URL.Path, "/snapshot"):
@@ -651,26 +714,34 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // The SP-B "sandboxd" step (plan §4.3) judges AerolVM's own sandboxd on a
 // Nitro node through its API: run against a stand-in that behaves, the
 // verdict is go; with guests that cannot reach the internet it is NO GO.
-// Only the steps asked for are judged, so a sandboxd-only run is not a
-// failed SP-B for steps 1-4 it never ran.
+// The merged Nitro features are each judged: stop and start keep files and
+// env, the parked pool (#1525) serves a create of its shape, and the vCPU
+// budget refuses with AerolVM's 503 exactly at its cap. Only the steps
+// asked for are judged, so a sandboxd-only run is not a failed SP-B for
+// steps 1-4 it never ran.
 func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 	needTools(t, "python3")
 	for _, c := range []struct {
-		name                          string
-		noEgress, loseEnv, rawRefusal bool
-		want                          string
+		name  string
+		stand *nitroStandIn
+		want  string
 	}{
-		{"guests reach the internet and keep their env across a start", false, false, false, "VERDICT SP-B: go"},
-		{"guests cannot reach the internet", true, false, false, "VERDICT SP-B: NO GO"},
-		{"a start loses the env", false, true, false, "VERDICT SP-B: NO GO"},
-		{"the budget is Firecracker's refusal, not AerolVM's", false, false, true, "VERDICT SP-B: NO GO"},
+		{"guests reach the internet, keep their env across a start, and parked VMs serve their shape", &nitroStandIn{}, "VERDICT SP-B: go"},
+		{"guests cannot reach the internet", &nitroStandIn{noEgress: true}, "VERDICT SP-B: NO GO"},
+		{"a start loses the env", &nitroStandIn{loseEnv: true}, "VERDICT SP-B: NO GO"},
+		{"the budget is Firecracker's refusal, not AerolVM's", &nitroStandIn{rawRefusal: true}, "VERDICT SP-B: NO GO"},
+		{"the refusal names the memory pool, before the vCPU budget is used", &nitroStandIn{memRefusal: true}, "VERDICT SP-B: NO GO"},
+		{"the parked pool never serves a claim", &nitroStandIn{noParked: true}, "VERDICT SP-B: NO GO"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			srv := httptest.NewServer(&nitroStandIn{noEgress: c.noEgress, loseEnv: c.loseEnv, rawRefusal: c.rawRefusal})
+			srv := httptest.NewServer(c.stand)
 			defer srv.Close()
 			dir := t.TempDir()
-			pat, results := filepath.Join(dir, "pat"), filepath.Join(dir, "results.jsonl")
+			pat, results, pool := filepath.Join(dir, "pat"), filepath.Join(dir, "results.jsonl"), filepath.Join(dir, "parked-pool.json")
 			if err := os.WriteFile(pat, []byte("standin\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(pool, []byte(nitroParkedShape.json+"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			spb := k8sFile(t, "m2", "spb.py")
@@ -678,7 +749,8 @@ func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 			// it does on the node (spb-run.sh).
 			run := exec.Command("python3", spb, "sandboxd", "--samples", "3", "--results", results)
 			run.Env = append(os.Environ(), "SPB_API="+srv.URL, "SPB_PAT_FILE="+pat,
-				"SPB_SETTLE=0", "SPB_RETRY_AFTER=0", "SPB_NITRO_SYSFS="+filepath.Join(dir, "no-nitro"))
+				"SPB_SETTLE=0", "SPB_RETRY_AFTER=0", "SPB_NITRO_SYSFS="+filepath.Join(dir, "no-nitro"),
+				"SPB_PARKED_POOL_FILE="+pool, "SPB_SANDBOXD_PID_FILE="+filepath.Join(dir, "no-pid"), "SPB_HOST_VCPUS=2")
 			run.Dir = filepath.Dir(spb)
 			if out, err := run.CombinedOutput(); err != nil {
 				t.Fatalf("spb.py sandboxd: %v\n%s", err, out)

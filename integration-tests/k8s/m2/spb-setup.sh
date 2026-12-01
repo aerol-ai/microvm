@@ -5,18 +5,30 @@
 #   spb-setup.sh <source dir> <kit dir>
 #
 # Puts under /opt/spb: Firecracker v1.18 and its jailer (the upstream
-# release, checked against the release's own SHA-256), Firecracker CI's EFI
-# bzImage guest kernel (the pinned build, or the newest CI build when that
-# one is gone), toolboxd built from the source, an Alpine root disk with
-# toolboxd as PID 1 (the files AerolVM's cold boot injects:
-# internal/runtime/firecracker/coldboot_agent.go), and nsm-attest, a static
-# guest tool that asks /dev/nsm for an attestation document. Creates the
-# jailer user, IPv4 forwarding and a NAT rule so guests reach the internet
-# through their TAPs. The last line it prints sums it up.
+# release, checked against the SHA-256 the source pins in
+# packaging/images/versions.env, or the release's own when it pins none),
+# Firecracker CI's EFI bzImage guest kernel (the pinned build, or the newest
+# CI build when that one is gone), toolboxd built from the source, an
+# Alpine root disk with toolboxd as PID 1 (the files AerolVM's cold boot
+# injects: internal/runtime/firecracker/coldboot_agent.go) and
+# spb-attest-init, and nsm-attest, a static guest tool that asks /dev/nsm
+# for an attestation document. Creates the jailer user, IPv4 forwarding and
+# a NAT rule so guests reach the internet through their TAPs.
+#
+# When the run staged AerolVM's own guest (/opt/spb/guest: the kernel from
+# packaging/guest-kernel, the EIF from packaging/guest-initrd), it checks
+# both with the source's own build.sh --verify against the source's pins
+# before anything boots them, and stops if they differ. They go to
+# nitro-bzImage(.config), nitro-guest.eif and nitro-guest.pcrs.json. The
+# last line it prints sums it up.
 set -euo pipefail
 src="${1:?usage: spb-setup.sh <source dir> <kit dir>}"
 kit="${2:?usage: spb-setup.sh <source dir> <kit dir>}"
+# Firecracker for Nitro as the source pins it (the agent image's version).
+pinned() { sed -n "s/^$1=//p" "$src/packaging/images/versions.env" 2>/dev/null | head -1; }
+FC_VERSION="${FC_VERSION:-$(pinned FIRECRACKER_NITRO_VERSION)}"
 FC_VERSION="${FC_VERSION:-v1.18.0}"
+FC_SHA256="$(pinned FIRECRACKER_NITRO_SHA256_AMD64)"
 CI_PREFIX="${CI_PREFIX:-firecracker-ci/20261118-6d7cfa9c6b53-0}"
 CI_KERNEL="${CI_KERNEL:-6.18.62}"
 ALPINE="${ALPINE:-3.20}"
@@ -37,12 +49,19 @@ mkdir -p "$src/cmd/spb-nsm-attest"
 grep -v '^//go:build ignore$' "$kit/nsm-attest.go" >"$src/cmd/spb-nsm-attest/main.go"
 (cd "$src" && CGO_ENABLED=0 go build -ldflags "-s -w" -o "$D/nsm-attest" ./cmd/spb-nsm-attest)
 
-# Firecracker: the release tarball, checked against the release's own
-# SHA-256 file (same origin; a spike, not an install).
+# Firecracker: the release tarball, checked against the source's pin when
+# it is that version, else against the release's own SHA-256 file (same
+# origin; a spike, not an install).
 rel=https://github.com/firecracker-microvm/firecracker/releases/download/$FC_VERSION
 curl -fsSL --retry 5 -o fc.tgz "$rel/firecracker-$FC_VERSION-$arch.tgz"
-curl -fsSL --retry 5 -o fc.tgz.sha256.txt "$rel/firecracker-$FC_VERSION-$arch.tgz.sha256.txt"
-echo "$(awk '{print $1}' fc.tgz.sha256.txt)  fc.tgz" | sha256sum -c --quiet -
+if [ -n "$FC_SHA256" ] && [ "$FC_VERSION" = "$(pinned FIRECRACKER_NITRO_VERSION)" ]; then
+  fc_check="the source's pin"
+  echo "$FC_SHA256  fc.tgz" | sha256sum -c --quiet -
+else
+  fc_check="the release's own SHA-256"
+  curl -fsSL --retry 5 -o fc.tgz.sha256.txt "$rel/firecracker-$FC_VERSION-$arch.tgz.sha256.txt"
+  echo "$(awk '{print $1}' fc.tgz.sha256.txt)  fc.tgz" | sha256sum -c --quiet -
+fi
 tar -xzf fc.tgz
 install -m 0755 "release-$FC_VERSION-$arch/firecracker-$FC_VERSION-$arch" /usr/local/bin/firecracker
 install -m 0755 "release-$FC_VERSION-$arch/jailer-$FC_VERSION-$arch" /usr/local/bin/jailer
@@ -73,6 +92,7 @@ curl -fsSL --retry 5 "$alp/$mini" | tar -xz -C rootfs
 install -D -m 0755 toolboxd rootfs/usr/local/bin/toolboxd
 install -D -m 0755 "$src/internal/runtime/firecracker/assets/toolboxd-init.sh" rootfs/usr/local/bin/toolboxd-init
 install -D -m 0755 nsm-attest rootfs/usr/local/bin/nsm-attest
+install -D -m 0755 "$kit/spb-attest-init.sh" rootfs/usr/local/bin/spb-attest-init
 printf "SB_TOOLBOX_PORT='2280'\n" >rootfs/etc/toolboxd.env
 printf 'nameserver 169.254.169.253\n' >rootfs/etc/toolboxd.resolv.conf
 rm -f rootfs.ext4 && mkfs.ext4 -q -d rootfs rootfs.ext4 256M
@@ -86,4 +106,19 @@ table ip spbnat {
   chain post { type nat hook postrouting priority 100; ip saddr 172.16.0.0/20 oifname "$uplink" masquerade; }
 }
 NFT
-echo "setup: firecracker $(/usr/local/bin/firecracker --version | head -1); jailer $(/usr/local/bin/jailer --version | head -1); guest kernel $CI_PREFIX bzImage-$CI_KERNEL; toolboxd $(stat -c %s toolboxd) bytes; rootfs $(du -h --apparent-size rootfs.ext4 | cut -f1)"
+# AerolVM's own guest, when staged: the source's own checks, on its pins.
+guest="none staged"
+if [ -d "$D/guest" ]; then
+  if ! { bash "$src/packaging/guest-kernel/build.sh" --verify "$D/guest/kernel" &&
+    bash "$src/packaging/guest-initrd/build.sh" --verify "$D/guest/image"; } >"$D/guest-verify.txt" 2>&1; then
+    cat "$D/guest-verify.txt"
+    echo "setup: AerolVM's guest files do not match the source's pins"
+    exit 1
+  fi
+  install -m 0644 "$D/guest/kernel/nitro-guest-kernel_x86_64.bzImage" "$D/nitro-bzImage"
+  install -m 0644 "$D/guest/kernel/nitro-guest-kernel_x86_64.config" "$D/nitro-bzImage.config"
+  install -m 0644 "$D/guest/image/nitro-guest_x86_64.eif" "$D/nitro-guest.eif"
+  install -m 0644 "$D/guest/image/nitro-guest_x86_64.pcrs.json" "$D/nitro-guest.pcrs.json"
+  guest="kernel and EIF match the pins ($(tail -1 "$D/guest-verify.txt" | cut -c1-60)...)"
+fi
+echo "setup: firecracker $(/usr/local/bin/firecracker --version | head -1) (checked against $fc_check); jailer $(/usr/local/bin/jailer --version | head -1); guest kernel $CI_PREFIX bzImage-$CI_KERNEL; AerolVM guest: $guest; toolboxd $(stat -c %s toolboxd) bytes; rootfs $(du -h --apparent-size rootfs.ext4 | cut -f1)"
