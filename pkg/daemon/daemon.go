@@ -459,6 +459,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 			svc.RegisterWarmPool(ctd.warm, cfg.Runtime)
 		}
 	}
+	// Pod mode (SB_CONTAINER_ENGINE=kubepod): sandboxes are Kubernetes
+	// pods. A no-op for every other engine.
+	if _, err := wireKubepod(ctx, cfg, logger, svc); err != nil {
+		return fmt.Errorf("wire pod mode: %w", err)
+	}
 	// Wire the control-plane usage reporter into the service's background loops
 	// (reconcile / event monitor / netstats / live sampler). Under
 	// controlplane.Noop() this is the no-op reporter, so the open-source build

@@ -2542,7 +2542,7 @@ func TestCB96StopRebuildToolboxGuards(t *testing.T) {
 	if _, err := bare.roundTripHostToolbox(ctx, &models.Sandbox{ID: "cb96-w", Runtime: models.RuntimeWasm}, &fakeToolboxHost{}, "bad method", "/", nil, nil, nil); err == nil {
 		t.Fatal("host toolbox accepted an invalid method")
 	}
-	if _, err := bare.newNetworkToolboxRequest(ctx, &models.Sandbox{ID: "cb96-missing"}, http.MethodGet, "/", nil, nil, nil); err == nil {
+	if _, _, err := bare.newNetworkToolboxRequest(ctx, &models.Sandbox{ID: "cb96-missing"}, http.MethodGet, "/", nil, nil, nil); err == nil {
 		t.Fatal("network toolbox request for a non-running sandbox succeeded")
 	}
 }

@@ -172,13 +172,22 @@ func (f *fakeToolboxd) serve(pool *podtrustPool) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	f.ln = ln
+	// Under mu, and served from a local: a test may start the listener
+	// again from another goroutine (TestProofWaitsForToolboxdToListen).
+	srv := &http.Server{Handler: f, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second}
+	f.mu.Lock()
+	f.ln, f.srv = ln, srv
 	f.port = ln.Addr().(*net.TCPAddr).Port
-	f.srv = &http.Server{Handler: f, TLSConfig: cfg, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = f.srv.ServeTLS(ln, "", "") }()
+	f.mu.Unlock()
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
 }
 
-func (f *fakeToolboxd) stop() { _ = f.srv.Close() }
+func (f *fakeToolboxd) stop() {
+	f.mu.Lock()
+	srv := f.srv
+	f.mu.Unlock()
+	_ = srv.Close()
+}
 
 // podtrustPool is a cell CA in the cluster's shape, and worker-0's node
 // certificate signed by it. podtrusttest, not internal/cluster: the kind
