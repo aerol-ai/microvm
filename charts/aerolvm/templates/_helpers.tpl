@@ -418,3 +418,26 @@ linkerd.io/inject: disabled
 eks.amazonaws.com/skip-containers: {{ get (dict "server" "setup" "gateway" "edge,setup" "worker" "runtime,edge,egress,preflight,setup") .role | quote }}
 {{- end }}
 {{- end -}}
+
+{{- /* The Firecracker warm VM pool (worker.firecracker.warmPool.depth): the
+agent's settings that turn it on, or nothing at 0. Its own block, so a
+worker that leaves it at 0 renders as before. */ -}}
+{{- define "aerolvm.firecrackerWarmPoolEnv" -}}
+{{- $fc := .Values.worker.firecracker }}
+{{- $depth := toString (($fc.warmPool | default dict).depth | default 0) }}
+{{- if not (regexMatch "^[0-9]+$" $depth) }}
+{{- fail (printf "worker.firecracker.warmPool.depth is a whole number, 0 or more, got %q" $depth) }}
+{{- end }}
+{{- if gt (int $depth) 0 }}
+{{- if not $fc.enabled }}
+{{- fail "worker.firecracker.warmPool.depth needs worker.firecracker.enabled: true" }}
+{{- end -}}
+{{- if eq (toString ($fc.backend | default "kvm")) "nitro" }}
+{{- fail "worker.firecracker.warmPool.depth is the KVM warm pool, which restores snapshots; a Nitro pool (backend: nitro) has none. Use worker.firecracker.nitroParkedPool instead" }}
+{{- end -}}
+# VMs booted ahead from each template's snapshot, per template. sandboxd
+# caps the depth at an eighth of its TAP slots.
+- { name: SB_FIRECRACKER_VMM_POOL_ENABLED, value: "true" }
+- { name: SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT, value: {{ int $depth | toString | quote }} }
+{{- end }}
+{{- end -}}
