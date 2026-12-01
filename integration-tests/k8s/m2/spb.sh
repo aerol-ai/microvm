@@ -6,6 +6,10 @@
 # (step 2); confidential mode and an attestation document from /dev/nsm
 # checked up to the AWS root (step 3); 50 creates at once against the
 # 5-per-vCPU cap (step 4); and a parked VM's claim time (eng review R19).
+# The Nitro live check runs here too (plan §4.3 and §5.4): AerolVM's own
+# guest kernel in direct and confidential mode (kernel-direct,
+# kernel-confidential), its measured guest's attestation and PCRs
+# (eif-attest, eif-negative), and AerolVM's sandboxd on Nitro (sandboxd).
 #
 #   spb.sh --dry-run                          print the cost and every AWS call; make none
 #   spb.sh --i-have-owner-approval            run it (real AWS money: the owner says yes first)
@@ -23,19 +27,29 @@
 # Settings: AEROL_BUILD_REF (default HEAD), AEROL_PYTHON (for boto3),
 # M2_SPB_TYPE (m7i.xlarge), M2_SPB_POOL (6G@0: 20 VMs of 256 MiB fit after
 # the slot donations), M2_SPB_STEPS ("step1 step2 step3a step3b step4
-# parked"; step5, step6, probe-* and sandboxd too; sandboxd runs AerolVM's
-# own sandboxd on the Nitro backend, plan §4.3), M2_PRICE_<TYPE>.
+# parked"; step5, step6, probe-*, kernel-direct, kernel-confidential,
+# eif-attest, eif-negative and sandboxd too; sandboxd runs AerolVM's own
+# sandboxd on the Nitro backend, plan §4.3), M2_PRICE_<TYPE>, and
+# M2_SPB_GUEST_DIR: AerolVM's guest files, the kernel from
+# packaging/guest-kernel and the EIF from packaging/guest-initrd, as a
+# release ships them or as the "Nitro guest" workflow hands them over
+# (gh run download <run> -n dist-nitro-guest-kernel -n dist-nitro-guest-image
+# -D <dir>). The kernel-* and eif-* steps need it; with it, sandboxd boots
+# that kernel too. They are checked here with the commit's own build.sh
+# --verify against its pins before anything is paid for, staged through
+# S3, and checked again on the machine.
 # Results: integration-tests/k8s/.state/<run>/ (report.txt, spb.txt,
 # spb-results.tgz). Go (plan §4.2): steps 1-4 pass and a cold create is
-# under 2 s end to end.
+# under 2 s end to end; with other steps asked, each asked step passes.
 # Exit: 0 go; 5 the run finished without a go; 3 past the ceiling; 4 not
-# approved; 130/143/129 Ctrl-C/TERM/hangup; 1 something left.
+# approved; 2 a bad setting (or guest files that are not the pinned ones);
+# 130/143/129 Ctrl-C/TERM/hangup; 1 something left.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$here/lib.sh"
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
 
 run="m2-spb-$(date -u +%m%d%H%M)"
 ceiling=3
@@ -45,11 +59,18 @@ itype="${M2_SPB_TYPE:-m7i.xlarge}"
 pool="${M2_SPB_POOL:-6G@0}"
 steps="${M2_SPB_STEPS:-step1 step2 step3a step3b step4 parked}"
 [[ "$pool" =~ ^[0-9]+[GM](@[0-9]+)?(,[0-9]+[GM](@[0-9]+)?)*$ ]] || { echo "M2_SPB_POOL looks wrong: $pool" >&2; exit 2; }
+guest_dir="${M2_SPB_GUEST_DIR:-}"
+needs_guest=""
 for s in $steps; do
   case "$s" in step1 | step2 | step3a | step3b | step4 | step5 | step6 | parked | sandboxd | probe-pci-off | probe-dirty-pages | probe-min-mem | probe-pause) ;;
+    kernel-direct | kernel-confidential | eif-attest | eif-negative) needs_guest="$s" ;;
     *) echo "unknown step \"$s\" in M2_SPB_STEPS" >&2; exit 2 ;;
   esac
 done
+if [[ -n "$needs_guest" && -z "$guest_dir" ]]; then
+  echo "step $needs_guest boots AerolVM's guest files: set M2_SPB_GUEST_DIR (see --help)" >&2
+  exit 2
+fi
 ttl=120 plan=45 disk=30
 
 sha="$(git -C "$REPO" rev-parse "${AEROL_BUILD_REF:-HEAD}^{commit}")"
@@ -59,6 +80,26 @@ report="$sd/report.txt"
 : >"$report"
 say "SP-B $run: $itype with Nitro Enclaves, pool $pool, steps: $steps; source ${sha:0:12}"
 m2_gate --leg "spb:$itype:$plan:$ttl:$disk"
+if [[ -n "$guest_dir" ]]; then
+  # AerolVM's guest files: the kernel's three and the image's four, flat
+  # (a release download) or in the two folders gh run download makes.
+  guest_k="$guest_dir/dist-nitro-guest-kernel" guest_i="$guest_dir/dist-nitro-guest-image"
+  [[ -d "$guest_k" ]] || guest_k="$guest_dir"
+  [[ -d "$guest_i" ]] || guest_i="$guest_dir"
+  # Checked with the commit's own scripts and pins, the ones the machine
+  # runs, after the cost and before any AWS call.
+  recipe="$sd/guest-recipe"
+  mkdir -p "$recipe"
+  git -C "$REPO" archive "$sha" packaging/guest-kernel packaging/guest-initrd | tar -x -C "$recipe" ||
+    { say "M2_SPB_GUEST_DIR: commit ${sha:0:12} has no packaging/guest-kernel and packaging/guest-initrd"; exit 2; }
+  if ! { bash "$recipe/packaging/guest-kernel/build.sh" --verify "$guest_k" &&
+    bash "$recipe/packaging/guest-initrd/build.sh" --verify "$guest_i"; } >"$sd/guest-verify.txt" 2>&1; then
+    m2_out "$(cat "$sd/guest-verify.txt")"
+    say "M2_SPB_GUEST_DIR: the guest files in $guest_dir are not the ones commit ${sha:0:12} pins (above); nothing was started"
+    exit 2
+  fi
+  say "guest files: $(tail -1 "$sd/guest-verify.txt")"
+fi
 
 trap m2_finish EXIT
 trap 'exit 130' INT
@@ -68,14 +109,25 @@ m2_bucket="aerol-itest-artifacts-$(m2_account)"
 m2_stage_src "$sha"
 src_sum="$M2_SUM"
 src_url="$(m2_get_url "$M2_KEY")"
-m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py
+m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py \
+  spb_guest.py spb-attest-init.sh
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
+guest_url=none guest_sum=none
+if [[ -n "$guest_dir" ]]; then
+  gs="$sd/guest-stage"
+  mkdir -p "$gs/kernel" "$gs/image"
+  cp "$guest_k"/nitro-guest-kernel_x86_64.{bzImage,config,sha256} "$gs/kernel/"
+  cp "$guest_i"/nitro-guest-initrd_x86_64.cpio.gz "$guest_i"/nitro-guest_x86_64.{eif,pcrs.json,sha256} "$gs/image/"
+  m2_stage_kit guest "$gs" kernel image
+  guest_sum="$M2_SUM"
+  guest_url="$(m2_get_url "$M2_KEY")"
+fi
 results_url="$(m2_put_url "spike-m2/$run/spb-results.tgz")"
 m2_sg_create
 ud="$sd/userdata-spb.sh"
 m2_render "$here/spb-userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" KIT_URL="$kit_url" KIT_SHA="$kit_sum" \
-  RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="$steps"
+  RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="$steps" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum"
 m2_launch spb "$itype" /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.18-x86_64 "$ud" /dev/xvda "$disk" 0 1 "$ttl" SPB
 
 m2_follow $((ttl + 5))

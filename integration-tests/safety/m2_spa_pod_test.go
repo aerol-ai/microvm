@@ -132,6 +132,20 @@ func TestSPAPodRunsTheBenchInAJob(t *testing.T) {
 	if pod["automountServiceAccountToken"] != false || pod["hostNetwork"] != nil || at(pod, "securityContext", "runAsNonRoot") != true {
 		t.Errorf("the bench pod is not a plain unprivileged pod: %v", pod)
 	}
+	// The token Secret's files are owned by root: the bench user can read
+	// its token only through the pod's fsGroup and a group-readable mode
+	// (live run m2a-pod-1201 failed at once without them).
+	if at(pod, "securityContext", "fsGroup") != at(pod, "securityContext", "runAsUser") || at(pod, "securityContext", "fsGroup") == nil {
+		t.Errorf("the bench pod has no fsGroup matching its user, so it cannot read its token: %v", pod["securityContext"])
+	}
+	for _, v := range pod["volumes"].([]any) {
+		vol := v.(map[string]any)
+		if vol["name"] == "token" {
+			if mode := at(vol, "secret", "defaultMode"); mode != 0o440 && mode != 288 {
+				t.Errorf("the token volume's mode is %v, want 0440 (group-readable)", mode)
+			}
+		}
+	}
 	c := pod["containers"].([]any)[0].(map[string]any)
 	if at(c, "securityContext", "allowPrivilegeEscalation") != false || at(c, "securityContext", "readOnlyRootFilesystem") != true {
 		t.Errorf("the bench container's securityContext is %v", c["securityContext"])
@@ -156,9 +170,10 @@ func TestSPAPodRunsTheBenchInAJob(t *testing.T) {
 
 func TestSPAPodFailsUnlessEveryVerdictPasses(t *testing.T) {
 	for name, tc := range map[string]struct{ state, logs, want string }{
-		"a failed verdict": {"1/", strings.Replace(spaPodPass, "75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS", "140.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL", 1), "SPA-POD FAIL: 2 verdicts, 1 not PASS"},
-		"one verdict":      {"1/", "SPA VERDICT pause/resume: ... -> PASS\n", "SPA-POD FAIL: 1 verdicts, 0 not PASS"},
-		"the Job failed":   {"/1", "", "SPA-POD the bench printed no SPA lines"},
+		"a failed verdict":           {"1/", strings.Replace(spaPodPass, "75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS", "140.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL", 1), "SPA-POD FAIL: 2 verdicts, 1 not PASS"},
+		"one verdict":                {"1/", "SPA VERDICT pause/resume: ... -> PASS\n", "SPA-POD FAIL: 1 verdicts, 0 not PASS"},
+		"the Job failed":             {"/1", "", "SPA-POD the bench printed no SPA lines"},
+		"the Job failed, saying why": {"/1", "Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: '/token/pat'\n", "SPA-POD   PermissionError: [Errno 13] Permission denied"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := runSPAPod(t, tc.state, tc.logs, spaPodArgs...)
@@ -266,5 +281,49 @@ func TestFckindUserDataFitsEC2(t *testing.T) {
 	}
 	if buf.Len() > 16384 {
 		t.Fatalf("fckind's user data is %d bytes gzipped; EC2 takes 16384", buf.Len())
+	}
+}
+
+// After a failed verdict, fckind's spa proof prints what the agent logged
+// about the warm pool and the toolbox calls: a count per kind and the
+// first two lines of each, and the span the log covers.
+func TestSPAPodPrintsTheAgentLogOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	kubectl := filepath.Join(dir, "kubectl")
+	log := `time=2026-12-01T17:20:00.000Z level=INFO msg="firecracker vmm pool enabled" depth_default=4
+time=2026-12-01T17:20:01.000Z level=INFO msg="vmm pool: slot loaded" template_id=tpl-1 slot_id=vmms-1
+time=2026-12-01T17:21:00.000Z level=INFO msg="firecracker create: warm pool skipped" reason=egress_block_all
+time=2026-12-01T17:21:01.000Z level=INFO msg="firecracker create: warm pool skipped" reason=egress_block_all
+time=2026-12-01T17:21:02.000Z level=INFO msg="firecracker create: warm pool skipped" reason=egress_block_all
+time=2026-12-01T17:30:00.000Z level=WARN msg="firecracker: toolbox tcp not reachable after vsock readiness" attempts=7
+time=2026-12-01T17:30:31.000Z level=WARN msg="toolbox proxy failed" error="dial tcp 172.16.0.2:2280: i/o timeout"
+`
+	script := "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"logs aerolvm-0 -c agent\" ] || { echo \"unexpected: $*\" >&2; exit 1; }\ncat <<'LOG'\n" + log + "LOG\n"
+	if err := os.WriteFile(kubectl, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", `say() { echo "FCK $*"; }; . "$1"; spa_agent_log "$2" aerolvm-0`, "bash",
+		k8sFile(t, "fckind", "spa.sh"), kubectl)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("spa_agent_log: %v\n%s", err, out)
+	}
+	o := string(out)
+	for _, want := range []string{
+		"FCK agent log: 7 lines, time=2026-12-01T17:20:00.000Z to time=2026-12-01T17:30:31.000Z",
+		`FCK agent log: 1 lines with "firecracker vmm pool enabled"`,
+		`FCK agent log: 3 lines with "warm pool skipped"`,
+		`FCK agent log: 0 lines with "warm pool hit"`,
+		`FCK agent log: 1 lines with "toolbox tcp not reachable"`,
+		`FCK agent log: 1 lines with "toolbox proxy failed"`,
+		`FCK agent log: 0 lines with "read the TAP's MAC failed"`,
+		`FCK   time=2026-12-01T17:30:31.000Z level=WARN msg="toolbox proxy failed"`,
+	} {
+		if !strings.Contains(o, want) {
+			t.Errorf("no %q in:\n%s", want, o)
+		}
+	}
+	if strings.Count(o, `reason=egress_block_all`) != 2 {
+		t.Errorf("want the first two skip lines only:\n%s", o)
 	}
 }

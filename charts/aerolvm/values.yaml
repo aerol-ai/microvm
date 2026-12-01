@@ -31,6 +31,26 @@ mode: single
 # pod), which ends its sandboxes. Workers in the two modes work side by side.
 privilegeMode: single
 
+# Which install (plans/security-gaps-m1-m4.md §6, M4):
+#   default  the worker pod holds containerd and every sandbox, as above.
+#   pod      "pod mode", for clusters that allow no privileged pod: each
+#            sandbox is a Kubernetes pod of its own, with a RuntimeClass
+#            (gVisor, Kata, or the cluster's own), in a namespace of its own
+#            (podMode below). The worker is sandboxd alone, with no rights on
+#            its machine (Pod Security restricted); its only Kubernetes
+#            rights are pods create, delete, get, list and watch in the
+#            sandbox namespace. It costs speed: a create is a pod create
+#            (one to four seconds, by RuntimeClass). mode: single only for
+#            now (cluster mode's operator comes in M4 PR 10). It refuses at
+#            install what it cannot run: the edge, WASM, V8 isolates,
+#            Firecracker, external storage, gVisor moves, the SSH gateway,
+#            and the worker settings that need rights on its machine.
+#            privilegeMode, worker.containerdVolume, worker.runtime,
+#            worker.egress, worker.diskFloorRatio and worker.usageMetrics do
+#            not apply.
+install:
+  mode: default
+
 image:
   registry: ghcr.io/aerol-ai
   # Empty: the chart's appVersion. Use a digest-pinned tag in production.
@@ -366,6 +386,69 @@ worker:
   tolerations: []
   affinity: {}
 
+# Pod mode's settings (install.mode: pod; ignored otherwise).
+podMode:
+  # The namespace of the sandbox pods, which the chart labels for Pod
+  # Security baseline (no privileged pod, no host path, no host network;
+  # images that run as root still work). An admission policy there refuses
+  # any pod without one of the RuntimeClasses below. It must not be the
+  # release namespace, default, or a kube- namespace. With createSandboxNamespace false, make it first and
+  # label it pod-security.kubernetes.io/enforce=baseline yourself.
+  sandboxNamespace: aerolvm-sandboxes
+  createSandboxNamespace: true
+  # The RuntimeClass each runtime's sandbox pods get, as runtime: class.
+  # The runtimes are AerolVM's names, docker (runc) and gvisor; the classes
+  # are your cluster's: gvisor, kata-qemu, or on EKS isolated-sandbox, for
+  # example gvisor: isolated-sandbox. worker.defaultRuntime picks the one a
+  # create gets when it names none (empty: gvisor when mapped, or the only
+  # one). Each class must exist in the cluster.
+  runtimeClasses:
+    gvisor: gvisor
+  # Plain runc (the runtime docker, or a class named runc) shares the
+  # machine's kernel with the sandbox. Refused unless this is true: only
+  # for code you trust.
+  allowRunc: false
+  # Each sandbox pod's first container copies toolboxd from this image.
+  # Empty: this release's aerolvm image.
+  toolbox:
+    image: ""
+    path: /usr/local/bin/toolboxd
+  # How long a sandbox pod may take to run, scheduling and image pull
+  # included, such as 2m. Empty: sandboxd's default.
+  startTimeout: ""
+  # Each sandbox pod takes calls only from a certificate the worker CA
+  # signed that names its worker (node:<release>-0). Empty: the chart makes
+  # the CA once, keeps it across upgrades, and signs the worker a new
+  # certificate (valid two years) at each install and upgrade. helm install
+  # and helm upgrade (Flux runs those too) read the CA back; helm template
+  # and Argo CD cannot: they would make a new CA at each render, and running
+  # sandboxes would refuse the worker. There, give your own: a
+  # kubernetes.io/tls Secret in the release namespace with the worker's
+  # certificate (client use, a DNS name node:<release>-0), and a ConfigMap
+  # whose key ca.crt is the CA that signed it. That ConfigMap must be in the
+  # sandbox namespace before the install, so make the namespace yourself
+  # too and set createSandboxNamespace: false.
+  workerCertificate:
+    existingSecret: ""
+    existingCAConfigMap: ""
+  # The worker checks each sandbox pod's identity token against the
+  # cluster's service-account keys, read from the API server's OIDC
+  # discovery document. Kubernetes lets every service account read it by
+  # default; this binds the same read-only ClusterRole
+  # (system:service-account-issuer-discovery) to the worker, for clusters
+  # that removed that default.
+  issuerDiscovery: true
+  # Say true only once your cluster's network plugin enforces
+  # NetworkPolicy: Calico, Cilium, or the AWS VPC CNI with
+  # enableNetworkPolicy=true. The VPC CNI on its defaults and flannel do
+  # not, and ignore the sandbox namespace's policy without a word. In pod
+  # mode that policy is the only thing keeping sandboxes off private
+  # addresses (the cloud metadata address and the node's role, the VPC,
+  # every pod and Service, the worker, the kubelet), so pod mode refuses to
+  # install while worker.blockPrivateByDefault, worker.egressDenyFloor or
+  # worker.egressPrivateRanges asks for that and this is not true.
+  networkPolicyEnforced: false
+
 service:
   type: ClusterIP
   port: 21212
@@ -382,6 +465,11 @@ service:
 # bank's network (CEO review RQ14). A cluster whose network plugin does not
 # enforce NetworkPolicy ignores it. Turn it off only if your own policy
 # already limits the pod.
+#
+# Pod mode (install.mode: pod) is different. There the policy goes on the
+# sandbox namespace instead, and it is the ONLY wall between a sandbox and
+# private addresses: sandboxd has no firewall of its own in pod mode. So pod
+# mode also needs podMode.networkPolicyEnforced (below).
 networkPolicy:
   enabled: true
   # Where the cluster DNS runs; its pods get port 53.

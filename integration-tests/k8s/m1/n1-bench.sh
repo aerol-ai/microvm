@@ -4,7 +4,8 @@
 # the gateway Service, as a client would see them.
 #
 #   n1-bench.sh cold  <pairs>    a create the pool never serves (busybox, with
-#                                LOGNAME in its env), then its delete
+#                                LOGNAME in its env, COLD_CPU CPUs), then its
+#                                delete
 #   n1-bench.sh warm  <n>        pool creates (alpine: the pool's image) until
 #                                n rounds came from the pool on both sides
 #                                (at most 2n rounds)
@@ -29,6 +30,8 @@
 set -uo pipefail
 phase="${1:?phase}"; n="${2:-10}"
 GW="${GW:?}"; TOKEN="${TOKEN:?}"; SPLIT_NODE="${SPLIT_NODE:?}"; SINGLE_NODE="${SINGLE_NODE:?}"
+# COLD_CPU goes into the request's JSON as is (body below).
+[[ "${COLD_CPU:-1}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "n1-bench.sh: COLD_CPU must be a number, not \"$COLD_CPU\"" >&2; exit 2; }
 ALPINE=public.ecr.aws/docker/library/alpine:3.20
 BUSYBOX=public.ecr.aws/docker/library/busybox:1.36
 ms() { date +%s%3N; }
@@ -40,9 +43,21 @@ body() { # body <image>
   # Without it (m1d-3, first try), the first busybox miss made each pool
   # park busybox slots: the split worker had room and served "cold" creates
   # warm in ~15 ms, the single worker, full of alpine slots, did not.
-  local env=""
-  [[ "$phase" == cold ]] && env=',"env":{"LOGNAME":"root"}'
-  printf '{"runtime":"gvisor","image":"%s","cpu":0.1,"memory_mb":64,"tags":{"m1-n1":"%s"}%s}' "$1" "$phase" "$env"
+  #
+  # Cold creates ask for COLD_CPU (1 by default), not 0.1. A sandbox's own
+  # CPU limit applies from its first instruction, and at 0.1 CPU that is 10
+  # ms in each 100 ms period. A gVisor boot uses about that much, so about
+  # half of the boots ran out and waited for the next period: +100 ms. On
+  # which side of that line a boot falls depends on the machine. In m1d-2
+  # and m1d-3 the worker in us-east-1a waited on 63% and 65% of its boots,
+  # the one in us-east-1b on 54% and 48%, whichever mode each ran. So the
+  # cold p50 compared two machines, not split and single. At 1 CPU the
+  # limit is 100 ms a period, about ten times what a boot uses, so N1 times
+  # the create path, not the limit. Warm and burst creates keep 0.1: the
+  # pool's slots have that size.
+  local env="" cpu=0.1
+  [[ "$phase" == cold ]] && { env=',"env":{"LOGNAME":"root"}'; cpu="${COLD_CPU:-1}"; }
+  printf '{"runtime":"gvisor","image":"%s","cpu":%s,"memory_mb":64,"tags":{"m1-n1":"%s"}%s}' "$1" "$cpu" "$phase" "$env"
 }
 # pin <mode>: only that side's worker takes new sandboxes (AerolVM's
 # admission-only cordon on the other).

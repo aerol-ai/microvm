@@ -84,6 +84,42 @@ N1 in m1d-3 (2026-11-26, N1 alone, on a commit with #1437):
   slots still refilling; a run with this kit will tell how much of the
   cold gap that was.
 
+What made split's cold creates look slower in m1d-3 (found on kind and in
+the m1d-2 and m1d-3 logs, 2026-12-01):
+
+- **Not the runtime container's CPU limit.** On kind, over 81 one-at-a-time
+  cold creates a side at 0.1 CPU, neither runtime container ran out of CPU
+  once (its `nr_throttled` did not move), while each sandbox's own group
+  ran out in every 100 ms period of its boot. In m1d-3, the steps that run
+  only in containerd and the root helper (`containerd_task`,
+  `containerd_container`, `containerd_lease`, `containerd_split_prepare`)
+  never took over 28 ms on either side. A pod short of CPU would have
+  stalled those too.
+- **Each sandbox's own CPU limit.** N1's cold creates asked for 0.1 CPU:
+  10 ms in each 100 ms period. A gVisor boot uses about that much, so
+  some boots run out and wait for the next period, about +100 ms. Only the
+  steps the sandbox's own processes run (`containerd_start`,
+  `toolbox_wait`) showed those waits. Creates that did not wait took the
+  same time on both sides (m1d-3: p50 97.5 ms split, 98.5 ms single).
+- **The machine decides how often a boot waits.** In both runs, the worker
+  in us-east-1a waited on more boots, whichever mode it ran: m1d-2's single
+  worker 63% (split, in 1b: 54%), m1d-3's split worker 65% (single, in 1b:
+  48%). That fits m1d-2's cold gap of -8.7 ms and m1d-3's +25.3 ms.
+
+So N1 now times cold creates at 1 CPU (`M1_N1_COLD_CPU`): 100 ms a
+period, about ten times what a boot used on these machines. It picks a
+single worker in the split worker's zone when there is one. And it keeps
+evidence it does not grade:
+
+- `evidence/n1/cpu.txt`: each runtime container's CPU limit counters
+  before and after each phase. The `INFO n1-runtime-cpu` line says how
+  many 100 ms periods each one ran out of CPU in.
+- `evidence/n1/quota.txt`: after the phases, `M1_N1_QUOTA` (10) cold
+  creates a side at the old 0.1 CPU, then as many at N1's cold size. Each
+  line has the sandbox's own counters (read before its delete), its
+  `toolbox_wait`, and the periods the runtime container ran out in
+  meanwhile. The `INFO n1-quota` line sums them up per size and side.
+
 Part B, first run (m1d-1-vm), budget +1 ms: the paired median differences
 are WASM warm +0.05 ms, WASM busy mix +0.15 ms and V8 warm -0.10 ms, and
 the p50 gaps +0.15, -0.50 and -0.10 ms. All three meet it.
@@ -173,7 +209,8 @@ cat ../.state/m1d-3-vm/vm-verdict.txt    # Part B
 Each step can also run alone, for example `./m1-eks.sh m1d-3 s2 f8`. The
 order and what each step does are at the top of `m1-eks.sh`. The cost check
 counts only the steps on the command line. A run of named steps tears down
-on a stop only with `M1_TEARDOWN_ON_EXIT=1`. N1 alone, as m1d-3 ran it:
+on a stop only with `M1_TEARDOWN_ON_EXIT=1`. N1 alone, as m1d-3 ran it
+(use a new name each time; check it free first with `DRY_RUN=1`):
 
 ```bash
 M1_VM_HOURS=0 M1_TTL_HOURS=3 M1_COST_LIMIT=3.50 M1_TEARDOWN_ON_EXIT=1 \
@@ -184,7 +221,9 @@ M1_VM_HOURS=0 M1_TTL_HOURS=3 M1_COST_LIMIT=3.50 M1_TEARDOWN_ON_EXIT=1 \
 N1's settings: `M1_N1_COLD` (cold pairs, 40), `M1_N1_WARM` (warm rounds
 where both sides come from the pool, 120; at most twice that many rounds),
 `M1_N1_BURST` (20), `M1_N1_POOL_DEPTH` (values.yaml's depth, 10),
-`M1_N1_POOL_WAIT` (seconds to wait for steady pools, 300) and
+`M1_N1_POOL_WAIT` (seconds to wait for steady pools, 300),
+`M1_N1_COLD_CPU` (the CPUs of a timed cold create, 1), `M1_N1_QUOTA`
+(probe creates a side at each size, 10; 0 skips the probe) and
 `M1_N1_PHASE_WAIT` (seconds a phase may take, 1200). A phase still running
 at `M1_N1_PHASE_WAIT` is stopped before the next one starts, and what it
 timed by then is graded. Cold and warm each need at least half of the

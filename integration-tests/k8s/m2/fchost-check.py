@@ -15,11 +15,17 @@ Part A, the warm VM pool and the template's disk file (#1481):
   A4 while the pool fills and refills, no other owner, group or mode is
      ever seen on those files (sampled every 2 ms);
   A5 the jailer's uid can read the file and cannot open it for writing;
-  A6 a create takes a warm slot (fc_warm=hit), the guest runs and writes
-     to its own disk, and the template's file keeps its content, owner and
-     mode;
-  A7 the cold paths work as before: a create from an image, and a create
-     from the template with the pool off, which leaves the file root's.
+  A6 a create takes a warm slot (fc_warm=hit), the guest runs (writes and
+     reads a marker in /tmp), and the template's file keeps its content,
+     owner and mode;
+  A7 the cold paths work as before: a create from an image (which writes
+     to its own disk), and a create from the template with the pool off,
+     which leaves the file root's.
+A VM made from a template boots its root disk read-only (snapshot.go,
+SnapshotTemplate step 6, since 60d6b778a, May 2026), and nothing in the
+guest mounts the overlay drive yet, so its write to /root is refused by
+design. A6 and A7 record that write's answer ("root write") and do not
+check it.
 Part B, the jailer's user (#1486):
   B1 the install made sandboxd-jailer: a system uid, a no-login shell, no
      group but its own, and the settings name its ids;
@@ -306,9 +312,52 @@ def delete(sid):
             made.remove(sid)
 
 
-def in_guest(sid, command):
-    code, out, _ = sb.exec_(sid, command)
-    return code < 300, out
+def exec_detail(status, js, limit=200):
+    """One exec's answer, short: the HTTP code, the command's exit code and
+    the last bytes of its stdout and stderr (or of the API's error body).
+    Only the answer goes in, never the request, so the token never does."""
+    parts = ["HTTP %s" % status]
+    if not isinstance(js, dict):
+        return parts[0] + ", no JSON answer"
+    if "exit_code" in js:
+        parts.append("exit %s" % js.get("exit_code"))
+    if js.get("timed_out"):
+        parts.append("timed out")
+    for key in ("stdout", "stderr"):
+        text = str(js.get(key) or "").strip()
+        if text:
+            parts.append("%s %s" % (key, json.dumps(text[-limit:])))
+    if status >= 300 or not ({"stdout", "stderr", "exit_code"} & set(js)):
+        parts.append("answer %s" % json.dumps(js)[:limit])
+    return ", ".join(parts)
+
+
+def root_write(sid, tag):
+    """A template VM's answer to a write to its root disk: "ok" or
+    exec_detail. Recorded, not checked (see the docstring)."""
+    st, js, _, _ = sb.call("POST", "/v1/sandboxes/%s/toolbox/process/execute" % sid,
+                           {"command": "echo %s > /root/fch && cat /root/fch" % tag})
+    out = str(js.get("stdout") or "") if isinstance(js, dict) else ""
+    return "ok" if st < 300 and tag in out else exec_detail(st, js)
+
+
+def in_guest(sid, command, want=None, label=""):
+    """Runs command in the guest: (ok, its stdout). ok needs a 2xx answer
+    and, when want is given, want in stdout. A failed one is printed and
+    kept in data["exec_failures"] with exec_detail, so the results say
+    whether the call failed or the command did (fchost-1201: a template
+    VM's write to /root answered 200 in 9 ms and failed in the guest)."""
+    st, js, _, ms = sb.call("POST", "/v1/sandboxes/%s/toolbox/process/execute" % sid, {"command": command})
+    out = ""
+    if isinstance(js, dict):
+        out = str(js.get("stdout") or js.get("result") or js.get("output") or "").strip()
+    ok = st < 300 and (want is None or want in out)
+    if not ok:
+        detail = exec_detail(st, js)
+        data.setdefault("exec_failures", []).append(
+            {"label": label, "sandbox": sid, "command": command, "ms": round(ms, 1), "detail": detail})
+        say("exec %s in %s failed after %.0f ms: %s" % (label or "-", sid, ms, detail))
+    return ok, out
 
 
 def open_as(uid, gid, path, flags):
@@ -375,8 +424,7 @@ def phase_a(a, ju, procs):
 
     # A7, first part: a cold create from an image, the pool off.
     sid, _, err = create(image)
-    ok_image, out = (False, err) if err else in_guest(sid, "echo fch-cold > /root/fch && cat /root/fch")
-    ok_image = ok_image and "fch-cold" in out
+    ok_image, out = (False, err) if err else in_guest(sid, "echo fch-cold > /root/fch && cat /root/fch", "fch-cold", "A7 image")
     sample_procs(procs)
     delete(sid)
     say("cold create from an image: %s (%s)" % ("ok" if ok_image else "FAILED", str(out)[:160]))
@@ -397,8 +445,8 @@ def phase_a(a, ju, procs):
     # load), which stages the template's file in the VM's chroot.
     body = dict(image, template_id=tid)
     sid, stages, err = create(body)
-    ok_load, out = (False, err) if err else in_guest(sid, "echo fch-load > /root/fch && cat /root/fch")
-    ok_load = ok_load and "fch-load" in out
+    ok_load, out = (False, err) if err else in_guest(sid, "echo fch-load > /tmp/fch && cat /tmp/fch", "fch-load", "A7 template, pool off")
+    data["root_write"] = {"cold_load": root_write(sid, "fch-load-root") if not err else "no sandbox"}
     vm_root = os.path.join(CHROOTS, sid or "-", "root")
     link = state(os.path.join(vm_root, "rootfs.ext4")) if os.path.exists(os.path.join(vm_root, "rootfs.ext4")) else None
     overlay = state(os.path.join(vm_root, "overlay.ext4")) if os.path.exists(os.path.join(vm_root, "overlay.ext4")) else None
@@ -467,7 +515,9 @@ def phase_a(a, ju, procs):
             delete(sid)
             continue
         hit = stages.get("fc_warm", (None, ""))[1] == "hit"
-        ok, out = in_guest(sid, "echo fch-warm-%d > /root/fch && cat /root/fch" % i)
+        ok, out = in_guest(sid, "echo fch-warm-%d > /tmp/fch && cat /tmp/fch" % i, "fch-warm-%d" % i, "A6 warm %d" % i)
+        if hit and "warm" not in data.setdefault("root_write", {}):
+            data["root_write"]["warm"] = root_write(sid, "fch-warm-root")
         if hit:
             hits += 1
             ran += 1 if ok and ("fch-warm-%d" % i) in out else 0
@@ -484,9 +534,9 @@ def phase_a(a, ju, procs):
     tpl_end = state(tpl)
     sum1 = sha256(tpl)
     check("A6", hits >= 2 and ran == hits and sum1 == sum0 and tpl_end["owner"] == want,
-          "%d of %d creates took a warm slot, %d of those ran and wrote to their disk; template file content %s, now %s %s"
+          "%d of %d creates took a warm slot, %d of those ran; template file content %s, now %s; root write (not checked): %s %s"
           % (hits, a.warm_samples, ran, "unchanged" if sum1 == sum0 else "CHANGED", tpl_end["owner"],
-             "; ".join(notes[:2])))
+             data.get("root_write", {}).get("warm", "none"), "; ".join(notes[:2])))
     others = {k: v["states"] for k, v in watched["files"].items() if set(v["states"]) != {want}}
     slot_paths = {p for v in watched["files"].values() for p in v["paths"]} - {tpl}
     check("A4", watched["samples"] > 0 and not others and len(slot_paths) > a.depth,
@@ -495,16 +545,16 @@ def phase_a(a, ju, procs):
 
     # A7, last part: a create from an image with the pool on.
     sid, _, err = create(image)
-    ok_image2, out = (False, err) if err else in_guest(sid, "echo fch-cold2 > /root/fch && cat /root/fch")
-    ok_image2 = ok_image2 and "fch-cold2" in out
+    ok_image2, out = (False, err) if err else in_guest(sid, "echo fch-cold2 > /root/fch && cat /root/fch", "fch-cold2", "A7 image, pool on")
     delete(sid)
     check("A7", ok_image and ok_load and ok_image2 and tpl_cold["owner"] == want and link is not None and link["owner"] == want,
           "image create %s, template create with the pool off %s (fc_warm %s), image create with the pool on %s; "
-          "after the cold load the template file is %s, its link in the VM's chroot %s (inode %s), the overlay %s"
+          "after the cold load the template file is %s, its link in the VM's chroot %s (inode %s), the overlay %s; "
+          "the template VM's root write (not checked): %s"
           % ("ok" if ok_image else "FAILED", "ok" if ok_load else "FAILED", data["cold_load"]["fc_warm"],
              "ok" if ok_image2 else "FAILED", tpl_cold["owner"], link and link["owner"],
              "same" if link and link["inode"] == tpl_cold["inode"] else "different",
-             overlay and overlay["owner"]))
+             overlay and overlay["owner"], data.get("root_write", {}).get("cold_load", "none")))
 
 
 def phase_b(ju, procs):
@@ -538,7 +588,7 @@ def phase_b(ju, procs):
     # its process carries its own ID).
     image = {"runtime": "firecracker", "image": IMAGE}
     x, _, err = create(image)
-    ok, boot = (False, err) if err else in_guest(x, "echo fch-x > /tmp/fch; cut -c1-8 /proc/sys/kernel/random/boot_id")
+    ok, boot = (False, err) if err else in_guest(x, "echo fch-x > /tmp/fch; cut -c1-8 /proc/sys/kernel/random/boot_id", label="B5 uid-1000 VM")
     boot = str(boot).strip() if ok else ""
     xp = fc_procs().get(x or "-")
     say("VM %s as uid 1000: %s; process %s; boot %s" % (x, "ok" if ok else "FAILED", xp and xp["pid"], boot or "?"))
@@ -578,7 +628,7 @@ def phase_b(ju, procs):
 
     xp2 = fc_procs().get(x or "-")
     _, xj, _, _ = sb.call("GET", "/v1/sandboxes/%s" % x)
-    ok, boot2 = in_guest(x, "cat /tmp/fch; cut -c1-8 /proc/sys/kernel/random/boot_id") if x else (False, "")
+    ok, boot2 = in_guest(x, "cat /tmp/fch; cut -c1-8 /proc/sys/kernel/random/boot_id", "fch-x", "B5 taken over") if x else (False, "")
     same = bool(xp and xp2 and xp["pid"] == xp2["pid"] and xp["start"] == xp2["start"])
     check("B5", same and set(xp2["uid"]) == {1000} and ok and "fch-x" in boot2 and len(boot) == 8 and boot in boot2 and ADOPTED in text,
           "the uid-1000 VM: process %s -> %s (%s), uid %s, status %s, guest %s; taken over: %s"
@@ -590,7 +640,7 @@ def phase_b(ju, procs):
     s1, j1, _, _ = sb.call("POST", "/v1/sandboxes/%s/stop" % x)
     s2, j2, _, _ = sb.call("POST", "/v1/sandboxes/%s/start" % x)
     xp3 = fc_procs().get(x or "-")
-    ok, out = in_guest(x, "cat /tmp/fch; cut -c1-8 /proc/sys/kernel/random/boot_id")
+    ok, out = in_guest(x, "cat /tmp/fch; cut -c1-8 /proc/sys/kernel/random/boot_id", "fch-x", "B6 after stop and start")
     tap = TAP_FAILED in journal_since(c)
     check("B6", s1 < 300 and s2 < 300 and xp3 is not None and set(xp3["uid"]) == {ju1["uid"]} and ok and not tap,
           "stop HTTP %s, start HTTP %s; its process now %s, uid %s; guest %s; '%s' in the log: %s"
