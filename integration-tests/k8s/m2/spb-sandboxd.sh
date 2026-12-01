@@ -5,7 +5,12 @@
 # this Nitro machine. spb-run.sh runs it after spb-setup.sh, which already
 # put Firecracker v1.18, its jailer, the EFI bzImage guest kernel, toolboxd,
 # the jailer user and a NAT rule for 172.16.0.0/20 in place. spb.py
-# sandboxd then drives the API.
+# sandboxd then drives the API, and stops sandboxd at its end.
+#
+# The guest kernel is the one a release ships (packaging/guest-kernel,
+# checked against the commit's pins by spb-setup.sh) when the run staged
+# it, else Firecracker CI's. The parked pool (#1525) is on with one small
+# shape, written to /opt/spb/parked-pool.json for spb.py to claim from.
 #
 #   spb-sandboxd.sh <source dir> <kit dir>
 #
@@ -46,8 +51,14 @@ umoci_bin="$(tool umoci opencontainers/umoci "$UMOCI_TAG" ./cmd/umoci)"
 [ -s /etc/containers/policy.json ] || { mkdir -p /etc/containers; echo '{"default":[{"type":"insecureAcceptAnything"}]}' >/etc/containers/policy.json; }
 
 mkdir -p /var/lib/sandboxd/firecracker /etc/sandboxd /run/sandboxd
-install -m 0644 "$D/bzImage" /var/lib/sandboxd/firecracker/bzImage
-[ -s "$D/bzImage.config" ] && install -m 0644 "$D/bzImage.config" /var/lib/sandboxd/firecracker/bzImage.config
+kernel="$D/bzImage" kernel_name="Firecracker CI's"
+if [ -s "$D/nitro-bzImage" ]; then kernel="$D/nitro-bzImage" kernel_name="AerolVM's pinned"; fi
+install -m 0644 "$kernel" /var/lib/sandboxd/firecracker/bzImage
+[ -s "$kernel.config" ] && install -m 0644 "$kernel.config" /var/lib/sandboxd/firecracker/bzImage.config
+# One shape the step's cold creates (512 MiB) and budget fill (2 vCPUs)
+# never ask for, so only its claims take a parked VM.
+parked='[{"image":"alpine:3.20","vcpus":1,"memory_mb":384,"count":2}]'
+printf '%s\n' "$parked" >"$D/parked-pool.json"
 ( umask 077 && openssl rand -hex 24 >/root/pat )
 uid="$(id -u sandboxd-jailer)"
 gid="$(id -g sandboxd-jailer)"
@@ -75,11 +86,14 @@ SB_JAILER_GID=$gid
 SB_FIRECRACKER_SKOPEO_BIN=$skopeo_bin
 SB_FIRECRACKER_UMOCI_BIN=$umoci_bin
 SB_FIRECRACKER_MKFS_BIN=$(command -v mkfs.ext4)
+SB_FIRECRACKER_NITRO_PARKED_POOL='$parked'
+SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL=2s
 EOF
 umask 022
 # Its log stays on the machine and goes up with the results, masked.
 (
   set -a
+  # shellcheck source=/dev/null # written just above
   . /etc/sandboxd/sandboxd.env
   set +a
   exec /usr/local/bin/sandboxd </dev/null >>/var/log/sandboxd.log 2>&1
@@ -90,4 +104,4 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 curl -fsS -o /dev/null http://127.0.0.1:21212/health || { echo "sandboxd-setup: no /health after 120 s"; tail -20 /var/log/sandboxd.log | sed "s/$(cat /root/pat)/<pat>/g"; exit 1; }
-echo "sandboxd-setup: sandboxd $(cd "$src" && git rev-parse --short=12 HEAD 2>/dev/null || echo staged) up; skopeo $skopeo_bin; umoci $umoci_bin; docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+echo "sandboxd-setup: sandboxd $(cd "$src" && git rev-parse --short=12 HEAD 2>/dev/null || echo staged) up; guest kernel $kernel_name; parked pool $parked; skopeo $skopeo_bin; umoci $umoci_bin; docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
