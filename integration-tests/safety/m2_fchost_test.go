@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fchost.sh (k8s/m2) runs the Firecracker host checks on one real KVM
@@ -300,7 +301,7 @@ print(json.dumps({os.path.basename(v["paths"][0]): sorted(s.split(":")[2] for s 
 // go only when every check's last line is PASS; a FAIL, or a check with
 // no line (the machine stopped part way), is NO GO, exit 5.
 func TestFCHostVerdict(t *testing.T) {
-	ids := []string{"A1", "A2", "A3", "A4", "A5", "A6", "A7", "B1", "B2", "B3", "B4", "B5", "B6", "B7"}
+	ids := []string{"A1", "A2", "A3", "A4", "A5", "A6", "A7", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "C1", "C2", "C3"}
 	lines := func(skip, fail string) string {
 		var b strings.Builder
 		b.WriteString("FCH start\nFCH CHECK A1 FAIL: before a retry\n")
@@ -323,6 +324,8 @@ func TestFCHostVerdict(t *testing.T) {
 		{"all pass", lines("", ""), 0, "VERDICT fchost: go"},
 		{"one fails", lines("", "B5"), 5, "NO GO (failed B5)"},
 		{"one missing", lines("B7", ""), 5, "NO GO (no line for B7)"},
+		{"a part C check fails", lines("", "C2"), 5, "NO GO (failed C2)"},
+		{"a part C check missing", lines("C3", ""), 5, "NO GO (no line for C3)"},
 		{"no file", "", 5, "no line for A1"},
 	}
 	for _, c := range cases {
@@ -457,5 +460,61 @@ print(json.dumps([m.root_write("sb-ro", "fch-r"), m.root_write("sb-rw", "fch-r")
 		if !strings.Contains(string(src), w) {
 			t.Errorf("fchost-check.py lacks the template leg's marker in /tmp: %s", w)
 		}
+	}
+}
+
+// Part C's helpers: the template's overlay image is found by the template's
+// folder (the newest when a rebuild left two), each sandbox must read back
+// only its own marker, and every VM's overlay disk is listed with its owner.
+func TestFCHostWritableRootHelpers(t *testing.T) {
+	templates, chroots := t.TempDir(), t.TempDir()
+	write := func(path string, mtime time.Time) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-time.Hour)
+	write(filepath.Join(templates, "tpl-a", "snapshot.overlay"), old)
+	write(filepath.Join(templates, "tpl-a", "snapshot.k1.overlay"), time.Now())
+	write(filepath.Join(templates, "tpl-a", "rootfs.ext4"), old)
+	write(filepath.Join(templates, "tpl-ab", "snapshot.overlay"), time.Now())
+	write(filepath.Join(templates, "tpl-old", "snapshot.memory"), old)
+	write(filepath.Join(chroots, "vmms-1", "root", "overlay.ext4"), old)
+	write(filepath.Join(chroots, "sb-2", "root", "overlay.ext4"), old)
+	write(filepath.Join(chroots, "sb-3", "root", "rootfs.ext4"), old)
+	out := fchPy(t, "", `
+print(json.dumps({
+  "a": m.template_overlay_image("tpl-a", sys.argv[2]),
+  "old": m.template_overlay_image("tpl-old", sys.argv[2]),
+  "missing": m.template_overlay_image("tpl-x", sys.argv[2]),
+  "iso_ok": m.isolation({0: "fch-c-0\n", 1: "fch-c-1"}),
+  "iso_mixed": m.isolation({0: "fch-c-0 fch-c-1", 1: "fch-c-1"}),
+  "iso_empty": m.isolation({}),
+  "disks": sorted(os.path.relpath(p, sys.argv[3]) for p in m.overlay_disks(sys.argv[3])),
+}))`, templates, chroots)
+	var got struct {
+		A, Old, Missing *string
+		IsoOK           []any    `json:"iso_ok"`
+		IsoMixed        []any    `json:"iso_mixed"`
+		IsoEmpty        []any    `json:"iso_empty"`
+		Disks           []string `json:"disks"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got.A == nil || *got.A != filepath.Join(templates, "tpl-a", "snapshot.k1.overlay") || got.Old != nil || got.Missing != nil {
+		t.Errorf("overlay images: %s", out)
+	}
+	if got.IsoOK[0] != true || got.IsoMixed[0] != false || got.IsoEmpty[0] != false {
+		t.Errorf("isolation: %s", out)
+	}
+	if strings.Join(got.Disks, ",") != "sb-2/root/overlay.ext4,vmms-1/root/overlay.ext4" {
+		t.Errorf("overlay disks: %v", got.Disks)
 	}
 }
