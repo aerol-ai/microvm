@@ -1,0 +1,224 @@
+package kubepod
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/podtrust"
+	"github.com/aerol-ai/microvm/pkg/readyproto"
+)
+
+// The worker's channel to one pod (M4 PR 4). The first connection to a
+// pod asks who it is (podtrust.IdentityPath) and checks the answer
+// (podidentity.go) before anything secret is sent; that connection's key
+// is then pinned, and every later call to the pod (the adopt, the toolbox
+// API, PR 5's lease renewals) goes over TLS to that key only
+// (podtrust.PinnedClientConfig). A pod made again (a start) has a new UID
+// and a new toolboxd key, so it is proved again.
+
+const (
+	// linkDialTimeout bounds the connect and handshake of the proof.
+	linkDialTimeout = 10 * time.Second
+	// linkCallTimeout bounds one call on a pinned channel other than the
+	// toolbox API's (whose calls the caller bounds).
+	linkCallTimeout = 30 * time.Second
+	// maxIdentityBytes bounds the identity answer: one JWT.
+	maxIdentityBytes = 64 << 10
+)
+
+// podLink is a proved, pinned channel to one pod.
+type podLink struct {
+	uid    string
+	base   string // https://<pod IP>:<adopt port>
+	client *http.Client
+}
+
+// link returns the pinned channel to pod name (uid at ip), proving the pod
+// first when there is none for that UID.
+func (d *Driver) link(ctx context.Context, name, uid, ip string) (*podLink, error) {
+	if uid == "" || ip == "" {
+		return nil, fmt.Errorf("kubepod: pod %s has no UID or address yet", name)
+	}
+	addr := net.JoinHostPort(ip, strconv.Itoa(d.cfg.AdoptPort))
+	d.linkMu.Lock()
+	l := d.links[name]
+	d.linkMu.Unlock()
+	if l != nil && l.uid == uid && l.base == "https://"+addr {
+		return l, nil
+	}
+	key, err := d.prove(ctx, addr, name, uid)
+	if err != nil {
+		return nil, err
+	}
+	l = &podLink{
+		uid:  uid,
+		base: "https://" + addr,
+		client: &http.Client{Transport: &http.Transport{
+			TLSClientConfig:     podtrust.PinnedClientConfig(d.cfg.ClientCertificate, key),
+			DialContext:         (&net.Dialer{Timeout: linkDialTimeout}).DialContext,
+			TLSHandshakeTimeout: linkDialTimeout,
+			ForceAttemptHTTP2:   false,
+		}},
+	}
+	d.linkMu.Lock()
+	d.links[name] = l
+	d.linkMu.Unlock()
+	return l, nil
+}
+
+// forgetLink drops the channel to pod name (it was stopped or destroyed).
+func (d *Driver) forgetLink(name string) {
+	d.linkMu.Lock()
+	delete(d.links, name)
+	d.linkMu.Unlock()
+}
+
+// prove connects to addr, asks the pod who it is on that one connection,
+// and checks the answer is a token for pod name with uid. It returns the
+// connection's key, for the pin. The request and its answer use this TLS
+// session and no other, so the key returned is the key of the server that
+// proved itself.
+func (d *Driver) prove(ctx context.Context, addr, name, uid string) ([32]byte, error) {
+	var none [32]byte
+	ctx, cancel := context.WithTimeout(ctx, linkDialTimeout)
+	defer cancel()
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: linkDialTimeout},
+		Config: &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return d.cfg.ClientCertificate()
+			},
+			// No CA can sign for a key made in the pod: the pod's token,
+			// checked below before anything secret is sent, is what
+			// proves this server; its key is pinned only after that.
+			InsecureSkipVerify: true, // #nosec G402 -- the server is proved by its pod-bound token, then pinned
+		},
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return none, fmt.Errorf("kubepod: reach pod %s at %s: %w", name, addr, err)
+	}
+	defer conn.Close()
+	tc := conn.(*tls.Conn)
+	state := tc.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return none, fmt.Errorf("%w: pod %s showed no certificate", ErrNotThisPod, name)
+	}
+	key := podtrust.KeyHash(state.PeerCertificates[0])
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr+podtrust.IdentityPath, nil)
+	if err != nil {
+		return none, err
+	}
+	req.Header.Set("Connection", "close")
+	if err := req.Write(conn); err != nil {
+		return none, fmt.Errorf("kubepod: ask pod %s who it is: %w", name, err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		return none, fmt.Errorf("kubepod: ask pod %s who it is: %w", name, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxIdentityBytes))
+	if err != nil {
+		return none, fmt.Errorf("kubepod: ask pod %s who it is: %w", name, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return none, fmt.Errorf("%w: pod %s answered %d", ErrNotThisPod, name, resp.StatusCode)
+	}
+	var id podtrust.Identity
+	if err := json.Unmarshal(body, &id); err != nil || id.Token == "" {
+		return none, fmt.Errorf("%w: pod %s sent no token", ErrNotThisPod, name)
+	}
+	if err := d.verifier.verify(ctx, id.Token, d.cfg.Namespace, name, uid); err != nil {
+		return none, err
+	}
+	return key, nil
+}
+
+// ErrAdoptRefused is an adopt the pod refused, or answered with an ack
+// that does not match what was sent.
+var ErrAdoptRefused = errors.New("kubepod: the pod did not take the adopt")
+
+// adopt hands the pod its sandbox ID, toolbox token and env over its
+// pinned channel, and checks the ack: the same sandbox and token, and an
+// env digest keyed by this adopt's nonce (readyproto.EnvDigest), so the
+// pod is known to hold exactly this env.
+func (d *Driver) adopt(ctx context.Context, l *podLink, sandboxID, token string, env map[string]string) error {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	frame := readyproto.AdoptFrame{
+		Event:     readyproto.EventAdopt,
+		SandboxID: sandboxID,
+		Token:     token,
+		Nonce:     hex.EncodeToString(nonce),
+		Env:       env,
+	}
+	body, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, linkCallTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.base+podtrust.AdoptPath, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("kubepod: adopt sandbox %s: %w", sandboxID, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxIdentityBytes))
+	if resp.StatusCode != http.StatusOK {
+		// The pod's error text names no env key, value or token.
+		return fmt.Errorf("%w: sandbox %s: %d %s", ErrAdoptRefused, sandboxID, resp.StatusCode, bytes.TrimSpace(raw))
+	}
+	var ack readyproto.ReadySignal
+	if err := json.Unmarshal(raw, &ack); err != nil {
+		return fmt.Errorf("%w: sandbox %s: the ack is not JSON", ErrAdoptRefused, sandboxID)
+	}
+	if ack.SandboxID != sandboxID || ack.Token != token || !readyproto.EnvDigestMatches(frame.Nonce, env, ack.EnvDigest) {
+		return fmt.Errorf("%w: sandbox %s: the ack does not match the adopt", ErrAdoptRefused, sandboxID)
+	}
+	return nil
+}
+
+// ToolboxEndpoint is how the rest of the worker reaches a pod-mode
+// sandbox's toolbox API (wired in PR 6): an HTTP client pinned to the pod's
+// proved key and the base URL to call, with the toolbox token as usual.
+// The plain port answers /health only.
+func (d *Driver) ToolboxEndpoint(ctx context.Context, containerRef string) (*http.Client, string, error) {
+	name := podName(strings.TrimSpace(containerRef))
+	p, err := d.getPod(ctx, name)
+	if err != nil {
+		return nil, "", err
+	}
+	if !d.owns(p) || p.Status == nil || p.Status.Phase != PhaseRunning {
+		return nil, "", fmt.Errorf("kubepod: sandbox pod %s is not running here", name)
+	}
+	l, err := d.link(ctx, name, p.Metadata.UID, p.Status.PodIP)
+	if err != nil {
+		return nil, "", err
+	}
+	return l.client, l.base, nil
+}
