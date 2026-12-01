@@ -350,6 +350,8 @@ On AWS Nitro machines (the `firecracker-nitro` runtime), a VM boots an EFI `bzIm
 - `nitro-guest-kernel_x86_64.config`: the settings it was built with.
 - `nitro-guest-kernel_x86_64.sha256`: the SHA-256 of both.
 
+The release's `aerolvm` image carries the same kernel for Nitro worker pools on Kubernetes. The image build takes it only if it has the pinned SHA-256.
+
 The build is reproducible: it makes the same bytes every time, on any machine. The source, the compiler and the config are all pinned in [`packaging/guest-kernel/nitro.env`](https://github.com/aerol-ai/microvm/blob/main/packaging/guest-kernel/nitro.env). So you can rebuild the kernel yourself and check that you get the exact file a release ships. This matters most for confidential sandboxes, where the hardware measures the kernel a VM boots.
 
 To check a downloaded kernel, run this in the folder with the three files:

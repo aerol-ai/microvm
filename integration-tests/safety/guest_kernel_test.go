@@ -397,3 +397,76 @@ func TestReleaseShipsTheGuestKernel(t *testing.T) {
 		t.Error("the mirror job no longer copies every release file")
 	}
 }
+
+// TestAgentImageTakesThePinnedGuestKernel: the aerolvm image's Nitro set
+// carries this build, never a downloaded one. The release hands the kernel
+// to build-images.sh, which puts it in the build context (and refuses to
+// push an image without it); the Dockerfile copies it only through the
+// nitro.env SHA-256 check. The KVM kernel is untouched (R18): it is still
+// Firecracker CI's vmlinux, in its own folder.
+func TestAgentImageTakesThePinnedGuestKernel(t *testing.T) {
+	read := func(parts ...string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(append([]string{repoRoot(t)}, parts...)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	dockerfile := read("packaging", "images", "aerolvm.Dockerfile")
+	for _, want := range []string{
+		"ARG NITRO_KERNEL_SHA256_X86_64\n",
+		"ARG NITRO_KERNEL_CONFIG_SHA256_X86_64\n",
+		"COPY ${TARGETARCH}/nitro-guest-kerne[l]/ /nitro-guest-kernel/\n",
+		`echo "${NITRO_KERNEL_SHA256_X86_64}  /nitro-guest-kernel/bzImage" | sha256sum -c --quiet -;`,
+		`echo "${NITRO_KERNEL_CONFIG_SHA256_X86_64}  /nitro-guest-kernel/bzImage.config" | sha256sum -c --quiet -;`,
+		"install -m 0644 /nitro-guest-kernel/bzImage /nitro-guest-kernel/bzImage.config /out/fc-nitro/\n",
+		"COPY --from=fetch /out/fc-nitro/ /opt/aerolvm/firecracker-nitro/\n",
+		// R18: the KVM guest kernel stays Firecracker CI's vmlinux.
+		`kernel="https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/${FIRECRACKER_KERNEL_CI_VERSION}/${arch}/vmlinux-${FIRECRACKER_KERNEL_VERSION}"`,
+		"COPY --from=fetch /out/fc/vmlinux /out/fc/vmlinux.config /opt/aerolvm/firecracker/\n",
+	} {
+		if !strings.Contains(dockerfile, want) {
+			t.Errorf("aerolvm.Dockerfile lacks %q", want)
+		}
+	}
+	if n := strings.Count(dockerfile, "spec.ccfc.min"); n != 1 {
+		t.Errorf("aerolvm.Dockerfile downloads from Firecracker's CI bucket %d times; only the KVM vmlinux may", n)
+	}
+	// The copy into /out/fc-nitro comes after the check, and the check
+	// refuses an empty pin (sha256sum -c finds no checksum line).
+	check := strings.Index(dockerfile, `echo "${NITRO_KERNEL_SHA256_X86_64}`)
+	install := strings.Index(dockerfile, "install -m 0644 /nitro-guest-kernel/bzImage")
+	if check < 0 || install < check {
+		t.Error("aerolvm.Dockerfile installs the Nitro guest kernel before it checks it")
+	}
+
+	script := read("scripts", "build-images.sh")
+	for _, want := range []string{
+		`kernel="$dist/nitro-guest-kernel_x86_64"`,
+		`install -m 0644 "$kernel.bzImage" "$ctx/$arch/nitro-guest-kernel/bzImage"`,
+		`install -m 0644 "$kernel.config" "$ctx/$arch/nitro-guest-kernel/bzImage.config"`,
+		`elif [[ "$arch" == amd64 && "$push" == 1 ]]; then`,
+		`grep -E '^NITRO_KERNEL_(CONFIG_)?SHA256_X86_64=' "$root/packaging/guest-kernel/nitro.env"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("build-images.sh lacks %q", want)
+		}
+	}
+
+	wf := readKernelWorkflow(t, "release.yml")
+	images := wf.Jobs["images"]
+	needs, _ := images.Needs.([]any)
+	if !slices.Contains(needs, any("guest-kernel")) {
+		t.Errorf("the images job needs %v; it must wait for guest-kernel", images.Needs)
+	}
+	download := slices.IndexFunc(images.Steps, func(s workflowStep) bool {
+		return s.With["name"] == "dist-nitro-guest-kernel" && s.With["path"] == "dist"
+	})
+	build := slices.IndexFunc(images.Steps, func(s workflowStep) bool {
+		return strings.Contains(s.Run, "scripts/build-images.sh --dist dist")
+	})
+	if download < 0 || build < download {
+		t.Errorf("the images job must download dist-nitro-guest-kernel into dist (step %d) before build-images.sh (step %d)", download, build)
+	}
+}
