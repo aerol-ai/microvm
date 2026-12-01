@@ -3,7 +3,7 @@
 # architecture.md Phase 5, "Firecracker pools"), proven on kind on one EC2
 # machine with nested virtualization, the setting spike S6 tested.
 #
-#   AEROL_BUILD_REF=<commit> [AEROL_FCKIND_PROOF=pod|move|gmove|kubeapi|externalca|review|mount] fckind.sh <name>
+#   AEROL_BUILD_REF=<commit> [AEROL_FCKIND_PROOF=pod|move|gmove|kubeapi|externalca|review|mount|spa] fckind.sh <name>
 #
 # pod (the default): one worker, a VM survives an agent restart. move:
 # cluster mode, every worker a Firecracker worker; a VM's worker is
@@ -19,6 +19,10 @@
 # refused, and turned on, an rclone mount reaches a gVisor sandbox, keeps
 # serving across an agent restart, and the pod's end leaves no mount
 # (finding F13, fckind/mount.sh).
+# spa: single mode with Firecracker and its warm VM pool on, as the one-click
+# EKS stack's NestedVirtSandboxes option sets them; spike SP-A's bench
+# (m2/spa-pod.sh) runs from a pod in the cluster (M2 (a); m2/spa.sh's
+# pod-m8i leg runs this proof).
 #
 # The commit's source goes to the artifact bucket (a presigned link; nothing
 # goes from this machine to the instance directly). The instance builds the

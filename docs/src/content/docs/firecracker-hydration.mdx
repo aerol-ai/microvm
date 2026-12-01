@@ -249,7 +249,7 @@ This section lists the server settings that control Firecracker and the warm poo
 | Warm pool cleanup interval | `SB_FIRECRACKER_VMM_POOL_GC_INTERVAL` | How often the cleanup sweep walks released rows. Default 5m. |
 | Warm pool cleanup TTL | `SB_FIRECRACKER_VMM_POOL_GC_TTL` | How long a released row waits before the sweep drops it. Default 1h. |
 
-To use the warm pool today, set `SB_FIRECRACKER_VMM_POOL_ENABLED=true` and `SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT=N`, where `N` is more than 0. The per-template depth setting is not wired into the public template API yet.
+To use the warm pool today, set `SB_FIRECRACKER_VMM_POOL_ENABLED=true` and `SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT=N`, where `N` is more than 0. On Kubernetes, set the Helm value `worker.firecracker.warmPool.depth` to `N` instead. The per-template depth setting is not wired into the public template API yet.
 
 ## Build a template
 

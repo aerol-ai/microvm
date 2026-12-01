@@ -94,6 +94,63 @@ because an install takes longer than a Lambda may run. A failed step answers
 The installer runs in the private subnets and reaches the cluster's private
 endpoint. So narrowing `ApiAccessCidr` never locks it out.
 
+## Firecracker with nested virtualization (`NestedVirtSandboxes`)
+
+M2 (a) of `plans/security-gaps-m1-m4.md` (§4.4). Off by default. With it
+`Disabled`, the install is what it was: the step does nothing, helm gets
+the same values, and `aerolvm k8s verify` probes from gVisor only.
+
+- **The machines.** Karpenter makes them from the EC2NodeClass
+  `aerolvm-nested-workers`: the gVisor workers' EC2NodeClass plus
+  `cpuOptions: { nestedVirtualization: enabled }`, with `kvm_intel` loaded
+  at boot too. Karpenter 1.15.1, the version the stack installs, has that
+  field (its CRD, `karpenter.k8s.aws_ec2nodeclasses.yaml`) and keeps to
+  machine types that support it. The NodePool `aerolvm-firecracker-kvm`
+  labels and taints them `aerolvm.io/pool=firecracker-kvm` and buys the
+  `m8i` of the size picked for `WorkerInstanceType`: the same CPUs and
+  memory, and the type spikes S6 and SP-A ran on. One machine family per
+  pool, so a VM's memory snapshot moves between any two of its workers. A
+  machine cannot have nested virtualization and Nitro Enclaves both.
+- **The chart.** `nested_values` writes `/tmp/values-nested.yaml`:
+  `worker.firecracker: { enabled: true, warmPool: { depth: 4 } }` and one
+  worker pool, `firecracker-kvm`, that runs `gvisor` and `firecracker` on
+  those machines. In cluster mode the Firecracker settings are one for
+  every worker (one worker pod template), so the stack cannot keep a plain
+  gVisor pool beside it. The gVisor NodePool is still applied and buys
+  nothing: no worker pool asks for its machines.
+- **The release.** Before it buys such a machine, the installer checks that
+  the chart of `AerolvmVersion` has `worker.firecracker.warmPool`. A release
+  without it also lacks the vsock redial (#1491) and the toolbox logging
+  that cannot block (#1493); without those SP-A lost paused VMs on these
+  machines. It stops with "NestedVirtSandboxes needs a newer release".
+- **The check.** `aerolvm k8s verify` probes from a Firecracker VM as well
+  as from gVisor. Its result is the `InstallCheck` output and does not stop
+  the stack.
+- **Tests.** `integration-tests/safety/eks_stack_nested_test.go` runs
+  `nested_workers`, `nested_values` and the install step against stub helm
+  and kubectl. `TestChartNestedVirtEKSStackValues` (`pkg/daemon`) renders
+  the chart with the stack's values.
+- **The live check (M2 (a) on EKS).** It costs money: the owner says yes
+  first. About $1.45 an hour (three `m7i.xlarge` system machines, three
+  `m8i.xlarge` workers, the EKS cluster, the NAT gateway and the disks);
+  about 1.5 hours end to end, so about $2.20.
+  1. Create the stack as in "Testing it live" below, with
+     `ParameterKey=NestedVirtSandboxes,ParameterValue=Enabled`,
+     `ParameterKey=MaxWorkers,ParameterValue=3` and an `AerolvmVersion`
+     that has this option. `InstallCheck` must read `passed`.
+  2. Point kubectl at it with a kubeconfig of its own
+     (`aws eks update-kubeconfig --kubeconfig <file> ...`), then from a
+     checkout run SP-A's bench from a pod in the cluster:
+     `KUBECTL="kubectl --kubeconfig <file>" integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm-gateway.aerolvm-system:21212 --token aerolvm-system/aerolvm-admin/token --leg eks-m8i`.
+     Go: `SPA-POD PASS`, that is, every pause and resume cycle intact and
+     warm create p50 under 100 ms.
+  3. A move: start a Firecracker sandbox with a counter running in it,
+     find its worker (`/v1/cluster/placements/<id>`), and cordon that
+     worker's machine. After the drain window (15 minutes) the operator
+     moves it. It must answer on another worker with the same boot ID and
+     a counter that kept counting, as in fckind's move proof.
+  4. Delete the stack, and check that nothing tagged with it is left.
+
 ## Changing it
 
 - `integration-tests/safety/eks_stack_test.go` checks it offline. It runs
