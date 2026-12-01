@@ -185,7 +185,11 @@ N1's settings: `M1_N1_COLD` (cold pairs, 40), `M1_N1_WARM` (warm rounds
 where both sides come from the pool, 120; at most twice that many rounds),
 `M1_N1_BURST` (20), `M1_N1_POOL_DEPTH` (values.yaml's depth, 10),
 `M1_N1_POOL_WAIT` (seconds to wait for steady pools, 300) and
-`M1_N1_PHASE_WAIT` (seconds a phase may take, 1200).
+`M1_N1_PHASE_WAIT` (seconds a phase may take, 1200). A phase still running
+at `M1_N1_PHASE_WAIT` is stopped before the next one starts, and what it
+timed by then is graded. Cold and warm each need at least half of the
+pairs asked for (`M1_N1_COLD`, `M1_N1_WARM`); a phase with fewer, or with
+none, is NO DATA and N1 fails.
 
 ## How to stop it and tear it down
 

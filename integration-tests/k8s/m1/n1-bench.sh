@@ -24,6 +24,8 @@
 # curl and date only (the Amazon Linux 2023 image).
 #
 # GW (the gateway Service URL) and TOKEN come from the pod's environment.
+# m1-eks.sh starts each phase in a process group of its own and ends one
+# still running at M1_N1_PHASE_WAIT (bench_stop), so phases never overlap.
 set -uo pipefail
 phase="${1:?phase}"; n="${2:-10}"
 GW="${GW:?}"; TOKEN="${TOKEN:?}"; SPLIT_NODE="${SPLIT_NODE:?}"; SINGLE_NODE="${SINGLE_NODE:?}"
