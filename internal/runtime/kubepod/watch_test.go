@@ -352,14 +352,18 @@ func TestPodCache(t *testing.T) {
 	if ev := <-ch; ev.Action != "start" || !ev.Time.IsZero() {
 		t.Fatalf("event = %+v", ev)
 	}
-	// The name taken by a new pod: the old one ended unseen.
+	// The name taken by a new pod: the old one is gone, and its sandbox
+	// has started again (the new pod is its), so the old run's exit is not
+	// published (TestLostExitOfAnOlderRun).
 	next := *withPhase(podOf("worker-0", testID), PhasePending) // never runs
 	next.Metadata.UID = "uid-2"
 	if err := c.apply(WatchEvent{Type: "MODIFIED", Object: next}); err != nil {
 		t.Fatal(err)
 	}
-	if ev := <-ch; ev.Action != "die" {
-		t.Fatalf("event = %+v, want the old pod's die", ev)
+	select {
+	case ev := <-ch:
+		t.Fatalf("event = %+v: the old run's exit, after its sandbox started again", ev)
+	default:
 	}
 	if !c.deleted("uid-1") || c.deleted("uid-2") {
 		t.Error("tombstones wrong")
