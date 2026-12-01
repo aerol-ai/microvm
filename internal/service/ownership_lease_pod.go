@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -34,4 +35,37 @@ func (s *Service) PodLeaseEnd(id string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return read.Add(cluster.OwnershipLease(s.cfg)), true
+}
+
+// OnOwnershipRead registers fn to run after each authoritative read that
+// proved this worker's lease: in pod mode, the kubepod driver's RenewNow,
+// so each pod's lease moves with the read at once. Renewing on a timer of
+// its own instead left the pod up to a third of a lease behind the worker
+// (the two timers keep their offset for the life of the process), and one
+// failed read then ended every fenced pod. fn must not block: it runs under
+// the lease's action lock.
+func (s *Service) OnOwnershipRead(fn func()) {
+	s.ownership.mu.Lock()
+	s.ownership.onRead = fn
+	s.ownership.mu.Unlock()
+}
+
+// firstReadForPods reads at once when pods follow the reads
+// (OnOwnershipRead), instead of a third of a lease after start: a restarted
+// worker grants its pods nothing before a read, and they would wait out
+// that third. Off the boot path (its own goroutine), and only in pod mode,
+// so every other worker keeps its timing.
+func (s *Service) firstReadForPods(ctx context.Context) {
+	s.ownership.mu.Lock()
+	on := s.ownership.onRead != nil
+	s.ownership.mu.Unlock()
+	if !on {
+		return
+	}
+	timeout := max(cluster.OwnershipLease(s.cfg)/3, 10*time.Millisecond)
+	go func() {
+		c, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		_ = s.confirmOwnership(c, time.Now())
+	}()
 }

@@ -128,6 +128,20 @@ func (d *Driver) renew(ctx context.Context, l *podLink, sandboxID string) error 
 	return nil
 }
 
+// requireGrant refuses to make fenced pod p for sandboxID when this worker
+// has nothing to grant it now (ErrNoLease): the pod would take no adopt
+// (toolboxd refuses one without a live lease) and be undone. An unfenced
+// pod needs nothing.
+func (d *Driver) requireGrant(p *Pod, sandboxID string) error {
+	if leaseOf(p) <= 0 {
+		return nil
+	}
+	if end, ok := d.cfg.LeaseEnd(sandboxID); !ok || !time.Now().Before(end) {
+		return fmt.Errorf("%w: sandbox %s: no pod is made before this worker has proved it owns the sandbox", ErrNoLease, sandboxID)
+	}
+	return nil
+}
+
 // leaseCall sends g to the pod over l and returns its answer, with the time
 // this worker had it in hand (the anchor's at).
 func (d *Driver) leaseCall(ctx context.Context, l *podLink, g podtrust.LeaseGrant) (podtrust.LeaseState, time.Time, error) {
@@ -164,23 +178,41 @@ func (d *Driver) leaseCall(ctx context.Context, l *podLink, g podtrust.LeaseGran
 	return st, at, nil
 }
 
-// renewal is one fenced pod's renewal state: busy while a renewal runs (the
-// next tick skips it), failing while renewals fail (logged once a run).
+// renewal is one fenced pod's renewal state: busy while a renewal runs,
+// again when a pass came while it ran (it may carry a newer read, so the
+// renewal runs once more as soon as it ends), failing while renewals fail
+// (logged once a run).
 type renewal struct {
-	busy, failing bool
+	busy, again, failing bool
 }
 
-// renewEvery is how often fenced pods are renewed: a third of the lease, as
-// the worker's own lease is read, so two missed renewals in a row still
-// leave the pod its lease.
+// renewEvery is the backstop between renewals: a third of the lease, as
+// the worker's own lease is read. Renewals follow the reads (RenewNow);
+// this only runs when no read has come for that long, to retry a pod whose
+// last renewal failed.
 func (d *Driver) renewEvery() time.Duration {
 	return max(d.cfg.Lease/3, 10*time.Millisecond)
 }
 
-// RunLease renews every fenced pod of this worker's every renewEvery until
-// ctx ends. Each pod is renewed on its own, bounded by that interval, so a
-// pod that does not answer holds up no other. A no-op with the fence off
-// (single-node mode).
+// RenewNow asks RunLease for a renewal pass at once; it never blocks, and
+// passes asked for while one runs fold into one. The service calls it after
+// each authoritative read that proved the worker's lease
+// (Service.OnOwnershipRead), so a pod's lease end moves with the worker's
+// own when the read lands. On a timer of its own the pod could trail the
+// read by up to a third of a lease, for the life of the process, and one
+// failed read then ended it while the worker still owned it.
+func (d *Driver) RenewNow() {
+	select {
+	case d.renewNow <- struct{}{}:
+	default:
+	}
+}
+
+// RunLease renews every fenced pod of this worker's after each read
+// (RenewNow), and every renewEvery when no read comes, until ctx ends.
+// Each pod is renewed on its own, bounded by renewEvery, so a pod that does
+// not answer holds up no other. A no-op with the fence off (single-node
+// mode).
 func (d *Driver) RunLease(ctx context.Context) {
 	if d.cfg.Lease <= 0 {
 		return
@@ -194,6 +226,8 @@ func (d *Driver) RunLease(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-d.renewNow:
+			t.Reset(every)
 		}
 	}
 }
@@ -203,10 +237,20 @@ func (d *Driver) RunLease(ctx context.Context) {
 // for the renewals it started.
 func (d *Driver) renewAll(ctx context.Context, timeout time.Duration) (wait func()) {
 	pods, err := d.leasedPods(ctx)
-	if err != nil {
+	d.renewMu.Lock()
+	wasListFailing := d.listFailing
+	d.listFailing = err != nil
+	d.pruneTakeoversLocked(time.Now())
+	d.renewMu.Unlock()
+	switch {
+	case err != nil:
 		leaseRenewFailures.Add(1)
-		d.logger.Warn("kubepod: cannot list this worker's pods to renew their leases", "error", err)
-		return func() {}
+		if !wasListFailing {
+			d.logger.Warn("kubepod: cannot list this worker's pods; renewing the fenced pods of the last list over their pinned links",
+				"pods", len(pods), "error", err)
+		}
+	case wasListFailing:
+		d.logger.Info("kubepod: this worker's pods can be listed again")
 	}
 	var wg sync.WaitGroup
 	seen := make(map[string]bool, len(pods))
@@ -220,6 +264,9 @@ func (d *Driver) renewAll(ctx context.Context, timeout time.Duration) (wait func
 			d.renewals[name] = r
 		}
 		if r.busy {
+			// It may have read the worker's lease end before the read
+			// that asked for this pass: run it again when it ends.
+			r.again = true
 			continue
 		}
 		r.busy = true
@@ -239,17 +286,21 @@ func (d *Driver) renewAll(ctx context.Context, timeout time.Duration) (wait func
 }
 
 // renewOne renews p, proving it first if this worker holds no link to it
-// (after a restart, say).
+// (after a restart, say), and again while passes came during the renewal.
 func (d *Driver) renewOne(ctx context.Context, p *Pod, r *renewal, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	id := sandboxIDOf(p)
-	l, err := d.link(ctx, p.Metadata.Name, p.Metadata.UID, p.Status.PodIP)
-	if err == nil {
-		err = d.renew(ctx, l, id)
+	var err error
+	for {
+		err = d.renewPod(ctx, p, id, timeout)
+		d.renewMu.Lock()
+		if r.again && ctx.Err() == nil {
+			r.again = false
+			d.renewMu.Unlock()
+			continue
+		}
+		r.busy, r.again = false, false
+		break
 	}
-	d.renewMu.Lock()
-	r.busy = false
 	wasFailing := r.failing
 	r.failing = err != nil
 	d.renewMu.Unlock()
@@ -265,14 +316,33 @@ func (d *Driver) renewOne(ctx context.Context, p *Pod, r *renewal, timeout time.
 	}
 }
 
+// renewPod is one renewal of p, bounded by timeout.
+func (d *Driver) renewPod(ctx context.Context, p *Pod, id string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	l, err := d.link(ctx, p.Metadata.Name, p.Metadata.UID, p.Status.PodIP)
+	if err != nil {
+		return err
+	}
+	return d.renew(ctx, l, id)
+}
+
 // leasedPods is this worker's fenced pods that run with an address: from
-// the watch's view while it is live, else one list.
+// the watch's view while it is live, else one list. When the list fails
+// (the API server is down or unreachable) it is the last list's pods, with
+// the error: the pods are renewed over their pinned links, which need no
+// API server, and what bounds each grant is the worker's own lease end,
+// never the list. Ending every fenced pod because the API server was down
+// for a lease would end pods their worker still owns.
 func (d *Driver) leasedPods(ctx context.Context) ([]*Pod, error) {
 	pods, live := d.cache.all()
 	if !live {
 		listed, _, err := d.client.ListPods(ctx, d.cfg.Namespace, d.selector())
 		if err != nil {
-			return nil, err
+			d.renewMu.Lock()
+			last := d.lastLeased
+			d.renewMu.Unlock()
+			return last, err
 		}
 		pods = make([]*Pod, len(listed))
 		for i := range listed {
@@ -286,14 +356,34 @@ func (d *Driver) leasedPods(ctx context.Context) ([]*Pod, error) {
 			out = append(out, p)
 		}
 	}
+	d.renewMu.Lock()
+	d.lastLeased = out
+	d.renewMu.Unlock()
 	return out, nil
 }
 
 // takeover is an earlier pod of a sandbox this worker is taking over, by
-// UID, and when this worker first met it.
+// UID, when this worker first met it (seen), and when it last tried
+// (touched).
 type takeover struct {
-	uid  string
-	seen time.Time
+	uid           string
+	seen, touched time.Time
+}
+
+// takeoverForget is how long a takeover nobody tries again is kept: the
+// recreate moved elsewhere or was dropped. Far past the longest wait
+// (twice a lease), so no live wait is forgotten; one that is starts over,
+// longer, never shorter.
+const takeoverForget = 10 * time.Minute
+
+// pruneTakeoversLocked forgets the takeovers not tried for takeoverForget.
+// Callers hold renewMu.
+func (d *Driver) pruneTakeoversLocked(now time.Time) {
+	for name, t := range d.takeovers {
+		if now.Sub(t.touched) > takeoverForget {
+			delete(d.takeovers, name)
+		}
+	}
 }
 
 func (d *Driver) forgetTakeover(name string) {
@@ -303,8 +393,9 @@ func (d *Driver) forgetTakeover(name string) {
 }
 
 // retire ends an earlier pod of a sandbox this worker is taking over (a
-// failover's recreate), and always answers ErrOldPodPresent: the new pod
-// is made on a later try, once the old one is gone. The service lets a
+// failover's recreate), or an earlier fenced pod of its own stuck stopping
+// (nameTaken), and always answers ErrOldPodPresent: the new pod is made on
+// a later try, once the old one is gone. The service lets a
 // failover.policy=recreate create reach the driver only after an
 // authoritative read gave the sandbox to this worker
 // (requireOwnershipToStart), so the old pod is no longer anyone's.
@@ -325,11 +416,13 @@ func (d *Driver) retire(ctx context.Context, old *Pod) error {
 	worker := old.Metadata.Labels[LabelWorker]
 	now := time.Now()
 	d.renewMu.Lock()
+	d.pruneTakeoversLocked(now)
 	t, ok := d.takeovers[name]
 	if !ok || t.uid != uid {
 		t = takeover{uid: uid, seen: now}
-		d.takeovers[name] = t
 	}
+	t.touched = now
+	d.takeovers[name] = t
 	d.renewMu.Unlock()
 	if old.Metadata.DeletionTimestamp == nil {
 		err := d.client.DeletePod(ctx, d.cfg.Namespace, name, uid, d.cfg.StopGrace)

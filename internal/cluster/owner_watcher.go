@@ -29,6 +29,10 @@ const ownerWatcherInterval = 5 * time.Second
 // = ~25s before we look for a new home.
 const maxRecreateFailuresBeforeReassign = 5
 
+// recreateWaitLogEvery is how many waiting ticks pass between two log lines
+// about one sandbox's earlier copy: about five minutes at ownerWatcherInterval.
+const recreateWaitLogEvery = 60
+
 // startOwnerWatcher spawns the per-node loop that bridges FSM placements into
 // the service layer. It runs on every node (not just the leader): each node
 // is responsible for materializing the sandboxes it owns. The loop is a no-op
@@ -61,6 +65,20 @@ type recreateFailureTracker struct {
 	mu        sync.Mutex
 	counts    map[string]int
 	permanent map[string]struct{}
+	// waits counts the ticks each sandbox has waited for its earlier copy
+	// (ErrEarlierCopyPresent), for the log; cleared like counts.
+	waits map[string]int
+}
+
+// waited records one wait for id and returns how many in a row.
+func (t *recreateFailureTracker) waited(id string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.waits == nil {
+		t.waits = make(map[string]int)
+	}
+	t.waits[id]++
+	return t.waits[id]
 }
 
 func (t *recreateFailureTracker) record(id string) int {
@@ -74,6 +92,7 @@ func (t *recreateFailureTracker) clear(id string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.counts, id)
+	delete(t.waits, id)
 }
 
 func (t *recreateFailureTracker) markPermanent(id string) {
@@ -199,9 +218,16 @@ func recreateOwnedPlacement(ctx context.Context, deps ownerRecreateDeps, id stri
 	// failure nor a reason to reassign. Counted, five ticks of waiting would
 	// move the placement on, and the next node would start its wait over.
 	if errors.Is(err, models.ErrEarlierCopyPresent) {
-		if deps.logger != nil {
-			deps.logger.Info("cluster: recreate waits for the sandbox's earlier copy to stop",
-				"sandbox_id", id, "reason", err)
+		clusterFailoverRecreateWaits.Add(1)
+		waits := 1
+		if deps.failures != nil {
+			waits = deps.failures.waited(id)
+		}
+		// Once at the start and then about every five minutes, not on
+		// every tick: a copy nothing can confirm gone waits for good.
+		if deps.logger != nil && (waits == 1 || waits%recreateWaitLogEvery == 0) {
+			deps.logger.Warn("cluster: recreate waits for the sandbox's earlier copy to stop",
+				"sandbox_id", id, "waits", waits, "reason", err)
 		}
 		return
 	}

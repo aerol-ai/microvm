@@ -201,7 +201,8 @@ func (l *podLease) guard(next http.Handler) http.Handler {
 }
 
 // Test seams for ending the sandbox: the termination message's file (the
-// kubelet shows it as the container's end message) and the exit.
+// kubelet shows it as the container's end message), and the exit used when
+// main gave none (main gives exitAfterLogs, so the log line is written).
 var (
 	terminationLogPath = "/dev/termination-log"
 	podExitFn          = os.Exit
@@ -209,12 +210,13 @@ var (
 	getpidFn           = os.Getpid
 )
 
-// endPodSandbox ends every process of the sandbox, then toolboxd itself.
+// endPodSandbox ends every process of the sandbox, then toolboxd itself
+// through exit.
 // As PID 1 of the container it signals every process in it (kill -1) and
 // exits, and the kernel ends whatever is left when PID 1 goes. Not PID 1
 // (never in a pod; a test), it ends only the image command's process group:
 // kill -1 from anything else would reach far beyond the sandbox.
-func endPodSandbox(logger *slog.Logger, reason string) {
+func endPodSandbox(logger *slog.Logger, reason string, exit func(int)) {
 	logger.Error("pod mode: "+reason+"; ending the sandbox so it never runs in two places", "exit_code", podLeaseExitCode)
 	_ = os.WriteFile(terminationLogPath, []byte("aerolvm: "+reason), 0o644)
 	if getpidFn() == 1 {
@@ -222,5 +224,5 @@ func endPodSandbox(logger *slog.Logger, reason string) {
 	} else if pid := int(userCommandPID.Load()); pid > 0 {
 		_ = killFn(-pid, syscall.SIGKILL)
 	}
-	podExitFn(podLeaseExitCode)
+	exit(podLeaseExitCode)
 }
