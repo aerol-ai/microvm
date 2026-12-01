@@ -1298,7 +1298,8 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
 1. **Confidential VMs.** M2 (b) with `SB_FIRECRACKER_NITRO_MODE=confidential`.
 2. **A measured guest.** AerolVM publishes, with every release, a guest
    kernel and initrd built reproducibly, and their PCR0, PCR1 and PCR2,
-   signed with cosign. The initrd's first program (`aerolvm-guest-init`,
+   covered by the release's `checksums.txt` and GitHub build provenance
+   (Sigstore). The initrd's first program (`aerolvm-guest-init`,
    built from `cmd/toolboxd`'s tree) extends:
    - **PCR16** with the image's manifest digest;
    - **PCR17** with the sandbox's confidential profile (which host
@@ -1467,12 +1468,15 @@ setup, staging and leak check, `owner=aerolvm-spike`, no SSH):
 3. The guest's init dials port 5000 and says `AEROLVM-GUEST-INIT 1
    6.18.62`. Send `ATTEST <32 random bytes in hex>`, read `DOC <base64>`,
    send `DONE`.
-4. Check the document as SP-B step 3b did: the COSE signature, the chain
-   to AWS Nitro Enclaves Root-G1 (SHA-256 fingerprint
-   `641a0321…bb5b`), the certificates' dates, and the nonce sent.
-5. Pass only if its PCR0, PCR1 and PCR2 equal `pcrs.json` and PCR0 is not
-   all zeros. Record PCR6 (expected to equal `pcrs.json`), PCR3 and PCR4
-   (expected: the role ARN and instance ID, by AWS's recipe) and PCR5.
+4. Parse the NSM answer as an Attestation (a `DOC` line can carry an NSM
+   Error instead), then check the document as SP-B step 3b did: the COSE
+   signature, the chain to AWS Nitro Enclaves Root-G1 (compare the root's
+   full SHA-256 fingerprint with the one AWS publishes, never a prefix),
+   the certificates' dates, the nonce sent, the digest (`SHA384`) and a
+   timestamp within the check's own run.
+5. Pass only if its PCR0, PCR1, PCR2 and PCR6 equal `pcrs.json` and PCR0
+   is not all zeros. Record PCR3 and PCR4 (expected: the role ARN and
+   instance ID, by AWS's recipe) and PCR5.
 6. Negative legs: the same EIF with `debug_mode: true` must give PCR0,
    PCR1 and PCR2 of all zeros; with `direct_mode: true` the init must
    answer `ERR nsm: …` (no NSM); with `cpu_overcommit: false` the launch

@@ -763,7 +763,11 @@ func TestGuestPCRDocs(t *testing.T) {
 		"RELEASE-VERIFICATION.md",
 	} {
 		text := string(mustRead(t, filepath.Join(repoRoot(t), doc)))
-		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify"} {
+		// Until the driver boots this image, its PCRs are not a running
+		// sandbox's: the docs must say so, or a key policy pinned to them
+		// never unlocks (review of #1534).
+		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
+			"do not boot this image yet, so their attestation PCRs will not match these values"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}
