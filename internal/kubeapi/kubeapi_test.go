@@ -233,7 +233,7 @@ func TestQuantities(t *testing.T) {
 			t.Errorf("ParseMemoryMB(%q) took a bad value", q)
 		}
 	}
-	for class, want := range map[string]string{"": "", "runc": "docker", "docker": "docker", "runsc": "gvisor", "gvisor": "gvisor", "firecracker": "firecracker"} {
+	for class, want := range map[string]string{"": "", "runc": "docker", "docker": "docker", "runsc": "gvisor", "gvisor": "gvisor", "firecracker": "firecracker", "firecracker-nitro": "firecracker-nitro"} {
 		if got, err := RuntimeFor(class); err != nil || got != want {
 			t.Errorf("RuntimeFor(%q) = %q %v", class, got, err)
 		}

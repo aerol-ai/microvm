@@ -406,3 +406,33 @@ func iToS(i int) string {
 	}
 	return string(d)
 }
+
+// ReleaseOwnerPrefix frees the Nitro parked pool's slots at boot and hands
+// back their TAP names; a sandbox's slot stays, and a prefix a sandbox ID
+// could start with is refused.
+func TestReleaseOwnerPrefix(t *testing.T) {
+	st := newTestStore(t)
+	p := New(st)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := p.Seed(ctx, SeedConfig{BaseCIDR: "172.16.0.0/24", PoolSize: 3}, now); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	parked, err := p.Allocate(ctx, "nitro-parked:nitropark-1", now)
+	if err != nil {
+		t.Fatalf("allocate parked: %v", err)
+	}
+	if _, err := p.Allocate(ctx, "sb-real", now); err != nil {
+		t.Fatalf("allocate sandbox: %v", err)
+	}
+	freed, err := p.ReleaseOwnerPrefix(ctx, "nitro-parked:")
+	if err != nil || len(freed) != 1 || freed[0].TapName != parked.TapName || freed[0].GuestIP != parked.GuestIP {
+		t.Fatalf("freed = %+v err=%v, want only %s", freed, err, parked.TapName)
+	}
+	if got, err := p.Get(ctx, "sb-real"); err != nil || got == nil {
+		t.Fatalf("the sandbox lost its slot: %+v err=%v", got, err)
+	}
+	if _, err := p.ReleaseOwnerPrefix(ctx, "sb-"); err == nil {
+		t.Fatal("a prefix a sandbox ID can start with was taken")
+	}
+}

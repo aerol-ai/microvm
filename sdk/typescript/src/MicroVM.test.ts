@@ -895,6 +895,16 @@ test("MicroVM maps a sandbox's backend and warm start, and leaves them out when 
   assert.equal(fetched.warm, undefined);
 });
 
+test("MicroVM keeps a firecracker-nitro sandbox's runtime and backend", async () => {
+  // A runtime name the SDK did not know used to read back as "".
+  const vm = { id: "sb-nitro", image: "python:3.12", status: "started", runtime: "firecracker-nitro", backend: "nitro", warm: "" };
+  const { fetchFn } = recordingFetch(() => jsonResponse(201, vm));
+  const sdk = new MicroVM({ patToken: "pat", apiUrl: "https://api.example.com", fetch: fetchFn, retry: { maxRetries: 0 } });
+  const created = await sdk.create({ image: "python:3.12", runtime: "firecracker-nitro" });
+  assert.equal(created.runtime, "firecracker-nitro");
+  assert.equal(created.backend, "nitro");
+});
+
 test("MicroVM.tokens surfaces the server's refusal message", async () => {
   const sdk = new MicroVM({
     patToken: "avm_viewer",

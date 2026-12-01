@@ -169,7 +169,12 @@ type Driver struct {
 	// paused VM, thawing the guest's disk) run once it is thawed
 	// (finishFrozenAdoption).
 	frozenAdopted map[string]frozenAdoption
-	healthMu      sync.Mutex
+	// nitroEnded holds a Nitro VM's shape from the moment Stop ended it
+	// until its disks are kept (nitro.go stopNitro): a retried Stop then
+	// keeps them without a VM to freeze, and Inspect reports it stopped.
+	nitroEnded map[string]firecracker.MachineConfig
+
+	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
 	// binary path and kernel artifact are static for a daemon lifetime, so
 	// recomputing on every /health call just burns a subprocess and disk reads
@@ -180,6 +185,13 @@ type Driver struct {
 	verifyMu          sync.Mutex
 	verifiedSnapshots map[snapshotVerifyKey]*snapshotVerifyEntry
 	verifiedTemplates map[string]snapshotVerifyKey
+
+	// budget is the Nitro backend's admission (nitro_budget.go); nil on KVM.
+	budget *nitroBudget
+	// parked is the Nitro backend's parked pool (nitro_park.go); nil on KVM
+	// and while SB_FIRECRACKER_NITRO_PARKED_POOL is empty. Set once at boot
+	// (StartNitroParkedPool), before any create.
+	parked *nitroParkPool
 }
 
 // TapPool is the interface Driver depends on for network allocation.
@@ -353,6 +365,7 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 
 		nestedVirt:    make(map[string]firecracker.NestedVirt),
 		frozenAdopted: make(map[string]frozenAdoption),
+		nitroEnded:    make(map[string]firecracker.MachineConfig),
 	}
 	// Default spawn function wires the real vmm. Tests overwrite via
 	// SetSpawner. The captured logger is used inside newVMM, so the
@@ -367,6 +380,9 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 	}
 	d.snapshotVerifier = verifySnapshotChecksum
 	d.toolboxTCPProbe = d.probeToolboxTCP
+	if d.nitro() {
+		d.budget = newNitroBudget(runtime.NumCPU(), logger)
+	}
 	return d
 }
 
@@ -567,6 +583,17 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if d.nitro() && req.TemplateID != "" {
 		return nil, errNitroUnsupported("start from a template snapshot")
 	}
+	if d.nitro() {
+		if err := checkNitroShape(req.MemoryMB); err != nil {
+			return nil, err
+		}
+	}
+	nitroHeld := false
+	defer func() {
+		if nitroHeld {
+			d.budget.release(allocID)
+		}
+	}()
 
 	// Phase 0 (plans/firecracker-create-latency.md): per-stage boot
 	// attribution. The recorder rides the request context (nil-safe
@@ -602,6 +629,18 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// one it would serve nothing, so refuse before a VM exists.
 	if strings.TrimSpace(toolboxToken) == "" {
 		return nil, fmt.Errorf("firecracker runtime: %w", errGuestTokenMissing)
+	}
+	if d.nitro() {
+		// A parked VM of this image and shape skips the boot (nitro_park.go).
+		if state, hit := d.claimParked(ctx, req, allocID, toolboxToken); hit {
+			return state, nil
+		}
+		// Past the budget, parked VMs give way to this create.
+		took, err := d.reserveNitro(ctx, allocID, vcpuFromRequest(req.CPU), d.nitroNeed(req.MemoryMB, req.OverlaySizeGB > 0))
+		if err != nil {
+			return nil, err
+		}
+		nitroHeld = took
 	}
 
 	// Step 1: Phase 4 warm-VMM pool fast path. Resolve the template
@@ -640,6 +679,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// Step 1b: allocate the network slot for the cold-spawn path.
 	tapAllocStart := time.Now()
 	slot, err := d.pool.Allocate(ctx, allocID, time.Now())
+	if err != nil && d.parked != nil {
+		// Nitro only (d.parked is nil on KVM): parked VMs give their TAP
+		// slots way to a real create (nitro_park.go).
+		slot, err = d.allocateTapPastParked(ctx, allocID, err)
+	}
 	timing.RecordStage("fc_tap_alloc", time.Since(tapAllocStart))
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: tap allocate: %w", err)
@@ -954,6 +998,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		}
 	} else {
 		if err := client.Action(ctx, firecracker.Action{ActionType: firecracker.ActionInstanceStart}); err != nil {
+			if full := d.nitroOutOfResources(allocID, err); full != nil {
+				return nil, full
+			}
 			return nil, fmt.Errorf("firecracker runtime: action InstanceStart: %w", err)
 		}
 		// Split mode: the helper gives the vsock socket, bound at the
@@ -1038,6 +1085,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// `released = true`, so a panic between them still cleans up the
 	// half-built state (the deferred closures run on panic).
 	released = true
+	nitroHeld = false  // the VM's now; Stop and Destroy give it back
 	tapRemoved = false // sandbox-owned now; Destroy will remove
 	// A cold boot got this node's setting (configureVMM); a clone has the
 	// CPU its template was saved with.
@@ -1590,6 +1638,31 @@ func (d *Driver) StartWithIdentity(ctx context.Context, containerRef, sandboxID,
 	return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
 }
 
+// StartWithIdentityEnv implements runtime.EnvIdentityStarter, which the
+// service prefers. On KVM it is StartWithIdentity: the restored memory
+// holds the env, and loadEnv is never called. On Nitro the guest boots
+// afresh from its kept disk (startNitro), so its env is handed over again.
+func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
+	if containerRef != sandboxID {
+		return nil, fmt.Errorf("firecracker runtime: start %q: runtime reference does not name sandbox %q", containerRef, sandboxID)
+	}
+	if !d.nitro() {
+		return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
+	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		// The last Stop ended the VM but has not kept its disks yet. The VM
+		// is still recorded, so startChecks would report it running: keep
+		// the disks first, then boot from them.
+		if err := d.stopNitro(ctx, sandboxID); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: the last stop has not kept its disks yet: %w", sandboxID, err)
+		}
+	}
+	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
+		return state, err
+	}
+	return d.startNitro(ctx, sandboxID, toolboxToken, loadEnv)
+}
+
 // Stop captures a full per-sandbox snapshot, persists the root/overlay disk
 // files that snapshot expects, then tears down the VMM and host TAP. The TAP
 // pool allocation is intentionally kept so Start can restore the same guest IP
@@ -1604,7 +1677,7 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string) error {
 	}
 	defer release()
 	if d.nitro() {
-		return errNitroNotYet("stop")
+		return d.stopNitro(ctx, sandboxID)
 	}
 	return d.stopToSandboxSnapshot(ctx, sandboxID)
 }
@@ -1634,6 +1707,7 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	// Before Shutdown, so a slow Shutdown can't leave the sampler reading
 	// a dying pid for one extra tick.
 	handle, hasHandle := d.unregister(sandboxID)
+	defer d.budget.release(sandboxID)
 
 	var firstErr error
 	rememberErr := func(err error) {
@@ -1761,6 +1835,9 @@ func (d *Driver) Inspect(ctx context.Context, sandboxID string) (*models.Sandbox
 	if !ok {
 		return nil, nil
 	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		return &models.SandboxRuntimeState{SandboxID: sandboxID, Status: models.SandboxStatusStopped}, nil
+	}
 	// A VM the ownership lease froze cannot answer (the call would wait
 	// out the client's 30 s): it is alive, and the fence, not reconcile,
 	// decides what becomes of it.
@@ -1798,6 +1875,12 @@ func (d *Driver) ListManaged(ctx context.Context) (map[string]*models.SandboxRun
 
 	out := make(map[string]*models.SandboxRuntimeState, len(ids))
 	for i, id := range ids {
+		// A Nitro VM whose Stop ended it but could not keep its disks yet
+		// is stopped, not gone (nitro.go stopNitro).
+		if _, ended := d.nitroEndedShape(id); ended {
+			out[id] = &models.SandboxRuntimeState{SandboxID: id, Status: models.SandboxStatusStopped}
+			continue
+		}
 		// A VM the ownership lease froze is alive and cannot answer: not
 		// asked, or reconcile at boot (and every pass of a partition)
 		// pays the timeout for each one in turn.

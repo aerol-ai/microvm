@@ -1356,6 +1356,19 @@ type Config struct {
 	// (it cannot; the road to M3). Checked on every node so a typo fails at
 	// start; only a Nitro node reads it. SB_FIRECRACKER_NITRO_MODE.
 	FirecrackerNitroMode string
+	// FirecrackerNitroParkedPool is a Nitro node's parked pool (eng review
+	// D21): per image and VM shape, how many VMs to keep booted ahead of
+	// time with the agent waiting inside, so a create of that image and
+	// shape skips the boot. Parked VMs count toward the node's Nitro
+	// limits; a real create always comes first. Empty (the default) is
+	// off. A JSON list, e.g.
+	// [{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}].
+	// SB_FIRECRACKER_NITRO_PARKED_POOL.
+	FirecrackerNitroParkedPool []NitroParkedPoolEntry
+	// FirecrackerNitroParkedPoolRefillInterval is how often the parked pool
+	// tops itself up. Default 5s. A claim also starts a refill at once.
+	// SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL.
+	FirecrackerNitroParkedPoolRefillInterval time.Duration
 	// FirecrackerOverlayMkfs makes the host run `mkfs.ext4 -F` on each
 	// per-sandbox overlay.ext4 right after the sparse allocation and
 	// before PutDrive/PatchDrive. Default false — the guest is normally
@@ -2990,12 +3003,13 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerSnapshotVerifyOnLoad:     getEnvBool("SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD", true),
 		FirecrackerSnapshotVerifyMode:       strings.ToLower(getEnv("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE", "once")),
 
-		FirecrackerOverlayEnabled:            getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
-		FirecrackerNestedVirt:                getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
-		FirecrackerBackend:                   strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
-		FirecrackerNitroMode:                 strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
-		FirecrackerOverlayMkfs:               getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
-		FirecrackerSnapshotPostResumeTimeout: getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),
+		FirecrackerOverlayEnabled:                getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
+		FirecrackerNestedVirt:                    getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
+		FirecrackerBackend:                       strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
+		FirecrackerNitroMode:                     strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
+		FirecrackerNitroParkedPoolRefillInterval: getEnvDuration("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", 5*time.Second),
+		FirecrackerOverlayMkfs:                   getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
+		FirecrackerSnapshotPostResumeTimeout:     getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),
 
 		// Phase 4 PR-A — warm-VMM pool. Inert in this commit: nothing
 		// reads these knobs yet. They land here so PR 4-B's wiring is
@@ -3080,6 +3094,14 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, errors.New("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE must be either once or always")
 	}
 	if err := validateFirecrackerBackend(cfg); err != nil {
+		return Config{}, err
+	}
+	parked, err := parseNitroParkedPool(os.Getenv("SB_FIRECRACKER_NITRO_PARKED_POOL"))
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.FirecrackerNitroParkedPool = parked
+	if err := validateNitroParkedPool(cfg); err != nil {
 		return Config{}, err
 	}
 	if cfg.AutoImportEnabled {
@@ -3193,6 +3215,9 @@ func load(keyTool bool) (Config, error) {
 	}
 
 	if cfg.PrivilegeMode, err = privmode.Parse(os.Getenv("SB_PRIVILEGE_MODE")); err != nil {
+		return Config{}, err
+	}
+	if err := validateNitroPrivilege(cfg); err != nil {
 		return Config{}, err
 	}
 	if err := resolveBuildKitMode(&cfg); err != nil {
