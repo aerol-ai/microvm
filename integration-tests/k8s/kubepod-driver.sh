@@ -24,6 +24,14 @@
 # TestKindDriverWatch does it again with the driver's pod watch running
 # (M4 PR 2): the waits use the watch, and each start, stop and pod deleted
 # behind the worker's back comes as an event with the kubelet's time.
+# Since M4 PR 4 every sandbox proves who it is (its projected token,
+# checked against the cluster's own service-account keys) before the
+# worker hands it the toolbox token and env over the pinned mTLS channel.
+# The script makes a cell CA and the worker's certificate on this machine
+# (TestKindMakeWorkerCerts), and captures the traffic between the worker
+# and the sandbox pods on the kind node: neither the toolbox token, the env
+# nor the pod's identity token may appear in it (tcpdump is installed in
+# the node if missing).
 # First, a privileged pod is refused in the sandbox namespace, so the Pod
 # Security labels are known to be enforced.
 #
@@ -57,23 +65,29 @@ work="$(mktemp -d)"
 tag="m4-$(date +%s)"
 toolbox_image="aerolvm-toolbox:$tag"
 test_image="aerolvm-kubepod-test:$tag"
-mkdir -p "$work/toolbox" "$work/test"
+mkdir -p "$work/toolbox" "$work/test" "$work/certs" "$work/host"
 # The build folder holds only the files named here; they go on any exit.
 cleanup_work() {
-  rm -f "$work/toolbox/toolboxd" "$work/toolbox/Dockerfile" "$work/test/kubepod.test" "$work/test/Dockerfile"
-  rmdir "$work/toolbox" "$work/test" "$work" 2>/dev/null || true
+  rm -f "$work/toolbox/toolboxd" "$work/toolbox/Dockerfile" "$work/test/kubepod.test" "$work/test/Dockerfile" \
+    "$work/certs/ca.crt" "$work/certs/tls.crt" "$work/certs/tls.key" "$work/host/kubepod.test"
+  rmdir "$work/toolbox" "$work/test" "$work/certs" "$work/host" "$work" 2>/dev/null || true
 }
 trap cleanup_work EXIT
+worker_id=kind-worker-0
 echo "== build ($goarch, static) in $work"
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go build -o "$work/toolbox/toolboxd" ./cmd/toolboxd)
 (cd "$ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go test -c -tags integration -o "$work/test/kubepod.test" ./internal/runtime/kubepod)
+# The cell CA and the worker's node certificate, made the cluster's own
+# way (TestKindMakeWorkerCerts), on this machine.
+(cd "$ROOT" && go test -c -tags integration -o "$work/host/kubepod.test" ./internal/runtime/kubepod)
+AEROL_KUBEPOD_MAKE_CERTS="$work/certs" AEROL_KUBEPOD_WORKER="$worker_id" \
+  "$work/host/kubepod.test" -test.run '^TestKindMakeWorkerCerts$' >/dev/null
 printf 'FROM scratch\nCOPY toolboxd /toolboxd\n' >"$work/toolbox/Dockerfile"
 printf 'FROM scratch\nCOPY kubepod.test /kubepod.test\n' >"$work/test/Dockerfile"
 docker build -q -t "$toolbox_image" "$work/toolbox" >/dev/null
 docker build -q -t "$test_image" "$work/test" >/dev/null
 docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
 kind load docker-image --name "$cluster" "$toolbox_image" "$test_image" "$sandbox_image" >/dev/null
-cleanup_work
 
 echo "== namespaces, RuntimeClass, the worker's Role"
 # RuntimeClass is cluster-wide: one named runc that was already there is
@@ -145,6 +159,13 @@ subjects:
     name: kubepod-worker
     namespace: $worker_ns
 EOF
+# The worker CA's certificate (public) where sandbox pods mount it, and the
+# worker's node certificate where the test pod (the worker) mounts it.
+k -n "$sandbox_ns" create configmap aerolvm-worker-ca --from-file=ca.crt="$work/certs/ca.crt" \
+  --dry-run=client -o yaml | k apply -f - >/dev/null
+k -n "$worker_ns" create secret tls kubepod-worker-cert --cert="$work/certs/tls.crt" --key="$work/certs/tls.key" \
+  --dry-run=client -o yaml | k apply -f - >/dev/null
+cleanup_work
 
 failed=0
 echo "== a privileged pod is refused in the sandbox namespace"
@@ -166,6 +187,26 @@ EOF
   failed=1
 else
   echo "PASS refused: $(grep -o 'violates PodSecurity[^:]*' <<<"$out" | head -1)"
+fi
+
+# A packet capture of every byte between the worker and the sandbox pods
+# (toolboxd's ports 2280 and 2281), on the kind node, while the test runs.
+# The toolbox token and the env never appear in it in clear.
+node="$cluster-control-plane"
+capture=0
+if [[ "${AEROL_KUBEPOD_NO_CAPTURE:-}" != 1 ]]; then
+  if ! docker exec "$node" sh -c 'command -v tcpdump' >/dev/null 2>&1; then
+    echo "== installing tcpdump in the kind node (for the capture)"
+    docker exec "$node" sh -c 'apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tcpdump >/dev/null 2>&1' || true
+  fi
+  if docker exec "$node" sh -c 'command -v tcpdump' >/dev/null 2>&1; then
+    docker exec "$node" sh -c 'rm -f /tmp/kubepod.pcap; tcpdump -i any -U -s 0 -w /tmp/kubepod.pcap "tcp port 2280 or tcp port 2281" >/tmp/kubepod-tcpdump.log 2>&1 & echo $! >/tmp/kubepod-tcpdump.pid'
+    capture=1
+    sleep 1
+  else
+    echo "FAIL no tcpdump in the kind node: the no-token-on-the-wire check cannot run (AEROL_KUBEPOD_NO_CAPTURE=1 skips it)"
+    failed=1
+  fi
 fi
 
 echo "== the test, as the worker"
@@ -193,11 +234,13 @@ spec:
       env:
         - {name: AEROL_KUBEPOD_KIND, value: "1"}
         - {name: AEROL_KUBEPOD_NAMESPACE, value: $sandbox_ns}
-        - {name: AEROL_KUBEPOD_WORKER, value: kind-worker-0}
+        - {name: AEROL_KUBEPOD_WORKER, value: $worker_id}
         - {name: AEROL_KUBEPOD_CLASS, value: runc}
         - {name: AEROL_KUBEPOD_TOOLBOX_IMAGE, value: "$toolbox_image"}
         - {name: AEROL_KUBEPOD_TOOLBOX_PATH, value: /toolboxd}
         - {name: AEROL_KUBEPOD_IMAGE, value: "$sandbox_image"}
+        - {name: AEROL_KUBEPOD_WORKER_CERT_DIR, value: /worker-cert}
+        - {name: AEROL_KUBEPOD_WORKER_CA_CONFIGMAP, value: aerolvm-worker-ca}
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -205,9 +248,13 @@ spec:
           drop: [ALL]
       volumeMounts:
         - {name: tmp, mountPath: /tmp}
+        - {name: worker-cert, mountPath: /worker-cert, readOnly: true}
   volumes:
     - name: tmp
       emptyDir: {}
+    - name: worker-cert
+      secret:
+        secretName: kubepod-worker-cert
 EOF
 
 phase=Pending
@@ -230,6 +277,29 @@ if ! left="$(k -n "$sandbox_ns" get pods -o name 2>&1)"; then
 elif [[ -n "$left" ]]; then
   echo "FAIL sandbox pods left behind: $left"
   failed=1
+fi
+
+if [[ "$capture" == 1 ]]; then
+  # Stop the tcpdump this script started (its own PID), then read the
+  # capture. The strings are the test's (kind_integration_test.go).
+  docker exec "$node" sh -c 'kill "$(cat /tmp/kubepod-tcpdump.pid)" 2>/dev/null; sleep 1'
+  on_mtls="$(docker exec "$node" sh -c 'tcpdump -r /tmp/kubepod.pcap "tcp port 2281" 2>/dev/null | wc -l' | tr -d ' ')"
+  health_clear="$(docker exec "$node" sh -c 'grep -a -c "GET /health" /tmp/kubepod.pcap || true')"
+  token_clear="$(docker exec "$node" sh -c 'grep -a -c "tok-kind-never-in-a-spec" /tmp/kubepod.pcap || true')"
+  env_clear="$(docker exec "$node" sh -c 'grep -a -c "env-kind-canary-7c2e" /tmp/kubepod.pcap || true')"
+  # The pod's identity token is a JWT; every JWT starts with this (the
+  # base64 of {"alg":).
+  jwt_clear="$(docker exec "$node" sh -c 'grep -a -c "eyJhbGciOi" /tmp/kubepod.pcap || true')"
+  docker exec "$node" rm -f /tmp/kubepod.pcap /tmp/kubepod-tcpdump.pid /tmp/kubepod-tcpdump.log
+  # The capture works (it saw the mTLS traffic, and the plain /health
+  # request in clear), and neither the toolbox token, the env nor the
+  # pod's identity token is in it.
+  if [[ "${on_mtls:-0}" -gt 0 && "${health_clear:-0}" -gt 0 && "${token_clear:-1}" -eq 0 && "${env_clear:-1}" -eq 0 && "${jwt_clear:-1}" -eq 0 ]]; then
+    echo "PASS capture: $on_mtls packets on the mTLS port, plain /health seen in clear, toolbox token 0 times, env 0 times, identity token 0 times"
+  else
+    echo "FAIL capture: mTLS packets $on_mtls, plain /health $health_clear, toolbox token $token_clear, env $env_clear, identity token $jwt_clear"
+    failed=1
+  fi
 fi
 # The EXIT trap removes the namespaces, and the RuntimeClass if this run
 # made it.

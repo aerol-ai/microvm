@@ -62,7 +62,12 @@ type fakeAPI struct {
 	token string
 	// createDelay holds back a create's answer after the pod is stored.
 	createDelay time.Duration
-	calls       []string
+	// oidcIssuer and jwks are the service-account issuer's discovery
+	// answer and key set (setOIDC); discoveryFails answers 500.
+	oidcIssuer     string
+	jwks           []byte
+	discoveryFails bool
+	calls          []string
 	// deletes records each delete's grace and precondition.
 	deletes []deleteCall
 }
@@ -297,6 +302,12 @@ func (f *fakeAPI) setToken(tok string) {
 	f.mu.Unlock()
 }
 
+func (f *fakeAPI) setOIDC(issuer string, jwks []byte, discoveryFails bool) {
+	f.mu.Lock()
+	f.oidcIssuer, f.jwks, f.discoveryFails = issuer, jwks, discoveryFails
+	f.mu.Unlock()
+}
+
 func (f *fakeAPI) setHangWatch(on bool) {
 	f.mu.Lock()
 	f.hangWatch = on
@@ -376,9 +387,22 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	token := f.token
+	issuer, jwks, discoveryFails := f.oidcIssuer, f.jwks, f.discoveryFails
 	f.mu.Unlock()
 	if token != "" && r.Header.Get("Authorization") != "Bearer "+token {
 		f.status(w, http.StatusUnauthorized, "Unauthorized", "bad token")
+		return
+	}
+	switch r.URL.Path {
+	case discoveryPath:
+		if discoveryFails {
+			f.status(w, http.StatusInternalServerError, "InternalError", "injected")
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"issuer": issuer, "jwks_uri": issuer + "/openid/v1/jwks"})
+		return
+	case jwksPath:
+		_, _ = w.Write(jwks)
 		return
 	}
 	rest, ok := strings.CutPrefix(r.URL.Path, "/api/v1/namespaces/")

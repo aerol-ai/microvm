@@ -108,7 +108,7 @@ func TestCreateRefusesBeforeAnyCall(t *testing.T) {
 	}{
 		{"bad id", "../etc", testReq, nil, nil},
 		{"host mounts", testID, testReq, []mounts.ContainerBind{{}}, ErrHostMountsNotSupported},
-		{"env", testID, models.CreateSandboxRequest{Image: "alpine", Env: map[string]string{"A": "b"}}, nil, ErrEnvNotSupported},
+		{"gpus", testID, models.CreateSandboxRequest{Image: "alpine", GPUs: &models.GPURequest{}}, nil, ErrGPUsNotSupported},
 	}
 	for _, tc := range cases {
 		_, err := d.Create(context.Background(), tc.req, tc.id, "tok", tc.binds)

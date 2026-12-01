@@ -22,6 +22,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -36,9 +37,25 @@ const (
 	// AdoptPath is the adopt call: POST a readyproto.AdoptFrame, get a
 	// readyproto.ReadySignal back.
 	AdoptPath = "/v1/pod/adopt"
+	// IdentityPath is the pod's proof of who it is: GET it, get an
+	// Identity back. The worker calls it first on every new connection
+	// and sends nothing secret until it has checked the answer.
+	IdentityPath = "/v1/pod/identity"
 	// DefaultAdoptPort is the mTLS listener's port, next to the toolbox
 	// API's 2280.
 	DefaultAdoptPort = 2281
+
+	// TokenAudience is the audience of the service-account token the pod
+	// proves itself with: a token for any other audience is refused.
+	TokenAudience = "aerolvm-adopt"
+	// TokenDir and TokenFile are where the pod spec projects that token
+	// (the kubelet refreshes it there); WorkerCADir and WorkerCAFile,
+	// where it mounts the worker CA. Fixed paths, read nowhere else:
+	// nothing in the image's own env chooses them.
+	TokenDir     = "/aerolvm/adopt-token"
+	TokenFile    = "token"
+	WorkerCADir  = "/aerolvm/worker-ca"
+	WorkerCAFile = "ca.crt"
 
 	nodeIDPrefix = "node:"
 	// clusterServerName is the name every node certificate also carries
@@ -49,6 +66,46 @@ const (
 // ErrNotThisWorker is a client certificate the CA signed for another node,
 // or for none.
 var ErrNotThisWorker = errors.New("podtrust: the client certificate does not name this sandbox's worker")
+
+// Identity is the answer at IdentityPath: the pod's projected
+// service-account token, as the kubelet wrote it.
+type Identity struct {
+	Token string `json:"token"`
+}
+
+// KeyHash is the SHA-256 of a certificate's public key (its
+// SubjectPublicKeyInfo). The worker pins a pod's key by it once the pod
+// has proved who it is (PinnedClientConfig).
+func KeyHash(cert *x509.Certificate) [32]byte {
+	return sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+}
+
+// ErrKeyNotPinned is a server whose key is not the one the worker pinned
+// for the pod at that address.
+var ErrKeyNotPinned = errors.New("podtrust: the server's key is not the key pinned for this pod")
+
+// PinnedClientConfig is the worker's TLS config for every call to a pod
+// after it has proved who it is: the worker's own certificate (cert is
+// asked on every handshake, so a renewed one is used), and the server must
+// hold exactly the pinned key. No CA could sign for the pod's key; the pin
+// is the check.
+func PinnedClientConfig(cert func() (*tls.Certificate, error), pinned [32]byte) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return cert()
+		},
+		// The pin below replaces the chain check: the pod's certificate
+		// is made in the pod and signed by no one.
+		InsecureSkipVerify: true, // #nosec G402 -- trust is the pinned key, checked in VerifyConnection
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 || KeyHash(cs.PeerCertificates[0]) != pinned {
+				return ErrKeyNotPinned
+			}
+			return nil
+		},
+	}
+}
 
 // NodeIDOf returns the node a certificate names: its first DNS or URI SAN
 // of the form node:<id>. "" when it names none. Common names are never
