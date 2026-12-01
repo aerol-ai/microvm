@@ -34,9 +34,10 @@
 # packaging/guest-kernel and the EIF from packaging/guest-initrd, as a
 # release ships them or as the "Nitro guest" workflow hands them over
 # (gh run download <run> -n dist-nitro-guest-kernel -n dist-nitro-guest-image
-# -D <dir>). The kernel-* and eif-* steps need it. They are checked here
-# with the commit's own build.sh --verify against its pins before anything
-# is paid for, staged through S3, and checked again on the machine.
+# -D <dir>). The kernel-* and eif-* steps need it; with it, sandboxd boots
+# that kernel too. They are checked here with the commit's own build.sh
+# --verify against its pins before anything is paid for, staged through
+# S3, and checked again on the machine.
 # Results: integration-tests/k8s/.state/<run>/ (report.txt, spb.txt,
 # spb-results.tgz). Go (plan §4.2): steps 1-4 pass and a cold create is
 # under 2 s end to end; with other steps asked, each asked step passes.
@@ -48,7 +49,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$here/lib.sh"
 
-usage() { sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
 
 run="m2-spb-$(date -u +%m%d%H%M)"
 ceiling=3

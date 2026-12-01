@@ -70,7 +70,8 @@ for step in $(cat /opt/spb/steps); do
     eif-attest) spb eif-attest ;;
     eif-negative) spb eif-negative ;;
     sandboxd)
-      # AerolVM's own sandboxd on the Nitro backend (plan §4.3).
+      # AerolVM's own sandboxd on the Nitro backend (plan §4.3), with the
+      # parked pool on; the step stops sandboxd at its end.
       if bash /opt/spb/kit/spb-sandboxd.sh /opt/spb/src /opt/spb/kit >/root/spb-sandboxd-setup.log 2>&1; then
         say "sandboxd setup: $(tail -1 /root/spb-sandboxd-setup.log | cut -c1-300)"
         spb sandboxd --samples 10
