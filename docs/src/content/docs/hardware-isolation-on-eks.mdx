@@ -1,0 +1,408 @@
+---
+title: Hardware isolation on EKS
+description: Run each sandbox as a Firecracker VM on ordinary EC2 machines, through AWS Nitro.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+The `firecracker-nitro` runtime runs each sandbox in its own Firecracker microVM: a small virtual machine with its own Linux kernel. It is the same Firecracker as the [`firecracker`](/firecracker-sandbox/) runtime. Only the hardware wall under it differs. AWS Nitro keeps each VM apart from the machine, instead of KVM.
+
+That matters on Amazon EKS. KVM needs a bare-metal machine, or one with nested virtualization turned on. `firecracker-nitro` runs on ordinary EC2 machines, such as an `m7i.xlarge`. Your sandboxes get a VM wall, and your nodes stay normal EKS nodes.
+
+## When to choose it
+
+| | gVisor | `firecracker` (KVM) | `firecracker-nitro` |
+|---|---|---|---|
+| What keeps sandboxes apart | gVisor's own kernel, in user space. Only a few filtered calls reach the machine's kernel. | A VM with its own kernel. KVM enforces the wall. | A VM with its own kernel. AWS Nitro enforces the wall. |
+| EKS machines it needs | Any | Metal, or an m7i, c7i, r7i, m8i, c8i or r8i node with nested virtualization on | An x86 M5 to M9, C5 to C9 or R5 to R9 machine, `xlarge` or bigger, launched with Nitro Enclaves on. No metal. |
+| Stop and start | A stop ends its programs | A stop saves the whole VM, memory too | A stop keeps the disk; a start boots the VM again |
+| Snapshots, templates, warm pool | No snapshots. Warm pool. | Yes | No |
+| Moves to another node | With its memory | With its memory | No |
+
+- **Choose gVisor** for most untrusted code. It starts in about 0.3 seconds and runs on any node.
+- **Choose `firecracker`** when you need a VM wall and fast starts from [templates](/firecracker-templates/), and you can run metal or nested-virtualization nodes.
+- **Choose `firecracker-nitro`** when you need a VM wall on ordinary EC2 machines, and you can live without snapshots and pause.
+
+A node offers `firecracker` or `firecracker-nitro`, never both. Nitro nodes still run gVisor sandboxes next to their VMs.
+
+## Create a sandbox
+
+Ask for `runtime: "firecracker-nitro"`. Give it at least 256 MiB of memory, as an even number. Without a size it gets 1 GiB.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    const sandbox = await client.create({
+      image: "alpine:3.20",
+      runtime: "firecracker-nitro",
+      memoryMB: 512, // at least 256, an even number
+    });
+    const result = await sandbox.exec("uname -r");
+    console.log(result.stdout); // the VM's own kernel
+
+    await sandbox.destroy();
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    sandbox = client.create(
+        image="alpine:3.20",
+        runtime="firecracker-nitro",
+        memory_mb=512,  # at least 256, an even number
+    )
+    result = sandbox.exec("uname -r")
+    print(result["stdout"])  # the VM's own kernel
+
+    sandbox.destroy()
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:    "alpine:3.20",
+        Runtime:  sdktypes.RuntimeFirecrackerNitro,
+        MemoryMB: 512, // at least 256, an even number
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer sandbox.Destroy(ctx)
+
+    result, err := sandbox.ExecCommand(ctx, "uname -r")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(result.Stdout) // the VM's own kernel
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateOptions};
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    let sandbox = client.create(CreateOptions {
+        image: "alpine:3.20".into(),
+        runtime: Some("firecracker-nitro".into()),
+        memory_mb: Some(512), // at least 256, an even number
+        ..Default::default()
+    })?;
+    let result = sandbox.exec("uname -r")?;
+    print!("{}", result.stdout); // the VM's own kernel
+
+    sandbox.destroy()?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    Sandbox sandbox = client.create(
+        new CreateOptions()
+            .setImage("alpine:3.20")
+            .setRuntime("firecracker-nitro")
+            .setMemoryMb(512) // at least 256, an even number
+    );
+    ExecResult result = sandbox.exec("uname -r");
+    System.out.print(result.stdout); // the VM's own kernel
+
+    sandbox.destroy();
+    ```
+  </TabItem>
+</Tabs>
+
+Every create boots a new VM from your image: there are no templates to start from. In our tests on an `m7i.xlarge`, a create of `alpine:3.20` took about 1.1 seconds (median), measured on the node.
+
+## Check that your cluster offers it
+
+A cluster offers `firecracker-nitro` only when it has Nitro nodes. Ask before you create. If no node offers it, the create fails and nothing starts. AerolVM never gives you another runtime instead.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    const runtimes = await client.runtimes.list();
+    const nitro = runtimes.find((runtime) => runtime.name === "firecracker-nitro");
+    console.log(nitro?.available ? "offered" : "not offered");
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    nitro = next(r for r in client.runtimes.list() if r["name"] == "firecracker-nitro")
+    print("offered" if nitro["available"] else "not offered")
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    runtimes, err := client.Runtimes().List(ctx)
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, runtime := range runtimes {
+        if runtime.Name == sdktypes.RuntimeFirecrackerNitro {
+            fmt.Println("offered:", runtime.Available)
+        }
+    }
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    for runtime in client.runtimes().list()? {
+        if runtime.name == "firecracker-nitro" {
+            println!("offered: {}", runtime.available);
+        }
+    }
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    for (RuntimeInfo runtime : client.runtimes().list()) {
+        if (runtime.name.equals("firecracker-nitro")) {
+            System.out.println("offered: " + runtime.available);
+        }
+    }
+    ```
+  </TabItem>
+</Tabs>
+
+The list also shows `backend: "nitro"` for this runtime, and `snapshots`, `pause` and `moves` turned off. See [Choose a runtime](/choose-isolation/#see-which-runtimes-your-server-offers) for every field.
+
+## Stop and start
+
+A Nitro VM cannot keep its memory. A stop keeps the VM's disk and ends every program in it. A start boots the VM again from that disk. Your files are still there. The sandbox keeps its address and its environment variables. Anything that was only in memory is gone.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    await sandbox.exec("echo kept > /root/note.txt");
+    await sandbox.stop();  // ends every program; the disk stays
+    await sandbox.start(); // boots the VM again from the disk
+
+    const note = await sandbox.exec("cat /root/note.txt");
+    console.log(note.stdout); // kept
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    sandbox.exec("echo kept > /root/note.txt")
+    sandbox.stop()   # ends every program; the disk stays
+    sandbox.start()  # boots the VM again from the disk
+
+    note = sandbox.exec("cat /root/note.txt")
+    print(note["stdout"])  # kept
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    if _, err := sandbox.ExecCommand(ctx, "echo kept > /root/note.txt"); err != nil {
+        log.Fatal(err)
+    }
+    if err := sandbox.Stop(ctx); err != nil { // ends every program; the disk stays
+        log.Fatal(err)
+    }
+    if err := sandbox.Start(ctx); err != nil { // boots the VM again from the disk
+        log.Fatal(err)
+    }
+
+    note, err := sandbox.ExecCommand(ctx, "cat /root/note.txt")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(note.Stdout) // kept
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    // stop and start update the sandbox, so declare it with `let mut sandbox`.
+    sandbox.exec("echo kept > /root/note.txt")?;
+    sandbox.stop()?;  // ends every program; the disk stays
+    sandbox.start()?; // boots the VM again from the disk
+
+    let note = sandbox.exec("cat /root/note.txt")?;
+    print!("{}", note.stdout); // kept
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    sandbox.exec("echo kept > /root/note.txt");
+    sandbox.stop();  // ends every program; the disk stays
+    sandbox.start(); // boots the VM again from the disk
+
+    ExecResult note = sandbox.exec("cat /root/note.txt");
+    System.out.print(note.stdout); // kept
+    ```
+  </TabItem>
+</Tabs>
+
+In our tests on an `m7i.xlarge`, a stop took about 0.3 seconds and a start about 0.7 seconds.
+
+## Limits
+
+Most of these come from AWS Nitro. AerolVM checks the size limits before it starts a VM.
+
+- **At most 5 VMs per vCPU.** All Nitro VMs on a machine together get at most 5 vCPUs for each of the machine's vCPUs. An `m7i.xlarge` (4 vCPUs) runs at most 20 one-vCPU VMs.
+- **At least 256 MiB each,** as an even number of MiB. A smaller or odd size is refused before anything starts.
+- **Memory comes from a pool.** Each Nitro machine sets aside a memory pool for its VMs when it boots. Every VM takes its memory, plus a little more, from that pool. A 6 GiB pool holds about 5 VMs of 1 GiB, or 11 of 512 MiB. A stopped VM gives its memory back.
+- **No snapshots, no templates, no warm pool.** A snapshot of a `firecracker-nitro` sandbox fails with HTTP `501` ("not implemented"). Every create boots from the image.
+- **No pause.** A stop does not keep memory. See [Stop and start](#stop-and-start).
+- **No moves.** The cluster cannot move a Nitro VM to another node, with or without its memory.
+- **No resizing and no GPU,** as with `firecracker`.
+
+## When a node is full
+
+A node is full for Nitro when it reaches any of its limits. These are the vCPUs, the memory pool, and the machine's slots for VM devices (PCIe slots). A create that lands on a full node is refused with a capacity error: HTTP `503` with a `Retry-After` header. It is not a failure of your code.
+
+You usually never see it. The SDKs retry a `503` on their own, and the cluster places each retry again, on a node with room. The cluster also skips nodes whose Nitro vCPUs are all in use. Only when every Nitro node is full does your create fail with the `503`. Wait, and try again.
+
+## Turn it on in the one-click EKS stack
+
+The [one-click EKS stack](/kubernetes/eks/) has a setting for this. It is off by default.
+
+1. In the CloudFormation console, set **Firecracker VMs on AWS Nitro** to `Enabled`. From the AWS CLI, add `ParameterKey=NitroSandboxes,ParameterValue=Enabled` to `--parameters`.
+2. Pick an **AerolVM version** that has Nitro worker pools (newer than 0.7.7). The stack checks this first. An older version stops the install before it buys any Nitro machine.
+3. Leave **Memory for Nitro VMs per machine** at `0`. That sizes the pool for your worker machine type (table below). Set a number of GiB to choose it yourself.
+
+Then every worker machine is a Nitro machine. Karpenter launches them with Nitro Enclaves on. Each one sets its memory pool, reboots once, and then joins the cluster. The stack's worker pool, `firecracker-nitro`, runs both gVisor and `firecracker-nitro` sandboxes there. At the end, the stack creates one Nitro VM, and the result is in its **InstallCheck** output, after the `aerolvm k8s verify` result.
+
+Choose it when you create the stack. Changing it later replaces every worker machine.
+
+| Worker machine type | vCPUs | Memory | Nitro memory pool |
+|---|---|---|---|
+| `m7i.xlarge` | 4 | 16 GiB | 6 GiB |
+| `m7i.2xlarge` | 8 | 32 GiB | 11 GiB |
+| `m7i.4xlarge` | 16 | 64 GiB | 22 GiB |
+| `m7i.8xlarge` | 32 | 128 GiB | 43 GiB |
+
+Each pool has room for the most VMs the machine may run (5 per vCPU) at the smallest size (256 MiB). Bigger VMs fit fewer.
+
+## Turn it on in your own EKS cluster
+
+You need three things: the right machines, a node pool that sets them up, and Helm values for a worker pool on them.
+
+### Which machines
+
+AWS Nitro Sandboxes run on M5 to M9, C5 to C9 and R5 to R9 machines, and more. AerolVM's Nitro Firecracker and its VM kernel are built for x86 only for now, so use an Intel or AMD type, `xlarge` or bigger. Not metal, and not Graviton. A machine with Nitro Enclaves on cannot also have nested virtualization on.
+
+### The node pool
+
+The machines need three things at launch:
+
+- **Nitro Enclaves on.** In a Karpenter `EC2NodeClass`, set `enclaveOptions: { enabled: true }`. In a managed node group, set `EnclaveOptions` to enabled in its launch template. It cannot be turned on after launch.
+- **The first-boot script as user data:** [`nitro-node.sh`](https://github.com/aerol-ai/microvm/blob/main/packaging/eks/nitro-node.sh) from the AerolVM repository. Put your pool size, such as `6G@0`, in place of `__AEROLVM_NITRO_MEMPOOL__`. The script loads `br_netfilter` and makes sure the kernel is Amazon Linux 2023 6.18.51-120.162 or later. Then it sets the memory pool on the kernel command line and reboots once. The kubelet starts after the reboot, so the node joins with the pool in place. Use the Amazon Linux 2023 node image (`al2023@latest` in Karpenter).
+- **A label and a taint,** so only the Nitro worker pool lands there.
+
+```yaml title="karpenter-nitro.yaml"
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: aerolvm-firecracker-nitro
+spec:
+  template:
+    metadata:
+      labels: { aerolvm.io/pool: firecracker-nitro }
+    spec:
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nitro-workers }
+      taints: [{ key: aerolvm.io/pool, value: firecracker-nitro, effect: NoSchedule }]
+      expireAfter: Never
+      requirements:
+        - { key: node.kubernetes.io/instance-type, operator: In, values: [m7i.xlarge] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: aerolvm-nitro-workers
+spec:
+  amiSelectorTerms: [{ alias: al2023@latest }]
+  role: <karpenter-node-role>
+  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: <cluster-name> } }]
+  securityGroupSelectorTerms: [{ tags: { karpenter.sh/discovery: <cluster-name> } }]
+  metadataOptions:
+    httpTokens: required
+    httpPutResponseHopLimit: 1
+  enclaveOptions: { enabled: true }
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="//"
+
+    --//
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    # Paste nitro-node.sh here, indented like this line,
+    # with __AEROLVM_NITRO_MEMPOOL__ replaced by your pool size, such as 6G@0.
+
+    --//--
+```
+
+The rest of the [Karpenter setup](/kubernetes/production/#karpenter) is the same as for any worker pool. The script also loads `br_netfilter`, so on these machines it replaces the [production install's user data](/kubernetes/production/#load-br_netfilter-on-eks). Karpenter 1.15.1 has `enclaveOptions`.
+
+### The Helm values
+
+Turn on Firecracker with the Nitro backend, and give the Nitro machines a worker pool:
+
+```yaml title="values-nitro.yaml"
+worker:
+  firecracker:
+    enabled: true
+    backend: nitro
+cluster:
+  workerPools:
+    - name: firecracker-nitro
+      runtimes: [gvisor, firecracker-nitro]
+      nodeSelector: { aerolvm.io/pool: firecracker-nitro }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 4, memoryGiB: 16 }
+      minWorkers: 3
+      maxWorkers: 6
+      headroomPercent: 15
+      provisioner: karpenter
+      maxMachineAge: 720h
+```
+
+In cluster mode, the `worker.firecracker` settings are one for every worker pool. So with the Nitro backend on, every pool must run on Nitro machines. Put gVisor in the same pool, as above, instead of in a pool of its own. See [Helm values](/kubernetes/values/) for every setting.
+
+### Check that it worked
+
+```bash title="Your machine"
+# The Nitro nodes, with their label.
+kubectl get nodes -l aerolvm.io/pool=firecracker-nitro
+
+# AerolVM's runtimes: firecracker-nitro should be available, backend nitro.
+aerolvm get runtimes
+```
+
+Each Nitro worker checks its machine before it starts. If something is missing, the worker's state is `Failed`, and `kubectl -n aerolvm-system get aerolnode <name> -o jsonpath='{.status.reason}'` says which check failed:
+
+| Check | What it means | Fix |
+|---|---|---|
+| `nitro enclaves` | The machine was launched without Nitro Enclaves. | Turn on `enclaveOptions` (or the launch template's `EnclaveOptions`) and replace the machine. |
+| `nitro memory pool` | No memory is set aside for Nitro VMs. | Use `nitro-node.sh` as user data, with a pool size in it, and replace the machine. |
+| `nitro kernel` | The kernel has no Nitro Sandboxes driver. | Use the Amazon Linux 2023 node image with kernel 6.18.51-120.162 or later. |
+
+The script writes its own lines, starting `aerolvm-nitro:`, to the machine's serial console. Read them with `aws ec2 get-console-output --instance-id <id>`.
+
+<Aside type="note">
+`worker.firecracker.nitroMode` is `direct` by default. In direct mode the wall protects the machine and other sandboxes from code in the VM, as KVM does. The machine itself can still read the VM's memory, as with KVM. `confidential` also hides the VM's memory from the machine.
+</Aside>
+
+## Next steps
+
+- [Choose a runtime](/choose-isolation/): compare every runtime and pick one per sandbox.
+- [Firecracker sandboxes](/firecracker-sandbox/): the KVM runtime, with snapshots and templates.
+- [One-click EKS](/kubernetes/eks/): the stack and all its settings.
+- [Production install](/kubernetes/production/): AerolVM on your own EKS cluster.
