@@ -12,6 +12,14 @@ import (
 // guest's vsock CID. The TAP pool (internal/network/tap) hands slots out of
 // SQLite; GuestMAC is an optional host-neighbor override used by snapshot
 // restores whose guest NIC MAC is frozen in snapshot state.
+//
+// HostMAC is the MAC the host end of the TAP gets; empty leaves the one
+// the kernel (or udev) gives a new device. A VM restored from its own
+// stop snapshot remembers its gateway's MAC in its ARP cache, and the
+// host never ARPs for the guest (Ensure pins the guest's MAC), so the
+// guest learns a new one only when that cache entry times out: 15 to 45 s
+// and more with no answer to anything it sends (M2 (a), run
+// m2a-pod-1201b). The restore re-makes the TAP with the MAC it had.
 type Slot struct {
 	TapName  string
 	CIDR     string
@@ -19,6 +27,7 @@ type Slot struct {
 	GuestIP  string
 	VsockCID uint32
 	GuestMAC string
+	HostMAC  string
 }
 
 // NamePrefix starts every TAP device's name: fctap0, fctap1, ...

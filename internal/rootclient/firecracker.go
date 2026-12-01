@@ -37,12 +37,14 @@ func (c *Client) EnsureTap(ctx context.Context, name string) (*rootdpb.EnsureTap
 // 14b): the TAP's neighbor entry gets the MAC the snapshot froze, which
 // the helper works out from the snapshot's guest CID. An older helper,
 // whose handshake does not list the snapshot calls, would refuse the
-// field: it is not sent one (UnsupportedError).
-func (c *Client) EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32) (*rootdpb.EnsureTapResponse, error) {
+// field: it is not sent one (UnsupportedError). hostMAC, when not empty,
+// is the MAC the TAP's host end gets: a stopped VM's own, from its stop
+// (EnsureTapRequest.host_mac; a helper from before it ignores it).
+func (c *Client) EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32, hostMAC string) (*rootdpb.EnsureTapResponse, error) {
 	if err := c.Require(ctx, rootdpb.FeatureShareFirecrackerFiles); err != nil {
 		return nil, err
 	}
-	return call(ctx, c, rootdpb.FeatureEnsureTap, &rootdpb.EnsureTapRequest{Name: name, GuestCid: guestCID}, rootdpb.RootHelperClient.EnsureTap)
+	return call(ctx, c, rootdpb.FeatureEnsureTap, &rootdpb.EnsureTapRequest{Name: name, GuestCid: guestCID, HostMac: hostMAC}, rootdpb.RootHelperClient.EnsureTap)
 }
 
 // ShareFirecrackerFiles has the helper link files sandboxd put in a VM's

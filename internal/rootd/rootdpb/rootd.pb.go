@@ -4930,7 +4930,14 @@ type EnsureTapRequest struct {
 	// out from this CID for the TAP's neighbor entry. 0: the slot's own.
 	// The agent sends it only to a helper that lists
 	// ShareFirecrackerFiles.
-	GuestCid      uint32 `protobuf:"varint,2,opt,name=guest_cid,json=guestCid,proto3" json:"guest_cid,omitempty"`
+	GuestCid uint32 `protobuf:"varint,2,opt,name=guest_cid,json=guestCid,proto3" json:"guest_cid,omitempty"`
+	// The MAC the TAP's host end gets, when a stopped VM starts again from
+	// its own snapshot: the one its TAP had at the stop, which the saved
+	// memory holds in the guest's ARP cache as its gateway's. Empty: the
+	// kernel's. A locally administered unicast MAC, or the call is
+	// refused. A helper from before this field ignores it, and the TAP
+	// gets the kernel's MAC, as before.
+	HostMac       string `protobuf:"bytes,3,opt,name=host_mac,json=hostMac,proto3" json:"host_mac,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4977,6 +4984,13 @@ func (x *EnsureTapRequest) GetGuestCid() uint32 {
 		return x.GuestCid
 	}
 	return 0
+}
+
+func (x *EnsureTapRequest) GetHostMac() string {
+	if x != nil {
+		return x.HostMac
+	}
+	return ""
 }
 
 type EnsureTapResponse struct {
@@ -6368,10 +6382,11 @@ const file_rootd_proto_rawDesc = "" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1a.aerolvm.rootd.v1.HostKindR\x04kind\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x124\n" +
 	"\x06limits\x18\x03 \x01(\v2\x1c.aerolvm.rootd.v1.HostLimitsR\x06limits\"\x17\n" +
-	"\x15SetHostLimitsResponse\"C\n" +
+	"\x15SetHostLimitsResponse\"^\n" +
 	"\x10EnsureTapRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
-	"\tguest_cid\x18\x02 \x01(\rR\bguestCid\"x\n" +
+	"\tguest_cid\x18\x02 \x01(\rR\bguestCid\x12\x19\n" +
+	"\bhost_mac\x18\x03 \x01(\tR\ahostMac\"x\n" +
 	"\x11EnsureTapResponse\x12\x12\n" +
 	"\x04cidr\x18\x01 \x01(\tR\x04cidr\x12\x17\n" +
 	"\ahost_ip\x18\x02 \x01(\tR\x06hostIp\x12\x19\n" +

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/network/tap/taphost"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -48,7 +49,18 @@ type sandboxSnapshotManifest struct {
 	Cold       bool `json:"cold,omitempty"`
 	VcpuCount  int  `json:"vcpu_count,omitempty"`
 	MemSizeMib int  `json:"mem_size_mib,omitempty"`
+	// HostMAC is the MAC the host end of the VM's TAP had when it stopped.
+	// The saved memory holds it in the guest's ARP cache as its gateway's
+	// MAC, and Start makes the TAP again, which gets a new MAC unless it is
+	// given this one: the guest then sends every answer to a MAC nobody
+	// has until the cache entry times out (restoreSandboxSnapshot). Empty
+	// in manifests written before it, and when the stop could not read
+	// it: Start then leaves the MAC to the kernel, as before.
+	HostMAC string `json:"host_mac,omitempty"`
 }
+
+// readTapMAC reads a TAP's MAC (taphost.ReadMAC); tests swap it.
+var readTapMAC = taphost.ReadMAC
 
 // guestFlush is how the guest's freeze_fs before a Stop went.
 type guestFlush string
@@ -200,7 +212,13 @@ func (d *Driver) stopToSandboxSnapshot(ctx context.Context, sandboxID string) er
 		}
 	}()
 
-	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush); err != nil {
+	// While the TAP is still there: the MAC the guest knows its gateway by.
+	hostMAC, macErr := readTapMAC(slot.TapName)
+	if macErr != nil && d.logger != nil {
+		d.logger.Warn("firecracker stop: read the TAP's MAC failed; the next start leaves its MAC to the kernel",
+			"sandbox_id", sandboxID, "tap", slot.TapName, "error", macErr)
+	}
+	if err := d.writeSandboxSnapshot(ctx, sandboxID, handle, client, guestCID, flush, hostMAC); err != nil {
 		return err
 	}
 	if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
@@ -267,7 +285,7 @@ func isUnknownOp(err error) bool {
 	return errors.As(err, &rejected) && strings.Contains(rejected.msg, "unknown op")
 }
 
-func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush) error {
+func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, handle VMMHandle, client VMMClient, guestCID uint32, flush guestFlush, hostMAC string) error {
 	return d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(tmpDir string) (sandboxSnapshotManifest, []string, error) {
 		tmpMem := filepath.Join(tmpDir, sandboxSnapshotMemoryFileName)
 		tmpState := filepath.Join(tmpDir, sandboxSnapshotStateFileName)
@@ -290,6 +308,7 @@ func (d *Driver) writeSandboxSnapshot(ctx context.Context, sandboxID string, han
 			CreatedAt:        time.Now().UTC(),
 			GuestFlush:       flush,
 			NestedVirt:       d.vmNestedVirt(sandboxID),
+			HostMAC:          hostMAC,
 		}, []string{tmpMem, tmpState}, nil
 	})
 }
@@ -528,6 +547,22 @@ func (d *Driver) restoreSandboxSnapshot(ctx context.Context, sandboxID, toolboxT
 	hostSlot := *slot
 	if manifest.VsockCID >= 3 {
 		hostSlot.GuestMAC = macFromCID(manifest.VsockCID)
+	}
+	// The TAP is made again with the MAC it had at the stop: the restored
+	// guest's ARP cache names it as its gateway's, and the host never ARPs
+	// for the guest (its MAC is pinned), so a new MAC went unlearned for 15
+	// to 45 s and more; every host-to-guest connection waited that out (M2
+	// (a), run m2a-pod-1201b: half the first execs failed at 30 s, the rest
+	// took 15 s). A host whose udev gives each TAP name the same MAC never
+	// saw it; a pod's network namespace has no udev. One that cannot be
+	// used leaves the MAC to the kernel, as before.
+	if manifest.HostMAC != "" {
+		if mac, ok := taphost.ValidHostMAC(manifest.HostMAC); ok {
+			hostSlot.HostMAC = mac
+		} else if d.logger != nil {
+			d.logger.Warn("firecracker start: the stop's TAP MAC is not one a TAP takes; leaving the MAC to the kernel",
+				"sandbox_id", sandboxID, "host_mac", manifest.HostMAC)
+		}
 	}
 	if err := d.tapHost.Ensure(ctx, hostSlot); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: tap host ensure %s: %w", sandboxID, slot.TapName, err)

@@ -2401,14 +2401,22 @@ type firecrackerTapHostAdapter struct {
 }
 
 func (a *firecrackerTapHostAdapter) Ensure(ctx context.Context, slot fcruntime.TapSlot) error {
-	return a.inner.Ensure(ctx, tap.Slot{
+	return a.inner.Ensure(ctx, hostTapSlot(slot))
+}
+
+// hostTapSlot is the driver's slot as tap.Host takes it, every field
+// carried: a restore's HostMAC dropped here would make its TAP with a new
+// MAC its guest does not know (taphost.Slot.HostMAC).
+func hostTapSlot(slot fcruntime.TapSlot) tap.Slot {
+	return tap.Slot{
 		TapName:  slot.TapName,
 		CIDR:     slot.CIDR,
 		HostIP:   slot.HostIP,
 		GuestIP:  slot.GuestIP,
 		VsockCID: slot.VsockCID,
 		GuestMAC: slot.GuestMAC,
-	})
+		HostMAC:  slot.HostMAC,
+	}
 }
 
 func (a *firecrackerTapHostAdapter) Remove(ctx context.Context, tapName string) error {

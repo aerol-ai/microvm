@@ -329,6 +329,22 @@ func TestFirecrackerFilesCalls(t *testing.T) {
 		_, err := c.EnsureTap(ctx, &rootdpb.EnsureTapRequest{Name: "fctap5", GuestCid: cid})
 		wantRefusal(t, r, err, codes.InvalidArgument, string(rootpolicy.RuleTap))
 	}
+	// A stopped VM's start: its TAP's host end gets the MAC it had at the
+	// stop, the one its guest knows its gateway by; no other shape.
+	if _, err := c.EnsureTap(ctx, &rootdpb.EnsureTapRequest{Name: "fctap5", GuestCid: 77, HostMac: "06:F5:84:57:DE:5D"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := taps.ensured[len(taps.ensured)-1]; got.HostMAC != "06:f5:84:57:de:5d" || got.GuestMAC != taphost.MACFromCID(77) {
+		t.Fatalf("a stopped VM's TAP: %+v", got)
+	}
+	before := len(taps.ensured)
+	for _, mac := range []string{"01:00:5e:00:00:01", "00:16:3e:00:00:01", "not a mac"} {
+		_, err := c.EnsureTap(ctx, &rootdpb.EnsureTapRequest{Name: "fctap5", GuestCid: 77, HostMac: mac})
+		wantRefusal(t, r, err, codes.InvalidArgument, string(rootpolicy.RuleTap))
+	}
+	if len(taps.ensured) != before {
+		t.Fatalf("a refused host MAC still made the TAP: %+v", taps.ensured[before:])
+	}
 	// A helper with no Firecracker serves neither call.
 	none := rootdpb.NewRootHelperClient(newRig(t, nil).conn)
 	_, err = none.ShareFirecrackerFiles(ctx, &rootdpb.FirecrackerFilesRequest{Id: "sb-5", Names: []string{rootpolicy.FirecrackerMemory}})

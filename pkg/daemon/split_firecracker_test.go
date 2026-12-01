@@ -37,8 +37,8 @@ func (f *fakeFirecrackerHelper) MakeFilesystem(_ context.Context, id, name, sour
 	return f.err
 }
 
-func (f *fakeFirecrackerHelper) EnsureSnapshotTap(_ context.Context, name string, cid uint32) (*rootdpb.EnsureTapResponse, error) {
-	f.note("snaptap " + name + " " + fmtU(uint64(cid)))
+func (f *fakeFirecrackerHelper) EnsureSnapshotTap(_ context.Context, name string, cid uint32, hostMAC string) (*rootdpb.EnsureTapResponse, error) {
+	f.note("snaptap " + name + " " + fmtU(uint64(cid)) + " " + hostMAC)
 	return f.tap, f.err
 }
 
@@ -81,7 +81,7 @@ func TestSplitFirecracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A snapshot's TAP and its files (M1 PR 14b).
-	if snap, err := s.EnsureSnapshotTap(ctx, "fctap1", 9); err != nil || snap.GuestIP != "172.16.0.6" {
+	if snap, err := s.EnsureSnapshotTap(ctx, "fctap1", 9, "06:f5:84:57:de:5d"); err != nil || snap.GuestIP != "172.16.0.6" {
 		t.Fatalf("EnsureSnapshotTap = %+v %v", snap, err)
 	}
 	if err := s.ShareFirecrackerFiles(ctx, "sb-1", "snapshot.memory", "snapshot.state"); err != nil {
@@ -91,7 +91,7 @@ func TestSplitFirecracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"prepare-fc sb-1 rootfs.ext4", "spawn sb-1 0/0/0", "hold sb-1", "open sb-1", "stop sb-1", "tap fctap1",
-		"untap fctap1", "mkfs sb-1 overlay.ext4  0", "snaptap fctap1 9", "share sb-1 snapshot.memory,snapshot.state", "hand-out sb-1 rootfs.ext4"}
+		"untap fctap1", "mkfs sb-1 overlay.ext4  0", "snaptap fctap1 9 06:f5:84:57:de:5d", "share sb-1 snapshot.memory,snapshot.state", "hand-out sb-1 rootfs.ext4"}
 	if !slices.Equal(f.calls, want) {
 		t.Fatalf("calls\n got %v\nwant %v", f.calls, want)
 	}
@@ -110,7 +110,7 @@ func TestSplitFirecracker(t *testing.T) {
 	if _, err := s.EnsureTap(ctx, "fctap2"); err == nil {
 		t.Fatal("EnsureTap")
 	}
-	if _, err := s.EnsureSnapshotTap(ctx, "fctap2", 9); err == nil {
+	if _, err := s.EnsureSnapshotTap(ctx, "fctap2", 9, ""); err == nil {
 		t.Fatal("EnsureSnapshotTap")
 	}
 }

@@ -617,6 +617,18 @@ func TestFirecrackerTapHostAdapter_EnsureRemove(t *testing.T) {
 	}
 }
 
+// The adapter hands tap.Host every field of the driver's slot; a
+// restore's host MAC included.
+func TestHostTapSlotCarriesEveryField(t *testing.T) {
+	in := fcruntime.TapSlot{TapName: "fctap3", CIDR: "172.16.0.12/30", HostIP: "172.16.0.13", GuestIP: "172.16.0.14",
+		VsockCID: 6, GuestMAC: "02:00:00:00:00:03", HostMAC: "06:f5:84:57:de:5d"}
+	want := tap.Slot{TapName: "fctap3", CIDR: "172.16.0.12/30", HostIP: "172.16.0.13", GuestIP: "172.16.0.14",
+		VsockCID: 6, GuestMAC: "02:00:00:00:00:03", HostMAC: "06:f5:84:57:de:5d"}
+	if got := hostTapSlot(in); got != want {
+		t.Fatalf("hostTapSlot = %+v, want %+v", got, want)
+	}
+}
+
 // TestFirecrackerTemplateSnapshotterAdapter_Error: a bare driver with no TAP
 // pool registered fails the snapshot preconditions, so the adapter returns
 // the error from the driver.
