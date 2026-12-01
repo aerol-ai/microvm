@@ -251,6 +251,16 @@ worker:
   # user each VM runs as (any unused number; nothing logs in as it).
   firecracker:
     enabled: false
+    # warmPool.depth: how many VMs each worker keeps booted ahead for each
+    # template, paused and ready to hand out. A create that names a
+    # template_id then takes one instead of loading the template's
+    # snapshot: on an m8i.xlarge with nested virtualization, p50 75 ms
+    # against 88 ms, and 31 ms against 54 ms on a c5.metal (spike SP-A,
+    # plans/security-gaps-m1-m4.md §4.2). A waiting VM holds a TAP slot
+    # and little memory until it is handed out. 0 (the default) turns it
+    # off. Needs enabled: true.
+    warmPool:
+      depth: 0
     jailerUID: 990
   # External storage in a create's mounts (S3, NFS, SSHFS, rclone; docs page
   # "External storage"). sandboxd runs each mount's helper (mount-s3,
