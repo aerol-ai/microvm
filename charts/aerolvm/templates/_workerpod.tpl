@@ -656,6 +656,7 @@ containers:
       - { name: SB_JAILER_UID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
       - { name: SB_JAILER_GID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
       {{- end }}
+      {{- with include "aerolvm.firecrackerWarmPoolEnv" $root }}{{ . | nindent 6 }}{{ end }}
       # The runtime image's aerolvm-runsc restores a moved gVisor sandbox.
       - { name: SB_GVISOR_CHECKPOINT_MOVES, value: {{ $moves | quote }} }
       - { name: SB_CONTAINER_ENGINE, value: containerd }

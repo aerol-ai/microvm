@@ -822,6 +822,7 @@ say "built and installed in $(( $(date +%s) - t0 ))s"
 [ "$proof" = externalca ] && { proof_externalca; proof_externalca_policy; finish; }
 [ "$proof" = mount ] && { . integration-tests/k8s/fckind/mount.sh; proof_mount; finish; }
 [ "$proof" = review ] && { . integration-tests/k8s/fckind/review.sh; proof_review; finish; }
+[ "$proof" = spa ] && { . integration-tests/k8s/fckind/spa.sh; proof_spa; finish; }
 # A proof that stops part way (bash drops the rest of a command on an
 # expansion error) must not run on into the pod proof below.
 [ "$proof" = pod ] || { say "the $proof proof stopped part way"; finish; }

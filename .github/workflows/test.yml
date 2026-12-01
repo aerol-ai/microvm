@@ -178,6 +178,10 @@ jobs:
               # release job that builds them.
               - 'packaging/images/**'
               - '.github/workflows/release.yml'
+              # guest_kernel_test.go checks the Nitro guest kernel's pins,
+              # its build script and the workflow that builds it.
+              - 'packaging/guest-kernel/**'
+              - '.github/workflows/guest-kernel.yml'
               # caddy_version_test checks the plugin's Caddy pin.
               - 'caddymod/go.mod'
               # chart_values_docs_test checks the Helm values page names

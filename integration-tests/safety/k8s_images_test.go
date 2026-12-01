@@ -64,15 +64,18 @@ func TestKubernetesImagePins(t *testing.T) {
 			}
 		}
 	}
-	// The Nitro guest kernel is amd64 only (versions.env says why), with
-	// its build config, from a named CI build.
-	for _, key := range []string{"FIRECRACKER_NITRO_KERNEL_SHA256_AMD64", "FIRECRACKER_NITRO_KERNEL_CONFIG_SHA256_AMD64"} {
-		if !sha256Hex.MatchString(pins[key]) {
-			t.Errorf("%s = %q, want a sha256 hash", key, pins[key])
+	// The Nitro guest kernel is AerolVM's own build, pinned in
+	// packaging/guest-kernel/nitro.env (guest_kernel_test.go), not here.
+	for key := range pins {
+		if strings.HasPrefix(key, "FIRECRACKER_NITRO_KERNEL_") {
+			t.Errorf("versions.env pins %s: the Nitro guest kernel's pin lives in packaging/guest-kernel/nitro.env", key)
 		}
 	}
-	if pins["FIRECRACKER_NITRO_KERNEL_CI_PREFIX"] == "" || pins["FIRECRACKER_NITRO_KERNEL_VERSION"] == "" {
-		t.Error("the Nitro guest kernel names no CI build or version")
+	// build-images.sh passes these two nitro.env lines as build args too.
+	for key, value := range readGuestKernelEnv(t) {
+		if key == "NITRO_KERNEL_SHA256_X86_64" || key == "NITRO_KERNEL_CONFIG_SHA256_X86_64" {
+			pins[key] = value
+		}
 	}
 	argRE := regexp.MustCompile(`(?m)^ARG ([A-Z0-9_]+)`)
 	fromRE := regexp.MustCompile(`(?m)^FROM (\S+)`)
@@ -99,7 +102,7 @@ func TestKubernetesImagePins(t *testing.T) {
 			case "TARGETARCH", "VERSION", "REVISION":
 			default:
 				if _, ok := pins[arg]; !ok {
-					t.Errorf("%s: ARG %s is not pinned in versions.env", file, arg)
+					t.Errorf("%s: ARG %s is not pinned in versions.env (or nitro.env's kernel pins)", file, arg)
 				}
 			}
 		}
@@ -155,7 +158,7 @@ func TestImagesCarryTheRootHelperAndItsTools(t *testing.T) {
 		return string(raw)
 	}
 	images := job(read(".github", "workflows", "release.yml"), "images")
-	for _, want := range []string{"needs: [build, sign-rootd]\n", "pattern: dist-rootd-*\n"} {
+	for _, want := range []string{"needs: [build, sign-rootd, guest-kernel]\n", "pattern: dist-rootd-*\n"} {
 		if !strings.Contains(images, want) {
 			t.Errorf("release.yml's images job lacks %q", want)
 		}

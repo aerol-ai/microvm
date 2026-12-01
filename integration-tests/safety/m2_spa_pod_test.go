@@ -1,0 +1,270 @@
+package safety
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"errors"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// spa-pod.sh (k8s/m2) runs spike SP-A's bench from a Job inside a
+// Kubernetes cluster: fckind's spa proof on kind (spa.sh's pod-m8i leg) and,
+// by hand, on the one-click EKS stack with NestedVirtSandboxes on (M2 (a),
+// plans/security-gaps-m1-m4.md §4.4). These run it against a fake kubectl:
+// what it applies, that the admin token never reaches its output, that it
+// passes only on two passing verdicts, and that it always deletes its
+// namespace. No cluster, no network.
+
+const spaPodToken = "the-admin-token-value"
+
+type spaPodRun struct {
+	out, calls, applied string
+	code                int
+}
+
+func runSPAPod(t *testing.T, jobState, logs string, args ...string) spaPodRun {
+	t.Helper()
+	needTools(t, "python3")
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logsPath := filepath.Join(dir, "logs")
+	if err := os.WriteFile(logsPath, []byte(logs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := `#!/usr/bin/env bash
+echo "$*" >>"$OUT/calls"
+case " $* " in
+  *" apply -f - "*) { cat; echo "---"; } >>"$OUT/applied" ;;
+  *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: x\n' ;;
+  *" create configmap "*) printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: spa-bench\n' ;;
+  *" get secret "*) printf '{"data": {"SB_PAT_TOKEN": "%s"}}' "$TOKEN_B64" ;;
+  *" get job "*) printf '%s' "$JOB_STATE" ;;
+  *" get pods "*) printf 'node-1' ;;
+  *" logs "*) cat "$LOGS" ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// sleep: the wait loop's pauses.
+	if err := os.WriteFile(filepath.Join(bin, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", append([]string{k8sFile(t, "m2", "spa-pod.sh")}, args...)...)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"OUT="+dir, "LOGS="+logsPath, "JOB_STATE="+jobState,
+		"TOKEN_B64="+base64.StdEncoding.EncodeToString([]byte(spaPodToken)), "KUBECTL=kubectl --context kind-aerolvm")
+	out, err := cmd.CombinedOutput()
+	run := spaPodRun{out: string(out)}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		run.code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "calls"))
+	applied, _ := os.ReadFile(filepath.Join(dir, "applied"))
+	run.calls, run.applied = string(calls), string(applied)
+	return run
+}
+
+var spaPodArgs = []string{"--api", "http://aerolvm-gateway.aerolvm-system:21212", "--token", "aerolvm-system/aerolvm-admin/SB_PAT_TOKEN", "--leg", "eks-m8i"}
+
+const spaPodPass = "noise\nSPA cold create: p50 1500 ms\n" +
+	"SPA VERDICT pause/resume: busy 40 of 40 intact (0 lost); idle 20 of 20 intact (0 lost) (go: every cycle intact) -> PASS\n" +
+	"SPA VERDICT warm create p50 75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\n"
+
+func TestSPAPodRunsTheBenchInAJob(t *testing.T) {
+	run := runSPAPod(t, "1/", spaPodPass, spaPodArgs...)
+	if run.code != 0 || !strings.Contains(run.out, "SPA-POD PASS: 2 verdicts, all PASS") {
+		t.Fatalf("exit %d\n%s", run.code, run.out)
+	}
+	if !strings.Contains(run.out, "SPA VERDICT warm create p50 75.0 ms") || strings.Contains(run.out, "noise") {
+		t.Errorf("want the bench's SPA lines and nothing else of its log:\n%s", run.out)
+	}
+	for _, l := range strings.Split(strings.TrimSpace(run.calls), "\n") {
+		if !strings.HasPrefix(l, "--context kind-aerolvm ") {
+			t.Errorf("a kubectl call without KUBECTL's context: %q", l)
+		}
+	}
+	if !strings.HasSuffix(strings.TrimSpace(run.calls), "delete namespace aerolvm-spa --ignore-not-found --wait=false") {
+		t.Errorf("the namespace is not deleted at the end:\n%s", run.calls)
+	}
+	if strings.Contains(run.out, spaPodToken) || strings.Contains(run.out, base64.StdEncoding.EncodeToString([]byte(spaPodToken))) {
+		t.Fatal("the admin token reached the output")
+	}
+
+	var secret, job map[string]any
+	for _, doc := range strings.Split(run.applied, "\n---\n") {
+		var m map[string]any
+		if err := yaml.Unmarshal([]byte(doc), &m); err != nil {
+			t.Fatalf("applied something that is not YAML: %v\n%s", err, doc)
+		}
+		switch m["kind"] {
+		case "Secret":
+			secret = m
+		case "Job":
+			job = m
+		}
+	}
+	if secret == nil || job == nil {
+		t.Fatalf("applied no Secret or no Job:\n%s", run.applied)
+	}
+	if at(secret, "data", "pat") != base64.StdEncoding.EncodeToString([]byte(spaPodToken)) || at(secret, "metadata", "namespace") != "aerolvm-spa" {
+		t.Errorf("the token's copy is %v", secret)
+	}
+	pod := at(job, "spec", "template", "spec").(map[string]any)
+	if at(job, "spec", "backoffLimit") != 0 || at(job, "spec", "activeDeadlineSeconds") != 5400 {
+		t.Errorf("the Job retries or has no deadline: %v", at(job, "spec"))
+	}
+	if pod["automountServiceAccountToken"] != false || pod["hostNetwork"] != nil || at(pod, "securityContext", "runAsNonRoot") != true {
+		t.Errorf("the bench pod is not a plain unprivileged pod: %v", pod)
+	}
+	c := pod["containers"].([]any)[0].(map[string]any)
+	if at(c, "securityContext", "allowPrivilegeEscalation") != false || at(c, "securityContext", "readOnlyRootFilesystem") != true {
+		t.Errorf("the bench container's securityContext is %v", c["securityContext"])
+	}
+	cmd := strings.Join(func() []string {
+		var s []string
+		for _, a := range c["command"].([]any) {
+			s = append(s, a.(string))
+		}
+		return s
+	}(), " ")
+	for _, w := range []string{"spa-bench.py base --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat",
+		"spa-bench.py warm --samples 20 --cycles 40 --idle-cycles 20 --leg eks-m8i --pat-file /token/pat --depth 4"} {
+		if !strings.Contains(cmd, w) {
+			t.Errorf("the bench command lacks %q:\n%s", w, cmd)
+		}
+	}
+	if !strings.Contains(run.applied, "{ name: SPA_API, value: \"http://aerolvm-gateway.aerolvm-system:21212\" }") {
+		t.Errorf("the bench does not reach the API given:\n%s", run.applied)
+	}
+}
+
+func TestSPAPodFailsUnlessEveryVerdictPasses(t *testing.T) {
+	for name, tc := range map[string]struct{ state, logs, want string }{
+		"a failed verdict": {"1/", strings.Replace(spaPodPass, "75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS", "140.0 ms over 20 hits of 20 (go: under 100 ms) -> FAIL", 1), "SPA-POD FAIL: 2 verdicts, 1 not PASS"},
+		"one verdict":      {"1/", "SPA VERDICT pause/resume: ... -> PASS\n", "SPA-POD FAIL: 1 verdicts, 0 not PASS"},
+		"the Job failed":   {"/1", "", "SPA-POD the bench printed no SPA lines"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := runSPAPod(t, tc.state, tc.logs, spaPodArgs...)
+			if run.code != 1 || !strings.Contains(run.out, tc.want) {
+				t.Fatalf("exit %d (want 1), want %q:\n%s", run.code, tc.want, run.out)
+			}
+			if !strings.Contains(run.calls, "delete namespace aerolvm-spa") {
+				t.Error("the namespace is not deleted after a failed run")
+			}
+		})
+	}
+}
+
+func TestSPAPodRejectsBadInput(t *testing.T) {
+	for _, args := range [][]string{
+		{"--api", "aerolvm:21212", "--token", "a/b/c"},
+		{"--api", "http://x; rm -rf /", "--token", "a/b/c"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--samples", "ten"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--leg", "Bad Leg"},
+		{"--api", "http://aerolvm:21212", "--token", "a/b/c", "--bogus", "1"},
+	} {
+		run := runSPAPod(t, "1/", spaPodPass, args...)
+		if run.code != 2 || run.calls != "" {
+			t.Errorf("%v: exit %d (want 2), kubectl calls %q\n%s", args, run.code, run.calls, run.out)
+		}
+	}
+}
+
+// fckind's spa proof turns on Firecracker and its warm pool through the
+// chart's own settings and runs spa-pod.sh against the worker pod; spa.sh's
+// pod-m8i leg runs that proof, and verdict.py reads its FCK SPA lines.
+func TestSPAPodLegIsWired(t *testing.T) {
+	for file, wants := range map[string][]string{
+		"userdata.sh": {`[ "$proof" = spa ] && { . integration-tests/k8s/fckind/spa.sh; proof_spa; finish; }`},
+		"spa.sh": {
+			"--set worker.firecracker.enabled=true --set worker.firecracker.warmPool.depth=4",
+			"bash integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm.aerolvm:21212",
+			"--token aerolvm/aerolvm-api-token/SB_PAT_TOKEN",
+			"rc=${PIPESTATUS[0]}",
+		},
+	} {
+		b, err := os.ReadFile(k8sFile(t, "fckind", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range wants {
+			if !strings.Contains(string(b), w) {
+				t.Errorf("fckind/%s lacks %q", file, w)
+			}
+		}
+		if out, err := exec.Command("bash", "-n", k8sFile(t, "fckind", file)).CombinedOutput(); err != nil {
+			t.Errorf("bash -n fckind/%s: %v\n%s", file, err, out)
+		}
+	}
+	needTools(t, "python3")
+	for name, tc := range map[string]struct {
+		lines string
+		want  string
+	}{
+		"go": {"FCK SPA VERDICT pause/resume: busy 40 of 40 intact (0 lost); idle 20 of 20 intact (0 lost) (go: every cycle intact) -> PASS\n" +
+			"FCK SPA VERDICT warm create p50 70.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\nFCK DONE\n", "VERDICT SP-A: go"},
+		"no go": {"FCK SPA VERDICT pause/resume: busy 39 of 40 intact (1 lost); idle 20 of 20 intact (0 lost) (go: every cycle intact) -> FAIL\n" +
+			"FCK SPA VERDICT warm create p50 70.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\nFCK DONE\n", "VERDICT SP-A: NO GO"},
+		"unfinished": {"FCK SPA VERDICT pause/resume: ... -> PASS\n", "VERDICT SP-A: NO GO"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			if err := os.WriteFile(filepath.Join(state, "pod-m8i.txt"), []byte(tc.lines), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			out, _ := exec.Command("python3", "-I", k8sFile(t, "m2", "verdict.py"), state).CombinedOutput()
+			if !strings.Contains(string(out), tc.want) {
+				t.Fatalf("verdict.py: want %q\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+// EC2 takes at most 16 KB of user data, and fckind's goes gzipped (as
+// launch.py and fckind.sh send it), with a presigned link in it: about
+// 1.6 KB, most of it a session token that does not compress. At that size
+// it came to about 15.8 KB before the spa proof, which is why that proof
+// is a file of its own (fckind/spa.sh), sourced from the source tree.
+func TestFckindUserDataFitsEC2(t *testing.T) {
+	raw, err := os.ReadFile(k8sFile(t, "fckind", "userdata.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := make([]byte, 1100)
+	rand.New(rand.NewSource(1)).Read(token)
+	link := "https://aerol-itest-artifacts-123456789012.s3.us-east-1.amazonaws.com/builds/fckind/src.tgz?X-Amz-Security-Token=" +
+		base64.URLEncoding.EncodeToString(token)
+	rendered := strings.NewReplacer("@SRC_URL@", link, "@SRC_SHA@", strings.Repeat("0", 64), "@PROOF@", "spa").Replace(string(raw))
+	var buf bytes.Buffer
+	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(rendered)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() > 16384 {
+		t.Fatalf("fckind's user data is %d bytes gzipped; EC2 takes 16384", buf.Len())
+	}
+}

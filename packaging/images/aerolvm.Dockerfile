@@ -42,10 +42,8 @@ ARG FIRECRACKER_KERNEL_CONFIG_SHA256_ARM64
 ARG FIRECRACKER_NITRO_VERSION
 ARG FIRECRACKER_NITRO_SHA256_AMD64
 ARG FIRECRACKER_NITRO_SHA256_ARM64
-ARG FIRECRACKER_NITRO_KERNEL_CI_PREFIX
-ARG FIRECRACKER_NITRO_KERNEL_VERSION
-ARG FIRECRACKER_NITRO_KERNEL_SHA256_AMD64
-ARG FIRECRACKER_NITRO_KERNEL_CONFIG_SHA256_AMD64
+ARG NITRO_KERNEL_SHA256_X86_64
+ARG NITRO_KERNEL_CONFIG_SHA256_X86_64
 ARG GVISOR_RELEASE
 ARG GVISOR_SHA512_AMD64
 ARG GVISOR_SHA512_ARM64
@@ -94,8 +92,8 @@ RUN set -eu; \
     get /out/fc/vmlinux "$kernel" "$k"; \
     get /out/fc/vmlinux.config "$kernel.config" "$kc"
 # The Nitro backend's set, in a folder of its own (versions.env says why).
-# amd64 only: there is no aarch64 EFI guest kernel to pin yet, and a Nitro
-# pool on arm64 then fails its health check on the missing kernel.
+# amd64 only: the guest kernel below is x86_64 only, and a Nitro pool on
+# arm64 then fails its health check on the missing kernel.
 RUN set -eu; \
     mkdir -p /out/fc-nitro; \
     [ "$TARGETARCH" = amd64 ] || exit 0; \
@@ -103,10 +101,7 @@ RUN set -eu; \
     get fcn.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/${FIRECRACKER_NITRO_VERSION}/firecracker-${FIRECRACKER_NITRO_VERSION}-x86_64.tgz" "$FIRECRACKER_NITRO_SHA256_AMD64"; \
     tar -xzf fcn.tgz; \
     install -m 0755 "release-${FIRECRACKER_NITRO_VERSION}-x86_64/firecracker-${FIRECRACKER_NITRO_VERSION}-x86_64" /out/fc-nitro/firecracker; \
-    install -m 0755 "release-${FIRECRACKER_NITRO_VERSION}-x86_64/jailer-${FIRECRACKER_NITRO_VERSION}-x86_64" /out/fc-nitro/jailer; \
-    ci="https://s3.amazonaws.com/spec.ccfc.min/${FIRECRACKER_NITRO_KERNEL_CI_PREFIX}/x86_64"; \
-    get /out/fc-nitro/bzImage "$ci/bzImage-${FIRECRACKER_NITRO_KERNEL_VERSION}" "$FIRECRACKER_NITRO_KERNEL_SHA256_AMD64"; \
-    get /out/fc-nitro/bzImage.config "$ci/vmlinux-${FIRECRACKER_NITRO_KERNEL_VERSION}.config" "$FIRECRACKER_NITRO_KERNEL_CONFIG_SHA256_AMD64"
+    install -m 0755 "release-${FIRECRACKER_NITRO_VERSION}-x86_64/jailer-${FIRECRACKER_NITRO_VERSION}-x86_64" /out/fc-nitro/jailer
 # runsc, the runtime image's release: sandboxd saves a gVisor sandbox with
 # `runsc checkpoint` when a decommission moves it (C21), as the shim has no
 # checkpoint of its own.
@@ -133,6 +128,20 @@ RUN set -eu; \
     curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 -o /out/mount-s3.deb \
       "https://s3.amazonaws.com/mountpoint-s3-release/${MOUNTPOINT_S3_VERSION}/${m}/mount-s3-${MOUNTPOINT_S3_VERSION}-${m}.deb"; \
     echo "$ms  /out/mount-s3.deb" | sha256sum -c --quiet -
+# The Nitro guest kernel: AerolVM's own reproducible build
+# (packaging/guest-kernel). A release hands it in from its guest-kernel job
+# (scripts/build-images.sh puts it in <arch>/nitro-guest-kernel/), and it
+# goes in only with the SHA-256 pinned in packaging/guest-kernel/nitro.env;
+# an empty pin fails the check. The [l] makes the copy optional: an image
+# built without the kernel (make k8s-dev, the harness's own builds) has
+# none, and a Nitro pool on it fails its health check, as on arm64.
+COPY ${TARGETARCH}/nitro-guest-kerne[l]/ /nitro-guest-kernel/
+RUN set -eu; \
+    [ -e /nitro-guest-kernel/bzImage ] || exit 0; \
+    [ "$TARGETARCH" = amd64 ] || { echo "the Nitro guest kernel is x86_64 only" >&2; exit 1; }; \
+    echo "${NITRO_KERNEL_SHA256_X86_64}  /nitro-guest-kernel/bzImage" | sha256sum -c --quiet -; \
+    echo "${NITRO_KERNEL_CONFIG_SHA256_X86_64}  /nitro-guest-kernel/bzImage.config" | sha256sum -c --quiet -; \
+    install -m 0644 /nitro-guest-kernel/bzImage /nitro-guest-kernel/bzImage.config /out/fc-nitro/
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG TARGETARCH
@@ -173,7 +182,7 @@ COPY --from=fetch /out/fc/firecracker /out/fc/jailer /out/runsc /usr/local/bin/
 # hide it: the chart points SB_FIRECRACKER_KERNEL here.
 COPY --from=fetch /out/fc/vmlinux /out/fc/vmlinux.config /opt/aerolvm/firecracker/
 # The Nitro backend's Firecracker, jailer and guest kernel; the chart points
-# a nitro pool here (empty on arm64).
+# a nitro pool here (empty on arm64, and no kernel when the build had none).
 COPY --from=fetch /out/fc-nitro/ /opt/aerolvm/firecracker-nitro/
 COPY ${TARGETARCH}/sandboxd ${TARGETARCH}/toolboxd /usr/local/bin/
 # The root helper and, for a signed release, aerolvm-rootd.manifest and

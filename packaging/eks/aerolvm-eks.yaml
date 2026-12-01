@@ -35,6 +35,8 @@ Metadata:
         Parameters: [NitroSandboxes, NitroMemoryPoolGiB]
       - Label: { default: Access }
         Parameters: [ApiAccessCidr, AdminPrincipalArn]
+      - Label: { default: Firecracker VMs with nested virtualization (optional) }
+        Parameters: [NestedVirtSandboxes]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -47,6 +49,7 @@ Metadata:
       NitroMemoryPoolGiB: { default: Memory for Nitro VMs per machine (GiB) }
       ApiAccessCidr: { default: Who may reach the Kubernetes API }
       AdminPrincipalArn: { default: Another cluster admin (optional) }
+      NestedVirtSandboxes: { default: Firecracker VMs with nested virtualization }
 
 Parameters:
   Zones:
@@ -120,6 +123,28 @@ Parameters:
     Default: ""
     AllowedPattern: '^$|^arn:aws[a-z-]*:iam::[0-9]{12}:(role|user)/.+$'
     Description: An IAM role or user that also gets cluster admin, such as your team's SSO role. The identity that creates the stack always gets it.
+  # M2 (a) (plans/security-gaps-m1-m4.md §4.4): the worker machines launch
+  # with nested virtualization on, so each has KVM and also runs Firecracker
+  # VMs, the runtime firecracker, next to gVisor. In cluster mode the
+  # Firecracker settings are one for every worker, so all workers become
+  # these machines: one pool, firecracker-kvm, that runs both runtimes.
+  NestedVirtSandboxes:
+    Type: String
+    Default: Disabled
+    AllowedValues: [Disabled, Enabled]
+    Description: >-
+      Enabled: every worker machine is the m8i of the size you chose (the
+      same CPUs and memory, about 5% more per hour), launched with nested
+      virtualization on, and also runs Firecracker VMs (runtime firecracker)
+      next to gVisor sandboxes, with a warm pool for fast starts from a
+      template. It needs an AerolVM release newer than 0.7.7. Choose it when
+      you create the stack: changing it later replaces every worker machine.
+
+Rules:
+  OneFirecrackerBackend:
+    Assertions:
+      - Assert: !Not [!And [!Equals [!Ref NitroSandboxes, Enabled], !Equals [!Ref NestedVirtSandboxes, Enabled]]]
+        AssertDescription: NitroSandboxes and NestedVirtSandboxes cannot both be Enabled. Each makes the worker pool run Firecracker on a different backend; turn one off.
 
 Conditions:
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, ""]]
@@ -962,6 +987,93 @@ Resources:
                     return 1
                   }
 
+                  # Firecracker VMs with nested virtualization (NestedVirtSandboxes Enabled,
+                  # plans/security-gaps-m1-m4.md §4.4). The worker machines are the m8i of
+                  # the chosen size, the type spike SP-A measured, launched with nested
+                  # virtualization on, so each has KVM and runs Firecracker as on metal.
+                  # Karpenter 1.15.1's EC2NodeClass sets it (cpuOptions), and keeps to
+                  # machine types that have it. The rest is the gVisor workers' EC2NodeClass
+                  # and NodePool, with kvm_intel loaded at boot as well. The label and taint
+                  # keep every pod but the firecracker-kvm worker pool's off these machines.
+                  nested_workers() {
+                    local itype="m8i.${WORKER_INSTANCE_TYPE#*.}"
+                    cat <<EOF
+                  apiVersion: karpenter.k8s.aws/v1
+                  kind: EC2NodeClass
+                  metadata:
+                    name: aerolvm-nested-workers
+                  spec:
+                    amiSelectorTerms: [{ alias: al2023@latest }]
+                    role: ${NODE_ROLE}
+                    subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: ${CLUSTER_NAME} } }]
+                    securityGroupSelectorTerms: [{ id: ${CLUSTER_SECURITY_GROUP} }]
+                    metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+                    cpuOptions: { nestedVirtualization: enabled }
+                    blockDeviceMappings:
+                      - deviceName: /dev/xvda
+                        ebs: { volumeSize: ${WORKER_DISK_GIB}Gi, volumeType: gp3, encrypted: true }
+                    tags: { aerolvm.io/stack: ${CLUSTER_NAME} }
+                    userData: |
+                      MIME-Version: 1.0
+                      Content-Type: multipart/mixed; boundary="//"
+
+                      --//
+                      Content-Type: text/x-shellscript; charset="us-ascii"
+
+                      #!/bin/bash
+                      printf 'br_netfilter\nkvm_intel\n' > /etc/modules-load.d/aerolvm.conf
+                      modprobe br_netfilter
+                      modprobe kvm_intel
+
+                      --//--
+                  ---
+                  apiVersion: karpenter.sh/v1
+                  kind: NodePool
+                  metadata:
+                    name: aerolvm-firecracker-kvm
+                  spec:
+                    template:
+                      metadata:
+                        labels: { aerolvm.io/pool: firecracker-kvm }
+                      spec:
+                        nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-nested-workers }
+                        taints: [{ key: aerolvm.io/pool, value: firecracker-kvm, effect: NoSchedule }]
+                        expireAfter: Never
+                        requirements:
+                          - { key: node.kubernetes.io/instance-type, operator: In, values: [${itype}] }
+                          - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+                    disruption:
+                      consolidationPolicy: WhenEmpty
+                      consolidateAfter: 5m
+                  EOF
+                  }
+
+                  # nested_values: the chart values NestedVirtSandboxes adds. Firecracker on,
+                  # with the warm VM pool (4 per template; SP-A: warm create p50 75 ms on an
+                  # m8i.xlarge), and one worker pool on the machines above that runs both
+                  # gVisor and Firecracker. Helm takes this workerPools list in place of the
+                  # stack's own.
+                  nested_values() {
+                    cat <<EOF
+                  worker:
+                    firecracker:
+                      enabled: true
+                      warmPool: { depth: 4 }
+                  cluster:
+                    workerPools:
+                      - name: firecracker-kvm
+                        runtimes: [gvisor, firecracker]
+                        nodeSelector: { aerolvm.io/pool: firecracker-kvm }
+                        tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB} }
+                        minWorkers: 3
+                        maxWorkers: ${MAX_WORKERS}
+                        headroomPercent: 15
+                        provisioner: karpenter
+                        maxMachineAge: 720h
+                  EOF
+                  }
+
                   connect() {
                     # Returns 1 on failure: remove_aerolvm calls it inside an if, where set -e is off.
                     aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION" >/dev/null || return 1
@@ -1207,6 +1319,13 @@ Resources:
                     # replaces machines itself (maxMachineAge), moving sandboxes first.
                     # The user data loads br_netfilter, which AL2023 does not load and
                     # without which the worker refuses to start.
+                    # NitroSandboxes and NestedVirtSandboxes each make the one worker pool run
+                    # Firecracker on a different backend; a stack takes one or neither. The
+                    # template's Rules refuse it first; this covers an update that skips them.
+                    if [ "$NITRO_SANDBOXES" = Enabled ] && [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then
+                      STEP="checking the options (NitroSandboxes and NestedVirtSandboxes cannot both be Enabled; turn one off)"
+                      exit 1
+                    fi
                     if [ "$NITRO_SANDBOXES" = Enabled ]; then
                       # Before any Nitro machine is bought: a release whose chart has no
                       # Nitro worker pools would start KVM workers there, and each would
@@ -1299,6 +1418,9 @@ Resources:
                         provisioner: karpenter
                         maxMachineAge: 720h
                   EOF
+                    # The stack's values, then the Nitro pool's, then the nested pool's:
+                    # each later file's workerPools list replaces the one before. At most one
+                    # of the two options is on (checked before any worker NodePool).
                     # NitroSandboxes: every worker runs Firecracker on Nitro too, in one
                     # pool on the Nitro machines. A second values file: helm takes its
                     # workerPools list in place of the first's.
@@ -1324,8 +1446,26 @@ Resources:
                   EOF
                       nitro_values=(-f /tmp/values-nitro.yaml)
                     fi
+                    # NestedVirtSandboxes: every worker runs Firecracker too, in one pool on
+                    # the nested-virtualization machines. The gVisor NodePool above stays and
+                    # buys nothing: no worker pool asks for its machines.
+                    local nested_args=() probe_runtimes=gvisor
+                    if [ "${NESTED_VIRT_SANDBOXES:-Disabled}" = Enabled ]; then
+                      # Before any such machine is bought. A release whose chart has no
+                      # worker.firecracker.warmPool is older than the fixes that keep paused
+                      # VMs whole on these machines (vsock redial, toolboxd logging).
+                      STEP="checking that AerolVM ${AEROLVM_VERSION} has Firecracker with nested virtualization (NestedVirtSandboxes needs a newer release)"
+                      helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values-nested.yaml
+                      grep -Eq '^    warmPool:' /tmp/chart-values-nested.yaml
+                      STEP="adding the nested-virtualization worker NodePool"
+                      nested_workers | kubectl apply -f -
+                      nested_values >/tmp/values-nested.yaml
+                      nested_args=(-f /tmp/values-nested.yaml)
+                      # aerolvm k8s verify then also probes the walls from a Firecracker VM.
+                      probe_runtimes=gvisor,firecracker
+                    fi
                     helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
-                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${nitro_values[@]+"${nitro_values[@]}"} --wait --timeout 10m
+                      --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
 
                     STEP="waiting for the AerolVM cluster to be Ready"
                     kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
@@ -1373,7 +1513,7 @@ Resources:
                     STEP="checking the install with aerolvm k8s verify"
                     local verify="passed"
                     if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers \
-                      --skip-signatures --probe-runtimes gvisor --probe-image "$PROBE_IMAGE"; then
+                      --skip-signatures --probe-runtimes "$probe_runtimes" --probe-image "$PROBE_IMAGE"; then
                       verify="failed: read the installer log (log group ${LOG_GROUP})"
                     fi
 
@@ -1619,6 +1759,7 @@ Resources:
       # Bump to re-run the installer on stacks updated to this template.
       INSTALLER_REVISION: "1"
       AEROLVM_VERSION: !Ref AerolvmVersion
+      NESTED_VIRT_SANDBOXES: !Ref NestedVirtSandboxes
       ZONES: !Join [",", [!Select [0, !Ref Zones], !Select [1, !Ref Zones], !Select [2, !Ref Zones]]]
       WORKER_INSTANCE_TYPE: !Ref WorkerInstanceType
       WORKER_CPU: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, Cpu]
