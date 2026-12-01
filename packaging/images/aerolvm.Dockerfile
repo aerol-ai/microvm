@@ -22,7 +22,7 @@
 # The base is pinned by its multi-arch index digest right here, where
 # Scorecard and Dependabot read it (a FROM ${ARG} hides the pin from both).
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS fetch
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS fetch
 ARG TARGETARCH
 ARG CNI_PLUGINS_VERSION
 ARG CNI_PLUGINS_SHA256_AMD64
@@ -134,7 +134,7 @@ RUN set -eu; \
       "https://s3.amazonaws.com/mountpoint-s3-release/${MOUNTPOINT_S3_VERSION}/${m}/mount-s3-${MOUNTPOINT_S3_VERSION}-${m}.deb"; \
     echo "$ms  /out/mount-s3.deb" | sha256sum -c --quiet -
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG TARGETARCH
 ARG VERSION=dev
 ARG REVISION=unknown

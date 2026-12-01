@@ -1209,11 +1209,16 @@ type Config struct {
 	// /srv/jailer matches the jailer docs. SB_JAILER_CHROOT_BASE.
 	JailerChrootBase string
 	// JailerUID / JailerGID are the UID/GID the firecracker process drops
-	// to inside the jail. The pair must exist on the host before the
-	// daemon starts (jailer setresuid()s into them; a nonexistent UID is
-	// accepted on Linux but is a security smell — assume the operator has
-	// created a `firecracker` system user). Defaults 1000/1000 are
-	// nominal; production setups override.
+	// to inside the jail: every VM on the node runs as them. They should
+	// be a system user of its own, sandboxd-jailer, which install.sh
+	// --with-firecracker and Ansible's configure-ops.yml make and write
+	// here. Under the jailer, root (0) is refused here. The 1000/1000
+	// default is kept: the Terraform bootstrap writes it in single, and a
+	// changed start script would replace the node. At start, in single,
+	// sandboxd replaces a user with a login shell or in an admin group
+	// (uid 1000 on many cloud images) with sandboxd-jailer, making it if
+	// needed; in split it refuses such a user
+	// (firecracker.EnsureJailerUser).
 	// SB_JAILER_UID / SB_JAILER_GID.
 	JailerUID int
 	JailerGID int
@@ -3190,6 +3195,9 @@ func load(keyTool bool) (Config, error) {
 	if cfg.PrivilegeMode, err = privmode.Parse(os.Getenv("SB_PRIVILEGE_MODE")); err != nil {
 		return Config{}, err
 	}
+	if err := validateNitroPrivilege(cfg); err != nil {
+		return Config{}, err
+	}
 	if err := resolveBuildKitMode(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -3289,6 +3297,12 @@ func load(keyTool bool) (Config, error) {
 			}
 			if cfg.JailerUID < 0 || cfg.JailerGID < 0 {
 				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must be >= 0 (got %d/%d)", cfg.JailerUID, cfg.JailerGID)
+			}
+			// 0 is root: the jailer would drop no privilege, and every VM
+			// would run as root.
+			if cfg.JailerUID == 0 || cfg.JailerGID == 0 {
+				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got %d/%d): every VM runs as this user; "+
+					"use a system user of its own, such as the sandboxd-jailer user install.sh --with-firecracker makes", cfg.JailerUID, cfg.JailerGID)
 			}
 		}
 		if cfg.FirecrackerTapBaseCIDR == "" {

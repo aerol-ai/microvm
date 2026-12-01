@@ -16,10 +16,12 @@
 // them. npm ci checks each edge between bundled packages against the range
 // in the lockfile, and ignores overrides for bundled nodes. So the lockfile
 // entries of the bundled packages that require glob or minimatch add
-// "|| ^14.0.3" or "|| ^11.0.3" to their range; their package.json files on
+// "|| ^14.0.6" or "|| ^11.0.9" to their range; their package.json files on
 // disk keep the old major. npm only calls glob(), minimatch(),
 // minimatch.match(), and new Minimatch().match() with .negate, which both
-// majors keep. path-scurry 3.0.0 is the major glob 14 declares; it is
+// majors keep. glob 14.0.6 is the first release outside GHSA-qxr8-q827-836c
+// (glob 13.0.5 through 14.0.5), and it needs minimatch ^11.0.5, which needs
+// @isaacs/nonrecursive-glob-match ^1.1.0. path-scurry 3.0.0 is the major glob 14 declares; it is
 // patched in so the bundle matches the glob entry, not for an advisory.
 const fs = require('fs');
 const path = require('path');
@@ -28,10 +30,10 @@ const root = __dirname;
 const bundle = path.join(root, 'node_modules', 'npm', 'node_modules');
 const pins = {
   'brace-expansion': '5.0.12',
-  glob: '14.0.3',
+  glob: '14.0.6',
   'http-cache-semantics': '4.2.1',
   'ip-address': '10.7.5',
-  minimatch: '11.0.3',
+  minimatch: '11.0.9',
   'path-scurry': '3.0.0',
   'postcss-selector-parser': '7.1.6',
   undici: '6.29.1',
