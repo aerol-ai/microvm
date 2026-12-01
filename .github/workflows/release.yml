@@ -423,6 +423,19 @@ jobs:
           name: dist-aerolvm
           path: dist/
 
+  # The guest kernel for Firecracker on AWS Nitro (packaging/guest-kernel),
+  # built twice from the tagged tree and checked against the SHA-256 that
+  # tree pins (guest-kernel.yml). Its three files reach the release in the
+  # dist-nitro-guest-kernel artifact. A build that differs from the pin
+  # fails the release: the published kernel is always the pinned one. The
+  # KVM guest kernel is not built here; it stays Firecracker CI's, pinned
+  # in scripts/install.sh and packaging/images/versions.env.
+  guest-kernel:
+    name: Guest kernel (Nitro)
+    uses: ./.github/workflows/guest-kernel.yml
+    permissions:
+      contents: read
+
   # The Kubernetes images (plans/kubernetes-v2-architecture.md P1): aerolvm,
   # aerolvm-runtime, aerolvm-edge and aerolvm-operator, built from this release's own Linux
   # binaries (scripts/build-images.sh; nothing is compiled in the image) for
@@ -730,7 +743,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [hold-latest, build, cli, sign-rootd]
+    needs: [hold-latest, build, cli, sign-rootd, guest-kernel]
     runs-on: ubuntu-latest
     permissions:
       attestations: write

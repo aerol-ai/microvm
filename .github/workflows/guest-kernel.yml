@@ -1,0 +1,101 @@
+name: Guest kernel
+
+# The guest kernel for Firecracker on AWS Nitro, the firecracker-nitro
+# runtime (packaging/guest-kernel; plans/security-gaps-m1-m4.md §4.3). It
+# is built twice, on two runners, each in a fresh container of the pinned
+# toolchain; then one job checks that both builds gave the same bytes and
+# that those are the bytes packaging/guest-kernel/nitro.env pins. M3's
+# measured boot needs exactly that: anyone can rebuild the kernel and get
+# the same file.
+#
+# A pull request runs this only when it changes the kernel's files, so
+# every other pull request skips it. Every release runs it through
+# release.yml, from the tagged tree, and attaches the three files it hands
+# over in the dist-nitro-guest-kernel artifact.
+on:
+  pull_request:
+    paths:
+      - 'packaging/guest-kernel/**'
+      - '.github/workflows/guest-kernel.yml'
+  workflow_call:
+  workflow_dispatch:
+
+# A new push to a pull request cancels that pull request's older run. A
+# release (workflow_call) or a manual run has a group of its own.
+concurrency:
+  group: guest-kernel-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.n }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two builds that share nothing but the tree: different runner
+        # images, different `make -j`.
+        include:
+          - n: 1
+            runner: ubuntu-latest
+            jobs: ""
+          - n: 2
+            runner: ubuntu-24.04
+            jobs: "2"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build the kernel
+        env:
+          JOBS: ${{ matrix.jobs }}
+        run: packaging/guest-kernel/build.sh --out "$RUNNER_TEMP/kernel" ${JOBS:+--jobs "$JOBS"}
+
+      - name: Keep this build's files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nitro-guest-kernel-build-${{ matrix.n }}
+          path: ${{ runner.temp }}/kernel/
+          if-no-files-found: error
+          retention-days: 7
+
+  check:
+    name: same bytes, and the pinned ones
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download both builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: nitro-guest-kernel-build-*
+          path: builds
+
+      # The summary carries both builds' SHA-256 and the pins, so a run that
+      # fails on new pins also shows the values to put in nitro.env.
+      - name: Both builds are the same bytes, and the pinned ones
+        run: |
+          rc=0
+          out="$(packaging/guest-kernel/build.sh --verify builds/nitro-guest-kernel-build-1 builds/nitro-guest-kernel-build-2 2>&1)" || rc=$?
+          echo "$out"
+          printf '### Nitro guest kernel\n```\n%s\n```\n' "$out" >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      # The release attaches these (release.yml downloads dist-*), and its
+      # agent image takes the kernel from here.
+      - name: Hand the files to the release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-nitro-guest-kernel
+          path: builds/nitro-guest-kernel-build-1/
+          if-no-files-found: error
