@@ -377,7 +377,7 @@ The HTTP status code is the same as it was before the list was added. The list h
 
 - **A runtime is fixed for the life of a sandbox.** To change it, create a new sandbox.
 - **`kata` is a reserved name.** A create that asks for it fails with `runtime not yet implemented on this build`.
-- **`firecracker-nitro` is Firecracker on ordinary EC2 machines,** through AWS Nitro instead of KVM. A server offers it only when its operator sets `SB_FIRECRACKER_BACKEND=nitro`, and then it does not offer `firecracker`. These sandboxes have no snapshots and no pause: a stop keeps their files and ends their programs, and a start boots them again, with the same address and env. An operator can have each node keep a few booted ahead ([parked pool](/cluster-glossary/#parked-pool-for-nitro)), so a create of the same image and size skips the boot.
+- **`firecracker-nitro` is Firecracker on ordinary EC2 machines,** through AWS Nitro instead of KVM. A server offers it only when its operator sets `SB_FIRECRACKER_BACKEND=nitro`, and then it does not offer `firecracker`. These sandboxes have no snapshots and no pause: a stop keeps their files and ends their programs, and a start boots them again, with the same address and env. An operator can have each node keep a few booted ahead ([parked pool](/cluster-glossary/#parked-pool-for-nitro)), so a create of the same image and size skips the boot. See [Hardware isolation on EKS](/hardware-isolation-on-eks/).
 - **The API calls containers `docker`,** whether the server runs Docker or containerd underneath. See [Docker or containerd](/container-sandbox/#docker-or-containerd).
 
 ## For server operators
