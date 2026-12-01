@@ -762,6 +762,8 @@ curl -fsSL --retry 5 -o src.tgz '@SRC_URL@' && echo '@SRC_SHA@  src.tgz' | sha25
 mkdir -p src && tar -xzf src.tgz -C src || { say "source unpack failed"; finish; }
 cd src
 proof='@PROOF@'
+# spa proof: "samples cycles idle-cycles [agent-cpu-B]" (m2/spa.sh).
+export M2_SPA='@SPA@'
 if [ "$proof" = gmove ]; then
   # C21: gVisor is in the dev pool already, and the chart turns
   # checkpoint moves on; the image runs on this machine as on any other.

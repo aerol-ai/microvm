@@ -10,23 +10,18 @@
 # them; spa-bench.py runs from a pod in the cluster (m2/spa-pod.sh), so its
 # times have no port-forward in them. Its SPA lines come out as FCK SPA.
 proof_spa() {
-  local k="kubectl --context kind-aerolvm -n aerolvm" pod=aerolvm-0 rc
+  local k="kubectl --context kind-aerolvm -n aerolvm" pod=aerolvm-0 rc samples cycles idle agent_b
+  spa_settings
   helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values \
     --set worker.firecracker.enabled=true --set worker.firecracker.warmPool.depth=4 --set worker.diskFloorRatio=0 >/dev/null ||
     { say "helm upgrade with Firecracker and its warm pool failed"; return; }
-  $k delete pod $pod --wait=true >/dev/null
-  sleep 5
-  if ! $k wait --for=condition=Ready pod/$pod --timeout=300s >/dev/null; then
-    say "worker not ready:"; $k describe pod $pod | tail -15 | sed 's/^/FCK   /'
-    $k logs $pod -c preflight 2>&1 | tail -10 | sed 's/^/FCK   preflight: /'
-    $k logs $pod -c agent 2>&1 | tail -15 | sed 's/^/FCK   agent: /'
-    return
-  fi
+  spa_restart "$k" $pod || return
   say "worker: $($k get pod $pod -o jsonpath='{range .spec.containers[?(@.name=="agent")].env[*]}{.name}={.value} {end}' | tr ' ' '\n' | grep -E '^SB_(ENABLE_FIRECRACKER|FIRECRACKER_VMM_POOL_[A-Z_]+)=' | tr '\n' ' ')"
   local cpu0a cpu0r
   cpu0a=$(spa_cpu "$k" $pod agent) cpu0r=$(spa_cpu "$k" $pod runtime)
   KUBECTL="kubectl --context kind-aerolvm" bash integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm.aerolvm:21212 \
-    --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i --depth 4 2>&1 | sed -u 's/^/FCK /'
+    --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i --depth 4 \
+    --samples "$samples" --cycles "$cycles" --idle-cycles "$idle" 2>&1 | sed -u 's/^/FCK /'
   rc=${PIPESTATUS[0]}
   say "cpu agent over the bench: $(spa_cpu_delta "$cpu0a" "$(spa_cpu "$k" $pod agent)")"
   say "cpu runtime over the bench: $(spa_cpu_delta "$cpu0r" "$(spa_cpu "$k" $pod runtime)")"
@@ -34,6 +29,58 @@ proof_spa() {
   $k logs $pod -c agent 2>&1 | grep -m1 'vmm pool: spawn failed' | grep -o 'error=.*' | cut -c1-400 | sed 's/^/FCK   warm spawn: /'
   [ "$rc" = 0 ] || spa_agent_log "$k" $pod
   if [ "$rc" = 0 ]; then say "RESULT PASS: SP-A in the worker pod"; else say "RESULT FAIL: SP-A in the worker pod"; fi
+  [ -z "$agent_b" ] || spa_pass_b "$k" $pod
+}
+
+# spa_settings reads M2_SPA ("samples cycles idle-cycles [agent-cpu-B]",
+# from m2/spa.sh through the user data) into samples, cycles, idle and
+# agent_b; a value that is not one keeps its default (20, 40, 20, off).
+spa_settings() {
+  local a b c d
+  read -r a b c d <<<"${M2_SPA:-}"
+  samples=20 cycles=40 idle=20 agent_b=
+  [[ "$a" =~ ^[0-9]+$ ]] && samples=$a
+  [[ "$b" =~ ^[0-9]+$ ]] && cycles=$b
+  [[ "$c" =~ ^[0-9]+$ ]] && idle=$c
+  [[ "$d" =~ ^([1-9][0-9]?|[1-9][0-9]{2,4}m)$ ]] && agent_b=$d
+  say "spa settings: samples $samples, cycles $cycles busy + $idle idle${agent_b:+, B pass with agent cpu $agent_b}"
+}
+
+# spa_restart makes the worker pod again from its template and waits for
+# it; on a worker that never gets ready it prints why and fails.
+spa_restart() {
+  local k="$1" pod="$2"
+  $k delete pod "$pod" --wait=true >/dev/null
+  sleep 5
+  if ! $k wait --for=condition=Ready "pod/$pod" --timeout=300s >/dev/null; then
+    say "worker not ready:"; $k describe pod "$pod" | tail -15 | sed 's/^/FCK   /'
+    $k logs "$pod" -c preflight 2>&1 | tail -10 | sed 's/^/FCK   preflight: /'
+    $k logs "$pod" -c agent 2>&1 | tail -15 | sed 's/^/FCK   agent: /'
+    return 1
+  fi
+}
+
+# spa_pass_b is the B pass (M2_SPA_AGENT_CPU_B): the agent at agent_b CPUs,
+# requests equal to limits as the chart keeps them (memory as it was), the
+# worker made again, and the warm creates measured again (spa-pod.sh
+# --warm-only: the worker's state is new, so a small base phase makes its
+# template first). Every line it prints starts "FCK SPA B agent_cpu=<n>"
+# or "FCK SPA-POD B": evidence for the CPU-limit question, which
+# verdict.py never grades (it reads "FCK SPA VERDICT" lines).
+spa_pass_b() {
+  local k="$1" pod="$2" tag="SPA B agent_cpu=$agent_b" c0a c0r
+  if ! helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values \
+    --set worker.agent.resources.requests.cpu="$agent_b" --set worker.agent.resources.limits.cpu="$agent_b" >/dev/null; then
+    say "$tag: helm upgrade failed"; return
+  fi
+  spa_restart "$k" "$pod" || { say "$tag: worker not ready"; return; }
+  say "$tag: agent cpu limit now $($k get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="agent")].resources.limits.cpu}')"
+  c0a=$(spa_cpu "$k" "$pod" agent) c0r=$(spa_cpu "$k" "$pod" runtime)
+  KUBECTL="kubectl --context kind-aerolvm" bash integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm.aerolvm:21212 \
+    --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i-b --depth 4 --samples "$samples" --cycles 0 --idle-cycles 0 \
+    --warm-only 1 --namespace aerolvm-spa-b 2>&1 | sed -u -e "s/^SPA-POD /SPA-POD B /" -e "s/^SPA /$tag /" -e 's/^/FCK /'
+  say "$tag: cpu agent over the bench: $(spa_cpu_delta "$c0a" "$(spa_cpu "$k" "$pod" agent)")"
+  say "$tag: cpu runtime over the bench: $(spa_cpu_delta "$c0r" "$(spa_cpu "$k" "$pod" runtime)")"
 }
 
 # spa_cpu prints a worker pod container's CPU limit and counters, read from
