@@ -228,17 +228,22 @@ func TestCreate_NitroEnclaveRefusedUnwinds(t *testing.T) {
 	}
 }
 
-// nitroStopped creates a Nitro sandbox and stops it, as a user would.
-func nitroStopped(t *testing.T, f *driverFixture, id string) {
+// nitroRunning creates a running Nitro sandbox.
+func nitroRunning(t *testing.T, f *driverFixture, id string) {
 	t.Helper()
 	f.driver.cfg.Backend = "nitro"
-	ctx := context.Background()
-	if _, err := f.driver.Create(ctx, models.CreateSandboxRequest{
+	if _, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
 		Image: "alpine:3.20", Runtime: models.RuntimeFirecrackerNitro, CPU: 2, MemoryMB: 768,
 	}, id, "tok", nil); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if err := f.driver.Stop(ctx, id); err != nil {
+}
+
+// nitroStopped creates a Nitro sandbox and stops it, as a user would.
+func nitroStopped(t *testing.T, f *driverFixture, id string) {
+	t.Helper()
+	nitroRunning(t, f, id)
+	if err := f.driver.Stop(context.Background(), id); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 }
@@ -555,6 +560,11 @@ func TestNitroStopFailures(t *testing.T) {
 		if _, ok := f.driver.vmms["sb-s"]; !ok {
 			t.Fatal("the ended VM was forgotten before its disks were kept")
 		}
+		// A Start now must not report the ended VM as running.
+		env := func(context.Context) (map[string]string, error) { return nil, nil }
+		if st, err := f.driver.StartWithIdentityEnv(ctx, "sb-s", "sb-s", "tok", env); err == nil || !strings.Contains(err.Error(), "has not kept its disks yet") {
+			t.Fatalf("Start while the disks are not kept = %+v, %v; want refused", st, err)
+		}
 		// The disk is fixed: a retried stop keeps the disks, with no VM
 		// to freeze, and forgets the VM.
 		if err := os.Remove(base); err != nil {
@@ -568,6 +578,59 @@ func TestNitroStopFailures(t *testing.T) {
 		}
 		if _, ok := f.driver.vmms["sb-s"]; ok || !f.vmm.cleaned {
 			t.Fatalf("after the retry the VM is still recorded or its run folder kept")
+		}
+	})
+}
+
+// A Start after a Stop that ended the VM but could not keep its disks
+// keeps them first, then boots from them; a Destroy in that state removes
+// the VM and its run folder.
+func TestNitroStartOrDestroyAfterAFailedCopy(t *testing.T) {
+	ctx := context.Background()
+	env := func(context.Context) (map[string]string, error) { return nil, nil }
+	failCopy := func(t *testing.T, f *driverFixture, id string) {
+		t.Helper()
+		base, err := f.driver.sandboxSnapshotBase()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(base, []byte("not a folder"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.driver.Stop(ctx, id); err == nil {
+			t.Fatal("Stop with a broken base succeeded")
+		}
+		if err := os.Remove(base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("start keeps the disks, then boots", func(t *testing.T) {
+		f := newDriverFixture(t)
+		nitroRunning(t, f, "sb-fs")
+		failCopy(t, f, "sb-fs")
+		st, err := f.driver.StartWithIdentityEnv(ctx, "sb-fs", "sb-fs", "tok", env)
+		if err != nil || st == nil || st.Status != models.SandboxStatusStarted {
+			t.Fatalf("Start = %+v, %v", st, err)
+		}
+		if _, ended := f.driver.nitroEndedShape("sb-fs"); ended {
+			t.Fatal("still marked ended after a start")
+		}
+		if m, err := f.driver.readSandboxSnapshotManifest("sb-fs"); err != nil || !m.Cold {
+			t.Fatalf("kept manifest %+v, %v", m, err)
+		}
+	})
+	t.Run("destroy", func(t *testing.T) {
+		f := newDriverFixture(t)
+		nitroRunning(t, f, "sb-fd")
+		failCopy(t, f, "sb-fd")
+		if err := f.driver.Destroy(ctx, &models.Sandbox{ID: "sb-fd", Runtime: models.RuntimeFirecrackerNitro}); err != nil {
+			t.Fatalf("Destroy: %v", err)
+		}
+		if _, ended := f.driver.nitroEndedShape("sb-fd"); ended {
+			t.Fatal("still marked ended after a destroy")
+		}
+		if st, err := f.driver.Inspect(ctx, "sb-fd"); err != nil || st != nil {
+			t.Fatalf("Inspect after destroy = %+v, %v; want gone", st, err)
 		}
 	})
 }

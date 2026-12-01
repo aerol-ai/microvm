@@ -1579,6 +1579,14 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	if !d.nitro() {
 		return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
 	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		// The last Stop ended the VM but has not kept its disks yet. The VM
+		// is still recorded, so startChecks would report it running: keep
+		// the disks first, then boot from them.
+		if err := d.stopNitro(ctx, sandboxID); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: the last stop has not kept its disks yet: %w", sandboxID, err)
+		}
+	}
 	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
 		return state, err
 	}
