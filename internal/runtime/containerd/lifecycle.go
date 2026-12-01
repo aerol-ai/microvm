@@ -474,10 +474,15 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	}
 	logCloser = closeLog
 
+	// containerd_new_task: the task's create alone (containerd, the shim and
+	// the runtime's create; in split mode the gate's check too), without
+	// the task log's setup that containerd_task also holds.
+	newTaskStart := time.Now()
 	task, err = container.NewTask(ctx, logIO)
 	if err != nil {
 		return nil, fmt.Errorf("create task: %w", err)
 	}
+	createtiming.From(ctx).RecordStage("containerd_new_task", time.Since(newTaskStart))
 	createtiming.From(ctx).RecordStage("containerd_task", time.Since(taskStart))
 	createtiming.From(ctx).RecordStage("containerd_create", time.Since(createStart))
 
@@ -486,9 +491,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return nil, fmt.Errorf("start task: %w", err)
 	}
 	if d.cfg.CgroupParent != "" {
+		// containerd_oom_mark: F10's mark, this process's own writes in
+		// single mode, the helper's call in split; containerd_start holds it.
+		markStart := time.Now()
 		if err := d.MarkOOMVictim(ctx, d.sandboxCgroupPath(sandboxID)); err != nil {
 			return nil, err
 		}
+		createtiming.From(ctx).RecordStage("containerd_oom_mark", time.Since(markStart))
 	}
 	createtiming.From(ctx).RecordStage("containerd_start", time.Since(startStart))
 

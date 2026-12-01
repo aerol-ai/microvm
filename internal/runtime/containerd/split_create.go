@@ -21,6 +21,7 @@ import (
 	"github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
+	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 )
 
@@ -126,10 +127,15 @@ func (s *splitCreate) release(ctx context.Context) {
 // create's.
 func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image cntr.Image, sandboxID, toolboxToken string,
 	req createParts) (_ *splitCreate, err error) {
+	// The four steps' own stages, back to back (containerd_split_prepare is
+	// their sum). Boot-path (pr-review §2): a timer read and a RecordStage
+	// per step, and nothing at all for a create nobody times (a park).
+	clock := createtiming.StartClock(ctx)
 	cfgDigest, cfg, err := readSplitImageConfig(ctx, client, image)
 	if err != nil {
 		return nil, fmt.Errorf("read image config: %w", err)
 	}
+	clock.Mark("containerd_split_config")
 	s := &splitCreate{config: cfg}
 	if s.leaseCtx, s.done, err = prepareSplitSnapshotFn(ctx, client, sandboxID, image); err != nil {
 		if errdefs.IsAlreadyExists(err) {
@@ -137,6 +143,7 @@ func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image c
 		}
 		return nil, fmt.Errorf("prepare snapshot: %w", err)
 	}
+	clock.Mark("containerd_split_snapshot")
 	called := false
 	defer func() {
 		if err == nil {
@@ -170,6 +177,7 @@ func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image c
 			return nil, err
 		}
 	}
+	clock.Mark("containerd_split_ready")
 	user := cfg.Config.User
 	cacheKey := cfgDigest + "\x00" + user
 	cached, haveUser := d.imageUsers.get(cacheKey)
@@ -187,6 +195,7 @@ func (d *Driver) prepareSplitCreate(ctx context.Context, client *Client, image c
 	if err != nil {
 		return nil, err
 	}
+	clock.Mark("containerd_split_helper")
 	s.files, s.user = resp.GetFiles(), cached
 	if !haveUser {
 		if s.user = resp.GetImageUser(); s.user == nil {
