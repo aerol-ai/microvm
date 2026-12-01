@@ -120,7 +120,7 @@ func TestCreate_WarmSkipsSayWhy(t *testing.T) {
 		noSnapshot   bool
 	}{
 		{name: "block-all", reason: "egress_block_all", edit: func(r *models.CreateSandboxRequest) { r.NetworkBlockAll = true }},
-		{name: "hostname policy", reason: "egress_block_all", edit: func(r *models.CreateSandboxRequest) {
+		{name: "hostname policy", reason: "egress_not_cidr", edit: func(r *models.CreateSandboxRequest) {
 			r.NetworkAllowOut, r.NetworkDenyOut = []string{"api.example.com"}, nil
 		}},
 		{name: "template without a snapshot", reason: "no_snapshot", edit: func(*models.CreateSandboxRequest) {}, noSnapshot: true},
@@ -297,5 +297,59 @@ func TestCreate_WarmRollbackWithAFailedSlotRelease(t *testing.T) {
 	defer f.pool.mu.Unlock()
 	if f.pool.release != 1 {
 		t.Fatalf("TAP slot release tries %d, want 1", f.pool.release)
+	}
+}
+
+// The bugs main has without any egress policy (review of #1541): a sandbox
+// that took a warm VM with no policy is a warm claim on main too. Its stop
+// released its TAP slot (the warm handle's Shutdown), so its start failed
+// with "tap slot missing".
+func TestStopStartAfterAWarmClaimWithNoPolicy(t *testing.T) {
+	f, pool, _ := warmEgressFixture(t)
+	realWarmHandle(t, f, pool)
+	ctx := context.Background()
+	req := privateDefault
+	req.NetworkDenyOut, req.NetworkAllowOut = nil, nil
+	if _, err := f.driver.Create(ctx, req, "sb-np", "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if len(pool.acquireCalls) != 1 {
+		t.Fatal("not a warm claim")
+	}
+	if err := f.driver.Stop(ctx, "sb-np"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st, err := f.driver.StartWithIdentity(ctx, "sb-np", "sb-np", "tok")
+	if err != nil {
+		t.Fatalf("Start after a warm claim with no policy: %v", err)
+	}
+	if st.ContainerIP != "172.16.0.6" {
+		t.Fatalf("started on %s, want the claimed slot's 172.16.0.6", st.ContainerIP)
+	}
+}
+
+// Same claim with no policy at create, and a policy the sandbox got later
+// (its row carries the lists Destroy clears). On main its Destroy found no
+// TAP slot (the warm handle's Shutdown had released it), so it cleared no
+// rule on the guest IP, and they stayed for the next sandbox there.
+func TestDestroyAfterAWarmClaimClearsALaterPolicy(t *testing.T) {
+	f, pool, rules := warmEgressFixture(t)
+	realWarmHandle(t, f, pool)
+	ctx := context.Background()
+	req := privateDefault
+	req.NetworkDenyOut, req.NetworkAllowOut = nil, nil
+	if _, err := f.driver.Create(ctx, req, "sb-np2", "tok", nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := f.driver.Destroy(ctx, &models.Sandbox{ID: "sb-np2", NetworkDenyOut: []string{"10.0.0.0/8"}}); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	if !slices.Contains(rules.calls, "clear-policy 172.16.0.6  10.0.0.0/8") {
+		t.Fatalf("no clear on the guest IP: %v", rules.calls)
+	}
+	f.pool.mu.Lock()
+	defer f.pool.mu.Unlock()
+	if _, held := f.pool.slots["sb-np2"]; held || f.pool.release != 1 {
+		t.Fatalf("TAP slot held=%v releases=%d, want released once", held, f.pool.release)
 	}
 }

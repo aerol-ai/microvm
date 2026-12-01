@@ -63,10 +63,11 @@ type warmTapOwnerSetter interface {
 }
 
 // warmSkips counts template creates that did not ask the warm pool, by
-// reason: "no_snapshot" (the template has none to warm) and
-// "egress_block_all" (block-all or a hostname policy, whose lift the
-// egress gateway attach drives). An empty pool is a pool miss
-// (aerolvm_vmm_pool_acquire_total), not a skip.
+// reason: "no_snapshot" (the template has none to warm), "egress_block_all"
+// (block-all, whose lift the egress gateway attach drives) and
+// "egress_not_cidr" (lists that are not a CIDR policy: hostnames for the
+// gateway, or lists that do not compile, which the cold path refuses). An
+// empty pool is a pool miss (aerolvm_vmm_pool_acquire_total), not a skip.
 var warmSkips = expvar.NewMap("aerolvm_firecracker_warm_skips_total")
 
 // skipWarm records and logs why a template create took the cold path
@@ -130,8 +131,12 @@ func (d *Driver) tryAcquireWarm(
 	// which kept every create on Kubernetes off the pool. Block-all, and a
 	// hostname policy (it reaches the driver as block-all, lifted by the
 	// egress gateway attach), still take the cold path.
-	if req.NetworkBlockAll || !firewallLists(req.NetworkAllowOut, req.NetworkDenyOut) {
+	if req.NetworkBlockAll {
 		d.skipWarm("egress_block_all", sandboxID, req.TemplateID)
+		return nil, false, nil
+	}
+	if !firewallLists(req.NetworkAllowOut, req.NetworkDenyOut) {
+		d.skipWarm("egress_not_cidr", sandboxID, req.TemplateID)
 		return nil, false, nil
 	}
 	if req.OverlaySizeGB > 0 && !snap.HasOverlay {
