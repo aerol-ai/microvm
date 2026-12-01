@@ -1322,7 +1322,8 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
 1. **Confidential VMs.** M2 (b) with `SB_FIRECRACKER_NITRO_MODE=confidential`.
 2. **A measured guest.** AerolVM publishes, with every release, a guest
    kernel and initrd built reproducibly, and their PCR0, PCR1 and PCR2,
-   signed with cosign. The initrd's first program (`aerolvm-guest-init`,
+   covered by the release's `checksums.txt` and GitHub build provenance
+   (Sigstore). The initrd's first program (`aerolvm-guest-init`,
    built from `cmd/toolboxd`'s tree) extends:
    - **PCR16** with the image's manifest digest;
    - **PCR17** with the sandbox's confidential profile (which host
@@ -1446,6 +1447,64 @@ v2: the in-guest TLS channel and its checks in all five SDKs; `dm-verity`
 images.
 
 M3c: on request.
+
+**What the first PR found (2026-12-01, offline).**
+
+- **A confidential VM must boot a pre-built EIF.** Given a kernel and an
+  initrd, Firecracker builds the EIF at launch, adds `root=` (and in
+  debug mode `console=`) to the command line, and "does not report the
+  measurements of an EIF it builds" (Firecracker
+  `docs/nitro-sandboxes/features.md`). AerolVM's boot line also carries
+  each sandbox's `ip=`. So today's confidential VMs have a different PCR0
+  and PCR1 per sandbox. A pre-built EIF boots as it is: Firecracker ignores
+  `boot_args` and `initrd_path`, and the measured command line is the
+  EIF's own.
+- **What is measured** (EC2 guide, "Attest a Nitro Sandbox"; the EIF
+  format README, "EIF Measurements"): PCR0 = the kernel, the command line,
+  every initrd, then the EIF header's matched flags (CPU overcommit, hot
+  plug, PCIe) as two big-endian bytes; PCR1 = the kernel, the command line
+  and the first initrd; PCR2 = the initrds after the first (empty data with
+  one); PCR6 = the whole file. Each is SHA-384(48 zero bytes ||
+  SHA-384(data)). AWS's `eif_build` prints them; `packaging/guest-initrd/
+  build.sh --pcrs` computes them from any EIF with `od` and `openssl`, and
+  the build stops unless the two agree.
+- **The flags tie PCR0 to the launch.** A pre-built EIF launches only if
+  its flags equal what Firecracker derives from `PUT /enclave`. The driver
+  sends `cpu_overcommit: true` and nothing else, so the EIF carries PCIE,
+  PCIE_VIRTIO and CPU_OVERCOMMIT (`0x0a40`). A change to either side
+  changes PCR0; `integration-tests/safety` fails on it.
+- **Still to do for the driver** (a later PR): boot the EIF in confidential
+  mode, hand the guest its network and disk over vsock instead of the boot
+  line, and carry the EIF in the agent image. The direct-mode and KVM paths
+  stay as they are (R18).
+
+**The live check for the first PR** (owner-approved, about $0.05: one
+m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's
+setup, staging and leak check, `owner=aerolvm-spike`, no SSH):
+
+1. Take a release's `nitro-guest_x86_64.eif`, `.pcrs.json` and `.sha256`
+   to the machine through S3, and pass `build.sh --verify` on them there.
+2. Start Firecracker v1.18 under the jailer with `kernel_image_path` = the
+   EIF (no `initrd_path`, no `boot_args`), 2 vCPUs, 512 MiB, a vsock device
+   (CID 3), no drives and no network, and `PUT /enclave`
+   `{"direct_mode": false, "debug_mode": false, "cpu_overcommit": true}`,
+   exactly as `putEnclave` sends it. Listen on `<uds_path>_5000` first.
+3. The guest's init dials port 5000 and says `AEROLVM-GUEST-INIT 1
+   6.18.62`. Send `ATTEST <32 random bytes in hex>`, read `DOC <base64>`,
+   send `DONE`.
+4. Parse the NSM answer as an Attestation (a `DOC` line can carry an NSM
+   Error instead), then check the document as SP-B step 3b did: the COSE
+   signature, the chain to AWS Nitro Enclaves Root-G1 (compare the root's
+   full SHA-256 fingerprint with the one AWS publishes, never a prefix),
+   the certificates' dates, the nonce sent, the digest (`SHA384`) and a
+   timestamp within the check's own run.
+5. Pass only if its PCR0, PCR1, PCR2 and PCR6 equal `pcrs.json` and PCR0
+   is not all zeros. Record PCR3 and PCR4 (expected: the role ARN and
+   instance ID, by AWS's recipe) and PCR5.
+6. Negative legs: the same EIF with `debug_mode: true` must give PCR0,
+   PCR1 and PCR2 of all zeros; with `direct_mode: true` the init must
+   answer `ERR nsm: …` (no NSM); with `cpu_overcommit: false` the launch
+   must fail at `InstanceStart` (flags do not match).
 
 ---
 
