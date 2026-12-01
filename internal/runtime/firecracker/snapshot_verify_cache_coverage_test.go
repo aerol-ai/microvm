@@ -16,13 +16,13 @@ func TestSnapshotVerifyKeyFor_Errors(t *testing.T) {
 		t.Fatalf("write state: %v", err)
 	}
 
-	if _, err := snapshotVerifyKeyFor(memPath, statePath, "sha256:a|sha256:b"); err == nil || !strings.Contains(err.Error(), "stat memory") {
+	if _, err := snapshotVerifyKeyFor(memPath, statePath, "", "sha256:a|sha256:b"); err == nil || !strings.Contains(err.Error(), "stat memory") {
 		t.Fatalf("missing memory: got %v", err)
 	}
 	if err := os.WriteFile(memPath, []byte("mem"), 0o600); err != nil {
 		t.Fatalf("write mem: %v", err)
 	}
-	if _, err := snapshotVerifyKeyFor(memPath, filepath.Join(dir, "missing-state"), "sha256:a|sha256:b"); err == nil || !strings.Contains(err.Error(), "stat state") {
+	if _, err := snapshotVerifyKeyFor(memPath, filepath.Join(dir, "missing-state"), "", "sha256:a|sha256:b"); err == nil || !strings.Contains(err.Error(), "stat state") {
 		t.Fatalf("missing state: got %v", err)
 	}
 }
@@ -52,7 +52,7 @@ func TestVerifySnapshotForLoad_KeyBuildFailureFallsThrough(t *testing.T) {
 		atomic.AddInt32(&calls, 1)
 		return nil
 	}
-	if err := d.verifySnapshotForLoad("tpl", "/no/mem", "/no/state", "sum"); err != nil {
+	if err := d.verifySnapshotForLoad("tpl", "/no/mem", "/no/state", "", "sum"); err != nil {
 		t.Fatalf("verify: %v", err)
 	}
 	if atomic.LoadInt32(&calls) != 1 {
@@ -64,7 +64,7 @@ func TestInvalidateSnapshotVerifyCacheForTemplate(t *testing.T) {
 	d := New(Config{}, nil)
 	d.invalidateSnapshotVerifyCacheForTemplate("")
 	memPath, statePath, sum := writeVerifyCacheFiles(t, t.TempDir(), "m", "s")
-	key, err := snapshotVerifyKeyFor(memPath, statePath, sum)
+	key, err := snapshotVerifyKeyFor(memPath, statePath, "", sum)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -218,6 +218,14 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case rootOverlayFlag:
+			// A Firecracker template VM's init, before toolboxd itself
+			// starts (root_overlay.go).
+			if err := runRootOverlay(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "toolboxd:", err)
+				os.Exit(1)
+			}
+			return
 		}
 	}
 

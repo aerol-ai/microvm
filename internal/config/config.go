@@ -1314,6 +1314,15 @@ type Config struct {
 	// SB_FIRECRACKER_TEMPLATE_MEMORY_MB / SB_FIRECRACKER_TEMPLATE_VCPU.
 	FirecrackerTemplateMemoryMB int
 	FirecrackerTemplateVCPU     int
+	// FirecrackerTemplateOverlayGB is the size, in GiB, of the writable
+	// layer every sandbox made from a template gets for its root. A
+	// template's root disk is shared read-only by all its sandboxes; its
+	// snapshot VM formats an overlay disk of this size and mounts it over
+	// the root, so each sandbox writes to its own sparse copy of that disk
+	// (it takes host disk only where written). Fixed per template when it
+	// is built. 0 keeps template sandboxes' roots read-only. Default 10.
+	// SB_FIRECRACKER_TEMPLATE_OVERLAY_GB.
+	FirecrackerTemplateOverlayGB int
 	// FirecrackerSnapshotVerifyOnLoad gates SHA256 verification of
 	// snapshot.memory + snapshot.state before each LoadSnapshot. Default
 	// true — paying ~one-pass-over-the-file at boot is preferable to
@@ -3004,6 +3013,7 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerTemplateMaxAge:           getEnvDuration("SB_FIRECRACKER_TEMPLATE_MAX_AGE", 0),
 		FirecrackerTemplateMemoryMB:         getEnvInt("SB_FIRECRACKER_TEMPLATE_MEMORY_MB", 512),
 		FirecrackerTemplateVCPU:             getEnvInt("SB_FIRECRACKER_TEMPLATE_VCPU", 1),
+		FirecrackerTemplateOverlayGB:        getEnvInt("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB", 10),
 		FirecrackerSnapshotVerifyOnLoad:     getEnvBool("SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD", true),
 		FirecrackerSnapshotVerifyMode:       strings.ToLower(getEnv("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE", "once")),
 
@@ -3096,6 +3106,9 @@ func load(keyTool bool) (Config, error) {
 	}
 	if cfg.FirecrackerSnapshotVerifyMode != "once" && cfg.FirecrackerSnapshotVerifyMode != "always" {
 		return Config{}, errors.New("SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE must be either once or always")
+	}
+	if cfg.FirecrackerTemplateOverlayGB < 0 || cfg.FirecrackerTemplateOverlayGB > 1024 {
+		return Config{}, errors.New("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB must be between 0 (template sandboxes keep a read-only root) and 1024")
 	}
 	if err := validateFirecrackerBackend(cfg); err != nil {
 		return Config{}, err

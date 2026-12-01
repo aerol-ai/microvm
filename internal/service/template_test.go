@@ -15,7 +15,9 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/privmode"
+	"github.com/aerol-ai/microvm/internal/sparsefile"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -567,6 +569,9 @@ type fakeTemplateSnapshotter struct {
 	block   chan struct{}
 	// nestedVirt is the record the snapshot comes back with.
 	nestedVirt string
+	// rootOverlay: the guest has a writable root, so the snapshot comes
+	// with an overlay image at OutOverlayPath and a three-part checksum.
+	rootOverlay bool
 }
 
 func (f *fakeTemplateSnapshotter) SnapshotTemplate(_ context.Context, req TemplateSnapshotRequest) (*TemplateSnapshotResult, error) {
@@ -593,12 +598,47 @@ func (f *fakeTemplateSnapshotter) SnapshotTemplate(_ context.Context, req Templa
 	if werr := os.WriteFile(req.OutStatePath, []byte("STATE"), 0o600); werr != nil {
 		return nil, werr
 	}
+	checksum := "sha256:dead|sha256:beef"
+	if f.rootOverlay {
+		digest, werr := writeOverlayImage(req.OutOverlayPath)
+		if werr != nil {
+			return nil, werr
+		}
+		checksum = firecracker.JoinRootOverlayChecksum(checksum, digest)
+	}
 	return &TemplateSnapshotResult{
 		MemorySizeBytes: 6,
 		StateSizeBytes:  5,
-		Checksum:        "sha256:dead|sha256:beef",
+		Checksum:        checksum,
 		NestedVirt:      f.nestedVirt,
+		RootOverlay:     f.rootOverlay,
 	}, nil
+}
+
+// writeOverlayImage writes a sparse 64 MiB overlay image holding a little
+// data at path, as a writable-root template's snapshot leaves one, and
+// returns its digest.
+func writeOverlayImage(path string) (string, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if err := f.Truncate(64 << 20); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if _, err := f.WriteAt([]byte("EXT4-SUPER"), 1024); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if _, err := f.WriteAt([]byte("template-boot-wrote-this"), 40<<20); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return sparsefile.BlockDigest(path)
 }
 
 // fakeCIDAllocator records calls and returns either a canned CID or an

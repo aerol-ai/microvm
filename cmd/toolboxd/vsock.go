@@ -98,6 +98,12 @@ const (
 	// OpThawFS releases a freeze_fs. Thawing a filesystem that is not
 	// frozen succeeds, so the host can always send it.
 	OpThawFS VsockOp = "thaw_fs"
+	// OpRootOverlay asks whether the root is the writable overlay
+	// (root_overlay.go): ok if it is, an error if it is read-only. The host
+	// asks a template's VM before saving its snapshot, to know whether the
+	// snapshot's sandboxes get the overlay disk as their root's write
+	// layer. An older agent answers "unknown op", which means read-only.
+	OpRootOverlay VsockOp = "root_overlay"
 )
 
 // VsockMessage is the request shape. Newline-delimited JSON, one
@@ -147,6 +153,11 @@ type vsockAdoptHandler interface {
 type vsockFreezeHandler interface {
 	OnFreezeFS(ctx context.Context, raw json.RawMessage) error
 	OnThawFS(ctx context.Context) error
+}
+
+// vsockRootOverlayHandler is the optional root_overlay capability.
+type vsockRootOverlayHandler interface {
+	OnRootOverlay(ctx context.Context) error
 }
 
 // identityAdopter is the part of the server the adopt op drives.
@@ -238,6 +249,11 @@ func dispatchVsock(ctx context.Context, msg VsockMessage, handler VsockHandler) 
 	case OpThawFS:
 		if h, ok := handler.(vsockFreezeHandler); ok {
 			return h.OnThawFS(ctx)
+		}
+		return fmt.Errorf("unknown op %q", msg.Op)
+	case OpRootOverlay:
+		if h, ok := handler.(vsockRootOverlayHandler); ok {
+			return h.OnRootOverlay(ctx)
 		}
 		return fmt.Errorf("unknown op %q", msg.Op)
 	case "":
@@ -392,6 +408,13 @@ func (h *quiesceHandler) OnFreezeFS(_ context.Context, raw json.RawMessage) erro
 	}
 	thawAfter := clampFreezeThawAfter(time.Duration(data.ThawAfterMS) * time.Millisecond)
 
+	// An overlayfs cannot be frozen, and the host saves only the root
+	// disk, which holds none of this sandbox's writes: say so plainly
+	// (errRootOverlayFreeze), so the host can tell this from a failure.
+	if over, err := rootIsOverlayFn(); err == nil && over {
+		return errRootOverlayFreeze
+	}
+
 	h.freeze.mu.Lock()
 	defer h.freeze.mu.Unlock()
 	if !h.freeze.frozen {
@@ -410,6 +433,23 @@ func (h *quiesceHandler) OnFreezeFS(_ context.Context, raw json.RawMessage) erro
 	gen := h.freeze.gen
 	h.freeze.timer = h.scheduleThaw(thawAfter, func() { h.safetyThaw(gen) })
 	h.logger.Info("vsock: root filesystem frozen", "thaw_after", thawAfter)
+	return nil
+}
+
+// errRootOverlayFreeze answers freeze_fs on a writable overlay root. The
+// host matches its text (internal/runtime/firecracker rootOverlayRefusal).
+var errRootOverlayFreeze = errors.New("freeze_fs: the root is a writable overlay; its changes are on the overlay disk")
+
+// OnRootOverlay answers root_overlay: nil when the root is the writable
+// overlay.
+func (h *quiesceHandler) OnRootOverlay(_ context.Context) error {
+	over, err := rootIsOverlayFn()
+	if err != nil {
+		return err
+	}
+	if !over {
+		return errNotOverlayRoot
+	}
 	return nil
 }
 

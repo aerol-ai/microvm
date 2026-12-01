@@ -44,6 +44,10 @@ type WarmSpawnRequest struct {
 	SnapshotChecksum   string
 	VsockCID           uint32
 	HasOverlay         bool
+	// SnapshotOverlayPath is the snapshot's overlay image when its guest
+	// has a writable root (TemplateResolution.SnapshotOverlayPath): the
+	// slot's overlay disk is a copy of it, made here, off the create path.
+	SnapshotOverlayPath string
 }
 
 // WarmHandle is the runtime-side handle the pool stores after a
@@ -218,7 +222,7 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 	// template — the lister filters on status=ready and only the
 	// service-side MarkSnapshotCorrupt moves the row out of ready.
 	if d.cfg.SnapshotVerifyOnLoad && req.SnapshotChecksum != "" {
-		if err := d.verifySnapshotForLoad(req.TemplateID, req.SnapshotMemoryPath, req.SnapshotStatePath, req.SnapshotChecksum); err != nil {
+		if err := d.verifySnapshotForLoad(req.TemplateID, req.SnapshotMemoryPath, req.SnapshotStatePath, req.SnapshotOverlayPath, req.SnapshotChecksum); err != nil {
 			if errors.Is(err, models.ErrSnapshotCorrupt) {
 				d.notifyCorrupt(ctx, req.TemplateID, err.Error())
 			}
@@ -271,13 +275,22 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 			return nil, fmt.Errorf("firecracker warm-spawn: stage template rootfs: %w", err)
 		}
 	}
-	if req.HasOverlay {
+	// The overlay drive LoadSnapshot opens. For a snapshot whose guest has
+	// a writable root it is this slot's copy of the template's overlay
+	// image (root_overlay.go), which the claim then uses as it is; else
+	// the placeholder, which the claim replaces.
+	rootOverlay := req.SnapshotOverlayPath != ""
+	if rootOverlay || req.HasOverlay {
 		overlayPath := filepath.Join(stageDirOf(handle), overlayFileName)
-		if err := allocateSparse(overlayPath, overlayPlaceholderBytes); err != nil {
+		if rootOverlay {
+			if err := copyOverlayImage(req.SnapshotOverlayPath, overlayPath); err != nil {
+				return nil, fmt.Errorf("firecracker warm-spawn: %w", err)
+			}
+		} else if err := allocateSparse(overlayPath, overlayPlaceholderBytes); err != nil {
 			return nil, fmt.Errorf("firecracker warm-spawn: overlay placeholder alloc: %w", err)
 		}
 		if _, err := d.chrootFilePath(handle.RunDir(), overlayPath, overlayFileName); err != nil {
-			return nil, fmt.Errorf("firecracker warm-spawn: stage overlay placeholder: %w", err)
+			return nil, fmt.Errorf("firecracker warm-spawn: stage overlay: %w", err)
 		}
 	}
 	if err := client.LoadSnapshot(ctx, firecracker.SnapshotLoad{
@@ -319,7 +332,7 @@ func (d *Driver) WarmSpawn(ctx context.Context, req WarmSpawnRequest) (WarmHandl
 	cleanupNeeded = false
 	tapRemoved = true
 	tapReleased = true
-	return &warmHandle{handle: handle, driver: d, slotID: req.SlotID, tapName: tapSlot.TapName, tapOwner: req.SlotID}, nil
+	return &warmHandle{handle: handle, driver: d, slotID: req.SlotID, tapName: tapSlot.TapName, tapOwner: req.SlotID, rootOverlay: rootOverlay}, nil
 }
 
 // warmHandle wraps a VMMHandle and exposes only the narrow surface
@@ -342,11 +355,16 @@ type warmHandle struct {
 
 	ownerMu  sync.Mutex
 	tapOwner string
+
+	// rootOverlay: the slot was loaded from a snapshot whose guest has a
+	// writable root, with its own copy of the overlay image in its jail.
+	rootOverlay bool
 }
 
-func (w *warmHandle) APISocket() string { return w.handle.APISocket() }
-func (w *warmHandle) RunDir() string    { return w.handle.RunDir() }
-func (w *warmHandle) Pid() int          { return w.handle.Pid() }
+func (w *warmHandle) APISocket() string    { return w.handle.APISocket() }
+func (w *warmHandle) hasRootOverlay() bool { return w.rootOverlay }
+func (w *warmHandle) RunDir() string       { return w.handle.RunDir() }
+func (w *warmHandle) Pid() int             { return w.handle.Pid() }
 func (w *warmHandle) setTapOwner(owner string) {
 	w.ownerMu.Lock()
 	w.tapOwner = owner

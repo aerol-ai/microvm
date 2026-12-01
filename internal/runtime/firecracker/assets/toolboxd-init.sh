@@ -19,17 +19,48 @@
 # kernel panics; boot args carry `panic=1` so the VMM exits cleanly and
 # the host's cleanup contract fires rather than leaving a hung guest.
 
-mount -t proc     proc /proc        2>/dev/null || true
-mount -t sysfs    sys  /sys         2>/dev/null || true
-mount -t devtmpfs dev  /dev         2>/dev/null || true
-mount -t tmpfs    tmp  /tmp         2>/dev/null || true
+# The pseudo-filesystems toolboxd needs. A function: the root overlay below
+# moves the root, and they are mounted again on the new one.
+mount_system() {
+	mount -t proc     proc /proc        2>/dev/null || true
+	mount -t sysfs    sys  /sys         2>/dev/null || true
+	mount -t devtmpfs dev  /dev         2>/dev/null || true
+	mount -t tmpfs    tmp  /tmp         2>/dev/null || true
 
-# Terminals (aerolvm shell, exec -t, SSH) need devpts on /dev/pts: without
-# it, opening /dev/ptmx fails with ENODEV. A container runtime mounts it
-# from the OCI spec; in a VM nothing does but us. It goes after /dev, which
-# would hide it, with the options runc uses (gid 5 is "tty").
-mkdir -p /dev/pts
-mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts 2>/dev/null || true
+	# Terminals (aerolvm shell, exec -t, SSH) need devpts on /dev/pts:
+	# without it, opening /dev/ptmx fails with ENODEV. A container runtime
+	# mounts it from the OCI spec; in a VM nothing does but us. It goes
+	# after /dev, which would hide it, with the options runc uses (gid 5 is
+	# "tty").
+	mkdir -p /dev/pts
+	mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts 2>/dev/null || true
+}
+mount_system
+
+# A writable root, for a template's VM. Its root disk is the template's,
+# shared read-only by every sandbox made from it; the host asks for an
+# overlay with aerolvm.root_overlay=<disk> on the kernel command line, and
+# toolboxd puts an overlayfs over the root with its upper layer on that
+# disk. It runs now, while this script is the only process, so the move
+# happens under nothing that runs. The template's snapshot is taken later
+# with the overlay in place, and every sandbox resumes on its own copy of
+# the disk. If the move fails, the root stays read-only, as before.
+root_overlay=""
+if [ -r /proc/cmdline ]; then
+	read -r cmdline < /proc/cmdline || true
+	for arg in $cmdline; do
+		case "$arg" in
+		aerolvm.root_overlay=*) root_overlay=${arg#aerolvm.root_overlay=} ;;
+		esac
+	done
+fi
+if [ -n "$root_overlay" ]; then
+	if /usr/local/bin/toolboxd --root-overlay "/dev/$root_overlay"; then
+		mount_system
+	else
+		echo "toolboxd-init: no writable root; it stays read-only" >&2
+	fi
+fi
 
 find_cmd() {
 	if command -v "$1" >/dev/null 2>&1; then

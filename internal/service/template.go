@@ -15,6 +15,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -82,9 +83,13 @@ type TemplateSnapshotRequest struct {
 	RootfsPath    string
 	OutMemoryPath string
 	OutStatePath  string
-	GuestCID      uint32
-	MemoryMB      int
-	VCPU          int
+	// OutOverlayPath is where the snapshotter saves the template's overlay
+	// image when the guest gets a writable root (named after the memory
+	// file, firecracker.SnapshotOverlayPath).
+	OutOverlayPath string
+	GuestCID       uint32
+	MemoryMB       int
+	VCPU           int
 }
 
 // TemplateSnapshotResult is what the snapshot phase returns. Checksum is
@@ -100,6 +105,22 @@ type TemplateSnapshotResult struct {
 	// VM booted under (pkg/firecracker.NestedVirt), recorded on the row
 	// with the checksum.
 	NestedVirt string
+	// RootOverlay: the template's sandboxes have a writable root, and the
+	// overlay image is at OutOverlayPath. The checksum says so too (its
+	// third part, firecracker.HasRootOverlay), and is what the row keeps.
+	RootOverlay bool
+}
+
+// TemplateSnapshotOverlayPath is the overlay image every sandbox made from
+// tpl's snapshot starts its overlay disk from, when the snapshot's guest
+// has a writable root; "" when its sandboxes keep a read-only root. The
+// checksum says which, so the image and the memory that mounted it are
+// always the same snapshot's.
+func TemplateSnapshotOverlayPath(tpl *models.Template) string {
+	if tpl == nil || !firecracker.HasRootOverlay(tpl.SnapshotChecksum) {
+		return ""
+	}
+	return firecracker.SnapshotOverlayPath(tpl.SnapshotMemoryPath)
 }
 
 // TemplateSnapshotter is the seam the template service uses to capture
@@ -230,6 +251,7 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 	rootfsOut := filepath.Join(dir, "rootfs.ext4")
 	memOut := filepath.Join(dir, snapshotMemoryFilename)
 	stateOut := filepath.Join(dir, snapshotStateFilename)
+	overlayOut := firecracker.SnapshotOverlayPath(memOut)
 
 	timeout := s.cfg.FirecrackerTemplateBuildTimeout
 	if timeout <= 0 {
@@ -337,13 +359,14 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 		// withTemplateSnapshotLock's fresh clock.
 		unlockSnapshot := s.lockTemplateSnapshot(id)
 		snap, snapErr := s.templateSnapshotter.SnapshotTemplate(ctx, TemplateSnapshotRequest{
-			TemplateID:    id,
-			RootfsPath:    rootfsOut,
-			OutMemoryPath: memOut,
-			OutStatePath:  stateOut,
-			GuestCID:      cid,
-			MemoryMB:      s.cfg.FirecrackerTemplateMemoryMB,
-			VCPU:          s.cfg.FirecrackerTemplateVCPU,
+			TemplateID:     id,
+			RootfsPath:     rootfsOut,
+			OutMemoryPath:  memOut,
+			OutStatePath:   stateOut,
+			OutOverlayPath: overlayOut,
+			GuestCID:       cid,
+			MemoryMB:       s.cfg.FirecrackerTemplateMemoryMB,
+			VCPU:           s.cfg.FirecrackerTemplateVCPU,
 		})
 		unlockSnapshot()
 		if snapErr != nil {
@@ -400,11 +423,13 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 			SnapshotChecksum: snap.Checksum,
 			VsockCID:         cid,
 			NestedVirt:       snap.NestedVirt,
+			WritableRoot:     snap.RootOverlay,
 			CreatedAt:        time.Now().UTC(),
 		}); mErr != nil {
 			s.logger.Warn("template build: manifest write failed", "template_id", id, "error", mErr)
 		}
-		s.logger.Info("audit template build finished", "template_id", id, "status", models.TemplateStatusReady, "size_bytes", rootfsSizeBytes, "snapshot_size_bytes", snapshotSize, "vsock_cid", cid)
+		s.logger.Info("audit template build finished", "template_id", id, "status", models.TemplateStatusReady, "size_bytes", rootfsSizeBytes, "snapshot_size_bytes", snapshotSize, "vsock_cid", cid,
+			"writable_root", snap.RootOverlay)
 	}()
 }
 
@@ -413,11 +438,15 @@ func (s *Service) kickTemplateBuild(template *models.Template) {
 // is unexported because nothing outside this package should depend on
 // its shape — the SQLite row is the contract.
 type templateManifest struct {
-	SourceImage      string    `json:"source_image"`
-	SnapshotChecksum string    `json:"snapshot_checksum"`
-	VsockCID         uint32    `json:"vsock_cid"`
-	NestedVirt       string    `json:"nested_virt,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
+	SourceImage      string `json:"source_image"`
+	SnapshotChecksum string `json:"snapshot_checksum"`
+	VsockCID         uint32 `json:"vsock_cid"`
+	NestedVirt       string `json:"nested_virt,omitempty"`
+	// WritableRoot: the template's sandboxes have a writable root on their
+	// overlay disk. False for a template built before that, whose
+	// sandboxes can write only to /tmp.
+	WritableRoot bool      `json:"writable_root"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 func writeTemplateManifest(path string, m templateManifest) error {
