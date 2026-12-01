@@ -492,8 +492,10 @@ func podRefusals() []podRefusal {
 		// addresses: a plugin that ignores it must not pass unseen.
 		{name: "private ranges blocked, NetworkPolicy not known to be enforced", flags: []string{"--set", "podMode.networkPolicyEnforced=false"},
 			names: "podMode.networkPolicyEnforced=true"},
-		{name: "a deny floor, NetworkPolicy not known to be enforced", flags: []string{"--set", "podMode.networkPolicyEnforced=false",
+		{name: "private ranges only, NetworkPolicy not known to be enforced", flags: []string{"--set", "podMode.networkPolicyEnforced=false",
 			"--set", "worker.blockPrivateByDefault=false", "--set", "worker.egressPrivateRanges={100.64.0.0/16}"}, names: "podMode.networkPolicyEnforced=true"},
+		{name: "a deny floor only, NetworkPolicy not known to be enforced", flags: []string{"--set", "podMode.networkPolicyEnforced=false",
+			"--set", "worker.blockPrivateByDefault=false", "--set", "worker.egressDenyFloor={10.96.0.1}"}, names: "podMode.networkPolicyEnforced=true"},
 		{name: "enforced is not a yes or no", flags: []string{"--set-string", "podMode.networkPolicyEnforced=yes"}, names: "podMode.networkPolicyEnforced is true or false"},
 		{name: "no RuntimeClass", flags: []string{"--set", "podMode.runtimeClasses=null"}, names: "podMode.runtimeClasses"},
 		{name: "a runtime sandboxd does not name", flags: []string{"--set", "podMode.runtimeClasses.kata=kata-qemu"}, names: "podMode.runtimeClasses.kata"},
@@ -559,6 +561,15 @@ func TestChartPodModeRefusals(t *testing.T) {
 	t.Run("an install mode the chart does not know", func(t *testing.T) {
 		if _, err := renderChart(helm, "--set", "install.mode=pods"); err == nil || !strings.Contains(err.Error(), "install.mode is default or pod") {
 			t.Fatalf("install.mode=pods: err = %v", err)
+		}
+	})
+	t.Run("the chart's own defaults are refused until the plugin is vouched for", func(t *testing.T) {
+		// Only install.mode=pod: every other value is the chart's default.
+		// If podMode.networkPolicyEnforced or worker.blockPrivateByDefault
+		// ever defaults the other way, this refusal disappears silently.
+		_, err := renderChart(helm, "--set", "install.mode=pod")
+		if err == nil || !strings.Contains(err.Error(), "podMode.networkPolicyEnforced=true") {
+			t.Fatalf("pod mode on the chart's defaults: err = %v, want the refusal naming podMode.networkPolicyEnforced=true", err)
 		}
 	})
 	t.Run("private addresses open on purpose, plugin unknown", func(t *testing.T) {
