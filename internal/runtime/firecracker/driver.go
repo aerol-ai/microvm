@@ -169,7 +169,12 @@ type Driver struct {
 	// paused VM, thawing the guest's disk) run once it is thawed
 	// (finishFrozenAdoption).
 	frozenAdopted map[string]frozenAdoption
-	healthMu      sync.Mutex
+	// nitroEnded holds a Nitro VM's shape from the moment Stop ended it
+	// until its disks are kept (nitro.go stopNitro): a retried Stop then
+	// keeps them without a VM to freeze, and Inspect reports it stopped.
+	nitroEnded map[string]firecracker.MachineConfig
+
+	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
 	// binary path and kernel artifact are static for a daemon lifetime, so
 	// recomputing on every /health call just burns a subprocess and disk reads
@@ -180,6 +185,9 @@ type Driver struct {
 	verifyMu          sync.Mutex
 	verifiedSnapshots map[snapshotVerifyKey]*snapshotVerifyEntry
 	verifiedTemplates map[string]snapshotVerifyKey
+
+	// budget is the Nitro backend's admission (nitro_budget.go); nil on KVM.
+	budget *nitroBudget
 }
 
 // TapPool is the interface Driver depends on for network allocation.
@@ -295,6 +303,13 @@ type Config struct {
 	// Off, every VM this node boots hides them (nested_virt.go). Mirrors
 	// internal/config.Config.FirecrackerNestedVirt.
 	NestedVirt bool
+	// Backend is config.FirecrackerBackendKVM ("kvm", also when empty) or
+	// config.FirecrackerBackendNitro (nitro.go). NitroMode is
+	// config.FirecrackerNitroModeDirect or ...Confidential; only the Nitro
+	// backend reads it. Mirror SB_FIRECRACKER_BACKEND /
+	// SB_FIRECRACKER_NITRO_MODE.
+	Backend   string
+	NitroMode string
 }
 
 // FromDaemonConfig copies the Firecracker-relevant fields out of the full
@@ -321,6 +336,8 @@ func FromDaemonConfig(c config.Config) Config {
 		ToolboxBinaryPath:    c.ToolboxBinaryPath,
 		VMMCgroupParent:      c.HostProcessCgroupParent,
 		NestedVirt:           c.FirecrackerNestedVirt,
+		Backend:              c.FirecrackerBackend,
+		NitroMode:            c.FirecrackerNitroMode,
 	}
 }
 
@@ -344,6 +361,7 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 
 		nestedVirt:    make(map[string]firecracker.NestedVirt),
 		frozenAdopted: make(map[string]frozenAdoption),
+		nitroEnded:    make(map[string]firecracker.MachineConfig),
 	}
 	// Default spawn function wires the real vmm. Tests overwrite via
 	// SetSpawner. The captured logger is used inside newVMM, so the
@@ -358,6 +376,9 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 	}
 	d.snapshotVerifier = verifySnapshotChecksum
 	d.toolboxTCPProbe = d.probeToolboxTCP
+	if d.nitro() {
+		d.budget = newNitroBudget(runtime.NumCPU(), logger)
+	}
 	return d
 }
 
@@ -552,6 +573,28 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := validateSandboxID(allocID); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: %w", err)
 	}
+	if err := d.checkRuntimeFits(req.Runtime); err != nil {
+		return nil, err
+	}
+	if d.nitro() && req.TemplateID != "" {
+		return nil, errNitroUnsupported("start from a template snapshot")
+	}
+	nitroHeld := false
+	if d.nitro() {
+		if err := checkNitroShape(req.MemoryMB); err != nil {
+			return nil, err
+		}
+		took, err := d.budget.reserve(allocID, vcpuFromRequest(req.CPU), d.nitroNeed(req.MemoryMB, req.OverlaySizeGB > 0))
+		if err != nil {
+			return nil, err
+		}
+		nitroHeld = took
+	}
+	defer func() {
+		if nitroHeld {
+			d.budget.release(allocID)
+		}
+	}()
 
 	// Phase 0 (plans/firecracker-create-latency.md): per-stage boot
 	// attribution. The recorder rides the request context (nil-safe
@@ -939,6 +982,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		}
 	} else {
 		if err := client.Action(ctx, firecracker.Action{ActionType: firecracker.ActionInstanceStart}); err != nil {
+			if full := d.nitroOutOfResources(allocID, err); full != nil {
+				return nil, full
+			}
 			return nil, fmt.Errorf("firecracker runtime: action InstanceStart: %w", err)
 		}
 		// Split mode: the helper gives the vsock socket, bound at the
@@ -1023,6 +1069,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// `released = true`, so a panic between them still cleans up the
 	// half-built state (the deferred closures run on panic).
 	released = true
+	nitroHeld = false  // the VM's now; Stop and Destroy give it back
 	tapRemoved = false // sandbox-owned now; Destroy will remove
 	// A cold boot got this node's setting (configureVMM); a clone has the
 	// CPU its template was saved with.
@@ -1061,12 +1108,17 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 		// snapshot; flipping it post-boot requires a snapshot+restore
 		// cycle. Phase 4 will use this; Phase 1 sandboxes don't
 		// snapshot but we pay the (small) overhead now for uniformity.
-		TrackDirtyPages: true,
+		// A Nitro VM is never snapshotted, and Firecracker refuses the
+		// setting there at InstanceStart.
+		TrackDirtyPages: !d.nitro(),
 	}); err != nil {
 		return fmt.Errorf("firecracker runtime: PutMachineConfig: %w", err)
 	}
-	if err := d.configureGuestCPU(ctx, client); err != nil {
-		return fmt.Errorf("firecracker runtime: %w", err)
+	if !d.nitro() {
+		// No CPU template on Nitro: Firecracker refuses one at InstanceStart.
+		if err := d.configureGuestCPU(ctx, client); err != nil {
+			return fmt.Errorf("firecracker runtime: %w", err)
+		}
 	}
 	// In jailer mode firecracker is chrooted into the runDir, so every file
 	// path handed to its API must be chroot-relative and the file must live
@@ -1092,7 +1144,7 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	// override is present iff the shim is actually in the image.
 	if err := client.PutBootSource(ctx, firecracker.BootSource{
 		KernelImagePath: kernelAPIPath,
-		BootArgs:        coldBootArgs(slot, d.cfg.ToolboxBinaryPath != ""),
+		BootArgs:        d.bootArgs(slot),
 	}); err != nil {
 		return fmt.Errorf("firecracker runtime: PutBootSource: %w", err)
 	}
@@ -1146,6 +1198,9 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 		UDSPath:  hostVsockUDSName, // chroot-relative; jailer resolves it
 	}); err != nil {
 		return fmt.Errorf("firecracker runtime: PutVsock: %w", err)
+	}
+	if err := d.putEnclave(ctx, client); err != nil {
+		return fmt.Errorf("firecracker runtime: %w", err)
 	}
 	return nil
 }
@@ -1567,6 +1622,31 @@ func (d *Driver) StartWithIdentity(ctx context.Context, containerRef, sandboxID,
 	return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
 }
 
+// StartWithIdentityEnv implements runtime.EnvIdentityStarter, which the
+// service prefers. On KVM it is StartWithIdentity: the restored memory
+// holds the env, and loadEnv is never called. On Nitro the guest boots
+// afresh from its kept disk (startNitro), so its env is handed over again.
+func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandboxID, toolboxToken string, loadEnv sbruntime.AdoptEnvLoader) (*models.SandboxRuntimeState, error) {
+	if containerRef != sandboxID {
+		return nil, fmt.Errorf("firecracker runtime: start %q: runtime reference does not name sandbox %q", containerRef, sandboxID)
+	}
+	if !d.nitro() {
+		return d.startFromSandboxSnapshot(ctx, sandboxID, toolboxToken)
+	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		// The last Stop ended the VM but has not kept its disks yet. The VM
+		// is still recorded, so startChecks would report it running: keep
+		// the disks first, then boot from them.
+		if err := d.stopNitro(ctx, sandboxID); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: the last stop has not kept its disks yet: %w", sandboxID, err)
+		}
+	}
+	if state, err := d.startChecks(ctx, sandboxID); err != nil || state != nil {
+		return state, err
+	}
+	return d.startNitro(ctx, sandboxID, toolboxToken, loadEnv)
+}
+
 // Stop captures a full per-sandbox snapshot, persists the root/overlay disk
 // files that snapshot expects, then tears down the VMM and host TAP. The TAP
 // pool allocation is intentionally kept so Start can restore the same guest IP
@@ -1580,6 +1660,9 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string) error {
 		return fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, err)
 	}
 	defer release()
+	if d.nitro() {
+		return d.stopNitro(ctx, sandboxID)
+	}
 	return d.stopToSandboxSnapshot(ctx, sandboxID)
 }
 
@@ -1608,6 +1691,7 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	// Before Shutdown, so a slow Shutdown can't leave the sampler reading
 	// a dying pid for one extra tick.
 	handle, hasHandle := d.unregister(sandboxID)
+	defer d.budget.release(sandboxID)
 
 	var firstErr error
 	rememberErr := func(err error) {
@@ -1735,6 +1819,9 @@ func (d *Driver) Inspect(ctx context.Context, sandboxID string) (*models.Sandbox
 	if !ok {
 		return nil, nil
 	}
+	if _, ended := d.nitroEndedShape(sandboxID); ended {
+		return &models.SandboxRuntimeState{SandboxID: sandboxID, Status: models.SandboxStatusStopped}, nil
+	}
 	// A VM the ownership lease froze cannot answer (the call would wait
 	// out the client's 30 s): it is alive, and the fence, not reconcile,
 	// decides what becomes of it.
@@ -1772,6 +1859,12 @@ func (d *Driver) ListManaged(ctx context.Context) (map[string]*models.SandboxRun
 
 	out := make(map[string]*models.SandboxRuntimeState, len(ids))
 	for i, id := range ids {
+		// A Nitro VM whose Stop ended it but could not keep its disks yet
+		// is stopped, not gone (nitro.go stopNitro).
+		if _, ended := d.nitroEndedShape(id); ended {
+			out[id] = &models.SandboxRuntimeState{SandboxID: id, Status: models.SandboxStatusStopped}
+			continue
+		}
 		// A VM the ownership lease froze is alive and cannot answer: not
 		// asked, or reconcile at boot (and every pass of a partition)
 		// pays the timeout for each one in turn.
@@ -1886,6 +1979,10 @@ func (d *Driver) RuntimeHealth(ctx context.Context) string {
 	status := "ok"
 	if err := d.Ping(ctx); err != nil {
 		status = err.Error()
+	} else if d.nitro() {
+		if err := d.nitroHealth(ctx); err != nil {
+			status = err.Error()
+		}
 	} else if err := d.validateVMGenIDCapability(ctx); err != nil {
 		status = err.Error()
 	}
@@ -1895,7 +1992,7 @@ func (d *Driver) RuntimeHealth(ctx context.Context) string {
 }
 
 func (d *Driver) validateVMGenIDCapability(ctx context.Context) error {
-	if err := d.requireFirecrackerVersion(ctx, 1, 8, 0); err != nil {
+	if err := d.requireFirecrackerVersion(ctx, "vmgenid", 1, 8, 0); err != nil {
 		return err
 	}
 	if err := d.requireKernelVMGenID(); err != nil {
@@ -1904,23 +2001,25 @@ func (d *Driver) validateVMGenIDCapability(ctx context.Context) error {
 	return nil
 }
 
-func (d *Driver) requireFirecrackerVersion(ctx context.Context, wantMajor, wantMinor, wantPatch int) error {
+// requireFirecrackerVersion checks the binary is at least the version
+// that what (a feature, named in the error) needs.
+func (d *Driver) requireFirecrackerVersion(ctx context.Context, what string, wantMajor, wantMinor, wantPatch int) error {
 	out, err := exec.CommandContext(ctx, d.cfg.FirecrackerBinary, "--version").CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("firecracker runtime: vmgenid capability check failed to exec %q --version: %w",
-			d.cfg.FirecrackerBinary, err)
+		return fmt.Errorf("firecracker runtime: %s capability check failed to exec %q --version: %w",
+			what, d.cfg.FirecrackerBinary, err)
 	}
 	m := firecrackerVersionRE.FindStringSubmatch(string(out))
 	if len(m) != 4 {
-		return fmt.Errorf("firecracker runtime: vmgenid capability check could not parse firecracker version from %q",
-			strings.TrimSpace(string(out)))
+		return fmt.Errorf("firecracker runtime: %s capability check could not parse firecracker version from %q",
+			what, strings.TrimSpace(string(out)))
 	}
 	gotMajor, _ := strconv.Atoi(m[1])
 	gotMinor, _ := strconv.Atoi(m[2])
 	gotPatch, _ := strconv.Atoi(m[3])
 	if versionLess(gotMajor, gotMinor, gotPatch, wantMajor, wantMinor, wantPatch) {
-		return fmt.Errorf("firecracker runtime: vmgenid requires Firecracker >= %d.%d.%d, found %d.%d.%d",
-			wantMajor, wantMinor, wantPatch, gotMajor, gotMinor, gotPatch)
+		return fmt.Errorf("firecracker runtime: %s requires Firecracker >= %d.%d.%d, found %d.%d.%d",
+			what, wantMajor, wantMinor, wantPatch, gotMajor, gotMinor, gotPatch)
 	}
 	return nil
 }

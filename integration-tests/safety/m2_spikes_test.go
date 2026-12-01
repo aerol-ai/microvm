@@ -504,6 +504,9 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 		// the results: the installer's output, the journal and the log
 		// copy all go through mask.
 		"m2/spa-userdata.sh": {"--build-from-source 2>&1 | mask", "| mask | gzip", "mask </var/log/spa.log"},
+		// The same for the sandboxd step: its log and its setup log go
+		// up masked, and so does a failed setup's tail on the console.
+		"m2/spb-run.sh": {`for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do`, `sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" "$f" | gzip`, `tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat`},
 	} {
 		b, err := os.ReadFile(k8sFile(t, f))
 		if err != nil {
@@ -515,9 +518,173 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 			}
 		}
 	}
-	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh"} {
+	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh"} {
 		if out, err := exec.Command("bash", "-n", k8sFile(t, "m2", f)).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", f, err, out)
 		}
+	}
+}
+
+// nitroStandIn is sandboxd on a Nitro node, as far as the SP-B "sandboxd"
+// step (spb_sandboxd.py, plan §4.3) asks it things. noEgress makes every
+// guest fail to reach the internet; loseEnv makes a start come back
+// without the sandbox's env.
+type nitroStandIn struct {
+	mu       sync.Mutex
+	next     int
+	noEgress bool
+	loseEnv  bool
+	// rawRefusal answers a create past the cap as Firecracker would without
+	// AerolVM's budget (a 400 from InstanceStart), not with a capacity 503.
+	rawRefusal bool
+	sb         map[string]*nitroGuest
+}
+
+// nitroStandInCap is how many sandboxes the stand-in runs at once.
+const nitroStandInCap = 6
+
+type nitroGuest struct {
+	env, file string
+	boot      int
+}
+
+func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reply := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	var body map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	refuse := func(op string) {
+		reply(http.StatusNotImplemented, map[string]string{"error": `runtime "firecracker-nitro" cannot ` + op + ` yet on this build: runtime not yet implemented on this build`})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sb == nil {
+		s.sb = map[string]*nitroGuest{}
+	}
+	parts := strings.Split(r.URL.Path, "/")
+	var g *nitroGuest
+	if len(parts) > 3 {
+		g = s.sb[parts[3]]
+	}
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/runtimes":
+		reply(200, map[string]any{"runtimes": []map[string]any{
+			{"name": "docker", "available": true},
+			{"name": "firecracker", "backend": "kvm", "available": false},
+			{"name": "firecracker-nitro", "backend": "nitro", "available": true},
+		}})
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+		if body["runtime"] != "firecracker-nitro" {
+			reply(http.StatusNotImplemented, map[string]string{"error": fmt.Sprintf(`runtime %q is not offered here (offered: docker, firecracker-nitro)`, body["runtime"])})
+			return
+		}
+		if len(s.sb) >= nitroStandInCap {
+			if s.rawRefusal {
+				reply(http.StatusBadRequest, map[string]string{"error": "firecracker runtime: action InstanceStart: A Nitro Enclave does not have enough vCPUs"})
+				return
+			}
+			reply(http.StatusServiceUnavailable, map[string]string{"error": "Nitro vCPU budget: no free slot (host capacity exceeded)"})
+			return
+		}
+		s.next++
+		id := fmt.Sprintf("sb-%d", s.next)
+		env, _ := body["env"].(map[string]any)
+		val, _ := env["SPB_ENV"].(string)
+		s.sb[id] = &nitroGuest{env: val}
+		reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro", "backend": "nitro"})
+	case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
+		cmd, _ := body["command"].(string)
+		out := ""
+		switch {
+		case strings.Contains(cmd, "ran-"):
+			out = "ran-42"
+		case strings.Contains(cmd, "nitro-file"):
+			out = "nitro-file"
+		case strings.Contains(cmd, "wget"):
+			out = "net-ok"
+			if s.noEgress {
+				out = "net-fail"
+			}
+		case strings.Contains(cmd, "> /root/spb-keep.txt"):
+			g.file = "persist"
+		case cmd == "cat /root/spb-keep.txt":
+			out = g.file
+		case cmd == "echo $SPB_ENV":
+			out = g.env
+		case cmd == "cat /proc/sys/kernel/random/boot_id":
+			out = fmt.Sprintf("boot-%d", g.boot)
+		case strings.HasPrefix(cmd, "ip -4 -o addr show eth0"):
+			out = "172.16.0.2/30"
+		case cmd == "uname -r":
+			out = "6.18.62"
+		case cmd == "cat /proc/cmdline":
+			out = "console=ttyS0 reboot=k panic=1 nomodules quiet ipv6.disable_ipv6=1 init=/usr/local/bin/toolboxd-init root=/dev/vda"
+		default:
+			out = "0"
+		}
+		reply(200, map[string]any{"stdout": out, "exit_code": 0})
+	case strings.HasSuffix(r.URL.Path, "/stop"):
+		reply(200, map[string]any{"status": "stopped"})
+	case strings.HasSuffix(r.URL.Path, "/start"):
+		g.boot++
+		if s.loseEnv {
+			g.env = ""
+		}
+		reply(200, map[string]any{"status": "started"})
+	case strings.HasSuffix(r.URL.Path, "/snapshot"):
+		refuse("take a snapshot")
+	case r.Method == http.MethodDelete:
+		delete(s.sb, parts[3])
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		reply(http.StatusNotFound, map[string]string{"error": "stand-in: " + r.Method + " " + r.URL.Path})
+	}
+}
+
+// The SP-B "sandboxd" step (plan §4.3) judges AerolVM's own sandboxd on a
+// Nitro node through its API: run against a stand-in that behaves, the
+// verdict is go; with guests that cannot reach the internet it is NO GO.
+// Only the steps asked for are judged, so a sandboxd-only run is not a
+// failed SP-B for steps 1-4 it never ran.
+func TestM2SPBSandboxdStepVerdict(t *testing.T) {
+	needTools(t, "python3")
+	for _, c := range []struct {
+		name                          string
+		noEgress, loseEnv, rawRefusal bool
+		want                          string
+	}{
+		{"guests reach the internet and keep their env across a start", false, false, false, "VERDICT SP-B: go"},
+		{"guests cannot reach the internet", true, false, false, "VERDICT SP-B: NO GO"},
+		{"a start loses the env", false, true, false, "VERDICT SP-B: NO GO"},
+		{"the budget is Firecracker's refusal, not AerolVM's", false, false, true, "VERDICT SP-B: NO GO"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(&nitroStandIn{noEgress: c.noEgress, loseEnv: c.loseEnv, rawRefusal: c.rawRefusal})
+			defer srv.Close()
+			dir := t.TempDir()
+			pat, results := filepath.Join(dir, "pat"), filepath.Join(dir, "results.jsonl")
+			if err := os.WriteFile(pat, []byte("standin\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spb := k8sFile(t, "m2", "spb.py")
+			// Not -I: spb.py imports spb_sandboxd from its own folder, as
+			// it does on the node (spb-run.sh).
+			run := exec.Command("python3", spb, "sandboxd", "--samples", "3", "--results", results)
+			run.Env = append(os.Environ(), "SPB_API="+srv.URL, "SPB_PAT_FILE="+pat,
+				"SPB_SETTLE=0", "SPB_RETRY_AFTER=0", "SPB_NITRO_SYSFS="+filepath.Join(dir, "no-nitro"))
+			run.Dir = filepath.Dir(spb)
+			if out, err := run.CombinedOutput(); err != nil {
+				t.Fatalf("spb.py sandboxd: %v\n%s", err, out)
+			}
+			v := exec.Command("python3", spb, "verdict", "--results", results, "--steps", "sandboxd")
+			v.Dir = filepath.Dir(spb)
+			out, _ := v.CombinedOutput()
+			if !strings.Contains(string(out), c.want) || strings.Contains(string(out), "VERDICT step1") {
+				t.Fatalf("verdict: want %q and no step1 line\n%s", c.want, out)
+			}
+		})
 	}
 }
