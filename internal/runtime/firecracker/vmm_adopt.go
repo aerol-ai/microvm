@@ -366,11 +366,11 @@ type VMMKeeper func(ctx context.Context, sandboxID string) (bool, error)
 
 // AdoptRunningVMs takes over the VMs a previous sandboxd left running. A VM
 // whose sandbox should still run is registered as if this sandboxd had
-// started it; any other VM in the VMs' cgroup (a warm-pool VM, a template's
-// snapshot VM, a create the restart cut short, a stopped sandbox's) is
-// killed. Call it once at boot, before anything creates, starts or
-// reconciles a sandbox: reconcile reaps a started sandbox whose VM the
-// driver does not know.
+// started it; any other VM in the VMs' cgroup (a warm-pool VM, a Nitro
+// parked VM, a template's snapshot VM, a create the restart cut short, a
+// stopped sandbox's) is killed. Call it once at boot, before anything
+// creates, starts or reconciles a sandbox: reconcile reaps a started
+// sandbox whose VM the driver does not know.
 //
 // A VM is found by its record, or, without one, by its command line: a
 // release before records started its VMs in sandboxd's cgroup, and the
@@ -403,7 +403,10 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 		if adopted[pid] {
 			continue
 		}
-		if rec, ok := d.discoverVM(ctx, pid, boot); ok && !recorded[rec.SandboxID] {
+		// A parked VM (nitro_park.go) never has a record and is never
+		// kept, whatever the store says: it is killed as a stray below,
+		// and SweepNitroParked frees its TAP slot and run dir.
+		if rec, ok := d.discoverVM(ctx, pid, boot); ok && !recorded[rec.SandboxID] && !isNitroParkedID(rec.SandboxID) {
 			recorded[rec.SandboxID] = true
 			if d.adoptVM(ctx, rec, keep) {
 				adopted[pid] = true
@@ -553,7 +556,8 @@ func (d *Driver) markVMMRecordEnded(sandboxID string, handle VMMHandle, guestCID
 	if dir == "" {
 		return nil
 	}
-	// A Nitro VM always owns its run folder: Nitro has no warm pool.
+	// A Nitro VM always owns its run folder: a claimed parked VM's is the
+	// one it was parked in, its own (nitro_park.go).
 	rec := vmmRecord{SandboxID: sandboxID, APISocket: handle.APISocket(), RunDir: handle.RunDir(), VsockCID: guestCID, OwnsRunDir: true}
 	if raw, err := os.ReadFile(filepath.Join(dir, sandboxID+".json")); err == nil {
 		var old vmmRecord

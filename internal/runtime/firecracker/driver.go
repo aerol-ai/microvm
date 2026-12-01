@@ -188,6 +188,10 @@ type Driver struct {
 
 	// budget is the Nitro backend's admission (nitro_budget.go); nil on KVM.
 	budget *nitroBudget
+	// parked is the Nitro backend's parked pool (nitro_park.go); nil on KVM
+	// and while SB_FIRECRACKER_NITRO_PARKED_POOL is empty. Set once at boot
+	// (StartNitroParkedPool), before any create.
+	parked *nitroParkPool
 }
 
 // TapPool is the interface Driver depends on for network allocation.
@@ -579,17 +583,12 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if d.nitro() && req.TemplateID != "" {
 		return nil, errNitroUnsupported("start from a template snapshot")
 	}
-	nitroHeld := false
 	if d.nitro() {
 		if err := checkNitroShape(req.MemoryMB); err != nil {
 			return nil, err
 		}
-		took, err := d.budget.reserve(allocID, vcpuFromRequest(req.CPU), d.nitroNeed(req.MemoryMB, req.OverlaySizeGB > 0))
-		if err != nil {
-			return nil, err
-		}
-		nitroHeld = took
 	}
+	nitroHeld := false
 	defer func() {
 		if nitroHeld {
 			d.budget.release(allocID)
@@ -631,6 +630,18 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if strings.TrimSpace(toolboxToken) == "" {
 		return nil, fmt.Errorf("firecracker runtime: %w", errGuestTokenMissing)
 	}
+	if d.nitro() {
+		// A parked VM of this image and shape skips the boot (nitro_park.go).
+		if state, hit := d.claimParked(ctx, req, allocID, toolboxToken); hit {
+			return state, nil
+		}
+		// Past the budget, parked VMs give way to this create.
+		took, err := d.reserveNitro(ctx, allocID, vcpuFromRequest(req.CPU), d.nitroNeed(req.MemoryMB, req.OverlaySizeGB > 0))
+		if err != nil {
+			return nil, err
+		}
+		nitroHeld = took
+	}
 
 	// Step 1: Phase 4 warm-VMM pool fast path. Resolve the template
 	// early (before cold-spawn) so a pool hit avoids spending the
@@ -668,6 +679,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// Step 1b: allocate the network slot for the cold-spawn path.
 	tapAllocStart := time.Now()
 	slot, err := d.pool.Allocate(ctx, allocID, time.Now())
+	if err != nil && d.parked != nil {
+		// Nitro only (d.parked is nil on KVM): parked VMs give their TAP
+		// slots way to a real create (nitro_park.go).
+		slot, err = d.allocateTapPastParked(ctx, allocID, err)
+	}
 	timing.RecordStage("fc_tap_alloc", time.Since(tapAllocStart))
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: tap allocate: %w", err)

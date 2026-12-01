@@ -29,7 +29,9 @@ import (
 //     virtualization on KVM (nested_virt.go), so it is skipped here.
 //   - No memory snapshots and no paused state: no template snapshots, no
 //     warm VMM pool, no memory moves. Stop keeps the disks and ends the VM;
-//     Start boots it again from them (stopNitro, startNitro).
+//     Start boots it again from them (stopNitro, startNitro). Warm creates
+//     come from a pool of booted VMs instead (nitro_park.go, off by
+//     default).
 //   - The guest kernel is an EFI bzImage that needs PCI, so the boot line
 //     drops pci=off.
 //
