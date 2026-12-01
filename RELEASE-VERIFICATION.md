@@ -82,3 +82,19 @@ gh attestation verify oci://ghcr.io/aerol-ai/charts/aerolvm@sha256:<digest> \
 ```
 
 Then install the file you checked, not the registry tag, so nothing can change in between: `helm install aerolvm ./aerolvm-1.2.3.tgz`.
+
+## Nitro guest kernel
+
+From the release that adds it, each release also carries the guest kernel for Firecracker on AWS Nitro (the `firecracker-nitro` runtime): `nitro-guest-kernel_x86_64.bzImage`, the config it was built with (`nitro-guest-kernel_x86_64.config`) and both files' SHA-256 (`nitro-guest-kernel_x86_64.sha256`). The release workflow builds it from source twice and ships it only when both builds give the bytes pinned in `packaging/guest-kernel/nitro.env` at the release tag. That file names the source (an Amazon Linux kernel tag, its commit and the SHA-256 of its archive), the toolchain (an image digest and a dated Debian snapshot) and the fixed build stamps.
+
+1. Check the files with `checksums.txt` and `gh attestation verify`, as for any asset above.
+2. Rebuild the kernel from the tag and compare. This needs Docker that can run `linux/amd64` containers:
+
+```bash
+git clone --depth 1 --branch vX.Y.Z https://github.com/aerol-ai/microvm
+cd microvm
+packaging/guest-kernel/build.sh --out rebuilt --check
+cmp rebuilt/nitro-guest-kernel_x86_64.bzImage /path/to/downloaded/nitro-guest-kernel_x86_64.bzImage
+```
+
+`--check` fails unless the kernel and its config match the pins. A kernel that rebuilds to the same bytes is the kernel the tagged source describes.

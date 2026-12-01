@@ -69,6 +69,10 @@ func TestM2SpikeDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		{"spa.sh", []string{"--dry-run", "--run", "m2t-spa2", "--legs", "bench-m8i-redial"}, []string{
 			`"InstanceType": "m8i.xlarge"`,
 		}},
+		// M2 (a): SP-A in the worker pod, fckind's spa proof.
+		{"spa.sh", []string{"--dry-run", "--run", "m2t-spa3", "--legs", "pod-m8i"}, []string{
+			`"InstanceType": "m8i.2xlarge"`, `"NestedVirtualization": "enabled"`, "'FCK ' lines",
+		}},
 		{"spb.sh", []string{"--dry-run", "--run", "m2t-spb"}, []string{
 			"COST planned", `"EnclaveOptions": {"Enabled": true}`, "al2023-ami-kernel-6.18-x86_64", "'SPB ' lines",
 		}},
@@ -518,7 +522,7 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 			}
 		}
 	}
-	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh"} {
+	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh"} {
 		if out, err := exec.Command("bash", "-n", k8sFile(t, "m2", f)).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", f, err, out)
 		}

@@ -13,7 +13,12 @@
 # come from packaging/images/versions.env. The aerolvm image also takes
 # aerolvm-rootd_linux_<arch>, the root helper, with its .manifest and .sig
 # when the release signed it (sign-rootd); an unsigned helper ships alone,
-# and privilege mode split's supervisor refuses to run it.
+# and privilege mode split's supervisor refuses to run it. For amd64 it
+# takes nitro-guest-kernel_x86_64.bzImage and .config, the Nitro guest
+# kernel (packaging/guest-kernel/build.sh, or the release's guest-kernel
+# job), checked in the image build against packaging/guest-kernel/nitro.env:
+# required with --push, optional otherwise (an image without it has no
+# Nitro guest kernel).
 #
 # With --push the images go to the registry with an SBOM and SLSA provenance
 # attached, and each image's digest is written to <metadata-dir>/<image>.json
@@ -75,6 +80,18 @@ for platform in ${platforms//,/ }; do
     else
       echo "build-images: $src is not signed; privilege mode split will refuse it" >&2
     fi
+    # The Nitro guest kernel, under the names the Dockerfile copies.
+    kernel="$dist/nitro-guest-kernel_x86_64"
+    if [[ "$arch" == amd64 && -f "$kernel.bzImage" ]]; then
+      mkdir -p "$ctx/$arch/nitro-guest-kernel"
+      install -m 0644 "$kernel.bzImage" "$ctx/$arch/nitro-guest-kernel/bzImage"
+      install -m 0644 "$kernel.config" "$ctx/$arch/nitro-guest-kernel/bzImage.config"
+    elif [[ "$arch" == amd64 && "$push" == 1 ]]; then
+      echo "build-images: missing $kernel.bzImage: a pushed image must carry the Nitro guest kernel" >&2
+      exit 1
+    elif [[ "$arch" == amd64 ]]; then
+      echo "build-images: no $kernel.bzImage; this image has no Nitro guest kernel (packaging/guest-kernel/build.sh --out $dist makes one)" >&2
+    fi
   fi
 done
 
@@ -82,7 +99,7 @@ args=(--build-arg "VERSION=$version" --build-arg "REVISION=$(git -C "$root" rev-
 while IFS='=' read -r key value; do
   [[ -z "$key" || "$key" == \#* ]] && continue
   args+=(--build-arg "$key=$value")
-done < "$root/packaging/images/versions.env"
+done < <(cat "$root/packaging/images/versions.env"; grep -E '^NITRO_KERNEL_(CONFIG_)?SHA256_X86_64=' "$root/packaging/guest-kernel/nitro.env")
 
 for image in ${images//,/ }; do
   case "$image" in aerolvm|aerolvm-runtime|aerolvm-edge|aerolvm-operator) ;; *) echo "build-images: unknown image $image" >&2; exit 2 ;; esac

@@ -4,9 +4,10 @@
     python3 -I verdict.py integration-tests/k8s/.state/<run>
 
 Reads each leg's console lines (<leg>.txt). A bench leg prints its own
-verdicts ("SPA VERDICT ..."); a move leg (fckind's proof) passes when the
-sandbox answers after the move with the boot ID it had before and its
-counter kept counting. Plan §4.2's go: warm create under 100 ms p50, no
+verdicts ("SPA VERDICT ..."); a pod leg (fckind's spa proof: the same bench
+from a pod in a kind cluster) prints them as "FCK SPA VERDICT ..."; a move
+leg (fckind's move proof) passes when the sandbox answers after the move
+with the boot ID it had before and its counter kept counting. Plan §4.2's go: warm create under 100 ms p50, no
 pause/resume cycle lost, the move passes. Exit 0 on go, 1 otherwise.
 """
 import glob
@@ -50,7 +51,12 @@ def main(argv):
     for f in legs:
         leg = os.path.basename(f)[:-4]
         lines = [l.rstrip("\n") for l in open(f, errors="replace")]
-        notes, ok = (move(lines) if leg.startswith("move-") else bench(lines))
+        if leg.startswith("move-"):
+            notes, ok = move(lines)
+        elif leg.startswith("pod-"):
+            notes, ok = bench([l[len("FCK "):] for l in lines if l.startswith("FCK SPA ")])
+        else:
+            notes, ok = bench(lines)
         if not any(l.endswith("DONE") for l in lines):
             notes.append("no DONE line: the leg did not finish")
             ok = False
