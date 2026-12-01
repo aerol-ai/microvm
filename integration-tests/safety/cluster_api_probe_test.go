@@ -33,6 +33,8 @@ type apiProbe struct {
 	// env adds to cluster.sh's environment.
 	helm string
 	env  []string
+	// args adds to `cluster.sh up bank-1 --karpenter --workers 0`.
+	args []string
 }
 
 type apiProbeResult struct {
@@ -40,6 +42,8 @@ type apiProbeResult struct {
 	out, log string
 	// world is the stubs' folder (STUB_DIR), for what they recorded.
 	world string
+	// tfvars is the run.tfvars.json up wrote ("" if it wrote none).
+	tfvars string
 }
 
 func runClusterUp(t *testing.T, p apiProbe) apiProbeResult {
@@ -125,13 +129,14 @@ echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("bash", filepath.Join(root, "k8s", "cluster.sh"), "up", "bank-1", "--karpenter", "--workers", "0")
+	cmd := exec.Command("bash", append([]string{filepath.Join(root, "k8s", "cluster.sh"), "up", "bank-1", "--karpenter", "--workers", "0"}, p.args...)...)
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"STUB_LOG="+log, "STUB_DIR="+world, "STUB_IP="+p.ip, "STUB_IP_LATER="+p.later, "STUB_CIDR="+p.cidr,
 		"CLUSTER_API_WAIT="+p.wait, "CLUSTER_API_ROUND="+p.round, "HELM=helm", "TF_VAR_region=")
 	cmd.Env = append(cmd.Env, p.env...)
 	out, _ := cmd.CombinedOutput()
-	return apiProbeResult{code: cmd.ProcessState.ExitCode(), out: string(out), log: readLog(t, log), world: world}
+	tfvars, _ := os.ReadFile(filepath.Join(root, "k8s", ".state", "bank-1", "run.tfvars.json"))
+	return apiProbeResult{code: cmd.ProcessState.ExitCode(), out: string(out), log: readLog(t, log), world: world, tfvars: string(tfvars)}
 }
 
 // helmInstalled reports whether up went on to the Karpenter install, and
