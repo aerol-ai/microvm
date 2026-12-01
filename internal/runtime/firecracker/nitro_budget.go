@@ -96,11 +96,12 @@ func readNitroSysfs(name string) int {
 	if err != nil {
 		return 0
 	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	// Atoi parses to int directly and refuses a value int cannot hold.
+	n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || n < 0 {
 		return 0
 	}
-	return int(n)
+	return n
 }
 
 // readNitroDevice reads mem_pool/total (bytes) and pcie_slots_total.
