@@ -1,0 +1,247 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/aerol-ai/microvm/internal/config"
+)
+
+// fakeJailerUserFiles points the start check at a host where uid 1000 is a
+// cloud image's login user (sudo, bash), as on a Terraform node an older
+// bootstrap set up, with or without a sandboxd-jailer user (996), and
+// returns the two files.
+func fakeJailerUserFiles(t *testing.T, withJailer bool) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	users, groups := filepath.Join(dir, "passwd"), filepath.Join(dir, "group")
+	u := "root:x:0:0:root:/root:/bin/bash\nubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n"
+	g := "root:x:0:\nsudo:x:27:ubuntu\nubuntu:x:1000:\n"
+	if withJailer {
+		u += "sandboxd-jailer:x:996:996::/home/sandboxd-jailer:/usr/sbin/nologin\n"
+		g += "sandboxd-jailer:x:996:\n"
+	}
+	if err := os.WriteFile(users, []byte(u), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(groups, []byte(g), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := jailerUserFiles
+	jailerUserFiles.users, jailerUserFiles.groups = users, groups
+	t.Cleanup(func() { jailerUserFiles = old })
+	return users, groups
+}
+
+// fakeAgentUID makes sandboxd's own uid uid for the test.
+func fakeAgentUID(t *testing.T, uid int) {
+	t.Helper()
+	old := agentUID
+	agentUID = func() int { return uid }
+	t.Cleanup(func() { agentUID = old })
+}
+
+// fakeUseradd points useraddBinary at a script that records its arguments
+// in a file and appends sandboxd-jailer (uid and gid 995) to the user and
+// group files, as useradd --user-group does. It returns the arguments file.
+func fakeUseradd(t *testing.T, users, groups string) string {
+	t.Helper()
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "args")
+	script := filepath.Join(dir, "useradd")
+	body := "#!/bin/sh\necho \"$@\" >> '" + argsFile + "'\n" +
+		"echo 'sandboxd-jailer:x:995:995::/nonexistent:/usr/sbin/nologin' >> '" + users + "'\n" +
+		"echo 'sandboxd-jailer:x:995:' >> '" + groups + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := useraddBinary
+	useraddBinary = script
+	t.Cleanup(func() { useraddBinary = old })
+	return argsFile
+}
+
+func TestEnsureFirecrackerJailerUser(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cfg        config.Config
+		split      bool
+		agent      int
+		withJailer bool
+		wantIDs    [2]int // the ids cfg holds after
+		wantErr    string
+		wantLog    string
+	}{
+		{name: "the jailer as sandboxd-jailer: untouched", cfg: config.Config{UseJailer: true, JailerUID: 996, JailerGID: 996},
+			withJailer: true, wantIDs: [2]int{996, 996}},
+		{name: "no jailer: no user to check", cfg: config.Config{UseJailer: false, JailerUID: 1000, JailerGID: 1000},
+			wantIDs: [2]int{1000, 1000}},
+		{name: "single, the old 1000 login user: switched to the sandboxd-jailer already there",
+			cfg: config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}, withJailer: true, wantIDs: [2]int{996, 996},
+			wantLog: "configured_uid=1000 configured_gid=1000 uid=996 gid=996 made_user=false"},
+		// The root helper always runs the jailer, whatever sandboxd's
+		// setting, and sandboxd cannot make a user: a refusal, as before.
+		{name: "split, the login user: refused", cfg: config.Config{UseJailer: false, JailerUID: 1000, JailerGID: 1000},
+			split: true, agent: 997, withJailer: true, wantIDs: [2]int{1000, 1000}, wantErr: "the user ubuntu, in the sudo group"},
+		{name: "split as sandboxd-jailer", cfg: config.Config{JailerUID: 996, JailerGID: 996}, split: true, agent: 997,
+			withJailer: true, wantIDs: [2]int{996, 996}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeJailerUserFiles(t, tc.withJailer)
+			fakeAgentUID(t, tc.agent)
+			var logs bytes.Buffer
+			cfg := tc.cfg
+			err := ensureFirecrackerJailerUser(context.Background(), &cfg, tc.split, slog.New(slog.NewTextHandler(&logs, nil)))
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error %v, want it to say %q", err, tc.wantErr)
+			}
+			if got := [2]int{cfg.JailerUID, cfg.JailerGID}; got != tc.wantIDs {
+				t.Fatalf("jailer ids %v, want %v", got, tc.wantIDs)
+			}
+			if tc.wantLog == "" && logs.Len() != 0 {
+				t.Fatalf("logged %s", logs.String())
+			}
+			if tc.wantLog != "" && (!strings.Contains(logs.String(), tc.wantLog) || strings.Count(logs.String(), "\n") != 1) {
+				t.Fatalf("log %q, want one line saying %q", logs.String(), tc.wantLog)
+			}
+		})
+	}
+}
+
+// On a node with no sandboxd-jailer, sandboxd runs install.sh's useradd and
+// uses the new user; when its group is there already, useradd puts the
+// user in it rather than make another.
+func TestEnsureFirecrackerJailerUserMakesTheUser(t *testing.T) {
+	for _, tc := range []struct {
+		name, extraGroup, wantArgs string
+	}{
+		{name: "new group", wantArgs: "--system --no-create-home --shell /usr/sbin/nologin --user-group sandboxd-jailer"},
+		{name: "existing group", extraGroup: "sandboxd-jailer:x:995:\n", wantArgs: "--system --no-create-home --shell /usr/sbin/nologin --gid sandboxd-jailer sandboxd-jailer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			users, groups := fakeJailerUserFiles(t, false)
+			if tc.extraGroup != "" {
+				f, err := os.OpenFile(groups, os.O_APPEND|os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = f.WriteString(tc.extraGroup)
+				f.Close()
+			}
+			fakeAgentUID(t, 0)
+			argsFile := fakeUseradd(t, users, groups)
+			var logs bytes.Buffer
+			cfg := config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}
+			if err := ensureFirecrackerJailerUser(context.Background(), &cfg, false, slog.New(slog.NewTextHandler(&logs, nil))); err != nil {
+				t.Fatal(err)
+			}
+			args, err := os.ReadFile(argsFile)
+			if err != nil || strings.TrimSpace(string(args)) != tc.wantArgs {
+				t.Fatalf("useradd ran with %q (%v), want %q", args, err, tc.wantArgs)
+			}
+			if cfg.JailerUID != 995 || cfg.JailerGID != 995 {
+				t.Fatalf("jailer ids %d:%d, want the new user's 995:995", cfg.JailerUID, cfg.JailerGID)
+			}
+			for _, w := range []string{"level=WARN", "made_user=true", "uid 1000 is the user ubuntu"} {
+				if !strings.Contains(logs.String(), w) {
+					t.Errorf("log %q does not say %q", logs.String(), w)
+				}
+			}
+		})
+	}
+}
+
+// A useradd that fails leaves sandboxd stopped with its output, the reason
+// and the fix, and the configured ids untouched.
+func TestEnsureFirecrackerJailerUserUseraddFails(t *testing.T) {
+	fakeJailerUserFiles(t, false)
+	fakeAgentUID(t, 0)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "useradd")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'useradd: cannot lock /etc/passwd; try again later.' >&2\nexit 10\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := useraddBinary
+	useraddBinary = script
+	t.Cleanup(func() { useraddBinary = old })
+	cfg := config.Config{UseJailer: true, JailerUID: 1000, JailerGID: 1000}
+	err := ensureFirecrackerJailerUser(context.Background(), &cfg, false, testLogger())
+	for _, w := range []string{"SB_JAILER_UID=1000", "cannot lock /etc/passwd", "exit status 10", "useradd --system"} {
+		if err == nil || !strings.Contains(err.Error(), w) {
+			t.Errorf("error %v does not say %q", err, w)
+		}
+	}
+	if cfg.JailerUID != 1000 || cfg.JailerGID != 1000 {
+		t.Fatalf("ids changed to %d:%d on a refusal", cfg.JailerUID, cfg.JailerGID)
+	}
+}
+
+// runFirecrackerEnv is the env for a Run that reaches the Firecracker block
+// with the jailer as uid 1000 and then fails at the TAP pool seed.
+func runFirecrackerEnv(t *testing.T) {
+	t.Helper()
+	paths := setBaseRunEnv(t)
+	t.Setenv("SB_ENABLE_FIRECRACKER", "true")
+	t.Setenv("SB_FIRECRACKER_BINARY", "/bin/true")
+	t.Setenv("SB_JAILER_BINARY", "/bin/true")
+	t.Setenv("SB_FIRECRACKER_KERNEL", paths.firecrackerKernel)
+	t.Setenv("SB_FIRECRACKER_RUN_DIR", paths.firecrackerRunDir)
+	t.Setenv("SB_FIRECRACKER_USE_JAILER", "true")
+	t.Setenv("SB_JAILER_CHROOT_BASE", filepath.Join(paths.rootDir, "jailer"))
+	t.Setenv("SB_JAILER_UID", "1000")
+	t.Setenv("SB_JAILER_GID", "1000")
+	// Bad enough to fail the next step, so Run stops right after the
+	// jailer's user is settled.
+	t.Setenv("SB_FIRECRACKER_TAP_BASE_CIDR", "172.19.0.0/30")
+	t.Setenv("SB_FIRECRACKER_TAP_POOL_SIZE", "999999")
+	t.Setenv("SB_FIRECRACKER_SKOPEO_BIN", "/bin/true")
+	t.Setenv("SB_FIRECRACKER_UMOCI_BIN", "/bin/true")
+	t.Setenv("SB_FIRECRACKER_MKFS_BIN", "/bin/true")
+}
+
+// An upgraded single node whose cluster.env still says 1000 (the image's
+// login user) goes on to start Firecracker as sandboxd-jailer instead of
+// exiting: Run gets past the jailer's user to the TAP pool.
+func TestRun_FirecrackerSwitchesAJailerLoginUser(t *testing.T) {
+	runFirecrackerEnv(t)
+	users, groups := fakeJailerUserFiles(t, false)
+	fakeAgentUID(t, 0)
+	fakeUseradd(t, users, groups)
+	var logs bytes.Buffer
+	err := Run(context.Background(), slog.New(slog.NewTextHandler(&logs, nil)), nil)
+	if err == nil || !strings.Contains(err.Error(), "tap pool seed") {
+		t.Fatalf("Run error %v, want it to reach the TAP pool seed", err)
+	}
+	if !strings.Contains(logs.String(), "new VMs run as the system user sandboxd-jailer") || !strings.Contains(logs.String(), "uid=995 gid=995 made_user=true") {
+		t.Fatalf("Run did not say it switched the jailer's user: %s", logs.String())
+	}
+}
+
+// Where sandboxd cannot switch (here: it is not root), Run stops before any
+// Firecracker work and says which setting to change and how.
+func TestRun_FirecrackerRefusesAJailerLoginUser(t *testing.T) {
+	runFirecrackerEnv(t)
+	fakeJailerUserFiles(t, false)
+	fakeAgentUID(t, 997)
+
+	err := Run(context.Background(), testLogger(), nil)
+	if err == nil {
+		t.Fatal("Run started Firecracker with the jailer as a login user")
+	}
+	for _, w := range []string{"SB_JAILER_UID=1000", "the user ubuntu, in the sudo group", "useradd --system"} {
+		if !strings.Contains(err.Error(), w) {
+			t.Errorf("Run error %q\ndoes not say %q", err, w)
+		}
+	}
+	if strings.Contains(err.Error(), "tap pool seed") {
+		t.Error("Run went on to the TAP pool after refusing the jailer's user")
+	}
+}
