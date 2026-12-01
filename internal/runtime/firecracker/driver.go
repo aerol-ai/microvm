@@ -210,6 +210,9 @@ type TapPool interface {
 // the import-cycle wall up; main.go's adapter converts between the two
 // shapes. GuestMAC is optional and is set only when snapshot restore needs
 // the host neighbor entry to match a MAC frozen in snapshot state.
+//
+// HostMAC is the MAC the TAP's host end gets (taphost.Slot.HostMAC); set
+// only by the restore of a stopped VM, to the MAC its TAP had at the stop.
 type TapSlot struct {
 	TapName  string
 	CIDR     string
@@ -217,6 +220,7 @@ type TapSlot struct {
 	GuestIP  string
 	VsockCID uint32
 	GuestMAC string
+	HostMAC  string
 }
 
 // Config is the subset of internal/config.Config the driver actually uses.

@@ -28,7 +28,11 @@ func (h *fcHelper) PrepareHost(_ context.Context, req *rootdpb.PrepareHostReques
 }
 
 func (h *fcHelper) EnsureTap(_ context.Context, req *rootdpb.EnsureTapRequest) (*rootdpb.EnsureTapResponse, error) {
-	h.note("tap " + req.GetName())
+	note := "tap " + req.GetName()
+	if req.GetHostMac() != "" {
+		note += " mac " + req.GetHostMac()
+	}
+	h.note(note)
 	return &rootdpb.EnsureTapResponse{Cidr: "172.16.0.0/30", HostIp: "172.16.0.1", GuestIp: "172.16.0.2", VsockCid: 3}, nil
 }
 
@@ -121,10 +125,14 @@ func TestFirecrackerSnapshotFileCalls(t *testing.T) {
 	if err := c.HandOutFirecrackerFiles(ctx, "sb-1", "rootfs.ext4"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.EnsureSnapshotTap(ctx, "fctap0", 9); err != nil {
+	if _, err := c.EnsureSnapshotTap(ctx, "fctap0", 9, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.seen(); !slices.Equal(got, []string{"share sb-1 snapshot.memory,snapshot.state", "hand-out sb-1 rootfs.ext4", "tap fctap0"}) {
+	// A stopped VM's start sends its TAP's MAC from the stop.
+	if _, err := c.EnsureSnapshotTap(ctx, "fctap0", 9, "06:f5:84:57:de:5d"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.seen(); !slices.Equal(got, []string{"share sb-1 snapshot.memory,snapshot.state", "hand-out sb-1 rootfs.ext4", "tap fctap0", "tap fctap0 mac 06:f5:84:57:de:5d"}) {
 		t.Fatalf("calls %v", got)
 	}
 
@@ -139,7 +147,7 @@ func TestFirecrackerSnapshotFileCalls(t *testing.T) {
 	for _, call := range []func() error{
 		func() error { return c2.ShareFirecrackerFiles(ctx, "sb-1", "snapshot.memory") },
 		func() error { return c2.HandOutFirecrackerFiles(ctx, "sb-1", "snapshot.memory") },
-		func() error { _, err := c2.EnsureSnapshotTap(ctx, "fctap0", 9); return err },
+		func() error { _, err := c2.EnsureSnapshotTap(ctx, "fctap0", 9, ""); return err },
 	} {
 		if err := call(); !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("a call an older helper lacks = %v", err)

@@ -76,8 +76,9 @@ type SplitHelper interface {
 	MakeFilesystem(ctx context.Context, id, name, source string, sizeMiB uint64) error
 	// EnsureSnapshotTap is EnsureTap for a VM restored from a snapshot:
 	// the TAP's neighbor gets the MAC the snapshot froze, which the helper
-	// works out from the snapshot's guest CID.
-	EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32) (TapSlot, error)
+	// works out from the snapshot's guest CID. hostMAC, when not empty, is
+	// the MAC the TAP's host end gets (TapSlot.HostMAC).
+	EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32, hostMAC string) (TapSlot, error)
 	// ShareFirecrackerFiles links files sandboxd put in the VM's stage
 	// folder into its chroot, read-only for the jailer's user.
 	ShareFirecrackerFiles(ctx context.Context, id string, names ...string) error
@@ -336,7 +337,7 @@ func (t splitTapHost) Ensure(ctx context.Context, slot TapSlot) error {
 		if !ok {
 			return fmt.Errorf("firecracker runtime: TAP %s: guest MAC %s is not one a guest CID makes", slot.TapName, slot.GuestMAC)
 		}
-		got, err = t.h.EnsureSnapshotTap(ctx, slot.TapName, cid)
+		got, err = t.h.EnsureSnapshotTap(ctx, slot.TapName, cid, slot.HostMAC)
 	} else {
 		got, err = t.h.EnsureTap(ctx, slot.TapName)
 	}

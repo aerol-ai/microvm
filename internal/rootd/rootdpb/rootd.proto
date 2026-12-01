@@ -1054,6 +1054,13 @@ message EnsureTapRequest {
   // The agent sends it only to a helper that lists
   // ShareFirecrackerFiles.
   uint32 guest_cid = 2;
+  // The MAC the TAP's host end gets, when a stopped VM starts again from
+  // its own snapshot: the one its TAP had at the stop, which the saved
+  // memory holds in the guest's ARP cache as its gateway's. Empty: the
+  // kernel's. A locally administered unicast MAC, or the call is
+  // refused. A helper from before this field ignores it, and the TAP
+  // gets the kernel's MAC, as before.
+  string host_mac = 3;
 }
 
 message EnsureTapResponse {

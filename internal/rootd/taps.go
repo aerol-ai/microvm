@@ -146,6 +146,16 @@ func (t *tapCalls) ensureTap(ctx context.Context, req *rootdpb.EnsureTapRequest)
 		}
 		slot.GuestMAC = taphost.MACFromCID(cid)
 	}
+	// A stopped VM's own TAP MAC, from its stop: the guest's ARP cache
+	// names it as its gateway's (taphost.Slot.HostMAC). It sets only this
+	// TAP's own end, so the check is its shape.
+	if mac := req.GetHostMac(); mac != "" {
+		valid, err := rootpolicy.CheckTapHostMAC(mac)
+		if err != nil {
+			return nil, refusedRule(codes.InvalidArgument, err)
+		}
+		slot.HostMAC = valid
+	}
 	if err := t.ensureNetwork(); err != nil {
 		return nil, &fileError{code: codes.Unavailable, msg: "root helper: the Firecracker guests' NAT and isolation are not in place, so no TAP comes up: " + err.Error()}
 	}

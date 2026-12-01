@@ -196,7 +196,7 @@ func TestWireIsAppendOnly(t *testing.T) {
 		"aerolvm.rootd.v1.PrepareHostRequest":          {"kind=1:enum", "id=2:string", "firecracker=3:message"},
 		"aerolvm.rootd.v1.PrepareHostResponse":         {"run_dir=1:string", "stage_dir=2:string"},
 		"aerolvm.rootd.v1.FirecrackerHostSpec":         {"stage=1:repeated string"},
-		"aerolvm.rootd.v1.EnsureTapRequest":            {"name=1:string", "guest_cid=2:uint32"},
+		"aerolvm.rootd.v1.EnsureTapRequest":            {"name=1:string", "guest_cid=2:uint32", "host_mac=3:string"},
 		"aerolvm.rootd.v1.EnsureTapResponse":           {"cidr=1:string", "host_ip=2:string", "guest_ip=3:string", "vsock_cid=4:uint32"},
 		"aerolvm.rootd.v1.RemoveTapRequest":            {"name=1:string"},
 		"aerolvm.rootd.v1.RemoveTapResponse":           nil,
