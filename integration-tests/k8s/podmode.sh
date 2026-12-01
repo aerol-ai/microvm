@@ -81,8 +81,14 @@ EOF
   docker build -q -t "$registry/aerolvm:$tag" "$dist/image" >/dev/null
   kind load docker-image --name "$cluster" "$registry/aerolvm:$tag" >/dev/null
 fi
+# The sandbox image, loaded when Docker can hand it over. Docker's
+# containerd image store keeps one platform of a pulled multi-platform
+# image, and kind's import of all its platforms then fails (CI's runner):
+# the node pulls it from the registry instead.
 docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
-kind load docker-image --name "$cluster" "$sandbox_image" >/dev/null
+if ! kind load docker-image --name "$cluster" "$sandbox_image" >/dev/null 2>&1; then
+  echo "podmode.sh: kind could not load $sandbox_image; the node pulls it"
+fi
 
 failed=0
 step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; failed=1; fi; }
