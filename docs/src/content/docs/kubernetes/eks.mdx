@@ -72,6 +72,7 @@ aws cloudformation wait stack-create-complete --stack-name aerolvm
 | Most worker machines | 6 | AerolVM keeps one worker machine per zone and adds more as sandboxes fill them, up to this number. |
 | Worker disk (GiB) | 100 | Disk on each worker machine, for images and sandbox files. |
 | System machine type | `m7i.xlarge` | The three machines for AerolVM's own pods. Four CPUs or more. |
+| Firecracker VMs with nested virtualization | `Disabled` | `Enabled` makes every worker machine an `m8i` of the size you picked, with nested virtualization turned on. Each worker then also runs [Firecracker VMs](/firecracker-sandbox/) (`runtime: "firecracker"`) next to gVisor, and keeps 4 VMs ready for each template. An `m8i` costs about 5% more than an `m7i`. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. |
 | Who may reach the Kubernetes API | `0.0.0.0/0` | Addresses that may reach the cluster's API from the internet. EKS still checks credentials. Narrow it to your office or VPN. |
 | Another cluster admin | none | An IAM role or user that also gets cluster admin, such as your team's SSO role. |
 
@@ -227,6 +228,6 @@ The stack's **Events** tab shows which part failed. For the install itself, the 
 It is a fast, safe start, not every setup. For these, use the [production install](/kubernetes/production/) on a cluster you manage:
 
 - An existing VPC or EKS cluster.
-- runc or Firecracker sandboxes. This stack runs gVisor only.
+- runc sandboxes. This stack runs gVisor, and Firecracker VMs when you turn them on.
 - The regulated preset, `values-bank-eks.yaml`, with HTTPS, monitoring and a create policy.
 - A NAT gateway in every zone. Here, if the NAT gateway's zone fails, the other zones lose outbound internet until it is back.
