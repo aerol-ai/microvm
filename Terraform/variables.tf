@@ -491,12 +491,17 @@ variable "firecracker" {
     link on Ubuntu, Debian and Amazon Linux 2023, and the root helper follows
     no link in a folder). See Terraform/README.md, "Privilege mode split".
 
-    When jailer_uid and jailer_gid are unset, the VMs run as a system user of
-    their own, sandboxd-jailer, with no login shell: install.sh makes it in
-    split, the bootstrap makes it in single, and each writes its ids. A value
-    set here is written as it is; sandboxd refuses to start Firecracker when
-    it is root, sandboxd's own user, a user with a login shell, or in a
-    group that gives root rights (root, sudo, wheel, admin, docker, lxd).
+    The jailer runs every VM as one user, which should be a system user of
+    its own: sandboxd-jailer, with no login shell and a group of its own.
+    When jailer_uid and jailer_gid are unset, in split install.sh makes it
+    and writes its ids. In single the bootstrap writes uid and gid 1000, as
+    before, so a module upgrade leaves each node's start script as it was;
+    sandboxd runs as root there, and at start it replaces a jailer user that
+    is a login user or in a group that gives root rights (root, sudo, wheel,
+    admin, docker, lxd) with sandboxd-jailer, which it makes if the node has
+    none. A value set here is written as it is and treated the same way. In
+    split sandboxd refuses to start Firecracker with such a user; root is
+    refused in both modes.
   EOT
   type = object({
     binary_url                   = optional(string, "")

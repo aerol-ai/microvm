@@ -690,9 +690,10 @@ func TestLoad_ComprehensiveEnabledConfig(t *testing.T) {
 	}
 }
 
-// The jailer's ids keep their 1000/1000 default, so an upgrade never moves a
-// node's VMs to another user by itself (the start check refuses a login
-// user there). Without the jailer no privilege is dropped and 0 is allowed.
+// The jailer's ids keep their 1000/1000 default, what a Terraform single
+// node's cluster.env says; sandboxd decides at start whether that is a
+// user of its own (firecracker.EnsureJailerUser). Without the jailer no
+// privilege is dropped and 0 is allowed.
 func TestLoad_JailerIDs(t *testing.T) {
 	t.Setenv("SB_PAT_TOKEN", "operator-pat")
 	t.Setenv("SB_ENABLE_FIRECRACKER", "true")

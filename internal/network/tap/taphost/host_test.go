@@ -3,6 +3,8 @@ package taphost
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -530,5 +532,118 @@ func TestEnsure_OwnedByTheJailer(t *testing.T) {
 	}
 	if want := []string{"tuntap", "add", "fctap-1", "mode", "tap", "user", "990", "group", "991"}; len(r.calls) == 0 || !equalStrings(r.calls[0].args, want) {
 		t.Fatalf("tuntap add = %v, want %v", r.calls[0].args, want)
+	}
+}
+
+// A TAP an earlier VM left, made for another user than the jailer's now
+// (one from before sandboxd moved the jailer off uid 1000, kept by a
+// teardown that failed), is made again for the jailer's user: the jailed
+// VM could attach only to a TAP it owns. One made for the jailer's user,
+// or whose owner cannot be read, is kept; a TAP made fresh reads nothing.
+func TestEnsure_RemakesATapMadeForAnotherUser(t *testing.T) {
+	exists := runReply{out: []byte("ioctl(TUNSETIFF): Device or resource busy\n"), err: errors.New("exit 1")}
+	add := []string{"tuntap", "add", "fctap-1", "mode", "tap", "user", "998", "group", "998"}
+	slot := Slot{TapName: "fctap-1", CIDR: "172.16.0.0/30", HostIP: "172.16.0.1"}
+	for _, tc := range []struct {
+		name      string
+		plan      []runReply
+		owner     *Owner
+		uid, gid  int
+		readErr   error
+		wantCalls [][]string
+		wantErr   string
+	}{
+		{name: "made for uid 1000: made again", plan: []runReply{exists}, owner: &Owner{UID: 998, GID: 998}, uid: 1000, gid: 1000,
+			wantCalls: [][]string{add, {"link", "delete", "fctap-1"}, add, {"addr", "add", "172.16.0.1/30", "dev", "fctap-1"}, {"link", "set", "fctap-1", "up"}}},
+		{name: "made for no user: made again", plan: []runReply{exists}, owner: &Owner{UID: 998, GID: 998}, uid: -1, gid: -1,
+			wantCalls: [][]string{add, {"link", "delete", "fctap-1"}, add, {"addr", "add", "172.16.0.1/30", "dev", "fctap-1"}, {"link", "set", "fctap-1", "up"}}},
+		{name: "another group only: made again", plan: []runReply{exists}, owner: &Owner{UID: 998, GID: 998}, uid: 998, gid: 1000,
+			wantCalls: [][]string{add, {"link", "delete", "fctap-1"}, add, {"addr", "add", "172.16.0.1/30", "dev", "fctap-1"}, {"link", "set", "fctap-1", "up"}}},
+		{name: "made for the jailer's user: kept", plan: []runReply{exists}, owner: &Owner{UID: 998, GID: 998}, uid: 998, gid: 998,
+			wantCalls: [][]string{add, {"addr", "add", "172.16.0.1/30", "dev", "fctap-1"}, {"link", "set", "fctap-1", "up"}}},
+		{name: "owner unreadable: kept", plan: []runReply{exists}, owner: &Owner{UID: 998, GID: 998}, readErr: errors.New("no such file"),
+			wantCalls: [][]string{add, {"addr", "add", "172.16.0.1/30", "dev", "fctap-1"}, {"link", "set", "fctap-1", "up"}}},
+		{name: "no jailer: kept", plan: []runReply{exists}, uid: 1000, gid: 1000,
+			wantCalls: [][]string{{"tuntap", "add", "fctap-1", "mode", "tap"}, {"addr", "add", "172.16.0.1/30", "dev", "fctap-1"}, {"link", "set", "fctap-1", "up"}}},
+		{name: "delete fails", plan: []runReply{exists, {out: []byte("RTNETLINK answers: Operation not permitted"), err: errors.New("exit 2")}},
+			owner: &Owner{UID: 998, GID: 998}, uid: 1000, gid: 1000, wantErr: "fctap-1 was made for 1000:1000, not the jailer's 998:998"},
+		{name: "second add fails", plan: []runReply{exists, {}, {out: []byte("ioctl(TUNSETIFF): Operation not permitted"), err: errors.New("exit 1")}},
+			owner: &Owner{UID: 998, GID: 998}, uid: 1000, gid: 1000, wantErr: "tuntap add fctap-1 again for 998:998"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &recordingRun{plan: tc.plan}
+			h := newHostWithRun(r)
+			h.Owner = tc.owner
+			reads := 0
+			h.tapOwner = func(name string) (int, int, error) {
+				reads++
+				if name != "fctap-1" {
+					t.Fatalf("read the owner of %s", name)
+				}
+				return tc.uid, tc.gid, tc.readErr
+			}
+			err := h.Ensure(context.Background(), slot)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Ensure = %v, want an error saying %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Ensure: %v", err)
+			}
+			if len(r.calls) != len(tc.wantCalls) {
+				t.Fatalf("ip calls %+v, want %v", r.calls, tc.wantCalls)
+			}
+			for i, w := range tc.wantCalls {
+				if !equalStrings(r.calls[i].args, w) {
+					t.Errorf("call %d = %v, want %v", i, r.calls[i].args, w)
+				}
+			}
+			if tc.owner == nil && reads != 0 {
+				t.Error("read a TAP's owner with no jailer")
+			}
+		})
+	}
+	// A TAP made fresh: no owner read at all.
+	r := &recordingRun{}
+	h := newHostWithRun(r)
+	h.Owner = &Owner{UID: 998, GID: 998}
+	h.tapOwner = func(string) (int, int, error) { t.Fatal("read the owner of a TAP it just made"); return 0, 0, nil }
+	if err := h.Ensure(context.Background(), slot); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// readTapOwner reads the kernel's owner and group files for a TAP; -1 is
+// a TAP made for no user.
+func TestReadTapOwner(t *testing.T) {
+	dir := t.TempDir()
+	old := sysClassNet
+	sysClassNet = dir
+	t.Cleanup(func() { sysClassNet = old })
+	write := func(tap, attr, v string) {
+		if err := os.MkdirAll(filepath.Join(dir, tap), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, tap, attr), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("fctap-1", "owner", "1000\n")
+	write("fctap-1", "group", "1000\n")
+	write("fctap-2", "owner", "-1\n")
+	write("fctap-2", "group", "-1\n")
+	write("fctap-3", "owner", "998\n")
+	write("fctap-4", "owner", "not a number\n")
+	for _, tc := range []struct {
+		tap      string
+		uid, gid int
+		err      bool
+	}{{"fctap-1", 1000, 1000, false}, {"fctap-2", -1, -1, false}, {"fctap-3", 0, 0, true}, {"fctap-4", 0, 0, true}, {"fctap-9", 0, 0, true}} {
+		uid, gid, err := readTapOwner(tc.tap)
+		if (err != nil) != tc.err || (!tc.err && (uid != tc.uid || gid != tc.gid)) {
+			t.Errorf("%s: %d:%d, %v", tc.tap, uid, gid, err)
+		}
 	}
 }

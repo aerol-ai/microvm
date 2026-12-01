@@ -713,10 +713,12 @@
     # The jailer runs every VM as one user. In single this play makes it as
     # install.sh --with-firecracker does: sandboxd-jailer, a system user with
     # no login shell and a group of its own, and writes its ids. That
-    # replaces the 1000 a Terraform bootstrap wrote before (on Ubuntu and
-    # Amazon Linux the login user, which sandboxd refuses). In split
-    # install.sh made the user and wrote its ids (the unit check above
-    # refuses a split node it did not set up for Firecracker).
+    # replaces the 1000 a Terraform bootstrap writes (on Ubuntu and Amazon
+    # Linux the login user). sandboxd moves the VMs to this same user at
+    # start in single, and logs a line each start until the setting names
+    # it; this play makes the setting match. In split install.sh made the
+    # user and wrote its ids (the unit check above refuses a split node it
+    # did not set up for Firecracker).
     - name: Make the jailer's group (single)
       when:
         - firecracker.enabled | default(false) | bool

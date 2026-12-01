@@ -1,10 +1,16 @@
 package firecracker
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 )
 
 // A host's user and group files, as a common cloud image ships them plus
@@ -158,5 +164,232 @@ func TestCheckJailerUserFiles(t *testing.T) {
 	}
 	if _, err := readGroups(long); err == nil {
 		t.Fatal("a line past the scanner's limit read as nothing")
+	}
+}
+
+// userFiles writes a host's user and group files, as a Terraform node an
+// older bootstrap set up has them: uid 1000 is the image's login user.
+func userFiles(t *testing.T, users, groups string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	u, g := filepath.Join(dir, "passwd"), filepath.Join(dir, "group")
+	if err := os.WriteFile(u, []byte(users), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(g, []byte(groups), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return u, g
+}
+
+const (
+	nodeUsers  = "root:x:0:0:root:/root:/bin/bash\nubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n"
+	nodeGroups = "root:x:0:\nsudo:x:27:ubuntu\nubuntu:x:1000:\n"
+	jailerLine = "sandboxd-jailer:x:998:998::/nonexistent:/usr/sbin/nologin\n"
+)
+
+// appendTo returns an add that appends lines to the user and group files,
+// as useradd would, and records each call's groupExists.
+func appendTo(t *testing.T, users, groups, userLine, groupLine string, calls *[]bool) func(bool) error {
+	return func(groupExists bool) error {
+		*calls = append(*calls, groupExists)
+		for path, line := range map[string]string{users: userLine, groups: groupLine} {
+			if line == "" {
+				continue
+			}
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(line); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+		}
+		return nil
+	}
+}
+
+// In single, sandboxd (root) gives the jailer a system user of its own
+// instead of stopping: an upgraded node whose cluster.env still says 1000
+// (the image's login user) makes sandboxd-jailer and runs new VMs as it.
+func TestEnsureJailerUserSwitchesAnOldNode(t *testing.T) {
+	t.Run("user missing: made, then used", func(t *testing.T) {
+		users, groups := userFiles(t, nodeUsers, nodeGroups)
+		var calls []bool
+		got, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: users, GroupsFile: groups},
+			appendTo(t, users, groups, jailerLine, "sandboxd-jailer:x:998:\n", &calls))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.UID != 998 || got.GID != 998 || !got.Made || len(calls) != 1 || calls[0] {
+			t.Fatalf("got %+v after adds %v; want 998:998 made once with a group of its own", got, calls)
+		}
+		why := strings.Join(got.Replaced, "; ")
+		for _, w := range []string{"uid 1000 is the user ubuntu, in the sudo group", "with the login shell /bin/bash"} {
+			if !strings.Contains(why, w) {
+				t.Errorf("why %q does not say %q", why, w)
+			}
+		}
+		// Next start: the user is there, nothing is made, same ids.
+		again, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: users, GroupsFile: groups},
+			func(bool) error { t.Fatal("made the user twice"); return nil })
+		if err != nil || again.UID != 998 || again.GID != 998 || again.Made || len(again.Replaced) == 0 {
+			t.Fatalf("second start: %+v, %v", again, err)
+		}
+	})
+	t.Run("its group is there already", func(t *testing.T) {
+		users, groups := userFiles(t, nodeUsers, nodeGroups+"sandboxd-jailer:x:997:\n")
+		var calls []bool
+		got, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: users, GroupsFile: groups},
+			appendTo(t, users, groups, "sandboxd-jailer:x:998:997::/nonexistent:/usr/sbin/nologin\n", "", &calls))
+		if err != nil || got.UID != 998 || got.GID != 997 || len(calls) != 1 || !calls[0] {
+			t.Fatalf("got %+v, %v after adds %v; want 998:997, made into the existing group", got, err, calls)
+		}
+	})
+	t.Run("another process made it in between", func(t *testing.T) {
+		users, groups := userFiles(t, nodeUsers, nodeGroups)
+		var calls []bool
+		add := appendTo(t, users, groups, jailerLine, "sandboxd-jailer:x:998:\n", &calls)
+		got, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: users, GroupsFile: groups},
+			func(g bool) error { _ = add(g); return errors.New("useradd: user 'sandboxd-jailer' already exists") })
+		if err != nil || got.UID != 998 || got.Made {
+			t.Fatalf("got %+v, %v; want 998 used, not counted as made here", got, err)
+		}
+	})
+}
+
+// A user of its own is left as it is, root stays refused, and split (where
+// sandboxd is not root and the root helper runs the VMs) refuses as before.
+func TestEnsureJailerUserLeavesOrRefuses(t *testing.T) {
+	users, groups := writeUserFiles(t)
+	never := func(bool) error { t.Fatal("made a user"); return nil }
+	for _, tc := range []struct {
+		name     string
+		c        JailerUserCheck
+		want     string // "" is the configured ids, untouched
+		wantUser int
+	}{
+		{name: "sandboxd-jailer as configured", c: JailerUserCheck{UID: 996, GID: 996}, wantUser: 996},
+		{name: "a uid with no user", c: JailerUserCheck{UID: 990, GID: 990}, wantUser: 990},
+		{name: "a quiet user of its own", c: JailerUserCheck{UID: 3000, GID: 3000}, wantUser: 3000},
+		{name: "root", c: JailerUserCheck{UID: 0, GID: 996}, want: "uid 0 is root"},
+		{name: "root's group", c: JailerUserCheck{UID: 1000, GID: 0}, want: "gid 0 is root's group"},
+		{name: "split: the login user", c: JailerUserCheck{UID: 1000, GID: 1000, AgentUID: 997}, want: "the user ubuntu, in the sudo group"},
+		{name: "split: sandboxd's own user", c: JailerUserCheck{UID: 997, GID: 997, AgentUID: 997}, want: "uid 997 is sandboxd's own user"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.c.UsersFile, tc.c.GroupsFile = users, groups
+			got, err := EnsureJailerUser(tc.c, never)
+			if tc.want == "" {
+				if err != nil || got.UID != tc.wantUser || got.GID != tc.c.GID || len(got.Replaced) != 0 || got.Made {
+					t.Fatalf("got %+v, %v; want %d:%d untouched", got, err, tc.c.UID, tc.c.GID)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "useradd --system") {
+				t.Fatalf("got %+v, %v; want a refusal saying %q and the fix", got, err, tc.want)
+			}
+		})
+	}
+	// The login user is replaced by the sandboxd-jailer already on this host.
+	got, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: users, GroupsFile: groups}, never)
+	if err != nil || got.UID != 996 || got.GID != 996 || got.Made {
+		t.Fatalf("login user with sandboxd-jailer present: %+v, %v", got, err)
+	}
+}
+
+// When sandboxd cannot get a user of its own, it stops with the reason and
+// the fix, as before: useradd failed, said nothing yet made nothing, or the
+// sandboxd-jailer on this host is a login user itself.
+func TestEnsureJailerUserCannotSwitch(t *testing.T) {
+	c := func(t *testing.T, users, groups string) JailerUserCheck {
+		u, g := userFiles(t, users, groups)
+		return JailerUserCheck{UID: 1000, GID: 1000, UsersFile: u, GroupsFile: g}
+	}
+	for _, tc := range []struct {
+		name          string
+		users, groups string
+		add           error
+		want          string
+	}{
+		{name: "useradd fails", users: nodeUsers, groups: nodeGroups, add: errors.New("useradd: cannot lock /etc/passwd"),
+			want: "could not make the sandboxd-jailer user: useradd: cannot lock /etc/passwd"},
+		{name: "useradd makes nothing", users: nodeUsers, groups: nodeGroups, want: "is not in"},
+		{name: "sandboxd-jailer can log in", users: nodeUsers + "sandboxd-jailer:x:998:998::/home/j:/bin/bash\n", groups: nodeGroups,
+			want: "the sandboxd-jailer user is not one of its own either: uid 998 is the user sandboxd-jailer, with the login shell /bin/bash"},
+		{name: "sandboxd-jailer is in sudo", users: nodeUsers + jailerLine, groups: "sudo:x:27:sandboxd-jailer\n",
+			want: "the user sandboxd-jailer, in the sudo group"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EnsureJailerUser(c(t, tc.users, tc.groups), func(bool) error { return tc.add })
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "SB_JAILER_UID=1000") {
+				t.Fatalf("got %+v, %v; want a refusal saying %q", got, err, tc.want)
+			}
+		})
+	}
+	// A user or group file sandboxd cannot read stops it, before and after
+	// the useradd.
+	dir := t.TempDir()
+	if _, err := EnsureJailerUser(JailerUserCheck{UID: 1000, GID: 1000, UsersFile: dir, GroupsFile: dir}, nil); err == nil ||
+		!strings.Contains(err.Error(), "check the jailer's user") {
+		t.Fatalf("unreadable files: %v", err)
+	}
+	cc := c(t, nodeUsers, nodeGroups)
+	_, err := EnsureJailerUser(cc, func(bool) error {
+		if err := os.Remove(cc.GroupsFile); err != nil {
+			t.Fatal(err)
+		}
+		return os.Mkdir(cc.GroupsFile, 0o700)
+	})
+	if err == nil || !strings.Contains(err.Error(), "check the jailer's user") {
+		t.Fatalf("group file unreadable after useradd: %v", err)
+	}
+}
+
+// After an upgrade moves the jailer from uid 1000 to sandboxd-jailer, the
+// VMs the old sandboxd started as 1000 are taken over as they run (the
+// record names no user), and a stopped sandbox's disk staged for its next
+// start goes to the new user; a shared file stays root's with the new
+// group.
+func TestUpgradedJailerUserAdoptsAndReowns(t *testing.T) {
+	host := stubVMMHost(t)
+	base := t.TempDir()
+	old := New(Config{RunDir: t.TempDir(), UseJailer: true, JailerChrootBase: base, JailerUID: 1000, JailerGID: 1000}, slog.New(slog.DiscardHandler))
+	runDir := filepath.Join(base, "firecracker", "sb-running", "root")
+	old.register("sb-running", newFakeClient(), &fakeVMM{pid: 4242, apiSocket: filepath.Join(runDir, "api.socket"), runDir: runDir}, 9, true, firecracker.NestedVirtOff)
+
+	cfg := old.cfg
+	cfg.JailerUID, cfg.JailerGID = 998, 998
+	upgraded := New(cfg, slog.New(slog.DiscardHandler))
+	upgraded.SetClientFactory(func(string) VMMClient { return newFakeClient() })
+	host.procs[4242] = newFakeProcess(syscall.SIGKILL)
+	host.cgroup = []int{4242}
+	if n := upgraded.AdoptRunningVMs(context.Background(), func(context.Context, string) (bool, error) { return true, nil }); n != 1 {
+		t.Fatalf("adopted %d VMs, want the one the old jailer user runs", n)
+	}
+	if upgraded.vmms["sb-running"] == nil || len(host.killed) != 0 || len(host.procs[4242].sent()) != 0 {
+		t.Fatalf("the running VM was not taken over as it runs (killed %v, signals %v)", host.killed, host.procs[4242].sent())
+	}
+
+	chowns := recordChowns(t)
+	stage := t.TempDir()
+	for _, name := range []string{"rootfs.ext4", "vmlinux"} {
+		if err := os.WriteFile(filepath.Join(stage, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jail := t.TempDir()
+	if _, err := upgraded.chrootFilePath(jail, filepath.Join(stage, "rootfs.ext4"), "rootfs.ext4"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upgraded.chrootSharedFile(jail, filepath.Join(stage, "vmlinux"), "vmlinux"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := chowns.get("rootfs.ext4"); got != [2]int{998, 998} {
+		t.Errorf("a stopped sandbox's disk went to %v, want the new user 998:998", got)
+	}
+	if got, _ := chowns.get("vmlinux"); got != [2]int{0, 998} {
+		t.Errorf("a shared file went to %v, want root with the new group, 0:998", got)
 	}
 }

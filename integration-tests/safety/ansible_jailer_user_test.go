@@ -12,8 +12,9 @@ import (
 // user of its own, as install.sh --with-firecracker does: it makes
 // sandboxd-jailer (its own group, no login shell, no other group) and
 // writes its ids to the env file it manages, replacing the uid 1000 a
-// Terraform bootstrap wrote before. sandboxd refuses a login user there.
-// Split leaves both to install.sh. Read from the playbook: CI has no
+// Terraform bootstrap writes (sandboxd moves the VMs to the same user at
+// start, and this makes the setting match). Split leaves both to
+// install.sh. Read from the playbook: CI has no
 // Ansible, and the tasks need root.
 func TestAnsibleSingleJailerUser(t *testing.T) {
 	var plays []struct {

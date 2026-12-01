@@ -1200,14 +1200,15 @@ type Config struct {
 	JailerChrootBase string
 	// JailerUID / JailerGID are the UID/GID the firecracker process drops
 	// to inside the jail: every VM on the node runs as them. They should
-	// be a system user of its own, which install.sh --with-firecracker, the
-	// Terraform bootstrap and Ansible's configure-ops.yml make
-	// (sandboxd-jailer) and write here. Under the jailer, root (0) is
-	// refused here, and at start sandboxd refuses a user with a login
-	// shell, in an admin group, or sandboxd's own
-	// (firecracker.CheckJailerUser). The 1000/1000 default is kept so an
-	// upgrade never moves a node's VMs to another uid by itself; a node
-	// where uid 1000 is a login user is refused with how to fix it.
+	// be a system user of its own, sandboxd-jailer, which install.sh
+	// --with-firecracker and Ansible's configure-ops.yml make and write
+	// here. Under the jailer, root (0) is refused here. The 1000/1000
+	// default is kept: the Terraform bootstrap writes it in single, and a
+	// changed start script would replace the node. At start, in single,
+	// sandboxd replaces a user with a login shell or in an admin group
+	// (uid 1000 on many cloud images) with sandboxd-jailer, making it if
+	// needed; in split it refuses such a user
+	// (firecracker.EnsureJailerUser).
 	// SB_JAILER_UID / SB_JAILER_GID.
 	JailerUID int
 	JailerGID int
