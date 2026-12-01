@@ -3190,6 +3190,9 @@ func load(keyTool bool) (Config, error) {
 	if cfg.PrivilegeMode, err = privmode.Parse(os.Getenv("SB_PRIVILEGE_MODE")); err != nil {
 		return Config{}, err
 	}
+	if err := validateNitroPrivilege(cfg); err != nil {
+		return Config{}, err
+	}
 	if err := resolveBuildKitMode(&cfg); err != nil {
 		return Config{}, err
 	}
