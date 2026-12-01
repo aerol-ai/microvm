@@ -1,10 +1,17 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -91,6 +98,138 @@ func TestChartRefusesAnUnknownFirecrackerBackend(t *testing.T) {
 			t.Errorf("%s: err = %v, want %q", flag, err, want)
 		}
 	}
+}
+
+// The one-click EKS stack's NitroSandboxes values (packaging/eks/
+// aerolvm-eks.yaml, its installer's /tmp/values.yaml and
+// /tmp/values-nitro.yaml, given to helm in that order) make the one worker
+// pool a Nitro pool on the Nitro machines: every worker checks for Nitro
+// and offers gVisor and firecracker-nitro. The stack's own values alone
+// render no Firecracker at all.
+func TestChartNitroEKSStackValues(t *testing.T) {
+	helm := chartHelm(t)
+	files := eksStackValuesFiles(t)
+	dir := t.TempDir()
+	var nitroFlags, baseFlags []string
+	for _, name := range []string{"values.yaml", "values-nitro.yaml"} {
+		body, ok := files[name]
+		if !ok {
+			t.Fatalf("the stack's installer writes no /tmp/%s", name)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		nitroFlags = append(nitroFlags, "-f", path)
+		if name == "values.yaml" {
+			baseFlags = append(baseFlags, "-f", path)
+		}
+	}
+
+	out, err := renderChart(helm, nitroFlags...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `["sandboxd", "preflight", "--pod", "--nitro"]`) {
+		t.Error("the Nitro stack's workers do not run the Nitro preflight")
+	}
+	env := workerEnv(t, out, "agent")
+	if env["SB_FIRECRACKER_BACKEND"] != "nitro" || env["SB_FIRECRACKER_NITRO_MODE"] != "direct" {
+		t.Errorf("the Nitro stack's workers run backend %q, mode %q", env["SB_FIRECRACKER_BACKEND"], env["SB_FIRECRACKER_NITRO_MODE"])
+	}
+	pools := renderedWorkerPools(t, out)
+	if len(pools) != 1 || pools[0]["name"] != "firecracker-nitro" {
+		t.Fatalf("the Nitro stack's worker pools are %v, want the one firecracker-nitro pool", pools)
+	}
+	if sel := fmt.Sprint(pools[0]["nodeSelector"]); sel != "map[aerolvm.io/pool:firecracker-nitro]" {
+		t.Errorf("the Nitro pool selects %s", sel)
+	}
+	if rt := fmt.Sprint(pools[0]["runtimes"]); rt != "["+models.RuntimeGvisor+" "+models.RuntimeFirecrackerNitro+"]" {
+		t.Errorf("the Nitro pool runs %s", rt)
+	}
+
+	out, err = renderChart(helm, baseFlags...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, `"--nitro"`) || strings.Contains(out, `"--kvm"`) {
+		t.Error("the stack without Nitro renders a Firecracker preflight")
+	}
+	if _, ok := workerEnv(t, out, "agent")["SB_ENABLE_FIRECRACKER"]; ok {
+		t.Error("the stack without Nitro turns Firecracker on")
+	}
+	if pools := renderedWorkerPools(t, out); len(pools) != 1 || pools[0]["name"] != "gvisor-general" {
+		t.Errorf("the stack without Nitro has worker pools %v", pools)
+	}
+}
+
+// eksStackValuesFiles is each values file the stack's installer writes,
+// with its ${VARIABLES} given an m7i.xlarge stack's values.
+func eksStackValuesFiles(t *testing.T) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "packaging", "eks", "aerolvm-eks.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stack struct {
+		Resources struct {
+			Installer struct {
+				Properties struct {
+					Source struct {
+						BuildSpec string `yaml:"BuildSpec"`
+					} `yaml:"Source"`
+				} `yaml:"Properties"`
+			} `yaml:"Installer"`
+		} `yaml:"Resources"`
+	}
+	// The template's !Ref and !Sub tags are on nodes this struct skips.
+	if err := yaml.Unmarshal(raw, &stack); err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Phases struct {
+			Build struct {
+				Commands []string `yaml:"commands"`
+			} `yaml:"build"`
+		} `yaml:"phases"`
+	}
+	if err := yaml.Unmarshal([]byte(stack.Resources.Installer.Properties.Source.BuildSpec), &spec); err != nil || len(spec.Phases.Build.Commands) != 1 {
+		t.Fatalf("the installer's buildspec: %v", err)
+	}
+	vars := strings.NewReplacer("${z1}", "us-east-1a", "${z2}", "us-east-1b", "${z3}", "us-east-1c",
+		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6")
+	files := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?s)cat > /tmp/(values[a-z-]*\.yaml) <<EOF\n(.*?\n)EOF\n`).FindAllStringSubmatch(spec.Phases.Build.Commands[0], -1) {
+		files[m[1]] = vars.Replace(m[2])
+	}
+	return files
+}
+
+// renderedWorkerPools is the rendered AerolCluster's spec.workerPools.
+func renderedWorkerPools(t *testing.T, rendered string) []map[string]any {
+	t.Helper()
+	dec := yaml.NewDecoder(strings.NewReader(rendered))
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatal(err)
+		}
+		if doc["kind"] != "AerolCluster" {
+			continue
+		}
+		list, _ := dig(doc, "spec")["workerPools"].([]any)
+		var pools []map[string]any
+		for _, p := range list {
+			m, _ := p.(map[string]any)
+			pools = append(pools, m)
+		}
+		return pools
+	}
+	t.Fatal("rendered no AerolCluster")
+	return nil
 }
 
 // worker.firecracker.nitroParkedPool (eng review D21): a Nitro pool renders
