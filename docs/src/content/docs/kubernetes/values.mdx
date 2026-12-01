@@ -11,6 +11,7 @@ Set these with `--set` or a values file (`-f values.yaml`). The chart's own [`va
 |---|---|---|
 | `mode` | `single` (one pod, no operator) or `cluster` (the operator, servers, gateways and worker pools). See [Pick a mode](/kubernetes/#pick-a-mode). | `single` |
 | `privilegeMode` | How much a worker's `agent` container may do. `single`: it is privileged, as before. `split`: it has no rights, and a signed root helper in the `runtime` container does the root work. `auto`: `split` for a new install, and an upgrade keeps what the workers have. A worker gets its mode when it is made. See [Privilege mode](/kubernetes/security/#privilege-mode). | `single` |
+| `install.mode` | `default`: the worker pod holds containerd and every sandbox. `pod`: pod mode, for clusters that allow no privileged pod. Each sandbox is a Kubernetes pod of its own, with a RuntimeClass, and the worker has no rights on its machine. Single mode only for now. See [Pod mode](#pod-mode). | `default` |
 | `image.registry` | Where the [four images](/kubernetes/#images) come from. Point it at your mirror. | `ghcr.io/aerol-ai` |
 | `image.tag` | The image version. In cluster mode, the operator's image; set `cluster.version` to the same value. Use a digest-pinned tag in production. | The chart's `appVersion` |
 | `image.pullPolicy` | The pull policy for every AerolVM container. | `IfNotPresent` |
@@ -60,6 +61,23 @@ These shape every worker pod: the single-mode pod, and every cluster-mode worker
 | `worker.containerdVolume` | A volume source for images and sandbox files. Use a [local disk](/kubernetes/single-node/#keep-data-across-restarts) for real work. | `emptyDir` |
 | `worker.stateVolume` | A volume source for the server's database. | `emptyDir` |
 | `worker.nodeSelector`, `worker.tolerations`, `worker.affinity` | Single mode: where the pod runs. In cluster mode, each worker pool's own `nodeSelector` and `tolerations` decide. | none |
+
+## Pod mode
+
+These apply only with `install.mode: pod`. The worker then runs only the AerolVM server. Its pod passes Pod Security `restricted`. Its only Kubernetes rights are to create, delete, get, list and watch pods in the sandbox namespace. Each sandbox is a pod there.
+
+`helm install` refuses what pod mode cannot run, and says why: `mode: cluster`, `privilegeMode: split`, the HTTPS edge, WASM, V8 isolates, Firecracker, external storage, gVisor moves, and `worker.extraEnv` settings that need rights on the machine (the SSH gateway among them). `privilegeMode`, `worker.containerdVolume`, `worker.runtime.resources`, `worker.egress.resources`, `worker.diskFloorRatio` and `worker.usageMetrics.enabled` do not apply. With `networkPolicy.enabled`, a NetworkPolicy on the sandbox namespace lets only the worker in, and keeps sandboxes off private addresses and `worker.egressDenyFloor`. Pod mode needs Kubernetes 1.30 or later.
+
+| Setting | What it does | Default |
+|---|---|---|
+| `podMode.sandboxNamespace` | The namespace of the sandbox pods. The chart labels it for Pod Security `baseline`: no privileged pod, no host path, no host network. Images that run as root still work. An admission policy there refuses any pod without one of the RuntimeClasses below. It cannot be the release namespace. | `aerolvm-sandboxes` |
+| `podMode.createSandboxNamespace` | Make that namespace. Set `false` to make it yourself, labelled `pod-security.kubernetes.io/enforce=baseline`. | `true` |
+| `podMode.runtimeClasses` | The RuntimeClass each runtime's sandbox pods get, as `runtime: class`. The runtimes are `docker` (runc) and `gvisor`. The classes are your cluster's, such as `gvisor`, `kata-qemu`, or `isolated-sandbox` on EKS. Each one must exist. `worker.defaultRuntime` picks the one a create gets when it names none (empty: `gvisor` when it is mapped, or the only one). | `gvisor: gvisor` |
+| `podMode.allowRunc` | Allow plain runc (the runtime `docker`, or a class named `runc`). It shares the machine's kernel with the sandbox, so use it only for code you trust. | `false` |
+| `podMode.toolbox` | Each sandbox pod's first container copies the AerolVM agent from this `image`, at this `path`. | This release's `aerolvm` image, `/usr/local/bin/toolboxd` |
+| `podMode.startTimeout` | How long a sandbox pod may take to start, image pull included, such as `2m`. | The server's default |
+| `podMode.workerCertificate` | A sandbox pod takes calls only from a certificate its worker CA signed that names its worker. Empty: the chart makes the CA once, keeps it across upgrades, and signs a new worker certificate (two years) at each upgrade. GitOps tools (Argo CD, Flux) cannot keep the CA: give your own instead. `existingSecret`: a `kubernetes.io/tls` Secret in the release namespace, for client use, with the DNS name `node:<release>-0`. `existingCAConfigMap`: a ConfigMap in the sandbox namespace whose `ca.crt` signed it. | The chart's own |
+| `podMode.issuerDiscovery` | Bind Kubernetes' read-only `system:service-account-issuer-discovery` role to the worker. The worker checks each sandbox pod's identity token with it. Kubernetes gives every service account this read by default; this keeps it where a cluster removed it. | `true` |
 
 ## API Service (single mode)
 
