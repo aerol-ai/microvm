@@ -251,8 +251,12 @@ type Config struct {
 	// are "docker" (default), "gvisor", or "kata"; validation lives in Load().
 	Runtime string
 	// ContainerEngine selects the host daemon that realizes OCI sandboxes
-	// (dockerd vs native containerd). SB_CONTAINER_ENGINE; default docker.
+	// (dockerd vs native containerd), or pod mode (kubepod: each sandbox a
+	// Kubernetes pod; Kubepod below). SB_CONTAINER_ENGINE; default docker.
 	ContainerEngine string
+	// Kubepod is pod mode's settings, read only with
+	// SB_CONTAINER_ENGINE=kubepod (kubepod.go).
+	Kubepod KubepodConfig
 	// PrivilegeMode is single (sandboxd does its root work itself, as root)
 	// or split (sandboxd runs with no rights and the root helper does it,
 	// plans/security-gaps-m1-m4.md D22). SB_PRIVILEGE_MODE; absent is
@@ -3755,6 +3759,9 @@ func load(keyTool bool) (Config, error) {
 	if err := cfg.loadDockerEnabled(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.loadKubepod(); err != nil {
+		return Config{}, err
+	}
 	if err := validateSandboxTokens(&cfg); err != nil {
 		return Config{}, err
 	}
@@ -4367,8 +4374,8 @@ func (c *Config) loadDockerEnabled() error {
 	if on {
 		return nil
 	}
-	if models.ResolveContainerEngineOrDocker(c.ContainerEngine) != models.ContainerEngineContainerd {
-		return errors.New("SB_DOCKER_ENABLED=false needs SB_CONTAINER_ENGINE=containerd: the docker engine runs sandboxes in Docker")
+	if eng := models.ResolveContainerEngineOrDocker(c.ContainerEngine); eng != models.ContainerEngineContainerd && eng != models.ContainerEngineKubepod {
+		return errors.New("SB_DOCKER_ENABLED=false needs SB_CONTAINER_ENGINE=containerd or kubepod: the docker engine runs sandboxes in Docker")
 	}
 	for _, f := range []struct {
 		on   bool

@@ -484,6 +484,11 @@ func (g *Gateway) handleSession(ctx context.Context, sandboxID, mode, sessionNam
 			// back exit 1). Run the one-shot command as its own short-lived
 			// toolbox session — the same engine-agnostic path the cross-node exec
 			// uses — so its exact exit status propagates. Docker is unchanged.
+			if err := refusePodMode(sandbox); err != nil {
+				g.writeStderr(channel, err.Error()+"\r\n")
+				_ = sendExitStatus(channel, 1)
+				return
+			}
 			if g.containerEngine == models.ContainerEngineContainerd && g.toolboxPort > 0 && sandbox.ContainerIP != "" {
 				state.execCommand = command
 				ep := localSessionEndpoint(sandbox.ContainerIP, g.toolboxPort, sandbox.ToolboxToken)

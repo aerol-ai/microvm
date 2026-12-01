@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -96,12 +97,29 @@ type toolboxAddresser interface {
 // path. Only Docker sandboxes ask the Docker client; containerd tasks and
 // test fakes keep ContainerIP:toolboxPort.
 func (g *Gateway) sessionToolboxAddr(ctx context.Context, sandbox *models.Sandbox) (string, error) {
+	if err := refusePodMode(sandbox); err != nil {
+		return "", err
+	}
 	if g.containerEngine != models.ContainerEngineContainerd {
 		if a, ok := g.dockerCli.(toolboxAddresser); ok {
 			return a.ToolboxAddress(ctx, sandbox)
 		}
 	}
 	return fmt.Sprintf("%s:%d", sandbox.ContainerIP, g.toolboxPort), nil
+}
+
+// errPodModeSSH is a session asked of a pod-mode sandbox. Its toolbox is
+// served only on its worker's pinned mTLS link (internal/runtime/kubepod);
+// the local session path dials the sandbox's address in clear, which would
+// send its toolbox token there. Pod mode turns the gateway off; this holds
+// on a node where pod mode was turned off and its rows were kept.
+var errPodModeSSH = errors.New("SSH is not offered for a pod-mode sandbox")
+
+func refusePodMode(sandbox *models.Sandbox) error {
+	if models.SandboxEngine(sandbox) == models.ContainerEngineKubepod {
+		return errPodModeSSH
+	}
+	return nil
 }
 
 func bearer(token string) string {

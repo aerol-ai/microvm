@@ -138,6 +138,13 @@ func checkSplitWasm(cfg config.Config) error {
 // a helper that serves no mounts (no mount user) is refused at the call,
 // by name (rootclient.Mounts.Ready).
 func mountsOffFor(cfg config.Config) string {
+	if cfg.PodMode() {
+		// A pod-mode worker has no host to mount on, and its pods take no
+		// external storage yet: the driver refuses host binds
+		// (kubepod.ErrHostMountsNotSupported) and mounts in the request
+		// (kubepod.ErrMountsNotSupported).
+		return "pod mode (SB_CONTAINER_ENGINE=kubepod) has no external storage yet"
+	}
 	if cfg.PrivilegeMode == privmode.Split {
 		return ""
 	}

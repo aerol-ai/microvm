@@ -307,6 +307,9 @@ func main() {
 	// deliberately kept off the time-to-ready path.
 	switch {
 	case pod != nil:
+		// The lease's end (pod_lease.go) leaves through exitAfterLogs too,
+		// so its "ending the sandbox" line is written first.
+		pod.exit = func(code int) { exitAfterLogs(logs, code) }
 		if _, err := startPodAdoptFn(logger, srv, pod, api); err != nil {
 			logger.Error("toolboxd cannot start in pod mode", "error", err)
 			exitAfterLogs(logs, 1)

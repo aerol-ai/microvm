@@ -13,6 +13,10 @@ import (
 const (
 	ContainerEngineDocker     = "docker"
 	ContainerEngineContainerd = "containerd"
+	// ContainerEngineKubepod is pod mode (plans/security-gaps-m1-m4.md
+	// M4): each sandbox is a Kubernetes pod of its own, made by an
+	// unprivileged worker (internal/runtime/kubepod). Opt-in only.
+	ContainerEngineKubepod = "kubepod"
 )
 
 // ResolveContainerEngine normalizes SB_CONTAINER_ENGINE. Empty or unknown
@@ -23,9 +27,11 @@ func ResolveContainerEngine(value string) (string, error) {
 		return ContainerEngineDocker, nil
 	case ContainerEngineContainerd:
 		return ContainerEngineContainerd, nil
+	case ContainerEngineKubepod:
+		return ContainerEngineKubepod, nil
 	default:
-		return "", fmt.Errorf("unsupported container engine %q (allowed: %s, %s)",
-			value, ContainerEngineDocker, ContainerEngineContainerd)
+		return "", fmt.Errorf("unsupported container engine %q (allowed: %s, %s, %s)",
+			value, ContainerEngineDocker, ContainerEngineContainerd, ContainerEngineKubepod)
 	}
 }
 

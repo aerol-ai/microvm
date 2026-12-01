@@ -106,6 +106,10 @@ type Service struct {
 	// SB_CONTAINER_ENGINE=containerd. Nil on docker-only hosts. Existing
 	// rows with engine=docker keep routing through s.docker during migration.
 	containerd runtime.Runtime
+	// kubepod holds the pod-mode driver when SB_CONTAINER_ENGINE=kubepod
+	// (each sandbox a Kubernetes pod; internal/runtime/kubepod). Nil
+	// otherwise.
+	kubepod runtime.Runtime
 	// firecracker is the second registered runtime (native Firecracker, per
 	// plans/snapshot-clone-fast-boot.md). Nil unless main.go has called
 	// SetFirecrackerRuntime — which only happens when cfg.EnableFirecracker
@@ -1171,6 +1175,12 @@ func (s *Service) SetContainerdRuntime(r runtime.Runtime) {
 	s.containerd = r
 }
 
+// SetKubepodRuntime registers the pod-mode driver. Called from pkg/daemon
+// when SB_CONTAINER_ENGINE=kubepod.
+func (s *Service) SetKubepodRuntime(r runtime.Runtime) {
+	s.kubepod = r
+}
+
 // SetEventsSource wires the daemon event monitor + netstats PID lookup seam.
 func (s *Service) SetEventsSource(src docker.EventsSource) {
 	s.events = src
@@ -1198,6 +1208,12 @@ func (s *Service) ociEngineForSandbox(sandbox *models.Sandbox) (runtime.Runtime,
 		}
 		return s.containerd, nil
 	}
+	if engine == models.ContainerEngineKubepod {
+		if s.kubepod == nil {
+			return nil, fmt.Errorf("sandbox engine %q: %w", engine, models.ErrContainerEngineNotRegistered)
+		}
+		return s.kubepod, nil
+	}
 	if s.docker == nil {
 		return nil, fmt.Errorf("sandbox engine %q: %w", engine, models.ErrContainerEngineNotRegistered)
 	}
@@ -1220,17 +1236,28 @@ func (s *Service) imageRemoverForEngine(engine string) (runtime.Runtime, error) 
 			return nil, fmt.Errorf("engine %q: %w", engine, models.ErrContainerEngineNotRegistered)
 		}
 		return s.docker, nil
+	case models.ContainerEngineKubepod:
+		if s.kubepod == nil {
+			return nil, fmt.Errorf("engine %q: %w", engine, models.ErrContainerEngineNotRegistered)
+		}
+		return s.kubepod, nil
 	default:
 		return s.ociEngineForNewCreate()
 	}
 }
 
 func (s *Service) ociEngineForNewCreate() (runtime.Runtime, error) {
-	if s.cfg.ContainerEngine == models.ContainerEngineContainerd {
+	switch s.cfg.ContainerEngine {
+	case models.ContainerEngineContainerd:
 		if s.containerd == nil {
 			return nil, fmt.Errorf("host engine %q: %w", s.cfg.ContainerEngine, models.ErrContainerEngineNotRegistered)
 		}
 		return s.containerd, nil
+	case models.ContainerEngineKubepod:
+		if s.kubepod == nil {
+			return nil, fmt.Errorf("host engine %q: %w", s.cfg.ContainerEngine, models.ErrContainerEngineNotRegistered)
+		}
+		return s.kubepod, nil
 	}
 	return s.docker, nil
 }
@@ -1288,7 +1315,7 @@ func (s *Service) containerRuntimeForSandbox(sandbox *models.Sandbox) (runtime.C
 // runtimeListings holds one reconcile pass's listing from each runtime
 // driver on this node.
 type runtimeListings struct {
-	docker, containerd, firecracker, wasm, isolate map[string]*models.SandboxRuntimeState
+	docker, containerd, kubepod, firecracker, wasm, isolate map[string]*models.SandboxRuntimeState
 }
 
 // forSandbox is the listing a row is checked against: the one from the
@@ -1306,8 +1333,11 @@ func (l runtimeListings) forSandbox(sandbox *models.Sandbox) (listing map[string
 	case models.RuntimeIsolate:
 		return l.isolate, false
 	}
-	if models.SandboxEngine(sandbox) == models.ContainerEngineContainerd {
+	switch models.SandboxEngine(sandbox) {
+	case models.ContainerEngineContainerd:
 		return l.containerd, false
+	case models.ContainerEngineKubepod:
+		return l.kubepod, false
 	}
 	return l.docker, true
 }
@@ -6325,6 +6355,20 @@ func (s *Service) touchAllowedPorts(ctx context.Context, id string) {
 type ToolboxEndpoint struct {
 	URL   string
 	Token string
+	// Transport, when set, is the only way to reach this toolbox: a
+	// pod-mode sandbox's pinned mTLS link (runtime.ToolboxChannel), which
+	// refuses anything but https. Every caller sends on it in place of
+	// the shared toolbox transport (RoundTripper).
+	Transport http.RoundTripper
+}
+
+// RoundTripper is the transport to send this endpoint's calls on: its own
+// when it has one, else fallback (the shared toolbox transport).
+func (e ToolboxEndpoint) RoundTripper(fallback http.RoundTripper) http.RoundTripper {
+	if e.Transport != nil {
+		return e.Transport
+	}
+	return fallback
 }
 
 func (s *Service) ToolboxTarget(ctx context.Context, id string) (ToolboxEndpoint, error) {
@@ -6356,6 +6400,15 @@ func (s *Service) toolboxEndpointForSandbox(ctx context.Context, sandbox *models
 	if sandbox.ContainerIP == "" {
 		return ToolboxEndpoint{}, errors.New("sandbox container IP is not available")
 	}
+	// A pod-mode sandbox's toolbox API is served only on its worker's
+	// pinned mTLS link; its plain port answers /health alone, and a token
+	// sent there would cross the network in clear.
+	if base, transport, ok, err := s.toolboxChannel(ctx, sandbox); ok {
+		if err != nil {
+			return ToolboxEndpoint{}, err
+		}
+		return ToolboxEndpoint{URL: base, Token: sandbox.ToolboxToken, Transport: transport}, nil
+	}
 	addr, err := s.toolboxAddress(ctx, sandbox)
 	if err != nil {
 		return ToolboxEndpoint{}, err
@@ -6364,6 +6417,35 @@ func (s *Service) toolboxEndpointForSandbox(ctx context.Context, sandbox *models
 		URL:   "http://" + addr,
 		Token: sandbox.ToolboxToken,
 	}, nil
+}
+
+// toolboxChannel is the sandbox's own toolbox channel when its runtime has
+// one (runtime.ToolboxChannel: pod mode); ok is false for every other
+// runtime, which is reached at its address.
+//
+// A pod-mode row is never reached at its address, whatever this node can
+// resolve: with no pod driver here (pod mode turned off, the row kept by
+// reconcile) or a runtime with no channel, ok is true with an error, so the
+// call fails. Falling back sent the toolbox token in clear to the pod's
+// plain port (review of #1531).
+func (s *Service) toolboxChannel(ctx context.Context, sandbox *models.Sandbox) (base string, transport http.RoundTripper, ok bool, err error) {
+	podMode := models.SandboxEngine(sandbox) == models.ContainerEngineKubepod
+	rt, rerr := s.runtimeForSandbox(sandbox)
+	if rerr != nil {
+		if podMode {
+			return "", nil, true, fmt.Errorf("pod-mode sandbox %s: its toolbox is reached only over its worker's pinned link, and this node cannot open one: %w", sandbox.ID, rerr)
+		}
+		return "", nil, false, nil
+	}
+	ch, ok := runtime.AsToolboxChannel(rt)
+	if !ok {
+		if podMode {
+			return "", nil, true, fmt.Errorf("pod-mode sandbox %s: its runtime here has no pinned link to its toolbox", sandbox.ID)
+		}
+		return "", nil, false, nil
+	}
+	base, transport, err = ch.ToolboxChannel(ctx, s.runtimeRef(sandbox))
+	return base, transport, true, err
 }
 
 // toolboxEndpointForActiveCall is the dispatcher entry: it touches the sandbox
@@ -7003,6 +7085,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	listings := runtimeListings{
 		docker:      map[string]*models.SandboxRuntimeState{},
 		containerd:  map[string]*models.SandboxRuntimeState{},
+		kubepod:     map[string]*models.SandboxRuntimeState{},
 		firecracker: map[string]*models.SandboxRuntimeState{},
 		wasm:        map[string]*models.SandboxRuntimeState{},
 		isolate:     map[string]*models.SandboxRuntimeState{},
@@ -7019,6 +7102,12 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	}
 	if s.containerd != nil {
 		listings.containerd, err = s.containerd.ListManaged(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if s.kubepod != nil {
+		listings.kubepod, err = s.kubepod.ListManaged(ctx)
 		if err != nil {
 			return err
 		}
@@ -7041,7 +7130,7 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			return err
 		}
 	}
-	managed := mergeManagedRuntimes(listings.docker, listings.containerd, listings.firecracker, listings.wasm, listings.isolate)
+	managed := mergeManagedRuntimes(listings.docker, listings.containerd, listings.kubepod, listings.firecracker, listings.wasm, listings.isolate)
 
 	s.reconcileLocalClusterOwnership(ctx, known, managed)
 
@@ -7070,6 +7159,13 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			// old bindings persist).
 			if models.SandboxEngine(sandbox) == models.ContainerEngineContainerd && s.containerd == nil {
 				s.logger.Warn("reconcile: skipping containerd-owned sandbox; containerd driver not registered on this node",
+					"sandbox_id", sandbox.ID)
+				continue
+			}
+			// The same for a pod-mode row on a node whose kubepod driver
+			// is not wired: its pod may still run under it.
+			if models.SandboxEngine(sandbox) == models.ContainerEngineKubepod && s.kubepod == nil {
+				s.logger.Warn("reconcile: skipping pod-mode sandbox; kubepod driver not registered on this node",
 					"sandbox_id", sandbox.ID)
 				continue
 			}
@@ -7503,6 +7599,11 @@ func (s *Service) Reconcile(ctx context.Context) error {
 		// retry anchor for a failed Destroy, so an engine missing here leaks
 		// its instance forever after one transient failure.
 		removeOrphans(s.containerd, models.RuntimeDocker, models.ContainerEngineContainerd, listings.containerd)
+	}
+	if s.kubepod != nil {
+		// A pod a create made and never answered for (its worker
+		// restarted in between) has no row: this sweep deletes it.
+		removeOrphans(s.kubepod, models.RuntimeDocker, models.ContainerEngineKubepod, listings.kubepod)
 	}
 	if s.firecracker != nil {
 		removeOrphans(s.firecracker, s.cfg.FirecrackerRuntime(), "", listings.firecracker)

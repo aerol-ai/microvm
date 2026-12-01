@@ -15,6 +15,7 @@ func TestResolveContainerEngine(t *testing.T) {
 		{"docker", ContainerEngineDocker, false},
 		{"DOCKER", ContainerEngineDocker, false},
 		{"containerd", ContainerEngineContainerd, false},
+		{" kubepod ", ContainerEngineKubepod, false},
 		{"podman", "", true},
 	}
 	for _, tc := range cases {
