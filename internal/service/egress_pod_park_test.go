@@ -122,7 +122,7 @@ func TestDetachParked(t *testing.T) {
 		t.Fatalf("AttachParked with no pod gateway = %v", err)
 	}
 	off.DetachParked(ctx, parkedName, ip)
-	if off.parkedEgressSpecs(nil) != nil || off.podAddressHolders() != nil {
+	if off.parkedEgressSpecs(nil, nil) != nil || off.podAddressHolders() != nil {
 		t.Fatal("no pod gateway, yet a view")
 	}
 }
@@ -253,5 +253,74 @@ func TestDeadParkedEntryNeverShutsALiveSandbox(t *testing.T) {
 	}
 	if src, ok := rg.gw.Source(netip.MustParseAddr("10.244.9.9")); !ok || src.Spec.ID != parkedName {
 		t.Fatalf("no view: %+v (%v)", src, ok)
+	}
+}
+
+// M4 PR 10 (review of #1557, P3): with no live view of the pods (the
+// driver's watch is down), a parked pod's entry the driver still lists at
+// a stored sandbox's address must not win a full Sync. Both at one address,
+// the gateway kept one at random, and a parked pod's shut entry shut the
+// live sandbox off. The sandbox's entry wins every time: a parked pod runs
+// no tenant code, and its claim attaches its own sandbox anyway.
+func TestParkedEntryNeverWinsAStoredSandboxsAddress(t *testing.T) {
+	ctx := context.Background()
+	svc, rg, pod := newWarmPodService(t)
+	sb, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := pod.ip(sb.ID)
+	pod.view(func(w *warmPodDriver) {
+		w.holders = nil
+		w.parked = []runtime.ParkedAddress{{ID: parkedName, IP: ip}, {ID: "aerolvm-park-00000000000000bb", IP: "10.244.9.10"}}
+	})
+	for i := 0; i < 40; i++ {
+		if err := svc.ResyncEgressGateway(ctx); err != nil {
+			t.Fatal(err)
+		}
+		src, ok := rg.gw.Source(netip.MustParseAddr(ip))
+		if !ok || src.Spec.ID != sb.ID || src.Blocked != 0 {
+			t.Fatalf("full Sync %d with no view: the address is %+v (%v), want the sandbox %s, open", i, src, ok, sb.ID)
+		}
+	}
+	// A parked pod at an address no sandbox claims keeps its shut entry.
+	if src, ok := rg.gw.Source(netip.MustParseAddr("10.244.9.10")); !ok || src.Spec.ID != "aerolvm-park-00000000000000bb" || src.Blocked&egress.BlockAll == 0 {
+		t.Fatalf("a parked pod nobody else claims: %+v (%v)", src, ok)
+	}
+}
+
+// M4 PR 10 (review of #1557, P3): sandbox A's pod is being deleted, and the
+// cluster has already given its address to sandbox B's new pod; A's row
+// still says started (its pod's end not seen yet). The driver now counts a
+// leaving pod as its address's holder only while no live pod has it
+// (kubepod AddressHolders), so only B's pod holds it: A's row is left out of
+// every full Sync, and B keeps its own rules. Before, both pods were
+// holders, A's row was not taken as stale, and the Sync gave the address
+// to A or B at random.
+func TestLeavingPodsRowNeverWinsItsReusedAddress(t *testing.T) {
+	ctx := context.Background()
+	svc, rg, pod := newWarmPodService(t)
+	a, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := pod.ip(a.ID)
+	pod.set(func(d *gatewayPodDriver) { d.nextIP = ip })
+	b, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowA, rowB := mustGet(t, svc, a.ID), mustGet(t, svc, b.ID)
+	if rowA.ContainerIP != ip || rowB.ContainerIP != ip || rowA.Status != models.SandboxStatusStarted {
+		t.Fatalf("setup: A %s %s, B %s", rowA.ContainerIP, rowA.Status, rowB.ContainerIP)
+	}
+	pod.view(func(w *warmPodDriver) { w.holders = map[string][]string{ip: {rowB.ContainerID}} })
+	for i := 0; i < 40; i++ {
+		if err := svc.ResyncEgressGateway(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if src, ok := rg.gw.Source(netip.MustParseAddr(ip)); !ok || src.Spec.ID != b.ID {
+			t.Fatalf("full Sync %d: the address is %+v (%v), want B (%s)", i, src, ok, b.ID)
+		}
 	}
 }

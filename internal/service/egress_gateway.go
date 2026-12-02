@@ -257,7 +257,7 @@ func (s *Service) syncEgressGatewayLocked(ctx context.Context) (err error) {
 		// process's write numbers order nothing here): the Sync fails and
 		// the supervisor runs a new one (review 4 finding 3). The warm
 		// pool's parked pods go in shut (egress_pod_park.go).
-		err = gw.Sync(ctx, append(specs, s.parkedEgressSpecs(s.podAddressHolders())...), tok)
+		err = gw.Sync(ctx, append(specs, s.parkedEgressSpecs(s.podAddressHolders(), specs)...), tok)
 	}
 	if err == nil {
 		err = s.retryPendingBlocks(ctx)
