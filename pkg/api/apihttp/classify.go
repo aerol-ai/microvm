@@ -287,6 +287,8 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: err.Error()}
 	case errors.Is(err, service.ErrEgressInspectRecreate), errors.Is(err, service.ErrEgressInjectRecreate):
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
+	case errors.Is(err, service.ErrConfidentialRefused):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused, Message: err.Error()}
 	case errors.Is(err, service.ErrEgressPolicyBusy):
 		return Classification{Status: http.StatusConflict, RetryAfter: 1, Message: err.Error()}
 	case errors.Is(err, service.ErrPublicTrafficDisabled):

@@ -77,6 +77,12 @@ type RuntimeFeatures struct {
 	Confidential bool `json:"confidential"`
 }
 
+// ErrorCodeConfidentialRefused is the API code of a create or an egress
+// policy change that a confidential sandbox refuses (HTTP 409): it would
+// pass a secret to the guest through the host in the clear (env, a cloud
+// identity token, TLS inspection or credential injection).
+const ErrorCodeConfidentialRefused = "confidential_refused"
+
 // RuntimeLimits are fixed limits a runtime has whatever the operator sets.
 // Zero means no such limit.
 type RuntimeLimits struct {

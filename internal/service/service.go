@@ -3222,6 +3222,15 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	if req.NetworkBytesInLimit < 0 || req.NetworkBytesOutLimit < 0 {
 		return nil, errors.New("network byte limits must be >= 0")
 	}
+	// A confidential node takes no secret it would have to pass to the
+	// guest in the clear (confidential.go). Before admission and the
+	// driver, so a refusal costs nothing: one interface check, and a few
+	// field reads on a confidential node.
+	if s.firecrackerConfidential() {
+		if err := refuseConfidentialCreate(&req); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.checkFirecrackerEgress(&req); err != nil {
 		return nil, err
 	}

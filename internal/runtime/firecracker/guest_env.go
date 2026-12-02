@@ -89,6 +89,12 @@ func (d *Driver) deliverGuestEnv(ctx context.Context, socketPath string, guestCI
 	if len(env) == 0 {
 		return nil
 	}
+	// set_env carries the values in the clear over the VM's vsock socket,
+	// which this machine owns: never for a confidential guest
+	// (plans/security-gaps-m1-m4.md §5.2 point 4).
+	if d.confidential() {
+		return fmt.Errorf("firecracker runtime: deliver sandbox env (%d keys): %w: %w", len(env), errConfidentialEnv, models.ErrRuntimeNotImplemented)
+	}
 	start := time.Now()
 	defer func() {
 		createtiming.From(ctx).RecordStage("fc_env", time.Since(start))

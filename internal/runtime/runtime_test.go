@@ -145,3 +145,31 @@ func TestNetworkBlockReporterOptIn(t *testing.T) {
 		t.Error("firecracker driver must not claim NetworkBlockReporter; it has no per-IP rules to report on")
 	}
 }
+
+// confidentialRuntime is a Runtime that says whether its sandboxes are
+// confidential; the embedded interface stands in for every other method.
+type confidentialRuntime struct {
+	runtime.Runtime
+	on bool
+}
+
+func (r confidentialRuntime) Confidential() bool { return r.on }
+
+// Only a runtime that says so is confidential: one without the method (any
+// driver but Firecracker), a nil one, and one that answers false are not.
+func TestIsConfidential(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rt   runtime.Runtime
+		want bool
+	}{
+		{"nil runtime", nil, false},
+		{"a runtime without the method", (*docker.Client)(nil), false},
+		{"a runtime that says no", confidentialRuntime{on: false}, false},
+		{"a runtime that says yes", confidentialRuntime{on: true}, true},
+	} {
+		if got := runtime.IsConfidential(tc.rt); got != tc.want {
+			t.Errorf("%s: IsConfidential = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -1522,6 +1522,19 @@ M3c: on request.
   checks that guard secrets are KMS's (`CiphertextForRecipient`, next) and
   the server's for the other custody providers, which reuse
   `pkg/nitroattest`.
+- **Done for M3 step 4, part 1 (the refusals):** a confidential node
+  refuses, with `409 confidential_refused` and before any work, every
+  create that would pass a secret to the guest through the host in the
+  clear: `env`, cloud identity, inspect rules and inject rules (point 6);
+  a live policy change with inspect or inject gets the same answer. The
+  Firecracker driver reports the mode (`runtime.ConfidentialReporter`), and
+  never sends `set_env` to a confidential guest even if a caller skipped
+  the service (a start of a sandbox stopped before the node was
+  confidential included). Registry credentials stay on the host (point 4).
+  The live check's `sandboxd-confidential` step also creates with env and
+  needs the 409, no echo of the value, no sandbox, and the value in none of
+  sandboxd's files. KMS release itself (the guest's key pair, the document's
+  `public_key`, `CiphertextForRecipient`) is the next part.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

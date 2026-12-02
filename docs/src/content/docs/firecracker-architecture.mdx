@@ -438,6 +438,19 @@ If any check fails, the create or start fails and the VM is removed. Either way,
 
 sandboxd keeps the document next to the VM, in `guest-attestation.json`, with the nonce it sent and the three texts, so you can check the document yourself. A confidential pool cannot use the parked pool: a parked VM boots before it belongs to any sandbox, so there would be nothing to measure.
 
+### What a confidential sandbox refuses
+
+The hardware hides a confidential VM's memory from the machine it runs on. But some features would still pass a secret to the sandbox through that machine in the clear, where root on the machine could read it. So a confidential sandbox refuses them. The create (or the network policy change) fails with `409` and the code `confidential_refused`, and the message says which feature it was:
+
+| Feature | Why it is refused |
+|---|---|
+| `env` | The values would go from the machine into the guest in the clear. |
+| Cloud identity | The machine would write the sandbox's token into it. |
+| TLS inspection | The egress gateway on the machine would decrypt the sandbox's traffic. |
+| Credential injection | The gateway would hold the secret and add it to the sandbox's requests. |
+
+The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before. Registry credentials are still used on the machine, because the machine pulls the image. These stay refused until secrets can reach the guest encrypted to a key that only the verified guest holds.
+
 ## Further reading
 
 These are the primary sources behind the design on this page and on [Firecracker snapshot restore](/firecracker-hydration/):
