@@ -82,6 +82,14 @@ func (s *Service) checkFirecrackerEgress(req *models.CreateSandboxRequest) error
 		len(req.EgressProfiles) == 0 && req.NetworkEgressMode == "" && len(req.NetworkEgressRules) == 0 {
 		return nil
 	}
+	// Before the generic refusals below: a confidential sandbox is told why
+	// it can never have inspect or inject, even once Firecracker takes
+	// rules (confidential.go).
+	if s.firecrackerConfidential() {
+		if err := refuseConfidentialEgress(req.NetworkEgressRules); err != nil {
+			return err
+		}
+	}
 	fw, ok := s.firecracker.(runtime.NetRulesReporter)
 	if !ok || !fw.NetRulesEnabled() {
 		return unsupportedFirecrackerOption("egress policies (this node has no firewall for its guests)")
