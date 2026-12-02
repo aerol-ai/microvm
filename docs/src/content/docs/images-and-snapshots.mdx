@@ -269,6 +269,8 @@ The refusal says `allow_pause is false`. Leave the option out to get the default
 
 A Firecracker sandbox is saved the same way, running or stopped. A running one keeps running: its writes to disk wait while the disk is copied, then carry on. A stopped one is saved from the disk Stop kept. Then start new sandboxes from the snapshot's name, as Firecracker sandboxes or as containers.
 
+A sandbox made from a [template](/firecracker-templates/) cannot be saved yet. Its changes are on a disk of its own, on top of the template's, and the snapshot would hold the template's disk only. The call is refused with an error that says so.
+
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
     ```ts

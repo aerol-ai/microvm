@@ -60,6 +60,10 @@ var (
 	// the agent the sandbox was created with, for life (Start restores its
 	// memory), so no Stop or Start fixes it.
 	errSnapshotAgentTooOld = fmt.Errorf("this sandbox was created by an older release whose agent cannot flush or pause its disk, so its snapshot could miss files; sandboxes created on this release can be snapshotted: %w", models.ErrSnapshotSourceNotReady)
+	// errSnapshotRootOverlay: the sandbox came from a template, and its
+	// changes are on its overlay disk, under an overlayfs; the export takes
+	// the root disk only, which holds none of them.
+	errSnapshotRootOverlay = fmt.Errorf("this sandbox was created from a Firecracker template, and its changes are kept on its own overlay disk, which a snapshot cannot save yet: %w", models.ErrRuntimeNotImplemented)
 	// errSnapshotSourceGone: the VM stopped or went away while the snapshot
 	// waited for it.
 	errSnapshotSourceGone = fmt.Errorf("the sandbox stopped while the snapshot waited for it; take the snapshot again: %w", models.ErrSnapshotSourceNotReady)
@@ -124,6 +128,8 @@ func (d *Driver) CreateSnapshot(ctx context.Context, sandboxID, imageRef string)
 	}
 	switch manifest.GuestFlush {
 	case guestFlushDone:
+	case guestFlushRootOverlay:
+		return "", fmt.Errorf("firecracker runtime: snapshot %s: %w", sandboxID, errSnapshotRootOverlay)
 	case guestFlushFailed:
 		return "", fmt.Errorf("firecracker runtime: snapshot %s: %w", sandboxID, errSnapshotNotFlushed)
 	default:
@@ -228,6 +234,9 @@ func (d *Driver) freezeGuest(ctx context.Context, sandboxID, vsockPath string, g
 		return nil
 	case isUnknownOp(err):
 		return errSnapshotAgentTooOld
+	case isRootOverlayRefusal(err):
+		// Nothing was frozen: no thaw.
+		return errSnapshotRootOverlay
 	default:
 		// Only the ack may have been lost; thaw so a freeze that did land
 		// does not last until the guest's own timer.

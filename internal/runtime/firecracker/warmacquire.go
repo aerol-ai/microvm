@@ -28,11 +28,10 @@ package firecracker
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -59,6 +58,26 @@ type WarmPool interface {
 
 type warmTapOwnerSetter interface {
 	setTapOwner(owner string)
+}
+
+// warmSkips counts template creates that did not ask the warm pool, by
+// reason: "no_snapshot" (the template has none to warm), "egress_block_all"
+// (block-all, whose lift the egress gateway attach drives) and
+// "egress_not_cidr" (lists that are not a CIDR policy: hostnames for the
+// gateway, or lists that do not compile, which the cold path refuses). An
+// empty pool is a pool miss (aerolvm_vmm_pool_acquire_total), not a skip.
+var warmSkips = expvar.NewMap("aerolvm_firecracker_warm_skips_total")
+
+// skipWarm records and logs why a template create took the cold path
+// without asking the pool. The log line is what an operator greps when the
+// pool fills and no create takes a VM from it (M2 (a), run m2a-pod-1201b:
+// 0 hits of 20 and no line saying why).
+func (d *Driver) skipWarm(reason, sandboxID, templateID string) {
+	warmSkips.Add(reason, 1)
+	if d.logger != nil {
+		d.logger.Info("firecracker create: warm pool skipped",
+			"reason", reason, "sandbox_id", sandboxID, "template_id", templateID)
+	}
 }
 
 // SetWarmPool injects the warm-VMM pool. Called once by main.go after
@@ -95,22 +114,36 @@ func (d *Driver) tryAcquireWarm(
 	tapSlot *TapSlot,
 	overlayPath string,
 ) (*models.SandboxRuntimeState, bool, error) {
-	if d.warmPool == nil || req.TemplateID == "" || snap == nil || !snap.HasSnapshot {
+	if d.warmPool == nil || req.TemplateID == "" {
 		return nil, false, nil
 	}
-	// An egress policy is installed on the guest IP before the VM runs; a
-	// warm VMM is already running, so such a create takes the cold path
-	// (egress Phase 4; the warm pool would need the rules before resume).
-	if req.NetworkBlockAll || len(req.NetworkAllowOut) > 0 || len(req.NetworkDenyOut) > 0 {
+	if snap == nil || !snap.HasSnapshot {
+		d.skipWarm("no_snapshot", sandboxID, req.TemplateID)
 		return nil, false, nil
 	}
-	if req.OverlaySizeGB > 0 && !snap.HasOverlay {
-		// Same guard as the cold snapshot-load path. Surfacing this as
-		// a hit would lead to a mid-PATCH failure; surfacing it as a
-		// miss would silently downgrade the user's overlay request.
-		// Returning an error is the only honest move.
-		return nil, false, fmt.Errorf("firecracker runtime: template %q has no overlay drive in its snapshot state; rebuild template via POST /v1/templates to use overlay_size_gb",
-			req.TemplateID)
+	// A CIDR egress policy is installed on the claimed slot's guest IP
+	// below, after the TAP transfer and before the resume: a warm VM stays
+	// paused from its load until then, so, as on the cold path, it never
+	// runs unfiltered. That covers the private-range default every create
+	// gets with SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT (the chart's default),
+	// which kept every create on Kubernetes off the pool. Block-all, and a
+	// hostname policy (it reaches the driver as block-all, lifted by the
+	// egress gateway attach), still take the cold path.
+	if req.NetworkBlockAll {
+		d.skipWarm("egress_block_all", sandboxID, req.TemplateID)
+		return nil, false, nil
+	}
+	if !firewallLists(req.NetworkAllowOut, req.NetworkDenyOut) {
+		d.skipWarm("egress_not_cidr", sandboxID, req.TemplateID)
+		return nil, false, nil
+	}
+	// Same guard as the cold snapshot-load path. Surfacing this as a hit
+	// would lead to a mid-PATCH failure (or, for a template whose overlay
+	// disk is the root's write layer, a disk swapped under a mounted
+	// filesystem); surfacing it as a miss would silently downgrade the
+	// user's overlay request. Returning an error is the only honest move.
+	if err := overlayRequestError(req.OverlaySizeGB, snap); err != nil {
+		return nil, false, err
 	}
 
 	slot, handle, err := d.warmPool.AcquireWithHandle(ctx, req.TemplateID, sandboxID, time.Now().UTC())
@@ -124,6 +157,28 @@ func (d *Driver) tryAcquireWarm(
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("firecracker runtime: warm pool acquire: %w", err)
+	}
+
+	// A slot loaded from an earlier snapshot of this template (it was
+	// rebuilt or saved again since) may differ in its overlay disk: a
+	// writable root's copy of the overlay image, or the placeholder. Only
+	// a slot loaded the way the template's snapshot is now is claimed, so
+	// the overlay handling below always matches the VM it is applied to.
+	// Any other is let go, and the create loads the snapshot itself.
+	slotRootOverlay := slotHasRootOverlay(handle)
+	if slotRootOverlay != (snap.SnapshotOverlayPath != "") {
+		if relErr := d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC()); relErr != nil {
+			d.logger.Warn("firecracker create: warm slot from an earlier snapshot not released",
+				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", relErr)
+		}
+		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
+			d.logger.Warn("firecracker create: warm slot from an earlier snapshot not shut down",
+				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
+		}
+		d.logger.Info("firecracker create: warm slot from an earlier snapshot of the template; loading the current one",
+			"sandbox_id", sandboxID, "template_id", req.TemplateID, "slot_id", slot.ID,
+			"slot_writable_root", slotRootOverlay)
+		return nil, false, nil
 	}
 
 	d.logger.Info("firecracker create: warm pool hit",
@@ -160,8 +215,12 @@ func (d *Driver) tryAcquireWarm(
 	// From here on, any error must release the slot (move row to
 	// 'released' so GC drops it AND the handle is Shutdown). The
 	// flag-and-defer pattern mirrors the cold-spawn path's pool/tap/vmm
-	// cleanup.
+	// cleanup. The TAP slot is the sandbox's now: the handle's Shutdown
+	// leaves it held (warmHandle.Shutdown), so the rules keyed by its guest
+	// IP are cleared, with the VM down, before the slot can go to another
+	// sandbox, as the cold path orders it.
 	committed := false
+	egressApplied := false
 	defer func() {
 		if committed {
 			return
@@ -177,6 +236,18 @@ func (d *Driver) tryAcquireWarm(
 		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
 			d.logger.Warn("firecracker create: warm acquire rollback (handle shutdown)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
+		}
+		if egressApplied {
+			if cErr := d.clearGuestRules(tapSlot.GuestIP, req.NetworkAllowOut, req.NetworkDenyOut); cErr != nil {
+				d.logger.Warn("firecracker create: warm acquire rollback (clear egress rules)",
+					"sandbox_id", sandboxID, "guest_ip", tapSlot.GuestIP, "error", cErr)
+			}
+		}
+		// The handle's Shutdown removed the TAP device; the slot is
+		// released last.
+		if relErr := d.pool.Release(context.Background(), sandboxID); relErr != nil {
+			d.logger.Warn("firecracker create: warm acquire rollback (tap release)",
+				"sandbox_id", sandboxID, "tap", tapSlot.TapName, "error", relErr)
 		}
 	}()
 
@@ -198,10 +269,15 @@ func (d *Driver) tryAcquireWarm(
 		warmDir = stage
 	}
 	warmOverlayPath := overlayPath
-	// warmOverlayInChroot: a split claim with no overlay of its own takes
-	// the placeholder the refill moved in, unwritten as the VM never ran.
+	// warmOverlayInChroot: the claim takes the overlay disk the refill
+	// staged in the slot's jail: a split claim with no overlay of its own
+	// takes the placeholder (unwritten, as the VM never ran), and a
+	// writable-root slot its own copy of the template's overlay image,
+	// which the paused VM's memory describes and nothing may replace.
 	warmOverlayInChroot := false
-	if req.OverlaySizeGB > 0 {
+	if slotRootOverlay {
+		warmOverlayPath, warmOverlayInChroot = filepath.Join(slot.RunDir, overlayFileName), true
+	} else if req.OverlaySizeGB > 0 {
 		warmOverlayPath = filepath.Join(warmDir, overlayFileName)
 		if err := allocateSparse(warmOverlayPath, int64(req.OverlaySizeGB)<<30); err != nil {
 			return nil, false, fmt.Errorf("firecracker runtime: overlay alloc (warm): %w", err)
@@ -214,9 +290,8 @@ func (d *Driver) tryAcquireWarm(
 			if d.cfg.Mkfs4Bin == "" {
 				return nil, false, fmt.Errorf("firecracker runtime: SB_FIRECRACKER_OVERLAY_MKFS=true but SB_FIRECRACKER_MKFS_BIN is unset")
 			}
-			cmd := exec.CommandContext(ctx, d.cfg.Mkfs4Bin, "-F", warmOverlayPath)
-			if out, mErr := cmd.CombinedOutput(); mErr != nil {
-				return nil, false, fmt.Errorf("firecracker runtime: mkfs.ext4 overlay (warm): %w (stderr: %s)", mErr, strings.TrimSpace(string(out)))
+			if mErr := runOverlayMkfs(ctx, d.cfg.Mkfs4Bin, warmOverlayPath); mErr != nil {
+				return nil, false, fmt.Errorf("firecracker runtime: mkfs.ext4 overlay (warm): %w", mErr)
 			}
 		}
 	}
@@ -266,6 +341,10 @@ func (d *Driver) tryAcquireWarm(
 	// swap to this sandbox's per-sandbox file before Resume.
 	if warmOverlayPath != "" {
 		warmOverlayAPIPath := overlayFileName
+		if warmOverlayInChroot && d.split == nil && !d.cfg.UseJailer {
+			// No chroot: Firecracker names the file by its host path.
+			warmOverlayAPIPath = warmOverlayPath
+		}
 		if !warmOverlayInChroot {
 			warmOverlayAPIPath, err = d.chrootFilePath(slot.RunDir, warmOverlayPath, overlayFileName)
 			if err != nil {
@@ -280,10 +359,22 @@ func (d *Driver) tryAcquireWarm(
 		}
 	}
 
+	timing := createtiming.From(ctx)
+	// The create's CIDR egress policy on the slot's guest IP, before the
+	// VM first runs (see the eligibility check above). No policy: nothing
+	// runs and no stage is recorded.
+	if len(req.NetworkAllowOut) > 0 || len(req.NetworkDenyOut) > 0 {
+		egressStart := time.Now()
+		egressApplied = true
+		if err := d.applyCreateEgress(tapSlot.GuestIP, req); err != nil {
+			return nil, false, fmt.Errorf("firecracker runtime: warm egress policy: %w", err)
+		}
+		timing.RecordStage("fc_egress", time.Since(egressStart))
+	}
+
 	// Resume the VMM. From the guest's perspective this is the first
 	// instruction after the snapshot was taken — vCPUs start ticking
 	// against the new TAP+overlay.
-	timing := createtiming.From(ctx)
 	resumeStart := time.Now()
 	if err := client.PatchVM(ctx, firecracker.VM{State: firecracker.VMStateResumed}); err != nil {
 		return nil, false, fmt.Errorf("firecracker runtime: warm patch VM Resumed: %w", err)

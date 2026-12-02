@@ -258,6 +258,14 @@ Pass the template's ID: `templateId` in TypeScript and Python, `TemplateID` in G
 
 The template must be `ready`, `ready_no_snapshot` or `unhealthy`. The last two still work, but they boot the kernel normally, which is slower. While the template is still building, or if it failed, the create fails with an error such as `template "py311" is pending, not ready`.
 
+### Writing inside the sandbox
+
+A sandbox made from a template can write anywhere on its disk, as any other sandbox can: `pip install`, `apt-get install` or a file in `/root` all work. Its changes go to a disk of its own, so no sandbox sees another's files, and the template itself never changes. That disk is 10 GiB by default (the server setting `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB`) and takes space on the server only as the sandbox writes. Stop and start keep the changes.
+
+Templates built by an older release are different: their sandboxes can write only to `/tmp`, and anything else fails with `Read-only file system`. A rebuild does not change that, because it reuses the template's disk. [Delete the template and create it again](#delete-a-template). The template's `manifest.json` on the server says `"writable_root": true` once it has the writable disk.
+
+Two things do not work yet for a sandbox made from a template: saving it as a snapshot with `createSnapshot`, and setting `overlay_size_gb` on the create. Both are refused with a plain error. See [How a template sandbox writes to its disk](/firecracker-hydration/#how-a-template-sandbox-writes-to-its-disk) for how it works.
+
 ## List your templates
 
 `hasSnapshot` tells you whether sandboxes from the template take the fast path.

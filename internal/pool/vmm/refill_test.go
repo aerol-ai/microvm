@@ -101,9 +101,11 @@ func TestRefill_SpawnsUpToDepth(t *testing.T) {
 		RootfsPath:         "/srv/tpl-a/rootfs.ext4",
 		SnapshotMemoryPath: "/srv/tpl-a/mem",
 		SnapshotStatePath:  "/srv/tpl-a/state",
-		SnapshotChecksum:   "sha256:aaa|sha256:bbb",
+		SnapshotChecksum:   "sha256:aaa|sha256:bbb|sha256-blocks:ccc",
 		VsockCID:           42,
 		HasOverlay:         true,
+		// A writable-root template: each slot copies its overlay image.
+		SnapshotOverlayPath: "/srv/tpl-a/overlay",
 	}}}
 	var busy atomic.Bool
 	p.runRefillOnce(ctx, lister, spawner, 5*time.Second, &busy)
@@ -116,13 +118,14 @@ func TestRefill_SpawnsUpToDepth(t *testing.T) {
 	// opens it as the snapshot's root drive, and a warm spawn without it
 	// fails on every jailed host.
 	want := SnapshotInputs{
-		TemplateID:         "tpl-a",
-		RootfsPath:         "/srv/tpl-a/rootfs.ext4",
-		SnapshotMemoryPath: "/srv/tpl-a/mem",
-		SnapshotStatePath:  "/srv/tpl-a/state",
-		SnapshotChecksum:   "sha256:aaa|sha256:bbb",
-		VsockCID:           42,
-		HasOverlay:         true,
+		TemplateID:          "tpl-a",
+		RootfsPath:          "/srv/tpl-a/rootfs.ext4",
+		SnapshotMemoryPath:  "/srv/tpl-a/mem",
+		SnapshotStatePath:   "/srv/tpl-a/state",
+		SnapshotChecksum:    "sha256:aaa|sha256:bbb|sha256-blocks:ccc",
+		VsockCID:            42,
+		HasOverlay:          true,
+		SnapshotOverlayPath: "/srv/tpl-a/overlay",
 	}
 	for i, got := range spawner.Calls() {
 		if got != want {

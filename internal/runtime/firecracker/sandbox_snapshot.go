@@ -77,6 +77,11 @@ const (
 	// agent for the sandbox's whole life (Start restores its memory, it is
 	// never restarted), so no Stop of this sandbox will ever freeze.
 	guestFlushUnsupported guestFlush = "unsupported"
+	// guestFlushRootOverlay: the sandbox came from a template and its root
+	// is a writable overlay (root_overlay.go). Its changes are on the
+	// overlay disk, which Stop saves and Start restores, not on the root
+	// disk a snapshot exports.
+	guestFlushRootOverlay guestFlush = "root_overlay"
 )
 
 func (d *Driver) sandboxSnapshotDir(sandboxID string) string {
@@ -268,6 +273,12 @@ func (d *Driver) freezeForStop(ctx context.Context, sandboxID, vsockPath string,
 		d.logger.Warn("firecracker stop: the guest agent predates freeze_fs; this sandbox cannot be snapshotted",
 			"sandbox_id", sandboxID)
 		return guestFlushUnsupported
+	case isRootOverlayRefusal(err):
+		// Nothing was frozen, so nothing to thaw. Start restores the
+		// memory and the overlay disk, which hold every change.
+		d.logger.Info("firecracker stop: the sandbox's root is a template overlay; its changes are saved with its overlay disk",
+			"sandbox_id", sandboxID)
+		return guestFlushRootOverlay
 	default:
 		// Only the ack may have been lost: thaw, so the sandbox the stop
 		// may yet hand back running is not left unable to write.

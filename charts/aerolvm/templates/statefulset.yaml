@@ -1,7 +1,8 @@
 {{- if not (has .Values.mode (list "single" "cluster")) }}
 {{- fail "mode is single (one pod, no operator) or cluster (the operator, servers, gateways and worker pools)" }}
 {{- end }}
-{{- if eq .Values.mode "single" }}
+{{- /* Pod mode renders its own worker (podmode.yaml). */}}
+{{- if and (eq .Values.mode "single") (ne (include "aerolvm.installMode" .) "pod") }}
 {{- $name := include "aerolvm.name" . }}
 # The worker pod (plans/kubernetes-v2-architecture.md §8.2): runtime holds
 # containerd and every sandbox and changes only with containerd or gVisor;

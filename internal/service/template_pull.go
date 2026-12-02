@@ -16,7 +16,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/aerol-ai/microvm/internal/sparsefile"
 	"github.com/aerol-ai/microvm/pkg/docker"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -169,6 +171,21 @@ func (p *TemplateArtifactPuller) PullOnce(ctx context.Context, tpl *models.Templ
 	if err != nil {
 		return fmt.Errorf("template pull %s: checksum: %w", id, err)
 	}
+	// A writable-root snapshot's checksum has a third part, its overlay
+	// image's digest (pkg/firecracker.JoinRootOverlayChecksum): that image
+	// must have come too, and match.
+	if _, overlayDigest, rootOverlay := firecracker.SplitRootOverlayChecksum(wantChecksum); rootOverlay {
+		overlay := firecracker.SnapshotOverlayPath(filepath.Join(partial, snapshotMemoryFilename))
+		got, err := sparsefile.BlockDigest(overlay)
+		if err != nil {
+			return fmt.Errorf("template pull %s: overlay image: %w", id, err)
+		}
+		if got != overlayDigest {
+			return fmt.Errorf("template pull %s: overlay image digest mismatch (got %s, want %s) — registry or row state is corrupt",
+				id, got, overlayDigest)
+		}
+		gotChecksum = firecracker.JoinRootOverlayChecksum(gotChecksum, got)
+	}
 	if wantChecksum != "" && gotChecksum != wantChecksum {
 		return fmt.Errorf("template pull %s: snapshot checksum mismatch (got %s, want %s) — registry or row state is corrupt",
 			id, gotChecksum, wantChecksum)
@@ -212,7 +229,11 @@ func templateLocalFilesPresent(dir string, tpl *models.Template) bool {
 	if state == "" {
 		state = filepath.Join(dir, snapshotStateFilename)
 	}
-	for _, p := range []string{rootfs, mem, state} {
+	files := []string{rootfs, mem, state}
+	if firecracker.HasRootOverlay(tpl.SnapshotChecksum) {
+		files = append(files, firecracker.SnapshotOverlayPath(mem))
+	}
+	for _, p := range files {
 		if assertRegularFile(p) != nil {
 			return false
 		}
@@ -288,6 +309,7 @@ func extractTemplateArtifactsFromSave(body io.Reader, outDir string) (TemplateAr
 func extractTemplateArtifactsFromLayer(body io.Reader, outDir string) (TemplateArtifactManifest, error) {
 	var manifest TemplateArtifactManifest
 	manifestParsed := false
+	overlayExtracted := false
 	extracted := map[string]bool{
 		templateRootfsFilename: false,
 		snapshotMemoryFilename: false,
@@ -321,6 +343,12 @@ func extractTemplateArtifactsFromLayer(body io.Reader, outDir string) (TemplateA
 				return manifest, fmt.Errorf("write %s: %w", name, err)
 			}
 			extracted[name] = true
+		case templateOverlayEntry:
+			out := firecracker.SnapshotOverlayPath(filepath.Join(outDir, snapshotMemoryFilename))
+			if err := sparsefile.Decode(tr, hdr.Size, out, maxTemplateOverlayBytes); err != nil {
+				return manifest, fmt.Errorf("write the overlay image: %w", err)
+			}
+			overlayExtracted = true
 		default:
 			// Ignore anything else (future-compat: producer may add files).
 		}
@@ -332,6 +360,9 @@ func extractTemplateArtifactsFromLayer(body io.Reader, outDir string) (TemplateA
 		if !ok {
 			return manifest, fmt.Errorf("missing %s in artifact tar", name)
 		}
+	}
+	if manifest.SnapshotOverlay && !overlayExtracted {
+		return manifest, fmt.Errorf("missing %s in artifact tar", templateOverlayEntry)
 	}
 	return manifest, nil
 }

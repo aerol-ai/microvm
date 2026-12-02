@@ -41,6 +41,12 @@ HOME = os.environ.get("SPA_HOME", "/root")
 CYCLE_GAP = float(os.environ.get("SPA_CYCLE_GAP", "1.2"))
 # Seconds a resumed guest has to answer an exec with its /tmp marker.
 EXEC_WAIT = float(os.environ.get("SPA_EXEC_WAIT", "5"))
+# The warm phase's waits, in seconds: for the pool's first hit (and between
+# tries), after it, and between samples. Tests shorten them.
+WARM_FIRST_HIT_WAIT = float(os.environ.get("SPA_WARM_FIRST_HIT_WAIT", "180"))
+WARM_POLL = float(os.environ.get("SPA_WARM_POLL", "5"))
+WARM_SETTLE = float(os.environ.get("SPA_WARM_SETTLE", "8"))
+WARM_GAP = float(os.environ.get("SPA_WARM_GAP", "2.5"))
 STATE = HOME + "/spa-state.json"
 RESULTS = HOME + "/spa-results"
 RETRIES = 3
@@ -151,6 +157,52 @@ def wait_health():
     return False
 
 
+# The /debug/vars keys a failed verdict prints: the warm VMM pool's
+# counters (internal/pool/vmm/metrics.go), the driver's warm skips by
+# reason, the Nitro parked pool's, and the toolbox dial retries. Latency
+# buckets are left out.
+VAR_PREFIXES = ("aerolvm_vmm_pool_", "aerolvm_firecracker_", "aerolvm_nitro_pool_", "aerolvm_toolbox_dial_retries_total")
+
+
+def debug_vars():
+    """The pool and toolbox counters from sandboxd's /debug/vars (fleet
+    admin, which the bench's token is), or a dict saying why not."""
+    st, js, _, _ = call("GET", "/debug/vars", timeout=30)
+    if st >= 300 or not isinstance(js, dict):
+        return {"error": "HTTP %s" % st}
+    return {k: v for k, v in sorted(js.items())
+            if k.startswith(VAR_PREFIXES) and "_bucket" not in k and "latency" not in k}
+
+
+def say_vars(label):
+    say("%s vars %s" % (label, json.dumps(debug_vars(), separators=(",", ":"))[:2500]))
+
+
+def say_cycles(label, cycles, bad=6, good=2):
+    """The exec timing of a failed pause/resume series: per first exec
+    after a resume, its time, tries and the last answer (the HTTP code and
+    body), for the first cycles that were not intact and a few that were,
+    and how the first execs' last answers spread."""
+    codes = {}
+    for c in cycles:
+        k = str(c.get("first_exec_code", "-"))
+        codes[k] = codes.get(k, 0) + 1
+    say("%s first exec after resume, last answer by HTTP code: %s" % (label, json.dumps(codes, sort_keys=True)))
+    shown_bad = shown_good = 0
+    for c in cycles:
+        intact = c.get("outcome") == "intact"
+        if (intact and shown_good >= good) or (not intact and shown_bad >= bad):
+            continue
+        if intact:
+            shown_good += 1
+        else:
+            shown_bad += 1
+        say("%s cycle %s: stop %s ms, start %s ms, first exec %s ms in %s tries, last HTTP %s %s; %s"
+            % (label, c.get("cycle"), c.get("stop_ms"), c.get("start_ms"), c.get("first_exec_ms"),
+               c.get("first_exec_tries"), c.get("first_exec_code"), json.dumps(c.get("first_exec_out", ""))[:160],
+               c.get("outcome", "")[:80]))
+
+
 def vmm_exit_tail(sid, chars=1500):
     """The last 'firecracker vmm process exited' line sandboxd logged for
     this sandbox: Firecracker's own output and the guest console."""
@@ -163,11 +215,15 @@ def vmm_exit_tail(sid, chars=1500):
     return lines[-1][-chars:] if lines else ""
 
 
-def creates(label, body, n, gap=0.0, keep_stage=None):
-    """n creates one after another, each deleted before the next."""
+def creates(label, body, n, gap=0.0, keep_stage=None, samples=None):
+    """n creates one after another, each deleted before the next. samples,
+    when given, gets each create's time and Server-Timing stages."""
     api, server, failures, hits, notes, all_api = [], [], 0, 0, [], []
     for i in range(n):
         sid, ms, st, err = create(dict(body))
+        if samples is not None:
+            samples.append({"i": i, "ms": round(ms, 1), "err": err,
+                            "stages": {k: (v[0], v[1]) if v[1] else v[0] for k, v in st.items()}})
         if err:
             failures += 1
             notes.append(err)
@@ -240,7 +296,10 @@ def phase_base(a):
                                   failures=fails, notes=notes[:3])
     results["pause_resume_busy"] = pause_resume(tbody, a.cycles, busy=True)
     results["pause_resume_idle"] = pause_resume(tbody, a.idle_cycles, busy=False)
-    say(pause_resume_verdict(results["pause_resume_busy"], a.cycles, results["pause_resume_idle"], a.idle_cycles))
+    verdict = pause_resume_verdict(results["pause_resume_busy"], a.cycles, results["pause_resume_idle"], a.idle_cycles)
+    say(verdict)
+    if not verdict.endswith("-> PASS"):
+        say_vars("pause/resume")
     return results
 
 
@@ -310,6 +369,7 @@ def pause_resume(body, n, busy):
                 ok = True
                 if attempts == 1:
                     start_ms.append(ms2)
+                rec["start_ms"] = round(ms2, 1)
                 break
             errors.append("HTTP %s %s" % (s2, json.dumps(js)[:240]))
         rec["start_attempts"], rec["start_errors"] = attempts, errors
@@ -335,13 +395,17 @@ def pause_resume(body, n, busy):
         if errors:
             retry_ok += 1
         t0 = time.monotonic()
-        code, out = 0, ""
+        code, out, tries = 0, "", 0
         while True:
+            tries += 1
             code, out, _ = exec_(sid, "cat /proc/sys/kernel/random/boot_id; cat /tmp/marker; cat /tmp/counter 2>/dev/null || echo 0")
             if (code < 300 and "spa-marker" in out) or time.monotonic() - t0 > EXEC_WAIT:
                 break
             time.sleep(0.05)
         first_exec_ms.append((time.monotonic() - t0) * 1000)
+        rec["first_exec_ms"] = round(first_exec_ms[-1], 1)
+        rec["first_exec_tries"], rec["first_exec_code"] = tries, code
+        rec["first_exec_out"] = " ".join(str(out).split())[:120]
         lines = out.split()
         counter = int(lines[2]) if len(lines) > 2 and lines[2].isdigit() else -1
         if lines[:1] == before.split()[:1] and "spa-marker" in out and counter >= last_counter:
@@ -362,6 +426,8 @@ def pause_resume(body, n, busy):
         "start_retry_ok": retry_ok, "cycles_lost": lost, "notes": notes[:4]}
     say("%s: %d cycles; %d intact; %d first starts failed, %d of them worked on a later try (up to %d more), %d lost"
         % (label, n, intact, start_fail, retry_ok, RETRIES, lost))
+    if intact != n:
+        say_cycles(label, cycles)
     return res
 
 
@@ -371,17 +437,18 @@ def phase_warm(a):
     # The refiller fires at boot and then every 5 s; wait for the first hit.
     t0 = time.monotonic()
     first_hit = None
-    while time.monotonic() - t0 < 180:
+    while time.monotonic() - t0 < WARM_FIRST_HIT_WAIT:
         sid, ms, st, err = create(dict(body))
         delete(sid)
         if not err and st.get("fc_warm", (None, ""))[1] == "hit":
             first_hit = round(time.monotonic() - t0, 1)
             break
-        time.sleep(5)
+        time.sleep(WARM_POLL)
     say("warm pool: first hit %s s after the restart's health check" % first_hit)
-    time.sleep(8)
+    time.sleep(WARM_SETTLE)
     # A gap between samples lets the refiller put each claimed VMM back.
-    api, server, fails, hits, notes, all_api = creates("warm", body, a.samples, gap=2.5, keep_stage="fc_warm")
+    samples = []
+    api, server, fails, hits, notes, all_api = creates("warm", body, a.samples, gap=WARM_GAP, keep_stage="fc_warm", samples=samples)
     res = summary("warm-pool create (hits only)", api,
                   server=summary("warm-pool create, server time (hits only)", server)["p50_ms"],
                   hits=hits, misses=notes.count("miss"), failures=fails, depth=a.depth)
@@ -390,6 +457,13 @@ def phase_warm(a):
     ok = p50 is not None and p50 < WARM_GO_MS and hits > 0
     say("VERDICT warm create p50 %s ms over %d hits of %d (go: under %g ms) -> %s"
         % (p50, hits, a.samples, WARM_GO_MS, "PASS" if ok else "FAIL"))
+    if not ok:
+        # A miss has no fc_warm stage; its stages show the cold path it took
+        # (fc_load: a snapshot load), and the vars say whether the pool
+        # filled (slots, spawn_total) and why creates skipped it.
+        for smp in samples[:3]:
+            say("warm sample %d: %s ms; %s" % (smp["i"], smp["ms"], json.dumps(smp["stages"], sort_keys=True)[:400]))
+        say_vars("warm")
     return {"leg": a.leg, "warm": res}
 
 

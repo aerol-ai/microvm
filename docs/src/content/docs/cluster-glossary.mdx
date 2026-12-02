@@ -200,7 +200,7 @@ A node with `SB_FIRECRACKER_BACKEND=nitro` cannot use the warm pool above: Nitro
 
 | Setting | What it does | Default |
 |---|---|---|
-| `SB_FIRECRACKER_NITRO_PARKED_POOL` | Which microVMs to keep booted, as a JSON list, for example `[{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}]`. `disk_gb` is optional. A create with a registry login, an overlay disk or egress rules always boots its own. Parked microVMs count toward the node's Nitro limits; a create that needs the room ends them first. | empty (off) |
+| `SB_FIRECRACKER_NITRO_PARKED_POOL` | Which microVMs to keep booted, as a JSON list, for example `[{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}]`. `disk_gb` is optional: without it, the microVMs get the disk a create that names no `disk_gb` gets (10 GB), so such a create matches. A create with a registry login, an overlay disk or egress rules always boots its own. Parked microVMs count toward the node's Nitro limits; a create that needs the room ends them first. | empty (off) |
 | `SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL` | How often the pool checks itself and boots replacements. A create that takes one also starts a refill. | `5s` |
 
 ### Template and snapshot settings
@@ -211,6 +211,7 @@ A node with `SB_FIRECRACKER_BACKEND=nitro` cannot use the warm pool above: Nitro
 | `SB_FIRECRACKER_TEMPLATE_MEMORY_MB` | Memory, in MB, for the microVM that builds a template. | `512` |
 | `SB_FIRECRACKER_TEMPLATE_VCPU` | Virtual CPUs for the microVM that builds a template. | `1` |
 | `SB_FIRECRACKER_TEMPLATE_BUILD_TIMEOUT` | The longest a template build can take. | `45m` |
+| `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB` | The size, in GB, of the disk each sandbox made from a template writes to. The template's own disk stays read-only and shared. Fixed when a template is built. `0` builds templates whose sandboxes can write only to `/tmp`. | `10` |
 | `SB_FIRECRACKER_TEMPLATE_GC_ENABLED` | Delete unused templates from disk on a schedule. | `true` |
 | `SB_FIRECRACKER_TEMPLATE_GC_TTL` | How long a template with no sandboxes is kept after its last update. Then the cleanup deletes it. | `168h` (7 days) |
 | `SB_FIRECRACKER_RSS_WATERMARK_RATIO` | The share of the machine's memory to keep free. A new Firecracker sandbox is refused if it would push free memory below this. `0` turns the check off. A typical value is `0.10`: keep 10% free. | `0` |

@@ -290,9 +290,17 @@ type Config struct {
 	// the guest is normally expected to mkfs /dev/vdb itself.
 	OverlayMkfs bool
 	// Mkfs4Bin is the host path to the mkfs.ext4 binary, reused from
-	// the OCI builder for the optional host-side overlay format step.
-	// Only consulted when OverlayMkfs is true.
+	// the OCI builder for the host-side overlay format steps: the optional
+	// per-sandbox one (OverlayMkfs) and a template's overlay disk
+	// (TemplateOverlayGB).
 	Mkfs4Bin string
+	// TemplateOverlayGB is the size of the writable layer each sandbox made
+	// from a template gets for its root: the template's snapshot VM formats
+	// an overlay disk this big and puts it under an overlayfs over the
+	// read-only root, so every clone writes to its own copy of that disk
+	// (root_overlay.go). 0 keeps template sandboxes' roots read-only, as
+	// before. Mirrors internal/config.Config.FirecrackerTemplateOverlayGB.
+	TemplateOverlayGB int
 	// PostResumeTimeout bounds the best-effort post_resume vsock send
 	// (carries host wall clock to the guest for clock+RNG resync).
 	// Mirrors internal/config.Config.FirecrackerSnapshotPostResumeTimeout.
@@ -340,6 +348,7 @@ func FromDaemonConfig(c config.Config) Config {
 		OverlayEnabled:       c.FirecrackerOverlayEnabled,
 		OverlayMkfs:          c.FirecrackerOverlayMkfs,
 		Mkfs4Bin:             c.FirecrackerMkfs4Bin,
+		TemplateOverlayGB:    c.FirecrackerTemplateOverlayGB,
 		PostResumeTimeout:    c.FirecrackerSnapshotPostResumeTimeout,
 		ToolboxBinaryPath:    c.ToolboxBinaryPath,
 		VMMCgroupParent:      c.HostProcessCgroupParent,
@@ -498,6 +507,11 @@ type TemplateResolution struct {
 	// snapshot's VM booted under, which each clone inherits
 	// (nested_virt.go).
 	SnapshotNestedVirt firecracker.NestedVirt
+	// SnapshotOverlayPath is the snapshot's overlay image when its guest
+	// has a writable root (root_overlay.go): each clone's overlay disk
+	// starts as a copy of it. Empty for a snapshot whose clones keep a
+	// read-only root; they get the 1 MiB placeholder.
+	SnapshotOverlayPath string
 }
 
 // methodNotImplemented produces the canonical "not yet implemented" error
@@ -668,6 +682,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			return nil, fmt.Errorf("firecracker runtime: template %q resolve: %w", req.TemplateID, err)
 		}
 		d.noteStaleTemplate(earlySnap)
+		// An overlay size the template's snapshot cannot serve fails
+		// before anything is allocated, on the warm and the cold path.
+		if err := overlayRequestError(req.OverlaySizeGB, earlySnap); err != nil {
+			return nil, err
+		}
 	}
 	warmStart := time.Now()
 	if state, hit, err := d.tryAcquireWarm(ctx, req, allocID, toolboxToken, earlySnap, nil, ""); err != nil {
@@ -788,6 +807,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var (
 		snapshotLoadPath bool
 		snapshotInfo     *TemplateResolution
+		// overlayImage copies a writable-root template's overlay image
+		// for this sandbox while the VM process and the TAP come up
+		// (Steps 4-5); Step 5b waits for it.
+		overlayImage *overlayCopy
 	)
 	rootfsStart := time.Now()
 	if req.TemplateID != "" {
@@ -821,13 +844,20 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			// cannot add a new virtio-blk device post-load. Reject up
 			// front rather than failing mid-PATCH (which would leave
 			// the VMM loaded-but-unable-to-resume). Operator fix is to
-			// rebuild the template via POST /v1/templates.
-			if req.OverlaySizeGB > 0 && !src.HasOverlay {
-				return nil, fmt.Errorf("firecracker runtime: template %q has no overlay drive in its snapshot state; rebuild template via POST /v1/templates to use overlay_size_gb",
-					req.TemplateID)
+			// rebuild the template via POST /v1/templates. A template
+			// whose overlay disk is its sandboxes' root write layer
+			// fixed that disk's size when it was built.
+			if err := overlayRequestError(req.OverlaySizeGB, src); err != nil {
+				return nil, err
 			}
 			snapshotLoadPath = true
 			snapshotInfo = src
+			if src.SnapshotOverlayPath != "" {
+				overlayImage = startOverlayCopy(src.SnapshotOverlayPath, filepath.Join(stageDirOf(handle), overlayFileName))
+				// Runs before the VM's cleanup above removes its folder:
+				// a failed create never leaves the copy writing there.
+				defer func() { _ = overlayImage.wait() }()
+			}
 			d.logger.Info("firecracker create: snapshot-load path",
 				"sandbox_id", allocID, "template_id", req.TemplateID,
 				"template_cid", src.SnapshotVsockCID,
@@ -959,7 +989,21 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			}
 		}
 	}
-	if snapshotLoadPath && snapshotInfo != nil && snapshotInfo.HasOverlay && overlayPath == "" {
+	switch {
+	case overlayImage != nil:
+		// The snapshot's guest has a writable root on its overlay disk
+		// (root_overlay.go): this sandbox's disk starts as a copy of the
+		// template's image, the disk the snapshot's memory describes.
+		// overlay_size_gb was refused for it before anything was
+		// allocated. fc_overlay is the time the create waited for the
+		// copy, which started at Step 3.
+		waitStart := time.Now()
+		if err := overlayImage.wait(); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: %w", err)
+		}
+		overlayPath = overlayImage.path
+		timing.RecordStage("fc_overlay", time.Since(waitStart))
+	case snapshotLoadPath && snapshotInfo != nil && snapshotInfo.HasOverlay && overlayPath == "":
 		overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
 		if err := allocateSparse(overlayPath, overlayPlaceholderBytes); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: overlay placeholder alloc: %w", err)
@@ -1258,7 +1302,7 @@ func (d *Driver) configureVMMForLoad(ctx context.Context, client VMMClient, snap
 	timing := createtiming.From(ctx)
 	if d.cfg.SnapshotVerifyOnLoad && snap.SnapshotChecksum != "" {
 		verifyStart := time.Now()
-		err := d.verifySnapshotForLoad(snap.TemplateID, snap.SnapshotMemoryPath, snap.SnapshotStatePath, snap.SnapshotChecksum)
+		err := d.verifySnapshotForLoad(snap.TemplateID, snap.SnapshotMemoryPath, snap.SnapshotStatePath, snap.SnapshotOverlayPath, snap.SnapshotChecksum)
 		timing.RecordStage("fc_verify", time.Since(verifyStart))
 		if err != nil {
 			return fmt.Errorf("firecracker runtime: snapshot integrity: %w", err)
@@ -2302,10 +2346,24 @@ func linkOrCopyRootfs(src, dst string) error {
 	return copyRootfsPrivate(src, dst)
 }
 
+// overlayMkfsFeatures and overlayMkfsExtended make an overlay disk with
+// as little written as can be. The disk is a new sparse file, so its holes
+// already read as zeros, and mkfs.ext4 would otherwise write zeros it does
+// not need: 64 MiB of journal (lazy_journal_init leaves it unwritten) and
+// 4 MiB of GDT blocks reserved to grow the filesystem online, which an
+// overlay never does (^resize_inode). A 10 GiB disk then holds under
+// 200 KiB, and a template's overlay image, a boot later, about 1-2 MiB:
+// that is what each sandbox's copy of it costs (root_overlay.go). The root
+// helper passes the same in split mode (internal/rootd mkfsArgs).
+const (
+	overlayMkfsFeatures = "^resize_inode"
+	overlayMkfsExtended = "lazy_itable_init=1,lazy_journal_init=1"
+)
+
 // runOverlayMkfs formats an overlay file as ext4 with mkfs.ext4 -F (single
 // mode, as root).
 func runOverlayMkfs(ctx context.Context, mkfs, path string) error {
-	if out, err := exec.CommandContext(ctx, mkfs, "-F", path).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, mkfs, "-O", overlayMkfsFeatures, "-E", overlayMkfsExtended, "-F", path).CombinedOutput(); err != nil {
 		return fmt.Errorf("%w (stderr: %s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
