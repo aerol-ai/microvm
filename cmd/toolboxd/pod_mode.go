@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -40,6 +42,9 @@ import (
 //	SB_POD_ADOPT_PORT      the mTLS listener's port (podtrust.DefaultAdoptPort)
 //	SB_POD_LEASE_MS        set only for a fenced sandbox: the most one lease
 //	                       renewal may give (pod_lease.go)
+//	SB_POD_EGRESS_PROXY    the egress gateway's proxy, http://<ip>:<port>
+//	                       (pod mode's egress): toolboxd sets HTTP_PROXY and
+//	                       HTTPS_PROXY from it (podEgressEnv)
 //
 // and mounts the worker CA (a ConfigMap) and the projected token at fixed
 // paths (podtrust.WorkerCADir, podtrust.TokenDir), which toolboxd reads and
@@ -47,7 +52,7 @@ import (
 // load them exits at once: the pod fails and its create with it, rather
 // than serving with no way to be adopted.
 
-var podEnvKeys = []string{"SB_POD_MODE", "SB_POD_WORKER", "SB_POD_ADOPT_PORT", podtrust.LeaseEnv}
+var podEnvKeys = []string{"SB_POD_MODE", "SB_POD_WORKER", "SB_POD_ADOPT_PORT", podtrust.LeaseEnv, podtrust.EgressProxyEnv}
 
 // The fixed paths the pod spec mounts at. Variables only so tests, which
 // cannot write there, can point them elsewhere; nothing in production
@@ -70,6 +75,9 @@ type podModeConfig struct {
 	// exit ends toolboxd once its queued log lines are written (main:
 	// exitAfterLogs); nil is podExitFn.
 	exit func(code int)
+	// egressProxy is the egress gateway's proxy (podtrust.EgressProxyEnv);
+	// empty: the pod's traffic is not sent through one.
+	egressProxy string
 }
 
 // loadPodMode reads the pod-mode settings: nil when pod mode is off.
@@ -107,7 +115,59 @@ func loadPodMode(getenv func(string) string, readFile func(string) ([]byte, erro
 		}
 		cfg.lease = time.Duration(ms) * time.Millisecond
 	}
+	if v := strings.TrimSpace(getenv(podtrust.EgressProxyEnv)); v != "" {
+		if !validEgressProxy(v) {
+			return nil, fmt.Errorf("pod mode: %s %q is not http://<IPv4 address>:<port>", podtrust.EgressProxyEnv, v)
+		}
+		cfg.egressProxy = v
+	}
 	return cfg, nil
+}
+
+// validEgressProxy accepts exactly what the worker writes: http, an IPv4
+// address and a port, nothing else.
+func validEgressProxy(v string) bool {
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "http" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	ap, err := netip.ParseAddrPort(u.Host)
+	return err == nil && ap.Addr().Is4() && ap.Port() != 0
+}
+
+// podEgressNoProxy is what goes direct, past the proxy: the sandbox's own
+// loopback services. Nothing else can (the NetworkPolicy lets the pod
+// reach only the gateway).
+const podEgressNoProxy = "localhost,127.0.0.1,::1"
+
+// podEgressEnv is the proxy env every process toolboxd starts inherits in
+// a pod-mode sandbox with an egress gateway: the image's command, exec,
+// sessions, terminals. Both spellings, since tools read one or the other.
+// It goes into toolboxd's own environment, under the sandbox's env from
+// the adopt (childEnviron lays that over it), so a create that sets its
+// own HTTP_PROXY keeps it; such a proxy is not reachable from the pod, so
+// that traffic fails, as all traffic past the gateway does.
+func podEgressEnv(proxy string) map[string]string {
+	if proxy == "" {
+		return nil
+	}
+	return map[string]string{
+		"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
+		"NO_PROXY": podEgressNoProxy, "no_proxy": podEgressNoProxy,
+	}
+}
+
+// applyPodEgress sets podEgressEnv in toolboxd's environment.
+func applyPodEgress(cfg *podModeConfig, setenv func(k, v string) error) error {
+	if cfg == nil {
+		return nil
+	}
+	for k, v := range podEgressEnv(cfg.egressProxy) {
+		if err := setenv(k, v); err != nil {
+			return fmt.Errorf("pod mode: set %s: %w", k, err)
+		}
+	}
+	return nil
 }
 
 // loadPodModeFn is loadPodMode on the process; tests replace it.

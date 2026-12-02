@@ -1559,6 +1559,7 @@ version: 1
 internal_zone:
   suffixes: [corp.bank.internal]     # names that may resolve to internal ranges
   cidrs: [10.0.0.0/8]                # the internal ranges those names may reach
+  pod_mode: true                     # pod-mode sandboxes may reach them too
 default_policy:
   mode: allowlist                    # open | block_all | allowlist, for creates that set no egress
   allow_out: [artifactory.corp.bank.internal, "org:mirrors"]
@@ -1579,7 +1580,7 @@ upstream_proxy:
 
 | Setting | What it does |
 |---|---|
-| `internal_zone` | A name under a listed suffix may resolve to an address in the listed ranges, and only that name's address is opened. Raw connections into the range stay blocked. So do other names that resolve there, and metadata addresses. |
+| `internal_zone` | A name under a listed suffix may resolve to an address in the listed ranges, and only that name's address is opened. Raw connections into the range stay blocked. So do other names that resolve there, and metadata addresses. A pod-mode sandbox reaches no private address unless `pod_mode: true` is set here, and then only these names. |
 | `default_policy` | The policy a create gets when it says nothing about outbound traffic. It is saved with the sandbox, so later edits to the file never change a running sandbox. Org profiles it names are the exception: they stay references and follow edits. |
 | `org_profiles` | Lists every account can use as `org:<name>`. An edit reaches the sandboxes using one within about 10 seconds. See [Org profiles](#org-profiles). |
 | `builtin_profiles` | `false` refuses [built-in profiles](#built-in-profiles) with `400`, for networks where their public sites cannot be reached anyway. |

@@ -71,7 +71,7 @@ func (s *Service) scopeRuntime(scope string) (runtime.ContainerRuntime, error) {
 // address: a container or VM, not a WASM or isolate sandbox, whose mediator
 // enforces it.
 func (s *Service) hasHostRules(sb *models.Sandbox) bool {
-	return !s.isWasmSandbox(sb) && !s.isIsolateSandbox(sb)
+	return !s.isWasmSandbox(sb) && !s.isIsolateSandbox(sb) && !isPodSandbox(sb)
 }
 
 // egressRuleClears is the pending rule clears this process works from: the
@@ -366,10 +366,10 @@ func (s *Service) leaveAddress(ctx context.Context, sb *models.Sandbox, ip strin
 	if err != nil {
 		// Unknown: tear down what the stored policy installs, and try the
 		// detach, a no-op for a sandbox the gateway doesn't have.
-		inst = installedOf(sb)
+		inst = s.installedOf(sb)
 		inst.Gateway = true
 	}
-	if inst.Gateway || isGatewayMode(sb) {
+	if inst.Gateway || s.gatewayRouted(sb) {
 		s.detachSandboxEgress(ctx, sb, ip)
 	}
 	if ip == "" || !s.hasHostRules(sb) {

@@ -46,6 +46,10 @@ func dockerBridgeSource(cfg config.Config, c *docker.Client) bridgeSource {
 // the executable lookups go through the root helper (split_egress.go), and
 // the forwarding sysctls are the helper's (EnsureHostNetwork).
 func wireEgressGateway(ctx context.Context, cfg config.Config, svc *service.Service, dockerNet bridgeSource, logger *slog.Logger, helper egressHelper) {
+	if cfg.PodMode() {
+		wirePodEgressGateway(cfg, svc, logger)
+		return
+	}
 	if !cfg.EgressFQDNEnabled || goruntime.GOOS != "linux" || !cfg.IsWorker() {
 		return
 	}
@@ -86,6 +90,24 @@ func wireEgressGateway(ctx context.Context, cfg config.Config, svc *service.Serv
 	} else {
 		svc.SetEgressSelfTest(egress.NewProbeNet())
 	}
+}
+
+// wirePodEgressGateway connects sandboxd to the egress gateway of a pod-mode
+// worker (plans/security-gaps-m1-m4.md §6.3): the egress container beside
+// it in the worker pod, running with no kernel table
+// (SB_EGRESS_GATEWAY_MODE=explicit). There are no bridges to hand it (each
+// sandbox is a pod, attached by its own address), no host sysctls to set,
+// no executable lookups (it cannot see a pod's processes) and no redirect
+// to self-test. Without SB_KUBEPOD_EGRESS_SERVICE there is no gateway, and
+// nothing is wired: every network rule is then refused.
+func wirePodEgressGateway(cfg config.Config, svc *service.Service, logger *slog.Logger) {
+	if !cfg.PodEgress() {
+		logger.Warn("pod mode without an egress gateway (SB_KUBEPOD_EGRESS_SERVICE): sandbox pods use the cluster's network as it is, and network rules get 501")
+		return
+	}
+	svc.SetEgressGateway(egress.NewClient(cfg.EgressGatewaySocket), nil)
+	logger.Info("pod mode: sandbox egress goes through the egress gateway",
+		"gateway", cfg.Kubepod.EgressService, "proxy_port", cfg.Kubepod.EgressProxyPort, "enforced", cfg.Kubepod.EgressEnforced)
 }
 
 // wireEgressProfiles starts the re-apply pass for named egress profiles

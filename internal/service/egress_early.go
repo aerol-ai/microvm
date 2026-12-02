@@ -115,7 +115,7 @@ type earlyEgressAttach struct {
 	settled bool
 }
 
-var _ runtime.AddressObserver = (*earlyEgressAttach)(nil)
+var _ runtime.AddressGate = (*earlyEgressAttach)(nil)
 
 func (s *Service) newEarlyEgressAttach(ctx context.Context, cr runtime.ContainerRuntime, sb models.Sandbox) *earlyEgressAttach {
 	return &earlyEgressAttach{s: s, ctx: ctx, cr: cr, sb: sb}
@@ -149,6 +149,32 @@ func (e *earlyEgressAttach) run(sb *models.Sandbox) {
 	attached, held, err := e.s.attachGateway(ctx, sb, stages)
 	observability.EndSpan(span, err)
 	e.attached, e.held, e.err, e.took = attached, held, err, time.Since(start)
+}
+
+// AddressReady waits for the gateway half: a driver whose sandbox has no
+// block of its own (pod mode) calls it before the workload starts. Until
+// the attach succeeds, the gateway may still hold an earlier sandbox's
+// entry for this address, so a failed attach is an error and the driver
+// starts nothing (the create fails, and undoes the attach).
+func (e *earlyEgressAttach) AddressReady(ctx context.Context) error {
+	e.mu.Lock()
+	done := e.done
+	e.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrEgressGatewayUnavailable, ctx.Err())
+	}
+	switch {
+	case e.err != nil:
+		return fmt.Errorf("%w: %w", ErrEgressGatewayUnavailable, e.err)
+	case !e.attached:
+		return fmt.Errorf("%w: the sandbox's address was not attached", ErrEgressGatewayUnavailable)
+	}
+	return nil
 }
 
 // reported returns the address the runtime reported, if it did.
@@ -247,6 +273,11 @@ func (e *earlyEgressAttach) finish(sb *models.Sandbox) (time.Duration, error) {
 	if sb.ContainerIP != ip {
 		// The gateway enforces for ip, the sandbox is at sb.ContainerIP,
 		// whose rules the driver never installed: shut it before failing.
+		// (A pod, cr nil, is shut already: the gateway refuses an address
+		// it does not know.)
+		if e.cr == nil {
+			return 0, fmt.Errorf("%w: reported %q, created at %q", errEgressAddressMismatch, ip, sb.ContainerIP)
+		}
 		if err := e.cr.ApplyNetworkBlockAll(sb.ContainerIP); err != nil {
 			e.s.logger.Warn("egress: could not shut a sandbox the runtime moved", "sandbox_id", sb.ID, "ip", sb.ContainerIP, "error", err)
 		}
@@ -297,7 +328,7 @@ func (s *Service) gatewayReleaserCtx(ctx context.Context, sb *models.Sandbox, an
 func (gatewayReleaser) AddressKnown(string) {}
 
 func (g gatewayReleaser) ReleasingAddress(ip string) {
-	if !g.any && !isGatewayMode(g.sb) {
+	if !g.any && !g.s.gatewayRouted(g.sb) {
 		return
 	}
 	g.s.detachSandboxEgress(context.WithoutCancel(g.ctx), g.sb, ip)

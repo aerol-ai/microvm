@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -48,7 +49,27 @@ type KubepodConfig struct {
 	// StartTimeout bounds a pod's wait to run (scheduling and the image
 	// pull). SB_KUBEPOD_START_TIMEOUT; zero: the driver's default.
 	StartTimeout time.Duration
+	// EgressService is the egress gateway's Service (SB_KUBEPOD_EGRESS_SERVICE):
+	// a name the worker resolves to its cluster IP, or that IP. Set, every
+	// sandbox pod gets that address as its proxy (toolboxd sets
+	// HTTP_PROXY) and its DNS server, and sandboxd attaches each pod's
+	// address to the gateway with its policy (plans/security-gaps-m1-m4.md
+	// §6.3). Empty: sandbox pods use the cluster's DNS and network as they
+	// are, and every network rule is refused.
+	EgressService string
+	// EgressProxyPort is the Service's proxy port
+	// (SB_KUBEPOD_EGRESS_PROXY_PORT, default 3128).
+	EgressProxyPort int
+	// EgressEnforced says the sandbox namespace's NetworkPolicy is in force
+	// (SB_KUBEPOD_EGRESS_ENFORCED): a sandbox pod reaches only the gateway,
+	// so traffic that ignores the proxy goes nowhere, and per-sandbox
+	// network rules hold. Without it they are refused (501
+	// network_policy_unenforced), as on a node whose firewall is off.
+	EgressEnforced bool
 }
+
+// DefaultEgressProxyPort is the egress gateway Service's proxy port.
+const DefaultEgressProxyPort = 3128
 
 // podModeHostSettings need rights on the host, and a pod-mode worker has
 // none (no privileged container, no host network, no Docker). Pod mode
@@ -96,8 +117,9 @@ func (c *Config) loadKubepod() error {
 	switch {
 	case c.EgressBlockPrivateByDefault:
 		// Checked against the host firewall before pod mode turned it off
-		// (config.go), so refused here: the cluster's NetworkPolicy keeps
-		// pods off private addresses in pod mode.
+		// (config.go), so refused here: in pod mode the egress gateway
+		// refuses private addresses itself, behind the cluster's
+		// NetworkPolicy.
 		return fmt.Errorf("SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT=true cannot run in %s: it needs the host firewall", mode)
 	case c.PrivilegeMode == privmode.Split:
 		return fmt.Errorf("SB_PRIVILEGE_MODE=split cannot run in %s: there is no root helper to split off", mode)
@@ -156,9 +178,72 @@ func (c *Config) loadKubepod() error {
 	if !filepath.IsAbs(k.SpecDir) {
 		return fmt.Errorf("SB_KUBEPOD_SPEC_DIR must be an absolute path, got %q", k.SpecDir)
 	}
+	if err := c.loadKubepodEgress(&k); err != nil {
+		return err
+	}
 	c.Kubepod = k
 	return nil
 }
+
+// loadKubepodEgress reads where sandbox pods' egress goes: the gateway's
+// Service, its proxy port, and whether the NetworkPolicy holds it.
+func (c *Config) loadKubepodEgress(k *KubepodConfig) error {
+	k.EgressService = strings.TrimSpace(os.Getenv("SB_KUBEPOD_EGRESS_SERVICE"))
+	k.EgressProxyPort = DefaultEgressProxyPort
+	if v := strings.TrimSpace(os.Getenv("SB_KUBEPOD_EGRESS_PROXY_PORT")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("SB_KUBEPOD_EGRESS_PROXY_PORT must be a port, got %q", v)
+		}
+		k.EgressProxyPort = n
+	}
+	if v := strings.TrimSpace(os.Getenv("SB_KUBEPOD_EGRESS_ENFORCED")); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("SB_KUBEPOD_EGRESS_ENFORCED must be true or false, got %q", v)
+		}
+		k.EgressEnforced = on
+	}
+	if k.EgressService == "" {
+		if k.EgressEnforced {
+			return errors.New("SB_KUBEPOD_EGRESS_ENFORCED=true needs SB_KUBEPOD_EGRESS_SERVICE: a NetworkPolicy that lets sandbox pods reach only the egress gateway needs the gateway's address")
+		}
+		return nil
+	}
+	if !validGatewayHost(k.EgressService) {
+		return fmt.Errorf("SB_KUBEPOD_EGRESS_SERVICE %q is neither a DNS name nor an IPv4 address", k.EgressService)
+	}
+	if !c.EgressFQDNEnabled {
+		return errors.New("SB_KUBEPOD_EGRESS_SERVICE needs SB_EGRESS_FQDN_ENABLED: sandboxd hands each sandbox pod's policy to the egress gateway")
+	}
+	return nil
+}
+
+// validGatewayHost accepts an IPv4 address or a DNS name of letters,
+// digits, hyphens and dots.
+func validGatewayHost(h string) bool {
+	if a, err := netip.ParseAddr(h); err == nil {
+		return a.Is4()
+	}
+	if len(h) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(h, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// PodEgress reports whether pod-mode sandboxes go out through the egress
+// gateway (SB_KUBEPOD_EGRESS_SERVICE set).
+func (c Config) PodEgress() bool { return c.PodMode() && c.Kubepod.EgressService != "" }
 
 // parseRuntimeClasses reads "runtime=class,runtime=class". The driver
 // checks the names themselves (kubepod.New).

@@ -106,10 +106,18 @@ func (s *Service) reapplyBlocksLocked(ctx context.Context, id string) error {
 		return err
 	}
 	gw := s.egressGateway()
-	for _, b := range []struct {
+	blocks := []struct {
 		reason egress.BlockReason
 		on     bool
-	}{{egress.BlockHold, held}, {egress.BlockQuota, gatewayQuotaBlocked(sb)}} {
+	}{{egress.BlockHold, held}, {egress.BlockQuota, gatewayQuotaBlocked(sb)}}
+	if isPodSandbox(sb) {
+		// A pod's block-all is a gateway block too (egress_pod.go).
+		blocks = append(blocks, struct {
+			reason egress.BlockReason
+			on     bool
+		}{egress.BlockAll, podShut(sb)})
+	}
+	for _, b := range blocks {
 		if err := gw.SetBlocked(ctx, id, b.reason, b.on); err != nil && !errors.Is(err, egress.ErrNotAttached) {
 			return err
 		}

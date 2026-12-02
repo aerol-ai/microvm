@@ -175,6 +175,17 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 	if hasBinariesRule(next.NetworkEgressRules) && (s.isIsolateSandbox(old) || old.Runtime == models.RuntimeGvisor) {
 		return nil, unsupportedBinaries(old.Runtime)
 	}
+	if isPodSandbox(old) {
+		if err := podEgressUnsupported(&models.CreateSandboxRequest{NetworkEgressRules: next.NetworkEgressRules}); err != nil {
+			return nil, err
+		}
+		// Every policy but block-all is the gateway's to hold.
+		if s.podGateway() && !next.NetworkBlockAll {
+			if err := s.requireEgressGateway(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if containerRT && hasInspectRule(next.NetworkEgressRules) {
 		st, err := s.store.GetEgressState(ctx, id)
 		if err != nil {
@@ -250,7 +261,7 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 func (s *Service) applyStoredTransition(ctx context.Context, old, next *models.Sandbox, release []string) error {
 	inst, durable, err := s.installedEgress(ctx, old)
 	if err == nil {
-		inst, err = s.widenInstalled(ctx, next.ID, inst, installedOf(next), durable)
+		inst, err = s.widenInstalled(ctx, next.ID, inst, s.installedOf(next), durable)
 	}
 	ran := false
 	if err == nil {
@@ -280,14 +291,14 @@ const maxInstalledCIDR = 16
 // crash between the stored write and the apply then leaves a record that
 // still names the old enforcement.
 func (s *Service) markTransition(ctx context.Context, old, next *models.Sandbox, st store.EgressState) error {
-	inst, durable := installedOf(old), false
+	inst, durable := s.installedOf(old), false
 	if st.Installed != nil {
 		inst, durable = *st.Installed, true
 	}
 	// Recovery has work until the record is cleared: a crash between here
 	// and the apply leaves no hold to find.
 	s.egressApplyIdle.Store(false)
-	_, err := s.widenInstalled(ctx, old.ID, inst, installedOf(next), durable)
+	_, err := s.widenInstalled(ctx, old.ID, inst, s.installedOf(next), durable)
 	return err
 }
 
@@ -321,16 +332,20 @@ func (s *Service) installedEgress(ctx context.Context, sb *models.Sandbox) (stor
 	if st.Installed != nil {
 		return *st.Installed, true, nil
 	}
-	return installedOf(sb), false, nil
+	return s.installedOf(sb), false, nil
 }
 
 // installedOf is the host enforcement sb's policy installs on a container:
 // a gateway attachment, or one CIDR rule set, or only the block-all DROP
-// (which is the policy swap's own block, and needs no record).
-func installedOf(sb *models.Sandbox) store.InstalledEgress {
+// (which is the policy swap's own block, and needs no record). A pod has
+// no host rules: a gateway attachment with pod egress on, nothing without
+// (egress_pod.go).
+func (s *Service) installedOf(sb *models.Sandbox) store.InstalledEgress {
 	switch {
-	case isGatewayMode(sb):
+	case s.gatewayRouted(sb):
 		return store.InstalledEgress{Gateway: true}
+	case isPodSandbox(sb):
+		return store.InstalledEgress{}
 	case !sb.NetworkBlockAll && (len(sb.NetworkAllowOut) > 0 || len(sb.NetworkDenyOut) > 0):
 		return store.InstalledEgress{CIDR: []store.CIDRRules{{Allow: sb.NetworkAllowOut, Deny: sb.NetworkDenyOut}}}
 	}
@@ -475,6 +490,18 @@ func (s *Service) clearHoldRecord(ctx context.Context, id string, allowed ...str
 // and Start reads the stored row.
 func (s *Service) applyPolicyTransition(ctx context.Context, old *models.Sandbox, inst store.InstalledEgress, next *models.Sandbox) (bool, error) {
 	switch {
+	case isPodSandbox(old):
+		// A pod has only the gateway's enforcement (egress_pod.go); a
+		// stopped one has none, and its start attaches the stored policy.
+		// Without the gateway nothing enforces a pod's policy, and the
+		// only change let through is one that clears it.
+		if next.Status != models.SandboxStatusStarted {
+			return false, nil
+		}
+		if !s.podGateway() {
+			return true, nil
+		}
+		return true, s.applyPodPolicy(ctx, next)
 	case s.isWasmSandbox(old):
 		return true, s.applyWasmPolicy(ctx, next)
 	case s.isIsolateSandbox(old):

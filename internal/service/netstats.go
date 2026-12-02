@@ -105,6 +105,11 @@ func (s *Service) SetNetworkLimits(ctx context.Context, id string, bytesInLimit,
 	if s.isFirecrackerSandbox(sandbox) && (bytesInLimit > 0 || bytesOutLimit > 0) {
 		return nil, unsupportedFirecrackerOption("network byte limits")
 	}
+	if isPodSandbox(sandbox) {
+		if err := podEgressUnsupported(&models.CreateSandboxRequest{NetworkBytesInLimit: bytesInLimit, NetworkBytesOutLimit: bytesOutLimit}); err != nil {
+			return nil, err
+		}
+	}
 	// A container crossing its cap is blocked by a firewall DROP: without the
 	// firewall the cap would be stored and the over-quota flag set while the
 	// traffic keeps flowing. Lifting a cap (0) is always allowed.

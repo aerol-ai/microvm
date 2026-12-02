@@ -40,7 +40,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 			d.SetOperator(op)
 		}
 	})
-	guard, upstream, err := fromOperator(cfg.OperatorFile, w)
+	guard, upstream, err := fromOperator(cfg.OperatorFile, w, cfg.Explicit)
 	if err != nil {
 		return err
 	}
@@ -52,6 +52,11 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 		defer func() { _ = shutdown(context.WithoutCancel(ctx)) }()
 	}
 	be, ct := productionKernel()
+	if cfg.Explicit {
+		// No kernel table: the sets stay in memory, as bookkeeping for the
+		// same Gateway state the proxy and DNS filter decide on.
+		be, ct = egress.NewMemBackend(), nil
+	}
 	d, err = New(cfg, Deps{
 		Backend:     be,
 		Conntrack:   ct,
@@ -79,7 +84,11 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	log.Info("egress gateway serving", "socket", cfg.SocketPath, "dns_port", cfg.DNSPort, "proxy_port", cfg.ProxyPort)
+	mode := ModeTransparent
+	if cfg.Explicit {
+		mode = ModeExplicit
+	}
+	log.Info("egress gateway serving", "socket", cfg.SocketPath, "dns_port", cfg.DNSPort, "proxy_port", cfg.ProxyPort, "mode", mode)
 	return d.Serve(ctx, ln)
 }
 

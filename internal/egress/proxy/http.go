@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,9 +23,38 @@ import (
 // second request is caught (§5.5), and against the sandbox's policy as it is
 // now, so a live update (§5.8) or a block reaches the next request too.
 func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
+	p.serveHTTPLoop(c, bufio.NewReader(c), src, dst, httpMode{})
+}
+
+// httpMode is how serveHTTPLoop reads its requests. The zero value is a
+// redirected :80 connection; an explicit proxy's connection (pod mode,
+// explicit.go) sets the rest.
+type httpMode struct {
+	// first is a request the caller has read already: an explicit proxy
+	// reads one to tell CONNECT from a plain request.
+	first *http.Request
+	// target names a request's destination. nil is the redirected rule:
+	// the Host header, on port 80.
+	target func(*http.Request) (host string, port uint16, ok bool)
+	// explicit is a connection the sandbox opened to this proxy by name.
+	// A redirected connection never meets an address an allow CIDR covers
+	// (nft accepts that flow before the redirect), so a name no rule allows
+	// is refused there. An explicit proxy sees every flow, so such a name
+	// is dialed with the guard deciding by address, as nft would have. The
+	// headers meant for this proxy are dropped before the request goes on.
+	explicit bool
+}
+
+func (p *Proxy) serveHTTPLoop(c net.Conn, br *bufio.Reader, src egress.Source, dst netip.AddrPort, mode httpMode) {
 	id, pol := src.Spec.ID, src.Policy
 	peer := peerAddr(c)
-	br := bufio.NewReader(c)
+	target := mode.target
+	if target == nil {
+		target = func(req *http.Request) (string, uint16, bool) {
+			h, ok := requestHost(req, dst)
+			return h, 80, ok
+		}
+	}
 	var tracked *egress.TrackedConn
 	defer func() {
 		if tracked != nil {
@@ -37,6 +67,10 @@ func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
 	// Requests on one connection are sequential, so the transport's dial
 	// hook reads the current request's name and match result.
 	var curName string
+	// curPort is the port of the request being served (80 until one names
+	// another), so a refusal before the next request is decided names the
+	// port the connection was using.
+	curPort := uint16(80)
 	var curAllowed, curProxied bool
 	var is func(string) bool // the connection's executable, traced on first need (P3-3)
 	up := p.upstream()
@@ -53,7 +87,7 @@ func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
 				}
 				// No sandbox destination to record, but the sandbox is
 				// checked again now that the dial is done.
-				if err := p.admitDialed(uc, netip.AddrPort{}, tracked, admission{ip: peer, id: id, host: curName, port: 80, pol: pol, rules: src.Rules, nameAllowed: curAllowed}); err != nil {
+				if err := p.admitDialed(uc, netip.AddrPort{}, tracked, admission{ip: peer, id: id, host: curName, port: curPort, pol: pol, rules: src.Rules, nameAllowed: curAllowed}); err != nil {
 					return nil, err
 				}
 				return uc, nil
@@ -65,7 +99,7 @@ func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
 			// Recorded on the tracked downstream (so a reloaded guard
 			// revokes the exchange), checked against the current guard, and
 			// the sandbox checked again.
-			if err := p.admitDialed(uc, dst, tracked, admission{ip: peer, id: id, host: curName, port: 80, pol: pol, rules: src.Rules, nameAllowed: curAllowed}); err != nil {
+			if err := p.admitDialed(uc, dst, tracked, admission{ip: peer, id: id, host: curName, port: curPort, pol: pol, rules: src.Rules, nameAllowed: curAllowed}); err != nil {
 				return nil, err
 			}
 			return uc, nil
@@ -83,55 +117,70 @@ func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
 	}
 	defer tr.CloseIdleConnections()
 
+	first := mode.first
 	for {
-		_ = c.SetReadDeadline(time.Now().Add(p.cfg.IdleTimeout))
-		req, err := http.ReadRequest(br)
-		if err != nil {
-			return
+		req := first
+		first = nil
+		if req == nil {
+			_ = c.SetReadDeadline(time.Now().Add(p.cfg.IdleTimeout))
+			var err error
+			if req, err = http.ReadRequest(br); err != nil {
+				return
+			}
+			_ = c.SetReadDeadline(time.Time{})
 		}
-		_ = c.SetReadDeadline(time.Time{})
 		cur, ok := p.src.Source(peer)
 		switch {
 		case !ok || cur.Spec.ID != id:
-			p.observe(Decision{SandboxID: id, Port: 80, Reason: ReasonUnknownSource, Mode: src.Mode})
+			p.observe(Decision{SandboxID: id, Port: curPort, Reason: ReasonUnknownSource, Mode: src.Mode})
 			return
 		case cur.Blocked != 0:
-			p.observe(Decision{SandboxID: id, Port: 80, Reason: ReasonBlocked, Mode: cur.Mode})
+			p.observe(Decision{SandboxID: id, Port: curPort, Reason: ReasonBlocked, Mode: cur.Mode})
 			return
 		}
 		src, pol = cur, cur.Policy
 		if req.Method == http.MethodConnect {
-			p.observe(Decision{SandboxID: id, Port: 80, Reason: ReasonBadRequest, Mode: src.Mode})
-			writeHTTPError(c, http.StatusBadRequest, "aerolvm egress policy: CONNECT is not supported on port 80")
+			p.observe(Decision{SandboxID: id, Port: curPort, Reason: ReasonBadRequest, Mode: src.Mode})
+			msg := "aerolvm egress policy: CONNECT is not supported on port 80"
+			if mode.explicit {
+				msg = "aerolvm egress policy: CONNECT must be the first request on a connection"
+			}
+			writeHTTPError(c, http.StatusBadRequest, msg)
 			return
 		}
-		host, ok := requestHost(req, dst)
+		host, port, ok := target(req)
 		if !ok {
-			p.observe(Decision{SandboxID: id, Port: 80, Reason: ReasonBadRequest, Mode: src.Mode})
-			writeHTTPError(c, http.StatusBadRequest, "aerolvm egress policy: request has no usable Host")
+			p.observe(Decision{SandboxID: id, Port: curPort, Reason: ReasonBadRequest, Mode: src.Mode})
+			msg := "aerolvm egress policy: request has no usable Host"
+			if mode.explicit && mode.target != nil {
+				msg = "aerolvm egress policy: send an absolute http:// URL to this proxy, or CONNECT for https"
+			}
+			writeHTTPError(c, http.StatusBadRequest, msg)
 			return
 		}
 		allowed, rule := true, ""
-		if ip, err := netip.ParseAddr(host); err == nil {
-			allowed, rule = pol.MatchIP(ip, 80)
+		ip, err := netip.ParseAddr(host)
+		isIP := err == nil
+		if isIP {
+			allowed, rule = pol.MatchIP(ip, port)
 		} else {
-			allowed, rule = pol.MatchHostPort(host, 80)
+			allowed, rule = pol.MatchHostPort(host, port)
 		}
-		if !allowed && src.Mode == egress.ModeAllowlist {
-			p.observe(Decision{SandboxID: id, Host: host, Port: 80, Reason: ReasonHostNotAllowed, Mode: src.Mode})
+		if !allowed && src.Mode == egress.ModeAllowlist && !(mode.explicit && !isIP && len(pol.AllowCIDRs()) > 0) {
+			p.observe(Decision{SandboxID: id, Host: host, Port: port, Reason: ReasonHostNotAllowed, Mode: src.Mode})
 			writeHTTPError(c, http.StatusForbidden, egresspolicy.DenyMessage(host, rule))
 			return
 		}
-		rules, reason, ok := p.admit(src, src.Rules, c, dst, host, 80, &is)
+		rules, reason, ok := p.admit(src, src.Rules, c, dst, host, port, &is)
 		if !ok {
-			p.observe(Decision{SandboxID: id, Host: host, Port: 80, Reason: reason, Mode: src.Mode})
+			p.observe(Decision{SandboxID: id, Host: host, Port: port, Reason: reason, Mode: src.Mode})
 			writeHTTPError(c, http.StatusForbidden, fmt.Sprintf("aerolvm egress policy: this program may not reach %s (network_egress_rules binaries)", host))
 			return
 		}
-		if rules.Has(host, 80) {
-			r, reason, ok := checkRules(rules, host, 80, req)
+		if rules.Has(host, port) {
+			r, reason, ok := checkRules(rules, host, port, req)
 			if !ok {
-				p.observe(Decision{SandboxID: id, Host: host, Port: 80, Reason: reason, Mode: src.Mode})
+				p.observe(Decision{SandboxID: id, Host: host, Port: port, Reason: reason, Mode: src.Mode})
 				writeHTTPError(c, http.StatusForbidden, ruleDenyMessage(req, host, reason))
 				return
 			}
@@ -139,19 +188,29 @@ func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
 		}
 		// Only an explicit allow rule skips the policy at dial time (allow
 		// wins, D4); a default-accept verdict leaves deny CIDRs in force.
-		curName, curAllowed = host, allowed && rule != ""
+		curName, curPort, curAllowed = host, port, allowed && rule != ""
 		curProxied = up != nil && !up.Bypass(host)
 		if tracked == nil {
-			tracked = p.src.Track(id, host, 80, c)
+			tracked = p.src.Track(id, host, port, c)
 		}
-		p.observe(Decision{SandboxID: id, Host: host, Port: 80, Allowed: true, Rule: rule, Mode: src.Mode})
+		p.observe(Decision{SandboxID: id, Host: host, Port: port, Allowed: true, Rule: rule, Mode: src.Mode})
 
-		target := net.JoinHostPort(host, "80")
+		target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+		if mode.explicit {
+			// The proxy's own headers stop here, and the URL names the
+			// host (RFC 9112 §3.2.2): a Host header naming another is
+			// not what was decided.
+			req.Header.Del("Proxy-Connection")
+			req.Header.Del("Proxy-Authorization")
+			if mode.target != nil {
+				req.Host = req.URL.Host
+			}
+		}
 		if isUpgrade(req) {
 			// After a validated Upgrade (websocket) the exchange is no longer
 			// HTTP request/response: dial once, forward the request, then
 			// splice raw bytes both ways.
-			p.upgrade(c, br, req, admission{ip: peer, id: id, host: host, port: 80, pol: pol, rules: src.Rules, nameAllowed: curAllowed}, target, curProxied)
+			p.upgrade(c, br, req, admission{ip: peer, id: id, host: host, port: port, pol: pol, rules: src.Rules, nameAllowed: curAllowed}, target, curProxied)
 			return
 		}
 		req.URL.Scheme = "http"
@@ -174,7 +233,7 @@ func (p *Proxy) serveHTTP(c net.Conn, src egress.Source, dst netip.AddrPort) {
 			case errors.Is(err, egresspolicy.ErrUpstreamProxy):
 				reason = ReasonUpstreamProxy
 			}
-			p.observe(Decision{SandboxID: id, Host: host, Port: 80, Reason: reason, Mode: src.Mode})
+			p.observe(Decision{SandboxID: id, Host: host, Port: port, Reason: reason, Mode: src.Mode})
 			writeHTTPError(c, status, fmt.Sprintf("aerolvm egress policy: %s: %s", host, reason))
 			return
 		}

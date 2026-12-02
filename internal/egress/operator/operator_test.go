@@ -316,3 +316,43 @@ func TestParseLargeOrgProfile(t *testing.T) {
 		t.Fatal("a profile over 512 hostnames must be refused")
 	}
 }
+
+// PodGuard is pod mode's gateway guard: strict, so no tenant rule opens a
+// private range from the worker pod; the internal zone opens its own names
+// only with the explicit internal_zone.pod_mode opt-in, never isolate's.
+func TestPodGuard(t *testing.T) {
+	if g := (*Operator)(nil).PodGuard(); !g.Strict || g.ZoneInStrict || len(g.DenyFloor) == 0 {
+		t.Fatalf("no file: %+v", g)
+	}
+	tenant, err := egresspolicy.Compile(egresspolicy.Spec{AllowOut: []string{"10.0.0.0/8"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zoned := egresspolicy.DialTarget{Name: "git.corp.internal", NameAllowed: true, Addr: netip.MustParseAddrPort("10.1.2.3:443")}
+	raw := egresspolicy.DialTarget{Addr: netip.MustParseAddrPort("10.96.0.1:443")}
+	for _, tc := range []struct {
+		file    string
+		zoneOK  bool
+		zoneOpt bool
+	}{
+		{"version: 1\ninternal_zone:\n  suffixes: [corp.internal]\n  cidrs: [10.0.0.0/8]\n", false, false},
+		{"version: 1\ninternal_zone:\n  suffixes: [corp.internal]\n  cidrs: [10.0.0.0/8]\n  isolate: true\n", false, false},
+		{"version: 1\ninternal_zone:\n  suffixes: [corp.internal]\n  cidrs: [10.0.0.0/8]\n  pod_mode: true\n", true, true},
+	} {
+		op, err := Parse([]byte(tc.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := op.PodGuard()
+		if !g.Strict || g.ZoneInStrict != tc.zoneOpt {
+			t.Fatalf("%q: guard = %+v", tc.file, g)
+		}
+		if err := g.Check(tenant, zoned); (err == nil) != tc.zoneOK {
+			t.Errorf("%q: the internal zone's own name = %v, want open %v", tc.file, err, tc.zoneOK)
+		}
+		// A tenant CIDR never opens a raw private address, opt-in or not.
+		if err := g.Check(tenant, raw); err == nil {
+			t.Errorf("%q: a tenant CIDR opened %s", tc.file, raw.Addr)
+		}
+	}
+}

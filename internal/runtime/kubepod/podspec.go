@@ -106,10 +106,11 @@ var (
 	ErrGPUsNotSupported         = errors.New("kubepod: GPUs are not offered in pod mode")
 	ErrRegistryAuthNotSupported = errors.New("kubepod: per-create registry credentials are not taken in pod mode: they would need a Kubernetes Secret per sandbox")
 	ErrRuntimeNotOffered        = errors.New("kubepod: this runtime has no RuntimeClass in this install")
-	// ErrNetworkRulesNotSupported: pod mode has no host firewall and no
-	// egress gateway yet (M4 PR 8 brings egress through NetworkPolicy and
-	// the gateway), so none of a create's network rules would hold.
-	ErrNetworkRulesNotSupported = errors.New("kubepod: pod mode does not enforce network rules yet")
+	// ErrNetworkRulesNotSupported: a pod has no firewall, so the driver
+	// holds none of a create's network rules. The egress gateway holds
+	// them (egress.go): the service hands them to it and sends the driver
+	// none, and a byte limit it cannot count is refused.
+	ErrNetworkRulesNotSupported = errors.New("kubepod: the pod-mode driver takes no network rules (the egress gateway holds them)")
 	ErrMountsNotSupported       = errors.New("kubepod: pod mode has no external storage or platform volumes yet")
 	ErrImageDigestMismatch      = errors.New("kubepod: the image names another digest than the one the create pins")
 )

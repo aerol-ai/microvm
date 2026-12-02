@@ -51,6 +51,11 @@ const (
 	// LeaseEnv is the pod spec's setting that turns the fence on: the most
 	// one renewal may give, in milliseconds. A pod without it has no lease.
 	LeaseEnv = "SB_POD_LEASE_MS"
+	// EgressProxyEnv is the pod spec's egress gateway proxy (pod mode's
+	// egress, plans/security-gaps-m1-m4.md §6.3), as http://<ip>:<port>:
+	// toolboxd sets the standard proxy env from it for every process it
+	// starts. An address, never a secret.
+	EgressProxyEnv = "SB_POD_EGRESS_PROXY"
 	// MaxLease bounds LeaseEnv: a lease is seconds long (the cluster's
 	// ownership lease); anything past this is a mistake, refused on both
 	// sides.

@@ -73,3 +73,35 @@ func NotifyReleasingAddress(ctx context.Context, ip string) {
 		o.ReleasingAddress(ip)
 	}
 }
+
+// AddressGate is an AddressObserver that the driver waits on, once it has
+// reported the address and before it starts the workload. It is for a
+// sandbox that no driver-side rule keeps shut while the observer acts on
+// its address: a pod-mode sandbox has no firewall of its own, and the
+// egress gateway knows it only by its address. The cluster hands a freed
+// address to the next pod, so until the gateway has taken the address over
+// for this sandbox it may still hold an earlier sandbox's rules for it.
+// Waiting means the workload's first packet meets this sandbox's own
+// entry, shut or open, never another's.
+type AddressGate interface {
+	AddressObserver
+	// AddressReady returns once the observer's work for the reported
+	// address is done, or ctx ends. An error means the address is not
+	// this sandbox's at the gateway: the driver must not start the
+	// workload, and gives the address back.
+	AddressReady(ctx context.Context) error
+}
+
+// NotifyAddressReady tells ctx's observer, if any, the sandbox's address,
+// and waits for it when it is a gate. A gate's error is returned: the
+// driver must not start the workload.
+func NotifyAddressReady(ctx context.Context, ip string) error {
+	NotifyAddressKnown(ctx, ip)
+	if strings.TrimSpace(ip) == "" {
+		return nil
+	}
+	if g, ok := AddressObserverFrom(ctx).(AddressGate); ok {
+		return g.AddressReady(ctx)
+	}
+	return nil
+}

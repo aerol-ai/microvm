@@ -18,6 +18,7 @@ var (
 	kubepodClientFn = kubepod.InClusterClient
 	newKubepodFn    = kubepod.New
 	onReadFn        = (*service.Service).OnOwnershipRead
+	gatewayAddrFn   = kubepod.GatewayAddr
 )
 
 // wireKubepod registers pod mode's driver (SB_CONTAINER_ENGINE=kubepod,
@@ -64,6 +65,16 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 		WorkerCAConfigMap: k.WorkerCAConfigMap,
 		ClientCertificate: clientCert,
 	}
+	if cfg.PodEgress() {
+		// Every sandbox pod goes out through the egress gateway
+		// (egress_wiring.go wirePodEgressGateway): its address is looked
+		// up at each create and start (kubepod.GatewayAddr).
+		dc.Egress = &kubepod.EgressConfig{
+			Addr:      gatewayAddrFn(k.EgressService, nil),
+			ProxyPort: k.EgressProxyPort,
+			Enforced:  k.EgressEnforced,
+		}
+	}
 	if cfg.EnableCluster {
 		// The fence: only where another worker can be handed a sandbox.
 		// Single-node pods get no lease, so they never end for want of one.
@@ -82,6 +93,6 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 	go d.RunWatch(ctx)
 	go d.RunLease(ctx)
 	logger.Info("pod mode: each sandbox is a Kubernetes pod",
-		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease)
+		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease, "egress_gateway", k.EgressService)
 	return d, nil
 }
