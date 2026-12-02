@@ -273,6 +273,9 @@ func TestExplicitGatewayRefusesPrivateRangesWhateverTheRules(t *testing.T) {
 		DNSPort: freePort(t), ProxyPort: freePort(t), DNSQPS: 10, DNSUpstreams: []string{"127.0.0.1:1"},
 		HeartbeatInterval: time.Hour, FlowReadInterval: time.Hour, SnapshotDebounce: time.Hour,
 		AuditBuffer: 10, LearnMax: 8, Explicit: true, ListenAddr: lo,
+		// Run checks the control socket's peer (SO_PEERCRED on Linux):
+		// this test process is the sandboxd it answers.
+		PeerUIDs: []uint32{uint32(os.Getuid())},
 	}
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil))) }()
