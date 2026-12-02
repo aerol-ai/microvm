@@ -29,9 +29,11 @@
 #     p50 and p90;
 #   - a worker restart: the parked pods the old worker held are removed,
 #     the new one parks its own, and the warm sandbox still answers;
-#   - a parked pod deleted by hand: the next create is served from another;
-#     a gateway restart (a full Sync with the parked pods in it): the warm
+#   - a gateway restart (a full Sync with the parked pods in it): the warm
 #     sandbox's rules hold again;
+#   - a parked pod deleted by hand: the next create never gets it (served
+#     from another parked pod, or its own at depth 1), and the pool parks
+#     again;
 #   - helm uninstall, and no sandbox pod left.
 # AEROL_PODMODE_KEEP=1 keeps the install. Exits 0 when every step passed.
 # It refuses any cluster but a local kind one.
@@ -278,19 +280,8 @@ wait_parked "$depth" 180; step "the new worker parks its own" $? "$(parked | tr 
 out="$(run "$wid" 'echo still-here')"
 grep -q still-here <<<"$out"; step "the warm sandbox still answers after the restart" $? "$out"
 
-echo "== a parked pod Kubernetes removes, and a gateway restart"
-# Removed behind the worker's back (an eviction, an operator's delete):
-# the worker stops listing it for the gateway, and the next create skips
-# its dead slot for a live one.
-gone="$(parked | head -1)"
-k -n "$sns" delete pod "$gone" --grace-period=0 --force >/dev/null 2>&1
-for _ in $(seq 1 60); do [[ -z "$(k -n "$sns" get pod "$gone" -o name 2>/dev/null)" ]] && break; sleep 1; done
-out="$(create '{"image":"'"$image"'"}')"
-did="$(j "d['id']" <<<"$out" 2>/dev/null)"
-dpod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)"
-[[ "$dpod" == aerolvm-park-* && "$dpod" != "$gone" ]]; step "a parked pod deleted by hand: the next create is served from another ($dpod)" $? "$out"
-destroy "$did" >/dev/null
-# The gateway restarts: sandboxd syncs it in full, parked pods shut, and
+echo "== a gateway restart"
+# The gateway restarts: sandboxd syncs it in full, parked pods in it, and
 # the warm sandbox's own rules hold again.
 gw_restarts() { k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuses[?(@.name=="egress")].restartCount}'; }
 gw_before="$(gw_restarts)"
@@ -308,6 +299,26 @@ code="$(destroy "$wid")"
 [[ "$code" == 200 || "$code" == 204 ]]; step "destroy the warm sandbox ($code)" $?
 [[ -z "$(k -n "$sns" get pod "$wpod" -o name 2>/dev/null)" ]]; step "its pod is gone" $?
 claimed=""
+
+echo "== a parked pod Kubernetes removes"
+# Removed behind the worker's back (an eviction, an operator's delete): the
+# next create never gets it. With another parked pod it is served from
+# that one; with none (depth 1) it makes its own. Either way the pool
+# parks again.
+wait_parked "$depth" 180
+gone="$(parked | head -1)"
+k -n "$sns" delete pod "$gone" --grace-period=0 --force >/dev/null 2>&1
+for _ in $(seq 1 60); do [[ -z "$(k -n "$sns" get pod "$gone" -o name 2>/dev/null)" ]] && break; sleep 1; done
+out="$(create '{"image":"'"$image"'"}')"
+did="$(j "d['id']" <<<"$out" 2>/dev/null)"
+dpod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)"
+if [[ "$depth" -ge 2 ]]; then
+  [[ "$dpod" == aerolvm-park-* && "$dpod" != "$gone" ]]; step "a parked pod deleted by hand: the next create is served from another ($dpod)" $? "$out"
+else
+  [[ -n "$did" && "$dpod" == "$did" ]]; step "a parked pod deleted by hand, none other parked: the next create makes its own pod ($dpod)" $? "$out"
+fi
+destroy "$did" >/dev/null
+wait_parked "$depth" 180; step "the pool parks again after the removed pod" $? "$(parked | tr '\n' ' ')"
 
 echo "== latency: $n warm creates against $n cold"
 warm=() cold=()
