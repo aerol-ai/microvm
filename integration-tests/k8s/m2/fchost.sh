@@ -13,7 +13,11 @@
 #          no login shell; a jailer user of its own is left as it is; every
 #          Firecracker process runs as it; with the settings naming uid 1000
 #          (a login user in sudo) sandboxd starts normally, runs new VMs as
-#          sandboxd-jailer and keeps the VM that ran as uid 1000.
+#          sandboxd-jailer and keeps the VM that ran as uid 1000;
+#   C1-C3  a template sandbox's writable root: two sandboxes from the
+#          template write /root and /usr/local and read them back on a later
+#          exec, neither sees the other's write, and the template's rootfs
+#          and overlay image do not change (the rootfs still root's, 0640).
 #
 #   fchost.sh --dry-run                       print the cost and every AWS call; make none
 #   fchost.sh --i-have-owner-approval         run it (real AWS money: the owner says yes first)
@@ -31,7 +35,7 @@
 # M2_FCH_DEPTH (warm slots per template, 2), M2_FCH_WARM_SAMPLES (warm
 # creates, 4), M2_PRICE_<TYPE> (cost.py).
 # Results: integration-tests/k8s/.state/<run>/ (report.txt, fchost.txt,
-# fchost-results.tgz). Go: every check A1-A7 and B1-B7 passes.
+# fchost-results.tgz). Go: every check A1-A7, B1-B7 and C1-C3 passes.
 # Exit: 0 go; 5 the run finished without a go; 3 past the ceiling; 4 not
 # approved; 130/143/129 Ctrl-C/TERM/hangup; 1 something left.
 set -euo pipefail

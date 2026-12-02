@@ -568,7 +568,7 @@ func TestTemplateArtifactPusherHelperBranches(t *testing.T) {
 		errCh <- writeTemplateArtifactTar(pw, TemplateArtifactManifest{
 			SchemaVersion: TemplateArtifactSchemaVersion,
 			TemplateID:    "tpl",
-		}, filepath.Join(workDir, "missing-rootfs"), memPath, statePath)
+		}, filepath.Join(workDir, "missing-rootfs"), memPath, statePath, "")
 	}()
 	_, _ = io.ReadAll(pr)
 	if err := <-errCh; err == nil {

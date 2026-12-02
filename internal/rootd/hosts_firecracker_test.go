@@ -703,7 +703,7 @@ func TestFirecrackerCallsOnAHelperWithout(t *testing.T) {
 // TestMkfsArgs: every filesystem is ext4 whatever the program's name
 // (mke2fs makes ext2 unless called mkfs.ext4), empty or holding a folder.
 func TestMkfsArgs(t *testing.T) {
-	if got := mkfsArgs("/proc/self/fd/3/overlay.ext4", "", 0); !slices.Equal(got, []string{"-t", "ext4", "-F", "/proc/self/fd/3/overlay.ext4"}) {
+	if got := mkfsArgs("/proc/self/fd/3/overlay.ext4", "", 0); !slices.Equal(got, []string{"-t", "ext4", "-O", "^resize_inode", "-E", "lazy_itable_init=1,lazy_journal_init=1", "-F", "/proc/self/fd/3/overlay.ext4"}) {
 		t.Errorf("empty: %v", got)
 	}
 	if got := mkfsArgs("/proc/self/fd/3/rootfs.ext4", "/src", 64); !slices.Equal(got, []string{"-t", "ext4", "-d", "/src", "-F", "/proc/self/fd/3/rootfs.ext4", "64M"}) {

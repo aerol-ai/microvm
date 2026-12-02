@@ -75,6 +75,9 @@ type TemplateWarmInput struct {
 	SnapshotChecksum   string
 	VsockCID           uint32
 	HasOverlay         bool
+	// SnapshotOverlayPath is the snapshot's overlay image when its guest
+	// has a writable root (see SnapshotInputs).
+	SnapshotOverlayPath string
 }
 
 // RefillConfig is the timing knobs the refill loop reads on
@@ -300,13 +303,14 @@ func (p *Pool) spawnOne(parentCtx context.Context, tpl TemplateWarmInput, spawne
 	defer cancel()
 	spawnStart := time.Now()
 	handle, err := spawner.Spawn(spawnCtx, slotID, SnapshotInputs{
-		TemplateID:         tpl.TemplateID,
-		RootfsPath:         tpl.RootfsPath,
-		SnapshotMemoryPath: tpl.SnapshotMemoryPath,
-		SnapshotStatePath:  tpl.SnapshotStatePath,
-		SnapshotChecksum:   tpl.SnapshotChecksum,
-		VsockCID:           tpl.VsockCID,
-		HasOverlay:         tpl.HasOverlay,
+		TemplateID:          tpl.TemplateID,
+		RootfsPath:          tpl.RootfsPath,
+		SnapshotMemoryPath:  tpl.SnapshotMemoryPath,
+		SnapshotStatePath:   tpl.SnapshotStatePath,
+		SnapshotChecksum:    tpl.SnapshotChecksum,
+		VsockCID:            tpl.VsockCID,
+		HasOverlay:          tpl.HasOverlay,
+		SnapshotOverlayPath: tpl.SnapshotOverlayPath,
 	})
 	recordSpawnLatency(time.Since(spawnStart))
 	if err != nil {

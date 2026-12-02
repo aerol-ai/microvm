@@ -943,6 +943,8 @@ type fakeTemplateResolver struct {
 	// snapshotNestedVirtSet; otherwise "off", the fixture node's setting.
 	snapshotNestedVirt    firecracker.NestedVirt
 	snapshotNestedVirtSet bool
+	// snapshotOverlayPath is a writable-root snapshot's overlay image.
+	snapshotOverlayPath string
 }
 
 func (r *fakeTemplateResolver) Resolve(_ context.Context, id string) (*TemplateResolution, error) {
@@ -954,15 +956,16 @@ func (r *fakeTemplateResolver) Resolve(_ context.Context, id string) (*TemplateR
 		return nil, r.resolveErr
 	}
 	return &TemplateResolution{
-		TemplateID:         id,
-		RootfsPath:         r.rootfsPath,
-		HasSnapshot:        r.hasSnapshot,
-		HasOverlay:         r.hasOverlay,
-		SnapshotMemoryPath: r.snapshotMemoryPath,
-		SnapshotStatePath:  r.snapshotStatePath,
-		SnapshotChecksum:   r.snapshotChecksum,
-		SnapshotVsockCID:   r.snapshotVsockCID,
-		SnapshotNestedVirt: r.nestedVirt(),
+		TemplateID:          id,
+		RootfsPath:          r.rootfsPath,
+		HasSnapshot:         r.hasSnapshot,
+		HasOverlay:          r.hasOverlay,
+		SnapshotMemoryPath:  r.snapshotMemoryPath,
+		SnapshotStatePath:   r.snapshotStatePath,
+		SnapshotChecksum:    r.snapshotChecksum,
+		SnapshotVsockCID:    r.snapshotVsockCID,
+		SnapshotNestedVirt:  r.nestedVirt(),
+		SnapshotOverlayPath: r.snapshotOverlayPath,
 	}, nil
 }
 
@@ -1510,10 +1513,10 @@ func TestCreate_SnapshotLoadPath_RejectsOverlayOnLegacyTemplate(t *testing.T) {
 	if f.client.snapshotLoad != nil {
 		t.Error("LoadSnapshot was invoked despite rejection")
 	}
-	// Pool slot must have been released so a follow-up retry doesn't
-	// leak a TAP. The cleanup contract is the pr-review.md §4 line.
-	if f.pool.alloc != 1 || f.pool.release != 1 {
-		t.Errorf("pool alloc=%d release=%d, want 1/1", f.pool.alloc, f.pool.release)
+	// The template is resolved before any allocation, so the request is
+	// refused with no TAP slot taken: nothing to leak or release.
+	if f.pool.alloc != 0 || f.pool.release != 0 {
+		t.Errorf("pool alloc=%d release=%d, want 0/0", f.pool.alloc, f.pool.release)
 	}
 }
 

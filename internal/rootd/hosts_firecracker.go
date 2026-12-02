@@ -593,12 +593,27 @@ func (f *firecrackerHosts) makeFilesystem(ctx context.Context, req *rootdpb.Make
 // because mke2fs picks ext4 by its own name only when called mkfs.ext4,
 // and SB_FIRECRACKER_MKFS_BIN may name mke2fs itself (the file `readlink
 // -f` prints for mkfs.ext4 on Ubuntu and Debian).
+//
+// The empty one is a VM's overlay disk, a new sparse file (holes read as
+// zeros), written as little as can be (overlayMkfsFeatures,
+// overlayMkfsExtended): a 10 GiB overlay then holds under 200 KiB, and a
+// template's overlay image is that cheap to copy into every sandbox.
 func mkfsArgs(out, src string, sizeMib uint64) []string {
 	if src == "" {
-		return []string{"-t", "ext4", "-F", out}
+		return []string{"-t", "ext4", "-O", overlayMkfsFeatures, "-E", overlayMkfsExtended, "-F", out}
 	}
 	return []string{"-t", "ext4", "-d", src, "-F", out, strconv.FormatUint(sizeMib, 10) + "M"}
 }
+
+// overlayMkfsFeatures and overlayMkfsExtended are mke2fs's -O and -E for
+// an empty filesystem in a new sparse file: no reserved GDT blocks for an
+// online grow (4 MiB of zeros in a 10 GiB disk; an overlay never grows),
+// and a journal left unwritten. Single mode has the same pair
+// (internal/runtime/firecracker runOverlayMkfs).
+const (
+	overlayMkfsFeatures = "^resize_inode"
+	overlayMkfsExtended = "lazy_itable_init=1,lazy_journal_init=1"
+)
 
 // tail is the end of a tool's output, for an error.
 func tail(b []byte) string {

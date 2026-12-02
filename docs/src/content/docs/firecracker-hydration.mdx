@@ -16,6 +16,7 @@ When `Create` arrives, the rootfs is built, the kernel is booted and the agent i
 - AerolVM builds each template's disk image once, boots it once, and saves one snapshot of it: a copy of the running VM's memory.
 - An optional warm pool keeps paused VMs with that snapshot already loaded. A create then only attaches devices and resumes.
 - Clones share the snapshot's memory pages until they write to them (copy-on-write), so one host can fit many sandboxes.
+- Clones share the template's disk too, read-only. Each one writes to a small disk of its own, its overlay, so its whole file system is writable.
 - The pools track every slot in the server's database, so retries and crashes cannot give one VM to two sandboxes.
 - The warm pool is off by default, and several speed-ups (UFFD, huge pages, diff snapshots) are not built yet.
 
@@ -80,7 +81,7 @@ graph TB
 
 When `Create` takes a warm slot, it does **not** start or load anything. Instead, it hands the slot's TAP over to this sandbox (`d.pool.Transfer`).
 
-It points the rootfs and (if requested) overlay disks at this sandbox's own files with `PatchDrive` (in `warmacquire.go`). Then it resumes the VM with `PatchVM` (Firecracker's `PATCH /vm`, state `Resumed`). The emptied slot is refilled in the background for the next request.
+It points the rootfs and overlay disks at this sandbox's files with `PatchDrive` (in `warmacquire.go`). The slot made its own copy of the template's overlay disk when it was loaded, so the claim copies nothing (see [How a template sandbox writes to its disk](#how-a-template-sandbox-writes-to-its-disk)). Then it resumes the VM with `PatchVM` (Firecracker's `PATCH /vm`, state `Resumed`). The emptied slot is refilled in the background for the next request.
 
 The warm pool is **off by default**. See [Settings for server operators](#settings-for-server-operators).
 
@@ -179,9 +180,9 @@ This section lists what sandboxes on one host share. Sharing read-only data is w
 | What | Shared across sandboxes? | How |
 |---|---|---|
 | Guest kernel (`vmlinux`) | Yes, read-only | One image on disk; every jailer chroot (the private file tree each VM runs in) refers to it. |
-| Template `rootfs.ext4` (snapshot and warm clones) | Yes, as a read-only backing file | Hard-linked into each sandbox's jailer chroot, with a copy fallback across file systems (`linkOrCopyRootfs` in `driver.go`). Mounted `IsReadOnly=true` (in `snapshot.go`). Guest writes go to the overlay, if the guest mounts it. |
+| Template `rootfs.ext4` (snapshot and warm clones) | Yes, as a read-only backing file | Hard-linked into each sandbox's jailer chroot, with a copy fallback across file systems (`linkOrCopyRootfs` in `driver.go`). Attached `IsReadOnly=true` (in `snapshot.go`), owned by root with the jailer's group, mode `0640`, so no VM can write it. The guest's writes go to its overlay, below. |
 | Cold-boot rootfs (no template) | No | Each sandbox gets its own `mkfs.ext4` image, mounted `IsReadOnly=false` (in `driver.go`). This path has no shared rootfs. |
-| Writable overlay | No | Each sandbox gets its own sparse `overlay.ext4`. Real disk blocks are used only when the guest writes. |
+| Writable overlay | No | Each sandbox gets its own sparse `overlay.ext4`, owned by the jailer's user. For a sandbox made from a template it is the write layer of its root: a copy of the template's overlay image. Real disk blocks are used only when the guest writes. |
 | Guest memory, snapshot and warm clones | Unchanged pages: yes, through kernel copy-on-write | Firecracker maps the template's `snapshot.memory` with `MAP_PRIVATE`. Unchanged pages stay shared in the host page cache. See [How clones share memory](#how-clones-share-memory-copy-on-write). |
 | Guest memory, cold boot | No | A cold-booted VM has no shared base. It reserves its `memoryMB` fresh. |
 | Snapshot files | Yes, as the source | One `snapshot.memory` and one `snapshot.state` per template feed every restore and every warm-pool start. |
@@ -191,6 +192,48 @@ AerolVM shares the read-only inputs (kernel, rootfs, snapshot) and the unchanged
 A cold-booted sandbox with no template shares nothing.
 
 This sharing model assumes the host serves a single tenant (customer), or tenants that trust each other. See [Limitations](#limitations-and-gaps) for the side-channel risk and our stance on KSM.
+
+## How a template sandbox writes to its disk
+
+This section explains why a sandbox made from a template can write anywhere, even though its disk is shared. Every sandbox made from one template uses the same `rootfs.ext4`, so that file must never change. Firecracker attaches it read-only. Each sandbox also gets a second disk of its own, `overlay.ext4` (seen as `/dev/vdb` in the guest).
+
+The two disks are joined with **overlayfs**, the same layering Docker uses for container images. The read-only template disk is the lower layer. The sandbox's own overlay disk is the upper layer. The guest sees one writable file system at `/`. When it changes a file, the new version is written to the overlay disk. The template disk stays as it was.
+
+```mermaid
+graph TB
+    subgraph build["template build (once)"]
+        T1["template VM boots"] --> T2["toolboxd-init puts overlayfs on /<br/>(lower: rootfs.ext4, upper: overlay.ext4)"]
+        T2 --> T3["snapshot: memory + state<br/>+ overlay image as it was then"]
+    end
+    T3 --> C1["sandbox A: own copy of the overlay image"]
+    T3 --> C2["sandbox B: own copy of the overlay image"]
+    C1 --> R["writes land on the sandbox's own copy;<br/>rootfs.ext4 is never written"]
+    C2 --> R
+```
+
+The order matters. The overlay is set up **before** the snapshot is taken, while the template VM boots. The first program in the VM, `toolboxd-init`, asks the agent to do it (`toolboxd --root-overlay /dev/vdb`) when the kernel command line says `aerolvm.root_overlay=vdb`. At that moment nothing else runs, so moving `/` is safe. Every sandbox then resumes with the overlay already in place. Nothing has to move `/` under programs that are running.
+
+Because the mount is part of the saved memory, each sandbox's overlay disk must start as an exact copy of the template's overlay disk at the moment of the snapshot. A fresh empty disk would not match what the guest's memory expects. So the server saves that disk with the snapshot, as a third file next to `snapshot.memory` and `snapshot.state` (for example `snapshot.overlay`). Its fingerprint is added to the snapshot's checksum, so a damaged file is caught before a load, as a damaged memory file is.
+
+Each create then copies that file:
+
+- **The copy is cheap.** On a file system with reflinks (XFS, Btrfs), the copy shares the blocks and takes well under a millisecond. Elsewhere only the blocks that hold data are copied, about 2 MiB. A create without the warm pool makes the copy while the VM process starts, so it barely waits. A warm-pool slot makes it when it is loaded, before any request.
+- **The disk is sparse.** Each sandbox's overlay disk is `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB` in size (10 GiB by default). It uses host disk only as the sandbox writes.
+- **Writes outside `/tmp` work.** `pip install`, `apt-get install` and `echo hi > /root/x` all work, and the changes stay through stop and start, because Stop saves the overlay disk with the VM.
+
+### Templates built before this change
+
+A template built by an older release keeps a read-only root: its sandboxes can write only to `/tmp`. Its disk holds the older agent, and that agent does not know how to set up the overlay. The server can tell from the snapshot's checksum, which has no overlay part, and loads such a template exactly as before.
+
+A rebuild does not help, because it reuses the same disk. To give an old template a writable root, [delete it and create it again](/firecracker-templates/#delete-a-template).
+
+What an operator sees:
+
+- The template's `manifest.json` (next to its files) says `"writable_root": true` or `false`.
+- The `audit template build finished` log line has `writable_root=true` or `false`.
+- When a template's VM keeps a read-only root, the server logs a warning that says why.
+
+Set `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB=0` to build new templates with a read-only root, as before.
 
 ## How clones share memory (copy-on-write)
 
@@ -241,6 +284,7 @@ This section lists the server settings that control Firecracker and the warm poo
 | TAP pool | `SB_FIRECRACKER_TAP_BASE_CIDR` and `SB_FIRECRACKER_TAP_POOL_SIZE` | The `/30` layout, and the limit on sandboxes running at once. |
 | Jailer | `SB_FIRECRACKER_USE_JAILER` | Wraps each VM in a chroot, cgroups (resource limits) and a switch to a non-root user. On by default; dev and CI can turn it off. |
 | Overlay drive | `SB_FIRECRACKER_OVERLAY_ENABLED` and `SB_FIRECRACKER_OVERLAY_MKFS` | Allows per-sandbox writable overlays, and can format them ahead of time. |
+| Template sandbox's writable layer | `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB` | The size of the overlay disk each sandbox made from a template writes to. Fixed when the template is built. Default `10`. `0` builds templates whose sandboxes keep a read-only root. |
 | Template cleanup | `SB_FIRECRACKER_TEMPLATE_GC_ENABLED` | Sweeps away stale template files. |
 | Snapshot check | `SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD` and `SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE` | Checks snapshot files against their checksum before each load. On by default. Mode `once` (the default) caches the result per server start and file; `always` re-hashes on every create. |
 | **Warm pool on or off** | `SB_FIRECRACKER_VMM_POOL_ENABLED` | Off by default. When it is off, every `Create` takes the snapshot-load path. |
@@ -389,6 +433,9 @@ This section lists what this page does not claim. Keep these in mind before you 
 - **Huge pages are not turned on.** Huge pages are memory pages much larger than the usual 4 KiB, which means fewer entries in the TLB (the CPU's cache of address translations). The `HugePages` field on `MachineConfig` (`pkg/firecracker/types.go`) is never set anywhere in `internal/runtime/firecracker/`. [Firecracker's docs][fc-huge] say huge-page snapshots restore only through UFFD, and we use File. Dirty-page tracking also cancels the TLB gain, because KVM falls back to 4K page tables. All three would need to change together.
 
   The older comment above `MachineConfig` in `types.go` is out of date; ignore it.
+- **A template sandbox cannot be saved as a snapshot yet.** Its changes are on its overlay disk, and a snapshot saves the root disk only. `createSnapshot` on such a sandbox is refused with a plain error, instead of saving an image without its changes. Stop and start keep everything.
+- **`overlay_size_gb` cannot be set for a template with a writable root.** The overlay disk is the root's write layer, and its size was fixed when the template was built (`SB_FIRECRACKER_TEMPLATE_OVERLAY_GB`). Such a request is refused before anything is set up.
+- **Disk admission counts `disk_gb`, not the overlay's size.** The server reserves each sandbox's `disk_gb` (10 GiB by default) when it checks for room. A sandbox made from a template can fill its overlay up to `SB_FIRECRACKER_TEMPLATE_OVERLAY_GB` of host disk, so keep that setting at or below the disk you plan per sandbox.
 - **The UFFD memory backend is not turned on.** With the File backend, the kernel handles page faults. UFFD would let a user program control faulting (prefetch, pre-warm, remote paging), but it is not wired up today.
 - **The diff-snapshot API is not public.** The groundwork (`track_dirty_pages=true`, `enable_diff_snapshots=true`) is on. But there is no public endpoint to *take* a diff snapshot of a running sandbox today.
 - **Secrets must not live in the template snapshot.** `post_resume` carries no secrets. Per-sandbox secrets must arrive by a separate path: the cluster's sealed-secret system in `pkg/secrets/` and `internal/cluster/recovery_replication.go`. Never bake them into `snapshot.memory`, which every clone shares.

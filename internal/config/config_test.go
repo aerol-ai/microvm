@@ -82,6 +82,7 @@ func TestLoadCases(t *testing.T) {
 			"SB_ACME_DAEMON_BUDGET_WINDOW",
 			"SB_ACME_DAEMON_BUDGET_CAPACITY",
 			"SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE",
+			"SB_FIRECRACKER_TEMPLATE_OVERLAY_GB",
 		}
 		for _, key := range keys {
 			t.Setenv(key, "")
@@ -591,6 +592,32 @@ func TestLoadCases(t *testing.T) {
 				_, err := Load()
 				if err == nil || !strings.Contains(err.Error(), "SB_FIRECRACKER_SNAPSHOT_VERIFY_MODE") {
 					t.Fatalf("expected snapshot verify mode error, got %v", err)
+				}
+			},
+		},
+		{
+			// Template sandboxes get a writable root on a 10 GiB overlay by
+			// default; 0 keeps it read-only; past 1024 GiB, or negative, is
+			// refused before anything starts.
+			name: "firecracker_template_overlay_size",
+			run: func(t *testing.T) {
+				clearEnv(t)
+				t.Setenv("SB_PAT_TOKEN", "token")
+				cfg, err := Load()
+				if err != nil || cfg.FirecrackerTemplateOverlayGB != 10 {
+					t.Fatalf("default: %d, %v; want 10", cfg.FirecrackerTemplateOverlayGB, err)
+				}
+				for _, v := range []string{"0", "1024"} {
+					t.Setenv("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB", v)
+					if _, err := Load(); err != nil {
+						t.Fatalf("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB=%s: %v", v, err)
+					}
+				}
+				for _, v := range []string{"-1", "1025"} {
+					t.Setenv("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB", v)
+					if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_FIRECRACKER_TEMPLATE_OVERLAY_GB") {
+						t.Fatalf("SB_FIRECRACKER_TEMPLATE_OVERLAY_GB=%s: %v; want refused", v, err)
+					}
 				}
 			},
 		},

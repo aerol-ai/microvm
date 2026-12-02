@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/sparsefile"
 	"github.com/aerol-ai/microvm/pkg/docker"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -27,6 +29,19 @@ const TemplateArtifactSchemaVersion = 1
 // file names that land inside the tar layer. The puller in PR 6-B.2
 // extracts by exact basename — keep these stable.
 const templateRootfsFilename = "rootfs.ext4"
+
+// templateOverlayEntry carries a writable-root template's overlay image
+// (TemplateSnapshotOverlayPath) in the artifact tar, in the sparse encoding
+// (internal/sparsefile): the image is a 10 GiB filesystem holding a few
+// MiB, and the engine that imports the tar as a layer would otherwise
+// write every zero. The puller decodes it to snapshot.overlay. A puller
+// from before ignores the entry; it then cannot match the template's
+// three-part checksum, and refuses the pull.
+const templateOverlayEntry = "snapshot.overlay.sparse"
+
+// maxTemplateOverlayBytes bounds a pulled overlay image: the cap of
+// SB_FIRECRACKER_TEMPLATE_OVERLAY_GB.
+const maxTemplateOverlayBytes = int64(1024) << 30
 
 // TemplateArtifactPushDocker is the narrow Docker surface the
 // TemplateArtifactPusher needs. Mirrors SnapshotPushDocker so test
@@ -110,6 +125,9 @@ type TemplateArtifactManifest struct {
 	SnapshotVsockCID  uint32 `json:"snapshot_vsock_cid"`
 	HasOverlay        bool   `json:"has_overlay"`
 	MinSizeMiB        int    `json:"min_size_mib,omitempty"`
+	// SnapshotOverlay: the tar carries the overlay image its sandboxes'
+	// writable root starts from (templateOverlayEntry).
+	SnapshotOverlay bool `json:"snapshot_overlay,omitempty"`
 }
 
 // PushOnce builds the artifact tar, imports it as a local image, and
@@ -167,6 +185,15 @@ func (p *TemplateArtifactPusher) PushOnce(ctx context.Context, tpl *models.Templ
 	if err := assertRegularFile(statePath); err != nil {
 		return TemplateArtifactPushResult{}, fmt.Errorf("template push: snapshot.state: %w", err)
 	}
+	// A writable-root snapshot is useless without its overlay image: every
+	// sandbox's disk starts as a copy of it.
+	var overlayPath string
+	if firecracker.HasRootOverlay(tpl.SnapshotChecksum) {
+		overlayPath = firecracker.SnapshotOverlayPath(memPath)
+		if err := assertRegularFile(overlayPath); err != nil {
+			return TemplateArtifactPushResult{}, fmt.Errorf("template push: overlay image: %w", err)
+		}
+	}
 
 	manifest := TemplateArtifactManifest{
 		SchemaVersion:     TemplateArtifactSchemaVersion,
@@ -178,6 +205,7 @@ func (p *TemplateArtifactPusher) PushOnce(ctx context.Context, tpl *models.Templ
 		SnapshotVsockCID:  tpl.SnapshotVsockCID,
 		HasOverlay:        tpl.HasOverlay,
 		MinSizeMiB:        tpl.MinSizeMiB,
+		SnapshotOverlay:   overlayPath != "",
 	}
 
 	pat, err := readPATFile(p.cfg.PATPath)
@@ -197,7 +225,7 @@ func (p *TemplateArtifactPusher) PushOnce(ctx context.Context, tpl *models.Templ
 	pr, pw := io.Pipe()
 	writeErrCh := make(chan error, 1)
 	go func() {
-		writeErrCh <- writeTemplateArtifactTar(pw, manifest, rootfsPath, memPath, statePath)
+		writeErrCh <- writeTemplateArtifactTar(pw, manifest, rootfsPath, memPath, statePath, overlayPath)
 	}()
 
 	importErr := p.docker.ImportImage(ctx, docker.ImportImageRequest{
@@ -315,7 +343,7 @@ func TemplateNeedsPush(tpl *models.Template) bool {
 // then extracts the rest by basename. The tar format is USTAR with
 // default mode 0o644 — Docker's import endpoint accepts uncompressed
 // tarballs as a single layer.
-func writeTemplateArtifactTar(w *io.PipeWriter, manifest TemplateArtifactManifest, rootfs, mem, state string) (rerr error) {
+func writeTemplateArtifactTar(w *io.PipeWriter, manifest TemplateArtifactManifest, rootfs, mem, state, overlay string) (rerr error) {
 	defer func() {
 		// CloseWithError(nil) is the same as Close — the daemon-side
 		// reader sees clean EOF. CloseWithError(err) lets the daemon
@@ -349,7 +377,26 @@ func writeTemplateArtifactTar(w *io.PipeWriter, manifest TemplateArtifactManifes
 			return fmt.Errorf("tar %s: %w", entry.name, err)
 		}
 	}
+	if overlay != "" {
+		if err := writeTarSparse(tw, templateOverlayEntry, overlay); err != nil {
+			return fmt.Errorf("tar %s: %w", templateOverlayEntry, err)
+		}
+	}
 	return nil
+}
+
+// writeTarSparse writes path into the tar as its sparse encoding: its
+// blocks that hold data, and where they go.
+func writeTarSparse(tw *tar.Writer, name, path string) error {
+	plan, err := sparsefile.Plan(path)
+	if err != nil {
+		return err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: plan.Len(), ModTime: time.Now().UTC()}); err != nil {
+		return err
+	}
+	_, err = plan.WriteTo(tw)
+	return err
 }
 
 // writeTarRegular writes a single in-memory blob as a tar entry. Used

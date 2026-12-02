@@ -49,14 +49,15 @@ func (s *PoolSpawner) Spawn(ctx context.Context, slotID string, inputs vmmpool.S
 		return nil, fmt.Errorf("firecracker pool spawner: driver is nil")
 	}
 	handle, err := s.driver.WarmSpawn(ctx, WarmSpawnRequest{
-		SlotID:             slotID,
-		TemplateID:         inputs.TemplateID,
-		RootfsPath:         inputs.RootfsPath,
-		SnapshotMemoryPath: inputs.SnapshotMemoryPath,
-		SnapshotStatePath:  inputs.SnapshotStatePath,
-		SnapshotChecksum:   inputs.SnapshotChecksum,
-		VsockCID:           inputs.VsockCID,
-		HasOverlay:         inputs.HasOverlay,
+		SlotID:              slotID,
+		TemplateID:          inputs.TemplateID,
+		RootfsPath:          inputs.RootfsPath,
+		SnapshotMemoryPath:  inputs.SnapshotMemoryPath,
+		SnapshotStatePath:   inputs.SnapshotStatePath,
+		SnapshotChecksum:    inputs.SnapshotChecksum,
+		VsockCID:            inputs.VsockCID,
+		HasOverlay:          inputs.HasOverlay,
+		SnapshotOverlayPath: inputs.SnapshotOverlayPath,
 	})
 	if err != nil {
 		return nil, err
