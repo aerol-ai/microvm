@@ -177,9 +177,11 @@ func (s *Service) createIsolateSandbox(ctx context.Context, req models.CreateSan
 	}
 
 	// As on the docker path: no start before a recent ownership read (V3).
-	if err := s.requireOwnershipToStart(ctx, sandboxID, secrets.IncarnationIDFromContext(ctx), req.Failover); err != nil {
+	ownershipDone, err := s.requireOwnershipToStart(ctx, sandboxID, secrets.IncarnationIDFromContext(ctx), req.Failover)
+	if err != nil {
 		return nil, err
 	}
+	defer ownershipDone()
 
 	// Admission. Isolates share a workerd process per group, so the base
 	// per-group RAM is not modeled here (surfaced via expvar, per the capacity

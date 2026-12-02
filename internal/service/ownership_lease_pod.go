@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math/rand/v2"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -50,22 +51,87 @@ func (s *Service) OnOwnershipRead(fn func()) {
 	s.ownership.mu.Unlock()
 }
 
-// firstReadForPods reads at once when pods follow the reads
-// (OnOwnershipRead), instead of a third of a lease after start: a restarted
-// worker grants its pods nothing before a read, and they would wait out
-// that third. Off the boot path (its own goroutine), and only in pod mode,
-// so every other worker keeps its timing.
-func (s *Service) firstReadForPods(ctx context.Context) {
+// podReads reports whether pods follow this worker's reads
+// (OnOwnershipRead): pod mode in a cluster, the only place the hook is set.
+func (s *Service) podReads() bool {
 	s.ownership.mu.Lock()
-	on := s.ownership.onRead != nil
-	s.ownership.mu.Unlock()
-	if !on {
-		return
+	defer s.ownership.mu.Unlock()
+	return s.ownership.onRead != nil
+}
+
+// How often a pod-mode worker reads its ownership. A failed read on the
+// default install only delays a freeze, which a later read undoes. A
+// fenced pod cannot be undone: its toolboxd ends the sandbox once the last
+// read's lease runs out, so a pod lives through a control-plane outage
+// only if a read lands before then. Here the reads come every lease/5 (3 s
+// of a 15 s lease), each with a lease/5 timeout, and a failed one is tried
+// again after lease/15 at most (1 s), not at the next third of a lease.
+// The worst case is an outage that starts just before a read. When reads
+// fail fast (a leader election, a server that is down or answers 503, the
+// usual case) it is survived if it ends before
+//
+//	lease - lease/5 - lease/15 - lease/64 (the grant's clock margin)
+//
+// minus the read's own round trip: about 10.8 s of a 15 s lease. A server
+// that takes the read and never answers costs that read its timeout first,
+// so such an outage is survived up to about lease/5 less: 7.8 s. The
+// default install's cadence (a read every third of a lease, each with that
+// timeout) ended every fenced pod after about 5 s in the worst case: two
+// reads in a row inside the outage. The cost is one leader read every
+// lease/5 instead of lease/3, and only from a worker that holds a fenced pod
+// or is making one: an idle worker sends none. A read slower than lease/5
+// on a healthy network fails and is tried again, rather than holding the
+// next one back.
+const (
+	podReadShare  = 5
+	podRetryShare = 15
+)
+
+// podReadTimes is the cadence for a lease: the time between two reads that
+// worked, the longest wait before trying a failed one again, and each
+// read's timeout.
+func podReadTimes(lease time.Duration) (every, retry, timeout time.Duration) {
+	every = max(lease/podReadShare, 10*time.Millisecond)
+	return every, max(lease/podRetryShare, 10*time.Millisecond), every
+}
+
+// nextPodRead is when the read after one sent at sent, which ended at done
+// with err, goes out: every after the send, so the reads keep their pace
+// whatever each takes; or, after a failure, at a random point of the second
+// half of retry after it ended, so the workers of a cell that lost their
+// leader together do not all ask the new one in the same instant. jitter
+// is in [0, 1).
+func nextPodRead(sent, done time.Time, err error, every, retry time.Duration, jitter float64) time.Time {
+	if err != nil {
+		half := retry / 2
+		return done.Add(half + time.Duration(jitter*float64(half)))
 	}
-	timeout := max(cluster.OwnershipLease(s.cfg)/3, 10*time.Millisecond)
-	go func() {
+	return sent.Add(every)
+}
+
+// runPodOwnershipReads is a pod-mode worker's read loop, in place of the
+// default install's timer: its first read at once (a restarted worker
+// grants its pods nothing before one, and would otherwise wait out a third
+// of a lease), then the cadence above until ctx ends. Its own goroutine,
+// off the boot path.
+func (s *Service) runPodOwnershipReads(ctx context.Context) {
+	every, retry, timeout := podReadTimes(cluster.OwnershipLease(s.cfg))
+	t := time.NewTimer(0)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		sent := time.Now()
 		c, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		_ = s.confirmOwnership(c, time.Now())
-	}()
+		err := s.confirmOwnership(c, sent)
+		cancel()
+		next := nextPodRead(sent, time.Now(), err, every, retry, rand.Float64())
+		t.Reset(max(time.Until(next), 0))
+	}
 }

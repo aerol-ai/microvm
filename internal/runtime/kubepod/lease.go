@@ -186,10 +186,11 @@ type renewal struct {
 	busy, again, failing bool
 }
 
-// renewEvery is the backstop between renewals: a third of the lease, as
-// the worker's own lease is read. Renewals follow the reads (RenewNow);
-// this only runs when no read has come for that long, to retry a pod whose
-// last renewal failed.
+// renewEvery is the backstop between renewals: a third of the lease.
+// Renewals follow the reads (RenewNow), which a pod-mode worker sends every
+// fifth of a lease (internal/service ownership_lease_pod.go); this only
+// runs when no read has come for that long, to retry a pod whose last
+// renewal failed.
 func (d *Driver) renewEvery() time.Duration {
 	return max(d.cfg.Lease/3, 10*time.Millisecond)
 }
