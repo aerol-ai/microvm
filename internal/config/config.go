@@ -3430,6 +3430,13 @@ func load(keyTool bool) (Config, error) {
 			if cfg.IsolateJailPidsMax < 0 {
 				return Config{}, fmt.Errorf("SB_ISOLATE_JAIL_PIDS_MAX must be >= 0 (got %d)", cfg.IsolateJailPidsMax)
 			}
+			// Linux refuses a pids.max past PID_MAX_LIMIT (1<<22 on 64-bit)
+			// with EINVAL, so a bigger value would start sandboxd and then
+			// fail every jailed group. The root helper refuses the same
+			// (internal/rootd maxKernelPids).
+			if cfg.IsolateJailPidsMax > 1<<22 {
+				return Config{}, fmt.Errorf("SB_ISOLATE_JAIL_PIDS_MAX must be at most %d, the kernel's pid limit (got %d)", 1<<22, cfg.IsolateJailPidsMax)
+			}
 		}
 		switch cfg.IsolateSeccompMode {
 		case "enforce", "audit", "off":
