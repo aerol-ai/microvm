@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 )
 
@@ -80,6 +82,7 @@ var (
 	processCmdline  = procCmdline
 	sweepVMMGroups  = removeEmptyVMMGroups
 	vmmGroupOfPID   = vmmProcessGroup
+	dropVMMGroup    = removeVMMGroup
 )
 
 // vmmRecord is what a running VM leaves for the next sandboxd.
@@ -124,6 +127,18 @@ func (d *Driver) vmmRecordDir() string {
 // from. The maps come first, so a sampler tick never sees a pid the rest of
 // the driver does not know.
 func (d *Driver) register(sandboxID string, client VMMClient, handle VMMHandle, guestCID uint32, ownsRunDir bool, nestedVirt firecracker.NestedVirt) {
+	d.registerTimed(context.Background(), nil, sandboxID, client, handle, guestCID, ownsRunDir, nestedVirt)
+}
+
+// registerTimed is register with each of its parts a stage of ctx's create
+// timing: fc_register_rss (the maps and the RSS sampler), fc_register_cgroup
+// (placeVMM) and fc_register_record (the record). The warm claim calls it:
+// in a Kubernetes worker pod its fc_register took 30-55 ms and no part said
+// which (M2 (a), run m2a-pod-1202c). No recorder on ctx: no time is read.
+// placed is the claim's early move (startPlaceVMM), joined already: when it
+// put the VM in its group, register leaves the cgroup alone.
+func (d *Driver) registerTimed(ctx context.Context, placed *vmmPlacement, sandboxID string, client VMMClient, handle VMMHandle, guestCID uint32, ownsRunDir bool, nestedVirt firecracker.NestedVirt) {
+	clock := createtiming.StartClock(ctx)
 	d.mu.Lock()
 	d.clients[sandboxID] = client
 	d.vmms[sandboxID] = handle
@@ -131,11 +146,16 @@ func (d *Driver) register(sandboxID string, client VMMClient, handle VMMHandle, 
 	d.nestedVirt[sandboxID] = nestedVirt
 	d.mu.Unlock()
 	d.rssRegister(sandboxID, handle.Pid())
-	d.placeVMM(sandboxID, handle.Pid())
+	clock.Mark("fc_register_rss")
+	if !placed.moved() {
+		d.placeVMM(sandboxID, handle.Pid())
+	}
+	clock.Mark("fc_register_cgroup")
 	if err := d.writeVMMRecord(sandboxID, handle, guestCID, ownsRunDir, nestedVirt); err != nil {
 		d.logger.Warn("firecracker: running VM not recorded; a sandboxd restart will stop it",
 			"sandbox_id", sandboxID, "error", err)
 	}
+	clock.Mark("fc_register_record")
 }
 
 // unregister forgets a VM: the maps, the sampler and its record. The
@@ -156,6 +176,75 @@ func (d *Driver) placeVMM(sandboxID string, pid int) {
 		d.logger.Warn("firecracker: VM not in a group of its own; the ownership lease cannot freeze it",
 			"sandbox_id", sandboxID, "error", err)
 	}
+}
+
+// vmmPlacement is placeVMM's move run beside the rest of a warm claim
+// (startPlaceVMM). Its fields are set before done closes.
+type vmmPlacement struct {
+	done chan struct{}
+	took time.Duration
+	err  error
+}
+
+// startPlaceVMM starts the move of a claimed warm VM from its slot's group
+// into the sandbox's own while the claim goes on. One move waits out an RCU
+// grace period in the kernel (moveToVMMCgroup), and the claim's resume,
+// vsock handshake, post_resume, env and adopt run in that time instead of
+// after it. The claim joins it (join) before register and before it
+// returns, so the VM is in aerolvm-vmm/<sandbox> when the create returns,
+// as before: the lease fence can freeze it from then on. nil when placeVMM
+// would not move (no pid; split mode, where the root helper places VMs).
+func (d *Driver) startPlaceVMM(sandboxID string, pid int) *vmmPlacement {
+	if pid <= 0 || d.split != nil {
+		return nil
+	}
+	p := &vmmPlacement{done: make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		start := time.Now()
+		p.err = moveVMMToCgroup(pid, sandboxID)
+		p.took = time.Since(start)
+	}()
+	return p
+}
+
+// wait returns once the move ended. Nil-safe.
+func (p *vmmPlacement) wait() {
+	if p != nil {
+		<-p.done
+	}
+}
+
+// moved reports, once the move ended, whether it put the VM in its group.
+// Nil-safe: no move, false.
+func (p *vmmPlacement) moved() bool {
+	if p == nil {
+		return false
+	}
+	<-p.done
+	return p.err == nil
+}
+
+// join waits for the move and records the wait as fc_warm_cgroup, with the
+// move's own time in its desc ("move_31.2ms"; "failed" when it failed): the
+// wait is what the claim paid, the move what it hid. A failed move is
+// logged; register's placeVMM then tries again, as it did before the move
+// ran early. Nil-safe.
+func (p *vmmPlacement) join(ctx context.Context, d *Driver, sandboxID string) {
+	if p == nil {
+		return
+	}
+	start := time.Now()
+	p.wait()
+	desc := "move_" + strconv.FormatFloat(float64(p.took.Microseconds())/1000, 'f', 1, 64) + "ms"
+	if p.err != nil && !errors.Is(p.err, errVMMAdoptionUnsupported) {
+		desc = "failed"
+		if d.logger != nil {
+			d.logger.Info("firecracker create: early move of the warm VM to its own group failed; register tries again",
+				"sandbox_id", sandboxID, "error", p.err)
+		}
+	}
+	createtiming.From(ctx).RecordStageDesc("fc_warm_cgroup", time.Since(start), desc)
 }
 
 // FenceReady (sbruntime.FenceChecker) reports whether sandboxID's running
