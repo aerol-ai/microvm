@@ -103,7 +103,7 @@ def read_line(s):
 def init_guest(vm):
     # cmd/aerolvm-guest-init's side of the talk.
     s = dial(vm)
-    s.sendall(("AEROLVM-GUEST-INIT 2 %s\n" % RELEASE).encode())
+    s.sendall(("AEROLVM-GUEST-INIT 3 %s\n" % RELEASE).encode())
     nonce = read_line(s).split(" ", 1)[1]
     if vm.mode == "direct" and case != "direct-attests":
         answer = "ERR nsm: open /dev/nsm: no such file or directory"
@@ -685,5 +685,17 @@ func TestM2TraceSearchFindsAValueAcrossChunks(t *testing.T) {
 	out, err := exec.Command("python3", "-I", script, filepath.Dir(k8sFile(t, "m2", "spb.py"))).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		t.Fatalf("trace search: %v\n%s", err, out)
+	}
+}
+
+// TestM2KitSpeaksTheInitsProtocol: the live kit's eif-attest step expects
+// the hello of the init the commit builds; a new protocol in
+// cmd/aerolvm-guest-init without the kit would fail the paid run.
+func TestM2KitSpeaksTheInitsProtocol(t *testing.T) {
+	init := goConsts(t, filepath.Join(repoRoot(t), "cmd", "aerolvm-guest-init", "protocol.go"))
+	kit := string(mustRead(t, k8sFile(t, "m2", "spb_guest.py")))
+	m := regexp.MustCompile(`(?m)^GUEST_INIT_PROTOCOL = ([0-9]+)$`).FindStringSubmatch(kit)
+	if m == nil || init["protocolVersion"] == "" || m[1] != init["protocolVersion"] {
+		t.Fatalf("spb_guest.py expects protocol %v, the init speaks %q", m, init["protocolVersion"])
 	}
 }
