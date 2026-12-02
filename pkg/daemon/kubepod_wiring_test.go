@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +146,44 @@ func TestWireKubepod(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("the egress gateway: every pod is pointed at it", func(t *testing.T) {
+		got := withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
+		var looked string
+		oldAddr := gatewayAddrFn
+		t.Cleanup(func() { gatewayAddrFn = oldAddr })
+		gatewayAddrFn = func(host string, lookup func(context.Context, string) ([]netip.Addr, error)) func(context.Context) (netip.Addr, error) {
+			looked = host
+			return oldAddr("10.96.0.40", lookup)
+		}
+		cfg := podModeConfig(t)
+		cfg.Kubepod.EgressService = "aerolvm-egress.aerolvm.svc"
+		cfg.Kubepod.EgressProxyPort = 8128
+		cfg.Kubepod.EgressEnforced = true
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		d, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg))
+		if err != nil || d == nil {
+			t.Fatalf("wireKubepod = %v, %v", d, err)
+		}
+		if got.Egress == nil || looked != "aerolvm-egress.aerolvm.svc" || got.Egress.ProxyPort != 8128 || !got.Egress.Enforced || !d.NetRulesEnabled() {
+			t.Fatalf("egress = %+v (looked up %q)", got.Egress, looked)
+		}
+		if a, err := got.Egress.Addr(ctx); err != nil || a.String() != "10.96.0.40" {
+			t.Fatalf("gateway address = %v %v", a, err)
+		}
+	})
+
+	t.Run("no egress gateway: none in the driver", func(t *testing.T) {
+		got := withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
+		cfg := podModeConfig(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		d, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg))
+		if err != nil || got.Egress != nil || d.NetRulesEnabled() {
+			t.Fatalf("wireKubepod = %v, egress %+v", err, got.Egress)
+		}
+	})
 
 	t.Run("refusals", func(t *testing.T) {
 		withSeams(t, func() (*kubepod.Client, error) { return nil, errors.New("not in a pod") })

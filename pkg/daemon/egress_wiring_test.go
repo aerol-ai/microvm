@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,6 +38,29 @@ func TestWireEgressGatewaySkips(t *testing.T) {
 		{EgressFQDNEnabled: true, ContainerPrivileged: true},
 	} {
 		wireEgressGateway(context.Background(), cfg, nil, nil, log, nil)
+	}
+}
+
+// TestWirePodEgressGateway: a pod-mode worker wires the gateway client only
+// with the gateway's Service set, and hands it no bridges.
+func TestWirePodEgressGateway(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := podModeConfig(t)
+	cfg.EgressFQDNEnabled = true
+	svc := newTestServiceForWiring(t, cfg)
+	wireEgressGateway(context.Background(), cfg, svc, nil, log, nil)
+	// Not wired: the gateway is reported off, not unreachable.
+	if err := svc.EnsureEgressGatewayReady(context.Background()); err == nil || !strings.Contains(err.Error(), "disabled on this node") {
+		t.Fatalf("pod mode without the gateway's Service: %v", err)
+	}
+	cfg.Kubepod.EgressService = "aerolvm-egress.aerolvm.svc"
+	cfg.EgressGatewaySocket = filepath.Join(t.TempDir(), "gw.sock")
+	svc = newTestServiceForWiring(t, cfg)
+	wireEgressGateway(context.Background(), cfg, svc, nil, log, nil)
+	// Wired: it is asked, at the socket, which nothing serves here.
+	err := svc.EnsureEgressGatewayReady(context.Background())
+	if err == nil || strings.Contains(err.Error(), "disabled on this node") {
+		t.Fatalf("pod mode with the gateway's Service: %v, want the socket dialed", err)
 	}
 }
 

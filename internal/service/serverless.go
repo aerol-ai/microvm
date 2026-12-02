@@ -229,7 +229,13 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 		s.consumeExpectedStop(id)
 		return nil, err
 	}
-	if err := rt.Stop(ctx, s.runtimeRef(sandbox)); err != nil {
+	// A pod's address goes back to the cluster with the pod: the kubepod
+	// driver detaches it from the egress gateway first (egress_pod.go).
+	stopCtx := ctx
+	if isPodSandbox(sandbox) {
+		stopCtx = s.gatewayReleaserCtx(ctx, sandbox, false)
+	}
+	if err := rt.Stop(stopCtx, s.runtimeRef(sandbox)); err != nil {
 		// Stop failed → drop the expectation so a later involuntary
 		// exit is correctly classified rather than masked.
 		s.consumeExpectedStop(id)

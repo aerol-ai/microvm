@@ -463,9 +463,10 @@ func isGatewayMode(sb *models.Sandbox) bool {
 	return err == nil && pol.GatewayMode()
 }
 
-// egressSpecFor builds the gateway Spec for a gateway-mode sandbox.
+// egressSpecFor builds the gateway Spec for a gateway-mode sandbox, and for
+// every pod-mode sandbox whose egress the gateway holds (egress_pod.go).
 func (s *Service) egressSpecFor(sb *models.Sandbox, held bool) (egress.Spec, bool) {
-	if !isGatewayMode(sb) {
+	if !s.gatewayRouted(sb) {
 		return egress.Spec{}, false
 	}
 	ip, err := netip.ParseAddr(sb.ContainerIP)
@@ -557,8 +558,9 @@ func (s *Service) liftDriverBlock(ctx context.Context, sb *models.Sandbox, cr ru
 	}
 	stages.mark(attachStageRelease)
 	// The driver's block-all DROP has done its job; quota and real block-all
-	// keep their own DROPs (applyNetworkQuotaState, NetworkBlockAll).
-	if !sb.NetworkBlockAll && !sb.NetworkQuotaExceeded {
+	// keep their own DROPs (applyNetworkQuotaState, NetworkBlockAll). A pod
+	// (cr nil) has no DROP: the gateway refused its address until now.
+	if cr != nil && !sb.NetworkBlockAll && !sb.NetworkQuotaExceeded {
 		if err := cr.ClearNetworkBlockEgress(sb.ContainerIP); err != nil {
 			return fmt.Errorf("lift driver block after egress attach: %w", err)
 		}
@@ -746,7 +748,7 @@ func (s *Service) retryUnappliedPolicies(ctx context.Context) {
 // talks to the gateway: to attach it, or to detach an attachment a partial
 // apply may have left.
 func (s *Service) needsGateway(ctx context.Context, sb *models.Sandbox) bool {
-	if isGatewayMode(sb) {
+	if s.gatewayRouted(sb) {
 		return true
 	}
 	inst, _, err := s.installedEgress(ctx, sb)
@@ -831,7 +833,7 @@ func (s *Service) detachSandboxEgress(ctx context.Context, sb *models.Sandbox, i
 // be left from a transition that didn't finish. Unknown counts as yes; a
 // detach of a sandbox the gateway doesn't have is a no-op.
 func (s *Service) mayBeAttached(ctx context.Context, sb *models.Sandbox) bool {
-	if isGatewayMode(sb) {
+	if s.gatewayRouted(sb) {
 		return true
 	}
 	inst, _, err := s.installedEgress(ctx, sb)
@@ -976,7 +978,7 @@ func (s *Service) EgressStatus(ctx context.Context, sb *models.Sandbox) string {
 	if s.sandboxNetRulesOff(sb) {
 		return EgressStatusUnenforced
 	}
-	gw := models.RuntimeUsesEgressGateway(sb.Runtime) && isGatewayMode(sb)
+	gw := models.RuntimeUsesEgressGateway(sb.Runtime) && s.gatewayRouted(sb)
 	if st, err := s.store.GetEgressState(ctx, sb.ID); err == nil && st.HoldReason != "" {
 		switch st.HoldReason {
 		case egressHoldUnavailable, egressHoldLayoutLost, egressHoldProfileUnavailable:
@@ -1080,10 +1082,10 @@ func (s *Service) onEgressLayoutLost(ctx context.Context) {
 		return
 	}
 	for _, sb := range rows {
-		if sb.Status != models.SandboxStatusStarted || !isGatewayMode(sb) {
+		if sb.Status != models.SandboxStatusStarted || !s.gatewayRouted(sb) {
 			continue
 		}
-		if cr, err := s.containerRuntimeForSandbox(sb); err == nil {
+		if cr, ok := s.egressRuntimeFor(sb); ok {
 			s.holdSandboxEgress(ctx, sb, cr, egressHoldLayoutLost)
 		}
 	}
@@ -1092,10 +1094,10 @@ func (s *Service) onEgressLayoutLost(ctx context.Context) {
 		return
 	}
 	for _, sb := range rows {
-		if sb.Status != models.SandboxStatusStarted || !isGatewayMode(sb) {
+		if sb.Status != models.SandboxStatusStarted || !s.gatewayRouted(sb) {
 			continue
 		}
-		if cr, err := s.containerRuntimeForSandbox(sb); err == nil {
+		if cr, ok := s.egressRuntimeFor(sb); ok {
 			if err := s.attachSandboxEgress(ctx, sb, cr); err != nil {
 				s.logger.Warn("egress: re-attach after table loss failed; sandbox stays held", "sandbox_id", sb.ID, "error", err)
 			}
@@ -1157,8 +1159,8 @@ func (s *Service) reconcileSandboxEgress(ctx context.Context, sb *models.Sandbox
 	if err != nil || !slices.Contains(gatewayHolds, st.HoldReason) {
 		return
 	}
-	cr, err := s.containerRuntimeForSandbox(sb)
-	if err != nil {
+	cr, ok := s.egressRuntimeFor(sb)
+	if !ok {
 		return
 	}
 	if err := s.attachSandboxEgress(ctx, sb, cr); err != nil {

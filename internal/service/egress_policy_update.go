@@ -175,6 +175,17 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 	if hasBinariesRule(next.NetworkEgressRules) && (s.isIsolateSandbox(old) || old.Runtime == models.RuntimeGvisor) {
 		return nil, unsupportedBinaries(old.Runtime)
 	}
+	if isPodSandbox(old) {
+		if err := podEgressUnsupported(&models.CreateSandboxRequest{NetworkEgressRules: next.NetworkEgressRules}); err != nil {
+			return nil, err
+		}
+		// Every policy but block-all is the gateway's to hold.
+		if s.podGateway() && !next.NetworkBlockAll {
+			if err := s.requireEgressGateway(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if containerRT && hasInspectRule(next.NetworkEgressRules) {
 		st, err := s.store.GetEgressState(ctx, id)
 		if err != nil {
@@ -326,11 +337,15 @@ func (s *Service) installedEgress(ctx context.Context, sb *models.Sandbox) (stor
 
 // installedOf is the host enforcement sb's policy installs on a container:
 // a gateway attachment, or one CIDR rule set, or only the block-all DROP
-// (which is the policy swap's own block, and needs no record).
+// (which is the policy swap's own block, and needs no record). A pod's is
+// a gateway attachment unless it is block-all (egress_pod.go): it has no
+// host rules.
 func installedOf(sb *models.Sandbox) store.InstalledEgress {
 	switch {
-	case isGatewayMode(sb):
+	case isGatewayMode(sb), isPodSandbox(sb) && !sb.NetworkBlockAll:
 		return store.InstalledEgress{Gateway: true}
+	case isPodSandbox(sb):
+		return store.InstalledEgress{}
 	case !sb.NetworkBlockAll && (len(sb.NetworkAllowOut) > 0 || len(sb.NetworkDenyOut) > 0):
 		return store.InstalledEgress{CIDR: []store.CIDRRules{{Allow: sb.NetworkAllowOut, Deny: sb.NetworkDenyOut}}}
 	}
@@ -475,6 +490,18 @@ func (s *Service) clearHoldRecord(ctx context.Context, id string, allowed ...str
 // and Start reads the stored row.
 func (s *Service) applyPolicyTransition(ctx context.Context, old *models.Sandbox, inst store.InstalledEgress, next *models.Sandbox) (bool, error) {
 	switch {
+	case isPodSandbox(old):
+		// A pod has only the gateway's enforcement (egress_pod.go); a
+		// stopped one has none, and its start attaches the stored policy.
+		// Without the gateway nothing enforces a pod's policy, and the
+		// only change let through is one that clears it.
+		if next.Status != models.SandboxStatusStarted {
+			return false, nil
+		}
+		if !s.podGateway() {
+			return true, nil
+		}
+		return true, s.applyPodPolicy(ctx, next)
 	case s.isWasmSandbox(old):
 		return true, s.applyWasmPolicy(ctx, next)
 	case s.isIsolateSandbox(old):
