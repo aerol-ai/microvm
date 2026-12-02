@@ -5,11 +5,13 @@ package main
 import (
 	"bufio"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -129,6 +131,21 @@ func TestDial(t *testing.T) {
 		if line, err := bufio.NewReader(host).ReadString('\n'); err != nil || line != "ping\n" {
 			t.Errorf("host read %q, %v", line, err)
 		}
+		// The connection's deadlines work: a host that says nothing cannot
+		// hold a read.
+		if err := c.SetDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+			t.Fatalf("SetDeadline = %v: the connection is not polled", err)
+		}
+		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("a read past the deadline = %v, want ErrDeadlineExceeded", err)
+		}
+	})
+	t.Run("a socket that cannot be made non-blocking is closed", func(t *testing.T) {
+		swap(t, &sysSocket, func(int, int, int) (int, error) { return 1 << 20, nil })
+		swap(t, &sysConnect, func(int, *sockaddrVM) error { return nil })
+		if _, err := (&linuxSystem{}).dial(); !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("dial = %v, want EBADF", err)
+		}
 	})
 	t.Run("no vsock", func(t *testing.T) {
 		swap(t, &sysSocket, func(int, int, int) (int, error) { return -1, syscall.EAFNOSUPPORT })
@@ -238,5 +255,215 @@ func TestLinuxSystem(t *testing.T) {
 	swap(t, &sysReboot, func(c int) error { cmd = c; return syscall.EPERM })
 	if err := s.powerOff(); !errors.Is(err, syscall.EPERM) || cmd != syscall.LINUX_REBOOT_CMD_POWER_OFF {
 		t.Errorf("powerOff = %v with command %#x, want EPERM with power off", err, cmd)
+	}
+}
+
+func TestLinks(t *testing.T) {
+	swap(t, &sysInterfaces, func() ([]net.Interface, error) {
+		return []net.Interface{{Index: 1, Name: "lo"}, {Index: 2, Name: "eth0", HardwareAddr: net.HardwareAddr{2, 0, 0, 0, 0, 3}}}, nil
+	})
+	got, err := (&linuxSystem{}).links()
+	if err != nil || len(got) != 2 || got[1] != (link{name: "eth0", index: 2, mac: "02:00:00:00:00:03"}) || got[0].name != "lo" {
+		t.Fatalf("links = %+v, %v", got, err)
+	}
+	swap(t, &sysInterfaces, func() ([]net.Interface, error) { return nil, syscall.EPERM })
+	if _, err := (&linuxSystem{}).links(); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("links = %v, want EPERM", err)
+	}
+}
+
+func TestNetlink(t *testing.T) {
+	t.Run("the kernel answers a request with its acknowledgement", func(t *testing.T) {
+		// Setting the loopback up: done already, so harmless; as root in a
+		// container it is acknowledged, elsewhere refused with EPERM. Either
+		// way the kernel's answer comes back and parses.
+		ifaces, err := net.Interfaces()
+		if err != nil {
+			t.Skip(err)
+		}
+		lo := 0
+		for _, i := range ifaces {
+			if i.Flags&net.FlagLoopback != 0 {
+				lo = i.Index
+			}
+		}
+		if lo == 0 {
+			t.Skip("no loopback")
+		}
+		resp, err := (&linuxSystem{}).netlink(linkUpRequest(lo, 41))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := parseAck(resp, 41); err != nil && !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("parseAck = %v, want nil or EPERM", err)
+		}
+	})
+	t.Run("no netlink socket", func(t *testing.T) {
+		swap(t, &netlinkRoute, 31) // NETLINK protocol 31 does not exist
+		if _, err := (&linuxSystem{}).netlink(linkUpRequest(1, 1)); err == nil || !strings.Contains(err.Error(), "netlink socket") {
+			t.Fatalf("netlink = %v", err)
+		}
+	})
+	t.Run("a socket that is not netlink cannot send", func(t *testing.T) {
+		swap(t, &sysSocket, func(int, int, int) (int, error) { return syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0) })
+		if _, err := (&linuxSystem{}).netlink(linkUpRequest(1, 1)); err == nil || !strings.Contains(err.Error(), "netlink send") {
+			t.Fatalf("netlink = %v", err)
+		}
+	})
+}
+
+func TestMountRoot(t *testing.T) {
+	dir := t.TempDir()
+	swap(t, &newRoot, filepath.Join(dir, "newroot"))
+	var got []string
+	swap(t, &sysMount, func(source, target, fstype string, flags uintptr, data string) error {
+		got = append(got, source, target, fstype)
+		if flags != 0 || data != "" {
+			t.Errorf("mount flags %#x data %q: want read-write, no options", flags, data)
+		}
+		return syscall.ENOENT
+	})
+	err := (&linuxSystem{}).mountRoot("vdb")
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mountRoot = %v, want the mount's ENOENT (not there yet)", err)
+	}
+	if strings.Join(got, " ") != "/dev/vdb "+newRoot+" ext4" {
+		t.Errorf("mounted %v", got)
+	}
+	if fi, err := os.Stat(newRoot); err != nil || !fi.IsDir() {
+		t.Errorf("no %s: %v", newRoot, err)
+	}
+	// Again: the folder is there already.
+	if err := (&linuxSystem{}).mountRoot("vdb"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("second mountRoot = %v", err)
+	}
+	swap(t, &newRoot, filepath.Join(dir, "newroot", "a", "b"))
+	if err := (&linuxSystem{}).mountRoot("vda"); err == nil || errors.Is(err, os.ErrExist) {
+		t.Fatalf("mountRoot with no parent folder = %v", err)
+	}
+}
+
+func TestWriteFile(t *testing.T) {
+	dir := t.TempDir()
+	swap(t, &newRoot, dir)
+	s := &linuxSystem{}
+	// The image's own file by that name is a symbolic link: replaced, not
+	// followed.
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "etc", "toolboxd.env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeFile("/etc/toolboxd.env", []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(filepath.Join(dir, "etc", "toolboxd.env"))
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("written file: %v, %v", fi, err)
+	}
+	if raw, _ := os.ReadFile(outside); string(raw) != "keep" {
+		t.Errorf("the link's target was written: %q", raw)
+	}
+	// A folder the image lacks is made.
+	if err := s.writeFile("/new/dir/f", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("a parent that is a file", func(t *testing.T) {
+		if err := s.writeFile("/etc/toolboxd.env/x", nil, 0o600); err == nil {
+			t.Fatal("wrote under a file")
+		}
+	})
+	t.Run("the old file cannot be removed", func(t *testing.T) {
+		swap(t, &sysRemove, func(string) error { return syscall.EBUSY })
+		if err := s.writeFile("/etc/toolboxd.env", nil, 0o600); !errors.Is(err, syscall.EBUSY) {
+			t.Fatalf("writeFile = %v", err)
+		}
+	})
+	t.Run("the file cannot be made", func(t *testing.T) {
+		swap(t, &sysOpenFile, func(name string, flag int, perm os.FileMode) (*os.File, error) {
+			if flag&syscall.O_NOFOLLOW == 0 || flag&os.O_EXCL == 0 {
+				t.Errorf("opened %s with %#x: want O_EXCL and O_NOFOLLOW", name, flag)
+			}
+			return nil, syscall.EROFS
+		})
+		if err := s.writeFile("/etc/toolboxd.env", nil, 0o600); !errors.Is(err, syscall.EROFS) {
+			t.Fatalf("writeFile = %v", err)
+		}
+	})
+	t.Run("the write fails", func(t *testing.T) {
+		swap(t, &sysOpenFile, func(name string, flag int, perm os.FileMode) (*os.File, error) {
+			return os.Open(outside) // read-only: the write fails
+		})
+		if err := s.writeFile("/etc/toolboxd.env", []byte("x"), 0o600); err == nil {
+			t.Fatal("writeFile succeeded on a read-only file")
+		}
+	})
+}
+
+func TestSwitchRoot(t *testing.T) {
+	dir := t.TempDir()
+	swap(t, &newRoot, dir)
+	var calls []string
+	fail := map[string]error{}
+	swap(t, &sysMount, func(source, target, fstype string, flags uintptr, data string) error {
+		if flags != syscall.MS_MOVE {
+			t.Errorf("mount %s on %s with %#x, want MS_MOVE", source, target, flags)
+		}
+		calls = append(calls, "move "+source+" "+target)
+		return fail["move "+source]
+	})
+	swap(t, &sysUnmount, func(target string, flags int) error {
+		if flags != syscall.MNT_DETACH {
+			t.Errorf("unmount %s with %#x", target, flags)
+		}
+		calls = append(calls, "umount "+target)
+		return syscall.EINVAL // ignored
+	})
+	swap(t, &sysRemove, func(name string) error { calls = append(calls, "rm "+name); return nil })
+	swap(t, &sysChdir, func(path string) error { calls = append(calls, "cd "+path); return fail["cd "+path] })
+	swap(t, &sysChroot, func(path string) error { calls = append(calls, "chroot "+path); return fail["chroot"] })
+	if err := (&linuxSystem{}).switchRoot(); err != nil {
+		t.Fatal(err)
+	}
+	want := "move /dev " + dir + "/dev,umount /proc,umount /sys,rm /init,cd " + dir + ",move . /,chroot .,cd /"
+	if got := strings.Join(calls, ","); got != want {
+		t.Errorf("calls\n got %s\nwant %s", got, want)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "dev")); err != nil || !fi.IsDir() {
+		t.Errorf("no dev folder in the new root: %v", err)
+	}
+	for _, step := range []string{"move /dev", "cd " + dir, "move .", "chroot"} {
+		t.Run("fails at "+step, func(t *testing.T) {
+			calls, fail = nil, map[string]error{step: syscall.EINVAL}
+			if err := (&linuxSystem{}).switchRoot(); !errors.Is(err, syscall.EINVAL) {
+				t.Fatalf("switchRoot = %v", err)
+			}
+		})
+	}
+	t.Run("no dev folder can be made", func(t *testing.T) {
+		file := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(file, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		swap(t, &newRoot, file)
+		if err := (&linuxSystem{}).switchRoot(); err == nil {
+			t.Fatal("switchRoot under a file succeeded")
+		}
+	})
+}
+
+func TestExec(t *testing.T) {
+	var got []string
+	swap(t, &sysExec, func(path string, argv, env []string) error {
+		got = append(append([]string{path}, argv...), env...)
+		return syscall.ENOENT
+	})
+	if err := (&linuxSystem{}).exec("/x", []string{"x"}, []string{"A=1"}); !errors.Is(err, syscall.ENOENT) || strings.Join(got, " ") != "/x x A=1" {
+		t.Fatalf("exec = %v with %v", err, got)
 	}
 }
