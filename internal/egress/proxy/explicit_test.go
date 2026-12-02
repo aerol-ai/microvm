@@ -595,3 +595,22 @@ func TestDialReason(t *testing.T) {
 		}
 	}
 }
+
+// A CONNECT after a plain request on the same connection is refused: a
+// tunnel needs a connection of its own.
+func TestExplicitConnectAfterAPlainRequest(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("files.example"), Config{})
+	r.dialer.resolve["files.example"] = "198.51.100.10"
+	r.dialer.backend["files.example"] = httpBackend(t)
+	c, br, _ := rawRequest(t, r.addr, "GET http://files.example/ HTTP/1.1\r\nHost: files.example\r\n\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("first request: %v %v", resp, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	fmt.Fprintf(c, "CONNECT files.example:443 HTTP/1.1\r\nHost: files.example:443\r\n\r\n")
+	resp, err = http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != 400 {
+		t.Fatalf("CONNECT second = %v %v, want 400", resp, err)
+	}
+}

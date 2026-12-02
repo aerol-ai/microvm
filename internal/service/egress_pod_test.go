@@ -656,3 +656,42 @@ func TestPodEgressLayoutLossRecovers(t *testing.T) {
 		t.Fatalf("after recovery: %+v %v block %v", spec, ok, gw.blockOf(sb.ID))
 	}
 }
+
+// The early attach as a gate: no address reported, nothing to wait for; a
+// caller that gives up stops waiting; a pod the runtime made at another
+// address than it reported fails the create (and needs no DROP: the
+// gateway refuses the address it does not know).
+func TestEarlyAttachGateEdges(t *testing.T) {
+	svc, _, _ := newPodGatewayService(t, true)
+	e := svc.newEarlyEgressAttach(context.Background(), nil, models.Sandbox{ID: "sb-edge", Engine: models.ContainerEngineKubepod})
+	e.AddressReady(context.Background())
+	e.mu.Lock()
+	e.done = make(chan struct{})
+	e.ip = "10.244.9.1"
+	e.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.AddressReady(ctx)
+	if _, err := e.finish(&models.Sandbox{ID: "sb-edge", ContainerIP: "10.244.9.2"}); !errors.Is(err, errEgressAddressMismatch) {
+		t.Fatalf("finish at another address = %v", err)
+	}
+}
+
+// A pod PUT needs the gateway; and without pod egress nothing enforces a
+// pod's policy, so only a change that clears it gets through.
+func TestPodPolicyUpdateWithoutAGateway(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := newPodGatewayService(t, true)
+	sb, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetEgressGateway(nil, nil)
+	if _, err := svc.UpdateNetworkPolicy(ctx, sb.ID, models.NetworkPolicyRequest{NetworkAllowOut: []string{"pypi.org"}}); !errors.Is(err, models.ErrRuntimeNotImplemented) {
+		t.Fatalf("a pod PUT with no gateway client = %v, want 501", err)
+	}
+	svc.cfg.Kubepod.EgressService = ""
+	if _, err := svc.UpdateNetworkPolicy(ctx, sb.ID, models.NetworkPolicyRequest{}); err != nil {
+		t.Fatalf("clearing a pod's policy with no gateway: %v", err)
+	}
+}
