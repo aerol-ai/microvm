@@ -21,7 +21,17 @@ var operatorPoll = 10 * time.Second
 // fromOperatorFile builds the dial guard and the upstream chain from path
 // (tests; the gateway itself watches the file, fromOperator).
 func fromOperatorFile(path string) (egresspolicy.DialGuard, *egresspolicy.Upstream, error) {
-	return fromOperator(path, operator.NewWatcher(path, nil, nil))
+	return fromOperator(path, operator.NewWatcher(path, nil, nil), false)
+}
+
+// guardOf is the dial guard op gives this gateway: the container gateway's,
+// or in explicit mode (pod mode) the strict one, which no tenant rule
+// widens into a private range (operator.PodGuard).
+func guardOf(op *operator.Operator, explicit bool) egresspolicy.DialGuard {
+	if explicit {
+		return op.PodGuard()
+	}
+	return op.Guard()
 }
 
 // fromOperator builds the dial guard and the upstream chain from the watched
@@ -31,11 +41,11 @@ func fromOperatorFile(path string) (egresspolicy.DialGuard, *egresspolicy.Upstre
 // upstream proxy; a file that is missing or invalid at start, or an upstream
 // whose credentials can't be read, stops the gateway rather than running it
 // without them.
-func fromOperator(path string, w *operator.Watcher) (egresspolicy.DialGuard, *egresspolicy.Upstream, error) {
+func fromOperator(path string, w *operator.Watcher, explicit bool) (egresspolicy.DialGuard, *egresspolicy.Upstream, error) {
 	if path == "" {
 		// No file: the guard and the kernel floor still hold the cloud
 		// metadata endpoints.
-		return (*operator.Operator)(nil).Guard(), nil, nil
+		return guardOf(nil, explicit), nil, nil
 	}
 	if err := w.BootError(); err != nil {
 		return egresspolicy.DialGuard{}, nil, err
@@ -48,7 +58,7 @@ func fromOperator(path string, w *operator.Watcher) (egresspolicy.DialGuard, *eg
 	if err != nil {
 		return egresspolicy.DialGuard{}, nil, err
 	}
-	return op.Guard(), up, nil
+	return guardOf(op, explicit), up, nil
 }
 
 // reloadOnHUP reloads the operator file on SIGHUP.

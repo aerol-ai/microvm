@@ -41,6 +41,9 @@ type File struct {
 		Suffixes []string `yaml:"suffixes"`
 		CIDRs    []string `yaml:"cidrs"`
 		Isolate  bool     `yaml:"isolate"`
+		// PodMode applies the zone to pod-mode sandboxes too, whose
+		// gateway is otherwise strict (PodGuard).
+		PodMode bool `yaml:"pod_mode"`
 	} `yaml:"internal_zone"`
 	DefaultPolicy struct {
 		Mode     string   `yaml:"mode"`
@@ -271,6 +274,20 @@ func (o *Operator) IsolateGuard() egresspolicy.DialGuard {
 		return egresspolicy.DialGuard{Strict: true, DenyFloor: o.DenyFloor()}
 	}
 	return egresspolicy.DialGuard{Strict: true, Zone: o.zone, ZoneInStrict: o.file.InternalZone.Isolate, DenyFloor: o.DenyFloor()}
+}
+
+// PodGuard is the pod-mode egress gateway's guard (plans/security-gaps-m1-m4.md
+// §6.3): strict, as isolate's is. The gateway dials for a pod from the
+// worker pod, which reaches the cluster's private network (the API server,
+// every node, pod and Service, the VPC) with the worker's own network
+// identity, so a tenant's allow CIDR never opens a private range there. The
+// internal zone applies only with the explicit internal_zone.pod_mode
+// opt-in.
+func (o *Operator) PodGuard() egresspolicy.DialGuard {
+	if o == nil {
+		return egresspolicy.DialGuard{Strict: true, DenyFloor: o.DenyFloor()}
+	}
+	return egresspolicy.DialGuard{Strict: true, Zone: o.zone, ZoneInStrict: o.file.InternalZone.PodMode, DenyFloor: o.DenyFloor()}
 }
 
 // DenyFloor returns the always-dropped CIDRs: the operator's deny_cidrs, the

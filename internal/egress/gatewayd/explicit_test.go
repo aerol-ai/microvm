@@ -18,6 +18,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/aerol-ai/microvm/internal/egress"
+	"github.com/aerol-ai/microvm/internal/egress/operator"
 )
 
 // startExplicit starts a pod-mode gateway: no kernel table, its proxy and DNS
@@ -255,5 +256,58 @@ func TestRunExplicitNeedsNoKernel(t *testing.T) {
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("an explicit gateway must run without the kernel table: %v", err)
+	}
+}
+
+// A pod-mode gateway is strict: a tenant's allow CIDR over a cluster range
+// never opens it, because the gateway dials from the worker pod, inside
+// the cluster's private network. Through Run (the operator-file path), and
+// through New and an operator reload with a guard that is not strict.
+func TestExplicitGatewayRefusesPrivateRangesWhateverTheRules(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sockDir, _ := os.MkdirTemp("", "egx")
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	cfg := Config{
+		SocketPath: filepath.Join(sockDir, "gw.sock"), StateDir: t.TempDir(),
+		DNSPort: freePort(t), ProxyPort: freePort(t), DNSQPS: 10, DNSUpstreams: []string{"127.0.0.1:1"},
+		HeartbeatInterval: time.Hour, FlowReadInterval: time.Hour, SnapshotDebounce: time.Hour,
+		AuditBuffer: 10, LearnMax: 8, Explicit: true, ListenAddr: lo,
+	}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil))) }()
+	r := &running{client: egress.NewClient(cfg.SocketPath), cfg: cfg}
+	defer r.client.Close()
+	waitListening(t, r)
+	if err := r.client.Attach(ctx, egress.Spec{ID: "sb-pod", IP: lo, AllowOut: []string{"10.96.0.0/12", "203.0.113.0/24"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"10.96.0.1:443", "10.96.0.10:53", "10.100.4.2:10250"} {
+		if code := proxyConnect(t, cfg.ProxyPort, target); code != 403 {
+			t.Errorf("CONNECT %s with a tenant CIDR over it = %d, want 403", target, code)
+		}
+	}
+	cancel()
+	<-done
+
+	// New with a guard that is not strict, and a reload of the same.
+	r2 := startExplicit(t, t.TempDir())
+	waitListening(t, r2)
+	op, err := operator.Parse([]byte("version: 1\ninternal_zone:\n  suffixes: [corp.internal]\n  cidrs: [10.0.0.0/8]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.d.SetOperator(op)
+	if err := r2.client.Attach(context.Background(), egress.Spec{ID: "sb-pod", IP: lo, AllowOut: []string{"10.96.0.0/12"}}); err != nil {
+		t.Fatal(err)
+	}
+	if code := proxyConnect(t, r2.cfg.ProxyPort, "10.96.0.1:443"); code != 403 {
+		t.Fatalf("after a reload = %d, want 403", code)
+	}
+}
+
+func TestGuardOf(t *testing.T) {
+	if guardOf(nil, false).Strict || !guardOf(nil, true).Strict {
+		t.Fatal("the container gateway's guard is not strict; the pod-mode one is")
 	}
 }

@@ -614,3 +614,30 @@ func TestExplicitConnectAfterAPlainRequest(t *testing.T) {
 		t.Fatalf("CONNECT second = %v %v, want 400", resp, err)
 	}
 }
+
+// Review regression: the strict guard pod mode's gateway runs with refuses a
+// private address a tenant's allow CIDR covers; the container gateway's
+// guard would dial it (so the case is not vacuous).
+func TestExplicitStrictGuardRefusesTenantPrivateRanges(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		guard egresspolicy.DialGuard
+		want  int
+	}{
+		{"container gateway's guard", egresspolicy.DialGuard{}, 200},
+		{"pod mode's strict guard", egresspolicy.DialGuard{Strict: true}, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newExplicitRig(t, allowSpec("10.96.0.0/12"), Config{Guard: tc.guard})
+			r.dialer.backend["10.96.0.1"] = echoBackend(t)
+			if _, _, code := connect(t, r.addr, "10.96.0.1:443"); code != tc.want {
+				t.Fatalf("CONNECT 10.96.0.1:443 = %d, want %d", code, tc.want)
+			}
+			if tc.want == 403 {
+				if d := r.last(); d.Reason != ReasonBlockedIP {
+					t.Fatalf("decision = %+v", d)
+				}
+			}
+		})
+	}
+}

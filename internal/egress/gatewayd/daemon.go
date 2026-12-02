@@ -110,6 +110,13 @@ func New(cfg Config, deps Deps, log *slog.Logger) (*Daemon, error) {
 		started:      time.Now().UTC(),
 		seenRejected: map[egress.Elem]time.Time{},
 	}
+	if cfg.Explicit {
+		// Pod mode: the gateway dials from the worker pod, into the
+		// cluster's private network, so no tenant rule may open a private
+		// range here (operator.PodGuard). Forced here as well, so no
+		// caller can build an explicit gateway without it.
+		deps.Guard.Strict = true
+	}
 	d.floor, d.upstream = deps.Guard.DenyFloor, deps.Upstream
 	d.gw = egress.New(egress.Options{
 		Backend:    deps.Backend,
@@ -273,7 +280,7 @@ func (d *Daemon) denyFloor() []netip.Prefix {
 // refuses are closed. An upstream chain that can't be built (unreadable
 // credentials) keeps the previous one, as sandboxd does for isolate.
 func (d *Daemon) SetOperator(op *operator.Operator) {
-	guard := op.Guard()
+	guard := guardOf(op, d.cfg.Explicit)
 	d.opMu.Lock()
 	up, err := op.UpstreamDialer()
 	if err != nil {
@@ -293,7 +300,7 @@ func (d *Daemon) SetOperator(op *operator.Operator) {
 // the extra floor at each dial; this rewrites the node-wide set and closes
 // proxied connections into an address now on the floor.
 func (d *Daemon) RefreshFloor(op *operator.Operator) {
-	guard := op.Guard()
+	guard := guardOf(op, d.cfg.Explicit)
 	d.opMu.Lock()
 	d.floor = guard.DenyFloor
 	up := d.upstream
@@ -305,6 +312,9 @@ func (d *Daemon) RefreshFloor(op *operator.Operator) {
 // applyGuard gives the DNS filter and the proxy guard and up, rewrites the
 // node-wide deny floor and closes the proxied connections guard refuses.
 func (d *Daemon) applyGuard(guard egresspolicy.DialGuard, up *egresspolicy.Upstream) int {
+	if d.cfg.Explicit {
+		guard.Strict = true
+	}
 	d.dns.SetOperator(guard, up)
 	d.px.SetOperator(guard, up)
 	nw := d.gw.NodeWideState()

@@ -40,7 +40,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 			d.SetOperator(op)
 		}
 	})
-	guard, upstream, err := fromOperator(cfg.OperatorFile, w)
+	guard, upstream, err := fromOperator(cfg.OperatorFile, w, cfg.Explicit)
 	if err != nil {
 		return err
 	}
