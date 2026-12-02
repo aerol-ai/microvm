@@ -1,0 +1,597 @@
+package proxy
+
+import (
+	"bufio"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/egress"
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
+)
+
+// newExplicitRig serves ServeExplicit with spec attached at peer; a spec
+// with no ID attaches nothing (an unknown source).
+func newExplicitRig(t *testing.T, spec egress.Spec, cfg Config) *rig {
+	t.Helper()
+	gw := egress.New(egress.Options{Backend: egress.NewMemBackend()})
+	if err := gw.Bootstrap(); err != nil {
+		t.Fatal(err)
+	}
+	if spec.ID != "" {
+		spec.IP = peer
+		if err := gw.Attach(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &rig{gw: gw, dialer: &fakeDialer{resolve: map[string]string{}, backend: map[string]string{}}}
+	cfg.Dialer = r.dialer
+	cfg.OriginalDst = func(net.Conn) (netip.AddrPort, error) {
+		return netip.AddrPort{}, errors.New("an explicit proxy has no original destination")
+	}
+	r.proxy = New(gw, func(d Decision) {
+		r.mu.Lock()
+		r.decisions = append(r.decisions, d)
+		r.mu.Unlock()
+	}, cfg)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = r.proxy.ServeExplicit(ln) }()
+	r.addr = ln.Addr().String()
+	return r
+}
+
+// viaProxy is an HTTP client that uses the rig as its proxy, as a program
+// in a pod-mode sandbox does from HTTP_PROXY and HTTPS_PROXY.
+func viaProxy(r *rig) *http.Client {
+	u := &url.URL{Scheme: "http", Host: r.addr}
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(u),
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // test backend's own certificate
+		},
+	}
+}
+
+func get(c *http.Client, u string) (int, string, error) {
+	resp, err := c.Get(u)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b), nil
+}
+
+// connect sends a raw CONNECT and returns the connection and the status
+// line's code.
+func connect(t *testing.T, addr, target string) (net.Conn, *bufio.Reader, int) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("CONNECT %s: %v", target, err)
+	}
+	return c, br, resp.StatusCode
+}
+
+func TestExplicitHTTPSAllowedThroughConnect(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("pypi.org"), Config{})
+	r.dialer.resolve["pypi.org"] = "151.101.0.223"
+	r.dialer.backend["pypi.org"] = tlsBackend(t)
+	code, body, err := get(viaProxy(r), "https://pypi.org/simple/")
+	if err != nil || code != 200 || body != "secure-ok" {
+		t.Fatalf("allowed https: %d %q %v", code, body, err)
+	}
+	if d := r.last(); !d.Allowed || d.Host != "pypi.org" || d.Port != 443 || d.Rule != "pypi.org" || d.SandboxID != "sb" {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+func TestExplicitHTTPSRefusedHost(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("pypi.org"), Config{})
+	r.dialer.resolve["evil.example"] = "198.51.100.9"
+	r.dialer.backend["evil.example"] = tlsBackend(t)
+	_, _, err := get(viaProxy(r), "https://evil.example/")
+	if err == nil || !strings.Contains(err.Error(), "Forbidden") {
+		t.Fatalf("refused https err = %v, want a 403 on CONNECT", err)
+	}
+	if d := r.last(); d.Allowed || d.Reason != ReasonHostNotAllowed || d.Host != "evil.example" {
+		t.Fatalf("decision = %+v", d)
+	}
+	r.dialer.mu.Lock()
+	defer r.dialer.mu.Unlock()
+	if len(r.dialer.dialed) != 0 {
+		t.Fatalf("a refused CONNECT dialed %v", r.dialer.dialed)
+	}
+}
+
+// The hello must name the host the CONNECT named: a tunnel opened for an
+// allowed name cannot carry a hello for another one.
+func TestExplicitConnectHelloMustMatch(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("pypi.org"), Config{HelloTimeout: time.Second})
+	r.dialer.resolve["pypi.org"] = "151.101.0.223"
+	r.dialer.backend["pypi.org"] = tlsBackend(t)
+	c, _, code := connect(t, r.addr, "pypi.org:443")
+	if code != 200 {
+		t.Fatalf("CONNECT pypi.org:443 = %d", code)
+	}
+	err := tls.Client(c, &tls.Config{ServerName: "evil.example", InsecureSkipVerify: true}).Handshake() //nolint:gosec // test
+	if err == nil || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("mismatched hello err = %v, want access_denied", err)
+	}
+	if d := r.last(); d.Allowed || d.Reason != ReasonSNINotAllowed {
+		t.Fatalf("decision = %+v", d)
+	}
+	// Bytes that are not a TLS hello are refused the same way.
+	c2, _, code := connect(t, r.addr, "pypi.org:443")
+	if code != 200 {
+		t.Fatalf("CONNECT = %d", code)
+	}
+	_, _ = c2.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
+	buf := make([]byte, 8)
+	n, _ := c2.Read(buf)
+	if n == 0 || buf[0] != 0x15 {
+		t.Fatalf("non-TLS in a :443 tunnel must get an alert record, got %x", buf[:n])
+	}
+}
+
+func TestExplicitPlainHTTP(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("files.example", "api.example:8080"), Config{})
+	r.dialer.resolve["files.example"] = "198.51.100.10"
+	r.dialer.backend["files.example"] = httpBackend(t)
+	r.dialer.resolve["api.example"] = "198.51.100.11"
+	r.dialer.backend["api.example"] = httpBackend(t)
+	c := viaProxy(r)
+	code, body, err := get(c, "http://files.example/a")
+	if err != nil || code != 200 || !strings.Contains(body, "plain-ok host=files.example") {
+		t.Fatalf("allowed http: %d %q %v", code, body, err)
+	}
+	code, body, err = get(c, "http://api.example:8080/v1")
+	if err != nil || code != 200 || !strings.Contains(body, "host=api.example:8080") {
+		t.Fatalf("host:port rule over http: %d %q %v", code, body, err)
+	}
+	if d := r.last(); !d.Allowed || d.Port != 8080 || d.Rule != "api.example:8080" {
+		t.Fatalf("decision = %+v", d)
+	}
+	code, _, err = get(c, "http://files.example:8080/a")
+	if err != nil || code != 403 {
+		t.Fatalf("a bare host rule must not open 8080: %d %v", code, err)
+	}
+	code, _, err = get(c, "http://evil.example/")
+	if err != nil || code != 403 {
+		t.Fatalf("refused http: %d %v", code, err)
+	}
+	if d := r.last(); d.Allowed || d.Reason != ReasonHostNotAllowed || d.Host != "evil.example" {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+// The URL decides, not the Host header: the request is decided and sent on
+// the URL's host, and the proxy's own headers never leave the gateway.
+func TestExplicitPlainHTTPURLDecides(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("files.example"), Config{})
+	r.dialer.resolve["files.example"] = "198.51.100.10"
+	seen := make(chan http.Header, 1)
+	backend := httpBackendFunc(t, func(w http.ResponseWriter, req *http.Request) {
+		seen <- req.Header.Clone()
+		_, _ = io.WriteString(w, "host="+req.Host)
+	})
+	r.dialer.backend["files.example"] = backend
+	c, br, _ := rawRequest(t, r.addr, "GET http://files.example/x HTTP/1.1\r\nHost: evil.example\r\nProxy-Authorization: Basic eDp5\r\nProxy-Connection: keep-alive\r\n\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = c.Close()
+	if resp.StatusCode != 200 || string(b) != "host=files.example" {
+		t.Fatalf("got %d %q, want the URL's host", resp.StatusCode, b)
+	}
+	h := <-seen
+	if h.Get("Proxy-Authorization") != "" || h.Get("Proxy-Connection") != "" {
+		t.Fatalf("proxy headers reached the server: %v", h)
+	}
+}
+
+func TestExplicitBadRequests(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("files.example"), Config{HelloTimeout: time.Second})
+	for _, tc := range []struct {
+		name, raw string
+		want      int
+	}{
+		{"origin form", "GET /x HTTP/1.1\r\nHost: files.example\r\n\r\n", 400},
+		{"https url", "GET https://files.example/ HTTP/1.1\r\nHost: files.example\r\n\r\n", 400},
+		{"connect without port", "CONNECT files.example HTTP/1.1\r\nHost: files.example\r\n\r\n", 400},
+		{"connect port zero", "CONNECT files.example:0 HTTP/1.1\r\nHost: files.example:0\r\n\r\n", 400},
+		{"not http", "\x16\x03\x01\x00\x05hello\r\n\r\n", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, br, _ := rawRequest(t, r.addr, tc.raw)
+			defer c.Close()
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil || resp.StatusCode != tc.want {
+				t.Fatalf("got %v %v, want %d", resp, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestExplicitConnectOtherPorts(t *testing.T) {
+	echo := echoBackend(t)
+	r := newExplicitRig(t, allowSpec("git.example:22", "pypi.org", "198.51.100.0/24"), Config{})
+	r.dialer.resolve["git.example"] = "203.0.113.20"
+	r.dialer.backend["git.example"] = echo
+	r.dialer.resolve["pypi.org"] = "151.101.0.223"
+	r.dialer.backend["pypi.org"] = echo
+	r.dialer.backend["198.51.100.4"] = echo
+
+	c, br, code := connect(t, r.addr, "git.example:22")
+	if code != 200 {
+		t.Fatalf("CONNECT git.example:22 = %d", code)
+	}
+	if got := roundTrip(t, c, br, "ssh-hello"); got != "ssh-hello" {
+		t.Fatalf("echo through the tunnel = %q", got)
+	}
+	if d := r.last(); !d.Allowed || d.Port != 22 || d.Rule != "git.example:22" {
+		t.Fatalf("decision = %+v", d)
+	}
+	// A bare host rule admits 80 and 443 only.
+	if _, _, code := connect(t, r.addr, "pypi.org:22"); code != 403 {
+		t.Fatalf("CONNECT pypi.org:22 = %d, want 403", code)
+	}
+	// An address an allow CIDR covers, on any port.
+	c, br, code = connect(t, r.addr, "198.51.100.4:5432")
+	if code != 200 {
+		t.Fatalf("CONNECT to an allowed CIDR = %d", code)
+	}
+	if got := roundTrip(t, c, br, "pg"); got != "pg" {
+		t.Fatalf("echo = %q", got)
+	}
+	if _, _, code := connect(t, r.addr, "203.0.113.20:5432"); code != 403 {
+		t.Fatalf("CONNECT to an address no CIDR allows = %d, want 403", code)
+	}
+}
+
+// A name no rule allows is dialed when the policy has allow CIDRs, and the
+// guard admits it only at an address one of them covers: what nft does for
+// a redirected sandbox's flow to an allowed CIDR.
+func TestExplicitConnectByAddress(t *testing.T) {
+	echo := echoBackend(t)
+	r := newExplicitRig(t, allowSpec("pypi.org", "198.51.100.0/24"), Config{})
+	r.dialer.resolve["inside.example"] = "198.51.100.30"
+	r.dialer.backend["inside.example"] = echo
+	r.dialer.resolve["outside.example"] = "203.0.113.30"
+	r.dialer.backend["outside.example"] = echo
+	c, br, code := connect(t, r.addr, "inside.example:443")
+	if code != 200 {
+		t.Fatalf("CONNECT to a name inside an allowed CIDR = %d", code)
+	}
+	if got := roundTrip(t, c, br, "raw"); got != "raw" {
+		t.Fatalf("echo = %q", got)
+	}
+	if _, _, code := connect(t, r.addr, "outside.example:443"); code != 403 {
+		t.Fatalf("CONNECT to a name outside every allowed CIDR = %d, want 403", code)
+	}
+	if d := r.last(); d.Reason != ReasonBlockedIP {
+		t.Fatalf("decision = %+v, want blocked_ip from the guard", d)
+	}
+}
+
+func TestExplicitConnectPlainHTTPTunnel(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("files.example"), Config{})
+	r.dialer.resolve["files.example"] = "198.51.100.10"
+	r.dialer.backend["files.example"] = httpBackend(t)
+	c, br, code := connect(t, r.addr, "files.example:80")
+	if code != 200 {
+		t.Fatalf("CONNECT files.example:80 = %d", code)
+	}
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: files.example\r\n\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("allowed Host in the tunnel: %v %v", resp, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	// Each request is decided on its own Host.
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+	resp, err = http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 403 {
+		t.Fatalf("another Host in the same tunnel: %v %v", resp, err)
+	}
+}
+
+func TestExplicitRefusesWhatItCannotHold(t *testing.T) {
+	spec := allowSpec("pypi.org", "api.example")
+	spec.Rules = []egresspolicy.RuleSpec{
+		{Host: "pypi.org", Ports: []uint16{443}, Binaries: []string{"/usr/bin/pip"}},
+		{Host: "api.example", Ports: []uint16{443}, Methods: []string{"GET"}, Inspect: true},
+	}
+	r := newExplicitRig(t, spec, Config{})
+	if _, _, code := connect(t, r.addr, "pypi.org:443"); code != 403 {
+		t.Fatalf("a per-binary rule's host = %d, want 403", code)
+	}
+	if d := r.last(); d.Reason != ReasonBinaryUnknown {
+		t.Fatalf("decision = %+v", d)
+	}
+	if _, _, code := connect(t, r.addr, "api.example:443"); code != 403 {
+		t.Fatalf("a method rule's host = %d, want 403", code)
+	}
+	if d := r.last(); d.Reason != ReasonRuleDenied {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+// A method and path rule on plain HTTP is held request by request, in a
+// :80 tunnel as in a plain proxy request.
+func TestExplicitHoldsPlainHTTPRules(t *testing.T) {
+	spec := allowSpec("files.example")
+	spec.Rules = []egresspolicy.RuleSpec{{Host: "files.example", Methods: []string{"GET"}, Paths: []string{"/pub/**"}}}
+	r := newExplicitRig(t, spec, Config{})
+	r.dialer.resolve["files.example"] = "198.51.100.10"
+	r.dialer.backend["files.example"] = httpBackend(t)
+	c := viaProxy(r)
+	if code, _, err := get(c, "http://files.example/pub/a"); err != nil || code != 200 {
+		t.Fatalf("a request the rule allows: %d %v", code, err)
+	}
+	if code, _, err := get(c, "http://files.example/private"); err != nil || code != 403 {
+		t.Fatalf("a request the rule does not allow: %d %v", code, err)
+	}
+	tc, br, code := connect(t, r.addr, "files.example:80")
+	if code != 200 {
+		t.Fatalf("CONNECT files.example:80 = %d", code)
+	}
+	fmt.Fprintf(tc, "GET /private HTTP/1.1\r\nHost: files.example\r\n\r\n")
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != 403 {
+		t.Fatalf("a request the rule does not allow, in a :80 tunnel: %v %v", resp, err)
+	}
+	if d := r.last(); d.Reason != ReasonRuleDenied {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+func TestExplicitUnknownBlockedAndCapped(t *testing.T) {
+	unknown := newExplicitRig(t, egress.Spec{}, Config{})
+	if _, _, code := connect(t, unknown.addr, "pypi.org:443"); code != 403 {
+		t.Fatalf("unknown source = %d, want 403", code)
+	}
+	if d := unknown.last(); d.Reason != ReasonUnknownSource {
+		t.Fatalf("decision = %+v", d)
+	}
+
+	r := newExplicitRig(t, allowSpec("git.example:22"), Config{MaxConnsPerSandbox: 1})
+	echo := echoBackend(t)
+	r.dialer.resolve["git.example"] = "203.0.113.20"
+	r.dialer.backend["git.example"] = echo
+	c, br, code := connect(t, r.addr, "git.example:22")
+	if code != 200 {
+		t.Fatalf("first CONNECT = %d", code)
+	}
+	if got := roundTrip(t, c, br, "x"); got != "x" {
+		t.Fatalf("echo = %q", got)
+	}
+	if _, _, code := connect(t, r.addr, "git.example:22"); code != 429 {
+		t.Fatalf("over the cap = %d, want 429", code)
+	}
+	if err := r.gw.SetBlocked("sb", egress.BlockHold, true); err != nil {
+		t.Fatal(err)
+	}
+	// The block closes the open tunnel and refuses the next one.
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("a block must close the open tunnel")
+	}
+	waitActive(t, r.proxy, 0)
+	if _, _, code := connect(t, r.addr, "git.example:22"); code != 403 {
+		t.Fatalf("blocked = %d, want 403", code)
+	}
+	if d := r.last(); d.Reason != ReasonBlocked {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+func TestExplicitLearnMode(t *testing.T) {
+	r := newExplicitRig(t, egress.Spec{ID: "sb", Learn: true}, Config{})
+	r.dialer.resolve["new.example"] = "198.51.100.8"
+	r.dialer.backend["new.example"] = tlsBackend(t)
+	if code, body, err := get(viaProxy(r), "https://new.example/"); err != nil || code != 200 || body != "secure-ok" {
+		t.Fatalf("learn mode: %d %q %v", code, body, err)
+	}
+	if d := r.last(); !d.Allowed || d.Mode != egress.ModeLearn {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+func TestExplicitDialFailure(t *testing.T) {
+	r := newExplicitRig(t, allowSpec("git.example:22", "pypi.org"), Config{})
+	r.dialer.resolve["git.example"] = "203.0.113.20" // no backend: the dial fails
+	if _, _, code := connect(t, r.addr, "git.example:22"); code != 502 {
+		t.Fatalf("a failed dial = %d, want 502", code)
+	}
+	if d := r.last(); d.Reason != ReasonDialFailed {
+		t.Fatalf("decision = %+v", d)
+	}
+	r.dialer.resolve["pypi.org"] = "151.101.0.223" // no backend either
+	c, _, code := connect(t, r.addr, "pypi.org:443")
+	if code != 200 {
+		t.Fatalf("CONNECT = %d", code)
+	}
+	err := tls.Client(c, &tls.Config{ServerName: "pypi.org", InsecureSkipVerify: true}).Handshake() //nolint:gosec // test
+	if err == nil || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("a failed :443 dial err = %v, want access_denied", err)
+	}
+}
+
+func TestExplicitTargets(t *testing.T) {
+	for _, tc := range []struct {
+		host     string
+		wantHost string
+		wantPort uint16
+		ok       bool
+	}{
+		{"pypi.org:443", "pypi.org", 443, true},
+		{"PyPI.org.:22", "pypi.org", 22, true},
+		{"[2001:db8::1]:443", "2001:db8::1", 443, true},
+		{"pypi.org", "", 0, false},
+		{"pypi.org:http", "", 0, false},
+		{":443", "", 0, false},
+	} {
+		h, p, ok := connectTarget(&http.Request{Host: tc.host})
+		if h != tc.wantHost || p != tc.wantPort || ok != tc.ok {
+			t.Errorf("connectTarget(%q) = %q %d %v", tc.host, h, p, ok)
+		}
+	}
+	for _, tc := range []struct {
+		raw      string
+		wantHost string
+		wantPort uint16
+		ok       bool
+	}{
+		{"http://files.example/x", "files.example", 80, true},
+		{"http://Files.Example.:8080/x", "files.example", 8080, true},
+		{"https://files.example/x", "", 0, false},
+		{"/x", "", 0, false},
+		{"http://files.example:0/", "", 0, false},
+	} {
+		u, _ := url.Parse(tc.raw)
+		h, p, ok := absoluteTarget(&http.Request{URL: u})
+		if h != tc.wantHost || p != tc.wantPort || ok != tc.ok {
+			t.Errorf("absoluteTarget(%q) = %q %d %v", tc.raw, h, p, ok)
+		}
+	}
+	if _, _, ok := absoluteTarget(&http.Request{}); ok {
+		t.Error("a request with no URL has no target")
+	}
+}
+
+// --- helpers ---
+
+func rawRequest(t *testing.T, addr, raw string) (net.Conn, *bufio.Reader, error) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.WriteString(c, raw)
+	return c, bufio.NewReader(c), err
+}
+
+func roundTrip(t *testing.T, c net.Conn, br *bufio.Reader, msg string) string {
+	t.Helper()
+	if _, err := io.WriteString(c, msg); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(br, buf); err != nil {
+		t.Fatal(err)
+	}
+	return string(buf)
+}
+
+func echoBackend(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(c, c); _ = c.Close() }()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func httpBackendFunc(t *testing.T, h http.HandlerFunc) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String()
+}
+
+func waitActive(t *testing.T, p *Proxy, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for p.Active() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("active = %d, want %d", p.Active(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// scriptedListener returns its errors in turn, then net.ErrClosed.
+type scriptedListener struct {
+	net.Listener
+	errs []error
+}
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "accept timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+func (l *scriptedListener) Accept() (net.Conn, error) {
+	if len(l.errs) == 0 {
+		return nil, net.ErrClosed
+	}
+	err := l.errs[0]
+	l.errs = l.errs[1:]
+	return nil, err
+}
+
+// ServeExplicit keeps serving past a timeout, stops cleanly on a closed
+// listener, and returns any other accept error.
+func TestServeExplicitAcceptErrors(t *testing.T) {
+	p := New(egress.New(egress.Options{Backend: egress.NewMemBackend()}), nil, Config{})
+	if err := p.ServeExplicit(&scriptedListener{errs: []error{timeoutErr{}}}); err != nil {
+		t.Fatalf("a timeout then a close = %v, want nil", err)
+	}
+	boom := errors.New("too many open files")
+	if err := p.ServeExplicit(&scriptedListener{errs: []error{boom}}); !errors.Is(err, boom) {
+		t.Fatalf("an accept failure = %v, want it returned", err)
+	}
+}
+
+func TestDialReason(t *testing.T) {
+	for err, want := range map[error]string{
+		&egresspolicy.DialError{Addr: "10.0.0.1", Reason: egresspolicy.DialReasonPrivate}: ReasonBlockedIP,
+		fmt.Errorf("x: %w", egresspolicy.ErrUpstreamProxy):                                ReasonUpstreamProxy,
+		errors.New("connection refused"):                                                  ReasonDialFailed,
+	} {
+		if got := dialReason(err); got != want {
+			t.Errorf("dialReason(%v) = %s, want %s", err, got, want)
+		}
+	}
+}

@@ -7,6 +7,7 @@ package gatewayd
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -54,7 +55,25 @@ type Config struct {
 	// turns tracing on for both processes and gateway spans join sandboxd's
 	// traces (P1-15).
 	Traces observability.OTELTracesConfig
+	// Explicit runs the gateway with no kernel table, for pod mode
+	// (plans/security-gaps-m1-m4.md §6.3, SB_EGRESS_GATEWAY_MODE=explicit).
+	// There no firewall redirects anything: each sandbox pod names the
+	// proxy itself (toolboxd sets HTTP_PROXY) and the sandbox namespace's
+	// NetworkPolicy lets it reach nothing else, so the proxy and the DNS
+	// filter, deciding in memory, are the whole of the enforcement. The
+	// gateway then needs no rights at all: no NET_ADMIN, no low port.
+	Explicit bool
+	// ListenAddr is where an explicit gateway's proxy and DNS filter
+	// listen (SB_EGRESS_LISTEN_ADDR): every IPv4 address by default, since
+	// sandbox pods reach it through a Service.
+	ListenAddr netip.Addr
 }
+
+// Gateway modes (SB_EGRESS_GATEWAY_MODE).
+const (
+	ModeTransparent = "transparent"
+	ModeExplicit    = "explicit"
+)
 
 // Defaults.
 const (
@@ -157,6 +176,24 @@ func FromEnv() (Config, error) {
 	}
 	if cfg.DNSPort == cfg.ProxyPort {
 		return cfg, fmt.Errorf("SB_EGRESS_DNS_PORT and SB_EGRESS_PROXY_PORT must differ")
+	}
+	switch mode := strings.ToLower(strings.TrimSpace(os.Getenv("SB_EGRESS_GATEWAY_MODE"))); mode {
+	case "", ModeTransparent:
+	case ModeExplicit:
+		cfg.Explicit = true
+		// No per-binary rules: the gateway cannot see a pod's processes,
+		// and a flow such a rule covers is refused instead.
+		cfg.ProcidSocket = ""
+		cfg.ListenAddr = netip.IPv4Unspecified()
+		if v := strings.TrimSpace(os.Getenv("SB_EGRESS_LISTEN_ADDR")); v != "" {
+			a, err := netip.ParseAddr(v)
+			if err != nil || !a.Is4() {
+				return cfg, fmt.Errorf("SB_EGRESS_LISTEN_ADDR: want an IPv4 address, got %q", v)
+			}
+			cfg.ListenAddr = a
+		}
+	default:
+		return cfg, fmt.Errorf("SB_EGRESS_GATEWAY_MODE: want %s or %s, got %q", ModeTransparent, ModeExplicit, mode)
 	}
 	return cfg, nil
 }

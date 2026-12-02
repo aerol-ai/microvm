@@ -132,7 +132,11 @@ func New(cfg Config, deps Deps, log *slog.Logger) (*Daemon, error) {
 		InspectMaxBody: cfg.InspectMaxBody,
 		Identify:       identifier(cfg.ProcidSocket),
 	})
-	d.lns = newBridgeListeners(cfg.DNSPort, cfg.ProxyPort, dns.HandlerFunc(d.serveDNS), d.serveProxy, deps.Listen, log)
+	serve := d.serveProxy
+	if cfg.Explicit {
+		serve = d.serveExplicitProxy
+	}
+	d.lns = newBridgeListeners(cfg.DNSPort, cfg.ProxyPort, dns.HandlerFunc(d.serveDNS), serve, deps.Listen, log)
 	d.srv = egress.NewServer(d.gw, egress.ServerHooks{
 		SetBridges:     d.setBridges,
 		Probe:          d.probe,
@@ -229,7 +233,7 @@ func (d *Daemon) restore() error {
 	if err := d.gw.Restore(snap.Specs); err != nil {
 		return err
 	}
-	if len(snap.Bridges) > 0 {
+	if len(snap.Bridges) > 0 && !d.cfg.Explicit {
 		if err := d.lns.Set(snap.Bridges); err != nil {
 			d.log.Warn("egress: rebind snapshot bridges", "error", err)
 		}
@@ -239,8 +243,12 @@ func (d *Daemon) restore() error {
 }
 
 func (d *Daemon) setBridges(bridges []egress.Bridge) error {
-	if err := d.lns.Set(bridges); err != nil {
-		return err
+	// An explicit gateway listens on its own address, set once in Serve:
+	// it has no bridges to bind (sandboxd sends none in pod mode).
+	if !d.cfg.Explicit {
+		if err := d.lns.Set(bridges); err != nil {
+			return err
+		}
 	}
 	nw := d.gw.NodeWideState()
 	nw.Subnets = nil
@@ -347,6 +355,16 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 		wg.Add(1)
 		go func(f func(context.Context)) { defer wg.Done(); f(loopCtx) }(loop)
 	}
+	if d.cfg.Explicit {
+		// Bound before sandboxd can connect, so a Ready it reads names
+		// them; a failed bind ends the gateway (and its pod restarts it).
+		if err := d.lns.Set([]egress.Bridge{{Name: "explicit", GatewayIP: d.cfg.ListenAddr}}); err != nil {
+			stopLoops()
+			wg.Wait()
+			_ = ln.Close()
+			return fmt.Errorf("egress gateway: explicit listeners: %w", err)
+		}
+	}
 	errc := make(chan error, 1)
 	go func() { errc <- d.srv.Serve(ln) }()
 	var err error
@@ -371,6 +389,12 @@ func (d *Daemon) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		d.noteProbe(a.IP, true)
 	}
 	d.dns.ServeDNS(w, r)
+}
+
+// serveExplicitProxy serves the explicit proxy (pod mode): sandboxes send
+// CONNECT and absolute-URL requests, and there is no self-test probe.
+func (d *Daemon) serveExplicitProxy(ln net.Listener) {
+	_ = d.px.ServeExplicit(ln)
 }
 
 // serveProxy wraps the proxy listener so probe connections are noted.
