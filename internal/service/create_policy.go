@@ -182,3 +182,12 @@ func noteNonRootRefusal(err *error) {
 		createPolicyDenied.Add(pe.Rule, 1)
 	}
 }
+
+// NonRootRequired reports whether the create policy in force makes every
+// create of runtime refuse to run as root (require_non_root): pod mode's
+// warm pool parks its pinned images that way, so their pods match the
+// creates they are for.
+func (s *Service) NonRootRequired(runtime string) bool {
+	p, err := s.createPolicy()
+	return err == nil && p.RequireNonRoot() && runsContainer(runtime)
+}

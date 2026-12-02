@@ -255,8 +255,9 @@ func (s *Service) syncEgressGatewayLocked(ctx context.Context) (err error) {
 	if err == nil {
 		// A gateway that restarted since the token refuses it (another
 		// process's write numbers order nothing here): the Sync fails and
-		// the supervisor runs a new one (review 4 finding 3).
-		err = gw.Sync(ctx, specs, tok)
+		// the supervisor runs a new one (review 4 finding 3). The warm
+		// pool's parked pods go in shut (egress_pod_park.go).
+		err = gw.Sync(ctx, append(specs, s.parkedEgressSpecs()...), tok)
 	}
 	if err == nil {
 		err = s.retryPendingBlocks(ctx)
@@ -383,8 +384,16 @@ func (s *Service) localEgressSpecs(ctx context.Context) ([]egress.Spec, error) {
 	}
 	var specs []egress.Spec
 	started := map[string]netip.Addr{}
+	holders := s.podAddressHolders()
 	for _, sb := range rows {
 		if sb.Status != models.SandboxStatusStarted || sb.ContainerIP == "" {
+			continue
+		}
+		if podAddressTaken(sb, holders) {
+			// A stale row: its pod is gone and the address another pod's
+			// (egress_pod_park.go). Reconcile settles the row.
+			s.logger.Warn("egress: a stored pod sandbox's address is another pod's now; left out of the gateway's state",
+				"sandbox_id", sb.ID, "ip", sb.ContainerIP, "holder", holders[sb.ContainerIP])
 			continue
 		}
 		if ip, err := netip.ParseAddr(sb.ContainerIP); err == nil {
@@ -523,6 +532,10 @@ func (s *Service) attachGateway(ctx context.Context, sb *models.Sandbox, stages 
 	spec, ok := s.egressSpecFor(sb, held)
 	if !ok {
 		return false, held, nil
+	}
+	if podAddressTaken(sb, s.podAddressHolders()) {
+		// A stale row must not take over a pod's address (egress_pod_park.go).
+		return false, held, fmt.Errorf("%w: sandbox %s at %s", errPodAddressTaken, sb.ID, sb.ContainerIP)
 	}
 	spec.Secrets = s.egressSecrets(ctx, sb)
 	spec.Pid = s.egressPid(ctx, sb)
