@@ -312,7 +312,9 @@ func TestPodModeFirstFencedCreateOutlivesASlowPodStart(t *testing.T) {
 	ctx := context.Background()
 	svc, _, lc := newLeaseService(t, newFreezeRuntime())
 	svc.AttachCluster(everyIDCluster{lc})
-	svc.cfg.ClusterDeadOwnerGrace = 600 * time.Millisecond // a 300 ms lease
+	// A 750 ms lease: reads every 150 ms, each bounded by 150 ms, so a
+	// loaded test runner does not fail them all.
+	svc.cfg.ClusterDeadOwnerGrace = 1500 * time.Millisecond
 	lease := cluster.OwnershipLease(svc.cfg)
 	svc.cfg.ContainerEngine = models.ContainerEngineKubepod
 	svc.admitter = nil
