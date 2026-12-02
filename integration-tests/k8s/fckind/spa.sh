@@ -27,8 +27,15 @@ proof_spa() {
   say "cpu runtime over the bench: $(spa_cpu_delta "$cpu0r" "$(spa_cpu "$k" $pod runtime)")"
   # The first warm spawn that failed, in short.
   $k logs $pod -c agent 2>&1 | grep -m1 'vmm pool: spawn failed' | grep -o 'error=.*' | cut -c1-400 | sed 's/^/FCK   warm spawn: /'
-  [ "$rc" = 0 ] || spa_agent_log "$k" $pod
-  if [ "$rc" = 0 ]; then say "RESULT PASS: SP-A in the worker pod"; else say "RESULT FAIL: SP-A in the worker pod"; fi
+  spa_cgroup "$k" $pod
+  # 3: the only verdicts not PASS were checks skipped as asked (0 cycles);
+  # nothing failed, so no agent log.
+  [ "$rc" = 0 ] || [ "$rc" = 3 ] || spa_agent_log "$k" $pod
+  case $rc in
+    0) say "RESULT PASS: SP-A in the worker pod" ;;
+    3) say "RESULT SKIPPED: SP-A in the worker pod ran with a check skipped as asked; read each VERDICT line" ;;
+    *) say "RESULT FAIL: SP-A in the worker pod" ;;
+  esac
   [ -z "$agent_b" ] || spa_pass_b "$k" $pod
 }
 
@@ -66,7 +73,9 @@ spa_restart() {
 # --warm-only: the worker's state is new, so a small base phase makes its
 # template first). Every line it prints starts "FCK SPA B agent_cpu=<n>"
 # or "FCK SPA-POD B": evidence for the CPU-limit question, which
-# verdict.py never grades (it reads "FCK SPA VERDICT" lines).
+# verdict.py never grades (it reads "FCK SPA VERDICT" lines). Its Job gets
+# 20 minutes, not spa-pod.sh's 90: a B pass that hangs must not run past
+# the machine's power-off and cost the A pass its verdict.
 spa_pass_b() {
   local k="$1" pod="$2" tag="SPA B agent_cpu=$agent_b" c0a c0r
   if ! helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values \
@@ -78,7 +87,7 @@ spa_pass_b() {
   c0a=$(spa_cpu "$k" "$pod" agent) c0r=$(spa_cpu "$k" "$pod" runtime)
   KUBECTL="kubectl --context kind-aerolvm" bash integration-tests/k8s/m2/spa-pod.sh --api http://aerolvm.aerolvm:21212 \
     --token aerolvm/aerolvm-api-token/SB_PAT_TOKEN --leg pod-m8i-b --depth 4 --samples "$samples" --cycles 0 --idle-cycles 0 \
-    --warm-only 1 --namespace aerolvm-spa-b 2>&1 | sed -u -e "s/^SPA-POD /SPA-POD B /" -e "s/^SPA /$tag /" -e 's/^/FCK /'
+    --warm-only 1 --namespace aerolvm-spa-b --timeout-min 20 2>&1 | sed -u -e "s/^SPA-POD /SPA-POD B /" -e "s/^SPA /$tag /" -e 's/^/FCK /'
   say "$tag: cpu agent over the bench: $(spa_cpu_delta "$c0a" "$(spa_cpu "$k" "$pod" agent)")"
   say "$tag: cpu runtime over the bench: $(spa_cpu_delta "$c0r" "$(spa_cpu "$k" "$pod" runtime)")"
 }
@@ -91,17 +100,19 @@ spa_pass_b() {
 # worker.agent.resources (500m by default), a host install not at all: the
 # warm claim's untimed part was ~46 ms in a pod and ~9 ms on a host (M2
 # (a), m2a-pod-1202), and throttling is the first thing to rule in or out.
+# The container's own group is the one directory named for its ID: the
+# runtime container's has groups under it (supervisor/, sandboxes/), whose
+# cpu.stat a search by path could take instead.
 spa_cpu() {
   local k="$1" pod="$2" c="$3" id
   id=$($k get pod "$pod" -o jsonpath="{.status.containerStatuses[?(@.name==\"$c\")].containerID}" 2>/dev/null)
   id=${id#*://}
   [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || { echo unknown; return; }
   docker exec "${SPA_KIND_NODE:-aerolvm-control-plane}" sh -c '
-    f=$(find /sys/fs/cgroup -path "*$1*" -name cpu.stat 2>/dev/null | head -1)
-    [ -n "$f" ] || { echo unknown; exit 0; }
-    d=${f%/cpu.stat}
+    d=$(find /sys/fs/cgroup -type d -name "*$1*" -print -quit 2>/dev/null)
+    [ -n "$d" ] && [ -f "$d/cpu.stat" ] || { echo unknown; exit 0; }
     printf "max=%s " "$(tr " " / <"$d/cpu.max")"
-    grep -E "^(usage_usec|nr_periods|nr_throttled|throttled_usec) " "$f" | tr " " = | tr "\n" " "
+    grep -E "^(usage_usec|nr_periods|nr_throttled|throttled_usec) " "$d/cpu.stat" | tr " " = | tr "\n" " "
     echo' sh "$id" 2>/dev/null || echo unknown
 }
 
@@ -141,4 +152,24 @@ spa_agent_log() {
     grep -F -- "$pat" "$log" | head -2 | cut -c1-300 | sed 's/^/FCK   /'
   done
   rm -f "$log"
+}
+
+# spa_cgroup prints, after the bench, what a VM's move between cgroups costs
+# depends on (a warm claim moves its VM from the slot's group to the
+# sandbox's): the cgroup2 mount on the kind node and in the worker pod
+# (without favordynmods, each write to cgroup.procs waits out an RCU grace
+# period), and the VMs' cgroup in the pod: its groups, the VM processes in
+# them, and the live and dying groups under it (cgroup.stat).
+spa_cgroup() {
+  local k="$1" pod="$2" line
+  line=$(docker exec aerolvm-control-plane awk '$5 == "/sys/fs/cgroup"' /proc/self/mountinfo 2>&1 | head -1)
+  say "cgroup2 on the node: ${line:-not found}; favordynmods: $(grep -q favordynmods <<<"$line" && echo on || echo off)"
+  line=$($k exec "$pod" -c agent -- cat /proc/self/mountinfo 2>&1 | awk '$5 == "/sys/fs/cgroup"' | head -1)
+  say "cgroup2 in the pod: ${line:-not found}"
+  # shellcheck disable=SC2016 # expanded by the pod's shell
+  $k exec "$pod" -c agent -- sh -c 'for d in $(find /sys/fs/cgroup -maxdepth 6 -type d -name aerolvm-vmm 2>/dev/null); do
+      n=0; p=0
+      for c in "$d"/*/; do [ -f "${c}cgroup.procs" ] || continue; n=$((n+1)); p=$((p+$(wc -l <"${c}cgroup.procs"))); done
+      echo "$d: $n groups, $p VM processes, $(grep -E "^nr_(dying_)?descendants" "$d/cgroup.stat" | tr "\n" " ")"
+    done' 2>&1 | head -4 | sed 's/^/FCK   VMs cgroup after the bench: /'
 }
