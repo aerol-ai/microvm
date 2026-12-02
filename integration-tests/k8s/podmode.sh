@@ -384,9 +384,9 @@ a="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' https://$allowed_
 # gateway connects from inside it.
 kube_api="$(k -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')"
 code="$(policy '{"network_allow_out":["'"$allowed_host"'","10.96.0.0/12","10.244.0.0/16"]}')"
-a="$(probe "curl -sk -m 20 -o /dev/null https://$kube_api/version 2>&1; echo rc=\$?")"
-b="$(probe "curl -sS -m 20 -o /dev/null http://$worker_ip:21212/ready 2>&1; echo rc=\$?")"
-[[ "$code" == 200 ]] && grep -q 403 <<<"$a" && grep -q 403 <<<"$b"
+a="$(probe "curl -sSk -m 20 -o /dev/null https://$kube_api/version 2>&1; echo rc=\$?")"
+b="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' http://$worker_ip:21212/ready 2>&1")"
+[[ "$code" == 200 ]] && grep -q 'response 403' <<<"$a" && grep -q 'code=403' <<<"$b"
 step "rules that list the cluster's ranges still reach neither the API server ($kube_api) nor the worker ($worker_ip)" $? "$a | $b"
 code="$(policy '{"network_allow_out":["'"$allowed_host"'"]}')"
 
