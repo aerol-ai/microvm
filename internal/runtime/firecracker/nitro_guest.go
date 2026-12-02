@@ -92,10 +92,13 @@ const (
 	// guestBootBase, guestBootRate and guestBootMax bound BOOT's answer: the
 	// guest encrypts and formats its disk, then reads and unpacks the whole
 	// image drive, so the wait grows with the drive: a minute, plus a
-	// second for every 8 MiB of it, at most 15 minutes.
+	// second for every 2 MiB of it, at most 30 minutes. The guest's unpack
+	// ran at about 15 MiB/s of gzip layer on a laptop (146 MB of files from
+	// a 38 MB layer in 2.3 s); the bound leaves room for a guest several
+	// times slower, since it only ends a guest that hangs.
 	guestBootBase = time.Minute
-	guestBootRate = 8 << 20
-	guestBootMax  = 15 * time.Minute
+	guestBootRate = 2 << 20
+	guestBootMax  = 30 * time.Minute
 	// guestInitMaxLine bounds a line from the init: a DOC line is the
 	// longest (the NSM's answer is at most 12 KiB, base64 makes it 16).
 	guestInitMaxLine = 64 << 10

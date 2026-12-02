@@ -107,9 +107,9 @@ func TestBuildConfidentialDisks(t *testing.T) {
 func TestGuestBootTimeout(t *testing.T) {
 	for size, want := range map[int64]time.Duration{
 		0:         time.Minute,
-		64 << 20:  time.Minute + 8*time.Second,
-		1 << 40:   15 * time.Minute,
-		800 << 20: time.Minute + 100*time.Second,
+		64 << 20:  time.Minute + 32*time.Second,
+		1 << 40:   30 * time.Minute,
+		800 << 20: time.Minute + 400*time.Second,
 	} {
 		if got := guestBootTimeout(size); got != want {
 			t.Errorf("guestBootTimeout(%d) = %s, want %s", size, got, want)
