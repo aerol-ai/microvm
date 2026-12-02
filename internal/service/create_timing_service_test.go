@@ -44,6 +44,27 @@ func TestCreateSandboxRecordsPersistStage(t *testing.T) {
 	}
 }
 
+// The Firecracker create path records svc_persist too: its store writes
+// and read back are not hidden in the gap between the driver's stages and
+// the create's total (M2 (a), run m2a-pod-1202: create 119.1 ms against
+// fc_driver 111.3 ms).
+func TestFirecrackerCreateRecordsPersistStage(t *testing.T) {
+	svc, _, rt := newPolicyHarness(t)
+	svc.cfg.EnableFirecracker = true
+	svc.admitter = nil
+	svc.SetFirecrackerRuntime(rt)
+	ctx, timing := createtiming.With(context.Background())
+	if _, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}); err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	for _, st := range timing.Stages() {
+		if st.Name == "svc_persist" {
+			return
+		}
+	}
+	t.Fatalf("stages = %+v, want svc_persist recorded", timing.Stages())
+}
+
 // The pending-image-GC refresh is deferred off the response path but must
 // still land: a create for an image with a pending GC row eventually pushes
 // its deadline forward.

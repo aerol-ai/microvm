@@ -28,8 +28,12 @@
 #
 # Settings: AEROL_BUILD_REF (default HEAD), AEROL_PYTHON (a python whose
 # boto3 can send CpuOptions.NestedVirtualization; the AWS CLI 2.27 cannot),
-# M2_SPA_SAMPLES (20), M2_SPA_CYCLES (40), M2_SPA_IDLE_CYCLES (20),
-# M2_PRICE_<TYPE> (cost.py).
+# M2_SPA_SAMPLES (20), M2_SPA_CYCLES (40), M2_SPA_IDLE_CYCLES (20); 0 and 0
+# cycles skip pause/resume (its verdict is SKIPPED, and a leg with a
+# skipped check is not go), M2_SPA_AGENT_CPU_B (pod-m8i only, empty: off;
+# for example 2: a second warm pass with the agent at that many CPUs,
+# printed as "FCK SPA B ..." evidence lines, never graded), M2_PRICE_<TYPE>
+# (cost.py).
 #
 # Results: integration-tests/k8s/.state/<run>/ (report.txt, <leg>.txt, and
 # <leg>-results.tgz from each bench leg). Go (plan §4.2): warm create p50
@@ -41,16 +45,19 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$here/lib.sh"
 
-usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
 
 run="m2-spa-$(date -u +%m%d%H%M)"
 ceiling=10
 m2_parse_flags "$@"
 legs="${legs_arg:-bench-m8i,bench-c5metal,move-m8i}"
 samples="${M2_SPA_SAMPLES:-20}" cycles="${M2_SPA_CYCLES:-40}" idle_cycles="${M2_SPA_IDLE_CYCLES:-20}"
+agent_b="${M2_SPA_AGENT_CPU_B:-}"
 for n in "$samples" "$cycles" "$idle_cycles"; do
   [[ "$n" =~ ^[0-9]+$ ]] || { echo "M2_SPA_SAMPLES, M2_SPA_CYCLES and M2_SPA_IDLE_CYCLES must be whole numbers" >&2; exit 2; }
 done
+[[ -z "$agent_b" || "$agent_b" =~ ^([1-9][0-9]?|[1-9][0-9]{2,4}m)$ ]] ||
+  { echo "M2_SPA_AGENT_CPU_B must be whole CPUs (2) or millicores (1500m)" >&2; exit 2; }
 
 UBUNTU=/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
 AL2023=/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
@@ -83,7 +90,7 @@ sd="$M2_STATE/$run"
 mkdir -p "$sd"
 report="$sd/report.txt"
 : >"$report"
-say "SP-A rerun $run: legs $legs; source ${sha:0:12}; samples $samples, cycles $cycles busy + $idle_cycles idle"
+say "SP-A rerun $run: legs $legs; source ${sha:0:12}; samples $samples, cycles $cycles busy + $idle_cycles idle${agent_b:+; pod B pass with agent cpu $agent_b}"
 m2_gate "${cost_args[@]}"
 
 # From here on AWS is called (or, dry, printed).
@@ -117,7 +124,8 @@ for l in "${want[@]}"; do
     # proof (SP-A in the worker pod).
     proof=move
     [[ "$L_KIND" == pod ]] && proof=spa
-    m2_render "$K8S/fckind/userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" PROOF="$proof"
+    m2_render "$K8S/fckind/userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" PROOF="$proof" \
+      SPA="$samples $cycles $idle_cycles $agent_b"
     m2_launch "$l" "$L_TYPE" "$L_AMI" "$ud" "$L_ROOT" "$L_DISK" "$L_NESTED" 0 "$L_TTL" FCK
   fi
 done

@@ -24,7 +24,7 @@ type firecrackerHelper interface {
 	RemoveTap(ctx context.Context, name string) error
 	MakeFilesystem(ctx context.Context, id, name, source string, sizeMiB uint64) error
 	// A VM's snapshot files (M1 PR 14b).
-	EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32) (*rootdpb.EnsureTapResponse, error)
+	EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32, hostMAC string) (*rootdpb.EnsureTapResponse, error)
 	ShareFirecrackerFiles(ctx context.Context, id string, names ...string) error
 	HandOutFirecrackerFiles(ctx context.Context, id string, names ...string) error
 }
@@ -68,8 +68,8 @@ func (s splitFirecracker) EnsureTap(ctx context.Context, name string) (fcruntime
 	return tapSlotOf(name)(s.h.EnsureTap(ctx, name))
 }
 
-func (s splitFirecracker) EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32) (fcruntime.TapSlot, error) {
-	return tapSlotOf(name)(s.h.EnsureSnapshotTap(ctx, name, guestCID))
+func (s splitFirecracker) EnsureSnapshotTap(ctx context.Context, name string, guestCID uint32, hostMAC string) (fcruntime.TapSlot, error) {
+	return tapSlotOf(name)(s.h.EnsureSnapshotTap(ctx, name, guestCID, hostMAC))
 }
 
 // tapSlotOf turns the helper's answer for TAP name into the driver's slot.
