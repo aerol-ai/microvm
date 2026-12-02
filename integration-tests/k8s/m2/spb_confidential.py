@@ -26,6 +26,11 @@ Checks, each recorded:
     a guest_attestation record for that boot, verified, naming its nonce;
   - stop and start of the first: the file is kept, the boot is new, and so
     is the document (another nonce), with the same PCR16-18;
+  - a create with env is refused (M3 step 4): 409 with the code
+    confidential_refused, because the env would reach the guest through
+    the machine in the clear; the answer does not echo the value, no
+    sandbox is made, and the value is in none of sandboxd's files (its
+    state folder, the jail, its log);
   - sandboxd stopped (TERM); nothing left: no Firecracker process, no TAP.
 
 Stdlib only, past spb_attest's check of the documents (cbor2 and
@@ -56,6 +61,9 @@ AUDIT_PATH = os.environ.get("SPB_AUDIT_PATH", "/var/lib/sandboxd/audit/secrets.j
 # How long to wait for the log's writer to put a record down.
 AUDIT_WAIT_S = float(os.environ.get("SPB_AUDIT_WAIT_S", "5"))
 SANDBOXD_ENV = os.environ.get("SPB_SANDBOXD_ENV", "/etc/sandboxd/sandboxd.env")
+# Where a refused env value must not appear: sandboxd's state folder, the
+# jail and its log (spb-sandboxd.sh), separated by ":".
+TRACE_PATHS = os.environ.get("SPB_TRACE_PATHS", "/var/lib/sandboxd:/srv/jailer:/var/log/sandboxd.log")
 
 
 def expected_texts(sandbox_id, owner, digest):
@@ -216,6 +224,62 @@ def one(i, image, digest, want, say):
     return r, ms
 
 
+def holds(path, needle, chunk=1 << 20):
+    """Whether the file at path holds needle. Read in chunks, with an
+    overlap, so a disk image costs no more memory than one chunk."""
+    tail = b""
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(chunk)
+            if not block:
+                return False
+            seen = tail + block
+            if needle in seen:
+                return True
+            tail = seen[-(len(needle) - 1):]
+
+
+def traces(value, paths=None):
+    """The files under paths (folders walked, files read) that hold value.
+    Unreadable files are skipped: the step runs as root on the machine."""
+    found, needle = [], value.encode()
+    for top in (paths or TRACE_PATHS).split(":"):
+        files = [top] if os.path.isfile(top) else [os.path.join(d, n) for d, _, ns in os.walk(top) for n in ns]
+        for f in files:
+            try:
+                if os.path.isfile(f) and holds(f, needle):
+                    found.append(f)
+            except OSError:
+                pass
+    return found
+
+
+def refuses_env(say):
+    """A confidential create with env must be refused before any work: 409,
+    code confidential_refused, the value not echoed, no sandbox made, and
+    the value nowhere in sandboxd's files."""
+    value = "spb-canary-" + os.urandom(8).hex()
+    before = call("GET", "/v1/sandboxes")[1]
+    st, js, _ = call("POST", "/v1/sandboxes", {"image": IMAGE, "runtime": NITRO, "memory_mb": 512, "cpu": 1,
+                                               "env": {"SPB_CONFIDENTIAL_CANARY": value}})
+    answer = json.dumps(js or {})
+    made = (js or {}).get("id")
+    if made:
+        call("DELETE", "/v1/sandboxes/" + made)
+    after = call("GET", "/v1/sandboxes")[1]
+    r = {
+        "status": st, "code": (js or {}).get("code"), "answer": answer[:300],
+        "refused": st == 409 and (js or {}).get("code") == "confidential_refused",
+        "not_echoed": value not in answer,
+        "nothing_made": not made and len(after or []) == len(before or []),
+        "traces": traces(value),
+    }
+    r["ok"] = r["refused"] and r["not_echoed"] and r["nothing_made"] and not r["traces"]
+    say("sandboxd-confidential env refusal: HTTP %s code %s; value echoed %s; sandbox made %s; files holding the value: %s"
+        % (st, r["code"], not r["not_echoed"], not r["nothing_made"], r["traces"] or "none"))
+    return r
+
+
 def run(a, record, say):
     say("sandboxd-confidential: %d sandboxes of runtime %s through sandboxd's API, each booting the measured guest" % (a.samples, NITRO))
     ok_runtimes = spb_sandboxd.runtimes(record, say)
@@ -230,6 +294,9 @@ def run(a, record, say):
         if ms is not None:
             create_ms.append(ms)
     listed = spb_sandboxd.wait_no_sandboxes()
+    # After the deletes: the jail is near empty, and a refused create must
+    # leave the list as it is.
+    env_refusal = refuses_env(say)
     stopped = spb_sandboxd.stop_sandboxd(say)
     leftovers = {"firecracker_processes": spb_sandboxd.firecracker_processes(), "sandbox_taps": spb_sandboxd.sandbox_taps()}
     first = results[0] if results else {}
@@ -238,7 +305,7 @@ def run(a, record, say):
         "files_verified": files_ok, "files_check": files_text, "want_pcrs": want,
         "pinned_image": pinned, "pinned_sample_ok": bool(pinned) and first.get("digest") == digest and bool(first.get("ok")),
         "create_ms": {"p50_ms": pct(create_ms, 50), "p90_ms": pct(create_ms, 90), "max_ms": pct(create_ms, 100)},
-        "runtimes_ok": ok_runtimes, "stop_start_ok": first.get("stop_start_ok"),
+        "runtimes_ok": ok_runtimes, "stop_start_ok": first.get("stop_start_ok"), "env_refusal": env_refusal,
         "stop_ms": first.get("stop_ms"), "start_ms": first.get("start_ms"),
         "sandboxes_listed_before_stop": listed, "sandboxd_stop": stopped, "leftovers": leftovers, "results": results,
     })
@@ -248,22 +315,24 @@ def verdict(r):
     """(ok, text): the guest files are the pinned ones; every sandbox
     passed and its boot attested with the published PCR0-2 and 6 and the
     PCR16-18 of what it is; the pinned image's sandbox measured its
-    digest; stop and start measured the same sandbox again; sandboxd
-    stopped and nothing was left. Create time is information."""
+    digest; stop and start measured the same sandbox again; a create with
+    env was refused and left no trace; sandboxd stopped and nothing was
+    left. Create time is information."""
     if not r:
         return False, "no result"
     left = r.get("leftovers") or {}
     stop = r.get("sandboxd_stop")
     first = (r.get("results") or [{}])[0]
+    refusal = r.get("env_refusal") or {}
     ok = (r.get("files_verified") and r.get("samples", 0) > 0 and r.get("passed") == r.get("samples") and r.get("runtimes_ok")
-          and r.get("pinned_sample_ok") and r.get("stop_start_ok")
+          and r.get("pinned_sample_ok") and r.get("stop_start_ok") and refusal.get("ok")
           and (stop is None or stop.get("stopped"))
           and left.get("firecracker_processes") == 0 and left.get("sandbox_taps") == 0)
     p16 = ((first.get("attestation") or {}).get("pcr16_18") or {}).get("16") or ""
     return bool(ok), ("measured guest, files match the pins %s; %s of %s confidential sandboxes passed through sandboxd "
                       "(create p50 %s ms, information); first sandbox (%s): checks %s; PCR16 %s; stop/start measures it again %s "
-                      "(stop %s ms, start %s ms); runtimes %s; sandboxd stopped %s; left: %s processes, %s TAPs"
+                      "(stop %s ms, start %s ms); env refused %s; runtimes %s; sandboxd stopped %s; left: %s processes, %s TAPs"
                       % (r.get("files_verified"), r.get("passed"), r.get("samples"), (r.get("create_ms") or {}).get("p50_ms"),
                          r.get("pinned_image") or "no pinned image", spb_guest._checks_text((first.get("attestation") or {}).get("checks")),
-                         p16[:24] or "none", r.get("stop_start_ok"), r.get("stop_ms"), r.get("start_ms"), r.get("runtimes_ok"),
+                         p16[:24] or "none", r.get("stop_start_ok"), r.get("stop_ms"), r.get("start_ms"), refusal.get("ok"), r.get("runtimes_ok"),
                          (stop or {}).get("stopped", "n/a"), left.get("firecracker_processes"), left.get("sandbox_taps")))

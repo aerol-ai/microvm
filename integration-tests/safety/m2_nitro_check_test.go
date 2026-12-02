@@ -474,6 +474,20 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 				list = append(list, map[string]string{"id": id})
 			}
 			reply(200, list)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" && body["env"] != nil && s.fault != "accepts-env":
+			// A confidential node refuses env (M3 step 4). The faults: an
+			// answer that echoes the value, or a value left in a file.
+			msg := "refused for a confidential sandbox: env is not supported yet"
+			env, _ := body["env"].(map[string]any)
+			for _, v := range env {
+				if s.fault == "echoes-env" {
+					msg += fmt.Sprint(" ", v)
+				}
+				if s.fault == "env-trace" {
+					_ = os.WriteFile(filepath.Join(s.dir, "leak.txt"), []byte(fmt.Sprint(v)), 0o644)
+				}
+			}
+			reply(http.StatusConflict, map[string]any{"error": msg, "code": "confidential_refused"})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
 			s.next++
 			id := fmt.Sprintf("sb-c%d", s.next)
@@ -552,8 +566,10 @@ spb.verdict(spb.RESULTS, {"sandboxd-confidential"})
 // TestM2SandboxdConfidentialStepVerdict: the sandboxd-confidential step
 // (plan §5.4, M3 step 2) passes only when every confidential sandbox made
 // through sandboxd runs the EIF's own command line and its boot attested
-// with the published PCRs and the PCR16-18 of what it is, and a stop and
-// start measured it again. Each fault fails it.
+// with the published PCRs and the PCR16-18 of what it is, a stop and
+// start measured it again, and a create with env was refused (409
+// confidential_refused, the value neither echoed nor left in a file).
+// Each fault fails it.
 func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 	needTools(t, "python3")
 	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -567,6 +583,9 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 		{"unverified", "FAIL"},    // sandboxd kept a record it had not verified
 		{"no-audit", "FAIL"},      // no guest_attestation record in the audit log
 		{"audit-refused", "FAIL"}, // the audit log says the document was refused
+		{"accepts-env", "FAIL"},   // a create with env made a sandbox
+		{"echoes-env", "FAIL"},    // the refusal echoed the env value
+		{"env-trace", "FAIL"},     // the refused value was left in a file
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			work := t.TempDir()
@@ -581,7 +600,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			run.Env = append(os.Environ(), "SPB_API="+srv.URL, "SPB_PAT_FILE="+pat,
 				"SPB_SANDBOXD_PID_FILE="+filepath.Join(work, "no-pid"), "SPB_PINNED_IMAGE=alpine@"+digest,
 				"SPB_ATTESTATION_PATH="+filepath.Join(stand.dir, "%s", "guest-attestation.json"),
-				"SPB_AUDIT_PATH="+filepath.Join(stand.dir, "audit.jsonl"), "SPB_AUDIT_WAIT_S=0.2",
+				"SPB_AUDIT_PATH="+filepath.Join(stand.dir, "audit.jsonl"), "SPB_AUDIT_WAIT_S=0.2", "SPB_TRACE_PATHS="+stand.dir,
 				"WANT="+string(want), "CMDLINE="+confidentialCmdline)
 			out, err := run.CombinedOutput()
 			if err != nil {
@@ -595,5 +614,36 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
 			}
 		})
+	}
+}
+
+// traceHarness checks spb_confidential.holds, the search the env-refusal
+// leg runs over sandboxd's files: it reads in chunks, so a value that
+// straddles one or more chunk ends must still be found, and a near miss
+// must not.
+const traceHarness = `
+import os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import spb_confidential as c
+d, needle = tempfile.mkdtemp(), b"spb-canary-0123456789abcdef"
+for pad in range(40):
+    p = os.path.join(d, "f%d" % pad)
+    open(p, "wb").write(b"x" * pad + needle + b"y" * 3)
+    for chunk in (5, 7, 64):
+        assert c.holds(p, needle, chunk=chunk), (pad, chunk)
+p = os.path.join(d, "near")
+open(p, "wb").write(needle[:-1] + b"Q" + needle[1:])
+assert not c.holds(p, needle, chunk=5)
+assert c.traces(needle.decode(), d) and not c.traces("absent", d)
+print("ok")
+`
+
+func TestM2TraceSearchFindsAValueAcrossChunks(t *testing.T) {
+	needTools(t, "python3")
+	script := filepath.Join(t.TempDir(), "trace.py")
+	mustWrite(t, script, traceHarness)
+	out, err := exec.Command("python3", "-I", script, filepath.Dir(k8sFile(t, "m2", "spb.py"))).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("trace search: %v\n%s", err, out)
 	}
 }
