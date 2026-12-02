@@ -194,7 +194,7 @@ var podModeInert = []string{"--set", "install.mode=default", "--set", "podMode.s
 	"--set", "podMode.createSandboxNamespace=false", "--set", "podMode.runtimeClasses.kata=kata-qemu", "--set", "podMode.allowRunc=true",
 	"--set", "podMode.toolbox.image=toolbox:1", "--set", "podMode.toolbox.path=/toolboxd", "--set", "podMode.startTimeout=soon",
 	"--set", "podMode.workerCertificate.existingSecret=cert", "--set", "podMode.issuerDiscovery=false",
-	"--set", "podMode.networkPolicyEnforced=true"}
+	"--set", "podMode.networkPolicyEnforced=true", "--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.depth=0"}
 
 // The pod-mode values change nothing while install.mode is default.
 func TestChartPodModeValuesAreInertByDefault(t *testing.T) {
@@ -520,6 +520,15 @@ func podRefusals() []podRefusal {
 		// Sandbox pods reach only the egress gateway: a range opened to all
 		// of them would go around each sandbox's own rules.
 		{name: "ranges opened to every sandbox", flags: []string{"--set", "networkPolicy.extraEgressCIDRs={10.50.0.0/16}"}, names: "networkPolicy.extraEgressCIDRs"},
+		// The warm pool's settings, as sandboxd reads them (loadKubepodPool).
+		{name: "warm pool on is not a yes or no", flags: []string{"--set-string", "podMode.warmPool.enabled=yes"}, names: "podMode.warmPool.enabled"},
+		{name: "warm pool depth 0", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.depth=0"}, names: "podMode.warmPool.depth"},
+		{name: "warm pool depth past 64", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.depth=65"}, names: "podMode.warmPool.depth"},
+		{name: "warm pool images not whole", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.maxImages=1.5"}, names: "podMode.warmPool.maxImages"},
+		{name: "warm pool idle time sandboxd cannot read", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.idleTTL=soon"}, names: "podMode.warmPool.idleTTL"},
+		{name: "warm pool refill never", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.refillInterval=0s"}, names: "podMode.warmPool.refillInterval"},
+		{name: "warm pool images not a list", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.images=a"}, names: "podMode.warmPool.images"},
+		{name: "warm pool image with a comma", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.images[0]=a\\,b"}, names: "podMode.warmPool.images"},
 	}
 	// Host switches: refused only when on, as sandboxd reads them.
 	for _, k := range []string{"SB_ENABLE_NETWORK_RULES", "SB_INGRESS_PROXY_ROUTING", "SB_ENABLE_FIRECRACKER", "SB_DOCKER_ENABLED",
@@ -963,5 +972,38 @@ func TestChartPodModeEgressGateway(t *testing.T) {
 				t.Errorf("%v mounts the gateway's socket folder read only: %v", cm["name"], mm["readOnly"])
 			}
 		}
+	}
+}
+
+// The warm pool's values are what sandboxd starts with: off by default, and
+// on with the chart's settings.
+func TestChartPodModeWarmPool(t *testing.T) {
+	helm := chartHelm(t)
+	out, err := renderChart(helm, podFlags...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := podEnvLoad(t, out, nil)
+	if err != nil || cfg.Kubepod.Pool.Enabled {
+		t.Fatalf("defaults: pool %+v, %v; want off", cfg.Kubepod.Pool, err)
+	}
+	out, err = renderChart(helm, append(slices.Clone(podFlags), "--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.depth=3",
+		"--set", "podMode.warmPool.images={python:3.12,busybox:1.36.1}", "--set", "podMode.warmPool.maxImages=5",
+		"--set", "podMode.warmPool.idleTTL=1h", "--set", "podMode.warmPool.refillInterval=2s")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = podEnvLoad(t, out, nil)
+	want := config.KubepodPool{Enabled: true, Depth: 3, MaxImages: 5, IdleTTL: time.Hour, RefillInterval: 2 * time.Second,
+		Images: []string{"python:3.12", "busybox:1.36.1"}}
+	if err != nil || fmt.Sprintf("%+v", cfg.Kubepod.Pool) != fmt.Sprintf("%+v", want) {
+		t.Fatalf("pool = %+v, %v; want %+v", cfg.Kubepod.Pool, err, want)
+	}
+	out, err = renderChart(helm, append(slices.Clone(podFlags), "--set", "podMode.warmPool.enabled=true")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = podEnvLoad(t, out, nil); err != nil || cfg.Kubepod.Pool.Depth != 2 || cfg.Kubepod.Pool.MaxImages != 8 || len(cfg.Kubepod.Pool.Images) != 0 {
+		t.Fatalf("chart defaults: pool %+v, %v", cfg.Kubepod.Pool, err)
 	}
 }

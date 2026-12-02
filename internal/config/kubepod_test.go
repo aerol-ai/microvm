@@ -181,3 +181,56 @@ func TestLoadKubepod(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadKubepodPool(t *testing.T) {
+	t.Run("off unless asked", func(t *testing.T) {
+		podModeEnv(t)
+		t.Setenv("SB_KUBEPOD_POOL_DEPTH", "9")
+		for _, v := range []string{"", "false"} {
+			t.Setenv("SB_KUBEPOD_POOL_ENABLED", v)
+			cfg, err := Load()
+			if err != nil || !reflect.DeepEqual(cfg.Kubepod.Pool, KubepodPool{}) {
+				t.Fatalf("SB_KUBEPOD_POOL_ENABLED=%q: %+v, %v", v, cfg.Kubepod.Pool, err)
+			}
+		}
+	})
+	t.Run("defaults", func(t *testing.T) {
+		podModeEnv(t)
+		t.Setenv("SB_KUBEPOD_POOL_ENABLED", "true")
+		cfg, err := Load()
+		want := KubepodPool{Enabled: true, Depth: 2, MaxImages: 8, IdleTTL: 15 * time.Minute, RefillInterval: 5 * time.Second, Images: []string{}}
+		if err != nil || !reflect.DeepEqual(cfg.Kubepod.Pool, want) {
+			t.Fatalf("Pool = %+v, %v; want %+v", cfg.Kubepod.Pool, err, want)
+		}
+	})
+	t.Run("set", func(t *testing.T) {
+		podModeEnv(t)
+		t.Setenv("SB_KUBEPOD_POOL_ENABLED", "1")
+		t.Setenv("SB_KUBEPOD_POOL_DEPTH", "4")
+		t.Setenv("SB_KUBEPOD_POOL_MAX_IMAGES", "3")
+		t.Setenv("SB_KUBEPOD_POOL_IMAGES", " python:3.12 , ,node:22")
+		t.Setenv("SB_KUBEPOD_POOL_IDLE_TTL", "0s")
+		t.Setenv("SB_KUBEPOD_POOL_REFILL_INTERVAL", "2s")
+		cfg, err := Load()
+		want := KubepodPool{Enabled: true, Depth: 4, MaxImages: 3, IdleTTL: 0, RefillInterval: 2 * time.Second, Images: []string{"python:3.12", "node:22"}}
+		if err != nil || !reflect.DeepEqual(cfg.Kubepod.Pool, want) {
+			t.Fatalf("Pool = %+v, %v; want %+v", cfg.Kubepod.Pool, err, want)
+		}
+	})
+	for env, v := range map[string]string{
+		"SB_KUBEPOD_POOL_ENABLED":         "yes please",
+		"SB_KUBEPOD_POOL_DEPTH":           "0",
+		"SB_KUBEPOD_POOL_MAX_IMAGES":      "65",
+		"SB_KUBEPOD_POOL_IDLE_TTL":        "-1s",
+		"SB_KUBEPOD_POOL_REFILL_INTERVAL": "0s",
+	} {
+		t.Run("refuses "+env+"="+v, func(t *testing.T) {
+			podModeEnv(t)
+			t.Setenv("SB_KUBEPOD_POOL_ENABLED", "true")
+			t.Setenv(env, v)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), env) {
+				t.Fatalf("Load = %v, want an error naming %s", err, env)
+			}
+		})
+	}
+}

@@ -213,6 +213,36 @@ in pod mode; kata is reserved, and every create of it is refused. */}}
 {{- fail (printf "podMode.startTimeout %q is not a duration sandboxd reads in pod mode, such as 2m." (toString .)) }}
 {{- end }}
 {{- end }}
+{{- /* The warm pool: what sandboxd reads (internal/config kubepod.go
+loadKubepodPool), refused here first. */}}
+{{- $wp := $p.warmPool | default dict }}
+{{- if not (kindIs "bool" ($wp.enabled | default false)) }}
+{{- fail (printf "podMode.warmPool.enabled is true or false, got %v (pod mode)." $wp.enabled) }}
+{{- end }}
+{{- if $wp.enabled }}
+{{- range $k := list "depth" "maxImages" }}
+{{- $n := index $wp $k }}
+{{- if or (not (or (kindIs "int" $n) (kindIs "int64" $n) (kindIs "float64" $n))) (lt (float64 $n) 1.0) (gt (float64 $n) 64.0) (ne (float64 $n) (float64 (int $n))) }}
+{{- fail (printf "podMode.warmPool.%s is a whole number from 1 to 64, got %v (pod mode): each parked pod is a pod in the cluster." $k $n) }}
+{{- end }}
+{{- end }}
+{{- range $k := list "idleTTL" "refillInterval" }}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$" (toString (index $wp $k))) }}
+{{- fail (printf "podMode.warmPool.%s %q is not a duration sandboxd reads in pod mode, such as 5s." $k (toString (index $wp $k))) }}
+{{- end }}
+{{- end }}
+{{- if regexMatch "^(0+(\\.0+)?(ns|us|ms|s|m|h))+$" (toString $wp.refillInterval) }}
+{{- fail "podMode.warmPool.refillInterval must be above zero (pod mode)." }}
+{{- end }}
+{{- if not (kindIs "slice" ($wp.images | default list)) }}
+{{- fail "podMode.warmPool.images is a list of images (pod mode)." }}
+{{- end }}
+{{- range $i := $wp.images | default list }}
+{{- if or (not (kindIs "string" $i)) (contains "," (toString $i)) (not (trim (toString $i))) }}
+{{- fail (printf "podMode.warmPool.images: %v is not one image reference (pod mode)." $i) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- $ns := toString ($p.sandboxNamespace | default "") }}
 {{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}
 {{- fail (printf "podMode.sandboxNamespace %q is not a namespace name (pod mode)." $ns) }}
@@ -334,6 +364,17 @@ containers:
       - { name: SB_EGRESS_GATEWAY_SOCKET, value: /run/aerolvm-egress/gw/egress-gateway.sock }
       {{- with $p.startTimeout }}
       - { name: SB_KUBEPOD_START_TIMEOUT, value: {{ toString . | quote }} }
+      {{- end }}
+      {{- $wp := $p.warmPool | default dict }}
+      {{- if $wp.enabled }}
+      # The warm pool: parked sandbox pods a create takes with no
+      # Kubernetes call (podMode.warmPool).
+      - { name: SB_KUBEPOD_POOL_ENABLED, value: "true" }
+      - { name: SB_KUBEPOD_POOL_DEPTH, value: {{ int $wp.depth | toString | quote }} }
+      - { name: SB_KUBEPOD_POOL_MAX_IMAGES, value: {{ int $wp.maxImages | toString | quote }} }
+      - { name: SB_KUBEPOD_POOL_IMAGES, value: {{ join "," ($wp.images | default list) | quote }} }
+      - { name: SB_KUBEPOD_POOL_IDLE_TTL, value: {{ toString $wp.idleTTL | quote }} }
+      - { name: SB_KUBEPOD_POOL_REFILL_INTERVAL, value: {{ toString $wp.refillInterval | quote }} }
       {{- end }}
       {{- with .Values.worker.registryCA.existingConfigMap }}
       - { name: SSL_CERT_DIR, value: "/etc/ssl/certs:/etc/aerolvm/registry-ca" }

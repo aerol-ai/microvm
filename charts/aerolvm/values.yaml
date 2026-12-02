@@ -439,6 +439,28 @@ podMode:
   # (system:service-account-issuer-discovery) to the worker, for clusters
   # that removed that default.
   issuerDiscovery: true
+  # The warm pool, off by default: sandbox pods made ahead of demand, each
+  # one's agent waiting until a create takes it. A create served from it
+  # makes no Kubernetes call at all: the worker hands the pod its sandbox
+  # (env and token over the pinned mTLS link) and starts it. A parked pod
+  # serves only a create that would have made the same pod: the same image,
+  # runtime and size, no command, and not failover.policy=recreate. Each
+  # parked pod is a real pod in the cluster: it holds its size, and counts
+  # against the worker's capacity until a create uses it (a create that
+  # does not fit takes the space of parked pods first). images are parked
+  # from the start, at the default size and runtime; other images and
+  # sizes are learned from creates that found no parked pod, up to
+  # maxImages, and dropped after idleTTL unused. A parked pod's address is
+  # held shut at the egress gateway until a create claims it.
+  warmPool:
+    enabled: false
+    # Parked pods kept per image, runtime and size (1 to 64).
+    depth: 2
+    images: []
+    # Learned image, runtime and size targets kept at most (1 to 64).
+    maxImages: 8
+    idleTTL: 15m
+    refillInterval: 5s
   # Say true only once your cluster's network plugin enforces
   # NetworkPolicy: Calico, Cilium, or the AWS VPC CNI with
   # enableNetworkPolicy=true. The VPC CNI on its defaults and flannel do

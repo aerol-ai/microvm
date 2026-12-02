@@ -461,7 +461,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	}
 	// Pod mode (SB_CONTAINER_ENGINE=kubepod): sandboxes are Kubernetes
 	// pods. A no-op for every other engine.
-	if _, err := wireKubepod(ctx, cfg, logger, svc); err != nil {
+	if _, err := wireKubepod(ctx, cfg, logger, svc, admitter); err != nil {
 		return fmt.Errorf("wire pod mode: %w", err)
 	}
 	// Wire the control-plane usage reporter into the service's background loops
