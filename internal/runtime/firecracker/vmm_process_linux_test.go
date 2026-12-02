@@ -126,13 +126,25 @@ func TestMoveToVMMCgroupLeavesTheOldGroup(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, vmmCgroupName)); err != nil {
 		t.Fatalf("the VMs' cgroup went: %v", err)
 	}
-	// Already in its own group: written again, nothing removed.
+	// Already in its own group: not written again (each write waits out an
+	// RCU grace period in the kernel), nothing removed.
 	writeProcCgroup(53, vmmCgroupName+"/sb-b")
 	if err := moveToVMMCgroup(53, "sb-b"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, vmmCgroupName, "sb-b")); err != nil {
 		t.Fatalf("a VM's own group went: %v", err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(root, vmmCgroupName, "sb-b", "cgroup.procs")); err != nil || string(raw) != "51" {
+		t.Fatalf("a VM already in its group was written again: cgroup.procs = %q, %v", raw, err)
+	}
+	// In a group of that name under another parent: it moves.
+	writeProcCgroup(54, "other/"+vmmCgroupName+"/sb-b")
+	if err := moveToVMMCgroup(54, "sb-b"); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(root, vmmCgroupName, "sb-b", "cgroup.procs")); err != nil || string(raw) != "54" {
+		t.Fatalf("a VM in another tree's group of the same name was not moved: cgroup.procs = %q, %v", raw, err)
 	}
 }
 

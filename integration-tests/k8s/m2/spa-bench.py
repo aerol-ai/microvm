@@ -131,8 +131,23 @@ def create(body):
 
 
 def delete(sid):
+    """The API answers once the sandbox's VM is down; its HTTP status."""
     if sid:
-        call("DELETE", "/v1/sandboxes/" + sid)
+        return call("DELETE", "/v1/sandboxes/" + sid)[0]
+    return None
+
+
+def live_vms():
+    """What runs beside a warm create: the started sandboxes the API lists
+    and the pool's VMs in memory (aerolvm_vmm_pool_handles_in_memory); None
+    where the API did not say. The bench deletes each sandbox before the
+    next create, so both should stay flat; a count that grows means each
+    claim runs beside more VMs than the last."""
+    st, js, _, _ = call("GET", "/v1/sandboxes", timeout=30)
+    started = None
+    if st < 300 and isinstance(js, list):
+        started = sum(1 for s in js if isinstance(s, dict) and s.get("status") == "started")
+    return started, debug_vars().get("aerolvm_vmm_pool_handles_in_memory")
 
 
 def exec_(sid, command):
@@ -217,25 +232,33 @@ def vmm_exit_tail(sid, chars=1500):
 
 def creates(label, body, n, gap=0.0, keep_stage=None, samples=None):
     """n creates one after another, each deleted before the next. samples,
-    when given, gets each create's time and Server-Timing stages."""
+    when given, gets each create's time, Server-Timing stages, the VMs
+    running just before it (live_vms) and its delete's HTTP status."""
     api, server, failures, hits, notes, all_api = [], [], 0, 0, [], []
+
+    def drop(sid):
+        code = delete(sid)
+        if samples is not None:
+            samples[-1]["delete"] = code
+
     for i in range(n):
+        live = live_vms() if samples is not None else (None, None)
         sid, ms, st, err = create(dict(body))
         if samples is not None:
-            samples.append({"i": i, "ms": round(ms, 1), "err": err,
+            samples.append({"i": i, "ms": round(ms, 1), "err": err, "live": live[0], "pool": live[1],
                             "stages": {k: (v[0], v[1]) if v[1] else v[0] for k, v in st.items()}})
         if err:
             failures += 1
             notes.append(err)
             say("%s sample %d failed: %s" % (label, i, err))
-            delete(sid)
+            drop(sid)
             continue
         all_api.append(ms)
         if keep_stage:
             dur, desc = st.get(keep_stage, (None, ""))
             if desc != "hit":
                 notes.append("miss")
-                delete(sid)
+                drop(sid)
                 if gap:
                     time.sleep(gap)
                 continue
@@ -247,7 +270,7 @@ def creates(label, body, n, gap=0.0, keep_stage=None, samples=None):
             code, out, _ = exec_(sid, "echo agent-ok; uname -r")
             say("%s first sandbox exec: %s %s" % (label, code, out.replace("\n", " ")))
             say("%s stages: %s" % (label, {k: v[0] for k, v in st.items()}))
-        delete(sid)
+        drop(sid)
         if gap:
             time.sleep(gap)
     return api, server, failures, hits, notes, all_api
@@ -457,6 +480,11 @@ def phase_warm(a):
                   server=summary("warm-pool create, server time (hits only)", server)["p50_ms"],
                   hits=hits, misses=notes.count("miss"), failures=fails, depth=a.depth)
     summary("warm-pool create (hits and misses)", all_api)
+    # Whether each claim ran beside more VMs than the last (the bench
+    # deletes every sandbox, and the API answers once its VM is down).
+    say("warm VMs before each create: started sandboxes %s, pool VMs in memory %s; failed deletes: %s"
+        % ([s["live"] for s in samples], [s["pool"] for s in samples],
+           [(s["i"], s.get("delete")) for s in samples if not (s.get("delete") or 999) < 300] or "none"))
     p50 = res["p50_ms"]
     ok = p50 is not None and p50 < WARM_GO_MS and hits > 0
     say("VERDICT warm create p50 %s ms over %d hits of %d (go: under %g ms) -> %s"

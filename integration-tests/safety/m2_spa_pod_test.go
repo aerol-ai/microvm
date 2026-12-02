@@ -187,6 +187,75 @@ func TestSPAPodFailsUnlessEveryVerdictPasses(t *testing.T) {
 	}
 }
 
+// A run with pause/resume skipped as asked (0 cycles) and the warm verdict
+// PASS is neither PASS nor FAIL: exit 3, so fckind's proof says SKIPPED and
+// prints no agent log. A FAIL beside a skip is still a failure.
+func TestSPAPodSaysSkippedWhenOnlyASkipIsNotPASS(t *testing.T) {
+	skipped := "SPA VERDICT pause/resume: not run (0 busy and 0 idle cycles asked) -> SKIPPED\n" +
+		"SPA VERDICT warm create p50 75.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\n"
+	run := runSPAPod(t, "1/", skipped, spaPodArgs...)
+	if run.code != 3 || !strings.Contains(run.out, "SPA-POD SKIPPED: 2 verdicts, 1 not run as asked, none failed") {
+		t.Fatalf("exit %d (want 3):\n%s", run.code, run.out)
+	}
+	run = runSPAPod(t, "1/", strings.Replace(skipped, "-> PASS", "-> FAIL", 1), spaPodArgs...)
+	if run.code != 1 || !strings.Contains(run.out, "SPA-POD FAIL: 2 verdicts, 2 not PASS") {
+		t.Fatalf("a FAIL beside a skip: exit %d (want 1):\n%s", run.code, run.out)
+	}
+	b, err := os.ReadFile(k8sFile(t, "fckind", "spa.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`[ "$rc" = 0 ] || [ "$rc" = 3 ] || spa_agent_log "$k" $pod`, `3) say "RESULT SKIPPED: SP-A in the worker pod`} {
+		if !strings.Contains(string(b), w) {
+			t.Errorf("fckind/spa.sh lacks %q", w)
+		}
+	}
+}
+
+// spa_cpu reads the container's own group, the one directory named for its
+// ID, not a group under it: the runtime container's has supervisor/ and
+// sandboxes/ (internal/supervisor/cgroup.go), each with a cpu.stat. The
+// kernel lists a group's entries in hash order, so a child can come before
+// the group's own cpu.stat; group "a" makes that so here on any disk that
+// lists by name.
+func TestSPAPodCPUReadsTheContainersOwnGroup(t *testing.T) {
+	dir := t.TempDir()
+	id := strings.Repeat("cd34", 16)
+	scope := filepath.Join(dir, "cg", "kubepods", "pod-1", "cri-containerd-"+id+".scope")
+	for sub, usage := range map[string]string{"": "777", "a": "999", "sandboxes": "111", "supervisor": "222", "sandboxes/aerolvm-vmm": "333"} {
+		d := filepath.Join(scope, sub)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{"cpu.max": "max 100000\n",
+			"cpu.stat": "usage_usec " + usage + "\nuser_usec 1\nnr_periods 5\nnr_throttled 0\nthrottled_usec 0\n"} {
+			if err := os.WriteFile(filepath.Join(d, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stubs := map[string]string{
+		"kubectl": "#!/bin/sh\necho containerd://" + id + "\n",
+		// The node runs the proof's script on the tree above.
+		"docker": "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"exec aerolvm-control-plane sh -c\" ] || { echo unknown; exit 0; }\n" +
+			"exec sh -c \"$(printf '%s' \"$5\" | sed 's#/sys/fs/cgroup#" + filepath.Join(dir, "cg") + "#g')\" \"$6\" \"$7\"\n",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-c", `. "$1"; spa_cpu kubectl aerolvm-0 runtime`, "bash", k8sFile(t, "fckind", "spa.sh"))
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if want := "max=max/100000 usage_usec=777 nr_periods=5 nr_throttled=0 throttled_usec=0"; !strings.Contains(string(out), want) {
+		t.Fatalf("spa_cpu read %q, want the container's own group: %q", out, want)
+	}
+}
+
 func TestSPAPodRejectsBadInput(t *testing.T) {
 	for _, args := range [][]string{
 		{"--api", "aerolvm:21212", "--token", "a/b/c"},
@@ -281,6 +350,65 @@ func TestFckindUserDataFitsEC2(t *testing.T) {
 	}
 	if buf.Len() > 16384 {
 		t.Fatalf("fckind's user data is %d bytes gzipped; EC2 takes 16384", buf.Len())
+	}
+}
+
+// After the bench, fckind's spa proof prints the cgroup2 mount on the kind
+// node and in the worker pod (a VM's move between groups waits out an RCU
+// grace period unless the mount has favordynmods) and the VMs' cgroup in
+// the pod: its groups, the VM processes in them and the dying groups the
+// kernel still counts.
+func TestSPAPodPrintsTheCgroupMount(t *testing.T) {
+	dir := t.TempDir()
+	vmms := filepath.Join(dir, "cg", "kubepods", "pod-1", "aerolvm-vmm")
+	for group, procs := range map[string]string{"sb-1": "101\n102\n", "vmms-2": "201\n"} {
+		if err := os.MkdirAll(filepath.Join(vmms, group), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vmms, group, "cgroup.procs"), []byte(procs), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(vmms, "cgroup.stat"), []byte("nr_descendants 2\nnr_subsys_cpu 2\nnr_dying_descendants 5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	node := filepath.Join(dir, "node-mountinfo")
+	pod := filepath.Join(dir, "pod-mountinfo")
+	for f, body := range map[string]string{
+		node: "30 25 0:26 / /proc rw,nosuid - proc proc rw\n31 25 0:27 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot\n",
+		pod:  "40 35 0:27 /kubepods/pod-1 /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot\n",
+	} {
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// docker runs the proof's awk on the node's mountinfo; kubectl answers
+	// cat with the pod's and runs the pod's shell script on the tree above.
+	stubs := map[string]string{
+		"docker": "#!/bin/sh\n[ \"$1 $2 $3\" = \"exec aerolvm-control-plane awk\" ] || { echo \"unexpected: $*\" >&2; exit 1; }\nexec awk \"$4\" " + node + "\n",
+		"kubectl": "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"exec aerolvm-0 -c agent --\" ] || { echo \"unexpected: $*\" >&2; exit 1; }\n" +
+			"case \"$6\" in cat) exec cat " + pod + ";; sh) exec sh -c \"$(printf '%s' \"$8\" | sed 's#/sys/fs/cgroup#" + filepath.Join(dir, "cg") + "#g')\";; esac\nexit 1\n",
+	}
+	for name, body := range stubs {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("bash", "-c", `say() { echo "FCK $*"; }; . "$1"; spa_cgroup "$2" aerolvm-0`, "bash",
+		k8sFile(t, "fckind", "spa.sh"), filepath.Join(dir, "kubectl"))
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("spa_cgroup: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"FCK cgroup2 on the node: 31 25 0:27 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw,nsdelegate,memory_recursiveprot; favordynmods: off",
+		"FCK cgroup2 in the pod: 40 35 0:27 /kubepods/pod-1 /sys/fs/cgroup rw,",
+		"FCK   VMs cgroup after the bench: " + vmms + ": 2 groups, 3 VM processes, nr_descendants 2 nr_dying_descendants 5 ",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
 	}
 }
 
@@ -454,7 +582,7 @@ func TestSPAPodBPass(t *testing.T) {
 		"helm --kube-context kind-aerolvm upgrade aerolvm charts/aerolvm -n aerolvm --reuse-values --set worker.agent.resources.requests.cpu=2 --set worker.agent.resources.limits.cpu=2",
 		"kubectl -n aerolvm delete pod aerolvm-0 --wait=true",
 		"kubectl -n aerolvm wait --for=condition=Ready pod/aerolvm-0 --timeout=300s",
-		"--leg pod-m8i-b --depth 4 --samples 20 --cycles 0 --idle-cycles 0 --warm-only 1 --namespace aerolvm-spa-b",
+		"--leg pod-m8i-b --depth 4 --samples 20 --cycles 0 --idle-cycles 0 --warm-only 1 --namespace aerolvm-spa-b --timeout-min 20",
 	} {
 		if !strings.Contains(string(calls), want) {
 			t.Errorf("no call %q in:\n%s", want, calls)

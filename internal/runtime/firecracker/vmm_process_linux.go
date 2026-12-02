@@ -44,12 +44,28 @@ func vmmCgroupDir() string {
 // a release before this left in the VMs' cgroup itself) moves, and an
 // emptied child group is removed. cgroup v2 only: on a v1 host the VM stays
 // where it is and a restart still takes it, as before.
+//
+// A VM already in group is left alone, with no write. Every write to
+// cgroup.procs takes the kernel's cgroup-wide lock on thread groups for
+// writing, even when the process stays where it is, and unless cgroup2 is
+// mounted with favordynmods that waits out an RCU grace period: tens of ms
+// on a busy node (kernels 6.0 and later; before, the kernel always ran as
+// favordynmods does now). register asks again for every VM vmm.Start
+// already placed (a cold create) and every VM it adopts, and paid that wait
+// for nothing.
 func moveToVMMCgroup(pid int, group string) error {
 	if _, err := os.Stat(filepath.Join(vmmCgroupRoot, "cgroup.controllers")); err != nil {
 		return fmt.Errorf("no cgroup v2 hierarchy at %s: %w", vmmCgroupRoot, err)
 	}
 	if err := validateSandboxID(group); err != nil {
 		return err
+	}
+	from := ""
+	if raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup")); err == nil {
+		var in bool
+		if from, in = vmmChildGroup(raw); in && from == group {
+			return nil
+		}
 	}
 	dir := vmmCgroupDir()
 	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -58,10 +74,6 @@ func moveToVMMCgroup(pid int, group string) error {
 	child := filepath.Join(dir, group)
 	if err := os.Mkdir(child, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
-	}
-	from := ""
-	if raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup")); err == nil {
-		from, _ = vmmChildGroup(raw)
 	}
 	// No O_CREATE: the kernel makes cgroup.procs with the cgroup, so a
 	// missing one means child is not a cgroup.

@@ -297,6 +297,9 @@ type m2StandIn struct {
 	unreachable func(n int) bool
 	// vars is what GET /debug/vars answers (nil: 404).
 	vars map[string]any
+	// deleteCode, when set, is what every DELETE answers, and the sandbox
+	// stays listed.
+	deleteCode int
 }
 
 type m2Guest struct {
@@ -306,6 +309,7 @@ type m2Guest struct {
 	busy    bool
 	counter int
 	stale   bool
+	deleted bool
 }
 
 func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -332,9 +336,20 @@ func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.sb[id] = &m2Guest{n: s.n, boot: fmt.Sprintf("%032x", s.n*1000)}
 		w.Header().Set("Server-Timing", "create;dur=50.0")
 		reply(201, map[string]string{"id": id, "status": "started"})
+	case r.Method == "GET" && r.URL.Path == "/v1/sandboxes":
+		list := []map[string]string{}
+		for id, g := range s.sb {
+			if !g.deleted {
+				list = append(list, map[string]string{"id": id, "status": "started"})
+			}
+		}
+		reply(200, list)
 	case len(parts) < 3 || parts[1] != "sandboxes" || s.sb[parts[2]] == nil:
 		reply(404, map[string]string{"error": "not found"})
+	case r.Method == "DELETE" && s.deleteCode != 0:
+		reply(s.deleteCode, map[string]string{"error": "delete failed"})
 	case r.Method == "GET", r.Method == "DELETE":
+		s.sb[parts[2]].deleted = s.sb[parts[2]].deleted || r.Method == "DELETE"
 		reply(200, map[string]string{"id": parts[2], "status": "started"})
 	case len(parts) == 4 && parts[3] == "stop":
 		reply(200, map[string]string{})
@@ -511,6 +526,43 @@ func TestM2BenchPrintsWhyWarmFailed(t *testing.T) {
 	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("no %q in the bench's output:\n%s", want, out)
+		}
+	}
+}
+
+// The warm bench says, for each create, how many VMs ran beside it: the
+// started sandboxes the API lists and the pool's VMs in memory, and which
+// deletes failed. A claim's time could grow with the VMs on the node, and
+// the bench deletes every sandbox, so the counts should stay flat; with
+// failed deletes they grow, and the line says so (M2 (a), m2a-pod-1202c).
+func TestM2BenchCountsTheVMsBesideEachWarmCreate(t *testing.T) {
+	needTools(t, "python3")
+	for _, c := range []struct {
+		deleteCode int
+		want       string
+	}{
+		{0, "SPA warm VMs before each create: started sandboxes [0, 0, 0], pool VMs in memory [4, 4, 4]; failed deletes: none"},
+		{500, "SPA warm VMs before each create: started sandboxes [0, 1, 2], pool VMs in memory [4, 4, 4]; failed deletes: [(0, 500), (1, 500), (2, 500)]"},
+	} {
+		srv := httptest.NewServer(&m2StandIn{broken: func(int) bool { return false }, sb: map[string]*m2Guest{},
+			deleteCode: c.deleteCode, vars: map[string]any{"aerolvm_vmm_pool_handles_in_memory": 4}})
+		home := t.TempDir()
+		for name, body := range map[string]string{"pat": "standin\n", "spa-state.json": `{"template": "tpl-standin"}`} {
+			if err := os.WriteFile(filepath.Join(home, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// No wait for a first hit: its creates would count too.
+		cmd := exec.Command("python3", "-I", k8sFile(t, "m2", "spa-bench.py"), "warm", "--samples", "3", "--depth", "4", "--leg", "standin")
+		cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home,
+			"SPA_WARM_FIRST_HIT_WAIT=0", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0", "SPA_WARM_GAP=0")
+		out, err := cmd.CombinedOutput()
+		srv.Close()
+		if err != nil {
+			t.Fatalf("spa-bench.py: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), c.want) {
+			t.Errorf("deletes answering %d: no %q in the bench's output:\n%s", c.deleteCode, c.want, out)
 		}
 	}
 }
