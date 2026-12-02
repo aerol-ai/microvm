@@ -18,7 +18,9 @@
 # kernel (packaging/guest-kernel/build.sh, or the release's guest-kernel
 # job), checked in the image build against packaging/guest-kernel/nitro.env:
 # required with --push, optional otherwise (an image without it has no
-# Nitro guest kernel).
+# Nitro guest kernel). The same for nitro-guest_x86_64.eif, the measured
+# guest confidential VMs boot (packaging/guest-initrd/build.sh, or the
+# release's guest-kernel job), checked against packaging/guest-initrd/nitro.env.
 #
 # With --push the images go to the registry with an SBOM and SLSA provenance
 # attached, and each image's digest is written to <metadata-dir>/<image>.json
@@ -92,6 +94,17 @@ for platform in ${platforms//,/ }; do
     elif [[ "$arch" == amd64 ]]; then
       echo "build-images: no $kernel.bzImage; this image has no Nitro guest kernel (packaging/guest-kernel/build.sh --out $dist makes one)" >&2
     fi
+    # The measured guest, under the name the Dockerfile copies.
+    eif="$dist/nitro-guest_x86_64.eif"
+    if [[ "$arch" == amd64 && -f "$eif" ]]; then
+      mkdir -p "$ctx/$arch/nitro-guest-image"
+      install -m 0644 "$eif" "$ctx/$arch/nitro-guest-image/nitro-guest.eif"
+    elif [[ "$arch" == amd64 && "$push" == 1 ]]; then
+      echo "build-images: missing $eif: a pushed image must carry the measured guest" >&2
+      exit 1
+    elif [[ "$arch" == amd64 ]]; then
+      echo "build-images: no $eif; this image has no measured guest for confidential Nitro VMs (packaging/guest-initrd/build.sh makes one)" >&2
+    fi
   fi
 done
 
@@ -99,7 +112,8 @@ args=(--build-arg "VERSION=$version" --build-arg "REVISION=$(git -C "$root" rev-
 while IFS='=' read -r key value; do
   [[ -z "$key" || "$key" == \#* ]] && continue
   args+=(--build-arg "$key=$value")
-done < <(cat "$root/packaging/images/versions.env"; grep -E '^NITRO_KERNEL_(CONFIG_)?SHA256_X86_64=' "$root/packaging/guest-kernel/nitro.env")
+done < <(cat "$root/packaging/images/versions.env"; grep -E '^NITRO_KERNEL_(CONFIG_)?SHA256_X86_64=' "$root/packaging/guest-kernel/nitro.env"
+  grep -E '^NITRO_GUEST_EIF_SHA256_X86_64=' "$root/packaging/guest-initrd/nitro.env")
 
 for image in ${images//,/ }; do
   case "$image" in aerolvm|aerolvm-runtime|aerolvm-edge|aerolvm-operator) ;; *) echo "build-images: unknown image $image" >&2; exit 2 ;; esac

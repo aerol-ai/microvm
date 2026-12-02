@@ -383,7 +383,7 @@ Each release ships a measured guest and its PCRs:
 
 Like the kernel, this guest builds to the same bytes every time. So the published PCRs describe exactly what the release's source builds.
 
-**Confidential sandboxes in this release do not boot this image yet, so their attestation PCRs will not match these values.** A later release switches confidential mode to boot it; until then, do not pin these PCRs in a key policy that a running sandbox must unlock.
+Confidential sandboxes boot this image as it is. Every sandbox boots the same image with the same command line, so a running sandbox's PCR0, PCR1 and PCR2 are the published values. What is different for each sandbox (its address, its disk and the agent's settings) reaches the guest over vsock after it starts, not on the command line. On a server you install yourself, put the image at `/var/lib/sandboxd/firecracker/nitro-guest.eif` or set `SB_FIRECRACKER_NITRO_EIF`. The Kubernetes worker image carries it, and the chart sets it for a `confidential` pool.
 
 To check them, put the four files in one folder and run this from a checkout of the release's tag. It needs only `bash`, `od` and `openssl`, not Docker:
 
@@ -410,7 +410,24 @@ A few rules for using these values:
 - **Never accept a PCR0 of all zeros.** Debug mode sets PCR0, PCR1 and PCR2 (and PCR5 and PCR6) to zero.
 - **Never pin PCR3 or PCR4 alone.** They name only the parent machine, and keep their values in debug mode.
 
-This release publishes the image and its PCRs, so you can check them now. Confidential sandboxes boot this image starting with a later release; until then, they boot the kernel with a command line that differs for each sandbox.
+### PCR16, PCR17 and PCR18: which sandbox it is
+
+The guest's first program measures three more PCRs before any of the sandbox's code runs, then locks them, so nothing in the sandbox can change them:
+
+| PCR | What it names | The text it measures |
+|---|---|---|
+| PCR16 | the image | `aerolvm-image/1 disk=host-built digest=sha256:<64 hex digits>`, or `digest=none` when the image was not pulled by digest |
+| PCR17 | the profile: what the host may do in the sandbox | `aerolvm-profile/1 name=open` |
+| PCR18 | the sandbox and its owner | `aerolvm-sandbox/1 id=<sandbox ID> owner=<owner>` (the owner is empty for an operator's sandbox) |
+
+Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`, the same recipe as PCR0. To check one, build the text from what you know about the sandbox and compare.
+
+Two limits, stated plainly:
+
+- `disk=host-built`: the host builds the sandbox's disk from the image, and the guest does not check it yet. So PCR16 names the image the host says it used. A later release checks the image inside the guest and measures a different word there, so the two can never be confused.
+- `name=open`: the host can still run commands and read files in the sandbox, as in direct mode. Stricter profiles come later.
+
+Each time a confidential sandbox boots (on create and on start), sandboxd asks it for one attestation document, after the three PCRs are measured. It keeps the document next to the VM, in `guest-attestation.json`, with the nonce it sent and the three texts, so you can check the document yourself. A confidential pool cannot use the parked pool: a parked VM boots before it belongs to any sandbox, so there would be nothing to measure.
 
 ## Further reading
 

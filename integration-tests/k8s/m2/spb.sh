@@ -28,14 +28,16 @@
 # M2_SPB_TYPE (m7i.xlarge), M2_SPB_POOL (6G@0: 20 VMs of 256 MiB fit after
 # the slot donations), M2_SPB_STEPS ("step1 step2 step3a step3b step4
 # parked"; step5, step6, probe-*, kernel-direct, kernel-confidential,
-# eif-attest, eif-negative and sandboxd too; sandboxd runs AerolVM's own
-# sandboxd on the Nitro backend, plan §4.3), M2_PRICE_<TYPE>, and
+# eif-attest, eif-negative, sandboxd and sandboxd-confidential too;
+# sandboxd runs AerolVM's own sandboxd on the Nitro backend, plan §4.3,
+# and sandboxd-confidential runs it in confidential mode, every VM booting
+# the measured guest, plan §5.4), M2_PRICE_<TYPE>, and
 # M2_SPB_GUEST_DIR: AerolVM's guest files, the kernel from
 # packaging/guest-kernel and the EIF from packaging/guest-initrd, as a
 # release ships them or as the "Nitro guest" workflow hands them over
 # (gh run download <run> -n dist-nitro-guest-kernel -n dist-nitro-guest-image
-# -D <dir>). The kernel-* and eif-* steps need it; with it, sandboxd boots
-# that kernel too. They are checked here with the commit's own build.sh
+# -D <dir>). The kernel-*, eif-* and sandboxd-confidential steps need it;
+# with it, sandboxd boots that kernel too. They are checked here with the commit's own build.sh
 # --verify against its pins before anything is paid for, staged through
 # S3, and checked again on the machine.
 # Results: integration-tests/k8s/.state/<run>/ (report.txt, spb.txt,
@@ -63,7 +65,7 @@ guest_dir="${M2_SPB_GUEST_DIR:-}"
 needs_guest=""
 for s in $steps; do
   case "$s" in step1 | step2 | step3a | step3b | step4 | step5 | step6 | parked | sandboxd | probe-pci-off | probe-dirty-pages | probe-min-mem | probe-pause) ;;
-    kernel-direct | kernel-confidential | eif-attest | eif-negative) needs_guest="$s" ;;
+    kernel-direct | kernel-confidential | eif-attest | eif-negative | sandboxd-confidential) needs_guest="$s" ;;
     *) echo "unknown step \"$s\" in M2_SPB_STEPS" >&2; exit 2 ;;
   esac
 done
@@ -110,7 +112,7 @@ m2_stage_src "$sha"
 src_sum="$M2_SUM"
 src_url="$(m2_get_url "$M2_KEY")"
 m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py \
-  spb_guest.py spb-attest-init.sh
+  spb_guest.py spb-attest-init.sh spb_confidential.py
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
 guest_url=none guest_sum=none

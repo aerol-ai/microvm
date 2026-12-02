@@ -28,4 +28,20 @@ func TestOtherSystem(t *testing.T) {
 	if s.release() != "" || s.console() == nil {
 		t.Error("release or console")
 	}
+	if _, err := s.links(); !errors.Is(err, errLinuxOnly) {
+		t.Errorf("links = %v", err)
+	}
+	if _, err := s.netlink(nil); !errors.Is(err, errLinuxOnly) {
+		t.Errorf("netlink = %v", err)
+	}
+	for name, err := range map[string]error{
+		"mountRoot":  s.mountRoot("vda"),
+		"writeFile":  s.writeFile("/etc/x", nil, 0o600),
+		"switchRoot": s.switchRoot(),
+		"exec":       s.exec("/bin/true", nil, nil),
+	} {
+		if !errors.Is(err, errLinuxOnly) {
+			t.Errorf("%s = %v", name, err)
+		}
+	}
 }

@@ -14,7 +14,7 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 		name, backend, mode   string
 		extra                 map[string]string
 		wantBackend, wantMode string
-		wantRuntime           string
+		wantRuntime, wantEIF  string
 		wantErr               string
 	}{
 		{name: "unset is kvm, direct", wantBackend: "kvm", wantMode: "direct", wantRuntime: "firecracker"},
@@ -29,6 +29,16 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 		{name: "nitro refuses the snapshot warm pool", backend: "nitro", extra: map[string]string{"SB_FIRECRACKER_VMM_POOL_ENABLED": "true"}, wantErr: "SB_FIRECRACKER_VMM_POOL_ENABLED"},
 		{name: "nitro in privilege mode single", backend: "nitro", extra: map[string]string{"SB_PRIVILEGE_MODE": "single"}, wantBackend: "nitro", wantMode: "direct", wantRuntime: "firecracker-nitro"},
 		{name: "nitro refuses privilege mode split", backend: "nitro", extra: map[string]string{"SB_PRIVILEGE_MODE": "split"}, wantErr: "SB_PRIVILEGE_MODE=single"},
+		{name: "confidential boots the measured guest at its default path", backend: "nitro", mode: "confidential",
+			wantBackend: "nitro", wantMode: "confidential", wantRuntime: "firecracker-nitro", wantEIF: "/var/lib/sandboxd/firecracker/nitro-guest.eif"},
+		{name: "the agent image's measured guest", backend: "nitro", mode: "confidential",
+			extra:       map[string]string{"SB_FIRECRACKER_NITRO_EIF": "/opt/aerolvm/firecracker-nitro/nitro-guest.eif"},
+			wantBackend: "nitro", wantMode: "confidential", wantRuntime: "firecracker-nitro", wantEIF: "/opt/aerolvm/firecracker-nitro/nitro-guest.eif"},
+		{name: "confidential refuses a relative measured guest", backend: "nitro", mode: "confidential",
+			extra: map[string]string{"SB_FIRECRACKER_NITRO_EIF": "nitro-guest.eif"}, wantErr: "SB_FIRECRACKER_NITRO_EIF"},
+		{name: "direct mode does not read the measured guest", backend: "nitro",
+			extra:       map[string]string{"SB_FIRECRACKER_NITRO_EIF": "relative.eif"},
+			wantBackend: "nitro", wantMode: "direct", wantRuntime: "firecracker-nitro", wantEIF: "relative.eif"},
 		{name: "an unknown backend", backend: "xen", wantErr: "SB_FIRECRACKER_BACKEND"},
 		{name: "an unknown mode", mode: "half", wantErr: "SB_FIRECRACKER_NITRO_MODE"},
 	} {
@@ -36,6 +46,7 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 			t.Setenv("SB_PAT_TOKEN", "operator-pat")
 			t.Setenv("SB_FIRECRACKER_BACKEND", tc.backend)
 			t.Setenv("SB_FIRECRACKER_NITRO_MODE", tc.mode)
+			t.Setenv("SB_FIRECRACKER_NITRO_EIF", "")
 			for k, v := range tc.extra {
 				t.Setenv(k, v)
 			}
@@ -54,6 +65,9 @@ func TestLoadFirecrackerBackend(t *testing.T) {
 			}
 			if got := cfg.FirecrackerRuntime(); got != tc.wantRuntime {
 				t.Fatalf("FirecrackerRuntime() = %q, want %q", got, tc.wantRuntime)
+			}
+			if want := tc.wantEIF; want != "" && cfg.FirecrackerNitroEIF != want {
+				t.Fatalf("FirecrackerNitroEIF = %q, want %q", cfg.FirecrackerNitroEIF, want)
 			}
 		})
 	}

@@ -49,6 +49,11 @@ JSON SB_FIRECRACKER_NITRO_PARKED_POOL reads (sandboxd checks the values). */}}
 {{- if and $parked (not $nitro) }}
 {{- fail "worker.firecracker.nitroParkedPool needs worker.firecracker.enabled and backend: nitro" }}
 {{- end }}
+{{- /* A confidential VM measures its sandbox as it boots (the measured
+guest), and a parked VM has none yet: sandboxd refuses the two together. */}}
+{{- if and $parked (eq $nitroMode "confidential") }}
+{{- fail "worker.firecracker.nitroParkedPool cannot work with nitroMode: confidential: a confidential VM measures its sandbox as it boots, and a parked VM has none yet" }}
+{{- end }}
 {{- /* The V8 jail's chroots. In split the root helper links, mounts and
 removes in them, so they sit outside every folder the agent writes (the
 helper refuses a base inside one): /srv/isolate-jail, the base sandboxd
@@ -645,6 +650,11 @@ containers:
       - { name: SB_FIRECRACKER_BINARY, value: /opt/aerolvm/firecracker-nitro/firecracker }
       - { name: SB_JAILER_BINARY, value: /opt/aerolvm/firecracker-nitro/jailer }
       - { name: SB_FIRECRACKER_KERNEL, value: /opt/aerolvm/firecracker-nitro/bzImage }
+      {{- if eq $nitroMode "confidential" }}
+      # The measured guest every confidential VM boots: the EIF the
+      # release publishes with its PCRs, in place of the kernel above.
+      - { name: SB_FIRECRACKER_NITRO_EIF, value: /opt/aerolvm/firecracker-nitro/nitro-guest.eif }
+      {{- end }}
       {{- if $parked }}
       # VMs booted ahead per image and shape; a create of one takes it.
       - { name: SB_FIRECRACKER_NITRO_PARKED_POOL, value: {{ toJson $parked | quote }} }

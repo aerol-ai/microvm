@@ -11,6 +11,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -37,11 +38,15 @@ type fireRecordingRuntime struct {
 	// paths.
 	ok           *models.SandboxRuntimeState
 	destroyCalls int
+	// lastOwner is the owner the last create's context carried
+	// (runtime.CreateOwner).
+	lastOwner string
 }
 
-func (r *fireRecordingRuntime) Create(_ context.Context, req models.CreateSandboxRequest, sandboxID, _ string, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+func (r *fireRecordingRuntime) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, _ string, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	r.calls++
 	r.lastCreateReq = req
+	r.lastOwner = runtime.CreateOwner(ctx)
 	if r.ok != nil {
 		out := *r.ok
 		out.SandboxID = sandboxID

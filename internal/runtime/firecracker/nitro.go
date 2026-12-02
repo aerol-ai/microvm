@@ -124,7 +124,16 @@ func withoutBootArg(args, drop string) string {
 // and Firecracker is new enough. KVM's vmgenid check guards the restore of
 // a snapshot clone; a Nitro VM is never restored, so it does not apply.
 func (d *Driver) nitroHealth(ctx context.Context) error {
-	return d.requireFirecrackerVersion(ctx, "the Nitro backend", nitroMinFirecracker[0], nitroMinFirecracker[1], nitroMinFirecracker[2])
+	if err := d.requireFirecrackerVersion(ctx, "the Nitro backend", nitroMinFirecracker[0], nitroMinFirecracker[1], nitroMinFirecracker[2]); err != nil {
+		return err
+	}
+	// In confidential mode every VM boots the measured guest.
+	if d.confidential() {
+		if _, err := os.Stat(d.cfg.NitroEIF); err != nil {
+			return fmt.Errorf("firecracker runtime: confidential mode boots the measured guest, SB_FIRECRACKER_NITRO_EIF=%q: %w", d.cfg.NitroEIF, err)
+		}
+	}
+	return nil
 }
 
 // adoptRemedyColdStart is the remedy when a Nitro start's agent cannot be
@@ -242,16 +251,21 @@ func (d *Driver) stopNitro(ctx context.Context, sandboxID string) error {
 // write the VM stays recorded and ended, and the error is returned: nothing
 // is deleted (stopNitro).
 func (d *Driver) keepNitroDisks(ctx context.Context, sandboxID string, handle VMMHandle, slot *TapSlot, guestCID uint32, mc firecracker.MachineConfig) error {
+	var measure *guestMeasure
+	if m, ok := d.guestMeasureOf(sandboxID); ok {
+		measure = &m
+	}
 	if err := d.writeStopDir(ctx, sandboxID, handle.RunDir(), func(string) (sandboxSnapshotManifest, []string, error) {
 		return sandboxSnapshotManifest{
-			Version:    1,
-			SandboxID:  sandboxID,
-			VsockCID:   guestCID,
-			CreatedAt:  time.Now().UTC(),
-			GuestFlush: guestFlushDone,
-			Cold:       true,
-			VcpuCount:  mc.VcpuCount,
-			MemSizeMib: mc.MemSizeMib,
+			Version:      1,
+			SandboxID:    sandboxID,
+			VsockCID:     guestCID,
+			CreatedAt:    time.Now().UTC(),
+			GuestFlush:   guestFlushDone,
+			Cold:         true,
+			VcpuCount:    mc.VcpuCount,
+			MemSizeMib:   mc.MemSizeMib,
+			GuestMeasure: measure,
 		}, nil, nil
 	}); err != nil {
 		d.logger.Error("firecracker stop: the VM ended but its disks could not be kept yet; a retried stop keeps them, a destroy removes them",
@@ -308,6 +322,14 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	}
 	if !manifest.Cold || manifest.VcpuCount < 1 || manifest.MemSizeMib < 1 {
 		return nil, fmt.Errorf("firecracker runtime: start %s: it was not stopped by a Nitro node (no kept disk and VM shape); destroy it and create a new one", sandboxID)
+	}
+	if err := d.checkConfidential(); err != nil {
+		return nil, err
+	}
+	// A confidential start measures what the create did; a VM stopped
+	// before it booted the measured guest has nothing to measure.
+	if d.confidential() && manifest.GuestMeasure == nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: it was stopped before this node booted the measured guest, so there is nothing to measure it by; destroy it and create a new one", sandboxID)
 	}
 	_, _, _, keptRootfs, keptOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
 	if _, err := os.Stat(keptRootfs); err != nil {
@@ -389,6 +411,13 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	if err := d.configureVMM(ctx, client, shape, rootfsPath, slot, overlayPath); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
+	var measured *measuredBoot
+	if manifest.GuestMeasure != nil {
+		if measured, err = d.prepareMeasuredBoot(*manifest.GuestMeasure, slot, toolboxToken, handle.RunDir()); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+		}
+		defer measured.close()
+	}
 	if err := client.Action(ctx, firecracker.Action{ActionType: firecracker.ActionInstanceStart}); err != nil {
 		if full := d.nitroOutOfResources(sandboxID, err); full != nil {
 			return nil, full
@@ -397,6 +426,9 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	}
 	if err := shareSockets(ctx, handle); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: share the VM's sockets: %w", sandboxID, err)
+	}
+	if err := measured.finish(ctx); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	vsockPath := filepath.Join(handle.RunDir(), hostVsockUDSName)
 	if err := d.vsockHandshake(ctx, vsockPath, slot.VsockCID); err != nil {
@@ -418,6 +450,9 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	d.scheduleToolboxTCPProbe("start", sandboxID, slot, false)
+	if measured != nil {
+		d.setGuestMeasure(sandboxID, measured.measure)
+	}
 	d.register(sandboxID, client, handle, slot.VsockCID, true, d.hostNestedVirt())
 	tapCommitted = true
 	committed = true
