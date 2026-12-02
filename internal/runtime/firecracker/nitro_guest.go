@@ -108,10 +108,10 @@ const (
 // change what a boot is checked against. integration-tests/safety keeps
 // them equal to the pins (TestDriverPinsTheGuestPCRs).
 const (
-	guestPCR0 = "0beb7a07228b243f642dac9604a220e09045fd547797cb68ff6d372b6e51d7acdf739c08bf8564cd174f2c571b9642a0"
-	guestPCR1 = "9d48b8e6cb6f72f406bb33793f92545d70c8984dec81477c7b3d8ec2dc3c13f72b40d45e359bed3163e9d01cbd8d3aef"
+	guestPCR0 = "935152a3f024802450c4643061b5c6be5354d9e8bf946468e9c6776c122b8fde8bf572951dfebe17a695bf492ad0cca4"
+	guestPCR1 = "04c92152dfc8c1c1297a7aa540b1d215438f520be6e6e1b3f3927a05b7fad0683de63b4a42e206a36205e82fb450ec4f"
 	guestPCR2 = "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a"
-	guestPCR6 = "e8cd00e67b5a772a7f78c5b3b50415502ebf3924572ae77330a09d6a5f4d5a7aa0791139d110f8cef6818226da3d99a3"
+	guestPCR6 = "79cb51a12c03d7cfe290d4cc2b6a2b6a347b80090b38b2109f35a3b40872e5e7d7d0404b03644841294ab4c172395962"
 )
 
 // publishedGuestPCRs are the pins by PCR index.
