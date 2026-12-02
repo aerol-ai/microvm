@@ -617,8 +617,9 @@ func (h helper) Version(_ context.Context, req *rootdpb.VersionRequest) (*rootdp
 	if h.mv != nil {
 		served = append(served, moveFeatures...)
 	}
+	// A helper that makes TAPs reads EnsureTapRequest.host_mac (taps.go).
 	return &rootdpb.VersionResponse{HelperVersion: version.Version, Api: rootdpb.APIVersion, Features: served, Parts: h.servedParts(),
-		Hosts: h.hc.servedKinds(), CgroupParent: proto.String(h.cgroupParent)}, nil
+		Hosts: h.hc.servedKinds(), CgroupParent: proto.String(h.cgroupParent), TapHostMac: h.tc != nil}, nil
 }
 
 // servedParts are the parts of PrepareSandbox and ReleaseSandbox this

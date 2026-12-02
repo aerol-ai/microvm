@@ -203,6 +203,19 @@ func CheckSnapshotCID(cid uint32) error {
 	return nil
 }
 
+// CheckTapHostMAC returns, in the form `ip` takes, the MAC a stopped VM's
+// TAP gets back at its start (taphost.Slot.HostMAC): a locally
+// administered unicast MAC, as the kernel and udev give a new TAP. It is
+// only the host end of the agent's own TAP; anything else is refused with
+// RuleTap.
+func CheckTapHostMAC(mac string) (string, error) {
+	valid, ok := taphost.ValidHostMAC(mac)
+	if !ok {
+		return "", violate(RuleTap, "TAP host MAC %q: want a locally administered unicast MAC", mac)
+	}
+	return valid, nil
+}
+
 // maxFilesystemMiB bounds a filesystem the helper makes for the agent: a
 // filesystem image is a file of the agent's, as big as it asks, and this
 // is a sandbox disk's cap (models: a disk of at most 1024 GiB).
