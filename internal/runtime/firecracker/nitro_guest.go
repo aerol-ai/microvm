@@ -18,11 +18,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/nitroattest"
 )
 
 // The measured guest (plans/security-gaps-m1-m4.md §5.2 and §5.4): on a
@@ -41,9 +44,14 @@ import (
 // measures the image, the profile and the sandbox into PCR16-18 and locks
 // them, sets up the network, mounts the disk and writes the files; the
 // driver checks the PCR values the init's NSM answered, asks for one
-// attestation document, keeps it next to the VM (guestAttestationName),
-// and says DONE. The init then makes the disk the root and runs
-// toolboxd-init, and the create goes on as on any Nitro VM.
+// attestation document, checks it (pkg/nitroattest: AWS's root, the
+// signature, the nonce, the time, the published PCR0-2 and PCR6 and the
+// sandbox's PCR16-18), keeps it next to the VM (guestAttestationName), and
+// says DONE. The init then makes the disk the root and runs toolboxd-init,
+// and the create goes on as on any Nitro VM. A document that fails a check
+// fails the boot, and the create or start unwinds as any failed one does.
+// Every measured boot, good or not, writes one guest_attestation record to
+// the audit log (GuestAttestationRecorder).
 //
 // The direct mode and KVM do none of this (R18): every place below is
 // behind d.confidential().
@@ -78,6 +86,47 @@ const (
 	// longest (the NSM's answer is at most 12 KiB, base64 makes it 16).
 	guestInitMaxLine = 64 << 10
 )
+
+// The measured guest's published PCRs (packaging/guest-initrd/nitro.env,
+// NITRO_GUEST_PCR{0,1,2,6}_X86_64): every confidential VM boots that EIF
+// as it is, so its document must carry exactly these. They are compiled
+// in, not read from a file next to the EIF, so the node's files cannot
+// change what a boot is checked against. integration-tests/safety keeps
+// them equal to the pins (TestDriverPinsTheGuestPCRs).
+const (
+	guestPCR0 = "26f55d40f04945c638fb4a08cc45b19315414cd46ec012f2cbdfc169bbe087456a718037bbf3579374339944b199c821"
+	guestPCR1 = "c4b78620497eea37bcff8bab2ff5ea38e1b02c938c53a309d8dcc5187725183e83869e1620e9f1952a262bec61d91d61"
+	guestPCR2 = "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a"
+	guestPCR6 = "e26241a0a0011565a6bf009ac53578a28f22775404efbd01114d0280b5994882513bdc183315f709b04f9a85af4d110a"
+)
+
+// publishedGuestPCRs are the pins by PCR index.
+var publishedGuestPCRs = map[int]string{0: guestPCR0, 1: guestPCR1, 2: guestPCR2, 6: guestPCR6}
+
+// guestAttestPolicy is what a measured boot's document is checked against,
+// besides the sandbox's own PCR16-18. Its zero value is production: AWS's
+// root, the published PCRs, the wall clock and crypto/rand. Tests replace
+// parts of it (a root of their own, a live document's nonce and time).
+type guestAttestPolicy struct {
+	root  string                    // nitroattest Want.RootSHA256; "" is AWS's root
+	pcrs  map[int]string            // nil is publishedGuestPCRs
+	now   func() time.Time          // nil is time.Now
+	nonce func([]byte) (int, error) // nil is crypto/rand.Read
+}
+
+// GuestAttestationRecorder takes the result of every measured boot's
+// attestation check, for the audit log; *service.Service implements it
+// (internal/service guest_attestation_audit.go). It is called on the boot
+// path and must not block.
+type GuestAttestationRecorder interface {
+	RecordGuestAttestation(ctx context.Context, rec sbruntime.GuestAttestation)
+}
+
+// SetGuestAttestationRecorder wires the recorder. Called once from
+// pkg/daemon after the service is built; nil records nothing.
+func (d *Driver) SetGuestAttestationRecorder(r GuestAttestationRecorder) {
+	d.attestRecorder = r
+}
 
 // The texts measured into PCR16, PCR17 and PCR18, the same as the init's
 // (cmd/aerolvm-guest-init boot.go; integration-tests/safety keeps the two in
@@ -151,12 +200,17 @@ func (m guestMeasure) pcrs() [3]string {
 	return out
 }
 
-// measurePCR is a PCR measured once with text: SHA-384(48 zero bytes ||
-// SHA-384(text)), in hex.
+// measurePCR is a PCR measured once with text, in hex.
 func measurePCR(text string) string {
+	return hex.EncodeToString(measuredPCR(text))
+}
+
+// measuredPCR is a PCR measured once with text: SHA-384(48 zero bytes ||
+// SHA-384(text)).
+func measuredPCR(text string) []byte {
 	inner := sha512.Sum384([]byte(text))
 	outer := sha512.Sum384(append(make([]byte, sha512.Size384), inner[:]...))
-	return hex.EncodeToString(outer[:])
+	return outer[:]
 }
 
 // guestBootConfig is the BOOT line's JSON (cmd/aerolvm-guest-init boot.go
@@ -230,13 +284,18 @@ func (d *Driver) listenGuestInit(runDir string) (*net.UnixListener, error) {
 		return nil, err
 	}
 	if d.cfg.UseJailer && (d.cfg.JailerUID != 0 || d.cfg.JailerGID != 0) {
-		if err := chownStaged(path, d.cfg.JailerUID, d.cfg.JailerGID); err != nil {
+		// Lchown: the socket itself, never what a link at its name points to.
+		if err := lchownStaged(path, d.cfg.JailerUID, d.cfg.JailerGID); err != nil {
 			_ = ln.Close()
 			return nil, fmt.Errorf("chown %s to jailer %d:%d: %w", filepath.Base(path), d.cfg.JailerUID, d.cfg.JailerGID, err)
 		}
 	}
 	return ln, nil
 }
+
+// lchownStaged is os.Lchown; tests replace it, since only root may give a
+// file away.
+var lchownStaged = os.Lchown
 
 // guestAttestation is the record of a measured boot (guestAttestationName).
 type guestAttestation struct {
@@ -251,15 +310,30 @@ type guestAttestation struct {
 	Nonce    string    `json:"nonce"`
 	Document string    `json:"document"`
 	At       time.Time `json:"at"`
+	// Verified says sandboxd checked the document (pkg/nitroattest) and it
+	// passed; a record is kept only then. DocumentSHA256 is the SHA-256 of
+	// the document inside the NSM's answer, as the audit record names it.
+	Verified       bool   `json:"verified"`
+	DocumentSHA256 string `json:"document_sha256"`
 }
 
 // bootMeasuredGuest talks to the init of a confidential VM that has just
 // started: it takes the init's connection on ln, checks its protocol,
 // sends BOOT, checks the PCR16-18 values the init's NSM answered against
-// the measure, asks for an attestation document on a fresh nonce, writes
-// the record into runDir, and says DONE. Every wait is bounded; ctx ends
-// them all.
-func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m guestMeasure) error {
+// the measure, asks for an attestation document on a fresh nonce, checks
+// the document (checkGuestDocument), writes the record into runDir, and
+// says DONE. Every wait is bounded; ctx ends them all. Whatever the
+// outcome, it hands the recorder one result.
+func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m guestMeasure) (err error) {
+	res := sbruntime.GuestAttestation{SandboxID: m.SandboxID, Owner: m.Owner, Check: sbruntime.GuestAttestationGuestFailed}
+	defer func() {
+		if err == nil {
+			res.Verified, res.Check = true, sbruntime.GuestAttestationVerified
+		}
+		if d.attestRecorder != nil {
+			d.attestRecorder.RecordGuestAttestation(ctx, res)
+		}
+	}()
 	deadline := time.Now().Add(guestInitDialTimeout)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
@@ -328,47 +402,142 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	for i := range want {
 		index := strconv.Itoa(16 + i)
 		if values[i] != want[i] {
+			res.Check = sbruntime.GuestAttestationMeasureMismatch
 			return fmt.Errorf("PCR%s is %s, but %q measures as %s", index, guestLine(values[i]), texts[i], want[i])
 		}
 		rec.Texts[index], rec.PCRs[index] = texts[i], want[i]
 	}
 	nonce := make([]byte, 32)
-	if _, err := rand.Read(nonce); err != nil {
+	readNonce := d.guestAttest.nonce
+	if readNonce == nil {
+		readNonce = rand.Read
+	}
+	if _, err := readNonce(nonce); err != nil {
 		return err
 	}
 	rec.Nonce = hex.EncodeToString(nonce)
+	res.Nonce = rec.Nonce
+	now := d.guestAttest.now
+	if now == nil {
+		now = time.Now
+	}
+	sent := now()
 	answer, err = step("ATTEST " + rec.Nonce)
 	if err != nil {
 		return fmt.Errorf("ATTEST: %w", err)
 	}
+	received := now()
 	doc, ok := strings.CutPrefix(answer, "DOC ")
 	if !ok {
+		res.Check = sbruntime.GuestAttestationNoDocument
 		return fmt.Errorf("the guest gave no attestation document: %s", guestLine(answer))
 	}
-	docBytes, err := base64.StdEncoding.DecodeString(doc)
-	if err != nil || len(docBytes) == 0 {
+	nsmAnswer, err := base64.StdEncoding.DecodeString(doc)
+	if err != nil || len(nsmAnswer) == 0 {
+		res.Check = sbruntime.GuestAttestationNoDocument
 		return errors.New("the guest's attestation document is not base64")
 	}
+	if err := d.checkGuestDocument(nsmAnswer, m, nonce, sent, received, &res); err != nil {
+		return err
+	}
 	rec.Document, rec.At = doc, time.Now().UTC()
+	rec.Verified, rec.DocumentSHA256 = true, res.DocumentSHA256
 	if err := writeGuestAttestation(runDir, rec); err != nil {
 		return fmt.Errorf("keep the attestation document: %w", err)
 	}
 	if answer, err = step("DONE"); err != nil || answer != "BYE" {
 		return fmt.Errorf("DONE: the guest answered %q (%v)", guestLine(answer), err)
 	}
-	sum := sha256.Sum256(docBytes)
 	d.logger.Info("firecracker create: measured guest booted",
-		"sandbox_id", m.SandboxID, "hello", hello, "pcr16", want[0], "pcr17", want[1], "pcr18", want[2],
-		"document_sha256", hex.EncodeToString(sum[:]))
+		"sandbox_id", m.SandboxID, "hello", hello, "pcr0", res.PCR0, "pcr16", want[0], "pcr17", want[1], "pcr18", want[2],
+		"document_sha256", res.DocumentSHA256)
 	return nil
 }
 
+// checkGuestDocument checks the init's NSM answer: an Attestation whose
+// document chains to AWS's root, is signed by its certificate, carries
+// nonce, was made between sent and received (give or take
+// nitroattest.MaxClockSkew), and shows the published PCR0-2 and PCR6 and
+// the sandbox's PCR16-18. It fills res with what the document carried and,
+// on a refusal, the check that refused it.
+func (d *Driver) checkGuestDocument(nsmAnswer []byte, m guestMeasure, nonce []byte, sent, received time.Time, res *sbruntime.GuestAttestation) error {
+	cose, err := nitroattest.FromNSMAnswer(nsmAnswer)
+	if err != nil {
+		res.Check = string(nitroattest.CheckOf(err))
+		return fmt.Errorf("the guest's attestation: %w", err)
+	}
+	sum := sha256.Sum256(cose)
+	res.DocumentSHA256 = hex.EncodeToString(sum[:])
+	want, err := d.guestAttestWant(m, nonce, sent, received)
+	if err != nil {
+		return err
+	}
+	doc, err := nitroattest.Verify(cose, want)
+	if doc != nil {
+		res.PCR0, res.PCR16, res.PCR17, res.PCR18 = doc.PCR(0), doc.PCR(16), doc.PCR(17), doc.PCR(18)
+	}
+	if err != nil {
+		if c := nitroattest.CheckOf(err); c != "" {
+			res.Check = string(c)
+		}
+		return fmt.Errorf("the guest's attestation: %w", err)
+	}
+	return nil
+}
+
+// guestAttestWant is what m's boot's document must show.
+func (d *Driver) guestAttestWant(m guestMeasure, nonce []byte, sent, received time.Time) (nitroattest.Want, error) {
+	published := d.guestAttest.pcrs
+	if published == nil {
+		published = publishedGuestPCRs
+	}
+	pcrs := make(map[int][]byte, len(published)+3)
+	for i, h := range published {
+		b, err := hex.DecodeString(h)
+		if err != nil {
+			return nitroattest.Want{}, fmt.Errorf("the measured guest's pinned PCR%d is not hex: %w", i, err)
+		}
+		pcrs[i] = b
+	}
+	for i, text := range m.texts() {
+		pcrs[16+i] = measuredPCR(text)
+	}
+	return nitroattest.Want{
+		Nonce:      nonce,
+		PCRs:       pcrs,
+		NotBefore:  sent.Add(-nitroattest.MaxClockSkew),
+		NotAfter:   received.Add(nitroattest.MaxClockSkew),
+		RootSHA256: d.guestAttest.root,
+	}, nil
+}
+
+// writeGuestAttestation writes the record into the VM's run folder, the
+// jail, whose files the VM's user may change. sandboxd writes it as a new
+// file: whatever is at its name is removed first, and the create refuses a
+// name that appears again in between (O_EXCL) or is a link (O_NOFOLLOW).
 func writeGuestAttestation(runDir string, rec guestAttestation) error {
 	raw, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(runDir, guestAttestationName), append(raw, '\n'), 0o644)
+	path := filepath.Join(runDir, guestAttestationName)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
 }
 
 // guestLine cuts a line from the guest for an error message.

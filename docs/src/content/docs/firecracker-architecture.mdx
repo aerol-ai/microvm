@@ -427,7 +427,16 @@ Two limits, stated plainly:
 - `disk=host-built`: the host builds the sandbox's disk from the image, and the guest does not check it yet. So PCR16 names the image the host says it used. A later release checks the image inside the guest and measures a different word there, so the two can never be confused.
 - `name=open`: the host can still run commands and read files in the sandbox, as in direct mode. Stricter profiles come later.
 
-Each time a confidential sandbox boots (on create and on start), sandboxd asks it for one attestation document, after the three PCRs are measured. It keeps the document next to the VM, in `guest-attestation.json`, with the nonce it sent and the three texts, so you can check the document yourself. A confidential pool cannot use the parked pool: a parked VM boots before it belongs to any sandbox, so there would be nothing to measure.
+Each time a confidential sandbox boots (on create and on start), sandboxd asks it for one attestation document, after the three PCRs are measured. Then it checks the document before the sandbox starts:
+
+- the document is signed, and its certificates lead to the AWS Nitro Enclaves root certificate. sandboxd compares that root by its full SHA-256 fingerprint, `641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b`, the one AWS publishes;
+- every certificate was valid when the document was made;
+- it carries the nonce sandboxd just sent, and it was made within two minutes of the request;
+- its PCR0, PCR1, PCR2 and PCR6 are this release's values, and its PCR16, PCR17 and PCR18 are the sandbox's own. A PCR0 of all zeros (debug mode) is refused.
+
+If any check fails, the create or start fails and the VM is removed. Either way, sandboxd writes one `guest_attestation` record to the [audit log](/enterprise/audit-evidence/#what-a-record-holds), with the result and the PCRs. These checks run on the worker machine itself. So they catch a wrong or old guest early, but they cannot protect secrets from someone with root on that machine: that needs a check made somewhere else, such as a KMS key policy on PCR0.
+
+sandboxd keeps the document next to the VM, in `guest-attestation.json`, with the nonce it sent and the three texts, so you can check the document yourself. A confidential pool cannot use the parked pool: a parked VM boots before it belongs to any sandbox, so there would be nothing to measure.
 
 ## Further reading
 

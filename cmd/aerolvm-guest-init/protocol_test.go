@@ -78,7 +78,7 @@ type timeoutReader struct{}
 func (timeoutReader) Read([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
 
 func TestServe(t *testing.T) {
-	doc := []byte{0xA1, 0x6B, 'A', 't', 't'}
+	doc := attestationAnswer([]byte("a document"))
 	docLine := "DOC " + base64.StdEncoding.EncodeToString(doc)
 	nonce := bytes.Repeat([]byte{0xAB}, maxNonce)
 	for _, tc := range []struct {
@@ -87,6 +87,7 @@ func TestServe(t *testing.T) {
 		in        io.Reader
 		failAt    int
 		nsmErr    error
+		nsmAnswer []byte // what the NSM answers; nil is doc
 		deadline  error
 		wantOut   string
 		wantDone  bool
@@ -104,6 +105,20 @@ func TestServe(t *testing.T) {
 		{name: "not hex", host: "ATTEST zz\n", wantOut: "HELLO\nERR the nonce is not hex\n"},
 		{name: "the NSM fails", host: "ATTEST 01\n", nsmErr: errors.New("ioctl: no such device"),
 			wantOut: "HELLO\nERR nsm: ioctl: no such device\n", wantNonce: [][]byte{{1}}},
+		// The NSM's own error answer is not a document: never a DOC line.
+		{name: "the NSM answers an error", host: "ATTEST 01\n", nsmAnswer: cborText([]byte{0xA1, 0x65, 'E', 'r', 'r', 'o', 'r'}, "InvalidArgument"),
+			wantOut: "HELLO\nERR nsm: the NSM answered error InvalidArgument\n", wantNonce: [][]byte{{1}}},
+		{name: "the NSM answers an Attestation with no document", host: "ATTEST 01\n",
+			nsmAnswer: append(cborText([]byte{0xA1, 0x6B, 'A', 't', 't', 'e', 's', 't', 'a', 't', 'i', 'o', 'n', 0xA1}, "public_key"), 0xF6),
+			wantOut:   "HELLO\nERR nsm: the NSM's Attestation answer has no document\n", wantNonce: [][]byte{{1}}},
+		{name: "the NSM answers the bare name Attestation", host: "ATTEST 01\n", nsmAnswer: cborText(nil, "Attestation"),
+			wantOut: "HELLO\nERR nsm: the NSM's Attestation answer has no document\n", wantNonce: [][]byte{{1}}},
+		{name: "the NSM answers another variant", host: "ATTEST 01\n", nsmAnswer: cborText(nil, "LockPCR"),
+			wantOut: "HELLO\nERR nsm: the NSM did not answer Attestation\n", wantNonce: [][]byte{{1}}},
+		{name: "the NSM answers an empty document", host: "ATTEST 01\n", nsmAnswer: attestationAnswer(nil),
+			wantOut: "HELLO\nERR nsm: the NSM's Attestation answer has no document\n", wantNonce: [][]byte{{1}}},
+		{name: "the NSM answers no CBOR", host: "ATTEST 01\n", nsmAnswer: []byte{0xA1, 0x6B, 'A', 't', 't'},
+			wantOut: "HELLO\nERR nsm: the NSM's answer is not CBOR: cut short\n", wantNonce: [][]byte{{1}}},
 		{name: "an unknown request, then CRLF lines", host: "HELLO\r\nATTEST 01\r\n",
 			wantOut: "HELLO\nERR unknown request\n" + docLine + "\n", wantNonce: [][]byte{{1}}},
 		{name: "DONE ends the connection", host: "DONE\nATTEST 01\n", wantOut: "HELLO\nBYE\n", wantDone: true},
@@ -130,6 +145,9 @@ func TestServe(t *testing.T) {
 			var got [][]byte
 			g := &guest{sys: &fakeSystem{nsmFn: func(req []byte) ([]byte, error) {
 				got = append(got, nonceOf(t, req))
+				if tc.nsmAnswer != nil {
+					return tc.nsmAnswer, tc.nsmErr
+				}
 				return doc, tc.nsmErr
 			}}}
 			done, err := serve(c, "HELLO", g.answer)
@@ -161,6 +179,17 @@ func TestServe(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+// attestationAnswer is the NSM's answer to an Attestation request:
+// {"Attestation": {"document": doc}}.
+func attestationAnswer(doc []byte) []byte {
+	r := cborText([]byte{0xA1}, "Attestation")
+	r = cborText(append(r, 0xA1), "document")
+	return cborBytes(r, doc)
+}
+
+// fakeDocLine is the DOC line for fakeNSM's document.
+var fakeDocLine = "DOC " + base64.StdEncoding.EncodeToString(attestationAnswer([]byte{1}))
 
 // nonceOf reads the nonce out of a request attestationRequest made: nil
 // when it carries null.
@@ -266,7 +295,7 @@ func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 	}
 	m := v.(map[string]any)
 	if _, ok := m["Attestation"]; ok {
-		return []byte{1}, nil
+		return attestationAnswer([]byte{1}), nil
 	}
 	if e, ok := m["ExtendPCR"].(map[string]any); ok {
 		i := int(e["index"].(uint64))
@@ -376,7 +405,7 @@ func TestRun(t *testing.T) {
 			if !c.closed {
 				t.Errorf("connection %d left open", i)
 			}
-			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 2 6.18.62\nDOC AQ==\nBYE\n") {
+			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 2 6.18.62\n"+fakeDocLine+"\nBYE\n") {
 				t.Errorf("connection %d got %q", i, c.out.String())
 			}
 		}
@@ -412,7 +441,7 @@ func TestRun(t *testing.T) {
 			t.Fatalf("run = %v, want the start's exec", err)
 		}
 		out := f.conns[0].out.String()
-		want := fmt.Sprintf("AEROLVM-GUEST-INIT 2 6.18.62\nMEASURED %s\nDOC AQ==\nBYE\n", wantPCRs(goodConfig()))
+		want := fmt.Sprintf("AEROLVM-GUEST-INIT 2 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nBYE\n", wantPCRs(goodConfig()))
 		if out != want {
 			t.Errorf("guest wrote %q, want %q", out, want)
 		}

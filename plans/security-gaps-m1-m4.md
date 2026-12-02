@@ -1496,6 +1496,32 @@ M3c: on request.
   `packaging/guest-initrd/nitro.env`; the chart points a confidential pool
   at it. The direct-mode and KVM paths stay as they are (R18). The live
   check's `sandboxd-confidential` step proves it through sandboxd.
+- **Done for M3 step 3 (the document checker and the audit record):**
+  `pkg/nitroattest` checks an NSM document with the standard library only:
+  the COSE_Sign1 (ES384 only), the chain from `cabundle`'s first
+  certificate, compared by its full SHA-256 fingerprint with AWS Nitro
+  Enclaves Root-G1 (`641a0321…bb5b`, pinned in the code, no setting),
+  every certificate in date at the document's own timestamp, the
+  signature, digest `SHA384`, the nonce sent, a timestamp between the
+  request and the answer give or take two minutes (the live kit's
+  `SKEW_MS`), PCR0 not all zeros, and every pinned PCR. The NSM writes the
+  payload as an indefinite-length map, so the reader takes indefinite
+  arrays and maps, and nothing else of that kind. Its test data are real
+  documents from m3-eif-1202. A confidential boot checks its document
+  before `DONE`, against the published PCR0-2 and PCR6 (compiled into
+  sandboxd; `integration-tests/safety` keeps them equal to `nitro.env`)
+  and the sandbox's PCR16-18. A refusal fails the create or start, which
+  unwinds as any failed boot does. The init now answers `ERR` unless the
+  NSM answered an Attestation with a document. Every measured boot writes
+  one `guest_attestation` audit record: a new kind and no new field (like
+  `key_custody_changed`), `reason` from a fixed list, `ref` = PCR0,
+  PCR16-18, the document's SHA-256 and the nonce. The live check's
+  `sandboxd-confidential` step also checks the record says `verified` and
+  the audit log has that boot's record. This check runs on the worker, so
+  it stops a wrong or old guest early; it does not stop worker root. The
+  checks that guard secrets are KMS's (`CiphertextForRecipient`, next) and
+  the server's for the other custody providers, which reuse
+  `pkg/nitroattest`.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

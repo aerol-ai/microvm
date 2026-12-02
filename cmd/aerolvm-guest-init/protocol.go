@@ -133,7 +133,7 @@ func run(s system, attempts int) error {
 //
 //	guest: AEROLVM-GUEST-INIT 2 <kernel release>
 //	host:  ATTEST [<nonce in hex>]
-//	guest: DOC <the NSM's raw CBOR answer, base64>   or   ERR <reason>
+//	guest: DOC <the NSM's raw CBOR answer, an Attestation, base64>   or   ERR <reason>
 //	host:  BOOT <the sandbox's boot config, JSON in base64>   (boot.go)
 //	guest: MEASURED <PCR16> <PCR17> <PCR18>, each in hex       or   ERR <reason>
 //	host:  DONE
@@ -192,7 +192,10 @@ func (g *guest) answer(line string) string {
 	}
 }
 
-// attest answers one ATTEST: the NSM's attestation document on the nonce.
+// attest answers one ATTEST: the NSM's answer on the nonce, as it came,
+// when it is an Attestation with a document. Any other answer (the NSM's
+// {"Error": ...} among them) is ERR, so a DOC line always carries a
+// document; the host checks the document itself either way.
 func attest(arg string, nsm func([]byte) ([]byte, error)) string {
 	nonce, err := hex.DecodeString(arg)
 	if err != nil {
@@ -201,11 +204,18 @@ func attest(arg string, nsm func([]byte) ([]byte, error)) string {
 	if len(nonce) > maxNonce {
 		return fmt.Sprintf("ERR the nonce is longer than %d bytes", maxNonce)
 	}
-	doc, err := nsm(attestationRequest(nonce))
+	answer, err := nsm(attestationRequest(nonce))
 	if err != nil {
 		return "ERR nsm: " + err.Error()
 	}
-	return "DOC " + base64.StdEncoding.EncodeToString(doc)
+	fields, err := nsmAnswer(answer, "Attestation")
+	if err != nil {
+		return "ERR nsm: " + err.Error()
+	}
+	if doc, ok := fields["document"].([]byte); !ok || len(doc) == 0 {
+		return "ERR nsm: the NSM's Attestation answer has no document"
+	}
+	return "DOC " + base64.StdEncoding.EncodeToString(answer)
 }
 
 // boot answers one BOOT: it reads the config, measures the sandbox into

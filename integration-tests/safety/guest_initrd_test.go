@@ -892,6 +892,22 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	}
 }
 
+// TestDriverPinsTheGuestPCRs: the driver checks every confidential boot's
+// attestation document against PCR0, PCR1, PCR2 and PCR6 compiled into
+// sandboxd (internal/runtime/firecracker nitro_guest.go). They must be the
+// values nitro.env pins, the EIF the agent image carries: a new guest with
+// old values in the driver would refuse every confidential create.
+func TestDriverPinsTheGuestPCRs(t *testing.T) {
+	env := readGuestInitrdEnv(t)
+	drv := goConsts(t, filepath.Join(repoRoot(t), "internal", "runtime", "firecracker", "nitro_guest.go"))
+	for _, n := range []string{"0", "1", "2", "6"} {
+		pin, got := env["NITRO_GUEST_PCR"+n+"_X86_64"], drv["guestPCR"+n]
+		if pin == "" || got != pin {
+			t.Errorf("the driver's guestPCR%s = %q, nitro.env pins %q: update nitro_guest.go with nitro.env", n, got, pin)
+		}
+	}
+}
+
 // TestAgentImageTakesThePinnedMeasuredGuest: the aerolvm image carries the
 // EIF confidential VMs boot, the one the release built and checked
 // (guest-kernel.yml), and only through the SHA-256 that
