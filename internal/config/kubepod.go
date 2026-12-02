@@ -66,7 +66,39 @@ type KubepodConfig struct {
 	// network rules hold. Without it they are refused (501
 	// network_policy_unenforced), as on a node whose firewall is off.
 	EgressEnforced bool
+	// Pool is the warm pool (SB_KUBEPOD_POOL_*). Its zero value is off.
+	Pool KubepodPool
 }
+
+// KubepodPool is pod mode's warm pool (plans/security-gaps-m1-m4.md §6.2,
+// "Warm pool"; internal/runtime/kubepod warm.go): sandbox pods made ahead
+// of demand, per image, runtime and size, each one's toolboxd parked until
+// a create adopts it with no Kubernetes write. Off by default. Every field
+// is zero while it is off.
+type KubepodPool struct {
+	// Enabled turns it on. SB_KUBEPOD_POOL_ENABLED.
+	Enabled bool
+	// Depth is the parked pods kept per image, runtime and size.
+	// SB_KUBEPOD_POOL_DEPTH, default 2.
+	Depth int
+	// Images are parked from the start, at the default size and runtime.
+	// SB_KUBEPOD_POOL_IMAGES, comma-separated. Other images are learned
+	// from creates that missed, up to MaxImages.
+	Images []string
+	// MaxImages caps the learned targets (least recently used goes).
+	// SB_KUBEPOD_POOL_MAX_IMAGES, default 8.
+	MaxImages int
+	// IdleTTL drops a learned target no create has used for this long, and
+	// its parked pods. SB_KUBEPOD_POOL_IDLE_TTL, default 15m; 0 never.
+	IdleTTL time.Duration
+	// RefillInterval is how often the pool parks what it lacks.
+	// SB_KUBEPOD_POOL_REFILL_INTERVAL, default 5s.
+	RefillInterval time.Duration
+}
+
+// maxKubepodPoolDepth bounds SB_KUBEPOD_POOL_DEPTH and _MAX_IMAGES: each
+// parked pod is a pod in the cluster, holding its size until it is used.
+const maxKubepodPoolDepth = 64
 
 // DefaultEgressProxyPort is the egress gateway Service's proxy port.
 const DefaultEgressProxyPort = 3128
@@ -181,8 +213,52 @@ func (c *Config) loadKubepod() error {
 	if err := c.loadKubepodEgress(&k); err != nil {
 		return err
 	}
+	pool, err := loadKubepodPool()
+	if err != nil {
+		return err
+	}
+	k.Pool = pool
 	c.Kubepod = k
 	return nil
+}
+
+// loadKubepodPool reads the warm pool's settings, strictly: a value that
+// does not parse is refused, never taken as its default.
+func loadKubepodPool() (KubepodPool, error) {
+	v := strings.TrimSpace(os.Getenv("SB_KUBEPOD_POOL_ENABLED"))
+	if v == "" {
+		return KubepodPool{}, nil
+	}
+	on, err := strconv.ParseBool(v)
+	if err != nil {
+		return KubepodPool{}, fmt.Errorf("SB_KUBEPOD_POOL_ENABLED must be true or false, got %q", v)
+	}
+	if !on {
+		return KubepodPool{}, nil
+	}
+	p := KubepodPool{
+		Enabled: true, Depth: 2, MaxImages: 8, IdleTTL: 15 * time.Minute, RefillInterval: 5 * time.Second,
+		Images: parseImageGCWhitelist(os.Getenv("SB_KUBEPOD_POOL_IMAGES")),
+	}
+	for env, n := range map[string]*int{"SB_KUBEPOD_POOL_DEPTH": &p.Depth, "SB_KUBEPOD_POOL_MAX_IMAGES": &p.MaxImages} {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			got, err := strconv.Atoi(v)
+			if err != nil || got < 1 || got > maxKubepodPoolDepth {
+				return KubepodPool{}, fmt.Errorf("%s must be a whole number from 1 to %d, got %q", env, maxKubepodPoolDepth, v)
+			}
+			*n = got
+		}
+	}
+	for env, d := range map[string]*time.Duration{"SB_KUBEPOD_POOL_IDLE_TTL": &p.IdleTTL, "SB_KUBEPOD_POOL_REFILL_INTERVAL": &p.RefillInterval} {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+			got, err := time.ParseDuration(v)
+			if err != nil || got < 0 || got == 0 && env == "SB_KUBEPOD_POOL_REFILL_INTERVAL" {
+				return KubepodPool{}, fmt.Errorf("%s must be a duration such as 5s (the refill interval above zero), got %q", env, v)
+			}
+			*d = got
+		}
+	}
+	return p, nil
 }
 
 // loadKubepodEgress reads where sandbox pods' egress goes: the gateway's

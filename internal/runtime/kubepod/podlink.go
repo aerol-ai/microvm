@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -293,7 +292,10 @@ func (d *Driver) adopt(ctx context.Context, l *podLink, sandboxID, token string,
 // refuses any request that is not https (httpsOnly). The plain port
 // answers /health only.
 func (d *Driver) ToolboxEndpoint(ctx context.Context, containerRef string) (*http.Client, string, error) {
-	name := podName(strings.TrimSpace(containerRef))
+	name := d.podFor(containerRef)
+	if d.parkedOnly(name) {
+		return nil, "", fmt.Errorf("kubepod: %s is a parked pod, no sandbox's toolbox", name)
+	}
 	p, err := d.getPod(ctx, name)
 	if err != nil {
 		return nil, "", err

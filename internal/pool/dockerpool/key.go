@@ -13,6 +13,12 @@ type Key struct {
 	ImageRegistryRef      string
 	ImageDistributionMode string
 	Runtime               string
+	// Variant is what else a parked slot is made with that a create must
+	// match and that the fields above do not name: pod mode's size and
+	// non-root rule (kubepodpool.Variant), since a pod cannot change them
+	// once it runs. Empty for the Docker and containerd pools, whose keys
+	// are then exactly what they were.
+	Variant string
 }
 
 // KeyString returns a stable map key for the pool. It canonicalizes through
@@ -33,13 +39,17 @@ func (k Key) KeyString() string {
 	if (mode == models.ImageDistributionExternalRegistry || mode == models.ImageDistributionAOCR) && ref == "" {
 		ref = image
 	}
-	return strings.Join([]string{
+	ks := strings.Join([]string{
 		image,
 		strings.TrimSpace(k.ImageDigest),
 		ref,
 		mode,
 		strings.TrimSpace(k.Runtime),
 	}, "\x00")
+	if v := strings.TrimSpace(k.Variant); v != "" {
+		ks += "\x00" + v
+	}
+	return ks
 }
 
 // KeyFromRequest builds a pool key from a create request and resolved runtime.

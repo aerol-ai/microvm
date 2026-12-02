@@ -573,3 +573,45 @@ func TestHelperProcessMainPodMode(t *testing.T) {
 	main()
 	os.Exit(0)
 }
+
+// A warm pool's parked pod has no sandbox ID: its first adopt names the
+// sandbox and binds it, as if the pod were made for it, before the env,
+// the token or the command. No later adopt can name another sandbox, even
+// with the same token, and an adopt that names none is refused.
+func TestParkedPodAdoptBindsTheFirstSandbox(t *testing.T) {
+	a, srv, starts := newAdopter(t, "")
+	var set []string
+	a.setenv = func(k, v string) error { set = append(set, k+"="+v); return nil }
+	if rec := postAdopt(t, a, readyproto.AdoptFrame{Token: "tok", Nonce: "n"}); rec.Code != http.StatusBadRequest || starts.Load() != 0 {
+		t.Fatalf("adopt naming no sandbox = %d, starts %d", rec.Code, starts.Load())
+	}
+	frame := readyproto.AdoptFrame{SandboxID: "sb-warm", Token: "tok", Nonce: "n"}
+	if rec := postAdopt(t, a, frame); rec.Code != http.StatusOK || starts.Load() != 1 {
+		t.Fatalf("first adopt = %d %s, starts %d", rec.Code, rec.Body, starts.Load())
+	}
+	if id, _ := srv.identity(); id != "sb-warm" || a.sandboxID != "sb-warm" || !slices.Equal(set, []string{"SB_SANDBOX_ID=sb-warm"}) {
+		t.Fatalf("bound to %q (adopter %q), env %v", id, a.sandboxID, set)
+	}
+	other := frame
+	other.SandboxID = "sb-other"
+	if rec := postAdopt(t, a, other); rec.Code != http.StatusConflict {
+		t.Fatalf("same token, another sandbox = %d", rec.Code)
+	}
+	if rec := postAdopt(t, a, frame); rec.Code != http.StatusOK || len(set) != 1 {
+		t.Fatalf("repeat adopt = %d, env set %v", rec.Code, set)
+	}
+	if id, _ := srv.identity(); id != "sb-warm" {
+		t.Fatalf("sandbox after the refused adopt = %q", id)
+	}
+}
+
+func TestParkedPodAdoptEnvFailureBindsNothing(t *testing.T) {
+	a, _, starts := newAdopter(t, "")
+	a.setenv = func(string, string) error { return errors.New("no env") }
+	if rec := postAdopt(t, a, readyproto.AdoptFrame{SandboxID: "sb-warm", Token: "tok", Nonce: "n"}); rec.Code != http.StatusBadRequest || starts.Load() != 0 {
+		t.Fatalf("adopt = %d, starts %d", rec.Code, starts.Load())
+	}
+	if a.sandboxID != "" {
+		t.Fatalf("bound to %q though the env could not be set", a.sandboxID)
+	}
+}

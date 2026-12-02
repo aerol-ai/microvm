@@ -86,6 +86,28 @@ In pod mode, egress rules work for programs that use the proxy: most HTTP client
 | `podMode.workerCertificate` | A sandbox pod takes calls only from a certificate its worker CA signed that names its worker. Empty: the chart makes the CA once, keeps it across upgrades, and signs a new worker certificate (two years) at each upgrade. `helm install` and `helm upgrade` read the CA back, and so does Flux, which runs them. `helm template` and Argo CD cannot keep the CA: give your own instead. `existingSecret`: a `kubernetes.io/tls` Secret in the release namespace, for client use, with the DNS name `node:<release>-0`. `existingCAConfigMap`: a ConfigMap whose `ca.crt` signed it. It must be in the sandbox namespace before the install, so make that namespace yourself and set `podMode.createSandboxNamespace` to `false`. | The chart's own |
 | `podMode.networkPolicyEnforced` | Say `true` only once your cluster's network plugin enforces NetworkPolicy: Calico, Cilium, or the AWS VPC CNI with `enableNetworkPolicy=true`. The VPC CNI on its defaults and flannel ignore NetworkPolicy without a word. In pod mode the sandbox namespace's policy is the only thing that makes sandbox traffic go through the egress gateway, and so keeps sandboxes off private addresses (the cloud metadata address, the VPC, every pod and Service, the worker, the kubelet). So the install is refused while `worker.blockPrivateByDefault`, `worker.egressDenyFloor` or `worker.egressPrivateRanges` asks for that and this is not `true`. While it is not `true`, creates with egress rules are refused. The gateway knows each sandbox by its pod's address. With a VM RuntimeClass (Kata), the sandbox's own kernel sets the source address of its packets, so use a network plugin that drops packets whose source is not the pod's own (Calico, Cilium and the AWS VPC CNI do). | `false` |
 | `podMode.issuerDiscovery` | Bind Kubernetes' read-only `system:service-account-issuer-discovery` role to the worker. The worker checks each sandbox pod's identity token with it. Kubernetes gives every service account this read by default; this keeps it where a cluster removed it. | `true` |
+| `podMode.warmPool` | The [warm pool](#warm-pool-pod-mode). `enabled` turns it on. `depth` is how many parked pods to keep for each image, runtime and size (1 to 64). `images` are parked from the start, at the default size and runtime. `maxImages` caps the other images and sizes the pool learns from creates that found no parked pod (1 to 64). `idleTTL` drops a learned one no create has used for that long. `refillInterval` is how often the pool parks what it lacks. | Off; `depth: 2`, `images: []`, `maxImages: 8`, `idleTTL: 15m`, `refillInterval: 5s` |
+
+### Warm pool (pod mode)
+
+A cold pod-mode create makes a pod and waits for Kubernetes to schedule and start it: about 2 seconds on kind, more on a real cluster. The warm pool makes those pods ahead of time. Each parked pod is the pod a create would get, with the agent inside waiting. When a create matches one, the worker hands that pod the sandbox's token and env over its pinned mTLS link, and the agent starts the sandbox. The create makes no Kubernetes call at all.
+
+A parked pod serves a create only when it is exactly the pod that create would make: the same image, runtime and size, no `container_command`, and not `failover.policy: recreate`. Any other create makes its own pod, and the server logs why (`aerolvm_kubepod_warm_skips_total` counts each reason). A create of an image or size the pool does not have yet makes its own pod too, and the pool learns it for next time.
+
+What a claim does, in order:
+
+1. The worker records which sandbox the pod now serves.
+2. The egress gateway takes the pod's address over for that sandbox, with its own egress rules. While a pod waits, the gateway holds its address shut, so nothing ever reaches the network from a parked pod.
+3. The worker sends the token and env to the key the pod proved was its own, and the agent starts the sandbox.
+
+Know this about warm sandboxes:
+
+- The pod keeps the pool's name (`aerolvm-park-...`) and its `aerolvm.io/warm-pool` label for its life, because a claim writes nothing to Kubernetes. The sandbox's `container_id` names its pod. The pod's hostname is that name too, not the sandbox ID.
+- Each parked pod is a real pod. It holds its CPU, memory and disk in the cluster, and counts against the worker's capacity until a create uses it. A create that does not fit takes the space of parked pods first.
+- A restarted worker removes the parked pods of the one before, and parks its own. A parked pod that Kubernetes removes (evicted, say) is dropped, and a create finds the next one.
+- A parked pod runs the image its tag named when the pod was made. If a tag moves (`latest`, say) and every create must get the new image, give the image by digest (`image@sha256:...`), or turn the pool off for it.
+- A `failover.policy: recreate` create never takes a parked pod: its pod is made for it.
+- Metrics: `aerolvm_kubepod_pool_hits_total`, `_misses_total`, `_refills_total`, `_orphans_total`, `_spawn_fails_total`, the `_parked` gauge, and `aerolvm_kubepod_pool_swept_total` for parked pods removed after a restart.
 
 ## API Service (single mode)
 

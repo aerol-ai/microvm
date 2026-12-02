@@ -219,6 +219,8 @@ jobs:
               - 'pkg/daemon/testdata/chart-default-renders.txt'
               - 'internal/config/kubepod.go'
               - 'integration-tests/k8s/podmode.sh'
+              - 'integration-tests/k8s/podmode-image.sh'
+              - 'integration-tests/k8s/podmode-warm.sh'
               - 'internal/privmode/**'
               - 'internal/rootd/config.go'
               - 'pkg/caddy/cert_reload*.go'
@@ -1204,6 +1206,19 @@ jobs:
           kind create cluster --name aerolvm-podmode --kubeconfig "$kc"
           AEROL_KIND_CLUSTER=aerolvm-podmode KUBECONFIG="$kc" AEROL_PODMODE_IMAGE_TAG=v0.0.0-dev.1 \
             integration-tests/k8s/podmode.sh
+
+      # Pod mode's warm pool (M4 PR 9), on the same kind cluster once
+      # podmode.sh has uninstalled: parked pods, a parked pod's address
+      # shut at the egress gateway, creates served from parked pods with no
+      # Kubernetes write, the claiming sandbox's own env and egress, and
+      # warm against cold create time. Depth 1: a parked pod holds the
+      # default size (1 CPU), and the runner has 4.
+      - name: Pod mode warm pool on kind
+        timeout-minutes: 25
+        run: |
+          kc="$RUNNER_TEMP/podmode.kubeconfig"
+          AEROL_KIND_CLUSTER=aerolvm-podmode KUBECONFIG="$kc" AEROL_PODMODE_IMAGE_TAG=v0.0.0-dev.1 \
+            AEROL_PODMODE_WARM_DEPTH=1 AEROL_PODMODE_WARM_N=5 integration-tests/k8s/podmode-warm.sh
 
       - name: Worker logs
         if: failure()

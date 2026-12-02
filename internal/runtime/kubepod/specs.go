@@ -97,6 +97,23 @@ func (s *specStore) remove(name string) error {
 	return nil
 }
 
+// names returns the names of the kept pods that start with prefix, without
+// reading them.
+func (s *specStore) names(prefix string) ([]string, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, fmt.Errorf("kubepod: spec folder: %w", err)
+	}
+	var out []string
+	for _, e := range entries {
+		name, ok := strings.CutSuffix(e.Name(), specSuffix)
+		if ok && !e.IsDir() && strings.HasPrefix(name, prefix) {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
 // list returns every kept pod, and the names of the files that could not
 // be read. One damaged file must not hide every other sandbox: the caller
 // lists the rest, and a sandbox whose file is damaged answers Inspect with
