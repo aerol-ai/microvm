@@ -65,6 +65,10 @@ const (
 	defaultCNIConfPath  = "/etc/cni/net.d/aerolvm.conflist"
 	defaultReadyDir     = "/run/aerolvm-rootd/ready"
 	defaultPidsLimit    = 4096
+	// maxKernelPids is Linux's PID_MAX_LIMIT on 64-bit: pids.max refuses
+	// anything larger (EINVAL), so a bigger setting would let the helper
+	// start and then fail every group start.
+	maxKernelPids = 1 << 22
 	// sandboxd's defaults for the users its jails run as.
 	defaultJailUID = 1000
 	// sandboxd's WASM worker user (config.DefaultWasmWorkerID) and modules
@@ -857,12 +861,10 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 	if err != nil {
 		return h, err
 	}
-	pids, err := envInt(getenv, "SB_ISOLATE_JAIL_PIDS_MAX", 512)
+	pids, err := envUint32(getenv, "SB_ISOLATE_JAIL_PIDS_MAX", 512, 1, maxKernelPids,
+		fmt.Sprintf("want a limit above 0 and at most %d", maxKernelPids))
 	if err != nil {
 		return h, err
-	}
-	if pids <= 0 || int64(pids) > math.MaxUint32 {
-		return h, fmt.Errorf("SB_ISOLATE_JAIL_PIDS_MAX=%d: want a limit above 0", pids)
 	}
 	jails, err := envInt(getenv, "SB_ROOTD_ISOLATE_MAX_JAILS", defaultMaxV8Jails)
 	if err != nil {
@@ -897,7 +899,7 @@ func hostsFromEnv(getenv func(string) string, path func(k, def string) string, s
 			SeccompMode: strings.ToLower(get("SB_ISOLATE_SECCOMP_MODE", isolate.SeccompEnforce)),
 			ShimPath:    filepath.Clean(shim),
 		},
-		PidsMax:  uint32(pids),
+		PidsMax:  pids,
 		MaxJails: jails,
 	}
 	return h, nil
@@ -1166,6 +1168,29 @@ func envInt(getenv func(string) string, k string, def int) (int, error) {
 	return n, nil
 }
 
+// envUint32 reads k as a uint32 from lo to hi (a uid, a pids limit), and
+// refuses any other number with "k=n: bad". It parses at 64 bits on every
+// build and checks the range on that int64 itself. An int from envInt
+// must be widened (int64(n)) to compare with MaxUint32 on a 32-bit build,
+// and neither CodeQL (go/incorrect-integer-conversion) nor gosec (G115)
+// takes a check on the widened copy as a bound on the conversion. 0 and
+// MaxUint32 are compared too, though lo and hi narrow them: gosec takes
+// only a compare with a constant as the conversion's bound.
+func envUint32(getenv func(string) string, k string, def, lo, hi uint32, bad string) (uint32, error) {
+	v := strings.TrimSpace(getenv(k))
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: want a whole number", k, v)
+	}
+	if n < 0 || n > math.MaxUint32 || n < int64(lo) || n > int64(hi) {
+		return 0, fmt.Errorf("%s=%d: %s", k, n, bad)
+	}
+	return uint32(n), nil
+}
+
 // lookupUser takes a uid or a user name.
 func lookupUser(s string) (uint32, error) {
 	if n, err := strconv.ParseUint(s, 10, 32); err == nil {
@@ -1335,19 +1360,16 @@ func uidSharedWith(getenv func(string) string, uid uint32) ([]string, error) {
 	// (M1 PR 9), so it shares no uid with the agent or the mount tools.
 	for _, id := range []struct {
 		k   string
-		def int
+		def uint32
 	}{{"SB_ISOLATE_JAIL_UID", defaultJailUID}, {"SB_JAILER_UID", defaultJailUID}, {"SB_WASM_WORKER_UID", defaultWasmWorkerID}} {
 		k := id.k
-		n, err := envInt(getenv, k, id.def)
+		// A value outside uid_t would wrap in the conversion and be compared
+		// as some other uid.
+		n, err := envUint32(getenv, k, id.def, 0, math.MaxUint32, "not a uid")
 		if err != nil {
 			return nil, err
 		}
-		// A value outside uid_t would wrap in the conversion and be compared
-		// as some other uid.
-		if n < 0 || int64(n) > math.MaxUint32 {
-			return nil, fmt.Errorf("%s=%d: not a uid", k, n)
-		}
-		if uint32(n) == uid {
+		if n == uid {
 			who = append(who, k)
 		}
 	}
