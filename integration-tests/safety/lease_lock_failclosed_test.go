@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -180,7 +181,7 @@ echo held
 sleep 60 # the run goes on
 `, "bash", a)
 	holder.Env = gitEnv()
-	var held strings.Builder
+	var held lockedBuffer
 	holder.Stdout = &held
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
@@ -209,6 +210,26 @@ sleep 60 # the run goes on
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("clearing the dead subshell's lock took %s; want no wait", took)
 	}
+}
+
+// lockedBuffer is output a test polls while the command is still running:
+// exec copies a non-*os.File Stdout on its own goroutine, so an unlocked
+// strings.Builder there is a data race under -race.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 // mkdirThatAlwaysWins puts a mkdir first on PATH that reports success even
