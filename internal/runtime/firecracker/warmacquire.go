@@ -19,8 +19,9 @@ package firecracker
 //     slot; Acquire only transfers that TAP owner to the sandbox id.
 //
 // Failure-path consistency (pr-review.md §4): every resource acquired
-// in this file (warm VMM slot, transferred TAP owner, overlay file,
-// registry entries) is cleaned up in LIFO order on error. The pool slot's row
+// in this file (warm VMM slot, transferred TAP owner, overlay file, the VM's
+// group under aerolvm-vmm, registry entries) is cleaned up in LIFO order on
+// error. The pool slot's row
 // is moved to 'released' and the handle is shut down so the TAP is removed and
 // released — there is no path here that leaves a slot stuck in 'allocated'
 // without a sandbox owner.
@@ -154,7 +155,9 @@ func (d *Driver) tryAcquireWarm(
 	timing := createtiming.From(ctx)
 	stepStart := time.Now()
 	slot, handle, err := d.warmPool.AcquireWithHandle(ctx, req.TemplateID, sandboxID, time.Now().UTC())
-	timing.RecordStage("fc_warm_acquire", time.Since(stepStart))
+	// Recorded on a hit only, below: a miss, or a slot from an earlier
+	// snapshot, takes the cold path, whose create has no fc_warm stage.
+	acquireTook := time.Since(stepStart)
 	if err != nil {
 		if errors.Is(err, vmmpool.ErrNoLoadedSlot) {
 			// Empty pool — fall through to cold spawn. Not an error
@@ -189,6 +192,7 @@ func (d *Driver) tryAcquireWarm(
 		return nil, false, nil
 	}
 
+	timing.RecordStage("fc_warm_acquire", acquireTook)
 	d.logger.Info("firecracker create: warm pool hit",
 		"sandbox_id", sandboxID, "template_id", req.TemplateID,
 		"slot_id", slot.ID, "api_socket", slot.APISocket,
@@ -221,6 +225,9 @@ func (d *Driver) tryAcquireWarm(
 	d.logger.Info("firecracker create: warm tap transferred",
 		"sandbox_id", sandboxID, "slot_id", slot.ID, "tap", tapSlot.TapName,
 		"guest_ip", tapSlot.GuestIP)
+	// The VM's move into the sandbox's own group runs beside the rest of the
+	// claim, which joins it before register (startPlaceVMM).
+	placed := d.startPlaceVMM(sandboxID, handle.Pid())
 
 	// From here on, any error must release the slot (move row to
 	// 'released' so GC drops it AND the handle is Shutdown). The
@@ -235,6 +242,9 @@ func (d *Driver) tryAcquireWarm(
 		if committed {
 			return
 		}
+		// The move ends before the VM is shut down, so it never writes a
+		// pid that is gone, and the group it made is removed below.
+		placed.wait()
 		// Best-effort: release the row + drop the handle. The pool's
 		// GC sweep would eventually catch a stuck 'allocated' row, but
 		// a fast release frees the slot for the next Acquire instead
@@ -246,6 +256,12 @@ func (d *Driver) tryAcquireWarm(
 		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
 			d.logger.Warn("firecracker create: warm acquire rollback (handle shutdown)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
+		}
+		if placed != nil {
+			// Empty with the VM down; the kernel refuses while a VM is
+			// still in it, and the group then goes with the next boot's
+			// sweep.
+			dropVMMGroup(sandboxID)
 		}
 		if egressApplied {
 			if cErr := d.clearGuestRules(tapSlot.GuestIP, req.NetworkAllowOut, req.NetworkDenyOut); cErr != nil {
@@ -470,11 +486,17 @@ func (d *Driver) tryAcquireWarm(
 	// sampler metrics (and Destroy's eventual Unregister(sandboxID)) need
 	// to follow the sandbox. The pid is unchanged — same firecracker
 	// process. The run dir stays the pool's.
+	//
+	// The VM is in its own group before register and before the create
+	// returns: the join waits for the move started after the TAP transfer
+	// (fc_warm_cgroup), and register moves it only if that move failed.
+	// fc_register's parts are stages of their own (registerTimed).
+	placed.join(ctx, d, sandboxID)
 	stepStart = time.Now()
 	d.rssUnregister(slot.ID)
 	// The pool warms only templates whose record matches this node (the
 	// daemon's template lister), so the VM booted with this node's setting.
-	d.register(sandboxID, client, wrapped, slot.VsockCID, false, d.hostNestedVirt())
+	d.registerTimed(ctx, placed, sandboxID, client, wrapped, slot.VsockCID, false, d.hostNestedVirt())
 	timing.RecordStage("fc_register", time.Since(stepStart))
 
 	committed = true

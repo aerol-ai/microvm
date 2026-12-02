@@ -26,7 +26,7 @@
 #
 # Exit: 0 when every verdict passes (the bench prints two: pause/resume
 # and warm create); 1 when one fails or the Job does not finish; 2 on a bad
-# argument.
+# argument; 3 when the only ones not PASS were skipped as asked (0 cycles).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 read -r -a kc <<<"${KUBECTL:-kubectl}"
@@ -139,9 +139,14 @@ if ! grep '^SPA ' <<<"$logs"; then
 fi
 verdicts="$(grep -c '^SPA VERDICT ' <<<"$logs" || true)"
 failed="$(grep '^SPA VERDICT ' <<<"$logs" | grep -vc -- '-> PASS$' || true)"
+skipped="$(grep '^SPA VERDICT ' <<<"$logs" | grep -c -- '-> SKIPPED$' || true)"
 if [[ "$verdicts" -ge 2 && "$failed" -eq 0 ]]; then
   echo "SPA-POD PASS: $verdicts verdicts, all PASS"
   exit 0
+fi
+if [[ "$verdicts" -ge 2 && "$failed" -eq "$skipped" ]]; then
+  echo "SPA-POD SKIPPED: $verdicts verdicts, $skipped not run as asked, none failed"
+  exit 3
 fi
 echo "SPA-POD FAIL: $verdicts verdicts, $failed not PASS"
 exit 1
