@@ -307,6 +307,10 @@ def pause_resume_verdict(busy, n_busy, idle, n_idle):
     """Plan §4.2's bar is every cycle intact, not only none lost: a start
     that works but hands back a rebooted guest (a new boot ID), an empty
     /tmp or no exec answer lost the sandbox's memory just as surely."""
+    if n_busy == 0 and n_idle == 0:
+        # Asked for no cycle (M2_SPA_CYCLES=0 M2_SPA_IDLE_CYCLES=0): not
+        # graded either way; verdict.py counts SKIPPED as not go.
+        return "VERDICT pause/resume: not run (0 busy and 0 idle cycles asked) -> SKIPPED"
     parts, ok = [], True
     for label, res, n in (("busy", busy, n_busy), ("idle", idle, n_idle)):
         intact = res.get("cycles_intact", 0)

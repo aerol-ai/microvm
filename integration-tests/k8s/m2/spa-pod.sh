@@ -7,11 +7,15 @@
 #   spa-pod.sh --api <URL> --token <namespace>/<secret>/<key>
 #              [--samples 20] [--cycles 40] [--idle-cycles 20] [--depth 4]
 #              [--leg <name>] [--namespace aerolvm-spa] [--timeout-min 90]
+#              [--warm-only 1]
 #
 # One Job runs `spa-bench.py base` (cold creates, a template, creates from
 # it, pause and resume of busy and idle VMs) and then `spa-bench.py warm`
 # (creates from the warm VM pool). When it ends, this prints the bench's
-# SPA lines and deletes the namespace it made.
+# SPA lines and deletes the namespace it made. --warm-only 1 makes the base
+# phase as small as the warm phase allows (one cold create, the template,
+# one create from it, no pause/resume): fckind's spa proof uses it for its
+# second pass (M2_SPA_AGENT_CPU_B).
 #
 # --api is the API as pods reach it: http://aerolvm.aerolvm:21212 for
 # scripts/k8s-dev.sh's single mode, http://aerolvm-gateway.aerolvm-system:21212
@@ -28,9 +32,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 read -r -a kc <<<"${KUBECTL:-kubectl}"
 
 die() { echo "spa-pod.sh: $*" >&2; exit 2; }
-usage() { sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
-api="" token="" samples=20 cycles=40 idle=20 depth=4 leg=pod ns=aerolvm-spa timeout_min=90
+api="" token="" samples=20 cycles=40 idle=20 depth=4 leg=pod ns=aerolvm-spa timeout_min=90 warm_only=0
 while [[ $# -gt 0 ]]; do
   [[ $# -ge 2 ]] || usage
   case "$1" in
@@ -43,6 +47,7 @@ while [[ $# -gt 0 ]]; do
     --leg) leg="$2" ;;
     --namespace) ns="$2" ;;
     --timeout-min) timeout_min="$2" ;;
+    --warm-only) warm_only="$2" ;;
     *) die "unknown flag $1" ;;
   esac
   shift 2
@@ -55,6 +60,7 @@ for n in "$samples" "$cycles" "$idle" "$depth" "$timeout_min"; do
   [[ "$n" =~ ^[0-9]+$ ]] || die "--samples, --cycles, --idle-cycles, --depth and --timeout-min want whole numbers"
 done
 [[ "$leg" =~ ^[a-z0-9-]+$ ]] || die "--leg wants lower-case letters, digits and -"
+[[ "$warm_only" =~ ^[01]$ ]] || die "--warm-only wants 0 or 1"
 [[ "$ns" =~ ^[a-z0-9-]+$ ]] || die "--namespace wants a namespace name"
 
 k() { "${kc[@]}" "$@"; }
@@ -75,6 +81,10 @@ print(json.dumps({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
                   "data": {"pat": data[os.environ["KEY"]]}}))' | k apply -f - >/dev/null
 
 args="--samples $samples --cycles $cycles --idle-cycles $idle --leg $leg --pat-file /token/pat"
+# --warm-only 1: a base phase just big enough to make the template the
+# warm phase reads.
+base="$args"
+[[ "$warm_only" == 1 ]] && base="--samples 1 --cycles 0 --idle-cycles 0 --leg $leg --pat-file /token/pat"
 k apply -f - >/dev/null <<EOF
 apiVersion: batch/v1
 kind: Job
@@ -94,7 +104,7 @@ spec:
         - name: bench
           image: public.ecr.aws/docker/library/python:3.12-slim
           # The warm phase reads the template the base phase made.
-          command: [sh, -c, "python3 -I /bench/spa-bench.py base $args; python3 -I /bench/spa-bench.py warm $args --depth $depth"]
+          command: [sh, -c, "python3 -I /bench/spa-bench.py base $base; python3 -I /bench/spa-bench.py warm $args --depth $depth"]
           env:
             - { name: SPA_API, value: "$api" }
             - { name: SPA_HOME, value: /work }

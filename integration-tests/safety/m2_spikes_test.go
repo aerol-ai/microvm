@@ -856,3 +856,39 @@ func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 		})
 	}
 }
+
+// M2_SPA_CYCLES=0 and M2_SPA_IDLE_CYCLES=0 skip pause/resume: the bench
+// says so (SKIPPED, not a pass of 0 of 0), and verdict.py grades the leg
+// no go with a note, while the warm verdict is still printed on its own.
+func TestM2BenchSkipsPauseResumeWithZeroCycles(t *testing.T) {
+	needTools(t, "python3")
+	srv := httptest.NewServer(&m2StandIn{broken: func(int) bool { return false }, sb: map[string]*m2Guest{}})
+	defer srv.Close()
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "pat"), []byte("standin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-I", k8sFile(t, "m2", "spa-bench.py"), "base",
+		"--samples", "1", "--cycles", "0", "--idle-cycles", "0", "--leg", "standin")
+	cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home, "SPA_CYCLE_GAP=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("spa-bench.py: %v\n%s", err, out)
+	}
+	skipped := "SPA VERDICT pause/resume: not run (0 busy and 0 idle cycles asked) -> SKIPPED"
+	if !strings.Contains(string(out), skipped) {
+		t.Fatalf("no %q in:\n%s", skipped, out)
+	}
+	state := t.TempDir()
+	leg := "FCK " + skipped + "\nFCK SPA VERDICT warm create p50 80.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS\nFCK DONE\n"
+	if err := os.WriteFile(filepath.Join(state, "pod-m8i.txt"), []byte(leg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vout, _ := exec.Command("python3", "-I", k8sFile(t, "m2", "verdict.py"), state).CombinedOutput()
+	for _, want := range []string{"VERDICT pod-m8i: warm create p50 80.0 ms over 20 hits of 20 (go: under 100 ms) -> PASS",
+		"VERDICT pod-m8i: a check was skipped", "VERDICT pod-m8i: NO GO", "VERDICT SP-A: NO GO"} {
+		if !strings.Contains(string(vout), want) {
+			t.Errorf("verdict.py lacks %q:\n%s", want, vout)
+		}
+	}
+}
