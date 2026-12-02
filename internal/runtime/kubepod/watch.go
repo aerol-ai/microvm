@@ -74,6 +74,12 @@ type podCache struct {
 	nextSub int
 	dropped uint64
 	now     func() time.Time
+	// idOf names the sandbox a pod serves, false for a parked pod of the
+	// warm pool, whose start and end are no sandbox's events; nil reads
+	// the pod alone (sandboxIDOf). Called under mu: it must take no lock
+	// that is held while this cache is called (the driver's warmMu is a
+	// leaf).
+	idOf func(*Pod) (string, bool)
 }
 
 type podRun struct {
@@ -219,16 +225,16 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 	if r := cs.State.Running; r != nil && !run.started {
 		run.started = true
 		if emit {
-			c.publishLocked(eventOf(p, "start", 0, r.StartedAt))
+			c.publishFor(p, "start", 0, r.StartedAt)
 		}
 	}
 	if t := cs.State.Terminated; t != nil && !run.ended {
 		run.started, run.ended = true, true
 		if emit {
 			if t.Reason == "OOMKilled" {
-				c.publishLocked(eventOf(p, "oom", 0, t.FinishedAt))
+				c.publishFor(p, "oom", 0, t.FinishedAt)
 			}
-			c.publishLocked(eventOf(p, "die", int(t.ExitCode), t.FinishedAt))
+			c.publishFor(p, "die", int(t.ExitCode), t.FinishedAt)
 		}
 	}
 }
@@ -248,7 +254,7 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 func (c *podCache) removedLocked(p *Pod, newer bool) {
 	uid := p.Metadata.UID
 	if run := c.runs[uid]; run != nil && run.started && !run.ended && !newer {
-		c.publishLocked(eventOf(p, "die", ExitLost, deleteAskedAt(p)))
+		c.publishFor(p, "die", ExitLost, deleteAskedAt(p))
 	}
 	delete(c.runs, uid)
 	now := c.now()
@@ -292,6 +298,21 @@ func sandboxStatus(p *Pod) *ContainerStatus {
 		}
 	}
 	return nil
+}
+
+// publishFor publishes an event of p's sandbox, and nothing for a parked
+// pod. Callers hold mu.
+func (c *podCache) publishFor(p *Pod, action string, exit int, at *time.Time) {
+	id, ok := sandboxIDOf(p), true
+	if c.idOf != nil {
+		id, ok = c.idOf(p)
+	}
+	if !ok {
+		return
+	}
+	ev := eventOf(p, action, exit, at)
+	ev.SandboxID = id
+	c.publishLocked(ev)
 }
 
 func eventOf(p *Pod, action string, exit int, at *time.Time) docker.DockerEvent {

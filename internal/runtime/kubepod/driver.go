@@ -168,6 +168,21 @@ type Driver struct {
 	listFailing bool
 	// renewNow asks RunLease for a pass at once (RenewNow).
 	renewNow chan struct{}
+
+	// The warm pool (warm.go). warmMu guards: warm and parkGW, set once
+	// at wiring; parked, the pool pods this process made and has not
+	// handed to a create; claims (pool pod -> sandbox) and claimed
+	// (sandbox -> pool pod), the pool pods that are sandboxes, read from
+	// their kept specs at start. A leaf lock: nothing is called under it.
+	warmMu  sync.Mutex
+	warm    WarmPool
+	parkGW  ParkGateway
+	parked  map[string]*parkedPod
+	claims  map[string]string
+	claimed map[string]string
+	// parkProve proves a newly parked pod (link); tests that run no
+	// toolboxd replace it.
+	parkProve func(ctx context.Context, name, uid, ip string) error
 }
 
 var _ sbruntime.Runtime = (*Driver)(nil)
@@ -289,8 +304,21 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 		renewals:   map[string]*renewal{},
 		takeovers:  map[string]takeover{},
 		renewNow:   make(chan struct{}, 1),
+		parked:     map[string]*parkedPod{},
+		claims:     map[string]string{},
+		claimed:    map[string]string{},
 	}
 	d.handOverFn = d.handOver
+	d.parkProve = func(ctx context.Context, name, uid, ip string) error {
+		_, err := d.link(ctx, name, uid, ip)
+		return err
+	}
+	// The watch's events name the sandbox a pod serves, and none for a
+	// parked pod (warm.go).
+	d.cache.idOf = d.sandboxOf
+	if err := d.loadClaims(); err != nil {
+		return nil, err
+	}
 	return d, nil
 }
 
@@ -382,6 +410,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if len(hostMounts) > 0 {
 		return nil, ErrHostMountsNotSupported
 	}
+	if claimed := d.podFor(sandboxID); isParkName(claimed) {
+		// A warm claim already gave this sandbox a pod here.
+		return nil, fmt.Errorf("%w: sandbox %s already has pod %s on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID, claimed)
+	}
 	p, err := d.renderPod(req, sandboxID)
 	if err == nil {
 		err = d.applyEgress(ctx, p)
@@ -397,6 +429,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if kept {
 		// This worker made this sandbox before; it is running or stopped.
 		return nil, fmt.Errorf("%w: sandbox %s already has a pod on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID)
+	}
+	// A parked pod that is exactly this pod, if the pool has one: no
+	// Kubernetes write (warm.go).
+	if state, served, err := d.tryWarm(ctx, req, p, sandboxID, toolboxToken); served || err != nil {
+		return state, err
 	}
 	// A fenced pod is made only with a grant to give it (a worker that
 	// has just started has none before its first read): never a pod that
@@ -555,7 +592,10 @@ func (d *Driver) Start(ctx context.Context, containerRef string) (*models.Sandbo
 // that pod; it used to read the pod again, and a failed second read left
 // the pod running and not adopted (review of #1522).
 func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, *Pod, error) {
-	name := podName(strings.TrimSpace(containerRef))
+	name := d.podFor(containerRef)
+	if d.parkedOnly(name) {
+		return nil, nil, fmt.Errorf("kubepod: %s is a parked pod, no sandbox: %w", name, sbruntime.ErrInstanceNotFound)
+	}
 	p, err := d.getPod(ctx, name)
 	switch {
 	case err == nil:
@@ -619,13 +659,16 @@ func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.San
 // the file holds is not sent. The new spec is kept in place of the old.
 func (d *Driver) rebuild(ctx context.Context, kept *Pod, name string) (*Pod, error) {
 	req, id, err := sandboxRequestOf(kept)
-	if err == nil && podName(id) != name {
+	// A warm claim's sandbox keeps the pool pod's name for its life: its
+	// container_id names it (warm.go).
+	ownName := podName(id) == name || isParkName(name) && kept.Metadata.Name == name
+	if err == nil && !ownName {
 		err = fmt.Errorf("it names sandbox %q, whose pod is %s", id, podName(id))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("kubepod: the kept spec %s cannot be used: %w", name, err)
 	}
-	fresh, err := d.renderPod(req, id)
+	fresh, err := d.render(req, id, name)
 	if err != nil {
 		return nil, fmt.Errorf("kubepod: sandbox %s cannot start here as it was made: %w", id, err)
 	}
@@ -643,7 +686,11 @@ func (d *Driver) rebuild(ctx context.Context, kept *Pod, name string) (*Pod, err
 // sandbox runs nowhere. Its memory and files go with the pod; its spec is
 // kept for Start. Stopping a sandbox with no pod here is a no-op.
 func (d *Driver) Stop(ctx context.Context, containerRef string) error {
-	name := podName(strings.TrimSpace(containerRef))
+	name := d.podFor(containerRef)
+	if d.parkedOnly(name) {
+		// The pool's, not a sandbox's.
+		return nil
+	}
 	p, err := d.getPod(ctx, name)
 	if isNotFound(err) {
 		// No pod: whatever link this worker held to one is stale.
@@ -675,7 +722,11 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	if ref == "" {
 		ref = strings.TrimSpace(sandbox.ID)
 	}
-	name := podName(ref)
+	name := d.podFor(ref)
+	if d.parkedOnly(name) {
+		// The pool's, not a sandbox's: the pool removes it.
+		return nil
+	}
 	p, err := d.getPod(ctx, name)
 	switch {
 	case isNotFound(err):
@@ -692,16 +743,30 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	// The sandbox is gone here, and so is any takeover of it.
 	d.forgetLink(name)
 	d.forgetTakeover(name)
-	return d.specs.remove(name)
+	if err := d.specs.remove(name); err != nil {
+		return err
+	}
+	d.dropClaim(name)
+	return nil
 }
 
 // Inspect reads the sandbox's pod. With no pod of this worker's, a kept
 // spec is a stopped sandbox and no spec is a sandbox that is gone.
 func (d *Driver) Inspect(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, error) {
-	name := podName(strings.TrimSpace(containerRef))
+	name := d.podFor(containerRef)
+	if d.parkedOnly(name) {
+		return nil, fmt.Errorf("kubepod: %s is a parked pod, no sandbox: %w", name, sbruntime.ErrInstanceNotFound)
+	}
+	if id, claimed := d.claimOf(name); claimed && id == "" {
+		return nil, fmt.Errorf("kubepod: warm pod %s: its kept spec cannot be read", name)
+	}
 	p, err := d.getPod(ctx, name)
 	if err == nil && d.owns(p) {
-		return stateOf(p), nil
+		st := stateOf(p)
+		if id, ok := d.sandboxOf(p); ok {
+			st.SandboxID = id
+		}
+		return st, nil
 	}
 	if err != nil && !isNotFound(err) {
 		return nil, err
@@ -733,10 +798,19 @@ func (d *Driver) ListManaged(ctx context.Context) (map[string]*models.SandboxRun
 	}
 	out := make(map[string]*models.SandboxRuntimeState, len(pods))
 	for _, p := range pods {
-		if d.owns(p) {
-			st := stateOf(p)
-			out[st.SandboxID] = st
+		if !d.owns(p) {
+			continue
 		}
+		// A parked pod is no sandbox: it is listed nowhere, so reconcile's
+		// orphan sweep never takes it for one (the pool and SweepParked
+		// own it).
+		id, ok := d.sandboxOf(p)
+		if !ok {
+			continue
+		}
+		st := stateOf(p)
+		st.SandboxID = id
+		out[id] = st
 	}
 	kept, bad, err := d.specs.list()
 	if err != nil {
