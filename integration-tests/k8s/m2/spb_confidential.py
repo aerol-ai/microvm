@@ -21,7 +21,9 @@ Checks, each recorded:
     PCR2 and PCR6 equal pcrs.json; and its PCR16, PCR17 and PCR18 equal
     the texts this step builds on its own from what the create asked for
     (the digest, or none; the open profile; the sandbox's ID, and no owner:
-    the admin token's creates are an operator's);
+    the admin token's creates are an operator's). sandboxd checked it too
+    (M3 step 3): the record says "verified", and sandboxd's audit log holds
+    a guest_attestation record for that boot, verified, naming its nonce;
   - stop and start of the first: the file is kept, the boot is new, and so
     is the document (another nonce), with the same PCR16-18;
   - sandboxd stopped (TERM); nothing left: no Firecracker process, no TAP.
@@ -48,6 +50,11 @@ IMAGE = spb_sandboxd.IMAGE
 # Where sandboxd keeps a confidential VM's boot attestation: its run folder,
 # the jail spb-sandboxd.sh sets (SB_JAILER_CHROOT_BASE /srv/jailer).
 ATTEST_PATH = os.environ.get("SPB_ATTESTATION_PATH", "/srv/jailer/firecracker/%s/root/guest-attestation.json")
+# sandboxd's audit log: next to its database (spb-sandboxd.sh sets
+# SB_DB_PATH=/var/lib/sandboxd/state.db).
+AUDIT_PATH = os.environ.get("SPB_AUDIT_PATH", "/var/lib/sandboxd/audit/secrets.jsonl")
+# How long to wait for the log's writer to put a record down.
+AUDIT_WAIT_S = float(os.environ.get("SPB_AUDIT_WAIT_S", "5"))
 SANDBOXD_ENV = os.environ.get("SPB_SANDBOXD_ENV", "/etc/sandboxd/sandboxd.env")
 
 
@@ -85,6 +92,30 @@ def pinned_image(say):
     return "alpine@" + digest, digest
 
 
+def audit_record(sandbox_id, nonce):
+    """Whether sandboxd's audit log holds a guest_attestation record of the
+    boot that sent nonce: verified, for this sandbox. The log's writer is
+    asynchronous, so it waits a little for the line."""
+    deadline = time.monotonic() + AUDIT_WAIT_S
+    while True:
+        try:
+            with open(AUDIT_PATH) as f:
+                for line in f:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (ev.get("kind") == "guest_attestation" and ev.get("sandbox_id") == sandbox_id
+                            and ev.get("result") == "success" and ev.get("reason") == "verified"
+                            and "nonce=" + nonce in (ev.get("ref") or "").split()):
+                        return True
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
 def attestation(sandbox_id, digest, start_ms, want):
     """The checks on sandboxd's record of one boot's attestation."""
     try:
@@ -101,6 +132,8 @@ def attestation(sandbox_id, digest, start_ms, want):
     for n, text in texts.items():
         c["pcr%s_matches" % n] = pcrs.get(n) == spb_guest.measure(text.encode())
     c["record_names_these_texts"] = rec.get("texts") == texts
+    c["sandboxd_verified"] = rec.get("verified") is True
+    c["audit_record_verified"] = audit_record(sandbox_id, rec["nonce"])
     return {"checks": c, "nonce": rec["nonce"], "verify": spb_guest.short(v),
             "pcr16_18": {n: pcrs.get(n) for n in ("16", "17", "18")}}
 

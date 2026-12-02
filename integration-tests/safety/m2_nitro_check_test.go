@@ -365,7 +365,8 @@ func TestM2SPBKitShipsEveryModule(t *testing.T) {
 // confidentialStandIn is sandboxd on a Nitro node in confidential mode, as
 // far as the sandboxd-confidential step (spb_confidential.py) asks it
 // things: each create (and start) writes the boot's attestation record
-// where sandboxd keeps it, with a "document" the harness reads as JSON.
+// where sandboxd keeps it, with a "document" the harness reads as JSON,
+// and a guest_attestation line in its audit log (audit.jsonl in dir).
 // fault names the one thing it gets wrong.
 type confidentialStandIn struct {
 	mu    sync.Mutex
@@ -414,13 +415,33 @@ func (s *confidentialStandIn) attest(t *testing.T, id string, g *confidentialGue
 	}
 	nonce := fmt.Sprintf("%064x", s.next*100+g.boot)
 	doc, _ := json.Marshal(map[string]any{"nonce": nonce, "pcrs": pcrs})
-	rec, _ := json.Marshal(map[string]any{"sandbox_id": id, "nonce": nonce, "document": base64.StdEncoding.EncodeToString(doc), "texts": texts})
+	rec, _ := json.Marshal(map[string]any{"sandbox_id": id, "nonce": nonce, "document": base64.StdEncoding.EncodeToString(doc), "texts": texts,
+		"verified": s.fault != "unverified"})
 	if err := os.MkdirAll(filepath.Join(s.dir, id), 0o755); err != nil {
 		t.Error(err)
 	}
 	if err := os.WriteFile(filepath.Join(s.dir, id, "guest-attestation.json"), rec, 0o644); err != nil {
 		t.Error(err)
 	}
+	result, reason := "success", "verified"
+	if s.fault == "audit-refused" {
+		result, reason = "failure", "pcr"
+	}
+	if s.fault == "no-audit" {
+		return
+	}
+	line, _ := json.Marshal(map[string]any{"kind": "guest_attestation", "sandbox_id": id, "result": result, "reason": reason,
+		"ref": "pcr0=" + pcrs["0"] + " nonce=" + nonce})
+	f, err := os.OpenFile(filepath.Join(s.dir, "audit.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer f.Close()
+	// Another record kind and another sandbox's record first: the step
+	// finds its own line among others.
+	_, _ = f.WriteString(`{"kind":"egress","sandbox_id":"` + id + `"}` + "\n" + "not json\n")
+	_, _ = f.Write(append(line, '\n'))
 }
 
 func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
@@ -543,6 +564,9 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 		{"boot-line", "FAIL"},     // the guest booted a per-sandbox command line, not the EIF's
 		{"no-record", "FAIL"},     // no boot attestation kept
 		{"same-document", "FAIL"}, // the start did not attest again
+		{"unverified", "FAIL"},    // sandboxd kept a record it had not verified
+		{"no-audit", "FAIL"},      // no guest_attestation record in the audit log
+		{"audit-refused", "FAIL"}, // the audit log says the document was refused
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			work := t.TempDir()
@@ -557,6 +581,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			run.Env = append(os.Environ(), "SPB_API="+srv.URL, "SPB_PAT_FILE="+pat,
 				"SPB_SANDBOXD_PID_FILE="+filepath.Join(work, "no-pid"), "SPB_PINNED_IMAGE=alpine@"+digest,
 				"SPB_ATTESTATION_PATH="+filepath.Join(stand.dir, "%s", "guest-attestation.json"),
+				"SPB_AUDIT_PATH="+filepath.Join(stand.dir, "audit.jsonl"), "SPB_AUDIT_WAIT_S=0.2",
 				"WANT="+string(want), "CMDLINE="+confidentialCmdline)
 			out, err := run.CombinedOutput()
 			if err != nil {
