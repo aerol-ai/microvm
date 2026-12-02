@@ -33,7 +33,10 @@
 #     allowed host answers through the proxy; a host the rules do not
 #     allow gets a 403 and no DNS answer; direct TCP and UDP past the
 #     proxy go nowhere; the refusal is in the sandbox's audit log; a live
-#     policy change, block-all and back; a gateway restart), destroy twice;
+#     policy change, block-all (held shut) and back; rules listing the
+#     cluster's own ranges still reach neither the API server nor the
+#     worker; a gateway restart; a block-all create held shut), destroy
+#     twice;
 #   - helm uninstall, and nothing left: no sandbox pod, no admission policy
 #     or its binding, no ClusterRoleBinding, no sandbox namespace.
 # AEROL_PODMODE_KEEP=1 keeps the install for a look afterwards. Exits 0 when
@@ -372,9 +375,20 @@ step "a live policy change swaps what the gateway allows ($code, again $code2)" 
 code="$(policy '{"network_block_all":true}')"
 a="$(probe "curl -sS -m 20 -o /dev/null https://$blocked_host/ 2>&1; echo rc=\$?")"
 [[ "$code" == 200 ]] && grep -q 403 <<<"$a"; step "block-all: the gateway refuses everything ($code)" $? "$a"
+a="$(probe "curl -sS -m 20 http://$allowed_host/ 2>&1")"
+grep -q 'blocked for this sandbox' <<<"$a"; step "block-all: the gateway holds the pod's address shut, not unknown" $? "$a"
 code="$(policy '{"network_allow_out":["'"$allowed_host"'"]}')"
 a="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
 [[ "$code" == 200 ]] && grep -q 'code=200' <<<"$a"; step "and back: the allowed host answers again ($code)" $? "$a"
+# A sandbox's own rules never open the cluster's private network: the
+# gateway connects from inside it.
+kube_api="$(k -n default get service kubernetes -o jsonpath='{.spec.clusterIP}')"
+code="$(policy '{"network_allow_out":["'"$allowed_host"'","10.96.0.0/12","10.244.0.0/16"]}')"
+a="$(probe "curl -sk -m 20 -o /dev/null https://$kube_api/version 2>&1; echo rc=\$?")"
+b="$(probe "curl -sS -m 20 -o /dev/null http://$worker_ip:21212/ready 2>&1; echo rc=\$?")"
+[[ "$code" == 200 ]] && grep -q 403 <<<"$a" && grep -q 403 <<<"$b"
+step "rules that list the cluster's ranges still reach neither the API server ($kube_api) nor the worker ($worker_ip)" $? "$a | $b"
+code="$(policy '{"network_allow_out":["'"$allowed_host"'"]}')"
 
 # The gateway restarts: sandboxes are shut until sandboxd syncs it, then
 # their rules hold again.
@@ -391,6 +405,13 @@ gw_now="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuse
 step "after a gateway restart (restarts $gw_restarts -> $gw_now) the sandbox's rules hold again" $? "$a"
 code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$fid")"
 [[ "$code" == 200 || "$code" == 204 ]]; step "destroy the sandbox with egress rules ($code)" $? ""
+# A sandbox created block-all is attached too, shut: its pod's address is
+# its own at the gateway before its command runs.
+out="$(create '{"image":"'"$curl_image"'","cpu":0.25,"memory_mb":128,"container_command":["sleep","3600"],"network_block_all":true}')"
+bid="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
+a="$(run "$bid" "curl -sS -m 20 http://$allowed_host/ 2>&1" | j "d.get('stdout','')+d.get('stderr','')" 2>/dev/null)"
+[[ -n "$bid" ]] && grep -q 'blocked for this sandbox' <<<"$a"; step "a block-all create is attached shut ($bid)" $? "$out $a"
+[[ -n "$bid" ]] && curl -s --max-time 120 -o /dev/null -H "$auth" -X DELETE "$api/sandboxes/$bid"
 
 echo "== more creates, for the numbers"
 times="$create_ms"

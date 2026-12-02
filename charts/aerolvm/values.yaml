@@ -449,6 +449,10 @@ podMode:
   # worker.blockPrivateByDefault, worker.egressDenyFloor or
   # worker.egressPrivateRanges asks for that and this is not true; and
   # while it is not true, creates with egress rules are refused.
+  # The gateway knows each sandbox by its pod's address. With a VM
+  # RuntimeClass (Kata), the sandbox's own kernel sets the source address
+  # of its packets, so use a network plugin that drops packets whose source
+  # is not the pod's own (Calico, Cilium and the AWS VPC CNI do).
   networkPolicyEnforced: false
 
 service:

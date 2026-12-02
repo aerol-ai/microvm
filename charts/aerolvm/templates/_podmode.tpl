@@ -118,24 +118,25 @@ chart_podmode_test.go checks each against sandboxd.
 {{- end }}
 {{- if not .Values.networkPolicy.enabled }}
 {{- if .Values.worker.blockPrivateByDefault }}
-{{- fail (printf "worker.blockPrivateByDefault=true needs networkPolicy.enabled=true %s: with no firewall on the worker, the sandbox namespace's NetworkPolicy is what keeps sandboxes off private addresses. Turn networkPolicy.enabled on, or set worker.blockPrivateByDefault=false to let sandboxes reach private addresses." $in) }}
+{{- fail (printf "worker.blockPrivateByDefault=true needs networkPolicy.enabled=true %s: the egress gateway refuses private addresses, and with no firewall on the worker the sandbox namespace's NetworkPolicy is what keeps sandbox traffic on the gateway. Turn networkPolicy.enabled on, or set worker.blockPrivateByDefault=false to let sandboxes go around the gateway to private addresses." $in) }}
 {{- end }}
 {{- if or .Values.worker.egressDenyFloor .Values.worker.egressPrivateRanges }}
-{{- fail (printf "worker.egressDenyFloor and worker.egressPrivateRanges need networkPolicy.enabled=true %s: the sandbox namespace's NetworkPolicy is what holds them." $in) }}
+{{- fail (printf "worker.egressDenyFloor and worker.egressPrivateRanges need networkPolicy.enabled=true %s: the egress gateway holds them, and only the sandbox namespace's NetworkPolicy keeps sandbox traffic on the gateway." $in) }}
 {{- end }}
 {{- end }}
-{{- /* That NetworkPolicy is the only wall between a sandbox and private
-addresses in pod mode (sandboxd refuses its own firewall there), and a
-network plugin that does not enforce NetworkPolicy ignores it without a
-word: the cloud metadata address, the VPC, every pod and Service, the
-worker's API and the kubelet would all be open. The chart cannot see the
-plugin, so the operator says it: podMode.networkPolicyEnforced. */}}
+{{- /* The egress gateway refuses private addresses, whatever a sandbox's
+rules say, and that NetworkPolicy is what keeps sandbox traffic on the
+gateway in pod mode (sandboxd refuses its own firewall there). A network
+plugin that does not enforce NetworkPolicy ignores it without a word: the
+cloud metadata address, the VPC, every pod and Service, the worker's API
+and the kubelet would all be open past the gateway. The chart cannot see
+the plugin, so the operator says it: podMode.networkPolicyEnforced. */}}
 {{- $enforced := $p.networkPolicyEnforced }}
 {{- if not (kindIs "bool" $enforced) }}
 {{- fail (printf "podMode.networkPolicyEnforced is true or false, got %v (pod mode)." $enforced) }}
 {{- end }}
 {{- if and (or .Values.worker.blockPrivateByDefault .Values.worker.egressDenyFloor .Values.worker.egressPrivateRanges) (not $enforced) }}
-{{- fail (printf "worker.blockPrivateByDefault, worker.egressDenyFloor and worker.egressPrivateRanges need podMode.networkPolicyEnforced=true %s: the sandbox namespace's NetworkPolicy is the only thing that keeps sandboxes off private addresses (the cloud metadata address, the VPC, every pod and Service, the worker and the kubelet), and a network plugin that does not enforce NetworkPolicy ignores it silently. Calico, Cilium, and the AWS VPC CNI with enableNetworkPolicy=true enforce it; the VPC CNI on its defaults and flannel do not. Set podMode.networkPolicyEnforced=true once your plugin enforces NetworkPolicy, or set worker.blockPrivateByDefault=false (and no egress ranges) to let sandboxes reach private addresses on purpose." $in) }}
+{{- fail (printf "worker.blockPrivateByDefault, worker.egressDenyFloor and worker.egressPrivateRanges need podMode.networkPolicyEnforced=true %s: the sandbox namespace's NetworkPolicy is the only thing that keeps sandbox traffic on the egress gateway, which refuses private addresses (the cloud metadata address, the VPC, every pod and Service, the worker and the kubelet), and a network plugin that does not enforce NetworkPolicy ignores it silently. Calico, Cilium, and the AWS VPC CNI with enableNetworkPolicy=true enforce it; the VPC CNI on its defaults and flannel do not. Set podMode.networkPolicyEnforced=true once your plugin enforces NetworkPolicy, or set worker.blockPrivateByDefault=false (and no egress ranges) to let sandboxes reach private addresses on purpose." $in) }}
 {{- end }}
 {{- /* worker.extraEnv: what sandboxd refuses in pod mode, what the chart
 sets itself, and what the NetworkPolicy does instead. A switch is refused
@@ -145,22 +146,22 @@ only when on (strconv.ParseBool's true, as sandboxd reads it). */}}
 {{- $noDocker := "there is no Docker in pod mode: each sandbox is a pod" }}
 {{- $hostRuntime := "these sandboxes run on the worker's own machine, as its processes; pod mode runs each sandbox as a pod" }}
 {{- $switches := dict
-  "SB_ENABLE_NETWORK_RULES" (printf "%s; the sandbox namespace's NetworkPolicy keeps sandboxes off private addresses instead (networkPolicy.enabled)" $host)
+  "SB_ENABLE_NETWORK_RULES" (printf "%s; the egress gateway refuses private addresses instead, and the sandbox namespace's NetworkPolicy keeps sandbox traffic on it (networkPolicy.enabled)" $host)
   "SB_INGRESS_PROXY_ROUTING" $host
   "SB_ENABLE_FIRECRACKER" $hostRuntime
   "SB_DOCKER_ENABLED" $noDocker
   "SB_DOCKER_POOL_ENABLED" $noDocker
   "SB_DOCKER_NETNS_POOL_ENABLED" $noDocker
   "SB_ENABLE_SSH_GATEWAY" "the SSH gateway reaches a sandbox's toolbox in clear, and in pod mode the toolbox answers only on the worker's pinned mTLS link"
-  "SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT" "it needs the worker's firewall; set worker.blockPrivateByDefault, which the sandbox namespace's NetworkPolicy carries out"
+  "SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT" "it needs the worker's firewall; in pod mode the egress gateway refuses private addresses itself (worker.blockPrivateByDefault)"
   "SB_ENABLE_WASM" $hostRuntime
   "SB_ENABLE_ISOLATE" $hostRuntime }}
 {{- $any := dict
   "SB_PRIVILEGE_MODE" "privilege modes split the default install's root work, and a pod-mode worker has none"
   "SB_OWNERSHIP_LEASE_FILE" "each sandbox pod holds its own lease, which the worker renews; no supervisor reads a lease file"
-  "SB_EGRESS_DENY_FLOOR_CIDRS" "set worker.egressDenyFloor: the sandbox namespace's NetworkPolicy holds it"
-  "SB_EGRESS_DENY_FLOOR_FILE" "set worker.egressDenyFloor: the sandbox namespace's NetworkPolicy holds it"
-  "SB_EGRESS_PRIVATE_DEFAULT_CIDRS" "set worker.egressPrivateRanges: the sandbox namespace's NetworkPolicy holds it"
+  "SB_EGRESS_DENY_FLOOR_CIDRS" "set worker.egressDenyFloor: the chart gives it to the egress gateway"
+  "SB_EGRESS_DENY_FLOOR_FILE" "set worker.egressDenyFloor: the chart gives it to the egress gateway"
+  "SB_EGRESS_PRIVATE_DEFAULT_CIDRS" "set worker.egressPrivateRanges: the chart gives it to the egress gateway"
   "SB_TOOLBOX_PORT" "the sandbox namespace's NetworkPolicy lets the worker reach toolboxd on ports 2280 and 2281 only"
   "SB_CONTAINER_ENGINE" "the chart sets it to kubepod"
   "SB_NODE_ID" "the chart sets it to the worker pod's name, which its certificate names"
