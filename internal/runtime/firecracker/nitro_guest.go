@@ -23,6 +23,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/nitroattest"
@@ -60,8 +61,10 @@ const (
 	// guestInitPort is the vsock port aerolvm-guest-init dials on the
 	// parent; Firecracker hands it to <vsock UDS>_<port> next to the VM.
 	guestInitPort = 5000
-	// guestInitProtocol is the init's protocol this driver speaks.
-	guestInitProtocol = 2
+	// guestInitProtocol is the init's protocol this driver speaks. 3: the
+	// guest builds its disk from the image drive (cmd/aerolvm-guest-init
+	// protocol.go).
+	guestInitProtocol = 3
 	// eifFileName is the EIF's name inside the VM's run folder (the jail).
 	eifFileName = "nitro-guest.eif"
 	// guestAttestationName is the record of the boot's attestation, in the
@@ -72,16 +75,27 @@ const (
 	// now: every host operation allowed, as today. The init takes no
 	// profile it cannot keep (cmd/aerolvm-guest-init boot.go profiles).
 	guestProfileOpen = "open"
-	// guestRootDisk is the root drive's device in the guest: the first
-	// drive configureVMM attaches.
-	guestRootDisk = "vda"
+	// guestRootDisk and guestImageDisk are the guest's devices for the
+	// two drives configureVMM attaches: the empty disk the guest encrypts
+	// first, the image drive second.
+	guestRootDisk  = "vda"
+	guestImageDisk = "vdb"
+	// confidentialDefaultDiskGB is a confidential sandbox's disk when the
+	// create names none (the service names models.DefaultDiskGB). Sparse:
+	// the host stores only what the guest writes.
+	confidentialDefaultDiskGB = 10
 	// guestInitDialTimeout bounds the wait from InstanceStart to the
 	// init's dial; the live check measured about 1.2 s.
 	guestInitDialTimeout = 30 * time.Second
-	// guestInitStepTimeout bounds each answer of the init. BOOT's is the
-	// longest: it waits up to 10 s each for the network interface and the
-	// disk, and then answers why if one never came.
+	// guestInitStepTimeout bounds each answer of the init but BOOT's.
 	guestInitStepTimeout = 30 * time.Second
+	// guestBootBase, guestBootRate and guestBootMax bound BOOT's answer: the
+	// guest encrypts and formats its disk, then reads and unpacks the whole
+	// image drive, so the wait grows with the drive: a minute, plus a
+	// second for every 8 MiB of it, at most 15 minutes.
+	guestBootBase = time.Minute
+	guestBootRate = 8 << 20
+	guestBootMax  = 15 * time.Minute
 	// guestInitMaxLine bounds a line from the init: a DOC line is the
 	// longest (the NSM's answer is at most 12 KiB, base64 makes it 16).
 	guestInitMaxLine = 64 << 10
@@ -130,9 +144,12 @@ func (d *Driver) SetGuestAttestationRecorder(r GuestAttestationRecorder) {
 
 // The texts measured into PCR16, PCR17 and PCR18, the same as the init's
 // (cmd/aerolvm-guest-init boot.go; integration-tests/safety keeps the two in
-// step). Each PCR holds SHA-384(48 zero bytes || SHA-384(text)).
+// step). Each PCR holds SHA-384(48 zero bytes || SHA-384(text)). PCR16 names
+// the digest the create named and the SHA-256 of the agent on the image
+// drive; "disk=guest-verified" says the guest checked and unpacked the
+// image itself, onto a disk it encrypted.
 const (
-	guestImageMeasure   = "aerolvm-image/1 disk=host-built digest=%s"
+	guestImageMeasure   = "aerolvm-image/2 disk=guest-verified digest=%s agent=%s"
 	guestProfileMeasure = "aerolvm-profile/1 name=%s"
 	guestSandboxMeasure = "aerolvm-sandbox/1 id=%s owner=%s"
 )
@@ -160,9 +177,11 @@ var errConfidentialEnv = errors.New("a confidential sandbox takes no env yet: it
 type guestMeasure struct {
 	SandboxID string `json:"sandbox_id"`
 	Owner     string `json:"owner"`
-	// Image is the manifest digest the disk was built from, or empty.
+	// Image is the digest the create named (an index or a manifest).
 	Image   string `json:"image,omitempty"`
 	Profile string `json:"profile"`
+	// Agent is the SHA-256 of the agent on the image drive.
+	Agent string `json:"agent,omitempty"`
 }
 
 // newGuestMeasure is a create's measure: the sandbox, its owner (the
@@ -191,12 +210,8 @@ func pulledDigest(image string) string {
 
 // texts are the PCR16, PCR17 and PCR18 texts.
 func (m guestMeasure) texts() [3]string {
-	digest := m.Image
-	if digest == "" {
-		digest = "none"
-	}
 	return [3]string{
-		fmt.Sprintf(guestImageMeasure, digest),
+		fmt.Sprintf(guestImageMeasure, m.Image, m.Agent),
 		fmt.Sprintf(guestProfileMeasure, m.Profile),
 		fmt.Sprintf(guestSandboxMeasure, m.SandboxID, m.Owner),
 	}
@@ -225,17 +240,18 @@ func measuredPCR(text string) []byte {
 }
 
 // guestBootConfig is the BOOT line's JSON (cmd/aerolvm-guest-init boot.go
-// bootConfig): the measure, the network, the root disk and the agent's
-// two per-sandbox files.
+// bootConfig): the measure, the network, the two drives, the agent's
+// environment and the guest's resolv.conf.
 type guestBootConfig struct {
-	SandboxID  string           `json:"sandbox_id"`
-	Owner      string           `json:"owner"`
-	Image      string           `json:"image"`
-	Profile    string           `json:"profile"`
-	Network    guestBootNetwork `json:"network"`
-	Root       string           `json:"root"`
-	ToolboxEnv string           `json:"toolbox_env"`
-	ResolvConf string           `json:"resolv_conf"`
+	SandboxID  string            `json:"sandbox_id"`
+	Owner      string            `json:"owner"`
+	Image      string            `json:"image"`
+	Profile    string            `json:"profile"`
+	Network    guestBootNetwork  `json:"network"`
+	Disk       string            `json:"disk"`
+	ImageDrive string            `json:"image_drive"`
+	AgentEnv   map[string]string `json:"agent_env"`
+	ResolvConf string            `json:"resolv_conf"`
 }
 
 type guestBootNetwork struct {
@@ -258,10 +274,70 @@ func guestBoot(m guestMeasure, slot *TapSlot, toolboxToken string) (guestBootCon
 			Address: n.GuestIP + "/" + strconv.Itoa(n.PrefixLen),
 			Gateway: n.GatewayIP,
 		},
-		Root:       guestRootDisk,
-		ToolboxEnv: toolboxEnvFile(toolboxToken, slot),
+		Disk:       guestRootDisk,
+		ImageDrive: guestImageDisk,
+		AgentEnv:   toolboxEnvVars(toolboxToken, slot),
 		ResolvConf: string(guestResolvConf()),
 	}, nil
+}
+
+// checkConfidentialCreate refuses a confidential create the measured
+// guest cannot build: an image not named by its digest (the guest checks
+// the drive against it, and measures it), an overlay (the image drive
+// takes its slot), and a node whose builder cannot write image drives.
+// Nothing on any other node.
+func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error {
+	if !d.confidential() {
+		return nil
+	}
+	if pulledDigest(req.Image) == "" {
+		return fmt.Errorf("firecracker runtime: a confidential sandbox's image must be named by its digest (repo@sha256:...); %q is not", req.Image)
+	}
+	if req.OverlaySizeGB > 0 {
+		return fmt.Errorf("firecracker runtime: a confidential sandbox has one encrypted disk and no overlay (overlay_size_gb): %w",
+			models.ErrRuntimeNotImplemented)
+	}
+	if _, ok := d.rootfs.(ImageDriveBuilder); !ok {
+		return fmt.Errorf("firecracker runtime: this node's image builder cannot write the image drive a confidential sandbox needs: %w",
+			models.ErrRuntimeNotImplemented)
+	}
+	return nil
+}
+
+// buildConfidentialDisks writes a confidential VM's two drives: the image
+// drive at imagePath (the image by digest, then the agent) and, at
+// diskPath, an empty sparse disk the guest encrypts and formats. Nothing
+// on them is trusted by the guest; the drive's checks here only fail a
+// bad pull before a VM boots. The VM's run folder holds both, so a failed
+// create's cleanup removes them.
+func (d *Driver) buildConfidentialDisks(ctx context.Context, req models.CreateSandboxRequest, diskPath, imagePath string) (*ImageDrive, error) {
+	start := time.Now()
+	source, auth, release, err := d.rootfsSource(ctx, req.Image, req.ImageRegistryRef, req.Registry)
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: image source: %w", err)
+	}
+	drive, err := d.rootfs.(ImageDriveBuilder).BuildImageDrive(ctx, ImageDriveRequest{
+		ImageRef: source, Digest: pulledDigest(req.Image), Auth: auth,
+		AgentPath: d.cfg.ToolboxBinaryPath, OutPath: imagePath,
+	})
+	release()
+	if err != nil {
+		return nil, fmt.Errorf("firecracker runtime: image drive: %w", err)
+	}
+	gb := req.DiskGB
+	if gb <= 0 {
+		gb = confidentialDefaultDiskGB
+	}
+	if err := allocateSparse(diskPath, int64(gb)<<30); err != nil {
+		return nil, fmt.Errorf("firecracker runtime: the confidential disk: %w", err)
+	}
+	createtiming.From(ctx).RecordStage("fc_image_drive", time.Since(start))
+	return drive, nil
+}
+
+// guestBootTimeout bounds BOOT's answer for an image drive of size bytes.
+func guestBootTimeout(size int64) time.Duration {
+	return min(guestBootBase+time.Duration(size/guestBootRate)*time.Second, guestBootMax)
 }
 
 // checkConfidential refuses a confidential create or start this node
@@ -335,7 +411,7 @@ type guestAttestation struct {
 // the document (checkGuestDocument), writes the record into runDir, and
 // says DONE. Every wait is bounded; ctx ends them all. Whatever the
 // outcome, it hands the recorder one result.
-func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m guestMeasure) (err error) {
+func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m guestMeasure, driveSize int64) (err error) {
 	res := sbruntime.GuestAttestation{SandboxID: m.SandboxID, Owner: m.Owner, Check: sbruntime.GuestAttestationGuestFailed}
 	defer func() {
 		if err == nil {
@@ -363,8 +439,8 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	stopTalk := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now()) })
 	defer stopTalk()
 	r := bufio.NewReaderSize(c, guestInitMaxLine+1)
-	step := func(send string) (string, error) {
-		_ = c.SetDeadline(time.Now().Add(guestInitStepTimeout))
+	step := func(send string, wait time.Duration) (string, error) {
+		_ = c.SetDeadline(time.Now().Add(wait))
 		if send != "" {
 			if _, err := io.WriteString(c, send+"\n"); err != nil {
 				return "", err
@@ -383,7 +459,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 		return strings.TrimRight(string(raw), "\r\n"), nil
 	}
 
-	hello, err := step("")
+	hello, err := step("", guestInitStepTimeout)
 	if err != nil {
 		return fmt.Errorf("read the init's hello: %w", err)
 	}
@@ -395,7 +471,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	if err != nil {
 		return err
 	}
-	answer, err := step("BOOT " + base64.StdEncoding.EncodeToString(raw))
+	answer, err := step("BOOT "+base64.StdEncoding.EncodeToString(raw), guestBootTimeout(driveSize))
 	if err != nil {
 		return fmt.Errorf("BOOT: %w", err)
 	}
@@ -433,7 +509,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 		now = time.Now
 	}
 	sent := now()
-	answer, err = step("ATTEST " + rec.Nonce)
+	answer, err = step("ATTEST "+rec.Nonce, guestInitStepTimeout)
 	if err != nil {
 		return fmt.Errorf("ATTEST: %w", err)
 	}
@@ -456,7 +532,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	if err := writeGuestAttestation(runDir, rec); err != nil {
 		return fmt.Errorf("keep the attestation document: %w", err)
 	}
-	if answer, err = step("DONE"); err != nil || answer != "BYE" {
+	if answer, err = step("DONE", guestInitStepTimeout); err != nil || answer != "BYE" {
 		return fmt.Errorf("DONE: the guest answered %q (%v)", guestLine(answer), err)
 	}
 	d.logger.Info("firecracker create: measured guest booted",
@@ -511,7 +587,11 @@ func (d *Driver) guestAttestWant(m guestMeasure, nonce []byte, sent, received ti
 		pcrs[i] = b
 	}
 	for i, text := range m.texts() {
-		pcrs[16+i] = measuredPCR(text)
+		// A PCR the policy pins wins: a test pins a live document's.
+		// Production's pins (publishedGuestPCRs) are PCR0-2 and PCR6 only.
+		if _, pinned := pcrs[16+i]; !pinned {
+			pcrs[16+i] = measuredPCR(text)
+		}
 	}
 	return nitroattest.Want{
 		Nonce:      nonce,
@@ -584,9 +664,11 @@ type measuredBoot struct {
 	runDir  string
 	boot    guestBootConfig
 	measure guestMeasure
+	// driveSize is the image drive's, which bounds BOOT's answer.
+	driveSize int64
 }
 
-func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken, runDir string) (*measuredBoot, error) {
+func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken, runDir string, driveSize int64) (*measuredBoot, error) {
 	if !d.confidential() {
 		return nil, nil
 	}
@@ -598,7 +680,7 @@ func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: listen for the measured guest's init: %w", err)
 	}
-	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m}, nil
+	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m, driveSize: driveSize}, nil
 }
 
 // finish boots the init; nil-safe.
@@ -606,7 +688,7 @@ func (b *measuredBoot) finish(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
-	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, b.measure); err != nil {
+	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, b.measure, b.driveSize); err != nil {
 		return fmt.Errorf("firecracker runtime: measured guest: %w", err)
 	}
 	return nil

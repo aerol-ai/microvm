@@ -116,6 +116,28 @@ type fakeRootfs struct {
 	nextErr    error
 	lastOutput string
 	lastInject []InjectFile
+	// drives are the image drives built (ImageDriveBuilder); driveErr
+	// fails the next one.
+	drives   []ImageDriveRequest
+	driveErr error
+}
+
+// testAgentDigest is the agent's digest every fake image drive reports.
+const testAgentDigest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+// BuildImageDrive writes a small stand-in for a confidential VM's drive.
+func (b *fakeRootfs) BuildImageDrive(_ context.Context, req ImageDriveRequest) (*ImageDrive, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.drives = append(b.drives, req)
+	if err := b.driveErr; err != nil {
+		b.driveErr = nil
+		return nil, err
+	}
+	if err := os.WriteFile(req.OutPath, []byte("image drive"), 0o644); err != nil {
+		return nil, err
+	}
+	return &ImageDrive{SizeBytes: 11, Agent: testAgentDigest}, nil
 }
 
 func (b *fakeRootfs) Build(_ context.Context, req RootfsBuildRequest) (*RootfsResult, error) {

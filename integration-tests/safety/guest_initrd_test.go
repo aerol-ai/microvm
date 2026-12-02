@@ -856,8 +856,9 @@ func jsonTags(t *testing.T, path, typeName string) []string {
 // nitro_guest.go) build separately, the init from the standard library
 // only, so nothing but this test keeps their halves of the protocol in
 // step: the port and protocol number, the BOOT config's fields, the texts
-// measured into PCR16-18 (a verifier rebuilds them), the profile, and the
-// paths on the sandbox's disk the init writes and runs.
+// measured into PCR16-18 (a verifier rebuilds them), the profile, the
+// agent's path, the two drives' names, and the image drive's entry names,
+// which pkg/oci writes and the init reads in that order.
 func TestGuestInitMatchesTheDriver(t *testing.T) {
 	root := repoRoot(t)
 	initDir := filepath.Join(root, "cmd", "aerolvm-guest-init")
@@ -876,14 +877,24 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 		"imageMeasure":    "guestImageMeasure",
 		"profileMeasure":  "guestProfileMeasure",
 		"sandboxMeasure":  "guestSandboxMeasure",
-		"toolboxInit":     "guestInitPath",
-		"toolboxEnvPath":  "guestEnvPath",
-		"toolboxResolv":   "guestResolvPath",
+		"agentPath":       "guestToolboxPath",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
 			t.Errorf("the init's %s = %q, the driver's %s = %q", initName, init[initName], drvName, drv[drvName])
 		}
 	}
+	// The image drive's entries: pkg/oci writes them, the init reads them.
+	image := goConsts(t, filepath.Join(initDir, "image.go"))
+	oci := goConsts(t, filepath.Join(root, "pkg", "oci", "image_drive.go"))
+	for initName, ociName := range map[string]string{
+		"driveIndex": "DriveIndex", "driveManifest": "DriveManifest", "driveConfig": "DriveConfig",
+		"driveLayer": "DriveLayer", "driveAgent": "DriveAgent",
+	} {
+		if image[initName] == "" || image[initName] != oci[ociName] {
+			t.Errorf("the init reads the drive entry %s = %q, pkg/oci writes %s = %q", initName, image[initName], ociName, oci[ociName])
+		}
+	}
+
 	if got, want := jsonTags(t, filepath.Join(fc, "nitro_guest.go"), "guestBootConfig"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootConfig"); !slices.Equal(got, want) {
 		t.Errorf("the driver's BOOT config has fields %v, the init reads %v", got, want)
 	}
@@ -895,8 +906,13 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	if !strings.Contains(boot, `var profiles = map[string]bool{"`+drv["guestProfileOpen"]+`": true}`) {
 		t.Errorf("the init does not take the driver's profile %q", drv["guestProfileOpen"])
 	}
-	if !regexp.MustCompile(`^vd[a-z]$`).MatchString(drv["guestRootDisk"]) || !strings.Contains(boot, "diskRE      = regexp.MustCompile(`^vd[a-z]$`)") {
-		t.Errorf("the driver's root disk %q is not one the init mounts", drv["guestRootDisk"])
+	for _, disk := range []string{drv["guestRootDisk"], drv["guestImageDisk"]} {
+		if !regexp.MustCompile(`^vd[a-z]$`).MatchString(disk) || !strings.Contains(boot, "diskRE      = regexp.MustCompile(`^vd[a-z]$`)") {
+			t.Errorf("the driver's drive %q is not one the init takes", disk)
+		}
+	}
+	if drv["guestRootDisk"] == drv["guestImageDisk"] {
+		t.Error("the driver gives the disk and the image drive one name")
 	}
 }
 

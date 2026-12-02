@@ -625,6 +625,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.checkConfidential(); err != nil {
 		return nil, err
 	}
+	if err := d.checkConfidentialCreate(req); err != nil {
+		return nil, err
+	}
 	nitroHeld := false
 	defer func() {
 		if nitroHeld {
@@ -830,6 +833,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// for this sandbox while the VM process and the TAP come up
 		// (Steps 4-5); Step 5b waits for it.
 		overlayImage *overlayCopy
+		// confidentialImage and confidentialDrive are a confidential VM's
+		// image drive, attached in the overlay's slot.
+		confidentialImage string
+		confidentialDrive *ImageDrive
 	)
 	rootfsStart := time.Now()
 	if req.TemplateID != "" {
@@ -886,6 +893,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			d.logger.Info("firecracker create: staged template rootfs (cold-boot)",
 				"sandbox_id", allocID, "template_id", req.TemplateID, "src", src.RootfsPath)
 		}
+	} else if d.confidential() {
+		// The host builds no disk for a confidential VM: it attaches the
+		// image as the registry holds it and an empty disk, and the
+		// measured guest checks, encrypts and unpacks (nitro_guest.go).
+		confidentialImage = filepath.Join(stageDirOf(handle), imageDriveFileName)
+		if confidentialDrive, err = d.buildConfidentialDisks(ctx, req, rootfsPath, confidentialImage); err != nil {
+			return nil, err
+		}
 	} else {
 		// Bake the in-guest agent (toolboxd) + its PID-1 init shim + the
 		// per-sandbox token into the otherwise-stock OCI rootfs. Without
@@ -893,11 +908,6 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// handshake times out (a plain image carries no agent). Empty when
 		// no toolbox binary is configured — see coldBootInjectFiles.
 		inject := coldBootInjectFiles(d.cfg.ToolboxBinaryPath, toolboxToken, slot)
-		if d.confidential() {
-			// The measured guest writes the per-sandbox files itself, from
-			// its boot config (nitro_guest.go).
-			inject = coldBootAgentFiles(d.cfg.ToolboxBinaryPath)
-		}
 		if inject == nil {
 			d.logger.Warn("firecracker cold-boot: no toolbox binary configured; guest will boot without an agent and the vsock handshake will fail",
 				"sandbox_id", allocID)
@@ -1032,6 +1042,8 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		if err := allocateSparse(overlayPath, overlayPlaceholderBytes); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: overlay placeholder alloc: %w", err)
 		}
+	case confidentialImage != "":
+		overlayPath = confidentialImage
 	}
 
 	// Step 6: REST orchestration. Order matters per the firecracker
@@ -1060,7 +1072,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var measure guestMeasure
 	if !snapshotLoadPath {
 		measure = newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx))
-		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir()); err != nil {
+		var driveSize int64
+		if confidentialDrive != nil {
+			measure.Agent, driveSize = confidentialDrive.Agent, confidentialDrive.SizeBytes
+		}
+		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir(), driveSize); err != nil {
 			return nil, err
 		}
 		defer measured.close()
@@ -1289,18 +1305,25 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	// /dev/vdb. On cold-boot we PutDrive the freshly-allocated sparse
 	// file directly — no PATCH needed because the VMM hasn't booted
 	// yet and no snapshot state pins a placeholder path.
+	//
+	// A confidential VM has no overlay: its second drive is the read-only
+	// image drive the measured guest unpacks (nitro_guest.go).
 	if overlayPath != "" {
-		overlayAPIPath, err := d.chrootFilePath(runDir, overlayPath, overlayFileName)
-		if err != nil {
-			return fmt.Errorf("firecracker runtime: stage overlay: %w", err)
+		id, name, readOnly := overlayDriveID, overlayFileName, false
+		if d.confidential() {
+			id, name, readOnly = imageDriveID, imageDriveFileName, true
 		}
-		if err := client.PutDrive(ctx, overlayDriveID, firecracker.Drive{
-			DriveID:    overlayDriveID,
+		overlayAPIPath, err := d.chrootFilePath(runDir, overlayPath, name)
+		if err != nil {
+			return fmt.Errorf("firecracker runtime: stage %s: %w", id, err)
+		}
+		if err := client.PutDrive(ctx, id, firecracker.Drive{
+			DriveID:    id,
 			PathOnHost: overlayAPIPath,
-			IsReadOnly: false,
+			IsReadOnly: readOnly,
 			CacheType:  "Writeback",
 		}); err != nil {
-			return fmt.Errorf("firecracker runtime: PutDrive overlay: %w", err)
+			return fmt.Errorf("firecracker runtime: PutDrive %s: %w", id, err)
 		}
 	}
 	if err := client.PutNetworkInterface(ctx, primaryIfaceID, firecracker.NetworkInterface{

@@ -89,44 +89,15 @@ func TestCreate_NitroConfidentialRefusesAPlaintextEnv(t *testing.T) {
 	if len(boots) != 1 {
 		t.Fatalf("the guest got %d BOOT lines, want 1 (the boot runs, the env does not)", len(boots))
 	}
-	if strings.Contains(boots[0].ToolboxEnv, envCanary) || strings.Contains(boots[0].ToolboxEnv, "BANK_SECRET") {
-		t.Fatal("the secret went into the BOOT line")
+	for k, v := range boots[0].AgentEnv {
+		if strings.Contains(k+v, envCanary) || k == "BANK_SECRET" {
+			t.Fatal("the secret went into the BOOT line")
+		}
 	}
 	if _, ok := f.driver.guestMeasureOf("sb-conf-env"); ok {
 		t.Fatal("a refused create left its measure registered")
 	}
 	if st, _ := f.driver.Inspect(context.Background(), "sb-conf-env"); st != nil {
 		t.Fatalf("a refused create left a VM: %+v", st)
-	}
-}
-
-// A confidential start whose sandbox has a stored env (one created while
-// the node was in direct mode) is refused the same way, and leaves nothing
-// running.
-func TestNitroConfidentialStartRefusesAStoredEnv(t *testing.T) {
-	init := &fakeInit{}
-	f := confidentialFixture(t, init)
-	ctx := sbruntime.WithCreateOwner(context.Background(), "u1")
-	if _, err := f.driver.Create(ctx, models.CreateSandboxRequest{
-		Image: "alpine@" + testDigest, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
-	}, "sb-cs-env", "tok", nil); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := f.driver.Stop(context.Background(), "sb-cs-env"); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	loaded := false
-	_, err := f.driver.StartWithIdentityEnv(context.Background(), "sb-cs-env", "sb-cs-env", "tok2", func(context.Context) (map[string]string, error) {
-		loaded = true
-		return bankEnv(), nil
-	})
-	if !loaded || !errors.Is(err, errConfidentialEnv) {
-		t.Fatalf("Start = %v (env loaded %v), want the confidential refusal", err, loaded)
-	}
-	if strings.Contains(err.Error(), envCanary) {
-		t.Fatalf("the refusal names the secret: %v", err)
-	}
-	if st, _ := f.driver.Inspect(context.Background(), "sb-cs-env"); st != nil {
-		t.Fatalf("a refused start left a VM: %+v", st)
 	}
 }
