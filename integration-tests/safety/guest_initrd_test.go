@@ -782,7 +782,7 @@ func TestGuestPCRDocs(t *testing.T) {
 		// and sandbox, each with the text a verifier rebuilds.
 		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
 			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
-			"aerolvm-image/1 disk=host-built digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
+			"aerolvm-image/2 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}

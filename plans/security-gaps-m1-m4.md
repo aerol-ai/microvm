@@ -1535,6 +1535,31 @@ M3c: on request.
   needs the 409, no echo of the value, no sandbox, and the value in none of
   sandboxd's files. KMS release itself (the guest's key pair, the document's
   `public_key`, `CiphertextForRecipient`) is the next part.
+- **Done for point 3 (the image checked in the guest, an encrypted disk),
+  2026-12-03, before KMS release (owner's order):** the host builds no
+  disk for a confidential VM. pkg/oci pulls the image by the create's
+  digest (skopeo `inspect --raw`, then `copy --preserve-digests` to
+  `dir:`) and writes one tar on a read-only drive: index (when the
+  digest names one), manifest, config, layers in order, then the agent
+  (toolboxd). An empty sparse disk (`disk_gb`, 10 GB if none) is the
+  other drive. The init's protocol 3 sets up plain dm-crypt
+  (aes-xts-plain64, a 512-bit key from the NSM's GetRandom, through the
+  device-mapper ioctls, no cryptsetup or LUKS), formats it with the
+  initrd's `mke2fs` (taken as is from the pinned Debian snapshot), reads
+  the drive once as a stream checking every blob, unpacks with whiteouts
+  through `os.Root` after a chroot-style resolve (no name, link or hard
+  link leaves the root; device files skipped; zstd refused), writes the
+  agent, measures `aerolvm-image/2 disk=guest-verified digest=<the
+  create's> agent=<its SHA-256>` (owner's choice C: the agent in PCR16,
+  so the EIF does not change with toolboxd), and starts the agent itself
+  (no file of the image runs first). The guest kernel turns on device
+  mapper, dm-crypt and AES-NI (shared with direct mode, whose behavior
+  does not change). No integrity in v1: the host cannot read the disk
+  but could corrupt or roll back sectors. Stop, Pause, Start, Resume
+  and stop timers answer 409 until the disk key is wrapped by KMS (D19);
+  a VM crash or a host restart loses the disk until then. The live
+  check's `sandboxd-confidential` step proves the guest-verified PCR16
+  and that the disk holds only ciphertext.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

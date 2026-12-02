@@ -416,18 +416,17 @@ The guest's first program measures three more PCRs before any of the sandbox's c
 
 | PCR | What it names | The text it measures |
 |---|---|---|
-| PCR16 | the image | `aerolvm-image/1 disk=host-built digest=sha256:<64 hex digits>`, or `digest=none` when the image was not pulled by digest |
+| PCR16 | the image, and the agent that runs it | `aerolvm-image/2 disk=guest-verified digest=sha256:<64 hex digits> agent=sha256:<64 hex digits>`: the digest the create named, and the SHA-256 of the agent (toolboxd) |
 | PCR17 | the profile: what the host may do in the sandbox | `aerolvm-profile/1 name=open` |
 | PCR18 | the sandbox and its owner | `aerolvm-sandbox/1 id=<sandbox ID> owner=<owner>` (the owner is empty for an operator's sandbox) |
 
 Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`, the same recipe as PCR0. To check one, build the text from what you know about the sandbox and compare.
 
-Two limits, stated plainly:
+`disk=guest-verified` says the guest checked the image itself and unpacked it onto a disk it encrypted (see the next section). Earlier releases measured `aerolvm-image/1 disk=host-built`, a disk the host built, so a verifier can never mistake one for the other.
 
-- `disk=host-built`: the host builds the sandbox's disk from the image, and the guest does not check it yet. So PCR16 names the image the host says it used. A later release checks the image inside the guest and measures a different word there, so the two can never be confused.
-- `name=open`: the host can still run commands and read files in the sandbox, as in direct mode. Stricter profiles come later.
+One limit, stated plainly: `name=open` means the host can still run commands and read files in the sandbox, as in direct mode. Stricter profiles come later.
 
-Each time a confidential sandbox boots (on create and on start), sandboxd asks it for one attestation document, after the three PCRs are measured. Then it checks the document before the sandbox starts:
+When a confidential sandbox boots, sandboxd asks it for one attestation document, after the three PCRs are measured. Then it checks the document before the sandbox starts:
 
 - the document is signed, and its certificates lead to the AWS Nitro Enclaves root certificate. sandboxd compares that root by its full SHA-256 fingerprint, `641a0321a3e244efe456463195d606317ed7cdcc3c1756e09893f3c68f79bb5b`, the one AWS publishes;
 - every certificate was valid when the document was made;
@@ -438,9 +437,37 @@ If any check fails, the create or start fails and the VM is removed. Either way,
 
 sandboxd keeps the document next to the VM, in `guest-attestation.json`, with the nonce it sent and the three texts, so you can check the document yourself. A confidential pool cannot use the parked pool: a parked VM boots before it belongs to any sandbox, so there would be nothing to measure.
 
+### How a confidential sandbox gets its disk
+
+The host never builds a confidential sandbox's disk. It gives the guest two drives:
+
+- **the image drive**, read-only: the image exactly as the registry holds it, by digest, as one file. It holds the index (when the digest names one), the manifest, the config and every layer, in that order, and then the agent;
+- **an empty disk**, as big as the create's `disk_gb` (10 GB if it names none). The machine keeps it as a sparse file, so it takes only the space the sandbox writes.
+
+The guest's first program then builds the sandbox:
+
+1. It makes a disk key from the Nitro Security Module's random source. It sets up `dm-crypt` (`aes-xts-plain64`) on the empty disk with that key, and formats it as ext4. The key goes to the guest's kernel and never leaves the guest.
+2. It reads the image drive once, from start to end. The index (or the manifest) must have the digest the create named. The config and every layer must have the size and SHA-256 their parent names. A layer is checked while it is unpacked, and any mismatch fails the boot. Nothing from the drive is trusted before its digest is checked, and the drive is read only once, so the machine cannot change it between a check and a use.
+3. It unpacks each layer onto the encrypted disk, with the image's whiteouts. No file name, symbolic link or hard link in a layer can land outside the sandbox's root. Device files in layers are skipped.
+4. It writes the agent, which comes last on the drive, so no layer can replace it. Then it measures PCR16 with the digest and the agent's SHA-256, and starts the agent itself as the sandbox's first program. No file from the image runs before the agent, not even its shell.
+
+So the machine sees only ciphertext on the sandbox's disk, and PCR16 says exactly which image and which agent the guest checked.
+
+Some rules follow from this:
+
+- **The image must be named by its digest** (`repo@sha256:…`). A tag, a local image or a snapshot image is refused with `400`, because the guest checks the drive against that digest.
+- **Only gzip and plain tar layers.** An image with `zstd` layers is refused at boot.
+- **One disk.** `overlay_size_gb` is refused.
+- **A create takes longer.** The guest unpacks the image itself, so a create waits for that work, which grows with the image's size. sandboxd waits up to one minute, plus one second for every 2 MiB of the image, and at most 30 minutes.
+
+And two limits, stated plainly:
+
+- **No integrity check on the disk.** `dm-crypt` hides what the sandbox writes, but it does not notice a change. Root on the machine cannot read the disk, but it could damage sectors or put back old ones.
+- **The disk lives only as long as its VM.** The key exists only inside the guest. If the VM ends (a crash, or the machine restarts), the disk can never be opened again. So a confidential sandbox cannot stop and start yet (see below). A later release lets the guest wrap the key with your KMS key, so a stopped sandbox can start again.
+
 ### What a confidential sandbox refuses
 
-The hardware hides a confidential VM's memory from the machine it runs on. But some features would still pass a secret to the sandbox through that machine in the clear, where root on the machine could read it. So a confidential sandbox refuses them. The create (or the network policy change) fails with `409` and the code `confidential_refused`, and the message says which feature it was:
+The hardware hides a confidential VM's memory from the machine it runs on. But some features would still pass a secret to the sandbox through that machine in the clear, where root on the machine could read it, and some would lose its disk. So a confidential sandbox refuses them. The call fails with `409` and the code `confidential_refused`, and the message says which feature it was:
 
 | Feature | Why it is refused |
 |---|---|
@@ -448,8 +475,21 @@ The hardware hides a confidential VM's memory from the machine it runs on. But s
 | Cloud identity | The machine would write the sandbox's token into it. |
 | TLS inspection | The egress gateway on the machine would decrypt the sandbox's traffic. |
 | Credential injection | The gateway would hold the secret and add it to the sandbox's requests. |
+| Stop, pause, start and resume | The disk's key lives only in the running guest, so a stopped disk could never be opened again. |
+| `stop_if_idle_for`, `stop_at_age`, `serverless`, `restart_on_failure` | Each stops or starts the sandbox. Destroy timers work as usual, and the server's default idle stop does not apply. |
 
-The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before. Registry credentials are still used on the machine, because the machine pulls the image. These stay refused until secrets can reach the guest encrypted to a key that only the verified guest holds.
+The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. The secret features stay refused until secrets can reach the guest encrypted to a key that only the verified guest holds.
+
+Some data still passes through the machine in the clear, because the host's agent channel carries it. The default `open` profile allows it:
+
+- the environment and standard input of commands you run (`exec`), and their output;
+- files you write or read through the API;
+- terminal sessions (PTY) and the code interpreter;
+- the SSH gateway's traffic;
+- Git credentials you pass to the Daytona-compatible API;
+- the arguments in `container_command`.
+
+Send secrets through none of these. A later release ends this with a channel that is encrypted from the SDK to the guest.
 
 ## Further reading
 
