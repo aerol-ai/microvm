@@ -55,6 +55,7 @@ func TestLoadKubepod(t *testing.T) {
 			DefaultRuntime: "gvisor", ToolboxImage: "ghcr.io/aerol-ai/aerolvm:v1", WorkerCAConfigMap: "aerolvm-worker-ca",
 			ClientCertFile: "/certs/tls.crt", ClientKeyFile: "/certs/tls.key",
 			SpecDir: "/var/lib/sandboxd/kubepod-specs", StartTimeout: 90 * time.Second,
+			EgressProxyPort: DefaultEgressProxyPort,
 		}
 		if !cfg.PodMode() || !reflect.DeepEqual(cfg.Kubepod, want) {
 			t.Fatalf("Kubepod = %+v, want %+v", cfg.Kubepod, want)
@@ -102,6 +103,12 @@ func TestLoadKubepod(t *testing.T) {
 		{"no certificate outside cluster mode", map[string]string{"SB_KUBEPOD_CLIENT_CERT": "", "SB_KUBEPOD_CLIENT_KEY": ""}, "outside cluster mode"},
 		{"a relative certificate", map[string]string{"SB_KUBEPOD_CLIENT_CERT": "tls.crt"}, "must be absolute"},
 		{"a relative spec folder", map[string]string{"SB_KUBEPOD_SPEC_DIR": "specs"}, "SB_KUBEPOD_SPEC_DIR must be an absolute path"},
+		{"an enforced NetworkPolicy with no gateway", map[string]string{"SB_KUBEPOD_EGRESS_ENFORCED": "true"}, "needs SB_KUBEPOD_EGRESS_SERVICE"},
+		{"a gateway that is not a host", map[string]string{"SB_KUBEPOD_EGRESS_SERVICE": "http://gw:3128"}, "neither a DNS name nor an IPv4 address"},
+		{"a gateway at an IPv6 address", map[string]string{"SB_KUBEPOD_EGRESS_SERVICE": "fd00::1"}, "neither a DNS name nor an IPv4 address"},
+		{"a bad proxy port", map[string]string{"SB_KUBEPOD_EGRESS_SERVICE": "gw.ns.svc", "SB_KUBEPOD_EGRESS_PROXY_PORT": "70000"}, "SB_KUBEPOD_EGRESS_PROXY_PORT"},
+		{"enforced is not a bool", map[string]string{"SB_KUBEPOD_EGRESS_ENFORCED": "yes please"}, "SB_KUBEPOD_EGRESS_ENFORCED must be true or false"},
+		{"a gateway with hostname filtering off", map[string]string{"SB_KUBEPOD_EGRESS_SERVICE": "gw.ns.svc", "SB_EGRESS_FQDN_ENABLED": "false"}, "needs SB_EGRESS_FQDN_ENABLED"},
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +121,57 @@ func TestLoadKubepod(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("the egress gateway: Service, port and NetworkPolicy", func(t *testing.T) {
+		podModeEnv(t)
+		t.Setenv("SB_KUBEPOD_EGRESS_SERVICE", "aerolvm-egress.aerolvm.svc")
+		t.Setenv("SB_KUBEPOD_EGRESS_PROXY_PORT", "8128")
+		t.Setenv("SB_KUBEPOD_EGRESS_ENFORCED", "true")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := cfg.Kubepod
+		if !cfg.PodEgress() || k.EgressService != "aerolvm-egress.aerolvm.svc" || k.EgressProxyPort != 8128 || !k.EgressEnforced {
+			t.Fatalf("egress = %q %d %v (pod egress %v)", k.EgressService, k.EgressProxyPort, k.EgressEnforced, cfg.PodEgress())
+		}
+		t.Setenv("SB_KUBEPOD_EGRESS_SERVICE", "10.96.0.40")
+		if cfg, err = Load(); err != nil || cfg.Kubepod.EgressService != "10.96.0.40" {
+			t.Fatalf("an IPv4 Service address: %v %+v", err, cfg.Kubepod)
+		}
+	})
+
+	t.Run("no gateway: pod egress off", func(t *testing.T) {
+		podModeEnv(t)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.PodEgress() || cfg.Kubepod.EgressEnforced {
+			t.Fatalf("pod egress on with no Service: %+v", cfg.Kubepod)
+		}
+		if (Config{}).PodEgress() {
+			t.Fatal("the default install has no pod egress")
+		}
+	})
+
+	t.Run("gateway host names", func(t *testing.T) {
+		for h, want := range map[string]bool{
+			"aerolvm-egress.aerolvm.svc":     true,
+			"aerolvm-egress.aerolvm.svc.":    true,
+			"10.96.0.40":                     true,
+			"-bad.svc":                       false,
+			"bad-.svc":                       false,
+			"a..b":                           false,
+			"under_score.svc":                false,
+			strings.Repeat("a", 64) + ".svc": false,
+			strings.Repeat("a.", 127) + "a":  false,
+		} {
+			if got := validGatewayHost(h); got != want {
+				t.Errorf("validGatewayHost(%q) = %v, want %v", h, got, want)
+			}
+		}
+	})
 
 	t.Run("Docker off is allowed for pod mode", func(t *testing.T) {
 		podModeEnv(t)

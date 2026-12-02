@@ -250,6 +250,12 @@ func main() {
 		return
 	}
 	scrubPodEnv()
+	// The egress gateway's proxy env, for every process toolboxd starts.
+	if err := applyPodEgress(pod, os.Setenv); err != nil {
+		logger.Error("toolboxd cannot start in pod mode", "error", err)
+		exitAfterLogs(logs, 1)
+		return
+	}
 
 	srv := &server{
 		logger:       logger,

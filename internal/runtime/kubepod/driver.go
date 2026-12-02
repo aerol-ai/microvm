@@ -92,6 +92,10 @@ type Config struct {
 	// PodLeaseEnd). false: nothing to grant now, and the pod's lease runs
 	// down. Required when Lease is set.
 	LeaseEnd func(sandboxID string) (time.Time, bool)
+	// Egress points every sandbox pod at the egress gateway (egress.go).
+	// nil: pods use the cluster's DNS and network as they are, and network
+	// rules are refused.
+	Egress *EgressConfig
 }
 
 const (
@@ -248,6 +252,9 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 	case cfg.Lease > 0 && cfg.LeaseEnd == nil:
 		return nil, errors.New("kubepod: the lease fence needs this worker's ownership lease end (LeaseEnd)")
 	}
+	if err := checkEgress(cfg.Egress); err != nil {
+		return nil, err
+	}
 	if cfg.StartTimeout <= 0 {
 		cfg.StartTimeout = defaultStartTimeout
 	}
@@ -376,6 +383,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return nil, ErrHostMountsNotSupported
 	}
 	p, err := d.renderPod(req, sandboxID)
+	if err == nil {
+		err = d.applyEgress(ctx, p)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +419,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	d.forgetTakeover(name)
 	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
 	if err == nil {
-		err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env)
+		// The pod has its address and nothing of the sandbox runs yet:
+		// the caller attaches the address (pod mode's egress) before the
+		// adopt starts the sandbox's command.
+		sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
+		if err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env); err != nil {
+			sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)
+		}
 	}
 	if err != nil {
 		d.undo(ctx, name, created.Metadata.UID, true)
@@ -468,7 +484,10 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	if err != nil {
 		return nil, err
 	}
+	// As at create: the new pod's address is attached before the adopt.
+	sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
 	if err := d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env); err != nil {
+		sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)
 		d.undo(ctx, p.Metadata.Name, p.Metadata.UID, false)
 		return nil, err
 	}
@@ -560,7 +579,7 @@ func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.San
 	if err != nil {
 		return nil, nil, err
 	}
-	fresh, err := d.rebuild(kept, name)
+	fresh, err := d.rebuild(ctx, kept, name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -591,7 +610,7 @@ func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.San
 // worker upgrade gets the new toolboxd, as a restarted container on the
 // default install does) and the current security settings; whatever else
 // the file holds is not sent. The new spec is kept in place of the old.
-func (d *Driver) rebuild(kept *Pod, name string) (*Pod, error) {
+func (d *Driver) rebuild(ctx context.Context, kept *Pod, name string) (*Pod, error) {
 	req, id, err := sandboxRequestOf(kept)
 	if err == nil && podName(id) != name {
 		err = fmt.Errorf("it names sandbox %q, whose pod is %s", id, podName(id))
@@ -602,6 +621,10 @@ func (d *Driver) rebuild(kept *Pod, name string) (*Pod, error) {
 	fresh, err := d.renderPod(req, id)
 	if err != nil {
 		return nil, fmt.Errorf("kubepod: sandbox %s cannot start here as it was made: %w", id, err)
+	}
+	// The gateway's address as it is now, not as the kept spec has it.
+	if err := d.applyEgress(ctx, fresh); err != nil {
+		return nil, err
 	}
 	if err := d.specs.put(fresh); err != nil {
 		return nil, err
@@ -629,6 +652,9 @@ func (d *Driver) Stop(ctx context.Context, containerRef string) error {
 		d.forgetLink(name)
 		return nil
 	}
+	// The address goes back to the cluster with the pod: whatever is kept
+	// for it (the egress gateway's attachment) goes first.
+	sbruntime.NotifyReleasingAddress(ctx, podIP(p))
 	return d.deleteAndWait(ctx, p, d.cfg.StopGrace)
 }
 
@@ -649,6 +675,7 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	case err != nil:
 		return err
 	case d.owns(p):
+		sbruntime.NotifyReleasingAddress(ctx, podIP(p))
 		if err := d.deleteAndWait(ctx, p, destroyGrace); err != nil {
 			return err
 		}
@@ -745,10 +772,14 @@ func (d *Driver) RemoveImage(context.Context, string) error { return nil }
 
 var _ sbruntime.NetRulesReporter = (*Driver)(nil)
 
-// NetRulesEnabled is false: pod mode has no host firewall, so the service
-// refuses a create's network policy (network_policy_enforcement.go) before
-// it reaches the driver, which refuses it too (networkRuleFields).
-func (d *Driver) NetRulesEnabled() bool { return false }
+// NetRulesEnabled reports whether a sandbox pod's network rules hold: its
+// egress goes through the gateway (Egress) and the sandbox namespace's
+// NetworkPolicy lets it go nowhere else (Egress.Enforced). Otherwise the
+// service refuses a create's network policy (network_policy_enforcement.go).
+// Either way the gateway holds the rules, never the driver: the service
+// sends the pod none, and the driver refuses any it is sent
+// (networkRuleFields).
+func (d *Driver) NetRulesEnabled() bool { return d.cfg.Egress != nil && d.cfg.Egress.Enforced }
 
 // stateOf maps a pod to a sandbox state. A pod still starting, or one whose
 // node stopped reporting (phase Unknown), still exists: it is started with

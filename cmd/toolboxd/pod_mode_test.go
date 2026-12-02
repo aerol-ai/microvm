@@ -70,6 +70,11 @@ func TestLoadPodMode(t *testing.T) {
 		{"no CA mounted", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w"), nil, podWorkerCAPath},
 		{"CA file with no certificate", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w"), []byte("not pem"), "no certificate"},
 		{"bad port", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_ADOPT_PORT", "70000"), caPEM, "not a port"},
+		{"egress proxy by name", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "http://gw.svc:3128"), caPEM, "SB_POD_EGRESS_PROXY"},
+		{"egress proxy with a user", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "http://u:p@10.96.0.40:3128"), caPEM, "SB_POD_EGRESS_PROXY"},
+		{"egress proxy over https", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "https://10.96.0.40:3128"), caPEM, "SB_POD_EGRESS_PROXY"},
+		{"egress proxy with no port", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "http://10.96.0.40"), caPEM, "SB_POD_EGRESS_PROXY"},
+		{"egress proxy with a path", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "http://10.96.0.40:3128/x"), caPEM, "SB_POD_EGRESS_PROXY"},
 	}
 	for _, tc := range bad {
 		files[podWorkerCAPath] = tc.caPEM
@@ -127,6 +132,48 @@ func TestPodPlainHandlerServesHealthOnly(t *testing.T) {
 	}
 	if !slices.Equal(reached, []string{"/health"}) {
 		t.Fatalf("the API was reached for %v on the plain port", reached)
+	}
+}
+
+// The egress gateway's proxy: read from the pod spec, then set for every
+// process toolboxd starts, in both spellings, with loopback going direct.
+func TestPodEgressProxyEnv(t *testing.T) {
+	caPEM, _ := testCell(t)
+	read := func(string) ([]byte, error) { return caPEM, nil }
+	m := map[string]string{"SB_POD_MODE": "1", "SB_POD_WORKER": "w", "SB_POD_EGRESS_PROXY": " http://10.96.0.40:3128 "}
+	cfg, err := loadPodMode(func(k string) string { return m[k] }, read)
+	if err != nil || cfg.egressProxy != "http://10.96.0.40:3128" {
+		t.Fatalf("loadPodMode = %+v, %v", cfg, err)
+	}
+	set := map[string]string{}
+	if err := applyPodEgress(cfg, func(k, v string) error { set[k] = v; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if set[k] != "http://10.96.0.40:3128" {
+			t.Errorf("%s = %q", k, set[k])
+		}
+	}
+	if set["NO_PROXY"] != podEgressNoProxy || set["no_proxy"] != podEgressNoProxy {
+		t.Errorf("no proxy = %q / %q", set["NO_PROXY"], set["no_proxy"])
+	}
+	if _, ok := set["SB_POD_EGRESS_PROXY"]; ok {
+		t.Error("the pod-mode setting itself must not reach the sandbox")
+	}
+	// No gateway, or not pod mode: nothing set.
+	for _, c := range []*podModeConfig{nil, {}} {
+		if err := applyPodEgress(c, func(k, v string) error { t.Errorf("set %s", k); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := applyPodEgress(cfg, func(string, string) error { return os.ErrPermission }); err == nil {
+		t.Fatal("a failed setenv must stop toolboxd")
+	}
+	if validEgressProxy("http://10.96.0.40:0") || validEgressProxy("http://10.96.0.40:3128?x=1") || validEgressProxy("http://[fd00::1]:3128") || validEgressProxy("::") {
+		t.Fatal("validEgressProxy accepted a value the worker never writes")
+	}
+	if !validEgressProxy("http://10.96.0.40:3128/") {
+		t.Fatal("a trailing slash is still the proxy")
 	}
 }
 

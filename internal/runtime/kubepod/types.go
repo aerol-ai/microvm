@@ -44,6 +44,14 @@ type PodSpec struct {
 	Containers                    []Container         `json:"containers"`
 	Volumes                       []Volume            `json:"volumes,omitempty"`
 	NodeName                      string              `json:"nodeName,omitempty"`
+	DNSPolicy                     string              `json:"dnsPolicy,omitempty"`
+	DNSConfig                     *PodDNSConfig       `json:"dnsConfig,omitempty"`
+}
+
+// PodDNSConfig is the pod's resolver settings (with DNSPolicy "None", the
+// whole of its resolv.conf).
+type PodDNSConfig struct {
+	Nameservers []string `json:"nameservers,omitempty"`
 }
 
 // PodSecurityContext is the pod-wide security settings.

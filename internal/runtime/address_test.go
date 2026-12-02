@@ -34,3 +34,28 @@ func TestAddressObserverOnContext(t *testing.T) {
 		t.Fatalf("known %v released %v", o.known, o.released)
 	}
 }
+
+type recGate struct {
+	recObserver
+	waited int
+}
+
+func (g *recGate) AddressReady(context.Context) { g.waited++ }
+
+// TestNotifyAddressReady: a gate is told the address and then waited on; a
+// plain observer is only told; an empty address waits on nothing.
+func TestNotifyAddressReady(t *testing.T) {
+	NotifyAddressReady(context.Background(), "10.0.0.3")
+	g := &recGate{}
+	ctx := WithAddressObserver(context.Background(), g)
+	NotifyAddressReady(ctx, "10.0.0.3")
+	NotifyAddressReady(ctx, " ")
+	if !slices.Equal(g.known, []string{"10.0.0.3"}) || g.waited != 1 {
+		t.Fatalf("known %v waited %d", g.known, g.waited)
+	}
+	o := &recObserver{}
+	NotifyAddressReady(WithAddressObserver(context.Background(), o), "10.0.0.4")
+	if !slices.Equal(o.known, []string{"10.0.0.4"}) {
+		t.Fatalf("known %v", o.known)
+	}
+}
