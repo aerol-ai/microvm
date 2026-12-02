@@ -51,6 +51,9 @@ func (s *Service) PauseSandbox(ctx context.Context, id string) (*models.Sandbox,
 		}
 		return sandbox, nil
 	case models.SandboxStatusStarted:
+		if s.isConfidentialSandbox(sandbox) {
+			return nil, errConfidentialStopStart
+		}
 		return s.stopSandboxLocked(ctx, id, stopModeManual, defaultStopReason(stopModeManual))
 	default:
 		return nil, ErrSandboxNotRunning
@@ -76,6 +79,9 @@ func (s *Service) ResumeSandbox(ctx context.Context, id string) (*models.Sandbox
 	case models.SandboxStatusStarted:
 		return sandbox, nil
 	case models.SandboxStatusStopped:
+		if s.isConfidentialSandbox(sandbox) {
+			return nil, errConfidentialStopStart
+		}
 		return s.startSandboxLocked(ctx, id, startRequested)
 	default:
 		return nil, ErrSandboxNotResumable
@@ -132,7 +138,7 @@ func (s *Service) ApplyLifecyclePatch(ctx context.Context, id string, patch func
 // Because a written lifecycle is no longer "no timers", the legacy idle stop
 // would stop applying; it is written alongside when it comes first, so a
 // server that has both keeps both. Pure: no I/O on the create path.
-func (s *Service) withDefaultLifecycle(l *models.Lifecycle) *models.Lifecycle {
+func (s *Service) withDefaultLifecycle(l *models.Lifecycle, canStop bool) *models.Lifecycle {
 	idle, age := s.cfg.DefaultDestroyIfIdleFor, s.cfg.MaxAge
 	if (idle <= 0 && age <= 0) || (l != nil && !l.IsZero()) {
 		return l
@@ -143,7 +149,7 @@ func (s *Service) withDefaultLifecycle(l *models.Lifecycle) *models.Lifecycle {
 		out = *l
 	}
 	out.DestroyIfIdleFor, out.DestroyAtAge = idle, age
-	if g := s.cfg.IdleTimeout(); g > 0 && g <= models.MaxLifecycleDuration && (idle <= 0 || g <= idle) {
+	if g := s.cfg.IdleTimeout(); canStop && g > 0 && g <= models.MaxLifecycleDuration && (idle <= 0 || g <= idle) {
 		out.StopIfIdleFor = g
 	}
 	return &out

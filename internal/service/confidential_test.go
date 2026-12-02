@@ -6,6 +6,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -169,5 +170,120 @@ func TestFirecrackerConfidential(t *testing.T) {
 	svc.SetFirecrackerRuntime(confidentialFC{firewalledFC{rt}})
 	if !svc.firecrackerConfidential() {
 		t.Fatal("a confidential driver")
+	}
+}
+
+// Lifecycle options that stop or start a sandbox are refused for a
+// confidential one; destroy timers are not.
+func TestRefuseConfidentialLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		l    *models.Lifecycle
+		want string
+	}{
+		{nil, ""},
+		{&models.Lifecycle{DestroyIfIdleFor: time.Hour, DestroyAtAge: time.Hour}, ""},
+		{&models.Lifecycle{StopIfIdleFor: time.Minute}, "stop timers"},
+		{&models.Lifecycle{StopAtAge: time.Hour}, "stop timers"},
+		{&models.Lifecycle{Serverless: true}, "serverless"},
+		{&models.Lifecycle{RestartOnFailure: true}, "restart_on_failure"},
+	} {
+		err := refuseConfidentialCreate(&models.CreateSandboxRequest{Lifecycle: tc.l})
+		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%+v: %v, want %q", tc.l, err, tc.want)
+		}
+	}
+}
+
+// On a confidential node, Stop and Pause of a started sandbox and Start
+// and Resume of a stopped one answer 409 and change nothing; a call that
+// changes nothing is answered as before. The same calls on a node that is
+// not confidential reach the driver.
+func TestConfidentialSandboxRefusesStopAndStart(t *testing.T) {
+	ctx := context.Background()
+	svc, _, rt := newPolicyHarness(t)
+	svc.cfg.EnableFirecracker = true
+	svc.admitter = nil
+	svc.SetFirecrackerRuntime(confidentialFC{firewalledFC{rt}})
+	resp, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setStatus := func(st models.SandboxStatus) {
+		row, _ := svc.store.Get(ctx, resp.ID)
+		row.Status = st
+		if err := svc.store.Upsert(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setStatus(models.SandboxStatusStarted)
+	stops := len(rt.stopRefs)
+	for name, call := range map[string]func() (*models.Sandbox, error){
+		"stop":  func() (*models.Sandbox, error) { return svc.StopSandbox(ctx, resp.ID) },
+		"pause": func() (*models.Sandbox, error) { return svc.PauseSandbox(ctx, resp.ID) },
+	} {
+		if _, err := call(); !errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), "delete it instead") {
+			t.Errorf("%s of a started confidential sandbox = %v", name, err)
+		}
+	}
+	if len(rt.stopRefs) != stops {
+		t.Fatal("a refused stop reached the driver")
+	}
+	// Starting a started one changes nothing: answered as before.
+	if _, err := svc.StartSandbox(ctx, resp.ID); errors.Is(err, ErrConfidentialRefused) {
+		t.Fatalf("start of a started sandbox = %v", err)
+	}
+	if sb, err := svc.ResumeSandbox(ctx, resp.ID); err != nil || sb.Status != models.SandboxStatusStarted {
+		t.Fatalf("resume of a started sandbox = %v", err)
+	}
+	// A stopped one (its VM ended) cannot start again.
+	setStatus(models.SandboxStatusStopped)
+	starts := len(rt.startRefs)
+	for name, call := range map[string]func() (*models.Sandbox, error){
+		"start":  func() (*models.Sandbox, error) { return svc.StartSandbox(ctx, resp.ID) },
+		"resume": func() (*models.Sandbox, error) { return svc.ResumeSandbox(ctx, resp.ID) },
+	} {
+		if _, err := call(); !errors.Is(err, ErrConfidentialRefused) {
+			t.Errorf("%s of a stopped confidential sandbox = %v", name, err)
+		}
+	}
+	if len(rt.startRefs) != starts {
+		t.Fatal("a refused start reached the driver")
+	}
+	// The same node, not confidential: the calls go through.
+	svc.SetFirecrackerRuntime(firewalledFC{rt})
+	if _, err := svc.StartSandbox(ctx, resp.ID); errors.Is(err, ErrConfidentialRefused) {
+		t.Fatalf("start on a node that is not confidential = %v", err)
+	}
+	// A row that cannot be read is answered by the call itself.
+	if _, err := svc.StopSandbox(ctx, "sb-missing"); errors.Is(err, ErrConfidentialRefused) || err == nil {
+		t.Fatalf("stop of a missing sandbox = %v", err)
+	}
+}
+
+// RefuseConfidentialCreate answers for a cluster create on this node as
+// the local create does, and only for its confidential Firecracker.
+func TestRefuseConfidentialCreateForACluster(t *testing.T) {
+	svc, _, rt := newPolicyHarness(t)
+	env := map[string]string{"K": confidentialCanary}
+	if err := svc.RefuseConfidentialCreate(models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Env: env}); err != nil {
+		t.Fatalf("no Firecracker driver: %v", err)
+	}
+	svc.SetFirecrackerRuntime(confidentialFC{firewalledFC{rt}})
+	for name, req := range map[string]models.CreateSandboxRequest{
+		"firecracker":       {Runtime: models.RuntimeFirecracker, Env: env},
+		"firecracker-nitro": {Runtime: models.RuntimeFirecrackerNitro, Env: env},
+		"a template":        {TemplateID: "tpl", Env: env},
+		"stop timers":       {Runtime: models.RuntimeFirecracker, Lifecycle: &models.Lifecycle{StopIfIdleFor: time.Minute}},
+	} {
+		if err := svc.RefuseConfidentialCreate(req); !errors.Is(err, ErrConfidentialRefused) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := svc.RefuseConfidentialCreate(models.CreateSandboxRequest{Runtime: models.RuntimeDocker, Env: env}); err != nil {
+		t.Errorf("docker on a confidential node: %v", err)
+	}
+	svc.cfg.Runtime = models.RuntimeFirecracker
+	if err := svc.RefuseConfidentialCreate(models.CreateSandboxRequest{Env: env}); !errors.Is(err, ErrConfidentialRefused) {
+		t.Errorf("the node's default runtime: %v", err)
 	}
 }

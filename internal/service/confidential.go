@@ -1,9 +1,11 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -30,6 +32,16 @@ import (
 // with 409 and the reason. Registry credentials stay on the host in v1:
 // the host pulls the image (§5.2 point 4). Mounts are refused on every
 // Firecracker sandbox already.
+//
+// A confidential sandbox also cannot stop or start yet: the guest encrypts
+// its disk with a key that lives only in the guest (§5.2 point 3), so a
+// stopped disk could never be opened again, and a start would make a new,
+// empty one. Until that key is wrapped by KMS (eng review D19), Stop,
+// Pause, Start and Resume answer 409, a create that asks for a timer or
+// option that stops or starts it is refused, and the server's default idle
+// stop does not apply to it (its default destroy timers do). Delete is the
+// only end. The Firecracker driver refuses the same itself
+// (errConfidentialStop), which also covers a decommission's moves.
 
 // ErrConfidentialRefused is a create or a policy change that would hand a
 // confidential sandbox a secret through the host in the clear (409,
@@ -48,6 +60,9 @@ func (s *Service) firecrackerConfidential() bool {
 // needs env keys of its own (prepareCreateIdentity, requireInjectKeys), and
 // its reason is the useful one then.
 func refuseConfidentialCreate(req *models.CreateSandboxRequest) error {
+	if err := refuseConfidentialLifecycle(req.Lifecycle); err != nil {
+		return err
+	}
 	if req.Identity != nil {
 		return fmt.Errorf("%w: cloud identity is not supported yet: its token would reach the guest through the host in the clear", ErrConfidentialRefused)
 	}
@@ -71,4 +86,71 @@ func refuseConfidentialEgress(rules []models.EgressRule) error {
 		return fmt.Errorf("%w: TLS inspection decrypts the sandbox's traffic on the host", ErrConfidentialRefused)
 	}
 	return nil
+}
+
+// refuseConfidentialLifecycle refuses the lifecycle options that stop or
+// start a sandbox: stop timers, serverless (a stop, then a wake) and a
+// restart on failure (a start).
+func refuseConfidentialLifecycle(l *models.Lifecycle) error {
+	if l == nil {
+		return nil
+	}
+	var what string
+	switch {
+	case l.StopIfIdleFor > 0 || l.StopAtAge > 0:
+		what = "stop timers (stop_if_idle_for, stop_at_age)"
+	case l.Serverless:
+		what = "serverless (a stop, then a wake)"
+	case l.RestartOnFailure:
+		what = "restart_on_failure (a start)"
+	default:
+		return nil
+	}
+	return fmt.Errorf("%w: %s: it cannot stop or start yet, since its disk's key lives only in the guest; destroy timers work", ErrConfidentialRefused, what)
+}
+
+// errConfidentialStopStart is a stop, pause, start or resume of a
+// confidential sandbox.
+var errConfidentialStopStart = fmt.Errorf("%w: it cannot stop, pause or start yet: its disk's key lives only in the guest, so a stopped disk could never be opened again; delete it instead",
+	ErrConfidentialRefused)
+
+// isConfidentialSandbox reports whether sb runs on this node's
+// confidential Firecracker.
+func (s *Service) isConfidentialSandbox(sb *models.Sandbox) bool {
+	return sb != nil && s.isFirecrackerSandbox(sb) && s.firecrackerConfidential()
+}
+
+// refuseConfidentialChange refuses a call that would take id from status
+// from, a confidential sandbox, to another: a stop or pause of a started
+// one, a start or resume of a stopped one. A call that changes nothing (a
+// retried stop of a stopped one) is left to its own path. The caller holds
+// the lifecycle lock. A row it cannot read is left to the call too, which
+// answers for it.
+func (s *Service) refuseConfidentialChange(ctx context.Context, id string, from func(models.SandboxStatus) bool) error {
+	sb, err := s.scopedGet(ctx, id)
+	if err != nil || !s.isConfidentialSandbox(sb) || !from(sb.Status) {
+		return nil
+	}
+	return errConfidentialStopStart
+}
+
+func isStarted(status models.SandboxStatus) bool    { return status == models.SandboxStatusStarted }
+func isNotStarted(status models.SandboxStatus) bool { return status != models.SandboxStatusStarted }
+
+// RefuseConfidentialCreate is the create-time check for a cluster create on
+// this node, before its secrets are sealed and sent to peers
+// (pkg/api/clustercreate): the answer the local create gives, earlier. It
+// reads the request and the node's mode only.
+func (s *Service) RefuseConfidentialCreate(req models.CreateSandboxRequest) error {
+	rt := strings.TrimSpace(req.Runtime)
+	if strings.TrimSpace(req.TemplateID) != "" {
+		rt = models.RuntimeFirecracker
+	}
+	if rt == "" {
+		rt = s.cfg.Runtime
+	}
+	if !models.IsFirecracker(rt) || !s.firecrackerConfidential() {
+		return nil
+	}
+	return refuseConfidentialCreate(&req)
 }

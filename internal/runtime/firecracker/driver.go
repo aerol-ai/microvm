@@ -665,6 +665,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := validateGuestEnv(req.Env); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: %w", err)
 	}
+	// Nor does a confidential guest take one: refused here, before a VM
+	// exists, not only at delivery after the boot (deliverGuestEnv).
+	if d.confidential() && len(req.Env) > 0 {
+		return nil, fmt.Errorf("firecracker runtime: %w: %w", errConfidentialEnv, models.ErrRuntimeNotImplemented)
+	}
 	// The guest is adopted with this token after boot (adoptGuest); without
 	// one it would serve nothing, so refuse before a VM exists.
 	if strings.TrimSpace(toolboxToken) == "" {
