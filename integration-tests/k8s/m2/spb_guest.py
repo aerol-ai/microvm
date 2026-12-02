@@ -60,8 +60,8 @@ COLD_GO_MS = 2000.0
 # How far the document's timestamp may be from this run's own clock (the
 # NSM's clock and the parent's both follow AWS's time service).
 SKEW_MS = 120000
-# An attestation document's PCRs as AWS's guide lists them; 16 and up are
-# the guest's own (M3's next step).
+# An attestation document's PCRs as AWS's guide lists them; 16 to 18 are
+# the guest's own (spb_confidential.py).
 PCR_INDEXES = range(9)
 
 
@@ -407,7 +407,7 @@ def eif_attest(a, k):
     r = _common()
     want = _load_pcrs()
     r["want_pcrs"] = {n: (want or {}).get(n) for n in ("PCR0", "PCR1", "PCR2", "PCR6")}
-    r["want_hello"] = "AEROLVM-GUEST-INIT 1 %s" % r["want_release"]
+    r["want_hello"] = "AEROLVM-GUEST-INIT 2 %s" % r["want_release"]
     k.say("eif-attest: the measured guest, booted as putEnclave boots it; PCR0 must be %s" % (r["want_pcrs"]["PCR0"] or "?")[:24])
     nonce = os.urandom(32)
     vm = eif_vm(k)

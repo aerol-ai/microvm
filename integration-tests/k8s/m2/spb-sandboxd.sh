@@ -12,7 +12,12 @@
 # it, else Firecracker CI's. The parked pool (#1525) is on with one small
 # shape, written to /opt/spb/parked-pool.json for spb.py to claim from.
 #
-#   spb-sandboxd.sh <source dir> <kit dir>
+#   spb-sandboxd.sh <source dir> <kit dir> [confidential]
+#
+# With confidential (the sandboxd-confidential step, plan §5.4): Nitro mode
+# confidential, every VM booting the measured guest spb-setup.sh checked
+# against the commit's pins (/opt/spb/nitro-guest.eif), and no parked pool
+# (sandboxd refuses one in that mode). It needs AerolVM's guest files staged.
 #
 # Amazon Linux 2023, not Ubuntu, so not scripts/install.sh: AL2023 is the
 # only parent kernel with the Nitro Sandboxes driver patches. Docker from
@@ -21,7 +26,9 @@
 # are built from pinned tags. The admin token is made here, 0600, and never
 # printed. The last line it prints sums it up.
 set -euo pipefail
-src="${1:?usage: spb-sandboxd.sh <source dir> <kit dir>}"
+src="${1:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential]}"
+mode="${3:-direct}"
+case "$mode" in direct | confidential) ;; *) echo "sandboxd-setup: mode $mode is direct or confidential"; exit 2 ;; esac
 SKOPEO_TAG="${SKOPEO_TAG:-v1.17.0}"
 UMOCI_TAG="${UMOCI_TAG:-v0.4.7}"
 D=/opt/spb
@@ -58,7 +65,18 @@ install -m 0644 "$kernel" /var/lib/sandboxd/firecracker/bzImage
 # One shape the step's cold creates (512 MiB) and budget fill (2 vCPUs)
 # never ask for, so only its claims take a parked VM.
 parked='[{"image":"alpine:3.20","vcpus":1,"memory_mb":384,"count":2}]'
-printf '%s\n' "$parked" >"$D/parked-pool.json"
+mode_env="SB_FIRECRACKER_NITRO_PARKED_POOL='$parked'
+SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL=2s"
+if [ "$mode" = confidential ]; then
+  # The measured guest every VM boots, as spb-setup.sh checked it.
+  [ -s "$D/nitro-guest.eif" ] || { echo "sandboxd-setup: confidential mode needs AerolVM's measured guest (stage M2_SPB_GUEST_DIR)"; exit 1; }
+  install -m 0644 "$D/nitro-guest.eif" /var/lib/sandboxd/firecracker/nitro-guest.eif
+  parked="none (confidential mode)"
+  mode_env="SB_FIRECRACKER_NITRO_EIF=/var/lib/sandboxd/firecracker/nitro-guest.eif"
+  rm -f "$D/parked-pool.json"
+else
+  printf '%s\n' "$parked" >"$D/parked-pool.json"
+fi
 ( umask 077 && openssl rand -hex 24 >/root/pat )
 uid="$(id -u sandboxd-jailer)"
 gid="$(id -g sandboxd-jailer)"
@@ -75,7 +93,7 @@ SB_TOOLBOX_PORT=2280
 SB_ENABLE_CADDY=false
 SB_ENABLE_FIRECRACKER=true
 SB_FIRECRACKER_BACKEND=nitro
-SB_FIRECRACKER_NITRO_MODE=direct
+SB_FIRECRACKER_NITRO_MODE=$mode
 SB_FIRECRACKER_KERNEL=/var/lib/sandboxd/firecracker/bzImage
 SB_FIRECRACKER_BINARY=/usr/local/bin/firecracker
 SB_JAILER_BINARY=/usr/local/bin/jailer
@@ -86,8 +104,7 @@ SB_JAILER_GID=$gid
 SB_FIRECRACKER_SKOPEO_BIN=$skopeo_bin
 SB_FIRECRACKER_UMOCI_BIN=$umoci_bin
 SB_FIRECRACKER_MKFS_BIN=$(command -v mkfs.ext4)
-SB_FIRECRACKER_NITRO_PARKED_POOL='$parked'
-SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL=2s
+$mode_env
 EOF
 umask 022
 # Its log stays on the machine and goes up with the results, masked.
@@ -104,4 +121,4 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 curl -fsS -o /dev/null http://127.0.0.1:21212/health || { echo "sandboxd-setup: no /health after 120 s"; tail -20 /var/log/sandboxd.log | sed "s/$(cat /root/pat)/<pat>/g"; exit 1; }
-echo "sandboxd-setup: sandboxd $(cd "$src" && git rev-parse --short=12 HEAD 2>/dev/null || echo staged) up; guest kernel $kernel_name; parked pool $parked; skopeo $skopeo_bin; umoci $umoci_bin; docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+echo "sandboxd-setup: sandboxd $(cd "$src" && git rev-parse --short=12 HEAD 2>/dev/null || echo staged) up, Nitro mode $mode; guest kernel $kernel_name; parked pool $parked; skopeo $skopeo_bin; umoci $umoci_bin; docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"

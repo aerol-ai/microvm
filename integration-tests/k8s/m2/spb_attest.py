@@ -150,8 +150,10 @@ def verify(resp_b64):
     out["cose_signature_verified"] = True
     pcrs = att.get("pcrs", {})
     out["pcrs"] = {str(k): v.hex()[:24] + "..." for k, v in sorted(pcrs.items()) if k in (0, 1, 2, 3, 4, 8)}
-    # In full, for the Nitro live check's PCR and nonce checks (spb_guest.py).
-    out["pcrs_full"] = {str(k): v.hex() for k, v in sorted(pcrs.items()) if k <= 8}
+    # In full, for the Nitro live check's PCR and nonce checks (spb_guest.py),
+    # and PCR16-18, which the measured guest's init measures
+    # (spb_confidential.py).
+    out["pcrs_full"] = {str(k): v.hex() for k, v in sorted(pcrs.items()) if k <= 8 or 16 <= k <= 18}
     nonce = att.get("nonce")
     out["nonce_hex"] = nonce.hex() if isinstance(nonce, (bytes, bytearray)) else None
     out["pcr0_all_zero"] = not any(pcrs.get(0, b"\0"))

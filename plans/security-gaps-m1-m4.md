@@ -1473,10 +1473,29 @@ M3c: on request.
   sends `cpu_overcommit: true` and nothing else, so the EIF carries PCIE,
   PCIE_VIRTIO and CPU_OVERCOMMIT (`0x0a40`). A change to either side
   changes PCR0; `integration-tests/safety` fails on it.
-- **Still to do for the driver** (a later PR): boot the EIF in confidential
-  mode, hand the guest its network and disk over vsock instead of the boot
-  line, and carry the EIF in the agent image. The direct-mode and KVM paths
-  stay as they are (R18).
+- **Done for the driver (M3 step 2):** a confidential VM boots the EIF as
+  it is (`SB_FIRECRACKER_NITRO_EIF`; `kernel_image_path` is the EIF, no
+  `boot_args`, no `initrd_path`, the root drive not `is_root_device`), and
+  `PUT /enclave` is unchanged. The guest gets its network, its root disk
+  and the agent's env file and resolv.conf over vsock: the init's protocol
+  2 adds `BOOT <base64 JSON>`, answered `MEASURED <PCR16> <PCR17> <PCR18>`.
+  Every read and write of the init has a 30 s deadline. The init extends
+  PCR16-18 once each with SHA-384 of a text and locks them:
+  `aerolvm-image/1 disk=host-built digest=<sha256:…|none>`,
+  `aerolvm-profile/1 name=open`, `aerolvm-sandbox/1 id=<id> owner=<owner>`.
+  `disk=host-built` says the guest did not check the image (point 3 is
+  still to do; it will measure another word). `open` is the only profile
+  the init takes until toolboxd keeps one (point 5). The driver checks the
+  three values, asks for one attestation document on a fresh nonce, keeps
+  it next to the VM (`guest-attestation.json`), and says `DONE`; the init
+  then switches to the disk and runs toolboxd-init. The owner reaches the
+  driver on the create's context (`runtime.WithCreateOwner`). A stop keeps
+  the measure with the disk, so a start measures the same sandbox. The
+  parked pool is refused in confidential mode (a parked VM has no sandbox
+  to measure). The agent image carries the EIF, checked against
+  `packaging/guest-initrd/nitro.env`; the chart points a confidential pool
+  at it. The direct-mode and KVM paths stay as they are (R18). The live
+  check's `sandboxd-confidential` step proves it through sandboxd.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's
