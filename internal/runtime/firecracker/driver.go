@@ -177,6 +177,12 @@ type Driver struct {
 	// PCR16-18 (nitro_guest.go), for its record and its stop's manifest: a
 	// start measures the same.
 	guestMeasures map[string]guestMeasure
+	// guestAttest is what a measured boot's document is checked against;
+	// the zero value is production (nitro_guest.go guestAttestPolicy).
+	// attestRecorder takes every measured boot's result for the audit log
+	// (SetGuestAttestationRecorder); nil records nothing.
+	guestAttest    guestAttestPolicy
+	attestRecorder GuestAttestationRecorder
 
 	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker

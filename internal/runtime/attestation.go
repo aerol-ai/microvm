@@ -1,0 +1,42 @@
+package runtime
+
+// GuestAttestation is the result of one measured boot's attestation check
+// (plans/security-gaps-m1-m4.md §5.2 point 7): a confidential Nitro VM's
+// guest attested what it booted, and the driver checked the document
+// (internal/runtime/firecracker nitro_guest.go). The service writes it to
+// the audit log as a guest_attestation record. It holds no secret: PCRs, a
+// hash and a nonce are public values.
+type GuestAttestation struct {
+	SandboxID string
+	// Owner is the owner the guest measured into PCR18 (WithCreateOwner).
+	Owner string
+	// Verified is true only when the document passed every check and the
+	// guest went on to boot.
+	Verified bool
+	// Check is GuestAttestationVerified, or why not: a pkg/nitroattest
+	// check (its Check value) or one of the GuestAttestation* codes below.
+	Check string
+	// PCR0 and PCR16-18 are the document's, in hex, as it carried them: on
+	// a refusal too, then unverified. Empty when no document was read.
+	PCR0, PCR16, PCR17, PCR18 string
+	// DocumentSHA256 is the SHA-256 of the attestation document (the
+	// COSE_Sign1), and Nonce the nonce sent with the request, both in hex.
+	DocumentSHA256 string
+	Nonce          string
+}
+
+// The GuestAttestation.Check codes that are not a document check.
+const (
+	// GuestAttestationVerified: the document passed every check.
+	GuestAttestationVerified = "verified"
+	// GuestAttestationMeasureMismatch: the guest measured other PCR16-18
+	// than the sandbox's, before any document.
+	GuestAttestationMeasureMismatch = "measure_mismatch"
+	// GuestAttestationNoDocument: the guest answered the request without a
+	// document.
+	GuestAttestationNoDocument = "no_document"
+	// GuestAttestationGuestFailed: the guest did not get as far as a
+	// document (no dial, another protocol, a refused boot, a timeout), or
+	// the boot failed after it.
+	GuestAttestationGuestFailed = "guest_failed"
+)

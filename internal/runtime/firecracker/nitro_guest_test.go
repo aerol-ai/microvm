@@ -3,6 +3,7 @@ package firecracker
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
@@ -22,6 +23,8 @@ import (
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/nitroattest"
+	nat "github.com/aerol-ai/microvm/pkg/nitroattest/nitroattesttest"
 )
 
 // wantPCR is a PCR measured once with text, computed here on its own:
@@ -103,19 +106,100 @@ func TestGuestBootConfig(t *testing.T) {
 	}
 }
 
+// testGuestCA is the test Nitro PKI that signs the fake init's documents,
+// its signing certificate in date for a year either side of now. The
+// driver under test pins its root (attestingDriver).
+var testGuestCA = sync.OnceValue(func() *nat.CA {
+	now := time.Now()
+	return nat.NewCA(&testing.T{}, now.AddDate(-1, 0, 0), now.AddDate(1, 0, 0))
+})
+
 // fakeInit plays cmd/aerolvm-guest-init's side of the talk on the VM's
-// vsock.sock_5000. Its zero value answers as a good init does.
+// vsock.sock_5000. Its zero value answers as a good init does, with a
+// document testGuestCA signs: the published PCR0-2 and PCR6, the BOOT's
+// PCR16-18, the nonce asked for, made now.
 type fakeInit struct {
 	hello    string // the hello line; "" is protocol 2
 	measured string // the answer to BOOT; "" is the right PCRs
-	doc      string // the answer to ATTEST; "" is a document
+	doc      string // the answer to ATTEST; "" is a signed document
 	bye      string // the answer to DONE; "" is BYE
 	silent   bool   // dial, then say nothing
 	hold     time.Duration
+	// docEdit changes the document before it is signed; nsm, when set, is
+	// the NSM's whole answer instead.
+	docEdit func(*nat.Doc)
+	nsm     func(nonce []byte) []byte
 
 	mu    sync.Mutex
 	boots []guestBootConfig
 	reqs  []string
+}
+
+// nsmAnswer is the NSM's answer to an ATTEST with nonce (hex) after the
+// last BOOT.
+func (g *fakeInit) nsmAnswer(nonceHex string) []byte {
+	nonce, _ := hex.DecodeString(nonceHex)
+	if g.nsm != nil {
+		return g.nsm(nonce)
+	}
+	g.mu.Lock()
+	var cfg guestBootConfig
+	if len(g.boots) > 0 {
+		cfg = g.boots[len(g.boots)-1]
+	}
+	g.mu.Unlock()
+	digest := cfg.Image
+	if digest == "" {
+		digest = "none"
+	}
+	pcrs := map[int][]byte{
+		16: hexBytes(wantPCR("aerolvm-image/1 disk=host-built digest=" + digest)),
+		17: hexBytes(wantPCR("aerolvm-profile/1 name=" + cfg.Profile)),
+		18: hexBytes(wantPCR("aerolvm-sandbox/1 id=" + cfg.SandboxID + " owner=" + cfg.Owner)),
+	}
+	for i, h := range publishedGuestPCRs {
+		pcrs[i] = hexBytes(h)
+	}
+	d := nat.Doc{Timestamp: time.Now(), PCRs: pcrs, Nonce: nonce}
+	if g.docEdit != nil {
+		g.docEdit(&d)
+	}
+	return nat.NSMAnswer(testGuestCA().Sign(&testing.T{}, d))
+}
+
+func hexBytes(h string) []byte {
+	b, err := hex.DecodeString(h)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// attestRecorder keeps every result the driver records.
+type attestRecorder struct {
+	mu  sync.Mutex
+	got []sbruntime.GuestAttestation
+}
+
+func (r *attestRecorder) RecordGuestAttestation(_ context.Context, rec sbruntime.GuestAttestation) {
+	r.mu.Lock()
+	r.got = append(r.got, rec)
+	r.mu.Unlock()
+}
+
+func (r *attestRecorder) results() []sbruntime.GuestAttestation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.got)
+}
+
+// attestingDriver makes d check documents against testGuestCA's root and
+// record into a new recorder.
+func attestingDriver(d *Driver) *attestRecorder {
+	d.guestAttest.root = testGuestCA().RootSHA256()
+	rec := &attestRecorder{}
+	d.SetGuestAttestationRecorder(rec)
+	return rec
 }
 
 func (g *fakeInit) serve(t *testing.T, path string) {
@@ -178,7 +262,7 @@ func (g *fakeInit) serve(t *testing.T, path string) {
 		case "ATTEST":
 			answer = g.doc
 			if answer == "" {
-				answer = "DOC " + base64.StdEncoding.EncodeToString([]byte("cbor document for "+arg))
+				answer = "DOC " + base64.StdEncoding.EncodeToString(g.nsmAnswer(arg))
 			}
 		case "DONE":
 			answer = g.bye
@@ -214,6 +298,7 @@ func confidentialFixture(t *testing.T, init *fakeInit) *driverFixture {
 	f.driver.cfg.RunDir = shortDir(t)
 	f.driver.cfg.Backend = "nitro"
 	f.driver.cfg.NitroMode = "confidential"
+	attestingDriver(f.driver)
 	dir := t.TempDir()
 	f.driver.cfg.NitroEIF = filepath.Join(dir, "nitro-guest_x86_64.eif")
 	f.driver.cfg.ToolboxBinaryPath = filepath.Join(dir, "toolboxd")
@@ -294,11 +379,26 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 	if err := json.Unmarshal(raw, &att); err != nil {
 		t.Fatal(err)
 	}
-	doc, _ := base64.StdEncoding.DecodeString(att.Document)
+	answer, _ := base64.StdEncoding.DecodeString(att.Document)
+	cose, err := nitroattest.FromNSMAnswer(answer)
+	if err != nil {
+		t.Fatalf("the record's document: %v", err)
+	}
+	sum := sha256.Sum256(cose)
 	if att.SandboxID != "sb-conf" || att.Hello != "AEROLVM-GUEST-INIT 2 6.18.62" || len(att.Nonce) != 64 ||
-		string(doc) != "cbor document for "+att.Nonce || att.PCRs["18"] != wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme") ||
+		!att.Verified || att.DocumentSHA256 != hex.EncodeToString(sum[:]) ||
+		att.PCRs["18"] != wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme") ||
 		att.Texts["16"] != "aerolvm-image/1 disk=host-built digest="+testDigest {
 		t.Fatalf("attestation record %s", raw)
+	}
+	// The audit log gets one result: verified, with the document's PCRs.
+	got := f.driver.attestRecorder.(*attestRecorder).results()
+	if len(got) != 1 || got[0] != (sbruntime.GuestAttestation{
+		SandboxID: "sb-conf", Owner: "team:acme", Verified: true, Check: "verified",
+		PCR0: guestPCR0, PCR16: wantPCR("aerolvm-image/1 disk=host-built digest=" + testDigest), PCR17: wantPCR("aerolvm-profile/1 name=open"),
+		PCR18: wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme"), DocumentSHA256: att.DocumentSHA256, Nonce: att.Nonce,
+	}) {
+		t.Fatalf("recorded %+v", got)
 	}
 	if m, ok := f.driver.guestMeasureOf("sb-conf"); !ok || m.Owner != "team:acme" {
 		t.Fatalf("measure kept %+v %v", m, ok)
@@ -315,18 +415,19 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 // as every failed create does: the VM ends and the slot goes back.
 func TestCreate_NitroConfidentialFailures(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		init *fakeInit
-		want string
+		name  string
+		init  *fakeInit
+		want  string
+		check string // the code the audit result carries
 	}{
-		{"an init of another protocol", &fakeInit{hello: "AEROLVM-GUEST-INIT 1 6.18.62"}, "speaks AEROLVM-GUEST-INIT 2"},
-		{"not an init", &fakeInit{hello: "SSH-2.0"}, `said "SSH-2.0"`},
-		{"the init refuses the boot", &fakeInit{measured: "ERR network: no interface"}, "the guest refused its boot: ERR network: no interface"},
-		{"a PCR other than the measure's", &fakeInit{measured: "MEASURED " + strings.Repeat("ab", 48) + " x y"}, "PCR16 is abab"},
-		{"not three values", &fakeInit{measured: "MEASURED 1 2"}, "not three PCR values"},
-		{"no document", &fakeInit{doc: "ERR nsm: no /dev/nsm"}, "no attestation document: ERR nsm"},
-		{"a document that is not base64", &fakeInit{doc: "DOC !!!"}, "not base64"},
-		{"no BYE", &fakeInit{bye: "ERR unknown request"}, `DONE: the guest answered "ERR unknown request"`},
+		{"an init of another protocol", &fakeInit{hello: "AEROLVM-GUEST-INIT 1 6.18.62"}, "speaks AEROLVM-GUEST-INIT 2", "guest_failed"},
+		{"not an init", &fakeInit{hello: "SSH-2.0"}, `said "SSH-2.0"`, "guest_failed"},
+		{"the init refuses the boot", &fakeInit{measured: "ERR network: no interface"}, "the guest refused its boot: ERR network: no interface", "guest_failed"},
+		{"a PCR other than the measure's", &fakeInit{measured: "MEASURED " + strings.Repeat("ab", 48) + " x y"}, "PCR16 is abab", "measure_mismatch"},
+		{"not three values", &fakeInit{measured: "MEASURED 1 2"}, "not three PCR values", "guest_failed"},
+		{"no document", &fakeInit{doc: "ERR nsm: no /dev/nsm"}, "no attestation document: ERR nsm", "no_document"},
+		{"a document that is not base64", &fakeInit{doc: "DOC !!!"}, "not base64", "no_document"},
+		{"no BYE", &fakeInit{bye: "ERR unknown request"}, `DONE: the guest answered "ERR unknown request"`, "guest_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := confidentialFixture(t, tc.init)
@@ -342,7 +443,214 @@ func TestCreate_NitroConfidentialFailures(t *testing.T) {
 			if _, ok := f.driver.guestMeasureOf("sb-bad"); ok {
 				t.Fatal("a failed boot kept its measure")
 			}
+			if got := f.driver.attestRecorder.(*attestRecorder).results(); len(got) != 1 || got[0].Verified || got[0].Check != tc.check || got[0].SandboxID != "sb-bad" {
+				t.Fatalf("recorded %+v, want one %q", got, tc.check)
+			}
 		})
+	}
+}
+
+// A document that fails a check fails the create, which unwinds as every
+// failed create does, and the audit result names the check, with the
+// document's PCRs as it carried them.
+func TestCreate_NitroConfidentialRefusesABadDocument(t *testing.T) {
+	other := nat.NewCA(t, time.Now().AddDate(-1, 0, 0), time.Now().AddDate(1, 0, 0))
+	otherPCR18 := wantPCR("aerolvm-sandbox/1 id=sb-other owner=")
+	for _, tc := range []struct {
+		name  string
+		init  *fakeInit
+		check nitroattest.Check
+	}{
+		{"another sandbox's PCR18", &fakeInit{docEdit: func(d *nat.Doc) { d.PCRs[18] = hexBytes(otherPCR18) }}, nitroattest.CheckPCR},
+		{"another guest's PCR0", &fakeInit{docEdit: func(d *nat.Doc) { d.PCRs[0] = append([]byte{1}, make([]byte, 47)...) }}, nitroattest.CheckPCR},
+		{"no PCR6", &fakeInit{docEdit: func(d *nat.Doc) { delete(d.PCRs, 6) }}, nitroattest.CheckPCR},
+		{"debug mode", &fakeInit{docEdit: func(d *nat.Doc) {
+			d.PCRs[0], d.PCRs[1], d.PCRs[2] = make([]byte, 48), make([]byte, 48), make([]byte, 48)
+		}}, nitroattest.CheckDebugMode},
+		{"another nonce", &fakeInit{docEdit: func(d *nat.Doc) { d.Nonce = []byte("old") }}, nitroattest.CheckNonce},
+		{"an old document", &fakeInit{docEdit: func(d *nat.Doc) { d.Timestamp = d.Timestamp.Add(-10 * time.Minute) }}, nitroattest.CheckTimestamp},
+		{"digest SHA256", &fakeInit{docEdit: func(d *nat.Doc) { d.Digest = "SHA256" }}, nitroattest.CheckDigest},
+		{"another root", &fakeInit{nsm: func(nonce []byte) []byte {
+			return nat.NSMAnswer(other.Sign(&testing.T{}, nat.Doc{Timestamp: time.Now(), Nonce: nonce, PCRs: map[int][]byte{0: hexBytes(guestPCR0)}}))
+		}}, nitroattest.CheckRoot},
+		{"the NSM's error", &fakeInit{nsm: func([]byte) []byte { return nat.NSMError("InvalidArgument") }}, nitroattest.CheckNSMError},
+		{"not an NSM answer", &fakeInit{nsm: func([]byte) []byte { return []byte("cbor document") }}, nitroattest.CheckMalformed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := confidentialFixture(t, tc.init)
+			_, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+				Image: "alpine:3.20", Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
+			}, "sb-bad", "tok", nil)
+			if err == nil || !strings.Contains(err.Error(), "measured guest: the guest's attestation: attestation document refused ("+string(tc.check)+")") {
+				t.Fatalf("Create = %v, want a refusal for %q", err, tc.check)
+			}
+			if !f.vmm.shutdown || f.pool.release != 1 {
+				t.Fatalf("a refused document must end the VM (%v) and give the slot back (%d)", f.vmm.shutdown, f.pool.release)
+			}
+			if _, ok := f.driver.guestMeasureOf("sb-bad"); ok {
+				t.Fatal("a refused boot kept its measure")
+			}
+			tc.init.mu.Lock()
+			saidDone := slices.Contains(tc.init.reqs, "DONE")
+			tc.init.mu.Unlock()
+			if saidDone {
+				t.Fatal("the driver said DONE to a guest whose document it refused")
+			}
+			got := f.driver.attestRecorder.(*attestRecorder).results()
+			if len(got) != 1 || got[0].Verified || got[0].Check != string(tc.check) || len(got[0].Nonce) != 64 {
+				t.Fatalf("recorded %+v, want one %q", got, tc.check)
+			}
+			if tc.check != nitroattest.CheckNSMError && tc.check != nitroattest.CheckMalformed && got[0].DocumentSHA256 == "" {
+				t.Fatalf("no document hash recorded: %+v", got[0])
+			}
+			if tc.name == "another sandbox's PCR18" && got[0].PCR18 != otherPCR18 {
+				t.Fatalf("the refused document's PCR18 is not recorded as it carried it: %+v", got[0])
+			}
+		})
+	}
+}
+
+// The whole check on a real document: what /dev/nsm answered in sandbox
+// sb-35463c6a0e685da9 on a Nitro machine (pkg/nitroattest testdata), against
+// AWS's real root, with that boot's nonce, clock, measure and PCR0-2 and
+// PCR6.
+func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "pkg", "nitroattest", "testdata", "confidential-sandbox.nsm.b64"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveDoc := "DOC " + strings.TrimSpace(string(raw))
+	at := time.UnixMilli(1796200195814)
+	d := New(Config{}, nil)
+	rec := &attestRecorder{}
+	d.SetGuestAttestationRecorder(rec)
+	d.guestAttest = guestAttestPolicy{
+		// The guest that machine booted; the pins may have moved on since.
+		pcrs: map[int]string{
+			0: "a8b211b849ecacd47cd478ef174115e1bba8ec9571a11d8f9efaf9703221302e8b1b599a20d03008bb054af88e920cdf",
+			1: "1ee1b214b5217f777215f16454044d37d772e232a1c79d6d0ec4fa19078b555b4c2fbca19e1e9f03110747963aa1a106",
+			2: "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a",
+			6: "7b73c50d3025c4c24ed75a9fe087d226e83324e2d9b1a858e449ca7d04fde8fcac6b8b8c71b7d3d9a8a860c07aaf4f0a",
+		},
+		now: func() time.Time { return at },
+		nonce: func(b []byte) (int, error) {
+			return copy(b, hexBytes("00d953672de4583abf9911a6c34652124d80d519ee0b22f1aee1385158b03281")), nil
+		},
+	}
+	m := guestMeasure{SandboxID: "sb-35463c6a0e685da9", Image: "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc", Profile: "open"}
+	boot := guestBootConfig{SandboxID: m.SandboxID, Image: m.Image, Profile: "open"}
+	dir := shortDir(t)
+	attempt := func() error {
+		ln, err := d.listenGuestInit(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go (&fakeInit{doc: liveDoc}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
+		return d.bootMeasuredGuest(context.Background(), ln, dir, boot, m)
+	}
+	if err := attempt(); err != nil {
+		t.Fatalf("bootMeasuredGuest = %v", err)
+	}
+	got := rec.results()
+	if len(got) != 1 || !got[0].Verified || got[0].PCR0 != d.guestAttest.pcrs[0] || got[0].PCR18 != m.pcrs()[2] {
+		t.Fatalf("recorded %+v", got)
+	}
+	// The same document an hour later is a replay: refused.
+	d.guestAttest.now = func() time.Time { return at.Add(time.Hour) }
+	if err := attempt(); nitroattest.CheckOf(err) != nitroattest.CheckTimestamp {
+		t.Fatalf("bootMeasuredGuest an hour later = %v", err)
+	}
+	// And with the pins of another guest.
+	d.guestAttest.now = func() time.Time { return at }
+	d.guestAttest.pcrs = map[int]string{0: guestPCR1}
+	if err := attempt(); nitroattest.CheckOf(err) != nitroattest.CheckPCR {
+		t.Fatalf("bootMeasuredGuest against other pins = %v", err)
+	}
+}
+
+// The production policy: AWS's root, the pins nitro.env holds, and the
+// window around the request.
+func TestGuestAttestPolicyDefaults(t *testing.T) {
+	d := New(Config{}, nil)
+	if d.guestAttest.root != "" || d.guestAttest.pcrs != nil || d.attestRecorder != nil {
+		t.Fatalf("a new driver's policy %+v", d.guestAttest)
+	}
+	m := guestMeasure{SandboxID: "sb-1", Profile: "open"}
+	now := time.Now()
+	w, err := d.guestAttestWant(m, []byte("n"), now, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.RootSHA256 != "" || len(w.PCRs) != 7 || hex.EncodeToString(w.PCRs[0]) != guestPCR0 || hex.EncodeToString(w.PCRs[6]) != guestPCR6 ||
+		hex.EncodeToString(w.PCRs[18]) != m.pcrs()[2] || !w.NotBefore.Equal(now.Add(-2*time.Minute)) || !w.NotAfter.Equal(now.Add(time.Second+2*time.Minute)) {
+		t.Fatalf("want %+v", w)
+	}
+	d.guestAttest.pcrs = map[int]string{0: "zz"}
+	if _, err := d.guestAttestWant(m, []byte("n"), now, now); err == nil || !strings.Contains(err.Error(), "pinned PCR0 is not hex") {
+		t.Fatalf("a bad pin = %v", err)
+	}
+}
+
+// The record is a new file: a link left at its name is replaced, not
+// followed, and the file it pointed to is untouched.
+func TestWriteGuestAttestation(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, guestAttestationName)
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGuestAttestation(dir, guestAttestation{SandboxID: "sb-w", Verified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "keep" {
+		t.Fatalf("the link's target was written: %q", b)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("record %v %v", fi, err)
+	}
+	var rec guestAttestation
+	if b, _ := os.ReadFile(path); json.Unmarshal(b, &rec) != nil || rec.SandboxID != "sb-w" || !rec.Verified {
+		t.Fatalf("record %+v", rec)
+	}
+	// A folder with files at its name cannot be removed: refused.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGuestAttestation(dir, guestAttestation{}); err == nil {
+		t.Fatal("wrote over a folder")
+	}
+	if err := writeGuestAttestation(filepath.Join(dir, "missing"), guestAttestation{}); err == nil {
+		t.Fatal("wrote into a missing folder")
+	}
+}
+
+// No entropy for the nonce: no ATTEST, and the boot fails.
+func TestBootMeasuredGuestNeedsANonce(t *testing.T) {
+	d := New(Config{}, nil)
+	rec := attestingDriver(d)
+	d.guestAttest.nonce = func([]byte) (int, error) { return 0, errors.New("no entropy") }
+	dir := shortDir(t)
+	ln, err := d.listenGuestInit(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go (&fakeInit{}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
+	m := guestMeasure{SandboxID: "sb-n", Profile: "open"}
+	if err := d.bootMeasuredGuest(context.Background(), ln, dir, guestBootConfig{SandboxID: "sb-n", Profile: "open"}, m); err == nil || !strings.Contains(err.Error(), "no entropy") {
+		t.Fatalf("bootMeasuredGuest = %v", err)
+	}
+	if got := rec.results(); len(got) != 1 || got[0].Check != "guest_failed" {
+		t.Fatalf("recorded %+v", got)
 	}
 }
 
@@ -528,6 +836,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		}
 	})
 	t.Run("the record cannot be written", func(t *testing.T) {
+		attestingDriver(d)
 		dir := shortDir(t)
 		ln, err := d.listenGuestInit(dir)
 		if err != nil {
@@ -549,12 +858,12 @@ func TestListenGuestInit(t *testing.T) {
 		t.Fatal(err)
 	}
 	var chowned []int
-	old := chownStaged
-	chownStaged = func(name string, uid, gid int) error {
+	old := lchownStaged
+	lchownStaged = func(name string, uid, gid int) error {
 		chowned = append(chowned, uid, gid)
 		return nil
 	}
-	t.Cleanup(func() { chownStaged = old })
+	t.Cleanup(func() { lchownStaged = old })
 	d := New(Config{UseJailer: true, JailerUID: 990, JailerGID: 991}, nil)
 	ln, err := d.listenGuestInit(dir)
 	if err != nil {
@@ -567,7 +876,7 @@ func TestListenGuestInit(t *testing.T) {
 	if !slices.Equal(chowned, []int{990, 991}) {
 		t.Fatalf("chowned to %v, want the jailer's 990:991", chowned)
 	}
-	chownStaged = func(string, int, int) error { return os.ErrPermission }
+	lchownStaged = func(string, int, int) error { return os.ErrPermission }
 	if _, err := d.listenGuestInit(dir); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("listenGuestInit = %v, want the chown's error", err)
 	}
