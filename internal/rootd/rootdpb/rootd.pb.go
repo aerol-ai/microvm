@@ -589,7 +589,13 @@ type VersionResponse struct {
 	// that container starts. An agent whose specs name another parent stops
 	// using the helper, and starts again to read the new one
 	// (internal/rootclient). Unset by a helper older than this field.
-	CgroupParent  *string `protobuf:"bytes,6,opt,name=cgroup_parent,json=cgroupParent,proto3,oneof" json:"cgroup_parent,omitempty"`
+	CgroupParent *string `protobuf:"bytes,6,opt,name=cgroup_parent,json=cgroupParent,proto3,oneof" json:"cgroup_parent,omitempty"`
+	// The helper reads EnsureTapRequest.host_mac: set by a helper that
+	// serves Firecracker's TAPs, from the release that added that field. An
+	// older helper refuses any request with a field it does not know
+	// (Unimplemented), so the agent sends host_mac only when this is set,
+	// and to an older helper sends the request without it.
+	TapHostMac    bool `protobuf:"varint,7,opt,name=tap_host_mac,json=tapHostMac,proto3" json:"tap_host_mac,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -664,6 +670,13 @@ func (x *VersionResponse) GetCgroupParent() string {
 		return *x.CgroupParent
 	}
 	return ""
+}
+
+func (x *VersionResponse) GetTapHostMac() bool {
+	if x != nil {
+		return x.TapHostMac
+	}
+	return false
 }
 
 type EnsureHostRequest struct {
@@ -4930,7 +4943,15 @@ type EnsureTapRequest struct {
 	// out from this CID for the TAP's neighbor entry. 0: the slot's own.
 	// The agent sends it only to a helper that lists
 	// ShareFirecrackerFiles.
-	GuestCid      uint32 `protobuf:"varint,2,opt,name=guest_cid,json=guestCid,proto3" json:"guest_cid,omitempty"`
+	GuestCid uint32 `protobuf:"varint,2,opt,name=guest_cid,json=guestCid,proto3" json:"guest_cid,omitempty"`
+	// The MAC the TAP's host end gets, when a stopped VM starts again from
+	// its own snapshot: the one its TAP had at the stop, which the saved
+	// memory holds in the guest's ARP cache as its gateway's. Empty: the
+	// kernel's. A locally administered unicast MAC, or the call is
+	// refused. A helper from before this field refuses a request that sets
+	// it (an unknown field), so the agent sets it only for a helper whose
+	// handshake sets VersionResponse.tap_host_mac.
+	HostMac       string `protobuf:"bytes,3,opt,name=host_mac,json=hostMac,proto3" json:"host_mac,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4977,6 +4998,13 @@ func (x *EnsureTapRequest) GetGuestCid() uint32 {
 		return x.GuestCid
 	}
 	return 0
+}
+
+func (x *EnsureTapRequest) GetHostMac() string {
+	if x != nil {
+		return x.HostMac
+	}
+	return ""
 }
 
 type EnsureTapResponse struct {
@@ -6080,14 +6108,16 @@ const file_rootd_proto_rawDesc = "" +
 	"\vrootd.proto\x12\x10aerolvm.rootd.v1\"R\n" +
 	"\x0eVersionRequest\x12#\n" +
 	"\ragent_version\x18\x01 \x01(\tR\fagentVersion\x12\x1b\n" +
-	"\tagent_api\x18\x02 \x01(\rR\bagentApi\"\xce\x01\n" +
+	"\tagent_api\x18\x02 \x01(\rR\bagentApi\"\xf0\x01\n" +
 	"\x0fVersionResponse\x12%\n" +
 	"\x0ehelper_version\x18\x01 \x01(\tR\rhelperVersion\x12\x10\n" +
 	"\x03api\x18\x02 \x01(\rR\x03api\x12\x1a\n" +
 	"\bfeatures\x18\x03 \x03(\tR\bfeatures\x12\x14\n" +
 	"\x05parts\x18\x04 \x03(\tR\x05parts\x12\x14\n" +
 	"\x05hosts\x18\x05 \x03(\tR\x05hosts\x12(\n" +
-	"\rcgroup_parent\x18\x06 \x01(\tH\x00R\fcgroupParent\x88\x01\x01B\x10\n" +
+	"\rcgroup_parent\x18\x06 \x01(\tH\x00R\fcgroupParent\x88\x01\x01\x12 \n" +
+	"\ftap_host_mac\x18\a \x01(\bR\n" +
+	"tapHostMacB\x10\n" +
 	"\x0e_cgroup_parent\"\x13\n" +
 	"\x11EnsureHostRequest\"\xae\x01\n" +
 	"\x12EnsureHostResponse\x12(\n" +
@@ -6368,10 +6398,11 @@ const file_rootd_proto_rawDesc = "" +
 	"\x04kind\x18\x01 \x01(\x0e2\x1a.aerolvm.rootd.v1.HostKindR\x04kind\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x124\n" +
 	"\x06limits\x18\x03 \x01(\v2\x1c.aerolvm.rootd.v1.HostLimitsR\x06limits\"\x17\n" +
-	"\x15SetHostLimitsResponse\"C\n" +
+	"\x15SetHostLimitsResponse\"^\n" +
 	"\x10EnsureTapRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
-	"\tguest_cid\x18\x02 \x01(\rR\bguestCid\"x\n" +
+	"\tguest_cid\x18\x02 \x01(\rR\bguestCid\x12\x19\n" +
+	"\bhost_mac\x18\x03 \x01(\tR\ahostMac\"x\n" +
 	"\x11EnsureTapResponse\x12\x12\n" +
 	"\x04cidr\x18\x01 \x01(\tR\x04cidr\x12\x17\n" +
 	"\ahost_ip\x18\x02 \x01(\tR\x06hostIp\x12\x19\n" +

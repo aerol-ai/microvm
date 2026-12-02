@@ -40,6 +40,47 @@ func (r *readLoop) ownEnd() time.Time {
 	return r.lastRead.Add(r.lease)
 }
 
+// create runs Create while r's reads keep succeeding, then marks a read just
+// done. A 600 ms lease is short: on a loaded CI runner Create alone outlasted
+// it, and the first grant then failed ("this worker's own lease has run out")
+// before the code under test ran. These tests are about renewals after
+// Create, and they time their reads from Create's return, so they still see
+// the same start. This is test scaffolding: in sandboxd a read moves the
+// lease end only on a worker that already holds another sandbox the read
+// covers (any live one with SB_CLUSTER_OWNER_CACHE on, a worker's default;
+// a recreate-policy one otherwise), so a first create on an empty worker
+// gets no such help.
+func (r *readLoop) create(t *testing.T, h *harness) {
+	t.Helper()
+	fresh := func() {
+		r.mu.Lock()
+		r.lastRead = time.Now()
+		r.mu.Unlock()
+	}
+	fresh()
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		tk := time.NewTicker(r.lease / 6)
+		defer tk.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tk.C:
+				fresh()
+			}
+		}
+	}()
+	_, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil)
+	close(done)
+	<-stopped
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh()
+}
+
 // run reads until ctx ends; started gets the first read's send time.
 func (r *readLoop) run(ctx context.Context, onRead func(), started chan<- time.Time) {
 	tk := time.NewTicker(r.lease / 3)
@@ -97,12 +138,7 @@ func TestPodLeaseSurvivesOneFailedReadAtAnyOffset(t *testing.T) {
 			r := &readLoop{lease: lease, latency: 15 * time.Millisecond, fail: func(n int) bool { return n == 3 }}
 			h := newLeaseHarness(t, lease, &workerLease{})
 			h.d.cfg.LeaseEnd = r.end
-			r.mu.Lock()
-			r.lastRead = time.Now()
-			r.mu.Unlock()
-			if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
-				t.Fatal(err)
-			}
+			r.create(t, h)
 			// RunLease's own timer starts now; the reads' timer starts
 			// offset later, and the two keep that offset from then on.
 			ctx, cancel := context.WithCancel(context.Background())
@@ -141,11 +177,8 @@ func TestPodLeaseSurvivesAWorkerRestart(t *testing.T) {
 	const lease = 600 * time.Millisecond
 	h := newLeaseHarness(t, lease, &workerLease{})
 	before := &readLoop{lease: lease, latency: 5 * time.Millisecond}
-	before.lastRead = time.Now()
 	h.d.cfg.LeaseEnd = before.end
-	if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
-		t.Fatal(err)
-	}
+	before.create(t, h)
 	ctx1, stop1 := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(2)

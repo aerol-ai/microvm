@@ -12,6 +12,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -614,6 +615,36 @@ func TestFirecrackerTapHostAdapter_EnsureRemove(t *testing.T) {
 	}
 	if err := a.Remove(context.Background(), "fctap0"); err == nil {
 		t.Fatalf("Remove with bogus ip binary = nil error, want error")
+	}
+}
+
+// The adapter hands tap.Host every field of the driver's slot; a
+// restore's host MAC included. Field by field over both structs, so a
+// field added to either later fails here until the adapter carries it.
+func TestHostTapSlotCarriesEveryField(t *testing.T) {
+	var in fcruntime.TapSlot
+	iv := reflect.ValueOf(&in).Elem()
+	for i := 0; i < iv.NumField(); i++ {
+		switch f := iv.Field(i); f.Kind() {
+		case reflect.String:
+			f.SetString("v-" + iv.Type().Field(i).Name)
+		case reflect.Uint32:
+			f.SetUint(uint64(100 + i))
+		default:
+			t.Fatalf("TapSlot.%s is a %s: teach this test its kind", iv.Type().Field(i).Name, f.Kind())
+		}
+	}
+	got := hostTapSlot(in)
+	gv := reflect.ValueOf(got)
+	if gv.NumField() != iv.NumField() {
+		t.Fatalf("tap.Slot has %d fields, fcruntime.TapSlot %d", gv.NumField(), iv.NumField())
+	}
+	for i := 0; i < iv.NumField(); i++ {
+		name := iv.Type().Field(i).Name
+		g := gv.FieldByName(name)
+		if !g.IsValid() || g.Interface() != iv.Field(i).Interface() {
+			t.Errorf("tap.Slot.%s = %v, want %v", name, g, iv.Field(i).Interface())
+		}
 	}
 }
 

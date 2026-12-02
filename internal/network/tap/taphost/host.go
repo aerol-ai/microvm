@@ -36,6 +36,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,9 +228,19 @@ func (h *Host) Ensure(ctx context.Context, slot Slot) error {
 
 	// Step 3: bring it up. No idempotency check here — `ip link set ...
 	// up` is intrinsically idempotent (a device that's already up stays
-	// up, with no stderr output).
-	if out, err := h.exec(ctx, "link", "set", slot.TapName, "up"); err != nil {
-		return fmt.Errorf("tap host: link set %s up: %w (%s)", slot.TapName, err, strings.TrimSpace(string(out)))
+	// up, with no stderr output). A slot with a HostMAC gets it in the
+	// same call, before the VM attaches: no extra exec. Without one the
+	// command is unchanged.
+	up := []string{"link", "set", slot.TapName, "up"}
+	if slot.HostMAC != "" {
+		mac, ok := ValidHostMAC(slot.HostMAC)
+		if !ok {
+			return fmt.Errorf("tap host: %s: host MAC %q is not a locally administered unicast MAC", slot.TapName, slot.HostMAC)
+		}
+		up = []string{"link", "set", slot.TapName, "address", mac, "up"}
+	}
+	if out, err := h.exec(ctx, up...); err != nil {
+		return fmt.Errorf("tap host: %s: %w (%s)", strings.Join(up, " "), err, strings.TrimSpace(string(out)))
 	}
 
 	// Step 3b: strict reverse-path filtering, so a guest can't send with
@@ -342,6 +353,37 @@ func hostAddrCIDR(hostIP, cidr string) (string, error) {
 		return "", fmt.Errorf("malformed CIDR %q", cidr)
 	}
 	return hostIP + cidr[slash:], nil
+}
+
+// ValidHostMAC returns mac in the form `ip` prints it (lower case, colons)
+// when it is a MAC a TAP's host end may take: six bytes, unicast, locally
+// administered and not all zero. Every MAC a new TAP gets has that shape:
+// the kernel's random one and udev's persistent one both set the locally
+// administered bit.
+func ValidHostMAC(mac string) (string, bool) {
+	hw, err := net.ParseMAC(strings.TrimSpace(mac))
+	if err != nil || len(hw) != 6 || hw[0]&0x01 != 0 || hw[0]&0x02 == 0 {
+		return "", false
+	}
+	return hw.String(), true
+}
+
+// ReadMAC reads the MAC of a network device from sysfs; no privilege is
+// needed. Firecracker's Stop reads its TAP's before it removes it, so the
+// next Start can make the TAP again with it (Slot.HostMAC).
+func ReadMAC(tapName string) (string, error) {
+	if tapName == "" || strings.ContainsAny(tapName, "/\x00") || tapName == "." || tapName == ".." {
+		return "", fmt.Errorf("tap host: bad device name %q", tapName)
+	}
+	b, err := os.ReadFile(filepath.Join(sysClassNet, tapName, "address"))
+	if err != nil {
+		return "", err
+	}
+	mac, ok := ValidHostMAC(string(b))
+	if !ok {
+		return "", fmt.Errorf("tap host: %s has MAC %q, which a TAP's host end does not take", tapName, strings.TrimSpace(string(b)))
+	}
+	return mac, nil
 }
 
 func guestMACFromSlot(slot Slot) string {

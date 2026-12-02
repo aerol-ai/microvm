@@ -31,9 +31,7 @@ import (
 	"expvar"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -139,13 +137,13 @@ func (d *Driver) tryAcquireWarm(
 		d.skipWarm("egress_not_cidr", sandboxID, req.TemplateID)
 		return nil, false, nil
 	}
-	if req.OverlaySizeGB > 0 && !snap.HasOverlay {
-		// Same guard as the cold snapshot-load path. Surfacing this as
-		// a hit would lead to a mid-PATCH failure; surfacing it as a
-		// miss would silently downgrade the user's overlay request.
-		// Returning an error is the only honest move.
-		return nil, false, fmt.Errorf("firecracker runtime: template %q has no overlay drive in its snapshot state; rebuild template via POST /v1/templates to use overlay_size_gb",
-			req.TemplateID)
+	// Same guard as the cold snapshot-load path. Surfacing this as a hit
+	// would lead to a mid-PATCH failure (or, for a template whose overlay
+	// disk is the root's write layer, a disk swapped under a mounted
+	// filesystem); surfacing it as a miss would silently downgrade the
+	// user's overlay request. Returning an error is the only honest move.
+	if err := overlayRequestError(req.OverlaySizeGB, snap); err != nil {
+		return nil, false, err
 	}
 
 	// Each step of the claim is a stage of its own (fc_warm_* and
@@ -167,6 +165,28 @@ func (d *Driver) tryAcquireWarm(
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("firecracker runtime: warm pool acquire: %w", err)
+	}
+
+	// A slot loaded from an earlier snapshot of this template (it was
+	// rebuilt or saved again since) may differ in its overlay disk: a
+	// writable root's copy of the overlay image, or the placeholder. Only
+	// a slot loaded the way the template's snapshot is now is claimed, so
+	// the overlay handling below always matches the VM it is applied to.
+	// Any other is let go, and the create loads the snapshot itself.
+	slotRootOverlay := slotHasRootOverlay(handle)
+	if slotRootOverlay != (snap.SnapshotOverlayPath != "") {
+		if relErr := d.warmPool.Release(context.Background(), sandboxID, time.Now().UTC()); relErr != nil {
+			d.logger.Warn("firecracker create: warm slot from an earlier snapshot not released",
+				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", relErr)
+		}
+		if sErr := handle.Shutdown(context.Background(), 3*time.Second); sErr != nil {
+			d.logger.Warn("firecracker create: warm slot from an earlier snapshot not shut down",
+				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
+		}
+		d.logger.Info("firecracker create: warm slot from an earlier snapshot of the template; loading the current one",
+			"sandbox_id", sandboxID, "template_id", req.TemplateID, "slot_id", slot.ID,
+			"slot_writable_root", slotRootOverlay)
+		return nil, false, nil
 	}
 
 	d.logger.Info("firecracker create: warm pool hit",
@@ -260,10 +280,15 @@ func (d *Driver) tryAcquireWarm(
 	}
 	stepStart = time.Now()
 	warmOverlayPath := overlayPath
-	// warmOverlayInChroot: a split claim with no overlay of its own takes
-	// the placeholder the refill moved in, unwritten as the VM never ran.
+	// warmOverlayInChroot: the claim takes the overlay disk the refill
+	// staged in the slot's jail: a split claim with no overlay of its own
+	// takes the placeholder (unwritten, as the VM never ran), and a
+	// writable-root slot its own copy of the template's overlay image,
+	// which the paused VM's memory describes and nothing may replace.
 	warmOverlayInChroot := false
-	if req.OverlaySizeGB > 0 {
+	if slotRootOverlay {
+		warmOverlayPath, warmOverlayInChroot = filepath.Join(slot.RunDir, overlayFileName), true
+	} else if req.OverlaySizeGB > 0 {
 		warmOverlayPath = filepath.Join(warmDir, overlayFileName)
 		if err := allocateSparse(warmOverlayPath, int64(req.OverlaySizeGB)<<30); err != nil {
 			return nil, false, fmt.Errorf("firecracker runtime: overlay alloc (warm): %w", err)
@@ -276,9 +301,8 @@ func (d *Driver) tryAcquireWarm(
 			if d.cfg.Mkfs4Bin == "" {
 				return nil, false, fmt.Errorf("firecracker runtime: SB_FIRECRACKER_OVERLAY_MKFS=true but SB_FIRECRACKER_MKFS_BIN is unset")
 			}
-			cmd := exec.CommandContext(ctx, d.cfg.Mkfs4Bin, "-F", warmOverlayPath)
-			if out, mErr := cmd.CombinedOutput(); mErr != nil {
-				return nil, false, fmt.Errorf("firecracker runtime: mkfs.ext4 overlay (warm): %w (stderr: %s)", mErr, strings.TrimSpace(string(out)))
+			if mErr := runOverlayMkfs(ctx, d.cfg.Mkfs4Bin, warmOverlayPath); mErr != nil {
+				return nil, false, fmt.Errorf("firecracker runtime: mkfs.ext4 overlay (warm): %w", mErr)
 			}
 		}
 	}
@@ -331,6 +355,10 @@ func (d *Driver) tryAcquireWarm(
 	// swap to this sandbox's per-sandbox file before Resume.
 	if warmOverlayPath != "" {
 		warmOverlayAPIPath := overlayFileName
+		if warmOverlayInChroot && d.split == nil && !d.cfg.UseJailer {
+			// No chroot: Firecracker names the file by its host path.
+			warmOverlayAPIPath = warmOverlayPath
+		}
 		if !warmOverlayInChroot {
 			warmOverlayAPIPath, err = d.chrootFilePath(slot.RunDir, warmOverlayPath, overlayFileName)
 			if err != nil {

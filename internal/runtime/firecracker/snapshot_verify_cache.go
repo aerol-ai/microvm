@@ -5,6 +5,9 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"github.com/aerol-ai/microvm/pkg/firecracker"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 const (
@@ -26,6 +29,9 @@ type snapshotVerifyKey struct {
 	checksum string
 	memory   snapshotFileIdentity
 	state    snapshotFileIdentity
+	// overlay is the overlay image's, for a snapshot whose clones have a
+	// writable root (root_overlay.go); zero otherwise.
+	overlay snapshotFileIdentity
 }
 
 type snapshotVerifyEntry struct {
@@ -33,20 +39,24 @@ type snapshotVerifyEntry struct {
 	err  error
 }
 
-func (d *Driver) verifySnapshotForLoad(templateID, memPath, statePath, expected string) error {
+// verifySnapshotForLoad checks a template snapshot's files against its
+// checksum before a load: the memory and state, and, for a snapshot whose
+// clones have a writable root, the overlay image every clone's disk is
+// copied from (overlayPath; see root_overlay.go).
+func (d *Driver) verifySnapshotForLoad(templateID, memPath, statePath, overlayPath, expected string) error {
 	if !d.cfg.SnapshotVerifyOnLoad || expected == "" {
 		return nil
 	}
 	if strings.EqualFold(d.cfg.SnapshotVerifyMode, snapshotVerifyModeAlways) {
-		return d.runSnapshotVerifier(memPath, statePath, expected)
+		return d.runSnapshotVerifier(memPath, statePath, overlayPath, expected)
 	}
 
-	key, err := snapshotVerifyKeyFor(memPath, statePath, expected)
+	key, err := snapshotVerifyKeyFor(memPath, statePath, overlayPath, expected)
 	if err != nil {
 		// Preserve the verifier's existing error shape for missing or
 		// transiently unreadable files instead of inventing a stat-only
 		// variant on the hot path.
-		return d.runSnapshotVerifier(memPath, statePath, expected)
+		return d.runSnapshotVerifier(memPath, statePath, overlayPath, expected)
 	}
 
 	d.verifyMu.Lock()
@@ -62,7 +72,7 @@ func (d *Driver) verifySnapshotForLoad(templateID, memPath, statePath, expected 
 	d.verifiedSnapshots[key] = entry
 	d.verifyMu.Unlock()
 
-	verifyErr := d.runSnapshotVerifier(memPath, statePath, expected)
+	verifyErr := d.runSnapshotVerifier(memPath, statePath, overlayPath, expected)
 
 	d.verifyMu.Lock()
 	entry.err = verifyErr
@@ -82,11 +92,26 @@ func (d *Driver) verifySnapshotForLoad(templateID, memPath, statePath, expected 
 	return verifyErr
 }
 
-func (d *Driver) runSnapshotVerifier(memPath, statePath, expected string) error {
-	if d.snapshotVerifier == nil {
-		return verifySnapshotChecksum(memPath, statePath, expected)
+// runSnapshotVerifier checks the memory and state against the checksum's
+// first two parts and, when it has a third, the overlay image against it.
+// A third part with no overlay image to check is corruption: the row
+// names a snapshot whose clones need an image it does not have.
+func (d *Driver) runSnapshotVerifier(memPath, statePath, overlayPath, expected string) error {
+	base, overlayDigest, rootOverlay := firecracker.SplitRootOverlayChecksum(expected)
+	verify := d.snapshotVerifier
+	if verify == nil {
+		verify = verifySnapshotChecksum
 	}
-	return d.snapshotVerifier(memPath, statePath, expected)
+	if err := verify(memPath, statePath, base); err != nil {
+		return err
+	}
+	if !rootOverlay {
+		return nil
+	}
+	if overlayPath == "" {
+		return fmt.Errorf("snapshot checksum names an overlay image and none was given: %w", models.ErrSnapshotCorrupt)
+	}
+	return verifyOverlayImage(overlayPath, overlayDigest)
 }
 
 func (d *Driver) invalidateSnapshotVerifyCacheForTemplate(templateID string) {
@@ -103,7 +128,7 @@ func (d *Driver) invalidateSnapshotVerifyCacheForTemplate(templateID string) {
 	delete(d.verifiedSnapshots, key)
 }
 
-func snapshotVerifyKeyFor(memPath, statePath, expected string) (snapshotVerifyKey, error) {
+func snapshotVerifyKeyFor(memPath, statePath, overlayPath, expected string) (snapshotVerifyKey, error) {
 	memory, err := snapshotFileIdentityFor(memPath)
 	if err != nil {
 		return snapshotVerifyKey{}, fmt.Errorf("snapshot verify cache: stat memory: %w", err)
@@ -112,10 +137,17 @@ func snapshotVerifyKeyFor(memPath, statePath, expected string) (snapshotVerifyKe
 	if err != nil {
 		return snapshotVerifyKey{}, fmt.Errorf("snapshot verify cache: stat state: %w", err)
 	}
+	var overlay snapshotFileIdentity
+	if overlayPath != "" {
+		if overlay, err = snapshotFileIdentityFor(overlayPath); err != nil {
+			return snapshotVerifyKey{}, fmt.Errorf("snapshot verify cache: stat overlay image: %w", err)
+		}
+	}
 	return snapshotVerifyKey{
 		checksum: expected,
 		memory:   memory,
 		state:    state,
+		overlay:  overlay,
 	}, nil
 }
 

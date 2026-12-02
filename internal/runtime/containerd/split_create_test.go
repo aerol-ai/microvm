@@ -67,10 +67,11 @@ func newConfigImage(t *testing.T, cfg ocispec.ImageConfig) (*memProvider, storeI
 }
 
 // fakeSplitSnapshot stands in for the split create's snapshot prepare: it
-// records each key, and each end of its lease.
+// records each key, its parent, and each end of its lease.
 type fakeSplitSnapshot struct {
 	mu       sync.Mutex
 	prepared []string
+	parents  []string
 	ended    int
 	err      error
 }
@@ -79,13 +80,13 @@ type leaseMark struct{}
 
 func (f *fakeSplitSnapshot) install(t *testing.T) {
 	orig := prepareSplitSnapshotFn
-	prepareSplitSnapshotFn = func(ctx context.Context, _ *Client, key string, _ cntr.Image) (context.Context, func(context.Context) error, error) {
+	prepareSplitSnapshotFn = func(ctx context.Context, _ *Client, key, parent string) (context.Context, func(context.Context) error, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if f.err != nil {
 			return nil, nil, f.err
 		}
-		f.prepared = append(f.prepared, key)
+		f.prepared, f.parents = append(f.prepared, key), append(f.parents, parent)
 		return context.WithValue(ctx, leaseMark{}, key), func(context.Context) error {
 			f.mu.Lock()
 			defer f.mu.Unlock()

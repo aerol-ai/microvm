@@ -156,6 +156,17 @@ func TestFirecrackerFileNames(t *testing.T) {
 	}
 }
 
+func TestCheckTapHostMAC(t *testing.T) {
+	if got, err := CheckTapHostMAC("06:F5:84:57:DE:5D"); err != nil || got != "06:f5:84:57:de:5d" {
+		t.Fatalf("a kernel's random MAC: %q, %v", got, err)
+	}
+	for _, bad := range []string{"", "01:00:5e:00:00:01", "ff:ff:ff:ff:ff:ff", "00:16:3e:00:00:01", "00:00:00:00:00:00", "nope"} {
+		if _, err := CheckTapHostMAC(bad); err == nil || RuleOf(err) != RuleTap {
+			t.Errorf("CheckTapHostMAC(%q) = %v, want a RuleTap refusal", bad, err)
+		}
+	}
+}
+
 func TestCheckSnapshotCID(t *testing.T) {
 	for _, ok := range []uint32{3, 4, 258, 1<<24 - 1} {
 		if err := CheckSnapshotCID(ok); err != nil {

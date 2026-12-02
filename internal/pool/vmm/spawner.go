@@ -45,6 +45,9 @@ type SnapshotInputs struct {
 	SnapshotChecksum   string
 	VsockCID           uint32
 	HasOverlay         bool
+	// SnapshotOverlayPath is the snapshot's overlay image when its guest
+	// has a writable root: the slot's overlay disk is copied from it.
+	SnapshotOverlayPath string
 }
 
 // SpawnedHandle is the subset of a *firecracker.vmm the pool consumes

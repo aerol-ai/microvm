@@ -238,6 +238,10 @@ func TestVersion(t *testing.T) {
 	if !slices.Equal(resp.GetFeatures(), want) {
 		t.Fatalf("features %v, want %v", resp.GetFeatures(), want)
 	}
+	// No TAPs served: no host_mac read either.
+	if resp.GetTapHostMac() {
+		t.Fatal("a helper with no Firecracker says it reads EnsureTapRequest.host_mac")
+	}
 	if m := r.containerd.methods(); len(m) != 0 {
 		t.Fatalf("the helper's own call reached containerd: %v", m)
 	}

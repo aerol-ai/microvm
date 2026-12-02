@@ -124,7 +124,7 @@ func TestWireIsAppendOnly(t *testing.T) {
 	want := map[protoreflect.FullName][]string{
 		"aerolvm.rootd.v1.VersionRequest": {"agent_version=1:string", "agent_api=2:uint32"},
 		"aerolvm.rootd.v1.VersionResponse": {"helper_version=1:string", "api=2:uint32", "features=3:repeated string", "parts=4:repeated string",
-			"hosts=5:repeated string", "cgroup_parent=6:string"},
+			"hosts=5:repeated string", "cgroup_parent=6:string", "tap_host_mac=7:bool"},
 		"aerolvm.rootd.v1.EnsureHostRequest":  nil,
 		"aerolvm.rootd.v1.EnsureHostResponse": {"ipv6_fence_error=1:string", "fences_firecracker=2:bool", "firecracker_ipv6_fence_error=3:string"},
 		"aerolvm.rootd.v1.HelperUnavailable":  nil,
@@ -196,7 +196,7 @@ func TestWireIsAppendOnly(t *testing.T) {
 		"aerolvm.rootd.v1.PrepareHostRequest":          {"kind=1:enum", "id=2:string", "firecracker=3:message"},
 		"aerolvm.rootd.v1.PrepareHostResponse":         {"run_dir=1:string", "stage_dir=2:string"},
 		"aerolvm.rootd.v1.FirecrackerHostSpec":         {"stage=1:repeated string"},
-		"aerolvm.rootd.v1.EnsureTapRequest":            {"name=1:string", "guest_cid=2:uint32"},
+		"aerolvm.rootd.v1.EnsureTapRequest":            {"name=1:string", "guest_cid=2:uint32", "host_mac=3:string"},
 		"aerolvm.rootd.v1.EnsureTapResponse":           {"cidr=1:string", "host_ip=2:string", "guest_ip=3:string", "vsock_cid=4:uint32"},
 		"aerolvm.rootd.v1.RemoveTapRequest":            {"name=1:string"},
 		"aerolvm.rootd.v1.RemoveTapResponse":           nil,

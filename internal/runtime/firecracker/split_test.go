@@ -136,8 +136,12 @@ func (f *fakeSplit) RemoveTap(_ context.Context, name string) error {
 	return nil
 }
 
-func (f *fakeSplit) EnsureSnapshotTap(_ context.Context, name string, cid uint32) (TapSlot, error) {
-	f.note("snaptap " + name + " " + strconv.FormatUint(uint64(cid), 10))
+func (f *fakeSplit) EnsureSnapshotTap(_ context.Context, name string, cid uint32, hostMAC string) (TapSlot, error) {
+	note := "snaptap " + name + " " + strconv.FormatUint(uint64(cid), 10)
+	if hostMAC != "" {
+		note += " mac " + hostMAC
+	}
+	f.note(note)
 	s := f.slot
 	s.TapName = name
 	return s, f.tapErr
@@ -403,7 +407,9 @@ func TestSplitStageAndMkfs(t *testing.T) {
 	}
 }
 
-// TestOverlayMkfsSingleMode: single mode still runs mkfs.ext4 -F itself.
+// TestOverlayMkfsSingleMode: single mode still runs mkfs.ext4 -F itself,
+// leaving the new sparse file's journal unwritten (overlayMkfsExtended),
+// as the root helper does in split mode.
 func TestOverlayMkfsSingleMode(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
@@ -415,7 +421,7 @@ func TestOverlayMkfsSingleMode(t *testing.T) {
 	if err := d.makeOverlayFS(context.Background(), "/run/x/overlay.ext4"); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(argsFile); strings.TrimSpace(string(b)) != "-F /run/x/overlay.ext4" {
+	if b, _ := os.ReadFile(argsFile); strings.TrimSpace(string(b)) != "-O ^resize_inode -E lazy_itable_init=1,lazy_journal_init=1 -F /run/x/overlay.ext4" {
 		t.Fatalf("mkfs args %q", b)
 	}
 	if err := os.WriteFile(mkfs, []byte("#!/bin/sh\necho bad >&2\nexit 1\n"), 0o755); err != nil {
@@ -443,6 +449,12 @@ func TestSplitTapHost(t *testing.T) {
 	frozen.GuestMAC = "02:00:00:00:00:09"
 	if err := h.Ensure(ctx, frozen); err != nil || !slices.Contains(f.seen(), "snaptap fctap3 9") {
 		t.Fatalf("a snapshot's frozen MAC: %v %v", err, f.seen())
+	}
+	// A stopped VM's start: its TAP's MAC from the stop goes too.
+	restored := frozen
+	restored.HostMAC = "06:f5:84:57:de:5d"
+	if err := h.Ensure(ctx, restored); err != nil || !slices.Contains(f.seen(), "snaptap fctap3 9 mac 06:f5:84:57:de:5d") {
+		t.Fatalf("a stopped VM's TAP MAC: %v %v", err, f.seen())
 	}
 	frozen.GuestMAC = "aa:bb:cc:00:00:09"
 	if err := h.Ensure(ctx, frozen); err == nil {

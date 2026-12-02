@@ -95,7 +95,7 @@ stateDiagram-v2
 The first step gives each clone its own disk and network before it runs. AerolVM calls `LoadSnapshot` with `ResumeVM=false`. The clone's memory image is mapped and its virtual CPUs (vCPUs) are set up, but **the vCPUs do not run yet.** Two swaps happen before they do:
 
 - **Network.** The same `LoadSnapshot` call carries a network override (`NetworkOverrides`). It points the guest's network card at a per-sandbox TAP instead of the snapshot's TAP. The guest kernel still thinks it owns the template's TAP. The swap happens at the Firecracker boundary, below what the guest can see.
-- **Disk.** While the clone is paused, `PatchDrive` points the root disk at this clone's own link to (or copy of) the template's read-only rootfs. It points the overlay disk at this clone's own **copy-on-write** overlay file. Copy-on-write means the clone reads the shared base and writes only to its own layer. From now on, writes land in the clone's overlay, not the template.
+- **Disk.** While the clone is paused, `PatchDrive` points the root disk at this clone's own link to (or copy of) the template's read-only rootfs. It points the overlay disk at this clone's own **copy-on-write** overlay file: a copy of the template's overlay disk as it was at the snapshot, since the guest already has it mounted under its root. Copy-on-write means the clone reads the shared base and writes only to its own layer. From now on, writes land in the clone's overlay, not the template.
 
 These calls are in `configureVMMForLoad` in `driver.go`. On the warm path, the TAP was attached when the paused VM was prepared, and is handed to the sandbox when it takes that VM.
 

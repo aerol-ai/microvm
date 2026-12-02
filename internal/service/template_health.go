@@ -260,18 +260,21 @@ func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, listed *mode
 		return fmt.Errorf("cid allocate: %w", err)
 	}
 	memOut, stateOut := newTemplateSnapshotPaths(filepath.Dir(tpl.RootfsPath))
+	overlayOut := firecracker.SnapshotOverlayPath(memOut)
 	drop := func() {
 		_ = os.Remove(memOut)
 		_ = os.Remove(stateOut)
+		_ = os.Remove(overlayOut)
 	}
 	snap, err := s.templateSnapshotter.SnapshotTemplate(ctx, TemplateSnapshotRequest{
-		TemplateID:    tpl.ID,
-		RootfsPath:    tpl.RootfsPath,
-		OutMemoryPath: memOut,
-		OutStatePath:  stateOut,
-		GuestCID:      cid,
-		MemoryMB:      s.cfg.FirecrackerTemplateMemoryMB,
-		VCPU:          s.cfg.FirecrackerTemplateVCPU,
+		TemplateID:     tpl.ID,
+		RootfsPath:     tpl.RootfsPath,
+		OutMemoryPath:  memOut,
+		OutStatePath:   stateOut,
+		OutOverlayPath: overlayOut,
+		GuestCID:       cid,
+		MemoryMB:       s.cfg.FirecrackerTemplateMemoryMB,
+		VCPU:           s.cfg.FirecrackerTemplateVCPU,
 	})
 	if err != nil {
 		drop()
@@ -292,6 +295,7 @@ func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, listed *mode
 		SnapshotChecksum: snap.Checksum,
 		VsockCID:         cid,
 		NestedVirt:       snap.NestedVirt,
+		WritableRoot:     snap.RootOverlay,
 		CreatedAt:        time.Now().UTC(),
 	}); mErr != nil {
 		s.logger.Warn("template snapshot save: manifest write failed", "template_id", tpl.ID, "error", mErr)
@@ -357,16 +361,17 @@ func newTemplateSnapshotPaths(dir string) (memPath, statePath string) {
 }
 
 // isTemplateSnapshotFile reports whether a template folder's entry is a
-// snapshot file: the build's names or newTemplateSnapshotPaths's.
+// snapshot file: the build's names or newTemplateSnapshotPaths's, and the
+// overlay image named after either memory file.
 func isTemplateSnapshotFile(name string) bool {
-	if name == snapshotMemoryFilename || name == snapshotStateFilename {
+	if name == snapshotMemoryFilename || name == snapshotStateFilename || name == "snapshot.overlay" {
 		return true
 	}
 	rest, ok := strings.CutPrefix(name, "snapshot.")
 	if !ok {
 		return false
 	}
-	return strings.HasSuffix(rest, ".memory") || strings.HasSuffix(rest, ".state")
+	return strings.HasSuffix(rest, ".memory") || strings.HasSuffix(rest, ".state") || strings.HasSuffix(rest, ".overlay")
 }
 
 // removeUnusedTemplateSnapshotFiles removes the snapshot files in a ready
@@ -380,9 +385,10 @@ func (s *Service) removeUnusedTemplateSnapshotFiles(tpl *models.Template) {
 	if err != nil {
 		return
 	}
+	overlay := TemplateSnapshotOverlayPath(tpl)
 	for _, e := range entries {
 		path := filepath.Join(dir, e.Name())
-		if !e.Type().IsRegular() || !isTemplateSnapshotFile(e.Name()) || path == tpl.SnapshotMemoryPath || path == tpl.SnapshotStatePath {
+		if !e.Type().IsRegular() || !isTemplateSnapshotFile(e.Name()) || path == tpl.SnapshotMemoryPath || path == tpl.SnapshotStatePath || path == overlay {
 			continue
 		}
 		if err := os.Remove(path); err != nil {
@@ -563,6 +569,7 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 	// (newTemplateSnapshotPaths). The old files go once the new snapshot is
 	// in place.
 	memOut, stateOut := newTemplateSnapshotPaths(dir)
+	overlayOut := firecracker.SnapshotOverlayPath(memOut)
 
 	if uerr := s.setTemplateStatus(ctx, templateID,
 		models.TemplateStatusSnapshotting, template.RootfsPath, "",
@@ -573,13 +580,14 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 	templateRebuildStartedTotal.Add(1)
 
 	snap, snapErr := s.templateSnapshotter.SnapshotTemplate(ctx, TemplateSnapshotRequest{
-		TemplateID:    templateID,
-		RootfsPath:    template.RootfsPath,
-		OutMemoryPath: memOut,
-		OutStatePath:  stateOut,
-		GuestCID:      cid,
-		MemoryMB:      s.cfg.FirecrackerTemplateMemoryMB,
-		VCPU:          s.cfg.FirecrackerTemplateVCPU,
+		TemplateID:     templateID,
+		RootfsPath:     template.RootfsPath,
+		OutMemoryPath:  memOut,
+		OutStatePath:   stateOut,
+		OutOverlayPath: overlayOut,
+		GuestCID:       cid,
+		MemoryMB:       s.cfg.FirecrackerTemplateMemoryMB,
+		VCPU:           s.cfg.FirecrackerTemplateVCPU,
 	})
 	if snapErr != nil {
 		// Snapshot phase failed but rootfs is presumed fine. Release
@@ -631,6 +639,7 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 		SnapshotChecksum: snap.Checksum,
 		VsockCID:         cid,
 		NestedVirt:       snap.NestedVirt,
+		WritableRoot:     snap.RootOverlay,
 		CreatedAt:        time.Now().UTC(),
 	}); mErr != nil {
 		s.logger.Warn("snapshot rebuild: manifest write failed",
@@ -643,8 +652,11 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 	// resolved it before and is still staging when the rebuild ends fails
 	// to open the old file (ENOENT, not corruption, so no new rebuild), and
 	// its retry gets the new snapshot.
-	for _, old := range []string{template.SnapshotMemoryPath, template.SnapshotStatePath} {
-		if old != "" && old != memOut && old != stateOut && filepath.Dir(old) == dir {
+	// The old overlay image goes with them: clones already running have
+	// their own copies of it.
+	oldFiles := []string{template.SnapshotMemoryPath, template.SnapshotStatePath, firecracker.SnapshotOverlayPath(template.SnapshotMemoryPath)}
+	for _, old := range oldFiles {
+		if old != "" && old != memOut && old != stateOut && old != overlayOut && filepath.Dir(old) == dir {
 			if rmErr := os.Remove(old); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				s.logger.Warn("snapshot rebuild: old snapshot file not removed; the next start removes it",
 					"template_id", templateID, "path", old, "error", rmErr)
@@ -655,7 +667,8 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 		"template_id", templateID,
 		"status", models.TemplateStatusReady,
 		"snapshot_size_bytes", snapshotSize,
-		"vsock_cid", cid)
+		"vsock_cid", cid,
+		"writable_root", snap.RootOverlay)
 	templateRebuildSucceededTotal.Add(1)
 	addTemplateUnhealthyGauge(-1)
 	return nil

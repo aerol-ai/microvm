@@ -92,7 +92,7 @@ func buildArtifactSaveBytes(t *testing.T, manifest TemplateArtifactManifest, roo
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- writeTemplateArtifactTar(pw, manifest, rootfsPath, memPath, statePath)
+		errCh <- writeTemplateArtifactTar(pw, manifest, rootfsPath, memPath, statePath, "")
 	}()
 	artifactBytes, readErr := io.ReadAll(pr)
 	if werr := <-errCh; werr != nil {

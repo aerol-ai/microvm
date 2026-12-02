@@ -21,11 +21,19 @@ Part A, the warm VM pool and the template's disk file (#1481):
   A7 the cold paths work as before: a create from an image (which writes
      to its own disk), and a create from the template with the pool off,
      which leaves the file root's.
-A VM made from a template boots its root disk read-only (snapshot.go,
-SnapshotTemplate step 6, since 60d6b778a, May 2026), and nothing in the
-guest mounts the overlay drive yet, so its write to /root is refused by
-design. A6 and A7 record that write's answer ("root write") and do not
-check it.
+A6 and A7 record a template VM's write to /root ("root write"); part C
+checks it.
+Part C, a template sandbox's writable root (root_overlay.go): the
+template's root disk is shared and read-only, and each sandbox writes to
+its own overlay disk, a copy of the template's overlay image:
+  C1 two creates from the template write to /root and /usr/local, a later
+     exec reads both back, their root is an overlayfs, and the cold load
+     in A7 wrote /root too;
+  C2 neither sandbox sees the other's write;
+  C3 the template's rootfs and overlay image are byte for byte the same
+     after the writes, the rootfs is still root's with the jailer's group,
+     mode 0640, and every VM's overlay disk is the jailer user's and never
+     the template's image itself.
 Part B, the jailer's user (#1486):
   B1 the install made sandboxd-jailer: a system uid, a no-login shell, no
      group but its own, and the settings name its ids;
@@ -84,7 +92,7 @@ NOLOGIN = ("/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false")
 SWITCH = "new VMs run as the system user " + JAILER_USER
 ADOPTED = "running VMs taken over"
 TAP_FAILED = "Open tap device failed"
-CHECKS = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "B1", "B2", "B3", "B4", "B5", "B6", "B7")
+CHECKS = ("A1", "A2", "A3", "A4", "A5", "A6", "A7", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "C1", "C2", "C3")
 
 results = {}
 data = {}
@@ -225,7 +233,7 @@ def verdict(lines):
     """go when every check's last line is PASS: (go, failed, missing)."""
     last = {}
     for line in lines:
-        m = re.match(r"^FCH CHECK ([AB][0-9]+) (PASS|FAIL)\b", line.strip())
+        m = re.match(r"^FCH CHECK ([ABC][0-9]+) (PASS|FAIL)\b", line.strip())
         if m:
             last[m.group(1)] = m.group(2)
     failed = [c for c in CHECKS if last.get(c) == "FAIL"]
@@ -557,6 +565,109 @@ def phase_a(a, ju, procs):
              overlay and overlay["owner"], data.get("root_write", {}).get("cold_load", "none")))
 
 
+def template_overlay_image(tid, templates=TEMPLATES):
+    """The template's overlay image (snapshot.overlay or
+    snapshot.<gen>.overlay), the newest when there are more: None for a
+    template whose sandboxes keep a read-only root."""
+    found = []
+    for root, _dirs, files in os.walk(templates):
+        if os.path.basename(root) == tid:
+            found += [os.path.join(root, f) for f in files if f.startswith("snapshot.") and f.endswith(".overlay")]
+    return max(found, key=os.path.getmtime) if found else None
+
+
+def isolation(seen):
+    """seen[i] is what sandbox i read back from its own /root/fch-c: each
+    must see its own marker, fch-c-<i>, and no other's. (ok, detail)."""
+    bad = {i: s for i, s in seen.items() if s.split() != ["fch-c-%d" % i]}
+    return bool(seen) and not bad, ("each sees only its own write" if not bad else "saw %s" % json.dumps(bad))
+
+
+def overlay_disks(chroots=CHROOTS):
+    """Every VM's overlay disk: {path: state}."""
+    out = {}
+    try:
+        names = os.listdir(chroots)
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(chroots, n, "root", "overlay.ext4")
+        if os.path.exists(p):
+            out[p] = state(p)
+    return out
+
+
+def phase_c(a, ju):
+    """Part C, a template sandbox's writable root: its writes go to its own
+    overlay disk, a copy of the template's overlay image."""
+    want = "0:%d:0640" % ju["gid"]
+    tpl = data.get("template")
+    if not tpl:
+        for c in ("C1", "C2", "C3"):
+            check(c, False, "no template from part A")
+        return
+    tid, rootfs = tpl["id"], tpl["rootfs"]
+    image_file = template_overlay_image(tid)
+    data["overlay_image"] = state(image_file) if image_file else None
+    sums0 = {"rootfs": sha256(rootfs), "image": sha256(image_file) if image_file else None}
+    body = {"runtime": "firecracker", "image": IMAGE, "template_id": tid}
+
+    # Two sandboxes from the template (warm slots while the pool has them).
+    sids, creates = [], []
+    for i in range(2):
+        sid, ms, stages, err = sb.create(dict(body))
+        if sid:
+            made.append(sid)
+        creates.append({"ms": round(ms, 1), "fc_warm": stages.get("fc_warm"), "fc_overlay": stages.get("fc_overlay"), "error": err})
+        if sid and not err:
+            sids.append(sid)
+    data["writable_root_creates"] = creates
+
+    # C1: each writes to /root and /usr/local, and a later exec reads both
+    # back. The root is the overlay. The cold load in part A wrote /root too.
+    wrote, kinds = 0, []
+    for i, sid in enumerate(sids):
+        mark = "fch-c-%d" % i
+        ok_w, _ = in_guest(sid, "echo %s > /root/fch-c && mkdir -p /usr/local/fch && echo %s > /usr/local/fch/m && sync" % (mark, mark),
+                           label="C1 write %d" % i)
+        ok_r, out = in_guest(sid, "cat /root/fch-c /usr/local/fch/m", label="C1 read back %d" % i)
+        ok_t, fstype = in_guest(sid, "stat -f -c %T /", label="C1 root type %d" % i)
+        kinds.append(fstype.strip() if ok_t else "?")
+        if ok_w and ok_r and out.split() == [mark, mark]:
+            wrote += 1
+    cold = data.get("root_write", {}).get("cold_load", "none")
+    check("C1", len(sids) == 2 and wrote == 2 and cold == "ok" and all(k == "overlayfs" for k in kinds),
+          "%d of 2 template sandboxes wrote /root and /usr/local and read both back on a later exec; root type %s; "
+          "the cold load's /root write: %s; creates %s"
+          % (wrote, kinds, cold, json.dumps(creates)))
+
+    # C2: neither sees the other's write.
+    seen = {}
+    for i, sid in enumerate(sids):
+        ok, out = in_guest(sid, "cat /root/fch-c", label="C2 own file %d" % i)
+        seen[i] = out if ok else "exec failed"
+    ok_iso, why = isolation(seen)
+    check("C2", len(sids) == 2 and ok_iso, why)
+
+    # C3: the template's files did not change, the shared rootfs is still
+    # root's with the jailer's group, 0640; each VM's overlay disk is the
+    # jailer user's and its own file, never the template's image.
+    disks = overlay_disks()
+    data["overlay_disks"] = disks
+    img = data["overlay_image"]
+    not_jailers = {p: s["owner"] for p, s in disks.items() if not s["owner"].startswith("%d:%d:" % (ju["uid"], ju["gid"]))}
+    shared = [p for p, s in disks.items() if img and s["inode"] == img["inode"]]
+    sums1 = {"rootfs": sha256(rootfs), "image": sha256(image_file) if image_file else None}
+    rootfs_now = state(rootfs)
+    check("C3", image_file is not None and sums1 == sums0 and rootfs_now["owner"] == want and disks and not not_jailers and not shared,
+          "template rootfs %s and overlay image %s %s; rootfs is %s (want %s); the image is %s; %d VM overlay disks, "
+          "not the jailer's: %s; the image's own inode in a VM: %s"
+          % (rootfs, image_file, "unchanged" if sums1 == sums0 else "CHANGED", rootfs_now["owner"], want,
+             img and img["owner"], len(disks), json.dumps(not_jailers) if not_jailers else "none", shared or "none"))
+    for sid in sids:
+        delete(sid)
+
+
 def phase_b(ju, procs):
     # B3: every Firecracker process seen in part A.
     bad = {pid: p for pid, p in procs.items()
@@ -674,8 +785,10 @@ def cmd_run(a):
                  grp.getgrgid(ju["gid"]).gr_name, env_ids[0], env_ids[1]))
         procs = {}
         data["procs"] = procs
-        # Part B runs even when part A stopped part way.
-        for name, phase in (("A", lambda: phase_a(a, ju, procs)), ("B", lambda: phase_b(ju, procs))):
+        # Parts C and B run even when part A stopped part way. C runs while
+        # the pool A turned on still has the template's slots.
+        for name, phase in (("A", lambda: phase_a(a, ju, procs)), ("C", lambda: phase_c(a, ju)),
+                            ("B", lambda: phase_b(ju, procs))):
             try:
                 phase()
             except Exception as e:  # report what is left as failed, never hang

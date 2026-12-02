@@ -2401,14 +2401,22 @@ type firecrackerTapHostAdapter struct {
 }
 
 func (a *firecrackerTapHostAdapter) Ensure(ctx context.Context, slot fcruntime.TapSlot) error {
-	return a.inner.Ensure(ctx, tap.Slot{
+	return a.inner.Ensure(ctx, hostTapSlot(slot))
+}
+
+// hostTapSlot is the driver's slot as tap.Host takes it, every field
+// carried: a restore's HostMAC dropped here would make its TAP with a new
+// MAC its guest does not know (taphost.Slot.HostMAC).
+func hostTapSlot(slot fcruntime.TapSlot) tap.Slot {
+	return tap.Slot{
 		TapName:  slot.TapName,
 		CIDR:     slot.CIDR,
 		HostIP:   slot.HostIP,
 		GuestIP:  slot.GuestIP,
 		VsockCID: slot.VsockCID,
 		GuestMAC: slot.GuestMAC,
-	})
+		HostMAC:  slot.HostMAC,
+	}
 }
 
 func (a *firecrackerTapHostAdapter) Remove(ctx context.Context, tapName string) error {
@@ -2554,6 +2562,9 @@ func (a *templateResolverAdapter) Resolve(ctx context.Context, id string) (*fcru
 		SnapshotChecksum:   t.SnapshotChecksum,
 		SnapshotVsockCID:   t.SnapshotVsockCID,
 		SnapshotNestedVirt: fcapi.NestedVirt(t.SnapshotNestedVirt),
+		// Set only when the snapshot's guest has a writable root: then
+		// each clone's overlay disk starts as a copy of this image.
+		SnapshotOverlayPath: service.TemplateSnapshotOverlayPath(t),
 	}, nil
 }
 
@@ -2570,13 +2581,14 @@ type firecrackerTemplateSnapshotterAdapter struct {
 
 func (a *firecrackerTemplateSnapshotterAdapter) SnapshotTemplate(ctx context.Context, req service.TemplateSnapshotRequest) (*service.TemplateSnapshotResult, error) {
 	res, err := a.driver.SnapshotTemplate(ctx, fcruntime.TemplateSnapshotRequest{
-		TemplateID:    req.TemplateID,
-		RootfsPath:    req.RootfsPath,
-		OutMemoryPath: req.OutMemoryPath,
-		OutStatePath:  req.OutStatePath,
-		GuestCID:      req.GuestCID,
-		MemoryMB:      req.MemoryMB,
-		VCPU:          req.VCPU,
+		TemplateID:     req.TemplateID,
+		RootfsPath:     req.RootfsPath,
+		OutMemoryPath:  req.OutMemoryPath,
+		OutStatePath:   req.OutStatePath,
+		OutOverlayPath: req.OutOverlayPath,
+		GuestCID:       req.GuestCID,
+		MemoryMB:       req.MemoryMB,
+		VCPU:           req.VCPU,
 	})
 	if err != nil {
 		return nil, err
@@ -2586,6 +2598,7 @@ func (a *firecrackerTemplateSnapshotterAdapter) SnapshotTemplate(ctx context.Con
 		StateSizeBytes:  res.StateSizeBytes,
 		Checksum:        res.Checksum,
 		NestedVirt:      res.NestedVirt,
+		RootOverlay:     res.RootOverlay,
 	}, nil
 }
 
@@ -2664,6 +2677,9 @@ func (a *vmmTemplateListerAdapter) ListWarmableTemplates(ctx context.Context) ([
 			SnapshotChecksum:   t.SnapshotChecksum,
 			VsockCID:           t.SnapshotVsockCID,
 			HasOverlay:         t.HasOverlay,
+			// A writable-root snapshot's slots each get their own copy of
+			// its overlay image at refill.
+			SnapshotOverlayPath: service.TemplateSnapshotOverlayPath(t),
 		})
 	}
 	return out, nil

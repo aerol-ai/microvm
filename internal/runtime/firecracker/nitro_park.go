@@ -173,7 +173,7 @@ func nitroParkKeyOrReason(req models.CreateSandboxRequest) (nitroParkKey, string
 		return nitroParkKey{}, "no_image"
 	case req.TemplateID != "":
 		return nitroParkKey{}, "template"
-	case req.ImageRegistryRef != "", req.Registry != nil:
+	case req.Registry != nil, nitroRegistryCopy(req, image):
 		return nitroParkKey{}, "registry"
 	case dockerpkg.IsSnapshotImageRef(image):
 		return nitroParkKey{}, "snapshot_image"
@@ -187,6 +187,22 @@ func nitroParkKeyOrReason(req models.CreateSandboxRequest) (nitroParkKey, string
 		disk = models.DefaultDiskGB
 	}
 	return nitroParkKey{image: ociImageRefFor(image), vcpus: vcpuFromRequest(req.CPU), memMiB: req.MemoryMB, diskGB: disk}, ""
+}
+
+// nitroRegistryCopy is a create whose image is not simply its own name in
+// a public registry: an AOCR copy, a pushed snapshot's registry copy, or a
+// digest-pinned image whose tagged name the service kept aside. A parked VM
+// holds the operator's image as pulled by name, so it serves none of them.
+// A plain registry image is not a copy: the service gives every such create
+// its own name as ImageRegistryRef (normalizeImageDistributionMetadata), and
+// keying on the field alone skipped every claim (M2 run m2-nitro-1202).
+func nitroRegistryCopy(req models.CreateSandboxRequest, image string) bool {
+	ref := strings.TrimSpace(req.ImageRegistryRef)
+	if ref == "" {
+		return false
+	}
+	mode := strings.TrimSpace(req.ImageDistributionMode)
+	return (mode != "" && mode != models.ImageDistributionExternalRegistry) || ref != image
 }
 
 // nitroParkTarget is one configured shape: its key, the image as the

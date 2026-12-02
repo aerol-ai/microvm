@@ -40,9 +40,14 @@ type TemplateSnapshotRequest struct {
 	RootfsPath    string
 	OutMemoryPath string
 	OutStatePath  string
-	GuestCID      uint32
-	MemoryMB      int
-	VCPU          int
+	// OutOverlayPath is where the template's overlay image is saved when
+	// its guest gets a writable root (root_overlay.go). Empty, or
+	// TemplateOverlayGB 0, takes the snapshot with a read-only root, as
+	// before.
+	OutOverlayPath string
+	GuestCID       uint32
+	MemoryMB       int
+	VCPU           int
 }
 
 // TemplateSnapshotResult is the driver-facing snapshot result. Mirrors
@@ -56,6 +61,10 @@ type TemplateSnapshotResult struct {
 	// NestedVirt is the SB_FIRECRACKER_NESTED_VIRT setting the snapshot's
 	// VM booted under; the service records it with the checksum.
 	NestedVirt string
+	// RootOverlay: the guest has a writable root, and its overlay image
+	// is at the request's OutOverlayPath. The checksum then has its third
+	// part, the image's digest.
+	RootOverlay bool
 }
 
 // snapshotVMMIDPrefix scopes the synthetic sandbox ID used for the
@@ -223,9 +232,9 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	//     resources are what every clone resumes with.
 	//   - GuestCID is req.GuestCID (the template's reserved CID) rather
 	//     than slot.VsockCID; the snapshot state bakes this in.
-	//   - rootfs is mounted read-only because the snapshot represents
-	//     the template's immutable post-init state; if init wrote to
-	//     disk, those writes are already on the ext4 we just staged.
+	//   - rootfs is attached read-only because it is the template's
+	//     immutable base, shared by every clone; the guest writes to its
+	//     overlay disk instead (root_overlay.go).
 	client := d.newClient(handle.APISocket())
 	if err := client.PutMachineConfig(ctx, firecracker.MachineConfig{
 		VcpuCount:       req.VCPU,
@@ -247,9 +256,16 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	if err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: stage rootfs for API: %w", err)
 	}
+	// A writable root for every clone (root_overlay.go): asked for on the
+	// kernel command line, set up by toolboxd-init before anything runs.
+	rootOverlay := d.cfg.TemplateOverlayGB > 0 && req.OutOverlayPath != ""
+	bootArgs := coldBootArgs(slot, d.cfg.ToolboxBinaryPath != "")
+	if rootOverlay {
+		bootArgs += " " + rootOverlayBootArg
+	}
 	if err := client.PutBootSource(ctx, firecracker.BootSource{
 		KernelImagePath: kernelAPIPath,
-		BootArgs:        coldBootArgs(slot, d.cfg.ToolboxBinaryPath != ""),
+		BootArgs:        bootArgs,
 	}); err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: PutBootSource: %w", err)
 	}
@@ -257,9 +273,9 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	// because clones shared it directly; with PR-B the rootfs is the
 	// immutable base under the per-sandbox overlay (Step 6b below), so
 	// flipping IsReadOnly=true forces any clone that tries to mutate it
-	// to fault loudly instead of corrupting the shared image. The
-	// transient template VMM itself only boots far enough to handshake
-	// with toolboxd, so it doesn't need to write to rootfs either.
+	// to fault loudly instead of corrupting the shared image. The guest
+	// writes to the overlay disk, which its root's overlayfs puts on top
+	// (root_overlay.go).
 	if err := client.PutDrive(ctx, rootDriveID, firecracker.Drive{
 		DriveID:      rootDriveID,
 		PathOnHost:   rootfsAPIPath,
@@ -269,15 +285,20 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	}); err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: PutDrive root: %w", err)
 	}
-	// Step 6b: overlay placeholder. The drive must exist at snapshot
-	// time so /dev/vdb appears in the snapshot's virtio-blk state;
-	// clones PATCH the backing path before Resume (Firecracker cannot
-	// add a drive post-load, only PATCH an existing one's path). Size
-	// is intentionally tiny — only the device shape is captured into
-	// the snapshot state; the placeholder file is discarded with the
-	// staging runDir at Step 12.
+	// Step 6b: the overlay drive. It must exist at snapshot time so
+	// /dev/vdb appears in the snapshot's virtio-blk state; clones PATCH
+	// the backing path before Resume (Firecracker cannot add a drive
+	// post-load, only PATCH an existing one's path). For a writable root
+	// it is a formatted disk the guest puts under its root, saved at Step
+	// 11b for every clone to start from. Otherwise it is a tiny
+	// placeholder: only the device shape is captured into the snapshot
+	// state, and the file is discarded with the staging runDir at Step 12.
 	placeholderPath := filepath.Join(stageDirOf(handle), overlayFileName)
-	if err := allocateSparse(placeholderPath, overlayPlaceholderBytes); err != nil {
+	if rootOverlay {
+		if err := d.makeTemplateOverlay(ctx, placeholderPath); err != nil {
+			return nil, fmt.Errorf("firecracker snapshot: overlay disk: %w", err)
+		}
+	} else if err := allocateSparse(placeholderPath, overlayPlaceholderBytes); err != nil {
 		return nil, fmt.Errorf("firecracker snapshot: overlay placeholder: %w", err)
 	}
 	placeholderAPIPath, err := d.chrootFilePath(handle.RunDir(), placeholderPath, overlayFileName)
@@ -323,6 +344,23 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		return nil, fmt.Errorf("firecracker snapshot: vsock handshake: %w", err)
 	}
 
+	// Step 8b: did the guest move its root onto the overlay? Only the
+	// guest knows: an older toolboxd in the template's disk, or a kernel
+	// without overlayfs, keeps the read-only root. Clones then get the
+	// placeholder, as before; the snapshot must say which it is.
+	if rootOverlay {
+		has, err := d.guestHasRootOverlay(ctx, vsockPath, req.GuestCID)
+		if err != nil {
+			return nil, fmt.Errorf("firecracker snapshot: %w", err)
+		}
+		if !has {
+			rootOverlay = false
+			d.logger.Warn("firecracker snapshot: the template's guest kept a read-only root, so its sandboxes cannot write outside /tmp; "+
+				"its disk holds an agent from before the writable root, or its kernel has no overlayfs. Delete and create the template again to give it the current agent",
+				"template_id", req.TemplateID)
+		}
+	}
+
 	// Step 9: pre-snapshot quiesce signal. Best-effort: the PR-A toolbox
 	// just logs and acks; PR-B will drain sessions and reseed entropy
 	// here. We log a failed send rather than aborting because a missing
@@ -350,6 +388,23 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 		_ = os.Remove(req.OutMemoryPath)
 		_ = os.Remove(req.OutStatePath)
 		return nil, fmt.Errorf("firecracker snapshot: %w", err)
+	}
+	// Step 11b: save the overlay disk as the snapshot left it. The VM is
+	// paused and does no more I/O, so this is exactly the disk the
+	// snapshot's memory (its page cache, its mounted ext4) describes, and
+	// every clone's overlay disk starts as a copy of it.
+	dropOutputs := func() {
+		_ = os.Remove(req.OutMemoryPath)
+		_ = os.Remove(req.OutStatePath)
+		if rootOverlay {
+			_ = os.Remove(req.OutOverlayPath)
+		}
+	}
+	if rootOverlay {
+		if err := d.saveTemplateOverlay(ctx, handle.RunDir(), placeholderPath, req.OutOverlayPath); err != nil {
+			dropOutputs()
+			return nil, fmt.Errorf("firecracker snapshot: save the overlay disk: %w", err)
+		}
 	}
 
 	// Step 12: tear the transient VMM down. We Shutdown rather than
@@ -390,18 +445,30 @@ func (d *Driver) SnapshotTemplate(ctx context.Context, req TemplateSnapshotReque
 	// memory regardless of file size — the memory snapshot can be GiB).
 	memDigest, memSize, err := hashFile(req.OutMemoryPath)
 	if err != nil {
+		dropOutputs()
 		return nil, fmt.Errorf("firecracker snapshot: hash memory: %w", err)
 	}
 	stateDigest, stateSize, err := hashFile(req.OutStatePath)
 	if err != nil {
+		dropOutputs()
 		return nil, fmt.Errorf("firecracker snapshot: hash state: %w", err)
+	}
+	checksum := formatSnapshotChecksum(memDigest, stateDigest)
+	if rootOverlay {
+		overlayDigest, err := overlayImageDigest(req.OutOverlayPath)
+		if err != nil {
+			dropOutputs()
+			return nil, fmt.Errorf("firecracker snapshot: hash overlay image: %w", err)
+		}
+		checksum = rootOverlayChecksum(memDigest, stateDigest, overlayDigest)
 	}
 
 	return &TemplateSnapshotResult{
 		MemorySizeBytes: memSize,
 		StateSizeBytes:  stateSize,
-		Checksum:        formatSnapshotChecksum(memDigest, stateDigest),
+		Checksum:        checksum,
 		NestedVirt:      string(d.hostNestedVirt()),
+		RootOverlay:     rootOverlay,
 	}, nil
 }
 

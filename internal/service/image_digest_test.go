@@ -305,3 +305,22 @@ func TestCreateSandboxPullsThePinnedDigest(t *testing.T) {
 		t.Fatalf("tag pattern without a digest = %v", err)
 	}
 }
+
+// The firecracker driver's Nitro parked pool tells a registry copy from a
+// plain registry image by this shape (nitroRegistryCopy): a plain image,
+// as the M2 Nitro live check's claim names it, keeps its own name as
+// ImageRegistryRef under mode external_registry, and is not rewritten.
+// TestNitroParkedClaimOfTheLiveCheck copies it; change both together.
+func TestNormalizeGivesAPlainImageItsOwnRef(t *testing.T) {
+	st := openImageDistributionStore(t)
+	defer st.Close()
+	svc := &Service{store: st}
+	req := models.CreateSandboxRequest{Image: "alpine:3.20"}
+	if err := svc.NormalizeCreateImageDistribution(context.Background(), &req); err != nil {
+		t.Fatalf("NormalizeCreateImageDistribution() error = %v", err)
+	}
+	if req.Image != "alpine:3.20" || req.ImageRegistryRef != req.Image || req.ImageDistributionMode != models.ImageDistributionExternalRegistry {
+		t.Fatalf("got image %q, registry ref %q, mode %q; want the image's own name under %q",
+			req.Image, req.ImageRegistryRef, req.ImageDistributionMode, models.ImageDistributionExternalRegistry)
+	}
+}

@@ -276,8 +276,16 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	mustCreateTemplate(&models.Template{ID: "tpl-no-rootfs", Image: "alpine", Status: models.TemplateStatusReady, RootfsPath: "", CreatedAt: now, UpdatedAt: now, HasSnapshot: true})
 	mustCreateTemplate(&models.Template{ID: "tpl-snap", Image: "alpine", Status: models.TemplateStatusReady, RootfsPath: "/tmp/rootfs.ext4",
 		CreatedAt: now, UpdatedAt: now, HasSnapshot: true, SnapshotChecksum: "c", SnapshotNestedVirt: "off"})
-	if res, err := a.Resolve(ctx, "tpl-snap"); err != nil || res.SnapshotNestedVirt != fcapi.NestedVirtOff {
-		t.Fatalf("Resolve tpl-snap = %+v, %v; the driver needs the snapshot's nested virt record", res, err)
+	if res, err := a.Resolve(ctx, "tpl-snap"); err != nil || res.SnapshotNestedVirt != fcapi.NestedVirtOff || res.SnapshotOverlayPath != "" {
+		t.Fatalf("Resolve tpl-snap = %+v, %v; the driver needs the snapshot's nested virt record, and no overlay image for a two-part checksum", res, err)
+	}
+	// A writable-root snapshot: the driver gets its overlay image, named
+	// after the memory file.
+	mustCreateTemplate(&models.Template{ID: "tpl-rw", Image: "alpine", Status: models.TemplateStatusReady, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, HasSnapshot: true, HasOverlay: true, SnapshotMemoryPath: "/t/rw/snapshot.k1.memory",
+		SnapshotChecksum: "sha256:a|sha256:b|sha256-blocks:c", SnapshotNestedVirt: "off"})
+	if res, err := a.Resolve(ctx, "tpl-rw"); err != nil || res.SnapshotOverlayPath != "/t/rw/snapshot.k1.overlay" {
+		t.Fatalf("Resolve tpl-rw = %+v, %v; want the overlay image /t/rw/snapshot.k1.overlay", res, err)
 	}
 
 	res, err := a.Resolve(ctx, "tpl-ready")
@@ -473,8 +481,26 @@ func TestVMMTemplateListerAdapter_ListWarmableTemplates(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("len(ListWarmableTemplates) = %d, want 1 (%+v)", len(got), got)
 	}
-	if got[0].TemplateID != "tpl-warm" || got[0].RootfsPath != "/tmp/rootfs.ext4" || got[0].SnapshotMemoryPath == "" || got[0].SnapshotStatePath == "" || got[0].VsockCID != 200 || !got[0].HasOverlay {
+	if got[0].TemplateID != "tpl-warm" || got[0].RootfsPath != "/tmp/rootfs.ext4" || got[0].SnapshotMemoryPath == "" || got[0].SnapshotStatePath == "" || got[0].VsockCID != 200 || !got[0].HasOverlay || got[0].SnapshotOverlayPath != "" {
 		t.Fatalf("unexpected warmable template: %+v", got[0])
+	}
+	// A writable-root template's slots each get a copy of its image.
+	mustCreateTemplate(&models.Template{
+		ID: "tpl-warm-rw", Image: "alpine", Status: models.TemplateStatusReady,
+		RootfsPath: "/tmp/rootfs.ext4", CreatedAt: now, UpdatedAt: now,
+		HasSnapshot: true, HasOverlay: true, SnapshotMemoryPath: "/t/rw/snapshot.memory", SnapshotStatePath: "/t/rw/snapshot.state",
+		SnapshotChecksum: "sha256:a|sha256:b|sha256-blocks:c", SnapshotVsockCID: 202, SnapshotNestedVirt: "off",
+	})
+	if got, err = a.ListWarmableTemplates(ctx); err != nil || len(got) != 2 {
+		t.Fatalf("ListWarmableTemplates = %d, %v; want 2", len(got), err)
+	}
+	for _, tpl := range got {
+		if tpl.TemplateID == "tpl-warm-rw" && tpl.SnapshotOverlayPath != "/t/rw/snapshot.overlay" {
+			t.Fatalf("writable-root template's warm input %+v lacks its overlay image", tpl)
+		}
+	}
+	if err := st.DeleteTemplate(ctx, "tpl-warm-rw"); err != nil {
+		t.Fatal(err)
 	}
 
 	// A node that allows nested virtualization warms the other two, and

@@ -39,7 +39,7 @@ func TestVerifyCache_SecondLoadSkipsHash(t *testing.T) {
 	}
 
 	for i := 0; i < 2; i++ {
-		if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+		if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 			t.Fatalf("verify %d: %v", i, err)
 		}
 	}
@@ -66,7 +66,7 @@ func TestVerifyCache_SingleFlight(t *testing.T) {
 	errs := make(chan error, workers)
 	for i := 0; i < workers; i++ {
 		go func() {
-			errs <- d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum)
+			errs <- d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum)
 		}()
 	}
 	<-started
@@ -95,10 +95,10 @@ func TestVerifyCache_FailureNotCached(t *testing.T) {
 		return nil
 	}
 
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); !errors.Is(err, models.ErrSnapshotCorrupt) {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); !errors.Is(err, models.ErrSnapshotCorrupt) {
 		t.Fatalf("first verify error = %v, want ErrSnapshotCorrupt", err)
 	}
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 		t.Fatalf("second verify: %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
@@ -116,13 +116,13 @@ func TestVerifyCache_InvalidatesOnFileChange(t *testing.T) {
 		return nil
 	}
 
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 		t.Fatalf("first verify: %v", err)
 	}
 	if err := os.WriteFile(memPath, []byte("mem-new-size"), 0o600); err != nil {
 		t.Fatalf("rewrite memory: %v", err)
 	}
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 		t.Fatalf("second verify: %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
@@ -139,11 +139,11 @@ func TestVerifyCache_CorruptNotificationInvalidates(t *testing.T) {
 		return nil
 	}
 
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 		t.Fatalf("first verify: %v", err)
 	}
 	d.notifyCorrupt(context.Background(), "tpl-cache", "test invalidation")
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 		t.Fatalf("second verify: %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
@@ -161,7 +161,7 @@ func TestVerifyCache_ModeAlways(t *testing.T) {
 	}
 
 	for i := 0; i < 2; i++ {
-		if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+		if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 			t.Fatalf("verify %d: %v", i, err)
 		}
 	}
@@ -229,7 +229,7 @@ func TestVerifyCache_DisabledSkipsEntirely(t *testing.T) {
 		return nil
 	}
 
-	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, checksum); err != nil {
+	if err := d.verifySnapshotForLoad("tpl-cache", memPath, statePath, "", checksum); err != nil {
 		t.Fatalf("verify disabled: %v", err)
 	}
 	if len(d.verifiedSnapshots) != 0 {
