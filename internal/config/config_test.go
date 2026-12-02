@@ -1884,6 +1884,12 @@ func TestEnterpriseModeRequiresStrongPAT(t *testing.T) {
 	} else if cfg.IsolateJailPidsMax != 512 {
 		t.Fatalf("IsolateJailPidsMax = %d, want the bounded 512 default", cfg.IsolateJailPidsMax)
 	}
+	// The kernel's own pids limit is the largest a jailed group may have.
+	t.Setenv("SB_ISOLATE_JAIL_PIDS_MAX", "4194304")
+	if cfg, err := Load(); err != nil || cfg.IsolateJailPidsMax != 1<<22 {
+		t.Fatalf("pids limit at the kernel's: %d, %v", cfg.IsolateJailPidsMax, err)
+	}
+	t.Setenv("SB_ISOLATE_JAIL_PIDS_MAX", "")
 	// Enterprise may run WASM only with workers that drop root.
 	t.Setenv("SB_ENABLE_WASM", "true")
 	t.Setenv("SB_WASM_WORKER_DROP_PRIVS", "false")
