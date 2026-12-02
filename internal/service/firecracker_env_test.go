@@ -49,3 +49,37 @@ func TestFirecrackerCreateHandsTheDriverTheGuestEnv(t *testing.T) {
 		t.Fatalf("sealed env = %v, want the real values %v", stored, env)
 	}
 }
+
+// TestFirecrackerCreatePinsTheOwnerForTheDriver: the driver gets the owner
+// the row will have, before the VM boots (runtime.CreateOwner): a
+// confidential Nitro VM measures it into PCR18. A user's create carries
+// its account, an operator's none.
+func TestFirecrackerCreatePinsTheOwnerForTheDriver(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want string
+	}{
+		{"a user's create", ownerScopedCtx("tenant-a"), "tenant-a"},
+		{"an operator's create", context.Background(), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &fireRecordingRuntime{ok: &models.SandboxRuntimeState{ContainerIP: "172.16.0.2", Status: models.SandboxStatusStarted}}
+			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			svc.cfg.EnableFirecracker = true
+			svc.admitter = nil
+			svc.SetFirecrackerRuntime(rt)
+			resp, err := svc.CreateSandbox(tc.ctx, models.CreateSandboxRequest{Image: "alpine:3.20", Runtime: models.RuntimeFirecracker, MemoryMB: 256})
+			if err != nil {
+				t.Fatalf("CreateSandbox: %v", err)
+			}
+			if rt.lastOwner != tc.want {
+				t.Fatalf("driver saw owner %q, want %q", rt.lastOwner, tc.want)
+			}
+			row, err := svc.store.Get(context.Background(), resp.Sandbox.ID)
+			if err != nil || row.OwnerRef != tc.want {
+				t.Fatalf("row owner %q (%v), want the driver's %q", row.OwnerRef, err, tc.want)
+			}
+		})
+	}
+}

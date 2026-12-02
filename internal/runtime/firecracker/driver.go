@@ -173,6 +173,16 @@ type Driver struct {
 	// until its disks are kept (nitro.go stopNitro): a retried Stop then
 	// keeps them without a VM to freeze, and Inspect reports it stopped.
 	nitroEnded map[string]firecracker.MachineConfig
+	// guestMeasures holds what each running confidential VM measured into
+	// PCR16-18 (nitro_guest.go), for its record and its stop's manifest: a
+	// start measures the same.
+	guestMeasures map[string]guestMeasure
+	// guestAttest is what a measured boot's document is checked against;
+	// the zero value is production (nitro_guest.go guestAttestPolicy).
+	// attestRecorder takes every measured boot's result for the audit log
+	// (SetGuestAttestationRecorder); nil records nothing.
+	guestAttest    guestAttestPolicy
+	attestRecorder GuestAttestationRecorder
 
 	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
@@ -326,6 +336,10 @@ type Config struct {
 	// SB_FIRECRACKER_NITRO_MODE.
 	Backend   string
 	NitroMode string
+	// NitroEIF is the measured guest a confidential Nitro VM boots in
+	// place of KernelImage (nitro_guest.go). Mirrors
+	// SB_FIRECRACKER_NITRO_EIF; read only in confidential mode.
+	NitroEIF string
 }
 
 // FromDaemonConfig copies the Firecracker-relevant fields out of the full
@@ -355,6 +369,7 @@ func FromDaemonConfig(c config.Config) Config {
 		NestedVirt:           c.FirecrackerNestedVirt,
 		Backend:              c.FirecrackerBackend,
 		NitroMode:            c.FirecrackerNitroMode,
+		NitroEIF:             c.FirecrackerNitroEIF,
 	}
 }
 
@@ -379,6 +394,7 @@ func New(cfg Config, logger *slog.Logger) *Driver {
 		nestedVirt:    make(map[string]firecracker.NestedVirt),
 		frozenAdopted: make(map[string]frozenAdoption),
 		nitroEnded:    make(map[string]firecracker.MachineConfig),
+		guestMeasures: make(map[string]guestMeasure),
 	}
 	// Default spawn function wires the real vmm. Tests overwrite via
 	// SetSpawner. The captured logger is used inside newVMM, so the
@@ -605,6 +621,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		if err := checkNitroShape(req.MemoryMB); err != nil {
 			return nil, err
 		}
+	}
+	if err := d.checkConfidential(); err != nil {
+		return nil, err
 	}
 	nitroHeld := false
 	defer func() {
@@ -874,6 +893,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// handshake times out (a plain image carries no agent). Empty when
 		// no toolbox binary is configured — see coldBootInjectFiles.
 		inject := coldBootInjectFiles(d.cfg.ToolboxBinaryPath, toolboxToken, slot)
+		if d.confidential() {
+			// The measured guest writes the per-sandbox files itself, from
+			// its boot config (nitro_guest.go).
+			inject = coldBootAgentFiles(d.cfg.ToolboxBinaryPath)
+		}
 		if inject == nil {
 			d.logger.Warn("firecracker cold-boot: no toolbox binary configured; guest will boot without an agent and the vsock handshake will fail",
 				"sandbox_id", allocID)
@@ -1029,6 +1053,19 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		timing.RecordStage("fc_configure", time.Since(configureStart))
 	}
 
+	// Step 6b: a confidential VM's measured guest dials the driver as it
+	// boots; listen before it starts (nitro_guest.go). Nothing on any
+	// other node.
+	var measured *measuredBoot
+	var measure guestMeasure
+	if !snapshotLoadPath {
+		measure = newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx))
+		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir()); err != nil {
+			return nil, err
+		}
+		defer measured.close()
+	}
+
 	// Step 7: Resume the restored VMM (snapshot-load) OR InstanceStart
 	// a freshly-configured one (cold-boot). LoadSnapshot above left the
 	// VMM paused (ResumeVM=false) so the driver retains control over
@@ -1058,6 +1095,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		}
 	}
 	timing.RecordStage("fc_resume", time.Since(resumeStart))
+	if measured != nil {
+		guestStart := time.Now()
+		if err := measured.finish(ctx); err != nil {
+			return nil, err
+		}
+		timing.RecordStage("fc_guest_init", time.Since(guestStart))
+	}
 
 	// Step 8: vsock handshake. The toolbox-in-guest listens on
 	// (cid=<guestCID>, port=1024); we dial from the host. A failed
@@ -1141,6 +1185,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if snapshotLoadPath {
 		vmNestedVirt = snapshotInfo.SnapshotNestedVirt
 	}
+	if measured != nil {
+		// Before register, which records it with the VM.
+		d.setGuestMeasure(allocID, measure)
+	}
 	d.register(allocID, client, handle, handshakeCID, true, vmNestedVirt)
 
 	return &models.SandboxRuntimeState{
@@ -1193,7 +1241,14 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	// failed with "kernel file cannot be opened: No such file or directory" the
 	// moment the OCI rootfs build started succeeding.)
 	runDir := filepath.Dir(rootfsPath)
-	kernelAPIPath, err := d.chrootSharedFile(runDir, d.cfg.KernelImage, kernelFileName)
+	kernel, kernelName, bootArgs := d.cfg.KernelImage, kernelFileName, d.bootArgs(slot)
+	if d.confidential() {
+		// The measured guest boots as it is: Firecracker ignores boot_args
+		// and initrd_path for a pre-built EIF, and the guest gets what the
+		// boot line carried over vsock instead (nitro_guest.go).
+		kernel, kernelName, bootArgs = d.cfg.NitroEIF, eifFileName, ""
+	}
+	kernelAPIPath, err := d.chrootSharedFile(runDir, kernel, kernelName)
 	if err != nil {
 		return fmt.Errorf("firecracker runtime: stage kernel: %w", err)
 	}
@@ -1208,14 +1263,17 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	// override is present iff the shim is actually in the image.
 	if err := client.PutBootSource(ctx, firecracker.BootSource{
 		KernelImagePath: kernelAPIPath,
-		BootArgs:        d.bootArgs(slot),
+		BootArgs:        bootArgs,
 	}); err != nil {
 		return fmt.Errorf("firecracker runtime: PutBootSource: %w", err)
 	}
 	if err := client.PutDrive(ctx, rootDriveID, firecracker.Drive{
-		DriveID:      rootDriveID,
-		PathOnHost:   rootfsAPIPath,
-		IsRootDevice: true,
+		DriveID:    rootDriveID,
+		PathOnHost: rootfsAPIPath,
+		// The kernel mounts the root device (root= on the boot line). The
+		// measured guest's init mounts it itself: it is the first drive,
+		// so the guest's vda (guestRootDisk).
+		IsRootDevice: !d.confidential(),
 		// Read-write rootfs in Phase 1 — the ext4 was created
 		// per-sandbox and dies with it. Read-only rootfs + per-
 		// sandbox overlay is a Phase 2 (template) concern.

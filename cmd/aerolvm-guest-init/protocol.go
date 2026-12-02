@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -20,17 +21,32 @@ const (
 	hostPort = 5000
 	// protocolVersion is the number in the hello line. A new request or
 	// answer shape gets a new number, so a host can tell which init it
-	// talks to.
-	protocolVersion = 1
+	// talks to. 1 answered ATTEST only. 2 adds BOOT: the host hands the
+	// guest its sandbox (what to measure, its network, its disk and the
+	// toolbox's files) here instead of on the kernel command line, so the
+	// measured command line is the same for every sandbox.
+	protocolVersion = 2
 	// maxNonce is the NSM's limit on a nonce, in bytes.
 	maxNonce = 512
-	// maxLine bounds one request line: "ATTEST " and a nonce in hex. A
-	// longer line ends the connection instead of growing a buffer.
-	maxLine = len("ATTEST ") + 2*maxNonce
+	// maxLine bounds one request line. A BOOT line, its config in base64,
+	// is the longest (maxBootConfig). A longer line ends the connection
+	// instead of growing a buffer.
+	maxLine = 64 << 10
 	// retryDelay is the wait between two dials of the parent. The guest
 	// dials until the parent listens; once a second costs nothing.
 	retryDelay = time.Second
+	// ioTimeout bounds each read of the parent's next line and each write
+	// of an answer. A parent that accepts the connection and then says
+	// nothing cannot hold the guest: the connection is closed and the
+	// guest dials again.
+	ioTimeout = 30 * time.Second
 )
+
+// conn is one connection to the parent: a stream with deadlines.
+type conn interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
+}
 
 // system is what the init needs from the machine. The real one makes
 // system calls (sys_linux.go); the tests use a fake.
@@ -44,21 +60,35 @@ type system interface {
 	// release is the running kernel's release (`uname -r`).
 	release() string
 	// dial connects to the parent instance on hostPort.
-	dial() (io.ReadWriteCloser, error)
+	dial() (conn, error)
 	// nsm sends one raw request to /dev/nsm and returns its raw answer.
 	nsm(req []byte) ([]byte, error)
 	sleep(time.Duration)
 	powerOff() error
+	machine
 }
 
 // errNotInit stops the program anywhere but as a guest's first process:
 // mounting over /proc, /sys and /dev of a running host would break it.
 var errNotInit = errors.New("runs only as PID 1, the /init of the measured guest")
 
+// guest is the init's state across connections. A sandbox is measured
+// once: the PCRs only extend, and the init locks them after.
+type guest struct {
+	sys system
+	// measuring is set once a BOOT got past its checks: another BOOT is
+	// refused from then on, whatever happened to this one.
+	measuring bool
+	// booted: BOOT measured the sandbox and prepared it. The init starts
+	// it once the parent says DONE.
+	booted bool
+}
+
 // run mounts the guest's file systems, then serves the parent: it dials
 // it, serves the connection until the parent closes it, and dials again.
 // It tries `attempts` dials, or forever when attempts is negative (main).
-// Only a failed start ends it.
+// Once a BOOT has prepared the sandbox and the parent said DONE, it
+// starts the sandbox (start), which returns only if that fails.
 func run(s system, attempts int) error {
 	if s.pid() != 1 {
 		return errNotInit
@@ -69,9 +99,10 @@ func run(s system, attempts int) error {
 	log := s.console()
 	hello := fmt.Sprintf("AEROLVM-GUEST-INIT %d %s", protocolVersion, s.release())
 	fmt.Fprintf(log, "aerolvm-guest-init: kernel %s; dialing the parent on vsock port %d\n", s.release(), hostPort)
+	g := &guest{sys: s}
 	quiet := false
 	for n := 0; attempts < 0 || n < attempts; n++ {
-		conn, err := s.dial()
+		c, err := s.dial()
 		if err != nil {
 			// Log the first failure only: the parent may not listen yet,
 			// and a line a second would flood the console.
@@ -83,68 +114,77 @@ func run(s system, attempts int) error {
 			continue
 		}
 		quiet = false
-		if err := serve(conn, hello, s.nsm); err != nil {
+		done, err := serve(c, hello, g.answer)
+		if err != nil {
 			fmt.Fprintf(log, "aerolvm-guest-init: connection: %v\n", err)
 		}
-		_ = conn.Close()
+		_ = c.Close()
+		if done && g.booted {
+			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", toolboxInit)
+			return start(s)
+		}
 	}
 	return nil
 }
 
 // serve runs one connection. The guest sends its hello line, then answers
 // each request line with one line, until the parent closes the connection
-// or sends DONE:
+// or sends DONE (done is true then):
 //
-//	guest: AEROLVM-GUEST-INIT 1 <kernel release>
+//	guest: AEROLVM-GUEST-INIT 2 <kernel release>
 //	host:  ATTEST [<nonce in hex>]
-//	guest: DOC <the NSM's raw CBOR answer, base64>   or   ERR <reason>
+//	guest: DOC <the NSM's raw CBOR answer, an Attestation, base64>   or   ERR <reason>
+//	host:  BOOT <the sandbox's boot config, JSON in base64>   (boot.go)
+//	guest: MEASURED <PCR16> <PCR17> <PCR18>, each in hex       or   ERR <reason>
 //	host:  DONE
 //	guest: BYE
-func serve(rw io.ReadWriter, hello string, nsm func([]byte) ([]byte, error)) error {
-	if _, err := io.WriteString(rw, hello+"\n"); err != nil {
-		return err
+//
+// ATTEST may come any number of times, before BOOT or after it (then the
+// document carries PCR16-18). Each read and write has ioTimeout.
+func serve(c conn, hello string, answer func(string) string) (done bool, err error) {
+	if err := c.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
+		return false, fmt.Errorf("set a deadline: %w", err)
 	}
-	r := bufio.NewReaderSize(rw, maxLine+1)
+	if _, err := io.WriteString(c, hello+"\n"); err != nil {
+		return false, err
+	}
+	r := bufio.NewReaderSize(c, maxLine+1)
 	for {
+		_ = c.SetDeadline(time.Now().Add(ioTimeout))
 		raw, err := r.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			return fmt.Errorf("a request line is longer than %d bytes", maxLine)
+			return false, fmt.Errorf("a request line is longer than %d bytes", maxLine)
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return false, fmt.Errorf("the parent sent nothing for %s", ioTimeout)
 		}
 		if err != nil {
 			// The parent closed the connection; a last line without its
 			// newline is not a request.
 			if errors.Is(err, io.EOF) {
-				return nil
+				return false, nil
 			}
-			return err
+			return false, err
 		}
 		line := strings.TrimRight(string(raw), "\r\n")
-		if _, err := io.WriteString(rw, answer(line, nsm)+"\n"); err != nil {
-			return err
+		_ = c.SetDeadline(time.Now().Add(ioTimeout))
+		if _, err := io.WriteString(c, answer(line)+"\n"); err != nil {
+			return false, err
 		}
 		if line == "DONE" {
-			return nil
+			return true, nil
 		}
 	}
 }
 
 // answer is the reply to one request line.
-func answer(line string, nsm func([]byte) ([]byte, error)) string {
+func (g *guest) answer(line string) string {
 	cmd, arg, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "ATTEST":
-		nonce, err := hex.DecodeString(arg)
-		if err != nil {
-			return "ERR the nonce is not hex"
-		}
-		if len(nonce) > maxNonce {
-			return fmt.Sprintf("ERR the nonce is longer than %d bytes", maxNonce)
-		}
-		doc, err := nsm(attestationRequest(nonce))
-		if err != nil {
-			return "ERR nsm: " + err.Error()
-		}
-		return "DOC " + base64.StdEncoding.EncodeToString(doc)
+		return attest(arg, g.sys.nsm)
+	case "BOOT":
+		return g.boot(arg)
 	case "DONE":
 		return "BYE"
 	default:
@@ -152,42 +192,49 @@ func answer(line string, nsm func([]byte) ([]byte, error)) string {
 	}
 }
 
-// attestationRequest is the NSM's CBOR request for an attestation
-// document, the same shape the SP-B spike's nsm-attest sent:
-//
-//	{"Attestation": {"user_data": null, "nonce": <nonce, or null when empty>, "public_key": null}}
-//
-// The next M3 step adds a public key, so KMS can answer to this guest only.
-func attestationRequest(nonce []byte) []byte {
-	r := []byte{0xA1} // a map with one pair
-	r = cborText(r, "Attestation")
-	r = append(r, 0xA3) // a map with three pairs
-	r = cborText(r, "user_data")
-	r = append(r, 0xF6) // null
-	r = cborText(r, "nonce")
-	if len(nonce) == 0 {
-		r = append(r, 0xF6)
-	} else {
-		r = cborHead(r, 2, len(nonce))
-		r = append(r, nonce...)
+// attest answers one ATTEST: the NSM's answer on the nonce, as it came,
+// when it is an Attestation with a document. Any other answer (the NSM's
+// {"Error": ...} among them) is ERR, so a DOC line always carries a
+// document; the host checks the document itself either way.
+func attest(arg string, nsm func([]byte) ([]byte, error)) string {
+	nonce, err := hex.DecodeString(arg)
+	if err != nil {
+		return "ERR the nonce is not hex"
 	}
-	r = cborText(r, "public_key")
-	return append(r, 0xF6)
+	if len(nonce) > maxNonce {
+		return fmt.Sprintf("ERR the nonce is longer than %d bytes", maxNonce)
+	}
+	answer, err := nsm(attestationRequest(nonce))
+	if err != nil {
+		return "ERR nsm: " + err.Error()
+	}
+	fields, err := nsmAnswer(answer, "Attestation")
+	if err != nil {
+		return "ERR nsm: " + err.Error()
+	}
+	if doc, ok := fields["document"].([]byte); !ok || len(doc) == 0 {
+		return "ERR nsm: the NSM's Attestation answer has no document"
+	}
+	return "DOC " + base64.StdEncoding.EncodeToString(answer)
 }
 
-func cborText(b []byte, s string) []byte {
-	return append(cborHead(b, 3, len(s)), s...)
-}
-
-// cborHead appends a CBOR item head: the major type and a length. Lengths
-// here are below 65536 (a nonce is at most maxNonce bytes).
-func cborHead(b []byte, major byte, n int) []byte {
-	switch {
-	case n < 24:
-		return append(b, major<<5|byte(n))
-	case n < 256:
-		return append(b, major<<5|24, byte(n))
-	default:
-		return append(b, major<<5|25, byte(n>>8), byte(n))
+// boot answers one BOOT: it reads the config, measures the sandbox into
+// PCR16-18 and locks them, and prepares the sandbox (boot.go prepare). A
+// config that fails its checks changes nothing and may be sent again; once
+// the measuring has begun, the guest takes no other BOOT.
+func (g *guest) boot(arg string) string {
+	if g.measuring {
+		return "ERR this guest has already measured its sandbox; it takes one BOOT"
 	}
+	cfg, err := parseBootConfig(arg)
+	if err != nil {
+		return "ERR boot config: " + err.Error()
+	}
+	g.measuring = true
+	pcrs, err := prepare(g.sys, cfg)
+	if err != nil {
+		return "ERR " + err.Error()
+	}
+	g.booted = true
+	return fmt.Sprintf("MEASURED %x %x %x", pcrs[0], pcrs[1], pcrs[2])
 }

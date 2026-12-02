@@ -28,13 +28,15 @@ func withHostArch(t *testing.T, arch string) {
 // A cold boot on the Nitro backend is the KVM sequence with three changes,
 // each one a setting Firecracker refuses at InstanceStart otherwise or a
 // device the guest would not find: no dirty-page tracking, no CPU template,
-// no pci=off; then PUT /enclave right before InstanceStart.
+// no pci=off; then PUT /enclave right before InstanceStart. Confidential
+// mode boots the measured guest instead of this boot line
+// (TestCreate_NitroConfidentialBootsTheMeasuredGuest).
 func TestCreate_NitroColdBoot(t *testing.T) {
 	withHostArch(t, "amd64")
 	for _, tc := range []struct {
 		mode       string
 		wantDirect bool
-	}{{"direct", true}, {"confidential", false}} {
+	}{{"direct", true}} {
 		t.Run(tc.mode, func(t *testing.T) {
 			f := newDriverFixture(t)
 			f.driver.cfg.Backend = "nitro"

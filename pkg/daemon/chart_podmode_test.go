@@ -52,10 +52,14 @@ func chartValueSets() []chartValueSet {
 		{"single edge, own TLS secret", []string{"--set", "edge.enabled=true", "--set", "edge.domain=aerolvm.test", "--set", "edge.existingTLSSecret=tls"}},
 		{"single WASM and V8 isolates", hosts},
 		{"single Firecracker", []string{"--set", "worker.firecracker.enabled=true"}},
+		// A parked pool runs in direct mode only; a confidential pool boots
+		// the measured guest and parks nothing (M3 step 2).
 		{"single Firecracker Nitro parked pool", []string{"--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro",
-			"--set", "worker.firecracker.nitroMode=confidential", "--set", "worker.firecracker.nitroParkedPool[0].image=python:3.12-slim",
+			"--set", "worker.firecracker.nitroMode=direct", "--set", "worker.firecracker.nitroParkedPool[0].image=python:3.12-slim",
 			"--set", "worker.firecracker.nitroParkedPool[0].vcpus=1", "--set", "worker.firecracker.nitroParkedPool[0].memoryMB=512",
 			"--set", "worker.firecracker.nitroParkedPool[0].count=2"}},
+		{"single Firecracker Nitro confidential", []string{"--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro",
+			"--set", "worker.firecracker.nitroMode=confidential"}},
 		{"single external storage, no moves", []string{"--set", "worker.externalStorage.enabled=true", "--set", "worker.gvisor.checkpointMoves=false"}},
 		{"split", []string{"--set", "privilegeMode=split"}},
 		{"split edge, hosts, moves", append(append([]string{"--set", "privilegeMode=split", "--set", "worker.gvisor.checkpointMoves=true"}, edge...), hosts...)},

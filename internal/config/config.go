@@ -1369,6 +1369,12 @@ type Config struct {
 	// (it cannot; the road to M3). Checked on every node so a typo fails at
 	// start; only a Nitro node reads it. SB_FIRECRACKER_NITRO_MODE.
 	FirecrackerNitroMode string
+	// FirecrackerNitroEIF is the measured guest a Nitro node in
+	// confidential mode boots for every VM, in place of
+	// SB_FIRECRACKER_KERNEL: the EIF a release publishes with its PCRs
+	// (packaging/guest-initrd). Only read in confidential mode.
+	// SB_FIRECRACKER_NITRO_EIF.
+	FirecrackerNitroEIF string
 	// FirecrackerNitroParkedPool is a Nitro node's parked pool (eng review
 	// D21): per image and VM shape, how many VMs to keep booted ahead of
 	// time with the agent waiting inside, so a create of that image and
@@ -3021,6 +3027,7 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerNestedVirt:                    getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
 		FirecrackerBackend:                       strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
 		FirecrackerNitroMode:                     strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
+		FirecrackerNitroEIF:                      getEnv("SB_FIRECRACKER_NITRO_EIF", "/var/lib/sandboxd/firecracker/nitro-guest.eif"),
 		FirecrackerNitroParkedPoolRefillInterval: getEnvDuration("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", 5*time.Second),
 		FirecrackerOverlayMkfs:                   getEnvBool("SB_FIRECRACKER_OVERLAY_MKFS", false),
 		FirecrackerSnapshotPostResumeTimeout:     getEnvDuration("SB_FIRECRACKER_SNAPSHOT_POST_RESUME_TIMEOUT", 2*time.Second),

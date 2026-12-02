@@ -1473,10 +1473,55 @@ M3c: on request.
   sends `cpu_overcommit: true` and nothing else, so the EIF carries PCIE,
   PCIE_VIRTIO and CPU_OVERCOMMIT (`0x0a40`). A change to either side
   changes PCR0; `integration-tests/safety` fails on it.
-- **Still to do for the driver** (a later PR): boot the EIF in confidential
-  mode, hand the guest its network and disk over vsock instead of the boot
-  line, and carry the EIF in the agent image. The direct-mode and KVM paths
-  stay as they are (R18).
+- **Done for the driver (M3 step 2):** a confidential VM boots the EIF as
+  it is (`SB_FIRECRACKER_NITRO_EIF`; `kernel_image_path` is the EIF, no
+  `boot_args`, no `initrd_path`, the root drive not `is_root_device`), and
+  `PUT /enclave` is unchanged. The guest gets its network, its root disk
+  and the agent's env file and resolv.conf over vsock: the init's protocol
+  2 adds `BOOT <base64 JSON>`, answered `MEASURED <PCR16> <PCR17> <PCR18>`.
+  Every read and write of the init has a 30 s deadline. The init extends
+  PCR16-18 once each with SHA-384 of a text and locks them:
+  `aerolvm-image/1 disk=host-built digest=<sha256:…|none>`,
+  `aerolvm-profile/1 name=open`, `aerolvm-sandbox/1 id=<id> owner=<owner>`.
+  `disk=host-built` says the guest did not check the image (point 3 is
+  still to do; it will measure another word). `open` is the only profile
+  the init takes until toolboxd keeps one (point 5). The driver checks the
+  three values, asks for one attestation document on a fresh nonce, keeps
+  it next to the VM (`guest-attestation.json`), and says `DONE`; the init
+  then switches to the disk and runs toolboxd-init. The owner reaches the
+  driver on the create's context (`runtime.WithCreateOwner`). A stop keeps
+  the measure with the disk, so a start measures the same sandbox. The
+  parked pool is refused in confidential mode (a parked VM has no sandbox
+  to measure). The agent image carries the EIF, checked against
+  `packaging/guest-initrd/nitro.env`; the chart points a confidential pool
+  at it. The direct-mode and KVM paths stay as they are (R18). The live
+  check's `sandboxd-confidential` step proves it through sandboxd.
+- **Done for M3 step 3 (the document checker and the audit record):**
+  `pkg/nitroattest` checks an NSM document with the standard library only:
+  the COSE_Sign1 (ES384 only), the chain from `cabundle`'s first
+  certificate, compared by its full SHA-256 fingerprint with AWS Nitro
+  Enclaves Root-G1 (`641a0321…bb5b`, pinned in the code, no setting),
+  every certificate in date at the document's own timestamp, the
+  signature, digest `SHA384`, the nonce sent, a timestamp between the
+  request and the answer give or take two minutes (the live kit's
+  `SKEW_MS`), PCR0 not all zeros, and every pinned PCR. The NSM writes the
+  payload as an indefinite-length map, so the reader takes indefinite
+  arrays and maps, and nothing else of that kind. Its test data are real
+  documents from m3-eif-1202. A confidential boot checks its document
+  before `DONE`, against the published PCR0-2 and PCR6 (compiled into
+  sandboxd; `integration-tests/safety` keeps them equal to `nitro.env`)
+  and the sandbox's PCR16-18. A refusal fails the create or start, which
+  unwinds as any failed boot does. The init now answers `ERR` unless the
+  NSM answered an Attestation with a document. Every measured boot writes
+  one `guest_attestation` audit record: a new kind and no new field (like
+  `key_custody_changed`), `reason` from a fixed list, `ref` = PCR0,
+  PCR16-18, the document's SHA-256 and the nonce. The live check's
+  `sandboxd-confidential` step also checks the record says `verified` and
+  the audit log has that boot's record. This check runs on the worker, so
+  it stops a wrong or old guest early; it does not stop worker root. The
+  checks that guard secrets are KMS's (`CiphertextForRecipient`, next) and
+  the server's for the other custody providers, which reuse
+  `pkg/nitroattest`.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

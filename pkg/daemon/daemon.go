@@ -639,6 +639,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// unconditional when firecracker is enabled — the cold-load path
 		// has its own service-side intercept and doesn't depend on this.
 		fcDriver.SetTemplateHealthNotifier(svc)
+		// M3: each confidential boot's attestation check goes into the
+		// audit log (a guest_attestation record). *Service satisfies
+		// firecracker.GuestAttestationRecorder; only a confidential Nitro
+		// node ever calls it.
+		fcDriver.SetGuestAttestationRecorder(svc)
 		// Template pipeline (plans/snapshot-clone-fast-boot.md Phase 2):
 		// templateBuilderAdapter reuses the same *oci.Builder the per-
 		// create path uses, so a template build and a non-template

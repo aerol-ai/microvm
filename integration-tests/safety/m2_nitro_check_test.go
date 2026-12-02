@@ -2,13 +2,19 @@ package safety
 
 import (
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -96,7 +102,7 @@ def read_line(s):
 def init_guest(vm):
     # cmd/aerolvm-guest-init's side of the talk.
     s = dial(vm)
-    s.sendall(("AEROLVM-GUEST-INIT 1 %s\n" % RELEASE).encode())
+    s.sendall(("AEROLVM-GUEST-INIT 2 %s\n" % RELEASE).encode())
     nonce = read_line(s).split(" ", 1)[1]
     if vm.mode == "direct" and case != "direct-attests":
         answer = "ERR nsm: open /dev/nsm: no such file or directory"
@@ -353,5 +359,241 @@ func TestM2SPBKitShipsEveryModule(t *testing.T) {
 		if !found {
 			t.Errorf("the kit does not stage %s (staged: %v)", w, staged)
 		}
+	}
+}
+
+// confidentialStandIn is sandboxd on a Nitro node in confidential mode, as
+// far as the sandboxd-confidential step (spb_confidential.py) asks it
+// things: each create (and start) writes the boot's attestation record
+// where sandboxd keeps it, with a "document" the harness reads as JSON,
+// and a guest_attestation line in its audit log (audit.jsonl in dir).
+// fault names the one thing it gets wrong.
+type confidentialStandIn struct {
+	mu    sync.Mutex
+	dir   string
+	fault string
+	next  int
+	sb    map[string]*confidentialGuest
+}
+
+type confidentialGuest struct {
+	digest, file string
+	boot         int
+}
+
+var confidentialWant = map[string]string{"PCR0": strings.Repeat("a", 96), "PCR1": strings.Repeat("b", 96),
+	"PCR2": strings.Repeat("c", 96), "PCR6": strings.Repeat("d", 96)}
+
+const confidentialCmdline = "console=ttyS0 panic=1 initcall_blacklist=i8042_init ipv6.disable_ipv6=1"
+
+func measureHex(text string) string {
+	inner := sha512.Sum384([]byte(text))
+	outer := sha512.Sum384(append(make([]byte, 48), inner[:]...))
+	return hex.EncodeToString(outer[:])
+}
+
+// attest writes the record of a boot of sandbox id.
+func (s *confidentialStandIn) attest(t *testing.T, id string, g *confidentialGuest) {
+	if s.fault == "no-record" || (s.fault == "same-document" && g.boot > 0) {
+		return
+	}
+	digest, owner := g.digest, ""
+	if digest == "" {
+		digest = "none"
+	}
+	if s.fault == "owner" {
+		owner = "someone-else"
+	}
+	texts := map[string]string{
+		"16": "aerolvm-image/1 disk=host-built digest=" + digest,
+		"17": "aerolvm-profile/1 name=open",
+		"18": "aerolvm-sandbox/1 id=" + id + " owner=" + owner,
+	}
+	pcrs := map[string]string{"0": confidentialWant["PCR0"], "1": confidentialWant["PCR1"], "2": confidentialWant["PCR2"], "6": confidentialWant["PCR6"]}
+	for n, text := range texts {
+		pcrs[n] = measureHex(text)
+	}
+	nonce := fmt.Sprintf("%064x", s.next*100+g.boot)
+	doc, _ := json.Marshal(map[string]any{"nonce": nonce, "pcrs": pcrs})
+	rec, _ := json.Marshal(map[string]any{"sandbox_id": id, "nonce": nonce, "document": base64.StdEncoding.EncodeToString(doc), "texts": texts,
+		"verified": s.fault != "unverified"})
+	if err := os.MkdirAll(filepath.Join(s.dir, id), 0o755); err != nil {
+		t.Error(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.dir, id, "guest-attestation.json"), rec, 0o644); err != nil {
+		t.Error(err)
+	}
+	result, reason := "success", "verified"
+	if s.fault == "audit-refused" {
+		result, reason = "failure", "pcr"
+	}
+	if s.fault == "no-audit" {
+		return
+	}
+	line, _ := json.Marshal(map[string]any{"kind": "guest_attestation", "sandbox_id": id, "result": result, "reason": reason,
+		"ref": "pcr0=" + pcrs["0"] + " nonce=" + nonce})
+	f, err := os.OpenFile(filepath.Join(s.dir, "audit.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer f.Close()
+	// Another record kind and another sandbox's record first: the step
+	// finds its own line among others.
+	_, _ = f.WriteString(`{"kind":"egress","sandbox_id":"` + id + `"}` + "\n" + "not json\n")
+	_, _ = f.Write(append(line, '\n'))
+}
+
+func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.sb == nil {
+			s.sb = map[string]*confidentialGuest{}
+		}
+		parts := strings.Split(r.URL.Path, "/")
+		var g *confidentialGuest
+		if len(parts) > 3 {
+			g = s.sb[parts[3]]
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/runtimes":
+			reply(200, map[string]any{"runtimes": []map[string]any{
+				{"name": "firecracker", "backend": "kvm", "available": false},
+				{"name": "firecracker-nitro", "backend": "nitro", "available": true}}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes":
+			list := []map[string]string{}
+			for id := range s.sb {
+				list = append(list, map[string]string{"id": id})
+			}
+			reply(200, list)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			s.next++
+			id := fmt.Sprintf("sb-c%d", s.next)
+			image, _ := body["image"].(string)
+			_, digest, _ := strings.Cut(image, "@")
+			s.sb[id] = &confidentialGuest{digest: digest}
+			s.attest(t, id, s.sb[id])
+			reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro"})
+		case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
+			cmd, _ := body["command"].(string)
+			out := ""
+			switch {
+			case strings.Contains(cmd, "ran-"):
+				out = "ran-42"
+			case strings.Contains(cmd, "nitro-file"):
+				out = "nitro-file"
+			case strings.Contains(cmd, "wget"):
+				out = "net-ok"
+			case cmd == "cat /proc/cmdline":
+				out = confidentialCmdline
+				if s.fault == "boot-line" {
+					out = "console=ttyS0 reboot=k panic=1 ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off init=/usr/local/bin/toolboxd-init"
+				}
+			case strings.Contains(cmd, "/dev/nsm"):
+				out = "present"
+			case strings.HasPrefix(cmd, "ip -4"):
+				out = "172.16.0.2/30"
+			case strings.Contains(cmd, "> /root/spb-keep.txt"):
+				g.file = "persist"
+			case cmd == "cat /root/spb-keep.txt":
+				out = g.file
+			case cmd == "cat /proc/sys/kernel/random/boot_id":
+				out = fmt.Sprintf("boot-%d", g.boot)
+			}
+			reply(200, map[string]any{"stdout": out, "exit_code": 0})
+		case strings.HasSuffix(r.URL.Path, "/stop"):
+			reply(200, map[string]any{"status": "stopped"})
+		case strings.HasSuffix(r.URL.Path, "/start"):
+			g.boot++
+			s.attest(t, parts[3], g)
+			reply(200, map[string]any{"status": "started"})
+		case r.Method == http.MethodDelete:
+			delete(s.sb, parts[3])
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			reply(http.StatusNotFound, map[string]string{"error": r.Method + " " + r.URL.Path})
+		}
+	})
+}
+
+// confidentialHarness runs spb_confidential.run against the stand-in, with
+// the document check (which needs AWS's root over the network) swapped for
+// one that reads the stand-in's JSON, then the step's verdict.
+const confidentialHarness = `
+import base64, json, os, sys, time, types
+kit, work = sys.argv[1], sys.argv[2]
+sys.path.insert(0, kit)
+import spb, spb_attest, spb_guest, spb_confidential
+json.dump(dict(json.loads(os.environ["WANT"]), HashAlgorithm="SHA384", cmdline=os.environ["CMDLINE"]), open(os.path.join(work, "pcrs.json"), "w"))
+open(os.path.join(work, "verify.txt"), "w").write("the files match the pins\nthe files match the pins: PCR0 x\n")
+spb_guest.PCRS = os.path.join(work, "pcrs.json")
+spb_guest.VERIFY = os.path.join(work, "verify.txt")
+spb_guest.DOC_DIR = work
+spb.RESULTS = os.path.join(work, "results.jsonl")
+
+def fake_verify(b64):
+    d = json.loads(base64.b64decode(b64))
+    return {"ok": True, "chain_verified": 5, "cose_signature_verified": True, "digest": "SHA384",
+            "timestamp": int(time.time() * 1000), "pcrs_full": d["pcrs"], "nonce_hex": d["nonce"]}
+
+spb_attest.verify = fake_verify
+spb_confidential.run(types.SimpleNamespace(samples=3), spb.record, spb.say)
+spb.verdict(spb.RESULTS, {"sandboxd-confidential"})
+`
+
+// TestM2SandboxdConfidentialStepVerdict: the sandboxd-confidential step
+// (plan §5.4, M3 step 2) passes only when every confidential sandbox made
+// through sandboxd runs the EIF's own command line and its boot attested
+// with the published PCRs and the PCR16-18 of what it is, and a stop and
+// start measured it again. Each fault fails it.
+func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
+	needTools(t, "python3")
+	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	want, _ := json.Marshal(confidentialWant)
+	for _, c := range []struct{ fault, verdict string }{
+		{"", "PASS"},
+		{"owner", "FAIL"},         // PCR18 names another owner
+		{"boot-line", "FAIL"},     // the guest booted a per-sandbox command line, not the EIF's
+		{"no-record", "FAIL"},     // no boot attestation kept
+		{"same-document", "FAIL"}, // the start did not attest again
+		{"unverified", "FAIL"},    // sandboxd kept a record it had not verified
+		{"no-audit", "FAIL"},      // no guest_attestation record in the audit log
+		{"audit-refused", "FAIL"}, // the audit log says the document was refused
+	} {
+		t.Run("fault "+c.fault, func(t *testing.T) {
+			work := t.TempDir()
+			stand := &confidentialStandIn{dir: filepath.Join(work, "jail"), fault: c.fault}
+			srv := httptest.NewServer(stand.handler(t))
+			defer srv.Close()
+			pat := filepath.Join(work, "pat")
+			mustWrite(t, pat, "standin\n")
+			script := filepath.Join(t.TempDir(), "harness.py")
+			mustWrite(t, script, confidentialHarness)
+			run := exec.Command("python3", "-I", script, filepath.Dir(k8sFile(t, "m2", "spb.py")), work)
+			run.Env = append(os.Environ(), "SPB_API="+srv.URL, "SPB_PAT_FILE="+pat,
+				"SPB_SANDBOXD_PID_FILE="+filepath.Join(work, "no-pid"), "SPB_PINNED_IMAGE=alpine@"+digest,
+				"SPB_ATTESTATION_PATH="+filepath.Join(stand.dir, "%s", "guest-attestation.json"),
+				"SPB_AUDIT_PATH="+filepath.Join(stand.dir, "audit.jsonl"), "SPB_AUDIT_WAIT_S=0.2",
+				"WANT="+string(want), "CMDLINE="+confidentialCmdline)
+			out, err := run.CombinedOutput()
+			if err != nil {
+				t.Fatalf("harness: %v\n%s", err, out)
+			}
+			m := regexp.MustCompile(`(?m)^SPB VERDICT sandboxd-confidential: .* -> (PASS|FAIL)$`).FindStringSubmatch(string(out))
+			if m == nil || m[1] != c.verdict {
+				t.Fatalf("want %s\n%s", c.verdict, out)
+			}
+			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/1 disk=host-built digest=" + digest)[:24]) {
+				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
+			}
+		})
 	}
 }

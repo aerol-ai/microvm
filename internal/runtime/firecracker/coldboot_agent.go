@@ -55,20 +55,39 @@ func ColdBootInjectFiles(toolboxBinaryPath, toolboxToken string, slot *TapSlot) 
 // The token is per-sandbox, so these files are regenerated on every
 // cold-boot Create (cold-boot already builds a fresh rootfs per sandbox).
 func coldBootInjectFiles(toolboxBinaryPath, toolboxToken string, slot *TapSlot) []InjectFile {
+	agent := coldBootAgentFiles(toolboxBinaryPath)
+	if agent == nil {
+		return nil
+	}
+	return append(agent,
+		InjectFile{Content: []byte(toolboxEnvFile(toolboxToken, slot)), GuestPath: guestEnvPath, Mode: 0o600},
+		InjectFile{Content: guestResolvConf(), GuestPath: guestResolvPath, Mode: 0o644},
+	)
+}
+
+// coldBootAgentFiles is the agent and its init shim, the part of the
+// injected files that is the same for every sandbox. A confidential VM's
+// disk gets only these: its measured guest writes the env file and
+// resolv.conf from the boot config instead (nitro_guest.go). nil with no
+// toolbox binary.
+func coldBootAgentFiles(toolboxBinaryPath string) []InjectFile {
 	if toolboxBinaryPath == "" {
 		return nil
 	}
+	return []InjectFile{
+		{HostPath: toolboxBinaryPath, GuestPath: guestToolboxPath, Mode: 0o755},
+		{Content: toolboxdInitScript, GuestPath: guestInitPath, Mode: 0o755},
+	}
+}
+
+// toolboxEnvFile is the agent's per-sandbox env file (guestEnvPath): its
+// token, its port and the guest's network, sourced by toolboxd-init.
+func toolboxEnvFile(toolboxToken string, slot *TapSlot) string {
 	// Shell-quote the token defensively even though tokens are
 	// host-generated hex today — keeps a future token format from
 	// breaking the `.`-sourced env file.
 	env := fmt.Sprintf("SB_TOOLBOX_TOKEN=%s\nSB_TOOLBOX_PORT='%d'\n", shellSingleQuote(toolboxToken), guestToolboxPort)
-	env += toolboxNetworkEnv(slot)
-	return []InjectFile{
-		{HostPath: toolboxBinaryPath, GuestPath: guestToolboxPath, Mode: 0o755},
-		{Content: toolboxdInitScript, GuestPath: guestInitPath, Mode: 0o755},
-		{Content: []byte(env), GuestPath: guestEnvPath, Mode: 0o600},
-		{Content: guestResolvConf(), GuestPath: guestResolvPath, Mode: 0o644},
-	}
+	return env + toolboxNetworkEnv(slot)
 }
 
 // guestResolvConf is the resolver configuration a guest gets: the host's

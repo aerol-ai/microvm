@@ -124,12 +124,18 @@ func TestGuestInitrdPins(t *testing.T) {
 
 // TestGuestInitrdCmdline: the measured command line is one for every
 // sandbox and boots from the initrd alone. It has nothing per sandbox
-// (ip=), no other root or init, keeps PCI on (Nitro devices are PCI), and
-// no quote or backslash (it is written as is into pcrs.json).
+// (ip=), no other root or init, keeps PCI on (Nitro devices are PCI), turns
+// IPv6 off on the guest's interfaces as every KVM guest's line does
+// (internal/runtime/firecracker guestNoIPv6Arg), and has no quote or
+// backslash (it is written as is into pcrs.json).
 func TestGuestInitrdCmdline(t *testing.T) {
 	cmdline := readGuestInitrdEnv(t)["NITRO_GUEST_CMDLINE"]
 	words := strings.Fields(cmdline)
-	for _, want := range []string{"console=ttyS0", "panic=1", "initcall_blacklist=i8042_init"} {
+	noIPv6 := goConsts(t, filepath.Join(repoRoot(t), "internal", "runtime", "firecracker", "coldboot_agent.go"))["guestNoIPv6Arg"]
+	if noIPv6 == "" {
+		t.Fatal("internal/runtime/firecracker has no guestNoIPv6Arg")
+	}
+	for _, want := range []string{"console=ttyS0", "panic=1", "initcall_blacklist=i8042_init", noIPv6} {
 		if !slices.Contains(words, want) {
 			t.Errorf("NITRO_GUEST_CMDLINE %q lacks %s", cmdline, want)
 		}
@@ -763,14 +769,190 @@ func TestGuestPCRDocs(t *testing.T) {
 		"RELEASE-VERIFICATION.md",
 	} {
 		text := string(mustRead(t, filepath.Join(repoRoot(t), doc)))
-		// Until the driver boots this image, its PCRs are not a running
-		// sandbox's: the docs must say so, or a key policy pinned to them
-		// never unlocks (review of #1534).
+		// Confidential sandboxes boot this image, so a running sandbox's
+		// PCR0-2 are these values, and PCR16-18 name its image, profile
+		// and sandbox, each with the text a verifier rebuilds.
 		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
-			"do not boot this image yet, so their attestation PCRs will not match these values"} {
+			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
+			"aerolvm-image/1 disk=host-built digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}
 		}
+	}
+}
+
+// goConsts reads the string and integer constants (and simple package
+// variables of those kinds) a Go file declares, as written.
+func goConsts(t *testing.T, path string) map[string]string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if i >= len(vs.Values) {
+					continue
+				}
+				if lit, ok := vs.Values[i].(*ast.BasicLit); ok {
+					v := lit.Value
+					if uq, err := strconv.Unquote(v); err == nil {
+						v = uq
+					}
+					out[name.Name] = v
+				}
+			}
+		}
+	}
+	return out
+}
+
+// jsonTags is the json tags of a struct type's fields, in order.
+func jsonTags(t *testing.T, path, typeName string) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tags []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != typeName {
+			return true
+		}
+		for _, field := range ts.Type.(*ast.StructType).Fields.List {
+			tag, _ := strconv.Unquote(field.Tag.Value)
+			tags = append(tags, regexp.MustCompile(`json:"([^"]*)"`).FindStringSubmatch(tag)[1])
+		}
+		return false
+	})
+	if tags == nil {
+		t.Fatalf("%s has no type %s", path, typeName)
+	}
+	return tags
+}
+
+// TestGuestInitMatchesTheDriver: the measured guest's init and the driver
+// that boots it (cmd/aerolvm-guest-init, internal/runtime/firecracker
+// nitro_guest.go) build separately, the init from the standard library
+// only, so nothing but this test keeps their halves of the protocol in
+// step: the port and protocol number, the BOOT config's fields, the texts
+// measured into PCR16-18 (a verifier rebuilds them), the profile, and the
+// paths on the sandbox's disk the init writes and runs.
+func TestGuestInitMatchesTheDriver(t *testing.T) {
+	root := repoRoot(t)
+	initDir := filepath.Join(root, "cmd", "aerolvm-guest-init")
+	fc := filepath.Join(root, "internal", "runtime", "firecracker")
+	init := goConsts(t, filepath.Join(initDir, "protocol.go"))
+	for k, v := range goConsts(t, filepath.Join(initDir, "boot.go")) {
+		init[k] = v
+	}
+	drv := goConsts(t, filepath.Join(fc, "nitro_guest.go"))
+	for k, v := range goConsts(t, filepath.Join(fc, "coldboot_agent.go")) {
+		drv[k] = v
+	}
+	for initName, drvName := range map[string]string{
+		"hostPort":        "guestInitPort",
+		"protocolVersion": "guestInitProtocol",
+		"imageMeasure":    "guestImageMeasure",
+		"profileMeasure":  "guestProfileMeasure",
+		"sandboxMeasure":  "guestSandboxMeasure",
+		"toolboxInit":     "guestInitPath",
+		"toolboxEnvPath":  "guestEnvPath",
+		"toolboxResolv":   "guestResolvPath",
+	} {
+		if init[initName] == "" || init[initName] != drv[drvName] {
+			t.Errorf("the init's %s = %q, the driver's %s = %q", initName, init[initName], drvName, drv[drvName])
+		}
+	}
+	if got, want := jsonTags(t, filepath.Join(fc, "nitro_guest.go"), "guestBootConfig"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootConfig"); !slices.Equal(got, want) {
+		t.Errorf("the driver's BOOT config has fields %v, the init reads %v", got, want)
+	}
+	if got, want := jsonTags(t, filepath.Join(fc, "nitro_guest.go"), "guestBootNetwork"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootNetwork"); !slices.Equal(got, want) {
+		t.Errorf("the driver's BOOT network has fields %v, the init reads %v", got, want)
+	}
+	// The driver's profile and root disk are ones the init takes.
+	boot := string(mustRead(t, filepath.Join(initDir, "boot.go")))
+	if !strings.Contains(boot, `var profiles = map[string]bool{"`+drv["guestProfileOpen"]+`": true}`) {
+		t.Errorf("the init does not take the driver's profile %q", drv["guestProfileOpen"])
+	}
+	if !regexp.MustCompile(`^vd[a-z]$`).MatchString(drv["guestRootDisk"]) || !strings.Contains(boot, "diskRE      = regexp.MustCompile(`^vd[a-z]$`)") {
+		t.Errorf("the driver's root disk %q is not one the init mounts", drv["guestRootDisk"])
+	}
+}
+
+// TestDriverPinsTheGuestPCRs: the driver checks every confidential boot's
+// attestation document against PCR0, PCR1, PCR2 and PCR6 compiled into
+// sandboxd (internal/runtime/firecracker nitro_guest.go). They must be the
+// values nitro.env pins, the EIF the agent image carries: a new guest with
+// old values in the driver would refuse every confidential create.
+func TestDriverPinsTheGuestPCRs(t *testing.T) {
+	env := readGuestInitrdEnv(t)
+	drv := goConsts(t, filepath.Join(repoRoot(t), "internal", "runtime", "firecracker", "nitro_guest.go"))
+	for _, n := range []string{"0", "1", "2", "6"} {
+		pin, got := env["NITRO_GUEST_PCR"+n+"_X86_64"], drv["guestPCR"+n]
+		if pin == "" || got != pin {
+			t.Errorf("the driver's guestPCR%s = %q, nitro.env pins %q: update nitro_guest.go with nitro.env", n, got, pin)
+		}
+	}
+}
+
+// TestAgentImageTakesThePinnedMeasuredGuest: the aerolvm image carries the
+// EIF confidential VMs boot, the one the release built and checked
+// (guest-kernel.yml), and only through the SHA-256 that
+// packaging/guest-initrd/nitro.env pins; the chart points a confidential
+// pool at it.
+func TestAgentImageTakesThePinnedMeasuredGuest(t *testing.T) {
+	root := repoRoot(t)
+	dockerfile := string(mustRead(t, filepath.Join(root, "packaging", "images", "aerolvm.Dockerfile")))
+	for _, want := range []string{
+		"ARG NITRO_GUEST_EIF_SHA256_X86_64\n",
+		"COPY ${TARGETARCH}/nitro-guest-imag[e]/ /nitro-guest-image/\n",
+		`echo "${NITRO_GUEST_EIF_SHA256_X86_64}  /nitro-guest-image/nitro-guest.eif" | sha256sum -c --quiet -;`,
+		"install -m 0644 /nitro-guest-image/nitro-guest.eif /out/fc-nitro/\n",
+	} {
+		if !strings.Contains(dockerfile, want) {
+			t.Errorf("aerolvm.Dockerfile lacks %q", want)
+		}
+	}
+	if check, install := strings.Index(dockerfile, `echo "${NITRO_GUEST_EIF_SHA256_X86_64}`), strings.Index(dockerfile, "install -m 0644 /nitro-guest-image/"); check < 0 || install < check {
+		t.Error("aerolvm.Dockerfile installs the measured guest before it checks it")
+	}
+	script := string(mustRead(t, filepath.Join(root, "scripts", "build-images.sh")))
+	for _, want := range []string{
+		`eif="$dist/nitro-guest_x86_64.eif"`,
+		`install -m 0644 "$eif" "$ctx/$arch/nitro-guest-image/nitro-guest.eif"`,
+		`echo "build-images: missing $eif: a pushed image must carry the measured guest" >&2`,
+		`grep -E '^NITRO_GUEST_EIF_SHA256_X86_64=' "$root/packaging/guest-initrd/nitro.env"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("build-images.sh lacks %q", want)
+		}
+	}
+	wf := readKernelWorkflow(t, "release.yml")
+	images := wf.Jobs["images"]
+	download := slices.IndexFunc(images.Steps, func(s workflowStep) bool {
+		return s.With["name"] == "dist-nitro-guest-image" && s.With["path"] == "dist"
+	})
+	build := slices.IndexFunc(images.Steps, func(s workflowStep) bool {
+		return strings.Contains(s.Run, "scripts/build-images.sh --dist dist")
+	})
+	if download < 0 || build < download {
+		t.Errorf("the images job must download dist-nitro-guest-image into dist (step %d) before build-images.sh (step %d)", download, build)
+	}
+	chart := string(mustRead(t, filepath.Join(root, "charts", "aerolvm", "templates", "_workerpod.tpl")))
+	if !strings.Contains(chart, "- { name: SB_FIRECRACKER_NITRO_EIF, value: /opt/aerolvm/firecracker-nitro/nitro-guest.eif }") {
+		t.Error("the chart does not point a confidential pool at the image's measured guest")
 	}
 }

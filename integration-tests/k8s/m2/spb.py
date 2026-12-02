@@ -27,7 +27,8 @@ by toolboxd in the guest.
     spb.py verdict [--results F]   plan §4.2's bars, read from the results
 
 The kernel-* and eif-* steps (the Nitro live check, plan §4.3 and §5.4)
-live in spb_guest.py; the sandboxd step in spb_sandboxd.py.
+live in spb_guest.py; the sandboxd step in spb_sandboxd.py, and its
+confidential twin (sandboxd-confidential) in spb_confidential.py.
 
 Prints "SPB ..." lines and appends JSON results to /root/spb-results.jsonl.
 """
@@ -651,6 +652,9 @@ def verdict(path, asked=None):
     if asked is not None and "sandboxd" in asked:
         import spb_sandboxd
         oks.append(line("sandboxd", *spb_sandboxd.verdict(last.get("sandboxd"))))
+    if asked is not None and "sandboxd-confidential" in asked:
+        import spb_confidential
+        oks.append(line("sandboxd-confidential", *spb_confidential.verdict(last.get("sandboxd-confidential"))))
     go = bool(oks) and all(oks)
     say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
     return go
@@ -723,6 +727,12 @@ def main():
         RESULTS = a.results
         import spb_sandboxd
         spb_sandboxd.run(a, record, say)
+        return
+    if a.cmd == "sandboxd-confidential":
+        # The same, with sandboxd in confidential mode (the measured guest).
+        RESULTS = a.results
+        import spb_confidential
+        spb_confidential.run(a, record, say)
         return
     if os.geteuid() != 0:
         sys.exit("spb.py: run as root")
