@@ -62,6 +62,14 @@ func validateNitroParkedPool(c Config) error {
 	if c.FirecrackerBackend != FirecrackerBackendNitro {
 		return fmt.Errorf("SB_FIRECRACKER_NITRO_PARKED_POOL needs SB_FIRECRACKER_BACKEND=%s: only a Nitro node parks VMs (a KVM node has the snapshot warm pool)", FirecrackerBackendNitro)
 	}
+	// A parked VM boots before it is anyone's sandbox, and a confidential
+	// VM measures its sandbox (PCR18) as it boots (the measured guest,
+	// internal/runtime/firecracker nitro_guest.go): there is nothing to
+	// measure yet.
+	if c.FirecrackerNitroMode == FirecrackerNitroModeConfidential {
+		return fmt.Errorf("SB_FIRECRACKER_NITRO_PARKED_POOL cannot work with SB_FIRECRACKER_NITRO_MODE=%s: a confidential VM measures its sandbox as it boots, and a parked VM has none yet",
+			FirecrackerNitroModeConfidential)
+	}
 	if c.FirecrackerNitroParkedPoolRefillInterval <= 0 {
 		return fmt.Errorf("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL must be > 0")
 	}

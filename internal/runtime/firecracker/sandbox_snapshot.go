@@ -57,6 +57,10 @@ type sandboxSnapshotManifest struct {
 	// in manifests written before it, and when the stop could not read
 	// it: Start then leaves the MAC to the kernel, as before.
 	HostMAC string `json:"host_mac,omitempty"`
+	// GuestMeasure is what a confidential Nitro VM measured into PCR16-18
+	// (nitro_guest.go): its Start measures the same. Absent for any other
+	// VM.
+	GuestMeasure *guestMeasure `json:"guest_measure,omitempty"`
 }
 
 // readTapMAC reads a TAP's MAC (taphost.ReadMAC); tests swap it.

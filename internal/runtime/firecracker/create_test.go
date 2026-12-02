@@ -115,6 +115,7 @@ type fakeRootfs struct {
 	cleanups   int
 	nextErr    error
 	lastOutput string
+	lastInject []InjectFile
 }
 
 func (b *fakeRootfs) Build(_ context.Context, req RootfsBuildRequest) (*RootfsResult, error) {
@@ -130,6 +131,7 @@ func (b *fakeRootfs) Build(_ context.Context, req RootfsBuildRequest) (*RootfsRe
 		return nil, err
 	}
 	b.lastOutput = req.OutPath
+	b.lastInject = req.InjectFiles
 	return NewRootfsResult(req.OutPath, filepath.Dir(req.OutPath)+"-staging", 4096, func() error {
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -393,6 +395,9 @@ type fakeClient struct {
 	// test asserts the full sequence; the cold-boot tests usually just
 	// assert end-state, but the slice is cheap and harmless to share.
 	restOrder []string
+	// onAction runs after each successful Action, outside the lock: a
+	// confidential test starts its fake guest init on InstanceStart.
+	onAction func(firecracker.Action)
 
 	machineErr        error
 	bootErr           error
@@ -491,10 +496,14 @@ func (c *fakeClient) GetMachineConfig(_ context.Context) (*firecracker.MachineCo
 
 func (c *fakeClient) Action(_ context.Context, a firecracker.Action) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.actions = append(c.actions, a.ActionType)
 	c.restOrder = append(c.restOrder, "Action:"+a.ActionType)
-	return c.actionErr
+	err, hook := c.actionErr, c.onAction
+	c.mu.Unlock()
+	if err == nil && hook != nil {
+		hook(a)
+	}
+	return err
 }
 
 func (c *fakeClient) PatchVM(_ context.Context, vm firecracker.VM) error {

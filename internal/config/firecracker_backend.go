@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -54,6 +55,12 @@ func validateFirecrackerBackend(c Config) error {
 	// The warm VMM pool restores memory snapshots; a Nitro VM has none.
 	if c.FirecrackerVMMPoolEnabled {
 		return fmt.Errorf("SB_FIRECRACKER_VMM_POOL_ENABLED=true cannot work with SB_FIRECRACKER_BACKEND=%s: the pool restores memory snapshots, and a Nitro VM has none", FirecrackerBackendNitro)
+	}
+	// Confidential VMs boot the measured guest, a file staged into each
+	// VM's jail like the kernel.
+	if c.FirecrackerNitroMode == FirecrackerNitroModeConfidential && !filepath.IsAbs(c.FirecrackerNitroEIF) {
+		return fmt.Errorf("SB_FIRECRACKER_NITRO_EIF=%q must be an absolute path: SB_FIRECRACKER_NITRO_MODE=%s boots it for every VM",
+			c.FirecrackerNitroEIF, FirecrackerNitroModeConfidential)
 	}
 	return nil
 }

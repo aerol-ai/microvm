@@ -3276,11 +3276,15 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	gwSB := models.Sandbox{ID: sandboxID, Runtime: req.Runtime,
 		NetworkAllowOut: req.NetworkAllowOut, NetworkDenyOut: req.NetworkDenyOut, NetworkEgressMode: req.NetworkEgressMode}
 	var early *earlyEgressAttach
-	createCtx := ctx
+	// The owner the row gets, known before the VM boots: a confidential
+	// Nitro VM measures it (runtime.WithCreateOwner). A context value and
+	// the placement read a recreate already makes; nothing more.
+	ownerRef := s.ownerRefForCreateOrRecreate(ctx, idOverride)
+	createCtx := runtime.WithCreateOwner(ctx, ownerRef)
 	if gatewayMode && !hasBinariesRule(req.NetworkEgressRules) {
 		if cr, ok := runtime.AsContainerRuntime(s.firecracker); ok {
 			early = s.newEarlyEgressAttach(ctx, cr, gwSB)
-			createCtx = runtime.WithAddressObserver(ctx, early)
+			createCtx = runtime.WithAddressObserver(createCtx, early)
 		}
 	}
 	committed := false
@@ -3427,7 +3431,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	// svc_persist as on the container path: the row, its domains and the
 	// read back. Timer reads only.
 	persistStart := time.Now()
-	sandbox.OwnerRef = s.ownerRefForCreateOrRecreate(ctx, idOverride)
+	sandbox.OwnerRef = ownerRef
 	if err := s.persistSandboxCreate(ctx, sandbox); err != nil {
 		_ = s.deleteSandboxPublicRoutes(rollback.Context(), sandbox)
 		destroyVM(sandbox)
