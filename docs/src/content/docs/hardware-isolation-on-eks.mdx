@@ -470,7 +470,7 @@ Each Nitro worker checks its machine before it starts. If something is missing, 
 The script writes its own lines, starting `aerolvm-nitro:`, to the machine's serial console. Read them with `aws ec2 get-console-output --instance-id <id>`.
 
 <Aside type="note">
-`worker.firecracker.nitroMode` is `direct` by default. In direct mode the wall protects the machine and other sandboxes from code in the VM, as KVM does. The machine itself can still read the VM's memory, as with KVM. `confidential` also hides the VM's memory from the machine. Every confidential VM boots the measured guest the worker image carries, whose PCRs each release publishes ([Verify the PCRs of a release](/firecracker-architecture/#verify-the-pcrs-of-a-release)). A confidential pool cannot use `nitroParkedPool`.
+`worker.firecracker.nitroMode` is `direct` by default. In direct mode the wall protects the machine and other sandboxes from code in the VM, as KVM does. The machine itself can still read the VM's memory, as with KVM. `confidential` also hides the VM's memory from the machine. Every confidential VM boots the measured guest the worker image carries, whose PCRs each release publishes ([Verify the PCRs of a release](/firecracker-architecture/#verify-the-pcrs-of-a-release)). A confidential pool cannot use `nitroParkedPool`. A confidential sandbox also refuses `env`, cloud identity, TLS inspection and credential injection, because each would pass a secret through the machine in the clear ([what it refuses](/firecracker-architecture/#what-a-confidential-sandbox-refuses)).
 </Aside>
 
 ## Next steps
