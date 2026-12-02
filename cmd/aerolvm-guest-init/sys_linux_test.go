@@ -4,9 +4,12 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -321,88 +324,154 @@ func TestMountRoot(t *testing.T) {
 		if flags != 0 || data != "" {
 			t.Errorf("mount flags %#x data %q: want read-write, no options", flags, data)
 		}
-		return syscall.ENOENT
+		return syscall.EINVAL
 	})
-	err := (&linuxSystem{}).mountRoot("vdb")
-	if !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("mountRoot = %v, want the mount's ENOENT (not there yet)", err)
+	if err := (&linuxSystem{}).mountRoot("dm-0"); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("mountRoot = %v, want the mount's EINVAL", err)
 	}
-	if strings.Join(got, " ") != "/dev/vdb "+newRoot+" ext4" {
+	if strings.Join(got, " ") != "/dev/dm-0 "+newRoot+" ext4" {
 		t.Errorf("mounted %v", got)
 	}
 	if fi, err := os.Stat(newRoot); err != nil || !fi.IsDir() {
 		t.Errorf("no %s: %v", newRoot, err)
 	}
 	// Again: the folder is there already.
-	if err := (&linuxSystem{}).mountRoot("vdb"); !errors.Is(err, os.ErrNotExist) {
+	if err := (&linuxSystem{}).mountRoot("dm-0"); !errors.Is(err, syscall.EINVAL) {
 		t.Fatalf("second mountRoot = %v", err)
 	}
 	swap(t, &newRoot, filepath.Join(dir, "newroot", "a", "b"))
-	if err := (&linuxSystem{}).mountRoot("vda"); err == nil || errors.Is(err, os.ErrExist) {
+	if err := (&linuxSystem{}).mountRoot("dm-0"); err == nil || errors.Is(err, os.ErrExist) {
 		t.Fatalf("mountRoot with no parent folder = %v", err)
 	}
 }
 
-func TestWriteFile(t *testing.T) {
-	dir := t.TempDir()
-	swap(t, &newRoot, dir)
-	s := &linuxSystem{}
-	// The image's own file by that name is a symbolic link: replaced, not
-	// followed.
-	outside := filepath.Join(t.TempDir(), "outside")
-	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(dir, "etc", "toolboxd.env")); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.writeFile("/etc/toolboxd.env", []byte("A=1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	fi, err := os.Lstat(filepath.Join(dir, "etc", "toolboxd.env"))
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("written file: %v, %v", fi, err)
-	}
-	if raw, _ := os.ReadFile(outside); string(raw) != "keep" {
-		t.Errorf("the link's target was written: %q", raw)
-	}
-	// A folder the image lacks is made.
-	if err := s.writeFile("/new/dir/f", []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("a parent that is a file", func(t *testing.T) {
-		if err := s.writeFile("/etc/toolboxd.env/x", nil, 0o600); err == nil {
-			t.Fatal("wrote under a file")
-		}
+func TestOpenDrive(t *testing.T) {
+	var name string
+	var flags int
+	swap(t, &sysOpenFile, func(n string, f int, _ os.FileMode) (*os.File, error) {
+		name, flags = n, f
+		return nil, syscall.ENOENT
 	})
-	t.Run("the old file cannot be removed", func(t *testing.T) {
-		swap(t, &sysRemove, func(string) error { return syscall.EBUSY })
-		if err := s.writeFile("/etc/toolboxd.env", nil, 0o600); !errors.Is(err, syscall.EBUSY) {
-			t.Fatalf("writeFile = %v", err)
-		}
-	})
-	t.Run("the file cannot be made", func(t *testing.T) {
-		swap(t, &sysOpenFile, func(name string, flag int, perm os.FileMode) (*os.File, error) {
-			if flag&syscall.O_NOFOLLOW == 0 || flag&os.O_EXCL == 0 {
-				t.Errorf("opened %s with %#x: want O_EXCL and O_NOFOLLOW", name, flag)
+	if _, err := (&linuxSystem{}).openDrive("vdb"); !errors.Is(err, os.ErrNotExist) || name != "/dev/vdb" || flags&(os.O_WRONLY|os.O_RDWR) != 0 {
+		t.Fatalf("openDrive = %v, opened %s with %#x (want read-only)", err, name, flags)
+	}
+}
+
+func TestDiskSectors(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		err  error
+		want uint64
+		bad  bool
+	}{{"2097152\n", nil, 2097152, false}, {"", syscall.ENOENT, 0, true}, {"lots\n", nil, 0, true}} {
+		swap(t, &sysReadFile, func(name string) ([]byte, error) {
+			if name != "/sys/block/vda/size" {
+				t.Errorf("read %s", name)
 			}
-			return nil, syscall.EROFS
+			return []byte(tc.raw), tc.err
 		})
-		if err := s.writeFile("/etc/toolboxd.env", nil, 0o600); !errors.Is(err, syscall.EROFS) {
-			t.Fatalf("writeFile = %v", err)
+		got, err := (&linuxSystem{}).diskSectors("vda")
+		if got != tc.want || (err != nil) != tc.bad {
+			t.Errorf("%q: %d, %v", tc.raw, got, err)
+		}
+	}
+}
+
+// cryptDisk: create, load the table, resume, then wait for the node; the
+// buffer that held the key is zeros afterwards; a failure after the create
+// removes the device.
+func TestCryptDisk(t *testing.T) {
+	key := make([]byte, 64)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	run := func(t *testing.T, fail map[uintptr]syscall.Errno, statErr error) (string, error, []string, [][]byte) {
+		t.Helper()
+		var cmds []string
+		var bufs [][]byte
+		swap(t, &sysOpenFile, func(name string, _ int, _ os.FileMode) (*os.File, error) {
+			if name != "/dev/mapper/control" {
+				t.Errorf("opened %s", name)
+			}
+			return tempFile(t), nil
+		})
+		names := map[uintptr]string{dmDevCreate: "create", dmTableLoad: "load", dmDevSuspend: "resume", dmDevRemove: "remove"}
+		swap(t, &dmIoctl, func(_, cmd uintptr, b []byte) syscall.Errno {
+			cmds = append(cmds, names[cmd])
+			bufs = append(bufs, b)
+			if cmd == dmDevCreate {
+				binary.NativeEndian.PutUint64(b[40:], 253<<8|3) // dm-3
+			}
+			if cmd == dmTableLoad && !strings.Contains(string(b), "aes-xts-plain64 0102") {
+				t.Errorf("the table holds no key: %q", b[312+40:])
+			}
+			return fail[cmd]
+		})
+		swap(t, &sysStat, func(string) (os.FileInfo, error) { return nil, statErr })
+		swap(t, &sysSleep, func(time.Duration) {})
+		name, err := (&linuxSystem{}).cryptDisk("vda", 2097152, key)
+		return name, err, cmds, bufs
+	}
+	name, err, cmds, bufs := run(t, nil, nil)
+	if err != nil || name != "dm-3" || strings.Join(cmds, ",") != "create,load,resume" {
+		t.Fatalf("cryptDisk = %q, %v (%v)", name, err, cmds)
+	}
+	for _, c := range bufs[1][312:] {
+		if c != 0 {
+			t.Fatal("the table buffer still holds the key")
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		fail  map[uintptr]syscall.Errno
+		stat  error
+		cmds  string
+		error string
+	}{
+		{"the create fails", map[uintptr]syscall.Errno{dmDevCreate: syscall.EBUSY}, nil, "create", "create aerolvm-disk: device or resource busy"},
+		{"the table is refused", map[uintptr]syscall.Errno{dmTableLoad: syscall.EINVAL}, nil, "create,load,remove", "load the table: invalid argument"},
+		{"the resume fails", map[uintptr]syscall.Errno{dmDevSuspend: syscall.EIO}, nil, "create,load,resume,remove", "resume: input/output error"},
+		{"the node never appears", nil, syscall.ENOENT, "create,load,resume", "no /dev/dm-3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err, cmds, _ := run(t, tc.fail, tc.stat)
+			if err == nil || !strings.Contains(err.Error(), tc.error) || strings.Join(cmds, ",") != tc.cmds {
+				t.Fatalf("cryptDisk = %v (%v), want %q (%s)", err, cmds, tc.error, tc.cmds)
+			}
+		})
+	}
+	t.Run("no control device", func(t *testing.T) {
+		swap(t, &sysOpenFile, func(string, int, os.FileMode) (*os.File, error) { return nil, syscall.ENOENT })
+		if _, err := (&linuxSystem{}).cryptDisk("vda", 8, key); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("cryptDisk = %v", err)
 		}
 	})
-	t.Run("the write fails", func(t *testing.T) {
-		swap(t, &sysOpenFile, func(name string, flag int, perm os.FileMode) (*os.File, error) {
-			return os.Open(outside) // read-only: the write fails
-		})
-		if err := s.writeFile("/etc/toolboxd.env", []byte("x"), 0o600); err == nil {
-			t.Fatal("writeFile succeeded on a read-only file")
+	t.Run("a short key", func(t *testing.T) {
+		if _, err := (&linuxSystem{}).cryptDisk("vda", 8, key[:8]); err == nil {
+			t.Fatal("took a short key")
 		}
 	})
+}
+
+func TestMkfs(t *testing.T) {
+	var got []string
+	var cmd *exec.Cmd
+	swap(t, &sysCommand, func(name string, args ...string) *exec.Cmd {
+		got = append([]string{name}, args...)
+		cmd = exec.Command("sh", "-c", "exit 3")
+		return cmd
+	})
+	err := (&linuxSystem{log: io.Discard}).mkfs("dm-0")
+	want := "/lib/ld-linux-x86-64.so.2 --library-path /lib /sbin/mke2fs -t ext4 -q -F -m 0 -E nodiscard,lazy_itable_init=1,lazy_journal_init=1 /dev/dm-0"
+	if strings.Join(got, " ") != want {
+		t.Errorf("ran %v\nwant %s", got, want)
+	}
+	if strings.Join(cmd.Env, " ") != "MKE2FS_CONFFILE=/etc/mke2fs.conf PATH=/sbin" {
+		t.Errorf("env %v", cmd.Env)
+	}
+	if err == nil || !strings.Contains(err.Error(), "exit status 3") {
+		t.Fatalf("mkfs = %v, want the tool's exit status", err)
+	}
 }
 
 func TestSwitchRoot(t *testing.T) {
@@ -411,11 +480,12 @@ func TestSwitchRoot(t *testing.T) {
 	var calls []string
 	fail := map[string]error{}
 	swap(t, &sysMount, func(source, target, fstype string, flags uintptr, data string) error {
-		if flags != syscall.MS_MOVE {
-			t.Errorf("mount %s on %s with %#x, want MS_MOVE", source, target, flags)
+		if flags == syscall.MS_MOVE {
+			calls = append(calls, "move "+source+" "+target)
+			return fail["move "+source]
 		}
-		calls = append(calls, "move "+source+" "+target)
-		return fail["move "+source]
+		calls = append(calls, "mount "+fstype+" "+target+" "+data)
+		return syscall.EBUSY // best effort: ignored
 	})
 	swap(t, &sysUnmount, func(target string, flags int) error {
 		if flags != syscall.MNT_DETACH {
@@ -424,20 +494,30 @@ func TestSwitchRoot(t *testing.T) {
 		calls = append(calls, "umount "+target)
 		return syscall.EINVAL // ignored
 	})
-	swap(t, &sysRemove, func(name string) error { calls = append(calls, "rm "+name); return nil })
+	removed := 0
+	swap(t, &sysRemove, func(name string) error { removed++; return nil })
 	swap(t, &sysChdir, func(path string) error { calls = append(calls, "cd "+path); return fail["cd "+path] })
 	swap(t, &sysChroot, func(path string) error { calls = append(calls, "chroot "+path); return fail["chroot"] })
+	var made []string
+	swap(t, &sysMkdirAll, func(path string, _ os.FileMode) error { made = append(made, path); return nil })
 	if err := (&linuxSystem{}).switchRoot(); err != nil {
 		t.Fatal(err)
 	}
-	want := "move /dev " + dir + "/dev,umount /proc,umount /sys,rm /init,cd " + dir + ",move . /,chroot .,cd /"
+	want := "move /dev " + dir + "/dev,umount /proc,umount /sys,cd " + dir + ",move . /,chroot .,cd /," +
+		"mount proc /proc ,mount sysfs /sys ,mount tmpfs /tmp ,mount devpts /dev/pts newinstance,ptmxmode=0666,mode=0620,gid=5"
 	if got := strings.Join(calls, ","); got != want {
 		t.Errorf("calls\n got %s\nwant %s", got, want)
+	}
+	if removed != len(initrdFiles) || initrdFiles[0] != "/init" {
+		t.Errorf("removed %d of the initramfs's %d files", removed, len(initrdFiles))
+	}
+	if strings.Join(made, " ") != "/proc /sys /tmp /dev/pts" {
+		t.Errorf("made %v", made)
 	}
 	if fi, err := os.Stat(filepath.Join(dir, "dev")); err != nil || !fi.IsDir() {
 		t.Errorf("no dev folder in the new root: %v", err)
 	}
-	for _, step := range []string{"move /dev", "cd " + dir, "move .", "chroot"} {
+	for _, step := range []string{"move /dev", "cd " + dir, "move .", "chroot", "cd /"} {
 		t.Run("fails at "+step, func(t *testing.T) {
 			calls, fail = nil, map[string]error{step: syscall.EINVAL}
 			if err := (&linuxSystem{}).switchRoot(); !errors.Is(err, syscall.EINVAL) {

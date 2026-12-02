@@ -36,7 +36,10 @@ func TestOtherSystem(t *testing.T) {
 	}
 	for name, err := range map[string]error{
 		"mountRoot":  s.mountRoot("vda"),
-		"writeFile":  s.writeFile("/etc/x", nil, 0o600),
+		"mkfs":       s.mkfs("dm-0"),
+		"openDrive":  second(s.openDrive("vdb")),
+		"sectors":    second(s.diskSectors("vda")),
+		"cryptDisk":  second(s.cryptDisk("vda", 8, nil)),
 		"switchRoot": s.switchRoot(),
 		"exec":       s.exec("/bin/true", nil, nil),
 	} {
@@ -45,3 +48,5 @@ func TestOtherSystem(t *testing.T) {
 		}
 	}
 }
+
+func second[T any](_ T, err error) error { return err }
