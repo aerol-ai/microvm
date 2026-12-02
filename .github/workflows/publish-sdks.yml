@@ -141,10 +141,14 @@ jobs:
       # .npmrc, and any _authToken makes npm skip OIDC trusted publishing
       # (actions/setup-node#1551). Publish then sends the classic token,
       # and npm answers EOTP because this job cannot enter an authenticator code.
+      #
+      # Node 24.23.0 ships npm 11.21.3, which can publish with OIDC (npm
+      # 11.5.1 and later can). The exact Node version pins that npm, so
+      # nothing else is installed to publish.
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 22
+          node-version: 24.23.0
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
 
@@ -188,18 +192,14 @@ jobs:
         run: |
           # Publish through GitHub OIDC trusted publishing. A classic npm
           # token cannot satisfy publish 2FA, so the registry returns EOTP.
-          #
-          # Node 22 ships npm older than 11.5.1, the first release that
-          # exchanges ACTIONS_ID_TOKEN_REQUEST_*. Install 11.21.0 from the
-          # lockfile in .github/npm-cli. `npm ci` checks those integrity hashes
-          # and its postinstall replaces the vulnerable copies npm bundles;
-          # .github/npm-cli/package.json lists them.
+          # It needs npm 11.5.1 or later, the first release that exchanges
+          # ACTIONS_ID_TOKEN_REQUEST_*; the npm that ships with Node 24.23.0
+          # is 11.21.3. The check below refuses an older one.
           #
           # Refuse to publish if a classic token is still configured. Any
           # _authToken entry, including one that expands empty, makes npm
           # skip OIDC (actions/setup-node#1551).
-          npm ci --prefix "$GITHUB_WORKSPACE/.github/npm-cli"
-          npm_bin="$GITHUB_WORKSPACE/.github/npm-cli/node_modules/.bin/npm"
+          npm_bin="npm"
           npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
           if [[ -f "$npmrc" ]]; then
             sed -i -E '/_authToken/d' "$npmrc"
