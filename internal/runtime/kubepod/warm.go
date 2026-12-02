@@ -7,9 +7,12 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/podtrust"
 	"github.com/aerol-ai/microvm/internal/pool/kubepodpool"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
@@ -206,6 +209,10 @@ func (d *Driver) warmSkipReason(req models.CreateSandboxRequest) string {
 		// The fence's second half is the pod's name (the API server keeps
 		// one pod per sandbox ID, plan D17); a parked pod has the pool's.
 		return "fenced"
+	case req.ShouldRecreateOnFailover():
+		// Single-node: no fence, but the pod carries the failover
+		// annotation a parked pod lacks, so no parked pod is its pod.
+		return "failover_recreate"
 	case len(req.ContainerCommand) > 0:
 		// toolboxd starts the pod's own args; a parked pod has none.
 		return "command"
@@ -275,9 +282,7 @@ func (d *Driver) tryWarm(ctx context.Context, req models.CreateSandboxRequest, w
 	}
 	if err != nil {
 		sbruntime.NotifyReleasingAddress(ctx, c.ip)
-		d.undo(ctx, c.name, c.uid, true)
-		d.dropClaim(c.name)
-		pool.ReleasePark(slot.ID)
+		d.unclaim(ctx, pool, slot, c)
 		timing.RecordStageDesc("kubepod_pool", time.Since(start), "adopt_failed")
 		return nil, true, err
 	}
@@ -313,6 +318,9 @@ func (d *Driver) claim(ctx context.Context, slot *kubepodpool.ParkedSlot, want *
 		live.Status == nil || live.Status.Phase != PhaseRunning || live.Status.PodIP != pp.ip {
 		return nil, fmt.Errorf("kubepod: parked pod %s no longer runs where it was parked", name)
 	}
+	if err := d.claimCheck(ctx, name, pp.uid, pp.ip); err != nil {
+		return nil, err
+	}
 	kept := claimedSpec(want, name)
 	d.warmMu.Lock()
 	if _, taken := d.claimed[sandboxID]; taken || d.parked[name] != pp {
@@ -329,6 +337,87 @@ func (d *Driver) claim(ctx context.Context, slot *kubepodpool.ParkedSlot, want *
 	}
 	pod := &Pod{Metadata: ObjectMeta{Name: name, UID: pp.uid, Namespace: d.cfg.Namespace}, Spec: kept.Spec}
 	return &warmClaim{name: name, uid: pp.uid, ip: pp.ip, pod: pod, live: live}, nil
+}
+
+// unclaim undoes a claim whose attach or adopt failed, as a cold create's
+// undo does, and returns once the pod is gone: the claim and its kept spec
+// are forgotten, and the pod is removed by its UID. Its capacity is given
+// back only once it is gone; a delete that does not land is the pool's to
+// retry, holding the reservation until then (and the sweep's).
+func (d *Driver) unclaim(ctx context.Context, pool WarmPool, slot *kubepodpool.ParkedSlot, c *warmClaim) {
+	d.forget(c.name)
+	d.dropClaim(c.name)
+	tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.undoWait)
+	defer cancel()
+	if err := d.WarmSpawner().DestroyParked(tctx, slot); err != nil {
+		d.logger.Warn("kubepod: the pod of a failed claim is not gone yet; the pool retries its delete", "pod", c.name, "error", err)
+		pool.RetainFailedDestroy(slot, err)
+		return
+	}
+	pool.ReleasePark(slot.ID)
+}
+
+// freshHandshake is claimCheck: a call over the parked pod's pinned link
+// on a new connection, so it is the worker's certificate now that the pod
+// checks. A parked pod made before the worker CA or certificate changed
+// fails here, before the claim reports its address, and the create goes
+// cold instead of failing at the adopt.
+func (d *Driver) freshHandshake(ctx context.Context, name, uid, ip string) error {
+	l, err := d.link(ctx, name, uid, ip)
+	if err != nil {
+		return err
+	}
+	l.client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, linkDialTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.base+podtrust.IdentityPath, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := l.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("kubepod: parked pod %s: %w", name, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxIdentityBytes))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("kubepod: parked pod %s answered %d", name, resp.StatusCode)
+	}
+	return nil
+}
+
+// beginCreate marks a create of id as running; false when one already is.
+func (d *Driver) beginCreate(id string) bool {
+	d.warmMu.Lock()
+	defer d.warmMu.Unlock()
+	if d.creating[id] {
+		return false
+	}
+	d.creating[id] = true
+	return true
+}
+
+func (d *Driver) endCreate(id string) {
+	d.warmMu.Lock()
+	defer d.warmMu.Unlock()
+	delete(d.creating, id)
+}
+
+// parkedGone drops a parked pod the watch saw end or go (evicted, deleted,
+// its node lost): no full Sync lists its address again, so a pod the
+// cluster gives that address next is never shut by a parked entry that
+// outlived its pod (review of #1557). The slot stays in the pool until a
+// create, a reap or a trim finds it dead (parkHandle.Alive); the sweep
+// removes the pod if it is still there.
+func (d *Driver) parkedGone(name, uid string) {
+	if !isParkName(name) {
+		return
+	}
+	d.warmMu.Lock()
+	defer d.warmMu.Unlock()
+	if pp := d.parked[name]; pp != nil && pp.uid == uid {
+		delete(d.parked, name)
+	}
 }
 
 // claimedSpec is the kept spec of a claimed pool pod: the pod the create
@@ -407,21 +496,24 @@ func (d *Driver) ParkedAddresses() []sbruntime.ParkedAddress {
 	return out
 }
 
-// AddressHolders maps each address a running pod of this worker's holds to
-// that pod's name, from the watch's view; false when there is no live view.
-// The service drops a stored sandbox from the gateway's Sync, and refuses
-// it an attach, when another pod holds its address now: a stale row (its
-// pod ended, the event lost) must not take over a reused address (review
-// of #1553).
-func (d *Driver) AddressHolders() (map[string]string, bool) {
+// AddressHolders maps each address the pods of this worker's hold to those
+// pods' names, from the watch's view; false when there is no live view. A
+// pod holds its address from the moment it has one until it ends,
+// terminating ones included, and during a fast reuse an address has two
+// holders: every one is listed. The service drops a stored sandbox from
+// the gateway's Sync, and refuses it an attach, when no holder of its
+// address is its own pod (a stale row: its pod ended, the event lost,
+// review of #1553), and a parked pod's shut entry likewise (review of
+// #1557).
+func (d *Driver) AddressHolders() (map[string][]string, bool) {
 	pods, live := d.cache.all()
 	if !live {
 		return nil, false
 	}
-	out := make(map[string]string, len(pods))
+	out := make(map[string][]string, len(pods))
 	for _, p := range pods {
-		if d.owns(p) && p.Status != nil && p.Status.Phase == PhaseRunning && p.Status.PodIP != "" {
-			out[p.Status.PodIP] = p.Metadata.Name
+		if d.owns(p) && p.Status != nil && p.Status.PodIP != "" && !ended(p) {
+			out[p.Status.PodIP] = append(out[p.Status.PodIP], p.Metadata.Name)
 		}
 	}
 	return out, true

@@ -227,11 +227,12 @@ loadKubepodPool), refused here first. */}}
 {{- end }}
 {{- end }}
 {{- range $k := list "idleTTL" "refillInterval" }}
-{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$" (toString (index $wp $k))) }}
+{{- /* Go's time.ParseDuration, which sandboxd reads them with: a bare 0 too. */}}
+{{- if not (regexMatch "^(0|([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+)$" (toString (index $wp $k))) }}
 {{- fail (printf "podMode.warmPool.%s %q is not a duration sandboxd reads in pod mode, such as 5s." $k (toString (index $wp $k))) }}
 {{- end }}
 {{- end }}
-{{- if regexMatch "^(0+(\\.0+)?(ns|us|ms|s|m|h))+$" (toString $wp.refillInterval) }}
+{{- if regexMatch "^(0|(0+(\\.0+)?(ns|us|ms|s|m|h))+)$" (toString $wp.refillInterval) }}
 {{- fail "podMode.warmPool.refillInterval must be above zero (pod mode)." }}
 {{- end }}
 {{- if not (kindIs "slice" ($wp.images | default list)) }}

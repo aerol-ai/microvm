@@ -80,6 +80,11 @@ type podCache struct {
 	// that is held while this cache is called (the driver's warmMu is a
 	// leaf).
 	idOf func(*Pod) (string, bool)
+	// ended is told of each pod the view sees end or go (its sandbox
+	// container terminated, or the pod deleted, replaced or missing from a
+	// new list), so the driver drops a parked pod Kubernetes removed on
+	// its own (warm.go parkedGone). Called under mu, like idOf.
+	ended func(name, uid string)
 }
 
 type podRun struct {
@@ -230,6 +235,7 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 	}
 	if t := cs.State.Terminated; t != nil && !run.ended {
 		run.started, run.ended = true, true
+		c.endedLocked(p)
 		if emit {
 			if t.Reason == "OOMKilled" {
 				c.publishFor(p, "oom", 0, t.FinishedAt)
@@ -252,6 +258,7 @@ func (c *podCache) observeLocked(p *Pod, emit bool) {
 // sandbox's current run (internal/service/run_starts.go): it would stop
 // the newer one.
 func (c *podCache) removedLocked(p *Pod, newer bool) {
+	c.endedLocked(p)
 	uid := p.Metadata.UID
 	if run := c.runs[uid]; run != nil && run.started && !run.ended && !newer {
 		c.publishFor(p, "die", ExitLost, deleteAskedAt(p))
@@ -298,6 +305,13 @@ func sandboxStatus(p *Pod) *ContainerStatus {
 		}
 	}
 	return nil
+}
+
+// endedLocked tells ended, if set, that p ended or went. Callers hold mu.
+func (c *podCache) endedLocked(p *Pod) {
+	if c.ended != nil {
+		c.ended(p.Metadata.Name, p.Metadata.UID)
+	}
 }
 
 // publishFor publishes an event of p's sandbox, and nothing for a parked

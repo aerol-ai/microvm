@@ -180,9 +180,15 @@ type Driver struct {
 	parked  map[string]*parkedPod
 	claims  map[string]string
 	claimed map[string]string
-	// parkProve proves a newly parked pod (link); tests that run no
-	// toolboxd replace it.
-	parkProve func(ctx context.Context, name, uid, ip string) error
+	// parkProve proves a newly parked pod (link), and claimCheck makes a
+	// fresh handshake to a parked pod before a claim reports its address;
+	// tests that run no toolboxd replace them.
+	parkProve  func(ctx context.Context, name, uid, ip string) error
+	claimCheck func(ctx context.Context, name, uid, ip string) error
+	// creating is the sandbox IDs a Create of this driver is running for
+	// (guarded by warmMu): a second, concurrent create of one ID is a
+	// duplicate, whichever path the first took.
+	creating map[string]bool
 }
 
 var _ sbruntime.Runtime = (*Driver)(nil)
@@ -307,15 +313,18 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 		parked:     map[string]*parkedPod{},
 		claims:     map[string]string{},
 		claimed:    map[string]string{},
+		creating:   map[string]bool{},
 	}
 	d.handOverFn = d.handOver
 	d.parkProve = func(ctx context.Context, name, uid, ip string) error {
 		_, err := d.link(ctx, name, uid, ip)
 		return err
 	}
+	d.claimCheck = d.freshHandshake
 	// The watch's events name the sandbox a pod serves, and none for a
 	// parked pod (warm.go).
 	d.cache.idOf = d.sandboxOf
+	d.cache.ended = d.parkedGone
 	if err := d.loadClaims(); err != nil {
 		return nil, err
 	}
@@ -410,6 +419,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if len(hostMounts) > 0 {
 		return nil, ErrHostMountsNotSupported
 	}
+	// One create of an ID at a time in this driver. The service holds a
+	// create lease per ID, but a warm claim gives the sandbox a pod with
+	// another name, so the API server's one-pod-per-name no longer catches
+	// a duplicate that got past it.
+	if !d.beginCreate(sandboxID) {
+		return nil, fmt.Errorf("%w: a create of sandbox %s is already running on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID)
+	}
+	defer d.endCreate(sandboxID)
 	if claimed := d.podFor(sandboxID); isParkName(claimed) {
 		// A warm claim already gave this sandbox a pod here.
 		return nil, fmt.Errorf("%w: sandbox %s already has pod %s on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID, claimed)

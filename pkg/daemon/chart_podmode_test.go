@@ -527,6 +527,7 @@ func podRefusals() []podRefusal {
 		{name: "warm pool images not whole", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.maxImages=1.5"}, names: "podMode.warmPool.maxImages"},
 		{name: "warm pool idle time sandboxd cannot read", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.idleTTL=soon"}, names: "podMode.warmPool.idleTTL"},
 		{name: "warm pool refill never", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.refillInterval=0s"}, names: "podMode.warmPool.refillInterval"},
+		{name: "warm pool refill never, no unit", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.refillInterval=0"}, names: "podMode.warmPool.refillInterval"},
 		{name: "warm pool images not a list", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.images=a"}, names: "podMode.warmPool.images"},
 		{name: "warm pool image with a comma", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.images[0]=a\\,b"}, names: "podMode.warmPool.images"},
 	}
@@ -1005,5 +1006,16 @@ func TestChartPodModeWarmPool(t *testing.T) {
 	}
 	if cfg, err = podEnvLoad(t, out, nil); err != nil || cfg.Kubepod.Pool.Depth != 2 || cfg.Kubepod.Pool.MaxImages != 8 || len(cfg.Kubepod.Pool.Images) != 0 {
 		t.Fatalf("chart defaults: pool %+v, %v", cfg.Kubepod.Pool, err)
+	}
+	// An idle time of 0 (never), written as Go reads it, with or without a
+	// unit: the chart takes what sandboxd takes.
+	for _, v := range []string{"0", "0s"} {
+		out, err = renderChart(helm, append(slices.Clone(podFlags), "--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.idleTTL="+v)...)
+		if err != nil {
+			t.Fatalf("idleTTL=%s: %v", v, err)
+		}
+		if cfg, err = podEnvLoad(t, out, nil); err != nil || cfg.Kubepod.Pool.IdleTTL != 0 {
+			t.Fatalf("idleTTL=%s: pool %+v, %v", v, cfg.Kubepod.Pool, err)
+		}
 	}
 }

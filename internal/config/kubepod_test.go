@@ -217,6 +217,14 @@ func TestLoadKubepodPool(t *testing.T) {
 			t.Fatalf("Pool = %+v, %v; want %+v", cfg.Kubepod.Pool, err, want)
 		}
 	})
+	t.Run("an idle time of 0, with no unit", func(t *testing.T) {
+		podModeEnv(t)
+		t.Setenv("SB_KUBEPOD_POOL_ENABLED", "true")
+		t.Setenv("SB_KUBEPOD_POOL_IDLE_TTL", "0")
+		if cfg, err := Load(); err != nil || cfg.Kubepod.Pool.IdleTTL != 0 {
+			t.Fatalf("Pool = %+v, %v", cfg.Kubepod.Pool, err)
+		}
+	})
 	for env, v := range map[string]string{
 		"SB_KUBEPOD_POOL_ENABLED":         "yes please",
 		"SB_KUBEPOD_POOL_DEPTH":           "0",

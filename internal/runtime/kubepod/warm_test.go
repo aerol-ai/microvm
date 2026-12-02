@@ -78,6 +78,7 @@ func warmDriver(t *testing.T, f *fakeAPI, edit func(*Config)) (*Driver, *kubepod
 	gw := &recParkGW{}
 	d.SetWarmPool(pool, gw)
 	d.parkProve = func(context.Context, string, string, string) error { return nil }
+	d.claimCheck = func(context.Context, string, string, string) error { return nil }
 	return d, pool, gw
 }
 
@@ -753,7 +754,7 @@ func TestAddressHolders(t *testing.T) {
 	}
 	st := mustCreate(t, d)
 	startWatch(t, d)
-	waitFor(t, func() bool { m, _ := d.AddressHolders(); return m[st.ContainerIP] == testID })
+	waitFor(t, func() bool { m, _ := d.AddressHolders(); return slices.Equal(m[st.ContainerIP], []string{testID}) })
 }
 
 // The default runtime and the pool's absence.

@@ -92,7 +92,7 @@ In pod mode, egress rules work for programs that use the proxy: most HTTP client
 
 A cold pod-mode create makes a pod and waits for Kubernetes to schedule and start it: about 2 seconds on kind, more on a real cluster. The warm pool makes those pods ahead of time. Each parked pod is the pod a create would get, with the agent inside waiting. When a create matches one, the worker hands that pod the sandbox's token and env over its pinned mTLS link, and the agent starts the sandbox. The create makes no Kubernetes call at all.
 
-A parked pod serves a create only when it is exactly the pod that create would make: the same image, runtime and size, no `container_command`, and not `failover.policy: recreate` in cluster mode. Any other create makes its own pod, and the server logs why (`aerolvm_kubepod_warm_skips_total` counts each reason). A create of an image or size the pool does not have yet makes its own pod too, and the pool learns it for next time.
+A parked pod serves a create only when it is exactly the pod that create would make: the same image, runtime and size, no `container_command`, and not `failover.policy: recreate`. Any other create makes its own pod, and the server logs why (`aerolvm_kubepod_warm_skips_total` counts each reason). A create of an image or size the pool does not have yet makes its own pod too, and the pool learns it for next time.
 
 What a claim does, in order:
 
@@ -104,7 +104,9 @@ Know this about warm sandboxes:
 
 - The pod keeps the pool's name (`aerolvm-park-...`) and its `aerolvm.io/warm-pool` label for its life, because a claim writes nothing to Kubernetes. The sandbox's `container_id` names its pod. The pod's hostname is that name too, not the sandbox ID.
 - Each parked pod is a real pod. It holds its CPU, memory and disk in the cluster, and counts against the worker's capacity until a create uses it. A create that does not fit takes the space of parked pods first.
-- A restarted worker removes the parked pods of the one before, and parks its own.
+- A restarted worker removes the parked pods of the one before, and parks its own. A parked pod that Kubernetes removes (evicted, say) is dropped, and a create finds the next one.
+- A parked pod runs the image its tag named when the pod was made. If a tag moves (`latest`, say) and every create must get the new image, give the image by digest (`image@sha256:...`), or turn the pool off for it.
+- A `failover.policy: recreate` create never takes a parked pod: its pod is made for it.
 - Metrics: `aerolvm_kubepod_pool_hits_total`, `_misses_total`, `_refills_total`, `_orphans_total`, `_spawn_fails_total`, the `_parked` gauge, and `aerolvm_kubepod_pool_swept_total` for parked pods removed after a restart.
 
 ## API Service (single mode)

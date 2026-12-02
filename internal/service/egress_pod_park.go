@@ -18,17 +18,20 @@ package service
 // egress_early.go). So a parked pod's address is never unknown to the
 // gateway, nor another sandbox's, while it waits.
 //
-// A stale store row (its pod ended, the end event lost) must not take an
-// address over either (review of #1553): a stored pod sandbox whose
-// address another pod of this worker holds now, in the driver's live view,
-// is left out of a full Sync and refused an attach (podAddressTaken).
-// Reconcile settles the row.
+// A stale entry must not take an address over in a full Sync either. A
+// stored pod sandbox (its pod ended, the end event lost; review of #1553)
+// or a parked pod (removed by Kubernetes before the driver saw it; review
+// of #1557) whose address is held, in the driver's live view, only by
+// other pods is left out; a stale row is refused an attach too
+// (podAddressTaken). Reconcile settles the row; the driver drops the
+// parked pod.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/aerol-ai/microvm/internal/egress"
 	"github.com/aerol-ai/microvm/internal/runtime"
@@ -39,9 +42,9 @@ import (
 type podAddressView interface {
 	// ParkedAddresses is the warm pool's parked pods with an address.
 	ParkedAddresses() []runtime.ParkedAddress
-	// AddressHolders maps each address a running pod holds to the pod's
-	// name; false with no live view of the pods.
-	AddressHolders() (map[string]string, bool)
+	// AddressHolders maps each address to the names of the pods that hold
+	// it (two during a fast reuse); false with no live view of the pods.
+	AddressHolders() (map[string][]string, bool)
 }
 
 func (s *Service) podAddresses() podAddressView {
@@ -96,24 +99,33 @@ func (s *Service) DetachParked(ctx context.Context, name, ip string) {
 	}
 }
 
-// parkedEgressSpecs is every parked pod's shut entry, for a full Sync.
-func (s *Service) parkedEgressSpecs() []egress.Spec {
+// parkedEgressSpecs is every parked pod's shut entry, for a full Sync,
+// leaving out one whose address only other pods hold now (holders, the
+// driver's live view; nil: unknown, and none is left out).
+func (s *Service) parkedEgressSpecs(holders map[string][]string) []egress.Spec {
 	v := s.podAddresses()
 	if v == nil {
 		return nil
 	}
 	var out []egress.Spec
 	for _, p := range v.ParkedAddresses() {
-		if addr, err := netip.ParseAddr(p.IP); err == nil {
-			out = append(out, egress.Spec{ID: p.ID, IP: addr, Blocked: egress.BlockAll})
+		addr, err := netip.ParseAddr(p.IP)
+		if err != nil {
+			continue
 		}
+		if heldByOthers(holders, p.IP, p.ID) {
+			s.logger.Warn("egress: a parked pod's address is another pod's now; its shut entry is left out of the gateway's state",
+				"pod", p.ID, "ip", p.IP, "holders", holders[p.IP])
+			continue
+		}
+		out = append(out, egress.Spec{ID: p.ID, IP: addr, Blocked: egress.BlockAll})
 	}
 	return out
 }
 
 // podAddressHolders is the driver's live map of addresses to pods, nil
 // when there is none (no pod gateway, or no live view).
-func (s *Service) podAddressHolders() map[string]string {
+func (s *Service) podAddressHolders() map[string][]string {
 	v := s.podAddresses()
 	if v == nil {
 		return nil
@@ -128,13 +140,22 @@ func (s *Service) podAddressHolders() map[string]string {
 // errPodAddressTaken: a stored pod sandbox's address is another pod's now.
 var errPodAddressTaken = errors.New("egress: another pod holds this sandbox's address now; its pod is gone")
 
-// podAddressTaken reports a stored pod sandbox whose address another pod
-// of this worker holds, in holders (nil: unknown, and no). A row with no
-// container yet (a create's early attach) is never taken.
-func podAddressTaken(sb *models.Sandbox, holders map[string]string) bool {
-	if holders == nil || !isPodSandbox(sb) || sb.ContainerID == "" || sb.ContainerIP == "" {
+// podAddressTaken reports a stored pod sandbox whose address only other
+// pods of this worker hold, in holders (nil: unknown, and no). A row with
+// no container yet (a create's early attach) is never taken, nor one whose
+// own pod is among the holders (during a fast reuse an address has two).
+func podAddressTaken(sb *models.Sandbox, holders map[string][]string) bool {
+	if !isPodSandbox(sb) || sb.ContainerID == "" {
 		return false
 	}
-	holder, ok := holders[sb.ContainerIP]
-	return ok && holder != sb.ContainerID
+	return heldByOthers(holders, sb.ContainerIP, sb.ContainerID)
+}
+
+// heldByOthers reports whether ip has holders and own is not one of them.
+func heldByOthers(holders map[string][]string, ip, own string) bool {
+	if holders == nil || ip == "" {
+		return false
+	}
+	held := holders[ip]
+	return len(held) > 0 && !slices.Contains(held, own)
 }

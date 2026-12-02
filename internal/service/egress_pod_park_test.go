@@ -19,7 +19,7 @@ type warmPodDriver struct {
 	*gatewayPodDriver
 	vmu     sync.Mutex
 	parked  []runtime.ParkedAddress
-	holders map[string]string // nil: no live view
+	holders map[string][]string // nil: no live view
 }
 
 func (w *warmPodDriver) ParkedAddresses() []runtime.ParkedAddress {
@@ -28,7 +28,7 @@ func (w *warmPodDriver) ParkedAddresses() []runtime.ParkedAddress {
 	return append([]runtime.ParkedAddress(nil), w.parked...)
 }
 
-func (w *warmPodDriver) AddressHolders() (map[string]string, bool) {
+func (w *warmPodDriver) AddressHolders() (map[string][]string, bool) {
 	w.vmu.Lock()
 	defer w.vmu.Unlock()
 	return w.holders, w.holders != nil
@@ -122,7 +122,7 @@ func TestDetachParked(t *testing.T) {
 		t.Fatalf("AttachParked with no pod gateway = %v", err)
 	}
 	off.DetachParked(ctx, parkedName, ip)
-	if off.parkedEgressSpecs() != nil || off.podAddressHolders() != nil {
+	if off.parkedEgressSpecs(nil) != nil || off.podAddressHolders() != nil {
 		t.Fatal("no pod gateway, yet a view")
 	}
 }
@@ -148,7 +148,7 @@ func TestStaleRowNeverTakesAReusedAddress(t *testing.T) {
 		t.Fatalf("no view: %+v", src)
 	}
 	// Its own pod is the holder: still in.
-	pod.view(func(w *warmPodDriver) { w.holders = map[string]string{ip: row.ContainerID} })
+	pod.view(func(w *warmPodDriver) { w.holders = map[string][]string{ip: {row.ContainerID}} })
 	if err := svc.ResyncEgressGateway(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestStaleRowNeverTakesAReusedAddress(t *testing.T) {
 	// The address went to a parked pod: the row is left out, the parked
 	// pod's shut entry is in.
 	pod.view(func(w *warmPodDriver) {
-		w.holders = map[string]string{ip: parkedName}
+		w.holders = map[string][]string{ip: {parkedName}}
 		w.parked = []runtime.ParkedAddress{{ID: parkedName, IP: ip}}
 	})
 	if err := svc.ResyncEgressGateway(ctx); err != nil {
@@ -179,9 +179,14 @@ func TestStaleRowNeverTakesAReusedAddress(t *testing.T) {
 
 func TestPodAddressTaken(t *testing.T) {
 	pod := &models.Sandbox{ID: "sb-a", ContainerID: "sb-a", ContainerIP: "10.0.0.1", Engine: models.ContainerEngineKubepod}
-	holders := map[string]string{"10.0.0.1": "aerolvm-park-1"}
+	holders := map[string][]string{"10.0.0.1": {"aerolvm-park-1"}}
 	if !podAddressTaken(pod, holders) {
 		t.Fatal("another pod's address is not taken")
+	}
+	// During a fast reuse an address has two holders: one of them the
+	// row's own pod, so it is not taken.
+	if podAddressTaken(pod, map[string][]string{"10.0.0.1": {"aerolvm-park-1", "sb-a"}}) {
+		t.Fatal("an address the row's own pod still holds is taken")
 	}
 	for name, sb := range map[string]*models.Sandbox{
 		"own pod":     {ID: "sb-a", ContainerID: "aerolvm-park-1", ContainerIP: "10.0.0.1", Engine: models.ContainerEngineKubepod},
@@ -207,5 +212,46 @@ func TestNonRootRequired(t *testing.T) {
 	svc.SetCreatePolicy(createPolicyWatcher(t, "version: 1\nrequire_non_root: true\n"))
 	if !svc.NonRootRequired(models.RuntimeGvisor) || svc.NonRootRequired(models.RuntimeWasm) {
 		t.Fatal("require_non_root applies to container runtimes only")
+	}
+}
+
+// A parked pod Kubernetes removed before the driver saw it stays in the
+// driver's list for a moment; if its address went to a live sandbox's pod,
+// a full Sync must keep the sandbox's entry, every time, and leave the
+// parked one out (review of #1557: the gateway picked between the two at
+// random, and shut the live sandbox in most Syncs).
+func TestDeadParkedEntryNeverShutsALiveSandbox(t *testing.T) {
+	ctx := context.Background()
+	svc, rg, pod := newWarmPodService(t)
+	sb, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := pod.ip(sb.ID)
+	row := mustGet(t, svc, sb.ID)
+	pod.view(func(w *warmPodDriver) {
+		w.holders = map[string][]string{ip: {row.ContainerID}}
+		w.parked = []runtime.ParkedAddress{{ID: parkedName, IP: ip}}
+	})
+	for i := 0; i < 40; i++ {
+		if err := svc.ResyncEgressGateway(ctx); err != nil {
+			t.Fatal(err)
+		}
+		src, ok := rg.gw.Source(netip.MustParseAddr(ip))
+		if !ok || src.Spec.ID != sb.ID || src.Blocked != 0 {
+			t.Fatalf("full Sync %d: the address is %+v (%v), want the live sandbox %s, open", i, src, ok, sb.ID)
+		}
+	}
+	// With no live view nothing is left out: a parked pod at an address
+	// no one else is known to hold keeps its shut entry.
+	pod.view(func(w *warmPodDriver) {
+		w.holders = nil
+		w.parked = []runtime.ParkedAddress{{ID: parkedName, IP: "10.244.9.9"}}
+	})
+	if err := svc.ResyncEgressGateway(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if src, ok := rg.gw.Source(netip.MustParseAddr("10.244.9.9")); !ok || src.Spec.ID != parkedName {
+		t.Fatalf("no view: %+v (%v)", src, ok)
 	}
 }

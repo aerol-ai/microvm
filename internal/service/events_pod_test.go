@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -48,5 +49,26 @@ func TestPodStartEventKeepsAPodWithRules(t *testing.T) {
 	}
 	if src, ok := rg.gw.Source(netip.MustParseAddr(pod.ip(shut.ID))); !ok || src.Spec.ID != shut.ID || src.Blocked&egress.BlockAll == 0 {
 		t.Fatalf("a block-all pod after its start event: %+v (%v)", src, ok)
+	}
+}
+
+// It still fails closed: a start event whose attach fails stops the pod and
+// records the error, as for a container whose rules cannot be restored.
+func TestPodStartEventAttachFailureStopsThePod(t *testing.T) {
+	ctx := context.Background()
+	svc, rg, pod := newWarmPodService(t)
+	sb, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rg.fakeGateway.attachErr = errors.New("gateway down")
+	if err := svc.handleDockerEvent(ctx, docker.DockerEvent{SandboxID: sb.ID, ContainerID: sb.ID, Action: "start"}); err == nil {
+		t.Fatal("a start event whose attach failed succeeded")
+	}
+	if got := mustGet(t, svc, sb.ID); got.Status != models.SandboxStatusError || got.LastError == "" {
+		t.Fatalf("after a failed start event: %s (%q)", got.Status, got.LastError)
+	}
+	if pod.ip(sb.ID) != "" {
+		t.Fatal("the pod still runs after its start event failed closed")
 	}
 }
