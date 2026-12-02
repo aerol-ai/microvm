@@ -29,6 +29,9 @@
 #     p50 and p90;
 #   - a worker restart: the parked pods the old worker held are removed,
 #     the new one parks its own, and the warm sandbox still answers;
+#   - a parked pod deleted by hand: the next create is served from another;
+#     a gateway restart (a full Sync with the parked pods in it): the warm
+#     sandbox's rules hold again;
 #   - helm uninstall, and no sandbox pod left.
 # AEROL_PODMODE_KEEP=1 keeps the install. Exits 0 when every step passed.
 # It refuses any cluster but a local kind one.
@@ -274,6 +277,32 @@ done
 wait_parked "$depth" 180; step "the new worker parks its own" $? "$(parked | tr '\n' ' ')"
 out="$(run "$wid" 'echo still-here')"
 grep -q still-here <<<"$out"; step "the warm sandbox still answers after the restart" $? "$out"
+
+echo "== a parked pod Kubernetes removes, and a gateway restart"
+# Removed behind the worker's back (an eviction, an operator's delete):
+# the worker stops listing it for the gateway, and the next create skips
+# its dead slot for a live one.
+gone="$(parked | head -1)"
+k -n "$sns" delete pod "$gone" --grace-period=0 --force >/dev/null 2>&1
+for _ in $(seq 1 60); do [[ -z "$(k -n "$sns" get pod "$gone" -o name 2>/dev/null)" ]] && break; sleep 1; done
+out="$(create '{"image":"'"$image"'"}')"
+did="$(j "d['id']" <<<"$out" 2>/dev/null)"
+dpod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)"
+[[ "$dpod" == aerolvm-park-* && "$dpod" != "$gone" ]]; step "a parked pod deleted by hand: the next create is served from another ($dpod)" $? "$out"
+destroy "$did" >/dev/null
+# The gateway restarts: sandboxd syncs it in full, parked pods shut, and
+# the warm sandbox's own rules hold again.
+gw_restarts() { k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuses[?(@.name=="egress")].restartCount}'; }
+gw_before="$(gw_restarts)"
+k -n "$ns" exec "$release-0" -c egress -- /bin/sh -c 'kill 1' >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do [[ "$(gw_restarts)" != "$gw_before" ]] && break; sleep 1; done
+out=""
+for _ in $(seq 1 30); do
+  out="$(run "$wid" "curl -s -o /dev/null -w code=%{http_code} --max-time 10 https://$allowed_host")"
+  grep -q 'code=200' <<<"$out" && break
+  sleep 2
+done
+grep -q 'code=200' <<<"$out"; step "after a gateway restart (restarts $gw_before -> $(gw_restarts)) the warm sandbox's rules hold again" $? "$out"
 
 code="$(destroy "$wid")"
 [[ "$code" == 200 || "$code" == 204 ]]; step "destroy the warm sandbox ($code)" $?
