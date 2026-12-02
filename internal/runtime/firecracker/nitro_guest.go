@@ -143,6 +143,17 @@ func (d *Driver) confidential() bool {
 	return d.nitro() && d.cfg.NitroMode == config.FirecrackerNitroModeConfidential
 }
 
+// Confidential implements runtime.ConfidentialReporter: the service refuses
+// a create that would hand this node's guests a secret in the clear.
+func (d *Driver) Confidential() bool { return d.confidential() }
+
+// errConfidentialEnv is a plaintext env for a confidential guest. The
+// service refuses such a create first (internal/service confidential.go);
+// this is the driver's own floor, for a start of a sandbox created before
+// this node was confidential, and for any caller that skipped the service.
+// It names no key.
+var errConfidentialEnv = errors.New("a confidential sandbox takes no env yet: it would reach the guest through this machine in the clear")
+
 // guestMeasure is what a confidential VM measures into PCR16-18. It is
 // kept with the VM (its record, and a stopped VM's manifest), so a start
 // measures exactly what the create did.

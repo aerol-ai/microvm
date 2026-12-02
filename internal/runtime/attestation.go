@@ -25,6 +25,24 @@ type GuestAttestation struct {
 	Nonce          string
 }
 
+// ConfidentialReporter is a runtime whose sandboxes on this node are
+// confidential: the machine must not read their memory or their secrets
+// (plans/security-gaps-m1-m4.md §5.1). The Firecracker driver on a Nitro
+// node in confidential mode is one. The service asks it before a create, so
+// nothing that would reach the guest through the host in the clear (env, a
+// cloud identity token, TLS inspection, credential injection) gets that far.
+type ConfidentialReporter interface {
+	Confidential() bool
+}
+
+// IsConfidential reports whether rt says its sandboxes on this node are
+// confidential. A runtime that does not implement ConfidentialReporter is
+// not.
+func IsConfidential(rt Runtime) bool {
+	c, ok := rt.(ConfidentialReporter)
+	return ok && c.Confidential()
+}
+
 // The GuestAttestation.Check codes that are not a document check.
 const (
 	// GuestAttestationVerified: the document passed every check.

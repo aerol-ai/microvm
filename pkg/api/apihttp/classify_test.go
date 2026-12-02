@@ -112,6 +112,9 @@ func TestClassify(t *testing.T) {
 		{"image digest", fmt.Errorf("%w: image %q names digest sha256:aa, but image_digest is sha256:bb", service.ErrImageDigest, "acme/app@sha256:aa"), http.StatusBadRequest, 0, "", ErrKindOther},
 		{"egress gateway", service.ErrEgressGatewayUnavailable, http.StatusServiceUnavailable, 5, models.ErrorCodeEgressGatewayUnavailable, ErrKindOther},
 		{"egress inspect recreate", service.ErrEgressInspectRecreate, http.StatusConflict, 0, "", ErrKindOther},
+		// A confidential sandbox refuses what would reach its guest through
+		// the host in the clear: 409 with its code, and the reason kept.
+		{"confidential refused", fmt.Errorf("%w: env is not supported yet", service.ErrConfidentialRefused), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
 		{"capacity", cluster.ErrCapacityExceeded, http.StatusServiceUnavailable, cluster.CapacityRetryAfterSeconds, "", ErrKindOther},
 		// A placement rule no node satisfies: 409 with its code and no
 		// Retry-After (waiting gives no node a label); malformed is a 400.
