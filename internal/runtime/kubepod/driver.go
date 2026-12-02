@@ -421,9 +421,12 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err == nil {
 		// The pod has its address and nothing of the sandbox runs yet:
 		// the caller attaches the address (pod mode's egress) before the
-		// adopt starts the sandbox's command.
-		sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
-		if err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env); err != nil {
+		// adopt starts the sandbox's command, and a failed attach starts
+		// nothing.
+		if err = sbruntime.NotifyAddressReady(ctx, state.ContainerIP); err == nil {
+			err = d.handOverFn(ctx, created, state.ContainerIP, sandboxID, toolboxToken, req.Env)
+		}
+		if err != nil {
 			sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)
 		}
 	}
@@ -484,9 +487,13 @@ func (d *Driver) StartWithIdentityEnv(ctx context.Context, containerRef, sandbox
 	if err != nil {
 		return nil, err
 	}
-	// As at create: the new pod's address is attached before the adopt.
-	sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
-	if err := d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env); err != nil {
+	// As at create: the new pod's address is attached before the adopt,
+	// and a failed attach starts nothing.
+	err = sbruntime.NotifyAddressReady(ctx, state.ContainerIP)
+	if err == nil {
+		err = d.handOverFn(ctx, p, state.ContainerIP, sandboxID, toolboxToken, env)
+	}
+	if err != nil {
 		sbruntime.NotifyReleasingAddress(ctx, state.ContainerIP)
 		d.undo(ctx, p.Metadata.Name, p.Metadata.UID, false)
 		return nil, err

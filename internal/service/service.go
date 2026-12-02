@@ -2743,14 +2743,15 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	gatewayMode := egressPol.GatewayMode()
 	driverReq := req
 	// Pod mode (egress_pod.go): the gateway holds every pod's policy, so
-	// every pod but a block-all one is attached; the pod itself gets none.
+	// every pod is attached before its command starts, a block-all one as
+	// a shut entry; the pod itself gets no policy.
 	podGateway := s.podGateway()
 	if podGateway {
 		if err := podEgressUnsupported(&req); err != nil {
 			releaseAdmission()
 			return nil, err
 		}
-		gatewayMode = !egressPol.BlockAll()
+		gatewayMode = true
 		driverReq = podDriverRequest(req)
 	}
 	if gatewayMode {
@@ -2848,8 +2849,8 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 		// this attach before toolboxd starts the sandbox's command.
 		if ok || podGateway {
 			early = s.newEarlyEgressAttach(ctx, cr, models.Sandbox{ID: sandboxID, Runtime: chosenRuntime, Engine: chosenEngine,
-				NetworkAllowOut: req.NetworkAllowOut, NetworkDenyOut: req.NetworkDenyOut, NetworkEgressMode: req.NetworkEgressMode,
-				NetworkEgressRules: req.NetworkEgressRules, Env: req.Env})
+				NetworkBlockAll: req.NetworkBlockAll, NetworkAllowOut: req.NetworkAllowOut, NetworkDenyOut: req.NetworkDenyOut,
+				NetworkEgressMode: req.NetworkEgressMode, NetworkEgressRules: req.NetworkEgressRules, Env: req.Env})
 			createCtx = runtime.WithAddressObserver(ctx, early)
 		}
 	}
@@ -2930,8 +2931,8 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if gatewayMode {
 		cr, ok := runtime.AsContainerRuntime(ociRt)
 		attachSB := &models.Sandbox{ID: sandboxID, ContainerID: state.ContainerID, ContainerIP: state.ContainerIP, Runtime: chosenRuntime, Engine: chosenEngine,
-			NetworkAllowOut: req.NetworkAllowOut, NetworkDenyOut: req.NetworkDenyOut, NetworkEgressMode: req.NetworkEgressMode,
-			NetworkEgressRules: req.NetworkEgressRules, Env: req.Env}
+			NetworkBlockAll: req.NetworkBlockAll, NetworkAllowOut: req.NetworkAllowOut, NetworkDenyOut: req.NetworkDenyOut,
+			NetworkEgressMode: req.NetworkEgressMode, NetworkEgressRules: req.NetworkEgressRules, Env: req.Env}
 		egressDone = make(chan error, 1)
 		s.startCreateAttach(ctx, early, attachSB, cr, ok, egressDone)
 	}
@@ -4231,6 +4232,13 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 				s.invalidateWarm(id)
 				return nil, capacity.AsNetworkSlotExhausted(networkSlotPool(models.SandboxEngine(sandbox)), err)
 			}
+			if errors.Is(err, ErrEgressGatewayUnavailable) {
+				// A pod whose address the gateway did not take (pod mode):
+				// nothing of it ran, it is still stopped, and a retry
+				// once the gateway answers can start it.
+				s.invalidateWarm(id)
+				return nil, err
+			}
 			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
 			s.invalidateWarm(id)
 			return nil, err
@@ -4274,9 +4282,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	clearGen := s.egressClears.now()
 	if podGate != nil {
 		// Done in the gate before the adopt; a driver that reported no
-		// address leaves it to here.
+		// address leaves it to here, and a failure stops the pod again.
 		if !podGate.ran {
-			s.enforcePodEgressOnStart(ctx, sandbox)
+			if err := s.enforcePodEgressOnStart(ctx, sandbox); err != nil {
+				_ = rt.Stop(s.gatewayReleaserCtx(ctx, sandbox, true), s.runtimeRef(sandbox))
+				_ = s.mounts.UnmountAll(id)
+				releaseAdmission()
+				return nil, err
+			}
 		}
 	} else if cr, ok := runtime.AsContainerRuntime(rt); ok {
 		if err := s.enforceEgressOnStart(ctx, cr, sandbox); err != nil {

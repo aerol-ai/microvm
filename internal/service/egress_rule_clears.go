@@ -366,7 +366,7 @@ func (s *Service) leaveAddress(ctx context.Context, sb *models.Sandbox, ip strin
 	if err != nil {
 		// Unknown: tear down what the stored policy installs, and try the
 		// detach, a no-op for a sandbox the gateway doesn't have.
-		inst = installedOf(sb)
+		inst = s.installedOf(sb)
 		inst.Gateway = true
 	}
 	if inst.Gateway || s.gatewayRouted(sb) {

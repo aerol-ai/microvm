@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"testing"
 )
@@ -38,24 +39,35 @@ func TestAddressObserverOnContext(t *testing.T) {
 type recGate struct {
 	recObserver
 	waited int
+	err    error
 }
 
-func (g *recGate) AddressReady(context.Context) { g.waited++ }
+func (g *recGate) AddressReady(context.Context) error { g.waited++; return g.err }
 
-// TestNotifyAddressReady: a gate is told the address and then waited on; a
-// plain observer is only told; an empty address waits on nothing.
+// TestNotifyAddressReady: a gate is told the address and then waited on,
+// and its error is the driver's; a plain observer is only told; an empty
+// address waits on nothing.
 func TestNotifyAddressReady(t *testing.T) {
-	NotifyAddressReady(context.Background(), "10.0.0.3")
+	if err := NotifyAddressReady(context.Background(), "10.0.0.3"); err != nil {
+		t.Fatal(err)
+	}
 	g := &recGate{}
 	ctx := WithAddressObserver(context.Background(), g)
-	NotifyAddressReady(ctx, "10.0.0.3")
-	NotifyAddressReady(ctx, " ")
+	if err := NotifyAddressReady(ctx, "10.0.0.3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := NotifyAddressReady(ctx, " "); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(g.known, []string{"10.0.0.3"}) || g.waited != 1 {
 		t.Fatalf("known %v waited %d", g.known, g.waited)
 	}
+	g.err = errors.New("not attached")
+	if err := NotifyAddressReady(ctx, "10.0.0.5"); !errors.Is(err, g.err) {
+		t.Fatalf("the gate's error = %v", err)
+	}
 	o := &recObserver{}
-	NotifyAddressReady(WithAddressObserver(context.Background(), o), "10.0.0.4")
-	if !slices.Equal(o.known, []string{"10.0.0.4"}) {
-		t.Fatalf("known %v", o.known)
+	if err := NotifyAddressReady(WithAddressObserver(context.Background(), o), "10.0.0.4"); err != nil || !slices.Equal(o.known, []string{"10.0.0.4"}) {
+		t.Fatalf("known %v, %v", o.known, err)
 	}
 }

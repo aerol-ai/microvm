@@ -152,21 +152,29 @@ func (e *earlyEgressAttach) run(sb *models.Sandbox) {
 }
 
 // AddressReady waits for the gateway half: a driver whose sandbox has no
-// block of its own (pod mode) calls it before the workload starts, so the
-// workload's first connection meets this sandbox's attachment. It never
-// fails the runtime create: finish reports the attach's error, and the
-// create rolls back or holds as for any attach.
-func (e *earlyEgressAttach) AddressReady(ctx context.Context) {
+// block of its own (pod mode) calls it before the workload starts. Until
+// the attach succeeds, the gateway may still hold an earlier sandbox's
+// entry for this address, so a failed attach is an error and the driver
+// starts nothing (the create fails, and undoes the attach).
+func (e *earlyEgressAttach) AddressReady(ctx context.Context) error {
 	e.mu.Lock()
 	done := e.done
 	e.mu.Unlock()
 	if done == nil {
-		return
+		return nil
 	}
 	select {
 	case <-done:
 	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrEgressGatewayUnavailable, ctx.Err())
 	}
+	switch {
+	case e.err != nil:
+		return fmt.Errorf("%w: %w", ErrEgressGatewayUnavailable, e.err)
+	case !e.attached:
+		return fmt.Errorf("%w: the sandbox's address was not attached", ErrEgressGatewayUnavailable)
+	}
+	return nil
 }
 
 // reported returns the address the runtime reported, if it did.

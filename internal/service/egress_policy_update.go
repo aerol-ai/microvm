@@ -261,7 +261,7 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 func (s *Service) applyStoredTransition(ctx context.Context, old, next *models.Sandbox, release []string) error {
 	inst, durable, err := s.installedEgress(ctx, old)
 	if err == nil {
-		inst, err = s.widenInstalled(ctx, next.ID, inst, installedOf(next), durable)
+		inst, err = s.widenInstalled(ctx, next.ID, inst, s.installedOf(next), durable)
 	}
 	ran := false
 	if err == nil {
@@ -291,14 +291,14 @@ const maxInstalledCIDR = 16
 // crash between the stored write and the apply then leaves a record that
 // still names the old enforcement.
 func (s *Service) markTransition(ctx context.Context, old, next *models.Sandbox, st store.EgressState) error {
-	inst, durable := installedOf(old), false
+	inst, durable := s.installedOf(old), false
 	if st.Installed != nil {
 		inst, durable = *st.Installed, true
 	}
 	// Recovery has work until the record is cleared: a crash between here
 	// and the apply leaves no hold to find.
 	s.egressApplyIdle.Store(false)
-	_, err := s.widenInstalled(ctx, old.ID, inst, installedOf(next), durable)
+	_, err := s.widenInstalled(ctx, old.ID, inst, s.installedOf(next), durable)
 	return err
 }
 
@@ -332,17 +332,17 @@ func (s *Service) installedEgress(ctx context.Context, sb *models.Sandbox) (stor
 	if st.Installed != nil {
 		return *st.Installed, true, nil
 	}
-	return installedOf(sb), false, nil
+	return s.installedOf(sb), false, nil
 }
 
 // installedOf is the host enforcement sb's policy installs on a container:
 // a gateway attachment, or one CIDR rule set, or only the block-all DROP
-// (which is the policy swap's own block, and needs no record). A pod's is
-// a gateway attachment unless it is block-all (egress_pod.go): it has no
-// host rules.
-func installedOf(sb *models.Sandbox) store.InstalledEgress {
+// (which is the policy swap's own block, and needs no record). A pod has
+// no host rules: a gateway attachment with pod egress on, nothing without
+// (egress_pod.go).
+func (s *Service) installedOf(sb *models.Sandbox) store.InstalledEgress {
 	switch {
-	case isGatewayMode(sb), isPodSandbox(sb) && !sb.NetworkBlockAll:
+	case s.gatewayRouted(sb):
 		return store.InstalledEgress{Gateway: true}
 	case isPodSandbox(sb):
 		return store.InstalledEgress{}

@@ -239,6 +239,11 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 		// Stop failed → drop the expectation so a later involuntary
 		// exit is correctly classified rather than masked.
 		s.consumeExpectedStop(id)
+		// The driver let a pod's address go before its delete, which
+		// failed: the pod may still run there, so it is attached again.
+		if isPodSandbox(sandbox) {
+			s.reattachPod(ctx, sandbox)
+		}
 		return nil, err
 	}
 	// The sandbox is down: its toolbox requests will never be answered.

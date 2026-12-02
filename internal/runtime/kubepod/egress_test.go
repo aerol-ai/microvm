@@ -28,8 +28,9 @@ func gatewayAt(addr string, err error) *EgressConfig {
 // recGate records what the driver tells a create's or start's observer, in
 // order, and when the hand-over ran.
 type recGate struct {
-	mu     sync.Mutex
-	events []string
+	mu       sync.Mutex
+	events   []string
+	readyErr error
 }
 
 func (g *recGate) add(s string) {
@@ -37,10 +38,16 @@ func (g *recGate) add(s string) {
 	defer g.mu.Unlock()
 	g.events = append(g.events, s)
 }
-func (g *recGate) AddressKnown(ip string)       { g.add("known " + ip) }
-func (g *recGate) ReleasingAddress(ip string)   { g.add("releasing " + ip) }
-func (g *recGate) AddressReady(context.Context) { g.add("ready") }
-func (g *recGate) got() []string                { g.mu.Lock(); defer g.mu.Unlock(); return slices.Clone(g.events) }
+func (g *recGate) AddressKnown(ip string)     { g.add("known " + ip) }
+func (g *recGate) ReleasingAddress(ip string) { g.add("releasing " + ip) }
+func (g *recGate) AddressReady(context.Context) error {
+	g.add("ready")
+	return g.readyErr
+}
+
+var _ sbruntime.AddressGate = (*recGate)(nil)
+
+func (g *recGate) got() []string { g.mu.Lock(); defer g.mu.Unlock(); return slices.Clone(g.events) }
 func (g *recGate) handOver() func(context.Context, *Pod, string, string, string, map[string]string) error {
 	return func(context.Context, *Pod, string, string, string, map[string]string) error {
 		g.add("adopt")
@@ -313,5 +320,47 @@ func TestGatewayAddr(t *testing.T) {
 func TestPodIP(t *testing.T) {
 	if podIP(nil) != "" || podIP(&Pod{}) != "" || podIP(podOf("w", testID)) != "10.244.9.9" {
 		t.Fatal("podIP")
+	}
+}
+
+// A pod whose address could not be attached is never adopted: nothing of
+// the sandbox runs, the address is let go, and the pod is removed. At
+// create and at start alike.
+func TestNoAdoptWhenTheAttachFails(t *testing.T) {
+	f := newFakeAPI(t)
+	f.setKubelet(runningKubelet)
+	f.setGoneAfter(1)
+	d := newTestDriver(t, f, func(c *Config) { c.Egress = gatewayAt("10.96.0.40", nil) })
+	g := &recGate{readyErr: errors.New("gateway down")}
+	d.handOverFn = g.handOver()
+	if _, err := d.Create(sbruntime.WithAddressObserver(context.Background(), g), testReq, testID, "tok", nil); !errors.Is(err, g.readyErr) {
+		t.Fatalf("Create = %v, want the attach's error", err)
+	}
+	ev := g.got()
+	if slices.Contains(ev, "adopt") || len(ev) != 3 || ev[1] != "ready" || !strings.HasPrefix(ev[2], "releasing ") {
+		t.Fatalf("create events = %v, want known, ready, releasing and no adopt", ev)
+	}
+	if len(f.deleteCalls()) != 1 || hasSpec(d, testID) {
+		t.Fatalf("the pod was not undone: deletes %v, spec kept %v", f.deleteCalls(), hasSpec(d, testID))
+	}
+
+	// At start: a created, stopped sandbox whose new pod cannot be attached.
+	f2 := newFakeAPI(t)
+	f2.setKubelet(runningKubelet)
+	d2 := newTestDriver(t, f2, func(c *Config) { c.Egress = gatewayAt("10.96.0.40", nil) })
+	mustCreate(t, d2)
+	if err := d2.Stop(context.Background(), testID); err != nil {
+		t.Fatal(err)
+	}
+	g2 := &recGate{readyErr: errors.New("gateway down")}
+	d2.handOverFn = g2.handOver()
+	if _, err := d2.StartWithIdentityEnv(sbruntime.WithAddressObserver(context.Background(), g2), testID, testID, "tok", nil); !errors.Is(err, g2.readyErr) {
+		t.Fatalf("Start = %v, want the attach's error", err)
+	}
+	if slices.Contains(g2.got(), "adopt") {
+		t.Fatalf("start events = %v: adopted after a failed attach", g2.got())
+	}
+	if !hasSpec(d2, testID) {
+		t.Fatal("a failed start must keep the stopped sandbox's spec")
 	}
 }

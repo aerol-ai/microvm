@@ -473,6 +473,15 @@ func (s *Service) egressSpecFor(sb *models.Sandbox, held bool) (egress.Spec, boo
 	if err != nil {
 		return egress.Spec{}, false
 	}
+	if isPodSandbox(sb) && podShut(sb) {
+		// A shut pod still holds its address at the gateway, so no earlier
+		// sandbox's entry for it survives (egress_pod.go).
+		spec := egress.Spec{ID: sb.ID, IP: ip, Blocked: egress.BlockAll}
+		if held {
+			spec.Blocked |= egress.BlockHold
+		}
+		return spec, true
+	}
 	spec := egress.Spec{ID: sb.ID, IP: ip, AllowOut: sb.NetworkAllowOut, DenyOut: sb.NetworkDenyOut,
 		Learn: sb.NetworkEgressMode == models.NetworkEgressModeLearn, Rules: egressRuleSpecs(sb.NetworkEgressRules)}
 	if gatewayQuotaBlocked(sb) {
@@ -1163,7 +1172,12 @@ func (s *Service) reconcileSandboxEgress(ctx context.Context, sb *models.Sandbox
 	if !ok {
 		return
 	}
-	if err := s.attachSandboxEgress(ctx, sb, cr); err != nil {
+	if isPodSandbox(sb) {
+		err = s.applyPodPolicy(ctx, sb)
+	} else {
+		err = s.attachSandboxEgress(ctx, sb, cr)
+	}
+	if err != nil {
 		s.logger.Debug("egress: held sandbox still not attachable", "sandbox_id", sb.ID, "reason", st.HoldReason, "error", err)
 	}
 }
