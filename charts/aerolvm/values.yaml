@@ -442,11 +442,13 @@ podMode:
   # NetworkPolicy: Calico, Cilium, or the AWS VPC CNI with
   # enableNetworkPolicy=true. The VPC CNI on its defaults and flannel do
   # not, and ignore the sandbox namespace's policy without a word. In pod
-  # mode that policy is the only thing keeping sandboxes off private
-  # addresses (the cloud metadata address and the node's role, the VPC,
-  # every pod and Service, the worker, the kubelet), so pod mode refuses to
-  # install while worker.blockPrivateByDefault, worker.egressDenyFloor or
-  # worker.egressPrivateRanges asks for that and this is not true.
+  # mode that policy is what sends sandbox traffic through the egress
+  # gateway, and so the only thing keeping sandboxes off private addresses
+  # (the cloud metadata address and the node's role, the VPC, every pod and
+  # Service, the worker, the kubelet). Pod mode refuses to install while
+  # worker.blockPrivateByDefault, worker.egressDenyFloor or
+  # worker.egressPrivateRanges asks for that and this is not true; and
+  # while it is not true, creates with egress rules are refused.
   networkPolicyEnforced: false
 
 service:
@@ -467,9 +469,11 @@ service:
 # already limits the pod.
 #
 # Pod mode (install.mode: pod) is different. There the policy goes on the
-# sandbox namespace instead, and it is the ONLY wall between a sandbox and
-# private addresses: sandboxd has no firewall of its own in pod mode. So pod
-# mode also needs podMode.networkPolicyEnforced (below).
+# sandbox namespace instead: sandbox pods may reach only the egress gateway
+# (the worker pod's egress container), which applies each sandbox's own
+# rules. It is the ONLY wall between a sandbox and private addresses:
+# sandboxd has no firewall of its own in pod mode. So pod mode also needs
+# podMode.networkPolicyEnforced (below), and refuses extraEgressCIDRs.
 networkPolicy:
   enabled: true
   # Where the cluster DNS runs; its pods get port 53.

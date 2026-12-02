@@ -28,7 +28,12 @@
 #     pod), a helm upgrade (the CA stays, the worker's certificate is new),
 #     a worker restart (the running sandbox still answers, over a link
 #     proved again with the new certificate), the NetworkPolicy (the
-#     sandbox reaches DNS, not a private address), destroy twice;
+#     sandbox reaches no private address), egress through the egress
+#     gateway (the pod's proxy and DNS are the gateway's Service; an
+#     allowed host answers through the proxy; a host the rules do not
+#     allow gets a 403 and no DNS answer; direct TCP and UDP past the
+#     proxy go nowhere; the refusal is in the sandbox's audit log; a live
+#     policy change, block-all and back; a gateway restart), destroy twice;
 #   - helm uninstall, and nothing left: no sandbox pod, no admission policy
 #     or its binding, no ClusterRoleBinding, no sandbox namespace.
 # AEROL_PODMODE_KEEP=1 keeps the install for a look afterwards. Exits 0 when
@@ -45,6 +50,11 @@ release=podmode
 ns=aerolvm-podmode
 sns=aerolvm-podmode-sandboxes
 sandbox_image="${AEROL_PODMODE_SANDBOX_IMAGE:-busybox:1.36.1}"
+# The egress steps: an image with curl, and two public hosts, one the
+# sandbox's rules allow and one they do not.
+curl_image="${AEROL_PODMODE_CURL_IMAGE:-curlimages/curl:8.11.1}"
+allowed_host="${AEROL_PODMODE_ALLOWED_HOST:-example.com}"
+blocked_host="${AEROL_PODMODE_BLOCKED_HOST:-example.org}"
 
 if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
   echo "podmode.sh: no kind cluster named $cluster; it runs only on a local kind cluster" >&2
@@ -275,9 +285,15 @@ echo "== the sandbox's NetworkPolicy"
 worker_ip="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.podIP}')"
 # The worker answers /ready (its readiness probe): a refused or answered
 # request would mean the packets got through; only a timeout is the policy.
-out="$(run "$id" "wget -q -T 3 -O- http://$worker_ip:21212/ready 2>&1 && echo REACHED")"
+# Past the proxy (the sandbox's proxy env taken away), straight at it.
+out="$(run "$id" "env -u http_proxy -u HTTP_PROXY wget -q -T 3 -O- http://$worker_ip:21212/ready 2>&1 && echo REACHED")"
 grep -q "timed out" <<<"$out" && ! grep -q REACHED <<<"$out"
 step "the sandbox cannot reach a private address (the worker's API, $worker_ip:21212: the request times out)" $? "$out"
+# Through the proxy: the gateway refuses a private address the sandbox's
+# rules do not open.
+out="$(run "$id" "wget -q -T 3 -O- http://$worker_ip:21212/ready 2>&1 && echo REACHED")"
+grep -q "403" <<<"$out" && ! grep -q REACHED <<<"$out"
+step "through the proxy, the gateway refuses it (403)" $? "$out"
 # The control: the same request from a pod outside the sandbox namespace
 # (no policy there) is answered, so the timeout above is the policy's.
 k apply -f - >/dev/null <<EOF
@@ -296,8 +312,85 @@ EOF
 k -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded pod/podmode-probe --timeout=60s >/dev/null 2>&1
 step "control: from the release namespace the worker's API answers" $? "$(k -n "$ns" logs podmode-probe 2>&1 | tail -2)"
 k -n "$ns" delete pod podmode-probe --wait=false >/dev/null 2>&1
+
+echo "== egress through the egress gateway (plans/security-gaps-m1-m4.md §6.3)"
+gw_ip="$(k -n "$ns" get service "$release-egress" -o jsonpath='{.spec.clusterIP}')"
+# The first sandbox has no egress rules: it goes out through the gateway too.
+out="$(run "$id" 'cat /etc/resolv.conf; env | grep -i _proxy | sort')"
+grep -q "nameserver $gw_ip" <<<"$out" && grep -q "HTTPS_PROXY=http://$gw_ip:3128" <<<"$out" && grep -q "NO_PROXY=localhost" <<<"$out"
+step "the sandbox's DNS server and proxy are the egress gateway's Service ($gw_ip)" $? "$out"
 out="$(run "$id" 'nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1 && echo RESOLVED || echo NODNS')"
-grep -q RESOLVED <<<"$out"; step "the sandbox reaches the cluster DNS" $? "$out"
+grep -q RESOLVED <<<"$out"; step "a sandbox with no rules resolves names through the gateway's DNS" $? "$out"
+spec="$(k -n "$sns" get pod "$id" -o json)"
+dns="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["spec"]; print(s.get("dnsPolicy"), s.get("dnsConfig",{}).get("nameservers"))' <<<"$spec")"
+[[ "$dns" == "None ['$gw_ip']" ]]; step "the pod spec names the gateway, and nothing secret ($dns)" $? "$dns"
+
+# A sandbox with egress rules, in an image with curl.
+docker image inspect "$curl_image" >/dev/null 2>&1 || docker pull -q "$curl_image" >/dev/null
+kind load docker-image --name "$cluster" "$curl_image" >/dev/null 2>&1 || echo "podmode.sh: kind could not load $curl_image; the node pulls it"
+out="$(create '{"image":"'"$curl_image"'","cpu":0.25,"memory_mb":128,"container_command":["sleep","3600"],"network_allow_out":["'"$allowed_host"'"]}')"
+fid="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
+[[ -n "$fid" ]]; step "create with egress rules (allow $allowed_host): $fid" $? "$out"
+probe() { run "$fid" "$1" | j "d.get('result','')+d.get('stdout','')+d.get('stderr','')" 2>/dev/null; }
+out="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
+grep -q 'code=200' <<<"$out"; step "an allowed host answers through the proxy (https://$allowed_host)" $? "$out"
+out="$(probe "curl -sS -m 20 -o /dev/null https://$blocked_host/ 2>&1; echo rc=\$?")"
+grep -q '403' <<<"$out"; step "a host the rules do not allow is refused by the gateway (https://$blocked_host: 403)" $? "$out"
+out="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' http://$blocked_host/ 2>&1")"
+grep -q 'code=403' <<<"$out"; step "plain http to it is refused too (403)" $? "$out"
+out="$(probe "nslookup $blocked_host 2>&1; echo rc=\$?")"
+grep -qi -e NXDOMAIN -e "can't find" <<<"$out"; step "the gateway's DNS does not answer a name the rules do not allow" $? "$out"
+t0=$(now_ms)
+out="$(probe "curl -sS -m 8 --noproxy '*' -o /dev/null https://$allowed_host/ 2>&1; echo rc=\$?")"
+grep -q 'rc=28' <<<"$out"; step "direct egress past the proxy, even to an allowed host, is dropped by the NetworkPolicy ($(($(now_ms) - t0)) ms, timed out)" $? "$out"
+out="$(probe "nslookup $allowed_host 1.1.1.1 2>&1; echo rc=\$?")"
+! grep -q 'Address: [0-9]' <<<"$(sed -n '/Name:/,$p' <<<"$out")"; step "DNS straight to a public resolver (UDP) gets no answer" $? "$out"
+# Attribution: the gateway logged its refusal against this sandbox.
+audit=""
+for _ in $(seq 1 20); do
+  audit="$(curl -s --max-time 10 -H "$auth" "$api/sandboxes/$fid/audit")"
+  grep -q "$blocked_host" <<<"$audit" && break
+  sleep 1
+done
+python3 -c '
+import json, sys
+host, sid = sys.argv[1], sys.argv[2]
+evs = json.load(sys.stdin).get("events") or []
+ok = any(host in (e.get("destination") or "") and e.get("sandbox_id") == sid and e.get("result") == "failure" for e in evs)
+sys.exit(0 if ok else 1)' "$blocked_host" "$fid" <<<"$audit"
+step "the refusal is in the sandbox's audit log, with its ID" $? "$(head -c 600 <<<"$audit")"
+
+# A policy change on the running sandbox: the gateway enforces the new one
+# at once, and again the same.
+policy() { curl -s --max-time 30 -o /dev/null -w '%{http_code}' -H "$auth" -H 'Content-Type: application/json' -X PUT "$api/sandboxes/$fid/network/policy" -d "$1"; }
+code="$(policy '{"network_allow_out":["'"$blocked_host"'"]}')"
+code2="$(policy '{"network_allow_out":["'"$blocked_host"'"]}')"
+a="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' https://$blocked_host/ 2>&1")"
+b="$(probe "curl -sS -m 20 -o /dev/null https://$allowed_host/ 2>&1; echo rc=\$?")"
+[[ "$code" == 200 && "$code2" == 200 ]] && grep -q 'code=200' <<<"$a" && grep -q 403 <<<"$b"
+step "a live policy change swaps what the gateway allows ($code, again $code2)" $? "$a | $b"
+code="$(policy '{"network_block_all":true}')"
+a="$(probe "curl -sS -m 20 -o /dev/null https://$blocked_host/ 2>&1; echo rc=\$?")"
+[[ "$code" == 200 ]] && grep -q 403 <<<"$a"; step "block-all: the gateway refuses everything ($code)" $? "$a"
+code="$(policy '{"network_allow_out":["'"$allowed_host"'"]}')"
+a="$(probe "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
+[[ "$code" == 200 ]] && grep -q 'code=200' <<<"$a"; step "and back: the allowed host answers again ($code)" $? "$a"
+
+# The gateway restarts: sandboxes are shut until sandboxd syncs it, then
+# their rules hold again.
+gw_restarts="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuses[?(@.name=="egress")].restartCount}')"
+k -n "$ns" exec "$release-0" -c egress -- /bin/sh -c 'kill 1' >/dev/null 2>&1 || true
+a=""
+for _ in $(seq 1 60); do
+  a="$(probe "curl -sS -m 10 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
+  grep -q 'code=200' <<<"$a" && break
+  sleep 2
+done
+gw_now="$(k -n "$ns" get pod "$release-0" -o jsonpath='{.status.containerStatuses[?(@.name=="egress")].restartCount}')"
+[[ "$gw_now" != "$gw_restarts" ]] && grep -q 'code=200' <<<"$a"
+step "after a gateway restart (restarts $gw_restarts -> $gw_now) the sandbox's rules hold again" $? "$a"
+code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X DELETE "$api/sandboxes/$fid")"
+[[ "$code" == 200 || "$code" == 204 ]]; step "destroy the sandbox with egress rules ($code)" $? ""
 
 echo "== more creates, for the numbers"
 times="$create_ms"

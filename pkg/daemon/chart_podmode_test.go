@@ -24,6 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/egress/gatewayd"
 	"github.com/aerol-ai/microvm/internal/podtrust"
 )
 
@@ -512,6 +513,9 @@ func podRefusals() []podRefusal {
 			names: "podMode.sandboxNamespace cannot be default"},
 		{name: "a certificate with no CA", flags: []string{"--set", "podMode.workerCertificate.existingSecret=c"}, names: "existingCAConfigMap"},
 		{name: "a cluster without ValidatingAdmissionPolicy", flags: []string{"--api-versions", "apps/v1/StatefulSet"}, names: "Kubernetes 1.30"},
+		// Sandbox pods reach only the egress gateway: a range opened to all
+		// of them would go around each sandbox's own rules.
+		{name: "ranges opened to every sandbox", flags: []string{"--set", "networkPolicy.extraEgressCIDRs={10.50.0.0/16}"}, names: "networkPolicy.extraEgressCIDRs"},
 	}
 	// Host switches: refused only when on, as sandboxd reads them.
 	for _, k := range []string{"SB_ENABLE_NETWORK_RULES", "SB_INGRESS_PROXY_ROUTING", "SB_ENABLE_FIRECRACKER", "SB_DOCKER_ENABLED",
@@ -527,7 +531,9 @@ func podRefusals() []podRefusal {
 		rows = append(rows, podRefusal{name: k, flags: extra(k, v), names: "worker.extraEnv." + k, env: k, value: v})
 	}
 	for _, k := range []string{"SB_EGRESS_DENY_FLOOR_CIDRS", "SB_EGRESS_DENY_FLOOR_FILE", "SB_EGRESS_PRIVATE_DEFAULT_CIDRS", "SB_TOOLBOX_PORT",
-		"SB_CONTAINER_ENGINE", "SB_NODE_ID", "SB_CONTAINER_RUNTIME", "SB_HOST_RUNTIMES", "SB_KUBEPOD_NAMESPACE", "SB_KUBEPOD_CLIENT_CERT"} {
+		"SB_CONTAINER_ENGINE", "SB_NODE_ID", "SB_CONTAINER_RUNTIME", "SB_HOST_RUNTIMES", "SB_KUBEPOD_NAMESPACE", "SB_KUBEPOD_CLIENT_CERT",
+		"SB_KUBEPOD_EGRESS_SERVICE", "SB_KUBEPOD_EGRESS_ENFORCED", "SB_EGRESS_FQDN_ENABLED", "SB_EGRESS_GATEWAY_SOCKET", "SB_EGRESS_GATEWAY_MODE",
+		"SB_EGRESS_PROXY_PORT", "SB_EGRESS_DNS_PORT", "SB_EGRESS_LISTEN_ADDR"} {
 		rows = append(rows, podRefusal{name: k, flags: extra(k, "x"), names: "worker.extraEnv." + k})
 	}
 	return rows
@@ -750,7 +756,7 @@ func TestChartPodModeObjects(t *testing.T) {
 	helm := chartHelm(t)
 	out, err := renderChart(helm, append(slices.Clone(podFlags), "--set", "podMode.runtimeClasses.docker=runc", "--set", "podMode.allowRunc=true",
 		"--set", "worker.egressDenyFloor={10.96.0.1}", "--set", "worker.egressPrivateRanges={100.65.0.0/16}",
-		"--set", "networkPolicy.extraEgressCIDRs={10.50.0.0/16}", "--set", "audit.credentials.serviceAccount.create=true",
+		"--set", "audit.credentials.serviceAccount.create=true",
 		"--set", "audit.credentials.serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn=arn:aws:iam::1:role/r")...)
 	if err != nil {
 		t.Fatal(err)
@@ -833,23 +839,44 @@ func TestChartPodModeObjects(t *testing.T) {
 		!strings.Contains(fmt.Sprint(ingress[0]), "port:2281") {
 		t.Errorf("sandbox ingress: %v", ingress)
 	}
-	egress := fmt.Sprint(dig(np, "spec")["egress"])
-	for _, want := range []string{"169.254.0.0/16", "10.0.0.0/8", "10.96.0.1/32", "100.65.0.0/16", "cidr:10.50.0.0/16"} {
-		if !strings.Contains(egress, want) {
-			t.Errorf("sandbox egress has no %s: %s", want, egress)
-		}
+	// Egress: the egress gateway in the worker pod, its proxy and its DNS,
+	// and nothing else (§6.3): no address block, not the cluster DNS.
+	egress, _ := dig(np, "spec")["egress"].([]any)
+	wantEgress := "[map[ports:[map[port:15080 protocol:TCP] map[port:53054 protocol:UDP] map[port:53054 protocol:TCP]] " +
+		"to:[map[namespaceSelector:map[matchLabels:map[kubernetes.io/metadata.name:aerolvm-system]] " +
+		"podSelector:map[matchLabels:map[app.kubernetes.io/component:worker app.kubernetes.io/instance:t app.kubernetes.io/name:aerolvm]]]]]]"
+	if fmt.Sprint(egress) != wantEgress {
+		t.Errorf("sandbox egress:\n got %v\nwant %s", egress, wantEgress)
+	}
+	// The worker pod: its API open as before, the gateway's ports to
+	// sandbox pods only.
+	wi := chartObject(docs, "NetworkPolicy", "t-worker-ingress")
+	wiIngress, _ := dig(wi, "spec")["ingress"].([]any)
+	if fmt.Sprint(dig(wi, "spec")["policyTypes"]) != "[Ingress]" || len(wiIngress) != 2 ||
+		fmt.Sprint(wiIngress[0]) != "map[ports:[map[port:21212 protocol:TCP]]]" ||
+		!strings.Contains(fmt.Sprint(wiIngress[1]), "kubernetes.io/metadata.name:"+sandboxNS) ||
+		!strings.Contains(fmt.Sprint(wiIngress[1]), "port:15080") {
+		t.Errorf("worker ingress: %v", wi)
 	}
 	if off, err := renderChart(helm, append(slices.Clone(podFlags), "--set", "networkPolicy.enabled=false", "--set", "worker.blockPrivateByDefault=false")...); err != nil {
 		t.Fatal(err)
 	} else if n := len(chartKinds(chartDocs(t, off), "NetworkPolicy")); n != 0 {
 		t.Errorf("networkPolicy.enabled=false renders %d NetworkPolicies", n)
+	} else if v := workerEnv(t, off, "agent")["SB_KUBEPOD_EGRESS_ENFORCED"]; v != "false" {
+		t.Errorf("with no NetworkPolicy the gateway is not the only way out: SB_KUBEPOD_EGRESS_ENFORCED=%s", v)
 	}
 
-	// Pod mode's worker is its own: nothing of the default install's.
+	// Pod mode's worker is its own: sandboxd and the egress gateway,
+	// nothing of the default install's.
+	var names []string
 	for _, c := range spec["containers"].([]any) {
-		if n := c.(map[string]any)["name"]; n != "agent" {
-			t.Errorf("the pod-mode worker has a %v container", n)
-		}
+		names = append(names, fmt.Sprint(c.(map[string]any)["name"]))
+	}
+	if !slices.Equal(names, []string{"agent", "egress"}) {
+		t.Errorf("the pod-mode worker's containers: %v", names)
+	}
+	if gw := workerEnv(t, out, "egress"); gw["SB_EGRESS_DENY_FLOOR_CIDRS"] != "10.96.0.1" || gw["SB_EGRESS_PRIVATE_DEFAULT_CIDRS"] != "100.65.0.0/16" {
+		t.Errorf("the gateway dials for sandboxes without the floor and private ranges: %v", gw)
 	}
 	if sets := chartKinds(docs, "StatefulSet"); len(sets) != 1 {
 		t.Errorf("%d StatefulSets", len(sets))
@@ -859,6 +886,78 @@ func TestChartPodModeObjects(t *testing.T) {
 		"SB_EGRESS_PRIVATE_DEFAULT_CIDRS", "SB_CONTAINERD_SOCKET", "SB_PRIVILEGE_MODE"} {
 		if v, ok := env[k]; ok {
 			t.Errorf("the pod-mode worker sets %s=%s", k, v)
+		}
+	}
+}
+
+// The egress gateway the chart renders and the sandboxd beside it agree:
+// the gateway's own config takes its env (explicit mode, no kernel), its
+// control socket is the one sandboxd dials and only sandboxd's user may
+// use, its ports are the ones the Service and the sandbox NetworkPolicy
+// name, and sandboxd points pods at that Service, enforced only behind
+// the NetworkPolicy.
+func TestChartPodModeEgressGateway(t *testing.T) {
+	helm := chartHelm(t)
+	out, err := renderChart(helm, podFlags...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwEnv := workerEnv(t, out, "egress")
+	for k, v := range gwEnv {
+		t.Setenv(k, v)
+	}
+	gcfg, err := gatewayd.FromEnv()
+	if err != nil {
+		t.Fatalf("the gateway refuses the env the chart gives it: %v", err)
+	}
+	if !gcfg.Explicit || gcfg.ProcidSocket != "" || fmt.Sprint(gcfg.PeerUIDs) != "[65531]" || gcfg.PeerCgroup != "" ||
+		gcfg.ProxyPort != 15080 || gcfg.DNSPort != 53054 || gcfg.ListenAddr.String() != "0.0.0.0" {
+		t.Fatalf("gateway config: %+v", gcfg)
+	}
+	cfg, err := podEnvLoad(t, out, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.PodEgress() || cfg.EgressGatewaySocket != gcfg.SocketPath || cfg.Kubepod.EgressService != "t-egress.aerolvm-system.svc" ||
+		cfg.Kubepod.EgressProxyPort != 3128 || !cfg.Kubepod.EgressEnforced {
+		t.Fatalf("sandboxd: pod egress %v, socket %s (gateway %s), service %s:%d, enforced %v", cfg.PodEgress(), cfg.EgressGatewaySocket,
+			gcfg.SocketPath, cfg.Kubepod.EgressService, cfg.Kubepod.EgressProxyPort, cfg.Kubepod.EgressEnforced)
+	}
+	docs := chartDocs(t, out)
+	svc := chartObject(docs, "Service", "t-egress")
+	ports := fmt.Sprint(dig(svc, "spec")["ports"])
+	for _, want := range []string{"name:proxy port:3128 protocol:TCP targetPort:egress-proxy", "name:dns port:53 protocol:UDP targetPort:egress-dns",
+		"name:dns-tcp port:53 protocol:TCP targetPort:egress-dns-tcp"} {
+		if !strings.Contains(ports, want) {
+			t.Errorf("gateway Service ports %s: no %s", ports, want)
+		}
+	}
+	if sel := fmt.Sprint(dig(svc, "spec", "selector")); sel != "map[app.kubernetes.io/component:worker app.kubernetes.io/instance:t app.kubernetes.io/name:aerolvm]" {
+		t.Errorf("gateway Service selects %s", sel)
+	}
+	// The named target ports are the egress container's, at the ports the
+	// gateway listens on.
+	var cports string
+	for _, c := range workerSpec(t, out)["containers"].([]any) {
+		if c.(map[string]any)["name"] == "egress" {
+			cports = fmt.Sprint(c.(map[string]any)["ports"])
+		}
+	}
+	for _, want := range []string{"containerPort:15080 name:egress-proxy protocol:TCP", "containerPort:53054 name:egress-dns protocol:UDP",
+		"containerPort:53054 name:egress-dns-tcp protocol:TCP"} {
+		if !strings.Contains(cports, want) {
+			t.Errorf("egress container ports %s: no %s", cports, want)
+		}
+	}
+	// sandboxd reads the socket from a folder the gateway's container
+	// writes and its own mounts read only.
+	for _, c := range workerSpec(t, out)["containers"].([]any) {
+		cm := c.(map[string]any)
+		for _, m := range cm["volumeMounts"].([]any) {
+			mm := m.(map[string]any)
+			if mm["name"] == "run-egress" && (mm["readOnly"] == true) != (cm["name"] == "agent") {
+				t.Errorf("%v mounts the gateway's socket folder read only: %v", cm["name"], mm["readOnly"])
+			}
 		}
 	}
 }

@@ -25,6 +25,13 @@ pod, so it is known when the chart renders the certificate. */ -}}
 {{- printf "%s-0" (include "aerolvm.name" .) -}}
 {{- end -}}
 
+{{- /* The egress gateway's Service (plans/security-gaps-m1-m4.md §6.3): each
+sandbox pod's proxy and DNS server. sandboxd looks its name up (cluster DNS)
+for the address it puts in each pod. */ -}}
+{{- define "aerolvm.podEgressService" -}}
+{{- printf "%s-egress" (include "aerolvm.name" .) -}}
+{{- end -}}
+
 {{- define "aerolvm.podWorkerServiceAccount" -}}
 {{- printf "%s-worker" (include "aerolvm.name" .) -}}
 {{- end -}}
@@ -97,6 +104,9 @@ chart_podmode_test.go checks each against sandboxd.
 {{- fail (printf "%s cannot run %s: these sandboxes run on the worker's own machine, as its processes, and a pod-mode worker has no rights there. Pod mode runs each sandbox as a pod with a RuntimeClass (podMode.runtimeClasses)." $what $in) }}
 {{- end }}
 {{- end }}
+{{- with .Values.networkPolicy.extraEgressCIDRs }}
+{{- fail (printf "networkPolicy.extraEgressCIDRs cannot be set %s: sandbox pods reach only the egress gateway, which applies each sandbox's own rules. Open a range to a sandbox with its network_allow_out (or an egress profile); the worker pod has no egress NetworkPolicy in pod mode." $in) }}
+{{- end }}
 {{- if eq (toString .Values.worker.externalStorage.enabled) "true" }}
 {{- fail (printf "worker.externalStorage.enabled cannot run %s: each mount needs rights on the worker's machine, and sandboxd answers every create with mounts 501 in pod mode. Leave it empty or false." $in) }}
 {{- end }}
@@ -155,7 +165,13 @@ only when on (strconv.ParseBool's true, as sandboxd reads it). */}}
   "SB_CONTAINER_ENGINE" "the chart sets it to kubepod"
   "SB_NODE_ID" "the chart sets it to the worker pod's name, which its certificate names"
   "SB_CONTAINER_RUNTIME" "the chart sets it from worker.defaultRuntime"
-  "SB_HOST_RUNTIMES" "the chart sets it from podMode.runtimeClasses" }}
+  "SB_HOST_RUNTIMES" "the chart sets it from podMode.runtimeClasses"
+  "SB_EGRESS_FQDN_ENABLED" "every sandbox pod's egress goes through the egress gateway, which needs it on"
+  "SB_EGRESS_GATEWAY_SOCKET" "the chart sets the egress gateway's control socket"
+  "SB_EGRESS_GATEWAY_MODE" "the chart runs the egress gateway in explicit mode: a pod has no firewall to redirect it"
+  "SB_EGRESS_PROXY_PORT" "the chart sets the egress gateway's ports, which its Service and the NetworkPolicy name"
+  "SB_EGRESS_DNS_PORT" "the chart sets the egress gateway's ports, which its Service and the NetworkPolicy name"
+  "SB_EGRESS_LISTEN_ADDR" "the egress gateway listens on the worker pod's address, which its Service reaches" }}
 {{- $env := .Values.worker.extraEnv | default dict }}
 {{- range $k := keys $env | sortAlpha }}
 {{- $v := index $env $k | toString | trim }}
@@ -306,6 +322,15 @@ containers:
       - { name: SB_KUBEPOD_WORKER_CA_CONFIGMAP, value: {{ include "aerolvm.podWorkerCAConfigMap" . | quote }} }
       - { name: SB_KUBEPOD_CLIENT_CERT, value: /etc/aerolvm/worker-cert/tls.crt }
       - { name: SB_KUBEPOD_CLIENT_KEY, value: /etc/aerolvm/worker-cert/tls.key }
+      # Sandbox egress (plans/security-gaps-m1-m4.md §6.3): every sandbox
+      # pod is pointed at the egress gateway's Service (its proxy and its
+      # DNS server), and the gateway, the egress container below, gets each
+      # pod's policy over its control socket. With the NetworkPolicy in
+      # force a pod reaches nothing else, so per-sandbox rules hold.
+      - { name: SB_KUBEPOD_EGRESS_SERVICE, value: {{ printf "%s.%s.svc" (include "aerolvm.podEgressService" .) .Release.Namespace | quote }} }
+      - { name: SB_KUBEPOD_EGRESS_PROXY_PORT, value: "3128" }
+      - { name: SB_KUBEPOD_EGRESS_ENFORCED, value: {{ and .Values.networkPolicy.enabled $p.networkPolicyEnforced | toString | quote }} }
+      - { name: SB_EGRESS_GATEWAY_SOCKET, value: /run/aerolvm-egress/gw/egress-gateway.sock }
       {{- with $p.startTimeout }}
       - { name: SB_KUBEPOD_START_TIMEOUT, value: {{ toString . | quote }} }
       {{- end }}
@@ -330,11 +355,55 @@ containers:
       - { name: run-sandboxd, mountPath: /run/sandboxd }
       - { name: tmp, mountPath: /tmp }
       - { name: worker-cert, mountPath: /etc/aerolvm/worker-cert, readOnly: true }
+      # The egress gateway's control socket, in the egress container's
+      # folder, which this container reads only.
+      - { name: run-egress, mountPath: /run/aerolvm-egress, readOnly: true }
       {{- if .Values.worker.registryCA.existingConfigMap }}
       - { name: registry-ca, mountPath: /etc/aerolvm/registry-ca, readOnly: true }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" . }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" . }}{{ . | nindent 6 }}{{ end }}
+  # The egress gateway, explicit mode: sandbox pods name its proxy
+  # (toolboxd sets HTTP_PROXY) and use it as their DNS server, and it
+  # decides each connection and query on the sandbox's own rules, by the
+  # pod's address. No kernel table, so no rights: not root, no
+  # capability, ports above 1024. Its own process, so a restart of
+  # sandboxd keeps sandbox traffic flowing. It dials for sandboxes from
+  # this pod, so it refuses what sandboxd would: the private ranges, the
+  # cloud metadata address, worker.egressDenyFloor and
+  # worker.egressPrivateRanges.
+  - name: egress
+    image: {{ include "aerolvm.image" (dict "root" . "name" "aerolvm") }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    command: ["/usr/local/bin/sandboxd", "egress-gateway"]
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65532
+      runAsGroup: 65532
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    env:
+      - { name: SB_EGRESS_GATEWAY_MODE, value: explicit }
+      # The socket in a folder of its own, which it makes and keeps others
+      # from writing; only sandboxd's user (65531) may use it.
+      - { name: SB_EGRESS_GATEWAY_SOCKET, value: /run/aerolvm-egress/gw/egress-gateway.sock }
+      - { name: SB_EGRESS_PEER_UIDS, value: "65531" }
+      - { name: SB_EGRESS_PEER_CGROUP, value: none }
+      - { name: SB_EGRESS_STATE_DIR, value: /var/lib/aerolvm-egress }
+      - { name: SB_EGRESS_PROXY_PORT, value: "15080" }
+      - { name: SB_EGRESS_DNS_PORT, value: "53054" }
+      {{- include "aerolvm.egressRangeEnv" . | nindent 6 }}
+    ports:
+      - { name: egress-proxy, containerPort: 15080, protocol: TCP }
+      - { name: egress-dns, containerPort: 53054, protocol: UDP }
+      - { name: egress-dns-tcp, containerPort: 53054, protocol: TCP }
+    resources:
+      {{- toYaml .Values.worker.egress.resources | nindent 6 }}
+    volumeMounts:
+      - { name: run-egress, mountPath: /run/aerolvm-egress }
+      - { name: egress-state, mountPath: /var/lib/aerolvm-egress }
 volumes:
   {{- with include "aerolvm.identityFileVolume" . }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" . }}{{ . | nindent 2 }}{{ end }}
@@ -346,6 +415,10 @@ volumes:
     {{- toYaml .Values.worker.stateVolume | nindent 4 }}
   - { name: run-sandboxd, emptyDir: {} }
   - { name: tmp, emptyDir: {} }
+  # The egress gateway's control socket folder, and its snapshot: a
+  # restarted gateway keeps every sandbox shut until sandboxd syncs it.
+  - { name: run-egress, emptyDir: {} }
+  - { name: egress-state, emptyDir: {} }
   # By key: the certificate and its key, nothing else the Secret holds.
   # 0440 (288), and the pod's group (fsGroup): the agent alone reads them.
   - name: worker-cert

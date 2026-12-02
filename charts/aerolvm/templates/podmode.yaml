@@ -35,6 +35,25 @@ spec:
     spec:
       {{- include "aerolvm.podWorkerPodSpec" . | nindent 6 }}
 ---
+# The egress gateway's Service: each sandbox pod's proxy (3128) and DNS
+# server (53), the egress container of the worker pod. sandboxd looks its
+# cluster IP up and puts it in each sandbox pod it makes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aerolvm.podEgressService" . }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: egress-gateway
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "aerolvm.selector" . | nindent 4 }}
+  ports:
+    - { name: proxy, port: 3128, targetPort: egress-proxy, protocol: TCP }
+    - { name: dns, port: 53, targetPort: egress-dns, protocol: UDP }
+    - { name: dns-tcp, port: 53, targetPort: egress-dns-tcp, protocol: TCP }
+---
 # The worker's own account, with the rights below and no others.
 {{- if $audit.create }}
 # It also carries the audit store's role (audit.credentials.serviceAccount),
@@ -161,14 +180,17 @@ spec:
   validationActions: [Deny]
 {{- if .Values.networkPolicy.enabled }}
 ---
-# Sandbox traffic leaves from each sandbox pod's own address, and pod mode
-# has no firewall on the worker: this policy is the wall. Only the worker
-# reaches a sandbox pod, on toolboxd's ports (2280 health, 2281 the pinned
-# mTLS link). A sandbox reaches the cluster DNS and the internet, without
-# the private ranges (10/8, 172.16/12, 192.168/16, 100.64/10, 169.254/16,
-# the cloud metadata address with it), worker.egressPrivateRanges and
-# worker.egressDenyFloor. Per-sandbox egress rules come with M4 PR 8; until
-# then a create that sets any is refused.
+# The sandbox pods' wall (plans/security-gaps-m1-m4.md §6.3). A sandbox pod
+# has no firewall of its own, so this policy is what holds its rules. Only
+# the worker reaches it, on toolboxd's ports (2280 health, 2281 the pinned
+# mTLS link). It reaches only the egress gateway, in the worker pod: the
+# proxy and the filtering DNS. Nothing else, so traffic that ignores the
+# proxy goes nowhere, and every connection and DNS query is decided on the
+# sandbox's own rules, logged with its ID. The gateway refuses private
+# addresses (the cloud metadata address among them), worker.egressDenyFloor
+# and worker.egressPrivateRanges unless the sandbox's own rules open a
+# range (never the metadata address or the floor). The ports are the
+# gateway's own: a policy is held on the pod a Service sends to.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -194,35 +216,41 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dns.namespace }}
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
           podSelector:
             matchLabels:
-              {{- toYaml .Values.networkPolicy.dns.podLabels | nindent 14 }}
+              {{- include "aerolvm.selector" . | nindent 14 }}
       ports:
-        - { protocol: UDP, port: 53 }
-        - { protocol: TCP, port: 53 }
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 100.64.0.0/10
-              - 169.254.0.0/16
-              {{- range concat (.Values.worker.egressPrivateRanges | default list) (.Values.worker.egressDenyFloor | default list) }}
-              {{- if not (contains ":" .) }}
-              - {{ include "aerolvm.cidr" . }}
-              {{- end }}
-              {{- end }}
-    {{- with .Values.networkPolicy.extraEgressCIDRs }}
-    # Ranges opened on purpose (networkPolicy.extraEgressCIDRs).
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ include "aerolvm.cidr" . }}
-        {{- end }}
-    {{- end }}
+        - { protocol: TCP, port: 15080 }
+        - { protocol: UDP, port: 53054 }
+        - { protocol: TCP, port: 53054 }
+---
+# Who reaches the worker pod: anyone on the API port, as without a policy;
+# the egress gateway's ports only from sandbox pods. The gateway knows a
+# sandbox by its pod's address, so nothing outside the sandbox namespace
+# is let near it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-worker-ingress
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "aerolvm.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 21212 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ns }}
+      ports:
+        - { protocol: TCP, port: 15080 }
+        - { protocol: UDP, port: 53054 }
+        - { protocol: TCP, port: 53054 }
 {{- end }}
 {{- $cert := $p.workerCertificate | default dict }}
 {{- if not $cert.existingSecret }}

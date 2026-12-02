@@ -25,22 +25,29 @@ The worker pod passes Pod Security restricted: label this namespace for it
 {{- if not $p.createSandboxNamespace }} Label {{ $p.sandboxNamespace }}
 pod-security.kubernetes.io/enforce=baseline.
 {{- end }}
+
+
+Sandbox traffic goes through the egress gateway (the worker pod's egress
+container): each sandbox pod uses it as its proxy and its DNS server, and
+it applies each sandbox's own egress rules.
 {{- if .Values.networkPolicy.enabled }}
 
-The NetworkPolicy on {{ $p.sandboxNamespace }} is the only wall between a sandbox and
-private addresses: sandboxd has no firewall of its own in pod mode.
+The NetworkPolicy on {{ $p.sandboxNamespace }} lets sandbox pods reach only that
+gateway: sandboxd has no firewall of its own in pod mode.
 {{- if $p.networkPolicyEnforced }}
 podMode.networkPolicyEnforced says your network plugin enforces it. If it
-does not (the AWS VPC CNI on its defaults, flannel), sandboxes reach the
-cloud metadata address, the VPC and every pod.
+does not (the AWS VPC CNI on its defaults, flannel), sandboxes go around
+the gateway and reach the cloud metadata address, the VPC and every pod.
 {{- else }}
 podMode.networkPolicyEnforced is false: your network plugin may not enforce
-it, and sandboxes may reach the cloud metadata address, the VPC and every pod.
+it, so sandboxes may go around the gateway and reach the cloud metadata
+address, the VPC and every pod. Creates with egress rules are refused.
 {{- end }}
 {{- else }}
 
-networkPolicy.enabled is false: nothing keeps sandboxes off private
-addresses (the cloud metadata address, the VPC, every pod and Service).
+networkPolicy.enabled is false: sandboxes can go around the gateway, and
+nothing keeps them off private addresses (the cloud metadata address, the
+VPC, every pod and Service). Creates with egress rules are refused.
 {{- end }}
 {{- if not ($p.workerCertificate | default dict).existingSecret }}
 
