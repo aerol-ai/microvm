@@ -42,6 +42,9 @@
     },
     "@expressive-code/core": {
       "postcss-nested": "^7.0.2"
+    },
+    "miniflare": {
+      "ws": "8.23.0"
     }
   },
   "engines": {

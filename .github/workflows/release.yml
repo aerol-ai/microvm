@@ -1120,11 +1120,12 @@ jobs:
 
       # No registry-url: setup-node would write an _authToken line into
       # .npmrc, and any _authToken makes npm skip OIDC trusted publishing
-      # (actions/setup-node#1551).
+      # (actions/setup-node#1551). Node 24.23.0 ships npm 11.21.3, which can
+      # publish with OIDC; the exact Node version pins that npm.
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
-          node-version: 22
+          node-version: 24.23.0
 
       - name: Download the aerolvm binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -1137,11 +1138,10 @@ jobs:
 
       - name: Publish through GitHub OIDC trusted publishing
         run: |
-          # Node 22 ships npm older than 11.5.1, the first release that can
-          # publish with OIDC. .github/npm-cli pins a newer one; see the
-          # npm job in publish-sdks.yml.
-          npm ci --prefix "$GITHUB_WORKSPACE/.github/npm-cli"
-          npm_bin="$GITHUB_WORKSPACE/.github/npm-cli/node_modules/.bin/npm"
+          # npm 11.5.1 is the first release that can publish with OIDC. The
+          # npm that ships with Node 24.23.0 is 11.21.3; the check below
+          # refuses an older one.
+          npm_bin="npm"
           node -e 'const [maj,min,pat]=process.argv[1].split(".").map(Number); if (maj<11 || (maj===11 && (min<5 || (min===5 && pat<1)))) { console.error("npm "+process.argv[1]+" cannot do trusted publishing; need >= 11.5.1"); process.exit(1); }' "$("$npm_bin" -v)"
           version="${VERSION#v}"
           # A prerelease must not become what `npx @aerol-ai/aerolvm` runs.

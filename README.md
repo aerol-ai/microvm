@@ -355,12 +355,12 @@ A released version's dependencies are the ones recorded in the committed manifes
 | Go daemon and Go SDK | `go.mod`, `go.sum` | Go modules (`go build`, `go test`) |
 | TypeScript SDK | `sdk/typescript/package-lock.json` | `npm ci` |
 | Docs site | `docs/package-lock.json` | `npm ci` |
-| Release npm CLI | `.github/npm-cli/package-lock.json` | `npm ci` |
+| npm used to publish | the npm that ships with Node 24.23.0 (`node-version` in `.github/workflows/publish-sdks.yml` and `.github/workflows/release.yml`) | `actions/setup-node` |
 | Python SDK | `sdk/python/pyproject.toml`, `sdk/python/requirements-ci.txt` | `pip install --require-hashes` |
 | Java SDK | `sdk/java/pom.xml` | Maven (`mvn`) |
 | Rust SDK | `sdk/rust/Cargo.lock` | `cargo test --locked` / `cargo publish` |
 
-[Dependabot](.github/dependabot.yml) opens a weekly pull request for Go modules, GitHub Actions, npm (the docs site and the TypeScript SDK), pip, Maven, and Cargo. Dependabot security updates are enabled on the repository. The pinned npm CLI under `.github/npm-cli` is outside that schedule; it changes only when its lockfile is updated in a pull request. The Go CI job also runs `govulncheck` against the module graph.
+[Dependabot](.github/dependabot.yml) opens a weekly pull request for Go modules, GitHub Actions, npm (the docs site and the TypeScript SDK), pip, Maven, and Cargo. Dependabot security updates are enabled on the repository. The Node version that the npm publish jobs pin is outside that schedule; it changes only in a pull request. The Go CI job also runs `govulncheck` against the module graph.
 
 ## Access to sensitive resources
 
