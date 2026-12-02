@@ -71,12 +71,14 @@ func TestKubernetesImagePins(t *testing.T) {
 			t.Errorf("versions.env pins %s: the Nitro guest kernel's pin lives in packaging/guest-kernel/nitro.env", key)
 		}
 	}
-	// build-images.sh passes these two nitro.env lines as build args too.
+	// build-images.sh passes these two nitro.env lines as build args too,
+	// and the measured guest's EIF pin from packaging/guest-initrd.
 	for key, value := range readGuestKernelEnv(t) {
 		if key == "NITRO_KERNEL_SHA256_X86_64" || key == "NITRO_KERNEL_CONFIG_SHA256_X86_64" {
 			pins[key] = value
 		}
 	}
+	pins["NITRO_GUEST_EIF_SHA256_X86_64"] = readGuestInitrdEnv(t)["NITRO_GUEST_EIF_SHA256_X86_64"]
 	argRE := regexp.MustCompile(`(?m)^ARG ([A-Z0-9_]+)`)
 	fromRE := regexp.MustCompile(`(?m)^FROM (\S+)`)
 	// The base sits in the FROM line itself, pinned by its multi-arch index
@@ -102,7 +104,7 @@ func TestKubernetesImagePins(t *testing.T) {
 			case "TARGETARCH", "VERSION", "REVISION":
 			default:
 				if _, ok := pins[arg]; !ok {
-					t.Errorf("%s: ARG %s is not pinned in versions.env (or nitro.env's kernel pins)", file, arg)
+					t.Errorf("%s: ARG %s is not pinned in versions.env (or the nitro.env pins build-images.sh passes)", file, arg)
 				}
 			}
 		}

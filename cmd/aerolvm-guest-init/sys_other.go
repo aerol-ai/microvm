@@ -17,11 +17,17 @@ type otherSystem struct{}
 
 func newSystem() system { return otherSystem{} }
 
-func (otherSystem) pid() int                          { return os.Getpid() }
-func (otherSystem) mount() error                      { return errLinuxOnly }
-func (otherSystem) console() io.Writer                { return os.Stderr }
-func (otherSystem) release() string                   { return "" }
-func (otherSystem) dial() (io.ReadWriteCloser, error) { return nil, errLinuxOnly }
-func (otherSystem) nsm([]byte) ([]byte, error)        { return nil, errLinuxOnly }
-func (otherSystem) sleep(time.Duration)               {}
-func (otherSystem) powerOff() error                   { return errLinuxOnly }
+func (otherSystem) pid() int                                    { return os.Getpid() }
+func (otherSystem) mount() error                                { return errLinuxOnly }
+func (otherSystem) console() io.Writer                          { return os.Stderr }
+func (otherSystem) release() string                             { return "" }
+func (otherSystem) dial() (conn, error)                         { return nil, errLinuxOnly }
+func (otherSystem) nsm([]byte) ([]byte, error)                  { return nil, errLinuxOnly }
+func (otherSystem) sleep(time.Duration)                         {}
+func (otherSystem) powerOff() error                             { return errLinuxOnly }
+func (otherSystem) links() ([]link, error)                      { return nil, errLinuxOnly }
+func (otherSystem) netlink([]byte) ([]byte, error)              { return nil, errLinuxOnly }
+func (otherSystem) mountRoot(string) error                      { return errLinuxOnly }
+func (otherSystem) writeFile(string, []byte, os.FileMode) error { return errLinuxOnly }
+func (otherSystem) switchRoot() error                           { return errLinuxOnly }
+func (otherSystem) exec(string, []string, []string) error       { return errLinuxOnly }

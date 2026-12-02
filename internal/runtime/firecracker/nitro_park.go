@@ -289,6 +289,9 @@ func (d *Driver) newNitroParkPool(entries []config.NitroParkedPoolEntry, interva
 	switch {
 	case !d.nitro():
 		return nil, fmt.Errorf("firecracker nitro parked pool: this node's backend is %q; only a Nitro node parks VMs", d.cfg.Backend)
+	case d.confidential():
+		// The config refuses this too (SB_FIRECRACKER_NITRO_PARKED_POOL).
+		return nil, errors.New("firecracker nitro parked pool: a confidential VM measures its sandbox as it boots (nitro_guest.go), and a parked VM has none yet")
 	case d.parked != nil:
 		return nil, errors.New("firecracker nitro parked pool: already started")
 	case d.cfg.ToolboxBinaryPath == "":

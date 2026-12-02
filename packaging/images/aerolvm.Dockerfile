@@ -44,6 +44,7 @@ ARG FIRECRACKER_NITRO_SHA256_AMD64
 ARG FIRECRACKER_NITRO_SHA256_ARM64
 ARG NITRO_KERNEL_SHA256_X86_64
 ARG NITRO_KERNEL_CONFIG_SHA256_X86_64
+ARG NITRO_GUEST_EIF_SHA256_X86_64
 ARG GVISOR_RELEASE
 ARG GVISOR_SHA512_AMD64
 ARG GVISOR_SHA512_ARM64
@@ -142,6 +143,18 @@ RUN set -eu; \
     echo "${NITRO_KERNEL_SHA256_X86_64}  /nitro-guest-kernel/bzImage" | sha256sum -c --quiet -; \
     echo "${NITRO_KERNEL_CONFIG_SHA256_X86_64}  /nitro-guest-kernel/bzImage.config" | sha256sum -c --quiet -; \
     install -m 0644 /nitro-guest-kernel/bzImage /nitro-guest-kernel/bzImage.config /out/fc-nitro/
+# The measured guest every confidential VM boots (packaging/guest-initrd):
+# the EIF a release publishes with its PCRs, built on the kernel above.
+# The same rules as the kernel: handed in by the release (build-images.sh
+# puts it in <arch>/nitro-guest-image/), in only with the SHA-256 pinned in
+# packaging/guest-initrd/nitro.env, optional for an image built without it
+# (a confidential pool on that image fails its health check).
+COPY ${TARGETARCH}/nitro-guest-imag[e]/ /nitro-guest-image/
+RUN set -eu; \
+    [ -e /nitro-guest-image/nitro-guest.eif ] || exit 0; \
+    [ "$TARGETARCH" = amd64 ] || { echo "the measured guest is x86_64 only" >&2; exit 1; }; \
+    echo "${NITRO_GUEST_EIF_SHA256_X86_64}  /nitro-guest-image/nitro-guest.eif" | sha256sum -c --quiet -; \
+    install -m 0644 /nitro-guest-image/nitro-guest.eif /out/fc-nitro/
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG TARGETARCH
@@ -181,8 +194,9 @@ COPY --from=fetch /out/fc/firecracker /out/fc/jailer /out/runsc /usr/local/bin/
 # Not under /var/lib/sandboxd, the worker pod's state volume, which would
 # hide it: the chart points SB_FIRECRACKER_KERNEL here.
 COPY --from=fetch /out/fc/vmlinux /out/fc/vmlinux.config /opt/aerolvm/firecracker/
-# The Nitro backend's Firecracker, jailer and guest kernel; the chart points
-# a nitro pool here (empty on arm64, and no kernel when the build had none).
+# The Nitro backend's Firecracker, jailer, guest kernel and measured guest;
+# the chart points a nitro pool here (empty on arm64, and no kernel or EIF
+# when the build had none).
 COPY --from=fetch /out/fc-nitro/ /opt/aerolvm/firecracker-nitro/
 COPY ${TARGETARCH}/sandboxd ${TARGETARCH}/toolboxd /usr/local/bin/
 # The root helper and, for a signed release, aerolvm-rootd.manifest and

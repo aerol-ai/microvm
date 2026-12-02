@@ -5,12 +5,15 @@
 // PCR0, PCR1 and PCR2 before the guest runs, and every release publishes
 // those values. So this program is part of what a release's PCRs name.
 //
-// This version does only what is needed to check the published PCRs
-// against a real attestation document: it mounts /proc, /sys and /dev,
-// dials the parent instance over vsock, and answers each ATTEST request
-// with the attestation document /dev/nsm returns. The next M3 step fills it
-// in: it extends PCR16-18 (the image, the profile, the sandbox) and then
-// starts the sandbox.
+// It mounts /proc, /sys and /dev, dials the parent instance over vsock
+// (protocol.go), and answers each ATTEST request with the attestation
+// document /dev/nsm returns. A confidential sandbox boots this image, the
+// same for every sandbox, so the parent hands the guest its sandbox over
+// that channel (BOOT, boot.go): the init measures the image, the profile
+// and the sandbox into PCR16-18 and locks them, sets up the network and
+// mounts the sandbox's disk, and on the parent's DONE makes that disk the
+// root and runs toolboxd-init there, as the kernel did on the command
+// line's root= and init= before.
 //
 // It uses the standard library only. So the initrd's bytes depend on this
 // folder and the Go toolchain pinned in packaging/guest-initrd/nitro.env,

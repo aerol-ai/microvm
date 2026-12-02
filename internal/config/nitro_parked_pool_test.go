@@ -26,6 +26,8 @@ func TestLoadNitroParkedPool(t *testing.T) {
 			"SB_FIRECRACKER_NITRO_PARKED_POOL": `[{"image":" alpine:3.20 ","vcpus":1,"memory_mb":256,"count":1},{"image":"alpine:3.20","vcpus":2,"memory_mb":1024,"disk_gb":4,"count":3}]`},
 			want: []NitroParkedPoolEntry{{Image: "alpine:3.20", VCPUs: 1, MemoryMB: 256, Count: 1}, {Image: "alpine:3.20", VCPUs: 2, MemoryMB: 1024, DiskGB: 4, Count: 3}}},
 		{name: "a kvm node refuses it", env: map[string]string{"SB_FIRECRACKER_NITRO_PARKED_POOL": one}, wantErr: "needs SB_FIRECRACKER_BACKEND=nitro"},
+		{name: "confidential mode refuses it: a parked VM has no sandbox to measure", env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro",
+			"SB_FIRECRACKER_NITRO_MODE": "confidential", "SB_FIRECRACKER_NITRO_PARKED_POOL": one}, wantErr: "cannot work with SB_FIRECRACKER_NITRO_MODE=confidential"},
 		{name: "not JSON", env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro", "SB_FIRECRACKER_NITRO_PARKED_POOL": "python=2"}, wantErr: "not a JSON list"},
 		{name: "a typo'd field", env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro",
 			"SB_FIRECRACKER_NITRO_PARKED_POOL": `[{"image":"a","vcpus":1,"memoryMB":512,"count":1}]`}, wantErr: "memoryMB"},
@@ -50,7 +52,7 @@ func TestLoadNitroParkedPool(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SB_PAT_TOKEN", "operator-pat")
-			for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_PARKED_POOL", "SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", "SB_FIRECRACKER_TAP_POOL_SIZE"} {
+			for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_MODE", "SB_FIRECRACKER_NITRO_PARKED_POOL", "SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", "SB_FIRECRACKER_TAP_POOL_SIZE"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {

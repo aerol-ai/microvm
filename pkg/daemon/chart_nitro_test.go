@@ -39,9 +39,11 @@ func TestChartNitroWorkerPool(t *testing.T) {
 		{name: "nitro", flags: append(fc, "--set", "worker.firecracker.backend=nitro"), preflight: "--nitro", runtime: models.RuntimeFirecrackerNitro,
 			env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro", "SB_FIRECRACKER_NITRO_MODE": "direct",
 				"SB_FIRECRACKER_BINARY": "/opt/aerolvm/firecracker-nitro/firecracker", "SB_JAILER_BINARY": "/opt/aerolvm/firecracker-nitro/jailer",
-				"SB_FIRECRACKER_KERNEL": "/opt/aerolvm/firecracker-nitro/bzImage"}},
-		{name: "nitro, confidential", flags: append(fc, "--set", "worker.firecracker.backend=nitro", "--set", "worker.firecracker.nitroMode=confidential"),
-			preflight: "--nitro", runtime: models.RuntimeFirecrackerNitro, env: map[string]string{"SB_FIRECRACKER_NITRO_MODE": "confidential"}},
+				"SB_FIRECRACKER_KERNEL": "/opt/aerolvm/firecracker-nitro/bzImage"},
+			absent: []string{"SB_FIRECRACKER_NITRO_EIF"}},
+		{name: "nitro, confidential: the image's measured guest", flags: append(fc, "--set", "worker.firecracker.backend=nitro", "--set", "worker.firecracker.nitroMode=confidential"),
+			preflight: "--nitro", runtime: models.RuntimeFirecrackerNitro, env: map[string]string{"SB_FIRECRACKER_NITRO_MODE": "confidential",
+				"SB_FIRECRACKER_NITRO_EIF": "/opt/aerolvm/firecracker-nitro/nitro-guest.eif"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := renderChart(helm, tc.flags...)
@@ -72,7 +74,7 @@ func TestChartNitroWorkerPool(t *testing.T) {
 			}
 			// sandboxd takes what the chart renders.
 			t.Setenv("SB_PAT_TOKEN", "chart-test")
-			for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_MODE"} {
+			for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_MODE", "SB_FIRECRACKER_NITRO_EIF"} {
 				t.Setenv(k, env[k])
 			}
 			cfg, err := config.Load()
@@ -281,5 +283,12 @@ func TestChartNitroParkedPool(t *testing.T) {
 	_, err = renderChart(helm, append([]string{"--set", "worker.firecracker.enabled=true"}, parked...)...)
 	if err == nil || !strings.Contains(err.Error(), "nitroParkedPool needs worker.firecracker.enabled and backend: nitro") {
 		t.Fatalf("a KVM pool with a parked pool: err = %v", err)
+	}
+
+	// A confidential pool parks nothing: refused at helm install, as
+	// sandboxd would refuse it at start.
+	_, err = renderChart(helm, append(append(nitro, "--set", "worker.firecracker.nitroMode=confidential"), parked...)...)
+	if err == nil || !strings.Contains(err.Error(), "nitroParkedPool cannot work with nitroMode: confidential") {
+		t.Fatalf("a confidential pool with a parked pool: err = %v", err)
 	}
 }

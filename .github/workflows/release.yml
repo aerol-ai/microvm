@@ -494,6 +494,16 @@ jobs:
           name: dist-nitro-guest-kernel
           path: dist
 
+      # The measured guest (the EIF) this run built and checked against its
+      # pins (guest-kernel), the one the release publishes with its PCRs:
+      # the aerolvm image carries it for confidential Nitro VMs and checks
+      # it against the pin again.
+      - name: Download the measured guest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist-nitro-guest-image
+          path: dist
+
       - name: Set up QEMU (arm64 package installs)
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 

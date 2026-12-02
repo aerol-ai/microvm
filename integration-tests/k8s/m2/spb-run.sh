@@ -80,6 +80,17 @@ for step in $(cat /opt/spb/steps); do
         tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
       fi
       ;;
+    sandboxd-confidential)
+      # The same sandboxd in confidential mode: every VM boots the measured
+      # guest (plan §5.4, M3 step 2); no parked pool.
+      if bash /opt/spb/kit/spb-sandboxd.sh /opt/spb/src /opt/spb/kit confidential >/root/spb-sandboxd-setup.log 2>&1; then
+        say "sandboxd setup: $(tail -1 /root/spb-sandboxd-setup.log | cut -c1-300)"
+        spb sandboxd-confidential --samples 4
+      else
+        say "sandboxd setup FAILED; last lines:"
+        tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
+      fi
+      ;;
     probe-*) spb probe --what "${step#probe-}" ;;
     *) say "unknown step $step" ;;
   esac

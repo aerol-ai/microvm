@@ -113,6 +113,10 @@ type vmmRecord struct {
 	// manifest needs. A restarted sandboxd registers such a VM as ended
 	// (adoptEndedNitroVM) so the disks in its run folder are not lost.
 	NitroEnded *firecracker.MachineConfig `json:"nitro_ended,omitempty"`
+	// GuestMeasure is what a confidential Nitro VM measured into PCR16-18
+	// (nitro_guest.go), taken back on adoption, so its stop's manifest
+	// still has it after a sandboxd restart.
+	GuestMeasure *guestMeasure `json:"guest_measure,omitempty"`
 }
 
 func (d *Driver) vmmRecordDir() string {
@@ -345,6 +349,7 @@ func (d *Driver) unregister(sandboxID string) (VMMHandle, bool) {
 	delete(d.nestedVirt, sandboxID)
 	delete(d.frozenAdopted, sandboxID)
 	delete(d.nitroEnded, sandboxID)
+	delete(d.guestMeasures, sandboxID)
 	d.mu.Unlock()
 	d.rssUnregister(sandboxID)
 	d.removeVMMRecord(sandboxID)
@@ -369,12 +374,23 @@ func (d *Driver) writeVMMRecord(sandboxID string, handle VMMHandle, guestCID uin
 		return fmt.Errorf("read boot id: %w", err)
 	}
 	hold, _ := d.budget.holding(sandboxID)
-	return writeRecordFile(dir, vmmRecord{
+	rec := vmmRecord{
 		SandboxID: sandboxID, PID: pid, StartTicks: ticks, BootID: boot,
 		APISocket: handle.APISocket(), RunDir: handle.RunDir(), VsockCID: guestCID,
 		OwnsRunDir: ownsRunDir, NestedVirt: nestedVirt,
 		NitroVcpus: hold.vcpus, NitroMemMiB: hold.memMiB,
-	})
+	}
+	if m, ok := d.guestMeasureOf(sandboxID); ok {
+		rec.GuestMeasure = &m
+	}
+	return writeRecordFile(dir, rec)
+}
+
+// adoptGuestMeasure takes back a recorded VM's measure (guestMeasures).
+func (d *Driver) adoptGuestMeasure(rec vmmRecord) {
+	if rec.GuestMeasure != nil {
+		d.setGuestMeasure(rec.SandboxID, *rec.GuestMeasure)
+	}
 }
 
 // writeRecordFile writes rec under dir, whole or not at all.
@@ -598,6 +614,7 @@ func (d *Driver) adoptVM(ctx context.Context, rec vmmRecord, keep VMMKeeper) boo
 	}
 	d.mu.Unlock()
 	d.budget.adopt(rec.SandboxID, nitroHold{vcpus: rec.NitroVcpus, memMiB: rec.NitroMemMiB})
+	d.adoptGuestMeasure(rec)
 	d.rssRegister(rec.SandboxID, rec.PID)
 	// A release before this one started every VM in the VMs' shared
 	// cgroup: a group of its own lets the ownership lease freeze it alone.
@@ -623,6 +640,7 @@ func (d *Driver) adoptEndedNitroVM(rec vmmRecord) {
 	d.guestCID[rec.SandboxID] = rec.VsockCID
 	d.nitroEnded[rec.SandboxID] = *rec.NitroEnded
 	d.mu.Unlock()
+	d.adoptGuestMeasure(rec)
 	d.logger.Info("firecracker adopt: a Nitro VM a stop ended before keeping its disks; the next stop or start keeps them",
 		"sandbox_id", rec.SandboxID, "run_dir", rec.RunDir)
 }
@@ -655,6 +673,9 @@ func (d *Driver) markVMMRecordEnded(sandboxID string, handle VMMHandle, guestCID
 		}
 	}
 	rec.NitroEnded = &mc
+	if m, ok := d.guestMeasureOf(sandboxID); ok {
+		rec.GuestMeasure = &m
+	}
 	// The enclave ended with the VM, and stopNitro gave its share back: a
 	// restart must not take it again.
 	rec.NitroVcpus, rec.NitroMemMiB = 0, 0
