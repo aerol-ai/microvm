@@ -35,6 +35,8 @@ type gatewayPodDriver struct {
 	released  []string
 	adoptErr  error
 	destroyed []string
+	// silent reports no address, as a driver with no gate would.
+	silent bool
 }
 
 var (
@@ -52,8 +54,11 @@ func (d *gatewayPodDriver) newPod(ctx context.Context, ref string) (*models.Sand
 	d.next++
 	ip := fmt.Sprintf("10.244.0.%d", d.next)
 	d.ips[ref] = ip
+	silent := d.silent
 	d.mu.Unlock()
-	runtime.NotifyAddressReady(ctx, ip)
+	if !silent {
+		runtime.NotifyAddressReady(ctx, ip)
+	}
 	attached := d.gw.isAttached(ref)
 	d.mu.Lock()
 	d.atAdopt = append(d.atAdopt, attached)
@@ -591,5 +596,63 @@ func TestApplyPodPolicyFailures(t *testing.T) {
 	shut.NetworkBlockAll = true
 	if err := svc.applyPodPolicy(ctx, &shut); err == nil || !strings.Contains(err.Error(), "leave the egress gateway") {
 		t.Fatalf("a failed detach = %v", err)
+	}
+}
+
+// A failover replay never refuses its stored spec: a pod whose attach fails
+// comes up held, shut by the gateway, and the hold's retry attaches it.
+func TestPodEgressReplayAttachFailureHolds(t *testing.T) {
+	svc, gw, _ := newPodGatewayService(t, true)
+	gw.mu.Lock()
+	gw.attachErr = errors.New("gateway down")
+	gw.mu.Unlock()
+	replay := context.WithValue(context.Background(), storedSpecReplayKey{}, true)
+	sb, err := svc.CreateSandbox(replay, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatalf("a replay must not be refused: %v", err)
+	}
+	if gw.isAttached(sb.ID) || gw.blockOf(sb.ID)&egress.BlockHold == 0 {
+		t.Fatalf("attached %v, block %v: want held", gw.isAttached(sb.ID), gw.blockOf(sb.ID))
+	}
+	if st, _ := svc.store.GetEgressState(context.Background(), sb.ID); st.HoldReason != egressHoldUnavailable {
+		t.Fatalf("hold = %q", st.HoldReason)
+	}
+}
+
+// A start whose driver reports no address is enforced after the start.
+func TestPodEgressStartWithoutAGate(t *testing.T) {
+	ctx := context.Background()
+	svc, gw, pod := newPodGatewayService(t, true)
+	sb, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.StopSandbox(ctx, sb.ID); err != nil {
+		t.Fatal(err)
+	}
+	pod.mu.Lock()
+	pod.silent = true
+	pod.mu.Unlock()
+	if _, err := svc.StartSandbox(ctx, sb.ID); err != nil {
+		t.Fatal(err)
+	}
+	if spec, ok := gw.spec(sb.ID); !ok || spec.IP.String() != pod.ip(sb.ID) {
+		t.Fatalf("after a start with no gate: %+v %v", spec, ok)
+	}
+}
+
+// A lost gateway table holds every running pod, re-syncs, and re-attaches
+// them: pods have no host-rule runtime, and are recovered all the same.
+func TestPodEgressLayoutLossRecovers(t *testing.T) {
+	ctx := context.Background()
+	svc, gw, pod := newPodGatewayService(t, true)
+	sb, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.onEgressLayoutLost(ctx)
+	spec, ok := gw.spec(sb.ID)
+	if !ok || spec.IP.String() != pod.ip(sb.ID) || gw.blockOf(sb.ID)&egress.BlockHold != 0 {
+		t.Fatalf("after recovery: %+v %v block %v", spec, ok, gw.blockOf(sb.ID))
 	}
 }
