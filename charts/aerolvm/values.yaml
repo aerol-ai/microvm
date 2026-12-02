@@ -278,8 +278,9 @@ worker:
   # Linux 2023 kernel-6.18 image and a memory pool for the VMs
   # (nitro_enclaves.mempool on the kernel line); the preflight checks all
   # three. amd64 only for now. nitroMode: direct (the host can read a VM's
-  # memory) or confidential (it cannot).
-  # nitroParkedPool (nitro only, off when empty): VMs each worker keeps
+  # memory) or confidential (it cannot; every VM boots the measured guest
+  # the image carries, whose PCRs each release publishes).
+  # nitroParkedPool (nitro, direct mode only, off when empty): VMs each worker keeps
   # booted ahead, per image and shape. A create of exactly that image,
   # vcpus, memory and disk (no registry login, overlay or egress policy)
   # takes one and skips the boot. Parked VMs count toward the machine's
