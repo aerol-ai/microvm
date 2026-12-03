@@ -42,10 +42,12 @@ Checks, each recorded:
      a guest_attestation release_refused and no token released. sandboxd
      restarted as it was;
   f. the open profile: sandboxd restarted with
-     SB_FIRECRACKER_NITRO_PROFILE=open; the server releases (open is a
-     profile it releases to) but the key policy pins PCR17 to sealed, so
-     the create must fail after an identity.token_issued for it, and its
-     guest_attestation names the open profile's PCR17. Restored;
+     SB_FIRECRACKER_NITRO_PROFILE=open and SB_CONFIDENTIAL_PROFILES=
+     sealed,open (by default a server releases to sealed guests only and
+     would refuse this one itself, before KMS saw it); the server releases
+     but the key policy pins PCR17 to sealed, so the create must fail
+     after an identity.token_issued for it, and its guest_attestation
+     names the open profile's PCR17. Restored;
   g. every sandbox deleted (with its stopped folder), sandboxd stopped,
      and nothing left: no Firecracker process, no TAP.
 Since A started and restarted through the same STS and KMS path, B's and
@@ -615,7 +617,10 @@ def run(a, record, say):
     out["deleted"] = guarded(delete_all, ids, say)
     if orig:
         out["wrong_agent"] = guarded(refused_create, body, {"SB_CONFIDENTIAL_AGENT_SHA256": ZERO_AGENT}, orig, say, "release_refused")
-        out["open_profile"] = guarded(refused_create, body, {"SB_FIRECRACKER_NITRO_PROFILE": "open"}, orig, say, "kms_refused")
+        # The server is told to release to open guests too, so the refusal
+        # this proves is the key policy's PCR17 pin, not the server's.
+        out["open_profile"] = guarded(refused_create, body, {"SB_FIRECRACKER_NITRO_PROFILE": "open",
+                                                             "SB_CONFIDENTIAL_PROFILES": "sealed,open"}, orig, say, "kms_refused")
     else:
         out["wrong_agent"] = out["open_profile"] = {"ok": False, "error": "no sandboxd env file to restart from"}
     out["cleanup"] = guarded(delete_all, ids, say)

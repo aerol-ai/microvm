@@ -1165,7 +1165,28 @@ func (c *Cluster) ReserveOnTarget(ctx context.Context, sandboxID string, target 
 		OwnerRef:             secrets.OwnerRef,
 		ExpiresUnix:          time.Now().Add(ttl).Unix(),
 	}
+	cmd.Confidential, cmd.ConfidentialImage = c.confidentialRecord(target.NodeID, redacted)
 	return c.applyCommand(ctx, cmd)
+}
+
+// confidentialRecord is the record this node stamps on a reservation of
+// spec on nodeID (fsm_confidential.go): only a server stamps one, only
+// once every server keeps it (the active cluster version), and only for
+// a Firecracker create on a node whose lease says it runs confidential
+// guests. Boot path: one map read under a read lock for every create;
+// the role check (the Raft configuration, held in memory) only for a
+// confidential one.
+func (c *Cluster) confidentialRecord(nodeID string, spec *models.CreateSandboxRequest) (bool, string) {
+	if c == nil || c.fsm == nil {
+		return false, ""
+	}
+	confidential, image := confidentialRecordFor(c.capacityLeases.confidentialGuests(nodeID), spec)
+	// A node the leader would not take for a server would see its whole
+	// reservation refused (peerMayPropose), so it stamps nothing.
+	if !confidential || c.fsm.activeFVValue() < confidentialRecordFSMOpsVersion || c.PeerRoleFor(c.nodeID, "") != JoinRoleServer {
+		return false, ""
+	}
+	return true, image
 }
 
 // ReserveBatchOnTargets commits multiple reservation intents in one Raft entry.
@@ -1210,6 +1231,8 @@ func (c *Cluster) ReserveBatchOnTargets(ctx context.Context, reservations []Plac
 			OwnerRef:             r.Secrets.OwnerRef,
 			ExpiresUnix:          now.Add(r.TTL).Unix(),
 		})
+		last := &cmd.Reservations[len(cmd.Reservations)-1]
+		last.Confidential, last.ConfidentialImage = c.confidentialRecord(r.Target.NodeID, r.Redacted)
 	}
 	return c.applyCommand(ctx, cmd)
 }

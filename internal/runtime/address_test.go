@@ -71,3 +71,31 @@ func TestNotifyAddressReady(t *testing.T) {
 		t.Fatalf("known %v, %v", o.known, err)
 	}
 }
+
+type recOpener struct {
+	recObserver
+	opened int
+	err    error
+}
+
+func (o *recOpener) OpenEgress(context.Context) error { o.opened++; return o.err }
+
+// TestOpenEgress: an opener is asked and its error is the driver's; a
+// plain observer, or none, needs nothing opened.
+func TestOpenEgress(t *testing.T) {
+	if err := OpenEgress(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := OpenEgress(WithAddressObserver(context.Background(), &recObserver{})); err != nil {
+		t.Fatal(err)
+	}
+	o := &recOpener{}
+	ctx := WithAddressObserver(context.Background(), o)
+	if err := OpenEgress(ctx); err != nil || o.opened != 1 {
+		t.Fatalf("opened %d, %v", o.opened, err)
+	}
+	o.err = errors.New("not attached")
+	if err := OpenEgress(ctx); !errors.Is(err, o.err) || o.opened != 2 {
+		t.Fatalf("the opener's error = %v", err)
+	}
+}

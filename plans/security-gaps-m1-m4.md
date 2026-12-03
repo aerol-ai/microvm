@@ -1383,7 +1383,7 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
      equal to the image digest the control plane recorded at create (eng
      review D12), PCR17 an allowed profile, PCR18 the right sandbox,
      PCR19 the KMS settings it expects, a fresh nonce a server made (PCR4,
-     the instance, is not checked in v1: owner change to D12, 2026-12-04).
+     the instance, is not checked in v1: owner change to D12, 2026-12-03).
      Then it sends the env encrypted to the key in the document.
    - **Cloud tokens** (`internal/cloudidentity`): the server mints the
      token and encrypts it to the guest's attested key, only after the same
@@ -1562,7 +1562,7 @@ M3c: on request.
   check's `sandboxd-confidential` step proves the guest-verified PCR16
   and that the disk holds only ciphertext.
 - **Built: the KMS release (D7 option B, D12, D13, D19), owner's answers
-  of 2026-12-04, five stacked PRs.** The guest calls STS and KMS itself as
+  of 2026-12-03, five stacked PRs.** The guest calls STS and KMS itself as
   the team's role; no relay. (1) A server checks the guest's document
   (D12: AWS root, nonce, time, PCR0-2 and PCR6, PCR16-19; PCR4 dropped,
   see the D12 history) before it signs the token, with the sandbox as an
@@ -1578,13 +1578,24 @@ M3c: on request.
   expectation for a node that is its own server; the two AWS names kept
   open in the sandbox's egress policy; the wrapped key in the stopped
   folder's manifest; Stop/Start/timers/idle stop/fleet suspend back,
-  Pause and moves still refused. (4) The `sealed` profile in toolboxd
+  Pause still refused. Moves (a disk-only move that carries the wrapped
+  key, D19) are not built here: they come in a follow-up PR after this
+  stack. (4) The `sealed` profile in toolboxd
   (PCR17; no exec, files, sessions, terminals, git or interpreters for
   the host), and the workload's token by attestation too: a new agent
   key and NSM document per delivery, tokens kept at one hour. (5)
   docs/confidential-sandboxes.mdx (trust and key policies on
   `kms:RecipientAttestation:PCR0/17/19` and the encryption context) and
-  the live kit's `sandboxd-kms` step.
+  the live kit's `sandboxd-kms` step. Review round 1 added: a server
+  releases to the `sealed` profile only unless the operator allows
+  `open` (`SB_CONFIDENTIAL_PROFILES`), as point 5 makes sealed the
+  default; in a cluster a server-only placement record of the sandbox's
+  confidential status and image, which the release reads and the plain
+  sign route refuses; STS and KMS open on 443 during the measured boot of
+  a create and a start; the key policy's `Deny` (`Null` on
+  `kms:RecipientAttestation:PCR0`) on every key-material call, and a
+  trust policy that requires the `sandbox` session tag, on a role kept
+  for confidential sandboxes.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's
@@ -2588,9 +2599,9 @@ D) Defer this proposed change only
 Leave the design unchanged and record the gap as an open risk for the M3 PRs; every other choice stays as it is.
 
 State: approved
-Actual answer: A) Apply this change (recommended), owner answer to D12, 2026-11-19; changed by the owner 2026-12-04 (see History)
+Actual answer: A) Apply this change (recommended), owner answer to D12, 2026-11-19; changed by the owner 2026-12-03 (see History)
 Accepted scope: the server mints the sandbox's OIDC token and releases server-held env (Vault or HSM custody) only after the attestation document shows PCR16 equal to the image digest the control plane recorded at create (with an agent the server knows), plus PCR0-2 and PCR6 (the published guest), PCR17 (an allowed profile), PCR18 (the sandbox and its owner), PCR19 (the KMS key, role, region and issuer the server expects) and a fresh nonce a server made; KMS release inherits the check through D7; test: right PCR0/17/18/19 with a different PCR16 gets nothing; plan §5.2 point 4 amended
-History: owner-approved change, 2026-12-04, while building KMS release: PCR4 (the EC2 instance) is not checked in v1. The server has no proof of which instance a node is (a worker's claim would be worth nothing against worker root), and the nonce with PCR16-19 already binds the document to this boot of this sandbox. A node attesting its instance at join (the EC2 instance identity document) would bring the check back. The same day the owner added PCR19 (aerolvm-kms/1 region, role, key, issuer), which the server compares and the customer's key policy pins next to PCR0 and PCR17, and the sealed profile (PCR17) as a node setting.
+History: owner-approved change, 2026-12-03, while building KMS release: PCR4 (the EC2 instance) is not checked in v1. The server has no proof of which instance a node is (a worker's claim would be worth nothing against worker root), and the nonce with PCR16-19 already binds the document to this boot of this sandbox. A node attesting its instance at join (the EC2 instance identity document) would bring the check back. The same day the owner added PCR19 (aerolvm-kms/1 region, role, key, issuer), which the server compares and the customer's key policy pins next to PCR0 and PCR17, and the sealed profile (PCR17) as a node setting.
 
 ### R11: Prove the KMS caller is the sandbox the ciphertext belongs to (outside review O2)
 Finding: O2, HIGH, confidence 8/10, plans/security-gaps-m1-m4.md §5.2 point 4, reviewer Codex (outside voice), checked by /plan-eng-review

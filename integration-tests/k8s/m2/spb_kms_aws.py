@@ -22,13 +22,14 @@ aerol:run=R, itest=true where AWS takes tags):
   - a role aerol-itest-kms-R that only a token of that issuer with
     aud=sts.amazonaws.com and sub=operator:role:kms (an admin token's
     sandbox with role tag kms, internal/cloudidentity Subject) can assume,
-    with session tags;
+    and only with the sandbox session tag (a released token's);
   - a symmetric KMS key (alias alias/aerol-itest-kms-R) whose policy keeps
     the account root as admin and lets the role GenerateDataKey and
     Decrypt only with a Nitro attestation (a Recipient) whose PCR0 is the
     release's measured guest (pcrs.json), PCR17 the sealed profile and
     PCR19 this key, role, region and issuer (pkg/confidential), and only
-    for the sandbox its session tag names, for its disk.
+    for the sandbox its session tag names, for its disk; and denies
+    everyone every key-material call that carries no attestation.
 It writes kms.env (mode 0600): KEY_ARN, ROLE_ARN, ISSUER, REGION, PCR19
 and the two links (PUT_DISCOVERY, PUT_JWKS). The links are bearer links:
 they are never printed.
@@ -36,8 +37,11 @@ they are never printed.
 down schedules the key's deletion (7 days, AWS's minimum) and removes the
 alias, the role, the OIDC provider, every object in the bucket and the
 bucket. Each piece already gone is fine, so it can run any number of
-times. It touches only what is named for the run, and refuses a piece
-whose aerol:run tag names another run. Then it checks each piece is gone.
+times. It touches only what is named for the run, and leaves alone a
+piece whose aerol:run tag names another run or is missing. The bucket
+goes only once the role is gone: its name is the issuer the role trusts,
+and anyone could make a bucket of that name again. Then it checks each
+piece is gone; anything left (or refused) exits 1.
 
 With --dry-run it imports nothing from boto3 and calls nothing: it prints
 every call it would make ("dry-run: <service>.<operation> <JSON>"), with
@@ -62,6 +66,9 @@ AUDIENCE = "sts.amazonaws.com"
 # (internal/cloudidentity SubjectOwner).
 ROLE_TAG = "kms"
 SUBJECT = "operator:role:" + ROLE_TAG
+# The session tag a released token carries: the sandbox's ID
+# (internal/cloudidentity SessionTagSandbox).
+SESSION_TAG = "sandbox"
 # PCR17 and PCR19's texts (pkg/confidential ProfileMeasure, KMSMeasure).
 PROFILE_TEXT = "aerolvm-profile/1 name=%s"
 KMS_TEXT = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
@@ -106,18 +113,36 @@ def bucket_policy(bucket):
 
 
 def trust_policy(provider_arn, host):
-    """Only a token of this issuer, for STS, of an admin's kms sandbox."""
+    """Only a token of this issuer, for STS, of an admin's kms sandbox, and
+    only one that carries the sandbox session tag (and no other tag): a
+    server puts it only on a token it released to an attested guest, so a
+    token from the plain sign route cannot become this role."""
     return {"Version": "2012-10-17", "Statement": [{
         "Sid": "SandboxTokenOfThisIssuer", "Effect": "Allow",
         "Principal": {"Federated": provider_arn},
         "Action": ["sts:AssumeRoleWithWebIdentity", "sts:TagSession"],
-        "Condition": {"StringEquals": {host + ":aud": AUDIENCE, host + ":sub": SUBJECT}}}]}
+        "Condition": {"StringEquals": {host + ":aud": AUDIENCE, host + ":sub": SUBJECT},
+                      "StringLike": {"aws:RequestTag/" + SESSION_TAG: "*"},
+                      "ForAllValues:StringEquals": {"aws:TagKeys": [SESSION_TAG]}}}]}
+
+
+# Every KMS call that can hand out the key's material: the five that take
+# a Recipient attestation (Decrypt, DeriveSharedSecret, GenerateDataKey,
+# GenerateDataKeyPair; GenerateRandom uses no key, so no key policy can
+# hold it), the WithoutPlaintext forms GenerateDataKey* also names, and
+# ReEncrypt, which moves a ciphertext under a key the caller may hold.
+KEY_MATERIAL_ACTIONS = ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"]
 
 
 def key_policy(account, role_arn, pcr0, pcr19):
     """The account root as admin (so the key can never lock everyone out),
     and the role's two disk-key calls, only for an attested guest of the
-    sealed profile with this KMS text, and only for its own sandbox."""
+    sealed profile with this KMS text, and only for its own sandbox. Then a
+    Deny, for everyone, of every key-material call that carries no
+    attestation document: no other statement, IAM policy or grant can hand
+    the key out in the clear (ReEncrypt never carries one, so it is refused
+    outright). The admin calls (the policy, the alias, the deletion) are
+    not key-material calls, so the root stays the key's admin."""
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
          "Action": "kms:*", "Resource": "*"},
@@ -129,8 +154,11 @@ def key_policy(account, role_arn, pcr0, pcr19):
                  "kms:RecipientAttestation:PCR17": measure(PROFILE_TEXT % "sealed"),
                  "kms:RecipientAttestation:PCR19": pcr19},
              "StringEquals": {
-                 "kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
+                 "kms:EncryptionContext:" + SESSION_TAG: "${aws:PrincipalTag/%s}" % SESSION_TAG,
                  "kms:EncryptionContext:purpose": "disk"}}},
+        {"Sid": "NoKeyMaterialWithoutAttestation", "Effect": "Deny", "Principal": "*",
+         "Action": KEY_MATERIAL_ACTIONS, "Resource": "*",
+         "Condition": {"Null": {"kms:RecipientAttestation:PCR0": "true"}}},
     ]}
 
 
@@ -181,7 +209,10 @@ class AWS:
             ("s3", "generate_presigned_url"): "https://%s/%s?X-Amz-Signature=dry" % (n["host"], (kw.get("Params") or {}).get("Key", "")),
             ("iam", "create_open_id_connect_provider"): {"OpenIDConnectProviderArn": "arn:aws:iam::%s:oidc-provider/%s" % (DRY_ACCOUNT, n["host"])},
             ("iam", "create_role"): {"Role": {"Arn": "arn:aws:iam::%s:role/%s" % (DRY_ACCOUNT, n["role"])}},
-            ("iam", "get_role"): {"Role": {"Arn": "arn:aws:iam::%s:role/%s" % (DRY_ACCOUNT, n["role"]), "Tags": []}},
+            ("iam", "get_role"): {"Role": {"Arn": "arn:aws:iam::%s:role/%s" % (DRY_ACCOUNT, n["role"]),
+                                           "Tags": [{"Key": k, "Value": v} for k, v in tags(self.run)]}},
+            ("iam", "get_open_id_connect_provider"): {"Url": n["issuer"],
+                                                      "Tags": [{"Key": k, "Value": v} for k, v in tags(self.run)]},
             ("iam", "list_role_policies"): {"PolicyNames": []},
             ("iam", "list_attached_role_policies"): {"AttachedPolicies": []},
             ("kms", "create_key"): {"KeyMetadata": meta},
@@ -393,27 +424,45 @@ def down(aws, a):
             say("key %s: deletion scheduled (%d days)" % (meta["KeyId"], KEY_WAIT_DAYS))
         gone_ok(lambda: aws.call("kms", "delete_alias", AliasName=n["alias"]))
 
+    def ours(what, tag_list):
+        """Raises unless the piece's aerol:run tag names this run: one with
+        another run's tag, or with none, is not provably this run's."""
+        got = {t.get("Key"): t.get("Value") for t in tag_list or []}
+        if got.get("aerol:run") != a.run:
+            why = "tagged for run %s" % got["aerol:run"] if got.get("aerol:run") else "not tagged for any run"
+            raise RuntimeError("%s is %s: left alone" % (what, why))
+
+    role_gone = []
+
     def drop_role():
         try:
             role = aws.call("iam", "get_role", RoleName=n["role"])["Role"]
         except Exception as e:
             if code_of(e) in GONE:
+                role_gone.append(True)
                 say("role %s: already gone" % n["role"])
                 return
             raise
-        got = {t.get("Key"): t.get("Value") for t in role.get("Tags") or []}
-        if got.get("aerol:run") not in (None, a.run):
-            raise RuntimeError("role %s is tagged for run %s: left alone" % (n["role"], got.get("aerol:run")))
+        ours("role " + n["role"], role.get("Tags"))
         for p in aws.call("iam", "list_role_policies", RoleName=n["role"]).get("PolicyNames") or []:
             gone_ok(lambda p=p: aws.call("iam", "delete_role_policy", RoleName=n["role"], PolicyName=p))
         for p in aws.call("iam", "list_attached_role_policies", RoleName=n["role"]).get("AttachedPolicies") or []:
             gone_ok(lambda p=p: aws.call("iam", "detach_role_policy", RoleName=n["role"], PolicyArn=p["PolicyArn"]))
         gone_ok(lambda: aws.call("iam", "delete_role", RoleName=n["role"]))
+        role_gone.append(True)
         say("role %s: deleted" % n["role"])
 
     provider_arn = "arn:aws:iam::%s:oidc-provider/%s" % (account, n["host"])
 
     def drop_provider():
+        try:
+            prov = aws.call("iam", "get_open_id_connect_provider", OpenIDConnectProviderArn=provider_arn)
+        except Exception as e:
+            if code_of(e) in GONE:
+                say("OIDC provider %s: already gone" % n["host"])
+                return
+            raise
+        ours("OIDC provider " + n["host"], prov.get("Tags"))
         if gone_ok(lambda: aws.call("iam", "delete_open_id_connect_provider", OpenIDConnectProviderArn=provider_arn)):
             say("OIDC provider %s: deleted" % n["host"])
         else:
@@ -422,17 +471,23 @@ def down(aws, a):
     owner = {"Bucket": n["bucket"], "ExpectedBucketOwner": account}
 
     def drop_bucket():
+        # The bucket's name is the issuer the role trusts, and S3 names are
+        # global: while the role is there, anyone who made a bucket of this
+        # name again could serve their own issuer documents and keys, and
+        # sign tokens the role takes. So the bucket goes only after the role.
+        if not role_gone:
+            raise RuntimeError("bucket %s: kept, because the role %s that trusts its issuer is still there"
+                               % (n["bucket"], n["role"]))
         try:
-            got = {t.get("Key"): t.get("Value") for t in aws.call("s3", "get_bucket_tagging", **owner).get("TagSet") or []}
+            got = aws.call("s3", "get_bucket_tagging", **owner).get("TagSet") or []
         except Exception as e:
             if code_of(e) == "NoSuchBucket":
                 say("bucket %s: already gone" % n["bucket"])
                 return
             if code_of(e) not in GONE:
                 raise
-            got = {}
-        if got.get("aerol:run") not in (None, a.run):
-            raise RuntimeError("bucket %s is tagged for run %s: left alone" % (n["bucket"], got.get("aerol:run")))
+            got = []
+        ours("bucket " + n["bucket"], [{"Key": t.get("Key"), "Value": t.get("Value")} for t in got])
         removed, kw = 0, {}
         for _ in range(1000):
             page = aws.call("s3", "list_object_versions", **owner, **kw)

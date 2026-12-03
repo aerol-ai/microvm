@@ -113,19 +113,27 @@ func (c *awsClient) do(mk func(ctx context.Context) (*http.Request, error), pars
 		}
 		last = err
 		var ae *awsError
-		if (errors.As(err, &ae) && !ae.retryable()) || try == awsTries {
+		var ns errNotSent
+		if (errors.As(err, &ae) && !ae.retryable()) || errors.As(err, &ns) || try == awsTries {
 			return nil, last
 		}
 		c.sleep(time.Duration(try) * awsRetryWait)
 	}
 }
 
+// errNotSent is a request the client could not make: nothing reached AWS
+// and a wait would change nothing, so it is not tried again.
+type errNotSent struct{ err error }
+
+func (e errNotSent) Error() string { return e.err.Error() }
+func (e errNotSent) Unwrap() error { return e.err }
+
 func (c *awsClient) once(mk func(ctx context.Context) (*http.Request, error), parseErr func(int, []byte) *awsError) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), awsCallTimeout)
 	defer cancel()
 	req, err := mk(ctx)
 	if err != nil {
-		return nil, err
+		return nil, errNotSent{err}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -157,6 +165,22 @@ type stsAnswer struct {
 			Arn string `xml:"Arn"`
 		} `xml:"AssumedRoleUser"`
 	} `xml:"AssumeRoleWithWebIdentityResult"`
+}
+
+// maxSessionName is the longest RoleSessionName STS takes.
+const maxSessionName = 64
+
+// stsSessionName is the role session's name for a sandbox: its ID, which
+// CloudTrail shows next to the role. An ID over STS's 64 characters (the
+// server refuses such KMS sandboxes first) keeps its first 47 and 16 hex
+// digits of its SHA-256, so two long IDs still get two names. The session
+// tag, from the token, carries the whole ID either way.
+func stsSessionName(sandboxID string) string {
+	if len(sandboxID) <= maxSessionName {
+		return sandboxID
+	}
+	sum := sha256.Sum256([]byte(sandboxID))
+	return sandboxID[:maxSessionName-17] + "-" + hex.EncodeToString(sum[:8])
 }
 
 // assumeRole swaps the token for a session of roleARN, named session.
@@ -238,14 +262,19 @@ type kmsAnswer struct {
 	CiphertextForRecipient []byte `json:"CiphertextForRecipient"`
 }
 
-// kms calls KMS's action (GenerateDataKey, Decrypt) with in, signed with
-// creds.
-func (c *awsClient) kms(creds awsCreds, action string, in any) (kmsAnswer, error) {
-	payload, err := json.Marshal(in)
-	if err != nil {
-		return kmsAnswer{}, err
-	}
+// kms calls KMS's action (GenerateDataKey, Decrypt) with what in makes,
+// signed with creds. in runs once per try, so each try can carry a
+// Recipient document made for it (release.go kmsDiskKey).
+func (c *awsClient) kms(creds awsCreds, action string, in func() (any, error)) (kmsAnswer, error) {
 	raw, err := c.do(func(ctx context.Context) (*http.Request, error) {
+		v, err := in()
+		if err != nil {
+			return nil, err
+		}
+		payload, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+c.kmsHost()+"/", bytes.NewReader(payload))
 		if err != nil {
 			return nil, err

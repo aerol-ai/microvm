@@ -104,7 +104,7 @@ func (h *handlers) clusterInternalGuestRelease(w http.ResponseWriter, r *http.Re
 // not give, 503 for anything a retry on another server may fix.
 func signStatus(err error) int {
 	switch {
-	case errors.Is(err, service.ErrSignNotOwner), errors.Is(err, service.ErrGuestReleaseRefused):
+	case errors.Is(err, service.ErrSignNotOwner), errors.Is(err, service.ErrGuestReleaseRefused), errors.Is(err, service.ErrSignConfidential):
 		return http.StatusForbidden
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, service.ErrIdentityNotOnSandbox), errors.Is(err, service.ErrIdentityDisabled),
 		errors.Is(err, service.ErrConfidentialReleaseOff):

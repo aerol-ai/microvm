@@ -76,12 +76,19 @@ func oaepBox(t *testing.T, pub *rsa.PublicKey, key []byte) []byte {
 // KMS: its key, the token a server sealed to it, and the fake.
 func kmsGuest(t *testing.T, wrapped string) (*fakeSystem, bootConfig, booted, []byte, *fakeAWS) {
 	t.Helper()
+	return kmsGuestWith(t, wrapped, func(map[string]any) {})
+}
+
+// kmsGuestWith is kmsGuest with edit applied to its BOOT config.
+func kmsGuestWith(t *testing.T, wrapped string, edit func(map[string]any)) (*fakeSystem, bootConfig, booted, []byte, *fakeAWS) {
+	t.Helper()
 	f := bootSystem(t)
 	cfg := goodConfig()
 	cfg["kms"] = testKMS
 	if wrapped != "" {
 		cfg["wrapped_key"] = wrapped
 	}
+	edit(cfg)
 	c := parsedConfig(t, cfg)
 	b, err := bootGuest(f, c)
 	if err != nil {
@@ -144,6 +151,79 @@ func TestBuildDiskWithKMS(t *testing.T) {
 	}
 	if !strings.Contains(f2.log.String(), "opened again") {
 		t.Errorf("console:\n%s", f2.log.String())
+	}
+}
+
+// Each KMS try carries a document made for it: KMS takes a Recipient's
+// document only while it is a few minutes old, and the tries can take
+// longer than that. Here the first GenerateDataKey fails and is retried.
+func TestBuildDiskWithKMSFreshDocumentPerTry(t *testing.T) {
+	f, cfg, b, sealed, aws := kmsGuest(t, "")
+	aws.fail["kms"] = []awsError{{status: 500, code: "KMSInternalException"}}
+	// Every document this NSM gives is a second later than the last, so
+	// two documents are never the same bytes.
+	n := 0
+	f.nsmFn = func(req []byte) ([]byte, error) {
+		if v, _, err := cborDecode(req, 0); err == nil {
+			if m, ok := v.(map[string]any); ok {
+				if a, ok := m["Attestation"].(map[string]any); ok {
+					if pub, _ := a["public_key"].([]byte); pub != nil {
+						n++
+						f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now().Add(time.Duration(n)*time.Second), pub)
+						return attestationAnswer(f.nsmDoc), nil
+					}
+				}
+			}
+		}
+		return f.fakeNSM(req)
+	}
+	agent, wrapped, err := buildDisk(f, cfg, b, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = agent.Close()
+	if string(wrapped) != "wrapped:sb-7Kq_x" || len(aws.kmsCalls) != 2 {
+		t.Fatalf("wrapped %q after %d KMS calls", wrapped, len(aws.kmsCalls))
+	}
+	doc := func(i int) string {
+		return aws.kmsCalls[i]["Recipient"].(map[string]any)["AttestationDocument"].(string)
+	}
+	if doc(0) == doc(1) {
+		t.Fatal("the retry sent the first try's document again")
+	}
+	if last, _ := base64.StdEncoding.DecodeString(doc(1)); !bytes.Equal(last, f.nsmDoc) {
+		t.Error("the retry's document is not the newest the NSM made")
+	}
+}
+
+// STS takes a session name of at most 64 characters. A sandbox ID up to
+// that is the name; a longer one keeps its first 47 characters and a hash
+// of the whole, so two long IDs still get two names.
+func TestSTSSessionName(t *testing.T) {
+	for _, id := range []string{"sb-7Kq_x", strings.Repeat("a", 64)} {
+		if got := stsSessionName(id); got != id {
+			t.Errorf("stsSessionName(%q) = %q", id, got)
+		}
+	}
+	long, other := strings.Repeat("a", 100), strings.Repeat("a", 99)+"b"
+	a, b := stsSessionName(long), stsSessionName(other)
+	if len(a) != 64 || len(b) != 64 || a == b || !strings.HasPrefix(a, strings.Repeat("a", 47)+"-") {
+		t.Fatalf("long IDs named %q and %q", a, b)
+	}
+	// A guest with a 128-character ID asks STS with the short name; the
+	// encryption context still names the whole ID.
+	id := strings.Repeat("s", 128)
+	f, cfg, bt, sealed, aws := kmsGuestWith(t, "", func(c map[string]any) { c["sandbox_id"] = id })
+	agent, _, err := buildDisk(f, cfg, bt, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = agent.Close()
+	if got := aws.stsCalls[0].Get("RoleSessionName"); got != stsSessionName(id) || len(got) > 64 {
+		t.Errorf("session %q", got)
+	}
+	if ec := aws.kmsCalls[0]["EncryptionContext"].(map[string]any); ec["sandbox"] != id {
+		t.Errorf("encryption context %v", ec)
 	}
 }
 

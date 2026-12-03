@@ -1027,7 +1027,15 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	host := "127.0.0.1"
+	if toolboxProfile == profileSealed {
+		// Never loopback in a sealed guest (confidential.go).
+		if host, err = sealedProxyHost(); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+	target, err := url.Parse("http://" + net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

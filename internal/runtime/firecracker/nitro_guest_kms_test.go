@@ -350,3 +350,81 @@ func TestWriteAgentDrive(t *testing.T) {
 		t.Fatalf("the folder at the path lost its file: %v", err)
 	}
 }
+
+// bootOpener is the service's runtime.EgressOpener as the driver sees it:
+// it records the address the driver reported and what the guest had been
+// asked when the driver asked for the egress.
+type bootOpener struct {
+	init *fakeInit
+	err  error
+
+	mu       sync.Mutex
+	known    []string
+	released []string
+	opened   []string // init's requests so far, at each OpenEgress
+}
+
+func (o *bootOpener) AddressKnown(ip string) {
+	o.mu.Lock()
+	o.known = append(o.known, ip)
+	o.mu.Unlock()
+}
+
+func (o *bootOpener) ReleasingAddress(ip string) {
+	o.mu.Lock()
+	o.released = append(o.released, ip)
+	o.mu.Unlock()
+}
+
+func (o *bootOpener) OpenEgress(context.Context) error {
+	o.init.mu.Lock()
+	reqs := strings.Join(o.init.reqs, ",")
+	o.init.mu.Unlock()
+	o.mu.Lock()
+	o.opened = append(o.opened, reqs)
+	o.mu.Unlock()
+	return o.err
+}
+
+// A KMS guest calls STS and KMS on DISK, inside the create and the start:
+// each time the driver asks for the sandbox's egress after it reported the
+// address and before it sends DISK. Asked for nothing else, and a refusal
+// fails the boot before DISK.
+func TestNitroConfidentialKMSOpensEgressBeforeDisk(t *testing.T) {
+	init := &fakeInit{}
+	f, _ := kmsFixture(t, init)
+	o := &bootOpener{init: init}
+	ctx := sbruntime.WithAddressObserver(sbruntime.WithCreateOwner(context.Background(), "team:acme"), o)
+	req := models.CreateSandboxRequest{Image: "alpine@" + testDigest, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: testKMSRole}}
+	state, err := f.driver.Create(ctx, req, "sb-kms", "tok", nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if len(o.known) != 1 || o.known[0] != state.ContainerIP || len(o.opened) != 1 || o.opened[0] != "BOOT,ATTEST" {
+		t.Fatalf("create: reported %v (VM at %s), opened with the guest at %v", o.known, state.ContainerIP, o.opened)
+	}
+	if err := f.driver.Stop(context.Background(), "sb-kms"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	f.client.drives = map[string]firecracker.Drive{}
+	state, err = f.driver.StartWithIdentityEnv(ctx, "sb-kms", "sb-kms", "tok", func(context.Context) (map[string]string, error) { return nil, nil })
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if len(o.known) != 2 || o.known[1] != state.ContainerIP || len(o.opened) != 2 || o.opened[1] != "BOOT,ATTEST,DISK,DONE,BOOT,ATTEST" {
+		t.Fatalf("start: reported %v (VM at %s), opened with the guest at %v", o.known, state.ContainerIP, o.opened)
+	}
+
+	// The egress cannot be opened: no DISK, and the create fails.
+	init2 := &fakeInit{}
+	f2, _ := kmsFixture(t, init2)
+	o2 := &bootOpener{init: init2, err: errors.New("the gateway did not take the address")}
+	ctx2 := sbruntime.WithAddressObserver(sbruntime.WithCreateOwner(context.Background(), "team:acme"), o2)
+	if _, err := f2.driver.Create(ctx2, req, "sb-kms2", "tok", nil); err == nil || !strings.Contains(err.Error(), o2.err.Error()) {
+		t.Fatalf("Create = %v, want the opener's error", err)
+	}
+	if strings.Contains(strings.Join(init2.reqs, ","), "DISK") || len(o2.released) != 1 {
+		t.Fatalf("the guest was asked %v; released %v", init2.reqs, o2.released)
+	}
+}
