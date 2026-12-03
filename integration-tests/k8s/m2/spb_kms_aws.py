@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""spb_kms_aws.py: the AWS side of the Nitro live check's "sandboxd-kms"
+step (spb_kms.py). spb.sh runs it on the operator's machine, never on the
+Nitro machine: "up" after the approval gate and before the kit is staged,
+"down" on every exit.
+
+    spb_kms_aws.py [--dry-run] up --run R --region REG --pcrs PCRS.json --out kms.env
+    spb_kms_aws.py [--dry-run] down --run R --region REG
+
+up makes these, each named for the run (and tagged owner=aerolvm-spike,
+aerol:run=R, itest=true where AWS takes tags):
+  - an S3 bucket aerol-itest-issuer-R, the OIDC issuer the sandboxes'
+    tokens name (https://<bucket>.s3.<region>.amazonaws.com, no path). Its
+    Block Public Access stays on for ACLs and is off for bucket policies
+    only, and its policy lets anyone read .well-known/* and nothing else:
+    AWS STS reads the two issuer documents there without a credential.
+    When the account's own Block Public Access forbids that, up stops
+    before it makes anything;
+  - two presigned PUT links (2 hours, Content-Type application/json
+    signed) the machine sends sandboxd's two issuer documents to;
+  - an IAM OIDC provider for that URL, client ID sts.amazonaws.com;
+  - a role aerol-itest-kms-R that only a token of that issuer with
+    aud=sts.amazonaws.com and sub=operator:role:kms (an admin token's
+    sandbox with role tag kms, internal/cloudidentity Subject) can assume,
+    with session tags;
+  - a symmetric KMS key (alias alias/aerol-itest-kms-R) whose policy keeps
+    the account root as admin and lets the role GenerateDataKey and
+    Decrypt only with a Nitro attestation (a Recipient) whose PCR0 is the
+    release's measured guest (pcrs.json), PCR17 the sealed profile and
+    PCR19 this key, role, region and issuer (pkg/confidential), and only
+    for the sandbox its session tag names, for its disk.
+It writes kms.env (mode 0600): KEY_ARN, ROLE_ARN, ISSUER, REGION, PCR19
+and the two links (PUT_DISCOVERY, PUT_JWKS). The links are bearer links:
+they are never printed.
+
+down schedules the key's deletion (7 days, AWS's minimum) and removes the
+alias, the role, the OIDC provider, every object in the bucket and the
+bucket. Each piece already gone is fine, so it can run any number of
+times. It touches only what is named for the run, and refuses a piece
+whose aerol:run tag names another run. Then it checks each piece is gone.
+
+With --dry-run it imports nothing from boto3 and calls nothing: it prints
+every call it would make ("dry-run: <service>.<operation> <JSON>"), with
+placeholder answers, and up still writes kms.env, with placeholder values,
+so the kit can be staged and checked.
+
+Exit: 0 done; 1 something failed or is left (down); 2 a bad argument, or
+an account that cannot hold a public issuer.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+OWNER = "aerolvm-spike"
+AUDIENCE = "sts.amazonaws.com"
+# The role tag the step allow-lists, and the subject of a token for a
+# sandbox an admin token made with it: the owner "" reads "operator"
+# (internal/cloudidentity SubjectOwner).
+ROLE_TAG = "kms"
+SUBJECT = "operator:role:" + ROLE_TAG
+# PCR17 and PCR19's texts (pkg/confidential ProfileMeasure, KMSMeasure).
+PROFILE_TEXT = "aerolvm-profile/1 name=%s"
+KMS_TEXT = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
+KEY_WAIT_DAYS = 7
+LINK_SECONDS = 2 * 3600
+# Dry-run placeholders: the account m2_account prints, and a key ID of the
+# shape KMS gives.
+DRY_ACCOUNT = "111122223333"
+DRY_KEY_ID = "00000000-0000-0000-0000-000000000000"
+# Error codes that mean "already gone".
+GONE = {"NoSuchEntity", "NotFoundException", "NoSuchBucket", "404", "NotFound",
+        "NoSuchPublicAccessBlockConfiguration", "NoSuchTagSet", "NoSuchTagSetError"}
+
+RUN_RE = re.compile(r"^[a-z][a-z0-9-]{1,40}[a-z0-9]$")
+REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-[0-9]$")
+HEX96_RE = re.compile(r"^[0-9a-fA-F]{96}$")
+
+
+def measure(text):
+    """A PCR after one extend from zeros: SHA-384(48 zero bytes ||
+    SHA-384(text)), lower-case hex (pkg/confidential MeasuredPCR)."""
+    return hashlib.sha384(b"\0" * 48 + hashlib.sha384(text.encode()).digest()).hexdigest()
+
+
+def names(run, region):
+    """Every name up makes, from the run and the region."""
+    bucket = "aerol-itest-issuer-" + run
+    host = "%s.s3.%s.amazonaws.com" % (bucket, region)
+    return {"bucket": bucket, "host": host, "issuer": "https://" + host,
+            "role": "aerol-itest-kms-" + run, "alias": "alias/aerol-itest-kms-" + run}
+
+
+def tags(run):
+    return [("owner", OWNER), ("aerol:run", run), ("itest", "true")]
+
+
+def bucket_policy(bucket):
+    """Public read of the two issuer documents' folder, nothing else."""
+    return {"Version": "2012-10-17", "Statement": [{
+        "Sid": "PublicIssuerDocuments", "Effect": "Allow", "Principal": "*",
+        "Action": "s3:GetObject", "Resource": "arn:aws:s3:::%s/.well-known/*" % bucket}]}
+
+
+def trust_policy(provider_arn, host):
+    """Only a token of this issuer, for STS, of an admin's kms sandbox."""
+    return {"Version": "2012-10-17", "Statement": [{
+        "Sid": "SandboxTokenOfThisIssuer", "Effect": "Allow",
+        "Principal": {"Federated": provider_arn},
+        "Action": ["sts:AssumeRoleWithWebIdentity", "sts:TagSession"],
+        "Condition": {"StringEquals": {host + ":aud": AUDIENCE, host + ":sub": SUBJECT}}}]}
+
+
+def key_policy(account, role_arn, pcr0, pcr19):
+    """The account root as admin (so the key can never lock everyone out),
+    and the role's two disk-key calls, only for an attested guest of the
+    sealed profile with this KMS text, and only for its own sandbox."""
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
+         "Action": "kms:*", "Resource": "*"},
+        {"Sid": "AttestedSealedGuestDiskKey", "Effect": "Allow", "Principal": {"AWS": role_arn},
+         "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "*",
+         "Condition": {
+             "StringEqualsIgnoreCase": {
+                 "kms:RecipientAttestation:PCR0": pcr0.lower(),
+                 "kms:RecipientAttestation:PCR17": measure(PROFILE_TEXT % "sealed"),
+                 "kms:RecipientAttestation:PCR19": pcr19},
+             "StringEquals": {
+                 "kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
+                 "kms:EncryptionContext:purpose": "disk"}}},
+    ]}
+
+
+def code_of(e):
+    """The AWS error code of a boto3 error, or ""."""
+    r = getattr(e, "response", None) or {}
+    return str((r.get("Error") or {}).get("Code") or "")
+
+
+class DryGone(Exception):
+    """A dry run's "not there": a first up finds no key behind its alias."""
+    response = {"Error": {"Code": "NotFoundException"}}
+
+
+class AWS:
+    """The calls, made with boto3, or printed with --dry-run."""
+
+    def __init__(self, region, run, dry, cmd="up"):
+        self.region, self.run, self.dry, self.cmd = region, run, dry, cmd
+        self.clients = {}
+
+    def client(self, svc):
+        if svc not in self.clients:
+            import boto3  # only for a real run
+            kw = {"region_name": self.region}
+            if svc == "s3":
+                import botocore.config
+                # SigV4 links on the bucket's own regional name.
+                kw["config"] = botocore.config.Config(signature_version="s3v4", s3={"addressing_style": "virtual"})
+            self.clients[svc] = boto3.client(svc, **kw)
+        return self.clients[svc]
+
+    def call(self, svc, op, **kw):
+        if self.dry:
+            print("dry-run: %s.%s %s" % (svc, op, json.dumps(kw, sort_keys=True)), flush=True)
+            return self.dry_answer(svc, op, kw)
+        return getattr(self.client(svc), op)(**kw)
+
+    def dry_answer(self, svc, op, kw):
+        n = names(self.run, self.region)
+        if self.cmd == "up" and (svc, op) == ("kms", "describe_key"):
+            raise DryGone()
+        key_arn = "arn:aws:kms:%s:%s:key/%s" % (self.region, DRY_ACCOUNT, DRY_KEY_ID)
+        meta = {"KeyId": DRY_KEY_ID, "Arn": key_arn, "KeyState": "Enabled", "KeyManager": "CUSTOMER"}
+        return {
+            ("sts", "get_caller_identity"): {"Account": DRY_ACCOUNT},
+            ("s3control", "get_public_access_block"): {"PublicAccessBlockConfiguration": {}},
+            ("s3", "generate_presigned_url"): "https://%s/%s?X-Amz-Signature=dry" % (n["host"], (kw.get("Params") or {}).get("Key", "")),
+            ("iam", "create_open_id_connect_provider"): {"OpenIDConnectProviderArn": "arn:aws:iam::%s:oidc-provider/%s" % (DRY_ACCOUNT, n["host"])},
+            ("iam", "create_role"): {"Role": {"Arn": "arn:aws:iam::%s:role/%s" % (DRY_ACCOUNT, n["role"])}},
+            ("iam", "get_role"): {"Role": {"Arn": "arn:aws:iam::%s:role/%s" % (DRY_ACCOUNT, n["role"]), "Tags": []}},
+            ("iam", "list_role_policies"): {"PolicyNames": []},
+            ("iam", "list_attached_role_policies"): {"AttachedPolicies": []},
+            ("kms", "create_key"): {"KeyMetadata": meta},
+            ("kms", "describe_key"): {"KeyMetadata": meta},
+            ("kms", "list_resource_tags"): {"Tags": [{"TagKey": k, "TagValue": v} for k, v in tags(self.run)]},
+            ("s3", "get_bucket_tagging"): {"TagSet": [{"Key": k, "Value": v} for k, v in tags(self.run)]},
+            ("s3", "list_object_versions"): {"Versions": [], "DeleteMarkers": [], "IsTruncated": False},
+        }.get((svc, op), {})
+
+
+def retry(fn, codes, tries=12, wait=5.0):
+    """fn(), again while it fails with one of codes (IAM and KMS take a
+    few seconds to know a principal that was just made)."""
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:  # boto3's ClientError, by its code
+            if code_of(e) not in codes or i == tries - 1:
+                raise
+            time.sleep(wait)
+    return None
+
+
+def gone_ok(fn):
+    """fn(); True when it ran or its piece was already gone."""
+    try:
+        fn()
+        return True
+    except Exception as e:
+        if code_of(e) in GONE:
+            return False
+        raise
+
+
+def read_pcr0(path):
+    with open(path) as f:
+        pcr0 = str(json.load(f).get("PCR0") or "")
+    if not HEX96_RE.match(pcr0):
+        raise SystemExit("spb_kms_aws.py: %s has no PCR0 of 96 hex digits" % path)
+    return pcr0.lower()
+
+
+def write_env(path, values):
+    """kms.env, mode 0600 from the start: it holds two bearer links."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write("# spb_kms_aws.py up: the sandboxd-kms step's settings. The PUT links\n"
+                "# are bearer links (2 hours): keep this file private.\n")
+        for k in ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PUT_DISCOVERY", "PUT_JWKS"):
+            f.write("%s=%s\n" % (k, values[k]))
+
+
+def say(text):
+    print("kms-aws: " + text, flush=True)
+
+
+def cost_line():
+    print("COST kms: one KMS key at about $1 a month, billed by the hour (a few cents for a run of hours); "
+          "down schedules its deletion, which AWS makes wait %d days (the minimum): at most about $0.25 if "
+          "those days are billed. The bucket, the IAM pieces and the API calls: under one cent." % KEY_WAIT_DAYS, flush=True)
+
+
+def up(aws, a):
+    n = names(a.run, a.region)
+    pcr0 = read_pcr0(a.pcrs)
+    cost_line()
+    account = aws.call("sts", "get_caller_identity")["Account"]
+    # The account's own Block Public Access wins over the bucket's: check
+    # it before anything is made.
+    try:
+        acct_block = aws.call("s3control", "get_public_access_block", AccountId=account).get("PublicAccessBlockConfiguration") or {}
+    except Exception as e:
+        if code_of(e) not in GONE:
+            raise
+        acct_block = {}
+    if acct_block.get("BlockPublicPolicy") or acct_block.get("RestrictPublicBuckets"):
+        print("spb_kms_aws.py: account %s's S3 Block Public Access (BlockPublicPolicy or RestrictPublicBuckets) forbids "
+              "the public bucket policy AWS STS needs to read the issuer documents. Nothing was made. Turn those two "
+              "off for the account, or run in another account." % account, file=sys.stderr)
+        return 2
+    # The bucket, its tags, Block Public Access off for policies only, and
+    # its policy (retried: the block's change takes a moment).
+    kw = {"Bucket": n["bucket"], "ObjectOwnership": "BucketOwnerEnforced"}
+    if a.region != "us-east-1":
+        kw["CreateBucketConfiguration"] = {"LocationConstraint": a.region}
+    try:
+        aws.call("s3", "create_bucket", **kw)
+    except Exception as e:
+        if code_of(e) != "BucketAlreadyOwnedByYou":
+            raise
+    owner = {"Bucket": n["bucket"], "ExpectedBucketOwner": account}
+    aws.call("s3", "put_bucket_tagging", Tagging={"TagSet": [{"Key": k, "Value": v} for k, v in tags(a.run)]}, **owner)
+    aws.call("s3", "put_public_access_block", PublicAccessBlockConfiguration={
+        "BlockPublicAcls": True, "IgnorePublicAcls": True, "BlockPublicPolicy": False, "RestrictPublicBuckets": False}, **owner)
+    retry(lambda: aws.call("s3", "put_bucket_policy", Policy=json.dumps(bucket_policy(n["bucket"])), **owner), {"AccessDenied"}, tries=6)
+    say("bucket %s: anyone may read .well-known/* (the issuer documents), nothing else" % n["bucket"])
+    links = {}
+    for env_name, key in (("PUT_DISCOVERY", ".well-known/openid-configuration"), ("PUT_JWKS", ".well-known/jwks.json")):
+        links[env_name] = aws.call("s3", "generate_presigned_url", ClientMethod="put_object",
+                                   Params={"Bucket": n["bucket"], "Key": key, "ContentType": "application/json"},
+                                   ExpiresIn=LINK_SECONDS)
+    # The issuer's OIDC provider and the role.
+    provider_arn = "arn:aws:iam::%s:oidc-provider/%s" % (account, n["host"])
+    iam_tags = [{"Key": k, "Value": v} for k, v in tags(a.run)]
+    try:
+        provider_arn = aws.call("iam", "create_open_id_connect_provider", Url=n["issuer"], ClientIDList=[AUDIENCE],
+                                Tags=iam_tags)["OpenIDConnectProviderArn"]
+    except Exception as e:
+        if code_of(e) != "EntityAlreadyExists":
+            raise
+    trust = json.dumps(trust_policy(provider_arn, n["host"]))
+    try:
+        role_arn = retry(lambda: aws.call("iam", "create_role", RoleName=n["role"], AssumeRolePolicyDocument=trust,
+                                          MaxSessionDuration=3600, Tags=iam_tags,
+                                          Description="aerolvm itest %s: sandboxd-kms step" % a.run)["Role"]["Arn"],
+                         {"MalformedPolicyDocument"})
+    except Exception as e:
+        if code_of(e) != "EntityAlreadyExists":
+            raise
+        aws.call("iam", "update_assume_role_policy", RoleName=n["role"], PolicyDocument=trust)
+        role_arn = aws.call("iam", "get_role", RoleName=n["role"])["Role"]["Arn"]
+    say("OIDC provider %s; role %s (sub %s, aud %s)" % (n["host"], n["role"], SUBJECT, AUDIENCE))
+    # The key: one per run, found again by its alias on a second up.
+    key_arn = None
+    try:
+        meta = aws.call("kms", "describe_key", KeyId=n["alias"])["KeyMetadata"]
+        if not key_is_runs(aws, meta["KeyId"], a.run) or meta.get("KeyState") != "Enabled":
+            print("spb_kms_aws.py: %s names key %s, %s and not this run's: pick another --run"
+                  % (n["alias"], meta.get("KeyId"), meta.get("KeyState")), file=sys.stderr)
+            return 2
+        key_arn = meta["Arn"]
+    except Exception as e:
+        if code_of(e) not in GONE:
+            raise
+    if key_arn is None:
+        meta = aws.call("kms", "create_key", Description="aerolvm itest %s: sandboxd-kms step" % a.run,
+                        KeyUsage="ENCRYPT_DECRYPT", KeySpec="SYMMETRIC_DEFAULT",
+                        Tags=[{"TagKey": k, "TagValue": v} for k, v in tags(a.run)])["KeyMetadata"]
+        key_arn = meta["Arn"]
+        aws.call("kms", "create_alias", AliasName=n["alias"], TargetKeyId=meta["KeyId"])
+    pcr19 = measure(KMS_TEXT % (a.region, role_arn, key_arn, n["issuer"]))
+    policy = json.dumps(key_policy(account, role_arn, pcr0, pcr19))
+    retry(lambda: aws.call("kms", "put_key_policy", KeyId=key_arn, PolicyName="default", Policy=policy),
+          {"MalformedPolicyDocumentException"})
+    say("key %s (%s): the role may GenerateDataKey and Decrypt only for an attested sealed guest, PCR0 %s..., "
+        "PCR19 %s..., its own sandbox, purpose disk" % (key_arn, n["alias"], pcr0[:16], pcr19[:16]))
+    write_env(a.out, {"KEY_ARN": key_arn, "ROLE_ARN": role_arn, "ISSUER": n["issuer"], "REGION": a.region,
+                      "PCR19": pcr19, "PUT_DISCOVERY": links["PUT_DISCOVERY"], "PUT_JWKS": links["PUT_JWKS"]})
+    say("settings written to %s (mode 0600)" % a.out)
+    return 0
+
+
+def key_is_runs(aws, key_id, run):
+    """Whether the key's tags name this run (and the spike owner)."""
+    got = {t.get("TagKey"): t.get("TagValue") for t in aws.call("kms", "list_resource_tags", KeyId=key_id).get("Tags") or []}
+    return got.get("aerol:run") == run and got.get("owner") == OWNER
+
+
+def run_keys(aws, run, alias):
+    """This run's keys: the alias's, or (an up that stopped between the
+    key and its alias) the keys tagged for the run."""
+    try:
+        return [aws.call("kms", "describe_key", KeyId=alias)["KeyMetadata"]]
+    except Exception as e:
+        if code_of(e) not in GONE:
+            raise
+    found, marker = [], None
+    for _ in range(20):  # at most 20 pages of 100 keys
+        kw = {"Limit": 100}
+        if marker:
+            kw["Marker"] = marker
+        page = aws.call("kms", "list_keys", **kw)
+        for k in page.get("Keys") or []:
+            try:
+                if key_is_runs(aws, k["KeyId"], run):
+                    found.append(aws.call("kms", "describe_key", KeyId=k["KeyId"])["KeyMetadata"])
+            except Exception as e:  # an AWS-managed key's tags: not ours to read
+                if code_of(e) not in GONE | {"AccessDeniedException"}:
+                    raise
+        if not page.get("Truncated"):
+            break
+        marker = page.get("NextMarker")
+    return found
+
+
+def down(aws, a):
+    n = names(a.run, a.region)
+    account = aws.call("sts", "get_caller_identity")["Account"]
+    failed, keys = [], []
+
+    def step(what, fn):
+        try:
+            fn()
+        except Exception as e:
+            failed.append(what)
+            say("%s: FAILED (%s %s)" % (what, code_of(e) or type(e).__name__, str(e)[:200]))
+
+    def drop_key():
+        for meta in run_keys(aws, a.run, n["alias"]):
+            if not key_is_runs(aws, meta["KeyId"], a.run):
+                raise RuntimeError("key %s behind %s is not tagged for run %s: left alone" % (meta["KeyId"], n["alias"], a.run))
+            keys.append(meta["KeyId"])
+            if meta.get("KeyState") == "PendingDeletion":
+                say("key %s: already pending deletion" % meta["KeyId"])
+                continue
+            aws.call("kms", "schedule_key_deletion", KeyId=meta["KeyId"], PendingWindowInDays=KEY_WAIT_DAYS)
+            say("key %s: deletion scheduled (%d days)" % (meta["KeyId"], KEY_WAIT_DAYS))
+        gone_ok(lambda: aws.call("kms", "delete_alias", AliasName=n["alias"]))
+
+    def drop_role():
+        try:
+            role = aws.call("iam", "get_role", RoleName=n["role"])["Role"]
+        except Exception as e:
+            if code_of(e) in GONE:
+                say("role %s: already gone" % n["role"])
+                return
+            raise
+        got = {t.get("Key"): t.get("Value") for t in role.get("Tags") or []}
+        if got.get("aerol:run") not in (None, a.run):
+            raise RuntimeError("role %s is tagged for run %s: left alone" % (n["role"], got.get("aerol:run")))
+        for p in aws.call("iam", "list_role_policies", RoleName=n["role"]).get("PolicyNames") or []:
+            gone_ok(lambda p=p: aws.call("iam", "delete_role_policy", RoleName=n["role"], PolicyName=p))
+        for p in aws.call("iam", "list_attached_role_policies", RoleName=n["role"]).get("AttachedPolicies") or []:
+            gone_ok(lambda p=p: aws.call("iam", "detach_role_policy", RoleName=n["role"], PolicyArn=p["PolicyArn"]))
+        gone_ok(lambda: aws.call("iam", "delete_role", RoleName=n["role"]))
+        say("role %s: deleted" % n["role"])
+
+    provider_arn = "arn:aws:iam::%s:oidc-provider/%s" % (account, n["host"])
+
+    def drop_provider():
+        if gone_ok(lambda: aws.call("iam", "delete_open_id_connect_provider", OpenIDConnectProviderArn=provider_arn)):
+            say("OIDC provider %s: deleted" % n["host"])
+        else:
+            say("OIDC provider %s: already gone" % n["host"])
+
+    owner = {"Bucket": n["bucket"], "ExpectedBucketOwner": account}
+
+    def drop_bucket():
+        try:
+            got = {t.get("Key"): t.get("Value") for t in aws.call("s3", "get_bucket_tagging", **owner).get("TagSet") or []}
+        except Exception as e:
+            if code_of(e) == "NoSuchBucket":
+                say("bucket %s: already gone" % n["bucket"])
+                return
+            if code_of(e) not in GONE:
+                raise
+            got = {}
+        if got.get("aerol:run") not in (None, a.run):
+            raise RuntimeError("bucket %s is tagged for run %s: left alone" % (n["bucket"], got.get("aerol:run")))
+        removed, kw = 0, {}
+        for _ in range(1000):
+            page = aws.call("s3", "list_object_versions", **owner, **kw)
+            objs = [{"Key": o["Key"], "VersionId": o["VersionId"]} for o in (page.get("Versions") or []) + (page.get("DeleteMarkers") or [])]
+            if objs:
+                aws.call("s3", "delete_objects", Delete={"Objects": objs, "Quiet": True}, **owner)
+                removed += len(objs)
+            if not page.get("IsTruncated"):
+                break
+            kw = {"KeyMarker": page.get("NextKeyMarker"), "VersionIdMarker": page.get("NextVersionIdMarker")}
+        gone_ok(lambda: aws.call("s3", "delete_bucket", **owner))
+        say("bucket %s: %d objects and the bucket deleted" % (n["bucket"], removed))
+
+    step("key", drop_key)
+    step("role", drop_role)
+    step("OIDC provider", drop_provider)
+    step("bucket", drop_bucket)
+    if aws.dry:
+        say("dry run: then each piece is checked gone (the bucket, the role, the provider) and each key pending deletion")
+        return 0
+    left = list(failed)
+    for what, fn in (("bucket " + n["bucket"], lambda: aws.call("s3", "head_bucket", **owner)),
+                     ("role " + n["role"], lambda: aws.call("iam", "get_role", RoleName=n["role"])),
+                     ("OIDC provider " + n["host"], lambda: aws.call("iam", "get_open_id_connect_provider", OpenIDConnectProviderArn=provider_arn))):
+        try:
+            if gone_ok(fn):
+                left.append(what)
+        except Exception as e:
+            left.append("%s (could not check: %s)" % (what, code_of(e) or type(e).__name__))
+    for k in keys:
+        try:
+            state = aws.call("kms", "describe_key", KeyId=k)["KeyMetadata"].get("KeyState")
+            if state != "PendingDeletion":
+                left.append("key %s (%s)" % (k, state))
+        except Exception as e:
+            left.append("key %s (could not check: %s)" % (k, code_of(e) or type(e).__name__))
+    say("down: left: %s" % ("; ".join(left) if left else "none (the key waits out its %d days)" % KEY_WAIT_DAYS))
+    return 1 if left else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="the AWS side of the sandboxd-kms step")
+    # --dry-run before or after the command; argparse lets a subparser's
+    # default win over the main parser's, so the two have their own names.
+    ap.add_argument("--dry-run", dest="dry_main", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("up", "down"):
+        p = sub.add_parser(name)
+        p.add_argument("--run", required=True)
+        p.add_argument("--region", required=True)
+        p.add_argument("--dry-run", dest="dry_sub", action="store_true")
+        if name == "up":
+            p.add_argument("--pcrs", required=True, help="the release's nitro-guest_x86_64.pcrs.json")
+            p.add_argument("--out", required=True, help="kms.env to write (mode 0600)")
+    a = ap.parse_args(argv)
+    if not RUN_RE.match(a.run):
+        print("spb_kms_aws.py: --run must match %s (it names a bucket)" % RUN_RE.pattern, file=sys.stderr)
+        return 2
+    if not REGION_RE.match(a.region):
+        print("spb_kms_aws.py: --region %r is not a region name" % a.region, file=sys.stderr)
+        return 2
+    aws = AWS(a.region, a.run, a.dry_main or a.dry_sub, a.cmd)
+    return up(aws, a) if a.cmd == "up" else down(aws, a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

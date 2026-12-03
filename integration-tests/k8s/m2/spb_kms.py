@@ -1,0 +1,656 @@
+"""spb_kms.py: the Nitro live check's "sandboxd-kms" step: AerolVM's own
+sandboxd on this Nitro machine in confidential mode with the customer's
+KMS key (spb-sandboxd.sh kms started it: SB_CONFIDENTIAL_KMS_KEY_ARN,
+SB_IDENTITY_ISSUER_URL, SB_FIRECRACKER_NITRO_PROFILE=sealed). Each guest
+gets its sandbox's OIDC token sealed to its own key once a server checked
+its attestation, assumes the run's role with it (STS), and asks the run's
+KMS key for its disk key with a Recipient attestation. spb_kms_aws.py up
+made the AWS side on the operator's machine and wrote kms.env into the
+kit. spb.py sandboxd-kms calls run().
+
+Checks, each recorded:
+  a. publish: sandboxd's two issuer documents (GET /.well-known/...) go to
+     the presigned PUT links, and the public issuer URL gives back the same
+     bytes; the discovery document names the issuer and its JWKS;
+  b. the role tag kms is allow-listed (admin), and sandbox A, an image
+     pinned by digest on firecracker-nitro with identity {role_tag kms,
+     aws_role_arn ROLE_ARN}, starts. The audit log holds a verified
+     guest_attestation for A whose PCR19 is this key, role, region and
+     issuer (and PCR17 the sealed profile), and an identity.token_issued
+     for A with release=attested. A sealed agent answers 403 to an exec,
+     200 to its health, and lets the port proxy through (its answer is not
+     the sealed refusal);
+  c. the disk comes back: stop A (its stopped folder's manifest holds a
+     wrapped_key, ciphertext, for this key, role and issuer, profile
+     sealed), start A (attested and released again, the agent answers
+     again), stop A again: the same wrapped key, and the same ciphertext
+     in written parts of the disk. The proof is the start itself: a cold
+     start never formats (cmd/aerolvm-guest-init boot.go buildDisk), it
+     mounts the old disk and writes the agent into it, and only the key
+     KMS unwrapped makes that disk mountable. The matching parts show the
+     host kept the same disk file, not a new one; they say nothing about
+     the key alone (a part nobody wrote again keeps its old bytes). A
+     sealed guest runs nothing but its agent, and the host can neither
+     run a command in it nor read a file, so there is no marker file to
+     read back;
+  d. another sandbox's key: sandbox B is made the same way and stopped;
+     A's wrapped key goes into B's manifest; B's start must fail after its
+     token was released (KMS refuses: the key was made for A's encryption
+     context), and A's own start still works after it. B is deleted;
+  e. an agent the server does not know: sandboxd restarted with
+     SB_CONFIDENTIAL_AGENT_SHA256 set to all zeros; a create must fail with
+     a guest_attestation release_refused and no token released. sandboxd
+     restarted as it was;
+  f. the open profile: sandboxd restarted with
+     SB_FIRECRACKER_NITRO_PROFILE=open; the server releases (open is a
+     profile it releases to) but the key policy pins PCR17 to sealed, so
+     the create must fail after an identity.token_issued for it, and its
+     guest_attestation names the open profile's PCR17. Restored;
+  g. every sandbox deleted (with its stopped folder), sandboxd stopped,
+     and nothing left: no Firecracker process, no TAP.
+Since A started and restarted through the same STS and KMS path, B's and
+the open guest's failures are the key policy's and KMS's refusals, not a
+broken path.
+
+The token, the AWS credentials and the disk keys never reach this step;
+the wrapped keys and the PUT links are never printed or recorded (only a
+SHA-256 prefix of a wrapped key). Stdlib only. The paths (SPB_KMS_ENV,
+SPB_MANIFEST_PATH, SPB_STOPPED_DISK_PATH, the env file, the audit log, the
+pid file) and the way sandboxd starts (SPB_SANDBOXD_START) can be pointed
+at a stand-in, so the safety tests run this off the machine.
+"""
+import base64
+import errno
+import hashlib
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import spb_confidential
+import spb_guest
+import spb_sandboxd
+from spb_sandboxd import call
+
+NITRO = spb_sandboxd.NITRO
+KMS_ENV = os.environ.get("SPB_KMS_ENV", "/opt/spb/kit/kms.env")
+# A stopped sandbox's folder (SB_FIRECRACKER_TEMPLATES_DIR's _sandboxes,
+# internal/runtime/firecracker sandbox_snapshot.go).
+MANIFEST_PATH = os.environ.get("SPB_MANIFEST_PATH", "/var/lib/sandboxd/firecracker/templates/_sandboxes/%s/manifest.json")
+STOPPED_DISK_PATH = os.environ.get("SPB_STOPPED_DISK_PATH", "/var/lib/sandboxd/firecracker/templates/_sandboxes/%s/rootfs.ext4")
+# How sandboxd starts again after a settings change: as spb-sandboxd.sh
+# starts it. {env} is the env file's path.
+SANDBOXD_START = os.environ.get(
+    "SPB_SANDBOXD_START",
+    "set -a; . {env}; set +a; exec /usr/local/bin/sandboxd </dev/null >>/var/log/sandboxd.log 2>&1")
+RESTART_WAIT_S = float(os.environ.get("SPB_RESTART_WAIT_S", "120"))
+# How long a deleted sandbox's stopped folder may take to go, and how long
+# the public issuer URL may take to show what was put there.
+FOLDER_WAIT_S = float(os.environ.get("SPB_FOLDER_WAIT_S", "30"))
+PUBLISH_WAIT_S = float(os.environ.get("SPB_PUBLISH_WAIT_S", "10"))
+ROLE_TAG = "kms"
+ZERO_AGENT = "sha256:" + "0" * 64
+CHUNK = 64 << 10
+KIND_ATTEST = "guest_attestation"
+KIND_TOKEN = "identity.token_issued"
+
+
+def read_kms_env(path=None):
+    """kms.env's NAME=value lines."""
+    out = {}
+    try:
+        with open(path or KMS_ENV) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def profile_pcr(name):
+    return spb_guest.measure(("aerolvm-profile/1 name=%s" % name).encode())
+
+
+def kms_pcr19(env):
+    """PCR19 of a guest of this key, role and issuer (pkg/confidential
+    KMSMeasure; the region is the key's)."""
+    key = env.get("KEY_ARN", "")
+    parts = key.split(":")
+    region = parts[3] if len(parts) > 3 else ""
+    return spb_guest.measure(("aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
+                              % (region, env.get("ROLE_ARN", ""), key, env.get("ISSUER", ""))).encode())
+
+
+def short_hash(data):
+    if isinstance(data, str):
+        data = data.encode()
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+# --- the audit log ---------------------------------------------------------
+
+def audit_size():
+    try:
+        return os.path.getsize(spb_confidential.AUDIT_PATH)
+    except OSError:
+        return 0
+
+
+def audit_since(offset):
+    """The audit log's records written after offset (bytes); all of them
+    if the log is shorter now (a new file)."""
+    try:
+        with open(spb_confidential.AUDIT_PATH, "rb") as f:
+            f.seek(0, 2)
+            f.seek(offset if offset <= f.tell() else 0)
+            raw = f.read()
+    except OSError:
+        return []
+    out = []
+    for line in raw.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+def wait_audit(offset, want):
+    """The records after offset, once want(records) holds or the wait
+    (SPB_AUDIT_WAIT_S) is over: the log's writer is asynchronous."""
+    deadline = time.monotonic() + spb_confidential.AUDIT_WAIT_S
+    while True:
+        recs = audit_since(offset)
+        if want(recs) or time.monotonic() >= deadline:
+            return recs
+        time.sleep(0.2)
+
+
+def ref_value(ev, name):
+    for part in (ev.get("ref") or "").split():
+        k, _, v = part.partition("=")
+        if k == name:
+            return v
+    return ""
+
+
+def attests(recs, sid=None, reason=None):
+    return [e for e in recs if e.get("kind") == KIND_ATTEST and (sid is None or e.get("sandbox_id") == sid)
+            and (reason is None or e.get("reason") == reason)]
+
+
+def verified(recs, sid):
+    return [e for e in attests(recs, sid, "verified") if e.get("result") == "success"]
+
+
+def released(recs, sid=None):
+    return [e for e in recs if e.get("kind") == KIND_TOKEN and (sid is None or e.get("sandbox_id") == sid)
+            and "release=attested" in (e.get("reason") or "").split()]
+
+
+def failed_after_release(recs):
+    """Sandboxes whose guest failed after a server released their token:
+    the shape of a KMS refusal."""
+    return sorted({e.get("sandbox_id") for e in attests(recs, reason="guest_failed")
+                   if e.get("result") != "success" and released(recs, e.get("sandbox_id"))})
+
+
+# --- sandboxd -------------------------------------------------------------
+
+def raw(method, url, body=None, headers=None, timeout=60):
+    """One HTTP call with no credential: (status, bytes). Errors name
+    their kind only, never the URL (a PUT link is a bearer link)."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return 0, type(e).__name__.encode()
+
+
+def listed():
+    st, js, _ = call("GET", "/v1/sandboxes", timeout=60)
+    return {s.get("id"): s.get("status") for s in js if isinstance(s, dict)} if st == 200 and isinstance(js, list) else {}
+
+
+def answer(st, js):
+    return "HTTP %s %s" % (st, json.dumps(js)[:200])
+
+
+def create_body(image, env):
+    return {"image": image, "runtime": NITRO, "memory_mb": 512, "cpu": 1,
+            "identity": {"role_tag": ROLE_TAG, "aws_role_arn": env.get("ROLE_ARN", "")}}
+
+
+def toolbox(sid, method, path, body=None):
+    return call(method, "/v1/sandboxes/%s/toolbox/%s" % (sid, path), body, timeout=60)
+
+
+def health(sid):
+    st, _, _ = toolbox(sid, "GET", "health")
+    return st == 200
+
+
+def manifest(sid):
+    try:
+        with open(MANIFEST_PATH % sid) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def wrapped_of(m):
+    return ((m or {}).get("guest_measure") or {}).get("wrapped_key") or ""
+
+
+def manifest_checks(sid, m, env):
+    """The stopped folder's manifest: a wrapped key (base64 ciphertext) for
+    this sandbox, this key, role and issuer, and the sealed profile."""
+    gm = (m or {}).get("guest_measure") or {}
+    kms = gm.get("kms") or {}
+    w = gm.get("wrapped_key") or ""
+    try:
+        decodes = bool(w) and len(base64.b64decode(w, validate=True)) > 0
+    except ValueError:
+        decodes = False
+    return {"wrapped_key": decodes, "sandbox": gm.get("sandbox_id") == sid, "profile": gm.get("profile") == "sealed",
+            "key": kms.get("key_arn") == env.get("KEY_ARN"), "role": kms.get("role_arn") == env.get("ROLE_ARN"),
+            "issuer": kms.get("issuer") == env.get("ISSUER")}
+
+
+def write_json_atomic(path, data):
+    mode = 0o600
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        pass
+    tmp = path + ".spb-tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def fingerprint(path, chunk=CHUNK):
+    """{offset: SHA-256 prefix} of every 64 KiB part of the file that holds
+    a non-zero byte. Holes are skipped (SEEK_DATA), so a big sparse disk
+    costs only its written parts."""
+    out = {}
+    with open(path, "rb") as f:
+        fd = f.fileno()
+        size = os.fstat(fd).st_size
+        seek_data = getattr(os, "SEEK_DATA", None)
+        pos = 0
+        while pos < size:
+            if seek_data is not None:
+                try:
+                    pos = os.lseek(fd, pos, seek_data)
+                except OSError as e:
+                    if e.errno == errno.ENXIO:
+                        break  # no data after pos
+                    seek_data = None
+            start = pos - pos % chunk
+            os.lseek(fd, start, os.SEEK_SET)
+            block = os.read(fd, chunk)
+            if not block:
+                break
+            if block.strip(b"\0"):
+                out[start] = hashlib.sha256(block).hexdigest()[:32]
+            pos = start + chunk
+    return out
+
+
+def env_with(text, settings):
+    """The env file's text with settings set (lines replaced or added)."""
+    lines = [l for l in text.splitlines() if l.split("=", 1)[0] not in settings]
+    lines += ["%s=%s" % kv for kv in sorted(settings.items())]
+    return "\n".join(lines) + "\n"
+
+
+def restart_sandboxd(text, say):
+    """Stops sandboxd, writes its env file, starts it again the way
+    spb-sandboxd.sh does, and waits for /health. The env file holds the
+    admin token: it is written 0600 and never printed."""
+    stopped = spb_sandboxd.stop_sandboxd(say)
+    path = spb_confidential.SANDBOXD_ENV
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    cmd = SANDBOXD_START.replace("{env}", "'%s'" % path.replace("'", "'\\''"))
+    p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        with open(spb_sandboxd.PID_FILE, "w") as f:
+            f.write("%d\n" % p.pid)
+    except OSError:
+        pass
+    t0 = time.monotonic()
+    healthy = False
+    while time.monotonic() - t0 < RESTART_WAIT_S:
+        st, _, _ = call("GET", "/health", timeout=5)
+        if st == 200:
+            healthy = True
+            break
+        time.sleep(1)
+    r = {"stopped": (stopped or {}).get("stopped", "n/a"), "healthy": healthy, "after_s": round(time.monotonic() - t0, 1)}
+    say("sandboxd-kms: sandboxd restarted: healthy %s after %s s" % (healthy, r["after_s"]))
+    return r
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def delete(sid):
+    st, _, _ = call("DELETE", "/v1/sandboxes/" + sid)
+    return st in (200, 202, 204, 404)
+
+
+# --- the checks -----------------------------------------------------------
+
+def publish(env, say):
+    """a. sandboxd's issuer documents, put where AWS STS reads them."""
+    r = {}
+    issuer = env.get("ISSUER", "")
+    bodies = {}
+    for name, put in (("openid-configuration", "PUT_DISCOVERY"), ("jwks.json", "PUT_JWKS")):
+        path = "/.well-known/" + name
+        st, body = raw("GET", spb_sandboxd.API + path)
+        put_st, _ = raw("PUT", env.get(put, ""), body, {"Content-Type": "application/json"}) if st == 200 and env.get(put) else (0, b"")
+        got_st, got = 0, b""
+        t0 = time.monotonic()
+        while True:
+            got_st, got = raw("GET", issuer + path)
+            if (got_st == 200 and got == body) or time.monotonic() - t0 >= PUBLISH_WAIT_S:
+                break
+            time.sleep(1)
+        bodies[name] = body
+        r[name] = {"sandboxd": st, "put": put_st, "public": got_st, "bytes": len(body), "sha256": short_hash(body),
+                   "same": st == 200 and put_st in (200, 201, 204) and got_st == 200 and len(body) > 0 and got == body}
+    try:
+        doc = json.loads(bodies.get("openid-configuration") or b"{}")
+        keys = json.loads(bodies.get("jwks.json") or b"{}").get("keys") or []
+    except ValueError:
+        doc, keys = {}, []
+    r["issuer_named"] = bool(issuer) and doc.get("issuer") == issuer and doc.get("jwks_uri") == issuer + "/.well-known/jwks.json"
+    r["jwks_keys"] = len(keys)
+    r["ok"] = r["openid-configuration"]["same"] and r["jwks.json"]["same"] and r["issuer_named"] and len(keys) > 0
+    say("sandboxd-kms publish: discovery %s, JWKS %s (%d keys) at the public issuer; issuer named %s"
+        % (r["openid-configuration"]["same"], r["jwks.json"]["same"], len(keys), r["issuer_named"]))
+    return r
+
+
+def allow_role(say):
+    st, js, _ = call("PUT", "/v1/identity/roles/" + ROLE_TAG, {"min_role": "admin"})
+    ok = st == 200 and (js or {}).get("tag") == ROLE_TAG
+    say("sandboxd-kms role tag %s allow-listed (admin): %s (HTTP %s)" % (ROLE_TAG, ok, st))
+    return ok
+
+
+def first_sandbox(body, pcr19, say):
+    """b. sandbox A: started, attested with this PCR19, its token released,
+    and sealed."""
+    off = audit_size()
+    st, js, ms = call("POST", "/v1/sandboxes", body)
+    sid = (js or {}).get("id")
+    r = {"id": sid, "create_ms": round(ms), "started": st < 300 and bool(sid) and (js or {}).get("status", "started") == "started"}
+    if not r["started"]:
+        r["answer"] = answer(st, js)
+        say("sandboxd-kms sandbox A: create failed: %s" % r["answer"])
+        return r
+    recs = wait_audit(off, lambda rs: verified(rs, sid) and released(rs, sid))
+    v = verified(recs, sid)
+    r["attested"] = bool(v)
+    r["pcr19"] = ref_value(v[-1], "pcr19") if v else ""
+    r["pcr19_ok"] = bool(v) and r["pcr19"] == pcr19
+    r["pcr17_sealed"] = bool(v) and ref_value(v[-1], "pcr17") == profile_pcr("sealed")
+    r["released"] = len(released(recs, sid))
+    st, js, _ = toolbox(sid, "POST", "process/execute", {"command": "echo spb"})
+    r["exec_answer"] = answer(st, js)
+    r["exec_sealed"] = st == 403 and "sealed" in json.dumps(js or {})
+    r["health"] = health(sid)
+    st, js, _ = toolbox(sid, "GET", "proxy/8080/")
+    r["proxy_answer"] = answer(st, js)
+    r["proxy_passes_seal"] = st != 0 and "sealed" not in json.dumps(js or {})
+    r["ok"] = (r["started"] and r["pcr19_ok"] and r["pcr17_sealed"] and r["released"] > 0 and r["exec_sealed"]
+               and r["health"] and r["proxy_passes_seal"])
+    say("sandboxd-kms sandbox A %s: create %s ms; attested %s, PCR19 this key's %s, PCR17 sealed %s; tokens released %s; "
+        "exec refused (sealed) %s; health %s; port proxy not sealed %s"
+        % (sid, r["create_ms"], r["attested"], r["pcr19_ok"], r["pcr17_sealed"], r["released"], r["exec_sealed"],
+           r["health"], r["proxy_passes_seal"]))
+    return r
+
+
+def stop(sid):
+    st, js, ms = call("POST", "/v1/sandboxes/%s/stop" % sid)
+    return st < 300, answer(st, js), round(ms)
+
+
+def start(sid):
+    st, js, ms = call("POST", "/v1/sandboxes/%s/start" % sid)
+    return st < 300, answer(st, js), round(ms)
+
+
+def stop_start(sid, env, pcr19, say):
+    """c. stop, start, stop: the wrapped key and the disk's ciphertext
+    stay; the start was attested and released again."""
+    r = {}
+    r["stopped"], r["stop_answer"], r["stop_ms"] = stop(sid)
+    m1 = manifest(sid)
+    r["manifest"] = manifest_checks(sid, m1, env)
+    w1 = wrapped_of(m1)
+    r["wrapped_key_sha256"] = short_hash(w1) if w1 else ""
+    try:
+        f1 = fingerprint(STOPPED_DISK_PATH % sid)
+    except OSError as e:
+        f1, r["disk_error"] = {}, type(e).__name__
+    off = audit_size()
+    r["started"], r["start_answer"], r["start_ms"] = start(sid)
+    r["health_after_start"] = r["started"] and health(sid)
+    recs = wait_audit(off, lambda rs: verified(rs, sid) and released(rs, sid))
+    v = verified(recs, sid)
+    r["start_attested"] = bool(v) and ref_value(v[-1], "pcr19") == pcr19
+    r["start_released"] = bool(released(recs, sid))
+    r["stopped_again"], r["stop2_answer"], _ = stop(sid)
+    w2 = wrapped_of(manifest(sid))
+    r["same_wrapped_key"] = bool(w1) and w1 == w2
+    try:
+        f2 = fingerprint(STOPPED_DISK_PATH % sid)
+    except OSError as e:
+        f2, r["disk_error"] = {}, type(e).__name__
+    same = sum(1 for o, h in f1.items() if f2.get(o) == h)
+    r["disk"] = {"written_parts": len(f1), "same_parts": same, "same_share": round(same / len(f1), 3) if f1 else 0.0}
+    # The host kept the same disk file: a new file (or a formatted one)
+    # shares no written part with the old. The key itself is proved by
+    # the start above: a cold start mounts the old disk or fails.
+    r["disk_kept"] = same > 0
+    r["ok"] = (r["stopped"] and all(r["manifest"].values()) and r["started"] and r["health_after_start"]
+               and r["start_attested"] and r["start_released"] and r["stopped_again"] and r["same_wrapped_key"] and r["disk_kept"])
+    say("sandboxd-kms stop/start of A: stop %s (%s ms), manifest %s; start %s (%s ms), agent answers %s, attested %s, released %s; "
+        "stop again %s; same wrapped key %s (sha256 %s); disk: %d of %d written 64 KiB parts byte-identical"
+        % (r["stopped"], r["stop_ms"], "ok" if all(r["manifest"].values()) else r["manifest"], r["started"], r["start_ms"],
+           r["health_after_start"], r["start_attested"], r["start_released"], r["stopped_again"], r["same_wrapped_key"],
+           r["wrapped_key_sha256"], same, len(f1)))
+    return r
+
+
+def wrong_sandbox(sid_a, body, say):
+    """d. B's start with A's wrapped key must fail after a release; A's
+    own start still works. A is stopped when this begins."""
+    r = {}
+    st, js, _ = call("POST", "/v1/sandboxes", body)
+    sid_b = (js or {}).get("id")
+    r["b"] = sid_b
+    r["b_started"] = st < 300 and bool(sid_b)
+    if not r["b_started"]:
+        r["b_answer"] = answer(st, js)
+        say("sandboxd-kms sandbox B: create failed: %s" % r["b_answer"])
+        return r
+    try:
+        r["b_stopped"], r["b_stop_answer"], _ = stop(sid_b)
+        mb, wa = manifest(sid_b), wrapped_of(manifest(sid_a))
+        r["swapped"] = bool(wa) and bool(wrapped_of(mb)) and wrapped_of(mb) != wa
+        if r["swapped"]:
+            mb["guest_measure"]["wrapped_key"] = wa
+            write_json_atomic(MANIFEST_PATH % sid_b, mb)
+        off = audit_size()
+        ok, r["b_start_answer"], _ = start(sid_b)
+        r["b_start_refused"] = not ok
+        recs = wait_audit(off, lambda rs: sid_b in failed_after_release(rs))
+        r["b_failed_after_release"] = sid_b in failed_after_release(recs)
+        r["a_started"], r["a_start_answer"], _ = start(sid_a)
+        r["a_answers"] = r["a_started"] and health(sid_a)
+    finally:
+        r["b_deleted"] = delete(sid_b)
+    r["ok"] = (r["b_started"] and r.get("b_stopped") and r.get("swapped") and r.get("b_start_refused")
+               and r.get("b_failed_after_release") and r.get("a_answers") and r["b_deleted"])
+    say("sandboxd-kms another sandbox's key: B %s started %s, stopped %s, given A's wrapped key %s; B's start refused %s "
+        "(its guest failed after its token was released: %s); A starts after %s; B deleted %s"
+        % (sid_b, r["b_started"], r.get("b_stopped"), r.get("swapped"), r.get("b_start_refused"),
+           r.get("b_failed_after_release"), r.get("a_answers"), r["b_deleted"]))
+    return r
+
+
+def refused_create(body, settings, orig, say, what):
+    """e and f: sandboxd restarted with settings; one create must fail the
+    way what says; then sandboxd as it was."""
+    r = {"settings": sorted(settings)}
+    try:
+        r["restart"] = restart_sandboxd(env_with(orig, settings), say)
+        before = listed()
+        off = audit_size()
+        st, js, _ = call("POST", "/v1/sandboxes", body)
+        made = (js or {}).get("id")
+        r["answer"] = answer(st, js)
+        r["refused"] = st >= 300 and not made
+        if what == "release_refused":
+            recs = wait_audit(off, lambda rs: bool(attests(rs, reason="release_refused")))
+            r["release_refused"] = bool(attests(recs, reason="release_refused"))
+            r["no_token"] = not released(recs)
+            checks = r["release_refused"] and r["no_token"]
+        else:
+            recs = wait_audit(off, lambda rs: bool(failed_after_release(rs)))
+            ids = failed_after_release(recs)
+            r["failed_after_release"] = ids
+            r["pcr17_open"] = any(ref_value(e, "pcr17") == profile_pcr("open") for e in attests(recs, reason="guest_failed")
+                                  if e.get("sandbox_id") in ids)
+            checks = bool(ids) and r["pcr17_open"]
+        after = listed()
+        r["started_after"] = [s for s, status in after.items() if s not in before and status == "started"]
+        for s in after:
+            if s not in before:
+                delete(s)
+        r["ok_before_restore"] = bool(r["restart"]["healthy"] and r["refused"] and checks and not r["started_after"])
+    finally:
+        r["restore"] = restart_sandboxd(orig, say)
+        r["restored"] = r["restore"]["healthy"] and read_text(spb_confidential.SANDBOXD_ENV) == orig
+    r["ok"] = bool(r.get("ok_before_restore") and r["restored"])
+    say("sandboxd-kms %s: create refused %s (%s); %s; started: %s; restored %s"
+        % ("unknown agent" if what == "release_refused" else "open profile", r.get("refused"), (r.get("answer") or "")[:80],
+           ("release refused %s, no token %s" % (r.get("release_refused"), r.get("no_token"))) if what == "release_refused"
+           else ("released then failed (KMS) %s, PCR17 open %s" % (r.get("failed_after_release"), r.get("pcr17_open"))),
+           r.get("started_after"), r["restored"]))
+    return r
+
+
+def delete_all(ids, say, wait=None):
+    """Every sandbox deleted, with its stopped folder (its wrapped key)."""
+    for sid in listed():
+        delete(sid)
+    left = spb_sandboxd.wait_no_sandboxes()
+    t0 = time.monotonic()
+    while True:
+        folders = [s for s in ids if s and os.path.exists(os.path.dirname(MANIFEST_PATH % s))]
+        if not folders or time.monotonic() - t0 > (FOLDER_WAIT_S if wait is None else wait):
+            break
+        time.sleep(1)
+    say("sandboxd-kms: sandboxes listed after the deletes: %s; stopped folders left: %s" % (left, folders or "none"))
+    return {"listed": left, "stopped_folders_left": folders, "ok": left == 0 and not folders}
+
+
+def guarded(fn, *args):
+    """fn(*args), or a failed result naming the exception's kind."""
+    try:
+        return fn(*args)
+    except Exception as e:  # one broken part must not skip the cleanup
+        return {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+
+
+def run(a, record, say):
+    env = read_kms_env()
+    say("sandboxd-kms: confidential sandboxes with the customer's KMS key %s, role %s, issuer %s"
+        % (env.get("KEY_ARN"), env.get("ROLE_ARN"), env.get("ISSUER")))
+    pcr19 = kms_pcr19(env)
+    out = {"key_arn": env.get("KEY_ARN"), "role_arn": env.get("ROLE_ARN"), "issuer": env.get("ISSUER"), "pcr19": pcr19,
+           "env_ok": all(env.get(k) for k in ("KEY_ARN", "ROLE_ARN", "ISSUER", "PUT_DISCOVERY", "PUT_JWKS")),
+           # The PCR19 this step expects is the one the key policy pins.
+           "pcr19_is_the_policys": env.get("PCR19", "").lower() == pcr19}
+    orig = read_text(spb_confidential.SANDBOXD_ENV)
+    out["runtimes_ok"] = spb_sandboxd.runtimes(record, say)
+    out["publish"] = guarded(publish, env, say)
+    out["role_allowed"] = guarded(allow_role, say) is True
+    pinned, _ = spb_confidential.pinned_image(say)
+    out["pinned_image"] = pinned
+    body = create_body(pinned, env)
+    out["first"] = guarded(first_sandbox, body, pcr19, say) if pinned else {"ok": False, "error": "no pinned image"}
+    sid_a = out["first"].get("id")
+    skipped = {"ok": False, "error": "skipped: sandbox A did not start"}
+    out["stop_start"] = guarded(stop_start, sid_a, env, pcr19, say) if out["first"].get("started") else skipped
+    out["wrong_sandbox"] = (guarded(wrong_sandbox, sid_a, body, say) if out["stop_start"].get("stopped_again")
+                            else {"ok": False, "error": "skipped: sandbox A did not stop twice"})
+    ids = [sid_a, out["wrong_sandbox"].get("b")]
+    out["deleted"] = guarded(delete_all, ids, say)
+    if orig:
+        out["wrong_agent"] = guarded(refused_create, body, {"SB_CONFIDENTIAL_AGENT_SHA256": ZERO_AGENT}, orig, say, "release_refused")
+        out["open_profile"] = guarded(refused_create, body, {"SB_FIRECRACKER_NITRO_PROFILE": "open"}, orig, say, "kms_refused")
+    else:
+        out["wrong_agent"] = out["open_profile"] = {"ok": False, "error": "no sandboxd env file to restart from"}
+    out["cleanup"] = guarded(delete_all, ids, say)
+    out["sandboxd_stop"] = spb_sandboxd.stop_sandboxd(say)
+    out["leftovers"] = {"firecracker_processes": spb_sandboxd.firecracker_processes(), "sandbox_taps": spb_sandboxd.sandbox_taps()}
+    record("sandboxd-kms", out)
+
+
+PARTS = ("publish", "first", "stop_start", "wrong_sandbox", "wrong_agent", "open_profile", "cleanup")
+
+
+def verdict(r):
+    """(ok, text): the issuer documents are public; A started attested with
+    this key's PCR19, its token released to it, and sealed; its disk came
+    back under the KMS key across a stop and a start; another sandbox's
+    key, an unknown agent and the open profile were each refused where they
+    should be; everything was deleted, sandboxd stopped, nothing left."""
+    if not r:
+        return False, "no result"
+    left = r.get("leftovers") or {}
+    stop = r.get("sandboxd_stop")
+    parts = {p: bool((r.get(p) or {}).get("ok")) for p in PARTS}
+    ok = (r.get("env_ok") and r.get("pcr19_is_the_policys") and r.get("runtimes_ok") and r.get("role_allowed")
+          and all(parts.values()) and (stop is None or stop.get("stopped"))
+          and left.get("firecracker_processes") == 0 and left.get("sandbox_taps") == 0)
+    first, ss = r.get("first") or {}, r.get("stop_start") or {}
+    disk = ss.get("disk") or {}
+    errors = "; ".join("%s: %s" % (p, (r.get(p) or {}).get("error")) for p in PARTS if (r.get(p) or {}).get("error"))
+    return bool(ok), ("KMS key %s, PCR19 %s (the policy's %s); issuer documents public %s; role tag %s; A attested and released %s, "
+                      "sealed %s, port proxy let through %s; disk back under the key %s (%s of %s parts, same wrapped key %s); another sandbox's key refused %s; "
+                      "unknown agent refused %s; open profile refused by KMS %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
+                      "%s TAPs%s"
+                      % (r.get("key_arn"), (r.get("pcr19") or "")[:24], r.get("pcr19_is_the_policys"), parts["publish"],
+                         r.get("role_allowed"), bool(first.get("pcr19_ok") and first.get("released")), first.get("exec_sealed"), first.get("proxy_passes_seal"),
+                         parts["stop_start"], disk.get("same_parts"), disk.get("written_parts"), ss.get("same_wrapped_key"),
+                         parts["wrong_sandbox"], parts["wrong_agent"], parts["open_profile"], parts["cleanup"],
+                         (stop or {}).get("stopped", "n/a"), left.get("firecracker_processes"), left.get("sandbox_taps"),
+                         ("; " + errors[:300]) if errors else ""))
