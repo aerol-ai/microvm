@@ -23,6 +23,7 @@ by toolboxd in the guest.
     spb.py eif-attest              the measured guest (EIF): its document and PCRs
     spb.py eif-negative            the EIF in debug mode, direct mode, no overcommit
     spb.py sandboxd-kms            sandboxd, confidential, with the customer's KMS key (spb_kms.py)
+    spb.py move-a | move-b [--setup-failed]   the two-machine move proof's two sides (spb_move.py)
     spb.py probe --what ...        one-off checks (AerolVM's own boot args etc.)
     spb.py clean                   kill every VM, remove TAPs and chroots
     spb.py verdict [--results F]   plan §4.2's bars, read from the results
@@ -30,7 +31,9 @@ by toolboxd in the guest.
 The kernel-* and eif-* steps (the Nitro live check, plan §4.3 and §5.4)
 live in spb_guest.py; the sandboxd step in spb_sandboxd.py, its
 confidential twin (sandboxd-confidential) in spb_confidential.py, and the
-confidential one with the customer's KMS key (sandboxd-kms) in spb_kms.py.
+confidential one with the customer's KMS key (sandboxd-kms) in spb_kms.py,
+and the two-machine proof of its disk-only moves (spb-move.sh) in
+spb_move.py.
 
 Prints "SPB ..." lines and appends JSON results to /root/spb-results.jsonl.
 """
@@ -660,6 +663,10 @@ def verdict(path, asked=None):
     if asked is not None and "sandboxd-kms" in asked:
         import spb_kms
         oks.append(line("sandboxd-kms", *spb_kms.verdict(last.get("sandboxd-kms"))))
+    for step in ("move-a", "move-b"):
+        if asked is not None and step in asked:
+            import spb_move
+            oks.append(line(step, *spb_move.VERDICTS[step](last.get(step))))
     go = bool(oks) and all(oks)
     say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
     return go
@@ -723,6 +730,8 @@ def main():
     ap.add_argument("--results", default=RESULTS)
     # --steps: the steps to judge, for a verdict read off the machine.
     ap.add_argument("--steps", default=None)
+    # move-a and move-b: sandboxd's setup failed; tell the other machine.
+    ap.add_argument("--setup-failed", action="store_true")
     a = ap.parse_args()
     if a.cmd == "verdict":
         sys.exit(0 if verdict(a.results, set(a.steps.split()) if a.steps is not None else asked_steps()) else 1)
@@ -745,6 +754,13 @@ def main():
         RESULTS = a.results
         import spb_kms
         spb_kms.run(a, record, say)
+        return
+    if a.cmd in ("move-a", "move-b"):
+        # One side of the two-machine move proof (spb-move.sh): sandboxd
+        # in a cluster, through its API and the S3 mailbox.
+        RESULTS = a.results
+        import spb_move
+        spb_move.run(a.cmd, a, record, say)
         return
     if os.geteuid() != 0:
         sys.exit("spb.py: run as root")

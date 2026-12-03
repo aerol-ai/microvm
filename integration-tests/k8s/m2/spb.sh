@@ -104,56 +104,19 @@ report="$sd/report.txt"
 : >"$report"
 say "SP-B $run: $itype with Nitro Enclaves, pool $pool, steps: $steps; source ${sha:0:12}"
 m2_gate --leg "spb:$itype:$plan:$ttl:$disk"
-if [[ -n "$guest_dir" ]]; then
-  # AerolVM's guest files: the kernel's three and the image's four, flat
-  # (a release download) or in the two folders gh run download makes.
-  guest_k="$guest_dir/dist-nitro-guest-kernel" guest_i="$guest_dir/dist-nitro-guest-image"
-  [[ -d "$guest_k" ]] || guest_k="$guest_dir"
-  [[ -d "$guest_i" ]] || guest_i="$guest_dir"
-  # Checked with the commit's own scripts and pins, the ones the machine
-  # runs, after the cost and before any AWS call.
-  recipe="$sd/guest-recipe"
-  mkdir -p "$recipe"
-  git -C "$REPO" archive "$sha" packaging/guest-kernel packaging/guest-initrd | tar -x -C "$recipe" ||
-    { say "M2_SPB_GUEST_DIR: commit ${sha:0:12} has no packaging/guest-kernel and packaging/guest-initrd"; exit 2; }
-  if ! { bash "$recipe/packaging/guest-kernel/build.sh" --verify "$guest_k" &&
-    bash "$recipe/packaging/guest-initrd/build.sh" --verify "$guest_i"; } >"$sd/guest-verify.txt" 2>&1; then
-    m2_out "$(cat "$sd/guest-verify.txt")"
-    say "M2_SPB_GUEST_DIR: the guest files in $guest_dir are not the ones commit ${sha:0:12} pins (above); nothing was started"
-    exit 2
-  fi
-  say "guest files: $(tail -1 "$sd/guest-verify.txt")"
-fi
+# AerolVM's guest files, checked after the cost and before any AWS call.
+[[ -z "$guest_dir" ]] || m2_guest_check "$guest_dir"
 
 trap m2_finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-# sandboxd-kms's AWS pieces (spb_kms_aws.py): made here, after the
-# approval and before the kit is staged, since the kit carries their
-# kms.env; removed by m2_finish (m2_extra_cleanup) on every exit, after the
-# machine is gone, even when up stopped half way.
-kms_up=0
+# sandboxd-kms's AWS pieces (lib.sh m2_kms_up, with the sealed profile):
+# made here, after the approval and before the kit is staged, since the kit
+# carries their kms.env; m2_finish removes them on every exit.
 kms_tar=()
-kms_aws() { # <up|down> [args]: spb_kms_aws.py, its lines in the report
-  local out rc=0 d=() l
-  [[ "$dry" == 1 ]] && d=(--dry-run)
-  out="$("$M2_PY" -I "$here/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$run" --region "$M2_REGION" "${@:2}" 2>&1)" || rc=$?
-  while IFS= read -r l; do [[ -z "$l" ]] || m2_out "$l"; done <<<"$out"
-  return "$rc"
-}
-m2_extra_cleanup() {
-  [[ "$kms_up" == 1 ]] || return 0
-  say "sandboxd-kms: removing the run's AWS test pieces (the key's deletion waits 7 days)"
-  kms_aws down && return 0
-  say "sandboxd-kms: AWS test pieces may be LEFT: $M2_PY $here/spb_kms_aws.py down --run $run --region $M2_REGION"
-  return 1
-}
 if [[ "$kms" == 1 ]]; then
-  mkdir -p "$sd/kms"
-  chmod 700 "$sd/kms"
-  kms_up=1
-  kms_aws up --pcrs "$guest_i/nitro-guest_x86_64.pcrs.json" --out "$sd/kms/kms.env" ||
+  m2_kms_up "$guest_i/nitro-guest_x86_64.pcrs.json" sealed ||
     { say "sandboxd-kms: spb_kms_aws.py up failed (above); nothing was launched"; exit 1; }
   kms_tar=(-C "$sd/kms" kms.env)
 fi
@@ -166,15 +129,7 @@ m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
 guest_url=none guest_sum=none
-if [[ -n "$guest_dir" ]]; then
-  gs="$sd/guest-stage"
-  mkdir -p "$gs/kernel" "$gs/image"
-  cp "$guest_k"/nitro-guest-kernel_x86_64.{bzImage,config,sha256} "$gs/kernel/"
-  cp "$guest_i"/nitro-guest-initrd_x86_64.cpio.gz "$guest_i"/nitro-guest_x86_64.{eif,pcrs.json,sha256} "$gs/image/"
-  m2_stage_kit guest "$gs" kernel image
-  guest_sum="$M2_SUM"
-  guest_url="$(m2_get_url "$M2_KEY")"
-fi
+[[ -z "$guest_dir" ]] || m2_guest_stage
 results_url="$(m2_put_url "spike-m2/$run/spb-results.tgz")"
 m2_sg_create
 ud="$sd/userdata-spb.sh"

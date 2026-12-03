@@ -666,7 +666,9 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 		"m2/spa-userdata.sh": {"--build-from-source 2>&1 | mask", "| mask | gzip", "mask </var/log/spa.log"},
 		// The same for the sandboxd step: its log and its setup log go
 		// up masked, and so does a failed setup's tail on the console.
-		"m2/spb-run.sh": {`for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do`, `sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" "$f" | gzip`, `tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat`},
+		// The move proof's join token (move.env) is masked in them too.
+		"m2/spb-run.sh": {`for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do`, `jt="$(sed -n 's/^TOKEN=//p' /opt/spb/kit/move.env`,
+			`sed -e "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" -e "s/${jt:-NOTOKEN}/<token>/g" "$f" | gzip`, `tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat`},
 	} {
 		b, err := os.ReadFile(k8sFile(t, f))
 		if err != nil {
@@ -678,7 +680,7 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 			}
 		}
 	}
-	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh", "spb-attest-init.sh"} {
+	for _, f := range []string{"spa.sh", "spb.sh", "spb-move.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh", "spb-attest-init.sh"} {
 		if out, err := exec.Command("bash", "-n", k8sFile(t, "m2", f)).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", f, err, out)
 		}

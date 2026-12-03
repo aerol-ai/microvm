@@ -12,9 +12,11 @@ finish() {
   python3 /opt/spb/kit/spb.py verdict 2>&1 | grep '^SPB ' | while IFS= read -r l; do echo "$l" >/dev/console; done
   mkdir -p /root/spb-out
   cp /root/spb-results.jsonl /root/spb-doc-*.b64 /root/meminfo-nopool.txt /var/log/spb.log /opt/spb/guest-verify.txt /root/spb-out/ 2>/dev/null
-  # sandboxd's log and setup log, with the admin token masked.
+  # sandboxd's log and setup log, with the admin token (and the move
+  # proof's join token) masked.
+  jt="$(sed -n 's/^TOKEN=//p' /opt/spb/kit/move.env 2>/dev/null | head -n 1)"
   for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do
-    [ -s "$f" ] && sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" "$f" | gzip -c >"/root/spb-out/$(basename "$f").gz"
+    [ -s "$f" ] && sed -e "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" -e "s/${jt:-NOTOKEN}/<token>/g" "$f" | gzip -c >"/root/spb-out/$(basename "$f").gz"
   done
   dmesg | tail -300 >/root/spb-out/dmesg-tail.txt
   tar -czf /root/spb-results.tgz -C /root spb-out
@@ -42,12 +44,19 @@ if ! bash /opt/spb/kit/spb-setup.sh /opt/spb/src /opt/spb/kit >/root/spb-setup.l
   say "setup FAILED; last lines:"
   tail -15 /root/spb-setup.log | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
   cp /root/spb-setup.log /var/log/ 2>/dev/null
+  # The move proof's other machine waits on this one: tell it, through
+  # the mailbox, instead of letting it wait out its time.
+  for step in $(cat /opt/spb/steps); do
+    case "$step" in
+      move-a | move-b) (cd /opt/spb/kit && timeout 600 python3 spb.py "$step" --setup-failed 2>&1 | grep '^SPB ' | cut -c1-3000 >/dev/console) ;;
+    esac
+  done
   exit 0
 fi
 say "setup done in $(( $(date +%s) - t0 ))s: $(tail -1 /root/spb-setup.log | cut -c1-300)"
 cd /opt/spb/kit || exit 0
-spb() { # spb.py with its SPB lines on the console, at most 20 min a step
-  timeout 1200 python3 spb.py "$@" 2>&1 | while IFS= read -r l; do
+spb() { # spb.py with its SPB lines on the console, at most 20 min a step (or SPB_STEP_TIMEOUT s)
+  timeout "${SPB_STEP_TIMEOUT:-1200}" python3 spb.py "$@" 2>&1 | while IFS= read -r l; do
     echo "$l"
     case "$l" in SPB*) echo "$l" | cut -c1-3000 >/dev/console ;; esac
   done
@@ -101,6 +110,22 @@ for step in $(cat /opt/spb/steps); do
       else
         say "sandboxd setup FAILED; last lines:"
         tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
+      fi
+      ;;
+    move-a | move-b)
+      # The two-machine move proof (spb-move.sh, spb_move.py): this machine
+      # is a node of a KMS confidential cluster with the open profile, run
+      # by systemd; move-a starts the cluster and drives the proof, move-b
+      # joins it and answers through the S3 mailbox. Both wait on the
+      # other, so the step gets most of the machine's time.
+      if bash /opt/spb/kit/spb-sandboxd.sh /opt/spb/src /opt/spb/kit move >/root/spb-sandboxd-setup.log 2>&1; then
+        say "sandboxd setup: $(tail -1 /root/spb-sandboxd-setup.log | cut -c1-300)"
+        SPB_STEP_TIMEOUT=6000 spb "$step"
+      else
+        say "sandboxd setup FAILED; last lines:"
+        tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
+        # Tells the other machine, which would otherwise wait it out.
+        SPB_STEP_TIMEOUT=120 spb "$step" --setup-failed
       fi
       ;;
     probe-*) spb probe --what "${step#probe-}" ;;

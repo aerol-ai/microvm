@@ -1,5 +1,5 @@
-# lib.sh: shared by the M2 kit's scripts (spa.sh, spb.sh, fchost.sh,
-# leak-check.sh).
+# lib.sh: shared by the M2 kit's scripts (spa.sh, spb.sh, spb-move.sh,
+# fchost.sh, leak-check.sh).
 # Sourced, never run. Works on macOS's bash 3.2.
 #
 # What every launch here does (plans/security-gaps-m1-m4.md §4.2, §7):
@@ -11,7 +11,8 @@
 #     which `make integration-reap` reads);
 #   - moves files only through S3: the machine fetches presigned links and
 #     checks each file's SHA-256; nothing is copied over SSH, and no machine
-#     has an inbound rule;
+#     has an inbound rule from outside its run (spb-move.sh's two machines
+#     may reach each other, m2_sg_allow_self);
 #   - puts each machine on a hard deadline: it powers itself off at its ttl
 #     and powering off terminates it; the script terminates it on any exit;
 #   - lists what is left with this run's tags at the end (m2_leak_check).
@@ -210,6 +211,81 @@ m2_sg_create() {
   echo "$m2_sg" >"$sd/security-group"
 }
 
+# m2_sg_allow_self: the run's machines may reach each other (spb-move.sh's
+# two-machine cluster: Raft, gossip, the join, the API), and nothing else
+# may reach them: the one inbound rule's source is the group itself.
+m2_sg_allow_self() {
+  x aws ec2 authorize-security-group-ingress --region "$M2_REGION" --group-id "$m2_sg" \
+    --ip-permissions "IpProtocol=-1,UserIdGroupPairs=[{GroupId=$m2_sg,Description=this-runs-machines-only}]" >/dev/null
+}
+
+# m2_guest_check <dir>: AerolVM's guest files (M2_SPB_GUEST_DIR): the
+# kernel's three and the image's four, flat (a release download) or in the
+# two folders gh run download makes. Checked with commit $sha's own
+# build.sh --verify against its pins (the scripts the machine runs), after
+# the cost and before any AWS call; exits 2 when they are not the pinned
+# ones. Sets guest_k and guest_i.
+m2_guest_check() {
+  local dir="$1" recipe="$sd/guest-recipe"
+  guest_k="$dir/dist-nitro-guest-kernel" guest_i="$dir/dist-nitro-guest-image"
+  [[ -d "$guest_k" ]] || guest_k="$dir"
+  [[ -d "$guest_i" ]] || guest_i="$dir"
+  mkdir -p "$recipe"
+  git -C "$REPO" archive "$sha" packaging/guest-kernel packaging/guest-initrd | tar -x -C "$recipe" ||
+    { say "M2_SPB_GUEST_DIR: commit ${sha:0:12} has no packaging/guest-kernel and packaging/guest-initrd"; exit 2; }
+  if ! { bash "$recipe/packaging/guest-kernel/build.sh" --verify "$guest_k" &&
+    bash "$recipe/packaging/guest-initrd/build.sh" --verify "$guest_i"; } >"$sd/guest-verify.txt" 2>&1; then
+    m2_out "$(cat "$sd/guest-verify.txt")"
+    say "M2_SPB_GUEST_DIR: the guest files in $dir are not the ones commit ${sha:0:12} pins (above); nothing was started"
+    exit 2
+  fi
+  say "guest files: $(tail -1 "$sd/guest-verify.txt")"
+}
+
+# m2_guest_stage: the files m2_guest_check checked, staged for this run
+# only (deleted at the end). Sets guest_url and guest_sum.
+m2_guest_stage() {
+  local gs="$sd/guest-stage"
+  mkdir -p "$gs/kernel" "$gs/image"
+  cp "$guest_k"/nitro-guest-kernel_x86_64.{bzImage,config,sha256} "$gs/kernel/"
+  cp "$guest_i"/nitro-guest-initrd_x86_64.cpio.gz "$guest_i"/nitro-guest_x86_64.{eif,pcrs.json,sha256} "$gs/image/"
+  m2_stage_kit guest "$gs" kernel image
+  guest_sum="$M2_SUM"
+  guest_url="$(m2_get_url "$M2_KEY")"
+}
+
+# The customer-KMS AWS pieces (spb_kms_aws.py: an issuer bucket, an OIDC
+# provider, a role and a key), made after the approval and before the kit
+# is staged, since the kit carries their kms.env; removed by m2_finish on
+# every exit, after the machines are gone, even when up stopped half way.
+m2_kms_made=0
+m2_kms_aws() { # <up|down> [args]: spb_kms_aws.py, its lines in the report
+  local out rc=0 d=() l
+  [[ "$dry" == 1 ]] && d=(--dry-run)
+  out="$("$M2_PY" -I "$M2_DIR/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$run" --region "$M2_REGION" "${@:2}" 2>&1)" || rc=$?
+  while IFS= read -r l; do [[ -z "$l" ]] || m2_out "$l"; done <<<"$out"
+  return "$rc"
+}
+
+# m2_kms_up <pcrs.json> <sealed|open>: the pieces, with the key policy
+# pinning that profile; kms.env in $sd/kms (mode 0700).
+m2_kms_up() {
+  mkdir -p "$sd/kms"
+  chmod 700 "$sd/kms"
+  m2_kms_made=1
+  m2_kms_aws up --pcrs "$1" --profile "$2" --out "$sd/kms/kms.env"
+}
+
+# m2_kms_down: removes the pieces when this run made any. 1 when some may
+# be left.
+m2_kms_down() {
+  [[ "$m2_kms_made" == 1 ]] || return 0
+  say "KMS: removing the run's AWS test pieces (the key's deletion waits 7 days)"
+  m2_kms_aws down && return 0
+  say "KMS: AWS test pieces may be LEFT: $M2_PY $M2_DIR/spb_kms_aws.py down --run $run --region $M2_REGION"
+  return 1
+}
+
 # m2_launch <leg> <type> <ami ssm param> <user data> <root dev> <disk GB>
 #           <nested 0|1> <enclave 0|1> <ttl min> <console prefix>
 m2_launch() {
@@ -316,6 +392,13 @@ m2_leak_check() {
   m2_leak_list instances ec2 describe-instances --region "$M2_REGION" --filters "${scope[@]}" \
     Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
     --query 'Reservations[].Instances[].InstanceId' --output text
+  # Each machine this run launched, by its ID too: every one of them, not
+  # only those its tags find.
+  if [[ "$all" == 0 && ${#leg_ids[@]} -gt 0 ]]; then
+    m2_leak_list "machines by ID" ec2 describe-instances --region "$M2_REGION" --instance-ids "${leg_ids[@]}" \
+      --filters Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
+      --query 'Reservations[].Instances[].InstanceId' --output text
+  fi
   m2_leak_list volumes ec2 describe-volumes --region "$M2_REGION" --filters "${scope[@]}" \
     --query 'Volumes[].VolumeId' --output text
   m2_leak_list "network interfaces" ec2 describe-network-interfaces --region "$M2_REGION" --filters "${scope[@]}" \
@@ -375,8 +458,10 @@ m2_finish() {
     xq aws s3 rm --only-show-errors --region "$M2_REGION" "s3://$m2_bucket/$key" ||
       say "kit $key may be left: aws s3 rm s3://$m2_bucket/$key"
   done
-  # A script's own cleanup, once its machines are gone (spb.sh: the
-  # sandboxd-kms step's AWS test pieces). Its failure counts as a leak.
+  # The KMS AWS pieces (spb.sh's sandboxd-kms step, spb-move.sh), then a
+  # script's own cleanup, once its machines are gone. A failure of either
+  # counts as a leak.
+  if ! m2_kms_down && [[ "$rc" == 0 ]]; then rc=1; fi
   if declare -F m2_extra_cleanup >/dev/null && ! m2_extra_cleanup && [[ "$rc" == 0 ]]; then rc=1; fi
   # A leak turns a clean exit into a failure; it never hides an earlier one.
   if ! m2_leak_check && [[ "$rc" == 0 ]]; then rc=1; fi

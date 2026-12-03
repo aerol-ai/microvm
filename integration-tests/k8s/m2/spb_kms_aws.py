@@ -4,7 +4,7 @@ step (spb_kms.py). spb.sh runs it on the operator's machine, never on the
 Nitro machine: "up" after the approval gate and before the kit is staged,
 "down" on every exit.
 
-    spb_kms_aws.py [--dry-run] up --run R --region REG --pcrs PCRS.json --out kms.env
+    spb_kms_aws.py [--dry-run] up --run R --region REG --pcrs PCRS.json --out kms.env [--profile sealed|open]
     spb_kms_aws.py [--dry-run] down --run R --region REG
 
 up makes these, each named for the run (and tagged owner=aerolvm-spike,
@@ -35,9 +35,13 @@ aerol:run=R, itest=true where AWS takes tags):
     PCR19 this key, role, region and issuer (pkg/confidential), and only
     for the sandbox its session tag names, for its disk; and denies
     everyone every key-material call that carries no attestation.
-It writes kms.env (mode 0600): KEY_ARN, ROLE_ARN, ISSUER, REGION, PCR19
-and the two links (PUT_DISCOVERY, PUT_JWKS). The links are bearer links:
-they are never printed.
+    --profile open pins the open profile's PCR17 instead (spb-move.sh:
+    the two-machine move proof writes a file in the guest and reads it
+    back after the move, which a sealed guest refuses). Such a key is
+    for that run only: an open guest's host can run commands in it.
+It writes kms.env (mode 0600): KEY_ARN, ROLE_ARN, ISSUER, REGION, PCR19,
+PROFILE and the two links (PUT_DISCOVERY, PUT_JWKS). The links are
+bearer links: they are never printed.
 
 down schedules the key's deletion (7 days, AWS's minimum) and removes the
 alias, the role, the OIDC provider, every object in the bucket and the
@@ -165,7 +169,10 @@ def deny_key_material(sid, condition):
             "Condition": condition}
 
 
-def key_policy(account, role_arn, pcr0, pcr19):
+PROFILES = ("sealed", "open")
+
+
+def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
     """The account root as admin (so the key can never lock everyone out),
     and the role's two disk-key calls, only for an attested guest of the
     sealed profile with this KMS text, and only for its own sandbox. Then
@@ -186,17 +193,21 @@ def key_policy(account, role_arn, pcr0, pcr19):
     conditions of one statement must all hold: two conditions in one
     statement would deny only a call that fails both. The admin calls (the
     policy, the alias, the deletion) are not key-material calls, so the
-    root stays the key's admin."""
-    sealed = measure(PROFILE_TEXT % "sealed")
+    root stays the key's admin. With profile open, the profile pinned is
+    the open one (a test key, spb-move.sh): its Sids name that profile."""
+    if profile not in PROFILES:
+        raise ValueError("profile %r is not one of %s" % (profile, ", ".join(PROFILES)))
+    pinned = measure(PROFILE_TEXT % profile)
+    name = profile.capitalize()
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
          "Action": "kms:*", "Resource": "*"},
-        {"Sid": "AttestedSealedGuestDiskKey", "Effect": "Allow", "Principal": {"AWS": role_arn},
+        {"Sid": "Attested%sGuestDiskKey" % name, "Effect": "Allow", "Principal": {"AWS": role_arn},
          "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "*",
          "Condition": {
              "StringEqualsIgnoreCase": {
                  "kms:RecipientAttestation:PCR0": pcr0.lower(),
-                 "kms:RecipientAttestation:PCR17": sealed,
+                 "kms:RecipientAttestation:PCR17": pinned,
                  "kms:RecipientAttestation:PCR19": pcr19},
              "StringEquals": {
                  "kms:EncryptionContext:" + SESSION_TAG: "${aws:PrincipalTag/%s}" % SESSION_TAG,
@@ -204,8 +215,8 @@ def key_policy(account, role_arn, pcr0, pcr19):
         deny_key_material("NoKeyMaterialWithoutAttestation", {"Null": {"kms:RecipientAttestation:PCR0": "true"}}),
         deny_key_material("NoKeyMaterialForAnotherImage",
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR0": pcr0.lower()}}),
-        deny_key_material("NoKeyMaterialUnlessSealed",
-                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR17": sealed}}),
+        deny_key_material("NoKeyMaterialUnless%s" % name,
+                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR17": pinned}}),
         deny_key_material("NoKeyMaterialForAnotherRoleOrIssuer",
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR19": pcr19}}),
     ]}
@@ -312,7 +323,7 @@ def write_env(path, values):
         os.fchmod(f.fileno(), 0o600)
         f.write("# spb_kms_aws.py up: the sandboxd-kms step's settings. The PUT links\n"
                 "# are bearer links (2 hours): keep this file private.\n")
-        for k in ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PUT_DISCOVERY", "PUT_JWKS"):
+        for k in ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PROFILE", "PUT_DISCOVERY", "PUT_JWKS"):
             f.write("%s=%s\n" % (k, values[k]))
 
 
@@ -417,13 +428,13 @@ def up(aws, a):
         key_arn = meta["Arn"]
         aws.call("kms", "create_alias", AliasName=n["alias"], TargetKeyId=meta["KeyId"])
     pcr19 = measure(KMS_TEXT % (a.region, role_arn, key_arn, n["issuer"]))
-    policy = json.dumps(key_policy(account, role_arn, pcr0, pcr19))
+    policy = json.dumps(key_policy(account, role_arn, pcr0, pcr19, a.profile))
     retry(lambda: aws.call("kms", "put_key_policy", KeyId=key_arn, PolicyName="default", Policy=policy),
           {"MalformedPolicyDocumentException"})
-    say("key %s (%s): the role may GenerateDataKey and Decrypt only for an attested sealed guest, PCR0 %s..., "
-        "PCR19 %s..., its own sandbox, purpose disk" % (key_arn, n["alias"], pcr0[:16], pcr19[:16]))
+    say("key %s (%s): the role may GenerateDataKey and Decrypt only for an attested %s guest, PCR0 %s..., "
+        "PCR19 %s..., its own sandbox, purpose disk" % (key_arn, n["alias"], a.profile, pcr0[:16], pcr19[:16]))
     write_env(a.out, {"KEY_ARN": key_arn, "ROLE_ARN": role_arn, "ISSUER": n["issuer"], "REGION": a.region,
-                      "PCR19": pcr19, "PUT_DISCOVERY": links["PUT_DISCOVERY"], "PUT_JWKS": links["PUT_JWKS"]})
+                      "PCR19": pcr19, "PROFILE": a.profile, "PUT_DISCOVERY": links["PUT_DISCOVERY"], "PUT_JWKS": links["PUT_JWKS"]})
     say("settings written to %s (mode 0600)" % a.out)
     return 0
 
@@ -603,6 +614,8 @@ def main(argv=None):
         if name == "up":
             p.add_argument("--pcrs", required=True, help="the release's nitro-guest_x86_64.pcrs.json")
             p.add_argument("--out", required=True, help="kms.env to write (mode 0600)")
+            p.add_argument("--profile", choices=PROFILES, default="sealed",
+                           help="the profile whose PCR17 the key policy pins (open: spb-move.sh's test key)")
     a = ap.parse_args(argv)
     if not RUN_RE.match(a.run):
         print("spb_kms_aws.py: --run must match %s (it names a bucket)" % RUN_RE.pattern, file=sys.stderr)
