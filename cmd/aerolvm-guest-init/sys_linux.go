@@ -65,6 +65,7 @@ var (
 	sysExecveat   = execveat
 	sysRemove     = os.Remove
 	sysReadFile   = os.ReadFile
+	sysWriteFile  = os.WriteFile
 	sysCommand    = exec.Command
 	sysStat       = os.Stat
 	sysMkdirAll   = os.MkdirAll
@@ -430,10 +431,18 @@ func (s *linuxSystem) switchRoot() error {
 	return nil
 }
 
+// initrdResolvConf is the initramfs's resolv.conf: the init's AWS calls
+// resolve STS's and KMS's names with it (Go's own resolver reads it).
+const initrdResolvConf = "/etc/resolv.conf"
+
+func (s *linuxSystem) resolver(conf string) error {
+	return sysWriteFile(initrdResolvConf, []byte(conf), 0o644)
+}
+
 // initrdFiles are the initramfs's files, removed before the switch: once
 // the new root covers them nothing could reach them, but their memory
 // would stay taken.
-var initrdFiles = []string{"/init", mkfsBinary, mkfsConf, "/etc/mtab", mkfsLoader,
+var initrdFiles = []string{"/init", mkfsBinary, mkfsConf, "/etc/mtab", initrdResolvConf, mkfsLoader,
 	"/lib/libext2fs.so.2", "/lib/libe2p.so.2", "/lib/libcom_err.so.2", "/lib/libblkid.so.1", "/lib/libuuid.so.1", "/lib/libc.so.6"}
 
 func (s *linuxSystem) exec(agent *os.File, argv, env []string) error {

@@ -192,7 +192,7 @@ func TestNSM(t *testing.T) {
 		respLen uint64
 		wantErr string
 	}{
-		{name: "a document", req: attestationRequest([]byte{1, 2}), respLen: uint64(len(answer))},
+		{name: "a document", req: attestationRequest([]byte{1, 2}, nil), respLen: uint64(len(answer))},
 		{name: "no /dev/nsm (direct mode)", req: []byte{1}, openErr: os.ErrNotExist, wantErr: "not exist"},
 		{name: "the ioctl fails", req: []byte{1}, errno: syscall.EINVAL, wantErr: "ioctl: invalid argument"},
 		{name: "an answer over the limit", req: []byte{1}, respLen: nsmMaxResponse + 1, wantErr: "over its"},
@@ -321,6 +321,27 @@ func TestNetlink(t *testing.T) {
 			t.Fatalf("netlink = %v", err)
 		}
 	})
+}
+
+// The initramfs's resolver is a file the init writes, and removes at the
+// switch.
+func TestResolver(t *testing.T) {
+	var path string
+	var body []byte
+	swap(t, &sysWriteFile, func(name string, data []byte, _ os.FileMode) error {
+		path, body = name, data
+		return nil
+	})
+	if err := (&linuxSystem{}).resolver("nameserver 10.0.0.2\n"); err != nil || path != "/etc/resolv.conf" || string(body) != "nameserver 10.0.0.2\n" {
+		t.Fatalf("resolver wrote %q to %s: %v", body, path, err)
+	}
+	found := false
+	for _, f := range initrdFiles {
+		found = found || f == initrdResolvConf
+	}
+	if !found {
+		t.Error("the switch leaves the initramfs's resolv.conf")
+	}
 }
 
 func TestMountRoot(t *testing.T) {

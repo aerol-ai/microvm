@@ -51,7 +51,7 @@ A SIEM (security information and event management system) is where many companie
 | `auth_denied` | A refused credential (`401`), at most one per source address per minute. The first refusal is written at once. The rest of that minute are written as one record when the minute ends, describing the last of them. `dropped` counts the others it stands for. |
 | `identity_config` | The identity file changed on this server: the old and new file hash, and the role rules and deny entries added and removed |
 | `api_flood_mode` | The server switched how it limits a flood of `api` records |
-| `guest_attestation` | A confidential Nitro sandbox booted (on create; it cannot stop and start yet). `result` says whether the attestation document its guest gave passed every check sandboxd makes. `reason` is `verified`, or the check that failed: `pcr`, `nonce`, `timestamp`, `root`, `chain`, `certificate_dates`, `signature`, `digest`, `debug_mode`, `malformed` or `nsm_error`, or `measure_mismatch`, `no_document` or `guest_failed` when the guest never gave a good document. |
+| `guest_attestation` | A confidential Nitro sandbox booted (on create, and on a start when its disk key is wrapped by KMS). `result` says whether the attestation document its guest gave passed every check sandboxd makes. `reason` is `verified`, or the check that failed: `pcr`, `nonce`, `timestamp`, `root`, `chain`, `certificate_dates`, `signature`, `digest`, `debug_mode`, `malformed` or `nsm_error`, or `measure_mismatch`, `no_document` or `guest_failed` when the guest never gave a good document, or `release_refused` when a server made no nonce for it or released no token to it. |
 | `gap` | Records had to be skipped. The marker carries the count. |
 | `retention_checkpoint` | Old records were removed after the retention period |
 
@@ -60,7 +60,7 @@ A SIEM (security information and event management system) is where many companie
 | `time` | When it happened |
 | `node_id` | The server that acted |
 | `sandbox_id` and `owner_ref` | The sandbox it was about, and the team that owns it |
-| `ref` | Which secret, by name, such as `env:<sandbox-id>`, or which route, such as `POST /v1/sandboxes/{id}/exec`. Never a value. For `guest_attestation` records, what the document carried: `pcr0=<hex> pcr16=<hex> pcr17=<hex> pcr18=<hex> document=sha256:<hex> nonce=<hex>`. These are public measurements, not secrets. |
+| `ref` | Which secret, by name, such as `env:<sandbox-id>`, or which route, such as `POST /v1/sandboxes/{id}/exec`. Never a value. For `guest_attestation` records, what the document carried: `pcr0=<hex> pcr16=<hex> pcr17=<hex> pcr18=<hex> pcr19=<hex> document=sha256:<hex> nonce=<hex>`. These are public measurements, not secrets. |
 | `caller` | Who caused it: `kind` (`operator`, `token`, `oidc`, `node`, `system`, `sandbox_key` or `controlplane`), a stable `id` (such as `tok_…` or `oidc:okta:00u1ab…`), a display `name`, the `team` acted for, and `via`, the server a forwarded call came through |
 | `request` | For `api` records: `method`, `route`, `status`, the command's keyed fingerprint (`digest`, written `hmac:<key id>:<hex>`), a `count` when identical calls were merged, `surface` (`mcp` or `ssh`), the `target` a non-sandbox call acted on (such as a token ID), and the `grant` (role and team) a token create handed out |
 | `destination` | For `egress` records, where the connection was going |

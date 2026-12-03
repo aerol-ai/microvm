@@ -23,7 +23,7 @@ type GuestAttestation struct {
 	Check string
 	// PCR0 and PCR16-18 are the document's, in hex, as it carried them: on
 	// a refusal too, then unverified. Empty when no document was read.
-	PCR0, PCR16, PCR17, PCR18 string
+	PCR0, PCR16, PCR17, PCR18, PCR19 string
 	// DocumentSHA256 is the SHA-256 of the attestation document (the
 	// COSE_Sign1), and Nonce the nonce sent with the request, both in hex.
 	DocumentSHA256 string
@@ -52,7 +52,7 @@ func IsConfidential(rt Runtime) bool {
 const (
 	// GuestAttestationVerified: the document passed every check.
 	GuestAttestationVerified = "verified"
-	// GuestAttestationMeasureMismatch: the guest measured other PCR16-18
+	// GuestAttestationMeasureMismatch: the guest measured other PCR16-19
 	// than the sandbox's, before any document.
 	GuestAttestationMeasureMismatch = "measure_mismatch"
 	// GuestAttestationNoDocument: the guest answered the request without a
@@ -62,6 +62,9 @@ const (
 	// document (no dial, another protocol, a refused boot, a timeout), or
 	// the boot failed after it.
 	GuestAttestationGuestFailed = "guest_failed"
+	// GuestAttestationReleaseRefused: a server made no nonce or released
+	// no token for the guest (its D12 check, or the guest's identity).
+	GuestAttestationReleaseRefused = "release_refused"
 )
 
 // GuestReleaser releases a confidential guest's secrets (plans/security-

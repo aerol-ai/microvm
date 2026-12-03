@@ -41,6 +41,7 @@ func TestOtherSystem(t *testing.T) {
 		"sectors":    second(s.diskSectors("vda")),
 		"cryptDisk":  second(s.cryptDisk("vda", 8, nil)),
 		"switchRoot": s.switchRoot(),
+		"resolver":   s.resolver(""),
 		"exec":       s.exec(nil, nil, nil),
 	} {
 		if !errors.Is(err, errLinuxOnly) {

@@ -14,7 +14,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -41,10 +40,15 @@ func TestAttestationRequest(t *testing.T) {
 		{"300 bytes takes two length bytes", long, join([]byte{0x59, 0x01, 0x2C}, long)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := attestationRequest(tc.nonce); !bytes.Equal(got, tc.want) {
+			if got := attestationRequest(tc.nonce, nil); !bytes.Equal(got, tc.want) {
 				t.Errorf("attestationRequest(%q)\n got % x\nwant % x", tc.nonce, got, tc.want)
 			}
 		})
+	}
+	// The guest's own key goes in as a byte string.
+	want := append(append(append([]byte(nil), head...), 0xF6), []byte("\x6Apublic_key\x43\x01\x02\x03")...)
+	if got := attestationRequest(nil, []byte{1, 2, 3}); !bytes.Equal(got, want) {
+		t.Errorf("with a key\n got % x\nwant % x", got, want)
 	}
 }
 
@@ -198,27 +202,37 @@ var fakeDocLine = "DOC " + base64.StdEncoding.EncodeToString(attestationAnswer([
 // when it carries null.
 func nonceOf(t *testing.T, req []byte) []byte {
 	t.Helper()
-	rest, ok := bytes.CutPrefix(req, []byte("\xA1\x6BAttestation\xA3\x69user_data\xF6\x65nonce"))
-	if !ok || len(rest) == 0 {
+	v, _, err := cborDecode(req, 0)
+	m, _ := v.(map[string]any)
+	fields, ok := m["Attestation"].(map[string]any)
+	if err != nil || !ok {
 		t.Fatalf("not an attestation request: % x", req)
 	}
-	var n, skip int
-	switch b := rest[0]; {
-	case b == 0xF6:
-		return nil
-	case b>>5 == 2 && b&31 < 24:
-		n, skip = int(b&31), 1
-	case b == 0x58:
-		n, skip = int(rest[1]), 2
-	case b == 0x59:
-		n, skip = int(rest[1])<<8|int(rest[2]), 3
-	default:
-		t.Fatalf("nonce head %#x", b)
-	}
-	if !bytes.Equal(rest[skip+n:], []byte("\x6Apublic_key\xF6")) {
-		t.Fatalf("request does not end with a null public_key: % x", req)
-	}
-	return rest[skip : skip+n]
+	nonce, _ := fields["nonce"].([]byte)
+	return nonce
+}
+
+// coseDoc is a document as the NSM writes one, as far as the init reads
+// it: a COSE_Sign1 whose payload is an indefinite-length map with integer
+// keys (the PCRs) and the timestamp in milliseconds.
+func coseDoc(at time.Time, pub []byte) []byte {
+	payload := []byte{0xBF}
+	payload = cborBytes(cborText(payload, "module_id"), []byte("i-test"))
+	payload = cborText(payload, "pcrs")
+	payload = append(payload, 0xBF, 0x00) // {0: ...} indefinite, an int key
+	payload = append(cborBytes(payload, make([]byte, 48)), 0xFF)
+	payload = cborText(payload, "timestamp")
+	payload = cborHead(payload, 0, 0) // placeholder replaced below
+	payload = payload[:len(payload)-1]
+	ms := uint64(at.UnixMilli())
+	payload = append(payload, 0x1B, byte(ms>>56), byte(ms>>48), byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms))
+	payload = cborBytes(cborText(payload, "public_key"), pub)
+	payload = append(payload, 0xFF)
+	doc := []byte{0x84}
+	doc = cborBytes(doc, []byte{0xA1, 0x01, 0x38, 0x22})
+	doc = append(doc, 0xA0)
+	doc = cborBytes(doc, payload)
+	return cborBytes(doc, make([]byte, 96))
 }
 
 // fakeSystem plays the machine for run, BOOT and the start. Its NSM keeps
@@ -238,6 +252,13 @@ type fakeSystem struct {
 	nsmLog []string // the variant of each NSM request
 	pcrs   map[int][]byte
 	locked map[int]bool
+	// nsmPub is the public key the last attestation request carried, and
+	// nsmDoc the document answered with it.
+	nsmPub []byte
+	nsmDoc []byte
+
+	resolved    string // the initramfs's resolv.conf
+	resolverErr error
 
 	linksFn     func() ([]link, error)
 	netlinkFn   func([]byte) ([]byte, error)
@@ -312,8 +333,13 @@ func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 		return getRandomAnswer(bytes.Repeat([]byte{0x5A}, 256)), nil
 	}
 	m := v.(map[string]any)
-	if _, ok := m["Attestation"]; ok {
-		return attestationAnswer([]byte{1}), nil
+	if a, ok := m["Attestation"].(map[string]any); ok {
+		pub, _ := a["public_key"].([]byte)
+		if pub == nil {
+			return attestationAnswer([]byte{1}), nil
+		}
+		f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now(), pub)
+		return attestationAnswer(f.nsmDoc), nil
 	}
 	if e, ok := m["ExtendPCR"].(map[string]any); ok {
 		i := int(e["index"].(uint64))
@@ -386,6 +412,8 @@ func (f *fakeSystem) mountRoot(device string) error {
 
 func (f *fakeSystem) switchRoot() error { f.switched = true; return f.switchErr }
 
+func (f *fakeSystem) resolver(conf string) error { f.resolved = conf; return f.resolverErr }
+
 func (f *fakeSystem) exec(agent *os.File, argv, env []string) error {
 	body, err := io.ReadAll(io.NewSectionReader(agent, 0, maxAgent))
 	if err != nil {
@@ -437,7 +465,7 @@ func TestRun(t *testing.T) {
 			if !c.closed {
 				t.Errorf("connection %d left open", i)
 			}
-			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 3 6.18.62\n"+fakeDocLine+"\nBYE\n") {
+			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 4 6.18.62\n"+fakeDocLine+"\nBYE\n") {
 				t.Errorf("connection %d got %q", i, c.out.String())
 			}
 		}
@@ -466,19 +494,19 @@ func TestRun(t *testing.T) {
 			t.Errorf("logged %d broken connections, want 2:\n%s", n, f.log.String())
 		}
 	})
-	t.Run("BOOT, ATTEST, DONE: the sandbox starts", func(t *testing.T) {
+	t.Run("BOOT, ATTEST, DISK, DONE: the sandbox starts", func(t *testing.T) {
 		f := bootSystem(t)
-		f.pidVal, f.dials, f.host = 1, []error{nil}, "BOOT "+bootArg(t, goodConfig())+"\nATTEST 01\nDONE\n"
+		f.pidVal, f.dials, f.host = 1, []error{nil}, "BOOT "+bootArg(t, goodConfig())+"\nATTEST 01\nDISK\nDONE\n"
 		err := run(f, 1)
 		if err == nil || !strings.Contains(err.Error(), "run /usr/local/bin/toolboxd: fake exec returned") {
 			t.Fatalf("run = %v, want the start's exec", err)
 		}
 		out := f.conns[0].out.String()
-		want := fmt.Sprintf("AEROLVM-GUEST-INIT 3 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nBYE\n", wantPCRs(goodConfig()))
+		want := fmt.Sprintf("AEROLVM-GUEST-INIT 4 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
 		if out != want {
 			t.Errorf("guest wrote %q, want %q", out, want)
 		}
-		wantEnv := "HOME=/ TERM=linux " + agentPATH + " SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t"
+		wantEnv := "HOME=/ TERM=linux " + agentPATH + " SB_TOOLBOX_PROFILE=open SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t"
 		if !f.switched || strings.Join(f.execd, " ") != agentPath || strings.Join(f.execEnv, " ") != wantEnv ||
 			!bytes.Equal(f.execBody, fixtureAgent) {
 			t.Errorf("start: switched %v, exec %q (argv %v) with %v", f.switched, f.execBody, f.execd, f.execEnv)
@@ -487,9 +515,9 @@ func TestRun(t *testing.T) {
 			t.Errorf("no start line:\n%s", f.log.String())
 		}
 	})
-	t.Run("a connection lost after BOOT, before DONE: nothing starts, BOOT is not taken again", func(t *testing.T) {
+	t.Run("a connection lost after DISK, before DONE: nothing starts, BOOT is not taken again", func(t *testing.T) {
 		f := bootSystem(t)
-		f.pidVal, f.dials, f.host = 1, []error{nil, nil}, "BOOT "+bootArg(t, goodConfig())+"\n"
+		f.pidVal, f.dials, f.host = 1, []error{nil, nil}, "BOOT "+bootArg(t, goodConfig())+"\nDISK\n"
 		if err := run(f, 2); err != nil {
 			t.Fatalf("run = %v; with no DONE nothing starts", err)
 		}
@@ -501,18 +529,25 @@ func TestRun(t *testing.T) {
 			t.Errorf("second connection got %q", got)
 		}
 	})
-	t.Run("a failed BOOT powers the guest off: it takes no other", func(t *testing.T) {
+	t.Run("a failed DISK powers the guest off: it takes no other", func(t *testing.T) {
 		f := bootSystem(t)
 		f.drives["vdb"] = []byte("not a tar")
-		f.pidVal, f.dials, f.host = 1, []error{nil, nil}, "BOOT "+bootArg(t, goodConfig())+"\n"
+		f.pidVal, f.dials, f.host = 1, []error{nil, nil}, "BOOT "+bootArg(t, goodConfig())+"\nDISK\n"
 		if err := run(f, 2); !errors.Is(err, errBootFailed) {
 			t.Fatalf("run = %v, want errBootFailed", err)
 		}
 		if len(f.conns) != 1 || !strings.Contains(f.conns[0].out.String(), "ERR the image: ") {
 			t.Fatalf("connections %d, out %q", len(f.conns), f.conns[0].out.String())
 		}
-		if !strings.Contains(f.log.String(), "aerolvm-guest-init: boot: the image: ") {
-			t.Errorf("the boot's error is not on the console:\n%s", f.log.String())
+		if !strings.Contains(f.log.String(), "aerolvm-guest-init: disk: the image: ") {
+			t.Errorf("the disk's error is not on the console:\n%s", f.log.String())
+		}
+	})
+	t.Run("a connection lost after BOOT, before DISK: the boot cannot end, the guest powers off", func(t *testing.T) {
+		f := bootSystem(t)
+		f.pidVal, f.dials, f.host = 1, []error{nil, nil}, "BOOT "+bootArg(t, goodConfig())+"\n"
+		if err := run(f, 2); !errors.Is(err, errBootFailed) || len(f.conns) != 1 {
+			t.Fatalf("run = %v after %d connections", err, len(f.conns))
 		}
 	})
 }
@@ -566,7 +601,7 @@ func bootArg(t *testing.T, cfg map[string]any) string {
 	var b strings.Builder
 	b.WriteString("{")
 	first := true
-	for _, k := range []string{"sandbox_id", "owner", "image", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "extra"} {
+	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "extra"} {
 		v, ok := cfg[k]
 		if !ok {
 			continue
@@ -592,7 +627,7 @@ func jsonOf(t *testing.T, v any) string {
 
 func goodConfig() map[string]any {
 	return map[string]any{
-		"sandbox_id": "sb-7Kq_x", "owner": "team:acme", "image": fixtureImage, "profile": "open",
+		"sandbox_id": "sb-7Kq_x", "owner": "team:acme", "image": fixtureImage, "agent": digestOf(fixtureAgent), "profile": "open",
 		"network": map[string]string{"mac": "02:00:00:00:00:03", "address": "172.16.0.2/30", "gateway": "172.16.0.1"},
 		"disk":    "vda", "image_drive": "vdb", "agent_env": map[string]string{"SB_TOOLBOX_TOKEN": "t", "SB_TOOLBOX_PORT": "2280"},
 		"resolv_conf": "nameserver 169.254.169.253\n",
@@ -603,10 +638,15 @@ func goodConfig() map[string]any {
 // SHA-384(text)) for each text, the recipe a verifier uses.
 func wantPCRs(cfg map[string]any) string {
 	var out []string
+	kms := "aerolvm-kms/1 none"
+	if k, ok := cfg["kms"].(map[string]string); ok {
+		kms = "aerolvm-kms/1 region=" + k["region"] + " role=" + k["role_arn"] + " key=" + k["key_arn"] + " issuer=" + k["issuer"]
+	}
 	for _, text := range []string{
-		"aerolvm-image/2 disk=guest-verified digest=" + cfg["image"].(string) + " agent=" + digestOf(fixtureAgent),
+		"aerolvm-image/2 disk=guest-verified digest=" + cfg["image"].(string) + " agent=" + cfg["agent"].(string),
 		"aerolvm-profile/1 name=" + cfg["profile"].(string),
 		"aerolvm-sandbox/1 id=" + cfg["sandbox_id"].(string) + " owner=" + cfg["owner"].(string),
+		kms,
 	} {
 		inner := sha512.Sum384([]byte(text))
 		outer := sha512.Sum384(append(make([]byte, 48), inner[:]...))
@@ -630,7 +670,7 @@ func TestBootAnswer(t *testing.T) {
 		cfg     map[string]any
 		raw     string // instead of cfg
 		want    string
-		measure bool // the boot began: the PCRs or the disk were touched
+		measure bool // the boot began: the PCRs were extended
 	}{
 		{name: "a good config", cfg: goodConfig(), want: "MEASURED " + wantPCRs(goodConfig()), measure: true},
 		{name: "an operator's sandbox", cfg: operator, want: "MEASURED " + wantPCRs(operator), measure: true},
@@ -647,7 +687,17 @@ func TestBootAnswer(t *testing.T) {
 		{name: "an owner with a space", cfg: with("owner", "a b"), want: "ERR boot config: owner: at most 256"},
 		{name: "no image digest", cfg: with("image", ""), want: `ERR boot config: image "": a confidential sandbox's image is named by sha256`},
 		{name: "an image that is a tag", cfg: with("image", "alpine:3.20"), want: `ERR boot config: image "alpine:3.20"`},
-		{name: "a profile nothing keeps", cfg: with("profile", "sealed"), want: `ERR boot config: profile "sealed": this guest keeps only the open profile`},
+		{name: "the sealed profile", cfg: with("profile", "sealed"), want: "MEASURED " + wantPCRs(with("profile", "sealed")), measure: true},
+		{name: "a profile nothing keeps", cfg: with("profile", "debug"), want: `ERR boot config: profile "debug": this guest keeps the open and sealed profiles only`},
+		{name: "no agent digest", cfg: with("agent", ""), want: `ERR boot config: agent "": the agent's sha256`},
+		{name: "KMS settings", cfg: with("kms", testKMS), want: "MEASURED " + wantPCRs(with("kms", testKMS)), measure: true},
+		{name: "a wrapped key with no KMS", cfg: with("wrapped_key", "AAAA"), want: "ERR boot config: wrapped_key without kms"},
+		{name: "a wrapped key too long", cfg: with("wrapped_key", strings.Repeat("A", maxWrappedKey+4)), want: "ERR boot config: wrapped_key without kms"},
+		{name: "a KMS alias", cfg: with("kms", kmsWith("key_arn", "arn:aws:kms:eu-west-1:111122223333:alias/x")), want: "ERR boot config: kms.key_arn"},
+		{name: "a KMS region not the key's", cfg: with("kms", kmsWith("region", "us-east-1")), want: "ERR boot config: kms.region"},
+		{name: "a KMS role that is a user", cfg: with("kms", kmsWith("role_arn", "arn:aws:iam::111122223333:user/x")), want: "ERR boot config: kms.role_arn"},
+		{name: "an issuer over http", cfg: with("kms", kmsWith("issuer", "http://id.example.com")), want: "ERR boot config: kms.issuer"},
+		{name: "an issuer with a space", cfg: with("kms", kmsWith("issuer", "https://id.example.com/a b")), want: "ERR boot config: kms.issuer"},
 		{name: "a disk that is not a virtio disk", cfg: with("disk", "sda"), want: `ERR boot config: disk "sda" and image_drive "vdb"`},
 		{name: "the image drive is the disk", cfg: with("image_drive", "vda"), want: `ERR boot config: disk "vda" and image_drive "vda"`},
 		{name: "a resolv.conf too big", cfg: with("resolv_conf", strings.Repeat("x", maxBootFile+1)), want: "ERR boot config: resolv_conf: at most"},
@@ -675,7 +725,6 @@ func TestBootAnswer(t *testing.T) {
 		{name: "IPv6", cfg: with("network", net("02:00:00:00:00:03", "fd00::2/64", "fd00::1")), want: `ERR boot config: network.address "fd00::2/64"`},
 		{name: "a gateway in another network", cfg: with("network", net("02:00:00:00:00:03", "172.16.0.2/30", "10.0.0.1")), want: `ERR boot config: network.gateway "10.0.0.1"`},
 		{name: "the gateway is the guest", cfg: with("network", net("02:00:00:00:00:03", "172.16.0.2/30", "172.16.0.2")), want: "ERR boot config: network.gateway"},
-		{name: "the image drive holds another image", cfg: with("image", digestOf([]byte("x"))), want: "ERR the image: manifest: digest", measure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := bootSystem(t)
@@ -688,8 +737,8 @@ func TestBootAnswer(t *testing.T) {
 			if !strings.HasPrefix(got, tc.want) {
 				t.Fatalf("answer = %q, want %q", got, tc.want)
 			}
-			if began := f.crypted != ""; began != tc.measure || g.measuring != tc.measure {
-				t.Errorf("disk touched %v; measuring %v; want %v", began, g.measuring, tc.measure)
+			if began := f.locked[16]; began != tc.measure || g.measuring != tc.measure || f.crypted != "" {
+				t.Errorf("PCRs locked %v; measuring %v; want %v; the disk touched %q", began, g.measuring, tc.measure, f.crypted)
 			}
 			if !tc.measure {
 				// A config that fails its checks may be sent again.
@@ -701,46 +750,71 @@ func TestBootAnswer(t *testing.T) {
 	}
 }
 
-func TestPrepare(t *testing.T) {
-	cfg := func(t *testing.T) bootConfig {
-		t.Helper()
-		c, err := parseBootConfig(bootArg(t, goodConfig()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
+// testKMS is a guest's KMS settings in a BOOT, and kmsWith one field
+// changed.
+var testKMS = map[string]string{
+	"region": "eu-west-1", "role_arn": "arn:aws:iam::111122223333:role/team-acme",
+	"key_arn": "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", "issuer": "https://id.example.com",
+}
+
+func kmsWith(k, v string) map[string]string {
+	out := map[string]string{}
+	for key, val := range testKMS {
+		out[key] = val
 	}
-	t.Run("disk, image, measure, lock, network, resolv.conf: in that order", func(t *testing.T) {
+	out[k] = v
+	return out
+}
+
+func parsedConfig(t *testing.T, cfg map[string]any) bootConfig {
+	t.Helper()
+	c, err := parseBootConfig(bootArg(t, cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// nsmFail answers variant's requests with answer and err, and every other
+// as the fake NSM does.
+func nsmFail(f *fakeSystem, variant string, answer []byte, err error) func([]byte) ([]byte, error) {
+	return func(req []byte) ([]byte, error) {
+		v, _, _ := cborDecode(req, 0)
+		if m, ok := v.(map[string]any); ok {
+			if _, ok := m[variant]; ok {
+				return answer, err
+			}
+		} else if v == variant {
+			return answer, err
+		}
+		return f.fakeNSM(req)
+	}
+}
+
+// BOOT measures and locks PCR16-19 before anything of the sandbox exists,
+// then brings up the network; with KMS it also writes the initramfs's
+// resolver and makes the guest's key. The disk is not touched.
+func TestBootGuest(t *testing.T) {
+	t.Run("measure, lock, network: in that order", func(t *testing.T) {
 		f := bootSystem(t)
-		pcrs, agent, err := prepare(f, cfg(t))
+		b, err := bootGuest(f, parsedConfig(t, goodConfig()))
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The agent comes back open: the file written, to run by its fd.
-		body, err := io.ReadAll(agent)
-		if err != nil || !bytes.Equal(body, fixtureAgent) {
-			t.Errorf("the agent file holds %q (%v), want the drive's agent", body, err)
-		}
-		_ = agent.Close()
-		if got := fmt.Sprintf("%x %x %x", pcrs[0], pcrs[1], pcrs[2]); got != wantPCRs(goodConfig()) {
+		if got := fmt.Sprintf("%x %x %x %x", b.pcrs[0], b.pcrs[1], b.pcrs[2], b.pcrs[3]); got != wantPCRs(goodConfig()) {
 			t.Errorf("PCRs %s, want %s", got, wantPCRs(goodConfig()))
 		}
-		if got := strings.Join(f.nsmLog, ","); got != "GetRandom,ExtendPCR,ExtendPCR,ExtendPCR,LockPCR,LockPCR,LockPCR" {
+		if got := strings.Join(f.nsmLog, ","); got != "ExtendPCR,ExtendPCR,ExtendPCR,ExtendPCR,LockPCR,LockPCR,LockPCR,LockPCR" {
 			t.Errorf("NSM requests %s", got)
 		}
-		for i := 16; i <= 18; i++ {
+		for i := 16; i <= 19; i++ {
 			if !f.locked[i] {
 				t.Errorf("PCR%d not locked", i)
 			}
 		}
 		// After the lock, no one changes them.
-		if raw, _ := f.nsm(extendPCRRequest(17, make([]byte, 48))); !bytes.Contains(raw, []byte("ReadOnlyIndex")) {
+		if raw, _ := f.nsm(extendPCRRequest(19, make([]byte, 48))); !bytes.Contains(raw, []byte("ReadOnlyIndex")) {
 			t.Error("a locked PCR took an extend")
-		}
-		// The disk: encrypted with the NSM's bytes, formatted and mounted
-		// through the mapping, never the raw drive.
-		if f.crypted != "vda" || !bytes.Equal(f.cryptKey, bytes.Repeat([]byte{0x5A}, 64)) || f.mkfsd != "dm-0" || f.mounted != "dm-0" {
-			t.Errorf("crypt %q key %x, mkfs %q, mounted %q", f.crypted, f.cryptKey, f.mkfsd, f.mounted)
 		}
 		want := [][]byte{linkUpRequest(1, 1), linkUpRequest(2, 2), addrRequest(2, []byte{172, 16, 0, 2}, 30, 3), defaultRouteRequest(2, []byte{172, 16, 0, 1}, 4)}
 		if len(f.netlinkReqs) != len(want) {
@@ -751,65 +825,49 @@ func TestPrepare(t *testing.T) {
 				t.Errorf("netlink request %d\n got % x\nwant % x", i, f.netlinkReqs[i], want[i])
 			}
 		}
-		if got := readIn(t, newRoot, "etc/os-release"); got != "ID=test\n" {
-			t.Errorf("the image's file %q", got)
-		}
-		if got := readIn(t, newRoot, "usr/local/bin/toolboxd"); got != string(fixtureAgent) {
-			t.Errorf("the agent %q", got)
-		}
-		if got := readIn(t, newRoot, "etc/resolv.conf"); got != "nameserver 169.254.169.253\n" {
-			t.Errorf("resolv.conf %q", got)
-		}
-		if log := f.log.String(); !strings.Contains(log, "disk /dev/vda encrypted (aes-xts-plain64)") ||
-			!strings.Contains(log, "image "+fixtureImage+" checked and unpacked, agent "+digestOf(fixtureAgent)) {
-			t.Errorf("console:\n%s", log)
+		if b.key != nil || b.pub != nil || f.resolved != "" || f.crypted != "" {
+			t.Errorf("without KMS: key %v, resolver %q, disk %q", b.key != nil, f.resolved, f.crypted)
 		}
 	})
-	nsmFail := func(variant string, answer []byte, err error) func([]byte) ([]byte, error) {
-		return func(req []byte) ([]byte, error) {
-			v, _, _ := cborDecode(req, 0)
-			if m, ok := v.(map[string]any); ok {
-				if _, ok := m[variant]; ok {
-					return answer, err
-				}
-			} else if v == variant {
-				return answer, err
-			}
-			return (&fakeSystem{}).fakeNSM(req)
+	t.Run("with KMS: the resolver and the guest's key", func(t *testing.T) {
+		f := bootSystem(t)
+		cfg := goodConfig()
+		cfg["kms"] = testKMS
+		b, err := bootGuest(f, parsedConfig(t, cfg))
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		if b.key == nil || len(b.pub) == 0 || f.resolved != "nameserver 169.254.169.253\n" {
+			t.Fatalf("key %v, resolver %q", b.key != nil, f.resolved)
+		}
+		// Every document from now on carries the key.
+		g := &guest{sys: f, measure: b}
+		if got := g.answer("ATTEST 01"); !strings.HasPrefix(got, "DOC ") || !bytes.Equal(f.nsmPub, b.pub) {
+			t.Errorf("ATTEST after BOOT = %q, key %x", got, f.nsmPub)
+		}
+	})
 	for _, tc := range []struct {
 		name string
+		kms  bool
 		edit func(f *fakeSystem)
 		want string
 	}{
-		{"no disk", func(f *fakeSystem) { delete(f.drives, "vda") }, "the drive /dev/vda: file does not exist"},
-		{"the disk cannot be opened", func(f *fakeSystem) { f.driveErrs["vda"] = []error{errors.New("EIO")} }, "the drive /dev/vda: EIO"},
-		{"its size cannot be read", func(f *fakeSystem) { f.sectorsErr = errors.New("ENOENT") }, "the disk /dev/vda: ENOENT"},
-		{"the NSM gives no key", func(f *fakeSystem) { f.nsmFn = nsmFail("GetRandom", nil, errors.New("EIO")) }, "the disk's key: nsm: EIO"},
-		{"dm-crypt refuses", func(f *fakeSystem) { f.cryptErr = errors.New("EINVAL") }, "encrypt the disk /dev/vda: EINVAL"},
-		{"mkfs fails", func(f *fakeSystem) { f.mkfsErr = errors.New("exit status 1") }, "format the encrypted disk: exit status 1"},
-		{"the disk does not mount", func(f *fakeSystem) { f.rootErr = errors.New("EINVAL") }, "mount the encrypted disk: EINVAL"},
-		{"no image drive", func(f *fakeSystem) { delete(f.drives, "vdb") }, "the drive /dev/vdb: file does not exist"},
-		{"the image drive fails to open after it appeared", func(f *fakeSystem) { f.driveErrs["vdb"] = []error{nil, errors.New("EIO")} },
-			"the image drive /dev/vdb: EIO"},
-		{"the image is not the create's", func(f *fakeSystem) { f.drives["vdb"] = fixtureDrive[:len(fixtureDrive)/2] }, "the image: "},
-		{"the NSM refuses an extend", func(f *fakeSystem) { f.nsmFn = nsmFail("ExtendPCR", nil, errors.New("ioctl: EIO")) }, "extend PCR16: nsm: ioctl: EIO"},
-		{"the NSM answers an extend with an error", func(f *fakeSystem) {
-			f.nsmFn = nsmFail("ExtendPCR", cborText([]byte{0xA1, 0x65, 'E', 'r', 'r', 'o', 'r'}, "InvalidIndex"), nil)
+		{"the NSM refuses an extend", false, func(f *fakeSystem) { f.nsmFn = nsmFail(f, "ExtendPCR", nil, errors.New("ioctl: EIO")) }, "extend PCR16: nsm: ioctl: EIO"},
+		{"the NSM answers an extend with an error", false, func(f *fakeSystem) {
+			f.nsmFn = nsmFail(f, "ExtendPCR", cborText([]byte{0xA1, 0x65, 'E', 'r', 'r', 'o', 'r'}, "InvalidIndex"), nil)
 		}, "extend PCR16: the NSM answered error InvalidIndex"},
-		{"an extend's value is not 48 bytes", func(f *fakeSystem) {
-			f.nsmFn = nsmFail("ExtendPCR", cborBytes(cborText([]byte{0xA1, 0x69, 'E', 'x', 't', 'e', 'n', 'd', 'P', 'C', 'R', 0xA1}, "data"), []byte{1}), nil)
+		{"an extend's value is not 48 bytes", false, func(f *fakeSystem) {
+			f.nsmFn = nsmFail(f, "ExtendPCR", cborBytes(cborText([]byte{0xA1, 0x69, 'E', 'x', 't', 'e', 'n', 'd', 'P', 'C', 'R', 0xA1}, "data"), []byte{1}), nil)
 		}, "extend PCR16: the NSM answered no 48-byte value"},
-		{"a lock fails", func(f *fakeSystem) { f.nsmFn = nsmFail("LockPCR", nil, errors.New("EIO")) }, "lock PCR16: EIO"},
-		{"a lock answers something else", func(f *fakeSystem) { f.nsmFn = nsmFail("LockPCR", cborText(nil, "LockPCRs"), nil) }, "lock PCR16: the NSM did not answer LockPCR"},
-		{"no interface with the MAC", func(f *fakeSystem) {
+		{"a lock fails", false, func(f *fakeSystem) { f.nsmFn = nsmFail(f, "LockPCR", nil, errors.New("EIO")) }, "lock PCR16: EIO"},
+		{"a lock answers something else", false, func(f *fakeSystem) { f.nsmFn = nsmFail(f, "LockPCR", cborText(nil, "LockPCRs"), nil) }, "lock PCR16: the NSM did not answer LockPCR"},
+		{"no interface with the MAC", false, func(f *fakeSystem) {
 			f.linksFn = func() ([]link, error) { return []link{{name: "lo", index: 1}}, nil }
 		}, "network: no loopback or no interface with MAC 02:00:00:00:00:03"},
-		{"the interfaces cannot be listed", func(f *fakeSystem) { f.linksFn = func() ([]link, error) { return nil, errors.New("EPERM") } },
+		{"the interfaces cannot be listed", false, func(f *fakeSystem) { f.linksFn = func() ([]link, error) { return nil, errors.New("EPERM") } },
 			"network: no loopback or no interface with MAC 02:00:00:00:00:03 (list: EPERM)"},
-		{"netlink fails", func(f *fakeSystem) { f.netlinkFn = func([]byte) ([]byte, error) { return nil, errors.New("ENOBUFS") } }, "network: loopback up: ENOBUFS"},
-		{"the kernel refuses the route", func(f *fakeSystem) {
+		{"netlink fails", false, func(f *fakeSystem) { f.netlinkFn = func([]byte) ([]byte, error) { return nil, errors.New("ENOBUFS") } }, "network: loopback up: ENOBUFS"},
+		{"the kernel refuses the route", false, func(f *fakeSystem) {
 			f.netlinkFn = func(req []byte) ([]byte, error) {
 				if binary.NativeEndian.Uint16(req[4:]) == rtmNewRoute {
 					return ackFor(req, 101), nil
@@ -817,31 +875,21 @@ func TestPrepare(t *testing.T) {
 				return ackFor(req, 0), nil
 			}
 		}, "network: default route via 172.16.0.1: "},
+		{"the resolver cannot be written", true, func(f *fakeSystem) { f.resolverErr = errors.New("EROFS") }, "the resolver for STS and KMS: EROFS"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := bootSystem(t)
 			tc.edit(f)
-			_, agent, err := prepare(f, cfg(t))
-			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
-				t.Fatalf("prepare = %v, want %q", err, tc.want)
+			cfg := goodConfig()
+			if tc.kms {
+				cfg["kms"] = testKMS
 			}
-			if agent != nil {
-				t.Error("a failed prepare handed back the agent")
+			if _, err := bootGuest(f, parsedConfig(t, cfg)); err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("bootGuest = %v, want %q", err, tc.want)
 			}
 		})
 	}
-	t.Run("no root to write resolv.conf in", func(t *testing.T) {
-		f := bootSystem(t)
-		c := cfg(t)
-		f.linksFn = func() ([]link, error) {
-			newRoot = filepath.Join(newRoot, "gone") // the root goes before resolv.conf
-			return []link{{name: "lo", index: 1}, {name: "eth0", index: 2, mac: "02:00:00:00:00:03"}}, nil
-		}
-		if _, agent, err := prepare(f, c); err == nil || !strings.Contains(err.Error(), "write /etc/resolv.conf") || agent != nil {
-			t.Fatalf("prepare = %v, agent %v", err, agent)
-		}
-	})
-	t.Run("waits for the drives and the interface", func(t *testing.T) {
+	t.Run("waits for the interface", func(t *testing.T) {
 		calls := 0
 		f := bootSystem(t)
 		f.linksFn = func() ([]link, error) {
@@ -851,17 +899,150 @@ func TestPrepare(t *testing.T) {
 			}
 			return []link{{name: "lo", index: 1}, {name: "eth0", index: 7, mac: "02:00:00:00:00:03"}}, nil
 		}
+		if _, err := bootGuest(f, parsedConfig(t, goodConfig())); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.sleeps) != 2 || f.sleeps[0] != waitStep {
+			t.Errorf("slept %v, want two waits of %s", f.sleeps, waitStep)
+		}
+	})
+}
+
+// DISK without KMS: a key from the NSM, the disk encrypted, formatted and
+// mounted through the mapping, the image unpacked, the agent checked
+// against the one BOOT measured, resolv.conf written.
+func TestBuildDisk(t *testing.T) {
+	t.Run("key, disk, image, agent, resolv.conf", func(t *testing.T) {
+		f := bootSystem(t)
+		agent, wrapped, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The agent comes back open: the file written, to run by its fd.
+		body, err := io.ReadAll(agent)
+		if err != nil || !bytes.Equal(body, fixtureAgent) {
+			t.Errorf("the agent file holds %q (%v), want the drive's agent", body, err)
+		}
+		_ = agent.Close()
+		if wrapped != nil || strings.Join(f.nsmLog, ",") != "GetRandom" {
+			t.Errorf("wrapped %x; NSM requests %v", wrapped, f.nsmLog)
+		}
+		if f.crypted != "vda" || !bytes.Equal(f.cryptKey, bytes.Repeat([]byte{0x5A}, 64)) || f.mkfsd != "dm-0" || f.mounted != "dm-0" {
+			t.Errorf("crypt %q key %x, mkfs %q, mounted %q", f.crypted, f.cryptKey, f.mkfsd, f.mounted)
+		}
+		if got := readIn(t, newRoot, "etc/os-release"); got != "ID=test\n" {
+			t.Errorf("the image's file %q", got)
+		}
+		if got := readIn(t, newRoot, "usr/local/bin/toolboxd"); got != string(fixtureAgent) {
+			t.Errorf("the agent %q", got)
+		}
+		if got := readIn(t, newRoot, "etc/resolv.conf"); got != "nameserver 169.254.169.253\n" {
+			t.Errorf("resolv.conf %q", got)
+		}
+		if log := f.log.String(); !strings.Contains(log, "disk /dev/vda encrypted (aes-xts-plain64), formatted") ||
+			!strings.Contains(log, "image "+fixtureImage+", agent "+digestOf(fixtureAgent)) {
+			t.Errorf("console:\n%s", log)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		edit   func(f *fakeSystem)
+		sealed []byte
+		cfg    func(map[string]any)
+		want   string
+	}{
+		{name: "no disk", edit: func(f *fakeSystem) { delete(f.drives, "vda") }, want: "the drive /dev/vda: file does not exist"},
+		{name: "the disk cannot be opened", edit: func(f *fakeSystem) { f.driveErrs["vda"] = []error{errors.New("EIO")} }, want: "the drive /dev/vda: EIO"},
+		{name: "its size cannot be read", edit: func(f *fakeSystem) { f.sectorsErr = errors.New("ENOENT") }, want: "the disk /dev/vda: ENOENT"},
+		{name: "the NSM gives no key", edit: func(f *fakeSystem) { f.nsmFn = nsmFail(f, "GetRandom", nil, errors.New("EIO")) }, want: "the disk's key: nsm: EIO"},
+		{name: "a released token with no KMS", sealed: []byte("box"), want: "the disk's key: a released token, but no KMS was measured"},
+		{name: "KMS with no released token", cfg: func(c map[string]any) { c["kms"] = testKMS }, want: "the disk's key: KMS needs the token"},
+		{name: "dm-crypt refuses", edit: func(f *fakeSystem) { f.cryptErr = errors.New("EINVAL") }, want: "encrypt the disk /dev/vda: EINVAL"},
+		{name: "mkfs fails", edit: func(f *fakeSystem) { f.mkfsErr = errors.New("exit status 1") }, want: "format the encrypted disk: exit status 1"},
+		{name: "the disk does not mount", edit: func(f *fakeSystem) { f.rootErr = errors.New("EINVAL") }, want: "mount the encrypted disk: EINVAL"},
+		{name: "no image drive", edit: func(f *fakeSystem) { delete(f.drives, "vdb") }, want: "the drive /dev/vdb: file does not exist"},
+		{name: "the image drive fails to open after it appeared", edit: func(f *fakeSystem) { f.driveErrs["vdb"] = []error{nil, errors.New("EIO")} },
+			want: "the image drive /dev/vdb: EIO"},
+		{name: "the image is not the create's", edit: func(f *fakeSystem) { f.drives["vdb"] = fixtureDrive[:len(fixtureDrive)/2] }, want: "the image: "},
+		{name: "another image than BOOT measured", cfg: func(c map[string]any) { c["image"] = digestOf([]byte("x")) }, want: "the image: manifest: digest"},
+		{name: "another agent than BOOT measured", cfg: func(c map[string]any) { c["agent"] = digestOf([]byte("another agent")) },
+			want: "the agent on the drive is " + digestOf(fixtureAgent) + ", not the"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := bootSystem(t)
+			if tc.edit != nil {
+				tc.edit(f)
+			}
+			cfg := goodConfig()
+			if tc.cfg != nil {
+				tc.cfg(cfg)
+			}
+			agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, tc.sealed)
+			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("buildDisk = %v, want %q", err, tc.want)
+			}
+			if agent != nil {
+				t.Error("a failed DISK handed back the agent")
+			}
+		})
+	}
+	t.Run("an image that leaves no room for resolv.conf", func(t *testing.T) {
+		img := newImage(t, []entry{file("etc", "a file where a folder belongs")})
+		f := bootSystem(t)
+		f.drives["vdb"] = img.drive(t)
+		cfg := goodConfig()
+		cfg["image"], cfg["agent"] = img.digest(), digestOf(img.agent)
+		if agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), "write /etc/resolv.conf") || agent != nil {
+			t.Fatalf("buildDisk = %v, agent %v", err, agent)
+		}
+	})
+	t.Run("waits for the drives", func(t *testing.T) {
+		f := bootSystem(t)
 		f.driveErrs["vda"] = []error{fs.ErrNotExist}
 		f.driveErrs["vdb"] = []error{fs.ErrNotExist}
-		_, agent, err := prepare(f, cfg(t))
+		agent, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = agent.Close()
-		if len(f.sleeps) != 4 || f.sleeps[0] != waitStep {
-			t.Errorf("slept %v, want four waits of %s", f.sleeps, waitStep)
+		if len(f.sleeps) != 2 || f.sleeps[0] != waitStep {
+			t.Errorf("slept %v, want two waits of %s", f.sleeps, waitStep)
 		}
 	})
+}
+
+// DISK as the protocol takes it: only after a BOOT, once, with a token in
+// base64.
+func TestDiskAnswer(t *testing.T) {
+	f := bootSystem(t)
+	g := &guest{sys: f}
+	if got := g.answer("DISK"); !strings.HasPrefix(got, "ERR DISK comes after a BOOT") {
+		t.Fatalf("DISK before BOOT = %q", got)
+	}
+	if got := g.answer("BOOT " + bootArg(t, goodConfig())); !strings.HasPrefix(got, "MEASURED ") {
+		t.Fatal(got)
+	}
+	if got := g.answer("DISK !!"); got != "ERR the released token is not base64" {
+		t.Fatalf("DISK with garbage = %q", got)
+	}
+	if got := g.answer("DISK"); got != "READY" || !g.booted {
+		t.Fatalf("DISK = %q", got)
+	}
+	_ = g.agent.Close()
+	if got := g.answer("DISK"); !strings.HasPrefix(got, "ERR this guest has built its disk") {
+		t.Fatalf("a second DISK = %q", got)
+	}
+	// A failed DISK is final: the next one is refused.
+	f = bootSystem(t)
+	g = &guest{sys: f}
+	g.answer("BOOT " + bootArg(t, goodConfig()))
+	f.cryptErr = errors.New("EINVAL")
+	if got := g.answer("DISK"); !strings.HasPrefix(got, "ERR encrypt the disk") {
+		t.Fatalf("DISK = %q", got)
+	}
+	if got := g.answer("DISK"); !strings.HasPrefix(got, "ERR DISK comes after a BOOT") {
+		t.Fatalf("DISK after a failed one = %q", got)
+	}
 }
 
 // The largest config the init takes fits in one request line.
@@ -874,10 +1055,11 @@ func TestBootConfigFitsALine(t *testing.T) {
 	}
 }
 
-// The agent's environment: the fixed three first, then the host's sorted.
+// The agent's environment: the fixed four first (the profile the init
+// measured among them), then the host's sorted.
 func TestAgentEnv(t *testing.T) {
-	c := bootConfig{AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t", "SB_TOOLBOX_PORT": "2280"}}
-	if got := strings.Join(c.agentEnv(), " "); got != "HOME=/ TERM=linux "+agentPATH+" SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t" {
+	c := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t", "SB_TOOLBOX_PORT": "2280"}}
+	if got := strings.Join(c.agentEnv(), " "); got != "HOME=/ TERM=linux "+agentPATH+" SB_TOOLBOX_PROFILE=sealed SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t" {
 		t.Fatalf("agentEnv = %s", got)
 	}
 }
