@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // Preflight (§4.3, CEO D7): checks the machine and the network before
@@ -215,12 +216,22 @@ func checkLocalPorts(h Host, ports []portSpec, clustered bool) Check {
 
 // localChecks are the checks that need nothing but this machine.
 func localChecks(h Host, p Paths, env nodeEnv, ports []portSpec, minFree uint64) []Check {
-	return []Check{
-		checkCgroup(p, env.firecracker()),
-		checkKVM(p, env.firecracker()),
-		checkDisk(h, p, minFree),
-		checkLocalPorts(h, ports, env.clusterMode()),
+	cs := []Check{checkCgroup(p, env.firecracker())}
+	cs = append(cs, firecrackerDeviceChecks(p, env)...)
+	return append(cs, checkDisk(h, p, minFree), checkLocalPorts(h, ports, env.clusterMode()))
+}
+
+// firecrackerDeviceChecks are the checks for the device this node runs its
+// VMs through. A Nitro node (SB_FIRECRACKER_BACKEND=nitro) runs them
+// through the Nitro Enclaves device and has no /dev/kvm on purpose (an
+// ordinary EC2 machine), so the kvm check would refuse every init and join
+// of one; it gets the Nitro checks a Nitro worker pool's pod preflight
+// runs instead.
+func firecrackerDeviceChecks(p Paths, env nodeEnv) []Check {
+	if env.firecracker() && env.firecrackerBackend() == config.FirecrackerBackendNitro {
+		return []Check{checkNitroDevice(p), checkNitroPool(p), checkNitroKernel(p)}
 	}
+	return []Check{checkKVM(p, env.firecracker())}
 }
 
 // dialBackListeners opens a listener on each port so the join server can

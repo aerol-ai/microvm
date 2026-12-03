@@ -73,6 +73,12 @@ func (e nodeEnv) firecracker() bool {
 	return strings.EqualFold(e.get("SB_ENABLE_FIRECRACKER"), "true")
 }
 
+// firecrackerBackend is what this node runs its Firecracker VMs on, read
+// the way the daemon reads it (config.FirecrackerBackend): kvm by default.
+func (e nodeEnv) firecrackerBackend() string {
+	return strings.ToLower(e.getOr("SB_FIRECRACKER_BACKEND", config.FirecrackerBackendKVM))
+}
+
 // credentialKeyPath and wrappedKeyPath are where the server key lives,
 // with the daemon's defaults.
 func (e nodeEnv) credentialKeyPath() string {
