@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +52,7 @@ import (
 // The worker carries the nonce, the document and the sealed token, and
 // reads none of them usefully: it cannot make a nonce, a document, or open
 // the box. PCR4 (the instance) is not checked: the owner changed D12 for
-// that on 2026-12-04, as the server has no proof of a node's instance.
+// that on 2026-12-03, as the server has no proof of a node's instance.
 //
 // On a single node (or a cluster before servers sign) the node is its own
 // server: it checks against the create it is running or the sandbox's row.
@@ -65,6 +66,12 @@ var (
 	// ErrGuestReleaseRefused is an attestation that failed a check: the
 	// wrapped error says which, never with a secret.
 	ErrGuestReleaseRefused = errors.New("the confidential guest's attestation was refused")
+	// errReleaseSeal is a server that checked the guest but could not seal
+	// its token: the server's fault, answered 503 (signStatus).
+	errReleaseSeal = errors.New("the server could not seal the guest's token")
+	// errReleaseNonceMAC is a nonce no key of this server's made for the
+	// sandbox and lifetime.
+	errReleaseNonceMAC = fmt.Errorf("%w: the nonce is not one a server made for this sandbox", ErrGuestReleaseRefused)
 )
 
 const (
@@ -89,10 +96,10 @@ type releaseExpect struct {
 // flight on this node (a single node checks against them, before their row
 // exists), and the test seams.
 type guestReleaseState struct {
-	pending sync.Map // sandbox ID -> releaseExpect
+	pending pendingReleases
 
-	agentOnce sync.Once
-	agent     string // sha256:<hex> of the local toolboxd, or ""
+	agentMu sync.Mutex
+	agent   string // sha256:<hex> of the local toolboxd, or ""
 
 	// Tests: AWS's root (nitroattest Want.RootSHA256), the published PCRs,
 	// the clock and the randomness.
@@ -102,11 +109,57 @@ type guestReleaseState struct {
 	rand io.Reader
 }
 
+// pendingReleases are the confidential creates in flight on this node, by
+// sandbox ID. Each create adds its own entry and removes only that one: two
+// creates of one ID (a retry racing the first) must not take each other's
+// entry away, whichever ends first. A release reads the newest.
+type pendingReleases struct {
+	mu sync.Mutex
+	m  map[string][]*releaseExpect
+}
+
+func (p *pendingReleases) add(exp releaseExpect) *releaseExpect {
+	e := &exp
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.m == nil {
+		p.m = map[string][]*releaseExpect{}
+	}
+	p.m[exp.sandboxID] = append(p.m[exp.sandboxID], e)
+	return e
+}
+
+func (p *pendingReleases) remove(e *releaseExpect) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	list := p.m[e.sandboxID]
+	if i := slices.Index(list, e); i >= 0 {
+		list = slices.Delete(list, i, i+1)
+	}
+	if len(list) == 0 {
+		delete(p.m, e.sandboxID)
+		return
+	}
+	p.m[e.sandboxID] = list
+}
+
+// Load is the newest in-flight create's expectation for sandboxID.
+func (p *pendingReleases) Load(sandboxID string) (releaseExpect, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	list := p.m[sandboxID]
+	if len(list) == 0 {
+		return releaseExpect{}, false
+	}
+	return *list[len(list)-1], true
+}
+
 // beginGuestRelease records the expectation of a confidential create this
-// node is running, before its row exists; done forgets it.
+// node is running, before its row exists; done forgets it, once.
 func (s *Service) beginGuestRelease(exp releaseExpect) (done func()) {
-	s.guestRelease.pending.Store(exp.sandboxID, exp)
-	return func() { s.guestRelease.pending.CompareAndDelete(exp.sandboxID, exp) }
+	e := s.guestRelease.pending.add(exp)
+	var once sync.Once
+	return func() { once.Do(func() { s.guestRelease.pending.remove(e) }) }
 }
 
 func (s *Service) releaseNow() time.Time {
@@ -168,7 +221,7 @@ func (s *Service) ReleaseGuestTokenFor(ctx context.Context, peerID string, peerI
 		return cluster.GuestReleaseResponse{}, fmt.Errorf("%w: %v", errIdentitySign, err)
 	}
 	now := s.releaseNow()
-	issued, err := checkReleaseNonce(signer.signer, req.Nonce, exp.sandboxID, strings.TrimSpace(req.IncarnationID), now)
+	issued, err := s.checkReleaseNonceAnyKey(signer, req.Nonce, exp.sandboxID, strings.TrimSpace(req.IncarnationID), now)
 	if err != nil {
 		return cluster.GuestReleaseResponse{}, err
 	}
@@ -188,9 +241,12 @@ func (s *Service) ReleaseGuestTokenFor(ctx context.Context, peerID string, peerI
 	if err != nil {
 		return cluster.GuestReleaseResponse{}, fmt.Errorf("%w: %v", errIdentitySign, err)
 	}
+	// The document's key was checked above (checkReleaseDocument), so a
+	// seal that fails here is this server's fault (its randomness): a 5xx
+	// another server or a retry may fix, not the guest's refusal.
 	sealed, err := attestbox.Seal(s.releaseRand(), doc.PublicKey, []byte(tok.Raw))
 	if err != nil {
-		return cluster.GuestReleaseResponse{}, fmt.Errorf("%w: seal the token: %v", ErrGuestReleaseRefused, err)
+		return cluster.GuestReleaseResponse{}, fmt.Errorf("%w: seal the token: %v", errReleaseSeal, err)
 	}
 	return cluster.GuestReleaseResponse{Sealed: sealed, KeyID: tok.KeyID, Claims: tok.Claims}, nil
 }
@@ -215,28 +271,41 @@ func (s *Service) releaseExpectation(ctx context.Context, peerID string, peerIsS
 		if !peerIsServer && (strings.TrimSpace(peerID) == "" || strings.TrimSpace(p.OwnerNodeID) != strings.TrimSpace(peerID)) {
 			return releaseExpect{}, ErrSignNotOwner
 		}
-		if incarnationID != "" && incarnationID != strings.TrimSpace(p.IncarnationID) {
-			return releaseExpect{}, fmt.Errorf("%w: sandbox %s is another lifetime now", store.ErrNotFound, sandboxID)
+		// A release names the lifetime it is for, so a guest of an old
+		// lifetime (a nonce or a document from before a delete and a
+		// create of the same ID) never gets the new one's token.
+		if incarnationID == "" || incarnationID != strings.TrimSpace(p.IncarnationID) {
+			return releaseExpect{}, fmt.Errorf("%w: sandbox %s, lifetime %q", store.ErrNotFound, sandboxID, incarnationID)
 		}
 		if p.Spec == nil || p.Spec.Identity == nil {
 			return releaseExpect{}, fmt.Errorf("%w: %s", ErrIdentityNotOnSandbox, sandboxID)
 		}
-		return releaseExpect{sandboxID: sandboxID, ownerRef: p.OwnerRef, image: p.Spec.Image, identity: *p.Spec.Identity}, nil
+		// The image comes from the server's record, not the spec: the
+		// owner node rewrites its sandbox's spec (a place, a spec write),
+		// and only a server sets the record (cluster
+		// fsm_confidential.go).
+		if !p.Confidential {
+			return releaseExpect{}, fmt.Errorf("%w: sandbox %s has no confidential record: a server records one at create, on a confidential node, from cluster version %d",
+				ErrGuestReleaseRefused, sandboxID, cluster.ConfidentialRecordFSMOpsVersion)
+		}
+		return releaseExpect{sandboxID: sandboxID, ownerRef: p.OwnerRef, image: p.ConfidentialImage, identity: *p.Spec.Identity}, nil
 	}
 	// No server signs: this node is its own server, and only its own
 	// driver asks (in process, with no peer).
 	if strings.TrimSpace(peerID) != "" {
 		return releaseExpect{}, ErrServerSigningOff
 	}
-	if v, ok := s.guestRelease.pending.Load(sandboxID); ok {
-		return v.(releaseExpect), nil
+	if exp, ok := s.guestRelease.pending.Load(sandboxID); ok {
+		return exp, nil
 	}
 	sb, err := s.store.Get(ctx, sandboxID)
 	if err != nil {
 		return releaseExpect{}, err
 	}
-	if incarnationID != "" && sb.AuditIncarnationID != "" && incarnationID != sb.AuditIncarnationID {
-		return releaseExpect{}, fmt.Errorf("%w: sandbox %s is another lifetime now", store.ErrNotFound, sandboxID)
+	// Every row has its lifetime (persistSandboxCreate sets it); a release
+	// must name it, as on a server.
+	if incarnationID == "" || incarnationID != strings.TrimSpace(sb.AuditIncarnationID) {
+		return releaseExpect{}, fmt.Errorf("%w: sandbox %s, lifetime %q", store.ErrNotFound, sandboxID, incarnationID)
 	}
 	row, err := s.store.GetSandboxIdentity(ctx, sandboxID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -275,13 +344,39 @@ func checkReleaseNonce(signer cloudidentity.Signer, nonce []byte, sandboxID, inc
 		return time.Time{}, fmt.Errorf("%w: the nonce is not one a server made", ErrGuestReleaseRefused)
 	}
 	if !hmac.Equal(nonce[9:], releaseNonceMAC(signer, sandboxID, incarnationID, nonce[1:9])) {
-		return time.Time{}, fmt.Errorf("%w: the nonce is not one a server made for this sandbox", ErrGuestReleaseRefused)
+		return time.Time{}, errReleaseNonceMAC
 	}
 	expiry := time.Unix(int64(binary.BigEndian.Uint64(nonce[1:9])), 0)
 	if !now.Before(expiry) {
 		return time.Time{}, fmt.Errorf("%w: the nonce expired at %s", ErrGuestReleaseRefused, expiry.UTC().Format(time.RFC3339))
 	}
 	return expiry.Add(-releaseNonceTTL), nil
+}
+
+// checkReleaseNonceAnyKey is checkReleaseNonce under the signing key, then
+// under a key a rotation retired in the last releaseNonceTTL plus a signer
+// view's age: a nonce made just before a rotation (or by a server that has
+// not read the new key yet) is still good until its own expiry, which is
+// under the MAC, so an older key never stretches it. The retired key is
+// opened only when the signing key does not match.
+func (s *Service) checkReleaseNonceAnyKey(signer *identitySigner, nonce []byte, sandboxID, incarnationID string, now time.Time) (time.Time, error) {
+	issued, err := checkReleaseNonce(signer.signer, nonce, sandboxID, incarnationID, now)
+	if !errors.Is(err, errReleaseNonceMAC) {
+		return issued, err
+	}
+	for _, k := range signer.set.Keys {
+		if k.Active() || k.ID == signer.signer.KeyID || now.Sub(time.Unix(0, k.RetiredUnixNano)) > releaseNonceTTL+identitySignerTTL {
+			continue
+		}
+		key, openErr := s.openIdentityKey(k)
+		if openErr != nil {
+			continue
+		}
+		if issued, err = checkReleaseNonce(cloudidentity.Signer{KeyID: k.ID, Key: key}, nonce, sandboxID, incarnationID, now); !errors.Is(err, errReleaseNonceMAC) {
+			return issued, err
+		}
+	}
+	return time.Time{}, err
 }
 
 // releaseKMS is the PCR19 settings a guest of exp must have measured.
@@ -304,14 +399,18 @@ func (s *Service) releaseAgents() []string {
 	if len(s.cfg.ConfidentialAgentSHA256) > 0 {
 		return s.cfg.ConfidentialAgentSHA256
 	}
-	s.guestRelease.agentOnce.Do(func() {
+	// Hashed once it reads; a failed read (the file not there yet during
+	// an upgrade) is tried again on the next release, not remembered.
+	s.guestRelease.agentMu.Lock()
+	defer s.guestRelease.agentMu.Unlock()
+	if s.guestRelease.agent == "" {
 		if path := strings.TrimSpace(s.cfg.ToolboxBinaryPath); path != "" {
 			if raw, err := os.ReadFile(path); err == nil {
 				sum := sha256.Sum256(raw)
 				s.guestRelease.agent = "sha256:" + hex.EncodeToString(sum[:])
 			}
 		}
-	})
+	}
 	if s.guestRelease.agent == "" {
 		return nil
 	}

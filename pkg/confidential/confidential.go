@@ -107,12 +107,18 @@ func (k KMS) Text() string {
 	return fmt.Sprintf(KMSMeasure, k.Region, k.RoleARN, k.KeyARN, k.Issuer)
 }
 
+// Both ARNs must be in the `aws` partition. The guest calls
+// sts.<region>.amazonaws.com and kms.<region>.amazonaws.com, which are the
+// `aws` partition's names: China and GovCloud use other domains and
+// partitions, so a key or role there would only fail later, inside the
+// guest's boot.
 var (
-	// roleARNRE is an IAM role ARN, as cloudidentity takes it.
-	roleARNRE = regexp.MustCompile(`^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$`)
+	// roleARNRE is an IAM role ARN, as cloudidentity takes it, in the aws
+	// partition.
+	roleARNRE = regexp.MustCompile(`^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$`)
 	// keyARNRE is a KMS key ARN (single- or multi-Region key). An alias
 	// is refused: it can be pointed at another key after the fact.
-	keyARNRE = regexp.MustCompile(`^arn:aws[a-z-]*:kms:([a-z]{2}(-[a-z]+)+-[0-9]):[0-9]{12}:key/(mrk-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
+	keyARNRE = regexp.MustCompile(`^arn:aws:kms:([a-z]{2}(-[a-z]+)+-[0-9]):[0-9]{12}:key/(mrk-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
 )
 
 // ErrInvalidKMS is a KMS setting this tier does not take.
@@ -123,7 +129,7 @@ var ErrInvalidKMS = errors.New("confidential: KMS settings")
 func KeyRegion(keyARN string) (string, error) {
 	m := keyARNRE.FindStringSubmatch(keyARN)
 	if m == nil {
-		return "", fmt.Errorf("%w: %q is not a KMS key ARN (arn:aws:kms:<region>:<account>:key/<id>; an alias is not taken)", ErrInvalidKMS, keyARN)
+		return "", fmt.Errorf("%w: %q is not a KMS key ARN in the aws partition (arn:aws:kms:<region>:<account>:key/<id>; an alias is not taken)", ErrInvalidKMS, keyARN)
 	}
 	return m[1], nil
 }
@@ -150,7 +156,7 @@ func (k KMS) Validate() error {
 		return fmt.Errorf("%w: region %q is not the key's (%s)", ErrInvalidKMS, k.Region, region)
 	}
 	if !roleARNRE.MatchString(k.RoleARN) {
-		return fmt.Errorf("%w: %q is not an IAM role ARN", ErrInvalidKMS, k.RoleARN)
+		return fmt.Errorf("%w: %q is not an IAM role ARN in the aws partition", ErrInvalidKMS, k.RoleARN)
 	}
 	u, err := url.Parse(k.Issuer)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(k.Issuer, " \t\r\n") {

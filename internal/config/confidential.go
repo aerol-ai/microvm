@@ -23,11 +23,21 @@ import (
 //	                              sha256:<hex>, comma-separated; empty is
 //	                              the SHA-256 of SB_TOOLBOX_BINARY_PATH on
 //	                              the server, the release's own toolboxd
-//	SB_CONFIDENTIAL_PROFILES      the profiles a server releases to; open
-//	                              and sealed by default (a key policy that
-//	                              pins PCR17 to sealed refuses the other)
+//	SB_CONFIDENTIAL_PROFILES      the profiles a server releases to:
+//	                              sealed by default; sealed,open to also
+//	                              release to open guests
 //	SB_FIRECRACKER_NITRO_PROFILE  the profile this node's confidential
-//	                              guests run (open by default)
+//	                              guests run: sealed by default on a node
+//	                              with SB_CONFIDENTIAL_KMS_KEY_ARN, open on
+//	                              any other
+//
+// Why sealed by default (plan §5.2 point 5): an open guest lets the host
+// exec, read files and open sessions in it, so the host could read
+// whatever KMS released to the guest. A server therefore releases only to
+// sealed guests unless the operator says otherwise, and a KMS node runs
+// sealed guests so the two defaults meet. A node without KMS keeps open:
+// nothing is released to its guests, and its confidential sandboxes keep
+// the host operations they had before this setting.
 
 var agentDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
@@ -35,8 +45,12 @@ var agentDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 func loadConfidential(cfg *Config) error {
 	cfg.ConfidentialKMSKeyARN = strings.TrimSpace(os.Getenv("SB_CONFIDENTIAL_KMS_KEY_ARN"))
 	cfg.ConfidentialAgentSHA256 = splitConfidentialList(os.Getenv("SB_CONFIDENTIAL_AGENT_SHA256"))
-	cfg.ConfidentialProfiles = splitConfidentialList(getEnv("SB_CONFIDENTIAL_PROFILES", confidential.ProfileOpen+","+confidential.ProfileSealed))
-	cfg.FirecrackerNitroProfile = strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_PROFILE", confidential.ProfileOpen)))
+	cfg.ConfidentialProfiles = splitConfidentialList(getEnv("SB_CONFIDENTIAL_PROFILES", confidential.ProfileSealed))
+	nodeProfile := confidential.ProfileOpen
+	if cfg.ConfidentialKMSKeyARN != "" {
+		nodeProfile = confidential.ProfileSealed
+	}
+	cfg.FirecrackerNitroProfile = strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_PROFILE", nodeProfile)))
 	return validateConfidential(*cfg)
 }
 
