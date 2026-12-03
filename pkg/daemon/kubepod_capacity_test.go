@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"errors"
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -44,7 +46,7 @@ func TestPodModeCapacity(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			host, got, p := podModeCapacity(tc.cfg, nil, machine, limits, probe)
+			host, got, p := podModeCapacity(tc.cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), machine, limits, probe)
 			if host.CPUCores != tc.wantHost.CPUCores || host.MemoryTotalMB != tc.wantHost.MemoryTotalMB || len(host.SupportedRuntimes) != 1 {
 				t.Fatalf("host = %+v, want %+v", host, tc.wantHost)
 			}

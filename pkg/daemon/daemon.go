@@ -365,13 +365,15 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		"host_gpu_vendor", host.GPUVendor,
 		"host_supported_runtimes", host.SupportedRuntimes,
 		"node_labels", host.Labels,
-		"cpu_reservation_ratio", cfg.CPUReservationRatio,
-		"memory_reservation_ratio", cfg.MemoryReservationRatio,
-		"disk_reservation_ratio", cfg.DiskReservationRatio,
-		"memory_floor_ratio", cfg.MemoryFloorRatio,
-		"cpu_overprovision_factor", cfg.CPUOverProvisionFactor,
-		"memory_overprovision_factor", cfg.MemoryOverProvisionFactor,
-		"rss_watermark_ratio", cfg.FirecrackerRSSWatermarkRatio,
+		// The limits in force: a pod-mode worker's differ from the
+		// configured ones (kubepod_capacity.go).
+		"cpu_reservation_ratio", limits.CPUReservationRatio,
+		"memory_reservation_ratio", limits.MemoryReservationRatio,
+		"disk_reservation_ratio", limits.DiskReservationRatio,
+		"memory_floor_ratio", limits.MemoryFloorRatio,
+		"cpu_overprovision_factor", limits.CPUOverProvisionFactor,
+		"memory_overprovision_factor", limits.MemoryOverProvisionFactor,
+		"rss_watermark_ratio", limits.RSSWatermarkRatio,
 	)
 	// A pod-mode worker's state volume holds no sandbox's disk: no floor.
 	if !cfg.PodMode() {
