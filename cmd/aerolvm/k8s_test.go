@@ -99,6 +99,17 @@ type fakeK8s struct {
 	probeErrs map[string]error // by runtime
 	commands  []string
 	signed    []string
+	// Pod mode (k8s_podmode_test.go): the sandbox namespace's policies,
+	// the RBAC bindings and roles ("ns/name" for a Role, "name" for a
+	// ClusterRole), the RuntimeClasses that exist, and the admission
+	// policies and their bindings.
+	sandboxPolicies     string
+	roleBindings        string
+	clusterRoleBindings string
+	roles               map[string]string
+	runtimeClasses      map[string]bool
+	admissionPolicies   string
+	admissionBindings   string
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -128,6 +139,25 @@ func (f *fakeK8s) env() k8sEnv {
 				return []byte(f.apiIP), nil
 			case args[0] == "get" && args[1] == "networkpolicies" && args[3] == k8sWorkerNS:
 				return answer(f.workerPolicy)
+			case args[0] == "get" && args[1] == "networkpolicies" && args[3] == k8sSandboxNS:
+				return answer(f.sandboxPolicies)
+			case args[0] == "get" && args[1] == "rolebindings":
+				return answer(f.roleBindings)
+			case args[0] == "get" && args[1] == "clusterrolebindings":
+				return answer(f.clusterRoleBindings)
+			case args[0] == "get" && args[1] == "role":
+				return answer(f.roles[args[4]+"/"+args[2]])
+			case args[0] == "get" && args[1] == "clusterrole":
+				return answer(f.roles[args[2]])
+			case args[0] == "get" && args[1] == "runtimeclass":
+				if !f.runtimeClasses[args[2]] {
+					return nil, errors.New(`Error from server (NotFound): runtimeclasses.node.k8s.io "` + args[2] + `" not found`)
+				}
+				return []byte("runtimeclass.node.k8s.io/" + args[2]), nil
+			case args[0] == "get" && args[1] == "validatingadmissionpolicies":
+				return answer(f.admissionPolicies)
+			case args[0] == "get" && args[1] == "validatingadmissionpolicybindings":
+				return answer(f.admissionBindings)
 			case args[0] == "get" && args[1] == "networkpolicies":
 				return []byte(f.policies), f.policiesErr
 			case args[0] == "get" && args[1] == "endpointslices":
