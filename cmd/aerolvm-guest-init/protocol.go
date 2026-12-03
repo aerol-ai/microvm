@@ -24,8 +24,11 @@ const (
 	// talks to. 1 answered ATTEST only. 2 adds BOOT: the host hands the
 	// guest its sandbox (what to measure, its network, its disk and the
 	// toolbox's files) here instead of on the kernel command line, so the
-	// measured command line is the same for every sandbox.
-	protocolVersion = 2
+	// measured command line is the same for every sandbox. 3: the guest
+	// builds the sandbox itself from an image drive it checks, on a disk it
+	// encrypts, measures "aerolvm-image/2" with the agent's digest, and
+	// starts the agent with the environment BOOT names.
+	protocolVersion = 3
 	// maxNonce is the NSM's limit on a nonce, in bytes.
 	maxNonce = 512
 	// maxLine bounds one request line. A BOOT line, its config in base64,
@@ -38,7 +41,8 @@ const (
 	// ioTimeout bounds each read of the parent's next line and each write
 	// of an answer. A parent that accepts the connection and then says
 	// nothing cannot hold the guest: the connection is closed and the
-	// guest dials again.
+	// guest dials again. The work between the two (a BOOT unpacks the
+	// image) is not bounded here: the parent bounds its own wait.
 	ioTimeout = 30 * time.Second
 )
 
@@ -72,6 +76,10 @@ type system interface {
 // mounting over /proc, /sys and /dev of a running host would break it.
 var errNotInit = errors.New("runs only as PID 1, the /init of the measured guest")
 
+// errBootFailed ends a guest whose BOOT failed: it takes no other BOOT,
+// so it powers off rather than wait for a parent that has given up.
+var errBootFailed = errors.New("the sandbox's boot failed")
+
 // guest is the init's state across connections. A sandbox is measured
 // once: the PCRs only extend, and the init locks them after.
 type guest struct {
@@ -80,8 +88,12 @@ type guest struct {
 	// refused from then on, whatever happened to this one.
 	measuring bool
 	// booted: BOOT measured the sandbox and prepared it. The init starts
-	// it once the parent says DONE.
+	// it once the parent says DONE, with cfg's agent environment.
 	booted bool
+	cfg    bootConfig
+	// agent is the agent BOOT wrote and measured, open to read: start
+	// runs it through this file.
+	agent *os.File
 }
 
 // run mounts the guest's file systems, then serves the parent: it dials
@@ -120,8 +132,11 @@ func run(s system, attempts int) error {
 		}
 		_ = c.Close()
 		if done && g.booted {
-			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", toolboxInit)
-			return start(s)
+			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", agentPath)
+			return start(s, g.agent, g.cfg.agentEnv())
+		}
+		if g.measuring && !g.booted {
+			return errBootFailed
 		}
 	}
 	return nil
@@ -131,7 +146,7 @@ func run(s system, attempts int) error {
 // each request line with one line, until the parent closes the connection
 // or sends DONE (done is true then):
 //
-//	guest: AEROLVM-GUEST-INIT 2 <kernel release>
+//	guest: AEROLVM-GUEST-INIT 3 <kernel release>
 //	host:  ATTEST [<nonce in hex>]
 //	guest: DOC <the NSM's raw CBOR answer, an Attestation, base64>   or   ERR <reason>
 //	host:  BOOT <the sandbox's boot config, JSON in base64>   (boot.go)
@@ -167,8 +182,11 @@ func serve(c conn, hello string, answer func(string) string) (done bool, err err
 			return false, err
 		}
 		line := strings.TrimRight(string(raw), "\r\n")
+		reply := answer(line)
+		// The deadline starts once the answer is ready: a BOOT's work can
+		// take longer than ioTimeout.
 		_ = c.SetDeadline(time.Now().Add(ioTimeout))
-		if _, err := io.WriteString(c, answer(line)+"\n"); err != nil {
+		if _, err := io.WriteString(c, reply+"\n"); err != nil {
 			return false, err
 		}
 		if line == "DONE" {
@@ -231,10 +249,11 @@ func (g *guest) boot(arg string) string {
 		return "ERR boot config: " + err.Error()
 	}
 	g.measuring = true
-	pcrs, err := prepare(g.sys, cfg)
+	pcrs, agent, err := prepare(g.sys, cfg)
 	if err != nil {
+		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: boot: %v\n", err)
 		return "ERR " + err.Error()
 	}
-	g.booted = true
+	g.booted, g.cfg, g.agent = true, cfg, agent
 	return fmt.Sprintf("MEASURED %x %x %x", pcrs[0], pcrs[1], pcrs[2])
 }
