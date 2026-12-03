@@ -169,6 +169,32 @@ func TestConfidentialRecordOnlyFromServers(t *testing.T) {
 	}
 }
 
+// hasConfidentialRecord sees a record wherever a command can carry one: on
+// the command, or on any reservation of a batch.
+func TestHasConfidentialRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cmd  command
+		want bool
+	}{
+		{"none", command{Op: opReserve}, false},
+		{"the flag", command{Op: opReserve, Confidential: true}, true},
+		{"only an image", command{Op: opPlace, ConfidentialImage: "img"}, true},
+		{"a batch with none", command{Op: opReserveBatch, Reservations: []reservationCommand{{SandboxID: "a"}, {SandboxID: "b"}}}, false},
+		{"a batch whose second has the flag", command{Op: opReserveBatch, Reservations: []reservationCommand{{SandboxID: "a"}, {SandboxID: "b", Confidential: true}}}, true},
+		{"a batch whose first has only an image", command{Op: opReserveBatch, Reservations: []reservationCommand{{SandboxID: "a", ConfidentialImage: "img"}}}, true},
+	} {
+		if got := hasConfidentialRecord(tc.cmd); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// A cluster with no FSM (not started) stamps nothing.
+	var c *Cluster
+	if got, image := c.confidentialRecord("wkr-1", &models.CreateSandboxRequest{Image: "img", Runtime: models.RuntimeFirecracker}); got || image != "" {
+		t.Fatalf("a nil cluster stamped %v %q", got, image)
+	}
+}
+
 // Which creates get a record: a Firecracker one (named, or a template with
 // no runtime) on a node that runs confidential guests; nothing else.
 func TestConfidentialRecordFor(t *testing.T) {
