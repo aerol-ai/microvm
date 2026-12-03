@@ -194,10 +194,10 @@ out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w
 grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
 out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
 [[ "$out" == *"rc=28"* || "$out" == *"rc=7"* ]] && [[ "$out" != *"code=200"* ]]
-step "the same sandbox cannot reach another worker's proxy ($other_ip)" $? "$out"
+step "the same sandbox cannot reach another worker's proxy ($other_ip; curl ${out##*rc=})" $? "$out"
 out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
 [[ "$out" == *"rc=28"* || "$out" == *"rc=7"* ]]
-step "nor another worker's DNS port ($other_ip:53, TCP)" $? "$out"
+step "nor another worker's DNS port ($other_ip:53, TCP; curl ${out##*rc=})" $? "$out"
 
 echo "== failover behind the fence (plan D17)"
 read -r wa za _ <<<"$(head -1 <<<"$workers")"
@@ -223,9 +223,11 @@ k -n "$wns" annotate pod "$wa" aerolvm.io/force-delete=true --overwrite >/dev/nu
 t_lost=$(now_ms)
 k -n "$wns" delete pod "$wa" --wait=false >/dev/null
 # The old pod ends by its own lease once nobody renews it: toolboxd exits
-# 75 with an "aerolvm: ..." termination message, and the pod is Failed.
-# Seen while the pod is still there: a pod that is just gone proves
-# nothing about how it ended.
+# 75 with an "aerolvm: ..." termination message (the pod never restarts:
+# restartPolicy Never). Seen while the pod is still there: a pod that is
+# just gone proves nothing about how it ended. The kubelet records the
+# container's end a moment before the pod's phase, so the check is on the
+# container's own record; the phase is reported as seen.
 ended=""
 for _ in $(seq 1 240); do
   ended="$(k -n "$sns" get pod "$fpod" -o json 2>/dev/null | python3 -c '
@@ -234,15 +236,21 @@ p = json.load(sys.stdin)
 for c in p["status"].get("containerStatuses", []):
     t = c.get("state", {}).get("terminated")
     if t:
-        print(p["status"].get("phase", ""), t.get("exitCode"), (t.get("message") or "").splitlines()[0][:80] if t.get("message") else "")
+        print(t.get("exitCode"), (t.get("message") or "").splitlines()[0][:80] if t.get("message") else "")
         break' 2>/dev/null)"
   [[ -n "$ended" ]] && break
   k -n "$sns" get pod "$fpod" >/dev/null 2>&1 || { ended="gone before it was seen ending"; break; }
   sleep 0.5
 done
 t_ended=$(now_ms)
-[[ "$ended" == "Failed 75 aerolvm:"* ]]
-step "the fenced sandbox's old pod ends by its lease, $(( (t_ended - t_lost) / 1000 )) s after its worker went ($ended)" $? "$ended"
+phase="$(k -n "$sns" get pod "$fpod" -o jsonpath='{.status.phase}' 2>/dev/null)"
+for _ in $(seq 1 20); do
+  [[ "$phase" == Running || "$phase" == Pending ]] || break
+  sleep 0.5
+  phase="$(k -n "$sns" get pod "$fpod" -o jsonpath='{.status.phase}' 2>/dev/null)"
+done
+[[ "$ended" == "75 aerolvm:"* ]]
+step "the fenced sandbox's old pod ends by its lease, $(( (t_ended - t_lost) / 1000 )) s after its worker went (exit $ended; pod then ${phase:-deleted})" $? "$ended"
 # The new pod: same name, another worker, made only once the old one (by
 # UID) is gone.
 new_owner="" new_uid="" overlap=0
@@ -326,16 +334,32 @@ spec:
   podSelector: {matchLabels: {aerolvm.io/node: "$pw"}}
   policyTypes: [Ingress, Egress]
 EOF
+# kindnet checks a NetworkPolicy on new connections only, and gossip keeps
+# its flows open: drop the worker pod's tracked connections on every node
+# of this kind cluster, so its next packets are checked and refused.
+pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
+forget_flows() {
+  local node
+  for node in $(kind get nodes --name "$cluster"); do
+    docker exec "$node" conntrack -D -s "$pw_ip" >/dev/null 2>&1
+    docker exec "$node" conntrack -D -d "$pw_ip" >/dev/null 2>&1
+  done
+  return 0
+}
 t_cut=$(now_ms)
 seen=""
-for _ in $(seq 1 60); do
+for i in $(seq 1 60); do
+  [[ "$i" == 2 || "$i" == 6 ]] && forget_flows
   seen="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null)"
   [[ "$seen" != Serving ]] && break
   sleep 2
 done
-[[ -n "$seen" && "$seen" != Serving ]]; step "the cut-off worker $pw is seen as not serving ($seen)" $? "$seen"
-# Five leases and more: long past the point a lost worker's sweep runs.
-while (( $(now_ms) - t_cut < 90000 )); do sleep 5; done
+t_seen=$(now_ms)
+[[ -n "$seen" && "$seen" != Serving ]]
+step "the cut-off worker $pw is seen as not serving ($seen), $(( (t_seen - t_cut) / 1000 )) s after the cut" $? "$seen"
+# Five leases and more after that: long past the point a lost worker's
+# sweep runs.
+while (( $(now_ms) - t_seen < 90000 )); do sleep 5; done
 state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
 read -r _ _ uid_now _ <<<"$(pod_of "$pid")"
 [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]
