@@ -64,7 +64,7 @@ class Err(Exception):
         self.response = {"Error": {"Code": code, "Message": code}}
 
 present = {"bucket", "role", "provider", "key"} if case in ("down-present", "down-other-run", "down-untagged", "down-role-fails") else set()
-state = {"policy_tries": 0, "key_state": "Enabled", "objects": 2}
+state = {"policy_tries": 0, "key_state": "Enabled", "objects": 2, "put": set()}
 run_tag = "other-run" if case == "down-other-run" else RUN
 
 def tagsv():
@@ -91,6 +91,8 @@ def handle(svc, op, kw):
             raise Err("404" if op == "head_bucket" else "NoSuchBucket")
         if op == "get_bucket_tagging":
             return {"TagSet": tagsv()}
+        if op == "put_object":
+            state["put"].add(kw["Key"])
         if op == "list_object_versions":
             return {"Versions": [{"Key": "k%d" % i, "VersionId": "null"} for i in range(state["objects"])], "IsTruncated": False}
         if op == "delete_objects":
@@ -100,6 +102,10 @@ def handle(svc, op, kw):
         return {}
     if svc == "iam":
         if op == "create_open_id_connect_provider":
+            # IAM reads the issuer's discovery document as it creates the
+            # provider, and refuses one it cannot read (run m2-kms-1203b).
+            if ".well-known/openid-configuration" not in state["put"]:
+                raise Err("InvalidInput")
             present.add("provider")
             return {"OpenIDConnectProviderArn": "arn:aws:iam::%s:oidc-provider/%s" % (ACCT, kw["Url"][len("https://"):])}
         if op == "create_role":
@@ -299,7 +305,7 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 	// anything is made.
 	last := -1
 	for _, op := range []string{"sts.get_caller_identity", "s3control.get_public_access_block", "s3.create_bucket", "s3.put_bucket_tagging",
-		"s3.put_public_access_block", "s3.put_bucket_policy", "s3.generate_presigned_url", "iam.create_open_id_connect_provider",
+		"s3.put_public_access_block", "s3.put_bucket_policy", "s3.put_object", "s3.generate_presigned_url", "iam.create_open_id_connect_provider",
 		"iam.create_role", "kms.describe_key", "kms.create_key", "kms.create_alias", "kms.put_key_policy"} {
 		i, _ := findCall(t, calls, op)
 		if i < last {
@@ -335,9 +341,34 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 	if !links[".well-known/openid-configuration"] || !links[".well-known/jwks.json"] || len(links) != 2 {
 		t.Errorf("PUT links for %v, want the two issuer documents", links)
 	}
-	_, prov := findCall(t, calls, "iam.create_open_id_connect_provider")
+	pi, prov := findCall(t, calls, "iam.create_open_id_connect_provider")
 	if prov["Url"] != issuer || !reflect.DeepEqual(prov["ClientIDList"], []any{cloudidentity.DefaultAudience}) {
 		t.Errorf("OIDC provider %v", prov)
+	}
+	// IAM reads the issuer's discovery document as it creates the provider
+	// (run m2-kms-1203b failed without it), so both documents are in the
+	// bucket first. The discovery document is sandboxd's own, byte for
+	// byte, and the JWKS has no key.
+	wantDiscovery, err := cloudidentity.Discovery(issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := map[string]string{}
+	for i, c := range calls {
+		if c.op != "s3.put_object" {
+			continue
+		}
+		key := fmt.Sprint(c.args["Key"])
+		if i > pi || c.args["Bucket"] != bucket || c.args["ContentType"] != "application/json" || c.args["ExpectedBucketOwner"] != kmsDryAccount {
+			t.Errorf("put_object %s: after the provider, or not this bucket's JSON: %v", key, c.args)
+		}
+		put[key] = fmt.Sprint(c.args["Body"])
+	}
+	if got := put[".well-known/openid-configuration"]; got != string(wantDiscovery) {
+		t.Errorf("the discovery document up puts\n%s\nis not sandboxd's\n%s", got, wantDiscovery)
+	}
+	if got := put[".well-known/jwks.json"]; got != `{"keys":[]}` || len(put) != 2 {
+		t.Errorf("up puts %v, want the discovery document and a JWKS with no key", put)
 	}
 	if canon, err := cloudidentity.ValidateIssuerURL(issuer); err != nil || canon != issuer {
 		t.Errorf("sandboxd would not take issuer %s as it is: %q, %v", issuer, canon, err)
@@ -1033,6 +1064,10 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
 			}
+			// up's JWKS has no key: no create before sandboxd's is public.
+			if c.fault == "publish-mismatch" && !strings.Contains(string(out), "first: skipped: sandboxd's issuer documents are not public") {
+				t.Errorf("the first create ran though the issuer documents were not public\n%s", out)
+			}
 			if c.fault == "" {
 				for _, w := range []string{"disk back under the key True (11 of 12 parts, same wrapped key True)", "PCR19 " + stand.pcr19[:24] + " (the policy's True)"} {
 					if !strings.Contains(string(out), w) {
@@ -1052,6 +1087,32 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestM2SPBKMSNeedsBoto3: with an AEROL_PYTHON whose "-I" cannot import
+// boto3 (a pip --user install, run m2-kms-1203a), the sandboxd-kms step
+// stops with a clear message before any AWS call. The stand-in Python
+// fails every call and the stand-in aws records them, so nothing here can
+// reach AWS even if the check were gone.
+func TestM2SPBKMSNeedsBoto3(t *testing.T) {
+	bin := t.TempDir()
+	pyCalls := filepath.Join(t.TempDir(), "python-calls")
+	py := filepath.Join(bin, "nob3python")
+	mustWrite(t, py, "#!/bin/sh\necho \"$*\" >> \""+pyCalls+"\"\nexit 1\n")
+	if err := os.Chmod(py, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, code, calls := m2RunAt(t, k8sFile(t, "m2", "spb.sh"), []string{"AEROL_PYTHON=" + py, "M2_SPB_GUEST_DIR=" + t.TempDir(),
+		"M2_SPB_STEPS=sandboxd-kms"}, "--i-have-owner-approval", "--run", "m2t-noboto3")
+	if code != 2 || !strings.Contains(out, "sandboxd-kms needs boto3") || !strings.Contains(out, "AEROL_PYTHON") {
+		t.Fatalf("exit %d, want 2 and a clear message\n%s", code, out)
+	}
+	if calls != "" {
+		t.Errorf("aws called: %q", calls)
+	}
+	if got := strings.TrimSpace(string(mustRead(t, pyCalls))); got != "-I -c import boto3" {
+		t.Errorf("python ran %q, want only the boto3 check", got)
 	}
 }
 

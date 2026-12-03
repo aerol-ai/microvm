@@ -16,8 +16,13 @@ aerol:run=R, itest=true where AWS takes tags):
     AWS STS reads the two issuer documents there without a credential.
     When the account's own Block Public Access forbids that, up stops
     before it makes anything;
+  - the issuer's two documents, put there first: the discovery document
+    sandboxd will serve, byte for byte, and a JWKS with no key. IAM reads
+    the discovery document when it creates the provider, and sandboxd,
+    which makes the real JWKS, starts on the machine only later;
   - two presigned PUT links (2 hours, Content-Type application/json
-    signed) the machine sends sandboxd's two issuer documents to;
+    signed) the machine sends sandboxd's two issuer documents to, over
+    those two (spb_kms.py publishes them before the first create);
   - an IAM OIDC provider for that URL, client ID sts.amazonaws.com;
   - a role aerol-itest-kms-R that only a token of that issuer with
     aud=sts.amazonaws.com and sub=operator:role:kms (an admin token's
@@ -103,6 +108,25 @@ def names(run, region):
 
 def tags(run):
     return [("owner", OWNER), ("aerol:run", run), ("itest", "true")]
+
+
+def discovery(issuer):
+    """sandboxd's discovery document for issuer, byte for byte
+    (internal/cloudidentity Discovery, which Go's json.Marshal writes from
+    a map: keys sorted, no spaces; a safety test compares the two)."""
+    return json.dumps({
+        "claims_supported": ["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "sandbox", "team", "role"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "issuer": issuer,
+        "jwks_uri": issuer + "/.well-known/jwks.json",
+        "response_types_supported": ["id_token"],
+        "subject_types_supported": ["public"],
+    }, sort_keys=True, separators=(",", ":"))
+
+
+# The JWKS up puts before sandboxd's: no key at all, so no token verifies
+# against it, whoever signed it.
+EMPTY_JWKS = '{"keys":[]}'
 
 
 def bucket_policy(bucket):
@@ -336,6 +360,15 @@ def up(aws, a):
         "BlockPublicAcls": True, "IgnorePublicAcls": True, "BlockPublicPolicy": False, "RestrictPublicBuckets": False}, **owner)
     retry(lambda: aws.call("s3", "put_bucket_policy", Policy=json.dumps(bucket_policy(n["bucket"])), **owner), {"AccessDenied"}, tries=6)
     say("bucket %s: anyone may read .well-known/* (the issuer documents), nothing else" % n["bucket"])
+    # IAM reads the discovery document as it creates the provider, and
+    # refuses an issuer it cannot read (InvalidInput, run m2-kms-1203b).
+    # sandboxd, which writes the real documents, starts on the machine
+    # later, so put its discovery document (the same bytes) and a JWKS
+    # with no key now. spb_kms.py publish overwrites both, and the first
+    # create waits for that: no STS call is made before it. no-store asks
+    # any reader that honors it not to keep the empty JWKS.
+    for key, body in ((".well-known/openid-configuration", discovery(n["issuer"])), (".well-known/jwks.json", EMPTY_JWKS)):
+        aws.call("s3", "put_object", Key=key, Body=body, ContentType="application/json", CacheControl="no-store", **owner)
     links = {}
     for env_name, key in (("PUT_DISCOVERY", ".well-known/openid-configuration"), ("PUT_JWKS", ".well-known/jwks.json")):
         links[env_name] = aws.call("s3", "generate_presigned_url", ClientMethod="put_object",
@@ -345,8 +378,11 @@ def up(aws, a):
     provider_arn = "arn:aws:iam::%s:oidc-provider/%s" % (account, n["host"])
     iam_tags = [{"Key": k, "Value": v} for k, v in tags(a.run)]
     try:
-        provider_arn = aws.call("iam", "create_open_id_connect_provider", Url=n["issuer"], ClientIDList=[AUDIENCE],
-                                Tags=iam_tags)["OpenIDConnectProviderArn"]
+        # Retried while IAM cannot read the documents yet: the bucket
+        # policy that makes them public takes a moment to apply.
+        provider_arn = retry(lambda: aws.call("iam", "create_open_id_connect_provider", Url=n["issuer"], ClientIDList=[AUDIENCE],
+                                              Tags=iam_tags)["OpenIDConnectProviderArn"],
+                             {"InvalidInput", "OpenIdIdpCommunicationError"}, tries=6)
     except Exception as e:
         if code_of(e) != "EntityAlreadyExists":
             raise

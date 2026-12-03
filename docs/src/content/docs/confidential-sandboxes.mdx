@@ -54,7 +54,7 @@ A create is refused at once, with `409`, if the `ceiling` in the private-network
 
 ## Step 1: let the sandbox assume your role
 
-First set up [cloud identity for AWS](/sandbox-cloud-identity/#aws) as for any sandbox: an OIDC provider for your issuer, and a team role tag on the allow list.
+First set up [cloud identity for AWS](/sandbox-cloud-identity/#aws) as for any sandbox: an OIDC provider for your issuer, and a team role tag on the allow list. Your issuer must already serve its two documents when you add the provider: IAM reads `<SB_IDENTITY_ISSUER_URL>/.well-known/openid-configuration` as it creates it, and refuses an issuer it cannot read.
 
 Use a **separate IAM role, and a separate role tag**, for confidential sandboxes, such as the tag `confidential` and the role `aerolvm-payments-confidential`. Do not reuse a role your other sandboxes take. An ordinary sandbox's token passes through the machine that runs it, so root on that machine could use it. If the same role could open your key, that machine could ask for it too. A separate role keeps your key out of reach of every token but a confidential guest's.
 

@@ -88,6 +88,13 @@ if [[ -n "$needs_guest" && -z "$guest_dir" ]]; then
   echo "step $needs_guest boots AerolVM's guest files: set M2_SPB_GUEST_DIR (see --help)" >&2
   exit 2
 fi
+# spb_kms_aws.py runs as "$M2_PY -I", which skips the user site: a boto3
+# installed with pip --user is not there (run m2-kms-1203a). Check before
+# any AWS call. A dry run imports no boto3.
+if [[ "$kms" == 1 && "$dry" != 1 ]] && ! "$M2_PY" -I -c 'import boto3' >/dev/null 2>&1; then
+  echo "sandboxd-kms needs boto3, and \"$M2_PY -I -c 'import boto3'\" fails (-I skips the user site): set AEROL_PYTHON to a Python that has boto3 itself, such as a venv's python" >&2
+  exit 2
+fi
 ttl=120 plan=45 disk=30
 
 sha="$(git -C "$REPO" rev-parse "${AEROL_BUILD_REF:-HEAD}^{commit}")"

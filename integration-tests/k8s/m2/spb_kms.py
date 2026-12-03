@@ -10,8 +10,10 @@ kit. spb.py sandboxd-kms calls run().
 
 Checks, each recorded:
   a. publish: sandboxd's two issuer documents (GET /.well-known/...) go to
-     the presigned PUT links, and the public issuer URL gives back the same
-     bytes; the discovery document names the issuer and its JWKS;
+     the presigned PUT links, over the ones up put there, and the public
+     issuer URL gives back the same bytes; the discovery document names
+     the issuer and its JWKS. The first create runs only once they are
+     public (up's JWKS has no key);
   b. the role tag kms is allow-listed (admin), and sandbox A, an image
      pinned by digest on firecracker-nitro with identity {role_tag kms,
      aws_role_arn ROLE_ARN}, starts. The audit log holds a verified
@@ -613,7 +615,15 @@ def run(a, record, say):
     pinned, _ = spb_confidential.pinned_image(say)
     out["pinned_image"] = pinned
     body = create_body(pinned, env)
-    out["first"] = guarded(first_sandbox, body, pcr19, say) if pinned else {"ok": False, "error": "no pinned image"}
+    # The first create waits for sandboxd's own documents to be public: up
+    # put a JWKS with no key there, and STS reads the JWKS only when the
+    # first guest assumes the role.
+    if not pinned:
+        out["first"] = {"ok": False, "error": "no pinned image"}
+    elif not out["publish"].get("ok"):
+        out["first"] = {"ok": False, "error": "skipped: sandboxd's issuer documents are not public"}
+    else:
+        out["first"] = guarded(first_sandbox, body, pcr19, say)
     sid_a = out["first"].get("id")
     skipped = {"ok": False, "error": "skipped: sandbox A did not start"}
     out["stop_start"] = guarded(stop_start, sid_a, env, pcr19, say) if out["first"].get("started") else skipped
