@@ -2447,7 +2447,9 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	}
 	// The server's default destroy timers (L4) for a create with no timers
 	// of its own. In memory only: it fills the request's lifecycle.
-	req.Lifecycle = s.withDefaultLifecycle(req.Lifecycle)
+	// A confidential sandbox cannot stop (confidential.go): the server's
+	// default idle stop does not apply to it.
+	req.Lifecycle = s.withDefaultLifecycle(req.Lifecycle, !(models.IsFirecracker(chosenRuntime) && s.firecrackerConfidential()))
 	// Lifecycle options a runtime cannot honour are refused before any work
 	// (restart_on_failure needs die events). A field check, nothing more.
 	if req.Lifecycle != nil {
@@ -4086,6 +4088,9 @@ func (s *Service) StartSandbox(ctx context.Context, id string) (*models.Sandbox,
 		return nil, err
 	}
 	defer unlock()
+	if err := s.refuseConfidentialChange(ctx, id, isNotStarted); err != nil {
+		return nil, err
+	}
 	return s.startSandboxLocked(ctx, id, startRequested)
 }
 
@@ -4387,7 +4392,15 @@ func egressUnsupportedOnStart(sb *models.Sandbox) error {
 // lifecycle boundary: a restart on failure already starting the sandbox
 // finishes first, and this stop then stops it.
 func (s *Service) StopSandbox(ctx context.Context, id string) (*models.Sandbox, error) {
-	return s.stopSandboxInternal(ctx, id, stopModeManual)
+	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err := s.refuseConfidentialChange(ctx, id, isStarted); err != nil {
+		return nil, err
+	}
+	return s.stopSandboxLocked(ctx, id, stopModeManual, defaultStopReason(stopModeManual))
 }
 
 // DestroySandbox deletes a sandbox inside the lifecycle boundary, so a start
@@ -5585,6 +5598,9 @@ func (s *Service) UpdateLifecycle(ctx context.Context, id string, l models.Lifec
 		}
 	}
 	if err := validateLifecycleRuntime(l, s.sandboxRuntime(priorSandbox)); err != nil {
+		return nil, err
+	}
+	if err := s.refuseConfidentialLifecycleUpdate(priorSandbox, l); err != nil {
 		return nil, err
 	}
 	updated, _, err := s.writeLifecycleLocked(ctx, id, l, priorSandbox)
@@ -7922,7 +7938,7 @@ func (s *Service) runLifecycleSweep(ctx context.Context) {
 			s.ensureRestartArmed(sandbox)
 		}
 		floor := s.activityFloorFor(sandbox, netstatsFallback)
-		if action, _ := lifecycleDecision(sandbox, now, globalIdle, floor); action != lifecycleNone {
+		if action, _ := s.sweepDecision(sandbox, now, globalIdle, floor); action != lifecycleNone {
 			due = append(due, sandbox.ID)
 		}
 	}
@@ -7969,7 +7985,7 @@ func (s *Service) runLifecycleAction(ctx context.Context, id string, now time.Ti
 	if s.OwnershipFenced(id) {
 		return nil
 	}
-	action, reason := lifecycleDecision(sandbox, now, globalIdle, s.activityFloorFor(sandbox, netstatsFallback))
+	action, reason := s.sweepDecision(sandbox, now, globalIdle, s.activityFloorFor(sandbox, netstatsFallback))
 	switch action {
 	case lifecycleDestroy:
 		done := s.beginSystemActionReason(ctx, id, systemActionAutoDelete, reason)
