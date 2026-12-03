@@ -341,8 +341,10 @@ func TestReleaseGuestTokenFailures(t *testing.T) {
 		want   error
 		text   string
 	}{
+		// The server's own failure, not a refusal of the guest: 503, so
+		// the owner node tries again (pkg/api/v1 signStatus).
 		{name: "the seal has no randomness", setup: func(h *identityHarness, _ *releaseExpect) { h.svc.guestRelease.rand = bytes.NewReader(nil) },
-			want: ErrGuestReleaseRefused, text: "seal the token"},
+			want: errReleaseSeal, text: "seal the token"},
 		{name: "a published pin that is not hex", setup: func(h *identityHarness, _ *releaseExpect) { h.svc.guestRelease.pcrs = map[int]string{0: "zz"} },
 			text: "published PCR0 is not hex"},
 		// With no test pins, a server checks the build's own: the
@@ -372,6 +374,9 @@ func TestReleaseGuestTokenFailures(t *testing.T) {
 			rel, err := h.svc.ReleaseGuestToken(ctx, "sb-conf", nonce, answer)
 			if err == nil || len(rel.Sealed) != 0 || (tc.want != nil && !errors.Is(err, tc.want)) || !strings.Contains(err.Error(), tc.text) {
 				t.Fatalf("release = %d bytes, %v; want %v %q", len(rel.Sealed), err, tc.want, tc.text)
+			}
+			if errors.Is(tc.want, errReleaseSeal) && errors.Is(err, ErrGuestReleaseRefused) {
+				t.Fatalf("a server-side seal failure is a refusal of the guest: %v", err)
 			}
 			if n := len(h.sink.Events()); n != 0 {
 				t.Fatalf("%d audit records for a refused release", n)
@@ -463,13 +468,14 @@ func TestReleaseGuestTokenFromTheRow(t *testing.T) {
 
 // Once servers sign, a worker's guest gets its nonce and its token from a
 // server, which checks against the placement and only for the owner node;
-// a worker cannot make or check a nonce itself.
+// a worker cannot make or check a nonce itself. The worker's create names
+// the reservation's lifetime on its context (clustercreate overlap.go).
 func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 	h, worker, srv, wk := identityPair(t)
 	f := newReleaseFixture(t)
 	f.on(h.svc)
 	f.on(worker)
-	ctx := context.Background()
+	ctx := secrets.ContextWithIncarnationID(context.Background(), "inc-1")
 	h.allow(t, "acme", "deploy", "runner")
 	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
 		t.Fatal(err)
@@ -478,8 +484,7 @@ func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 	if err := h.svc.UpkeepServerIdentityKeys(ctx); err != nil {
 		t.Fatal(err)
 	}
-	srv.placements["sb-c"] = cluster.Placement{SandboxID: "sb-c", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:acme",
-		Spec: &models.CreateSandboxRequest{Image: f.image, Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}}}
+	srv.placements["sb-c"] = confidentialPlacement(f.image)
 	nonce, err := worker.GuestReleaseNonce(ctx, "sb-c")
 	if err != nil {
 		t.Fatal(err)
@@ -492,16 +497,28 @@ func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 		t.Fatalf("claims = %v", claims)
 	}
 	// Another node may not ask for the sandbox.
-	if _, err := h.svc.GuestReleaseNonceFor(ctx, "wkr-2", false, cluster.GuestReleaseNonceRequest{SandboxID: "sb-c"}); !errors.Is(err, ErrSignNotOwner) {
+	if _, err := h.svc.GuestReleaseNonceFor(ctx, "wkr-2", false, cluster.GuestReleaseNonceRequest{SandboxID: "sb-c", IncarnationID: "inc-1"}); !errors.Is(err, ErrSignNotOwner) {
 		t.Fatalf("another node's nonce = %v", err)
 	}
-	if _, err := h.svc.GuestReleaseNonceFor(ctx, "wkr-1", false, cluster.GuestReleaseNonceRequest{SandboxID: "sb-c", IncarnationID: "inc-2"}); err == nil {
-		t.Fatal("a nonce for another lifetime")
+	// A release names the sandbox's lifetime: another one, or none, is
+	// refused.
+	for _, inc := range []string{"inc-2", "", " "} {
+		if _, err := h.svc.GuestReleaseNonceFor(ctx, "wkr-1", false, cluster.GuestReleaseNonceRequest{SandboxID: "sb-c", IncarnationID: inc}); err == nil {
+			t.Fatalf("a nonce for lifetime %q", inc)
+		}
 	}
 	for name, p := range map[string]cluster.Placement{
 		"no placement":      {},
-		"no identity":       {SandboxID: "sb-c", OwnerNodeID: "wkr-1", Spec: &models.CreateSandboxRequest{Image: f.image}},
-		"a placement going": {SandboxID: "sb-c", OwnerNodeID: "wkr-1", State: cluster.PlacementStateDeleting, Spec: srv.placements["sb-c"].Spec},
+		"no identity":       {SandboxID: "sb-c", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", Confidential: true, ConfidentialImage: f.image, Spec: &models.CreateSandboxRequest{Image: f.image}},
+		"a placement going": {SandboxID: "sb-c", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", Confidential: true, ConfidentialImage: f.image, State: cluster.PlacementStateDeleting, Spec: srv.placements["sb-c"].Spec},
+		// No server recorded the sandbox as confidential (an older
+		// cluster version, or a node that did not say it runs
+		// confidential guests): nothing is released.
+		"no confidential record": func() cluster.Placement {
+			p := confidentialPlacement(f.image)
+			p.Confidential, p.ConfidentialImage = false, ""
+			return p
+		}(),
 	} {
 		if p.SandboxID == "" {
 			delete(srv.placements, "sb-c")
@@ -513,8 +530,7 @@ func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 		}
 	}
 	// The role taken off the list on the server: the worker hears it gone.
-	srv.placements["sb-c"] = cluster.Placement{SandboxID: "sb-c", OwnerNodeID: "wkr-1", OwnerRef: "team:acme",
-		Spec: &models.CreateSandboxRequest{Image: f.image, Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}}}
+	srv.placements["sb-c"] = confidentialPlacement(f.image)
 	nonce, _ = worker.GuestReleaseNonce(ctx, "sb-c")
 	if err := h.svc.DeleteIdentityRole(adminCtx(), "acme", "deploy"); err != nil {
 		t.Fatal(err)
@@ -523,6 +539,131 @@ func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 		t.Fatalf("release with the role gone = %v", err)
 	}
 	_ = wk
+}
+
+// confidentialPlacement is a placement a server recorded as confidential,
+// with image, for wkr-1 in its lifetime inc-1.
+func confidentialPlacement(image string) cluster.Placement {
+	return cluster.Placement{SandboxID: "sb-c", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:acme",
+		Confidential: true, ConfidentialImage: image,
+		Spec: &models.CreateSandboxRequest{Image: image, Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}}}
+}
+
+// The image a server releases against is the one it recorded at create,
+// not the spec's: an owner node that rewrites its sandbox's spec to
+// another image gets no token for a guest of that image, and the guest of
+// the recorded one still gets its token. The plain sign route refuses a
+// confidential sandbox: its token goes only sealed to its guest.
+func TestReleaseGuestTokenUsesTheServersRecord(t *testing.T) {
+	h, worker, srv, _ := identityPair(t)
+	f := newReleaseFixture(t)
+	f.on(h.svc)
+	f.on(worker)
+	ctx := secrets.ContextWithIncarnationID(context.Background(), "inc-1")
+	h.allow(t, "acme", "deploy", "runner")
+	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turnOnServerSigning(t, h.svc, time.Now())
+	if err := h.svc.UpkeepServerIdentityKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	other := "docker.io/library/alpine@sha256:" + strings.Repeat("e", 64)
+	p := confidentialPlacement(f.image)
+	p.Spec.Image = other // the owner's spec write
+	srv.placements["sb-c"] = p
+
+	nonce, err := worker.GuestReleaseNonce(ctx, "sb-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asOther := f.doc("sb-c", "team:acme", nonce, func(d *nat.Doc) {
+		d.PCRs[16] = confidential.MeasuredPCR(fmt.Sprintf(confidential.ImageMeasure, confidential.PulledDigest(other), f.agent))
+	})
+	if _, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, asOther); !errors.Is(err, ErrGuestReleaseRefused) || !strings.Contains(err.Error(), "PCR16") {
+		t.Fatalf("a guest of the spec's rewritten image = %v", err)
+	}
+	if _, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, f.doc("sb-c", "team:acme", nonce, nil)); err != nil {
+		t.Fatalf("the guest of the recorded image: %v", err)
+	}
+
+	_, err = h.svc.SignIdentityTokenFor(ctx, "wkr-1", false, cluster.IdentityTokenSignRequest{SandboxID: "sb-c", IncarnationID: "inc-1"})
+	if !errors.Is(err, ErrSignConfidential) {
+		t.Fatalf("a plain token for a confidential sandbox = %v", err)
+	}
+	// The same sandbox with no record is a plain one: the route signs.
+	p.Confidential, p.ConfidentialImage = false, ""
+	srv.placements["sb-c"] = p
+	if _, err := h.svc.SignIdentityTokenFor(ctx, "wkr-1", false, cluster.IdentityTokenSignRequest{SandboxID: "sb-c", IncarnationID: "inc-1"}); err != nil {
+		t.Fatalf("a plain sandbox's token: %v", err)
+	}
+}
+
+// Two creates of one ID on a node (a retry racing the first): whichever
+// ends first takes only its own entry away, and a release reads the
+// newest one still running.
+func TestBeginGuestReleaseTwiceForOneID(t *testing.T) {
+	h, f := newReleaseHarness(t)
+	first := f.expect("sb-conf", "team:acme")
+	second := first // the same expectation, as a retry has
+	doneFirst := h.svc.beginGuestRelease(first)
+	doneSecond := h.svc.beginGuestRelease(second)
+	doneFirst()
+	doneFirst() // a second call changes nothing
+	if _, ok := h.svc.guestRelease.pending.Load("sb-conf"); !ok {
+		t.Fatal("the first create's end took the second's entry away")
+	}
+	doneSecond()
+	if _, ok := h.svc.guestRelease.pending.Load("sb-conf"); ok {
+		t.Fatal("an entry is left after both creates ended")
+	}
+	// The other order, with two different expectations: the newest is read.
+	older := f.expect("sb-conf", "team:acme")
+	newer := f.expect("sb-conf", "team:acme")
+	newer.image = "docker.io/library/alpine@sha256:" + strings.Repeat("e", 64)
+	doneOlder := h.svc.beginGuestRelease(older)
+	doneNewer := h.svc.beginGuestRelease(newer)
+	if got, _ := h.svc.guestRelease.pending.Load("sb-conf"); got.image != newer.image {
+		t.Fatalf("read %q, want the newest", got.image)
+	}
+	doneNewer()
+	if got, ok := h.svc.guestRelease.pending.Load("sb-conf"); !ok || got.image != older.image {
+		t.Fatalf("after the newer ended: %q %v", got.image, ok)
+	}
+	doneOlder()
+}
+
+// A nonce made under a signing key that a rotation has just replaced is
+// still taken until its own expiry; one under a key retired long ago is
+// not.
+func TestReleaseNonceAcrossAKeyRotation(t *testing.T) {
+	h, f := newReleaseHarness(t)
+	ctx := context.Background()
+	defer h.svc.beginGuestRelease(f.expect("sb-conf", "team:acme"))()
+	nonce, err := h.svc.GuestReleaseNonce(ctx, "sb-conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := h.svc.currentIdentitySigner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.RotateIdentityKey(ctx, before.signer.KeyID); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.identity.signer.Store(nil) // read the rotated set
+	after, err := h.svc.currentIdentitySigner(ctx)
+	if err != nil || after.signer.KeyID == before.signer.KeyID {
+		t.Fatalf("no rotation: %v", err)
+	}
+	if _, err := h.svc.ReleaseGuestToken(ctx, "sb-conf", nonce, f.doc("sb-conf", "team:acme", nonce, nil)); err != nil {
+		t.Fatalf("a nonce from just before the rotation: %v", err)
+	}
+	// Long after the rotation, the old key no longer counts (the nonce's
+	// own expiry would refuse it too; this checks the key window).
+	if _, err := h.svc.checkReleaseNonceAnyKey(after, nonce, "sb-conf", "", time.Now().Add(releaseNonceTTL+identitySignerTTL+time.Minute)); !errors.Is(err, errReleaseNonceMAC) {
+		t.Fatalf("a nonce under a key retired long ago = %v", err)
+	}
 }
 
 // The server's own toolboxd names the agent it releases to when no list is
@@ -542,5 +683,19 @@ func TestReleaseAgents(t *testing.T) {
 	svc.cfg.ConfidentialAgentSHA256 = []string{"sha256:" + strings.Repeat("0", 64)}
 	if got := svc.releaseAgents(); got[0] != svc.cfg.ConfidentialAgentSHA256[0] {
 		t.Fatalf("the setting is not used: %v", got)
+	}
+	// A toolboxd that cannot be read yet (an upgrade still copying it) is
+	// read again on the next release, not remembered as none.
+	late, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+	latePath := filepath.Join(t.TempDir(), "toolboxd")
+	late.cfg.ToolboxBinaryPath = latePath
+	if got := late.releaseAgents(); got != nil {
+		t.Fatalf("agents before the file exists = %v", got)
+	}
+	if err := os.WriteFile(latePath, []byte("the agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := late.releaseAgents(); len(got) != 1 || got[0] != "sha256:"+hex.EncodeToString(sum[:]) {
+		t.Fatalf("agents once the file is there = %v", got)
 	}
 }

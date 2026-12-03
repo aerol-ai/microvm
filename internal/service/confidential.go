@@ -10,6 +10,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -79,9 +80,16 @@ func (s *Service) confidentialKMS() bool {
 }
 
 // confidentialStopsOff reports whether sb is a confidential sandbox that
-// cannot stop or start: one on a node without KMS.
+// cannot stop or start: one on a node without KMS, or one made before its
+// node had KMS. That one has no AWS role (a create without KMS refuses
+// identity), so its disk key lives only in its guest as well: a stop would
+// lose it. The idle sweep and a fleet suspend leave it running instead of
+// failing on it every pass. Every row read carries its identity.
 func (s *Service) confidentialStopsOff(sb *models.Sandbox) bool {
-	return s.isConfidentialSandbox(sb) && !s.confidentialKMS()
+	if !s.isConfidentialSandbox(sb) {
+		return false
+	}
+	return !s.confidentialKMS() || sb.Identity == nil || strings.TrimSpace(sb.Identity.AWSRoleARN) == ""
 }
 
 // refuseConfidentialCreate is the create-time check for a confidential
@@ -182,17 +190,18 @@ func (s *Service) isConfidentialSandbox(sb *models.Sandbox) bool {
 }
 
 // refuseConfidentialChange refuses a call that would take id from status
-// from, a confidential sandbox on a node without KMS, to another: a stop
-// of a started one, a start of a stopped one. A call that changes nothing
-// (a retried stop of a stopped one) is left to its own path. The caller
-// holds the lifecycle lock. A row it cannot read is left to the call too,
-// which answers for it.
+// from, a confidential sandbox that cannot stop or start
+// (confidentialStopsOff), to another: a stop of a started one, a start of
+// a stopped one. A call that changes nothing (a retried stop of a stopped
+// one) is left to its own path. The caller holds the lifecycle lock. A row
+// it cannot read is left to the call too, which answers for it. A node
+// that is not confidential reads nothing.
 func (s *Service) refuseConfidentialChange(ctx context.Context, id string, from func(models.SandboxStatus) bool) error {
-	if s.confidentialKMS() {
+	if !s.firecrackerConfidential() {
 		return nil
 	}
 	sb, err := s.scopedGet(ctx, id)
-	if err != nil || !s.isConfidentialSandbox(sb) || !from(sb.Status) {
+	if err != nil || !s.confidentialStopsOff(sb) || !from(sb.Status) {
 		return nil
 	}
 	return errConfidentialStopStart
@@ -203,10 +212,10 @@ func (s *Service) refuseConfidentialPause(sb *models.Sandbox) error {
 	switch {
 	case !s.isConfidentialSandbox(sb):
 		return nil
-	case s.confidentialKMS():
-		return errConfidentialPause
+	case s.confidentialStopsOff(sb):
+		return errConfidentialStopStart
 	}
-	return errConfidentialStopStart
+	return errConfidentialPause
 }
 
 // refuseConfidentialLifecycleUpdate refuses a lifecycle update that would
@@ -238,12 +247,20 @@ func isNotStarted(status models.SandboxStatus) bool { return status != models.Sa
 // RefuseConfidentialCreate is the create-time check for a cluster create on
 // this node, before its secrets are sealed and sent to peers
 // (pkg/api/clustercreate): the answer the local create gives, earlier. It
-// reads the request and the node's mode only.
+// reads the request, the node's mode and its operator file only (the
+// sandbox ID is checked at the create, which knows it).
 func (s *Service) RefuseConfidentialCreate(req models.CreateSandboxRequest) error {
 	if !s.firecrackerCreate(&req) || !s.firecrackerConfidential() {
 		return nil
 	}
-	return refuseConfidentialCreate(&req, s.confidentialKMS())
+	kms := s.confidentialKMS()
+	if err := refuseConfidentialCreate(&req, kms); err != nil || !kms {
+		return err
+	}
+	if err := s.refuseConfidentialKMSCeiling(); err != nil {
+		return err
+	}
+	return s.refuseConfidentialKMSCreate(&req, "")
 }
 
 // firecrackerCreate reports whether req runs on Firecracker here, as
@@ -265,30 +282,44 @@ func (s *Service) firecrackerCreate(req *models.CreateSandboxRequest) bool {
 // boot on a node with SB_CONFIDENTIAL_KMS_KEY_ARN: STS and KMS in the key's
 // region (sts.<region>.amazonaws.com, kms.<region>.amazonaws.com;
 // plans/security-gaps-m1-m4.md §5.2 point 4). Without them the guest gets
-// no disk key and never boots. A policy that already lets them out is left
-// as it is: none, learn mode, or a deny list alone (its default is to let
-// out). An allow list, profiles, or a deny of every address gets the two
-// hosts added (as bare names, which the grammar opens on TCP 80 and 443;
-// it takes no 443-only form); block-all becomes an allow list of just
-// those two, which still denies everything else. They go in the inline
-// list before profiles expand, so the row and the API show them, a profile
-// change keeps them, and a failover replay adds them again as a no-op.
-// Whether the names resolve to the internet endpoints or to VPC endpoints
-// with private DNS is the operator's choice. A key ARN the config would
-// not take adds nothing: the boot then fails on its own.
+// no disk key and never boots.
+//
+// A policy with no restriction (none, or learn mode) is left as it is.
+// Any other gets the two hosts in its allow list: an allow list, profiles,
+// and a deny list, of every address or not. Block-all becomes an allow
+// list of just those two, which still denies everything else. A deny list
+// gets them too, though it lets them out by default: as names they go
+// through the egress gateway, where a name the policy allows is reached
+// even when its address is in a denied range. So a deny list, the
+// private-range default (SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT) included,
+// never cuts the guest off from its disk key. The cost: such a sandbox
+// needs the gateway, as any sandbox with a name in its policy does.
+//
+// They are bare names, which the grammar opens on TCP 80 and 443. It has
+// no 443-only form for a name: "host:443" is refused as the same thing as
+// the bare name, and the Firecracker driver takes no per-port rules. Port
+// 80 to these two names opens no other place: the gateway resolves the
+// name and dials it itself, so it reaches only the same AWS endpoints. The
+// guest itself uses only 443.
+//
+// They go in the inline list before profiles expand, so the row and the
+// API show them, a profile change keeps them, and a failover replay adds
+// them again as a no-op. Whether the names resolve to the internet
+// endpoints or to VPC endpoints with private DNS is the operator's choice;
+// VPC endpoints sit at private addresses, which the gateway reaches only
+// for names in the operator file's internal_zone. A key ARN the config
+// would not take adds nothing: the boot then fails on its own.
 func (s *Service) withConfidentialKMSEgress(req *models.CreateSandboxRequest) {
-	region, err := confidential.KeyRegion(strings.TrimSpace(s.cfg.ConfidentialKMSKeyARN))
-	if err != nil || req.NetworkEgressMode == models.NetworkEgressModeLearn {
+	hosts := s.confidentialKMSHosts()
+	if hosts == nil || req.NetworkEgressMode == models.NetworkEgressModeLearn {
 		return
 	}
-	k := confidential.KMS{Region: region}
-	hosts := []string{k.STSHost(), k.KMSHost()}
 	switch {
 	case req.NetworkBlockAll:
 		req.NetworkBlockAll = false
 		req.NetworkAllowOut, req.NetworkDenyOut = hosts, nil
 		return
-	case len(req.NetworkAllowOut) == 0 && len(req.EgressProfiles) == 0 && !deniesEveryAddress(req.NetworkDenyOut):
+	case len(req.NetworkAllowOut) == 0 && len(req.EgressProfiles) == 0 && len(req.NetworkDenyOut) == 0:
 		return
 	}
 	for _, h := range hosts {
@@ -298,12 +329,55 @@ func (s *Service) withConfidentialKMSEgress(req *models.CreateSandboxRequest) {
 	}
 }
 
-// deniesEveryAddress reports whether a deny list names the whole IPv4 or
-// IPv6 space: alone, that is block-all (egress_policy.go compileEgress);
-// with an allow list, it denies all but the list.
-func deniesEveryAddress(deny []string) bool {
-	return slices.ContainsFunc(deny, func(e string) bool {
-		e = strings.TrimSpace(e)
-		return e == "0.0.0.0/0" || e == "::/0"
-	})
+// confidentialKMSHosts are the STS and KMS names a KMS guest calls, or nil
+// for a key ARN the config would not take.
+func (s *Service) confidentialKMSHosts() []string {
+	region, err := confidential.KeyRegion(strings.TrimSpace(s.cfg.ConfidentialKMSKeyARN))
+	if err != nil {
+		return nil
+	}
+	k := confidential.KMS{Region: region}
+	return []string{k.STSHost(), k.KMSHost()}
 }
+
+// refuseConfidentialKMSCeiling refuses, up front, a KMS create whose guest
+// the operator's egress ceiling would keep from STS and KMS: every policy
+// under a ceiling, learn mode included, reaches only what the ceiling
+// covers, so the guest would wait for its disk key until the boot timed
+// out. A failover replay is not checked: a ceiling tightened since must
+// not strand a sandbox that already runs (applyEgressOperatorPolicy).
+func (s *Service) refuseConfidentialKMSCeiling() error {
+	op := s.egressOperator()
+	hosts := s.confidentialKMSHosts()
+	if op == nil || op.Ceiling() == nil || hosts == nil {
+		return nil
+	}
+	pol, err := egresspolicy.Compile(egresspolicy.Spec{AllowOut: hosts, MaxHostnames: egresspolicy.MaxUnionHostnames})
+	if err == nil {
+		err = op.Ceiling().Fits(pol)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: its guest calls %s for its disk key at every boot, and this deployment's egress ceiling does not let them out (%v); the operator must add them to ceiling.allow_out",
+			ErrConfidentialRefused, strings.Join(hosts, " and "), err)
+	}
+	return nil
+}
+
+// refuseConfidentialKMSCreate is the KMS part of a confidential create's
+// check, before the driver: what the guest needs that would otherwise fail
+// only inside its boot. The KMS settings it measures (PCR19) must be ones
+// the driver takes, and its sandbox ID is its STS session name, which STS
+// caps at 64 characters. id is "" when the caller does not know it yet.
+func (s *Service) refuseConfidentialKMSCreate(req *models.CreateSandboxRequest, id string) error {
+	if _, err := confidential.NewKMS(strings.TrimSpace(req.Identity.AWSRoleARN), s.cfg.ConfidentialKMSKeyARN, s.cfg.IdentityIssuerURL); err != nil {
+		return fmt.Errorf("%w: its guest's KMS settings: %v", ErrConfidentialRefused, err)
+	}
+	if len(id) > maxSTSSessionName {
+		return fmt.Errorf("%w: its sandbox ID names its guest's STS session, which takes at most %d characters; this one has %d",
+			ErrConfidentialRefused, maxSTSSessionName, len(id))
+	}
+	return nil
+}
+
+// maxSTSSessionName is STS's limit on a RoleSessionName.
+const maxSTSSessionName = 64

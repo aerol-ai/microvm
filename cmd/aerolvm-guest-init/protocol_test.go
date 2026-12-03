@@ -1064,10 +1064,13 @@ func TestAgentEnv(t *testing.T) {
 	if got := strings.Join(c.agentEnv(), " "); got != "HOME=/ TERM=linux "+agentPATH+" SB_TOOLBOX_PROFILE=sealed SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t" {
 		t.Fatalf("agentEnv = %s", got)
 	}
-	// With KMS the cloud identity's variables, from the measured role.
-	c.KMS = &bootKMS{RoleARN: "arn:aws:iam::111122223333:role/team-acme"}
+	// With KMS the cloud identity's variables, from the measured role, and
+	// the measured region with STS's regional endpoint, so an AWS SDK in
+	// the sandbox calls the endpoints the guest's egress keeps open.
+	c.KMS = &bootKMS{RoleARN: "arn:aws:iam::111122223333:role/team-acme", Region: "eu-west-1"}
 	want := "HOME=/ TERM=linux " + agentPATH + " SB_TOOLBOX_PROFILE=sealed AEROLVM_IDENTITY_TOKEN_FILE=/run/aerolvm/identity/token" +
-		" AWS_ROLE_ARN=arn:aws:iam::111122223333:role/team-acme AWS_WEB_IDENTITY_TOKEN_FILE=/run/aerolvm/identity/token SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t"
+		" AWS_ROLE_ARN=arn:aws:iam::111122223333:role/team-acme AWS_WEB_IDENTITY_TOKEN_FILE=/run/aerolvm/identity/token" +
+		" AWS_REGION=eu-west-1 AWS_STS_REGIONAL_ENDPOINTS=regional SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t"
 	if got := strings.Join(c.agentEnv(), " "); got != want {
 		t.Fatalf("agentEnv with KMS = %s", got)
 	}

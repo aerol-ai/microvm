@@ -284,7 +284,7 @@ func TestAWSClient(t *testing.T) {
 	}
 	in := map[string]any{"KeyId": keyARN, "NumberOfBytes": 64, "EncryptionContext": map[string]string{"sandbox": "sb-1", "purpose": "disk"},
 		"Recipient": kmsRecipient{AttestationDocument: []byte("doc"), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
-	ans, err := c.kms(creds, "GenerateDataKey", in)
+	ans, err := c.kms(creds, "GenerateDataKey", fixed(in))
 	if err != nil || ans.KeyID != keyARN || string(ans.CiphertextBlob) != "wrapped:sb-1" {
 		t.Fatalf("GenerateDataKey = %+v, %v", ans, err)
 	}
@@ -299,11 +299,11 @@ func TestAWSClient(t *testing.T) {
 	// Throttling and AWS's own faults are retried; the rest are not.
 	f.fail["kms"] = []awsError{{status: 400, code: "ThrottlingException", message: "slow down"}, {status: 500, code: "KMSInternalException"}}
 	creds, _ = c.assumeRole(role, "sb-1", "the.jwt.token")
-	if _, err := c.kms(creds, "GenerateDataKey", in); err != nil || len(slept) != 2 {
+	if _, err := c.kms(creds, "GenerateDataKey", fixed(in)); err != nil || len(slept) != 2 {
 		t.Fatalf("after two retryable failures: %v, slept %v", err, slept)
 	}
 	f.fail["kms"] = []awsError{{status: 400, code: "AccessDeniedException", message: "not allowed by the key policy"}}
-	if _, err := c.kms(creds, "Decrypt", in); err == nil || !strings.Contains(err.Error(), "KMS Decrypt: HTTP 400 AccessDeniedException: not allowed by the key policy") {
+	if _, err := c.kms(creds, "Decrypt", fixed(in)); err == nil || !strings.Contains(err.Error(), "KMS Decrypt: HTTP 400 AccessDeniedException: not allowed by the key policy") {
 		t.Fatalf("KMS denied = %v", err)
 	}
 	f.fail["sts"] = []awsError{{status: 403, code: "AccessDenied", message: "Not authorized to perform sts:AssumeRoleWithWebIdentity"}}
@@ -364,7 +364,7 @@ func TestAWSClientOddAnswers(t *testing.T) {
 	} {
 		// Every try gets it: an answer over the bound is retried.
 		f.odd["kms"] = slices.Repeat([]func(http.ResponseWriter){tc.odd}, awsTries)
-		if _, err := c.kms(creds, "GenerateDataKey", in); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := c.kms(creds, "GenerateDataKey", fixed(in)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v, want %q", name, err, tc.want)
 		}
 	}
@@ -373,14 +373,25 @@ func TestAWSClientOddAnswers(t *testing.T) {
 		w.Header().Set("Content-Length", "100")
 		io.WriteString(w, `{"KeyId":`)
 	}}
-	if ans, err := c.kms(creds, "GenerateDataKey", in); err != nil || ans.KeyID != keyARN || len(slept) != 1 {
+	if ans, err := c.kms(creds, "GenerateDataKey", fixed(in)); err != nil || ans.KeyID != keyARN || len(slept) != 1 {
 		t.Fatalf("after a cut answer: %+v, %v, slept %v", ans, err, slept)
 	}
-	if _, err := c.kms(creds, "Decrypt", map[string]any{"x": func() {}}); err == nil {
-		t.Error("an input JSON cannot hold was sent")
+	// A request that cannot be made is not tried again: nothing reached
+	// AWS, and a wait changes nothing.
+	slept = nil
+	if _, err := c.kms(creds, "Decrypt", fixed(map[string]any{"x": func() {}})); err == nil || len(slept) != 0 {
+		t.Errorf("an input JSON cannot hold: %v, slept %v", err, slept)
 	}
-	bad := newAWSClient("eu west-1", time.Now, func(time.Duration) {})
-	if _, err := bad.kms(creds, "Decrypt", in); err == nil || !strings.Contains(err.Error(), "KMS Decrypt") {
-		t.Errorf("a region that is no host name = %v", err)
+	if _, err := c.kms(creds, "Decrypt", func() (any, error) { return nil, errors.New("no document") }); err == nil ||
+		!strings.Contains(err.Error(), "KMS Decrypt: no document") || len(slept) != 0 {
+		t.Errorf("an input that could not be made: %v, slept %v", err, slept)
+	}
+	var bslept []time.Duration
+	bad := newAWSClient("eu west-1", time.Now, func(d time.Duration) { bslept = append(bslept, d) })
+	if _, err := bad.kms(creds, "Decrypt", fixed(in)); err == nil || !strings.Contains(err.Error(), "KMS Decrypt") || len(bslept) != 0 {
+		t.Errorf("a region that is no host name = %v, slept %v", err, bslept)
 	}
 }
+
+// fixed is a KMS input that is the same on every try.
+func fixed(v any) func() (any, error) { return func() (any, error) { return v, nil } }

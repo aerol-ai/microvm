@@ -10,10 +10,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -314,6 +316,106 @@ func TestSealedProfileRoutes(t *testing.T) {
 	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/files?path=/", nil))
 	if rr.Code == http.StatusForbidden {
 		t.Errorf("open: files refused")
+	}
+}
+
+// serveOn serves one fixed answer on addr until the test ends, and returns
+// its port.
+func serveOn(t *testing.T, addr, answer string) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, answer)
+	}))
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// proxyGet asks h for /proxy/<port>/ with port on the allowed list, as a
+// host that holds the toolbox token can set it.
+func proxyGet(t *testing.T, s *server, h http.Handler, port int) *httptest.ResponseRecorder {
+	t.Helper()
+	s.setAllowedPorts([]int{port})
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/proxy/"+strconv.Itoa(port)+"/", nil))
+	return rr
+}
+
+// A sealed agent's port proxy never reaches a listener bound to loopback
+// only: the host holds the toolbox token and sets the allowed ports, and
+// such a listener is the sandbox's own business. An open agent still dials
+// loopback, as any sandbox's does.
+func TestSealedProxyReachesNoLoopbackListener(t *testing.T) {
+	s := newDaytonaTestServer(t)
+	h := authedRoutes(s)
+	port := serveOn(t, "127.0.0.1:0", "loopback only")
+	withProfile(t, profileSealed)
+	// A guest with no address but loopback: refused, never loopback.
+	prev := guestAddrs
+	t.Cleanup(func() { guestAddrs = prev })
+	guestAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)}, &net.IPNet{IP: net.IPv6loopback, Mask: net.CIDRMask(128, 128)}}, nil
+	}
+	if rr := proxyGet(t, s, h, port); rr.Code != http.StatusBadGateway || strings.Contains(rr.Body.String(), "loopback only") {
+		t.Fatalf("sealed, no address of its own: the proxy answered %d %s", rr.Code, rr.Body)
+	}
+	guestAddrs = func() ([]net.Addr, error) { return nil, errors.New("no interfaces") }
+	if rr := proxyGet(t, s, h, port); rr.Code != http.StatusBadGateway {
+		t.Fatalf("sealed, interfaces unreadable: %d %s", rr.Code, rr.Body)
+	}
+	guestAddrs = prev
+	// With an address of its own, the proxy dials that and not loopback:
+	// the same port there answers. (A closed port there would do, but some
+	// hosts drop a SYN to one rather than refuse it.)
+	if own, err := sealedProxyHost(); err == nil {
+		serveOn(t, net.JoinHostPort(own, strconv.Itoa(port)), "own address")
+		if rr := proxyGet(t, s, h, port); rr.Code != http.StatusOK || rr.Body.String() != "own address" {
+			t.Fatalf("sealed: the proxy answered %d %s, want the guest's own address", rr.Code, rr.Body)
+		}
+	}
+	withProfile(t, profileOpen)
+	if rr := proxyGet(t, s, h, port); rr.Code != http.StatusOK || rr.Body.String() != "loopback only" {
+		t.Fatalf("open: %d %s", rr.Code, rr.Body)
+	}
+}
+
+// A sealed agent's port proxy still reaches what the sandbox serves on
+// every address, through the guest's own address.
+func TestSealedProxyReachesAListenerOnEveryAddress(t *testing.T) {
+	if _, err := sealedProxyHost(); err != nil {
+		t.Skipf("this machine has no address but loopback: %v", err)
+	}
+	s := newDaytonaTestServer(t)
+	h := authedRoutes(s)
+	port := serveOn(t, "0.0.0.0:0", "every address")
+	withProfile(t, profileSealed)
+	if rr := proxyGet(t, s, h, port); rr.Code != http.StatusOK || rr.Body.String() != "every address" {
+		t.Fatalf("sealed: %d %s", rr.Code, rr.Body)
+	}
+}
+
+// The proxy's address is never a loopback, unspecified or link-local one,
+// whatever the interfaces list first.
+func TestSealedProxyHost(t *testing.T) {
+	prev := guestAddrs
+	t.Cleanup(func() { guestAddrs = prev })
+	guestAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)},
+			&net.IPNet{IP: net.IPv4(169, 254, 1, 1), Mask: net.CIDRMask(16, 32)},
+			&net.IPNet{IP: net.ParseIP("fd00::2"), Mask: net.CIDRMask(64, 128)},
+			&net.IPAddr{IP: net.IPv4(10, 9, 9, 9)},
+			&net.IPNet{IP: net.IPv4(172, 16, 0, 2), Mask: net.CIDRMask(30, 32)},
+		}, nil
+	}
+	if got, err := sealedProxyHost(); err != nil || got != "172.16.0.2" {
+		t.Fatalf("sealedProxyHost = %q, %v", got, err)
 	}
 }
 

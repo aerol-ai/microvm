@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -30,7 +32,8 @@ import (
 //     it: no commands, files, sessions, terminals, processes, git or code
 //     interpreter. What stays is what the sandbox needs to be reached and
 //     to get its token: health and version, the port proxy to the
-//     sandbox's own servers, the allowed ports, and the attested token
+//     sandbox's own servers (on the guest's own address, never loopback:
+//     see sealedProxyHost), the allowed ports, and the attested token
 //     routes below. A customer's key policy that pins PCR17 to sealed
 //     releases its keys only to such a guest.
 //
@@ -70,6 +73,42 @@ func sealedRoute(r *http.Request) bool {
 		return true
 	}
 	return false
+}
+
+// The port proxy of a sealed agent. On any other sandbox /proxy/<port>
+// dials the port on 127.0.0.1. A sealed agent must not: the host holds the
+// toolbox token and sets the allowed ports (POST /admin/allowed-ports), so a
+// loopback dial would hand it what a program binds to 127.0.0.1 so that
+// nothing outside the guest reaches it. A sealed agent dials the guest's
+// own network address instead. The host reaches a listener there over the
+// TAP already, so the proxy gives it nothing new: what the sandbox serves
+// on every address stays reachable, a loopback-only listener does not, and
+// a program that trusts loopback callers never sees one. The address comes
+// from the interfaces, not from the agent's env (the host writes that), and
+// a loopback address is never taken, whatever interface carries it.
+
+// guestAddrs lists this machine's addresses; tests replace it.
+var guestAddrs = net.InterfaceAddrs
+
+// sealedProxyHost is the address a sealed agent's proxy dials: the first
+// IPv4 address that is not loopback, unspecified, link-local or multicast.
+func sealedProxyHost() (string, error) {
+	addrs, err := guestAddrs()
+	if err != nil {
+		return "", fmt.Errorf("the guest's addresses: %w", err)
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipn.IP.To4()
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+			continue
+		}
+		return ip.String(), nil
+	}
+	return "", errors.New("the guest has no network address of its own to reach the port on")
 }
 
 // errSealed is a route a sealed agent refuses; errPlaintextToken is a

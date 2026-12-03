@@ -369,7 +369,9 @@ const identityTokenFile = "/run/aerolvm/identity/token"
 
 // agentEnv is the agent's environment: a fixed home, terminal, PATH and
 // profile; with KMS, the cloud identity the cloud SDKs read, from what
-// PCR19 measured (the role, and the token file the agent keeps fresh); then
+// PCR19 measured (the role, the token file the agent keeps fresh, and the
+// region, with STS's regional endpoint, so an SDK calls the same STS and
+// KMS hosts the sandbox's egress keeps open, not the global STS); then
 // the host's variables (agentEnvKeys only, which name none of these),
 // sorted. The agent's children inherit it, so the sandbox's programs find
 // the role without the host handing them any env.
@@ -377,7 +379,8 @@ func (c bootConfig) agentEnv() []string {
 	env := []string{"HOME=/", "TERM=linux", agentPATH, agentProfileEnv + "=" + c.Profile}
 	if c.KMS != nil {
 		env = append(env, "AEROLVM_IDENTITY_TOKEN_FILE="+identityTokenFile,
-			"AWS_ROLE_ARN="+c.KMS.RoleARN, "AWS_WEB_IDENTITY_TOKEN_FILE="+identityTokenFile)
+			"AWS_ROLE_ARN="+c.KMS.RoleARN, "AWS_WEB_IDENTITY_TOKEN_FILE="+identityTokenFile,
+			"AWS_REGION="+c.KMS.Region, "AWS_STS_REGIONAL_ENDPOINTS=regional")
 	}
 	keys := make([]string, 0, len(c.AgentEnv))
 	for k := range c.AgentEnv {

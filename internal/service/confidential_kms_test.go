@@ -170,6 +170,12 @@ func TestConfidentialKMSCreate(t *testing.T) {
 	if got := rt.lastCreateReq; got.Identity == nil || got.Identity.AWSRoleARN != releaseRole || len(got.Env) != 0 {
 		t.Fatalf("the driver got identity %+v and env %v", got.Identity, got.Env)
 	}
+	// The guest boots behind the block-all (gateway mode): the driver lifts
+	// it for STS and KMS only when the gateway has the sandbox
+	// (TestConfidentialKMSCreateReachesSTSAndKMS).
+	if got := rt.lastCreateReq; !got.NetworkBlockAll || len(got.NetworkAllowOut) != 0 || len(got.NetworkDenyOut) != 0 {
+		t.Fatalf("the driver got block-all %v, allow %v, deny %v", got.NetworkBlockAll, got.NetworkAllowOut, got.NetworkDenyOut)
+	}
 	ctx := context.Background()
 	row, err := svc.store.Get(ctx, resp.ID)
 	if err != nil {
@@ -402,7 +408,11 @@ func TestWithConfidentialKMSEgress(t *testing.T) {
 	}{
 		{name: "no policy"},
 		{name: "learn mode", req: models.CreateSandboxRequest{NetworkEgressMode: models.NetworkEgressModeLearn}, learnMode: true},
-		{name: "a deny list alone", req: models.CreateSandboxRequest{NetworkDenyOut: []string{"10.0.0.0/8"}}, deny: []string{"10.0.0.0/8"}},
+		// A deny list lets the two out by default, but as names they pass
+		// the gateway even when their addresses are in a denied range.
+		{name: "a deny list alone", req: models.CreateSandboxRequest{NetworkDenyOut: []string{"10.0.0.0/8"}}, allow: kmsHosts, deny: []string{"10.0.0.0/8"}},
+		{name: "the private-range default", req: models.CreateSandboxRequest{NetworkDenyOut: privateDefaultDeny, NetworkAllowOut: []string{"10.0.0.2/32"}},
+			allow: plus("10.0.0.2/32"), deny: privateDefaultDeny},
 		{name: "block-all", req: models.CreateSandboxRequest{NetworkBlockAll: true, NetworkDenyOut: []string{"10.0.0.0/8"}}, allow: kmsHosts},
 		{name: "deny every IPv4 address", req: models.CreateSandboxRequest{NetworkDenyOut: []string{"0.0.0.0/0"}}, allow: kmsHosts, deny: []string{"0.0.0.0/0"}},
 		{name: "deny every IPv6 address", req: models.CreateSandboxRequest{NetworkDenyOut: []string{" ::/0"}}, allow: kmsHosts, deny: []string{" ::/0"}},
