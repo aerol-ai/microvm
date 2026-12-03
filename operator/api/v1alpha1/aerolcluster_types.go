@@ -183,6 +183,14 @@ type WorkerPoolSpec struct {
 	// Machine is the size of one machine; the worker pod asks for nearly
 	// all of it (§8.1).
 	Machine MachineSpec `json:"machine"`
+	// Quota is what one pod-mode worker of the pool may place (install
+	// mode pod, plans/security-gaps-m1-m4.md M4): the CPU and memory its
+	// sandbox pods may ask for in all, parked warm-pool pods included. A
+	// pod-mode worker runs no sandbox on its own machine, so it reports
+	// this as its capacity, and the cluster's scheduler finds the machines.
+	// Empty: one machine's worth (Machine). Ignored outside pod mode.
+	// +optional
+	Quota *QuotaSpec `json:"quota,omitempty"`
 	// MinWorkers is the floor, spread across the zones.
 	// +kubebuilder:validation:Minimum=0
 	MinWorkers int32 `json:"minWorkers"`
@@ -222,6 +230,14 @@ type WorkerPoolSpec struct {
 
 // MachineSpec is one machine's size.
 type MachineSpec struct {
+	// +kubebuilder:validation:Minimum=1
+	CPU int32 `json:"cpu"`
+	// +kubebuilder:validation:Minimum=1
+	MemoryGiB int32 `json:"memoryGiB"`
+}
+
+// QuotaSpec is one pod-mode worker's quota.
+type QuotaSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	CPU int32 `json:"cpu"`
 	// +kubebuilder:validation:Minimum=1

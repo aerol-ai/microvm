@@ -53,9 +53,13 @@ var (
 		Name: "aerolvm_operator_egress_floor_read_errors_total",
 		Help: "Passes that could not read the Kubernetes API server's addresses for the workers' deny floor; the workers keep the last ones (C24).",
 	})
+	sandboxPodsSwept = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "aerolvm_operator_sandbox_pods_swept_total",
+		Help: "Sandbox pods of pod-mode workers that left the cluster, deleted by the operator (M4).",
+	})
 )
 
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
-		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors)
+		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept)
 }

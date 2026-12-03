@@ -45,6 +45,15 @@ func TestParse(t *testing.T) {
 	if o, _ = parse([]string{"--namespace", "a", "--join-ca-file", "/x/ca.pem"}); o.joinCAFile != "/x/ca.pem" {
 		t.Fatalf("join-ca-file = %q", o.joinCAFile)
 	}
+	// The sandbox namespace (pod mode) is a namespace of its own.
+	if o, err = parse([]string{"--namespace", "a", "--worker-namespace", "b", "--sandbox-namespace", "c"}); err != nil || o.sandboxNamespace != "c" {
+		t.Fatalf("sandbox-namespace = %+v %v", o, err)
+	}
+	for _, ns := range []string{"a", "b"} {
+		if _, err := parse([]string{"--namespace", "a", "--worker-namespace", "b", "--sandbox-namespace", ns}); err == nil {
+			t.Fatalf("--sandbox-namespace %s, a namespace of the operator's, accepted", ns)
+		}
+	}
 	if s := newScheme(); !s.IsGroupRegistered("aerolvm.io") {
 		t.Fatal("scheme lacks the aerolvm.io group")
 	}
