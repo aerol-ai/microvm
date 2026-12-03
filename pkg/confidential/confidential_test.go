@@ -56,6 +56,10 @@ func TestKMS(t *testing.T) {
 	if err := k.Validate(); err == nil || !strings.Contains(err.Error(), "not the key's") {
 		t.Errorf("a region that is not the key's: %v", err)
 	}
+	// Validate on its own checks the key as well as the region.
+	if err := (KMS{Region: "eu-west-1", RoleARN: testRole, KeyARN: "alias/x", Issuer: testIss}).Validate(); !errors.Is(err, ErrInvalidKMS) {
+		t.Errorf("a key that is not an ARN: %v", err)
+	}
 }
 
 func TestMeasures(t *testing.T) {

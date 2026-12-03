@@ -6,8 +6,10 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -88,6 +90,29 @@ func TestSealRefuses(t *testing.T) {
 	}
 	if _, err := Seal(bytes.NewReader(nil), spki, []byte("s")); err == nil {
 		t.Error("Seal with no randomness succeeded")
+	}
+	// Randomness that runs out after the AES key, or after the RSA
+	// padding: no box either way, never one with a zero nonce.
+	for _, n := range []int{keyBytes, keyBytes + 32} {
+		r := bytes.NewReader(bytes.Repeat([]byte{7}, n))
+		if box, err := Seal(r, spki, []byte("s")); err == nil {
+			t.Errorf("Seal with %d random bytes = %d-byte box", n, len(box))
+		}
+	}
+}
+
+// A box whose wrapped key is not an AES-256 key is refused before any
+// decryption.
+func TestOpenRefusesAShortKey(t *testing.T) {
+	k, _ := newKey(t, 2048)
+	wrapped, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, &k.PublicKey, make([]byte, 16), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box := binary.BigEndian.AppendUint16([]byte(magic), uint16(len(wrapped)))
+	box = append(append(box, wrapped...), make([]byte, nonceSize+32)...)
+	if _, err := Open(k, box); !errors.Is(err, ErrBox) || !strings.Contains(err.Error(), "16-byte key") {
+		t.Fatalf("Open = %v", err)
 	}
 }
 
