@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -302,5 +303,76 @@ func TestARecordFromAnyServerWins(t *testing.T) {
 	}
 	if got, err := signingAgent(base, roleLess).FetchSigningKeys(ctx); err != nil || got.SinceUnixNano != 0 {
 		t.Fatalf("role-less servers, none ever proven: %+v %v", got, err)
+	}
+}
+
+// A confidential guest's two release calls go to a proven server only,
+// with the sandbox ID trimmed; a server's 410 (the role tag left the
+// allow list) reads as ErrIdentityRoleGone, and its 403 stays an error.
+func TestGuestReleaseCallsGoOnlyToProvenServers(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	var workerCalls atomic.Int32
+	worker := tokenForwardServer(t, ca, "wkr-other", JoinRoleWorker, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		workerCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(GuestReleaseNonceResponse{Nonce: []byte("from a worker")})
+	})).URL
+	var mu sync.Mutex
+	var got []string
+	var status atomic.Int32
+	status.Store(http.StatusOK)
+	server := tokenForwardServer(t, ca, "srv-1", JoinRoleServer, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req GuestReleaseRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		got = append(got, r.URL.Path+" "+req.SandboxID)
+		mu.Unlock()
+		if st := int(status.Load()); st != http.StatusOK {
+			http.Error(w, "refused", st)
+			return
+		}
+		switch r.URL.Path {
+		case PublicInternalGuestReleaseNoncePath:
+			_ = json.NewEncoder(w).Encode(GuestReleaseNonceResponse{Nonce: []byte("n")})
+		case PublicInternalGuestReleasePath:
+			_ = json.NewEncoder(w).Encode(GuestReleaseResponse{Sealed: []byte("box"), KeyID: "k1"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})).URL
+	ctx := context.Background()
+	other := Member{NodeID: "wkr-other", InternalURL: worker, Alive: true, Role: config.NodeRoleServer}
+	if _, err := signingAgent(base, other).GuestReleaseNonce(ctx, GuestReleaseNonceRequest{SandboxID: "sb-1"}); err == nil {
+		t.Fatal("a worker's certificate made a nonce")
+	}
+	a := signingAgent(base, other, Member{NodeID: "srv-1", InternalURL: server, Alive: true, Role: config.NodeRoleServer})
+	for i := 0; i < 10; i++ {
+		n, err := a.GuestReleaseNonce(ctx, GuestReleaseNonceRequest{SandboxID: " sb-1 "})
+		if err != nil || string(n.Nonce) != "n" {
+			t.Fatalf("nonce = %q, %v", n.Nonce, err)
+		}
+		rel, err := a.ReleaseGuestToken(ctx, GuestReleaseRequest{SandboxID: "sb-1\n", Nonce: []byte("n"), Document: []byte("d")})
+		if err != nil || string(rel.Sealed) != "box" || rel.KeyID != "k1" {
+			t.Fatalf("release = %+v, %v", rel, err)
+		}
+	}
+	if workerCalls.Load() != 0 {
+		t.Fatalf("%d release calls reached a worker", workerCalls.Load())
+	}
+	mu.Lock()
+	first := append([]string(nil), got[:2]...)
+	mu.Unlock()
+	if first[0] != PublicInternalGuestReleaseNoncePath+" sb-1" || first[1] != PublicInternalGuestReleasePath+" sb-1" {
+		t.Fatalf("the server saw %q", first)
+	}
+	status.Store(http.StatusGone)
+	if _, err := a.ReleaseGuestToken(ctx, GuestReleaseRequest{SandboxID: "sb-1"}); !errors.Is(err, ErrIdentityRoleGone) {
+		t.Fatalf("a 410 = %v", err)
+	}
+	status.Store(http.StatusForbidden)
+	if _, err := a.ReleaseGuestToken(ctx, GuestReleaseRequest{SandboxID: "sb-1"}); err == nil || errors.Is(err, ErrIdentityRoleGone) {
+		t.Fatalf("a 403 = %v", err)
+	}
+	if _, err := a.GuestReleaseNonce(ctx, GuestReleaseNonceRequest{SandboxID: "sb-1"}); err == nil {
+		t.Fatal("a refused nonce read as one")
 	}
 }
