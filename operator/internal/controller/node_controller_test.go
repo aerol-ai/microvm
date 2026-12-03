@@ -329,6 +329,13 @@ func TestNodeSwapsAgentOnItsTurn(t *testing.T) {
 	if err := g.cl.Update(context.Background(), cur); err != nil {
 		t.Fatal(err)
 	}
+	// First the new images onto the machine (prepull.go), the agent
+	// untouched meanwhile.
+	g.reconcile(n.Name)
+	if p = g.pod(testWorkerNS, n.Name); p.Spec.Containers[1].Image != "registry.example/aerol/aerolvm:v0.7.2" {
+		t.Fatal("swapped before the new image was on the machine")
+	}
+	g.pulled(testWorkerNS, n.Name)
 	g.reconcile(n.Name)
 	p = g.pod(testWorkerNS, n.Name)
 	if p.Spec.Containers[1].Image != "registry.example/aerol/aerolvm:v0.7.3" || p.Spec.Containers[2].Image != "registry.example/aerol/aerolvm-edge:v0.7.3" {
