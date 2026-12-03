@@ -584,7 +584,17 @@ func (s *Service) handleStartEvent(ctx context.Context, sandbox *models.Sandbox)
 // reapplyEgressOnStart puts the stored egress policy back on a container
 // that started (enforceEgressOnStart). A runtime without host rules is
 // refused only if the sandbox has a policy to enforce.
+//
+// A pod-mode sandbox's policy is the egress gateway's (egress_pod.go): its
+// start event follows a start the driver made, which attached the new pod's
+// address before its command ran (podStartGate). The event attaches it again
+// with the stored policy, which changes nothing when it holds. Refusing it
+// as a runtime with no host rules stopped every pod with egress rules the
+// moment its start event came in (found by the warm pool's kind proof).
 func (s *Service) reapplyEgressOnStart(ctx context.Context, rt runtime.Runtime, sandbox *models.Sandbox) error {
+	if isPodSandbox(sandbox) && s.podGateway() {
+		return s.enforcePodEgressOnStart(ctx, sandbox)
+	}
 	cr, ok := runtime.AsContainerRuntime(rt)
 	if !ok {
 		if !sandbox.NetworkBlockAll && len(sandbox.NetworkAllowOut) == 0 && len(sandbox.NetworkDenyOut) == 0 {

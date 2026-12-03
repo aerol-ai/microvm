@@ -12,6 +12,10 @@ type RefillConfig struct {
 	SpawnTimeout   time.Duration
 	IdleTTL        time.Duration
 	ParkShape      ParkShape
+	// ShapeOf, when set, is the shape a slot of key reserves: a pool whose
+	// keys carry the slot's size (pod mode's, kubepodpool) reserves what
+	// each slot really holds. Nil: every slot reserves ParkShape.
+	ShapeOf func(Key) ParkShape
 }
 
 // Run starts the refill loop until ctx is cancelled.
@@ -61,9 +65,13 @@ func (p *Pool) refillTick(parent context.Context, cfg RefillConfig, spawner Spaw
 	targets := p.ListTargets()
 	for _, key := range targets {
 		ks := key.KeyString()
+		shape := cfg.ParkShape
+		if cfg.ShapeOf != nil {
+			shape = cfg.ShapeOf(key)
+		}
 		budget := p.SpawnBudget(ks)
 		for i := 0; i < budget; i++ {
-			if gate != nil && !gate.CanPark(cfg.ParkShape) {
+			if gate != nil && !gate.CanPark(shape) {
 				return
 			}
 			slotID, err := NewSlotID()
@@ -72,7 +80,7 @@ func (p *Pool) refillTick(parent context.Context, cfg RefillConfig, spawner Spaw
 				break
 			}
 			if gate != nil {
-				if err := gate.ParkReservation(slotID, cfg.ParkShape); err != nil {
+				if err := gate.ParkReservation(slotID, shape); err != nil {
 					p.logger.Debug("docker pool refill: capacity refused park", "error", err)
 					break
 				}

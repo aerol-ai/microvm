@@ -36,6 +36,11 @@ const (
 	// sandbox's pod, so a start renders its lease fence again from the kept
 	// spec (sandboxRequestOf).
 	AnnotationFailover = "aerolvm.io/failover"
+	// LabelWarmPool is "true" on a pod the warm pool made (warm.go). A claim
+	// writes nothing to Kubernetes, so a claimed pod keeps it, and keeps
+	// its pool name: which sandbox it serves is this worker's own record
+	// (its kept spec), and the sandbox's container_id names the pod.
+	LabelWarmPool = "aerolvm.io/warm-pool"
 
 	componentSandbox = "sandbox"
 	managedByWorker  = "aerolvm-worker"
@@ -164,6 +169,15 @@ func pinnedImage(image, pin string) (string, error) {
 // and has proved itself (podlink.go). Every other create input is either
 // put in the pod or refused here: none is dropped.
 func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*Pod, error) {
+	return d.render(req, sandboxID, podName(sandboxID))
+}
+
+// render is renderPod for a pod named name. A sandboxID of "" renders a
+// parked pod of the warm pool (warm.go): the same pod a create of req
+// would get, but bound to no sandbox yet. toolboxd then takes the sandbox
+// ID from the adopt that claims it (it waits for one either way), and the
+// pod carries the warm-pool label instead of the sandbox ID annotation.
+func (d *Driver) render(req models.CreateSandboxRequest, sandboxID, name string) (*Pod, error) {
 	if req.GPUs != nil {
 		return nil, ErrGPUsNotSupported
 	}
@@ -206,12 +220,15 @@ func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*
 	// ENV (which a container spec's env overrides) cannot choose any of
 	// them; the worker CA and the identity token are read from fixed paths
 	// (podtrust), not named by env at all.
-	env := []EnvVar{
-		{Name: "SB_SANDBOX_ID", Value: sandboxID},
+	var env []EnvVar
+	if sandboxID != "" {
+		env = append(env, EnvVar{Name: "SB_SANDBOX_ID", Value: sandboxID})
+	}
+	env = append(env, []EnvVar{
 		{Name: "SB_POD_MODE", Value: "1"},
 		{Name: "SB_POD_WORKER", Value: d.cfg.WorkerID},
 		{Name: "SB_POD_ADOPT_PORT", Value: strconv.Itoa(d.cfg.AdoptPort)},
-	}
+	}...)
 	if d.cfg.ToolboxPort != defaultToolboxPort {
 		env = append(env, EnvVar{Name: "SB_TOOLBOX_PORT", Value: strconv.Itoa(d.cfg.ToolboxPort)})
 	}
@@ -220,27 +237,29 @@ func (d *Driver) renderPod(req models.CreateSandboxRequest, sandboxID string) (*
 		// lease its worker renews runs out.
 		env = append(env, EnvVar{Name: podtrust.LeaseEnv, Value: strconv.FormatInt(d.cfg.Lease.Milliseconds(), 10)})
 	}
-	annotations := map[string]string{
-		AnnotationSandboxID: sandboxID,
-		AnnotationRuntime:   runtimeName,
+	annotations := map[string]string{AnnotationRuntime: runtimeName}
+	labels := map[string]string{
+		LabelName:      "aerolvm",
+		LabelComponent: componentSandbox,
+		LabelManagedBy: managedByWorker,
+		LabelWorker:    d.cfg.WorkerID,
+	}
+	if sandboxID != "" {
+		annotations[AnnotationSandboxID] = sandboxID
+	} else {
+		labels[LabelWarmPool] = "true"
 	}
 	if req.ShouldRecreateOnFailover() {
 		annotations[AnnotationFailover] = models.FailoverPolicyRecreate
 	}
 
-	name := podName(sandboxID)
 	return &Pod{
 		APIVersion: "v1",
 		Kind:       "Pod",
 		Metadata: ObjectMeta{
-			Name:      name,
-			Namespace: d.cfg.Namespace,
-			Labels: map[string]string{
-				LabelName:      "aerolvm",
-				LabelComponent: componentSandbox,
-				LabelManagedBy: managedByWorker,
-				LabelWorker:    d.cfg.WorkerID,
-			},
+			Name:        name,
+			Namespace:   d.cfg.Namespace,
+			Labels:      labels,
 			Annotations: annotations,
 		},
 		Spec: PodSpec{

@@ -105,3 +105,12 @@ func NotifyAddressReady(ctx context.Context, ip string) error {
 	}
 	return nil
 }
+
+// ParkedAddress is a warm pool's parked sandbox, not yet any sandbox's, at
+// its address: pod mode's egress gateway holds each one shut, under ID, so
+// no stale entry ever covers it while it waits (internal/runtime/kubepod
+// warm.go).
+type ParkedAddress struct {
+	ID string
+	IP string
+}

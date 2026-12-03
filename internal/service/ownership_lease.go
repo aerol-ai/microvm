@@ -53,6 +53,9 @@ import (
 // lease/3 (5 s) with a lease/3 timeout, so the lease survives two consecutive
 // failed reads and needs three, spanning more than the whole lease, to run
 // out. A leader election (1-2 s with the raft defaults) costs at most one.
+// A pod-mode worker reads more often and retries a failed read at once,
+// because its fenced pods end for good when the lease runs out
+// (ownership_lease_pod.go).
 //
 // Only recreate-policy sandboxes are fenced: every other sandbox is orphaned
 // on owner death, never moved, so this node stays its only executor.
@@ -107,6 +110,16 @@ type ownershipLease struct {
 	// onRead runs after each read that proved the lease (OnOwnershipRead:
 	// in pod mode, the kubepod driver's renewal). Nil otherwise.
 	onRead func()
+
+	// starting counts, by sandbox ID, the failover.policy=recreate creates
+	// that passed their ownership check (requireOwnershipToStart) and have
+	// not ended yet. Their rows do not exist yet, so every read covers them
+	// too. Without them a node whose only recreate-policy sandbox was the
+	// one being made sent no read while the create ran, and its lease stood
+	// still: a pod-mode pod that took longer than a lease to start (a slow
+	// image pull) was refused its first grant as "this worker's own lease
+	// has run out" (review of #1546).
+	starting map[string]int
 }
 
 // OwnerLeaseVerdict is what the owner's last authoritative read says about a
@@ -222,7 +235,6 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 	s.ownership.started = true
 	s.ownership.mu.Unlock()
 	s.beginOwnershipLease(time.Now())
-	s.firstReadForPods(ctx)
 	// The moves a previous process took in but never started (N4).
 	// Independent of the fences below: it holds and starts the target's
 	// rows (movesIn), the fences hold the source's (moves).
@@ -237,9 +249,16 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 	// here, on a runtime the supervisor cannot freeze alone: their policy
 	// is turned off, retried every probe until the cluster takes it (V4).
 	s.startDisarmUnfencedRecreate(ctx, probe)
-	s.startPeriodic(ctx, probe, probe, func(c context.Context) {
-		_ = s.confirmOwnership(c, time.Now())
-	})
+	if s.podReads() {
+		// Pod mode: fenced pods end for good when the lease runs out, so
+		// they read more often and retry a failed read at once
+		// (ownership_lease_pod.go).
+		go s.runPodOwnershipReads(ctx)
+	} else {
+		s.startPeriodic(ctx, probe, probe, func(c context.Context) {
+			_ = s.confirmOwnership(c, time.Now())
+		})
+	}
 	s.startPeriodic(ctx, check, lease, func(c context.Context) {
 		s.enforceOwnershipLease(c, time.Now())
 	})
@@ -327,7 +346,9 @@ func (s *Service) confirmOwnership(ctx context.Context, sent time.Time) error {
 // create on an idle node, cut off from the servers, start on a lease the
 // leader never saw, while the leader recreated the sandbox elsewhere. Such
 // a node's lease runs out, which fences nothing until it has a
-// recreate-policy sandbox, and that sandbox's create reads first.
+// recreate-policy sandbox, and that sandbox's create reads first. While
+// that create runs, every read covers it (starting), so the lease moves
+// with each read the leader answers, not only once the row exists.
 func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...string) (map[string]cluster.Placement, error) {
 	if !s.ownershipLeaseApplies() {
 		return nil, nil
@@ -349,10 +370,22 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	}
 	c := s.Cluster()
 	ids := make([]string, 0, len(read)+len(extra))
-	for _, sb := range read {
-		ids = append(ids, sb.ID)
+	seen := make(map[string]bool, len(read)+len(extra))
+	add := func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
 	}
-	ids = append(ids, extra...)
+	for _, sb := range read {
+		add(sb.ID)
+	}
+	for _, id := range s.startingRecreates() {
+		add(id)
+	}
+	for _, id := range extra {
+		add(id)
+	}
 	// proven: a read went out and the leader answered it.
 	proven := len(ids) > 0
 	var placements map[string]cluster.Placement
@@ -506,11 +539,51 @@ func placementGivesStart(p cluster.Placement, ok bool, self, incarnation string)
 // about to reserve capacity and start its instance: called just before
 // admitCreate on every create path, so a refusal has nothing to roll back
 // and no executor ever ran. Only failover.policy=recreate creates.
-func (s *Service) requireOwnershipToStart(ctx context.Context, id, incarnation string, failover *models.Failover) error {
-	if failover == nil || !failover.ShouldRecreate() {
-		return nil
+//
+// On success the create is counted as starting until done is called (the
+// caller defers it, so it runs after the row is written or the create
+// failed): every lease read covers it meanwhile (readOwnership). done is
+// never nil.
+func (s *Service) requireOwnershipToStart(ctx context.Context, id, incarnation string, failover *models.Failover) (done func(), err error) {
+	if failover == nil || !failover.ShouldRecreate() || !s.ownershipLeaseApplies() {
+		return func() {}, nil
 	}
-	return s.requireFreshOwnership(ctx, id, incarnation)
+	if err := s.requireFreshOwnership(ctx, id, incarnation); err != nil {
+		return func() {}, err
+	}
+	return s.beginStartingRecreate(id), nil
+}
+
+// beginStartingRecreate counts a create of id as starting until the
+// returned func is called (once; later calls do nothing).
+func (s *Service) beginStartingRecreate(id string) func() {
+	s.ownership.mu.Lock()
+	if s.ownership.starting == nil {
+		s.ownership.starting = make(map[string]int)
+	}
+	s.ownership.starting[id]++
+	s.ownership.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.ownership.mu.Lock()
+			if s.ownership.starting[id]--; s.ownership.starting[id] <= 0 {
+				delete(s.ownership.starting, id)
+			}
+			s.ownership.mu.Unlock()
+		})
+	}
+}
+
+// startingRecreates is the IDs of the recreate-policy creates now starting.
+func (s *Service) startingRecreates() []string {
+	s.ownership.mu.Lock()
+	defer s.ownership.mu.Unlock()
+	out := make([]string, 0, len(s.ownership.starting))
+	for id := range s.ownership.starting {
+		out = append(out, id)
+	}
+	return out
 }
 
 // ownershipProven reports whether a placement proves this node still owns the
