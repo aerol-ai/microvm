@@ -8,7 +8,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -58,8 +62,17 @@ var (
 	sysInterfaces = net.Interfaces
 	sysChdir      = syscall.Chdir
 	sysChroot     = syscall.Chroot
-	sysExec       = syscall.Exec
+	sysExecveat   = execveat
 	sysRemove     = os.Remove
+	sysReadFile   = os.ReadFile
+	sysCommand    = exec.Command
+	sysStat       = os.Stat
+	sysMkdirAll   = os.MkdirAll
+	sysSleep      = time.Sleep
+	// dmIoctl is one device mapper ioctl on b; the tests read b.
+	dmIoctl = func(fd, cmd uintptr, b []byte) syscall.Errno {
+		return rawIoctl(fd, cmd, uintptr(unsafe.Pointer(&b[0])))
+	}
 	// netlinkRoute is the rtnetlink socket's protocol (NETLINK_ROUTE);
 	// the tests use another to see a refusal.
 	netlinkRoute = syscall.NETLINK_ROUTE
@@ -75,6 +88,40 @@ func rawConnect(fd int, sa *sockaddrVM) error {
 
 func rawIoctl(fd, req, arg uintptr) syscall.Errno {
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, arg)
+	return errno
+}
+
+// atEmptyPath is AT_EMPTY_PATH: execveat runs the file fd is open on.
+const atEmptyPath = 0x1000
+
+// nrExecveat is execveat's system call number. Package syscall's list for
+// amd64 (the Nitro guest's) is older than the call, so it is written here;
+// arm64 is where the tests also run.
+var nrExecveat = map[string]uintptr{"amd64": 322, "arm64": 281}[runtime.GOARCH]
+
+// execveat runs the file open at fd in place of this process
+// (execveat(fd, "", argv, env, AT_EMPTY_PATH), what fexecve does). The
+// package syscall has no call for it. The file is open close-on-exec, which
+// a static binary such as the agent does not mind: only a script would
+// need the file again by a name.
+func execveat(fd uintptr, argv, env []string) error {
+	empty, err := syscall.BytePtrFromString("")
+	if err != nil {
+		return err
+	}
+	argvp, err := syscall.SlicePtrFromStrings(argv)
+	if err != nil {
+		return err
+	}
+	envp, err := syscall.SlicePtrFromStrings(env)
+	if err != nil {
+		return err
+	}
+	if nrExecveat == 0 {
+		return syscall.ENOSYS
+	}
+	_, _, errno := syscall.RawSyscall6(nrExecveat, fd, uintptr(unsafe.Pointer(empty)),
+		uintptr(unsafe.Pointer(&argvp[0])), uintptr(unsafe.Pointer(&envp[0])), atEmptyPath, 0)
 	return errno
 }
 
@@ -168,6 +215,10 @@ func (s *linuxSystem) nsm(req []byte) ([]byte, error) {
 	defer f.Close()
 	nsmMu.Lock()
 	defer nsmMu.Unlock()
+	// An answer can hold a secret (GetRandom's bytes are the disk's key):
+	// none stays in these buffers after the call.
+	defer clear(nsmResp[:])
+	defer clear(nsmReq[:])
 	n := copy(nsmReq[:], req)
 	nsmArgs = nsmRaw{
 		request:  nsmIovec{addr: uint64(uintptr(unsafe.Pointer(&nsmReq[0]))), len: uint64(n)},
@@ -222,6 +273,105 @@ func (s *linuxSystem) netlink(req []byte) ([]byte, error) {
 	return buf[:n], nil
 }
 
+func (s *linuxSystem) openDrive(device string) (io.ReadCloser, error) {
+	return sysOpenFile("/dev/"+device, os.O_RDONLY|syscall.O_CLOEXEC, 0)
+}
+
+// diskSectors reads the drive's size from sysfs, in 512-byte sectors.
+func (s *linuxSystem) diskSectors(device string) (uint64, error) {
+	raw, err := sysReadFile("/sys/block/" + device + "/size")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+}
+
+// cryptDisk creates the dm-crypt mapping over /dev/<device>: create the
+// device, load its table, resume it (which makes the table live). The
+// table holds the key in hex; both buffers are wiped once the kernel has
+// them. A failure after the create removes the device again.
+func (s *linuxSystem) cryptDisk(device string, sectors uint64, key []byte) (string, error) {
+	target, err := cryptTarget(device, sectors, key)
+	if err != nil {
+		return "", err
+	}
+	ctl, err := sysOpenFile("/dev/mapper/control", os.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer ctl.Close()
+	call := func(cmd uintptr, b []byte) error {
+		if errno := dmIoctl(ctl.Fd(), cmd, b); errno != 0 {
+			return errno
+		}
+		return nil
+	}
+	create, err := dmBuffer(cryptName, nil)
+	if err != nil {
+		return "", err
+	}
+	if err := call(dmDevCreate, create); err != nil {
+		return "", fmt.Errorf("create %s: %w", cryptName, err)
+	}
+	name, err := dmDevice(create)
+	if err == nil {
+		var table []byte
+		table, err = dmBuffer(cryptName, target)
+		if err == nil {
+			err = call(dmTableLoad, table)
+			clear(table)
+			if err != nil {
+				err = fmt.Errorf("load the table: %w", err)
+			}
+		}
+	}
+	clear(target.params)
+	if err == nil {
+		var resume []byte
+		if resume, err = dmBuffer(cryptName, nil); err == nil {
+			if err = call(dmDevSuspend, resume); err != nil {
+				err = fmt.Errorf("resume: %w", err)
+			}
+		}
+	}
+	if err != nil {
+		if remove, rerr := dmBuffer(cryptName, nil); rerr == nil {
+			_ = call(dmDevRemove, remove)
+		}
+		return "", err
+	}
+	// devtmpfs makes the node as the kernel adds the disk.
+	for try := 0; ; try++ {
+		if _, err := sysStat("/dev/" + name); err == nil {
+			return name, nil
+		} else if try == waitTries {
+			return "", fmt.Errorf("no /dev/%s: %w", name, err)
+		}
+		sysSleep(waitStep)
+	}
+}
+
+// The initrd's mke2fs (packaging/guest-initrd build.sh guest_mkfs_files),
+// run through the loader with the library folder named: the initrd has no
+// ld.so.cache.
+const (
+	mkfsLoader = "/lib/ld-linux-x86-64.so.2"
+	mkfsLibs   = "/lib"
+	mkfsBinary = "/sbin/mke2fs"
+	mkfsConf   = "/etc/mke2fs.conf"
+)
+
+// mkfs makes ext4 on /dev/<device>, with no blocks reserved for root, no
+// discards (dm-crypt passes none) and the inode tables and journal zeroed
+// later by the kernel, so the format takes a moment whatever the size.
+func (s *linuxSystem) mkfs(device string) error {
+	cmd := sysCommand(mkfsLoader, "--library-path", mkfsLibs, mkfsBinary, "-t", "ext4", "-q", "-F", "-m", "0",
+		"-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", "/dev/"+device)
+	cmd.Env = []string{"MKE2FS_CONFFILE=" + mkfsConf, "PATH=/sbin"}
+	cmd.Stdout, cmd.Stderr = s.log, s.log
+	return cmd.Run()
+}
+
 func (s *linuxSystem) mountRoot(device string) error {
 	if err := os.Mkdir(newRoot, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
@@ -229,39 +379,23 @@ func (s *linuxSystem) mountRoot(device string) error {
 	return sysMount("/dev/"+device, newRoot, "ext4", 0, "")
 }
 
-// writeFile replaces path under newRoot. The old file goes first and the
-// new one is made exclusively, without following a symbolic link: the
-// image's own /etc could hold one by that name.
-func (s *linuxSystem) writeFile(path string, data []byte, perm os.FileMode) error {
-	full := filepath.Join(newRoot, path)
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return err
-	}
-	if err := sysRemove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	f, err := sysOpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(data)
-	if err := f.Chmod(perm); werr == nil {
-		werr = err
-	}
-	if err := f.Close(); werr == nil {
-		werr = err
-	}
-	return werr
-}
-
 // switchRoot is what switch_root does from an initramfs: /dev moves to the
-// sandbox's root (the kernel mounts it there itself when it mounts a root=
-// disk), /proc and /sys go (its init mounts its own), the init's file is
-// removed to give its memory back, and the new root moves over /.
+// sandbox's root, /proc and /sys go, the initramfs's own files are removed
+// to give their memory back, and the new root moves over /. Then it mounts
+// what the agent needs there, as toolboxd-init does on any other
+// Firecracker guest: /proc, /sys, a /tmp and /dev/pts for terminals (the
+// options runc uses; gid 5 is "tty"). Those mounts are best effort, as
+// there.
 func (s *linuxSystem) switchRoot() error {
+	// prepare made dev a real folder (mountPoints): a symbolic link the
+	// image put there would move /dev wherever it points.
 	dev := filepath.Join(newRoot, "dev")
-	if err := os.MkdirAll(dev, 0o755); err != nil {
-		return err
+	fi, err := os.Lstat(dev)
+	if err == nil && !fi.IsDir() {
+		err = errors.New("not a folder")
+	}
+	if err != nil {
+		return fmt.Errorf("the new root's dev: %w", err)
 	}
 	if err := sysMount("/dev", dev, "", syscall.MS_MOVE, ""); err != nil {
 		return fmt.Errorf("move /dev: %w", err)
@@ -269,7 +403,9 @@ func (s *linuxSystem) switchRoot() error {
 	for _, m := range []string{"/proc", "/sys"} {
 		_ = sysUnmount(m, syscall.MNT_DETACH)
 	}
-	_ = sysRemove("/init")
+	for _, f := range initrdFiles {
+		_ = sysRemove(f)
+	}
 	if err := sysChdir(newRoot); err != nil {
 		return err
 	}
@@ -279,9 +415,27 @@ func (s *linuxSystem) switchRoot() error {
 	if err := sysChroot("."); err != nil {
 		return err
 	}
-	return sysChdir("/")
+	if err := sysChdir("/"); err != nil {
+		return err
+	}
+	for _, m := range []struct{ source, target, fstype, data string }{
+		{"proc", "/proc", "proc", ""},
+		{"sys", "/sys", "sysfs", ""},
+		{"tmp", "/tmp", "tmpfs", ""},
+		{"devpts", "/dev/pts", "devpts", "newinstance,ptmxmode=0666,mode=0620,gid=5"},
+	} {
+		_ = sysMkdirAll(m.target, 0o755)
+		_ = sysMount(m.source, m.target, m.fstype, 0, m.data)
+	}
+	return nil
 }
 
-func (s *linuxSystem) exec(path string, argv, env []string) error {
-	return sysExec(path, argv, env)
+// initrdFiles are the initramfs's files, removed before the switch: once
+// the new root covers them nothing could reach them, but their memory
+// would stay taken.
+var initrdFiles = []string{"/init", mkfsBinary, mkfsConf, "/etc/mtab", mkfsLoader,
+	"/lib/libext2fs.so.2", "/lib/libe2p.so.2", "/lib/libcom_err.so.2", "/lib/libblkid.so.1", "/lib/libuuid.so.1", "/lib/libc.so.6"}
+
+func (s *linuxSystem) exec(agent *os.File, argv, env []string) error {
+	return sysExecveat(agent.Fd(), argv, env)
 }

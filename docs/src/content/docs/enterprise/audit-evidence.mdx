@@ -51,7 +51,7 @@ A SIEM (security information and event management system) is where many companie
 | `auth_denied` | A refused credential (`401`), at most one per source address per minute. The first refusal is written at once. The rest of that minute are written as one record when the minute ends, describing the last of them. `dropped` counts the others it stands for. |
 | `identity_config` | The identity file changed on this server: the old and new file hash, and the role rules and deny entries added and removed |
 | `api_flood_mode` | The server switched how it limits a flood of `api` records |
-| `guest_attestation` | A confidential Nitro sandbox booted, on create or on start. `result` says whether the attestation document its guest gave passed every check sandboxd makes. `reason` is `verified`, or the check that failed: `pcr`, `nonce`, `timestamp`, `root`, `chain`, `certificate_dates`, `signature`, `digest`, `debug_mode`, `malformed` or `nsm_error`, or `measure_mismatch`, `no_document` or `guest_failed` when the guest never gave a good document. |
+| `guest_attestation` | A confidential Nitro sandbox booted (on create; it cannot stop and start yet). `result` says whether the attestation document its guest gave passed every check sandboxd makes. `reason` is `verified`, or the check that failed: `pcr`, `nonce`, `timestamp`, `root`, `chain`, `certificate_dates`, `signature`, `digest`, `debug_mode`, `malformed` or `nsm_error`, or `measure_mismatch`, `no_document` or `guest_failed` when the guest never gave a good document. |
 | `gap` | Records had to be skipped. The marker carries the count. |
 | `retention_checkpoint` | Old records were removed after the retention period |
 

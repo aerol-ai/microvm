@@ -73,6 +73,16 @@ func errNitroUnsupported(op string) error {
 		models.RuntimeFirecrackerNitro, op, models.ErrRuntimeNotImplemented)
 }
 
+// errConfidentialStop is a stop or a start of a confidential sandbox. Its
+// disk is encrypted with a key that lives only in the guest (nitro_guest.go),
+// so a stopped VM's disk could never be opened again, and a start would
+// make a new, empty one: until the key is wrapped by KMS (eng review D19),
+// a confidential sandbox runs until it is deleted. The service refuses the
+// call first with a 409 (internal/service confidential.go); this is the
+// driver's own floor.
+var errConfidentialStop = fmt.Errorf("a confidential sandbox cannot stop or start yet: its disk's key lives only in the guest, so a stopped disk could not be opened again; delete it instead: %w",
+	models.ErrRuntimeNotImplemented)
+
 // errNitroNotYet is the answer to an operation a Nitro VM could do but this
 // build does not yet: a disk snapshot (its export boots a helper VM the
 // KVM way).
@@ -172,6 +182,9 @@ var errNitroStartNeedsEnv = fmt.Errorf("runtime %q: a start must carry the sandb
 func (d *Driver) stopNitro(ctx context.Context, sandboxID string) error {
 	if err := validateSandboxID(sandboxID); err != nil {
 		return fmt.Errorf("firecracker runtime: stop: %w", err)
+	}
+	if d.confidential() {
+		return fmt.Errorf("firecracker runtime: stop %s: %w", sandboxID, errConfidentialStop)
 	}
 	if _, err := d.sandboxSnapshotBase(); err != nil {
 		return err
@@ -323,13 +336,8 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	if !manifest.Cold || manifest.VcpuCount < 1 || manifest.MemSizeMib < 1 {
 		return nil, fmt.Errorf("firecracker runtime: start %s: it was not stopped by a Nitro node (no kept disk and VM shape); destroy it and create a new one", sandboxID)
 	}
-	if err := d.checkConfidential(); err != nil {
-		return nil, err
-	}
-	// A confidential start measures what the create did; a VM stopped
-	// before it booted the measured guest has nothing to measure.
-	if d.confidential() && manifest.GuestMeasure == nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: it was stopped before this node booted the measured guest, so there is nothing to measure it by; destroy it and create a new one", sandboxID)
+	if d.confidential() {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, errConfidentialStop)
 	}
 	_, _, _, keptRootfs, keptOverlay, _ := d.sandboxSnapshotPaths(sandboxID)
 	if _, err := os.Stat(keptRootfs); err != nil {
@@ -411,13 +419,6 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	if err := d.configureVMM(ctx, client, shape, rootfsPath, slot, overlayPath); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
-	var measured *measuredBoot
-	if manifest.GuestMeasure != nil {
-		if measured, err = d.prepareMeasuredBoot(*manifest.GuestMeasure, slot, toolboxToken, handle.RunDir()); err != nil {
-			return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
-		}
-		defer measured.close()
-	}
 	if err := client.Action(ctx, firecracker.Action{ActionType: firecracker.ActionInstanceStart}); err != nil {
 		if full := d.nitroOutOfResources(sandboxID, err); full != nil {
 			return nil, full
@@ -426,9 +427,6 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	}
 	if err := shareSockets(ctx, handle); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: share the VM's sockets: %w", sandboxID, err)
-	}
-	if err := measured.finish(ctx); err != nil {
-		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	vsockPath := filepath.Join(handle.RunDir(), hostVsockUDSName)
 	if err := d.vsockHandshake(ctx, vsockPath, slot.VsockCID); err != nil {
@@ -450,9 +448,6 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 	}
 	d.scheduleToolboxTCPProbe("start", sandboxID, slot, false)
-	if measured != nil {
-		d.setGuestMeasure(sandboxID, measured.measure)
-	}
 	d.register(sandboxID, client, handle, slot.VsockCID, true, d.hostNestedVirt())
 	tapCommitted = true
 	committed = true

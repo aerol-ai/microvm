@@ -48,6 +48,9 @@ import urllib.request
 import spb_attest
 
 D = "/opt/spb"
+# The protocol the measured guest's init speaks (cmd/aerolvm-guest-init
+# protocol.go protocolVersion; integration-tests/safety keeps them equal).
+GUEST_INIT_PROTOCOL = 3
 KERNEL = "nitro-bzImage"
 EIF = "nitro-guest.eif"
 PCRS = os.path.join(D, "nitro-guest.pcrs.json")
@@ -407,7 +410,7 @@ def eif_attest(a, k):
     r = _common()
     want = _load_pcrs()
     r["want_pcrs"] = {n: (want or {}).get(n) for n in ("PCR0", "PCR1", "PCR2", "PCR6")}
-    r["want_hello"] = "AEROLVM-GUEST-INIT 2 %s" % r["want_release"]
+    r["want_hello"] = "AEROLVM-GUEST-INIT %d %s" % (GUEST_INIT_PROTOCOL, r["want_release"])
     k.say("eif-attest: the measured guest, booted as putEnclave boots it; PCR0 must be %s" % (r["want_pcrs"]["PCR0"] or "?")[:24])
     nonce = os.urandom(32)
     vm = eif_vm(k)

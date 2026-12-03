@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/runtime/resolvconf"
@@ -184,6 +185,18 @@ func toolboxNetworkEnv(slot *TapSlot) string {
 		shellSingleQuote(cfg.Netmask),
 		cfg.PrefixLen,
 	)
+}
+
+// toolboxEnvVars is toolboxEnvFile's variables as a map: the measured
+// guest's init starts the agent with them itself, with no shell to source
+// a file (nitro_guest.go).
+func toolboxEnvVars(toolboxToken string, slot *TapSlot) map[string]string {
+	env := map[string]string{"SB_TOOLBOX_TOKEN": toolboxToken, "SB_TOOLBOX_PORT": strconv.Itoa(guestToolboxPort)}
+	if cfg, ok := guestNetworkConfig(slot); ok {
+		env["SB_TOOLBOX_GUEST_IP"], env["SB_TOOLBOX_GATEWAY_IP"] = cfg.GuestIP, cfg.GatewayIP
+		env["SB_TOOLBOX_NETMASK"], env["SB_TOOLBOX_PREFIX_LEN"] = cfg.Netmask, strconv.Itoa(cfg.PrefixLen)
+	}
+	return env
 }
 
 func toolboxNetworkPayload(slot *TapSlot) map[string]any {

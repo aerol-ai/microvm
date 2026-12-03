@@ -2407,6 +2407,19 @@ func (a *firecrackerRootfsAdapter) Build(ctx context.Context, req fcruntime.Root
 	return fcruntime.NewRootfsResult(res.RootfsPath, res.StagingDir, res.SizeBytes, res.CleanupDir), nil
 }
 
+// BuildImageDrive is the confidential VM's image drive
+// (fcruntime.ImageDriveBuilder): the OCI builder pulls the image by digest
+// and writes it with the agent as one tar.
+func (a *firecrackerRootfsAdapter) BuildImageDrive(ctx context.Context, req fcruntime.ImageDriveRequest) (*fcruntime.ImageDrive, error) {
+	d, err := a.inner.BuildImageDrive(ctx, oci.ImageDriveRequest{
+		ImageRef: req.ImageRef, Digest: req.Digest, Auth: req.Auth, AgentPath: req.AgentPath, OutPath: req.OutPath,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &fcruntime.ImageDrive{SizeBytes: d.SizeBytes, Agent: d.Agent}, nil
+}
+
 // firecrackerTapHostAdapter wraps *tap.Host so it satisfies
 // fcruntime.TapHost. Translates between the package-local Slot and
 // the runtime-package mirror. Same shape as firecrackerPoolAdapter.
