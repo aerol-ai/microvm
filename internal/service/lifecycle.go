@@ -122,6 +122,9 @@ func (s *Service) ApplyLifecyclePatch(ctx context.Context, id string, patch func
 	if err := validateLifecycleRuntime(desired, s.sandboxRuntime(sandbox)); err != nil {
 		return nil, false, err
 	}
+	if err := s.refuseConfidentialLifecycleUpdate(sandbox, desired); err != nil {
+		return nil, false, err
+	}
 	return s.writeLifecycleLocked(ctx, id, desired, sandbox)
 }
 

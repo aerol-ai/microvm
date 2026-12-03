@@ -35,7 +35,9 @@ var _ controlplane.FleetController = (*Service)(nil)
 // so repeated calls do not thrash. Errors are collected and returned joined so
 // the enforcement loop retries the whole owner next tick; the marker-then-stop
 // order means a stop that fails still leaves the sandbox marked and running,
-// and the retry re-attempts it.
+// and the retry re-attempts it. A confidential sandbox is left running and
+// unmarked: it cannot stop (confidential.go), so a stop would fail on every
+// tick. The log line counts it, so the operator sees what the suspend left.
 func (s *Service) StopByOwner(ctx context.Context, ownerRef string) error {
 	ctx = withAuditSubsystem(ctx, auditSubsystemFleet)
 	sandboxes, err := s.store.ListByOwner(ctx, ownerRef)
@@ -43,11 +45,15 @@ func (s *Service) StopByOwner(ctx context.Context, ownerRef string) error {
 		return err
 	}
 	var errs []error
-	stopped := 0
+	stopped, confidential := 0, 0
 	for _, sb := range sandboxes {
 		// A sandbox waiting for a restart on failure is about to run again,
 		// so it is suspended too: its stop cancels the restart.
 		if sb == nil || (sb.Status != models.SandboxStatusStarted && !restartPending(sb)) {
+			continue
+		}
+		if s.isConfidentialSandbox(sb) {
+			confidential++
 			continue
 		}
 		err := s.store.SetFleetSuspended(ctx, sb.ID, true)
@@ -67,8 +73,8 @@ func (s *Service) StopByOwner(ctx context.Context, ownerRef string) error {
 		}
 		stopped++
 	}
-	if stopped > 0 {
-		s.logger.Info("audit fleet suspend", "owner_ref", ownerRef, "stopped", stopped)
+	if stopped > 0 || confidential > 0 {
+		s.logger.Info("audit fleet suspend", "owner_ref", ownerRef, "stopped", stopped, "left_running_confidential", confidential)
 	}
 	return errors.Join(errs...)
 }

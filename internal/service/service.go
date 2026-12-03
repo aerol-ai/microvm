@@ -5596,6 +5596,9 @@ func (s *Service) UpdateLifecycle(ctx context.Context, id string, l models.Lifec
 	if err := validateLifecycleRuntime(l, s.sandboxRuntime(priorSandbox)); err != nil {
 		return nil, err
 	}
+	if err := s.refuseConfidentialLifecycleUpdate(priorSandbox, l); err != nil {
+		return nil, err
+	}
 	updated, _, err := s.writeLifecycleLocked(ctx, id, l, priorSandbox)
 	return updated, err
 }
@@ -7931,7 +7934,7 @@ func (s *Service) runLifecycleSweep(ctx context.Context) {
 			s.ensureRestartArmed(sandbox)
 		}
 		floor := s.activityFloorFor(sandbox, netstatsFallback)
-		if action, _ := lifecycleDecision(sandbox, now, globalIdle, floor); action != lifecycleNone {
+		if action, _ := s.sweepDecision(sandbox, now, globalIdle, floor); action != lifecycleNone {
 			due = append(due, sandbox.ID)
 		}
 	}
@@ -7978,7 +7981,7 @@ func (s *Service) runLifecycleAction(ctx context.Context, id string, now time.Ti
 	if s.OwnershipFenced(id) {
 		return nil
 	}
-	action, reason := lifecycleDecision(sandbox, now, globalIdle, s.activityFloorFor(sandbox, netstatsFallback))
+	action, reason := s.sweepDecision(sandbox, now, globalIdle, s.activityFloorFor(sandbox, netstatsFallback))
 	switch action {
 	case lifecycleDestroy:
 		done := s.beginSystemActionReason(ctx, id, systemActionAutoDelete, reason)

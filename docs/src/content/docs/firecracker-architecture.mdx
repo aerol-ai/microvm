@@ -447,16 +447,18 @@ The host never builds a confidential sandbox's disk. It gives the guest two driv
 The guest's first program then builds the sandbox:
 
 1. It makes a disk key from the Nitro Security Module's random source. It sets up `dm-crypt` (`aes-xts-plain64`) on the empty disk with that key, and formats it as ext4. The key goes to the guest's kernel and never leaves the guest.
-2. It reads the image drive once, from start to end. The index (or the manifest) must have the digest the create named. The config and every layer must have the size and SHA-256 their parent names. A layer is checked while it is unpacked, and any mismatch fails the boot. Nothing from the drive is trusted before its digest is checked, and the drive is read only once, so the machine cannot change it between a check and a use.
+2. It reads the image drive once, from start to end. The index (or the manifest) must have the digest the create named. The config and every layer must have the size and SHA-256 their parent names. A document that could be read both as an index and as a manifest is refused, so one digest names one image. A layer is hashed while it is unpacked, so its files are on the disk before its check ends. If the check fails, the boot fails before any of those files runs, and the disk is lost with its key. The drive is read only once, so the machine cannot change it between a check and a use.
 3. It unpacks each layer onto the encrypted disk, with the image's whiteouts. No file name, symbolic link or hard link in a layer can land outside the sandbox's root. Device files in layers are skipped.
-4. It writes the agent, which comes last on the drive, so no layer can replace it. Then it measures PCR16 with the digest and the agent's SHA-256, and starts the agent itself as the sandbox's first program. No file from the image runs before the agent, not even its shell.
+4. It writes the agent, which comes last on the drive, so no layer can replace it. Then it measures PCR16 with the digest and the agent's SHA-256, and starts the agent itself as the sandbox's first program. It starts the file it wrote through the file it keeps open, not by its path, so no link in the image can make it start another file. No file from the image runs before the agent, not even its shell.
+
+From the host, the guest takes only the agent's own settings (its token, port and network address) and a `resolv.conf` of `nameserver`, `search` and `options` lines. It refuses anything else, such as a variable that would change what the agent loads.
 
 So the machine sees only ciphertext on the sandbox's disk, and PCR16 says exactly which image and which agent the guest checked.
 
 Some rules follow from this:
 
 - **The image must be named by its digest** (`repo@sha256:…`). A tag, a local image or a snapshot image is refused with `400`, because the guest checks the drive against that digest.
-- **Only gzip and plain tar layers.** An image with `zstd` layers is refused at boot.
+- **Only gzip and plain tar layers.** An image with `zstd` layers is refused before the VM boots.
 - **One disk.** `overlay_size_gb` is refused.
 - **A create takes longer.** The guest unpacks the image itself, so a create waits for that work, which grows with the image's size. sandboxd waits up to one minute, plus one second for every 2 MiB of the image, and at most 30 minutes.
 
@@ -476,7 +478,9 @@ The hardware hides a confidential VM's memory from the machine it runs on. But s
 | TLS inspection | The egress gateway on the machine would decrypt the sandbox's traffic. |
 | Credential injection | The gateway would hold the secret and add it to the sandbox's requests. |
 | Stop, pause, start and resume | The disk's key lives only in the running guest, so a stopped disk could never be opened again. |
-| `stop_if_idle_for`, `stop_at_age`, `serverless`, `restart_on_failure` | Each stops or starts the sandbox. Destroy timers work as usual, and the server's default idle stop does not apply. |
+| `stop_if_idle_for`, `stop_at_age`, `serverless`, `restart_on_failure` | Each stops or starts the sandbox. They are refused at create and in a later lifecycle update, including the Daytona auto-stop and the E2B pause-on-timeout timers. Destroy timers work as usual, and the server's default idle stop never stops a confidential sandbox. |
+
+A confidential sandbox also does not move to another node when its node is taken out of service, because a move stops it. Delete it, or let its destroy timers end it.
 
 The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. The secret features stay refused until secrets can reach the guest encrypted to a key that only the verified guest holds.
 

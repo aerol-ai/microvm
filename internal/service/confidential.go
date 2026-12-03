@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -37,11 +38,14 @@ import (
 // its disk with a key that lives only in the guest (§5.2 point 3), so a
 // stopped disk could never be opened again, and a start would make a new,
 // empty one. Until that key is wrapped by KMS (eng review D19), Stop,
-// Pause, Start and Resume answer 409, a create that asks for a timer or
-// option that stops or starts it is refused, and the server's default idle
-// stop does not apply to it (its default destroy timers do). Delete is the
-// only end. The Firecracker driver refuses the same itself
-// (errConfidentialStop), which also covers a decommission's moves.
+// Pause, Start and Resume answer 409; a create or a lifecycle update
+// (PUT /v1/sandboxes/{id}/lifecycle, the Daytona and E2B timers) that asks
+// for a timer or option that stops or starts it is refused; the lifecycle
+// sweep never stops one, so the server's idle stop (SB_IDLE_TIMEOUT_MIN)
+// does not apply to it (its destroy timers do); a decommission does not
+// move one (it would have to stop it), and a managed fleet suspend leaves
+// it running. Delete is the only end. The Firecracker driver refuses a
+// stop and a start itself too (errConfidentialStop).
 
 // ErrConfidentialRefused is a create or a policy change that would hand a
 // confidential sandbox a secret through the host in the clear (409,
@@ -109,6 +113,11 @@ func refuseConfidentialLifecycle(l *models.Lifecycle) error {
 	return fmt.Errorf("%w: %s: it cannot stop or start yet, since its disk's key lives only in the guest; destroy timers work", ErrConfidentialRefused, what)
 }
 
+// errConfidentialNotMovable answers a decommission's move of a confidential
+// sandbox: a refusal for good (runtime.ErrNotMovable), so the leader stops
+// asking at once instead of retrying it, with a target pre-pull, every pass.
+var errConfidentialNotMovable = runtime.NotMovable("a confidential sandbox cannot move: a move stops it, and its disk's key lives only in the guest")
+
 // errConfidentialStopStart is a stop, pause, start or resume of a
 // confidential sandbox.
 var errConfidentialStopStart = fmt.Errorf("%w: it cannot stop, pause or start yet: its disk's key lives only in the guest, so a stopped disk could never be opened again; delete it instead",
@@ -132,6 +141,27 @@ func (s *Service) refuseConfidentialChange(ctx context.Context, id string, from 
 		return nil
 	}
 	return errConfidentialStopStart
+}
+
+// refuseConfidentialLifecycleUpdate refuses a lifecycle update that would
+// stop or start sb, a confidential sandbox: the create-time rule
+// (refuseConfidentialLifecycle) for a sandbox that already exists.
+func (s *Service) refuseConfidentialLifecycleUpdate(sb *models.Sandbox, l models.Lifecycle) error {
+	if !s.isConfidentialSandbox(sb) {
+		return nil
+	}
+	return refuseConfidentialLifecycle(&l)
+}
+
+// sweepDecision is lifecycleDecision on this node: a stop due for a
+// confidential sandbox, from the server's idle timeout or a row written
+// before the refusals, is no action. Its destroy timers still act.
+func (s *Service) sweepDecision(sb *models.Sandbox, now time.Time, globalIdle time.Duration, floor time.Time) (lifecycleAction, string) {
+	action, reason := lifecycleDecision(sb, now, globalIdle, floor)
+	if action == lifecycleStop && s.isConfidentialSandbox(sb) {
+		return lifecycleNone, ""
+	}
+	return action, reason
 }
 
 func isStarted(status models.SandboxStatus) bool    { return status == models.SandboxStatusStarted }
