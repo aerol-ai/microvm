@@ -83,4 +83,7 @@ type GuestReleaser interface {
 type GuestRelease struct {
 	Sealed  []byte
 	Expires time.Time
+	// KeyID is the signing key's id (the token's kid): the sandbox's
+	// identity row records it, as for a plain push.
+	KeyID string
 }

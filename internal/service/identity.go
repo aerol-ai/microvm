@@ -112,6 +112,9 @@ type identityState struct {
 	now     func() time.Time
 	rand    io.Reader
 	deliver func(ctx context.Context, sb *models.Sandbox, token string) error
+	// confidentialCall stands in for a confidential agent's attested
+	// token routes (confidential_refresh.go).
+	confidentialCall func(ctx context.Context, sb *models.Sandbox, path string, body, out any) error
 }
 
 // identitySigner is one read of the key set: the set (sealed) for the JWKS

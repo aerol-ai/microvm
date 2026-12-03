@@ -138,6 +138,7 @@ func kmsDiskKey(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byt
 		return nil, nil, fmt.Errorf("the released token: %w", err)
 	}
 	defer clear(token)
+	// A first document gives the NSM's time; each KMS try makes its own.
 	_, doc, err := attestDocument(s.nsm, nil, pub)
 	if err != nil {
 		return nil, nil, fmt.Errorf("attest for KMS: %w", err)
@@ -147,21 +148,33 @@ func kmsDiskKey(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byt
 		return nil, nil, fmt.Errorf("the NSM's time: %w", err)
 	}
 	c := newAWSClient(cfg.KMS.Region, clock, s.sleep)
-	creds, err := c.assumeRole(cfg.KMS.RoleARN, cfg.SandboxID, string(token))
+	creds, err := c.assumeRole(cfg.KMS.RoleARN, stsSessionName(cfg.SandboxID), string(token))
 	if err != nil {
 		return nil, nil, err
 	}
 	defer creds.wipe()
 	ec := map[string]string{diskContextSandbox: cfg.SandboxID, diskContextPurpose: diskPurpose}
-	recipient := kmsRecipient{AttestationDocument: doc, KeyEncryptionAlgorithm: kmsKeyAlgorithm}
+	// Each KMS try carries a document made for it: KMS takes a Recipient's
+	// document only while it is a few minutes old, and STS's tries, then
+	// this call's, can take longer than that (awsTries).
+	recipient := func() (kmsRecipient, error) {
+		_, doc, err := attestDocument(s.nsm, nil, pub)
+		if err != nil {
+			return kmsRecipient{}, fmt.Errorf("attest for KMS: %w", err)
+		}
+		return kmsRecipient{AttestationDocument: doc, KeyEncryptionAlgorithm: kmsKeyAlgorithm}, nil
+	}
 	var ans kmsAnswer
 	if cfg.WrappedKey == "" {
-		ans, err = c.kms(creds, "GenerateDataKey", struct {
-			KeyID             string            `json:"KeyId"`
-			NumberOfBytes     int               `json:"NumberOfBytes"`
-			EncryptionContext map[string]string `json:"EncryptionContext"`
-			Recipient         kmsRecipient      `json:"Recipient"`
-		}{cfg.KMS.KeyARN, cryptKeyBytes, ec, recipient})
+		ans, err = c.kms(creds, "GenerateDataKey", func() (any, error) {
+			r, err := recipient()
+			return struct {
+				KeyID             string            `json:"KeyId"`
+				NumberOfBytes     int               `json:"NumberOfBytes"`
+				EncryptionContext map[string]string `json:"EncryptionContext"`
+				Recipient         kmsRecipient      `json:"Recipient"`
+			}{cfg.KMS.KeyARN, cryptKeyBytes, ec, r}, err
+		})
 		if err == nil && len(ans.CiphertextBlob) == 0 {
 			err = errors.New("KMS GenerateDataKey: no CiphertextBlob")
 		}
@@ -171,12 +184,15 @@ func kmsDiskKey(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byt
 		if derr != nil {
 			return nil, nil, errors.New("wrapped_key is not base64")
 		}
-		ans, err = c.kms(creds, "Decrypt", struct {
-			CiphertextBlob    []byte            `json:"CiphertextBlob"`
-			KeyID             string            `json:"KeyId"`
-			EncryptionContext map[string]string `json:"EncryptionContext"`
-			Recipient         kmsRecipient      `json:"Recipient"`
-		}{blob, cfg.KMS.KeyARN, ec, recipient})
+		ans, err = c.kms(creds, "Decrypt", func() (any, error) {
+			r, err := recipient()
+			return struct {
+				CiphertextBlob    []byte            `json:"CiphertextBlob"`
+				KeyID             string            `json:"KeyId"`
+				EncryptionContext map[string]string `json:"EncryptionContext"`
+				Recipient         kmsRecipient      `json:"Recipient"`
+			}{blob, cfg.KMS.KeyARN, ec, r}, err
+		})
 	}
 	if err != nil {
 		return nil, nil, err

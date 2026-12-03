@@ -525,6 +525,12 @@ func (s *server) routes() http.Handler {
 			writeError(w, http.StatusServiceUnavailable, "sandbox not adopted")
 			return
 		}
+		// A sealed confidential guest serves only what the sandbox needs to
+		// be reached and to get its token (confidential.go).
+		if toolboxProfile == profileSealed && !sealedRoute(r) {
+			writeError(w, http.StatusForbidden, errSealed)
+			return
+		}
 
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/":
@@ -680,7 +686,22 @@ func (s *server) routes() http.Handler {
 			if !s.requireAuth(w, r) {
 				return
 			}
+			if confidentialGuest() {
+				// Never in the clear: sealed to a key this agent made.
+				writeError(w, http.StatusForbidden, errPlaintextToken)
+				return
+			}
 			s.handleIdentityToken(w, r)
+		case r.Method == http.MethodPost && r.URL.Path == attestPath:
+			if !s.requireAuth(w, r) {
+				return
+			}
+			s.handleAttest(w, r)
+		case r.Method == http.MethodPost && r.URL.Path == sealedTokenPath:
+			if !s.requireAuth(w, r) {
+				return
+			}
+			s.handleSealedToken(w, r)
 		case r.Method == http.MethodGet && r.URL.Path == "/process/exec/stream":
 			if !s.requireAuth(w, r) {
 				return
@@ -1006,7 +1027,15 @@ func (s *server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	host := "127.0.0.1"
+	if toolboxProfile == profileSealed {
+		// Never loopback in a sealed guest (confidential.go).
+		if host, err = sealedProxyHost(); err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
+	target, err := url.Parse("http://" + net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
