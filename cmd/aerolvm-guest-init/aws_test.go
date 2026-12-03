@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,13 @@ func TestSignV4(t *testing.T) {
 	}
 	if r.Header.Get("X-Amz-Security-Token") != "SESSION/TOKEN==" || r.Header.Get("X-Amz-Date") != "20261204T101112Z" {
 		t.Errorf("headers %v", r.Header)
+	}
+	// No path signs as "/", as AWS reads it.
+	bare, _ := http.NewRequest(http.MethodGet, "https://example.amazonaws.com", nil)
+	creds.sessionToken = ""
+	signV4(bare, nil, creds, "us-east-1", "service", time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC))
+	if bare.Header.Get("Authorization") != g.Header.Get("Authorization") {
+		t.Errorf("no path: %s", bare.Header.Get("Authorization"))
 	}
 }
 
@@ -91,17 +99,21 @@ type fakeAWS struct {
 	keyARN  string
 	// answerKeyID, when set, is the KeyId KMS answers with.
 	answerKeyID string
-	pub         func() *rsa.PublicKey
-	dataKey     []byte
-	stsCalls    []url.Values
-	kmsCalls    []map[string]any
+	// noBlob: GenerateDataKey answers with no CiphertextBlob.
+	noBlob   bool
+	pub      func() *rsa.PublicKey
+	dataKey  []byte
+	stsCalls []url.Values
+	kmsCalls []map[string]any
 	// fail: the next answers of a call kind ("sts", "kms"): status and code.
 	fail map[string][]awsError
+	// odd: the next answers of a call kind, written as they are.
+	odd map[string][]func(http.ResponseWriter)
 }
 
 func newFakeAWS(t *testing.T, region, role, keyARN string, pub func() *rsa.PublicKey) *fakeAWS {
 	t.Helper()
-	f := &fakeAWS{t: t, region: region, role: role, keyARN: keyARN, pub: pub, dataKey: bytes.Repeat([]byte{0xD7}, 64), fail: map[string][]awsError{}}
+	f := &fakeAWS{t: t, region: region, role: role, keyARN: keyARN, pub: pub, dataKey: bytes.Repeat([]byte{0xD7}, 64), fail: map[string][]awsError{}, odd: map[string][]func(http.ResponseWriter){}}
 	ca, caKey := testCA(t)
 	leaf := testLeaf(t, ca, caKey, "sts."+region+".amazonaws.com", "kms."+region+".amazonaws.com")
 	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
@@ -131,8 +143,23 @@ func (f *fakeAWS) nextFailure(kind string) *awsError {
 	return nil
 }
 
+func (f *fakeAWS) nextOdd(kind string) func(http.ResponseWriter) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if q := f.odd[kind]; len(q) > 0 {
+		f.odd[kind] = q[1:]
+		return q[0]
+	}
+	return nil
+}
+
 func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
+	kind, _, _ := strings.Cut(r.Host, ".")
+	if odd := f.nextOdd(kind); odd != nil {
+		odd(w)
+		return
+	}
 	switch r.Host {
 	case "sts." + f.region + ".amazonaws.com":
 		form, _ := url.ParseQuery(string(body))
@@ -196,7 +223,9 @@ func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			out["CiphertextBlob"] = []byte("wrapped:" + fmt.Sprint(ec[diskContextSandbox]))
+			if !f.noBlob {
+				out["CiphertextBlob"] = []byte("wrapped:" + fmt.Sprint(ec[diskContextSandbox]))
+			}
 		case "TrentService.Decrypt":
 			if in["CiphertextBlob"] == nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -299,5 +328,59 @@ func TestAWSClient(t *testing.T) {
 	var ae *awsError
 	if errors.As(err, &ae) {
 		t.Fatal("a TLS failure read as an AWS answer")
+	}
+}
+
+// Answers AWS should never give are refused, and none of them is taken
+// for credentials or a key. A body cut short is retried, as a network
+// fault is.
+func TestAWSClientOddAnswers(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	role := "arn:aws:iam::111122223333:role/team-a"
+	keyARN := "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	f := newFakeAWS(t, "eu-west-1", role, keyARN, func() *rsa.PublicKey { return &key.PublicKey })
+	f.token = "the.jwt.token"
+	var slept []time.Duration
+	c := newAWSClient("eu-west-1", time.Now, func(d time.Duration) { slept = append(slept, d) })
+	creds, err := c.assumeRole(role, "sb-1", "the.jwt.token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := map[string]any{"KeyId": keyARN, "NumberOfBytes": 64, "EncryptionContext": map[string]string{"sandbox": "sb-1", "purpose": "disk"},
+		"Recipient": kmsRecipient{AttestationDocument: []byte("doc"), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
+	write := func(body string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { io.WriteString(w, body) }
+	}
+	f.odd["sts"] = []func(http.ResponseWriter){write(`<AssumeRoleWithWebIdentityResponse></AssumeRoleWithWebIdentityResponse>`)}
+	if _, err := c.assumeRole(role, "sb-1", "the.jwt.token"); err == nil || !strings.Contains(err.Error(), "no credentials") {
+		t.Fatalf("STS with no credentials = %v", err)
+	}
+	for name, tc := range map[string]struct {
+		odd  func(http.ResponseWriter)
+		want string
+	}{
+		"not JSON":  {write("not json"), "not JSON"},
+		"too large": {write(strings.Repeat("x", awsMaxAnswer+1)), "over"},
+	} {
+		// Every try gets it: an answer over the bound is retried.
+		f.odd["kms"] = slices.Repeat([]func(http.ResponseWriter){tc.odd}, awsTries)
+		if _, err := c.kms(creds, "GenerateDataKey", in); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
+	}
+	slept = nil
+	f.odd["kms"] = []func(http.ResponseWriter){func(w http.ResponseWriter) {
+		w.Header().Set("Content-Length", "100")
+		io.WriteString(w, `{"KeyId":`)
+	}}
+	if ans, err := c.kms(creds, "GenerateDataKey", in); err != nil || ans.KeyID != keyARN || len(slept) != 1 {
+		t.Fatalf("after a cut answer: %+v, %v, slept %v", ans, err, slept)
+	}
+	if _, err := c.kms(creds, "Decrypt", map[string]any{"x": func() {}}); err == nil {
+		t.Error("an input JSON cannot hold was sent")
+	}
+	bad := newAWSClient("eu west-1", time.Now, func(time.Duration) {})
+	if _, err := bad.kms(creds, "Decrypt", in); err == nil || !strings.Contains(err.Error(), "KMS Decrypt") {
+		t.Errorf("a region that is no host name = %v", err)
 	}
 }
