@@ -91,7 +91,8 @@ func Seal(rand io.Reader, spki, secret []byte) ([]byte, error) {
 	if _, err := io.ReadFull(rand, nonce); err != nil {
 		return nil, err
 	}
-	out := append(append(head, nonce...), gcm.Seal(nil, nonce, secret, head)...)
+	// The nonce is read from rand just above, fresh for this one key.
+	out := append(append(head, nonce...), gcm.Seal(nil, nonce, secret, head)...) // #nosec G407 -- a random nonce, and a key used once
 	return out, nil
 }
 
