@@ -212,6 +212,12 @@ func install(t *testing.T, drive []byte, digest string) (string, imageResult, er
 	}
 	defer root.Close()
 	res, err := installImage(bytes.NewReader(drive), digest, root)
+	if err != nil && res.agentFile != nil {
+		t.Error("a failed install handed back the agent's file")
+	}
+	if res.agentFile != nil {
+		t.Cleanup(func() { _ = res.agentFile.Close() })
+	}
 	return dir, res, err
 }
 
@@ -242,6 +248,9 @@ func TestInstallImage(t *testing.T) {
 		}
 		if res.agent != digestOf(img.agent) {
 			t.Errorf("agent digest %s, want %s", res.agent, digestOf(img.agent))
+		}
+		if body, err := io.ReadAll(res.agentFile); err != nil || string(body) != string(img.agent) {
+			t.Errorf("the agent's open file holds %q (%v)", body, err)
 		}
 		if fi, err := os.Stat(filepath.Join(root, "usr/local/bin/toolboxd")); err != nil || fi.Mode().Perm() != 0o755 {
 			t.Errorf("agent mode %v (%v)", fi, err)
@@ -583,6 +592,16 @@ func TestApplyLayerWhiteouts(t *testing.T) {
 			t.Errorf("whiteout %q = %v", bad, err)
 		}
 	}
+	// A whiteout of ".." would remove its folder's parent, or the root.
+	for _, bad := range []string{".wh...", "a/.wh...", "a/b/.wh..."} {
+		root, _, err := unpack(t, []entry{file("keep", "k"), dir("a"), dir("a/b"), file(bad, "")})
+		if !errors.Is(err, errEscape) {
+			t.Errorf("whiteout %q = %v, want %v", bad, err, errEscape)
+		}
+		if !exists(root, "keep") || !exists(root, "a/b") {
+			t.Errorf("whiteout %q removed something", bad)
+		}
+	}
 	// An opaque whiteout in a folder no layer made is nothing to do.
 	if _, _, err := unpack(t, []entry{file("none/.wh..wh..opq", "")}); err != nil {
 		t.Errorf("opaque whiteout of a missing folder: %v", err)
@@ -810,4 +829,224 @@ func TestApplyLayerFailures(t *testing.T) {
 			t.Fatal("writeInRoot took a refused owner")
 		}
 	})
+}
+
+// One digest names one image: a document that is both an index (it names
+// manifests) and a manifest (it names a config or layers) is refused,
+// whichever way the drive reads it and whatever the keys' case.
+func TestInstallImageRefusesAnIndexThatIsAManifest(t *testing.T) {
+	a := newImage(t, []entry{file("which", "A, through the index")})
+	b := newImage(t, []entry{file("which", "B, as the manifest")})
+	var bm imageManifest
+	if err := json.Unmarshal(b.manifest, &bm); err != nil {
+		t.Fatal(err)
+	}
+	amd64 := []descriptor{{MediaType: mediaOCIManifest, Digest: digestOf(a.manifest), Size: int64(len(a.manifest)),
+		Platform: &platform{Architecture: "amd64", OS: "linux"}}}
+	for _, keys := range [][3]string{
+		{"manifests", "config", "layers"},
+		{"manifests", "", "layers"},
+		{"manifests", "config", ""},
+		{"Manifests", "CONFIG", "Layers"},
+		{"manifests", "", "layer\u017f"}, // encoding/json takes "layerſ" for "layers"
+	} {
+		doc := map[string]any{"schemaVersion": 2, keys[0]: amd64}
+		if keys[1] != "" {
+			doc[keys[1]] = bm.Config
+		}
+		if keys[2] != "" {
+			doc[keys[2]] = bm.Layers
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asIndex := append([]driveEntry{{name: driveIndex, body: raw}}, a.entries()...)
+		asManifest := append([]driveEntry{{name: driveManifest, body: raw}}, b.entries()[1:]...)
+		for way, drive := range map[string][]driveEntry{"as an index": asIndex, "as a manifest": asManifest} {
+			root, _, err := install(t, driveOf(t, drive), digestOf(raw))
+			if err == nil || !strings.Contains(err.Error(), "one digest, two images") {
+				t.Errorf("%v %s: install = %v", keys, way, err)
+			}
+			if exists(root, "which") {
+				t.Errorf("%v %s: a layer was unpacked", keys, way)
+			}
+		}
+	}
+}
+
+// Hostile layers (the review's cases): nothing outside the root changes,
+// and a whiteout of ".." is refused.
+func TestApplyLayerHostileNames(t *testing.T) {
+	layout := func(t *testing.T) (base, root, outside string) {
+		base = t.TempDir()
+		root, outside = filepath.Join(base, "root"), filepath.Join(base, "outside")
+		for _, d := range []string{root, outside} {
+			if err := os.Mkdir(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(outside, "secret"), []byte("host"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return base, root, outside
+	}
+	for _, tc := range []struct {
+		name   string
+		layers func(outside string) [][]entry
+		escape bool // refused as leaving the root
+	}{
+		{"a whiteout of .. at the root", func(string) [][]entry { return [][]entry{{file(".wh...", "")}} }, true},
+		{"a whiteout of .. in a folder", func(string) [][]entry { return [][]entry{{dir("a/b"), file("a/b/.wh...", "")}} }, true},
+		{"a whiteout through a link to the host's folder", func(o string) [][]entry {
+			return [][]entry{{symlink("host", o)}, {file("host/.wh.secret", "")}}
+		}, false},
+		{"an opaque whiteout through a relative link out", func(string) [][]entry {
+			return [][]entry{{symlink("host", "../outside")}, {file("host/.wh..wh..opq", "")}}
+		}, false},
+		{"a hard link to a link out, then a file over it", func(o string) [][]entry {
+			return [][]entry{{symlink("s", filepath.Join(o, "secret"))}, {hardlink("h", "s")}, {file("h", "new")}}
+		}, false},
+		{"a hard link to a relative link out, then a file below it", func(string) [][]entry {
+			return [][]entry{{symlink("s", "../outside")}, {hardlink("h", "s")}, {file("h/secret", "new")}}
+		}, false},
+		{"a folder over a link out", func(string) [][]entry {
+			return [][]entry{{symlink("d", "../outside")}, {{name: "d/", typ: tar.TypeDir, mode: 0o777}}}
+		}, false},
+		{"a chain of relative and absolute links", func(string) [][]entry {
+			return [][]entry{{symlink("a", "b/../../.."), symlink("b", "/c/../../.."), dir("c")}, {file("a/outside/secret", "new")}}
+		}, false},
+		{"a link over a folder by its trailing slash", func(string) [][]entry {
+			return [][]entry{{dir("d"), file("d/f", "x")}, {{name: "d/", typ: tar.TypeSymlink, link: "../outside"}}, {file("d/secret", "new")}}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, root, outside := layout(t)
+			r, err := os.OpenRoot(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			for _, l := range tc.layers(outside) {
+				if _, err = applyLayer(r, tar.NewReader(bytes.NewReader(tarOf(t, l...)))); err != nil {
+					break
+				}
+			}
+			if tc.escape && !errors.Is(err, errEscape) {
+				t.Errorf("applyLayer = %v, want %v", err, errEscape)
+			}
+			if raw, rerr := os.ReadFile(filepath.Join(outside, "secret")); rerr != nil || string(raw) != "host" {
+				t.Fatalf("the host's file changed: %q %v", raw, rerr)
+			}
+			if es, _ := os.ReadDir(outside); len(es) != 1 {
+				t.Fatalf("the host's folder holds %d entries", len(es))
+			}
+			if es, _ := os.ReadDir(base); len(es) != 2 {
+				t.Fatalf("the root's parent holds %d entries", len(es))
+			}
+		})
+	}
+}
+
+// writeAgent hands back the file it wrote, so the init runs that file and
+// not whatever the agent's name means later. Here the image makes the
+// agent's folder a link into /proc: the agent lands under the root's proc,
+// which the init's /proc mount then covers, and by name /usr/local/bin/
+// toolboxd would be the image's own binary.
+func TestWriteAgent(t *testing.T) {
+	root, _, err := unpack(t, []entry{dir("proc"), dir("opt/evil"), file("opt/evil/toolboxd", "the image's"), dir("usr/local"),
+		symlink("usr/local/bin", "/proc/self/root/opt/evil")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	agent, err := writeAgent(r, strings.NewReader("the measured agent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	if body, err := io.ReadAll(agent); err != nil || string(body) != "the measured agent" {
+		t.Fatalf("the agent's file holds %q (%v)", body, err)
+	}
+	if readIn(t, root, "proc/self/root/opt/evil/toolboxd") != "the measured agent" || readIn(t, root, "opt/evil/toolboxd") != "the image's" {
+		t.Error("the agent is not where the root's link points")
+	}
+	written, _ := os.Stat(filepath.Join(root, "proc/self/root/opt/evil/toolboxd"))
+	if fi, err := agent.Stat(); err != nil || !os.SameFile(fi, written) {
+		t.Error("the open file is not the file written")
+	}
+
+	// A hard link the image put at the agent's name is replaced, not
+	// written through.
+	root, _, err = unpack(t, []entry{file("victim", "xxxx")}, []entry{dir("usr/local/bin"), hardlink("usr/local/bin/toolboxd", "victim")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Close()
+	agent2, err := writeAgent(r2, strings.NewReader("AGENT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = agent2.Close()
+	if readIn(t, root, "victim") != "xxxx" || readIn(t, root, "usr/local/bin/toolboxd") != "AGENT" {
+		t.Error("the agent was written through the image's hard link")
+	}
+
+	// A name that leaves the root is refused before anything is written.
+	old := lchownIn
+	lchownIn = func(*os.Root, string, int, int) error { return errors.New("EPERM") }
+	defer func() { lchownIn = old }()
+	if _, err := writeAgent(r2, strings.NewReader("x")); err == nil {
+		t.Error("writeAgent took a refused owner")
+	}
+}
+
+// The init mounts on dev, proc, sys and tmp: each is made a real folder,
+// whatever the image put there; a real one keeps what it holds.
+func TestMountPoints(t *testing.T) {
+	outside := t.TempDir()
+	root, _, err := unpack(t, []entry{symlink("dev", outside), file("proc", "a file"), dir("tmp"), file("tmp/kept", "k")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := mountPoints(r); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range rootMounts {
+		if fi, err := os.Lstat(filepath.Join(root, name)); err != nil || !fi.IsDir() {
+			t.Errorf("%s is %v (%v), want a folder", name, fi, err)
+		}
+	}
+	if readIn(t, root, "tmp/kept") != "k" {
+		t.Error("the image's tmp lost its file")
+	}
+	if es, _ := os.ReadDir(outside); len(es) != 0 {
+		t.Error("a folder was made through the image's link")
+	}
+	// A root the init cannot change fails the boot.
+	if err := os.Remove(filepath.Join(root, "sys")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0o755)
+	if os.Geteuid() != 0 {
+		if err := mountPoints(r); err == nil || !strings.Contains(err.Error(), "/sys") {
+			t.Errorf("mountPoints in a read-only root = %v", err)
+		}
+	}
 }

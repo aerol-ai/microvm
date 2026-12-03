@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,7 +62,7 @@ var (
 	sysInterfaces = net.Interfaces
 	sysChdir      = syscall.Chdir
 	sysChroot     = syscall.Chroot
-	sysExec       = syscall.Exec
+	sysExecveat   = execveat
 	sysRemove     = os.Remove
 	sysReadFile   = os.ReadFile
 	sysCommand    = exec.Command
@@ -87,6 +88,40 @@ func rawConnect(fd int, sa *sockaddrVM) error {
 
 func rawIoctl(fd, req, arg uintptr) syscall.Errno {
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, arg)
+	return errno
+}
+
+// atEmptyPath is AT_EMPTY_PATH: execveat runs the file fd is open on.
+const atEmptyPath = 0x1000
+
+// nrExecveat is execveat's system call number. Package syscall's list for
+// amd64 (the Nitro guest's) is older than the call, so it is written here;
+// arm64 is where the tests also run.
+var nrExecveat = map[string]uintptr{"amd64": 322, "arm64": 281}[runtime.GOARCH]
+
+// execveat runs the file open at fd in place of this process
+// (execveat(fd, "", argv, env, AT_EMPTY_PATH), what fexecve does). The
+// package syscall has no call for it. The file is open close-on-exec, which
+// a static binary such as the agent does not mind: only a script would
+// need the file again by a name.
+func execveat(fd uintptr, argv, env []string) error {
+	empty, err := syscall.BytePtrFromString("")
+	if err != nil {
+		return err
+	}
+	argvp, err := syscall.SlicePtrFromStrings(argv)
+	if err != nil {
+		return err
+	}
+	envp, err := syscall.SlicePtrFromStrings(env)
+	if err != nil {
+		return err
+	}
+	if nrExecveat == 0 {
+		return syscall.ENOSYS
+	}
+	_, _, errno := syscall.RawSyscall6(nrExecveat, fd, uintptr(unsafe.Pointer(empty)),
+		uintptr(unsafe.Pointer(&argvp[0])), uintptr(unsafe.Pointer(&envp[0])), atEmptyPath, 0)
 	return errno
 }
 
@@ -180,6 +215,10 @@ func (s *linuxSystem) nsm(req []byte) ([]byte, error) {
 	defer f.Close()
 	nsmMu.Lock()
 	defer nsmMu.Unlock()
+	// An answer can hold a secret (GetRandom's bytes are the disk's key):
+	// none stays in these buffers after the call.
+	defer clear(nsmResp[:])
+	defer clear(nsmReq[:])
 	n := copy(nsmReq[:], req)
 	nsmArgs = nsmRaw{
 		request:  nsmIovec{addr: uint64(uintptr(unsafe.Pointer(&nsmReq[0]))), len: uint64(n)},
@@ -348,9 +387,15 @@ func (s *linuxSystem) mountRoot(device string) error {
 // options runc uses; gid 5 is "tty"). Those mounts are best effort, as
 // there.
 func (s *linuxSystem) switchRoot() error {
+	// prepare made dev a real folder (mountPoints): a symbolic link the
+	// image put there would move /dev wherever it points.
 	dev := filepath.Join(newRoot, "dev")
-	if err := os.MkdirAll(dev, 0o755); err != nil {
-		return err
+	fi, err := os.Lstat(dev)
+	if err == nil && !fi.IsDir() {
+		err = errors.New("not a folder")
+	}
+	if err != nil {
+		return fmt.Errorf("the new root's dev: %w", err)
 	}
 	if err := sysMount("/dev", dev, "", syscall.MS_MOVE, ""); err != nil {
 		return fmt.Errorf("move /dev: %w", err)
@@ -391,6 +436,6 @@ func (s *linuxSystem) switchRoot() error {
 var initrdFiles = []string{"/init", mkfsBinary, mkfsConf, "/etc/mtab", mkfsLoader,
 	"/lib/libext2fs.so.2", "/lib/libe2p.so.2", "/lib/libcom_err.so.2", "/lib/libblkid.so.1", "/lib/libuuid.so.1", "/lib/libc.so.6"}
 
-func (s *linuxSystem) exec(path string, argv, env []string) error {
-	return sysExec(path, argv, env)
+func (s *linuxSystem) exec(agent *os.File, argv, env []string) error {
+	return sysExecveat(agent.Fd(), argv, env)
 }

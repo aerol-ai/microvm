@@ -18,8 +18,8 @@ import (
 // The image drive (plans/security-gaps-m1-m4.md §5.2 point 3): the host
 // hands a confidential guest its image as one tar on a read-only drive,
 // never as a disk it built. The guest reads the drive once, as a stream,
-// from the first byte to the last, and trusts nothing on it until a digest
-// says so:
+// from the first byte to the last. Each entry of the image is checked
+// against a digest; the agent is measured:
 //
 //	index     the image index, only when the create's digest names one
 //	manifest  the image manifest
@@ -29,9 +29,10 @@ import (
 //
 // The index's (or else the manifest's) SHA-256 must be the digest the
 // create named, which the init then measures into PCR16. Every other blob
-// must have the size and digest its parent names. A layer is hashed while
-// it is unpacked; a wrong digest or size fails the boot, and the disk it
-// was unpacked onto dies with the guest, since its key never left it. The
+// must have the size and digest its parent names. A layer is unpacked
+// while it is hashed, so its files are on the disk before its check ends;
+// a wrong digest or size then fails the boot before any of them runs, and
+// the disk dies with the guest, since its key never left it. The
 // drive is read once on purpose: a second read could see other bytes, since
 // the host owns the drive. No file system is mounted from it, so the
 // guest's kernel never parses a disk the host made. The agent comes last,
@@ -102,6 +103,9 @@ type imageManifest struct {
 // imageResult is what an installed image measures: the agent's digest.
 type imageResult struct {
 	agent string // sha256:<hex>
+	// agentFile is the agent, open to read: the init runs it through this
+	// file (writeAgent). The caller closes it.
+	agentFile *os.File
 	// skipped counts the device files and FIFOs the layers held: the guest
 	// never makes one (the sandbox's /dev is the kernel's).
 	skipped int
@@ -110,8 +114,8 @@ type imageResult struct {
 // installImage reads the image drive r, checks it against digest (the
 // create's, sha256:<hex>), unpacks the layers into root and writes the
 // agent there. Any check that fails is an error: the caller fails the boot.
-func installImage(r io.Reader, digest string, root *os.Root) (imageResult, error) {
-	var res imageResult
+// On success the result holds the agent's open file.
+func installImage(r io.Reader, digest string, root *os.Root) (res imageResult, err error) {
 	tr := tar.NewReader(bufio.NewReaderSize(r, 1<<20))
 	hdr, err := nextEntry(tr)
 	if err != nil {
@@ -173,9 +177,15 @@ func installImage(r io.Reader, digest string, root *os.Root) (imageResult, error
 		return res, fmt.Errorf("the agent is %d bytes, not 1 to %d", hdr.Size, maxAgent)
 	}
 	h := sha256.New()
-	if err := writeInRoot(root, agentPath, io.TeeReader(tr, h), 0o755); err != nil {
+	if res.agentFile, err = writeAgent(root, io.TeeReader(tr, h)); err != nil {
 		return res, fmt.Errorf("agent: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			_ = res.agentFile.Close()
+			res.agentFile = nil
+		}
+	}()
 	res.agent = "sha256:" + hex.EncodeToString(h.Sum(nil))
 	if hdr, err := tr.Next(); !errors.Is(err, io.EOF) {
 		if err == nil {
@@ -222,6 +232,9 @@ func readBlob(tr *tar.Reader, hdr *tar.Header, want descriptor, limit int64) ([]
 // pickManifest reads an index and returns the descriptor of its linux/amd64
 // image manifest, the only platform a Nitro guest runs.
 func pickManifest(raw []byte) (descriptor, error) {
+	if err := oneRole(raw); err != nil {
+		return descriptor{}, err
+	}
 	var idx imageIndex
 	if err := json.Unmarshal(raw, &idx); err != nil {
 		return descriptor{}, fmt.Errorf("not JSON: %w", err)
@@ -248,6 +261,9 @@ func pickManifest(raw []byte) (descriptor, error) {
 // it ("" when the create named the manifest itself).
 func parseManifest(raw []byte, mediaType string) (imageManifest, error) {
 	var m imageManifest
+	if err := oneRole(raw); err != nil {
+		return m, err
+	}
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return m, fmt.Errorf("not JSON: %w", err)
 	}
@@ -282,6 +298,32 @@ func parseManifest(raw []byte, mediaType string) (imageManifest, error) {
 		}
 	}
 	return m, nil
+}
+
+// oneRole refuses a document that is both an index (it names manifests)
+// and an image manifest (it names a config or layers). Read as an index it
+// is one image and read as a manifest another, both under one digest, and
+// the host's drive would choose which. Real images are one or the other.
+// encoding/json matches a key to a field whatever its case, so this check
+// ignores case too.
+func oneRole(raw []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return fmt.Errorf("not JSON: %w", err)
+	}
+	index, manifest := false, false
+	for k := range keys {
+		switch {
+		case strings.EqualFold(k, "manifests"):
+			index = true
+		case strings.EqualFold(k, "config"), strings.EqualFold(k, "layers"):
+			manifest = true
+		}
+	}
+	if index && manifest {
+		return errors.New("it names both manifests (an index) and a config or layers (a manifest): one digest, two images")
+	}
+	return nil
 }
 
 // checkDescriptor: a SHA-256 digest, a size, and no foreign URLs (the host

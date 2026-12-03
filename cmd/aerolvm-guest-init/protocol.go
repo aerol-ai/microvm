@@ -91,6 +91,9 @@ type guest struct {
 	// it once the parent says DONE, with cfg's agent environment.
 	booted bool
 	cfg    bootConfig
+	// agent is the agent BOOT wrote and measured, open to read: start
+	// runs it through this file.
+	agent *os.File
 }
 
 // run mounts the guest's file systems, then serves the parent: it dials
@@ -130,7 +133,7 @@ func run(s system, attempts int) error {
 		_ = c.Close()
 		if done && g.booted {
 			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", agentPath)
-			return start(s, g.cfg.agentEnv())
+			return start(s, g.agent, g.cfg.agentEnv())
 		}
 		if g.measuring && !g.booted {
 			return errBootFailed
@@ -246,11 +249,11 @@ func (g *guest) boot(arg string) string {
 		return "ERR boot config: " + err.Error()
 	}
 	g.measuring = true
-	pcrs, err := prepare(g.sys, cfg)
+	pcrs, agent, err := prepare(g.sys, cfg)
 	if err != nil {
 		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: boot: %v\n", err)
 		return "ERR " + err.Error()
 	}
-	g.booted, g.cfg = true, cfg
+	g.booted, g.cfg, g.agent = true, cfg, agent
 	return fmt.Sprintf("MEASURED %x %x %x", pcrs[0], pcrs[1], pcrs[2])
 }

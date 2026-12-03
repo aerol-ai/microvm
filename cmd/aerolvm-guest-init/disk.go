@@ -44,14 +44,21 @@ func diskKey(nsm func([]byte) ([]byte, error)) ([]byte, error) {
 	key := make([]byte, 0, cryptKeyBytes)
 	for i := 0; len(key) < cryptKeyBytes; i++ {
 		if i == maxRandomCalls {
-			return nil, fmt.Errorf("the NSM gave %d random bytes in %d calls, want %d", len(key), i, cryptKeyBytes)
+			n := len(key)
+			clear(key)
+			return nil, fmt.Errorf("the NSM gave %d random bytes in %d calls, want %d", n, i, cryptKeyBytes)
 		}
 		raw, err := nsm(getRandomRequest())
 		if err != nil {
+			clear(key)
 			return nil, fmt.Errorf("nsm: %w", err)
 		}
 		fields, err := nsmAnswer(raw, "GetRandom")
+		// The answer holds the random bytes too (the NSM's buffer is wiped
+		// by the call itself, sys_linux.go nsm).
+		clear(raw)
 		if err != nil {
+			clear(key)
 			return nil, err
 		}
 		random, _ := fields["random"].([]byte)
@@ -69,6 +76,10 @@ const (
 	// dmTargetSize is sizeof(struct dm_target_spec).
 	dmTargetSize = 40
 	dmNameLen    = 128
+	// dmSecureDataFlag (DM_SECURE_DATA_FLAG) has the kernel wipe its own
+	// copy of the ioctl's buffer once the call is done: the table load's
+	// buffer holds the key.
+	dmSecureDataFlag = 1 << 15
 	// The commands: _IOWR(0xfd, nr, struct dm_ioctl).
 	dmDevCreate  = 0xC000FD03 | dmIoctlSize<<16
 	dmDevRemove  = 0xC000FD04 | dmIoctlSize<<16
@@ -97,7 +108,8 @@ func dmBuffer(name string, target *dmTarget) ([]byte, error) {
 	ne.PutUint32(b[16:], dmIoctlSize)   // data_start
 	copy(b[48:48+dmNameLen], name)      // name (after dev at 40)
 	if target != nil {
-		ne.PutUint32(b[20:], 1) // target_count
+		ne.PutUint32(b[20:], 1)                // target_count
+		ne.PutUint32(b[28:], dmSecureDataFlag) // flags
 		t := b[dmIoctlSize:]
 		ne.PutUint64(t[0:], 0)              // sector_start
 		ne.PutUint64(t[8:], target.sectors) // length

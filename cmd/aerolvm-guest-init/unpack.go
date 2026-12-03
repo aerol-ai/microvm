@@ -237,8 +237,12 @@ func (st *layerState) whiteout(dir, base string) error {
 		return st.opaque(parent)
 	}
 	victim := strings.TrimPrefix(base, whiteoutPrefix)
-	if victim == "" || victim == "." || strings.HasPrefix(victim, whiteoutPrefix) {
+	switch {
+	case victim == "" || victim == "." || strings.HasPrefix(victim, whiteoutPrefix):
 		return fmt.Errorf("whiteout %q names nothing", base)
+	case victim == "..":
+		// It would remove the folder's parent: no image names one.
+		return fmt.Errorf("whiteout %q: %w", base, errEscape)
 	}
 	return st.root.RemoveAll(path.Join(parent, victim))
 }
@@ -292,18 +296,31 @@ func (st *layerState) dir(name string, mode fs.FileMode) error {
 // file writes a regular file at name, in place of what was there: never
 // through a symbolic link at that name.
 func (st *layerState) file(name string, mode fs.FileMode, r io.Reader) error {
+	_, err := st.writeFile(name, mode, r)
+	return err
+}
+
+// writeFile is file, and returns the file it made, as fstat saw it.
+func (st *layerState) writeFile(name string, mode fs.FileMode, r io.Reader) (fs.FileInfo, error) {
 	if err := st.replace(name); err != nil {
-		return err
+		return nil, err
 	}
 	f, err := st.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode.Perm())
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, werr := io.Copy(f, r)
+	fi, serr := f.Stat()
+	if werr == nil {
+		werr = serr
+	}
 	if err := f.Close(); werr == nil {
 		werr = err
 	}
-	return werr
+	if werr != nil {
+		return nil, werr
+	}
+	return fi, nil
 }
 
 // link makes name a hard link to the image's file target. The target is
@@ -333,29 +350,94 @@ func (st *layerState) link(name, target string) error {
 	return st.root.Link(old, name)
 }
 
-// writeInRoot writes one file of the init's own (the agent, resolv.conf)
-// into the root, in place of whatever the image had there, its folders
-// resolved as a layer's names are. Owner root.
+// writeInRoot writes one file of the init's own (resolv.conf) into the
+// root, in place of whatever the image had there, its folders resolved as
+// a layer's names are. Owner root.
 func writeInRoot(root *os.Root, name string, r io.Reader, perm fs.FileMode) error {
+	_, _, err := placeInRoot(root, name, r, perm)
+	return err
+}
+
+// writeAgent writes the agent as writeInRoot writes a file and returns it
+// opened to read. The init runs the agent through this open file, never
+// through its name: the image owns every folder on the way, and a link
+// there (one into /proc, which means something else once /proc is
+// mounted) could make the name run another file. The file opened must be
+// the one written: same device, same inode.
+func writeAgent(root *os.Root, r io.Reader) (*os.File, error) {
+	target, written, err := placeInRoot(root, agentPath, r, 0o755)
+	if err != nil {
+		return nil, err
+	}
+	f, err := root.OpenFile(target, os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !os.SameFile(fi, written) {
+		err = errors.New("the file opened is not the file written")
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// placeInRoot writes the file and returns where it went (name with its
+// folders resolved) and the file it made.
+func placeInRoot(root *os.Root, name string, r io.Reader, perm fs.FileMode) (string, fs.FileInfo, error) {
 	clean, err := cleanName(name)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	st := &layerState{root: root, made: map[string]bool{}}
 	target, err := resolveIn(root, clean)
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if parent := path.Dir(target); parent != "." {
 		if err := root.MkdirAll(parent, 0o755); err != nil {
-			return err
+			return "", nil, err
 		}
 	}
-	if err := st.file(target, perm, r); err != nil {
-		return err
+	fi, err := st.writeFile(target, perm, r)
+	if err != nil {
+		return "", nil, err
 	}
 	if err := lchownIn(root, target, 0, 0); err != nil {
-		return err
+		return "", nil, err
 	}
-	return root.Chmod(target, perm)
+	if err := root.Chmod(target, perm); err != nil {
+		return "", nil, err
+	}
+	return target, fi, nil
 }
+
+// mountPoints makes each folder the init mounts on in the sandbox's root
+// (switchRoot) a real folder: one the image made a symbolic link or a
+// file is replaced. The init mounts on these names after the image is
+// unpacked; a link there would send a mount somewhere the image chose.
+// What the image had in a real one stays, under the mount.
+func mountPoints(root *os.Root) error {
+	for _, name := range rootMounts {
+		fi, err := root.Lstat(name)
+		if err == nil && fi.IsDir() {
+			continue
+		}
+		if err == nil {
+			if err := root.Remove(name); err != nil {
+				return fmt.Errorf("/%s: %w", name, err)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("/%s: %w", name, err)
+		}
+		if err := root.Mkdir(name, 0o755); err != nil {
+			return fmt.Errorf("/%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// rootMounts are the root's folders the init mounts on (switchRoot).
+var rootMounts = []string{"dev", "proc", "sys", "tmp"}
