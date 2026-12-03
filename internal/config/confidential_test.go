@@ -21,7 +21,18 @@ func TestLoadConfidential(t *testing.T) {
 		wantProfile  string
 		wantErr      string
 	}{
-		{name: "nothing set", wantProfiles: []string{"open", "sealed"}, wantProfile: "open"},
+		// Sealed only by default (plan §5.2 point 5); a node without KMS
+		// keeps open guests, as nothing is released to them.
+		{name: "nothing set", wantProfiles: []string{"sealed"}, wantProfile: "open"},
+		{name: "a KMS node runs sealed guests",
+			env:     map[string]string{"SB_CONFIDENTIAL_KMS_KEY_ARN": key, "SB_IDENTITY_ISSUER_URL": "https://id.example.com"},
+			wantKey: key, wantProfiles: []string{"sealed"}, wantProfile: "sealed"},
+		{name: "an operator allows open too",
+			env:     map[string]string{"SB_CONFIDENTIAL_KMS_KEY_ARN": key, "SB_IDENTITY_ISSUER_URL": "https://id.example.com", "SB_CONFIDENTIAL_PROFILES": "sealed,open", "SB_FIRECRACKER_NITRO_PROFILE": "open"},
+			wantKey: key, wantProfiles: []string{"sealed", "open"}, wantProfile: "open"},
+		{name: "a key in another partition",
+			env:     map[string]string{"SB_CONFIDENTIAL_KMS_KEY_ARN": "arn:aws-cn:kms:cn-north-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", "SB_IDENTITY_ISSUER_URL": "https://id.example.com"},
+			wantErr: "aws partition"},
 		{name: "a key, an issuer, agents and a sealed node",
 			env: map[string]string{"SB_CONFIDENTIAL_KMS_KEY_ARN": " " + key + " ", "SB_IDENTITY_ISSUER_URL": "https://id.example.com",
 				"SB_CONFIDENTIAL_AGENT_SHA256": agent + ", ", "SB_CONFIDENTIAL_PROFILES": "Sealed", "SB_FIRECRACKER_NITRO_PROFILE": "SEALED"},

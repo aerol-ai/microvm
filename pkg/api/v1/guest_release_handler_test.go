@@ -34,4 +34,9 @@ func TestClusterInternalGuestReleaseRoutes(t *testing.T) {
 	if got := signStatus(fmt.Errorf("x: %w", service.ErrGuestReleaseRefused)); got != http.StatusForbidden {
 		t.Errorf("refused = %d", got)
 	}
+	// A plain token for a confidential sandbox is refused the same way: no
+	// server gives one.
+	if got := signStatus(fmt.Errorf("x: %w", service.ErrSignConfidential)); got != http.StatusForbidden {
+		t.Errorf("plain token for a confidential sandbox = %d", got)
+	}
 }
