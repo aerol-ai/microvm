@@ -582,6 +582,9 @@ func methodNotImplemented(method string) error {
 // as the fc_env stage) on every path; an env-less request adds nothing.
 // Every create adds one vsock round trip, adopt (the fc_adopt stage), which
 // hands the guest its sandbox ID and toolbox token; see guest_identity.go.
+// A KVM request with a container_command cold-boots (no warm pool, no
+// template snapshot) and adds one more round trip, start_command (the
+// fc_command stage); a request without one adds nothing (guest_command.go).
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	// All seams are required for a real Create. Distinct error messages
 	// per missing seam so the operator can localize the wiring bug from
@@ -683,6 +686,15 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if d.confidential() && len(req.Env) > 0 {
 		return nil, fmt.Errorf("firecracker runtime: %w: %w", errConfidentialEnv, models.ErrRuntimeNotImplemented)
 	}
+	// The command rides the cold boot's kernel command line
+	// (guest_command.go); one it cannot carry fails here, before a VM
+	// exists.
+	runCommand := d.runsGuestCommand(req)
+	if runCommand {
+		if _, err := encodeGuestCommand(req.ContainerCommand); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: %w", err)
+		}
+	}
 	// The guest is adopted with this token after boot (adoptGuest); without
 	// one it would serve nothing, so refuse before a VM exists.
 	if strings.TrimSpace(toolboxToken) == "" {
@@ -720,6 +732,15 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		earlySnap, err = d.templates.Resolve(ctx, req.TemplateID)
 		if err != nil {
 			return nil, fmt.Errorf("firecracker runtime: template %q resolve: %w", req.TemplateID, err)
+		}
+		if runCommand && earlySnap != nil && earlySnap.HasSnapshot {
+			// The snapshot's toolboxd started without this command, and
+			// only a boot can hand it one: cold-boot the template's disk,
+			// as for a template with no snapshot. The warm pool, which
+			// holds the same snapshot, is skipped too (tryAcquireWarm).
+			d.logger.Info("firecracker create: template snapshot skipped; a container_command needs a cold boot",
+				"sandbox_id", allocID, "template_id", req.TemplateID)
+			earlySnap = coldBootTemplate(earlySnap)
 		}
 		d.noteStaleTemplate(earlySnap)
 		// An overlay size the template's snapshot cannot serve fails
@@ -1206,6 +1227,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.adoptGuest(ctx, vsockPath, handshakeCID, allocID, toolboxToken, adoptRemedyCreate); err != nil {
 		return nil, err
 	}
+	// Step 8e: the create's container_command, which the agent has held
+	// since boot, starts now that the agent has the env and the identity
+	// (guest_command.go). Nothing is sent without one.
+	if runCommand {
+		if err := d.startGuestCommand(ctx, vsockPath, handshakeCID, allocID, req.ContainerCommand); err != nil {
+			return nil, err
+		}
+	}
 	d.scheduleToolboxTCPProbe("create", allocID, slot, snapshotLoadPath)
 
 	// All steps succeeded. Register the client + handle so Destroy can
@@ -1284,6 +1313,14 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 		// and initrd_path for a pre-built EIF, and the guest gets what the
 		// boot line carried over vsock instead (nitro_guest.go).
 		kernel, kernelName, bootArgs = d.cfg.NitroEIF, eifFileName, ""
+	}
+	if d.runsGuestCommand(req) {
+		// toolboxd-init hands the command to toolboxd (guest_command.go).
+		// Without one the line is unchanged.
+		var err error
+		if bootArgs, err = withGuestCommand(bootArgs, req.ContainerCommand); err != nil {
+			return fmt.Errorf("firecracker runtime: %w", err)
+		}
 	}
 	kernelAPIPath, err := d.chrootSharedFile(runDir, kernel, kernelName)
 	if err != nil {
