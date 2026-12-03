@@ -37,6 +37,9 @@ import (
 //
 // The spec gives toolboxd these, none of them secret:
 //
+//	SB_SANDBOX_ID          the sandbox's ID; not set on a pod of the warm
+//	                       pool, parked with no sandbox yet: its first adopt
+//	                       names the sandbox and binds the pod to it
 //	SB_POD_MODE=1          turns pod mode on
 //	SB_POD_WORKER          the node ID of the worker that made the pod
 //	SB_POD_ADOPT_PORT      the mTLS listener's port (podtrust.DefaultAdoptPort)
@@ -184,6 +187,7 @@ func scrubPodEnv() {
 var (
 	errAdoptNoToken      = errors.New("adopt: a token is required")
 	errAdoptOtherSandbox = errors.New("adopt: this pod belongs to another sandbox")
+	errAdoptNoSandbox    = errors.New("adopt: a parked pod is adopted only for a sandbox, by its ID")
 )
 
 // maxAdoptBytes bounds an adopt call: env of a few hundred KB at most.
@@ -193,9 +197,16 @@ const maxAdoptBytes = 1 << 20
 // which token" and the adopt itself one step, so two adopts at once never
 // both win.
 type podAdopter struct {
-	srv       *server
-	logger    *slog.Logger
+	srv    *server
+	logger *slog.Logger
+	// sandboxID is the pod's sandbox. Empty for a pod of the warm pool,
+	// parked with none: its first adopt names it, and from then on it is
+	// bound like a pod made for that sandbox (guarded by mu).
 	sandboxID string
+	// setenv puts the sandbox ID a parked pod is adopted for into
+	// toolboxd's environment, which every process it starts inherits, as a
+	// pod made for the sandbox has it from its spec; nil is os.Setenv.
+	setenv func(k, v string) error
 	// startCommand starts the held-back image command; once, on the first
 	// adopt.
 	startCommand func()
@@ -254,19 +265,34 @@ func (a *podAdopter) adopt(frame readyproto.AdoptFrame) (ack readyproto.ReadySig
 	if frame.Token == "" {
 		return ack, false, errAdoptNoToken
 	}
-	if a.sandboxID != "" && frame.SandboxID != a.sandboxID {
-		return ack, false, errAdoptOtherSandbox
-	}
 	if a.lease != nil && !a.lease.live() {
 		return ack, false, errAdoptNoLease
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	switch {
+	case a.sandboxID != "" && frame.SandboxID != a.sandboxID:
+		return ack, false, errAdoptOtherSandbox
+	case frame.SandboxID == "":
+		return ack, false, errAdoptNoSandbox
+	}
 	a.srv.mu.RLock()
 	adopted, held := a.srv.adopted, a.srv.authToken
 	a.srv.mu.RUnlock()
 	if adopted && subtle.ConstantTimeCompare([]byte(held), []byte(frame.Token)) != 1 {
 		return ack, false, errAdoptedElsewhere
+	}
+	if a.sandboxID == "" {
+		// A parked pod's first adopt binds it to the claiming sandbox, before
+		// its env, its token or its command: no later adopt names another.
+		setenv := a.setenv
+		if setenv == nil {
+			setenv = os.Setenv
+		}
+		if err := setenv("SB_SANDBOX_ID", frame.SandboxID); err != nil {
+			return ack, false, fmt.Errorf("adopt: %w", err)
+		}
+		a.sandboxID = frame.SandboxID
 	}
 	ack, err = a.srv.applyAdoptFrame(frame)
 	if err != nil {

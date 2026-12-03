@@ -1660,7 +1660,7 @@ cluster-wide rights (its issue #1440).
 |---|---|---|
 | Privileged pods | One container (`runtime`) after M1 | **None** |
 | Cold create | 232 ms p50 (gVisor, EKS) | About agent-sandbox's: 1–4 s, depending on the RuntimeClass |
-| Warm create | 19 ms | Env push plus start; to be measured |
+| Warm create | 19 ms | Env push plus start: 77 ms p50 on kind through the API, the claim itself about 7 ms (M4 PR 9; cold 2,131 ms p50 on the same kind) |
 | Sandboxes per machine | 1,000 (m7i.4xlarge) | The pod limit, or 5 per vCPU on Nitro |
 | Kubernetes writes per sandbox | 0 | 2 cold, 0 warm |
 | Snapshots, moves with memory | Yes | No |
