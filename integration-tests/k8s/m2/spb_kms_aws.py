@@ -1,11 +1,30 @@
 #!/usr/bin/env python3
 """spb_kms_aws.py: the AWS side of the Nitro live check's "sandboxd-kms"
-step (spb_kms.py). spb.sh runs it on the operator's machine, never on the
-Nitro machine: "up" after the approval gate and before the kit is staged,
-"down" on every exit.
+step (spb_kms.py) and "kms-ecdh-spike" step (spb_ecdh.py). spb.sh runs it
+on the operator's machine, never on the Nitro machine: "up" after the
+approval gate and before the kit is staged, "down" on every exit.
 
-    spb_kms_aws.py [--dry-run] up --run R --region REG --pcrs PCRS.json --out kms.env
-    spb_kms_aws.py [--dry-run] down --run R --region REG
+    spb_kms_aws.py [--dry-run] up --run R --region REG --pcrs PCRS.json --out kms.env [--keys disk|ecdh-spike]
+    spb_kms_aws.py [--dry-run] down --run R --region REG [--keys disk|ecdh-spike]
+
+--keys says which keys the run has; disk (the default) is sandboxd-kms's,
+below. ecdh-spike makes, in place of the disk key, the kms-ecdh-spike
+step's two keys: an ECC_NIST_P256 KEY_AGREEMENT key (alias
+alias/aerol-itest-ecdh-R) the role may use only for DeriveSharedSecret
+with ECDH, and an RSA_3072 ENCRYPT_DECRYPT key (alias
+alias/aerol-itest-rsa-R) the role may use only for Decrypt with
+RSAES_OAEP_SHA_256 (the sealed env's fallback, tried for the record).
+Each only with a Recipient attestation whose PCR16 is the run's spike text
+("aerolvm-spike/1 kms-ecdh run=R"), which the spike's guest measures and
+locks; and each denies everyone every key-material call that carries no
+attestation or another PCR16. That is looser than the disk key's policy:
+the spike's guest is not the release's image, so its PCR0 is not known
+before the run, and it measures no profile (PCR17) or KMS settings
+(PCR19). up then reads the ECC key's public key (GetPublicKey) and has the
+RSA key encrypt 32 random bytes (Encrypt, which is no key-material call),
+and kms.env gets them: ECDH_KEY_ARN, ECDH_PUBLIC_KEY, RSA_KEY_ARN,
+RSA_CIPHERTEXT, RSA_PLAINTEXT_SHA256 (never the bytes), PCR16_TEXT and
+PCR16, with ROLE_ARN, ISSUER, REGION and the two links.
 
 up makes these, each named for the run (and tagged owner=aerolvm-spike,
 aerol:run=R, itest=true where AWS takes tags):
@@ -39,14 +58,15 @@ It writes kms.env (mode 0600): KEY_ARN, ROLE_ARN, ISSUER, REGION, PCR19
 and the two links (PUT_DISCOVERY, PUT_JWKS). The links are bearer links:
 they are never printed.
 
-down schedules the key's deletion (7 days, AWS's minimum) and removes the
-alias, the role, the OIDC provider, every object in the bucket and the
-bucket. Each piece already gone is fine, so it can run any number of
-times. It touches only what is named for the run, and leaves alone a
-piece whose aerol:run tag names another run or is missing. The bucket
-goes only once the role is gone: its name is the issuer the role trusts,
-and anyone could make a bucket of that name again. Then it checks each
-piece is gone; anything left (or refused) exits 1.
+down schedules the deletion of the run's keys (7 days, AWS's minimum) and
+removes their aliases, the role, the OIDC provider, every object in the
+bucket and the bucket. Each piece already gone is fine, so it can run any
+number of times. It touches only what is named for the run, and leaves
+alone a piece whose aerol:run tag names another run or is missing. The
+bucket goes only once the role is gone: its name is the issuer the role
+trusts, and anyone could make a bucket of that name again. Then it checks
+each piece is gone; anything left (or refused) exits 1. A key pending
+deletion is expected, not left: it is listed as such.
 
 With --dry-run it imports nothing from boto3 and calls nothing: it prints
 every call it would make ("dry-run: <service>.<operation> <JSON>"), with
@@ -57,6 +77,7 @@ Exit: 0 done; 1 something failed or is left (down); 2 a bad argument, or
 an account that cannot hold a public issuer.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -79,6 +100,10 @@ PROFILE_TEXT = "aerolvm-profile/1 name=%s"
 KMS_TEXT = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
 KEY_WAIT_DAYS = 7
 LINK_SECONDS = 2 * 3600
+# --keys: the disk key (sandboxd-kms) or the spike's two (kms-ecdh-spike).
+KEY_SETS = ("disk", "ecdh-spike")
+# The text the spike's guest measures into PCR16, which its keys pin.
+SPIKE_TEXT = "aerolvm-spike/1 kms-ecdh run=%s"
 # Dry-run placeholders: the account m2_account prints, and a key ID of the
 # shape KMS gives.
 DRY_ACCOUNT = "111122223333"
@@ -103,7 +128,13 @@ def names(run, region):
     bucket = "aerol-itest-issuer-" + run
     host = "%s.s3.%s.amazonaws.com" % (bucket, region)
     return {"bucket": bucket, "host": host, "issuer": "https://" + host,
-            "role": "aerol-itest-kms-" + run, "alias": "alias/aerol-itest-kms-" + run}
+            "role": "aerol-itest-kms-" + run, "alias": "alias/aerol-itest-kms-" + run,
+            "ecdh_alias": "alias/aerol-itest-ecdh-" + run, "rsa_alias": "alias/aerol-itest-rsa-" + run}
+
+
+def aliases(n, keys):
+    """The aliases of the run's keys for --keys."""
+    return [n["alias"]] if keys == "disk" else [n["ecdh_alias"], n["rsa_alias"]]
 
 
 def tags(run):
@@ -211,6 +242,27 @@ def key_policy(account, role_arn, pcr0, pcr19):
     ]}
 
 
+def spike_key_policy(account, role_arn, pcr16, action, condition):
+    """A kms-ecdh-spike key's policy: the account root as admin, and the
+    role's one call (action, under condition: the algorithm), only with a
+    Recipient attestation whose PCR16 is the run's spike text. Then the two
+    Denies that do not need the release's image: every key-material call
+    with no attestation document, and every one whose document has another
+    PCR16. The disk key's PCR0, PCR17 and PCR19 Denies are left out: the
+    spike's guest is not the release's image and measures neither a
+    profile nor KMS settings (see the module's text)."""
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
+         "Action": "kms:*", "Resource": "*"},
+        {"Sid": "AttestedSpikeGuest", "Effect": "Allow", "Principal": {"AWS": role_arn},
+         "Action": action, "Resource": "*",
+         "Condition": {"StringEqualsIgnoreCase": {"kms:RecipientAttestation:PCR16": pcr16}, "StringEquals": condition}},
+        deny_key_material("NoKeyMaterialWithoutAttestation", {"Null": {"kms:RecipientAttestation:PCR0": "true"}}),
+        deny_key_material("NoKeyMaterialForAnotherGuest",
+                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR16": pcr16}}),
+    ]}
+
+
 def code_of(e):
     """The AWS error code of a boto3 error, or ""."""
     r = getattr(e, "response", None) or {}
@@ -242,7 +294,9 @@ class AWS:
 
     def call(self, svc, op, **kw):
         if self.dry:
-            print("dry-run: %s.%s %s" % (svc, op, json.dumps(kw, sort_keys=True)), flush=True)
+            # Bytes (Encrypt's plaintext) print as their length only.
+            print("dry-run: %s.%s %s" % (svc, op, json.dumps(kw, sort_keys=True, default=lambda b: "<%d bytes>" % len(b))),
+                  flush=True)
             return self.dry_answer(svc, op, kw)
         return getattr(self.client(svc), op)(**kw)
 
@@ -269,6 +323,8 @@ class AWS:
             ("kms", "list_resource_tags"): {"Tags": [{"TagKey": k, "TagValue": v} for k, v in tags(self.run)]},
             ("s3", "get_bucket_tagging"): {"TagSet": [{"Key": k, "Value": v} for k, v in tags(self.run)]},
             ("s3", "list_object_versions"): {"Versions": [], "DeleteMarkers": [], "IsTruncated": False},
+            ("kms", "get_public_key"): {"PublicKey": b"dry-run public key", "KeySpec": "ECC_NIST_P256"},
+            ("kms", "encrypt"): {"CiphertextBlob": b"dry-run ciphertext"},
         }.get((svc, op), {})
 
 
@@ -304,15 +360,24 @@ def read_pcr0(path):
     return pcr0.lower()
 
 
-def write_env(path, values):
+# kms.env's names, in order, for each --keys.
+ENV_NAMES = {
+    "disk": ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PUT_DISCOVERY", "PUT_JWKS"),
+    "ecdh-spike": ("ECDH_KEY_ARN", "ECDH_PUBLIC_KEY", "RSA_KEY_ARN", "RSA_CIPHERTEXT", "RSA_PLAINTEXT_SHA256",
+                   "ROLE_ARN", "ISSUER", "REGION", "PCR16_TEXT", "PCR16", "PUT_DISCOVERY", "PUT_JWKS"),
+}
+
+
+def write_env(path, values, keys="disk"):
     """kms.env, mode 0600 from the start: it holds two bearer links."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         os.fchmod(f.fileno(), 0o600)
-        f.write("# spb_kms_aws.py up: the sandboxd-kms step's settings. The PUT links\n"
-                "# are bearer links (2 hours): keep this file private.\n")
-        for k in ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PUT_DISCOVERY", "PUT_JWKS"):
+        f.write("# spb_kms_aws.py up: the %s step's settings. The PUT links\n"
+                "# are bearer links (2 hours): keep this file private.\n"
+                % ("sandboxd-kms" if keys == "disk" else "kms-ecdh-spike"))
+        for k in ENV_NAMES[keys]:
             f.write("%s=%s\n" % (k, values[k]))
 
 
@@ -320,16 +385,18 @@ def say(text):
     print("kms-aws: " + text, flush=True)
 
 
-def cost_line():
-    print("COST kms: one KMS key at about $1 a month, billed by the hour (a few cents for a run of hours); "
-          "down schedules its deletion, which AWS makes wait %d days (the minimum): at most about $0.25 if "
-          "those days are billed. The bucket, the IAM pieces and the API calls: under one cent." % KEY_WAIT_DAYS, flush=True)
+def cost_line(keys="disk"):
+    n = len(aliases(names("r", "us-east-1"), keys))
+    print("COST kms: %s at about $1 a month each, billed by the hour (a few cents for a run of hours); "
+          "down schedules their deletion, which AWS makes wait %d days (the minimum): at most about $%.2f if "
+          "those days are billed. The bucket, the IAM pieces and the API calls: under one cent."
+          % ("one KMS key" if n == 1 else "%d KMS keys" % n, KEY_WAIT_DAYS, 0.25 * n), flush=True)
 
 
 def up(aws, a):
     n = names(a.run, a.region)
     pcr0 = read_pcr0(a.pcrs)
-    cost_line()
+    cost_line(a.keys)
     account = aws.call("sts", "get_caller_identity")["Account"]
     # The account's own Block Public Access wins over the bucket's: check
     # it before anything is made.
@@ -398,24 +465,11 @@ def up(aws, a):
         aws.call("iam", "update_assume_role_policy", RoleName=n["role"], PolicyDocument=trust)
         role_arn = aws.call("iam", "get_role", RoleName=n["role"])["Role"]["Arn"]
     say("OIDC provider %s; role %s (sub %s, aud %s)" % (n["host"], n["role"], SUBJECT, AUDIENCE))
-    # The key: one per run, found again by its alias on a second up.
-    key_arn = None
-    try:
-        meta = aws.call("kms", "describe_key", KeyId=n["alias"])["KeyMetadata"]
-        if not key_is_runs(aws, meta["KeyId"], a.run) or meta.get("KeyState") != "Enabled":
-            print("spb_kms_aws.py: %s names key %s, %s and not this run's: pick another --run"
-                  % (n["alias"], meta.get("KeyId"), meta.get("KeyState")), file=sys.stderr)
-            return 2
-        key_arn = meta["Arn"]
-    except Exception as e:
-        if code_of(e) not in GONE:
-            raise
+    if a.keys == "ecdh-spike":
+        return up_spike_keys(aws, a, n, account, role_arn, links)
+    key_arn = run_key(aws, a.run, n["alias"], "ENCRYPT_DECRYPT", "SYMMETRIC_DEFAULT", "sandboxd-kms step")
     if key_arn is None:
-        meta = aws.call("kms", "create_key", Description="aerolvm itest %s: sandboxd-kms step" % a.run,
-                        KeyUsage="ENCRYPT_DECRYPT", KeySpec="SYMMETRIC_DEFAULT",
-                        Tags=[{"TagKey": k, "TagValue": v} for k, v in tags(a.run)])["KeyMetadata"]
-        key_arn = meta["Arn"]
-        aws.call("kms", "create_alias", AliasName=n["alias"], TargetKeyId=meta["KeyId"])
+        return 2
     pcr19 = measure(KMS_TEXT % (a.region, role_arn, key_arn, n["issuer"]))
     policy = json.dumps(key_policy(account, role_arn, pcr0, pcr19))
     retry(lambda: aws.call("kms", "put_key_policy", KeyId=key_arn, PolicyName="default", Policy=policy),
@@ -428,20 +482,88 @@ def up(aws, a):
     return 0
 
 
+def run_key(aws, run, alias, usage, spec, what):
+    """The run's key behind alias, made (and named) when there is none:
+    one per alias, found again by it on a second up. None when the alias
+    names a key that is not this run's, or not enabled."""
+    try:
+        meta = aws.call("kms", "describe_key", KeyId=alias)["KeyMetadata"]
+        if not key_is_runs(aws, meta["KeyId"], run) or meta.get("KeyState") != "Enabled":
+            print("spb_kms_aws.py: %s names key %s, %s and not this run's: pick another --run"
+                  % (alias, meta.get("KeyId"), meta.get("KeyState")), file=sys.stderr)
+            return None
+        return meta["Arn"]
+    except Exception as e:
+        if code_of(e) not in GONE:
+            raise
+    meta = aws.call("kms", "create_key", Description="aerolvm itest %s: %s" % (run, what),
+                    KeyUsage=usage, KeySpec=spec,
+                    Tags=[{"TagKey": k, "TagValue": v} for k, v in tags(run)])["KeyMetadata"]
+    aws.call("kms", "create_alias", AliasName=alias, TargetKeyId=meta["KeyId"])
+    return meta["Arn"]
+
+
+def up_spike_keys(aws, a, n, account, role_arn, links):
+    """--keys ecdh-spike: the spike's two keys, their policies, the ECC
+    key's public key and the RSA key's ciphertext (the module's text)."""
+    text = SPIKE_TEXT % a.run
+    pcr16 = measure(text)
+    ecdh_arn = run_key(aws, a.run, n["ecdh_alias"], "KEY_AGREEMENT", "ECC_NIST_P256", "kms-ecdh-spike step, ECDH")
+    if ecdh_arn is None:
+        return 2
+    policy = json.dumps(spike_key_policy(account, role_arn, pcr16, "kms:DeriveSharedSecret", {"kms:KeyAgreementAlgorithm": "ECDH"}))
+    retry(lambda: aws.call("kms", "put_key_policy", KeyId=ecdh_arn, PolicyName="default", Policy=policy),
+          {"MalformedPolicyDocumentException"})
+    public_key = aws.call("kms", "get_public_key", KeyId=ecdh_arn)["PublicKey"]
+    say("key %s (%s): ECC_NIST_P256 key agreement; the role may DeriveSharedSecret (ECDH) only with an attested "
+        "guest whose PCR16 is %s..." % (ecdh_arn, n["ecdh_alias"], pcr16[:16]))
+    rsa_arn = run_key(aws, a.run, n["rsa_alias"], "ENCRYPT_DECRYPT", "RSA_3072", "kms-ecdh-spike step, RSA fallback")
+    if rsa_arn is None:
+        return 2
+    policy = json.dumps(spike_key_policy(account, role_arn, pcr16, "kms:Decrypt", {"kms:EncryptionAlgorithm": "RSAES_OAEP_SHA_256"}))
+    retry(lambda: aws.call("kms", "put_key_policy", KeyId=rsa_arn, PolicyName="default", Policy=policy),
+          {"MalformedPolicyDocumentException"})
+    plain = os.urandom(32)
+    blob = aws.call("kms", "encrypt", KeyId=rsa_arn, Plaintext=plain, EncryptionAlgorithm="RSAES_OAEP_SHA_256")["CiphertextBlob"]
+    say("key %s (%s): RSA_3072; the role may Decrypt (RSAES_OAEP_SHA_256) only with an attested guest whose PCR16 "
+        "is %s...; 32 random bytes encrypted to it" % (rsa_arn, n["rsa_alias"], pcr16[:16]))
+    write_env(a.out, {"ECDH_KEY_ARN": ecdh_arn, "ECDH_PUBLIC_KEY": base64.b64encode(public_key).decode(),
+                      "RSA_KEY_ARN": rsa_arn, "RSA_CIPHERTEXT": base64.b64encode(blob).decode(),
+                      "RSA_PLAINTEXT_SHA256": hashlib.sha256(plain).hexdigest(),
+                      "ROLE_ARN": role_arn, "ISSUER": n["issuer"], "REGION": a.region, "PCR16_TEXT": text, "PCR16": pcr16,
+                      "PUT_DISCOVERY": links["PUT_DISCOVERY"], "PUT_JWKS": links["PUT_JWKS"]}, a.keys)
+    say("settings written to %s (mode 0600)" % a.out)
+    return 0
+
+
 def key_is_runs(aws, key_id, run):
     """Whether the key's tags name this run (and the spike owner)."""
     got = {t.get("TagKey"): t.get("TagValue") for t in aws.call("kms", "list_resource_tags", KeyId=key_id).get("Tags") or []}
     return got.get("aerol:run") == run and got.get("owner") == OWNER
 
 
-def run_keys(aws, run, alias):
-    """This run's keys: the alias's, or (an up that stopped between the
-    key and its alias) the keys tagged for the run."""
-    try:
-        return [aws.call("kms", "describe_key", KeyId=alias)["KeyMetadata"]]
-    except Exception as e:
-        if code_of(e) not in GONE:
-            raise
+def run_keys(aws, run, alias_list):
+    """This run's keys: the aliases', and when one of them is not there (an
+    up that stopped between a key and its alias) the keys tagged for the
+    run too, each once."""
+    found, missing = {}, False
+    for alias in alias_list:
+        try:
+            meta = aws.call("kms", "describe_key", KeyId=alias)["KeyMetadata"]
+            found.setdefault(meta["KeyId"], meta)
+        except Exception as e:
+            if code_of(e) not in GONE:
+                raise
+            missing = True
+    if not missing:
+        return list(found.values())
+    for meta in tagged_keys(aws, run):
+        found.setdefault(meta["KeyId"], meta)
+    return list(found.values())
+
+
+def tagged_keys(aws, run):
+    """Every key in the region tagged for the run."""
     found, marker = [], None
     for _ in range(20):  # at most 20 pages of 100 keys
         kw = {"Limit": 100}
@@ -474,16 +596,19 @@ def down(aws, a):
             say("%s: FAILED (%s %s)" % (what, code_of(e) or type(e).__name__, str(e)[:200]))
 
     def drop_key():
-        for meta in run_keys(aws, a.run, n["alias"]):
+        run_aliases = aliases(n, a.keys)
+        for meta in run_keys(aws, a.run, run_aliases):
             if not key_is_runs(aws, meta["KeyId"], a.run):
-                raise RuntimeError("key %s behind %s is not tagged for run %s: left alone" % (meta["KeyId"], n["alias"], a.run))
+                raise RuntimeError("key %s behind %s is not tagged for run %s: left alone"
+                                   % (meta["KeyId"], " or ".join(run_aliases), a.run))
             keys.append(meta["KeyId"])
             if meta.get("KeyState") == "PendingDeletion":
                 say("key %s: already pending deletion" % meta["KeyId"])
                 continue
             aws.call("kms", "schedule_key_deletion", KeyId=meta["KeyId"], PendingWindowInDays=KEY_WAIT_DAYS)
             say("key %s: deletion scheduled (%d days)" % (meta["KeyId"], KEY_WAIT_DAYS))
-        gone_ok(lambda: aws.call("kms", "delete_alias", AliasName=n["alias"]))
+        for alias in run_aliases:
+            gone_ok(lambda alias=alias: aws.call("kms", "delete_alias", AliasName=alias))
 
     def ours(what, tag_list):
         """Raises unless the piece's aerol:run tag names this run: one with
@@ -578,19 +703,27 @@ def down(aws, a):
                 left.append(what)
         except Exception as e:
             left.append("%s (could not check: %s)" % (what, code_of(e) or type(e).__name__))
+    pending = []
     for k in keys:
         try:
             state = aws.call("kms", "describe_key", KeyId=k)["KeyMetadata"].get("KeyState")
-            if state != "PendingDeletion":
+            if state == "PendingDeletion":
+                pending.append(k)
+            else:
                 left.append("key %s (%s)" % (k, state))
         except Exception as e:
             left.append("key %s (could not check: %s)" % (k, code_of(e) or type(e).__name__))
-    say("down: left: %s" % ("; ".join(left) if left else "none (the key waits out its %d days)" % KEY_WAIT_DAYS))
+    # A key pending deletion can do nothing until AWS deletes it: expected,
+    # not a leak.
+    if pending:
+        say("down: pending deletion, as expected (AWS waits %d days; at most about $0.25 each): %s"
+            % (KEY_WAIT_DAYS, ", ".join(pending)))
+    say("down: left: %s" % ("; ".join(left) if left else "none (the keys wait out their %d days)" % KEY_WAIT_DAYS))
     return 1 if left else 0
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="the AWS side of the sandboxd-kms step")
+    ap = argparse.ArgumentParser(description="the AWS side of the sandboxd-kms and kms-ecdh-spike steps")
     # --dry-run before or after the command; argparse lets a subparser's
     # default win over the main parser's, so the two have their own names.
     ap.add_argument("--dry-run", dest="dry_main", action="store_true")
@@ -600,6 +733,7 @@ def main(argv=None):
         p.add_argument("--run", required=True)
         p.add_argument("--region", required=True)
         p.add_argument("--dry-run", dest="dry_sub", action="store_true")
+        p.add_argument("--keys", choices=KEY_SETS, default="disk", help="the run's keys: the disk key or the spike's two")
         if name == "up":
             p.add_argument("--pcrs", required=True, help="the release's nitro-guest_x86_64.pcrs.json")
             p.add_argument("--out", required=True, help="kms.env to write (mode 0600)")

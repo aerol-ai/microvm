@@ -64,8 +64,19 @@ class Err(Exception):
         self.response = {"Error": {"Code": code, "Message": code}}
 
 present = {"bucket", "role", "provider", "key"} if case in ("down-present", "down-other-run", "down-untagged", "down-role-fails") else set()
-state = {"policy_tries": 0, "key_state": "Enabled", "objects": 2, "put": set()}
+state = {"policy_tries": 0, "objects": 2, "put": set()}
 run_tag = "other-run" if case == "down-other-run" else RUN
+# Keys by alias (the disk key's, the spike's two), each key's state, and
+# the keys create_key made, in order.
+KEYS = [KEY, "2234abcd-12ab-34cd-56ef-1234567890ab", "3234abcd-12ab-34cd-56ef-1234567890ab"]
+aliases = {}
+if "key" in present:
+    aliases = {"alias/aerol-itest-kms-" + RUN: KEYS[0], "alias/aerol-itest-ecdh-" + RUN: KEYS[1], "alias/aerol-itest-rsa-" + RUN: KEYS[2]}
+key_state = {}
+made = []
+
+def arn(kid):
+    return "arn:aws:kms:us-east-1:%s:key/%s" % (ACCT, kid)
 
 def tagsv():
     if case == "down-untagged":
@@ -133,23 +144,34 @@ def handle(svc, op, kw):
         return {}
     if svc == "kms":
         if op == "describe_key":
-            if "key" not in present:
+            kid = aliases.get(kw["KeyId"])
+            if kid is None and (kw["KeyId"] in aliases.values() or kw["KeyId"] in made):
+                kid = kw["KeyId"]
+            if kid is None:
                 raise Err("NotFoundException")
-            return {"KeyMetadata": {"KeyId": KEY, "Arn": KEY_ARN, "KeyState": state["key_state"]}}
+            return {"KeyMetadata": {"KeyId": kid, "Arn": arn(kid), "KeyState": key_state.get(kid, "Enabled")}}
         if op == "list_keys":
             return {"Keys": [], "Truncated": False}
         if op == "list_resource_tags":
             return {"Tags": [{"TagKey": t["Key"], "TagValue": t["Value"]} for t in tagsv()]}
         if op == "create_key":
             present.add("key")
-            return {"KeyMetadata": {"KeyId": KEY, "Arn": KEY_ARN}}
+            kid = KEYS[len(made)]
+            made.append(kid)
+            return {"KeyMetadata": {"KeyId": kid, "Arn": arn(kid)}}
+        if op == "create_alias":
+            aliases[kw["AliasName"]] = kw["TargetKeyId"]
         if op == "put_key_policy":
             # The first try fails as IAM's eventual consistency does.
             state["policy_tries"] += 1
             if state["policy_tries"] == 1:
                 raise Err("MalformedPolicyDocumentException")
         if op == "schedule_key_deletion":
-            state["key_state"] = "PendingDeletion"
+            key_state[kw["KeyId"]] = "PendingDeletion"
+        if op == "get_public_key":
+            return {"PublicKey": b"fake spki", "KeySpec": "ECC_NIST_P256"}
+        if op == "encrypt":
+            return {"CiphertextBlob": b"fake ciphertext", "KeyId": kw["KeyId"]}
         return {}
     raise SystemExit("unexpected call %s.%s" % (svc, op))
 
@@ -1116,12 +1138,13 @@ func TestM2SPBKMSNeedsBoto3(t *testing.T) {
 	}
 }
 
-// TestM2KMSKitCompiles: the two new kit files are valid Python (compiled in
-// memory, no .pyc written).
+// TestM2KMSKitCompiles: the KMS steps' kit files are valid Python (compiled
+// in memory, no .pyc written).
 func TestM2KMSKitCompiles(t *testing.T) {
 	needTools(t, "python3")
 	out, err := exec.Command("python3", "-I", "-B", "-c", "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]",
-		k8sFile(t, "m2", "spb_kms.py"), k8sFile(t, "m2", "spb_kms_aws.py"), k8sFile(t, "m2", "spb.py")).CombinedOutput()
+		k8sFile(t, "m2", "spb_kms.py"), k8sFile(t, "m2", "spb_kms_aws.py"), k8sFile(t, "m2", "spb.py"),
+		k8sFile(t, "m2", "spb_ecdh.py")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
