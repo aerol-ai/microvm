@@ -234,26 +234,51 @@ func TestConfidentialKMSRefreshFails(t *testing.T) {
 	waitAttested(t, svc, fc.agent, resp.ID, 1)
 	ctx := context.Background()
 	idrow, _ := svc.store.GetSandboxIdentity(ctx, resp.ID)
-	for name, edit := range map[string]func(){
-		"the agent is too old": func() { fc.agent.fail = errIdentityToolboxTooOld },
-		"the agent answers junk": func() {
-			fc.agent.fail = nil
+	keyARN := svc.cfg.ConfidentialKMSKeyARN
+	// Each case fails one step of the release, from a clean start, so
+	// one case never fails for the reason of another.
+	for _, tc := range []struct {
+		name, want string
+		edit       func()
+	}{
+		{"the agent is too old", "too old", func() { fc.agent.fail = errIdentityToolboxTooOld }},
+		{"the agent answers junk", "not a document", func() {
 			svc.identity.confidentialCall = func(_ context.Context, _ *models.Sandbox, _ string, _, out any) error {
 				return json.Unmarshal([]byte(`{"document":"!!","key_id":""}`), out)
 			}
-		},
-		"no nonce": func() {
-			svc.identity.confidentialCall = fc.agent.call
-			svc.cfg.ConfidentialKMSKeyARN = ""
-		},
+		}},
+		{"a server refuses the document", "attestation was refused", func() {
+			// The agent attests on a nonce no server gave it.
+			svc.identity.confidentialCall = func(ctx context.Context, sb *models.Sandbox, path string, _, out any) error {
+				return fc.agent.call(ctx, sb, path, map[string]string{"nonce": base64.StdEncoding.EncodeToString([]byte("another nonce"))}, out)
+			}
+		}},
+		{"the agent refuses the sealed token", "key is gone", func() {
+			svc.identity.confidentialCall = func(ctx context.Context, sb *models.Sandbox, path string, body, out any) error {
+				if path == identitySealedTokenPath {
+					return errors.New("the agent's key is gone")
+				}
+				return fc.agent.call(ctx, sb, path, body, out)
+			}
+		}},
+		{"no nonce", "a nonce", func() { svc.cfg.ConfidentialKMSKeyARN = "" }},
 	} {
-		edit()
+		fc.agent.fail = nil
+		svc.identity.confidentialCall = fc.agent.call
+		svc.cfg.ConfidentialKMSKeyARN = keyARN
+		if err := svc.store.RecordIdentityTokenFailed(ctx, resp.ID, ""); err != nil {
+			t.Fatal(err)
+		}
+		tc.edit()
 		if svc.refreshOne(ctx, idrow) {
-			t.Errorf("%s: the refresh delivered", name)
+			t.Errorf("%s: the refresh delivered", tc.name)
 		}
-		if row, _ := svc.store.GetSandboxIdentity(ctx, resp.ID); row.LastError == "" {
-			t.Errorf("%s: no error recorded", name)
+		if row, _ := svc.store.GetSandboxIdentity(ctx, resp.ID); !strings.Contains(row.LastError, tc.want) {
+			t.Errorf("%s: recorded %q, want %q", tc.name, row.LastError, tc.want)
 		}
+	}
+	if got, _, _ := fc.agent.delivered(); len(got) != 1 {
+		t.Fatalf("a failed refresh delivered a token: %v", got)
 	}
 }
 
