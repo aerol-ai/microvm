@@ -208,10 +208,11 @@ spec:
 # and worker.egressPrivateRanges unless the sandbox's own rules open a
 # range (never the metadata address or the floor). The ports are the
 # gateway's own: a policy is held on the pod a Service sends to. In cluster
-# mode a sandbox pod reaches its worker's gateway at the worker pod's own
-# address, its DNS on port 53 (M4 PR 10); a worker's gateway refuses a pod
-# another worker attached, so a sandbox reaching another worker's gains
-# nothing.
+# mode this policy lets a sandbox pod reach no worker: the operator makes
+# one more policy per worker (<worker>-gateway, --sandbox-gateway-policies)
+# that lets that worker's sandbox pods reach that worker's gateway, at the
+# worker pod's own address, its DNS on port 53 (M4 PR 10). Policies add
+# up, so a rule here to every worker would undo that.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -233,6 +234,9 @@ spec:
       ports:
         - { protocol: TCP, port: 2280 }
         - { protocol: TCP, port: 2281 }
+  {{- if $cluster }}
+  egress: []
+  {{- else }}
   egress:
     - to:
         - namespaceSelector:
@@ -243,13 +247,9 @@ spec:
               {{- include "aerolvm.selector" . | nindent 14 }}
       ports:
         - { protocol: TCP, port: 15080 }
-        {{- if $cluster }}
-        - { protocol: UDP, port: 53 }
-        - { protocol: TCP, port: 53 }
-        {{- else }}
         - { protocol: UDP, port: 53054 }
         - { protocol: TCP, port: 53054 }
-        {{- end }}
+  {{- end }}
 {{- if not $cluster }}
 ---
 # Who reaches the worker pod: anyone on the API port, as without a policy;

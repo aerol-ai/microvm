@@ -135,10 +135,11 @@ subjects:
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 ---
 # Pod mode (M4 PR 10): in the sandbox namespace the operator publishes the
-# cell's CA, which every sandbox pod checks its worker against, and removes
-# the sandbox pods of a worker that left the cluster. It reads there past
-# its cache, so it never holds the sandbox pods in memory: get and list,
-# never watch.
+# cell's CA, which every sandbox pod checks its worker against, makes each
+# worker's gateway policy, and removes the sandbox pods of a worker that
+# left the cluster. It reads there past its cache, so it never holds the
+# sandbox pods in memory: get and list, never watch. Its ConfigMap rights
+# name the one CA ConfigMap; Kubernetes cannot limit create by name.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -152,7 +153,16 @@ rules:
     verbs: [get, list, delete]
   - apiGroups: [""]
     resources: [configmaps]
-    verbs: [get, create, update]
+    resourceNames: [{{ printf "%s-worker-ca" .Values.cluster.name }}]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  {{- if .Values.networkPolicy.enabled }}
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, create, update, delete]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -215,6 +225,11 @@ spec:
             {{- if eq (include "aerolvm.installMode" .) "pod" }}
             # Pod mode: the sandbox pods' namespace (M4 PR 10).
             - --sandbox-namespace={{ .Values.podMode.sandboxNamespace }}
+            {{- if .Values.networkPolicy.enabled }}
+            # The sandbox policy reaches no worker: the operator makes each
+            # worker's gateway policy.
+            - --sandbox-gateway-policies
+            {{- end }}
             {{- end }}
           ports:
             - { name: webhook, containerPort: 9443 }

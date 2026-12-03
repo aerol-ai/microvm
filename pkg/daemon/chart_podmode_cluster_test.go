@@ -154,23 +154,32 @@ func TestChartPodModeInCluster(t *testing.T) {
 			}
 		}
 		opRole := findIn(docs, "Role", "t-operator-sandboxes", "aerolvm-sandboxes")
-		if got := fmt.Sprint(opRole["rules"]); !strings.Contains(got, "resources:[pods] verbs:[get list delete]") ||
-			!strings.Contains(got, "resources:[configmaps] verbs:[get create update]") || strings.Contains(got, "watch") {
-			t.Errorf("operator's rights in the sandbox namespace: %s", got)
-		}
-		dep := chartObject(docs, "Deployment", "t-operator")
-		if !strings.Contains(fmt.Sprint(dep), "--sandbox-namespace=aerolvm-sandboxes") {
-			t.Error("the operator is not told the sandbox namespace")
-		}
-		np := findIn(docs, "NetworkPolicy", "t-sandboxes", "aerolvm-sandboxes")
-		egress := fmt.Sprint(dig(np, "spec")["egress"])
-		for _, want := range []string{"kubernetes.io/metadata.name:aerolvm-workers", "port:15080 protocol:TCP", "port:53 protocol:UDP", "port:53 protocol:TCP"} {
-			if !strings.Contains(egress, want) {
-				t.Errorf("sandbox egress %s: no %s", egress, want)
+		got := fmt.Sprint(opRole["rules"])
+		for _, want := range []string{"resources:[pods] verbs:[get list delete]",
+			// Get and update name the one CA ConfigMap; create cannot be
+			// limited by name.
+			"resourceNames:[aerolvm-worker-ca] resources:[configmaps] verbs:[get update]",
+			"resources:[configmaps] verbs:[create]",
+			"resources:[networkpolicies] verbs:[get list create update delete]"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("operator's rights in the sandbox namespace %s: no %s", got, want)
 			}
 		}
-		if strings.Contains(egress, "53054") {
-			t.Errorf("sandbox egress %s still names single mode's gateway port", egress)
+		if strings.Contains(got, "watch") || strings.Contains(got, "resources:[configmaps] verbs:[get create update]") {
+			t.Errorf("operator's rights in the sandbox namespace: %s", got)
+		}
+		dep := fmt.Sprint(chartObject(docs, "Deployment", "t-operator"))
+		if !strings.Contains(dep, "--sandbox-namespace=aerolvm-sandboxes") || !strings.Contains(dep, "--sandbox-gateway-policies") {
+			t.Error("the operator is not told the sandbox namespace, or to make the gateway policies")
+		}
+		// No rule to any worker: the operator's per-worker policy is the
+		// only way to a gateway, and only to the sandbox's own worker.
+		np := findIn(docs, "NetworkPolicy", "t-sandboxes", "aerolvm-sandboxes")
+		if egress, ok := dig(np, "spec")["egress"].([]any); !ok || len(egress) != 0 {
+			t.Errorf("sandbox egress %v: want none in cluster mode", dig(np, "spec")["egress"])
+		}
+		if types := fmt.Sprint(dig(np, "spec")["policyTypes"]); types != "[Ingress Egress]" {
+			t.Errorf("sandbox policy types %s: want Ingress and Egress", types)
 		}
 		wi := findIn(docs, "NetworkPolicy", "t-worker-ingress", "aerolvm-workers")
 		if in := fmt.Sprint(dig(wi, "spec")["ingress"]); !strings.Contains(in, "kubernetes.io/metadata.name:aerolvm-sandboxes") || !strings.Contains(in, "port:53 protocol:UDP") {
@@ -183,6 +192,18 @@ func TestChartPodModeInCluster(t *testing.T) {
 			if chartObject(docs, "NetworkPolicy", name) == nil {
 				t.Errorf("cluster policy %s missing in pod mode", name)
 			}
+		}
+		// NetworkPolicies off: no gateway policies, and no right to make one.
+		off, err := renderChart(helm, append(slices.Clone(podClusterFlags), "--set", "networkPolicy.enabled=false", "--set", "worker.blockPrivateByDefault=false")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offDocs := chartDocs(t, off)
+		if dep := fmt.Sprint(chartObject(offDocs, "Deployment", "t-operator")); strings.Contains(dep, "--sandbox-gateway-policies") {
+			t.Error("networkPolicy.enabled=false: the operator still makes gateway policies")
+		}
+		if got := fmt.Sprint(findIn(offDocs, "Role", "t-operator-sandboxes", "aerolvm-sandboxes")["rules"]); strings.Contains(got, "networkpolicies") {
+			t.Errorf("networkPolicy.enabled=false: the operator may still write NetworkPolicies: %s", got)
 		}
 		ac := chartObject(docs, "AerolCluster", "aerolvm")
 		if pools := fmt.Sprint(dig(ac, "spec")["workerPools"]); !strings.Contains(pools, "quota:map[cpu:4 memoryGiB:8]") {

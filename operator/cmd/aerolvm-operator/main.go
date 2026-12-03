@@ -42,6 +42,7 @@ type options struct {
 	namespace        string
 	workerNamespace  string
 	sandboxNamespace string
+	gatewayPolicies  bool
 	templates        string
 	metricsAddr      string
 	probeAddr        string
@@ -61,6 +62,7 @@ func parse(args []string) (options, error) {
 	fs.StringVar(&o.namespace, "namespace", os.Getenv("POD_NAMESPACE"), "namespace of the AerolClusters, servers and gateways")
 	fs.StringVar(&o.workerNamespace, "worker-namespace", "", "namespace of the worker pods (default: --namespace)")
 	fs.StringVar(&o.sandboxNamespace, "sandbox-namespace", "", "namespace of pod-mode workers' sandbox pods (install mode pod); empty: no pod mode")
+	fs.BoolVar(&o.gatewayPolicies, "sandbox-gateway-policies", false, "make each pod-mode worker the NetworkPolicy that lets its sandbox pods reach its egress gateway (the chart sets it with networkPolicy.enabled); needs --sandbox-namespace")
 	fs.StringVar(&o.templates, "pod-templates", "aerolvm-pod-templates", "ConfigMap with the server, gateway and worker pod templates")
 	fs.StringVar(&o.metricsAddr, "metrics-bind-address", ":8080", "")
 	fs.StringVar(&o.probeAddr, "health-probe-bind-address", ":8081", "")
@@ -92,6 +94,9 @@ func parse(args []string) (options, error) {
 		// The operator deletes pods there by a label its own workers
 		// also carry (aerolvm.io/node): never in a namespace of theirs.
 		return o, fmt.Errorf("--sandbox-namespace %s must be a namespace of its own, not --namespace or --worker-namespace", o.sandboxNamespace)
+	}
+	if o.gatewayPolicies && o.sandboxNamespace == "" {
+		return o, fmt.Errorf("--sandbox-gateway-policies needs --sandbox-namespace")
 	}
 	if o.joinCAFile == "" {
 		o.joinCAFile = filepath.Join(o.certDir, "ca.crt")
@@ -173,13 +178,14 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		return err
 	}
 	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Scheme: scheme, Recorder: rec, WorkerNamespace: o.workerNamespace,
+		SandboxNamespace: o.sandboxNamespace, GatewayPolicies: o.gatewayPolicies,
 		Templates: o.templates, Reader: mgr.GetAPIReader(), Forward: forward}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := (&controller.NodeReconciler{
 		Client: mgr.GetClient(), Scheme: scheme, Recorder: rec,
 		Namespace: o.namespace, WorkerNamespace: o.workerNamespace, SandboxNamespace: o.sandboxNamespace, Templates: o.templates,
-		Reader: mgr.GetAPIReader(), MaxConcurrentReconciles: o.nodeConcurrency,
+		Reader: mgr.GetAPIReader(), MaxConcurrentReconciles: o.nodeConcurrency, GatewayPolicies: o.gatewayPolicies,
 		JoinURL: o.joinURL, JoinCA: func() ([]byte, error) { return os.ReadFile(o.joinCAFile) },
 	}).SetupWithManager(mgr); err != nil {
 		return err
