@@ -48,9 +48,9 @@ The guest calls `sts.<region>.amazonaws.com` and `kms.<region>.amazonaws.com` ov
     cidrs: [10.20.30.0/24]   # the subnets of your STS and KMS endpoints
   ```
 
-A sandbox's own egress policy keeps these two names open on port 443, during every boot of its guest, the first one and each start: if the policy is an allow list, AerolVM adds them to it; block-all becomes an allow list of just these two names. Every other rule of the policy still holds while the guest boots. An allow list with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker.
+A sandbox's own egress policy keeps these two names open during every boot of its guest, the first one and each start. If the policy has an allow list, egress profiles or a deny list, AerolVM adds them to its allow list; block-all becomes an allow list of just these two names. A sandbox with no egress policy, or in learn mode, is left as it is. Every other rule of the policy still holds while the guest boots. A policy names hosts, not ports, so the two names are open on ports 80 and 443. That opens nothing more: the egress gateway looks up each name and connects to it itself, and the guest uses only 443. A policy with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker. Because the gateway reaches the two names even where a deny list or [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) blocks their addresses, those do not cut the guest off. With VPC endpoints, the `internal_zone` above is still needed: the gateway reaches a private address only for a name listed there.
 
-A create is refused at once, with `409`, if the operator's settings would block the two names anyway: a `ceiling` in the private-network policy file that does not take them, or [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) where it would block them. This is better than a guest that boots and then cannot reach its key.
+A create is refused at once, with `409`, if the `ceiling` in the private-network policy file does not take the two names: no policy can reach past the ceiling. Add them to `ceiling.allow_out` (for example `*.eu-west-1.amazonaws.com`). This is better than a guest that boots and then cannot reach its key. A missing `internal_zone` entry cannot be caught at create, because it depends on what the names resolve to: the guest's boot then fails while it waits for its key.
 
 ## Step 1: let the sandbox assume your role
 
@@ -211,7 +211,8 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
 
 - it has no `awsRoleArn`: the guest needs a role to reach the key;
 - the role's ARN is outside the `aws` partition: the guest calls only the `amazonaws.com` endpoints;
-- the sandbox's ID is longer than 64 characters: the guest names its STS session after the sandbox, and STS takes at most 64. IDs AerolVM makes are shorter. This matters only if you choose your own IDs.
+- the sandbox's ID is longer than 64 characters: the guest names its STS session after the sandbox, and STS takes at most 64. IDs AerolVM makes are shorter. This matters only if you choose your own IDs;
+- the operator's egress `ceiling` does not take STS and KMS in the key's region (see [Before you start](#before-you-start)).
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
@@ -291,7 +292,7 @@ With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sand
 - files (read, write, list, upload, download, watch) and git;
 - the code interpreters.
 
-The sandbox's own program (its image's command, or `containerCommand`) runs as usual, and its ports work through [public URLs](/public-urls/) and the port proxy. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
+The sandbox's own program (its image's command, or `containerCommand`) runs as usual, and its ports work through [public URLs](/public-urls/) and the port proxy. In a sealed sandbox the port proxy connects to the sandbox's own network address, never to `127.0.0.1`, so a program that listens only on `127.0.0.1` stays out of the host's reach. Listen on `0.0.0.0` for a port you want to reach. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
 
 The `open` profile allows everything, as on any sandbox. By default a server releases no token to an `open` guest (`SB_CONFIDENTIAL_PROFILES=sealed`), and a key policy that requires PCR17 = `sealed` gives one nothing either, because the host could run commands inside it and read the key. Keep both: the server's check stops an `open` guest early, and your key policy holds even if a server is set to release to `open` guests.
 
@@ -329,9 +330,10 @@ This needs cluster version 23 on every server: run `aerolvm upgrade finalize` af
 |---|---|
 | 409 `confidential_refused: ... the create needs identity with aws_role_arn` | Every confidential sandbox on this worker needs a role. |
 | 409 `confidential_refused: ... identity is AWS only` | Azure and Google identities are not taken in a confidential sandbox. |
-| 409 `confidential_refused`, naming the sandbox ID's length | Use an ID of 64 characters or fewer. |
-| 409 `confidential_refused`, naming the partition | The role or the key is outside the `aws` partition. |
-| 409 `confidential_refused`, naming STS or KMS | The operator's egress `ceiling` or `SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT` would block the guest's way to STS or KMS. See [Before you start](#before-you-start). |
+| 409 `confidential_refused: ... which takes at most 64 characters; this one has <n>` | The sandbox ID is too long for the guest's STS session name. Use an ID of 64 characters or fewer. |
+| 409 `confidential_refused: ... is not an IAM role ARN in the aws partition` | The role is outside the `aws` partition. (A key outside it stops `sandboxd` at start.) |
+| 409 `confidential_refused: ... this deployment's egress ceiling does not let them out` | The operator's egress `ceiling` does not take STS and KMS in the key's region. Add them to `ceiling.allow_out`. See [Before you start](#before-you-start). |
+| A create or start fails with `the sandbox's egress for STS and KMS` | The egress gateway did not take the sandbox, so its guest could not reach its key. A stopped sandbox stays stopped: start it again once the gateway is back. |
 | In a cluster, every create or start fails with `the release of the sandbox's token` | The cluster version may be below 23, or the sandbox was placed before it reached 23. See [In a cluster](#in-a-cluster). |
 | 409 `confidential_refused: it cannot pause` | Use stop. |
 | 403 `refused: this confidential sandbox's profile is sealed` | The sandbox is `sealed`; the host cannot run commands in it or read its files. |
