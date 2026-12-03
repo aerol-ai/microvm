@@ -882,6 +882,8 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 		"imageMeasure":    "ImageMeasure",
 		"profileMeasure":  "ProfileMeasure",
 		"sandboxMeasure":  "SandboxMeasure",
+		"kmsMeasure":      "KMSMeasure",
+		"kmsNone":         "KMSNone",
 		"agentPath":       "guestToolboxPath",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
@@ -906,10 +908,17 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	if got, want := jsonTags(t, filepath.Join(fc, "nitro_guest.go"), "guestBootNetwork"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootNetwork"); !slices.Equal(got, want) {
 		t.Errorf("the driver's BOOT network has fields %v, the init reads %v", got, want)
 	}
-	// The driver's profile and root disk are ones the init takes.
+	// The KMS settings: the driver sends pkg/confidential's KMS, the init
+	// reads its bootKMS.
+	if got, want := jsonTags(t, filepath.Join(root, "pkg", "confidential", "confidential.go"), "KMS"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootKMS"); !slices.Equal(got, want) {
+		t.Errorf("the driver's KMS settings have fields %v, the init reads %v", got, want)
+	}
+	// The profiles: the init keeps every one pkg/confidential names (the
+	// node's setting is checked against those).
 	boot := string(mustRead(t, filepath.Join(initDir, "boot.go")))
-	if !strings.Contains(boot, `var profiles = map[string]bool{"`+drv["guestProfileOpen"]+`": true}`) {
-		t.Errorf("the init does not take the driver's profile %q", drv["guestProfileOpen"])
+	conf := goConsts(t, filepath.Join(root, "pkg", "confidential", "confidential.go"))
+	if !strings.Contains(boot, `var profiles = map[string]bool{"`+conf["ProfileOpen"]+`": true, "`+conf["ProfileSealed"]+`": true}`) {
+		t.Errorf("the init does not keep the profiles %q and %q", conf["ProfileOpen"], conf["ProfileSealed"])
 	}
 	for _, disk := range []string{drv["guestRootDisk"], drv["guestImageDisk"]} {
 		if !regexp.MustCompile(`^vd[a-z]$`).MatchString(disk) || !strings.Contains(boot, "diskRE      = regexp.MustCompile(`^vd[a-z]$`)") {

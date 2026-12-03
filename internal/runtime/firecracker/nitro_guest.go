@@ -61,20 +61,20 @@ const (
 	// guestInitPort is the vsock port aerolvm-guest-init dials on the
 	// parent; Firecracker hands it to <vsock UDS>_<port> next to the VM.
 	guestInitPort = 5000
-	// guestInitProtocol is the init's protocol this driver speaks. 3: the
-	// guest builds its disk from the image drive (cmd/aerolvm-guest-init
-	// protocol.go).
-	guestInitProtocol = 3
+	// guestInitProtocol is the init's protocol this driver speaks. 4:
+	// BOOT measures PCR16-19 and DISK builds the disk, its key from KMS
+	// released to the guest's own key or from the NSM (cmd/aerolvm-guest-
+	// init protocol.go).
+	guestInitProtocol = 4
 	// eifFileName is the EIF's name inside the VM's run folder (the jail).
 	eifFileName = "nitro-guest.eif"
 	// guestAttestationName is the record of the boot's attestation, in the
 	// VM's run folder: the document, its nonce and the PCR16-18 texts, so
 	// anyone on the node can check the document (the live check does).
 	guestAttestationName = "guest-attestation.json"
-	// guestProfileOpen is the confidential profile every sandbox gets for
-	// now: every host operation allowed, as today. The init takes no
-	// profile it cannot keep (cmd/aerolvm-guest-init boot.go profiles).
-	guestProfileOpen = "open"
+	// guestProfileOpen is the profile a node gets when it names none
+	// (SB_FIRECRACKER_NITRO_PROFILE): every host operation allowed.
+	guestProfileOpen = confidential.ProfileOpen
 	// guestRootDisk and guestImageDisk are the guest's devices for the
 	// two drives configureVMM attaches: the empty disk the guest encrypts
 	// first, the image drive second.
@@ -102,6 +102,12 @@ const (
 	// guestInitMaxLine bounds a line from the init: a DOC line is the
 	// longest (the NSM's answer is at most 12 KiB, base64 makes it 16).
 	guestInitMaxLine = 64 << 10
+	// guestBootStepTimeout bounds BOOT's answer: the measuring, the
+	// network and, with KMS, the guest's RSA key.
+	guestBootStepTimeout = time.Minute
+	// guestMaxWrappedKey bounds a wrapped key's base64 (KMS's
+	// CiphertextBlob is at most 6 KiB).
+	guestMaxWrappedKey = 8192
 )
 
 // publishedGuestPCRs are the measured guest's published PCR0-2 and PCR6
@@ -121,6 +127,11 @@ type guestAttestPolicy struct {
 	now   func() time.Time          // nil is time.Now
 	nonce func([]byte) (int, error) // nil is crypto/rand.Read
 }
+
+// SetGuestReleaser wires what releases a confidential guest's token
+// (*service.Service): a node with SB_CONFIDENTIAL_KMS_KEY_ARN needs it.
+// Called once from pkg/daemon after the service is built.
+func (d *Driver) SetGuestReleaser(r sbruntime.GuestReleaser) { d.releaser = r }
 
 // GuestAttestationRecorder takes the result of every measured boot's
 // attestation check, for the audit log; *service.Service implements it
@@ -177,13 +188,54 @@ type guestMeasure struct {
 	Profile string `json:"profile"`
 	// Agent is the SHA-256 of the agent on the image drive.
 	Agent string `json:"agent,omitempty"`
+	// KMS is where the disk key lives (PCR19); nil keeps it in the guest.
+	KMS *confidential.KMS `json:"kms,omitempty"`
+	// WrappedKey is the disk key KMS made at the first boot, wrapped by the
+	// customer's key (base64 of the CiphertextBlob): ciphertext only, kept
+	// with the VM and its stopped disk so a start opens the disk again.
+	WrappedKey string `json:"wrapped_key,omitempty"`
 }
 
 // newGuestMeasure is a create's measure: the sandbox, its owner (the
 // service pins it on the create's context, runtime.CreateOwner), the
-// image's digest when the disk was pulled by one, and the open profile.
-func newGuestMeasure(req models.CreateSandboxRequest, sandboxID, owner string) guestMeasure {
-	return guestMeasure{SandboxID: sandboxID, Owner: owner, Image: pulledDigest(req.Image), Profile: guestProfileOpen}
+// image's digest when the disk was pulled by one, the node's profile and,
+// on a node with SB_CONFIDENTIAL_KMS_KEY_ARN, where the disk key lives:
+// the customer's key, the role the sandbox's identity names, the issuer.
+func (d *Driver) newGuestMeasure(req models.CreateSandboxRequest, sandboxID, owner string) (guestMeasure, error) {
+	m := guestMeasure{SandboxID: sandboxID, Owner: owner, Image: pulledDigest(req.Image), Profile: d.guestProfile()}
+	if d.confidential() && d.cfg.ConfidentialKMSKeyARN != "" {
+		k, err := d.guestKMS(req)
+		if err != nil {
+			return m, err
+		}
+		m.KMS = &k
+	}
+	return m, nil
+}
+
+// guestProfile is the node's profile (PCR17).
+func (d *Driver) guestProfile() string {
+	if p := strings.TrimSpace(d.cfg.NitroProfile); p != "" {
+		return p
+	}
+	return guestProfileOpen
+}
+
+// errConfidentialKMSIdentity is a confidential create on a KMS node with no
+// role to assume.
+var errConfidentialKMSIdentity = errors.New("a confidential sandbox on this node wraps its disk key with the customer's KMS key (SB_CONFIDENTIAL_KMS_KEY_ARN) as its own team role: the create needs identity.aws_role_arn")
+
+// guestKMS is a create's KMS settings: the customer's key and this
+// deployment's issuer, and the role the sandbox's identity names.
+func (d *Driver) guestKMS(req models.CreateSandboxRequest) (confidential.KMS, error) {
+	if req.Identity == nil || strings.TrimSpace(req.Identity.AWSRoleARN) == "" {
+		return confidential.KMS{}, fmt.Errorf("firecracker runtime: %w", errConfidentialKMSIdentity)
+	}
+	k, err := confidential.NewKMS(strings.TrimSpace(req.Identity.AWSRoleARN), d.cfg.ConfidentialKMSKeyARN, d.cfg.IdentityIssuerURL)
+	if err != nil {
+		return confidential.KMS{}, fmt.Errorf("firecracker runtime: %w", err)
+	}
+	return k, nil
 }
 
 var sha256DigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -203,23 +255,20 @@ func pulledDigest(image string) string {
 	return ""
 }
 
-// texts are the PCR16, PCR17 and PCR18 texts.
-func (m guestMeasure) texts() [3]string {
-	return [3]string{
-		fmt.Sprintf(guestImageMeasure, m.Image, m.Agent),
-		fmt.Sprintf(guestProfileMeasure, m.Profile),
-		fmt.Sprintf(guestSandboxMeasure, m.SandboxID, m.Owner),
-	}
-}
-
-// pcrs are the values PCR16-18 hold once the init measured texts, in hex.
-func (m guestMeasure) pcrs() [3]string {
-	var out [3]string
-	for i, text := range m.texts() {
-		out[i] = measurePCR(text)
+// measures is m as pkg/confidential names it.
+func (m guestMeasure) measures() confidential.Measures {
+	out := confidential.Measures{Image: m.Image, Agent: m.Agent, Profile: m.Profile, SandboxID: m.SandboxID, Owner: m.Owner}
+	if m.KMS != nil {
+		out.KMS = *m.KMS
 	}
 	return out
 }
+
+// texts are the PCR16-19 texts.
+func (m guestMeasure) texts() [4]string { return m.measures().Texts() }
+
+// pcrs are the values PCR16-19 hold once the init measured texts, in hex.
+func (m guestMeasure) pcrs() [4]string { return m.measures().PCRs() }
 
 // measurePCR is a PCR measured once with text, in hex.
 func measurePCR(text string) string { return confidential.MeasuredPCRHex(text) }
@@ -230,17 +279,21 @@ func measuredPCR(text string) []byte { return confidential.MeasuredPCR(text) }
 
 // guestBootConfig is the BOOT line's JSON (cmd/aerolvm-guest-init boot.go
 // bootConfig): the measure, the network, the two drives, the agent's
-// environment and the guest's resolv.conf.
+// environment, the guest's resolv.conf, and where the disk key lives with,
+// on a start, the key KMS wrapped at the first boot.
 type guestBootConfig struct {
 	SandboxID  string            `json:"sandbox_id"`
 	Owner      string            `json:"owner"`
 	Image      string            `json:"image"`
+	Agent      string            `json:"agent"`
 	Profile    string            `json:"profile"`
 	Network    guestBootNetwork  `json:"network"`
 	Disk       string            `json:"disk"`
 	ImageDrive string            `json:"image_drive"`
 	AgentEnv   map[string]string `json:"agent_env"`
 	ResolvConf string            `json:"resolv_conf"`
+	KMS        *confidential.KMS `json:"kms,omitempty"`
+	WrappedKey string            `json:"wrapped_key,omitempty"`
 }
 
 type guestBootNetwork struct {
@@ -257,7 +310,7 @@ func guestBoot(m guestMeasure, slot *TapSlot, toolboxToken string) (guestBootCon
 		return guestBootConfig{}, errors.New("the sandbox's TAP slot has no usable IPv4 address")
 	}
 	return guestBootConfig{
-		SandboxID: m.SandboxID, Owner: m.Owner, Image: m.Image, Profile: m.Profile,
+		SandboxID: m.SandboxID, Owner: m.Owner, Image: m.Image, Agent: m.Agent, Profile: m.Profile, KMS: m.KMS, WrappedKey: m.WrappedKey,
 		Network: guestBootNetwork{
 			MAC:     macFromSlot(slot),
 			Address: n.GuestIP + "/" + strconv.Itoa(n.PrefixLen),
@@ -289,6 +342,15 @@ func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error 
 	if _, ok := d.rootfs.(ImageDriveBuilder); !ok {
 		return fmt.Errorf("firecracker runtime: this node's image builder cannot write the image drive a confidential sandbox needs: %w",
 			models.ErrRuntimeNotImplemented)
+	}
+	if d.cfg.ConfidentialKMSKeyARN != "" {
+		if _, err := d.guestKMS(req); err != nil {
+			return err
+		}
+		if d.releaser == nil {
+			return fmt.Errorf("firecracker runtime: nothing releases a confidential guest's token on this node (the service sets it at start): %w",
+				models.ErrRuntimeNotImplemented)
+		}
 	}
 	return nil
 }
@@ -324,7 +386,7 @@ func (d *Driver) buildConfidentialDisks(ctx context.Context, req models.CreateSa
 	return drive, nil
 }
 
-// guestBootTimeout bounds BOOT's answer for an image drive of size bytes.
+// guestBootTimeout bounds DISK's answer for an image drive of size bytes.
 func guestBootTimeout(size int64) time.Duration {
 	return min(guestBootBase+time.Duration(size/guestBootRate)*time.Second, guestBootMax)
 }
@@ -400,7 +462,7 @@ type guestAttestation struct {
 // the document (checkGuestDocument), writes the record into runDir, and
 // says DONE. Every wait is bounded; ctx ends them all. Whatever the
 // outcome, it hands the recorder one result.
-func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m guestMeasure, driveSize int64) (err error) {
+func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m *guestMeasure, driveSize int64) (err error) {
 	res := sbruntime.GuestAttestation{SandboxID: m.SandboxID, Owner: m.Owner, Check: sbruntime.GuestAttestationGuestFailed}
 	defer func() {
 		if err == nil {
@@ -460,7 +522,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	if err != nil {
 		return err
 	}
-	answer, err := step("BOOT "+base64.StdEncoding.EncodeToString(raw), guestBootTimeout(driveSize))
+	answer, err := step("BOOT "+base64.StdEncoding.EncodeToString(raw), guestBootStepTimeout)
 	if err != nil {
 		return fmt.Errorf("BOOT: %w", err)
 	}
@@ -472,9 +534,9 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	want := m.pcrs()
 	texts := m.texts()
 	if len(values) != len(want) {
-		return fmt.Errorf("the guest answered %q, not three PCR values", guestLine(answer))
+		return fmt.Errorf("the guest answered %q, not %d PCR values", guestLine(answer), len(want))
 	}
-	rec := guestAttestation{SandboxID: m.SandboxID, Hello: hello, Measure: m, Texts: map[string]string{}, PCRs: map[string]string{}}
+	rec := guestAttestation{SandboxID: m.SandboxID, Hello: hello, Measure: *m, Texts: map[string]string{}, PCRs: map[string]string{}}
 	for i := range want {
 		index := strconv.Itoa(16 + i)
 		if values[i] != want[i] {
@@ -483,13 +545,27 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 		}
 		rec.Texts[index], rec.PCRs[index] = texts[i], want[i]
 	}
-	nonce := make([]byte, 32)
-	readNonce := d.guestAttest.nonce
-	if readNonce == nil {
-		readNonce = rand.Read
-	}
-	if _, err := readNonce(nonce); err != nil {
-		return err
+	// With KMS a server makes the nonce: it checks the same document
+	// before it releases the sandbox's token (D12). Otherwise this node
+	// makes one.
+	var nonce []byte
+	if m.KMS != nil {
+		if d.releaser == nil {
+			return errors.New("nothing releases a confidential guest's token on this node")
+		}
+		if nonce, err = d.releaser.GuestReleaseNonce(ctx, m.SandboxID); err != nil {
+			res.Check = sbruntime.GuestAttestationReleaseRefused
+			return fmt.Errorf("a nonce for the release: %w", err)
+		}
+	} else {
+		nonce = make([]byte, 32)
+		readNonce := d.guestAttest.nonce
+		if readNonce == nil {
+			readNonce = rand.Read
+		}
+		if _, err := readNonce(nonce); err != nil {
+			return err
+		}
 	}
 	rec.Nonce = hex.EncodeToString(nonce)
 	res.Nonce = rec.Nonce
@@ -513,9 +589,40 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 		res.Check = sbruntime.GuestAttestationNoDocument
 		return errors.New("the guest's attestation document is not base64")
 	}
-	if err := d.checkGuestDocument(nsmAnswer, m, nonce, sent, received, &res); err != nil {
+	if err := d.checkGuestDocument(nsmAnswer, *m, nonce, sent, received, &res); err != nil {
 		return err
 	}
+	// The disk: with KMS, the token a server sealed to the guest's key,
+	// which the worker carries and cannot open.
+	disk := "DISK"
+	if m.KMS != nil {
+		rel, err := d.releaser.ReleaseGuestToken(ctx, m.SandboxID, nonce, nsmAnswer)
+		if err != nil {
+			res.Check = sbruntime.GuestAttestationReleaseRefused
+			return fmt.Errorf("the release of the sandbox's token: %w", err)
+		}
+		disk += " " + base64.StdEncoding.EncodeToString(rel.Sealed)
+	}
+	answer, err = step(disk, guestBootTimeout(driveSize))
+	if err != nil {
+		return fmt.Errorf("DISK: %w", err)
+	}
+	ready, ok := strings.CutPrefix(answer+" ", "READY ")
+	if !ok {
+		return fmt.Errorf("the guest could not build its disk: %s", guestLine(answer))
+	}
+	ready = strings.TrimSpace(ready)
+	switch {
+	case m.KMS != nil && m.WrappedKey == "":
+		// The first boot: KMS made the disk key; keep it, wrapped.
+		if _, err := base64.StdEncoding.DecodeString(ready); err != nil || ready == "" || len(ready) > guestMaxWrappedKey {
+			return fmt.Errorf("the guest's first boot gave no wrapped disk key: %q", guestLine(answer))
+		}
+		m.WrappedKey = ready
+	case ready != "":
+		return fmt.Errorf("the guest answered %q, with a wrapped key it should not have made", guestLine(answer))
+	}
+	rec.Measure = *m
 	rec.Document, rec.At = doc, time.Now().UTC()
 	rec.Verified, rec.DocumentSHA256 = true, res.DocumentSHA256
 	if err := writeGuestAttestation(runDir, rec); err != nil {
@@ -525,8 +632,8 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 		return fmt.Errorf("DONE: the guest answered %q (%v)", guestLine(answer), err)
 	}
 	d.logger.Info("firecracker create: measured guest booted",
-		"sandbox_id", m.SandboxID, "hello", hello, "pcr0", res.PCR0, "pcr16", want[0], "pcr17", want[1], "pcr18", want[2],
-		"document_sha256", res.DocumentSHA256)
+		"sandbox_id", m.SandboxID, "hello", hello, "pcr0", res.PCR0, "pcr16", want[0], "pcr17", want[1], "pcr18", want[2], "pcr19", want[3],
+		"kms", m.KMS != nil, "document_sha256", res.DocumentSHA256)
 	return nil
 }
 
@@ -550,7 +657,7 @@ func (d *Driver) checkGuestDocument(nsmAnswer []byte, m guestMeasure, nonce []by
 	}
 	doc, err := nitroattest.Verify(cose, want)
 	if doc != nil {
-		res.PCR0, res.PCR16, res.PCR17, res.PCR18 = doc.PCR(0), doc.PCR(16), doc.PCR(17), doc.PCR(18)
+		res.PCR0, res.PCR16, res.PCR17, res.PCR18, res.PCR19 = doc.PCR(0), doc.PCR(16), doc.PCR(17), doc.PCR(18), doc.PCR(19)
 	}
 	if err != nil {
 		if c := nitroattest.CheckOf(err); c != "" {
@@ -567,8 +674,13 @@ func (d *Driver) guestAttestWant(m guestMeasure, nonce []byte, sent, received ti
 	if published == nil {
 		published = publishedGuestPCRs
 	}
-	pcrs := make(map[int][]byte, len(published)+3)
+	pcrs := make(map[int][]byte, len(published)+4)
 	for i, h := range published {
+		if h == "" {
+			// A test's policy: this PCR is not checked (a live document
+			// from a guest that measured fewer PCRs).
+			continue
+		}
 		b, err := hex.DecodeString(h)
 		if err != nil {
 			return nitroattest.Want{}, fmt.Errorf("the measured guest's pinned PCR%d is not hex: %w", i, err)
@@ -578,7 +690,7 @@ func (d *Driver) guestAttestWant(m guestMeasure, nonce []byte, sent, received ti
 	for i, text := range m.texts() {
 		// A PCR the policy pins wins: a test pins a live document's.
 		// Production's pins (publishedGuestPCRs) are PCR0-2 and PCR6 only.
-		if _, pinned := pcrs[16+i]; !pinned {
+		if _, pinned := published[16+i]; !pinned {
 			pcrs[16+i] = measuredPCR(text)
 		}
 	}
@@ -672,12 +784,13 @@ func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken
 	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m, driveSize: driveSize}, nil
 }
 
-// finish boots the init; nil-safe.
+// finish boots the init; nil-safe. b.measure then holds what the boot
+// added to it (the wrapped disk key of a first boot with KMS).
 func (b *measuredBoot) finish(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
-	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, b.measure, b.driveSize); err != nil {
+	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, &b.measure, b.driveSize); err != nil {
 		return fmt.Errorf("firecracker runtime: measured guest: %w", err)
 	}
 	return nil

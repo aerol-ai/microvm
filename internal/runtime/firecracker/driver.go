@@ -183,6 +183,8 @@ type Driver struct {
 	// (SetGuestAttestationRecorder); nil records nothing.
 	guestAttest    guestAttestPolicy
 	attestRecorder GuestAttestationRecorder
+	// releaser releases a confidential guest's token (SetGuestReleaser).
+	releaser sbruntime.GuestReleaser
 
 	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
@@ -340,6 +342,14 @@ type Config struct {
 	// place of KernelImage (nitro_guest.go). Mirrors
 	// SB_FIRECRACKER_NITRO_EIF; read only in confidential mode.
 	NitroEIF string
+	// NitroProfile is the profile a confidential guest runs (PCR17);
+	// ConfidentialKMSKeyARN and IdentityIssuerURL are where its disk key
+	// lives (PCR19): the customer's key and this deployment's issuer.
+	// Mirror SB_FIRECRACKER_NITRO_PROFILE, SB_CONFIDENTIAL_KMS_KEY_ARN and
+	// SB_IDENTITY_ISSUER_URL; read only in confidential mode.
+	NitroProfile          string
+	ConfidentialKMSKeyARN string
+	IdentityIssuerURL     string
 }
 
 // FromDaemonConfig copies the Firecracker-relevant fields out of the full
@@ -348,28 +358,31 @@ type Config struct {
 // is the only caller.
 func FromDaemonConfig(c config.Config) Config {
 	return Config{
-		FirecrackerBinary:    c.FirecrackerBinary,
-		JailerBinary:         c.JailerBinary,
-		KernelImage:          c.FirecrackerKernelImage,
-		RunDir:               c.FirecrackerRunDir,
-		TemplatesDir:         c.FirecrackerTemplatesDir,
-		UseJailer:            c.UseJailer,
-		JailerChrootBase:     c.JailerChrootBase,
-		JailerUID:            c.JailerUID,
-		JailerGID:            c.JailerGID,
-		SnapshotVerifyOnLoad: c.FirecrackerSnapshotVerifyOnLoad,
-		SnapshotVerifyMode:   c.FirecrackerSnapshotVerifyMode,
-		OverlayEnabled:       c.FirecrackerOverlayEnabled,
-		OverlayMkfs:          c.FirecrackerOverlayMkfs,
-		Mkfs4Bin:             c.FirecrackerMkfs4Bin,
-		TemplateOverlayGB:    c.FirecrackerTemplateOverlayGB,
-		PostResumeTimeout:    c.FirecrackerSnapshotPostResumeTimeout,
-		ToolboxBinaryPath:    c.ToolboxBinaryPath,
-		VMMCgroupParent:      c.HostProcessCgroupParent,
-		NestedVirt:           c.FirecrackerNestedVirt,
-		Backend:              c.FirecrackerBackend,
-		NitroMode:            c.FirecrackerNitroMode,
-		NitroEIF:             c.FirecrackerNitroEIF,
+		FirecrackerBinary:     c.FirecrackerBinary,
+		JailerBinary:          c.JailerBinary,
+		KernelImage:           c.FirecrackerKernelImage,
+		RunDir:                c.FirecrackerRunDir,
+		TemplatesDir:          c.FirecrackerTemplatesDir,
+		UseJailer:             c.UseJailer,
+		JailerChrootBase:      c.JailerChrootBase,
+		JailerUID:             c.JailerUID,
+		JailerGID:             c.JailerGID,
+		SnapshotVerifyOnLoad:  c.FirecrackerSnapshotVerifyOnLoad,
+		SnapshotVerifyMode:    c.FirecrackerSnapshotVerifyMode,
+		OverlayEnabled:        c.FirecrackerOverlayEnabled,
+		OverlayMkfs:           c.FirecrackerOverlayMkfs,
+		Mkfs4Bin:              c.FirecrackerMkfs4Bin,
+		TemplateOverlayGB:     c.FirecrackerTemplateOverlayGB,
+		PostResumeTimeout:     c.FirecrackerSnapshotPostResumeTimeout,
+		ToolboxBinaryPath:     c.ToolboxBinaryPath,
+		VMMCgroupParent:       c.HostProcessCgroupParent,
+		NestedVirt:            c.FirecrackerNestedVirt,
+		Backend:               c.FirecrackerBackend,
+		NitroMode:             c.FirecrackerNitroMode,
+		NitroEIF:              c.FirecrackerNitroEIF,
+		NitroProfile:          c.FirecrackerNitroProfile,
+		ConfidentialKMSKeyARN: c.ConfidentialKMSKeyARN,
+		IdentityIssuerURL:     c.IdentityIssuerURL,
 	}
 }
 
@@ -1076,7 +1089,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var measured *measuredBoot
 	var measure guestMeasure
 	if !snapshotLoadPath {
-		measure = newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx))
+		if measure, err = d.newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx)); err != nil {
+			return nil, err
+		}
 		var driveSize int64
 		if confidentialDrive != nil {
 			measure.Agent, driveSize = confidentialDrive.Agent, confidentialDrive.SizeBytes
@@ -1207,8 +1222,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		vmNestedVirt = snapshotInfo.SnapshotNestedVirt
 	}
 	if measured != nil {
-		// Before register, which records it with the VM.
-		d.setGuestMeasure(allocID, measure)
+		// Before register, which records it with the VM: the measure,
+		// with the wrapped disk key the guest's first boot made.
+		d.setGuestMeasure(allocID, measured.measure)
 	}
 	d.register(allocID, client, handle, handshakeCID, true, vmNestedVirt)
 

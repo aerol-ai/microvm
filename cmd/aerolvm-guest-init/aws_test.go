@@ -1,0 +1,303 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// AWS's Signature Version 4 test suite's get-vanilla, and a KMS request
+// the AWS SDK for Go v2 signs byte for byte the same way (its v4.Signer
+// gave this signature for these inputs).
+func TestSignV4(t *testing.T) {
+	creds := awsCreds{accessKeyID: "AKIDEXAMPLE", secret: []byte("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")}
+	g, _ := http.NewRequest(http.MethodGet, "https://example.amazonaws.com/", nil)
+	signV4(g, nil, creds, "us-east-1", "service", time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC))
+	if got := g.Header.Get("Authorization"); got != "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, "+
+		"SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31" {
+		t.Errorf("get-vanilla: %s", got)
+	}
+	payload := []byte(`{"KeyId":"arn:aws:kms:eu-west-1:111122223333:key/x","NumberOfBytes":64}`)
+	r, _ := http.NewRequest(http.MethodPost, "https://kms.eu-west-1.amazonaws.com/", bytes.NewReader(payload))
+	r.Header.Set("Content-Type", "application/x-amz-json-1.1")
+	r.Header.Set("X-Amz-Target", "TrentService.GenerateDataKey")
+	creds.sessionToken = "SESSION/TOKEN=="
+	signV4(r, payload, creds, "eu-west-1", "kms", time.Date(2026, 12, 4, 10, 11, 12, 0, time.UTC))
+	if got := r.Header.Get("Authorization"); got != "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261204/eu-west-1/kms/aws4_request, "+
+		"SignedHeaders=content-length;content-type;host;x-amz-date;x-amz-security-token;x-amz-target, "+
+		"Signature=8a733cd2f8ff5a03c490916ed5aa600bfc40450260d9b3785d4594f62cebc5e5" {
+		t.Errorf("kms: %s", got)
+	}
+	if r.Header.Get("X-Amz-Security-Token") != "SESSION/TOKEN==" || r.Header.Get("X-Amz-Date") != "20261204T101112Z" {
+		t.Errorf("headers %v", r.Header)
+	}
+}
+
+func TestSameRole(t *testing.T) {
+	for role, assumed := range map[string]string{
+		"arn:aws:iam::111122223333:role/team-a":      "arn:aws:sts::111122223333:assumed-role/team-a/sb-1",
+		"arn:aws:iam::111122223333:role/path/team-a": "arn:aws:sts::111122223333:assumed-role/team-a/sb-1",
+	} {
+		if err := sameRole(role, assumed); err != nil {
+			t.Errorf("%s / %s: %v", role, assumed, err)
+		}
+	}
+	for _, assumed := range []string{
+		"arn:aws:sts::999999999999:assumed-role/team-a/sb-1",
+		"arn:aws:sts::111122223333:assumed-role/team-b/sb-1",
+		"arn:aws-cn:sts::111122223333:assumed-role/team-a/sb-1",
+		"arn:aws:iam::111122223333:assumed-role/team-a/sb-1",
+		"arn:aws:sts::111122223333:federated-user/x",
+		"garbage",
+	} {
+		if err := sameRole("arn:aws:iam::111122223333:role/team-a", assumed); err == nil {
+			t.Errorf("%s taken", assumed)
+		}
+	}
+}
+
+// fakeAWS is STS and KMS for one region, behind TLS for their real names
+// with a test root, which the init trusts in place of Amazon's. KMS keeps
+// one data key per CiphertextBlob and answers to the key in the
+// attestation document the fake NSM made (pub).
+type fakeAWS struct {
+	t      *testing.T
+	srv    *httptest.Server
+	region string
+
+	mu      sync.Mutex
+	role    string // the role STS assumes
+	token   string // the token STS takes
+	assumed string // the ARN STS answers with; "" is role's
+	keyARN  string
+	// answerKeyID, when set, is the KeyId KMS answers with.
+	answerKeyID string
+	pub         func() *rsa.PublicKey
+	dataKey     []byte
+	stsCalls    []url.Values
+	kmsCalls    []map[string]any
+	// fail: the next answers of a call kind ("sts", "kms"): status and code.
+	fail map[string][]awsError
+}
+
+func newFakeAWS(t *testing.T, region, role, keyARN string, pub func() *rsa.PublicKey) *fakeAWS {
+	t.Helper()
+	f := &fakeAWS{t: t, region: region, role: role, keyARN: keyARN, pub: pub, dataKey: bytes.Repeat([]byte{0xD7}, 64), fail: map[string][]awsError{}}
+	ca, caKey := testCA(t)
+	leaf := testLeaf(t, ca, caKey, "sts."+region+".amazonaws.com", "kms."+region+".amazonaws.com")
+	f.srv = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
+	f.srv.TLS = &tls.Config{Certificates: []tls.Certificate{leaf}}
+	f.srv.StartTLS()
+	t.Cleanup(f.srv.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	oldRoots, oldDial := awsRoots, awsDial
+	awsRoots = pool
+	addr := f.srv.Listener.Addr().String()
+	awsDial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	t.Cleanup(func() { awsRoots, awsDial = oldRoots, oldDial })
+	return f
+}
+
+func (f *fakeAWS) nextFailure(kind string) *awsError {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if q := f.fail[kind]; len(q) > 0 {
+		f.fail[kind] = q[1:]
+		e := q[0]
+		return &e
+	}
+	return nil
+}
+
+func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	switch r.Host {
+	case "sts." + f.region + ".amazonaws.com":
+		form, _ := url.ParseQuery(string(body))
+		f.mu.Lock()
+		f.stsCalls = append(f.stsCalls, form)
+		f.mu.Unlock()
+		if e := f.nextFailure("sts"); e != nil {
+			w.WriteHeader(e.status)
+			fmt.Fprintf(w, `<ErrorResponse><Error><Code>%s</Code><Message>%s</Message></Error></ErrorResponse>`, e.code, e.message)
+			return
+		}
+		if form.Get("Action") != "AssumeRoleWithWebIdentity" || form.Get("RoleArn") != f.role || form.Get("WebIdentityToken") != f.token ||
+			form.Get("DurationSeconds") != "900" || form.Get("Version") != "2011-06-15" {
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, `<ErrorResponse><Error><Code>AccessDenied</Code><Message>Not authorized</Message></Error></ErrorResponse>`)
+			return
+		}
+		assumed := f.assumed
+		if assumed == "" {
+			parts := strings.SplitN(f.role, ":", 6)
+			name := parts[5][strings.LastIndex(parts[5], "/")+1:]
+			assumed = "arn:aws:sts::" + parts[4] + ":assumed-role/" + name + "/" + form.Get("RoleSessionName")
+		}
+		fmt.Fprintf(w, `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult>
+<Credentials><AccessKeyId>ASIAFAKE</AccessKeyId><SecretAccessKey>fake-secret</SecretAccessKey><SessionToken>fake-session</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration></Credentials>
+<AssumedRoleUser><Arn>%s</Arn><AssumedRoleId>AROA:x</AssumedRoleId></AssumedRoleUser></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`, assumed)
+	case "kms." + f.region + ".amazonaws.com":
+		var in map[string]any
+		_ = json.Unmarshal(body, &in)
+		f.mu.Lock()
+		f.kmsCalls = append(f.kmsCalls, in)
+		f.mu.Unlock()
+		if e := f.nextFailure("kms"); e != nil {
+			w.WriteHeader(e.status)
+			fmt.Fprintf(w, `{"__type":%q,"message":%q}`, e.code, e.message)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		if !strings.Contains(auth, "Credential=ASIAFAKE/") || !strings.Contains(auth, "/"+f.region+"/kms/aws4_request") ||
+			r.Header.Get("X-Amz-Security-Token") != "fake-session" || r.Header.Get("Content-Type") != "application/x-amz-json-1.1" {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"__type":"IncompleteSignatureException","message":"bad signature"}`)
+			return
+		}
+		ec, _ := in["EncryptionContext"].(map[string]any)
+		rec, _ := in["Recipient"].(map[string]any)
+		if in["KeyId"] != f.keyARN || rec["KeyEncryptionAlgorithm"] != kmsKeyAlgorithm || rec["AttestationDocument"] == "" ||
+			ec[diskContextPurpose] != diskPurpose || ec[diskContextSandbox] == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"__type":"AccessDeniedException","message":"not allowed"}`)
+			return
+		}
+		keyID := f.keyARN
+		if f.answerKeyID != "" {
+			keyID = f.answerKeyID
+		}
+		out := map[string]any{"KeyId": keyID, "CiphertextForRecipient": buildCMS(f.t, f.pub(), f.dataKey, cmsOptions{ber: true})}
+		switch r.Header.Get("X-Amz-Target") {
+		case "TrentService.GenerateDataKey":
+			if in["NumberOfBytes"] != float64(64) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			out["CiphertextBlob"] = []byte("wrapped:" + fmt.Sprint(ec[diskContextSandbox]))
+		case "TrentService.Decrypt":
+			if in["CiphertextBlob"] == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func testCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test root"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true,
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := x509.ParseCertificate(der)
+	return cert, key
+}
+
+func testLeaf(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, names ...string) tls.Certificate {
+	t.Helper()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: names[0]}, DNSNames: names,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// The client against the fake: STS swaps the token, KMS answers both
+// calls, errors come back named, and a failure a wait may fix is retried.
+func TestAWSClient(t *testing.T) {
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	role := "arn:aws:iam::111122223333:role/team-a"
+	keyARN := "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	f := newFakeAWS(t, "eu-west-1", role, keyARN, func() *rsa.PublicKey { return &key.PublicKey })
+	f.token = "the.jwt.token"
+	var slept []time.Duration
+	c := newAWSClient("eu-west-1", time.Now, func(d time.Duration) { slept = append(slept, d) })
+	creds, err := c.assumeRole(role, "sb-1", "the.jwt.token")
+	if err != nil || creds.accessKeyID != "ASIAFAKE" || string(creds.secret) != "fake-secret" || creds.sessionToken != "fake-session" {
+		t.Fatalf("assumeRole = %+v, %v", creds, err)
+	}
+	if got := f.stsCalls[0].Get("RoleSessionName"); got != "sb-1" {
+		t.Errorf("session name %q", got)
+	}
+	in := map[string]any{"KeyId": keyARN, "NumberOfBytes": 64, "EncryptionContext": map[string]string{"sandbox": "sb-1", "purpose": "disk"},
+		"Recipient": kmsRecipient{AttestationDocument: []byte("doc"), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
+	ans, err := c.kms(creds, "GenerateDataKey", in)
+	if err != nil || ans.KeyID != keyARN || string(ans.CiphertextBlob) != "wrapped:sb-1" {
+		t.Fatalf("GenerateDataKey = %+v, %v", ans, err)
+	}
+	if plain, err := openCMS(key, ans.CiphertextForRecipient); err != nil || !bytes.Equal(plain, f.dataKey) {
+		t.Fatalf("its CiphertextForRecipient opens to %x, %v", plain, err)
+	}
+	creds.wipe()
+	if !bytes.Equal(creds.secret, make([]byte, len(creds.secret))) {
+		t.Error("wipe left the secret")
+	}
+
+	// Throttling and AWS's own faults are retried; the rest are not.
+	f.fail["kms"] = []awsError{{status: 400, code: "ThrottlingException", message: "slow down"}, {status: 500, code: "KMSInternalException"}}
+	creds, _ = c.assumeRole(role, "sb-1", "the.jwt.token")
+	if _, err := c.kms(creds, "GenerateDataKey", in); err != nil || len(slept) != 2 {
+		t.Fatalf("after two retryable failures: %v, slept %v", err, slept)
+	}
+	f.fail["kms"] = []awsError{{status: 400, code: "AccessDeniedException", message: "not allowed by the key policy"}}
+	if _, err := c.kms(creds, "Decrypt", in); err == nil || !strings.Contains(err.Error(), "KMS Decrypt: HTTP 400 AccessDeniedException: not allowed by the key policy") {
+		t.Fatalf("KMS denied = %v", err)
+	}
+	f.fail["sts"] = []awsError{{status: 403, code: "AccessDenied", message: "Not authorized to perform sts:AssumeRoleWithWebIdentity"}}
+	if _, err := c.assumeRole(role, "sb-1", "the.jwt.token"); err == nil || !strings.Contains(err.Error(), "HTTP 403 AccessDenied") ||
+		strings.Contains(err.Error(), "the.jwt.token") {
+		t.Fatalf("STS denied = %v", err)
+	}
+	// Another role assumed than the one asked for.
+	f.assumed = "arn:aws:sts::111122223333:assumed-role/other/sb-1"
+	if _, err := c.assumeRole(role, "sb-1", "the.jwt.token"); err == nil || !strings.Contains(err.Error(), "not the role") {
+		t.Fatalf("another role = %v", err)
+	}
+	f.assumed = ""
+	// A server that is not the pinned roots' is refused at TLS.
+	awsRoots = x509.NewCertPool()
+	slept = nil
+	untrusting := newAWSClient("eu-west-1", time.Now, func(d time.Duration) { slept = append(slept, d) })
+	_, err = untrusting.assumeRole(role, "sb-1", "the.jwt.token")
+	if err == nil || len(slept) != awsTries-1 {
+		t.Fatalf("an untrusted server = %v (slept %v)", err, slept)
+	}
+	var ae *awsError
+	if errors.As(err, &ae) {
+		t.Fatal("a TLS failure read as an AWS answer")
+	}
+}

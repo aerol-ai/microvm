@@ -167,7 +167,23 @@ func installImage(r io.Reader, digest string, root *os.Root) (res imageResult, e
 			return res, fmt.Errorf("layer %d (%s): %w", i, layer.Digest, err)
 		}
 	}
-	if hdr, err = nextEntry(tr); err != nil {
+	agent, err := installAgent(tr, root)
+	agent.skipped = res.skipped
+	return agent, err
+}
+
+// installAgentOnly reads a cold start's drive: one entry, the agent,
+// written in place of whatever the sandbox left at the agent's path (the
+// disk holds the image already; the sandbox may have changed that file).
+func installAgentOnly(r io.Reader, root *os.Root) (imageResult, error) {
+	return installAgent(tar.NewReader(bufio.NewReaderSize(r, 1<<20)), root)
+}
+
+// installAgent reads the drive's last entry, the agent, writes it and
+// hashes it, and checks nothing follows it.
+func installAgent(tr *tar.Reader, root *os.Root) (res imageResult, err error) {
+	hdr, err := nextEntry(tr)
+	if err != nil {
 		return res, err
 	}
 	if hdr.Name != driveAgent {

@@ -39,6 +39,11 @@ func wantPCR(text string) string {
 
 const testDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
+const (
+	testKMSRole = "arn:aws:iam::111122223333:role/team-acme"
+	testKMSKey  = "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+)
+
 // imageText is PCR16's text for a guest that verified the image digest
 // with the fake builder's agent.
 func imageText(digest string) string {
@@ -46,16 +51,18 @@ func imageText(digest string) string {
 }
 
 func TestGuestMeasure(t *testing.T) {
-	m := newGuestMeasure(models.CreateSandboxRequest{Image: "docker.io/library/alpine@" + testDigest}, "sb-1", "team:acme")
-	if m != (guestMeasure{SandboxID: "sb-1", Owner: "team:acme", Image: testDigest, Profile: "open"}) {
-		t.Fatalf("measure = %+v", m)
+	d := &Driver{}
+	m, err := d.newGuestMeasure(models.CreateSandboxRequest{Image: "docker.io/library/alpine@" + testDigest}, "sb-1", "team:acme")
+	if err != nil || m != (guestMeasure{SandboxID: "sb-1", Owner: "team:acme", Image: testDigest, Profile: "open"}) {
+		t.Fatalf("measure = %+v, %v", m, err)
 	}
 	m.Agent = testAgentDigest
 	texts := m.texts()
-	want := [3]string{
+	want := [4]string{
 		imageText(testDigest),
 		"aerolvm-profile/1 name=open",
 		"aerolvm-sandbox/1 id=sb-1 owner=team:acme",
+		"aerolvm-kms/1 none",
 	}
 	if texts != want {
 		t.Fatalf("texts = %q, want %q", texts, want)
@@ -66,9 +73,29 @@ func TestGuestMeasure(t *testing.T) {
 		}
 	}
 	// No owner: an empty one.
-	m = newGuestMeasure(models.CreateSandboxRequest{Image: "alpine@" + testDigest}, "sb-2", "")
+	m, _ = d.newGuestMeasure(models.CreateSandboxRequest{Image: "alpine@" + testDigest}, "sb-2", "")
 	if got := m.texts(); got[2] != "aerolvm-sandbox/1 id=sb-2 owner=" {
 		t.Fatalf("texts = %q", got)
+	}
+	// A sealed node with KMS: the profile and where the disk key lives.
+	k := &Driver{cfg: Config{Backend: config.FirecrackerBackendNitro, NitroMode: config.FirecrackerNitroModeConfidential,
+		NitroProfile: "sealed", ConfidentialKMSKeyARN: testKMSKey, IdentityIssuerURL: "https://id.example.com"}}
+	m, err = k.newGuestMeasure(models.CreateSandboxRequest{Image: "alpine@" + testDigest,
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: testKMSRole}}, "sb-3", "team:acme")
+	if err != nil || m.Profile != "sealed" || m.KMS == nil || m.KMS.Region != "eu-west-1" || m.KMS.RoleARN != testKMSRole {
+		t.Fatalf("a KMS measure = %+v, %v", m, err)
+	}
+	if got := m.texts(); got[3] != "aerolvm-kms/1 region=eu-west-1 role="+testKMSRole+" key="+testKMSKey+" issuer=https://id.example.com" {
+		t.Fatalf("PCR19's text = %q", got[3])
+	}
+	for name, req := range map[string]models.CreateSandboxRequest{
+		"no identity":           {Image: "alpine@" + testDigest},
+		"no role":               {Image: "alpine@" + testDigest, Identity: &models.IdentityRequest{RoleTag: "deploy"}},
+		"a role that is a user": {Image: "alpine@" + testDigest, Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:user/x"}},
+	} {
+		if _, err := k.newGuestMeasure(req, "sb-4", ""); err == nil {
+			t.Errorf("%s: a KMS measure", name)
+		}
 	}
 	if got := measurePCR("x"); got != wantPCR("x") || len(got) != 96 {
 		t.Fatalf("measurePCR = %s", got)
@@ -94,12 +121,13 @@ func TestPulledDigest(t *testing.T) {
 
 func TestGuestBootConfig(t *testing.T) {
 	slot := &TapSlot{TapName: "fctap0", GuestIP: "172.16.0.6", HostIP: "172.16.0.5", CIDR: "172.16.0.4/30", VsockCID: 7}
-	m := guestMeasure{SandboxID: "sb-1", Owner: "o", Image: testDigest, Profile: "open"}
+	m := guestMeasure{SandboxID: "sb-1", Owner: "o", Image: testDigest, Agent: testAgentDigest, Profile: "open"}
 	cfg, err := guestBoot(m, slot, "tok'en")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SandboxID != "sb-1" || cfg.Owner != "o" || cfg.Image != testDigest || cfg.Profile != "open" || cfg.Disk != "vda" || cfg.ImageDrive != "vdb" {
+	if cfg.SandboxID != "sb-1" || cfg.Owner != "o" || cfg.Image != testDigest || cfg.Agent != testAgentDigest || cfg.Profile != "open" ||
+		cfg.Disk != "vda" || cfg.ImageDrive != "vdb" || cfg.KMS != nil || cfg.WrappedKey != "" {
 		t.Fatalf("config %+v", cfg)
 	}
 	if cfg.Network != (guestBootNetwork{MAC: "02:00:00:00:00:07", Address: "172.16.0.6/30", Gateway: "172.16.0.5"}) {
@@ -130,9 +158,10 @@ var testGuestCA = sync.OnceValue(func() *nat.CA {
 // document testGuestCA signs: the published PCR0-2 and PCR6, the BOOT's
 // PCR16-18, the nonce asked for, made now.
 type fakeInit struct {
-	hello    string // the hello line; "" is protocol 3
+	hello    string // the hello line; "" is protocol 4
 	measured string // the answer to BOOT; "" is the right PCRs
 	doc      string // the answer to ATTEST; "" is a signed document
+	ready    string // the answer to DISK; "" is READY (with a wrapped key on a first boot with KMS)
 	bye      string // the answer to DONE; "" is BYE
 	silent   bool   // dial, then say nothing
 	hold     time.Duration
@@ -141,9 +170,24 @@ type fakeInit struct {
 	docEdit func(*nat.Doc)
 	nsm     func(nonce []byte) []byte
 
-	mu    sync.Mutex
-	boots []guestBootConfig
-	reqs  []string
+	mu     sync.Mutex
+	boots  []guestBootConfig
+	reqs   []string
+	sealed []string // each DISK's argument
+}
+
+// pcrsFor are the PCR16-19 values a good guest of cfg measures.
+func pcrsFor(cfg guestBootConfig) [4]string {
+	kms := "aerolvm-kms/1 none"
+	if cfg.KMS != nil {
+		kms = cfg.KMS.Text()
+	}
+	return [4]string{
+		wantPCR("aerolvm-image/2 disk=guest-verified digest=" + cfg.Image + " agent=" + cfg.Agent),
+		wantPCR("aerolvm-profile/1 name=" + cfg.Profile),
+		wantPCR("aerolvm-sandbox/1 id=" + cfg.SandboxID + " owner=" + cfg.Owner),
+		wantPCR(kms),
+	}
 }
 
 // nsmAnswer is the NSM's answer to an ATTEST with nonce (hex) after the
@@ -159,10 +203,9 @@ func (g *fakeInit) nsmAnswer(nonceHex string) []byte {
 		cfg = g.boots[len(g.boots)-1]
 	}
 	g.mu.Unlock()
-	pcrs := map[int][]byte{
-		16: hexBytes(wantPCR(imageText(cfg.Image))),
-		17: hexBytes(wantPCR("aerolvm-profile/1 name=" + cfg.Profile)),
-		18: hexBytes(wantPCR("aerolvm-sandbox/1 id=" + cfg.SandboxID + " owner=" + cfg.Owner)),
+	pcrs := map[int][]byte{}
+	for i, h := range pcrsFor(cfg) {
+		pcrs[16+i] = hexBytes(h)
 	}
 	for i, h := range publishedGuestPCRs {
 		pcrs[i] = hexBytes(h)
@@ -229,7 +272,7 @@ func (g *fakeInit) serve(t *testing.T, path string) {
 	}
 	hello := g.hello
 	if hello == "" {
-		hello = "AEROLVM-GUEST-INIT 3 6.18.62"
+		hello = "AEROLVM-GUEST-INIT 4 6.18.62"
 	}
 	if _, err := c.Write([]byte(hello + "\n")); err != nil {
 		return
@@ -258,14 +301,25 @@ func (g *fakeInit) serve(t *testing.T, path string) {
 			g.mu.Unlock()
 			answer = g.measured
 			if answer == "" {
-				answer = "MEASURED " + wantPCR(imageText(cfg.Image)) + " " +
-					wantPCR("aerolvm-profile/1 name="+cfg.Profile) + " " +
-					wantPCR("aerolvm-sandbox/1 id="+cfg.SandboxID+" owner="+cfg.Owner)
+				p := pcrsFor(cfg)
+				answer = "MEASURED " + strings.Join(p[:], " ")
 			}
 		case "ATTEST":
 			answer = g.doc
 			if answer == "" {
 				answer = "DOC " + base64.StdEncoding.EncodeToString(g.nsmAnswer(arg))
+			}
+		case "DISK":
+			g.mu.Lock()
+			g.sealed = append(g.sealed, arg)
+			cfg := g.boots[len(g.boots)-1]
+			g.mu.Unlock()
+			answer = g.ready
+			if answer == "" {
+				answer = "READY"
+				if cfg.KMS != nil && cfg.WrappedKey == "" {
+					answer += " " + base64.StdEncoding.EncodeToString([]byte("wrapped by "+cfg.KMS.KeyARN))
+				}
 			}
 		case "DONE":
 			answer = g.bye
@@ -379,8 +433,8 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 		b.ImageDrive != "vdb" || b.Network.Address != "172.16.0.2/30" || b.Network.Gateway != "172.16.0.1" || b.AgentEnv["SB_TOOLBOX_TOKEN"] != "tok" {
 		t.Fatalf("boot config %+v", b)
 	}
-	if got := strings.Join(init.reqs, ","); got != "BOOT,ATTEST,DONE" {
-		t.Fatalf("the driver sent %s, want BOOT, ATTEST, DONE", got)
+	if got := strings.Join(init.reqs, ","); got != "BOOT,ATTEST,DISK,DONE" {
+		t.Fatalf("the driver sent %s, want BOOT, ATTEST, DISK, DONE", got)
 	}
 	raw, err := os.ReadFile(filepath.Join(f.vmm.runDir, guestAttestationName))
 	if err != nil {
@@ -396,7 +450,7 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 		t.Fatalf("the record's document: %v", err)
 	}
 	sum := sha256.Sum256(cose)
-	if att.SandboxID != "sb-conf" || att.Hello != "AEROLVM-GUEST-INIT 3 6.18.62" || len(att.Nonce) != 64 ||
+	if att.SandboxID != "sb-conf" || att.Hello != "AEROLVM-GUEST-INIT 4 6.18.62" || len(att.Nonce) != 64 ||
 		!att.Verified || att.DocumentSHA256 != hex.EncodeToString(sum[:]) ||
 		att.PCRs["18"] != wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme") ||
 		att.Texts["16"] != imageText(testDigest) || att.Measure.Agent != testAgentDigest {
@@ -407,7 +461,7 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 	if len(got) != 1 || got[0] != (sbruntime.GuestAttestation{
 		SandboxID: "sb-conf", Owner: "team:acme", Verified: true, Check: "verified",
 		PCR0: confidential.PCR0, PCR16: wantPCR(imageText(testDigest)), PCR17: wantPCR("aerolvm-profile/1 name=open"),
-		PCR18: wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme"), DocumentSHA256: att.DocumentSHA256, Nonce: att.Nonce,
+		PCR18: wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme"), PCR19: wantPCR("aerolvm-kms/1 none"), DocumentSHA256: att.DocumentSHA256, Nonce: att.Nonce,
 	}) {
 		t.Fatalf("recorded %+v", got)
 	}
@@ -431,11 +485,13 @@ func TestCreate_NitroConfidentialFailures(t *testing.T) {
 		want  string
 		check string // the code the audit result carries
 	}{
-		{"an init of another protocol", &fakeInit{hello: "AEROLVM-GUEST-INIT 1 6.18.62"}, "speaks AEROLVM-GUEST-INIT 3", "guest_failed"},
+		{"an init of another protocol", &fakeInit{hello: "AEROLVM-GUEST-INIT 1 6.18.62"}, "speaks AEROLVM-GUEST-INIT 4", "guest_failed"},
 		{"not an init", &fakeInit{hello: "SSH-2.0"}, `said "SSH-2.0"`, "guest_failed"},
 		{"the init refuses the boot", &fakeInit{measured: "ERR network: no interface"}, "the guest refused its boot: ERR network: no interface", "guest_failed"},
-		{"a PCR other than the measure's", &fakeInit{measured: "MEASURED " + strings.Repeat("ab", 48) + " x y"}, "PCR16 is abab", "measure_mismatch"},
-		{"not three values", &fakeInit{measured: "MEASURED 1 2"}, "not three PCR values", "guest_failed"},
+		{"a PCR other than the measure's", &fakeInit{measured: "MEASURED " + strings.Repeat("ab", 48) + " x y z"}, "PCR16 is abab", "measure_mismatch"},
+		{"not four values", &fakeInit{measured: "MEASURED 1 2"}, "not 4 PCR values", "guest_failed"},
+		{"the disk fails", &fakeInit{ready: "ERR encrypt the disk: EINVAL"}, "the guest could not build its disk: ERR encrypt the disk", "guest_failed"},
+		{"a wrapped key from a guest with no KMS", &fakeInit{ready: "READY d3JhcHBlZA=="}, "with a wrapped key it should not have made", "guest_failed"},
 		{"no document", &fakeInit{doc: "ERR nsm: no /dev/nsm"}, "no attestation document: ERR nsm", "no_document"},
 		{"a document that is not base64", &fakeInit{doc: "DOC !!!"}, "not base64", "no_document"},
 		{"no BYE", &fakeInit{bye: "ERR unknown request"}, `DONE: the guest answered "ERR unknown request"`, "guest_failed"},
@@ -553,7 +609,9 @@ func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
 	// driver no longer writes: the policy pins the value the document
 	// carries, so the check runs on the real document all the same.
 	d.guestAttest.pcrs[16] = wantPCR("aerolvm-image/1 disk=host-built digest=" + m.Image)
-	boot := guestBootConfig{SandboxID: m.SandboxID, Image: m.Image, Profile: "open"}
+	// Nor did it measure PCR19, which its document does not carry.
+	d.guestAttest.pcrs[19] = ""
+	boot := guestBootConfig{SandboxID: m.SandboxID, Image: m.Image, Agent: m.Agent, Profile: "open"}
 	dir := shortDir(t)
 	attempt := func() error {
 		ln, err := d.listenGuestInit(dir)
@@ -562,7 +620,7 @@ func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
 		}
 		defer ln.Close()
 		go (&fakeInit{doc: liveDoc}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
-		return d.bootMeasuredGuest(context.Background(), ln, dir, boot, m, 0)
+		return d.bootMeasuredGuest(context.Background(), ln, dir, boot, &m, 0)
 	}
 	if err := attempt(); err != nil {
 		t.Fatalf("bootMeasuredGuest = %v", err)
@@ -597,7 +655,7 @@ func TestGuestAttestPolicyDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.RootSHA256 != "" || len(w.PCRs) != 7 || hex.EncodeToString(w.PCRs[0]) != confidential.PCR0 || hex.EncodeToString(w.PCRs[6]) != confidential.PCR6 ||
+	if w.RootSHA256 != "" || len(w.PCRs) != 8 || hex.EncodeToString(w.PCRs[0]) != confidential.PCR0 || hex.EncodeToString(w.PCRs[6]) != confidential.PCR6 ||
 		hex.EncodeToString(w.PCRs[18]) != m.pcrs()[2] || !w.NotBefore.Equal(now.Add(-2*time.Minute)) || !w.NotAfter.Equal(now.Add(time.Second+2*time.Minute)) {
 		t.Fatalf("want %+v", w)
 	}
@@ -661,7 +719,7 @@ func TestBootMeasuredGuestNeedsANonce(t *testing.T) {
 	defer ln.Close()
 	go (&fakeInit{}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
 	m := guestMeasure{SandboxID: "sb-n", Profile: "open", Agent: testAgentDigest}
-	if err := d.bootMeasuredGuest(context.Background(), ln, dir, guestBootConfig{SandboxID: "sb-n", Profile: "open"}, m, 0); err == nil || !strings.Contains(err.Error(), "no entropy") {
+	if err := d.bootMeasuredGuest(context.Background(), ln, dir, guestBootConfig{SandboxID: "sb-n", Agent: testAgentDigest, Profile: "open"}, &m, 0); err == nil || !strings.Contains(err.Error(), "no entropy") {
 		t.Fatalf("bootMeasuredGuest = %v", err)
 	}
 	if got := rec.results(); len(got) != 1 || got[0].Check != "guest_failed" {
@@ -781,7 +839,7 @@ func TestGuestMeasureSurvivesARestart(t *testing.T) {
 
 func TestBootMeasuredGuestWaits(t *testing.T) {
 	d := New(Config{}, nil)
-	boot := guestBootConfig{SandboxID: "sb-w", Profile: "open"}
+	boot := guestBootConfig{SandboxID: "sb-w", Agent: testAgentDigest, Profile: "open"}
 	m := guestMeasure{SandboxID: "sb-w", Profile: "open", Agent: testAgentDigest}
 	t.Run("no init dials: the context's deadline ends the wait", func(t *testing.T) {
 		dir := shortDir(t)
@@ -792,7 +850,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		defer ln.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, m, 0); err == nil || !strings.Contains(err.Error(), "did not dial vsock port 5000") {
+		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, &m, 0); err == nil || !strings.Contains(err.Error(), "did not dial vsock port 5000") {
 			t.Fatalf("bootMeasuredGuest = %v", err)
 		}
 	})
@@ -807,7 +865,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		go g.serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
 		ctx, cancel := context.WithCancel(context.Background())
 		time.AfterFunc(100*time.Millisecond, cancel)
-		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, m, 0); !errors.Is(err, context.Canceled) {
+		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, &m, 0); !errors.Is(err, context.Canceled) {
 			t.Fatalf("bootMeasuredGuest = %v, want the context's end", err)
 		}
 	})
@@ -826,7 +884,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 				c.Close()
 			}
 		}()
-		if err := d.bootMeasuredGuest(context.Background(), ln, dir, boot, m, 0); err == nil || !strings.Contains(err.Error(), "a line longer than") {
+		if err := d.bootMeasuredGuest(context.Background(), ln, dir, boot, &m, 0); err == nil || !strings.Contains(err.Error(), "a line longer than") {
 			t.Fatalf("bootMeasuredGuest = %v", err)
 		}
 	})
@@ -839,7 +897,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		}
 		defer ln.Close()
 		go (&fakeInit{}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
-		if err := d.bootMeasuredGuest(context.Background(), ln, filepath.Join(dir, "no", "such"), boot, m, 0); err == nil || !strings.Contains(err.Error(), "keep the attestation document") {
+		if err := d.bootMeasuredGuest(context.Background(), ln, filepath.Join(dir, "no", "such"), boot, &m, 0); err == nil || !strings.Contains(err.Error(), "keep the attestation document") {
 			t.Fatalf("bootMeasuredGuest = %v", err)
 		}
 	})
