@@ -54,6 +54,17 @@ const (
 	mediaDockerLst = "application/vnd.docker.distribution.manifest.list.v2+json"
 )
 
+// driveLayerTypes are the layer media types the guest unpacks (cmd/
+// aerolvm-guest-init image.go parseManifest): plain and gzip tar. The
+// guest refuses any other, zstd among them (Go's standard library reads
+// no zstd, and recompressing would change the digests); refusing here
+// fails the create before a VM boots for it.
+var driveLayerTypes = map[string]bool{
+	"application/vnd.oci.image.layer.v1.tar":            true,
+	"application/vnd.oci.image.layer.v1.tar+gzip":       true,
+	"application/vnd.docker.image.rootfs.diff.tar.gzip": true,
+}
+
 var sha256DigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // ImageDriveRequest is one image drive to build.
@@ -131,11 +142,11 @@ func (b *Builder) BuildImageDrive(ctx context.Context, req ImageDriveRequest) (d
 	}
 	var index []byte
 	manifestDigest, manifest := digest, top
-	var parsed driveImage
-	if err := json.Unmarshal(top, &parsed); err != nil {
-		return nil, fmt.Errorf("oci: image drive: %s is not JSON: %w", digest, err)
+	parsed, isIndex, err := parseDriveDocument(top, digest)
+	if err != nil {
+		return nil, err
 	}
-	if parsed.MediaType == mediaOCIIndex || parsed.MediaType == mediaDockerLst || len(parsed.Manifests) > 0 {
+	if isIndex {
 		index = top
 		if manifestDigest, err = linuxAMD64(parsed.Manifests); err != nil {
 			return nil, fmt.Errorf("oci: image drive: %s: %w", digest, err)
@@ -143,13 +154,21 @@ func (b *Builder) BuildImageDrive(ctx context.Context, req ImageDriveRequest) (d
 		if manifest, err = b.rawManifest(ctx, ref(manifestDigest), manifestDigest, authFile); err != nil {
 			return nil, err
 		}
-		parsed = driveImage{}
-		if err := json.Unmarshal(manifest, &parsed); err != nil {
-			return nil, fmt.Errorf("oci: image drive: %s is not JSON: %w", manifestDigest, err)
+		if parsed, isIndex, err = parseDriveDocument(manifest, manifestDigest); err != nil {
+			return nil, err
+		}
+		if isIndex {
+			return nil, fmt.Errorf("oci: image drive: %s: its linux/amd64 entry is another index", digest)
 		}
 	}
 	if len(parsed.Layers) == 0 {
 		return nil, fmt.Errorf("oci: image drive: %s names no layers", manifestDigest)
+	}
+	for i, l := range parsed.Layers {
+		if !driveLayerTypes[l.MediaType] {
+			return nil, fmt.Errorf("oci: image drive: %s layer %d is %q: a confidential sandbox takes plain or gzip tar layers only (not zstd)",
+				manifestDigest, i, l.MediaType)
+		}
 	}
 	blobs := filepath.Join(staging, "blobs")
 	args := []string{"--insecure-policy", "copy", "--preserve-digests"}
@@ -209,6 +228,35 @@ func (b *Builder) BuildImageDrive(ctx context.Context, req ImageDriveRequest) (d
 		return nil, fmt.Errorf("oci: image drive: %w", err)
 	}
 	return &ImageDrive{SizeBytes: st.Size(), Agent: agent, Manifest: manifestDigest}, nil
+}
+
+// parseDriveDocument reads an index or a manifest and says which it is. A
+// document that names both manifests (an index) and a config or layers (a
+// manifest) is refused: the guest refuses it too (cmd/aerolvm-guest-init
+// image.go oneRole), since one digest would name two images. Keys match
+// whatever their case, as encoding/json matches them to fields.
+func parseDriveDocument(raw []byte, digest string) (driveImage, bool, error) {
+	var parsed driveImage
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return parsed, false, fmt.Errorf("oci: image drive: %s is not JSON: %w", digest, err)
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return parsed, false, fmt.Errorf("oci: image drive: %s is not JSON: %w", digest, err)
+	}
+	isIndex, isManifest := parsed.MediaType == mediaOCIIndex || parsed.MediaType == mediaDockerLst, false
+	for k := range keys {
+		switch {
+		case strings.EqualFold(k, "manifests"):
+			isIndex = true
+		case strings.EqualFold(k, "config"), strings.EqualFold(k, "layers"):
+			isManifest = true
+		}
+	}
+	if isIndex && isManifest {
+		return parsed, false, fmt.Errorf("oci: image drive: %s is both an index and a manifest: one digest would name two images", digest)
+	}
+	return parsed, isIndex, nil
 }
 
 // rawManifest is `skopeo inspect --raw` of ref, which must hash to digest.
