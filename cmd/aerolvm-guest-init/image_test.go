@@ -678,3 +678,136 @@ func TestWriteInRoot(t *testing.T) {
 		t.Errorf("writeInRoot ../x = %v", err)
 	}
 }
+
+// More ways a drive or a layer can be wrong; each fails, and says how.
+func TestInstallImageRefusesMore(t *testing.T) {
+	layer := []entry{file("etc/hosts", "x")}
+	good := newImage(t, layer)
+	withIndexBytes := func(raw []byte) ([]byte, string) {
+		es := append([]driveEntry{{name: driveIndex, body: raw}}, good.entries()...)
+		return driveOf(t, es), digestOf(raw)
+	}
+	for _, tc := range []struct {
+		name  string
+		drive func() ([]byte, string)
+		want  string
+	}{
+		{"an index that is not JSON", func() ([]byte, string) { return withIndexBytes([]byte("{")) }, "index: not JSON"},
+		{"an index of another schema", func() ([]byte, string) {
+			return withIndexBytes([]byte(`{"schemaVersion":1,"manifests":[]}`))
+		}, "not an image index"},
+		{"an index whose amd64 entry has a bad digest", func() ([]byte, string) {
+			return withIndexBytes([]byte(`{"schemaVersion":2,"manifests":[{"mediaType":"` + mediaOCIManifest +
+				`","digest":"sha256:short","size":1,"platform":{"architecture":"amd64","os":"linux"}}]}`))
+		}, `digest "sha256:short"`},
+		{"an index the create did not name", func() ([]byte, string) {
+			d, _ := withIndexBytes([]byte(`{"schemaVersion":2,"manifests":[]}`))
+			return d, digestOf([]byte("other"))
+		}, "index: digest"},
+		{"the drive ends after the index", func() ([]byte, string) {
+			raw := newImage(t, layer).withIndex(t).index
+			return driveOf(t, []driveEntry{{name: driveIndex, body: raw}}), digestOf(raw)
+		}, "the drive ends early"},
+		{"the drive ends after the manifest", func() ([]byte, string) {
+			return driveOf(t, good.entries()[:1]), good.digest()
+		}, "the drive ends early"},
+		{"the drive ends before a layer", func() ([]byte, string) {
+			return driveOf(t, good.entries()[:2]), good.digest()
+		}, "the drive ends early"},
+		{"a manifest cut short", func() ([]byte, string) {
+			d := good.drive(t)
+			return d[:512+10], good.digest()
+		}, "manifest: cut short"},
+		{"something after the manifest that is not the config", func() ([]byte, string) {
+			es := good.entries()
+			es[1].name = "layer"
+			return driveOf(t, es), good.digest()
+		}, `where the config belongs`},
+		{"a config of another media type", func() ([]byte, string) {
+			img := newImage(t, layer)
+			img.setManifest(t, imageManifest{SchemaVersion: 2, Config: descriptor{MediaType: "text/plain", Digest: digestOf(img.config), Size: int64(len(img.config))},
+				Layers: []descriptor{{MediaType: mediaOCILayerGzip, Digest: digestOf(img.layers[0]), Size: int64(len(img.layers[0]))}}})
+			return img.drive(t), img.digest()
+		}, `config media type "text/plain"`},
+		{"a corrupt header after the agent", func() ([]byte, string) {
+			d := good.drive(t)
+			d = append(d[:len(d)-1024], bytes.Repeat([]byte{'z'}, 1024)...)
+			return d, good.digest()
+		}, "after the agent"},
+		{"a layer whose tar is corrupt", func() ([]byte, string) {
+			img := newImage(t)
+			blob := gzipOf(t, bytes.Repeat([]byte{'z'}, 1024))
+			img.layers = [][]byte{blob}
+			img.setManifest(t, imageManifest{SchemaVersion: 2, Config: descriptor{MediaType: mediaOCIConfig, Digest: digestOf(img.config), Size: int64(len(img.config))},
+				Layers: []descriptor{{MediaType: mediaOCILayerGzip, Digest: digestOf(blob), Size: int64(len(blob))}}})
+			return img.drive(t), img.digest()
+		}, "layer 0"},
+		{"a layer that is not gzip", func() ([]byte, string) {
+			img := newImage(t)
+			blob := []byte("plain bytes, not gzip")
+			img.layers = [][]byte{blob}
+			img.setManifest(t, imageManifest{SchemaVersion: 2, Config: descriptor{MediaType: mediaOCIConfig, Digest: digestOf(img.config), Size: int64(len(img.config))},
+				Layers: []descriptor{{MediaType: mediaOCILayerGzip, Digest: digestOf(blob), Size: int64(len(blob))}}})
+			return img.drive(t), img.digest()
+		}, "gzip"},
+		{"a layer that blocks the agent's folder", func() ([]byte, string) {
+			img := newImage(t, []entry{dir("usr"), dir("usr/local"), file("usr/local/bin", "a file where the folder goes")})
+			return img.drive(t), img.digest()
+		}, "agent: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drive, digest := tc.drive()
+			if _, _, err := install(t, drive, digest); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("installImage = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	// A manifest with no media type is OCI's.
+	img := newImage(t, layer)
+	img.setManifest(t, imageManifest{SchemaVersion: 2, Config: descriptor{MediaType: mediaOCIConfig, Digest: digestOf(img.config), Size: int64(len(img.config))},
+		Layers: []descriptor{{MediaType: mediaOCILayerGzip, Digest: digestOf(img.layers[0]), Size: int64(len(img.layers[0]))}}})
+	if _, _, err := install(t, img.drive(t), img.digest()); err != nil {
+		t.Fatalf("a manifest with no media type: %v", err)
+	}
+}
+
+// The unpacker's own failures fail the layer: a link target's "." and
+// ".." resolve inside the root, a folder that is a file, an owner the
+// kernel refuses, a whiteout through a loop, an opaque whiteout on a file.
+func TestApplyLayerFailures(t *testing.T) {
+	root, _, err := unpack(t, []entry{dir("d"), dir("x"), symlink("d/l", "./../x/./")}, []entry{file("d/l/f", "via")})
+	if err != nil || readIn(t, root, "x/f") != "via" {
+		t.Fatalf("a link with . and .. in its target: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		layers [][]entry
+		want   string
+	}{
+		{"a file where a folder is needed", [][]entry{{file("a", "x")}, {file("a/b", "y")}}, "a/b"},
+		{"a folder below a file", [][]entry{{file("a", "x")}, {file("a/b/c", "y")}}, "a/b/c"},
+		{"a whiteout through a link loop", [][]entry{{symlink("a", "b"), symlink("b", "a")}, {file("a/.wh.x", "")}}, "more than 40 symbolic links"},
+		{"an opaque whiteout on a file", [][]entry{{file("f", "x")}, {file("f/.wh..wh..opq", "")}}, ".wh..wh..opq"},
+		{"a hard link to nothing", [][]entry{{hardlink("h", "missing")}}, `hard link to "missing"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := unpack(t, tc.layers...); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("applyLayer = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	t.Run("the kernel refuses an owner", func(t *testing.T) {
+		old := lchownIn
+		lchownIn = func(*os.Root, string, int, int) error { return errors.New("EPERM") }
+		defer func() { lchownIn = old }()
+		if _, _, err := unpack(t, []entry{file("a", "x")}); err == nil || !strings.Contains(err.Error(), "EPERM") {
+			t.Fatalf("applyLayer = %v", err)
+		}
+		dir := t.TempDir()
+		r, _ := os.OpenRoot(dir)
+		defer r.Close()
+		if err := writeInRoot(r, agentPath, strings.NewReader("x"), 0o755); err == nil {
+			t.Fatal("writeInRoot took a refused owner")
+		}
+	})
+}

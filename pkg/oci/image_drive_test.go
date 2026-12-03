@@ -252,3 +252,64 @@ func TestRunStageOutput(t *testing.T) {
 		t.Fatal("no binary took")
 	}
 }
+
+// The rest of the ways a pull can fail before a VM boots: each fails the
+// build and leaves no drive.
+func TestBuildImageDriveFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		edit func(t *testing.T, reg *fakeRegistry, cfg *Config, req *ImageDriveRequest)
+		want string
+	}{
+		{"a work folder that cannot be made", func(t *testing.T, _ *fakeRegistry, cfg *Config, _ *ImageDriveRequest) {
+			file := filepath.Join(t.TempDir(), "file")
+			_ = os.WriteFile(file, nil, 0o644)
+			cfg.WorkDir = filepath.Join(file, "work")
+		}, "mkdir workdir"},
+		{"an answer that is not JSON", func(t *testing.T, reg *fakeRegistry, _ *Config, req *ImageDriveRequest) {
+			d := reg.put(t, "raw", []byte("not json")).Digest
+			req.ImageRef, req.Digest = "docker://app@"+d, d
+		}, "is not JSON"},
+		{"an index whose manifest is not JSON", func(t *testing.T, reg *fakeRegistry, _ *Config, req *ImageDriveRequest) {
+			bad := reg.put(t, "raw", []byte("not json"))
+			index, _ := reg.index(t, bad.Digest, int(bad.Size))
+			req.ImageRef, req.Digest = "docker://app@"+index, index
+		}, "is not JSON"},
+		{"an index whose manifest the registry lacks", func(t *testing.T, reg *fakeRegistry, _ *Config, req *ImageDriveRequest) {
+			index, _ := reg.index(t, sha256Of([]byte("absent")), 6)
+			req.ImageRef, req.Digest = "docker://app@"+index, index
+		}, "skopeo"},
+		{"the copy fails", func(t *testing.T, reg *fakeRegistry, _ *Config, _ *ImageDriveRequest) {
+			_ = os.Remove(filepath.Join(reg.dir, "blobs", strings.TrimPrefix(sha256Of([]byte("layer one")), "sha256:")))
+			_ = os.Remove(filepath.Join(reg.dir, "blobs", strings.TrimPrefix(sha256Of([]byte("layer two")), "sha256:")))
+			_ = os.Remove(filepath.Join(reg.dir, "blobs", strings.TrimPrefix(sha256Of([]byte(`{"os":"linux"}`)), "sha256:")))
+		}, "skopeo"},
+		{"no folder for the drive", func(t *testing.T, _ *fakeRegistry, _ *Config, req *ImageDriveRequest) {
+			req.OutPath = filepath.Join(t.TempDir(), "no", "such", "drive")
+		}, "oci: image drive"},
+		{"a config digest that is not sha256", func(t *testing.T, reg *fakeRegistry, _ *Config, req *ImageDriveRequest) {
+			raw := []byte(`{"schemaVersion":2,"config":{"digest":"md5:x","size":1},"layers":[{"digest":"` + sha256Of([]byte("layer one")) + `","size":9}]}`)
+			d := reg.put(t, "raw", raw).Digest
+			req.ImageRef, req.Digest = "docker://app@"+d, d
+		}, `digest "md5:x"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg, cfg := newFakeRegistry(t)
+			digest, _ := reg.image(t)
+			out := filepath.Join(t.TempDir(), "image.drive")
+			req := ImageDriveRequest{ImageRef: "docker://app@" + digest, Digest: digest, AgentPath: agentFile(t), OutPath: out}
+			tc.edit(t, reg, &cfg, &req)
+			b, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.BuildImageDrive(ctx, req); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("BuildImageDrive = %v, want %q", err, tc.want)
+			}
+			if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a failed build left its drive: %v", err)
+			}
+		})
+	}
+}
