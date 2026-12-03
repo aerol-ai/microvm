@@ -366,7 +366,7 @@ This needs cluster version 23 on every server: run `aerolvm upgrade finalize` af
 
 The same goes for a confidential sandbox created before your servers started to [sign tokens](/sandbox-tokens/): a worker placed it, so it has no record. Once servers sign, its guest gets no token, and the ordinary sign route signs its token as for any ordinary sandbox (that token has no `sandbox` session tag, so your role's trust policy refuses it). After you turn on server signing, delete such sandboxes and create them again.
 
-### Moves
+## Moves
 
 When a worker is [decommissioned](/kubernetes/operations/#replace-a-machine), a KMS sandbox moves to another worker **with its disk only**. Its memory never moves:
 
