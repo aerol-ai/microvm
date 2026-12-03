@@ -259,6 +259,7 @@ type fakeSystem struct {
 	execErr    error
 	execd      []string
 	execEnv    []string
+	execBody   []byte // the bytes of the file exec ran
 }
 
 func (f *fakeSystem) pid() int           { return f.pidVal }
@@ -385,9 +386,12 @@ func (f *fakeSystem) mountRoot(device string) error {
 
 func (f *fakeSystem) switchRoot() error { f.switched = true; return f.switchErr }
 
-func (f *fakeSystem) exec(path string, argv, env []string) error {
-	f.execd = append([]string{path}, argv...)
-	f.execEnv = env
+func (f *fakeSystem) exec(agent *os.File, argv, env []string) error {
+	body, err := io.ReadAll(io.NewSectionReader(agent, 0, maxAgent))
+	if err != nil {
+		return err
+	}
+	f.execBody, f.execd, f.execEnv = body, argv, env
 	if f.execErr == nil {
 		return errors.New("fake exec returned")
 	}
@@ -475,8 +479,9 @@ func TestRun(t *testing.T) {
 			t.Errorf("guest wrote %q, want %q", out, want)
 		}
 		wantEnv := "HOME=/ TERM=linux " + agentPATH + " SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t"
-		if !f.switched || strings.Join(f.execd, " ") != agentPath+" "+agentPath || strings.Join(f.execEnv, " ") != wantEnv {
-			t.Errorf("start: switched %v, exec %v with %v", f.switched, f.execd, f.execEnv)
+		if !f.switched || strings.Join(f.execd, " ") != agentPath || strings.Join(f.execEnv, " ") != wantEnv ||
+			!bytes.Equal(f.execBody, fixtureAgent) {
+			t.Errorf("start: switched %v, exec %q (argv %v) with %v", f.switched, f.execBody, f.execd, f.execEnv)
 		}
 		if !strings.Contains(f.log.String(), "starting the sandbox (/usr/local/bin/toolboxd)") {
 			t.Errorf("no start line:\n%s", f.log.String())
@@ -647,10 +652,24 @@ func TestBootAnswer(t *testing.T) {
 		{name: "the image drive is the disk", cfg: with("image_drive", "vda"), want: `ERR boot config: disk "vda" and image_drive "vda"`},
 		{name: "a resolv.conf too big", cfg: with("resolv_conf", strings.Repeat("x", maxBootFile+1)), want: "ERR boot config: resolv_conf: at most"},
 		{name: "a NUL in resolv.conf", cfg: with("resolv_conf", "a\x00b"), want: "ERR boot config: resolv_conf: at most"},
+		{name: "a resolv.conf with another kind of line", cfg: with("resolv_conf", "nameserver 10.0.0.2\nsortlist 10.0.0.0/8\n"),
+			want: "ERR boot config: resolv_conf line 2: not a nameserver, search or options line"},
+		{name: "a resolv.conf with a blank line", cfg: with("resolv_conf", "nameserver 10.0.0.2\n\n"), want: "ERR boot config: resolv_conf line 2: not a"},
+		{name: "a resolv.conf with a tab", cfg: with("resolv_conf", "search a\tb\n"), want: "ERR boot config: resolv_conf line 1: not a"},
+		{name: "a resolv.conf with no newline but text", cfg: with("resolv_conf", "#!/bin/sh"), want: "ERR boot config: resolv_conf line 1: not a"},
+		{name: "a nameserver that is a name", cfg: with("resolv_conf", "nameserver dns.example\n"),
+			want: "ERR boot config: resolv_conf line 1: a nameserver line names one IP address"},
+		{name: "a nameserver line with two", cfg: with("resolv_conf", "nameserver 10.0.0.2 10.0.0.3\n"), want: "ERR boot config: resolv_conf line 1: a nameserver line"},
+		{name: "the driver's whole resolv.conf", cfg: with("resolv_conf", "search ec2.internal\noptions ndots:2 timeout:1\nnameserver 10.0.0.2\nnameserver fd00::53\n"),
+			want: "MEASURED ", measure: true},
+		{name: "no resolv.conf", cfg: with("resolv_conf", ""), want: "MEASURED ", measure: true},
 		{name: "an env name in lower case", cfg: with("agent_env", map[string]string{"path": "x"}), want: `ERR boot config: agent_env: "path"`},
-		{name: "a NUL in an env value", cfg: with("agent_env", map[string]string{"A": "x\x00"}), want: `ERR boot config: agent_env: "A"`},
-		{name: "too many env variables", cfg: with("agent_env", manyEnv(maxAgentEnv+1, 1)), want: "ERR boot config: agent_env: at most 64 variables"},
-		{name: "an env too big", cfg: with("agent_env", manyEnv(2, maxBootFile)), want: "ERR boot config: agent_env: at most 16384 bytes"},
+		{name: "an env variable the driver never sends", cfg: with("agent_env", map[string]string{"SB_TOOLBOX_TOKEN": "t", "LD_PRELOAD": "/x.so"}),
+			want: `ERR boot config: agent_env: "LD_PRELOAD" is not a variable the agent takes from the host`},
+		{name: "PATH from the host", cfg: with("agent_env", map[string]string{"PATH": "/evil"}), want: `ERR boot config: agent_env: "PATH" is not a variable`},
+		{name: "a NUL in an env value", cfg: with("agent_env", map[string]string{"SB_TOOLBOX_TOKEN": "x\x00"}), want: "ERR boot config: agent_env: SB_TOOLBOX_TOKEN has a NUL"},
+		{name: "an env too big", cfg: with("agent_env", map[string]string{"SB_TOOLBOX_TOKEN": strings.Repeat("x", maxBootFile)}),
+			want: "ERR boot config: agent_env: at most 16384 bytes"},
 		{name: "a bad MAC", cfg: with("network", net("zz", "172.16.0.2/30", "172.16.0.1")), want: `ERR boot config: network.mac "zz"`},
 		{name: "an 8-byte MAC", cfg: with("network", net("02:00:00:00:00:00:00:03", "172.16.0.2/30", "172.16.0.1")), want: "ERR boot config: network.mac"},
 		{name: "IPv6", cfg: with("network", net("02:00:00:00:00:03", "fd00::2/64", "fd00::1")), want: `ERR boot config: network.address "fd00::2/64"`},
@@ -682,14 +701,6 @@ func TestBootAnswer(t *testing.T) {
 	}
 }
 
-func manyEnv(n, size int) map[string]string {
-	env := map[string]string{}
-	for i := 0; i < n; i++ {
-		env[fmt.Sprintf("V%d", i)] = strings.Repeat("x", size)
-	}
-	return env
-}
-
 func TestPrepare(t *testing.T) {
 	cfg := func(t *testing.T) bootConfig {
 		t.Helper()
@@ -701,10 +712,16 @@ func TestPrepare(t *testing.T) {
 	}
 	t.Run("disk, image, measure, lock, network, resolv.conf: in that order", func(t *testing.T) {
 		f := bootSystem(t)
-		pcrs, err := prepare(f, cfg(t))
+		pcrs, agent, err := prepare(f, cfg(t))
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The agent comes back open: the file written, to run by its fd.
+		body, err := io.ReadAll(agent)
+		if err != nil || !bytes.Equal(body, fixtureAgent) {
+			t.Errorf("the agent file holds %q (%v), want the drive's agent", body, err)
+		}
+		_ = agent.Close()
 		if got := fmt.Sprintf("%x %x %x", pcrs[0], pcrs[1], pcrs[2]); got != wantPCRs(goodConfig()) {
 			t.Errorf("PCRs %s, want %s", got, wantPCRs(goodConfig()))
 		}
@@ -804,9 +821,12 @@ func TestPrepare(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := bootSystem(t)
 			tc.edit(f)
-			_, err := prepare(f, cfg(t))
+			_, agent, err := prepare(f, cfg(t))
 			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 				t.Fatalf("prepare = %v, want %q", err, tc.want)
+			}
+			if agent != nil {
+				t.Error("a failed prepare handed back the agent")
 			}
 		})
 	}
@@ -817,8 +837,8 @@ func TestPrepare(t *testing.T) {
 			newRoot = filepath.Join(newRoot, "gone") // the root goes before resolv.conf
 			return []link{{name: "lo", index: 1}, {name: "eth0", index: 2, mac: "02:00:00:00:00:03"}}, nil
 		}
-		if _, err := prepare(f, c); err == nil || !strings.Contains(err.Error(), "write /etc/resolv.conf") {
-			t.Fatalf("prepare = %v", err)
+		if _, agent, err := prepare(f, c); err == nil || !strings.Contains(err.Error(), "write /etc/resolv.conf") || agent != nil {
+			t.Fatalf("prepare = %v, agent %v", err, agent)
 		}
 	})
 	t.Run("waits for the drives and the interface", func(t *testing.T) {
@@ -833,9 +853,11 @@ func TestPrepare(t *testing.T) {
 		}
 		f.driveErrs["vda"] = []error{fs.ErrNotExist}
 		f.driveErrs["vdb"] = []error{fs.ErrNotExist}
-		if _, err := prepare(f, cfg(t)); err != nil {
+		_, agent, err := prepare(f, cfg(t))
+		if err != nil {
 			t.Fatal(err)
 		}
+		_ = agent.Close()
 		if len(f.sleeps) != 4 || f.sleeps[0] != waitStep {
 			t.Errorf("slept %v, want four waits of %s", f.sleeps, waitStep)
 		}
@@ -852,22 +874,38 @@ func TestBootConfigFitsALine(t *testing.T) {
 	}
 }
 
-// The agent's environment: the fixed three first, then the host's sorted;
-// the host may replace none of the three.
+// The agent's environment: the fixed three first, then the host's sorted.
 func TestAgentEnv(t *testing.T) {
-	c := bootConfig{AgentEnv: map[string]string{"PATH": "/evil", "B": "2", "A": "1", "HOME": "/x"}}
-	if got := strings.Join(c.agentEnv(), " "); got != "HOME=/ TERM=linux "+agentPATH+" A=1 B=2" {
+	c := bootConfig{AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t", "SB_TOOLBOX_PORT": "2280"}}
+	if got := strings.Join(c.agentEnv(), " "); got != "HOME=/ TERM=linux "+agentPATH+" SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t" {
 		t.Fatalf("agentEnv = %s", got)
 	}
 }
 
 func TestStart(t *testing.T) {
-	f := &fakeSystem{switchErr: errors.New("EINVAL")}
-	if err := start(f, nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
+	agent := func(t *testing.T) *os.File {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "agent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	f := &fakeSystem{}
+	if err := start(f, nil, nil); err == nil || err.Error() != "no agent was written" || f.switched {
+		t.Fatalf("start with no agent = %v (switched %v)", err, f.switched)
+	}
+	f = &fakeSystem{switchErr: errors.New("EINVAL")}
+	if err := start(f, agent(t), nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
 		t.Fatalf("start = %v (exec %v)", err, f.execd)
 	}
 	f = &fakeSystem{execErr: errors.New("ENOENT")}
-	if err := start(f, []string{"A=1"}); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" || strings.Join(f.execEnv, " ") != "A=1" {
+	a := agent(t)
+	if err := start(f, a, []string{"A=1"}); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" || strings.Join(f.execEnv, " ") != "A=1" {
 		t.Fatalf("start = %v (env %v)", err, f.execEnv)
+	}
+	// start closes the agent's file once exec has failed: the init ends.
+	if err := a.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the agent's file is still open after a failed start: %v", err)
 	}
 }

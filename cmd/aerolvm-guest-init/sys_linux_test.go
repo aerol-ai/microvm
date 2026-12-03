@@ -226,6 +226,14 @@ func TestNSM(t *testing.T) {
 			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("nsm = %v, want %q", err, tc.wantErr)
 			}
+			// An answer can hold the disk's key: nothing stays behind.
+			for _, b := range [][]byte{nsmReq[:], nsmResp[:]} {
+				for _, c := range b {
+					if c != 0 {
+						t.Fatal("the NSM's buffers still hold the call after it")
+					}
+				}
+			}
 			if tc.wantErr == "" && string(got) != string(answer) {
 				t.Errorf("nsm = %q, want %q", got, answer)
 			}
@@ -405,6 +413,9 @@ func TestCryptDisk(t *testing.T) {
 			if cmd == dmTableLoad && !strings.Contains(string(b), "aes-xts-plain64 0102") {
 				t.Errorf("the table holds no key: %q", b[312+40:])
 			}
+			if flags := binary.NativeEndian.Uint32(b[28:]); (cmd == dmTableLoad) != (flags&dmSecureDataFlag != 0) {
+				t.Errorf("%s: flags %#x; only the table load (it holds the key) asks the kernel to wipe its copy", names[cmd], flags)
+			}
 			return fail[cmd]
 		})
 		swap(t, &sysStat, func(string) (os.FileInfo, error) { return nil, statErr })
@@ -477,6 +488,9 @@ func TestMkfs(t *testing.T) {
 func TestSwitchRoot(t *testing.T) {
 	dir := t.TempDir()
 	swap(t, &newRoot, dir)
+	if err := os.Mkdir(filepath.Join(dir, "dev"), 0o755); err != nil { // prepare's mountPoints
+		t.Fatal(err)
+	}
 	var calls []string
 	fail := map[string]error{}
 	swap(t, &sysMount, func(source, target, fstype string, flags uintptr, data string) error {
@@ -514,9 +528,6 @@ func TestSwitchRoot(t *testing.T) {
 	if strings.Join(made, " ") != "/proc /sys /tmp /dev/pts" {
 		t.Errorf("made %v", made)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "dev")); err != nil || !fi.IsDir() {
-		t.Errorf("no dev folder in the new root: %v", err)
-	}
 	for _, step := range []string{"move /dev", "cd " + dir, "move .", "chroot", "cd /"} {
 		t.Run("fails at "+step, func(t *testing.T) {
 			calls, fail = nil, map[string]error{step: syscall.EINVAL}
@@ -525,25 +536,83 @@ func TestSwitchRoot(t *testing.T) {
 			}
 		})
 	}
-	t.Run("no dev folder can be made", func(t *testing.T) {
-		file := filepath.Join(t.TempDir(), "file")
-		if err := os.WriteFile(file, nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		swap(t, &newRoot, file)
-		if err := (&linuxSystem{}).switchRoot(); err == nil {
-			t.Fatal("switchRoot under a file succeeded")
-		}
-	})
+	// /dev moves only onto a real folder: not through a link the image
+	// made, and not where there is none.
+	for name, setup := range map[string]func(string) error{
+		"dev is a symbolic link": func(dev string) error { return os.Symlink("/tmp", dev) },
+		"dev is a file":          func(dev string) error { return os.WriteFile(dev, nil, 0o644) },
+		"no dev":                 func(string) error { return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			swap(t, &newRoot, root)
+			if err := setup(filepath.Join(root, "dev")); err != nil {
+				t.Fatal(err)
+			}
+			calls = nil
+			if err := (&linuxSystem{}).switchRoot(); err == nil || !strings.Contains(err.Error(), "the new root's dev: ") || calls != nil {
+				t.Fatalf("switchRoot = %v after %v", err, calls)
+			}
+		})
+	}
 }
 
 func TestExec(t *testing.T) {
+	var gotFD uintptr
 	var got []string
-	swap(t, &sysExec, func(path string, argv, env []string) error {
-		got = append(append([]string{path}, argv...), env...)
+	swap(t, &sysExecveat, func(fd uintptr, argv, env []string) error {
+		gotFD, got = fd, append(append([]string{}, argv...), env...)
 		return syscall.ENOENT
 	})
-	if err := (&linuxSystem{}).exec("/x", []string{"x"}, []string{"A=1"}); !errors.Is(err, syscall.ENOENT) || strings.Join(got, " ") != "/x x A=1" {
-		t.Fatalf("exec = %v with %v", err, got)
+	agent := tempFile(t)
+	if err := (&linuxSystem{}).exec(agent, []string{"x"}, []string{"A=1"}); !errors.Is(err, syscall.ENOENT) ||
+		gotFD != agent.Fd() || strings.Join(got, " ") != "x A=1" {
+		t.Fatalf("exec = %v with fd %d, %v", err, gotFD, got)
+	}
+}
+
+// TestExecveat runs the real execveat in a child process: the file it runs
+// is the one open at the fd, whatever its name points at by then. The
+// child copies an executable (env) to a name, opens it, puts a symbolic
+// link to another program (false) at that name, and runs the open file.
+// env prints the environment it got, so the output shows which ran.
+func TestExecveat(t *testing.T) {
+	if os.Getenv("GUEST_INIT_EXECVEAT_CHILD") == "1" {
+		dir := os.Getenv("GUEST_INIT_EXECVEAT_DIR")
+		agent := filepath.Join(dir, "toolboxd")
+		f, err := os.Open(agent)
+		if err == nil {
+			err = os.Remove(agent)
+		}
+		if err == nil {
+			err = os.Symlink("/bin/false", agent)
+		}
+		if err == nil {
+			err = execveat(f.Fd(), []string{"toolboxd"}, []string{"FROM_EXECVEAT=yes"})
+		}
+		os.Stdout.WriteString("execveat returned: " + err.Error() + "\n")
+		os.Exit(3)
+	}
+	env, err := exec.LookPath("env")
+	if err != nil {
+		t.Skip("no env binary")
+	}
+	dir := t.TempDir()
+	body, err := os.ReadFile(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "toolboxd"), body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestExecveat$")
+	cmd.Env = []string{"GUEST_INIT_EXECVEAT_CHILD=1", "GUEST_INIT_EXECVEAT_DIR=" + dir}
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != "FROM_EXECVEAT=yes\n" {
+		t.Fatalf("the child ran %q (%v), want env's output", out, err)
+	}
+	// A file that is not executable is refused, and the process goes on.
+	if err := execveat(tempFile(t).Fd(), []string{"x"}, nil); !errors.Is(err, syscall.EACCES) {
+		t.Fatalf("execveat of a plain file = %v, want EACCES", err)
 	}
 }

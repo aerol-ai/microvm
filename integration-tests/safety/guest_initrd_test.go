@@ -914,6 +914,87 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	if drv["guestRootDisk"] == drv["guestImageDisk"] {
 		t.Error("the driver gives the disk and the image drive one name")
 	}
+	// The agent's environment: the init takes only the variables the
+	// driver sends, so a new one the driver adds must be added to the
+	// init's list too, and the list holds nothing else.
+	sent := funcStrings(t, filepath.Join(fc, "coldboot_agent.go"), "toolboxEnvVars", regexp.MustCompile(`^SB_TOOLBOX_[A-Z_]+$`))
+	if taken := mapLitKeys(t, filepath.Join(initDir, "boot.go"), "agentEnvKeys"); len(sent) == 0 || !slices.Equal(sent, taken) {
+		t.Errorf("the driver sends the agent %v, the init takes %v", sent, taken)
+	}
+	// The layer types: pkg/oci refuses before boot what the guest would.
+	guestLayers := []string{image["mediaOCILayer"], image["mediaOCILayerGzip"], image["mediaDockerLayer"]}
+	slices.Sort(guestLayers)
+	if host := mapLitKeys(t, filepath.Join(root, "pkg", "oci", "image_drive.go"), "driveLayerTypes"); !slices.Equal(host, guestLayers) {
+		t.Errorf("pkg/oci takes layers %v, the guest %v", host, guestLayers)
+	}
+}
+
+// funcStrings is the string literals in a function's body that match re,
+// sorted, each once.
+func funcStrings(t *testing.T, path, name string, re *regexp.Regexp) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, decl := range f.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name.Name != name {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if v, err := strconv.Unquote(lit.Value); err == nil && re.MatchString(v) && !slices.Contains(out, v) {
+					out = append(out, v)
+				}
+			}
+			return true
+		})
+	}
+	slices.Sort(out)
+	return out
+}
+
+// mapLitKeys is the string keys of the map literal a package variable is
+// set to, sorted.
+func mapLitKeys(t *testing.T, path, name string) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || len(vs.Names) != 1 || vs.Names[0].Name != name || len(vs.Values) != 1 {
+				continue
+			}
+			cl, ok := vs.Values[0].(*ast.CompositeLit)
+			if !ok {
+				t.Fatalf("%s: %s is not a map literal", path, name)
+			}
+			for _, e := range cl.Elts {
+				kv := e.(*ast.KeyValueExpr)
+				lit, ok := kv.Key.(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("%s: a key of %s is not a string literal", path, name)
+				}
+				k, _ := strconv.Unquote(lit.Value)
+				out = append(out, k)
+			}
+		}
+	}
+	if out == nil {
+		t.Fatalf("%s has no map literal %s", path, name)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // TestDriverPinsTheGuestPCRs: the driver checks every confidential boot's

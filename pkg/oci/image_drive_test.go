@@ -227,6 +227,49 @@ func TestBuildImageDrive(t *testing.T) {
 			t.Fatalf("BuildImageDrive = %v", err)
 		}
 	})
+	// What the guest would refuse fails here, before a VM boots.
+	for name, tc := range map[string]struct {
+		doc  func(t *testing.T, reg *fakeRegistry, manifest string, size int) map[string]any
+		want string
+	}{
+		"a zstd layer": {func(*testing.T, *fakeRegistry, string, int) map[string]any {
+			return map[string]any{"schemaVersion": 2, "config": map[string]any{"digest": sha256Of([]byte("c")), "size": 1},
+				"layers": []map[string]any{{"mediaType": "application/vnd.oci.image.layer.v1.tar+zstd", "digest": sha256Of([]byte("z")), "size": 1}}}
+		}, `layer 0 is "application/vnd.oci.image.layer.v1.tar+zstd": a confidential sandbox takes plain or gzip tar layers only`},
+		"a layer of no media type": {func(*testing.T, *fakeRegistry, string, int) map[string]any {
+			return map[string]any{"schemaVersion": 2, "config": map[string]any{"digest": sha256Of([]byte("c")), "size": 1},
+				"layers": []map[string]any{{"digest": sha256Of([]byte("z")), "size": 1}}}
+		}, `layer 0 is ""`},
+		"an index that is also a manifest": {func(_ *testing.T, _ *fakeRegistry, manifest string, size int) map[string]any {
+			return map[string]any{"schemaVersion": 2, "manifests": []map[string]any{{"mediaType": "application/vnd.oci.image.manifest.v1+json",
+				"digest": manifest, "size": size, "platform": map[string]string{"architecture": "amd64", "os": "linux"}}},
+				"config": map[string]any{"digest": sha256Of([]byte("c")), "size": 1}}
+		}, "is both an index and a manifest"},
+		"keys in another case": {func(_ *testing.T, _ *fakeRegistry, manifest string, size int) map[string]any {
+			return map[string]any{"schemaVersion": 2, "Manifests": []map[string]any{}, "LAYERS": []map[string]any{}}
+		}, "is both an index and a manifest"},
+		"an index whose amd64 entry is an index": {func(t *testing.T, reg *fakeRegistry, manifest string, size int) map[string]any {
+			inner, _ := reg.index(t, manifest, size)
+			return map[string]any{"schemaVersion": 2, "mediaType": mediaOCIIndex, "manifests": []map[string]any{{"digest": inner,
+				"size": 1, "platform": map[string]string{"architecture": "amd64", "os": "linux"}}}}
+		}, "its linux/amd64 entry is another index"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reg, cfg := newFakeRegistry(t)
+			manifest, raw := reg.image(t)
+			doc, _ := json.Marshal(tc.doc(t, reg, manifest, len(raw)))
+			digest := reg.put(t, "raw", doc).Digest
+			b, _ := New(cfg)
+			out := filepath.Join(t.TempDir(), "d")
+			_, err := b.BuildImageDrive(ctx, ImageDriveRequest{ImageRef: "docker://app@" + digest, Digest: digest, AgentPath: agentFile(t), OutPath: out})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("BuildImageDrive = %v, want %q", err, tc.want)
+			}
+			if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a refused image left a drive: %v", err)
+			}
+		})
+	}
 	t.Run("a manifest with no layers", func(t *testing.T) {
 		reg, cfg := newFakeRegistry(t)
 		raw, _ := json.Marshal(map[string]any{"schemaVersion": 2, "config": map[string]any{"digest": sha256Of([]byte("c"))}})
@@ -289,7 +332,8 @@ func TestBuildImageDriveFailures(t *testing.T) {
 			req.OutPath = filepath.Join(t.TempDir(), "no", "such", "drive")
 		}, "oci: image drive"},
 		{"a config digest that is not sha256", func(t *testing.T, reg *fakeRegistry, _ *Config, req *ImageDriveRequest) {
-			raw := []byte(`{"schemaVersion":2,"config":{"digest":"md5:x","size":1},"layers":[{"digest":"` + sha256Of([]byte("layer one")) + `","size":9}]}`)
+			raw := []byte(`{"schemaVersion":2,"config":{"digest":"md5:x","size":1},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"` +
+				sha256Of([]byte("layer one")) + `","size":9}]}`)
 			d := reg.put(t, "raw", raw).Digest
 			req.ImageRef, req.Digest = "docker://app@"+d, d
 		}, `digest "md5:x"`},

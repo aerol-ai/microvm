@@ -19,8 +19,9 @@ func TestDMBuffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b) != 312 || ne.Uint32(b[0:]) != 4 || ne.Uint32(b[12:]) != 312 || ne.Uint32(b[16:]) != 312 || ne.Uint32(b[20:]) != 0 {
-		t.Fatalf("header % x", b[:24])
+	if len(b) != 312 || ne.Uint32(b[0:]) != 4 || ne.Uint32(b[12:]) != 312 || ne.Uint32(b[16:]) != 312 || ne.Uint32(b[20:]) != 0 ||
+		ne.Uint32(b[28:]) != 0 {
+		t.Fatalf("header % x", b[:32])
 	}
 	if got := string(bytes.TrimRight(b[48:48+128], "\x00")); got != "aerolvm-disk" {
 		t.Fatalf("name %q", got)
@@ -42,6 +43,11 @@ func TestDMBuffer(t *testing.T) {
 	size = (size + 7) &^ 7
 	if len(b) != size || ne.Uint32(b[12:]) != uint32(size) || ne.Uint32(b[20:]) != 1 {
 		t.Fatalf("table buffer %d bytes (data_size %d, targets %d), want %d", len(b), ne.Uint32(b[12:]), ne.Uint32(b[20:]), size)
+	}
+	// DM_SECURE_DATA_FLAG (include/uapi/linux/dm-ioctl.h): the kernel wipes
+	// its copy of the buffer that holds the key.
+	if ne.Uint32(b[28:]) != 1<<15 {
+		t.Fatalf("table load flags %#x, want DM_SECURE_DATA_FLAG", ne.Uint32(b[28:]))
 	}
 	spec := b[312:]
 	if ne.Uint64(spec[0:]) != 0 || ne.Uint64(spec[8:]) != 2097152 || string(bytes.TrimRight(spec[24:40], "\x00")) != "crypt" {
@@ -103,6 +109,7 @@ func getRandomAnswer(b []byte) []byte {
 func TestDiskKey(t *testing.T) {
 	t.Run("one call of 256 bytes: the first 64", func(t *testing.T) {
 		calls := 0
+		var answer []byte
 		key, err := diskKey(func(req []byte) ([]byte, error) {
 			calls++
 			if !bytes.Equal(req, []byte("\x69GetRandom")) {
@@ -112,10 +119,15 @@ func TestDiskKey(t *testing.T) {
 			for i := range b {
 				b[i] = byte(i)
 			}
-			return getRandomAnswer(b), nil
+			answer = getRandomAnswer(b)
+			return answer, nil
 		})
 		if err != nil || calls != 1 || len(key) != 64 || key[63] != 63 {
 			t.Fatalf("key %x (%v), %d calls", key, err, calls)
+		}
+		// The NSM's answer held the key's bytes: it is wiped.
+		if !bytes.Equal(answer, make([]byte, len(answer))) {
+			t.Error("the NSM's answer still holds the random bytes")
 		}
 	})
 	t.Run("short answers add up", func(t *testing.T) {
@@ -139,7 +151,7 @@ func TestDiskKey(t *testing.T) {
 		{"the NSM answers no bytes", getRandomAnswer(nil), nil, "the NSM gave 0 random bytes in 8 calls"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := diskKey(func([]byte) ([]byte, error) { return tc.answer, tc.err })
+			_, err := diskKey(func([]byte) ([]byte, error) { return append([]byte(nil), tc.answer...), tc.err })
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("diskKey = %v, want %q", err, tc.want)
 			}
