@@ -573,11 +573,16 @@ func TestExec(t *testing.T) {
 
 // TestExecveat runs the real execveat in a child process: the file it runs
 // is the one open at the fd, whatever its name points at by then. The
-// child copies an executable (env) to a name, opens it, puts a symbolic
-// link to another program (false) at that name, and runs the open file.
-// env prints the environment it got, so the output shows which ran.
+// child opens a copy of this test binary named toolboxd, puts a symbolic
+// link to another program (false) at that name, and runs the open file;
+// the copy then says it ran. (Not a system tool: some are multicall
+// binaries that check the name they were run by.)
 func TestExecveat(t *testing.T) {
-	if os.Getenv("GUEST_INIT_EXECVEAT_CHILD") == "1" {
+	switch os.Getenv("GUEST_INIT_EXECVEAT_CHILD") {
+	case "ran":
+		os.Stdout.WriteString("ran the open file: " + os.Getenv("FROM_EXECVEAT") + "\n")
+		os.Exit(0)
+	case "exec":
 		dir := os.Getenv("GUEST_INIT_EXECVEAT_DIR")
 		agent := filepath.Join(dir, "toolboxd")
 		f, err := os.Open(agent)
@@ -588,28 +593,33 @@ func TestExecveat(t *testing.T) {
 			err = os.Symlink("/bin/false", agent)
 		}
 		if err == nil {
-			err = execveat(f.Fd(), []string{"toolboxd"}, []string{"FROM_EXECVEAT=yes"})
+			err = execveat(f.Fd(), []string{"toolboxd", "-test.run=^TestExecveat$"},
+				[]string{"GUEST_INIT_EXECVEAT_CHILD=ran", "FROM_EXECVEAT=yes"})
 		}
 		os.Stdout.WriteString("execveat returned: " + err.Error() + "\n")
 		os.Exit(3)
 	}
-	env, err := exec.LookPath("env")
-	if err != nil {
-		t.Skip("no env binary")
-	}
-	dir := t.TempDir()
-	body, err := os.ReadFile(env)
+	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "toolboxd"), body, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestExecveat$")
-	cmd.Env = []string{"GUEST_INIT_EXECVEAT_CHILD=1", "GUEST_INIT_EXECVEAT_DIR=" + dir}
-	out, err := cmd.CombinedOutput()
-	if err != nil || string(out) != "FROM_EXECVEAT=yes\n" {
-		t.Fatalf("the child ran %q (%v), want env's output", out, err)
+	cmd := exec.Command(self, "-test.run=^TestExecveat$")
+	cmd.Env = []string{"GUEST_INIT_EXECVEAT_CHILD=exec", "GUEST_INIT_EXECVEAT_DIR=" + dir}
+	// Standard output only: a binary built for coverage warns on standard
+	// error that it writes none.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil || string(out) != "ran the open file: yes\n" {
+		t.Fatalf("the child printed %q (%v; stderr %q), want the copy's line", out, err, stderr.String())
 	}
 	// A file that is not executable is refused, and the process goes on.
 	if err := execveat(tempFile(t).Fd(), []string{"x"}, nil); !errors.Is(err, syscall.EACCES) {
