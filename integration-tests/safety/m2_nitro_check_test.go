@@ -103,7 +103,7 @@ def read_line(s):
 def init_guest(vm):
     # cmd/aerolvm-guest-init's side of the talk.
     s = dial(vm)
-    s.sendall(("AEROLVM-GUEST-INIT 3 %s\n" % RELEASE).encode())
+    s.sendall(("AEROLVM-GUEST-INIT %d %s\n" % (spb_guest.GUEST_INIT_PROTOCOL, RELEASE)).encode())
     nonce = read_line(s).split(" ", 1)[1]
     if vm.mode == "direct" and case != "direct-attests":
         answer = "ERR nsm: open /dev/nsm: no such file or directory"
