@@ -53,9 +53,9 @@ import (
 // lease/3 (5 s) with a lease/3 timeout, so the lease survives two consecutive
 // failed reads and needs three, spanning more than the whole lease, to run
 // out. A leader election (1-2 s with the raft defaults) costs at most one.
-// A pod-mode worker reads more often and retries a failed read at once,
-// because its fenced pods end for good when the lease runs out
-// (ownership_lease_pod.go).
+// A pod-mode worker reads more often (every lease/5) and tries a failed read
+// again within lease/15, because its fenced pods end for good when the lease
+// runs out (ownership_lease_pod.go).
 //
 // Only recreate-policy sandboxes are fenced: every other sandbox is orphaned
 // on owner death, never moved, so this node stays its only executor.
@@ -120,7 +120,18 @@ type ownershipLease struct {
 	// image pull) was refused its first grant as "this worker's own lease
 	// has run out" (review of #1546).
 	starting map[string]int
+	// startingSeen is the placement the latest read answered for each
+	// starting create, kept while it starts: requireFreshOwnership refuses
+	// a create whose placement moved to another node (or another lifetime)
+	// while it ran, even on a read recent enough to need no new one.
+	startingSeen map[string]cluster.Placement
 }
+
+// ownershipReadFailures counts authoritative reads that failed: a read the
+// leader did not answer, on the lease's cadence or a create's own. A count
+// that keeps rising means this worker cannot reach the leader; in pod mode
+// its fenced pods end once its lease runs out.
+var ownershipReadFailures = expvar.NewInt("aerolvm_cluster_ownership_read_failures_total")
 
 // OwnerLeaseVerdict is what the owner's last authoritative read says about a
 // forward that carries an owner epoch (cluster.HeaderOwnerEpoch).
@@ -219,10 +230,14 @@ func (s *Service) ownershipLeaseApplies() bool {
 	return s != nil && s.cfg.EnableCluster && s.store != nil && s.Cluster() != nil
 }
 
-// StartOwnershipLease begins the lease and runs its two loops: an
-// authoritative read every lease/3, and an expiry check every lease/15 (a
-// local clock comparison; it touches the runtime only when the lease has run
-// out). A no-op in single-node mode, and when already started.
+// StartOwnershipLease begins the lease and runs its two loops: authoritative
+// reads, and an expiry check every lease/15 (a local clock comparison; it
+// touches the runtime only when the lease has run out). The reads come every
+// lease/3 on the default install; on a pod-mode worker (OnOwnershipRead set
+// before this is called) the first comes as soon as the loop starts, then
+// one every lease/5, and a failed one again within lease/15
+// (runPodOwnershipReads). A no-op in single-node mode, and when already
+// started.
 func (s *Service) StartOwnershipLease(ctx context.Context) {
 	if !s.ownershipLeaseApplies() {
 		return
@@ -251,8 +266,8 @@ func (s *Service) StartOwnershipLease(ctx context.Context) {
 	s.startDisarmUnfencedRecreate(ctx, probe)
 	if s.podReads() {
 		// Pod mode: fenced pods end for good when the lease runs out, so
-		// they read more often and retry a failed read at once
-		// (ownership_lease_pod.go).
+		// the worker reads more often and tries a failed read again within
+		// lease/15 (ownership_lease_pod.go).
 		go s.runPodOwnershipReads(ctx)
 	} else {
 		s.startPeriodic(ctx, probe, probe, func(c context.Context) {
@@ -380,7 +395,8 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	for _, sb := range read {
 		add(sb.ID)
 	}
-	for _, id := range s.startingRecreates() {
+	starting := s.startingRecreates()
+	for _, id := range starting {
 		add(id)
 	}
 	for _, id := range extra {
@@ -392,11 +408,13 @@ func (s *Service) readOwnership(ctx context.Context, sent time.Time, extra ...st
 	if proven {
 		placements, err = authoritativePlacementsForLease(ctx, c, ids)
 		if err != nil {
+			ownershipReadFailures.Add(1)
 			if s.logger != nil {
 				s.logger.Debug("cluster: ownership lease read failed", "sandboxes", len(ids), "error", err)
 			}
 			return nil, err
 		}
+		s.noteStartingPlacements(starting, placements)
 	}
 
 	self := strings.TrimSpace(c.SelfNodeID())
@@ -505,23 +523,69 @@ func (s *Service) requireFreshOwnership(ctx context.Context, id, incarnation str
 		return nil
 	}
 	lease := cluster.OwnershipLease(s.cfg)
+	self := strings.TrimSpace(s.Cluster().SelfNodeID())
 	s.ownership.mu.Lock()
 	read := s.ownership.read
+	seen, starting := s.ownership.startingSeen[id]
 	s.ownership.mu.Unlock()
 	if !read.IsZero() && time.Since(read) <= lease-lease/3 {
+		// A recent read needs no new one, but if a read since the create
+		// began answered for it, that answer must still give it here: the
+		// leader may have handed the sandbox on meanwhile (an operator's
+		// move, a reassignment). No answer for it is not a refusal: a
+		// create whose placement comes only with its row has none yet.
+		if starting && !placementGivesStart(seen, true, self, incarnation) {
+			return fmt.Errorf("start a failover.policy=recreate sandbox: while its create ran the leader gave %s to %q (state %q): %w",
+				id, strings.TrimSpace(seen.OwnerNodeID), seen.State, ErrOwnershipFenced)
+		}
 		return nil
 	}
-	placements, err := s.readOwnership(ctx, time.Now(), id)
+	// Bounded like the lease's own reads: it holds the lease's action lock,
+	// which the next lease read waits on.
+	rctx, cancel := context.WithTimeout(ctx, s.ownershipReadTimeout())
+	defer cancel()
+	placements, err := s.readOwnership(rctx, time.Now(), id)
 	if err != nil {
 		return fmt.Errorf("start a failover.policy=recreate sandbox: this node has no recent ownership read and a new one failed (%v): %w", err, ErrOwnershipFenced)
 	}
 	p, ok := placements[id]
-	self := strings.TrimSpace(s.Cluster().SelfNodeID())
 	if !placementGivesStart(p, ok, self, incarnation) {
 		return fmt.Errorf("start a failover.policy=recreate sandbox: the leader does not give %s to this node (owner %q, state %q): %w",
 			id, strings.TrimSpace(p.OwnerNodeID), p.State, ErrOwnershipFenced)
 	}
 	return nil
+}
+
+// ownershipReadTimeout bounds one authoritative read: lease/5 on a
+// pod-mode worker, as its read loop's (ownership_lease_pod.go), lease/3
+// elsewhere, as the default timer's.
+func (s *Service) ownershipReadTimeout() time.Duration {
+	lease := cluster.OwnershipLease(s.cfg)
+	if s.podReads() {
+		_, _, timeout := podReadTimes(lease)
+		return timeout
+	}
+	return max(lease/3, 10*time.Millisecond)
+}
+
+// noteStartingPlacements keeps what a read answered for the creates that
+// were starting when it went out (startingSeen), for those still starting.
+func (s *Service) noteStartingPlacements(ids []string, placements map[string]cluster.Placement) {
+	if len(ids) == 0 {
+		return
+	}
+	s.ownership.mu.Lock()
+	defer s.ownership.mu.Unlock()
+	for _, id := range ids {
+		p, ok := placements[id]
+		if !ok || s.ownership.starting[id] <= 0 {
+			continue
+		}
+		if s.ownership.startingSeen == nil {
+			s.ownership.startingSeen = make(map[string]cluster.Placement)
+		}
+		s.ownership.startingSeen[id] = p
+	}
 }
 
 // placementGivesStart reports whether the leader's placement p lets this node
@@ -569,6 +633,7 @@ func (s *Service) beginStartingRecreate(id string) func() {
 			s.ownership.mu.Lock()
 			if s.ownership.starting[id]--; s.ownership.starting[id] <= 0 {
 				delete(s.ownership.starting, id)
+				delete(s.ownership.startingSeen, id)
 			}
 			s.ownership.mu.Unlock()
 		})

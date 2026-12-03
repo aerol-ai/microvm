@@ -338,7 +338,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		rssSampler = fcruntime.NewRSSSampler(logger)
 		rssSource = rssSampler
 	}
-	admitter := capacity.NewWithRSSSource(host, capacity.Limits{
+	limits := capacity.Limits{
 		CPUReservationRatio:       cfg.CPUReservationRatio,
 		MemoryReservationRatio:    cfg.MemoryReservationRatio,
 		DiskReservationRatio:      cfg.DiskReservationRatio,
@@ -347,7 +347,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		CPUOverProvisionFactor:    cfg.CPUOverProvisionFactor,
 		MemoryOverProvisionFactor: cfg.MemoryOverProvisionFactor,
 		RSSWatermarkRatio:         cfg.FirecrackerRSSWatermarkRatio,
-	}, memProbe, rssSource)
+	}
+	// Pod mode: what the worker may place (its quota), never its own
+	// machine's free memory or disk (kubepod_capacity.go).
+	host, limits, memProbe = podModeCapacity(cfg, logger, host, limits, memProbe)
+	admitter := capacity.NewWithRSSSource(host, limits, memProbe, rssSource)
 	// A cluster server or gateway keeps an admitter (gossip and /v1/capacity
 	// read it) but turns every create away: it publishes can_admit 0.
 	admitter.SetOwnsSandboxes(cfg.OwnsSandboxes())
@@ -369,8 +373,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		"memory_overprovision_factor", cfg.MemoryOverProvisionFactor,
 		"rss_watermark_ratio", cfg.FirecrackerRSSWatermarkRatio,
 	)
-	if err := wireDiskFloor(logger, cfg, admitter, capacity.NewStatfsDiskProbe); err != nil {
-		return err
+	// A pod-mode worker's state volume holds no sandbox's disk: no floor.
+	if !cfg.PodMode() {
+		if err := wireDiskFloor(logger, cfg, admitter, capacity.NewStatfsDiskProbe); err != nil {
+			return err
+		}
 	}
 	// The docker engine's sandbox bridge holds 1,023 ports; count them as a
 	// slot pool before any create or reservation replay can fill it.
