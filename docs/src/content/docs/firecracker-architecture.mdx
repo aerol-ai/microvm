@@ -114,6 +114,8 @@ In `driver.go` this is done with deferred cleanup functions, guarded by a `relea
 - **Snapshot-load**: a `template_id` whose template captured a memory snapshot. The driver starts firecracker, calls `LoadSnapshot`, then resumes the VM with `PatchVM` (Firecracker's `PATCH /vm`, state `Resumed`). This takes under 100 ms when the snapshot is already in the host's **page cache** (the kernel's in-memory copy of file data). When it is not, a multi-GiB snapshot spends hundreds of ms loading memory pages from disk.
 - **Warm-pool hit**: same template, but a paused VMM with the snapshot *already loaded* was waiting in the pool. The driver hands the warm slot's TAP to this sandbox, points the disks at this sandbox's own files, and resumes the VM. This is the fastest path. `Create` tries the warm pool first, before it allocates a new TAP slot.
 
+A create with `container_command` always boots the kernel, from the template's disk when it names a template. The snapshot and the warm pool are skipped, because their agent started before the create arrived. See [The start command](#the-start-command).
+
 ```mermaid
 sequenceDiagram
     participant C as Create
@@ -150,6 +152,10 @@ sequenceDiagram
     end
     C->>G: adopt (sandbox ID, toolbox token)
     G-->>C: ok, or the create fails and is undone
+    opt the request has container_command (always a cold boot)
+        C->>G: start_command (start the command the VM booted with)
+        G-->>C: ok, or the create fails and is undone
+    end
     G-->>C: ready
     C->>C: register handle, commit slot to sandbox
 ```
@@ -178,7 +184,8 @@ flowchart TB
     S5 --> S6["vsock handshake with the agent"]
     S6 --> S7["Send the sandbox's variables<br/>(only when it has env)"]
     S7 --> S8["Adopt the agent: send the<br/>sandbox ID and toolbox token"]
-    S8 --> CHK{"Did every step work?"}
+    S8 --> S9["Start the container_command<br/>(only when it has one)"]
+    S9 --> CHK{"Did every step work?"}
     CHK -- "yes" --> OK["Done, the sandbox now owns<br/>the slot, the TAP and the VM"]
     CHK -- "no" --> U1["Remove the firewall rules<br/>and the host TAP"]
     U1 --> U2["Stop the VM process and delete<br/>its run folder and the files in it"]
@@ -186,7 +193,19 @@ flowchart TB
 ```
 
 - Undo runs in the reverse of the order things were taken, and only for steps that already happened.
-- A failed `post_resume` is not on this list. It only logs a warning, so it never triggers the undo. A failed `set_env` is on it: a sandbox that silently lacks its variables would look healthy but be wrong. So is a failed `adopt`: an agent that was not adopted serves nothing.
+- A failed `post_resume` is not on this list. It only logs a warning, so it never triggers the undo. A failed `set_env` is on it: a sandbox that silently lacks its variables would look healthy but be wrong. So is a failed `adopt`: an agent that was not adopted serves nothing. So is a failed `start_command`: a sandbox whose command never started would look healthy but run nothing.
+
+### The start command
+
+A Firecracker sandbox runs `container_command` when you pass one. Unlike a container, it never runs its image's own start command (the `ENTRYPOINT` and `CMD`). Without `container_command`, the VM runs only its agent. The code is in `internal/runtime/firecracker/guest_command.go` and `cmd/toolboxd/held_command.go`.
+
+- **It travels on the kernel command line.** The driver adds `aerolvm.cmd=<word>` to a cold boot's kernel command line. The word is the command as a JSON list, in base64url, so it has no space, quote or `=` for the kernel or a shell to act on. `toolboxd-init` passes the word to the agent unchanged, and the agent turns it back into the list of arguments. No shell reads the command, so each argument arrives exactly as you sent it.
+- **It can be up to 768 bytes as JSON.** The kernel command line holds 2048 bytes, and the VM's own settings need the rest. A longer command fails the create with a `400` before anything is made. Put a long script in a file in your image and run that file.
+- **It starts last.** The agent holds the command until the driver sends `start_command` over vsock, after `set_env` and `adopt`. So the program starts with the sandbox's variables, as in a container. It runs in `/`. Its `PATH` is `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` unless your `env` sets one. The image's `WORKDIR`, `ENV` and `USER` do not reach a VM.
+- **It needs a cold boot.** A template's snapshot and the warm pool hold VMs whose agent started before the create arrived. So a create with `container_command` skips both. It boots the kernel from a copy of the template's disk, as for a template with no snapshot, which takes seconds instead of under 100 ms. The server logs why, and `aerolvm_firecracker_warm_skips_total` counts it under `command`. A create without `container_command` boots exactly as before.
+- **It starts once.** If a reply is lost, the driver sends `start_command` again, and the agent starts the program only the first time. Stop saves the VM's memory and start resumes it, so the program carries on where it was. It is not started again, and a program that had already ended stays ended.
+- **An older template cannot take it.** A template's disk keeps the agent and `toolboxd-init` it was built with. With one built before this release, the create fails with `501` and asks you to delete and re-create the template.
+- **This is the KVM backend.** On the Nitro backend (`firecracker-nitro`), this release does not run `container_command` yet.
 
 ## Boot-time budget
 
