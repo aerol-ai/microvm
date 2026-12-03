@@ -637,10 +637,13 @@ spec:
                       properties:
                         cpu:
                           format: int32
+                          maximum: 100000
                           minimum: 1
                           type: integer
                         memoryGiB:
+                          description: MemoryGiB is at most 1 PiB.
                           format: int32
+                          maximum: 1048576
                           minimum: 1
                           type: integer
                       required:

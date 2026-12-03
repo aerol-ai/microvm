@@ -54,6 +54,13 @@ func TestParse(t *testing.T) {
 			t.Fatalf("--sandbox-namespace %s, a namespace of the operator's, accepted", ns)
 		}
 	}
+	// The gateway policies live in the sandbox namespace: none without one.
+	if o, err = parse([]string{"--namespace", "a", "--sandbox-namespace", "c", "--sandbox-gateway-policies"}); err != nil || !o.gatewayPolicies {
+		t.Fatalf("sandbox-gateway-policies = %+v %v", o, err)
+	}
+	if _, err := parse([]string{"--namespace", "a", "--sandbox-gateway-policies"}); err == nil {
+		t.Fatal("--sandbox-gateway-policies without --sandbox-namespace accepted")
+	}
 	if s := newScheme(); !s.IsGroupRegistered("aerolvm.io") {
 		t.Fatal("scheme lacks the aerolvm.io group")
 	}

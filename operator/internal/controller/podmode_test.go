@@ -4,9 +4,13 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -18,6 +22,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -45,7 +51,9 @@ func podModeWorkerTemplate(t *testing.T) corev1.PodTemplateSpec {
 		{Name: AgentContainer, Image: "ghcr.io/aerol-ai/aerolvm:v0.7.1", Resources: small,
 			Env:          []corev1.EnvVar{{Name: "SB_CONTAINER_ENGINE", Value: "kubepod"}, {Name: "SB_API_PORT", Value: "21212"}},
 			VolumeMounts: []corev1.VolumeMount{{Name: EtcVolume, MountPath: "/etc/sandboxd"}, {Name: StateVolume, MountPath: "/var/lib/sandboxd"}}},
-		{Name: EgressContainer, Image: "ghcr.io/aerol-ai/aerolvm:v0.7.1", Resources: small},
+		{Name: EgressContainer, Image: "ghcr.io/aerol-ai/aerolvm:v0.7.1", Resources: small, Ports: []corev1.ContainerPort{
+			{Name: "egress-proxy", ContainerPort: 15080}, {Name: "egress-dns", ContainerPort: 53, Protocol: corev1.ProtocolUDP},
+			{Name: "egress-dns-tcp", ContainerPort: 53, Protocol: corev1.ProtocolTCP}}},
 	}, Volumes: []corev1.Volume{
 		{Name: EtcVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: StateVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
@@ -146,6 +154,13 @@ func TestSwapAgentSwapsTheEgressGateway(t *testing.T) {
 // testCA is a self-signed CA certificate, PEM, with its join-token hash.
 func testCA(t *testing.T) ([]byte, string) {
 	t.Helper()
+	_, _, pemCA, hash := testCAWithKey(t)
+	return pemCA, hash
+}
+
+// testCAWithKey is testCA with the certificate and its key, to sign with.
+func testCAWithKey(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, []byte, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +172,24 @@ func testCA(t *testing.T) ([]byte, string) {
 		t.Fatal(err)
 	}
 	cert, _ := x509.ParseCertificate(der)
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), caHash(cert)
+	return cert, key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), caHash(cert)
+}
+
+// nodeServerCert is a cell node's certificate signed by ca, naming name.
+func nodeServerCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, name string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "node"}, DNSNames: []string{name, "node:aerolvm-server-0"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}, KeyUsage: x509.KeyUsageDigitalSignature,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 func TestFirstCertPEM(t *testing.T) {
@@ -183,50 +215,138 @@ func TestFirstCertPEM(t *testing.T) {
 	}
 }
 
-// The cell's CA is read from the join service and kept only if its hash is
-// the admin API's: a join port that serves another CA is never trusted.
+// testJoinToken is a join token's shape (internal/cluster joinTokenPattern).
+const testJoinToken = "abc123.0123456789abcdefghijklmnopqrstuv"
+
+// signInfo gives info the MACs the join service makes with token's
+// discovery key (the vector test pins the derivation to internal/cluster's).
+func signInfo(t *testing.T, token string, info clusterInfo) clusterInfo {
+	t.Helper()
+	id, secret, _ := strings.Cut(token, ".")
+	key, err := hkdf.Key(sha256.New, []byte(secret), []byte("aerolvm-join:"+id), "aerolvm join discovery v1", 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := strings.Join([]string{"aerolvm-cluster-info-v1", info.CACert, info.ClusterID, info.Version, strings.Join(info.JoinURLs, ",")}, "\n")
+	info.MAC = base64.StdEncoding.EncodeToString(discoveryMAC(key, info.CACert))
+	info.InfoMAC = base64.StdEncoding.EncodeToString(discoveryMAC(key, signed))
+	return info
+}
+
+// TestClusterInfoVector holds internal/cluster's TestClusterInfoVector
+// numbers: the operator's copy of the check agrees with the joining
+// node's on one answer, and refuses it once anything signed changes.
+func TestClusterInfoVector(t *testing.T) {
+	info := clusterInfo{CACert: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", ClusterID: "cell-1", Version: "v0.7.7",
+		JoinURLs: []string{"https://10.0.0.1:21213", "https://10.0.0.2:21213"},
+		MAC:      "XWSgiWLsEqzkzvEebHPfB+ps7vEKMD5bXyL24rQoHjg=", InfoMAC: "lHk/DAXXKjt2qXlHdpTkv8+hFbKHzmhtZvkmMc3DBfI="}
+	if !verifyClusterInfo(testJoinToken, info) {
+		t.Fatal("the pinned answer does not verify: verifyClusterInfo drifted from internal/cluster.VerifyClusterInfo")
+	}
+	if got := signInfo(t, testJoinToken, info); got.MAC != info.MAC || got.InfoMAC != info.InfoMAC {
+		t.Fatalf("signInfo = %s %s", got.MAC, got.InfoMAC)
+	}
+	for name, change := range map[string]func(*clusterInfo){
+		"another CA":      func(i *clusterInfo) { i.CACert += "x" },
+		"another version": func(i *clusterInfo) { i.Version = "v0.7.8" },
+		"another URL":     func(i *clusterInfo) { i.JoinURLs = i.JoinURLs[:1] },
+		"bad MAC":         func(i *clusterInfo) { i.MAC = "%%" },
+		"bad info MAC":    func(i *clusterInfo) { i.InfoMAC = "%%" },
+	} {
+		bad := info
+		change(&bad)
+		if verifyClusterInfo(testJoinToken, bad) {
+			t.Errorf("%s: verified", name)
+		}
+	}
+	for _, tok := range []string{"", "abc123", ".secret", "abc123.", "abc123.0123456789abcdefghijklmnopqrstuw"} {
+		if verifyClusterInfo(tok, info) {
+			t.Errorf("token %q: verified", tok)
+		}
+	}
+}
+
+// The cell's CA is read from the join service and kept only after the
+// checks a joining node makes: the answer carries the token's MACs, the CA
+// is the one whose hash came with the token, and the server's certificate
+// is a cell node's under that CA. A join port that fails any of them is
+// never trusted, and only the token's id is sent.
 func TestFetchClusterCA(t *testing.T) {
-	ca, hash := testCA(t)
+	caCert, caKey, ca, hash := testCAWithKey(t)
 	other, _ := testCA(t)
 	var serve []byte
 	status := http.StatusOK
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != clusterInfoPath || r.URL.Query().Get("token_id") != "tid-1" {
+	signWith := testJoinToken
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != clusterInfoPath || r.URL.RawQuery != "token_id=abc123" {
 			http.NotFound(w, r)
 			return
 		}
 		w.WriteHeader(status)
 		if serve != nil {
-			_ = json.NewEncoder(w).Encode(map[string]string{"ca_cert": string(serve)})
+			_ = json.NewEncoder(w).Encode(signInfo(t, signWith, clusterInfo{CACert: string(serve), ClusterID: "cell-1", Version: "v0.7.7"}))
 		}
-	}))
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{nodeServerCert(t, caCert, caKey, clusterNodeName)}}
+	srv.StartTLS()
 	defer srv.Close()
 	ctx := context.Background()
 
+	// A server that answers with the right CA but is no node of the cell
+	// (httptest's own certificate), or a cell-signed one under another name.
+	for name, cert := range map[string]*tls.Certificate{"no cell certificate": nil, "another name": ptr(nodeServerCert(t, caCert, caKey, "example.com"))} {
+		stranger := httptest.NewUnstartedServer(handler)
+		if cert != nil {
+			stranger.TLS = &tls.Config{Certificates: []tls.Certificate{*cert}}
+		}
+		stranger.StartTLS()
+		serve = ca
+		if _, err := FetchClusterCA(ctx, stranger.URL, testJoinToken, hash); err == nil || !strings.Contains(err.Error(), "not a cell node's") {
+			t.Errorf("%s: %v, want it refused", name, err)
+		}
+		stranger.Close()
+	}
+	if err := servedByCellNode(nil, ca); err == nil {
+		t.Fatal("no TLS state: no error")
+	}
+	if err := servedByCellNode(&tls.ConnectionState{PeerCertificates: []*x509.Certificate{caCert}}, []byte("no pem")); err == nil {
+		t.Fatal("no CA: no error")
+	}
+
 	serve = ca
-	if got, err := FetchClusterCA(ctx, srv.URL+"/", "tid-1", strings.ToUpper(hash[:7])+hash[7:]); err != nil || string(got) != string(ca) {
+	if got, err := FetchClusterCA(ctx, srv.URL+"/", testJoinToken, strings.ToUpper(hash[:7])+hash[7:]); err != nil || string(got) != string(ca) {
 		t.Fatalf("the right CA: %v", err)
 	}
+	// Signed with another token's key: the server does not hold this one.
+	signWith = "abc123.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+	if _, err := FetchClusterCA(ctx, srv.URL, testJoinToken, hash); err == nil || !strings.Contains(err.Error(), "MACs") {
+		t.Fatalf("another token's MACs = %v, want it refused", err)
+	}
+	signWith = testJoinToken
+	if _, err := FetchClusterCA(ctx, srv.URL, "no-dot", hash); err == nil {
+		t.Fatal("a token without its id: no error")
+	}
 	serve = other
-	if _, err := FetchClusterCA(ctx, srv.URL, "tid-1", hash); err == nil || !strings.Contains(err.Error(), "not used") {
+	if _, err := FetchClusterCA(ctx, srv.URL, testJoinToken, hash); err == nil || !strings.Contains(err.Error(), "not used") {
 		t.Fatalf("another CA = %v, want it refused", err)
 	}
 	serve = []byte("no pem")
-	if _, err := FetchClusterCA(ctx, srv.URL, "tid-1", hash); err == nil {
+	if _, err := FetchClusterCA(ctx, srv.URL, testJoinToken, hash); err == nil {
 		t.Fatal("no CA accepted")
 	}
 	serve, status = nil, http.StatusForbidden
-	if _, err := FetchClusterCA(ctx, srv.URL, "tid-1", hash); err == nil || !strings.Contains(err.Error(), "403") {
+	if _, err := FetchClusterCA(ctx, srv.URL, testJoinToken, hash); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("a refusal = %v", err)
 	}
 	status = http.StatusOK
-	if _, err := FetchClusterCA(ctx, srv.URL, "tid-1", hash); err == nil {
+	if _, err := FetchClusterCA(ctx, srv.URL, testJoinToken, hash); err == nil {
 		t.Fatal("an empty answer accepted")
 	}
-	if _, err := FetchClusterCA(ctx, "https://127.0.0.1:1", "tid-1", hash); err == nil {
+	if _, err := FetchClusterCA(ctx, "https://127.0.0.1:1", testJoinToken, hash); err == nil {
 		t.Fatal("a join port that does not answer: no error")
 	}
-	if _, err := FetchClusterCA(ctx, "://bad", "tid-1", hash); err == nil {
+	if _, err := FetchClusterCA(ctx, "://bad", testJoinToken, hash); err == nil {
 		t.Fatal("a bad URL: no error")
 	}
 }
@@ -238,7 +358,7 @@ func TestPublishWorkerCA(t *testing.T) {
 	if workerCAPublished(ctx, cl, testSandboxNS, "prod", hash) {
 		t.Fatal("published before anything was written")
 	}
-	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, "prod", ca, hash); err != nil {
+	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, testNS, "prod", ca, hash); err != nil {
 		t.Fatal(err)
 	}
 	var cm corev1.ConfigMap
@@ -252,7 +372,7 @@ func TestPublishWorkerCA(t *testing.T) {
 		t.Fatal("workerCAPublished does not follow the hash")
 	}
 	rv := cm.ResourceVersion
-	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, "prod", ca, hash); err != nil {
+	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, testNS, "prod", ca, hash); err != nil {
 		t.Fatal(err)
 	}
 	_ = cl.Get(ctx, types.NamespacedName{Namespace: testSandboxNS, Name: "prod-worker-ca"}, &cm)
@@ -260,17 +380,32 @@ func TestPublishWorkerCA(t *testing.T) {
 		t.Fatal("the same CA was written again")
 	}
 	other, otherHash := testCA(t)
-	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, "prod", other, otherHash); err != nil {
+	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, testNS, "prod", other, otherHash); err != nil {
 		t.Fatal(err)
 	}
 	_ = cl.Get(ctx, types.NamespacedName{Namespace: testSandboxNS, Name: "prod-worker-ca"}, &cm)
 	if cm.Data["ca.crt"] != string(other) || cm.Annotations[AnnotationCAHash] != otherHash {
 		t.Fatal("a changed CA was not written")
 	}
+	// The operator's copy, in the cluster's namespace, follows it.
+	var kept corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod-worker-ca"}, &kept); err != nil ||
+		kept.Data["ca.crt"] != string(other) || kept.Annotations[AnnotationCAHash] != otherHash {
+		t.Fatalf("the operator's copy: %v %+v", err, kept.Annotations)
+	}
+	// No copy when there is no other namespace to keep it in.
+	cl2 := newFakeClient(t)
+	if err := publishWorkerCA(ctx, cl2, cl2, testSandboxNS, "", "prod", ca, hash); err != nil {
+		t.Fatal(err)
+	}
+	var cms corev1.ConfigMapList
+	if err := cl2.List(ctx, &cms); err != nil || len(cms.Items) != 1 {
+		t.Fatalf("ConfigMaps without a home: %v %d", err, len(cms.Items))
+	}
 	broken := newFakeClientWith(t, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 		return errors.New("API down")
 	}})
-	if err := publishWorkerCA(ctx, broken, broken, testSandboxNS, "prod", ca, hash); err == nil {
+	if err := publishWorkerCA(ctx, broken, broken, testSandboxNS, testNS, "prod", ca, hash); err == nil {
 		t.Fatal("a failed read: no error")
 	}
 }
@@ -384,8 +519,8 @@ func TestJoinPublishesTheCellCAForPodModeWorkers(t *testing.T) {
 	g.h.SandboxNamespace = testSandboxNS
 	var fetches []string
 	fail := true
-	g.h.FetchCA = func(_ context.Context, joinURL, tokenID, want string) ([]byte, error) {
-		fetches = append(fetches, joinURL+" "+want)
+	g.h.FetchCA = func(_ context.Context, joinURL, token, want string) ([]byte, error) {
+		fetches = append(fetches, joinURL+" "+token+" "+want)
 		if fail {
 			return nil, errors.New("join port down")
 		}
@@ -403,7 +538,7 @@ func TestJoinPublishesTheCellCAForPodModeWorkers(t *testing.T) {
 	if code, out := g.ask("wrk", ""); code != http.StatusOK || out["token"] != "tok-worker" {
 		t.Fatalf("join: %d %v", code, out)
 	}
-	if len(fetches) != 2 || fetches[1] != "https://s0:7003 sha256:abc" {
+	if len(fetches) != 2 || fetches[1] != "https://s0:7003 tok-worker sha256:abc" {
 		t.Fatalf("fetches %v", fetches)
 	}
 	var cm corev1.ConfigMap
@@ -450,7 +585,7 @@ func TestExternalCAPodModeWorkerPublishesTheIssuersCA(t *testing.T) {
 		Data: map[string][]byte{"tls.crt": []byte("c"), "tls.key": []byte("k"), "ca.crt": ca}}
 	g := newNodeRig(t, c, n, secret)
 	g.r.SandboxNamespace = testSandboxNS
-	if err := g.r.publishExternalWorkerCA(context.Background(), c.Name, testWorkerNS, n.Name); err != nil {
+	if err := g.r.publishExternalWorkerCA(context.Background(), c, testWorkerNS, n.Name); err != nil {
 		t.Fatal(err)
 	}
 	var cm corev1.ConfigMap
@@ -462,10 +597,10 @@ func TestExternalCAPodModeWorkerPublishesTheIssuersCA(t *testing.T) {
 	if err := g.cl.Update(context.Background(), secret); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.r.publishExternalWorkerCA(context.Background(), c.Name, testWorkerNS, n.Name); err == nil {
+	if err := g.r.publishExternalWorkerCA(context.Background(), c, testWorkerNS, n.Name); err == nil {
 		t.Fatal("a broken ca.crt published")
 	}
-	if err := g.r.publishExternalWorkerCA(context.Background(), c.Name, testWorkerNS, "no-such-node"); err == nil {
+	if err := g.r.publishExternalWorkerCA(context.Background(), c, testWorkerNS, "no-such-node"); err == nil {
 		t.Fatal("a missing Secret: no error")
 	}
 }
@@ -527,5 +662,331 @@ func TestExternalCAPodModeWorkerPodWaitsForTheCA(t *testing.T) {
 	agent := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
 	if env(agent, "SB_KUBEPOD_QUOTA_CPU") != "32" {
 		t.Fatalf("quota env %q", env(agent, "SB_KUBEPOD_QUOTA_CPU"))
+	}
+}
+
+func gatewayPolicyOf(t *testing.T, cl client.Client, node string) *networkingv1.NetworkPolicy {
+	t.Helper()
+	var p networkingv1.NetworkPolicy
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testSandboxNS, Name: GatewayPolicy(node)}, &p); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	return &p
+}
+
+// A worker's gateway policy selects only that worker's sandbox pods and
+// lets them reach only that worker's pod, on the gateway's own ports.
+func TestWorkerGatewayPolicy(t *testing.T) {
+	tpl := podModeWorkerTemplate(t)
+	p, err := workerGatewayPolicy(testSandboxNS, testWorkerNS, "prod", "prod-general-aaaaa", &tpl.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Namespace != testSandboxNS || p.Name != "prod-general-aaaaa-gateway" || p.Labels[LabelCluster] != "prod" ||
+		p.Labels[LabelNode] != "prod-general-aaaaa" || p.Labels[LabelComponent] != gatewayPolicyComponent {
+		t.Fatalf("meta %+v", p.ObjectMeta)
+	}
+	if got := p.Spec.PodSelector.MatchLabels; len(got) != 2 || got[sandboxPodWorkerLabel] != "prod-general-aaaaa" || got[LabelComponent] != sandboxComponent {
+		t.Fatalf("pod selector %v", got)
+	}
+	if len(p.Spec.PolicyTypes) != 1 || p.Spec.PolicyTypes[0] != networkingv1.PolicyTypeEgress || len(p.Spec.Ingress) != 0 || len(p.Spec.Egress) != 1 {
+		t.Fatalf("spec %+v", p.Spec)
+	}
+	rule := p.Spec.Egress[0]
+	if len(rule.To) != 1 || rule.To[0].NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != testWorkerNS ||
+		rule.To[0].PodSelector.MatchLabels[LabelNode] != "prod-general-aaaaa" || rule.To[0].PodSelector.MatchLabels[LabelComponent] != v1.RoleWorker {
+		t.Fatalf("to %+v", rule.To)
+	}
+	var ports []string
+	for _, pp := range rule.Ports {
+		ports = append(ports, string(*pp.Protocol)+"/"+pp.Port.String())
+	}
+	if strings.Join(ports, ",") != "TCP/15080,UDP/53,TCP/53" {
+		t.Fatalf("ports %v", ports)
+	}
+	// An egress container that serves nothing: no policy that would open
+	// every port of the worker.
+	tpl.Spec.Containers[1].Ports = nil
+	if _, err := workerGatewayPolicy(testSandboxNS, testWorkerNS, "prod", "w", &tpl.Spec); err == nil {
+		t.Fatal("no ports: no error")
+	}
+	tpl.Spec.Containers = tpl.Spec.Containers[:1]
+	if _, err := workerGatewayPolicy(testSandboxNS, testWorkerNS, "prod", "w", &tpl.Spec); err == nil {
+		t.Fatal("no egress container: no error")
+	}
+}
+
+func TestEnsureGatewayPolicy(t *testing.T) {
+	ctx := context.Background()
+	tpl := podModeWorkerTemplate(t)
+	want, err := workerGatewayPolicy(testSandboxNS, testWorkerNS, "prod", "w1", &tpl.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := newFakeClient(t)
+	if err := ensureGatewayPolicy(ctx, cl, cl, want.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	p := gatewayPolicyOf(t, cl, "w1")
+	if p == nil {
+		t.Fatal("not made")
+	}
+	rv := p.ResourceVersion
+	if err := ensureGatewayPolicy(ctx, cl, cl, want.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if gatewayPolicyOf(t, cl, "w1").ResourceVersion != rv {
+		t.Fatal("an unchanged policy was written again")
+	}
+	// Changed by hand: put back.
+	p.Spec.Egress = nil
+	p.Labels = nil
+	if err := cl.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureGatewayPolicy(ctx, cl, cl, want.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	if p := gatewayPolicyOf(t, cl, "w1"); len(p.Spec.Egress) != 1 || p.Labels[LabelNode] != "w1" {
+		t.Fatalf("not put back: %+v", p)
+	}
+	down := newFakeClientWith(t, interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+		return errors.New("API down")
+	}})
+	if err := ensureGatewayPolicy(ctx, down, down, want.DeepCopy()); err == nil {
+		t.Fatal("a failed read: no error")
+	}
+	refused := newFakeClientWith(t, interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return errors.New("forbidden")
+		},
+		Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+			return errors.New("forbidden")
+		},
+	})
+	if err := ensureGatewayPolicy(ctx, refused, refused, want.DeepCopy()); err == nil || !strings.Contains(err.Error(), "make NetworkPolicy") {
+		t.Fatalf("a refused create = %v", err)
+	}
+	old := want.DeepCopy()
+	old.Spec.Egress = nil
+	if err := updateGatewayPolicy(ctx, refused, old, want); err == nil || !strings.Contains(err.Error(), "update NetworkPolicy") {
+		t.Fatalf("a refused update = %v", err)
+	}
+}
+
+// The node controller makes a pod-mode worker's gateway policy before its
+// pod, so its first sandbox can reach the gateway; while the policy cannot
+// be made, no pod is made either. Without --sandbox-gateway-policies (the
+// chart's policies off) there is none.
+func TestPodModeWorkerPodWaitsForItsGatewayPolicy(t *testing.T) {
+	const name = "prod-general-gw001"
+	g := newNodeRig(t, bootstrapped(testCluster()), node(name, v1.RoleWorker, "general", "z-a"))
+	g.r.SandboxNamespace = testSandboxNS
+	g.usePodModeWorkerTemplate()
+	g.reconcile(name)
+	if g.pod(testWorkerNS, name) == nil || gatewayPolicyOf(t, g.cl, name) != nil {
+		t.Fatal("gateway policies off: want a pod and no policy")
+	}
+
+	const name2 = "prod-general-gw002"
+	g2 := newNodeRig(t, bootstrapped(testCluster()), node(name2, v1.RoleWorker, "general", "z-a"))
+	g2.usePodModeWorkerTemplate()
+	refuse := true
+	g2.r.Client = interceptor.NewClient(g2.cl.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*networkingv1.NetworkPolicy); ok && refuse {
+				return errors.New("forbidden")
+			}
+			return c.Create(ctx, obj, opts...)
+		}})
+	g2.r.SandboxNamespace, g2.r.GatewayPolicies = testSandboxNS, true
+	g2.reconcile(name2)
+	if g2.pod(testWorkerNS, name2) != nil || !strings.Contains(g2.node(name2).Status.Reason, "gateway policy") {
+		t.Fatalf("policy refused: pod made %v, reason %q", g2.pod(testWorkerNS, name2) != nil, g2.node(name2).Status.Reason)
+	}
+	refuse = false
+	g2.reconcile(name2)
+	p := gatewayPolicyOf(t, g2.cl, name2)
+	if g2.pod(testWorkerNS, name2) == nil || p == nil || p.Spec.Egress[0].To[0].NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != testWorkerNS {
+		t.Fatalf("policy made: pod %v, policy %+v", g2.pod(testWorkerNS, name2) != nil, p)
+	}
+}
+
+// podModeClusterReconciler is the cluster controller over cl with pod mode
+// on and the pod-mode worker template.
+func podModeClusterReconciler(t *testing.T, objs ...client.Object) (*ClusterReconciler, client.Client) {
+	t.Helper()
+	tm := templates(t)
+	raw, err := yaml.Marshal(podModeWorkerTemplate(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.Data[TemplateWorker] = string(raw)
+	cl := newFakeClient(t, append([]client.Object{tm}, objs...)...)
+	return &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), WorkerNamespace: testWorkerNS, Templates: "aerolvm-pod-templates",
+		SandboxNamespace: testSandboxNS, GatewayPolicies: true, Now: time.Now}, cl
+}
+
+// The cluster pass puts back the cell's CA if the sandbox namespace's copy
+// is deleted, from the operator's own; it leaves one that is there alone
+// and does nothing before the first publish.
+func TestSyncWorkerCAPutsTheCABack(t *testing.T) {
+	ctx := context.Background()
+	c := testCluster()
+	r, cl := podModeClusterReconciler(t, c)
+	if err := r.syncWorkerCA(ctx, c); err != nil {
+		t.Fatalf("nothing published yet: %v", err)
+	}
+	var cms corev1.ConfigMapList
+	if err := cl.List(ctx, &cms, client.InNamespace(testSandboxNS)); err != nil || len(cms.Items) != 0 {
+		t.Fatalf("made something before the first publish: %v %d", err, len(cms.Items))
+	}
+	ca, hash := testCA(t)
+	if err := publishWorkerCA(ctx, cl, cl, testSandboxNS, testNS, "prod", ca, hash); err != nil {
+		t.Fatal(err)
+	}
+	key := types.NamespacedName{Namespace: testSandboxNS, Name: "prod-worker-ca"}
+	var cm corev1.ConfigMap
+	if err := cl.Get(ctx, key, &cm); err != nil {
+		t.Fatal(err)
+	}
+	rv := cm.ResourceVersion
+	if err := r.syncWorkerCA(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	_ = cl.Get(ctx, key, &cm)
+	if cm.ResourceVersion != rv {
+		t.Fatal("a CA that is there was written again")
+	}
+	if err := cl.Delete(ctx, &cm); err != nil {
+		t.Fatal(err)
+	}
+	before := testutilCounter(workerCARestored)
+	r.syncSandboxNamespace(ctx, c, nil)
+	if err := cl.Get(ctx, key, &cm); err != nil || cm.Data["ca.crt"] != string(ca) || cm.Annotations[AnnotationCAHash] != hash {
+		t.Fatalf("not put back: %v %+v", err, cm.Annotations)
+	}
+	if testutilCounter(workerCARestored) != before+1 {
+		t.Fatal("the restore was not counted")
+	}
+	// A copy whose hash does not name its CA is not published.
+	var kept corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod-worker-ca"}, &kept); err != nil {
+		t.Fatal(err)
+	}
+	kept.Annotations[AnnotationCAHash] = "sha256:other"
+	if err := cl.Update(ctx, &kept); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.syncWorkerCA(ctx, c); err == nil {
+		t.Fatal("a copy that does not match its hash: no error")
+	}
+	// Without pod mode nothing runs.
+	r.SandboxNamespace = ""
+	if err := cl.Delete(ctx, &cm); err != nil {
+		t.Fatal(err)
+	}
+	r.syncSandboxNamespace(ctx, c, nil)
+	if err := cl.Get(ctx, key, &cm); !apierrors.IsNotFound(err) {
+		t.Fatalf("pod mode off: %v", err)
+	}
+}
+
+// The cluster pass makes the gateway policy a worker lacks and puts back
+// one changed by hand; it deletes the policy of a worker the API server
+// says is gone, but keeps one whose worker the cache does not show yet.
+func TestSyncGatewayPolicies(t *testing.T) {
+	ctx := context.Background()
+	c := testCluster()
+	w1, w2, srv := node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), node("prod-general-bbbbb", v1.RoleWorker, "general", "z-b"),
+		node(ServerName("prod", 0), v1.RoleServer, "", "z-a")
+	fresh := node("prod-general-fresh", v1.RoleWorker, "general", "z-a")
+	tpl := podModeWorkerTemplate(t)
+	policy := func(n string) *networkingv1.NetworkPolicy {
+		p, err := workerGatewayPolicy(testSandboxNS, testWorkerNS, "prod", n, &tpl.Spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	changed := policy(w2.Name)
+	changed.Spec.Egress[0].Ports = changed.Spec.Egress[0].Ports[:1]
+	r, cl := podModeClusterReconciler(t, c, w1, w2, srv, fresh, changed, policy("prod-general-gone0"), policy(fresh.Name))
+	before := testutilCounter(gatewayPoliciesRestored)
+	// fresh is in the API server but not in the list the pass read.
+	r.syncSandboxNamespace(ctx, c, []v1.AerolNode{*w1, *w2, *srv})
+	if gatewayPolicyOf(t, cl, w1.Name) == nil {
+		t.Fatal("the missing policy was not made")
+	}
+	if p := gatewayPolicyOf(t, cl, w2.Name); len(p.Spec.Egress[0].Ports) != 3 {
+		t.Fatalf("the changed policy was not put back: %+v", p.Spec.Egress[0].Ports)
+	}
+	if gatewayPolicyOf(t, cl, "prod-general-gone0") != nil {
+		t.Fatal("a gone worker's policy was kept")
+	}
+	if gatewayPolicyOf(t, cl, fresh.Name) == nil {
+		t.Fatal("a policy of a worker the cache did not show yet was deleted")
+	}
+	if gatewayPolicyOf(t, cl, srv.Name) != nil {
+		t.Fatal("a server got a gateway policy")
+	}
+	if testutilCounter(gatewayPoliciesRestored) != before+1 {
+		t.Fatalf("restored %v, want one more", testutilCounter(gatewayPoliciesRestored)-before)
+	}
+
+	// Policies off, or workers that are not pod mode: nothing.
+	for name, set := range map[string]func(*ClusterReconciler){
+		"policies off":  func(r *ClusterReconciler) { r.GatewayPolicies = false },
+		"no templates":  func(r *ClusterReconciler) { r.Templates = "" },
+		"template gone": func(r *ClusterReconciler) { r.Templates = "no-such-templates" },
+	} {
+		r2, cl2 := podModeClusterReconciler(t, c, w1)
+		set(r2)
+		if err := r2.syncGatewayPolicies(ctx, c, []v1.AerolNode{*w1}); err != nil || gatewayPolicyOf(t, cl2, w1.Name) != nil {
+			t.Errorf("%s: %v, policy made %v", name, err, gatewayPolicyOf(t, cl2, w1.Name) != nil)
+		}
+	}
+	plain := newFakeClient(t, c, templates(t), w1)
+	r3 := &ClusterReconciler{Client: plain, Scheme: plain.Scheme(), WorkerNamespace: testWorkerNS, Templates: "aerolvm-pod-templates",
+		SandboxNamespace: testSandboxNS, GatewayPolicies: true}
+	if err := r3.syncGatewayPolicies(ctx, c, []v1.AerolNode{*w1}); err != nil || gatewayPolicyOf(t, plain, w1.Name) != nil {
+		t.Fatalf("default workers: %v", err)
+	}
+
+	// A failed list or write is returned (syncSandboxNamespace logs it).
+	for name, f := range map[string]interceptor.Funcs{
+		"list": {List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("API down")
+		}},
+		"create": {Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return errors.New("forbidden")
+		}},
+		"delete": {Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+			return errors.New("forbidden")
+		}},
+		"get": {Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*v1.AerolNode); ok {
+				return errors.New("API down")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}},
+	} {
+		tm := templates(t)
+		raw, _ := yaml.Marshal(podModeWorkerTemplate(t))
+		tm.Data[TemplateWorker] = string(raw)
+		bad := newFakeClientWith(t, f, c, tm, policy("prod-general-gone0"))
+		rb := &ClusterReconciler{Client: bad, Scheme: bad.Scheme(), WorkerNamespace: testWorkerNS, Templates: "aerolvm-pod-templates",
+			SandboxNamespace: testSandboxNS, GatewayPolicies: true}
+		nodes := []v1.AerolNode{}
+		if name == "create" {
+			nodes = []v1.AerolNode{*w1}
+		}
+		if err := rb.syncGatewayPolicies(ctx, c, nodes); err == nil {
+			t.Errorf("%s failed: no error", name)
+		}
+		rb.syncSandboxNamespace(ctx, c, nodes) // logged, not returned
 	}
 }
