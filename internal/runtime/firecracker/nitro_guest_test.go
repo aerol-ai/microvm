@@ -165,6 +165,10 @@ type fakeInit struct {
 	bye      string // the answer to DONE; "" is BYE
 	silent   bool   // dial, then say nothing
 	hold     time.Duration
+	// hangUpOn: the request the init hangs up on instead of answering,
+	// on boot hangUpBoot (0: every boot).
+	hangUpOn   string
+	hangUpBoot int
 	// docEdit changes the document before it is signed; nsm, when set, is
 	// the NSM's whole answer instead.
 	docEdit func(*nat.Doc)
@@ -286,7 +290,11 @@ func (g *fakeInit) serve(t *testing.T, path string) {
 		line = strings.TrimSpace(line)
 		g.mu.Lock()
 		g.reqs = append(g.reqs, strings.SplitN(line, " ", 2)[0])
+		boot := len(g.boots)
 		g.mu.Unlock()
+		if g.hangUpOn != "" && strings.SplitN(line, " ", 2)[0] == g.hangUpOn && (g.hangUpBoot == 0 || g.hangUpBoot == boot) {
+			return
+		}
 		var answer string
 		switch cmd, arg, _ := strings.Cut(line, " "); cmd {
 		case "BOOT":

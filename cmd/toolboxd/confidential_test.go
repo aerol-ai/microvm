@@ -147,6 +147,14 @@ func TestConfidentialTokenRefreshRefuses(t *testing.T) {
 	}
 	nonce := `{"nonce":"bm9uY2U="}`
 	f := withFakeNSM(t)
+	for _, p := range []string{attestPath, sealedTokenPath} {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(nonce))
+		req.Header.Set("Authorization", "Bearer nope")
+		if h.ServeHTTP(rr, req); rr.Code != http.StatusUnauthorized {
+			t.Errorf("%s with another token = %d", p, rr.Code)
+		}
+	}
 	f.err = nsm.ErrUnavailable
 	if rr := post(h, attestPath, nonce); rr.Code != http.StatusNotImplemented {
 		t.Errorf("no NSM = %d", rr.Code)
@@ -196,6 +204,26 @@ func TestConfidentialSealedTokenContent(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, identityTokenName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a refused token was written: %v", err)
+	}
+	// A token folder that cannot be made: the agent says so, and the
+	// answer holds no token.
+	blocker := filepath.Join(t.TempDir(), "a file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	identityTokenDir = filepath.Join(blocker, "identity")
+	kid, _ = attest(t, h, f, "n")
+	rr := post(h, sealedTokenPath, `{"key_id":"`+kid+`","sealed":"`+sealFor(t, f, testJWT)+`"}`)
+	if rr.Code != http.StatusInternalServerError || strings.Contains(rr.Body.String(), testJWT) {
+		t.Fatalf("a token folder that cannot be made = %d %s", rr.Code, rr.Body)
+	}
+}
+
+// The agent's own key generator makes keys of attestKeyBits.
+func TestNewRSAKey(t *testing.T) {
+	k, err := newRSAKey()
+	if err != nil || k.N.BitLen() != attestKeyBits {
+		t.Fatalf("newRSAKey = %v bits, %v", k.N.BitLen(), err)
 	}
 }
 
@@ -264,6 +292,15 @@ func TestSealedProfileRoutes(t *testing.T) {
 		h.ServeHTTP(rr, httptest.NewRequest(r.method, r.path, nil))
 		if rr.Code != http.StatusOK {
 			t.Errorf("sealed %s %s = %d", r.method, r.path, rr.Code)
+		}
+	}
+	// The proxy, the allowed ports and the two attested routes are served.
+	for _, r := range []struct{ method, path string }{
+		{http.MethodGet, "/proxy/8080/"}, {http.MethodPost, "/admin/allowed-ports"},
+		{http.MethodPost, attestPath}, {http.MethodPost, sealedTokenPath},
+	} {
+		if !sealedRoute(httptest.NewRequest(r.method, r.path, nil)) {
+			t.Errorf("sealed %s %s is not served", r.method, r.path)
 		}
 	}
 	// Open: commands run, the plaintext token is still refused.

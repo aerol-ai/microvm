@@ -138,6 +138,7 @@ func TestCreate_NitroConfidentialWithKMSFails(t *testing.T) {
 		{"the server refuses the release", &fakeInit{}, func(r *fakeReleaser) { r.relErr = errors.New("PCR16 is not image") }, "the release of the sandbox's token: PCR16", "release_refused"},
 		{"a first boot with no wrapped key", &fakeInit{ready: "READY"}, nil, "gave no wrapped disk key", "guest_failed"},
 		{"a wrapped key that is not base64", &fakeInit{ready: "READY !!"}, nil, "gave no wrapped disk key", "guest_failed"},
+		{"the guest hangs up at DISK", &fakeInit{hangUpOn: "DISK"}, nil, "DISK: ", "guest_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, r := kmsFixture(t, tc.init)
@@ -210,6 +211,27 @@ func TestNitroConfidentialKMSStopAndStart(t *testing.T) {
 	}
 }
 
+// A start whose guest hangs up at DISK fails, and the failure is
+// recorded as the guest's.
+func TestNitroConfidentialKMSStartGuestFails(t *testing.T) {
+	init := &fakeInit{hangUpOn: "DISK", hangUpBoot: 2}
+	f, _ := kmsFixture(t, init)
+	ctx := context.Background()
+	if _, err := kmsCreate(f, "sb-kms"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := f.driver.Stop(ctx, "sb-kms"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	f.client.drives = map[string]firecracker.Drive{}
+	if _, err := f.driver.StartWithIdentityEnv(ctx, "sb-kms", "sb-kms", "tok", func(context.Context) (map[string]string, error) { return nil, nil }); err == nil || !strings.Contains(err.Error(), "DISK: ") {
+		t.Fatalf("Start = %v", err)
+	}
+	if got := f.driver.attestRecorder.(*attestRecorder).results(); len(got) != 2 || got[1].Verified || got[1].Check != "guest_failed" {
+		t.Fatalf("recorded %+v", got)
+	}
+}
+
 // What a confidential start refuses before it spends anything: a disk
 // stopped with no wrapped key, a node whose key or issuer changed since,
 // a node that releases nothing.
@@ -226,6 +248,9 @@ func TestNitroConfidentialStartRefuses(t *testing.T) {
 		}, "this node now uses key"},
 		{"nothing releases", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.SetGuestReleaser(nil) }, "nothing releases"},
 		{"no agent", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.cfg.ToolboxBinaryPath = "" }, "SB_TOOLBOX_BINARY_PATH"},
+		{"the agent is gone", func(f *driverFixture, _ *sandboxSnapshotManifest) {
+			f.driver.cfg.ToolboxBinaryPath = filepath.Join(f.driver.cfg.ToolboxBinaryPath+".gone", "toolboxd")
+		}, "the agent drive"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			init := &fakeInit{}
@@ -305,5 +330,23 @@ func TestWriteAgentDrive(t *testing.T) {
 	// It needs the agent.
 	if _, _, err := writeAgentDrive(filepath.Join(dir, "missing"), filepath.Join(dir, "other")); err == nil {
 		t.Fatal("no agent, yet a drive")
+	}
+	// A folder left at the path is not emptied; a path in no folder and an
+	// agent that is a folder make no drive.
+	full := filepath.Join(dir, "full")
+	if err := os.MkdirAll(filepath.Join(full, "kept"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct{ agent, path string }{
+		"a folder at the path": {agentPath, full},
+		"no folder":            {agentPath, filepath.Join(dir, "gone", "image.drive")},
+		"an agent folder":      {full, filepath.Join(dir, "from-a-folder.drive")},
+	} {
+		if _, _, err := writeAgentDrive(tc.agent, tc.path); err == nil {
+			t.Errorf("%s: a drive was written", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(full, "kept")); err != nil {
+		t.Fatalf("the folder at the path lost its file: %v", err)
 	}
 }
