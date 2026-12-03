@@ -1,6 +1,7 @@
 package firecracker
 
 import (
+	"archive/tar"
 	"bufio"
 	"context"
 	"crypto/rand"
@@ -801,4 +802,89 @@ func (b *measuredBoot) close() {
 	if b != nil {
 		_ = b.ln.Close()
 	}
+}
+
+// confidentialStartMeasure is what a start of a confidential sandbox
+// measures (nil on any other node): the create's measure, which the
+// stopped folder's manifest keeps with the disk key KMS wrapped at the
+// first boot. The profile, the image and the KMS settings stay the
+// create's, so PCR16-19 say what the sandbox is; only the agent is this
+// node's (startNitro sets it from writeAgentDrive), as a start after an
+// upgrade runs the new agent and a server releases only to agents it
+// knows. A start this node cannot finish is refused before anything is
+// spent: no wrapped key (a sandbox stopped without KMS cannot be), a key
+// or issuer this node no longer uses (its server would refuse PCR19), or
+// nothing that boots the measured guest or releases its token.
+func (d *Driver) confidentialStartMeasure(sandboxID string, manifest *sandboxSnapshotManifest) (*guestMeasure, error) {
+	if !d.confidential() {
+		return nil, nil
+	}
+	m := manifest.GuestMeasure
+	if m == nil || m.KMS == nil || m.WrappedKey == "" || m.SandboxID != sandboxID || manifest.HasOverlay {
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, errConfidentialStop)
+	}
+	if m.KMS.KeyARN != d.cfg.ConfidentialKMSKeyARN || m.KMS.Issuer != d.cfg.IdentityIssuerURL {
+		return nil, fmt.Errorf("firecracker runtime: start %s: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's",
+			sandboxID, m.KMS.KeyARN, m.KMS.Issuer, d.cfg.ConfidentialKMSKeyARN, d.cfg.IdentityIssuerURL)
+	}
+	if err := d.checkConfidential(); err != nil {
+		return nil, err
+	}
+	if d.releaser == nil {
+		return nil, fmt.Errorf("firecracker runtime: start %s: nothing releases a confidential guest's token on this node (the service sets it at start): %w",
+			sandboxID, models.ErrRuntimeNotImplemented)
+	}
+	out := *m
+	return &out, nil
+}
+
+// driveAgentEntry is the name of the agent's entry on an image drive
+// (pkg/oci DriveAgent; cmd/aerolvm-guest-init image.go driveAgent).
+const driveAgentEntry = "agent"
+
+// writeAgentDrive writes a cold start's image drive at path: one tar
+// entry, the agent at agentPath, as pkg/oci writes the last entry of a
+// create's drive (the guest reads it with installAgentOnly: the kept disk
+// holds the image already). It returns the drive's size and the agent's
+// SHA-256 (sha256:<hex>), which the guest measures into PCR16.
+func writeAgentDrive(agentPath, path string) (size int64, agent string, err error) {
+	in, err := os.Open(agentPath)
+	if err != nil {
+		return 0, "", err
+	}
+	defer in.Close()
+	st, err := in.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	// A file left at path (a stop's run folder kept by a failed cleanup)
+	// is removed, never followed or written through: a new file only.
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, "", err
+	}
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() {
+		if cerr := out.Close(); err == nil && cerr != nil {
+			err = cerr
+		}
+	}()
+	w := tar.NewWriter(out)
+	if err := w.WriteHeader(&tar.Header{Name: driveAgentEntry, Typeflag: tar.TypeReg, Mode: 0o444, Size: st.Size(), Format: tar.FormatPAX}); err != nil {
+		return 0, "", err
+	}
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(w, h), in); err != nil {
+		return 0, "", err
+	}
+	if err := w.Close(); err != nil {
+		return 0, "", err
+	}
+	end, err := out.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, "", err
+	}
+	return end, "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }

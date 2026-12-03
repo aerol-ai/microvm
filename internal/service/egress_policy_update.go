@@ -129,6 +129,11 @@ func (s *Service) updateNetworkPolicy(ctx context.Context, id string, req models
 	}
 	create := models.CreateSandboxRequest{NetworkBlockAll: req.NetworkBlockAll, NetworkAllowOut: req.NetworkAllowOut, NetworkDenyOut: req.NetworkDenyOut,
 		EgressProfiles: req.EgressProfiles, NetworkEgressMode: req.NetworkEgressMode, NetworkEgressRules: req.NetworkEgressRules}
+	// A new policy keeps STS and KMS open for a confidential guest on a KMS
+	// node, as its create did: its next start needs them (confidential.go).
+	if s.isConfidentialSandbox(old) && s.confidentialKMS() {
+		s.withConfidentialKMSEgress(&create)
+	}
 	if _, err := compileCreateEgress(&create); err != nil {
 		return nil, err
 	}

@@ -145,7 +145,7 @@ func TestRefuseConfidentialCreateOrder(t *testing.T) {
 		{"inspect and env", models.CreateSandboxRequest{Env: env, NetworkEgressRules: inspect}, "TLS inspection"},
 		{"env alone", models.CreateSandboxRequest{Env: env}, "env is not supported yet"},
 	} {
-		err := refuseConfidentialCreate(&tc.req)
+		err := refuseConfidentialCreate(&tc.req, false)
 		if tc.want == "" {
 			if err != nil {
 				t.Errorf("%s: %v, want none", tc.name, err)
@@ -188,7 +188,7 @@ func TestRefuseConfidentialLifecycle(t *testing.T) {
 		{&models.Lifecycle{Serverless: true}, "serverless"},
 		{&models.Lifecycle{RestartOnFailure: true}, "restart_on_failure"},
 	} {
-		err := refuseConfidentialCreate(&models.CreateSandboxRequest{Lifecycle: tc.l})
+		err := refuseConfidentialCreate(&models.CreateSandboxRequest{Lifecycle: tc.l}, false)
 		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), tc.want)) {
 			t.Errorf("%+v: %v, want %q", tc.l, err, tc.want)
 		}

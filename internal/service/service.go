@@ -2380,6 +2380,12 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if !isStoredSpecReplay(ctx) {
 		s.NormalizeCreateEgressDefault(&req)
 	}
+	// A confidential guest on a KMS node reaches STS and KMS at every boot:
+	// its policy keeps them open, in the inline list, before profiles
+	// expand (confidential.go). One interface check on any other node.
+	if s.confidentialKMS() && s.firecrackerCreate(&req) {
+		s.withConfidentialKMSEgress(&req)
+	}
 	if len(req.EgressProfiles) > 0 || req.NetworkEgressMode != "" || len(req.NetworkEgressRules) > 0 || len(req.EgressWithheldEnv) > 0 {
 		if _, cerr := compileCreateEgress(&req); cerr != nil {
 			return nil, cerr
@@ -2452,7 +2458,7 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// of its own. In memory only: it fills the request's lifecycle.
 	// A confidential sandbox cannot stop (confidential.go): the server's
 	// default idle stop does not apply to it.
-	req.Lifecycle = s.withDefaultLifecycle(req.Lifecycle, !(models.IsFirecracker(chosenRuntime) && s.firecrackerConfidential()))
+	req.Lifecycle = s.withDefaultLifecycle(req.Lifecycle, !(models.IsFirecracker(chosenRuntime) && s.firecrackerConfidential() && !s.confidentialKMS()))
 	// Lifecycle options a runtime cannot honour are refused before any work
 	// (restart_on_failure needs die events). A field check, nothing more.
 	if req.Lifecycle != nil {
@@ -3233,8 +3239,9 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	// guest in the clear (confidential.go). Before admission and the
 	// driver, so a refusal costs nothing: one interface check, and a few
 	// field reads on a confidential node.
+	kms := s.confidentialKMS()
 	if s.firecrackerConfidential() {
-		if err := refuseConfidentialCreate(&req); err != nil {
+		if err := refuseConfidentialCreate(&req, kms); err != nil {
 			return nil, err
 		}
 	}
@@ -3317,6 +3324,12 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	// the placement read a recreate already makes; nothing more.
 	ownerRef := s.ownerRefForCreateOrRecreate(ctx, idOverride)
 	createCtx := runtime.WithCreateOwner(ctx, ownerRef)
+	if kms {
+		// The guest asks for its token while it boots, before the row
+		// exists: a node that is its own server checks the attestation
+		// against this create (confidential_release.go). A map write.
+		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image, identity: *req.Identity})()
+	}
 	if gatewayMode && !hasBinariesRule(req.NetworkEgressRules) {
 		if cr, ok := runtime.AsContainerRuntime(s.firecracker); ok {
 			early = s.newEarlyEgressAttach(ctx, cr, gwSB)

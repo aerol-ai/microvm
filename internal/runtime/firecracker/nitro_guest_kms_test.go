@@ -1,16 +1,24 @@
 package firecracker
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -146,5 +154,156 @@ func TestCreate_NitroConfidentialWithKMSFails(t *testing.T) {
 				t.Fatal("a failed create kept a measure")
 			}
 		})
+	}
+}
+
+// On a KMS node a confidential sandbox stops and starts. The stop keeps
+// the encrypted disk, and the manifest keeps the measure with the wrapped
+// disk key (never the image drive). The start boots the measured guest
+// again: the same PCR16-19 measures but this node's agent, on a drive that
+// holds only the agent, with the wrapped key in BOOT and the token
+// released again on a server's nonce; the guest makes no new key.
+func TestNitroConfidentialKMSStopAndStart(t *testing.T) {
+	init := &fakeInit{}
+	f, r := kmsFixture(t, init)
+	ctx := context.Background()
+	if _, err := kmsCreate(f, "sb-kms"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	created, _ := f.driver.guestMeasureOf("sb-kms")
+	if err := f.driver.Stop(ctx, "sb-kms"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	m, err := f.driver.readSandboxSnapshotManifest("sb-kms")
+	if err != nil || m.GuestMeasure == nil || *m.GuestMeasure.KMS != *created.KMS || m.GuestMeasure.WrappedKey != created.WrappedKey || m.HasOverlay {
+		t.Fatalf("manifest %+v (%v)", m, err)
+	}
+	if err := f.driver.Stop(ctx, "sb-kms"); err != nil {
+		t.Fatalf("a retried Stop: %v", err)
+	}
+	f.client.drives = map[string]firecracker.Drive{}
+	state, err := f.driver.StartWithIdentityEnv(ctx, "sb-kms", "sb-kms", "tok", func(context.Context) (map[string]string, error) { return nil, nil })
+	if err != nil || state.Status != models.SandboxStatusStarted {
+		t.Fatalf("Start = %+v, %v", state, err)
+	}
+	if len(init.boots) != 2 || len(r.nonces) != 2 || len(r.releases) != 2 {
+		t.Fatalf("boots %d, nonces %v, releases %v", len(init.boots), r.nonces, r.releases)
+	}
+	boot := init.boots[1]
+	agent := sha256.Sum256([]byte("x")) // the fixture's toolboxd
+	if boot.WrappedKey != created.WrappedKey || *boot.KMS != *created.KMS || boot.Image != created.Image || boot.Profile != "sealed" ||
+		boot.Agent != "sha256:"+hex.EncodeToString(agent[:]) {
+		t.Fatalf("the start's BOOT %+v, the create's measure %+v", boot, created)
+	}
+	if strings.Join(init.reqs, ",") != "BOOT,ATTEST,DISK,DONE,BOOT,ATTEST,DISK,DONE" || init.sealed[1] != base64.StdEncoding.EncodeToString([]byte("sealed for sb-kms")) {
+		t.Fatalf("requests %v, DISK %v", init.reqs, init.sealed)
+	}
+	drive, ok := f.client.drives[imageDriveID]
+	if !ok || !drive.IsReadOnly {
+		t.Fatalf("drives %+v: want the read-only agent drive", f.client.drives)
+	}
+	if got, ok := f.driver.guestMeasureOf("sb-kms"); !ok || got.WrappedKey != created.WrappedKey || got.Agent != boot.Agent {
+		t.Fatalf("the started VM's measure %+v", got)
+	}
+	if got := f.driver.attestRecorder.(*attestRecorder).results(); len(got) != 2 || !got[1].Verified {
+		t.Fatalf("recorded %+v", got)
+	}
+}
+
+// What a confidential start refuses before it spends anything: a disk
+// stopped with no wrapped key, a node whose key or issuer changed since,
+// a node that releases nothing.
+func TestNitroConfidentialStartRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(f *driverFixture, m *sandboxSnapshotManifest)
+		want string
+	}{
+		{"no wrapped key", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure.WrappedKey = "" }, "cannot stop or start"},
+		{"no measure", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure = nil }, "cannot stop or start"},
+		{"another key", func(f *driverFixture, _ *sandboxSnapshotManifest) {
+			f.driver.cfg.ConfidentialKMSKeyARN = "arn:aws:kms:eu-west-1:111122223333:key/another"
+		}, "this node now uses key"},
+		{"nothing releases", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.SetGuestReleaser(nil) }, "nothing releases"},
+		{"no agent", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.cfg.ToolboxBinaryPath = "" }, "SB_TOOLBOX_BINARY_PATH"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			init := &fakeInit{}
+			f, _ := kmsFixture(t, init)
+			if _, err := kmsCreate(f, "sb-kms"); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.driver.Stop(context.Background(), "sb-kms"); err != nil {
+				t.Fatal(err)
+			}
+			m, err := f.driver.readSandboxSnapshotManifest("sb-kms")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(f, m)
+			_, _, _, _, _, manifestPath := f.driver.sandboxSnapshotPaths("sb-kms")
+			raw, _ := json.Marshal(m)
+			if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.client.restOrder = nil
+			_, err = f.driver.StartWithIdentityEnv(context.Background(), "sb-kms", "sb-kms", "tok", func(context.Context) (map[string]string, error) { return nil, nil })
+			if err == nil || !strings.Contains(err.Error(), tc.want) || len(init.boots) != 1 || len(f.client.restOrder) != 0 {
+				t.Fatalf("Start = %v, want %q, and no VM", err, tc.want)
+			}
+		})
+	}
+}
+
+// The agent drive holds one entry, the agent, and its hash.
+func TestWriteAgentDrive(t *testing.T) {
+	dir := t.TempDir()
+	agentPath := filepath.Join(dir, "toolboxd")
+	if err := os.WriteFile(agentPath, []byte("the agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "image.drive")
+	size, agent, err := writeAgentDrive(agentPath, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte("the agent"))
+	st, _ := os.Stat(path)
+	if agent != "sha256:"+hex.EncodeToString(sum[:]) || size != st.Size() || size%512 != 0 {
+		t.Fatalf("size %d (file %d), agent %s", size, st.Size(), agent)
+	}
+	raw, _ := os.ReadFile(path)
+	tr := tar.NewReader(bytes.NewReader(raw))
+	hdr, err := tr.Next()
+	if err != nil || hdr.Name != "agent" || hdr.Typeflag != tar.TypeReg {
+		t.Fatalf("entry %+v, %v", hdr, err)
+	}
+	body, _ := io.ReadAll(tr)
+	if string(body) != "the agent" {
+		t.Fatalf("body %q", body)
+	}
+	if _, err := tr.Next(); !errors.Is(err, io.EOF) {
+		t.Fatalf("a second entry: %v", err)
+	}
+	// A file or a link left at the path is replaced, never written through.
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if again, _, err := writeAgentDrive(agentPath, path); err != nil || again != size {
+		t.Fatalf("over a link: %d, %v", again, err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep" {
+		t.Fatalf("wrote through a link: %q", b)
+	}
+	// It needs the agent.
+	if _, _, err := writeAgentDrive(filepath.Join(dir, "missing"), filepath.Join(dir, "other")); err == nil {
+		t.Fatal("no agent, yet a drive")
 	}
 }
