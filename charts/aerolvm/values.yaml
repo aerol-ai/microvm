@@ -416,10 +416,36 @@ podMode:
   # for code you trust.
   allowRunc: false
   # Each sandbox pod's first container copies toolboxd from this image.
-  # Empty: this release's aerolvm image.
+  # Empty: the aerolvm image of the release the worker runs, which follows
+  # an in-place upgrade. An image you set here is used as it is.
   toolbox:
     image: ""
     path: /usr/local/bin/toolboxd
+  # Where sandbox pods run. Empty: any machine the scheduler picks.
+  # Set a nodeSelector and tolerations to keep sandboxes on a node pool
+  # of their own, for example one tainted aerolvm.io/sandboxes=true:NoSchedule.
+  # Every sandbox pod also carries karpenter.sh/do-not-disrupt: "true",
+  # so Karpenter does not take its machine away to save cost.
+  sandboxPods:
+    nodeSelector: {}
+    tolerations: []
+  # The egress operator file (SB_EGRESS_OPERATOR_FILE), as YAML: the
+  # private network's internal zone, the default policy, the ceiling, a
+  # deny list, org profiles and an upstream proxy (docs: Network rules,
+  # "Private networks"). In pod mode the egress gateway refuses every
+  # private address unless the internal zone has pod_mode: true, for
+  # example:
+  #   egressOperatorFile:
+  #     version: 1
+  #     internal_zone:
+  #       cidrs: [10.20.0.0/16]
+  #       suffixes: [corp.example]
+  #       pod_mode: true
+  # Empty: no file. A change reaches running workers within about a
+  # minute; a worker made before the first file gets it when it is made
+  # again. upstream_proxy.auth_file is refused: the chart mounts no
+  # credentials file for it yet.
+  egressOperatorFile: {}
   # How long a sandbox pod may take to run, scheduling and image pull
   # included, such as 2m. Empty: sandboxd's default.
   startTimeout: ""
