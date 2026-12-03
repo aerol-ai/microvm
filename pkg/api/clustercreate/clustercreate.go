@@ -243,6 +243,14 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			return Decision{}, false
 		}
 	}
+	// A confidential create is checked and its runtime settled before
+	// placement reads it, and before SyncBody, so the target gets the
+	// runtime the router placed on. A facade never sets the field: its
+	// request is untouched. In memory only.
+	if err := models.NormalizeConfidentialCreate(&req); err != nil {
+		writeConfidentialCreateError(w, err, writeError)
+		return Decision{}, false
+	}
 	// The rule is validated and made canonical before placement reads it,
 	// and before SyncBody, so the target and the replicated spec carry the
 	// same rule the router filtered on.
@@ -1101,6 +1109,9 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	// WASM and isolate filter in their own mediators, which an older peer
 	// lacks: it would store the policy and ignore it (review finding 10).
 	out.NeedsMediatedEgress = models.RuntimeMediatesEgress(runtimeName) && models.CreateHasEgress(&req)
+	// A confidential create goes only to a node that runs confidential
+	// guests on a build that takes the field (no unknown-allow rule).
+	out.NeedsConfidential, out.ConfidentialProfile = req.ConfidentialPlacement()
 	if req.GPUs != nil {
 		want := req.GPUs.Count
 		if want <= 0 {
@@ -1115,13 +1126,30 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 
 // writePlacementUnsatisfiable answers a create whose placement rule no node
 // satisfies: 409 with a code and no Retry-After, since waiting does not give
-// a node a label (plans/placement-rules.md P1.4). Reports whether it wrote.
+// a node a label (plans/placement-rules.md P1.4). A confidential create no
+// node can take is answered the same way, with its own code. Reports
+// whether it wrote.
 func writePlacementUnsatisfiable(w http.ResponseWriter, err error, writeError ErrorWriter) bool {
-	if !errors.Is(err, cluster.ErrPlacementUnsatisfiable) {
+	switch {
+	case errors.Is(err, cluster.ErrPlacementUnsatisfiable):
+		writeError(w, http.StatusConflict, models.ErrorCodePlacementUnsatisfiable, err.Error())
+	case errors.Is(err, cluster.ErrConfidentialUnavailable):
+		writeError(w, http.StatusConflict, models.ErrorCodeConfidentialUnavailable, err.Error())
+	default:
 		return false
 	}
-	writeError(w, http.StatusConflict, models.ErrorCodePlacementUnsatisfiable, err.Error())
 	return true
+}
+
+// writeConfidentialCreateError answers a confidential create the field's
+// own checks refused (models.NormalizeConfidentialCreate): 409
+// confidential_refused for plain env, 400 for the rest.
+func writeConfidentialCreateError(w http.ResponseWriter, err error, writeError ErrorWriter) {
+	if errors.Is(err, models.ErrConfidentialRefused) {
+		writeError(w, http.StatusConflict, models.ErrorCodeConfidentialRefused, err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, "", err.Error())
 }
 
 func diskGBForCapacity(base int, runtimeName string, overlaySizeGB int) int {

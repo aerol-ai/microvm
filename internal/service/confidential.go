@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -64,7 +63,9 @@ import (
 // ErrConfidentialRefused is a create or a policy change that would hand a
 // confidential sandbox a secret through the host in the clear (409,
 // models.ErrorCodeConfidentialRefused). The wrapped message says which.
-var ErrConfidentialRefused = errors.New("refused for a confidential sandbox")
+// It is the models sentinel, so the create field's own checks
+// (models.NormalizeConfidentialCreate) answer with the same 409.
+var ErrConfidentialRefused = models.ErrConfidentialRefused
 
 // firecrackerConfidential reports whether this node's Firecracker sandboxes
 // are confidential: one interface check on the registered driver.
@@ -243,6 +244,46 @@ func (s *Service) sweepDecision(sb *models.Sandbox, now time.Time, globalIdle ti
 
 func isStarted(status models.SandboxStatus) bool    { return status == models.SandboxStatusStarted }
 func isNotStarted(status models.SandboxStatus) bool { return status != models.SandboxStatusStarted }
+
+// checkConfidentialCreate is the check of a create's confidential field on
+// the node that would run the sandbox: the field's own rules
+// (models.NormalizeConfidentialCreate, which settles the runtime to
+// firecracker-nitro), then this node. Its Firecracker guests must be
+// confidential and run the profile asked for, or the create is refused
+// with ErrConfidentialUnavailable (409): a sandbox whose create asked to be
+// confidential is never made as an ordinary one. On a single node this is
+// the whole check; in a cluster placement already filtered on it, and this
+// catches a node whose settings changed since its last heartbeat. A failover
+// recreate is checked too, for the same reason. A create without the field
+// reads one pointer. In memory only.
+func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) error {
+	if req.Confidential == nil {
+		return nil
+	}
+	if err := models.NormalizeConfidentialCreate(req); err != nil {
+		return err
+	}
+	profile := req.Confidential.Profile
+	nodeProfile := ""
+	if s.firecrackerConfidential() {
+		nodeProfile = s.cfg.FirecrackerNitroProfile
+	}
+	if !models.ConfidentialFits(profile, nodeProfile) {
+		return models.ConfidentialUnavailableError(profile, nodeProfile != "")
+	}
+	return nil
+}
+
+// sandboxConfidential is what a Firecracker sandbox created now on this
+// node records in Sandbox.Confidential: its guest's profile on a
+// confidential node, nil on any other. Every Firecracker create here is
+// confidential, with the field or without it.
+func (s *Service) sandboxConfidential() *models.SandboxConfidential {
+	if !s.firecrackerConfidential() {
+		return nil
+	}
+	return &models.SandboxConfidential{Profile: s.cfg.FirecrackerNitroProfile}
+}
 
 // RefuseConfidentialCreate is the create-time check for a cluster create on
 // this node, before its secrets are sealed and sent to peers
