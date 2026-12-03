@@ -1,6 +1,11 @@
-{{- /* Pod mode: the policy is on the sandbox namespace (podmode.yaml). Its
-worker must reach the API server, whose address the chart cannot know. */}}
-{{- if and .Values.networkPolicy.enabled (ne (include "aerolvm.installMode" .) "pod") }}
+{{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}
+{{- if .Values.networkPolicy.enabled }}
+{{- /* Pod mode: the sandboxes' policy is on the sandbox namespace
+(podmode.yaml), and the worker has no egress policy: it must reach the API
+server, whose address the chart cannot know. In cluster mode the policies
+around the servers, gateways, operator and workers below hold in pod mode
+too (M4 PR 10). */}}
+{{- if not $podMode }}
 # What the worker pod may reach (plans/kubernetes-v2-architecture.md C24).
 # Sandbox traffic leaves with the pod's address, so the bank's rules cannot
 # tell it from AerolVM's own; this is the outer wall, around AerolVM's own
@@ -73,6 +78,7 @@ spec:
             cidr: {{ include "aerolvm.cidr" . }}
         {{- end }}
     {{- end }}
+{{- end }}
 {{- if eq .Values.mode "cluster" }}
 ---
 # Who may reach a worker pod in cluster mode (plans/kubernetes-v2-
@@ -120,6 +126,19 @@ spec:
     # Callers allowed on purpose (networkPolicy.extraIngressFrom).
     - from:
         {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- if $podMode }}
+    # Pod mode: each sandbox pod reaches its own worker's egress gateway at
+    # the worker pod's address, the proxy and DNS on port 53 (podmode.yaml).
+    # The gateway takes only the pods its worker attached.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.podMode.sandboxNamespace }}
+      ports:
+        - { protocol: TCP, port: 15080 }
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
     {{- end }}
 ---
 # Who may reach the servers in cluster mode (§15.3): this install's own

@@ -5,6 +5,12 @@
 {{- $ns := $p.sandboxNamespace }}
 {{- $sa := include "aerolvm.podWorkerServiceAccount" . }}
 {{- $audit := ((.Values.audit | default dict).credentials | default dict).serviceAccount | default dict }}
+{{- /* Where the worker runs: the release namespace in single mode, and in
+cluster mode (M4 PR 10) the worker namespace, where the operator makes one
+pod per worker from the template in cluster.yaml. */}}
+{{- $cluster := eq .Values.mode "cluster" }}
+{{- $workerNS := ternary .Values.cluster.workerNamespace .Release.Namespace $cluster }}
+{{- if not $cluster }}
 # Pod mode (install.mode: pod; plans/security-gaps-m1-m4.md §6, M4): the
 # worker is sandboxd alone, in a pod with no rights on its machine (Pod
 # Security restricted). Each sandbox is a pod of its own in {{ $ns }}.
@@ -33,11 +39,17 @@ spec:
       labels:
         {{- include "aerolvm.selector" . | nindent 8 }}
     spec:
-      {{- include "aerolvm.podWorkerPodSpec" . | nindent 6 }}
+      {{- include "aerolvm.podWorkerPodSpec" (dict "root" . "cluster" false) | nindent 6 }}
 ---
 # The egress gateway's Service: each sandbox pod's proxy (3128) and DNS
 # server (53), the egress container of the worker pod. sandboxd looks its
 # cluster IP up and puts it in each sandbox pod it makes.
+#
+# The worker pod is ready only while sandboxd answers /ready, but its egress
+# container serves sandbox traffic either way: a sandboxd restart left the
+# Service with no endpoint and cut every sandbox off until sandboxd was
+# ready again. So the Service sends to the pod whatever its readiness
+# (M4 PR 10).
 apiVersion: v1
 kind: Service
 metadata:
@@ -47,6 +59,7 @@ metadata:
     app.kubernetes.io/component: egress-gateway
 spec:
   type: ClusterIP
+  publishNotReadyAddresses: true
   selector:
     {{- include "aerolvm.selector" . | nindent 4 }}
   ports:
@@ -54,6 +67,7 @@ spec:
     - { name: dns, port: 53, targetPort: egress-dns, protocol: UDP }
     - { name: dns-tcp, port: 53, targetPort: egress-dns-tcp, protocol: TCP }
 ---
+{{- end }}
 # The worker's own account, with the rights below and no others.
 {{- if $audit.create }}
 # It also carries the audit store's role (audit.credentials.serviceAccount),
@@ -64,6 +78,9 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $sa }}
+  {{- if $cluster }}
+  namespace: {{ $workerNS }}
+  {{- end }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
   {{- if and $audit.create $audit.annotations }}
@@ -116,7 +133,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ $sa }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ $workerNS }}
 {{- if $p.issuerDiscovery }}
 ---
 # A sandbox pod proves who it is with a token the kubelet projects into it;
@@ -139,7 +156,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ $sa }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ $workerNS }}
 {{- end }}
 ---
 # Every pod in the sandbox namespace names one of the RuntimeClasses this
@@ -190,7 +207,11 @@ spec:
 # addresses (the cloud metadata address among them), worker.egressDenyFloor
 # and worker.egressPrivateRanges unless the sandbox's own rules open a
 # range (never the metadata address or the floor). The ports are the
-# gateway's own: a policy is held on the pod a Service sends to.
+# gateway's own: a policy is held on the pod a Service sends to. In cluster
+# mode a sandbox pod reaches its worker's gateway at the worker pod's own
+# address, its DNS on port 53 (M4 PR 10); a worker's gateway refuses a pod
+# another worker attached, so a sandbox reaching another worker's gains
+# nothing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -205,7 +226,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+              kubernetes.io/metadata.name: {{ $workerNS }}
           podSelector:
             matchLabels:
               {{- include "aerolvm.selector" . | nindent 14 }}
@@ -216,14 +237,20 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+              kubernetes.io/metadata.name: {{ $workerNS }}
           podSelector:
             matchLabels:
               {{- include "aerolvm.selector" . | nindent 14 }}
       ports:
         - { protocol: TCP, port: 15080 }
+        {{- if $cluster }}
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+        {{- else }}
         - { protocol: UDP, port: 53054 }
         - { protocol: TCP, port: 53054 }
+        {{- end }}
+{{- if not $cluster }}
 ---
 # Who reaches the worker pod: anyone on the API port, as without a policy;
 # the egress gateway's ports only from sandbox pods. The gateway knows a
@@ -252,8 +279,11 @@ spec:
         - { protocol: UDP, port: 53054 }
         - { protocol: TCP, port: 53054 }
 {{- end }}
+{{- end }}
 {{- $cert := $p.workerCertificate | default dict }}
-{{- if not $cert.existingSecret }}
+{{- /* In cluster mode each worker's certificate is its cluster node
+certificate, and the operator publishes the cell's CA (M4 PR 10). */}}
+{{- if and (not $cluster) (not $cert.existingSecret) }}
 {{- /* The worker CA and the worker's certificate, made by the chart. The CA
 is kept across upgrades (its Secret is read back), so every running sandbox
 pod keeps trusting the worker; the worker's certificate is signed again at
