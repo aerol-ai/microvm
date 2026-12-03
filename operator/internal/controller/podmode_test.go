@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -146,6 +147,13 @@ func TestSwapAgentSwapsTheEgressGateway(t *testing.T) {
 // testCA is a self-signed CA certificate, PEM, with its join-token hash.
 func testCA(t *testing.T) ([]byte, string) {
 	t.Helper()
+	_, _, pemCA, hash := testCAWithKey(t)
+	return pemCA, hash
+}
+
+// testCAWithKey is testCA with the certificate and its key, to sign with.
+func testCAWithKey(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey, []byte, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +165,24 @@ func testCA(t *testing.T) ([]byte, string) {
 		t.Fatal(err)
 	}
 	cert, _ := x509.ParseCertificate(der)
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), caHash(cert)
+	return cert, key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), caHash(cert)
+}
+
+// nodeServerCert is a cell node's certificate signed by ca, naming name.
+func nodeServerCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, name string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "node"}, DNSNames: []string{name, "node:aerolvm-server-0"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}, KeyUsage: x509.KeyUsageDigitalSignature,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
 func TestFirstCertPEM(t *testing.T) {
@@ -184,13 +209,15 @@ func TestFirstCertPEM(t *testing.T) {
 }
 
 // The cell's CA is read from the join service and kept only if its hash is
-// the admin API's: a join port that serves another CA is never trusted.
+// the admin API's, and only from a server whose certificate is a cell
+// node's under that CA: a join port that serves another CA, or that is no
+// node of the cell, is never trusted.
 func TestFetchClusterCA(t *testing.T) {
-	ca, hash := testCA(t)
+	caCert, caKey, ca, hash := testCAWithKey(t)
 	other, _ := testCA(t)
 	var serve []byte
 	status := http.StatusOK
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != clusterInfoPath || r.URL.Query().Get("token_id") != "tid-1" {
 			http.NotFound(w, r)
 			return
@@ -199,9 +226,33 @@ func TestFetchClusterCA(t *testing.T) {
 		if serve != nil {
 			_ = json.NewEncoder(w).Encode(map[string]string{"ca_cert": string(serve)})
 		}
-	}))
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{nodeServerCert(t, caCert, caKey, clusterNodeName)}}
+	srv.StartTLS()
 	defer srv.Close()
 	ctx := context.Background()
+
+	// A server that answers with the right CA but is no node of the cell
+	// (httptest's own certificate), or a cell-signed one under another name.
+	for name, cert := range map[string]*tls.Certificate{"no cell certificate": nil, "another name": ptr(nodeServerCert(t, caCert, caKey, "example.com"))} {
+		stranger := httptest.NewUnstartedServer(handler)
+		if cert != nil {
+			stranger.TLS = &tls.Config{Certificates: []tls.Certificate{*cert}}
+		}
+		stranger.StartTLS()
+		serve = ca
+		if _, err := FetchClusterCA(ctx, stranger.URL, "tid-1", hash); err == nil || !strings.Contains(err.Error(), "not a cell node's") {
+			t.Errorf("%s: %v, want it refused", name, err)
+		}
+		stranger.Close()
+	}
+	if err := servedByCellNode(nil, ca); err == nil {
+		t.Fatal("no TLS state: no error")
+	}
+	if err := servedByCellNode(&tls.ConnectionState{PeerCertificates: []*x509.Certificate{caCert}}, []byte("no pem")); err == nil {
+		t.Fatal("no CA: no error")
+	}
 
 	serve = ca
 	if got, err := FetchClusterCA(ctx, srv.URL+"/", "tid-1", strings.ToUpper(hash[:7])+hash[7:]); err != nil || string(got) != string(ca) {

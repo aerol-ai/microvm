@@ -63,6 +63,9 @@ const (
 	clusterInfoPath = "/v1/join/cluster-info"
 	// fetchCATimeout bounds one cluster-info read.
 	fetchCATimeout = 10 * time.Second
+	// clusterNodeName is the name every cell node certificate carries
+	// (internal/cluster clusterServerName), the join server's included.
+	clusterNodeName = "aerolvm-cluster-node"
 )
 
 // caHash is the CA hash the admin API gives with a join token: sha256 of the
@@ -101,10 +104,14 @@ type CAFetcher func(ctx context.Context, joinURL, tokenID, want string) ([]byte,
 
 // FetchClusterCA is the CAFetcher the operator runs. The join port's
 // certificate is signed by the CA it is fetching, which the operator does
-// not trust yet, so the connection is not verified; nothing read over it is
-// used unless its hash is the one the admin API, over a verified and
-// authenticated connection, gave with the token (as a joining node pins
-// --ca-cert-hash).
+// not trust yet, so the chain cannot be checked during the handshake, and
+// nothing secret is sent (the token's id is not its secret). Two checks
+// after it stand in for the chain check, as a joining node pins
+// --ca-cert-hash: the CA read is used only if its hash is the one the admin
+// API, over a verified and authenticated connection, gave with the token;
+// and the join server's own certificate must chain to that CA as a cell
+// node's (the name every node certificate carries), so the answer came from
+// a node of the cell.
 func FetchClusterCA(ctx context.Context, joinURL, tokenID, want string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchCATimeout)
 	defer cancel()
@@ -142,7 +149,35 @@ func FetchClusterCA(ctx context.Context, joinURL, tokenID, want string) ([]byte,
 	if !strings.EqualFold(strings.TrimSpace(want), got) {
 		return nil, fmt.Errorf("the CA %s served is %s, not %s, the admin API's: not used", joinURL, got, want)
 	}
+	if err := servedByCellNode(resp.TLS, ca); err != nil {
+		return nil, fmt.Errorf("the CA from %s: %w: not used", joinURL, err)
+	}
 	return ca, nil
+}
+
+// servedByCellNode checks that the server of state presented a certificate
+// of a cell node: one that chains to caPEM and names clusterNodeName.
+func servedByCellNode(state *tls.ConnectionState, caPEM []byte) error {
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return errors.New("the join server presented no certificate")
+	}
+	b, _ := pem.Decode(caPEM)
+	if b == nil {
+		return errors.New("no CA certificate")
+	}
+	ca, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		return err
+	}
+	roots, inter := x509.NewCertPool(), x509.NewCertPool()
+	roots.AddCert(ca)
+	for _, c := range state.PeerCertificates[1:] {
+		inter.AddCert(c)
+	}
+	if _, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, DNSName: clusterNodeName}); err != nil {
+		return fmt.Errorf("the join server's certificate is not a cell node's: %w", err)
+	}
+	return nil
 }
 
 // publishWorkerCA makes the sandbox namespace's worker CA ConfigMap hold ca
