@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -335,5 +336,135 @@ func TestPodModeFirstFencedCreateOutlivesASlowPodStart(t *testing.T) {
 	}
 	if got := svc.startingRecreates(); len(got) != 0 {
 		t.Fatalf("starting after the create = %v, want none", got)
+	}
+}
+
+// Review of #1562, P3-1: a create in flight whose placement the leader moves
+// while it runs is refused at its row, even on a read recent enough to need
+// no new one: each read records what it answered for the create.
+func TestStartingCreateRefusedWhenItsPlacementMoved(t *testing.T) {
+	ctx := context.Background()
+	recreate := &models.Failover{Policy: models.FailoverPolicyRecreate}
+	t.Run("moved to another node", func(t *testing.T) {
+		svc, _, lc := newLeaseService(t, newFreezeRuntime())
+		lc.up(selfPlacement("sb-new"))
+		done, err := svc.requireOwnershipToStart(ctx, "sb-new", "", recreate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+		// Still ours at the next read: the row may be written.
+		if err := svc.confirmOwnership(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.requireFreshOwnership(ctx, "sb-new", "inc-sb-new"); err != nil {
+			t.Fatalf("still ours: %v", err)
+		}
+		// The leader hands it to worker-b; the next read sees it.
+		moved := selfPlacement("sb-new")
+		moved.OwnerNodeID = "worker-b"
+		lc.up(moved)
+		if err := svc.confirmOwnership(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		reads := lc.readCount()
+		err = svc.requireFreshOwnership(ctx, "sb-new", "inc-sb-new")
+		if !errors.Is(err, ErrOwnershipFenced) || !strings.Contains(err.Error(), "worker-b") {
+			t.Fatalf("moved while its create ran: %v; want ErrOwnershipFenced naming worker-b", err)
+		}
+		if lc.readCount() != reads {
+			t.Fatal("the check sent a read; the recent one's answer is enough")
+		}
+	})
+	t.Run("another lifetime of the same ID", func(t *testing.T) {
+		svc, _, lc := newLeaseService(t, newFreezeRuntime())
+		lc.up(selfPlacement("sb-new"))
+		done, err := svc.requireOwnershipToStart(ctx, "sb-new", "", recreate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+		other := selfPlacement("sb-new")
+		other.IncarnationID = "inc-later"
+		lc.up(other)
+		if err := svc.confirmOwnership(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.requireFreshOwnership(ctx, "sb-new", "inc-sb-new"); !errors.Is(err, ErrOwnershipFenced) {
+			t.Fatalf("another lifetime: %v; want ErrOwnershipFenced", err)
+		}
+	})
+	t.Run("no answer for it is no refusal, and it is forgotten when the create ends", func(t *testing.T) {
+		svc, _, lc := newLeaseService(t, newFreezeRuntime())
+		lc.up(selfPlacement("sb-new"))
+		done, err := svc.requireOwnershipToStart(ctx, "sb-new", "", recreate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lc.up() // the leader knows nothing of it (its placement comes with its row)
+		if err := svc.confirmOwnership(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.requireFreshOwnership(ctx, "sb-new", ""); err != nil {
+			t.Fatalf("no answer for it: %v", err)
+		}
+		moved := selfPlacement("sb-new")
+		moved.OwnerNodeID = "worker-b"
+		lc.up(moved)
+		if err := svc.confirmOwnership(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		done()
+		svc.ownership.mu.Lock()
+		left := len(svc.ownership.startingSeen)
+		svc.ownership.mu.Unlock()
+		if left != 0 {
+			t.Fatalf("%d answers kept after the create ended", left)
+		}
+	})
+}
+
+// hangingCluster takes an authoritative read and answers only when the
+// caller gives up: a leader cut off mid-read.
+type hangingCluster struct{ *leaseCluster }
+
+func (c hangingCluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string) (map[string]cluster.Placement, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// Review of #1562, P3-2 and P3-3: a create's own leader read is bounded like
+// the lease's reads (lease/5 in pod mode, lease/3 otherwise), so it never
+// holds the lease's action lock past a read's timeout; and every failed read
+// is counted.
+func TestCreatesOwnReadIsBoundedAndCounted(t *testing.T) {
+	recreate := &models.Failover{Policy: models.FailoverPolicyRecreate}
+	for _, podMode := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default install: lease/3", true: "pod mode: lease/5"}[podMode], func(t *testing.T) {
+			svc, _, lc := newLeaseService(t, newFreezeRuntime())
+			svc.AttachCluster(hangingCluster{lc})
+			svc.cfg.ClusterDeadOwnerGrace = 3 * time.Second // a 1.5 s lease
+			want := 500 * time.Millisecond
+			if podMode {
+				svc.OnOwnershipRead(func() {})
+				want = 300 * time.Millisecond
+			}
+			if got := svc.ownershipReadTimeout(); got != want {
+				t.Fatalf("ownershipReadTimeout = %s, want %s", got, want)
+			}
+			failures := ownershipReadFailures.Value()
+			start := time.Now()
+			_, err := svc.requireOwnershipToStart(context.Background(), "sb-new", "", recreate)
+			took := time.Since(start)
+			if !errors.Is(err, ErrOwnershipFenced) {
+				t.Fatalf("hanging leader: %v; want ErrOwnershipFenced", err)
+			}
+			if took > want+time.Second {
+				t.Fatalf("the create's read took %s; want it bounded near %s", took, want)
+			}
+			if ownershipReadFailures.Value() != failures+1 {
+				t.Fatalf("failed reads counted %d, want 1", ownershipReadFailures.Value()-failures)
+			}
+		})
 	}
 }
