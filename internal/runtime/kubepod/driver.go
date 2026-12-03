@@ -96,7 +96,18 @@ type Config struct {
 	// nil: pods use the cluster's DNS and network as they are, and network
 	// rules are refused.
 	Egress *EgressConfig
+	// Zone is this worker's zone (SB_NODE_ZONE). Set, every sandbox pod is
+	// pinned to machines of that zone (the well-known zone label), so a
+	// worker and its sandboxes share one failure domain: a zone lost takes
+	// both, and the failover moves what can move to a worker elsewhere.
+	// Unpinned, a zone's loss could cut a live worker's sandboxes off, or
+	// leave sandboxes running whose worker (and egress gateway) is gone.
+	// Empty: the pods go wherever the scheduler puts them.
+	Zone string
 }
+
+// LabelZone is the zone label Kubernetes and every cloud set on a Node.
+const LabelZone = "topology.kubernetes.io/zone"
 
 const (
 	// defaultToolboxPort is toolboxd's own default (SB_TOOLBOX_PORT).
@@ -214,6 +225,10 @@ func New(cfg Config, client *Client, logger *slog.Logger) (*Driver, error) {
 	cfg.WorkerID = strings.TrimSpace(cfg.WorkerID)
 	if len(cfg.WorkerID) > 63 || !labelValue.MatchString(cfg.WorkerID) {
 		return nil, fmt.Errorf("kubepod: worker ID %q cannot be a label value (63 characters at most: letters, digits, '-', '_', '.')", cfg.WorkerID)
+	}
+	cfg.Zone = strings.TrimSpace(cfg.Zone)
+	if cfg.Zone != "" && (len(cfg.Zone) > 63 || !labelValue.MatchString(cfg.Zone)) {
+		return nil, fmt.Errorf("kubepod: zone %q cannot be a label value (63 characters at most: letters, digits, '-', '_', '.')", cfg.Zone)
 	}
 	if len(cfg.RuntimeClasses) == 0 {
 		return nil, errors.New("kubepod: no runtime is offered: map at least one runtime to a RuntimeClass")
