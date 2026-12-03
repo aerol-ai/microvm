@@ -392,6 +392,34 @@ func guestBootTimeout(size int64) time.Duration {
 	return min(guestBootBase+time.Duration(size/guestBootRate)*time.Second, guestBootMax)
 }
 
+// The guest init's AWS retries (cmd/aerolvm-guest-init aws.go: awsTries,
+// awsCallTimeout, awsRetryWait), copied by hand since the init is its own
+// small binary; TestGuestDiskTimeoutCoversTheAWSBudget reads its source and
+// fails when they drift apart. One call may take every try to its timeout,
+// with a wait of try×awsRetryWait after each failed try but the last:
+// 6×30 s + (1+2+3+4+5)×2 s = 210 s.
+const (
+	guestAWSTries       = 6
+	guestAWSCallTimeout = 30 * time.Second
+	guestAWSRetryWait   = 2 * time.Second
+	guestAWSCallBudget  = guestAWSTries*guestAWSCallTimeout + guestAWSTries*(guestAWSTries-1)/2*guestAWSRetryWait
+	// guestKMSCalls are the calls a KMS boot makes before it answers DISK:
+	// STS AssumeRoleWithWebIdentity, then one KMS call (GenerateDataKey
+	// on the first boot, Decrypt on a start).
+	guestKMSCalls = 2
+)
+
+// guestDiskTimeout bounds DISK's answer: the disk work for an image drive
+// of size bytes and, with KMS, the guest's AWS calls with all their
+// retries (7 minutes), so the driver never gives up on a guest that is
+// still retrying.
+func guestDiskTimeout(size int64, kms bool) time.Duration {
+	if !kms {
+		return guestBootTimeout(size)
+	}
+	return guestBootTimeout(size) + guestKMSCalls*guestAWSCallBudget
+}
+
 // checkConfidential refuses a confidential create or start this node
 // cannot boot: the measured guest starts the agent from the sandbox's
 // disk, and boots the EIF.
@@ -603,8 +631,16 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 			return fmt.Errorf("the release of the sandbox's token: %w", err)
 		}
 		disk += " " + base64.StdEncoding.EncodeToString(rel.Sealed)
+		// On DISK the guest calls STS and KMS, inside this create or
+		// start: the sandbox's egress policy goes on its address first,
+		// or the block-all of a hostname-filtered sandbox would drop the
+		// calls (runtime.EgressOpener). The guest runs nothing of the
+		// tenant's before DONE, so the policy is all that is opened.
+		if err := sbruntime.OpenEgress(ctx); err != nil {
+			return fmt.Errorf("the sandbox's egress for STS and KMS: %w", err)
+		}
 	}
-	answer, err = step(disk, guestBootTimeout(driveSize))
+	answer, err = step(disk, guestDiskTimeout(driveSize, m.KMS != nil))
 	if err != nil {
 		return fmt.Errorf("DISK: %w", err)
 	}

@@ -47,6 +47,10 @@ func TestKMS(t *testing.T) {
 		"issuer w/ query":  {testRole, testKey, testIss + "?a=b", "not an https URL"},
 		"issuer w/ space":  {testRole, testKey, "https://id.example.com/a b", "not an https URL"},
 		"bad issuer":       {testRole, testKey, "https://%zz", "not an https URL"},
+		// The guest calls the aws partition's endpoints only.
+		"a China key":     {testRole, "arn:aws-cn:kms:cn-north-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", testIss, "in the aws partition"},
+		"a GovCloud key":  {testRole, "arn:aws-us-gov:kms:us-gov-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", testIss, "in the aws partition"},
+		"a GovCloud role": {"arn:aws-us-gov:iam::111122223333:role/r", testKey, testIss, "not an IAM role ARN in the aws partition"},
 	} {
 		if _, err := NewKMS(tc.role, tc.key, tc.iss); !errors.Is(err, ErrInvalidKMS) || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v, want %q", name, err, tc.want)

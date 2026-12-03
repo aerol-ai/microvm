@@ -2383,7 +2383,14 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// A confidential guest on a KMS node reaches STS and KMS at every boot:
 	// its policy keeps them open, in the inline list, before profiles
 	// expand (confidential.go). One interface check on any other node.
+	// An operator ceiling that keeps them shut is refused here, with the
+	// reason, not met as a boot that times out.
 	if s.confidentialKMS() && s.firecrackerCreate(&req) {
+		if !isStoredSpecReplay(ctx) {
+			if err := s.refuseConfidentialKMSCeiling(); err != nil {
+				return nil, err
+			}
+		}
 		s.withConfidentialKMSEgress(&req)
 	}
 	if len(req.EgressProfiles) > 0 || req.NetworkEgressMode != "" || len(req.NetworkEgressRules) > 0 || len(req.EgressWithheldEnv) > 0 {
@@ -3290,6 +3297,12 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		sandboxID, err = s.NewSandboxID()
 		if err != nil {
 			return nil, fmt.Errorf("generate sandbox id: %w", err)
+		}
+	}
+	// What a KMS guest's boot would fail on, refused before the driver.
+	if kms {
+		if err := s.refuseConfidentialKMSCreate(&req, sandboxID); err != nil {
+			return nil, err
 		}
 	}
 
@@ -4252,6 +4265,18 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		podGate = &podStartGate{s: s, ctx: ctx, sb: *sandbox}
 		startCtx = runtime.WithAddressObserver(ctx, podGate)
 	}
+	// A confidential guest on a KMS node calls STS and KMS during its boot,
+	// inside Start: its egress goes in when the driver asks for it
+	// (confidential_kms_egress.go). The clear log is read before, as the
+	// start reads it before it puts egress in.
+	var kmsGate *kmsStartGate
+	var kmsGateGen uint64
+	if podGate == nil {
+		if kmsGate = s.kmsStartGateFor(ctx, rt, sandbox); kmsGate != nil {
+			kmsGateGen = s.egressClears.now()
+			startCtx = runtime.WithAddressObserver(ctx, kmsGate)
+		}
+	}
 	if state == nil {
 		if es, ok := runtime.AsEnvIdentityStarter(rt); ok {
 			state, err = es.StartWithIdentityEnv(startCtx, s.runtimeRef(sandbox), sandbox.ID, sandbox.ToolboxToken, s.adoptEnvLoader(sandbox))
@@ -4261,6 +4286,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			state, err = rt.Start(startCtx, s.runtimeRef(sandbox))
 		}
 		if err != nil {
+			kmsGate.undo()
 			_ = s.mounts.UnmountAll(id)
 			releaseAdmission()
 			if capacity.IsNetworkExhaustion(err) {
@@ -4305,6 +4331,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// failed egress restore is. One small /proc read, for such VMs only.
 	if err := s.recreateFenceReady(sandbox); err != nil {
 		_ = rt.Stop(ctx, s.runtimeRef(sandbox))
+		kmsGate.undo()
 		_ = s.mounts.UnmountAll(id)
 		releaseAdmission()
 		_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
@@ -4329,6 +4356,12 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 				return nil, err
 			}
 		}
+	} else if kmsGate != nil && kmsGate.ran && kmsGate.ip == sandbox.ContainerIP {
+		// Done in the gate, during the boot: the row keeps the stored
+		// policy it put in. (At another address, the start puts it in
+		// below, as for any sandbox.)
+		adoptStoredPolicy(sandbox, &kmsGate.sb)
+		clearGen = kmsGateGen
 	} else if cr, ok := runtime.AsContainerRuntime(rt); ok {
 		if err := s.enforceEgressOnStart(ctx, cr, sandbox); err != nil {
 			_ = rt.Stop(ctx, s.runtimeRef(sandbox))

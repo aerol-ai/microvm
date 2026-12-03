@@ -421,6 +421,12 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 			d.logger.Warn("firecracker start: tap remove after error failed", "sandbox_id", sandboxID, "tap", slot.TapName, "error", err)
 		}
 	}()
+	if measure != nil {
+		// A KMS guest asks for its egress during the boot below
+		// (runtime.EgressOpener): its observer learns the address first.
+		// The address is the sandbox's own slot, kept while it was stopped.
+		sbruntime.NotifyAddressKnown(ctx, slot.GuestIP)
+	}
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: start %s: vmm start: %w", sandboxID, err)
 	}
