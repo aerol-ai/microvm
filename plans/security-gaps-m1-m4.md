@@ -1562,7 +1562,7 @@ M3c: on request.
   check's `sandboxd-confidential` step proves the guest-verified PCR16
   and that the disk holds only ciphertext.
 - **Built: the KMS release (D7 option B, D12, D13, D19), owner's answers
-  of 2026-12-04, five stacked PRs.** The guest calls STS and KMS itself as
+  of 2026-12-03, five stacked PRs.** The guest calls STS and KMS itself as
   the team's role; no relay. (1) A server checks the guest's document
   (D12: AWS root, nonce, time, PCR0-2 and PCR6, PCR16-19; PCR4 dropped,
   see the D12 history) before it signs the token, with the sandbox as an
@@ -1578,13 +1578,24 @@ M3c: on request.
   expectation for a node that is its own server; the two AWS names kept
   open in the sandbox's egress policy; the wrapped key in the stopped
   folder's manifest; Stop/Start/timers/idle stop/fleet suspend back,
-  Pause and moves still refused. (4) The `sealed` profile in toolboxd
+  Pause still refused. Moves (a disk-only move that carries the wrapped
+  key, D19) are not built here: they come in a follow-up PR after this
+  stack. (4) The `sealed` profile in toolboxd
   (PCR17; no exec, files, sessions, terminals, git or interpreters for
   the host), and the workload's token by attestation too: a new agent
   key and NSM document per delivery, tokens kept at one hour. (5)
   docs/confidential-sandboxes.mdx (trust and key policies on
   `kms:RecipientAttestation:PCR0/17/19` and the encryption context) and
-  the live kit's `sandboxd-kms` step.
+  the live kit's `sandboxd-kms` step. Review round 1 added: a server
+  releases to the `sealed` profile only unless the operator allows
+  `open` (`SB_CONFIDENTIAL_PROFILES`), as point 5 makes sealed the
+  default; in a cluster a server-only placement record of the sandbox's
+  confidential status and image, which the release reads and the plain
+  sign route refuses; STS and KMS open on 443 during the measured boot of
+  a create and a start; the key policy's `Deny` (`Null` on
+  `kms:RecipientAttestation:PCR0`) on every key-material call, and a
+  trust policy that requires the `sandbox` session tag, on a role kept
+  for confidential sandboxes.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

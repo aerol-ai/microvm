@@ -425,7 +425,7 @@ Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`, the same recipe as PCR
 
 `disk=guest-verified` says the guest checked the image itself and unpacked it onto a disk it encrypted (see the next section). Earlier releases measured `aerolvm-image/1 disk=host-built`, a disk the host built, so a verifier can never mistake one for the other.
 
-The profile is the worker's setting (`SB_FIRECRACKER_NITRO_PROFILE`). `name=open` means the host can still run commands and read files in the sandbox, as in direct mode. `name=sealed` means it cannot: see [the sealed profile](/confidential-sandboxes/#the-sealed-profile).
+The profile is the worker's setting (`SB_FIRECRACKER_NITRO_PROFILE`): `sealed` by default on a worker with a [KMS key](/confidential-sandboxes/), `open` otherwise. `name=open` means the host can still run commands and read files in the sandbox, as in direct mode. `name=sealed` means it cannot: see [the sealed profile](/confidential-sandboxes/#the-sealed-profile).
 
 When a confidential sandbox boots, sandboxd asks it for one attestation document, after the four PCRs are measured. Then it checks the document before the sandbox starts:
 
@@ -485,7 +485,7 @@ A confidential sandbox also does not move to another node when its node is taken
 
 The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. `env`, TLS inspection and credential injection stay refused on every worker. With KMS, the cloud identity is how a sandbox gets its secrets: its programs assume your role and read what they need from your cloud.
 
-Some data still passes through the machine in the clear, because the host's agent channel carries it. The default `open` profile allows it, and the [`sealed` profile](/confidential-sandboxes/#the-sealed-profile) refuses all of it but `container_command`:
+Some data still passes through the machine in the clear, because the host's agent channel carries it. The `open` profile (the default on a worker without KMS) allows it, and the [`sealed` profile](/confidential-sandboxes/#the-sealed-profile) refuses all of it but `container_command`:
 
 - the environment and standard input of commands you run (`exec`), and their output;
 - files you write or read through the API;

@@ -2,6 +2,7 @@ package safety
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -61,11 +63,14 @@ class Err(Exception):
         Exception.__init__(self, code)
         self.response = {"Error": {"Code": code, "Message": code}}
 
-present = {"bucket", "role", "provider", "key"} if case in ("down-present", "down-other-run") else set()
+present = {"bucket", "role", "provider", "key"} if case in ("down-present", "down-other-run", "down-untagged", "down-role-fails") else set()
 state = {"policy_tries": 0, "key_state": "Enabled", "objects": 2}
 run_tag = "other-run" if case == "down-other-run" else RUN
 
 def tagsv():
+    if case == "down-untagged":
+        # Named like the run's pieces, with no run tag: not provably ours.
+        return [{"Key": "owner", "Value": "aerolvm-spike"}]
     return [{"Key": "owner", "Value": "aerolvm-spike"}, {"Key": "aerol:run", "Value": run_tag}]
 
 def handle(svc, op, kw):
@@ -105,7 +110,8 @@ def handle(svc, op, kw):
                 raise Err("NoSuchEntity")
             if op.startswith("delete"):
                 present.discard("provider")
-            return {}
+                return {}
+            return {"Url": "https://b", "Tags": tagsv()}
         if "role" not in present:
             raise Err("NoSuchEntity")
         if op == "get_role":
@@ -115,6 +121,8 @@ def handle(svc, op, kw):
         if op == "list_attached_role_policies":
             return {"AttachedPolicies": []}
         if op == "delete_role":
+            if case == "down-role-fails":
+                raise Err("DeleteConflict")
             present.discard("role")
         return {}
     if svc == "kms":
@@ -238,10 +246,15 @@ func jsonField(t *testing.T, args map[string]any, name string) map[string]any {
 
 // principals walks a policy's statements and returns every principal
 // value it names.
-func principals(doc map[string]any) []string {
+// principals lists the principals of doc's statements with this effect: a
+// wildcard in a Deny takes away from everyone, which is the point of one.
+func principals(doc map[string]any, effect string) []string {
 	var out []string
 	stmts, _ := doc["Statement"].([]any)
 	for _, s := range stmts {
+		if s.(map[string]any)["Effect"] != effect {
+			continue
+		}
 		p := s.(map[string]any)["Principal"]
 		switch v := p.(type) {
 		case string:
@@ -332,10 +345,15 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 
 	_, role := findCall(t, calls, "iam.create_role")
 	trust := jsonField(t, role, "AssumeRolePolicyDocument")
+	// The token must carry the sandbox session tag, and only it: a token
+	// from the plain sign route (no tag) cannot become this role.
 	wantTrust := map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
 		"Sid": "SandboxTokenOfThisIssuer", "Effect": "Allow", "Principal": map[string]any{"Federated": providerARN},
-		"Action":    []any{"sts:AssumeRoleWithWebIdentity", "sts:TagSession"},
-		"Condition": map[string]any{"StringEquals": map[string]any{host + ":aud": cloudidentity.DefaultAudience, host + ":sub": cloudidentity.Subject("", "kms")}}}}}
+		"Action": []any{"sts:AssumeRoleWithWebIdentity", "sts:TagSession"},
+		"Condition": map[string]any{
+			"StringEquals":              map[string]any{host + ":aud": cloudidentity.DefaultAudience, host + ":sub": cloudidentity.Subject("", "kms")},
+			"StringLike":                map[string]any{"aws:RequestTag/" + cloudidentity.SessionTagSandbox: "*"},
+			"ForAllValues:StringEquals": map[string]any{"aws:TagKeys": []any{cloudidentity.SessionTagSandbox}}}}}}
 	if !reflect.DeepEqual(trust, wantTrust) {
 		t.Errorf("trust policy %v\nwant %v", trust, wantTrust)
 	}
@@ -367,6 +385,14 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 				"StringEquals": map[string]any{
 					"kms:EncryptionContext:" + cloudidentity.SessionTagSandbox: "${aws:PrincipalTag/" + cloudidentity.SessionTagSandbox + "}",
 					"kms:EncryptionContext:purpose":                            "disk"}}},
+		// Every call that can hand out the key's material, by anyone,
+		// needs an attestation document: a call with none (an admin's, a
+		// leaked session's, a grantee's) is refused whatever else allows
+		// it. ReEncrypt never takes one, so it is refused outright.
+		map[string]any{"Sid": "NoKeyMaterialWithoutAttestation", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR0": "true"}}},
 	}}
 	if !reflect.DeepEqual(kpol, wantKP) {
 		got, _ := json.MarshalIndent(kpol, "", " ")
@@ -374,9 +400,9 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 		t.Errorf("key policy\n%s\nwant\n%s", got, want)
 	}
 	for name, doc := range map[string]map[string]any{"trust policy": trust, "key policy": kpol} {
-		for _, p := range principals(doc) {
+		for _, p := range principals(doc, "Allow") {
 			if strings.Contains(p, "*") {
-				t.Errorf("%s names a wildcard principal %q", name, p)
+				t.Errorf("%s allows a wildcard principal %q", name, p)
 			}
 		}
 	}
@@ -558,15 +584,36 @@ func TestM2KMSAWSFakeBoto3(t *testing.T) {
 			}
 		}
 	})
-	t.Run("down, another run's", func(t *testing.T) {
-		out, code, calls := runKMSAWS(t, "down-other-run", "down", "--run", "m2t-fake", "--region", "us-east-1")
-		if code != 1 || !strings.Contains(out, "left alone") {
-			t.Fatalf("exit %d (want 1, pieces left alone)\n%s", code, out)
-		}
-		for _, op := range deleters {
-			if hasOp(calls, op) != 0 {
-				t.Errorf("%s on a piece tagged for another run: %v", op, callOps(calls))
+	// A piece of another run, or one with no run tag at all, is left
+	// alone: the OIDC provider too, which down used to delete by its name.
+	for _, c := range []struct{ name, harness string }{{"another run's", "down-other-run"}, {"no run tag", "down-untagged"}} {
+		t.Run("down, "+c.name, func(t *testing.T) {
+			out, code, calls := runKMSAWS(t, c.harness, "down", "--run", "m2t-fake", "--region", "us-east-1")
+			if code != 1 || !strings.Contains(out, "left alone") {
+				t.Fatalf("exit %d (want 1, pieces left alone)\n%s", code, out)
 			}
+			for _, op := range append(deleters, "iam.delete_open_id_connect_provider", "kms.delete_alias") {
+				if hasOp(calls, op) != 0 {
+					t.Errorf("%s on a piece not provably this run's: %v", op, callOps(calls))
+				}
+			}
+		})
+	}
+	// A role down could not delete keeps its bucket: the bucket's name is
+	// the issuer the role trusts, and anyone could make a bucket of that
+	// name again once it is gone.
+	t.Run("down, the role stays", func(t *testing.T) {
+		out, code, calls := runKMSAWS(t, "down-role-fails", "down", "--run", "m2t-fake", "--region", "us-east-1")
+		if code != 1 || !strings.Contains(out, "role: FAILED") || !strings.Contains(out, "bucket aerol-itest-issuer-m2t-fake: kept") {
+			t.Fatalf("exit %d (want 1, the role's failure and the bucket kept)\n%s", code, out)
+		}
+		for _, op := range []string{"s3.delete_bucket", "s3.delete_objects"} {
+			if hasOp(calls, op) != 0 {
+				t.Errorf("%s while the role that trusts the bucket's issuer is still there: %v", op, callOps(calls))
+			}
+		}
+		if hasOp(calls, "kms.schedule_key_deletion") != 1 {
+			t.Errorf("the key's deletion not scheduled: %v", callOps(calls))
 		}
 	})
 }
@@ -795,8 +842,15 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			s.next++
 			nid := fmt.Sprintf("sb-k%d", s.next)
 			env := s.env()
+			// The server releases only to the profiles it lists, sealed
+			// alone by default (internal/config confidential.go).
+			releasesTo := strings.Split(cmp.Or(env["SB_CONFIDENTIAL_PROFILES"], "sealed"), ",")
 			switch {
 			case env["SB_CONFIDENTIAL_AGENT_SHA256"] == kmsZeroAgent && s.fault != "agent-released":
+				s.attest(t, nid, "release_refused", profile)
+				reply(500, map[string]string{"error": "create failed"})
+				return
+			case !slices.Contains(releasesTo, profile):
 				s.attest(t, nid, "release_refused", profile)
 				reply(500, map[string]string{"error": "create failed"})
 				return

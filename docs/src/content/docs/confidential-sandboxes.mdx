@@ -30,22 +30,35 @@ The operator sets these on every worker that runs confidential sandboxes:
 | Setting | Value |
 |---|---|
 | `SB_FIRECRACKER_BACKEND`, `SB_FIRECRACKER_NITRO_MODE` | `nitro`, `confidential` ([confidential mode](/hardware-isolation-on-eks/)) |
-| `SB_FIRECRACKER_NITRO_PROFILE` | `sealed` (see [the sealed profile](#the-sealed-profile)) |
-| `SB_CONFIDENTIAL_KMS_KEY_ARN` | your key's full ARN, `arn:aws:kms:<region>:<account>:key/<id>`. An alias is not taken. |
+| `SB_FIRECRACKER_NITRO_PROFILE` | `sealed`, the default on a node with `SB_CONFIDENTIAL_KMS_KEY_ARN` (see [the sealed profile](#the-sealed-profile)). A node without a KMS key defaults to `open`, as before. |
+| `SB_CONFIDENTIAL_KMS_KEY_ARN` | your key's full ARN, `arn:aws:kms:<region>:<account>:key/<id>`. An alias is not taken, and neither is a key outside the `aws` partition (such as `aws-cn` or `aws-us-gov`). |
 | `SB_IDENTITY_ISSUER_URL` | the [cloud identity](/sandbox-cloud-identity/) issuer, on every node |
 
-Your servers check releases with `SB_CONFIDENTIAL_PROFILES` (default `open,sealed`): the profiles a server releases tokens to. Set it to `sealed` to refuse every other profile at the server too.
+Your servers check releases with `SB_CONFIDENTIAL_PROFILES`: the profiles a server releases tokens to. The default is `sealed`. A `sealed` guest runs nothing the host asks for and shows the host no file, so what KMS gives it stays inside. To release to `open` guests too, set `SB_CONFIDENTIAL_PROFILES=sealed,open` on the servers. Do that only if you trust the machines that run those sandboxes: the host can run commands in an `open` guest and read what it got.
 
-The guest calls `sts.<region>.amazonaws.com` and `kms.<region>.amazonaws.com` over HTTPS, in your key's region. Choose how it reaches them:
+The guest calls `sts.<region>.amazonaws.com` and `kms.<region>.amazonaws.com` over HTTPS (TCP port 443), in your key's region. Choose how it reaches them:
 
 - **Over the internet**, through the worker's normal outbound route. Nothing else to set up.
-- **Through VPC endpoints** for STS and KMS, with private DNS on, in the worker's VPC. The names then resolve to the endpoints, and the traffic stays in your VPC.
+- **Through VPC endpoints** for STS and KMS, with private DNS on, in the worker's VPC. The names then resolve to the endpoints, and the traffic stays in your VPC. The endpoints have private addresses, and a sandbox's name filter blocks private addresses unless you open them on purpose. So list the two names in the `internal_zone` of the [private-network policy file](/advanced-network-rules/#private-networks), with the endpoints' subnets as its `cidrs`:
 
-A sandbox's own egress policy keeps these two names open: if the policy is an allow list, AerolVM adds them to it; block-all becomes an allow list of just these two names. An allow list with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker.
+  ```yaml
+  version: 1
+  internal_zone:
+    suffixes: [sts.eu-west-1.amazonaws.com, kms.eu-west-1.amazonaws.com]
+    cidrs: [10.20.30.0/24]   # the subnets of your STS and KMS endpoints
+  ```
+
+A sandbox's own egress policy keeps these two names open on port 443, during every boot of its guest, the first one and each start: if the policy is an allow list, AerolVM adds them to it; block-all becomes an allow list of just these two names. Every other rule of the policy still holds while the guest boots. An allow list with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker.
+
+A create is refused at once, with `409`, if the operator's settings would block the two names anyway: a `ceiling` in the private-network policy file that does not take them, or [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) where it would block them. This is better than a guest that boots and then cannot reach its key.
 
 ## Step 1: let the sandbox assume your role
 
-First set up [cloud identity for AWS](/sandbox-cloud-identity/#aws) as for any sandbox: an OIDC provider for your issuer, and a team role tag on the allow list. Then give the role this trust policy. It adds `sts:TagSession`, because the token carries the sandbox's ID as a session tag:
+First set up [cloud identity for AWS](/sandbox-cloud-identity/#aws) as for any sandbox: an OIDC provider for your issuer, and a team role tag on the allow list.
+
+Use a **separate IAM role, and a separate role tag**, for confidential sandboxes, such as the tag `confidential` and the role `aerolvm-payments-confidential`. Do not reuse a role your other sandboxes take. An ordinary sandbox's token passes through the machine that runs it, so root on that machine could use it. If the same role could open your key, that machine could ask for it too. A separate role keeps your key out of reach of every token but a confidential guest's.
+
+Give that role this trust policy:
 
 ```json
 {
@@ -58,40 +71,66 @@ First set up [cloud identity for AWS](/sandbox-cloud-identity/#aws) as for any s
       "Condition": {
         "StringEquals": {
           "api.example.com:aud": "sts.amazonaws.com",
-          "api.example.com:sub": "team:payments:role:deploy"
-        }
+          "api.example.com:sub": "team:payments:role:confidential"
+        },
+        "StringLike": { "aws:RequestTag/sandbox": "*" },
+        "ForAllValues:StringEquals": { "aws:TagKeys": ["sandbox"] }
       }
     }
   ]
 }
 ```
 
+- **`sts:TagSession`** is needed because the token carries the sandbox's ID as a session tag, `sandbox`.
+- **`aws:RequestTag/sandbox`** requires that tag. A server puts it only on a token it released to a guest whose attestation it checked. A token without it, such as one for an ordinary sandbox, cannot become this role.
+- **`aws:TagKeys`** allows no other session tag.
+
 ## Step 2: write the key policy
 
-Add this statement to your KMS key's policy. It lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names:
+Use a KMS key that holds only confidential sandboxes' disk keys. Add these two statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names. The second refuses, to everyone, every call that could hand out the key's material without an attestation document:
 
 ```json
-{
-  "Sid": "AerolVMConfidentialDiskKey",
-  "Effect": "Allow",
-  "Principal": { "AWS": "arn:aws:iam::111122223333:role/aerolvm-payments" },
-  "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
-  "Resource": "*",
-  "Condition": {
-    "StringEqualsIgnoreCase": {
-      "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>",
-      "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3",
-      "kms:RecipientAttestation:PCR19": "<your PCR19, see below>"
-    },
-    "StringEquals": {
-      "kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
-      "kms:EncryptionContext:purpose": "disk"
+[
+  {
+    "Sid": "AerolVMConfidentialDiskKey",
+    "Effect": "Allow",
+    "Principal": { "AWS": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential" },
+    "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+    "Resource": "*",
+    "Condition": {
+      "StringEqualsIgnoreCase": {
+        "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>",
+        "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3",
+        "kms:RecipientAttestation:PCR19": "<your PCR19, see below>"
+      },
+      "StringEquals": {
+        "kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
+        "kms:EncryptionContext:purpose": "disk"
+      }
+    }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialWithoutAttestation",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "Null": { "kms:RecipientAttestation:PCR0": "true" }
     }
   }
-}
+]
 ```
 
-What each condition holds:
+The `Deny` matters because the first statement is not the only way to the key. Your account's admin statement lets IAM policies grant the key too, and a grant can name another principal. A `Deny` wins over all of them. A call with no attestation document has no `kms:RecipientAttestation:PCR0` value, so `Null` is true and the call is refused:
+
+- **`kms:Decrypt`, `kms:GenerateDataKey*` and `kms:DeriveSharedSecret`** return key material. With an attestation document, KMS encrypts what it returns to the key in the document, so only that guest can read it. Without one, it would return plain text. `GenerateDataKey*` also covers `GenerateDataKeyPair` and the two `WithoutPlaintext` forms.
+- **`kms:ReEncrypt*`** never takes an attestation document, so it is always refused. It would move a disk key's ciphertext under another KMS key, where its caller could decrypt it.
+- The admin calls (key policy, alias, rotation, deletion) are not in the list, so your account still manages the key.
+
+The `Deny` is why the key should hold nothing else: it also refuses any other use of the key that sends no attestation document.
+
+What each condition of the first statement holds:
 
 - **PCR0** is the guest image of an AerolVM release: its kernel, command line and first program. Take it from that release's `nitro-guest_x86_64.pcrs.json`, and [check it yourself](/firecracker-architecture/#verify-the-pcrs-of-a-release) if you like.
 - **PCR17** is the `sealed` profile. The value above is the same for every release.
@@ -111,7 +150,7 @@ Compute it with any SDK language:
     ```ts
     import { createHash } from "node:crypto";
 
-    const text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments " +
+    const text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential " +
       "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com";
     const inner = createHash("sha384").update(text).digest();
     const pcr19 = createHash("sha384").update(Buffer.concat([Buffer.alloc(48), inner])).digest("hex");
@@ -122,7 +161,7 @@ Compute it with any SDK language:
     ```python
     import hashlib
 
-    text = ("aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments "
+    text = ("aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential "
             "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com")
     inner = hashlib.sha384(text.encode()).digest()
     print(hashlib.sha384(bytes(48) + inner).hexdigest())
@@ -130,7 +169,7 @@ Compute it with any SDK language:
   </TabItem>
   <TabItem label="Go">
     ```go
-    text := "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments " +
+    text := "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential " +
         "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com"
     inner := sha512.Sum384([]byte(text))
     pcr19 := sha512.Sum384(append(make([]byte, 48), inner[:]...))
@@ -141,7 +180,7 @@ Compute it with any SDK language:
     ```rust
     use sha2::{Digest, Sha384};
 
-    let text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments \
+    let text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential \
                 key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com";
     let inner = Sha384::digest(text.as_bytes());
     let mut outer = Sha384::new();
@@ -152,7 +191,7 @@ Compute it with any SDK language:
   </TabItem>
   <TabItem label="Java">
     ```java
-    String text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments "
+    String text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential "
         + "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com";
     MessageDigest sha = MessageDigest.getInstance("SHA-384");
     byte[] inner = sha.digest(text.getBytes(StandardCharsets.UTF_8));
@@ -168,7 +207,11 @@ PCR0 changes with every AerolVM release that changes the guest. Before you upgra
 
 ## Step 3: create the sandbox
 
-Create it on the `firecracker-nitro` runtime, with the image named by its digest and an identity that names your role. Without `awsRoleArn` the create is refused, because the guest needs a role to reach the key.
+Create it on the `firecracker-nitro` runtime, with the image named by its digest and an identity that names your role. The create is refused with `409` before anything starts when:
+
+- it has no `awsRoleArn`: the guest needs a role to reach the key;
+- the role's ARN is outside the `aws` partition: the guest calls only the `amazonaws.com` endpoints;
+- the sandbox's ID is longer than 64 characters: the guest names its STS session after the sandbox, and STS takes at most 64. IDs AerolVM makes are shorter. This matters only if you choose your own IDs.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
@@ -177,8 +220,8 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
       image: "python@sha256:<64 hex digits>",
       runtime: "firecracker-nitro",
       identity: {
-        roleTag: "deploy",
-        awsRoleArn: "arn:aws:iam::111122223333:role/aerolvm-payments",
+        roleTag: "confidential",
+        awsRoleArn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
       },
     });
     ```
@@ -189,8 +232,8 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
         image="python@sha256:<64 hex digits>",
         runtime="firecracker-nitro",
         identity={
-            "roleTag": "deploy",
-            "awsRoleArn": "arn:aws:iam::111122223333:role/aerolvm-payments",
+            "roleTag": "confidential",
+            "awsRoleArn": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
         },
     )
     ```
@@ -201,8 +244,8 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
         Image:   "python@sha256:<64 hex digits>",
         Runtime: sdktypes.RuntimeFirecrackerNitro,
         Identity: &sdktypes.IdentityOptions{
-            RoleTag:    "deploy",
-            AWSRoleARN: "arn:aws:iam::111122223333:role/aerolvm-payments",
+            RoleTag:    "confidential",
+            AWSRoleARN: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
         },
     })
     if err != nil {
@@ -216,8 +259,8 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
         image: "python@sha256:<64 hex digits>".into(),
         runtime: Some("firecracker-nitro".into()),
         identity: Some(IdentityOptions {
-            role_tag: "deploy".into(),
-            aws_role_arn: "arn:aws:iam::111122223333:role/aerolvm-payments".into(),
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential".into(),
             ..Default::default()
         }),
         ..Default::default()
@@ -230,13 +273,13 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
         .setImage("python@sha256:<64 hex digits>")
         .setRuntime("firecracker-nitro")
         .setIdentity(new IdentityOptions()
-            .setRoleTag("deploy")
-            .setAwsRoleArn("arn:aws:iam::111122223333:role/aerolvm-payments")));
+            .setRoleTag("confidential")
+            .setAwsRoleArn("arn:aws:iam::111122223333:role/aerolvm-payments-confidential")));
     ```
   </TabItem>
 </Tabs>
 
-Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role at once. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
+Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role at once. So are `AWS_REGION`, your key's region, and `AWS_STS_REGIONAL_ENDPOINTS=regional`, so the SDKs call the same regional STS endpoint the guest does, which the sandbox's egress policy keeps open. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
 
 The sandbox can then stop and start like any Nitro sandbox, by API call, stop timer, `serverless` or the idle timeout. A start boots the guest again, which asks KMS to unwrap the disk key, so it takes a little longer than a start without KMS.
 
@@ -250,7 +293,7 @@ With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sand
 
 The sandbox's own program (its image's command, or `containerCommand`) runs as usual, and its ports work through [public URLs](/public-urls/) and the port proxy. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
 
-The `open` profile allows everything, as on any sandbox. A key policy that requires PCR17 = `sealed` gives an `open` guest nothing, because the host could run commands inside it and read the key.
+The `open` profile allows everything, as on any sandbox. By default a server releases no token to an `open` guest (`SB_CONFIDENTIAL_PROFILES=sealed`), and a key policy that requires PCR17 = `sealed` gives one nothing either, because the host could run commands inside it and read the key. Keep both: the server's check stops an `open` guest early, and your key policy holds even if a server is set to release to `open` guests.
 
 ## What each side checks
 
@@ -258,16 +301,24 @@ The `open` profile allows everything, as on any sandbox. A key policy that requi
 |---|---|---|
 | The release's PCR0, PCR1, PCR2, PCR6 | the server, and your key policy (PCR0) | a guest that is not this release's |
 | PCR16: the create's image and a known agent | the server | a guest built from another image |
-| PCR17: the profile | the server (`SB_CONFIDENTIAL_PROFILES`), and your key policy | an `open` guest getting your key |
+| PCR17: the profile | the server (`SB_CONFIDENTIAL_PROFILES`, `sealed` by default), and your key policy | an `open` guest getting your key |
 | PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
 | PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
 | the sandbox's ID in the encryption context | your key policy, with the session tag | one sandbox opening another's disk |
+| an attestation document on every call that returns key material | your key policy (the `Deny`) | anyone, even an admin, getting the key in the clear |
+| the `sandbox` session tag | your role's trust policy | an ordinary sandbox's token becoming the role |
 
 The server's checks run on a server, not on the worker, once your cluster's servers sign tokens. On a single node the node is its own server. Then your key policy is what holds against root on that machine.
 
+### In a cluster
+
+Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, and its image. A worker cannot change that record. Servers check a guest's image against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
+
+This needs cluster version 23 on every server: run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). A KMS sandbox placed before that has no record, so its guest gets no token and cannot start again. Delete it and create it again.
+
 ## Limits
 
-- **No moves.** A decommission does not move a confidential sandbox: its disk stays on its worker.
+- **No moves yet.** A decommission does not move a confidential sandbox: its disk stays on its worker. Moving the disk with its wrapped key comes in a later release.
 - **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
 - **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.
 - **Your key's deletion is final.** If you delete the key, no stopped sandbox made with it can ever start again.
@@ -278,6 +329,10 @@ The server's checks run on a server, not on the worker, once your cluster's serv
 |---|---|
 | 409 `confidential_refused: ... the create needs identity with aws_role_arn` | Every confidential sandbox on this worker needs a role. |
 | 409 `confidential_refused: ... identity is AWS only` | Azure and Google identities are not taken in a confidential sandbox. |
+| 409 `confidential_refused`, naming the sandbox ID's length | Use an ID of 64 characters or fewer. |
+| 409 `confidential_refused`, naming the partition | The role or the key is outside the `aws` partition. |
+| 409 `confidential_refused`, naming STS or KMS | The operator's egress `ceiling` or `SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT` would block the guest's way to STS or KMS. See [Before you start](#before-you-start). |
+| In a cluster, every create or start fails with `the release of the sandbox's token` | The cluster version may be below 23, or the sandbox was placed before it reached 23. See [In a cluster](#in-a-cluster). |
 | 409 `confidential_refused: it cannot pause` | Use stop. |
 | 403 `refused: this confidential sandbox's profile is sealed` | The sandbox is `sealed`; the host cannot run commands in it or read its files. |
 | A create or start fails with `the release of the sandbox's token` | A server refused the guest's document. The audit log's `guest_attestation` record says which check. |
