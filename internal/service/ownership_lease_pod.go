@@ -110,10 +110,10 @@ func nextPodRead(sent, done time.Time, err error, every, retry time.Duration, ji
 }
 
 // runPodOwnershipReads is a pod-mode worker's read loop, in place of the
-// default install's timer: its first read at once (a restarted worker
-// grants its pods nothing before one, and would otherwise wait out a third
-// of a lease), then the cadence above until ctx ends. Its own goroutine,
-// off the boot path.
+// default install's timer: its first read as soon as the loop starts (a
+// restarted worker grants its pods nothing before one, and would otherwise
+// wait out a third of a lease), then the cadence above until ctx ends. Its
+// own goroutine, off the boot path.
 func (s *Service) runPodOwnershipReads(ctx context.Context) {
 	every, retry, timeout := podReadTimes(cluster.OwnershipLease(s.cfg))
 	t := time.NewTimer(0)
