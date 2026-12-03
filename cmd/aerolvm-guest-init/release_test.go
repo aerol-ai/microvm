@@ -178,6 +178,13 @@ func TestBuildDiskWithKMSRefuses(t *testing.T) {
 		{"the NSM gives no document", func(f *fakeSystem, _ *fakeAWS, _ *[]byte) {
 			f.nsmFn = nsmFail(f, "Attestation", nil, errorString("EIO"))
 		}, "attest for KMS: nsm: EIO"},
+		{"KMS gives no wrapped key", func(_ *fakeSystem, aws *fakeAWS, _ *[]byte) { aws.noBlob = true }, "no CiphertextBlob"},
+		{"the NSM's answer is not one", func(f *fakeSystem, _ *fakeAWS, _ *[]byte) {
+			f.nsmFn = nsmFail(f, "Attestation", []byte("not cbor"), nil)
+		}, "attest for KMS"},
+		{"the NSM's document is empty", func(f *fakeSystem, _ *fakeAWS, _ *[]byte) {
+			f.nsmFn = nsmFail(f, "Attestation", attestationAnswer(nil), nil)
+		}, "has no document"},
 		{"the NSM's document has no time", func(f *fakeSystem, _ *fakeAWS, _ *[]byte) {
 			f.nsmFn = nsmFail(f, "Attestation", attestationAnswer([]byte{0x84, 0x40, 0xA0, 0x41, 0xA0, 0x40}), nil)
 		}, "the NSM's time: the document's timestamp: no timestamp"},
@@ -310,6 +317,18 @@ func TestCBORSkip(t *testing.T) {
 		if err != nil || !bytes.Equal(rest, []byte{0x07}) {
 			t.Errorf("%s: rest % x, %v", name, rest, err)
 		}
+		// No cut of a whole item is one.
+		for n := range len(b) {
+			if _, err := cborSkip(b[:n], 0); err == nil {
+				t.Errorf("%s: a cut at %d was skipped", name, n)
+			}
+		}
+	}
+	if _, err := cborSkip([]byte{0xBF, 0x42, 0x01}, 0); err == nil {
+		t.Error("an indefinite map with a cut item was skipped")
+	}
+	if _, _, err := cborHeadOf(nil); err == nil {
+		t.Error("no bytes have a head")
 	}
 	for name, b := range map[string][]byte{
 		"empty":           nil,
@@ -327,5 +346,30 @@ func TestCBORSkip(t *testing.T) {
 	deep := bytes.Repeat([]byte{0x81}, cborMaxDepth+2)
 	if _, err := cborSkip(append(deep, 0x01), 0); err == nil {
 		t.Error("nesting past the bound was skipped")
+	}
+}
+
+// cborMapUint reads a map the NSM wrote. With the key last, every cut
+// that ends before the key's value does is refused, definite or
+// indefinite. (Only the indefinite map's closing break may be missing:
+// the value is read by then.)
+func TestCBORMapUintCuts(t *testing.T) {
+	entries := append(cborText(nil, "a"), 0x01)
+	entries = append(cborText(entries, "timestamp"), 0x19, 0x01, 0x00)
+	for name, m := range map[string][]byte{
+		"definite":   append([]byte{0xA2}, entries...),
+		"indefinite": append(append([]byte{0xBF}, entries...), 0xFF),
+	} {
+		if v, err := cborMapUint(m, "timestamp"); err != nil || v != 256 {
+			t.Fatalf("%s: %d, %v", name, v, err)
+		}
+		for n := range len(m) - 1 {
+			if v, err := cborMapUint(m[:n], "timestamp"); err == nil {
+				t.Errorf("%s: a cut at %d read %d", name, n, v)
+			}
+		}
+	}
+	if _, err := cborMapUint([]byte{0xB8}, "timestamp"); err == nil {
+		t.Error("a map with a cut head was read")
 	}
 }
