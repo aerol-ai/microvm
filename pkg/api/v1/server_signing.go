@@ -63,14 +63,51 @@ func (h *handlers) clusterInternalIdentityTokenSign(w http.ResponseWriter, r *ht
 	apihttp.WriteJSON(w, http.StatusOK, resp)
 }
 
+// clusterInternalGuestReleaseNonce makes the nonce a confidential guest of
+// the caller's sandbox attests on (confidential_release.go).
+func (h *handlers) clusterInternalGuestReleaseNonce(w http.ResponseWriter, r *http.Request) {
+	var req cluster.GuestReleaseNonceRequest
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	peerID, leaf := internalPeer(r)
+	server := cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf) == cluster.JoinRoleServer
+	resp, err := h.deps.Service.GuestReleaseNonceFor(r.Context(), peerID, server, req)
+	if err != nil {
+		apihttp.WriteError(w, signStatus(err), err.Error())
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, resp)
+}
+
+// clusterInternalGuestRelease checks a confidential guest's attestation and
+// answers with the sandbox's token sealed to the guest's key.
+func (h *handlers) clusterInternalGuestRelease(w http.ResponseWriter, r *http.Request) {
+	var req cluster.GuestReleaseRequest
+	if err := apihttp.DecodeJSON(w, r, &req); err != nil {
+		apihttp.WriteError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	peerID, leaf := internalPeer(r)
+	server := cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf) == cluster.JoinRoleServer
+	resp, err := h.deps.Service.ReleaseGuestTokenFor(r.Context(), peerID, server, req)
+	if err != nil {
+		apihttp.WriteError(w, signStatus(err), err.Error())
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, resp)
+}
+
 // signStatus maps a refused signature: 403 for a node that does not own the
 // sandbox, 404 for a sandbox that is gone, 400 for claims this server would
 // not give, 503 for anything a retry on another server may fix.
 func signStatus(err error) int {
 	switch {
-	case errors.Is(err, service.ErrSignNotOwner):
+	case errors.Is(err, service.ErrSignNotOwner), errors.Is(err, service.ErrGuestReleaseRefused):
 		return http.StatusForbidden
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, service.ErrIdentityNotOnSandbox), errors.Is(err, service.ErrIdentityDisabled):
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, service.ErrIdentityNotOnSandbox), errors.Is(err, service.ErrIdentityDisabled),
+		errors.Is(err, service.ErrConfidentialReleaseOff):
 		return http.StatusNotFound
 	case errors.Is(err, service.ErrIdentityRoleRemoved):
 		return http.StatusGone

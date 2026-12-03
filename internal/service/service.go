@@ -566,6 +566,9 @@ type Service struct {
 	// identity is the cloud-identity issuer state: signing keys, the lazy
 	// bootstrap latch and in-flight token pushes (identity.go).
 	identity identityState
+	// guestRelease is the confidential guests' releases
+	// (confidential_release.go).
+	guestRelease guestReleaseState
 	// serverSigning is this node's view of the signing only servers do:
 	// a server's opened seed and keys, a worker's mirror of the public
 	// keys (server_signing.go).

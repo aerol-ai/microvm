@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -104,21 +104,12 @@ const (
 	guestInitMaxLine = 64 << 10
 )
 
-// The measured guest's published PCRs (packaging/guest-initrd/nitro.env,
-// NITRO_GUEST_PCR{0,1,2,6}_X86_64): every confidential VM boots that EIF
-// as it is, so its document must carry exactly these. They are compiled
-// in, not read from a file next to the EIF, so the node's files cannot
-// change what a boot is checked against. integration-tests/safety keeps
-// them equal to the pins (TestDriverPinsTheGuestPCRs).
-const (
-	guestPCR0 = "7bf20c98ca57bde3557ff5e90c86aff5c92aa258f9f9d11c46db7f673241a4bb443d3a1adb10a1b1e6935e072d2a09c7"
-	guestPCR1 = "8da12e8e30a420e106563a791584b528c39b9b53e3b35de7c8a933ea28298e7eaaff316c786eda17ed177769f4903eb3"
-	guestPCR2 = "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a"
-	guestPCR6 = "13f870667ede4bfea31f2e2b37cd3ca503dcf02ce74453a3aa55fcaad2a440883c63bdd288165a6bd3a546390c15f99c"
-)
-
-// publishedGuestPCRs are the pins by PCR index.
-var publishedGuestPCRs = map[int]string{0: guestPCR0, 1: guestPCR1, 2: guestPCR2, 6: guestPCR6}
+// publishedGuestPCRs are the measured guest's published PCR0-2 and PCR6
+// (pkg/confidential, which integration-tests/safety keeps equal to
+// packaging/guest-initrd/nitro.env): every confidential VM boots that EIF
+// as it is, so its document must carry exactly these. Compiled in, so a
+// node's files cannot change what a boot is checked against.
+var publishedGuestPCRs = confidential.PublishedPCRs()
 
 // guestAttestPolicy is what a measured boot's document is checked against,
 // besides the sandbox's own PCR16-18. Its zero value is production: AWS's
@@ -145,16 +136,16 @@ func (d *Driver) SetGuestAttestationRecorder(r GuestAttestationRecorder) {
 	d.attestRecorder = r
 }
 
-// The texts measured into PCR16, PCR17 and PCR18, the same as the init's
-// (cmd/aerolvm-guest-init boot.go; integration-tests/safety keeps the two in
-// step). Each PCR holds SHA-384(48 zero bytes || SHA-384(text)). PCR16 names
-// the digest the create named and the SHA-256 of the agent on the image
-// drive; "disk=guest-verified" says the guest checked and unpacked the
-// image itself, onto a disk it encrypted.
+// The texts measured into PCR16, PCR17 and PCR18 (pkg/confidential, the
+// same as the init's: integration-tests/safety keeps the two in step). Each
+// PCR holds SHA-384(48 zero bytes || SHA-384(text)). PCR16 names the digest
+// the create named and the SHA-256 of the agent on the image drive;
+// "disk=guest-verified" says the guest checked and unpacked the image
+// itself, onto a disk it encrypted.
 const (
-	guestImageMeasure   = "aerolvm-image/2 disk=guest-verified digest=%s agent=%s"
-	guestProfileMeasure = "aerolvm-profile/1 name=%s"
-	guestSandboxMeasure = "aerolvm-sandbox/1 id=%s owner=%s"
+	guestImageMeasure   = confidential.ImageMeasure
+	guestProfileMeasure = confidential.ProfileMeasure
+	guestSandboxMeasure = confidential.SandboxMeasure
 )
 
 // confidential reports a Nitro node in confidential mode: its VMs boot the
@@ -231,17 +222,11 @@ func (m guestMeasure) pcrs() [3]string {
 }
 
 // measurePCR is a PCR measured once with text, in hex.
-func measurePCR(text string) string {
-	return hex.EncodeToString(measuredPCR(text))
-}
+func measurePCR(text string) string { return confidential.MeasuredPCRHex(text) }
 
 // measuredPCR is a PCR measured once with text: SHA-384(48 zero bytes ||
 // SHA-384(text)).
-func measuredPCR(text string) []byte {
-	inner := sha512.Sum384([]byte(text))
-	outer := sha512.Sum384(append(make([]byte, sha512.Size384), inner[:]...))
-	return outer[:]
-}
+func measuredPCR(text string) []byte { return confidential.MeasuredPCR(text) }
 
 // guestBootConfig is the BOOT line's JSON (cmd/aerolvm-guest-init boot.go
 // bootConfig): the measure, the network, the two drives, the agent's

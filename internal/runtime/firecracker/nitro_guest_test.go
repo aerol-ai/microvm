@@ -21,6 +21,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -405,7 +406,7 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 	got := f.driver.attestRecorder.(*attestRecorder).results()
 	if len(got) != 1 || got[0] != (sbruntime.GuestAttestation{
 		SandboxID: "sb-conf", Owner: "team:acme", Verified: true, Check: "verified",
-		PCR0: guestPCR0, PCR16: wantPCR(imageText(testDigest)), PCR17: wantPCR("aerolvm-profile/1 name=open"),
+		PCR0: confidential.PCR0, PCR16: wantPCR(imageText(testDigest)), PCR17: wantPCR("aerolvm-profile/1 name=open"),
 		PCR18: wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme"), DocumentSHA256: att.DocumentSHA256, Nonce: att.Nonce,
 	}) {
 		t.Fatalf("recorded %+v", got)
@@ -481,7 +482,7 @@ func TestCreate_NitroConfidentialRefusesABadDocument(t *testing.T) {
 		{"an old document", &fakeInit{docEdit: func(d *nat.Doc) { d.Timestamp = d.Timestamp.Add(-10 * time.Minute) }}, nitroattest.CheckTimestamp},
 		{"digest SHA256", &fakeInit{docEdit: func(d *nat.Doc) { d.Digest = "SHA256" }}, nitroattest.CheckDigest},
 		{"another root", &fakeInit{nsm: func(nonce []byte) []byte {
-			return nat.NSMAnswer(other.Sign(&testing.T{}, nat.Doc{Timestamp: time.Now(), Nonce: nonce, PCRs: map[int][]byte{0: hexBytes(guestPCR0)}}))
+			return nat.NSMAnswer(other.Sign(&testing.T{}, nat.Doc{Timestamp: time.Now(), Nonce: nonce, PCRs: map[int][]byte{0: hexBytes(confidential.PCR0)}}))
 		}}, nitroattest.CheckRoot},
 		{"the NSM's error", &fakeInit{nsm: func([]byte) []byte { return nat.NSMError("InvalidArgument") }}, nitroattest.CheckNSMError},
 		{"not an NSM answer", &fakeInit{nsm: func([]byte) []byte { return []byte("cbor document") }}, nitroattest.CheckMalformed},
@@ -577,7 +578,7 @@ func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
 	}
 	// And with the pins of another guest.
 	d.guestAttest.now = func() time.Time { return at }
-	d.guestAttest.pcrs = map[int]string{0: guestPCR1}
+	d.guestAttest.pcrs = map[int]string{0: confidential.PCR1}
 	if err := attempt(); nitroattest.CheckOf(err) != nitroattest.CheckPCR {
 		t.Fatalf("bootMeasuredGuest against other pins = %v", err)
 	}
@@ -596,7 +597,7 @@ func TestGuestAttestPolicyDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.RootSHA256 != "" || len(w.PCRs) != 7 || hex.EncodeToString(w.PCRs[0]) != guestPCR0 || hex.EncodeToString(w.PCRs[6]) != guestPCR6 ||
+	if w.RootSHA256 != "" || len(w.PCRs) != 7 || hex.EncodeToString(w.PCRs[0]) != confidential.PCR0 || hex.EncodeToString(w.PCRs[6]) != confidential.PCR6 ||
 		hex.EncodeToString(w.PCRs[18]) != m.pcrs()[2] || !w.NotBefore.Equal(now.Add(-2*time.Minute)) || !w.NotAfter.Equal(now.Add(time.Second+2*time.Minute)) {
 		t.Fatalf("want %+v", w)
 	}
