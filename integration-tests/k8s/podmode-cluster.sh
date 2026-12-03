@@ -12,11 +12,15 @@
 # The steps (each prints PASS or FAIL):
 #   - the install: at least two workers Serving, in two zones, each a
 #     pod-mode worker (no runtime container) in a namespace that enforces
-#     Pod Security restricted, and the cell's CA in the sandbox namespace;
+#     Pod Security restricted, reporting its pool's quota as its capacity
+#     with the machine floors off, and the cell's CA in the sandbox
+#     namespace;
 #   - a gateway per worker: a sandbox on each worker resolves names and
 #     goes out through that worker's own egress gateway, at the worker
 #     pod's address (its pod's DNS server and proxy), and its pod stays in
 #     its worker's zone; an allowed host answers, another is refused (403);
+#     another worker's gateway does not answer it at all (its gateway
+#     policy, made by the operator);
 #   - failover behind the fence (plan D17): a failover.policy=recreate
 #     sandbox on worker A and an unfenced one beside it; A's pod is deleted
 #     (lost); the fenced sandbox's old pod ends by its lease, and its new
@@ -26,11 +30,18 @@
 #     sandbox's pod is deleted by the operator;
 #   - drain: the worker that now holds the fenced sandbox is decommissioned
 #     (aerolvm.io/decommission); the sandbox moves to another worker, its
-#     new pod made only after the old one is gone, and its rules hold.
+#     new pod made only after the old one is gone, and its rules hold;
+#   - a cut-off worker is not swept: a worker whose pod is still there but
+#     cut off from the network (a deny-all NetworkPolicy on its pod) keeps
+#     its sandbox pods; the operator sweeps only a worker gone for good.
 # AEROL_PODCLUSTER_KEEP=1 keeps the sandboxes for a look afterwards. Exits 0
-# when every step passed. It refuses any cluster but a local kind one.
+# only when every step passed; a step that cannot run is a FAIL, and the
+# script stopping early is one too. It refuses any cluster but a local kind
+# one.
 # shellcheck disable=SC2319
-set -euo pipefail
+# No errexit: each check is "[[ test ]]; step name $?", and under bash 5 a
+# failed [[ ]] would end the script before step could print FAIL.
+set -uo pipefail
 cluster="${AEROL_KIND_CLUSTER:-aerolvm-podcluster}"
 kc="${KUBECONFIG:?set KUBECONFIG to the kubeconfig file of the kind cluster}"
 ns="${AEROL_NAMESPACE:-aerolvm-system}"
@@ -40,6 +51,10 @@ image="${AEROL_PODCLUSTER_IMAGE:-curlimages/curl:8.11.1}"
 allowed_host="${AEROL_PODCLUSTER_ALLOWED_HOST:-example.com}"
 blocked_host="${AEROL_PODCLUSTER_BLOCKED_HOST:-example.org}"
 port="${AEROL_PODCLUSTER_PORT:-31221}"
+# What each worker reports as its capacity: its pool's quota
+# (scripts/k8s-dev.sh: cpu 2, memoryGiB 4).
+quota="${AEROL_PODCLUSTER_QUOTA:-quota=true cpu_cores=2 memory_mb=4096 memory_floor=off disk_floor=off}"
+partition=podcluster-partition
 
 if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
   echo "podmode-cluster.sh: no kind cluster named $cluster; it runs only on a local kind cluster" >&2
@@ -54,6 +69,12 @@ pf=""
 made=()
 # shellcheck disable=SC2329 # called from the EXIT trap below
 cleanup() {
+  local rc=$?
+  if [[ "$rc" != 0 && "$failed" == 0 ]]; then
+    echo "FAIL the script stopped early (exit $rc)"
+    failed=1
+  fi
+  k -n "$wns" delete networkpolicy "$partition" --ignore-not-found >/dev/null 2>&1 || true
   if [[ "${AEROL_PODCLUSTER_KEEP:-}" != 1 && -n "$pf" ]]; then
     for id in "${made[@]+"${made[@]}"}"; do
       curl -s --max-time 60 -o /dev/null -H "$auth" -X DELETE "$api/sandboxes/$id" || true
@@ -61,6 +82,7 @@ cleanup() {
   fi
   [[ -n "$pf" ]] && kill "$pf" 2>/dev/null || true
   echo "== podmode-cluster.sh: $([[ "$failed" == 0 ]] && echo 'all steps passed' || echo 'some steps FAILED')"
+  exit "$failed"
 }
 trap cleanup EXIT
 
@@ -87,13 +109,18 @@ for n in json.load(sys.stdin)["items"]:
 workers="$(serving_workers)"
 zones="$(awk '{print $2}' <<<"$workers" | sort -u | wc -l | tr -d ' ')"
 [[ "$(wc -l <<<"$workers" | tr -d ' ')" -ge 2 && "$zones" -ge 2 ]]; step "two or more workers Serving, in $zones zones" $? "$workers"
-set +e
 bad=""
 while read -r name _ _; do
   cs="$(k -n "$wns" get pod "$name" -o jsonpath='{.spec.containers[*].name}')"
   [[ "$cs" == "agent egress" ]] || bad="$bad $name:[$cs]"
 done <<<"$workers"
 [[ -z "$bad" ]]; step "each worker pod is a pod-mode worker: sandboxd and its egress gateway, no runtime container" $? "$bad"
+bad=""
+while read -r name _ _; do
+  line="$(k -n "$wns" logs "$name" -c agent 2>/dev/null | grep -m1 'pod mode: capacity is what the worker may place')"
+  [[ "$line" == *"$quota"* ]] || bad="$bad $name:[${line:-no capacity line}]"
+done <<<"$workers"
+[[ -z "$bad" ]]; step "each worker reports its pool's quota as its capacity, machine floors off ($quota)" $? "$bad"
 enforce="$(k get namespace "$wns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
 [[ "$enforce" == restricted ]]; step "the worker namespace enforces Pod Security restricted" $? "$enforce"
 ca="$(k -n "$sns" get configmap aerolvm-worker-ca -o jsonpath='{.data.ca\.crt}' 2>/dev/null)"
@@ -150,8 +177,10 @@ rules='"network_allow_out":["'"$allowed_host"'"]'
 body() { echo '{"image":"'"$image"'","runtime":"docker","cpu":0.25,"memory_mb":128,"container_command":["sleep","36000"],'"$rules$1"'}'; }
 
 echo "== a gateway per worker"
+first_id="" first_ip="" other_ip=""
 while read -r name zone wip; do
   create "$(body ',"placement":{"zone":"'"$zone"'"}')"
+  if [[ -z "$first_id" ]]; then first_id="$id" first_ip="$wip"; elif [[ -z "$other_ip" ]]; then other_ip="$wip"; fi
   read -r pod owner _ _ <<<"$(pod_of "$id")"
   [[ "$owner" == "$name" ]]; step "a sandbox placed in $zone runs on worker $name ($id)" $? "$out / owner $owner"
   aff="$(k -n "$sns" get pod "$pod" -o jsonpath='{.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]}')"
@@ -159,6 +188,16 @@ while read -r name zone wip; do
   [[ "$aff" == "$zone" && "$node_zone" == "$zone" ]]; step "its pod is pinned to and runs in its worker's zone ($aff, on a $node_zone machine)" $? "$aff $node_zone"
   egress_check "$id" "$wip" "worker $name"
 done <<<"$workers"
+# Its own worker's proxy, named by hand, answers; another worker's does not
+# answer at all: the sandbox pod's gateway policy reaches its worker only.
+out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
+grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
+out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
+[[ "$out" == *"rc=28"* || "$out" == *"rc=7"* ]] && [[ "$out" != *"code=200"* ]]
+step "the same sandbox cannot reach another worker's proxy ($other_ip)" $? "$out"
+out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
+[[ "$out" == *"rc=28"* || "$out" == *"rc=7"* ]]
+step "nor another worker's DNS port ($other_ip:53, TCP)" $? "$out"
 
 echo "== failover behind the fence (plan D17)"
 read -r wa za _ <<<"$(head -1 <<<"$workers")"
@@ -183,16 +222,26 @@ echo "   losing worker $wa (its pod deleted past the delete guard)"
 k -n "$wns" annotate pod "$wa" aerolvm.io/force-delete=true --overwrite >/dev/null
 t_lost=$(now_ms)
 k -n "$wns" delete pod "$wa" --wait=false >/dev/null
-# The old pod ends by its own lease once nobody renews it; its node is
-# fine, so the kubelet reports it ended.
+# The old pod ends by its own lease once nobody renews it: toolboxd exits
+# 75 with an "aerolvm: ..." termination message, and the pod is Failed.
+# Seen while the pod is still there: a pod that is just gone proves
+# nothing about how it ended.
 ended=""
-for _ in $(seq 1 120); do
-  ended="$(k -n "$sns" get pod "$fpod" -o jsonpath='{.status.phase}' 2>/dev/null || echo gone)"
-  [[ "$ended" == Succeeded || "$ended" == Failed || "$ended" == gone ]] && break
-  sleep 1
+for _ in $(seq 1 240); do
+  ended="$(k -n "$sns" get pod "$fpod" -o json 2>/dev/null | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+for c in p["status"].get("containerStatuses", []):
+    t = c.get("state", {}).get("terminated")
+    if t:
+        print(p["status"].get("phase", ""), t.get("exitCode"), (t.get("message") or "").splitlines()[0][:80] if t.get("message") else "")
+        break' 2>/dev/null)"
+  [[ -n "$ended" ]] && break
+  k -n "$sns" get pod "$fpod" >/dev/null 2>&1 || { ended="gone before it was seen ending"; break; }
+  sleep 0.5
 done
 t_ended=$(now_ms)
-[[ "$ended" == Succeeded || "$ended" == Failed || "$ended" == gone ]]
+[[ "$ended" == "Failed 75 aerolvm:"* ]]
 step "the fenced sandbox's old pod ends by its lease, $(( (t_ended - t_lost) / 1000 )) s after its worker went ($ended)" $? "$ended"
 # The new pod: same name, another worker, made only once the old one (by
 # UID) is gone.
@@ -259,5 +308,38 @@ step "drain: worker $fowner's fenced sandbox moves to $moved_owner, $(( ($(now_m
 mip="$(k -n "$wns" get pod "$moved_owner" -o jsonpath='{.status.podIP}')"
 for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
 egress_check "$fid" "$mip" "after the drain, on $moved_owner"
+
+echo "== a cut-off worker is not swept"
+# A worker whose pod is still there, cut off from the network: gossip sees
+# it gone, but it has not left the cluster for good, so the operator must
+# keep its sandbox pods.
+read -r pw pz _ <<<"$(serving_workers | grep -v "^$moved_owner " | head -1)"
+create "$(body ',"placement":{"zone":"'"$pz"'"}')"
+pid="$id"
+read -r _ powner puid _ <<<"$(pod_of "$pid")"
+[[ -n "$pw" && "$powner" == "$pw" ]]; step "an unfenced sandbox on worker $pw ($pid)" $? "$out / owner $powner"
+k -n "$wns" apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: $partition, namespace: $wns}
+spec:
+  podSelector: {matchLabels: {aerolvm.io/node: "$pw"}}
+  policyTypes: [Ingress, Egress]
+EOF
+t_cut=$(now_ms)
+seen=""
+for _ in $(seq 1 60); do
+  seen="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null)"
+  [[ "$seen" != Serving ]] && break
+  sleep 2
+done
+[[ -n "$seen" && "$seen" != Serving ]]; step "the cut-off worker $pw is seen as not serving ($seen)" $? "$seen"
+# Five leases and more: long past the point a lost worker's sweep runs.
+while (( $(now_ms) - t_cut < 90000 )); do sleep 5; done
+state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
+read -r _ _ uid_now _ <<<"$(pod_of "$pid")"
+[[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]
+step "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" $? "state $state uid ${uid_now:-gone}"
+k -n "$wns" delete networkpolicy "$partition" >/dev/null
 
 [[ "$failed" == 0 ]]
