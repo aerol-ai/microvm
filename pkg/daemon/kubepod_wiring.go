@@ -10,6 +10,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/runtime/kubepod"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 )
 
 // Seams for tests: the in-cluster API client, the driver's constructor,
@@ -34,9 +35,13 @@ var (
 // create, a start or a boot restart before it is refused, not run. Nil, and
 // nothing done, for every other engine.
 //
+// With SB_KUBEPOD_POOL_ENABLED it starts the warm pool too
+// (kubepod_warm_wiring.go). With it on or off, a sweep removes the parked
+// pods no process holds: an earlier sandboxd's, found by their label.
+//
 // Boot cost: no API call here. The client reads the pod's service-account
 // files; the first watch list runs in the background.
-func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, svc *service.Service) (*kubepod.Driver, error) {
+func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, svc *service.Service, admitter *capacity.Admitter) (*kubepod.Driver, error) {
 	if !cfg.PodMode() {
 		return nil, nil
 	}
@@ -92,6 +97,11 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 	}
 	go d.RunWatch(ctx)
 	go d.RunLease(ctx)
+	sweepEvery := parkedSweepEvery
+	if wireKubepodWarmPool(ctx, cfg, logger, d, svc, admitter) != nil {
+		sweepEvery = cfg.Kubepod.Pool.RefillInterval
+	}
+	go d.RunParkedSweep(ctx, sweepEvery)
 	logger.Info("pod mode: each sandbox is a Kubernetes pod",
 		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease, "egress_gateway", k.EgressService)
 	return d, nil

@@ -106,7 +106,7 @@ func TestWireKubepod(t *testing.T) {
 	t.Run("every other engine: nothing", func(t *testing.T) {
 		got := withSeams(t, func() (*kubepod.Client, error) { t.Fatal("an API client was made"); return nil, nil })
 		for _, engine := range []string{models.ContainerEngineDocker, models.ContainerEngineContainerd, ""} {
-			d, err := wireKubepod(context.Background(), config.Config{ContainerEngine: engine}, logger, nil)
+			d, err := wireKubepod(context.Background(), config.Config{ContainerEngine: engine}, logger, nil, nil)
 			if d != nil || err != nil || got.Namespace != "" {
 				t.Fatalf("engine %q: %v, %v", engine, d, err)
 			}
@@ -125,7 +125,7 @@ func TestWireKubepod(t *testing.T) {
 			svc := newTestServiceForWiring(t, cfg)
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			d, err := wireKubepod(ctx, cfg, logger, svc)
+			d, err := wireKubepod(ctx, cfg, logger, svc, nil)
 			if err != nil || d == nil {
 				t.Fatalf("wireKubepod = %v, %v", d, err)
 			}
@@ -162,7 +162,7 @@ func TestWireKubepod(t *testing.T) {
 		cfg.Kubepod.EgressEnforced = true
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		d, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg))
+		d, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg), nil)
 		if err != nil || d == nil {
 			t.Fatalf("wireKubepod = %v, %v", d, err)
 		}
@@ -179,7 +179,7 @@ func TestWireKubepod(t *testing.T) {
 		cfg := podModeConfig(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		d, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg))
+		d, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg), nil)
 		if err != nil || got.Egress != nil || d.NetRulesEnabled() {
 			t.Fatalf("wireKubepod = %v, egress %+v", err, got.Egress)
 		}
@@ -188,17 +188,17 @@ func TestWireKubepod(t *testing.T) {
 	t.Run("refusals", func(t *testing.T) {
 		withSeams(t, func() (*kubepod.Client, error) { return nil, errors.New("not in a pod") })
 		cfg := podModeConfig(t)
-		if _, err := wireKubepod(context.Background(), cfg, logger, nil); err == nil || !strings.Contains(err.Error(), "not in a pod") {
+		if _, err := wireKubepod(context.Background(), cfg, logger, nil, nil); err == nil || !strings.Contains(err.Error(), "not in a pod") {
 			t.Fatalf("no API client = %v", err)
 		}
 		cfg.Kubepod.ClientCertFile = filepath.Join(t.TempDir(), "missing.crt")
-		if _, err := wireKubepod(context.Background(), cfg, logger, nil); err == nil || !strings.Contains(err.Error(), "certificate") {
+		if _, err := wireKubepod(context.Background(), cfg, logger, nil, nil); err == nil || !strings.Contains(err.Error(), "certificate") {
 			t.Fatalf("no certificate = %v", err)
 		}
 		withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
 		cfg = podModeConfig(t)
 		cfg.Kubepod.Namespace = "Not_A_Namespace"
-		if _, err := wireKubepod(context.Background(), cfg, logger, newTestServiceForWiring(t, cfg)); err == nil || !strings.Contains(err.Error(), "namespace") {
+		if _, err := wireKubepod(context.Background(), cfg, logger, newTestServiceForWiring(t, cfg), nil); err == nil || !strings.Contains(err.Error(), "namespace") {
 			t.Fatalf("a bad namespace = %v", err)
 		}
 	})
