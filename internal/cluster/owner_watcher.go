@@ -485,6 +485,11 @@ func (c *Cluster) selectRecreationTargetWhere(p Placement, avoidZone string, acc
 			}
 			labelMatched = true
 		}
+		// A sandbox whose create asked for a confidential one is rebuilt
+		// only where its guest is confidential too (placementFilter.scan).
+		if req.NeedsConfidential && !confidentialFits(req, m) {
+			continue
+		}
 		if _, skip := excluded[m.NodeID]; skip {
 			continue
 		}

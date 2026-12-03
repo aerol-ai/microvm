@@ -74,6 +74,10 @@ func capacityRequestFromSpec(spec *models.CreateSandboxRequest) capacity.Request
 	// WASM and isolate filter in their own mediators, which an older peer
 	// lacks: it would store the policy and ignore it (review finding 10).
 	out.NeedsMediatedEgress = models.RuntimeMediatesEgress(runtimeName) && models.CreateHasEgress(spec)
+	// A create that asked for a confidential sandbox goes only to a node
+	// that runs confidential guests, and so does its recreate: the field
+	// rides the replicated spec.
+	out.NeedsConfidential, out.ConfidentialProfile = spec.ConfidentialPlacement()
 	if spec.GPUs != nil {
 		want := spec.GPUs.Count
 		if want <= 0 {
@@ -166,7 +170,7 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 	r := f.scan(all)
 	if len(r.candidates) == 0 {
 		recordSchedulerDecision("no_target", 0, r.rejects)
-		return PlacementTarget{}, nil, noPlacementTargetError(req, r.requiredReachable, r.labelMatched, r.rejects["egress_gateway"] > 0, r.full)
+		return PlacementTarget{}, nil, noPlacementTargetError(req, r)
 	}
 	return c.choosePlacement(f, opts, r)
 }
@@ -238,6 +242,30 @@ type candidateScan struct {
 	// is unsatisfiable (409), not a capacity wait (503): no amount of waiting
 	// gives a node a label its operator did not set.
 	labelMatched bool
+	// confidentialSeen records that some live, role-eligible worker runs
+	// confidential guests on a build that takes the create field, and
+	// confidentialMatched that one runs the profile asked for. Without a
+	// match a confidential create is refused (409 confidential_unavailable),
+	// and the two say what is missing.
+	confidentialSeen    bool
+	confidentialMatched bool
+}
+
+// confidentialFits reports whether m can take a create with the
+// confidential field. No unknown-allow rule: a node that omits the
+// profile (an older build) would drop the field.
+func confidentialFits(req capacity.Request, m Member) bool {
+	return models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile)
+}
+
+// noteConfidential records what m says for a confidential create.
+func (r *candidateScan) noteConfidential(req capacity.Request, m Member) {
+	if m.Capacity.ConfidentialProfile != "" {
+		r.confidentialSeen = true
+	}
+	if confidentialFits(req, m) {
+		r.confidentialMatched = true
+	}
 }
 
 // scan judges members against the request: every hard rule, then room.
@@ -274,6 +302,11 @@ func (f placementFilter) scan(members []Member) candidateScan {
 			if len(f.req.Labels) > 0 && hasCapacitySnapshot(m.Capacity) && models.LabelsSatisfy(m.Capacity.Labels, f.req.Labels) {
 				r.labelMatched = true
 			}
+			// The same for a confidential node: a heartbeat wait, not a
+			// refusal.
+			if f.req.NeedsConfidential && hasCapacitySnapshot(m.Capacity) {
+				r.noteConfidential(f.req, m)
+			}
 			r.rejects["capacity_heartbeat"]++
 			continue
 		}
@@ -289,6 +322,16 @@ func (f placementFilter) scan(members []Member) candidateScan {
 				continue
 			}
 			r.labelMatched = true
+		}
+		// A confidential create, like a rule, filters before drain and room,
+		// so an empty set tells "no node runs confidential guests" (409)
+		// from "the ones that do are busy" (503).
+		if f.req.NeedsConfidential {
+			r.noteConfidential(f.req, m)
+			if !confidentialFits(f.req, m) {
+				r.rejects["confidential"]++
+				continue
+			}
 		}
 		if f.denied[m.NodeID] {
 			r.rejects["denied"]++
@@ -1031,20 +1074,28 @@ var _ = func() error {
 // as ErrPlacementUnsatisfiable naming the rule: a 409, because waiting does
 // not change a node's labels, and never a fallback to an unlabelled node.
 //
+// A confidential create that no live worker can take (none runs
+// confidential guests on a build that takes the field, or none runs the
+// profile) fails the same way, as ErrConfidentialUnavailable naming what is
+// missing: never a fallback to an ordinary node.
+//
 // Otherwise, when a worker that could run the request was turned away only
 // for room (full), the cluster is at capacity: ErrClusterAtCapacity says so,
 // and stays an ErrNoPlacementTarget for every existing 503 mapping.
-func noPlacementTargetError(req capacity.Request, requiredReachable, labelMatched, gatewayRejected, full bool) error {
-	if req.RequiredNodeID != "" && !requiredReachable {
+func noPlacementTargetError(req capacity.Request, r candidateScan) error {
+	if req.RequiredNodeID != "" && !r.requiredReachable {
 		return fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, req.RequiredNodeID)
 	}
-	if len(req.Labels) > 0 && !labelMatched {
+	if len(req.Labels) > 0 && !r.labelMatched {
 		return models.PlacementUnsatisfiableError(req.Labels)
 	}
-	if req.NeedsEgressGateway && gatewayRejected {
+	if req.NeedsConfidential && !r.confidentialMatched {
+		return models.ConfidentialUnavailableError(req.ConfidentialProfile, r.confidentialSeen)
+	}
+	if req.NeedsEgressGateway && r.rejects["egress_gateway"] > 0 {
 		return ErrNoEgressGatewayTarget
 	}
-	if full {
+	if r.full {
 		return ErrClusterAtCapacity
 	}
 	return ErrNoPlacementTarget
