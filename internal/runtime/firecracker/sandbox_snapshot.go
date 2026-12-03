@@ -57,9 +57,10 @@ type sandboxSnapshotManifest struct {
 	// in manifests written before it, and when the stop could not read
 	// it: Start then leaves the MAC to the kernel, as before.
 	HostMAC string `json:"host_mac,omitempty"`
-	// GuestMeasure is what a confidential Nitro VM measured into PCR16-18
-	// (nitro_guest.go): its Start measures the same. Absent for any other
-	// VM.
+	// GuestMeasure is what a confidential Nitro VM measured into PCR16-19
+	// (nitro_guest.go), with the disk key KMS wrapped at its first boot
+	// (ciphertext only): its Start measures the same and asks KMS to
+	// unwrap that key. Absent for any other VM.
 	GuestMeasure *guestMeasure `json:"guest_measure,omitempty"`
 }
 

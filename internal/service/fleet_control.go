@@ -52,7 +52,7 @@ func (s *Service) StopByOwner(ctx context.Context, ownerRef string) error {
 		if sb == nil || (sb.Status != models.SandboxStatusStarted && !restartPending(sb)) {
 			continue
 		}
-		if s.isConfidentialSandbox(sb) {
+		if s.confidentialStopsOff(sb) {
 			confidential++
 			continue
 		}

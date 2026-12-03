@@ -174,6 +174,11 @@ func (s *Service) pushIdentityTokenByID(ctx context.Context, id, why string) (do
 	if err != nil {
 		return false, err
 	}
+	if s.isConfidentialSandbox(sb) {
+		// Never in the clear: a confidential guest's token is sealed to
+		// its attested key (confidential_release.go).
+		return true, nil
+	}
 	if sb.Status != models.SandboxStatusStarted || sb.ContainerIP == "" {
 		// Not up yet right after a create (wait for it), or stopped (the
 		// next start pushes).
@@ -434,7 +439,7 @@ func (s *Service) refreshOne(ctx context.Context, row store.SandboxIdentity) boo
 	}
 	defer s.identity.inflight.Delete(row.SandboxID)
 	sb, err := s.store.Get(ctx, row.SandboxID)
-	if err != nil || sb.Status != models.SandboxStatusStarted {
+	if err != nil || sb.Status != models.SandboxStatusStarted || s.isConfidentialSandbox(sb) {
 		return false
 	}
 	if err := s.pushIdentityToken(ctx, sb, row, identityPushRefresh); err != nil {

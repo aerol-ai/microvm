@@ -51,8 +51,8 @@ func (s *Service) PauseSandbox(ctx context.Context, id string) (*models.Sandbox,
 		}
 		return sandbox, nil
 	case models.SandboxStatusStarted:
-		if s.isConfidentialSandbox(sandbox) {
-			return nil, errConfidentialStopStart
+		if err := s.refuseConfidentialPause(sandbox); err != nil {
+			return nil, err
 		}
 		return s.stopSandboxLocked(ctx, id, stopModeManual, defaultStopReason(stopModeManual))
 	default:
@@ -79,7 +79,7 @@ func (s *Service) ResumeSandbox(ctx context.Context, id string) (*models.Sandbox
 	case models.SandboxStatusStarted:
 		return sandbox, nil
 	case models.SandboxStatusStopped:
-		if s.isConfidentialSandbox(sandbox) {
+		if s.confidentialStopsOff(sandbox) {
 			return nil, errConfidentialStopStart
 		}
 		return s.startSandboxLocked(ctx, id, startRequested)

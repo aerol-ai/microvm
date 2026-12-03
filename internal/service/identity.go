@@ -632,6 +632,12 @@ func (s *Service) prepareCreateIdentity(ctx context.Context, req *models.CreateS
 			return err
 		}
 	}
+	// A confidential guest takes no env from the host (confidential.go
+	// decides whether it takes the identity at all): what its role is, the
+	// guest knows from what it measured into PCR19.
+	if models.IsFirecracker(runtimeName) && s.firecrackerConfidential() {
+		return nil
+	}
 	env := idr.Env()
 	if req.Env == nil {
 		req.Env = make(map[string]string, len(env))
