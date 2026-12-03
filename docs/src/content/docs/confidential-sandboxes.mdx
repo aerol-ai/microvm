@@ -87,7 +87,7 @@ Give that role this trust policy:
 
 ## Step 2: write the key policy
 
-Use a KMS key that holds only confidential sandboxes' disk keys. Add these three statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names. The other two refuse, to everyone, every call that could hand out the key's material, unless it carries an attestation document of AerolVM's guest image:
+Use a KMS key that holds only confidential sandboxes' disk keys. Add these five statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names. The other four refuse, to everyone, every call that could hand out the key's material, unless it carries an attestation document with those same three PCR values:
 
 ```json
 [
@@ -128,16 +128,40 @@ Use a KMS key that holds only confidential sandboxes' disk keys. Add these three
     "Condition": {
       "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>" }
     }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialUnlessSealed",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3" }
+    }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialForAnotherRoleOrIssuer",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR19": "<your PCR19, see below>" }
+    }
   }
 ]
 ```
 
-The two `Deny` statements matter because the first statement is not the only way to the key. Your account's admin statement lets IAM policies grant the key too, and a grant can name another principal. An explicit `Deny` in the key policy overrides every `Allow`, from this policy, an IAM policy or a grant. These two refuse the calls listed below, to every principal, when:
+The four `Deny` statements matter because the first statement is not the only way to the key. Your account's admin statement lets IAM policies grant the key too, and a grant can name another principal. An explicit `Deny` in the key policy overrides every `Allow`, from this policy, an IAM policy or a grant. Each one refuses the calls listed below, to every principal:
 
-- **the call carries no attestation document.** It then has no `kms:RecipientAttestation:PCR0` value, so `Null` is true.
-- **the document is not of AerolVM's guest image.** Its PCR0 is not the one you list, so `StringNotEqualsIgnoreCase` is true. This stops a principal with its own grant on the key from taking the key into an enclave it built itself.
+- **`AerolVMNoKeyMaterialWithoutAttestation`: a call with no attestation document.** It has no `kms:RecipientAttestation:PCR0` value, so `Null` is true.
+- **`AerolVMNoKeyMaterialForAnotherImage`: a document that is not of AerolVM's guest image.** Its PCR0 is not one you list. This stops a principal with its own grant on the key from taking the key into an enclave it built itself.
+- **`AerolVMNoKeyMaterialUnlessSealed`: a guest that is not `sealed`.** Its PCR17 is not the `sealed` value. The host can run commands in an `open` guest and read what it got, so this stops a principal with its own grant from booting AerolVM's image as `open` and reading the key out.
+- **`AerolVMNoKeyMaterialForAnotherRoleOrIssuer`: a guest set up for another key, role, region or issuer.** Its PCR19 is not yours. With your role and issuer, a guest's token comes only from an AerolVM server, after the server checks the guest's image and agent (PCR16) and its sandbox (PCR18). A guest set up for someone else's role and issuer takes any token its host hands it, and runs any agent its host names. So without this statement, root on a worker, with a grant of its own, could open a stopped sandbox's disk under an agent of its own.
 
-They are two statements, not one, because all the conditions of one statement must hold for it to apply: one statement with both conditions would let a document of another image through. Use the same PCR0 values as in the first statement. When you upgrade, add the new release's PCR0 to both (a list of values refuses a PCR0 that matches none of them).
+That is why these three PCRs are enough. PCR16 and PCR18 change with every image and sandbox, so no key policy can list them: the server checks them, and PCR19 makes sure every guest that gets the key went through that check.
+
+They are separate statements because all the conditions of one statement must hold for it to apply: one statement with every condition would refuse only a call that fails them all. A "not equal" condition is also true when the value is missing, so the last three refuse a call with no document too; the `Null` statement says it plainly. Use the same values as in the first statement.
 
 The calls they refuse:
 
@@ -145,7 +169,7 @@ The calls they refuse:
 - **`kms:ReEncrypt*`** never takes an attestation document, so it is always refused. It would move a disk key's ciphertext under another KMS key, where its caller could decrypt it.
 - The admin calls (key policy, alias, rotation, deletion) are not in the list, so your account still manages the key.
 
-The two `Deny` statements are why the key should hold nothing else: they also refuse any other use of the key that does not send a document of AerolVM's guest image.
+The `Deny` statements are why the key should hold nothing else: they also refuse any other use of the key that does not send a document of a `sealed` AerolVM guest set up for this key and role.
 
 What each condition of the first statement holds:
 
@@ -219,7 +243,9 @@ Compute it with any SDK language:
 </Tabs>
 
 <Aside type="caution">
-PCR0 changes with every AerolVM release that changes the guest. Before you upgrade the workers, add the new release's PCR0 to the policy, in the first statement and in the `AerolVMNoKeyMaterialForAnotherImage` statement (a condition value can be a list), or the upgraded workers cannot start stopped sandboxes or make new ones. Remove the old value once no worker runs the old release.
+PCR0 changes with every AerolVM release that changes the guest. Before you upgrade the workers, add the new release's PCR0 to the policy, in the first statement and in the `AerolVMNoKeyMaterialForAnotherImage` statement (a condition value can be a list; in the `Deny`, a list refuses only a PCR0 that matches none of its values), or the upgraded workers cannot start stopped sandboxes or make new ones. Remove the old value once no worker runs the old release.
+
+A release does not change PCR17 or PCR19. PCR19 changes only when you change the key, the role, the region or the issuer: then put the new value in the first statement and in the `AerolVMNoKeyMaterialForAnotherRoleOrIssuer` statement.
 </Aside>
 
 ## Step 3: create the sandbox
@@ -327,10 +353,10 @@ The `open` profile allows everything, as on any sandbox. By default a server rel
 | PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
 | PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
 | the sandbox's ID in the encryption context | your key policy, with the session tag | one sandbox opening another's disk |
-| an attestation document of AerolVM's guest image on every call that returns key material | your key policy (the two `Deny` statements) | anyone, even an admin or a principal with its own grant, getting the key in the clear or into an enclave of another image |
+| a document with your PCR0, PCR17 and PCR19 on every call that returns key material | your key policy (the four `Deny` statements) | anyone, even an admin or a principal with its own grant, getting the key in the clear, into an enclave of another image, into an `open` guest, or into a guest that skips the server's checks |
 | the `sandbox` session tag | your role's trust policy | an ordinary sandbox's token becoming the role |
 
-The server's checks run on a server, not on the worker, once your cluster's servers sign tokens. On a single node the node is its own server. Then your key policy is what holds against root on that machine.
+The server's checks run on a server, not on the worker, once your cluster's servers sign tokens. On a single node the node is its own server, so root on that machine holds the signing key and the list of known agents. Your key policy still refuses any guest that is not AerolVM's image, `sealed`, and set up for your key and role. But it cannot check PCR16 or PCR18, so root there could open a sandbox's disk under an agent of its own. If you must guard against root on the machines that run confidential sandboxes, use a cluster whose servers sign tokens, and do not run confidential sandboxes on the servers.
 
 ### In a cluster
 

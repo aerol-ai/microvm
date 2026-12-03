@@ -1592,12 +1592,17 @@ M3c: on request.
   default; in a cluster a server-only placement record of the sandbox's
   confidential status and image, which the release reads and the plain
   sign route refuses; STS and KMS open, through the egress gateway, during
-  the measured boot of a create and a start; the key policy's two Denies
-  on every key-material call, one with no attestation document (`Null` on
-  `kms:RecipientAttestation:PCR0`) and one whose PCR0 is not the
-  release's (`StringNotEqualsIgnoreCase`), and a trust policy that
+  the measured boot of a create and a start; the key policy's four
+  Denies on every key-material call, one with no attestation document
+  (`Null` on `kms:RecipientAttestation:PCR0`) and one each whose PCR0,
+  PCR17 or PCR19 is not the policy's (`StringNotEqualsIgnoreCase`), so
+  a grant of its own cannot take the key into another image, an `open`
+  guest, or a guest set up for another role or issuer (which would skip
+  the server's PCR16 check of the agent); and a trust policy that
   requires the `sandbox` session tag, on a role kept for confidential
-  sandboxes.
+  sandboxes. On a single node root holds the signing key, so the key
+  policy alone cannot stop it booting a guest with its own agent: the
+  docs say so.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

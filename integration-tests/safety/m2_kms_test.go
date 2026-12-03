@@ -401,6 +401,19 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
 			"Resource":  "*",
 			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}},
+		// ...an open guest: its host can run commands in it and read the
+		// key, so a grant of its own must not reach one either...
+		map[string]any{"Sid": "NoKeyMaterialUnlessSealed", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR17": pcr17}}},
+		// ...and a guest set up for another role or issuer: it takes any
+		// token its host hands it and runs any agent its host declares,
+		// as no server's release (and its PCR16 check) stands in between.
+		map[string]any{"Sid": "NoKeyMaterialForAnotherRoleOrIssuer", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}},
 	}}
 	if !reflect.DeepEqual(kpol, wantKP) {
 		got, _ := json.MarshalIndent(kpol, "", " ")

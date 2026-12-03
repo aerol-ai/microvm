@@ -45,9 +45,14 @@ Checks, each recorded:
      SB_FIRECRACKER_NITRO_PROFILE=open and SB_CONFIDENTIAL_PROFILES=
      sealed,open (by default a server releases to sealed guests only and
      would refuse this one itself, before KMS saw it); the server releases
-     but the key policy pins PCR17 to sealed, so the create must fail
-     after an identity.token_issued for it, and its guest_attestation
-     names the open profile's PCR17. Restored;
+     but the key policy refuses the open guest's PCR17, so the create must
+     fail after an identity.token_issued for it, and its guest_attestation
+     names the open profile's PCR17. The refusal is the key policy's
+     NoKeyMaterialUnlessSealed Deny, which an explicit match always makes
+     final (the Allow, which pins sealed, does not match either). KMS's
+     answer does not say which statement refused, and the audit log keeps
+     no free text, so the step checks the refusal; that the run's policy
+     holds the Deny is checked offline (TestM2KMSAWSDryRunUp). Restored;
   g. every sandbox deleted (with its stopped folder), sandboxd stopped,
      and nothing left: no Firecracker process, no TAP.
 Since A started and restarted through the same STS and KMS path, B's and
@@ -563,7 +568,8 @@ def refused_create(body, settings, orig, say, what):
     say("sandboxd-kms %s: create refused %s (%s); %s; started: %s; restored %s"
         % ("unknown agent" if what == "release_refused" else "open profile", r.get("refused"), (r.get("answer") or "")[:80],
            ("release refused %s, no token %s" % (r.get("release_refused"), r.get("no_token"))) if what == "release_refused"
-           else ("released then failed (KMS) %s, PCR17 open %s" % (r.get("failed_after_release"), r.get("pcr17_open"))),
+           else ("released then refused by KMS (the PCR17 Deny) %s, PCR17 open %s"
+                 % (r.get("failed_after_release"), r.get("pcr17_open"))),
            r.get("started_after"), r["restored"]))
     return r
 
@@ -618,7 +624,7 @@ def run(a, record, say):
     if orig:
         out["wrong_agent"] = guarded(refused_create, body, {"SB_CONFIDENTIAL_AGENT_SHA256": ZERO_AGENT}, orig, say, "release_refused")
         # The server is told to release to open guests too, so the refusal
-        # this proves is the key policy's PCR17 pin, not the server's.
+        # this proves is the key policy's (its PCR17 Deny), not the server's.
         out["open_profile"] = guarded(refused_create, body, {"SB_FIRECRACKER_NITRO_PROFILE": "open",
                                                              "SB_CONFIDENTIAL_PROFILES": "sealed,open"}, orig, say, "kms_refused")
     else:
@@ -651,7 +657,7 @@ def verdict(r):
     errors = "; ".join("%s: %s" % (p, (r.get(p) or {}).get("error")) for p in PARTS if (r.get(p) or {}).get("error"))
     return bool(ok), ("KMS key %s, PCR19 %s (the policy's %s); issuer documents public %s; role tag %s; A attested and released %s, "
                       "sealed %s, port proxy let through %s; disk back under the key %s (%s of %s parts, same wrapped key %s); another sandbox's key refused %s; "
-                      "unknown agent refused %s; open profile refused by KMS %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
+                      "unknown agent refused %s; open profile refused by KMS (the PCR17 Deny) %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
                       "%s TAPs%s"
                       % (r.get("key_arn"), (r.get("pcr19") or "")[:24], r.get("pcr19_is_the_policys"), parts["publish"],
                          r.get("role_allowed"), bool(first.get("pcr19_ok") and first.get("released")), first.get("exec_sealed"), first.get("proxy_passes_seal"),
