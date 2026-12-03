@@ -252,6 +252,16 @@ func (d *Driver) render(req models.CreateSandboxRequest, sandboxID, name string)
 	if req.ShouldRecreateOnFailover() {
 		annotations[AnnotationFailover] = models.FailoverPolicyRecreate
 	}
+	var affinity *Affinity
+	if d.cfg.Zone != "" {
+		// Required, not preferred: a sandbox in another zone than its
+		// worker is cut off from its gateway when the worker's zone goes
+		// (Config.Zone). A zone with no room leaves the pod unscheduled,
+		// and the create fails at its start timeout, as on a full machine.
+		affinity = &Affinity{NodeAffinity: &NodeAffinity{Required: &NodeSelector{Terms: []NodeSelectorTerm{{
+			MatchExpressions: []NodeSelectorRequirement{{Key: LabelZone, Operator: "In", Values: []string{d.cfg.Zone}}},
+		}}}}}
+	}
 
 	return &Pod{
 		APIVersion: "v1",
@@ -264,6 +274,7 @@ func (d *Driver) render(req models.CreateSandboxRequest, sandboxID, name string)
 		},
 		Spec: PodSpec{
 			RuntimeClassName: class,
+			Affinity:         affinity,
 			// toolboxd is PID 1. When it exits the sandbox has ended, and
 			// the kubelet must not start a second copy behind the
 			// worker's back (plan D17).

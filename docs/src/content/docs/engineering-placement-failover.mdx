@@ -630,6 +630,7 @@ Each server offers these counters at `GET /v1/metrics` (see [Dashboard](/dashboa
 | Metric | What it tells you |
 |---|---|
 | `aerolvm_cluster_ownership_fenced_sandboxes` | Sandboxes this worker has paused because its lease ran out. Above 0 means the node cannot reach the leader, and those sandboxes answer 503 until it can. |
+| `aerolvm_cluster_ownership_read_failures_total` | Ownership reads the leader did not answer. A count that keeps rising means this worker cannot reach the leader. In pod mode, its failover sandboxes end once its lease runs out. |
 | `aerolvm_ownership_lease_file_write_errors_total` | Lease-file writes that failed (`SB_OWNERSHIP_LEASE_FILE`). Above 0 means the runtime supervisor may pause this worker's recreate-policy sandboxes while `sandboxd` still reaches the leader. |
 | `aerolvm_cluster_stale_placement_read_rejects_total` | Placement questions a server refused because it lost touch with the leader. A count that keeps rising on one server means that server is cut off. |
 | `aerolvm_cluster_placement_feed_in_flux` | 1 while an ingress node treats every recreate-policy route as moving, because no server has answered its placement feed in time. |
