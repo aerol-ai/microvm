@@ -3,9 +3,12 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -19,23 +22,33 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 )
 
 // Pod-mode workers in a cluster (install mode pod, plans/security-gaps-m1-m4.md
 // M4 PR 10). A pod-mode worker is an AerolNode like any other, made by this
 // operator, but its sandboxes are pods of their own in the sandbox namespace
-// (internal/runtime/kubepod). Two things there are the operator's:
+// (internal/runtime/kubepod). Three things there are the operator's:
 //
 //   - The cell's CA, which every sandbox pod checks its worker's
 //     certificate against (plan D8): the ConfigMap WorkerCAConfigMap, public
 //     data only. In token mode it is read from the join service's
-//     cluster-info and kept only if its hash is the one the admin API gave
-//     with the join token; in external-CA mode it is the issuer's ca.crt.
+//     cluster-info with the checks a joining node makes (FetchClusterCA);
+//     in external-CA mode it is the issuer's ca.crt. The operator keeps a
+//     copy in the cluster's namespace and puts it back if the sandbox
+//     namespace's is deleted (ClusterReconciler.syncWorkerCA).
+//   - One NetworkPolicy per worker (GatewayPolicy): a worker's sandbox pods
+//     reach that worker's egress gateway and no other worker's. The chart's
+//     sandbox policy lets them reach no worker at all in cluster mode.
 //   - The sandbox pods of a worker that is gone for good. A worker that is
 //     lost leaves its pods behind: the fenced ones end themselves when their
 //     lease runs out, the rest run on with no worker, no egress gateway and
@@ -98,28 +111,73 @@ func firstCertPEM(raw []byte) ([]byte, string, error) {
 	}
 }
 
-// CAFetcher reads the cell's CA from the join service at joinURL with the
-// token id, and returns it only if its hash is want.
-type CAFetcher func(ctx context.Context, joinURL, tokenID, want string) ([]byte, error)
+// CAFetcher reads the cell's CA from the join service at joinURL for the
+// join token token, and returns it only if its hash is want, the hash that
+// came with the token.
+type CAFetcher func(ctx context.Context, joinURL, token, want string) ([]byte, error)
+
+// clusterInfo is the join service's cluster-info answer
+// (internal/cluster.ClusterInfo).
+type clusterInfo struct {
+	CACert    string   `json:"ca_cert"`
+	MAC       string   `json:"mac"`
+	InfoMAC   string   `json:"info_mac"`
+	ClusterID string   `json:"cluster_id"`
+	Version   string   `json:"version"`
+	JoinURLs  []string `json:"join_urls"`
+}
+
+// verifyClusterInfo is internal/cluster.VerifyClusterInfo, the check a
+// joining node makes of the same answer, here because the operator imports
+// nothing in internal/: both MACs must come from the token's discovery key,
+// which only the token and the servers hold. TestClusterInfoVector in both
+// modules pins the two to one answer.
+func verifyClusterInfo(token string, info clusterInfo) bool {
+	id, secret, ok := strings.Cut(strings.TrimSpace(token), ".")
+	if !ok || id == "" || secret == "" {
+		return false
+	}
+	key, err := hkdf.Key(sha256.New, []byte(secret), []byte("aerolvm-join:"+id), "aerolvm join discovery v1", 32)
+	if err != nil {
+		return false
+	}
+	mac, err1 := base64.StdEncoding.DecodeString(info.MAC)
+	infoMAC, err2 := base64.StdEncoding.DecodeString(info.InfoMAC)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	signed := strings.Join([]string{"aerolvm-cluster-info-v1", info.CACert, info.ClusterID, info.Version, strings.Join(info.JoinURLs, ",")}, "\n")
+	return hmac.Equal(discoveryMAC(key, info.CACert), mac) && hmac.Equal(discoveryMAC(key, signed), infoMAC)
+}
+
+func discoveryMAC(key []byte, data string) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(data))
+	return m.Sum(nil)
+}
 
 // FetchClusterCA is the CAFetcher the operator runs. The join port's
 // certificate is signed by the CA it is fetching, which the operator does
-// not trust yet, so the chain cannot be checked during the handshake, and
-// nothing secret is sent (the token's id is not its secret). Two checks
-// after it stand in for the chain check, as a joining node pins
-// --ca-cert-hash: the CA read is used only if its hash is the one the admin
-// API, over a verified and authenticated connection, gave with the token;
-// and the join server's own certificate must chain to that CA as a cell
-// node's (the name every node certificate carries), so the answer came from
-// a node of the cell.
-func FetchClusterCA(ctx context.Context, joinURL, tokenID, want string) ([]byte, error) {
+// not trust yet, so the chain cannot be checked during the handshake.
+// Nothing secret is sent: the request carries the token's id, never its
+// secret. The checks a joining node makes stand in for the chain check:
+// the answer's MACs must come from the token (verifyClusterInfo); the CA
+// is used only if its hash is the one that came with the join token, the
+// same pin every joining node uses (--ca-cert-hash); and the join server's
+// own certificate must verify against that CA as a cell node certificate
+// (servedByCellNode).
+func FetchClusterCA(ctx context.Context, joinURL, token, want string) ([]byte, error) {
+	id, _, ok := strings.Cut(strings.TrimSpace(token), ".")
+	if !ok || id == "" {
+		return nil, errors.New("the join token is not <id>.<secret>")
+	}
 	ctx, cancel := context.WithTimeout(ctx, fetchCATimeout)
 	defer cancel()
 	c := &http.Client{Transport: &http.Transport{
 		DialContext:     (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- trust comes from the CA hash the admin API gave, not the chain
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- checked after the handshake: the token's MACs, the CA hash pin and servedByCellNode
 	}}
-	u := strings.TrimRight(joinURL, "/") + clusterInfoPath + "?token_id=" + url.QueryEscape(tokenID)
+	u := strings.TrimRight(joinURL, "/") + clusterInfoPath + "?token_id=" + url.QueryEscape(id)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -136,18 +194,19 @@ func FetchClusterCA(ctx context.Context, joinURL, tokenID, want string) ([]byte,
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("read the cell's CA from %s: %d %s", joinURL, resp.StatusCode, bytes.TrimSpace(raw))
 	}
-	var info struct {
-		CACert string `json:"ca_cert"`
-	}
+	var info clusterInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
 		return nil, fmt.Errorf("read the cell's CA from %s: %w", joinURL, err)
+	}
+	if !verifyClusterInfo(token, info) {
+		return nil, fmt.Errorf("the cluster info from %s does not carry the join token's MACs: not used", joinURL)
 	}
 	ca, got, err := firstCertPEM([]byte(info.CACert))
 	if err != nil {
 		return nil, fmt.Errorf("the cell's CA from %s: %w", joinURL, err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(want), got) {
-		return nil, fmt.Errorf("the CA %s served is %s, not %s, the admin API's: not used", joinURL, got, want)
+		return nil, fmt.Errorf("the CA %s served is %s, not %s, the join token's: not used", joinURL, got, want)
 	}
 	if err := servedByCellNode(resp.TLS, ca); err != nil {
 		return nil, fmt.Errorf("the CA from %s: %w: not used", joinURL, err)
@@ -181,9 +240,28 @@ func servedByCellNode(state *tls.ConnectionState, caPEM []byte) error {
 }
 
 // publishWorkerCA makes the sandbox namespace's worker CA ConfigMap hold ca
-// (hash its hash), creating or replacing it. Read past the cache: the
-// operator caches no sandbox namespace (it would hold every sandbox pod).
-func publishWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, cluster string, ca []byte, hash string) error {
+// (hash its hash), creating or replacing it, then the operator's copy in
+// home, the cluster's namespace, which syncWorkerCA puts back from. Read
+// past the cache: the operator caches no sandbox namespace (it would hold
+// every sandbox pod).
+func publishWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, home, cluster string, ca []byte, hash string) error {
+	changed, err := putWorkerCA(ctx, w, r, ns, cluster, ca, hash)
+	if err != nil {
+		return err
+	}
+	if changed {
+		log.FromContext(ctx).Info("the cell's CA in the sandbox namespace changed", "configmap", ns+"/"+WorkerCAConfigMap(cluster), "ca", hash)
+	}
+	if home == "" || home == ns {
+		return nil
+	}
+	_, err = putWorkerCA(ctx, w, r, home, cluster, ca, hash)
+	return err
+}
+
+// putWorkerCA makes ConfigMap WorkerCAConfigMap(cluster) in ns hold ca. It
+// reports whether it replaced one that held something else.
+func putWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, cluster string, ca []byte, hash string) (bool, error) {
 	name := WorkerCAConfigMap(cluster)
 	var cm corev1.ConfigMap
 	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &cm)
@@ -196,14 +274,14 @@ func publishWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, 
 			Data: map[string]string{workerCAKey: string(ca)},
 		}
 		if err := w.Create(ctx, &cm); err != nil && !apierrors.IsAlreadyExists(err) {
-			return fmt.Errorf("make ConfigMap %s/%s: %w", ns, name, err)
+			return false, fmt.Errorf("make ConfigMap %s/%s: %w", ns, name, err)
 		}
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("read ConfigMap %s/%s: %w", ns, name, err)
+		return false, fmt.Errorf("read ConfigMap %s/%s: %w", ns, name, err)
 	}
 	if cm.Annotations[AnnotationCAHash] == hash && cm.Data[workerCAKey] == string(ca) {
-		return nil
+		return false, nil
 	}
 	if cm.Annotations == nil {
 		cm.Annotations = map[string]string{}
@@ -211,10 +289,9 @@ func publishWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, 
 	cm.Annotations[AnnotationCAHash] = hash
 	cm.Data = map[string]string{workerCAKey: string(ca)}
 	if err := w.Update(ctx, &cm); err != nil {
-		return fmt.Errorf("update ConfigMap %s/%s: %w", ns, name, err)
+		return false, fmt.Errorf("update ConfigMap %s/%s: %w", ns, name, err)
 	}
-	log.FromContext(ctx).Info("the cell's CA in the sandbox namespace changed", "configmap", ns+"/"+name, "ca", hash)
-	return nil
+	return true, nil
 }
 
 // workerCAPublished reports whether the sandbox namespace already holds the
@@ -230,7 +307,7 @@ func workerCAPublished(ctx context.Context, r client.Reader, ns, cluster, hash s
 // publishExternalWorkerCA publishes, in external-CA mode, the CA the issuer
 // returned with node's certificate (its Secret's ca.crt, which
 // ensureNodeCert has checked is there).
-func (r *NodeReconciler) publishExternalWorkerCA(ctx context.Context, cluster, ns, node string) error {
+func (r *NodeReconciler) publishExternalWorkerCA(ctx context.Context, c *v1.AerolCluster, ns, node string) error {
 	var s corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: NodeCert(node)}, &s); err != nil {
 		return err
@@ -239,7 +316,7 @@ func (r *NodeReconciler) publishExternalWorkerCA(ctx context.Context, cluster, n
 	if err != nil {
 		return fmt.Errorf("Secret %s's ca.crt: %w", NodeCert(node), err)
 	}
-	return publishWorkerCA(ctx, r.Client, r.apiReader(), r.SandboxNamespace, cluster, ca, hash)
+	return publishWorkerCA(ctx, r.Client, r.apiReader(), r.SandboxNamespace, c.Namespace, c.Name, ca, hash)
 }
 
 // sweepSandboxPods deletes the sandbox pods of worker node, which is gone
@@ -268,4 +345,196 @@ func (r *NodeReconciler) sweepSandboxPods(ctx context.Context, node string) (int
 		log.FromContext(ctx).Info("removed the sandbox pods of a worker that left the cluster", "worker", node, "pods", n)
 	}
 	return n, nil
+}
+
+// gatewayPolicyComponent labels the gateway policies, so one list finds a
+// cluster's.
+const gatewayPolicyComponent = "gateway-policy"
+
+// GatewayPolicy names worker node's NetworkPolicy in the sandbox namespace.
+func GatewayPolicy(node string) string { return node + "-gateway" }
+
+// workerGatewayPolicy lets worker node's sandbox pods reach node's egress
+// gateway and no other worker's, on the ports spec's egress container
+// serves (the proxy and the DNS). A gateway holds the rules of its own
+// worker's sandboxes only, so each sandbox pod talks to that one gateway.
+// The chart's sandbox policy reaches no worker in cluster mode;
+// NetworkPolicies add up, so this is the only way to one. A sandbox pod's
+// worker label is set by its worker, and nothing in the sandbox can change
+// it.
+func workerGatewayPolicy(sandboxNS, workerNS, cluster, node string, spec *corev1.PodSpec) (*networkingv1.NetworkPolicy, error) {
+	i := containerIndex(spec.Containers, EgressContainer)
+	if i < 0 || len(spec.Containers[i].Ports) == 0 {
+		return nil, errors.New("the worker template's egress container lists no ports, so no policy can let its sandbox pods reach it")
+	}
+	var ports []networkingv1.NetworkPolicyPort
+	for _, p := range spec.Containers[i].Ports {
+		proto := p.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
+		port := intstr.FromInt32(p.ContainerPort)
+		ports = append(ports, networkingv1.NetworkPolicyPort{Protocol: &proto, Port: &port})
+	}
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: GatewayPolicy(node), Namespace: sandboxNS,
+			Labels: map[string]string{LabelName: "aerolvm", LabelManagedBy: "aerolvm-operator", LabelCluster: cluster,
+				LabelNode: node, LabelComponent: gatewayPolicyComponent}},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{sandboxPodWorkerLabel: node, LabelComponent: sandboxComponent}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress: []networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{corev1.LabelMetadataName: workerNS}},
+					PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{LabelNode: node, LabelComponent: v1.RoleWorker}},
+				}},
+				Ports: ports,
+			}},
+		},
+	}, nil
+}
+
+// ensureGatewayPolicy makes want, or brings the one there to it. Read past
+// the cache, which holds no sandbox namespace.
+func ensureGatewayPolicy(ctx context.Context, w client.Client, r client.Reader, want *networkingv1.NetworkPolicy) error {
+	var have networkingv1.NetworkPolicy
+	err := r.Get(ctx, client.ObjectKeyFromObject(want), &have)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := w.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("make NetworkPolicy %s/%s: %w", want.Namespace, want.Name, err)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("read NetworkPolicy %s/%s: %w", want.Namespace, want.Name, err)
+	}
+	return updateGatewayPolicy(ctx, w, &have, want)
+}
+
+func updateGatewayPolicy(ctx context.Context, w client.Client, have, want *networkingv1.NetworkPolicy) error {
+	if equality.Semantic.DeepEqual(have.Spec, want.Spec) && equality.Semantic.DeepEqual(have.Labels, want.Labels) {
+		return nil
+	}
+	have.Labels, have.Spec = want.Labels, want.Spec
+	if err := w.Update(ctx, have); err != nil {
+		return fmt.Errorf("update NetworkPolicy %s/%s: %w", have.Namespace, have.Name, err)
+	}
+	return nil
+}
+
+// syncSandboxNamespace repairs what the operator keeps in the sandbox
+// namespace, once a pass (30 seconds) for the whole cluster: one read for
+// the CA, one list for the policies, whatever the cell's size. A failure is
+// logged, not returned: the cluster's other work must not wait on it.
+func (r *ClusterReconciler) syncSandboxNamespace(ctx context.Context, c *v1.AerolCluster, nodes []v1.AerolNode) {
+	if r.SandboxNamespace == "" {
+		return
+	}
+	logger := log.FromContext(ctx)
+	if err := r.syncWorkerCA(ctx, c); err != nil {
+		logger.Info("cannot put the cell's CA back in the sandbox namespace; retrying", "err", err.Error())
+	}
+	if err := r.syncGatewayPolicies(ctx, c, nodes); err != nil {
+		logger.Info("cannot bring the sandbox pods' gateway policies up to date; retrying", "err", err.Error())
+	}
+}
+
+func (r *ClusterReconciler) reader() client.Reader {
+	if r.Reader == nil {
+		return r.Client
+	}
+	return r.Reader
+}
+
+// syncWorkerCA puts the cell's CA back in the sandbox namespace, from the
+// operator's copy, if it was deleted there: no sandbox pod starts without
+// it. Nothing before the first publish (no copy yet), and a CA that is
+// there is left alone: a join or a node certificate replaces it.
+func (r *ClusterReconciler) syncWorkerCA(ctx context.Context, c *v1.AerolCluster) error {
+	var kept corev1.ConfigMap
+	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: WorkerCAConfigMap(c.Name)}, &kept); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	ca, hash, err := firstCertPEM([]byte(kept.Data[workerCAKey]))
+	if err != nil || hash != kept.Annotations[AnnotationCAHash] {
+		return fmt.Errorf("the operator's copy of the cell's CA, ConfigMap %s/%s, does not hold the CA its hash names", c.Namespace, kept.Name)
+	}
+	err = r.reader().Get(ctx, types.NamespacedName{Namespace: r.SandboxNamespace, Name: WorkerCAConfigMap(c.Name)}, &corev1.ConfigMap{})
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	if _, err := putWorkerCA(ctx, r.Client, r.reader(), r.SandboxNamespace, c.Name, ca, hash); err != nil {
+		return err
+	}
+	workerCARestored.Inc()
+	log.FromContext(ctx).Info("put the cell's CA back in the sandbox namespace", "configmap", r.SandboxNamespace+"/"+WorkerCAConfigMap(c.Name), "ca", hash)
+	return nil
+}
+
+// syncGatewayPolicies makes the policy of each worker that lacks one (one
+// deleted by hand) and deletes those of workers that are gone. The node
+// controller makes a worker's before its pod; this pass is the repair.
+func (r *ClusterReconciler) syncGatewayPolicies(ctx context.Context, c *v1.AerolCluster, nodes []v1.AerolNode) error {
+	if !r.GatewayPolicies || r.Templates == "" {
+		return nil
+	}
+	var tcm corev1.ConfigMap
+	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &tcm); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	tpl, err := ParsePodTemplate(tcm.Data[TemplateWorker])
+	if err != nil || !PodModeWorker(&tpl.Spec) {
+		return nil
+	}
+	workerNS := r.WorkerNamespace
+	if workerNS == "" {
+		workerNS = c.Namespace
+	}
+	var have networkingv1.NetworkPolicyList
+	if err := r.reader().List(ctx, &have, client.InNamespace(r.SandboxNamespace),
+		client.MatchingLabels{LabelManagedBy: "aerolvm-operator", LabelCluster: c.Name, LabelComponent: gatewayPolicyComponent}); err != nil {
+		return fmt.Errorf("list the gateway policies: %w", err)
+	}
+	held := make(map[string]*networkingv1.NetworkPolicy, len(have.Items))
+	for i := range have.Items {
+		held[have.Items[i].Name] = &have.Items[i]
+	}
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Spec.Role != v1.RoleWorker {
+			continue
+		}
+		want, err := workerGatewayPolicy(r.SandboxNamespace, workerNS, c.Name, n.Name, &tpl.Spec)
+		if err != nil {
+			return err
+		}
+		if p, ok := held[want.Name]; ok {
+			delete(held, want.Name)
+			if err := updateGatewayPolicy(ctx, r.Client, p, want); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := r.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("make NetworkPolicy %s/%s: %w", want.Namespace, want.Name, err)
+		}
+		gatewayPoliciesRestored.Inc()
+	}
+	for _, p := range held {
+		// The cache can be behind, both ways: a worker just made is not
+		// in nodes yet. Only the API server may say its node is gone.
+		node := p.Labels[LabelNode]
+		err := r.reader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: node}, &v1.AerolNode{})
+		if !apierrors.IsNotFound(err) {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		uid := p.UID
+		if err := r.Delete(ctx, p, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			return fmt.Errorf("delete NetworkPolicy %s/%s: %w", p.Namespace, p.Name, err)
+		}
+	}
+	return nil
 }

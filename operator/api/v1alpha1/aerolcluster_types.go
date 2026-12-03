@@ -236,11 +236,16 @@ type MachineSpec struct {
 	MemoryGiB int32 `json:"memoryGiB"`
 }
 
-// QuotaSpec is one pod-mode worker's quota.
+// QuotaSpec is one pod-mode worker's quota. The maximums are sandboxd's
+// (SB_KUBEPOD_QUOTA_CPU and SB_KUBEPOD_QUOTA_MEMORY_MB): a larger quota is
+// refused here, not by a worker that never starts.
 type QuotaSpec struct {
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100000
 	CPU int32 `json:"cpu"`
+	// MemoryGiB is at most 1 PiB.
 	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1048576
 	MemoryGiB int32 `json:"memoryGiB"`
 }
 

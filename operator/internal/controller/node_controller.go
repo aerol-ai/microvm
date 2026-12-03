@@ -65,6 +65,10 @@ type NodeReconciler struct {
 	// pods of a worker that left the cluster (podmode.go). Empty: no pod
 	// mode, and nothing of it runs.
 	SandboxNamespace string
+	// GatewayPolicies says the chart's sandbox policy is on: a pod-mode
+	// worker's sandbox pods then reach its gateway only through the policy
+	// made before its pod (workerGatewayPolicy).
+	GatewayPolicies bool
 	// Templates is the chart's pod-templates ConfigMap.
 	Templates string
 	Now       func() time.Time
@@ -354,8 +358,21 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 		// Its sandbox pods check it against the issuer's CA: in place
 		// before the worker can make one (token mode publishes it when
 		// the worker's join token is made, identity.go).
-		if err := r.publishExternalWorkerCA(ctx, c.Name, ns, n.Name); err != nil {
+		if err := r.publishExternalWorkerCA(ctx, c, ns, n.Name); err != nil {
 			r.setState(n, v1.StatePending, "waiting to publish the cell's CA for its sandbox pods: "+err.Error())
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
+	}
+	if n.Spec.Role == v1.RoleWorker && r.GatewayPolicies && r.SandboxNamespace != "" && PodModeWorker(&pod.Spec) {
+		// Its sandbox pods reach its gateway only through this policy: in
+		// place before the worker can make one.
+		want, err := workerGatewayPolicy(r.SandboxNamespace, ns, c.Name, n.Name, &pod.Spec)
+		if err != nil {
+			r.setState(n, v1.StateFailed, err.Error())
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
+		if err := ensureGatewayPolicy(ctx, r.Client, r.apiReader(), want); err != nil {
+			r.setState(n, v1.StatePending, "waiting to make its sandbox pods' gateway policy: "+err.Error())
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 	}

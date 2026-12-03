@@ -410,11 +410,11 @@ func (h *JoinIssuer) publishCA(ctx context.Context, c *v1.AerolCluster, tok aero
 	if fetch == nil {
 		fetch = FetchClusterCA
 	}
-	ca, err := fetch(ctx, joinURL(c, tok), tok.ID, tok.CACertHash)
+	ca, err := fetch(ctx, joinURL(c, tok), tok.Token, tok.CACertHash)
 	if err != nil {
 		return err
 	}
-	return publishWorkerCA(ctx, h.Client, h.Reader, h.SandboxNamespace, c.Name, ca, tok.CACertHash)
+	return publishWorkerCA(ctx, h.Client, h.Reader, h.SandboxNamespace, c.Namespace, c.Name, ca, tok.CACertHash)
 }
 
 // joined says whether this pod already served as its node: a pod that
