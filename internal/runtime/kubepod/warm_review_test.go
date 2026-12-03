@@ -193,30 +193,57 @@ func TestFailedClaimKeepsCapacityUntilThePodIsGone(t *testing.T) {
 	}
 }
 
-// Every pod at an address is its holder until it ends, terminating pods
-// included: during a fast reuse both pods are listed, an ended one is not.
-func TestAddressHoldersListsEveryLivePod(t *testing.T) {
-	f := newFakeAPI(t)
-	d := newTestDriver(t, f, nil)
+// A pod holds its address until it ends. A pod being deleted holds it only
+// while no pod that is not being deleted has it: the cluster frees an
+// address only once the old pod's network is gone, so once the address is
+// another live pod's, the old pod, though still listed and not ended, runs
+// nothing there. Counting it let a stale row or parked entry for it win the
+// gateway's full Sync over the new pod's sandbox (review of #1557, P3).
+func TestAddressHoldersCountsALeavingPodOnlyAlone(t *testing.T) {
+	const ip = "10.244.3.3"
 	at := func(name, phase string, deleting bool) *Pod {
 		p := podOf("worker-0", name)
 		p.Status.Phase = phase
-		p.Status.PodIP = "10.244.3.3"
+		p.Status.PodIP = ip
 		if deleting {
 			now := time.Now()
 			p.Metadata.DeletionTimestamp = &now
 		}
 		return p
 	}
-	f.put(at("sb-old", PhaseRunning, true))
-	f.put(at("sb-new", PhasePending, false))
-	f.put(at("sb-gone", PhaseSucceeded, false))
-	startWatch(t, d)
-	waitFor(t, func() bool {
-		m, live := d.AddressHolders()
-		got := slices.Sorted(slices.Values(m["10.244.3.3"]))
-		return live && slices.Equal(got, []string{"sb-new", "sb-old"})
-	})
+	cases := []struct {
+		name string
+		pods []*Pod
+		want []string
+	}{
+		{"a leaving pod and the address's new pod: only the new one",
+			[]*Pod{at("sb-old", PhaseRunning, true), at("sb-new", PhasePending, false), at("sb-gone", PhaseSucceeded, false)},
+			[]string{"sb-new"}},
+		{"a leaving pod alone still holds its address through its grace",
+			[]*Pod{at("sb-old", PhaseRunning, true)},
+			[]string{"sb-old"}},
+		{"two leaving pods alone: both",
+			[]*Pod{at("sb-old", PhaseRunning, true), at("sb-older", PhaseRunning, true)},
+			[]string{"sb-old", "sb-older"}},
+		{"an ended pod never holds it",
+			[]*Pod{at("sb-gone", PhaseFailed, false)},
+			nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeAPI(t)
+			d := newTestDriver(t, f, nil)
+			for _, p := range tc.pods {
+				f.put(p)
+			}
+			startWatch(t, d)
+			waitFor(t, func() bool {
+				m, live := d.AddressHolders()
+				got := slices.Sorted(slices.Values(m[ip]))
+				return live && slices.Equal(got, tc.want)
+			})
+		})
+	}
 }
 
 // The whole claim against a toolboxd that checks the worker's certificate:

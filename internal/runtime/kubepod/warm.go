@@ -498,25 +498,41 @@ func (d *Driver) ParkedAddresses() []sbruntime.ParkedAddress {
 
 // AddressHolders maps each address the pods of this worker's hold to those
 // pods' names, from the watch's view; false when there is no live view. A
-// pod holds its address from the moment it has one until it ends,
-// terminating ones included, and during a fast reuse an address has two
-// holders: every one is listed. The service drops a stored sandbox from
-// the gateway's Sync, and refuses it an attach, when no holder of its
-// address is its own pod (a stale row: its pod ended, the event lost,
-// review of #1553), and a parked pod's shut entry likewise (review of
+// pod holds its address from the moment it has one until it ends. A pod
+// being deleted still runs its processes there through its grace, so it is
+// a holder while it is the address's only pod. Once a pod that is not being
+// deleted has the same address, the other is not: the cluster frees an
+// address only once its old pod's network is torn down, so that pod no
+// longer runs there, though the API may list it, not yet ended, for a
+// moment more (M4 PR 10; review of #1557, P3). The service drops a stored
+// sandbox from the gateway's Sync, and refuses it an attach, when no holder
+// of its address is its own pod (a stale row: its pod ended, the event
+// lost, review of #1553), and a parked pod's shut entry likewise (review of
 // #1557).
 func (d *Driver) AddressHolders() (map[string][]string, bool) {
 	pods, live := d.cache.all()
 	if !live {
 		return nil, false
 	}
-	out := make(map[string][]string, len(pods))
+	running := make(map[string][]string, len(pods))
+	leaving := make(map[string][]string)
 	for _, p := range pods {
-		if d.owns(p) && p.Status != nil && p.Status.PodIP != "" && !ended(p) {
-			out[p.Status.PodIP] = append(out[p.Status.PodIP], p.Metadata.Name)
+		if !d.owns(p) || p.Status == nil || p.Status.PodIP == "" || ended(p) {
+			continue
+		}
+		ip := p.Status.PodIP
+		if p.Metadata.DeletionTimestamp != nil {
+			leaving[ip] = append(leaving[ip], p.Metadata.Name)
+		} else {
+			running[ip] = append(running[ip], p.Metadata.Name)
 		}
 	}
-	return out, true
+	for ip, names := range leaving {
+		if len(running[ip]) == 0 {
+			running[ip] = names
+		}
+	}
+	return running, true
 }
 
 // parkedSwept counts pool pods the sweep removed.

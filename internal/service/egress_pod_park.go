@@ -99,18 +99,38 @@ func (s *Service) DetachParked(ctx context.Context, name, ip string) {
 	}
 }
 
-// parkedEgressSpecs is every parked pod's shut entry, for a full Sync,
-// leaving out one whose address only other pods hold now (holders, the
-// driver's live view; nil: unknown, and none is left out).
-func (s *Service) parkedEgressSpecs(holders map[string][]string) []egress.Spec {
+// parkedEgressSpecs is every parked pod's shut entry, for a full Sync
+// beside sandboxes, the specs of the stored and in-flight sandboxes. It
+// leaves out one whose address only other pods hold now (holders, the
+// driver's live view; nil: unknown, and none is left out), and one whose
+// address a sandbox in sandboxes claims, whatever the view says (M4 PR 10;
+// review of #1557, P3). Both at one address, the Sync keeps one of the two
+// at random, and a parked pod's entry is never worth a sandbox's: a parked
+// pod runs no tenant code, so the worst a sandbox's rules do there is let a
+// pod that sends nothing send; the parked entry winning shut a live
+// sandbox off. The claim that takes the parked pod attaches its own sandbox
+// at the address anyway, and a stale row is dropped by holders, then by
+// reconcile.
+func (s *Service) parkedEgressSpecs(holders map[string][]string, sandboxes []egress.Spec) []egress.Spec {
 	v := s.podAddresses()
 	if v == nil {
 		return nil
+	}
+	claimed := make(map[netip.Addr]string, len(sandboxes))
+	for _, sp := range sandboxes {
+		if sp.IP.IsValid() {
+			claimed[sp.IP.Unmap()] = sp.ID
+		}
 	}
 	var out []egress.Spec
 	for _, p := range v.ParkedAddresses() {
 		addr, err := netip.ParseAddr(p.IP)
 		if err != nil {
+			continue
+		}
+		if id, ok := claimed[addr.Unmap()]; ok {
+			s.logger.Warn("egress: a parked pod's address is a sandbox's in the gateway's state; its shut entry is left out",
+				"pod", p.ID, "ip", p.IP, "sandbox_id", id)
 			continue
 		}
 		if heldByOthers(holders, p.IP, p.ID) {

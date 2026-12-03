@@ -2715,9 +2715,11 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// A recreate-policy create starts nothing before a recent read proves
 	// this node owns the sandbox (V3). Before admission, so a refusal has
 	// nothing to roll back.
-	if err := s.requireOwnershipToStart(ctx, sandboxID, secrets.IncarnationIDFromContext(ctx), req.Failover); err != nil {
+	ownershipDone, err := s.requireOwnershipToStart(ctx, sandboxID, secrets.IncarnationIDFromContext(ctx), req.Failover)
+	if err != nil {
 		return nil, err
 	}
+	defer ownershipDone()
 
 	// Admission check uses normalized values (req.CPU/MemoryMB are guaranteed
 	// > 0 by normalizeCreateRequest above), so a default-sized request still
@@ -3280,9 +3282,11 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	}
 
 	// As on the docker path: no start before a recent ownership read (V3).
-	if err := s.requireOwnershipToStart(ctx, sandboxID, secrets.IncarnationIDFromContext(ctx), req.Failover); err != nil {
+	ownershipDone, err := s.requireOwnershipToStart(ctx, sandboxID, secrets.IncarnationIDFromContext(ctx), req.Failover)
+	if err != nil {
 		return nil, err
 	}
+	defer ownershipDone()
 
 	// Admission check mirrors the docker path. The capacity model is
 	// runtime-agnostic — a firecracker VMM's vCPU/memory footprint
