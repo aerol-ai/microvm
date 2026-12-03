@@ -871,12 +871,17 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	for k, v := range goConsts(t, filepath.Join(fc, "coldboot_agent.go")) {
 		drv[k] = v
 	}
+	// The measured texts live in pkg/confidential, which the driver and
+	// the server both use.
+	for k, v := range goConsts(t, filepath.Join(root, "pkg", "confidential", "confidential.go")) {
+		drv[k] = v
+	}
 	for initName, drvName := range map[string]string{
 		"hostPort":        "guestInitPort",
 		"protocolVersion": "guestInitProtocol",
-		"imageMeasure":    "guestImageMeasure",
-		"profileMeasure":  "guestProfileMeasure",
-		"sandboxMeasure":  "guestSandboxMeasure",
+		"imageMeasure":    "ImageMeasure",
+		"profileMeasure":  "ProfileMeasure",
+		"sandboxMeasure":  "SandboxMeasure",
 		"agentPath":       "guestToolboxPath",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
@@ -998,17 +1003,17 @@ func mapLitKeys(t *testing.T, path, name string) []string {
 }
 
 // TestDriverPinsTheGuestPCRs: the driver checks every confidential boot's
-// attestation document against PCR0, PCR1, PCR2 and PCR6 compiled into
-// sandboxd (internal/runtime/firecracker nitro_guest.go). They must be the
-// values nitro.env pins, the EIF the agent image carries: a new guest with
-// old values in the driver would refuse every confidential create.
+// attestation document, and a server every release's, against PCR0, PCR1,
+// PCR2 and PCR6 compiled into sandboxd (pkg/confidential). They must be
+// the values nitro.env pins, the EIF the agent image carries: a new guest
+// with old values in sandboxd would refuse every confidential create.
 func TestDriverPinsTheGuestPCRs(t *testing.T) {
 	env := readGuestInitrdEnv(t)
-	drv := goConsts(t, filepath.Join(repoRoot(t), "internal", "runtime", "firecracker", "nitro_guest.go"))
+	drv := goConsts(t, filepath.Join(repoRoot(t), "pkg", "confidential", "confidential.go"))
 	for _, n := range []string{"0", "1", "2", "6"} {
-		pin, got := env["NITRO_GUEST_PCR"+n+"_X86_64"], drv["guestPCR"+n]
+		pin, got := env["NITRO_GUEST_PCR"+n+"_X86_64"], drv["PCR"+n]
 		if pin == "" || got != pin {
-			t.Errorf("the driver's guestPCR%s = %q, nitro.env pins %q: update nitro_guest.go with nitro.env", n, got, pin)
+			t.Errorf("pkg/confidential's PCR%s = %q, nitro.env pins %q: update pkg/confidential with nitro.env", n, got, pin)
 		}
 	}
 }

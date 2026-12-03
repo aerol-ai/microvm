@@ -467,6 +467,19 @@ func (c *capacityLeaseCache) attemptedAt(nodeID string) time.Time {
 // hasLease reports whether nodeID already holds a lease that can expire. It
 // is the difference between "this node is schedulable until its TTL runs out"
 // and "this node has never been reached", which the sweep budgets separately.
+// confidentialGuests reports whether nodeID's lease says it runs
+// confidential guests (capacity.Snapshot.ConfidentialGuests). No lease
+// says no.
+func (c *capacityLeaseCache) confidentialGuests(nodeID string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	lease, ok := c.leases[nodeID]
+	return ok && lease.snapshot.ConfidentialGuests
+}
+
 func (c *capacityLeaseCache) hasLease(nodeID string) bool {
 	if c == nil {
 		return false

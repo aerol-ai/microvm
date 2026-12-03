@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,6 +313,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	host.GPUVendor = cfg.HostGPUVendor
 	advertised, switchedOff := supportedRuntimesForConfig(cfg)
 	host.SupportedRuntimes = advertised
+	// A server records the Firecracker sandboxes it places here as
+	// confidential (internal/cluster fsm_confidential.go).
+	host.ConfidentialGuests = slices.Contains(advertised, models.RuntimeFirecrackerNitro) && cfg.FirecrackerConfidential()
 	warnSwitchedOffRuntimes(logger, switchedOff)
 	host.Labels = hostLabels(cfg)
 	// Phase 5: the per-VMM RSS sampler is constructed up front when

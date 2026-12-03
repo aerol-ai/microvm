@@ -1,5 +1,10 @@
 package runtime
 
+import (
+	"context"
+	"time"
+)
+
 // GuestAttestation is the result of one measured boot's attestation check
 // (plans/security-gaps-m1-m4.md §5.2 point 7): a confidential Nitro VM's
 // guest attested what it booted, and the driver checked the document
@@ -58,3 +63,21 @@ const (
 	// the boot failed after it.
 	GuestAttestationGuestFailed = "guest_failed"
 )
+
+// GuestReleaser releases a confidential guest's secrets (plans/security-
+// gaps-m1-m4.md §5.2 point 4; eng review D7, D12, D13): a nonce from a
+// server, then the guest's attestation on it for the sandbox's
+// cloud-identity token, sealed to the guest's own key (pkg/attestbox). The
+// worker carries the sealed token and cannot read it. *service.Service
+// implements it; the Firecracker driver asks it during a confidential boot.
+type GuestReleaser interface {
+	GuestReleaseNonce(ctx context.Context, sandboxID string) ([]byte, error)
+	ReleaseGuestToken(ctx context.Context, sandboxID string, nonce, nsmAnswer []byte) (GuestRelease, error)
+}
+
+// GuestRelease is a released token, sealed to the guest's key, and when
+// it expires.
+type GuestRelease struct {
+	Sealed  []byte
+	Expires time.Time
+}
