@@ -173,9 +173,13 @@ func FetchClusterCA(ctx context.Context, joinURL, token, want string) ([]byte, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, fetchCATimeout)
 	defer cancel()
+	// One read per call, on a transport of its own: no keep-alive, so the
+	// connection closes with the answer instead of idling in a pool that
+	// nothing reuses (one per pod-mode worker's join).
 	c := &http.Client{Transport: &http.Transport{
-		DialContext:     (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- checked after the handshake: the token's MACs, the CA hash pin and servedByCellNode
+		DisableKeepAlives: true,
+		DialContext:       (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- checked after the handshake: the token's MACs, the CA hash pin and servedByCellNode
 	}}
 	u := strings.TrimRight(joinURL, "/") + clusterInfoPath + "?token_id=" + url.QueryEscape(id)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)

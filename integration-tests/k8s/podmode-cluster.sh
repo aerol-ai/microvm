@@ -190,14 +190,17 @@ while read -r name zone wip; do
 done <<<"$workers"
 # Its own worker's proxy, named by hand, answers; another worker's does not
 # answer at all: the sandbox pod's gateway policy reaches its worker only.
+# The policy drops the packets, so the connect times out (curl exit 28). A
+# refused connect (7) would mean they reached the other worker's pod.
+curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
 out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
 grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
 out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
-[[ "$out" == *"rc=28"* || "$out" == *"rc=7"* ]] && [[ "$out" != *"code=200"* ]]
-step "the same sandbox cannot reach another worker's proxy ($other_ip; curl ${out##*rc=})" $? "$out"
+[[ "$(curl_rc "$out")" == 28 && "$out" != *"code=200"* ]]
+step "the same sandbox cannot reach another worker's proxy ($other_ip; curl $(curl_rc "$out"))" $? "$out"
 out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
-[[ "$out" == *"rc=28"* || "$out" == *"rc=7"* ]]
-step "nor another worker's DNS port ($other_ip:53, TCP; curl ${out##*rc=})" $? "$out"
+[[ "$(curl_rc "$out")" == 28 ]]
+step "nor another worker's DNS port ($other_ip:53, TCP; curl $(curl_rc "$out"))" $? "$out"
 
 echo "== failover behind the fence (plan D17)"
 read -r wa za _ <<<"$(head -1 <<<"$workers")"
