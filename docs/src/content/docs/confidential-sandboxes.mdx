@@ -48,7 +48,7 @@ The guest calls `sts.<region>.amazonaws.com` and `kms.<region>.amazonaws.com` ov
     cidrs: [10.20.30.0/24]   # the subnets of your STS and KMS endpoints
   ```
 
-A sandbox's own egress policy keeps these two names open during every boot of its guest, the first one and each start. If the policy has an allow list, egress profiles or a deny list, AerolVM adds them to its allow list; block-all becomes an allow list of just these two names. A sandbox with no egress policy, or in learn mode, is left as it is. Every other rule of the policy still holds while the guest boots. A policy names hosts, not ports, so the two names are open on ports 80 and 443. That opens nothing more: the egress gateway looks up each name and connects to it itself, and the guest uses only 443. A policy with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker. Because the gateway reaches the two names even where a deny list or [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) blocks their addresses, those do not cut the guest off. With VPC endpoints, the `internal_zone` above is still needed: the gateway reaches a private address only for a name listed there.
+A sandbox's own egress policy keeps these two names open during every boot of its guest, the first one and each start. If the policy has an allow list, egress profiles or a deny list, AerolVM adds them to its allow list; block-all becomes an allow list of just these two names. A sandbox with no egress policy at all, or in learn mode, is left as it is. But a create that sets no policy first gets the operator's default policy, if the private-network policy file has one, and on a worker with [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) it gets the private-range deny list. The two names are then added to that, so it needs the egress gateway too. With `SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`, that is every KMS sandbox that does not set its own policy. Every other rule of the policy still holds while the guest boots. A policy names hosts, not ports, so the two names are open on ports 80 and 443. That opens nothing more: the egress gateway looks up each name and connects to it itself, and the guest uses only 443. A policy with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker. Because the gateway reaches the two names even where a deny list or [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) blocks their addresses, those do not cut the guest off. With VPC endpoints, the `internal_zone` above is still needed: the gateway reaches a private address only for a name listed there.
 
 A create is refused at once, with `409`, if the `ceiling` in the private-network policy file does not take the two names: no policy can reach past the ceiling. Add them to `ceiling.allow_out` (for example `*.eu-west-1.amazonaws.com`). This is better than a guest that boots and then cannot reach its key. A missing `internal_zone` entry cannot be caught at create, because it depends on what the names resolve to: the guest's boot then fails while it waits for its key.
 
@@ -87,7 +87,7 @@ Give that role this trust policy:
 
 ## Step 2: write the key policy
 
-Use a KMS key that holds only confidential sandboxes' disk keys. Add these two statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names. The second refuses, to everyone, every call that could hand out the key's material without an attestation document:
+Use a KMS key that holds only confidential sandboxes' disk keys. Add these three statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names. The other two refuse, to everyone, every call that could hand out the key's material, unless it carries an attestation document of AerolVM's guest image:
 
 ```json
 [
@@ -118,17 +118,34 @@ Use a KMS key that holds only confidential sandboxes' disk keys. Add these two s
     "Condition": {
       "Null": { "kms:RecipientAttestation:PCR0": "true" }
     }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialForAnotherImage",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>" }
+    }
   }
 ]
 ```
 
-The `Deny` matters because the first statement is not the only way to the key. Your account's admin statement lets IAM policies grant the key too, and a grant can name another principal. A `Deny` wins over all of them. A call with no attestation document has no `kms:RecipientAttestation:PCR0` value, so `Null` is true and the call is refused:
+The two `Deny` statements matter because the first statement is not the only way to the key. Your account's admin statement lets IAM policies grant the key too, and a grant can name another principal. An explicit `Deny` in the key policy overrides every `Allow`, from this policy, an IAM policy or a grant. These two refuse the calls listed below, to every principal, when:
+
+- **the call carries no attestation document.** It then has no `kms:RecipientAttestation:PCR0` value, so `Null` is true.
+- **the document is not of AerolVM's guest image.** Its PCR0 is not the one you list, so `StringNotEqualsIgnoreCase` is true. This stops a principal with its own grant on the key from taking the key into an enclave it built itself.
+
+They are two statements, not one, because all the conditions of one statement must hold for it to apply: one statement with both conditions would let a document of another image through. Use the same PCR0 values as in the first statement. When you upgrade, add the new release's PCR0 to both (a list of values refuses a PCR0 that matches none of them).
+
+The calls they refuse:
 
 - **`kms:Decrypt`, `kms:GenerateDataKey*` and `kms:DeriveSharedSecret`** return key material. With an attestation document, KMS encrypts what it returns to the key in the document, so only that guest can read it. Without one, it would return plain text. `GenerateDataKey*` also covers `GenerateDataKeyPair` and the two `WithoutPlaintext` forms.
 - **`kms:ReEncrypt*`** never takes an attestation document, so it is always refused. It would move a disk key's ciphertext under another KMS key, where its caller could decrypt it.
 - The admin calls (key policy, alias, rotation, deletion) are not in the list, so your account still manages the key.
 
-The `Deny` is why the key should hold nothing else: it also refuses any other use of the key that sends no attestation document.
+The two `Deny` statements are why the key should hold nothing else: they also refuse any other use of the key that does not send a document of AerolVM's guest image.
 
 What each condition of the first statement holds:
 
@@ -202,7 +219,7 @@ Compute it with any SDK language:
 </Tabs>
 
 <Aside type="caution">
-PCR0 changes with every AerolVM release that changes the guest. Before you upgrade the workers, add the new release's PCR0 to the policy (a condition value can be a list), or the upgraded workers cannot start stopped sandboxes or make new ones. Remove the old value once no worker runs the old release.
+PCR0 changes with every AerolVM release that changes the guest. Before you upgrade the workers, add the new release's PCR0 to the policy, in the first statement and in the `AerolVMNoKeyMaterialForAnotherImage` statement (a condition value can be a list), or the upgraded workers cannot start stopped sandboxes or make new ones. Remove the old value once no worker runs the old release.
 </Aside>
 
 ## Step 3: create the sandbox
@@ -294,6 +311,10 @@ With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sand
 
 The sandbox's own program (its image's command, or `containerCommand`) runs as usual, and its ports work through [public URLs](/public-urls/) and the port proxy. In a sealed sandbox the port proxy connects to the sandbox's own network address, never to `127.0.0.1`, so a program that listens only on `127.0.0.1` stays out of the host's reach. Listen on `0.0.0.0` for a port you want to reach. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
 
+<Aside type="caution">
+The port proxy runs inside the sandbox. A call it passes on to a program that listens on `0.0.0.0` comes from the sandbox's own address, over its loopback interface (`lo`). So a program that trusts callers on the same machine also trusts the host's proxied calls: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`. In a sealed sandbox, ask every caller for a password or key.
+</Aside>
+
 The `open` profile allows everything, as on any sandbox. By default a server releases no token to an `open` guest (`SB_CONFIDENTIAL_PROFILES=sealed`), and a key policy that requires PCR17 = `sealed` gives one nothing either, because the host could run commands inside it and read the key. Keep both: the server's check stops an `open` guest early, and your key policy holds even if a server is set to release to `open` guests.
 
 ## What each side checks
@@ -306,7 +327,7 @@ The `open` profile allows everything, as on any sandbox. By default a server rel
 | PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
 | PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
 | the sandbox's ID in the encryption context | your key policy, with the session tag | one sandbox opening another's disk |
-| an attestation document on every call that returns key material | your key policy (the `Deny`) | anyone, even an admin, getting the key in the clear |
+| an attestation document of AerolVM's guest image on every call that returns key material | your key policy (the two `Deny` statements) | anyone, even an admin or a principal with its own grant, getting the key in the clear or into an enclave of another image |
 | the `sandbox` session tag | your role's trust policy | an ordinary sandbox's token becoming the role |
 
 The server's checks run on a server, not on the worker, once your cluster's servers sign tokens. On a single node the node is its own server. Then your key policy is what holds against root on that machine.
@@ -316,6 +337,8 @@ The server's checks run on a server, not on the worker, once your cluster's serv
 Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, and its image. A worker cannot change that record. Servers check a guest's image against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
 
 This needs cluster version 23 on every server: run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). A KMS sandbox placed before that has no record, so its guest gets no token and cannot start again. Delete it and create it again.
+
+The same goes for a confidential sandbox created before your servers started to [sign tokens](/sandbox-tokens/): a worker placed it, so it has no record. Once servers sign, its guest gets no token, and the ordinary sign route signs its token as for any ordinary sandbox (that token has no `sandbox` session tag, so your role's trust policy refuses it). After you turn on server signing, delete such sandboxes and create them again.
 
 ## Limits
 
@@ -337,5 +360,6 @@ This needs cluster version 23 on every server: run `aerolvm upgrade finalize` af
 | In a cluster, every create or start fails with `the release of the sandbox's token` | The cluster version may be below 23, or the sandbox was placed before it reached 23. See [In a cluster](#in-a-cluster). |
 | 409 `confidential_refused: it cannot pause` | Use stop. |
 | 403 `refused: this confidential sandbox's profile is sealed` | The sandbox is `sealed`; the host cannot run commands in it or read its files. |
+| A create or start waits up to about 7 minutes, then fails at `DISK` | The guest could not reach STS or KMS: an AWS outage, or a network path that drops its calls (the egress gateway, a VPC endpoint, a missing `internal_zone` entry). The guest tries each of its two AWS calls for up to 3.5 minutes before it gives up, and the worker waits for it. A gateway that does not take the sandbox at all fails the boot at once instead. |
 | A create or start fails with `the release of the sandbox's token` | A server refused the guest's document. The audit log's `guest_attestation` record says which check. |
 | A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |

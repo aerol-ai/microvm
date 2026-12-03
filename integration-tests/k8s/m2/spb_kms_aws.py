@@ -137,12 +137,16 @@ KEY_MATERIAL_ACTIONS = ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDa
 def key_policy(account, role_arn, pcr0, pcr19):
     """The account root as admin (so the key can never lock everyone out),
     and the role's two disk-key calls, only for an attested guest of the
-    sealed profile with this KMS text, and only for its own sandbox. Then a
-    Deny, for everyone, of every key-material call that carries no
-    attestation document: no other statement, IAM policy or grant can hand
-    the key out in the clear (ReEncrypt never carries one, so it is refused
-    outright). The admin calls (the policy, the alias, the deletion) are
-    not key-material calls, so the root stays the key's admin."""
+    sealed profile with this KMS text, and only for its own sandbox. Then
+    two Denies, for everyone, of every key-material call: one that carries
+    no attestation document (ReEncrypt never carries one, so it is refused
+    outright), and one whose document is not of this release's guest image
+    (PCR0). So no other statement, IAM policy or grant can hand the key out
+    in the clear, or into an enclave of someone else's image. They are two
+    statements because the conditions of one statement must all hold: a
+    Null and a StringNotEquals in one statement would deny only a call that
+    is both. The admin calls (the policy, the alias, the deletion) are not
+    key-material calls, so the root stays the key's admin."""
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
          "Action": "kms:*", "Resource": "*"},
@@ -159,6 +163,9 @@ def key_policy(account, role_arn, pcr0, pcr19):
         {"Sid": "NoKeyMaterialWithoutAttestation", "Effect": "Deny", "Principal": "*",
          "Action": KEY_MATERIAL_ACTIONS, "Resource": "*",
          "Condition": {"Null": {"kms:RecipientAttestation:PCR0": "true"}}},
+        {"Sid": "NoKeyMaterialForAnotherImage", "Effect": "Deny", "Principal": "*",
+         "Action": KEY_MATERIAL_ACTIONS, "Resource": "*",
+         "Condition": {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR0": pcr0.lower()}}},
     ]}
 
 

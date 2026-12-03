@@ -393,6 +393,14 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
 			"Resource":  "*",
 			"Condition": map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR0": "true"}}},
+		// ...and a call whose document is of another image: a principal
+		// with its own grant cannot take the key into its own enclave. A
+		// second statement, not a second condition: one statement's
+		// conditions must all hold.
+		map[string]any{"Sid": "NoKeyMaterialForAnotherImage", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}},
 	}}
 	if !reflect.DeepEqual(kpol, wantKP) {
 		got, _ := json.MarshalIndent(kpol, "", " ")
