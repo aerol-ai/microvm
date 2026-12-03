@@ -2024,6 +2024,14 @@ func (s *Service) replayClusterExposedPorts(ctx context.Context, id string, expo
 	var firstErr error
 	for port, route := range exposedPorts {
 		if _, err := s.exposePort(ctx, id, port, route.Protocol, route.Visibility, route.HostPort); err != nil {
+			if errors.Is(err, ErrPodLinksUnsupported) {
+				// A port stored before pod mode refused links: nothing can
+				// serve it, and every retry gets the same answer, so it must
+				// not fail the recreate the owner watcher would retry.
+				s.logger.Info("cluster: a pod-mode sandbox's stored port is not exposed again; pod mode serves no links",
+					"sandbox_id", id, "port", port)
+				continue
+			}
 			s.logger.Warn("cluster: re-expose after recreate failed; owner watcher will retry",
 				"sandbox_id", id, "port", port, "protocol", route.Protocol, "host_port", route.HostPort, "err", err)
 			if firstErr == nil {
@@ -5684,6 +5692,11 @@ func (s *Service) exposePort(ctx context.Context, id string, port int, protocol,
 	requestedVisibility, err := models.ValidExposedPortVisibility(visibility)
 	if err != nil {
 		return models.ExposePortResponse{}, fmt.Errorf("%w: %v", ErrTokenVisibilityInvalid, err)
+	}
+	// Pod mode: no link can reach the pod. Before the public flip below,
+	// so a refused call changes nothing.
+	if isPodSandbox(sandbox) {
+		return models.ExposePortResponse{}, ErrPodLinksUnsupported
 	}
 	// IRON RULE (plans/custom-domains.md): a sandbox with custom domains
 	// cannot also publish protocol=tcp/tls exposures. The L4 listener is

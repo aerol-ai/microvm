@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/store"
@@ -77,6 +78,15 @@ func (s *Service) syncSandboxPublicRouteHeld(ctx context.Context, sandbox *model
 	}
 	return s.writeSandboxPublicRoute(ctx, current)
 }
+
+// ErrPodLinksUnsupported is an expose_port on a pod-mode sandbox (501
+// sandbox_links_unavailable). Its ports answer only its own worker's pinned
+// mTLS link, which no HTTPS edge can use, and pod mode runs no edge (the
+// chart refuses edge.enabled). Before this refusal the call flipped the
+// sandbox public, stored the port and returned a link that served nothing.
+// It comes before any change, so a retry or a concurrent duplicate gets the
+// same answer and the sandbox stays as it was.
+var ErrPodLinksUnsupported = fmt.Errorf("expose_port refused: a pod-mode sandbox takes calls only from its own worker, and pod mode runs no HTTPS edge, so no link would reach it; use the toolbox API (/v1/sandboxes/{id}/toolbox) instead: %w", models.ErrRuntimeNotImplemented)
 
 // writeSandboxPublicRoute writes the root route and the custom-domain routes
 // in the shape the ownership fence asks for: while this node cannot confirm

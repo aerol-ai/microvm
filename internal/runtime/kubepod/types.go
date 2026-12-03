@@ -44,8 +44,19 @@ type PodSpec struct {
 	Containers                    []Container         `json:"containers"`
 	Volumes                       []Volume            `json:"volumes,omitempty"`
 	NodeName                      string              `json:"nodeName,omitempty"`
+	NodeSelector                  map[string]string   `json:"nodeSelector,omitempty"`
+	Tolerations                   []Toleration        `json:"tolerations,omitempty"`
 	DNSPolicy                     string              `json:"dnsPolicy,omitempty"`
 	DNSConfig                     *PodDNSConfig       `json:"dnsConfig,omitempty"`
+}
+
+// Toleration is core/v1 Toleration.
+type Toleration struct {
+	Key               string `json:"key,omitempty"`
+	Operator          string `json:"operator,omitempty"`
+	Value             string `json:"value,omitempty"`
+	Effect            string `json:"effect,omitempty"`
+	TolerationSeconds *int64 `json:"tolerationSeconds,omitempty"`
 }
 
 // PodDNSConfig is the pod's resolver settings (with DNSPolicy "None", the
