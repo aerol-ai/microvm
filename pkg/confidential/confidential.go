@@ -76,10 +76,10 @@ func MeasuredPCRHex(text string) string { return hex.EncodeToString(MeasuredPCR(
 // against. integration-tests/safety keeps them equal to the pins
 // (TestDriverPinsTheGuestPCRs).
 const (
-	PCR0 = "e529202355aee82562e454b831df8b1a4370e0a2840fb1ca3f2480975022cce687ff5d2a619a4ec536486fe478833360"
-	PCR1 = "b0c6258b7246e4e992481f430b1fad2e35e5b52b882b63e88616593e8881db34156ce50976495081d76545300ee45055"
+	PCR0 = "00875ba29e8b4831c45dca5dcbc21d36db815e76e16c07ce417cd127f429bb6a5b6c6eb69787303789da4bf15bc09018"
+	PCR1 = "cc9c4581c91dbb636d98ba8045560f3ce46800fbd375bbf6df612a44ff79076d836774dfeaac56c9665e08d951a0721d"
 	PCR2 = "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a"
-	PCR6 = "e5e7c27071af014714bce59ee66b95672e899fafab5808d8696143a89def95e1f35f991fff54358a0db9ca583556cdee"
+	PCR6 = "6ee956a26e1d4bfc0a10b558997da00018f53b6a228004acc7d9f88d56c8024e966fbf8a084cd102eec1f946aee8e533"
 )
 
 // PublishedPCRs are the pins by PCR index.
