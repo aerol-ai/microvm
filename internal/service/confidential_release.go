@@ -440,7 +440,7 @@ func (s *Service) ReleaseGuestToken(ctx context.Context, sandboxID string, nonce
 		return runtime.GuestRelease{}, err
 	}
 	s.recordGuestRelease(ctx, sandboxID, resp)
-	return runtime.GuestRelease{Sealed: resp.Sealed, Expires: time.Unix(resp.Claims.Expiry, 0).UTC()}, nil
+	return runtime.GuestRelease{Sealed: resp.Sealed, Expires: time.Unix(resp.Claims.Expiry, 0).UTC(), KeyID: resp.KeyID}, nil
 }
 
 // recordGuestRelease writes the release's identity.token_issued record:

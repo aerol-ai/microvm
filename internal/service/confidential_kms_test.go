@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/attestbox"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/mounts"
@@ -29,6 +33,7 @@ type releasingFC struct {
 	mu       sync.Mutex
 	released []map[string]any // the claims of each token the guest got
 	pending  []bool           // whether the create was expected when its guest asked
+	agent    *fakeAgent
 }
 
 func (r *releasingFC) Create(ctx context.Context, req models.CreateSandboxRequest, id, tok string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
@@ -68,7 +73,67 @@ func newKMSHarness(t *testing.T) (*Service, *releasingFC, *policyRuntime) {
 	}
 	fc := &releasingFC{confidentialFC: confidentialFC{firewalledFC{rt}}, svc: svc, f: f}
 	svc.SetFirecrackerRuntime(fc)
+	fc.agent = &fakeAgent{f: f}
+	svc.identity.confidentialCall = fc.agent.call
+	svc.identity.deliver = func(context.Context, *models.Sandbox, string) error {
+		fc.agent.mu.Lock()
+		defer fc.agent.mu.Unlock()
+		fc.agent.plaintext++
+		return nil
+	}
 	return svc, fc, rt
+}
+
+// fakeAgent is a confidential guest's agent: its attested token routes,
+// with the fixture's guest key and documents.
+type fakeAgent struct {
+	f *releaseFixture
+
+	mu        sync.Mutex
+	attests   int
+	sandboxes []string // whose token each sealed delivery held
+	errs      []error
+	plaintext int // tokens pushed in the clear: must stay 0
+	fail      error
+}
+
+func (a *fakeAgent) call(_ context.Context, sb *models.Sandbox, path string, body, out any) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.fail != nil {
+		return a.fail
+	}
+	in := body.(map[string]string)
+	switch path {
+	case identityAttestPath:
+		a.attests++
+		nonce, _ := base64.StdEncoding.DecodeString(in["nonce"])
+		raw, _ := json.Marshal(map[string]string{"key_id": "k1",
+			"document": base64.StdEncoding.EncodeToString(a.f.doc(sb.ID, sb.OwnerRef, nonce, nil))})
+		return json.Unmarshal(raw, out)
+	case identitySealedTokenPath:
+		sealed, _ := base64.StdEncoding.DecodeString(in["sealed"])
+		tok, err := attestbox.Open(a.f.key, sealed)
+		if err != nil || in["key_id"] != "k1" {
+			a.errs = append(a.errs, fmt.Errorf("sealed token %q: %v", in["key_id"], err))
+			return err
+		}
+		parts := strings.Split(string(tok), ".")
+		claims := map[string]any{}
+		if len(parts) == 3 {
+			b, _ := base64.RawURLEncoding.DecodeString(parts[1])
+			_ = json.Unmarshal(b, &claims)
+		}
+		a.sandboxes = append(a.sandboxes, fmt.Sprint(claims["sandbox"]))
+		return nil
+	}
+	return fmt.Errorf("no route %s", path)
+}
+
+func (a *fakeAgent) delivered() ([]string, int, []error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.sandboxes), a.plaintext, slices.Clone(a.errs)
 }
 
 func kmsCreateRequest(f *releaseFixture) models.CreateSandboxRequest {
@@ -83,7 +148,8 @@ func paymentsCtx() context.Context {
 // On a KMS node a confidential create takes its identity: the guest gets
 // its token while it boots, sealed to its attested key, checked against
 // the create in flight (the row does not exist yet). The identity gives
-// the guest no env, and no token is ever pushed in the clear. Its policy
+// the guest no env. The workload's token comes the same way, never in the
+// clear: the first one after the create, and each refresh. Its policy
 // keeps STS and KMS open (block-all becomes an allow list of just them),
 // and a stop timer is taken.
 func TestConfidentialKMSCreate(t *testing.T) {
@@ -118,19 +184,76 @@ func TestConfidentialKMSCreate(t *testing.T) {
 	if _, err := svc.store.GetSandboxIdentity(ctx, resp.ID); err != nil {
 		t.Fatalf("identity row: %v", err)
 	}
-	// Never pushed in the clear, by the create's push or the refresher.
-	delivered := 0
-	svc.identity.deliver = func(context.Context, *models.Sandbox, string) error { delivered++; return nil }
-	row.Status = models.SandboxStatusStarted
-	if err := svc.store.Upsert(ctx, row); err != nil {
+	// The create's first token, sealed to the agent's attested key.
+	waitAttested(t, svc, fc.agent, resp.ID, 1)
+	idrow, _ := svc.store.GetSandboxIdentity(ctx, resp.ID)
+	if idrow.TokenExpiresUnix <= fc.f.now.Unix() || idrow.TokenKeyID == "" {
+		t.Fatalf("the row does not record the token: %+v", idrow)
+	}
+	// A refresh: a new attestation, a new release.
+	if !svc.refreshOne(ctx, idrow) {
+		t.Fatal("the refresh did not deliver")
+	}
+	waitAttested(t, svc, fc.agent, resp.ID, 2)
+}
+
+// waitAttested waits until the agent has n sealed tokens for id, all its
+// own, and none came in the clear.
+func waitAttested(t *testing.T, svc *Service, a *fakeAgent, id string, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		got, plain, errs := a.delivered()
+		_, busy := svc.identity.inflight.Load(id)
+		if len(errs) > 0 || plain != 0 {
+			t.Fatalf("agent errors %v, %d plaintext tokens", errs, plain)
+		}
+		if len(got) >= n && !busy {
+			for _, sb := range got {
+				if sb != id {
+					t.Fatalf("a token for %s", sb)
+				}
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d sealed tokens, want %d", len(got), n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A refresh the agent or a server refuses delivers nothing and is
+// recorded on the row; the next pass tries again.
+func TestConfidentialKMSRefreshFails(t *testing.T) {
+	svc, fc, _ := newKMSHarness(t)
+	resp, err := svc.CreateSandbox(paymentsCtx(), kmsCreateRequest(fc.f))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if done, err := svc.pushIdentityTokenByID(ctx, resp.ID, identityPushStart); !done || err != nil {
-		t.Fatalf("push = %v, %v", done, err)
-	}
+	waitAttested(t, svc, fc.agent, resp.ID, 1)
+	ctx := context.Background()
 	idrow, _ := svc.store.GetSandboxIdentity(ctx, resp.ID)
-	if svc.refreshOne(ctx, idrow) || delivered != 0 {
-		t.Fatalf("a token was pushed in the clear (%d)", delivered)
+	for name, edit := range map[string]func(){
+		"the agent is too old": func() { fc.agent.fail = errIdentityToolboxTooOld },
+		"the agent answers junk": func() {
+			fc.agent.fail = nil
+			svc.identity.confidentialCall = func(_ context.Context, _ *models.Sandbox, _ string, _, out any) error {
+				return json.Unmarshal([]byte(`{"document":"!!","key_id":""}`), out)
+			}
+		},
+		"no nonce": func() {
+			svc.identity.confidentialCall = fc.agent.call
+			svc.cfg.ConfidentialKMSKeyARN = ""
+		},
+	} {
+		edit()
+		if svc.refreshOne(ctx, idrow) {
+			t.Errorf("%s: the refresh delivered", name)
+		}
+		if row, _ := svc.store.GetSandboxIdentity(ctx, resp.ID); row.LastError == "" {
+			t.Errorf("%s: no error recorded", name)
+		}
 	}
 }
 

@@ -174,11 +174,6 @@ func (s *Service) pushIdentityTokenByID(ctx context.Context, id, why string) (do
 	if err != nil {
 		return false, err
 	}
-	if s.isConfidentialSandbox(sb) {
-		// Never in the clear: a confidential guest's token is sealed to
-		// its attested key (confidential_release.go).
-		return true, nil
-	}
 	if sb.Status != models.SandboxStatusStarted || sb.ContainerIP == "" {
 		// Not up yet right after a create (wait for it), or stopped (the
 		// next start pushes).
@@ -228,6 +223,11 @@ func (s *Service) pushIdentityToken(ctx context.Context, sb *models.Sandbox, row
 	// create: the team in the subject never comes from anywhere else.
 	if err := s.identityRoleStillAllowed(ctx, sb.OwnerRef, row.RoleTag); err != nil {
 		return err
+	}
+	if s.isConfidentialSandbox(sb) {
+		// Never in the clear: sealed to a key its agent made, after a
+		// server checked its attestation (confidential_refresh.go).
+		return s.pushConfidentialToken(ctx, sb, row, why)
 	}
 	tok, err := s.signIdentityToken(ctx, sb, row)
 	if err != nil {
@@ -439,7 +439,7 @@ func (s *Service) refreshOne(ctx context.Context, row store.SandboxIdentity) boo
 	}
 	defer s.identity.inflight.Delete(row.SandboxID)
 	sb, err := s.store.Get(ctx, row.SandboxID)
-	if err != nil || sb.Status != models.SandboxStatusStarted || s.isConfidentialSandbox(sb) {
+	if err != nil || sb.Status != models.SandboxStatusStarted {
 		return false
 	}
 	if err := s.pushIdentityToken(ctx, sb, row, identityPushRefresh); err != nil {

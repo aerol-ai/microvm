@@ -363,10 +363,22 @@ func (c bootConfig) measurements() [measuredPCRs]string {
 // (agentEnvKeys), so the agent keeps the measured profile.
 const agentProfileEnv = "SB_TOOLBOX_PROFILE"
 
+// identityTokenFile is where the agent writes the sandbox's token
+// (cmd/toolboxd identity_token.go; internal/cloudidentity TokenFile).
+const identityTokenFile = "/run/aerolvm/identity/token"
+
 // agentEnv is the agent's environment: a fixed home, terminal, PATH and
-// profile, then the host's variables (agentEnvKeys only), sorted.
+// profile; with KMS, the cloud identity the cloud SDKs read, from what
+// PCR19 measured (the role, and the token file the agent keeps fresh); then
+// the host's variables (agentEnvKeys only, which name none of these),
+// sorted. The agent's children inherit it, so the sandbox's programs find
+// the role without the host handing them any env.
 func (c bootConfig) agentEnv() []string {
 	env := []string{"HOME=/", "TERM=linux", agentPATH, agentProfileEnv + "=" + c.Profile}
+	if c.KMS != nil {
+		env = append(env, "AEROLVM_IDENTITY_TOKEN_FILE="+identityTokenFile,
+			"AWS_ROLE_ARN="+c.KMS.RoleARN, "AWS_WEB_IDENTITY_TOKEN_FILE="+identityTokenFile)
+	}
 	keys := make([]string, 0, len(c.AgentEnv))
 	for k := range c.AgentEnv {
 		keys = append(keys, k)
