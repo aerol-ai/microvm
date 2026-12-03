@@ -227,13 +227,16 @@ func TestM2NitroGuestStepVerdicts(t *testing.T) {
 	}
 }
 
-// TestM2NitroCheckDryRunStagesTheGuestFiles: with M2_SPB_GUEST_DIR, spb.sh
-// checks the guest files with the commit's own build.sh --verify and pins,
-// stages them through S3 for this run only (deleted at the end, in the leak
-// check's reach), and hands the machine their link and SHA-256. The kit
-// runs here from a repo of the test's own, whose pins name made-up files.
-func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
-	needTools(t, "python3", "git", "openssl", "od", "tar")
+// m2GuestKit is a repo of a test's own: the M2 kit, and the two guest
+// recipes with pins of made-up guest files, committed; and those files, as
+// gh run download hands them over.
+type m2GuestKit struct {
+	m2, guest, kdir string
+	pcrs            map[string]string
+}
+
+func m2GuestRepo(t *testing.T) m2GuestKit {
+	t.Helper()
 	root := t.TempDir()
 	// The kit, and the two guest recipes with pins of the files below.
 	kit := filepath.Dir(k8sFile(t, "m2", "spb.sh"))
@@ -279,6 +282,18 @@ func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
 	git("init", "-q")
 	git("add", "-A")
 	git("commit", "-q", "-m", "kit")
+	return m2GuestKit{m2: m2, guest: guest, kdir: kdir, pcrs: pcrs}
+}
+
+// TestM2NitroCheckDryRunStagesTheGuestFiles: with M2_SPB_GUEST_DIR, spb.sh
+// checks the guest files with the commit's own build.sh --verify and pins,
+// stages them through S3 for this run only (deleted at the end, in the leak
+// check's reach), and hands the machine their link and SHA-256. The kit
+// runs here from a repo of the test's own, whose pins name made-up files.
+func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
+	needTools(t, "python3", "git", "openssl", "od", "tar")
+	g := m2GuestRepo(t)
+	m2, guest, kdir, pcrs := g.m2, g.guest, g.kdir, g.pcrs
 
 	state := t.TempDir()
 	steps := "kernel-direct kernel-confidential eif-attest eif-negative sandboxd"
@@ -350,6 +365,11 @@ func TestM2SPBKitShipsEveryModule(t *testing.T) {
 	}
 	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh"}
 	for _, f := range mods {
+		// spb_*_aws.py runs on the operator's machine (spb.sh), never on
+		// the Nitro machine: it is not part of the kit.
+		if strings.HasSuffix(f, "_aws.py") {
+			continue
+		}
 		want = append(want, filepath.Base(f))
 	}
 	for _, w := range want {

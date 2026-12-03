@@ -130,6 +130,7 @@ const getDocsSidebarConfig = (): NavigationGroup[] => [
       link('/gvisor-sandbox', '- gVisor'),
       link('/firecracker-sandbox', '- Firecracker'),
       link('/hardware-isolation-on-eks', '- Hardware isolation on EKS'),
+      link('/confidential-sandboxes', '- Confidential sandboxes with KMS'),
       link('/wasm-sandbox', '- WebAssembly (WASM)'),
       // link('/wasm-networking', 'WASM networking'),
       link('/isolate-sandbox', '- V8 isolate'),
