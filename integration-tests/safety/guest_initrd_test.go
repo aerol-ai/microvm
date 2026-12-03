@@ -77,6 +77,8 @@ func TestGuestInitrdPins(t *testing.T) {
 		"NITRO_GUEST_INIT_PACKAGE":            `^\./cmd/aerolvm-guest-init$`,
 		"NITRO_GUEST_DEBIAN_SNAPSHOT":         `^[0-9]{8}T[0-9]{6}Z$`,
 		"NITRO_GUEST_GO_PACKAGES":             `^[a-z0-9.+-]+( [a-z0-9.+-]+)*$`,
+		"NITRO_GUEST_MKFS_PACKAGES":           `^e2fsprogs( [a-z0-9.+-]+)*$`,
+		"NITRO_GUEST_MKFS_LIBS":               `^lib[a-z0-9_]+\.so\.[0-9]+( lib[a-z0-9_]+\.so\.[0-9]+)*$`,
 		"NITRO_GUEST_RUST_PACKAGES":           `^[a-z0-9.+-]+( [a-z0-9.+-]+)*$`,
 		"NITRO_GUEST_EIF_BUILD_COMMIT":        `^[0-9a-f]{40}$`,
 		"NITRO_GUEST_EIF_BUILD_SOURCE_URL":    `^https://codeload\.github\.com/aws/aws-nitro-enclaves-image-format/tar\.gz/[0-9a-f]{40}$`,
@@ -361,6 +363,12 @@ func TestGuestInitrdBuildScript(t *testing.T) {
 		`docker run --rm --platform linux/amd64`,
 		`run_in -v "$repo:/src:ro" "$NITRO_GUEST_GO_IMAGE" bash /recipe/build.sh --inside-initrd`,
 		`run_in "$NITRO_GUEST_RUST_IMAGE" bash /recipe/build.sh --inside-eif build`,
+		// mke2fs comes from the snapshot's packages as they are, and runs
+		// once in the packed root before the initrd is made.
+		`download $NITRO_GUEST_MKFS_PACKAGES`,
+		`dpkg-deb -x "$deb" /build/pkgs`,
+		`guest_mkfs_files /build/root`,
+		`chroot "$root" /lib/ld-linux-x86-64.so.2 --library-path /lib /sbin/mke2fs -V`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("build.sh lacks %q", want)
