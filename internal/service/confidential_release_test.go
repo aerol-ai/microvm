@@ -25,6 +25,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 	nat "github.com/aerol-ai/microvm/pkg/nitroattest/nitroattesttest"
+	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
 const (
@@ -324,6 +325,101 @@ func TestReleaseGuestTokenNeeds(t *testing.T) {
 		}
 		if _, err := h.svc.GuestReleaseNonceFor(ctx, "", false, cluster.GuestReleaseNonceRequest{SandboxID: " "}); err == nil {
 			t.Fatal("a nonce for no sandbox")
+		}
+	})
+}
+
+// A release that cannot finish refuses with the step that failed, and
+// hands back no box: a seal with no randomness, a published pin that is
+// not hex, an answer that is not the NSM's, a role ARN NewKMS refuses.
+func TestReleaseGuestTokenFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		setup  func(h *identityHarness, exp *releaseExpect)
+		answer func(f *releaseFixture, nonce []byte) []byte
+		want   error
+		text   string
+	}{
+		{name: "the seal has no randomness", setup: func(h *identityHarness, _ *releaseExpect) { h.svc.guestRelease.rand = bytes.NewReader(nil) },
+			want: ErrGuestReleaseRefused, text: "seal the token"},
+		{name: "a published pin that is not hex", setup: func(h *identityHarness, _ *releaseExpect) { h.svc.guestRelease.pcrs = map[int]string{0: "zz"} },
+			text: "published PCR0 is not hex"},
+		// With no test pins, a server checks the build's own: the
+		// fixture's guest is not that build.
+		{name: "the build's own pins", setup: func(h *identityHarness, _ *releaseExpect) { h.svc.guestRelease.pcrs = nil },
+			want: ErrGuestReleaseRefused, text: "PCR0"},
+		{name: "not the NSM's answer", answer: func(*releaseFixture, []byte) []byte { return []byte("not cbor") },
+			want: ErrGuestReleaseRefused},
+		{name: "a role ARN that names no role", setup: func(_ *identityHarness, exp *releaseExpect) { exp.identity.AWSRoleARN = "arn:aws:s3:::bucket" },
+			want: ErrIdentityInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, f := newReleaseHarness(t)
+			exp := f.expect("sb-conf", "team:acme")
+			if tc.setup != nil {
+				tc.setup(h, &exp)
+			}
+			defer h.svc.beginGuestRelease(exp)()
+			nonce, err := h.svc.GuestReleaseNonce(ctx, "sb-conf")
+			if err != nil {
+				t.Fatal(err)
+			}
+			answer := f.doc("sb-conf", "team:acme", nonce, nil)
+			if tc.answer != nil {
+				answer = tc.answer(f, nonce)
+			}
+			rel, err := h.svc.ReleaseGuestToken(ctx, "sb-conf", nonce, answer)
+			if err == nil || len(rel.Sealed) != 0 || (tc.want != nil && !errors.Is(err, tc.want)) || !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("release = %d bytes, %v; want %v %q", len(rel.Sealed), err, tc.want, tc.text)
+			}
+			if n := len(h.sink.Events()); n != 0 {
+				t.Fatalf("%d audit records for a refused release", n)
+			}
+		})
+	}
+	// A server whose signing key is gone makes no nonce and seals no
+	// token, even for a nonce it gave before.
+	t.Run("no signing key", func(t *testing.T) {
+		h, f := newReleaseHarness(t)
+		defer h.svc.beginGuestRelease(f.expect("sb-conf", "team:acme"))()
+		nonce, err := h.svc.GuestReleaseNonce(ctx, "sb-conf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.svc.identity.signer.Store(&identitySigner{loadedAt: h.svc.identityNow()})
+		rel, err := h.svc.ReleaseGuestToken(ctx, "sb-conf", nonce, f.doc("sb-conf", "team:acme", nonce, nil))
+		if !errors.Is(err, errIdentitySign) || len(rel.Sealed) != 0 {
+			t.Fatalf("release = %d bytes, %v", len(rel.Sealed), err)
+		}
+		if _, err := h.svc.GuestReleaseNonce(ctx, "sb-conf"); !errors.Is(err, errIdentitySign) {
+			t.Fatalf("nonce = %v", err)
+		}
+	})
+	// With no clock of its own, the nonce is made on the wall clock, and
+	// a create's lifetime comes from its context.
+	t.Run("the wall clock and the create's lifetime", func(t *testing.T) {
+		h, f := newReleaseHarness(t)
+		h.svc.guestRelease.now = nil
+		defer h.svc.beginGuestRelease(f.expect("sb-conf", "team:acme"))()
+		inc := secrets.ContextWithIncarnationID(ctx, "inc-1")
+		if got := h.svc.releaseIncarnation(inc, "sb-conf"); got != "inc-1" {
+			t.Fatalf("incarnation = %q", got)
+		}
+		nonce, err := h.svc.GuestReleaseNonce(inc, "sb-conf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := h.svc.currentIdentitySigner(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued, err := checkReleaseNonce(signer.signer, nonce, "sb-conf", "inc-1", time.Now())
+		if err != nil || time.Since(issued) > time.Minute || time.Since(issued) < -time.Minute {
+			t.Fatalf("issued %s, %v", issued, err)
+		}
+		if _, err := checkReleaseNonce(signer.signer, nonce, "sb-conf", "inc-2", time.Now()); !errors.Is(err, ErrGuestReleaseRefused) {
+			t.Fatalf("a nonce for another lifetime = %v", err)
 		}
 	})
 }
