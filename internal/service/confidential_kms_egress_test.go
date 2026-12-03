@@ -320,18 +320,15 @@ func TestConfidentialKMSCreateRefusesUpFront(t *testing.T) {
 		svc, b := newBootingFC(t)
 		req := kmsCreateRequest(b.f)
 		req.Identity.AWSRoleARN = "arn:aws-cn:iam::111122223333:role/team-acme"
-		_, kerr := confidential.NewKMS(req.Identity.AWSRoleARN, svc.cfg.ConfidentialKMSKeyARN, svc.cfg.IdentityIssuerURL)
+		if _, err := confidential.NewKMS(req.Identity.AWSRoleARN, svc.cfg.ConfidentialKMSKeyARN, svc.cfg.IdentityIssuerURL); !errors.Is(err, confidential.ErrInvalidKMS) {
+			t.Fatalf("NewKMS took a role in another partition: %v", err)
+		}
 		cerr := svc.RefuseConfidentialCreate(req)
 		_, err := svc.CreateSandbox(paymentsCtx(), req)
 		b.emu.Lock()
 		driverRan := b.id != ""
 		b.emu.Unlock()
-		// Until pkg/confidential keeps to the aws partition, the settings
-		// take it: then nothing refuses it up front, and the driver runs.
-		switch {
-		case kerr == nil && (cerr != nil || !driverRan):
-			t.Fatalf("a role the KMS settings take was refused up front: create %v, cluster check %v", err, cerr)
-		case kerr != nil && (!errors.Is(err, ErrConfidentialRefused) || !errors.Is(cerr, ErrConfidentialRefused) || driverRan):
+		if !errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), "aws partition") || !errors.Is(cerr, ErrConfidentialRefused) || driverRan {
 			t.Fatalf("create = %v, cluster check %v (driver ran %v)", err, cerr, driverRan)
 		}
 	})
