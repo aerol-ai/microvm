@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -113,6 +115,41 @@ func TestGuestBootTimeout(t *testing.T) {
 	} {
 		if got := guestBootTimeout(size); got != want {
 			t.Errorf("guestBootTimeout(%d) = %s, want %s", size, got, want)
+		}
+	}
+}
+
+// A KMS boot's DISK waits at least as long as the guest may spend on its
+// two AWS calls, STS then KMS, each with all its retries, on top of the
+// disk work: else the driver gives up on a guest that is still retrying.
+// The guest's numbers are read from its own source, so a change there that
+// is not made here fails this test.
+func TestGuestDiskTimeoutCoversTheAWSBudget(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "cmd", "aerolvm-guest-init", "aws.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(name, unit string) int {
+		m := regexp.MustCompile(`(?m)^\s*` + name + `\s*=\s*(\d+)` + unit + `\s*$`).FindSubmatch(src)
+		if m == nil {
+			t.Fatalf("aws.go has no %s", name)
+		}
+		n, _ := strconv.Atoi(string(m[1]))
+		return n
+	}
+	tries, call, wait := read("awsTries", ""), read("awsCallTimeout", `\s*\*\s*time\.Second`), read("awsRetryWait", `\s*\*\s*time\.Second`)
+	if tries != guestAWSTries || time.Duration(call)*time.Second != guestAWSCallTimeout || time.Duration(wait)*time.Second != guestAWSRetryWait {
+		t.Fatalf("the guest retries %d times, %ds a call, %ds apart; this driver counts %d, %s, %s",
+			tries, call, wait, guestAWSTries, guestAWSCallTimeout, guestAWSRetryWait)
+	}
+	// One call: every try times out, with the waits between them.
+	perCall := time.Duration(tries*call)*time.Second + time.Duration(tries*(tries-1)/2*wait)*time.Second
+	for _, size := range []int64{0, 64 << 20, 1 << 40} {
+		if got, want := guestDiskTimeout(size, true), guestBootTimeout(size)+2*perCall; got < want {
+			t.Errorf("a KMS DISK of a %d-byte drive waits %s, under the disk work plus two AWS calls (%s)", size, got, want)
+		}
+		if got := guestDiskTimeout(size, false); got != guestBootTimeout(size) {
+			t.Errorf("a DISK without KMS waits %s, want %s", got, guestBootTimeout(size))
 		}
 	}
 }
