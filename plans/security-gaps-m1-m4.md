@@ -1561,6 +1561,30 @@ M3c: on request.
   a VM crash or a host restart loses the disk until then. The live
   check's `sandboxd-confidential` step proves the guest-verified PCR16
   and that the disk holds only ciphertext.
+- **Built: the KMS release (D7 option B, D12, D13, D19), owner's answers
+  of 2026-12-04, five stacked PRs.** The guest calls STS and KMS itself as
+  the team's role; no relay. (1) A server checks the guest's document
+  (D12: AWS root, nonce, time, PCR0-2 and PCR6, PCR16-19; PCR4 dropped,
+  see the D12 history) before it signs the token, with the sandbox as an
+  AWS session tag (D13), sealed to the document's key (pkg/attestbox).
+  (2) The init's protocol 4: PCR19 `aerolvm-kms/1 region= role= key=
+  issuer=` (or `none`), an RSA key per attestation, a stdlib SigV4 and
+  STS/KMS client over TLS to `sts.<region>` and `kms.<region>.amazonaws.com`
+  with Amazon Root CA 1-4 and Starfield Services Root CA G2 pinned in the
+  init, the NSM's time as the clock, GenerateDataKey on a first boot and
+  Decrypt on a start, each with a Recipient (CMS answer opened in the
+  guest). (3) The service and driver: identity taken (and needed, AWS
+  only) on a KMS node, no env and no plaintext push; the create's
+  expectation for a node that is its own server; the two AWS names kept
+  open in the sandbox's egress policy; the wrapped key in the stopped
+  folder's manifest; Stop/Start/timers/idle stop/fleet suspend back,
+  Pause and moves still refused. (4) The `sealed` profile in toolboxd
+  (PCR17; no exec, files, sessions, terminals, git or interpreters for
+  the host), and the workload's token by attestation too: a new agent
+  key and NSM document per delivery, tokens kept at one hour. (5)
+  docs/confidential-sandboxes.mdx (trust and key policies on
+  `kms:RecipientAttestation:PCR0/17/19` and the encryption context) and
+  the live kit's `sandboxd-kms` step.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's
