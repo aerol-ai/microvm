@@ -183,6 +183,8 @@ type Driver struct {
 	// (SetGuestAttestationRecorder); nil records nothing.
 	guestAttest    guestAttestPolicy
 	attestRecorder GuestAttestationRecorder
+	// releaser releases a confidential guest's token (SetGuestReleaser).
+	releaser sbruntime.GuestReleaser
 
 	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
@@ -340,6 +342,14 @@ type Config struct {
 	// place of KernelImage (nitro_guest.go). Mirrors
 	// SB_FIRECRACKER_NITRO_EIF; read only in confidential mode.
 	NitroEIF string
+	// NitroProfile is the profile a confidential guest runs (PCR17);
+	// ConfidentialKMSKeyARN and IdentityIssuerURL are where its disk key
+	// lives (PCR19): the customer's key and this deployment's issuer.
+	// Mirror SB_FIRECRACKER_NITRO_PROFILE, SB_CONFIDENTIAL_KMS_KEY_ARN and
+	// SB_IDENTITY_ISSUER_URL; read only in confidential mode.
+	NitroProfile          string
+	ConfidentialKMSKeyARN string
+	IdentityIssuerURL     string
 }
 
 // FromDaemonConfig copies the Firecracker-relevant fields out of the full
@@ -348,28 +358,31 @@ type Config struct {
 // is the only caller.
 func FromDaemonConfig(c config.Config) Config {
 	return Config{
-		FirecrackerBinary:    c.FirecrackerBinary,
-		JailerBinary:         c.JailerBinary,
-		KernelImage:          c.FirecrackerKernelImage,
-		RunDir:               c.FirecrackerRunDir,
-		TemplatesDir:         c.FirecrackerTemplatesDir,
-		UseJailer:            c.UseJailer,
-		JailerChrootBase:     c.JailerChrootBase,
-		JailerUID:            c.JailerUID,
-		JailerGID:            c.JailerGID,
-		SnapshotVerifyOnLoad: c.FirecrackerSnapshotVerifyOnLoad,
-		SnapshotVerifyMode:   c.FirecrackerSnapshotVerifyMode,
-		OverlayEnabled:       c.FirecrackerOverlayEnabled,
-		OverlayMkfs:          c.FirecrackerOverlayMkfs,
-		Mkfs4Bin:             c.FirecrackerMkfs4Bin,
-		TemplateOverlayGB:    c.FirecrackerTemplateOverlayGB,
-		PostResumeTimeout:    c.FirecrackerSnapshotPostResumeTimeout,
-		ToolboxBinaryPath:    c.ToolboxBinaryPath,
-		VMMCgroupParent:      c.HostProcessCgroupParent,
-		NestedVirt:           c.FirecrackerNestedVirt,
-		Backend:              c.FirecrackerBackend,
-		NitroMode:            c.FirecrackerNitroMode,
-		NitroEIF:             c.FirecrackerNitroEIF,
+		FirecrackerBinary:     c.FirecrackerBinary,
+		JailerBinary:          c.JailerBinary,
+		KernelImage:           c.FirecrackerKernelImage,
+		RunDir:                c.FirecrackerRunDir,
+		TemplatesDir:          c.FirecrackerTemplatesDir,
+		UseJailer:             c.UseJailer,
+		JailerChrootBase:      c.JailerChrootBase,
+		JailerUID:             c.JailerUID,
+		JailerGID:             c.JailerGID,
+		SnapshotVerifyOnLoad:  c.FirecrackerSnapshotVerifyOnLoad,
+		SnapshotVerifyMode:    c.FirecrackerSnapshotVerifyMode,
+		OverlayEnabled:        c.FirecrackerOverlayEnabled,
+		OverlayMkfs:           c.FirecrackerOverlayMkfs,
+		Mkfs4Bin:              c.FirecrackerMkfs4Bin,
+		TemplateOverlayGB:     c.FirecrackerTemplateOverlayGB,
+		PostResumeTimeout:     c.FirecrackerSnapshotPostResumeTimeout,
+		ToolboxBinaryPath:     c.ToolboxBinaryPath,
+		VMMCgroupParent:       c.HostProcessCgroupParent,
+		NestedVirt:            c.FirecrackerNestedVirt,
+		Backend:               c.FirecrackerBackend,
+		NitroMode:             c.FirecrackerNitroMode,
+		NitroEIF:              c.FirecrackerNitroEIF,
+		NitroProfile:          c.FirecrackerNitroProfile,
+		ConfidentialKMSKeyARN: c.ConfidentialKMSKeyARN,
+		IdentityIssuerURL:     c.IdentityIssuerURL,
 	}
 }
 
@@ -569,6 +582,11 @@ func methodNotImplemented(method string) error {
 // as the fc_env stage) on every path; an env-less request adds nothing.
 // Every create adds one vsock round trip, adopt (the fc_adopt stage), which
 // hands the guest its sandbox ID and toolbox token; see guest_identity.go.
+// A KVM request with a container_command cold-boots (no warm pool, no
+// snapshot load; a template with a snapshot boots its snapshot VM's disks)
+// and adds one more round trip, start_command (the fc_command stage), and
+// for a template's writable root one more, root_overlay; a request without
+// one adds nothing (guest_command.go).
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	// All seams are required for a real Create. Distinct error messages
 	// per missing seam so the operator can localize the wiring bug from
@@ -625,6 +643,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.checkConfidential(); err != nil {
 		return nil, err
 	}
+	if err := d.checkConfidentialCreate(req); err != nil {
+		return nil, err
+	}
 	nitroHeld := false
 	defer func() {
 		if nitroHeld {
@@ -662,6 +683,20 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := validateGuestEnv(req.Env); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: %w", err)
 	}
+	// Nor does a confidential guest take one: refused here, before a VM
+	// exists, not only at delivery after the boot (deliverGuestEnv).
+	if d.confidential() && len(req.Env) > 0 {
+		return nil, fmt.Errorf("firecracker runtime: %w: %w", errConfidentialEnv, models.ErrRuntimeNotImplemented)
+	}
+	// The command rides the cold boot's kernel command line
+	// (guest_command.go); one it cannot carry fails here, before a VM
+	// exists.
+	runCommand := d.runsGuestCommand(req)
+	if runCommand {
+		if _, err := encodeGuestCommand(req.ContainerCommand); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: %w", err)
+		}
+	}
 	// The guest is adopted with this token after boot (adoptGuest); without
 	// one it would serve nothing, so refuse before a VM exists.
 	if strings.TrimSpace(toolboxToken) == "" {
@@ -694,15 +729,28 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// structure, so we keep the resolved snapshotInfo handy and reuse
 	// it below rather than re-resolving.
 	var earlySnap *TemplateResolution
+	// templateBooted: a create with a command from a template that has a
+	// snapshot, which boots the template's disks instead of loading it.
+	var templateBooted bool
 	if req.TemplateID != "" && d.templates != nil {
 		var err error
 		earlySnap, err = d.templates.Resolve(ctx, req.TemplateID)
 		if err != nil {
 			return nil, fmt.Errorf("firecracker runtime: template %q resolve: %w", req.TemplateID, err)
 		}
-		d.noteStaleTemplate(earlySnap)
+		// The snapshot's toolboxd started without this command, and only a
+		// boot can hand it one: boot the template's disks as its snapshot
+		// VM had them (Step 3, guest_command.go). The warm pool, which
+		// holds the same snapshot, is skipped too (tryAcquireWarm). The
+		// stale-template note is about the snapshot's CPU, which a boot
+		// does not use.
+		templateBooted = runCommand && earlySnap != nil && earlySnap.HasSnapshot
+		if !templateBooted {
+			d.noteStaleTemplate(earlySnap)
+		}
 		// An overlay size the template's snapshot cannot serve fails
-		// before anything is allocated, on the warm and the cold path.
+		// before anything is allocated, on the warm and the cold path,
+		// and on a template boot, which uses the same disks.
 		if err := overlayRequestError(req.OverlaySizeGB, earlySnap); err != nil {
 			return nil, err
 		}
@@ -826,10 +874,19 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var (
 		snapshotLoadPath bool
 		snapshotInfo     *TemplateResolution
+		// templateSnap is the template's snapshot resolution, loaded or
+		// (templateBooted) booted; boot is the cold boot's disk layout
+		// for the latter, the zero value otherwise.
+		templateSnap *TemplateResolution
+		boot         templateBoot
 		// overlayImage copies a writable-root template's overlay image
 		// for this sandbox while the VM process and the TAP come up
 		// (Steps 4-5); Step 5b waits for it.
 		overlayImage *overlayCopy
+		// confidentialImage and confidentialDrive are a confidential VM's
+		// image drive, attached in the overlay's slot.
+		confidentialImage string
+		confidentialDrive *ImageDrive
 	)
 	rootfsStart := time.Now()
 	if req.TemplateID != "" {
@@ -846,9 +903,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		src := earlySnap
 		// A snapshot load attaches the template's rootfs read-only (the
 		// snapshot holds the drive that way), so every clone shares one
-		// file. A cold boot attaches it read-write, so it gets a copy of
-		// its own: a link would let the guest write into the template that
-		// every later sandbox starts from.
+		// file; so does a template boot (templateBooted), which boots the
+		// snapshot VM's disks. A cold boot of a template with no snapshot
+		// attaches it read-write, so it gets a copy of its own: a link
+		// would let the guest write into the template that every later
+		// sandbox starts from.
 		stage := linkOrCopyRootfs
 		if !src.HasSnapshot {
 			stage = copyRootfsPrivate
@@ -869,22 +928,41 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			if err := overlayRequestError(req.OverlaySizeGB, src); err != nil {
 				return nil, err
 			}
-			snapshotLoadPath = true
-			snapshotInfo = src
+			templateSnap = src
 			if src.SnapshotOverlayPath != "" {
 				overlayImage = startOverlayCopy(src.SnapshotOverlayPath, filepath.Join(stageDirOf(handle), overlayFileName))
 				// Runs before the VM's cleanup above removes its folder:
 				// a failed create never leaves the copy writing there.
 				defer func() { _ = overlayImage.wait() }()
 			}
-			d.logger.Info("firecracker create: snapshot-load path",
-				"sandbox_id", allocID, "template_id", req.TemplateID,
-				"template_cid", src.SnapshotVsockCID,
-				"unused_slot_cid", slot.VsockCID,
-				"overlay_size_gb", req.OverlaySizeGB)
+			if templateBooted {
+				// A create with a command boots these same disks instead
+				// of loading the snapshot (guest_command.go): the shared
+				// read-only rootfs, and the overlay image's copy as the
+				// root's write layer when the template has one.
+				boot = templateBoot{sharedRoot: true, rootOverlay: src.SnapshotOverlayPath != ""}
+				d.logger.Info("firecracker create: template snapshot skipped; a container_command needs a boot, so the template's disks are booted",
+					"sandbox_id", allocID, "template_id", req.TemplateID, "writable_root", boot.rootOverlay)
+			} else {
+				snapshotLoadPath = true
+				snapshotInfo = src
+				d.logger.Info("firecracker create: snapshot-load path",
+					"sandbox_id", allocID, "template_id", req.TemplateID,
+					"template_cid", src.SnapshotVsockCID,
+					"unused_slot_cid", slot.VsockCID,
+					"overlay_size_gb", req.OverlaySizeGB)
+			}
 		} else {
 			d.logger.Info("firecracker create: staged template rootfs (cold-boot)",
 				"sandbox_id", allocID, "template_id", req.TemplateID, "src", src.RootfsPath)
+		}
+	} else if d.confidential() {
+		// The host builds no disk for a confidential VM: it attaches the
+		// image as the registry holds it and an empty disk, and the
+		// measured guest checks, encrypts and unpacks (nitro_guest.go).
+		confidentialImage = filepath.Join(stageDirOf(handle), imageDriveFileName)
+		if confidentialDrive, err = d.buildConfidentialDisks(ctx, req, rootfsPath, confidentialImage); err != nil {
+			return nil, err
 		}
 	} else {
 		// Bake the in-guest agent (toolboxd) + its PID-1 init shim + the
@@ -893,11 +971,6 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// handshake times out (a plain image carries no agent). Empty when
 		// no toolbox binary is configured — see coldBootInjectFiles.
 		inject := coldBootInjectFiles(d.cfg.ToolboxBinaryPath, toolboxToken, slot)
-		if d.confidential() {
-			// The measured guest writes the per-sandbox files itself, from
-			// its boot config (nitro_guest.go).
-			inject = coldBootAgentFiles(d.cfg.ToolboxBinaryPath)
-		}
 		if inject == nil {
 			d.logger.Warn("firecracker cold-boot: no toolbox binary configured; guest will boot without an agent and the vsock handshake will fail",
 				"sandbox_id", allocID)
@@ -1017,7 +1090,8 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	case overlayImage != nil:
 		// The snapshot's guest has a writable root on its overlay disk
 		// (root_overlay.go): this sandbox's disk starts as a copy of the
-		// template's image, the disk the snapshot's memory describes.
+		// template's image, the disk the snapshot's memory describes (a
+		// template boot mounts it as the root's write layer instead).
 		// overlay_size_gb was refused for it before anything was
 		// allocated. fc_overlay is the time the create waited for the
 		// copy, which started at Step 3.
@@ -1027,11 +1101,16 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		}
 		overlayPath = overlayImage.path
 		timing.RecordStage("fc_overlay", time.Since(waitStart))
-	case snapshotLoadPath && snapshotInfo != nil && snapshotInfo.HasOverlay && overlayPath == "":
+	case templateSnap != nil && templateSnap.HasOverlay && overlayPath == "":
+		// A loaded snapshot needs its overlay drive's path patched; a
+		// template boot attaches the same placeholder, so its disks are
+		// the load's.
 		overlayPath = filepath.Join(stageDirOf(handle), overlayFileName)
 		if err := allocateSparse(overlayPath, overlayPlaceholderBytes); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: overlay placeholder alloc: %w", err)
 		}
+	case confidentialImage != "":
+		overlayPath = confidentialImage
 	}
 
 	// Step 6: REST orchestration. Order matters per the firecracker
@@ -1046,8 +1125,15 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			return nil, err
 		}
 	} else {
+		// A template boot's disks are the snapshot's, so it checks them as
+		// a load would.
+		if templateBooted {
+			if err := d.verifyTemplateSnapshot(ctx, templateSnap); err != nil {
+				return nil, err
+			}
+		}
 		configureStart := time.Now()
-		if err := d.configureVMM(ctx, client, req, rootfsPath, slot, overlayPath); err != nil {
+		if err := d.configureBoot(ctx, client, req, rootfsPath, slot, overlayPath, boot); err != nil {
 			return nil, err
 		}
 		timing.RecordStage("fc_configure", time.Since(configureStart))
@@ -1059,8 +1145,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var measured *measuredBoot
 	var measure guestMeasure
 	if !snapshotLoadPath {
-		measure = newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx))
-		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir()); err != nil {
+		if measure, err = d.newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx)); err != nil {
+			return nil, err
+		}
+		var driveSize int64
+		if confidentialDrive != nil {
+			measure.Agent, driveSize = confidentialDrive.Agent, confidentialDrive.SizeBytes
+		}
+		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir(), driveSize); err != nil {
 			return nil, err
 		}
 		defer measured.close()
@@ -1170,6 +1262,19 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.adoptGuest(ctx, vsockPath, handshakeCID, allocID, toolboxToken, adoptRemedyCreate); err != nil {
 		return nil, err
 	}
+	// Step 8e: the create's container_command, which the agent has held
+	// since boot, starts now that the agent has the env and the identity
+	// (guest_command.go). Nothing is sent without one. A template boot
+	// first makes sure the guest's root is writable, as a snapshot
+	// clone's is, so the command never runs on a read-only root.
+	if runCommand {
+		if err := d.checkTemplateRoot(ctx, vsockPath, handshakeCID, boot); err != nil {
+			return nil, err
+		}
+		if err := d.startGuestCommand(ctx, vsockPath, handshakeCID, allocID, req.ContainerCommand); err != nil {
+			return nil, err
+		}
+	}
 	d.scheduleToolboxTCPProbe("create", allocID, slot, snapshotLoadPath)
 
 	// All steps succeeded. Register the client + handle so Destroy can
@@ -1186,8 +1291,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		vmNestedVirt = snapshotInfo.SnapshotNestedVirt
 	}
 	if measured != nil {
-		// Before register, which records it with the VM.
-		d.setGuestMeasure(allocID, measure)
+		// Before register, which records it with the VM: the measure,
+		// with the wrapped disk key the guest's first boot made.
+		d.setGuestMeasure(allocID, measured.measure)
 	}
 	d.register(allocID, client, handle, handshakeCID, true, vmNestedVirt)
 
@@ -1212,6 +1318,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 // happy-path flow stays readable and so future test variants (e.g.
 // snapshot-clone) can call it directly.
 func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.CreateSandboxRequest, rootfsPath string, slot *TapSlot, overlayPath string) error {
+	return d.configureBoot(ctx, client, req, rootfsPath, slot, overlayPath, templateBoot{})
+}
+
+// configureBoot is configureVMM with the disk layout of a template boot
+// (guest_command.go): the zero templateBoot is configureVMM's plain cold
+// boot, byte for byte.
+func (d *Driver) configureBoot(ctx context.Context, client VMMClient, req models.CreateSandboxRequest, rootfsPath string, slot *TapSlot, overlayPath string, boot templateBoot) error {
 	vcpu := vcpuFromRequest(req.CPU)
 	if err := client.PutMachineConfig(ctx, firecracker.MachineConfig{
 		VcpuCount:  vcpu,
@@ -1248,11 +1361,29 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 		// boot line carried over vsock instead (nitro_guest.go).
 		kernel, kernelName, bootArgs = d.cfg.NitroEIF, eifFileName, ""
 	}
+	// A template boot asks for the writable root its template's snapshot
+	// VM had, on the same line (guest_command.go).
+	bootArgs = boot.bootArgs(bootArgs)
+	if d.runsGuestCommand(req) {
+		// toolboxd-init hands the command to toolboxd (guest_command.go).
+		// Without one the line is unchanged.
+		var err error
+		if bootArgs, err = withGuestCommand(bootArgs, req.ContainerCommand); err != nil {
+			return fmt.Errorf("firecracker runtime: %w", err)
+		}
+	}
 	kernelAPIPath, err := d.chrootSharedFile(runDir, kernel, kernelName)
 	if err != nil {
 		return fmt.Errorf("firecracker runtime: stage kernel: %w", err)
 	}
-	rootfsAPIPath, err := d.chrootFilePath(runDir, rootfsPath, rootfsFileName)
+	// A template boot's rootfs is the template's own file, linked in:
+	// staged as a shared file (root's, read-only to the jailer's group), as
+	// a snapshot load stages it, never handed to the jailer's user.
+	stageRootfs := d.chrootFilePath
+	if boot.sharedRoot {
+		stageRootfs = d.chrootSharedFile
+	}
+	rootfsAPIPath, err := stageRootfs(runDir, rootfsPath, rootfsFileName)
 	if err != nil {
 		return fmt.Errorf("firecracker runtime: stage rootfs: %w", err)
 	}
@@ -1275,9 +1406,10 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 		// so the guest's vda (guestRootDisk).
 		IsRootDevice: !d.confidential(),
 		// Read-write rootfs in Phase 1 — the ext4 was created
-		// per-sandbox and dies with it. Read-only rootfs + per-
-		// sandbox overlay is a Phase 2 (template) concern.
-		IsReadOnly: false,
+		// per-sandbox and dies with it. A template boot's rootfs is the
+		// template's, shared by all its sandboxes: read-only, with the
+		// writes on the overlay disk (root_overlay.go).
+		IsReadOnly: boot.sharedRoot,
 		// Writeback caching is required for snapshot-safe overlays;
 		// for Phase 1 cold-boot rootfs the cache type is less
 		// important, but uniformity here helps Phase 4 reuse.
@@ -1289,18 +1421,25 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	// /dev/vdb. On cold-boot we PutDrive the freshly-allocated sparse
 	// file directly — no PATCH needed because the VMM hasn't booted
 	// yet and no snapshot state pins a placeholder path.
+	//
+	// A confidential VM has no overlay: its second drive is the read-only
+	// image drive the measured guest unpacks (nitro_guest.go).
 	if overlayPath != "" {
-		overlayAPIPath, err := d.chrootFilePath(runDir, overlayPath, overlayFileName)
-		if err != nil {
-			return fmt.Errorf("firecracker runtime: stage overlay: %w", err)
+		id, name, readOnly := overlayDriveID, overlayFileName, false
+		if d.confidential() {
+			id, name, readOnly = imageDriveID, imageDriveFileName, true
 		}
-		if err := client.PutDrive(ctx, overlayDriveID, firecracker.Drive{
-			DriveID:    overlayDriveID,
+		overlayAPIPath, err := d.chrootFilePath(runDir, overlayPath, name)
+		if err != nil {
+			return fmt.Errorf("firecracker runtime: stage %s: %w", id, err)
+		}
+		if err := client.PutDrive(ctx, id, firecracker.Drive{
+			DriveID:    id,
 			PathOnHost: overlayAPIPath,
-			IsReadOnly: false,
+			IsReadOnly: readOnly,
 			CacheType:  "Writeback",
 		}); err != nil {
-			return fmt.Errorf("firecracker runtime: PutDrive overlay: %w", err)
+			return fmt.Errorf("firecracker runtime: PutDrive %s: %w", id, err)
 		}
 	}
 	if err := client.PutNetworkInterface(ctx, primaryIfaceID, firecracker.NetworkInterface{
@@ -1323,6 +1462,27 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	}
 	if err := d.putEnclave(ctx, client); err != nil {
 		return fmt.Errorf("firecracker runtime: %w", err)
+	}
+	return nil
+}
+
+// verifyTemplateSnapshot checks a template's snapshot files against its
+// checksum (fc_verify) when SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD is on:
+// before a load, and before a template boot (guest_command.go). The boot
+// does not use the memory, but its sandbox's root starts from the same
+// overlay image, and a snapshot that fails the check is a bad template
+// either way: the error wraps ErrSnapshotCorrupt, which the service acts
+// on. Both share verifySnapshotForLoad's cache, so a template checked once
+// is not read again for either.
+func (d *Driver) verifyTemplateSnapshot(ctx context.Context, snap *TemplateResolution) error {
+	if !d.cfg.SnapshotVerifyOnLoad || snap.SnapshotChecksum == "" {
+		return nil
+	}
+	verifyStart := time.Now()
+	err := d.verifySnapshotForLoad(snap.TemplateID, snap.SnapshotMemoryPath, snap.SnapshotStatePath, snap.SnapshotOverlayPath, snap.SnapshotChecksum)
+	createtiming.From(ctx).RecordStage("fc_verify", time.Since(verifyStart))
+	if err != nil {
+		return fmt.Errorf("firecracker runtime: snapshot integrity: %w", err)
 	}
 	return nil
 }
@@ -1358,13 +1518,8 @@ func (d *Driver) configureVMMForLoad(ctx context.Context, client VMMClient, snap
 		return fmt.Errorf("firecracker runtime: configureVMMForLoad called with nil tap slot")
 	}
 	timing := createtiming.From(ctx)
-	if d.cfg.SnapshotVerifyOnLoad && snap.SnapshotChecksum != "" {
-		verifyStart := time.Now()
-		err := d.verifySnapshotForLoad(snap.TemplateID, snap.SnapshotMemoryPath, snap.SnapshotStatePath, snap.SnapshotOverlayPath, snap.SnapshotChecksum)
-		timing.RecordStage("fc_verify", time.Since(verifyStart))
-		if err != nil {
-			return fmt.Errorf("firecracker runtime: snapshot integrity: %w", err)
-		}
+	if err := d.verifyTemplateSnapshot(ctx, snap); err != nil {
+		return err
 	}
 	loadStart := time.Now()
 	defer func() {

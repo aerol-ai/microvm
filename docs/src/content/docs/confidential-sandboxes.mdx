@@ -1,0 +1,409 @@
+---
+title: Confidential sandboxes with KMS
+description: Keep a confidential sandbox's disk key in your own AWS KMS key, released only to a guest that proves what it runs.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+A [confidential sandbox](/firecracker-architecture/#how-a-confidential-sandbox-gets-its-disk) runs in a Nitro VM whose memory the machine cannot read. With this feature, its disk key also lives in **your** AWS KMS key, not on the machine. The sandbox's guest asks KMS for the key itself, as your own IAM role. KMS gives it only to a guest whose attestation document shows the PCR values your key policy names: this release's guest image, the `sealed` profile, and this key and role. The machine running the sandbox never sees the key, the sandbox's token, or the role's credentials.
+
+This gives you three things:
+
+- **The disk survives a stop.** The key is wrapped by your KMS key and kept next to the stopped disk, so the sandbox can stop and start again. Without KMS, a confidential sandbox can never stop.
+- **Your key policy decides.** You can turn the key off, or change the policy, at any time. A sandbox that cannot reach the key cannot start.
+- **Cloud identity works inside.** The sandbox's programs get an AWS role, and its token arrives sealed to a key only the guest holds.
+
+## How it works
+
+1. The worker boots the guest. Before any of the sandbox's code runs, the guest measures what it is into four PCRs and locks them: the image (PCR16), the profile (PCR17), the sandbox and its owner (PCR18), and the KMS key, role, region and issuer (PCR19).
+2. The guest makes a new RSA key and asks its Nitro Security Module for an attestation document. The document carries the guest's public key and a nonce that an AerolVM server made.
+3. The worker takes the document to a server. The server checks it: AWS's signature, the nonce, the time, the release's PCR0, PCR1, PCR2 and PCR6, and the sandbox's own PCR16 to PCR19. Only then does it sign the sandbox's OIDC token, with the sandbox's ID as an AWS session tag, and seal it to the guest's key. The worker carries the sealed token back. It cannot open it.
+4. The guest opens the token and calls AWS STS to assume your role. Then it asks KMS for the disk key, sending its attestation document. KMS checks the document against your key policy and answers with the key encrypted to the guest's own key.
+5. On the first boot KMS makes a new key, and the worker keeps only the copy wrapped by your KMS key. On a start, the guest sends that copy back and KMS unwraps it.
+
+The same release happens about every half hour for the sandbox's programs: a new key and a new document each time.
+
+## Before you start
+
+The operator sets these on every worker that runs confidential sandboxes:
+
+| Setting | Value |
+|---|---|
+| `SB_FIRECRACKER_BACKEND`, `SB_FIRECRACKER_NITRO_MODE` | `nitro`, `confidential` ([confidential mode](/hardware-isolation-on-eks/)) |
+| `SB_FIRECRACKER_NITRO_PROFILE` | `sealed`, the default on a node with `SB_CONFIDENTIAL_KMS_KEY_ARN` (see [the sealed profile](#the-sealed-profile)). A node without a KMS key defaults to `open`, as before. |
+| `SB_CONFIDENTIAL_KMS_KEY_ARN` | your key's full ARN, `arn:aws:kms:<region>:<account>:key/<id>`. An alias is not taken, and neither is a key outside the `aws` partition (such as `aws-cn` or `aws-us-gov`). |
+| `SB_IDENTITY_ISSUER_URL` | the [cloud identity](/sandbox-cloud-identity/) issuer, on every node |
+
+Your servers check releases with `SB_CONFIDENTIAL_PROFILES`: the profiles a server releases tokens to. The default is `sealed`. A `sealed` guest runs nothing the host asks for and shows the host no file, so what KMS gives it stays inside. To release to `open` guests too, set `SB_CONFIDENTIAL_PROFILES=sealed,open` on the servers. Do that only if you trust the machines that run those sandboxes: the host can run commands in an `open` guest and read what it got.
+
+The guest calls `sts.<region>.amazonaws.com` and `kms.<region>.amazonaws.com` over HTTPS (TCP port 443), in your key's region. Choose how it reaches them:
+
+- **Over the internet**, through the worker's normal outbound route. Nothing else to set up.
+- **Through VPC endpoints** for STS and KMS, with private DNS on, in the worker's VPC. The names then resolve to the endpoints, and the traffic stays in your VPC. The endpoints have private addresses, and a sandbox's name filter blocks private addresses unless you open them on purpose. So list the two names in the `internal_zone` of the [private-network policy file](/advanced-network-rules/#private-networks), with the endpoints' subnets as its `cidrs`:
+
+  ```yaml
+  version: 1
+  internal_zone:
+    suffixes: [sts.eu-west-1.amazonaws.com, kms.eu-west-1.amazonaws.com]
+    cidrs: [10.20.30.0/24]   # the subnets of your STS and KMS endpoints
+  ```
+
+A sandbox's own egress policy keeps these two names open during every boot of its guest, the first one and each start. If the policy has an allow list, egress profiles or a deny list, AerolVM adds them to its allow list; block-all becomes an allow list of just these two names. A sandbox with no egress policy at all, or in learn mode, is left as it is. But a create that sets no policy first gets the operator's default policy, if the private-network policy file has one, and on a worker with [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) it gets the private-range deny list. The two names are then added to that, so it needs the egress gateway too. With `SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`, that is every KMS sandbox that does not set its own policy. Every other rule of the policy still holds while the guest boots. A policy names hosts, not ports, so the two names are open on ports 80 and 443. That opens nothing more: the egress gateway looks up each name and connects to it itself, and the guest uses only 443. A policy with host names needs the [egress gateway](/network-access/#allow-only-some-websites) on the worker. Because the gateway reaches the two names even where a deny list or [`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`](/engineering-network-defenses/#block-private-networks-by-default) blocks their addresses, those do not cut the guest off. With VPC endpoints, the `internal_zone` above is still needed: the gateway reaches a private address only for a name listed there.
+
+A create is refused at once, with `409`, if the `ceiling` in the private-network policy file does not take the two names: no policy can reach past the ceiling. Add them to `ceiling.allow_out` (for example `*.eu-west-1.amazonaws.com`). This is better than a guest that boots and then cannot reach its key. A missing `internal_zone` entry cannot be caught at create, because it depends on what the names resolve to: the guest's boot then fails while it waits for its key.
+
+## Step 1: let the sandbox assume your role
+
+First set up [cloud identity for AWS](/sandbox-cloud-identity/#aws) as for any sandbox: an OIDC provider for your issuer, and a team role tag on the allow list. Your issuer must already serve its two documents when you add the provider: IAM reads `<SB_IDENTITY_ISSUER_URL>/.well-known/openid-configuration` as it creates it, and refuses an issuer it cannot read.
+
+Use a **separate IAM role, and a separate role tag**, for confidential sandboxes, such as the tag `confidential` and the role `aerolvm-payments-confidential`. Do not reuse a role your other sandboxes take. An ordinary sandbox's token passes through the machine that runs it, so root on that machine could use it. If the same role could open your key, that machine could ask for it too. A separate role keeps your key out of reach of every token but a confidential guest's.
+
+Give that role this trust policy:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "Federated": "arn:aws:iam::111122223333:oidc-provider/api.example.com" },
+      "Action": ["sts:AssumeRoleWithWebIdentity", "sts:TagSession"],
+      "Condition": {
+        "StringEquals": {
+          "api.example.com:aud": "sts.amazonaws.com",
+          "api.example.com:sub": "team:payments:role:confidential"
+        },
+        "StringLike": { "aws:RequestTag/sandbox": "*" },
+        "ForAllValues:StringEquals": { "aws:TagKeys": ["sandbox"] }
+      }
+    }
+  ]
+}
+```
+
+- **`sts:TagSession`** is needed because the token carries the sandbox's ID as a session tag, `sandbox`.
+- **`aws:RequestTag/sandbox`** requires that tag. A server puts it only on a token it released to a guest whose attestation it checked. A token without it, such as one for an ordinary sandbox, cannot become this role.
+- **`aws:TagKeys`** allows no other session tag.
+
+## Step 2: write the key policy
+
+Use a KMS key that holds only confidential sandboxes' disk keys. Add these five statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values, and only for the sandbox its session names. The other four refuse, to everyone, every call that could hand out the key's material, unless it carries an attestation document with those same three PCR values:
+
+```json
+[
+  {
+    "Sid": "AerolVMConfidentialDiskKey",
+    "Effect": "Allow",
+    "Principal": { "AWS": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential" },
+    "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+    "Resource": "*",
+    "Condition": {
+      "StringEqualsIgnoreCase": {
+        "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>",
+        "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3",
+        "kms:RecipientAttestation:PCR19": "<your PCR19, see below>"
+      },
+      "StringEquals": {
+        "kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
+        "kms:EncryptionContext:purpose": "disk"
+      }
+    }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialWithoutAttestation",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "Null": { "kms:RecipientAttestation:PCR0": "true" }
+    }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialForAnotherImage",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>" }
+    }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialUnlessSealed",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3" }
+    }
+  },
+  {
+    "Sid": "AerolVMNoKeyMaterialForAnotherRoleOrIssuer",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
+    "Resource": "*",
+    "Condition": {
+      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR19": "<your PCR19, see below>" }
+    }
+  }
+]
+```
+
+The four `Deny` statements matter because the first statement is not the only way to the key. Your account's admin statement lets IAM policies grant the key too, and a grant can name another principal. An explicit `Deny` in the key policy overrides every `Allow`, from this policy, an IAM policy or a grant. Each one refuses the calls listed below, to every principal:
+
+- **`AerolVMNoKeyMaterialWithoutAttestation`: a call with no attestation document.** It has no `kms:RecipientAttestation:PCR0` value, so `Null` is true.
+- **`AerolVMNoKeyMaterialForAnotherImage`: a document that is not of AerolVM's guest image.** Its PCR0 is not one you list. This stops a principal with its own grant on the key from taking the key into an enclave it built itself.
+- **`AerolVMNoKeyMaterialUnlessSealed`: a guest that is not `sealed`.** Its PCR17 is not the `sealed` value. The host can run commands in an `open` guest and read what it got, so this stops a principal with its own grant from booting AerolVM's image as `open` and reading the key out.
+- **`AerolVMNoKeyMaterialForAnotherRoleOrIssuer`: a guest set up for another key, role, region or issuer.** Its PCR19 is not yours. With your role and issuer, a guest's token comes only from an AerolVM server, after the server checks the guest's image and agent (PCR16) and its sandbox (PCR18). A guest set up for someone else's role and issuer takes any token its host hands it, and runs any agent its host names. So without this statement, root on a worker, with a grant of its own, could open a stopped sandbox's disk under an agent of its own.
+
+That is why these three PCRs are enough. PCR16 and PCR18 change with every image and sandbox, so no key policy can list them: the server checks them, and PCR19 makes sure every guest that gets the key went through that check.
+
+They are separate statements because all the conditions of one statement must hold for it to apply: one statement with every condition would refuse only a call that fails them all. A "not equal" condition is also true when the value is missing, so the last three refuse a call with no document too; the `Null` statement says it plainly. Use the same values as in the first statement.
+
+The calls they refuse:
+
+- **`kms:Decrypt`, `kms:GenerateDataKey*` and `kms:DeriveSharedSecret`** return key material. With an attestation document, KMS encrypts what it returns to the key in the document, so only that guest can read it. Without one, it would return plain text. `GenerateDataKey*` also covers `GenerateDataKeyPair` and the two `WithoutPlaintext` forms.
+- **`kms:ReEncrypt*`** never takes an attestation document, so it is always refused. It would move a disk key's ciphertext under another KMS key, where its caller could decrypt it.
+- The admin calls (key policy, alias, rotation, deletion) are not in the list, so your account still manages the key.
+
+The `Deny` statements are why the key should hold nothing else: they also refuse any other use of the key that does not send a document of a `sealed` AerolVM guest set up for this key and role.
+
+What each condition of the first statement holds:
+
+- **PCR0** is the guest image of an AerolVM release: its kernel, command line and first program. Take it from that release's `nitro-guest_x86_64.pcrs.json`, and [check it yourself](/firecracker-architecture/#verify-the-pcrs-of-a-release) if you like.
+- **PCR17** is the `sealed` profile. The value above is the same for every release.
+- **PCR19** is this key, this role, the key's region and your issuer. It stops a guest that was set up for another key or role.
+- **The encryption context** holds the sandbox's ID. KMS makes each disk key with it, and the condition matches it to the session tag in the role's session, so one sandbox's guest cannot open another sandbox's disk.
+
+Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`. PCR19's text is:
+
+```text
+aerolvm-kms/1 region=<region> role=<role ARN> key=<key ARN> issuer=<SB_IDENTITY_ISSUER_URL>
+```
+
+Compute it with any SDK language:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { createHash } from "node:crypto";
+
+    const text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential " +
+      "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com";
+    const inner = createHash("sha384").update(text).digest();
+    const pcr19 = createHash("sha384").update(Buffer.concat([Buffer.alloc(48), inner])).digest("hex");
+    console.log(pcr19);
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    import hashlib
+
+    text = ("aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential "
+            "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com")
+    inner = hashlib.sha384(text.encode()).digest()
+    print(hashlib.sha384(bytes(48) + inner).hexdigest())
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    text := "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential " +
+        "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com"
+    inner := sha512.Sum384([]byte(text))
+    pcr19 := sha512.Sum384(append(make([]byte, 48), inner[:]...))
+    fmt.Println(hex.EncodeToString(pcr19[:]))
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use sha2::{Digest, Sha384};
+
+    let text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential \
+                key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com";
+    let inner = Sha384::digest(text.as_bytes());
+    let mut outer = Sha384::new();
+    outer.update([0u8; 48]);
+    outer.update(inner);
+    println!("{:x}", outer.finalize());
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    String text = "aerolvm-kms/1 region=eu-west-1 role=arn:aws:iam::111122223333:role/aerolvm-payments-confidential "
+        + "key=arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab issuer=https://api.example.com";
+    MessageDigest sha = MessageDigest.getInstance("SHA-384");
+    byte[] inner = sha.digest(text.getBytes(StandardCharsets.UTF_8));
+    sha.update(new byte[48]);
+    System.out.println(HexFormat.of().formatHex(sha.digest(inner)));
+    ```
+  </TabItem>
+</Tabs>
+
+<Aside type="caution">
+PCR0 changes with every AerolVM release that changes the guest. Before you upgrade the workers, add the new release's PCR0 to the policy, in the first statement and in the `AerolVMNoKeyMaterialForAnotherImage` statement (a condition value can be a list; in the `Deny`, a list refuses only a PCR0 that matches none of its values), or the upgraded workers cannot start stopped sandboxes or make new ones. Remove the old value once no worker runs the old release.
+
+A release does not change PCR17 or PCR19. PCR19 changes only when you change the key, the role, the region or the issuer: then put the new value in the first statement and in the `AerolVMNoKeyMaterialForAnotherRoleOrIssuer` statement.
+</Aside>
+
+## Step 3: create the sandbox
+
+Create it on the `firecracker-nitro` runtime, with the image named by its digest and an identity that names your role. The create is refused with `409` before anything starts when:
+
+- it has no `awsRoleArn`: the guest needs a role to reach the key;
+- the role's ARN is outside the `aws` partition: the guest calls only the `amazonaws.com` endpoints;
+- the sandbox's ID is longer than 64 characters: the guest names its STS session after the sandbox, and STS takes at most 64. IDs AerolVM makes are shorter. This matters only if you choose your own IDs;
+- the operator's egress `ceiling` does not take STS and KMS in the key's region (see [Before you start](#before-you-start)).
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    const sandbox = await client.create({
+      image: "python@sha256:<64 hex digits>",
+      runtime: "firecracker-nitro",
+      identity: {
+        roleTag: "confidential",
+        awsRoleArn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
+      },
+    });
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    sandbox = client.create(
+        image="python@sha256:<64 hex digits>",
+        runtime="firecracker-nitro",
+        identity={
+            "roleTag": "confidential",
+            "awsRoleArn": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
+        },
+    )
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:   "python@sha256:<64 hex digits>",
+        Runtime: sdktypes.RuntimeFirecrackerNitro,
+        Identity: &sdktypes.IdentityOptions{
+            RoleTag:    "confidential",
+            AWSRoleARN: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
+        },
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    let sandbox = client.create(CreateOptions {
+        image: "python@sha256:<64 hex digits>".into(),
+        runtime: Some("firecracker-nitro".into()),
+        identity: Some(IdentityOptions {
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage("python@sha256:<64 hex digits>")
+        .setRuntime("firecracker-nitro")
+        .setIdentity(new IdentityOptions()
+            .setRoleTag("confidential")
+            .setAwsRoleArn("arn:aws:iam::111122223333:role/aerolvm-payments-confidential")));
+    ```
+  </TabItem>
+</Tabs>
+
+Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role at once. So are `AWS_REGION`, your key's region, and `AWS_STS_REGIONAL_ENDPOINTS=regional`, so the SDKs call the same regional STS endpoint the guest does, which the sandbox's egress policy keeps open. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
+
+The sandbox can then stop and start like any Nitro sandbox, by API call, stop timer, `serverless` or the idle timeout. A start boots the guest again, which asks KMS to unwrap the disk key, so it takes a little longer than a start without KMS.
+
+## The sealed profile
+
+With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sandbox and read nothing from it. The sandbox's agent answers `403` to:
+
+- commands (`exec`, streamed exec, sessions, terminals, process lists, SSH);
+- files (read, write, list, upload, download, watch) and git;
+- the code interpreters.
+
+The sandbox's own program (its image's command, or `containerCommand`) runs as usual, and its ports work through [public URLs](/public-urls/) and the port proxy. In a sealed sandbox the port proxy connects to the sandbox's own network address, never to `127.0.0.1`, so a program that listens only on `127.0.0.1` stays out of the host's reach. Listen on `0.0.0.0` for a port you want to reach. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
+
+<Aside type="caution">
+The port proxy runs inside the sandbox. A call it passes on to a program that listens on `0.0.0.0` comes from the sandbox's own address, over its loopback interface (`lo`). So a program that trusts callers on the same machine also trusts the host's proxied calls: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`. In a sealed sandbox, ask every caller for a password or key.
+</Aside>
+
+The `open` profile allows everything, as on any sandbox. By default a server releases no token to an `open` guest (`SB_CONFIDENTIAL_PROFILES=sealed`), and a key policy that requires PCR17 = `sealed` gives one nothing either, because the host could run commands inside it and read the key. Keep both: the server's check stops an `open` guest early, and your key policy holds even if a server is set to release to `open` guests.
+
+## What each side checks
+
+| Check | Where | What it stops |
+|---|---|---|
+| The release's PCR0, PCR1, PCR2, PCR6 | the server, and your key policy (PCR0) | a guest that is not this release's |
+| PCR16: the create's image and a known agent | the server | a guest built from another image |
+| PCR17: the profile | the server (`SB_CONFIDENTIAL_PROFILES`, `sealed` by default), and your key policy | an `open` guest getting your key |
+| PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
+| PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
+| the sandbox's ID in the encryption context | your key policy, with the session tag | one sandbox opening another's disk |
+| a document with your PCR0, PCR17 and PCR19 on every call that returns key material | your key policy (the four `Deny` statements) | anyone, even an admin or a principal with its own grant, getting the key in the clear, into an enclave of another image, into an `open` guest, or into a guest that skips the server's checks |
+| the `sandbox` session tag | your role's trust policy | an ordinary sandbox's token becoming the role |
+
+The server's checks run on a server, not on the worker, once your cluster's servers sign tokens. On a single node the node is its own server, so root on that machine holds the signing key and the list of known agents. Your key policy still refuses any guest that is not AerolVM's image, `sealed`, and set up for your key and role. But it cannot check PCR16 or PCR18, so root there could open a sandbox's disk under an agent of its own. If you must guard against root on the machines that run confidential sandboxes, use a cluster whose servers sign tokens, and do not run confidential sandboxes on the servers.
+
+### In a cluster
+
+Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, and its image. A worker cannot change that record. Servers check a guest's image against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
+
+This needs cluster version 23 on every server: run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). A KMS sandbox placed before that has no record, so its guest gets no token and cannot start again. Delete it and create it again.
+
+The same goes for a confidential sandbox created before your servers started to [sign tokens](/sandbox-tokens/): a worker placed it, so it has no record. Once servers sign, its guest gets no token, and the ordinary sign route signs its token as for any ordinary sandbox (that token has no `sandbox` session tag, so your role's trust policy refuses it). After you turn on server signing, delete such sandboxes and create them again.
+
+## Moves
+
+When a worker is [decommissioned](/kubernetes/operations/#replace-a-machine), a KMS sandbox moves to another worker **with its disk only**. Its memory never moves:
+
+1. The old worker stops the sandbox. Its programs end; its disk stays encrypted.
+2. The new worker copies the encrypted disk and the wrapped disk key over the cluster's encrypted link.
+3. The new worker boots the sandbox. Its guest gets the disk key the same way as at any start: it proves its image to a server, the server checks it against the sandbox's record, and the guest asks KMS for the key itself.
+
+Neither worker ever sees the disk or its key in the clear. The sandbox keeps its ID, its files and its AWS role. Its programs start again from the beginning.
+
+A move needs all of these. Without them, the sandbox stays on its worker and stops at the decommission's deadline:
+
+- Servers [sign tokens](/sandbox-tokens/), and the sandbox has a record (see [In a cluster](#in-a-cluster)).
+- Another worker runs confidential guests with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`, and the same AerolVM release. Another release has another PCR0, which your key policy may not name.
+- The sandbox has no external storage mounted.
+
+A sandbox created with `failover.policy: recreate` is not rebuilt on another worker: a new copy would get a new, empty disk. It stops at the deadline instead.
+
+## Limits
+
+- **Moves keep the disk only.** A running confidential sandbox cannot move with its memory. See [Moves](#moves).
+- **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
+- **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.
+- **Your key's deletion is final.** If you delete the key, no stopped sandbox made with it can ever start again.
+
+## Errors
+
+| Error | What it means |
+|---|---|
+| 409 `confidential_refused: ... the create needs identity with aws_role_arn` | Every confidential sandbox on this worker needs a role. |
+| 409 `confidential_refused: ... identity is AWS only` | Azure and Google identities are not taken in a confidential sandbox. |
+| 409 `confidential_refused: ... which takes at most 64 characters; this one has <n>` | The sandbox ID is too long for the guest's STS session name. Use an ID of 64 characters or fewer. |
+| 409 `confidential_refused: ... is not an IAM role ARN in the aws partition` | The role is outside the `aws` partition. (A key outside it stops `sandboxd` at start.) |
+| 409 `confidential_refused: ... this deployment's egress ceiling does not let them out` | The operator's egress `ceiling` does not take STS and KMS in the key's region. Add them to `ceiling.allow_out`. See [Before you start](#before-you-start). |
+| A create or start fails with `the sandbox's egress for STS and KMS` | The egress gateway did not take the sandbox, so its guest could not reach its key. A stopped sandbox stays stopped: start it again once the gateway is back. |
+| In a cluster, every create or start fails with `the release of the sandbox's token` | The cluster version may be below 23, or the sandbox was placed before it reached 23. See [In a cluster](#in-a-cluster). |
+| 409 `confidential_refused: it cannot pause` | Use stop. |
+| 403 `refused: this confidential sandbox's profile is sealed` | The sandbox is `sealed`; the host cannot run commands in it or read its files. |
+| A create or start waits up to about 7 minutes, then fails at `DISK` | The guest could not reach STS or KMS: an AWS outage, or a network path that drops its calls (the egress gateway, a VPC endpoint, a missing `internal_zone` entry). The guest tries each of its two AWS calls for up to 3.5 minutes before it gives up, and the worker waits for it. A gateway that does not take the sandbox at all fails the boot at once instead. |
+| A create or start fails with `the release of the sandbox's token` | A server refused the guest's document. The audit log's `guest_attestation` record says which check. |
+| A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |

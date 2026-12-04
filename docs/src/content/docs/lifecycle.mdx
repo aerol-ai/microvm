@@ -210,7 +210,7 @@ In a cluster that is part way through an upgrade, a server on this release refus
 
 ## Delete when the program ends
 
-A sandbox's main program is the command it starts with: the image's own start command, or the `containerCommand` you pass. When that program ends, the sandbox keeps running, so you can still read its files. Set `destroyAfterExitFor` to delete the sandbox a while after the program ends.
+A sandbox's main program is the command it starts with: the image's own start command, or the `containerCommand` you pass. A Firecracker sandbox never runs its image's start command, so it has a main program only when you pass `containerCommand`. When that program ends, the sandbox keeps running, so you can still read its files. Set `destroyAfterExitFor` to delete the sandbox a while after the program ends.
 
 This example runs a job and deletes the sandbox 10 minutes after the job ends. In the meantime you can download its results.
 
@@ -276,7 +276,7 @@ This example runs a job and deletes the sandbox 10 minutes after the job ends. I
 Once the program has ended, `statusReason` is `program_exited` and `exitCode` is its exit code, while the sandbox is still running. A program killed by a signal gets `128` plus the signal number, the way a shell reports it. A start command that could not start at all counts as ended with `127`.
 
 - **The server checks about once a minute**, so the delete can come up to a minute late.
-- **Stopping the sandbox does not cancel the timer.** The program has already ended. Starting the sandbox again runs the program again, which cancels it.
+- **Stopping the sandbox does not cancel the timer.** The program has already ended. Starting the sandbox again runs the program again, which cancels it. A Firecracker start is different: it resumes the VM's saved memory, so the program is not run again. If it had ended, it is still ended: the next check finds that, and the timer counts from when the program ended.
 - **The timer survives a server restart.** The server saves the time the program ended.
 - **It works on Docker, gVisor, containerd and Firecracker sandboxes.** WebAssembly and V8-isolate sandboxes have no main program and reject it with a `400` error.
 - **A sandbox needs an agent from this release or later.** A Firecracker template keeps the agent it was built with, so rebuild older templates. Without a new agent the option does nothing.

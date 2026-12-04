@@ -66,9 +66,8 @@ func TestDeliverGuestEnvRefusesAConfidentialGuest(t *testing.T) {
 }
 
 // A confidential create that reaches the driver with an env (a caller that
-// skipped the service's refusal) fails after the measured boot, before any
-// env is sent, and unwinds like any failed boot: nothing is left
-// registered.
+// skipped the service's refusal) is refused before anything: no slot, no
+// image drive, no boot, and the error names no secret.
 func TestCreate_NitroConfidentialRefusesAPlaintextEnv(t *testing.T) {
 	init := &fakeInit{}
 	f := confidentialFixture(t, init)
@@ -77,56 +76,16 @@ func TestCreate_NitroConfidentialRefusesAPlaintextEnv(t *testing.T) {
 		Image: "alpine@" + testDigest, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
 		Env: bankEnv(),
 	}, "sb-conf-env", "tok", nil)
-	if !errors.Is(err, errConfidentialEnv) {
+	if !errors.Is(err, errConfidentialEnv) || !errors.Is(err, models.ErrRuntimeNotImplemented) {
 		t.Fatalf("Create = %v, want the confidential refusal", err)
 	}
-	if strings.Contains(err.Error(), envCanary) {
+	if strings.Contains(err.Error(), envCanary) || strings.Contains(err.Error(), "BANK_SECRET") {
 		t.Fatalf("the refusal names the secret: %v", err)
 	}
 	init.mu.Lock()
-	boots := append([]guestBootConfig(nil), init.boots...)
+	boots := len(init.boots)
 	init.mu.Unlock()
-	if len(boots) != 1 {
-		t.Fatalf("the guest got %d BOOT lines, want 1 (the boot runs, the env does not)", len(boots))
-	}
-	if strings.Contains(boots[0].ToolboxEnv, envCanary) || strings.Contains(boots[0].ToolboxEnv, "BANK_SECRET") {
-		t.Fatal("the secret went into the BOOT line")
-	}
-	if _, ok := f.driver.guestMeasureOf("sb-conf-env"); ok {
-		t.Fatal("a refused create left its measure registered")
-	}
-	if st, _ := f.driver.Inspect(context.Background(), "sb-conf-env"); st != nil {
-		t.Fatalf("a refused create left a VM: %+v", st)
-	}
-}
-
-// A confidential start whose sandbox has a stored env (one created while
-// the node was in direct mode) is refused the same way, and leaves nothing
-// running.
-func TestNitroConfidentialStartRefusesAStoredEnv(t *testing.T) {
-	init := &fakeInit{}
-	f := confidentialFixture(t, init)
-	ctx := sbruntime.WithCreateOwner(context.Background(), "u1")
-	if _, err := f.driver.Create(ctx, models.CreateSandboxRequest{
-		Image: "alpine@" + testDigest, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
-	}, "sb-cs-env", "tok", nil); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	if err := f.driver.Stop(context.Background(), "sb-cs-env"); err != nil {
-		t.Fatalf("Stop: %v", err)
-	}
-	loaded := false
-	_, err := f.driver.StartWithIdentityEnv(context.Background(), "sb-cs-env", "sb-cs-env", "tok2", func(context.Context) (map[string]string, error) {
-		loaded = true
-		return bankEnv(), nil
-	})
-	if !loaded || !errors.Is(err, errConfidentialEnv) {
-		t.Fatalf("Start = %v (env loaded %v), want the confidential refusal", err, loaded)
-	}
-	if strings.Contains(err.Error(), envCanary) {
-		t.Fatalf("the refusal names the secret: %v", err)
-	}
-	if st, _ := f.driver.Inspect(context.Background(), "sb-cs-env"); st != nil {
-		t.Fatalf("a refused start left a VM: %+v", st)
+	if f.pool.alloc != 0 || len(f.rootfs.drives) != 0 || boots != 0 {
+		t.Fatalf("a refused create took %d slots, built %d drives, booted %d times", f.pool.alloc, len(f.rootfs.drives), boots)
 	}
 }

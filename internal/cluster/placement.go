@@ -71,6 +71,8 @@ func capacityRequestFromSpec(spec *models.CreateSandboxRequest) capacity.Request
 	out.NeedsEgressGateway = models.RuntimeUsesEgressGateway(runtimeName) &&
 		egresspolicy.NeedsGatewayWith(spec.NetworkAllowOut, spec.NetworkDenyOut, spec.NetworkBlockAll,
 			spec.NetworkEgressMode == models.NetworkEgressModeLearn, len(spec.EgressProfiles))
+	// So does a KMS create's, and a move of one, on a confidential node.
+	out.NeedsEgressGatewayIfConfidential = models.IsFirecracker(runtimeName) && models.ConfidentialKMSNeedsGateway(spec)
 	// WASM and isolate filter in their own mediators, which an older peer
 	// lacks: it would store the policy and ignore it (review finding 10).
 	out.NeedsMediatedEgress = models.RuntimeMediatesEgress(runtimeName) && models.CreateHasEgress(spec)
@@ -305,7 +307,7 @@ func (f placementFilter) scan(members []Member) candidateScan {
 		}
 		// A hard capability rule like drain, kept out of nodeFits so the
 		// empty-set error can name it: "no gateway" is not "cluster full".
-		if f.req.NeedsEgressGateway && !m.Capacity.EgressGatewayReady {
+		if gatewayMissing(f.req, m) {
 			r.rejects["egress_gateway"]++
 			continue
 		}
@@ -1018,6 +1020,17 @@ var _ = func() error {
 	return errors.New("type assertion only, never returned")
 }()
 
+// gatewayMissing reports whether req needs an egress gateway on m that m
+// does not report ready: a hostname-filtered create on any node, and a KMS
+// create on a node that runs confidential guests, which adds STS and KMS
+// names to its policy (capacity.Request.NeedsEgressGatewayIfConfidential).
+// A peer that omits EgressGatewayReady is not ready (no unknown-allow
+// rule, as for NeedsEgressGateway).
+func gatewayMissing(req capacity.Request, m Member) bool {
+	needs := req.NeedsEgressGateway || (req.NeedsEgressGatewayIfConfidential && m.Capacity.ConfidentialGuests)
+	return needs && !m.Capacity.EgressGatewayReady
+}
+
 // noPlacementTargetError picks the sentinel for an empty candidate set. A
 // request bound to one node by an artifact fails as ErrArtifactNodeUnavailable
 // when that node was not a live capacity-reporting member — the artifact is
@@ -1041,7 +1054,7 @@ func noPlacementTargetError(req capacity.Request, requiredReachable, labelMatche
 	if len(req.Labels) > 0 && !labelMatched {
 		return models.PlacementUnsatisfiableError(req.Labels)
 	}
-	if req.NeedsEgressGateway && gatewayRejected {
+	if (req.NeedsEgressGateway || req.NeedsEgressGatewayIfConfidential) && gatewayRejected {
 		return ErrNoEgressGatewayTarget
 	}
 	if full {

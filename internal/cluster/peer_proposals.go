@@ -363,6 +363,13 @@ func peerMayPropose(role, sender string, cmd command, st proposalState) bool {
 	if sender == "" || !agentProposableOps[cmd.Op] {
 		return false
 	}
+	// A placement's confidential record is a server's alone, at create
+	// (fsm_confidential.go): no other node sets or changes it, in any op,
+	// whether or not servers sign yet, so a record made before signing
+	// began is a server's too.
+	if hasConfidentialRecord(cmd) {
+		return false
+	}
 	is := func(id string) bool { return strings.TrimSpace(id) == sender }
 	fencedOnSender := cmd.ExpectedOwnerNodeIDSet && is(cmd.ExpectedOwnerNodeID)
 	switch cmd.Op {

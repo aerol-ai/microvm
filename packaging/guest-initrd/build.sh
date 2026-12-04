@@ -14,7 +14,8 @@
 # packaging/guest-kernel/nitro.env pins. The build, each step in a fresh
 # linux/amd64 container (Docker):
 #   1. builds cmd/aerolvm-guest-init and packs it as the initrd's /init
-#      (NITRO_GUEST_GO_IMAGE);
+#      (NITRO_GUEST_GO_IMAGE), with mke2fs and its libraries from the
+#      snapshot's packages for the sandbox's encrypted disk;
 #   2. builds eif_build from its pinned source and Cargo.lock, and with it
 #      the EIF: the kernel, the command line, the initrd and the flags
 #      (NITRO_GUEST_RUST_IMAGE);
@@ -74,6 +75,37 @@ apt_snapshot() {
 	apt-get "${apt[@]}" install -y -qq --no-install-recommends $1 >/dev/null
 }
 
+# guest_mkfs_files puts mke2fs, its configuration and the libraries it
+# loads into the initrd root $1. The init formats the sandbox's encrypted
+# disk with it inside the guest, where the disk's key is (plans/security-
+# gaps-m1-m4.md §5.2 point 3). The files come from the snapshot's own
+# packages, unpacked as they are, never from this image's installed
+# copies: their bytes depend on NITRO_GUEST_DEBIAN_SNAPSHOT alone. The
+# initrd has no ld.so.cache, so the init runs mke2fs through the loader
+# with the library folder named (cmd/aerolvm-guest-init mkfs.go), and so
+# does the check at the end: a missing library stops the build here.
+guest_mkfs_files() {
+	local root="$1" deb lib
+	local apt=(-o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o APT::Sandbox::User=root)
+	mkdir -p /build/debs /build/pkgs
+	# shellcheck disable=SC2086 # the package list is words
+	(cd /build/debs && apt-get "${apt[@]}" download $NITRO_GUEST_MKFS_PACKAGES >/dev/null)
+	for deb in /build/debs/*.deb; do dpkg-deb -x "$deb" /build/pkgs; done
+	install -D -m 0755 /build/pkgs/usr/sbin/mke2fs "$root/sbin/mke2fs"
+	install -D -m 0644 /build/pkgs/etc/mke2fs.conf "$root/etc/mke2fs.conf"
+	install -D -m 0755 "$(readlink -f /build/pkgs/usr/lib64/ld-linux-x86-64.so.2)" "$root/lib/ld-linux-x86-64.so.2"
+	for lib in $NITRO_GUEST_MKFS_LIBS; do
+		install -D -m 0644 "$(readlink -f "/build/pkgs/usr/lib/x86_64-linux-gnu/$lib")" "$root/lib/$lib"
+	done
+	# mke2fs reads /etc/mtab to refuse a mounted disk; the guest's is the
+	# kernel's list, as on any Linux system.
+	ln -s /proc/self/mounts "$root/etc/mtab"
+	local version
+	version="$(chroot "$root" /lib/ld-linux-x86-64.so.2 --library-path /lib /sbin/mke2fs -V 2>&1)" ||
+		die "the packed mke2fs does not run (a library missing from NITRO_GUEST_MKFS_LIBS?): $version"
+	echo "mke2fs: ${version%%$'\n'*}"
+}
+
 # inside_initrd runs in the Go container: /src is the repo and /recipe
 # this folder (both read-only); /work gets initrd.cpio.gz.
 inside_initrd() {
@@ -88,6 +120,7 @@ inside_initrd() {
 	(cd /src && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 GOTOOLCHAIN=local GOPROXY=off GOWORK=off GOFLAGS='' \
 		GOCACHE=/build/gocache go build -modfile=/recipe/guest-init.mod -trimpath -buildvcs=false \
 		-ldflags='-s -w -buildid=' -o /build/root/init "$NITRO_GUEST_INIT_PACKAGE")
+	guest_mkfs_files /build/root
 	cd /build/root
 	chmod 0755 . dev proc sys init
 	find . -exec touch -h -d "@$NITRO_GUEST_SOURCE_DATE_EPOCH" {} +

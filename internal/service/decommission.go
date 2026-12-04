@@ -310,24 +310,39 @@ func (s *Service) rearmMoveFences(ctx context.Context) {
 // and is left alone as gone. An id it does not name is not checked (a
 // leader from before R10).
 func (s *Service) ReleaseForMove(ctx context.Context, ids []string, lifetimes map[string]string) map[string]string {
-	return s.stopEach(ctx, ids, lifetimes, true)
+	return s.stopEach(ctx, ids, lifetimes, releaseForRecreate)
 }
 
 // StopForDecommission stops each of ids at the decommission deadline. It is
 // not moved, so it is not fenced: until the node is deleted it is still this
 // node's sandbox. lifetimes is as for ReleaseForMove.
 func (s *Service) StopForDecommission(ctx context.Context, ids []string, lifetimes map[string]string) map[string]string {
-	return s.stopEach(ctx, ids, lifetimes, false)
+	return s.stopEach(ctx, ids, lifetimes, stopAtDeadline)
 }
 
-func (s *Service) stopEach(ctx context.Context, ids []string, lifetimes map[string]string, fence bool) map[string]string {
+// stopPurpose is why a decommission stops a sandbox (stopOne). Every
+// purpose but stopAtDeadline fences it.
+type stopPurpose int
+
+const (
+	// stopAtDeadline: StopForDecommission.
+	stopAtDeadline stopPurpose = iota
+	// releaseForRecreate: ReleaseForMove; the target rebuilds the sandbox
+	// from its spec.
+	releaseForRecreate
+	// releaseForSnapshot: ReleaseForSnapshotMove; the target takes its
+	// snapshot (a confidential sandbox's: its disk).
+	releaseForSnapshot
+)
+
+func (s *Service) stopEach(ctx context.Context, ids []string, lifetimes map[string]string, purpose stopPurpose) map[string]string {
 	out := make(map[string]string, len(ids))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			continue
 		}
-		out[id] = s.stopOne(ctx, id, lifetimes[id], fence)
+		out[id] = s.stopOne(ctx, id, lifetimes[id], purpose)
 	}
 	return out
 }
@@ -340,7 +355,8 @@ func sameLifetime(sb *models.Sandbox, lifetime string) bool {
 	return local == "" || want == "" || local == want
 }
 
-func (s *Service) stopOne(ctx context.Context, id, lifetime string, fence bool) string {
+func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stopPurpose) string {
+	fence := purpose != stopAtDeadline
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
 		return "error: " + err.Error()
@@ -365,6 +381,10 @@ func (s *Service) stopOne(ctx context.Context, id, lifetime string, fence bool) 
 		if p, ok := c.PlacementOf(id); ok && strings.TrimSpace(p.OwnerNodeID) != c.SelfNodeID() {
 			return "error: this node no longer owns it"
 		}
+	}
+	// Before the fence: nothing about it changes.
+	if err := s.refuseConfidentialDecommission(sb, purpose); err != nil {
+		return moveErrorAnswer(err)
 	}
 	// Fence before the stop, under the lifecycle lock: once the lock is
 	// released, nothing may start it here again.

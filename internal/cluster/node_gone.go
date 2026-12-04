@@ -37,8 +37,12 @@ import (
 //     the last contact counts as no earlier than this leader's start plus
 //     leaderHandoverMargin.
 //   - The node must have been renewing its lease by reads. A worker reads
-//     every lease/3 only while a recreate-policy sandbox runs on it; with
-//     none it keeps its lease without a read, which this leader never sees.
+//     only while a recreate-policy sandbox runs on it or is being created
+//     there: every lease/3, or every lease/5 on a pod-mode worker, which
+//     tries a failed read again within lease/15
+//     (internal/service/ownership_lease_pod.go), so its gaps stay inside
+//     readInterval too. With none it keeps its lease without a read, which
+//     this leader never sees.
 //     A sandbox that starts there later (one whose image pull finished)
 //     would run on that unseen lease, past any bound taken from the
 //     contacts. So the early start needs the node to have been reading

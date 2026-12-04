@@ -64,12 +64,14 @@ type moveStubCluster struct {
 	srv         *httptest.Server
 	// spec is the placement's replicated create request.
 	spec *models.CreateSandboxRequest
+	// confidential is a server's confidential record on the placement.
+	confidential bool
 }
 
 func (c *moveStubCluster) SelfNodeID() string { return c.self }
 
 func (c *moveStubCluster) PlacementOf(id string) (cluster.Placement, bool) {
-	return cluster.Placement{SandboxID: id, OwnerNodeID: c.owner, IncarnationID: "inc-1", Spec: c.spec}, true
+	return cluster.Placement{SandboxID: id, OwnerNodeID: c.owner, IncarnationID: "inc-1", Spec: c.spec, Confidential: c.confidential}, true
 }
 
 // AuthoritativePlacementsByIDs is the leader's answer: the same placement.

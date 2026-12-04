@@ -266,3 +266,30 @@ func TestValidExposedPortProtocol(t *testing.T) {
 		}
 	}
 }
+
+// A KMS guest's boot calls STS and KMS by name, so a policy that restricts
+// egress gets those names on a confidential node, and only the gateway
+// enforces names (review P3). Learn mode and an open policy add nothing.
+func TestConfidentialKMSNeedsGateway(t *testing.T) {
+	role := &IdentityRequest{AWSRoleARN: "arn:aws:iam::111122223333:role/r"}
+	cases := []struct {
+		name string
+		req  *CreateSandboxRequest
+		want bool
+	}{
+		{"nil", nil, false},
+		{"block-all", &CreateSandboxRequest{Identity: role, NetworkBlockAll: true}, true},
+		{"allow list", &CreateSandboxRequest{Identity: role, NetworkAllowOut: []string{"10.0.0.0/8"}}, true},
+		{"deny list", &CreateSandboxRequest{Identity: role, NetworkDenyOut: []string{"10.0.0.0/8"}}, true},
+		{"profiles", &CreateSandboxRequest{Identity: role, EgressProfiles: []string{"web"}}, true},
+		{"open", &CreateSandboxRequest{Identity: role}, false},
+		{"learn", &CreateSandboxRequest{Identity: role, NetworkBlockAll: true, NetworkEgressMode: NetworkEgressModeLearn}, false},
+		{"no identity", &CreateSandboxRequest{NetworkBlockAll: true}, false},
+		{"blank role", &CreateSandboxRequest{Identity: &IdentityRequest{AWSRoleARN: " "}, NetworkBlockAll: true}, false},
+	}
+	for _, c := range cases {
+		if got := ConfidentialKMSNeedsGateway(c.req); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}

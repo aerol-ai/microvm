@@ -12,12 +12,17 @@
 # it, else Firecracker CI's. The parked pool (#1525) is on with one small
 # shape, written to /opt/spb/parked-pool.json for spb.py to claim from.
 #
-#   spb-sandboxd.sh <source dir> <kit dir> [confidential]
+#   spb-sandboxd.sh <source dir> <kit dir> [confidential|kms]
 #
 # With confidential (the sandboxd-confidential step, plan §5.4): Nitro mode
 # confidential, every VM booting the measured guest spb-setup.sh checked
 # against the commit's pins (/opt/spb/nitro-guest.eif), and no parked pool
 # (sandboxd refuses one in that mode). It needs AerolVM's guest files staged.
+# With kms (the sandboxd-kms step, spb_kms.py): the same, plus the customer's
+# KMS key from the kit's kms.env (spb_kms_aws.py up wrote it):
+# SB_CONFIDENTIAL_KMS_KEY_ARN, SB_IDENTITY_ISSUER_URL (sandboxd signs the
+# sandboxes' tokens) and the sealed profile. kms.env is read line by line,
+# never sourced: its PUT links are full of "&".
 #
 # Amazon Linux 2023, not Ubuntu, so not scripts/install.sh: AL2023 is the
 # only parent kernel with the Nitro Sandboxes driver patches. Docker from
@@ -26,9 +31,13 @@
 # are built from pinned tags. The admin token is made here, 0600, and never
 # printed. The last line it prints sums it up.
 set -euo pipefail
-src="${1:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential]}"
+src="${1:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential|kms]}"
+kit="${2:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential|kms]}"
 mode="${3:-direct}"
-case "$mode" in direct | confidential) ;; *) echo "sandboxd-setup: mode $mode is direct or confidential"; exit 2 ;; esac
+case "$mode" in direct | confidential | kms) ;; *) echo "sandboxd-setup: mode $mode is direct, confidential or kms"; exit 2 ;; esac
+# kms is confidential mode with the customer's key.
+nitro_mode="$mode"
+[ "$mode" = kms ] && nitro_mode=confidential
 SKOPEO_TAG="${SKOPEO_TAG:-v1.17.0}"
 UMOCI_TAG="${UMOCI_TAG:-v0.4.7}"
 D=/opt/spb
@@ -67,7 +76,8 @@ install -m 0644 "$kernel" /var/lib/sandboxd/firecracker/bzImage
 parked='[{"image":"alpine:3.20","vcpus":1,"memory_mb":384,"count":2}]'
 mode_env="SB_FIRECRACKER_NITRO_PARKED_POOL='$parked'
 SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL=2s"
-if [ "$mode" = confidential ]; then
+kms_note=""
+if [ "$nitro_mode" = confidential ]; then
   # The measured guest every VM boots, as spb-setup.sh checked it.
   [ -s "$D/nitro-guest.eif" ] || { echo "sandboxd-setup: confidential mode needs AerolVM's measured guest (stage M2_SPB_GUEST_DIR)"; exit 1; }
   install -m 0644 "$D/nitro-guest.eif" /var/lib/sandboxd/firecracker/nitro-guest.eif
@@ -76,6 +86,20 @@ if [ "$mode" = confidential ]; then
   rm -f "$D/parked-pool.json"
 else
   printf '%s\n' "$parked" >"$D/parked-pool.json"
+fi
+if [ "$mode" = kms ]; then
+  kms_env="$kit/kms.env"
+  [ -s "$kms_env" ] || { echo "sandboxd-setup: kms mode needs the kit's kms.env (spb.sh runs spb_kms_aws.py up for the sandboxd-kms step)"; exit 1; }
+  kv() { sed -n "s/^$1=//p" "$kms_env" | head -n 1; }
+  key_arn="$(kv KEY_ARN)"
+  issuer="$(kv ISSUER)"
+  [[ "$key_arn" =~ ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$ ]] || { echo "sandboxd-setup: kms.env's KEY_ARN is not a KMS key ARN"; exit 1; }
+  [[ "$issuer" =~ ^https://[a-z0-9.-]+$ ]] || { echo "sandboxd-setup: kms.env's ISSUER is not an https URL with no path"; exit 1; }
+  mode_env="$mode_env
+SB_IDENTITY_ISSUER_URL=$issuer
+SB_CONFIDENTIAL_KMS_KEY_ARN=$key_arn
+SB_FIRECRACKER_NITRO_PROFILE=sealed"
+  kms_note="; KMS key $key_arn, issuer $issuer, profile sealed"
 fi
 ( umask 077 && openssl rand -hex 24 >/root/pat )
 uid="$(id -u sandboxd-jailer)"
@@ -93,7 +117,7 @@ SB_TOOLBOX_PORT=2280
 SB_ENABLE_CADDY=false
 SB_ENABLE_FIRECRACKER=true
 SB_FIRECRACKER_BACKEND=nitro
-SB_FIRECRACKER_NITRO_MODE=$mode
+SB_FIRECRACKER_NITRO_MODE=$nitro_mode
 SB_FIRECRACKER_KERNEL=/var/lib/sandboxd/firecracker/bzImage
 SB_FIRECRACKER_BINARY=/usr/local/bin/firecracker
 SB_JAILER_BINARY=/usr/local/bin/jailer
@@ -121,4 +145,4 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 curl -fsS -o /dev/null http://127.0.0.1:21212/health || { echo "sandboxd-setup: no /health after 120 s"; tail -20 /var/log/sandboxd.log | sed "s/$(cat /root/pat)/<pat>/g"; exit 1; }
-echo "sandboxd-setup: sandboxd $(cd "$src" && git rev-parse --short=12 HEAD 2>/dev/null || echo staged) up, Nitro mode $mode; guest kernel $kernel_name; parked pool $parked; skopeo $skopeo_bin; umoci $umoci_bin; docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"
+echo "sandboxd-setup: sandboxd $(cd "$src" && git rev-parse --short=12 HEAD 2>/dev/null || echo staged) up, Nitro mode $nitro_mode$kms_note; guest kernel $kernel_name; parked pool $parked; skopeo $skopeo_bin; umoci $umoci_bin; docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)"

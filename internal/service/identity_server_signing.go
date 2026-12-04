@@ -111,6 +111,11 @@ func (s *Service) UpkeepServerIdentityKeys(ctx context.Context) error {
 // ErrIdentityNotOnSandbox is a sign request for a sandbox with no identity.
 var ErrIdentityNotOnSandbox = errors.New("the sandbox has no cloud identity")
 
+// ErrSignConfidential is a plain sign request for a confidential sandbox:
+// its token goes only sealed to its attested guest (ReleaseGuestTokenFor),
+// never to its node in the clear, where the node's root could read it.
+var ErrSignConfidential = errors.New("a confidential sandbox's token is released only to its attested guest")
+
 // SignIdentityTokenFor signs a cloud-identity token for a sandbox, on a
 // server (POST /v1/cluster/internal/identity/sign), for the node that owns
 // it (a server may ask for any). Every claim comes from this server: the
@@ -139,6 +144,11 @@ func (s *Service) SignIdentityTokenFor(ctx context.Context, peerID string, peerI
 	}
 	if p.Spec == nil || p.Spec.Identity == nil {
 		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: %s", ErrIdentityNotOnSandbox, req.SandboxID)
+	}
+	// The server's record, not the spec, says the sandbox is confidential:
+	// its owner node cannot clear it (cluster fsm_confidential.go).
+	if p.Confidential {
+		return cluster.IdentityTokenSignResponse{}, fmt.Errorf("%w: %s", ErrSignConfidential, req.SandboxID)
 	}
 	idn := cloudidentity.Request(*p.Spec.Identity).Normalize()
 	if err := s.identityRoleStillAllowed(ctx, p.OwnerRef, idn.RoleTag); err != nil {

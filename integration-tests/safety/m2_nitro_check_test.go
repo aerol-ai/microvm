@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -102,7 +103,7 @@ def read_line(s):
 def init_guest(vm):
     # cmd/aerolvm-guest-init's side of the talk.
     s = dial(vm)
-    s.sendall(("AEROLVM-GUEST-INIT 2 %s\n" % RELEASE).encode())
+    s.sendall(("AEROLVM-GUEST-INIT %d %s\n" % (spb_guest.GUEST_INIT_PROTOCOL, RELEASE)).encode())
     nonce = read_line(s).split(" ", 1)[1]
     if vm.mode == "direct" and case != "direct-attests":
         answer = "ERR nsm: open /dev/nsm: no such file or directory"
@@ -226,13 +227,16 @@ func TestM2NitroGuestStepVerdicts(t *testing.T) {
 	}
 }
 
-// TestM2NitroCheckDryRunStagesTheGuestFiles: with M2_SPB_GUEST_DIR, spb.sh
-// checks the guest files with the commit's own build.sh --verify and pins,
-// stages them through S3 for this run only (deleted at the end, in the leak
-// check's reach), and hands the machine their link and SHA-256. The kit
-// runs here from a repo of the test's own, whose pins name made-up files.
-func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
-	needTools(t, "python3", "git", "openssl", "od", "tar")
+// m2GuestKit is a repo of a test's own: the M2 kit, and the two guest
+// recipes with pins of made-up guest files, committed; and those files, as
+// gh run download hands them over.
+type m2GuestKit struct {
+	m2, guest, kdir string
+	pcrs            map[string]string
+}
+
+func m2GuestRepo(t *testing.T) m2GuestKit {
+	t.Helper()
 	root := t.TempDir()
 	// The kit, and the two guest recipes with pins of the files below.
 	kit := filepath.Dir(k8sFile(t, "m2", "spb.sh"))
@@ -278,6 +282,18 @@ func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
 	git("init", "-q")
 	git("add", "-A")
 	git("commit", "-q", "-m", "kit")
+	return m2GuestKit{m2: m2, guest: guest, kdir: kdir, pcrs: pcrs}
+}
+
+// TestM2NitroCheckDryRunStagesTheGuestFiles: with M2_SPB_GUEST_DIR, spb.sh
+// checks the guest files with the commit's own build.sh --verify and pins,
+// stages them through S3 for this run only (deleted at the end, in the leak
+// check's reach), and hands the machine their link and SHA-256. The kit
+// runs here from a repo of the test's own, whose pins name made-up files.
+func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
+	needTools(t, "python3", "git", "openssl", "od", "tar")
+	g := m2GuestRepo(t)
+	m2, guest, kdir, pcrs := g.m2, g.guest, g.kdir, g.pcrs
 
 	state := t.TempDir()
 	steps := "kernel-direct kernel-confidential eif-attest eif-negative sandboxd"
@@ -347,8 +363,14 @@ func TestM2SPBKitShipsEveryModule(t *testing.T) {
 	if err != nil || len(mods) == 0 {
 		t.Fatalf("no spb_*.py modules: %v", err)
 	}
-	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh"}
+	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
+		"kms-ecdh-spike.go", "spb-ecdh-init.sh"}
 	for _, f := range mods {
+		// spb_*_aws.py runs on the operator's machine (spb.sh), never on
+		// the Nitro machine: it is not part of the kit.
+		if strings.HasSuffix(f, "_aws.py") {
+			continue
+		}
 		want = append(want, filepath.Base(f))
 	}
 	for _, w := range want {
@@ -377,9 +399,12 @@ type confidentialStandIn struct {
 }
 
 type confidentialGuest struct {
-	digest, file string
-	boot         int
+	digest, file, canary string
+	boot                 int
 }
+
+// standInAgent is the agent digest the stand-in's guests measure.
+const standInAgent = "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 
 var confidentialWant = map[string]string{"PCR0": strings.Repeat("a", 96), "PCR1": strings.Repeat("b", 96),
 	"PCR2": strings.Repeat("c", 96), "PCR6": strings.Repeat("d", 96)}
@@ -394,18 +419,18 @@ func measureHex(text string) string {
 
 // attest writes the record of a boot of sandbox id.
 func (s *confidentialStandIn) attest(t *testing.T, id string, g *confidentialGuest) {
-	if s.fault == "no-record" || (s.fault == "same-document" && g.boot > 0) {
+	if s.fault == "no-record" {
 		return
 	}
-	digest, owner := g.digest, ""
-	if digest == "" {
-		digest = "none"
-	}
+	digest, owner, agent := g.digest, "", standInAgent
 	if s.fault == "owner" {
 		owner = "someone-else"
 	}
+	if s.fault == "agent" {
+		agent = "sha256:" + strings.Repeat("4", 64)
+	}
 	texts := map[string]string{
-		"16": "aerolvm-image/1 disk=host-built digest=" + digest,
+		"16": "aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + agent,
 		"17": "aerolvm-profile/1 name=open",
 		"18": "aerolvm-sandbox/1 id=" + id + " owner=" + owner,
 	}
@@ -488,6 +513,8 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 				}
 			}
 			reply(http.StatusConflict, map[string]any{"error": msg, "code": "confidential_refused"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes" && !strings.Contains(fmt.Sprint(body["image"]), "@") && s.fault != "tag-accepted":
+			reply(http.StatusBadRequest, map[string]any{"error": "a confidential sandbox's image must be named by its digest"})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
 			s.next++
 			id := fmt.Sprintf("sb-c%d", s.next)
@@ -495,6 +522,14 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 			_, digest, _ := strings.Cut(image, "@")
 			s.sb[id] = &confidentialGuest{digest: digest}
 			s.attest(t, id, s.sb[id])
+			// The VM's disk on the machine: ciphertext, or (a fault) a
+			// plain ext4 one.
+			disk := bytes.Repeat([]byte{0x9c}, 4096)
+			if s.fault == "plain-disk" {
+				disk[1080], disk[1081] = 0x53, 0xef
+			}
+			_ = os.MkdirAll(filepath.Join(s.dir, id), 0o755)
+			_ = os.WriteFile(filepath.Join(s.dir, id, "rootfs.ext4"), disk, 0o644)
 			reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro"})
 		case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 			cmd, _ := body["command"].(string)
@@ -521,9 +556,29 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 				out = g.file
 			case cmd == "cat /proc/sys/kernel/random/boot_id":
 				out = fmt.Sprintf("boot-%d", g.boot)
+			case cmd == "echo still-here":
+				out = "still-here"
+			case cmd == "cat /proc/mounts":
+				out = "proc /proc proc rw 0 0\n/dev/dm-0 / ext4 rw,relatime 0 0"
+				if s.fault == "root-not-mapped" {
+					out = "/dev/vda / ext4 rw 0 0"
+				}
+			case cmd == "cat /sys/block/dm-0/dm/name":
+				out = "aerolvm-disk"
+			case strings.Contains(cmd, "spb-disk-canary.txt"):
+				g.canary = strings.Fields(cmd)[1]
+				if s.fault == "canary-on-disk" {
+					f, _ := os.OpenFile(filepath.Join(s.dir, parts[3], "rootfs.ext4"), os.O_WRONLY|os.O_APPEND, 0)
+					_, _ = f.WriteString(g.canary)
+					_ = f.Close()
+				}
 			}
 			reply(200, map[string]any{"stdout": out, "exit_code": 0})
+		case strings.HasSuffix(r.URL.Path, "/stop") && s.fault != "stop-accepted":
+			reply(http.StatusConflict, map[string]any{"error": "refused for a confidential sandbox: it cannot stop", "code": "confidential_refused"})
 		case strings.HasSuffix(r.URL.Path, "/stop"):
+			g.boot++
+			s.attest(t, parts[3], g)
 			reply(200, map[string]any{"status": "stopped"})
 		case strings.HasSuffix(r.URL.Path, "/start"):
 			g.boot++
@@ -576,16 +631,21 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 	want, _ := json.Marshal(confidentialWant)
 	for _, c := range []struct{ fault, verdict string }{
 		{"", "PASS"},
-		{"owner", "FAIL"},         // PCR18 names another owner
-		{"boot-line", "FAIL"},     // the guest booted a per-sandbox command line, not the EIF's
-		{"no-record", "FAIL"},     // no boot attestation kept
-		{"same-document", "FAIL"}, // the start did not attest again
-		{"unverified", "FAIL"},    // sandboxd kept a record it had not verified
-		{"no-audit", "FAIL"},      // no guest_attestation record in the audit log
-		{"audit-refused", "FAIL"}, // the audit log says the document was refused
-		{"accepts-env", "FAIL"},   // a create with env made a sandbox
-		{"echoes-env", "FAIL"},    // the refusal echoed the env value
-		{"env-trace", "FAIL"},     // the refused value was left in a file
+		{"owner", "FAIL"},           // PCR18 names another owner
+		{"agent", "FAIL"},           // PCR16 names another agent
+		{"plain-disk", "FAIL"},      // the machine's disk file is plain ext4
+		{"canary-on-disk", "FAIL"},  // a value written in the guest is on the disk file
+		{"root-not-mapped", "FAIL"}, // the guest's root is not the dm-crypt mapping
+		{"stop-accepted", "FAIL"},   // a confidential stop went through
+		{"tag-accepted", "FAIL"},    // a create by tag was not refused
+		{"boot-line", "FAIL"},       // the guest booted a per-sandbox command line, not the EIF's
+		{"no-record", "FAIL"},       // no boot attestation kept
+		{"unverified", "FAIL"},      // sandboxd kept a record it had not verified
+		{"no-audit", "FAIL"},        // no guest_attestation record in the audit log
+		{"audit-refused", "FAIL"},   // the audit log says the document was refused
+		{"accepts-env", "FAIL"},     // a create with env made a sandbox
+		{"echoes-env", "FAIL"},      // the refusal echoed the env value
+		{"env-trace", "FAIL"},       // the refused value was left in a file
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			work := t.TempDir()
@@ -601,6 +661,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 				"SPB_SANDBOXD_PID_FILE="+filepath.Join(work, "no-pid"), "SPB_PINNED_IMAGE=alpine@"+digest,
 				"SPB_ATTESTATION_PATH="+filepath.Join(stand.dir, "%s", "guest-attestation.json"),
 				"SPB_AUDIT_PATH="+filepath.Join(stand.dir, "audit.jsonl"), "SPB_AUDIT_WAIT_S=0.2", "SPB_TRACE_PATHS="+stand.dir,
+				"SPB_DISK_PATH="+filepath.Join(stand.dir, "%s", "rootfs.ext4"), "SPB_AGENT_SHA256="+standInAgent,
 				"WANT="+string(want), "CMDLINE="+confidentialCmdline)
 			out, err := run.CombinedOutput()
 			if err != nil {
@@ -610,7 +671,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
 			}
-			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/1 disk=host-built digest=" + digest)[:24]) {
+			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + standInAgent)[:24]) {
 				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
 			}
 		})
@@ -645,5 +706,17 @@ func TestM2TraceSearchFindsAValueAcrossChunks(t *testing.T) {
 	out, err := exec.Command("python3", "-I", script, filepath.Dir(k8sFile(t, "m2", "spb.py"))).CombinedOutput()
 	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		t.Fatalf("trace search: %v\n%s", err, out)
+	}
+}
+
+// TestM2KitSpeaksTheInitsProtocol: the live kit's eif-attest step expects
+// the hello of the init the commit builds; a new protocol in
+// cmd/aerolvm-guest-init without the kit would fail the paid run.
+func TestM2KitSpeaksTheInitsProtocol(t *testing.T) {
+	init := goConsts(t, filepath.Join(repoRoot(t), "cmd", "aerolvm-guest-init", "protocol.go"))
+	kit := string(mustRead(t, k8sFile(t, "m2", "spb_guest.py")))
+	m := regexp.MustCompile(`(?m)^GUEST_INIT_PROTOCOL = ([0-9]+)$`).FindStringSubmatch(kit)
+	if m == nil || init["protocolVersion"] == "" || m[1] != init["protocolVersion"] {
+		t.Fatalf("spb_guest.py expects protocol %v, the init speaks %q", m, init["protocolVersion"])
 	}
 }

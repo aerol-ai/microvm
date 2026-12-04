@@ -42,7 +42,7 @@ func TestDefaultLifecycleAppliesOnlyWithoutTimers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := &Service{}
 			svc.cfg.DefaultDestroyIfIdleFor, svc.cfg.MaxAge, svc.cfg.IdleTimeoutMinutes = tc.idle, tc.age, tc.legacyMins
-			got := svc.withDefaultLifecycle(tc.in)
+			got := svc.withDefaultLifecycle(tc.in, true)
 			switch {
 			case tc.want == nil && got != nil:
 				t.Fatalf("got %+v, want nil", *got)
@@ -92,5 +92,18 @@ func TestDefaultLifecycleOnCreate(t *testing.T) {
 	old, err := st.Get(ctx, before.ID)
 	if err != nil || !old.Lifecycle.IsZero() {
 		t.Fatalf("a sandbox created before the defaults got them: %+v %v", old, err)
+	}
+}
+
+// A sandbox that cannot stop (a confidential one) gets the server's
+// default destroy timers but never its legacy idle stop.
+func TestDefaultLifecycleSkipsTheIdleStopForASandboxThatCannotStop(t *testing.T) {
+	svc := &Service{}
+	svc.cfg.DefaultDestroyIfIdleFor, svc.cfg.IdleTimeoutMinutes = 2*time.Hour, 30
+	if got := svc.withDefaultLifecycle(nil, false); got == nil || *got != (models.Lifecycle{DestroyIfIdleFor: 2 * time.Hour}) {
+		t.Fatalf("got %+v", got)
+	}
+	if got := svc.withDefaultLifecycle(nil, true); got == nil || got.StopIfIdleFor != 30*time.Minute {
+		t.Fatalf("a sandbox that can stop lost its idle stop: %+v", got)
 	}
 }
