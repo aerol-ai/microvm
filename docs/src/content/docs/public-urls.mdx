@@ -134,7 +134,7 @@ The URL depends on how the server was installed.
 | Without a domain (IP address only) | `http://<server-ip>/<sandbox-id>/proxy/<port>/` | No, plain HTTP |
 | Local install | A URL is returned, but it does not work | No |
 
-With a domain, every open port also answers under the sandbox's main URL, at `https://<sandbox-id>.<domain>/proxy/<port>/` (the proxy path). Use it when you want every port under one address.
+With a domain, every open port also answers under the sandbox's main URL, at `https://<sandbox-id>.<domain>/proxy/<port>/` (the proxy path). Use it when you want every port under one address. On Firecracker sandboxes the proxy path does not reach the port yet; use the port's own URL.
 
 Without a domain, the path form is the only one, and it is what `exposePort` returns. Pages that load files from absolute paths, such as `/app.js`, may not load there. A domain avoids this.
 
@@ -452,7 +452,7 @@ For a `502 Bad Gateway`, the port is open but nothing in the sandbox is listenin
 
 ## For server operators
 
-The allowlist lives in the server's sandbox database. Each `exposePort` and `unexposePort` call updates the list and adds or removes the matching route in Caddy. Caddy is the web proxy that the installer sets up next to the AerolVM server. The server also pushes the list to the sandbox's built-in helper program, which serves the proxy path and refuses ports that are not on it. When a sandbox starts again, the server puts its routes and its list back.
+The allowlist lives in the server's sandbox database. Each `exposePort` and `unexposePort` call updates the list and adds or removes the matching route in Caddy. Caddy is the web proxy that the installer sets up next to the AerolVM server. The server also pushes the list to the sandbox's built-in helper program (not yet on Firecracker sandboxes), which serves the proxy path and refuses ports that are not on it. When a sandbox starts again, the server puts its routes and its list back.
 
 Domain mode needs two DNS records (entries at your domain provider that map a name to your server's address): one for `<domain>` and one for `*.<domain>`. See [Install on a server](/getting-started/single-node-setup/).
 

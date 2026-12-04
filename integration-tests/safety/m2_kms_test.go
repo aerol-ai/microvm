@@ -741,11 +741,24 @@ type kmsStandIn struct {
 }
 
 type kmsGuest struct {
-	status, key string
-	boot        int
+	status, key, ip string
+	boot            int
+	// image is the create's digest; command its container_command, the
+	// program the guest runs and measures (PCR16 cmd=).
+	image   string
+	command []string
 }
 
-const kmsZeroAgent = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+const (
+	kmsZeroAgent = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	// kmsAgent is the agent sandboxd hands its guests (SPB_AGENT_SHA256).
+	kmsAgent = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+)
+
+// pcr16 is what a guest of image running command measures.
+func kmsPCR16(image string, command []string) string {
+	return measureHex(confidential.ImageText(image, kmsAgent, confidential.CommandText(command)))
+}
 
 func (s *kmsStandIn) env() map[string]string {
 	out := map[string]string{}
@@ -787,7 +800,9 @@ func (s *kmsStandIn) token(t *testing.T, id string) {
 		"reason": "role_tag=kms kid=k1 jti=j1 exp=1 aud=sts.amazonaws.com release=attested"})
 }
 
-func (s *kmsStandIn) attest(t *testing.T, id, reason, profile string) {
+// attest writes a guest_attestation record; pcr16 is empty when no guest
+// measured one (the server refused before the document).
+func (s *kmsStandIn) attest(t *testing.T, id, reason, profile, pcr16 string) {
 	result := "failure"
 	if reason == "verified" {
 		result = "success"
@@ -796,8 +811,22 @@ func (s *kmsStandIn) attest(t *testing.T, id, reason, profile string) {
 	if s.fault == "wrong-pcr19" {
 		p19 = measureHex(confidential.KMSNone)
 	}
+	ref := "pcr0=" + strings.Repeat("a", 96)
+	if pcr16 != "" {
+		ref += " pcr16=" + pcr16
+	}
 	s.audit(t, map[string]any{"kind": "guest_attestation", "sandbox_id": id, "result": result, "reason": reason,
-		"ref": "pcr0=" + strings.Repeat("a", 96) + " pcr17=" + measureHex("aerolvm-profile/1 name="+profile) + " pcr19=" + p19 + " nonce=00"})
+		"ref": ref + " pcr17=" + measureHex("aerolvm-profile/1 name="+profile) + " pcr19=" + p19 + " nonce=00"})
+}
+
+// stringList is a JSON array of strings, or nil.
+func stringList(v any) []string {
+	list, _ := v.([]any)
+	var out []string
+	for _, a := range list {
+		out = append(out, fmt.Sprint(a))
+	}
+	return out
 }
 
 // kmsDisk is a stopped disk: 16 parts of 64 KiB. Part 0 changes with each
@@ -894,34 +923,52 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			s.next++
 			nid := fmt.Sprintf("sb-k%d", s.next)
 			env := s.env()
+			_, image, _ := strings.Cut(fmt.Sprint(body["image"]), "@")
+			command := stringList(body["container_command"])
+			measured := kmsPCR16(image, command)
+			if s.fault == "program-image" {
+				measured = kmsPCR16(image, nil) // the guest ran the image's program
+			}
 			// The server releases only to the profiles it lists, sealed
 			// alone by default (internal/config confidential.go).
 			releasesTo := strings.Split(cmp.Or(env["SB_CONFIDENTIAL_PROFILES"], "sealed"), ",")
 			switch {
 			case env["SB_CONFIDENTIAL_AGENT_SHA256"] == kmsZeroAgent && s.fault != "agent-released":
-				s.attest(t, nid, "release_refused", profile)
+				s.attest(t, nid, "release_refused", profile, measured)
 				reply(500, map[string]string{"error": "create failed"})
 				return
 			case !slices.Contains(releasesTo, profile):
-				s.attest(t, nid, "release_refused", profile)
+				s.attest(t, nid, "release_refused", profile, measured)
 				reply(500, map[string]string{"error": "create failed"})
 				return
 			case profile == "open" && s.fault != "open-starts":
 				if s.fault != "open-not-released" {
 					s.token(t, nid)
 				}
-				s.attest(t, nid, "guest_failed", profile)
+				s.attest(t, nid, "guest_failed", profile, measured)
 				reply(500, map[string]string{"error": "create failed"})
 				return
 			}
-			s.sb[nid] = &kmsGuest{status: "started", key: s.newKey()}
+			s.sb[nid] = &kmsGuest{status: "started", key: s.newKey(), ip: fmt.Sprintf("10.9.0.%d", s.next), image: image, command: command}
 			if s.fault != "no-release" {
 				s.token(t, nid)
 			}
-			s.attest(t, nid, "verified", profile)
+			s.attest(t, nid, "verified", profile, measured)
 			reply(http.StatusCreated, map[string]any{"id": nid, "status": "started", "runtime": "firecracker-nitro"})
+		case strings.HasPrefix(p, "/program/"):
+			// A guest's own address: only a started guest whose program
+			// serves (a container_command) answers.
+			for _, sg := range s.sb {
+				if p == "/program/"+sg.ip+"/" && sg.status == "started" && len(sg.command) > 0 && s.fault != "program-silent" {
+					_, _ = io.WriteString(w, "spb-program-ok\n")
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
 		case g == nil:
 			reply(http.StatusNotFound, map[string]string{"error": r.Method + " " + p})
+		case len(parts) == 4 && r.Method == http.MethodGet:
+			reply(200, map[string]string{"id": id, "status": g.status, "container_ip": g.ip})
 		case strings.HasSuffix(p, "/toolbox/process/execute"):
 			if s.fault == "exec-open" {
 				reply(200, map[string]any{"stdout": "spb", "exit_code": 0})
@@ -946,8 +993,11 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 				return
 			}
 			g.status = "stopped"
-			gm := map[string]any{"sandbox_id": id, "owner": "", "profile": profile, "agent": "sha256:" + strings.Repeat("3", 64),
+			gm := map[string]any{"sandbox_id": id, "owner": "", "image": g.image, "profile": profile, "agent": "sha256:" + strings.Repeat("3", 64),
 				"kms": map[string]string{"region": "us-east-1", "role_arn": s.roleARN, "key_arn": s.keyARN, "issuer": s.issuer}}
+			if len(g.command) > 0 {
+				gm["command"] = g.command
+			}
 			if s.fault != "no-wrapped-key" {
 				gm["wrapped_key"] = g.key
 			}
@@ -959,17 +1009,32 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 		case strings.HasSuffix(p, "/start"):
 			var m struct {
 				GuestMeasure struct {
-					WrappedKey string `json:"wrapped_key"`
+					WrappedKey string   `json:"wrapped_key"`
+					Command    []string `json:"command"`
 				} `json:"guest_measure"`
 			}
 			mraw, _ := os.ReadFile(filepath.Join(s.stoppedDir(id), "manifest.json"))
 			_ = json.Unmarshal(mraw, &m)
 			s.starts++
+			// The guest runs and measures the manifest's program; the
+			// server releases only to the create's.
+			measured := kmsPCR16(g.image, m.GuestMeasure.Command)
+			if !slices.Equal(m.GuestMeasure.Command, g.command) && s.fault != "changed-program-starts" {
+				g.status = "error"
+				if s.fault == "changed-program-released" {
+					s.token(t, id)
+					s.attest(t, id, "guest_failed", profile, measured)
+				} else {
+					s.attest(t, id, "release_refused", profile, measured)
+				}
+				reply(500, map[string]string{"error": "start failed"})
+				return
+			}
 			bad := m.GuestMeasure.WrappedKey != g.key && s.fault != "wrong-key-starts"
 			if (s.fault == "start-fails" && s.starts == 1) || bad {
 				// The server released; KMS refused the guest.
 				s.token(t, id)
-				s.attest(t, id, "guest_failed", profile)
+				s.attest(t, id, "guest_failed", profile, measured)
 				reply(500, map[string]string{"error": "start failed"})
 				return
 			}
@@ -979,11 +1044,11 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			}
 			g.status = "started"
 			s.token(t, id)
-			s.attest(t, id, "verified", profile)
+			s.attest(t, id, "verified", profile, measured)
 			reply(200, map[string]string{"status": "started"})
 		case r.Method == http.MethodDelete:
 			delete(s.sb, id)
-			if s.fault != "leftover" {
+			if s.fault != "leftover" && (s.fault != "leftover-program" || len(g.command) == 0) {
 				_ = os.RemoveAll(s.stoppedDir(id))
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -1007,27 +1072,34 @@ spb.verdict(spb.RESULTS, {"sandboxd-kms"})
 // issuer documents are public, the first sandbox starts attested with
 // this key's PCR19 and its token released, and is sealed; its disk comes
 // back under the KMS key across a stop and a start; another sandbox's
-// key, an unknown agent and the open profile are each refused where they
-// should be; and nothing is left. Each fault fails it. No link, token or
-// wrapped key reaches its output or its results.
+// key is refused; a sandbox with a container_command measures that
+// program into PCR16 and serves, and a start whose manifest names another
+// program gets no token; an unknown agent and the open profile are each
+// refused where they should be; and nothing is left. Each fault fails it.
+// No link, token or wrapped key reaches its output or its results.
 func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 	needTools(t, "python3", "bash")
 	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
 	for _, c := range []struct{ fault, verdict string }{
 		{"", "PASS"},
-		{"publish-mismatch", "FAIL"},  // the public issuer URL gives back other bytes
-		{"wrong-pcr19", "FAIL"},       // the attested PCR19 is not this key's
-		{"no-release", "FAIL"},        // no token released to A's guest
-		{"exec-open", "FAIL"},         // the agent ran an exec: not sealed
-		{"proxy-sealed", "FAIL"},      // the seal refused the port proxy
-		{"no-wrapped-key", "FAIL"},    // the stopped folder has no wrapped key
-		{"new-key-on-start", "FAIL"},  // the start made a new key: another disk
-		{"start-fails", "FAIL"},       // A's start failed
-		{"wrong-key-starts", "FAIL"},  // B started with A's key
-		{"agent-released", "FAIL"},    // an unknown agent got its sandbox
-		{"open-starts", "FAIL"},       // the open profile got its disk key
-		{"open-not-released", "FAIL"}, // the open guest was refused by the server, not KMS
-		{"leftover", "FAIL"},          // a stopped folder (a wrapped key) outlived its sandbox
+		{"publish-mismatch", "FAIL"},         // the public issuer URL gives back other bytes
+		{"wrong-pcr19", "FAIL"},              // the attested PCR19 is not this key's
+		{"no-release", "FAIL"},               // no token released to A's guest
+		{"exec-open", "FAIL"},                // the agent ran an exec: not sealed
+		{"proxy-sealed", "FAIL"},             // the seal refused the port proxy
+		{"no-wrapped-key", "FAIL"},           // the stopped folder has no wrapped key
+		{"new-key-on-start", "FAIL"},         // the start made a new key: another disk
+		{"start-fails", "FAIL"},              // A's start failed
+		{"wrong-key-starts", "FAIL"},         // B started with A's key
+		{"program-image", "FAIL"},            // P's guest measured the image's program, not the create's
+		{"program-silent", "FAIL"},           // P's program does not answer on its address
+		{"changed-program-starts", "FAIL"},   // a program the host changed got its token
+		{"changed-program-released", "FAIL"}, // released, then failed: the server did not refuse it
+		{"agent-released", "FAIL"},           // an unknown agent got its sandbox
+		{"open-starts", "FAIL"},              // the open profile got its disk key
+		{"open-not-released", "FAIL"},        // the open guest was refused by the server, not KMS
+		{"leftover", "FAIL"},                 // a stopped folder (a wrapped key) outlived its sandbox
+		{"leftover-program", "FAIL"},         // P's stopped folder outlived it
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			work := t.TempDir()
@@ -1055,7 +1127,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"SPB_SANDBOXD_ENV="+stand.envFile, "SPB_KMS_ENV="+filepath.Join(work, "kms.env"),
 				"SPB_MANIFEST_PATH="+filepath.Join(stand.dir, "stopped", "%s", "manifest.json"),
 				"SPB_STOPPED_DISK_PATH="+filepath.Join(stand.dir, "stopped", "%s", "rootfs.ext4"),
-				"SPB_SANDBOXD_START=exec sleep 30", "SPB_RESTART_WAIT_S=5", "SPB_FOLDER_WAIT_S=0.2", "SPB_PUBLISH_WAIT_S=0.5")
+				"SPB_SANDBOXD_START=exec sleep 30", "SPB_RESTART_WAIT_S=5", "SPB_FOLDER_WAIT_S=0.2", "SPB_PUBLISH_WAIT_S=0.5",
+				"SPB_AGENT_SHA256="+kmsAgent, "SPB_PROGRAM_URL="+srv.URL+"/program/%s/", "SPB_PROGRAM_WAIT_S=0.3")
 			out, err := run.CombinedOutput()
 			if err != nil {
 				t.Fatalf("harness: %v\n%s", err, out)
@@ -1069,7 +1142,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				t.Errorf("the first create ran though the issuer documents were not public\n%s", out)
 			}
 			if c.fault == "" {
-				for _, w := range []string{"disk back under the key True (11 of 12 parts, same wrapped key True)", "PCR19 " + stand.pcr19[:24] + " (the policy's True)"} {
+				for _, w := range []string{"disk back under the key True (11 of 12 parts, same wrapped key True)", "PCR19 " + stand.pcr19[:24] + " (the policy's True)",
+					"P's own program measured and served True, another program refused its token True"} {
 					if !strings.Contains(string(out), w) {
 						t.Errorf("the verdict lacks %q\n%s", w, out)
 					}

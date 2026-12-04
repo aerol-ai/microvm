@@ -335,10 +335,10 @@ With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sand
 - files (read, write, list, upload, download, watch) and git;
 - the code interpreters.
 
-The sandbox's own program (its image's command, or `containerCommand`) runs as usual, and its ports work through [public URLs](/public-urls/) and the port proxy. In a sealed sandbox the port proxy connects to the sandbox's own network address, never to `127.0.0.1`, so a program that listens only on `127.0.0.1` stays out of the host's reach. Listen on `0.0.0.0` for a port you want to reach. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
+The sandbox's own program runs as it would under Docker: the create's `containerCommand` if it names one, or else the image's `Entrypoint` and `Cmd`, with the image's `Env`, `WorkingDir` and `User`. The guest measures which program it runs into PCR16 (`cmd=`), and a server releases the token only to a guest that runs the program the create named. So a host that swaps the command gets no token. You reach its ports through each port's own [public URL](/public-urls/), which connects to the sandbox's network address. A program that listens only on `127.0.0.1` stays out of the host's reach, so listen on `0.0.0.0` for a port you want to reach. The toolbox port proxy (the `/proxy/<port>/` path) does not reach ports on Firecracker sandboxes yet, so it does not reach a confidential sandbox's ports either. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
 
 <Aside type="caution">
-The port proxy runs inside the sandbox. A call it passes on to a program that listens on `0.0.0.0` comes from the sandbox's own address, over its loopback interface (`lo`). So a program that trusts callers on the same machine also trusts the host's proxied calls: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`. In a sealed sandbox, ask every caller for a password or key.
+In a sealed sandbox, ask every caller for a password or key. Do not trust a caller because of where it comes from. A public URL's calls come from the host. Once the toolbox port proxy reaches Firecracker ports, it will pass calls on from inside the sandbox, from and to the sandbox's own address, over its loopback interface (`lo`). A program that trusts callers on the same machine would trust those calls too: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`.
 </Aside>
 
 The `open` profile allows everything, as on any sandbox. By default a server releases no token to an `open` guest (`SB_CONFIDENTIAL_PROFILES=sealed`), and a key policy that requires PCR17 = `sealed` gives one nothing either, because the host could run commands inside it and read the key. Keep both: the server's check stops an `open` guest early, and your key policy holds even if a server is set to release to `open` guests.
@@ -348,7 +348,7 @@ The `open` profile allows everything, as on any sandbox. By default a server rel
 | Check | Where | What it stops |
 |---|---|---|
 | The release's PCR0, PCR1, PCR2, PCR6 | the server, and your key policy (PCR0) | a guest that is not this release's |
-| PCR16: the create's image and a known agent | the server | a guest built from another image |
+| PCR16: the create's image, its program and a known agent | the server | a guest built from another image, or one that runs another program than the create named |
 | PCR17: the profile | the server (`SB_CONFIDENTIAL_PROFILES`, `sealed` by default), and your key policy | an `open` guest getting your key |
 | PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
 | PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
@@ -360,9 +360,9 @@ The server's checks run on a server, not on the worker, once your cluster's serv
 
 ### In a cluster
 
-Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, and its image. A worker cannot change that record. Servers check a guest's image against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
+Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, its image and its program (the `cmd=` text of PCR16). A worker cannot change that record. Servers check a guest's image and program against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
 
-This needs cluster version 23 on every server: run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). A KMS sandbox placed before that has no record, so its guest gets no token and cannot start again. Delete it and create it again.
+This needs cluster version 24 on every server: run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). A KMS sandbox placed before that has no record, or a record with no program, so its guest gets no token and cannot start again. Delete it and create it again. A guest booted from an older release's image does not run or measure the sandbox's program, and a server of this release refuses it anyway, because its PCR0 is not this release's.
 
 The same goes for a confidential sandbox created before your servers started to [sign tokens](/sandbox-tokens/): a worker placed it, so it has no record. Once servers sign, its guest gets no token, and the ordinary sign route signs its token as for any ordinary sandbox (that token has no `sandbox` session tag, so your role's trust policy refuses it). After you turn on server signing, delete such sandboxes and create them again.
 
@@ -372,6 +372,8 @@ The same goes for a confidential sandbox created before your servers started to 
 - **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
 - **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.
 - **Your key's deletion is final.** If you delete the key, no stopped sandbox made with it can ever start again.
+- **Only the program runs as the image's `User`.** The agent stays root, as it must to talk to the Nitro Security Module, and starts the sandbox's program as the image's `User`. In an `open` sandbox, commands you run with `exec`, sessions and terminals still run as root. A `User` the image's `/etc/passwd` or `/etc/group` does not name keeps the program from starting, as Docker refuses to start such a container. The sandbox itself still runs, with no program.
+- **The image's `SB_` and `AEROLVM_` variables are dropped.** Those names are AerolVM's own settings, so a confidential guest takes them only from its measured init, never from the image's `Env`.
 
 ## Errors
 

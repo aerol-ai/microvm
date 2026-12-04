@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -782,7 +783,7 @@ func TestGuestPCRDocs(t *testing.T) {
 		// and sandbox, each with the text a verifier rebuilds.
 		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
 			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
-			"aerolvm-image/2 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
+			"aerolvm-image/3 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}
@@ -819,6 +820,10 @@ func goConsts(t *testing.T, path string) map[string]string {
 						v = uq
 					}
 					out[name.Name] = v
+				} else {
+					// Any other expression as written (12 << 10), so two
+					// copies of a bound compare as text.
+					out[name.Name] = types.ExprString(vs.Values[i])
 				}
 			}
 		}
@@ -885,9 +890,25 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 		"kmsMeasure":      "KMSMeasure",
 		"kmsNone":         "KMSNone",
 		"agentPath":       "guestToolboxPath",
+		"maxBootConfig":   "guestBootConfigMax",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
 			t.Errorf("the init's %s = %q, the driver's %s = %q", initName, init[initName], drvName, drv[drvName])
+		}
+	}
+	// The program's measure (PCR16 cmd=): the init (stdlib only) keeps a
+	// copy of pkg/confidential's encoding; both pass the same vectors
+	// (pkg/confidential/testdata/command_vectors.json), and the bounds
+	// must be the same too, or the driver could send a command the init
+	// refuses.
+	initCmd := goConsts(t, filepath.Join(initDir, "command.go"))
+	confCmd := goConsts(t, filepath.Join(root, "pkg", "confidential", "command.go"))
+	for initName, confName := range map[string]string{
+		"commandImage": "CommandImage", "commandDomain": "CommandDomain",
+		"maxCommandArgs": "MaxCommandArgs", "maxCommandBytes": "MaxCommandBytes",
+	} {
+		if initCmd[initName] == "" || initCmd[initName] != confCmd[confName] {
+			t.Errorf("the init's %s = %q, pkg/confidential's %s = %q", initName, initCmd[initName], confName, confCmd[confName])
 		}
 	}
 	// The image drive's entries: pkg/oci writes them, the init reads them.

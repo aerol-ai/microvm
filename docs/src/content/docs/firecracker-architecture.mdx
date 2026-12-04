@@ -416,14 +416,18 @@ The guest's first program measures four more PCRs before any of the sandbox's co
 
 | PCR | What it names | The text it measures |
 |---|---|---|
-| PCR16 | the image, and the agent that runs it | `aerolvm-image/2 disk=guest-verified digest=sha256:<64 hex digits> agent=sha256:<64 hex digits>`: the digest the create named, and the SHA-256 of the agent (toolboxd) |
+| PCR16 | the image, the agent that runs it, and the program | `aerolvm-image/3 disk=guest-verified digest=sha256:<64 hex digits> agent=sha256:<64 hex digits> cmd=<program> env=none`: the digest the create named, the SHA-256 of the agent (toolboxd), and the program (see below) |
 | PCR17 | the profile: what the host may do in the sandbox | `aerolvm-profile/1 name=open` or `aerolvm-profile/1 name=sealed` |
 | PCR18 | the sandbox and its owner | `aerolvm-sandbox/1 id=<sandbox ID> owner=<owner>` (the owner is empty for an operator's sandbox) |
 | PCR19 | where the disk key lives | `aerolvm-kms/1 none`, or with [KMS](/confidential-sandboxes/): `aerolvm-kms/1 region=<region> role=<role ARN> key=<key ARN> issuer=<issuer URL>` |
 
 Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`, the same recipe as PCR0. To check one, build the text from what you know about the sandbox and compare.
 
-`disk=guest-verified` says the guest checked the image itself and unpacked it onto a disk it encrypted (see the next section). Earlier releases measured `aerolvm-image/1 disk=host-built`, a disk the host built, so a verifier can never mistake one for the other.
+`disk=guest-verified` says the guest checked the image itself and unpacked it onto a disk it encrypted (see the next section).
+
+`cmd=` names the program the sandbox runs. `cmd=image` means the create named no `container_command`, so the sandbox runs its image's own `Entrypoint` and `Cmd`, which the image's digest already pins. Otherwise it is `cmd=sha256:` and 64 hex digits: the SHA-256 of the create's `container_command`, written as the bytes `aerolvm-argv/1`, then the number of arguments as a 4-byte big-endian number, then each argument as its length (4 bytes, big-endian) and its bytes. So `["sh"]` gives `cmd=sha256:2ffa43b98c24b650046f2297bc0841298a7449ce5ae2ef76a60042b6a19e6890`. A `container_command` holds at most 1024 arguments and 12 KiB, and no NUL byte. `env=none` says no sealed environment reaches the guest yet.
+
+Earlier releases measured `aerolvm-image/2` (the same, with no program: the guest ran only its agent) and before that `aerolvm-image/1 disk=host-built`, a disk the host built, so a verifier can never mistake one for another.
 
 The profile is the worker's setting (`SB_FIRECRACKER_NITRO_PROFILE`): `sealed` by default on a worker with a [KMS key](/confidential-sandboxes/), `open` otherwise. `name=open` means the host can still run commands and read files in the sandbox, as in direct mode. `name=sealed` means it cannot: see [the sealed profile](/confidential-sandboxes/#the-sealed-profile).
 
@@ -450,11 +454,14 @@ The guest's first program then builds the sandbox:
 1. It gets a disk key. By default it makes one from the Nitro Security Module's random source. With [KMS](/confidential-sandboxes/), it asks your KMS key for one, which KMS encrypts to the guest's own key. It sets up `dm-crypt` (`aes-xts-plain64`) on the empty disk with that key, and formats it as ext4. The key goes to the guest's kernel and never leaves the guest in the clear.
 2. It reads the image drive once, from start to end. The index (or the manifest) must have the digest the create named. The config and every layer must have the size and SHA-256 their parent names. A document that could be read both as an index and as a manifest is refused, so one digest names one image. A layer is hashed while it is unpacked, so its files are on the disk before its check ends. If the check fails, the boot fails before any of those files runs, and the disk is lost with its key. The drive is read only once, so the machine cannot change it between a check and a use.
 3. It unpacks each layer onto the encrypted disk, with the image's whiteouts. No file name, symbolic link or hard link in a layer can land outside the sandbox's root. Device files in layers are skipped.
-4. It writes the agent, which comes last on the drive, so no layer can replace it. Then it measures PCR16 with the digest and the agent's SHA-256, and starts the agent itself as the sandbox's first program. It starts the file it wrote through the file it keeps open, not by its path, so no link in the image can make it start another file. No file from the image runs before the agent, not even its shell.
+4. It writes the agent, which comes last on the drive, so no layer can replace it. Then it measures PCR16 with the digest, the agent's SHA-256 and the program, and starts the agent itself as the sandbox's first program. It starts the file it wrote through the file it keeps open, not by its path, so no link in the image can make it start another file. No file from the image runs before the agent, not even its shell.
+5. The agent starts the sandbox's program: the create's `container_command` if it named one (the one PCR16 measured), or else the `Entrypoint` and `Cmd` of the image config the guest checked in step 2. The program gets the image's `Env`, runs in its `WorkingDir`, and runs as its `User`, which the guest looks up in the image's own `/etc/passwd` and `/etc/group`, as Docker does. Names in the image's `Env` that start with `SB_` or `AEROLVM_` are AerolVM's own settings and are dropped. The first boot saves these fields on the encrypted disk, so a later start, whose image drive holds only the agent, runs the same program.
 
 From the host, the guest takes only the agent's own settings (its token, port and network address) and a `resolv.conf` of `nameserver`, `search` and `options` lines. It refuses anything else, such as a variable that would change what the agent loads.
 
-So the machine sees only ciphertext on the sandbox's disk, and PCR16 says exactly which image and which agent the guest checked.
+You reach the program's ports through each port's own [public URL](/public-urls/), which connects to the guest's network address over its TAP device. The toolbox port proxy (the `/proxy/<port>/` path) does not reach ports on any Firecracker sandbox yet, because the Firecracker driver does not send the agent the list of exposed ports.
+
+So the machine sees only ciphertext on the sandbox's disk, and PCR16 says exactly which image and which agent the guest checked, and which program it runs.
 
 Some rules follow from this:
 
@@ -492,7 +499,7 @@ Some data still passes through the machine in the clear, because the host's agen
 - terminal sessions (PTY) and the code interpreter;
 - the SSH gateway's traffic;
 - Git credentials you pass to the Daytona-compatible API;
-- the arguments in `container_command`.
+- the arguments in `container_command`. The guest measures them in PCR16, so a host that changes them gets no token, but the host can read them.
 
 Send secrets through none of these. A later release ends this with a channel that is encrypted from the SDK to the guest.
 
