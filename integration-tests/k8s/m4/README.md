@@ -93,6 +93,15 @@ The cost guards:
   security groups (by EKS's `eks:eks-cluster-name` tag), and instance
   profiles that hold the run's roles, included. It only reads. `down` runs
   it at the end, and anything it finds fails the run.
+  Auto Mode's machines are EC2 *managed instances*. EC2 can hide them, and
+  their disks and network interfaces, from a list that filters by tag. So
+  the check asks EC2 to include them (`--include-managed-resources`). It
+  also checks each machine, volume and network interface the run saw by
+  its ID. EC2 always answers a question by ID. After every step, and twice
+  in `down`, the run writes those IDs to `.state/<name>/aws-ids.txt`. They
+  come from the nodes, the NodeClaims, the PersistentVolumes and each
+  machine's own disks and interfaces. A machine that is not terminated
+  fails the check. So does a volume or interface that EC2 still knows.
 - **Owner-only files.** The state folder (`.state/<name>/`) is `0700`: it
   holds the kubeconfig, the admin token and the Terraform state.
   `build-job.yaml` is `0600`: its source link is presigned with a session
@@ -104,10 +113,12 @@ The cost guards:
 ## How to run it
 
 You need: AWS credentials for the test account, the artifact bucket
-(`make itest-artifacts-init`), `aws`, `kubectl`, Helm 3.8 or newer (`HELM=`),
-`terraform`, `jq`, `go`, `git`, `python3`, `dig`, `nc` and bash 4 or newer
-(macOS: `brew install bash`). Run it from a checkout of the commit under
-test. The images, the chart and `aerolvm k8s verify` are built from that
+(`make itest-artifacts-init`), AWS CLI 2.34.35 or newer, `kubectl`, Helm 3.8
+or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3`, `dig`, `nc`
+and bash 4 or newer (macOS: `brew install bash`). Older AWS CLIs cannot ask
+EC2 for managed instances, so the leak check could not see Auto Mode's
+machines. `up` refuses to start on one. Run it from a checkout of the
+commit under test. The images, the chart and `aerolvm k8s verify` are built from that
 commit (`AEROL_BUILD_REF`, default `HEAD`), not from your working tree.
 Use a new name for every run.
 
@@ -159,5 +170,7 @@ the first run:
   is skipped).
 - BuildKit running privileged on an Auto Mode machine, for the image
   build.
+- The leak check's managed-resource flag and its checks by ID. So far
+  they have run only against a fake `aws`.
 - The smallest memory and CPU a sandbox on `isolated-sandbox` may ask for.
   N1 and the proof ask for 512 MB (`M4_N1_MEMORY_MB`, `M4_PROOF_MEMORY_MB`).
