@@ -90,12 +90,27 @@ def call(method, path, body=None, timeout=300, headers_out=None):
     return status, js, ms
 
 
-def run_cmd(sid, command):
+def exec_cmd(sid, command):
+    """(HTTP status, exit code, output) of a command in the guest. The
+    exit code is None when the answer has none: toolboxd's exit_code, or
+    the Daytona shape's exitCode, as a plain integer."""
     st, js, _ = call("POST", "/v1/sandboxes/%s/toolbox/process/execute" % sid, {"command": command})
-    out = ""
+    out, code = "", None
     if isinstance(js, dict):
         out = js.get("stdout") or js.get("result") or js.get("output") or ""
-    return st, str(out).strip()
+        for k in ("exit_code", "exitCode"):
+            v = js.get(k)
+            if isinstance(v, int) and not isinstance(v, bool):
+                code = v
+                break
+    return st, code, str(out).strip()
+
+
+def run_cmd(sid, command):
+    """(HTTP status, output); the exit code is not checked (exec_cmd has
+    it)."""
+    st, _, out = exec_cmd(sid, command)
+    return st, out
 
 
 def pct(values, p):
