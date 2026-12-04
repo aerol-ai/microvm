@@ -41,6 +41,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/docker"
@@ -3341,7 +3342,8 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		// The guest asks for its token while it boots, before the row
 		// exists: a node that is its own server checks the attestation
 		// against this create (confidential_release.go). A map write.
-		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image, identity: *req.Identity})()
+		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image,
+			command: confidential.CommandText(req.ContainerCommand), identity: *req.Identity})()
 	}
 	if gatewayMode && !hasBinariesRule(req.NetworkEgressRules) {
 		if cr, ok := runtime.AsContainerRuntime(s.firecracker); ok {

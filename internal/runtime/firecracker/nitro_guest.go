@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -62,11 +63,16 @@ const (
 	// guestInitPort is the vsock port aerolvm-guest-init dials on the
 	// parent; Firecracker hands it to <vsock UDS>_<port> next to the VM.
 	guestInitPort = 5000
-	// guestInitProtocol is the init's protocol this driver speaks. 4:
-	// BOOT measures PCR16-19 and DISK builds the disk, its key from KMS
-	// released to the guest's own key or from the NSM (cmd/aerolvm-guest-
-	// init protocol.go).
-	guestInitProtocol = 4
+	// guestInitProtocol is the init's protocol this driver speaks. 5:
+	// BOOT names the program (command) and measures it in PCR16 with
+	// PCR16-19, and DISK builds the disk, its key from KMS released to
+	// the guest's own key or from the NSM (cmd/aerolvm-guest-init
+	// protocol.go).
+	guestInitProtocol = 5
+	// guestBootConfigMax is the most JSON a BOOT takes
+	// (cmd/aerolvm-guest-init maxBootConfig): a bigger one is refused
+	// here, before it reaches the guest.
+	guestBootConfigMax = 47 << 10
 	// eifFileName is the EIF's name inside the VM's run folder (the jail).
 	eifFileName = "nitro-guest.eif"
 	// guestAttestationName is the record of the boot's attestation, in the
@@ -189,6 +195,11 @@ type guestMeasure struct {
 	Profile string `json:"profile"`
 	// Agent is the SHA-256 of the agent on the image drive.
 	Agent string `json:"agent,omitempty"`
+	// Command is the create's container_command, the program the guest's
+	// agent starts (PCR16 cmd=); none runs the image's own Entrypoint and
+	// Cmd. Kept with the VM like the rest, so a start runs and measures
+	// the create's command.
+	Command []string `json:"command,omitempty"`
 	// KMS is where the disk key lives (PCR19); nil keeps it in the guest.
 	KMS *confidential.KMS `json:"kms,omitempty"`
 	// WrappedKey is the disk key KMS made at the first boot, wrapped by the
@@ -203,7 +214,8 @@ type guestMeasure struct {
 // on a node with SB_CONFIDENTIAL_KMS_KEY_ARN, where the disk key lives:
 // the customer's key, the role the sandbox's identity names, the issuer.
 func (d *Driver) newGuestMeasure(req models.CreateSandboxRequest, sandboxID, owner string) (guestMeasure, error) {
-	m := guestMeasure{SandboxID: sandboxID, Owner: owner, Image: pulledDigest(req.Image), Profile: d.guestProfile()}
+	m := guestMeasure{SandboxID: sandboxID, Owner: owner, Image: pulledDigest(req.Image), Profile: d.guestProfile(),
+		Command: slices.Clone(req.ContainerCommand)}
 	if d.confidential() && d.cfg.ConfidentialKMSKeyARN != "" {
 		k, err := d.guestKMS(req)
 		if err != nil {
@@ -258,7 +270,7 @@ func pulledDigest(image string) string {
 
 // measures is m as pkg/confidential names it.
 func (m guestMeasure) measures() confidential.Measures {
-	out := confidential.Measures{Image: m.Image, Agent: m.Agent, Profile: m.Profile, SandboxID: m.SandboxID, Owner: m.Owner}
+	out := confidential.Measures{Image: m.Image, Agent: m.Agent, Command: m.Command, Profile: m.Profile, SandboxID: m.SandboxID, Owner: m.Owner}
 	if m.KMS != nil {
 		out.KMS = *m.KMS
 	}
@@ -295,6 +307,7 @@ type guestBootConfig struct {
 	ResolvConf string            `json:"resolv_conf"`
 	KMS        *confidential.KMS `json:"kms,omitempty"`
 	WrappedKey string            `json:"wrapped_key,omitempty"`
+	Command    []string          `json:"command,omitempty"`
 }
 
 type guestBootNetwork struct {
@@ -312,6 +325,7 @@ func guestBoot(m guestMeasure, slot *TapSlot, toolboxToken string) (guestBootCon
 	}
 	return guestBootConfig{
 		SandboxID: m.SandboxID, Owner: m.Owner, Image: m.Image, Agent: m.Agent, Profile: m.Profile, KMS: m.KMS, WrappedKey: m.WrappedKey,
+		Command: m.Command,
 		Network: guestBootNetwork{
 			MAC:     macFromSlot(slot),
 			Address: n.GuestIP + "/" + strconv.Itoa(n.PrefixLen),
@@ -339,6 +353,11 @@ func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error 
 	if req.OverlaySizeGB > 0 {
 		return fmt.Errorf("firecracker runtime: a confidential sandbox has one encrypted disk and no overlay (overlay_size_gb): %w",
 			models.ErrRuntimeNotImplemented)
+	}
+	// The guest runs the command it measured (PCR16 cmd=): one it could
+	// not run as given is refused here, before a VM exists.
+	if err := confidential.CheckCommand(req.ContainerCommand); err != nil {
+		return fmt.Errorf("firecracker runtime: %w", err)
 	}
 	if _, ok := d.rootfs.(ImageDriveBuilder); !ok {
 		return fmt.Errorf("firecracker runtime: this node's image builder cannot write the image drive a confidential sandbox needs: %w",
@@ -550,6 +569,9 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	raw, err := json.Marshal(boot)
 	if err != nil {
 		return err
+	}
+	if len(raw) > guestBootConfigMax {
+		return fmt.Errorf("the guest's boot config is %d bytes, over the %d its init takes: a shorter container_command fits", len(raw), guestBootConfigMax)
 	}
 	answer, err := step("BOOT "+base64.StdEncoding.EncodeToString(raw), guestBootStepTimeout)
 	if err != nil {

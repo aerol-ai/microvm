@@ -25,10 +25,14 @@ import (
 // once with SHA-384(text) and locks it, so a PCR holds SHA-384(48 zero bytes
 // || SHA-384(text)) (MeasuredPCR). The /N is the text's version.
 const (
-	// ImageMeasure (PCR16): the digest the create named and the SHA-256 of
-	// the agent. "disk=guest-verified": the guest checked and unpacked the
-	// image itself, onto a disk it encrypted.
-	ImageMeasure = "aerolvm-image/2 disk=guest-verified digest=%s agent=%s"
+	// ImageMeasure (PCR16): the digest the create named, the SHA-256 of
+	// the agent, and the program the agent starts (CommandText: the
+	// create's container_command, or "image" for the image's own
+	// Entrypoint and Cmd). "disk=guest-verified": the guest checked and
+	// unpacked the image itself, onto a disk it encrypted. "env=none": the
+	// program gets no env from the create yet. Version 2 had no cmd= or
+	// env=; its guests ran no program.
+	ImageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none"
 	// ProfileMeasure (PCR17): the host operations the agent allows.
 	ProfileMeasure = "aerolvm-profile/1 name=%s"
 	// SandboxMeasure (PCR18): the sandbox and its owner ("" for an
@@ -173,7 +177,10 @@ func (k KMS) KMSHost() string { return "kms." + k.Region + ".amazonaws.com" }
 
 // Measures are the four texts a sandbox's guest measures into PCR16-19.
 type Measures struct {
-	Image, Agent     string // the create's digest; the agent's sha256:<hex>
+	Image, Agent string // the create's digest; the agent's sha256:<hex>
+	// Command is the create's container_command: nil runs the image's
+	// own Entrypoint and Cmd.
+	Command          []string
 	Profile          string
 	SandboxID, Owner string
 	KMS              KMS
@@ -182,7 +189,7 @@ type Measures struct {
 // Texts are PCR16-19's texts, in order.
 func (m Measures) Texts() [4]string {
 	return [4]string{
-		fmt.Sprintf(ImageMeasure, m.Image, m.Agent),
+		ImageText(m.Image, m.Agent, CommandText(m.Command)),
 		fmt.Sprintf(ProfileMeasure, m.Profile),
 		fmt.Sprintf(SandboxMeasure, m.SandboxID, m.Owner),
 		m.KMS.Text(),

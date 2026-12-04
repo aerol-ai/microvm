@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 )
@@ -53,7 +52,7 @@ const (
 	maxBootFile = 16 << 10
 	// maxBootConfig is the most JSON a BOOT takes: its base64 fits in a
 	// line (maxLine), so a config too big is told so, not cut off.
-	maxBootConfig = 40 << 10
+	maxBootConfig = 47 << 10
 	maxOwner      = 256
 	maxSandboxID  = 128
 	// maxWrappedKey bounds a wrapped key's base64: KMS's CiphertextBlob
@@ -78,13 +77,16 @@ const (
 // internal/runtime/firecracker nitro_guest.go holds the same texts, and
 // integration-tests/safety keeps the two equal.
 const (
-	// PCR16: the image and the agent. "disk=guest-verified": this guest
-	// unpacked the image itself from layers it checked against digest
-	// (the index or manifest digest the create named) onto a disk it
-	// encrypted; agent is the SHA-256 of the agent it runs. Version 1 was
-	// "disk=host-built", a disk the host made: a verifier can never take
-	// one for the other.
-	imageMeasure = "aerolvm-image/2 disk=guest-verified digest=%s agent=%s"
+	// PCR16: the image, the agent and the program. "disk=guest-verified":
+	// this guest unpacked the image itself from layers it checked against
+	// digest (the index or manifest digest the create named) onto a disk
+	// it encrypted; agent is the SHA-256 of the agent it runs; cmd is the
+	// program the agent starts (commandText: BOOT's command, or "image"
+	// for the image's own Entrypoint and Cmd). "env=none": the program
+	// gets no env from the create. Version 1 was "disk=host-built", a disk
+	// the host made; version 2 had no cmd= or env=, and its guests ran no
+	// program: a verifier can never take one for another.
+	imageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none"
 	// PCR17: the confidential profile, the host operations the sandbox
 	// allows (§5.2 point 5).
 	profileMeasure = "aerolvm-profile/1 name=%s"
@@ -133,8 +135,10 @@ type machine interface {
 	// /sys, /tmp and /dev/pts are mounted there for the agent.
 	switchRoot() error
 	// exec runs the open file agent in place of the init (execveat, by
-	// the file, not by a name). It returns only on failure.
-	exec(agent *os.File, argv, env []string) error
+	// the file, not by a name), in the folder dir of the new root (made
+	// if missing, as Docker makes an image's WorkingDir; "" stays at /).
+	// It returns only on failure.
+	exec(agent *os.File, argv, env []string, dir string) error
 }
 
 // link is one network interface.
@@ -172,6 +176,10 @@ type bootConfig struct {
 	// WrappedKey is a cold start's: the CiphertextBlob of the disk key KMS
 	// made at the first boot (base64). Empty on a first boot.
 	WrappedKey string `json:"wrapped_key,omitempty"`
+	// Command is the create's container_command, the program the agent
+	// starts (program.go): measured in PCR16 (cmd=). None runs the
+	// image's own Entrypoint and Cmd.
+	Command []string `json:"command,omitempty"`
 }
 
 // bootKMS is where the disk key lives: the customer's KMS key, the role
@@ -298,6 +306,9 @@ func (c bootConfig) check() error {
 	if err := checkResolvConf(c.ResolvConf); err != nil {
 		return err
 	}
+	if err := checkCommand(c.Command); err != nil {
+		return err
+	}
 	if c.KMS != nil {
 		if err := c.KMS.check(); err != nil {
 			return err
@@ -351,7 +362,7 @@ func (c bootConfig) measurements() [measuredPCRs]string {
 		kms = fmt.Sprintf(kmsMeasure, c.KMS.Region, c.KMS.RoleARN, c.KMS.KeyARN, c.KMS.Issuer)
 	}
 	return [measuredPCRs]string{
-		fmt.Sprintf(imageMeasure, c.Image, c.Agent),
+		fmt.Sprintf(imageMeasure, c.Image, c.Agent, commandText(c.Command)),
 		fmt.Sprintf(profileMeasure, c.Profile),
 		fmt.Sprintf(sandboxMeasure, c.SandboxID, c.Owner),
 		kms,
@@ -366,32 +377,6 @@ const agentProfileEnv = "SB_TOOLBOX_PROFILE"
 // identityTokenFile is where the agent writes the sandbox's token
 // (cmd/toolboxd identity_token.go; internal/cloudidentity TokenFile).
 const identityTokenFile = "/run/aerolvm/identity/token"
-
-// agentEnv is the agent's environment: a fixed home, terminal, PATH and
-// profile; with KMS, the cloud identity the cloud SDKs read, from what
-// PCR19 measured (the role, the token file the agent keeps fresh, and the
-// region, with STS's regional endpoint, so an SDK calls the same STS and
-// KMS hosts the sandbox's egress keeps open, not the global STS); then
-// the host's variables (agentEnvKeys only, which name none of these),
-// sorted. The agent's children inherit it, so the sandbox's programs find
-// the role without the host handing them any env.
-func (c bootConfig) agentEnv() []string {
-	env := []string{"HOME=/", "TERM=linux", agentPATH, agentProfileEnv + "=" + c.Profile}
-	if c.KMS != nil {
-		env = append(env, "AEROLVM_IDENTITY_TOKEN_FILE="+identityTokenFile,
-			"AWS_ROLE_ARN="+c.KMS.RoleARN, "AWS_WEB_IDENTITY_TOKEN_FILE="+identityTokenFile,
-			"AWS_REGION="+c.KMS.Region, "AWS_STS_REGIONAL_ENDPOINTS=regional")
-	}
-	keys := make([]string, 0, len(c.AgentEnv))
-	for k := range c.AgentEnv {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		env = append(env, k+"="+c.AgentEnv[k])
-	}
-	return env
-}
 
 // booted is what BOOT left for DISK: the PCR values the NSM answered and,
 // with KMS, the guest's own key.
@@ -513,9 +498,20 @@ func buildDisk(s system, cfg bootConfig, b booted, sealed []byte) (agent *os.Fil
 	fmt.Fprintf(log, "aerolvm-guest-init: image %s, agent %s (%d device files skipped), %s in all\n",
 		cfg.Image, img.agent, img.skipped, time.Since(began).Round(time.Millisecond))
 	if err := withRoot(func(root *os.Root) error {
-		return writeInRoot(root, resolvPath, strings.NewReader(cfg.ResolvConf), 0o644)
+		if err := writeInRoot(root, resolvPath, strings.NewReader(cfg.ResolvConf), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", resolvPath, err)
+		}
+		// A first boot saves the checked config's program fields for
+		// every later start (program.go); a cold start keeps the saved
+		// ones.
+		if img.config != nil {
+			if err := saveImageConfig(root, *img.config); err != nil {
+				return fmt.Errorf("save the image config: %w", err)
+			}
+		}
+		return nil
 	}); err != nil {
-		return agent, nil, fmt.Errorf("write %s: %w", resolvPath, err)
+		return agent, nil, err
 	}
 	return agent, wrapped, nil
 }
@@ -629,16 +625,42 @@ func network(s system, n bootNetwork) error {
 }
 
 // start makes the sandbox's disk the root and runs the agent there as its
-// first process, with env: the file prepare wrote and measured, run
-// through its open file. It returns only if that fails.
-func start(s system, agent *os.File, env []string) error {
+// first process, the file prepare wrote and measured, run through its
+// open file, with the sandbox's program (program.go): its argv after the
+// agent's path, its environment, its working folder. It returns only if
+// that fails.
+func start(s system, agent *os.File, cfg bootConfig) error {
 	if agent == nil {
 		return errors.New("no agent was written")
 	}
 	defer agent.Close()
+	var img imageConfig
+	var user execUser
+	var userErr error
+	note := ""
+	if err := withRoot(func(root *os.Root) error {
+		img, note = loadImageConfig(root)
+		user, userErr = lookupUser(root, img.User)
+		return nil
+	}); err != nil {
+		note = fmt.Sprintf("the sandbox's root: %v", err)
+	}
+	if note != "" {
+		fmt.Fprintf(s.console(), "aerolvm-guest-init: %s; the image's Entrypoint, Cmd, Env, WorkingDir and User are not used\n", note)
+	}
+	p := cfg.program(img, user)
+	if userErr != nil {
+		// As Docker, which fails the start: the program never runs as
+		// another user than the image names. The agent still starts, so
+		// the sandbox can be reached and ended.
+		fmt.Fprintf(s.console(), "aerolvm-guest-init: the image's User: %v; the program does not start\n", userErr)
+		p.argv = p.argv[:1]
+	}
+	fmt.Fprintf(s.console(), "aerolvm-guest-init: starting the sandbox (%s, program cmd=%s, %d arguments)\n",
+		agentPath, commandText(cfg.Command), len(p.argv)-1)
 	if err := s.switchRoot(); err != nil {
 		return fmt.Errorf("switch to the sandbox's root: %w", err)
 	}
-	err := s.exec(agent, []string{agentPath}, env)
+	err := s.exec(agent, p.argv, p.env, p.dir)
 	return fmt.Errorf("run %s: %w", agentPath, err)
 }
