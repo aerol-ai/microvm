@@ -204,7 +204,10 @@ func (s *Service) currentSigningMode() signingMode {
 // not decide (confidentialMoveRefusal): a worker or gateway confirms its
 // copy of the feed first (signingKeyMirror.confirm). A server's FSM needs
 // no such step for it: a lagging one can only still say "no", which that
-// check retries, and "yes" never goes back.
+// check retries. Servers do not stop signing in normal running; a "yes"
+// that is wrong (a backup restore or a downgrade dropped the record) lets
+// the move go on, and the target's release then goes to a server, which
+// refuses it without the record (releaseExpectation: fails closed).
 func (s *Service) confirmedSigningMode() (signingMode, error) {
 	if c, ok := s.Cluster().(signingFeedCluster); ok && s.ClusterEnabled() {
 		if _, server := c.(serverSigningCluster); !server {
@@ -659,10 +662,15 @@ var errSigningFeedUnread = errors.New("no server answered the signing feed")
 // answers "no" from a copy up to signingKeysStaleOff old, which is right
 // for a token (one signed the old way counts until Since) but not for a
 // confidential disk move, which a "no" holds back. A copy that says
-// servers sign is final: they never stop. Any other copy is read again
-// now, or the read in flight is waited for: one read at a time, each
-// bounded by signingKeysFetchTimeout, so a move check never holds the
-// leader's pass for long. A read that does not answer is an error, never
+// servers sign is kept, as applyLocked keeps it: they do not stop in
+// normal running, and if a backup restore or a downgrade dropped the
+// record, the server's release refuses the moved sandbox (fails closed;
+// confirmedSigningMode). Any other copy is read again now, or the read in
+// flight is waited for: one read at a time, each bounded by
+// signingKeysFetchTimeout, so a move check never holds the leader's pass
+// for long. A waiter takes that read's answer even if the read began
+// before servers started to sign: it can only say "no", which the move
+// check retries next pass. A read that does not answer is an error, never
 // "no". Token checks keep view's window.
 func (m *signingKeyMirror) confirm() (signingMode, error) {
 	m.mu.Lock()

@@ -263,12 +263,16 @@ func TestConfidentialDiskMoveSourceReadsTheServers(t *testing.T) {
 		name string
 		// server: the source is a server (its FSM); else a worker.
 		server bool
+		// single: cluster mode is off, with a cluster still attached, as a
+		// single node's Noop is.
+		single bool
 		// stale: the worker's copy of the feed was read before the record.
 		stale  bool
 		worker func(*feedMoveCluster)
 		srv    func(*signingMoveCluster)
 		want   []string
 	}{
+		{name: "single node: cluster mode is off", server: true, single: true, srv: func(*signingMoveCluster) {}, want: []string{refused}},
 		{name: "worker: its copy of the feed was read before the record", stale: true, want: []string{MoveReleased}},
 		{name: "worker: servers do not sign yet", stale: true, worker: func(c *feedMoveCluster) { c.since = 0 },
 			want: []string{moveAnswerRetried, moveAnswerRetried}},
@@ -288,6 +292,9 @@ func TestConfidentialDiskMoveSourceReadsTheServers(t *testing.T) {
 				s, rt, c := kmsMoveWorker(t, "worker-a", cipher)
 				rt.snapshot = []byte("ciphertext disk")
 				tc.srv(c)
+				if tc.single {
+					s.cfg.EnableCluster = false
+				}
 				src = s
 			} else {
 				s, rt, c := kmsFeedWorker(t, "worker-a", cipher)

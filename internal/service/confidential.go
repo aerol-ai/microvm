@@ -193,7 +193,9 @@ var errConfidentialNotRebuilt = runtime.NotMovable("a confidential sandbox is no
 
 // errConfidentialMoveNoRecord answers a disk move of a confidential
 // sandbox whose placement, as the leader answers it, has no server's
-// confidential record (or there is no cluster to keep one). Its start on
+// confidential record, or with cluster mode off (a single node's Cluster
+// is the Noop, which keeps no record; only the cluster's move route asks,
+// so this is a guard, not a path in use). Its start on
 // the target would then trust a row the source sent. A refusal for good
 // (runtime.ErrNotMovable, which the leader remembers for the whole
 // decommission): the record is set at create or never. Only an
@@ -225,7 +227,7 @@ var errConfidentialMoveUnconfirmed = errors.New("cannot confirm yet that this co
 // "no placement". Only the leader's answer refuses for good.
 func (s *Service) confidentialMoveRefusal(ctx context.Context, id string) error {
 	c := s.Cluster()
-	if c == nil {
+	if c == nil || !s.ClusterEnabled() {
 		return errConfidentialMoveNoRecord
 	}
 	mode, err := s.confirmedSigningMode()

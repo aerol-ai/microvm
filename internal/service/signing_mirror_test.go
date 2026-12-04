@@ -439,7 +439,7 @@ func TestTokensWhereEveryServerNamesNoRole(t *testing.T) {
 // "no" from a copy, however new: a copy that says servers do not sign is
 // read again now (view would keep it for signingKeysStaleOff and not try
 // again within signingKeysRetryWait), and a read that does not answer is
-// an error, never "no". A copy that says they sign is final.
+// an error, never "no". A copy that says they sign is kept, unread.
 func TestMirrorConfirmNeverAnswersFromAnOldNo(t *testing.T) {
 	down := errors.New("no server answered")
 	for _, tc := range []struct {
@@ -453,7 +453,7 @@ func TestMirrorConfirmNeverAnswersFromAnOldNo(t *testing.T) {
 		err    bool
 		reads  int32
 	}{
-		{name: "a copy that says servers sign is final", copied: 5, fail: down, on: true},
+		{name: "a copy that says servers sign is kept", copied: 5, fail: down, on: true},
 		{name: "nothing read yet", copied: -1, feed: 5, on: true, reads: 1},
 		{name: "a new copy that says they do not is read again", copied: 0, feed: 5, on: true, reads: 1},
 		{name: "they still do not", copied: 0, reads: 1},
