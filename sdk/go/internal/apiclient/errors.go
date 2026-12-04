@@ -136,6 +136,8 @@ func (e *APIError) Is(target error) bool {
 		return e.StatusCode == http.StatusRequestTimeout || e.StatusCode == http.StatusGatewayTimeout
 	case ErrAuth:
 		return e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden
+	case ErrConfidentialUnavailable:
+		return e.Code == models.ErrorCodeConfidentialUnavailable
 	}
 	return false
 }
