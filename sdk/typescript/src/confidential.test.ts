@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  type CreateOptions,
   MicroVMApiError,
   MicroVMConfidentialUnavailableError,
   MicroVMConfidentialUnsupportedError,
@@ -106,6 +107,24 @@ test("a confidential create on an old server is not sent", async () => {
   }
   // A "no" is not kept, so each call asks; nothing was created.
   assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["GET /v1/confidential", "GET /v1/confidential"]);
+});
+
+test("a confidential option that is not an object is refused before any call", async () => {
+  const { seen, fetchFn } = fakeServer(() => jsonResponse(200, { available: true, profiles: ["sealed"] }));
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+  for (const value of [true, false, "sealed", ["sealed"], 1]) {
+    const options = { image: DIGEST_IMAGE, confidential: value } as unknown as CreateOptions;
+    await assert.rejects(sdk.create(options), (err: unknown) => {
+      assert.ok(err instanceof TypeError, String(value));
+      assert.match((err as Error).message, /confidential must be an object/);
+      return true;
+    });
+    await assert.rejects(sdk.getOrCreate("named", options), TypeError);
+  }
+  assert.equal(seen.length, 0, "nothing was sent");
+  // null is the option left out: a plain create, no check.
+  await sdk.create({ image: "alpine", confidential: null } as unknown as CreateOptions);
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["POST /v1/sandboxes"]);
 });
 
 test("a failed support check is thrown as it is", async () => {

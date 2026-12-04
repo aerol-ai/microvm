@@ -174,10 +174,16 @@ func TestConfidentialUnavailableError(t *testing.T) {
 	if !errors.As(err, &apiErr) || apiErr.Message != "confidential_unavailable: no node runs confidential sandboxes" {
 		t.Fatalf("APIError = %+v", apiErr)
 	}
-	// Another 409 is not this one.
-	other := &APIError{StatusCode: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused}
-	if errors.Is(other, ErrConfidentialUnavailable) {
-		t.Fatal("confidential_refused matched ErrConfidentialUnavailable")
+	// Another 409 is not this one, and neither is the code on another
+	// status: like the other four SDKs, both must match.
+	for _, other := range []*APIError{
+		{StatusCode: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused},
+		{StatusCode: http.StatusBadRequest, Code: models.ErrorCodeConfidentialUnavailable},
+		{StatusCode: http.StatusServiceUnavailable, Code: models.ErrorCodeConfidentialUnavailable},
+	} {
+		if errors.Is(other, ErrConfidentialUnavailable) {
+			t.Fatalf("%d %s matched ErrConfidentialUnavailable", other.StatusCode, other.Code)
+		}
 	}
 }
 

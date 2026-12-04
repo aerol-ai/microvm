@@ -1674,7 +1674,8 @@ class _MicroVMCore:
         resolved_options: Dict[str, Any] = {**(options or {}), **fields}
         # Client-side only: _to_api_create_options never sends it.
         destroy_on_exit = bool(_first_of(resolved_options, "destroy_on_exit", "destroyOnExit"))
-        if _first_of(resolved_options, "confidential") is not None:
+        asked = _confidential_option(resolved_options)
+        if asked is not None:
             yield from self._op_prepare_confidential_create(resolved_options)
         resolved_options["image"] = (yield from self._op_resolve_image(_first_of(resolved_options, "image")))
         # One key per call, sent unchanged on each of its automatic retries: a
@@ -1688,7 +1689,6 @@ class _MicroVMCore:
             headers={IDEMPOTENCY_KEY_HEADER: key},
         ))
         wrapped = self._wrap_sandbox(sandbox)
-        asked = _first_of(resolved_options, "confidential")
         if asked is not None:
             yield from self._op_check_confidential_sandbox(asked, wrapped)
         wrapped.destroy_on_exit = destroy_on_exit
@@ -1794,6 +1794,9 @@ class _MicroVMCore:
         if given and given != wanted:
             raise ValueError(f"options name {given!r} differs from {wanted!r}")
         resolved["name"] = wanted
+        # Refused before the lookup, so a bad value fails the same way
+        # whether or not the name exists.
+        _confidential_option(resolved)
         # destroy_on_exit applies only to a sandbox this call creates. One it
         # finds may be in use by another program that shares the name, and
         # deleting it on exit would pull it out from under that program.
@@ -2297,7 +2300,7 @@ class _MicroVMCore:
         # without ``confidential``, or with another profile than the one
         # asked for. Then the sandbox is deleted (best effort) and the
         # create fails with MicroVMConfidentialUnsupportedError naming it.
-        want = str(_first_of(asked, "profile") or "").strip().lower() if isinstance(asked, dict) else ""
+        want = str(_first_of(asked, "profile") or "").strip().lower()
         got = sandbox.confidential
         if not got:
             reason = "came back without confidential"
@@ -4642,6 +4645,20 @@ def _to_api_create_options(options: CreateOptions) -> Dict[str, Any]:
 def _to_api_confidential(confidential: ConfidentialOptions) -> Dict[str, Any]:
     # An empty object is sent as is: it asks for any profile.
     return _compact({"profile": _first_of(confidential, "profile")})
+
+
+def _confidential_option(options: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The create's ``confidential`` option: None when it is not set, else
+    its dict. Any other value raises TypeError. The request carries only a
+    dict, so ``confidential=True`` or a bare ``"sealed"`` would be dropped
+    from the body and the create would not ask to be confidential."""
+    value = _first_of(options, "confidential")
+    if value is None or isinstance(value, dict):
+        return value
+    raise TypeError(
+        'confidential must be a dict, such as {} for any profile or {"profile": "sealed"}; '
+        f"got {type(value).__name__}"
+    )
 
 
 def _to_api_identity(identity: IdentityOptions) -> Dict[str, Any]:

@@ -471,6 +471,8 @@ A create with `confidential` must also follow these rules, or it is refused befo
 
 A sandbox made with `confidential` shows its profile in `sandbox.confidential`. Other sandboxes have none.
 
+`getOrCreate` returns a sandbox that already has the name without comparing its settings, so an ordinary sandbox with that name comes back with `created` false and no `confidential`.
+
 Before the first create with `confidential`, the SDK calls `confidentialInfo()` once, to check that the server knows the option. An older server would skip the option and make an ordinary sandbox. So on an older server the SDK sends nothing and fails with an error that says to upgrade `sandboxd`:
 
 | TypeScript | Python | Go | Rust | Java |

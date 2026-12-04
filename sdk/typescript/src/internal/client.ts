@@ -1119,6 +1119,7 @@ export class APIClient {
   }
 
   async create(options: CreateOptions): Promise<SandboxResource> {
+    checkConfidentialOption(options);
     if (options.confidential) {
       options = await this.prepareConfidentialCreate(options);
     }
@@ -1281,6 +1282,9 @@ export class APIClient {
     if (given !== "" && given !== wanted) {
       throw new Error(`options name "${given}" differs from "${wanted}"`);
     }
+    // Before the lookup, so a bad value fails the same way whether or not
+    // the name exists.
+    checkConfidentialOption(options);
     const existing = await this.getByName(wanted);
     if (existing !== null) {
       return { sandbox: existing, created: false };
@@ -3208,6 +3212,22 @@ function normalizeRuntime(value: string | undefined): Sandbox["runtime"] {
     return value;
   }
   return "";
+}
+
+/**
+ * Refuses a `confidential` option that is not an object. The types allow
+ * only an object, but plain JavaScript can pass `true` or `"sealed"`, and
+ * the request would then carry `{}` and lose the profile. Same rule as the
+ * Python SDK. `undefined` and `null` mean the option is not set.
+ */
+function checkConfidentialOption(options: CreateOptions): void {
+  const value: unknown = options.confidential;
+  if (value === undefined || value === null) return;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError(
+      `confidential must be an object, such as {} for any profile or { profile: "sealed" }; got ${Array.isArray(value) ? "array" : typeof value}`,
+    );
+  }
 }
 
 function fromApiCreateSandboxResponse(response: ApiCreateSandboxResponse): Sandbox {

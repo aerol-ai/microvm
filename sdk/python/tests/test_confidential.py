@@ -106,6 +106,25 @@ class ConfidentialTests(unittest.TestCase):
         # A "no" is not kept, so each call asks; nothing was created.
         self.assertEqual([(m, p) for m, p, _ in client.calls], [("GET", "/v1/confidential")] * 2)
 
+    def test_a_confidential_option_that_is_not_a_dict_is_refused(self):
+        # The body carries only a dict, so these would be dropped and the
+        # create would not ask to be confidential. Refused before any call.
+        for value in (True, False, "sealed", ["sealed"], 1):
+            with self.subTest(value=value):
+                client = ConfidentialRecordingMicroVM({"available": True, "profiles": ["sealed"]})
+                with self.assertRaises(TypeError) as ctx:
+                    client.create(image=DIGEST_IMAGE, confidential=value)
+                self.assertIn("confidential must be a dict", str(ctx.exception))
+                with self.assertRaises(TypeError):
+                    client.create({"image": DIGEST_IMAGE, "confidential": value})
+                with self.assertRaises(TypeError):
+                    client.get_or_create("named", image=DIGEST_IMAGE, confidential=value)
+                self.assertEqual(client.calls, [])
+        # None is the option left out: a plain create, no check.
+        client = ConfidentialRecordingMicroVM({"available": True, "profiles": ["sealed"]}, create=_sandbox())
+        client.create(image="alpine", confidential=None)
+        self.assertEqual([(m, p) for m, p, _ in client.calls], [("POST", "/v1/sandboxes")])
+
     def test_a_failed_check_is_raised_as_it_is(self):
         client = ConfidentialRecordingMicroVM(_new_http_error(403, "forbidden"))
         with self.assertRaises(MicroVMHTTPError) as ctx:
