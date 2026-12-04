@@ -90,8 +90,8 @@ func nodeCertificate(c *v1.AerolCluster, n *v1.AerolNode, ns string) *unstructur
 	}
 	dns := []any{clusterServerName}
 	if n.Spec.Role == v1.RoleServer {
-		// A server's own stable name (lesson L7); other pods have none
-		// before they start.
+		// A server's own stable name (lesson L7). A gateway's or worker's
+		// name is not needed here: nothing reaches them over TLS by it.
 		dns = append(dns, ServerDNS(n.Name, c.Name, ns))
 	}
 	ref := c.Spec.Security.ExternalCA.IssuerRef

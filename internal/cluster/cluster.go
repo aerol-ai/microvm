@@ -598,6 +598,13 @@ type Member struct {
 	// InternalURL is the required cluster-internal mTLS endpoint used for peer
 	// RPC and leader-forwarded applies.
 	InternalURL string `json:"internal_url,omitempty"`
+	// GossipAddr is where memberlist reaches the member: its IP and gossip
+	// port, from memberlist's own node table, not from the gossiped record.
+	// So it is an IP even when every other address is a name, and it is
+	// still here when the record was cut down to fit (gossipwire.Fit); it
+	// costs the record no bytes. Empty for a member known without memberlist
+	// (a Noop node, or a server's answer from an older build).
+	GossipAddr string `json:"gossip_addr,omitempty"`
 	// Role is the peer's gossiped SB_NODE_ROLE. Empty for older builds that
 	// pre-date the field; callers treat empty as the legacy "mixed" default.
 	Role string `json:"role,omitempty"`

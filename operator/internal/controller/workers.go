@@ -101,7 +101,7 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 		want := wantedWorkers(c.Spec.Zones, pool, zones, total, haveMembers)
 		for _, zone := range c.Spec.Zones {
 			for k := 0; k < want.add[zone]; k++ {
-				suffix, err := randomToken(5)
+				suffix, err := randomToken(nameSuffix)
 				if err != nil {
 					return err
 				}
