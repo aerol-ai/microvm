@@ -1,0 +1,741 @@
+package safety
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// The M4 pod-mode kit (k8s/m4: m4-eks.sh, cost.py, n1-stats.py) and what it
+// adds to the EKS harness: cluster.sh up --auto-mode, the Terraform's
+// auto_mode, the teardown Lambda on an Auto Mode cluster, the leak check,
+// podmode-cluster.sh's EKS opt-in and bench.sh's pm-* phases. The kit
+// spends real AWS money when it runs. These run it offline, around fake
+// aws, terraform, kubectl and Helm that fail and record every call: a dry
+// run prints the plan, the cost and every call and makes none; up refuses
+// past the cost ceiling; a bad setting runs nothing. No AWS, no network.
+
+// bash4 is a bash of version 4 or newer (m4-eks.sh needs one), or a skip.
+func bash4(t *testing.T) string {
+	t.Helper()
+	for _, b := range []string{"bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"} {
+		p, err := exec.LookPath(b)
+		if err != nil {
+			continue
+		}
+		out, err := exec.Command(p, "-c", `echo "${BASH_VERSINFO[0]}"`).Output()
+		if v, _ := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && v >= 4 {
+			return p
+		}
+	}
+	t.Skip("m4-eks.sh needs bash 4 or newer")
+	return ""
+}
+
+// m4Environ is os.Environ() without the kit's own settings, so a value the
+// caller exported does not change what a test runs.
+func m4Environ() []string {
+	var env []string
+	for _, e := range os.Environ() {
+		skip := false
+		for _, p := range []string{"M4_", "M1_", "M1LIB_", "DRY_RUN=", "AEROL_", "HELM=", "KUBECONFIG="} {
+			if strings.HasPrefix(e, p) {
+				skip = true
+			}
+		}
+		if !skip {
+			env = append(env, e)
+		}
+	}
+	return env
+}
+
+// m4Kit is a git repository of the test's own holding the kit (m4/ and
+// m1/m1-lib.sh, as in the checkout), so a run's state folder and the
+// commit it builds are the test's. It returns the repository's root.
+func m4Kit(t *testing.T) string {
+	t.Helper()
+	needTools(t, "git", "python3", "jq", "awk")
+	root := t.TempDir()
+	k8s := filepath.Join(root, "integration-tests", "k8s")
+	copyIn := func(rel string) {
+		raw, err := os.ReadFile(k8sFile(t, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(k8s, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ents, err := os.ReadDir(k8sFile(t, "m4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		// Files only: a __pycache__ left by an earlier python3 run is no
+		// part of the kit.
+		if e.Type().IsRegular() {
+			copyIn(filepath.Join("m4", e.Name()))
+		}
+	}
+	copyIn(filepath.Join("m1", "m1-lib.sh"))
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com",
+			"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-q", "-m", "kit")
+	return root
+}
+
+// fakeTools is a folder of aws, terraform, kubectl, helm, eksctl, kind,
+// docker and curl that each record the call in calls and exit 99.
+func fakeTools(t *testing.T) (bin, calls string) {
+	t.Helper()
+	bin = t.TempDir()
+	calls = filepath.Join(t.TempDir(), "calls")
+	for _, n := range []string{"aws", "terraform", "kubectl", "helm", "eksctl", "kind", "docker", "curl"} {
+		body := fmt.Sprintf("#!/bin/sh\necho \"%s $*\" >> %q\nexit 99\n", n, calls)
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bin, calls
+}
+
+// m4Run runs the kit's m4-eks.sh in root with the fake tools first on
+// PATH. It returns the combined output, the exit code and every call the
+// fake tools received.
+func m4Run(t *testing.T, root string, env []string, args ...string) (string, int, string) {
+	t.Helper()
+	bash := bash4(t)
+	bin, calls := fakeTools(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, append([]string{filepath.Join(root, "integration-tests", "k8s", "m4", "m4-eks.sh")}, args...)...)
+	cmd.Env = append(m4Environ(), append([]string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")}, env...)...)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("m4-eks.sh %v: %v\n%s", args, err, out)
+	}
+	return string(out), code, readLog(t, calls)
+}
+
+func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
+	root := m4Kit(t)
+	out, code, calls := m4Run(t, root, []string{"DRY_RUN=1"}, "m4t-1", "all")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if calls != "" {
+		t.Fatalf("a dry run called a tool:\n%s", calls)
+	}
+	sha, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{
+		// The plan and the cost table first.
+		"PLAN m4 run m4t-1: steps up nodes build install verify n1 proof final down",
+		"PLAN machines: EKS Auto Mode, NodePool of m7i.xlarge,m6i.xlarge,m5.xlarge, at most 16 CPUs at once",
+		"Auto Mode fee 12%", "TOTAL 146 min", "ceiling $8.00",
+		// Every step's calls.
+		"cluster.sh up m4t-1 --auto-mode --ttl 4h --zones 2 --type m7i.xlarge --ecr aerolvm\\,aerolvm-operator --teardown",
+		"kind: NodeClass", "kind: NodePool", `- id: "subnet-dry-a"`, `cpu: "16"`, `"aerol:run": "m4t-1"`,
+		`enable-network-policy-controller: "true"`, "provisioner: ebs.csi.eks.amazonaws.com",
+		"(wait up to 300s) RuntimeClass isolated-sandbox",
+		"k8s-m4/" + strings.TrimSpace(string(sha)) + ".tar.gz",
+		"name: images-" + string(sha[:8]),
+		"cert-manager/releases/download/v1.21.3/cert-manager.yaml",
+		"upgrade --install aerolvm", "aerolvm k8s verify (pod)",
+		"bash /bench/n1-run.sh pm-cold 30", "bash /bench/n1-run.sh pm-warm 30",
+		"bash /bench/n1-run.sh pm-burst 10", "bash /bench/n1-run.sh pm-exec 20",
+		"API POST /v1/cluster/nodes/aerolvm-worker-b/cordon", "API POST /v1/cluster/nodes/aerolvm-worker-b/uncordon",
+		"AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "AEROL_PODCLUSTER_RUNTIME=gvisor",
+		"uninstall aerolvm", "cluster.sh down m4t-1", "m1/leak-check.sh m4t-1",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("the dry run lacks %q", w)
+		}
+	}
+	// The cost table comes before the first call that would make anything.
+	if strings.Index(out, "TOTAL 146 min") > strings.Index(out, "cluster.sh up m4t-1") {
+		t.Error("cluster.sh up is printed before the cost table")
+	}
+	// A dry run asks AWS for no ECR token; the Secret holds a placeholder.
+	if strings.Contains(out, "get-login-password") {
+		t.Error("the dry run asked for the ECR password")
+	}
+	// Every placeholder in the kit's manifests is filled.
+	sd := filepath.Join(root, "integration-tests", "k8s", ".state", "m4t-1")
+	for f, wants := range map[string][]string{
+		"values.yaml":    {"mode: pod", `gvisor: "isolated-sandbox"`, `tag: "v0.0.0-m4pod.1"`, "zones: [us-east-1a, us-east-1b]", "registry: \"111122223333.dkr.ecr.us-east-1.amazonaws.com/m4t-1\""},
+		"nodes.yaml":     {`role: "dry-node_role_name"`, `- id: "subnet-dry-b"`, `size: "60Gi"`, "values: [m7i.xlarge, m6i.xlarge, m5.xlarge]"},
+		"build-job.yaml": {"aerolvm-operator:v0.0.0-m4pod.1", "X-Amz-Signature=dry&X-Amz-Expires=21600"},
+	} {
+		raw, err := os.ReadFile(filepath.Join(sd, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if regexp.MustCompile(`@@[A-Z0-9_]+@@`).Match(raw) {
+			t.Errorf("%s keeps a placeholder:\n%s", f, raw)
+		}
+		for _, w := range wants {
+			if !strings.Contains(string(raw), w) {
+				t.Errorf("%s lacks %q", f, w)
+			}
+		}
+	}
+	// The copy that a teardown on exit runs.
+	for _, f := range []string{"m4-eks.sh", "m1-lib.sh"} {
+		if _, err := os.Stat(filepath.Join(sd, f)); err != nil {
+			t.Errorf("no copy of %s in the state folder: %v", f, err)
+		}
+	}
+}
+
+// The cost: about $1 an hour, about $3 for the planned run, and a worst
+// case (AWS's timer at the 4 h TTL) inside the $8 ceiling and the $5.50
+// running limit. up refuses past the ceiling, and for a machine type the
+// kit has no price for, before anything is made.
+func TestM4KitCostGuards(t *testing.T) {
+	root := m4Kit(t)
+	out, code, calls := m4Run(t, root, nil, "m4t-2", "estimate")
+	if code != 0 || calls != "" || strings.Contains(out, "REFUSED") {
+		t.Fatalf("estimate: exit %d, calls %q\n%s", code, calls, out)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "integration-tests", "k8s", ".state", "m4t-2", "estimate.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var est struct {
+		PerHour  float64 `json:"per_hour"`
+		Machines int     `json:"machines"`
+		Planned  float64 `json:"planned"`
+		Margin   float64 `json:"margin"`
+		Worst    float64 `json:"worst"`
+		Ceiling  float64 `json:"ceiling"`
+	}
+	if err := json.Unmarshal(raw, &est); err != nil {
+		t.Fatal(err)
+	}
+	if est.PerHour < 1.0 || est.PerHour > 1.2 || est.Machines != 4 || est.Planned > 4 || est.Margin > 4 || est.Worst > 5.5 || est.Ceiling != 8 {
+		t.Errorf("the estimate left its budget: %+v", est)
+	}
+
+	for _, c := range []struct {
+		name string
+		env  []string
+		args []string
+		want string
+	}{
+		{"past the ceiling", []string{"DRY_RUN=1", "M4_CEILING=5"}, []string{"m4t-3", "all"}, "REFUSED: the worst case $5.24 passes the ceiling $5.00"},
+		{"more machines", []string{"DRY_RUN=1", "M4_MAX_CPU=64"}, []string{"m4t-4", "up"}, "REFUSED: the worst case"},
+		{"a longer TTL", []string{"DRY_RUN=1", "M4_TTL_HOURS=12"}, []string{"m4t-5", "up"}, "REFUSED: the worst case"},
+		{"a type with no price", []string{"DRY_RUN=1", "M4_TYPES=m7i.xlarge,z9.xlarge"}, []string{"m4t-6", "all"}, "REFUSED: no price for z9.xlarge"},
+	} {
+		out, code, calls := m4Run(t, root, c.env, c.args...)
+		if code != 3 || !strings.Contains(out, c.want) || calls != "" {
+			t.Errorf("%s: exit %d (want 3), calls %q, want %q\n%s", c.name, code, calls, c.want, out)
+		}
+		if strings.Contains(out, "cluster.sh up m4t-") {
+			t.Errorf("%s: up went on past the refusal:\n%s", c.name, out)
+		}
+	}
+	// A price given for the type is used.
+	if out, code, _ := m4Run(t, root, []string{"M4_TYPES=m7i.xlarge,z9.xlarge", "M4_PRICE_Z9_XLARGE=0.2"}, "m4t-7", "estimate"); code != 0 {
+		t.Errorf("a type with a price given: exit %d\n%s", code, out)
+	}
+}
+
+// Each setting goes into a manifest, a request or a flag as it is: a bad
+// one is refused before anything runs.
+func TestM4KitRefusesBadSettings(t *testing.T) {
+	root := m4Kit(t)
+	for _, c := range []struct {
+		env  []string
+		args []string
+		want string
+	}{
+		{nil, []string{"Bad_Name", "all"}, "is not a cluster.sh run name"},
+		{nil, []string{"m4t-1", "nope"}, "unknown step nope"},
+		{[]string{"DRY_RUN=yes"}, []string{"m4t-1", "all"}, "DRY_RUN must be 0 or 1"},
+		{[]string{"M4_TYPES=m7i.xlarge;x"}, []string{"m4t-1", "all"}, "M4_TYPES is machine types"},
+		{[]string{"M4_RUNTIME_CLASS=a b"}, []string{"m4t-1", "all"}, "is not a RuntimeClass name"},
+		{[]string{"M4_MAX_CPU=0"}, []string{"m4t-1", "all"}, "whole numbers above 0"},
+		{[]string{"M4_TTL_HOURS=100"}, []string{"m4t-1", "all"}, "whole numbers above 0"},
+		{[]string{"M4_N1_COLD=ten"}, []string{"m4t-1", "all"}, "M4_N1_COLD is a whole number"},
+		{[]string{"M4_N1_COLD_CPU=1;x"}, []string{"m4t-1", "all"}, "M4_N1_COLD_CPU is a number"},
+		{[]string{"M4_CEILING=1e9"}, []string{"m4t-1", "all"}, "M4_CEILING is a number"},
+		{[]string{"M4_KEEP=yes"}, []string{"m4t-1", "all"}, "M4_KEEP must be 0 or 1"},
+	} {
+		out, code, calls := m4Run(t, root, append([]string{"DRY_RUN=1"}, c.env...), c.args...)
+		if code != 2 || !strings.Contains(out, c.want) || !strings.Contains(out, "nothing ran") || calls != "" {
+			t.Errorf("%v %v: exit %d (want 2), calls %q, want %q\n%s", c.env, c.args, code, calls, c.want, out)
+		}
+		if strings.Contains(out, "PLAN ") {
+			t.Errorf("%v %v: the plan was printed after a refusal", c.env, c.args)
+		}
+	}
+}
+
+// cost.py --running: the run's spend so far and its projection, after
+// every step. Past the limit it exits 4, and m4-eks.sh stops and tears
+// down.
+func TestM4CostRunningLimit(t *testing.T) {
+	needTools(t, "python3")
+	run := func(args ...string) (string, int) {
+		cmd := exec.Command("python3", append([]string{"-I", k8sFile(t, "m4", "cost.py"), "--running"}, args...)...)
+		cmd.Env = m4Environ()
+		out, err := cmd.CombinedOutput()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return string(out), ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return string(out), 0
+	}
+	now := time.Now().Unix()
+	if out, code := run("--cell-start", fmt.Sprint(now-600), "--done", "up", "--limit", "5.5"); code != 0 || !strings.Contains(out, "COST spent $0.1") {
+		t.Errorf("ten minutes in: exit %d\n%s", code, out)
+	}
+	// Four hours in with most steps still to go: past $5.50.
+	if out, code := run("--cell-start", fmt.Sprint(now-4*3600), "--done", "up,nodes", "--limit", "5.5"); code != 4 || !strings.Contains(out, "COST STOP") {
+		t.Errorf("four hours in: exit %d, want 4\n%s", code, out)
+	}
+	// Once down, only the time the cluster lived counts.
+	if out, code := run("--cell-start", fmt.Sprint(now-3*3600), "--cell-end", fmt.Sprint(now-3600), "--limit", "5.5"); code != 0 || !strings.Contains(out, "with 0 planned min left") {
+		t.Errorf("after down: exit %d\n%s", code, out)
+	}
+}
+
+// n1-stats.py: N1's table from the bench's lines, and a verdict that
+// fails a phase whose log was lost or whose creates mostly failed.
+func TestM4N1Stats(t *testing.T) {
+	needTools(t, "python3")
+	var b strings.Builder
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&b, "N1 pm-cold %d: %d ms\n", i, 900+i)
+	}
+	fmt.Fprintf(&b, "N1 pm-cold writes total: 300\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&b, "N1 pm-warm %d: %d ms\n", i, 40+i)
+	}
+	b.WriteString("N1 pm-warm-miss 21: 950 ms\nN1 pm-warm-miss 22: -1 ms\nN1 pm-warm writes total: 220\n")
+	b.WriteString("N1 pm-warm-rounds 22 creates, 20 from the pool\nN1 pm-burst-total 10 of 10 created in 2500 ms; per create ms: min 900 p50 1200 max 2400\n")
+	b.WriteString("N1T pm-cold 1 code=201 id=sb-1 pool=none\n")
+	log := filepath.Join(t.TempDir(), "bench.log")
+	if err := os.WriteFile(log, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (string, int) {
+		out, err := exec.Command("python3", append([]string{"-I", k8sFile(t, "m4", "n1-stats.py")}, args...)...).CombinedOutput()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return string(out), ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		return string(out), 0
+	}
+	out, code := run(log, "--need", "pm-cold=30,pm-warm=30")
+	for _, w := range []string{"pm-cold: n=30 failed=0 p50=915 p90=927 p99=930", "pm-warm: n=20 failed=0 p50=51 p90=58",
+		"pm-warm-miss: n=2 failed=1", "pm-cold writes: 300 in 30 creates (10.0 per create",
+		"pm-warm writes: 220 in 22 creates (10.0 per create", "pm-warm-rounds 22 creates, 20 from the pool",
+		"pm-burst-total 10 of 10", "VERDICT ok"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("lacks %q:\n%s", w, out)
+		}
+	}
+	if code != 0 {
+		t.Errorf("exit %d\n%s", code, out)
+	}
+	// 20 warm hits of 50 asked is under half: short.
+	if out, code := run(log, "--need", "pm-cold=30,pm-warm=50"); code != 1 || !strings.Contains(out, "VERDICT short: pm-warm has 20 of 50") {
+		t.Errorf("short: exit %d\n%s", code, out)
+	}
+	// A phase that left no line at all is short too.
+	if out, code := run(log, "--need", "pm-exec=20"); code != 1 || !strings.Contains(out, "pm-exec has 0 of 20") {
+		t.Errorf("missing phase: exit %d\n%s", code, out)
+	}
+	empty := filepath.Join(t.TempDir(), "empty.log")
+	if err := os.WriteFile(empty, []byte("N1 done pm-cold\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(empty); code != 1 || !strings.Contains(out, "NO DATA") {
+		t.Errorf("no data: exit %d\n%s", code, out)
+	}
+}
+
+// bench.sh pm_one, around a fake curl: each create's line (its time, or -1
+// when it failed), the pool's word from the worker's Server-Timing, a
+// warm-pool create the pool did not serve counted apart, and the delete
+// after it unless kept. pm_body: a cold create carries a command (so the
+// warm pool skips it), a warm one none.
+func TestM4BenchPodModeCreate(t *testing.T) {
+	needTools(t, "python3", "jq")
+	dir := t.TempDir()
+	curl := `#!/bin/sh
+hdr=""; body=""
+while [ $# -gt 0 ]; do
+  case "$1" in -D) hdr="$2"; shift ;; -d) body="$2"; shift ;; esac
+  shift
+done
+echo "$body" >> "$OUT/bodies"
+[ -n "$STUB_ST" ] && printf 'HTTP/1.1 %s\r\nServer-Timing: %s\r\n\r\n' "$STUB_CODE" "$STUB_ST" > "$hdr"
+[ -z "$STUB_ST" ] && printf 'HTTP/1.1 %s\r\n\r\n' "$STUB_CODE" > "$hdr"
+if [ -n "$STUB_ID" ]; then printf '{"id":"%s"}\n%s' "$STUB_ID" "$STUB_CODE"; else printf '{"error":"x"}\n%s' "$STUB_CODE"; fi
+`
+	if err := os.WriteFile(filepath.Join(dir, "curl"), []byte(curl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	harness := `set -uo pipefail
+image=alpine:3.20
+now() { python3 -c 'import time; print(int(time.time()*1000))'; }
+av() { echo "av $*" >> "$OUT/calls"; }
+` + shellFunc(t, "n1/bench.sh", "pm_body") + shellFunc(t, "n1/bench.sh", "pm_one") + `
+pm_last="" pm_id=""
+case "$1" in
+  cold) pm_one pm-cold 1 "$(pm_body 1 512 '["sleep","infinity"]')" ;;
+  warm) pm_one pm-warm 1 "$(pm_body 0.25 256)" ;;
+  keep) pm_one pm-exec-sandbox 0 "$(pm_body 0.25 256)" keep ;;
+esac
+`
+	hp := filepath.Join(dir, "harness.sh")
+	if err := os.WriteFile(hp, []byte(harness), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, how, st, code, id string
+		want                    []string
+		deletes                 bool
+		body                    string
+	}{
+		{"a warm-pool hit", "warm", "sandbox;dur=40, kubepod_pool;dur=2.5;desc=hit", "201", "sb-1",
+			[]string{"N1 pm-warm 1: ", "N1T pm-warm 1 code=201 id=sb-1 pool=hit"}, true,
+			`{"image":"alpine:3.20","runtime":"gvisor","cpu":0.25,"memory_mb":256}`},
+		{"a warm-pool miss", "warm", "kubepod_pool;desc=miss", "201", "sb-2",
+			[]string{"N1 pm-warm-miss 1: ", "pool=miss"}, true, ""},
+		{"no word from the pool", "warm", "", "201", "sb-3",
+			[]string{"N1 pm-warm-miss 1: ", "pool=none"}, true, ""},
+		{"a cold create", "cold", "kubepod_pool;desc=hit", "201", "sb-4",
+			[]string{"N1 pm-cold 1: "}, true,
+			`{"image":"alpine:3.20","runtime":"gvisor","cpu":1,"memory_mb":512,"container_command":["sleep","infinity"]}`},
+		{"a failed create", "cold", "", "500", "",
+			[]string{"N1 pm-cold 1: -1 ms", "code=500 id=none"}, false, ""},
+		{"kept", "keep", "", "201", "sb-5",
+			[]string{"N1 pm-exec-sandbox 0: "}, false, ""},
+	} {
+		out := t.TempDir()
+		cmd := exec.Command("bash", hp, c.how)
+		cmd.Env = append(m4Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "OUT="+out,
+			"STUB_ST="+c.st, "STUB_CODE="+c.code, "STUB_ID="+c.id, "AV_URL=http://av.invalid", "AV_TOKEN=t")
+		got, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", c.name, err, got)
+		}
+		for _, w := range c.want {
+			if !strings.Contains(string(got), w) {
+				t.Errorf("%s: lacks %q:\n%s", c.name, w, got)
+			}
+		}
+		if c.code == "201" && !regexp.MustCompile(`(?m)^N1 \S+ \d+: \d+ ms$`).Match(got) {
+			t.Errorf("%s: no time for a create that worked:\n%s", c.name, got)
+		}
+		calls := readLog(t, filepath.Join(out, "calls"))
+		if del := strings.Contains(calls, "av /v1/sandboxes/"+c.id+" -X DELETE"); del != c.deletes || (!c.deletes && calls != "") {
+			t.Errorf("%s: deletes %q, want a delete: %v", c.name, calls, c.deletes)
+		}
+		if c.body != "" {
+			if b := strings.TrimSpace(readLog(t, filepath.Join(out, "bodies"))); b != c.body {
+				t.Errorf("%s: body %s, want %s", c.name, b, c.body)
+			}
+		}
+	}
+}
+
+// cluster.sh up --auto-mode: an Auto Mode cluster with no node group, and
+// a refusal, before anything is read or made, of every flag that adds
+// machines or add-ons of its own beside it.
+func TestClusterUpAutoMode(t *testing.T) {
+	world := apiProbe{dns: "1 192.0.2.10", tcp: "192.0.2.10 1", api: "192.0.2.10 1", wait: "60"}
+	tfvars := func(r apiProbeResult) map[string]any {
+		t.Helper()
+		var v map[string]any
+		if err := json.Unmarshal([]byte(r.tfvars), &v); err != nil {
+			t.Fatalf("run.tfvars.json: %v\n%s", err, r.out)
+		}
+		return v
+	}
+	for _, base := range [][]string{{"--auto-mode"}, {"--auto-mode", "--workers", "0"}} {
+		w := world
+		w.base = base
+		r := runClusterUp(t, w)
+		if r.code != 0 {
+			t.Fatalf("%v: exit %d\n%s\n%s", base, r.code, r.out, r.log)
+		}
+		v := tfvars(r)
+		if v["auto_mode"] != true || v["worker_count"] != float64(0) || v["karpenter"] != false || v["ebs_csi"] != false ||
+			v["network_policy"] != false || v["nitro_count"] != float64(0) {
+			t.Errorf("%v: tfvars %v", base, v)
+		}
+		if strings.Contains(r.log, "helm ") {
+			t.Errorf("%v: up installed a chart:\n%s", base, r.log)
+		}
+	}
+	// Today's runs: auto_mode false.
+	if v := tfvars(runClusterUp(t, world)); v["auto_mode"] != false {
+		t.Errorf("without --auto-mode: auto_mode %v", v["auto_mode"])
+	}
+	for _, extra := range [][]string{{"--karpenter"}, {"--workers", "2"}, {"--system", "1"}, {"--nitro", "1"},
+		{"--ebs-csi"}, {"--network-policy"}, {"--bank-drills"}} {
+		w := world
+		w.base = append([]string{"--auto-mode"}, extra...)
+		r := runClusterUp(t, w)
+		if r.code == 0 || !strings.Contains(r.out, "--auto-mode takes no "+extra[0]) || r.tfvars != "" {
+			t.Errorf("--auto-mode %v: exit %d, tfvars %q\n%s", extra, r.code, r.tfvars, r.out)
+		}
+		if strings.Contains(r.log, "aws ") || strings.Contains(r.log, "terraform ") {
+			t.Errorf("--auto-mode %v: a call ran before the refusal:\n%s", extra, r.log)
+		}
+	}
+}
+
+// The Terraform's auto_mode: off by default and, when on, an Auto Mode
+// cluster with no built-in node pools and no node group, the node role's
+// access entry for the run's NodeClass, a refusal of every option that
+// adds machines or add-ons of its own, and a teardown timer that deletes
+// the cluster at the TTL. terraform validate needs the AWS provider, which
+// a plain test does not download; these read the files.
+func TestHarnessAutoModeTerraform(t *testing.T) {
+	tf := func(f string) string { return readRepoFile(t, "integration-tests", "k8s", "terraform", f) }
+	vars, main, teardown, outputs := tf("variables.tf"), tf("main.tf"), tf("teardown.tf"), tf("outputs.tf")
+	if !regexp.MustCompile(`(?s)variable "auto_mode" \{.*?type\s+= bool\s+default\s+= false\n`).MatchString(vars) {
+		t.Error("auto_mode does not default to false")
+	}
+	blocks := tfBlocks(main)
+	cluster := blocks["resource.aws_eks_cluster.this"]
+	if cluster == "" {
+		t.Fatal("main.tf has no aws_eks_cluster.this")
+	}
+	if !strings.Contains(cluster, "bootstrap_self_managed_addons = !var.auto_mode") {
+		t.Error("the cluster keeps EKS's own add-ons on with auto_mode")
+	}
+	for _, d := range []string{"compute_config", "kubernetes_network_config", "storage_config"} {
+		if !regexp.MustCompile(`dynamic "` + d + `" \{\s*for_each = var\.auto_mode \? \[1\] : \[\]`).MatchString(cluster) {
+			t.Errorf("%s is not set only with auto_mode", d)
+		}
+	}
+	// No built-in node pools, and so no node role there (EKS refuses a
+	// role with none).
+	if !regexp.MustCompile(`(?s)content \{\s*enabled\s+= true\s+node_pools = \[\]\s*\}`).MatchString(cluster) || strings.Contains(cluster, "node_role_arn") {
+		t.Error("compute_config does not turn the built-in node pools off")
+	}
+	cond := regexp.MustCompile(`condition\s+= (.*)`).FindStringSubmatch(cluster)
+	if cond == nil || !strings.HasPrefix(cond[1], "!var.auto_mode || (") {
+		t.Fatalf("no auto_mode precondition on the cluster")
+	}
+	for _, w := range []string{"var.worker_count == 0", "!var.karpenter", "var.nitro_count == 0", "!var.ebs_csi", "!var.network_policy", "!var.bank_drills"} {
+		if !strings.Contains(cond[1], w) {
+			t.Errorf("the precondition does not hold %s", w)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^\s+count\s+= var\.auto_mode \? 0 : 1$`).MatchString(blocks["resource.aws_eks_node_group.system"]) {
+		t.Error("the system node group is made with auto_mode")
+	}
+	// The node group the state already holds keeps its address.
+	if !regexp.MustCompile(`moved \{\s*from = aws_eks_node_group\.system\s+to\s+= aws_eks_node_group\.system\[0\]\s*\}`).MatchString(main) {
+		t.Error("no moved block for the system node group")
+	}
+	entry, assoc := blocks["resource.aws_eks_access_entry.auto_node"], blocks["resource.aws_eks_access_policy_association.auto_node"]
+	onlyAuto := regexp.MustCompile(`(?m)^\s+count\s+= var\.auto_mode \? 1 : 0$`)
+	if !onlyAuto.MatchString(entry) || !regexp.MustCompile(`type\s+= "EC2"`).MatchString(entry) ||
+		!strings.Contains(entry, "aws_iam_role.node.arn") {
+		t.Errorf("the node role's EC2 access entry is wrong:\n%s", entry)
+	}
+	if !onlyAuto.MatchString(assoc) || !strings.Contains(assoc, "cluster-access-policy/AmazonEKSAutoNodePolicy") {
+		t.Errorf("the node role's access policy is wrong:\n%s", assoc)
+	}
+	for _, r := range []string{"resource.aws_iam_role_policy_attachment.cluster_auto", "resource.aws_iam_role_policy_attachment.node_auto"} {
+		if !regexp.MustCompile(`for_each = var\.auto_mode \? toset\(\[`).MatchString(blocks[r]) || !strings.Contains(blocks[r], ": toset([])") {
+			t.Errorf("%s is not made only with auto_mode", r)
+		}
+	}
+	if !strings.Contains(teardown, `AUTO_MODE = var.auto_mode ? "1" : ""`) {
+		t.Error("the teardown Lambda is not told the cluster is Auto Mode")
+	}
+	for _, o := range []string{`output "subnet_ids"`, `output "cluster_security_group_id"`} {
+		if !strings.Contains(outputs, o) {
+			t.Errorf("no %s (nodes.yaml needs it)", o)
+		}
+	}
+}
+
+// The teardown Lambda on an Auto Mode cluster: no node group, and only
+// deleting the cluster ends its machines, so the compute phase (at the
+// TTL) deletes it. Without AUTO_MODE compute still leaves the cluster.
+func TestTeardownLambdaAutoModeDeletesTheClusterAtCompute(t *testing.T) {
+	needTools(t, "python3")
+	fake := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fake, "boto3.py"), []byte(fakeBoto3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lambdaDir := filepath.Join(integrationDir(t), "k8s", "terraform", "lambda")
+	call := func(auto string, nodegroups []string) string {
+		t.Helper()
+		log := filepath.Join(t.TempDir(), "calls.jsonl")
+		raw, _ := json.Marshal(map[string]any{"instances": []string{}, "volumes": []string{"vol-1"}, "nodegroups": nodegroups,
+			"lbs": map[string]map[string]string{}})
+		cmd := exec.Command("python3", "-I", "-c",
+			"import sys; sys.path[:0] = sys.argv[1:3]; import teardown; print(teardown.handler({'phase': 'compute'}, None))",
+			fake, lambdaDir)
+		cmd.Env = append(cleanEnviron(), "CLUSTER=m4t-1", "FAKE_LOG="+log, "FAKE_STATE="+string(raw),
+			"SECOND_SWEEP_DELAY=0", "TTL=2026-12-04T00:00:00Z", "AUTO_MODE="+auto)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("AUTO_MODE=%q: %v\n%s", auto, err, out)
+		}
+		return readLog(t, log)
+	}
+	if c := call("1", []string{}); !strings.Contains(c, `["delete_cluster", "m4t-1"]`) || !strings.Contains(c, `["delete_volume", "vol-1"]`) {
+		t.Errorf("Auto Mode compute did not delete the cluster and the run's volumes:\n%s", c)
+	}
+	if c := call("1", []string{"system"}); strings.Contains(c, "delete_cluster") {
+		t.Errorf("Auto Mode compute deleted the cluster while a node group was left:\n%s", c)
+	}
+	if c := call("", []string{}); strings.Contains(c, "delete_cluster") {
+		t.Errorf("compute deleted the cluster without AUTO_MODE:\n%s", c)
+	}
+}
+
+// leak-check.sh's dry run (the M4 run's down runs it): it reads Auto
+// Mode's machines and network interfaces by EKS's own tag too, and the
+// M4 kit's artifacts, and calls nothing.
+func TestM4LeakCheckDryRun(t *testing.T) {
+	needTools(t, "jq")
+	bin, calls := fakeTools(t)
+	cmd := exec.Command("bash", k8sFile(t, "m1", "leak-check.sh"), "m4t-1")
+	cmd.Env = append(m4Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "DRY_RUN=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if c := readLog(t, calls); c != "" {
+		t.Fatalf("the dry run called a tool:\n%s", c)
+	}
+	for _, w := range []string{"Key=='eks:eks-cluster-name'", "tag:eks:eks-cluster-name", "k8s-m4/"} {
+		if !strings.Contains(string(out), w) {
+			t.Errorf("lacks %q:\n%s", w, out)
+		}
+	}
+}
+
+// podmode-cluster.sh runs on EKS only when asked by name, through one
+// kubeconfig file whose context is that cluster's; then it never calls
+// kind or docker, and names that context on every kubectl call. Without
+// the opt-in it is the kind proof it was. The fake kubectl answers the
+// context; any other call ends the run's whole process group, so the test
+// sees the gate and the first call after it.
+func TestPodmodeClusterEKSOptIn(t *testing.T) {
+	needTools(t, "python3")
+	bin := t.TempDir()
+	calls := filepath.Join(t.TempDir(), "calls")
+	kubectl := fmt.Sprintf(`#!/bin/sh
+echo "kubectl $*" >> %q
+case "$*" in *"config current-context"*) echo "$STUB_CTX"; exit 0 ;; esac
+kill -s KILL 0
+`, calls)
+	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(kubectl), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"kind", "docker", "curl", "aws"} {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(fmt.Sprintf("#!/bin/sh\necho \"%s $*\" >> %q\nexit 1\n", n, calls)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kc := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kc, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const ours = "arn:aws:eks:us-east-1:111122223333:cluster/m4t-1"
+	run := func(env ...string) (string, int, string) {
+		t.Helper()
+		if err := os.WriteFile(calls, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "bash", k8sFile(t, "podmode-cluster.sh"))
+		cmd.Env = append(m4Environ(), append([]string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "KUBECONFIG=" + kc}, env...)...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.WaitDelay = 5 * time.Second
+		out, _ := cmd.CombinedOutput()
+		return string(out), cmd.ProcessState.ExitCode(), readLog(t, calls)
+	}
+	for _, c := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"a bad opt-in", []string{"AEROL_PODCLUSTER_EKS=yes", "STUB_CTX=" + ours}, "AEROL_PODCLUSTER_EKS must be 0 or 1"},
+		{"no cluster name", []string{"AEROL_PODCLUSTER_EKS=1", "STUB_CTX=" + ours}, "needs AEROL_PODCLUSTER_EKS_CLUSTER"},
+		{"a kubeconfig list", []string{"AEROL_PODCLUSTER_EKS=1", "AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "KUBECONFIG=" + kc + ":" + kc, "STUB_CTX=" + ours}, "KUBECONFIG must be one kubeconfig file"},
+		{"a kind context", []string{"AEROL_PODCLUSTER_EKS=1", "AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "STUB_CTX=kind-aerolvm-podcluster"}, "not EKS cluster m4t-1's"},
+		{"another EKS cluster", []string{"AEROL_PODCLUSTER_EKS=1", "AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "STUB_CTX=" + ours + "0"}, "not EKS cluster m4t-1's"},
+		{"a bad runtime", []string{"AEROL_PODCLUSTER_EKS=1", "AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "AEROL_PODCLUSTER_RUNTIME=runc", "STUB_CTX=" + ours}, "AEROL_PODCLUSTER_RUNTIME is docker or gvisor"},
+	} {
+		out, code, got := run(c.env...)
+		if code != 2 || !strings.Contains(out, c.want) || !strings.Contains(out, "nothing ran") {
+			t.Errorf("%s: exit %d (want 2), want %q\n%s", c.name, code, c.want, out)
+		}
+		for _, l := range strings.Split(strings.TrimSpace(got), "\n") {
+			if l != "" && !strings.HasSuffix(l, "config current-context") {
+				t.Errorf("%s: a call past the gate: %s", c.name, l)
+			}
+		}
+	}
+
+	// Asked for by name, with that cluster's context: past the gate, no kind
+	// or docker, and the first cluster call names the context.
+	out, _, got := run("AEROL_PODCLUSTER_EKS=1", "AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "STUB_CTX="+ours)
+	if !strings.Contains(out, "EKS cluster m4t-1: its machines pull") {
+		t.Errorf("the EKS run did not pass the gate:\n%s", out)
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 2 || !strings.HasSuffix(lines[0], "config current-context") ||
+		!strings.Contains(lines[1], "kubectl --kubeconfig "+kc+" --context "+ours+" -n aerolvm-system get aerolcluster aerolvm") {
+		t.Errorf("the EKS run's calls:\n%s", got)
+	}
+
+	// The default is the kind proof: it asks kind, and refuses with no kind
+	// cluster of that name.
+	out, code, got := run("STUB_CTX=" + ours)
+	if code != 2 || !strings.Contains(out, "no kind cluster named aerolvm-podcluster") || !strings.Contains(got, "kind get clusters") ||
+		strings.Contains(got, "kubectl") {
+		t.Errorf("the kind default: exit %d, calls %q\n%s", code, got, out)
+	}
+}

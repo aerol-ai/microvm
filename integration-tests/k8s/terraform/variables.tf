@@ -168,3 +168,11 @@ variable "nitro_mempool" {
     error_message = "nitro_mempool looks like 6G@0 (several NUMA nodes: 4G@0,4G@1)."
   }
 }
+
+# --- M4: pod mode on EKS Auto Mode (m4/m4-eks.sh) ----------------------------
+
+variable "auto_mode" {
+  description = "An EKS Auto Mode cluster with no built-in node pools and no node group: every machine comes from the NodeClass and NodePool the run applies (m4/nodes.yaml), which carry the run's tags and cap its machines. This module makes the node role's EC2 access entry for that NodeClass. Off (the default) keeps today's shape. Not with worker_count, karpenter, nitro_count, ebs_csi, network_policy or bank_drills (refused at plan)."
+  type        = bool
+  default     = false
+}

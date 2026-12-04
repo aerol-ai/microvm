@@ -37,7 +37,21 @@
 # AEROL_PODCLUSTER_KEEP=1 keeps the sandboxes for a look afterwards. Exits 0
 # only when every step passed; a step that cannot run is a FAIL, and the
 # script stopping early is one too. It refuses any cluster but a local kind
-# one.
+# one, unless asked for EKS by name:
+#
+#   AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER=<name> KUBECONFIG=<file> \
+#     integration-tests/k8s/podmode-cluster.sh
+#
+# (m4/m4-eks.sh proof does this). Then KUBECONFIG must be one file whose
+# current context is that EKS cluster's (arn:aws:eks:...:cluster/<name>),
+# and only that context is used. Two kind-only parts are skipped: loading
+# the image into kind (EKS's machines pull it), and dropping the cut-off
+# worker's tracked flows on kind's nodes (if the cluster's network policy
+# keeps an open flow open, that step's check fails and says so).
+# AEROL_PODCLUSTER_RUNTIME (docker), AEROL_PODCLUSTER_CPU (0.25) and
+# AEROL_PODCLUSTER_MEMORY_MB (128) size each sandbox the steps make: on EKS
+# Auto Mode the runtime is gvisor, which the m4 kit maps to the
+# isolated-sandbox RuntimeClass.
 # shellcheck disable=SC2319
 # No errexit: each check is "[[ test ]]; step name $?", and under bash 5 a
 # failed [[ ]] would end the script before step could print FAIL.
@@ -55,12 +69,44 @@ port="${AEROL_PODCLUSTER_PORT:-31221}"
 # (scripts/k8s-dev.sh: cpu 2, memoryGiB 4).
 quota="${AEROL_PODCLUSTER_QUOTA:-quota=true cpu_cores=2 memory_mb=4096 memory_floor=off disk_floor=off}"
 partition=podcluster-partition
-
-if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
-  echo "podmode-cluster.sh: no kind cluster named $cluster; it runs only on a local kind cluster" >&2
+runtime="${AEROL_PODCLUSTER_RUNTIME:-docker}"
+cpu="${AEROL_PODCLUSTER_CPU:-0.25}"
+memory_mb="${AEROL_PODCLUSTER_MEMORY_MB:-128}"
+eks="${AEROL_PODCLUSTER_EKS:-0}"
+case "$eks" in
+  0|1) ;;
+  *) echo "podmode-cluster.sh: AEROL_PODCLUSTER_EKS must be 0 or 1, not \"$eks\"; nothing ran" >&2; exit 2 ;;
+esac
+# They go into each create's JSON as they are.
+if [[ ! "$runtime" =~ ^(docker|gvisor)$ || ! "$cpu" =~ ^[0-9]+(\.[0-9]+)?$ || ! "$memory_mb" =~ ^[0-9]+$ ]]; then
+  echo "podmode-cluster.sh: AEROL_PODCLUSTER_RUNTIME is docker or gvisor, AEROL_PODCLUSTER_CPU a number and AEROL_PODCLUSTER_MEMORY_MB a whole number; nothing ran" >&2
   exit 2
 fi
-k() { kubectl --kubeconfig "$kc" --context "kind-$cluster" "$@"; }
+
+if [[ "$eks" == 1 ]]; then
+  # Only the EKS cluster asked for by name, through its own kubeconfig file.
+  cluster="${AEROL_PODCLUSTER_EKS_CLUSTER:-}"
+  if [[ ! "$cluster" =~ ^[a-z][a-z0-9-]{2,30}$ ]]; then
+    echo "podmode-cluster.sh: AEROL_PODCLUSTER_EKS=1 needs AEROL_PODCLUSTER_EKS_CLUSTER, the EKS cluster's name; nothing ran" >&2
+    exit 2
+  fi
+  if [[ "$kc" == *:* || ! -f "$kc" ]]; then
+    echo "podmode-cluster.sh: on EKS, KUBECONFIG must be one kubeconfig file; nothing ran" >&2
+    exit 2
+  fi
+  ctx="$(kubectl --kubeconfig "$kc" config current-context 2>/dev/null || true)"
+  if [[ ! "$ctx" =~ ^arn:aws:eks:[a-z0-9-]+:[0-9]{12}:cluster/${cluster}$ ]]; then
+    echo "podmode-cluster.sh: the kubeconfig's current context is \"$ctx\", not EKS cluster $cluster's; nothing ran" >&2
+    exit 2
+  fi
+else
+  if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
+    echo "podmode-cluster.sh: no kind cluster named $cluster; it runs only on a local kind cluster (or on EKS with AEROL_PODCLUSTER_EKS=1)" >&2
+    exit 2
+  fi
+  ctx="kind-$cluster"
+fi
+k() { kubectl --kubeconfig "$kc" --context "$ctx" "$@"; }
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 failed=0
 step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; failed=1; fi; }
@@ -87,8 +133,12 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== the install"
-docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
-kind load docker-image --name "$cluster" "$image" >/dev/null 2>&1 || echo "podmode-cluster.sh: kind could not load $image; the nodes pull it"
+if [[ "$eks" == 1 ]]; then
+  echo "   EKS cluster $cluster: its machines pull $image themselves"
+else
+  docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
+  kind load docker-image --name "$cluster" "$image" >/dev/null 2>&1 || echo "podmode-cluster.sh: kind could not load $image; the nodes pull it"
+fi
 phase=""
 for _ in $(seq 1 60); do
   phase="$(k -n "$ns" get aerolcluster aerolvm -o jsonpath='{.status.phase}' 2>/dev/null || true)"
@@ -174,7 +224,7 @@ print(s.get("dnsConfig", {}).get("nameservers"), env.get("SB_POD_EGRESS_PROXY"))
   grep -q '403' <<<"$out"; step "$what: a host the rules do not allow is refused (403)" $? "$out"
 }
 rules='"network_allow_out":["'"$allowed_host"'"]'
-body() { echo '{"image":"'"$image"'","runtime":"docker","cpu":0.25,"memory_mb":128,"container_command":["sleep","36000"],'"$rules$1"'}'; }
+body() { echo '{"image":"'"$image"'","runtime":"'"$runtime"'","cpu":'"$cpu"',"memory_mb":'"$memory_mb"',"container_command":["sleep","36000"],'"$rules$1"'}'; }
 
 echo "== a gateway per worker"
 first_id="" first_ip="" other_ip=""
@@ -339,9 +389,11 @@ spec:
 EOF
 # kindnet checks a NetworkPolicy on new connections only, and gossip keeps
 # its flows open: drop the worker pod's tracked connections on every node
-# of this kind cluster, so its next packets are checked and refused.
+# of this kind cluster, so its next packets are checked and refused. Not
+# on EKS: its nodes are no containers here, and nothing is changed on them.
 pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
 forget_flows() {
+  [[ "$eks" == 1 ]] && return 0
   local node
   for node in $(kind get nodes --name "$cluster"); do
     docker exec "$node" conntrack -D -s "$pw_ip" >/dev/null 2>&1
