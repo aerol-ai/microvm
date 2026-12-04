@@ -34,8 +34,14 @@ import (
 //
 // A failed import or swap drops the target's copy, and the source's fence
 // lapses into a start from its own snapshot (resumeLapsedMove), so the
-// sandbox loses nothing but the time the move took. A failed start leaves
-// the sandbox stopped on the target, where its next start restores it.
+// sandbox loses nothing but the time the move took. When no swap of the
+// move can follow (its import failed, so the pass proposes none, or the
+// FSM refused the swap because its handoff was aborted), the leader tells
+// the source at once (the resume action) instead of letting it wait out
+// the fence: the source ends the fence and makes the same start, with the
+// same proof, so the handoff still keeps it to one copy (N3). A failed
+// start leaves the sandbox stopped on the target, where its next start
+// restores it.
 //
 // A gVisor sandbox moves the same way (C21) between workers that both
 // carry CheckpointMovesLabel: the source's stop saves it with runsc, and
@@ -107,6 +113,40 @@ type SnapshotMoveHandler interface {
 	// to rebuild it from, for a runtime that rebuilds rather than restarts.
 	StartMoved(ctx context.Context, id, lifetime string, rc *MoveRecreate) error
 }
+
+// MoveResumer is the source's half of a snapshot move that failed before
+// its swap. It is optional: a worker without it answers the resume action
+// with an error, as a worker from before it does ("unknown move action"),
+// and its fence lapses as before.
+type MoveResumer interface {
+	// ResumeMove ends id's move fence now, rather than when it lapses, and
+	// starts it again the way a lapsed fence does: only once the leader
+	// says this node still owns lifetime and the handoff is aborted. It
+	// answers MoveResuming, MoveRunning, or why it does neither.
+	ResumeMove(ctx context.Context, id, lifetime string) string
+}
+
+// A source's answers to the resume action that mean the sandbox runs there
+// again, or is about to: the leader then leaves it there for a while
+// (moveHold). Any other answer leaves the move as it was before the resume
+// action: the next pass tries again.
+const (
+	// MoveResuming: the fence ended, and the start is on its way.
+	MoveResuming = "resuming"
+	// MoveRunning: it already runs (a lapsed fence or an earlier resume
+	// started it).
+	MoveRunning = "running"
+)
+
+// moveResumedError is a snapshot move that failed before its swap, whose
+// source runs the sandbox again (MoveResuming or MoveRunning).
+type moveResumedError struct{ err error }
+
+func (e *moveResumedError) Error() string {
+	return e.err.Error() + "; it runs on its source again"
+}
+
+func (e *moveResumedError) Unwrap() error { return e.err }
 
 // MoveRecreate is RecreateInputs of a moved sandbox's placement, as the
 // leader read it: what the target needs to rebuild the sandbox.
@@ -356,7 +396,8 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 		err = errors.New(out.Error)
 	}
 	if err != nil {
-		return drop(fmt.Errorf("import on %s: %w", tm.NodeID, err))
+		// No swap follows a failed import: this pass proposes none.
+		return c.resumeSource(source, p, token, drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
 	}
 	if err := c.applyCommand(ctx, command{
 		Op:                     opReassign,
@@ -370,7 +411,14 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 		ExpectedMoveToken:      token,
 		ReassignCause:          reassignCauseFailover,
 	}); err != nil {
-		return drop(err)
+		err = drop(err)
+		if errors.Is(err, ErrMoveHandoffAborted) {
+			// The FSM refused the swap: its token is gone, so it can never
+			// land. Any other error may still commit (a lost leadership):
+			// then the source waits out its fence, as before.
+			return c.resumeSource(source, p, token, err)
+		}
+		return err
 	}
 	// After the swap: not cut short by a gVisor move's budget. The target
 	// holds the sandbox durably from its import on (a stopped row, or a
@@ -394,6 +442,36 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 	}
 	c.logger.Warn("cluster: snapshot move: moved, but the start on the target failed; the target's own check starts it", "sandbox_id", p.SandboxID, "target", tm.NodeID, "err", err)
 	return nil
+}
+
+// resumeSource asks source to start p again at once, after a snapshot move
+// that failed (why) and can no longer swap, instead of when its fence
+// lapses. Only for a move that opened a handoff (token): the source's start
+// aborts it, so a swap of this move, or of another pass's on its way,
+// cannot land beside it (N3). Without a handoff the source's start would
+// rest on the ownership read alone, so it waits out its fence as before.
+// Best effort: a source that does not answer, or is older, lapses as
+// before. why comes back wrapped in moveResumedError when the source runs
+// the sandbox again.
+func (c *Cluster) resumeSource(source Member, p Placement, token string, why error) error {
+	if token == "" {
+		return why
+	}
+	// Its own time: the pass's may be up, and the source answers before it
+	// starts anything (the start runs on its own).
+	rctx, cancel := context.WithTimeout(context.Background(), moveStepTimeout)
+	defer cancel()
+	out, err := c.moveCall(rctx, source, MoveAction{Action: "resume", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p)})
+	if err == nil && out.Error != "" {
+		err = errors.New(out.Error)
+	}
+	answer := out.Results[p.SandboxID]
+	if err == nil && (answer == MoveResuming || answer == MoveRunning) {
+		c.logger.Info("cluster: snapshot move: failed before the swap; the source starts the sandbox again now", "sandbox_id", p.SandboxID, "source", source.NodeID, "answer", answer)
+		return &moveResumedError{err: why}
+	}
+	c.logger.Info("cluster: snapshot move: failed before the swap; the source starts the sandbox again when its fence lapses", "sandbox_id", p.SandboxID, "source", source.NodeID, "answer", answer, "err", err)
+	return why
 }
 
 // moveLifetime names the lifetime the leader is moving, for the target's
@@ -464,6 +542,12 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 		err = sh.DropMove(ctx, id, strings.TrimSpace(a.Incarnations[id]))
 	case "start-moved":
 		err = sh.StartMoved(ctx, id, strings.TrimSpace(a.Incarnations[id]), a.Recreate)
+	case "resume":
+		r, ok := h.(MoveResumer)
+		if !ok {
+			return MoveActionResult{}, errors.New("this node cannot resume a move")
+		}
+		return MoveActionResult{Results: map[string]string{id: r.ResumeMove(ctx, id, strings.TrimSpace(a.Incarnations[id]))}}, nil
 	}
 	if err != nil {
 		return MoveActionResult{Error: err.Error()}, nil

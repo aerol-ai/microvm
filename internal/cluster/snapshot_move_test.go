@@ -281,6 +281,205 @@ func TestSnapshotMoveStopsWhenTheHandoffIsRefused(t *testing.T) {
 	}
 }
 
+// resumingMoves is a source with the resume half (Service.ResumeMove). With
+// a cluster, its resume aborts the move's handoff first, as the real
+// source's start does before anything runs (proveMoveAborted). It answers
+// answer (MoveResuming when empty).
+type resumingMoves struct {
+	*fakeSnapshotMoves
+	c       *Cluster
+	answer  string
+	resumes []string // the lifetime each resume named
+}
+
+func (r *resumingMoves) ResumeMove(ctx context.Context, id, lifetime string) string {
+	r.note("resume " + id)
+	r.mu.Lock()
+	r.resumes = append(r.resumes, lifetime)
+	answer := r.answer
+	r.mu.Unlock()
+	if r.c != nil {
+		if err := r.c.AbortMoveHandoff(ctx, id, lifetime); err != nil {
+			return "error: " + err.Error()
+		}
+	}
+	if answer == "" {
+		return MoveResuming
+	}
+	return answer
+}
+
+// resumingPair is snapshotMovePair with a source that has the resume half,
+// and a target that refuses every import.
+func resumingPair(t *testing.T, name string) (*Cluster, *resumingMoves, *fakeSnapshotMoves, func()) {
+	t.Helper()
+	c, base, target, cleanup := snapshotMovePair(t, name)
+	source := &resumingMoves{fakeSnapshotMoves: base, c: c}
+	c.AttachMoveHandler(source)
+	target.importErr = errors.New("its disk key is wrapped by another KMS key")
+	return c, source, target, cleanup
+}
+
+// A snapshot move whose import fails: the leader tells the source at once,
+// and the source runs the sandbox again (its resume aborts the handoff, so
+// no swap of this move can land). The passes that follow leave it running
+// for MoveFenceTTL instead of stopping it again; past the deadline it gets
+// its last try anyway.
+func TestSnapshotMoveRefusedImportResumesTheSource(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	ctx := context.Background()
+	c, source, target, cleanup := resumingPair(t, "ldr-snap-resume")
+	defer cleanup()
+	before := time.Now()
+	res, err := c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Failed["sb-vm"], "another KMS key; it runs on its source again") || res.RemainingMovable != 1 {
+		t.Fatalf("pass = %+v", res)
+	}
+	if got := strings.Join(source.calls, "; "); got != "release sb-vm for wkr-b; resume sb-vm" {
+		t.Fatalf("source calls: %s", got)
+	}
+	if got := strings.Join(source.resumes, ","); got != "inc-sb-vm" {
+		t.Fatalf("the resume named lifetime %q, want inc-sb-vm", got)
+	}
+	if got := strings.Join(target.calls, "; "); got != "import sb-vm from "+c.nodeID+"; drop sb-vm" {
+		t.Fatalf("target calls: %s", got)
+	}
+	if c.fsm.moveHandoffToken("sb-vm") != "" {
+		t.Fatal("the handoff is still open after the source took the sandbox back")
+	}
+	p, _ := c.fsm.get("sb-vm")
+	if until := c.heldUntil(c.nodeID, p, time.Now()); until.Before(before.Add(MoveFenceTTL)) || until.After(time.Now().Add(MoveFenceTTL)) {
+		t.Fatalf("held until %v, want a fence's time from the failure", until)
+	}
+
+	// The next pass, seconds later, leaves it running: no release.
+	res, err = c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Failed["sb-vm"], "not moved: its last move failed and it runs here again") || res.RemainingMovable != 1 {
+		t.Fatalf("pass while held = %+v", res)
+	}
+	if n := source.countCalls("release"); n != 1 {
+		t.Fatalf("releases while held = %d, want 1", n)
+	}
+	// Past the deadline: its last try, then the deadline stop.
+	res, err = c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{StopRemaining: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := source.countCalls("release"); n != 2 || !strings.Contains(res.Failed["sb-vm"], "its move past the deadline failed") {
+		t.Fatalf("past the deadline: %d releases, pass %+v", n, res)
+	}
+}
+
+// Where the source cannot be told, or does not run the sandbox again, the
+// move fails as before the resume action: no hold, and the next pass
+// releases it again, renewing its fence.
+func TestSnapshotMoveWithoutAResumeIsAsBefore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	for _, tc := range []struct {
+		name string
+		// edit sets up the case on a pair whose import fails.
+		edit        func(t *testing.T, c *Cluster, source *resumingMoves, base *fakeSnapshotMoves)
+		wantResumes int
+	}{
+		{"an older source", func(t *testing.T, c *Cluster, _ *resumingMoves, base *fakeSnapshotMoves) {
+			c.AttachMoveHandler(base) // no resume half: "cannot resume", as "unknown move action" from an older build
+		}, 0},
+		{"a cluster that records no handoff", func(t *testing.T, c *Cluster, _ *resumingMoves, _ *fakeSnapshotMoves) {
+			self, _ := c.gossip.lookupMember(c.nodeID)
+			worker, _ := c.gossip.lookupMember("wkr-b")
+			self.FSMOpsVersion = moveHandoffFSMOpsVersion - 1
+			seedGossipView(t, c, []Member{self, worker})
+		}, 0},
+		{"a source that does not run it again", func(t *testing.T, _ *Cluster, source *resumingMoves, _ *fakeSnapshotMoves) {
+			source.answer = "error: it was not stopped for a move (status error)"
+		}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, source, _, cleanup := resumingPair(t, "ldr-snap-noresume")
+			defer cleanup()
+			tc.edit(t, c, source, source.fakeSnapshotMoves)
+			for pass := 1; pass <= 2; pass++ {
+				res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f := res.Failed["sb-vm"]; !strings.Contains(f, "another KMS key") || strings.Contains(f, "runs on its source again") || strings.HasPrefix(f, "not moved") {
+					t.Fatalf("pass %d = %+v", pass, res)
+				}
+			}
+			if n := source.countCalls("release"); n != 2 {
+				t.Fatalf("releases = %d, want one per pass", n)
+			}
+			if n := source.countCalls("resume"); n != tc.wantResumes {
+				t.Fatalf("resumes = %d, want %d", n, tc.wantResumes)
+			}
+			p, _ := c.fsm.get("sb-vm")
+			if !c.heldUntil(c.nodeID, p, time.Now()).IsZero() {
+				t.Fatal("held without a source that runs it again")
+			}
+		})
+	}
+}
+
+// N3 with a pass that releases again while the last pass's resume is on its
+// way: a new leader, which holds nothing, tries the move again, and the
+// late resume reaches the source during its import. The resume's abort
+// clears the new pass's handoff, so its swap is refused, the target's copy
+// is dropped and the source is told to run it again: one copy, on the
+// source, never two and never none.
+func TestSnapshotMoveLateResumeBeatsANewPass(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	ctx := context.Background()
+	c, source, target, cleanup := resumingPair(t, "ldr-snap-resume-race")
+	defer cleanup()
+	if _, err := c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	// A new leader: its memory is empty, so nothing is held.
+	c.keepDecommission(c.nodeID, nil)
+	target.importErr = nil
+	target.calls = nil
+	target.duringImport = func() {
+		if c.fsm.moveHandoffToken("sb-vm") == "" {
+			t.Error("no handoff open during the new pass's import")
+		}
+		source.ResumeMove(ctx, "sb-vm", "inc-sb-vm") // the last pass's, late
+	}
+	res, err := c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Moved) != 0 || !strings.Contains(res.Failed["sb-vm"], "runs on its source again") {
+		t.Fatalf("pass = %+v: nothing may move once the source took it back", res)
+	}
+	if owner, err := c.OwnerOf("sb-vm"); err != nil || owner.NodeID != c.nodeID {
+		t.Fatalf("sb-vm owner = %+v %v, want the source", owner, err)
+	}
+	if got := strings.Join(target.calls, "; "); got != "import sb-vm from "+c.nodeID+"; drop sb-vm" {
+		t.Fatalf("target calls: %s (no start may come)", got)
+	}
+	// The first pass's resume, the late one, and the new pass's own.
+	if n := source.countCalls("resume"); n != 3 {
+		t.Fatalf("resumes = %d, want 3: %v", n, source.calls)
+	}
+	p, _ := c.fsm.get("sb-vm")
+	if c.heldUntil(c.nodeID, p, time.Now()).IsZero() {
+		t.Fatal("not held after the source took it back")
+	}
+}
+
 func placeFirecracker(t *testing.T, c *Cluster, id, owner string, spec models.CreateSandboxRequest) {
 	t.Helper()
 	spec.Runtime = models.RuntimeFirecracker
@@ -786,6 +985,16 @@ func TestRunSnapshotMoveAction(t *testing.T) {
 	if _, err := RunMoveAction(ctx, &fakeMoves{}, MoveAction{Action: "import", IDs: []string{"sb"}, Source: "a"}); err == nil {
 		t.Fatal("a handler without the snapshot half took an import")
 	}
+	// A resume reaches a handler with the resume half, with the lifetime
+	// named; one without it refuses, as an older build does.
+	if _, err := RunMoveAction(ctx, h, MoveAction{Action: "resume", IDs: []string{"sb"}}); err == nil || !strings.Contains(err.Error(), "cannot resume") {
+		t.Fatalf("a resume on a handler without the resume half = %v", err)
+	}
+	r := &resumingMoves{fakeSnapshotMoves: &fakeSnapshotMoves{}, answer: MoveRunning}
+	out, err := RunMoveAction(ctx, r, MoveAction{Action: "resume", IDs: []string{"sb"}, Incarnations: map[string]string{"sb": "inc-7"}})
+	if err != nil || out.Results["sb"] != MoveRunning || strings.Join(r.resumes, ",") != "inc-7" {
+		t.Fatalf("resume = %+v %v, lifetimes %v", out, err, r.resumes)
+	}
 	// An id that is not a sandbox id never reaches the handler: it would
 	// become a host path there.
 	before := len(h.calls)
@@ -795,6 +1004,7 @@ func TestRunSnapshotMoveAction(t *testing.T) {
 			{Action: "import", IDs: []string{bad}, Source: "a"},
 			{Action: "drop", IDs: []string{bad}},
 			{Action: "start-moved", IDs: []string{bad}, Recreate: &MoveRecreate{Spec: models.CreateSandboxRequest{Image: "alpine"}}},
+			{Action: "resume", IDs: []string{bad}},
 		} {
 			if _, err := RunMoveAction(ctx, h, a); err == nil || !strings.Contains(err.Error(), a.Action) {
 				t.Fatalf("%s of %q = %v, want an error naming the action", a.Action, bad, err)

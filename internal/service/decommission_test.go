@@ -3,12 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
 // preparingRuntime is the capacity fake plus PrepareImage.
@@ -424,4 +427,307 @@ func TestRearmMoveFencesWithoutTheRows(t *testing.T) {
 	if fresh.OwnershipFenced("sb-x") {
 		t.Fatal("re-armed a fence without reading the rows")
 	}
+}
+
+// settleMoveTimers waits until at most want move checks are pending (the
+// releases' own checks, minutes away) and every check that fired has
+// finished, then stops them all.
+func settleMoveTimers(t *testing.T, svc *Service, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		svc.moveTimers.mu.Lock()
+		n := len(svc.moveTimers.pending)
+		svc.moveTimers.mu.Unlock()
+		if n <= want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d move checks still pending, want %d", n, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	svc.moveTimers.stop()
+}
+
+// waitForRowStatus waits for id's row to reach want.
+func waitForRowStatus(t *testing.T, svc *Service, id string, want models.SandboxStatus) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sb, err := svc.store.Get(context.Background(), id)
+		if err == nil && sb.Status == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %+v %v, want status %s", id, sb, err, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A snapshot move whose import failed: the leader's resume ends the
+// source's fence at once, and the source starts the sandbox again within
+// moments, not when its 5-minute fence lapses. The start aborted the move's
+// handoff first, so the failed move's swap can never land: one copy.
+func TestResumeMoveStartsTheSourceAtOnce(t *testing.T) {
+	ctx := context.Background()
+	cipher, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, srcRT, srcC := moveWorker(t, "worker-a", cipher)
+	ledger := &handoffLedger{}
+	src.AttachCluster(&handoffMoveCluster{moveStubCluster: srcC, ledger: ledger})
+	srcRT.snapshot = []byte("memory")
+	if err := src.store.Create(ctx, &models.Sandbox{ID: "sb-vm", Name: "sb-vm", Image: "alpine", Runtime: models.RuntimeFirecracker,
+		Status: models.SandboxStatusStarted, ContainerID: "vm"}); err != nil {
+		t.Fatal(err)
+	}
+	ledger.begin("tok-1", "worker-a") // the leader, before its release
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+		t.Fatal(got)
+	}
+	// The target refused the import; the leader tells the source.
+	began := time.Now()
+	if got := src.ResumeMove(ctx, "sb-vm", "inc-1"); got != cluster.MoveResuming {
+		t.Fatalf("resume = %q", got)
+	}
+	waitForRowStatus(t, src, "sb-vm", models.SandboxStatusStarted)
+	if waited := time.Since(began); waited >= src.moveTimings.fence() {
+		t.Fatalf("started after %s, not before the fence's %s", waited, src.moveTimings.fence())
+	}
+	settleMoveTimers(t, src, 1)
+	if ledger.aborts != 1 || srcRT.startCount != 1 {
+		t.Fatalf("aborts %d, runtime starts %d; want 1 and 1", ledger.aborts, srcRT.startCount)
+	}
+	if err := ledger.swap("tok-1", "worker-b"); !errors.Is(err, cluster.ErrMoveHandoffAborted) {
+		t.Fatalf("the failed move's swap after the resume = %v, want ErrMoveHandoffAborted", err)
+	}
+}
+
+// A resume starts nothing twice, and nothing that is not this node's to
+// start: two at once, one after the fence's own start, one for an older
+// lifetime, one after the sandbox moved (seen here, or only by the
+// leader), one for a sandbox already stopped when it was released, and one
+// for a sandbox no release stopped.
+func TestResumeMoveIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	harness := func(t *testing.T) (*Service, *fakeCapacityRuntime, *ownerStubCluster) {
+		svc, _, _ := newCapacityHarness(t, nil, nil)
+		rt := svc.docker.(*fakeCapacityRuntime)
+		rt.startResult = &models.SandboxRuntimeState{Status: models.SandboxStatusStarted, ContainerID: "c"}
+		owner := &ownerStubCluster{Noop: cluster.NewNoop("self", "", ""), owner: "self"}
+		svc.AttachCluster(owner)
+		return svc, rt, owner
+	}
+	released := func(t *testing.T, svc *Service, id string) {
+		t.Helper()
+		putRunning(t, svc, id)
+		if got := svc.ReleaseForMove(ctx, []string{id}, nil); got[id] != MoveReleased {
+			t.Fatalf("release %s = %v", id, got)
+		}
+	}
+
+	t.Run("two at once", func(t *testing.T) {
+		svc, rt, _ := harness(t)
+		released(t, svc, "sb-1")
+		answers := make([]string, 2)
+		var wg sync.WaitGroup
+		for i := range answers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				answers[i] = svc.ResumeMove(ctx, "sb-1", "")
+			}()
+		}
+		wg.Wait()
+		for _, a := range answers {
+			if a != cluster.MoveResuming && a != cluster.MoveRunning {
+				t.Fatalf("answers %v", answers)
+			}
+		}
+		waitForRowStatus(t, svc, "sb-1", models.SandboxStatusStarted)
+		settleMoveTimers(t, svc, 1)
+		if rt.startCount != 1 {
+			t.Fatalf("runtime starts = %d, want 1", rt.startCount)
+		}
+	})
+	t.Run("after the fence's own start", func(t *testing.T) {
+		svc, rt, _ := harness(t)
+		released(t, svc, "sb-1")
+		svc.moves.set("sb-1", time.Now().Add(-time.Second))
+		if !svc.resumeLapsedMove(ctx, "sb-1") {
+			t.Fatal("the lapsed fence did not start it")
+		}
+		if got := svc.ResumeMove(ctx, "sb-1", ""); got != cluster.MoveRunning {
+			t.Fatalf("resume = %q", got)
+		}
+		settleMoveTimers(t, svc, 1)
+		if rt.startCount != 1 {
+			t.Fatalf("runtime starts = %d, want 1", rt.startCount)
+		}
+	})
+	t.Run("an older lifetime", func(t *testing.T) {
+		svc, rt, _ := harness(t)
+		if err := svc.store.Create(ctx, &models.Sandbox{ID: "sb-1", Name: "sb-1", Image: "alpine", Status: models.SandboxStatusStopped,
+			StatusReason: statusReasonMoveReleased, ContainerID: "c", AuditIncarnationID: "inc-2"}); err != nil {
+			t.Fatal(err)
+		}
+		svc.moves.set("sb-1", time.Now().Add(time.Minute))
+		if got := svc.ResumeMove(ctx, "sb-1", "inc-1"); got != MoveGone {
+			t.Fatalf("resume of another lifetime = %q", got)
+		}
+		settleMoveTimers(t, svc, 0)
+		if !svc.moveFenced("sb-1") || rt.startCount != 0 {
+			t.Fatalf("fenced %v, runtime starts %d: another lifetime's resume changed this one", svc.moveFenced("sb-1"), rt.startCount)
+		}
+	})
+	t.Run("after it moved", func(t *testing.T) {
+		svc, rt, owner := harness(t)
+		released(t, svc, "sb-1")
+		owner.owner = "worker-b"
+		if got := svc.ResumeMove(ctx, "sb-1", ""); got != "error: this node no longer owns it" {
+			t.Fatalf("resume after the move = %q", got)
+		}
+		settleMoveTimers(t, svc, 1)
+		if !svc.moveFenced("sb-1") || rt.startCount != 0 {
+			t.Fatalf("fenced %v, runtime starts %d", svc.moveFenced("sb-1"), rt.startCount)
+		}
+	})
+	t.Run("after it moved, seen only by the leader", func(t *testing.T) {
+		svc, rt, _ := harness(t)
+		released(t, svc, "sb-1")
+		// This node's own view still names it; the leader's does not. The
+		// start's proof reads the leader's.
+		svc.AttachCluster(&splitViewCluster{moveStubCluster: &moveStubCluster{Noop: cluster.NewNoop("self", "", ""), self: "self"}, leaderOwner: "worker-b"})
+		if got := svc.ResumeMove(ctx, "sb-1", ""); got != cluster.MoveResuming {
+			t.Fatalf("resume = %q", got)
+		}
+		settleMoveTimers(t, svc, 1)
+		if sb, _ := svc.store.Get(ctx, "sb-1"); sb.Status != models.SandboxStatusStopped || rt.startCount != 0 {
+			t.Fatalf("status %s, runtime starts %d: started a sandbox that moved", sb.Status, rt.startCount)
+		}
+	})
+	t.Run("already stopped when released", func(t *testing.T) {
+		svc, rt, _ := harness(t)
+		putRunning(t, svc, "sb-1")
+		if _, err := svc.StopSandbox(ctx, "sb-1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := svc.ReleaseForMove(ctx, []string{"sb-1"}, nil); got["sb-1"] != MoveReleased {
+			t.Fatalf("release = %v", got)
+		}
+		if got := svc.ResumeMove(ctx, "sb-1", ""); got != MoveStopped {
+			t.Fatalf("resume = %q", got)
+		}
+		settleMoveTimers(t, svc, 1)
+		if svc.moveFenced("sb-1") || rt.startCount != 0 {
+			t.Fatalf("fenced %v, runtime starts %d: want the fence ended and the sandbox left stopped", svc.moveFenced("sb-1"), rt.startCount)
+		}
+	})
+	t.Run("not stopped for a move", func(t *testing.T) {
+		svc, rt, _ := harness(t)
+		putRunning(t, svc, "sb-1")
+		if _, err := svc.StopSandbox(ctx, "sb-1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := svc.ResumeMove(ctx, "sb-1", ""); !strings.HasPrefix(got, "error: it was not stopped for a move") {
+			t.Fatalf("resume = %q", got)
+		}
+		if got := svc.ResumeMove(ctx, "sb-none", ""); got != MoveGone {
+			t.Fatalf("resume of no sandbox = %q", got)
+		}
+		settleMoveTimers(t, svc, 0)
+		if rt.startCount != 0 {
+			t.Fatalf("runtime starts = %d", rt.startCount)
+		}
+	})
+	t.Run("single node", func(t *testing.T) {
+		svc, _, _ := newCapacityHarness(t, nil, nil)
+		if got := svc.ResumeMove(ctx, "sb-1", ""); got != "error: snapshot moves need cluster mode" {
+			t.Fatalf("resume without a cluster = %q", got)
+		}
+	})
+}
+
+// A second pass, or a new leader, releases the sandbox again while the
+// first pass's resume is on its way. Either order ends with one copy
+// running:
+//   - the resume lands after the second release: its start aborts the
+//     second pass's handoff too, so that swap is refused (and that pass
+//     resumes the source itself: already running);
+//   - the resume lands first, then the second pass begins its handoff,
+//     releases and swaps: the target runs it, and the source, stopped by
+//     that release, never starts it again.
+func TestResumeMoveAgainstASecondPass(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (*Service, *fakeMoverRuntime, *moveStubCluster, *handoffLedger) {
+		cipher, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "key"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, srcRT, srcC := moveWorker(t, "worker-a", cipher)
+		ledger := &handoffLedger{}
+		src.AttachCluster(&handoffMoveCluster{moveStubCluster: srcC, ledger: ledger})
+		srcRT.snapshot = []byte("memory")
+		if err := src.store.Create(ctx, &models.Sandbox{ID: "sb-vm", Name: "sb-vm", Image: "alpine", Runtime: models.RuntimeFirecracker,
+			Status: models.SandboxStatusStarted, ContainerID: "vm"}); err != nil {
+			t.Fatal(err)
+		}
+		ledger.begin("tok-x", "worker-a") // pass X
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+			t.Fatal(got)
+		}
+		return src, srcRT, srcC, ledger
+	}
+	t.Run("the resume lands after the second release", func(t *testing.T) {
+		src, srcRT, _, ledger := setup(t)
+		ledger.begin("tok-y", "worker-a") // pass Y, X's import having failed
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+			t.Fatal(got)
+		}
+		if got := src.ResumeMove(ctx, "sb-vm", ""); got != cluster.MoveResuming { // X's, late
+			t.Fatalf("resume = %q", got)
+		}
+		waitForRowStatus(t, src, "sb-vm", models.SandboxStatusStarted)
+		if err := ledger.swap("tok-y", "worker-b"); !errors.Is(err, cluster.ErrMoveHandoffAborted) {
+			t.Fatalf("pass Y's swap = %v, want ErrMoveHandoffAborted: two copies", err)
+		}
+		if got := src.ResumeMove(ctx, "sb-vm", ""); got != cluster.MoveRunning { // Y's own, after its refused swap
+			t.Fatalf("pass Y's resume = %q", got)
+		}
+		settleMoveTimers(t, src, 2)
+		if srcRT.startCount != 1 {
+			t.Fatalf("runtime starts = %d, want 1", srcRT.startCount)
+		}
+	})
+	t.Run("the resume lands first", func(t *testing.T) {
+		src, srcRT, srcC, ledger := setup(t)
+		if got := src.ResumeMove(ctx, "sb-vm", ""); got != cluster.MoveResuming { // X's
+			t.Fatalf("resume = %q", got)
+		}
+		waitForRowStatus(t, src, "sb-vm", models.SandboxStatusStarted)
+		ledger.begin("tok-y", "worker-a") // pass Y
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+			t.Fatal(got)
+		}
+		if err := ledger.swap("tok-y", "worker-b"); err != nil {
+			t.Fatalf("pass Y's swap = %v", err)
+		}
+		srcC.owner = "worker-b"
+		// A duplicate of X's resume, and the fence's own check: neither
+		// starts the source's copy beside the target's.
+		if got := src.ResumeMove(ctx, "sb-vm", ""); got != "error: this node no longer owns it" {
+			t.Fatalf("a late resume after the move = %q", got)
+		}
+		src.moves.set("sb-vm", time.Now().Add(-time.Second))
+		if src.resumeLapsedMove(ctx, "sb-vm") {
+			t.Fatal("the source started its copy after the move")
+		}
+		settleMoveTimers(t, src, 2)
+		if sb, _ := src.store.Get(ctx, "sb-vm"); sb.Status != models.SandboxStatusStopped || srcRT.startCount != 1 {
+			t.Fatalf("source: status %s, runtime starts %d; want stopped after its one start", sb.Status, srcRT.startCount)
+		}
+	})
 }

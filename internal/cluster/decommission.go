@@ -40,9 +40,11 @@ import (
 //   - with StopRemaining (the deadline passed), stops those others. They
 //     are orphaned when the node is deleted.
 //
-// A move whose release or swap fails is left for the next pass. A source
-// that dies mid-decommission is no longer evacuated: the dead-owner
-// failover takes it from there.
+// A move whose release or swap fails is left for the next pass. A snapshot
+// move that fails before its swap is the exception when its source starts
+// the sandbox again at once (the resume action): passes leave it running
+// for MoveFenceTTL first (moveHold). A source that dies mid-decommission is
+// no longer evacuated: the dead-owner failover takes it from there.
 //
 // A sandbox that cannot move is one of the others, whatever its policy
 // asked for: it is noticed, stopped at the deadline and orphaned (a
@@ -137,6 +139,14 @@ const (
 	evacuateWrapUp = 30 * time.Second
 	// moveStepTimeout bounds the release call to the source.
 	moveStepTimeout = 30 * time.Second
+	// MoveFenceTTL is how long a source keeps a sandbox it released for a
+	// move fenced (the worker's default, service defaultMoveFenceTTL): if
+	// the leader never swaps the placement, the source starts the sandbox
+	// again once it lapses. It is also how long this leader leaves a
+	// sandbox running after a snapshot move that failed before its swap and
+	// that its source took back at once (moveResumedError), before a pass
+	// tries to move it again.
+	MoveFenceTTL = 5 * time.Minute
 	// MoveSuffix is the worker's internal move route: POST
 	// /v1/cluster/nodes/{id}/move.
 	MoveSuffix = "/move"
@@ -164,7 +174,8 @@ var (
 // MoveAction is the body of the worker's internal move route.
 type MoveAction struct {
 	// Action is release, stop, notice or prepare; for a snapshot move
-	// (snapshot_move.go) release-snapshot, import, drop or start-moved.
+	// (snapshot_move.go) release-snapshot, import, drop, start-moved or
+	// resume.
 	Action string   `json:"action"`
 	IDs    []string `json:"ids,omitempty"`
 	// Incarnations names, per id, the lifetime the leader read when it
@@ -212,7 +223,7 @@ func RunMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (MoveAction
 			return MoveActionResult{Error: err.Error()}, nil
 		}
 		return MoveActionResult{}, nil
-	case "release-snapshot", "import", "drop", "start-moved":
+	case "release-snapshot", "import", "drop", "start-moved", "resume":
 		return runSnapshotMoveAction(ctx, h, a)
 	default:
 		return MoveActionResult{}, errors.New("unknown move action " + a.Action)
@@ -232,11 +243,28 @@ type moveHandlerHolder struct {
 	peers map[string]MoveHandler
 }
 
-// decomMemory is one node's: the sandboxes whose owners were told, and
-// those this leader no longer tries to move.
+// decomMemory is one node's: the sandboxes whose owners were told, those
+// this leader no longer tries to move, and those it leaves running for now
+// after a move its source took back (moveHold).
 type decomMemory struct {
 	noticed   map[string]bool
 	unmovable map[string]unmovableMark
+	held      map[string]moveHold
+}
+
+// moveHold is a sandbox a pass leaves on its source until until: its last
+// snapshot move failed before the swap, and its source started it again at
+// once (moveResumedError). Without it, the next pass, seconds later, would
+// stop it again for a move that may well fail again. It is for the lifetime
+// the move was for: a new lifetime with the same id is not held.
+//
+// Leader memory only, like the rest of decomMemory: a new leader holds
+// nothing, so its first pass may try the move once more, which costs one
+// stop and one start more. That try is an ordinary move, so the handoff
+// still keeps it to one copy (N3).
+type moveHold struct {
+	incarnation string
+	until       time.Time
 }
 
 // unmovableMark is why a sandbox no longer moves, for the lifetime it was
@@ -285,7 +313,7 @@ func (h *moveHandlerHolder) decomLocked(nodeID string) *decomMemory {
 	}
 	m := h.decom[nodeID]
 	if m == nil {
-		m = &decomMemory{noticed: map[string]bool{}, unmovable: map[string]unmovableMark{}}
+		m = &decomMemory{noticed: map[string]bool{}, unmovable: map[string]unmovableMark{}, held: map[string]moveHold{}}
 		h.decom[nodeID] = m
 	}
 	return m
@@ -314,6 +342,33 @@ func (c *Cluster) markUnmovable(nodeID string, p Placement, reason string) {
 	c.moves.mu.Lock()
 	defer c.moves.mu.Unlock()
 	c.moves.decomLocked(nodeID).unmovable[p.SandboxID] = unmovableMark{incarnation: strings.TrimSpace(p.IncarnationID), reason: reason}
+}
+
+// holdMove records that this leader leaves p running on nodeID until until.
+func (c *Cluster) holdMove(nodeID string, p Placement, until time.Time) {
+	c.moves.mu.Lock()
+	defer c.moves.mu.Unlock()
+	c.moves.decomLocked(nodeID).held[p.SandboxID] = moveHold{incarnation: strings.TrimSpace(p.IncarnationID), until: until}
+}
+
+// heldUntil is when this leader tries to move p off nodeID again, or zero
+// when nothing holds it at now. A hold that ended is forgotten.
+func (c *Cluster) heldUntil(nodeID string, p Placement, now time.Time) time.Time {
+	c.moves.mu.Lock()
+	defer c.moves.mu.Unlock()
+	m := c.moves.decom[nodeID]
+	if m == nil {
+		return time.Time{}
+	}
+	h, ok := m.held[p.SandboxID]
+	if !ok || h.incarnation != strings.TrimSpace(p.IncarnationID) {
+		return time.Time{}
+	}
+	if !now.Before(h.until) {
+		delete(m.held, p.SandboxID)
+		return time.Time{}
+	}
+	return h.until
 }
 
 // unmovableReason is why this leader no longer tries to move p off nodeID,
@@ -355,6 +410,11 @@ func (c *Cluster) keepDecommission(nodeID string, owned map[string]bool) {
 	for id := range m.unmovable {
 		if !owned[id] {
 			delete(m.unmovable, id)
+		}
+	}
+	for id := range m.held {
+		if !owned[id] {
+			delete(m.held, id)
 		}
 	}
 }
@@ -426,6 +486,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		}
 		res.Failed[id] = "not moved: " + why
 	}
+	now := time.Now()
 	for _, id := range c.fsm.idsOwnedBy(nodeID) {
 		p, ok := c.fsm.get(id)
 		if !ok || strings.TrimSpace(p.OwnerNodeID) != nodeID || p.IsDeleting() {
@@ -433,6 +494,12 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		}
 		kind, why := c.evacuationOf(p, source, restorers)
 		if kind != evacuateStays {
+			// Still movable, and counted so, but left running for now. Past
+			// the deadline it gets its last try with the rest.
+			if until := c.heldUntil(nodeID, p, now); !until.IsZero() && !req.StopRemaining {
+				notMoved(id, "its last move failed and it runs here again; the next try is after "+until.UTC().Format(time.RFC3339))
+				continue
+			}
 			movable = append(movable, evacuee{p: p, kind: kind})
 			continue
 		}
@@ -497,7 +564,13 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			notMoved(id, why)
 			stays(o.p)
 		default:
-			// Before the deadline: the next pass tries again.
+			// Before the deadline: the next pass tries again. One whose
+			// source runs it again is left running for a fence's time
+			// first, not stopped again by the next pass seconds later.
+			var resumed *moveResumedError
+			if errors.As(o.err, &resumed) {
+				c.holdMove(nodeID, o.p, time.Now().Add(MoveFenceTTL))
+			}
 			if res.Failed == nil {
 				res.Failed = make(map[string]string)
 			}

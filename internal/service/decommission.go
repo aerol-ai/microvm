@@ -42,8 +42,9 @@ const (
 	// decommission was called off), the fence lapses and this node starts
 	// the sandbox again (resumeLapsedMove): nothing else would, and a
 	// sandbox that asked to be moved must not simply stay stopped. A later
-	// pass releases it once more.
-	defaultMoveFenceTTL = 5 * time.Minute
+	// pass releases it once more. A leader that knows the move failed
+	// before its swap ends the fence early instead (ResumeMove).
+	defaultMoveFenceTTL = cluster.MoveFenceTTL
 	// defaultMoveResumeRetry is how soon a lapsed move, or a move taken in
 	// (checkMovedIn), is checked again when it is not settled yet.
 	defaultMoveResumeRetry = time.Minute
@@ -148,6 +149,18 @@ func (f *moveFences) known(id string) bool {
 	_, held := f.until[id]
 	_, lapsed := f.lapsed[id]
 	return held || lapsed
+}
+
+// lapse ends id's fence now, as if it had lapsed: a start then needs the
+// proof a lapsed fence needs (refuseMovedRowStart), never none.
+func (f *moveFences) lapse(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.until, id)
+	if f.lapsed == nil {
+		f.lapsed = make(map[string]struct{})
+	}
+	f.lapsed[id] = struct{}{}
 }
 
 func (f *moveFences) clear(id string) {
@@ -476,6 +489,57 @@ func (s *Service) resumeLapsedMove(ctx context.Context, id string) bool {
 	}
 	s.logger.Info("decommission: started a sandbox again; its move never happened", "sandbox_id", id)
 	return true
+}
+
+// ResumeMove is the leader's word that id's snapshot move failed before its
+// swap and can no longer swap (cluster resumeSource): the import failed, or
+// the FSM refused the swap. Waiting out the fence would only keep the
+// sandbox stopped for nothing, so this ends the fence now and makes the
+// start a lapsed fence makes, on its own goroutine (resumeLapsedMove). That
+// start still needs the leader's word that this node owns this lifetime and
+// the abort of the move's handoff, so a swap on its way, this move's or
+// another pass's, can never land beside it (N3); the leader's say-so here
+// only moves the time. Idempotent: a sandbox that already runs, has moved,
+// is gone or is another lifetime is left as it is, and a second resume, or
+// the fence's own check, finds it started and starts nothing again. A row
+// that was already stopped when it was released only loses its fence: it
+// stays stopped, as its user left it.
+func (s *Service) ResumeMove(ctx context.Context, id, lifetime string) string {
+	c := s.Cluster()
+	if c == nil {
+		return "error: snapshot moves need cluster mode"
+	}
+	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	defer unlock()
+	sb, err := s.store.Get(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return MoveGone
+	}
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	if !sameLifetime(sb, lifetime) {
+		return MoveGone
+	}
+	if p, ok := c.PlacementOf(id); ok && strings.TrimSpace(p.OwnerNodeID) != c.SelfNodeID() {
+		return "error: this node no longer owns it"
+	}
+	switch {
+	case sb.Status == models.SandboxStatusStarted:
+		return cluster.MoveRunning
+	case s.movedRowFence(sb).IsZero():
+		return "error: it was not stopped for a move (status " + string(sb.Status) + ")"
+	}
+	s.moves.lapse(id)
+	if sb.StatusReason != statusReasonMoveReleased {
+		return MoveStopped
+	}
+	// After this lock is released: the start takes it.
+	s.scheduleMoveResumeIn(id, 0)
+	return cluster.MoveResuming
 }
 
 // imagePreparer is a runtime that can pull an image ahead of a create.
