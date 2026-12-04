@@ -72,7 +72,7 @@ func TestMeasures(t *testing.T) {
 		Profile: ProfileSealed, SandboxID: "sb-1", Owner: "team:acme", KMS: k}
 	texts := m.Texts()
 	want := [4]string{
-		"aerolvm-image/2 disk=guest-verified digest=sha256:" + strings.Repeat("a", 64) + " agent=sha256:" + strings.Repeat("b", 64),
+		"aerolvm-image/3 disk=guest-verified digest=sha256:" + strings.Repeat("a", 64) + " agent=sha256:" + strings.Repeat("b", 64) + " cmd=image env=none",
 		"aerolvm-profile/1 name=sealed",
 		"aerolvm-sandbox/1 id=sb-1 owner=team:acme",
 		k.Text(),

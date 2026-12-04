@@ -1968,17 +1968,17 @@ func (h *handlers) clusterInternalSelectPlacement(w http.ResponseWriter, r *http
 	// worker back to the caller so IT can pick two of them made each create's
 	// response scale with the fleet; only an agent on the previous build
 	// still needs that shape.
-	// Every answer below went through the label filter, so it says so: an
-	// agent that sent a rule and hears nothing back is talking to an older
-	// server and must not trust its target.
-	labelsChecked := len(req.Request.Labels) > 0
+	// Every answer below went through the label and confidential filters,
+	// so it says so (SelectPlacementAnswer): an agent that sent a rule and
+	// hears nothing back is talking to an older server and must not trust
+	// its target.
 	if sandboxID := strings.TrimSpace(req.SandboxID); sandboxID != "" {
 		target, recipients, err := c.SelectPlacementForCreate(req.Request, sandboxID, req.RecipientBackups)
 		if err != nil {
 			apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementErrorResponse(err))
 			return
 		}
-		apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementResponse{Target: target, Recipients: recipients, LabelsChecked: labelsChecked})
+		apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementAnswer(req.Request, cluster.SelectPlacementResponse{Target: target, Recipients: recipients}))
 		return
 	}
 	// Target-only callers (build, template, JS bundle, local-image routing)
@@ -1991,7 +1991,7 @@ func (h *handlers) clusterInternalSelectPlacement(w http.ResponseWriter, r *http
 			apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementErrorResponse(err))
 			return
 		}
-		apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementResponse{Target: target, LabelsChecked: labelsChecked})
+		apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementAnswer(req.Request, cluster.SelectPlacementResponse{Target: target}))
 		return
 	}
 	target, candidates, err := c.SelectPlacementWithCandidates(req.Request)
@@ -1999,7 +1999,7 @@ func (h *handlers) clusterInternalSelectPlacement(w http.ResponseWriter, r *http
 		apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementErrorResponse(err))
 		return
 	}
-	apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementResponse{Target: target, Candidates: candidates, LabelsChecked: labelsChecked})
+	apihttp.WriteJSON(w, http.StatusOK, cluster.SelectPlacementAnswer(req.Request, cluster.SelectPlacementResponse{Target: target, Candidates: candidates}))
 }
 
 // A public JSON create is capped at 1 MiB. Encrypting its credentials and then

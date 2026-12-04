@@ -205,6 +205,20 @@ var ErrPlacementUnsatisfiable = models.ErrPlacementUnsatisfiable
 // retryable 503 that succeeds once the server tier is upgraded.
 var ErrPlacementRulesUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot apply placement rules yet", ErrNoPlacementTarget)
 
+// ErrConfidentialUnavailable is a confidential create (the create's
+// confidential field) that no live worker can take: none runs confidential
+// guests on a build that takes the field, or none runs the profile asked
+// for. Like ErrPlacementUnsatisfiable it is NOT an ErrNoPlacementTarget:
+// the API answers 409 confidential_unavailable, and the create never falls
+// back to an ordinary node.
+var ErrConfidentialUnavailable = models.ErrConfidentialUnavailable
+
+// ErrConfidentialPlacementUnsupported is a confidential create that reached
+// a control plane too old to filter on it (it answered without saying it
+// checked). The agent fails closed, as for ErrPlacementRulesUnsupported: a
+// retryable 503 that succeeds once the server tier is upgraded.
+var ErrConfidentialPlacementUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot place confidential sandboxes yet", ErrNoPlacementTarget)
+
 // ErrInvalidTopology is returned when the live cluster shape violates a
 // production topology invariant. API layers translate this to 503 so clients
 // retry after the operator fixes membership instead of treating it as a
@@ -499,14 +513,17 @@ type Placement struct {
 	// OwnerRef is the control-plane tenant account (tenancy). Distinct from
 	// OwnerNodeID (which cluster node hosts the sandbox).
 	OwnerRef string `json:"owner_ref,omitempty"`
-	// Confidential and ConfidentialImage are the server's record that the
-	// sandbox runs as a confidential guest, and of the image its create
-	// named: set by a server's reservation only, kept by every later write
-	// (fsm_confidential.go). A server releases the guest's token against
-	// ConfidentialImage, never the spec's image, which the owner node
-	// writes.
-	Confidential      bool   `json:"confidential,omitempty"`
-	ConfidentialImage string `json:"confidential_image,omitempty"`
+	// Confidential, ConfidentialImage and ConfidentialCommand are the
+	// server's record that the sandbox runs as a confidential guest, of
+	// the image its create named, and of the program it runs (PCR16's
+	// cmd= text: "image", or the SHA-256 of the create's
+	// container_command): set by a server's reservation only, kept by
+	// every later write (fsm_confidential.go). A server releases the
+	// guest's token against them, never against the spec, which the owner
+	// node writes.
+	Confidential        bool   `json:"confidential,omitempty"`
+	ConfidentialImage   string `json:"confidential_image,omitempty"`
+	ConfidentialCommand string `json:"confidential_command,omitempty"`
 	// AuditNodeIDs is the bounded history of nodes that have owned this
 	// sandbox and may therefore hold local audit evidence. It lets audit reads
 	// remain O(owner changes), rather than fanning out to every worker after a

@@ -138,3 +138,32 @@ func TestHostLabels(t *testing.T) {
 		t.Fatal("hostLabels wrote into the config's own map")
 	}
 }
+
+// A node's capacity reports confidential guests, and their profile, only
+// when it offers firecracker-nitro in confidential mode: the profile is
+// what draws creates with the confidential field, so a node in direct
+// mode, or one that does not offer the runtime, reports none.
+func TestConfidentialHost(t *testing.T) {
+	nitro := []string{models.RuntimeDocker, models.RuntimeFirecrackerNitro}
+	confidentialCfg := config.Config{FirecrackerBackend: config.FirecrackerBackendNitro,
+		FirecrackerNitroMode: config.FirecrackerNitroModeConfidential, FirecrackerNitroProfile: "sealed"}
+	direct := confidentialCfg
+	direct.FirecrackerNitroMode = config.FirecrackerNitroModeDirect
+	for _, tc := range []struct {
+		name       string
+		cfg        config.Config
+		advertised []string
+		guests     bool
+		profile    string
+	}{
+		{"confidential", confidentialCfg, nitro, true, "sealed"},
+		{"direct mode", direct, nitro, false, ""},
+		{"runtime not offered", confidentialCfg, []string{models.RuntimeDocker}, false, ""},
+		{"no firecracker at all", config.Config{FirecrackerNitroProfile: "open"}, nitro, false, ""},
+	} {
+		guests, profile := confidentialHost(tc.cfg, tc.advertised)
+		if guests != tc.guests || profile != tc.profile {
+			t.Errorf("%s: (%v, %q), want (%v, %q)", tc.name, guests, profile, tc.guests, tc.profile)
+		}
+	}
+}

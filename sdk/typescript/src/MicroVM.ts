@@ -4,6 +4,7 @@ import { Image } from "./Image.js";
 import type {
   APITokenList,
   CallOptions,
+  ConfidentialInfo,
   DestroyAllOptions,
   BuildImageOptions,
   BuildImageResult,
@@ -628,6 +629,16 @@ export class MicroVM {
    */
   async whoami(call?: CallOptions): Promise<WhoAmI> {
     return this.clientFor(call).whoami();
+  }
+
+  /**
+   * Whether a create with `confidential` can be placed now (`available`)
+   * and which profiles it can ask for. Any caller that can read sandboxes
+   * may ask. It is a read, so a retry is safe, and it never names a node.
+   * `create` calls it by itself once, before the first confidential create.
+   */
+  async confidentialInfo(call?: CallOptions): Promise<ConfidentialInfo> {
+    return this.clientFor(call).confidentialInfo();
   }
 
   /**

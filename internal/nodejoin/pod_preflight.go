@@ -50,12 +50,13 @@ var MinNitroKernel = [5]int{6, 18, 51, 120, 162}
 
 // checkNitroDevice fails on a machine launched without Nitro Enclaves, or
 // whose driver reports no PCIe slots for sandboxes. Read from sysfs, as the
-// kvm check is: the preflight container is not privileged.
+// kvm check is: the preflight container is not privileged. sandboxd init
+// and join on a Nitro machine run it too (firecrackerDeviceChecks).
 func checkNitroDevice(p Paths) Check {
 	c := Check{Name: "nitro enclaves", Status: StatusOK}
 	if _, err := os.Stat(p.NitroSysfs); err != nil {
-		c.Status, c.Detail = StatusFail, "this machine has no Nitro Enclaves device ("+p.NitroSysfs+" is missing), and this worker pool runs Firecracker on Nitro"
-		c.Fix = "launch the node with Nitro Enclaves on (EC2 EnclaveOptions; on EKS, the Nitro node pool's launch template), or set worker.firecracker.backend: kvm"
+		c.Status, c.Detail = StatusFail, "this machine has no Nitro Enclaves device ("+p.NitroSysfs+" is missing), and this node runs Firecracker on Nitro"
+		c.Fix = "launch the node with Nitro Enclaves on (EC2 EnclaveOptions; on EKS, the Nitro node pool's launch template), or run Firecracker on kvm (SB_FIRECRACKER_BACKEND=kvm; on Kubernetes, worker.firecracker.backend: kvm)"
 		return c
 	}
 	slots := readSysfsInt(filepath.Join(p.NitroSysfs, "pcie_slots_total"))

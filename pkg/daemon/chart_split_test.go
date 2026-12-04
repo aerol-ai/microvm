@@ -1043,7 +1043,12 @@ func chartHelm(t *testing.T) string {
 
 // renderChart is `helm template` of charts/aerolvm with args.
 func renderChart(helm string, args ...string) (string, error) {
-	cmd := exec.Command(helm, append([]string{"template", "t", filepath.Join("..", "..", "charts", "aerolvm"), "--namespace", "aerolvm-system"}, args...)...)
+	return renderChartDir(helm, filepath.Join("..", "..", "charts", "aerolvm"), args...)
+}
+
+// renderChartDir is `helm template` of the chart in dir with args.
+func renderChartDir(helm, dir string, args ...string) (string, error) {
+	cmd := exec.Command(helm, append([]string{"template", "t", dir, "--namespace", "aerolvm-system"}, args...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

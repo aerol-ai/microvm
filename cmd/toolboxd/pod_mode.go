@@ -88,6 +88,9 @@ func loadPodMode(getenv func(string) string, readFile func(string) ([]byte, erro
 	if strings.TrimSpace(getenv("SB_POD_MODE")) != "1" {
 		return nil, nil
 	}
+	if agentSettingsFromInit(getenv) {
+		return nil, errors.New("pod mode: never on a confidential guest")
+	}
 	cfg := &podModeConfig{
 		worker:    strings.TrimSpace(getenv("SB_POD_WORKER")),
 		port:      podtrust.DefaultAdoptPort,

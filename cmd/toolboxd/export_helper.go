@@ -32,9 +32,9 @@ const (
 var exportDiskMount = "/mnt"
 
 // exportHelperRequested reports a toolboxd booted as the export helper's
-// init.
+// init. Never a confidential guest's agent (agentSettingsFromInit).
 func exportHelperRequested(pid int, getenv func(string) string) bool {
-	return pid == 1 && getenv(exportHelperEnv) == "1"
+	return pid == 1 && getenv(exportHelperEnv) == "1" && !agentSettingsFromInit(getenv)
 }
 
 // serveExportConn answers one connection from the host: ping (the boot

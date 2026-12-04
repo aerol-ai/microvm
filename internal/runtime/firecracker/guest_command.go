@@ -38,7 +38,9 @@ package firecracker
 // the create arrives, before placement; the driver checks them again here
 // before it boots.
 //
-// The Nitro backend is left as it was; it has its own guest init.
+// The Nitro backend has its own guest init. A confidential Nitro guest
+// takes the command in its BOOT config, under the same rules, and its init
+// measures and starts it (nitro_guest.go); no start_command is sent.
 
 import (
 	"context"

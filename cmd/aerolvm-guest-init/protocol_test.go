@@ -14,6 +14,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -282,6 +284,7 @@ type fakeSystem struct {
 	execErr    error
 	execd      []string
 	execEnv    []string
+	execDir    string
 	execBody   []byte // the bytes of the file exec ran
 }
 
@@ -416,12 +419,12 @@ func (f *fakeSystem) switchRoot() error { f.switched = true; return f.switchErr 
 
 func (f *fakeSystem) resolver(conf string) error { f.resolved = conf; return f.resolverErr }
 
-func (f *fakeSystem) exec(agent *os.File, argv, env []string) error {
+func (f *fakeSystem) exec(agent *os.File, argv, env []string, dir string) error {
 	body, err := io.ReadAll(io.NewSectionReader(agent, 0, maxAgent))
 	if err != nil {
 		return err
 	}
-	f.execBody, f.execd, f.execEnv = body, argv, env
+	f.execBody, f.execd, f.execEnv, f.execDir = body, argv, env, dir
 	if f.execErr == nil {
 		return errors.New("fake exec returned")
 	}
@@ -467,7 +470,7 @@ func TestRun(t *testing.T) {
 			if !c.closed {
 				t.Errorf("connection %d left open", i)
 			}
-			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 4 6.18.62\n"+fakeDocLine+"\nBYE\n") {
+			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 5 6.18.62\n"+fakeDocLine+"\nBYE\n") {
 				t.Errorf("connection %d got %q", i, c.out.String())
 			}
 		}
@@ -504,7 +507,7 @@ func TestRun(t *testing.T) {
 			t.Fatalf("run = %v, want the start's exec", err)
 		}
 		out := f.conns[0].out.String()
-		want := fmt.Sprintf("AEROLVM-GUEST-INIT 4 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
+		want := fmt.Sprintf("AEROLVM-GUEST-INIT 5 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
 		if out != want {
 			t.Errorf("guest wrote %q, want %q", out, want)
 		}
@@ -513,7 +516,7 @@ func TestRun(t *testing.T) {
 			!bytes.Equal(f.execBody, fixtureAgent) {
 			t.Errorf("start: switched %v, exec %q (argv %v) with %v", f.switched, f.execBody, f.execd, f.execEnv)
 		}
-		if !strings.Contains(f.log.String(), "starting the sandbox (/usr/local/bin/toolboxd)") {
+		if !strings.Contains(f.log.String(), "starting the sandbox (/usr/local/bin/toolboxd, program cmd=image, 0 arguments)") {
 			t.Errorf("no start line:\n%s", f.log.String())
 		}
 	})
@@ -603,7 +606,7 @@ func bootArg(t *testing.T, cfg map[string]any) string {
 	var b strings.Builder
 	b.WriteString("{")
 	first := true
-	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "extra"} {
+	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "command", "extra"} {
 		v, ok := cfg[k]
 		if !ok {
 			continue
@@ -644,8 +647,10 @@ func wantPCRs(cfg map[string]any) string {
 	if k, ok := cfg["kms"].(map[string]string); ok {
 		kms = "aerolvm-kms/1 region=" + k["region"] + " role=" + k["role_arn"] + " key=" + k["key_arn"] + " issuer=" + k["issuer"]
 	}
+	cmd, _ := cfg["command"].([]string)
 	for _, text := range []string{
-		"aerolvm-image/2 disk=guest-verified digest=" + cfg["image"].(string) + " agent=" + cfg["agent"].(string),
+		"aerolvm-image/3 disk=guest-verified digest=" + cfg["image"].(string) + " agent=" + cfg["agent"].(string) +
+			" cmd=" + commandText(cmd) + " env=none",
 		"aerolvm-profile/1 name=" + cfg["profile"].(string),
 		"aerolvm-sandbox/1 id=" + cfg["sandbox_id"].(string) + " owner=" + cfg["owner"].(string),
 		kms,
@@ -988,16 +993,25 @@ func TestBuildDisk(t *testing.T) {
 			}
 		})
 	}
-	t.Run("an image that leaves no room for resolv.conf", func(t *testing.T) {
-		img := newImage(t, []entry{file("etc", "a file where a folder belongs")})
-		f := bootSystem(t)
-		f.drives["vdb"] = img.drive(t)
-		cfg := goodConfig()
-		cfg["image"], cfg["agent"] = img.digest(), digestOf(img.agent)
-		if agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), "write /etc/resolv.conf") || agent != nil {
-			t.Fatalf("buildDisk = %v, agent %v", err, agent)
-		}
-	})
+	for _, tc := range []struct {
+		name  string
+		entry entry
+		want  string
+	}{
+		{"an image that leaves no room for resolv.conf", file("etc", "a file where a folder belongs"), "write /etc/resolv.conf"},
+		{"an image that leaves no room for the saved config", file("etc/aerolvm", "a file where a folder belongs"), "save the image config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			img := newImage(t, []entry{tc.entry})
+			f := bootSystem(t)
+			f.drives["vdb"] = img.drive(t)
+			cfg := goodConfig()
+			cfg["image"], cfg["agent"] = img.digest(), digestOf(img.agent)
+			if agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), tc.want) || agent != nil {
+				t.Fatalf("buildDisk = %v, agent %v", err, agent)
+			}
+		})
+	}
 	t.Run("waits for the drives", func(t *testing.T) {
 		f := bootSystem(t)
 		f.driveErrs["vda"] = []error{fs.ErrNotExist}
@@ -1052,8 +1066,12 @@ func TestBootConfigFitsALine(t *testing.T) {
 	if n := len("BOOT ") + base64.StdEncoding.EncodedLen(maxBootConfig); n > maxLine {
 		t.Fatalf("a BOOT line of the largest config is %d bytes, over the %d-byte line", n, maxLine)
 	}
-	if 2*maxBootFile >= maxBootConfig {
-		t.Fatalf("resolv.conf and the env (%d bytes each) do not fit a %d-byte config", maxBootFile, maxBootConfig)
+	// The driver takes a command of at most 768 bytes as JSON (pkg/models
+	// MaxFirecrackerCommandJSONBytes); BOOT's own JSON writes a byte of it
+	// as at most six.
+	const command = 768 * 6
+	if 2*maxBootFile+command >= maxBootConfig {
+		t.Fatalf("resolv.conf and the env (%d bytes each) and a command (%d) do not fit a %d-byte config", maxBootFile, command, maxBootConfig)
 	}
 }
 
@@ -1061,7 +1079,7 @@ func TestBootConfigFitsALine(t *testing.T) {
 // measured among them), then the host's sorted.
 func TestAgentEnv(t *testing.T) {
 	c := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t", "SB_TOOLBOX_PORT": "2280"}}
-	if got := strings.Join(c.agentEnv(), " "); got != "HOME=/ TERM=linux "+agentPATH+" SB_TOOLBOX_PROFILE=sealed SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t" {
+	if got := strings.Join(c.agentEnv(imageConfig{}, execUser{}), " "); got != "HOME=/ TERM=linux "+agentPATH+" SB_TOOLBOX_PROFILE=sealed SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t" {
 		t.Fatalf("agentEnv = %s", got)
 	}
 	// With KMS the cloud identity's variables, from the measured role, and
@@ -1071,12 +1089,12 @@ func TestAgentEnv(t *testing.T) {
 	want := "HOME=/ TERM=linux " + agentPATH + " SB_TOOLBOX_PROFILE=sealed AEROLVM_IDENTITY_TOKEN_FILE=/run/aerolvm/identity/token" +
 		" AWS_ROLE_ARN=arn:aws:iam::111122223333:role/team-acme AWS_WEB_IDENTITY_TOKEN_FILE=/run/aerolvm/identity/token" +
 		" AWS_REGION=eu-west-1 AWS_STS_REGIONAL_ENDPOINTS=regional SB_TOOLBOX_PORT=2280 SB_TOOLBOX_TOKEN=t"
-	if got := strings.Join(c.agentEnv(), " "); got != want {
+	if got := strings.Join(c.agentEnv(imageConfig{}, execUser{}), " "); got != want {
 		t.Fatalf("agentEnv with KMS = %s", got)
 	}
 	// The names are the ones sandboxd gives any other sandbox.
 	env := cloudidentity.Request{AWSRoleARN: c.KMS.RoleARN}.Env()
-	for _, kv := range c.agentEnv()[4:7] {
+	for _, kv := range c.agentEnv(imageConfig{}, execUser{})[4:7] {
 		k, v, _ := strings.Cut(kv, "=")
 		if env[k] != v {
 			t.Errorf("%s=%s; cloudidentity gives %q", k, v, env[k])
@@ -1093,18 +1111,28 @@ func TestStart(t *testing.T) {
 		}
 		return f
 	}
+	old := newRoot
+	newRoot = filepath.Join(t.TempDir(), "no-root")
+	t.Cleanup(func() { newRoot = old })
+	cfg := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t"}}
 	f := &fakeSystem{}
-	if err := start(f, nil, nil); err == nil || err.Error() != "no agent was written" || f.switched {
+	if err := start(f, nil, cfg); err == nil || err.Error() != "no agent was written" || f.switched {
 		t.Fatalf("start with no agent = %v (switched %v)", err, f.switched)
 	}
 	f = &fakeSystem{switchErr: errors.New("EINVAL")}
-	if err := start(f, agent(t), nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
+	if err := start(f, agent(t), cfg); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
 		t.Fatalf("start = %v (exec %v)", err, f.execd)
 	}
+	// No root to read the saved config from: the agent alone, its own
+	// environment, a line on the console saying why.
 	f = &fakeSystem{execErr: errors.New("ENOENT")}
 	a := agent(t)
-	if err := start(f, a, []string{"A=1"}); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" || strings.Join(f.execEnv, " ") != "A=1" {
-		t.Fatalf("start = %v (env %v)", err, f.execEnv)
+	if err := start(f, a, cfg); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" ||
+		!slices.Equal(f.execEnv, cfg.agentEnv(imageConfig{}, execUser{})) || !slices.Equal(f.execd, []string{agentPath}) || f.execDir != "" {
+		t.Fatalf("start = %v (argv %v, env %v, dir %q)", err, f.execd, f.execEnv, f.execDir)
+	}
+	if !strings.Contains(f.log.String(), "the sandbox's root: ") || !strings.Contains(f.log.String(), "; the program does not start") {
+		t.Errorf("no console line for the missing config:\n%s", f.log.String())
 	}
 	// start closes the agent's file once exec has failed: the init ends.
 	if err := a.Close(); !errors.Is(err, os.ErrClosed) {

@@ -1,0 +1,59 @@
+{
+ "comment": "PCR16 cmd= vectors: pkg/confidential and cmd/aerolvm-guest-init both check them (CommandEncoding, CommandText). Computed apart from both, in Python.",
+ "vectors": [
+  {
+   "name": "no command: the image runs its own",
+   "argv": [],
+   "cmd": "image"
+  },
+  {
+   "name": "one argument",
+   "argv": [
+    "sh"
+   ],
+   "cmd": "sha256:2ffa43b98c24b650046f2297bc0841298a7449ce5ae2ef76a60042b6a19e6890",
+   "encoding_hex": "6165726f6c766d2d617267762f3100000001000000027368"
+  },
+  {
+   "name": "a space inside one argument",
+   "argv": [
+    "a b"
+   ],
+   "cmd": "sha256:d16a9c18c0f3ff4429e9ee212c0e4492827fe7e8a2b9d08cb538b8867b9389e4"
+  },
+  {
+   "name": "the same bytes as two arguments",
+   "argv": [
+    "a",
+    "b"
+   ],
+   "cmd": "sha256:5bc3cb5a1011b19e3b2a174ee90dc4119d3e4ae07b8d8e2053fc0cb1df70b9d7"
+  },
+  {
+   "name": "the kit step: a server on a port",
+   "argv": [
+    "/http-echo",
+    "-text=awake",
+    "-listen=:8080"
+   ],
+   "cmd": "sha256:a2dcf5c109adef4c4911c4e2b4184d3139b24d5f034db3efbce63c252d88d05b"
+  },
+  {
+   "name": "UTF-8 and quotes",
+   "argv": [
+    "python3",
+    "-c",
+    "print('héllo')"
+   ],
+   "cmd": "sha256:8631c0a7e94a46e20e053b4688a4b8cfe378e680c5bae33dd9b4d251fa3c7c5c"
+  },
+  {
+   "name": "an empty argument",
+   "argv": [
+    "x",
+    ""
+   ],
+   "cmd": "sha256:befc7a155a8d100397f459011aa4d97a4f7781459a18200e682f4e655399d4c9"
+  }
+ ]
+}

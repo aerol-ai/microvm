@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -349,37 +350,53 @@ func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
 	}
 }
 
-// TestM2SPBKitShipsEveryModule: the machine runs only what spb.sh stages
-// in the kit, so every spb_*.py module spb.py imports and the guest init
-// spb-setup.sh installs must be in the kit's list.
+// TestM2SPBKitShipsEveryModule: the machine runs only what spb.sh (or
+// spb-move.sh) stages in the kit, so every spb_*.py module spb.py imports
+// and the guest init spb-setup.sh installs must be in the kit's list.
+// spb_move.py's steps run only on spb-move.sh's machines (spb.sh refuses
+// them), so spb.sh's kit may leave it out; spb-move.sh's kit carries the
+// run's kms.env and move.env too.
 func TestM2SPBKitShipsEveryModule(t *testing.T) {
-	spb := string(mustRead(t, k8sFile(t, "m2", "spb.sh")))
-	m := regexp.MustCompile(`m2_stage_kit kit "\$here" ((?:[^\n]*\\\n)*[^\n]*)`).FindStringSubmatch(spb)
-	if m == nil {
-		t.Fatal("spb.sh has no m2_stage_kit kit line")
-	}
-	staged := strings.Fields(strings.ReplaceAll(m[1], "\\\n", " "))
 	mods, err := filepath.Glob(k8sFile(t, "m2", "spb_*.py"))
 	if err != nil || len(mods) == 0 {
 		t.Fatalf("no spb_*.py modules: %v", err)
 	}
-	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
-		"kms-ecdh-spike.go", "spb-ecdh-init.sh"}
-	for _, f := range mods {
-		// spb_*_aws.py runs on the operator's machine (spb.sh), never on
-		// the Nitro machine: it is not part of the kit.
-		if strings.HasSuffix(f, "_aws.py") {
-			continue
+	for _, c := range []struct {
+		script string
+		skip   string
+		extra  []string
+	}{
+		{script: "spb.sh", skip: "spb_move.py"},
+		{script: "spb-move.sh", extra: []string{"kms.env", "move.env"}},
+	} {
+		src := string(mustRead(t, k8sFile(t, "m2", c.script)))
+		m := regexp.MustCompile(`m2_stage_kit kit "\$here" ((?:[^\n]*\\\n)*[^\n]*)`).FindStringSubmatch(src)
+		if m == nil {
+			t.Fatalf("%s has no m2_stage_kit kit line", c.script)
 		}
-		want = append(want, filepath.Base(f))
-	}
-	for _, w := range want {
-		found := false
+		staged := strings.Fields(strings.ReplaceAll(m[1], "\\\n", " "))
+		// spb-setup.sh builds the sealed env spike's tool and init on
+		// every run (set -e), so both kits carry kms-ecdh-spike.go and
+		// spb-ecdh-init.sh.
+		want := append([]string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
+			"kms-ecdh-spike.go", "spb-ecdh-init.sh"}, c.extra...)
+		for _, f := range mods {
+			// spb_*_aws.py runs on the operator's machine (spb.sh), never on
+			// the Nitro machine: it is not part of the kit.
+			if strings.HasSuffix(f, "_aws.py") || filepath.Base(f) == c.skip {
+				continue
+			}
+			want = append(want, filepath.Base(f))
+		}
+		for _, w := range want {
+			if !slices.Contains(staged, w) {
+				t.Errorf("%s's kit does not stage %s (staged: %v)", c.script, w, staged)
+			}
+		}
 		for _, s := range staged {
-			found = found || s == w
-		}
-		if !found {
-			t.Errorf("the kit does not stage %s (staged: %v)", w, staged)
+			if strings.HasSuffix(s, "_aws.py") {
+				t.Errorf("%s's kit stages %s, which holds the operator's AWS calls", c.script, s)
+			}
 		}
 	}
 }
@@ -430,7 +447,7 @@ func (s *confidentialStandIn) attest(t *testing.T, id string, g *confidentialGue
 		agent = "sha256:" + strings.Repeat("4", 64)
 	}
 	texts := map[string]string{
-		"16": "aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + agent,
+		"16": "aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + agent + " cmd=image env=none",
 		"17": "aerolvm-profile/1 name=open",
 		"18": "aerolvm-sandbox/1 id=" + id + " owner=" + owner,
 	}
@@ -671,7 +688,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
 			}
-			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + standInAgent)[:24]) {
+			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + standInAgent + " cmd=image env=none")[:24]) {
 				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
 			}
 		})

@@ -60,6 +60,26 @@ var toolboxProfile = strings.TrimSpace(os.Getenv(toolboxProfileEnv))
 
 func confidentialGuest() bool { return toolboxProfile != "" }
 
+// agentSettingsFromInit reports a confidential guest's agent (getenv's
+// measured profile is set). Its settings come from its measured init
+// alone, which never passes an image's SB_ or AEROLVM_ names
+// (cmd/aerolvm-guest-init reservedEnv), and it starts the program BOOT
+// measured at once. So it never starts parked, in pod mode or as an
+// export helper, whatever its environment says.
+func agentSettingsFromInit(getenv func(string) string) bool {
+	return strings.TrimSpace(getenv(toolboxProfileEnv)) != ""
+}
+
+// parkedRequested reports whether the agent starts parked: a warm-pool
+// container (SB_POOL_PARKED) or a pod waiting for its worker. Never on a
+// confidential guest (agentSettingsFromInit; pod mode is refused there).
+func parkedRequested(getenv func(string) string, pod *podModeConfig) bool {
+	if agentSettingsFromInit(getenv) {
+		return false
+	}
+	return strings.TrimSpace(getenv("SB_POOL_PARKED")) == "1" || pod != nil
+}
+
 // sealedRoute reports whether a sealed agent serves r: see above. Every
 // other route answers 403.
 func sealedRoute(r *http.Request) bool {
