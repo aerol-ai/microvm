@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"context"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,7 +22,9 @@ import (
 // sandboxd. Node ID, name and role come from the pod's env; the name it
 // advertises from its setup command, which internal/nodejoin's
 // addressSettings turns into its API URL and data-plane host; its internal
-// URL from the pod IP.
+// URL from the pod IP. A server's internal URL and Raft address are its
+// advertised name too, at the ports internal/nodejoin's addressSettings
+// writes.
 func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 	c := testCluster()
 	c.Spec.Edge.Domain = "sandboxes.example.com"
@@ -30,6 +34,7 @@ func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 	}{
 		{TemplateGateway, StampInput{Node: node("prod-gateway-k2m4q", v1.RoleGateway, "", "z-b"), Namespace: testNS}},
 		{TemplateWorker, StampInput{Node: node("prod-general-abcde", v1.RoleWorker, "general", "z-c"), Namespace: testWorkerNS, Pool: &c.Spec.WorkerPools[0]}},
+		{TemplateServer, StampInput{Node: node("prod-server-2", v1.RoleServer, "", "z-c"), Namespace: testNS, PVC: "data-prod-server-2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.in.Node.Spec.Role, func(t *testing.T) {
@@ -58,6 +63,13 @@ func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 				NodeID: get("SB_NODE_ID"), NodeName: get("SB_NODE_NAME"), Role: get("SB_NODE_ROLE"),
 				APIURL: "http://" + net.JoinHostPort(adv, get("SB_API_PORT")), DataPlaneHost: adv,
 				InternalURL: get("SB_CLUSTER_INTERNAL_ADVERTISE"), PublicHost: c.Spec.Edge.Domain,
+			}
+			if in.Node.Spec.Role == v1.RoleServer {
+				if want.InternalURL != "" {
+					t.Fatalf("a server pod sets SB_CLUSTER_INTERNAL_ADVERTISE=%s; the record expects its name", want.InternalURL)
+				}
+				want.InternalURL = "https://" + net.JoinHostPort(adv, "7002")
+				want.RaftAddr = net.JoinHostPort(adv, "7000")
 			}
 			got := NodeRecord(c, in.Node.Spec.Role, in.Node.Name, in.Namespace)
 			if got.BuildVersion != c.Spec.Version+strings.Repeat("x", recordVersionRoom-len(c.Spec.Version)) || got.PATScope != "host" ||
@@ -113,10 +125,25 @@ func chartNames(t *testing.T) (cluster, workerNS, pool string) {
 // record(name) is the record that name gives.
 func longest(t *testing.T, prefix string, max int, record func(string) gossipwire.NodeMeta) string {
 	t.Helper()
+	return longestBy(t, prefix, max, func(name string) bool { return len(gossipwire.Encode(record(name))) <= gossipwire.MaxSize })
+}
+
+// serverKeepsInternalURL: what gossip sends for c's last server, its
+// record whole or cut down by the real rule, still holds its internal URL.
+func serverKeepsInternalURL(c *v1.AerolCluster) bool {
+	rec := NodeRecord(c, v1.RoleServer, ServerName(c.Name, int(c.Spec.Servers.Count)-1), c.Namespace)
+	_, dropped := gossipwire.Fit(rec, gossipwire.MaxSize)
+	return !slices.Contains(dropped, "internal_url")
+}
+
+// longestBy is the longest name of the form prefix+"n..." that fits says
+// fits.
+func longestBy(t *testing.T, prefix string, max int, fits func(string) bool) string {
+	t.Helper()
 	best := ""
 	for n := 1; len(prefix)+n <= max; n++ {
 		name := prefix + strings.Repeat("n", n)
-		if len(gossipwire.Encode(record(name))) > gossipwire.MaxSize {
+		if !fits(name) {
 			break
 		}
 		best = name
@@ -168,11 +195,19 @@ func TestRefuseLongNames(t *testing.T) {
 	}
 	ns := longest(t, workerNS+"-", 63, func(ns string) gossipwire.NodeMeta { return worker(cluster, pool, ns) })
 	longPool := longest(t, pool+"-", 40, func(p string) gossipwire.NodeMeta { return worker(cluster, p, workerNS) })
-	longCluster := longest(t, cluster+"-", 253, func(name string) gossipwire.NodeMeta {
+	// The cluster name binds a gateway (whole record) and a server (its
+	// first cut-down copy), both in the release namespace; the shorter
+	// bound wins.
+	gatewayCluster := longest(t, cluster+"-", 253, func(name string) gossipwire.NodeMeta {
 		return NodeRecord(withNames(name, "a", domain), v1.RoleGateway, GatewayName(name, "xxxxx"), testNS)
 	})
-	t.Logf("longest from the chart's names, with a %d-character edge.domain: worker namespace %d characters, pool %d, cluster name %d",
-		len(domain), len(ns), len(longPool), len(longCluster))
+	serverCluster := longestBy(t, cluster+"-", 253, func(name string) bool { return serverKeepsInternalURL(withNames(name, "a", domain)) })
+	longCluster, clusterBinds := gatewayCluster, "a gateway would gossip"
+	if len(serverCluster) < len(gatewayCluster) {
+		longCluster, clusterBinds = serverCluster, "a server would gossip"
+	}
+	t.Logf("longest from the chart's names, with a %d-character edge.domain: worker namespace %d characters, pool %d, cluster name %d (gateways %d, servers %d)",
+		len(domain), len(ns), len(longPool), len(longCluster), len(gatewayCluster), len(serverCluster))
 	cases := []struct {
 		name                    string
 		cluster, pool, workerNS string
@@ -184,7 +219,7 @@ func TestRefuseLongNames(t *testing.T) {
 		{name: "a pool one character longer", cluster: cluster, pool: longPool + "n", workerNS: workerNS,
 			want: "the pool name (" + strconv.Itoa(len(longPool)+1) + ")"},
 		{name: "the longest cluster name", cluster: longCluster, pool: "a", workerNS: "w"},
-		{name: "a cluster name one character longer", cluster: longCluster + "n", pool: "a", workerNS: "w", want: "a gateway would gossip"},
+		{name: "a cluster name one character longer", cluster: longCluster + "n", pool: "a", workerNS: "w", want: clusterBinds},
 		{name: "no worker namespace: the workers run beside the gateways", cluster: cluster, pool: pool},
 	}
 	for _, tc := range cases {
@@ -196,7 +231,13 @@ func TestRefuseLongNames(t *testing.T) {
 			if (why == "") != (tc.want == "") || !strings.Contains(why, tc.want) {
 				t.Fatalf("RefuseLongNames = %q, want %q", why, tc.want)
 			}
-			if why != "" && (!strings.Contains(why, "512-byte limit") || !strings.Contains(why, "edge.domain (35)")) {
+			// A server's first cut-down copy has no public host, so the
+			// domain is not what to shorten there.
+			shorten := "edge.domain (35)"
+			if strings.Contains(why, "a server") {
+				shorten = "internal URL"
+			}
+			if why != "" && (!strings.Contains(why, "512-byte limit") || !strings.Contains(why, shorten)) {
 				t.Fatalf("the refusal must name the limit and what to shorten: %s", why)
 			}
 		})
@@ -213,6 +254,59 @@ func TestRefuseLongNames(t *testing.T) {
 	if why := RefuseLongNames(withNames(longCluster+strings.Repeat("n", 80), "a", ""), ""); !strings.Contains(why, "or namespace "+testNS) ||
 		strings.Contains(why, "edge.domain") {
 		t.Fatalf("without a domain: %s", why)
+	}
+}
+
+// TestRefuseLongServerNames: a server's name is in its record four times,
+// so its whole record is cut long before a gateway's. That alone is not
+// refused: its first cut-down copy loses only the display name. It is
+// refused once that copy does not fit either, which would lose its
+// internal URL. The bound is found with the real record builder and the
+// real cut-down rule (gossipwire.Fit).
+func TestRefuseLongServerNames(t *testing.T) {
+	cluster, _, _ := chartNames(t)
+	rec := NodeRecord(withNames(cluster, "a", ""), v1.RoleServer, ServerName(cluster, 2), testNS)
+	if t.Logf("chart names, server: %d bytes", len(gossipwire.Encode(rec))); len(gossipwire.Encode(rec)) > gossipwire.MaxSize {
+		t.Fatalf("the chart's server record is cut: %d bytes", len(gossipwire.Encode(rec)))
+	}
+	long := longestBy(t, cluster+"-", 253, func(name string) bool { return serverKeepsInternalURL(withNames(name, "a", "")) })
+	gateway := longest(t, cluster+"-", 253, func(name string) gossipwire.NodeMeta {
+		return NodeRecord(withNames(name, "a", ""), v1.RoleGateway, GatewayName(name, "xxxxx"), testNS)
+	})
+	t.Logf("in namespace %s with no edge domain: servers allow a cluster name of %d characters, gateways %d", testNS, len(long), len(gateway))
+	if len(long) >= len(gateway) {
+		t.Fatalf("servers should bind first here: servers %d, gateways %d", len(long), len(gateway))
+	}
+	// At the bound the whole record is cut, but what gossip sends keeps
+	// the internal URL, and nothing is refused.
+	c := withNames(long, "a", "")
+	rec = NodeRecord(c, v1.RoleServer, ServerName(long, 2), testNS)
+	sent, dropped := gossipwire.Fit(rec, gossipwire.MaxSize)
+	t.Logf("at the bound: %d bytes whole, %d bytes sent without %v", len(gossipwire.Encode(rec)), len(sent), dropped)
+	if len(gossipwire.Encode(rec)) <= gossipwire.MaxSize || !slices.Equal(dropped, []string{"node_name"}) {
+		t.Fatalf("at the bound: %d bytes, cut-down drops %v", len(gossipwire.Encode(rec)), dropped)
+	}
+	if why := RefuseLongNames(c, ""); why != "" {
+		t.Fatalf("a server whose cut-down copy fits is refused: %s", why)
+	}
+	// One character more: the cut-down copy loses the internal URL.
+	why := RefuseLongNames(withNames(long+"n", "a", ""), "")
+	t.Log(why)
+	for _, want := range []string{"a server would gossip", "512-byte limit", "internal URL",
+		"the cluster name (" + strconv.Itoa(len(long)+1) + " characters)", "namespace " + testNS + " (" + strconv.Itoa(len(testNS)) + ")"} {
+		if !strings.Contains(why, want) {
+			t.Fatalf("refusal %q lacks %q", why, want)
+		}
+	}
+	if strings.Contains(why, "edge.domain") {
+		t.Fatalf("a server's cut-down copy has no public host; the domain is not what to shorten: %s", why)
+	}
+	// Five servers: the last name is as long (one digit), so the bound is
+	// the same.
+	five := withNames(long, "a", "")
+	five.Spec.Servers.Count = 5
+	if why := RefuseLongNames(five, ""); why != "" {
+		t.Fatalf("five servers at the bound: %s", why)
 	}
 }
 
@@ -237,5 +331,36 @@ func TestNewClusterWithLongNamesIsRefused(t *testing.T) {
 	}
 	if nodes := nodesByRole(t, cl); len(nodes[v1.RoleServer]) == 0 {
 		t.Fatalf("a started cluster stopped making nodes: %v", nodes)
+	}
+
+	// Nodes but no Bootstrapped condition: a status lost in a restore, or
+	// servers made before server 0 answered. Something runs, so the names
+	// are not refused and the reconcile goes on.
+	server := node(ServerName("prod", 0), v1.RoleServer, "", "z-a")
+	server.Labels = map[string]string{LabelCluster: "prod"}
+	r, _, cl = clusterRig(t, long(), templates(t), server)
+	got = reconcileCluster(t, r)
+	if meta.FindStatusCondition(got.Status.Conditions, CondRefused) != nil || got.Status.Phase == "Refused" {
+		t.Fatalf("a cluster with nodes was refused for its names: %+v", got.Status)
+	}
+	if nodes := nodesByRole(t, cl); len(nodes[v1.RoleServer]) != 1 {
+		t.Fatalf("servers = %v", nodes[v1.RoleServer])
+	}
+
+	// Refused, then fixed (a shorter domain): the next pass clears it.
+	r, _, cl = clusterRig(t, long(), templates(t))
+	if got := reconcileCluster(t, r); got.Status.Phase != "Refused" {
+		t.Fatalf("status = %+v", got.Status)
+	}
+	got.Spec.Edge.Domain = "sandboxes.example.com"
+	if err := cl.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	got = reconcileCluster(t, r)
+	if meta.FindStatusCondition(got.Status.Conditions, CondRefused) != nil || got.Status.Phase == "Refused" {
+		t.Fatalf("still refused after the fix: %+v", got.Status)
+	}
+	if nodes := nodesByRole(t, cl); len(nodes[v1.RoleServer]) == 0 {
+		t.Fatalf("the fixed cluster made no servers: %v", nodes)
 	}
 }

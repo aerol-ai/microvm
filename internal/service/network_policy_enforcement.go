@@ -28,9 +28,15 @@ var ErrNetworkPolicyUnenforced = errors.New("network policy refused: the host fi
 type unenforcedPolicyError struct {
 	runtime string
 	fields  []string
+	// reason replaces the host-firewall text for a runtime whose rules
+	// are not host firewall rules (runtime.NetRulesExplainer: pod mode).
+	reason string
 }
 
 func (e *unenforcedPolicyError) Error() string {
+	if e.reason != "" {
+		return fmt.Sprintf("%s refused: %s", strings.Join(e.fields, ", "), e.reason)
+	}
 	return fmt.Sprintf("%s refused: runtime %q enforces it with the host firewall, which is off on this node "+
 		"(SB_ENABLE_NETWORK_RULES=false, or not a Linux host). Turn on SB_ENABLE_NETWORK_RULES on a Linux host; "+
 		"for local development only, SB_ALLOW_UNENFORCED_NETWORK_POLICY=true accepts it unenforced",
@@ -102,7 +108,11 @@ func (s *Service) requireNetRules(rt runtime.Runtime, runtimeName string, fields
 	if s.cfg.AllowUnenforcedNetworkPolicy {
 		return true, nil
 	}
-	return false, &unenforcedPolicyError{runtime: runtimeName, fields: fields}
+	e := &unenforcedPolicyError{runtime: runtimeName, fields: fields}
+	if x, ok := rt.(runtime.NetRulesExplainer); ok {
+		e.reason = x.NetRulesOffReason()
+	}
+	return false, e
 }
 
 // warnUnenforced is the per-sandbox warning for a policy accepted under the

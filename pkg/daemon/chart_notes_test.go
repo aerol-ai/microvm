@@ -45,9 +45,8 @@ func renderNotes(t *testing.T, helm string, args ...string) string {
 
 // TestChartNotesMatchTheInstallMode: the notes a pod-mode cluster install
 // prints say every AerolVM namespace enforces restricted (no privileged
-// worker), and leave out aerolvm k8s verify, which checks the default
-// install's privileged worker namespace. The default cluster install keeps
-// both.
+// worker), and give the aerolvm k8s verify command, which checks pod mode's
+// own walls there (M4 PR 12). The default cluster install keeps its text.
 func TestChartNotesMatchTheInstallMode(t *testing.T) {
 	helm := chartHelm(t)
 	pod := renderNotes(t, helm, podClusterFlags...)
@@ -55,13 +54,14 @@ func TestChartNotesMatchTheInstallMode(t *testing.T) {
 		"This namespace and aerolvm-workers must enforce restricted Pod Security",
 		"no AerolVM pod runs\nprivileged",
 		"Sandbox pods run in aerolvm-sandboxes, which enforces baseline.",
-		"does not cover pod mode yet",
+		"aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers",
+		"section 12 for pod mode",
 	} {
 		if !strings.Contains(pod, want) {
 			t.Errorf("pod-mode cluster notes lack %q:\n%s", want, pod)
 		}
 	}
-	for _, bad := range []string{"run privileged in", "aerolvm k8s verify --namespace"} {
+	for _, bad := range []string{"run privileged in", "does not cover pod mode"} {
 		if strings.Contains(pod, bad) {
 			t.Errorf("pod-mode cluster notes say %q:\n%s", bad, pod)
 		}
@@ -78,7 +78,8 @@ func TestChartNotesMatchTheInstallMode(t *testing.T) {
 	// with sandboxd (both run its image), never sandboxd alone.
 	single := renderNotes(t, helm, "--set", "install.mode=pod", "--set", "podMode.networkPolicyEnforced=true")
 	if !strings.Contains(single, "(pod mode)") || strings.Contains(single, "privileged") ||
-		!strings.Contains(single, "set image pod/t-0 agent=<image> egress=<image>") {
+		!strings.Contains(single, "set image pod/t-0 agent=<image> egress=<image>") ||
+		!strings.Contains(single, "aerolvm k8s verify --namespace ") {
 		t.Errorf("single-mode pod-mode notes:\n%s", single)
 	}
 }

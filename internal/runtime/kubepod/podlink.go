@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/podtrust"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/version"
 	"github.com/aerol-ai/microvm/pkg/readyproto"
 	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
@@ -283,7 +285,30 @@ func (d *Driver) adopt(ctx context.Context, l *podLink, sandboxID, token string,
 	if ack.SandboxID != sandboxID || ack.Token != token || !readyproto.EnvDigestMatches(frame.Nonce, env, ack.EnvDigest) {
 		return fmt.Errorf("%w: sandbox %s: the ack does not match the adopt", ErrAdoptRefused, sandboxID)
 	}
+	d.noteToolboxVersion(sandboxID, ack.AgentVersion)
 	return nil
+}
+
+// toolboxVersionMismatch counts adopts whose toolboxd is another version
+// than this worker: a pod made before an upgrade reached the toolbox
+// image (a parked pod, or a configured image that does not follow the
+// worker), or a podMode.toolbox.image of another release.
+var toolboxVersionMismatch = expvar.NewInt("aerolvm_kubepod_toolbox_version_mismatch_total")
+
+// noteToolboxVersion makes a toolboxd of another version than this worker
+// visible: counted at each adopt, logged once per version. It refuses
+// nothing: the adopt protocol is the same across releases, and an older
+// toolboxd still serves its sandbox.
+func (d *Driver) noteToolboxVersion(sandboxID, got string) {
+	if got == version.Version {
+		return
+	}
+	toolboxVersionMismatch.Add(1)
+	if _, seen := d.toolboxVersions.LoadOrStore(got, true); seen {
+		return
+	}
+	d.logger.Warn("kubepod: a sandbox pod's toolboxd is another version than this worker",
+		"sandbox_id", sandboxID, "toolboxd_version", got, "worker_version", version.Version, "toolbox_image", d.cfg.ToolboxImage)
 }
 
 // ToolboxEndpoint is how the rest of the worker reaches a pod-mode

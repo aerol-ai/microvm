@@ -5,6 +5,8 @@
 # balancers), and 30 and 60 minutes later (the cluster, once its node groups
 # are gone). eks-bank.sh scale adds a fourth, one-time schedule of its own
 # for the 60-worker time box (phase scale-cap). Only with var.teardown_at.
+# With var.auto_mode the compute phase deletes the cluster too: EKS owns an
+# Auto Mode cluster's machines, and deleting the cluster is what ends them.
 
 locals {
   teardown = var.teardown_at != ""
@@ -129,6 +131,9 @@ resource "aws_lambda_function" "teardown" {
       # This run's TTL: what it ends must carry it too, so an older run's
       # leftovers of the same name are not this run's to touch.
       TTL = var.ttl
+      # An Auto Mode run has no node group, and only deleting the cluster
+      # ends its machines (EKS owns them): its compute phase does that.
+      AUTO_MODE = var.auto_mode ? "1" : ""
     }
   }
 }

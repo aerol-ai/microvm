@@ -141,6 +141,16 @@ type NetRulesReporter interface {
 	NetRulesEnabled() bool
 }
 
+// NetRulesExplainer is a NetRulesReporter whose rules are not host firewall
+// rules: pod mode's sandbox pods, held by the egress gateway behind the
+// sandbox namespace's NetworkPolicy. While NetRulesEnabled is false,
+// NetRulesOffReason says what is missing and how to turn it on, in place
+// of the refusal's host-firewall text, which would send the operator to a
+// setting the worker does not have.
+type NetRulesExplainer interface {
+	NetRulesOffReason() string
+}
+
 // EgressFloorSetter is implemented by container runtimes that can install
 // the operator's node-wide deny floor for every sandbox on their bridge
 // (plans/egress-domain-filtering.md §5.10 PC-2). It works without the

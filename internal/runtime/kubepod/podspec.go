@@ -41,6 +41,13 @@ const (
 	// its pool name: which sandbox it serves is this worker's own record
 	// (its kept spec), and the sandbox's container_id names the pod.
 	LabelWarmPool = "aerolvm.io/warm-pool"
+	// AnnotationDoNotDisrupt keeps Karpenter from taking a sandbox pod's
+	// machine away to save cost (consolidation, drift): a sandbox pod is
+	// not made again elsewhere, so its eviction ends the sandbox. It does
+	// not stop a spot interruption, a machine failure, or a forced drain.
+	// Parked pods carry it too: a claim writes nothing to Kubernetes, so a
+	// claimed pod keeps what it was made with.
+	AnnotationDoNotDisrupt = "karpenter.sh/do-not-disrupt"
 
 	componentSandbox = "sandbox"
 	managedByWorker  = "aerolvm-worker"
@@ -237,7 +244,7 @@ func (d *Driver) render(req models.CreateSandboxRequest, sandboxID, name string)
 		// lease its worker renews runs out.
 		env = append(env, EnvVar{Name: podtrust.LeaseEnv, Value: strconv.FormatInt(d.cfg.Lease.Milliseconds(), 10)})
 	}
-	annotations := map[string]string{AnnotationRuntime: runtimeName}
+	annotations := map[string]string{AnnotationRuntime: runtimeName, AnnotationDoNotDisrupt: "true"}
 	labels := map[string]string{
 		LabelName:      "aerolvm",
 		LabelComponent: componentSandbox,
@@ -282,6 +289,8 @@ func (d *Driver) render(req models.CreateSandboxRequest, sandboxID, name string)
 			AutomountServiceAccountToken:  boolPtr(false),
 			EnableServiceLinks:            boolPtr(false),
 			TerminationGracePeriodSeconds: int64Ptr(int64(d.cfg.StopGrace.Seconds())),
+			NodeSelector:                  d.cfg.NodeSelector,
+			Tolerations:                   d.cfg.Tolerations,
 			SecurityContext: &PodSecurityContext{
 				SeccompProfile: &SeccompProfile{Type: "RuntimeDefault"},
 			},

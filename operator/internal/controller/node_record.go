@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/gossipwire"
@@ -17,14 +18,16 @@ import (
 // is in its record twice (API URL and data-plane host), so its names fill
 // most of it. Names whose gateway or worker record would not fit whole are
 // refused when a cluster is created: by the webhook, and by the cluster
-// controller until the first server starts. A running cluster's names are
-// never refused, so an upgrade never stops on them.
+// controller while the cluster has no nodes yet. A cluster with nodes is
+// never refused for its names, so an upgrade never stops on them.
 //
-// Servers are not checked here. Their addresses were names already, with
-// each name in the record four times, so a whole-record check would refuse
-// clusters that start today. Their first cut-down copy loses only the
-// display name (on Kubernetes, the node ID again) and the public host
-// (servers take no ingress).
+// A server's name is in its record four times (API URL, data-plane host,
+// Raft address and internal URL), so servers get a looser check: a
+// whole-record check would refuse clusters that start today. Losing the
+// first cut-down's fields costs a server nothing (the display name is the
+// node ID again on Kubernetes, and servers take no ingress), but losing
+// its internal URL stops other nodes forwarding to it. So server names are
+// refused only when even the first cut-down copy does not fit.
 
 // The values a node puts in its record that the cluster's spec does not
 // fix, each at its largest, so names that pass fit on every node.
@@ -44,31 +47,48 @@ const (
 	recordArch = "arm64"
 )
 
-// NodeRecord is the largest record a gateway or worker named name sends
-// from a pod in namespace: its addresses as Stamp and the setup script
-// give them, and the largest values above for the rest. Host PAT scope and
-// the restart notice are counted too: any node may send them.
+// NodeRecord is the largest record a node named name sends from a pod in
+// namespace: its addresses as Stamp and the setup script give them, and the
+// largest values above for the rest. Host PAT scope and the restart notice
+// are counted too: any node may send them. A server's internal URL and Raft
+// address are its name; a gateway's or worker's internal URL is its pod IP,
+// and it has no Raft address.
 func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.NodeMeta {
 	host := nodeDNS(name, roleService(role, c.Name), namespace)
 	version := c.Spec.Version
 	if len(version) < recordVersionRoom {
 		version += strings.Repeat("x", recordVersionRoom-len(version))
 	}
-	return gossipwire.NodeMeta{
+	m := gossipwire.NodeMeta{
 		NodeID: name, NodeName: name, Role: sandboxdRole(role),
 		APIURL: fmt.Sprintf("http://%s:%d", host, APIPort), DataPlaneHost: host,
 		InternalURL: fmt.Sprintf("https://%s:%d", recordPodIP, InternalPort),
 		PublicHost:  c.Spec.Edge.Domain, FSMOpsVersion: recordFSMOps, PATScope: "host",
 		BuildVersion: version, Arch: recordArch, Restarting: true,
 	}
+	if role == v1.RoleServer {
+		m.InternalURL = fmt.Sprintf("https://%s:%d", host, InternalPort)
+		m.RaftAddr = fmt.Sprintf("%s:%d", host, RaftPort)
+	}
+	return m
 }
 
-// RefuseLongNames says why a gateway or a worker of c would gossip a
-// record over the limit, or "". Workers run in workerNamespace (empty:
-// beside the servers).
+// RefuseLongNames says why a node of c would gossip a record over the
+// limit, or "": a gateway or worker whose record would not fit whole, or a
+// server whose first cut-down copy would not fit either. Workers run in
+// workerNamespace (empty: beside the servers).
 func RefuseLongNames(c *v1.AerolCluster, workerNamespace string) string {
 	if workerNamespace == "" {
 		workerNamespace = c.Namespace
+	}
+	// The last server's name is the longest: its index has the most digits.
+	last := ServerName(c.Name, max(int(c.Spec.Servers.Count)-1, 0))
+	rec := NodeRecord(c, v1.RoleServer, last, c.Namespace)
+	if _, dropped := gossipwire.Fit(rec, gossipwire.MaxSize); slices.Contains(dropped, "internal_url") {
+		return fmt.Sprintf("names too long: a server would gossip a %d-byte node record, and even its cut-down copy is over "+
+			"the %d-byte limit, so other nodes would lose the internal URL they forward requests to it over. "+
+			"Shorten the cluster name (%d characters) or namespace %s (%d)",
+			len(gossipwire.Encode(rec)), gossipwire.MaxSize, len(c.Name), c.Namespace, len(c.Namespace))
 	}
 	suffix := strings.Repeat("x", nameSuffix)
 	type node struct{ what, role, name, namespace, pool string }

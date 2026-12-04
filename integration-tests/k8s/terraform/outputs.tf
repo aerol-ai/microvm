@@ -43,3 +43,14 @@ output "teardown_lambda_arn" {
 output "scheduler_role_arn" {
   value = local.teardown ? aws_iam_role.scheduler[0].arn : ""
 }
+
+# The run's NodeClass (m4/nodes.yaml) picks its subnets and security group by
+# these ids. EKS's cluster security group lets machines and the control plane
+# talk, as it does for a node group.
+output "subnet_ids" {
+  value = aws_subnet.public[*].id
+}
+
+output "cluster_security_group_id" {
+  value = aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
+}
