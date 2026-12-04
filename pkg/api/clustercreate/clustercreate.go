@@ -278,6 +278,13 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			return Decision{}, false
 		}
 	}
+	// A command a KVM Firecracker VM cannot carry is refused before the
+	// reservation and the forward, not by the target's driver after them.
+	// An empty runtime is the target's default, checked there.
+	if err := models.ValidateFirecrackerCommand(req.Runtime, req.TemplateID, req.ContainerCommand); err != nil {
+		writeMsg(w, http.StatusBadRequest, err.Error())
+		return Decision{}, false
+	}
 	// Publish the normalized spec on the wire before any forward so the
 	// target acts on the same request the router placed.
 	if opts.SyncBody {
@@ -1098,6 +1105,9 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	out.NeedsEgressGateway = models.RuntimeUsesEgressGateway(runtimeName) &&
 		egresspolicy.NeedsGatewayWith(req.NetworkAllowOut, req.NetworkDenyOut, req.NetworkBlockAll,
 			req.NetworkEgressMode == models.NetworkEgressModeLearn, len(req.EgressProfiles))
+	// A KMS create on a confidential node gets STS and KMS names in its
+	// policy there, which only the gateway enforces.
+	out.NeedsEgressGatewayIfConfidential = models.IsFirecracker(runtimeName) && models.ConfidentialKMSNeedsGateway(&req)
 	// WASM and isolate filter in their own mediators, which an older peer
 	// lacks: it would store the policy and ignore it (review finding 10).
 	out.NeedsMediatedEgress = models.RuntimeMediatesEgress(runtimeName) && models.CreateHasEgress(&req)

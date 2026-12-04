@@ -929,6 +929,93 @@ func TestCapacityRequestFromSpecEgressGateway(t *testing.T) {
 	}
 }
 
+// A KMS create (Firecracker, an AWS role, a policy that restricts egress)
+// needs the egress gateway on a node that runs confidential guests: that
+// node adds the STS and KMS names its guest calls at boot to the policy,
+// and only the gateway enforces names (review P3). Placement sends it to
+// such a node only when its gateway is ready, a recreate or a disk move
+// too; a node that is not confidential adds no names, so it is not held to
+// that. With no restriction, or in learn mode, nothing is added.
+func TestPlacementKMSCreateNeedsTheGatewayOnConfidentialNodes(t *testing.T) {
+	role := &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}
+	nitro := func(edit func(*models.CreateSandboxRequest)) *models.CreateSandboxRequest {
+		spec := &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 100, Identity: role, NetworkBlockAll: true}
+		if edit != nil {
+			edit(spec)
+		}
+		return spec
+	}
+	for _, tc := range []struct {
+		name string
+		spec *models.CreateSandboxRequest
+		want bool
+	}{
+		{"block-all", nitro(nil), true},
+		{"a CIDR allow list", nitro(func(s *models.CreateSandboxRequest) {
+			s.NetworkBlockAll, s.NetworkAllowOut = false, []string{"10.0.0.0/8"}
+		}), true},
+		{"a deny list (the private-range default)", nitro(func(s *models.CreateSandboxRequest) {
+			s.NetworkBlockAll, s.NetworkDenyOut = false, []string{"10.0.0.0/8"}
+		}), true},
+		{"profiles", nitro(func(s *models.CreateSandboxRequest) { s.NetworkBlockAll, s.EgressProfiles = false, []string{"web"} }), true},
+		{"no restriction", nitro(func(s *models.CreateSandboxRequest) { s.NetworkBlockAll = false }), false},
+		{"learn mode", nitro(func(s *models.CreateSandboxRequest) { s.NetworkEgressMode = models.NetworkEgressModeLearn }), false},
+		{"no AWS role", nitro(func(s *models.CreateSandboxRequest) { s.Identity = nil }), false},
+		{"docker", nitro(func(s *models.CreateSandboxRequest) { s.Runtime = models.RuntimeDocker }), false},
+	} {
+		if got := capacityRequestFromSpec(tc.spec).NeedsEgressGatewayIfConfidential; got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	cluster := func(workers ...Member) *Cluster {
+		members := append([]Member{{NodeID: "server-a", APIURL: "http://server-a", Alive: true, Role: config.NodeRoleServer}}, workers...)
+		index := newGossipMemberIndex()
+		index.replace(members)
+		return &Cluster{nodeID: "server-a", apiURL: "http://server-a", fsm: newPlacementFSM(), gossip: &gossipNode{memberIndex: index}}
+	}
+	worker := func(id string, confidential, gateway bool) Member {
+		m := heteroWorker(id, []string{models.RuntimeFirecrackerNitro})
+		m.Capacity.ConfidentialGuests, m.Capacity.EgressGatewayReady = confidential, gateway
+		return m
+	}
+	req := capacityRequestFromSpec(nitro(nil))
+	c := cluster(worker("conf-no-gw", true, false), worker("conf-gw", true, true))
+	for i := 0; i < 100; i++ {
+		target, err := c.SelectPlacement(req)
+		if err != nil || target.NodeID != "conf-gw" {
+			t.Fatalf("iter %d: %+v %v, want conf-gw", i, target, err)
+		}
+	}
+	if _, err := cluster(worker("conf-no-gw", true, false)).SelectPlacement(req); !errors.Is(err, ErrNoEgressGatewayTarget) {
+		t.Fatalf("no confidential node with a gateway: %v", err)
+	}
+	if target, err := cluster(worker("plain", false, false)).SelectPlacement(req); err != nil || target.NodeID != "plain" {
+		t.Fatalf("a node that is not confidential: %+v %v", target, err)
+	}
+	// A recreate's or a move's full scan holds to the same rule.
+	p := Placement{SandboxID: "sb", Spec: nitro(nil), Confidential: true}
+	any := func(Member) bool { return true }
+	for i := 0; i < 20; i++ {
+		target, err := c.selectRecreationTargetWhere(p, "", any)
+		if err != nil || target.NodeID != "conf-gw" {
+			t.Fatalf("recreate iter %d: %+v %v, want conf-gw", i, target, err)
+		}
+	}
+	if _, err := cluster(worker("conf-no-gw", true, false)).selectRecreationTargetWhere(p, "", any); !errors.Is(err, ErrNoReassignTarget) {
+		t.Fatalf("a recreate with no confidential node with a gateway: %v", err)
+	}
+	// And a hostname-filtered sandbox's, which the scan used to miss.
+	gw := Placement{SandboxID: "sb-gw", Spec: &models.CreateSandboxRequest{CPU: 1, MemoryMB: 100, NetworkAllowOut: []string{"pypi.org"}}}
+	ready := egressPlacementCluster(map[string]bool{"worker-b": true})
+	for i := 0; i < 20; i++ {
+		target, err := ready.selectRecreationTargetWhere(gw, "", any)
+		if err != nil || target.NodeID != "worker-b" {
+			t.Fatalf("hostname recreate iter %d: %+v %v, want worker-b", i, target, err)
+		}
+	}
+}
+
 // TestMediatedEgressPlacement (review finding 10): a WASM or isolate create
 // that sets an egress field, and its recreate, lands only on a peer whose
 // mediators enforce egress policies; an older peer (no MediatedEgress)

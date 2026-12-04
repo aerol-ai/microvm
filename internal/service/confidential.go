@@ -56,10 +56,21 @@ import (
 // Start, Resume, the stop timers, serverless, restart_on_failure, the idle
 // stop and a fleet suspend all work as on any Nitro sandbox. Pause is
 // still refused: its callers expect the memory kept, and a confidential
-// VM's memory cannot be saved. On both kinds of node a decommission does
-// not move one: no path moves a Firecracker disk to another node yet (when
-// one does, the stopped folder's manifest, wrapped key included, goes with
-// the disk).
+// VM's memory cannot be saved.
+//
+// Moves follow the disk key too. Without KMS a decommission neither moves
+// nor stops one: its disk could not be opened again anywhere. With KMS a
+// decommission moves it by its disk (snapshot_move.go; the Firecracker
+// driver's nitro_move.go): the source stops it, the target pulls the
+// stopped folder (the manifest with the wrapped key, and the encrypted
+// disk; never memory), and the start there goes through the same
+// attestation, server release and KMS unwrap as any start. Only once
+// servers sign and a server recorded the sandbox as confidential
+// (confidentialMoveRefusal): the target's release must read the server's
+// record, never a row the source sent. One the move cannot take is
+// stopped at the decommission's deadline, as any sandbox that can stop.
+// It is never rebuilt on another node from its image (a recreate move):
+// that would give it a new, empty disk.
 
 // ErrConfidentialRefused is a create or a policy change that would hand a
 // confidential sandbox a secret through the host in the clear (409,
@@ -168,10 +179,58 @@ func refuseConfidentialLifecycle(l *models.Lifecycle) error {
 	return fmt.Errorf("%w: %s: it cannot stop or start yet, since its disk's key lives only in the guest; destroy timers work", ErrConfidentialRefused, what)
 }
 
-// errConfidentialNotMovable answers a decommission's move of a confidential
-// sandbox: a refusal for good (runtime.ErrNotMovable), so the leader stops
-// asking at once instead of retrying it, with a target pre-pull, every pass.
-var errConfidentialNotMovable = runtime.NotMovable("a confidential sandbox cannot move: its disk stays on this node, and nothing moves a Firecracker disk yet")
+// errConfidentialNotMovable answers a decommission's move or stop of a
+// confidential sandbox whose disk key lives only in its guest: a refusal
+// for good (runtime.ErrNotMovable), so the leader stops asking at once
+// instead of retrying it, with a target pre-pull, every pass.
+var errConfidentialNotMovable = runtime.NotMovable("a confidential sandbox whose disk key lives only in its guest cannot move or stop: its disk could not be opened again anywhere")
+
+// errConfidentialNotRebuilt answers a recreate move of a confidential
+// sandbox (failover.policy=recreate): the target would build it again from
+// its image, with a new, empty disk. Its disk moves only by a disk move.
+var errConfidentialNotRebuilt = runtime.NotMovable("a confidential sandbox is not rebuilt on another node: that would give it a new, empty disk; without failover.policy=recreate it moves with its disk")
+
+// errConfidentialMoveNoRecord answers a disk move of a confidential
+// sandbox that the control plane cannot vouch for: no server's
+// confidential record, or servers do not sign yet. Its start on the target
+// would then trust a row the source sent. A refusal for good: the record
+// is set at create or never, and turning server signing on is the
+// operator's step; the leader asks again in a later decommission.
+var errConfidentialMoveNoRecord = runtime.NotMovable("a confidential sandbox moves only once servers sign tokens and a server recorded it as confidential at create: the target's release must read that record, not a row the source sends")
+
+// confidentialMoveRefusal is why a confidential sandbox's disk may not
+// move off or onto this node, or nil: servers must sign (so the target's
+// release reads the placement, confidential_release.go), and the placement
+// must carry a server's confidential record (cluster fsm_confidential.go),
+// which no worker can write and every reassign keeps. The record is read
+// from this node's view: it is set at the create and never changes for the
+// sandbox's lifetime. A node that is not confidential reads nothing.
+func (s *Service) confidentialMoveRefusal(id string) error {
+	c := s.Cluster()
+	if c == nil || !s.currentSigningMode().on {
+		return errConfidentialMoveNoRecord
+	}
+	if p, ok := c.PlacementOf(id); !ok || !p.Confidential {
+		return errConfidentialMoveNoRecord
+	}
+	return nil
+}
+
+// refuseConfidentialDecommission is stopOne's check for a confidential
+// sandbox, before anything about it changes: one that cannot stop never
+// stops or moves; one whose disk key KMS wraps stops at the deadline and
+// moves by its disk, but is never rebuilt from its image.
+func (s *Service) refuseConfidentialDecommission(sb *models.Sandbox, purpose stopPurpose) error {
+	switch {
+	case !s.isConfidentialSandbox(sb):
+		return nil
+	case s.confidentialStopsOff(sb):
+		return errConfidentialNotMovable
+	case purpose == releaseForRecreate:
+		return errConfidentialNotRebuilt
+	}
+	return nil
+}
 
 // errConfidentialStopStart is a stop, pause, start or resume of a
 // confidential sandbox on a node without KMS.
@@ -310,16 +369,15 @@ func (s *Service) firecrackerCreate(req *models.CreateSandboxRequest) bool {
 // for names in the operator file's internal_zone. A key ARN the config
 // would not take adds nothing: the boot then fails on its own.
 func (s *Service) withConfidentialKMSEgress(req *models.CreateSandboxRequest) {
+	// models.KMSEgressAddsNames is the rule; cluster placement reads it
+	// too, to send such a create only to a node with the gateway.
 	hosts := s.confidentialKMSHosts()
-	if hosts == nil || req.NetworkEgressMode == models.NetworkEgressModeLearn {
+	if hosts == nil || !models.KMSEgressAddsNames(req) {
 		return
 	}
-	switch {
-	case req.NetworkBlockAll:
+	if req.NetworkBlockAll {
 		req.NetworkBlockAll = false
 		req.NetworkAllowOut, req.NetworkDenyOut = hosts, nil
-		return
-	case len(req.NetworkAllowOut) == 0 && len(req.EgressProfiles) == 0 && len(req.NetworkDenyOut) == 0:
 		return
 	}
 	for _, h := range hosts {
