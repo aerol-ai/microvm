@@ -734,7 +734,9 @@ func (s *moveStandIn) evacuate(node string) (int, map[string]any) {
 	if have := s.env(target)["SB_CONFIDENTIAL_KMS_KEY_ARN"]; have != s.keyARN && s.fault != "accepts-other-key" {
 		why := fmt.Sprintf("firecracker runtime: start %s: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: "+
 			"start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's", g.id, s.keyARN, s.issuer, have, s.issuer)
-		s.appendTo(filepath.Join(s.dir(target), "sandboxd.log"), []byte(`level=WARN msg="move import refused" err="`+why+`"`))
+		// The target's own line for a failed import (service ImportMove).
+		s.appendTo(filepath.Join(s.dir(target), "sandboxd.log"), []byte(`level=WARN msg="cluster: a sandbox moving here was not imported" sandbox_id=`+
+			g.id+` lifetime=inc-standin source=`+node+` err="`+why+`"`))
 		res["failed"], res["done"], res["remaining_movable"], res["remaining"] = map[string]string{g.id: "import on " + target + ": " + why}, false, 1, 1
 		// The fence lapses (5 minutes on a machine) and the source starts
 		// it again: a new boot. never-stopped answers "started" on the
