@@ -53,9 +53,22 @@ var (
 		Name: "aerolvm_operator_egress_floor_read_errors_total",
 		Help: "Passes that could not read the Kubernetes API server's addresses for the workers' deny floor; the workers keep the last ones (C24).",
 	})
+	sandboxPodsSwept = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "aerolvm_operator_sandbox_pods_swept_total",
+		Help: "Sandbox pods of pod-mode workers that left the cluster, deleted by the operator (M4).",
+	})
+	workerCARestored = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "aerolvm_operator_worker_ca_restored_total",
+		Help: "Times the cell's CA was put back in the sandbox namespace after it was deleted there (M4).",
+	})
+	gatewayPoliciesRestored = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "aerolvm_operator_gateway_policies_restored_total",
+		Help: "Pod-mode workers' gateway NetworkPolicies made again by the cluster pass after one went missing (M4).",
+	})
 )
 
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
-		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors)
+		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
+		workerCARestored, gatewayPoliciesRestored)
 }

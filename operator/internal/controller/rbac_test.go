@@ -20,6 +20,11 @@ var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreview
 // namespace.
 var releaseOnly = []string{"pods/portforward"}
 
+// sandboxOnly are rights the operator uses only in the sandbox namespace
+// (pod mode, the gateway policies): the chart grants them in its Role
+// there, when it renders one, and nowhere else.
+var sandboxOnly = []string{"networkpolicies"}
+
 // The chart grants the operator every right its +kubebuilder:rbac markers
 // ask for (config/rbac/role.yaml, generated): cluster-scoped ones in its
 // ClusterRole, the rest in both namespaces it works in, and the default
@@ -36,9 +41,25 @@ func TestChartGrantsGeneratedRBAC(t *testing.T) {
 	chart := readRBAC(t, path)
 	gen := readRBAC(t, "../../config/rbac/role.yaml")
 	const releaseNS, workerNS = "aerolvm-system", "aerolvm-workers"
+	sandboxNS := ""
+	for ns := range chart.roles {
+		if ns != releaseNS && ns != workerNS && ns != "default" {
+			sandboxNS = ns
+		}
+	}
 	for _, g := range gen.clusterRoles {
 		for _, rule := range g.Rules {
 			eachRight(rule, func(group, res, verb string) {
+				if slices.Contains(sandboxOnly, res) {
+					if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[releaseNS], group, res, verb, nil) ||
+						grants(chart.roles[workerNS], group, res, verb, nil) {
+						t.Errorf("the chart grants %s %s/%s outside the sandbox namespace", verb, group, res)
+					}
+					if sandboxNS != "" && !grants(chart.roles[sandboxNS], group, res, verb, nil) {
+						t.Errorf("the chart lacks %s %s/%s in the sandbox namespace %s", verb, group, res, sandboxNS)
+					}
+					return
+				}
 				if slices.Contains(clusterScoped, strings.Split(res, "/")[0]) {
 					if !grants(chart.clusterRoles, group, res, verb, nil) {
 						t.Errorf("the chart's ClusterRole lacks %s %s/%s", verb, group, res)
