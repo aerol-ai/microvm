@@ -500,6 +500,12 @@ func (c *Cluster) selectRecreationTargetWhere(p Placement, avoidZone string, acc
 		if accept != nil && !accept(m) {
 			continue
 		}
+		// As the first placement does (placementFilter.scan): a recreate or a
+		// move of a hostname-filtered or KMS sandbox to a node without a
+		// ready gateway could only answer 501.
+		if gatewayMissing(req, m) {
+			continue
+		}
 		extra, extraByRuntime := pending.of(m.NodeID)
 		if !nodeFits(m, req, extra) {
 			continue

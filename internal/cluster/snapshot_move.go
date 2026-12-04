@@ -42,6 +42,20 @@ import (
 // the target rebuilds it after the swap, restoring that checkpoint. Its
 // steps before the swap get checkpointMoveBudget; a failed one lapses the
 // source into a start from its image (its memory is lost, as before C21).
+//
+// A confidential Nitro sandbox whose disk key the customer's KMS key wraps
+// moves the same way with its disk only (placementMovesDisk; plans/
+// security-gaps-m1-m4.md D19): the source's stop keeps the encrypted disk
+// and the wrapped key, the import carries both, and the start on the
+// target boots the guest cold, which attests again, gets its token from a
+// server that checks the document against the placement's confidential
+// record, and asks KMS itself to unwrap the key. Nothing in the bundle is
+// readable on either host, and no memory moves. The record rides the
+// placement: the swap (opReassign) edits the placement in place, so it
+// keeps the record, and no worker can write one (peerMayPropose). Its
+// target must run confidential guests and the source's build
+// (snapshotTargetFits). Pause and a live move of a running VM stay
+// refused: AWS gives a Nitro VM no memory snapshot.
 
 const (
 	// PublicInternalMovePath prefixes the source's per-sandbox bundle route.
@@ -127,7 +141,8 @@ func MoveBundleAAD(id, incarnationID, target string) []byte {
 // memory: a Firecracker sandbox, or a gVisor one on a source that moves
 // those (checkpointMover), without the recreate policy, which decides
 // first, and with no external-storage mounts, whose re-attach on the
-// target is not designed (C21).
+// target is not designed (C21). A confidential Nitro sandbox moves the
+// same way with its disk only (placementMovesDisk).
 func placementWantsSnapshotMove(p Placement, source Member) bool {
 	if p.IsDeleting() || p.Spec == nil || placementWantsFailoverRecreate(p) || len(p.Spec.Mounts) > 0 {
 		return false
@@ -135,10 +150,26 @@ func placementWantsSnapshotMove(p Placement, source Member) bool {
 	switch strings.TrimSpace(p.Spec.Runtime) {
 	case models.RuntimeFirecracker:
 		return true
+	case models.RuntimeFirecrackerNitro:
+		return placementMovesDisk(p)
 	case models.RuntimeGvisor:
 		return checkpointMover(source)
 	}
 	return false
+}
+
+// placementMovesDisk reports whether p, a Nitro sandbox, moves by its disk
+// (plans/security-gaps-m1-m4.md D19): a server recorded it as confidential
+// at create (fsm_confidential.go), which no worker can write, and it has
+// an AWS role, which a confidential create takes only on a node whose KMS
+// key wraps the disk key. Memory never moves: a Nitro VM has none to save.
+// The workers check the rest before anything changes (the service's
+// confidentialMoveRefusal, the driver's moveManifestRefusal), and a source
+// whose sandbox cannot move refuses for good. A direct-mode Nitro sandbox
+// has a record but no AWS role (its node refuses identity, and its disk
+// key lives only in its guest), so it stays, as before.
+func placementMovesDisk(p Placement) bool {
+	return p.Confidential && p.Spec != nil && p.Spec.Identity != nil && strings.TrimSpace(p.Spec.Identity.AWSRoleARN) != ""
 }
 
 // heartbeatCapacity is m's capacity as its last heartbeat reported it (the
@@ -171,9 +202,14 @@ func checkpointMode(m Member) string {
 // snapshotTargetFits reports why target cannot restore a VM snapshotted on
 // source, or "" when it can: Firecracker restores a snapshot only on the
 // same CPU type and Firecracker version, which the same build on the same
-// architecture stands for here (a pool is one machine type).
+// architecture stands for here (a pool is one machine type). A
+// confidential sandbox's disk goes only to a node that runs confidential
+// guests, and of the same build too: the same build boots the same
+// published guest image, whose PCR0 the customer's key policy names.
 func snapshotTargetFits(p Placement, source, target Member) string {
 	switch {
+	case p.Confidential && !target.Capacity.ConfidentialGuests:
+		return fmt.Sprintf("target %s runs no confidential guests", target.NodeID)
 	case p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor && !checkpointMover(target):
 		return fmt.Sprintf("target %s does not restore gVisor checkpoints", target.NodeID)
 	case p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor && checkpointMode(target) != checkpointMode(source):
@@ -191,9 +227,10 @@ func snapshotTargetFits(p Placement, source, target Member) string {
 // worker can restore a snapshot taken on source: one that is alive, may own
 // sandboxes and is neither drained nor deleted, and that snapshotTargetFits.
 // A sandbox no worker can restore does not move (evacuationOf). Whether one
-// fits depends only on the sandbox's runtime, so the fleet is read once per
-// pass and the answer kept per runtime; the next pass reads it again, and a
-// worker that joined meanwhile makes the sandbox movable again.
+// fits depends only on the sandbox's runtime and whether it is
+// confidential, so the fleet is read once per pass and the answer kept per
+// pair; the next pass reads it again, and a worker that joined meanwhile
+// makes the sandbox movable again.
 type snapshotRestorers struct {
 	c       *Cluster
 	source  Member
@@ -211,6 +248,9 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 		return ""
 	}
 	rt := strings.TrimSpace(p.Spec.Runtime)
+	if p.Confidential {
+		rt += "|confidential"
+	}
 	if why, ok := r.why[rt]; ok {
 		return why
 	}
@@ -226,8 +266,10 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 			// Its labels ride its heartbeats, and none is fresh (a new
 			// leader has none for its first seconds): judge it by what
 			// gossip carries, as if it moved gVisor sandboxes in the
-			// source's mode. Never "cannot move" for want of a heartbeat.
+			// source's mode and ran confidential guests as the source
+			// does. Never "cannot move" for want of a heartbeat.
 			m.Capacity.Labels = map[string]string{CheckpointMovesLabel: r.source.Capacity.Labels[CheckpointMovesLabel]}
+			m.Capacity.ConfidentialGuests = r.source.Capacity.ConfidentialGuests
 		}
 		w := snapshotTargetFits(p, r.source, m)
 		if w == "" {
@@ -235,7 +277,11 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 			break
 		}
 		if why == "no other worker can take it" {
-			why = "no other worker can restore its memory (" + w + ")"
+			what := "memory"
+			if p.Confidential {
+				what = "disk"
+			}
+			why = "no other worker can restore its " + what + " (" + w + ")"
 		}
 	}
 	if r.why == nil {

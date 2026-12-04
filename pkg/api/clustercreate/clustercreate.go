@@ -1105,6 +1105,9 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	out.NeedsEgressGateway = models.RuntimeUsesEgressGateway(runtimeName) &&
 		egresspolicy.NeedsGatewayWith(req.NetworkAllowOut, req.NetworkDenyOut, req.NetworkBlockAll,
 			req.NetworkEgressMode == models.NetworkEgressModeLearn, len(req.EgressProfiles))
+	// A KMS create on a confidential node gets STS and KMS names in its
+	// policy there, which only the gateway enforces.
+	out.NeedsEgressGatewayIfConfidential = models.IsFirecracker(runtimeName) && models.ConfidentialKMSNeedsGateway(&req)
 	// WASM and isolate filter in their own mediators, which an older peer
 	// lacks: it would store the policy and ignore it (review finding 10).
 	out.NeedsMediatedEgress = models.RuntimeMediatesEgress(runtimeName) && models.CreateHasEgress(&req)

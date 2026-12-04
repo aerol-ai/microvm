@@ -1763,6 +1763,22 @@ func TestCapacityRequestFromCreateEgressGateway(t *testing.T) {
 			t.Fatalf("%+v must not need the gateway", req)
 		}
 	}
+	// A KMS create needs it only on a node that runs confidential guests
+	// (review P3): placement holds that node to it, not every node.
+	role := &models.IdentityRequest{AWSRoleARN: "arn:aws:iam::111122223333:role/r"}
+	kms := models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro, Identity: role, NetworkBlockAll: true}
+	if got := CapacityRequestFromCreate(kms); !got.NeedsEgressGatewayIfConfidential || got.NeedsEgressGateway {
+		t.Fatalf("a KMS create: %+v", got)
+	}
+	for _, req := range []models.CreateSandboxRequest{
+		{Runtime: models.RuntimeFirecrackerNitro, Identity: role},
+		{Runtime: models.RuntimeFirecrackerNitro, NetworkBlockAll: true},
+		{Runtime: models.RuntimeDocker, Identity: role, NetworkBlockAll: true},
+	} {
+		if CapacityRequestFromCreate(req).NeedsEgressGatewayIfConfidential {
+			t.Fatalf("%+v must not need the gateway on a confidential node", req)
+		}
+	}
 }
 
 func TestWriteNoEgressGateway(t *testing.T) {
