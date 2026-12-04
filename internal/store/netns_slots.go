@@ -320,8 +320,8 @@ func (s *Store) MarkContainerNetnsSlotRealized(ctx context.Context, sandboxID, n
 
 // RenewContainerNetnsSlot records the namespace a held slot was built
 // again with (netns RuntimeHandoff.Renew): its holder keeps it, at the
-// address the new build got, or with none ("") when the build failed after
-// the old address was given back. It is not a claim: one UPDATE of that
+// address the new build got, or with none (""), written before the
+// teardown gives the old address back. It is not a claim: one UPDATE of that
 // row alone, named by its id and its holder, and only while it is held
 // (realized or adopted), so a caller that has lost the slot changes
 // nothing and gets ErrNotFound.

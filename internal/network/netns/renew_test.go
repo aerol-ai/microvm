@@ -3,6 +3,7 @@ package netns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,22 @@ type pinHost struct {
 	ips       []string // the addresses Realize gives next, in order
 	realizes  int
 	onRealize func()
+	onRemove  func() // after a teardown that worked
+	onPin     func() // after a pin check
+}
+
+// Remove is FakeHost's, then onRemove.
+func (h *pinHost) Remove(ctx context.Context, slot Slot) error {
+	if err := h.FakeHost.Remove(ctx, slot); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	hook := h.onRemove
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return nil
 }
 
 func newPinHost() *pinHost { return &pinHost{FakeHost: NewFakeHost(), gone: map[string]bool{}} }
@@ -37,11 +54,19 @@ func (h *pinHost) take(path string) {
 
 func (h *pinHost) PinLive(_ context.Context, slot Slot) (bool, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	return !h.gone[slot.NetnsPath], h.pinErr
+	live, err, hook := !h.gone[slot.NetnsPath], h.pinErr, h.onPin
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return live, err
 }
 
 func (h *pinHost) Realize(ctx context.Context, slot Slot) (string, string, error) {
+	// The CNI runner kills its plugin when the context ends.
+	if err := ctx.Err(); err != nil {
+		return "", "", fmt.Errorf("cni add: %w", err)
+	}
 	path, ip, err := h.FakeHost.Realize(ctx, slot)
 	h.mu.Lock()
 	h.realizes++
@@ -239,7 +264,7 @@ func TestRenewConcurrentStartsBuildOnce(t *testing.T) {
 func TestRenewFailures(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("the teardown fails: nothing changes", func(t *testing.T) {
+	t.Run("the teardown fails: the row names no address, and a retry builds it", func(t *testing.T) {
 		h, host, old := heldSlot(t)
 		host.take(old.NetnsPath)
 		host.SetRemoveError(errors.New("cni del boom"))
@@ -247,8 +272,12 @@ func TestRenewFailures(t *testing.T) {
 			t.Fatalf("renewed=%v err=%v", renewed, err)
 		}
 		now, _ := h.pool.Get(ctx, "sb-1")
-		if now == nil || now.ContainerIP != old.ContainerIP || host.realizeCount() != 1 {
-			t.Fatalf("slot=%+v realizes=%d", now, host.realizeCount())
+		if now == nil || now.SlotID != old.SlotID || now.ContainerIP != "" || host.realizeCount() != 1 {
+			t.Fatalf("slot=%+v realizes=%d, want held with no address and no build", now, host.realizeCount())
+		}
+		host.SetRemoveError(nil)
+		if _, ip, renewed, err := h.Renew(ctx, "sb-1", nil); err != nil || !renewed || ip == "" {
+			t.Fatalf("retry = %q %v %v", ip, renewed, err)
 		}
 	})
 
@@ -292,6 +321,49 @@ func TestRenewFailures(t *testing.T) {
 		}
 	})
 
+	t.Run("the row cannot record it and the undo fails: both are told", func(t *testing.T) {
+		h, host, old := heldSlot(t)
+		host.take(old.NetnsPath)
+		host.onRealize = func() {
+			if err := h.pool.Release(ctx, "sb-1", time.Unix(5, 0).UTC()); err != nil {
+				t.Error(err)
+			}
+			host.SetRemoveError(errors.New("cni del boom"))
+		}
+		_, _, renewed, err := h.Renew(ctx, "sb-1", nil)
+		if renewed || err == nil || !strings.Contains(err.Error(), "record slot") || !strings.Contains(err.Error(), "undo the build: cni del boom") {
+			t.Fatalf("renewed=%v err=%v", renewed, err)
+		}
+	})
+
+	// The store fails after the pin check, before the first change: the
+	// read of the pool, or the write that forgets the address. Nothing is
+	// cleared or torn down.
+	for _, c := range []struct {
+		desc, says string
+		clear      bool
+	}{
+		{"the pool cannot be read: nothing changes", "read the pool", true},
+		{"the row cannot forget the address: nothing is torn down", "forget slot", false},
+	} {
+		t.Run(c.desc, func(t *testing.T) {
+			h, host, old := heldSlot(t)
+			host.take(old.NetnsPath)
+			host.onPin = func() { _ = h.pool.st.Close() }
+			cl := &clearLog{t: t}
+			var clear func(string)
+			if c.clear {
+				clear = cl.clear
+			}
+			if _, _, renewed, err := h.Renew(ctx, "sb-1", clear); renewed || err == nil || !strings.Contains(err.Error(), c.says) {
+				t.Fatalf("renewed=%v err=%v, want %q", renewed, err, c.says)
+			}
+			if host.RemovedCount() != 0 || host.realizeCount() != 1 || len(cl.got()) != 0 {
+				t.Fatalf("changed something: removes=%d realizes=%d clears=%v", host.RemovedCount(), host.realizeCount(), cl.got())
+			}
+		})
+	}
+
 	t.Run("the slot went while waiting for its lock", func(t *testing.T) {
 		h, host, old := heldSlot(t)
 		host.take(old.NetnsPath)
@@ -309,6 +381,136 @@ func TestRenewFailures(t *testing.T) {
 			t.Fatalf("a lost slot was touched: removes=%d realizes=%d clears=%v", host.RemovedCount(), host.realizeCount(), cl.got())
 		}
 	})
+}
+
+// errCrash ends a Renew from inside a host step, as if the process ended
+// there: no later step runs, and nothing is undone.
+var errCrash = errors.New("simulated crash")
+
+// renewUntilCrash runs Renew for sb-1 and reports whether it ended at a
+// simulated crash.
+func renewUntilCrash(h *RuntimeHandoff, clear func(string)) (crashed bool) {
+	defer func() { crashed = recover() == any(errCrash) }()
+	_, _, _, _ = h.Renew(context.Background(), "sb-1", clear)
+	return false
+}
+
+// A renew stopped part way, by a client that hung up or by the process
+// ending, leaves the row naming the old address with its lease still held,
+// or no address; never an address the teardown freed, nor one the
+// namespace does not have. The next start builds the slot again, and the
+// old address's rules are cleared once. (#1590 review: a start cancelled
+// during CNI ADD left the row naming an address IPAM had freed, and a
+// later start cleared every rule of it, by then another sandbox's.)
+func TestRenewStoppedPartWay(t *testing.T) {
+	t.Run("the client hangs up during the teardown: the build still runs", func(t *testing.T) {
+		h, host, old := heldSlot(t)
+		host.take(old.NetnsPath)
+		host.ips = []string{"10.88.0.77"}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		host.onRemove = cancel
+		_, ip, renewed, err := h.Renew(ctx, "sb-1", nil)
+		if err != nil || !renewed || ip != "10.88.0.77" {
+			t.Fatalf("Renew = %q %v %v, want the build done on a context the cancel does not reach", ip, renewed, err)
+		}
+		if now, _ := h.pool.Get(context.Background(), "sb-1"); now == nil || now.ContainerIP != "10.88.0.77" {
+			t.Fatalf("slot = %+v", now)
+		}
+	})
+
+	t.Run("the client hangs up and the build fails: the row names no address", func(t *testing.T) {
+		h, host, old := heldSlot(t)
+		host.take(old.NetnsPath)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		host.onRemove = cancel
+		host.SetRealizeError(errors.New("cni add boom"))
+		if _, _, renewed, err := h.Renew(ctx, "sb-1", nil); renewed || err == nil || !strings.Contains(err.Error(), "build slot") {
+			t.Fatalf("renewed=%v err=%v", renewed, err)
+		}
+		if now, _ := h.pool.Get(context.Background(), "sb-1"); now == nil || now.SlotID != old.SlotID || now.ContainerIP != "" {
+			t.Fatalf("row after a cancelled, failed build = %+v, want held with no address (not %s)", now, old.ContainerIP)
+		}
+		host.onRemove = nil
+		host.SetRealizeError(nil)
+		cl := &clearLog{t: t}
+		if _, ip, renewed, err := h.Renew(context.Background(), "sb-1", cl.clear); err != nil || !renewed || ip == "" {
+			t.Fatalf("next start = %q %v %v", ip, renewed, err)
+		}
+		if got := cl.got(); len(got) != 0 {
+			t.Fatalf("the next start cleared %v, an address the slot no longer holds", got)
+		}
+	})
+
+	for _, c := range []struct {
+		desc    string
+		at      func(*pinHost)
+		removes int // teardowns by the time the next start is done
+	}{
+		{"a crash after CNI DEL", func(host *pinHost) { host.onRemove = func() { panic(errCrash) } }, 2},
+		{"a crash after CNI ADD, before the row records it", func(host *pinHost) { host.onRealize = func() { panic(errCrash) } }, 2},
+	} {
+		t.Run(c.desc, func(t *testing.T) {
+			h, host, old := heldSlot(t)
+			host.take(old.NetnsPath)
+			host.ips = []string{"10.88.0.77", "10.88.0.78"}
+			cl := &clearLog{t: t}
+			c.at(host)
+			if !renewUntilCrash(h, cl.clear) {
+				t.Fatal("Renew did not reach the crash")
+			}
+			now, _ := h.pool.Get(context.Background(), "sb-1")
+			if now == nil || now.SlotID != old.SlotID || now.ContainerIP != "" {
+				t.Fatalf("row after %s = %+v, want held with no address", c.desc, now)
+			}
+			host.onRemove, host.onRealize = nil, nil
+			path, ip, renewed, err := h.Renew(context.Background(), "sb-1", cl.clear)
+			if err != nil || !renewed || path != old.NetnsPath || ip == "" {
+				t.Fatalf("next start = %q %q %v %v", path, ip, renewed, err)
+			}
+			now, _ = h.pool.Get(context.Background(), "sb-1")
+			if now == nil || now.ContainerIP != ip {
+				t.Fatalf("row after the next start = %+v, want %s", now, ip)
+			}
+			if got := cl.got(); len(got) != 1 || got[0] != old.ContainerIP {
+				t.Fatalf("cleared %v, want the old address once", got)
+			}
+			if host.RemovedCount() != c.removes {
+				t.Fatalf("teardowns = %d, want %d", host.RemovedCount(), c.removes)
+			}
+		})
+	}
+}
+
+// An address another slot records is that slot's now (an IPAM state that
+// did not outlive the restart gave it out again): a renew leaves its rules
+// and still builds its own slot again.
+func TestRenewLeavesTheRulesOfAnAddressAnotherSlotRecords(t *testing.T) {
+	ctx := context.Background()
+	h, host, old := heldSlot(t)
+	if _, _, err := h.Provision(ctx, "sb-2"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := h.pool.Get(ctx, "sb-2")
+	if err != nil || other == nil {
+		t.Fatalf("sb-2 slot=%+v err=%v", other, err)
+	}
+	if err := h.pool.st.RenewContainerNetnsSlot(ctx, other.SlotID, "sb-2", other.NetnsPath, old.ContainerIP, time.Unix(5, 0).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	host.take(old.NetnsPath)
+	host.ips = []string{"10.88.0.77"}
+	cl := &clearLog{t: t}
+	if _, ip, renewed, err := h.Renew(ctx, "sb-1", cl.clear); err != nil || !renewed || ip != "10.88.0.77" {
+		t.Fatalf("Renew = %q %v %v", ip, renewed, err)
+	}
+	if got := cl.got(); len(got) != 0 {
+		t.Fatalf("cleared %v, the address sb-2's slot records", got)
+	}
+	if now, _ := h.pool.Get(ctx, "sb-2"); now == nil || now.ContainerIP != old.ContainerIP {
+		t.Fatalf("sb-2 slot = %+v", now)
+	}
 }
 
 // After a restart, the boot reconcile keeps a held slot whose namespace is
