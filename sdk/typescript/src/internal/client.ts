@@ -103,6 +103,7 @@ import type {
   ListIdentityRolesOptions,
   SandboxIdentity,
   ConfidentialInfo,
+  ConfidentialOptions,
   SandboxConfidential,
   EgressRule,
   ListEgressProfilesOptions,
@@ -1129,7 +1130,11 @@ export class APIClient {
     const response = await this.doJSON<ApiCreateSandboxResponse>("POST", this.versioned("/sandboxes"), toApiCreateOptions(resolved), {
       headers: { [IDEMPOTENCY_KEY_HEADER]: key },
     });
-    return new SandboxResource(this, fromApiCreateSandboxResponse(response));
+    const sandbox = fromApiCreateSandboxResponse(response);
+    if (options.confidential) {
+      await this.checkConfidentialSandbox(options.confidential, sandbox);
+    }
+    return new SandboxResource(this, sandbox);
   }
 
   /**
@@ -2425,6 +2430,35 @@ export class APIClient {
       root.confidentialSupported = true;
     }
     return options.runtime ? options : { ...options, runtime: "firecracker-nitro" };
+  }
+
+  /**
+   * Runs after a confidential create returns. Behind a load balancer, the
+   * check above can reach an upgraded server while the create reaches an
+   * older one that drops the option and makes an ordinary sandbox. Only the
+   * client can see that: the sandbox comes back without `confidential`, or
+   * with another profile than the one asked for. Then the sandbox is
+   * deleted (best effort) and a {@link MicroVMConfidentialUnsupportedError}
+   * names it, with the delete's error as `cause` when the delete failed.
+   */
+  private async checkConfidentialSandbox(asked: ConfidentialOptions, sandbox: Sandbox): Promise<void> {
+    const want = (asked.profile ?? "").trim().toLowerCase();
+    let reason: string;
+    if (!sandbox.confidential) {
+      reason = "came back without confidential";
+    } else if (want && sandbox.confidential.profile.trim().toLowerCase() !== want) {
+      reason = `came back with profile "${sandbox.confidential.profile}", not "${want}"`;
+    } else {
+      return;
+    }
+    let deleteError: unknown;
+    try {
+      await this.destroy(sandbox.id);
+    } catch (err) {
+      // A 404 means it is gone already, which is what the delete is for.
+      if (!(err instanceof MicroVMNotFoundError)) deleteError = err ?? new Error("delete failed");
+    }
+    throw new MicroVMConfidentialUnsupportedError(sandbox.id, reason, deleteError);
   }
 
   async revokeAPIToken(id: string): Promise<void> {

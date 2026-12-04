@@ -93,11 +93,29 @@ export function apiErrorFor(
  * no `GET /v1/confidential`). Such a server would drop the option and make
  * an ordinary sandbox, so the SDK does not send the create. Upgrade
  * sandboxd first.
+ *
+ * It is also thrown when a confidential create came back as an ordinary
+ * sandbox: behind a load balancer the check can reach an upgraded server
+ * while the create reaches an older one. Then `sandboxID` names that
+ * sandbox. The SDK deletes it; when the delete fails, `cause` holds the
+ * delete's error and you should delete the sandbox yourself.
  */
 export class MicroVMConfidentialUnsupportedError extends Error {
-  constructor() {
-    super("this server does not support confidential sandboxes; upgrade sandboxd before you ask for one");
+  /** The sandbox a create made without confidential, or "" when none was made. */
+  readonly sandboxID: string;
+
+  constructor(sandboxID = "", reason = "", deleteError?: unknown) {
+    let message = "this server does not support confidential sandboxes; upgrade sandboxd before you ask for one";
+    if (sandboxID) {
+      message += `: sandbox ${sandboxID} ${reason}: a server or node on the way does not know the option. `;
+      message +=
+        deleteError === undefined
+          ? "It was deleted."
+          : `Deleting it failed (${deleteError instanceof Error ? deleteError.message : String(deleteError)}); delete it yourself.`;
+    }
+    super(message, deleteError === undefined ? undefined : { cause: deleteError });
     this.name = "MicroVMConfidentialUnsupportedError";
+    this.sandboxID = sandboxID;
   }
 }
 

@@ -18,7 +18,8 @@ var (
 	// ErrConfidentialUnsupported means the server is too old to know the
 	// create's confidential field (GET /v1/confidential is a 404 there). Such
 	// a server would drop the field and make an ordinary sandbox, so the
-	// client does not send the create.
+	// client does not send the create. It also matches a confidential create
+	// that came back as an ordinary sandbox (checkConfidentialSandbox).
 	ErrConfidentialUnsupported = errors.New("this server does not support confidential sandboxes; upgrade sandboxd before you ask for one")
 )
 
@@ -60,4 +61,34 @@ func (c *Client) prepareConfidentialCreate(ctx context.Context, opts *CreateOpti
 		opts.Runtime = models.RuntimeFirecrackerNitro
 	}
 	return nil
+}
+
+// checkConfidentialSandbox runs after a confidential create returns. Behind
+// a load balancer, the check above can reach an upgraded server while the
+// create reaches an older one that drops the field and makes an ordinary
+// sandbox. Only the client can see that: the sandbox comes back without
+// Confidential, or with another profile than the one asked for. Then the
+// sandbox is deleted (best effort) and the create fails with
+// ErrConfidentialUnsupported. The error names the sandbox, and says so when
+// the delete failed, so the caller can delete it.
+func (c *Client) checkConfidentialSandbox(ctx context.Context, asked *models.ConfidentialRequest, sb models.Sandbox) error {
+	if asked == nil {
+		return nil
+	}
+	want := strings.ToLower(strings.TrimSpace(asked.Profile))
+	var reason string
+	switch {
+	case sb.Confidential == nil:
+		reason = "came back without confidential"
+	case want != "" && strings.ToLower(strings.TrimSpace(sb.Confidential.Profile)) != want:
+		reason = fmt.Sprintf("came back with profile %q, not %q", sb.Confidential.Profile, want)
+	default:
+		return nil
+	}
+	err := fmt.Errorf("%w: sandbox %s %s: a server or node on the way does not know the option", ErrConfidentialUnsupported, sb.ID, reason)
+	// A 404 means it is gone already, which is what the delete is for.
+	if derr := c.Destroy(ctx, sb.ID); derr != nil && !errors.Is(derr, ErrNotFound) {
+		return fmt.Errorf("%w. Deleting it failed (%w); delete it yourself", err, derr)
+	}
+	return fmt.Errorf("%w. It was deleted", err)
 }

@@ -47,5 +47,8 @@ func (c *Client) CreateWithIdempotencyKey(ctx context.Context, opts CreateOption
 	if _, err := c.doJSONRequest(ctx, http.MethodPost, c.versionPrefix+"/sandboxes", opts, &response, retryIdempotent, header); err != nil {
 		return nil, "", err
 	}
+	if err := c.checkConfidentialSandbox(ctx, opts.Confidential, response.Sandbox); err != nil {
+		return nil, "", err
+	}
 	return c.wrap(response.Sandbox), response.SSHPrivateKey, nil
 }

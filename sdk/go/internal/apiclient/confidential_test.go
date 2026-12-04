@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,15 +15,18 @@ import (
 )
 
 // confidentialServer answers GET /v1/confidential with info (or the
-// status, when not 200) and POST /v1/sandboxes with create (or a 201). It
-// records what the client sent.
+// status, when not 200), POST /v1/sandboxes with create (or a 201), and
+// DELETE /v1/sandboxes/{id} with deleteStatus (or a 204). It records what
+// the client sent.
 type confidentialServer struct {
-	mu         sync.Mutex
-	infoStatus int
-	info       string
-	create     func(w http.ResponseWriter)
-	infoCalls  int
-	creates    []models.CreateSandboxRequest
+	mu           sync.Mutex
+	infoStatus   int
+	info         string
+	create       func(w http.ResponseWriter)
+	deleteStatus int
+	infoCalls    int
+	creates      []models.CreateSandboxRequest
+	deletes      []string
 }
 
 func (s *confidentialServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +51,14 @@ func (s *confidentialServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"id":"sb-1","runtime":"firecracker-nitro","confidential":{"profile":"sealed"}}`))
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/sandboxes/"):
+		s.deletes = append(s.deletes, strings.TrimPrefix(r.URL.Path, "/v1/sandboxes/"))
+		if s.deleteStatus != 0 {
+			w.WriteHeader(s.deleteStatus)
+			_, _ = w.Write([]byte(`{"error":"delete refused"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	default:
 		http.NotFound(w, r)
 	}
@@ -166,5 +178,84 @@ func TestConfidentialUnavailableError(t *testing.T) {
 	other := &APIError{StatusCode: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused}
 	if errors.Is(other, ErrConfidentialUnavailable) {
 		t.Fatal("confidential_refused matched ErrConfidentialUnavailable")
+	}
+}
+
+// TestConfidentialCreateThatComesBackOrdinary: behind a load balancer the
+// check can reach an upgraded server while the create reaches an older one
+// that drops the field. A sandbox that comes back without confidential, or
+// with another profile than the one asked for, is deleted and the create
+// fails with ErrConfidentialUnsupported. When the delete fails the error
+// still comes back, names the sandbox and says the delete failed.
+func TestConfidentialCreateThatComesBackOrdinary(t *testing.T) {
+	reply := func(body string) func(w http.ResponseWriter) {
+		return func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	for _, tc := range []struct {
+		name         string
+		profile      string
+		body         string
+		deleteStatus int
+		wantErr      []string // substrings; none means the create succeeds
+		wantDeleted  bool
+	}{
+		{name: "present", profile: "sealed", body: `{"id":"sb-ok","confidential":{"profile":"sealed"}}`},
+		{name: "present any profile", body: `{"id":"sb-ok","confidential":{"profile":"open"}}`},
+		{name: "present profile case", profile: " Sealed ", body: `{"id":"sb-ok","confidential":{"profile":"sealed"}}`},
+		{
+			name: "missing", body: `{"id":"sb-plain","runtime":"firecracker"}`,
+			wantErr: []string{"sandbox sb-plain came back without confidential", "It was deleted"}, wantDeleted: true,
+		},
+		{
+			name: "other profile", profile: "sealed", body: `{"id":"sb-open","confidential":{"profile":"open"}}`,
+			wantErr: []string{`sandbox sb-open came back with profile "open", not "sealed"`, "It was deleted"}, wantDeleted: true,
+		},
+		{
+			name: "delete fails", body: `{"id":"sb-stuck"}`, deleteStatus: http.StatusInternalServerError,
+			wantErr: []string{"sandbox sb-stuck came back without confidential", "Deleting it failed", "delete it yourself"}, wantDeleted: true,
+		},
+		{
+			name: "delete finds it gone", body: `{"id":"sb-gone"}`, deleteStatus: http.StatusNotFound,
+			wantErr: []string{"sandbox sb-gone came back without confidential", "It was deleted"}, wantDeleted: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &confidentialServer{info: `{"available":true,"profiles":["sealed"]}`, create: reply(tc.body), deleteStatus: tc.deleteStatus}
+			client := newConfidentialClient(t, s)
+			opts := CreateOptions{Image: confidentialImage, Confidential: &models.ConfidentialRequest{Profile: tc.profile}}
+			sb, _, err := client.Create(context.Background(), opts)
+			if len(tc.wantErr) == 0 {
+				if err != nil || sb == nil || sb.ID != "sb-ok" {
+					t.Fatalf("create = %+v, %v; want sb-ok", sb, err)
+				}
+			} else {
+				if !errors.Is(err, ErrConfidentialUnsupported) || sb != nil {
+					t.Fatalf("create = %+v, %v; want ErrConfidentialUnsupported", sb, err)
+				}
+				for _, want := range tc.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("err %q does not say %q", err, want)
+					}
+				}
+			}
+			if tc.deleteStatus == http.StatusInternalServerError {
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+					t.Fatalf("err = %v, want the delete's error wrapped too", err)
+				}
+			}
+			if deleted := len(s.deletes) == 1; deleted != tc.wantDeleted {
+				t.Fatalf("deletes = %v, want deleted %v", s.deletes, tc.wantDeleted)
+			}
+		})
+	}
+
+	// A plain create is never checked: it has nothing to match.
+	s := &confidentialServer{create: reply(`{"id":"sb-plain"}`)}
+	if _, _, err := newConfidentialClient(t, s).Create(context.Background(), CreateOptions{Image: "alpine"}); err != nil || len(s.deletes) != 0 {
+		t.Fatalf("plain create = %v, deletes %v", err, s.deletes)
 	}
 }

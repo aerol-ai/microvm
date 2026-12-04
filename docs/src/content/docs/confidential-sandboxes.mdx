@@ -475,7 +475,9 @@ Before the first create with `confidential`, the SDK calls `confidentialInfo()` 
 
 | TypeScript | Python | Go | Rust | Java |
 |---|---|---|---|---|
-| `MicroVMConfidentialUnsupportedError` | `MicroVMConfidentialUnsupportedError` | `microvm.ErrConfidentialUnsupported` | `Error::ConfidentialUnsupported` | `MicroVMConfidentialUnsupportedException` |
+| `MicroVMConfidentialUnsupportedError` | `MicroVMConfidentialUnsupportedError` | `microvm.ErrConfidentialUnsupported` | `Error::ConfidentialUnsupported(_)` | `MicroVMConfidentialUnsupportedException` |
+
+The SDK also checks the sandbox the create returns. If it has no `confidential`, or a different profile than you asked for, an older server on the way made it (for example, behind a load balancer during an upgrade). The SDK then deletes that sandbox and fails with the same error, which names the sandbox. If the delete fails, the error says so, and you should delete the sandbox yourself.
 
 The Daytona, E2B, Runloop and agent-sandbox APIs cannot ask for a confidential sandbox. Use an AerolVM SDK for that.
 
@@ -545,4 +547,4 @@ The same goes for a confidential sandbox created before your servers started to 
 | 409 `... confidential_unavailable: no node runs confidential sandboxes with the "open" profile` | No node runs the profile you asked for. `confidentialInfo()` lists the profiles you can ask for. |
 | 400 `invalid confidential create: ...` | The create has `confidential` with another runtime, a template, an image not named by its digest, or a profile other than `sealed` or `open`. |
 | 409 `confidential_refused: ... env would reach the guest through the host in the clear` | The create has `confidential` and plain `env`. Leave `env` out. |
-| The SDK fails with `this server does not support confidential sandboxes` | The server is too old to know `confidential`, so the SDK sent nothing. Upgrade `sandboxd`. See [Ask for a confidential node](#ask-for-a-confidential-node). |
+| The SDK fails with `this server does not support confidential sandboxes` | The server is too old to know `confidential`, so the SDK sent nothing. If the message names a sandbox, the create reached an older server and came back as an ordinary sandbox; the message says whether the SDK deleted it. Upgrade `sandboxd`. See [Ask for a confidential node](#ask-for-a-confidential-node). |

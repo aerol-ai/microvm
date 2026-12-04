@@ -12,6 +12,7 @@ import ai.aerol.microvm.model.ConfidentialInfo;
 import ai.aerol.microvm.model.ConfidentialOptions;
 import ai.aerol.microvm.model.CreateOptions;
 import ai.aerol.microvm.model.IdentityOptions;
+import ai.aerol.microvm.model.RetryConfig;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
@@ -231,5 +232,87 @@ class ConfidentialTest {
         MicroVMApiException other = MicroVMApiException.forStatus(409, "confidential_refused", "refused", null);
         assertInstanceOf(MicroVMConflictException.class, other);
         assertFalse(other instanceof MicroVMConfidentialUnavailableException);
+    }
+
+    /**
+     * Behind a load balancer the check can reach an upgraded server while the
+     * create reaches an older one that drops the option. A sandbox that comes
+     * back without confidential, or with another profile, is deleted and the
+     * create fails with the unsupported error naming it.
+     */
+    @Test
+    void anOrdinarySandboxIsDeletedAndRefused() throws Exception {
+        String[][] cases = {
+            // name, asked profile, returned profile, wanted message part (null: the create works)
+            {"present", "sealed", "sealed", null},
+            {"present, any profile", null, "open", null},
+            {"present, profile case", " Sealed ", "sealed", null},
+            {"missing", null, null, "sandbox sb-conf came back without confidential"},
+            {"other profile", "sealed", "open", "sandbox sb-conf came back with profile \"open\", not \"sealed\""},
+        };
+        for (String[] c : cases) {
+            List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
+            HttpServer server = start(seen, line -> line.equals("GET /v1/confidential")
+                ? new Reply(200, Map.of("available", true, "profiles", List.of("sealed")))
+                : line.startsWith("DELETE ") ? new Reply(200, Map.of()) : new Reply(201, sandbox(c[2])));
+            try {
+                CreateOptions options = new CreateOptions()
+                    .setImage(DIGEST_IMAGE)
+                    .setConfidential(new ConfidentialOptions().setProfile(c[1]));
+                if (c[3] == null) {
+                    assertEquals("sb-conf", clientFor(server).create(options).id, c[0]);
+                    assertEquals(List.of("GET /v1/confidential", "POST /v1/sandboxes"), lines(seen), c[0]);
+                    continue;
+                }
+                MicroVMConfidentialUnsupportedException err = assertThrows(
+                    MicroVMConfidentialUnsupportedException.class, () -> clientFor(server).create(options), c[0]);
+                assertEquals("sb-conf", err.getSandboxId(), c[0]);
+                assertNull(err.getCause(), c[0]);
+                assertTrue(err.getMessage().contains(c[3]), err.getMessage());
+                assertTrue(err.getMessage().endsWith("It was deleted."), err.getMessage());
+                assertEquals(
+                    List.of("GET /v1/confidential", "POST /v1/sandboxes", "DELETE /v1/sandboxes/sb-conf"), lines(seen), c[0]);
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
+    @Test
+    void aFailedDeleteIsStillRefusedAndNamesTheSandbox() throws Exception {
+        for (int deleteStatus : new int[] {500, 404}) {
+            List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
+            HttpServer server = start(seen, line -> line.equals("GET /v1/confidential")
+                ? new Reply(200, Map.of("available", true, "profiles", List.of("sealed")))
+                : line.startsWith("DELETE ")
+                    ? new Reply(deleteStatus, Map.of("error", "disk on fire"))
+                    : new Reply(201, sandbox(null)));
+            try {
+                String url = "http://127.0.0.1:" + server.getAddress().getPort();
+                MicroVMClient client = new MicroVMClient(new MicroVMConfig()
+                    .setApiUrl(url)
+                    .setPatToken("pat-token")
+                    .setRetry(new RetryConfig().setMaxRetries(1).setBaseDelayMs(1).setMaxDelayMs(1)));
+                MicroVMConfidentialUnsupportedException err = assertThrows(
+                    MicroVMConfidentialUnsupportedException.class,
+                    () -> client.create(new CreateOptions().setImage(DIGEST_IMAGE).setConfidential(new ConfidentialOptions())));
+                assertEquals("sb-conf", err.getSandboxId());
+                assertTrue(err.getMessage().contains("sandbox sb-conf came back without confidential"), err.getMessage());
+                assertTrue(lines(seen).contains("DELETE /v1/sandboxes/sb-conf"), lines(seen).toString());
+                if (deleteStatus == 404) {
+                    // Gone already: that counts as deleted.
+                    assertNull(err.getCause());
+                    assertTrue(err.getMessage().endsWith("It was deleted."), err.getMessage());
+                    continue;
+                }
+                assertInstanceOf(MicroVMApiException.class, err.getCause());
+                assertEquals(500, ((MicroVMApiException) err.getCause()).getStatusCode());
+                assertTrue(err.getMessage().contains("Deleting it failed ("), err.getMessage());
+                assertTrue(err.getMessage().contains("disk on fire"), err.getMessage());
+                assertTrue(err.getMessage().endsWith("delete it yourself."), err.getMessage());
+            } finally {
+                server.stop(0);
+            }
+        }
     }
 }

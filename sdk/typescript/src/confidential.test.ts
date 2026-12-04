@@ -33,8 +33,15 @@ function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-/** A fake server: GET /v1/confidential answers `info`, POST /v1/sandboxes answers `create`. */
-function fakeServer(info: () => Response, create: (body: Record<string, unknown>) => Response = () => jsonResponse(201, sandboxBody({ confidential: { profile: "sealed" } }))) {
+/**
+ * A fake server: GET /v1/confidential answers `info`, POST /v1/sandboxes
+ * answers `create`, DELETE /v1/sandboxes/{id} answers `del`.
+ */
+function fakeServer(
+  info: () => Response,
+  create: (body: Record<string, unknown>) => Response = () => jsonResponse(201, sandboxBody({ confidential: { profile: "sealed" } })),
+  del: () => Response = () => new Response(null, { status: 204 }),
+) {
   const seen: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
   const fetchFn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init);
@@ -44,6 +51,7 @@ function fakeServer(info: () => Response, create: (body: Record<string, unknown>
     seen.push({ method: request.method, path, body });
     if (request.method === "GET" && path === "/v1/confidential") return info();
     if (request.method === "POST" && path === "/v1/sandboxes") return create(body ?? {});
+    if (request.method === "DELETE" && path.startsWith("/v1/sandboxes/")) return del();
     return jsonResponse(404, { error: "unexpected" });
   };
   return { seen, fetchFn };
@@ -136,4 +144,67 @@ test("409 confidential_unavailable is a typed error and still a conflict", async
     assert.ok(!(err instanceof MicroVMConfidentialUnavailableError));
     return true;
   });
+});
+
+// Behind a load balancer the check can reach an upgraded server while the
+// create reaches an older one that drops the option. A sandbox that comes
+// back without confidential, or with another profile, is deleted and the
+// create fails with the unsupported error naming it.
+test("a confidential create that comes back ordinary is deleted and refused", async () => {
+  const ok = () => jsonResponse(200, { available: true, profiles: ["sealed"] });
+  const cases = [
+    { name: "present", profile: "sealed", reply: { confidential: { profile: "sealed" } }, want: undefined },
+    { name: "present, any profile", profile: undefined, reply: { confidential: { profile: "open" } }, want: undefined },
+    { name: "missing", profile: undefined, reply: {}, want: /sandbox sb-conf came back without confidential.*It was deleted\./ },
+    {
+      name: "other profile",
+      profile: "sealed",
+      reply: { confidential: { profile: "open" } },
+      want: /sandbox sb-conf came back with profile "open", not "sealed".*It was deleted\./,
+    },
+  ] as const;
+  for (const c of cases) {
+    const { seen, fetchFn } = fakeServer(ok, () => jsonResponse(201, sandboxBody(c.reply)));
+    const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+    const create = sdk.create({ image: DIGEST_IMAGE, confidential: c.profile ? { profile: c.profile } : {} });
+    if (c.want === undefined) {
+      assert.equal((await create).id, "sb-conf", c.name);
+      assert.ok(!seen.some((r) => r.method === "DELETE"), c.name);
+      continue;
+    }
+    await assert.rejects(create, (err: unknown) => {
+      assert.ok(err instanceof MicroVMConfidentialUnsupportedError, c.name);
+      assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
+      assert.match((err as Error).message, c.want);
+      assert.equal((err as Error).cause, undefined);
+      return true;
+    });
+    assert.deepEqual(seen.at(-1), { method: "DELETE", path: "/v1/sandboxes/sb-conf", body: undefined }, c.name);
+  }
+});
+
+test("a failed delete of an ordinary sandbox is still refused and names the sandbox", async () => {
+  const { seen, fetchFn } = fakeServer(
+    () => jsonResponse(200, { available: true, profiles: ["sealed"] }),
+    () => jsonResponse(201, sandboxBody()),
+    () => jsonResponse(500, { error: "disk on fire" }),
+  );
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn, retry: { maxRetries: 0 } });
+  await assert.rejects(sdk.create({ image: DIGEST_IMAGE, confidential: {} }), (err: unknown) => {
+    assert.ok(err instanceof MicroVMConfidentialUnsupportedError);
+    assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
+    assert.match((err as Error).message, /sandbox sb-conf came back without confidential.*Deleting it failed \(.*disk on fire.*\); delete it yourself\./);
+    assert.ok((err as Error).cause instanceof MicroVMApiError);
+    return true;
+  });
+  assert.equal(seen.filter((r) => r.method === "DELETE").length, 1);
+
+  // A 404 on the delete means it is gone: that counts as deleted.
+  const gone = fakeServer(
+    () => jsonResponse(200, { available: true, profiles: ["sealed"] }),
+    () => jsonResponse(201, sandboxBody()),
+    () => jsonResponse(404, { error: "not found" }),
+  );
+  const sdk2 = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: gone.fetchFn });
+  await assert.rejects(sdk2.create({ image: DIGEST_IMAGE, confidential: {} }), /It was deleted\./);
 });

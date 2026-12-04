@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -66,6 +67,7 @@ import ai.aerol.microvm.model.BuildImagePushOptions;
 import ai.aerol.microvm.model.BuildImageResult;
 import ai.aerol.microvm.model.CloneGeneration;
 import ai.aerol.microvm.model.ConfidentialInfo;
+import ai.aerol.microvm.model.ConfidentialOptions;
 import ai.aerol.microvm.model.CodeContext;
 import ai.aerol.microvm.model.CodeContextOptions;
 import ai.aerol.microvm.model.Execution;
@@ -371,7 +373,42 @@ public class MicroVMClient {
         }
         Sandbox sandbox = wrap(doJson("POST", versioned("/sandboxes"), options, SandboxData.class, RetryMode.IDEMPOTENT,
             Map.of(IDEMPOTENCY_KEY_HEADER, key)));
+        if (options != null && options.confidential != null) {
+            checkConfidentialSandbox(options.confidential, sandbox);
+        }
         return sandbox.setDestroyOnClose(options != null && options.destroyOnClose);
+    }
+
+    /**
+     * Runs after a confidential create returns. Behind a load balancer, the
+     * check before it can reach an upgraded server while the create reaches
+     * an older one that drops the option and makes an ordinary sandbox. Only
+     * the client can see that: the sandbox comes back without
+     * {@code confidential}, or with another profile than the one asked for.
+     * Then the sandbox is deleted (best effort) and the create fails with
+     * {@link MicroVMConfidentialUnsupportedException} naming it.
+     */
+    private void checkConfidentialSandbox(ConfidentialOptions asked, SandboxData sandbox) {
+        String want = asked.getProfile() == null ? "" : asked.getProfile().trim().toLowerCase(Locale.ROOT);
+        String reason;
+        if (sandbox.confidential == null) {
+            reason = "came back without confidential";
+        } else {
+            String got = sandbox.confidential.profile == null ? "" : sandbox.confidential.profile;
+            if (want.isEmpty() || got.trim().toLowerCase(Locale.ROOT).equals(want)) {
+                return;
+            }
+            reason = "came back with profile \"" + got + "\", not \"" + want + "\"";
+        }
+        RuntimeException deleteError = null;
+        try {
+            destroy(sandbox.id);
+        } catch (MicroVMNotFoundException e) {
+            // Gone already, which is what the delete is for.
+        } catch (RuntimeException e) {
+            deleteError = e;
+        }
+        throw new MicroVMConfidentialUnsupportedException(sandbox.id, reason, deleteError);
     }
 
     /**

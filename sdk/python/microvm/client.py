@@ -489,10 +489,22 @@ class MicroVMConfidentialUnsupportedError(MicroVMError):
     """The server is too old to know the ``confidential`` create option (it
     has no ``GET /v1/confidential``). Such a server would drop the option and
     make an ordinary sandbox, so the SDK does not send the create. Upgrade
-    sandboxd first."""
+    sandboxd first.
 
-    def __init__(self) -> None:
-        super().__init__("this server does not support confidential sandboxes; upgrade sandboxd before you ask for one")
+    It is also raised when a confidential create came back as an ordinary
+    sandbox: behind a load balancer the check can reach an upgraded server
+    while the create reaches an older one. Then ``sandbox_id`` names that
+    sandbox. The SDK deletes it; when the delete fails, ``delete_error``
+    holds why, and you should delete the sandbox yourself."""
+
+    def __init__(self, sandbox_id: str = "", reason: str = "", delete_error: Optional[BaseException] = None) -> None:
+        self.sandbox_id = sandbox_id
+        self.delete_error = delete_error
+        message = "this server does not support confidential sandboxes; upgrade sandboxd before you ask for one"
+        if sandbox_id:
+            message += f": sandbox {sandbox_id} {reason}: a server or node on the way does not know the option. "
+            message += "It was deleted." if delete_error is None else f"Deleting it failed ({delete_error}); delete it yourself."
+        super().__init__(message)
 
 
 def _new_http_error(status_code: int, message: str, **fields: Any) -> MicroVMHTTPError:
@@ -1676,6 +1688,9 @@ class _MicroVMCore:
             headers={IDEMPOTENCY_KEY_HEADER: key},
         ))
         wrapped = self._wrap_sandbox(sandbox)
+        asked = _first_of(resolved_options, "confidential")
+        if asked is not None:
+            yield from self._op_check_confidential_sandbox(asked, wrapped)
         wrapped.destroy_on_exit = destroy_on_exit
         return wrapped
 
@@ -2273,6 +2288,31 @@ class _MicroVMCore:
             self._confidential_supported = True
         if not _first_of(options, "runtime"):
             options["runtime"] = "firecracker-nitro"
+
+    def _op_check_confidential_sandbox(self, asked: Any, sandbox: Any):
+        # Runs after a confidential create returns. Behind a load balancer,
+        # the check above can reach an upgraded server while the create
+        # reaches an older one that drops the option and makes an ordinary
+        # sandbox. Only the client can see that: the sandbox comes back
+        # without ``confidential``, or with another profile than the one
+        # asked for. Then the sandbox is deleted (best effort) and the
+        # create fails with MicroVMConfidentialUnsupportedError naming it.
+        want = str(_first_of(asked, "profile") or "").strip().lower() if isinstance(asked, dict) else ""
+        got = sandbox.confidential
+        if not got:
+            reason = "came back without confidential"
+        elif want and str(got.get("profile") or "").strip().lower() != want:
+            reason = f'came back with profile "{got.get("profile")}", not "{want}"'
+        else:
+            return
+        delete_error: Optional[BaseException] = None
+        try:
+            yield from self._op_destroy(sandbox.id)
+        except MicroVMNotFoundError:
+            pass  # gone already, which is what the delete is for
+        except Exception as exc:  # best effort: the error below says it failed
+            delete_error = exc
+        raise MicroVMConfidentialUnsupportedError(sandbox.id, reason, delete_error) from delete_error
 
     def _op_exec(self, sandbox_id: str, request: ExecRequest):
         # Not idempotent: a re-sent POST runs the user's command again, so a

@@ -30,17 +30,21 @@ def _sandbox(**extra):
 
 class ConfidentialRecordingMicroVM(MicroVM):
     """Answers GET /v1/confidential with ``info`` (a dict, or an error to
-    raise) and POST /v1/sandboxes with ``create``."""
+    raise), POST /v1/sandboxes with ``create`` and DELETE with ``delete``."""
 
-    def __init__(self, info, create=None) -> None:
+    def __init__(self, info, create=None, delete=None) -> None:
         super().__init__(api_url="https://sandbox.example.com", pat_token="pat-token")
         self.info = info
         self.create_reply = create if create is not None else _sandbox(confidential={"profile": "sealed"})
+        self.delete_reply = delete
         self.calls = []
 
     def _do_json(self, method, path, payload, *, idempotent=True, headers=None):  # type: ignore[override]
         self.calls.append((method, path, payload))
-        reply = self.info if path == "/v1/confidential" else self.create_reply
+        if method == "DELETE":
+            reply = self.delete_reply
+        else:
+            reply = self.info if path == "/v1/confidential" else self.create_reply
         if isinstance(reply, Exception):
             raise reply
         return reply
@@ -124,6 +128,56 @@ class ConfidentialTests(unittest.TestCase):
         self.assertIsInstance(other, MicroVMConflictError)
         self.assertNotIsInstance(other, MicroVMConfidentialUnavailableError)
 
+    # Behind a load balancer the check can reach an upgraded server while
+    # the create reaches an older one that drops the option. A sandbox that
+    # comes back without confidential, or with another profile, is deleted
+    # and the create fails with the unsupported error naming it.
+    def test_create_that_comes_back_ordinary_is_deleted_and_refused(self):
+        info = {"available": True, "profiles": ["sealed"]}
+        for name, asked, reply, want in [
+            ("present", {"profile": "sealed"}, _sandbox(confidential={"profile": "sealed"}), None),
+            ("present, any profile", {}, _sandbox(confidential={"profile": "open"}), None),
+            ("present, profile case", {"profile": " Sealed "}, _sandbox(confidential={"profile": "sealed"}), None),
+            ("missing", {}, _sandbox(), "sandbox sb-conf came back without confidential"),
+            ("other profile", {"profile": "sealed"}, _sandbox(confidential={"profile": "open"}),
+             'sandbox sb-conf came back with profile "open", not "sealed"'),
+        ]:
+            with self.subTest(name):
+                client = ConfidentialRecordingMicroVM(info, create=reply)
+                if want is None:
+                    self.assertEqual(client.create(image=DIGEST_IMAGE, confidential=asked).id, "sb-conf")
+                    self.assertNotIn("DELETE", [m for m, _, _ in client.calls])
+                    continue
+                with self.assertRaises(MicroVMConfidentialUnsupportedError) as ctx:
+                    client.create(image=DIGEST_IMAGE, confidential=asked)
+                self.assertEqual(ctx.exception.sandbox_id, "sb-conf")
+                self.assertIsNone(ctx.exception.delete_error)
+                self.assertIn(want, str(ctx.exception))
+                self.assertTrue(str(ctx.exception).endswith("It was deleted."), str(ctx.exception))
+                self.assertEqual(client.calls[-1][:2], ("DELETE", "/v1/sandboxes/sb-conf"))
+
+    def test_a_failed_delete_is_still_refused_and_names_the_sandbox(self):
+        info = {"available": True, "profiles": ["sealed"]}
+        failure = _new_http_error(500, "disk on fire")
+        client = ConfidentialRecordingMicroVM(info, create=_sandbox(), delete=failure)
+        with self.assertRaises(MicroVMConfidentialUnsupportedError) as ctx:
+            client.create(image=DIGEST_IMAGE, confidential={})
+        self.assertEqual(ctx.exception.sandbox_id, "sb-conf")
+        self.assertIs(ctx.exception.delete_error, failure)
+        self.assertIs(ctx.exception.__cause__, failure)
+        self.assertIn("sandbox sb-conf came back without confidential", str(ctx.exception))
+        self.assertIn("Deleting it failed (", str(ctx.exception))
+        self.assertIn("disk on fire", str(ctx.exception))
+        self.assertTrue(str(ctx.exception).endswith("delete it yourself."))
+        self.assertEqual([m for m, _, _ in client.calls].count("DELETE"), 1)
+
+        # A 404 on the delete means it is gone: that counts as deleted.
+        gone = ConfidentialRecordingMicroVM(info, create=_sandbox(), delete=_new_http_error(404, "not found"))
+        with self.assertRaises(MicroVMConfidentialUnsupportedError) as ctx:
+            gone.create(image=DIGEST_IMAGE, confidential={})
+        self.assertIsNone(ctx.exception.delete_error)
+        self.assertTrue(str(ctx.exception).endswith("It was deleted."))
+
 
 @unittest.skipIf(httpx is None, "AsyncMicroVM needs the optional httpx")
 class AsyncConfidentialTests(unittest.TestCase):
@@ -175,6 +229,32 @@ class AsyncConfidentialTests(unittest.TestCase):
 
         with self.assertRaises(MicroVMConfidentialUnsupportedError):
             asyncio.run(go())
+
+    def test_async_ordinary_sandbox_is_deleted(self):
+        from microvm import AsyncMicroVM
+
+        seen = []
+
+        def handler(request):
+            seen.append((request.method, request.url.path))
+            if request.url.path == "/v1/confidential":
+                return httpx.Response(200, json={"available": True, "profiles": ["sealed"]})
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            return httpx.Response(201, json=_sandbox())
+
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                client = AsyncMicroVM("http://sandboxd.test", "pat", http_client=http)
+                try:
+                    await client.create(image=DIGEST_IMAGE, confidential={})
+                finally:
+                    await client.close()
+
+        with self.assertRaises(MicroVMConfidentialUnsupportedError) as ctx:
+            asyncio.run(go())
+        self.assertEqual(ctx.exception.sandbox_id, "sb-conf")
+        self.assertEqual(seen[-1], ("DELETE", "/v1/sandboxes/sb-conf"))
 
 
 if __name__ == "__main__":
