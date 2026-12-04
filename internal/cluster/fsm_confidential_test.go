@@ -86,17 +86,18 @@ func TestFSMKeepsTheConfidentialRecord(t *testing.T) {
 
 // A confidential sandbox's disk move (plans/security-gaps-m1-m4.md D19)
 // ends in the leader's swap: opReassign with the move's handoff token. The
-// swap keeps the server's record, image and all, so the new owner's
-// release reads the same record; a swap command that carries a record
-// changes nothing. A replay of the swap (a log replayed after a leader
-// change, or a second leader's late try) fails the owner fence and leaves
-// owner and record as they were, and a move back keeps it too. No worker
-// may send a reassign that carries a record.
+// swap keeps the server's record, image and program and all, so the new
+// owner's release reads the same record; a swap command that carries a
+// record changes nothing. A replay of the swap (a log replayed after a
+// leader change, or a second leader's late try) fails the owner fence and
+// leaves owner and record as they were, and a move back keeps it too. No
+// worker may send a reassign that carries a record.
 func TestFSMDiskMoveKeepsTheConfidentialRecord(t *testing.T) {
 	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	const other = "registry.example/app@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	measured := confidential.CommandText([]string{"/srv/app"})
 	f := newPlacementFSM()
-	f.activeFV.Store(confidentialRecordFSMOpsVersion)
+	f.activeFV.Store(confidentialCommandFSMOpsVersion)
 	swap := func(from, to, token string) command {
 		return command{Op: opReassign, SandboxID: "sb-1", OwnerNodeID: to, ExpectedIncarnationID: "inc-1",
 			ExpectedOwnerNodeID: from, ExpectedOwnerNodeIDSet: true, ExpectedMoveToken: token, ReassignCause: reassignCauseFailover}
@@ -106,6 +107,7 @@ func TestFSMDiskMoveKeepsTheConfidentialRecord(t *testing.T) {
 	}
 	carrying := swap("wkr-2", "wkr-1", "tok-2")
 	carrying.Confidential, carrying.ConfidentialImage = true, other
+	carrying.ConfidentialCommand = confidential.CommandText([]string{"/bin/sh"})
 	steps := []struct {
 		name    string
 		cmd     command
@@ -114,7 +116,8 @@ func TestFSMDiskMoveKeepsTheConfidentialRecord(t *testing.T) {
 		version int64
 	}{
 		{"reserve", command{Op: opReserve, SandboxID: "sb-1", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:a",
-			Spec: confidentialSpec(image), ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image}, false, "wkr-1", 0},
+			Spec: commandSpec(image, "/srv/app"), ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image,
+			ConfidentialCommand: measured}, false, "wkr-1", 0},
 		{"place", command{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: "wkr-1", ExpectedIncarnationID: "inc-1"}, false, "wkr-1", 0},
 		{"open the handoff", handoff("wkr-1", "tok-1"), false, "wkr-1", 0},
 		{"the swap", swap("wkr-1", "wkr-2", "tok-1"), false, "wkr-2", 0},
@@ -133,6 +136,9 @@ func TestFSMDiskMoveKeepsTheConfidentialRecord(t *testing.T) {
 		}
 		if got, gotImage := recordOf(t, f, "sb-1"); !got || gotImage != image {
 			t.Fatalf("%s: record %v %q", s.name, got, gotImage)
+		}
+		if got := recordCommandOf(t, f, "sb-1"); got != measured {
+			t.Fatalf("%s: record's program %q, want %q", s.name, got, measured)
 		}
 	}
 	st := fakeProposalState{placements: map[string]Placement{"sb-1": {SandboxID: "sb-1", OwnerNodeID: "wkr-1", IncarnationID: "inc-1"}}}

@@ -372,7 +372,7 @@ When a worker is [decommissioned](/kubernetes/operations/#replace-a-machine), a 
 
 1. The old worker stops the sandbox. Its programs end; its disk stays encrypted.
 2. The new worker copies the encrypted disk and the wrapped disk key over the cluster's encrypted link.
-3. The new worker boots the sandbox. Its guest gets the disk key the same way as at any start: it proves its image to a server, the server checks it against the sandbox's record, and the guest asks KMS for the key itself.
+3. The new worker boots the sandbox. Its guest gets the disk key the same way as at any start: it proves its image and program to a server, the server checks them against the sandbox's record, and the guest asks KMS for the key itself.
 
 Neither worker ever sees the disk or its key in the clear. The sandbox keeps its ID, its files and its AWS role. Its programs start again from the beginning.
 
