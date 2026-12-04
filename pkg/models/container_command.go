@@ -13,7 +13,11 @@ import (
 // room for little. These rules are checked where a create arrives (the v1
 // handler's service call, and the cluster router before placement), so a
 // command the VM cannot take is refused before any node does work for it.
-// The driver checks the same rules again before it boots.
+// The driver checks the same rules again before it boots. A Nitro node's
+// confidential guest takes the same rules (internal/runtime/firecracker
+// nitro_guest.go checkConfidentialCreate): its command rides the guest
+// init's BOOT line, and only the node knows it runs confidential guests,
+// so its driver is where they are checked.
 
 // MaxFirecrackerCommandJSONBytes caps container_command on the KVM
 // Firecracker runtime, as JSON. The kernel's command line holds 2048 bytes
@@ -58,15 +62,16 @@ func FirecrackerCommandJSON(argv []string) ([]byte, error) {
 	}
 	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	if len(raw) > MaxFirecrackerCommandJSONBytes {
-		return nil, fmt.Errorf("container_command is %d bytes as JSON; a Firecracker VM takes at most %d, because it travels on the guest kernel's command line. Put a longer script in a file in the image and run that file",
+		return nil, fmt.Errorf("container_command is %d bytes as JSON; a Firecracker VM takes at most %d, because it travels on the guest's boot line. Put a longer script in a file in the image and run that file",
 			len(raw), MaxFirecrackerCommandJSONBytes)
 	}
 	return raw, nil
 }
 
 // ValidateFirecrackerCommand applies FirecrackerCommandJSON's rules to a
-// create for runtime. Only the KVM Firecracker runtime has them: every
-// other runtime, the Nitro backend included, takes the command as it is.
+// create for runtime. Only the KVM Firecracker runtime has them here. Every
+// other runtime takes the command as it is, except the Nitro backend's
+// confidential guests, whose driver checks the same rules (see above).
 // A create that names a template and no runtime runs on KVM Firecracker
 // (the service picks it), so it gets the rules too. An empty runtime
 // without a template is the node's default, which only the node knows:

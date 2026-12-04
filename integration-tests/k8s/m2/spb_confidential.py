@@ -21,9 +21,10 @@ Checks, each recorded:
     VM (guest-attestation.json): the document checks up to AWS's root, on
     the nonce sandboxd sent, with a timestamp in this run; its PCR0, PCR1,
     PCR2 and PCR6 equal pcrs.json; and its PCR16, PCR17 and PCR18 equal
-    the texts this step builds on its own: "aerolvm-image/2
-    disk=guest-verified" with the create's digest and the SHA-256 of the
-    agent sandboxd hands the guest (SB_TOOLBOX_BINARY_PATH); the open
+    the texts this step builds on its own: "aerolvm-image/3
+    disk=guest-verified" with the create's digest, the SHA-256 of the
+    agent sandboxd hands the guest (SB_TOOLBOX_BINARY_PATH), "cmd=image"
+    (no container_command: the image's own program) and "env=none"; the open
     profile; the sandbox's ID, and no owner (the admin token's creates are
     an operator's). sandboxd checked it too
     (M3 step 3): the record says "verified", and sandboxd's audit log holds
@@ -52,6 +53,7 @@ this off the machine.
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import time
 
@@ -103,11 +105,33 @@ def agent_digest():
         return ""
 
 
+COMMAND_DOMAIN = b"aerolvm-argv/1"
+
+
+def command_text(argv):
+    """PCR16's cmd= for a create's container_command (pkg/confidential
+    CommandText): "image" for none, else the SHA-256 of the argv's
+    canonical bytes: the domain, the number of arguments, then each
+    argument's length and bytes, every number 4 bytes big-endian."""
+    if not argv:
+        return "image"
+    enc = bytearray(COMMAND_DOMAIN) + struct.pack(">I", len(argv))
+    for a in argv:
+        b = a.encode()
+        enc += struct.pack(">I", len(b)) + b
+    return "sha256:" + hashlib.sha256(bytes(enc)).hexdigest()
+
+
+def image_text(digest, agent, command=None):
+    """PCR16's text (pkg/confidential ImageMeasure)."""
+    return "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none" % (digest, agent, command_text(command))
+
+
 def expected_texts(sandbox_id, owner, digest, agent):
     """PCR16-18's texts, built here from what the create asked for
     (cmd/aerolvm-guest-init boot.go writes the same)."""
     return {
-        "16": "aerolvm-image/2 disk=guest-verified digest=%s agent=%s" % (digest, agent),
+        "16": image_text(digest, agent),
         "17": "aerolvm-profile/1 name=open",
         "18": "aerolvm-sandbox/1 id=%s owner=%s" % (sandbox_id, owner),
     }

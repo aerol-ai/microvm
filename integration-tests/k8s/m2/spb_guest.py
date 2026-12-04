@@ -50,7 +50,7 @@ import spb_attest
 D = "/opt/spb"
 # The protocol the measured guest's init speaks (cmd/aerolvm-guest-init
 # protocol.go protocolVersion; integration-tests/safety keeps them equal).
-GUEST_INIT_PROTOCOL = 4
+GUEST_INIT_PROTOCOL = 5
 KERNEL = "nitro-bzImage"
 EIF = "nitro-guest.eif"
 PCRS = os.path.join(D, "nitro-guest.pcrs.json")
