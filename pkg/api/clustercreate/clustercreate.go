@@ -942,6 +942,12 @@ type CreateOptions struct {
 }
 
 func CreateOnSelectedNode(ctx context.Context, svc *service.Service, logger *slog.Logger, req models.CreateSandboxRequest, reservationID string, opts CreateOptions) (*models.CreateSandboxResponse, error) {
+	// A confidential node refuses a create that would hand the guest a
+	// secret in the clear, or ask it to stop: here, before the secrets are
+	// sealed and sent to peers, not only in the local create after.
+	if err := svc.RefuseConfidentialCreate(req); err != nil {
+		return nil, err
+	}
 	if err := svc.NormalizeCreateImageDistribution(ctx, &req); err != nil {
 		return nil, err
 	}

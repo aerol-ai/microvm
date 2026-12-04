@@ -1,0 +1,1128 @@
+package safety
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
+	"github.com/aerol-ai/microvm/pkg/confidential"
+)
+
+// The Nitro live check's sandboxd-kms step (k8s/m2 spb_kms.py, and
+// spb_kms_aws.py for its AWS pieces). These tests keep, off the machine
+// and with no AWS call: the AWS script's dry run prints every call it
+// would make, and its key policy pins exactly PCR0 (the release's),
+// PCR17 (the sealed profile), PCR19 (computed here with pkg/confidential)
+// and the encryption context, with no wildcard principal; its up and down
+// against a fake boto3 (an account that forbids a public bucket, pieces
+// already gone, pieces of another run); spb.sh's dry run makes and removes
+// the pieces around the machine and ships kms.env in the kit; and the
+// step's verdict against a stand-in sandboxd passes only when each check
+// holds.
+
+const (
+	kmsDryAccount = "111122223333"
+	kmsDryKeyARN  = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+	// The sealed profile's PCR17, as the task and the key policy name it.
+	kmsSealedPCR17 = "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3"
+)
+
+// kmsAWSHarness runs spb_kms_aws.py in this process with boto3 replaced:
+// "dry" makes any import of boto3 or botocore fail (a dry run must import
+// neither); the other cases hand it a fake boto3 whose answers the case
+// names, and write the calls it made to calls.json.
+const kmsAWSHarness = `
+import json, os, runpy, sys, time, types
+script, case, work = sys.argv[1], sys.argv[2], sys.argv[3]
+args = sys.argv[4:]
+calls = []
+RUN = "m2t-fake"
+ACCT = "123456789012"
+KEY = "1234abcd-12ab-34cd-56ef-1234567890ab"
+KEY_ARN = "arn:aws:kms:us-east-1:%s:key/%s" % (ACCT, KEY)
+
+class Err(Exception):
+    def __init__(self, code):
+        Exception.__init__(self, code)
+        self.response = {"Error": {"Code": code, "Message": code}}
+
+present = {"bucket", "role", "provider", "key"} if case in ("down-present", "down-other-run", "down-untagged", "down-role-fails") else set()
+state = {"policy_tries": 0, "key_state": "Enabled", "objects": 2, "put": set()}
+run_tag = "other-run" if case == "down-other-run" else RUN
+
+def tagsv():
+    if case == "down-untagged":
+        # Named like the run's pieces, with no run tag: not provably ours.
+        return [{"Key": "owner", "Value": "aerolvm-spike"}]
+    return [{"Key": "owner", "Value": "aerolvm-spike"}, {"Key": "aerol:run", "Value": run_tag}]
+
+def handle(svc, op, kw):
+    if (svc, op) == ("sts", "get_caller_identity"):
+        return {"Account": ACCT}
+    if (svc, op) == ("s3control", "get_public_access_block"):
+        if case == "account-block":
+            return {"PublicAccessBlockConfiguration": {"BlockPublicAcls": True, "IgnorePublicAcls": True,
+                                                       "BlockPublicPolicy": True, "RestrictPublicBuckets": True}}
+        raise Err("NoSuchPublicAccessBlockConfiguration")
+    if svc == "s3":
+        if op == "generate_presigned_url":
+            return "https://b.s3.us-east-1.amazonaws.com/%s?X-Amz-Signature=fake" % kw["Params"]["Key"]
+        if op == "create_bucket":
+            present.add("bucket")
+            return {}
+        if "bucket" not in present:
+            raise Err("404" if op == "head_bucket" else "NoSuchBucket")
+        if op == "get_bucket_tagging":
+            return {"TagSet": tagsv()}
+        if op == "put_object":
+            state["put"].add(kw["Key"])
+        if op == "list_object_versions":
+            return {"Versions": [{"Key": "k%d" % i, "VersionId": "null"} for i in range(state["objects"])], "IsTruncated": False}
+        if op == "delete_objects":
+            state["objects"] = 0
+        if op == "delete_bucket":
+            present.discard("bucket")
+        return {}
+    if svc == "iam":
+        if op == "create_open_id_connect_provider":
+            # IAM reads the issuer's discovery document as it creates the
+            # provider, and refuses one it cannot read (run m2-kms-1203b).
+            if ".well-known/openid-configuration" not in state["put"]:
+                raise Err("InvalidInput")
+            present.add("provider")
+            return {"OpenIDConnectProviderArn": "arn:aws:iam::%s:oidc-provider/%s" % (ACCT, kw["Url"][len("https://"):])}
+        if op == "create_role":
+            present.add("role")
+            return {"Role": {"Arn": "arn:aws:iam::%s:role/%s" % (ACCT, kw["RoleName"])}}
+        if op in ("delete_open_id_connect_provider", "get_open_id_connect_provider"):
+            if "provider" not in present:
+                raise Err("NoSuchEntity")
+            if op.startswith("delete"):
+                present.discard("provider")
+                return {}
+            return {"Url": "https://b", "Tags": tagsv()}
+        if "role" not in present:
+            raise Err("NoSuchEntity")
+        if op == "get_role":
+            return {"Role": {"Arn": "arn:aws:iam::%s:role/r" % ACCT, "Tags": tagsv()}}
+        if op == "list_role_policies":
+            return {"PolicyNames": []}
+        if op == "list_attached_role_policies":
+            return {"AttachedPolicies": []}
+        if op == "delete_role":
+            if case == "down-role-fails":
+                raise Err("DeleteConflict")
+            present.discard("role")
+        return {}
+    if svc == "kms":
+        if op == "describe_key":
+            if "key" not in present:
+                raise Err("NotFoundException")
+            return {"KeyMetadata": {"KeyId": KEY, "Arn": KEY_ARN, "KeyState": state["key_state"]}}
+        if op == "list_keys":
+            return {"Keys": [], "Truncated": False}
+        if op == "list_resource_tags":
+            return {"Tags": [{"TagKey": t["Key"], "TagValue": t["Value"]} for t in tagsv()]}
+        if op == "create_key":
+            present.add("key")
+            return {"KeyMetadata": {"KeyId": KEY, "Arn": KEY_ARN}}
+        if op == "put_key_policy":
+            # The first try fails as IAM's eventual consistency does.
+            state["policy_tries"] += 1
+            if state["policy_tries"] == 1:
+                raise Err("MalformedPolicyDocumentException")
+        if op == "schedule_key_deletion":
+            state["key_state"] = "PendingDeletion"
+        return {}
+    raise SystemExit("unexpected call %s.%s" % (svc, op))
+
+class Client:
+    def __init__(self, svc):
+        self.svc = svc
+    def __getattr__(self, op):
+        def f(**kw):
+            calls.append([self.svc, op, kw])
+            return handle(self.svc, op, kw)
+        return f
+
+if case == "dry":
+    sys.modules["boto3"] = None
+    sys.modules["botocore"] = None
+    sys.modules["botocore.config"] = None
+else:
+    boto3 = types.ModuleType("boto3")
+    boto3.client = lambda svc, **kw: Client(svc)
+    botocore = types.ModuleType("botocore")
+    cfg = types.ModuleType("botocore.config")
+    cfg.Config = lambda **kw: kw
+    botocore.config = cfg
+    sys.modules.update({"boto3": boto3, "botocore": botocore, "botocore.config": cfg})
+    time.sleep = lambda s: None
+sys.argv = [script] + args
+try:
+    runpy.run_path(script, run_name="__main__")
+    code = 0
+except SystemExit as e:
+    code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+json.dump({"code": code, "calls": calls}, open(os.path.join(work, "calls.json"), "w"), default=str)
+print("HARNESS EXIT %d" % code)
+`
+
+// runKMSAWS runs the harness; it returns the output, the script's exit code
+// and the calls the fake boto3 saw.
+func runKMSAWS(t *testing.T, harnessCase string, args ...string) (string, int, [][]any) {
+	t.Helper()
+	work := t.TempDir()
+	script := filepath.Join(t.TempDir(), "harness.py")
+	mustWrite(t, script, kmsAWSHarness)
+	cmd := exec.Command("python3", append([]string{"-I", "-B", script, k8sFile(t, "m2", "spb_kms_aws.py"), harnessCase, work}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v\n%s", err, out)
+	}
+	var got struct {
+		Code  int     `json:"code"`
+		Calls [][]any `json:"calls"`
+	}
+	if err := json.Unmarshal(mustRead(t, filepath.Join(work, "calls.json")), &got); err != nil {
+		t.Fatalf("calls.json: %v\n%s", err, out)
+	}
+	return string(out), got.Code, got.Calls
+}
+
+// dryCall is one "dry-run: <service>.<operation> <JSON>" line.
+type dryCall struct {
+	op   string
+	args map[string]any
+}
+
+var dryCallRE = regexp.MustCompile(`(?m)^dry-run: ([a-z0-9]+\.[a-z_]+) (\{.*\})$`)
+
+func dryCalls(t *testing.T, out string) []dryCall {
+	t.Helper()
+	var calls []dryCall
+	for _, m := range dryCallRE.FindAllStringSubmatch(out, -1) {
+		var args map[string]any
+		if err := json.Unmarshal([]byte(m[2]), &args); err != nil {
+			t.Fatalf("%s: %v", m[0], err)
+		}
+		calls = append(calls, dryCall{m[1], args})
+	}
+	return calls
+}
+
+func findCall(t *testing.T, calls []dryCall, op string) (int, map[string]any) {
+	t.Helper()
+	for i, c := range calls {
+		if c.op == op {
+			return i, c.args
+		}
+	}
+	t.Fatalf("no %s call among %v", op, calls)
+	return -1, nil
+}
+
+// jsonField parses a policy that travels as a JSON string in a call.
+func jsonField(t *testing.T, args map[string]any, name string) map[string]any {
+	t.Helper()
+	raw, _ := args[name].(string)
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("%s is not a JSON policy: %v (%q)", name, err, raw)
+	}
+	return doc
+}
+
+// principals walks a policy's statements and returns every principal
+// value it names.
+// principals lists the principals of doc's statements with this effect: a
+// wildcard in a Deny takes away from everyone, which is the point of one.
+func principals(doc map[string]any, effect string) []string {
+	var out []string
+	stmts, _ := doc["Statement"].([]any)
+	for _, s := range stmts {
+		if s.(map[string]any)["Effect"] != effect {
+			continue
+		}
+		p := s.(map[string]any)["Principal"]
+		switch v := p.(type) {
+		case string:
+			out = append(out, v)
+		case map[string]any:
+			for _, x := range v {
+				switch y := x.(type) {
+				case string:
+					out = append(out, y)
+				case []any:
+					for _, z := range y {
+						out = append(out, fmt.Sprint(z))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func kmsPCRsFixture(t *testing.T) (string, string) {
+	t.Helper()
+	pcr0 := strings.Repeat("a1", 48)
+	path := filepath.Join(t.TempDir(), "nitro-guest_x86_64.pcrs.json")
+	mustWrite(t, path, fmt.Sprintf(`{"HashAlgorithm":"SHA384","PCR0":"%s","PCR1":"%s"}`, pcr0, strings.Repeat("b", 96)))
+	return path, pcr0
+}
+
+// checkKMSUpCalls checks a dry run of up: the calls in order, the bucket
+// open to reads of .well-known/* only, the links, the provider, the trust
+// policy and the key policy, whose PCR19 is computed here.
+func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
+	t.Helper()
+	calls := dryCalls(t, out)
+	bucket := "aerol-itest-issuer-" + run
+	host := bucket + ".s3.us-east-1.amazonaws.com"
+	issuer := "https://" + host
+	roleARN := "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-" + run
+	providerARN := "arn:aws:iam::" + kmsDryAccount + ":oidc-provider/" + host
+
+	// Every call, in this order; the account's own block is read before
+	// anything is made.
+	last := -1
+	for _, op := range []string{"sts.get_caller_identity", "s3control.get_public_access_block", "s3.create_bucket", "s3.put_bucket_tagging",
+		"s3.put_public_access_block", "s3.put_bucket_policy", "s3.put_object", "s3.generate_presigned_url", "iam.create_open_id_connect_provider",
+		"iam.create_role", "kms.describe_key", "kms.create_key", "kms.create_alias", "kms.put_key_policy"} {
+		i, _ := findCall(t, calls, op)
+		if i < last {
+			t.Errorf("%s comes before an earlier step", op)
+		}
+		last = i
+	}
+	if _, a := findCall(t, calls, "s3.create_bucket"); a["Bucket"] != bucket {
+		t.Errorf("bucket %v, want %s", a["Bucket"], bucket)
+	}
+	_, pab := findCall(t, calls, "s3.put_public_access_block")
+	if want := map[string]any{"BlockPublicAcls": true, "IgnorePublicAcls": true, "BlockPublicPolicy": false, "RestrictPublicBuckets": false}; !reflect.DeepEqual(pab["PublicAccessBlockConfiguration"], want) {
+		t.Errorf("bucket's Block Public Access %v, want %v (off for policies only)", pab["PublicAccessBlockConfiguration"], want)
+	}
+	_, bp := findCall(t, calls, "s3.put_bucket_policy")
+	bpol := jsonField(t, bp, "Policy")
+	wantBP := map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{"Sid": "PublicIssuerDocuments", "Effect": "Allow",
+		"Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::" + bucket + "/.well-known/*"}}}
+	if !reflect.DeepEqual(bpol, wantBP) {
+		t.Errorf("bucket policy %v\nwant %v", bpol, wantBP)
+	}
+	links := map[string]bool{}
+	for _, c := range calls {
+		if c.op != "s3.generate_presigned_url" {
+			continue
+		}
+		p, _ := c.args["Params"].(map[string]any)
+		if c.args["ClientMethod"] != "put_object" || c.args["ExpiresIn"] != float64(7200) || p["ContentType"] != "application/json" || p["Bucket"] != bucket {
+			t.Errorf("a PUT link that is not a 2 h put_object with Content-Type application/json signed: %v", c.args)
+		}
+		links[fmt.Sprint(p["Key"])] = true
+	}
+	if !links[".well-known/openid-configuration"] || !links[".well-known/jwks.json"] || len(links) != 2 {
+		t.Errorf("PUT links for %v, want the two issuer documents", links)
+	}
+	pi, prov := findCall(t, calls, "iam.create_open_id_connect_provider")
+	if prov["Url"] != issuer || !reflect.DeepEqual(prov["ClientIDList"], []any{cloudidentity.DefaultAudience}) {
+		t.Errorf("OIDC provider %v", prov)
+	}
+	// IAM reads the issuer's discovery document as it creates the provider
+	// (run m2-kms-1203b failed without it), so both documents are in the
+	// bucket first. The discovery document is sandboxd's own, byte for
+	// byte, and the JWKS has no key.
+	wantDiscovery, err := cloudidentity.Discovery(issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := map[string]string{}
+	for i, c := range calls {
+		if c.op != "s3.put_object" {
+			continue
+		}
+		key := fmt.Sprint(c.args["Key"])
+		if i > pi || c.args["Bucket"] != bucket || c.args["ContentType"] != "application/json" || c.args["ExpectedBucketOwner"] != kmsDryAccount {
+			t.Errorf("put_object %s: after the provider, or not this bucket's JSON: %v", key, c.args)
+		}
+		put[key] = fmt.Sprint(c.args["Body"])
+	}
+	if got := put[".well-known/openid-configuration"]; got != string(wantDiscovery) {
+		t.Errorf("the discovery document up puts\n%s\nis not sandboxd's\n%s", got, wantDiscovery)
+	}
+	if got := put[".well-known/jwks.json"]; got != `{"keys":[]}` || len(put) != 2 {
+		t.Errorf("up puts %v, want the discovery document and a JWKS with no key", put)
+	}
+	if canon, err := cloudidentity.ValidateIssuerURL(issuer); err != nil || canon != issuer {
+		t.Errorf("sandboxd would not take issuer %s as it is: %q, %v", issuer, canon, err)
+	}
+
+	_, role := findCall(t, calls, "iam.create_role")
+	trust := jsonField(t, role, "AssumeRolePolicyDocument")
+	// The token must carry the sandbox session tag, and only it: a token
+	// from the plain sign route (no tag) cannot become this role.
+	wantTrust := map[string]any{"Version": "2012-10-17", "Statement": []any{map[string]any{
+		"Sid": "SandboxTokenOfThisIssuer", "Effect": "Allow", "Principal": map[string]any{"Federated": providerARN},
+		"Action": []any{"sts:AssumeRoleWithWebIdentity", "sts:TagSession"},
+		"Condition": map[string]any{
+			"StringEquals":              map[string]any{host + ":aud": cloudidentity.DefaultAudience, host + ":sub": cloudidentity.Subject("", "kms")},
+			"StringLike":                map[string]any{"aws:RequestTag/" + cloudidentity.SessionTagSandbox: "*"},
+			"ForAllValues:StringEquals": map[string]any{"aws:TagKeys": []any{cloudidentity.SessionTagSandbox}}}}}}
+	if !reflect.DeepEqual(trust, wantTrust) {
+		t.Errorf("trust policy %v\nwant %v", trust, wantTrust)
+	}
+
+	_, kp := findCall(t, calls, "kms.put_key_policy")
+	if kp["KeyId"] != kmsDryKeyARN || kp["PolicyName"] != "default" {
+		t.Errorf("put_key_policy on %v %v", kp["KeyId"], kp["PolicyName"])
+	}
+	k, err := confidential.NewKMS(roleARN, kmsDryKeyARN, issuer)
+	if err != nil {
+		t.Fatalf("pkg/confidential refuses the run's settings: %v", err)
+	}
+	pcr17 := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, confidential.ProfileSealed))
+	if pcr17 != kmsSealedPCR17 {
+		t.Fatalf("the sealed profile's PCR17 is %s, want %s", pcr17, kmsSealedPCR17)
+	}
+	pcr19 := confidential.MeasuredPCRHex(k.Text())
+	kpol := jsonField(t, kp, "Policy")
+	wantKP := map[string]any{"Version": "2012-10-17", "Statement": []any{
+		map[string]any{"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": map[string]any{"AWS": "arn:aws:iam::" + kmsDryAccount + ":root"},
+			"Action": "kms:*", "Resource": "*"},
+		map[string]any{"Sid": "AttestedSealedGuestDiskKey", "Effect": "Allow", "Principal": map[string]any{"AWS": roleARN},
+			"Action": []any{"kms:GenerateDataKey", "kms:Decrypt"}, "Resource": "*",
+			"Condition": map[string]any{
+				"StringEqualsIgnoreCase": map[string]any{
+					"kms:RecipientAttestation:PCR0":  pcr0,
+					"kms:RecipientAttestation:PCR17": pcr17,
+					"kms:RecipientAttestation:PCR19": pcr19},
+				"StringEquals": map[string]any{
+					"kms:EncryptionContext:" + cloudidentity.SessionTagSandbox: "${aws:PrincipalTag/" + cloudidentity.SessionTagSandbox + "}",
+					"kms:EncryptionContext:purpose":                            "disk"}}},
+		// Every call that can hand out the key's material, by anyone,
+		// needs an attestation document: a call with none (an admin's, a
+		// leaked session's, a grantee's) is refused whatever else allows
+		// it. ReEncrypt never takes one, so it is refused outright.
+		map[string]any{"Sid": "NoKeyMaterialWithoutAttestation", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR0": "true"}}},
+		// ...and a call whose document is of another image: a principal
+		// with its own grant cannot take the key into its own enclave. A
+		// second statement, not a second condition: one statement's
+		// conditions must all hold.
+		map[string]any{"Sid": "NoKeyMaterialForAnotherImage", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}},
+		// ...an open guest: its host can run commands in it and read the
+		// key, so a grant of its own must not reach one either...
+		map[string]any{"Sid": "NoKeyMaterialUnlessSealed", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR17": pcr17}}},
+		// ...and a guest set up for another role or issuer: it takes any
+		// token its host hands it and runs any agent its host declares,
+		// as no server's release (and its PCR16 check) stands in between.
+		map[string]any{"Sid": "NoKeyMaterialForAnotherRoleOrIssuer", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}},
+	}}
+	if !reflect.DeepEqual(kpol, wantKP) {
+		got, _ := json.MarshalIndent(kpol, "", " ")
+		want, _ := json.MarshalIndent(wantKP, "", " ")
+		t.Errorf("key policy\n%s\nwant\n%s", got, want)
+	}
+	for name, doc := range map[string]map[string]any{"trust policy": trust, "key policy": kpol} {
+		for _, p := range principals(doc, "Allow") {
+			if strings.Contains(p, "*") {
+				t.Errorf("%s allows a wildcard principal %q", name, p)
+			}
+		}
+	}
+	// The PUT links are bearer links: never printed.
+	if strings.Contains(out, "X-Amz-Signature") {
+		t.Errorf("a PUT link was printed\n%s", out)
+	}
+	if !strings.Contains(out, "COST kms: one KMS key at about $1 a month") || !strings.Contains(out, "7 days") {
+		t.Errorf("no cost line\n%s", out)
+	}
+}
+
+// checkKMSEnv checks the kms.env up wrote: mode 0600 and the values the
+// step reads, PCR19 the key policy's.
+func checkKMSEnv(t *testing.T, path, run string) {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Errorf("kms.env mode %v, want 0600", st.Mode().Perm())
+	}
+	env := map[string]string{}
+	for _, line := range strings.Split(string(mustRead(t, path)), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(k, "#") {
+			env[k] = v
+		}
+	}
+	issuer := "https://aerol-itest-issuer-" + run + ".s3.us-east-1.amazonaws.com"
+	roleARN := "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-" + run
+	k, _ := confidential.NewKMS(roleARN, kmsDryKeyARN, issuer)
+	want := map[string]string{"KEY_ARN": kmsDryKeyARN, "ROLE_ARN": roleARN, "ISSUER": issuer, "REGION": "us-east-1",
+		"PCR19": confidential.MeasuredPCRHex(k.Text())}
+	for name, v := range want {
+		if env[name] != v {
+			t.Errorf("kms.env %s=%q, want %q", name, env[name], v)
+		}
+	}
+	for _, name := range []string{"PUT_DISCOVERY", "PUT_JWKS"} {
+		if !strings.HasPrefix(env[name], "https://") {
+			t.Errorf("kms.env %s=%q, want a link", name, env[name])
+		}
+	}
+}
+
+// TestM2KMSAWSDryRunUp: up's dry run imports no boto3, prints every call
+// with the exact policies, and writes kms.env.
+func TestM2KMSAWSDryRunUp(t *testing.T) {
+	needTools(t, "python3")
+	pcrs, pcr0 := kmsPCRsFixture(t)
+	envPath := filepath.Join(t.TempDir(), "kms", "kms.env")
+	out, code, _ := runKMSAWS(t, "dry", "--dry-run", "up", "--run", "m2t-kms", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath)
+	if code != 0 {
+		t.Fatalf("up --dry-run: exit %d\n%s", code, out)
+	}
+	checkKMSUpCalls(t, out, "m2t-kms", pcr0)
+	checkKMSEnv(t, envPath, "m2t-kms")
+}
+
+// TestM2KMSAWSDryRunDown: down's dry run removes exactly the run's pieces:
+// the key's deletion scheduled for 7 days, the alias, the role, the
+// provider, the bucket's objects and the bucket.
+func TestM2KMSAWSDryRunDown(t *testing.T) {
+	needTools(t, "python3")
+	run := "m2t-kms"
+	out, code, _ := runKMSAWS(t, "dry", "down", "--dry-run", "--run", run, "--region", "us-east-1")
+	if code != 0 {
+		t.Fatalf("down --dry-run: exit %d\n%s", code, out)
+	}
+	calls := dryCalls(t, out)
+	host := "aerol-itest-issuer-" + run + ".s3.us-east-1.amazonaws.com"
+	for op, want := range map[string]map[string]any{
+		"kms.schedule_key_deletion":           {"KeyId": "00000000-0000-0000-0000-000000000000", "PendingWindowInDays": float64(7)},
+		"kms.delete_alias":                    {"AliasName": "alias/aerol-itest-kms-" + run},
+		"iam.delete_role":                     {"RoleName": "aerol-itest-kms-" + run},
+		"iam.delete_open_id_connect_provider": {"OpenIDConnectProviderArn": "arn:aws:iam::" + kmsDryAccount + ":oidc-provider/" + host},
+		"s3.list_object_versions":             {"Bucket": "aerol-itest-issuer-" + run, "ExpectedBucketOwner": kmsDryAccount},
+		"s3.delete_bucket":                    {"Bucket": "aerol-itest-issuer-" + run, "ExpectedBucketOwner": kmsDryAccount},
+	} {
+		if _, args := findCall(t, calls, op); !reflect.DeepEqual(args, want) {
+			t.Errorf("%s %v, want %v", op, args, want)
+		}
+	}
+	// Nothing it names is another run's.
+	for _, c := range calls {
+		for _, f := range []string{"Bucket", "RoleName", "AliasName", "OpenIDConnectProviderArn"} {
+			if v, ok := c.args[f]; ok && !strings.Contains(fmt.Sprint(v), run) {
+				t.Errorf("%s names %s=%v, not the run's", c.op, f, v)
+			}
+		}
+	}
+}
+
+func callOps(calls [][]any) []string {
+	var ops []string
+	for _, c := range calls {
+		ops = append(ops, fmt.Sprint(c[0], ".", c[1]))
+	}
+	return ops
+}
+
+func hasOp(calls [][]any, op string) int {
+	n := 0
+	for _, o := range callOps(calls) {
+		if o == op {
+			n++
+		}
+	}
+	return n
+}
+
+// TestM2KMSAWSFakeBoto3: up and down with a fake boto3. up retries the key
+// policy while IAM does not know the role yet, and stops before making
+// anything when the account's Block Public Access forbids a public
+// policy; down is fine with every piece gone, removes every piece of its
+// run, and leaves a piece tagged for another run alone.
+func TestM2KMSAWSFakeBoto3(t *testing.T) {
+	needTools(t, "python3")
+	pcrs, _ := kmsPCRsFixture(t)
+	makers := []string{"s3.create_bucket", "iam.create_open_id_connect_provider", "iam.create_role", "kms.create_key"}
+	deleters := []string{"kms.schedule_key_deletion", "iam.delete_role", "s3.delete_bucket", "s3.delete_objects"}
+
+	t.Run("up", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), "kms.env")
+		out, code, calls := runKMSAWS(t, "up-ok", "up", "--run", "m2t-fake", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath)
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		for _, op := range makers {
+			if hasOp(calls, op) != 1 {
+				t.Errorf("%s called %d times, want once: %v", op, hasOp(calls, op), callOps(calls))
+			}
+		}
+		if hasOp(calls, "kms.put_key_policy") != 2 {
+			t.Errorf("put_key_policy not retried after MalformedPolicyDocumentException: %v", callOps(calls))
+		}
+		if st, err := os.Stat(envPath); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("kms.env: %v %v", st, err)
+		}
+		if strings.Contains(out, "X-Amz-Signature") {
+			t.Errorf("a PUT link was printed\n%s", out)
+		}
+	})
+	t.Run("account block", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), "kms.env")
+		out, code, calls := runKMSAWS(t, "account-block", "up", "--run", "m2t-fake", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath)
+		if code != 2 || !strings.Contains(out, "Block Public Access") || !strings.Contains(out, "Nothing was made") {
+			t.Fatalf("exit %d (want 2 and a clear message)\n%s", code, out)
+		}
+		for _, op := range makers {
+			if hasOp(calls, op) != 0 {
+				t.Errorf("%s was called though the account forbids the bucket: %v", op, callOps(calls))
+			}
+		}
+		if _, err := os.Stat(envPath); err == nil {
+			t.Error("kms.env written")
+		}
+	})
+	t.Run("down, all gone", func(t *testing.T) {
+		out, code, calls := runKMSAWS(t, "down-gone", "down", "--run", "m2t-fake", "--region", "us-east-1")
+		if code != 0 || !strings.Contains(out, "left: none") {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		for _, op := range deleters[:1] {
+			if hasOp(calls, op) != 0 {
+				t.Errorf("%s with nothing there: %v", op, callOps(calls))
+			}
+		}
+	})
+	t.Run("down, all there", func(t *testing.T) {
+		out, code, calls := runKMSAWS(t, "down-present", "down", "--run", "m2t-fake", "--region", "us-east-1")
+		if code != 0 || !strings.Contains(out, "left: none") {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		for _, op := range append(deleters, "iam.delete_open_id_connect_provider", "kms.delete_alias") {
+			if hasOp(calls, op) != 1 {
+				t.Errorf("%s called %d times, want once: %v", op, hasOp(calls, op), callOps(calls))
+			}
+		}
+	})
+	// A piece of another run, or one with no run tag at all, is left
+	// alone: the OIDC provider too, which down used to delete by its name.
+	for _, c := range []struct{ name, harness string }{{"another run's", "down-other-run"}, {"no run tag", "down-untagged"}} {
+		t.Run("down, "+c.name, func(t *testing.T) {
+			out, code, calls := runKMSAWS(t, c.harness, "down", "--run", "m2t-fake", "--region", "us-east-1")
+			if code != 1 || !strings.Contains(out, "left alone") {
+				t.Fatalf("exit %d (want 1, pieces left alone)\n%s", code, out)
+			}
+			for _, op := range append(deleters, "iam.delete_open_id_connect_provider", "kms.delete_alias") {
+				if hasOp(calls, op) != 0 {
+					t.Errorf("%s on a piece not provably this run's: %v", op, callOps(calls))
+				}
+			}
+		})
+	}
+	// A role down could not delete keeps its bucket: the bucket's name is
+	// the issuer the role trusts, and anyone could make a bucket of that
+	// name again once it is gone.
+	t.Run("down, the role stays", func(t *testing.T) {
+		out, code, calls := runKMSAWS(t, "down-role-fails", "down", "--run", "m2t-fake", "--region", "us-east-1")
+		if code != 1 || !strings.Contains(out, "role: FAILED") || !strings.Contains(out, "bucket aerol-itest-issuer-m2t-fake: kept") {
+			t.Fatalf("exit %d (want 1, the role's failure and the bucket kept)\n%s", code, out)
+		}
+		for _, op := range []string{"s3.delete_bucket", "s3.delete_objects"} {
+			if hasOp(calls, op) != 0 {
+				t.Errorf("%s while the role that trusts the bucket's issuer is still there: %v", op, callOps(calls))
+			}
+		}
+		if hasOp(calls, "kms.schedule_key_deletion") != 1 {
+			t.Errorf("the key's deletion not scheduled: %v", callOps(calls))
+		}
+	})
+}
+
+// TestM2SPBDryRunKMSPieces: spb.sh with the sandboxd-kms step makes the
+// AWS pieces after the approval and before the kit (which then carries
+// kms.env, 0600, and spb_kms.py but not the laptop's spb_kms_aws.py), and
+// removes them on exit after the machine is gone. A dry run calls no aws.
+func TestM2SPBDryRunKMSPieces(t *testing.T) {
+	needTools(t, "python3", "git", "openssl", "od", "tar")
+	g := m2GuestRepo(t)
+	state := t.TempDir()
+	out, code, calls := m2RunAt(t, filepath.Join(g.m2, "spb.sh"), []string{"M2_STATE=" + state, "M2_SPB_GUEST_DIR=" + g.guest, "M2_SPB_STEPS=sandboxd-kms"},
+		"--dry-run", "--run", "m2t-kms")
+	if code != 0 || calls != "" {
+		t.Fatalf("spb.sh --dry-run: exit %d, aws calls %q\n%s", code, calls, out)
+	}
+	checkKMSUpCalls(t, out, "m2t-kms", g.pcrs["PCR0"])
+	sd := filepath.Join(state, "m2t-kms")
+	checkKMSEnv(t, filepath.Join(sd, "kms", "kms.env"), "m2t-kms")
+	order := []string{"COST planned", "dry-run: kms.put_key_policy", "--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(",
+		"dry-run: aws ec2 terminate-instances", "dry-run: kms.schedule_key_deletion", "dry-run: s3.delete_bucket", "leak check"}
+	last := -1
+	for _, w := range order {
+		i := strings.Index(out, w)
+		if i < 0 || i < last {
+			t.Errorf("%q missing or out of order (want %v)\n%s", w, order, out)
+		}
+		last = i
+	}
+	list, err := exec.Command("tar", "-tzf", filepath.Join(sd, "kit.tgz")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("tar -tzf: %v\n%s", err, list)
+	}
+	for _, f := range []string{"kms.env", "spb_kms.py", "spb-sandboxd.sh"} {
+		if !regexp.MustCompile(`(?m)^(\./)?` + regexp.QuoteMeta(f) + `$`).Match(list) {
+			t.Errorf("kit.tgz lacks %s:\n%s", f, list)
+		}
+	}
+	if strings.Contains(string(list), "spb_kms_aws.py") {
+		t.Errorf("kit.tgz ships the laptop's spb_kms_aws.py:\n%s", list)
+	}
+	if ud := string(mustRead(t, filepath.Join(sd, "userdata-spb.sh"))); !strings.Contains(ud, "sandboxd-kms") {
+		t.Errorf("user data does not ask for sandboxd-kms")
+	}
+
+	// Without the step, no KMS piece is made or removed.
+	out, code, _ = m2RunAt(t, filepath.Join(g.m2, "spb.sh"), []string{"M2_STATE=" + t.TempDir(), "M2_SPB_GUEST_DIR=" + g.guest, "M2_SPB_STEPS=eif-attest"},
+		"--dry-run", "--run", "m2t-nokms")
+	if code != 0 || strings.Contains(out, "kms.") || strings.Contains(out, "COST kms") {
+		t.Fatalf("without sandboxd-kms: exit %d, or KMS calls\n%s", code, out)
+	}
+}
+
+// kmsStandIn is sandboxd on a Nitro node in confidential mode with a KMS
+// key, as far as the sandboxd-kms step asks it things, plus the S3 bucket
+// the issuer documents go to (/s3/...). It reads the env file the step
+// rewrites (profile, agents) on each create, keeps each stopped sandbox's
+// manifest and disk where sandboxd does (stopped/<id>/), and writes the
+// audit log's guest_attestation and identity.token_issued records. fault
+// names the one thing it gets wrong.
+type kmsStandIn struct {
+	mu                             sync.Mutex
+	dir, envFile                   string
+	issuer, keyARN, roleARN, pcr19 string
+	fault                          string
+	next, starts                   int
+	sb                             map[string]*kmsGuest
+	s3                             map[string][]byte
+	keys                           []string
+	roleOK                         bool
+	noted                          bool
+}
+
+type kmsGuest struct {
+	status, key string
+	boot        int
+}
+
+const kmsZeroAgent = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+func (s *kmsStandIn) env() map[string]string {
+	out := map[string]string{}
+	raw, _ := os.ReadFile(s.envFile)
+	for _, line := range strings.Split(string(raw), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (s *kmsStandIn) newKey() string {
+	b := make([]byte, 48)
+	_, _ = rand.Read(b)
+	k := base64.StdEncoding.EncodeToString(b)
+	s.keys = append(s.keys, k)
+	return k
+}
+
+func (s *kmsStandIn) audit(t *testing.T, ev map[string]any) {
+	f, err := os.OpenFile(filepath.Join(s.dir, "audit.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer f.Close()
+	if !s.noted {
+		// Other kinds and a broken line first: the step finds its own.
+		_, _ = f.WriteString(`{"kind":"egress","sandbox_id":"sb-x"}` + "\nnot json\n")
+		s.noted = true
+	}
+	line, _ := json.Marshal(ev)
+	_, _ = f.Write(append(line, '\n'))
+}
+
+func (s *kmsStandIn) token(t *testing.T, id string) {
+	s.audit(t, map[string]any{"kind": "identity.token_issued", "sandbox_id": id, "result": "success",
+		"reason": "role_tag=kms kid=k1 jti=j1 exp=1 aud=sts.amazonaws.com release=attested"})
+}
+
+func (s *kmsStandIn) attest(t *testing.T, id, reason, profile string) {
+	result := "failure"
+	if reason == "verified" {
+		result = "success"
+	}
+	p19 := s.pcr19
+	if s.fault == "wrong-pcr19" {
+		p19 = measureHex(confidential.KMSNone)
+	}
+	s.audit(t, map[string]any{"kind": "guest_attestation", "sandbox_id": id, "result": result, "reason": reason,
+		"ref": "pcr0=" + strings.Repeat("a", 96) + " pcr17=" + measureHex("aerolvm-profile/1 name="+profile) + " pcr19=" + p19 + " nonce=00"})
+}
+
+// kmsDisk is a stopped disk: 16 parts of 64 KiB. Part 0 changes with each
+// boot (a superblock), parts 1-11 hold data under the key, 12-15 were never
+// written (zeros).
+func kmsDisk(key string, boot int) []byte {
+	var out []byte
+	for i := 0; i < 16; i++ {
+		seed := fmt.Sprintf("%s/%d", key, i)
+		switch {
+		case i == 0:
+			seed = fmt.Sprintf("%s/boot/%d", key, boot)
+		case i >= 12:
+			out = append(out, make([]byte, 64<<10)...)
+			continue
+		}
+		sum := sha256.Sum256([]byte(seed))
+		out = append(out, bytes.Repeat(sum[:], (64<<10)/len(sum))...)
+	}
+	return out
+}
+
+func (s *kmsStandIn) stoppedDir(id string) string { return filepath.Join(s.dir, "stopped", id) }
+
+func (s *kmsStandIn) handler(t *testing.T) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := func(code int, v any) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.sb == nil {
+			s.sb, s.s3 = map[string]*kmsGuest{}, map[string][]byte{}
+		}
+		p := r.URL.Path
+		parts := strings.Split(p, "/")
+		var id string
+		var g *kmsGuest
+		if len(parts) > 3 && parts[1] == "v1" && parts[2] == "sandboxes" {
+			id, g = parts[3], s.sb[parts[3]]
+		}
+		profile := s.env()["SB_FIRECRACKER_NITRO_PROFILE"]
+		switch {
+		case p == "/health":
+			reply(200, map[string]string{"status": "ok"})
+		case p == "/v1/runtimes":
+			reply(200, map[string]any{"runtimes": []map[string]any{
+				{"name": "firecracker", "backend": "kvm", "available": false},
+				{"name": "firecracker-nitro", "backend": "nitro", "available": true}}})
+		case p == "/.well-known/openid-configuration":
+			reply(200, map[string]any{"issuer": s.issuer, "jwks_uri": s.issuer + "/.well-known/jwks.json", "id_token_signing_alg_values_supported": []string{"RS256"}})
+		case p == "/.well-known/jwks.json":
+			reply(200, map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "k1", "n": "x", "e": "AQAB"}}})
+		case strings.HasPrefix(p, "/s3/.well-known/") && r.Method == http.MethodPut:
+			// A presigned PUT: signed, Content-Type application/json, and
+			// never sandboxd's admin token.
+			if r.URL.Query().Get("X-Amz-Signature") == "" || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Authorization") != "" {
+				reply(http.StatusForbidden, map[string]string{"error": "SignatureDoesNotMatch"})
+				return
+			}
+			s.s3[p] = raw
+			w.WriteHeader(200)
+		case strings.HasPrefix(p, "/s3/.well-known/"):
+			got, ok := s.s3[p]
+			if !ok {
+				w.WriteHeader(404)
+				return
+			}
+			if s.fault == "publish-mismatch" {
+				got = append(append([]byte{}, got...), ' ')
+			}
+			_, _ = w.Write(got)
+		case p == "/v1/identity/roles/kms" && r.Method == http.MethodPut:
+			s.roleOK = body["min_role"] == "admin"
+			reply(200, map[string]string{"tag": "kms", "min_role": fmt.Sprint(body["min_role"])})
+		case p == "/v1/sandboxes" && r.Method == http.MethodGet:
+			list := []map[string]string{}
+			for sid, sg := range s.sb {
+				list = append(list, map[string]string{"id": sid, "status": sg.status})
+			}
+			reply(200, list)
+		case p == "/v1/sandboxes" && r.Method == http.MethodPost:
+			idn, _ := body["identity"].(map[string]any)
+			if !s.roleOK || idn["role_tag"] != "kms" || idn["aws_role_arn"] != s.roleARN || !strings.Contains(fmt.Sprint(body["image"]), "@sha256:") ||
+				body["runtime"] != "firecracker-nitro" {
+				reply(http.StatusBadRequest, map[string]string{"error": "not a confidential KMS create"})
+				return
+			}
+			s.next++
+			nid := fmt.Sprintf("sb-k%d", s.next)
+			env := s.env()
+			// The server releases only to the profiles it lists, sealed
+			// alone by default (internal/config confidential.go).
+			releasesTo := strings.Split(cmp.Or(env["SB_CONFIDENTIAL_PROFILES"], "sealed"), ",")
+			switch {
+			case env["SB_CONFIDENTIAL_AGENT_SHA256"] == kmsZeroAgent && s.fault != "agent-released":
+				s.attest(t, nid, "release_refused", profile)
+				reply(500, map[string]string{"error": "create failed"})
+				return
+			case !slices.Contains(releasesTo, profile):
+				s.attest(t, nid, "release_refused", profile)
+				reply(500, map[string]string{"error": "create failed"})
+				return
+			case profile == "open" && s.fault != "open-starts":
+				if s.fault != "open-not-released" {
+					s.token(t, nid)
+				}
+				s.attest(t, nid, "guest_failed", profile)
+				reply(500, map[string]string{"error": "create failed"})
+				return
+			}
+			s.sb[nid] = &kmsGuest{status: "started", key: s.newKey()}
+			if s.fault != "no-release" {
+				s.token(t, nid)
+			}
+			s.attest(t, nid, "verified", profile)
+			reply(http.StatusCreated, map[string]any{"id": nid, "status": "started", "runtime": "firecracker-nitro"})
+		case g == nil:
+			reply(http.StatusNotFound, map[string]string{"error": r.Method + " " + p})
+		case strings.HasSuffix(p, "/toolbox/process/execute"):
+			if s.fault == "exec-open" {
+				reply(200, map[string]any{"stdout": "spb", "exit_code": 0})
+				return
+			}
+			reply(http.StatusForbidden, map[string]string{"error": "refused: this confidential sandbox's profile is sealed; the host cannot run commands in it or read its files"})
+		case strings.HasSuffix(p, "/toolbox/health"):
+			if g.status != "started" {
+				reply(http.StatusConflict, map[string]string{"error": "not running"})
+				return
+			}
+			reply(200, map[string]string{"status": "ok"})
+		case strings.Contains(p, "/toolbox/proxy/"):
+			if s.fault == "proxy-sealed" {
+				reply(http.StatusForbidden, map[string]string{"error": "refused: this confidential sandbox's profile is sealed"})
+				return
+			}
+			reply(http.StatusForbidden, map[string]string{"error": "port not exposed"})
+		case strings.HasSuffix(p, "/stop"):
+			if g.status != "started" {
+				reply(http.StatusConflict, map[string]string{"error": "not running"})
+				return
+			}
+			g.status = "stopped"
+			gm := map[string]any{"sandbox_id": id, "owner": "", "profile": profile, "agent": "sha256:" + strings.Repeat("3", 64),
+				"kms": map[string]string{"region": "us-east-1", "role_arn": s.roleARN, "key_arn": s.keyARN, "issuer": s.issuer}}
+			if s.fault != "no-wrapped-key" {
+				gm["wrapped_key"] = g.key
+			}
+			m, _ := json.Marshal(map[string]any{"version": 1, "sandbox_id": id, "vsock_cid": 3, "cold": true, "guest_measure": gm})
+			_ = os.MkdirAll(s.stoppedDir(id), 0o755)
+			_ = os.WriteFile(filepath.Join(s.stoppedDir(id), "manifest.json"), m, 0o600)
+			_ = os.WriteFile(filepath.Join(s.stoppedDir(id), "rootfs.ext4"), kmsDisk(g.key, g.boot), 0o600)
+			reply(200, map[string]string{"status": "stopped"})
+		case strings.HasSuffix(p, "/start"):
+			var m struct {
+				GuestMeasure struct {
+					WrappedKey string `json:"wrapped_key"`
+				} `json:"guest_measure"`
+			}
+			mraw, _ := os.ReadFile(filepath.Join(s.stoppedDir(id), "manifest.json"))
+			_ = json.Unmarshal(mraw, &m)
+			s.starts++
+			bad := m.GuestMeasure.WrappedKey != g.key && s.fault != "wrong-key-starts"
+			if (s.fault == "start-fails" && s.starts == 1) || bad {
+				// The server released; KMS refused the guest.
+				s.token(t, id)
+				s.attest(t, id, "guest_failed", profile)
+				reply(500, map[string]string{"error": "start failed"})
+				return
+			}
+			g.boot++
+			if s.fault == "new-key-on-start" {
+				g.key = s.newKey()
+			}
+			g.status = "started"
+			s.token(t, id)
+			s.attest(t, id, "verified", profile)
+			reply(200, map[string]string{"status": "started"})
+		case r.Method == http.MethodDelete:
+			delete(s.sb, id)
+			if s.fault != "leftover" {
+				_ = os.RemoveAll(s.stoppedDir(id))
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			reply(http.StatusNotFound, map[string]string{"error": r.Method + " " + p})
+		}
+	})
+}
+
+const kmsStepHarness = `
+import os, sys, types
+kit, work = sys.argv[1], sys.argv[2]
+sys.path.insert(0, kit)
+import spb, spb_kms
+spb.RESULTS = os.path.join(work, "results.jsonl")
+spb_kms.run(types.SimpleNamespace(), spb.record, spb.say)
+spb.verdict(spb.RESULTS, {"sandboxd-kms"})
+`
+
+// TestM2SandboxdKMSStepVerdict: the sandboxd-kms step passes only when the
+// issuer documents are public, the first sandbox starts attested with
+// this key's PCR19 and its token released, and is sealed; its disk comes
+// back under the KMS key across a stop and a start; another sandbox's
+// key, an unknown agent and the open profile are each refused where they
+// should be; and nothing is left. Each fault fails it. No link, token or
+// wrapped key reaches its output or its results.
+func TestM2SandboxdKMSStepVerdict(t *testing.T) {
+	needTools(t, "python3", "bash")
+	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	for _, c := range []struct{ fault, verdict string }{
+		{"", "PASS"},
+		{"publish-mismatch", "FAIL"},  // the public issuer URL gives back other bytes
+		{"wrong-pcr19", "FAIL"},       // the attested PCR19 is not this key's
+		{"no-release", "FAIL"},        // no token released to A's guest
+		{"exec-open", "FAIL"},         // the agent ran an exec: not sealed
+		{"proxy-sealed", "FAIL"},      // the seal refused the port proxy
+		{"no-wrapped-key", "FAIL"},    // the stopped folder has no wrapped key
+		{"new-key-on-start", "FAIL"},  // the start made a new key: another disk
+		{"start-fails", "FAIL"},       // A's start failed
+		{"wrong-key-starts", "FAIL"},  // B started with A's key
+		{"agent-released", "FAIL"},    // an unknown agent got its sandbox
+		{"open-starts", "FAIL"},       // the open profile got its disk key
+		{"open-not-released", "FAIL"}, // the open guest was refused by the server, not KMS
+		{"leftover", "FAIL"},          // a stopped folder (a wrapped key) outlived its sandbox
+	} {
+		t.Run("fault "+c.fault, func(t *testing.T) {
+			work := t.TempDir()
+			stand := &kmsStandIn{dir: filepath.Join(work, "node"), envFile: filepath.Join(work, "sandboxd.env"), fault: c.fault,
+				keyARN: kmsDryKeyARN, roleARN: "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-m2t"}
+			mustMkdir(t, stand.dir)
+			srv := httptest.NewServer(stand.handler(t))
+			defer srv.Close()
+			stand.issuer = srv.URL + "/s3"
+			k := confidential.KMS{Region: "us-east-1", RoleARN: stand.roleARN, KeyARN: stand.keyARN, Issuer: stand.issuer}
+			stand.pcr19 = confidential.MeasuredPCRHex(k.Text())
+			const pat = "standin-admin-token-0123456789"
+			mustWrite(t, filepath.Join(work, "pat"), pat+"\n")
+			origEnv := "SB_PAT_TOKEN=" + pat + "\nSB_CONFIDENTIAL_KMS_KEY_ARN=" + stand.keyARN + "\nSB_FIRECRACKER_NITRO_PROFILE=sealed\n"
+			mustWrite(t, stand.envFile, origEnv)
+			link := func(name string) string { return srv.URL + "/s3/.well-known/" + name + "?X-Amz-Signature=standin-link" }
+			mustWrite(t, filepath.Join(work, "kms.env"), "# test\nKEY_ARN="+stand.keyARN+"\nROLE_ARN="+stand.roleARN+"\nISSUER="+stand.issuer+
+				"\nREGION=us-east-1\nPCR19="+stand.pcr19+"\nPUT_DISCOVERY="+link("openid-configuration")+"\nPUT_JWKS="+link("jwks.json")+"\n")
+			script := filepath.Join(t.TempDir(), "harness.py")
+			mustWrite(t, script, kmsStepHarness)
+			run := exec.Command("python3", "-I", "-B", script, filepath.Dir(k8sFile(t, "m2", "spb.py")), work)
+			run.Env = append(os.Environ(), "SPB_API="+srv.URL, "SPB_PAT_FILE="+filepath.Join(work, "pat"),
+				"SPB_SANDBOXD_PID_FILE="+filepath.Join(work, "sandboxd.pid"), "SPB_PINNED_IMAGE=alpine@"+digest,
+				"SPB_AUDIT_PATH="+filepath.Join(stand.dir, "audit.jsonl"), "SPB_AUDIT_WAIT_S=0.3",
+				"SPB_SANDBOXD_ENV="+stand.envFile, "SPB_KMS_ENV="+filepath.Join(work, "kms.env"),
+				"SPB_MANIFEST_PATH="+filepath.Join(stand.dir, "stopped", "%s", "manifest.json"),
+				"SPB_STOPPED_DISK_PATH="+filepath.Join(stand.dir, "stopped", "%s", "rootfs.ext4"),
+				"SPB_SANDBOXD_START=exec sleep 30", "SPB_RESTART_WAIT_S=5", "SPB_FOLDER_WAIT_S=0.2", "SPB_PUBLISH_WAIT_S=0.5")
+			out, err := run.CombinedOutput()
+			if err != nil {
+				t.Fatalf("harness: %v\n%s", err, out)
+			}
+			m := regexp.MustCompile(`(?m)^SPB VERDICT sandboxd-kms: .* -> (PASS|FAIL)$`).FindStringSubmatch(string(out))
+			if m == nil || m[1] != c.verdict {
+				t.Fatalf("want %s\n%s", c.verdict, out)
+			}
+			// up's JWKS has no key: no create before sandboxd's is public.
+			if c.fault == "publish-mismatch" && !strings.Contains(string(out), "first: skipped: sandboxd's issuer documents are not public") {
+				t.Errorf("the first create ran though the issuer documents were not public\n%s", out)
+			}
+			if c.fault == "" {
+				for _, w := range []string{"disk back under the key True (11 of 12 parts, same wrapped key True)", "PCR19 " + stand.pcr19[:24] + " (the policy's True)"} {
+					if !strings.Contains(string(out), w) {
+						t.Errorf("the verdict lacks %q\n%s", w, out)
+					}
+				}
+			}
+			// The restarts put sandboxd's settings back as they were.
+			if got := string(mustRead(t, stand.envFile)); c.fault == "" && got != origEnv {
+				t.Errorf("sandboxd's env file not restored:\n%s", got)
+			}
+			// No link, admin token or wrapped key in the output or results.
+			results, _ := os.ReadFile(filepath.Join(work, "results.jsonl"))
+			for _, secret := range append([]string{"standin-link", pat}, stand.keys...) {
+				if strings.Contains(string(out), secret) || bytes.Contains(results, []byte(secret)) {
+					t.Errorf("%q reached the output or the results", secret[:min(len(secret), 12)])
+				}
+			}
+		})
+	}
+}
+
+// TestM2SPBKMSNeedsBoto3: with an AEROL_PYTHON whose "-I" cannot import
+// boto3 (a pip --user install, run m2-kms-1203a), the sandboxd-kms step
+// stops with a clear message before any AWS call. The stand-in Python
+// fails every call and the stand-in aws records them, so nothing here can
+// reach AWS even if the check were gone.
+func TestM2SPBKMSNeedsBoto3(t *testing.T) {
+	bin := t.TempDir()
+	pyCalls := filepath.Join(t.TempDir(), "python-calls")
+	py := filepath.Join(bin, "nob3python")
+	mustWrite(t, py, "#!/bin/sh\necho \"$*\" >> \""+pyCalls+"\"\nexit 1\n")
+	if err := os.Chmod(py, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out, code, calls := m2RunAt(t, k8sFile(t, "m2", "spb.sh"), []string{"AEROL_PYTHON=" + py, "M2_SPB_GUEST_DIR=" + t.TempDir(),
+		"M2_SPB_STEPS=sandboxd-kms"}, "--i-have-owner-approval", "--run", "m2t-noboto3")
+	if code != 2 || !strings.Contains(out, "sandboxd-kms needs boto3") || !strings.Contains(out, "AEROL_PYTHON") {
+		t.Fatalf("exit %d, want 2 and a clear message\n%s", code, out)
+	}
+	if calls != "" {
+		t.Errorf("aws called: %q", calls)
+	}
+	if got := strings.TrimSpace(string(mustRead(t, pyCalls))); got != "-I -c import boto3" {
+		t.Errorf("python ran %q, want only the boto3 check", got)
+	}
+}
+
+// TestM2KMSKitCompiles: the two new kit files are valid Python (compiled in
+// memory, no .pyc written).
+func TestM2KMSKitCompiles(t *testing.T) {
+	needTools(t, "python3")
+	out, err := exec.Command("python3", "-I", "-B", "-c", "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]",
+		k8sFile(t, "m2", "spb_kms.py"), k8sFile(t, "m2", "spb_kms_aws.py"), k8sFile(t, "m2", "spb.py")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+}

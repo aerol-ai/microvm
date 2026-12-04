@@ -211,6 +211,13 @@ type Snapshot struct {
 	// creates, because landing one there means a 501 or a 503 instead of a
 	// filtered sandbox (plans/egress-domain-filtering.md CEO D20).
 	EgressGatewayReady bool `json:"egress_gateway_ready,omitempty"`
+	// ConfidentialGuests is true on a node whose Firecracker sandboxes run
+	// as confidential Nitro guests (SB_FIRECRACKER_BACKEND=nitro,
+	// SB_FIRECRACKER_NITRO_MODE=confidential). A server that places a
+	// Firecracker sandbox there records it as confidential on the placement
+	// (internal/cluster fsm_confidential.go). A peer that leaves it out
+	// only gets no record: its confidential guests then get no release.
+	ConfidentialGuests bool `json:"confidential_guests,omitempty"`
 	// OwnershipLeaseFile is true when this node writes its ownership lease
 	// for the runtime supervisor (SB_OWNERSHIP_LEASE_FILE), so its
 	// recreate-policy sandboxes freeze at the lease limit even with
@@ -340,6 +347,9 @@ type HostInfo struct {
 	// Labels are the node's placement labels (SB_NODE_LABELS + SB_NODE_ZONE),
 	// validated at boot. Static like GPUCount: the admitter only reports them.
 	Labels map[string]string
+	// ConfidentialGuests is true on a node whose Firecracker sandboxes run
+	// as confidential Nitro guests. Static; reported in Snapshot.
+	ConfidentialGuests bool
 }
 
 // Admitter is the thread-safe admission controller. Construct with New and
@@ -939,6 +949,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		GPUVendor:                 a.host.GPUVendor,
 		SupportedRuntimes:         a.host.SupportedRuntimes,
 		Labels:                    cloneLabels(a.host.Labels),
+		ConfidentialGuests:        a.host.ConfidentialGuests,
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),

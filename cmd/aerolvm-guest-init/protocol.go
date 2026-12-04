@@ -24,8 +24,14 @@ const (
 	// talks to. 1 answered ATTEST only. 2 adds BOOT: the host hands the
 	// guest its sandbox (what to measure, its network, its disk and the
 	// toolbox's files) here instead of on the kernel command line, so the
-	// measured command line is the same for every sandbox.
-	protocolVersion = 2
+	// measured command line is the same for every sandbox. 3: the guest
+	// builds the sandbox itself from an image drive it checks, on a disk it
+	// encrypts, measures "aerolvm-image/2" with the agent's digest, and
+	// starts the agent with the environment BOOT names. 4: BOOT measures
+	// PCR16-19 (19: where the disk key lives) before the disk exists, and
+	// a new DISK builds it, with a key from KMS released to the guest's
+	// own key (or from the NSM, as 3 did); a cold start reopens the disk.
+	protocolVersion = 4
 	// maxNonce is the NSM's limit on a nonce, in bytes.
 	maxNonce = 512
 	// maxLine bounds one request line. A BOOT line, its config in base64,
@@ -38,7 +44,8 @@ const (
 	// ioTimeout bounds each read of the parent's next line and each write
 	// of an answer. A parent that accepts the connection and then says
 	// nothing cannot hold the guest: the connection is closed and the
-	// guest dials again.
+	// guest dials again. The work between the two (a BOOT unpacks the
+	// image) is not bounded here: the parent bounds its own wait.
 	ioTimeout = 30 * time.Second
 )
 
@@ -72,6 +79,10 @@ type system interface {
 // mounting over /proc, /sys and /dev of a running host would break it.
 var errNotInit = errors.New("runs only as PID 1, the /init of the measured guest")
 
+// errBootFailed ends a guest whose BOOT failed: it takes no other BOOT,
+// so it powers off rather than wait for a parent that has given up.
+var errBootFailed = errors.New("the sandbox's boot failed")
+
 // guest is the init's state across connections. A sandbox is measured
 // once: the PCRs only extend, and the init locks them after.
 type guest struct {
@@ -79,9 +90,16 @@ type guest struct {
 	// measuring is set once a BOOT got past its checks: another BOOT is
 	// refused from then on, whatever happened to this one.
 	measuring bool
-	// booted: BOOT measured the sandbox and prepared it. The init starts
-	// it once the parent says DONE.
+	// measured: BOOT measured the sandbox; DISK may build it.
+	measured bool
+	measure  booted
+	// booted: DISK built the sandbox. The init starts it once the parent
+	// says DONE, with cfg's agent environment.
 	booted bool
+	cfg    bootConfig
+	// agent is the agent DISK wrote and checked, open to read: start runs
+	// it through this file.
+	agent *os.File
 }
 
 // run mounts the guest's file systems, then serves the parent: it dials
@@ -120,8 +138,11 @@ func run(s system, attempts int) error {
 		}
 		_ = c.Close()
 		if done && g.booted {
-			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", toolboxInit)
-			return start(s)
+			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", agentPath)
+			return start(s, g.agent, g.cfg.agentEnv())
+		}
+		if g.measuring && !g.booted {
+			return errBootFailed
 		}
 	}
 	return nil
@@ -131,16 +152,18 @@ func run(s system, attempts int) error {
 // each request line with one line, until the parent closes the connection
 // or sends DONE (done is true then):
 //
-//	guest: AEROLVM-GUEST-INIT 2 <kernel release>
+//	guest: AEROLVM-GUEST-INIT 4 <kernel release>
 //	host:  ATTEST [<nonce in hex>]
 //	guest: DOC <the NSM's raw CBOR answer, an Attestation, base64>   or   ERR <reason>
 //	host:  BOOT <the sandbox's boot config, JSON in base64>   (boot.go)
-//	guest: MEASURED <PCR16> <PCR17> <PCR18>, each in hex       or   ERR <reason>
+//	guest: MEASURED <PCR16> <PCR17> <PCR18> <PCR19>, each in hex   or   ERR <reason>
+//	host:  DISK [<the sandbox's token, sealed to the guest's key, base64>]
+//	guest: READY [<the wrapped disk key, base64>]                  or   ERR <reason>
 //	host:  DONE
 //	guest: BYE
 //
 // ATTEST may come any number of times, before BOOT or after it (then the
-// document carries PCR16-18). Each read and write has ioTimeout.
+// document carries PCR16-19). Each read and write has ioTimeout.
 func serve(c conn, hello string, answer func(string) string) (done bool, err error) {
 	if err := c.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
 		return false, fmt.Errorf("set a deadline: %w", err)
@@ -167,8 +190,11 @@ func serve(c conn, hello string, answer func(string) string) (done bool, err err
 			return false, err
 		}
 		line := strings.TrimRight(string(raw), "\r\n")
+		reply := answer(line)
+		// The deadline starts once the answer is ready: a BOOT's work can
+		// take longer than ioTimeout.
 		_ = c.SetDeadline(time.Now().Add(ioTimeout))
-		if _, err := io.WriteString(c, answer(line)+"\n"); err != nil {
+		if _, err := io.WriteString(c, reply+"\n"); err != nil {
 			return false, err
 		}
 		if line == "DONE" {
@@ -182,9 +208,11 @@ func (g *guest) answer(line string) string {
 	cmd, arg, _ := strings.Cut(line, " ")
 	switch cmd {
 	case "ATTEST":
-		return attest(arg, g.sys.nsm)
+		return attest(arg, g.sys.nsm, g.measure.pub)
 	case "BOOT":
 		return g.boot(arg)
+	case "DISK":
+		return g.disk(arg)
 	case "DONE":
 		return "BYE"
 	default:
@@ -195,8 +223,10 @@ func (g *guest) answer(line string) string {
 // attest answers one ATTEST: the NSM's answer on the nonce, as it came,
 // when it is an Attestation with a document. Any other answer (the NSM's
 // {"Error": ...} among them) is ERR, so a DOC line always carries a
-// document; the host checks the document itself either way.
-func attest(arg string, nsm func([]byte) ([]byte, error)) string {
+// document; the host checks the document itself either way. pub, the
+// guest's own key once BOOT made one, goes in the document: a server seals
+// the sandbox's token to it.
+func attest(arg string, nsm func([]byte) ([]byte, error), pub []byte) string {
 	nonce, err := hex.DecodeString(arg)
 	if err != nil {
 		return "ERR the nonce is not hex"
@@ -204,7 +234,7 @@ func attest(arg string, nsm func([]byte) ([]byte, error)) string {
 	if len(nonce) > maxNonce {
 		return fmt.Sprintf("ERR the nonce is longer than %d bytes", maxNonce)
 	}
-	answer, err := nsm(attestationRequest(nonce))
+	answer, err := nsm(attestationRequest(nonce, pub))
 	if err != nil {
 		return "ERR nsm: " + err.Error()
 	}
@@ -219,9 +249,9 @@ func attest(arg string, nsm func([]byte) ([]byte, error)) string {
 }
 
 // boot answers one BOOT: it reads the config, measures the sandbox into
-// PCR16-18 and locks them, and prepares the sandbox (boot.go prepare). A
-// config that fails its checks changes nothing and may be sent again; once
-// the measuring has begun, the guest takes no other BOOT.
+// PCR16-19 and locks them, and brings up the network (boot.go bootGuest).
+// A config that fails its checks changes nothing and may be sent again;
+// once the measuring has begun, the guest takes no other BOOT.
 func (g *guest) boot(arg string) string {
 	if g.measuring {
 		return "ERR this guest has already measured its sandbox; it takes one BOOT"
@@ -231,10 +261,43 @@ func (g *guest) boot(arg string) string {
 		return "ERR boot config: " + err.Error()
 	}
 	g.measuring = true
-	pcrs, err := prepare(g.sys, cfg)
+	b, err := bootGuest(g.sys, cfg)
 	if err != nil {
+		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: boot: %v\n", err)
 		return "ERR " + err.Error()
 	}
-	g.booted = true
-	return fmt.Sprintf("MEASURED %x %x %x", pcrs[0], pcrs[1], pcrs[2])
+	g.measured, g.measure, g.cfg = true, b, cfg
+	return fmt.Sprintf("MEASURED %x %x %x %x", b.pcrs[0], b.pcrs[1], b.pcrs[2], b.pcrs[3])
+}
+
+// disk answers one DISK: arg is the sandbox's token a server sealed to the
+// guest's key (base64), when BOOT measured KMS; the guest builds the
+// sandbox's disk (boot.go buildDisk) and answers READY, with the wrapped
+// disk key the host keeps on a first boot with KMS. A DISK that fails ends
+// the guest's boot: its disk is half made.
+func (g *guest) disk(arg string) string {
+	switch {
+	case g.booted:
+		return "ERR this guest has built its disk; it takes one DISK"
+	case !g.measured:
+		return "ERR DISK comes after a BOOT that measured the sandbox"
+	}
+	var sealed []byte
+	if arg != "" {
+		var err error
+		if sealed, err = base64.StdEncoding.DecodeString(arg); err != nil {
+			return "ERR the released token is not base64"
+		}
+	}
+	g.measured = false // one try: a failure ends the boot
+	agent, wrapped, err := buildDisk(g.sys, g.cfg, g.measure, sealed)
+	if err != nil {
+		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: disk: %v\n", err)
+		return "ERR " + err.Error()
+	}
+	g.booted, g.agent = true, agent
+	if len(wrapped) == 0 {
+		return "READY"
+	}
+	return "READY " + base64.StdEncoding.EncodeToString(wrapped)
 }

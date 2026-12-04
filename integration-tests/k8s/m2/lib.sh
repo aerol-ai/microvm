@@ -341,7 +341,8 @@ m2_leak_check() {
 }
 
 # m2_finish (the EXIT trap): every machine terminated and waited for, the
-# group deleted, the per-run kit deleted, then the leak check. The exit code
+# group deleted, the per-run kit deleted, the script's own m2_extra_cleanup
+# when it defines one, then the leak check. The exit code
 # is the run's own (130 Ctrl-C, 143 TERM, 129 hangup, 5 a finished run whose
 # verdict is no-go, a failed command's code), or 1 when the run was fine but
 # something is left.
@@ -374,6 +375,9 @@ m2_finish() {
     xq aws s3 rm --only-show-errors --region "$M2_REGION" "s3://$m2_bucket/$key" ||
       say "kit $key may be left: aws s3 rm s3://$m2_bucket/$key"
   done
+  # A script's own cleanup, once its machines are gone (spb.sh: the
+  # sandboxd-kms step's AWS test pieces). Its failure counts as a leak.
+  if declare -F m2_extra_cleanup >/dev/null && ! m2_extra_cleanup && [[ "$rc" == 0 ]]; then rc=1; fi
   # A leak turns a clean exit into a failure; it never hides an earlier one.
   if ! m2_leak_check && [[ "$rc" == 0 ]]; then rc=1; fi
   say "--- $run ended (exit $rc); report $report"

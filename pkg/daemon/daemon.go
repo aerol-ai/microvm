@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,6 +313,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	host.GPUVendor = cfg.HostGPUVendor
 	advertised, switchedOff := supportedRuntimesForConfig(cfg)
 	host.SupportedRuntimes = advertised
+	// A server records the Firecracker sandboxes it places here as
+	// confidential (internal/cluster fsm_confidential.go).
+	host.ConfidentialGuests = slices.Contains(advertised, models.RuntimeFirecrackerNitro) && cfg.FirecrackerConfidential()
 	warnSwitchedOffRuntimes(logger, switchedOff)
 	host.Labels = hostLabels(cfg)
 	// Phase 5: the per-VMM RSS sampler is constructed up front when
@@ -338,7 +342,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		rssSampler = fcruntime.NewRSSSampler(logger)
 		rssSource = rssSampler
 	}
-	admitter := capacity.NewWithRSSSource(host, capacity.Limits{
+	limits := capacity.Limits{
 		CPUReservationRatio:       cfg.CPUReservationRatio,
 		MemoryReservationRatio:    cfg.MemoryReservationRatio,
 		DiskReservationRatio:      cfg.DiskReservationRatio,
@@ -347,7 +351,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		CPUOverProvisionFactor:    cfg.CPUOverProvisionFactor,
 		MemoryOverProvisionFactor: cfg.MemoryOverProvisionFactor,
 		RSSWatermarkRatio:         cfg.FirecrackerRSSWatermarkRatio,
-	}, memProbe, rssSource)
+	}
+	// Pod mode: what the worker may place (its quota), never its own
+	// machine's free memory or disk (kubepod_capacity.go).
+	host, limits, memProbe = podModeCapacity(cfg, logger, host, limits, memProbe)
+	admitter := capacity.NewWithRSSSource(host, limits, memProbe, rssSource)
 	// A cluster server or gateway keeps an admitter (gossip and /v1/capacity
 	// read it) but turns every create away: it publishes can_admit 0.
 	admitter.SetOwnsSandboxes(cfg.OwnsSandboxes())
@@ -361,16 +369,21 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		"host_gpu_vendor", host.GPUVendor,
 		"host_supported_runtimes", host.SupportedRuntimes,
 		"node_labels", host.Labels,
-		"cpu_reservation_ratio", cfg.CPUReservationRatio,
-		"memory_reservation_ratio", cfg.MemoryReservationRatio,
-		"disk_reservation_ratio", cfg.DiskReservationRatio,
-		"memory_floor_ratio", cfg.MemoryFloorRatio,
-		"cpu_overprovision_factor", cfg.CPUOverProvisionFactor,
-		"memory_overprovision_factor", cfg.MemoryOverProvisionFactor,
-		"rss_watermark_ratio", cfg.FirecrackerRSSWatermarkRatio,
+		// The limits in force: a pod-mode worker's differ from the
+		// configured ones (kubepod_capacity.go).
+		"cpu_reservation_ratio", limits.CPUReservationRatio,
+		"memory_reservation_ratio", limits.MemoryReservationRatio,
+		"disk_reservation_ratio", limits.DiskReservationRatio,
+		"memory_floor_ratio", limits.MemoryFloorRatio,
+		"cpu_overprovision_factor", limits.CPUOverProvisionFactor,
+		"memory_overprovision_factor", limits.MemoryOverProvisionFactor,
+		"rss_watermark_ratio", limits.RSSWatermarkRatio,
 	)
-	if err := wireDiskFloor(logger, cfg, admitter, capacity.NewStatfsDiskProbe); err != nil {
-		return err
+	// A pod-mode worker's state volume holds no sandbox's disk: no floor.
+	if !cfg.PodMode() {
+		if err := wireDiskFloor(logger, cfg, admitter, capacity.NewStatfsDiskProbe); err != nil {
+			return err
+		}
 	}
 	// The docker engine's sandbox bridge holds 1,023 ports; count them as a
 	// slot pool before any create or reservation replay can fill it.
@@ -644,6 +657,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// firecracker.GuestAttestationRecorder; only a confidential Nitro
 		// node ever calls it.
 		fcDriver.SetGuestAttestationRecorder(svc)
+		// A confidential guest whose disk key comes from KMS gets its
+		// sandbox's token from a server, after the server checks its
+		// attestation (internal/service confidential_release.go). Only a
+		// node with SB_CONFIDENTIAL_KMS_KEY_ARN ever calls it.
+		fcDriver.SetGuestReleaser(svc)
 		// Template pipeline (plans/snapshot-clone-fast-boot.md Phase 2):
 		// templateBuilderAdapter reuses the same *oci.Builder the per-
 		// create path uses, so a template build and a non-template
@@ -2396,6 +2414,19 @@ func (a *firecrackerRootfsAdapter) Build(ctx context.Context, req fcruntime.Root
 		return nil, err
 	}
 	return fcruntime.NewRootfsResult(res.RootfsPath, res.StagingDir, res.SizeBytes, res.CleanupDir), nil
+}
+
+// BuildImageDrive is the confidential VM's image drive
+// (fcruntime.ImageDriveBuilder): the OCI builder pulls the image by digest
+// and writes it with the agent as one tar.
+func (a *firecrackerRootfsAdapter) BuildImageDrive(ctx context.Context, req fcruntime.ImageDriveRequest) (*fcruntime.ImageDrive, error) {
+	d, err := a.inner.BuildImageDrive(ctx, oci.ImageDriveRequest{
+		ImageRef: req.ImageRef, Digest: req.Digest, Auth: req.Auth, AgentPath: req.AgentPath, OutPath: req.OutPath,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &fcruntime.ImageDrive{SizeBytes: d.SizeBytes, Agent: d.Agent}, nil
 }
 
 // firecrackerTapHostAdapter wraps *tap.Host so it satisfies

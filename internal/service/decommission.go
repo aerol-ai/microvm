@@ -366,6 +366,10 @@ func (s *Service) stopOne(ctx context.Context, id, lifetime string, fence bool) 
 			return "error: this node no longer owns it"
 		}
 	}
+	// Before the fence: nothing about it changes.
+	if s.isConfidentialSandbox(sb) {
+		return moveErrorAnswer(errConfidentialNotMovable)
+	}
 	// Fence before the stop, under the lifecycle lock: once the lock is
 	// released, nothing may start it here again.
 	if fence {

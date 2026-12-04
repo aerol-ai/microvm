@@ -221,6 +221,8 @@ var routePermissions = map[string]string{
 	"GET /v1/cluster/internal/signing-keys":                   "cluster.internal",
 	"POST /v1/cluster/internal/sandbox-tokens/sign":           "cluster.internal",
 	"POST /v1/cluster/internal/identity/sign":                 "cluster.internal",
+	"POST /v1/cluster/internal/identity/release-nonce":        "cluster.internal",
+	"POST /v1/cluster/internal/identity/release":              "cluster.internal",
 	"POST /v1/cluster/internal/identity/write":                "cluster.internal",
 	"POST /v1/identity/keys/rotate":                           "fleet.admin",
 	"PUT /v1/identity/roles/{tag}":                            "fleet.admin",

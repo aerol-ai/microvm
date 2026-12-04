@@ -35,6 +35,7 @@ var guestAttestationReasons = map[string]bool{
 	runtime.GuestAttestationMeasureMismatch:   true,
 	runtime.GuestAttestationNoDocument:        true,
 	runtime.GuestAttestationGuestFailed:       true,
+	runtime.GuestAttestationReleaseRefused:    true,
 	string(nitroattest.CheckNSMError):         true,
 	string(nitroattest.CheckMalformed):        true,
 	string(nitroattest.CheckRoot):             true,
@@ -112,6 +113,7 @@ func guestAttestationRef(rec runtime.GuestAttestation) string {
 		{"pcr16", rec.PCR16, ""},
 		{"pcr17", rec.PCR17, ""},
 		{"pcr18", rec.PCR18, ""},
+		{"pcr19", rec.PCR19, ""},
 		{"document", rec.DocumentSHA256, "sha256:"},
 		{"nonce", rec.Nonce, ""},
 	} {

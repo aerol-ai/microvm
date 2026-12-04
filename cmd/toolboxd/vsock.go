@@ -595,6 +595,12 @@ func (h *quiesceHandler) OnSetEnv(_ context.Context, raw json.RawMessage) error 
 	if len(raw) == 0 || json.Unmarshal(raw, &data) != nil {
 		return errors.New("set_env: malformed payload; want {\"env\":{\"KEY\":\"value\"}}")
 	}
+	// The host's env would reach a confidential guest in the clear, and
+	// could change what its programs do: sandboxd sends none (its driver
+	// refuses it too), and the agent takes none.
+	if confidentialGuest() && len(data.Env) > 0 {
+		return errors.New("set_env: a confidential sandbox takes no env from the host")
+	}
 	changed, err := h.env.Replace(data.Env)
 	if err != nil {
 		return fmt.Errorf("set_env: %w", err)

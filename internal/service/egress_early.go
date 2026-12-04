@@ -22,7 +22,10 @@ package service
 //     before it reports the address, and reports before the workload starts;
 //   - the block lifts only in finish, after the gateway's Attach for that
 //     exact address succeeded and the runtime confirmed the address; a
-//     create that fails earlier leaves the block on;
+//     create that fails earlier leaves the block on. The one exception is
+//     a confidential KMS guest, which calls STS and KMS during its boot,
+//     inside Create: its driver asks for the lift then (OpenEgress), still
+//     only after that Attach succeeded;
 //   - so at every moment the sandbox is behind the block-all, the gateway,
 //     or both.
 //
@@ -113,9 +116,15 @@ type earlyEgressAttach struct {
 	took           time.Duration
 	// settled: the hold this create took is dropped (committed or undone).
 	settled bool
+	// opened: OpenEgress lifted the driver's block during the runtime's
+	// Create, so finish does not lift it again.
+	opened bool
 }
 
-var _ runtime.AddressGate = (*earlyEgressAttach)(nil)
+var (
+	_ runtime.AddressGate  = (*earlyEgressAttach)(nil)
+	_ runtime.EgressOpener = (*earlyEgressAttach)(nil)
+)
 
 func (s *Service) newEarlyEgressAttach(ctx context.Context, cr runtime.ContainerRuntime, sb models.Sandbox) *earlyEgressAttach {
 	return &earlyEgressAttach{s: s, ctx: ctx, cr: cr, sb: sb}
@@ -175,6 +184,43 @@ func (e *earlyEgressAttach) AddressReady(ctx context.Context) error {
 		return fmt.Errorf("%w: the sandbox's address was not attached", ErrEgressGatewayUnavailable)
 	}
 	return nil
+}
+
+// OpenEgress is a confidential KMS guest's boot asking for its egress
+// inside the runtime's Create: the guest calls STS and KMS for its disk
+// key before Create returns, and finish would lift the driver's block only
+// after. So this does finish's lift now, once the gateway half for the
+// reported address has succeeded: the guest reaches what its policy allows
+// (STS and KMS are in it) through the gateway, and nothing else. Until
+// then it stays behind the block-all, and an error fails the boot.
+func (e *earlyEgressAttach) OpenEgress(ctx context.Context) error {
+	ip, ok := e.reported()
+	if !ok {
+		return fmt.Errorf("%w: the runtime asked for the sandbox's egress before it reported the address", ErrEgressGatewayUnavailable)
+	}
+	if err := e.AddressReady(ctx); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	opened := e.opened
+	e.mu.Unlock()
+	if opened {
+		return nil
+	}
+	start := time.Now()
+	sb := e.sb
+	sb.ContainerIP = ip
+	lctx, span := observability.StartSpan(e.ctx, "egress.attach", attribute.String("sandbox_id", sb.ID), attribute.String("egress.attach.phase", "boot"))
+	stages := e.s.newAttachStages(lctx, span)
+	lctx, cancel := context.WithTimeout(lctx, egressAttachTimeout)
+	defer cancel()
+	err := e.s.liftDriverBlock(lctx, &sb, e.cr, e.held, stages)
+	observability.EndSpan(span, err)
+	e.mu.Lock()
+	e.took += time.Since(start)
+	e.opened = err == nil
+	e.mu.Unlock()
+	return err
 }
 
 // reported returns the address the runtime reported, if it did.
@@ -288,6 +334,12 @@ func (e *earlyEgressAttach) finish(sb *models.Sandbox) (time.Duration, error) {
 		// Not attached and no error: not a gateway-mode spec after all
 		// (attachSandboxEgress returns the same way); the block stays.
 		return e.took, e.err
+	}
+	e.mu.Lock()
+	opened, took := e.opened, e.took
+	e.mu.Unlock()
+	if opened {
+		return took, nil // lifted during the boot (OpenEgress)
 	}
 	start := time.Now()
 	ctx, span := observability.StartSpan(e.ctx, "egress.attach", attribute.String("sandbox_id", sb.ID), attribute.String("egress.attach.phase", "finish"))

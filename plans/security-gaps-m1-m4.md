@@ -1381,9 +1381,10 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
      documents. The server checks the document itself: COSE signature,
      chain to the AWS Nitro root, PCR0 equal to a published value, PCR16
      equal to the image digest the control plane recorded at create (eng
-     review D12), PCR17 an allowed profile, PCR18 the right sandbox, PCR4
-     the instance the sandbox was placed on, a fresh nonce. Then it sends the env encrypted
-     to the key in the document.
+     review D12), PCR17 an allowed profile, PCR18 the right sandbox,
+     PCR19 the KMS settings it expects, a fresh nonce a server made (PCR4,
+     the instance, is not checked in v1: owner change to D12, 2026-12-03).
+     Then it sends the env encrypted to the key in the document.
    - **Cloud tokens** (`internal/cloudidentity`): the server mints the
      token and encrypts it to the guest's attested key, only after the same
      check, PCR16 included. Because the guest can reach KMS only with this
@@ -1535,6 +1536,73 @@ M3c: on request.
   needs the 409, no echo of the value, no sandbox, and the value in none of
   sandboxd's files. KMS release itself (the guest's key pair, the document's
   `public_key`, `CiphertextForRecipient`) is the next part.
+- **Done for point 3 (the image checked in the guest, an encrypted disk),
+  2026-12-03, before KMS release (owner's order):** the host builds no
+  disk for a confidential VM. pkg/oci pulls the image by the create's
+  digest (skopeo `inspect --raw`, then `copy --preserve-digests` to
+  `dir:`) and writes one tar on a read-only drive: index (when the
+  digest names one), manifest, config, layers in order, then the agent
+  (toolboxd). An empty sparse disk (`disk_gb`, 10 GB if none) is the
+  other drive. The init's protocol 3 sets up plain dm-crypt
+  (aes-xts-plain64, a 512-bit key from the NSM's GetRandom, through the
+  device-mapper ioctls, no cryptsetup or LUKS), formats it with the
+  initrd's `mke2fs` (taken as is from the pinned Debian snapshot), reads
+  the drive once as a stream checking every blob, unpacks with whiteouts
+  through `os.Root` after a chroot-style resolve (no name, link or hard
+  link leaves the root; device files skipped; zstd refused), writes the
+  agent, measures `aerolvm-image/2 disk=guest-verified digest=<the
+  create's> agent=<its SHA-256>` (owner's choice C: the agent in PCR16,
+  so the EIF does not change with toolboxd), and starts the agent itself
+  (no file of the image runs first). The guest kernel turns on device
+  mapper, dm-crypt and AES-NI (shared with direct mode, whose behavior
+  does not change). No integrity in v1: the host cannot read the disk
+  but could corrupt or roll back sectors. Stop, Pause, Start, Resume
+  and stop timers answer 409 until the disk key is wrapped by KMS (D19);
+  a VM crash or a host restart loses the disk until then. The live
+  check's `sandboxd-confidential` step proves the guest-verified PCR16
+  and that the disk holds only ciphertext.
+- **Built: the KMS release (D7 option B, D12, D13, D19), owner's answers
+  of 2026-12-03, five stacked PRs.** The guest calls STS and KMS itself as
+  the team's role; no relay. (1) A server checks the guest's document
+  (D12: AWS root, nonce, time, PCR0-2 and PCR6, PCR16-19; PCR4 dropped,
+  see the D12 history) before it signs the token, with the sandbox as an
+  AWS session tag (D13), sealed to the document's key (pkg/attestbox).
+  (2) The init's protocol 4: PCR19 `aerolvm-kms/1 region= role= key=
+  issuer=` (or `none`), an RSA key per attestation, a stdlib SigV4 and
+  STS/KMS client over TLS to `sts.<region>` and `kms.<region>.amazonaws.com`
+  with Amazon Root CA 1-4 and Starfield Services Root CA G2 pinned in the
+  init, the NSM's time as the clock, GenerateDataKey on a first boot and
+  Decrypt on a start, each with a Recipient (CMS answer opened in the
+  guest). (3) The service and driver: identity taken (and needed, AWS
+  only) on a KMS node, no env and no plaintext push; the create's
+  expectation for a node that is its own server; the two AWS names kept
+  open in the sandbox's egress policy; the wrapped key in the stopped
+  folder's manifest; Stop/Start/timers/idle stop/fleet suspend back,
+  Pause still refused. Moves (a disk-only move that carries the wrapped
+  key, D19) are not built here: they come in a follow-up PR after this
+  stack. (4) The `sealed` profile in toolboxd
+  (PCR17; no exec, files, sessions, terminals, git or interpreters for
+  the host), and the workload's token by attestation too: a new agent
+  key and NSM document per delivery, tokens kept at one hour. (5)
+  docs/confidential-sandboxes.mdx (trust and key policies on
+  `kms:RecipientAttestation:PCR0/17/19` and the encryption context) and
+  the live kit's `sandboxd-kms` step. Review round 1 added: a server
+  releases to the `sealed` profile only unless the operator allows
+  `open` (`SB_CONFIDENTIAL_PROFILES`), as point 5 makes sealed the
+  default; in a cluster a server-only placement record of the sandbox's
+  confidential status and image, which the release reads and the plain
+  sign route refuses; STS and KMS open, through the egress gateway, during
+  the measured boot of a create and a start; the key policy's four
+  Denies on every key-material call, one with no attestation document
+  (`Null` on `kms:RecipientAttestation:PCR0`) and one each whose PCR0,
+  PCR17 or PCR19 is not the policy's (`StringNotEqualsIgnoreCase`), so
+  a grant of its own cannot take the key into another image, an `open`
+  guest, or a guest set up for another role or issuer (which would skip
+  the server's PCR16 check of the agent); and a trust policy that
+  requires the `sandbox` session tag, on a role kept for confidential
+  sandboxes. On a single node root holds the signing key, so the key
+  policy alone cannot stop it booting a guest with its own agent: the
+  docs say so.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's
@@ -2538,9 +2606,9 @@ D) Defer this proposed change only
 Leave the design unchanged and record the gap as an open risk for the M3 PRs; every other choice stays as it is.
 
 State: approved
-Actual answer: A) Apply this change (recommended), owner answer to D12, 2026-11-19
-Accepted scope: the server mints the sandbox's OIDC token and releases server-held env (Vault or HSM custody) only after the attestation document shows PCR16 equal to the image digest the control plane recorded at create, plus PCR0, PCR17, PCR18, PCR4 and a fresh nonce; KMS release inherits the check through D7; test: right PCR0/17/18 with a different PCR16 gets nothing; plan §5.2 point 4 amended
-History: none
+Actual answer: A) Apply this change (recommended), owner answer to D12, 2026-11-19; changed by the owner 2026-12-03 (see History)
+Accepted scope: the server mints the sandbox's OIDC token and releases server-held env (Vault or HSM custody) only after the attestation document shows PCR16 equal to the image digest the control plane recorded at create (with an agent the server knows), plus PCR0-2 and PCR6 (the published guest), PCR17 (an allowed profile), PCR18 (the sandbox and its owner), PCR19 (the KMS key, role, region and issuer the server expects) and a fresh nonce a server made; KMS release inherits the check through D7; test: right PCR0/17/18/19 with a different PCR16 gets nothing; plan §5.2 point 4 amended
+History: owner-approved change, 2026-12-03, while building KMS release: PCR4 (the EC2 instance) is not checked in v1. The server has no proof of which instance a node is (a worker's claim would be worth nothing against worker root), and the nonce with PCR16-19 already binds the document to this boot of this sandbox. A node attesting its instance at join (the EC2 instance identity document) would bring the check back. The same day the owner added PCR19 (aerolvm-kms/1 region, role, key, issuer), which the server compares and the customer's key policy pins next to PCR0 and PCR17, and the sealed profile (PCR17) as a node setting.
 
 ### R11: Prove the KMS caller is the sandbox the ciphertext belongs to (outside review O2)
 Finding: O2, HIGH, confidence 8/10, plans/security-gaps-m1-m4.md §5.2 point 4, reviewer Codex (outside voice), checked by /plan-eng-review

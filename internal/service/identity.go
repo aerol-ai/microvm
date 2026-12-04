@@ -112,6 +112,9 @@ type identityState struct {
 	now     func() time.Time
 	rand    io.Reader
 	deliver func(ctx context.Context, sb *models.Sandbox, token string) error
+	// confidentialCall stands in for a confidential agent's attested
+	// token routes (confidential_refresh.go).
+	confidentialCall func(ctx context.Context, sb *models.Sandbox, path string, body, out any) error
 }
 
 // identitySigner is one read of the key set: the set (sealed) for the JWKS
@@ -631,6 +634,12 @@ func (s *Service) prepareCreateIdentity(ctx context.Context, req *models.CreateS
 		if err := s.checkIdentityRoleTag(ctx, ownerRef, idr.RoleTag); err != nil {
 			return err
 		}
+	}
+	// A confidential guest takes no env from the host (confidential.go
+	// decides whether it takes the identity at all): what its role is, the
+	// guest knows from what it measured into PCR19.
+	if models.IsFirecracker(runtimeName) && s.firecrackerConfidential() {
+		return nil
 	}
 	env := idr.Env()
 	if req.Env == nil {

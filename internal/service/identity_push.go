@@ -224,6 +224,11 @@ func (s *Service) pushIdentityToken(ctx context.Context, sb *models.Sandbox, row
 	if err := s.identityRoleStillAllowed(ctx, sb.OwnerRef, row.RoleTag); err != nil {
 		return err
 	}
+	if s.isConfidentialSandbox(sb) {
+		// Never in the clear: sealed to a key its agent made, after a
+		// server checked its attestation (confidential_refresh.go).
+		return s.pushConfidentialToken(ctx, sb, row, why)
+	}
 	tok, err := s.signIdentityToken(ctx, sb, row)
 	if err != nil {
 		return err

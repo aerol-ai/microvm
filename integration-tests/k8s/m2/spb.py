@@ -22,13 +22,15 @@ by toolboxd in the guest.
     spb.py kernel-confidential [--samples N]  the same kernel, confidential mode, attested
     spb.py eif-attest              the measured guest (EIF): its document and PCRs
     spb.py eif-negative            the EIF in debug mode, direct mode, no overcommit
+    spb.py sandboxd-kms            sandboxd, confidential, with the customer's KMS key (spb_kms.py)
     spb.py probe --what ...        one-off checks (AerolVM's own boot args etc.)
     spb.py clean                   kill every VM, remove TAPs and chroots
     spb.py verdict [--results F]   plan §4.2's bars, read from the results
 
 The kernel-* and eif-* steps (the Nitro live check, plan §4.3 and §5.4)
-live in spb_guest.py; the sandboxd step in spb_sandboxd.py, and its
-confidential twin (sandboxd-confidential) in spb_confidential.py.
+live in spb_guest.py; the sandboxd step in spb_sandboxd.py, its
+confidential twin (sandboxd-confidential) in spb_confidential.py, and the
+confidential one with the customer's KMS key (sandboxd-kms) in spb_kms.py.
 
 Prints "SPB ..." lines and appends JSON results to /root/spb-results.jsonl.
 """
@@ -655,6 +657,9 @@ def verdict(path, asked=None):
     if asked is not None and "sandboxd-confidential" in asked:
         import spb_confidential
         oks.append(line("sandboxd-confidential", *spb_confidential.verdict(last.get("sandboxd-confidential"))))
+    if asked is not None and "sandboxd-kms" in asked:
+        import spb_kms
+        oks.append(line("sandboxd-kms", *spb_kms.verdict(last.get("sandboxd-kms"))))
     go = bool(oks) and all(oks)
     say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
     return go
@@ -733,6 +738,13 @@ def main():
         RESULTS = a.results
         import spb_confidential
         spb_confidential.run(a, record, say)
+        return
+    if a.cmd == "sandboxd-kms":
+        # The same with the customer's KMS key: sealed guests that stop and
+        # start (kms.env from spb_kms_aws.py up).
+        RESULTS = a.results
+        import spb_kms
+        spb_kms.run(a, record, say)
         return
     if os.geteuid() != 0:
         sys.exit("spb.py: run as root")

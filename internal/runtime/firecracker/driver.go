@@ -183,6 +183,8 @@ type Driver struct {
 	// (SetGuestAttestationRecorder); nil records nothing.
 	guestAttest    guestAttestPolicy
 	attestRecorder GuestAttestationRecorder
+	// releaser releases a confidential guest's token (SetGuestReleaser).
+	releaser sbruntime.GuestReleaser
 
 	healthMu sync.Mutex
 	// runtimeHealth caches the vmgenid-capability probe result. The Firecracker
@@ -340,6 +342,14 @@ type Config struct {
 	// place of KernelImage (nitro_guest.go). Mirrors
 	// SB_FIRECRACKER_NITRO_EIF; read only in confidential mode.
 	NitroEIF string
+	// NitroProfile is the profile a confidential guest runs (PCR17);
+	// ConfidentialKMSKeyARN and IdentityIssuerURL are where its disk key
+	// lives (PCR19): the customer's key and this deployment's issuer.
+	// Mirror SB_FIRECRACKER_NITRO_PROFILE, SB_CONFIDENTIAL_KMS_KEY_ARN and
+	// SB_IDENTITY_ISSUER_URL; read only in confidential mode.
+	NitroProfile          string
+	ConfidentialKMSKeyARN string
+	IdentityIssuerURL     string
 }
 
 // FromDaemonConfig copies the Firecracker-relevant fields out of the full
@@ -348,28 +358,31 @@ type Config struct {
 // is the only caller.
 func FromDaemonConfig(c config.Config) Config {
 	return Config{
-		FirecrackerBinary:    c.FirecrackerBinary,
-		JailerBinary:         c.JailerBinary,
-		KernelImage:          c.FirecrackerKernelImage,
-		RunDir:               c.FirecrackerRunDir,
-		TemplatesDir:         c.FirecrackerTemplatesDir,
-		UseJailer:            c.UseJailer,
-		JailerChrootBase:     c.JailerChrootBase,
-		JailerUID:            c.JailerUID,
-		JailerGID:            c.JailerGID,
-		SnapshotVerifyOnLoad: c.FirecrackerSnapshotVerifyOnLoad,
-		SnapshotVerifyMode:   c.FirecrackerSnapshotVerifyMode,
-		OverlayEnabled:       c.FirecrackerOverlayEnabled,
-		OverlayMkfs:          c.FirecrackerOverlayMkfs,
-		Mkfs4Bin:             c.FirecrackerMkfs4Bin,
-		TemplateOverlayGB:    c.FirecrackerTemplateOverlayGB,
-		PostResumeTimeout:    c.FirecrackerSnapshotPostResumeTimeout,
-		ToolboxBinaryPath:    c.ToolboxBinaryPath,
-		VMMCgroupParent:      c.HostProcessCgroupParent,
-		NestedVirt:           c.FirecrackerNestedVirt,
-		Backend:              c.FirecrackerBackend,
-		NitroMode:            c.FirecrackerNitroMode,
-		NitroEIF:             c.FirecrackerNitroEIF,
+		FirecrackerBinary:     c.FirecrackerBinary,
+		JailerBinary:          c.JailerBinary,
+		KernelImage:           c.FirecrackerKernelImage,
+		RunDir:                c.FirecrackerRunDir,
+		TemplatesDir:          c.FirecrackerTemplatesDir,
+		UseJailer:             c.UseJailer,
+		JailerChrootBase:      c.JailerChrootBase,
+		JailerUID:             c.JailerUID,
+		JailerGID:             c.JailerGID,
+		SnapshotVerifyOnLoad:  c.FirecrackerSnapshotVerifyOnLoad,
+		SnapshotVerifyMode:    c.FirecrackerSnapshotVerifyMode,
+		OverlayEnabled:        c.FirecrackerOverlayEnabled,
+		OverlayMkfs:           c.FirecrackerOverlayMkfs,
+		Mkfs4Bin:              c.FirecrackerMkfs4Bin,
+		TemplateOverlayGB:     c.FirecrackerTemplateOverlayGB,
+		PostResumeTimeout:     c.FirecrackerSnapshotPostResumeTimeout,
+		ToolboxBinaryPath:     c.ToolboxBinaryPath,
+		VMMCgroupParent:       c.HostProcessCgroupParent,
+		NestedVirt:            c.FirecrackerNestedVirt,
+		Backend:               c.FirecrackerBackend,
+		NitroMode:             c.FirecrackerNitroMode,
+		NitroEIF:              c.FirecrackerNitroEIF,
+		NitroProfile:          c.FirecrackerNitroProfile,
+		ConfidentialKMSKeyARN: c.ConfidentialKMSKeyARN,
+		IdentityIssuerURL:     c.IdentityIssuerURL,
 	}
 }
 
@@ -625,6 +638,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.checkConfidential(); err != nil {
 		return nil, err
 	}
+	if err := d.checkConfidentialCreate(req); err != nil {
+		return nil, err
+	}
 	nitroHeld := false
 	defer func() {
 		if nitroHeld {
@@ -661,6 +677,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// env the guest agent would refuse fails here, before a VM exists.
 	if err := validateGuestEnv(req.Env); err != nil {
 		return nil, fmt.Errorf("firecracker runtime: %w", err)
+	}
+	// Nor does a confidential guest take one: refused here, before a VM
+	// exists, not only at delivery after the boot (deliverGuestEnv).
+	if d.confidential() && len(req.Env) > 0 {
+		return nil, fmt.Errorf("firecracker runtime: %w: %w", errConfidentialEnv, models.ErrRuntimeNotImplemented)
 	}
 	// The guest is adopted with this token after boot (adoptGuest); without
 	// one it would serve nothing, so refuse before a VM exists.
@@ -830,6 +851,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// for this sandbox while the VM process and the TAP come up
 		// (Steps 4-5); Step 5b waits for it.
 		overlayImage *overlayCopy
+		// confidentialImage and confidentialDrive are a confidential VM's
+		// image drive, attached in the overlay's slot.
+		confidentialImage string
+		confidentialDrive *ImageDrive
 	)
 	rootfsStart := time.Now()
 	if req.TemplateID != "" {
@@ -886,6 +911,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 			d.logger.Info("firecracker create: staged template rootfs (cold-boot)",
 				"sandbox_id", allocID, "template_id", req.TemplateID, "src", src.RootfsPath)
 		}
+	} else if d.confidential() {
+		// The host builds no disk for a confidential VM: it attaches the
+		// image as the registry holds it and an empty disk, and the
+		// measured guest checks, encrypts and unpacks (nitro_guest.go).
+		confidentialImage = filepath.Join(stageDirOf(handle), imageDriveFileName)
+		if confidentialDrive, err = d.buildConfidentialDisks(ctx, req, rootfsPath, confidentialImage); err != nil {
+			return nil, err
+		}
 	} else {
 		// Bake the in-guest agent (toolboxd) + its PID-1 init shim + the
 		// per-sandbox token into the otherwise-stock OCI rootfs. Without
@@ -893,11 +926,6 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// handshake times out (a plain image carries no agent). Empty when
 		// no toolbox binary is configured — see coldBootInjectFiles.
 		inject := coldBootInjectFiles(d.cfg.ToolboxBinaryPath, toolboxToken, slot)
-		if d.confidential() {
-			// The measured guest writes the per-sandbox files itself, from
-			// its boot config (nitro_guest.go).
-			inject = coldBootAgentFiles(d.cfg.ToolboxBinaryPath)
-		}
 		if inject == nil {
 			d.logger.Warn("firecracker cold-boot: no toolbox binary configured; guest will boot without an agent and the vsock handshake will fail",
 				"sandbox_id", allocID)
@@ -1032,6 +1060,8 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		if err := allocateSparse(overlayPath, overlayPlaceholderBytes); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: overlay placeholder alloc: %w", err)
 		}
+	case confidentialImage != "":
+		overlayPath = confidentialImage
 	}
 
 	// Step 6: REST orchestration. Order matters per the firecracker
@@ -1059,8 +1089,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	var measured *measuredBoot
 	var measure guestMeasure
 	if !snapshotLoadPath {
-		measure = newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx))
-		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir()); err != nil {
+		if measure, err = d.newGuestMeasure(req, allocID, sbruntime.CreateOwner(ctx)); err != nil {
+			return nil, err
+		}
+		var driveSize int64
+		if confidentialDrive != nil {
+			measure.Agent, driveSize = confidentialDrive.Agent, confidentialDrive.SizeBytes
+		}
+		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir(), driveSize); err != nil {
 			return nil, err
 		}
 		defer measured.close()
@@ -1186,8 +1222,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		vmNestedVirt = snapshotInfo.SnapshotNestedVirt
 	}
 	if measured != nil {
-		// Before register, which records it with the VM.
-		d.setGuestMeasure(allocID, measure)
+		// Before register, which records it with the VM: the measure,
+		// with the wrapped disk key the guest's first boot made.
+		d.setGuestMeasure(allocID, measured.measure)
 	}
 	d.register(allocID, client, handle, handshakeCID, true, vmNestedVirt)
 
@@ -1289,18 +1326,25 @@ func (d *Driver) configureVMM(ctx context.Context, client VMMClient, req models.
 	// /dev/vdb. On cold-boot we PutDrive the freshly-allocated sparse
 	// file directly — no PATCH needed because the VMM hasn't booted
 	// yet and no snapshot state pins a placeholder path.
+	//
+	// A confidential VM has no overlay: its second drive is the read-only
+	// image drive the measured guest unpacks (nitro_guest.go).
 	if overlayPath != "" {
-		overlayAPIPath, err := d.chrootFilePath(runDir, overlayPath, overlayFileName)
-		if err != nil {
-			return fmt.Errorf("firecracker runtime: stage overlay: %w", err)
+		id, name, readOnly := overlayDriveID, overlayFileName, false
+		if d.confidential() {
+			id, name, readOnly = imageDriveID, imageDriveFileName, true
 		}
-		if err := client.PutDrive(ctx, overlayDriveID, firecracker.Drive{
-			DriveID:    overlayDriveID,
+		overlayAPIPath, err := d.chrootFilePath(runDir, overlayPath, name)
+		if err != nil {
+			return fmt.Errorf("firecracker runtime: stage %s: %w", id, err)
+		}
+		if err := client.PutDrive(ctx, id, firecracker.Drive{
+			DriveID:    id,
 			PathOnHost: overlayAPIPath,
-			IsReadOnly: false,
+			IsReadOnly: readOnly,
 			CacheType:  "Writeback",
 		}); err != nil {
-			return fmt.Errorf("firecracker runtime: PutDrive overlay: %w", err)
+			return fmt.Errorf("firecracker runtime: PutDrive %s: %w", id, err)
 		}
 	}
 	if err := client.PutNetworkInterface(ctx, primaryIfaceID, firecracker.NetworkInterface{
