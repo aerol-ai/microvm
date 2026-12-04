@@ -902,6 +902,36 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 			t.Errorf("the init's %s = %q, pkg/confidential's %s = %q", initName, initCmd[initName], confName, confCmd[confName])
 		}
 	}
+	// The sealed env (M3 PR 4): the init (stdlib only) keeps a copy of
+	// pkg/envbox's format and bounds, and both open the same vectors
+	// (pkg/envbox/testdata/vectors.json); PCR16's env= for none is
+	// pkg/confidential's; and the init names the agent's memfd with the
+	// name toolboxd reads.
+	initEnv := goConsts(t, filepath.Join(initDir, "envbox.go"))
+	envboxConsts := goConsts(t, filepath.Join(root, "pkg", "envbox", "envbox.go"))
+	toolboxEnv := goConsts(t, filepath.Join(root, "cmd", "toolboxd", "sealed_env.go"))
+	for _, pair := range []struct{ initName, otherName, other string }{
+		{"envboxVersion", "Version", envboxConsts["Version"]},
+		{"maxSealedEnvVars", "MaxVars", envboxConsts["MaxVars"]},
+		{"envNoneMeasure", "pkg/confidential EnvNone", drv["EnvNone"]},
+		{"sealedEnvFDEnv", "cmd/toolboxd sealedEnvFDEnv", toolboxEnv["sealedEnvFDEnv"]},
+	} {
+		if initEnv[pair.initName] == "" || initEnv[pair.initName] != pair.other {
+			t.Errorf("the init's %s = %q, %s = %q", pair.initName, initEnv[pair.initName], pair.otherName, pair.other)
+		}
+	}
+	// MaxBox is written 64 << 10 in both: a shift, not a literal.
+	for path, name := range map[string]string{filepath.Join(initDir, "envbox.go"): "maxSealedEnv", filepath.Join(root, "pkg", "envbox", "envbox.go"): "MaxBox"} {
+		if !strings.Contains(string(mustRead(t, path)), name+" = 64 << 10") {
+			t.Errorf("%s: %s is not 64 << 10", path, name)
+		}
+	}
+	// The init sets the memfd's name for the agent and nothing else may:
+	// it is one of the names the init keeps for itself.
+	if !strings.HasPrefix(initEnv["sealedEnvFDEnv"], "SB_") {
+		t.Errorf("the memfd's name %q is not one the init reserves (SB_)", initEnv["sealedEnvFDEnv"])
+	}
+
 	// The image drive's entries: pkg/oci writes them, the init reads them.
 	image := goConsts(t, filepath.Join(initDir, "image.go"))
 	oci := goConsts(t, filepath.Join(root, "pkg", "oci", "image_drive.go"))

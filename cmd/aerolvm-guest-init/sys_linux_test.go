@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -664,5 +665,105 @@ func TestExecveat(t *testing.T) {
 	// A file that is not executable is refused, and the process goes on.
 	if err := execveat(tempFile(t).Fd(), []string{"x"}, nil); !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("execveat of a plain file = %v, want EACCES", err)
+	}
+}
+
+// The sealed env's memfd: the init's bytes, sealed against every change,
+// not close-on-exec, read from its start, and in no file system.
+func TestEnvFile(t *testing.T) {
+	s := &linuxSystem{log: io.Discard}
+	fd, err := s.envFile([]byte(`{"K":"v"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 || flags&syscall.FD_CLOEXEC != 0 {
+		t.Fatalf("fd flags %#x, %v: the agent would not inherit it", flags, errno)
+	}
+	const fGetSeals = 1024 + 10
+	seals, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), fGetSeals, 0)
+	if errno != 0 || seals != fSealSeal|fSealShrink|fSealGrow|fSealWrite {
+		t.Fatalf("seals %#x, %v", seals, errno)
+	}
+	if link, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd)); !strings.HasPrefix(link, "/memfd:aerolvm-sealed-env") {
+		t.Fatalf("fd %d is %q, not a memfd", fd, link)
+	}
+	buf := make([]byte, 64)
+	n, _ := syscall.Read(fd, buf)
+	if string(buf[:n]) != `{"K":"v"}` {
+		t.Fatalf("the memfd holds %q", buf[:n])
+	}
+	if _, err := syscall.Write(fd, []byte("x")); err == nil {
+		t.Fatal("wrote to a sealed memfd")
+	}
+	if err := syscall.Ftruncate(fd, 0); err == nil {
+		t.Fatal("cut a sealed memfd")
+	}
+}
+
+// Each failure closes what it made and says which step failed.
+func TestEnvFileFails(t *testing.T) {
+	s := &linuxSystem{log: io.Discard}
+	swap(t, &memfdCreate, func(string, uintptr) (int, error) { return -1, syscall.EMFILE })
+	if _, err := s.envFile([]byte("x")); !errors.Is(err, syscall.EMFILE) || !strings.Contains(err.Error(), "memfd_create") {
+		t.Fatalf("envFile = %v", err)
+	}
+	// A file opened to read only: the write fails.
+	var made int
+	swap(t, &memfdCreate, func(string, uintptr) (int, error) {
+		fd, err := syscall.Open(os.DevNull, syscall.O_RDONLY, 0)
+		made = fd
+		return fd, err
+	})
+	if _, err := s.envFile([]byte("x")); err == nil || !strings.Contains(err.Error(), "write the memfd") {
+		t.Fatalf("envFile = %v", err)
+	}
+	if _, err := syscall.Write(made, nil); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("the fd stayed open: %v", err)
+	}
+	// A plain file takes no seals.
+	path := filepath.Join(t.TempDir(), "plain")
+	swap(t, &memfdCreate, func(string, uintptr) (int, error) {
+		return syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+	})
+	if _, err := s.envFile([]byte("x")); err == nil || !strings.Contains(err.Error(), "seal the memfd") {
+		t.Fatalf("envFile = %v", err)
+	}
+}
+
+// The agent inherits the memfd across a real exec: a child makes it, runs
+// this test binary again in its place with the number in
+// SB_TOOLBOX_SEALED_ENV_FD, and that program reads the env from it.
+func TestEnvFileInheritedAcrossExec(t *testing.T) {
+	switch os.Getenv("GUEST_INIT_ENVFILE_CHILD") {
+	case "read":
+		fd, _ := strconv.Atoi(os.Getenv(sealedEnvFDEnv))
+		buf := make([]byte, 64)
+		n, err := syscall.Read(fd, buf)
+		fmt.Printf("read %q %v\n", buf[:n], err)
+		os.Exit(0)
+	case "exec":
+		fd, err := (&linuxSystem{log: io.Discard}).envFile([]byte(`{"K":"inherited"}`))
+		if err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		// The first value of a name wins, so the child's own mode goes.
+		var env []string
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "GUEST_INIT_ENVFILE_CHILD=") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "GUEST_INIT_ENVFILE_CHILD=read", sealedEnvFDEnv+"="+strconv.Itoa(fd))
+		fmt.Println(syscall.Exec(os.Args[0], []string{os.Args[0], "-test.run=^TestEnvFileInheritedAcrossExec$"}, env))
+		os.Exit(1)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnvFileInheritedAcrossExec$")
+	cmd.Env = append(os.Environ(), "GUEST_INIT_ENVFILE_CHILD=exec")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), `read "{\"K\":\"inherited\"}" <nil>`) {
+		t.Fatalf("child: %v\n%s", err, out)
 	}
 }

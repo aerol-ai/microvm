@@ -286,6 +286,9 @@ type fakeSystem struct {
 	execEnv    []string
 	execDir    string
 	execBody   []byte // the bytes of the file exec ran
+	// envFileErr is envFile's answer; envFiled is the env it was given.
+	envFileErr error
+	envFiled   []byte
 }
 
 func (f *fakeSystem) pid() int           { return f.pidVal }
@@ -419,6 +422,15 @@ func (f *fakeSystem) switchRoot() error { f.switched = true; return f.switchErr 
 
 func (f *fakeSystem) resolver(conf string) error { f.resolved = conf; return f.resolverErr }
 
+// envFile keeps a copy of env; the agent's memfd is number 3.
+func (f *fakeSystem) envFile(env []byte) (int, error) {
+	if f.envFileErr != nil {
+		return -1, f.envFileErr
+	}
+	f.envFiled = append([]byte(nil), env...)
+	return 3, nil
+}
+
 func (f *fakeSystem) exec(agent *os.File, argv, env []string, dir string) error {
 	body, err := io.ReadAll(io.NewSectionReader(agent, 0, maxAgent))
 	if err != nil {
@@ -470,7 +482,7 @@ func TestRun(t *testing.T) {
 			if !c.closed {
 				t.Errorf("connection %d left open", i)
 			}
-			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 5 6.18.62\n"+fakeDocLine+"\nBYE\n") {
+			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 6 6.18.62\n"+fakeDocLine+"\nBYE\n") {
 				t.Errorf("connection %d got %q", i, c.out.String())
 			}
 		}
@@ -507,7 +519,7 @@ func TestRun(t *testing.T) {
 			t.Fatalf("run = %v, want the start's exec", err)
 		}
 		out := f.conns[0].out.String()
-		want := fmt.Sprintf("AEROLVM-GUEST-INIT 5 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
+		want := fmt.Sprintf("AEROLVM-GUEST-INIT 6 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
 		if out != want {
 			t.Errorf("guest wrote %q, want %q", out, want)
 		}
@@ -606,7 +618,7 @@ func bootArg(t *testing.T, cfg map[string]any) string {
 	var b strings.Builder
 	b.WriteString("{")
 	first := true
-	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "command", "extra"} {
+	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "command", "sealed_env", "extra"} {
 		v, ok := cfg[k]
 		if !ok {
 			continue
@@ -684,7 +696,7 @@ func TestBootAnswer(t *testing.T) {
 		{name: "not base64", raw: "!!", want: "ERR boot config: not base64"},
 		{name: "not JSON", raw: base64.StdEncoding.EncodeToString([]byte("{")), want: "ERR boot config: not the JSON this init reads"},
 		{name: "two JSON values", raw: base64.StdEncoding.EncodeToString([]byte("{} {}")), want: "ERR boot config: more than one JSON value"},
-		{name: "too long", raw: base64.StdEncoding.EncodeToString(make([]byte, maxBootConfig+1)), want: "ERR boot config: 40961 bytes, over 40960"},
+		{name: "too long", raw: base64.StdEncoding.EncodeToString(make([]byte, maxBootConfig+1)), want: "ERR boot config: 163841 bytes, over 163840"},
 		{name: "an unknown field", cfg: with("extra", "x"), want: `ERR boot config: not the JSON this init reads: json: unknown field "extra"`},
 		{name: "protocol 2's root field", cfg: with("extra", nil), raw: base64.StdEncoding.EncodeToString([]byte(`{"root":"vda"}`)),
 			want: `ERR boot config: not the JSON this init reads: json: unknown field "root"`},
@@ -921,7 +933,7 @@ func TestBootGuest(t *testing.T) {
 func TestBuildDisk(t *testing.T) {
 	t.Run("key, disk, image, agent, resolv.conf", func(t *testing.T) {
 		f := bootSystem(t)
-		agent, wrapped, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
+		agent, wrapped, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -984,7 +996,7 @@ func TestBuildDisk(t *testing.T) {
 			if tc.cfg != nil {
 				tc.cfg(cfg)
 			}
-			agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, tc.sealed)
+			agent, _, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, tc.sealed)
 			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 				t.Fatalf("buildDisk = %v, want %q", err, tc.want)
 			}
@@ -1007,7 +1019,7 @@ func TestBuildDisk(t *testing.T) {
 			f.drives["vdb"] = img.drive(t)
 			cfg := goodConfig()
 			cfg["image"], cfg["agent"] = img.digest(), digestOf(img.agent)
-			if agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), tc.want) || agent != nil {
+			if agent, _, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), tc.want) || agent != nil {
 				t.Fatalf("buildDisk = %v, agent %v", err, agent)
 			}
 		})
@@ -1016,7 +1028,7 @@ func TestBuildDisk(t *testing.T) {
 		f := bootSystem(t)
 		f.driveErrs["vda"] = []error{fs.ErrNotExist}
 		f.driveErrs["vdb"] = []error{fs.ErrNotExist}
-		agent, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
+		agent, _, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1070,8 +1082,11 @@ func TestBootConfigFitsALine(t *testing.T) {
 	// MaxFirecrackerCommandJSONBytes); BOOT's own JSON writes a byte of it
 	// as at most six.
 	const command = 768 * 6
-	if 2*maxBootFile+command >= maxBootConfig {
-		t.Fatalf("resolv.conf and the env (%d bytes each) and a command (%d) do not fit a %d-byte config", maxBootFile, command, maxBootConfig)
+	// A sealed env of the largest size is base64 in BOOT's JSON.
+	sealedEnv := base64.StdEncoding.EncodedLen(maxSealedEnv)
+	if 2*maxBootFile+command+sealedEnv >= maxBootConfig {
+		t.Fatalf("resolv.conf and the env (%d bytes each), a command (%d) and a sealed env (%d) do not fit a %d-byte config",
+			maxBootFile, command, sealedEnv, maxBootConfig)
 	}
 }
 
@@ -1116,18 +1131,18 @@ func TestStart(t *testing.T) {
 	t.Cleanup(func() { newRoot = old })
 	cfg := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t"}}
 	f := &fakeSystem{}
-	if err := start(f, nil, cfg); err == nil || err.Error() != "no agent was written" || f.switched {
+	if err := start(f, nil, cfg, nil); err == nil || err.Error() != "no agent was written" || f.switched {
 		t.Fatalf("start with no agent = %v (switched %v)", err, f.switched)
 	}
 	f = &fakeSystem{switchErr: errors.New("EINVAL")}
-	if err := start(f, agent(t), cfg); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
+	if err := start(f, agent(t), cfg, nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
 		t.Fatalf("start = %v (exec %v)", err, f.execd)
 	}
 	// No root to read the saved config from: the agent alone, its own
 	// environment, a line on the console saying why.
 	f = &fakeSystem{execErr: errors.New("ENOENT")}
 	a := agent(t)
-	if err := start(f, a, cfg); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" ||
+	if err := start(f, a, cfg, nil); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" ||
 		!slices.Equal(f.execEnv, cfg.agentEnv(imageConfig{}, execUser{})) || !slices.Equal(f.execd, []string{agentPath}) || f.execDir != "" {
 		t.Fatalf("start = %v (argv %v, env %v, dir %q)", err, f.execd, f.execEnv, f.execDir)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +111,11 @@ type fakeAWS struct {
 	fail map[string][]awsError
 	// odd: the next answers of a call kind, written as they are.
 	odd map[string][]func(http.ResponseWriter)
+	// envKey and envKeyARN are the customer's env key (DeriveSharedSecret);
+	// answerEnvKeyID, when set, is the KeyId it answers with.
+	envKey         *ecdh.PrivateKey
+	envKeyARN      string
+	answerEnvKeyID string
 }
 
 func newFakeAWS(t *testing.T, region, role, keyARN string, pub func() *rsa.PublicKey) *fakeAWS {
@@ -206,6 +213,10 @@ func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		ec, _ := in["EncryptionContext"].(map[string]any)
 		rec, _ := in["Recipient"].(map[string]any)
+		if r.Header.Get("X-Amz-Target") == "TrentService.DeriveSharedSecret" {
+			f.deriveSharedSecret(w, in, rec)
+			return
+		}
 		if in["KeyId"] != f.keyARN || rec["KeyEncryptionAlgorithm"] != kmsKeyAlgorithm || rec["AttestationDocument"] == "" ||
 			ec[diskContextPurpose] != diskPurpose || ec[diskContextSandbox] == nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -236,6 +247,40 @@ func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// deriveSharedSecret is KMS DeriveSharedSecret with a Recipient: Z of the
+// env key and the caller's public key, encrypted to the document's key. As
+// the env key's policy, it answers no call without a document.
+func (f *fakeAWS) deriveSharedSecret(w http.ResponseWriter, in, rec map[string]any) {
+	pkB64, _ := in["PublicKey"].(string)
+	pk, _ := base64.StdEncoding.DecodeString(pkB64)
+	// The standard library, not pkg/envbox: spb-setup.sh builds the ECDH
+	// spike from this file in a module of its own (TestM2ECDHSpikeTool).
+	var epk *ecdh.PublicKey
+	parsed, err := x509.ParsePKIXPublicKey(pk)
+	if ec, ok := parsed.(*ecdsa.PublicKey); err == nil && ok {
+		epk, err = ec.ECDH()
+	} else if err == nil {
+		err = errors.New("not an EC key")
+	}
+	if f.envKey == nil || in["KeyId"] != f.envKeyARN || in["KeyAgreementAlgorithm"] != "ECDH" || err != nil ||
+		rec["KeyEncryptionAlgorithm"] != kmsKeyAlgorithm || rec["AttestationDocument"] == nil || rec["AttestationDocument"] == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"__type":"AccessDeniedException","message":"not allowed"}`)
+		return
+	}
+	z, err := f.envKey.ECDH(epk)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	keyID := f.envKeyARN
+	if f.answerEnvKeyID != "" {
+		keyID = f.answerEnvKeyID
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"KeyId": keyID, "KeyAgreementAlgorithm": "ECDH",
+		"CiphertextForRecipient": buildCMS(f.t, f.pub(), z, cmsOptions{ber: true})})
 }
 
 func testCA(t *testing.T) (*x509.Certificate, *ecdsa.PrivateKey) {

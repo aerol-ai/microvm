@@ -33,7 +33,9 @@ import (
 // The customer's key policy lets the team role use the key only with an
 // attestation document whose PCR0, PCR17 and PCR19 are the ones it pins,
 // and only for the sandbox its session tag names (D13), so a guest of
-// another sandbox, image or profile gets nothing.
+// another sandbox, image or profile gets nothing. With a sealed env, the
+// same session then asks the customer's env key for the env's shared
+// secret (envbox.go): one more KMS call, on every boot.
 
 const (
 	// releaseKeyBits is the guest's key: KMS's smallest Recipient key,
@@ -129,41 +131,66 @@ func nsmClock(doc []byte) (func() time.Time, error) {
 	return func() time.Time { return t0.Add(time.Since(started)) }, nil
 }
 
-// kmsDiskKey gets the disk key for cfg's guest from KMS (above), with the
-// token the server sealed to key (pub its public half). It returns the
-// key, and on a first boot the CiphertextBlob the host keeps.
-func kmsDiskKey(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byte) (diskKey, wrapped []byte, err error) {
+// kmsSession is one DISK's access to KMS: the client, the team role's
+// credentials, and a Recipient made fresh for each try.
+type kmsSession struct {
+	c         *awsClient
+	creds     awsCreds
+	recipient func() (kmsRecipient, error)
+}
+
+// kmsRelease gets the disk key for cfg's guest from KMS (above), with the
+// token the server sealed to key (pub its public half), and with a sealed
+// env opens it too (envbox.go). It returns the key, on a first boot the
+// CiphertextBlob the host keeps, and the env.
+func kmsRelease(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byte) (diskKey, wrapped, env []byte, err error) {
 	token, err := openBox(key, sealed)
 	if err != nil {
-		return nil, nil, fmt.Errorf("the released token: %w", err)
+		return nil, nil, nil, fmt.Errorf("the released token: %w", err)
 	}
 	defer clear(token)
 	// A first document gives the NSM's time; each KMS try makes its own.
 	_, doc, err := attestDocument(s.nsm, nil, pub)
 	if err != nil {
-		return nil, nil, fmt.Errorf("attest for KMS: %w", err)
+		return nil, nil, nil, fmt.Errorf("attest for KMS: %w", err)
 	}
 	clock, err := nsmClock(doc)
 	if err != nil {
-		return nil, nil, fmt.Errorf("the NSM's time: %w", err)
+		return nil, nil, nil, fmt.Errorf("the NSM's time: %w", err)
 	}
 	c := newAWSClient(cfg.KMS.Region, clock, s.sleep)
 	creds, err := c.assumeRole(cfg.KMS.RoleARN, stsSessionName(cfg.SandboxID), string(token))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer creds.wipe()
-	ec := map[string]string{diskContextSandbox: cfg.SandboxID, diskContextPurpose: diskPurpose}
 	// Each KMS try carries a document made for it: KMS takes a Recipient's
 	// document only while it is a few minutes old, and STS's tries, then
 	// this call's, can take longer than that (awsTries).
-	recipient := func() (kmsRecipient, error) {
+	k := &kmsSession{c: c, creds: creds, recipient: func() (kmsRecipient, error) {
 		_, doc, err := attestDocument(s.nsm, nil, pub)
 		if err != nil {
 			return kmsRecipient{}, fmt.Errorf("attest for KMS: %w", err)
 		}
 		return kmsRecipient{AttestationDocument: doc, KeyEncryptionAlgorithm: kmsKeyAlgorithm}, nil
+	}}
+	if diskKey, wrapped, err = k.diskKey(cfg, key); err != nil {
+		return nil, nil, nil, err
 	}
+	if len(cfg.SealedEnv) != 0 {
+		if env, err = k.sealedEnv(cfg.SealedEnv, key); err != nil {
+			clear(diskKey)
+			return nil, nil, nil, fmt.Errorf("the sealed env: %w", err)
+		}
+	}
+	return diskKey, wrapped, env, nil
+}
+
+// diskKey asks the disk key (PCR19's) for this sandbox's: on a first boot
+// GenerateDataKey, on a cold start Decrypt of the blob BOOT carries.
+func (k *kmsSession) diskKey(cfg bootConfig, key *rsa.PrivateKey) (diskKey, wrapped []byte, err error) {
+	c, creds, recipient := k.c, k.creds, k.recipient
+	ec := map[string]string{diskContextSandbox: cfg.SandboxID, diskContextPurpose: diskPurpose}
 	var ans kmsAnswer
 	if cfg.WrappedKey == "" {
 		ans, err = c.kms(creds, "GenerateDataKey", func() (any, error) {

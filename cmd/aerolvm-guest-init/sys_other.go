@@ -36,4 +36,5 @@ func (otherSystem) mkfs(string) error                               { return err
 func (otherSystem) mountRoot(string) error                          { return errLinuxOnly }
 func (otherSystem) resolver(string) error                           { return errLinuxOnly }
 func (otherSystem) switchRoot() error                               { return errLinuxOnly }
+func (otherSystem) envFile([]byte) (int, error)                     { return -1, errLinuxOnly }
 func (otherSystem) exec(*os.File, []string, []string, string) error { return errLinuxOnly }
