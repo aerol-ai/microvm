@@ -205,6 +205,20 @@ var ErrPlacementUnsatisfiable = models.ErrPlacementUnsatisfiable
 // retryable 503 that succeeds once the server tier is upgraded.
 var ErrPlacementRulesUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot apply placement rules yet", ErrNoPlacementTarget)
 
+// ErrConfidentialUnavailable is a confidential create (the create's
+// confidential field) that no live worker can take: none runs confidential
+// guests on a build that takes the field, or none runs the profile asked
+// for. Like ErrPlacementUnsatisfiable it is NOT an ErrNoPlacementTarget:
+// the API answers 409 confidential_unavailable, and the create never falls
+// back to an ordinary node.
+var ErrConfidentialUnavailable = models.ErrConfidentialUnavailable
+
+// ErrConfidentialPlacementUnsupported is a confidential create that reached
+// a control plane too old to filter on it (it answered without saying it
+// checked). The agent fails closed, as for ErrPlacementRulesUnsupported: a
+// retryable 503 that succeeds once the server tier is upgraded.
+var ErrConfidentialPlacementUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot place confidential sandboxes yet", ErrNoPlacementTarget)
+
 // ErrInvalidTopology is returned when the live cluster shape violates a
 // production topology invariant. API layers translate this to 503 so clients
 // retry after the operator fixes membership instead of treating it as a
@@ -587,6 +601,13 @@ type Member struct {
 	// InternalURL is the required cluster-internal mTLS endpoint used for peer
 	// RPC and leader-forwarded applies.
 	InternalURL string `json:"internal_url,omitempty"`
+	// GossipAddr is where memberlist reaches the member: its IP and gossip
+	// port, from memberlist's own node table, not from the gossiped record.
+	// So it is an IP even when every other address is a name, and it is
+	// still here when the record was cut down to fit (gossipwire.Fit); it
+	// costs the record no bytes. Empty for a member known without memberlist
+	// (a Noop node, or a server's answer from an older build).
+	GossipAddr string `json:"gossip_addr,omitempty"`
 	// Role is the peer's gossiped SB_NODE_ROLE. Empty for older builds that
 	// pre-date the field; callers treat empty as the legacy "mixed" default.
 	Role string `json:"role,omitempty"`

@@ -125,6 +125,15 @@ type Request struct {
 	// NeedsMediatedEgress marks a WASM or isolate create that sets an egress
 	// field. Placement sends it only to peers advertising MediatedEgress.
 	NeedsMediatedEgress bool
+	// NeedsConfidential marks a create with the confidential field
+	// (models.ConfidentialRequest). Placement sends it only to peers that
+	// advertise Snapshot.ConfidentialProfile, and, when
+	// ConfidentialProfile is set, the same profile. Like Labels it crosses
+	// the agent's select-placement RPC, so it keeps a JSON name; a control
+	// plane on an older build drops it, and the agent then fails closed
+	// (cluster SelectPlacementResponse.ConfidentialChecked).
+	NeedsConfidential   bool   `json:"NeedsConfidential,omitempty"`
+	ConfidentialProfile string `json:"ConfidentialProfile,omitempty"`
 	// Labels are the node labels the request requires, zone included under
 	// "zone" (plans/placement-rules.md). Placement keeps only peers whose
 	// heartbeat Labels carry every one with the same value. nil = no rule.
@@ -226,6 +235,13 @@ type Snapshot struct {
 	// (internal/cluster fsm_confidential.go). A peer that leaves it out
 	// only gets no record: its confidential guests then get no release.
 	ConfidentialGuests bool `json:"confidential_guests,omitempty"`
+	// ConfidentialProfile is the profile this node's confidential guests
+	// run (SB_FIRECRACKER_NITRO_PROFILE: sealed or open), set only with
+	// ConfidentialGuests. It also says the build takes a create's
+	// confidential field: placement sends such a create only to a node
+	// that sets it, with no unknown-allow rule (an older build would drop
+	// the field and make the sandbox without it).
+	ConfidentialProfile string `json:"confidential_profile,omitempty"`
 	// OwnershipLeaseFile is true when this node writes its ownership lease
 	// for the runtime supervisor (SB_OWNERSHIP_LEASE_FILE), so its
 	// recreate-policy sandboxes freeze at the lease limit even with
@@ -358,6 +374,9 @@ type HostInfo struct {
 	// ConfidentialGuests is true on a node whose Firecracker sandboxes run
 	// as confidential Nitro guests. Static; reported in Snapshot.
 	ConfidentialGuests bool
+	// ConfidentialProfile is the profile those guests run; empty when
+	// ConfidentialGuests is false. Static; reported in Snapshot.
+	ConfidentialProfile string
 }
 
 // Admitter is the thread-safe admission controller. Construct with New and
@@ -426,6 +445,16 @@ func (a *Admitter) SupportedRuntimes() []string {
 		return nil
 	}
 	return append([]string(nil), a.host.SupportedRuntimes...)
+}
+
+// confidentialProfile is the profile the snapshot reports: the host's,
+// only on a host that runs confidential guests, so a profile left over in
+// the config of a node that does not cannot draw confidential creates.
+func (a *Admitter) confidentialProfile() string {
+	if !a.host.ConfidentialGuests {
+		return ""
+	}
+	return a.host.ConfidentialProfile
 }
 
 // ParkReclaimer gives up to slots warm-pool slots back to the admitter and
@@ -958,6 +987,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		SupportedRuntimes:         a.host.SupportedRuntimes,
 		Labels:                    cloneLabels(a.host.Labels),
 		ConfidentialGuests:        a.host.ConfidentialGuests,
+		ConfidentialProfile:       a.confidentialProfile(),
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),

@@ -69,6 +69,58 @@ func TestCheckKVM(t *testing.T) {
 	}
 }
 
+// A Nitro machine (an ordinary EC2 machine with Nitro Enclaves on) has no
+// /dev/kvm. init and join there check the Nitro device, its memory pool
+// and its kernel instead of kvm; they refused every Nitro node before.
+func TestFirecrackerDeviceChecks(t *testing.T) {
+	dir := t.TempDir()
+	nitro := filepath.Join(dir, "nitro_enclaves")
+	mustWrite(t, filepath.Join(nitro, "pcie_slots_total"), "4\n")
+	mustWrite(t, filepath.Join(nitro, "mem_pool", "total"), "6442450944\n")
+	release := filepath.Join(dir, "osrelease")
+	mustWrite(t, release, "6.18.62-127.179.amzn2023.x86_64\n")
+	none := filepath.Join(dir, "none")
+	cases := []struct {
+		name     string
+		env      map[string]string
+		nitroDir string
+		want     []string // each check's name and status
+	}{
+		{"Firecracker off", map[string]string{}, nitro, []string{"kvm ok"}},
+		{"KVM by default", map[string]string{"SB_ENABLE_FIRECRACKER": "true"}, nitro, []string{"kvm fail"}},
+		{"KVM asked for", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": "kvm"}, nitro, []string{"kvm fail"}},
+		{"a Nitro machine", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": " Nitro "}, nitro,
+			[]string{"nitro enclaves ok", "nitro memory pool ok", "nitro kernel ok"}},
+		{"Nitro asked for, no Nitro device", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": "nitro"}, none,
+			[]string{"nitro enclaves fail", "nitro memory pool fail", "nitro kernel ok"}},
+		// The backend matters only with Firecracker on.
+		{"Nitro set, Firecracker off", map[string]string{"SB_FIRECRACKER_BACKEND": "nitro"}, none, []string{"kvm ok"}},
+	}
+	for _, tc := range cases {
+		p := Paths{KVMDevice: none, KVMSysfs: none, NitroSysfs: tc.nitroDir, OSRelease: release}
+		var got []string
+		for _, c := range firecrackerDeviceChecks(p, nodeEnv{merged: tc.env}) {
+			got = append(got, c.Name+" "+string(c.Status))
+			if c.Status == StatusFail && c.Fix == "" {
+				t.Fatalf("%s: %s fails with no fix", tc.name, c.Name)
+			}
+		}
+		if strings.Join(got, ", ") != strings.Join(tc.want, ", ") {
+			t.Fatalf("%s: checks = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// localChecks puts them where the kvm check was.
+	p := Paths{CgroupRoot: dir, StateDir: dir, KVMDevice: none, KVMSysfs: none, NitroSysfs: nitro, OSRelease: release}
+	env := nodeEnv{merged: map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": "nitro"}}
+	var names []string
+	for _, c := range localChecks(newFakeHost(), p, env, nil, 1) {
+		names = append(names, c.Name)
+	}
+	if strings.Join(names, ",") != "cgroup v2,nitro enclaves,nitro memory pool,nitro kernel,disk,local ports" {
+		t.Fatalf("localChecks on a Nitro node = %v", names)
+	}
+}
+
 func TestCheckDisk(t *testing.T) {
 	cases := []struct {
 		name string

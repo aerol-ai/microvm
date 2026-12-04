@@ -70,6 +70,7 @@ const kubernetesPages = [
     ['production', 'Production install'],
     ['networking', 'HTTPS and networking'],
     ['security', 'Security'],
+    ['pod-mode', 'Pod mode (no privileged pod)'],
     ['operations', 'Operate'],
     ['kubectl', 'kubectl and agent-sandbox'],
   ].map(([id, label]) => link(`/kubernetes/${id}`, label)),

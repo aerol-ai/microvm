@@ -149,6 +149,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// Which runtimes this deployment offers (plans/security-gaps-m1-m4.md
 	// §11). Answered from capacity this node already holds; never forwarded.
 	mux.Handle("GET "+PathPrefix+"/runtimes", d.Route(permRead, http.HandlerFunc(h.listRuntimes)))
+	// Whether a confidential create can be placed now (the create's
+	// confidential field; plans/security-gaps-m1-m4.md §5). The same
+	// capacity data as /runtimes; never forwarded, never names a node.
+	mux.Handle("GET "+PathPrefix+"/confidential", d.Route(permRead, http.HandlerFunc(h.confidentialInfo)))
 	mux.Handle("POST "+PathPrefix+"/admin/reconcile", d.Route(permFleet, http.HandlerFunc(h.reconcile)))
 	mux.Handle("POST "+PathPrefix+"/images/build", d.Route(permWrite, http.HandlerFunc(h.clusterBuildImageWrap)))
 

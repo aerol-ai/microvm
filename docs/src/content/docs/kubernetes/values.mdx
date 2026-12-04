@@ -11,7 +11,7 @@ Set these with `--set` or a values file (`-f values.yaml`). The chart's own [`va
 |---|---|---|
 | `mode` | `single` (one pod, no operator) or `cluster` (the operator, servers, gateways and worker pools). See [Pick a mode](/kubernetes/#pick-a-mode). | `single` |
 | `privilegeMode` | How much a worker's `agent` container may do. `single`: it is privileged, as before. `split`: it has no rights, and a signed root helper in the `runtime` container does the root work. `auto`: `split` for a new install, and an upgrade keeps what the workers have. A worker gets its mode when it is made. See [Privilege mode](/kubernetes/security/#privilege-mode). | `single` |
-| `install.mode` | `default`: the worker pod holds containerd and every sandbox. `pod`: pod mode, for clusters that allow no privileged pod. Each sandbox is a Kubernetes pod of its own, with a RuntimeClass, and the worker has no rights on its machine. Single mode only for now. See [Pod mode](#pod-mode). | `default` |
+| `install.mode` | `default`: the worker pod holds containerd and every sandbox. `pod`: pod mode, for clusters that allow no privileged pod. Each sandbox is a Kubernetes pod of its own, with a RuntimeClass, and the worker has no rights on its machine. Works in single and cluster mode. See [Pod mode](/kubernetes/pod-mode/) for when to choose it, and [its settings](#pod-mode) below. | `default` |
 | `image.registry` | Where the [four images](/kubernetes/#images) come from. Point it at your mirror. | `ghcr.io/aerol-ai` |
 | `image.tag` | The image version. In cluster mode, the operator's image; set `cluster.version` to the same value. Use a digest-pinned tag in production. | The chart's `appVersion` |
 | `image.pullPolicy` | The pull policy for every AerolVM container. | `IfNotPresent` |
@@ -65,9 +65,11 @@ These shape every worker pod: the single-mode pod, and every cluster-mode worker
 
 ## Pod mode
 
-These apply only with `install.mode: pod`. The worker then runs only the AerolVM server. Its pod passes Pod Security `restricted`. Its only Kubernetes rights are to create, delete, get, list and watch pods in the sandbox namespace. Each sandbox is a pod there.
+These apply only with `install.mode: pod`. [Pod mode](/kubernetes/pod-mode/) says when to choose it and what it does not run. The worker then runs only the AerolVM server and its egress gateway. Its pod passes Pod Security `restricted`. Its only Kubernetes rights are to create, delete, get, list and watch pods in the sandbox namespace. Each sandbox is a pod there.
 
-`helm install` refuses what pod mode cannot run, and says why: `mode: cluster`, `privilegeMode: split`, the HTTPS edge, WASM, V8 isolates, Firecracker, external storage, gVisor moves, `networkPolicy.extraEgressCIDRs`, and `worker.extraEnv` settings that need rights on the machine (the SSH gateway among them). `privilegeMode`, `worker.containerdVolume`, `worker.runtime.resources`, `worker.diskFloorRatio` and `worker.usageMetrics.enabled` do not apply. Pod mode needs Kubernetes 1.30 or later.
+`helm install` refuses what pod mode cannot run, and says why: `privilegeMode: split`, the HTTPS edge, WASM, V8 isolates, Firecracker, external storage, gVisor moves, `networkPolicy.extraEgressCIDRs`, a `hostPath` state volume, and `worker.extraEnv` settings that need rights on the machine (the SSH gateway among them). `privilegeMode`, `worker.containerdVolume`, `worker.runtime.resources`, `worker.diskFloorRatio` and `worker.usageMetrics.enabled` do not apply. Pod mode needs Kubernetes 1.30 or later.
+
+In cluster mode (`mode: cluster`), the operator makes each pod-mode worker in `cluster.workerNamespace`, which the chart labels `restricted`. Each pool's `quota` is what one of its workers may place ([Worker pools](#worker-pools)). Each sandbox pod uses its own worker's gateway, at the worker pod's address (proxy port 15080, DNS port 53), and the operator makes one NetworkPolicy per worker that allows just that. Each worker's certificate is its cluster node certificate, and the operator publishes the cell's CA in the sandbox namespace, so `podMode.workerCertificate` cannot be set. `podMode.sandboxNamespace` cannot be the worker namespace.
 
 Sandbox traffic goes through the egress gateway, a second container in the worker pod with no rights of its own (`worker.egress.resources`). Each sandbox pod gets it as its web proxy (`HTTP_PROXY` and `HTTPS_PROXY`) and as its only DNS server. The gateway checks every connection and every DNS lookup against that sandbox's own egress rules, and logs each one with the sandbox's ID. It never lets a sandbox reach the cloud metadata address, `worker.egressDenyFloor`, or any private address, even one the sandbox's own rules list: the gateway connects from inside your cluster's network.
 
@@ -190,7 +192,8 @@ Each entry in `cluster.workerPools`:
 | Field | What it does | Default |
 |---|---|---|
 | `name` | The pool's name, in its worker pods' names. Lowercase letters, digits and dashes. | required |
-| `machine` | One machine's size, `cpu` and `memoryGiB`. The worker pod asks for nearly all of it. | required |
+| `machine` | One machine's size, `cpu` and `memoryGiB`. The worker pod asks for nearly all of it. In pod mode the worker pod stays small, and `machine` is the default `quota`. | required |
+| `quota` | Pod mode only: what one worker may place, as `cpu` and `memoryGiB`, the CPU and memory of all its sandbox pods together, parked warm-pool pods included. The worker reports it as its capacity. See [Capacity](/kubernetes/pod-mode/#capacity). | `machine` |
 | `minWorkers`, `maxWorkers` | The floor and the cap, spread over the zones. | required |
 | `runtimes` | The only runtimes this pool's workers run, such as `[gvisor]`. | what `worker` allows |
 | `nodeSelector`, `tolerations` | Pick the pool's machines. | none |

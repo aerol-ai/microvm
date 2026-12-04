@@ -285,9 +285,10 @@ def wrapped_of(m):
     return ((m or {}).get("guest_measure") or {}).get("wrapped_key") or ""
 
 
-def manifest_checks(sid, m, env):
+def manifest_checks(sid, m, env, profile="sealed"):
     """The stopped folder's manifest: a wrapped key (base64 ciphertext) for
-    this sandbox, this key, role and issuer, and the sealed profile."""
+    this sandbox, this key, role and issuer, and the profile (sealed here;
+    spb_move.py's guests run the open one)."""
     gm = (m or {}).get("guest_measure") or {}
     kms = gm.get("kms") or {}
     w = gm.get("wrapped_key") or ""
@@ -295,7 +296,7 @@ def manifest_checks(sid, m, env):
         decodes = bool(w) and len(base64.b64decode(w, validate=True)) > 0
     except ValueError:
         decodes = False
-    return {"wrapped_key": decodes, "sandbox": gm.get("sandbox_id") == sid, "profile": gm.get("profile") == "sealed",
+    return {"wrapped_key": decodes, "sandbox": gm.get("sandbox_id") == sid, "profile": gm.get("profile") == profile,
             "key": kms.get("key_arn") == env.get("KEY_ARN"), "role": kms.get("role_arn") == env.get("ROLE_ARN"),
             "issuer": kms.get("issuer") == env.get("ISSUER")}
 

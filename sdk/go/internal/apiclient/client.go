@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -72,6 +73,10 @@ type Client struct {
 	base *url.URL
 	// cells remembers the cell a 421 sent each sandbox to (cells.go).
 	cells cellRoutes
+	// confidentialSupported is set once the server answered GET
+	// /v1/confidential, so later confidential creates skip the check
+	// (confidential.go).
+	confidentialSupported atomic.Bool
 }
 
 type ClientOptions struct {

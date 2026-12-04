@@ -127,6 +127,16 @@ type SelectPlacementResponse struct {
 	// back fails closed (ErrPlacementRulesUnsupported) instead of creating
 	// the sandbox wherever that server chose.
 	LabelsChecked bool `json:"labels_checked,omitempty"`
+	// ConfidentialUnavailable marks a refusal because no worker can take a
+	// confidential create (ErrConfidentialUnavailable); Error says what is
+	// missing.
+	ConfidentialUnavailable bool `json:"confidential_unavailable,omitempty"`
+	// ConfidentialChecked says this control plane filtered on
+	// Request.NeedsConfidential. As for LabelsChecked, an agent that asked
+	// and does not get it back is talking to an older build, which placed
+	// the create anywhere: it fails closed
+	// (ErrConfidentialPlacementUnsupported).
+	ConfidentialChecked bool `json:"confidential_checked,omitempty"`
 }
 
 // SelectPlacementErrorResponse renders a placement failure for an agent.
@@ -137,7 +147,19 @@ func SelectPlacementErrorResponse(err error) SelectPlacementResponse {
 	if errors.Is(err, ErrPlacementUnsatisfiable) {
 		return SelectPlacementResponse{Error: err.Error(), PlacementUnsatisfiable: true, LabelsChecked: true}
 	}
+	if errors.Is(err, ErrConfidentialUnavailable) {
+		return SelectPlacementResponse{Error: err.Error(), ConfidentialUnavailable: true, ConfidentialChecked: true}
+	}
 	return SelectPlacementResponse{Error: err.Error()}
+}
+
+// SelectPlacementAnswer is a placement answer for an agent that sent req:
+// it says which of req's hard rules this build filtered on (all of them),
+// so the agent can tell it from an older build's answer.
+func SelectPlacementAnswer(req capacity.Request, resp SelectPlacementResponse) SelectPlacementResponse {
+	resp.LabelsChecked = len(req.Labels) > 0
+	resp.ConfidentialChecked = req.NeedsConfidential
+	return resp
 }
 
 type DrainStateResponse struct {
@@ -550,6 +572,9 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 		if resp.PlacementUnsatisfiable {
 			return PlacementTarget{}, nil, nil, fmt.Errorf("%w: %s", ErrPlacementUnsatisfiable, strings.TrimPrefix(resp.Error, ErrPlacementUnsatisfiable.Error()+": "))
 		}
+		if resp.ConfidentialUnavailable {
+			return PlacementTarget{}, nil, nil, fmt.Errorf("%w: %s", ErrConfidentialUnavailable, strings.TrimPrefix(resp.Error, ErrConfidentialUnavailable.Error()+": "))
+		}
 		if resp.Error == ErrNoPlacementTarget.Error() {
 			return PlacementTarget{}, nil, nil, ErrNoPlacementTarget
 		}
@@ -563,6 +588,9 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 	}
 	if len(body.Request.Labels) > 0 && !resp.LabelsChecked {
 		return PlacementTarget{}, nil, nil, ErrPlacementRulesUnsupported
+	}
+	if body.Request.NeedsConfidential && !resp.ConfidentialChecked {
+		return PlacementTarget{}, nil, nil, ErrConfidentialPlacementUnsupported
 	}
 	if resp.Target.NodeID == a.nodeID {
 		resp.Target.APIURL = a.apiURL

@@ -89,6 +89,7 @@ kms=0
 # The KMS keys the run makes (spb_kms_aws.py --keys): sandboxd-kms's disk
 # key, or kms-ecdh-spike's two.
 kms_keys=""
+kms_profile=""
 kms_step=""
 for s in $steps; do
   case "$s" in step1 | step2 | step3a | step3b | step4 | step5 | step6 | parked | sandboxd | probe-pci-off | probe-dirty-pages | probe-min-mem | probe-pause) ;;
@@ -101,7 +102,7 @@ for s in $steps; do
         exit 2
       fi
       needs_guest="$s" kms=1 kms_step="$s"
-      if [[ "$s" == sandboxd-kms ]]; then kms_keys=disk; else kms_keys=ecdh-spike; fi
+      if [[ "$s" == sandboxd-kms ]]; then kms_keys=disk kms_profile=sealed; else kms_keys=ecdh-spike kms_profile=""; fi
       ;;
     *) echo "unknown step \"$s\" in M2_SPB_STEPS" >&2; exit 2 ;;
   esac
@@ -125,57 +126,29 @@ mkdir -p "$sd"
 report="$sd/report.txt"
 : >"$report"
 say "SP-B $run: $itype with Nitro Enclaves, pool $pool, steps: $steps; source ${sha:0:12}"
-m2_gate --leg "spb:$itype:$plan:$ttl:$disk"
-if [[ -n "$guest_dir" ]]; then
-  # AerolVM's guest files: the kernel's three and the image's four, flat
-  # (a release download) or in the two folders gh run download makes.
-  guest_k="$guest_dir/dist-nitro-guest-kernel" guest_i="$guest_dir/dist-nitro-guest-image"
-  [[ -d "$guest_k" ]] || guest_k="$guest_dir"
-  [[ -d "$guest_i" ]] || guest_i="$guest_dir"
-  # Checked with the commit's own scripts and pins, the ones the machine
-  # runs, after the cost and before any AWS call.
-  recipe="$sd/guest-recipe"
-  mkdir -p "$recipe"
-  git -C "$REPO" archive "$sha" packaging/guest-kernel packaging/guest-initrd | tar -x -C "$recipe" ||
-    { say "M2_SPB_GUEST_DIR: commit ${sha:0:12} has no packaging/guest-kernel and packaging/guest-initrd"; exit 2; }
-  if ! { bash "$recipe/packaging/guest-kernel/build.sh" --verify "$guest_k" &&
-    bash "$recipe/packaging/guest-initrd/build.sh" --verify "$guest_i"; } >"$sd/guest-verify.txt" 2>&1; then
-    m2_out "$(cat "$sd/guest-verify.txt")"
-    say "M2_SPB_GUEST_DIR: the guest files in $guest_dir are not the ones commit ${sha:0:12} pins (above); nothing was started"
-    exit 2
-  fi
-  say "guest files: $(tail -1 "$sd/guest-verify.txt")"
-fi
+# The run's KMS keys, which AWS keeps 7 days after down: at most about
+# $0.25 each (sandboxd-kms's disk key; kms-ecdh-spike's two).
+kms_cost=()
+case "$kms_keys" in
+  disk) kms_cost=(--fixed kms-key:0.25) ;;
+  ecdh-spike) kms_cost=(--fixed kms-keys:0.50) ;;
+esac
+m2_gate --leg "spb:$itype:$plan:$ttl:$disk" ${kms_cost[@]+"${kms_cost[@]}"}
+# AerolVM's guest files, checked after the cost and before any AWS call.
+[[ -z "$guest_dir" ]] || m2_guest_check "$guest_dir"
 
 trap m2_finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-# sandboxd-kms's AWS pieces (spb_kms_aws.py): made here, after the
-# approval and before the kit is staged, since the kit carries their
-# kms.env; removed by m2_finish (m2_extra_cleanup) on every exit, after the
-# machine is gone, even when up stopped half way.
-kms_up=0
+# sandboxd-kms's or kms-ecdh-spike's AWS pieces (lib.sh m2_kms_up; the
+# disk key with the sealed profile): made here, after the approval and
+# before the kit is staged, since the kit carries their kms.env; m2_finish
+# removes them on every exit.
 kms_tar=()
-kms_aws() { # <up|down> [args]: spb_kms_aws.py, its lines in the report
-  local out rc=0 d=() l
-  [[ "$dry" == 1 ]] && d=(--dry-run)
-  out="$("$M2_PY" -I "$here/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$run" --region "$M2_REGION" --keys "$kms_keys" "${@:2}" 2>&1)" || rc=$?
-  while IFS= read -r l; do [[ -z "$l" ]] || m2_out "$l"; done <<<"$out"
-  return "$rc"
-}
-m2_extra_cleanup() {
-  [[ "$kms_up" == 1 ]] || return 0
-  say "$kms_step: removing the run's AWS test pieces (key deletion waits 7 days)"
-  kms_aws down && return 0
-  say "$kms_step: AWS test pieces may be LEFT: $M2_PY $here/spb_kms_aws.py down --run $run --region $M2_REGION --keys $kms_keys"
-  return 1
-}
 if [[ "$kms" == 1 ]]; then
-  mkdir -p "$sd/kms"
-  chmod 700 "$sd/kms"
-  kms_up=1
-  kms_aws up --pcrs "$guest_i/nitro-guest_x86_64.pcrs.json" --out "$sd/kms/kms.env" ||
+  # The disk key pins the sealed profile; the spike's keys pin none.
+  m2_kms_up "$guest_i/nitro-guest_x86_64.pcrs.json" "$kms_keys" ${kms_profile:+"$kms_profile"} ||
     { say "$kms_step: spb_kms_aws.py up failed (above); nothing was launched"; exit 1; }
   kms_tar=(-C "$sd/kms" kms.env)
 fi
@@ -189,20 +162,13 @@ m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
 guest_url=none guest_sum=none
-if [[ -n "$guest_dir" ]]; then
-  gs="$sd/guest-stage"
-  mkdir -p "$gs/kernel" "$gs/image"
-  cp "$guest_k"/nitro-guest-kernel_x86_64.{bzImage,config,sha256} "$gs/kernel/"
-  cp "$guest_i"/nitro-guest-initrd_x86_64.cpio.gz "$guest_i"/nitro-guest_x86_64.{eif,pcrs.json,sha256} "$gs/image/"
-  m2_stage_kit guest "$gs" kernel image
-  guest_sum="$M2_SUM"
-  guest_url="$(m2_get_url "$M2_KEY")"
-fi
+[[ -z "$guest_dir" ]] || m2_guest_stage
 results_url="$(m2_put_url "spike-m2/$run/spb-results.tgz")"
 m2_sg_create
 ud="$sd/userdata-spb.sh"
 m2_render "$here/spb-userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" KIT_URL="$kit_url" KIT_SHA="$kit_sum" \
-  RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="$steps" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum"
+  RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="$steps" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum" \
+  MAIL_PUT=none MAIL_ROLE=none MAIL_NONCE=none
 m2_launch spb "$itype" /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.18-x86_64 "$ud" /dev/xvda "$disk" 0 1 "$ttl" SPB
 
 m2_follow $((ttl + 5))

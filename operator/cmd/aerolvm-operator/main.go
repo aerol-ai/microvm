@@ -198,6 +198,7 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		Client: mgr.GetAPIReader(), OperatorUser: user, Namespace: o.namespace,
 	}})
 	var _ admission.Handler = (*guard.PodGuard)(nil)
+	mgr.GetWebhookServer().Register(guard.ClusterNamesPath, &webhook.Admission{Handler: &guard.ClusterNames{WorkerNamespace: o.workerNamespace}})
 	// Node identity (§15.2): every replica answers a joining pod.
 	mgr.GetWebhookServer().Register(controller.JoinIssuePath, &controller.JoinIssuer{
 		Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Reviewer: controller.ClientTokenReviewer{Client: mgr.GetClient()},

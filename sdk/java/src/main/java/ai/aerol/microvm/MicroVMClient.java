@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -65,6 +66,8 @@ import ai.aerol.microvm.model.BuildImageOptions;
 import ai.aerol.microvm.model.BuildImagePushOptions;
 import ai.aerol.microvm.model.BuildImageResult;
 import ai.aerol.microvm.model.CloneGeneration;
+import ai.aerol.microvm.model.ConfidentialInfo;
+import ai.aerol.microvm.model.ConfidentialOptions;
 import ai.aerol.microvm.model.CodeContext;
 import ai.aerol.microvm.model.CodeContextOptions;
 import ai.aerol.microvm.model.Execution;
@@ -164,6 +167,10 @@ public class MicroVMClient {
     private final java.util.concurrent.ConcurrentHashMap<String, java.util.Set<String>> toolboxFeatures =
         new java.util.concurrent.ConcurrentHashMap<>();
     private final CellRoutes cellRoutes = new CellRoutes(CellRoutes.MAX_ENTRIES);
+    // The server said yes to GET /v1/confidential once. Only a yes is kept,
+    // so an upgraded server is asked again.
+    private final java.util.concurrent.atomic.AtomicBoolean confidentialSupported =
+        new java.util.concurrent.atomic.AtomicBoolean();
 
     /** One bounded fleet-list page plus the opaque token for the next page. */
     public static final class SandboxPage {
@@ -357,13 +364,94 @@ public class MicroVMClient {
      * sandbox the first attempt made instead of making a second one.
      */
     public Sandbox create(CreateOptions options) {
+        if (options != null && options.confidential != null) {
+            options = prepareConfidentialCreate(options);
+        }
         String key = options == null ? null : trimToNull(options.idempotencyKey);
         if (key == null) {
             key = newIdempotencyKey();
         }
         Sandbox sandbox = wrap(doJson("POST", versioned("/sandboxes"), options, SandboxData.class, RetryMode.IDEMPOTENT,
             Map.of(IDEMPOTENCY_KEY_HEADER, key)));
+        if (options != null && options.confidential != null) {
+            checkConfidentialSandbox(options.confidential, sandbox);
+        }
         return sandbox.setDestroyOnClose(options != null && options.destroyOnClose);
+    }
+
+    /**
+     * Runs after a confidential create returns. Behind a load balancer, the
+     * check before it can reach an upgraded server while the create reaches
+     * an older one that drops the option and makes an ordinary sandbox. Only
+     * the client can see that: the sandbox comes back without
+     * {@code confidential}, or with another profile than the one asked for.
+     * Then the sandbox is deleted (best effort) and the create fails with
+     * {@link MicroVMConfidentialUnsupportedException} naming it.
+     */
+    private void checkConfidentialSandbox(ConfidentialOptions asked, SandboxData sandbox) {
+        String want = asked.getProfile() == null ? "" : asked.getProfile().trim().toLowerCase(Locale.ROOT);
+        String reason;
+        if (sandbox.confidential == null) {
+            reason = "came back without confidential";
+        } else {
+            String got = sandbox.confidential.profile == null ? "" : sandbox.confidential.profile;
+            if (want.isEmpty() || got.trim().toLowerCase(Locale.ROOT).equals(want)) {
+                return;
+            }
+            reason = "came back with profile \"" + got + "\", not \"" + want + "\"";
+        }
+        RuntimeException deleteError = null;
+        try {
+            destroy(sandbox.id);
+        } catch (MicroVMNotFoundException e) {
+            // Gone already, which is what the delete is for.
+        } catch (RuntimeException e) {
+            deleteError = e;
+        }
+        throw new MicroVMConfidentialUnsupportedException(sandbox.id, reason, deleteError);
+    }
+
+    /**
+     * Whether a create with {@code confidential} can be placed now
+     * ({@code available}) and which profiles it can ask for. Any caller that
+     * can read sandboxes may ask. It only reads, so a retry is safe, and it
+     * never names a node. {@link #create} calls it by itself once, before the
+     * first confidential create.
+     */
+    public ConfidentialInfo confidentialInfo() {
+        ConfidentialInfo info = doJson("GET", versioned("/confidential"), null, ConfidentialInfo.class);
+        if (info == null) {
+            info = new ConfidentialInfo();
+        }
+        if (info.profiles == null) {
+            info.profiles = new ArrayList<>();
+        }
+        return info;
+    }
+
+    /**
+     * Runs before a create with {@code confidential}. The first time, it asks
+     * the server whether it knows the option: an older server ignores unknown
+     * fields, so it would make an ordinary sandbox. A 404 stops the create;
+     * any other failure is thrown as it is. It also names the runtime when the
+     * caller did not, so a node that drops the option still gets a create it
+     * can only run on firecracker-nitro. The caller's options are not changed.
+     */
+    private CreateOptions prepareConfidentialCreate(CreateOptions options) {
+        if (!confidentialSupported.get()) {
+            try {
+                confidentialInfo();
+            } catch (MicroVMNotFoundException e) {
+                throw new MicroVMConfidentialUnsupportedException();
+            }
+            confidentialSupported.set(true);
+        }
+        if (trimToNull(options.runtime) != null) {
+            return options;
+        }
+        CreateOptions copy = copyCreateOptions(options);
+        copy.runtime = "firecracker-nitro";
+        return copy;
     }
 
     /** A fresh create key: 128 random bits as 32 lowercase hex characters. */
@@ -2289,6 +2377,10 @@ public class MicroVMClient {
         copy.gpus = source.gpus;
         copy.customDomains = source.customDomains;
         copy.templateId = source.templateId;
+        // A confidential create copies its options too, and a confidential
+        // sandbox that uses KMS needs its identity, so neither may be lost.
+        copy.identity = source.identity;
+        copy.confidential = source.confidential;
         copy.idempotencyKey = source.idempotencyKey;
         copy.destroyOnClose = source.destroyOnClose;
         return copy;

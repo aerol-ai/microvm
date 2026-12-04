@@ -327,6 +327,162 @@ Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_I
 
 The sandbox can then stop and start like any Nitro sandbox, by API call, stop timer, `serverless` or the idle timeout. A start boots the guest again, which asks KMS to unwrap the disk key, so it takes a little longer than a start without KMS.
 
+## Ask for a confidential node
+
+The create above works on a node that runs confidential guests. In a cluster, add `confidential` to the create to make sure it lands on one. The server then sends the create only to such a node. If no node can take it now, the create fails with `409 confidential_unavailable`. It never makes an ordinary sandbox instead.
+
+`profile` is optional:
+
+- `sealed`: the node must run the [sealed profile](#the-sealed-profile).
+- `open`: the node must run the `open` profile.
+- Leave it out to take either.
+
+Each node runs one profile, the one its operator set in `SB_FIRECRACKER_NITRO_PROFILE`. So `profile` only picks the node.
+
+A create with `confidential` must also follow these rules, or it is refused before anything starts:
+
+- The runtime is `firecracker-nitro`. If you leave `runtime` out, the SDK sends `firecracker-nitro` for you.
+- The image is named by its digest (`repo@sha256:...`).
+- It has no plain `env`, because `env` would pass through the host in the clear.
+- It has no template.
+
+`confidentialInfo()` tells you if a create with `confidential` can be placed now, and which profiles it can ask for. It never names a node. Any caller that can read sandboxes may call it.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVMConfidentialUnavailableError } from "@aerol-ai/aerolvm-sdk";
+
+    const info = await client.confidentialInfo();
+    console.log(info.available, info.profiles); // true [ 'sealed' ]
+
+    try {
+      const sandbox = await client.create({
+        image: "python@sha256:<64 hex digits>",
+        confidential: { profile: "sealed" },
+        identity: {
+          roleTag: "confidential",
+          awsRoleArn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
+        },
+      });
+      console.log(sandbox.confidential?.profile); // sealed
+    } catch (err) {
+      if (err instanceof MicroVMConfidentialUnavailableError) {
+        console.log("no confidential node can take it now:", err.message);
+      } else {
+        throw err;
+      }
+    }
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVMConfidentialUnavailableError
+
+    info = client.confidential_info()
+    print(info["available"], info["profiles"])  # True ['sealed']
+
+    try:
+        sandbox = client.create(
+            image="python@sha256:<64 hex digits>",
+            confidential={"profile": "sealed"},
+            identity={
+                "roleTag": "confidential",
+                "awsRoleArn": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
+            },
+        )
+        print(sandbox.confidential)  # {'profile': 'sealed'}
+    except MicroVMConfidentialUnavailableError as err:
+        print("no confidential node can take it now:", err)
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    info, err := client.ConfidentialInfo(ctx)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(info.Available, info.Profiles) // true [sealed]
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:        "python@sha256:<64 hex digits>",
+        Confidential: &sdktypes.ConfidentialOptions{Profile: "sealed"},
+        Identity: &sdktypes.IdentityOptions{
+            RoleTag:    "confidential",
+            AWSRoleARN: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential",
+        },
+    })
+    if errors.Is(err, microvm.ErrConfidentialUnavailable) {
+        log.Fatal("no confidential node can take it now: ", err)
+    }
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(sandbox.Confidential.Profile) // sealed
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{ConfidentialOptions, CreateOptions, IdentityOptions};
+
+    let info = client.confidential_info()?;
+    println!("{} {:?}", info.available, info.profiles); // true ["sealed"]
+
+    let created = client.create(CreateOptions {
+        image: "python@sha256:<64 hex digits>".into(),
+        confidential: Some(ConfidentialOptions { profile: Some("sealed".into()) }),
+        identity: Some(IdentityOptions {
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    match created {
+        Ok(sandbox) => println!("{:?}", sandbox.data.confidential), // Some(SandboxConfidential { profile: "sealed" })
+        Err(err) if err.is_confidential_unavailable() => println!("no confidential node can take it now: {}", err),
+        Err(err) => return Err(err.into()),
+    }
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    import ai.aerol.microvm.MicroVMConfidentialUnavailableException;
+    import ai.aerol.microvm.model.ConfidentialInfo;
+    import ai.aerol.microvm.model.ConfidentialOptions;
+
+    ConfidentialInfo info = client.confidentialInfo();
+    System.out.println(info.available + " " + info.profiles); // true [sealed]
+
+    try {
+        Sandbox sandbox = client.create(new CreateOptions()
+            .setImage("python@sha256:<64 hex digits>")
+            .setConfidential(new ConfidentialOptions().setProfile("sealed"))
+            .setIdentity(new IdentityOptions()
+                .setRoleTag("confidential")
+                .setAwsRoleArn("arn:aws:iam::111122223333:role/aerolvm-payments-confidential")));
+        System.out.println(sandbox.confidential.profile); // sealed
+    } catch (MicroVMConfidentialUnavailableException err) {
+        System.out.println("no confidential node can take it now: " + err.getMessage());
+    }
+    ```
+  </TabItem>
+</Tabs>
+
+A sandbox made with `confidential` shows its profile in `sandbox.confidential`. Other sandboxes have none.
+
+`getOrCreate` returns a sandbox that already has the name without comparing its settings, so an ordinary sandbox with that name comes back with `created` false and no `confidential`.
+
+Before the first create with `confidential`, the SDK calls `confidentialInfo()` once, to check that the server knows the option. An older server would skip the option and make an ordinary sandbox. So on an older server the SDK sends nothing and fails with an error that says to upgrade `sandboxd`:
+
+| TypeScript | Python | Go | Rust | Java |
+|---|---|---|---|---|
+| `MicroVMConfidentialUnsupportedError` | `MicroVMConfidentialUnsupportedError` | `microvm.ErrConfidentialUnsupported` | `Error::ConfidentialUnsupported(_)` | `MicroVMConfidentialUnsupportedException` |
+
+The SDK also checks the sandbox the create returns. If it has no `confidential`, or a different profile than you asked for, an older server on the way made it (for example, behind a load balancer during an upgrade). The SDK then deletes that sandbox and fails with the same error, which names the sandbox. If the delete fails, the error says so, and you should delete the sandbox yourself.
+
+The Daytona, E2B, Runloop and agent-sandbox APIs cannot ask for a confidential sandbox. Use an AerolVM SDK for that.
+
 ## The sealed profile
 
 With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sandbox and read nothing from it. The sandbox's agent answers `403` to:
@@ -409,3 +565,8 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 | A create or start waits up to about 7 minutes, then fails at `DISK` | The guest could not reach STS or KMS: an AWS outage, or a network path that drops its calls (the egress gateway, a VPC endpoint, a missing `internal_zone` entry). The guest tries each of its two AWS calls for up to 3.5 minutes before it gives up, and the worker waits for it. A gateway that does not take the sandbox at all fails the boot at once instead. |
 | A create or start fails with `the release of the sandbox's token` | A server refused the guest's document. The audit log's `guest_attestation` record says which check. |
 | A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |
+| 409 `... confidential_unavailable: no node runs confidential sandboxes` | The create has `confidential`, but no node that takes sandboxes runs confidential guests now. `confidentialInfo()` shows `available: false`. If no node offers `firecracker-nitro` at all, the message starts with `runtime "firecracker-nitro" is not offered here` and lists the runtimes that are. |
+| 409 `... confidential_unavailable: no node runs confidential sandboxes with the "open" profile` | No node runs the profile you asked for. `confidentialInfo()` lists the profiles you can ask for. |
+| 400 `invalid confidential create: ...` | The create has `confidential` with another runtime, a template, an image not named by its digest, or a profile other than `sealed` or `open`. |
+| 409 `confidential_refused: ... env would reach the guest through the host in the clear` | The create has `confidential` and plain `env`. Leave `env` out. |
+| The SDK fails with `this server does not support confidential sandboxes` | The server is too old to know `confidential`, so the SDK sent nothing. If the message names a sandbox, the create reached an older server and came back as an ordinary sandbox; the message says whether the SDK deleted it. Upgrade `sandboxd`. See [Ask for a confidential node](#ask-for-a-confidential-node). |

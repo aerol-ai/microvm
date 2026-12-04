@@ -12,7 +12,7 @@
 # it, else Firecracker CI's. The parked pool (#1525) is on with one small
 # shape, written to /opt/spb/parked-pool.json for spb.py to claim from.
 #
-#   spb-sandboxd.sh <source dir> <kit dir> [confidential|kms]
+#   spb-sandboxd.sh <source dir> <kit dir> [confidential|kms|move]
 #
 # With confidential (the sandboxd-confidential step, plan §5.4): Nitro mode
 # confidential, every VM booting the measured guest spb-setup.sh checked
@@ -23,6 +23,13 @@
 # SB_CONFIDENTIAL_KMS_KEY_ARN, SB_IDENTITY_ISSUER_URL (sandboxd signs the
 # sandboxes' tokens) and the sealed profile. kms.env is read line by line,
 # never sourced: its PUT links are full of "&".
+# With move (the move-a and move-b steps, spb_move.py): kms with the open
+# profile (kms.env's PROFILE must say open, and the server releases to it:
+# SB_CONFIDENTIAL_PROFILES=sealed,open), as a node of a two-machine cluster:
+# the API on every address, the machine's own address advertised, the
+# stale-ownership sweep every minute (SB_RECONCILE_INTERVAL; 5 by default),
+# and sandboxd run by systemd from the source's packaging/sandboxd.service,
+# since sandboxd init and join restart it with systemctl.
 #
 # Amazon Linux 2023, not Ubuntu, so not scripts/install.sh: AL2023 is the
 # only parent kernel with the Nitro Sandboxes driver patches. Docker from
@@ -31,13 +38,13 @@
 # are built from pinned tags. The admin token is made here, 0600, and never
 # printed. The last line it prints sums it up.
 set -euo pipefail
-src="${1:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential|kms]}"
-kit="${2:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential|kms]}"
+src="${1:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential|kms|move]}"
+kit="${2:?usage: spb-sandboxd.sh <source dir> <kit dir> [confidential|kms|move]}"
 mode="${3:-direct}"
-case "$mode" in direct | confidential | kms) ;; *) echo "sandboxd-setup: mode $mode is direct, confidential or kms"; exit 2 ;; esac
-# kms is confidential mode with the customer's key.
+case "$mode" in direct | confidential | kms | move) ;; *) echo "sandboxd-setup: mode $mode is direct, confidential, kms or move"; exit 2 ;; esac
+# kms is confidential mode with the customer's key; move is kms in a cluster.
 nitro_mode="$mode"
-[ "$mode" = kms ] && nitro_mode=confidential
+case "$mode" in kms | move) nitro_mode=confidential ;; esac
 SKOPEO_TAG="${SKOPEO_TAG:-v1.17.0}"
 UMOCI_TAG="${UMOCI_TAG:-v0.4.7}"
 D=/opt/spb
@@ -87,19 +94,37 @@ if [ "$nitro_mode" = confidential ]; then
 else
   printf '%s\n' "$parked" >"$D/parked-pool.json"
 fi
-if [ "$mode" = kms ]; then
+api_host=127.0.0.1 public_host=127.0.0.1
+if [ "$mode" = kms ] || [ "$mode" = move ]; then
   kms_env="$kit/kms.env"
-  [ -s "$kms_env" ] || { echo "sandboxd-setup: kms mode needs the kit's kms.env (spb.sh runs spb_kms_aws.py up for the sandboxd-kms step)"; exit 1; }
+  [ -s "$kms_env" ] || { echo "sandboxd-setup: $mode mode needs the kit's kms.env (spb.sh and spb-move.sh run spb_kms_aws.py up)"; exit 1; }
   kv() { sed -n "s/^$1=//p" "$kms_env" | head -n 1; }
   key_arn="$(kv KEY_ARN)"
   issuer="$(kv ISSUER)"
+  # The profile the key policy pins: sealed unless up was told otherwise.
+  profile="$(kv PROFILE)"
+  profile="${profile:-sealed}"
   [[ "$key_arn" =~ ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$ ]] || { echo "sandboxd-setup: kms.env's KEY_ARN is not a KMS key ARN"; exit 1; }
   [[ "$issuer" =~ ^https://[a-z0-9.-]+$ ]] || { echo "sandboxd-setup: kms.env's ISSUER is not an https URL with no path"; exit 1; }
+  want=sealed
+  [ "$mode" = move ] && want=open
+  [ "$profile" = "$want" ] || { echo "sandboxd-setup: kms.env's key policy pins the $profile profile, and $mode mode runs $want guests"; exit 1; }
   mode_env="$mode_env
 SB_IDENTITY_ISSUER_URL=$issuer
 SB_CONFIDENTIAL_KMS_KEY_ARN=$key_arn
-SB_FIRECRACKER_NITRO_PROFILE=sealed"
-  kms_note="; KMS key $key_arn, issuer $issuer, profile sealed"
+SB_FIRECRACKER_NITRO_PROFILE=$profile"
+  kms_note="; KMS key $key_arn, issuer $issuer, profile $profile"
+fi
+if [ "$mode" = move ]; then
+  # A cluster node: its peer reaches its API (forwarded calls), and the
+  # server releases to open guests too.
+  api_host=0.0.0.0
+  public_host="$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')"
+  [[ "$public_host" =~ ^[0-9.]+$ ]] || { echo "sandboxd-setup: no address of this machine on its default route"; exit 1; }
+  mode_env="$mode_env
+SB_CONFIDENTIAL_PROFILES=sealed,open
+SB_RECONCILE_INTERVAL=60s"
+  kms_note="$kms_note; cluster node at $public_host"
 fi
 ( umask 077 && openssl rand -hex 24 >/root/pat )
 uid="$(id -u sandboxd-jailer)"
@@ -107,9 +132,9 @@ gid="$(id -g sandboxd-jailer)"
 umask 077
 cat >/etc/sandboxd/sandboxd.env <<EOF
 SB_PAT_TOKEN=$(cat /root/pat)
-SB_API_HOST=127.0.0.1
+SB_API_HOST=$api_host
 SB_API_PORT=21212
-SB_PUBLIC_HOST=127.0.0.1
+SB_PUBLIC_HOST=$public_host
 SB_DB_PATH=/var/lib/sandboxd/state.db
 SB_TOOLBOX_BINARY_PATH=$D/toolboxd
 SB_TOOLBOX_MOUNT_PATH=/usr/local/bin/toolboxd
@@ -132,14 +157,24 @@ $mode_env
 EOF
 umask 022
 # Its log stays on the machine and goes up with the results, masked.
-(
-  set -a
-  # shellcheck source=/dev/null # written just above
-  . /etc/sandboxd/sandboxd.env
-  set +a
-  exec /usr/local/bin/sandboxd </dev/null >>/var/log/sandboxd.log 2>&1
-) &
-echo $! >/run/sandboxd/spb.pid
+if [ "$mode" = move ]; then
+  # sandboxd init and join write a drop-in for this unit and restart it.
+  install -m 0644 "$src/packaging/sandboxd.service" /etc/systemd/system/sandboxd.service
+  mkdir -p /etc/systemd/system/sandboxd.service.d
+  printf '[Service]\nStandardOutput=append:/var/log/sandboxd.log\nStandardError=append:/var/log/sandboxd.log\n' \
+    >/etc/systemd/system/sandboxd.service.d/spb-log.conf
+  systemctl daemon-reload
+  systemctl enable --now sandboxd >/dev/null 2>&1
+else
+  (
+    set -a
+    # shellcheck source=/dev/null # written just above
+    . /etc/sandboxd/sandboxd.env
+    set +a
+    exec /usr/local/bin/sandboxd </dev/null >>/var/log/sandboxd.log 2>&1
+  ) &
+  echo $! >/run/sandboxd/spb.pid
+fi
 for _ in $(seq 1 120); do
   curl -fsS -o /dev/null http://127.0.0.1:21212/health && break
   sleep 1

@@ -15,9 +15,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -348,6 +350,65 @@ func TestFetchClusterCA(t *testing.T) {
 	}
 	if _, err := FetchClusterCA(ctx, "://bad", testJoinToken, hash); err == nil {
 		t.Fatal("a bad URL: no error")
+	}
+}
+
+// TestFetchClusterCAPinAlone: a join server that holds the token (the
+// answer carries its MACs) and serves another CA, with a node certificate
+// that CA signed, passes every check but the hash pin. The pin alone
+// refuses it; the same answer is taken once the pin names that CA, so
+// nothing else in FetchClusterCA stood in the way.
+func TestFetchClusterCAPinAlone(t *testing.T) {
+	_, _, _, pin := testCAWithKey(t)
+	otherCert, otherKey, other, otherHash := testCAWithKey(t)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(signInfo(t, testJoinToken, clusterInfo{CACert: string(other), ClusterID: "cell-1", Version: "v0.7.7"}))
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{nodeServerCert(t, otherCert, otherKey, clusterNodeName)}}
+	srv.StartTLS()
+	defer srv.Close()
+	ctx := context.Background()
+
+	_, err := FetchClusterCA(ctx, srv.URL, testJoinToken, pin)
+	if err == nil || !strings.Contains(err.Error(), "not "+pin+", the join token's") {
+		t.Fatalf("another CA under the original pin = %v, want it refused by the pin", err)
+	}
+	if got, err := FetchClusterCA(ctx, srv.URL, testJoinToken, otherHash); err != nil || string(got) != string(other) {
+		t.Fatalf("the same answer under its own pin = %v: something besides the pin refused it", err)
+	}
+}
+
+// TestFetchClusterCAClosesItsConnection: each read's transport is its own,
+// so a connection left idle would never be reused or closed. The join
+// server sees every connection closed once the answer is read.
+func TestFetchClusterCAClosesItsConnection(t *testing.T) {
+	caCert, caKey, ca, hash := testCAWithKey(t)
+	var opened, closed atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(signInfo(t, testJoinToken, clusterInfo{CACert: string(ca), ClusterID: "cell-1", Version: "v0.7.7"}))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			opened.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			closed.Add(1)
+		}
+	}
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{nodeServerCert(t, caCert, caKey, clusterNodeName)}}
+	srv.StartTLS()
+	defer srv.Close()
+	for range 3 {
+		if _, err := FetchClusterCA(context.Background(), srv.URL, testJoinToken, hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for closed.Load() < opened.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if o, c := opened.Load(), closed.Load(); o != 3 || c != o {
+		t.Fatalf("connections opened %d, closed %d: want 3 and 3", o, c)
 	}
 }
 

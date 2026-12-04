@@ -5,7 +5,9 @@ the AWS CLI 2.27 cannot send CpuOptions.NestedVirtualization.
     launch.py check                                   boto3 can ask for nested virtualization?
     launch.py run --name N --type T --ami-param P --userdata F --sg SG
                   --root-dev D --disk-gb G [--nested] [--enclave] --tag k=v ...
-    launch.py presign-put --bucket B --key K          a link the machine PUTs its results to
+    launch.py presign-put --bucket B --key K [--content-type T]
+                                                      a SigV4 link the machine PUTs to; with
+                                                      T, the PUT must send Content-Type T
 
 With --dry-run, run and presign-put import nothing from boto3 and make no
 call: they print what they would send and a placeholder answer. Every
@@ -76,15 +78,35 @@ def cmd_run(a):
     return 0
 
 
+def presign_params(a):
+    """put_object's Params: the bucket, the key and, with --content-type,
+    the one Content-Type the PUT must then send."""
+    p = {"Bucket": a.bucket, "Key": a.key}
+    if a.content_type:
+        p["ContentType"] = a.content_type
+    return p
+
+
+def s3_client():
+    """An S3 client that signs links with SigV4. boto3's default for S3 in
+    us-east-1 is still SigV2, whose signature always covers the request's
+    Content-Type: a link signed with none refuses a PUT that sends one, and
+    Python's urllib sends one with every body. A SigV4 link signs the host
+    only, or the Content-Type too when it is in the link's Params."""
+    import boto3
+    import botocore.config
+    return boto3.client("s3", region_name=REGION, config=botocore.config.Config(
+        signature_version="s3v4", s3={"addressing_style": "virtual"}))
+
+
 def cmd_presign_put(a):
+    params = presign_params(a)
     if a.dry_run:
-        print("dry-run: s3.generate_presigned_url(put_object, Bucket=%s, Key=%s, ExpiresIn=%d)"
-              % (a.bucket, a.key, a.expires), file=sys.stderr)
+        print("dry-run: s3.generate_presigned_url(put_object, Params=%s, ExpiresIn=%d) signed with s3v4"
+              % (json.dumps(params, sort_keys=True), a.expires), file=sys.stderr)
         print("https://%s.s3.amazonaws.com/%s?X-Amz-Signature=dry" % (a.bucket, a.key))
         return 0
-    import boto3
-    s3 = boto3.client("s3", region_name=REGION)
-    print(s3.generate_presigned_url("put_object", Params={"Bucket": a.bucket, "Key": a.key}, ExpiresIn=a.expires))
+    print(s3_client().generate_presigned_url("put_object", Params=params, ExpiresIn=a.expires))
     return 0
 
 
@@ -120,6 +142,7 @@ def main(argv=None):
     p.add_argument("--bucket", required=True)
     p.add_argument("--key", required=True)
     p.add_argument("--expires", type=int, default=14400)
+    p.add_argument("--content-type", default="")
     p.add_argument("--dry-run", action="store_true")
     sub.add_parser("check")
     a = ap.parse_args(argv)
