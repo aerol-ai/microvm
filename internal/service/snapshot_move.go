@@ -220,11 +220,20 @@ func (s *Service) isCheckpointMovable(sb *models.Sandbox) bool {
 	return sb != nil && s.cfg.GvisorCheckpointMoves && sb.Runtime == models.RuntimeGvisor
 }
 
-// snapshotMoverFor is the runtime that moves sb with its memory.
+// snapshotMoverFor is the runtime that moves sb with its memory, or, for a
+// confidential sandbox whose disk key KMS wraps, with its disk only.
 func (s *Service) snapshotMoverFor(sb *models.Sandbox) (snapshotMover, error) {
 	var rt any
 	switch {
-	// KVM only: a Nitro VM has no memory snapshot to move.
+	// A Nitro VM has no memory snapshot to move; a confidential one moves
+	// its stopped disk and the wrapped key (confidential.go). One whose key
+	// lives only in its guest does not move.
+	case s.isConfidentialSandbox(sb):
+		if s.confidentialStopsOff(sb) {
+			return nil, errConfidentialNotMovable
+		}
+		rt = s.firecracker
+	// KVM only: a direct-mode Nitro VM does not move.
 	case sb != nil && sb.Runtime == models.RuntimeFirecracker:
 		if s.firecracker != nil {
 			rt = s.firecracker
@@ -265,6 +274,13 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 	if len(raw) > 0 && string(raw) != "null" && string(raw) != "[]" {
 		return moveErrorAnswer(ErrNotSnapshotMovable)
 	}
+	// Before the stop: a disk move the target would refuse for want of the
+	// server's record should not cost the sandbox a stop and a start.
+	if s.isConfidentialSandbox(sb) {
+		if err := s.confidentialMoveRefusal(id); err != nil {
+			return moveErrorAnswer(err)
+		}
+	}
 	if s.isCheckpointMovable(sb) {
 		// Only a running gVisor sandbox has memory to save, unless an
 		// earlier release saved it and still holds it.
@@ -274,7 +290,7 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 		ctx = runtime.WithCheckpoint(ctx)
 	}
 	s.moveTargets.set(id, target)
-	out := s.stopOne(ctx, id, lifetime, true)
+	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot)
 	if out != MoveReleased {
 		s.moveTargets.clear(id)
 	}
@@ -455,6 +471,13 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	if mover, err = s.snapshotMoverFor(&row.Sandbox); err != nil {
 		return fmt.Errorf("import %s: %w", id, err)
 	}
+	// Checked again here, not only on the source: this node's release is
+	// the one that must read the server's record.
+	if s.isConfidentialSandbox(&row.Sandbox) {
+		if err := s.confidentialMoveRefusal(id); err != nil {
+			return fmt.Errorf("import %s: %w", id, err)
+		}
+	}
 	if err := mover.ImportSandboxSnapshot(ctx, id, or); err != nil {
 		return err
 	}
@@ -478,7 +501,29 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 		return fmt.Errorf("import %s: %w", id, err)
 	}
 	placed = true
+	if err := s.keepMovedIdentity(ctx, &sb); err != nil {
+		return fmt.Errorf("import %s: its identity: %w", id, err)
+	}
 	return nil
+}
+
+// keepMovedIdentity writes the cloud identity a moved sandbox's row carries
+// (the source's read attaches it) into this node's sandbox_identity, which
+// lives on the sandbox's owner only (store identity.go): without it the
+// sandbox would get no token here, and a confidential one would count as
+// one that cannot stop or start (confidentialStopsOff). The token state
+// starts empty; the start's push fills it. The row goes with the sandbox
+// row (ON DELETE CASCADE), so a failed import or a drop removes it too. A
+// gVisor sandbox is rebuilt by a create, which writes its own.
+func (s *Service) keepMovedIdentity(ctx context.Context, sb *models.Sandbox) error {
+	idv := sb.Identity
+	if idv == nil {
+		return nil
+	}
+	return s.store.PutSandboxIdentity(ctx, store.SandboxIdentity{
+		SandboxID: sb.ID, OwnerRef: sb.OwnerRef, RoleTag: idv.RoleTag, Audience: idv.Audience,
+		AWSRoleARN: idv.AWSRoleARN, AzureClientID: idv.AzureClientID, AzureTenantID: idv.AzureTenantID,
+	})
 }
 
 // stoppedMovedRow is the local row of a sandbox a bundle's row describes,

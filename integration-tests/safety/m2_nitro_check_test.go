@@ -363,7 +363,8 @@ func TestM2SPBKitShipsEveryModule(t *testing.T) {
 	if err != nil || len(mods) == 0 {
 		t.Fatalf("no spb_*.py modules: %v", err)
 	}
-	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh"}
+	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
+		"kms-ecdh-spike.go", "spb-ecdh-init.sh"}
 	for _, f := range mods {
 		// spb_*_aws.py runs on the operator's machine (spb.sh), never on
 		// the Nitro machine: it is not part of the kit.

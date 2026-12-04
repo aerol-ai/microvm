@@ -62,7 +62,8 @@ type warmTapOwnerSetter interface {
 }
 
 // warmSkips counts template creates that did not ask the warm pool, by
-// reason: "no_snapshot" (the template has none to warm), "egress_block_all"
+// reason: "command" (a container_command, which needs a cold boot),
+// "no_snapshot" (the template has none to warm), "egress_block_all"
 // (block-all, whose lift the egress gateway attach drives) and
 // "egress_not_cidr" (lists that are not a CIDR policy: hostnames for the
 // gateway, or lists that do not compile, which the cold path refuses). An
@@ -116,6 +117,14 @@ func (d *Driver) tryAcquireWarm(
 	overlayPath string,
 ) (*models.SandboxRuntimeState, bool, error) {
 	if d.warmPool == nil || req.TemplateID == "" {
+		return nil, false, nil
+	}
+	// A warm VM's toolboxd started when the pool loaded it, with no
+	// command; only a cold boot hands toolboxd one (guest_command.go).
+	// Checked first, so the skip is counted as "command" even though
+	// Create has already set the template's snapshot aside.
+	if d.runsGuestCommand(req) {
+		d.skipWarm("command", sandboxID, req.TemplateID)
 		return nil, false, nil
 	}
 	if snap == nil || !snap.HasSnapshot {

@@ -363,6 +363,26 @@ func CreateHasEgress(req *CreateSandboxRequest) bool {
 		req.NetworkEgressMode != "" || len(req.EgressProfiles) > 0 || len(req.NetworkEgressRules) > 0)
 }
 
+// KMSEgressAddsNames reports whether a confidential node with
+// SB_CONFIDENTIAL_KMS_KEY_ARN adds the STS and KMS host names its guest
+// calls at boot to req's egress policy (internal/service
+// withConfidentialKMSEgress): every policy that restricts egress (block-all,
+// an allow or deny list, profiles), not one with no restriction or in
+// learn mode.
+func KMSEgressAddsNames(req *CreateSandboxRequest) bool {
+	return req != nil && req.NetworkEgressMode != NetworkEgressModeLearn &&
+		(req.NetworkBlockAll || len(req.NetworkAllowOut) > 0 || len(req.EgressProfiles) > 0 || len(req.NetworkDenyOut) > 0)
+}
+
+// ConfidentialKMSNeedsGateway reports whether req, placed on a node that
+// runs confidential guests, needs that node's egress gateway: a create
+// with an AWS role there is a KMS one (a confidential node without KMS
+// refuses identity), and only the gateway enforces the host names
+// KMSEgressAddsNames adds. Placement reads it for a Firecracker create.
+func ConfidentialKMSNeedsGateway(req *CreateSandboxRequest) bool {
+	return req != nil && req.Identity != nil && strings.TrimSpace(req.Identity.AWSRoleARN) != "" && KMSEgressAddsNames(req)
+}
+
 // ValidDurability normalizes and validates a durability class. Empty input
 // passes through so the caller can apply a runtime-specific default.
 func ValidDurability(value string) (string, error) {
@@ -1227,9 +1247,9 @@ type Sandbox struct {
 	// one (plans/sandbox-cloud-identity.md). It never carries the token.
 	Identity *SandboxIdentity `json:"identity,omitempty"`
 	// Confidential is set on a sandbox that runs as a confidential guest:
-	// the profile its create got. Written with the row by the create (and
-	// kept by a move, whose bundle carries the row); nil for any other
-	// sandbox and for a row made before the field.
+	// the profile its create got. Only the create writes it, with the row;
+	// any path that carries the row to another node carries it unchanged.
+	// Nil for any other sandbox and for a row made before the field.
 	Confidential *SandboxConfidential `json:"confidential,omitempty"`
 }
 

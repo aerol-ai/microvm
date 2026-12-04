@@ -168,9 +168,9 @@ func (s *Service) localOffers() fleetOffers {
 			offers.runtimes[name] = 1
 		}
 	}
-	if s.firecrackerConfidential() {
+	if profile, ok := s.confidentialProfile(); ok {
 		offers.confidentialNodes = 1
-		offers.profiles = []string{s.cfg.FirecrackerNitroProfile}
+		offers.profiles = []string{profile}
 	}
 	return offers
 }

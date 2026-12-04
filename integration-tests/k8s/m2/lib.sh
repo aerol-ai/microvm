@@ -291,6 +291,7 @@ m2_follow() {
 
 # m2_leak_check [--all]: what is left with owner=aerolvm-spike, this run's
 # only unless --all: machines, disks, network interfaces, security groups,
+# KMS keys (m2_leak_kms: one pending deletion is expected, not left),
 # and the per-run kit in S3 (builds/spike-m2/<run>/; the source copies and
 # the results under spike-m2/<run>/ are kept on purpose and not counted).
 # Read-only: describe and list calls, nothing deleted. Returns 1 when
@@ -309,9 +310,42 @@ m2_leak_list() { # <what> <aws args...>
   [[ -z "$got" ]] || m2_leak_left=1
 }
 
+# m2_leak_kms <tag filter...>: the KMS keys with these tags (spb.sh's
+# sandboxd-kms and kms-ecdh-spike steps make them; spb_kms_aws.py down
+# schedules their deletion). A key pending deletion is listed as expected,
+# not left: AWS keeps it 7 days at least, and it can do nothing meanwhile.
+# Any other key is left. Read-only: get-resources and describe-key.
+m2_leak_kms() {
+  local arns arn state n_left=0 n_pending=0 left="" pending=""
+  if [[ "$dry" == 1 ]]; then
+    m2_out "dry-run: leak check KMS keys: aws resourcegroupstaggingapi get-resources --region $M2_REGION --resource-type-filters kms:key --tag-filters $*"
+    return 0
+  fi
+  if ! arns="$(aws resourcegroupstaggingapi get-resources --region "$M2_REGION" --resource-type-filters kms:key \
+    --tag-filters "$@" --query 'ResourceTagMappingList[].ResourceARN' --output text 2>&1)"; then
+    m2_out "leak check KMS keys: could not list: ${arns:0:160}"
+    m2_leak_left=1
+    return 0
+  fi
+  for arn in $arns; do
+    [[ "$arn" == None ]] && continue
+    if state="$(aws kms describe-key --region "$M2_REGION" --key-id "$arn" --query KeyMetadata.KeyState --output text 2>&1)" &&
+      [[ "$state" == PendingDeletion ]]; then
+      pending="$pending ${arn##*/}" n_pending=$((n_pending + 1))
+    else
+      left="$left ${arn##*/}(${state:0:40})" n_left=$((n_left + 1))
+    fi
+  done
+  if ((n_left == 0)); then m2_out "leak check KMS keys: none"; else m2_out "leak check KMS keys:$left"; m2_leak_left=1; fi
+  ((n_pending == 0)) || m2_out "leak check KMS keys pending deletion, as expected (AWS waits 7 days; at most about \$0.25 each):$pending"
+}
+
 m2_leak_check() {
-  local scope=("Name=tag:owner,Values=$M2_OWNER") who="run $run" all=0
-  if [[ "${1:-}" == --all ]]; then all=1 who="any $M2_OWNER run"; else scope+=("Name=tag:aerol:run,Values=$run"); fi
+  local scope=("Name=tag:owner,Values=$M2_OWNER") who="run $run" all=0 kms_tags=("Key=owner,Values=$M2_OWNER")
+  if [[ "${1:-}" == --all ]]; then all=1 who="any $M2_OWNER run"; else
+    scope+=("Name=tag:aerol:run,Values=$run")
+    kms_tags+=("Key=aerol:run,Values=$run")
+  fi
   m2_leak_left=0
   m2_leak_list instances ec2 describe-instances --region "$M2_REGION" --filters "${scope[@]}" \
     Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down \
@@ -322,6 +356,7 @@ m2_leak_check() {
     --query 'NetworkInterfaces[].NetworkInterfaceId' --output text
   m2_leak_list "security groups" ec2 describe-security-groups --region "$M2_REGION" --filters "${scope[@]}" \
     --query 'SecurityGroups[].GroupId' --output text
+  m2_leak_kms "${kms_tags[@]}"
   if [[ -z "$m2_bucket" ]]; then
     m2_out "leak check S3 kit: not checked (the run stopped before it put anything in S3)"
   elif [[ "$all" == 1 ]]; then

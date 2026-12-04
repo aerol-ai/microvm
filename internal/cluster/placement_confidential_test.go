@@ -100,6 +100,49 @@ func TestSelectPlacementConfidentialUnavailable(t *testing.T) {
 	}
 }
 
+// A confidential create with an AWS role and restricted egress also needs a
+// ready gateway on a confidential node (NeedsEgressGatewayIfConfidential,
+// from main). The two rules meet in noPlacementTargetError: a fitting
+// confidential node without a gateway is a gateway refusal (the node runs
+// the right guests, it cannot reach KMS), and no fitting node at all is
+// still the 409. Never a fallback to an ordinary node.
+func TestSelectPlacementConfidentialFieldWithTheKMSGateway(t *testing.T) {
+	req := confidentialRequest("sealed")
+	req.NeedsEgressGatewayIfConfidential = true
+	gateway := func(m Member, ready bool) Member {
+		m.Capacity.EgressGatewayReady = ready
+		return m
+	}
+
+	c := slotCluster(
+		gateway(confidentialWorker("sealed-no-gw", "sealed", true), false),
+		gateway(confidentialWorker("sealed-gw", "sealed", true), true),
+		gateway(confidentialWorker("plain-gw", "", false), true),
+	)
+	for i := 0; i < 50; i++ {
+		target, err := c.SelectPlacement(req)
+		if err != nil || target.NodeID != "sealed-gw" {
+			t.Fatalf("iter %d: %+v %v, want sealed-gw", i, target, err)
+		}
+	}
+
+	_, err := slotCluster(
+		gateway(confidentialWorker("sealed-no-gw", "sealed", true), false),
+		gateway(confidentialWorker("plain-gw", "", false), true),
+	).SelectPlacement(req)
+	if !errors.Is(err, ErrNoEgressGatewayTarget) || errors.Is(err, ErrConfidentialUnavailable) {
+		t.Fatalf("the only sealed node has no gateway = %v, want ErrNoEgressGatewayTarget", err)
+	}
+
+	_, err = slotCluster(
+		gateway(confidentialWorker("open-gw", "open", true), true),
+		gateway(confidentialWorker("plain-gw", "", false), true),
+	).SelectPlacement(req)
+	if !errors.Is(err, ErrConfidentialUnavailable) || errors.Is(err, ErrNoEgressGatewayTarget) {
+		t.Fatalf("no sealed node at all = %v, want ErrConfidentialUnavailable", err)
+	}
+}
+
 // A confidential node that is busy, stale or drained is a capacity wait:
 // retryable, never 409.
 func TestSelectPlacementConfidentialNodeUnavailableIsNotRefused(t *testing.T) {
