@@ -31,6 +31,13 @@ func TestExportHelperRequested(t *testing.T) {
 			t.Errorf("pid %d %s=%q: %v, want %v", tc.pid, exportHelperEnv, tc.val, got, tc.want)
 		}
 	}
+	// Never a confidential guest's agent, whatever its environment says.
+	sealed := func(k string) string {
+		return map[string]string{exportHelperEnv: "1", toolboxProfileEnv: "sealed"}[k]
+	}
+	if exportHelperRequested(1, sealed) {
+		t.Error("a confidential guest's agent became the export helper")
+	}
 }
 
 // exportRW is one connection: what the host sent, and what the helper wrote

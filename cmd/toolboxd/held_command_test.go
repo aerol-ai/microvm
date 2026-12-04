@@ -70,6 +70,7 @@ func TestDecodeHeldCommand(t *testing.T) {
 
 // The variable leaves toolboxd's env as it is read, so no child inherits it.
 func TestTakeHeldCommand(t *testing.T) {
+	t.Setenv(toolboxProfileEnv, "")
 	t.Setenv(heldCommandEnv, encodeHeld(t, heldArgv))
 	got, err := takeHeldCommand()
 	if err != nil || !slices.Equal(got, heldArgv) {
@@ -83,6 +84,25 @@ func TestTakeHeldCommand(t *testing.T) {
 	got, err = takeHeldCommand()
 	if got != nil || err != nil {
 		t.Fatalf("no variable: %q, %v", got, err)
+	}
+}
+
+// A confidential guest runs only the program its init measured, which
+// reaches the agent as its arguments: a held command is refused, whichever
+// profile, and still leaves the env.
+func TestTakeHeldCommandRefusedOnAConfidentialGuest(t *testing.T) {
+	for _, profile := range []string{profileOpen, profileSealed} {
+		t.Run(profile, func(t *testing.T) {
+			t.Setenv(toolboxProfileEnv, profile)
+			t.Setenv(heldCommandEnv, encodeHeld(t, heldArgv))
+			got, err := takeHeldCommand()
+			if got != nil || err == nil || err.Error() != "held command: a confidential guest runs only the program its init measured" {
+				t.Fatalf("take = %q, %v", got, err)
+			}
+			if _, ok := os.LookupEnv(heldCommandEnv); ok {
+				t.Fatalf("%s is still in the env", heldCommandEnv)
+			}
+		})
 	}
 }
 

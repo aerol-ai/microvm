@@ -75,6 +75,7 @@ func TestLoadPodMode(t *testing.T) {
 		{"egress proxy over https", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "https://10.96.0.40:3128"), caPEM, "SB_POD_EGRESS_PROXY"},
 		{"egress proxy with no port", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "http://10.96.0.40"), caPEM, "SB_POD_EGRESS_PROXY"},
 		{"egress proxy with a path", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", "SB_POD_EGRESS_PROXY", "http://10.96.0.40:3128/x"), caPEM, "SB_POD_EGRESS_PROXY"},
+		{"a confidential guest", env("SB_POD_MODE", "1", "SB_POD_WORKER", "w", toolboxProfileEnv, "open"), caPEM, "never on a confidential guest"},
 	}
 	for _, tc := range bad {
 		files[podWorkerCAPath] = tc.caPEM

@@ -271,7 +271,7 @@ func main() {
 		authToken:    strings.TrimSpace(os.Getenv("SB_TOOLBOX_TOKEN")),
 		port:         envInt("SB_TOOLBOX_PORT", 2280),
 		allowedPorts: map[int]struct{}{},
-		parkedMode:   strings.TrimSpace(os.Getenv("SB_POOL_PARKED")) == "1" || pod != nil,
+		parkedMode:   parkedRequested(os.Getenv, pod),
 		daytona:      newDaytonaCompat(),
 		envd:         newEnvdCompat(),
 		cloneGen:     clonegen.New(envString("SB_CLONE_GEN_PATH", clonegen.DefaultPath), logger),
@@ -282,6 +282,10 @@ func main() {
 	// Evict the token from the process env table so child processes spawned
 	// for the user command and /exec endpoints don't inherit it via os.Environ().
 	os.Unsetenv("SB_TOOLBOX_TOKEN")
+	mainUser = takeMainUser(os.Getenv, os.Unsetenv)
+	if mainUser.err != nil {
+		logger.Error("the sandbox's program will not start", "error", mainUser.err)
+	}
 	scrubReadyEnv()
 	// A Firecracker guest's container_command, held until the host's
 	// start_command (held_command.go). Taken out of the env before any
@@ -463,6 +467,9 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 	cmd.Stderr = os.Stderr
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := mainUser.apply(cmd.SysProcAttr); err != nil {
+		cmd.Err = err // Start returns it: the program never runs as another user
+	}
 	// Held from fork until the pid is recorded: the reaper waits on it, so a
 	// command that exits at once is still known as the main program.
 	mainProgram.lockForStart()

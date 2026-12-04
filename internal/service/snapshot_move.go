@@ -275,9 +275,10 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 		return moveErrorAnswer(ErrNotSnapshotMovable)
 	}
 	// Before the stop: a disk move the target would refuse for want of the
-	// server's record should not cost the sandbox a stop and a start.
+	// server's record should not cost the sandbox a stop and a start. Only
+	// the leader's "no record" is a refusal for good; the rest is retried.
 	if s.isConfidentialSandbox(sb) {
-		if err := s.confidentialMoveRefusal(id); err != nil {
+		if err := s.confidentialMoveRefusal(ctx, id); err != nil {
 			return moveErrorAnswer(err)
 		}
 	}
@@ -472,9 +473,11 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 		return fmt.Errorf("import %s: %w", id, err)
 	}
 	// Checked again here, not only on the source: this node's release is
-	// the one that must read the server's record.
+	// the one that must read the server's record. On a worker this also
+	// brings its copy of the signing feed up to date before the start, so
+	// that release goes to a server.
 	if s.isConfidentialSandbox(&row.Sandbox) {
-		if err := s.confidentialMoveRefusal(id); err != nil {
+		if err := s.confidentialMoveRefusal(ctx, id); err != nil {
 			return fmt.Errorf("import %s: %w", id, err)
 		}
 	}

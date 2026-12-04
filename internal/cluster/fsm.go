@@ -145,11 +145,13 @@ type command struct {
 	// ReservedBy is the node that sent an opReserve or opReserveBatch. The
 	// leader writes it (stampProposal), whatever the sender put here.
 	ReservedBy string `json:"reserved_by,omitempty"`
-	// Confidential and ConfidentialImage ride a server's opReserve: the
-	// placement's confidential record (fsm_confidential.go). Only a
-	// server's command may carry them (peerMayPropose).
-	Confidential      bool   `json:"confidential,omitempty"`
-	ConfidentialImage string `json:"confidential_image,omitempty"`
+	// Confidential, ConfidentialImage and ConfidentialCommand ride a
+	// server's opReserve: the placement's confidential record
+	// (fsm_confidential.go). Only a server's command may carry them
+	// (peerMayPropose).
+	Confidential        bool   `json:"confidential,omitempty"`
+	ConfidentialImage   string `json:"confidential_image,omitempty"`
+	ConfidentialCommand string `json:"confidential_command,omitempty"`
 	// AuditIndexMax caps the retained post-delete audit index. Carried in the
 	// command (not read from node config) so every replica evicts identically;
 	// zero means the compiled-in default.
@@ -322,6 +324,7 @@ type reservationCommand struct {
 	ExpiresUnix          int64                        `json:"expires_unix,omitempty"`
 	Confidential         bool                         `json:"confidential,omitempty"`
 	ConfidentialImage    string                       `json:"confidential_image,omitempty"`
+	ConfidentialCommand  string                       `json:"confidential_command,omitempty"`
 }
 
 // artifactEpochApplyResult carries the token opAllocateArtifactEpoch issued
@@ -376,6 +379,7 @@ func reservationFromCommand(c command) reservationCommand {
 		ExpiresUnix:          c.ExpiresUnix,
 		Confidential:         c.Confidential,
 		ConfidentialImage:    c.ConfidentialImage,
+		ConfidentialCommand:  c.ConfidentialCommand,
 	}
 }
 
@@ -396,6 +400,7 @@ func commandFromReservation(r reservationCommand) command {
 		ExpiresUnix:          r.ExpiresUnix,
 		Confidential:         r.Confidential,
 		ConfidentialImage:    r.ConfidentialImage,
+		ConfidentialCommand:  r.ConfidentialCommand,
 	}
 }
 
@@ -1329,8 +1334,9 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			FailoverRecreate: exists && existing.FailoverRecreate,
 			// The confidential record is a server's, from the reservation:
 			// a place (the owner's write) keeps it and never sets it.
-			Confidential:      exists && existing.Confidential,
-			ConfidentialImage: keptConfidentialImage(existing, exists),
+			Confidential:        exists && existing.Confidential,
+			ConfidentialImage:   keptConfidentialImage(existing, exists),
+			ConfidentialCommand: keptConfidentialCommand(existing, exists),
 			// opPlace is the promotion path for reservations: writing the
 			// empty State here transitions a Reserved row back to Placed.
 			// ExpiresUnix is cleared by the zero-value as well so the GC
@@ -2553,7 +2559,7 @@ func (f *placementFSM) checkReservationLocked(cmd command, existing Placement, e
 	if cmd.SandboxID == "" || cmd.OwnerNodeID == "" {
 		return fmt.Errorf("placementFSM: opReserve requires sandbox_id and owner_node_id")
 	}
-	if err := checkConfidentialRecord(cmd); err != nil {
+	if err := checkConfidentialRecord(cmd, f.activeFVValue()); err != nil {
 		return err
 	}
 	if cmd.hasSecretUpdate() {

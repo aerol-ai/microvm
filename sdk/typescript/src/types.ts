@@ -400,6 +400,45 @@ export interface CreateOptions {
    * The role tag must be on your team's allow list (`putIdentityRole`).
    */
   identity?: IdentityOptions;
+  /**
+   * Run the sandbox only on a node whose host cannot read the sandbox's
+   * memory (an AWS Nitro node in confidential mode), or fail the create with
+   * {@link MicroVMConfidentialUnavailableError}. The runtime becomes
+   * `"firecracker-nitro"`, the image must be named by its digest
+   * (`repo@sha256:...`), and plain `env` is refused. Before the first such
+   * create the SDK checks that the server knows this option.
+   */
+  confidential?: ConfidentialOptions;
+}
+
+/** The `confidential` create option. */
+export interface ConfidentialOptions {
+  /**
+   * The profile the guest must run: `"sealed"` or `"open"`. Leave it out
+   * to take any. A node runs one profile, set by its operator.
+   */
+  profile?: ConfidentialProfile;
+}
+
+/**
+ * A confidential guest's profile. `"sealed"`: the host can run nothing in
+ * the sandbox and read nothing from it. `"open"`: commands and files work
+ * as on any sandbox.
+ */
+export type ConfidentialProfile = "sealed" | "open";
+
+/** A confidential sandbox's record, as `get` shows it. */
+export interface SandboxConfidential {
+  /** The profile its guest runs. */
+  profile: string;
+}
+
+/** The answer of `microvm.confidentialInfo()`. */
+export interface ConfidentialInfo {
+  /** True when a create with `confidential` can be placed now. */
+  available: boolean;
+  /** The profiles a create can ask for now, sorted. Empty when none. */
+  profiles: string[];
 }
 
 /**
@@ -855,6 +894,8 @@ export interface Sandbox {
   gpus?: GPUOptions;
   /** The sandbox's cloud identity, when it was created with one. */
   identity?: SandboxIdentity;
+  /** Set on a confidential sandbox: the profile its guest runs. */
+  confidential?: SandboxConfidential;
 }
 
 /**
@@ -1248,7 +1289,7 @@ export interface RuntimeFeatures {
    * time) or `"none"` (every create starts cold).
    */
   warmPool: string;
-  /** Memory is sealed from the host. No runtime offers this yet. */
+  /** Memory is sealed from the host. True on the firecracker-nitro row while a node runs confidential guests. */
   confidential: boolean;
 }
 

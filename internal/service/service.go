@@ -41,6 +41,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/docker"
@@ -590,8 +591,8 @@ type Service struct {
 	warmPoolKick     chan struct{}
 	warmPoolKickOnce sync.Once
 
-	// runtimeOffers caches the cluster's runtime offers for GET
-	// /v1/runtimes (runtimes.go).
+	// runtimeOffers caches the cluster's runtime and confidential offers
+	// for GET /v1/runtimes and GET /v1/confidential (runtimes.go).
 	runtimeOffers runtimeOffersCache
 
 	// API tokens (api_tokens.go). apiTokenSet is the single-node in-memory
@@ -2332,6 +2333,14 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if err := s.checkPlacementRule(&req); err != nil {
 		return nil, err
 	}
+	// A create with the confidential field: checked, its runtime settled
+	// to firecracker-nitro, and refused unless this node's guests are
+	// confidential with the profile asked for (confidential.go). After the
+	// image normalization, which pins image_digest into the image. Field
+	// reads only, so no boot-path cost.
+	if err := s.checkConfidentialCreate(&req); err != nil {
+		return nil, err
+	}
 	clock.Mark("svc_validate")
 
 	// Owner attribution: a validated user token stamps its account onto the
@@ -3357,7 +3366,8 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		// The guest asks for its token while it boots, before the row
 		// exists: a node that is its own server checks the attestation
 		// against this create (confidential_release.go). A map write.
-		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image, identity: *req.Identity})()
+		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image,
+			command: confidential.CommandText(req.ContainerCommand), identity: *req.Identity})()
 	}
 	if gatewayMode && !hasBinariesRule(req.NetworkEgressRules) {
 		if cr, ok := runtime.AsContainerRuntime(s.firecracker); ok {
@@ -3480,6 +3490,9 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		TemplateID:    strings.TrimSpace(req.TemplateID),
 		OverlaySizeGB: req.OverlaySizeGB,
 		Durability:    req.Durability,
+		// The profile its guest runs, on a confidential node; written with
+		// the row the create already writes.
+		Confidential: s.sandboxConfidential(),
 	}
 	if len(req.CustomDomains) > 0 {
 		sandbox.CustomDomains = make([]models.CustomDomain, 0, len(req.CustomDomains))

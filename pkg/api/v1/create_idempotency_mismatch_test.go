@@ -76,6 +76,9 @@ func TestCreateSandbox_IdempotencyKeyMismatch(t *testing.T) {
 		{name: "changed env", retry: `{"image":"alpine:3.20","env":{"OPENAI_API_KEY":"sk-new","REGION":"eu"},"tags":{"a":"1","b":"2"}}`},
 		{name: "changed image", retry: `{"image":"alpine:3.21","env":{"OPENAI_API_KEY":"sk-old","REGION":"eu"},"tags":{"a":"1","b":"2"}}`},
 		{name: "a field added", retry: `{"image":"alpine:3.20","env":{"OPENAI_API_KEY":"sk-old","REGION":"eu"},"tags":{"a":"1","b":"2"},"cpu":2}`},
+		// A retry that asks to be confidential is never answered with the
+		// ordinary sandbox the key made: the field is in the digest.
+		{name: "the confidential field added", retry: `{"image":"alpine:3.20","env":{"OPENAI_API_KEY":"sk-old","REGION":"eu"},"tags":{"a":"1","b":"2"},"confidential":{}}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

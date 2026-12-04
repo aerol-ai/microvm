@@ -959,6 +959,11 @@ type CreateSandboxRequest struct {
 	// (plans/sandbox-cloud-identity.md). It rides the replicated spec, so a
 	// failover recreate keeps it; it holds no secret.
 	Identity *IdentityRequest `json:"identity,omitempty"`
+	// Confidential asks for a confidential sandbox (confidential.go): it
+	// runs only on a node whose guests the host cannot read, or the create
+	// is refused. It rides the replicated spec, so a failover recreate
+	// keeps the demand. No facade sets it.
+	Confidential *ConfidentialRequest `json:"confidential,omitempty"`
 }
 
 func (r CreateSandboxRequest) ImageDistribution() ImageDistributionMetadata {
@@ -1241,6 +1246,11 @@ type Sandbox struct {
 	// Identity is the sandbox's cloud identity, when it was created with
 	// one (plans/sandbox-cloud-identity.md). It never carries the token.
 	Identity *SandboxIdentity `json:"identity,omitempty"`
+	// Confidential is set on a sandbox that runs as a confidential guest:
+	// the profile its create got. Only the create writes it, with the row;
+	// any path that carries the row to another node carries it unchanged.
+	// Nil for any other sandbox and for a row made before the field.
+	Confidential *SandboxConfidential `json:"confidential,omitempty"`
 }
 
 // ModuleRefForCreate returns the WASM module reference from a create request.
