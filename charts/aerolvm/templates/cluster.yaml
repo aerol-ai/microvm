@@ -7,10 +7,29 @@
 {{- end }}
 {{- $name := include "aerolvm.name" . }}
 {{- $workerNS := .Values.cluster.workerNamespace }}
+{{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}
 {{- if .Values.cluster.createWorkerNamespace }}
 {{- if eq $workerNS .Release.Namespace }}
 {{- fail "cluster.workerNamespace must not be the release namespace: worker pods are privileged and only their own namespace allows that (§8.7)" }}
 {{- end }}
+{{- if $podMode }}
+# Pod mode (install.mode: pod, M4 PR 10): no worker pod has any right on
+# its machine, so the worker namespace enforces Pod Security restricted.
+# The sandboxes are pods of their own, in podMode.sandboxNamespace. Kept on
+# uninstall: deleting it would end every worker.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $workerNS }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    helm.sh/resource-policy: keep
+{{- else }}
 # Worker pods are privileged (§8.7, the one named exception in the bank
 # evidence pack, P7), so they get a namespace of their own, the only one
 # where Pod Security allows that. Kept on uninstall: deleting it would end
@@ -26,6 +45,7 @@ metadata:
     pod-security.kubernetes.io/warn: privileged
   annotations:
     helm.sh/resource-policy: keep
+{{- end }}
 ---
 {{- end }}
 # A worker pod is the last pod the kubelet removes under pressure (§8.1),
@@ -80,7 +100,13 @@ data:
         {{- . | nindent 8 }}
       {{- end }}
     spec:
+      {{- if $podMode }}
+      {{- /* Pod mode: sandboxd and its egress gateway, each sandbox a pod of
+      its own (_podmode.tpl). The operator stamps one per worker. */}}
+      {{- include "aerolvm.podWorkerPodSpec" (dict "root" . "cluster" true) | nindent 6 }}
+      {{- else }}
       {{- include "aerolvm.workerPodSpec" (dict "root" . "cluster" true) | nindent 6 }}
+      {{- end }}
 ---
 # The cell (plans/kubernetes-v2-architecture.md §10.1). The operator owns
 # everything it describes; change it here, or edit the object itself, and

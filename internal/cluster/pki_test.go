@@ -342,3 +342,22 @@ func TestClusterCAStoreRoundTrip(t *testing.T) {
 		t.Fatal("signer set/get")
 	}
 }
+
+// TestClusterInfoVector pins the cluster-info MACs to one answer. The
+// operator checks the same answer with its own copy of the derivation
+// (operator/internal/controller verifyClusterInfo, which imports nothing
+// in internal/), and its TestClusterInfoVector holds the same numbers:
+// change one side and both tests must change together.
+func TestClusterInfoVector(t *testing.T) {
+	const token = "abc123.0123456789abcdefghijklmnopqrstuv"
+	info := ClusterInfo{CACert: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", ClusterID: "cell-1", Version: "v0.7.7",
+		JoinURLs: []string{"https://10.0.0.1:21213", "https://10.0.0.2:21213"},
+		MAC:      "XWSgiWLsEqzkzvEebHPfB+ps7vEKMD5bXyL24rQoHjg=", InfoMAC: "lHk/DAXXKjt2qXlHdpTkv8+hFbKHzmhtZvkmMc3DBfI="}
+	if !VerifyClusterInfo(token, info) {
+		t.Fatal("the pinned answer no longer verifies: the operator's copy (verifyClusterInfo) must change with it")
+	}
+	info.Version = "v0.7.8"
+	if VerifyClusterInfo(token, info) {
+		t.Fatal("a changed version still verifies")
+	}
+}

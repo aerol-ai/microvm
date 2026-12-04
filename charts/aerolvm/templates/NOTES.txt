@@ -1,4 +1,4 @@
-{{- if eq (include "aerolvm.installMode" .) "pod" -}}
+{{- if and (eq (include "aerolvm.installMode" .) "pod") (ne .Values.mode "cluster") -}}
 {{- $p := .Values.podMode -}}
 AerolVM is starting in {{ .Release.Namespace }} (pod mode): each sandbox is a pod of its own in
 {{ $p.sandboxNamespace }}, and the worker has no rights on its machine.
@@ -69,6 +69,16 @@ worker.stateVolume on a PersistentVolume to keep them.
 {{- $enterprise := (.Values.enterprise | default dict).enabled -}}
 AerolVM is starting in {{ .Release.Namespace }} (cluster mode{{ if $enterprise }}, enterprise mode on{{ end }}). The operator builds
 the cluster: the first server, the other servers, then gateways and workers.
+{{- if eq (include "aerolvm.installMode" .) "pod" }}
+
+Pod mode: each worker is sandboxd and its egress gateway, with no rights on
+its machine, in {{ .Values.cluster.workerNamespace }} (Pod Security restricted). Each sandbox
+is a pod of its own in {{ .Values.podMode.sandboxNamespace }}, in its worker's zone, going out
+through its own worker's gateway. Each RuntimeClass in
+podMode.runtimeClasses must exist:
+
+   kubectl get runtimeclass {{ include "aerolvm.podAllowedClasses" . | fromJsonArray | join " " }}
+{{- end }}
 
 1. Watch it until the AerolCluster says Ready:
 

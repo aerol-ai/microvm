@@ -91,6 +91,16 @@ rules:
 - apiGroups:
   - networking.k8s.io
   resources:
+  - networkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - update
+- apiGroups:
+  - networking.k8s.io
+  resources:
   - servicecidrs
   verbs:
   - list

@@ -480,7 +480,13 @@ type podRefusal struct {
 func podRefusals() []podRefusal {
 	extra := func(k, v string) []string { return []string{"--set-string", "worker.extraEnv." + k + "=" + v} }
 	rows := []podRefusal{
-		{name: "cluster mode", flags: chartClusterFlags, names: "mode=cluster"},
+		// Cluster mode (M4 PR 10): the worker's certificate is its cluster
+		// node certificate, and the sandbox pods have a namespace of their
+		// own, never the restricted worker namespace.
+		{name: "own certificate in cluster mode", flags: append(slices.Clone(chartClusterFlags),
+			"--set", "podMode.workerCertificate.existingSecret=c", "--set", "podMode.workerCertificate.existingCAConfigMap=ca"), names: "podMode.workerCertificate"},
+		{name: "sandboxes in the worker namespace", flags: append(slices.Clone(chartClusterFlags),
+			"--set", "podMode.sandboxNamespace=aerolvm-workers"), names: "podMode.sandboxNamespace cannot be cluster.workerNamespace"},
 		{name: "privilege mode split", flags: []string{"--set", "privilegeMode=split"}, names: "privilegeMode=split", env: "SB_PRIVILEGE_MODE", value: "split"},
 		{name: "the edge", flags: []string{"--set", "edge.enabled=true", "--set", "edge.domain=a.test", "--set", "edge.certManager.issuerRef.name=ci"}, names: "edge.enabled"},
 		{name: "WASM", flags: []string{"--set", "worker.wasm.enabled=true"}, names: "worker.wasm.enabled"},
@@ -657,6 +663,12 @@ func TestChartPodModeRefusesEverySandboxdRefusal(t *testing.T) {
 // host namespaces and ports, privileged containers, privilege escalation,
 // capabilities beyond NET_BIND_SERVICE, root, a seccomp profile other than
 // RuntimeDefault or Localhost, and volume types outside its list.
+// podSecuritySafeSysctls are the sysctls Pod Security baseline, and so
+// restricted, allows (Kubernetes' "safe" set).
+var podSecuritySafeSysctls = []string{"kernel.shm_rmid_forced", "net.ipv4.ip_local_port_range", "net.ipv4.ip_unprivileged_port_start",
+	"net.ipv4.tcp_syncookies", "net.ipv4.ping_group_range", "net.ipv4.ip_local_reserved_ports", "net.ipv4.tcp_keepalive_time",
+	"net.ipv4.tcp_fin_timeout", "net.ipv4.tcp_keepalive_intvl", "net.ipv4.tcp_keepalive_probes"}
+
 func restrictedViolations(spec map[string]any) []string {
 	var bad []string
 	for _, k := range []string{"hostNetwork", "hostPID", "hostIPC"} {
@@ -667,8 +679,13 @@ func restrictedViolations(spec map[string]any) []string {
 	podSC := dig(spec, "securityContext")
 	podNonRoot := podSC["runAsNonRoot"] == true
 	podSeccomp, _ := dig(podSC, "seccompProfile")["type"].(string)
-	if _, ok := podSC["sysctls"]; ok {
-		bad = append(bad, "sysctls")
+	// Pod Security allows only the sysctls it counts as safe (namespaced,
+	// harmless to the machine), restricted as baseline does.
+	sysctls, _ := podSC["sysctls"].([]any)
+	for _, sc := range sysctls {
+		if name := fmt.Sprint(sc.(map[string]any)["name"]); !slices.Contains(podSecuritySafeSysctls, name) {
+			bad = append(bad, "sysctl "+name)
+		}
 	}
 	if fmt.Sprint(podSC["runAsUser"]) == "0" {
 		bad = append(bad, "pod runAsUser 0")
