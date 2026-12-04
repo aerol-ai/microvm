@@ -114,6 +114,15 @@ func TestM2SpikeDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 				t.Errorf("%s %v: output has %q", c.script, c.args, bad)
 			}
 		}
+		// Every PUT link a machine gets is SigV4 (launch.py presign-put):
+		// boto3's S3 default in us-east-1 is SigV2. (The pod leg has none.)
+		if n := strings.Count(out, "generate_presigned_url(put_object"); n != strings.Count(out, ") signed with s3v4") {
+			t.Errorf("%s %v: %d PUT links, not all SigV4\n%s", c.script, c.args, n, out)
+		}
+		// No KMS step, no KMS key to pay for.
+		if strings.Contains(out, "kms-key") {
+			t.Errorf("%s %v: a KMS key in the cost with no KMS step", c.script, c.args)
+		}
 	}
 }
 

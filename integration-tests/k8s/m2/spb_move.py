@@ -401,8 +401,9 @@ def cmd(sid, command):
 
 
 def boot_id(sid):
-    _, out = cmd(sid, "cat /proc/sys/kernel/random/boot_id")
-    return out
+    """The guest kernel's boot ID, or "" when the command did not run."""
+    st, out = cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    return out if st == 200 else ""
 
 
 def short(text):
@@ -509,6 +510,9 @@ def refusal(sid, nonce, box, say):
         return r
     r["b_alive"] = wait_member(NODE_B, wait_s("HEALTH", 240))
     r["uncordon_b"], r["cordon_a"] = node_op(NODE_B, "uncordon"), node_op(NODE_A, "cordon")
+    # The guest's boot before the pass: "started again" is a new boot, not
+    # the same VM still running because the pass never released it.
+    boot_before = boot_id(sid)
     # One pass only: every pass releases the sandbox again, and the fence
     # it renews is what starts it again on A when it lapses.
     p = evacuate(NODE_A)
@@ -518,14 +522,17 @@ def refusal(sid, nonce, box, say):
     r["refused_by_b"] = REFUSAL in reason and NODE_B in reason
     r["after"] = wait_running_on(sid, NODE_A, wait_s("RESUME", 720))
     r["started_again_on_a"] = r["after"]["owner"] == NODE_A and r["after"]["status"] == "started"
+    boot_after = boot_id(sid)
+    r["boot_before"], r["boot_after"] = boot_before, boot_after
+    r["new_boot"] = bool(boot_before) and bool(boot_after) and boot_after != boot_before
     st, got = cmd(sid, "cat " + MARKER)
     r["marker_there"] = st == 200 and got == nonce
     box.post("refused", {"sid": sid})
     b = box.wait("refused", wait_s("PHASE", 900))
     r["b"] = b or {"error": box.why("refused")}
-    say("move: B on another key; A's evacuation refused by B's import %s; started again on A %s (%s s); marker there %s; "
-        "B holds nothing %s" % (r["refused_by_b"], r["started_again_on_a"], r["after"]["after_s"], r["marker_there"],
-                                holds_nothing(b or {})))
+    say("move: B on another key; A's evacuation refused by B's import %s; started again on A %s (%s s), new boot %s; "
+        "marker there %s; B holds nothing %s" % (r["refused_by_b"], r["started_again_on_a"], r["after"]["after_s"],
+                                                 r["new_boot"], r["marker_there"], holds_nothing(b or {})))
     return r
 
 
@@ -544,7 +551,8 @@ def proof_a(env, mv, box, out, say):
     out["joined"] = dict(joined or {"error": box.why("joined")})
     out["joined"]["member_alive"] = bool(joined) and wait_member(NODE_B, wait_s("HEALTH", 240))
     out["agents_same"] = bool(agent) and (joined or {}).get("agent") == agent
-    say("move: B joined %s, a live member %s; same agent %s" % ((joined or {}).get("ok"), out["joined"]["member_alive"], out["agents_same"]))
+    say("move: B joined %s, a live member %s; same agent %s%s" % ((joined or {}).get("ok"), out["joined"]["member_alive"], out["agents_same"],
+                                                                  "" if joined else "; " + out["joined"]["error"]))
     if not (out["joined"].get("ok") and out["joined"]["member_alive"] and out["agents_same"]):
         return stop_a(box, "B did not join, or runs another agent")
     out["signing"] = wait_signing(wait_s("SIGNING", 900))
@@ -783,7 +791,9 @@ def checks_a(r):
         ("B empty after the move", holds_nothing(g("b_after_move"))),
         ("B on another key refused the import", bool(g("refusal", "rekeyed", "healthy") and g("refusal", "rekeyed", "key_changed")
                                                       and g("refusal", "refused_by_b"))),
-        ("started again on A, data present, B empty", bool(g("refusal", "started_again_on_a") and g("refusal", "marker_there"))
+        ("started again on A (new boot), data present, B empty", bool(g("refusal", "started_again_on_a")
+                                                                     and g("refusal", "new_boot") is True
+                                                                     and g("refusal", "marker_there"))
          and holds_nothing(g("refusal", "b"))),
         ("cleanup", bool(g("cleanup", "deleted")) and g("cleanup", "folder_left") is False
          and g("cleanup", "sandboxd_stop", "stopped") is True and left_none(g("cleanup", "leftovers"))

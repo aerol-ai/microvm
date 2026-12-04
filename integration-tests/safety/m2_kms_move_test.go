@@ -6,10 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,7 +63,8 @@ func TestM2SPBMoveDryRun(t *testing.T) {
 
 	bucket := "aerol-itest-artifacts-" + kmsDryAccount
 	order := []string{
-		"COST planned $0.42; worst $1.12", "guest files: the files match the pins", "dry-run: kms.put_key_policy",
+		"COST planned $0.67; worst $1.37 (every machine to its ttl, plus 10 min to end; kms-key $0.25); ceiling $2.00",
+		"guest files: the files match the pins", "dry-run: kms.put_key_policy",
 		"--key builds/spike-m2/" + moveRun + "/kit.tgz", "--key builds/spike-m2/" + moveRun + "/guest.tgz",
 		"create-security-group", "authorize-security-group-ingress --region us-east-1 --group-id sg-dry",
 		"dry-run: ec2.run_instances(", "--instance-id i-dry-move-a", "--instance-id i-dry-move-b",
@@ -83,6 +87,29 @@ func TestM2SPBMoveDryRun(t *testing.T) {
 	if len(rule) != 1 || !strings.Contains(rule[0], "UserIdGroupPairs=") || !strings.Contains(rule[0], "GroupId=sg-dry") ||
 		!strings.Contains(rule[0], "this-runs-machines-only") || strings.Contains(out, "CidrIp") || strings.Contains(out, "0.0.0.0/0") {
 		t.Errorf("the group's inbound rule is not the group itself only: %q", rule)
+	}
+	// Its description says so (not the other kits' "no inbound rule").
+	sg := regexp.MustCompile(`(?m)^dry-run: aws ec2 create-security-group .*$`).FindString(out)
+	if !strings.Contains(sg, `--description M2\ spike\ `+moveRun+`:\ inbound\ only\ from\ this\ group`) || strings.Contains(sg, "no\\ inbound") {
+		t.Errorf("the group's description: %q", sg)
+	}
+
+	// Every PUT link is SigV4 (boto3's default in us-east-1 is SigV2, and
+	// S3 refuses a SigV2 link's PUT whose Content-Type it did not sign);
+	// the mailbox's are signed for application/json, the results' for no
+	// type (curl -T sends none).
+	presigned := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?m)^dry-run: s3\.generate_presigned_url\(put_object, Params=(\{.*\}), ExpiresIn=14400\) signed with s3v4$`).FindAllStringSubmatch(out, -1) {
+		var p map[string]string
+		if err := json.Unmarshal([]byte(m[1]), &p); err != nil || p["Bucket"] != bucket {
+			t.Fatalf("presign params %s: %v", m[1], err)
+		}
+		presigned[p["Key"]] = p["ContentType"]
+	}
+	wantLinks := map[string]string{"spike-m2/" + moveRun + "/mail/a.json": "application/json", "spike-m2/" + moveRun + "/mail/b.json": "application/json",
+		"spike-m2/" + moveRun + "/move-a-results.tgz": "", "spike-m2/" + moveRun + "/move-b-results.tgz": ""}
+	if strings.Count(out, "generate_presigned_url(put_object") != len(presigned) || !maps.Equal(presigned, wantLinks) {
+		t.Errorf("PUT links %v, want %v, all SigV4\n%s", presigned, wantLinks, out)
 	}
 
 	// Two machines, both m7i.xlarge with Nitro Enclaves, in the group, each
@@ -141,6 +168,11 @@ func TestM2SPBMoveDryRun(t *testing.T) {
 	// The kit: both env files, every module the steps import, not the
 	// operator's spb_kms_aws.py; its move.env is the one above.
 	kit := filepath.Join(sd, "kit.tgz")
+	for _, f := range []string{kit, filepath.Join(sd, "userdata-move-a.sh"), filepath.Join(sd, "userdata-move-b.sh")} {
+		if st, err := os.Stat(f); err != nil || st.Mode().Perm() != 0o600 {
+			t.Errorf("%s: %v, want mode 0600 (it carries links or the token)", filepath.Base(f), err)
+		}
+	}
 	list, err := exec.Command("tar", "-tzf", kit).CombinedOutput()
 	if err != nil {
 		t.Fatalf("tar -tzf: %v\n%s", err, list)
@@ -157,14 +189,23 @@ func TestM2SPBMoveDryRun(t *testing.T) {
 		t.Errorf("the kit's move.env is not the run's: %v", err)
 	}
 
-	// Each machine's user data asks for its own step and sends its own
-	// results; neither carries the token (only the kit does).
+	// Each machine's user data asks for its own step, sends its own
+	// results, and can tell the other through its own mailbox object if
+	// its first boot stops; neither carries the token (only the kit does).
 	for _, leg := range []string{"move-a", "move-b"} {
 		ud := string(mustRead(t, filepath.Join(sd, "userdata-"+leg+".sh")))
 		other := map[string]string{"move-a": "move-b", "move-b": "move-a"}[leg]
+		own, others := mv["A_PUT"], mv["B_PUT"]
+		if leg == "move-b" {
+			own, others = others, own
+		}
 		if !strings.Contains(ud, "printf '%s\\n' '"+leg+"' >/opt/spb/steps") || !strings.Contains(ud, "/"+leg+"-results.tgz?") ||
 			strings.Contains(ud, other) || strings.Contains(ud, mv["TOKEN"]) {
 			t.Errorf("%s's user data does not ask for its step alone, or carries the token", leg)
+		}
+		if !strings.Contains(ud, "local mail_put='"+own+"'\n") || !strings.Contains(ud, "'"+leg[len(leg)-1:]+"' '"+mv["NONCE"]+"' \"$1\"") ||
+			strings.Contains(ud, others) || !strings.Contains(ud, `stop() { say "$*"; tell "$*";`) {
+			t.Errorf("%s's user data does not tell the other machine through its own mailbox object when its first boot stops", leg)
 		}
 	}
 
@@ -260,22 +301,291 @@ func TestM2SPBMoveRunTellsTheOtherMachine(t *testing.T) {
 	}
 }
 
+// moveLinksHarness posts to the mailbox through each PUT link it is given
+// (spb_move.Mailbox.post, which sends application/json), then reads back
+// through the GET link.
+const moveLinksHarness = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import spb_move
+links = json.loads(sys.argv[2])
+out = {}
+for name, put in sorted(links["puts"].items()):
+    out[name] = spb_move.Mailbox(put, links["get"], "a", "n1").post("ready", {"name": name})
+out["read"] = spb_move.Mailbox("", links["get"], "b", "n1").read()
+print(json.dumps(out))
+`
+
+// TestM2SPBMoveMailboxLinks: S3 takes a PUT on a presigned link only with
+// the Content-Type the link signed. Mailbox.post sends application/json,
+// so a SigV2 link made with no type (boto3's default in us-east-1, what
+// launch.py presign-put made before) is refused, and so is a link signed
+// for another type; a SigV4 link signed for application/json (what
+// spb-move.sh makes now) or for the host only is taken. A results upload
+// (curl -T, which sends no type) is taken on a host-only SigV4 link (what
+// every results link is now) and was on a SigV2 one.
+func TestM2SPBMoveMailboxLinks(t *testing.T) {
+	needTools(t, "python3", "curl")
+	stand := &moveStandIn{s3: map[string][]byte{}}
+	srv := httptest.NewServer(stand)
+	defer srv.Close()
+	links, _ := json.Marshal(map[string]any{
+		"puts": map[string]string{
+			"v2-no-type":   stand.link(srv.URL, "mail/a.json", "v2"),
+			"v4-host-only": stand.link(srv.URL, "mail/a.json", "v4"),
+			"v4-json":      stand.link(srv.URL, "mail/a.json", "v4:application/json"),
+			"v4-text":      stand.link(srv.URL, "mail/a.json", "v4:text/plain"),
+		},
+		"get": stand.link(srv.URL, "mail/a.json", "v4"),
+	})
+	script := filepath.Join(t.TempDir(), "links.py")
+	mustWrite(t, script, moveLinksHarness)
+	cmd := exec.Command("python3", "-I", "-B", script, filepath.Dir(k8sFile(t, "m2", "spb_move.py")), string(links))
+	cmd.Env = append(os.Environ(), "SPB_MOVE_POLL_S=0.01")
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v\n%s", err, raw)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("%v\n%s", err, raw)
+	}
+	for name, ok := range map[string]bool{"v2-no-type": false, "v4-host-only": true, "v4-json": true, "v4-text": false} {
+		if got[name] != ok {
+			t.Errorf("Mailbox.post on a %s link: %v, want %v", name, got[name], ok)
+		}
+	}
+	// The last post taken (sorted: v4-json) is what the other machine reads.
+	if read, _ := json.Marshal(got["read"]); string(read) != `{"ready":{"name":"v4-json"}}` {
+		t.Errorf("read back %s", read)
+	}
+
+	f := filepath.Join(t.TempDir(), "results.tgz")
+	mustWrite(t, f, "results")
+	for how, ok := range map[string]bool{"v4": true, "v2": true, "v4:application/json": false} {
+		err := exec.Command("curl", "-fsS", "-X", "PUT", "-T", f, stand.link(srv.URL, "s3/spike-m2/r/results.tgz", how), "-o", os.DevNull).Run()
+		if (err == nil) != ok {
+			t.Errorf("curl -T on a %s link: %v, want taken %v", how, err, ok)
+		}
+	}
+}
+
+// launchPresignHarness runs launch.py presign-put with a stand-in boto3
+// that records the client it is asked for and the link's Params.
+const launchPresignHarness = `
+import contextlib, io, json, sys, types
+seen = {"clients": [], "presigned": []}
+class Config:
+    def __init__(self, **kw):
+        self.kw = kw
+class Client:
+    def generate_presigned_url(self, method, Params=None, ExpiresIn=None):
+        seen["presigned"].append({"method": method, "params": Params, "expires": ExpiresIn})
+        return "https://standin/link"
+def client(svc, region_name=None, config=None):
+    seen["clients"].append({"svc": svc, "region": region_name, "config": config.kw if config else None})
+    return Client()
+boto3 = types.ModuleType("boto3")
+boto3.client = client
+botocore = types.ModuleType("botocore")
+botocore.config = types.ModuleType("botocore.config")
+botocore.config.Config = Config
+sys.modules.update({"boto3": boto3, "botocore": botocore, "botocore.config": botocore.config})
+sys.path.insert(0, sys.argv[1])
+import launch
+for args in json.loads(sys.argv[2]):
+    with contextlib.redirect_stdout(io.StringIO()):
+        launch.main(args)
+print(json.dumps(seen))
+`
+
+// TestM2LaunchPresignPutSignsV4: launch.py presign-put asks boto3 for a
+// SigV4 client (its S3 default in us-east-1 is SigV2) and puts
+// --content-type in the link's Params only when given. With a real boto3
+// (AEROL_PYTHON, or python3, when it has one), the links it makes are
+// SigV4 and sign content-type only for a typed link. Presigning is local:
+// no network, and stand-in credentials only.
+func TestM2LaunchPresignPutSignsV4(t *testing.T) {
+	needTools(t, "python3")
+	dir := filepath.Dir(k8sFile(t, "m2", "launch.py"))
+	script := filepath.Join(t.TempDir(), "presign.py")
+	mustWrite(t, script, launchPresignHarness)
+	args, _ := json.Marshal([][]string{
+		{"presign-put", "--bucket", "b", "--key", "spike-m2/r/move-a-results.tgz"},
+		{"presign-put", "--bucket", "b", "--key", "spike-m2/r/mail/a.json", "--content-type", "application/json"},
+	})
+	raw, err := exec.Command("python3", "-I", "-B", script, dir, string(args)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v\n%s", err, raw)
+	}
+	var seen struct {
+		Clients []struct {
+			Svc, Region string
+			Config      map[string]any
+		}
+		Presigned []struct {
+			Method  string
+			Params  map[string]string
+			Expires int
+		}
+	}
+	if err := json.Unmarshal(raw, &seen); err != nil {
+		t.Fatalf("%v\n%s", err, raw)
+	}
+	if len(seen.Clients) != 2 || len(seen.Presigned) != 2 {
+		t.Fatalf("%d clients, %d links, want 2 and 2\n%s", len(seen.Clients), len(seen.Presigned), raw)
+	}
+	for _, c := range seen.Clients {
+		if c.Svc != "s3" || c.Region != "us-east-1" || c.Config["signature_version"] != "s3v4" {
+			t.Errorf("client %+v, want s3 in us-east-1 signing with s3v4", c)
+		}
+	}
+	wantParams := []map[string]string{{"Bucket": "b", "Key": "spike-m2/r/move-a-results.tgz"},
+		{"Bucket": "b", "Key": "spike-m2/r/mail/a.json", "ContentType": "application/json"}}
+	for i, p := range seen.Presigned {
+		if p.Method != "put_object" || p.Expires != 14400 || !maps.Equal(p.Params, wantParams[i]) {
+			t.Errorf("link %d: %+v, want put_object, 14400 s, %v", i, p, wantParams[i])
+		}
+	}
+
+	py := os.Getenv("AEROL_PYTHON")
+	if py == "" {
+		py = "python3"
+	}
+	if exec.Command(py, "-I", "-c", "import boto3").Run() != nil {
+		t.Skipf("%s has no boto3: the stand-in check above is the one that ran", py)
+	}
+	env := []string{"AWS_ACCESS_KEY_ID=AKIASTANDIN0000000000", "AWS_SECRET_ACCESS_KEY=standin", "AWS_EC2_METADATA_DISABLED=true",
+		"AWS_CONFIG_FILE=" + filepath.Join(t.TempDir(), "none"), "AWS_SHARED_CREDENTIALS_FILE=" + filepath.Join(t.TempDir(), "none")}
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "AWS_") {
+			env = append(env, kv)
+		}
+	}
+	for ctype, signed := range map[string]string{"": "host", "application/json": "content-type;host"} {
+		cmd := exec.Command(py, "-I", filepath.Join(dir, "launch.py"), "presign-put", "--bucket", "aerol-itest-artifacts-111122223333",
+			"--key", "spike-m2/r/mail/a.json", "--content-type", ctype)
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("presign-put --content-type %q: %v", ctype, err)
+		}
+		u, err := url.Parse(strings.TrimSpace(string(out)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" || q.Get("X-Amz-SignedHeaders") != signed || q.Has("Signature") {
+			t.Errorf("presign-put --content-type %q: algorithm %q, signed headers %q (want SigV4, %q)", ctype,
+				q.Get("X-Amz-Algorithm"), q.Get("X-Amz-SignedHeaders"), signed)
+		}
+	}
+}
+
+// TestM2CostFixedRows: cost.py counts a --fixed row (the KMS key's) in
+// planned and worst, so the ceiling sees it, and refuses a bad one.
+func TestM2CostFixedRows(t *testing.T) {
+	needTools(t, "python3")
+	cost := k8sFile(t, "m2", "cost.py")
+	for _, c := range []struct {
+		args []string
+		code int
+		says string
+	}{
+		{[]string{"--ceiling", "2", "--leg", "a:m7i.xlarge:60:150:30", "--fixed", "kms-key:0.25"}, 0,
+			"COST planned $0.46; worst $0.81 (every machine to its ttl, plus 10 min to end; kms-key $0.25); ceiling $2.00"},
+		{[]string{"--ceiling", "0.7", "--leg", "a:m7i.xlarge:60:150:30", "--fixed", "kms-key:0.25"}, 3, "REFUSED: the worst case $0.81 passes the ceiling $0.70"},
+		{[]string{"--ceiling", "2", "--leg", "a:m7i.xlarge:60:150:30", "--fixed", "kms-key"}, 2, "fixed 'kms-key': want name:dollars"},
+		{[]string{"--ceiling", "2", "--leg", "a:m7i.xlarge:60:150:30", "--fixed", "kms-key:-1"}, 2, "want name:dollars"},
+		{[]string{"--ceiling", "2", "--leg", "a:m7i.xlarge:60:150:30", "--fixed", ":1"}, 2, "want name:dollars"},
+	} {
+		out, err := exec.Command("python3", append([]string{"-I", cost}, c.args...)...).CombinedOutput()
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if code != c.code || !strings.Contains(string(out), c.says) {
+			t.Errorf("cost.py %v: exit %d (want %d), output lacks %q\n%s", c.args, code, c.code, c.says, out)
+		}
+	}
+}
+
 // moveStandIn is the two machines' sandboxd as one cluster, as far as
 // spb_move.py asks it things through either machine's API (/a/..., /b/...),
 // plus the S3 objects the two read and write through presigned links: the
 // issuer documents (/s3/...) and the mailbox (/mail/...). Each machine's
 // files (stopped folders, jails, rows, audit and sandboxd logs, env file)
 // are in its own folder, where the step looks for them. A is the leader.
-// fault names the one thing it gets wrong.
+// fault names the one thing it gets wrong. S3 checks each presigned link
+// the way it was signed (links).
 type moveStandIn struct {
 	mu                             sync.Mutex
 	work, fault                    string
 	issuer, keyARN, roleARN, pcr19 string
 	cordoned                       map[string]bool
 	s3                             map[string][]byte
+	links                          map[string]standInLink
 	g                              *moveGuest
 	keys                           []string
 	errs                           []string
+}
+
+// standInLink is how a presigned link was signed, as S3 checks it. A
+// SigV2 link's signature always covers the request's Content-Type ("" when
+// the link was made with none: boto3's default in us-east-1). A SigV4
+// link's covers it only when content-type is one of its signed headers.
+type standInLink struct {
+	v2    bool
+	ctype string
+}
+
+// link makes a presigned link to key on the stand-in S3. how is "v2",
+// "v4" (the host only: aws s3 presign, a results link) or "v4:<type>" (a
+// Content-Type too: spb-move.sh's mailbox PUTs, the issuer documents').
+func (s *moveStandIn) link(base, key, how string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.links == nil {
+		s.links = map[string]standInLink{}
+	}
+	sig := fmt.Sprintf("standin-link-%d", len(s.links)+1)
+	u := base + "/" + key + "?"
+	switch ctype, typed := strings.CutPrefix(how, "v4:"); {
+	case how == "v2":
+		s.links[sig] = standInLink{v2: true}
+		return u + "AWSAccessKeyId=AKIASTANDIN&Expires=1&Signature=" + sig
+	case typed:
+		s.links[sig] = standInLink{ctype: ctype}
+		return u + "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=content-type%3Bhost&X-Amz-Signature=" + sig
+	default:
+		s.links[sig] = standInLink{}
+		return u + "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=host&X-Amz-Signature=" + sig
+	}
+}
+
+// signed is S3's check of a request on a presigned link: no credential, a
+// signature it made, of the link's own kind, and the Content-Type that
+// signature covers.
+func (s *moveStandIn) signed(r *http.Request) bool {
+	q := r.URL.Query()
+	if r.Header.Get("Authorization") != "" {
+		return false
+	}
+	sig, v2 := q.Get("X-Amz-Signature"), false
+	if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" {
+		sig, v2 = q.Get("Signature"), true
+	}
+	l, ok := s.links[sig]
+	if !ok || l.v2 != v2 {
+		return false
+	}
+	if v2 || slices.Contains(strings.Split(q.Get("X-Amz-SignedHeaders"), ";"), "content-type") {
+		return r.Header.Get("Content-Type") == l.ctype
+	}
+	return true
 }
 
 type moveGuest struct {
@@ -401,8 +711,13 @@ func (s *moveStandIn) evacuate(node string) (int, map[string]any) {
 		s.appendTo(filepath.Join(s.dir(target), "sandboxd.log"), []byte(`level=WARN msg="move import refused" err="`+why+`"`))
 		res["failed"], res["done"], res["remaining_movable"], res["remaining"] = map[string]string{g.id: "import on " + target + ": " + why}, false, 1, 1
 		// The fence lapses (5 minutes on a machine) and the source starts
-		// it again.
-		if s.fault != "no-resume" {
+		// it again: a new boot. never-stopped answers "started" on the
+		// same boot (a sandbox the pass never released).
+		switch s.fault {
+		case "no-resume":
+		case "never-stopped":
+			g.status = "started"
+		default:
 			s.boot(node)
 		}
 		return http.StatusOK, res
@@ -459,9 +774,9 @@ func (s *moveStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			reply(http.StatusNotFound, map[string]string{"error": "NoSuchKey"})
-		case r.URL.Query().Get("X-Amz-Signature") != "standin-link" || r.Header.Get("Authorization") != "":
+		case !s.signed(r):
 			reply(http.StatusForbidden, map[string]string{"error": "SignatureDoesNotMatch"})
-		case r.Method == http.MethodPut && r.Header.Get("Content-Type") == "application/json":
+		case r.Method == http.MethodPut:
 			s.s3[key] = raw
 			reply(http.StatusOK, map[string]string{})
 		case r.Method == http.MethodGet:
@@ -631,8 +946,24 @@ spb.verdict(spb.RESULTS, {step})
 
 const (
 	moveToken = "tok123.0123456789abcdefghijklmnopqrstuv"
+	moveNonce = "0123456789abcdef0123456789abcdef"
 	moveAgent = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
 )
+
+// moveFirstBootTell is spb-userdata.sh's tell, filled as spb-move.sh fills
+// it for one machine, after a stand-in say: what a first boot that stops
+// sends the other machine.
+func moveFirstBootTell(t *testing.T, put, role, nonce string) string {
+	t.Helper()
+	ud := string(mustRead(t, k8sFile(t, "m2", "spb-userdata.sh")))
+	i := strings.Index(ud, "\ntell() {\n")
+	if i < 0 {
+		t.Fatal("spb-userdata.sh has no tell()")
+	}
+	j := strings.Index(ud[i:], "\n}\n")
+	fn := strings.NewReplacer("@MAIL_PUT@", put, "@MAIL_ROLE@", role, "@MAIL_NONCE@", nonce).Replace(ud[i+1 : i+j+3])
+	return "say() { echo \"SPB $*\"; }\n" + fn
+}
 
 var movePATs = map[string]string{"a": strings.Repeat("a1", 24), "a2": strings.Repeat("a2", 24), "b": strings.Repeat("b1", 24)}
 
@@ -654,12 +985,16 @@ func runMoveProof(t *testing.T, fault string) (map[string]moveSide, *moveStandIn
 	stand.issuer = srv.URL + "/s3"
 	k := confidential.KMS{Region: "us-east-1", RoleARN: stand.roleARN, KeyARN: stand.keyARN, Issuer: stand.issuer}
 	stand.pcr19 = confidential.MeasuredPCRHex(k.Text())
-	link := func(key string) string { return srv.URL + "/" + key + "?X-Amz-Signature=standin-link" }
+	// Signed as the run signs them: the issuer documents' and the
+	// mailbox's PUT links for application/json (spb_kms_aws.py,
+	// spb-move.sh), the GET links for the host only (aws s3 presign).
+	asJSON := "v4:application/json"
+	puts := map[string]string{"a": stand.link(srv.URL, "mail/a.json", asJSON), "b": stand.link(srv.URL, "mail/b.json", asJSON)}
 	mustWrite(t, filepath.Join(work, "kms.env"), "# test\nKEY_ARN="+stand.keyARN+"\nROLE_ARN="+stand.roleARN+"\nISSUER="+stand.issuer+
-		"\nREGION=us-east-1\nPCR19="+stand.pcr19+"\nPROFILE=open\nPUT_DISCOVERY="+link("s3/.well-known/openid-configuration")+
-		"\nPUT_JWKS="+link("s3/.well-known/jwks.json")+"\n")
-	mustWrite(t, filepath.Join(work, "move.env"), "# test\nTOKEN="+moveToken+"\nNONCE=0123456789abcdef0123456789abcdef\nA_PUT="+link("mail/a.json")+
-		"\nA_GET="+link("mail/a.json")+"\nB_PUT="+link("mail/b.json")+"\nB_GET="+link("mail/b.json")+"\n")
+		"\nREGION=us-east-1\nPCR19="+stand.pcr19+"\nPROFILE=open\nPUT_DISCOVERY="+stand.link(srv.URL, "s3/.well-known/openid-configuration", asJSON)+
+		"\nPUT_JWKS="+stand.link(srv.URL, "s3/.well-known/jwks.json", asJSON)+"\n")
+	mustWrite(t, filepath.Join(work, "move.env"), "# test\nTOKEN="+moveToken+"\nNONCE="+moveNonce+"\nA_PUT="+puts["a"]+
+		"\nA_GET="+stand.link(srv.URL, "mail/a.json", "v4")+"\nB_PUT="+puts["b"]+"\nB_GET="+stand.link(srv.URL, "mail/b.json", "v4")+"\n")
 	// A run of the same name left its objects: another nonce, every phase.
 	stale := `{"role":"x","nonce":"stale","phases":{"ready":{"join_url":"https://10.9.9.9:7003"},"joined":{"ok":true},"stopped":{"sid":"sb-old"},"abort":{"why":"old"},"done":{}}}`
 	stand.s3["mail/a.json"], stand.s3["mail/b.json"] = []byte(stale), []byte(stale)
@@ -707,10 +1042,23 @@ func runMoveProof(t *testing.T, fault string) (map[string]moveSide, *moveStandIn
 		}
 		ip := map[string]string{"a": "10.0.0.1", "b": "10.0.0.2"}[n]
 		wg.Add(1)
+		// A first boot that stopped (a download, a checksum, grubby) never
+		// runs its step: it only tells the other machine.
+		tell := ""
+		if fault == n+"-first-boot-failed" {
+			tell = moveFirstBootTell(t, puts[n], n, moveNonce) + "tell 'staging download FAILED or checksum wrong'\n"
+		}
 		go func() {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer cancel()
+			if tell != "" {
+				out, err := exec.CommandContext(ctx, "bash", "-c", tell).CombinedOutput()
+				mu.Lock()
+				sides[step] = moveSide{out: string(out), results: filepath.Join(d, "results.jsonl"), err: err}
+				mu.Unlock()
+				return
+			}
 			cmd := exec.CommandContext(ctx, "python3", "-I", "-B", script, filepath.Dir(k8sFile(t, "m2", "spb.py")), d, step, failed)
 			cmd.Env = append(os.Environ(), "SPB_API="+srv.URL+"/"+n, "SPB_PAT_FILE="+filepath.Join(d, "pat"),
 				"SPB_SANDBOXD_ENV="+filepath.Join(d, "sandboxd.env"), "SPB_KMS_ENV="+filepath.Join(work, "kms.env"),
@@ -756,9 +1104,10 @@ var moveVerdictRE = regexp.MustCompile(`(?m)^SPB VERDICT (move-[ab]): (.*) -> (P
 // the mailbox.
 func TestM2SPBMoveProofStandIn(t *testing.T) {
 	needTools(t, "python3", "sh")
+	const startedAgain = "started again on A (new boot), data present, B empty"
 	for _, c := range []struct {
 		fault   string
-		a, b    string
+		a, b    string // a side's verdict; "" for none (its first boot stopped)
 		failing string // a claim A's verdict names as failed
 	}{
 		{"", "PASS", "PASS", ""},
@@ -766,11 +1115,14 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 		{"b-keeps", "FAIL", "PASS", "B empty after the move"},
 		{"lose-data", "FAIL", "PASS", "data present on A"},
 		{"accepts-other-key", "FAIL", "PASS", "B on another key refused the import"},
-		{"no-resume", "FAIL", "PASS", "started again on A, data present, B empty"},
+		{"no-resume", "FAIL", "PASS", startedAgain},
+		{"never-stopped", "FAIL", "PASS", startedAgain},
 		{"version-22", "FAIL", "FAIL", "servers sign at version 23+"},
 		{"join-fails", "FAIL", "FAIL", "cluster"},
 		{"a-setup-failed", "FAIL", "FAIL", "cluster"},
 		{"b-setup-failed", "FAIL", "FAIL", "cluster"},
+		{"a-first-boot-failed", "", "FAIL", ""},
+		{"b-first-boot-failed", "FAIL", "", "cluster"},
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			t.Parallel()
@@ -783,6 +1135,16 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 			}
 			want := map[string]string{"move-a": c.a, "move-b": c.b}
 			for step, s := range sides {
+				if want[step] == "" {
+					// Its first boot stopped: no step, no verdict; the
+					// other machine heard why, through the mailbox.
+					other := map[string]string{"move-a": "move-b", "move-b": "move-a"}[step]
+					if strings.Contains(s.out, "SPB VERDICT") || strings.Contains(s.out, "could not tell") ||
+						!strings.Contains(sides[other].out, "first boot: staging download FAILED or checksum wrong") {
+						t.Errorf("%s's first boot stopped, and the other did not hear why:\n%s\n%s:\n%s", step, s.out, other, sides[other].out)
+					}
+					continue
+				}
 				m := moveVerdictRE.FindStringSubmatch(s.out)
 				if m == nil || m[1] != step || m[3] != want[step] {
 					t.Fatalf("%s: want %s\n%s", step, want[step], s.out)
@@ -823,7 +1185,7 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 					Nonce  string         `json:"nonce"`
 					Phases map[string]any `json:"phases"`
 				}
-				if err := json.Unmarshal(stand.s3[obj], &box); err != nil || box.Nonce != "0123456789abcdef0123456789abcdef" || box.Phases["done"] == nil {
+				if err := json.Unmarshal(stand.s3[obj], &box); err != nil || box.Nonce != moveNonce || box.Phases["done"] == nil {
 					t.Errorf("%s: %v, nonce %q, phases %v", obj, err, box.Nonce, box.Phases)
 				}
 			}
@@ -890,9 +1252,11 @@ for claim, path, value in [
     ("B empty after the move", ["b_after_move", "stopped_folder"], True),
     ("B on another key refused the import", ["refusal", "refused_by_b"], False),
     ("B on another key refused the import", ["refusal", "rekeyed", "key_changed"], False),
-    ("started again on A, data present, B empty", ["refusal", "started_again_on_a"], False),
-    ("started again on A, data present, B empty", ["refusal", "marker_there"], False),
-    ("started again on A, data present, B empty", ["refusal", "b", "row"], 1),
+    ("started again on A (new boot), data present, B empty", ["refusal", "started_again_on_a"], False),
+    ("started again on A (new boot), data present, B empty", ["refusal", "new_boot"], False),
+    ("started again on A (new boot), data present, B empty", ["refusal", "new_boot"], DELETE),
+    ("started again on A (new boot), data present, B empty", ["refusal", "marker_there"], False),
+    ("started again on A (new boot), data present, B empty", ["refusal", "b", "row"], 1),
     ("cleanup", ["cleanup", "deleted"], False),
     ("cleanup", ["cleanup", "folder_left"], True),
     ("cleanup", ["cleanup", "sandboxd_stop", "stopped"], False),

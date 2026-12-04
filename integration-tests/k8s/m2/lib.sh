@@ -137,11 +137,14 @@ m2_get_url() {
   aws s3 presign "s3://$m2_bucket/$1" --expires-in 14400 --region "$M2_REGION"
 }
 
-# m2_put_url <key>: a 4 h presigned PUT link the machine sends results to.
+# m2_put_url <key> [content type]: a 4 h presigned PUT link (SigV4) the
+# machine sends to. With a content type, S3 takes the PUT only with that
+# Content-Type; without one (curl -T sends none), any.
 m2_put_url() {
-  local d=()
+  local d=() ct=()
   [[ "$dry" == 1 ]] && d=(--dry-run)
-  "$M2_PY" -I "$M2_DIR/launch.py" presign-put --bucket "$m2_bucket" --key "$1" ${d[@]+"${d[@]}"}
+  [[ -z "${2:-}" ]] || ct=(--content-type "$2")
+  "$M2_PY" -I "$M2_DIR/launch.py" presign-put --bucket "$m2_bucket" --key "$1" ${ct[@]+"${ct[@]}"} ${d[@]+"${d[@]}"}
 }
 
 # m2_stage_src <commit>: the commit's source, put once per commit and kept
@@ -170,19 +173,25 @@ m2_stage_src() {
 m2_stage_kit() {
   local key="builds/spike-m2/$run/$1.tgz" f="$sd/$1.tgz" dir="$2"
   shift 2
-  COPYFILE_DISABLE=1 tar --no-xattrs -czf "$f" -C "$dir" "$@" 2>/dev/null || COPYFILE_DISABLE=1 tar -czf "$f" -C "$dir" "$@"
+  # 0600: a kit can carry kms.env and move.env (bearer links, a join token).
+  (
+    umask 077
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf "$f" -C "$dir" "$@" 2>/dev/null || COPYFILE_DISABLE=1 tar -czf "$f" -C "$dir" "$@"
+  )
+  chmod 600 "$f"
   m2_tmp_keys+=("$key")
   m2_put "$f" "$key"
   M2_KEY="$key" M2_SUM="$(m2_sha256 "$f")"
 }
 
 # m2_render <template> <out> KEY=VALUE...: @KEY@ becomes VALUE (not sed: a
-# presigned link is full of "&"). Refuses a placeholder left unfilled.
+# presigned link is full of "&"). Refuses a placeholder left unfilled. The
+# out file is 0600: user data carries presigned links.
 m2_render() {
   local tpl="$1" out="$2"
   shift 2
   python3 -I -c '
-import re, sys
+import os, re, sys
 t = open(sys.argv[1]).read()
 for kv in sys.argv[3:]:
     k, v = kv.split("=", 1)
@@ -190,24 +199,30 @@ for kv in sys.argv[3:]:
 left = sorted(set(re.findall(r"@[A-Z_]+@", t)))
 if left:
     sys.exit("render: %s left unfilled in %s" % (" ".join(left), sys.argv[1]))
-open(sys.argv[2], "w").write(t)' "$tpl" "$out" "$@"
+fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write(t)' "$tpl" "$out" "$@"
 }
 
-# m2_sg_create: one security group for the run in the default VPC, with no
-# inbound rule (a new group lets everything out and nothing in).
+# m2_sg_create [description]: one security group for the run in the
+# default VPC, with no inbound rule (a new group lets everything out and
+# nothing in). A script that adds a rule (m2_sg_allow_self) says so in the
+# description.
 m2_sg_create() {
-  local vpc tags="ResourceType=security-group,Tags=[{Key=Name,Value=aerolvm-spike-$run},{Key=owner,Value=$M2_OWNER},{Key=aerol:run,Value=$run},{Key=itest,Value=true}]"
+  local vpc desc="${1:-M2 spike $run: no inbound rule}"
+  local tags="ResourceType=security-group,Tags=[{Key=Name,Value=aerolvm-spike-$run},{Key=owner,Value=$M2_OWNER},{Key=aerol:run,Value=$run},{Key=itest,Value=true}]"
   if [[ "$dry" == 1 ]]; then
     x aws ec2 describe-vpcs --region "$M2_REGION" --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text
     x aws ec2 create-security-group --region "$M2_REGION" --group-name "aerolvm-spike-$run" --vpc-id vpc-dry \
-      --description "M2 spike $run: no inbound rule" --tag-specifications "$tags"
+      --description "$desc" --tag-specifications "$tags"
     m2_sg=sg-dry
     return 0
   fi
   vpc="$(aws ec2 describe-vpcs --region "$M2_REGION" --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)"
   [[ "$vpc" == vpc-* ]] || { say "no default VPC in $M2_REGION (got \"$vpc\")"; exit 1; }
   m2_sg="$(aws ec2 create-security-group --region "$M2_REGION" --group-name "aerolvm-spike-$run" --vpc-id "$vpc" \
-    --description "M2 spike $run: no inbound rule" --tag-specifications "$tags" --query GroupId --output text)"
+    --description "$desc" --tag-specifications "$tags" --query GroupId --output text)"
   echo "$m2_sg" >"$sd/security-group"
 }
 

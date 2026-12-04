@@ -103,7 +103,10 @@ mkdir -p "$sd"
 report="$sd/report.txt"
 : >"$report"
 say "SP-B $run: $itype with Nitro Enclaves, pool $pool, steps: $steps; source ${sha:0:12}"
-m2_gate --leg "spb:$itype:$plan:$ttl:$disk"
+# sandboxd-kms's KMS key, which AWS keeps 7 days after down: at most about $0.25.
+kms_cost=()
+[[ "$kms" != 1 ]] || kms_cost=(--fixed kms-key:0.25)
+m2_gate --leg "spb:$itype:$plan:$ttl:$disk" ${kms_cost[@]+"${kms_cost[@]}"}
 # AerolVM's guest files, checked after the cost and before any AWS call.
 [[ -z "$guest_dir" ]] || m2_guest_check "$guest_dir"
 
@@ -134,7 +137,8 @@ results_url="$(m2_put_url "spike-m2/$run/spb-results.tgz")"
 m2_sg_create
 ud="$sd/userdata-spb.sh"
 m2_render "$here/spb-userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" KIT_URL="$kit_url" KIT_SHA="$kit_sum" \
-  RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="$steps" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum"
+  RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="$steps" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum" \
+  MAIL_PUT=none MAIL_ROLE=none MAIL_NONCE=none
 m2_launch spb "$itype" /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.18-x86_64 "$ud" /dev/xvda "$disk" 0 1 "$ttl" SPB
 
 m2_follow $((ttl + 5))

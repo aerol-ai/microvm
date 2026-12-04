@@ -711,7 +711,8 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 	checkKMSUpCalls(t, out, "m2t-kms", g.pcrs["PCR0"], confidential.ProfileSealed)
 	sd := filepath.Join(state, "m2t-kms")
 	checkKMSEnv(t, filepath.Join(sd, "kms", "kms.env"), "m2t-kms", confidential.ProfileSealed)
-	order := []string{"COST planned", "dry-run: kms.put_key_policy", "--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(",
+	// The cost counts the KMS key AWS keeps 7 days after down.
+	order := []string{"COST planned", "kms-key $0.25); ceiling", "dry-run: kms.put_key_policy", "--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(",
 		"dry-run: aws ec2 terminate-instances", "dry-run: kms.schedule_key_deletion", "dry-run: s3.delete_bucket", "leak check"}
 	last := -1
 	for _, w := range order {

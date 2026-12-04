@@ -20,9 +20,10 @@
 #   options: --run <name>  --ceiling <dollars, default 2>
 #
 # The cost gates are spb.sh's: cost.py first (both machines running to
-# their ttl plus 10 minutes must fit the ceiling), no AWS call without the
-# approval, and a dry run prints every call and makes none. Each machine is
-# tagged for the run and its ttl, powers itself off when done or at its
+# their ttl plus 10 minutes, and the KMS key's at most $0.25, must fit the
+# ceiling), no AWS call without the approval, and a dry run prints every
+# call and makes none. Each machine is tagged for the run and its ttl,
+# powers itself off when done or at its
 # deadline (powering off terminates it), and this script terminates both
 # on any exit, deletes the group and the kit, removes the KMS pieces
 # (spb_kms_aws.py down) and runs the leak check, over the run's tag and
@@ -37,7 +38,8 @@
 #     kit: A's sandboxd init registers it and B's sandboxd join uses it;
 #   - an S3 mailbox: two objects under spike-m2/<run>/mail/, kept with the
 #     results (they hold facts, never a token or a link), and four
-#     presigned links to them in the kit's move.env (0600);
+#     presigned links to them in the kit's move.env (0600; the PUT links
+#     are SigV4, signed for application/json);
 #   - one security group whose only inbound rule's source is the group
 #     itself: the two machines reach each other (Raft 7000, gossip 7001,
 #     the internal link 7002, the join 7003, the API 21212), and nothing
@@ -88,7 +90,8 @@ mkdir -p "$sd"
 report="$sd/report.txt"
 : >"$report"
 say "move proof $run: two $itype with Nitro Enclaves, pool $pool; source ${sha:0:12}"
-m2_gate --leg "move-a:$itype:$plan:$ttl:$disk" --leg "move-b:$itype:$plan:$ttl:$disk"
+# The KMS key AWS keeps 7 days after down: at most about $0.25.
+m2_gate --leg "move-a:$itype:$plan:$ttl:$disk" --leg "move-b:$itype:$plan:$ttl:$disk" --fixed kms-key:0.25
 m2_guest_check "$guest_dir"
 
 trap m2_finish EXIT
@@ -105,9 +108,12 @@ token="$(python3 -I -c 'import secrets, string
 a = string.ascii_lowercase + string.digits
 print("".join(secrets.choice(a) for _ in range(6)) + "." + "".join(secrets.choice(a) for _ in range(32)))')"
 nonce="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
-a_put="$(m2_put_url "$mail/a.json")"
+# The PUT links are signed for application/json, the Content-Type
+# spb_move.py's Mailbox.post and a failed first boot (spb-userdata.sh tell)
+# send: S3 takes a PUT only with the type its link was signed for.
+a_put="$(m2_put_url "$mail/a.json" application/json)"
 a_get="$(m2_get_url "$mail/a.json")"
-b_put="$(m2_put_url "$mail/b.json")"
+b_put="$(m2_put_url "$mail/b.json" application/json)"
 b_get="$(m2_get_url "$mail/b.json")"
 (
   umask 077
@@ -125,13 +131,18 @@ m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
 m2_guest_stage
-m2_sg_create
+m2_sg_create "M2 spike $run: inbound only from this group"
 m2_sg_allow_self
 for leg in a b; do
   results_url="$(m2_put_url "spike-m2/$run/move-$leg-results.tgz")"
   ud="$sd/userdata-move-$leg.sh"
+  # MAIL_*: a first boot that fails tells the other machine through its
+  # own mailbox object, so the other does not wait out its time.
+  mail_put="$a_put"
+  [[ "$leg" == a ]] || mail_put="$b_put"
   m2_render "$here/spb-userdata.sh" "$ud" SRC_URL="$src_url" SRC_SHA="$src_sum" KIT_URL="$kit_url" KIT_SHA="$kit_sum" \
-    RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="move-$leg" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum"
+    RESULTS_URL="$results_url" TTL_MIN="$ttl" POOL="$pool" STEPS="move-$leg" GUEST_URL="$guest_url" GUEST_SHA="$guest_sum" \
+    MAIL_PUT="$mail_put" MAIL_ROLE="$leg" MAIL_NONCE="$nonce"
   m2_launch "move-$leg" "$itype" /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.18-x86_64 "$ud" /dev/xvda "$disk" 0 1 "$ttl" SPB
 done
 
