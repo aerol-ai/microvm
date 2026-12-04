@@ -794,8 +794,9 @@ func (r *fenceCheckRuntime) Stop(ctx context.Context, ref string) error {
 
 // A failover.policy=recreate Firecracker VM that did not reach its own
 // group, on a node that writes the lease file, does not run: its create is
-// refused before its row exists, and its start stops it again and marks it
-// in error. A VM in its group, one with no recreate policy, and any node
+// refused before its row exists, and its start stops it again and leaves it
+// stopped with the error, its disk kept for a later start (start_failure.go).
+// A VM in its group, one with no recreate policy, and any node
 // without the lease file are unchanged.
 func TestRecreateVMOutsideItsGroupDoesNotRun(t *testing.T) {
 	ctx := context.Background()
@@ -850,13 +851,10 @@ func TestRecreateVMOutsideItsGroupDoesNotRun(t *testing.T) {
 	if fc.stops != stops+1 {
 		t.Fatalf("stops %d -> %d, want one", stops, fc.stops)
 	}
-	if got, _ := st.Get(ctx, "fc-in"); got.Status != models.SandboxStatusError {
-		t.Fatalf("status %s, want error", got.Status)
+	if got, _ := st.Get(ctx, "fc-in"); got.Status != models.SandboxStatusStopped || !strings.Contains(got.LastError, "outside the VMs' cgroup") {
+		t.Fatalf("status %s (%q), want stopped with the error", got.Status, got.LastError)
 	}
 	fc.err = nil
-	if err := st.UpdateStatus(ctx, "fc-in", models.SandboxStatusStopped, ""); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := svc.StartSandbox(ctx, "fc-in"); err != nil {
 		t.Fatalf("start in its group: %v", err)
 	}

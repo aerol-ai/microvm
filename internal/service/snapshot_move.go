@@ -185,8 +185,9 @@ func (s *Service) loadMovedIn(ctx context.Context, id string) (rec movedInRecord
 }
 
 // awaitingMovedStart reports whether sb is a Firecracker row a move
-// imported here that has not started yet: stopped as moved in, or in error
-// after a start that failed (it keeps the reason).
+// imported here that has not started yet: stopped as moved in (a start
+// that failed leaves it so, start_failure.go), or in error, as an older
+// build left it after a start that failed (the reason is kept).
 func awaitingMovedStart(sb *models.Sandbox) bool {
 	return sb != nil && sb.StatusReason == statusReasonMovedIn &&
 		(sb.Status == models.SandboxStatusStopped || sb.Status == models.SandboxStatusError)
@@ -853,11 +854,17 @@ func (m *moveInChecks) done(id string, g uint64) {
 	}
 }
 
-// moveInCheck is one sandbox's move-in check: the sandbox, and the
-// generation it was armed as.
+// moveInCheck is one sandbox's move-in check: the sandbox, the generation
+// it was armed as, and the move's time as its first step read it.
 type moveInCheck struct {
 	id  string
 	gen uint64
+	// until is read once: a Firecracker import's time is read from its
+	// row's update time, which each failed start moves, so a deadline
+	// read again at every step never came and a start that kept failing
+	// was tried every retry for as long as the agent ran. A restart arms
+	// a new check, which reads it again: one more move's time at most.
+	until time.Time
 }
 
 // armMovedInCheck runs id's move-in check after d, in place of any before.
@@ -935,7 +942,7 @@ func (s *Service) checkMovedIn(ctx context.Context, ck moveInCheck) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, moveInCheckTimeout)
 	defer cancel()
-	if err := s.checkMovedInOnce(rctx, ck); err != nil {
+	if err := s.checkMovedInOnce(rctx, &ck); err != nil {
 		if s.logger != nil && !errors.Is(err, errMoveInWaiting) {
 			s.logger.Warn("cluster: a move taken in here is not finished; checking again", "sandbox_id", ck.id, "err", err)
 		}
@@ -953,15 +960,20 @@ var errMoveInWaiting = errors.New("the placement still names the move's source")
 // dropped, given up on, or no longer pending. It is bounded: a start that
 // can never work (a stored row that does not open, or one with no recreate
 // inputs, from a leader older than its target) is given up on at once, one
-// that keeps failing once the move's time is up, and a drop that keeps
-// failing once that time has passed again.
-func (s *Service) checkMovedInOnce(ctx context.Context, ck moveInCheck) error {
+// that keeps failing once the move's time is up (as the check's first step
+// read it, moveInCheck), and a drop that keeps failing once that time has
+// passed again.
+func (s *Service) checkMovedInOnce(ctx context.Context, ck *moveInCheck) error {
 	id := ck.id
 	st, err := s.movedInPending(ctx, id)
 	c := s.Cluster()
 	if err != nil || !st.pending || c == nil {
 		return err
 	}
+	if ck.until.IsZero() {
+		ck.until = st.until
+	}
+	st.until = ck.until
 	if st.unreadable {
 		return s.giveUpMovedIn(ctx, id, errors.New("its stored row does not open"))
 	}

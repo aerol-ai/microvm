@@ -318,6 +318,39 @@ func (s *Store) MarkContainerNetnsSlotRealized(ctx context.Context, sandboxID, n
 	return s.GetContainerNetnsSlotBySandbox(ctx, sandboxID)
 }
 
+// RenewContainerNetnsSlot records the namespace a held slot was built
+// again with (netns RuntimeHandoff.Renew): its holder keeps it, at the
+// address the new build got, or with none (""), written before the
+// teardown gives the old address back. It is not a claim: one UPDATE of that
+// row alone, named by its id and its holder, and only while it is held
+// (realized or adopted), so a caller that has lost the slot changes
+// nothing and gets ErrNotFound.
+func (s *Store) RenewContainerNetnsSlot(ctx context.Context, slotID, sandboxID, netnsPath, containerIP string, now time.Time) error {
+	slotID = strings.TrimSpace(slotID)
+	sandboxID = strings.TrimSpace(sandboxID)
+	netnsPath = strings.TrimSpace(netnsPath)
+	containerIP = strings.TrimSpace(containerIP)
+	if slotID == "" || sandboxID == "" || netnsPath == "" {
+		return errors.New("renew container netns slot: slot_id, sandbox_id, netns_path are required")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE container_netns_slots
+		SET netns_path = ?, container_ip = ?, updated_at = ?
+		WHERE slot_id = ? AND sandbox_id = ? AND state IN (?, ?)
+	`, netnsPath, containerIP, now.UTC(), slotID, sandboxID, NetnsSlotStateRealized, NetnsSlotStateAdopted)
+	if err != nil {
+		return fmt.Errorf("renew container netns slot: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("renew container netns slot (affected): %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // AdoptContainerNetnsSlot transitions a realized slot to adopted after the
 // container task is running. Idempotent when already adopted.
 func (s *Store) AdoptContainerNetnsSlot(ctx context.Context, sandboxID string, now time.Time) (*ContainerNetnsSlot, error) {

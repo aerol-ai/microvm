@@ -78,13 +78,13 @@ func wireIsolateRuntime(ctx context.Context, cfg config.Config, logger *slog.Log
 	svc.SetIsolateBundleStore(store)
 	svc.SetIsolateRuntime(driver)
 
-	// The isolate sandboxes the previous sandboxd left running: their
-	// workerd outlived it (pkg/isolate, adopt.go). Before the warm pool
-	// fills and before the first reconcile, which deleted every isolate
-	// row the driver did not know.
+	// The isolate sandboxes the previous sandboxd left: the running ones,
+	// whose workerd outlived it (pkg/isolate, adopt.go), and the stopped
+	// ones. Before the warm pool fills and before the first reconcile,
+	// which deleted every isolate row the driver did not know.
 	if report := svc.AdoptIsolateSandboxes(ctx); report != (isolateruntime.AdoptReport{}) {
-		logger.Info("isolate: running sandboxes taken over from the previous sandboxd",
-			"groups", report.Groups, "adopted", report.Adopted, "reloading", report.Reloading)
+		logger.Info("isolate: sandboxes taken over from the previous sandboxd",
+			"groups", report.Groups, "adopted", report.Adopted, "reloading", report.Reloading, "stopped", report.Stopped)
 	}
 
 	if cfg.IsolatePoolEnabled {
