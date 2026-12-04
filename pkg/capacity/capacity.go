@@ -134,6 +134,12 @@ type Request struct {
 	// (cluster SelectPlacementResponse.ConfidentialChecked).
 	NeedsConfidential   bool   `json:"NeedsConfidential,omitempty"`
 	ConfidentialProfile string `json:"ConfidentialProfile,omitempty"`
+	// NeedsSealedEnv marks a confidential create with a sealed env
+	// (models.ConfidentialRequest.SealedEnv). Placement sends it only to
+	// peers that advertise Snapshot.SealedEnv, with no unknown-allow rule;
+	// as for NeedsConfidential, an agent whose control plane did not
+	// filter on it fails closed (SelectPlacementResponse.SealedEnvChecked).
+	NeedsSealedEnv bool `json:"NeedsSealedEnv,omitempty"`
 	// Labels are the node labels the request requires, zone included under
 	// "zone" (plans/placement-rules.md). Placement keeps only peers whose
 	// heartbeat Labels carry every one with the same value. nil = no rule.
@@ -242,6 +248,13 @@ type Snapshot struct {
 	// that sets it, with no unknown-allow rule (an older build would drop
 	// the field and make the sandbox without it).
 	ConfidentialProfile string `json:"confidential_profile,omitempty"`
+	// SealedEnv is true on a confidential node that opens a create's
+	// sealed env: its guests take their disk key from the customer's KMS
+	// key and it has the customer's env key (SB_CONFIDENTIAL_KMS_KEY_ARN,
+	// SB_CONFIDENTIAL_ENV_KEY_ARN), on a build whose guest opens env boxes.
+	// Placement sends a create with a sealed env only to a node that sets
+	// it; an older build omits it and gets none.
+	SealedEnv bool `json:"sealed_env,omitempty"`
 	// OwnershipLeaseFile is true when this node writes its ownership lease
 	// for the runtime supervisor (SB_OWNERSHIP_LEASE_FILE), so its
 	// recreate-policy sandboxes freeze at the lease limit even with
@@ -377,6 +390,9 @@ type HostInfo struct {
 	// ConfidentialProfile is the profile those guests run; empty when
 	// ConfidentialGuests is false. Static; reported in Snapshot.
 	ConfidentialProfile string
+	// SealedEnv: those guests open a create's sealed env; reported only
+	// with ConfidentialGuests. Static; reported in Snapshot.
+	SealedEnv bool
 }
 
 // Admitter is the thread-safe admission controller. Construct with New and
@@ -988,6 +1004,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		Labels:                    cloneLabels(a.host.Labels),
 		ConfidentialGuests:        a.host.ConfidentialGuests,
 		ConfidentialProfile:       a.confidentialProfile(),
+		SealedEnv:                 a.host.ConfidentialGuests && a.host.SealedEnv,
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 )
 
 // A create can ask for a confidential sandbox (plans/security-gaps-m1-m4.md
@@ -32,6 +33,15 @@ type ConfidentialRequest struct {
 	// node runs one profile (SB_FIRECRACKER_NITRO_PROFILE), so the profile
 	// only steers placement: the create goes to a node that runs it.
 	Profile string `json:"profile,omitempty"`
+	// SealedEnv is the create's env, sealed by the SDK to the customer's
+	// env key (pkg/envbox; base64 on the wire). Only the sandbox's
+	// measured guest opens it, with KMS: no AerolVM server or worker can.
+	// It needs the sealed profile, an image named by its digest and a
+	// node that opens sealed env (GET /v1/confidential names the key and
+	// the owner to seal for). An SDK seals once per create and sends the
+	// same bytes on every retry: sealing again makes other bytes, which
+	// an Idempotency-Key would refuse.
+	SealedEnv []byte `json:"sealed_env,omitempty"`
 }
 
 // SandboxConfidential is Sandbox.Confidential: what the create that made a
@@ -40,6 +50,12 @@ type ConfidentialRequest struct {
 type SandboxConfidential struct {
 	// Profile is the profile its guest runs: "sealed" or "open".
 	Profile string `json:"profile"`
+	// SealedEnv: the create gave the guest a sealed env. EnvDigest is that
+	// box's digest (pkg/envbox Digest), which the guest measures into
+	// PCR16 (env=) and a release checks; the server keeps the digest, never
+	// the env.
+	SealedEnv bool   `json:"sealed_env,omitempty"`
+	EnvDigest string `json:"env_digest,omitempty"`
 }
 
 // ConfidentialInfo is the body of GET /v1/confidential: whether this
@@ -54,6 +70,24 @@ type ConfidentialInfo struct {
 	// Profiles is every profile such a node runs, sorted; empty, never
 	// null, when none.
 	Profiles []string `json:"profiles"`
+	// EnvKey is the env key a create's sealed env is sealed to, when a node
+	// that takes creates opens sealed env; absent otherwise.
+	EnvKey *ConfidentialEnvKey `json:"env_key,omitempty"`
+	// Owner is the caller's owner as a confidential guest measures it
+	// (PCR18) and a sealed env's header must name it: "" for an operator.
+	Owner string `json:"owner"`
+}
+
+// ConfidentialEnvKey is the customer's env key as a client seals to it.
+type ConfidentialEnvKey struct {
+	// KeyARN is the key's ARN: the box's header names it, and the guest
+	// asks this key for the shared secret.
+	KeyARN string `json:"key_arn"`
+	// PublicKey is the key's public half, a P-256 SubjectPublicKeyInfo in
+	// DER (base64 on the wire), as KMS GetPublicKey returns it.
+	PublicKey []byte `json:"public_key"`
+	// Alg is the box format (pkg/envbox Version).
+	Alg string `json:"alg"`
 }
 
 // NewConfidentialInfo is the answer for the profiles the nodes run, one
@@ -91,6 +125,13 @@ var (
 	// not named by its digest, an unknown profile.
 	ErrInvalidConfidential = errors.New("invalid confidential create")
 )
+
+// SealedEnvUnavailableError is the refusal for a create with a sealed env
+// that no node can open now.
+func SealedEnvUnavailableError() error {
+	return fmt.Errorf("%w: no node opens a sealed env: it needs a confidential node with the customer's KMS key and env key (SB_CONFIDENTIAL_KMS_KEY_ARN, SB_CONFIDENTIAL_ENV_KEY_ARN)",
+		ErrConfidentialUnavailable)
+}
 
 // ConfidentialUnavailableError is the refusal for a confidential create no
 // node can take. profile is the one asked for ("" for any). anyNode says
@@ -159,10 +200,79 @@ func NormalizeConfidentialCreate(req *CreateSandboxRequest) error {
 			ErrInvalidConfidential, req.Image)
 	}
 	if len(req.Env) > 0 {
-		return fmt.Errorf("%w: env would reach the guest through the host in the clear; pass it as confidential env, which the SDK seals",
-			ErrConfidentialRefused)
+		return ErrConfidentialPlainEnv
+	}
+	return normalizeSealedEnv(req)
+}
+
+// ErrConfidentialPlainEnv is plain env on a confidential create (409): its
+// values would reach the guest through the host in the clear. A sealed env
+// reaches only the guest.
+var ErrConfidentialPlainEnv = fmt.Errorf("%w: env would reach the guest through the host in the clear; pass it as a sealed env (confidential.sealed_env), which the SDK seals and only the guest opens",
+	ErrConfidentialRefused)
+
+// errSealedEnvNeedsSealed is a sealed env for an open guest.
+var errSealedEnvNeedsSealed = fmt.Errorf("%w: a sealed env needs the %q profile: with %q the host can run commands in the guest and read the program's env",
+	ErrConfidentialRefused, confidential.ProfileSealed, confidential.ProfileOpen)
+
+// normalizeSealedEnv checks a create's sealed env against the create
+// itself: the sealed profile (an empty profile becomes sealed, so
+// placement sends the create to a sealed node), and a box sealed for this
+// create's image and command. The node checks its env key, and the owner
+// is checked where the caller is known (CheckSealedEnvOwner). The guest
+// checks all of them again before it opens the box.
+func normalizeSealedEnv(req *CreateSandboxRequest) error {
+	c := req.Confidential
+	if len(c.SealedEnv) == 0 {
+		c.SealedEnv = nil
+		return nil
+	}
+	if c.Profile == "" {
+		c.Profile = confidential.ProfileSealed
+	}
+	if c.Profile != confidential.ProfileSealed {
+		return errSealedEnvNeedsSealed
+	}
+	h, err := envbox.ParseHeader(c.SealedEnv)
+	if err != nil {
+		return fmt.Errorf("%w: confidential.sealed_env: %v", ErrInvalidConfidential, err)
+	}
+	switch {
+	case h.Profile != confidential.ProfileSealed:
+		return errSealedEnvNeedsSealed
+	case h.Image != confidential.PulledDigest(req.Image):
+		return fmt.Errorf("%w: confidential.sealed_env was sealed for image %s, and this create runs %s: seal it again for this image",
+			ErrInvalidConfidential, h.Image, confidential.PulledDigest(req.Image))
+	case h.Command != confidential.CommandText(req.ContainerCommand):
+		return fmt.Errorf("%w: confidential.sealed_env was sealed for another container_command than this create's: seal it again for this command",
+			ErrInvalidConfidential)
 	}
 	return nil
+}
+
+// CheckSealedEnvOwner refuses a create whose sealed env was sealed for
+// another owner than owner, the one its sandbox gets (and its guest
+// measures): the guest would refuse the box at boot. Without a sealed env
+// it does nothing.
+func CheckSealedEnvOwner(req *CreateSandboxRequest, owner string) error {
+	if req == nil || req.Confidential == nil || len(req.Confidential.SealedEnv) == 0 {
+		return nil
+	}
+	h, err := envbox.ParseHeader(req.Confidential.SealedEnv)
+	if err != nil {
+		return fmt.Errorf("%w: confidential.sealed_env: %v", ErrInvalidConfidential, err)
+	}
+	if h.Owner != owner {
+		return fmt.Errorf("%w: confidential.sealed_env was sealed for another owner than the caller's: seal it again for the owner GET /v1/confidential names",
+			ErrInvalidConfidential)
+	}
+	return nil
+}
+
+// SealedEnvPlacement reports whether placement must send the create to a
+// node that opens a sealed env.
+func (r *CreateSandboxRequest) SealedEnvPlacement() bool {
+	return r != nil && r.Confidential != nil && len(r.Confidential.SealedEnv) > 0
 }
 
 // ConfidentialPlacement is what placement needs from a create: whether it

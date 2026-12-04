@@ -27,6 +27,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/nitroattest"
 )
@@ -63,12 +64,12 @@ const (
 	// guestInitPort is the vsock port aerolvm-guest-init dials on the
 	// parent; Firecracker hands it to <vsock UDS>_<port> next to the VM.
 	guestInitPort = 5000
-	// guestInitProtocol is the init's protocol this driver speaks. 5:
-	// BOOT names the program (command) and measures it in PCR16 with
-	// PCR16-19, and DISK builds the disk, its key from KMS released to
-	// the guest's own key or from the NSM (cmd/aerolvm-guest-init
-	// protocol.go).
-	guestInitProtocol = 5
+	// guestInitProtocol is the init's protocol this driver speaks. 6:
+	// BOOT names the program (command) and the sealed env (sealed_env),
+	// and measures both in PCR16 with PCR16-19; DISK builds the disk, its
+	// key from KMS released to the guest's own key or from the NSM, and
+	// opens the sealed env with KMS (cmd/aerolvm-guest-init protocol.go).
+	guestInitProtocol = 6
 	// eifFileName is the EIF's name inside the VM's run folder (the jail).
 	eifFileName = "nitro-guest.eif"
 	// guestAttestationName is the record of the boot's attestation, in the
@@ -202,6 +203,12 @@ type guestMeasure struct {
 	// customer's key (base64 of the CiphertextBlob): ciphertext only, kept
 	// with the VM and its stopped disk so a start opens the disk again.
 	WrappedKey string `json:"wrapped_key,omitempty"`
+	// SealedEnv is the create's sealed env (pkg/envbox): a box only the
+	// guest opens, with KMS. Ciphertext only, kept with the VM and its
+	// stopped disk like the wrapped key, so a start, here or on the node a
+	// move takes it to, hands the guest the same box and the program gets
+	// its env back. Its digest is PCR16's env=.
+	SealedEnv []byte `json:"sealed_env,omitempty"`
 }
 
 // newGuestMeasure is a create's measure: the sandbox, its owner (the
@@ -212,6 +219,9 @@ type guestMeasure struct {
 func (d *Driver) newGuestMeasure(req models.CreateSandboxRequest, sandboxID, owner string) (guestMeasure, error) {
 	m := guestMeasure{SandboxID: sandboxID, Owner: owner, Image: pulledDigest(req.Image), Profile: d.guestProfile(),
 		Command: slices.Clone(req.ContainerCommand)}
+	if req.Confidential != nil {
+		m.SealedEnv = slices.Clone(req.Confidential.SealedEnv)
+	}
 	if d.confidential() && d.cfg.ConfidentialKMSKeyARN != "" {
 		k, err := d.guestKMS(req)
 		if err != nil {
@@ -270,7 +280,24 @@ func (m guestMeasure) measures() confidential.Measures {
 	if m.KMS != nil {
 		out.KMS = *m.KMS
 	}
+	if len(m.SealedEnv) > 0 {
+		out.Env = envbox.Digest(m.SealedEnv)
+	}
 	return out
+}
+
+// awsCalls are the AWS calls the guest makes before it answers DISK: none
+// without KMS; STS AssumeRoleWithWebIdentity and one KMS call for the
+// disk key (GenerateDataKey on the first boot, Decrypt on a start); and
+// KMS DeriveSharedSecret for a sealed env.
+func (m guestMeasure) awsCalls() int {
+	switch {
+	case m.KMS == nil:
+		return 0
+	case len(m.SealedEnv) > 0:
+		return 3
+	}
+	return 2
 }
 
 // texts are the PCR16-19 texts.
@@ -304,6 +331,7 @@ type guestBootConfig struct {
 	KMS        *confidential.KMS `json:"kms,omitempty"`
 	WrappedKey string            `json:"wrapped_key,omitempty"`
 	Command    []string          `json:"command,omitempty"`
+	SealedEnv  []byte            `json:"sealed_env,omitempty"`
 }
 
 type guestBootNetwork struct {
@@ -321,7 +349,7 @@ func guestBoot(m guestMeasure, slot *TapSlot, toolboxToken string) (guestBootCon
 	}
 	return guestBootConfig{
 		SandboxID: m.SandboxID, Owner: m.Owner, Image: m.Image, Agent: m.Agent, Profile: m.Profile, KMS: m.KMS, WrappedKey: m.WrappedKey,
-		Command: m.Command,
+		Command: m.Command, SealedEnv: m.SealedEnv,
 		Network: guestBootNetwork{
 			MAC:     macFromSlot(slot),
 			Address: n.GuestIP + "/" + strconv.Itoa(n.PrefixLen),
@@ -369,6 +397,36 @@ func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error 
 			return fmt.Errorf("firecracker runtime: nothing releases a confidential guest's token on this node (the service sets it at start): %w",
 				models.ErrRuntimeNotImplemented)
 		}
+	}
+	if req.Confidential != nil && len(req.Confidential.SealedEnv) > 0 {
+		if err := d.checkSealedEnv(req.Confidential.SealedEnv); err != nil {
+			return fmt.Errorf("firecracker runtime: %w", err)
+		}
+	}
+	return nil
+}
+
+// errNoSealedEnv is a sealed env on a node whose guests cannot open one:
+// no KMS (SB_CONFIDENTIAL_KMS_KEY_ARN), no env key
+// (SB_CONFIDENTIAL_ENV_KEY_ARN), or a profile other than sealed.
+var errNoSealedEnv = errors.New("this node does not open a sealed env: it needs SB_CONFIDENTIAL_KMS_KEY_ARN, SB_CONFIDENTIAL_ENV_KEY_ARN and the sealed profile")
+
+// checkSealedEnv refuses a sealed env this node's guest would refuse at
+// boot, before a VM exists: one this node cannot open, or one sealed to
+// another env key or for another profile. The guest checks the rest of
+// the header (the image, the owner, the command) against what it
+// measures; the service checks them at the create's edge.
+func (d *Driver) checkSealedEnv(box []byte) error {
+	if d.cfg.ConfidentialKMSKeyARN == "" || d.cfg.ConfidentialEnvKeyARN == "" || d.guestProfile() != confidential.ProfileSealed {
+		return fmt.Errorf("%w: %w", errNoSealedEnv, models.ErrRuntimeNotImplemented)
+	}
+	h, err := envbox.ParseHeader(box)
+	if err != nil {
+		return err
+	}
+	if h.KeyARN != d.cfg.ConfidentialEnvKeyARN {
+		return fmt.Errorf("the sealed env is sealed to env key %s, and this node's is %s (SB_CONFIDENTIAL_ENV_KEY_ARN): seal it to the key GET /v1/confidential names",
+			h.KeyARN, d.cfg.ConfidentialEnvKeyARN)
 	}
 	return nil
 }
@@ -420,21 +478,14 @@ const (
 	guestAWSCallTimeout = 30 * time.Second
 	guestAWSRetryWait   = 2 * time.Second
 	guestAWSCallBudget  = guestAWSTries*guestAWSCallTimeout + guestAWSTries*(guestAWSTries-1)/2*guestAWSRetryWait
-	// guestKMSCalls are the calls a KMS boot makes before it answers DISK:
-	// STS AssumeRoleWithWebIdentity, then one KMS call (GenerateDataKey
-	// on the first boot, Decrypt on a start).
-	guestKMSCalls = 2
 )
 
 // guestDiskTimeout bounds DISK's answer: the disk work for an image drive
-// of size bytes and, with KMS, the guest's AWS calls with all their
-// retries (7 minutes), so the driver never gives up on a guest that is
-// still retrying.
-func guestDiskTimeout(size int64, kms bool) time.Duration {
-	if !kms {
-		return guestBootTimeout(size)
-	}
-	return guestBootTimeout(size) + guestKMSCalls*guestAWSCallBudget
+// of size bytes and the guest's AWS calls (guestMeasure.awsCalls) with all
+// their retries (3.5 minutes each), so the driver never gives up on a
+// guest that is still retrying.
+func guestDiskTimeout(size int64, awsCalls int) time.Duration {
+	return guestBootTimeout(size) + time.Duration(awsCalls)*guestAWSCallBudget
 }
 
 // checkConfidential refuses a confidential create or start this node
@@ -657,7 +708,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 			return fmt.Errorf("the sandbox's egress for STS and KMS: %w", err)
 		}
 	}
-	answer, err = step(disk, guestDiskTimeout(driveSize, m.KMS != nil))
+	answer, err = step(disk, guestDiskTimeout(driveSize, m.awsCalls()))
 	if err != nil {
 		return fmt.Errorf("DISK: %w", err)
 	}
@@ -887,7 +938,15 @@ func (d *Driver) confidentialStartMeasure(sandboxID string, manifest *sandboxSna
 		return nil, fmt.Errorf("firecracker runtime: start %s: nothing releases a confidential guest's token on this node (the service sets it at start): %w",
 			sandboxID, models.ErrRuntimeNotImplemented)
 	}
+	// A sealed env goes with the disk: a node that cannot open it, or
+	// opens another env key's, would boot the program without its env.
+	if len(m.SealedEnv) > 0 {
+		if err := d.checkSealedEnv(m.SealedEnv); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+		}
+	}
 	out := *m
+	out.SealedEnv = slices.Clone(m.SealedEnv)
 	return &out, nil
 }
 

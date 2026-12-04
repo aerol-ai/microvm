@@ -29,10 +29,15 @@ const (
 	// the agent, and the program the agent starts (CommandText: the
 	// create's container_command, or "image" for the image's own
 	// Entrypoint and Cmd). "disk=guest-verified": the guest checked and
-	// unpacked the image itself, onto a disk it encrypted. "env=none": the
-	// program gets no env from the create yet. Version 2 had no cmd= or
-	// env=; its guests ran no program.
-	ImageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none"
+	// unpacked the image itself, onto a disk it encrypted. env= is the
+	// create's sealed env (EnvText): "none", or the digest of the box the
+	// guest opened (pkg/envbox Digest), which the server's record names.
+	// A text with env=none is the same bytes as before sealed env, so a
+	// sandbox without one keeps its PCR16. Version 2 had no cmd= or env=;
+	// its guests ran no program.
+	ImageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=%s"
+	// EnvNone is env= for a sandbox with no sealed env.
+	EnvNone = "none"
 	// ProfileMeasure (PCR17): the host operations the agent allows.
 	ProfileMeasure = "aerolvm-profile/1 name=%s"
 	// SandboxMeasure (PCR18): the sandbox and its owner ("" for an
@@ -180,7 +185,10 @@ type Measures struct {
 	Image, Agent string // the create's digest; the agent's sha256:<hex>
 	// Command is the create's container_command: nil runs the image's
 	// own Entrypoint and Cmd.
-	Command          []string
+	Command []string
+	// Env is the digest of the create's sealed env (pkg/envbox Digest);
+	// "" for none.
+	Env              string
 	Profile          string
 	SandboxID, Owner string
 	KMS              KMS
@@ -189,7 +197,7 @@ type Measures struct {
 // Texts are PCR16-19's texts, in order.
 func (m Measures) Texts() [4]string {
 	return [4]string{
-		ImageText(m.Image, m.Agent, CommandText(m.Command)),
+		ImageText(m.Image, m.Agent, CommandText(m.Command), EnvText(m.Env)),
 		fmt.Sprintf(ProfileMeasure, m.Profile),
 		fmt.Sprintf(SandboxMeasure, m.SandboxID, m.Owner),
 		m.KMS.Text(),

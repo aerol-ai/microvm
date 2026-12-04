@@ -350,6 +350,10 @@ type Config struct {
 	NitroProfile          string
 	ConfidentialKMSKeyARN string
 	IdentityIssuerURL     string
+	// ConfidentialEnvKeyARN is the customer's env key
+	// (SB_CONFIDENTIAL_ENV_KEY_ARN): a create's sealed env must be sealed
+	// to it, as the guest asks KMS with it. "" opens none.
+	ConfidentialEnvKeyARN string
 }
 
 // FromDaemonConfig copies the Firecracker-relevant fields out of the full
@@ -383,6 +387,7 @@ func FromDaemonConfig(c config.Config) Config {
 		NitroProfile:          c.FirecrackerNitroProfile,
 		ConfidentialKMSKeyARN: c.ConfidentialKMSKeyARN,
 		IdentityIssuerURL:     c.IdentityIssuerURL,
+		ConfidentialEnvKeyARN: c.ConfidentialEnvKeyARN,
 	}
 }
 

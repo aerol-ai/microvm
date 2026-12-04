@@ -91,7 +91,11 @@ type releaseExpect struct {
 	image     string // the create's image reference
 	// command is PCR16's cmd= text: the program the guest may run
 	// (confidential.CommandText of the create's container_command).
-	command  string
+	command string
+	// env is the digest of the create's sealed env (pkg/envbox Digest), or
+	// "" for none: PCR16's env= (confidential.EnvText). From the server's
+	// record, so a guest handed another box, or none, gets no token.
+	env      string
 	identity models.IdentityRequest
 }
 
@@ -297,8 +301,12 @@ func (s *Service) releaseExpectation(ctx context.Context, peerID string, peerIsS
 			return releaseExpect{}, fmt.Errorf("%w: sandbox %s's confidential record has no program: a server records it at create from cluster version %d; delete the sandbox and create it again",
 				ErrGuestReleaseRefused, sandboxID, cluster.ConfidentialCommandFSMOpsVersion)
 		}
+		// And the sealed env (PCR16 env=), from the version that brought
+		// it: a record made before it carries none, and its create could
+		// not have had one (a server refuses a sealed env below that
+		// version), so "" reads as env=none.
 		return releaseExpect{sandboxID: sandboxID, ownerRef: p.OwnerRef, image: p.ConfidentialImage, command: p.ConfidentialCommand,
-			identity: *p.Spec.Identity}, nil
+			env: p.ConfidentialEnv, identity: *p.Spec.Identity}, nil
 	}
 	// No server signs: this node is its own server, and only its own
 	// driver asks (in process, with no peer).
@@ -325,7 +333,15 @@ func (s *Service) releaseExpectation(ctx context.Context, peerID string, peerIsS
 		return releaseExpect{}, err
 	}
 	return releaseExpect{sandboxID: sandboxID, ownerRef: sb.OwnerRef, image: sb.Image, command: confidential.CommandText(sb.ContainerCommand),
-		identity: models.IdentityRequest{RoleTag: row.RoleTag, Audience: row.Audience, AWSRoleARN: row.AWSRoleARN}}, nil
+		env: sandboxEnvDigest(sb), identity: models.IdentityRequest{RoleTag: row.RoleTag, Audience: row.Audience, AWSRoleARN: row.AWSRoleARN}}, nil
+}
+
+// sandboxEnvDigest is the sealed env's digest the row records, or "".
+func sandboxEnvDigest(sb *models.Sandbox) string {
+	if sb == nil || sb.Confidential == nil {
+		return ""
+	}
+	return sb.Confidential.EnvDigest
 }
 
 // releaseNonce is version | expiry (Unix seconds, big-endian) | HMAC over
@@ -474,8 +490,9 @@ func (s *Service) checkReleaseDocument(nsmAnswer, nonce []byte, issued, now time
 	if len(agents) == 0 {
 		return nil, refuse("this server knows no agent to release to (SB_CONFIDENTIAL_AGENT_SHA256, or SB_TOOLBOX_BINARY_PATH)")
 	}
-	if !measuredOneOf(doc.PCRs[16], agents, func(a string) string { return confidential.ImageText(image, a, exp.command) }) {
-		return nil, refuse("PCR16 is not image %s running program %s with an agent this server releases to", image, exp.command)
+	env := confidential.EnvText(exp.env)
+	if !measuredOneOf(doc.PCRs[16], agents, func(a string) string { return confidential.ImageText(image, a, exp.command, env) }) {
+		return nil, refuse("PCR16 is not image %s running program %s with sealed env %s and an agent this server releases to", image, exp.command, env)
 	}
 	if !measuredOneOf(doc.PCRs[17], s.cfg.ConfidentialProfiles, func(p string) string { return fmt.Sprintf(confidential.ProfileMeasure, p) }) {
 		return nil, refuse("PCR17 is not a profile this server releases to (%s)", strings.Join(s.cfg.ConfidentialProfiles, ", "))

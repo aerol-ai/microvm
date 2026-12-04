@@ -12,6 +12,7 @@ import (
 	"time"
 
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -148,10 +149,16 @@ func TestGuestDiskTimeoutCoversTheAWSBudget(t *testing.T) {
 	// One call: every try times out, with the waits between them.
 	perCall := time.Duration(tries*call)*time.Second + time.Duration(tries*(tries-1)/2*wait)*time.Second
 	for _, size := range []int64{0, 64 << 20, 1 << 40} {
-		if got, want := guestDiskTimeout(size, true), guestBootTimeout(size)+2*perCall; got < want {
+		kms := guestMeasure{KMS: &confidential.KMS{}}
+		if got, want := guestDiskTimeout(size, kms.awsCalls()), guestBootTimeout(size)+2*perCall; got < want {
 			t.Errorf("a KMS DISK of a %d-byte drive waits %s, under the disk work plus two AWS calls (%s)", size, got, want)
 		}
-		if got := guestDiskTimeout(size, false); got != guestBootTimeout(size) {
+		// A sealed env adds DeriveSharedSecret.
+		kms.SealedEnv = []byte("box")
+		if got, want := guestDiskTimeout(size, kms.awsCalls()), guestBootTimeout(size)+3*perCall; got < want {
+			t.Errorf("a KMS DISK with a sealed env of a %d-byte drive waits %s, under the disk work plus three AWS calls (%s)", size, got, want)
+		}
+		if got := guestDiskTimeout(size, (guestMeasure{}).awsCalls()); got != guestBootTimeout(size) {
 			t.Errorf("a DISK without KMS waits %s, want %s", got, guestBootTimeout(size))
 		}
 	}

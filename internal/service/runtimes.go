@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"golang.org/x/sync/singleflight"
 )
@@ -33,11 +35,15 @@ type fleetOffers struct {
 	// the create's confidential field (Snapshot.ConfidentialProfile): the
 	// nodes a confidential create can be placed on.
 	profiles []string
+	// sealedEnvNodes counts those that open a create's sealed env
+	// (Snapshot.SealedEnv).
+	sealedEnvNodes int
 }
 
 // clone is a copy no caller can change the cache through.
 func (o fleetOffers) clone() fleetOffers {
-	return fleetOffers{runtimes: maps.Clone(o.runtimes), confidentialNodes: o.confidentialNodes, profiles: slices.Clone(o.profiles)}
+	return fleetOffers{runtimes: maps.Clone(o.runtimes), confidentialNodes: o.confidentialNodes, profiles: slices.Clone(o.profiles),
+		sealedEnvNodes: o.sealedEnvNodes}
 }
 
 // runtimeOffersCache holds the last cluster answer and makes concurrent
@@ -113,8 +119,22 @@ func (s *Service) ListRuntimes(withNodes bool) models.ListRuntimesResponse {
 // ask for. It reads what RuntimeOffers reads (a cluster node: the members'
 // last heartbeats, at most once per runtimeOffersTTL) and names no node.
 // Read-only.
-func (s *Service) ConfidentialInfo() models.ConfidentialInfo {
-	return models.NewConfidentialInfo(s.offers().profiles)
+//
+// For a sealed env it adds what a client seals to: the caller's owner, as
+// the sandbox's guest will measure it, and, while some node opens a sealed
+// env, the customer's env key. The key is this node's own setting
+// (SB_CONFIDENTIAL_ENV_KEY_ARN, SB_CONFIDENTIAL_ENV_PUBLIC_KEY), which
+// every node of a deployment shares: a node without it names none, and a
+// client then has nothing to seal to. Only a public key: nothing here opens
+// a box.
+func (s *Service) ConfidentialInfo(ctx context.Context) models.ConfidentialInfo {
+	offers := s.offers()
+	out := models.NewConfidentialInfo(offers.profiles)
+	out.Owner = OwnerRefForCreate(ctx)
+	if key := strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN); offers.sealedEnvNodes > 0 && key != "" && len(s.cfg.ConfidentialEnvPublicKey) > 0 {
+		out.EnvKey = &models.ConfidentialEnvKey{KeyARN: key, PublicKey: slices.Clone(s.cfg.ConfidentialEnvPublicKey), Alg: envbox.Version}
+	}
+	return out
 }
 
 // offers is what the nodes that take sandboxes offer now: this node's own
@@ -172,6 +192,9 @@ func (s *Service) localOffers() fleetOffers {
 		offers.confidentialNodes = 1
 		offers.profiles = []string{profile}
 	}
+	if s.confidentialSealedEnv() {
+		offers.sealedEnvNodes = 1
+	}
 	return offers
 }
 
@@ -211,6 +234,11 @@ func clusterOffers(c cluster.Client) fleetOffers {
 			offers.confidentialNodes++
 			if p := m.Capacity.ConfidentialProfile; p != "" {
 				offers.profiles = append(offers.profiles, p)
+				// Placement's own rule for a sealed env (cluster
+				// confidentialFits): a profile and the flag.
+				if m.Capacity.SealedEnv {
+					offers.sealedEnvNodes++
+				}
 			}
 		}
 	}

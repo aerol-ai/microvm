@@ -60,7 +60,10 @@ type releaseFixture struct {
 	image     string
 	// command is the create's container_command (nil: the image's own).
 	command []string
-	kms     confidential.KMS
+	// env is the digest of the create's sealed env ("" for none): the
+	// record's, and what the guest measures into PCR16's env=.
+	env string
+	kms confidential.KMS
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
@@ -95,14 +98,14 @@ func (f *releaseFixture) on(svc *Service) {
 }
 
 func (f *releaseFixture) expect(sandboxID, owner string) releaseExpect {
-	return releaseExpect{sandboxID: sandboxID, ownerRef: owner, image: f.image, command: confidential.CommandText(f.command),
+	return releaseExpect{sandboxID: sandboxID, ownerRef: owner, image: f.image, command: confidential.CommandText(f.command), env: f.env,
 		identity: models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}}
 }
 
 // doc is the NSM's answer for a guest of sandboxID: the measures a good
 // guest has, with edit applied.
 func (f *releaseFixture) doc(sandboxID, owner string, nonce []byte, edit func(*nat.Doc)) []byte {
-	m := confidential.Measures{Image: confidential.PulledDigest(f.image), Agent: f.agent, Command: f.command, Profile: confidential.ProfileSealed,
+	m := confidential.Measures{Image: confidential.PulledDigest(f.image), Agent: f.agent, Command: f.command, Env: f.env, Profile: confidential.ProfileSealed,
 		SandboxID: sandboxID, Owner: owner, KMS: f.kms}
 	pcrs := map[int][]byte{}
 	for i, h := range f.published {
@@ -204,16 +207,16 @@ func TestReleaseGuestTokenRefuses(t *testing.T) {
 		want   string
 	}{
 		{name: "another image (PCR16)", doc: func(f *releaseFixture, d *nat.Doc) {
-			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText("sha256:"+strings.Repeat("e", 64), f.agent, confidential.CommandImage))
+			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText("sha256:"+strings.Repeat("e", 64), f.agent, confidential.CommandImage, confidential.EnvNone))
 		}, want: "PCR16 is not image"},
 		{name: "an agent this server does not know (PCR16)", doc: func(f *releaseFixture, d *nat.Doc) {
-			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(f.image), "sha256:"+strings.Repeat("f", 64), confidential.CommandImage))
+			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(f.image), "sha256:"+strings.Repeat("f", 64), confidential.CommandImage, confidential.EnvNone))
 		}, want: "PCR16 is not image"},
 		// The host changed the program: the guest measured and runs
 		// another command than the create named.
 		{name: "another program (PCR16 cmd=)", doc: func(f *releaseFixture, d *nat.Doc) {
 			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(f.image), f.agent,
-				confidential.CommandText([]string{"/bin/sh", "-c", "other"})))
+				confidential.CommandText([]string{"/bin/sh", "-c", "other"}), confidential.EnvNone))
 		}, want: "PCR16 is not image"},
 		{name: "a profile this server does not release to (PCR17)", setup: func(h *identityHarness, _ *releaseFixture) {
 			h.svc.cfg.ConfidentialProfiles = []string{confidential.ProfileOpen}
@@ -668,7 +671,7 @@ func TestReleaseGuestTokenUsesTheServersRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	asOther := f.doc("sb-c", "team:acme", nonce, func(d *nat.Doc) {
-		d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(other), f.agent, confidential.CommandImage))
+		d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(other), f.agent, confidential.CommandImage, confidential.EnvNone))
 	})
 	if _, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, asOther); !errors.Is(err, ErrGuestReleaseRefused) || !strings.Contains(err.Error(), "PCR16") {
 		t.Fatalf("a guest of the spec's rewritten image = %v", err)

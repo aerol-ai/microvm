@@ -200,13 +200,23 @@ type fakeInit struct {
 }
 
 // pcrsFor are the PCR16-19 values a good guest of cfg measures.
+// testEnvText is PCR16's env= as the guest writes it: none, or the box's
+// sha256, worked out here by hand.
+func testEnvText(box []byte) string {
+	if len(box) == 0 {
+		return "none"
+	}
+	sum := sha256.Sum256(box)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 func pcrsFor(cfg guestBootConfig) [4]string {
 	kms := "aerolvm-kms/1 none"
 	if cfg.KMS != nil {
 		kms = cfg.KMS.Text()
 	}
 	return [4]string{
-		wantPCR("aerolvm-image/3 disk=guest-verified digest=" + cfg.Image + " agent=" + cfg.Agent + " cmd=" + testCmdText(cfg.Command) + " env=none"),
+		wantPCR("aerolvm-image/3 disk=guest-verified digest=" + cfg.Image + " agent=" + cfg.Agent + " cmd=" + testCmdText(cfg.Command) + " env=" + testEnvText(cfg.SealedEnv)),
 		wantPCR("aerolvm-profile/1 name=" + cfg.Profile),
 		wantPCR("aerolvm-sandbox/1 id=" + cfg.SandboxID + " owner=" + cfg.Owner),
 		wantPCR(kms),
@@ -295,7 +305,7 @@ func (g *fakeInit) serve(t *testing.T, path string) {
 	}
 	hello := g.hello
 	if hello == "" {
-		hello = "AEROLVM-GUEST-INIT 5 6.18.62"
+		hello = "AEROLVM-GUEST-INIT 6 6.18.62"
 	}
 	if _, err := c.Write([]byte(hello + "\n")); err != nil {
 		return
@@ -477,7 +487,7 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 		t.Fatalf("the record's document: %v", err)
 	}
 	sum := sha256.Sum256(cose)
-	if att.SandboxID != "sb-conf" || att.Hello != "AEROLVM-GUEST-INIT 5 6.18.62" || len(att.Nonce) != 64 ||
+	if att.SandboxID != "sb-conf" || att.Hello != "AEROLVM-GUEST-INIT 6 6.18.62" || len(att.Nonce) != 64 ||
 		!att.Verified || att.DocumentSHA256 != hex.EncodeToString(sum[:]) ||
 		att.PCRs["18"] != wantPCR("aerolvm-sandbox/1 id=sb-conf owner=team:acme") ||
 		att.Texts["16"] != imageText(testDigest) || att.Measure.Agent != testAgentDigest {
@@ -512,7 +522,7 @@ func TestCreate_NitroConfidentialFailures(t *testing.T) {
 		want  string
 		check string // the code the audit result carries
 	}{
-		{"an init of another protocol", &fakeInit{hello: "AEROLVM-GUEST-INIT 1 6.18.62"}, "speaks AEROLVM-GUEST-INIT 5", "guest_failed"},
+		{"an init of another protocol", &fakeInit{hello: "AEROLVM-GUEST-INIT 1 6.18.62"}, "speaks AEROLVM-GUEST-INIT 6", "guest_failed"},
 		{"not an init", &fakeInit{hello: "SSH-2.0"}, `said "SSH-2.0"`, "guest_failed"},
 		{"the init refuses the boot", &fakeInit{measured: "ERR network: no interface"}, "the guest refused its boot: ERR network: no interface", "guest_failed"},
 		{"a PCR other than the measure's", &fakeInit{measured: "MEASURED " + strings.Repeat("ab", 48) + " x y z"}, "PCR16 is abab", "measure_mismatch"},

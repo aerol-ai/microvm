@@ -18,7 +18,8 @@ func confidentialWorker(id, profile string) cluster.Member {
 
 // TestConfidentialInfoRoute: GET /v1/confidential says whether a create
 // with the confidential field can be placed, and which profiles it can ask
-// for. A cluster answers from the members' heartbeats and names no node;
+// for, and the caller's owner a sealed env names. A cluster answers from
+// the members' heartbeats and names no node;
 // GET /v1/runtimes marks the firecracker-nitro row from the same read. It
 // reads with sandbox.read, so a sandbox token may not call it.
 func TestConfidentialInfoRoute(t *testing.T) {
@@ -36,10 +37,10 @@ func TestConfidentialInfoRoute(t *testing.T) {
 		marked   bool
 	}{
 		{name: "single node without confidential guests", access: tenant, wantCode: http.StatusOK,
-			wantBody: `{"available":false,"profiles":[]}`},
+			wantBody: `{"available":false,"profiles":[],"owner":"team:payments"}`},
 		{name: "cluster without confidential members", access: tenant, wantCode: http.StatusOK,
 			members:  []cluster.Member{runtimesWorker("w-1", models.RuntimeDocker)},
-			wantBody: `{"available":false,"profiles":[]}`},
+			wantBody: `{"available":false,"profiles":[],"owner":"team:payments"}`},
 		{name: "cluster with confidential members", access: tenant, wantCode: http.StatusOK,
 			members: []cluster.Member{
 				runtimesWorker("w-1", models.RuntimeDocker),
@@ -47,10 +48,10 @@ func TestConfidentialInfoRoute(t *testing.T) {
 				confidentialWorker("w-open", "open"),
 				confidentialWorker("w-drained", "sealed"),
 			},
-			wantBody: `{"available":true,"profiles":["open","sealed"]}`, marked: true},
+			wantBody: `{"available":true,"profiles":["open","sealed"],"owner":"team:payments"}`, marked: true},
 		{name: "an older confidential member is not a target", access: tenant, wantCode: http.StatusOK,
 			members:  []cluster.Member{confidentialWorker("w-old", "")},
-			wantBody: `{"available":false,"profiles":[]}`, marked: true},
+			wantBody: `{"available":false,"profiles":[],"owner":"team:payments"}`, marked: true},
 		{name: "sandbox token", access: controlplane.Access{Principal: controlplane.Principal{Kind: controlplane.PrincipalSandboxToken, ID: "sbt"}},
 			wantCode: http.StatusForbidden},
 	} {

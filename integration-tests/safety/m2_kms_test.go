@@ -810,7 +810,7 @@ const (
 
 // pcr16 is what a guest of image running command measures.
 func kmsPCR16(image string, command []string) string {
-	return measureHex(confidential.ImageText(image, kmsAgent, confidential.CommandText(command)))
+	return measureHex(confidential.ImageText(image, kmsAgent, confidential.CommandText(command), confidential.EnvNone))
 }
 
 func (s *kmsStandIn) env() map[string]string {

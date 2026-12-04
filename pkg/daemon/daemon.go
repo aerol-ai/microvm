@@ -39,6 +39,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
@@ -316,6 +317,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// A server records the Firecracker sandboxes it places here as
 	// confidential (internal/cluster fsm_confidential.go).
 	host.ConfidentialGuests, host.ConfidentialProfile = confidentialHost(cfg, advertised)
+	host.SealedEnv = sealedEnvHost(cfg, host.ConfidentialGuests)
 	warnSwitchedOffRuntimes(logger, switchedOff)
 	host.Labels = hostLabels(cfg)
 	// Phase 5: the per-VMM RSS sampler is constructed up front when
@@ -2776,4 +2778,14 @@ func confidentialHost(cfg config.Config, advertised []string) (guests bool, prof
 		return false, ""
 	}
 	return true, cfg.FirecrackerNitroProfile
+}
+
+// sealedEnvHost reports whether this node's confidential guests open a
+// create's sealed env: they get their disk key from the customer's KMS key,
+// the node has the customer's env key, and they run the sealed profile (an
+// open guest lets the host's exec read the program's env). Placement sends
+// a create with a sealed env only to such a node.
+func sealedEnvHost(cfg config.Config, guests bool) bool {
+	return guests && cfg.ConfidentialKMSKeyARN != "" && cfg.ConfidentialEnvKeyARN != "" &&
+		cfg.FirecrackerNitroProfile == confidential.ProfileSealed
 }

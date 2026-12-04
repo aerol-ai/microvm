@@ -1041,6 +1041,32 @@ func TestSnapshotCarriesConfidentialProfile(t *testing.T) {
 	}
 }
 
+// A node reports that it opens sealed env only with confidential guests; a
+// peer that omits the field (an older build) reads as one that does not,
+// and an empty request keeps the field off the agent RPC.
+func TestSnapshotCarriesSealedEnv(t *testing.T) {
+	for _, tc := range []struct {
+		guests, sealed, want bool
+	}{
+		{true, true, true},
+		{false, true, false},
+		{true, false, false},
+	} {
+		a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, ConfidentialGuests: tc.guests, ConfidentialProfile: "sealed", SealedEnv: tc.sealed},
+			Limits{}, fakeProbe{free: 100})
+		if got := a.Snapshot().SealedEnv; got != tc.want {
+			t.Fatalf("guests=%v sealed=%v: SealedEnv = %v, want %v", tc.guests, tc.sealed, got, tc.want)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2,"confidential_guests":true,"confidential_profile":"sealed"}`), &old); err != nil || old.SealedEnv {
+		t.Fatalf("a peer that omits the field must read as no sealed env: %+v, %v", old, err)
+	}
+	if raw, _ := json.Marshal(Request{}); strings.Contains(string(raw), `"NeedsSealedEnv"`) {
+		t.Fatalf("a plain request carries the sealed env field: %s", raw)
+	}
+}
+
 // A cluster server or gateway has room on paper but turns every create
 // away: it publishes can_admit 0, so SandboxdNoAdmitWorkers, which sums the
 // gauge over every node, sees only the workers (issue #1343). Its snapshot
