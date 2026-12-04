@@ -12,6 +12,37 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## reap.sh and cluster.sh list EC2 by filter and miss managed resources (integration harness, EKS)
+
+- **What:** `integration-tests/k8s/reap.sh` finds machines, unattached
+  volumes and a VPC's free network interfaces with filtered
+  `describe-instances`, `describe-volumes` and
+  `describe-network-interfaces` calls. `remove_leftovers` in
+  `integration-tests/k8s/cluster.sh` does the same for volumes and network
+  interfaces. None of them asks EC2 for managed resources
+  (`--include-managed-resources`). So they cannot see EKS Auto Mode's
+  machines, or the disks and network interfaces EC2 manages with them.
+  In accounts that had no managed resources before AWS added the
+  visibility setting, EC2 hides them by default.
+- **Why:** the M4 leak check (`m1/leak-check.sh`) had the same blind spot
+  and was fixed: it now asks, refuses an AWS CLI older than 2.34.35, and
+  checks each ID the run recorded. These two clean up rather than check,
+  so the blind spot costs little today. The script cannot end a managed
+  machine itself; EKS ends it when the Auto Mode cluster goes, and
+  `reap.sh` deletes an expired Auto Mode cluster (it has no node groups).
+  After the m4p-1205a run, EC2 no longer knew its machine's network
+  interface when asked by ID.
+- **Caveat:** adding the flag needs AWS CLI 2.34.35 or newer. In
+  `cluster.sh` a failed list is skipped without a word, so an older CLI
+  would quietly stop the cleanup it does today for the M1 kit. Gate on
+  the version (as `leak-check.sh --cli-check` does) before adding the
+  flag. In `reap.sh`, skip terminate for a machine whose
+  `Operator.Managed` is true (EC2 refuses it) and report it as ending
+  with its cluster.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## `aerolvm k8s verify` reads two pod-mode rules by their text (CLI, Kubernetes)
 
 - **What:** two pod-mode checks in `cmd/aerolvm/k8s_podmode.go` stop short
