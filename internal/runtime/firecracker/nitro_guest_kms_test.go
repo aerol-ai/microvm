@@ -70,12 +70,18 @@ func kmsFixture(t *testing.T, init *fakeInit) (*driverFixture, *fakeReleaser) {
 	return f, r
 }
 
-func kmsCreate(f *driverFixture, id string) (*models.SandboxRuntimeState, error) {
+// kmsCreate creates id on a KMS node; diskGB, when given, is the request's
+// disk size (the default is confidentialDefaultDiskGB).
+func kmsCreate(f *driverFixture, id string, diskGB ...int) (*models.SandboxRuntimeState, error) {
 	ctx := sbruntime.WithCreateOwner(context.Background(), "team:acme")
-	return f.driver.Create(ctx, models.CreateSandboxRequest{
+	req := models.CreateSandboxRequest{
 		Image: "alpine@" + testDigest, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
 		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: testKMSRole},
-	}, id, "tok", nil)
+	}
+	if len(diskGB) > 0 {
+		req.DiskGB = diskGB[0]
+	}
+	return f.driver.Create(ctx, req, id, "tok", nil)
 }
 
 // A create on a KMS node: BOOT names where the disk key lives and the
