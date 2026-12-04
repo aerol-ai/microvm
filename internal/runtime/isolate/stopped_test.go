@@ -111,6 +111,13 @@ func TestStoppedSandboxIsNotRunOnDemand(t *testing.T) {
 			if err := d.guestHTTPProxy("sb-1", 8080, rec, httptest.NewRequest(http.MethodGet, "/", nil)); !errors.Is(err, ErrSandboxNotRunning) {
 				t.Fatalf("a request to a stopped sandbox: %v", err)
 			}
+			// The ingress mediator Caddy dials answers 409, not 502.
+			d.net.SyncAllowedPorts("sb-1", []int{8080})
+			rec = httptest.NewRecorder()
+			d.net.serveHTTP("sb-1", 8080, rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("a request through the mediator to a stopped sandbox = %d %s, want 409", rec.Code, rec.Body)
+			}
 			rec = httptest.NewRecorder()
 			d.ServeToolbox(ctx, "sb-1", "", rec, execRequest(t))
 			if rec.Code != http.StatusConflict {
