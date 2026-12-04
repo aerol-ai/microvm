@@ -86,6 +86,9 @@ func (s *Service) serveToolboxReverseProxy(ctx, callCtx context.Context, sandbox
 		return nil
 	}
 	if s.isIsolateSandbox(sandbox) {
+		if err := isolateToolboxRunning(sandbox); err != nil {
+			return err
+		}
 		if s.isolate == nil {
 			return fmt.Errorf("runtime %q: driver not registered", sandbox.Runtime)
 		}
@@ -152,6 +155,20 @@ func (s *Service) serveToolboxReverseProxy(ctx, callCtx context.Context, sandbox
 	}
 	proxy.ServeHTTP(w, r)
 	return stopped
+}
+
+// isolateToolboxRunning refuses a toolbox call to an isolate sandbox that is
+// not started, with the error a stopped container's toolbox gives
+// (toolboxEndpointForSandbox): 409, sandbox is not running. The wake helper
+// has already started a stopped serverless sandbox that traffic may wake,
+// through the start, which takes admission. An isolate's toolbox exec runs
+// its handler, and the driver used to load a stopped one to run it, so an
+// exec started a stopped sandbox with no start.
+func isolateToolboxRunning(sandbox *models.Sandbox) error {
+	if sandbox.Status != models.SandboxStatusStarted {
+		return ErrSandboxNotRunning
+	}
+	return nil
 }
 
 // bearerSubprotocol is the WebSocket subprotocol marker the SDKs use to smuggle
@@ -280,6 +297,9 @@ func (s *Service) roundTripToolbox(ctx, callCtx context.Context, sandboxID, meth
 		return resp, false, err
 	}
 	if s.isIsolateSandbox(sandbox) {
+		if err := isolateToolboxRunning(sandbox); err != nil {
+			return nil, false, err
+		}
 		if s.isolate == nil {
 			return nil, false, fmt.Errorf("runtime %q: driver not registered", sandbox.Runtime)
 		}

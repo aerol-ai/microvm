@@ -265,9 +265,9 @@ func TestReplaySettlesAKeptFirecrackerRowWithNoPlacement(t *testing.T) {
 }
 
 // The status a failed start leaves, by runtime and by the status the start
-// began from: stopped where reconcile cannot see a stopped sandbox in its
-// runtime (Firecracker, WASM), error as before everywhere else, and error
-// for a row that was already in error with no move behind it.
+// began from: stopped where a stopped sandbox outlives a restart only by
+// its row (Firecracker, WASM, isolate), error as before everywhere else,
+// and error for a row that was already in error with no move behind it.
 func TestFailedStartStatus(t *testing.T) {
 	s := &Service{}
 	for _, tc := range []struct {
@@ -283,7 +283,8 @@ func TestFailedStartStatus(t *testing.T) {
 		{models.RuntimeWasm, models.SandboxStatusPassivated, "", models.SandboxStatusStopped},
 		{models.RuntimeWasm, models.SandboxStatusError, "", models.SandboxStatusError},
 		{models.RuntimeDocker, models.SandboxStatusStopped, "", models.SandboxStatusError},
-		{models.RuntimeIsolate, models.SandboxStatusStopped, "", models.SandboxStatusError},
+		{models.RuntimeIsolate, models.SandboxStatusStopped, "", models.SandboxStatusStopped},
+		{models.RuntimeIsolate, models.SandboxStatusError, "", models.SandboxStatusError},
 	} {
 		sb := &models.Sandbox{Runtime: tc.runtime, Status: tc.status, StatusReason: tc.reason}
 		if got := s.failedStartStatus(sb); got != tc.want {

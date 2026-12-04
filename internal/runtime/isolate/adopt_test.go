@@ -100,9 +100,9 @@ func TestAdoptSandboxesKeepsLiveIsolates(t *testing.T) {
 	if sup.spawns != 0 {
 		t.Fatalf("adopted sandbox spawned a new group (%d spawns)", sup.spawns)
 	}
-	// A sandbox no host kept is registered for a reload, and its next
-	// request spawns a fresh group.
-	if rec := d.byID["sb-fresh"]; rec == nil || !rec.needsReload || rec.state.Status != models.SandboxStatusStopped {
+	// A sandbox no host kept is registered for a reload, still started,
+	// and its next request spawns a fresh group.
+	if rec := d.byID["sb-fresh"]; rec == nil || !rec.needsReload || rec.state.Status != models.SandboxStatusStarted {
 		t.Fatalf("reload record = %+v", rec)
 	}
 	if resp, err := d.InvokeHTTP(context.Background(), "sb-fresh", req); err != nil {

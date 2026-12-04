@@ -40,7 +40,7 @@ func TestIdleReapIsLogged(t *testing.T) {
 			t.Fatalf("reap log lacks %q:\n%s", want, out)
 		}
 	}
-	if n := d.markGroupMembersStopped("acme"); n != 0 {
+	if n := d.markGroupMembersUnloaded("acme"); n != 0 {
 		t.Fatalf("members still in the reaped group: %d", n)
 	}
 }
