@@ -112,16 +112,35 @@ type moveFences struct {
 	// lapsed holds the fences this process saw lapse: for those, this
 	// process's own clock has decided, and the row is not read again.
 	lapsed map[string]struct{}
+	// token is the move handoff token the release that set each fence
+	// named (a snapshot move's): a resume ends only that release's fence
+	// (endEarly). A fence set from the row (after a restart) has none, so
+	// no resume ends it.
+	token map[string]string
+	// early is, for a fence a resume ended before it lapsed, when it would
+	// have lapsed: a start it brought forward that the abort could not
+	// prove safe puts it back (restoreEarly).
+	early map[string]time.Time
 }
 
-func (f *moveFences) set(id string, until time.Time) {
+// set fences id until until, for the release that named token ("" for
+// none). It replaces whatever fence id had, its token included.
+func (f *moveFences) set(id string, until time.Time, token string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.until == nil {
 		f.until = make(map[string]time.Time)
+		f.token = make(map[string]string)
+		f.early = make(map[string]time.Time)
 	}
 	f.until[id] = until
 	delete(f.lapsed, id)
+	delete(f.early, id)
+	if token == "" {
+		delete(f.token, id)
+	} else {
+		f.token[id] = token
+	}
 }
 
 func (f *moveFences) held(id string, now time.Time) bool {
@@ -151,16 +170,41 @@ func (f *moveFences) known(id string) bool {
 	return held || lapsed
 }
 
-// lapse ends id's fence now, as if it had lapsed: a start then needs the
-// proof a lapsed fence needs (refuseMovedRowStart), never none.
-func (f *moveFences) lapse(id string) {
+// endEarly ends id's fence now, as if it had lapsed, when the release that
+// set it named token: a start then needs the proof a lapsed fence needs
+// (refuseMovedRowStart), never none. It reports false, and changes
+// nothing, for an empty token or a fence another release set: a late
+// resume from an earlier pass must not end a later pass's fence.
+func (f *moveFences) endEarly(id, token string, now time.Time) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if token == "" || f.token[id] != token {
+		return false
+	}
+	if until, ok := f.until[id]; ok && now.Before(until) {
+		f.early[id] = until
+	}
 	delete(f.until, id)
 	if f.lapsed == nil {
 		f.lapsed = make(map[string]struct{})
 	}
 	f.lapsed[id] = struct{}{}
+	return true
+}
+
+// restoreEarly puts back the fence a resume ended early, while it would
+// still hold, and reports whether it did.
+func (f *moveFences) restoreEarly(id string, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	until, ok := f.early[id]
+	delete(f.early, id)
+	if !ok || !now.Before(until) {
+		return false
+	}
+	f.until[id] = until
+	delete(f.lapsed, id)
+	return true
 }
 
 func (f *moveFences) clear(id string) {
@@ -168,6 +212,8 @@ func (f *moveFences) clear(id string) {
 	defer f.mu.Unlock()
 	delete(f.until, id)
 	delete(f.lapsed, id)
+	delete(f.token, id)
+	delete(f.early, id)
 }
 
 // moveFenced reports whether id is held for a move. OwnershipFenced folds
@@ -237,7 +283,7 @@ func (s *Service) refuseMovedRowStart(ctx context.Context, sb *models.Sandbox) e
 		return nil
 	}
 	if !s.moves.known(sb.ID) && time.Now().Before(until) {
-		s.moves.set(sb.ID, until)
+		s.moves.set(sb.ID, until, "")
 		if sb.StatusReason == statusReasonMoveReleased {
 			s.scheduleMoveResumeIn(sb.ID, time.Until(until)+time.Second)
 		}
@@ -254,38 +300,66 @@ var errMoveUnproven = errors.New("released for a move, and the leader could not 
 // this node's to start; the stale-ownership sweep removes it.
 var errMovedAway = errors.New("released for a move, and it moved to another node")
 
+// errResumeNotThisRelease answers a resume whose token is not the one the
+// release holding the fence named: an earlier pass's, sent late, or one
+// that reached a process restarted since the release.
+var errResumeNotThisRelease = errors.New("the resume is not for the release that holds its fence; the fence stays")
+
+// errMoveRefenced is a start a resume brought forward (ResumeMove) without
+// an abort that went through: its fence is back, and the fence's own check
+// starts it when it lapses.
+var errMoveRefenced = errors.New("released for a move, and its handoff was not aborted; it waits out its fence")
+
 // proveMoveAborted is the proof a start of a released row needs once its
 // fence lapsed (N3): the leader says this node still owns this lifetime,
 // and then, where the cluster records move handoffs, this node aborts the
 // handoff, which a snapshot move's late swap would otherwise still win
 // (cluster/fsm_move_handoff.go). Both answers come from the leader: this
 // node's own placement view can lag the swap. A cluster that predates
-// handoffs gets the ownership read alone, as before. Every refusal wraps
-// ErrOwnershipFenced, the start's usual answer for a held sandbox.
+// handoffs gets the ownership read alone, as before, once the fence lapsed
+// on time. A fence a resume ended early is different: only the abort makes
+// that start safe, so without one the fence is put back (errMoveRefenced).
+// Every refusal wraps ErrOwnershipFenced, the start's usual answer for a
+// held sandbox.
 func (s *Service) proveMoveAborted(ctx context.Context, sb *models.Sandbox) error {
+	aborted, err := s.abortMoveHandoff(ctx, sb)
+	if aborted || errors.Is(err, errMovedAway) {
+		return err
+	}
+	if s.moves.restoreEarly(sb.ID, time.Now()) {
+		return fmt.Errorf("%w: %w", ErrOwnershipFenced, errMoveRefenced)
+	}
+	return err
+}
+
+// abortMoveHandoff is proveMoveAborted's read and abort. aborted is true
+// only when the abort went through.
+func (s *Service) abortMoveHandoff(ctx context.Context, sb *models.Sandbox) (aborted bool, err error) {
 	c := s.Cluster()
 	if c == nil {
-		return nil
+		return false, nil
 	}
 	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{sb.ID})
 	if err != nil {
-		return fmt.Errorf("%w: %w: %v", ErrOwnershipFenced, errMoveUnproven, err)
+		return false, fmt.Errorf("%w: %w: %v", ErrOwnershipFenced, errMoveUnproven, err)
 	}
 	p, ok := got[sb.ID]
 	if !ok || strings.TrimSpace(p.OwnerNodeID) != c.SelfNodeID() || !sameLifetime(sb, p.IncarnationID) {
-		return fmt.Errorf("%w: %w", ErrOwnershipFenced, errMovedAway)
+		return false, fmt.Errorf("%w: %w", ErrOwnershipFenced, errMovedAway)
 	}
 	h, ok := c.(cluster.MoveHandoffClient)
 	if !ok {
-		return nil
+		return false, nil
 	}
 	switch err := h.AbortMoveHandoff(ctx, sb.ID, p.IncarnationID); {
-	case err == nil, errors.Is(err, cluster.ErrMoveHandoffUnsupported):
-		return nil
+	case err == nil:
+		return true, nil
+	case errors.Is(err, cluster.ErrMoveHandoffUnsupported):
+		return false, nil
 	case errors.Is(err, cluster.ErrMoveHandoffMoved):
-		return fmt.Errorf("%w: %w", ErrOwnershipFenced, errMovedAway)
+		return false, fmt.Errorf("%w: %w", ErrOwnershipFenced, errMovedAway)
 	default:
-		return fmt.Errorf("%w: %w: %v", ErrOwnershipFenced, errMoveUnproven, err)
+		return false, fmt.Errorf("%w: %w: %v", ErrOwnershipFenced, errMoveUnproven, err)
 	}
 }
 
@@ -307,7 +381,7 @@ func (s *Service) rearmMoveFences(ctx context.Context) {
 			continue
 		}
 		if now.Before(until) {
-			s.moves.set(sb.ID, until)
+			s.moves.set(sb.ID, until, "")
 		}
 		if sb.StatusReason == statusReasonMoveReleased {
 			s.scheduleMoveResumeIn(sb.ID, max(until.Sub(now), 0)+time.Second)
@@ -355,7 +429,7 @@ func (s *Service) stopEach(ctx context.Context, ids []string, lifetimes map[stri
 		if id == "" {
 			continue
 		}
-		out[id] = s.stopOne(ctx, id, lifetimes[id], purpose)
+		out[id] = s.stopOne(ctx, id, lifetimes[id], purpose, "")
 	}
 	return out
 }
@@ -368,7 +442,10 @@ func sameLifetime(sb *models.Sandbox, lifetime string) bool {
 	return local == "" || want == "" || local == want
 }
 
-func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stopPurpose) string {
+// stopOne stops id for purpose, and fences it unless it stops at the
+// deadline. token is the snapshot move's handoff token, which the fence
+// keeps for ResumeMove ("" for none).
+func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stopPurpose, token string) string {
 	fence := purpose != stopAtDeadline
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
@@ -402,7 +479,7 @@ func (s *Service) stopOne(ctx context.Context, id, lifetime string, purpose stop
 	// Fence before the stop, under the lifecycle lock: once the lock is
 	// released, nothing may start it here again.
 	if fence {
-		s.moves.set(id, time.Now().Add(s.moveTimings.fence()))
+		s.moves.set(id, time.Now().Add(s.moveTimings.fence()), token)
 	}
 	s.cancelRestartTimer(id)
 	switch {
@@ -482,6 +559,9 @@ func (s *Service) resumeLapsedMove(ctx context.Context, id string) bool {
 			s.scheduleMoveResumeIn(id, s.moveTimings.retry())
 		case errors.Is(err, errMovedAway):
 			// Not this node's: nothing to start.
+		case errors.Is(err, errMoveRefenced):
+			// A resume brought it forward, and the abort did not go
+			// through: the fence is back, and its own check comes.
 		default:
 			s.logger.Warn("decommission: a sandbox whose move never happened could not be started again", "sandbox_id", id, "err", err)
 		}
@@ -499,12 +579,20 @@ func (s *Service) resumeLapsedMove(ctx context.Context, id string) bool {
 // start still needs the leader's word that this node owns this lifetime and
 // the abort of the move's handoff, so a swap on its way, this move's or
 // another pass's, can never land beside it (N3); the leader's say-so here
-// only moves the time. Idempotent: a sandbox that already runs, has moved,
-// is gone or is another lifetime is left as it is, and a second resume, or
-// the fence's own check, finds it started and starts nothing again. A row
-// that was already stopped when it was released only loses its fence: it
-// stays stopped, as its user left it.
-func (s *Service) ResumeMove(ctx context.Context, id, lifetime string) string {
+// only moves the time. If that abort does not go through (an error, or a
+// cluster that no longer records handoffs), the start does not go ahead:
+// the fence comes back until it would have lapsed (proveMoveAborted).
+//
+// It ends only the fence of the release that named token (the move's
+// handoff token): a late resume from an earlier pass, after a later pass
+// released the sandbox again, leaves that release's fence alone, and so
+// does any resume after a restart of this process, which keeps no tokens.
+// Idempotent: a sandbox that already runs, has moved, is gone or is
+// another lifetime is left as it is, and a second resume, or the fence's
+// own check, finds it started and starts nothing again. A row that was
+// already stopped when it was released only loses its fence: it stays
+// stopped, as its user left it.
+func (s *Service) ResumeMove(ctx context.Context, id, lifetime, token string) string {
 	c := s.Cluster()
 	if c == nil {
 		return "error: snapshot moves need cluster mode"
@@ -533,7 +621,9 @@ func (s *Service) ResumeMove(ctx context.Context, id, lifetime string) string {
 	case s.movedRowFence(sb).IsZero():
 		return "error: it was not stopped for a move (status " + string(sb.Status) + ")"
 	}
-	s.moves.lapse(id)
+	if !s.moves.endEarly(id, token, time.Now()) {
+		return "error: " + errResumeNotThisRelease.Error()
+	}
 	if sb.StatusReason != statusReasonMoveReleased {
 		return MoveStopped
 	}

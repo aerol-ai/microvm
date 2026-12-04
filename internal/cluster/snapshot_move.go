@@ -39,9 +39,12 @@ import (
 // FSM refused the swap because its handoff was aborted), the leader tells
 // the source at once (the resume action) instead of letting it wait out
 // the fence: the source ends the fence and makes the same start, with the
-// same proof, so the handoff still keeps it to one copy (N3). A failed
-// start leaves the sandbox stopped on the target, where its next start
-// restores it.
+// same proof, so the handoff still keeps it to one copy (N3). The resume
+// names the move's handoff token, so it ends only that release's fence,
+// never one a later pass set; and a start it brought forward goes ahead
+// only on an abort that succeeded, else the fence comes back. The
+// deadline's pass sends none: its stop follows. A failed start leaves the
+// sandbox stopped on the target, where its next start restores it.
 //
 // A gVisor sandbox moves the same way (C21) between workers that both
 // carry CheckpointMovesLabel: the source's stop saves it with runsc, and
@@ -97,8 +100,9 @@ const (
 // optional: a MoveHandler without it never gets a snapshot move.
 type SnapshotMoveHandler interface {
 	// ReleaseForSnapshotMove is ReleaseForMove for one sandbox, naming the
-	// only node that may pull its bundle.
-	ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime string) string
+	// only node that may pull its bundle. token is the move's handoff
+	// token (MoveAction.MoveToken), kept with the fence for ResumeMove.
+	ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token string) string
 	// ImportMove pulls id's bundle from source and puts it in place,
 	// durably before it answers (a stopped row, or a stored row with rc for
 	// a runtime that rebuilds), so a restart before the start loses nothing.
@@ -121,9 +125,11 @@ type SnapshotMoveHandler interface {
 type MoveResumer interface {
 	// ResumeMove ends id's move fence now, rather than when it lapses, and
 	// starts it again the way a lapsed fence does: only once the leader
-	// says this node still owns lifetime and the handoff is aborted. It
-	// answers MoveResuming, MoveRunning, or why it does neither.
-	ResumeMove(ctx context.Context, id, lifetime string) string
+	// says this node still owns lifetime and the handoff is aborted. Only
+	// the fence of the release that named token: a late resume from an
+	// earlier pass never ends a later release's fence. It answers
+	// MoveResuming, MoveRunning, or why it does neither.
+	ResumeMove(ctx context.Context, id, lifetime, token string) string
 }
 
 // A source's answers to the resume action that mean the sandbox runs there
@@ -331,8 +337,11 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 	return why
 }
 
-// moveSnapshotOne moves p off source by snapshot.
-func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Member) error {
+// moveSnapshotOne moves p off source by snapshot. resume is whether a move
+// that fails before its swap asks the source to start the sandbox again at
+// once (resumeSource): not on the deadline's pass, whose stop follows and
+// would stop it again.
+func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Member, resume bool) error {
 	importTimeout := importMoveTimeout
 	pre := ctx
 	if p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor {
@@ -370,6 +379,7 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 	rctx, cancel := context.WithTimeout(pre, moveStepTimeout)
 	release := releaseAction("release-snapshot", p)
 	release.Target = target.NodeID
+	release.MoveToken = token
 	out, err := c.moveCall(rctx, source, release)
 	cancel()
 	if err != nil {
@@ -386,6 +396,12 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 		}
 		return why
 	}
+	failed := func(why error) error {
+		if !resume {
+			return why
+		}
+		return c.resumeSource(source, p, token, why)
+	}
 	ictx, cancel := context.WithTimeout(pre, importTimeout)
 	// The recreate inputs go with the import too: a gVisor target stores
 	// them with the row, and rebuilds from them itself if its agent
@@ -397,7 +413,7 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 	}
 	if err != nil {
 		// No swap follows a failed import: this pass proposes none.
-		return c.resumeSource(source, p, token, drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
+		return failed(drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
 	}
 	if err := c.applyCommand(ctx, command{
 		Op:                     opReassign,
@@ -416,7 +432,7 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 			// The FSM refused the swap: its token is gone, so it can never
 			// land. Any other error may still commit (a lost leadership):
 			// then the source waits out its fence, as before.
-			return c.resumeSource(source, p, token, err)
+			return failed(err)
 		}
 		return err
 	}
@@ -446,10 +462,11 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 
 // resumeSource asks source to start p again at once, after a snapshot move
 // that failed (why) and can no longer swap, instead of when its fence
-// lapses. Only for a move that opened a handoff (token): the source's start
-// aborts it, so a swap of this move, or of another pass's on its way,
-// cannot land beside it (N3). Without a handoff the source's start would
-// rest on the ownership read alone, so it waits out its fence as before.
+// lapses. Only for a move that opened a handoff (token): the resume names
+// it, so the source ends only this release's fence, never a later pass's,
+// and the source's start aborts it, so a swap of this move cannot land
+// beside it (N3). Without a handoff the source's start would rest on the
+// ownership read alone, so it waits out its fence as before.
 // Best effort: a source that does not answer, or is older, lapses as
 // before. why comes back wrapped in moveResumedError when the source runs
 // the sandbox again.
@@ -461,7 +478,7 @@ func (c *Cluster) resumeSource(source Member, p Placement, token string, why err
 	// starts anything (the start runs on its own).
 	rctx, cancel := context.WithTimeout(context.Background(), moveStepTimeout)
 	defer cancel()
-	out, err := c.moveCall(rctx, source, MoveAction{Action: "resume", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p)})
+	out, err := c.moveCall(rctx, source, MoveAction{Action: "resume", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p), MoveToken: token})
 	if err == nil && out.Error != "" {
 		err = errors.New(out.Error)
 	}
@@ -532,7 +549,7 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 		if strings.TrimSpace(a.Target) == "" {
 			return MoveActionResult{}, errors.New("release-snapshot needs the target")
 		}
-		return MoveActionResult{Results: map[string]string{id: sh.ReleaseForSnapshotMove(ctx, id, strings.TrimSpace(a.Target), a.Incarnations[id])}}, nil
+		return MoveActionResult{Results: map[string]string{id: sh.ReleaseForSnapshotMove(ctx, id, strings.TrimSpace(a.Target), a.Incarnations[id], strings.TrimSpace(a.MoveToken))}}, nil
 	case "import":
 		if strings.TrimSpace(a.Source) == "" {
 			return MoveActionResult{}, errors.New("import needs the source")
@@ -547,7 +564,7 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 		if !ok {
 			return MoveActionResult{}, errors.New("this node cannot resume a move")
 		}
-		return MoveActionResult{Results: map[string]string{id: r.ResumeMove(ctx, id, strings.TrimSpace(a.Incarnations[id]))}}, nil
+		return MoveActionResult{Results: map[string]string{id: r.ResumeMove(ctx, id, strings.TrimSpace(a.Incarnations[id]), strings.TrimSpace(a.MoveToken))}}, nil
 	}
 	if err != nil {
 		return MoveActionResult{Error: err.Error()}, nil

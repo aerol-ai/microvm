@@ -42,8 +42,9 @@ import (
 //
 // A move whose release or swap fails is left for the next pass. A snapshot
 // move that fails before its swap is the exception when its source starts
-// the sandbox again at once (the resume action): passes leave it running
-// for MoveFenceTTL first (moveHold). A source that dies mid-decommission is
+// the sandbox again at once (the resume action, never on the deadline's
+// pass, whose stop follows): passes leave it running for MoveFenceTTL
+// first (moveHold). A source that dies mid-decommission is
 // no longer evacuated: the dead-owner failover takes it from there.
 //
 // A sandbox that cannot move is one of the others, whatever its policy
@@ -194,6 +195,12 @@ type MoveAction struct {
 	// from, out of the leader's full placement (a worker's placement reads
 	// carry no spec).
 	Recreate *MoveRecreate `json:"recreate,omitempty"`
+	// MoveToken is release-snapshot's and resume's: the handoff token of
+	// the snapshot move they belong to ("" where the cluster records no
+	// handoffs). The source keeps it with the release's fence, and a resume
+	// ends only the fence of the release that named the same token, never
+	// a later release's. A worker from before it ignores it.
+	MoveToken string `json:"move_token,omitempty"`
 }
 
 // MoveActionResult answers a move action.
@@ -529,7 +536,11 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			defer wg.Done()
 			move := c.moveOne
 			if e.kind == evacuateSnapshot {
-				move = c.moveSnapshotOne
+				// Past the deadline a failed move is stopped below, so its
+				// source must not start it again first.
+				move = func(ctx context.Context, p Placement, source Member) error {
+					return c.moveSnapshotOne(ctx, p, source, !req.StopRemaining)
+				}
 			}
 			results <- outcome{p: e.p, err: move(mctx, e.p, source)}
 		}(e)
