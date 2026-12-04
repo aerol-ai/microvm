@@ -84,6 +84,18 @@ func (s *Service) firecrackerConfidential() bool {
 	return s.firecracker != nil && runtime.IsConfidential(s.firecracker)
 }
 
+// confidentialProfile is the profile this node's confidential guests run
+// (SB_FIRECRACKER_NITRO_PROFILE), with ok false (and no profile) on a node
+// whose Firecracker sandboxes are not confidential. It is the one place the
+// node's profile is read, so no caller can report a profile for an
+// ordinary node.
+func (s *Service) confidentialProfile() (profile string, ok bool) {
+	if !s.firecrackerConfidential() {
+		return "", false
+	}
+	return s.cfg.FirecrackerNitroProfile, true
+}
+
 // confidentialKMS reports whether this node's confidential sandboxes get
 // their disk key from the customer's KMS key (SB_CONFIDENTIAL_KMS_KEY_ARN),
 // so they take a cloud identity and can stop and start.
@@ -323,10 +335,7 @@ func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) erro
 		return err
 	}
 	profile := req.Confidential.Profile
-	nodeProfile := ""
-	if s.firecrackerConfidential() {
-		nodeProfile = s.cfg.FirecrackerNitroProfile
-	}
+	nodeProfile, _ := s.confidentialProfile()
 	if !models.ConfidentialFits(profile, nodeProfile) {
 		return models.ConfidentialUnavailableError(profile, nodeProfile != "")
 	}
@@ -338,10 +347,11 @@ func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) erro
 // confidential node, nil on any other. Every Firecracker create here is
 // confidential, with the field or without it.
 func (s *Service) sandboxConfidential() *models.SandboxConfidential {
-	if !s.firecrackerConfidential() {
+	profile, ok := s.confidentialProfile()
+	if !ok {
 		return nil
 	}
-	return &models.SandboxConfidential{Profile: s.cfg.FirecrackerNitroProfile}
+	return &models.SandboxConfidential{Profile: profile}
 }
 
 // RefuseConfidentialCreate is the create-time check for a cluster create on

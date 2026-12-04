@@ -1247,9 +1247,9 @@ type Sandbox struct {
 	// one (plans/sandbox-cloud-identity.md). It never carries the token.
 	Identity *SandboxIdentity `json:"identity,omitempty"`
 	// Confidential is set on a sandbox that runs as a confidential guest:
-	// the profile its create got. Written with the row by the create (and
-	// kept by a move, whose bundle carries the row); nil for any other
-	// sandbox and for a row made before the field.
+	// the profile its create got. Only the create writes it, with the row;
+	// any path that carries the row to another node carries it unchanged.
+	// Nil for any other sandbox and for a row made before the field.
 	Confidential *SandboxConfidential `json:"confidential,omitempty"`
 }
 
