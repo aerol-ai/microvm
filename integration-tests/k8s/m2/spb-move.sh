@@ -98,7 +98,7 @@ trap m2_finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-m2_kms_up "$guest_i/nitro-guest_x86_64.pcrs.json" open ||
+m2_kms_up "$guest_i/nitro-guest_x86_64.pcrs.json" disk open ||
   { say "spb_kms_aws.py up failed (above); nothing was launched"; exit 1; }
 m2_bucket="aerol-itest-artifacts-$(m2_account)"
 # move.env: the join token, the run's nonce and the mailbox's links, next
@@ -126,8 +126,11 @@ say "move.env: a join token and the mailbox's four links (spike-m2/$run/mail/), 
 m2_stage_src "$sha"
 src_sum="$M2_SUM"
 src_url="$(m2_get_url "$M2_KEY")"
+# spb-setup.sh builds the sealed env spike's tool on every run, so the
+# spike's files ride along although this run does not use them.
 m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py \
-  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_move.py -C "$sd/kms" kms.env move.env
+  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_move.py spb_ecdh.py kms-ecdh-spike.go spb-ecdh-init.sh \
+  -C "$sd/kms" kms.env move.env
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
 m2_guest_stage

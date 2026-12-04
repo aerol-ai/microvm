@@ -189,14 +189,15 @@ func TestM2LeakCheckIsReadOnly(t *testing.T) {
 	if code != 0 || calls != "" {
 		t.Fatalf("leak-check --dry-run: exit %d, aws calls %q\n%s", code, calls, out)
 	}
-	// Machines, disks, network interfaces, groups, and the kit in S3.
-	verbs := regexp.MustCompile(`leak check [A-Za-z0-9 ]+: aws (ec2|s3api) ([a-z0-9-]+)`)
+	// Machines, disks, network interfaces, groups, KMS keys, and the kit in
+	// S3.
+	verbs := regexp.MustCompile(`leak check [A-Za-z0-9 ]+: aws (ec2|s3api|resourcegroupstaggingapi) ([a-z0-9-]+)`)
 	found := verbs.FindAllStringSubmatch(out, -1)
-	if len(found) != 5 {
-		t.Fatalf("want 5 checks, got %d\n%s", len(found), out)
+	if len(found) != 6 {
+		t.Fatalf("want 6 checks, got %d\n%s", len(found), out)
 	}
 	for _, m := range found {
-		if !strings.HasPrefix(m[2], "describe-") && !strings.HasPrefix(m[2], "list-") {
+		if !strings.HasPrefix(m[2], "describe-") && !strings.HasPrefix(m[2], "list-") && !strings.HasPrefix(m[2], "get-") {
 			t.Errorf("leak check makes a call that is not read-only: %s %s", m[1], m[2])
 		}
 	}

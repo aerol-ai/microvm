@@ -128,6 +128,10 @@ for step in $(cat /opt/spb/steps); do
         SPB_STEP_TIMEOUT=120 spb "$step" --setup-failed
       fi
       ;;
+    # The sealed env spike (spb_ecdh.py): KMS DeriveSharedSecret with a
+    # Recipient from a guest of AerolVM's kernel (kms.env in the kit, from
+    # spb_kms_aws.py up --keys ecdh-spike).
+    kms-ecdh-spike) spb kms-ecdh-spike ;;
     probe-*) spb probe --what "${step#probe-}" ;;
     *) say "unknown step $step" ;;
   esac

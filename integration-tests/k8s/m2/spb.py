@@ -24,6 +24,7 @@ by toolboxd in the guest.
     spb.py eif-negative            the EIF in debug mode, direct mode, no overcommit
     spb.py sandboxd-kms            sandboxd, confidential, with the customer's KMS key (spb_kms.py)
     spb.py move-a | move-b [--setup-failed]   the two-machine move proof's two sides (spb_move.py)
+    spb.py kms-ecdh-spike          KMS DeriveSharedSecret with a Recipient from a guest (spb_ecdh.py)
     spb.py probe --what ...        one-off checks (AerolVM's own boot args etc.)
     spb.py clean                   kill every VM, remove TAPs and chroots
     spb.py verdict [--results F]   plan §4.2's bars, read from the results
@@ -33,7 +34,7 @@ live in spb_guest.py; the sandboxd step in spb_sandboxd.py, its
 confidential twin (sandboxd-confidential) in spb_confidential.py, and the
 confidential one with the customer's KMS key (sandboxd-kms) in spb_kms.py,
 and the two-machine proof of its disk-only moves (spb-move.sh) in
-spb_move.py.
+spb_move.py; the sealed env spike (kms-ecdh-spike) in spb_ecdh.py.
 
 Prints "SPB ..." lines and appends JSON results to /root/spb-results.jsonl.
 """
@@ -667,6 +668,12 @@ def verdict(path, asked=None):
         if asked is not None and step in asked:
             import spb_move
             oks.append(line(step, *spb_move.VERDICTS[step](last.get(step))))
+    if asked is not None and "kms-ecdh-spike" in asked:
+        import spb_ecdh
+        oks.append(line("kms-ecdh-spike", *spb_ecdh.verdict(last.get("kms-ecdh-spike"))))
+        # The fallback's answer is a finding either way, not part of the go.
+        say("VERDICT kms-ecdh-spike RSA fallback (information): Decrypt RSAES_OAEP_SHA_256 with a Recipient on RSA_3072 %s"
+            % spb_ecdh.finding_rsa(last.get("kms-ecdh-spike")))
     go = bool(oks) and all(oks)
     say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
     return go
@@ -773,6 +780,14 @@ def main():
     if a.cmd == "step3b":
         import spb_attest
         spb_attest.step3b(a, VM, record, say)
+        return
+    if a.cmd == "kms-ecdh-spike":
+        # One guest of AerolVM's kernel, its STS and KMS calls (kms.env
+        # from spb_kms_aws.py up --keys ecdh-spike).
+        import spb_ecdh
+        clean()
+        spb_ecdh.run(a, sys.modules[__name__])
+        clean()
         return
     import spb_guest
     if fn is None and a.cmd not in spb_guest.STEPS:
