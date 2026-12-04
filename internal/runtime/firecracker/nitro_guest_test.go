@@ -590,24 +590,6 @@ func TestCreate_NitroConfidentialCommand(t *testing.T) {
 	}
 }
 
-// A command within the measure's limits can still make a BOOT longer than
-// the init takes (JSON writes a control byte as six): the driver refuses
-// it before it sends it, and the create unwinds.
-func TestCreate_NitroConfidentialBootTooLong(t *testing.T) {
-	init := &fakeInit{}
-	f := confidentialFixture(t, init)
-	_, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
-		Image: "alpine@" + testDigest, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512,
-		ContainerCommand: []string{"sh", strings.Repeat("\x01", confidential.MaxCommandBytes-2)},
-	}, "sb-long", "tok", nil)
-	if err == nil || !strings.Contains(err.Error(), "boot config is") || !strings.Contains(err.Error(), "a shorter container_command fits") {
-		t.Fatalf("Create = %v", err)
-	}
-	if len(init.boots) != 0 || !f.vmm.shutdown || f.pool.release != 1 {
-		t.Fatalf("BOOT sent %d times; VM ended %v; slots back %d", len(init.boots), f.vmm.shutdown, f.pool.release)
-	}
-}
-
 // A document that fails a check fails the create, which unwinds as every
 // failed create does, and the audit result names the check, with the
 // document's PCRs as it carried them.

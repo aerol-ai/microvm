@@ -12,7 +12,6 @@ import (
 	"time"
 
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
-	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -30,9 +29,9 @@ func TestCheckConfidentialCreate(t *testing.T) {
 		{"an image by tag", models.CreateSandboxRequest{Image: "alpine:3.20"}, "must be named by its digest"},
 		{"a local image", models.CreateSandboxRequest{Image: "oci-archive:/x.tar@" + testDigest}, "must be named by its digest"},
 		{"an overlay", models.CreateSandboxRequest{Image: "alpine@" + testDigest, OverlaySizeGB: 4}, "no overlay"},
-		{"a command with a NUL byte", models.CreateSandboxRequest{Image: "alpine@" + testDigest, ContainerCommand: []string{"sh", "-c", "a\x00b"}}, "argument 2 holds a NUL byte"},
-		{"a command with no program", models.CreateSandboxRequest{Image: "alpine@" + testDigest, ContainerCommand: []string{""}}, "the program's name (the first argument) is empty"},
-		{"a command too long to measure", models.CreateSandboxRequest{Image: "alpine@" + testDigest, ContainerCommand: []string{"sh", strings.Repeat("x", confidential.MaxCommandBytes)}}, "bytes, at most"},
+		{"a command with a NUL byte", models.CreateSandboxRequest{Image: "alpine@" + testDigest, ContainerCommand: []string{"sh", "-c", "a\x00b"}}, models.ErrContainerCommandNUL.Error()},
+		{"a command with no program", models.CreateSandboxRequest{Image: "alpine@" + testDigest, ContainerCommand: []string{""}}, models.ErrContainerCommandNoProgram.Error()},
+		{"a command longer than the KVM backend takes", models.CreateSandboxRequest{Image: "alpine@" + testDigest, ContainerCommand: []string{"sh", strings.Repeat("x", models.MaxFirecrackerCommandJSONBytes)}}, "a Firecracker VM takes at most 768"},
 	} {
 		req := tc.req
 		req.Runtime, req.MemoryMB = models.RuntimeFirecrackerNitro, 512

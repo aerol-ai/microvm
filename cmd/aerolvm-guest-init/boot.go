@@ -52,7 +52,7 @@ const (
 	maxBootFile = 16 << 10
 	// maxBootConfig is the most JSON a BOOT takes: its base64 fits in a
 	// line (maxLine), so a config too big is told so, not cut off.
-	maxBootConfig = 47 << 10
+	maxBootConfig = 40 << 10
 	maxOwner      = 256
 	maxSandboxID  = 128
 	// maxWrappedKey bounds a wrapped key's base64: KMS's CiphertextBlob

@@ -41,7 +41,7 @@ func TestParseImageConfig(t *testing.T) {
 		{`{"config":{"Env":["A=1","=x"]}}`, "Env: entry 1 is not NAME=value"},
 		{`{"config":{"Env":["A=\u0000"]}}`, "Env: entry 0 is not NAME=value"},
 		{`{"config":{"Cmd":["sh","a\u0000b"]}}`, "argument 1 holds a NUL"},
-		{`{"config":{"Entrypoint":[` + many(maxCommandArgs+1, `"a"`) + `]}}`, "arguments, at most"},
+		{`{"config":{"Entrypoint":[` + many(maxImageArgs+1, `"a"`) + `]}}`, "arguments, at most"},
 		{`{"config":{"Env":[` + many(maxImageEnv+1, `"A=1"`) + `]}}`, "entries, at most"},
 		{`{"config":{"Env":["A=` + strings.Repeat("x", maxImageEnvSize) + `"]}}`, "bytes, at most"},
 		{`{"config":{"User":"a\u0000"}}`, "WorkingDir or User"},
@@ -279,7 +279,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 		cfg["command"] = []string{"sh", "-c", "a\x00b"}
 		f.pidVal, f.dials, f.host = 1, []error{nil}, "BOOT "+bootArg(t, cfg)+"\n"
 		_ = run(f, 1)
-		if out := f.conns[0].out.String(); !strings.Contains(out, "ERR boot config: command: argument 2 holds a NUL byte") {
+		if out := f.conns[0].out.String(); !strings.Contains(out, "ERR boot config: container_command has a NUL byte, which no program argument can hold") {
 			t.Fatalf("guest wrote %q", out)
 		}
 	})

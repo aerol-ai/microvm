@@ -69,10 +69,6 @@ const (
 	// the guest's own key or from the NSM (cmd/aerolvm-guest-init
 	// protocol.go).
 	guestInitProtocol = 5
-	// guestBootConfigMax is the most JSON a BOOT takes
-	// (cmd/aerolvm-guest-init maxBootConfig): a bigger one is refused
-	// here, before it reaches the guest.
-	guestBootConfigMax = 47 << 10
 	// eifFileName is the EIF's name inside the VM's run folder (the jail).
 	eifFileName = "nitro-guest.eif"
 	// guestAttestationName is the record of the boot's attestation, in the
@@ -354,9 +350,11 @@ func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error 
 		return fmt.Errorf("firecracker runtime: a confidential sandbox has one encrypted disk and no overlay (overlay_size_gb): %w",
 			models.ErrRuntimeNotImplemented)
 	}
-	// The guest runs the command it measured (PCR16 cmd=): one it could
-	// not run as given is refused here, before a VM exists.
-	if err := confidential.CheckCommand(req.ContainerCommand); err != nil {
+	// The guest runs the command it measured (PCR16 cmd=). It takes the
+	// KVM backend's rules, checked here before a VM exists: a program
+	// name, no NUL byte, and at most 768 bytes as JSON, which also keeps
+	// BOOT inside the init's bound.
+	if _, err := models.FirecrackerCommandJSON(req.ContainerCommand); err != nil {
 		return fmt.Errorf("firecracker runtime: %w", err)
 	}
 	if _, ok := d.rootfs.(ImageDriveBuilder); !ok {
@@ -569,9 +567,6 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 	raw, err := json.Marshal(boot)
 	if err != nil {
 		return err
-	}
-	if len(raw) > guestBootConfigMax {
-		return fmt.Errorf("the guest's boot config is %d bytes, over the %d its init takes: a shorter container_command fits", len(raw), guestBootConfigMax)
 	}
 	answer, err := step("BOOT "+base64.StdEncoding.EncodeToString(raw), guestBootStepTimeout)
 	if err != nil {

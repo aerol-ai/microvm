@@ -46,24 +46,18 @@ func TestCommandTextVectors(t *testing.T) {
 }
 
 func TestCheckCommand(t *testing.T) {
-	many := make([]string, maxCommandArgs+1)
-	for i := range many {
-		many[i] = "a"
-	}
 	for _, c := range []struct {
 		argv []string
 		bad  string
 	}{
 		{nil, ""},
 		{[]string{"/bin/server", ""}, ""},
-		{[]string{strings.Repeat("x", maxCommandBytes)}, ""},
-		{[]string{strings.Repeat("x", maxCommandBytes), "y"}, "bytes, at most"},
-		{many, "arguments, at most"},
-		{[]string{""}, "the program's name is empty"},
-		{[]string{"sh", "a\x00b"}, "argument 1 holds a NUL byte"},
+		{[]string{strings.Repeat("x", 64<<10)}, ""}, // BOOT's size bounds a command, not this check
+		{[]string{""}, "container_command[0] is empty; it names the program to run"},
+		{[]string{"sh", "a\x00b"}, "container_command has a NUL byte, which no program argument can hold"},
 	} {
 		err := checkCommand(c.argv)
-		if (c.bad == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), c.bad)) {
+		if (c.bad == "") != (err == nil) || (err != nil && err.Error() != c.bad) {
 			t.Errorf("checkCommand(%d args) = %v, want %q", len(c.argv), err, c.bad)
 		}
 	}

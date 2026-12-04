@@ -53,6 +53,7 @@ func reservedEnv(name string) bool {
 // The bounds on what an image config gives the program (the config blob
 // itself is at most maxConfig).
 const (
+	maxImageArgs    = 1024
 	maxImageEnv     = 4096
 	maxImageEnvSize = 1 << 20
 	maxImageUser    = 256
@@ -84,8 +85,8 @@ func parseImageConfig(raw []byte) (imageConfig, error) {
 // name, and bounded sizes. WorkingDir is made absolute, as Docker does.
 func (c *imageConfig) check() error {
 	argv := append(slices.Clone(c.Entrypoint), c.Cmd...)
-	if len(argv) > maxCommandArgs {
-		return fmt.Errorf("Entrypoint and Cmd: %d arguments, at most %d", len(argv), maxCommandArgs)
+	if len(argv) > maxImageArgs {
+		return fmt.Errorf("Entrypoint and Cmd: %d arguments, at most %d", len(argv), maxImageArgs)
 	}
 	for i, a := range argv {
 		if strings.IndexByte(a, 0) >= 0 {

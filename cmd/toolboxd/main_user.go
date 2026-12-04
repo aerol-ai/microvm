@@ -33,8 +33,14 @@ type mainUserSetting struct {
 var mainUser mainUserSetting
 
 // takeMainUser reads mainUserEnv and drops it from the agent's
-// environment, so no child sees it.
+// environment, so no child sees it. Only a confidential guest's measured
+// init sets it (agentSettingsFromInit). Anywhere else the name could come
+// from an image's or a create's env, so it is left alone, unread, as it
+// was before this setting existed.
 func takeMainUser(getenv func(string) string, unsetenv func(string) error) mainUserSetting {
+	if !agentSettingsFromInit(getenv) {
+		return mainUserSetting{}
+	}
 	raw := getenv(mainUserEnv)
 	_ = unsetenv(mainUserEnv)
 	if raw == "" {

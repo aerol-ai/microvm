@@ -684,7 +684,7 @@ func TestBootAnswer(t *testing.T) {
 		{name: "not base64", raw: "!!", want: "ERR boot config: not base64"},
 		{name: "not JSON", raw: base64.StdEncoding.EncodeToString([]byte("{")), want: "ERR boot config: not the JSON this init reads"},
 		{name: "two JSON values", raw: base64.StdEncoding.EncodeToString([]byte("{} {}")), want: "ERR boot config: more than one JSON value"},
-		{name: "too long", raw: base64.StdEncoding.EncodeToString(make([]byte, maxBootConfig+1)), want: "ERR boot config: 48129 bytes, over 48128"},
+		{name: "too long", raw: base64.StdEncoding.EncodeToString(make([]byte, maxBootConfig+1)), want: "ERR boot config: 40961 bytes, over 40960"},
 		{name: "an unknown field", cfg: with("extra", "x"), want: `ERR boot config: not the JSON this init reads: json: unknown field "extra"`},
 		{name: "protocol 2's root field", cfg: with("extra", nil), raw: base64.StdEncoding.EncodeToString([]byte(`{"root":"vda"}`)),
 			want: `ERR boot config: not the JSON this init reads: json: unknown field "root"`},
@@ -1066,8 +1066,12 @@ func TestBootConfigFitsALine(t *testing.T) {
 	if n := len("BOOT ") + base64.StdEncoding.EncodedLen(maxBootConfig); n > maxLine {
 		t.Fatalf("a BOOT line of the largest config is %d bytes, over the %d-byte line", n, maxLine)
 	}
-	if 2*maxBootFile+maxCommandBytes >= maxBootConfig {
-		t.Fatalf("resolv.conf and the env (%d bytes each) and a command (%d) do not fit a %d-byte config", maxBootFile, maxCommandBytes, maxBootConfig)
+	// The driver takes a command of at most 768 bytes as JSON (pkg/models
+	// MaxFirecrackerCommandJSONBytes); BOOT's own JSON writes a byte of it
+	// as at most six.
+	const command = 768 * 6
+	if 2*maxBootFile+command >= maxBootConfig {
+		t.Fatalf("resolv.conf and the env (%d bytes each) and a command (%d) do not fit a %d-byte config", maxBootFile, command, maxBootConfig)
 	}
 }
 

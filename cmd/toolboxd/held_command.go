@@ -60,12 +60,21 @@ type heldCommandStarter interface {
 
 // takeHeldCommand reads the command from heldCommandEnv and removes the
 // variable, so no child inherits it. No variable, no command.
+//
+// A confidential guest never holds one. Its measured init starts the agent
+// with the program it measured into PCR16 as arguments
+// (cmd/aerolvm-guest-init), and passes no SB_ name of anyone else's; a
+// command from anywhere else is one the guest never measured, so it is
+// refused, and start_command with it.
 func takeHeldCommand() ([]string, error) {
 	raw, ok := os.LookupEnv(heldCommandEnv)
 	if !ok {
 		return nil, nil
 	}
 	_ = os.Unsetenv(heldCommandEnv)
+	if agentSettingsFromInit(os.Getenv) {
+		return nil, errors.New("held command: a confidential guest runs only the program its init measured")
+	}
 	return decodeHeldCommand(raw)
 }
 

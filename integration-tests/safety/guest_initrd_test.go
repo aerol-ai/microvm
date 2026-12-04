@@ -10,7 +10,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -820,10 +819,6 @@ func goConsts(t *testing.T, path string) map[string]string {
 						v = uq
 					}
 					out[name.Name] = v
-				} else {
-					// Any other expression as written (12 << 10), so two
-					// copies of a bound compare as text.
-					out[name.Name] = types.ExprString(vs.Values[i])
 				}
 			}
 		}
@@ -890,7 +885,6 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 		"kmsMeasure":      "KMSMeasure",
 		"kmsNone":         "KMSNone",
 		"agentPath":       "guestToolboxPath",
-		"maxBootConfig":   "guestBootConfigMax",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
 			t.Errorf("the init's %s = %q, the driver's %s = %q", initName, init[initName], drvName, drv[drvName])
@@ -898,14 +892,11 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	}
 	// The program's measure (PCR16 cmd=): the init (stdlib only) keeps a
 	// copy of pkg/confidential's encoding; both pass the same vectors
-	// (pkg/confidential/testdata/command_vectors.json), and the bounds
-	// must be the same too, or the driver could send a command the init
-	// refuses.
+	// (pkg/confidential/testdata/command_vectors.json).
 	initCmd := goConsts(t, filepath.Join(initDir, "command.go"))
 	confCmd := goConsts(t, filepath.Join(root, "pkg", "confidential", "command.go"))
 	for initName, confName := range map[string]string{
 		"commandImage": "CommandImage", "commandDomain": "CommandDomain",
-		"maxCommandArgs": "MaxCommandArgs", "maxCommandBytes": "MaxCommandBytes",
 	} {
 		if initCmd[initName] == "" || initCmd[initName] != confCmd[confName] {
 			t.Errorf("the init's %s = %q, pkg/confidential's %s = %q", initName, initCmd[initName], confName, confCmd[confName])

@@ -3,7 +3,6 @@ package confidential
 import (
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -62,36 +61,5 @@ func TestImageText(t *testing.T) {
 	m := Measures{Image: d, Agent: a, Command: []string{"sh"}, Profile: ProfileOpen, SandboxID: "sb", KMS: KMS{}}
 	if got := m.Texts()[0]; got != ImageText(d, a, CommandText([]string{"sh"})) || !strings.Contains(got, " cmd=sha256:") {
 		t.Fatalf("PCR16 with a command = %q", got)
-	}
-}
-
-func TestCheckCommand(t *testing.T) {
-	long := strings.Repeat("x", MaxCommandBytes)
-	many := make([]string, MaxCommandArgs+1)
-	for i := range many {
-		many[i] = "a"
-	}
-	for _, c := range []struct {
-		name string
-		argv []string
-		bad  string
-	}{
-		{"none", nil, ""},
-		{"a server", []string{"/http-echo", "-listen=:8080"}, ""},
-		{"empty argument after the program", []string{"x", ""}, ""},
-		{"at the byte limit", []string{long}, ""},
-		{"at the argument limit", many[:MaxCommandArgs], ""},
-		{"over the byte limit", []string{long, "y"}, "bytes, at most"},
-		{"over the argument limit", many, "arguments, at most"},
-		{"empty program", []string{"", "x"}, "the program's name"},
-		{"NUL", []string{"sh", "-c", "a\x00b"}, "argument 2 holds a NUL"},
-	} {
-		err := CheckCommand(c.argv)
-		if c.bad == "" && err != nil {
-			t.Errorf("%s: %v", c.name, err)
-		}
-		if c.bad != "" && (!errors.Is(err, ErrInvalidCommand) || !strings.Contains(err.Error(), c.bad)) {
-			t.Errorf("%s: %v, want %q", c.name, err, c.bad)
-		}
 	}
 }

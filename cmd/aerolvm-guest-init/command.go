@@ -4,25 +4,25 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"fmt"
+	"errors"
 	"strings"
 )
 
 // The program the sandbox runs (PCR16 cmd=). BOOT names the create's
 // container_command, or none for the image's own Entrypoint and Cmd; the
 // init measures it before anything of the sandbox exists, then runs
-// exactly that. pkg/confidential (CommandEncoding, CommandText,
-// CheckCommand) is the server's copy: this init imports the standard
-// library only. pkg/confidential/testdata/command_vectors.json holds the
-// vectors both copies' tests check, and integration-tests/safety keeps
-// these constants equal to that package's.
+// exactly that. pkg/confidential (CommandEncoding, CommandText) is the
+// server's copy: this init imports the standard library only.
+// pkg/confidential/testdata/command_vectors.json holds the vectors both
+// copies' tests check, and integration-tests/safety keeps these constants
+// equal to that package's. Which commands a create may name is the
+// driver's check (pkg/models FirecrackerCommandJSON, the KVM backend's
+// rules); BOOT's size bounds the rest.
 const (
 	// commandImage is cmd= for no container_command.
 	commandImage = "image"
 	// commandDomain starts the encoding (pkg/confidential CommandDomain).
-	commandDomain   = "aerolvm-argv/1"
-	maxCommandArgs  = 1024
-	maxCommandBytes = 12 << 10
+	commandDomain = "aerolvm-argv/1"
 )
 
 // commandEncoding is argv's canonical bytes: commandDomain, the number of
@@ -47,29 +47,21 @@ func commandText(argv []string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// checkCommand takes only a command the init can run as measured: at most
-// maxCommandArgs arguments and maxCommandBytes in all, a program name,
-// and no NUL byte (exec would end the argument there and run other bytes
-// than the ones measured).
+// checkCommand takes only a command the init can run as measured: a
+// program name, and no NUL byte (exec would end the argument there and
+// run other bytes than the ones measured). The texts are pkg/models'
+// (ErrContainerCommandNoProgram, ErrContainerCommandNUL).
 func checkCommand(argv []string) error {
 	if len(argv) == 0 {
 		return nil
 	}
-	if len(argv) > maxCommandArgs {
-		return fmt.Errorf("command: %d arguments, at most %d", len(argv), maxCommandArgs)
-	}
 	if argv[0] == "" {
-		return fmt.Errorf("command: the program's name is empty")
+		return errors.New("container_command[0] is empty; it names the program to run")
 	}
-	size := 0
-	for i, a := range argv {
+	for _, a := range argv {
 		if strings.IndexByte(a, 0) >= 0 {
-			return fmt.Errorf("command: argument %d holds a NUL byte", i)
+			return errors.New("container_command has a NUL byte, which no program argument can hold")
 		}
-		size += len(a)
-	}
-	if size > maxCommandBytes {
-		return fmt.Errorf("command: %d bytes, at most %d", size, maxCommandBytes)
 	}
 	return nil
 }

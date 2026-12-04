@@ -62,8 +62,11 @@ func TestTakeMainUser(t *testing.T) {
 	} {
 		var unset []string
 		got := takeMainUser(func(k string) string {
-			if k == mainUserEnv {
+			switch k {
+			case mainUserEnv:
 				return tc.val
+			case toolboxProfileEnv:
+				return profileSealed
 			}
 			return ""
 		}, func(k string) error { unset = append(unset, k); return nil })
@@ -72,6 +75,24 @@ func TestTakeMainUser(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got.cred, tc.cred) || (tc.err == "") != (got.err == nil) || (got.err != nil && !strings.Contains(got.err.Error(), tc.err)) {
 			t.Errorf("takeMainUser(%q) = %+v", tc.val, got)
+		}
+	}
+}
+
+// Off a confidential guest the name is not the measured init's, so the
+// agent neither reads nor removes it: every other runtime runs its program
+// as before, whatever an image's or a create's env says.
+func TestTakeMainUserOnlyFromTheMeasuredInit(t *testing.T) {
+	for _, val := range []string{"1000:1000", "root"} {
+		var unset []string
+		got := takeMainUser(func(k string) string {
+			if k == mainUserEnv {
+				return val
+			}
+			return ""
+		}, func(k string) error { unset = append(unset, k); return nil })
+		if got.cred != nil || got.err != nil || len(unset) != 0 {
+			t.Errorf("%q: takeMainUser = %+v, unset %v", val, got, unset)
 		}
 	}
 }
