@@ -329,6 +329,44 @@ pub struct CreateOptions {
     /// ([`Client::put_identity_role`](crate::Client::put_identity_role)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<IdentityOptions>,
+    /// Ask for a confidential sandbox: a Firecracker VM on an AWS Nitro
+    /// node set up for confidential work. `Some(ConfidentialOptions::default())`
+    /// takes any profile. The image must be named by digest, and plain
+    /// `env` is refused. Before the first such create, [`Client::create`](crate::Client::create)
+    /// checks once that the server knows this option, and fills in
+    /// `runtime = "firecracker-nitro"` when `runtime` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<ConfidentialOptions>,
+}
+
+/// What a confidential create asks for.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfidentialOptions {
+    /// `"sealed"` (the host can run nothing in the sandbox and read nothing
+    /// from it) or `"open"` (commands and files work as on any sandbox).
+    /// `None` takes either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// The confidential part of a sandbox, as `get` shows it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SandboxConfidential {
+    /// The profile of the node the sandbox runs on: `"sealed"` or `"open"`.
+    #[serde(default)]
+    pub profile: String,
+}
+
+/// The body of `GET /v1/confidential`, from [`Client::confidential_info`](crate::Client::confidential_info).
+/// It never names a node.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConfidentialInfo {
+    /// A node that can run a confidential sandbox is up now.
+    pub available: bool,
+    /// The profiles a create can ask for now, sorted.
+    #[serde(deserialize_with = "null_as_empty_strings")]
+    pub profiles: Vec<String>,
 }
 
 /// A cloud identity for a sandbox. The server signs a one-hour token whose
@@ -869,6 +907,9 @@ pub struct Sandbox {
     /// The sandbox's cloud identity, when it was created with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<SandboxIdentity>,
+    /// Set only for a confidential sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<SandboxConfidential>,
 }
 
 /// Status reasons: why a sandbox is in its current status
@@ -1989,7 +2030,8 @@ pub struct RuntimeFeatures {
     /// How a create can start warm: `"snapshot"`, `"parked"` or `"none"`.
     /// The operator decides whether a warm pool runs.
     pub warm_pool: String,
-    /// Memory is sealed from the host. No runtime offers this yet.
+    /// Memory is sealed from the host. True on the `firecracker-nitro` row
+    /// while a node runs confidential guests.
     pub confidential: bool,
 }
 

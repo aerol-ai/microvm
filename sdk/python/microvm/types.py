@@ -276,10 +276,41 @@ class CreateOptions(TypedDict, total=False):
     # A short-lived cloud identity token for the sandbox (AWS, GCP, Azure).
     # The role tag must be on your team's allow list (put_identity_role).
     identity: "IdentityOptions"
+    # Run the sandbox only on a node whose host cannot read the sandbox's
+    # memory (an AWS Nitro Enclave), or fail the create with
+    # MicroVMConfidentialUnavailableError. The runtime becomes
+    # "firecracker-nitro", the image must be named by its digest
+    # (repo@sha256:...), and plain env is refused. Before the first such
+    # create the SDK checks that the server knows this option.
+    confidential: "ConfidentialOptions"
     # Client-side only, never sent: the returned Sandbox deletes itself when
     # a with block around it ends (Sandbox.close). Off by default, so leaving
     # a block keeps the sandbox. destroyOnExit is accepted too.
     destroy_on_exit: bool
+
+
+class ConfidentialOptions(TypedDict, total=False):
+    """The ``confidential`` create option."""
+
+    # The profile the guest must run: "sealed" or "open". Leave it out to
+    # take any. A node runs one profile, set by its operator.
+    profile: Literal["sealed", "open"]
+
+
+class SandboxConfidential(TypedDict, total=False):
+    """A confidential sandbox's record, as ``get`` shows it."""
+
+    # The profile its guest runs.
+    profile: str
+
+
+class ConfidentialInfo(TypedDict):
+    """The result of :meth:`MicroVM.confidential_info`."""
+
+    # True when a create with ``confidential`` can be placed now.
+    available: bool
+    # The profiles a create can ask for now, sorted. Empty when none.
+    profiles: List[str]
 
 
 class IdentityOptions(TypedDict, total=False):
@@ -824,6 +855,8 @@ class SandboxData(TypedDict, total=False):
     gpus: GPUOptions
     # The sandbox's cloud identity, when it was created with one.
     identity: SandboxIdentity
+    # Set on a confidential sandbox: the profile its guest runs.
+    confidential: SandboxConfidential
 
 
 class NetworkUsage(TypedDict, total=False):
@@ -1262,7 +1295,8 @@ class RuntimeFeatures(TypedDict):
     # How a create can start warm: "snapshot" (a VM restored from a memory
     # snapshot), "parked" (a sandbox started ahead of time) or "none".
     warmPool: str
-    # Memory is sealed from the host. No runtime offers it yet.
+    # Memory is sealed from the host. True on the firecracker-nitro row while
+    # a node runs confidential guests.
     confidential: bool
 
 

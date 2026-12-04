@@ -205,6 +205,20 @@ var ErrPlacementUnsatisfiable = models.ErrPlacementUnsatisfiable
 // retryable 503 that succeeds once the server tier is upgraded.
 var ErrPlacementRulesUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot apply placement rules yet", ErrNoPlacementTarget)
 
+// ErrConfidentialUnavailable is a confidential create (the create's
+// confidential field) that no live worker can take: none runs confidential
+// guests on a build that takes the field, or none runs the profile asked
+// for. Like ErrPlacementUnsatisfiable it is NOT an ErrNoPlacementTarget:
+// the API answers 409 confidential_unavailable, and the create never falls
+// back to an ordinary node.
+var ErrConfidentialUnavailable = models.ErrConfidentialUnavailable
+
+// ErrConfidentialPlacementUnsupported is a confidential create that reached
+// a control plane too old to filter on it (it answered without saying it
+// checked). The agent fails closed, as for ErrPlacementRulesUnsupported: a
+// retryable 503 that succeeds once the server tier is upgraded.
+var ErrConfidentialPlacementUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot place confidential sandboxes yet", ErrNoPlacementTarget)
+
 // ErrInvalidTopology is returned when the live cluster shape violates a
 // production topology invariant. API layers translate this to 503 so clients
 // retry after the operator fixes membership instead of treating it as a

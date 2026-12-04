@@ -297,6 +297,21 @@ type IdentityOptions = models.IdentityRequest
 // where the token is. It never carries the token.
 type SandboxIdentity = models.SandboxIdentity
 
+// ConfidentialOptions is CreateSandboxOptions.Confidential: run the sandbox
+// only on a node the host cannot read into (AWS Nitro), or fail the create.
+// Profile ("sealed" or "open") is optional; empty takes any. The runtime
+// becomes firecracker-nitro, the image must be named by its digest
+// (repo@sha256:...), and plain Env is refused.
+type ConfidentialOptions = models.ConfidentialRequest
+
+// SandboxConfidential is Sandbox.Confidential: the profile a confidential
+// sandbox runs. Nil for any other sandbox.
+type SandboxConfidential = models.SandboxConfidential
+
+// ConfidentialInfo is what Client.ConfidentialInfo returns: whether a
+// confidential create can be placed now, and the profiles it can ask for.
+type ConfidentialInfo = models.ConfidentialInfo
+
 // IdentityRole is one role tag on a team's identity allow list.
 type IdentityRole = models.IdentityRole
 

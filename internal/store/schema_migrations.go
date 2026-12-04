@@ -133,6 +133,18 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 17: what a confidential sandbox's create got (models.Sandbox.
+	// Confidential, as JSON: its guest's profile). Stored because a node's
+	// settings can change after the create. An added column only: the
+	// previous release never reads it, and its default "" is what an older
+	// row means (not recorded). Safe at open, no backfill.
+	{number: 17, name: "sandbox_confidential", n1Safe: true, applyTx: func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `ALTER TABLE sandboxes ADD COLUMN confidential_json TEXT NOT NULL DEFAULT '';`)
+		if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
+		return nil
+	}},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

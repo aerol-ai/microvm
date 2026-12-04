@@ -21,11 +21,31 @@ import (
 // operator changes a node, so a few seconds of lag costs nothing.
 const runtimeOffersTTL = 5 * time.Second
 
+// fleetOffers is what the nodes that take sandboxes offer now, read in one
+// pass over them: runtime names, and confidential guests.
+type fleetOffers struct {
+	// runtimes counts, per runtime name, the nodes that offer it.
+	runtimes map[string]int
+	// confidentialNodes counts the nodes whose Firecracker guests are
+	// confidential (capacity.Snapshot.ConfidentialGuests).
+	confidentialNodes int
+	// profiles holds the profile of each such node on a build that takes
+	// the create's confidential field (Snapshot.ConfidentialProfile): the
+	// nodes a confidential create can be placed on.
+	profiles []string
+}
+
+// clone is a copy no caller can change the cache through.
+func (o fleetOffers) clone() fleetOffers {
+	return fleetOffers{runtimes: maps.Clone(o.runtimes), confidentialNodes: o.confidentialNodes, profiles: slices.Clone(o.profiles)}
+}
+
 // runtimeOffersCache holds the last cluster answer and makes concurrent
 // misses share one Members() read.
 type runtimeOffersCache struct {
 	mu      sync.Mutex
-	offers  map[string]int
+	offers  fleetOffers
+	loaded  bool
 	expires time.Time
 	group   singleflight.Group
 	// now is the clock; nil is time.Now. Tests set it.
@@ -39,20 +59,20 @@ func (c *runtimeOffersCache) clock() time.Time {
 	return time.Now()
 }
 
-func (c *runtimeOffersCache) fresh() (map[string]int, bool) {
+func (c *runtimeOffersCache) fresh() (fleetOffers, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.offers == nil || !c.clock().Before(c.expires) {
-		return nil, false
+	if !c.loaded || !c.clock().Before(c.expires) {
+		return fleetOffers{}, false
 	}
 	return c.offers, true
 }
 
 // get returns the cached offers or loads them once for every waiting caller.
 // The result is a copy: one caller cannot change what the next one reads.
-func (c *runtimeOffersCache) get(load func() map[string]int) map[string]int {
+func (c *runtimeOffersCache) get(load func() fleetOffers) fleetOffers {
 	if offers, ok := c.fresh(); ok {
-		return maps.Clone(offers)
+		return offers.clone()
 	}
 	v, _, _ := c.group.Do("offers", func() (any, error) {
 		if offers, ok := c.fresh(); ok {
@@ -60,11 +80,11 @@ func (c *runtimeOffersCache) get(load func() map[string]int) map[string]int {
 		}
 		offers := load()
 		c.mu.Lock()
-		c.offers, c.expires = offers, c.clock().Add(runtimeOffersTTL)
+		c.offers, c.loaded, c.expires = offers, true, c.clock().Add(runtimeOffersTTL)
 		c.mu.Unlock()
 		return offers, nil
 	})
-	return maps.Clone(v.(map[string]int))
+	return v.(fleetOffers).clone()
 }
 
 // RuntimeOffers reports, per runtime name, how many nodes offer it now: the
@@ -74,14 +94,40 @@ func (c *runtimeOffersCache) get(load func() map[string]int) map[string]int {
 // the members' last capacity heartbeats. Read-only; safe to call any number
 // of times.
 func (s *Service) RuntimeOffers() map[string]int {
+	return s.offers().runtimes
+}
+
+// ListRuntimes is the body of GET /v1/runtimes: the runtime table joined
+// with RuntimeOffers, and firecracker-nitro marked confidential while some
+// node runs confidential guests. withNodes adds the node counts (fleet
+// admins). Reads what RuntimeOffers reads, once.
+func (s *Service) ListRuntimes(withNodes bool) models.ListRuntimesResponse {
+	offers := s.offers()
+	out := models.ListRuntimes(offers.runtimes, withNodes)
+	out.MarkConfidential(offers.confidentialNodes > 0)
+	return out
+}
+
+// ConfidentialInfo is the body of GET /v1/confidential: whether a create
+// with the confidential field can be placed now, and the profiles it can
+// ask for. It reads what RuntimeOffers reads (a cluster node: the members'
+// last heartbeats, at most once per runtimeOffersTTL) and names no node.
+// Read-only.
+func (s *Service) ConfidentialInfo() models.ConfidentialInfo {
+	return models.NewConfidentialInfo(s.offers().profiles)
+}
+
+// offers is what the nodes that take sandboxes offer now: this node's own
+// on a single node, the members' on a cluster node.
+func (s *Service) offers() fleetOffers {
 	if !s.ClusterEnabled() {
-		return s.localRuntimeOffers()
+		return s.localOffers()
 	}
 	c := s.Cluster()
 	if c == nil {
-		return s.localRuntimeOffers()
+		return s.localOffers()
 	}
-	return s.runtimeOffers.get(func() map[string]int { return clusterRuntimeOffers(c) })
+	return s.runtimeOffers.get(func() fleetOffers { return clusterOffers(c) })
 }
 
 // ExplainRuntimeRefusal names the runtimes this deployment offers on a
@@ -112,20 +158,24 @@ func (s *Service) ExplainRuntimeRefusal(runtime string, err error) error {
 	return &models.RuntimeNotOfferedError{Runtime: runtime, Offered: offered, Err: err}
 }
 
-// localRuntimeOffers is a single node's offers: what its admitter admits.
-// No admitter (tests) offers nothing.
-func (s *Service) localRuntimeOffers() map[string]int {
-	offers := map[string]int{}
-	if s.admitter == nil {
-		return offers
+// localOffers is a single node's offers: what its admitter admits, and its
+// own Firecracker driver for confidential guests. No admitter (tests)
+// offers no runtime.
+func (s *Service) localOffers() fleetOffers {
+	offers := fleetOffers{runtimes: map[string]int{}}
+	if s.admitter != nil {
+		for _, name := range s.admitter.SupportedRuntimes() {
+			offers.runtimes[name] = 1
+		}
 	}
-	for _, name := range s.admitter.SupportedRuntimes() {
-		offers[name] = 1
+	if profile, ok := s.confidentialProfile(); ok {
+		offers.confidentialNodes = 1
+		offers.profiles = []string{profile}
 	}
 	return offers
 }
 
-// clusterRuntimeOffers counts, per runtime name, the members a create could
+// clusterOffers counts, per runtime name, the members a create could
 // be placed on now as far as the runtime goes: the static checks placement
 // makes before it looks at free room (placementFilter.scan in
 // internal/cluster). A member that is full still counts: it offers the
@@ -134,13 +184,17 @@ func (s *Service) localRuntimeOffers() map[string]int {
 // The drained set is read once, and only from a client that holds it in one
 // read (cluster.DrainedNodesReader). Asking IsNodeDrained per member would
 // be one control-plane call per member on a worker.
-func clusterRuntimeOffers(c cluster.Client) map[string]int {
+//
+// The same pass reads each member's confidential guests: placement sends a
+// confidential create only to a member that reports a profile, so only
+// those make it available.
+func clusterOffers(c cluster.Client) fleetOffers {
 	var drained map[string]bool
 	if reader, ok := c.(cluster.DrainedNodesReader); ok {
 		drained = reader.DrainedNodes()
 	}
 	denied, _ := c.(cluster.DeniedNodeChecker)
-	offers := map[string]int{}
+	offers := fleetOffers{runtimes: map[string]int{}}
 	for _, m := range c.Members() {
 		if !memberTakesSandboxes(m) || drained[m.NodeID] || (denied != nil && denied.IsNodeDenied(m.NodeID)) {
 			continue
@@ -151,7 +205,13 @@ func clusterRuntimeOffers(c cluster.Client) map[string]int {
 				continue
 			}
 			seen[name] = true
-			offers[name]++
+			offers.runtimes[name]++
+		}
+		if m.Capacity.ConfidentialGuests {
+			offers.confidentialNodes++
+			if p := m.Capacity.ConfidentialProfile; p != "" {
+				offers.profiles = append(offers.profiles, p)
+			}
 		}
 	}
 	return offers

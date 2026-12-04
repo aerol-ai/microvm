@@ -313,8 +313,9 @@ func kmsPCRsFixture(t *testing.T) (string, string) {
 
 // checkKMSUpCalls checks a dry run of up: the calls in order, the bucket
 // open to reads of .well-known/* only, the links, the provider, the trust
-// policy and the key policy, whose PCR19 is computed here.
-func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
+// policy and the key policy, whose PCR19 is computed here and whose PCR17
+// is profile's (sealed for spb.sh, open for spb-move.sh's test key).
+func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 	t.Helper()
 	calls := dryCalls(t, out)
 	bucket := "aerol-itest-issuer-" + run
@@ -419,16 +420,20 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 	if err != nil {
 		t.Fatalf("pkg/confidential refuses the run's settings: %v", err)
 	}
-	pcr17 := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, confidential.ProfileSealed))
-	if pcr17 != kmsSealedPCR17 {
-		t.Fatalf("the sealed profile's PCR17 is %s, want %s", pcr17, kmsSealedPCR17)
+	if sealed := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, confidential.ProfileSealed)); sealed != kmsSealedPCR17 {
+		t.Fatalf("the sealed profile's PCR17 is %s, want %s", sealed, kmsSealedPCR17)
 	}
+	if !confidential.KnownProfile(profile) {
+		t.Fatalf("profile %q", profile)
+	}
+	pcr17 := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, profile))
+	name := strings.ToUpper(profile[:1]) + profile[1:]
 	pcr19 := confidential.MeasuredPCRHex(k.Text())
 	kpol := jsonField(t, kp, "Policy")
 	wantKP := map[string]any{"Version": "2012-10-17", "Statement": []any{
 		map[string]any{"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": map[string]any{"AWS": "arn:aws:iam::" + kmsDryAccount + ":root"},
 			"Action": "kms:*", "Resource": "*"},
-		map[string]any{"Sid": "AttestedSealedGuestDiskKey", "Effect": "Allow", "Principal": map[string]any{"AWS": roleARN},
+		map[string]any{"Sid": "Attested" + name + "GuestDiskKey", "Effect": "Allow", "Principal": map[string]any{"AWS": roleARN},
 			"Action": []any{"kms:GenerateDataKey", "kms:Decrypt"}, "Resource": "*",
 			"Condition": map[string]any{
 				"StringEqualsIgnoreCase": map[string]any{
@@ -455,8 +460,9 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 			"Resource":  "*",
 			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}},
 		// ...an open guest: its host can run commands in it and read the
-		// key, so a grant of its own must not reach one either...
-		map[string]any{"Sid": "NoKeyMaterialUnlessSealed", "Effect": "Deny", "Principal": "*",
+		// key, so a grant of its own must not reach one either (with
+		// profile open, a guest of any other profile)...
+		map[string]any{"Sid": "NoKeyMaterialUnless" + name, "Effect": "Deny", "Principal": "*",
 			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
 			"Resource":  "*",
 			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR17": pcr17}}},
@@ -490,8 +496,8 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0 string) {
 }
 
 // checkKMSEnv checks the kms.env up wrote: mode 0600 and the values the
-// step reads, PCR19 the key policy's.
-func checkKMSEnv(t *testing.T, path, run string) {
+// step reads, PCR19 the key policy's and PROFILE the one it pins.
+func checkKMSEnv(t *testing.T, path, run, profile string) {
 	t.Helper()
 	st, err := os.Stat(path)
 	if err != nil {
@@ -510,7 +516,7 @@ func checkKMSEnv(t *testing.T, path, run string) {
 	roleARN := "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-" + run
 	k, _ := confidential.NewKMS(roleARN, kmsDryKeyARN, issuer)
 	want := map[string]string{"KEY_ARN": kmsDryKeyARN, "ROLE_ARN": roleARN, "ISSUER": issuer, "REGION": "us-east-1",
-		"PCR19": confidential.MeasuredPCRHex(k.Text())}
+		"PCR19": confidential.MeasuredPCRHex(k.Text()), "PROFILE": profile}
 	for name, v := range want {
 		if env[name] != v {
 			t.Errorf("kms.env %s=%q, want %q", name, env[name], v)
@@ -524,17 +530,41 @@ func checkKMSEnv(t *testing.T, path, run string) {
 }
 
 // TestM2KMSAWSDryRunUp: up's dry run imports no boto3, prints every call
-// with the exact policies, and writes kms.env.
+// with the exact policies, and writes kms.env: the sealed profile by
+// default, the open one with --profile open (spb-move.sh), and no other.
 func TestM2KMSAWSDryRunUp(t *testing.T) {
 	needTools(t, "python3")
 	pcrs, pcr0 := kmsPCRsFixture(t)
-	envPath := filepath.Join(t.TempDir(), "kms", "kms.env")
-	out, code, _ := runKMSAWS(t, "dry", "--dry-run", "up", "--run", "m2t-kms", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath)
-	if code != 0 {
-		t.Fatalf("up --dry-run: exit %d\n%s", code, out)
+	for _, c := range []struct {
+		args    []string
+		profile string
+	}{
+		{nil, confidential.ProfileSealed},
+		{[]string{"--profile", "sealed"}, confidential.ProfileSealed},
+		{[]string{"--profile", "open"}, confidential.ProfileOpen},
+	} {
+		envPath := filepath.Join(t.TempDir(), "kms", "kms.env")
+		args := append([]string{"--dry-run", "up", "--run", "m2t-kms", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath}, c.args...)
+		out, code, _ := runKMSAWS(t, "dry", args...)
+		if code != 0 {
+			t.Fatalf("up --dry-run %v: exit %d\n%s", c.args, code, out)
+		}
+		checkKMSUpCalls(t, out, "m2t-kms", pcr0, c.profile)
+		checkKMSEnv(t, envPath, "m2t-kms", c.profile)
 	}
-	checkKMSUpCalls(t, out, "m2t-kms", pcr0)
-	checkKMSEnv(t, envPath, "m2t-kms")
+	// Refused before any call: a profile that is not sealed or open, and
+	// any --profile with the sealed env spike's keys, which pin none.
+	for _, bad := range [][]string{{"--profile", "debug"}, {"--keys", "ecdh-spike", "--profile", "open"}, {"--keys", "ecdh-spike", "--profile", "sealed"}} {
+		envPath := filepath.Join(t.TempDir(), "kms", "kms.env")
+		args := append([]string{"--dry-run", "up", "--run", "m2t-kms", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath}, bad...)
+		out, code, _ := runKMSAWS(t, "dry", args...)
+		if code != 2 || strings.Contains(out, "dry-run: sts.") {
+			t.Errorf("%v: exit %d, want 2 before any call\n%s", bad, code, out)
+		}
+		if _, err := os.Stat(envPath); err == nil {
+			t.Errorf("%v wrote %s", bad, envPath)
+		}
+	}
 }
 
 // TestM2KMSAWSDryRunDown: down's dry run removes exactly the run's pieces:
@@ -705,10 +735,11 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 	if code != 0 || calls != "" {
 		t.Fatalf("spb.sh --dry-run: exit %d, aws calls %q\n%s", code, calls, out)
 	}
-	checkKMSUpCalls(t, out, "m2t-kms", g.pcrs["PCR0"])
+	checkKMSUpCalls(t, out, "m2t-kms", g.pcrs["PCR0"], confidential.ProfileSealed)
 	sd := filepath.Join(state, "m2t-kms")
-	checkKMSEnv(t, filepath.Join(sd, "kms", "kms.env"), "m2t-kms")
-	order := []string{"COST planned", "dry-run: kms.put_key_policy", "--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(",
+	checkKMSEnv(t, filepath.Join(sd, "kms", "kms.env"), "m2t-kms", confidential.ProfileSealed)
+	// The cost counts the KMS key AWS keeps 7 days after down.
+	order := []string{"COST planned", "kms-key $0.25); ceiling", "dry-run: kms.put_key_policy", "--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(",
 		"dry-run: aws ec2 terminate-instances", "dry-run: kms.schedule_key_deletion", "dry-run: s3.delete_bucket", "leak check"}
 	last := -1
 	for _, w := range order {
@@ -1138,13 +1169,13 @@ func TestM2SPBKMSNeedsBoto3(t *testing.T) {
 	}
 }
 
-// TestM2KMSKitCompiles: the KMS steps' kit files are valid Python (compiled
-// in memory, no .pyc written).
+// TestM2KMSKitCompiles: the KMS steps' kit files (spb_move.py and
+// spb_ecdh.py too) are valid Python (compiled in memory, no .pyc written).
 func TestM2KMSKitCompiles(t *testing.T) {
 	needTools(t, "python3")
 	out, err := exec.Command("python3", "-I", "-B", "-c", "import sys; [compile(open(f).read(), f, 'exec') for f in sys.argv[1:]]",
 		k8sFile(t, "m2", "spb_kms.py"), k8sFile(t, "m2", "spb_kms_aws.py"), k8sFile(t, "m2", "spb.py"),
-		k8sFile(t, "m2", "spb_ecdh.py")).CombinedOutput()
+		k8sFile(t, "m2", "spb_move.py"), k8sFile(t, "m2", "spb_ecdh.py")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
