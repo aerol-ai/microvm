@@ -87,6 +87,9 @@ from .types import (
     IdentityRoleOptions,
     ListIdentityRolesOptions,
     SandboxIdentity,
+    ConfidentialInfo,
+    ConfidentialOptions,
+    SandboxConfidential,
     EgressRule,
     ListEgressProfilesOptions,
     WarmPool,
@@ -475,8 +478,27 @@ _HTTP_ERROR_CLASSES: Dict[int, type] = {
 }
 
 
+class MicroVMConfidentialUnavailableError(MicroVMConflictError):
+    """HTTP 409 ``confidential_unavailable``: a create with ``confidential``
+    that no node can run now. None runs confidential sandboxes, or none runs
+    the profile asked for; the message says which. It is a
+    :class:`MicroVMConflictError`, so code that catches that still does."""
+
+
+class MicroVMConfidentialUnsupportedError(MicroVMError):
+    """The server is too old to know the ``confidential`` create option (it
+    has no ``GET /v1/confidential``). Such a server would drop the option and
+    make an ordinary sandbox, so the SDK does not send the create. Upgrade
+    sandboxd first."""
+
+    def __init__(self) -> None:
+        super().__init__("this server does not support confidential sandboxes; upgrade sandboxd before you ask for one")
+
+
 def _new_http_error(status_code: int, message: str, **fields: Any) -> MicroVMHTTPError:
-    """The most specific MicroVMHTTPError subclass for a status."""
+    """The most specific MicroVMHTTPError subclass for a status and code."""
+    if status_code == 409 and fields.get("code") == "confidential_unavailable":
+        return MicroVMConfidentialUnavailableError(status_code, message, **fields)
     return _HTTP_ERROR_CLASSES.get(status_code, MicroVMHTTPError)(status_code, message, **fields)
 
 
@@ -1047,6 +1069,12 @@ class _SandboxBase:
         sandbox moved to another node keeps its value; a gVisor sandbox
         moved with its memory reports how it was rebuilt."""
         return self._data.get("warm")
+
+    @property
+    def confidential(self) -> Optional[SandboxConfidential]:
+        """The profile of a confidential sandbox, such as
+        ``{"profile": "sealed"}``. None for every other sandbox."""
+        return self._data.get("confidential")
 
     def __getattr__(self, name: str) -> Any:
         if name in self._data:
@@ -1634,6 +1662,8 @@ class _MicroVMCore:
         resolved_options: Dict[str, Any] = {**(options or {}), **fields}
         # Client-side only: _to_api_create_options never sends it.
         destroy_on_exit = bool(_first_of(resolved_options, "destroy_on_exit", "destroyOnExit"))
+        if _first_of(resolved_options, "confidential") is not None:
+            yield from self._op_prepare_confidential_create(resolved_options)
         resolved_options["image"] = (yield from self._op_resolve_image(_first_of(resolved_options, "image")))
         # One key per call, sent unchanged on each of its automatic retries: a
         # create retried after a timeout gets back the sandbox the first
@@ -2214,6 +2244,35 @@ class _MicroVMCore:
         payload = (yield _io("_do_json", "GET", self._versioned("/runtimes"), None)) or {}
         runtimes = payload.get("runtimes") if isinstance(payload, dict) else None
         return [_from_api_runtime(r) for r in runtimes or [] if isinstance(r, dict)]
+
+    def _op_confidential_info(self):
+        # A read that changes nothing, so the transport's retries are safe.
+        payload = (yield _io("_do_json", "GET", self._versioned("/confidential"), None)) or {}
+        if not isinstance(payload, dict):
+            payload = {}
+        info: ConfidentialInfo = {
+            "available": payload.get("available") is True,
+            "profiles": [str(p) for p in payload.get("profiles") or []],
+        }
+        return info
+
+    def _op_prepare_confidential_create(self, options: Dict[str, Any]):
+        # Runs before a create with ``confidential``. The first time, it asks
+        # the server whether it knows the option: an older server ignores
+        # unknown fields, so it would make an ordinary sandbox. A 404 stops
+        # the create. A yes is kept on this client; a no is not, so an
+        # upgraded server is asked again. It also names the runtime when the
+        # caller did not, so a node that drops the option still gets a create
+        # it can only run on firecracker-nitro. ``options`` is this call's own
+        # dict, so the caller's is not changed.
+        if not getattr(self, "_confidential_supported", False):
+            try:
+                yield from self._op_confidential_info()
+            except MicroVMNotFoundError:
+                raise MicroVMConfidentialUnsupportedError() from None
+            self._confidential_supported = True
+        if not _first_of(options, "runtime"):
+            options["runtime"] = "firecracker-nitro"
 
     def _op_exec(self, sandbox_id: str, request: ExecRequest):
         # Not idempotent: a re-sent POST runs the user's command again, so a
@@ -3454,6 +3513,15 @@ class MicroVM(_MicroVMCore):
         return self._run(self._op_whoami())
 
     @_timed
+    def confidential_info(self, *, timeout: Optional[float] = None) -> ConfidentialInfo:
+        """Whether a create with ``confidential`` can be placed now
+        (``available``) and which profiles it can ask for. Any caller that
+        can read sandboxes may ask. It is a read, so a retry is safe, and it
+        never names a node. :meth:`create` calls it by itself once, before
+        the first confidential create."""
+        return self._run(self._op_confidential_info())
+
+    @_timed
     def exec(self, sandbox_id: str, request: ExecRequest, *, timeout: Optional[float] = None) -> ExecResult:
         return self._run(self._op_exec(sandbox_id, request))
 
@@ -4483,6 +4551,7 @@ def _append_query_param(path: str, key: str, value: str) -> str:
 
 def _to_api_create_options(options: CreateOptions) -> Dict[str, Any]:
     identity = _first_of(options, "identity")
+    confidential = _first_of(options, "confidential")
     lifecycle = _first_of(options, "lifecycle")
     failover = _first_of(options, "failover")
     placement = _first_of(options, "placement")
@@ -4525,8 +4594,14 @@ def _to_api_create_options(options: CreateOptions) -> Dict[str, Any]:
             "gpus": _to_api_gpus(gpus) if isinstance(gpus, dict) else None,
             "template_id": _first_of(options, "templateId", "template_id"),
             "identity": _to_api_identity(identity) if isinstance(identity, dict) else None,
+            "confidential": _to_api_confidential(confidential) if isinstance(confidential, dict) else None,
         }
     )
+
+
+def _to_api_confidential(confidential: ConfidentialOptions) -> Dict[str, Any]:
+    # An empty object is sent as is: it asks for any profile.
+    return _compact({"profile": _first_of(confidential, "profile")})
 
 
 def _to_api_identity(identity: IdentityOptions) -> Dict[str, Any]:
@@ -5238,6 +5313,9 @@ def _from_api_sandbox(sandbox: Dict[str, Any]) -> SandboxData:
     identity = _first_of(sandbox, "identity")
     if isinstance(identity, dict):
         result["identity"] = _from_api_sandbox_identity(identity)
+    confidential = _first_of(sandbox, "confidential")
+    if isinstance(confidential, dict):
+        result["confidential"] = {"profile": str(confidential.get("profile") or "")}
     module_ref = _first_of(sandbox, "module_ref", "moduleRef")
     if module_ref not in (None, ""):
         result["module_ref"] = str(module_ref)
