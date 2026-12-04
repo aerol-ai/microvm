@@ -26,6 +26,11 @@ The worker pod passes Pod Security restricted: label this namespace for it
 pod-security.kubernetes.io/enforce=baseline.
 {{- end }}
 
+Check the install against the security evidence pack (EVIDENCE.md in this
+chart, section 12):
+
+   aerolvm k8s verify --namespace {{ .Release.Namespace }} --release {{ .Release.Name }}
+
 
 Sandbox traffic goes through the egress gateway (the worker pod's egress
 container): each sandbox pod uses it as its proxy and its DNS server, and
@@ -57,7 +62,9 @@ years: upgrade the release before then. Its CA is kept in Secret
 {{- end }}
 
 Upgrading: a chart upgrade never restarts the worker pod. To move sandboxd
-to a new image, change both its containers in place (the egress gateway is
+to a new image, pull it onto the worker's machine first (the docs page "Pod
+mode", Upgrades, has a pod that does it), so sandboxd is down for its restart
+alone. Then change both its containers in place (the egress gateway is
 sandboxd's image too); they restart, sandboxd with its database, and the
 sandbox pods keep running:
 
@@ -181,8 +188,10 @@ reach no server still in enterprise mode.
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 
 Health: every AerolNode says Serving; a worker that says Failed names the
-machine check it failed. aerolvm k8s verify checks the default install's
-layout (a privileged worker namespace), so it does not cover pod mode yet.
+machine check it failed. Check the install against the security evidence pack
+(EVIDENCE.md in this chart, section 12 for pod mode):
+
+   aerolvm k8s verify --namespace {{ .Release.Namespace }} --worker-namespace {{ .Values.cluster.workerNamespace }} --release {{ .Release.Name }} --cluster {{ .Values.cluster.name }}
 
 This namespace and {{ .Values.cluster.workerNamespace }} must enforce restricted Pod Security
 (pod-security.kubernetes.io/enforce=restricted): no AerolVM pod runs

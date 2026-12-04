@@ -189,6 +189,32 @@ func TestWireKubepod(t *testing.T) {
 		}
 	})
 
+	t.Run("sandbox pods: where they run and the toolbox image", func(t *testing.T) {
+		got := withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
+		cfg := podModeConfig(t)
+		secs := int64(30)
+		cfg.Kubepod.SandboxNodeSelector = map[string]string{"aerolvm.io/pool": "sandboxes"}
+		cfg.Kubepod.SandboxTolerations = []config.KubepodToleration{{Key: "aerolvm.io/sandboxes", Operator: "Exists", Effect: "NoExecute", TolerationSeconds: &secs}}
+		cfg.Kubepod.ToolboxImageConfigured = "ghcr.io/aerol-ai/aerolvm:v0.7.6"
+		var logs strings.Builder
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		if _, err := wireKubepod(ctx, cfg, slog.New(slog.NewTextHandler(&logs, nil)), newTestServiceForWiring(t, cfg), nil); err != nil {
+			t.Fatal(err)
+		}
+		want := []kubepod.Toleration{{Key: "aerolvm.io/sandboxes", Operator: "Exists", Effect: "NoExecute", TolerationSeconds: &secs}}
+		if got.NodeSelector["aerolvm.io/pool"] != "sandboxes" || len(got.Tolerations) != 1 || got.Tolerations[0].Key != want[0].Key ||
+			*got.Tolerations[0].TolerationSeconds != 30 {
+			t.Fatalf("driver placement = %+v %+v", got.NodeSelector, got.Tolerations)
+		}
+		if !strings.Contains(logs.String(), "configured=ghcr.io/aerol-ai/aerolvm:v0.7.6") {
+			t.Fatalf("no line says the toolbox image follows the worker:\n%s", logs.String())
+		}
+		if kubepodTolerations(nil) != nil {
+			t.Fatal("no tolerations must stay nil")
+		}
+	})
+
 	t.Run("no egress gateway: none in the driver", func(t *testing.T) {
 		got := withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
 		cfg := podModeConfig(t)

@@ -1740,6 +1740,47 @@ gVisor as a RuntimeClass, the full create, exec, files, egress and warm-pool
 proof. Live: EKS Auto Mode with `isolated-sandbox`, and the N1 benchmark for
 the numbers in 6.4.
 
+### 6.6 What PR 12 added (2026-12-04)
+
+Writing the pod mode page (PR 11) turned up gaps in pod mode itself. PR 12
+closes them in one PR:
+
+- **Links.** A pod-mode sandbox takes calls only from its own worker, and
+  pod mode runs no HTTPS edge, so a link can never reach it. A port expose
+  now answers `501 sandbox_links_unavailable` and changes nothing (before:
+  `200`, a dead link, and the sandbox made public). The facades follow: the
+  Daytona preview link answers 501, and an E2B create with `mcp` fails with
+  501 and rolls back. A failover recreate skips a stored port instead of
+  failing.
+- **Egress refusal text.** On a worker whose NetworkPolicy is not marked
+  enforced, a request for egress rules names the pod-mode settings to set,
+  not the host firewall's text.
+- **The toolbox image follows the release.** With `podMode.toolbox.image`
+  empty, new sandbox pods get the running release's toolboxd after an
+  upgrade. A sandbox with another version is counted and logged once.
+- **Pull before the upgrade swap.** The operator pulls the new agent image
+  onto the machine with a short-lived pod before it restarts the worker, so
+  the worker is down only for its restart, not for the download. A pull
+  that fails or runs past 10 minutes holds the swap (event
+  `PrePullFailing`). A kubelet that refuses the pull pod, as on a full
+  machine, is tried 3 times; then the swap goes on without it (event
+  `PrePullSkipped`). The worker pod owns the pull pod, and both go with the
+  node.
+- **Sandbox pod node pools.** `podMode.sandboxPods` sets a nodeSelector and
+  tolerations for sandbox pods.
+- **Karpenter.** Every sandbox pod carries `karpenter.sh/do-not-disrupt:
+  "true"`, so a consolidation does not end a running sandbox.
+- **The egress operator file in the chart.** `podMode.egressOperatorFile`
+  mounts the operator's egress file in sandboxd and the egress gateway, so
+  private hosts in an internal zone can be reached.
+- **Verify.** `aerolvm k8s verify` checks a pod-mode install against pod
+  mode's own walls (six checks): Pod Security on the worker and sandbox
+  namespaces, the worker's rights, the sandbox pods' NetworkPolicy, each
+  worker's own egress gateway, and the RuntimeClasses with the admission
+  policy that requires one. Two checks still read text rather than ask the
+  cluster (the RuntimeClass name in the policy, and the cluster-mode
+  gateway path); they are in `TODOS.md`.
+
 ---
 
 ## 7. Order of work

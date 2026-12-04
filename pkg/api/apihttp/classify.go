@@ -235,6 +235,10 @@ func Classify(err error) Classification {
 	// without it, F13): the node's configuration again, logged once at boot.
 	case errors.Is(err, mounts.ErrMountsUnavailable):
 		return Classification{Status: http.StatusNotImplemented, Code: models.ErrorCodeMountsUnavailable, Message: err.Error()}
+	// An expose_port no link could serve (a pod-mode sandbox). It also
+	// matches ErrRuntimeNotImplemented, so it comes first to keep its code.
+	case errors.Is(err, service.ErrPodLinksUnsupported):
+		return Classification{Status: http.StatusNotImplemented, Code: models.ErrorCodeSandboxLinksUnavailable, Message: err.Error()}
 
 	// The node cannot keep IPv6 off its sandbox networks right now. The
 	// cause (a netlink error) is for the node's log, not the caller.

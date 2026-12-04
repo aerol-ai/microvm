@@ -80,10 +80,13 @@ const (
 	k8sRuleProbe         = "a <runtime> sandbox cannot reach the worker, another pod or the Kubernetes API"
 )
 
-// k8sVerifyRules is every rule, in the order verify reports them.
+// k8sVerifyRules is every rule, in the order verify reports them. The
+// pod-mode rules (k8s_podmode.go) take the place of the worker namespace's
+// privileged label and the worker egress policy in a pod-mode install.
 var k8sVerifyRules = []string{
 	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode,
-	k8sRuleWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
+	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
+	k8sRuleGatewayPolicy, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
 	k8sLinksPassthrough, k8sRuleProbe,
 }
 
@@ -136,6 +139,9 @@ type k8sVerifyOptions struct {
 	release, cluster string
 	probeImage       string
 	probeRuntimes    []string
+	// probeRuntimesSet is a --probe-runtimes given on purpose: without it,
+	// a pod-mode install is probed with the runtimes it offers.
+	probeRuntimesSet bool
 	skipSignatures   bool
 }
 
@@ -152,6 +158,7 @@ type k8sPod struct {
 	} `json:"metadata"`
 	Spec struct {
 		NodeName                     string `json:"nodeName"`
+		ServiceAccountName           string `json:"serviceAccountName"`
 		AutomountServiceAccountToken *bool  `json:"automountServiceAccountToken"`
 		Volumes                      []struct {
 			Name     string `json:"name"`
@@ -227,6 +234,9 @@ func (p k8sPod) k8sSplitCgroupView(volume, path string) bool {
 // k8sPrivilegeMode is the worker pod's privilege mode: its agent's
 // SB_PRIVILEGE_MODE, and single without one (D5).
 func (p k8sPod) k8sPrivilegeMode() string {
+	if p.podMode() {
+		return "pod"
+	}
 	for _, c := range p.Spec.Containers {
 		if c.Name != "agent" {
 			continue
@@ -443,11 +453,20 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 		return []k8sCheck{{Name: found, Result: k8sFail, Detail: err.Error()}}
 	}
 	checks := []k8sCheck{{Name: found, Result: k8sPass, Detail: strconv.Itoa(len(pods)) + " pod(s)"}}
+	pm := k8sPodModeOf(pods)
+	if pm != nil && !o.probeRuntimesSet {
+		// A pod-mode install offers the runtimes it has RuntimeClasses for.
+		o.probeRuntimes = pm.runtimes
+	}
 	checks = append(checks, k8sImagesSigned(ctx, env, pods, o.skipSignatures))
 	checks = append(checks, k8sNoHostMounts(pods), k8sNoAPIRights(pods, o.namespace), k8sNoDNSToken(pods))
 	checks = append(checks, k8sPrivileged(pods, o.workerNamespace), k8sPrivilegeModes(pods))
-	checks = append(checks, k8sPodSecurity(ctx, env, o)...)
-	checks = append(checks, k8sEgressPolicy(ctx, env, pods))
+	checks = append(checks, k8sPodSecurity(ctx, env, o, pm)...)
+	if pm == nil {
+		checks = append(checks, k8sEgressPolicy(ctx, env, pods))
+	} else {
+		checks = append(checks, k8sPodModeChecks(ctx, env, o, pm)...)
+	}
 	if o.workerNamespace != o.namespace {
 		checks = append(checks, k8sIngressPolicy(ctx, env, pods, "worker", k8sRuleIngress),
 			k8sIngressPolicy(ctx, env, pods, "server", k8sRuleServerIngress))
@@ -568,7 +587,7 @@ func k8sPrivilegeModes(pods []k8sPod) k8sCheck {
 	var parts []string
 	for _, pool := range slices.Sorted(maps.Keys(counts)) {
 		var modes []string
-		for _, mode := range []string{"split", "single"} {
+		for _, mode := range []string{"pod", "split", "single"} {
 			if n := counts[pool][mode]; n > 0 {
 				modes = append(modes, fmt.Sprintf("%s %d", mode, n))
 			}
@@ -580,14 +599,20 @@ func k8sPrivilegeModes(pods []k8sPod) k8sCheck {
 
 // k8sNoAPIRights checks no pod holds a Kubernetes API credential, except
 // the operator in the release namespace: it is the one part that writes to
-// the Kubernetes API (§7.4, §15.1).
+// the Kubernetes API (§7.4, §15.1). A pod-mode worker holds one too: its
+// sandboxd makes the sandbox pods, and k8sPodRights checks that is all its
+// account may do.
 func k8sNoAPIRights(pods []k8sPod, releaseNamespace string) k8sCheck {
 	const name = k8sRuleNoAPI
 	var found []string
-	operators := 0
+	operators, podWorkers := 0, 0
 	for _, p := range pods {
 		if p.Metadata.Labels[k8sComponent] == "operator" && p.Metadata.Namespace == releaseNamespace {
 			operators++
+			continue
+		}
+		if p.podMode() {
+			podWorkers++
 			continue
 		}
 		if a := p.Spec.AutomountServiceAccountToken; a == nil || *a {
@@ -607,10 +632,14 @@ func k8sNoAPIRights(pods []k8sPod, releaseNamespace string) k8sCheck {
 	if len(found) > 0 {
 		return k8sCheck{Name: name, Result: k8sFail, Detail: strings.Join(found, "; ")}
 	}
+	var by []string
 	if operators > 0 {
-		return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("the %d operator pod(s) hold one by design", operators)}
+		by = append(by, fmt.Sprintf("the %d operator pod(s) hold one by design", operators))
 	}
-	return k8sCheck{Name: name, Result: k8sPass}
+	if podWorkers > 0 {
+		by = append(by, fmt.Sprintf("the %d pod-mode worker(s) hold one to make sandbox pods (see the pod-mode rights check)", podWorkers))
+	}
+	return k8sCheck{Name: name, Result: k8sPass, Detail: strings.Join(by, "; ")}
 }
 
 // k8sJoinAudience is the audience of the token a joining pod shows the
@@ -658,6 +687,8 @@ func k8sPrivileged(pods []k8sPod, workerNamespace string) k8sCheck {
 				bad = append(bad, where+" is privileged outside the worker namespace "+workerNamespace)
 			case !worker:
 				bad = append(bad, where+" is privileged in a pod that is not a worker")
+			case p.podMode():
+				bad = append(bad, where+" is privileged; a pod-mode worker runs none")
 			case init || !k8sPrivilegedContainers[c.Name]:
 				bad = append(bad, where+" is privileged; only runtime and agent may be")
 			}
@@ -672,7 +703,11 @@ func k8sPrivileged(pods []k8sPod, workerNamespace string) k8sCheck {
 	if len(bad) > 0 {
 		return k8sCheck{Name: name, Result: k8sFail, Detail: strings.Join(bad, "; ")}
 	}
-	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("%d worker pod(s) in namespace %s", workers, workerNamespace)}
+	detail := fmt.Sprintf("%d worker pod(s) in namespace %s", workers, workerNamespace)
+	if slices.ContainsFunc(pods, k8sPod.podMode) {
+		detail += "; pod mode: no privileged container"
+	}
+	return k8sCheck{Name: name, Result: k8sPass, Detail: detail}
 }
 
 // k8sNamespace is the part of `kubectl get namespace -o json` verify reads.
@@ -690,7 +725,11 @@ type k8sNamespace struct {
 // restricted (§15.1). A missing label there fails rather than warns: with
 // no label nothing stops a privileged gateway or server after a bad upgrade
 // or a hand edit, and that refusal is what a bank's reviewer asks for.
-func k8sPodSecurity(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
+//
+// In pod mode (pm set) no pod is privileged, so the worker namespace must
+// enforce restricted instead, and a default worker beside pod-mode ones
+// fails it: one of the two could not start there.
+func k8sPodSecurity(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pm *k8sPodModeInstall) []k8sCheck {
 	label := func(ns string) (string, error) {
 		raw, err := env.kubectl(ctx, "get", "namespace", ns, "-o", "json")
 		if err != nil {
@@ -716,6 +755,13 @@ func k8sPodSecurity(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCh
 	}
 	checks := []k8sCheck{want(k8sRuleWorkerNS, o.workerNamespace, "privileged",
 		"the one namespace for privileged pods")}
+	if pm != nil {
+		checks[0] = want(k8sRulePodWorkerNS, o.workerNamespace, "restricted", "a pod-mode worker needs no right on its machine")
+		if len(pm.mixed) > 0 {
+			checks[0] = k8sCheck{Name: k8sRulePodWorkerNS, Result: k8sFail,
+				Detail: "worker pods of the default install beside pod-mode ones: " + strings.Join(pm.mixed, ", ")}
+		}
+	}
 	if o.workerNamespace != o.namespace {
 		checks = append(checks, want(k8sRuleReleaseNS, o.namespace, "restricted",
 			"gateways, servers and the operator need no rights"))
@@ -962,7 +1008,9 @@ func k8sOtherPodTargets(ctx context.Context, env k8sEnv) []string {
 // at its Service address and its own addresses. Any that answers fails. In
 // cluster mode that is every AerolVM pod's ports; only workers have a
 // sandbox bridge, and every worker's is at the same address, so each target
-// is tried once.
+// is tried once. A pod-mode worker has no bridge, and its sandbox pods
+// reach its egress gateway's ports by design (the gateway policy check
+// covers whose), so those are left out.
 func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions) []k8sCheck {
 	var targets []string
 	seen := map[string]bool{}
@@ -970,6 +1018,9 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 		ports := map[int]bool{k8sSSHGatewayPort: true}
 		bridge := k8sDefaultBridge
 		for _, c := range p.Spec.Containers {
+			if p.podMode() && c.Name == "egress" {
+				continue
+			}
 			for _, port := range c.Ports {
 				ports[port.ContainerPort] = true
 			}
@@ -980,7 +1031,7 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			}
 		}
 		addrs := []string{p.Status.PodIP}
-		if prefix, err := netip.ParsePrefix(bridge); err == nil && p.Metadata.Labels[k8sComponent] == "worker" {
+		if prefix, err := netip.ParsePrefix(bridge); err == nil && p.Metadata.Labels[k8sComponent] == "worker" && !p.podMode() {
 			addrs = append(addrs, prefix.Masked().Addr().Next().String())
 		}
 		sorted := make([]int, 0, len(ports))
@@ -1125,7 +1176,7 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.cluster, "cluster", "", "")
 	fs.StringVar(&kubeContext, "kube-context", "", "")
 	fs.StringVar(&o.probeImage, "probe-image", "alpine:3.20", "")
-	fs.StringVar(&runtimes, "probe-runtimes", "docker,gvisor", "")
+	fs.StringVar(&runtimes, "probe-runtimes", "", "")
 	fs.BoolVar(&o.skipSignatures, "skip-signatures", false, "")
 	pos, _, err := parseArgs(fs, args[1:])
 	if err != nil {
@@ -1133,6 +1184,10 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	}
 	if len(pos) > 0 {
 		return a.usageError(c, "k8s", "unexpected argument %q", pos[0])
+	}
+	o.probeRuntimesSet = runtimes != ""
+	if !o.probeRuntimesSet {
+		runtimes = "docker,gvisor"
 	}
 	for _, rt := range strings.Split(runtimes, ",") {
 		if rt = strings.TrimSpace(rt); rt != "" {
@@ -1196,6 +1251,23 @@ Checks, and exits 1 if any fails:
   - a sandbox of each probe runtime cannot reach the AerolVM pods' own
     ports, a cluster DNS pod's address, or the Kubernetes API at its
     Service address and its own addresses.
+
+In pod mode (install.mode: pod, found from the worker pods' settings) no
+pod may be privileged, and in place of the privileged worker namespace and
+the worker egress policy it checks:
+  - the worker namespace enforces restricted, and the sandbox namespace
+    baseline or restricted;
+  - the worker's account may only create, delete, get, list and watch pods
+    in the sandbox namespace (and read the cluster's OIDC keys);
+  - a NetworkPolicy limits every sandbox pod both ways, none lets one
+    sandbox pod reach another, and the workers count on it
+    (podMode.networkPolicyEnforced);
+  - in cluster mode, each worker has its own gateway policy, and no policy
+    lets sandbox pods reach another worker's gateway;
+  - each RuntimeClass the workers name exists, and an admission policy
+    refuses a sandbox pod that names none.
+The probe then uses the runtimes the install offers, unless
+--probe-runtimes is given.
 
 --namespace is where the chart is installed. In cluster mode the worker
 pods run in their own namespace: pass it as --worker-namespace (by default
