@@ -25,6 +25,6 @@ public class RuntimeFeatures {
      */
     @JsonProperty("warm_pool")
     public String warmPool;
-    /** Memory is sealed from the host. No runtime offers this yet. */
+    /** Memory is sealed from the host. True on the firecracker-nitro row while a node runs confidential guests. */
     public boolean confidential;
 }

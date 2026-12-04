@@ -22,6 +22,7 @@ import {
 } from "./api/v1/paths.js";
 import {
   MicroVMApiError,
+  MicroVMConfidentialUnsupportedError,
   MicroVMConflictError,
   MicroVMFileTooLargeError,
   MicroVMNotFoundError,
@@ -101,6 +102,9 @@ import type {
   IdentityRoleOptions,
   ListIdentityRolesOptions,
   SandboxIdentity,
+  ConfidentialInfo,
+  ConfidentialOptions,
+  SandboxConfidential,
   EgressRule,
   ListEgressProfilesOptions,
   WarmPool,
@@ -520,6 +524,7 @@ interface ApiSandbox {
   module_digest?: string;
   tenant_id?: string;
   identity?: ApiSandboxIdentity;
+  confidential?: { profile: string };
 }
 
 interface ApiSandboxIdentity {
@@ -1063,6 +1068,13 @@ export class APIClient {
    * never changes.
    */
   private readonly sandboxCells = new Map<string, string>();
+  /**
+   * Set once the server answered `GET /v1/confidential`, so later creates
+   * with `confidential` skip the check. Kept on the root client, so every
+   * {@link withSignal} view shares it. A "no" is never kept: an upgraded
+   * server is asked again.
+   */
+  private confidentialSupported = false;
 
   constructor(config: APIClientConfig) {
     this.baseURL = stripTrailingSlashes(config.baseURL);
@@ -1107,6 +1119,10 @@ export class APIClient {
   }
 
   async create(options: CreateOptions): Promise<SandboxResource> {
+    checkConfidentialOption(options);
+    if (options.confidential) {
+      options = await this.prepareConfidentialCreate(options);
+    }
     const resolved = await this.resolveImage(options);
     // One key per call, sent unchanged on each of its automatic retries: a
     // create retried after a timeout gets back the sandbox the first attempt
@@ -1115,7 +1131,11 @@ export class APIClient {
     const response = await this.doJSON<ApiCreateSandboxResponse>("POST", this.versioned("/sandboxes"), toApiCreateOptions(resolved), {
       headers: { [IDEMPOTENCY_KEY_HEADER]: key },
     });
-    return new SandboxResource(this, fromApiCreateSandboxResponse(response));
+    const sandbox = fromApiCreateSandboxResponse(response);
+    if (options.confidential) {
+      await this.checkConfidentialSandbox(options.confidential, sandbox);
+    }
+    return new SandboxResource(this, sandbox);
   }
 
   /**
@@ -1262,6 +1282,9 @@ export class APIClient {
     if (given !== "" && given !== wanted) {
       throw new Error(`options name "${given}" differs from "${wanted}"`);
     }
+    // Before the lookup, so a bad value fails the same way whether or not
+    // the name exists.
+    checkConfidentialOption(options);
     const existing = await this.getByName(wanted);
     if (existing !== null) {
       return { sandbox: existing, created: false };
@@ -2380,6 +2403,68 @@ export class APIClient {
     return (response?.runtimes ?? []).map(fromApiRuntimeInfo);
   }
 
+  /**
+   * Whether a create with `confidential` can be placed now, and the
+   * profiles it can ask for (GET /v1/confidential). A read, so retries are
+   * safe. It names no node.
+   */
+  async confidentialInfo(): Promise<ConfidentialInfo> {
+    const response = await this.doJSON<{ available?: boolean; profiles?: string[] | null } | null>("GET", this.versioned("/confidential"));
+    return { available: response?.available === true, profiles: [...(response?.profiles ?? [])] };
+  }
+
+  /**
+   * Runs before a create with `confidential`. The first time, it asks the
+   * server whether it knows the option: an older server ignores unknown
+   * fields, so it would make an ordinary sandbox. A 404 stops the create
+   * with {@link MicroVMConfidentialUnsupportedError}. It also names the
+   * runtime when the caller did not, so a node that drops the option still
+   * gets a create it can only run on firecracker-nitro. Returns a copy; the
+   * caller's options are not changed.
+   */
+  private async prepareConfidentialCreate(options: CreateOptions): Promise<CreateOptions> {
+    const root = this.root ?? this;
+    if (!root.confidentialSupported) {
+      try {
+        await this.confidentialInfo();
+      } catch (err) {
+        if (err instanceof MicroVMNotFoundError) throw new MicroVMConfidentialUnsupportedError();
+        throw err;
+      }
+      root.confidentialSupported = true;
+    }
+    return options.runtime ? options : { ...options, runtime: "firecracker-nitro" };
+  }
+
+  /**
+   * Runs after a confidential create returns. Behind a load balancer, the
+   * check above can reach an upgraded server while the create reaches an
+   * older one that drops the option and makes an ordinary sandbox. Only the
+   * client can see that: the sandbox comes back without `confidential`, or
+   * with another profile than the one asked for. Then the sandbox is
+   * deleted (best effort) and a {@link MicroVMConfidentialUnsupportedError}
+   * names it, with the delete's error as `cause` when the delete failed.
+   */
+  private async checkConfidentialSandbox(asked: ConfidentialOptions, sandbox: Sandbox): Promise<void> {
+    const want = (asked.profile ?? "").trim().toLowerCase();
+    let reason: string;
+    if (!sandbox.confidential) {
+      reason = "came back without confidential";
+    } else if (want && sandbox.confidential.profile.trim().toLowerCase() !== want) {
+      reason = `came back with profile "${sandbox.confidential.profile}", not "${want}"`;
+    } else {
+      return;
+    }
+    let deleteError: unknown;
+    try {
+      await this.destroy(sandbox.id);
+    } catch (err) {
+      // A 404 means it is gone already, which is what the delete is for.
+      if (!(err instanceof MicroVMNotFoundError)) deleteError = err ?? new Error("delete failed");
+    }
+    throw new MicroVMConfidentialUnsupportedError(sandbox.id, reason, deleteError);
+  }
+
   async revokeAPIToken(id: string): Promise<void> {
     const trimmed = id.trim();
     if (trimmed === "") {
@@ -2605,6 +2690,7 @@ export class SandboxResource implements Sandbox {
   declare backend?: string;
   declare warm?: string;
   declare identity?: SandboxIdentity;
+  declare confidential?: SandboxConfidential;
 
   declare protected readonly client: APIClient;
 
@@ -2984,6 +3070,7 @@ function toApiCreateOptions(options: CreateOptions): Record<string, unknown> {
     gpus: options.gpus ? toApiGPUOptions(options.gpus) : undefined,
     template_id: options.templateId,
     identity: options.identity ? toApiIdentity(options.identity) : undefined,
+    confidential: options.confidential ? { profile: options.confidential.profile } : undefined,
   };
 }
 
@@ -3105,6 +3192,7 @@ function fromApiSandbox(sandbox: ApiSandbox): Sandbox {
     moduleDigest: sandbox.module_digest,
     tenantId: sandbox.tenant_id,
     identity: fromApiSandboxIdentity(sandbox.identity),
+    confidential: sandbox.confidential ? { profile: sandbox.confidential.profile } : undefined,
   };
 }
 
@@ -3124,6 +3212,22 @@ function normalizeRuntime(value: string | undefined): Sandbox["runtime"] {
     return value;
   }
   return "";
+}
+
+/**
+ * Refuses a `confidential` option that is not an object. The types allow
+ * only an object, but plain JavaScript can pass `true` or `"sealed"`, and
+ * the request would then carry `{}` and lose the profile. Same rule as the
+ * Python SDK. `undefined` and `null` mean the option is not set.
+ */
+function checkConfidentialOption(options: CreateOptions): void {
+  const value: unknown = options.confidential;
+  if (value === undefined || value === null) return;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError(
+      `confidential must be an object, such as {} for any profile or { profile: "sealed" }; got ${Array.isArray(value) ? "array" : typeof value}`,
+    );
+  }
 }
 
 function fromApiCreateSandboxResponse(response: ApiCreateSandboxResponse): Sandbox {
@@ -3434,6 +3538,7 @@ function cloneSandbox(sandbox: Sandbox): Sandbox {
     lifecycle: { ...sandbox.lifecycle },
     failover: sandbox.failover ? { ...sandbox.failover } : undefined,
     identity: sandbox.identity ? { ...sandbox.identity } : undefined,
+    confidential: sandbox.confidential ? { ...sandbox.confidential } : undefined,
   };
 }
 
