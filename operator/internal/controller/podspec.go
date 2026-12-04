@@ -116,6 +116,13 @@ func WorkerName(cluster, pool, suffix string) string {
 	return fmt.Sprintf("%s-%s-%s", cluster, pool, suffix)
 }
 
+// GatewayName is a new gateway's name; a replaced gateway is a new node too.
+func GatewayName(cluster, suffix string) string { return cluster + "-gateway-" + suffix }
+
+// nameSuffix is the length of the random part of a gateway's or worker's
+// name (randomToken).
+const nameSuffix = 5
+
 // ServersService is the headless Service that gives each server a stable
 // DNS name, which Raft advertises (C4).
 func ServersService(cluster string) string { return cluster + "-servers" }

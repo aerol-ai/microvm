@@ -109,8 +109,16 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if c.DeletionTimestamp != nil {
 		return ctrl.Result{}, nil
 	}
-	if why := refuseSpec(&c); why != "" {
-		r.setCondition(&c, CondRefused, metav1.ConditionTrue, "Unsupported", why)
+	why, reason := refuseSpec(&c), "Unsupported"
+	if why == "" && !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
+		// Not started yet, so nothing runs that a refusal would stop. The
+		// webhook refuses these names at create; this holds when it could
+		// not: on a first install the operator is not up to answer it, and
+		// its failure policy lets the create through.
+		why, reason = RefuseLongNames(&c, r.WorkerNamespace), "NamesTooLong"
+	}
+	if why != "" {
+		r.setCondition(&c, CondRefused, metav1.ConditionTrue, reason, why)
 		c.Status.Phase = "Refused"
 		return ctrl.Result{}, r.Status().Update(ctx, &c)
 	}
@@ -623,11 +631,11 @@ func (r *ClusterReconciler) ensureGateways(ctx context.Context, c *v1.AerolClust
 	want := wantedGateways(c)
 	for have := len(live); have < want; have++ {
 		zone := leastZone(c.Spec.Zones, perZone)
-		suffix, err := randomToken(5)
+		suffix, err := randomToken(nameSuffix)
 		if err != nil {
 			return err
 		}
-		if err := r.createNode(ctx, c, c.Name+"-gateway-"+suffix, v1.RoleGateway, "", zone); err != nil {
+		if err := r.createNode(ctx, c, GatewayName(c.Name, suffix), v1.RoleGateway, "", zone); err != nil {
 			return err
 		}
 		perZone[zone]++

@@ -14,9 +14,10 @@ import (
 
 // nodeControlEndpoints lists the AerolVM control endpoints the node-wide
 // guard drops for sandboxes (plans/egress-domain-filtering.md §5.10 PC-2):
-// every live member's API, Raft and cluster-internal endpoints as gossiped,
-// its SSH-gateway and gossip ports by this node's config (the fleet runs one
-// config), and the same ports on this host's own addresses. Ingress 80/443
+// every live member's API, Raft and cluster-internal endpoints as gossiped
+// and its gossip address, its SSH-gateway and gossip ports by this node's
+// config (the fleet runs one config), and the same ports on this host's own
+// addresses. Ingress 80/443
 // are never listed, so agents keep using the load-balanced URL. Only IPv4
 // literals: members advertise addresses, and the guard is IPv4 like the
 // rest of the table.
@@ -46,7 +47,11 @@ func (s *Service) nodeControlEndpoints() []netip.AddrPort {
 			if !m.Alive {
 				continue
 			}
-			for _, raw := range []string{m.APIURL, m.InternalURL, m.RaftAddr} {
+			// GossipAddr is memberlist's own address for the member, always
+			// an IP: it covers a member whose other addresses are names
+			// (Kubernetes servers, and gateways' and workers' API and data
+			// plane), or whose record was cut down to fit gossip's limit.
+			for _, raw := range []string{m.APIURL, m.InternalURL, m.RaftAddr, m.GossipAddr} {
 				if ap, ok := endpointOf(raw); ok {
 					add(ap)
 					addHost(ap.Addr())
