@@ -289,8 +289,9 @@ func clusterLabels(c *v1.AerolCluster) map[string]string {
 	return map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelManagedBy: "aerolvm-operator"}
 }
 
-// ensureServices makes the servers' headless Service (stable DNS names,
-// published before ready because Raft needs its peers first), the API
+// ensureServices makes the headless Services that give servers, gateways
+// and workers stable DNS names (published before ready: Raft needs its
+// peers first, and a node joins with its name before it is ready), the API
 // Service in front of the servers, and the gateways' load balancer.
 func (r *ClusterReconciler) ensureServices(ctx context.Context, c *v1.AerolCluster) error {
 	servers := map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleServer}
@@ -304,6 +305,16 @@ func (r *ClusterReconciler) ensureServices(ctx context.Context, c *v1.AerolClust
 			port("raft", RaftPort), port("gossip", GossipPort), port("internal", InternalPort), port("join", JoinPort), port("api", APIPort),
 		}
 	}); err != nil {
+		return err
+	}
+	if err := r.ensureNamesService(ctx, c, GatewaysService(c.Name), c.Namespace, v1.RoleGateway); err != nil {
+		return err
+	}
+	workerNS := r.WorkerNamespace
+	if workerNS == "" {
+		workerNS = c.Namespace
+	}
+	if err := r.ensureNamesService(ctx, c, WorkersService(c.Name), workerNS, v1.RoleWorker); err != nil {
 		return err
 	}
 	api := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: APIService(c.Name), Namespace: c.Namespace}}
@@ -348,6 +359,31 @@ func (r *ClusterReconciler) ensureServices(ctx context.Context, c *v1.AerolClust
 			gw.Spec.Ports = []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}
 		}
 	})
+}
+
+// ensureNamesService makes the headless Service that names role's pods in
+// ns (GatewaysService, WorkersService). It only gives each pod its DNS
+// name; nothing connects through it. In the cluster's own namespace the
+// AerolCluster owns it, as the servers' Service. In a worker namespace of
+// its own an owner reference cannot point across namespaces, so it carries
+// the cluster's labels, as the other copies kept there do.
+func (r *ClusterReconciler) ensureNamesService(ctx context.Context, c *v1.AerolCluster, name, ns, role string) error {
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}}
+	mutate := func() {
+		svc.Labels = clusterLabels(c)
+		svc.Spec.ClusterIP = corev1.ClusterIPNone
+		svc.Spec.PublishNotReadyAddresses = true
+		svc.Spec.Selector = map[string]string{LabelCluster: c.Name, LabelComponent: role}
+		svc.Spec.Ports = []corev1.ServicePort{port("gossip", GossipPort), port("internal", InternalPort), port("api", APIPort)}
+	}
+	if ns == c.Namespace {
+		return r.apply(ctx, c, svc, mutate)
+	}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		mutate()
+		return nil
+	})
+	return err
 }
 
 func port(name string, p int32) corev1.ServicePort {

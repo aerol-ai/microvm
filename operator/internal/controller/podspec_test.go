@@ -160,7 +160,7 @@ func TestStampWorkerAndGateway(t *testing.T) {
 		sc.Capabilities.Drop[0] != "ALL" {
 		t.Fatalf("worker setup security = %+v", sc)
 	}
-	if !strings.Contains(pod.Spec.InitContainers[0].Command[2], `--advertise "$(POD_IP)"`) {
+	if !strings.Contains(pod.Spec.InitContainers[0].Command[2], `--advertise "prod-general-abcde.prod-workers.aerolvm-workers.svc"`) {
 		t.Fatalf("worker advertise: %v", pod.Spec.InitContainers[0].Command)
 	}
 	if _, err := Stamp(mustTemplate(t, TemplateWorker), StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("w", v1.RoleWorker, "general", "z-a"), Namespace: testWorkerNS}); err == nil {
