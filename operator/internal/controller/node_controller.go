@@ -60,6 +60,15 @@ type NodeReconciler struct {
 	// WorkerNamespace holds the worker pods: the one namespace where a
 	// privileged pod is allowed (§8.7).
 	WorkerNamespace string
+	// SandboxNamespace holds pod-mode workers' sandbox pods (install mode
+	// pod): the operator publishes the cell's CA there and removes the
+	// pods of a worker that left the cluster (podmode.go). Empty: no pod
+	// mode, and nothing of it runs.
+	SandboxNamespace string
+	// GatewayPolicies says the chart's sandbox policy is on: a pod-mode
+	// worker's sandbox pods then reach its gateway only through the policy
+	// made before its pod (workerGatewayPolicy).
+	GatewayPolicies bool
 	// Templates is the chart's pod-templates ConfigMap.
 	Templates string
 	Now       func() time.Time
@@ -135,7 +144,14 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 		// Nothing left: the object goes too, which also tells the cluster
 		// controller the slot is free. Every way a node leaves comes
 		// here, so its certificate goes here too: the next node gets a
-		// new name and a new certificate.
+		// new name and a new certificate. A pod-mode worker's sandbox
+		// pods go first: it left the cluster for good (lost and failed
+		// over, or decommissioned), and what it left behind has no worker.
+		if n.Spec.Role == v1.RoleWorker {
+			if _, err := r.sweepSandboxPods(ctx, n.Name); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if externalCA(&c) {
 			if err := r.removeNodeCert(ctx, r.podNamespace(n.Spec.Role), n.Name); err != nil {
 				return ctrl.Result{}, err
@@ -337,6 +353,28 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 	if err != nil {
 		r.setState(n, v1.StateFailed, err.Error())
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	if n.Spec.Role == v1.RoleWorker && externalCA(c) && PodModeWorker(&pod.Spec) && r.SandboxNamespace != "" {
+		// Its sandbox pods check it against the issuer's CA: in place
+		// before the worker can make one (token mode publishes it when
+		// the worker's join token is made, identity.go).
+		if err := r.publishExternalWorkerCA(ctx, c, ns, n.Name); err != nil {
+			r.setState(n, v1.StatePending, "waiting to publish the cell's CA for its sandbox pods: "+err.Error())
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
+	}
+	if n.Spec.Role == v1.RoleWorker && r.GatewayPolicies && r.SandboxNamespace != "" && PodModeWorker(&pod.Spec) {
+		// Its sandbox pods reach its gateway only through this policy: in
+		// place before the worker can make one.
+		want, err := workerGatewayPolicy(r.SandboxNamespace, ns, c.Name, n.Name, &pod.Spec)
+		if err != nil {
+			r.setState(n, v1.StateFailed, err.Error())
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
+		if err := ensureGatewayPolicy(ctx, r.Client, r.apiReader(), want); err != nil {
+			r.setState(n, v1.StatePending, "waiting to make its sandbox pods' gateway policy: "+err.Error())
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
 	}
 	if n.Spec.Role == v1.RoleWorker && usesEgressRanges(&pod.Spec) && in.Addresses.FloorErr != nil {
 		// Fail closed (review R4): a worker made now would start without
@@ -636,6 +674,14 @@ func (r *NodeReconciler) swapAgent(ctx context.Context, c *v1.AerolCluster, n *v
 	if j := containerIndex(pod.Spec.Containers, "edge"); j >= 0 {
 		pod.Spec.Containers[j].Image = ReleaseImage(c.Spec.Images.Registry, "aerolvm-edge", version)
 	}
+	// The egress gateway is sandboxd's own image too (sandboxd
+	// egress-gateway): left behind, it never got a release's fixes, and
+	// spoke to a newer sandboxd than its own over the control socket. Its
+	// restart holds sandbox traffic shut for a moment, until sandboxd syncs
+	// it again, as at any gateway restart.
+	if j := containerIndex(pod.Spec.Containers, EgressContainer); j >= 0 {
+		pod.Spec.Containers[j].Image = want
+	}
 	if err := r.Patch(ctx, pod, patch); err != nil {
 		return err
 	}
@@ -849,6 +895,19 @@ func (r *NodeReconciler) sweepCert(ctx context.Context, ns, name string) error {
 // The pod watch maps each worker pod back here when the operator starts,
 // so a node deleted while it was down is swept then.
 func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
+	if r.SandboxNamespace != "" {
+		// Its sandbox pods (pod mode), if a node was deleted before its
+		// Removed pass swept them: only when the API server, not the
+		// cache, says the node is gone.
+		var n v1.AerolNode
+		if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: name}, &n); apierrors.IsNotFound(err) {
+			if _, err := r.sweepSandboxPods(ctx, name); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
 	ns := r.WorkerNamespace
 	if ns == "" || ns == r.Namespace {
 		return nil // owner references take them
