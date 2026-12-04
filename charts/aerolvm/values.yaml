@@ -387,7 +387,13 @@ worker:
   tolerations: []
   affinity: {}
 
-# Pod mode's settings (install.mode: pod; ignored otherwise).
+# Pod mode's settings (install.mode: pod; ignored otherwise). In single
+# mode the chart runs one pod-mode worker; in cluster mode the operator makes
+# each worker of cluster.workerPools a pod-mode worker in
+# cluster.workerNamespace (Pod Security restricted), all of them making
+# their sandbox pods in sandboxNamespace. There each worker's certificate is
+# its cluster node certificate, the operator publishes the cell's CA, and
+# workerCertificate must stay empty.
 podMode:
   # The namespace of the sandbox pods, which the chart labels for Pod
   # Security baseline (no privileged pod, no host path, no host network;
@@ -706,6 +712,12 @@ cluster:
   #     # Replace machines older than this, one per zone at a time. Set it
   #     # on Karpenter pools: their NodePool has expireAfter: Never.
   #     maxMachineAge: 720h
+  #     # Pod mode only (install.mode: pod): what one worker may place, its
+  #     # sandbox pods' CPU and memory in all, parked warm-pool pods
+  #     # included. The worker pod itself is small; Kubernetes schedules
+  #     # its sandbox pods, in the worker's zone, wherever they fit. Empty:
+  #     # one machine's worth.
+  #     quota: { cpu: 24, memoryGiB: 96 }
   workerPools: []
   # The create policy every node holds new sandboxes to: which images,
   # registries and runtimes, how big, root or not, GPU or not (docs: Limit

@@ -2269,6 +2269,10 @@ func (s *Store) insertSandbox(ctx context.Context, exec dbExecer, sandbox *model
 	if err != nil {
 		return err
 	}
+	confidentialJSON, err := marshalSandboxConfidential(sandbox.Confidential)
+	if err != nil {
+		return err
+	}
 
 	_, err = exec.ExecContext(ctx, `
 		INSERT INTO sandboxes (
@@ -2296,8 +2300,9 @@ func (s *Store) insertSandbox(ctx context.Context, exec dbExecer, sandbox *model
 			destroy_after_exit_for_ns, program_exited_at,
 			tokens_not_before,
 			net_seen_pid,
-			warm
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			warm,
+			confidential_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		sandbox.ID,
 		sandbox.Image,
@@ -2373,6 +2378,8 @@ func (s *Store) insertSandbox(ctx context.Context, exec dbExecer, sandbox *model
 		// row the create already writes. Upsert never writes it: it
 		// describes the create, so no later whole-row write may change it.
 		strings.TrimSpace(sandbox.Warm),
+		// What a confidential sandbox's create got: the same rule as warm.
+		confidentialJSON,
 	)
 	if err != nil {
 		if isSandboxNameConflict(err, sandbox.Name) {
@@ -2792,7 +2799,8 @@ func (s *Store) Get(ctx context.Context, id string) (*models.Sandbox, error) {
 			tokens_not_before,
 			run_generation,
 			rollback_pending,
-			warm
+			warm,
+			confidential_json
 		FROM sandboxes
 		WHERE id = ?
 	`, id)
@@ -2881,7 +2889,8 @@ func (s *Store) List(ctx context.Context) ([]*models.Sandbox, error) {
 			tokens_not_before,
 			run_generation,
 			rollback_pending,
-			warm
+			warm,
+			confidential_json
 		FROM sandboxes
 		ORDER BY created_at DESC
 	`)
@@ -2959,7 +2968,8 @@ func (s *Store) ListByOwner(ctx context.Context, ownerRef string) ([]*models.San
 			tokens_not_before,
 			run_generation,
 			rollback_pending,
-			warm
+			warm,
+			confidential_json
 		FROM sandboxes
 		WHERE owner_ref = ?
 		ORDER BY created_at DESC
@@ -3024,7 +3034,8 @@ func (s *Store) ListByRuntime(ctx context.Context, runtime string) ([]*models.Sa
 			tokens_not_before,
 			run_generation,
 			rollback_pending,
-			warm
+			warm,
+			confidential_json
 		FROM sandboxes
 		WHERE runtime = ?
 		ORDER BY created_at DESC
@@ -6167,6 +6178,7 @@ func (s *Store) scanSandbox(scanner interface {
 	var destroyAfterExitNs int64
 	var programExitedAt sql.NullTime
 	var rollbackPending int
+	var confidentialJSON string
 
 	err := scanner.Scan(
 		&sandbox.ID,
@@ -6237,9 +6249,17 @@ func (s *Store) scanSandbox(scanner interface {
 		&sandbox.RunGeneration,
 		&rollbackPending,
 		&sandbox.Warm,
+		&confidentialJSON,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if confidentialJSON != "" {
+		var c models.SandboxConfidential
+		if err := json.Unmarshal([]byte(confidentialJSON), &c); err != nil {
+			return nil, fmt.Errorf("decode sandbox confidential: %w", err)
+		}
+		sandbox.Confidential = &c
 	}
 	// Backend has no column: it follows from the runtime (the feature
 	// table), so every row reads it, an older one included.
@@ -6503,6 +6523,19 @@ func marshalGPUs(g *models.GPURequest) (string, error) {
 	encoded, err := json.Marshal(g)
 	if err != nil {
 		return "", fmt.Errorf("marshal gpus: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// marshalSandboxConfidential is the confidential_json column: "" for a
+// sandbox that is not confidential.
+func marshalSandboxConfidential(c *models.SandboxConfidential) (string, error) {
+	if c == nil {
+		return "", nil
+	}
+	encoded, err := json.Marshal(c)
+	if err != nil {
+		return "", fmt.Errorf("marshal confidential: %w", err)
 	}
 	return string(encoded), nil
 }

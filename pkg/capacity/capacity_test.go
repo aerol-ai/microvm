@@ -1004,6 +1004,43 @@ func TestSnapshotCarriesConfidentialGuests(t *testing.T) {
 	}
 }
 
+// The profile says a node takes a create's confidential field: placement
+// sends such a create only to a node that reports one. A profile with no
+// confidential guests is not reported, and a peer that omits it (an older
+// build) reads as none.
+func TestSnapshotCarriesConfidentialProfile(t *testing.T) {
+	for _, tc := range []struct {
+		guests  bool
+		profile string
+		want    string
+	}{
+		{guests: true, profile: "sealed", want: "sealed"},
+		{guests: true, profile: "open", want: "open"},
+		{guests: false, profile: "sealed", want: ""},
+		{guests: true, profile: "", want: ""},
+	} {
+		a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, ConfidentialGuests: tc.guests, ConfidentialProfile: tc.profile}, Limits{}, fakeProbe{free: 100})
+		if got := a.Snapshot().ConfidentialProfile; got != tc.want {
+			t.Fatalf("guests=%v profile=%q: ConfidentialProfile = %q, want %q", tc.guests, tc.profile, got, tc.want)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2,"confidential_guests":true}`), &old); err != nil || old.ConfidentialProfile != "" {
+		t.Fatalf("a peer that omits the field must read as no profile: %+v, %v", old, err)
+	}
+	// The request's fields cross the agent RPC by these names, and an
+	// empty one stays off the wire.
+	raw, err := json.Marshal(Request{NeedsConfidential: true, ConfidentialProfile: "sealed"})
+	if err != nil || !strings.Contains(string(raw), `"NeedsConfidential":true`) || !strings.Contains(string(raw), `"ConfidentialProfile":"sealed"`) {
+		t.Fatalf("request JSON = %s, %v", raw, err)
+	}
+	// Named keys, not "Confidential": NeedsEgressGatewayIfConfidential is
+	// another field, always on the wire.
+	if raw, _ := json.Marshal(Request{}); strings.Contains(string(raw), `"NeedsConfidential"`) || strings.Contains(string(raw), `"ConfidentialProfile"`) {
+		t.Fatalf("a plain request carries the confidential fields: %s", raw)
+	}
+}
+
 // A cluster server or gateway has room on paper but turns every create
 // away: it publishes can_admit 0, so SandboxdNoAdmitWorkers, which sums the
 // gauge over every node, sees only the workers (issue #1343). Its snapshot

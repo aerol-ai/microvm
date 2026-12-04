@@ -46,6 +46,9 @@ public class MicroVMApiException extends MicroVMException {
             case 504:
                 return new MicroVMTimeoutException(statusCode, code, message, retryAfter);
             case 409:
+                if (MicroVMConfidentialUnavailableException.CODE.equals(code)) {
+                    return new MicroVMConfidentialUnavailableException(statusCode, code, message, retryAfter);
+                }
                 return new MicroVMConflictException(statusCode, code, message, retryAfter);
             case 503:
                 return new MicroVMCapacityException(statusCode, code, message, retryAfter);

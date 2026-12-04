@@ -1,4 +1,4 @@
-{{- if eq (include "aerolvm.installMode" .) "pod" -}}
+{{- if and (eq (include "aerolvm.installMode" .) "pod") (ne .Values.mode "cluster") -}}
 {{- $p := .Values.podMode -}}
 AerolVM is starting in {{ .Release.Namespace }} (pod mode): each sandbox is a pod of its own in
 {{ $p.sandboxNamespace }}, and the worker has no rights on its machine.
@@ -57,10 +57,11 @@ years: upgrade the release before then. Its CA is kept in Secret
 {{- end }}
 
 Upgrading: a chart upgrade never restarts the worker pod. To move sandboxd
-to a new image, change its container in place; it restarts with its
-database, and the sandbox pods keep running:
+to a new image, change both its containers in place (the egress gateway is
+sandboxd's image too); they restart, sandboxd with its database, and the
+sandbox pods keep running:
 
-   kubectl -n {{ .Release.Namespace }} set image pod/{{ include "aerolvm.name" . }}-0 agent=<image>
+   kubectl -n {{ .Release.Namespace }} set image pod/{{ include "aerolvm.name" . }}-0 agent=<image> egress=<image>
 
 Deleting the worker pod loses its database on the default emptyDir state
 volume, and the next worker removes every sandbox pod; put
@@ -69,6 +70,16 @@ worker.stateVolume on a PersistentVolume to keep them.
 {{- $enterprise := (.Values.enterprise | default dict).enabled -}}
 AerolVM is starting in {{ .Release.Namespace }} (cluster mode{{ if $enterprise }}, enterprise mode on{{ end }}). The operator builds
 the cluster: the first server, the other servers, then gateways and workers.
+{{- if eq (include "aerolvm.installMode" .) "pod" }}
+
+Pod mode: each worker is sandboxd and its egress gateway, with no rights on
+its machine, in {{ .Values.cluster.workerNamespace }} (Pod Security restricted). Each sandbox
+is a pod of its own in {{ .Values.podMode.sandboxNamespace }}, in its worker's zone, going out
+through its own worker's gateway. Each RuntimeClass in
+podMode.runtimeClasses must exist:
+
+   kubectl get runtimeclass {{ include "aerolvm.podAllowedClasses" . | fromJsonArray | join " " }}
+{{- end }}
 
 1. Watch it until the AerolCluster says Ready:
 
@@ -167,6 +178,16 @@ renews its own API token, and once that expires (within 30 days) it can
 reach no server still in enterprise mode.
 {{- end }}
 {{- include "aerolvm.privilegeModeNotes" . }}
+{{- if eq (include "aerolvm.installMode" .) "pod" }}
+
+Health: every AerolNode says Serving; a worker that says Failed names the
+machine check it failed. aerolvm k8s verify checks the default install's
+layout (a privileged worker namespace), so it does not cover pod mode yet.
+
+This namespace and {{ .Values.cluster.workerNamespace }} must enforce restricted Pod Security
+(pod-security.kubernetes.io/enforce=restricted): no AerolVM pod runs
+privileged. Sandbox pods run in {{ .Values.podMode.sandboxNamespace }}, which enforces baseline.
+{{- else }}
 
 Health: every AerolNode says Serving; a worker that says Failed names the
 machine check it failed. Check the install against the security evidence pack
@@ -177,6 +198,7 @@ machine check it failed. Check the install against the security evidence pack
 This namespace must enforce restricted Pod Security
 (pod-security.kubernetes.io/enforce=restricted). Worker pods run privileged in
 {{ .Values.cluster.workerNamespace }}, the one namespace labelled for it.
+{{- end }}
 {{- else -}}
 AerolVM is starting in {{ .Release.Namespace }} ({{ .Values.mode }} mode).
 

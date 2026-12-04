@@ -61,6 +61,7 @@ from .types import (
     BuildImagePushOptions,
     BuildImageResult,
     CloneGeneration,
+    ConfidentialInfo,
     CodeContext,
     CodeErrorCallback,
     CodeOutputCallback,
@@ -1317,6 +1318,13 @@ class AsyncMicroVM(_MicroVMCore):
     async def whoami(self, *, timeout: Optional[float] = None) -> WhoAmI:
         with _call_deadline(timeout):
             return await self._run(self._op_whoami())
+
+    async def confidential_info(self, *, timeout: Optional[float] = None) -> ConfidentialInfo:
+        """Whether a create with ``confidential`` can be placed now, and the
+        profiles it can ask for. :meth:`create` calls it by itself once,
+        before the first confidential create."""
+        with _call_deadline(timeout):
+            return await self._run(self._op_confidential_info())
 
     async def exec(self, sandbox_id: str, request: ExecRequest, *, timeout: Optional[float] = None) -> ExecResult:
         with _call_deadline(timeout):

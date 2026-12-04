@@ -90,8 +90,17 @@ chart_podmode_test.go checks each against sandboxd.
 {{- define "aerolvm.podModeChecks" -}}
 {{- $p := .Values.podMode | default dict }}
 {{- $in := "in pod mode (install.mode: pod)" }}
-{{- if ne .Values.mode "single" }}
-{{- fail (printf "mode=%s cannot run %s yet: in cluster mode the operator makes every worker, and it makes no pod-mode worker until M4 PR 10. Use mode=single, or install.mode=default." .Values.mode $in) }}
+{{- if eq .Values.mode "cluster" }}
+{{- /* Cluster mode (M4 PR 10): the operator makes each worker from the
+template in cluster.yaml; its certificate is its cluster node certificate,
+and the operator publishes the cell's CA in the sandbox namespace. */}}
+{{- $cert := $p.workerCertificate | default dict }}
+{{- if or $cert.existingSecret $cert.existingCAConfigMap }}
+{{- fail (printf "podMode.workerCertificate cannot be set %s in cluster mode: each worker's certificate is its cluster node certificate, and the operator publishes the cell's CA in the sandbox namespace (%s-worker-ca). Leave podMode.workerCertificate empty." $in .Values.cluster.name) }}
+{{- end }}
+{{- if eq (toString ($p.sandboxNamespace | default "")) (toString .Values.cluster.workerNamespace) }}
+{{- fail (printf "podMode.sandboxNamespace cannot be cluster.workerNamespace %s in pod mode: the worker namespace enforces Pod Security restricted for the workers, and the sandbox pods need baseline and an admission policy of their own." .Values.cluster.workerNamespace) }}
+{{- end }}
 {{- end }}
 {{- if eq (toString .Values.privilegeMode) "split" }}
 {{- fail (printf "privilegeMode=split cannot run %s: split hands the default install's root work to a helper, and a pod-mode worker has no root work at all. Leave privilegeMode at single or auto; pod mode ignores it." $in) }}
@@ -267,16 +276,33 @@ only API groups, and is not checked. */}}
 {{- end -}}
 
 {{- /*
-The pod-mode worker pod: sandboxd alone, with no rights on its machine. It
-passes Pod Security "restricted": not root, no capabilities, no privilege
-escalation, a read-only root disk, the runtime's seccomp profile, and no
-host path. Its service account may only manage pods in the sandbox
-namespace (podmode.yaml).
+The pod-mode worker pod: sandboxd and its egress gateway, with no rights on
+the machine. It passes Pod Security "restricted": not root, no
+capabilities, no privilege escalation, a read-only root disk, the runtime's
+seccomp profile, and no host path. Its service account may only manage pods
+in the sandbox namespace (podmode.yaml). Called with root (the chart) and
+cluster: false for single mode's StatefulSet, true for the template the
+operator stamps per worker in cluster mode (cluster.yaml).
+
+In cluster mode (M4 PR 10) the operator names the worker (SB_NODE_ID),
+gives it its pool's quota, and its setup container writes the node's
+settings and cluster files, which the agent loads before sandboxd starts;
+its certificate is the cluster's node certificate. Each sandbox pod reaches
+this worker's own egress gateway at the worker pod's address: a cluster
+frees no pod address while its pod lives, and the operator never makes a
+second pod for a worker, so the address holds for the worker's life. The
+gateway serves DNS on port 53 there (a pod's resolver takes no port), which
+a non-root process may bind once the pod sets the namespaced sysctl
+net.ipv4.ip_unprivileged_port_start, one Pod Security counts as safe and
+allows under restricted. Single mode keeps its gateway Service: its worker
+pod is made again under the same name, at a new address.
 */ -}}
 {{- define "aerolvm.podWorkerPodSpec" -}}
-{{- $p := .Values.podMode | default dict }}
+{{- $root := .root -}}
+{{- $cluster := .cluster -}}
+{{- $p := $root.Values.podMode | default dict }}
 {{- $toolbox := $p.toolbox | default dict -}}
-serviceAccountName: {{ include "aerolvm.podWorkerServiceAccount" . }}
+serviceAccountName: {{ include "aerolvm.podWorkerServiceAccount" $root }}
 # The driver's API client reads this token: it may only create, delete,
 # get, list and watch pods in {{ $p.sandboxNamespace }}.
 automountServiceAccountToken: true
@@ -289,24 +315,52 @@ securityContext:
   fsGroup: 65531
   seccompProfile:
     type: RuntimeDefault
+  {{- if $cluster }}
+  # The egress gateway answers each sandbox pod's DNS on port 53 of this
+  # pod's address.
+  sysctls:
+    - { name: net.ipv4.ip_unprivileged_port_start, value: "53" }
+  {{- end }}
 terminationGracePeriodSeconds: 30
-{{- with .Values.worker.nodeSelector }}
+{{- if $cluster }}
+# Its loss sends its sandboxes to the failover: the last pod the kubelet
+# removes under pressure, as the default install's worker (cluster.yaml).
+priorityClassName: {{ include "aerolvm.name" $root }}-worker
+{{- end }}
+{{- with $root.Values.worker.nodeSelector }}
 nodeSelector:
   {{- toYaml . | nindent 2 }}
 {{- end }}
-{{- with .Values.worker.tolerations }}
+{{- with $root.Values.worker.tolerations }}
 tolerations:
   {{- toYaml . | nindent 2 }}
 {{- end }}
-{{- with .Values.worker.affinity }}
+{{- with $root.Values.worker.affinity }}
 affinity:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 containers:
   - name: agent
-    image: {{ include "aerolvm.image" (dict "root" . "name" "aerolvm") }}
-    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    image: {{ include "aerolvm.image" (dict "root" $root "name" "aerolvm") }}
+    imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+    {{- if $cluster }}
+    command: ["/bin/bash", "-c"]
+    args:
+      - |
+        set -eu
+        # This node's settings and the cluster files its setup container
+        # wrote, loaded as systemd loads them on a VM. The pod's own
+        # settings beat both files, as sandboxd's own loader has it.
+        pod_env="$(export -p)"
+        set -a
+        . /etc/sandboxd/sandboxd.env
+        [ -s /etc/sandboxd/cluster.env ] && . /etc/sandboxd/cluster.env
+        set +a
+        eval "$pod_env"
+        exec /usr/local/bin/sandboxd
+    {{- else }}
     command: ["/usr/local/bin/sandboxd"]
+    {{- end }}
     securityContext:
       runAsNonRoot: true
       allowPrivilegeEscalation: false
@@ -314,17 +368,27 @@ containers:
       capabilities:
         drop: ["ALL"]
     env:
+      {{- if not $cluster }}
       - name: SB_PAT_TOKEN
         valueFrom:
           secretKeyRef:
-            name: {{ include "aerolvm.tokenSecret" . }}
+            name: {{ include "aerolvm.tokenSecret" $root }}
             key: SB_PAT_TOKEN
+      {{- end }}
       - name: SB_NODE_NAME
         valueFrom:
           fieldRef:
             fieldPath: metadata.name
+      {{- if $cluster }}
+      # This pod's address: the egress gateway's, for its sandbox pods.
+      - name: POD_IP
+        valueFrom:
+          fieldRef:
+            fieldPath: status.podIP
+      {{- else }}
       # This worker, as its sandbox pods' label and its certificate name it.
-      - { name: SB_NODE_ID, value: {{ include "aerolvm.podWorkerID" . | quote }} }
+      - { name: SB_NODE_ID, value: {{ include "aerolvm.podWorkerID" $root | quote }} }
+      {{- end }}
       - { name: SB_API_HOST, value: "0.0.0.0" }
       - { name: SB_API_PORT, value: "21212" }
       # A folder of the state volume's: sandboxd makes it, owner only, and
@@ -340,28 +404,42 @@ containers:
       - { name: SB_DOCKER_ENABLED, value: "false" }
       - { name: SB_ENABLE_CADDY, value: "false" }
       - { name: SB_KUBEPOD_NAMESPACE, value: {{ $p.sandboxNamespace | quote }} }
-      - { name: SB_KUBEPOD_RUNTIME_CLASSES, value: {{ include "aerolvm.podRuntimeClassesEnv" . | quote }} }
-      - { name: SB_KUBEPOD_DEFAULT_RUNTIME, value: {{ include "aerolvm.podDefaultRuntime" . | quote }} }
+      - { name: SB_KUBEPOD_RUNTIME_CLASSES, value: {{ include "aerolvm.podRuntimeClassesEnv" $root | quote }} }
+      - { name: SB_KUBEPOD_DEFAULT_RUNTIME, value: {{ include "aerolvm.podDefaultRuntime" $root | quote }} }
       # The runtime a create that names none gets, and the runtimes this
       # worker offers (GET /v1/runtimes).
-      - { name: SB_CONTAINER_RUNTIME, value: {{ include "aerolvm.podDefaultRuntime" . | quote }} }
+      - { name: SB_CONTAINER_RUNTIME, value: {{ include "aerolvm.podDefaultRuntime" $root | quote }} }
       - { name: SB_HOST_RUNTIMES, value: {{ keys ($p.runtimeClasses | default dict) | sortAlpha | join "," | quote }} }
       # Each sandbox pod's first container copies toolboxd from this image.
-      - { name: SB_KUBEPOD_TOOLBOX_IMAGE, value: {{ $toolbox.image | default (include "aerolvm.image" (dict "root" . "name" "aerolvm")) | quote }} }
+      - { name: SB_KUBEPOD_TOOLBOX_IMAGE, value: {{ $toolbox.image | default (include "aerolvm.image" (dict "root" $root "name" "aerolvm")) | quote }} }
       - { name: SB_KUBEPOD_TOOLBOX_PATH, value: {{ $toolbox.path | default "/usr/local/bin/toolboxd" | quote }} }
+      {{- if $cluster }}
+      # The cell's CA, which every sandbox pod checks this worker against:
+      # the operator publishes it in the sandbox namespace. The worker's
+      # certificate is its cluster node certificate (node:<id>).
+      - { name: SB_KUBEPOD_WORKER_CA_CONFIGMAP, value: {{ printf "%s-worker-ca" $root.Values.cluster.name | quote }} }
+      {{- else }}
       # The CA every sandbox pod checks this worker against (public), and
       # this worker's certificate, read again when it is renewed.
-      - { name: SB_KUBEPOD_WORKER_CA_CONFIGMAP, value: {{ include "aerolvm.podWorkerCAConfigMap" . | quote }} }
+      - { name: SB_KUBEPOD_WORKER_CA_CONFIGMAP, value: {{ include "aerolvm.podWorkerCAConfigMap" $root | quote }} }
       - { name: SB_KUBEPOD_CLIENT_CERT, value: /etc/aerolvm/worker-cert/tls.crt }
       - { name: SB_KUBEPOD_CLIENT_KEY, value: /etc/aerolvm/worker-cert/tls.key }
+      {{- end }}
       # Sandbox egress (plans/security-gaps-m1-m4.md §6.3): every sandbox
-      # pod is pointed at the egress gateway's Service (its proxy and its
-      # DNS server), and the gateway, the egress container below, gets each
+      # pod is pointed at the egress gateway (its proxy and its DNS
+      # server), and the gateway, the egress container below, gets each
       # pod's policy over its control socket. With the NetworkPolicy in
       # force a pod reaches nothing else, so per-sandbox rules hold.
-      - { name: SB_KUBEPOD_EGRESS_SERVICE, value: {{ printf "%s.%s.svc" (include "aerolvm.podEgressService" .) .Release.Namespace | quote }} }
+      {{- if $cluster }}
+      # This worker's own gateway, at this pod's address: a sandbox pod
+      # reaches no other worker's (M4 PR 10).
+      - { name: SB_KUBEPOD_EGRESS_SERVICE, value: "$(POD_IP)" }
+      - { name: SB_KUBEPOD_EGRESS_PROXY_PORT, value: "15080" }
+      {{- else }}
+      - { name: SB_KUBEPOD_EGRESS_SERVICE, value: {{ printf "%s.%s.svc" (include "aerolvm.podEgressService" $root) $root.Release.Namespace | quote }} }
       - { name: SB_KUBEPOD_EGRESS_PROXY_PORT, value: "3128" }
-      - { name: SB_KUBEPOD_EGRESS_ENFORCED, value: {{ and .Values.networkPolicy.enabled $p.networkPolicyEnforced | toString | quote }} }
+      {{- end }}
+      - { name: SB_KUBEPOD_EGRESS_ENFORCED, value: {{ and $root.Values.networkPolicy.enabled $p.networkPolicyEnforced | toString | quote }} }
       - { name: SB_EGRESS_GATEWAY_SOCKET, value: /run/aerolvm-egress/gw/egress-gateway.sock }
       {{- with $p.startTimeout }}
       - { name: SB_KUBEPOD_START_TIMEOUT, value: {{ toString . | quote }} }
@@ -377,12 +455,12 @@ containers:
       - { name: SB_KUBEPOD_POOL_IDLE_TTL, value: {{ toString $wp.idleTTL | quote }} }
       - { name: SB_KUBEPOD_POOL_REFILL_INTERVAL, value: {{ toString $wp.refillInterval | quote }} }
       {{- end }}
-      {{- with .Values.worker.registryCA.existingConfigMap }}
+      {{- with $root.Values.worker.registryCA.existingConfigMap }}
       - { name: SSL_CERT_DIR, value: "/etc/ssl/certs:/etc/aerolvm/registry-ca" }
       {{- end }}
-      {{- with include "aerolvm.identityEnv" . }}{{ . | nindent 6 }}{{ end }}
-      {{- with include "aerolvm.auditEnv" . }}{{ . | nindent 6 }}{{ end }}
-      {{- range $k, $v := .Values.worker.extraEnv }}
+      {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- range $k, $v := $root.Values.worker.extraEnv }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
       {{- end }}
     ports:
@@ -391,33 +469,37 @@ containers:
       httpGet: { path: /ready, port: api }
       periodSeconds: 5
     resources:
-      {{- toYaml .Values.worker.agent.resources | nindent 6 }}
+      {{- toYaml $root.Values.worker.agent.resources | nindent 6 }}
     volumeMounts:
+      {{- if $cluster }}
+      - { name: etc, mountPath: /etc/sandboxd }
+      {{- end }}
       - { name: state, mountPath: /var/lib/sandboxd }
       # Its root disk is read only: a writable /tmp and run folder.
       - { name: run-sandboxd, mountPath: /run/sandboxd }
       - { name: tmp, mountPath: /tmp }
+      {{- if not $cluster }}
       - { name: worker-cert, mountPath: /etc/aerolvm/worker-cert, readOnly: true }
+      {{- end }}
       # The egress gateway's control socket, in the egress container's
       # folder, which this container reads only.
       - { name: run-egress, mountPath: /run/aerolvm-egress, readOnly: true }
-      {{- if .Values.worker.registryCA.existingConfigMap }}
+      {{- if $root.Values.worker.registryCA.existingConfigMap }}
       - { name: registry-ca, mountPath: /etc/aerolvm/registry-ca, readOnly: true }
       {{- end }}
-      {{- with include "aerolvm.identityFileMount" . }}{{ . | nindent 6 }}{{ end }}
-      {{- with include "aerolvm.auditMount" . }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   # The egress gateway, explicit mode: sandbox pods name its proxy
   # (toolboxd sets HTTP_PROXY) and use it as their DNS server, and it
   # decides each connection and query on the sandbox's own rules, by the
   # pod's address. No kernel table, so no rights: not root, no
-  # capability, ports above 1024. Its own process, so a restart of
-  # sandboxd keeps sandbox traffic flowing. It dials for sandboxes from
-  # this pod, so it refuses what sandboxd would: the private ranges, the
-  # cloud metadata address, worker.egressDenyFloor and
-  # worker.egressPrivateRanges.
+  # capability. Its own process, so a restart of sandboxd keeps sandbox
+  # traffic flowing. It dials for sandboxes from this pod, so it refuses
+  # what sandboxd would: the private ranges, the cloud metadata address,
+  # worker.egressDenyFloor and worker.egressPrivateRanges.
   - name: egress
-    image: {{ include "aerolvm.image" (dict "root" . "name" "aerolvm") }}
-    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    image: {{ include "aerolvm.image" (dict "root" $root "name" "aerolvm") }}
+    imagePullPolicy: {{ $root.Values.image.pullPolicy }}
     command: ["/usr/local/bin/sandboxd", "egress-gateway"]
     securityContext:
       runAsNonRoot: true
@@ -436,46 +518,63 @@ containers:
       - { name: SB_EGRESS_PEER_CGROUP, value: none }
       - { name: SB_EGRESS_STATE_DIR, value: /var/lib/aerolvm-egress }
       - { name: SB_EGRESS_PROXY_PORT, value: "15080" }
+      {{- if $cluster }}
+      # Port 53 of the pod's address, which sandbox pods use as their DNS
+      # server with no Service in between (the pod's sysctl lets it bind).
+      - { name: SB_EGRESS_DNS_PORT, value: "53" }
+      {{- else }}
       - { name: SB_EGRESS_DNS_PORT, value: "53054" }
-      {{- include "aerolvm.egressRangeEnv" . | nindent 6 }}
+      {{- end }}
+      {{- include "aerolvm.egressRangeEnv" $root | nindent 6 }}
     ports:
       - { name: egress-proxy, containerPort: 15080, protocol: TCP }
+      {{- if $cluster }}
+      - { name: egress-dns, containerPort: 53, protocol: UDP }
+      - { name: egress-dns-tcp, containerPort: 53, protocol: TCP }
+      {{- else }}
       - { name: egress-dns, containerPort: 53054, protocol: UDP }
       - { name: egress-dns-tcp, containerPort: 53054, protocol: TCP }
+      {{- end }}
     resources:
-      {{- toYaml .Values.worker.egress.resources | nindent 6 }}
+      {{- toYaml $root.Values.worker.egress.resources | nindent 6 }}
     volumeMounts:
       - { name: run-egress, mountPath: /run/aerolvm-egress }
       - { name: egress-state, mountPath: /var/lib/aerolvm-egress }
 volumes:
-  {{- with include "aerolvm.identityFileVolume" . }}{{ . | nindent 2 }}{{ end }}
-  {{- with include "aerolvm.auditVolume" . }}{{ . | nindent 2 }}{{ end }}
+  {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   # sandboxd's database and each sandbox's kept pod spec. On a
   # PersistentVolume, a new worker pod finds its sandboxes again; on an
   # emptyDir, deleting the pod loses them, and the next worker removes
   # their pods.
   - name: state
-    {{- toYaml .Values.worker.stateVolume | nindent 4 }}
+    {{- toYaml $root.Values.worker.stateVolume | nindent 4 }}
   - { name: run-sandboxd, emptyDir: {} }
   - { name: tmp, emptyDir: {} }
   # The egress gateway's control socket folder, and its snapshot: a
   # restarted gateway keeps every sandbox shut until sandboxd syncs it.
   - { name: run-egress, emptyDir: {} }
   - { name: egress-state, emptyDir: {} }
+  {{- if $cluster }}
+  # /etc/sandboxd: the node's settings and cluster files, written by the
+  # setup container the operator adds.
+  - { name: etc, emptyDir: {} }
+  {{- else }}
   # By key: the certificate and its key, nothing else the Secret holds.
   # 0440 (288), and the pod's group (fsGroup): the agent alone reads them.
   - name: worker-cert
     secret:
-      secretName: {{ include "aerolvm.podWorkerCertSecret" . }}
+      secretName: {{ include "aerolvm.podWorkerCertSecret" $root }}
       defaultMode: 288
       items:
         - { key: tls.crt, path: tls.crt }
         - { key: tls.key, path: tls.key }
-  {{- with .Values.worker.registryCA.existingConfigMap }}
+  {{- end }}
+  {{- with $root.Values.worker.registryCA.existingConfigMap }}
   - name: registry-ca
     configMap:
       name: {{ . }}
       items:
-        - { key: {{ $.Values.worker.registryCA.key | default "ca.crt" | quote }}, path: registry-ca.crt }
+        - { key: {{ $root.Values.worker.registryCA.key | default "ca.crt" | quote }}, path: registry-ca.crt }
   {{- end }}
 {{- end -}}
