@@ -418,16 +418,19 @@ func TestConfidentialSweepNeverStops(t *testing.T) {
 	}
 }
 
-// A decommission's move of a confidential sandbox is refused for good
-// (runtime.ErrNotMovable, the answer cluster.MoveRefusedPrefix starts): the
-// leader stops asking. Nothing is fenced or stopped.
+// A decommission's move or stop of a confidential sandbox whose disk key
+// lives only in its guest is refused for good (runtime.ErrNotMovable, the
+// answer cluster.MoveRefusedPrefix starts): the leader stops asking.
+// Nothing is fenced or stopped. (With KMS it moves by its disk:
+// confidential_move_test.go.)
 func TestConfidentialSandboxIsNotMoved(t *testing.T) {
 	ctx := context.Background()
 	svc, rt, id := newConfidentialSandbox(t, ctx)
 	stops := len(rt.stopRefs)
 	for name, answer := range map[string]map[string]string{
-		"release for a move":    svc.ReleaseForMove(ctx, []string{id}, nil),
-		"stop for decommission": svc.StopForDecommission(ctx, []string{id}, nil),
+		"release for a move":          svc.ReleaseForMove(ctx, []string{id}, nil),
+		"stop for decommission":       svc.StopForDecommission(ctx, []string{id}, nil),
+		"release for a snapshot move": {id: svc.ReleaseForSnapshotMove(ctx, id, "worker-b", "")},
 	} {
 		if got := answer[id]; !strings.HasPrefix(got, cluster.MoveRefusedPrefix) || !strings.Contains(got, "confidential") {
 			t.Errorf("%s answered %q", name, got)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,63 @@ func TestFSMKeepsTheConfidentialRecord(t *testing.T) {
 		if got, gotImage := recordOf(t, f, "sb-1"); got || gotImage != "" {
 			t.Errorf("fv %d: a new lifetime kept the old record: %v %q", active, got, gotImage)
 		}
+	}
+}
+
+// A confidential sandbox's disk move (plans/security-gaps-m1-m4.md D19)
+// ends in the leader's swap: opReassign with the move's handoff token. The
+// swap keeps the server's record, image and all, so the new owner's
+// release reads the same record; a swap command that carries a record
+// changes nothing. A replay of the swap (a log replayed after a leader
+// change, or a second leader's late try) fails the owner fence and leaves
+// owner and record as they were, and a move back keeps it too. No worker
+// may send a reassign that carries a record.
+func TestFSMDiskMoveKeepsTheConfidentialRecord(t *testing.T) {
+	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const other = "registry.example/app@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	f := newPlacementFSM()
+	f.activeFV.Store(confidentialRecordFSMOpsVersion)
+	swap := func(from, to, token string) command {
+		return command{Op: opReassign, SandboxID: "sb-1", OwnerNodeID: to, ExpectedIncarnationID: "inc-1",
+			ExpectedOwnerNodeID: from, ExpectedOwnerNodeIDSet: true, ExpectedMoveToken: token, ReassignCause: reassignCauseFailover}
+	}
+	handoff := func(owner, token string) command {
+		return command{Op: opMoveHandoff, SandboxID: "sb-1", ExpectedIncarnationID: "inc-1", ExpectedOwnerNodeID: owner, ExpectedOwnerNodeIDSet: true, MoveToken: token}
+	}
+	carrying := swap("wkr-2", "wkr-1", "tok-2")
+	carrying.Confidential, carrying.ConfidentialImage = true, other
+	steps := []struct {
+		name    string
+		cmd     command
+		fails   bool
+		owner   string
+		version int64
+	}{
+		{"reserve", command{Op: opReserve, SandboxID: "sb-1", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:a",
+			Spec: confidentialSpec(image), ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image}, false, "wkr-1", 0},
+		{"place", command{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: "wkr-1", ExpectedIncarnationID: "inc-1"}, false, "wkr-1", 0},
+		{"open the handoff", handoff("wkr-1", "tok-1"), false, "wkr-1", 0},
+		{"the swap", swap("wkr-1", "wkr-2", "tok-1"), false, "wkr-2", 0},
+		{"the swap replayed", swap("wkr-1", "wkr-2", "tok-1"), true, "wkr-2", 0},
+		{"a move back", handoff("wkr-2", "tok-2"), false, "wkr-2", 0},
+		{"its swap carries another record", carrying, false, "wkr-1", 0},
+	}
+	for i, s := range steps {
+		res := applyFSMCommand(t, f, uint64(1+i), s.cmd)
+		if err, _ := res.(error); (err != nil) != s.fails {
+			t.Fatalf("%s: %v", s.name, err)
+		}
+		p, _ := f.get("sb-1")
+		if strings.TrimSpace(p.OwnerNodeID) != s.owner {
+			t.Fatalf("%s: owner %q, want %q", s.name, p.OwnerNodeID, s.owner)
+		}
+		if got, gotImage := recordOf(t, f, "sb-1"); !got || gotImage != image {
+			t.Fatalf("%s: record %v %q", s.name, got, gotImage)
+		}
+	}
+	st := fakeProposalState{placements: map[string]Placement{"sb-1": {SandboxID: "sb-1", OwnerNodeID: "wkr-1", IncarnationID: "inc-1"}}}
+	if peerMayPropose(JoinRoleWorker, "wkr-1", carrying, st) {
+		t.Fatal("a worker may send a reassign that carries a record")
 	}
 }
 
