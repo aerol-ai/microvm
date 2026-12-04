@@ -222,17 +222,35 @@ same_account() {
   [[ "$got" == "$want" ]] || refuse "this machine's AWS credentials (\"$got\") are not the account $name was made in"
 }
 
+# masked: stdin to stdout, with each 12-digit number (the form of an AWS
+# account ID) written as <account>. For command output that goes into the
+# run's log: a log is quoted in reports, and the account ID must not be.
+masked() {
+  perl -pe 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
+}
+
 # wait_until <seconds> <what> <cmd...>: polls every 5 s. A dry run waits not.
+# Each try's output and errors go to a file, not to /dev/null. On a time-out
+# the log gets the last try's exit status and last lines, masked: a check
+# that failed with no word for 8 minutes left nothing that said why (live
+# run m4p-1205a). The command still runs in this shell, as before.
 wait_until() {
-  local limit="$1" what="$2" end
+  local limit="$1" what="$2" end out rc=""
   shift 2
   [[ "$dry" == 1 ]] && { echo "dry-run: (wait up to ${limit}s) $what" >&2; return 0; }
+  out="$(mktemp "$sd/.wait.XXXXXX")" || return 1
   end=$(( $(now) + limit ))
   while (( $(now) < end )); do
-    "$@" >/dev/null 2>&1 && return 0
+    "$@" >"$out" 2>&1 && { rm -f "$out"; return 0; }
+    rc=$?
     sleep 5
   done
   say "timed out after ${limit}s: $what"
+  if [[ -n "$rc" ]]; then
+    say "  last try: exit status $rc"
+    tail -n 10 "$out" | cut -c1-300 | masked | while IFS= read -r l; do say "  last try: $l"; done || true
+  fi
+  rm -f "$out"
   return 1
 }
 
