@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -138,12 +139,17 @@ func TestSnapshotMoveBetweenTwoWorkers(t *testing.T) {
 	defer srv.Close()
 	dst, dstRT, dstC := moveWorker(t, "worker-b", cipher)
 	dstC.srv = srv
+	var logs bytes.Buffer
+	dst.logger = slog.New(slog.NewTextHandler(&logs, nil))
 
 	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
 		t.Fatalf("import: %v", err)
+	}
+	if strings.Contains(logs.String(), "not imported") {
+		t.Fatalf("a good import logged a failure:\n%s", logs.String())
 	}
 	if !bytes.Equal(dstRT.imported, srcRT.snapshot) {
 		t.Fatalf("the target got %d bytes of snapshot, want %d", len(dstRT.imported), len(srcRT.snapshot))
@@ -202,11 +208,26 @@ func TestSnapshotMoveRefusals(t *testing.T) {
 	other, _ := secrets.NewCipher("", filepath.Join(t.TempDir(), "other.key"))
 	dst, dstRT, dstC := moveWorker(t, "worker-b", other)
 	dstC.srv = srv
-	if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err == nil {
+	var logs bytes.Buffer
+	dst.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil)
+	if err == nil {
 		t.Fatal("a bundle sealed with another key was imported")
 	}
 	if _, err := dst.store.Get(ctx, "sb-vm"); err == nil || dst.movesIn.held("sb-vm", time.Now()) || dstRT.dropped == 0 {
 		t.Fatalf("a failed import left something: row err %v, held %v, dropped %d", err, dst.movesIn.held("sb-vm", time.Now()), dstRT.dropped)
+	}
+	// The target logs its refusal with the ids and the error the leader
+	// gets, and nothing the bundle holds.
+	for _, want := range []string{"level=WARN", "a sandbox moving here was not imported", "sandbox_id=sb-vm", "lifetime=inc-1", "source=worker-a", err.Error()} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the target's log lacks %q:\n%s", want, logs.String())
+		}
+	}
+	for _, secret := range []string{"guest-token", "vm memory"} {
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("the target's log has %q from the bundle:\n%s", secret, logs.String())
+		}
 	}
 	// A sandbox that is not Firecracker is not moved by snapshot, and never
 	// will be from here: refused for good, so the leader stops asking.
