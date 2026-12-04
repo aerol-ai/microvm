@@ -544,3 +544,83 @@ func TestRenderedEnterpriseTemplates(t *testing.T) {
 		}
 	}
 }
+
+// The chart's pod-mode worker template in cluster mode (M4 PR 10) stamps
+// into a pod-mode worker: sandboxd and its egress gateway, both stamped
+// with the release, no runtime container, the pool's quota, a setup
+// container with no rights that writes only the node's files, and the
+// worker pod's own address as its sandboxes' egress gateway, which the
+// setup's sandboxd.env carries too ($(POD_IP) defined before its use). CI
+// renders it into AEROLVM_POD_TEMPLATES_PODMODE; without it the test skips.
+func TestRenderedPodModeWorkerTemplate(t *testing.T) {
+	path := os.Getenv("AEROLVM_POD_TEMPLATES_PODMODE")
+	if path == "" {
+		t.Skip("AEROLVM_POD_TEMPLATES_PODMODE not set: no rendered chart to check")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cm corev1.ConfigMap
+	if err := yaml.Unmarshal(raw, &cm); err != nil {
+		t.Fatal(err)
+	}
+	tm, err := ParsePodTemplate(cm.Data[TemplateWorker])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !PodModeWorker(&tm.Spec) || containerIndex(tm.Spec.Containers, RuntimeContainer) >= 0 {
+		t.Fatal("the rendered pod-mode template is not a pod-mode worker, or has a runtime container")
+	}
+	c := testCluster()
+	pool := c.Spec.WorkerPools[0]
+	pool.Quota = &v1.QuotaSpec{CPU: 6, MemoryGiB: 12}
+	pod, err := Stamp(tm, StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("prod-general-0", v1.RoleWorker, "general", "z-a"),
+		Namespace: testWorkerNS, Version: "v0.7.2", Pool: &pool})
+	if err != nil {
+		t.Fatalf("stamp: %v", err)
+	}
+	for _, name := range []string{AgentContainer, EgressContainer} {
+		if i := containerIndex(pod.Spec.Containers, name); i < 0 || pod.Spec.Containers[i].Image != "registry.example/aerol/aerolvm:v0.7.2" {
+			t.Fatalf("%s: image not stamped", name)
+		}
+	}
+	agent := pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)]
+	if envValue(agent.Env, "SB_KUBEPOD_QUOTA_CPU") != "6" || envValue(agent.Env, "SB_KUBEPOD_QUOTA_MEMORY_MB") != "12288" || envValue(agent.Env, "SB_NODE_ZONE") != "z-a" {
+		t.Fatalf("stamped quota and zone: %v", agent.Env)
+	}
+	podIP, gw := -1, -1
+	for i, e := range agent.Env {
+		switch e.Name {
+		case "POD_IP":
+			podIP = i
+		case "SB_KUBEPOD_EGRESS_SERVICE":
+			gw = i
+			if e.Value != "$(POD_IP)" {
+				t.Fatalf("egress gateway %q, want the pod's own address", e.Value)
+			}
+		}
+	}
+	if podIP < 0 || gw < podIP {
+		t.Fatalf("POD_IP at %d, the gateway setting at %d: the kubelet expands only a variable defined before", podIP, gw)
+	}
+	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != SetupContainer {
+		t.Fatalf("init containers %+v: want setup alone (no preflight on a pod-mode worker)", pod.Spec.InitContainers)
+	}
+	setup := pod.Spec.InitContainers[0]
+	if setup.Env[0].Name != "POD_IP" || envValue(setup.Env, "SB_KUBEPOD_EGRESS_SERVICE") != "$(POD_IP)" {
+		t.Fatal("setup writes sandboxd.env without the pod's address first")
+	}
+	for _, m := range setup.VolumeMounts {
+		if m.Name != EtcVolume && m.Name != StateVolume && m.Name != JoinIdentityVolume && m.Name != "tmp" {
+			t.Fatalf("setup mounts %s", m.Name)
+		}
+	}
+	sc := setup.SecurityContext
+	if sc == nil || *sc.Privileged || *sc.AllowPrivilegeEscalation || sc.Capabilities == nil || sc.Capabilities.Drop[0] != "ALL" {
+		t.Fatalf("setup security %+v", sc)
+	}
+	if v := volumeNamed(pod.Spec.Volumes, JoinIdentityVolume); v == nil || v.Projected == nil || *v.Projected.DefaultMode != 0o440 {
+		t.Fatalf("join token volume %+v: the pod has an fsGroup, so 0440 reads", v)
+	}
+}

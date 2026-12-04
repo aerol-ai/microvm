@@ -30,6 +30,14 @@
 #                                  # alone (go build -overlay on
 #                                  # internal/rootswap/release-keys.pub).
 #                                  # Never push these images.
+#   AEROL_K8S_MODE=cluster AEROL_K8S_INSTALL_MODE=pod make k8s-dev
+#                                  # pod mode in a cluster (install.mode: pod,
+#                                  # M4 PR 10): the operator makes pod-mode
+#                                  # workers, two to start, each sandbox a
+#                                  # pod of its own on the runc RuntimeClass
+#                                  # (kind has no gVisor). Then
+#                                  # integration-tests/k8s/podmode-cluster.sh.
+#                                  # Set KUBECONFIG to a file of the run's own.
 #   AEROL_K8S_WASM_V8=1 ...        # with WASM and V8-isolate sandboxes on
 #                                  # (worker.wasm.enabled,
 #                                  # worker.isolate.enabled), in either
@@ -62,6 +70,17 @@ privilege_flags=()
 [[ "$privilege" == split ]] && privilege_flags=(--set privilegeMode=split)
 hosts_flags=()
 [[ "${AEROL_K8S_WASM_V8:-0}" == 1 ]] && hosts_flags=(--set worker.wasm.enabled=true --set worker.isolate.enabled=true)
+install_mode="${AEROL_K8S_INSTALL_MODE:-default}"
+case "$install_mode" in
+  default) ;;
+  pod)
+    # Single mode's pod-mode proof installs the chart itself
+    # (integration-tests/k8s/podmode.sh).
+    [[ "$mode" == cluster ]] || { echo "k8s-dev: AEROL_K8S_INSTALL_MODE=pod is for AEROL_K8S_MODE=cluster; single mode's is integration-tests/k8s/podmode.sh" >&2; exit 2; }
+    [[ "$privilege" == single && "${AEROL_K8S_WASM_V8:-0}" != 1 && "$edge" != 1 ]] ||
+      { echo "k8s-dev: pod mode takes no split privilege mode, no WASM or V8 isolates and no edge" >&2; exit 2; } ;;
+  *) echo "k8s-dev: AEROL_K8S_INSTALL_MODE is default or pod, got $install_mode" >&2; exit 2 ;;
+esac
 # A signed helper carries a release version (internal/rootswap), so split
 # builds one too.
 tag="dev"
@@ -208,7 +227,50 @@ YAML
   ca_flags=(--set cluster.externalCA.issuerRef.name=aerolvm-dev-bank-ca)
 fi
 
-if [[ "$mode" == cluster ]]; then
+if [[ "$mode" == cluster && "$install_mode" == pod ]]; then
+  # Pod mode: each sandbox is a pod on a RuntimeClass. kind has no gVisor:
+  # runc, allowed on purpose for this throwaway cluster.
+  if ! kubectl --context "kind-$cluster" get runtimeclass runc >/dev/null 2>&1; then
+    printf 'apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata: {name: runc}\nhandler: runc\n' |
+      kubectl --context "kind-$cluster" apply -f - >/dev/null
+  fi
+  # Two pod-mode workers, small, each placing up to 2 CPU and 4 GiB of
+  # sandbox pods (its quota); kind's network plugin enforces NetworkPolicy.
+  cat >"$dist/cluster-values.yaml" <<'VALUES'
+mode: cluster
+install:
+  mode: pod
+podMode:
+  runtimeClasses: { docker: runc, gvisor: null }
+  allowRunc: true
+  networkPolicyEnforced: true
+worker:
+  defaultRuntime: docker
+  agent:
+    resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: "1", memory: 1Gi } }
+cluster:
+  zones: [z-a, z-b, z-c]
+  servers:
+    count: 3
+    storage: { size: 1Gi }
+    resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: "1", memory: 1Gi } }
+  gateways:
+    minReplicas: 3
+    resources: { requests: { cpu: 100m, memory: 256Mi }, limits: { cpu: "1", memory: 1Gi } }
+    service: { type: ClusterIP }
+  workerPools:
+    - name: general
+      runtimes: [runc]
+      machine: { cpu: 4, memoryGiB: 8 }
+      quota: { cpu: 2, memoryGiB: 4 }
+      minWorkers: 2
+      maxWorkers: 4
+      headroomPercent: 0
+      decommission: { drainWindow: 30s, deadline: 5m }
+  operator:
+    replicas: 1
+VALUES
+elif [[ "$mode" == cluster ]]; then
   # Small requests: kind's nodes all share this machine. Each node reports
   # the whole machine, so the pods fit on paper; little runs in them.
   cat >"$dist/cluster-values.yaml" <<'VALUES'
@@ -234,6 +296,8 @@ cluster:
   operator:
     replicas: 1
 VALUES
+fi
+if [[ "$mode" == cluster ]]; then
   kubectl --context "kind-$cluster" create namespace "$namespace" --dry-run=client -o yaml | kubectl --context "kind-$cluster" apply -f - >/dev/null
   # Servers, gateways and the operator run under `restricted` (C5).
   kubectl --context "kind-$cluster" label namespace "$namespace" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
