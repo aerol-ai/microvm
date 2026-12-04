@@ -200,6 +200,20 @@ func (s *Service) currentSigningMode() signingMode {
 	return signingMode{known: true}
 }
 
+// confirmedSigningMode is currentSigningMode for a check an old "no" must
+// not decide (confidentialMoveRefusal): a worker or gateway confirms its
+// copy of the feed first (signingKeyMirror.confirm). A server's FSM needs
+// no such step for it: a lagging one can only still say "no", which that
+// check retries, and "yes" never goes back.
+func (s *Service) confirmedSigningMode() (signingMode, error) {
+	if c, ok := s.Cluster().(signingFeedCluster); ok && s.ClusterEnabled() {
+		if _, server := c.(serverSigningCluster); !server {
+			return s.signingMirror(c).confirm()
+		}
+	}
+	return s.currentSigningMode(), nil
+}
+
 // serversMaySign reports whether servers sign, or this node cannot tell:
 // the SSH bridge gate's rule (ssh_bridge_key.go), which fails closed.
 func (s *Service) serversMaySign() bool {
@@ -536,6 +550,9 @@ type signingKeyMirror struct {
 	keys         map[uint32]ed25519.PublicKey
 	fetchedAt    time.Time
 	triedAt      time.Time
+	// reads counts the reads that answered, so a check that waited on one
+	// can tell whether it did (confirm).
+	reads uint64
 	// inflight is closed when the read in flight ends; nil with none.
 	inflight chan struct{}
 	now      func() time.Time
@@ -555,6 +572,7 @@ func (m *signingKeyMirror) applyLocked(got cluster.SigningKeys, err error) {
 	if err != nil {
 		return
 	}
+	m.reads++
 	if got.SinceUnixNano == 0 && m.since != 0 {
 		return
 	}
@@ -632,4 +650,29 @@ func (m *signingKeyMirror) view(wantKey uint32) mirrorView {
 		mode.on, mode.since = true, m.fetchedAt.Add(signingKeysStaleOff).UnixNano()
 	}
 	return mirrorView{mode: mode, key: m.keys[wantKey]}
+}
+
+// errSigningFeedUnread is a confirm whose read of the feed did not answer.
+var errSigningFeedUnread = errors.New("no server answered the signing feed")
+
+// confirm is the mode for a check that must not act on an old "no": view
+// answers "no" from a copy up to signingKeysStaleOff old, which is right
+// for a token (one signed the old way counts until Since) but not for a
+// confidential disk move, which a "no" holds back. A copy that says
+// servers sign is final: they never stop. Any other copy is read again
+// now, or the read in flight is waited for: one read at a time, each
+// bounded by signingKeysFetchTimeout, so a move check never holds the
+// leader's pass for long. A read that does not answer is an error, never
+// "no". Token checks keep view's window.
+func (m *signingKeyMirror) confirm() (signingMode, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.known || m.since == 0 {
+		before := m.reads
+		m.readLocked()
+		if m.reads == before {
+			return signingMode{}, errSigningFeedUnread
+		}
+	}
+	return signingMode{known: true, on: m.since > 0, since: m.since, oldTokensEnd: m.oldTokensEnd}, nil
 }

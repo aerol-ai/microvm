@@ -65,10 +65,11 @@ import (
 // stopped folder (the manifest with the wrapped key, and the encrypted
 // disk; never memory), and the start there goes through the same
 // attestation, server release and KMS unwrap as any start. Only once
-// servers sign and a server recorded the sandbox as confidential
-// (confidentialMoveRefusal): the target's release must read the server's
-// record, never a row the source sent. One the move cannot take is
-// stopped at the decommission's deadline, as any sandbox that can stop.
+// servers sign and the leader confirms a server recorded the sandbox as
+// confidential (confidentialMoveRefusal): the target's release must read
+// the server's record, never a row the source sent. One the move cannot
+// take is stopped at the decommission's deadline, as any sandbox that can
+// stop.
 // It is never rebuilt on another node from its image (a recreate move):
 // that would give it a new, empty disk.
 
@@ -191,26 +192,54 @@ var errConfidentialNotMovable = runtime.NotMovable("a confidential sandbox whose
 var errConfidentialNotRebuilt = runtime.NotMovable("a confidential sandbox is not rebuilt on another node: that would give it a new, empty disk; without failover.policy=recreate it moves with its disk")
 
 // errConfidentialMoveNoRecord answers a disk move of a confidential
-// sandbox that the control plane cannot vouch for: no server's
-// confidential record, or servers do not sign yet. Its start on the target
-// would then trust a row the source sent. A refusal for good: the record
-// is set at create or never, and turning server signing on is the
-// operator's step; the leader asks again in a later decommission.
-var errConfidentialMoveNoRecord = runtime.NotMovable("a confidential sandbox moves only once servers sign tokens and a server recorded it as confidential at create: the target's release must read that record, not a row the source sends")
+// sandbox whose placement, as the leader answers it, has no server's
+// confidential record (or there is no cluster to keep one). Its start on
+// the target would then trust a row the source sent. A refusal for good
+// (runtime.ErrNotMovable, which the leader remembers for the whole
+// decommission): the record is set at create or never. Only an
+// authoritative answer gives it; anything this node cannot confirm yet is
+// errConfidentialMoveUnconfirmed.
+var errConfidentialMoveNoRecord = runtime.NotMovable("a confidential sandbox moves only with a server's confidential record of it, which a server sets at create: the leader's placement has none, so the target's release would have to trust a row the source sends")
+
+// errConfidentialMoveUnconfirmed wraps why this node cannot confirm yet
+// that a confidential sandbox's disk may move: servers do not sign yet
+// (the leader writes the record itself once its gate opens), the feed
+// that says whether they do did not answer, or the leader's placement
+// could not be read (an election, a lost link). A plain error, never
+// runtime.ErrNotMovable: the leader asks again next pass, and the move
+// goes ahead once it can be confirmed. Until then the sandbox is where it
+// was, and a decommission stops it at its deadline as before.
+var errConfidentialMoveUnconfirmed = errors.New("cannot confirm yet that this confidential sandbox's disk may move")
 
 // confidentialMoveRefusal is why a confidential sandbox's disk may not
-// move off or onto this node, or nil: servers must sign (so the target's
-// release reads the placement, confidential_release.go), and the placement
-// must carry a server's confidential record (cluster fsm_confidential.go),
-// which no worker can write and every reassign keeps. The record is read
-// from this node's view: it is set at the create and never changes for the
-// sandbox's lifetime. A node that is not confidential reads nothing.
-func (s *Service) confidentialMoveRefusal(id string) error {
+// move off or onto this node, or nil. The source asks before it stops the
+// sandbox; the target before it keeps anything (ImportMove), since its
+// release is the one that must read the server's record. Servers must sign
+// (so that release goes to a server, confidential_release.go), read as
+// confirmedSigningMode answers it: never from a worker's old copy of the
+// feed. And the placement must carry a server's confidential record
+// (cluster fsm_confidential.go), which no worker can write and every
+// reassign keeps, read from the leader (AuthoritativePlacementsByIDs, the
+// mTLS internal read): never this node's own view, which on a server can
+// lag and on a worker is a server's answer that turns a failed read into
+// "no placement". Only the leader's answer refuses for good.
+func (s *Service) confidentialMoveRefusal(ctx context.Context, id string) error {
 	c := s.Cluster()
-	if c == nil || !s.currentSigningMode().on {
+	if c == nil {
 		return errConfidentialMoveNoRecord
 	}
-	if p, ok := c.PlacementOf(id); !ok || !p.Confidential {
+	mode, err := s.confirmedSigningMode()
+	if err != nil {
+		return fmt.Errorf("%w: whether servers sign tokens: %v", errConfidentialMoveUnconfirmed, err)
+	}
+	if !mode.on {
+		return fmt.Errorf("%w: servers do not sign tokens yet, so the target's release could not read a server's record", errConfidentialMoveUnconfirmed)
+	}
+	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
+	if err != nil {
+		return fmt.Errorf("%w: the leader's placement: %v", errConfidentialMoveUnconfirmed, err)
+	}
+	if p, ok := got[id]; !ok || !p.Confidential {
 		return errConfidentialMoveNoRecord
 	}
 	return nil
