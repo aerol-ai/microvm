@@ -91,6 +91,22 @@ for step in $(cat /opt/spb/steps); do
         tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
       fi
       ;;
+    sandboxd-kms)
+      # Confidential mode with the customer's KMS key (kms.env in the kit,
+      # from spb_kms_aws.py up): sealed guests whose disk key KMS keeps, so
+      # they stop and start; and the refusals (spb_kms.py).
+      if bash /opt/spb/kit/spb-sandboxd.sh /opt/spb/src /opt/spb/kit kms >/root/spb-sandboxd-setup.log 2>&1; then
+        say "sandboxd setup: $(tail -1 /root/spb-sandboxd-setup.log | cut -c1-300)"
+        spb sandboxd-kms
+      else
+        say "sandboxd setup FAILED; last lines:"
+        tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" | cut -c1-240 | sed 's/^/SPB   /' >/dev/console
+      fi
+      ;;
+    # The sealed env spike (spb_ecdh.py): KMS DeriveSharedSecret with a
+    # Recipient from a guest of AerolVM's kernel (kms.env in the kit, from
+    # spb_kms_aws.py up --keys ecdh-spike).
+    kms-ecdh-spike) spb kms-ecdh-spike ;;
     probe-*) spb probe --what "${step#probe-}" ;;
     *) say "unknown step $step" ;;
   esac

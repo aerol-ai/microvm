@@ -1,5 +1,10 @@
 package runtime
 
+import (
+	"context"
+	"time"
+)
+
 // GuestAttestation is the result of one measured boot's attestation check
 // (plans/security-gaps-m1-m4.md §5.2 point 7): a confidential Nitro VM's
 // guest attested what it booted, and the driver checked the document
@@ -18,7 +23,7 @@ type GuestAttestation struct {
 	Check string
 	// PCR0 and PCR16-18 are the document's, in hex, as it carried them: on
 	// a refusal too, then unverified. Empty when no document was read.
-	PCR0, PCR16, PCR17, PCR18 string
+	PCR0, PCR16, PCR17, PCR18, PCR19 string
 	// DocumentSHA256 is the SHA-256 of the attestation document (the
 	// COSE_Sign1), and Nonce the nonce sent with the request, both in hex.
 	DocumentSHA256 string
@@ -47,7 +52,7 @@ func IsConfidential(rt Runtime) bool {
 const (
 	// GuestAttestationVerified: the document passed every check.
 	GuestAttestationVerified = "verified"
-	// GuestAttestationMeasureMismatch: the guest measured other PCR16-18
+	// GuestAttestationMeasureMismatch: the guest measured other PCR16-19
 	// than the sandbox's, before any document.
 	GuestAttestationMeasureMismatch = "measure_mismatch"
 	// GuestAttestationNoDocument: the guest answered the request without a
@@ -57,4 +62,28 @@ const (
 	// document (no dial, another protocol, a refused boot, a timeout), or
 	// the boot failed after it.
 	GuestAttestationGuestFailed = "guest_failed"
+	// GuestAttestationReleaseRefused: a server made no nonce or released
+	// no token for the guest (its D12 check, or the guest's identity).
+	GuestAttestationReleaseRefused = "release_refused"
 )
+
+// GuestReleaser releases a confidential guest's secrets (plans/security-
+// gaps-m1-m4.md §5.2 point 4; eng review D7, D12, D13): a nonce from a
+// server, then the guest's attestation on it for the sandbox's
+// cloud-identity token, sealed to the guest's own key (pkg/attestbox). The
+// worker carries the sealed token and cannot read it. *service.Service
+// implements it; the Firecracker driver asks it during a confidential boot.
+type GuestReleaser interface {
+	GuestReleaseNonce(ctx context.Context, sandboxID string) ([]byte, error)
+	ReleaseGuestToken(ctx context.Context, sandboxID string, nonce, nsmAnswer []byte) (GuestRelease, error)
+}
+
+// GuestRelease is a released token, sealed to the guest's key, and when
+// it expires.
+type GuestRelease struct {
+	Sealed  []byte
+	Expires time.Time
+	// KeyID is the signing key's id (the token's kid): the sandbox's
+	// identity row records it, as for a plain push.
+	KeyID string
+}

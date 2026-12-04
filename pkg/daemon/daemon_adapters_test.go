@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"os"
@@ -601,5 +603,56 @@ func TestWireDockerOwnPause(t *testing.T) {
 		if got := wireDockerOwnPause(ctx, tc.cfg, c, tc.rulesOn, tc.pool, time.Now()); got != tc.want {
 			t.Errorf("%s: started = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// The adapter hands the OCI builder's image drive through: a confidential
+// VM's drive is the image by digest, then the agent.
+func TestFirecrackerRootfsAdapter_BuildImageDrive(t *testing.T) {
+	dir := t.TempDir()
+	sum := func(b []byte) string { s := sha256.Sum256(b); return hex.EncodeToString(s[:]) }
+	config, layer := []byte(`{"os":"linux"}`), []byte("layer")
+	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",` +
+		`"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:` + sum(config) + `","size":14},` +
+		`"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:` + sum(layer) + `","size":5}]}`)
+	blobs := filepath.Join(dir, "blobs")
+	if err := os.MkdirAll(blobs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range [][]byte{config, layer} {
+		if err := os.WriteFile(filepath.Join(blobs, sum(b)), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skopeo := filepath.Join(dir, "skopeo")
+	script := "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\ncase \"$*\" in\n" +
+		"  *\" inspect \"*) cat " + filepath.Join(dir, "manifest") + " ;;\n" +
+		"  *\" copy \"*) mkdir -p \"${last#dir:}\" && cp " + blobs + "/* \"${last#dir:}/\" ;;\nesac\n"
+	if err := os.WriteFile(skopeo, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agent := filepath.Join(dir, "toolboxd")
+	if err := os.WriteFile(agent, []byte("agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := oci.New(oci.Config{SkopeoBin: skopeo, UmociBin: "umoci", Mkfs4Bin: "mkfs", WorkDir: filepath.Join(dir, "work")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &firecrackerRootfsAdapter{inner: builder}
+	digest := "sha256:" + sum(manifest)
+	out := filepath.Join(dir, "image.drive")
+	d, err := a.BuildImageDrive(context.Background(), fcruntime.ImageDriveRequest{ImageRef: "docker://app@" + digest, Digest: digest, AgentPath: agent, OutPath: out})
+	if err != nil {
+		t.Fatalf("BuildImageDrive: %v", err)
+	}
+	if d.Agent != "sha256:"+sum([]byte("agent")) || d.SizeBytes <= 0 {
+		t.Fatalf("drive %+v", d)
+	}
+	if _, err := a.BuildImageDrive(context.Background(), fcruntime.ImageDriveRequest{ImageRef: "docker://app:latest", Digest: digest, AgentPath: agent, OutPath: out}); err == nil {
+		t.Fatal("an image by tag took")
 	}
 }

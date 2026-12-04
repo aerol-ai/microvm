@@ -313,3 +313,30 @@ func TestMarkNodeGoneOnLeader(t *testing.T) {
 		t.Fatal("a cleared node is due")
 	}
 }
+
+// M4 PR 10: a pod-mode worker reads every lease/5 and tries a failed read
+// again within lease/15 (internal/service ownership_lease_pod.go). Every gap
+// that cadence leaves between two answered reads, up to two failed tries in
+// a row, is inside readInterval, so such a worker still counts as renewing
+// by reads; a gap past it never does.
+func TestRenewingByReadsCoversThePodModeCadence(t *testing.T) {
+	const lease = 15 * time.Second
+	every, retry := lease/5, lease/15
+	cases := []struct {
+		name string
+		gap  time.Duration
+		want bool
+	}{
+		{"default cadence", lease / 3, true},
+		{"pod mode, every read answered", every, true},
+		{"pod mode, one failed read then its retry", every + retry, true},
+		{"pod mode, two failed reads then a retry", every + 2*retry, true},
+		{"a gap past the read interval", readInterval(lease) + time.Millisecond, false},
+		{"the first contact (no gap)", 0, false},
+	}
+	for _, tc := range cases {
+		if got := renewingByReads(contact{at: time.Unix(1000, 0), gap: tc.gap}, lease); got != tc.want {
+			t.Errorf("%s: renewingByReads(gap %s) = %v, want %v", tc.name, tc.gap, got, tc.want)
+		}
+	}
+}

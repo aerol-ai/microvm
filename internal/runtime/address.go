@@ -106,6 +106,35 @@ func NotifyAddressReady(ctx context.Context, ip string) error {
 	return nil
 }
 
+// EgressOpener is an AddressObserver for a sandbox that must reach the
+// network while the runtime's Create or Start is still running: a
+// confidential guest on a KMS node calls STS and KMS itself during its
+// measured boot, for its disk key, and that boot is inside the runtime's
+// call. Without it the guest would meet the block-all its driver installs
+// for a hostname-filtered sandbox (the gateway attach lifts that only after
+// the runtime returns), and never boot.
+//
+// The driver calls OpenEgress after it reported the address and before the
+// guest's first call out, and only for such a boot. The observer puts the
+// sandbox's own egress policy on the address: the gateway takes the
+// address, then the driver's block lifts. So the guest reaches what its
+// policy allows (STS and KMS are always in it) and nothing else. An error
+// means the policy is not in place: the driver fails the boot.
+type EgressOpener interface {
+	AddressObserver
+	OpenEgress(ctx context.Context) error
+}
+
+// OpenEgress asks ctx's observer, when it is an EgressOpener, to put the
+// sandbox's egress policy in place now. With no such observer it does
+// nothing: the sandbox has no policy that shuts it while it boots.
+func OpenEgress(ctx context.Context) error {
+	if o, ok := AddressObserverFrom(ctx).(EgressOpener); ok {
+		return o.OpenEgress(ctx)
+	}
+	return nil
+}
+
 // ParkedAddress is a warm pool's parked sandbox, not yet any sandbox's, at
 // its address: pod mode's egress gateway holds each one shut, under ID, so
 // no stale entry ever covers it while it waits (internal/runtime/kubepod

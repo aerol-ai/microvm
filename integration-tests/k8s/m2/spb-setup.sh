@@ -11,8 +11,9 @@
 # CI build when that one is gone), toolboxd built from the source, an
 # Alpine root disk with toolboxd as PID 1 (the files AerolVM's cold boot
 # injects: internal/runtime/firecracker/coldboot_agent.go) and
-# spb-attest-init, and nsm-attest, a static guest tool that asks /dev/nsm
-# for an attestation document. Creates the jailer user, IPv4 forwarding and
+# spb-attest-init, nsm-attest, a static guest tool that asks /dev/nsm for
+# an attestation document, and spb-kms-ecdh with spb-ecdh-init (the
+# kms-ecdh-spike step's tool and init). Creates the jailer user, IPv4 forwarding and
 # a NAT rule so guests reach the internet through their TAPs.
 #
 # When the run staged AerolVM's own guest (/opt/spb/guest: the kernel from
@@ -37,8 +38,8 @@ arch=x86_64
 cd "$D"
 export HOME=/root
 
+gov="$(awk '/^go /{print $2; exit}' "$src/go.mod")"
 if [ ! -x /usr/local/go/bin/go ]; then
-  gov="$(awk '/^go /{print $2; exit}' "$src/go.mod")"
   curl -fsSL --retry 5 "https://go.dev/dl/go${gov}.linux-amd64.tar.gz" | tar -C /usr/local -xz
 fi
 export PATH=/usr/local/go/bin:$PATH GOFLAGS=-buildvcs=false
@@ -48,6 +49,23 @@ export PATH=/usr/local/go/bin:$PATH GOFLAGS=-buildvcs=false
 mkdir -p "$src/cmd/spb-nsm-attest"
 grep -v '^//go:build ignore$' "$kit/nsm-attest.go" >"$src/cmd/spb-nsm-attest/main.go"
 (cd "$src" && CGO_ENABLED=0 go build -ldflags "-s -w" -o "$D/nsm-attest" ./cmd/spb-nsm-attest)
+# spb-kms-ecdh (the kms-ecdh-spike step): the kit's tool with a copy of the
+# measured init's own files, not its main.go, so its NSM calls, STS and KMS
+# client and CMS opener are the init's code. A module of its own: the init
+# imports the standard library only. The init itself is not changed. A
+# tool that does not build fails that step, not the setup.
+ecdh_ok=no
+rm -rf "$D/ecdh-build" && mkdir -p "$D/ecdh-build"
+for f in "$src"/cmd/aerolvm-guest-init/*.go; do
+  case "$f" in *_test.go | */main.go) ;; *) cp "$f" "$D/ecdh-build/" ;; esac
+done
+grep -v '^//go:build ignore$' "$kit/kms-ecdh-spike.go" >"$D/ecdh-build/main.go"
+printf 'module spbkmsecdh\n\ngo %s\n' "$gov" >"$D/ecdh-build/go.mod"
+if (cd "$D/ecdh-build" && CGO_ENABLED=0 GOWORK=off go build -ldflags "-s -w" -o "$D/spb-kms-ecdh" .); then
+  ecdh_ok=yes
+else
+  echo "setup: spb-kms-ecdh did not build; the kms-ecdh-spike step will fail"
+fi
 
 # Firecracker: the release tarball, checked against the source's pin when
 # it is that version, else against the release's own SHA-256 file (same
@@ -93,6 +111,10 @@ install -D -m 0755 toolboxd rootfs/usr/local/bin/toolboxd
 install -D -m 0755 "$src/internal/runtime/firecracker/assets/toolboxd-init.sh" rootfs/usr/local/bin/toolboxd-init
 install -D -m 0755 nsm-attest rootfs/usr/local/bin/nsm-attest
 install -D -m 0755 "$kit/spb-attest-init.sh" rootfs/usr/local/bin/spb-attest-init
+if [ "$ecdh_ok" = yes ]; then
+  install -D -m 0755 spb-kms-ecdh rootfs/usr/local/bin/spb-kms-ecdh
+  install -D -m 0755 "$kit/spb-ecdh-init.sh" rootfs/usr/local/bin/spb-ecdh-init
+fi
 printf "SB_TOOLBOX_PORT='2280'\n" >rootfs/etc/toolboxd.env
 printf 'nameserver 169.254.169.253\n' >rootfs/etc/toolboxd.resolv.conf
 rm -f rootfs.ext4 && mkfs.ext4 -q -d rootfs rootfs.ext4 256M
@@ -121,4 +143,4 @@ if [ -d "$D/guest" ]; then
   install -m 0644 "$D/guest/image/nitro-guest_x86_64.pcrs.json" "$D/nitro-guest.pcrs.json"
   guest="kernel and EIF match the pins ($(tail -1 "$D/guest-verify.txt" | cut -c1-60)...)"
 fi
-echo "setup: firecracker $(/usr/local/bin/firecracker --version | head -1) (checked against $fc_check); jailer $(/usr/local/bin/jailer --version | head -1); guest kernel $CI_PREFIX bzImage-$CI_KERNEL; AerolVM guest: $guest; toolboxd $(stat -c %s toolboxd) bytes; rootfs $(du -h --apparent-size rootfs.ext4 | cut -f1)"
+echo "setup: firecracker $(/usr/local/bin/firecracker --version | head -1) (checked against $fc_check); jailer $(/usr/local/bin/jailer --version | head -1); guest kernel $CI_PREFIX bzImage-$CI_KERNEL; AerolVM guest: $guest; toolboxd $(stat -c %s toolboxd) bytes; spb-kms-ecdh built $ecdh_ok; rootfs $(du -h --apparent-size rootfs.ext4 | cut -f1)"

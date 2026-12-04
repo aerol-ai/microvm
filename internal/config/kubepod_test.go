@@ -242,3 +242,52 @@ func TestLoadKubepodPool(t *testing.T) {
 		})
 	}
 }
+
+// The worker's capacity quota (M4 PR 10): both values or neither, whole
+// numbers in range, and never beside the machine overrides.
+func TestLoadKubepodQuota(t *testing.T) {
+	t.Run("none: no quota", func(t *testing.T) {
+		podModeEnv(t)
+		cfg, err := Load()
+		if err != nil || cfg.Kubepod.HasQuota() || cfg.Kubepod.QuotaCPU != 0 || cfg.Kubepod.QuotaMemoryMB != 0 {
+			t.Fatalf("quota = %d / %d, %v", cfg.Kubepod.QuotaCPU, cfg.Kubepod.QuotaMemoryMB, err)
+		}
+	})
+	t.Run("both", func(t *testing.T) {
+		podModeEnv(t)
+		t.Setenv("SB_KUBEPOD_QUOTA_CPU", " 24 ")
+		t.Setenv("SB_KUBEPOD_QUOTA_MEMORY_MB", "98304")
+		cfg, err := Load()
+		if err != nil || !cfg.Kubepod.HasQuota() || cfg.Kubepod.QuotaCPU != 24 || cfg.Kubepod.QuotaMemoryMB != 98304 {
+			t.Fatalf("quota = %d / %d, %v", cfg.Kubepod.QuotaCPU, cfg.Kubepod.QuotaMemoryMB, err)
+		}
+	})
+	t.Run("another engine reads none of it", func(t *testing.T) {
+		t.Setenv("SB_PAT_TOKEN", "operator-pat")
+		t.Setenv("SB_KUBEPOD_QUOTA_CPU", "not even a number")
+		if cfg, err := Load(); err != nil || cfg.Kubepod.HasQuota() {
+			t.Fatalf("default install: %+v, %v", cfg.Kubepod, err)
+		}
+	})
+	for name, env := range map[string]map[string]string{
+		"cpu alone":           {"SB_KUBEPOD_QUOTA_CPU": "4"},
+		"memory alone":        {"SB_KUBEPOD_QUOTA_MEMORY_MB": "4096"},
+		"zero cpu":            {"SB_KUBEPOD_QUOTA_CPU": "0", "SB_KUBEPOD_QUOTA_MEMORY_MB": "4096"},
+		"fractional cpu":      {"SB_KUBEPOD_QUOTA_CPU": "1.5", "SB_KUBEPOD_QUOTA_MEMORY_MB": "4096"},
+		"too much cpu":        {"SB_KUBEPOD_QUOTA_CPU": "100001", "SB_KUBEPOD_QUOTA_MEMORY_MB": "4096"},
+		"memory in bytes":     {"SB_KUBEPOD_QUOTA_CPU": "4", "SB_KUBEPOD_QUOTA_MEMORY_MB": "4294967296000"},
+		"negative memory":     {"SB_KUBEPOD_QUOTA_CPU": "4", "SB_KUBEPOD_QUOTA_MEMORY_MB": "-1"},
+		"with a cpu override": {"SB_KUBEPOD_QUOTA_CPU": "4", "SB_KUBEPOD_QUOTA_MEMORY_MB": "4096", "SB_HOST_CPU_CORES": "8"},
+		"with a mem override": {"SB_KUBEPOD_QUOTA_CPU": "4", "SB_KUBEPOD_QUOTA_MEMORY_MB": "4096", "SB_HOST_MEMORY_MB": "8192"},
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			podModeEnv(t)
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_KUBEPOD_QUOTA_") {
+				t.Fatalf("Load = %v, want an error naming the quota", err)
+			}
+		})
+	}
+}
