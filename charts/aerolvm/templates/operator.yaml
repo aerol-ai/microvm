@@ -132,6 +132,49 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ $.Release.Namespace }} }
 {{- end }}
+{{- if eq (include "aerolvm.installMode" .) "pod" }}
+---
+# Pod mode (M4 PR 10): in the sandbox namespace the operator publishes the
+# cell's CA, which every sandbox pod checks its worker against, makes each
+# worker's gateway policy, and removes the sandbox pods of a worker that
+# left the cluster. It reads there past its cache, so it never holds the
+# sandbox pods in memory: get and list, never watch. Its ConfigMap rights
+# name the one CA ConfigMap; Kubernetes cannot limit create by name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $op }}-sandboxes
+  namespace: {{ .Values.podMode.sandboxNamespace }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ printf "%s-worker-ca" .Values.cluster.name }}]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  {{- if .Values.networkPolicy.enabled }}
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, create, update, delete]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $op }}-sandboxes
+  namespace: {{ .Values.podMode.sandboxNamespace }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }}-sandboxes }
+subjects:
+  - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -179,6 +222,15 @@ spec:
             - --service-account={{ $op }}
             # Where a new pod's setup asks for its join token (§15.2).
             - --join-url=https://{{ $op }}.{{ .Release.Namespace }}.svc/v1/join-token
+            {{- if eq (include "aerolvm.installMode" .) "pod" }}
+            # Pod mode: the sandbox pods' namespace (M4 PR 10).
+            - --sandbox-namespace={{ .Values.podMode.sandboxNamespace }}
+            {{- if .Values.networkPolicy.enabled }}
+            # The sandbox policy reaches no worker: the operator makes each
+            # worker's gateway policy.
+            - --sandbox-gateway-policies
+            {{- end }}
+            {{- end }}
           ports:
             - { name: webhook, containerPort: 9443 }
             - { name: metrics, containerPort: 8080 }

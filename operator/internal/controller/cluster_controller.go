@@ -70,6 +70,11 @@ type ClusterReconciler struct {
 	// namespace: the worker template says whether workers take the deny
 	// floor, and their sandbox range.
 	Templates string
+	// SandboxNamespace holds pod-mode workers' sandbox pods (empty: no pod
+	// mode), and GatewayPolicies says the chart's sandbox policy is on, so
+	// each worker needs its gateway policy (podmode.go).
+	SandboxNamespace string
+	GatewayPolicies  bool
 	// Reader reads past the manager's cache: the API server's Service and
 	// addresses live in default (syncEgressFloor). Nil uses the client.
 	Reader client.Reader
@@ -96,6 +101,8 @@ func (r *ClusterReconciler) now() time.Time {
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters/status;aerolnodes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets;services;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// Pod mode: each worker's gateway policy in the sandbox namespace (podmode.go).
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;create;update;delete
 // In enterprise mode only: the operator's first API token (operator_token.go).
 // +kubebuilder:rbac:groups="",resources=pods/portforward,verbs=create
 
@@ -191,6 +198,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	r.syncSandboxNamespace(ctx, &c, nodes)
 	// The running version first: the upgrade decision reads it.
 	r.updateStatus(ctx, &c, nodes)
 	if err := r.reconcileUpgrade(ctx, &c, api, nodes); err != nil {

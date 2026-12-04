@@ -37,6 +37,9 @@ const (
 	AgentContainer = "agent"
 	// RuntimeContainer holds containerd and the sandboxes (workers only).
 	RuntimeContainer = "runtime"
+	// EgressContainer is a worker's egress gateway: sandboxd's own image,
+	// swapped with the agent at an upgrade.
+	EgressContainer = "egress"
 	// SetupContainer is the init container the operator adds.
 	SetupContainer = "setup"
 	// PreflightContainer is the worker template's machine check (P10).
@@ -303,7 +306,12 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 		}
 		mergeSelector(&pod.Spec, in.Pool.NodeSelector)
 		pod.Spec.Tolerations = append(pod.Spec.Tolerations, in.Pool.Tolerations...)
-		if err := sizeWorker(&pod.Spec, in.Pool.Machine); err != nil {
+		if PodModeWorker(&pod.Spec) {
+			// Its sandboxes are pods of their own on other machines: the
+			// worker pod keeps its template's small size and reports the
+			// pool's quota as its capacity.
+			setPodQuota(&pod.Spec, in.Pool)
+		} else if err := sizeWorker(&pod.Spec, in.Pool.Machine); err != nil {
 			return nil, err
 		}
 		// Karpenter must never take a worker's machine by itself: the
@@ -393,9 +401,23 @@ func advertise(in StampInput) string {
 // start, as systemd loads them on a VM. A re-run on a server whose volume
 // already holds its files changes nothing, so a server pod that comes back
 // keeps its identity.
+//
+// A gateway's or worker's pod holds no SB_PAT_TOKEN: its join writes a
+// token of its own into sandboxd.env (joinPAT, internal/nodejoin/pat.go).
+// When the machine restarts, the kubelet runs setup again on the same
+// emptyDir, and setup stops at the cluster files: the operator makes one
+// join token per pod, so the join does not run again. The rewrite would
+// lose that token, and sandboxd would refuse to start. So the rewrite
+// keeps the file's SB_PAT_TOKEN line when the pod sets none. A pod that
+// sets one (a server) wins, so a rotated token still lands. The script
+// never prints the value.
 const setupScript = `set -eu
 umask 077
+keep="$(grep '^SB_PAT_TOKEN=.' /etc/sandboxd/sandboxd.env 2>/dev/null | tail -n 1 || true)"
 env | grep '^SB_' | grep -v '^SB_JOIN_' > /etc/sandboxd/sandboxd.env
+if [ -n "$keep" ] && ! grep -q '^SB_PAT_TOKEN=.' /etc/sandboxd/sandboxd.env; then
+  printf '%s\n' "$keep" >> /etc/sandboxd/sandboxd.env
+fi
 if [ -s /etc/sandboxd/cluster.env ]; then
   echo "cluster files already here"; exit 0
 fi
@@ -563,6 +585,30 @@ func holdServer(spec *corev1.PodSpec) {
 	c.ReadinessProbe = nil
 	c.LivenessProbe = nil
 	c.StartupProbe = nil
+}
+
+// PodModeWorker reports a worker template in pod mode (install.mode: pod,
+// plans/security-gaps-m1-m4.md M4): its sandboxd runs every sandbox as a
+// Kubernetes pod of its own (SB_CONTAINER_ENGINE=kubepod), and it has no
+// runtime container.
+func PodModeWorker(spec *corev1.PodSpec) bool {
+	i := containerIndex(spec.Containers, AgentContainer)
+	return i >= 0 && envValue(spec.Containers[i].Env, "SB_CONTAINER_ENGINE") == "kubepod"
+}
+
+// setPodQuota gives a pod-mode worker its pool's quota
+// (SB_KUBEPOD_QUOTA_CPU, SB_KUBEPOD_QUOTA_MEMORY_MB): what its sandbox pods
+// may ask for in all, which it reports as its capacity. With no quota set,
+// one machine's worth, the pool's machine size.
+func setPodQuota(spec *corev1.PodSpec, pool *v1.WorkerPoolSpec) {
+	cpu, gib := pool.Machine.CPU, pool.Machine.MemoryGiB
+	if q := pool.Quota; q != nil {
+		cpu, gib = q.CPU, q.MemoryGiB
+	}
+	setEnv(spec, AgentContainer, []corev1.EnvVar{
+		{Name: "SB_KUBEPOD_QUOTA_CPU", Value: strconv.Itoa(int(cpu))},
+		{Name: "SB_KUBEPOD_QUOTA_MEMORY_MB", Value: strconv.Itoa(int(gib) * 1024)},
+	})
 }
 
 // sizeWorker gives the worker pod nearly the whole machine (§8.1): request

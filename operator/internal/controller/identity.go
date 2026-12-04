@@ -131,7 +131,14 @@ type JoinIssuer struct {
 	// WorkerNamespace the worker pods.
 	Namespace       string
 	WorkerNamespace string
-	Now             func() time.Time
+	// SandboxNamespace holds pod-mode workers' sandbox pods: a pod-mode
+	// worker's join also publishes the cell's CA there (podmode.go).
+	// Empty: no pod mode.
+	SandboxNamespace string
+	// FetchCA reads the cell's CA from the join service (FetchClusterCA
+	// when nil).
+	FetchCA CAFetcher
+	Now     func() time.Time
 
 	mu      sync.Mutex
 	tokens  float64
@@ -382,7 +389,32 @@ func (h *JoinIssuer) issue(ctx context.Context, req *http.Request) (JoinGrant, *
 		h.unmark(ctx, marked)
 		return JoinGrant{}, marked, retry("the servers made no join token: %v", err)
 	}
+	if n.Spec.Role == v1.RoleWorker && PodModeWorker(&pod.Spec) && h.SandboxNamespace != "" {
+		// Its sandbox pods trust only the cell's CA: in place before the
+		// worker joins and can make one. The token's hash says which CA.
+		if err := h.publishCA(ctx, &c, tok); err != nil {
+			h.unmark(ctx, marked)
+			return JoinGrant{}, marked, retry("publishing the cell's CA for the worker's sandbox pods: %v", err)
+		}
+	}
 	return JoinGrant{Token: tok.Token, CACertHash: tok.CACertHash, JoinURL: joinURL(&c, tok), ExpiresAt: now.Add(joinTokenLife)}, marked, nil
+}
+
+// publishCA makes the sandbox namespace hold the CA whose hash came with
+// tok, from the join service: no fetch when it already does.
+func (h *JoinIssuer) publishCA(ctx context.Context, c *v1.AerolCluster, tok aerolapi.JoinToken) error {
+	if workerCAPublished(ctx, h.Reader, h.SandboxNamespace, c.Name, tok.CACertHash) {
+		return nil
+	}
+	fetch := h.FetchCA
+	if fetch == nil {
+		fetch = FetchClusterCA
+	}
+	ca, err := fetch(ctx, joinURL(c, tok), tok.Token, tok.CACertHash)
+	if err != nil {
+		return err
+	}
+	return publishWorkerCA(ctx, h.Client, h.Reader, h.SandboxNamespace, c.Namespace, c.Name, ca, tok.CACertHash)
 }
 
 // joined says whether this pod already served as its node: a pod that

@@ -1,0 +1,146 @@
+package controller
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+)
+
+// runSetup runs setupScript the way the setup container does (/bin/sh -c),
+// with /etc/sandboxd moved to dir and only the pod's env given. A stand-in
+// for init or join follows it, reached only on a first start: it writes
+// cluster.env, and joinToken (when set) into sandboxd.env, as a join
+// answered without the PAT does (internal/nodejoin/pat.go).
+func runSetup(t *testing.T, dir string, podEnv []string, joinToken string) string {
+	t.Helper()
+	join := `printf 'SB_PAT_TOKEN_SHA256=0f\n' > /etc/sandboxd/cluster.env
+`
+	if joinToken != "" {
+		join = `printf 'SB_PAT_TOKEN=%s\n' "$JOIN_TOKEN" >> /etc/sandboxd/sandboxd.env
+` + join
+	}
+	script := strings.ReplaceAll(setupScript+join, "/etc/sandboxd", dir)
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Env = append([]string{"PATH=" + os.Getenv("PATH"), "JOIN_TOKEN=" + joinToken}, podEnv...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("setup: %v: %s", err, out)
+	}
+	return string(out)
+}
+
+// patLines are sandboxd.env's SB_PAT_TOKEN lines.
+func patLines(t *testing.T, dir string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "sandboxd.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "SB_PAT_TOKEN=") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// TestSetupScriptKeepsTheJoinedToken runs setup at a pod's first start and
+// again after machine restarts: the kubelet runs init containers again,
+// and the pod's emptyDir (or a server's volume) still holds the files.
+func TestSetupScriptKeepsTheJoinedToken(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("no /bin/sh")
+	}
+	cases := []struct {
+		name string
+		role string
+		// podToken is the pod's own SB_PAT_TOKEN at each start; "" sets none.
+		podToken []string
+		// joinToken is what the join writes into sandboxd.env at the first
+		// start; "" writes none.
+		joinToken string
+		// want is the one SB_PAT_TOKEN value after each start; "" means no
+		// line at all.
+		want []string
+	}{
+		{name: "worker keeps its own token", role: "worker",
+			podToken: []string{"", "", "", ""}, joinToken: "worker-own-7c1d",
+			want: []string{"worker-own-7c1d", "worker-own-7c1d", "worker-own-7c1d", "worker-own-7c1d"}},
+		{name: "gateway keeps its own token", role: "ingress",
+			podToken: []string{"", "", "", ""}, joinToken: "gateway-own-91ab",
+			want: []string{"gateway-own-91ab", "gateway-own-91ab", "gateway-own-91ab", "gateway-own-91ab"}},
+		{name: "server: the pod's token wins, so a rotation lands", role: "server",
+			podToken: []string{"admin-v1-55e0", "admin-v1-55e0", "admin-v2-0d3f", "admin-v2-0d3f"},
+			want:     []string{"admin-v1-55e0", "admin-v1-55e0", "admin-v2-0d3f", "admin-v2-0d3f"}},
+		{name: "a node that never had a token gets none", role: "worker",
+			podToken: []string{"", "", ""},
+			want:     []string{"", "", ""}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			secrets := []string{tc.joinToken}
+			secrets = append(secrets, tc.podToken...)
+			for i, pod := range tc.podToken {
+				podEnv := []string{"SB_NODE_ROLE=" + tc.role, "SB_NODE_ID=n-1", "SB_JOIN_URL=https://join.example"}
+				if pod != "" {
+					podEnv = append(podEnv, "SB_PAT_TOKEN="+pod)
+				}
+				out := runSetup(t, dir, podEnv, tc.joinToken)
+				if i > 0 && !strings.Contains(out, "cluster files already here") {
+					t.Fatalf("start %d ran the join again: %q", i+1, out)
+				}
+				for _, s := range secrets {
+					if s != "" && strings.Contains(out, s) {
+						t.Fatalf("start %d printed a token: %q", i+1, out)
+					}
+				}
+				got := patLines(t, dir)
+				switch {
+				case tc.want[i] == "" && len(got) != 0:
+					t.Fatalf("start %d: SB_PAT_TOKEN lines %q, want none", i+1, got)
+				case tc.want[i] != "" && (len(got) != 1 || got[0] != "SB_PAT_TOKEN="+tc.want[i]):
+					t.Fatalf("start %d: SB_PAT_TOKEN lines %q, want exactly %q", i+1, got, "SB_PAT_TOKEN="+tc.want[i])
+				}
+				raw, err := os.ReadFile(filepath.Join(dir, "sandboxd.env"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The rest is still the pod's own settings, and never a join one.
+				if !strings.Contains(string(raw), "SB_NODE_ROLE="+tc.role+"\n") || strings.Contains(string(raw), "SB_JOIN_") {
+					t.Fatalf("start %d: sandboxd.env = %q", i+1, raw)
+				}
+			}
+		})
+	}
+}
+
+// TestStampedSetupRunsTheScript: the test above runs what each role's
+// setup container runs.
+func TestStampedSetupRunsTheScript(t *testing.T) {
+	c := testCluster()
+	inputs := map[string]StampInput{
+		TemplateServer:  {JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("prod-server-0", v1.RoleServer, "", "z-a"), Namespace: testNS, Version: "v0.7.2", PVC: "data-x"},
+		TemplateGateway: {JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("prod-gateway-x", v1.RoleGateway, "", "z-a"), Namespace: testNS, Version: "v0.7.2"},
+		TemplateWorker:  {JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("prod-general-x", v1.RoleWorker, "general", "z-a"), Namespace: testWorkerNS, Version: "v0.7.2", Pool: &c.Spec.WorkerPools[0]},
+	}
+	for role, in := range inputs {
+		pod, err := Stamp(mustTemplate(t, role), in)
+		if err != nil {
+			t.Fatalf("%s: %v", role, err)
+		}
+		i := containerIndex(pod.Spec.InitContainers, SetupContainer)
+		if i < 0 {
+			t.Fatalf("%s: no setup container", role)
+		}
+		cmd := pod.Spec.InitContainers[i].Command
+		if len(cmd) != 3 || cmd[0] != "/bin/sh" || cmd[1] != "-c" || !strings.HasPrefix(cmd[2], setupScript) {
+			t.Fatalf("%s: setup command = %q", role, cmd)
+		}
+	}
+}
