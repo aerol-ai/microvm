@@ -278,6 +278,13 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			return Decision{}, false
 		}
 	}
+	// A command a KVM Firecracker VM cannot carry is refused before the
+	// reservation and the forward, not by the target's driver after them.
+	// An empty runtime is the target's default, checked there.
+	if err := models.ValidateFirecrackerCommand(req.Runtime, req.TemplateID, req.ContainerCommand); err != nil {
+		writeMsg(w, http.StatusBadRequest, err.Error())
+		return Decision{}, false
+	}
 	// Publish the normalized spec on the wire before any forward so the
 	// target acts on the same request the router placed.
 	if opts.SyncBody {

@@ -85,6 +85,14 @@ type server struct {
 	adopted     bool
 	deferredCmd []string
 
+	// heldCmd is a Firecracker guest's container_command, started once on
+	// the host's start_command (held_command.go); heldErr says why the one
+	// it was booted with could not be read.
+	heldMu      sync.Mutex
+	heldCmd     []string
+	heldErr     error
+	heldStarted bool
+
 	sessions *sessions.Manager
 	daytona  *daytonaCompat
 	envd     *envdCompat
@@ -275,6 +283,13 @@ func main() {
 	// for the user command and /exec endpoints don't inherit it via os.Environ().
 	os.Unsetenv("SB_TOOLBOX_TOKEN")
 	scrubReadyEnv()
+	// A Firecracker guest's container_command, held until the host's
+	// start_command (held_command.go). Taken out of the env before any
+	// child can inherit it.
+	srv.heldCmd, srv.heldErr = takeHeldCommand()
+	if srv.heldErr != nil {
+		logger.Error("the command this VM was booted with cannot be read; start_command will fail", "error", srv.heldErr)
+	}
 	applyGvisorPidsLimit(logger)
 	prepareLoginShells(logger, loginshell.ProfileDir)
 
@@ -370,6 +385,7 @@ func main() {
 	vsockHandler := newQuiesceHandler(logger, newSessionFlusher(srv.sessions), srv.cloneGen)
 	vsockHandler.env = sandboxEnv
 	vsockHandler.identity = srv
+	vsockHandler.command = srv
 	if vs, err := newVsockServerFn(defaultVsockPort, vsockHandler, logger); err != nil {
 		logger.Warn("vsock listener disabled", "error", err)
 	} else {
@@ -420,16 +436,23 @@ func (a *sessionFlusherAdapter) FlushRecording(id string) error {
 }
 
 func startUserCommand(logger *slog.Logger, args []string) {
-	env := childEnviron()
+	startMainProgram(logger, args, childEnviron(), sandboxEnv.Len() > 0)
+}
+
+// startMainProgram starts args as the sandbox's main program with env.
+// resolveOnChildPath looks a bare program name up on env's PATH rather
+// than toolboxd's own.
+func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPath bool) {
 	cmd := exec.Command(args[0], args[1:]...)
-	if sandboxEnv.Len() > 0 && !strings.Contains(args[0], "/") {
+	if resolveOnChildPath && !strings.Contains(args[0], "/") {
 		// exec.Command looked a bare name up on toolboxd's own PATH. On a
 		// container created cold that is the sandbox env's PATH, which is
 		// where the engine resolves an entrypoint too. A warm-pool
 		// container got its env in the adopt frame, after toolboxd
 		// started, so look the name up on the PATH the child gets, or a
 		// create that sets PATH could run another binary (or none) warm
-		// than it runs cold.
+		// than it runs cold. A VM's held command is the same: its env
+		// came over vsock, and toolboxd has no PATH (held_command.go).
 		if path, code, _ := resolveArgvProgram(args[0], argvSearchPath(env, nil), ""); code == 0 {
 			cmd.Path, cmd.Err = path, nil
 		} else {
@@ -445,7 +468,7 @@ func startUserCommand(logger *slog.Logger, args []string) {
 	mainProgram.lockForStart()
 	if err := cmd.Start(); err != nil {
 		mainProgram.failedToStart()
-		logger.Error("failed to start user command", "args", args, "error", err)
+		logger.Error("failed to start user command", "args", len(args), "error", err)
 		return
 	}
 	userCommandPID.Store(int64(cmd.Process.Pid))
@@ -453,7 +476,7 @@ func startUserCommand(logger *slog.Logger, args []string) {
 	if err := cmd.Process.Release(); err != nil {
 		logger.Warn("failed to release user command handle", "error", err)
 	}
-	logger.Info("user command started", "pid", cmd.Process.Pid, "args", args)
+	logger.Info("user command started", "pid", cmd.Process.Pid, "args", len(args))
 }
 
 // forwardShutdownSignals catches SIGTERM/SIGINT (sent by `docker stop` to PID 1)
