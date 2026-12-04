@@ -770,6 +770,15 @@ func (s *moveStandIn) evacuate(node string) (int, map[string]any) {
 	if s.fault == "lose-data" {
 		g.marker = ""
 	}
+	if s.fault == "placement-gone" {
+		// The cluster loses it after the swap: the target removes its
+		// copy and the placement, and the source has dropped its own.
+		_ = os.RemoveAll(dst)
+		s.rows(target, 0)
+		s.g = nil
+		res["moved"] = []string{g.id}
+		return http.StatusOK, res
+	}
 	// The target starts it from copies: its stopped folder stays as it came.
 	s.boot(target)
 	res["moved"] = []string{g.id}
@@ -1100,6 +1109,11 @@ func runMoveProof(t *testing.T, fault string) (map[string]moveSide, *moveStandIn
 				"SPB_PUBLISH_WAIT_S=0.5", "SPB_MOVE_POLL_S=0.05", "SPB_MOVE_PEER_S=30", "SPB_MOVE_PHASE_S=30", "SPB_MOVE_SIGNING_S=1",
 				"SPB_MOVE_HEALTH_S=3", "SPB_MOVE_MOVE_S=2", "SPB_MOVE_PASS_PAUSE_S=0.05", "SPB_MOVE_SETTLE_S=2", "SPB_MOVE_EMPTY_S=2",
 				"SPB_MOVE_RESUME_S=2", "SPB_MOVE_FOLDER_S=0.5", "SPB_MOVE_DONE_S=30")
+			if fault == "placement-gone" {
+				// A wait for a lost sandbox ends at once: one that ran out
+				// this time instead would take the run past its 25 s.
+				cmd.Env = append(cmd.Env, "SPB_MOVE_SETTLE_S=600")
+			}
 			out, err := cmd.CombinedOutput()
 			mu.Lock()
 			sides[step] = moveSide{out: string(out), results: filepath.Join(d, "results.jsonl"), err: err}
@@ -1142,6 +1156,9 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 		{"disk-differs", "FAIL", "PASS", "disk byte-identical"},
 		{"b-keeps", "FAIL", "PASS", "B empty after the move"},
 		{"lose-data", "FAIL", "PASS", "data present on A"},
+		// The placement and the sandbox are gone after the move: A says
+		// so at once, and B hears why.
+		{"placement-gone", "FAIL", "FAIL", "moved to A, running"},
 		{"accepts-other-key", "FAIL", "PASS", "B on another key refused the import"},
 		{"no-resume", "FAIL", "PASS", startedAgain},
 		{"never-stopped", "FAIL", "PASS", startedAgain},
@@ -1183,6 +1200,14 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 				}
 				if step == "move-a" && c.failing != "" && !regexp.MustCompile(`FAILED: [^;]*`+regexp.QuoteMeta(c.failing)).MatchString(m[2]) {
 					t.Errorf("A's verdict does not name %q as failed: %s", c.failing, m[2])
+				}
+			}
+			if c.fault == "placement-gone" {
+				const lost = "the cluster lost it: its placement and its sandbox answer 404"
+				for step, w := range map[string]string{"move-a": "move: " + lost, "move-b": "the sandbox did not move to A; why: " + lost} {
+					if !strings.Contains(sides[step].out, w) {
+						t.Errorf("%s does not say %q\n%s", step, w, sides[step].out)
+					}
 				}
 			}
 			if c.fault == "" {
