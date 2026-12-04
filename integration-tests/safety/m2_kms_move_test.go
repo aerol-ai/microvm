@@ -531,6 +531,32 @@ type moveStandIn struct {
 	g                              *moveGuest
 	keys                           []string
 	errs                           []string
+	bootReads                      int
+}
+
+// bootID is the guest's answer to a boot_id read: a UUID that changes on
+// each boot, exit code 0. The boot-id-* faults break it on A only, after
+// the create on B read a good one, so a harness that trusts the answer
+// sees a new boot after the move:
+//   - boot-id-error-text: the cat fails (exit 1) with error text for its
+//     output;
+//   - boot-id-exit-code: exit 1 with a fresh UUID-shaped output;
+//   - boot-id-not-uuid: exit 0 with output that differs on each boot but
+//     is no UUID.
+func (s *moveStandIn) bootID(g *moveGuest) (string, int) {
+	s.bootReads++
+	if g.owner != "move-a" {
+		return fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", g.boot), 0
+	}
+	switch s.fault {
+	case "boot-id-error-text":
+		return fmt.Sprintf("cat: /proc/sys/kernel/random/boot_id: Input/output error (read %d)", s.bootReads), 1
+	case "boot-id-exit-code":
+		return fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", 1000+s.bootReads), 1
+	case "boot-id-not-uuid":
+		return fmt.Sprintf("boot-%d", g.boot), 0
+	}
+	return fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", g.boot), 0
 }
 
 // standInLink is how a presigned link was signed, as S3 checks it. A
@@ -905,7 +931,7 @@ func (s *moveStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		cmd, _ := body["command"].(string)
-		out := ""
+		out, code := "", 0
 		switch {
 		case strings.HasPrefix(cmd, "printf %s spb-move-") && strings.HasSuffix(cmd, " && sync && cat /root/spb-move-marker"):
 			g.marker = strings.Fields(cmd)[2]
@@ -913,11 +939,12 @@ func (s *moveStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case cmd == "cat /root/spb-move-marker":
 			out = g.marker
 		case cmd == "cat /proc/sys/kernel/random/boot_id":
-			out = fmt.Sprintf("boot-%d", g.boot)
+			out, code = s.bootID(g)
 		default:
 			s.fail("unexpected command %q", cmd)
 		}
-		reply(http.StatusOK, map[string]any{"exitCode": 0, "result": out})
+		// toolboxd's answer (models.ExecResult) through sandboxd's proxy.
+		reply(http.StatusOK, map[string]any{"stdout": out, "stderr": "", "exit_code": code, "duration_ms": 1})
 	default:
 		s.fail("unexpected call %s %s", r.Method, p)
 		reply(http.StatusNotFound, map[string]string{"error": r.Method + " " + p})
@@ -1105,6 +1132,7 @@ var moveVerdictRE = regexp.MustCompile(`(?m)^SPB VERDICT (move-[ab]): (.*) -> (P
 func TestM2SPBMoveProofStandIn(t *testing.T) {
 	needTools(t, "python3", "sh")
 	const startedAgain = "started again on A (new boot), data present, B empty"
+	const movedNewBoot = "attested again on A, released, new boot"
 	for _, c := range []struct {
 		fault   string
 		a, b    string // a side's verdict; "" for none (its first boot stopped)
@@ -1117,6 +1145,10 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 		{"accepts-other-key", "FAIL", "PASS", "B on another key refused the import"},
 		{"no-resume", "FAIL", "PASS", startedAgain},
 		{"never-stopped", "FAIL", "PASS", startedAgain},
+		// A boot_id read on A that is no boot ID: neither "new boot" holds.
+		{"boot-id-error-text", "FAIL", "PASS", movedNewBoot},
+		{"boot-id-exit-code", "FAIL", "PASS", movedNewBoot},
+		{"boot-id-not-uuid", "FAIL", "PASS", movedNewBoot},
 		{"version-22", "FAIL", "FAIL", "servers sign at version 23+"},
 		{"join-fails", "FAIL", "FAIL", "cluster"},
 		{"a-setup-failed", "FAIL", "FAIL", "cluster"},
@@ -1353,5 +1385,71 @@ func TestM2SPBMoveVerdictClaims(t *testing.T) {
 	}
 	if want := "join with --token <token>, admin <pat>, link <secret>"; got.Mask != want {
 		t.Errorf("mask: %q, want %q", got.Mask, want)
+	}
+}
+
+// moveCmdHarness gives spb_move.cmd and boot_id canned execute answers
+// (spb_sandboxd.call replaced) and prints what each made of them.
+const moveCmdHarness = `import json, sys
+sys.path.insert(0, sys.argv[1])
+import spb_sandboxd, spb_move
+out = []
+for c in json.loads(sys.argv[2]):
+    spb_sandboxd.call = lambda *a, c=c, **k: (c["status"], c["answer"], 1.0)
+    ran, _ = spb_move.cmd("sb-1", "cat /proc/sys/kernel/random/boot_id")
+    out.append({"ran": ran, "boot_id": spb_move.boot_id("sb-1")})
+print(json.dumps(out))
+`
+
+// TestM2SPBMoveCmdChecksExitCode: a guest command counts as run only for
+// a 200 answer whose exit code (toolboxd's exit_code, or the Daytona
+// shape's exitCode) is the integer 0, and a boot ID only when it is a
+// lower-case UUID: a failed cat's error text, or any other output, is
+// never one.
+func TestM2SPBMoveCmdChecksExitCode(t *testing.T) {
+	needTools(t, "python3")
+	const id = "8d3a1c52-6f0e-4b7a-9c21-3e5f7a9b0c1d"
+	cases := []struct {
+		name   string
+		status int
+		answer any
+		ran    bool
+		bootID string
+	}{
+		{"toolboxd answer", 200, map[string]any{"stdout": id + "\n", "stderr": "", "exit_code": 0}, true, id},
+		{"Daytona answer", 200, map[string]any{"exitCode": 0, "result": id}, true, id},
+		{"failed cat, error text", 200, map[string]any{"exitCode": 1, "result": "cat: /proc/sys/kernel/random/boot_id: No such file or directory"}, false, ""},
+		{"exit 1, UUID output", 200, map[string]any{"exit_code": 1, "stdout": id}, false, ""},
+		{"no exit code", 200, map[string]any{"stdout": id}, false, ""},
+		{"exit code false", 200, map[string]any{"exit_code": false, "stdout": id}, false, ""},
+		{"exit code a string", 200, map[string]any{"exit_code": "0", "stdout": id}, false, ""},
+		{"not a UUID", 200, map[string]any{"exit_code": 0, "stdout": "boot-1"}, true, ""},
+		{"upper-case UUID", 200, map[string]any{"exit_code": 0, "stdout": strings.ToUpper(id)}, true, ""},
+		{"UUID and more", 200, map[string]any{"exit_code": 0, "stdout": id + " extra"}, true, ""},
+		{"500 answer", 500, map[string]any{"exit_code": 0, "stdout": id}, false, ""},
+		{"no JSON", 200, nil, false, ""},
+	}
+	in := make([]map[string]any, len(cases))
+	for i, c := range cases {
+		in[i] = map[string]any{"status": c.status, "answer": c.answer}
+	}
+	arg, _ := json.Marshal(in)
+	script := filepath.Join(t.TempDir(), "cmd.py")
+	mustWrite(t, script, moveCmdHarness)
+	raw, err := exec.Command("python3", "-I", "-B", script, filepath.Dir(k8sFile(t, "m2", "spb_move.py")), string(arg)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("harness: %v\n%s", err, raw)
+	}
+	var got []struct {
+		Ran    bool   `json:"ran"`
+		BootID string `json:"boot_id"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil || len(got) != len(cases) {
+		t.Fatalf("%v: %d answers for %d cases\n%s", err, len(got), len(cases), raw)
+	}
+	for i, c := range cases {
+		if got[i].Ran != c.ran || got[i].BootID != c.bootID {
+			t.Errorf("%s: ran %v, boot ID %q; want %v, %q", c.name, got[i].Ran, got[i].BootID, c.ran, c.bootID)
+		}
 	}
 }

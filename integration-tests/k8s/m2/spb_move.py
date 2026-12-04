@@ -397,13 +397,23 @@ def evacuate(node):
 
 
 def cmd(sid, command):
-    return spb_sandboxd.run_cmd(sid, command)
+    """(ran, output) of a command in the guest. ran only for a 200 answer
+    with exit code 0: a failed command can still answer 200, with error
+    text for its output, and an answer with no exit code proves nothing."""
+    st, code, out = spb_sandboxd.exec_cmd(sid, command)
+    return st == 200 and code == 0, out
+
+
+# What the guest kernel's boot_id holds: a random UUID, lower case.
+BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 def boot_id(sid):
-    """The guest kernel's boot ID, or "" when the command did not run."""
-    st, out = cmd(sid, "cat /proc/sys/kernel/random/boot_id")
-    return out if st == 200 else ""
+    """The guest kernel's boot ID, or "" when the command failed or its
+    output is not a boot ID: "new boot" compares two of them, and error
+    text must never pass for one."""
+    ran, out = cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    return out if ran and BOOT_ID_RE.fullmatch(out) else ""
 
 
 def short(text):
@@ -448,8 +458,8 @@ def create_on_b(env, pcr19, say):
     r["owner"] = owner(sid)
     r["on_b"] = r["owner"] == NODE_B
     nonce = "spb-move-" + uuid.uuid4().hex
-    st, got = cmd(sid, "printf %%s %s > %s && sync && cat %s" % (nonce, MARKER, MARKER))
-    r["marker_written"] = st == 200 and got == nonce
+    ran, got = cmd(sid, "printf %%s %s > %s && sync && cat %s" % (nonce, MARKER, MARKER))
+    r["marker_written"] = ran and got == nonce
     r["marker_sha256"] = short(nonce)
     r["boot_id"] = boot_id(sid)
     # A's records of the create (the release is a server's); B's come
@@ -487,8 +497,8 @@ def move_to_a(sid, b_stop, env, pcr19, nonce, boot_b, say):
     same = sum(1 for o, h in parts_b.items() if parts_a.get(o) == h)
     r["disk"] = {"parts_b": len(parts_b), "parts_a": len(parts_a), "same_parts": same,
                  "identical": bool(parts_b) and parts_a == parts_b, "error": here["disk_error"]}
-    st, got = cmd(sid, "cat " + MARKER)
-    r["marker_there"] = st == 200 and got == nonce
+    ran, got = cmd(sid, "cat " + MARKER)
+    r["marker_there"] = ran and got == nonce
     boot = boot_id(sid)
     r["new_boot"] = bool(boot) and bool(boot_b) and boot != boot_b
     say("move: B evacuated in %d passes, moved %s; on A %s (%s s); attested %s, released %s; same wrapped key %s; "
@@ -525,8 +535,8 @@ def refusal(sid, nonce, box, say):
     boot_after = boot_id(sid)
     r["boot_before"], r["boot_after"] = boot_before, boot_after
     r["new_boot"] = bool(boot_before) and bool(boot_after) and boot_after != boot_before
-    st, got = cmd(sid, "cat " + MARKER)
-    r["marker_there"] = st == 200 and got == nonce
+    ran, got = cmd(sid, "cat " + MARKER)
+    r["marker_there"] = ran and got == nonce
     box.post("refused", {"sid": sid})
     b = box.wait("refused", wait_s("PHASE", 900))
     r["b"] = b or {"error": box.why("refused")}
