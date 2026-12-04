@@ -139,7 +139,7 @@ When the second answer also says "gone":
 These records stay, even when the runtime lists nothing for them:
 
 - **A stopped Firecracker or WebAssembly sandbox.** Nothing of it runs while it is stopped. Its record stays, so you can start it again.
-- **A Firecracker sandbox whose start failed.** This includes the first start after a move to a new node. The failed start leaves the sandbox stopped, with the error in its `lastError` field, so its record and disk stay and you can start it again. A start that works clears `lastError`. In a cluster, its run state shows `suspended`, not `failed`.
+- **A Firecracker or WebAssembly sandbox whose start failed.** For Firecracker, this includes the first start after a move to a new node. The failed start leaves the sandbox stopped, with the error in its `lastError` field. Its record stays, and so does its disk (Firecracker) or its saved state (WebAssembly), so you can start it again. A start that works clears `lastError`. In a cluster, its run state shows `suspended`, not `failed`.
 - **A containerd sandbox on a node that no longer runs containerd.** `sandboxd` skips it and logs a warning. The sandbox can still run there.
 
 ### The sandbox is there

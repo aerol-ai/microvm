@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/mounts"
 )
 
 // placementDeleteRecorder is a node's cluster view that records the
@@ -257,6 +259,125 @@ func TestReplaySettlesAKeptFirecrackerRowWithNoPlacement(t *testing.T) {
 			}
 			if !tc.settled && (err != nil || len(rt.destroyIDs) != 0) {
 				t.Fatalf("the replay touched a row that is reconcile's: row err %v, destroyed %v", err, rt.destroyIDs)
+			}
+		})
+	}
+}
+
+// The status a failed start leaves, by runtime and by the status the start
+// began from: stopped where reconcile cannot see a stopped sandbox in its
+// runtime (Firecracker, WASM), error as before everywhere else, and error
+// for a row that was already in error with no move behind it.
+func TestFailedStartStatus(t *testing.T) {
+	s := &Service{}
+	for _, tc := range []struct {
+		runtime string
+		status  models.SandboxStatus
+		reason  string
+		want    models.SandboxStatus
+	}{
+		{models.RuntimeFirecracker, models.SandboxStatusStopped, "", models.SandboxStatusStopped},
+		{models.RuntimeFirecrackerNitro, models.SandboxStatusError, statusReasonMovedIn, models.SandboxStatusStopped},
+		{models.RuntimeFirecracker, models.SandboxStatusError, "", models.SandboxStatusError},
+		{models.RuntimeWasm, models.SandboxStatusStopped, "", models.SandboxStatusStopped},
+		{models.RuntimeWasm, models.SandboxStatusPassivated, "", models.SandboxStatusStopped},
+		{models.RuntimeWasm, models.SandboxStatusError, "", models.SandboxStatusError},
+		{models.RuntimeDocker, models.SandboxStatusStopped, "", models.SandboxStatusError},
+		{models.RuntimeIsolate, models.SandboxStatusStopped, "", models.SandboxStatusError},
+	} {
+		sb := &models.Sandbox{Runtime: tc.runtime, Status: tc.status, StatusReason: tc.reason}
+		if got := s.failedStartStatus(sb); got != tc.want {
+			t.Errorf("%s %s %q: %s, want %s", tc.runtime, tc.status, tc.reason, got, tc.want)
+		}
+	}
+}
+
+// wasmStartHost is a WASM driver that builds a sandbox from its row to
+// start it (wasmruntime.StartHost), as the real one does for a sandbox it
+// does not hold: after a restart, or when a start failed before the driver
+// took the sandbox in. Like the real one then, it lists nothing.
+type wasmStartHost struct {
+	*fakeCapacityRuntime
+	startErr error
+}
+
+var _ wasmruntime.StartHost = (*wasmStartHost)(nil)
+
+func (w *wasmStartHost) StartSandbox(_ context.Context, sb *models.Sandbox, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	if w.startErr != nil {
+		return nil, w.startErr
+	}
+	return &models.SandboxRuntimeState{SandboxID: sb.ID, ContainerID: sb.ID, Status: models.SandboxStatusStarted}, nil
+}
+
+// A WASM sandbox whose start fails is kept: it stays stopped with the
+// error, and reconcile keeps its row, its durable state (wasm_state_kv) and
+// its placement, and does not destroy it in the driver; a later start
+// starts it. A WASM row in error that no start made (a create that failed)
+// is still reaped, its state with it.
+func TestFailedStartKeepsAWasmSandbox(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		status models.SandboxStatus
+		// start: StartSandbox runs, and fails, before the reconcile.
+		start bool
+		// kept: reconcile keeps the row, its state and its placement.
+		kept bool
+	}{
+		{name: "a stopped WASM sandbox", status: models.SandboxStatusStopped, start: true, kept: true},
+		{name: "a WASM create that failed", status: models.SandboxStatusError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, c := moveWorker(t, "worker-a", nil)
+			rec := recordDeletes(svc, c, "worker-a")
+			svc.cfg.EnableCluster = true
+			svc.cfg.EnableWasm = true
+			rt := &wasmStartHost{fakeCapacityRuntime: &fakeCapacityRuntime{}}
+			svc.wasm = rt
+			svc.admitter = capacity.New(capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 16384, SupportedRuntimes: []string{models.RuntimeWasm}},
+				capacity.Limits{CPUReservationRatio: 1, MemoryReservationRatio: 1}, nil)
+			if err := svc.store.Create(ctx, &models.Sandbox{ID: "sb-w", Name: "sb-w", Image: "mod.wasm", ModuleRef: "mod.wasm",
+				Runtime: models.RuntimeWasm, Status: tc.status, AuditIncarnationID: "inc-1", CPU: 1, MemoryMB: 128, DiskGB: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.store.PutWasmStateKV(ctx, "sb-w", "counter", []byte("41")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.start {
+				rt.startErr = errors.New("module not resolvable: registry unreachable")
+				if _, err := svc.StartSandbox(ctx, "sb-w"); err == nil {
+					t.Fatal("the failing start answered nil")
+				}
+				sb, err := svc.store.Get(ctx, "sb-w")
+				if err != nil || sb.Status != models.SandboxStatusStopped || !strings.Contains(sb.LastError, "registry unreachable") {
+					t.Fatalf("after the failed start: status %s, last error %q, %v", sb.Status, sb.LastError, err)
+				}
+			}
+			if err := svc.Reconcile(ctx); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			_, rowErr := svc.store.Get(ctx, "sb-w")
+			_, kv, err := svc.store.GetWasmStateKV(ctx, "sb-w", "counter")
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept := rowErr == nil && kv && len(rt.destroyedIDs) == 0 && len(rec.deletes) == 0
+			if kept != tc.kept {
+				t.Fatalf("kept %v, want %v: row %v, state kept %v, destroyed %v, placement deletes %v", kept, tc.kept, rowErr, kv, rt.destroyedIDs, rec.deletes)
+			}
+			if !tc.kept {
+				return
+			}
+			rt.startErr = nil
+			if sb, err := svc.StartSandbox(ctx, "sb-w"); err != nil || sb.Status != models.SandboxStatusStarted {
+				t.Fatalf("a later start: %+v %v", sb, err)
+			}
+			if got, ok, err := svc.store.GetWasmStateKV(ctx, "sb-w", "counter"); err != nil || !ok || string(got) != "41" {
+				t.Fatalf("its state after the start: %q %v %v", got, ok, err)
+			}
+			if sb, err := svc.store.Get(ctx, "sb-w"); err != nil || sb.LastError != "" {
+				t.Fatalf("the error after a good start: %q %v", sb.LastError, err)
 			}
 		})
 	}
