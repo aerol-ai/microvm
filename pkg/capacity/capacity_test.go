@@ -1034,7 +1034,9 @@ func TestSnapshotCarriesConfidentialProfile(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), `"NeedsConfidential":true`) || !strings.Contains(string(raw), `"ConfidentialProfile":"sealed"`) {
 		t.Fatalf("request JSON = %s, %v", raw, err)
 	}
-	if raw, _ := json.Marshal(Request{}); strings.Contains(string(raw), "Confidential") {
+	// Named keys, not "Confidential": NeedsEgressGatewayIfConfidential is
+	// another field, always on the wire.
+	if raw, _ := json.Marshal(Request{}); strings.Contains(string(raw), `"NeedsConfidential"`) || strings.Contains(string(raw), `"ConfidentialProfile"`) {
 		t.Fatalf("a plain request carries the confidential fields: %s", raw)
 	}
 }

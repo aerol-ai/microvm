@@ -2464,6 +2464,14 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if row, ok := models.LookupRuntime(chosenRuntime); ok && row.Reserved {
 		return nil, fmt.Errorf("runtime %q: %w", chosenRuntime, models.ErrRuntimeNotImplemented)
 	}
+	// A KVM Firecracker VM takes its command on the guest kernel's command
+	// line, which has little room: a command it cannot carry is a 400 now,
+	// before any work, not a driver failure after the slot and the disk
+	// (models.FirecrackerCommandJSON). In memory only. The cluster router
+	// checks the same before placement.
+	if err := models.ValidateFirecrackerCommand(chosenRuntime, req.TemplateID, req.ContainerCommand); err != nil {
+		return nil, err
+	}
 	// destroy_at becomes destroy_at_age from now (L6), before the defaults
 	// look at whether the create set timers of its own. In memory only.
 	if err := NormalizeCreateLifecycle(&req, time.Now().UTC()); err != nil {

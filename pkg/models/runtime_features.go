@@ -158,6 +158,9 @@ var runtimeTable = []RuntimeInfo{
 		// gives a Nitro VM no memory snapshots and no paused state, so no
 		// snapshots, no pause and no memory moves; no warm pool yet. Stop
 		// keeps the disk and Start boots it again (firecracker nitro.go).
+		// Moves stays none: only a confidential sandbox whose disk key KMS
+		// keeps moves, by its disk (firecracker nitro_move.go), not every
+		// sandbox of this runtime.
 		Name:      RuntimeFirecrackerNitro,
 		Isolation: IsolationHardwareVM,
 		Backend:   "nitro",
