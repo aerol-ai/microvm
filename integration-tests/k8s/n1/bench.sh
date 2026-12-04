@@ -5,6 +5,27 @@
 #   bench.sh as-image|av-image <n> <image>   cold creates of another image
 #   bench.sh as-exec|av-exec <n>             one command's round trip
 #   bench.sh as-fill|av-fill <max>           sandboxes until the machine is full
+#   bench.sh pm-cold|pm-warm|pm-burst|pm-exec [n] [image]
+#                                            AerolVM in pod mode (below)
+#
+# The pm-* phases time AerolVM installed with install.mode: pod (the M4 kit,
+# m4/m4-eks.sh n1): each sandbox is a pod on a RuntimeClass, here the one
+# the install maps PM_RUNTIME (gvisor) to, such as EKS Auto Mode's
+# isolated-sandbox. Through AV_URL with AV_TOKEN, like the av-* phases.
+#   pm-cold   creates that never use the warm pool: each gives a command,
+#             and a parked pod has none (kubepod warmSkipReason), so the
+#             pool neither serves nor learns them. PM_COLD_CPU (1) CPUs,
+#             PM_MEMORY_MB (512). Kubernetes writes are counted in
+#             WATCH_NS (the sandbox namespace), as for av-cold.
+#   pm-warm   creates the warm pool may serve: no command, 0.25 CPU, 256 MB.
+#             The first, untimed, teaches the pool this image and size.
+#             Until n creates came from the pool (at most 3n): a create the
+#             pool served is "pm-warm", any other "pm-warm-miss", with the
+#             worker's own word (Server-Timing kubepod_pool) on its N1T line.
+#   pm-burst  n creates at once, warm-pool shaped; the total and p50.
+#   pm-exec   one command's round trip in one sandbox, n times.
+# Each create prints "N1 <label> <i>: <ms> ms" (-1 when it failed) and an
+# "N1T" line with the code, id and Server-Timing header.
 set -uo pipefail
 phase="$1"; n="${2:-10}"; image="${3:-alpine:3.20}"
 now() { date +%s%3N; }
@@ -16,12 +37,15 @@ now() { date +%s%3N; }
 k() { kubectl -n n1 "$@"; }
 
 # Writes to the Kubernetes API during a phase: every ADDED/MODIFIED/DELETED
-# event a watch sees is one write (etcd) of that object.
+# event a watch sees is one write (etcd) of that object. In every
+# namespace, or only WATCH_NS when it is set (the pm-* phases' bench pod may
+# read its sandbox namespace alone).
 watch_start() {
   rm -f /tmp/w.*
-  local r
+  local r scope=(-A)
+  [[ -n "${WATCH_NS:-}" ]] && scope=(-n "$WATCH_NS")
   for r in "$@"; do
-    kubectl get "$r" -A --watch-only --output-watch-events -o name > "/tmp/w.${r//\//_}" 2>/dev/null &
+    kubectl get "$r" "${scope[@]}" --watch-only --output-watch-events -o name > "/tmp/w.${r//\//_}" 2>/dev/null &
   done
   sleep 3
 }
@@ -77,6 +101,37 @@ av_create() { av /v1/sandboxes -X POST -d "{\"image\":\"${1:-alpine:3.20}\",\"ru
 # sandbox_pod <sandbox>: the pod agent-sandbox made for it.
 sandbox_pod() {
   k get pods -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.metadata.ownerReferences[0].name}{"\n"}{end}' | awk -v s="$1" '$2 == s {print $1; exit}'
+}
+
+# --- pod mode (pm-*) ---------------------------------------------------------
+# pm_body <cpu> <memory MB> [command as JSON]: a create's body.
+pm_body() {
+  printf '{"image":"%s","runtime":"%s","cpu":%s,"memory_mb":%s%s}' "$image" "${PM_RUNTIME:-gvisor}" "$1" "$2" "${3:+,\"container_command\":$3}"
+}
+pm_last="" pm_id=""
+# pm_one <label> <i> <body> [keep]: one create, timed from this pod, then
+# its delete (not timed) unless keep. Sets pm_id, and pm_last to the
+# worker's word on the warm pool: hit, miss, claim_failed, adopt_failed, or
+# none (the create never asked the pool).
+pm_one() {
+  local label="$1" i="$2" hdr out code st t0 t1 ms=-1
+  hdr="$(mktemp)"
+  t0=$(now)
+  out="$(curl -sS --max-time 300 -D "$hdr" -o - -w '\n%{http_code}' -X POST -H "Authorization: Bearer $AV_TOKEN" \
+    -H 'Content-Type: application/json' -d "$3" "$AV_URL/v1/sandboxes" 2>/dev/null)"
+  t1=$(now)
+  code="${out##*$'\n'}"
+  pm_id="$(jq -r '.id // empty' <<<"${out%$'\n'*}" 2>/dev/null)"
+  st="$(grep -i '^server-timing:' "$hdr" | tr -d '\r' | sed 's/^[Ss]erver-[Tt]iming: *//' | tr '\n' ',')"
+  rm -f "$hdr"
+  pm_last="$(grep -o 'kubepod_pool;[^,]*desc=[a-z_]*' <<<"$st" | head -1 | sed 's/.*desc=//')"
+  pm_last="${pm_last:-none}"
+  [[ "$label" == pm-warm && "$pm_last" != hit ]] && label=pm-warm-miss
+  [[ -n "$pm_id" && ( "$code" == 200 || "$code" == 201 ) ]] && ms=$(( t1 - t0 ))
+  echo "N1 $label $i: $ms ms"
+  echo "N1T $label $i code=$code id=${pm_id:-none} pool=$pm_last $st"
+  if [[ -z "${4:-}" && -n "$pm_id" ]]; then av "/v1/sandboxes/$pm_id" -X DELETE >/dev/null 2>&1; fi
+  return 0
 }
 
 case "$phase" in
@@ -192,4 +247,50 @@ case "$phase" in
     done
     echo "N1 av-fill ready sandboxes on one machine: $count"
     while read -r id; do av "/v1/sandboxes/$id" -X DELETE >/dev/null; done < /tmp/fill-ids ;;
+  pm-cold)
+    cold="$(pm_body "${PM_COLD_CPU:-1}" "${PM_MEMORY_MB:-512}" '["sleep","infinity"]')"
+    # One untimed create first, so the image is on a machine already.
+    pm_one pm-cold-prime 0 "$cold" >/dev/null
+    watch_start pods events
+    for i in $(seq 1 "$n"); do pm_one pm-cold "$i" "$cold"; done
+    watch_stop ;;
+  pm-warm)
+    warm="$(pm_body 0.25 256)"
+    # Untimed: a miss, which teaches the pool this image, runtime and size.
+    # Its parked pods come with the next refills.
+    pm_one pm-warm-teach 0 "$warm" >/dev/null
+    sleep "${PM_REFILL_WAIT:-60}"
+    # Refills are counted too: each claimed pod is replaced by a new one.
+    watch_start pods events
+    hits=0; i=0
+    while (( hits < n && i < 3 * n )); do
+      i=$((i + 1))
+      pm_one pm-warm "$i" "$warm"
+      if [[ "$pm_last" == hit ]]; then hits=$((hits + 1)); sleep "${PM_HIT_PAUSE:-5}"
+      else sleep "${PM_MISS_PAUSE:-30}"; fi
+    done
+    watch_stop
+    echo "N1 pm-warm-rounds $i creates, $hits from the pool" ;;
+  pm-burst)
+    warm="$(pm_body 0.25 256)"
+    sleep "${PM_REFILL_WAIT:-60}"
+    t0=$(now)
+    for i in $(seq 1 "$n"); do pm_one pm-burst "$i" "$warm" keep & done > /tmp/pm-burst.txt
+    wait
+    t1=$(now)
+    cat /tmp/pm-burst.txt
+    sed -n 's/^N1 pm-burst [0-9]*: \(-\{0,1\}[0-9]*\) ms$/\1/p' /tmp/pm-burst.txt | sort -n |
+      awk -v n="$n" -v tot=$(( t1 - t0 )) '$1 >= 0 {a[++k]=$1} END {print "N1 pm-burst-total " k " of " n " created in " tot " ms; per create ms: min " a[1] " p50 " a[int(k/2)+1] " max " a[k]}'
+    sed -n 's/^N1T pm-burst [0-9]* code=[0-9]* id=\([^ ]*\) .*/\1/p' /tmp/pm-burst.txt | while read -r id; do
+      [[ "$id" == none ]] || av "/v1/sandboxes/$id" -X DELETE >/dev/null 2>&1
+    done ;;
+  pm-exec)
+    pm_one pm-exec-sandbox 0 "$(pm_body 0.25 256)" keep >/dev/null
+    id="$pm_id"
+    for i in $(seq 1 "$n"); do
+      t0=$(now); out="$(av "/v1/sandboxes/$id/toolbox/process/execute" -X POST -d '{"command":"echo hi"}' | jq -r '.stdout // empty' | tr -d '\n')"; t1=$(now)
+      echo "N1 pm-exec $i: $([[ -n "$id" && "$out" == hi ]] && echo $(( t1 - t0 )) || echo -1) ms"
+    done
+    [[ -z "$id" ]] || av "/v1/sandboxes/$id" -X DELETE >/dev/null 2>&1 ;;
+  *) echo "bench.sh: unknown phase $phase" >&2; exit 2 ;;
 esac

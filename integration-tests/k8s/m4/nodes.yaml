@@ -1,0 +1,101 @@
+# nodes.yaml: the M4 run's machines on EKS Auto Mode (m4-eks.sh nodes).
+# cluster.sh up --auto-mode turns the built-in node pools off, so every
+# machine of the run comes from this NodeClass and NodePool: each carries
+# the run's tags (the teardown timer, reap.sh and leak-check.sh find it by
+# them), and the NodePool caps how many CPUs of machines run at once (the
+# cost cap cost.py prices). Placeholders in @@...@@ are filled by
+# m4-eks.sh from the run's Terraform outputs and settings.
+apiVersion: eks.amazonaws.com/v1
+kind: NodeClass
+metadata:
+  name: aerolvm
+spec:
+  # The run's node role. Terraform gave it the two Auto Mode node policies
+  # and its EC2 access entry (main.tf); EKS makes its instance profile.
+  role: "@@NODE_ROLE@@"
+  # The run's public subnets: no NAT gateway, so each machine takes a
+  # public address there (the subnets map one at launch) to pull images.
+  subnetSelectorTerms:
+@@SUBNETS@@
+  securityGroupSelectorTerms:
+    - id: "@@CLUSTER_SG@@"
+  # Pod-to-pod traffic is open until a NetworkPolicy says otherwise, as on
+  # any cluster; the chart's policies (the sandbox namespace's above all)
+  # are enforced once the ConfigMap below turns the controller on.
+  networkPolicy: DefaultAllow
+  networkPolicyEventLogs: Disabled
+  ephemeralStorage:
+    size: "@@DISK_GIB@@Gi"
+  tags:
+    "aerol:purpose": k8s-phase0
+    "aerol:owner": itest
+    "aerol:ttl": "@@TTL@@"
+    "aerol:run": "@@NAME@@"
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: aerolvm
+spec:
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: aerolvm
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: [@@TYPES@@]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: [on-demand]
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values: [@@ZONES@@]
+        # The images the run builds are amd64 only.
+        - key: kubernetes.io/arch
+          operator: In
+          values: [amd64]
+      expireAfter: 24h
+      # The longest a machine being removed waits for its pods. Worker and
+      # sandbox pods carry karpenter.sh/do-not-disrupt, which otherwise
+      # holds a machine until those pods go: a teardown that deletes this
+      # NodePool would then wait on them. m4-eks.sh down deletes their
+      # namespaces first; this bounds it if something is left.
+      terminationGracePeriod: 10m
+  # The cost cap: never more than this many CPUs of machines at once.
+  limits:
+    cpu: "@@MAX_CPU@@"
+  disruption:
+    # Only an empty machine goes. One with pods stays: a worker pod moved
+    # by consolidation would end its sandboxes, and every sandbox pod
+    # carries karpenter.sh/do-not-disrupt anyway.
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+---
+# Auto Mode enforces NetworkPolicy once this is on. Pod mode needs it: the
+# sandbox namespace's policy is what sends sandbox traffic through the
+# egress gateway (values.yaml podMode.networkPolicyEnforced).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: amazon-vpc-cni
+  namespace: kube-system
+data:
+  enable-network-policy-controller: "true"
+---
+# The servers' volumes, made by Auto Mode's own EBS driver, carry the run's
+# tags, so cluster.sh down and reap.sh find any a run leaves.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+provisioner: ebs.csi.eks.amazonaws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  tagSpecification_1: "aerol:purpose=k8s-phase0"
+  tagSpecification_2: "aerol:run=@@NAME@@"
+  tagSpecification_3: "aerol:ttl=@@TTL@@"

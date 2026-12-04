@@ -1,0 +1,69 @@
+# values.yaml: the chart values for the M4 run (m4-eks.sh install). Pod
+# mode (install.mode: pod) in cluster mode on EKS Auto Mode: no privileged
+# pod anywhere, each sandbox a pod on the RuntimeClass @@CLASS@@
+# (isolated-sandbox: an AWS Nitro Sandbox per pod; plans/security-gaps-m1-m4.md
+# §6.1 and §6.5). Placeholders in @@...@@ are filled by m4-eks.sh.
+#
+# Every pod lands on the run's own NodePool (nodes.yaml): there is no other
+# machine, so nothing here needs a nodeSelector or a toleration.
+mode: cluster
+install:
+  mode: pod
+image:
+  registry: "@@REGISTRY@@"
+  tag: "@@TAG@@"
+  pullPolicy: IfNotPresent
+worker:
+  # The runtime a create gets when it names none: AerolVM's gvisor, which
+  # podMode.runtimeClasses maps to the Auto Mode class.
+  defaultRuntime: gvisor
+podMode:
+  runtimeClasses:
+    gvisor: "@@CLASS@@"
+  # Auto Mode enforces NetworkPolicy once the run's ConfigMap turns the
+  # controller on (nodes.yaml): the sandbox namespace's policy is real.
+  networkPolicyEnforced: true
+  # A sandbox pod's first start may wait for a new machine (Auto Mode
+  # launches one that fits the RuntimeClass) and its image pull.
+  startTimeout: 5m
+  # For N1's warm creates (m4-eks.sh n1): no image is pinned; the pool
+  # learns the image and size from the first create that misses.
+  warmPool:
+    enabled: true
+    depth: 2
+    images: []
+    idleTTL: 15m
+cluster:
+  name: aerolvm
+  version: "@@TAG@@"
+  cell: 1
+  zones: [@@ZONES@@]
+  servers:
+    count: 3
+    storage: { size: 10Gi, storageClassName: gp3 }
+    resources:
+      requests: { cpu: 250m, memory: 768Mi }
+      limits: { cpu: "1", memory: 2Gi }
+  gateways:
+    # One per zone, the least the operator allows.
+    minReplicas: 2
+    service: { type: ClusterIP }
+    resources:
+      requests: { cpu: 250m, memory: 256Mi }
+      limits: { cpu: "1", memory: 1Gi }
+  workerPools:
+    - name: general
+      runtimes: [gvisor]
+      # m7i.xlarge, the NodePool's largest machine.
+      machine: { cpu: 4, memoryGiB: 16 }
+      # What one worker may place, parked warm-pool pods included. The
+      # proof (podmode-cluster.sh) checks each worker reports exactly this.
+      quota: { cpu: 4, memoryGiB: 8 }
+      minWorkers: 2
+      maxWorkers: 3
+      headroomPercent: 0
+      provisioner: karpenter
+      # Short, so the proof's drain does not wait out the defaults.
+      decommission: { drainWindow: 30s, deadline: 5m }
+  operator:
+    replicas: 1
