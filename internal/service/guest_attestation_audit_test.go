@@ -71,12 +71,12 @@ func TestRecordGuestAttestation(t *testing.T) {
 // Every check's code is on the reason list, so none is recorded as error.
 func TestGuestAttestationReasonsCoverEveryCheck(t *testing.T) {
 	for _, c := range []string{"verified", "measure_mismatch", "no_document", "guest_failed", "nsm_error", "malformed", "root", "chain",
-		"certificate_dates", "signature", "digest", "timestamp", "nonce", "debug_mode", "pcr"} {
+		"certificate_dates", "signature", "digest", "timestamp", "nonce", "debug_mode", "pcr", "release_refused"} {
 		if !guestAttestationReasons[c] {
 			t.Errorf("%q is not on the reason list", c)
 		}
 	}
-	if len(guestAttestationReasons) != 15 {
+	if len(guestAttestationReasons) != 16 {
 		t.Errorf("the reason list has %d codes; a new one needs a line here and in the docs", len(guestAttestationReasons))
 	}
 }

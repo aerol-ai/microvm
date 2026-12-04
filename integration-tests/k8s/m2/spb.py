@@ -22,13 +22,17 @@ by toolboxd in the guest.
     spb.py kernel-confidential [--samples N]  the same kernel, confidential mode, attested
     spb.py eif-attest              the measured guest (EIF): its document and PCRs
     spb.py eif-negative            the EIF in debug mode, direct mode, no overcommit
+    spb.py sandboxd-kms            sandboxd, confidential, with the customer's KMS key (spb_kms.py)
+    spb.py kms-ecdh-spike          KMS DeriveSharedSecret with a Recipient from a guest (spb_ecdh.py)
     spb.py probe --what ...        one-off checks (AerolVM's own boot args etc.)
     spb.py clean                   kill every VM, remove TAPs and chroots
     spb.py verdict [--results F]   plan §4.2's bars, read from the results
 
 The kernel-* and eif-* steps (the Nitro live check, plan §4.3 and §5.4)
-live in spb_guest.py; the sandboxd step in spb_sandboxd.py, and its
-confidential twin (sandboxd-confidential) in spb_confidential.py.
+live in spb_guest.py; the sandboxd step in spb_sandboxd.py, its
+confidential twin (sandboxd-confidential) in spb_confidential.py, and the
+confidential one with the customer's KMS key (sandboxd-kms) in spb_kms.py;
+the sealed env spike (kms-ecdh-spike) in spb_ecdh.py.
 
 Prints "SPB ..." lines and appends JSON results to /root/spb-results.jsonl.
 """
@@ -655,6 +659,15 @@ def verdict(path, asked=None):
     if asked is not None and "sandboxd-confidential" in asked:
         import spb_confidential
         oks.append(line("sandboxd-confidential", *spb_confidential.verdict(last.get("sandboxd-confidential"))))
+    if asked is not None and "sandboxd-kms" in asked:
+        import spb_kms
+        oks.append(line("sandboxd-kms", *spb_kms.verdict(last.get("sandboxd-kms"))))
+    if asked is not None and "kms-ecdh-spike" in asked:
+        import spb_ecdh
+        oks.append(line("kms-ecdh-spike", *spb_ecdh.verdict(last.get("kms-ecdh-spike"))))
+        # The fallback's answer is a finding either way, not part of the go.
+        say("VERDICT kms-ecdh-spike RSA fallback (information): Decrypt RSAES_OAEP_SHA_256 with a Recipient on RSA_3072 %s"
+            % spb_ecdh.finding_rsa(last.get("kms-ecdh-spike")))
     go = bool(oks) and all(oks)
     say("VERDICT SP-B: %s" % ("go" if go else "NO GO"))
     return go
@@ -734,6 +747,13 @@ def main():
         import spb_confidential
         spb_confidential.run(a, record, say)
         return
+    if a.cmd == "sandboxd-kms":
+        # The same with the customer's KMS key: sealed guests that stop and
+        # start (kms.env from spb_kms_aws.py up).
+        RESULTS = a.results
+        import spb_kms
+        spb_kms.run(a, record, say)
+        return
     if os.geteuid() != 0:
         sys.exit("spb.py: run as root")
     os.makedirs(os.path.join(JAIL, "firecracker"), exist_ok=True)
@@ -745,6 +765,14 @@ def main():
     if a.cmd == "step3b":
         import spb_attest
         spb_attest.step3b(a, VM, record, say)
+        return
+    if a.cmd == "kms-ecdh-spike":
+        # One guest of AerolVM's kernel, its STS and KMS calls (kms.env
+        # from spb_kms_aws.py up --keys ecdh-spike).
+        import spb_ecdh
+        clean()
+        spb_ecdh.run(a, sys.modules[__name__])
+        clean()
         return
     import spb_guest
     if fn is None and a.cmd not in spb_guest.STEPS:

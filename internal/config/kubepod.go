@@ -68,7 +68,19 @@ type KubepodConfig struct {
 	EgressEnforced bool
 	// Pool is the warm pool (SB_KUBEPOD_POOL_*). Its zero value is off.
 	Pool KubepodPool
+	// QuotaCPU and QuotaMemoryMB are this worker's quota: the most CPU and
+	// memory its sandbox pods may ask for, parked warm-pool pods included
+	// (SB_KUBEPOD_QUOTA_CPU, whole cores; SB_KUBEPOD_QUOTA_MEMORY_MB). The
+	// worker reports them as its capacity, so placement and the operator's
+	// headroom count what the cluster lets it place, not the worker pod's
+	// own machine, where no sandbox runs. Set together or not at all; zero:
+	// no quota, and the machine's numbers as before (single-node pod mode).
+	QuotaCPU      int
+	QuotaMemoryMB int
 }
+
+// HasQuota reports whether the worker has a capacity quota.
+func (k KubepodConfig) HasQuota() bool { return k.QuotaCPU > 0 && k.QuotaMemoryMB > 0 }
 
 // KubepodPool is pod mode's warm pool (plans/security-gaps-m1-m4.md §6.2,
 // "Warm pool"; internal/runtime/kubepod warm.go): sandbox pods made ahead
@@ -218,7 +230,45 @@ func (c *Config) loadKubepod() error {
 		return err
 	}
 	k.Pool = pool
+	if err := c.loadKubepodQuota(&k); err != nil {
+		return err
+	}
 	c.Kubepod = k
+	return nil
+}
+
+// maxQuotaCPU and maxQuotaMemoryMB bound the quota to numbers a cluster can
+// hold, so a typo (an extra zero, memory in bytes) is refused at boot.
+const (
+	maxQuotaCPU      = 100_000
+	maxQuotaMemoryMB = 1 << 30 // 1 PiB
+)
+
+// loadKubepodQuota reads the worker's capacity quota, strictly: both values
+// or neither, whole numbers above zero. With a quota the machine overrides
+// (SB_HOST_CPU_CORES, SB_HOST_MEMORY_MB) are refused: two numbers for one
+// capacity.
+func (c *Config) loadKubepodQuota(k *KubepodConfig) error {
+	cpu := strings.TrimSpace(os.Getenv("SB_KUBEPOD_QUOTA_CPU"))
+	mem := strings.TrimSpace(os.Getenv("SB_KUBEPOD_QUOTA_MEMORY_MB"))
+	if cpu == "" && mem == "" {
+		return nil
+	}
+	if cpu == "" || mem == "" {
+		return errors.New("SB_KUBEPOD_QUOTA_CPU and SB_KUBEPOD_QUOTA_MEMORY_MB are set together: the worker's quota is both")
+	}
+	n, err := strconv.Atoi(cpu)
+	if err != nil || n < 1 || n > maxQuotaCPU {
+		return fmt.Errorf("SB_KUBEPOD_QUOTA_CPU must be whole cores from 1 to %d, got %q", maxQuotaCPU, cpu)
+	}
+	m, err := strconv.Atoi(mem)
+	if err != nil || m < 1 || m > maxQuotaMemoryMB {
+		return fmt.Errorf("SB_KUBEPOD_QUOTA_MEMORY_MB must be a whole number of MiB from 1 to %d, got %q", maxQuotaMemoryMB, mem)
+	}
+	if c.HostCPUCoresOverride > 0 || c.HostMemoryMBOverride > 0 {
+		return errors.New("SB_HOST_CPU_CORES and SB_HOST_MEMORY_MB cannot be set with SB_KUBEPOD_QUOTA_CPU and SB_KUBEPOD_QUOTA_MEMORY_MB: in pod mode the quota is the worker's capacity")
+	}
+	k.QuotaCPU, k.QuotaMemoryMB = n, m
 	return nil
 }
 

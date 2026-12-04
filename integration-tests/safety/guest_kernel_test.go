@@ -105,8 +105,9 @@ func TestGuestKernelPins(t *testing.T) {
 }
 
 // TestGuestKernelConfig: the config boots a Nitro VM (EFI stub, ACPI, PCIe
-// with hot-plug, the virtio-pci devices AerolVM attaches) and attests in
-// confidential mode (CONFIG_NSM), and it turns on nothing that makes a
+// with hot-plug, the virtio-pci devices AerolVM attaches), attests in
+// confidential mode (CONFIG_NSM), encrypts a confidential sandbox's disk
+// (device mapper, dm-crypt, AES-XTS), and it turns on nothing that makes a
 // build differ from the last (random signing keys, random layout seeds,
 // the git state in the version).
 func TestGuestKernelConfig(t *testing.T) {
@@ -129,6 +130,11 @@ func TestGuestKernelConfig(t *testing.T) {
 		"CONFIG_VIRTIO_BLK=y", "CONFIG_VIRTIO_NET=y", "CONFIG_VSOCKETS=y", "CONFIG_VIRTIO_VSOCKETS=y",
 		"CONFIG_NSM=y", "CONFIG_VMGENID=y", "CONFIG_HW_RANDOM_VIRTIO=y",
 		"CONFIG_RANDSTRUCT_NONE=y", "# CONFIG_LOCALVERSION_AUTO is not set", "# CONFIG_MODULE_SIG is not set",
+		// A confidential sandbox's disk: plain dm-crypt (aes-xts-plain64)
+		// that the guest's init sets up itself, and ext4 on top of it
+		// (plans/security-gaps-m1-m4.md §5.2 point 3).
+		"CONFIG_BLK_DEV_DM=y", "CONFIG_DM_CRYPT=y", "CONFIG_CRYPTO_XTS=y", "CONFIG_CRYPTO_AES=y",
+		"CONFIG_CRYPTO_AES_NI_INTEL=y", "CONFIG_EXT4_FS=y",
 	} {
 		if !lines[want] {
 			t.Errorf("nitro-x86_64.config lacks %q", want)

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // The NSM's requests and answers are CBOR, in the shape of AWS's
@@ -17,8 +18,11 @@ import (
 // attestationRequest is the NSM's request for an attestation document,
 // the same shape the SP-B spike's nsm-attest sent:
 //
-//	{"Attestation": {"user_data": null, "nonce": <nonce, or null when empty>, "public_key": null}}
-func attestationRequest(nonce []byte) []byte {
+//	{"Attestation": {"user_data": null, "nonce": <nonce, or null when empty>, "public_key": <pub, or null>}}
+//
+// pub is the guest's own key (release.go), from BOOT on when the guest
+// gets its disk key from KMS: KMS and the server seal their answers to it.
+func attestationRequest(nonce, pub []byte) []byte {
 	r := []byte{0xA1} // a map with one pair
 	r = cborText(r, "Attestation")
 	r = append(r, 0xA3) // a map with three pairs
@@ -31,7 +35,10 @@ func attestationRequest(nonce []byte) []byte {
 		r = cborBytes(r, nonce)
 	}
 	r = cborText(r, "public_key")
-	return append(r, 0xF6)
+	if len(pub) == 0 {
+		return append(r, 0xF6)
+	}
+	return cborBytes(r, pub)
 }
 
 // extendPCRRequest is {"ExtendPCR": {"index": <index>, "data": <data>}}.
@@ -75,6 +82,157 @@ func cborHead(b []byte, major byte, n int) []byte {
 		return append(b, major<<5|24, byte(n))
 	default:
 		return append(b, major<<5|25, byte(n>>8), byte(n))
+	}
+}
+
+// docTimestamp reads an NSM document's timestamp (milliseconds since the
+// epoch): the document is a COSE_Sign1, [protected, unprotected, payload,
+// signature], untagged or tag 18, whose payload is a CBOR map the NSM
+// writes with indefinite lengths and integer keys (its PCRs). The init
+// only reads the time from it, as its clock (release.go); the host checks
+// the rest.
+func docTimestamp(doc []byte) (time.Time, error) {
+	if len(doc) > 0 && doc[0] == 0xD2 { // tag 18
+		doc = doc[1:]
+	}
+	v, rest, err := cborDecode(doc, 0)
+	if err != nil || len(rest) != 0 {
+		return time.Time{}, fmt.Errorf("not a COSE_Sign1: %v", err)
+	}
+	arr, ok := v.([]any)
+	if !ok || len(arr) != 4 {
+		return time.Time{}, errors.New("not a COSE_Sign1 of four parts")
+	}
+	payload, ok := arr[2].([]byte)
+	if !ok {
+		return time.Time{}, errors.New("the COSE_Sign1's payload is not bytes")
+	}
+	ms, err := cborMapUint(payload, "timestamp")
+	if err != nil {
+		return time.Time{}, fmt.Errorf("the document's timestamp: %w", err)
+	}
+	if ms == 0 || ms > 1<<53 {
+		return time.Time{}, fmt.Errorf("a timestamp of %d ms", ms)
+	}
+	return time.UnixMilli(int64(ms)).UTC(), nil
+}
+
+// cborMapUint reads the unsigned integer at key in the CBOR map b
+// (definite or indefinite), skipping every other entry.
+func cborMapUint(b []byte, key string) (uint64, error) {
+	if len(b) == 0 || b[0]>>5 != 5 {
+		return 0, errors.New("not a map")
+	}
+	indefinite := b[0]&31 == 31
+	n, rest, err := cborHeadOf(b)
+	if err != nil {
+		return 0, err
+	}
+	for i := uint64(0); indefinite || i < n; i++ {
+		if indefinite && len(rest) > 0 && rest[0] == 0xFF {
+			break
+		}
+		k, r, err := cborDecode(rest, 1)
+		if err != nil {
+			return 0, err
+		}
+		if k == key {
+			v, _, err := cborDecode(r, 1)
+			u, ok := v.(uint64)
+			if err != nil || !ok {
+				return 0, fmt.Errorf("%s is not an unsigned integer", key)
+			}
+			return u, nil
+		}
+		if rest, err = cborSkip(r, 1); err != nil {
+			return 0, err
+		}
+	}
+	return 0, fmt.Errorf("no %s", key)
+}
+
+// cborHeadOf reads an item's head: its count or length (0 for an
+// indefinite one) and what follows.
+func cborHeadOf(b []byte) (uint64, []byte, error) {
+	if len(b) == 0 {
+		return 0, nil, errors.New("cut short")
+	}
+	info := b[0] & 31
+	b = b[1:]
+	switch {
+	case info < 24:
+		return uint64(info), b, nil
+	case info <= 27:
+		size := 1 << (info - 24)
+		if len(b) < size {
+			return 0, nil, errors.New("cut short")
+		}
+		var n uint64
+		for _, c := range b[:size] {
+			n = n<<8 | uint64(c)
+		}
+		return n, b[size:], nil
+	case info == 31:
+		return 0, b, nil
+	}
+	return 0, nil, fmt.Errorf("length kind %d", info)
+}
+
+// cborSkip skips one item of any kind, indefinite lengths and tags
+// included.
+func cborSkip(b []byte, depth int) ([]byte, error) {
+	if depth > cborMaxDepth {
+		return nil, errors.New("nested too deep")
+	}
+	if len(b) == 0 {
+		return nil, errors.New("cut short")
+	}
+	major, indefinite := b[0]>>5, b[0]&31 == 31
+	n, rest, err := cborHeadOf(b)
+	if err != nil {
+		return nil, err
+	}
+	if major == 7 || major == 0 || major == 1 {
+		if indefinite {
+			return nil, errors.New("a break where an item belongs")
+		}
+		return rest, nil
+	}
+	if indefinite {
+		for {
+			if len(rest) == 0 {
+				return nil, errors.New("cut short")
+			}
+			if rest[0] == 0xFF {
+				return rest[1:], nil
+			}
+			if rest, err = cborSkip(rest, depth+1); err != nil {
+				return nil, err
+			}
+		}
+	}
+	switch major {
+	case 2, 3:
+		if n > uint64(len(rest)) {
+			return nil, errors.New("cut short")
+		}
+		return rest[n:], nil
+	case 4, 5:
+		items := n
+		if major == 5 {
+			items *= 2
+		}
+		if items > uint64(len(rest)) {
+			return nil, errors.New("cut short")
+		}
+		for i := uint64(0); i < items; i++ {
+			if rest, err = cborSkip(rest, depth+1); err != nil {
+				return nil, err
+			}
+		}
+		return rest, nil
+	default: // 6, a tag: its item follows
+		return cborSkip(rest, depth+1)
 	}
 }
 

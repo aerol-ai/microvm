@@ -44,6 +44,35 @@ type RootfsBuilder interface {
 	Build(ctx context.Context, req RootfsBuildRequest) (*RootfsResult, error)
 }
 
+// ImageDriveBuilder writes a confidential sandbox's image drive: the image
+// as its registry holds it, pulled by digest, then the agent, as one tar
+// the measured guest checks and unpacks itself (pkg/oci image_drive.go,
+// cmd/aerolvm-guest-init image.go). The daemon's OCI adapter implements
+// it next to RootfsBuilder; a node whose builder does not cannot boot a
+// confidential sandbox.
+type ImageDriveBuilder interface {
+	BuildImageDrive(ctx context.Context, req ImageDriveRequest) (*ImageDrive, error)
+}
+
+// ImageDriveRequest mirrors pkg/oci.ImageDriveRequest.
+type ImageDriveRequest struct {
+	// ImageRef is docker://<repo>@<Digest>.
+	ImageRef string
+	Digest   string
+	Auth     *models.RegistryAuth
+	// AgentPath is the agent binary (SB_TOOLBOX_BINARY_PATH).
+	AgentPath string
+	OutPath   string
+}
+
+// ImageDrive mirrors pkg/oci.ImageDrive.
+type ImageDrive struct {
+	SizeBytes int64
+	// Agent is the agent's SHA-256 (sha256:<hex>), which the guest
+	// measures into PCR16.
+	Agent string
+}
+
 // RootfsBuildRequest mirrors pkg/oci.BuildRequest. Re-declared here so
 // the runtime package's seam can be satisfied without importing
 // pkg/oci. main.go's adapter is the single conversion point. Field
@@ -242,6 +271,14 @@ const overlayDriveID = "overlay"
 // sparse file inside the runDir. Mirrors rootfsFileName for the same
 // debug-runbook reason.
 const overlayFileName = "overlay.ext4"
+
+// imageDriveID and imageDriveFileName are a confidential VM's second
+// drive: the read-only image drive, in the slot an overlay takes on any
+// other VM (a confidential sandbox has no overlay).
+const (
+	imageDriveID       = "image"
+	imageDriveFileName = "image.drive"
+)
 
 // overlayPlaceholderBytes is the size of the placeholder overlay file
 // allocated at snapshot capture time. The capture only persists the

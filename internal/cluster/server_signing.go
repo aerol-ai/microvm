@@ -20,6 +20,12 @@ const (
 	PublicInternalSigningKeysPath       = "/v1/cluster/internal/signing-keys"
 	PublicInternalSandboxTokenSignPath  = "/v1/cluster/internal/sandbox-tokens/sign"
 	PublicInternalIdentityTokenSignPath = "/v1/cluster/internal/identity/sign"
+	// PublicInternalGuestReleaseNoncePath and PublicInternalGuestReleasePath
+	// are the two calls of a confidential guest's release (eng review D7,
+	// D12, D13): a nonce for the guest to attest on, then its document, for
+	// the sandbox's token sealed to the guest's own key.
+	PublicInternalGuestReleaseNoncePath = "/v1/cluster/internal/identity/release-nonce"
+	PublicInternalGuestReleasePath      = "/v1/cluster/internal/identity/release"
 )
 
 // SigningKeys is the feed: when the server keys took over, and the public
@@ -51,6 +57,37 @@ type SandboxTokenSignResponse struct {
 type IdentityTokenSignRequest struct {
 	SandboxID     string `json:"sandbox_id"`
 	IncarnationID string `json:"incarnation_id,omitempty"`
+}
+
+// GuestReleaseNonceRequest asks a server for the nonce a confidential
+// guest attests on.
+type GuestReleaseNonceRequest struct {
+	SandboxID     string `json:"sandbox_id"`
+	IncarnationID string `json:"incarnation_id,omitempty"`
+}
+
+// GuestReleaseNonceResponse is the nonce: a server made it and only a
+// server can tell it is fresh.
+type GuestReleaseNonceResponse struct {
+	Nonce []byte `json:"nonce"`
+}
+
+// GuestReleaseRequest is a confidential guest's attestation: the NSM's
+// answer (Document) on Nonce, with the guest's own public key in it.
+type GuestReleaseRequest struct {
+	SandboxID     string `json:"sandbox_id"`
+	IncarnationID string `json:"incarnation_id,omitempty"`
+	Nonce         []byte `json:"nonce"`
+	Document      []byte `json:"document"`
+}
+
+// GuestReleaseResponse is the sandbox's token sealed to the guest's key
+// (pkg/attestbox): the worker carries it and cannot read it. Claims are
+// the token's, for the owner's audit record; they hold no secret.
+type GuestReleaseResponse struct {
+	Sealed []byte               `json:"sealed"`
+	KeyID  string               `json:"key_id"`
+	Claims cloudidentity.Claims `json:"claims"`
 }
 
 // IdentityTokenSignResponse is the signed token and its claims, which the
@@ -415,6 +452,27 @@ func (a *Agent) SignSandboxToken(ctx context.Context, req SandboxTokenSignReques
 // ErrIdentityRoleGone is a server's refusal to sign for a role tag no
 // longer on the owner's allow list (410).
 var ErrIdentityRoleGone = errors.New("cluster: the role tag is no longer allowed")
+
+// GuestReleaseNonce has a server make the nonce a confidential guest of a
+// sandbox this node owns attests on.
+func (a *Agent) GuestReleaseNonce(ctx context.Context, req GuestReleaseNonceRequest) (GuestReleaseNonceResponse, error) {
+	var out GuestReleaseNonceResponse
+	req.SandboxID = strings.TrimSpace(req.SandboxID)
+	err := a.doServerJSON(ctx, http.MethodPost, PublicInternalGuestReleaseNoncePath, req, &out)
+	return out, err
+}
+
+// ReleaseGuestToken has a server check a confidential guest's attestation
+// and release its sandbox's token, sealed to the guest's key.
+func (a *Agent) ReleaseGuestToken(ctx context.Context, req GuestReleaseRequest) (GuestReleaseResponse, error) {
+	var out GuestReleaseResponse
+	req.SandboxID = strings.TrimSpace(req.SandboxID)
+	err := a.doServerJSON(ctx, http.MethodPost, PublicInternalGuestReleasePath, req, &out)
+	if isStatus(err, http.StatusGone) {
+		return out, fmt.Errorf("%w: %v", ErrIdentityRoleGone, err)
+	}
+	return out, err
+}
 
 // SignIdentityToken has a server sign a cloud-identity token for a sandbox
 // this node owns.

@@ -499,6 +499,14 @@ type Placement struct {
 	// OwnerRef is the control-plane tenant account (tenancy). Distinct from
 	// OwnerNodeID (which cluster node hosts the sandbox).
 	OwnerRef string `json:"owner_ref,omitempty"`
+	// Confidential and ConfidentialImage are the server's record that the
+	// sandbox runs as a confidential guest, and of the image its create
+	// named: set by a server's reservation only, kept by every later write
+	// (fsm_confidential.go). A server releases the guest's token against
+	// ConfidentialImage, never the spec's image, which the owner node
+	// writes.
+	Confidential      bool   `json:"confidential,omitempty"`
+	ConfidentialImage string `json:"confidential_image,omitempty"`
 	// AuditNodeIDs is the bounded history of nodes that have owned this
 	// sandbox and may therefore hold local audit evidence. It lets audit reads
 	// remain O(owner changes), rather than fanning out to every worker after a

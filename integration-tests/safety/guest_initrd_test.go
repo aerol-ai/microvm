@@ -77,6 +77,8 @@ func TestGuestInitrdPins(t *testing.T) {
 		"NITRO_GUEST_INIT_PACKAGE":            `^\./cmd/aerolvm-guest-init$`,
 		"NITRO_GUEST_DEBIAN_SNAPSHOT":         `^[0-9]{8}T[0-9]{6}Z$`,
 		"NITRO_GUEST_GO_PACKAGES":             `^[a-z0-9.+-]+( [a-z0-9.+-]+)*$`,
+		"NITRO_GUEST_MKFS_PACKAGES":           `^e2fsprogs( [a-z0-9.+-]+)*$`,
+		"NITRO_GUEST_MKFS_LIBS":               `^lib[a-z0-9_]+\.so\.[0-9]+( lib[a-z0-9_]+\.so\.[0-9]+)*$`,
 		"NITRO_GUEST_RUST_PACKAGES":           `^[a-z0-9.+-]+( [a-z0-9.+-]+)*$`,
 		"NITRO_GUEST_EIF_BUILD_COMMIT":        `^[0-9a-f]{40}$`,
 		"NITRO_GUEST_EIF_BUILD_SOURCE_URL":    `^https://codeload\.github\.com/aws/aws-nitro-enclaves-image-format/tar\.gz/[0-9a-f]{40}$`,
@@ -361,6 +363,12 @@ func TestGuestInitrdBuildScript(t *testing.T) {
 		`docker run --rm --platform linux/amd64`,
 		`run_in -v "$repo:/src:ro" "$NITRO_GUEST_GO_IMAGE" bash /recipe/build.sh --inside-initrd`,
 		`run_in "$NITRO_GUEST_RUST_IMAGE" bash /recipe/build.sh --inside-eif build`,
+		// mke2fs comes from the snapshot's packages as they are, and runs
+		// once in the packed root before the initrd is made.
+		`download $NITRO_GUEST_MKFS_PACKAGES`,
+		`dpkg-deb -x "$deb" /build/pkgs`,
+		`guest_mkfs_files /build/root`,
+		`chroot "$root" /lib/ld-linux-x86-64.so.2 --library-path /lib /sbin/mke2fs -V`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("build.sh lacks %q", want)
@@ -774,7 +782,7 @@ func TestGuestPCRDocs(t *testing.T) {
 		// and sandbox, each with the text a verifier rebuilds.
 		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
 			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
-			"aerolvm-image/1 disk=host-built digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
+			"aerolvm-image/2 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}
@@ -848,8 +856,9 @@ func jsonTags(t *testing.T, path, typeName string) []string {
 // nitro_guest.go) build separately, the init from the standard library
 // only, so nothing but this test keeps their halves of the protocol in
 // step: the port and protocol number, the BOOT config's fields, the texts
-// measured into PCR16-18 (a verifier rebuilds them), the profile, and the
-// paths on the sandbox's disk the init writes and runs.
+// measured into PCR16-18 (a verifier rebuilds them), the profile, the
+// agent's path, the two drives' names, and the image drive's entry names,
+// which pkg/oci writes and the init reads in that order.
 func TestGuestInitMatchesTheDriver(t *testing.T) {
 	root := repoRoot(t)
 	initDir := filepath.Join(root, "cmd", "aerolvm-guest-init")
@@ -862,48 +871,158 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	for k, v := range goConsts(t, filepath.Join(fc, "coldboot_agent.go")) {
 		drv[k] = v
 	}
+	// The measured texts live in pkg/confidential, which the driver and
+	// the server both use.
+	for k, v := range goConsts(t, filepath.Join(root, "pkg", "confidential", "confidential.go")) {
+		drv[k] = v
+	}
 	for initName, drvName := range map[string]string{
 		"hostPort":        "guestInitPort",
 		"protocolVersion": "guestInitProtocol",
-		"imageMeasure":    "guestImageMeasure",
-		"profileMeasure":  "guestProfileMeasure",
-		"sandboxMeasure":  "guestSandboxMeasure",
-		"toolboxInit":     "guestInitPath",
-		"toolboxEnvPath":  "guestEnvPath",
-		"toolboxResolv":   "guestResolvPath",
+		"imageMeasure":    "ImageMeasure",
+		"profileMeasure":  "ProfileMeasure",
+		"sandboxMeasure":  "SandboxMeasure",
+		"kmsMeasure":      "KMSMeasure",
+		"kmsNone":         "KMSNone",
+		"agentPath":       "guestToolboxPath",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
 			t.Errorf("the init's %s = %q, the driver's %s = %q", initName, init[initName], drvName, drv[drvName])
 		}
 	}
+	// The image drive's entries: pkg/oci writes them, the init reads them.
+	image := goConsts(t, filepath.Join(initDir, "image.go"))
+	oci := goConsts(t, filepath.Join(root, "pkg", "oci", "image_drive.go"))
+	for initName, ociName := range map[string]string{
+		"driveIndex": "DriveIndex", "driveManifest": "DriveManifest", "driveConfig": "DriveConfig",
+		"driveLayer": "DriveLayer", "driveAgent": "DriveAgent",
+	} {
+		if image[initName] == "" || image[initName] != oci[ociName] {
+			t.Errorf("the init reads the drive entry %s = %q, pkg/oci writes %s = %q", initName, image[initName], ociName, oci[ociName])
+		}
+	}
+
 	if got, want := jsonTags(t, filepath.Join(fc, "nitro_guest.go"), "guestBootConfig"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootConfig"); !slices.Equal(got, want) {
 		t.Errorf("the driver's BOOT config has fields %v, the init reads %v", got, want)
 	}
 	if got, want := jsonTags(t, filepath.Join(fc, "nitro_guest.go"), "guestBootNetwork"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootNetwork"); !slices.Equal(got, want) {
 		t.Errorf("the driver's BOOT network has fields %v, the init reads %v", got, want)
 	}
-	// The driver's profile and root disk are ones the init takes.
-	boot := string(mustRead(t, filepath.Join(initDir, "boot.go")))
-	if !strings.Contains(boot, `var profiles = map[string]bool{"`+drv["guestProfileOpen"]+`": true}`) {
-		t.Errorf("the init does not take the driver's profile %q", drv["guestProfileOpen"])
+	// The KMS settings: the driver sends pkg/confidential's KMS, the init
+	// reads its bootKMS.
+	if got, want := jsonTags(t, filepath.Join(root, "pkg", "confidential", "confidential.go"), "KMS"), jsonTags(t, filepath.Join(initDir, "boot.go"), "bootKMS"); !slices.Equal(got, want) {
+		t.Errorf("the driver's KMS settings have fields %v, the init reads %v", got, want)
 	}
-	if !regexp.MustCompile(`^vd[a-z]$`).MatchString(drv["guestRootDisk"]) || !strings.Contains(boot, "diskRE      = regexp.MustCompile(`^vd[a-z]$`)") {
-		t.Errorf("the driver's root disk %q is not one the init mounts", drv["guestRootDisk"])
+	// The profiles: the init keeps every one pkg/confidential names (the
+	// node's setting is checked against those).
+	boot := string(mustRead(t, filepath.Join(initDir, "boot.go")))
+	conf := goConsts(t, filepath.Join(root, "pkg", "confidential", "confidential.go"))
+	if !strings.Contains(boot, `var profiles = map[string]bool{"`+conf["ProfileOpen"]+`": true, "`+conf["ProfileSealed"]+`": true}`) {
+		t.Errorf("the init does not keep the profiles %q and %q", conf["ProfileOpen"], conf["ProfileSealed"])
+	}
+	for _, disk := range []string{drv["guestRootDisk"], drv["guestImageDisk"]} {
+		if !regexp.MustCompile(`^vd[a-z]$`).MatchString(disk) || !strings.Contains(boot, "diskRE      = regexp.MustCompile(`^vd[a-z]$`)") {
+			t.Errorf("the driver's drive %q is not one the init takes", disk)
+		}
+	}
+	if drv["guestRootDisk"] == drv["guestImageDisk"] {
+		t.Error("the driver gives the disk and the image drive one name")
+	}
+	// The agent's environment: the init takes only the variables the
+	// driver sends, so a new one the driver adds must be added to the
+	// init's list too, and the list holds nothing else.
+	sent := funcStrings(t, filepath.Join(fc, "coldboot_agent.go"), "toolboxEnvVars", regexp.MustCompile(`^SB_TOOLBOX_[A-Z_]+$`))
+	if taken := mapLitKeys(t, filepath.Join(initDir, "boot.go"), "agentEnvKeys"); len(sent) == 0 || !slices.Equal(sent, taken) {
+		t.Errorf("the driver sends the agent %v, the init takes %v", sent, taken)
+	}
+	// The layer types: pkg/oci refuses before boot what the guest would.
+	guestLayers := []string{image["mediaOCILayer"], image["mediaOCILayerGzip"], image["mediaDockerLayer"]}
+	slices.Sort(guestLayers)
+	if host := mapLitKeys(t, filepath.Join(root, "pkg", "oci", "image_drive.go"), "driveLayerTypes"); !slices.Equal(host, guestLayers) {
+		t.Errorf("pkg/oci takes layers %v, the guest %v", host, guestLayers)
 	}
 }
 
+// funcStrings is the string literals in a function's body that match re,
+// sorted, each once.
+func funcStrings(t *testing.T, path, name string, re *regexp.Regexp) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, decl := range f.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Name.Name != name {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if v, err := strconv.Unquote(lit.Value); err == nil && re.MatchString(v) && !slices.Contains(out, v) {
+					out = append(out, v)
+				}
+			}
+			return true
+		})
+	}
+	slices.Sort(out)
+	return out
+}
+
+// mapLitKeys is the string keys of the map literal a package variable is
+// set to, sorted.
+func mapLitKeys(t *testing.T, path, name string) []string {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, decl := range f.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || len(vs.Names) != 1 || vs.Names[0].Name != name || len(vs.Values) != 1 {
+				continue
+			}
+			cl, ok := vs.Values[0].(*ast.CompositeLit)
+			if !ok {
+				t.Fatalf("%s: %s is not a map literal", path, name)
+			}
+			for _, e := range cl.Elts {
+				kv := e.(*ast.KeyValueExpr)
+				lit, ok := kv.Key.(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("%s: a key of %s is not a string literal", path, name)
+				}
+				k, _ := strconv.Unquote(lit.Value)
+				out = append(out, k)
+			}
+		}
+	}
+	if out == nil {
+		t.Fatalf("%s has no map literal %s", path, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // TestDriverPinsTheGuestPCRs: the driver checks every confidential boot's
-// attestation document against PCR0, PCR1, PCR2 and PCR6 compiled into
-// sandboxd (internal/runtime/firecracker nitro_guest.go). They must be the
-// values nitro.env pins, the EIF the agent image carries: a new guest with
-// old values in the driver would refuse every confidential create.
+// attestation document, and a server every release's, against PCR0, PCR1,
+// PCR2 and PCR6 compiled into sandboxd (pkg/confidential). They must be
+// the values nitro.env pins, the EIF the agent image carries: a new guest
+// with old values in sandboxd would refuse every confidential create.
 func TestDriverPinsTheGuestPCRs(t *testing.T) {
 	env := readGuestInitrdEnv(t)
-	drv := goConsts(t, filepath.Join(repoRoot(t), "internal", "runtime", "firecracker", "nitro_guest.go"))
+	drv := goConsts(t, filepath.Join(repoRoot(t), "pkg", "confidential", "confidential.go"))
 	for _, n := range []string{"0", "1", "2", "6"} {
-		pin, got := env["NITRO_GUEST_PCR"+n+"_X86_64"], drv["guestPCR"+n]
+		pin, got := env["NITRO_GUEST_PCR"+n+"_X86_64"], drv["PCR"+n]
 		if pin == "" || got != pin {
-			t.Errorf("the driver's guestPCR%s = %q, nitro.env pins %q: update nitro_guest.go with nitro.env", n, got, pin)
+			t.Errorf("pkg/confidential's PCR%s = %q, nitro.env pins %q: update pkg/confidential with nitro.env", n, got, pin)
 		}
 	}
 }

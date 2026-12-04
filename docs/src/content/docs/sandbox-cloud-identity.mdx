@@ -92,7 +92,7 @@ The token's **subject** names the team and the role tag: `team:payments:role:dep
 
 ### AWS
 
-1. In IAM, open **Identity providers** and add an **OpenID Connect** provider. Set the provider URL to your `SB_IDENTITY_ISSUER_URL` and the audience to `sts.amazonaws.com`.
+1. In IAM, open **Identity providers** and add an **OpenID Connect** provider. Set the provider URL to your `SB_IDENTITY_ISSUER_URL` and the audience to `sts.amazonaws.com`. IAM reads the issuer's `/.well-known/openid-configuration` when you add it, so do this only once that page answers (see [What you need](#what-you-need)).
 2. Create an IAM role for the work, or open an existing one. Give it only the permissions the sandbox needs.
 3. Set the role's trust policy so that only this subject can use it. Replace the account number and host name with yours:
 
