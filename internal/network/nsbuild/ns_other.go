@@ -5,6 +5,8 @@ package nsbuild
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 )
 
 // Network namespaces exist only on Linux, the one place the containerd
@@ -29,3 +31,17 @@ func LoopbackUp(string) error { return ErrNeedsLinux }
 
 // DeleteNamed needs Linux.
 func DeleteNamed(string, string) error { return ErrNeedsLinux }
+
+// PinAt: with no namespaces outside Linux, a file at path is never one.
+func PinAt(path string) (Pin, error) {
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return PinMissing, nil
+	case err != nil:
+		return PinMissing, err
+	case fi.Mode()&fs.ModeSymlink != 0:
+		return PinMissing, errors.New("netns path " + path + " is a link, not a namespace")
+	}
+	return PinStale, nil
+}

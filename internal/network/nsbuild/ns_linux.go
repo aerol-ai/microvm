@@ -340,3 +340,33 @@ func DeleteNamed(root, name string) error {
 	}
 	return nil
 }
+
+// PinAt reads what is at path without following a link, as the root
+// helper's Inspect does: a link is an error, never a namespace, so no
+// caller deletes it as a stale file.
+func PinAt(path string) (Pin, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	switch {
+	case errors.Is(err, unix.ENOENT):
+		return PinMissing, nil
+	case errors.Is(err, unix.ELOOP):
+		return PinMissing, fmt.Errorf("netns path %s is a link, not a namespace", path)
+	case err != nil:
+		return PinMissing, fmt.Errorf("open netns path %s: %w", path, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	return pinOf(fd)
+}
+
+// pinOf is PinAt for an open file: a bound namespace is on nsfs (procfs
+// before Linux 3.19, which CNI's own check accepts too).
+func pinOf(fd int) (Pin, error) {
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(fd, &fs); err != nil {
+		return PinMissing, fmt.Errorf("statfs netns path: %w", err)
+	}
+	if fs.Type == unix.NSFS_MAGIC || fs.Type == unix.PROC_SUPER_MAGIC {
+		return PinLive, nil
+	}
+	return PinStale, nil
+}

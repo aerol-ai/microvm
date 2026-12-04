@@ -326,3 +326,45 @@ func TestKernelHostCreatesLeaveEveryThreadHome(t *testing.T) {
 		}
 	}
 }
+
+// TestKernelHostRenewsAStaleNamespace is the real-kernel half of
+// TestRenewHealsAStaleNetnsFile: a held slot whose bind a restart took (the
+// file stays, as in an emptyDir) is stale, and the sandbox's next start
+// binds a new namespace at the same path.
+func TestKernelHostRenewsAStaleNamespace(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root in a privileged container")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	host := &Host{Runner: cni.NewFakeRunner(), NetnsRoot: root}
+	t.Cleanup(func() {
+		_ = host.deleteNetns(ctx, "sb-kt")
+		_ = unix.Unmount(root, unix.MNT_DETACH)
+	})
+	h := NewRuntimeHandoff(testPool(t, 1), host)
+	path, _, err := h.Provision(ctx, "sb-kt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := nsInode(t, path)
+	if err := unix.Unmount(path, unix.MNT_DETACH); err != nil {
+		t.Fatalf("drop the bind, as a restart does: %v", err)
+	}
+	if live, err := host.PinLive(ctx, Slot{NetnsPath: path}); err != nil || live {
+		t.Fatalf("after the restart: live=%v err=%v, want stale", live, err)
+	}
+	got, ip, renewed, err := h.Renew(ctx, "sb-kt", nil)
+	if err != nil || !renewed || got != path || ip == "" {
+		t.Fatalf("Renew = %q %q %v %v", got, ip, renewed, err)
+	}
+	if live, err := host.PinLive(ctx, Slot{NetnsPath: path}); err != nil || !live {
+		t.Fatalf("after renew: live=%v err=%v", live, err)
+	}
+	if nsInode(t, path) == first || nsInode(t, path) == nsInode(t, "/proc/self/ns/net") {
+		t.Fatal("the path is not bound to a new namespace")
+	}
+	if _, _, renewed, err := h.Renew(ctx, "sb-kt", nil); err != nil || renewed {
+		t.Fatalf("a second renew: renewed=%v err=%v", renewed, err)
+	}
+}

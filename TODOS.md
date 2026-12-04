@@ -54,33 +54,6 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
-## A stopped isolate sandbox is deleted after a sandboxd restart (runtime, isolate)
-
-- **What:** at boot the isolate driver takes back only started sandboxes
-  (`AdoptSandboxes` in `internal/runtime/isolate/adopt.go`, and
-  `AdoptIsolateSandboxes` in `internal/service/isolate_adopt.go`; both keep
-  rows whose status is started). A stopped isolate row is then not in the
-  driver: `Driver.Inspect` answers no state and no error, which reconcile
-  reads as gone, and the first pass deletes the row, its routes and its
-  placement (the "no runtime" branch of `Reconcile`, which keeps unlisted
-  WASM and Firecracker rows only). A start that comes before that pass
-  finds no record either: `Driver.Start` also answers no state and no
-  error, and `startSandboxLocked` reads `state.StartedAt` from it.
-- **Why:** found while auditing failed-start paths (#1589). Checked with a
-  throwaway reconcile test: a stopped isolate row
-  that the driver does not list is deleted. Within one sandboxd run the
-  driver keeps a stopped sandbox's record (`Driver.Stop`), so it takes a
-  restart.
-- **Fix sketch:** register stopped isolate rows at boot too, for a reload
-  on their next start, as `registerForReload` does for a started row whose
-  host is gone; or keep an unlisted stopped isolate row in reconcile, as a
-  WASM one is kept. Make `Driver.Start` answer an error for a sandbox it
-  does not know, not (nil, nil).
-- **Effort:** human S / CC S. **Priority:** P1 (a restart loses stopped
-  sandboxes).
-
----
-
 ## A reused sandbox ID drops the old lifetime's WASM push rows (cleanup obligations)
 
 - **What:** `finalizeStaleLocalSandbox` (`internal/service/service.go`)
@@ -794,6 +767,29 @@ the skip.
   Phase 3; the witness writer is `internal/service/secret_audit_witness.go`.
 - **Effort / priority:** L, P3.
 - **Depends on:** `plans/customer-key-custody.md` Phase 3 merged.
+
+---
+
+## A restart can leave split-mode sandboxes unable to start (containerd, privilege mode split)
+
+- **What:** in privilege mode split the root helper builds each sandbox's
+  network namespace and pins it under `/run/aerolvm-rootd/netns`. That
+  folder is on no pod volume, so after a worker restart the pin file is
+  gone. The helper host has no `PinLive`, so `RuntimeHandoff.Renew`
+  (`internal/network/netns/handoff.go`) does nothing there, and a stopped
+  sandbox made before the restart likely cannot start again: its task
+  joins a namespace that no longer exists. Single mode has this fixed by
+  `Renew` (#1590).
+- **Why it is only a TODO:** found in review of #1590 by reading the code;
+  not reproduced. Split mode was left as it was on purpose in #1590.
+- **Fix:** give the helper's host a `PinLive` (an open plus fstatfs of the
+  pin, as `Host.PinLive` does) and a way to build a held slot again
+  through the helper, then let `Renew` run in split mode. Check where the
+  helper's IPAM state lives first: `Renew` assumes the lease state lasts
+  as long as the pin folder.
+- **Start:** `internal/runtime/containerd/netns_renew.go` (`renewNetns`),
+  the helper's netns host, and the worker pod's volumes in the chart.
+- **Effort / priority:** M, P2.
 
 ---
 
