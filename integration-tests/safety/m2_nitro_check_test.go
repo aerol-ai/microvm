@@ -375,11 +375,11 @@ func TestM2SPBKitShipsEveryModule(t *testing.T) {
 			t.Fatalf("%s has no m2_stage_kit kit line", c.script)
 		}
 		staged := strings.Fields(strings.ReplaceAll(m[1], "\\\n", " "))
-		// spb-setup.sh builds the sealed env spike's tool and init on
-		// every run (set -e), so both kits carry kms-ecdh-spike.go and
-		// spb-ecdh-init.sh.
+		// spb-setup.sh builds the sealed env spike's tool and init, and
+		// the sealed env's seal tool, on every run (set -e), so both kits
+		// carry kms-ecdh-spike.go, spb-ecdh-init.sh and envbox-seal.go.
 		want := append([]string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
-			"kms-ecdh-spike.go", "spb-ecdh-init.sh"}, c.extra...)
+			"kms-ecdh-spike.go", "spb-ecdh-init.sh", "envbox-seal.go"}, c.extra...)
 		for _, f := range mods {
 			// spb_*_aws.py runs on the operator's machine (spb.sh), never on
 			// the Nitro machine: it is not part of the kit.

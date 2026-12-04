@@ -122,9 +122,10 @@ def command_text(argv):
     return "sha256:" + hashlib.sha256(bytes(enc)).hexdigest()
 
 
-def image_text(digest, agent, command=None):
-    """PCR16's text (pkg/confidential ImageMeasure)."""
-    return "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none" % (digest, agent, command_text(command))
+def image_text(digest, agent, command=None, env="none"):
+    """PCR16's text (pkg/confidential ImageMeasure); env is "none" or the
+    sealed env's digest (pkg/envbox Digest)."""
+    return "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=%s" % (digest, agent, command_text(command), env)
 
 
 def expected_texts(sandbox_id, owner, digest, agent):

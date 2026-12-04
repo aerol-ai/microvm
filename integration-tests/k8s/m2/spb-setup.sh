@@ -12,8 +12,10 @@
 # Alpine root disk with toolboxd as PID 1 (the files AerolVM's cold boot
 # injects: internal/runtime/firecracker/coldboot_agent.go) and
 # spb-attest-init, nsm-attest, a static guest tool that asks /dev/nsm for
-# an attestation document, and spb-kms-ecdh with spb-ecdh-init (the
-# kms-ecdh-spike step's tool and init). Creates the jailer user, IPv4 forwarding and
+# an attestation document, spb-kms-ecdh with spb-ecdh-init (the
+# kms-ecdh-spike step's tool and init), and envbox-seal (the sandboxd-kms
+# step's sealed env boxes, sealed as the SDK seals them with pkg/envbox).
+# Creates the jailer user, IPv4 forwarding and
 # a NAT rule so guests reach the internet through their TAPs.
 #
 # When the run staged AerolVM's own guest (/opt/spb/guest: the kernel from
@@ -65,6 +67,18 @@ if (cd "$D/ecdh-build" && CGO_ENABLED=0 GOWORK=off go build -ldflags "-s -w" -o 
   ecdh_ok=yes
 else
   echo "setup: spb-kms-ecdh did not build; the kms-ecdh-spike step will fail"
+fi
+
+# envbox-seal (the sandboxd-kms step's sealed env): the kit's tool built
+# inside the module, so it seals with the source's own pkg/envbox. A tool
+# that does not build fails that part of the step, not the setup.
+seal_ok=no
+mkdir -p "$src/cmd/spb-envbox-seal"
+grep -v '^//go:build ignore$' "$kit/envbox-seal.go" >"$src/cmd/spb-envbox-seal/main.go"
+if (cd "$src" && CGO_ENABLED=0 go build -ldflags "-s -w" -o "$D/envbox-seal" ./cmd/spb-envbox-seal); then
+  seal_ok=yes
+else
+  echo "setup: envbox-seal did not build; the sandboxd-kms step's sealed env part will fail"
 fi
 
 # Firecracker: the release tarball, checked against the source's pin when
@@ -143,4 +157,4 @@ if [ -d "$D/guest" ]; then
   install -m 0644 "$D/guest/image/nitro-guest_x86_64.pcrs.json" "$D/nitro-guest.pcrs.json"
   guest="kernel and EIF match the pins ($(tail -1 "$D/guest-verify.txt" | cut -c1-60)...)"
 fi
-echo "setup: firecracker $(/usr/local/bin/firecracker --version | head -1) (checked against $fc_check); jailer $(/usr/local/bin/jailer --version | head -1); guest kernel $CI_PREFIX bzImage-$CI_KERNEL; AerolVM guest: $guest; toolboxd $(stat -c %s toolboxd) bytes; spb-kms-ecdh built $ecdh_ok; rootfs $(du -h --apparent-size rootfs.ext4 | cut -f1)"
+echo "setup: firecracker $(/usr/local/bin/firecracker --version | head -1) (checked against $fc_check); jailer $(/usr/local/bin/jailer --version | head -1); guest kernel $CI_PREFIX bzImage-$CI_KERNEL; AerolVM guest: $guest; toolboxd $(stat -c %s toolboxd) bytes; spb-kms-ecdh built $ecdh_ok; envbox-seal built $seal_ok; rootfs $(du -h --apparent-size rootfs.ext4 | cut -f1)"

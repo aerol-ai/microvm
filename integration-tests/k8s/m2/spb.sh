@@ -50,11 +50,14 @@
 # the kit is staged (spb_kms_aws.py up; the kit then carries their kms.env):
 # a bucket aerol-itest-issuer-<run> whose .well-known/* anyone may read
 # (sandboxd's OIDC issuer documents, for AWS STS), an IAM OIDC provider for
-# it, a role aerol-itest-kms-<run> only that issuer's kms tokens assume, and
-# a KMS key (alias/aerol-itest-kms-<run>) whose policy pins the measured
-# guest's PCR0, the sealed profile's PCR17 and the run's PCR19. On any exit,
-# after the machine is gone, spb_kms_aws.py down removes them all and
-# schedules the key's deletion (7 days, AWS's minimum; about $0.25 at most).
+# it, a role aerol-itest-kms-<run> only that issuer's kms tokens assume, a
+# KMS key (alias/aerol-itest-kms-<run>) whose policy pins the measured
+# guest's PCR0, the sealed profile's PCR17 and the run's PCR19, and an env
+# key (alias/aerol-itest-env-<run>, ECC_NIST_P256 key agreement, the sealed
+# env's: spb_kms_aws.py --keys disk-env) whose policy pins the same three.
+# On any exit, after the machine is gone, spb_kms_aws.py down removes them
+# all and schedules both keys' deletion (7 days, AWS's minimum; about $0.50
+# at most).
 # kms-ecdh-spike (spb_ecdh.py, the sealed env spike) makes the same issuer,
 # provider and role, and in place of the disk key two keys of its own
 # (spb_kms_aws.py --keys ecdh-spike: an ECC_NIST_P256 key-agreement key and
@@ -87,7 +90,7 @@ guest_dir="${M2_SPB_GUEST_DIR:-}"
 needs_guest=""
 kms=0
 # The KMS keys the run makes (spb_kms_aws.py --keys): sandboxd-kms's disk
-# key, or kms-ecdh-spike's two.
+# and env keys, or kms-ecdh-spike's two.
 kms_keys=""
 kms_profile=""
 kms_step=""
@@ -102,7 +105,7 @@ for s in $steps; do
         exit 2
       fi
       needs_guest="$s" kms=1 kms_step="$s"
-      if [[ "$s" == sandboxd-kms ]]; then kms_keys=disk kms_profile=sealed; else kms_keys=ecdh-spike kms_profile=""; fi
+      if [[ "$s" == sandboxd-kms ]]; then kms_keys=disk-env kms_profile=sealed; else kms_keys=ecdh-spike kms_profile=""; fi
       ;;
     *) echo "unknown step \"$s\" in M2_SPB_STEPS" >&2; exit 2 ;;
   esac
@@ -127,11 +130,11 @@ report="$sd/report.txt"
 : >"$report"
 say "SP-B $run: $itype with Nitro Enclaves, pool $pool, steps: $steps; source ${sha:0:12}"
 # The run's KMS keys, which AWS keeps 7 days after down: at most about
-# $0.25 each (sandboxd-kms's disk key; kms-ecdh-spike's two).
+# $0.25 each (sandboxd-kms's disk and env keys; kms-ecdh-spike's two).
 kms_cost=()
 case "$kms_keys" in
   disk) kms_cost=(--fixed kms-key:0.25) ;;
-  ecdh-spike) kms_cost=(--fixed kms-keys:0.50) ;;
+  disk-env | ecdh-spike) kms_cost=(--fixed kms-keys:0.50) ;;
 esac
 m2_gate --leg "spb:$itype:$plan:$ttl:$disk" ${kms_cost[@]+"${kms_cost[@]}"}
 # AerolVM's guest files, checked after the cost and before any AWS call.
@@ -147,7 +150,7 @@ trap 'exit 129' HUP
 # removes them on every exit.
 kms_tar=()
 if [[ "$kms" == 1 ]]; then
-  # The disk key pins the sealed profile; the spike's keys pin none.
+  # The disk and env keys pin the sealed profile; the spike's keys pin none.
   m2_kms_up "$guest_i/nitro-guest_x86_64.pcrs.json" "$kms_keys" ${kms_profile:+"$kms_profile"} ||
     { say "$kms_step: spb_kms_aws.py up failed (above); nothing was launched"; exit 1; }
   kms_tar=(-C "$sd/kms" kms.env)
@@ -157,7 +160,7 @@ m2_stage_src "$sha"
 src_sum="$M2_SUM"
 src_url="$(m2_get_url "$M2_KEY")"
 m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py \
-  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_ecdh.py kms-ecdh-spike.go spb-ecdh-init.sh \
+  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_ecdh.py kms-ecdh-spike.go spb-ecdh-init.sh envbox-seal.go \
   ${kms_tar[@]+"${kms_tar[@]}"}
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
