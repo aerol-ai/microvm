@@ -1,0 +1,371 @@
+---
+title: Pod mode
+description: Run AerolVM on a cluster that allows no privileged pod. Each sandbox is a Kubernetes pod of its own, with a RuntimeClass such as gVisor, Kata or isolated-sandbox.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Pod mode is for clusters that allow no privileged pod. In the default install, each worker pod runs its own containerd and builds sandboxes itself, so it must be privileged. In pod mode, each sandbox is a Kubernetes pod of its own, with a RuntimeClass (gVisor, Kata, or `isolated-sandbox` on EKS). The kubelet and the machine's own container runtime start it, as they do any other pod. No AerolVM pod runs privileged, and the worker has no rights on its machine.
+
+You turn it on with one chart value, `install.mode: pod`. It works in single mode and in cluster mode. Your SDK code does not change.
+
+```mermaid
+flowchart TB
+    App["Your app (SDK, CLI)"] --> G["gateways and servers<br/>(release namespace, restricted)"]
+    subgraph Wk["namespace aerolvm-workers (restricted)"]
+        W1["worker pod: sandboxd + egress gateway"]
+        W2["worker pod: sandboxd + egress gateway"]
+    end
+    subgraph Sb["namespace aerolvm-sandboxes (baseline)"]
+        P1["sandbox pod<br/>RuntimeClass gvisor"]
+        P2["sandbox pod<br/>RuntimeClass gvisor"]
+    end
+    G --> W1
+    G --> W2
+    W1 -- "mTLS" --> P1
+    W2 -- "mTLS" --> P2
+    P1 -. "web and DNS" .-> W1
+    P2 -. "web and DNS" .-> W2
+```
+
+## When to choose pod mode
+
+Choose pod mode when your cluster's policy refuses privileged pods, or your security team will not sign off on one. Choose the default install when you need what pod mode leaves out: fast starts, snapshots, moves with memory, sandbox links, SSH, Firecracker, WASM or V8 isolates.
+
+| | Default install | Default install, `privilegeMode: split` | Pod mode |
+|---|---|---|---|
+| Privileged pods | The worker's `runtime` and `agent` containers | The worker's `runtime` container only | **None** |
+| What `sandboxd` can do on the machine | Everything (root) | Nothing; root work goes through a signed helper | Nothing; it can only make pods in one namespace |
+| The wall around each sandbox | gVisor, Firecracker (KVM or [Nitro](/hardware-isolation-on-eks/)), runc, WASM, V8 isolates | The same, without Firecracker | The RuntimeClass you map: gVisor, Kata, or `isolated-sandbox` on EKS |
+| Create from an image | About 0.3 s (gVisor on EKS) | About the same | About 2 s on kind, cold. A real cluster depends on its RuntimeClass and image pulls |
+| Create from the warm pool | About 20 ms | About 20 ms | 77 ms p50 through the API, on kind |
+| Kubernetes writes per sandbox | None | None | Two for a cold create (make and delete the pod), none from the warm pool |
+| Snapshots, pause with memory, moves with memory | Yes | Yes | No |
+| Sandbox links, SSH, attached storage | Yes | Yes | No |
+
+The [split privilege mode](/kubernetes/security/#privilege-mode) still runs one privileged container. [Hardware isolation on EKS](/hardware-isolation-on-eks/) (`firecracker` with nested virtualization, or `firecracker-nitro`) gives each sandbox a VM, but it runs in the default install, with a privileged worker. In pod mode you get a VM wall from the RuntimeClass instead: Kata, or `isolated-sandbox` from AWS Nitro Sandboxes on EKS.
+
+<Aside type="caution">
+Pod mode has been proven on kind, not yet on EKS. The numbers on this page are from kind, a local test cluster. A run on EKS with `isolated-sandbox` is still to come.
+</Aside>
+
+## How it works
+
+- **The worker** is a small pod with two containers. `agent` runs `sandboxd` as user 65531. `egress` runs the egress gateway as user 65532. Neither has any capability. The pod passes Pod Security `restricted`. Its Kubernetes rights stop at pods in the sandbox namespace: create, delete, get, list and watch.
+- **Each sandbox** is a pod in the sandbox namespace (`aerolvm-sandboxes` by default), named after the sandbox's ID. Its first container copies the AerolVM agent (`toolboxd`) into the pod. Then `toolboxd` runs as the pod's main process and starts your image's program. The pod's requests equal its limits, so it gets exactly the CPU and memory the create asked for.
+- **No secret goes in a pod spec.** Kubernetes stores pod specs in etcd in the clear. So the agent in a new pod starts parked. It trusts only its worker's certificate. The worker then sends the sandbox's token and environment variables over that mutual TLS link.
+- **The sandbox namespace** enforces Pod Security `baseline`: no privileged pod, no host folder, no host network. Images that run as root still work. An admission policy there refuses any pod without one of the RuntimeClasses you allow.
+
+## Install
+
+You need:
+
+- **Kubernetes 1.30 or later.** The admission policy that checks each sandbox pod's RuntimeClass needs it.
+- **A RuntimeClass** for your sandboxes, such as `gvisor`, `kata-qemu`, or `isolated-sandbox` on EKS. Check that it is there with `kubectl get runtimeclass`.
+- **A network plugin that enforces NetworkPolicy:** Calico, Cilium, or the AWS VPC CNI with network policy turned on. The VPC CNI on its defaults and flannel ignore NetworkPolicy without a word. In pod mode, a NetworkPolicy is the only thing that keeps sandbox traffic on the egress gateway.
+
+### Cluster mode
+
+Follow the [production install](/kubernetes/production/), and add these values. The operator then makes pod-mode workers instead of privileged ones:
+
+```yaml
+mode: cluster
+install:
+  mode: pod
+networkPolicy:
+  enabled: true
+podMode:
+  runtimeClasses:
+    gvisor: gvisor             # or kata-qemu, or isolated-sandbox on EKS
+  networkPolicyEnforced: true  # only once your network plugin enforces it
+cluster:
+  zones: [eu-west-1a, eu-west-1b, eu-west-1c]
+  workerPools:
+    - name: general
+      runtimes: [gvisor]
+      machine: { cpu: 8, memoryGiB: 32 }
+      quota: { cpu: 24, memoryGiB: 96 }  # what one worker may place
+      minWorkers: 3
+      maxWorkers: 30
+```
+
+- Label your release namespace `pod-security.kubernetes.io/enforce=restricted`. The chart labels the worker namespace (`aerolvm-workers`) `restricted` and the sandbox namespace `baseline`.
+- `podMode.runtimeClasses` maps AerolVM's runtime names to your RuntimeClasses. The names are `gvisor` and `docker` (plain runc). The chart refuses runc unless you set `podMode.allowRunc: true`, because a runc sandbox shares the machine's kernel. Use it only for code you trust.
+- Each worker's certificate is its cluster node certificate, and the operator publishes the cell's CA in the sandbox namespace (ConfigMap `<cluster>-worker-ca`). So `podMode.workerCertificate` cannot be set in cluster mode.
+- Every AerolNode should say `Serving`. A worker that says `Failed` names the check it failed.
+
+### Single mode
+
+One worker, as a StatefulSet pod in the release namespace, for a small install or a trial:
+
+```yaml
+install:
+  mode: pod
+podMode:
+  runtimeClasses:
+    gvisor: gvisor
+  networkPolicyEnforced: true
+```
+
+Each sandbox pod reaches the egress gateway through a Service, `<release>-egress`. The chart makes a worker CA and certificate, and keeps the CA across upgrades. See `podMode.workerCertificate` in [Helm values](/kubernetes/values/#pod-mode) to bring your own.
+
+### What the chart refuses
+
+`helm install` stops with a clear message for what pod mode cannot run: `privilegeMode: split`, the HTTPS edge (`edge.enabled`), WASM, V8 isolates, Firecracker, external storage, gVisor moves with memory (`worker.gvisor.checkpointMoves`), `networkPolicy.extraEgressCIDRs`, a host-path state volume, and `worker.extraEnv` settings that need rights on the machine (the SSH gateway among them). The full list is in [Helm values](/kubernetes/values/#pod-mode).
+
+## Create a sandbox
+
+The create call is the same as in any other install. The runtime picks the RuntimeClass. In cluster mode, `placement.zone` picks a worker in that zone, and `failover.policy: recreate` turns on the [lease fence](#failover-and-drain):
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from '@aerol-ai/aerolvm-sdk'
+
+    const client = new MicroVM() // reads SB_API_URL and SB_PAT_TOKEN
+
+    const sandbox = await client.create({
+      image: 'python:3.12',
+      runtime: 'gvisor', // the RuntimeClass mapped to gvisor
+      networkAllowOut: ['pypi.org', '*.pythonhosted.org'],
+      placement: { zone: 'eu-west-1a' },
+      failover: { policy: 'recreate' },
+    })
+
+    const result = await sandbox.exec('pip install requests')
+    console.log(result.stdout)
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    sandbox = client.create({
+        'image': 'python:3.12',
+        'runtime': 'gvisor',  # the RuntimeClass mapped to gvisor
+        'networkAllowOut': ['pypi.org', '*.pythonhosted.org'],
+        'placement': {'zone': 'eu-west-1a'},
+        'failover': {'policy': 'recreate'},
+    })
+
+    result = sandbox.exec('pip install requests')
+    print(result['stdout'])
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:           "python:3.12",
+        Runtime:         sdktypes.RuntimeGvisor, // the RuntimeClass mapped to gvisor
+        NetworkAllowOut: []string{"pypi.org", "*.pythonhosted.org"},
+        Placement:       &sdktypes.PlacementRule{Zone: "eu-west-1a"},
+        Failover:        &sdktypes.Failover{Policy: sdktypes.FailoverPolicyRecreate},
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    result, err := sandbox.ExecCommand(ctx, "pip install requests")
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Print(result.Stdout)
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{Client, CreateOptions, Failover, PlacementRule};
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    let sandbox = client.create(CreateOptions {
+        image: "python:3.12".into(),
+        runtime: Some("gvisor".into()), // the RuntimeClass mapped to gvisor
+        network_allow_out: Some(vec!["pypi.org".into(), "*.pythonhosted.org".into()]),
+        placement: Some(PlacementRule {
+            zone: Some("eu-west-1a".into()),
+            labels: None,
+        }),
+        failover: Some(Failover { policy: "recreate".into() }),
+        ..Default::default()
+    })?;
+
+    let result = sandbox.exec("pip install requests")?;
+    print!("{}", result.stdout);
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage("python:3.12")
+        .setRuntime("gvisor") // the RuntimeClass mapped to gvisor
+        .setNetworkAllowOut(List.of("pypi.org", "*.pythonhosted.org"))
+        .setPlacement(new PlacementRule().setZone("eu-west-1a"))
+        .setFailover(new Failover().setPolicy("recreate")));
+
+    ExecResult result = sandbox.exec("pip install requests");
+    System.out.print(result.stdout);
+    ```
+  </TabItem>
+</Tabs>
+
+Commands, files and sessions work as usual. They reach the sandbox only through its worker, over the mutual TLS link.
+
+## Egress through the gateway
+
+A sandbox pod has no firewall of its own. Its traffic goes out through its worker's **egress gateway**, which applies that sandbox's [egress rules](/network-access/) and logs each decision with the sandbox's ID.
+
+- Each sandbox pod gets the gateway as its web proxy (`HTTP_PROXY`, `HTTPS_PROXY` and their lowercase forms, with `NO_PROXY=localhost,127.0.0.1,::1`) and as its only DNS server. A create that sets its own `HTTP_PROXY` keeps it.
+- In cluster mode, each sandbox pod uses its own worker's gateway, at the worker pod's address: the proxy on port 15080, DNS on port 53. The operator makes one NetworkPolicy per worker (`<worker>-gateway`) that lets that worker's sandbox pods reach that worker's gateway, and no other. In single mode, the gateway is the Service `<release>-egress` (proxy 3128, DNS 53).
+- The sandbox namespace's NetworkPolicy lets only workers in, and lets sandbox pods reach only the gateway. A program that ignores the proxy reaches nothing: plain TCP and UDP go nowhere, and DNS works only through the gateway.
+
+**What the gateway refuses, whatever a sandbox's rules say:** every private address (your VPC, every pod and Service, the worker, the kubelet), the cloud metadata address, and the deny floor (`worker.egressDenyFloor`). The gateway connects from inside your cluster's network, so a sandbox's own allow rule can never open a private range in pod mode.
+
+What a sandbox sees:
+
+- A host its rules do not allow: the proxy answers `403`, with `aerolvm egress policy: host <host:port> not allowed`. A name lookup for it fails (NXDOMAIN).
+- A bare host rule, such as `pypi.org`, opens ports 80 and 443. A `host:port` rule opens that port through the proxy's `CONNECT`.
+- Programs that use the proxy work: most HTTP clients, `pip`, `npm`, `git` over HTTPS, `curl`. Programs that ignore it, such as `ssh`, reach nothing.
+
+**Internal hosts.** The egress operator file's `internal_zone` names hosts inside your network that sandboxes may reach. Pod-mode sandboxes reach them only with `pod_mode: true` in that zone ([Private networks](/advanced-network-rules/#private-networks)). The chart cannot mount an operator file yet, so on a chart install, pod-mode sandboxes reach no private address.
+
+**Not offered in pod mode yet.** A create or update that asks for these gets `501`, naming each one: network byte limits, per-program (`binaries`) rules, TLS inspection (`inspect`), and credential injection.
+
+**If the network plugin does not enforce NetworkPolicy.** While `networkPolicy.enabled` or `podMode.networkPolicyEnforced` is off, any create with egress rules gets `501 network_policy_unenforced`. Its message talks about the host firewall; in pod mode it means one of these two values.
+
+## Warm pool
+
+A cold create makes a pod and waits for Kubernetes to schedule and start it: about 2 seconds on kind, more on a real cluster. The warm pool makes those pods ahead of time. A create that matches a parked pod hands it the sandbox's token and environment, with no Kubernetes call at all: 77 ms p50 through the API on kind.
+
+Turn it on with `podMode.warmPool.enabled: true`. A parked pod serves only a create that would make exactly that pod: the same image, runtime and size, no `container_command`, and not `failover.policy: recreate`. Parked pods count against the worker's quota. [Warm pool (pod mode)](/kubernetes/values/#warm-pool-pod-mode) has every setting and metric.
+
+## Capacity
+
+In cluster mode, each worker pool's `quota` is what one worker may place: the CPU and memory of all its sandbox pods together, parked pods included. Kubernetes then schedules those pods wherever they fit in the worker's zone. The worker pod itself is small.
+
+```yaml
+cluster:
+  workerPools:
+    - name: general
+      quota: { cpu: 24, memoryGiB: 96 }
+```
+
+- With no `quota`, a worker may place one machine's worth (`machine`).
+- The quota is the worker's whole capacity. Its own machine's free memory and disk are not checked.
+- The worker logs it at start: `pod mode: capacity is what the worker may place, not its own machine`, with `cpu_cores` and `memory_mb`.
+- A create that does not fit gets `503` with `Retry-After: 30`.
+
+Make sure the machines in each zone can hold every worker's quota. A worker that is under quota but whose zone is full still makes the pod, which then waits in `Pending` (see [Troubleshooting](#troubleshooting)).
+
+## Zones
+
+In cluster mode, the operator gives each worker the zone of the machine it runs on. Every sandbox pod a worker makes must run in that zone: it gets a required node affinity on `topology.kubernetes.io/zone`. A sandbox, its worker and its gateway stay in one zone.
+
+A create with `placement.zone` goes to a worker in that zone. [Choose where a sandbox runs](/engineering-placement-failover/#ask-for-a-node-in-the-create) covers zones and labels. Single mode has no zones.
+
+## Failover and drain
+
+A pod-mode sandbox cannot move with its memory. When its worker goes, a `failover.policy: recreate` sandbox is made again on another worker, with the same ID, from its image. Its files and memory are not kept. A sandbox without it is lost.
+
+**The lease fence.** Two copies of a sandbox must never run at once, even when the old worker is cut off rather than gone. So each `recreate` sandbox's pod holds a lease, which its worker renews: 15 seconds by default (half of the cluster's dead-owner grace, `SB_DEAD_OWNER_GRACE`, 30 seconds). When the lease runs out, the agent in the pod ends every process and exits with code 75 and the message `aerolvm: the worker's lease ran out`. The pod does not restart. The new worker makes the new pod only after the old pod is gone from Kubernetes. If the old pod's machine never confirms it stopped, the new worker removes it by force, but only once twice its lease has passed, when its agent has surely ended it.
+
+What you see, measured on kind:
+
+| Event | What happens | On kind |
+|---|---|---|
+| A worker pod is lost | Its `recreate` sandbox's old pod ends by its lease. The sandbox runs again on another worker, never beside its old pod, and its egress rules hold there. | Old pod ended 15 s after the loss; sandbox back 17 s after the loss |
+| The same, a sandbox without `recreate` | Calls get `410 Gone`. Once the lost worker has left the cluster, the operator deletes its sandbox pods. | Pod deleted once the worker left |
+| A worker is drained (`aerolvm.io/decommission`) | `recreate` sandboxes move by recreate. The others are told, then stopped at the drain's deadline. | Moved in 32 s, never beside its old pod |
+| A worker is cut off from the network, but its pod is still there | It is marked not serving (`Restarting`). It is not removed, and its sandbox pods stay. When the network is back, it serves again. | Seen 33 s after the cut; same pods 90 s later; Serving again with no restarts |
+
+Retry calls that fail while a sandbox is being made again.
+
+<Aside type="caution">
+Sandbox pods have no PodDisruptionBudget, and Kubernetes schedules them on any machine in their worker's zone. Anything that evicts a sandbox pod ends that sandbox: `kubectl drain --force` on its machine, an autoscaler that empties or replaces the machine, or a spot interruption. There is no setting yet to keep sandbox pods on a node pool of their own. To move sandboxes off a worker, [decommission the worker](/kubernetes/operations/#replace-a-machine).
+</Aside>
+
+## What pod mode does not support
+
+| Feature | What happens |
+|---|---|
+| Snapshots, and moves or pause with memory | Snapshots get `501`. A stop deletes the pod; a start makes a new one from the same spec, so memory and files are not kept. |
+| Resizing a running sandbox | `501` |
+| Attached storage (S3, NFS, SSHFS, rclone) and platform volumes | `501 mounts_unavailable` |
+| Sandbox links (exposed ports, public URLs) and custom domains | The HTTPS edge is off in pod mode, and a sandbox pod takes calls only from its worker |
+| SSH to a sandbox | The SSH gateway is off; the chart refuses it |
+| Firecracker, WASM and V8 isolates | The chart refuses them. Use Kata or `isolated-sandbox` for a VM wall |
+| GPUs | Refused |
+| Registry credentials per create | `400`. Give the cluster's own image pull access instead |
+| Byte limits, `binaries` rules, TLS inspection, credential injection | `501`, naming each |
+| Private addresses for sandboxes | Always refused by the gateway on a chart install ([above](#egress-through-the-gateway)) |
+| `aerolvm k8s verify` | It checks the default install's layout (a privileged worker namespace and a worker egress policy), so it does not cover pod mode yet |
+
+## Upgrades
+
+**Cluster mode.** A `helm upgrade` rolls the new version out as in the default install: the operator changes each worker's images in place, one worker at a time. In pod mode it changes both the `agent` and the `egress` container. Sandbox pods are not touched. Know these:
+
+- **Each worker's egress gateway restarts.** For a moment, that worker's sandboxes cannot reach the network, until `sandboxd` gives the new gateway their rules again.
+- **Fenced sandboxes need the agent back within the lease.** While `agent` restarts, it renews no lease. If it is down longer than 15 seconds, for example while a slow machine pulls the new image, its `recreate` sandboxes end by their lease.
+- **New sandbox pods keep the old agent.** Each sandbox pod's first container copies `toolboxd` from the image the worker pod was made with. An in-place upgrade does not change that, so new sandbox pods get the new `toolboxd` only once the worker pod is made again, such as after a decommission.
+
+**Single mode.** A chart upgrade never restarts the worker pod. Change both containers in place, and the sandbox pods keep running:
+
+```
+kubectl -n <namespace> set image pod/<release>-0 agent=<image> egress=<image>
+```
+
+Deleting the worker pod loses its database on the default `emptyDir` state volume, and the next worker removes every sandbox pod. Put `worker.stateVolume` on a PersistentVolume to keep them.
+
+## Uninstall
+
+Follow the [cluster mode](/kubernetes/production/#uninstall) or [single mode](/kubernetes/single-node/#uninstall) steps. In pod mode, `helm uninstall` also deletes the sandbox namespace the chart made, and every sandbox pod in it. If you made that namespace yourself (`podMode.createSandboxNamespace: false`), delete the sandbox pods in it:
+
+```
+kubectl -n aerolvm-sandboxes delete pods -l app.kubernetes.io/component=sandbox
+```
+
+## Troubleshooting
+
+Find a sandbox's pod by its worker and its ID:
+
+```
+kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/component=sandbox,aerolvm.io/node=<worker>
+kubectl -n aerolvm-sandboxes describe pod <sandbox-id>
+```
+
+The pod is named after the sandbox's ID, with the annotation `aerolvm.io/sandbox-id`. A sandbox from the warm pool keeps its parked pod's name (`aerolvm-park-...`); the sandbox's `container_id` names that pod.
+
+| What you see | Why | What to do |
+|---|---|---|
+| `400 kubepod: this runtime has no RuntimeClass in this install` | The create named a runtime that `podMode.runtimeClasses` does not map | Map it, or create with a runtime the install offers |
+| The create fails, quoting Kubernetes: RuntimeClass not found | The RuntimeClass you mapped does not exist | `kubectl get runtimeclass`, then create it or fix the map |
+| `400 ... ErrImagePull` | The image cannot be pulled | Check the image name and the cluster's pull access |
+| `504 sandbox create exceeded timeout` | The pod did not start in time: no room in the worker's zone, or a slow image pull | `kubectl describe pod` shows why; add machines, or raise `podMode.startTimeout` (3 minutes by default) |
+| `503` with `Retry-After: 30` | Every worker that fits is at its quota | Raise the pool's `quota` or `maxWorkers` |
+| `501 network_policy_unenforced` | `networkPolicy.enabled` or `podMode.networkPolicyEnforced` is off | Turn both on, once your network plugin enforces NetworkPolicy |
+| `501 mounts_unavailable` | Pod mode has no attached storage | Create without `mounts` |
+| A sandbox pod ended with exit code 75, `aerolvm: the worker's lease ran out` | Its worker stopped renewing its lease | Normal after a lost worker: the sandbox is made again elsewhere. Otherwise check the worker's log |
+| An AerolNode says `Failed` | A worker failed a start check | `kubectl describe aerolnode <name>` names the check |
+
+Metrics to watch:
+
+- `aerolvm_kubepod_lease_renew_failures_total`: lease renewals a worker could not send.
+- `aerolvm_cluster_failover_recreate_waits_total`: recreates waiting for an old pod to go.
+- `aerolvm_kubepod_pool_hits_total`, `_misses_total` and `aerolvm_kubepod_warm_skips_total`: how the warm pool serves creates.
+- `aerolvm_operator_sandbox_pods_swept_total`: sandbox pods the operator removed after their worker left.
+- `aerolvm_operator_worker_ca_restored_total` and `aerolvm_operator_gateway_policies_restored_total`: the cell's CA and the gateway policies, put back after someone removed them.
+
+## Next steps
+
+- [Helm values](/kubernetes/values/#pod-mode): every `podMode` setting.
+- [Security](/kubernetes/security/): what each pod may do in the default install.
+- The chart's evidence pack, [`EVIDENCE.md`](https://github.com/aerol-ai/microvm/blob/main/charts/aerolvm/EVIDENCE.md), section 12: pod mode's rights, network wall and test record.
