@@ -1,0 +1,81 @@
+package models
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// A KVM Firecracker sandbox gets its container_command on the guest kernel's
+// command line (internal/runtime/firecracker guest_command.go), which has
+// room for little. These rules are checked where a create arrives (the v1
+// handler's service call, and the cluster router before placement), so a
+// command the VM cannot take is refused before any node does work for it.
+// The driver checks the same rules again before it boots.
+
+// MaxFirecrackerCommandJSONBytes caps container_command on the KVM
+// Firecracker runtime, as JSON. The kernel's command line holds 2048 bytes
+// on x86_64 and arm64 (COMMAND_LINE_SIZE; Firecracker refuses a longer one).
+// The base line, the ip= clause, init= and the writable-root argument take
+// under 250, and Firecracker adds root= and one virtio_mmio.device= per
+// device. 768 bytes of JSON are 1024 in base64url, which leaves the rest a
+// margin of about 350 bytes.
+const MaxFirecrackerCommandJSONBytes = 768
+
+var (
+	// ErrContainerCommandNoProgram is a command whose first element, the
+	// program to run, is empty.
+	ErrContainerCommandNoProgram = errors.New("container_command[0] is empty; it names the program to run")
+	// ErrContainerCommandNUL is a command with a NUL byte, which no
+	// program argument can hold.
+	ErrContainerCommandNUL = errors.New("container_command has a NUL byte, which no program argument can hold")
+)
+
+// FirecrackerCommandJSON is argv as the KVM Firecracker runtime carries it:
+// JSON with HTML escaping off (it would turn each < > & of a shell command
+// into six bytes). nil for no command. It refuses, naming no argument, a
+// command the guest could not run or the boot line could not carry. All
+// three errors map to 400 through apihttp's default branch.
+func FirecrackerCommandJSON(argv []string) ([]byte, error) {
+	if len(argv) == 0 {
+		return nil, nil
+	}
+	if argv[0] == "" {
+		return nil, ErrContainerCommandNoProgram
+	}
+	for _, a := range argv {
+		if strings.ContainsRune(a, 0) {
+			return nil, ErrContainerCommandNUL
+		}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(argv); err != nil {
+		return nil, fmt.Errorf("encode container_command: %w", err)
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(raw) > MaxFirecrackerCommandJSONBytes {
+		return nil, fmt.Errorf("container_command is %d bytes as JSON; a Firecracker VM takes at most %d, because it travels on the guest kernel's command line. Put a longer script in a file in the image and run that file",
+			len(raw), MaxFirecrackerCommandJSONBytes)
+	}
+	return raw, nil
+}
+
+// ValidateFirecrackerCommand applies FirecrackerCommandJSON's rules to a
+// create for runtime. Only the KVM Firecracker runtime has them: every
+// other runtime, the Nitro backend included, takes the command as it is.
+// A create that names a template and no runtime runs on KVM Firecracker
+// (the service picks it), so it gets the rules too. An empty runtime
+// without a template is the node's default, which only the node knows:
+// the node's own check (Service.CreateSandbox) covers it.
+func ValidateFirecrackerCommand(runtime, templateID string, argv []string) error {
+	kvm := runtime == RuntimeFirecracker || (runtime == "" && strings.TrimSpace(templateID) != "")
+	if len(argv) == 0 || !kvm {
+		return nil
+	}
+	_, err := FirecrackerCommandJSON(argv)
+	return err
+}

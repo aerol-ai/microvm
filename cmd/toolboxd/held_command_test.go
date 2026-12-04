@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -205,6 +206,40 @@ func waitForFile(t *testing.T, path string) string {
 // The held command runs with the sandbox env, as in a container, and finds
 // a bare program name on a container's default PATH when that env and
 // toolboxd (a VM's, started by the kernel with no PATH) set none.
+// The main program's log lines say how many arguments it has, never what
+// they are: a command can carry a secret, and in a VM toolboxd's log goes
+// to the console, which the host keeps (vmm.out).
+func TestMainProgramLogNamesNoArgument(t *testing.T) {
+	const canary = "s3cr3t-canary-value"
+	oldMain := mainProgram
+	t.Cleanup(func() {
+		mainProgram = oldMain
+		userCommandPID.Store(0)
+	})
+	for _, tc := range []struct {
+		name, program, wantLine string
+	}{
+		{name: "started", program: "sh", wantLine: "user command started"},
+		{name: "failed to start", program: filepath.Join(t.TempDir(), "no-such-program"), wantLine: "failed to start user command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			mainProgram = &mainProgramState{state: mainProgramNone}
+			startMainProgram(slog.New(slog.NewTextHandler(&logs, nil)), []string{tc.program, "-c", "exit 0 # " + canary}, os.Environ(), false)
+			if pid := int(userCommandPID.Load()); pid > 0 {
+				t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+			}
+			text := logs.String()
+			if !strings.Contains(text, tc.wantLine) || !strings.Contains(text, "args=3") {
+				t.Fatalf("log %q lacks %q with args=3", text, tc.wantLine)
+			}
+			if strings.Contains(text, canary) {
+				t.Fatalf("the log carries an argument: %q", text)
+			}
+		})
+	}
+}
+
 func TestStartHeldProgramEnv(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	oldMain := mainProgram

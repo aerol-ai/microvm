@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -48,8 +50,8 @@ func bootLineCommand(t *testing.T, bootArgs string) ([]string, bool) {
 var bootWordRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func TestEncodeGuestCommand(t *testing.T) {
-	atLimit := []string{strings.Repeat("x", maxGuestCommandJSONBytes-4)} // ["…"] adds 4 bytes
-	overLimit := []string{strings.Repeat("x", maxGuestCommandJSONBytes-3)}
+	atLimit := []string{strings.Repeat("x", models.MaxFirecrackerCommandJSONBytes-4)} // ["…"] adds 4 bytes
+	overLimit := []string{strings.Repeat("x", models.MaxFirecrackerCommandJSONBytes-3)}
 	for _, tc := range []struct {
 		name    string
 		argv    []string
@@ -104,15 +106,17 @@ func TestEncodeGuestCommand(t *testing.T) {
 	}
 }
 
-// A boot line with the longest command and the longest network clause
-// still leaves Firecracker room for what it adds (root=, one
-// virtio_mmio.device= per device) under the kernel's 2048 bytes.
+// A boot line with the longest command, the longest network clause and a
+// template's writable root still leaves Firecracker room for what it adds
+// (root=, one virtio_mmio.device= per device) under the kernel's 2048
+// bytes.
 func TestGuestCommandBootLineFitsTheKernel(t *testing.T) {
 	const kernelLimit, firecrackerAdds = 2048, 400
-	longest := []string{strings.Repeat("x", maxGuestCommandJSONBytes-4)}
+	longest := []string{strings.Repeat("x", models.MaxFirecrackerCommandJSONBytes-4)}
 	slot := &TapSlot{GuestIP: "255.255.255.254", HostIP: "255.255.255.253", CIDR: "255.255.255.252/30"}
 	for _, arch := range []string{"amd64", "arm64"} {
 		base := baseBootArgsFor(arch) + " " + guestNoIPv6Arg + " " + kernelIPArg(slot) + " init=" + guestInitPath
+		base = templateBoot{sharedRoot: true, rootOverlay: true}.bootArgs(base)
 		line, err := withGuestCommand(base, longest)
 		if err != nil {
 			t.Fatal(err)
@@ -135,7 +139,7 @@ func TestWithGuestCommand(t *testing.T) {
 	if err != nil || !strings.HasPrefix(got, base+" "+guestCommandBootArg+"=") {
 		t.Fatalf("with a command: %q, %v", got, err)
 	}
-	if _, err := withGuestCommand(base, []string{""}); !errors.Is(err, errGuestCommandNoProgram) {
+	if _, err := withGuestCommand(base, []string{""}); !errors.Is(err, models.ErrContainerCommandNoProgram) {
 		t.Fatalf("bad command: %v", err)
 	}
 }
@@ -163,7 +167,7 @@ func TestCreateRunsContainerCommandOnEveryBootPath(t *testing.T) {
 			},
 		},
 		{
-			name: "template with a snapshot cold-boots its disk",
+			name: "template with a snapshot boots its disks",
 			stage: func(t *testing.T, f *driverFixture) (string, *fakeWarmPool) {
 				stageSnapshotTemplate(t, f, true)
 				return "tpl-snap", nil
@@ -318,8 +322,8 @@ func TestCreateStartCommandFailures(t *testing.T) {
 		wantErr   string
 		wantSends int
 	}{
-		{name: "agent predates the op", reply: func(int) string { return `{"error":"unknown op \"start_command\""}` }, want501: true, wantErr: "re-create the template", wantSends: 1},
-		{name: "init predates the command", reply: func(int) string { return `{"error":"start_command: no command was passed to this agent at boot"}` }, want501: true, wantErr: "re-create the template", wantSends: 1},
+		{name: "agent predates the op", reply: func(int) string { return `{"error":"unknown op \"start_command\""}` }, want501: true, wantErr: "create a new template", wantSends: 1},
+		{name: "init predates the command", reply: func(int) string { return `{"error":"start_command: no command was passed to this agent at boot"}` }, want501: true, wantErr: "create a new template", wantSends: 1},
 		{name: "other refusal", reply: func(int) string { return `{"error":"start_command: the agent has no identity yet"}` }, wantErr: "no identity yet", wantSends: 1},
 		{name: "lost ack is re-sent", reply: func(nth int) string {
 			if nth == 1 {
@@ -400,7 +404,7 @@ func TestConfigureVMMRefusesABadCommand(t *testing.T) {
 	err := f.driver.configureVMM(context.Background(), f.client, models.CreateSandboxRequest{
 		MemoryMB: 128, ContainerCommand: []string{""},
 	}, f.runDir+"/rootfs.ext4", &TapSlot{TapName: "t", VsockCID: 3}, "")
-	if !errors.Is(err, errGuestCommandNoProgram) {
+	if !errors.Is(err, models.ErrContainerCommandNoProgram) {
 		t.Fatalf("err = %v", err)
 	}
 	if f.client.bs != nil {
@@ -408,10 +412,305 @@ func TestConfigureVMMRefusesABadCommand(t *testing.T) {
 	}
 }
 
-func TestColdBootTemplateCopies(t *testing.T) {
-	orig := &TemplateResolution{TemplateID: "tpl", HasSnapshot: true, SnapshotVsockCID: 9}
-	cold := coldBootTemplate(orig)
-	if cold.HasSnapshot || !orig.HasSnapshot || cold.TemplateID != "tpl" || cold.SnapshotVsockCID != 9 {
-		t.Fatalf("cold=%+v orig=%+v", cold, orig)
+// templateKind is a template with a snapshot, as the three kinds a node
+// can hold: one whose sandboxes get a writable root (an overlay image), one
+// built before that (read-only root, the overlay placeholder in its
+// snapshot), and one built before the placeholder (no overlay drive).
+type templateKind struct {
+	name       string
+	stage      func(t *testing.T, f *driverFixture) (image string)
+	hasOverlay bool
+}
+
+var templateKinds = []templateKind{
+	{name: "writable root", hasOverlay: true, stage: func(t *testing.T, f *driverFixture) string {
+		tpl, checksum := writableRootSnapshot(t)
+		f.driver.SetTemplateResolver(&fakeTemplateResolver{rootfsPath: tpl.rootfs, hasSnapshot: true, hasOverlay: true,
+			snapshotMemoryPath: tpl.mem, snapshotStatePath: tpl.state, snapshotChecksum: checksum, snapshotVsockCID: 200,
+			snapshotOverlayPath: tpl.overlay})
+		return tpl.overlay
+	}},
+	{name: "read-only root", hasOverlay: true, stage: func(t *testing.T, f *driverFixture) string {
+		tpl := newRootOverlayTemplate(t, "")
+		f.driver.SetTemplateResolver(&fakeTemplateResolver{rootfsPath: tpl.rootfs, hasSnapshot: true, hasOverlay: true,
+			snapshotMemoryPath: tpl.mem, snapshotStatePath: tpl.state, snapshotVsockCID: 200})
+		return ""
+	}},
+	{name: "no overlay drive", stage: func(t *testing.T, f *driverFixture) string {
+		tpl := newRootOverlayTemplate(t, "")
+		f.driver.SetTemplateResolver(&fakeTemplateResolver{rootfsPath: tpl.rootfs, hasSnapshot: true,
+			snapshotMemoryPath: tpl.mem, snapshotStatePath: tpl.state, snapshotVsockCID: 200})
+		return ""
+	}},
+}
+
+// vmDisks is what a create gave its VM: the rootfs in its run dir, the
+// overlay disk if any, and whether the rootfs is the template's own file.
+type vmDisks struct {
+	rootIsTemplates bool
+	overlay         string // "", "image copy" or "placeholder"
+}
+
+func diskLayout(t *testing.T, f *driverFixture, image string) vmDisks {
+	t.Helper()
+	res, err := f.driver.templates.Resolve(context.Background(), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootfs, err := os.Stat(filepath.Join(f.vmm.runDir, rootfsFileName))
+	if err != nil {
+		t.Fatalf("rootfs: %v", err)
+	}
+	tplRootfs, err := os.Stat(res.RootfsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disks := vmDisks{rootIsTemplates: os.SameFile(rootfs, tplRootfs)}
+	overlay := filepath.Join(f.vmm.runDir, overlayFileName)
+	info, err := os.Stat(overlay)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		t.Fatal(err)
+	case image != "":
+		assertOwnOverlayCopy(t, overlay, image)
+		disks.overlay = "image copy"
+	case info.Size() == overlayPlaceholderBytes:
+		disks.overlay = "placeholder"
+	default:
+		t.Fatalf("overlay disk of %d bytes is neither the image's copy nor the placeholder", info.Size())
+	}
+	return disks
+}
+
+// TestTemplateBootKeepsTheTemplatesDisks is the regression for the review
+// finding on this change: a create with a command from a template that has
+// a snapshot booted a private read-write copy of the template's rootfs and
+// no overlay, so the sandbox lost the template's writable root and its
+// size (a large install ran out of space). It must get exactly the disks a
+// create without a command gets from the snapshot (the template's rootfs,
+// shared and read-only, and the same overlay disk) and boot with what the
+// template's snapshot VM booted with: the cold boot line and the writable
+// root. Only the command and the snapshot load differ.
+func TestTemplateBootKeepsTheTemplatesDisks(t *testing.T) {
+	for _, kind := range templateKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			// The create without a command: the snapshot load.
+			loaded := newDriverFixture(t)
+			loadedImage := kind.stage(t, loaded)
+			if _, err := loaded.driver.Create(context.Background(), models.CreateSandboxRequest{
+				Image: "alpine:3.20", CPU: 1, MemoryMB: 128, TemplateID: "tpl"}, "sb-load", "tok", nil); err != nil {
+				t.Fatalf("Create without a command: %v", err)
+			}
+			if loaded.client.snapshotLoad == nil {
+				t.Fatal("the create without a command did not load the snapshot")
+			}
+			want := diskLayout(t, loaded, loadedImage)
+
+			// The create with one: a boot of the same disks.
+			f, vsock, _, _ := envFixture(t)
+			image := kind.stage(t, f)
+			command := []string{"sleep", "infinity"}
+			if _, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+				Image: "alpine:3.20", CPU: 1, MemoryMB: 128, TemplateID: "tpl", ContainerCommand: command}, "sb-boot", "tok", nil); err != nil {
+				t.Fatalf("Create with a command: %v", err)
+			}
+			if f.client.snapshotLoad != nil || !slices.Contains(f.client.actions, firecracker.ActionInstanceStart) {
+				t.Fatalf("not a boot: load=%+v actions=%v", f.client.snapshotLoad, f.client.actions)
+			}
+			if got := diskLayout(t, f, image); got != want || !got.rootIsTemplates {
+				t.Fatalf("disks = %+v, want the snapshot load's %+v (the template's rootfs, shared)", got, want)
+			}
+			if (want.overlay != "") != kind.hasOverlay {
+				t.Fatalf("overlay %q for a template with hasOverlay=%v", want.overlay, kind.hasOverlay)
+			}
+
+			// The drives as attached: the rootfs read-only, the overlay
+			// read-write, the same files diskLayout checked.
+			f.client.mu.Lock()
+			root := f.client.drives[rootDriveID]
+			overlay, hasOverlayDrive := f.client.drives[overlayDriveID]
+			f.client.mu.Unlock()
+			if !root.IsRootDevice || !root.IsReadOnly || root.PathOnHost != filepath.Join(f.vmm.runDir, rootfsFileName) {
+				t.Fatalf("root drive = %+v, want the template's rootfs, read-only", root)
+			}
+			if hasOverlayDrive != (want.overlay != "") || (hasOverlayDrive && (overlay.IsReadOnly || overlay.PathOnHost != filepath.Join(f.vmm.runDir, overlayFileName))) {
+				t.Fatalf("overlay drive = %+v (attached %v), want %q read-write", overlay, hasOverlayDrive, want.overlay)
+			}
+
+			// The boot line: the template snapshot VM's, then the command.
+			slot, err := f.pool.Get(context.Background(), "sb-boot")
+			if err != nil || slot == nil {
+				t.Fatalf("slot: %v %v", slot, err)
+			}
+			wantLine := coldBootArgs(slot, true)
+			if image != "" {
+				wantLine += " " + rootOverlayBootArg
+			}
+			encoded, err := encodeGuestCommand(command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := f.client.bs.BootArgs; got != wantLine+" "+guestCommandBootArg+"="+encoded {
+				t.Fatalf("boot line = %q, want %q plus the command", got, wantLine)
+			}
+
+			// A writable root is checked before the command starts.
+			wantOps := []string{"ping", "post_resume", guestAdoptOp, guestCommandOp}
+			if image != "" {
+				wantOps = []string{"ping", "post_resume", guestAdoptOp, rootOverlayOp, guestCommandOp}
+			}
+			if got := vsock.opList(); !slices.Equal(got, wantOps) {
+				t.Fatalf("vsock ops = %v, want %v", got, wantOps)
+			}
+		})
+	}
+}
+
+// overlay_size_gb is refused for a writable-root template on the template
+// boot, as on the snapshot load: the disks are the same, sized when the
+// template was built.
+func TestTemplateBootRefusesOverlaySize(t *testing.T) {
+	f, vsock, _, _ := envFixture(t)
+	templateKinds[0].stage(t, f)
+	_, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+		Image: "alpine:3.20", CPU: 1, MemoryMB: 128, TemplateID: "tpl", OverlaySizeGB: 5,
+		ContainerCommand: []string{"sleep", "60"}}, "sb-size", "tok", nil)
+	if err == nil || !strings.Contains(err.Error(), "overlay_size_gb cannot be set") {
+		t.Fatalf("Create = %v", err)
+	}
+	if f.pool.alloc != 0 || len(vsock.opList()) != 0 {
+		t.Fatalf("allocated before refusing: tap allocs %d, ops %v", f.pool.alloc, vsock.opList())
+	}
+}
+
+// A template boot checks the template's snapshot against its checksum, as
+// the load of the same snapshot does: the sandbox's root starts from the
+// overlay image. A changed image fails the create with ErrSnapshotCorrupt
+// (which the service acts on) before the VM boots; with the check off, or
+// a template that has no checksum, nothing is read.
+func TestTemplateBootVerifiesTheSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		verify      bool
+		noChecksum  bool
+		changeImage bool
+		wantCorrupt bool
+		wantVerify  bool
+	}{
+		{name: "the image matches", verify: true, wantVerify: true},
+		{name: "the image changed", verify: true, changeImage: true, wantCorrupt: true, wantVerify: true},
+		{name: "the check is off", changeImage: true},
+		{name: "no checksum", verify: true, noChecksum: true, changeImage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, _, _ := envFixture(t)
+			f.driver.cfg.SnapshotVerifyOnLoad = tc.verify
+			tpl, checksum := writableRootSnapshot(t)
+			if tc.noChecksum {
+				checksum = ""
+			}
+			if tc.changeImage {
+				writeAt(t, tpl.overlay, 40<<20, []byte("changed-after-the-build!"))
+			}
+			f.driver.SetTemplateResolver(&fakeTemplateResolver{rootfsPath: tpl.rootfs, hasSnapshot: true, hasOverlay: true,
+				snapshotMemoryPath: tpl.mem, snapshotStatePath: tpl.state, snapshotChecksum: checksum, snapshotVsockCID: 200,
+				snapshotOverlayPath: tpl.overlay})
+			ctx, rec := createtiming.With(context.Background())
+			_, err := f.driver.Create(ctx, models.CreateSandboxRequest{
+				Image: "alpine:3.20", CPU: 1, MemoryMB: 128, TemplateID: "tpl",
+				ContainerCommand: []string{"sleep", "60"}}, "sb-verify", "tok", nil)
+			verified := slices.ContainsFunc(rec.Stages(), func(s createtiming.Stage) bool { return s.Name == "fc_verify" })
+			if verified != tc.wantVerify {
+				t.Fatalf("fc_verify recorded = %v, want %v", verified, tc.wantVerify)
+			}
+			if !tc.wantCorrupt {
+				if err != nil || !slices.Contains(vsock.opList(), guestCommandOp) {
+					t.Fatalf("Create = %v, ops %v; want the command started", err, vsock.opList())
+				}
+				return
+			}
+			if !errors.Is(err, models.ErrSnapshotCorrupt) {
+				t.Fatalf("Create = %v, want ErrSnapshotCorrupt", err)
+			}
+			if f.client.bs != nil || len(vsock.opList()) != 0 {
+				t.Fatalf("booted a changed snapshot: boot source %+v, ops %v", f.client.bs, vsock.opList())
+			}
+			if f.pool.release != 1 {
+				t.Fatalf("TAP slot released %d times, want 1", f.pool.release)
+			}
+		})
+	}
+}
+
+// A template boot whose guest kept a read-only root fails, and its VM goes:
+// it would look healthy but fail every write outside /tmp. So does a guest
+// that does not answer; a lost reply is asked again first (the op only
+// reads), and one late answer is enough.
+func TestTemplateBootChecksTheWritableRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reply     func(nth int) string
+		wantErr   string
+		wantSends int
+	}{
+		{name: "read-only root", reply: func(int) string { return `{"error":"the root is not a writable overlay"}` }, wantErr: "writable root did not come up", wantSends: 1},
+		{name: "no answer", reply: func(int) string { return "EOF" }, wantErr: "whether its root is the writable overlay (3 attempts)", wantSends: 3},
+		{name: "a lost reply, then yes", reply: func(nth int) string {
+			if nth == 1 {
+				return "EOF"
+			}
+			return ""
+		}, wantSends: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, vsock, _, _ := envFixture(t)
+			templateKinds[0].stage(t, f)
+			vsock.reply = func(op string, nth int) string {
+				if op == rootOverlayOp {
+					return tc.reply(nth)
+				}
+				return ""
+			}
+			_, err := f.driver.Create(context.Background(), models.CreateSandboxRequest{
+				Image: "alpine:3.20", CPU: 1, MemoryMB: 128, TemplateID: "tpl",
+				ContainerCommand: []string{"sleep", "60"}}, "sb-ro", "tok", nil)
+			if n := strings.Count(strings.Join(vsock.opList(), ","), rootOverlayOp); n != tc.wantSends {
+				t.Fatalf("root_overlay sent %d times, want %d", n, tc.wantSends)
+			}
+			if tc.wantErr == "" {
+				if err != nil || !slices.Contains(vsock.opList(), guestCommandOp) {
+					t.Fatalf("Create = %v, ops %v; want the command started", err, vsock.opList())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Create = %v, want %q", err, tc.wantErr)
+			}
+			if slices.Contains(vsock.opList(), guestCommandOp) {
+				t.Fatalf("ops %v: the command was started on a read-only root", vsock.opList())
+			}
+			if !f.vmm.shutdown || f.pool.release != 1 {
+				t.Fatalf("rollback incomplete: vmm shutdown=%v pool release=%d", f.vmm.shutdown, f.pool.release)
+			}
+		})
+	}
+}
+
+// templateBoot's zero value changes nothing; only a writable root adds to
+// the line.
+func TestTemplateBootArgs(t *testing.T) {
+	const line = "console=ttyS0 init=/usr/local/bin/toolboxd-init"
+	for _, tc := range []struct {
+		boot templateBoot
+		want string
+	}{
+		{templateBoot{}, line},
+		{templateBoot{sharedRoot: true}, line},
+		{templateBoot{sharedRoot: true, rootOverlay: true}, line + " " + rootOverlayBootArg},
+	} {
+		if got := tc.boot.bootArgs(line); got != tc.want {
+			t.Fatalf("%+v: %q, want %q", tc.boot, got, tc.want)
+		}
 	}
 }

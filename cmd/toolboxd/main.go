@@ -468,7 +468,7 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 	mainProgram.lockForStart()
 	if err := cmd.Start(); err != nil {
 		mainProgram.failedToStart()
-		logger.Error("failed to start user command", "args", args, "error", err)
+		logger.Error("failed to start user command", "args", len(args), "error", err)
 		return
 	}
 	userCommandPID.Store(int64(cmd.Process.Pid))
@@ -476,7 +476,7 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 	if err := cmd.Process.Release(); err != nil {
 		logger.Warn("failed to release user command handle", "error", err)
 	}
-	logger.Info("user command started", "pid", cmd.Process.Pid, "args", args)
+	logger.Info("user command started", "pid", cmd.Process.Pid, "args", len(args))
 }
 
 // forwardShutdownSignals catches SIGTERM/SIGINT (sent by `docker stop` to PID 1)
