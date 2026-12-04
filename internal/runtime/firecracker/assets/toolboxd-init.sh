@@ -45,12 +45,20 @@ mount_system
 # happens under nothing that runs. The template's snapshot is taken later
 # with the overlay in place, and every sandbox resumes on its own copy of
 # the disk. If the move fails, the root stays read-only, as before.
+#
+# The sandbox's container_command, when the create has one, comes on the
+# same line as aerolvm.cmd=<word>: base64url of the argv as JSON, so the
+# word has no character the shell would act on. It is handed to toolboxd
+# as it is, in SB_HELD_COMMAND; toolboxd decodes it and holds the command
+# until the host says to start it (cmd/toolboxd held_command.go).
 root_overlay=""
+held_command=""
 if [ -r /proc/cmdline ]; then
 	read -r cmdline < /proc/cmdline || true
 	for arg in $cmdline; do
 		case "$arg" in
 		aerolvm.root_overlay=*) root_overlay=${arg#aerolvm.root_overlay=} ;;
+		aerolvm.cmd=*) held_command=${arg#aerolvm.cmd=} ;;
 		esac
 	done
 fi
@@ -136,6 +144,11 @@ if [ -f /etc/toolboxd.resolv.conf ]; then
 	while IFS= read -r line || [ -n "$line" ]; do
 		printf '%s\n' "$line"
 	done < /etc/toolboxd.resolv.conf > /etc/resolv.conf
+fi
+
+if [ -n "$held_command" ]; then
+	SB_HELD_COMMAND=$held_command
+	export SB_HELD_COMMAND
 fi
 
 exec /usr/local/bin/toolboxd
