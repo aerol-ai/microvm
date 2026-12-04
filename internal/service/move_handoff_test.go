@@ -74,6 +74,10 @@ func (c *handoffMoveCluster) AbortMoveHandoff(_ context.Context, _, _ string) er
 // after aborting the move's handoff, so the import's late swap is refused
 // and the target never starts its copy: one executor. In the other order
 // the swap lands first, and the source leaves its copy stopped.
+//
+// The fence lapses by hand, after the import: a short real fence could
+// lapse before the import pulls the bundle on a busy machine, and the
+// source refuses the pull once its fence is gone.
 func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 	for _, swapFirst := range []bool{false, true} {
 		name := "fence lapses first"
@@ -87,7 +91,6 @@ func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			src, srcRT, srcC := moveWorker(t, "worker-a", cipher)
-			src.moveTimings.fenceTTL = 40 * time.Millisecond
 			dst, dstRT, dstC := moveWorker(t, "worker-b", cipher)
 			ledger := &handoffLedger{}
 			src.AttachCluster(&handoffMoveCluster{moveStubCluster: srcC, ledger: ledger})
@@ -120,7 +123,7 @@ func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			time.Sleep(60 * time.Millisecond) // the fence lapses; the import's swap has not come
+			src.moves.set("sb-vm", time.Now().Add(-time.Second)) // the fence lapses; the import's swap has not come
 			if swapFirst {
 				leaderSwap()
 			}
