@@ -235,6 +235,16 @@ func TestK8sVerifyPodModeFailures(t *testing.T) {
 			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `"name":"system:basic-user"},"subjects"`, `"name":"cluster-admin"},"subjects"`, 1)
 			f.roles["cluster-admin"] = `{"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]},{"nonResourceURLs":["*"],"verbs":["*"]}]}`
 		}, k8sRulePodRights, "ClusterRoleBinding system:basic-user gives * * (ClusterRole cluster-admin)"},
+		{"the account made admin by its user name", false, func(f *fakeK8s) {
+			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `{"kind":"Group","name":"system:authenticated"}`, `{"kind":"User","name":"system:serviceaccount:aerolvm:aerolvm-worker"}`, 1)
+			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `"name":"system:basic-user"},"subjects"`, `"name":"cluster-admin"},"subjects"`, 1)
+			f.roles["cluster-admin"] = `{"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]},{"nonResourceURLs":["*"],"verbs":["*"]}]}`
+		}, k8sRulePodRights, "ClusterRoleBinding system:basic-user gives * * (ClusterRole cluster-admin)"},
+		{"another account's user name", false, func(f *fakeK8s) {
+			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `{"kind":"Group","name":"system:authenticated"}`, `{"kind":"User","name":"system:serviceaccount:other:aerolvm-worker"}`, 1)
+			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `"name":"system:basic-user"},"subjects"`, `"name":"cluster-admin"},"subjects"`, 1)
+			f.roles["cluster-admin"] = `{"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]},{"nonResourceURLs":["*"],"verbs":["*"]}]}`
+		}, k8sRulePodRights, ""},
 		{"URLs beyond issuer discovery", false, func(f *fakeK8s) {
 			f.roles["system:service-account-issuer-discovery"] = `{"rules":[{"nonResourceURLs":["/metrics"],"verbs":["get"]}]}`
 		}, k8sRulePodRights, "gives URL /metrics"},
@@ -280,6 +290,24 @@ func TestK8sVerifyPodModeFailures(t *testing.T) {
 		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
 		{"the admission policy is for another namespace", false, func(f *fakeK8s) {
 			f.admissionPolicies = strings.Replace(f.admissionPolicies, `{"kubernetes.io/metadata.name":"aerolvm-sandboxes"}`, `{"kubernetes.io/metadata.name":"elsewhere"}`, 1)
+		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
+		{"the binding is for another namespace", false, func(f *fakeK8s) {
+			f.admissionBindings = strings.Replace(f.admissionBindings, `"validationActions":["Deny"]`, `"validationActions":["Deny"],"matchResources":{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"elsewhere"}}}`, 1)
+		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
+		{"the binding takes only labelled pods", false, func(f *fakeK8s) {
+			f.admissionBindings = strings.Replace(f.admissionBindings, `"validationActions":["Deny"]`, `"validationActions":["Deny"],"matchResources":{"objectSelector":{"matchLabels":{"checked":"yes"}}}`, 1)
+		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
+		{"the binding leaves pod creates out", false, func(f *fakeK8s) {
+			f.admissionBindings = strings.Replace(f.admissionBindings, `"validationActions":["Deny"]`, `"validationActions":["Deny"],"matchResources":{"excludeResourceRules":[{"resources":["pods"],"operations":["CREATE"]}]}`, 1)
+		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
+		{"the binding passes on only deletes", false, func(f *fakeK8s) {
+			f.admissionBindings = strings.Replace(f.admissionBindings, `"validationActions":["Deny"]`, `"validationActions":["Deny"],"matchResources":{"resourceRules":[{"resources":["pods"],"operations":["DELETE"]}]}`, 1)
+		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
+		{"a binding matching the sandbox namespace", false, func(f *fakeK8s) {
+			f.admissionBindings = strings.Replace(f.admissionBindings, `"validationActions":["Deny"]`, `"validationActions":["Deny"],"matchResources":{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"aerolvm-sandboxes"}},"objectSelector":{},"resourceRules":[{"resources":["pods"],"operations":["CREATE","UPDATE"]}]}`, 1)
+		}, k8sRuleRuntimeClasses, ""},
+		{"the admission policy takes only labelled pods", false, func(f *fakeK8s) {
+			f.admissionPolicies = strings.Replace(f.admissionPolicies, `"matchConstraints":{"namespaceSelector"`, `"matchConstraints":{"objectSelector":{"matchLabels":{"checked":"yes"}},"namespaceSelector"`, 1)
 		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
 		{"the admission policy checks something else", false, func(f *fakeK8s) {
 			f.admissionPolicies = strings.Replace(f.admissionPolicies, `has(object.spec.runtimeClassName) && object.spec.runtimeClassName in`, `object.spec.hostNetwork != true &&`, 1)

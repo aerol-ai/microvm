@@ -12,6 +12,31 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## `aerolvm k8s verify` reads two pod-mode rules by their text (CLI, Kubernetes)
+
+- **What:** two pod-mode checks in `cmd/aerolvm/k8s_podmode.go` stop short
+  of what they name.
+  - `k8sRuntimeClasses` takes an admission policy as the RuntimeClass rule
+    when one of its expressions contains `runtimeClassName`. An expression
+    that names the field and allows a pod without it still passes. Which
+    namespaces, pods and operations the policy and its binding take is
+    checked (their `matchConstraints` and `matchResources`).
+  - In cluster mode, `k8sGatewayPolicies` reads only the NetworkPolicies
+    for "each worker's sandboxes reach their own worker's gateway alone".
+    The probe's test sandboxes try private addresses and the API server,
+    not the gateway ports of other workers.
+- **Why:** found in the review of M4 PR 12 (#1579). Neither is a hole in
+  the install, which the chart makes right; they are what verify would
+  miss on a cluster someone changed by hand.
+- **Fix sketch:** for the first, make a test pod with no
+  `runtimeClassName` in the sandbox namespace with `--dry-run=server` and
+  expect the admission refusal, in place of the text match. For the
+  second, have one probe sandbox per worker dial another worker's gateway
+  port and expect a timeout.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## An orphaned recreate-policy sandbox answers 410 while it waits for room (API, cluster)
 
 - **What:** a `failover.policy=recreate` sandbox orphaned because no node had
