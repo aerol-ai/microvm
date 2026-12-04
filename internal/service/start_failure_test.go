@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/capacity"
@@ -75,11 +76,11 @@ func TestFailedStartAfterAMoveKeepsTheSandbox(t *testing.T) {
 	}
 
 	dstRT.startErr = nil
-	if err := dst.checkMovedInOnce(ctx, moveInCheck{id: "sb-vm"}); err != nil {
+	if err := dst.checkMovedInOnce(ctx, &moveInCheck{id: "sb-vm"}); err != nil {
 		t.Fatalf("the move-in check's start: %v", err)
 	}
-	if sb, _ := dst.store.Get(ctx, "sb-vm"); sb.Status != models.SandboxStatusStarted {
-		t.Fatalf("after the next start: %s", sb.Status)
+	if sb, _ := dst.store.Get(ctx, "sb-vm"); sb.Status != models.SandboxStatusStarted || sb.LastError != "" {
+		t.Fatalf("after the next start: %s, last error %q", sb.Status, sb.LastError)
 	}
 }
 
@@ -158,6 +159,104 @@ func TestFailedStartKeepsAFirecrackerSandbox(t *testing.T) {
 				if sb, err := svc.StartSandbox(ctx, "sb-1"); err != nil || sb.Status != models.SandboxStatusStarted {
 					t.Fatalf("a later start: %+v %v", sb, err)
 				}
+				// A good start clears the error the failed one left: stopped
+				// with last_error is how a failed start shows.
+				if sb, err := svc.store.Get(ctx, "sb-1"); err != nil || sb.LastError != "" {
+					t.Fatalf("the error after a good start: %q %v", sb.LastError, err)
+				}
+			}
+		})
+	}
+}
+
+// A move-in check whose start keeps failing gives up once the move's time
+// is up, as it first read it. Each failed start moves the row's update
+// time, and the check used to read its deadline from that time again at
+// every step, so it never gave up: it tried a start every retry, for as
+// long as the agent ran.
+func TestMoveInCheckGivesUpOnAStartThatKeepsFailing(t *testing.T) {
+	ctx := context.Background()
+	// The check the import arms waits an hour, so only the one below runs.
+	dst, dstRT, dstC := importedFirecracker(t, moveTimings{resumeRetry: time.Hour})
+	rec := recordDeletes(dst, dstC, "worker-b") // the swap
+	dstRT.startErr = errors.New("measured guest: a nonce for the release: refused")
+	dst.moveTimings = moveTimings{inFenceTTL: 400 * time.Millisecond, resumeRetry: 10 * time.Millisecond}
+	t0 := time.Now()
+	dst.armMovedInCheck(ctx, "sb-vm", 0)
+
+	var sb *models.Sandbox
+	for {
+		got, err := dst.store.Get(ctx, "sb-vm")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.StatusReason == statusReasonMoveStartFailed {
+			sb = got
+			break
+		}
+		if time.Since(t0) > 5*time.Second {
+			t.Fatalf("not given up after %s (the move's time is 400ms): status %s, reason %q", time.Since(t0), got.Status, got.StatusReason)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sb.Status != models.SandboxStatusStopped || dstRT.imported == nil || len(rec.deletes) != 0 {
+		t.Fatalf("the sandbox left behind: status %s, %d bytes staged, placement deletes %v", sb.Status, len(dstRT.imported), rec.deletes)
+	}
+}
+
+// The periodic ownership replay settles a Firecracker row with no VM whose
+// placement is deleted: here, the cluster deleted the sandbox, so the row
+// and its disk go. The replay used to look only at stopped rows among those
+// with no VM, so a move's import an older build left in error, which
+// reconcile keeps, was never settled: its row and its disk stayed for good.
+// A Firecracker row in error that no move made (a create that failed) is
+// still reconcile's to reap, not the replay's.
+func TestReplaySettlesAKeptFirecrackerRowWithNoPlacement(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		status  models.SandboxStatus
+		reason  string
+		settled bool
+	}{
+		{name: "a stopped sandbox", status: models.SandboxStatusStopped, settled: true},
+		{name: "an import whose start was given up on, in error", status: models.SandboxStatusError,
+			reason: statusReasonMoveStartFailed, settled: true},
+		{name: "a moved-in import in error", status: models.SandboxStatusError,
+			reason: statusReasonMovedIn, settled: true},
+		{name: "a create that failed", status: models.SandboxStatusError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &recordingRuntime{}
+			svc, st, _ := newServiceRuntimeHarness(t, rt)
+			svc.firecracker = rt
+			svc.cfg.EnableCluster = true
+			svc.cfg.AuditDeletedGrace = time.Hour
+			// No placement, and the post-delete record of this lifetime.
+			svc.AttachCluster(newDeletedLifecycleCluster(map[string]string{"sb-vm": "inc-1"}))
+			now := time.Now().UTC()
+			if err := st.Create(ctx, &models.Sandbox{
+				ID: "sb-vm", Name: "sb-vm", Image: "alpine", Runtime: models.RuntimeFirecracker,
+				Status: tc.status, StatusReason: tc.reason, LastError: "the VM did not boot",
+				AuditIncarnationID: "inc-1", CreatedAt: now, UpdatedAt: now, LastActiveAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := st.List(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The runtime lists no VM for it, as for every Firecracker
+			// sandbox that is not running.
+			svc.reconcileLocalClusterOwnership(ctx, rows, map[string]*models.SandboxRuntimeState{})
+
+			_, err = st.Get(ctx, "sb-vm")
+			settled := errors.Is(err, store.ErrNotFound) && slices.Contains(rt.destroyIDs, "sb-vm")
+			if settled != tc.settled {
+				t.Fatalf("settled %v, want %v: row err %v, destroyed %v", settled, tc.settled, err, rt.destroyIDs)
+			}
+			if !tc.settled && (err != nil || len(rt.destroyIDs) != 0) {
+				t.Fatalf("the replay touched a row that is reconcile's: row err %v, destroyed %v", err, rt.destroyIDs)
 			}
 		})
 	}

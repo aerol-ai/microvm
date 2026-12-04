@@ -4342,8 +4342,18 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// A start answers whatever stopped the sandbox. The store writes these
 	// only with the status change, so a start racing its own start event
 	// still lands one clean record.
+	answered := sandbox.StatusReason
 	sandbox.StatusReason = ""
 	sandbox.ExitCode = nil
+	// It also clears the error of a start that failed before (the store
+	// writes last_error with every write): a stopped row with last_error is
+	// how a failed start shows (start_failure.go), and a started one must
+	// not keep showing it. A restart on failure keeps it: there it is the
+	// record of the crash the restart answered, shown with the restarted
+	// reason and the crash's exit code.
+	if cause != startForRestart || !isRestartFailureReason(answered) {
+		sandbox.LastError = ""
+	}
 	sandbox.UpdatedAt = time.Now().UTC()
 	if cause != startForRestart {
 		sandbox.LastActiveAt = time.Now().UTC()
