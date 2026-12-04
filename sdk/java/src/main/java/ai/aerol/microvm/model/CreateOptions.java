@@ -138,6 +138,13 @@ public class CreateOptions {
      * The role tag must be on your team's allow list.
      */
     public IdentityOptions identity;
+    /**
+     * Ask for a confidential sandbox (see {@link ConfidentialOptions}).
+     * Before the first such create, {@code MicroVMClient.create} checks once
+     * that the server knows this option, and sends
+     * {@code runtime = "firecracker-nitro"} when {@code runtime} is null.
+     */
+    public ConfidentialOptions confidential;
 
     public CreateOptions setImage(String image) {
         this.image = image;
@@ -302,6 +309,11 @@ public class CreateOptions {
 
     public CreateOptions setIdentity(IdentityOptions identity) {
         this.identity = identity;
+        return this;
+    }
+
+    public CreateOptions setConfidential(ConfidentialOptions confidential) {
+        this.confidential = confidential;
         return this;
     }
 }
