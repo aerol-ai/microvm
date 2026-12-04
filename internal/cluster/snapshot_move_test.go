@@ -532,6 +532,163 @@ func TestPlacementWantsSnapshotMove(t *testing.T) {
 	}
 }
 
+// A Nitro sandbox moves by its disk only with a server's confidential
+// record and an AWS role (a KMS create), and only to a worker that runs
+// confidential guests, of the source's build. A worker without a heartbeat
+// counts as one like the source. The pass keeps its answer apart from a
+// plain sandbox of the same runtime.
+func TestConfidentialDiskMoveSelection(t *testing.T) {
+	kms := func(edit func(*Placement)) Placement {
+		p := Placement{SandboxID: "sb", Confidential: true, ConfidentialImage: "img", Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro,
+			Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}}
+		if edit != nil {
+			edit(&p)
+		}
+		return p
+	}
+	src := Member{NodeID: "src"}
+	for _, tc := range []struct {
+		name string
+		p    Placement
+		want bool
+	}{
+		{"a KMS sandbox with the record", kms(nil), true},
+		{"no record (a create before the version, or before servers signed)", kms(func(p *Placement) { p.Confidential = false }), false},
+		{"no AWS role (a confidential node without KMS)", kms(func(p *Placement) { p.Spec.Identity = nil }), false},
+		{"an empty role", kms(func(p *Placement) { p.Spec.Identity.AWSRoleARN = " " }), false},
+		{"the recreate policy decides first", kms(func(p *Placement) { p.Spec.Failover = &models.Failover{Policy: models.FailoverPolicyRecreate} }), false},
+		{"mounts", kms(func(p *Placement) { p.Spec.Mounts = []models.MountSpec{{Type: "s3"}} }), false},
+	} {
+		if got := placementWantsSnapshotMove(tc.p, src); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	confidential := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true, ConfidentialGuests: true}
+	plain := confidential
+	plain.ConfidentialGuests = false
+	worker := func(id string, snap capacity.Snapshot) Member {
+		return Member{NodeID: id, Alive: true, Role: config.NodeRoleWorker, Capacity: snap, Arch: "amd64", Version: "v1"}
+	}
+	source := worker("src", confidential)
+	if why := snapshotTargetFits(kms(nil), source, worker("b", plain)); !strings.Contains(why, "runs no confidential guests") {
+		t.Fatalf("a plain target: %q", why)
+	}
+	if why := snapshotTargetFits(kms(nil), source, worker("b", confidential)); why != "" {
+		t.Fatalf("a confidential target refused: %q", why)
+	}
+	other := worker("b", confidential)
+	other.Version = "v2"
+	if why := snapshotTargetFits(kms(nil), source, other); !strings.Contains(why, "runs v2") {
+		t.Fatalf("a confidential target of another build: %q", why)
+	}
+	stale := Member{NodeID: "b", Alive: true, Role: config.NodeRoleWorker, CapacityStale: true, Arch: "amd64", Version: "v1"}
+	for _, tc := range []struct {
+		name    string
+		members []Member
+		want    string
+	}{
+		{"a confidential worker", []Member{source, worker("b", plain), worker("c", confidential)}, ""},
+		{"only plain workers", []Member{source, worker("b", plain)}, "no other worker can restore its disk (target b runs no confidential guests)"},
+		{"no heartbeat yet: like the source", []Member{source, stale}, ""},
+	} {
+		r := &snapshotRestorers{source: source, members: tc.members, loaded: true}
+		got := r.refusal(kms(nil))
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+		// A plain sandbox of the same runtime gets its own answer in the
+		// same pass (a Nitro one without a record never asks, but a
+		// KVM-runtime one on such a fleet would).
+		plainP := kms(func(p *Placement) { p.Confidential = false })
+		if again := r.refusal(plainP); tc.want != "" && again != "" {
+			t.Errorf("%s: the plain sandbox got the confidential answer %q", tc.name, again)
+		}
+	}
+}
+
+// A confidential Nitro sandbox whose disk key KMS wraps moves by its disk
+// (D19), in the order a snapshot move takes: release on the source naming
+// the target, import on the target, the swap, the start on the target.
+// Only to a worker that runs confidential guests; the placement keeps the
+// server's confidential record across the swap. A Nitro sandbox with no
+// AWS role (direct mode) stays, as before.
+func TestEvacuateNodeMovesAConfidentialSandboxByItsDisk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newTestClusterWithCfg(t, "ldr-disk", true, nil, func(cfg *config.Config) { cfg.NodeRole = config.NodeRoleMixed })
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	source, target := &fakeSnapshotMoves{}, &fakeSnapshotMoves{}
+	c.AttachMoveHandler(source)
+	c.moves.mu.Lock()
+	c.moves.peers = map[string]MoveHandler{"wkr-b": target}
+	c.moves.mu.Unlock()
+	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true,
+		SupportedRuntimes: []string{models.RuntimeFirecrackerNitro}}
+	self, _ := c.gossip.lookupMember(c.nodeID)
+	self.Role = config.NodeRoleMixed
+	worker := Member{NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}
+	seedGossipView(t, c, []Member{self, worker})
+
+	c.fsm.activeFV.Store(confidentialRecordFSMOpsVersion)
+	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	spec := models.CreateSandboxRequest{Image: image, CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}
+	for _, cmd := range []command{
+		{Op: opReserve, SandboxID: "sb-conf", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-conf", Spec: &spec,
+			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image},
+		{Op: opPlace, SandboxID: "sb-conf", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, ExpectedIncarnationID: "inc-sb-conf"},
+		{Op: opPlace, SandboxID: "sb-direct", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-direct",
+			Spec: &models.CreateSandboxRequest{Image: image, CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro}},
+	} {
+		raw, err := encodeCommand(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.raft.raft.Apply(raw, 2*time.Second).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p, _ := c.fsm.get("sb-conf"); !p.Confidential {
+		t.Fatal("the test's placement has no record")
+	}
+	applyDrain(t, c, c.nodeID)
+
+	// No worker runs confidential guests: nothing moves, and the pass says
+	// why, before anything stops.
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Moved) != 0 || !strings.Contains(res.Failed["sb-conf"], "runs no confidential guests") || len(source.calls) != 0 {
+		t.Fatalf("pass with no confidential worker = %+v, source calls %v", res, source.calls)
+	}
+
+	worker.Capacity.ConfidentialGuests = true
+	seedGossipView(t, c, []Member{self, worker})
+	res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(res.Moved, ",") != "sb-conf" || res.Remaining != 1 || res.RemainingMovable != 0 {
+		t.Fatalf("pass = %+v", res)
+	}
+	if owner, err := c.OwnerOf("sb-conf"); err != nil || owner.NodeID != "wkr-b" {
+		t.Fatalf("sb-conf owner = %+v %v", owner, err)
+	}
+	if p, _ := c.fsm.get("sb-conf"); !p.Confidential || p.ConfidentialImage != image || p.IncarnationID != "inc-sb-conf" {
+		t.Fatalf("after the swap: record %v %q, lifetime %q", p.Confidential, p.ConfidentialImage, p.IncarnationID)
+	}
+	if got := strings.Join(source.calls, "; "); got != "release sb-conf for wkr-b" {
+		t.Fatalf("source calls: %s", got)
+	}
+	if got := strings.Join(target.calls, "; "); got != "import sb-conf from "+c.nodeID+"; start sb-conf from "+image {
+		t.Fatalf("target calls: %s", got)
+	}
+}
+
 // Whether any other worker can restore a snapshot taken on the source:
 // only workers that could be a move's target count (alive, may own
 // sandboxes, not drained, not deleted), and one whose labels are not known

@@ -1375,6 +1375,16 @@ type Config struct {
 	// (packaging/guest-initrd). Only read in confidential mode.
 	// SB_FIRECRACKER_NITRO_EIF.
 	FirecrackerNitroEIF string
+	// FirecrackerNitroProfile is the profile a confidential guest on this
+	// node runs (PCR17): open or sealed (confidential.go).
+	// SB_FIRECRACKER_NITRO_PROFILE.
+	FirecrackerNitroProfile string
+	// ConfidentialKMSKeyARN, ConfidentialAgentSHA256 and
+	// ConfidentialProfiles are the confidential tier's release settings
+	// (confidential.go).
+	ConfidentialKMSKeyARN   string
+	ConfidentialAgentSHA256 []string
+	ConfidentialProfiles    []string
 	// FirecrackerNitroParkedPool is a Nitro node's parked pool (eng review
 	// D21): per image and VM shape, how many VMs to keep booted ahead of
 	// time with the agent waiting inside, so a create of that image and
@@ -3799,6 +3809,9 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	if err := validateIdentityIssuer(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := loadConfidential(&cfg); err != nil {
 		return Config{}, err
 	}
 	if cfg.EnterpriseMode {

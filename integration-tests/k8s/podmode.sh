@@ -94,13 +94,21 @@ fi
 unoffered=podmode-not-offered
 printf 'apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata: {name: %s}\nhandler: runc\n' "$unoffered" | k apply -f - >/dev/null
 pf=""
+# The worker's log, once, when a step failed. The uninstall at the end
+# takes the worker pod away, so it is printed before that, and from the
+# EXIT trap when the script stops sooner. The pod has two containers
+# (agent and egress) and names no default one.
+logged=0
+worker_log() {
+  [[ "$failed" != 0 && "$logged" == 0 ]] || return 0
+  logged=1
+  echo "== the worker's log"
+  k -n "$ns" logs "$release-0" --all-containers --prefix --tail=60 2>&1 || true
+}
 # shellcheck disable=SC2329 # called from the EXIT trap below
 cleanup() {
   [[ -n "$pf" ]] && kill "$pf" 2>/dev/null || true
-  if [[ "$failed" != 0 ]]; then
-    echo "== the worker's log"
-    k -n "$ns" logs "$release-0" --tail=60 2>&1 || true
-  fi
+  worker_log
   [[ "${AEROL_PODMODE_KEEP:-}" == 1 ]] && return 0
   h uninstall "$release" -n "$ns" --wait >/dev/null 2>&1 || true
   k delete namespace "$ns" "$sns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
@@ -110,6 +118,15 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# A kind cluster answers DNS some seconds after `kind create cluster`
+# returns: CoreDNS starts only once the node is Ready. The worker looks up
+# the egress gateway's Service name at each create, within 2 s, so a
+# create made before then fails. Wait for CoreDNS first.
+if ! k -n kube-system rollout status deployment/coredns --timeout=3m >/dev/null; then
+  echo "podmode.sh: the cluster's DNS (CoreDNS) is not ready" >&2
+  exit 1
+fi
 
 echo "== install (pod mode) in $ns, Pod Security restricted"
 k create namespace "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null
@@ -427,6 +444,7 @@ if [[ "${AEROL_PODMODE_KEEP:-}" != 1 ]]; then
   kill "$pf" 2>/dev/null
   wait "$pf" 2>/dev/null
   pf=""
+  worker_log
   h uninstall "$release" -n "$ns" --wait --timeout 3m >/dev/null
   step "helm uninstall" $? ""
   left=""

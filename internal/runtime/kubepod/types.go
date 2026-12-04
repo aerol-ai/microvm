@@ -48,6 +48,35 @@ type PodSpec struct {
 	Tolerations                   []Toleration        `json:"tolerations,omitempty"`
 	DNSPolicy                     string              `json:"dnsPolicy,omitempty"`
 	DNSConfig                     *PodDNSConfig       `json:"dnsConfig,omitempty"`
+	Affinity                      *Affinity           `json:"affinity,omitempty"`
+}
+
+// Affinity holds the pod's node affinity; the driver uses only the
+// required kind, to keep a sandbox pod in its worker's zone.
+type Affinity struct {
+	NodeAffinity *NodeAffinity `json:"nodeAffinity,omitempty"`
+}
+
+// NodeAffinity is core/v1 NodeAffinity, required terms only.
+type NodeAffinity struct {
+	Required *NodeSelector `json:"requiredDuringSchedulingIgnoredDuringExecution,omitempty"`
+}
+
+// NodeSelector is core/v1 NodeSelector: a node must match one term.
+type NodeSelector struct {
+	Terms []NodeSelectorTerm `json:"nodeSelectorTerms"`
+}
+
+// NodeSelectorTerm is core/v1 NodeSelectorTerm: every expression must hold.
+type NodeSelectorTerm struct {
+	MatchExpressions []NodeSelectorRequirement `json:"matchExpressions,omitempty"`
+}
+
+// NodeSelectorRequirement is one label check, such as zone In [eu-west-1a].
+type NodeSelectorRequirement struct {
+	Key      string   `json:"key"`
+	Operator string   `json:"operator"`
+	Values   []string `json:"values,omitempty"`
 }
 
 // Toleration is core/v1 Toleration.

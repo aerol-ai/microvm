@@ -987,6 +987,23 @@ func TestSnapshotAdvertisesMediatedEgress(t *testing.T) {
 	}
 }
 
+// The lease tells a server whether a node runs confidential guests, so the
+// server records its Firecracker sandboxes as confidential
+// (internal/cluster fsm_confidential.go). A peer that omits the field reads
+// as not running them: its sandboxes get no record and no release.
+func TestSnapshotCarriesConfidentialGuests(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, ConfidentialGuests: on}, Limits{}, fakeProbe{free: 100})
+		if got := a.Snapshot().ConfidentialGuests; got != on {
+			t.Fatalf("ConfidentialGuests = %v, want %v", got, on)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2}`), &old); err != nil || old.ConfidentialGuests {
+		t.Fatalf("a peer that omits the field must read as no confidential guests: %+v, %v", old, err)
+	}
+}
+
 // A cluster server or gateway has room on paper but turns every create
 // away: it publishes can_admit 0, so SandboxdNoAdmitWorkers, which sums the
 // gauge over every node, sees only the workers (issue #1343). Its snapshot

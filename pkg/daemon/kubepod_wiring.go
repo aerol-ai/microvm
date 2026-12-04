@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/runtime/kubepod"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // Seams for tests: the in-cluster API client, the driver's constructor,
@@ -71,6 +72,9 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 		StartTimeout:      k.StartTimeout,
 		WorkerCAConfigMap: k.WorkerCAConfigMap,
 		ClientCertificate: clientCert,
+		// The worker's zone (SB_NODE_ZONE, which the operator sets): its
+		// sandbox pods stay in it, one failure domain with the worker.
+		Zone: cfg.NodeLabels[models.PlacementZoneLabel],
 	}
 	if cfg.PodEgress() {
 		// Every sandbox pod goes out through the egress gateway
@@ -105,7 +109,7 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 	}
 	go d.RunParkedSweep(ctx, sweepEvery)
 	logger.Info("pod mode: each sandbox is a Kubernetes pod",
-		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease, "egress_gateway", k.EgressService,
+		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease, "egress_gateway", k.EgressService, "zone", dc.Zone,
 		"toolbox_image", k.ToolboxImage)
 	if k.ToolboxImage != k.ToolboxImageConfigured {
 		// An in-place upgrade changed this worker's image but not its env:

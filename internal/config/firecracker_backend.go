@@ -28,6 +28,12 @@ func (c Config) FirecrackerRuntime() string {
 	return models.RuntimeFirecracker
 }
 
+// FirecrackerConfidential reports whether this node's Firecracker VMs are
+// confidential Nitro guests: the Nitro backend in confidential mode.
+func (c Config) FirecrackerConfidential() bool {
+	return c.FirecrackerBackend == FirecrackerBackendNitro && c.FirecrackerNitroMode == FirecrackerNitroModeConfidential
+}
+
 // validateFirecrackerBackend checks the two settings at start, so a typo
 // fails there and not on the first create, and refuses the Firecracker
 // settings a Nitro node cannot honour: it would otherwise take them and

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
@@ -12,67 +13,99 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"sort"
+	"strings"
 	"time"
 )
 
-// BOOT: the host hands the guest its sandbox over vsock. A confidential
-// VM boots the same EIF for every sandbox, so nothing per sandbox can be
-// on its command line (that is measured into PCR0 and PCR1). What the
-// command line used to carry (the address, the gateway, the root disk)
-// and the toolbox's per-sandbox files come here instead, and the init
-// measures what the sandbox is into PCR16-18 before anything of it runs
-// (plans/security-gaps-m1-m4.md §5.2, "A measured guest").
+// BOOT and DISK: the host hands the guest its sandbox over vsock. A
+// confidential VM boots the same EIF for every sandbox, so nothing per
+// sandbox can be on its command line (that is measured into PCR0 and
+// PCR1). The sandbox comes here instead, and the guest builds it itself
+// (plans/security-gaps-m1-m4.md §5.2 point 3):
+//
+//	BOOT  the guest measures the sandbox into PCR16-19 and locks them,
+//	      before anything of it exists: the image digest and the agent's
+//	      SHA-256 the host declares (DISK checks the agent it writes
+//	      against it), the profile, the sandbox and its owner, and where
+//	      its disk key lives (KMS, or nowhere: it stays in the guest). Then
+//	      it brings up the network and, with KMS, makes its own key, whose
+//	      public half every document carries from then on (release.go).
+//	DISK  the guest gets its disk key (from KMS, with the token a server
+//	      released to that key, or from the NSM), encrypts the empty disk
+//	      the host attached (disk.go), unpacks the image from the
+//	      read-only image drive onto it, checking every layer against the
+//	      digest (image.go, unpack.go), and writes the agent that comes
+//	      last on the drive. A cold start (the disk kept, its key wrapped
+//	      by KMS) reopens the disk and writes only the agent again.
+//
+// Then it starts the agent itself: no file of the image runs before the
+// agent, not even its /bin/sh.
 
-// The paths the sandbox's root disk expects, the same ones the host's
-// cold boot uses on a KVM VM (internal/runtime/firecracker
-// coldboot_agent.go guestInitPath, guestEnvPath, guestResolvPath).
+// The paths in the sandbox's root.
 const (
 	newRootDefault = "/newroot"
-	toolboxInit    = "/usr/local/bin/toolboxd-init"
-	toolboxEnvPath = "/etc/toolboxd.env"
-	toolboxResolv  = "/etc/toolboxd.resolv.conf"
+	// agentPath is where the agent goes, as on every Firecracker guest
+	// (internal/runtime/firecracker coldboot_agent.go guestToolboxPath).
+	agentPath   = "/usr/local/bin/toolboxd"
+	resolvPath  = "/etc/resolv.conf"
+	agentPATH   = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	maxBootFile = 16 << 10
 	// maxBootConfig is the most JSON a BOOT takes: its base64 fits in a
 	// line (maxLine), so a config too big is told so, not cut off.
-	maxBootConfig   = 40 << 10
-	maxBootFile     = 16 << 10
-	maxOwner        = 256
-	maxSandboxID    = 128
+	maxBootConfig = 40 << 10
+	maxOwner      = 256
+	maxSandboxID  = 128
+	// maxWrappedKey bounds a wrapped key's base64: KMS's CiphertextBlob
+	// is at most 6 KiB.
+	maxWrappedKey   = 8192
 	firstSandboxPCR = 16
-	// waitStep and waitTries bound the wait for the sandbox's disk and
-	// network interface to appear: 10 seconds. Both are there by the time
+	// measuredPCRs is how many PCRs the init measures: 16 to 19.
+	measuredPCRs = 4
+	// waitStep and waitTries bound the wait for the sandbox's drives and
+	// network interface to appear: 10 seconds. All are there by the time
 	// the init runs on every boot seen so far.
 	waitStep  = 50 * time.Millisecond
 	waitTries = 200
 )
 
-// The texts measured into PCR16, PCR17 and PCR18, one each. The init
+// The texts measured into PCR16-19, one each (pkg/confidential holds the
+// same). The init
 // extends each PCR once with SHA-384(text) and locks it, so a PCR holds
 // SHA-384(48 zero bytes || SHA-384(text)): the recipe of PCR0-2 and of AWS's
 // own PCR4. A verifier rebuilds the text from what it knows of the sandbox
-// and compares. The /1 is the text's version: a new field is a new number.
+// and compares. The /N is the text's version: a new field is a new number.
+// internal/runtime/firecracker nitro_guest.go holds the same texts, and
+// integration-tests/safety keeps the two equal.
 const (
-	// PCR16: the image. "disk=host-built": the host built the root disk
-	// from the image and the guest does not check it; a release in which
-	// the guest checks the image's layers itself measures another word
-	// there, so a verifier can never take one for the other. digest is
-	// the manifest digest the host pulled by, or "none" for an image the
-	// host did not pull by digest.
-	imageMeasure = "aerolvm-image/1 disk=host-built digest=%s"
+	// PCR16: the image and the agent. "disk=guest-verified": this guest
+	// unpacked the image itself from layers it checked against digest
+	// (the index or manifest digest the create named) onto a disk it
+	// encrypted; agent is the SHA-256 of the agent it runs. Version 1 was
+	// "disk=host-built", a disk the host made: a verifier can never take
+	// one for the other.
+	imageMeasure = "aerolvm-image/2 disk=guest-verified digest=%s agent=%s"
 	// PCR17: the confidential profile, the host operations the sandbox
 	// allows (§5.2 point 5).
 	profileMeasure = "aerolvm-profile/1 name=%s"
 	// PCR18: the sandbox and its owner (empty for an operator's).
 	sandboxMeasure = "aerolvm-sandbox/1 id=%s owner=%s"
+	// PCR19: where the disk key lives: the KMS key's region, the role the
+	// guest assumes, the key and the issuer of its token; or nowhere (the
+	// key stays in the guest, and the sandbox cannot stop and start).
+	kmsMeasure = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
+	kmsNone    = "aerolvm-kms/1 none"
 )
 
-// profiles are the confidential profiles this init can keep. "open" allows
-// every host operation (exec, files, sessions, process lists, logs), as
-// every sandbox does today. The init takes no other until toolboxd keeps
-// one, so PCR17 never names a profile that nothing enforces.
-var profiles = map[string]bool{"open": true}
+// profiles are the confidential profiles the agent keeps (PCR17). "open"
+// allows every host operation (exec, files, sessions, process lists,
+// logs). "sealed" refuses the host's exec, files, sessions, process lists
+// and code interpreter: the init hands the agent its profile itself
+// (agentEnv), so the host cannot change it.
+var profiles = map[string]bool{"open": true, "sealed": true}
 
-// newRoot is where the sandbox's root disk is mounted before the init
-// makes it the root. A variable so the tests can use a folder of their own.
+// newRoot is where the sandbox's disk is mounted before the init makes it
+// the root. A variable so the tests can use a folder of their own.
 var newRoot = newRootDefault
 
 // machine is what BOOT and the start need from the guest, past the NSM.
@@ -81,17 +114,27 @@ type machine interface {
 	links() ([]link, error)
 	// netlink sends one rtnetlink request and returns the kernel's answer.
 	netlink(req []byte) ([]byte, error)
-	// mountRoot mounts /dev/<device>, ext4, read-write, on newRoot. An
-	// error that is fs.ErrNotExist means the disk is not there yet.
+	// openDrive opens /dev/<device> to read. An error that is
+	// fs.ErrNotExist means the drive is not there yet.
+	openDrive(device string) (io.ReadCloser, error)
+	// diskSectors is the size of /dev/<device> in 512-byte sectors.
+	diskSectors(device string) (uint64, error)
+	// cryptDisk maps /dev/<device> through dm-crypt with key and returns
+	// the mapping's device name (dm-0).
+	cryptDisk(device string, sectors uint64, key []byte) (string, error)
+	// mkfs makes an empty ext4 file system on /dev/<device>.
+	mkfs(device string) error
+	// mountRoot mounts /dev/<device>, ext4, read-write, on newRoot.
 	mountRoot(device string) error
-	// writeFile writes a file under newRoot, in place of what was there,
-	// following no symbolic link.
-	writeFile(path string, data []byte, perm os.FileMode) error
-	// switchRoot makes newRoot the root: /dev moves with it, /proc and
-	// /sys are left behind for the sandbox's init to mount again.
+	// resolver writes the initramfs's own /etc/resolv.conf, which the
+	// init's AWS calls resolve names with.
+	resolver(conf string) error
+	// switchRoot makes newRoot the root: /dev moves with it, and /proc,
+	// /sys, /tmp and /dev/pts are mounted there for the agent.
 	switchRoot() error
-	// exec runs path in place of the init. It returns only on failure.
-	exec(path string, argv, env []string) error
+	// exec runs the open file agent in place of the init (execveat, by
+	// the file, not by a name). It returns only on failure.
+	exec(agent *os.File, argv, env []string) error
 }
 
 // link is one network interface.
@@ -106,17 +149,55 @@ type link struct {
 type bootConfig struct {
 	SandboxID string `json:"sandbox_id"`
 	Owner     string `json:"owner"`
-	// Image is the manifest digest (sha256:...) the host pulled the
-	// image by, or empty.
-	Image   string      `json:"image"`
+	// Image is the digest (sha256:...) the create named: an image index
+	// or a manifest. The guest checks the image drive against it.
+	Image string `json:"image"`
+	// Agent is the SHA-256 (sha256:<hex>) of the agent on the drive, as
+	// the host declares it: measured at BOOT, checked at DISK.
+	Agent   string      `json:"agent"`
 	Profile string      `json:"profile"`
 	Network bootNetwork `json:"network"`
-	// Root is the root disk's device name (vda).
-	Root string `json:"root"`
-	// ToolboxEnv and ResolvConf are written to toolboxEnvPath and
-	// toolboxResolv on the root disk, for toolboxd-init.
-	ToolboxEnv string `json:"toolbox_env"`
+	// Disk is the sandbox's empty drive (vda), which the guest encrypts;
+	// ImageDrive is the read-only drive with the image (vdb).
+	Disk       string `json:"disk"`
+	ImageDrive string `json:"image_drive"`
+	// AgentEnv is the agent's environment (its token, port and address):
+	// only the names in agentEnvKeys.
+	AgentEnv map[string]string `json:"agent_env"`
+	// ResolvConf replaces the image's /etc/resolv.conf: nameserver,
+	// search and options lines only (resolvConfLineRE).
 	ResolvConf string `json:"resolv_conf"`
+	// KMS is where the disk key lives (PCR19); nil keeps it in the guest.
+	KMS *bootKMS `json:"kms,omitempty"`
+	// WrappedKey is a cold start's: the CiphertextBlob of the disk key KMS
+	// made at the first boot (base64). Empty on a first boot.
+	WrappedKey string `json:"wrapped_key,omitempty"`
+}
+
+// bootKMS is where the disk key lives: the customer's KMS key, the role
+// the guest assumes with its sandbox's OIDC token, and the token's issuer.
+type bootKMS struct {
+	Region  string `json:"region"`
+	RoleARN string `json:"role_arn"`
+	KeyARN  string `json:"key_arn"`
+	Issuer  string `json:"issuer"`
+}
+
+// check takes only what PCR19's text can name unambiguously: no field is
+// empty or holds a space.
+func (k bootKMS) check() error {
+	m := kmsKeyARNRE.FindStringSubmatch(k.KeyARN)
+	switch {
+	case m == nil:
+		return fmt.Errorf("kms.key_arn %q: a KMS key ARN", k.KeyARN)
+	case m[1] != k.Region:
+		return fmt.Errorf("kms.region %q is not the key's (%s)", k.Region, m[1])
+	case !iamRoleARNRE.MatchString(k.RoleARN):
+		return fmt.Errorf("kms.role_arn %q: an IAM role ARN", k.RoleARN)
+	case !issuerRE.MatchString(k.Issuer):
+		return fmt.Errorf("kms.issuer %q: an https URL", k.Issuer)
+	}
+	return nil
 }
 
 type bootNetwork struct {
@@ -133,7 +214,29 @@ var (
 	sandboxIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	ownerRE     = regexp.MustCompile(`^[\x21-\x7e]*$`)
 	diskRE      = regexp.MustCompile(`^vd[a-z]$`)
+	// The KMS settings (pkg/confidential checks the same).
+	kmsKeyARNRE  = regexp.MustCompile(`^arn:aws[a-z-]*:kms:([a-z]{2}(-[a-z]+)+-[0-9]):[0-9]{12}:key/(mrk-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
+	iamRoleARNRE = regexp.MustCompile(`^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$`)
+	issuerRE     = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?$`)
+	// resolvConfLineRE is one line of the resolv.conf the driver writes
+	// (internal/runtime/resolvconf Render): printable ASCII words after
+	// one of three keywords.
+	resolvConfLineRE = regexp.MustCompile(`^(nameserver|search|options)( [\x21-\x7e]+)+$`)
 )
+
+// agentEnvKeys are the only variables BOOT may hand the agent: the ones
+// the driver sends (internal/runtime/firecracker coldboot_agent.go
+// toolboxEnvVars; integration-tests/safety keeps the two lists equal).
+// The environment is not measured, so it may hold nothing that changes
+// what the agent runs or loads, as LD_PRELOAD or GODEBUG would.
+var agentEnvKeys = map[string]bool{
+	"SB_TOOLBOX_TOKEN":      true,
+	"SB_TOOLBOX_PORT":       true,
+	"SB_TOOLBOX_GUEST_IP":   true,
+	"SB_TOOLBOX_GATEWAY_IP": true,
+	"SB_TOOLBOX_NETMASK":    true,
+	"SB_TOOLBOX_PREFIX_LEN": true,
+}
 
 // parseBootConfig reads and checks a BOOT line's argument. Unknown fields
 // are refused: a host that asks for something this init does not do must
@@ -164,19 +267,61 @@ func (c bootConfig) check() error {
 		return fmt.Errorf("sandbox_id %q: 1 to %d letters, digits, - or _", c.SandboxID, maxSandboxID)
 	case len(c.Owner) > maxOwner || !ownerRE.MatchString(c.Owner):
 		return fmt.Errorf("owner: at most %d printable ASCII characters, no space", maxOwner)
-	case c.Image != "" && !digestRE.MatchString(c.Image):
-		return fmt.Errorf("image %q: empty or sha256:<64 hex digits>", c.Image)
+	case !digestRE.MatchString(c.Image):
+		return fmt.Errorf("image %q: a confidential sandbox's image is named by sha256:<64 hex digits>", c.Image)
+	case !digestRE.MatchString(c.Agent):
+		return fmt.Errorf("agent %q: the agent's sha256:<64 hex digits>", c.Agent)
 	case !profiles[c.Profile]:
-		return fmt.Errorf("profile %q: this guest keeps only the open profile", c.Profile)
-	case !diskRE.MatchString(c.Root):
-		return fmt.Errorf("root %q: a virtio disk name (vda)", c.Root)
-	case len(c.ToolboxEnv) > maxBootFile || len(c.ResolvConf) > maxBootFile:
-		return fmt.Errorf("toolbox_env and resolv_conf: at most %d bytes each", maxBootFile)
-	case bytes.IndexByte([]byte(c.ToolboxEnv+c.ResolvConf), 0) >= 0:
-		return errors.New("toolbox_env and resolv_conf: no NUL bytes")
+		return fmt.Errorf("profile %q: this guest keeps the open and sealed profiles only", c.Profile)
+	case c.WrappedKey != "" && c.KMS == nil:
+		return errors.New("wrapped_key without kms: only a key KMS wrapped can be opened again")
+	case len(c.WrappedKey) > maxWrappedKey:
+		return fmt.Errorf("wrapped_key: at most %d bytes", maxWrappedKey)
+	case !diskRE.MatchString(c.Disk) || !diskRE.MatchString(c.ImageDrive) || c.Disk == c.ImageDrive:
+		return fmt.Errorf("disk %q and image_drive %q: two virtio disk names (vda, vdb)", c.Disk, c.ImageDrive)
+	case len(c.ResolvConf) > maxBootFile || strings.IndexByte(c.ResolvConf, 0) >= 0:
+		return fmt.Errorf("resolv_conf: at most %d bytes, no NUL", maxBootFile)
+	}
+	size := 0
+	for k, v := range c.AgentEnv {
+		if !agentEnvKeys[k] {
+			return fmt.Errorf("agent_env: %q is not a variable the agent takes from the host", k)
+		}
+		if strings.IndexByte(v, 0) >= 0 {
+			return fmt.Errorf("agent_env: %s has a NUL", k)
+		}
+		size += len(k) + len(v)
+	}
+	if size > maxBootFile {
+		return fmt.Errorf("agent_env: at most %d bytes", maxBootFile)
+	}
+	if err := checkResolvConf(c.ResolvConf); err != nil {
+		return err
+	}
+	if c.KMS != nil {
+		if err := c.KMS.check(); err != nil {
+			return err
+		}
 	}
 	_, _, _, _, err := c.Network.parse()
 	return err
+}
+
+// checkResolvConf takes only what a resolv.conf from the driver holds:
+// nameserver lines with an IP address, and search and options lines.
+func checkResolvConf(body string) error {
+	for i, line := range strings.Split(strings.TrimSuffix(body, "\n"), "\n") {
+		if line == "" && body == "" {
+			break
+		}
+		if !resolvConfLineRE.MatchString(line) {
+			return fmt.Errorf("resolv_conf line %d: not a nameserver, search or options line", i+1)
+		}
+		if f := strings.Fields(line); f[0] == "nameserver" && (len(f) != 2 || net.ParseIP(f[1]) == nil) {
+			return fmt.Errorf("resolv_conf line %d: a nameserver line names one IP address", i+1)
+		}
+	}
+	return nil
 }
 
 // parse reads the network: the interface's MAC, the address, its prefix
@@ -198,72 +343,243 @@ func (n bootNetwork) parse() (mac net.HardwareAddr, ip net.IP, prefix int, gatew
 	return mac, ip, prefix, gateway, nil
 }
 
-// measurements are the texts for PCR16, PCR17 and PCR18.
-func (c bootConfig) measurements() [3]string {
-	digest := c.Image
-	if digest == "" {
-		digest = "none"
+// measurements are the texts for PCR16, PCR17 and PCR18, for an image whose
+// agent has digest agent.
+func (c bootConfig) measurements() [measuredPCRs]string {
+	kms := kmsNone
+	if c.KMS != nil {
+		kms = fmt.Sprintf(kmsMeasure, c.KMS.Region, c.KMS.RoleARN, c.KMS.KeyARN, c.KMS.Issuer)
 	}
-	return [3]string{
-		fmt.Sprintf(imageMeasure, digest),
+	return [measuredPCRs]string{
+		fmt.Sprintf(imageMeasure, c.Image, c.Agent),
 		fmt.Sprintf(profileMeasure, c.Profile),
 		fmt.Sprintf(sandboxMeasure, c.SandboxID, c.Owner),
+		kms,
 	}
 }
 
-// prepare measures the sandbox into PCR16-18 and locks them, then sets up
-// its network, mounts its root disk and writes the toolbox's files there.
-// It returns the three PCR values the NSM answered. Nothing of the sandbox
-// runs before start.
-func prepare(s system, cfg bootConfig) ([3][]byte, error) {
-	var pcrs [3][]byte
+// agentProfileEnv names the agent's profile (PCR17) in its environment:
+// the init sets it from what it measured, and the host can set none
+// (agentEnvKeys), so the agent keeps the measured profile.
+const agentProfileEnv = "SB_TOOLBOX_PROFILE"
+
+// identityTokenFile is where the agent writes the sandbox's token
+// (cmd/toolboxd identity_token.go; internal/cloudidentity TokenFile).
+const identityTokenFile = "/run/aerolvm/identity/token"
+
+// agentEnv is the agent's environment: a fixed home, terminal, PATH and
+// profile; with KMS, the cloud identity the cloud SDKs read, from what
+// PCR19 measured (the role, the token file the agent keeps fresh, and the
+// region, with STS's regional endpoint, so an SDK calls the same STS and
+// KMS hosts the sandbox's egress keeps open, not the global STS); then
+// the host's variables (agentEnvKeys only, which name none of these),
+// sorted. The agent's children inherit it, so the sandbox's programs find
+// the role without the host handing them any env.
+func (c bootConfig) agentEnv() []string {
+	env := []string{"HOME=/", "TERM=linux", agentPATH, agentProfileEnv + "=" + c.Profile}
+	if c.KMS != nil {
+		env = append(env, "AEROLVM_IDENTITY_TOKEN_FILE="+identityTokenFile,
+			"AWS_ROLE_ARN="+c.KMS.RoleARN, "AWS_WEB_IDENTITY_TOKEN_FILE="+identityTokenFile,
+			"AWS_REGION="+c.KMS.Region, "AWS_STS_REGIONAL_ENDPOINTS=regional")
+	}
+	keys := make([]string, 0, len(c.AgentEnv))
+	for k := range c.AgentEnv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, k+"="+c.AgentEnv[k])
+	}
+	return env
+}
+
+// booted is what BOOT left for DISK: the PCR values the NSM answered and,
+// with KMS, the guest's own key.
+type booted struct {
+	pcrs [measuredPCRs][]byte
+	key  *rsa.PrivateKey
+	pub  []byte
+}
+
+// bootGuest is BOOT's work: PCR16-19 extended with cfg's measurements and
+// locked, then the network, and with KMS the resolver the AWS calls use and
+// the guest's own key. Nothing of the sandbox exists yet.
+func bootGuest(s system, cfg bootConfig) (booted, error) {
+	var b booted
 	for i, text := range cfg.measurements() {
 		index := firstSandboxPCR + i
 		sum := sha512.Sum384([]byte(text))
 		raw, err := s.nsm(extendPCRRequest(index, sum[:]))
 		if err != nil {
-			return pcrs, fmt.Errorf("extend PCR%d: nsm: %w", index, err)
+			return b, fmt.Errorf("extend PCR%d: nsm: %w", index, err)
 		}
 		fields, err := nsmAnswer(raw, "ExtendPCR")
 		if err != nil {
-			return pcrs, fmt.Errorf("extend PCR%d: %w", index, err)
+			return b, fmt.Errorf("extend PCR%d: %w", index, err)
 		}
 		value, ok := fields["data"].([]byte)
 		if !ok || len(value) != sha512.Size384 {
-			return pcrs, fmt.Errorf("extend PCR%d: the NSM answered no 48-byte value", index)
+			return b, fmt.Errorf("extend PCR%d: the NSM answered no 48-byte value", index)
 		}
-		pcrs[i] = value
+		b.pcrs[i] = value
 	}
-	for i := range pcrs {
+	for i := range b.pcrs {
 		index := firstSandboxPCR + i
 		raw, err := s.nsm(lockPCRRequest(index))
 		if err == nil {
 			_, err = nsmAnswer(raw, "LockPCR")
 		}
 		if err != nil {
-			return pcrs, fmt.Errorf("lock PCR%d: %w", index, err)
+			return b, fmt.Errorf("lock PCR%d: %w", index, err)
 		}
 	}
 	if err := network(s, cfg.Network); err != nil {
-		return pcrs, fmt.Errorf("network: %w", err)
+		return b, fmt.Errorf("network: %w", err)
 	}
+	if cfg.KMS != nil {
+		if err := s.resolver(cfg.ResolvConf); err != nil {
+			return b, fmt.Errorf("the resolver for STS and KMS: %w", err)
+		}
+		key, pub, err := newReleaseKey()
+		if err != nil {
+			return b, fmt.Errorf("the guest's key: %w", err)
+		}
+		b.key, b.pub = key, pub
+	}
+	return b, nil
+}
+
+// buildDisk is DISK's work: the disk key (from KMS with the sealed token,
+// or from the NSM), the encrypted disk, the image unpacked onto it (or on
+// a cold start only the agent written again), the agent checked against
+// the one BOOT measured, and resolv.conf. It returns the agent, open to
+// read, for start, and on a first boot with KMS the wrapped key the host
+// keeps. Nothing of the sandbox runs before start; a failure leaves a disk
+// whose key dies with this guest.
+func buildDisk(s system, cfg bootConfig, b booted, sealed []byte) (agent *os.File, wrapped []byte, err error) {
+	defer func() {
+		if err != nil && agent != nil {
+			_ = agent.Close()
+			agent = nil
+		}
+	}()
+	log := s.console()
+	began := time.Now()
+	if err := waitDrive(s, cfg.Disk); err != nil {
+		return nil, nil, err
+	}
+	sectors, err := s.diskSectors(cfg.Disk)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the disk /dev/%s: %w", cfg.Disk, err)
+	}
+	var key []byte
+	switch {
+	case cfg.KMS != nil && len(sealed) == 0:
+		return nil, nil, errors.New("the disk's key: KMS needs the token a server released to this guest")
+	case cfg.KMS != nil:
+		key, wrapped, err = kmsDiskKey(s, cfg, b.key, b.pub, sealed)
+	case len(sealed) != 0:
+		return nil, nil, errors.New("the disk's key: a released token, but no KMS was measured")
+	default:
+		key, err = diskKey(s.nsm)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("the disk's key: %w", err)
+	}
+	mapped, err := s.cryptDisk(cfg.Disk, sectors, key)
+	clear(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encrypt the disk /dev/%s: %w", cfg.Disk, err)
+	}
+	cold := cfg.WrappedKey != ""
+	if !cold {
+		if err := s.mkfs(mapped); err != nil {
+			return nil, nil, fmt.Errorf("format the encrypted disk: %w", err)
+		}
+	}
+	if err := s.mountRoot(mapped); err != nil {
+		return nil, nil, fmt.Errorf("mount the encrypted disk: %w", err)
+	}
+	fmt.Fprintf(log, "aerolvm-guest-init: disk /dev/%s encrypted (%s), %s, in %s\n", cfg.Disk, cryptCipher,
+		map[bool]string{false: "formatted", true: "opened again"}[cold], time.Since(began).Round(time.Millisecond))
+	img, err := installFromDrive(s, cfg)
+	agent = img.agentFile
+	if err != nil {
+		return agent, nil, err
+	}
+	if img.agent != cfg.Agent {
+		return agent, nil, fmt.Errorf("the agent on the drive is %s, not the %s BOOT measured", img.agent, cfg.Agent)
+	}
+	fmt.Fprintf(log, "aerolvm-guest-init: image %s, agent %s (%d device files skipped), %s in all\n",
+		cfg.Image, img.agent, img.skipped, time.Since(began).Round(time.Millisecond))
+	if err := withRoot(func(root *os.Root) error {
+		return writeInRoot(root, resolvPath, strings.NewReader(cfg.ResolvConf), 0o644)
+	}); err != nil {
+		return agent, nil, fmt.Errorf("write %s: %w", resolvPath, err)
+	}
+	return agent, wrapped, nil
+}
+
+// waitDrive waits for /dev/<device> to appear.
+func waitDrive(s system, device string) error {
 	for try := 0; ; try++ {
-		err := s.mountRoot(cfg.Root)
+		f, err := s.openDrive(device)
 		if err == nil {
-			break
+			return f.Close()
 		}
 		if !errors.Is(err, fs.ErrNotExist) || try == waitTries {
-			return pcrs, fmt.Errorf("mount the root disk /dev/%s: %w", cfg.Root, err)
+			return fmt.Errorf("the drive /dev/%s: %w", device, err)
 		}
 		s.sleep(waitStep)
 	}
-	if err := s.writeFile(toolboxEnvPath, []byte(cfg.ToolboxEnv), 0o600); err != nil {
-		return pcrs, fmt.Errorf("write %s: %w", toolboxEnvPath, err)
+}
+
+// installFromDrive checks and unpacks the image drive onto the mounted
+// disk (on a cold start, writes the agent the drive holds) and makes the
+// root's mount points real folders. On success the result holds the
+// agent's open file.
+func installFromDrive(s system, cfg bootConfig) (imageResult, error) {
+	var img imageResult
+	if err := waitDrive(s, cfg.ImageDrive); err != nil {
+		return img, err
 	}
-	if err := s.writeFile(toolboxResolv, []byte(cfg.ResolvConf), 0o644); err != nil {
-		return pcrs, fmt.Errorf("write %s: %w", toolboxResolv, err)
+	drive, err := s.openDrive(cfg.ImageDrive)
+	if err != nil {
+		return img, fmt.Errorf("the image drive /dev/%s: %w", cfg.ImageDrive, err)
 	}
-	return pcrs, nil
+	defer drive.Close()
+	err = withRoot(func(root *os.Root) error {
+		install := func(r io.Reader, root *os.Root) (imageResult, error) { return installImage(r, cfg.Image, root) }
+		if cfg.WrappedKey != "" {
+			// A cold start: the disk holds the image; the drive holds
+			// the agent only, written again in place of whatever the
+			// sandbox left at its path.
+			install = installAgentOnly
+		}
+		if img, err = install(drive, root); err != nil {
+			return err
+		}
+		if err := mountPoints(root); err != nil {
+			_ = img.agentFile.Close()
+			img.agentFile = nil
+			return fmt.Errorf("mount points: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return img, fmt.Errorf("the image: %w", err)
+	}
+	return img, nil
+}
+
+// withRoot runs fn on the sandbox's root, opened as an os.Root.
+func withRoot(fn func(*os.Root) error) error {
+	root, err := os.OpenRoot(newRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fn(root)
 }
 
 // network brings up the loopback and the sandbox's interface, gives the
@@ -312,13 +628,17 @@ func network(s system, n bootNetwork) error {
 	return nil
 }
 
-// start makes the sandbox's disk the root and runs its init, as the
-// kernel did with root= and init= before: toolboxd-init, with the
-// kernel's environment for an init. It returns only if that fails.
-func start(s system) error {
+// start makes the sandbox's disk the root and runs the agent there as its
+// first process, with env: the file prepare wrote and measured, run
+// through its open file. It returns only if that fails.
+func start(s system, agent *os.File, env []string) error {
+	if agent == nil {
+		return errors.New("no agent was written")
+	}
+	defer agent.Close()
 	if err := s.switchRoot(); err != nil {
 		return fmt.Errorf("switch to the sandbox's root: %w", err)
 	}
-	err := s.exec(toolboxInit, []string{toolboxInit}, []string{"HOME=/", "TERM=linux"})
-	return fmt.Errorf("run %s: %w", toolboxInit, err)
+	err := s.exec(agent, []string{agentPath}, env)
+	return fmt.Errorf("run %s: %w", agentPath, err)
 }

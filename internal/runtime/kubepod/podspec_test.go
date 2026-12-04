@@ -83,6 +83,8 @@ func TestNewChecksConfig(t *testing.T) {
 		{"no worker certificate", func(c *Config) { c.ClientCertificate = nil }, "node certificate"},
 		{"adopt port out of range", func(c *Config) { c.AdoptPort = 70000 }, "adopt port"},
 		{"adopt port is the toolbox port", func(c *Config) { c.AdoptPort = 2280 }, "adopt port"},
+		{"zone too long", func(c *Config) { c.Zone = strings.Repeat("z", 64) }, "zone"},
+		{"zone not a label value", func(c *Config) { c.Zone = "eu west/1a" }, "zone"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,5 +335,37 @@ func TestPodName(t *testing.T) {
 			t.Errorf("podName(%q) = %q collides", id, name)
 		}
 		seen[name] = true
+	}
+}
+
+// M4 PR 10: a worker with a zone pins every pod it makes to machines of that
+// zone (required node affinity on the well-known label), its sandboxes and
+// its parked pods alike; with no zone the pod has no affinity at all.
+func TestRenderPodPinsTheWorkersZone(t *testing.T) {
+	req := models.CreateSandboxRequest{Image: "python:3.12", CPU: 1, MemoryMB: 512}
+	for _, zone := range []string{"", " eu-west-1a "} {
+		f := newFakeAPI(t)
+		d := newTestDriver(t, f, func(c *Config) { c.Zone = zone })
+		for _, id := range []string{testID, ""} {
+			p, err := d.render(req, id, "some-pod")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if zone == "" {
+				if p.Spec.Affinity != nil {
+					t.Fatalf("no zone: affinity %+v", p.Spec.Affinity)
+				}
+				continue
+			}
+			a := p.Spec.Affinity
+			if a == nil || a.NodeAffinity == nil || a.NodeAffinity.Required == nil || len(a.NodeAffinity.Required.Terms) != 1 {
+				t.Fatalf("zone %q, sandbox %q: affinity %+v", zone, id, a)
+			}
+			want := NodeSelectorRequirement{Key: "topology.kubernetes.io/zone", Operator: "In", Values: []string{"eu-west-1a"}}
+			got := a.NodeAffinity.Required.Terms[0].MatchExpressions
+			if len(got) != 1 || got[0].Key != want.Key || got[0].Operator != want.Operator || len(got[0].Values) != 1 || got[0].Values[0] != want.Values[0] {
+				t.Fatalf("zone term = %+v, want %+v", got, want)
+			}
+		}
 	}
 }
