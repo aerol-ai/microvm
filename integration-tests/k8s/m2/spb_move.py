@@ -86,7 +86,8 @@ PROFILE = "open"
 # The placement's confidential record (internal/cluster fsm_confidential.go).
 RECORD_VERSION = 23
 # B's import refusal (internal/runtime/firecracker nitro_guest.go
-# confidentialStartMeasure, through nitro_move.go moveManifestRefusal).
+# confidentialStartMeasure, through nitro_move.go moveManifestRefusal). B's
+# own log has it in its failed import's line (internal/service ImportMove).
 REFUSAL = "its disk key is wrapped by KMS key"
 TOKEN_RE = re.compile(r"^[a-z0-9]{6}\.[a-z0-9]{32}$")
 TOKEN_ANY = re.compile(r"[a-z0-9]{6}\.[a-z0-9]{32}")
@@ -438,16 +439,9 @@ def cmd(sid, command):
     return st == 200 and code == 0, out
 
 
-# What the guest kernel's boot_id holds: a random UUID, lower case.
-BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-
-
-def boot_id(sid):
-    """The guest kernel's boot ID, or "" when the command failed or its
-    output is not a boot ID: "new boot" compares two of them, and error
-    text must never pass for one."""
-    ran, out = cmd(sid, "cat /proc/sys/kernel/random/boot_id")
-    return out if ran and BOOT_ID_RE.fullmatch(out) else ""
+# The guest kernel's boot ID, or "" when the read failed or its output is
+# not one (spb_sandboxd.boot_id): "new boot" compares two of them.
+boot_id = spb_sandboxd.boot_id
 
 
 def short(text):

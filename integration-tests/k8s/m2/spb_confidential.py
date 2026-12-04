@@ -227,11 +227,11 @@ def stop_refused(sid, digest, want, say):
     """A stop is refused (409 confidential_refused) and changes nothing:
     the same boot, still running commands, the same document."""
     r = {}
-    _, boot_before = run_cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    boot_before = spb_sandboxd.boot_id(sid)
     first = attestation(sid, digest, 0, want).get("nonce")
     st, js, ms = call("POST", "/v1/sandboxes/%s/stop" % sid)
     r["stop_answer"] = "HTTP %s %s" % (st, json.dumps(js)[:240])
-    _, boot_after = run_cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    boot_after = spb_sandboxd.boot_id(sid)
     st2, out = run_cmd(sid, "echo still-here")
     r.update({
         "stop_ms": round(ms), "stop_status": st, "stop_code": (js or {}).get("code"),
@@ -241,8 +241,9 @@ def stop_refused(sid, digest, want, say):
     })
     r["stop_refused_ok"] = (st == 409 and r["stop_code"] == "confidential_refused" and r["same_boot"]
                             and r["still_runs"] and r["same_document"])
-    say("sandboxd-confidential stop: %s; same boot %s, still runs %s, same document %s"
-        % (r["stop_answer"][:80], r["same_boot"], r["still_runs"], r["same_document"]))
+    say("sandboxd-confidential stop: %s; same boot %s%s, still runs %s, same document %s"
+        % (r["stop_answer"][:80], r["same_boot"], spb_sandboxd.boot_note(boot_before, boot_after), r["still_runs"],
+           r["same_document"]))
     return r
 
 

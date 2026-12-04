@@ -243,6 +243,11 @@ result() {
   echo "$1 $2 $3" | tee -a "$sd/bank.txt" "$log"
 }
 now() { date +%s; }
+# masked: stdin to stdout, with each 12-digit number (the form of an AWS
+# account ID) written as <account>, as m1-lib.sh's masked does.
+masked() {
+  perl -pe 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
+}
 
 # x <cmd...>: run it, or in a dry run print it (and the manifest it would
 # read from stdin) and run nothing. Every call that reaches AWS or the
@@ -610,13 +615,26 @@ image_tag() { echo "v0.0.0-cell.$(build_sha | cut -c1-8)"; }
 # wait_until <seconds> <what> <cmd...>: <cmd> every 10 s until it passes,
 # up to <seconds>. A limit under 0 is 0: a scale fill that ran past a short
 # time box passed one, and `seq 1 <negative>` counts down on macOS, so it
-# waited about as long as the overrun.
+# waited about as long as the overrun. Each try's output goes to a file, and
+# a time-out logs the last try's exit status and last lines, masked, as
+# m1-lib.sh's wait_until does (live run m4p-1205a waited 8 minutes on a
+# check that said nothing).
 wait_until() {
-  local secs="$1" what="$2" i; shift 2
+  local secs="$1" what="$2" i out rc=""; shift 2
   (( secs > 0 )) || secs=0
   [[ "$dry" == 1 ]] && { echo "dry-run: wait up to ${secs}s for $what" >&2; return 0; }
-  for (( i = 0; i < secs / 10; i++ )); do "$@" >/dev/null 2>&1 && return 0; sleep 10; done
+  out="$(mktemp "$sd/.wait.XXXXXX")" || return 1
+  for (( i = 0; i < secs / 10; i++ )); do
+    "$@" >"$out" 2>&1 && { rm -f "$out"; return 0; }
+    rc=$?
+    sleep 10
+  done
   say "timed out after ${secs}s waiting for $what"
+  if [[ -n "$rc" ]]; then
+    say "  last try: exit status $rc"
+    tail -n 10 "$out" | cut -c1-300 | masked | while IFS= read -r l; do say "  last try: $l"; done || true
+  fi
+  rm -f "$out"
   return 1
 }
 serving() { # serving <role>: how many AerolNodes of that role serve
