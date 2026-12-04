@@ -32,12 +32,22 @@ var sandboxOnly = []string{"networkpolicies"}
 // on a real cluster, and nowhere else. CI renders templates/operator.yaml
 // with every gated right on (external-CA mode's Certificates) and points
 // AEROLVM_CHART_OPERATOR at it; without it the test skips. Enterprise
-// mode's port-forward right is gated too, so CI renders with it on.
+// mode's port-forward right is gated too, so CI renders with it on. CI
+// renders pod mode in a cluster too (AEROLVM_CHART_OPERATOR_PODMODE), whose
+// sandbox namespace Role must hold the sandbox-only rights.
 func TestChartGrantsGeneratedRBAC(t *testing.T) {
-	path := os.Getenv("AEROLVM_CHART_OPERATOR")
-	if path == "" {
-		t.Skip("AEROLVM_CHART_OPERATOR not set: no rendered chart to check")
+	for _, env := range []string{"AEROLVM_CHART_OPERATOR", "AEROLVM_CHART_OPERATOR_PODMODE"} {
+		t.Run(env, func(t *testing.T) {
+			path := os.Getenv(env)
+			if path == "" {
+				t.Skip(env + " not set: no rendered chart to check")
+			}
+			checkChartGrants(t, path, env == "AEROLVM_CHART_OPERATOR_PODMODE")
+		})
 	}
+}
+
+func checkChartGrants(t *testing.T, path string, podMode bool) {
 	chart := readRBAC(t, path)
 	gen := readRBAC(t, "../../config/rbac/role.yaml")
 	const releaseNS, workerNS = "aerolvm-system", "aerolvm-workers"
@@ -46,6 +56,9 @@ func TestChartGrantsGeneratedRBAC(t *testing.T) {
 		if ns != releaseNS && ns != workerNS && ns != "default" {
 			sandboxNS = ns
 		}
+	}
+	if podMode && sandboxNS == "" {
+		t.Fatal("a pod-mode render with no Role in a sandbox namespace")
 	}
 	for _, g := range gen.clusterRoles {
 		for _, rule := range g.Rules {
