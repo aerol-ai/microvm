@@ -616,8 +616,13 @@ gateway Service (single mode). The gateway checks every connection and DNS
 lookup against the sandbox's egress rules and refuses every private
 address and the cloud metadata address, even ones a sandbox's rules list.
 A program that ignores the proxy reaches nothing. This wall holds only if
-the network plugin enforces NetworkPolicy, so the chart refuses egress
-rules until you say it does (`podMode.networkPolicyEnforced`).
+the network plugin enforces NetworkPolicy, and Kubernetes cannot tell. So
+until you say it does (`podMode.networkPolicyEnforced`), `sandboxd`
+answers `501 network_policy_unenforced` to every request for egress rules.
+The chart only refuses the install when a setting needs the wall:
+`worker.blockPrivateByDefault`, `worker.egressDenyFloor` or
+`worker.egressPrivateRanges` without `podMode.networkPolicyEnforced`, or
+any of them without `networkPolicy.enabled`.
 
 **No secret in a pod spec.** A pod spec is stored in etcd in the clear, so
 the worker never puts the toolbox token or the sandbox's env in it. The
@@ -672,9 +677,11 @@ Earlier kind runs (single mode, M4 PR 9) measured a cold create at
   `isolated-sandbox` (AWS Nitro Sandboxes). Kind runs on Docker Desktop, so
   its create times are not a real cluster's.
 - The create-speed numbers on a real cluster (the N1 benchmark).
-- `aerolvm k8s verify` checks the default install's layout (a privileged
-  worker namespace and a worker egress policy), so it does not cover pod
-  mode yet.
+- Spot interruptions. A sandbox pod carries `karpenter.sh/do-not-disrupt`,
+  so Karpenter does not move it to save money or to replace an old
+  machine. Nothing stops AWS from taking back a spot machine, and a
+  drain with `--force` still removes the pod: its sandbox then ends
+  (`failover.policy: recreate` makes it again on another worker).
 
 ## What `aerolvm k8s verify` checks
 
@@ -686,6 +693,15 @@ mode only; the
 Gateway rules run when the chart made Gateway API routes
 (`cluster.gateways.gatewayRef`); the probe runs once per runtime.
 
+In pod mode (section 12), found from the worker pods' own settings, no pod
+may be privileged at all. The rules that start "in pod mode" run in place
+of the privileged worker namespace and the worker egress policy, and the
+gateway rule runs in cluster mode only. The probe then uses the runtimes
+the install offers (`podMode.runtimeClasses`), and leaves out the egress
+gateway's ports, which sandbox pods reach by design. Whether the network
+plugin enforces NetworkPolicy at all is what the probe proves: with a
+plugin that ignores it, the probe reaches the Kubernetes API and fails.
+
 <!-- verify-rules:start -->
 - AerolVM pods found
 - images signed by the AerolVM release workflow
@@ -695,8 +711,14 @@ Gateway rules run when the chart made Gateway API routes
 - privileged containers only in the worker pods' runtime and agent
 - each worker pool's privilege mode
 - the worker namespace's Pod Security label is privileged
+- in pod mode, the worker namespace enforces restricted Pod Security
 - the release namespace enforces restricted Pod Security
 - a NetworkPolicy limits the worker pods' egress
+- in pod mode, the sandbox namespace enforces baseline or restricted Pod Security
+- in pod mode, the worker's Kubernetes rights stop at pods in the sandbox namespace
+- in pod mode, a NetworkPolicy limits what each sandbox pod reaches and who reaches it
+- in pod mode, each worker's sandbox pods may reach only that worker's egress gateway
+- in pod mode, the sandbox RuntimeClasses exist and an admission policy requires one
 - a NetworkPolicy limits who reaches the worker pods
 - a NetworkPolicy limits who reaches the servers
 - worker machines allow IMDSv2 only, with a hop limit of 1

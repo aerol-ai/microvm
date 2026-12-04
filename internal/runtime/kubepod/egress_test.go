@@ -364,3 +364,38 @@ func TestNoAdoptWhenTheAttachFails(t *testing.T) {
 		t.Fatal("a failed start must keep the stopped sandbox's spec")
 	}
 }
+
+// The refusal's text in pod mode names what pod mode needs, never the host
+// firewall: no gateway, a NetworkPolicy not marked enforced, and nothing
+// while the rules hold.
+func TestNetRulesOffReasonNamesPodModeSettings(t *testing.T) {
+	addr := func(context.Context) (netip.Addr, error) { return netip.MustParseAddr("10.96.0.40"), nil }
+	for _, tc := range []struct {
+		name   string
+		egress *EgressConfig
+		want   []string
+	}{
+		{"no gateway", nil, []string{"SB_KUBEPOD_EGRESS_SERVICE", "Helm chart"}},
+		{"not enforced", &EgressConfig{Addr: addr, ProxyPort: 3128}, []string{"NetworkPolicy", "networkPolicy.enabled=true", "podMode.networkPolicyEnforced=true", "SB_KUBEPOD_EGRESS_ENFORCED"}},
+		{"enforced", &EgressConfig{Addr: addr, ProxyPort: 3128, Enforced: true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDriver(t, newFakeAPI(t), func(c *Config) { c.Egress = tc.egress })
+			got := d.NetRulesOffReason()
+			if tc.want == nil {
+				if got != "" {
+					t.Fatalf("rules hold, reason %q", got)
+				}
+				return
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("reason %q lacks %q", got, w)
+				}
+			}
+			if strings.Contains(got, "firewall") || strings.Contains(got, "SB_ENABLE_NETWORK_RULES") {
+				t.Errorf("reason %q sends the operator to the host firewall", got)
+			}
+		})
+	}
+}

@@ -32,6 +32,12 @@ for the address it puts in each pod. */ -}}
 {{- printf "%s-egress" (include "aerolvm.name" .) -}}
 {{- end -}}
 
+{{- /* The egress operator file's ConfigMap (podMode.egressOperatorFile),
+next to the worker pod. */ -}}
+{{- define "aerolvm.podEgressOperatorConfigMap" -}}
+{{- printf "%s-egress-operator" (include "aerolvm.name" .) -}}
+{{- end -}}
+
 {{- define "aerolvm.podWorkerServiceAccount" -}}
 {{- printf "%s-worker" (include "aerolvm.name" .) -}}
 {{- end -}}
@@ -181,7 +187,8 @@ only when on (strconv.ParseBool's true, as sandboxd reads it). */}}
   "SB_EGRESS_GATEWAY_MODE" "the chart runs the egress gateway in explicit mode: a pod has no firewall to redirect it"
   "SB_EGRESS_PROXY_PORT" "the chart sets the egress gateway's ports, which its Service and the NetworkPolicy name"
   "SB_EGRESS_DNS_PORT" "the chart sets the egress gateway's ports, which its Service and the NetworkPolicy name"
-  "SB_EGRESS_LISTEN_ADDR" "the egress gateway listens on the worker pod's address, which its Service reaches" }}
+  "SB_EGRESS_LISTEN_ADDR" "the egress gateway listens on the worker pod's address, which its Service reaches"
+  "SB_EGRESS_OPERATOR_FILE" "set podMode.egressOperatorFile: the chart mounts it in sandboxd and in the egress gateway, which both read it" }}
 {{- $env := .Values.worker.extraEnv | default dict }}
 {{- range $k := keys $env | sortAlpha }}
 {{- $v := index $env $k | toString | trim }}
@@ -252,6 +259,31 @@ loadKubepodPool), refused here first. */}}
 {{- fail (printf "podMode.warmPool.images: %v is not one image reference (pod mode)." $i) }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- /* The egress operator file: its contents, which sandboxd and the
+egress gateway check in full (internal/egress/operator). Here only what
+the chart itself must know: a map, the one version, and no file the chart
+does not mount. */}}
+{{- $op := $p.egressOperatorFile | default dict }}
+{{- if not (kindIs "map" $op) }}
+{{- fail "podMode.egressOperatorFile is the egress operator file's contents as a map, such as {version: 1, internal_zone: {cidrs: [10.20.0.0/16], pod_mode: true}} (pod mode)." }}
+{{- end }}
+{{- if $op }}
+{{- if ne (toString $op.version) "1" }}
+{{- fail (printf "podMode.egressOperatorFile.version is 1, got %v (pod mode): the file format sandboxd and the egress gateway read." $op.version) }}
+{{- end }}
+{{- if dig "upstream_proxy" "auth_file" "" $op }}
+{{- fail "podMode.egressOperatorFile.upstream_proxy.auth_file cannot be set (pod mode): the chart does not mount a credentials file for the upstream proxy yet. Use a proxy that needs no login from the cluster, or leave upstream_proxy out." }}
+{{- end }}
+{{- end }}
+{{- /* Where sandbox pods run: what sandboxd reads (internal/config
+kubepod_sandbox_pods.go), checked in full there. */}}
+{{- $sp := $p.sandboxPods | default dict }}
+{{- if not (kindIs "map" ($sp.nodeSelector | default dict)) }}
+{{- fail "podMode.sandboxPods.nodeSelector is a map of node labels (pod mode)." }}
+{{- end }}
+{{- if not (kindIs "slice" ($sp.tolerations | default list)) }}
+{{- fail "podMode.sandboxPods.tolerations is a list of tolerations (pod mode)." }}
 {{- end }}
 {{- $ns := toString ($p.sandboxNamespace | default "") }}
 {{- if or (gt (len $ns) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $ns)) }}
@@ -413,6 +445,23 @@ containers:
       # Each sandbox pod's first container copies toolboxd from this image.
       - { name: SB_KUBEPOD_TOOLBOX_IMAGE, value: {{ $toolbox.image | default (include "aerolvm.image" (dict "root" $root "name" "aerolvm")) | quote }} }
       - { name: SB_KUBEPOD_TOOLBOX_PATH, value: {{ $toolbox.path | default "/usr/local/bin/toolboxd" | quote }} }
+      {{- if not $toolbox.image }}
+      # An upgrade changes this container's image in place, never this
+      # env: sandboxd puts its own release version in the image's tag, so
+      # new sandbox pods get the toolboxd of the release that runs.
+      - { name: SB_KUBEPOD_TOOLBOX_FOLLOW_VERSION, value: "true" }
+      {{- end }}
+      {{- $sp := $p.sandboxPods | default dict }}
+      {{- with $sp.nodeSelector }}
+      # Where sandbox pods run (podMode.sandboxPods).
+      - { name: SB_KUBEPOD_SANDBOX_NODE_SELECTOR, value: {{ toJson . | quote }} }
+      {{- end }}
+      {{- with $sp.tolerations }}
+      - { name: SB_KUBEPOD_SANDBOX_TOLERATIONS, value: {{ toJson . | quote }} }
+      {{- end }}
+      {{- if $p.egressOperatorFile }}
+      - { name: SB_EGRESS_OPERATOR_FILE, value: /etc/aerolvm/egress-operator/operator.yaml }
+      {{- end }}
       {{- if $cluster }}
       # The cell's CA, which every sandbox pod checks this worker against:
       # the operator publishes it in the sandbox namespace. The worker's
@@ -487,6 +536,9 @@ containers:
       {{- if $root.Values.worker.registryCA.existingConfigMap }}
       - { name: registry-ca, mountPath: /etc/aerolvm/registry-ca, readOnly: true }
       {{- end }}
+      {{- if $p.egressOperatorFile }}
+      - { name: egress-operator, mountPath: /etc/aerolvm/egress-operator, readOnly: true }
+      {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   # The egress gateway, explicit mode: sandbox pods name its proxy
@@ -526,6 +578,11 @@ containers:
       - { name: SB_EGRESS_DNS_PORT, value: "53054" }
       {{- end }}
       {{- include "aerolvm.egressRangeEnv" $root | nindent 6 }}
+      {{- if $p.egressOperatorFile }}
+      # The internal zone (with pod_mode: true), the deny list and the
+      # upstream proxy are the gateway's to apply.
+      - { name: SB_EGRESS_OPERATOR_FILE, value: /etc/aerolvm/egress-operator/operator.yaml }
+      {{- end }}
     ports:
       - { name: egress-proxy, containerPort: 15080, protocol: TCP }
       {{- if $cluster }}
@@ -540,6 +597,9 @@ containers:
     volumeMounts:
       - { name: run-egress, mountPath: /run/aerolvm-egress }
       - { name: egress-state, mountPath: /var/lib/aerolvm-egress }
+      {{- if $p.egressOperatorFile }}
+      - { name: egress-operator, mountPath: /etc/aerolvm/egress-operator, readOnly: true }
+      {{- end }}
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
@@ -576,5 +636,14 @@ volumes:
       name: {{ . }}
       items:
         - { key: {{ $root.Values.worker.registryCA.key | default "ca.crt" | quote }}, path: registry-ca.crt }
+  {{- end }}
+  {{- if $p.egressOperatorFile }}
+  # The egress operator file (podmode.yaml). Not optional: a worker that
+  # was told to follow a file must not start without it.
+  - name: egress-operator
+    configMap:
+      name: {{ include "aerolvm.podEgressOperatorConfigMap" $root }}
+      items:
+        - { key: operator.yaml, path: operator.yaml }
   {{- end }}
 {{- end -}}

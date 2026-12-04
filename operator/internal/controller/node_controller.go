@@ -94,6 +94,10 @@ type NodeReconciler struct {
 
 	evacOnce sync.Once
 	evacs    *evacuations
+
+	// rejects counts the pull pods each node's kubelet refused
+	// (prepull.go).
+	rejects pullRejects
 }
 
 // DefaultNodeConcurrency is the node controller's workers. Each pass makes
@@ -206,13 +210,27 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	if pod == nil {
 		return r.createPod(ctx, &c, &n, api)
 	}
+	pulling := false
 	if want := n.Annotations[AnnotationAgentVersion]; want != "" {
-		if err := r.swapAgent(ctx, &c, &n, pod, want); err != nil {
+		// The new images on the machine first (prepull.go): the agent is
+		// then down for its restart alone, not for a pull.
+		ready, err := r.prePull(ctx, &c, &n, pod, want)
+		if err != nil {
 			upgradeStepFailures.Inc()
 			return ctrl.Result{}, err
 		}
+		if pulling = !ready; ready {
+			if err := r.swapAgent(ctx, &c, &n, pod, want); err != nil {
+				upgradeStepFailures.Inc()
+				return ctrl.Result{}, err
+			}
+		}
 	}
-	return r.observe(ctx, &c, &n, pod, api)
+	res, err = r.observe(ctx, &c, &n, pod, api)
+	if pulling && err == nil && (res.RequeueAfter == 0 || res.RequeueAfter > prePullPoll) {
+		res.RequeueAfter = prePullPoll
+	}
+	return res, err
 }
 
 func statusEqual(a, b *v1.AerolNodeStatus) bool {
@@ -862,6 +880,7 @@ func (r *NodeReconciler) endPod(ctx context.Context, n *v1.AerolNode, pod *corev
 // pod, join token and certificate in the worker namespace, which no owner
 // reference can reach across namespaces.
 func (r *NodeReconciler) cleanup(ctx context.Context, n *v1.AerolNode) error {
+	r.rejects.forgetNode(n.Name)
 	if r.podNamespace(n.Spec.Role) == n.Namespace {
 		return nil
 	}
@@ -870,6 +889,9 @@ func (r *NodeReconciler) cleanup(ctx context.Context, n *v1.AerolNode) error {
 		return err
 	}
 	if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: ns}})); err != nil {
+		return err
+	}
+	if err := r.sweepPrePulls(ctx, ns, n.Name, "", ""); err != nil {
 		return err
 	}
 	return r.sweepCert(ctx, ns, n.Name)
@@ -895,6 +917,7 @@ func (r *NodeReconciler) sweepCert(ctx context.Context, ns, name string) error {
 // The pod watch maps each worker pod back here when the operator starts,
 // so a node deleted while it was down is swept then.
 func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
+	r.rejects.forgetNode(name)
 	if r.SandboxNamespace != "" {
 		// Its sandbox pods (pod mode), if a node was deleted before its
 		// Removed pass swept them: only when the API server, not the

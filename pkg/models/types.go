@@ -1836,6 +1836,13 @@ const ErrorCodeMountToolUnavailable = "mount_tool_unavailable"
 // caller creates the sandbox without the mount.
 const ErrorCodeMountsUnavailable = "mounts_unavailable"
 
+// ErrorCodeSandboxLinksUnavailable is returned (501) for an expose_port on a
+// sandbox this node cannot give a link: a pod-mode sandbox on Kubernetes,
+// whose ports answer only its own worker, with no HTTPS edge in front.
+// Nothing is changed, so a retry gets the same answer; the sandbox's
+// toolbox API still works through the node's API.
+const ErrorCodeSandboxLinksUnavailable = "sandbox_links_unavailable"
+
 // ErrorCodeOverloaded is returned (503, with Retry-After) when the node shed
 // the request: it already runs as many requests of that kind (cluster-wide
 // sandbox lists) as it is configured to. Retrying after Retry-After is the

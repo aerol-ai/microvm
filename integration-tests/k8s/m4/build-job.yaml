@@ -1,0 +1,110 @@
+# build-job.yaml: the M4 run's images, built inside the cluster (m4-eks.sh
+# build), as the M1 drill builds its own (m1/build-job.yaml), with less:
+# pod mode runs no runtime container and no root helper, so it needs only
+#   aerolvm:@@T1@@            sandboxd and toolboxd @@T1@@
+#   aerolvm-operator:@@T1@@
+# (both linux/amd64, pushed to the run's ECR repositories). The aerolvm
+# image still carries a root helper, unsigned: pod mode never starts it.
+# Placeholders in @@...@@ are filled by m4-eks.sh.
+#
+# BuildKit runs privileged, in this namespace only; the namespace goes when
+# the run is torn down. It is the only privileged pod of the run, and it is
+# not AerolVM's.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerolvm-build
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: images-@@SHORT@@
+  namespace: aerolvm-build
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - { name: work, emptyDir: {} }
+        - { name: gocache, emptyDir: {} }
+        - name: ecr
+          secret:
+            secretName: ecr-push
+            items: [{ key: .dockerconfigjson, path: config.json }]
+      initContainers:
+        - name: source
+          image: public.ecr.aws/docker/library/alpine:3.20
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p /work/src
+              wget -q -O /work/src.tgz "$SOURCE_URL"
+              tar -xzf /work/src.tgz -C /work/src
+              echo "source: $(du -sh /work/src | cut -f1)"
+          env:
+            - { name: SOURCE_URL, value: "@@SOURCE_URL@@" }
+          volumeMounts: [{ name: work, mountPath: /work }]
+        - name: compile
+          image: public.ecr.aws/docker/library/golang:1.26
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              cd /work/src
+              export GOFLAGS=-buildvcs=false GOCACHE=/gocache
+              ld="-X github.com/aerol-ai/microvm/internal/version.Version=@@T1@@"
+              # One build context, laid out as scripts/build-images.sh does.
+              # toolboxd carries sandboxd's version: a parked pod is refused
+              # when the agent in it reports another.
+              d=/work/ctx/amd64
+              mkdir -p "$d/rootd"
+              CGO_ENABLED=1 go build -trimpath -ldflags "$ld" -o "$d/sandboxd" ./cmd/sandboxd
+              CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/toolboxd" ./cmd/toolboxd
+              CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/rootd/aerolvm-rootd" ./cmd/aerolvm-rootd
+              (cd operator && CGO_ENABLED=0 go build -trimpath -o "$d/aerolvm-operator" ./cmd/aerolvm-operator)
+              ls -la "$d" "$d/rootd"
+              echo "compile: done"
+          resources:
+            requests: { cpu: "3", memory: 6Gi }
+          volumeMounts:
+            - { name: work, mountPath: /work }
+            - { name: gocache, mountPath: /gocache }
+      containers:
+        - name: images
+          image: docker.io/moby/buildkit:v0.22.0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cd /work/src
+              base="--opt build-arg:REVISION=@@SHA@@"
+              while IFS='=' read -r k v; do
+                case "$k" in ''|\#*) continue ;; esac
+                base="$base --opt build-arg:$k=$v"
+              done < packaging/images/versions.env
+              # img <image> <dockerfile>
+              img() {
+                echo "images: @@REGISTRY@@/$1:@@T1@@"
+                # shellcheck disable=SC2086
+                buildctl-daemonless.sh build --frontend dockerfile.v0 \
+                  --local context=/work/ctx --local dockerfile=packaging/images \
+                  --opt filename="$2" --opt platform=linux/amd64 $base --opt "build-arg:VERSION=@@T1@@" \
+                  --output "type=image,name=@@REGISTRY@@/$1:@@T1@@,push=true"
+              }
+              img aerolvm          aerolvm.Dockerfile
+              img aerolvm-operator operator.Dockerfile
+              echo "images: done"
+          env:
+            - { name: DOCKER_CONFIG, value: /ecr }
+          securityContext:
+            privileged: true
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+          volumeMounts:
+            - { name: work, mountPath: /work }
+            - { name: ecr, mountPath: /ecr, readOnly: true }
