@@ -4314,6 +4314,13 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		} else {
 			state, err = rt.Start(startCtx, s.runtimeRef(sandbox))
 		}
+		if err == nil && state == nil {
+			// No state and no error: the runtime does not have the
+			// sandbox (the isolate driver answered so for one it never
+			// registered). Everything below reads the state, so it is a
+			// failed start.
+			err = fmt.Errorf("start %s: the runtime answered no state: %w", id, runtime.ErrInstanceNotFound)
+		}
 		if err != nil {
 			kmsGate.undo()
 			_ = s.mounts.UnmountAll(id)

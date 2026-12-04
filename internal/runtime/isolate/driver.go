@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	pkgisolate "github.com/aerol-ai/microvm/pkg/isolate"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -130,14 +131,16 @@ func notImplemented(op string) error {
 }
 
 // Start re-affirms a running isolate, and re-pins the bundle after an idle-TTL
-// reap tore the group down. An unknown id is a 404-shaped nil,nil per the
-// Runtime contract.
+// reap tore the group down. An unknown id, or one destroyed while its bundle
+// loaded, is an error wrapping runtime.ErrInstanceNotFound: a start has no
+// state to answer with, and the service reads the state of every start that
+// did not fail. (Inspect answers nil, nil for one; that is its own contract.)
 func (d *Driver) Start(ctx context.Context, sandboxID string) (*models.SandboxRuntimeState, error) {
 	d.mu.Lock()
 	rec := d.byID[sandboxID]
 	d.mu.Unlock()
 	if rec == nil {
-		return nil, nil
+		return nil, unknownSandbox(sandboxID)
 	}
 	if err := d.ensureLoaded(ctx, sandboxID); err != nil {
 		return nil, err
@@ -149,9 +152,14 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) (*models.SandboxRu
 	}
 	d.mu.Unlock()
 	if rec == nil {
-		return nil, nil
+		return nil, unknownSandbox(sandboxID)
 	}
 	return rec.state, nil
+}
+
+// unknownSandbox is a start's answer for a sandbox this driver does not hold.
+func unknownSandbox(sandboxID string) error {
+	return fmt.Errorf("isolate: sandbox %q is not registered with this driver: %w", sandboxID, runtime.ErrInstanceNotFound)
 }
 
 // Stop marks a sandbox stopped but keeps its bundle pinned so a later Start is

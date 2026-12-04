@@ -474,12 +474,34 @@ func TestStartStopTransitions(t *testing.T) {
 	if err != nil || st2.Status != models.SandboxStatusStarted {
 		t.Fatalf("after Start = %+v err=%v", st2, err)
 	}
-	// Unknown ids: Start → nil,nil; Stop → nil.
-	if got, err := d.Start(ctx, "sb-missing"); got != nil || err != nil {
+	// Unknown ids: Start → no state and ErrInstanceNotFound (the service
+	// reads the state of every start that did not fail); Stop → nil.
+	if got, err := d.Start(ctx, "sb-missing"); got != nil || !errors.Is(err, rt.ErrInstanceNotFound) {
 		t.Fatalf("Start(missing) = %+v, %v", got, err)
 	}
 	if err := d.Stop(ctx, "sb-missing"); err != nil {
 		t.Fatalf("Stop(missing) = %v", err)
+	}
+}
+
+// destroyingResolver destroys the sandbox while its bundle resolves, as a
+// destroy racing a start does.
+type destroyingResolver struct{ d *Driver }
+
+func (r destroyingResolver) Resolve(ctx context.Context, tenant, ref string) (*jsbundle.Bundle, error) {
+	_ = r.d.Destroy(ctx, &models.Sandbox{ID: "sb-1"})
+	return stubResolver{}.Resolve(ctx, tenant, ref)
+}
+
+// TestStartOfASandboxDestroyedWhileItLoads: a start whose sandbox is
+// destroyed while its bundle loads has no state to answer with, so it
+// fails with ErrInstanceNotFound, never no state and no error.
+func TestStartOfASandboxDestroyedWhileItLoads(t *testing.T) {
+	d := newCreateDriver(t, GroupPerTenant, &fakeSupervisor{})
+	d.SetBundleResolver(destroyingResolver{d: d})
+	d.registerForReload(&models.Sandbox{ID: "sb-1", Runtime: models.RuntimeIsolate, TenantID: "acme", ModuleRef: "a.js"})
+	if got, err := d.Start(context.Background(), "sb-1"); got != nil || !errors.Is(err, rt.ErrInstanceNotFound) {
+		t.Fatalf("Start of a sandbox destroyed while it loads = %+v, %v", got, err)
 	}
 }
 
