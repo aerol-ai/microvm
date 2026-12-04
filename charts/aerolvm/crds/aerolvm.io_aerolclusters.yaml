@@ -626,6 +626,30 @@ spec:
                       - aks-pool
                       - none
                       type: string
+                    quota:
+                      description: |-
+                        Quota is what one pod-mode worker of the pool may place (install
+                        mode pod, plans/security-gaps-m1-m4.md M4): the CPU and memory its
+                        sandbox pods may ask for in all, parked warm-pool pods included. A
+                        pod-mode worker runs no sandbox on its own machine, so it reports
+                        this as its capacity, and the cluster's scheduler finds the machines.
+                        Empty: one machine's worth (Machine). Ignored outside pod mode.
+                      properties:
+                        cpu:
+                          format: int32
+                          maximum: 100000
+                          minimum: 1
+                          type: integer
+                        memoryGiB:
+                          description: MemoryGiB is at most 1 PiB.
+                          format: int32
+                          maximum: 1048576
+                          minimum: 1
+                          type: integer
+                      required:
+                      - cpu
+                      - memoryGiB
+                      type: object
                     runtimes:
                       description: |-
                         Runtimes this pool runs: runc and gvisor today. Its workers run

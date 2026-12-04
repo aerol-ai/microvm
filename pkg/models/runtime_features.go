@@ -73,7 +73,9 @@ type RuntimeFeatures struct {
 	// WarmPoolKindNone.
 	WarmPool string `json:"warm_pool"`
 	// Confidential: memory is sealed from the host (an enclave or a
-	// confidential VM). No runtime offers it yet.
+	// confidential VM). No row sets it: GET /v1/runtimes sets it on
+	// firecracker-nitro while some node runs confidential guests
+	// (ListRuntimesResponse.MarkConfidential).
 	Confidential bool `json:"confidential"`
 }
 
