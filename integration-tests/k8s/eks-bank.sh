@@ -616,9 +616,9 @@ image_tag() { echo "v0.0.0-cell.$(build_sha | cut -c1-8)"; }
 # up to <seconds>. A limit under 0 is 0: a scale fill that ran past a short
 # time box passed one, and `seq 1 <negative>` counts down on macOS, so it
 # waited about as long as the overrun. Each try's output goes to a file, and
-# a time-out logs the last try's exit status and last lines, masked, as
-# m1-lib.sh's wait_until does (live run m4p-1205a waited 8 minutes on a
-# check that said nothing).
+# a time-out logs the last try's exit status and last lines, masked and then
+# cut to 300 characters, as m1-lib.sh's wait_until does (live run m4p-1205a
+# waited 8 minutes on a check that said nothing).
 wait_until() {
   local secs="$1" what="$2" i out rc=""; shift 2
   (( secs > 0 )) || secs=0
@@ -632,7 +632,7 @@ wait_until() {
   say "timed out after ${secs}s waiting for $what"
   if [[ -n "$rc" ]]; then
     say "  last try: exit status $rc"
-    tail -n 10 "$out" | cut -c1-300 | masked | while IFS= read -r l; do say "  last try: $l"; done || true
+    tail -n 10 "$out" | masked | cut -c1-300 | while IFS= read -r l; do say "  last try: $l"; done || true
   fi
   rm -f "$out"
   return 1

@@ -233,7 +233,9 @@ masked() {
 # Each try's output and errors go to a file, not to /dev/null. On a time-out
 # the log gets the last try's exit status and last lines, masked: a check
 # that failed with no word for 8 minutes left nothing that said why (live
-# run m4p-1205a). The command still runs in this shell, as before.
+# run m4p-1205a). The command still runs in this shell, as before. Each
+# line is masked before it is cut to 300 characters: an account ID cut in
+# two is too short for the mask, and its first digits would show.
 wait_until() {
   local limit="$1" what="$2" end out rc=""
   shift 2
@@ -248,7 +250,7 @@ wait_until() {
   say "timed out after ${limit}s: $what"
   if [[ -n "$rc" ]]; then
     say "  last try: exit status $rc"
-    tail -n 10 "$out" | cut -c1-300 | masked | while IFS= read -r l; do say "  last try: $l"; done || true
+    tail -n 10 "$out" | masked | cut -c1-300 | while IFS= read -r l; do say "  last try: $l"; done || true
   fi
   rm -f "$out"
   return 1
