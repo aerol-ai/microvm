@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,8 +25,9 @@ func (r *adoptingIsolateRuntime) AdoptSandboxes(_ context.Context, rows []*model
 	return r.report
 }
 
-// TestAdoptIsolateSandboxesAtBoot: every started isolate row goes to the
-// driver, and each gets its full egress policy back from the row.
+// TestAdoptIsolateSandboxesAtBoot: every started and every stopped isolate
+// row goes to the driver, and each gets its full egress policy back from
+// the row.
 func TestAdoptIsolateSandboxesAtBoot(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
@@ -36,7 +38,8 @@ func TestAdoptIsolateSandboxesAtBoot(t *testing.T) {
 	rows := []*models.Sandbox{
 		{ID: "sb-a", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusStarted, NetworkAllowOut: []string{"example.com"}, AllowPublicTraffic: &no},
 		{ID: "sb-b", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusStarted, NetworkBlockAll: true, AllowPublicTraffic: &yes, ContainerIP: "127.0.0.1"},
-		{ID: "sb-stopped", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusStopped},
+		{ID: "sb-stopped", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusStopped, NetworkAllowOut: []string{"api.example.com"}},
+		{ID: "sb-error", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusError},
 		{ID: "sb-docker", Runtime: models.RuntimeDocker, Status: models.SandboxStatusStarted},
 	}
 	for _, sb := range rows {
@@ -49,8 +52,13 @@ func TestAdoptIsolateSandboxesAtBoot(t *testing.T) {
 	if report != rt.report {
 		t.Fatalf("report = %+v", report)
 	}
-	if len(rt.rows) != 2 {
-		t.Fatalf("driver got rows %v, want the two started isolates", rt.rows)
+	got := slices.Sorted(slices.Values(rt.rows))
+	if !slices.Equal(got, []string{"sb-a", "sb-b", "sb-stopped"}) {
+		t.Fatalf("driver got rows %v, want the two started isolates and the stopped one", rt.rows)
+	}
+	// A stopped sandbox's next start loads the policy its record holds.
+	if got := rt.set["sb-stopped"]; len(got) != 1 || got[0] != "api.example.com" {
+		t.Fatalf("sb-stopped policy = %v", got)
 	}
 	if got := rt.set["sb-a"]; len(got) != 1 || got[0] != "example.com" {
 		t.Fatalf("sb-a policy = %v", got)
