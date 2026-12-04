@@ -724,6 +724,11 @@ func (d *Driver) startTask(ctx context.Context, containerRef, sandboxID, toolbox
 			return nil, fmt.Errorf("container host files: %w", err)
 		}
 	}
+	// The same for the namespace the spec joins: a restart takes it.
+	ipHint, err := d.renewNetns(ctx, container, spec)
+	if err != nil {
+		return nil, err
+	}
 	parked, err := d.parkedRestartListener(spec, containerRef, sandboxID, toolboxToken)
 	if err != nil {
 		return nil, err
@@ -824,7 +829,7 @@ func (d *Driver) startTask(ctx context.Context, containerRef, sandboxID, toolbox
 			return nil, fmt.Errorf("re-adopt warm-pool container: %w", err)
 		}
 	}
-	state, err := d.runtimeStateAfterStart(ctx, container, task, containerRef, "")
+	state, err := d.runtimeStateAfterStart(ctx, container, task, containerRef, ipHint)
 	if err != nil {
 		return nil, err
 	}

@@ -4275,14 +4275,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			if err := s.attachWasmRegistryAuth(ctx, sandbox); err != nil {
 				_ = s.mounts.UnmountAll(id)
 				releaseAdmission()
-				_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+				_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 				return nil, err
 			}
 			state, err = host.StartSandbox(ctx, sandbox, hostBinds)
 			if err != nil {
 				_ = s.mounts.UnmountAll(id)
 				releaseAdmission()
-				_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+				_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 				s.invalidateWarm(id)
 				return nil, err
 			}

@@ -133,6 +133,9 @@ func TestNamespaceLifecycle(t *testing.T) {
 	if err := LoopbackUp(path); err != nil {
 		t.Fatal(err)
 	}
+	if pin, err := PinAt(path); pin != PinLive || err != nil {
+		t.Fatalf("a bound namespace: %v %v, want live", pin, err)
+	}
 	for i := 0; i < 2; i++ {
 		if err := DeleteNamed(root, "sb-1"); err != nil {
 			t.Fatalf("delete %d: %v", i+1, err)
@@ -140,6 +143,24 @@ func TestNamespaceLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("namespace file left: %v", err)
+	}
+	// A restart takes the bind and, in an emptyDir, keeps the file: the
+	// path is stale, and a delete still clears it for the next build.
+	if err := CreateNamed(root, "sb-2"); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(root, "sb-2")
+	if err := unix.Unmount(stale, unix.MNT_DETACH); err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := PinAt(stale); pin != PinStale || err != nil {
+		t.Fatalf("a file whose bind went: %v %v, want stale", pin, err)
+	}
+	if err := DeleteNamed(root, "sb-2"); err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := PinAt(stale); pin != PinMissing || err != nil {
+		t.Fatalf("after delete: %v %v, want missing", pin, err)
 	}
 }
 
@@ -167,5 +188,44 @@ func TestBindReturnsTheThread(t *testing.T) {
 	}
 	if inode(t, path) == before {
 		t.Fatal("the file is bound to the thread's own namespace, not a new one")
+	}
+}
+
+// TestPinAt: a missing path is missing, a plain file (a namespace's file a
+// restart left, with nothing bound to it) is stale, and a link is an error,
+// never a stale file a caller would delete. A namespace's own file is on
+// nsfs: this process's, opened through /proc, is live.
+func TestPinAt(t *testing.T) {
+	root := t.TempDir()
+	if pin, err := PinAt(filepath.Join(root, "none")); pin != PinMissing || err != nil {
+		t.Fatalf("missing: %v %v", pin, err)
+	}
+	file := filepath.Join(root, "aerol-netns-0")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := PinAt(file); pin != PinStale || err != nil {
+		t.Fatalf("plain file: %v %v", pin, err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := PinAt(link); pin != PinMissing || err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Fatalf("link: %v %v, want an error", pin, err)
+	}
+	if _, err := PinAt(filepath.Join(file, "child")); err == nil {
+		t.Fatal("a path through a file must fail")
+	}
+	fd, err := unix.Open("/proc/self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Skipf("no /proc/self/ns/net: %v", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if pin, err := pinOf(fd); pin != PinLive || err != nil {
+		t.Fatalf("this process's netns: %v %v, want live", pin, err)
+	}
+	if _, err := pinOf(-1); err == nil {
+		t.Fatal("a bad fd must fail")
 	}
 }
