@@ -231,6 +231,9 @@ func escapeOwner(s string) string {
 	return b.String()
 }
 
+// sessionTagValueRe is what AWS takes in a session tag's value.
+var sessionTagValueRe = regexp.MustCompile(`^[\p{L}\p{Z}\p{N}_.:/=+\-@]*$`)
+
 // Claims is the token's claim set (D1.4).
 type Claims struct {
 	Issuer    string `json:"iss"`
@@ -243,7 +246,25 @@ type Claims struct {
 	Sandbox   string `json:"sandbox"`
 	Team      string `json:"team,omitempty"`
 	Role      string `json:"role"`
+	// AWSTags are AWS session tags (the nested claim format AWS STS reads
+	// in AssumeRoleWithWebIdentity). Only a confidential guest's token
+	// carries them (eng review D13): the sandbox's ID, which a key policy
+	// compares with the KMS encryption context, so one sandbox cannot open
+	// another's secret. A role that takes them must allow sts:TagSession,
+	// so no other token carries any: today's trust policies stay as they
+	// are.
+	AWSTags *AWSSessionTags `json:"https://aws.amazon.com/tags,omitempty"`
 }
+
+// AWSSessionTags is the https://aws.amazon.com/tags claim: each tag's value
+// is a one-element list, as AWS's own example writes it.
+type AWSSessionTags struct {
+	PrincipalTags map[string][]string `json:"principal_tags"`
+}
+
+// SessionTagSandbox is the session tag a confidential guest's token carries
+// with its sandbox's ID: a key policy reads it as ${aws:PrincipalTag/sandbox}.
+const SessionTagSandbox = "sandbox"
 
 // Token is a signed token and what the audit record names (D1.10). Raw is
 // the bearer credential: it goes to toolboxd and nowhere else.
@@ -272,6 +293,9 @@ type IssueRequest struct {
 	Now       time.Time
 	// Rand is the jti source; nil is crypto/rand.
 	Rand io.Reader
+	// SandboxSessionTag adds the sandbox's ID as an AWS session tag
+	// (SessionTagSandbox): set for a confidential guest's token only.
+	SandboxSessionTag bool
 }
 
 // Issue signs a token for one sandbox.
@@ -309,6 +333,15 @@ func (s Signer) Issue(req IssueRequest) (Token, error) {
 		Sandbox:   req.SandboxID,
 		Team:      team,
 		Role:      req.RoleTag,
+	}
+	if req.SandboxSessionTag {
+		// A session tag value takes at most 256 characters of letters,
+		// digits, spaces and _ . : / = + - @; a sandbox ID is far inside
+		// that.
+		if len(req.SandboxID) > 256 || !sessionTagValueRe.MatchString(req.SandboxID) {
+			return Token{}, fmt.Errorf("%w: sandbox %q cannot be an AWS session tag", ErrInvalid, req.SandboxID)
+		}
+		claims.AWSTags = &AWSSessionTags{PrincipalTags: map[string][]string{SessionTagSandbox: {req.SandboxID}}}
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {

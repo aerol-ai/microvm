@@ -29,15 +29,21 @@ import (
 // warm pool does; its vsock CID and MAC stay the snapshot's, which the
 // point-to-point TAP link lets two VMs share, as warm-pool clones of one
 // template do.
+//
+// A confidential Nitro sandbox moves by its disk only (nitro_move.go): its
+// stopped folder holds no memory, just the manifest and the encrypted disk.
 
 // errSandboxRunning: a running VM's snapshot folder is not a whole snapshot.
 var errSandboxRunning = errors.New("the sandbox is running: stop it before moving it")
 
 // sandboxMoveFiles lists a snapshot folder's files in the order a move
 // sends them: the manifest first, so the target checks it before it reads
-// gigabytes.
+// gigabytes. A Nitro stop's folder (Cold) has no memory and no state.
 func sandboxMoveFiles(m *sandboxSnapshotManifest) []string {
 	files := []string{sandboxSnapshotManifestName, sandboxSnapshotStateFileName, sandboxSnapshotMemoryFileName, sandboxSnapshotRootfsFileName}
+	if m.Cold {
+		files = []string{sandboxSnapshotManifestName, sandboxSnapshotRootfsFileName}
+	}
 	if m.HasOverlay {
 		files = append(files, sandboxSnapshotOverlayFileName)
 	}
@@ -50,7 +56,7 @@ func (d *Driver) ExportSandboxSnapshot(ctx context.Context, sandboxID string, w 
 	if err := validateSandboxID(sandboxID); err != nil {
 		return fmt.Errorf("firecracker runtime: export %s: %w", sandboxID, err)
 	}
-	if d.nitro() {
+	if d.nitro() && !d.confidential() {
 		return errNitroUnsupported("move with its memory")
 	}
 	d.mu.Lock()
@@ -61,6 +67,9 @@ func (d *Driver) ExportSandboxSnapshot(ctx context.Context, sandboxID string, w 
 	}
 	manifest, err := d.readSandboxSnapshotManifest(sandboxID)
 	if err != nil {
+		return fmt.Errorf("firecracker runtime: export %s: %w", sandboxID, err)
+	}
+	if err := d.moveManifestRefusal(sandboxID, manifest); err != nil {
 		return fmt.Errorf("firecracker runtime: export %s: %w", sandboxID, err)
 	}
 	dir := d.sandboxSnapshotDir(sandboxID)
@@ -182,12 +191,13 @@ func readSparseTable(r io.Reader, size, entry int64) ([]byteRange, error) {
 // here, so StartWithIdentity restores it. It checks the manifest names the
 // sandbox and the memory and state match their checksum before anything is
 // in place; a failed import leaves nothing behind. A sandbox running here is
-// refused.
+// refused. A confidential Nitro sandbox's disk is refused, as soon as its
+// manifest arrives, by a node that could not start it (moveManifestRefusal).
 func (d *Driver) ImportSandboxSnapshot(ctx context.Context, sandboxID string, r io.Reader) error {
 	if err := validateSandboxID(sandboxID); err != nil {
 		return fmt.Errorf("firecracker runtime: import %s: %w", sandboxID, err)
 	}
-	if d.nitro() {
+	if d.nitro() && !d.confidential() {
 		return errNitroUnsupported("move with its memory")
 	}
 	if d.pool == nil {
@@ -242,6 +252,11 @@ func (d *Driver) ImportSandboxSnapshot(ctx context.Context, sandboxID string, r 
 		got[h.Name] = true
 		if h.Name == sandboxSnapshotManifestName {
 			if manifest, err = readMoveManifest(path, sandboxID); err != nil {
+				return fmt.Errorf("firecracker runtime: import %s: %w", sandboxID, err)
+			}
+			// Refused before the disk comes over: a node that could not
+			// start the sandbox never takes it.
+			if err := d.moveManifestRefusal(sandboxID, manifest); err != nil {
 				return fmt.Errorf("firecracker runtime: import %s: %w", sandboxID, err)
 			}
 			// Refused before the memory comes over: the sandbox stays where

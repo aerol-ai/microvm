@@ -174,6 +174,21 @@ func TestWireKubepod(t *testing.T) {
 		}
 	})
 
+	t.Run("the worker's zone pins its sandbox pods (M4 PR 10)", func(t *testing.T) {
+		got := withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
+		cfg := podModeConfig(t)
+		cfg.NodeLabels = map[string]string{models.PlacementZoneLabel: "eu-west-1b", "aerolvm.io/pool": "general"}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		if _, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg), nil); err != nil || got.Zone != "eu-west-1b" {
+			t.Fatalf("wireKubepod = %v, zone %q; want eu-west-1b", err, got.Zone)
+		}
+		cfg.NodeLabels = nil
+		if _, err := wireKubepod(ctx, cfg, logger, newTestServiceForWiring(t, cfg), nil); err != nil || got.Zone != "" {
+			t.Fatalf("no zone: %v, zone %q", err, got.Zone)
+		}
+	})
+
 	t.Run("sandbox pods: where they run and the toolbox image", func(t *testing.T) {
 		got := withSeams(t, func() (*kubepod.Client, error) { return fakeKubeAPI(t), nil })
 		cfg := podModeConfig(t)

@@ -14,6 +14,10 @@
 #   spb.sh --dry-run                          print the cost and every AWS call; make none
 #   spb.sh --i-have-owner-approval            run it (real AWS money: the owner says yes first)
 #   options: --run <name>  --ceiling <dollars, default 3>
+#   M2_SPB_GUEST_DIR=<dir> M2_SPB_STEPS=sandboxd-kms spb.sh --i-have-owner-approval
+#                                             the KMS check alone (its AWS pieces below)
+#   M2_SPB_GUEST_DIR=<dir> M2_SPB_STEPS=kms-ecdh-spike spb.sh --i-have-owner-approval
+#                                             the sealed env spike alone (spb_ecdh.py)
 #
 # No SSH and no inbound rule. The machine's first boot (spb-userdata.sh)
 # fetches the commit's source and this kit from S3, checks both, reserves
@@ -28,18 +32,36 @@
 # M2_SPB_TYPE (m7i.xlarge), M2_SPB_POOL (6G@0: 20 VMs of 256 MiB fit after
 # the slot donations), M2_SPB_STEPS ("step1 step2 step3a step3b step4
 # parked"; step5, step6, probe-*, kernel-direct, kernel-confidential,
-# eif-attest, eif-negative, sandboxd and sandboxd-confidential too;
-# sandboxd runs AerolVM's own sandboxd on the Nitro backend, plan §4.3,
-# and sandboxd-confidential runs it in confidential mode, every VM booting
-# the measured guest, plan §5.4), M2_PRICE_<TYPE>, and
+# eif-attest, eif-negative, sandboxd, sandboxd-confidential,
+# sandboxd-kms and kms-ecdh-spike too; sandboxd runs AerolVM's own sandboxd on the Nitro
+# backend, plan §4.3, sandboxd-confidential runs it in confidential mode,
+# every VM booting the measured guest, plan §5.4, and sandboxd-kms runs it
+# in confidential mode with a KMS key of the run's own, sealed guests that
+# stop and start, spb_kms.py), M2_PRICE_<TYPE>, and
 # M2_SPB_GUEST_DIR: AerolVM's guest files, the kernel from
 # packaging/guest-kernel and the EIF from packaging/guest-initrd, as a
 # release ships them or as the "Nitro guest" workflow hands them over
 # (gh run download <run> -n dist-nitro-guest-kernel -n dist-nitro-guest-image
-# -D <dir>). The kernel-*, eif-* and sandboxd-confidential steps need it;
-# with it, sandboxd boots that kernel too. They are checked here with the commit's own build.sh
-# --verify against its pins before anything is paid for, staged through
-# S3, and checked again on the machine.
+# -D <dir>). The kernel-*, eif-*, sandboxd-confidential, sandboxd-kms and
+# kms-ecdh-spike steps need it; with it, sandboxd boots that kernel too. They are checked
+# here with the commit's own build.sh --verify against its pins before
+# anything is paid for, staged through S3, and checked again on the machine.
+# sandboxd-kms makes AWS pieces of its own, after the approval and before
+# the kit is staged (spb_kms_aws.py up; the kit then carries their kms.env):
+# a bucket aerol-itest-issuer-<run> whose .well-known/* anyone may read
+# (sandboxd's OIDC issuer documents, for AWS STS), an IAM OIDC provider for
+# it, a role aerol-itest-kms-<run> only that issuer's kms tokens assume, and
+# a KMS key (alias/aerol-itest-kms-<run>) whose policy pins the measured
+# guest's PCR0, the sealed profile's PCR17 and the run's PCR19. On any exit,
+# after the machine is gone, spb_kms_aws.py down removes them all and
+# schedules the key's deletion (7 days, AWS's minimum; about $0.25 at most).
+# kms-ecdh-spike (spb_ecdh.py, the sealed env spike) makes the same issuer,
+# provider and role, and in place of the disk key two keys of its own
+# (spb_kms_aws.py --keys ecdh-spike: an ECC_NIST_P256 key-agreement key and
+# an RSA_3072 key, each pinned to the spike guest's PCR16); one guest of
+# AerolVM's kernel then asks KMS DeriveSharedSecret with a Recipient. Both
+# keys' deletion is scheduled the same way (at most about $0.50). It needs
+# M2_SPB_GUEST_DIR (the kernel), and runs apart from sandboxd-kms.
 # Results: integration-tests/k8s/.state/<run>/ (report.txt, spb.txt,
 # spb-results.tgz). Go (plan §4.2): steps 1-4 pass and a cold create is
 # under 2 s end to end; with other steps asked, each asked step passes.
@@ -51,7 +73,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$here/lib.sh"
 
-usage() { sed -n '2,46p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo pipefail$/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 
 run="m2-spb-$(date -u +%m%d%H%M)"
 ceiling=3
@@ -63,14 +85,36 @@ steps="${M2_SPB_STEPS:-step1 step2 step3a step3b step4 parked}"
 [[ "$pool" =~ ^[0-9]+[GM](@[0-9]+)?(,[0-9]+[GM](@[0-9]+)?)*$ ]] || { echo "M2_SPB_POOL looks wrong: $pool" >&2; exit 2; }
 guest_dir="${M2_SPB_GUEST_DIR:-}"
 needs_guest=""
+kms=0
+# The KMS keys the run makes (spb_kms_aws.py --keys): sandboxd-kms's disk
+# key, or kms-ecdh-spike's two.
+kms_keys=""
+kms_step=""
 for s in $steps; do
   case "$s" in step1 | step2 | step3a | step3b | step4 | step5 | step6 | parked | sandboxd | probe-pci-off | probe-dirty-pages | probe-min-mem | probe-pause) ;;
     kernel-direct | kernel-confidential | eif-attest | eif-negative | sandboxd-confidential) needs_guest="$s" ;;
+    sandboxd-kms | kms-ecdh-spike)
+      # Each publishes a signing key of its own at the run's one issuer, so
+      # one run holds one of them.
+      if [[ -n "$kms_step" && "$kms_step" != "$s" ]]; then
+        echo "$kms_step and $s each publish their own issuer key: run them in separate runs" >&2
+        exit 2
+      fi
+      needs_guest="$s" kms=1 kms_step="$s"
+      if [[ "$s" == sandboxd-kms ]]; then kms_keys=disk; else kms_keys=ecdh-spike; fi
+      ;;
     *) echo "unknown step \"$s\" in M2_SPB_STEPS" >&2; exit 2 ;;
   esac
 done
 if [[ -n "$needs_guest" && -z "$guest_dir" ]]; then
   echo "step $needs_guest boots AerolVM's guest files: set M2_SPB_GUEST_DIR (see --help)" >&2
+  exit 2
+fi
+# spb_kms_aws.py runs as "$M2_PY -I", which skips the user site: a boto3
+# installed with pip --user is not there (run m2-kms-1203a). Check before
+# any AWS call. A dry run imports no boto3.
+if [[ "$kms" == 1 && "$dry" != 1 ]] && ! "$M2_PY" -I -c 'import boto3' >/dev/null 2>&1; then
+  echo "$kms_step needs boto3, and \"$M2_PY -I -c 'import boto3'\" fails (-I skips the user site): set AEROL_PYTHON to a Python that has boto3 itself, such as a venv's python" >&2
   exit 2
 fi
 ttl=120 plan=45 disk=30
@@ -107,12 +151,41 @@ trap m2_finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+# sandboxd-kms's AWS pieces (spb_kms_aws.py): made here, after the
+# approval and before the kit is staged, since the kit carries their
+# kms.env; removed by m2_finish (m2_extra_cleanup) on every exit, after the
+# machine is gone, even when up stopped half way.
+kms_up=0
+kms_tar=()
+kms_aws() { # <up|down> [args]: spb_kms_aws.py, its lines in the report
+  local out rc=0 d=() l
+  [[ "$dry" == 1 ]] && d=(--dry-run)
+  out="$("$M2_PY" -I "$here/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$run" --region "$M2_REGION" --keys "$kms_keys" "${@:2}" 2>&1)" || rc=$?
+  while IFS= read -r l; do [[ -z "$l" ]] || m2_out "$l"; done <<<"$out"
+  return "$rc"
+}
+m2_extra_cleanup() {
+  [[ "$kms_up" == 1 ]] || return 0
+  say "$kms_step: removing the run's AWS test pieces (key deletion waits 7 days)"
+  kms_aws down && return 0
+  say "$kms_step: AWS test pieces may be LEFT: $M2_PY $here/spb_kms_aws.py down --run $run --region $M2_REGION --keys $kms_keys"
+  return 1
+}
+if [[ "$kms" == 1 ]]; then
+  mkdir -p "$sd/kms"
+  chmod 700 "$sd/kms"
+  kms_up=1
+  kms_aws up --pcrs "$guest_i/nitro-guest_x86_64.pcrs.json" --out "$sd/kms/kms.env" ||
+    { say "$kms_step: spb_kms_aws.py up failed (above); nothing was launched"; exit 1; }
+  kms_tar=(-C "$sd/kms" kms.env)
+fi
 m2_bucket="aerol-itest-artifacts-$(m2_account)"
 m2_stage_src "$sha"
 src_sum="$M2_SUM"
 src_url="$(m2_get_url "$M2_KEY")"
 m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py \
-  spb_guest.py spb-attest-init.sh spb_confidential.py
+  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_ecdh.py kms-ecdh-spike.go spb-ecdh-init.sh \
+  ${kms_tar[@]+"${kms_tar[@]}"}
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"
 guest_url=none guest_sum=none

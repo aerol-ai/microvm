@@ -485,3 +485,46 @@ func TestKeyRecordCheckPrivate(t *testing.T) {
 		t.Fatalf("an unreadable public key: %v", err)
 	}
 }
+
+// A confidential guest's token carries its sandbox as an AWS session tag
+// (eng review D13), in the nested claim format AWS STS reads; no other
+// token carries the claim, so existing trust policies need no
+// sts:TagSession.
+func TestIssueSandboxSessionTag(t *testing.T) {
+	k := keys(t, 1)
+	now := time.Unix(1_800_000_000, 0)
+	rec := record(t, k[0], now)
+	signer := Signer{KeyID: rec.ID, Key: k[0]}
+	req := IssueRequest{Issuer: "https://api.example.com", OwnerRef: "team:payments", SandboxID: "sb-7Kq_x",
+		RoleTag: "deploy", Audience: DefaultAudience, Now: now}
+	plain, err := signer.Issue(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := func(raw string) string {
+		_, rest, _ := strings.Cut(raw, ".")
+		body, _, _ := strings.Cut(rest, ".")
+		b, _ := base64.RawURLEncoding.DecodeString(body)
+		return string(b)
+	}
+	if strings.Contains(payload(plain.Raw), "aws.amazon.com/tags") || plain.Claims.AWSTags != nil {
+		t.Fatalf("a token without the tag carries the claim: %s", payload(plain.Raw))
+	}
+	req.SandboxSessionTag = true
+	tagged, err := signer.Issue(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(payload(tagged.Raw), `"https://aws.amazon.com/tags":{"principal_tags":{"sandbox":["sb-7Kq_x"]}}`) {
+		t.Fatalf("payload = %s", payload(tagged.Raw))
+	}
+	jwks, _ := JWKS([]KeyRecord{rec})
+	got, err := Verify(tagged.Raw, jwks, now)
+	if err != nil || got.AWSTags == nil || got.AWSTags.PrincipalTags[SessionTagSandbox][0] != "sb-7Kq_x" {
+		t.Fatalf("Verify = %+v, %v", got, err)
+	}
+	req.SandboxID = "sb#1"
+	if _, err := signer.Issue(req); !errors.Is(err, ErrInvalid) {
+		t.Errorf("a sandbox ID AWS refuses as a tag = %v", err)
+	}
+}
