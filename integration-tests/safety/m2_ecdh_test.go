@@ -312,6 +312,10 @@ func TestM2SPBDryRunECDHSpike(t *testing.T) {
 		t.Fatalf("spb.sh --dry-run: exit %d, aws calls %q\n%s", code, calls, out)
 	}
 	checkECDHUpCalls(t, out, ecdhRun)
+	// The gate counts both keys' 7 days pending deletion.
+	if !strings.Contains(out, "; kms-keys $0.50); ceiling") {
+		t.Errorf("the COST line does not count the spike's two keys\n%s", out)
+	}
 	sd := filepath.Join(state, ecdhRun)
 	checkECDHEnv(t, filepath.Join(sd, "kms", "kms.env"), ecdhRun)
 	order := []string{"COST planned", "dry-run: kms.encrypt", "--key builds/spike-m2/" + ecdhRun + "/kit.tgz", "ec2.run_instances(",
