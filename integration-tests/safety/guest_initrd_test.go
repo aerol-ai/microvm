@@ -782,7 +782,7 @@ func TestGuestPCRDocs(t *testing.T) {
 		// and sandbox, each with the text a verifier rebuilds.
 		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
 			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
-			"aerolvm-image/2 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
+			"aerolvm-image/3 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}
@@ -888,6 +888,18 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
 			t.Errorf("the init's %s = %q, the driver's %s = %q", initName, init[initName], drvName, drv[drvName])
+		}
+	}
+	// The program's measure (PCR16 cmd=): the init (stdlib only) keeps a
+	// copy of pkg/confidential's encoding; both pass the same vectors
+	// (pkg/confidential/testdata/command_vectors.json).
+	initCmd := goConsts(t, filepath.Join(initDir, "command.go"))
+	confCmd := goConsts(t, filepath.Join(root, "pkg", "confidential", "command.go"))
+	for initName, confName := range map[string]string{
+		"commandImage": "CommandImage", "commandDomain": "CommandDomain",
+	} {
+		if initCmd[initName] == "" || initCmd[initName] != confCmd[confName] {
+			t.Errorf("the init's %s = %q, pkg/confidential's %s = %q", initName, initCmd[initName], confName, confCmd[confName])
 		}
 	}
 	// The image drive's entries: pkg/oci writes them, the init reads them.

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -586,9 +587,27 @@ func TestExec(t *testing.T) {
 		return syscall.ENOENT
 	})
 	agent := tempFile(t)
-	if err := (&linuxSystem{}).exec(agent, []string{"x"}, []string{"A=1"}); !errors.Is(err, syscall.ENOENT) ||
-		gotFD != agent.Fd() || strings.Join(got, " ") != "x A=1" {
-		t.Fatalf("exec = %v with fd %d, %v", err, gotFD, got)
+	var dirs []string
+	swap(t, &sysChdir, func(dir string) error { dirs = append(dirs, "cd "+dir); return nil })
+	swap(t, &sysMkdirAll, func(dir string, perm os.FileMode) error {
+		dirs = append(dirs, fmt.Sprintf("mkdir %s %o", dir, perm))
+		return nil
+	})
+	if err := (&linuxSystem{}).exec(agent, []string{"x"}, []string{"A=1"}, ""); !errors.Is(err, syscall.ENOENT) ||
+		gotFD != agent.Fd() || strings.Join(got, " ") != "x A=1" || dirs != nil {
+		t.Fatalf("exec = %v with fd %d, %v (folders %v)", err, gotFD, got, dirs)
+	}
+	// The image's WorkingDir: made if missing, as Docker does, then the
+	// agent's folder.
+	if err := (&linuxSystem{}).exec(agent, []string{"x"}, nil, "/srv/app"); !errors.Is(err, syscall.ENOENT) ||
+		strings.Join(dirs, ", ") != "mkdir /srv/app 755, cd /srv/app" {
+		t.Fatalf("exec in a folder = %v (%v)", err, dirs)
+	}
+	got = nil
+	swap(t, &sysChdir, func(string) error { return syscall.ENOTDIR })
+	if err := (&linuxSystem{}).exec(agent, []string{"x"}, nil, "/srv/app"); !errors.Is(err, syscall.ENOTDIR) ||
+		!strings.Contains(err.Error(), "the image's working folder /srv/app") || got != nil {
+		t.Fatalf("exec with a folder it cannot enter = %v (ran %v)", err, got)
 	}
 }
 
