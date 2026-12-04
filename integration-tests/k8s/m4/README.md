@@ -152,14 +152,18 @@ Settings (each is checked before anything runs):
 
 ## Not proven yet
 
-This kit has not run on AWS yet. These parts are new and may need a fix on
-the first run:
+This kit has run on AWS once (m4p-1205a), up to its `nodes` step. These
+parts are new and may need a fix on the next run:
 
 - The Auto Mode Terraform (`terraform/main.tf`, `auto_mode`): the node
   role's access entry, Auto Mode with no built-in node pools, and the
   cluster role's custom-tags policy, which lets EKS put the run's own tags
   on the machines and volumes it makes. `nodes` stops the run within 8
-  minutes if no tagged machine comes up.
+  minutes if no tagged machine comes up. In m4p-1205a the first machine
+  came up with the run's tags. `nodes` reads the machine's instance ID
+  from its node's `spec.providerID` and asks EC2 about that instance:
+  Auto Mode's machines are EC2 managed instances, and EC2 leaves them out
+  of describe calls that filter by tag.
 - Whether the run's own NodePool can start machines for the
   `isolated-sandbox` RuntimeClass, and whether a NodePool with these
   machine types is accepted for it. `nodes` checks that the RuntimeClass

@@ -235,24 +235,88 @@ spec:
       command: [sleep, "3600"]
       resources: { requests: { cpu: 100m, memory: 64Mi } }
 YAML
-  local up=0
-  wait_until 480 "a machine of NodePool aerolvm Ready, tagged aerol:run=$name" tagged_machine_ready && up=1
+  local up=0 region
+  region="$(tfout region)"
+  wait_until 480 "a machine of NodePool aerolvm Ready, tagged aerol:run=$name" tagged_machine_ready "$region" && up=1
   k -n default delete pod m4-first-machine --ignore-not-found --wait=false >/dev/null || true
   if [[ "$up" != 1 ]]; then
-    say "nodes: no machine of NodePool aerolvm came up tagged with the run in 8 minutes; the NodeClaims in the diagnostics say why"
+    say "nodes: no machine of NodePool aerolvm came up tagged with the run in 8 minutes; the last try above and the NodeClaims in the diagnostics say why"
     m4_diag nodes
     return 1
   fi
   say "nodes: NodePool aerolvm ($types, at most $max_cpu CPUs), network policy on; RuntimeClass $class; a tagged machine Ready"
 }
-# tagged_machine_ready: a node of the NodePool is Ready, and AWS shows a
-# running machine with both the run's tag and EKS's cluster tag.
+# tagged_machine_ready <region>: a node of the NodePool is Ready, and its
+# machine runs with the run's tag and EKS's cluster tag. The machine is
+# found by the instance ID in the node's spec.providerID, never by a tag
+# filter. Auto Mode's machines are EC2 managed instances, and EC2 leaves
+# those out of filtered and listed describe calls by default: the filter
+# found nothing for 8 minutes while the machine was up and tagged (live
+# run m4p-1205a). A call that names the instance ID always gets it. Why a
+# try fails goes to stderr, which wait_until keeps.
 tagged_machine_ready() {
-  kr get nodes -l karpenter.sh/nodepool=aerolvm \
-    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | grep -qx True &&
-    [[ -n "$(aws ec2 describe-instances --region us-east-1 --filters "Name=tag:aerol:run,Values=$name" \
-      "Name=tag:eks:eks-cluster-name,Values=$name" Name=instance-state-name,Values=running \
-      --query 'Reservations[].Instances[].InstanceId' --output text)" ]]
+  local ids id
+  ids="$(kr get nodes -l karpenter.sh/nodepool=aerolvm -o json | ready_instance_ids)" || return 1
+  for id in $ids; do
+    aws ec2 describe-instances --region "$1" --instance-ids "$id" --output json | machine_tagged "$id" "$name" && return 0
+  done
+  return 1
+}
+# ready_instance_ids: a node list (kubectl get nodes -o json) on stdin; out,
+# the EC2 instance ID of each Ready node, from its spec.providerID
+# (aws:///<zone>/i-...). With none, it says why on stderr and fails.
+ready_instance_ids() {
+  python3 -I -c '
+import json, re, sys
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit("kubectl gave no node list")
+ids, why = [], []
+for n in json.loads(raw).get("items") or []:
+    node = (n.get("metadata") or {}).get("name", "?")
+    conds = (n.get("status") or {}).get("conditions") or []
+    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+        why.append("node %s is not Ready" % node)
+        continue
+    pid = (n.get("spec") or {}).get("providerID") or ""
+    m = re.fullmatch(r"aws:///[^/]+/(i-[0-9a-f]+)", pid)
+    if not m:
+        why.append("node %s has no EC2 instance in spec.providerID (%r)" % (node, pid))
+        continue
+    ids.append(m.group(1))
+if not ids:
+    sys.exit("no Ready node of the NodePool with an EC2 instance: " + ("; ".join(why) or "no node yet"))
+print("\n".join(ids))
+'
+}
+# machine_tagged <instance id> <run name>: a describe-instances answer
+# (JSON) on stdin. It passes when that instance is running and its tags
+# aerol:run and eks:eks-cluster-name both name the run; else it says which
+# is wrong on stderr.
+machine_tagged() {
+  python3 -I -c '
+import json, sys
+want, run = sys.argv[1], sys.argv[2]
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit("instance %s: AWS gave no answer" % want)
+found = [i for r in json.loads(raw).get("Reservations") or [] for i in r.get("Instances") or [] if i.get("InstanceId") == want]
+if not found:
+    sys.exit("instance %s: not in the answer" % want)
+inst = found[0]
+tags = {t.get("Key"): t.get("Value") for t in inst.get("Tags") or []}
+why = []
+state = (inst.get("State") or {}).get("Name")
+if state != "running":
+    why.append("is %s, not running" % state)
+for k in ("aerol:run", "eks:eks-cluster-name"):
+    if k not in tags:
+        why.append("has no tag %s" % k)
+    elif tags[k] != run:
+        why.append("has tag %s=%s, not %s" % (k, tags[k], run))
+if why:
+    sys.exit("instance %s " % want + "; ".join(why))
+' "$1" "$2"
 }
 
 # ecr_secret <registry host>: the ecr-push Secret (a docker config.json for

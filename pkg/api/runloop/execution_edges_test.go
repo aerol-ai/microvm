@@ -139,9 +139,13 @@ func TestUnsubmittedExecutionIsLostAfterTheGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectStatus(t, env.do(t, http.MethodGet, "/"+devbox.ID+"/executions/"+empty.id(), nil, nil), http.StatusOK)
-	waitFor(t, "the empty session to be fenced and the row settled", func() bool {
+	// The watcher writes the lost outcome before it unregisters, and a read
+	// asks the live watcher before the ledger, so wait for both: until the
+	// watcher is gone a read still answers "running".
+	waitFor(t, "the empty session to be fenced, the row settled and the watcher gone", func() bool {
 		outcome, owed, ok := env.h.ledgerOutcome(ctx, devbox.ID, empty)
-		return ok && !owed && outcome.Lost && env.toolbox.sessionCount() == 0
+		return ok && !owed && outcome.Lost && env.toolbox.sessionCount() == 0 &&
+			!watcherAlive(env.h.execs, resultKey(devbox.ID, empty.id()))
 	})
 	rr := env.do(t, http.MethodGet, "/"+devbox.ID+"/executions/"+empty.id(), nil, nil)
 	expectStatus(t, rr, http.StatusNotFound)
