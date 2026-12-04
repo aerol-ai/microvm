@@ -4174,6 +4174,8 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if err != nil {
 		return nil, err
 	}
+	// Read before anything below changes the row in memory.
+	failStatus := s.failedStartStatus(sandbox)
 	// A row a move release fenced, which this process never saw (it
 	// restarted since): refused like any fenced sandbox until the fence in
 	// the row lapses (R11), and after that started only once the leader
@@ -4322,7 +4324,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 				s.invalidateWarm(id)
 				return nil, err
 			}
-			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 			s.invalidateWarm(id)
 			return nil, err
 		}
@@ -4353,7 +4355,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		kmsGate.undo()
 		_ = s.mounts.UnmountAll(id)
 		releaseAdmission()
-		_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 		return nil, err
 	}
 	// Put the stored egress policy back before the start reports success or
@@ -4386,7 +4388,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			_ = rt.Stop(ctx, s.runtimeRef(sandbox))
 			_ = s.mounts.UnmountAll(id)
 			releaseAdmission()
-			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 			return nil, err
 		}
 	} else if err := egressUnsupportedOnStart(sandbox); err != nil {
@@ -7340,7 +7342,9 @@ func (s *Service) Reconcile(ctx context.Context) error {
 					continue
 				}
 			}
-			if s.isFirecrackerSandbox(sandbox) && sandbox.Status == models.SandboxStatusStopped {
+			// A Firecracker sandbox with no VM is not gone while its kept
+			// disk is its state (start_failure.go).
+			if s.isFirecrackerSandbox(sandbox) && reconcileKeepsUnlistedFirecracker(sandbox) {
 				if s.admitter != nil {
 					s.admitter.Release(sandbox.ID)
 				}

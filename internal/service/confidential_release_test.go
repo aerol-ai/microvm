@@ -541,6 +541,68 @@ func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 	_ = wk
 }
 
+// A mixed node (a server that also runs sandboxes) releases to its own
+// confidential sandbox's guest, before and after servers sign. Once they
+// sign, it asks itself as the owner node, so the owner check still holds:
+// a sandbox another node owns gets no nonce and no release from it. In the
+// live moves run m2-mv-12041724 the target was such a node, and every
+// start of the moved sandbox failed with "only the sandbox's owner node may
+// ask for its tokens".
+func TestReleaseGuestTokenOnAMixedNode(t *testing.T) {
+	h, _, srv, _ := identityPair(t)
+	f := newReleaseFixture(t)
+	f.on(h.svc)
+	ctx := secrets.ContextWithIncarnationID(context.Background(), "inc-1")
+	h.allow(t, "acme", "deploy", "runner")
+	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	release := func(id string) (map[string]any, error) {
+		t.Helper()
+		nonce, err := h.svc.GuestReleaseNonce(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("nonce: %w", err)
+		}
+		rel, err := h.svc.ReleaseGuestToken(ctx, id, nonce, f.doc(id, "team:acme", nonce, nil))
+		if err != nil {
+			return nil, fmt.Errorf("release: %w", err)
+		}
+		return f.tokenClaims(rel.Sealed), nil
+	}
+
+	// Before servers sign: the node is its own server, for its create.
+	done := h.svc.beginGuestRelease(f.expect("sb-conf", "team:acme"))
+	if claims, err := release("sb-conf"); err != nil || claims["sandbox"] != "sb-conf" {
+		t.Fatalf("before servers sign: %v, %v", claims, err)
+	}
+	done()
+
+	turnOnServerSigning(t, h.svc, time.Now())
+	if err := h.svc.UpkeepServerIdentityKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	own := confidentialPlacement(f.image)
+	own.OwnerNodeID = "srv-1"
+	srv.placements["sb-c"] = own
+	if claims, err := release("sb-c"); err != nil || claims["sandbox"] != "sb-c" {
+		t.Fatalf("its own sandbox once servers sign: %v, %v", claims, err)
+	}
+
+	// Another node's sandbox: refused at the nonce, and at the release
+	// with a nonce made while this node still owned it.
+	nonce, err := h.svc.GuestReleaseNonce(ctx, "sb-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.placements["sb-c"] = confidentialPlacement(f.image) // wkr-1's
+	if _, err := h.svc.GuestReleaseNonce(ctx, "sb-c"); !errors.Is(err, ErrSignNotOwner) {
+		t.Fatalf("a nonce for another node's sandbox = %v", err)
+	}
+	if _, err := h.svc.ReleaseGuestToken(ctx, "sb-c", nonce, f.doc("sb-c", "team:acme", nonce, nil)); !errors.Is(err, ErrSignNotOwner) {
+		t.Fatalf("a release for another node's sandbox = %v", err)
+	}
+}
+
 // confidentialPlacement is a placement a server recorded as confidential,
 // with image, for wkr-1 in its lifetime inc-1.
 func confidentialPlacement(image string) cluster.Placement {

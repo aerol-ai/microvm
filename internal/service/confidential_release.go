@@ -506,18 +506,37 @@ func (s *Service) releaseIncarnation(ctx context.Context, sandboxID string) stri
 	return id
 }
 
+// releaseRoute is where this node's own guests' releases go. Once servers
+// sign, a worker's go through its agent to a server (agent set), and a
+// server's (a mixed node's) stay in this process with peer set to this
+// node: releaseExpectation then checks that the placement names it as the
+// owner, as it does for a worker that asks, so a server releases only for
+// the sandboxes it runs. Before servers sign, every node is its own server
+// and names no peer (the create in flight, or the row).
+func (s *Service) releaseRoute() (agent guestReleaseCluster, peer string) {
+	c := s.Cluster()
+	if c == nil || !s.currentSigningMode().on {
+		return nil, ""
+	}
+	if a, ok := c.(guestReleaseCluster); ok {
+		return a, ""
+	}
+	return nil, c.SelfNodeID()
+}
+
 // GuestReleaseNonce gets a nonce for sandboxID's guest: from a server once
-// servers sign, else from this node.
+// servers sign (this one, on a server), else from this node.
 func (s *Service) GuestReleaseNonce(ctx context.Context, sandboxID string) ([]byte, error) {
 	req := cluster.GuestReleaseNonceRequest{SandboxID: sandboxID, IncarnationID: s.releaseIncarnation(ctx, sandboxID)}
-	if agent, ok := s.Cluster().(guestReleaseCluster); ok && s.currentSigningMode().on {
+	agent, peer := s.releaseRoute()
+	if agent != nil {
 		resp, err := agent.GuestReleaseNonce(ctx, req)
 		if err != nil {
 			return nil, fmt.Errorf("a server made no nonce: %w", err)
 		}
 		return resp.Nonce, nil
 	}
-	resp, err := s.GuestReleaseNonceFor(ctx, "", false, req)
+	resp, err := s.GuestReleaseNonceFor(ctx, peer, false, req)
 	return resp.Nonce, err
 }
 
@@ -527,13 +546,13 @@ func (s *Service) ReleaseGuestToken(ctx context.Context, sandboxID string, nonce
 	req := cluster.GuestReleaseRequest{SandboxID: sandboxID, IncarnationID: s.releaseIncarnation(ctx, sandboxID), Nonce: nonce, Document: nsmAnswer}
 	var resp cluster.GuestReleaseResponse
 	var err error
-	if agent, ok := s.Cluster().(guestReleaseCluster); ok && s.currentSigningMode().on {
+	if agent, peer := s.releaseRoute(); agent != nil {
 		resp, err = agent.ReleaseGuestToken(ctx, req)
 		if errors.Is(err, cluster.ErrIdentityRoleGone) {
 			err = errIdentityRoleRemoved
 		}
 	} else {
-		resp, err = s.ReleaseGuestTokenFor(ctx, "", false, req)
+		resp, err = s.ReleaseGuestTokenFor(ctx, peer, false, req)
 	}
 	if err != nil {
 		return runtime.GuestRelease{}, err

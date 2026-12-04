@@ -185,8 +185,9 @@ func (s *Service) loadMovedIn(ctx context.Context, id string) (rec movedInRecord
 }
 
 // awaitingMovedStart reports whether sb is a Firecracker row a move
-// imported here that has not started yet: stopped as moved in, or in error
-// after a start that failed (it keeps the reason).
+// imported here that has not started yet: stopped as moved in (a start
+// that failed leaves it so, start_failure.go), or in error, as an older
+// build left it after a start that failed (the reason is kept).
 func awaitingMovedStart(sb *models.Sandbox) bool {
 	return sb != nil && sb.StatusReason == statusReasonMovedIn &&
 		(sb.Status == models.SandboxStatusStopped || sb.Status == models.SandboxStatusError)

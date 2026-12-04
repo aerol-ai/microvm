@@ -863,7 +863,9 @@ func TestMoveInCheckGivesUp(t *testing.T) {
 			t.Fatalf("a start that kept failing was not given up: %v", err)
 		}
 		sb, err := dst.store.Get(ctx, "sb-vm")
-		if err != nil || sb.Status != models.SandboxStatusError || sb.LastError == "" || sb.StatusReason != statusReasonMoveStartFailed || dstRT.imported == nil {
+		// Stopped, not in error: reconcile reaps a Firecracker row in
+		// error with no VM, disk and placement with it (start_failure.go).
+		if err != nil || sb.Status != models.SandboxStatusStopped || sb.LastError == "" || sb.StatusReason != statusReasonMoveStartFailed || dstRT.imported == nil {
 			t.Fatalf("the row left behind: %+v %v, %d bytes staged", sb, err, len(dstRT.imported))
 		}
 		dstRT.startErr = nil
