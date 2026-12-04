@@ -324,6 +324,14 @@ func k8sPodRights(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall) k8sChe
 				switch s.Kind {
 				case "ServiceAccount":
 					names = names || accounts[account{ns, s.Name}]
+				case "User":
+					// The same account, by the user name its token
+					// authenticates as.
+					if rest, ok := strings.CutPrefix(s.Name, "system:serviceaccount:"); ok {
+						if saNS, sa, ok := strings.Cut(rest, ":"); ok {
+							names = names || accounts[account{saNS, sa}]
+						}
+					}
 				case "Group":
 					for a := range accounts {
 						names = names || s.Name == "system:serviceaccounts:"+a.ns
@@ -507,12 +515,9 @@ type k8sAdmissionPolicyList struct {
 			Name string `json:"name"`
 		} `json:"metadata"`
 		Spec struct {
-			FailurePolicy    string `json:"failurePolicy"`
-			MatchConstraints struct {
-				NamespaceSelector *k8sLabelSelector  `json:"namespaceSelector"`
-				ResourceRules     []k8sAdmissionRule `json:"resourceRules"`
-			} `json:"matchConstraints"`
-			Validations []k8sAdmissionValidation `json:"validations"`
+			FailurePolicy    string                   `json:"failurePolicy"`
+			MatchConstraints k8sAdmissionMatch        `json:"matchConstraints"`
+			Validations      []k8sAdmissionValidation `json:"validations"`
 		} `json:"spec"`
 	} `json:"items"`
 }
@@ -521,6 +526,45 @@ type k8sAdmissionPolicyList struct {
 type k8sAdmissionRule struct {
 	Resources  []string `json:"resources"`
 	Operations []string `json:"operations"`
+}
+
+// podCreates: a rule for pod creates.
+func (r k8sAdmissionRule) podCreates() bool {
+	return (slices.Contains(r.Resources, "pods") || slices.Contains(r.Resources, "*")) &&
+		(slices.Contains(r.Operations, "CREATE") || slices.Contains(r.Operations, "*"))
+}
+
+// k8sAdmissionMatch is which requests a policy sees (its matchConstraints)
+// or a binding passes on to it (its matchResources).
+type k8sAdmissionMatch struct {
+	NamespaceSelector    *k8sLabelSelector  `json:"namespaceSelector"`
+	ObjectSelector       *k8sLabelSelector  `json:"objectSelector"`
+	ResourceRules        []k8sAdmissionRule `json:"resourceRules"`
+	ExcludeResourceRules []k8sAdmissionRule `json:"excludeResourceRules"`
+}
+
+// coversPodCreates reports whether m takes in every pod create in a
+// namespace with labels ns. An object selector that selects less than
+// everything lets a pod out by its labels, and an exclusion of pod creates
+// lets some out, so either fails it. A binding with no rules (orRules)
+// takes all its policy's; a policy must name pods.
+func (m *k8sAdmissionMatch) coversPodCreates(ns map[string]string, orRules bool) bool {
+	if m == nil {
+		return orRules
+	}
+	if m.NamespaceSelector != nil && !m.NamespaceSelector.matches(ns) {
+		return false
+	}
+	if m.ObjectSelector != nil && !m.ObjectSelector.empty() {
+		return false
+	}
+	if slices.ContainsFunc(m.ExcludeResourceRules, k8sAdmissionRule.podCreates) {
+		return false
+	}
+	if len(m.ResourceRules) == 0 {
+		return orRules
+	}
+	return slices.ContainsFunc(m.ResourceRules, k8sAdmissionRule.podCreates)
 }
 
 // k8sAdmissionValidation is one of an admission policy's rules.
@@ -533,8 +577,9 @@ type k8sAdmissionValidation struct {
 type k8sAdmissionBindingList struct {
 	Items []struct {
 		Spec struct {
-			PolicyName        string   `json:"policyName"`
-			ValidationActions []string `json:"validationActions"`
+			PolicyName        string             `json:"policyName"`
+			ValidationActions []string           `json:"validationActions"`
+			MatchResources    *k8sAdmissionMatch `json:"matchResources"`
 		} `json:"spec"`
 	} `json:"items"`
 }
@@ -573,27 +618,25 @@ func k8sRuntimeClasses(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall, n
 	if err != nil {
 		return k8sCheck{Name: name, Result: k8sFail, Detail: strings.Join(append(bad, "admission policies: "+err.Error()), "; ")}
 	}
+	// A binding denies only what its own match passes on: one scoped to
+	// other namespaces, or to labelled pods, does not hold the sandbox
+	// namespace.
 	denies := map[string]bool{}
 	for _, b := range bindings.Items {
-		if slices.Contains(b.Spec.ValidationActions, "Deny") {
+		if slices.Contains(b.Spec.ValidationActions, "Deny") && b.Spec.MatchResources.coversPodCreates(nsLabels, true) {
 			denies[b.Spec.PolicyName] = true
 		}
 	}
 	var by string
 	for _, p := range policies.Items {
 		s := p.Spec
-		if !denies[p.Metadata.Name] || s.FailurePolicy == "Ignore" ||
-			(s.MatchConstraints.NamespaceSelector != nil && !s.MatchConstraints.NamespaceSelector.matches(nsLabels)) {
+		if !denies[p.Metadata.Name] || s.FailurePolicy == "Ignore" || !s.MatchConstraints.coversPodCreates(nsLabels, false) {
 			continue
 		}
-		pods := slices.ContainsFunc(s.MatchConstraints.ResourceRules, func(r k8sAdmissionRule) bool {
-			return (slices.Contains(r.Resources, "pods") || slices.Contains(r.Resources, "*")) &&
-				(slices.Contains(r.Operations, "CREATE") || slices.Contains(r.Operations, "*"))
-		})
 		class := slices.ContainsFunc(s.Validations, func(v k8sAdmissionValidation) bool {
 			return strings.Contains(v.Expression, "runtimeClassName")
 		})
-		if pods && class {
+		if class {
 			by = p.Metadata.Name
 			break
 		}

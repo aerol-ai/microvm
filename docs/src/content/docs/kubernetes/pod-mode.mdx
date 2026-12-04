@@ -333,7 +333,7 @@ Nothing in Kubernetes stops a spot interruption: when AWS takes back a spot mach
 | Snapshots, and moves or pause with memory | Snapshots get `501`. A stop deletes the pod; a start makes a new one from the same spec, so memory and files are not kept. |
 | Resizing a running sandbox | `501` |
 | Attached storage (S3, NFS, SSHFS, rclone) and platform volumes | `501 mounts_unavailable` |
-| Sandbox links (exposed ports, public URLs) and custom domains | `501 sandbox_links_unavailable`, and nothing changes. The HTTPS edge is off in pod mode, and a sandbox pod takes calls only from its worker. Reach the sandbox through the toolbox API instead |
+| Sandbox links (exposed ports, public URLs) and custom domains | `501 sandbox_links_unavailable`, and nothing changes. The HTTPS edge is off in pod mode, and a sandbox pod takes calls only from its worker. Reach the sandbox through the toolbox API instead. The same `501` comes from a Daytona preview link, and from an E2B create with `mcp`, which then makes no sandbox |
 | SSH to a sandbox | The SSH gateway is off; the chart refuses it |
 | Firecracker, WASM and V8 isolates | The chart refuses them. Use Kata or `isolated-sandbox` for a VM wall |
 | GPUs | Refused |
@@ -352,7 +352,11 @@ Nothing in Kubernetes stops a spot interruption: when AWS takes back a spot mach
 2. **Then the containers restart.** Only once the machine has the image does the operator change the worker's containers. The agent is down for its restart alone, not for a download.
 3. **Then the next worker.**
 
-If the pull fails, the operator tries again, and the worker keeps the old version: `kubectl describe aerolnode <worker>` shows `PrePullFailing` with the reason. Know these:
+If the pull fails, or the pull pod ends after 10 minutes without the image, the operator tries again with a new one. The worker keeps the old version until the image is there: `kubectl describe aerolnode <worker>` shows `PrePullFailing` with the reason.
+
+If the machine is too full to take the pull pod, the kubelet refuses it (`OutOfpods`, `OutOfmemory`), and the operator shows `PrePullRefused`. After 3 refusals it restarts the containers without the pull step and shows `PrePullSkipped`. The agent is then down while the new image downloads, as in an upgrade without this step.
+
+Know these:
 
 - **Fenced sandboxes need the agent back within the lease.** While `agent` restarts, it renews no lease. If it is down longer than 15 seconds, its `recreate` sandboxes end by their lease. The pull step keeps a slow download out of that window.
 - **Each worker's egress gateway restarts.** For a moment, that worker's sandboxes cannot reach the network, until `sandboxd` gives the new gateway their rules again.
@@ -417,8 +421,9 @@ The pod is named after the sandbox's ID, with the annotation `aerolvm.io/sandbox
 | `503` with `Retry-After: 30` | Every worker that fits is at its quota | Raise the pool's `quota` or `maxWorkers` |
 | `501 network_policy_unenforced` | `networkPolicy.enabled` or `podMode.networkPolicyEnforced` is off | Turn both on, once your network plugin enforces NetworkPolicy |
 | `501 mounts_unavailable` | Pod mode has no attached storage | Create without `mounts` |
-| `501 sandbox_links_unavailable` on a port expose | Pod mode has no sandbox links | Reach the sandbox through the toolbox API (`/v1/sandboxes/{id}/toolbox`) |
-| An AerolNode shows the event `PrePullFailing` during an upgrade | Its machine cannot pull the new image | The event names why (`ErrImagePull`, `ImagePullBackOff`). Fix the image name or the pull access; the worker keeps the old version until then |
+| `501 sandbox_links_unavailable` on a port expose, a Daytona preview link or an E2B create with `mcp` | Pod mode has no sandbox links | Reach the sandbox through the toolbox API (`/v1/sandboxes/{id}/toolbox`) |
+| An AerolNode shows the event `PrePullFailing` during an upgrade | Its machine cannot pull the new image, or the pull pod ended after 10 minutes without it (`DeadlineExceeded`) | The event names why (`ErrImagePull`, `ImagePullBackOff`, `DeadlineExceeded`). Fix the image name, the pull access or the registry; the worker keeps the old version until then |
+| An AerolNode shows `PrePullRefused`, then `PrePullSkipped` | Its machine was too full to take the small pull pod | Nothing to fix for the upgrade: after 3 refusals the worker restarts without the pull step, and its agent is down while the image downloads. To keep the pull step, leave room on worker machines (`podMode.sandboxPods` can put sandbox pods on machines of their own) |
 | A sandbox pod ended with exit code 75, `aerolvm: the worker's lease ran out` | Its worker stopped renewing its lease | Normal after a lost worker: the sandbox is made again elsewhere. Otherwise check the worker's log |
 | An AerolNode says `Failed` | A worker failed a start check | `kubectl describe aerolnode <name>` names the check |
 
