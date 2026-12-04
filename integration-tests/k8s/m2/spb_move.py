@@ -347,23 +347,57 @@ def wait_member(node, timeout):
         time.sleep(POLL_S)
 
 
-def owner(sid):
+def placement(sid):
+    """(HTTP status, owner node) of sid's placement."""
     st, js, _ = call("GET", "/v1/cluster/placements/" + sid, timeout=30)
-    return ((js or {}).get("owner") or {}).get("node_id", "") if st == 200 and isinstance(js, dict) else ""
+    return st, (((js or {}).get("owner") or {}).get("node_id", "") if st == 200 and isinstance(js, dict) else "")
 
 
-def status(sid):
+def owner(sid):
+    return placement(sid)[1]
+
+
+def sandbox_state(sid):
+    """(HTTP status, status, last error) of sid, as this node's API answers."""
     st, js, _ = call("GET", "/v1/sandboxes/" + sid, timeout=60)
-    return (js or {}).get("status", "") if st == 200 and isinstance(js, dict) else ""
+    js = js if st == 200 and isinstance(js, dict) else {}
+    return st, js.get("status", ""), js.get("last_error", "")
+
+
+# Reads in a row that find neither the placement nor the sandbox before a
+# wait calls the sandbox lost: a move rewrites the placement's owner and
+# never deletes it, so two such reads are not a move in progress.
+GONE_READS = 2
+LOST = "the cluster lost it: its placement and its sandbox answer 404"
 
 
 def wait_running_on(sid, node, timeout):
+    """Waits until sid runs on node. It ends at once, with why, when the
+    cluster lost the sandbox: nothing brings it back, and waiting out the
+    timeout would only hide that. On a timeout, why names the owner, the
+    status and the sandbox's last error."""
     t0 = time.monotonic()
+    gone = 0
     while True:
-        o, s = owner(sid), status(sid)
-        if (o == node and s == "started") or time.monotonic() - t0 >= timeout:
-            return {"owner": o, "status": s, "after_s": round(time.monotonic() - t0, 1)}
+        pst, o = placement(sid)
+        sst, s, err = sandbox_state(sid)
+        r = {"owner": o, "status": s, "after_s": round(time.monotonic() - t0, 1)}
+        if o == node and s == "started":
+            return r
+        gone = gone + 1 if pst == 404 and sst == 404 else 0
+        if gone >= GONE_READS:
+            r["why"] = LOST
+            return r
+        if time.monotonic() - t0 >= timeout:
+            r["why"] = "not started on %s in %d s: owner %s, status %s%s" % (
+                node, timeout, o or "none", s or "none", ("; last error: " + err[:300]) if err else "")
+            return r
         time.sleep(POLL_S)
+
+
+def why_of(r):
+    """The why of a wait's result, as a say line's tail; empty for none."""
+    return ("; why: " + r["why"]) if r.get("why") else ""
 
 
 def wait_signing(timeout):
@@ -501,9 +535,9 @@ def move_to_a(sid, b_stop, env, pcr19, nonce, boot_b, say):
     r["marker_there"] = ran and got == nonce
     boot = boot_id(sid)
     r["new_boot"] = bool(boot) and bool(boot_b) and boot != boot_b
-    say("move: B evacuated in %d passes, moved %s; on A %s (%s s); attested %s, released %s; same wrapped key %s; "
+    say("move: B evacuated in %d passes, moved %s; on A %s (%s s%s); attested %s, released %s; same wrapped key %s; "
         "disk %d of %d parts identical %s; marker there %s; new boot %s"
-        % (len(passes), r["moved"], r["on_a"], r["after"]["after_s"], r["attestation"]["pcr19_ok"],
+        % (len(passes), r["moved"], r["on_a"], r["after"]["after_s"], why_of(r["after"]), r["attestation"]["pcr19_ok"],
            r["attestation"]["released"], r["same_wrapped_key"], same, len(parts_b), r["disk"]["identical"],
            r["marker_there"], r["new_boot"]))
     return r
@@ -540,9 +574,9 @@ def refusal(sid, nonce, box, say):
     box.post("refused", {"sid": sid})
     b = box.wait("refused", wait_s("PHASE", 900))
     r["b"] = b or {"error": box.why("refused")}
-    say("move: B on another key; A's evacuation refused by B's import %s; started again on A %s (%s s), new boot %s; "
+    say("move: B on another key; A's evacuation refused by B's import %s; started again on A %s (%s s%s), new boot %s; "
         "marker there %s; B holds nothing %s" % (r["refused_by_b"], r["started_again_on_a"], r["after"]["after_s"],
-                                                 r["new_boot"], r["marker_there"], holds_nothing(b or {})))
+                                                 why_of(r["after"]), r["new_boot"], r["marker_there"], holds_nothing(b or {})))
     return r
 
 
@@ -593,7 +627,7 @@ def proof_a(env, mv, box, out, say):
 
     out["move"] = move_to_a(sid, b_stop, env, pcr19, nonce, out["create"].get("boot_id"), say)
     if not (out["move"]["moved"] and out["move"]["on_a"]):
-        stop_a(box, "the sandbox did not move to A")
+        stop_a(box, "the sandbox did not move to A" + why_of(out["move"]["after"]))
         return sid
     box.post("moved", {"sid": sid})
     b_moved = box.wait("moved", wait_s("PHASE", 900))
@@ -819,7 +853,9 @@ def verdict_a(r):
     ok = all(v for _, v in cs)
     disk = dig(r, "move", "disk") or {}
     failed = [n for n, v in cs if not v]
-    errors = "; ".join(str(x) for x in (r.get("error"), dig(r, "cleanup", "error")) if x)
+    # Why a wait for the sandbox ended without it: the move's first.
+    whys = ["%s: %s" % (part, dig(r, part, "after", "why")) for part in ("move", "refusal") if dig(r, part, "after", "why")]
+    errors = "; ".join(str(x) for x in [r.get("error")] + whys + [dig(r, "cleanup", "error")] if x)
     return ok, ("KMS key %s, profile %s; %d of %d claims hold%s; disk %s of %s parts identical; refusal: %s; "
                 "started again after %s s%s"
                 % (r.get("key_arn"), r.get("profile"), len(cs) - len(failed), len(cs),

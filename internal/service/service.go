@@ -4184,6 +4184,8 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if err != nil {
 		return nil, err
 	}
+	// Read before anything below changes the row in memory.
+	failStatus := s.failedStartStatus(sandbox)
 	// A row a move release fenced, which this process never saw (it
 	// restarted since): refused like any fenced sandbox until the fence in
 	// the row lapses (R11), and after that started only once the leader
@@ -4332,7 +4334,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 				s.invalidateWarm(id)
 				return nil, err
 			}
-			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 			s.invalidateWarm(id)
 			return nil, err
 		}
@@ -4348,8 +4350,18 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// A start answers whatever stopped the sandbox. The store writes these
 	// only with the status change, so a start racing its own start event
 	// still lands one clean record.
+	answered := sandbox.StatusReason
 	sandbox.StatusReason = ""
 	sandbox.ExitCode = nil
+	// It also clears the error of a start that failed before (the store
+	// writes last_error with every write): a stopped row with last_error is
+	// how a failed start shows (start_failure.go), and a started one must
+	// not keep showing it. A restart on failure keeps it: there it is the
+	// record of the crash the restart answered, shown with the restarted
+	// reason and the crash's exit code.
+	if cause != startForRestart || !isRestartFailureReason(answered) {
+		sandbox.LastError = ""
+	}
 	sandbox.UpdatedAt = time.Now().UTC()
 	if cause != startForRestart {
 		sandbox.LastActiveAt = time.Now().UTC()
@@ -4363,7 +4375,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		kmsGate.undo()
 		_ = s.mounts.UnmountAll(id)
 		releaseAdmission()
-		_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 		return nil, err
 	}
 	// Put the stored egress policy back before the start reports success or
@@ -4396,7 +4408,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			_ = rt.Stop(ctx, s.runtimeRef(sandbox))
 			_ = s.mounts.UnmountAll(id)
 			releaseAdmission()
-			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 			return nil, err
 		}
 	} else if err := egressUnsupportedOnStart(sandbox); err != nil {
@@ -7355,7 +7367,9 @@ func (s *Service) Reconcile(ctx context.Context) error {
 					continue
 				}
 			}
-			if s.isFirecrackerSandbox(sandbox) && sandbox.Status == models.SandboxStatusStopped {
+			// A Firecracker sandbox with no VM is not gone while its kept
+			// disk is its state (start_failure.go).
+			if s.isFirecrackerSandbox(sandbox) && reconcileKeepsUnlistedFirecracker(sandbox) {
 				if s.admitter != nil {
 					s.admitter.Release(sandbox.ID)
 				}
