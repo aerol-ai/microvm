@@ -447,7 +447,7 @@ func (s *confidentialStandIn) attest(t *testing.T, id string, g *confidentialGue
 		agent = "sha256:" + strings.Repeat("4", 64)
 	}
 	texts := map[string]string{
-		"16": "aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + agent,
+		"16": "aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + agent + " cmd=image env=none",
 		"17": "aerolvm-profile/1 name=open",
 		"18": "aerolvm-sandbox/1 id=" + id + " owner=" + owner,
 	}
@@ -688,7 +688,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
 			}
-			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + standInAgent)[:24]) {
+			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + standInAgent + " cmd=image env=none")[:24]) {
 				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
 			}
 		})

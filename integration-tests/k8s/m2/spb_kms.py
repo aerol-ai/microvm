@@ -31,19 +31,29 @@ Checks, each recorded:
      mounts the old disk and writes the agent into it, and only the key
      KMS unwrapped makes that disk mountable. The matching parts show the
      host kept the same disk file, not a new one; they say nothing about
-     the key alone (a part nobody wrote again keeps its old bytes). A
-     sealed guest runs nothing but its agent, and the host can neither
-     run a command in it nor read a file, so there is no marker file to
-     read back;
+     the key alone (a part nobody wrote again keeps its old bytes). The
+     host can neither run a command in a sealed guest nor read a file in
+     it, so there is no marker file to read back;
   d. another sandbox's key: sandbox B is made the same way and stopped;
      A's wrapped key goes into B's manifest; B's start must fail after its
      token was released (KMS refuses: the key was made for A's encryption
      context), and A's own start still works after it. B is deleted;
-  e. an agent the server does not know: sandboxd restarted with
+  e. the sandbox's own program: sandbox P is made the same way with a
+     container_command that serves HTTP on port 8080. Its verified
+     guest_attestation's PCR16 is "aerolvm-image/3" with cmd= the
+     SHA-256 of that argv (pkg/confidential CommandText), its token is
+     released, and the program answers on the guest's own address (over
+     the TAP, the address a public URL's route dials; the toolbox port
+     proxy does not reach ports on Firecracker yet). P is stopped and its
+     manifest edited to name another program, as a host that changes the
+     command would: P's start must fail with a release_refused whose
+     PCR16 measured that other program, and no token released. With the
+     manifest put back, P starts, is released to and serves again;
+  f. an agent the server does not know: sandboxd restarted with
      SB_CONFIDENTIAL_AGENT_SHA256 set to all zeros; a create must fail with
      a guest_attestation release_refused and no token released. sandboxd
      restarted as it was;
-  f. the open profile: sandboxd restarted with
+  g. the open profile: sandboxd restarted with
      SB_FIRECRACKER_NITRO_PROFILE=open and SB_CONFIDENTIAL_PROFILES=
      sealed,open (by default a server releases to sealed guests only and
      would refuse this one itself, before KMS saw it); the server releases
@@ -55,7 +65,7 @@ Checks, each recorded:
      answer does not say which statement refused, and the audit log keeps
      no free text, so the step checks the refusal; that the run's policy
      holds the Deny is checked offline (TestM2KMSAWSDryRunUp). Restored;
-  g. every sandbox deleted (with its stopped folder), sandboxd stopped,
+  h. every sandbox deleted (with its stopped folder), sandboxd stopped,
      and nothing left: no Firecracker process, no TAP.
 Since A started and restarted through the same STS and KMS path, B's and
 the open guest's failures are the key policy's and KMS's refusals, not a
@@ -65,8 +75,8 @@ The token, the AWS credentials and the disk keys never reach this step;
 the wrapped keys and the PUT links are never printed or recorded (only a
 SHA-256 prefix of a wrapped key). Stdlib only. The paths (SPB_KMS_ENV,
 SPB_MANIFEST_PATH, SPB_STOPPED_DISK_PATH, the env file, the audit log, the
-pid file) and the way sandboxd starts (SPB_SANDBOXD_START) can be pointed
-at a stand-in, so the safety tests run this off the machine.
+pid file, SPB_PROGRAM_URL) and the way sandboxd starts (SPB_SANDBOXD_START)
+can be pointed at a stand-in, so the safety tests run this off the machine.
 """
 import base64
 import errno
@@ -101,6 +111,20 @@ FOLDER_WAIT_S = float(os.environ.get("SPB_FOLDER_WAIT_S", "30"))
 PUBLISH_WAIT_S = float(os.environ.get("SPB_PUBLISH_WAIT_S", "10"))
 ROLE_TAG = "kms"
 ZERO_AGENT = "sha256:" + "0" * 64
+# Sandbox P's program (its container_command): BusyBox nc in alpine answers
+# one HTTP request per connection, on every address, again and again.
+PROGRAM_MARKER = "spb-program-ok"
+PROGRAM = ["/bin/sh", "-c",
+           "while :; do printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %d\\r\\n\\r\\n%s\\n' | nc -l -p 8080 >/dev/null 2>&1 || sleep 1; done"
+           % (len(PROGRAM_MARKER) + 1, PROGRAM_MARKER)]
+# The program a host that edits P's stopped manifest asks the guest to run.
+OTHER_PROGRAM = ["/bin/sh", "-c", "exec sleep 3600"]
+# Where the step reaches P's program: the guest's own address over its TAP,
+# the address a public URL's route dials (%s is the sandbox's container_ip).
+# The toolbox port proxy does not reach ports on Firecracker yet: the driver
+# never sends toolboxd the allowed ports (PushAllowedPorts).
+PROGRAM_URL = os.environ.get("SPB_PROGRAM_URL", "http://%s:8080/")
+PROGRAM_WAIT_S = float(os.environ.get("SPB_PROGRAM_WAIT_S", "30"))
 CHUNK = 64 << 10
 KIND_ATTEST = "guest_attestation"
 KIND_TOKEN = "identity.token_issued"
@@ -534,8 +558,83 @@ def wrong_sandbox(sid_a, body, say):
     return r
 
 
+def serves(sid):
+    """Whether P's program answers with its marker on the guest's own
+    address, within PROGRAM_WAIT_S (it starts after the guest's agent)."""
+    st, js, _ = call("GET", "/v1/sandboxes/" + sid)
+    ip = (js or {}).get("container_ip") if st == 200 and isinstance(js, dict) else ""
+    if not ip:
+        return False
+    t0 = time.monotonic()
+    while True:
+        st, got = raw("GET", PROGRAM_URL % ip, timeout=5)
+        if st == 200 and PROGRAM_MARKER.encode() in got:
+            return True
+        if time.monotonic() - t0 >= PROGRAM_WAIT_S:
+            return False
+        time.sleep(1)
+
+
+def program(body, digest, agent, say):
+    """e. sandbox P runs its create's container_command: its PCR16 names
+    that program (cmd=), and the program serves on the guest's address.
+    Stopped, its manifest edited to name another program (what a host that
+    changes the command does), P's start must fail with a release_refused
+    attestation that measured the other program, and no token released.
+    The manifest put back, P starts, is released to and serves again."""
+    off = audit_size()
+    st, js, ms = call("POST", "/v1/sandboxes", dict(body, container_command=PROGRAM))
+    sid = (js or {}).get("id")
+    r = {"id": sid, "create_ms": round(ms), "started": st < 300 and bool(sid) and (js or {}).get("status", "started") == "started"}
+    if not r["started"]:
+        r["answer"] = answer(st, js)
+        say("sandboxd-kms sandbox P: create failed: %s" % r["answer"])
+        return r
+    own = spb_guest.measure(spb_confidential.image_text(digest, agent, PROGRAM).encode())
+    other = spb_guest.measure(spb_confidential.image_text(digest, agent, OTHER_PROGRAM).encode())
+    recs = wait_audit(off, lambda rs: verified(rs, sid) and released(rs, sid))
+    v = verified(recs, sid)
+    r["pcr16_program"] = bool(v) and ref_value(v[-1], "pcr16") == own
+    r["released"] = bool(released(recs, sid))
+    r["serves"] = serves(sid)
+    r["stopped"], r["stop_answer"], _ = stop(sid)
+    m = manifest(sid)
+    r["manifest_program"] = ((m or {}).get("guest_measure") or {}).get("command") == PROGRAM
+    if r["stopped"] and r["manifest_program"]:
+        changed = json.loads(json.dumps(m))
+        changed["guest_measure"]["command"] = OTHER_PROGRAM
+        try:
+            write_json_atomic(MANIFEST_PATH % sid, changed)
+            off = audit_size()
+            ok, r["changed_start_answer"], _ = start(sid)
+            r["changed_start_refused"] = not ok
+            recs = wait_audit(off, lambda rs: bool(attests(rs, sid, "release_refused")))
+            refused = attests(recs, sid, "release_refused")
+            r["changed_release_refused"] = bool(refused)
+            r["changed_pcr16_measured"] = bool(refused) and ref_value(refused[-1], "pcr16") == other
+            r["changed_no_token"] = not released(recs, sid)
+        finally:
+            write_json_atomic(MANIFEST_PATH % sid, m)
+        off = audit_size()
+        r["restarted"], r["restart_answer"], _ = start(sid)
+        recs = wait_audit(off, lambda rs: verified(rs, sid) and released(rs, sid))
+        v = verified(recs, sid)
+        r["restart_released"] = bool(v) and ref_value(v[-1], "pcr16") == own and bool(released(recs, sid))
+        r["serves_again"] = r["restarted"] and serves(sid)
+    r["ok"] = bool(r["pcr16_program"] and r["released"] and r["serves"] and r["stopped"] and r["manifest_program"]
+                   and r.get("changed_start_refused") and r.get("changed_release_refused") and r.get("changed_pcr16_measured")
+                   and r.get("changed_no_token") and r.get("restart_released") and r.get("serves_again"))
+    say("sandboxd-kms sandbox P %s (its own program): create %s ms; PCR16 names the program %s, released %s, serves on its address %s; "
+        "stopped %s, manifest names the program %s; another program in the manifest: start refused %s, release refused %s "
+        "(PCR16 measured the other program %s), no token %s; put back: started and released %s, serves again %s"
+        % (sid, r["create_ms"], r["pcr16_program"], r["released"], r["serves"], r["stopped"], r["manifest_program"],
+           r.get("changed_start_refused"), r.get("changed_release_refused"), r.get("changed_pcr16_measured"),
+           r.get("changed_no_token"), r.get("restart_released"), r.get("serves_again")))
+    return r
+
+
 def refused_create(body, settings, orig, say, what):
-    """e and f: sandboxd restarted with settings; one create must fail the
+    """f and g: sandboxd restarted with settings; one create must fail the
     way what says; then sandboxd as it was."""
     r = {"settings": sorted(settings)}
     try:
@@ -613,8 +712,11 @@ def run(a, record, say):
     out["runtimes_ok"] = spb_sandboxd.runtimes(record, say)
     out["publish"] = guarded(publish, env, say)
     out["role_allowed"] = guarded(allow_role, say) is True
-    pinned, _ = spb_confidential.pinned_image(say)
+    pinned, digest = spb_confidential.pinned_image(say)
     out["pinned_image"] = pinned
+    # The agent sandboxd hands every guest, measured into PCR16 (agent=).
+    agent = spb_confidential.agent_digest()
+    out["agent"] = agent
     body = create_body(pinned, env)
     # The first create waits for sandboxd's own documents to be public: up
     # put a JWKS with no key there, and STS reads the JWKS only when the
@@ -630,7 +732,11 @@ def run(a, record, say):
     out["stop_start"] = guarded(stop_start, sid_a, env, pcr19, say) if out["first"].get("started") else skipped
     out["wrong_sandbox"] = (guarded(wrong_sandbox, sid_a, body, say) if out["stop_start"].get("stopped_again")
                             else {"ok": False, "error": "skipped: sandbox A did not stop twice"})
-    ids = [sid_a, out["wrong_sandbox"].get("b")]
+    if not (pinned and agent and out["publish"].get("ok")):
+        out["program"] = {"ok": False, "error": "skipped: no pinned image, no agent digest, or the issuer documents are not public"}
+    else:
+        out["program"] = guarded(program, body, digest, agent, say)
+    ids = [sid_a, out["wrong_sandbox"].get("b"), out["program"].get("id")]
     out["deleted"] = guarded(delete_all, ids, say)
     if orig:
         out["wrong_agent"] = guarded(refused_create, body, {"SB_CONFIDENTIAL_AGENT_SHA256": ZERO_AGENT}, orig, say, "release_refused")
@@ -646,15 +752,17 @@ def run(a, record, say):
     record("sandboxd-kms", out)
 
 
-PARTS = ("publish", "first", "stop_start", "wrong_sandbox", "wrong_agent", "open_profile", "cleanup")
+PARTS = ("publish", "first", "stop_start", "wrong_sandbox", "program", "wrong_agent", "open_profile", "cleanup")
 
 
 def verdict(r):
     """(ok, text): the issuer documents are public; A started attested with
     this key's PCR19, its token released to it, and sealed; its disk came
-    back under the KMS key across a stop and a start; another sandbox's
-    key, an unknown agent and the open profile were each refused where they
-    should be; everything was deleted, sandboxd stopped, nothing left."""
+    back under the KMS key across a stop and a start; P measured and served
+    its own program, and a start told to run another got no token; another
+    sandbox's key, an unknown agent and the open profile were each refused
+    where they should be; everything was deleted, sandboxd stopped, nothing
+    left."""
     if not r:
         return False, "no result"
     left = r.get("leftovers") or {}
@@ -663,16 +771,19 @@ def verdict(r):
     ok = (r.get("env_ok") and r.get("pcr19_is_the_policys") and r.get("runtimes_ok") and r.get("role_allowed")
           and all(parts.values()) and (stop is None or stop.get("stopped"))
           and left.get("firecracker_processes") == 0 and left.get("sandbox_taps") == 0)
-    first, ss = r.get("first") or {}, r.get("stop_start") or {}
+    first, ss, prog = r.get("first") or {}, r.get("stop_start") or {}, r.get("program") or {}
     disk = ss.get("disk") or {}
     errors = "; ".join("%s: %s" % (p, (r.get(p) or {}).get("error")) for p in PARTS if (r.get(p) or {}).get("error"))
     return bool(ok), ("KMS key %s, PCR19 %s (the policy's %s); issuer documents public %s; role tag %s; A attested and released %s, "
                       "sealed %s, port proxy let through %s; disk back under the key %s (%s of %s parts, same wrapped key %s); another sandbox's key refused %s; "
+                      "P's own program measured and served %s, another program refused its token %s; "
                       "unknown agent refused %s; open profile refused by KMS (the PCR17 Deny) %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
                       "%s TAPs%s"
                       % (r.get("key_arn"), (r.get("pcr19") or "")[:24], r.get("pcr19_is_the_policys"), parts["publish"],
                          r.get("role_allowed"), bool(first.get("pcr19_ok") and first.get("released")), first.get("exec_sealed"), first.get("proxy_passes_seal"),
                          parts["stop_start"], disk.get("same_parts"), disk.get("written_parts"), ss.get("same_wrapped_key"),
-                         parts["wrong_sandbox"], parts["wrong_agent"], parts["open_profile"], parts["cleanup"],
+                         parts["wrong_sandbox"], bool(prog.get("pcr16_program") and prog.get("serves")),
+                         bool(prog.get("changed_release_refused") and prog.get("changed_no_token")),
+                         parts["wrong_agent"], parts["open_profile"], parts["cleanup"],
                          (stop or {}).get("stopped", "n/a"), left.get("firecracker_processes"), left.get("sandbox_taps"),
                          ("; " + errors[:300]) if errors else ""))

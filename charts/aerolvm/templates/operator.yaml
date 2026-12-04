@@ -389,11 +389,12 @@ webhooks:
         kubernetes.io/metadata.name: {{ $workerNS }}
 ---
 # A new AerolCluster whose names would give a gateway or a worker a gossip
-# record over its 512-byte limit is refused, with what to shorten. Creates
-# only: an update, an upgrade among them, is never refused for names.
+# record over its 512-byte limit, or a server one whose first cut-down copy
+# is over it too, is refused, with what to shorten. Creates only: an
+# update, an upgrade among them, is never refused for names.
 # failurePolicy Ignore: on a first install the operator is not up yet, and
 # the cluster controller then refuses the same names on the cluster's
-# status before its first server starts.
+# status while the cluster has no nodes.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:

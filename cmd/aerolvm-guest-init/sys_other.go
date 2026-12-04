@@ -32,8 +32,8 @@ func (otherSystem) diskSectors(string) (uint64, error)      { return 0, errLinux
 func (otherSystem) cryptDisk(string, uint64, []byte) (string, error) {
 	return "", errLinuxOnly
 }
-func (otherSystem) mkfs(string) error                       { return errLinuxOnly }
-func (otherSystem) mountRoot(string) error                  { return errLinuxOnly }
-func (otherSystem) resolver(string) error                   { return errLinuxOnly }
-func (otherSystem) switchRoot() error                       { return errLinuxOnly }
-func (otherSystem) exec(*os.File, []string, []string) error { return errLinuxOnly }
+func (otherSystem) mkfs(string) error                               { return errLinuxOnly }
+func (otherSystem) mountRoot(string) error                          { return errLinuxOnly }
+func (otherSystem) resolver(string) error                           { return errLinuxOnly }
+func (otherSystem) switchRoot() error                               { return errLinuxOnly }
+func (otherSystem) exec(*os.File, []string, []string, string) error { return errLinuxOnly }

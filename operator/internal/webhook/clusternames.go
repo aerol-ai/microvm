@@ -12,8 +12,9 @@ import (
 )
 
 // ClusterNames refuses a new AerolCluster whose names would give a gateway
-// or a worker a gossip record over the size limit
-// (controller.RefuseLongNames), with the sizes and what to shorten.
+// or a worker a gossip record over the size limit, or a server one whose
+// first cut-down copy is over it too (controller.RefuseLongNames), with the
+// sizes and what to shorten.
 //
 // Only a create is checked. An update is never refused for names, so an
 // upgrade of a running cluster never stops on them. The chart registers it

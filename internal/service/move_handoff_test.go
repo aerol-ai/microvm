@@ -657,7 +657,7 @@ func TestMoveInChecksGenerations(t *testing.T) {
 func TestCheckMovedInOnceUnfinished(t *testing.T) {
 	ctx := context.Background()
 	step := func(svc *Service, id string) error {
-		return svc.checkMovedInOnce(ctx, moveInCheck{id: id})
+		return svc.checkMovedInOnce(ctx, &moveInCheck{id: id})
 	}
 
 	t.Run("a start that fails within the move's time", func(t *testing.T) {
@@ -832,7 +832,7 @@ func importedAgo(t *testing.T, svc *Service, id string, ago time.Duration) {
 func TestMoveInCheckGivesUp(t *testing.T) {
 	ctx := context.Background()
 	step := func(svc *Service, id string) error {
-		return svc.checkMovedInOnce(ctx, moveInCheck{id: id})
+		return svc.checkMovedInOnce(ctx, &moveInCheck{id: id})
 	}
 
 	t.Run("gVisor with no recreate inputs", func(t *testing.T) {
@@ -863,7 +863,9 @@ func TestMoveInCheckGivesUp(t *testing.T) {
 			t.Fatalf("a start that kept failing was not given up: %v", err)
 		}
 		sb, err := dst.store.Get(ctx, "sb-vm")
-		if err != nil || sb.Status != models.SandboxStatusError || sb.LastError == "" || sb.StatusReason != statusReasonMoveStartFailed || dstRT.imported == nil {
+		// Stopped, not in error: reconcile reaps a Firecracker row in
+		// error with no VM, disk and placement with it (start_failure.go).
+		if err != nil || sb.Status != models.SandboxStatusStopped || sb.LastError == "" || sb.StatusReason != statusReasonMoveStartFailed || dstRT.imported == nil {
 			t.Fatalf("the row left behind: %+v %v, %d bytes staged", sb, err, len(dstRT.imported))
 		}
 		dstRT.startErr = nil
@@ -965,7 +967,7 @@ func (c *lifetimeCluster) AuthoritativePlacementsByIDs(_ context.Context, ids []
 func TestMoveInCheckDropsAnotherLifetime(t *testing.T) {
 	ctx := context.Background()
 	step := func(svc *Service, id string) error {
-		return svc.checkMovedInOnce(ctx, moveInCheck{id: id})
+		return svc.checkMovedInOnce(ctx, &moveInCheck{id: id})
 	}
 	t.Run("gVisor", func(t *testing.T) {
 		dst, dstRT, dstC := importedGvisor(t, true, moveTimings{})
@@ -1120,7 +1122,7 @@ func TestStartMovedChecksTheLifetime(t *testing.T) {
 		// under the lock, a new one.
 		pc := &placementCluster{moveStubCluster: &moveStubCluster{Noop: c.Noop, self: "worker-b", owner: "worker-b", srv: c.srv}, lifetimes: []string{"inc-1", "inc-new"}}
 		dst.AttachCluster(pc)
-		if err := dst.checkMovedInOnce(ctx, moveInCheck{id: "sb-vm"}); err == nil {
+		if err := dst.checkMovedInOnce(ctx, &moveInCheck{id: "sb-vm"}); err == nil {
 			t.Fatal("the check finished; it must look again")
 		}
 		if pc.reads != 2 {
@@ -1355,7 +1357,7 @@ func TestMoveInCheckRetriesAStartThatCouldNotCheck(t *testing.T) {
 	here := func(c *moveStubCluster) *moveStubCluster {
 		return &moveStubCluster{Noop: c.Noop, self: "worker-b", owner: "worker-b", srv: c.srv, spec: c.spec}
 	}
-	step := func(svc *Service, id string) error { return svc.checkMovedInOnce(ctx, moveInCheck{id: id}) }
+	step := func(svc *Service, id string) error { return svc.checkMovedInOnce(ctx, &moveInCheck{id: id}) }
 	t.Run("gVisor: the start's read fails", func(t *testing.T) {
 		dst, dstRT, dstC := importedGvisor(t, true, moveTimings{inFenceTTL: time.Minute})
 		importedAgo(t, dst, "sb-g", 90*time.Second) // the move's time is up

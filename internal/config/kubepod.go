@@ -33,6 +33,17 @@ type KubepodConfig struct {
 	// default). SB_KUBEPOD_TOOLBOX_IMAGE, SB_KUBEPOD_TOOLBOX_PATH.
 	ToolboxImage string
 	ToolboxPath  string
+	// ToolboxImageConfigured is SB_KUBEPOD_TOOLBOX_IMAGE as set. With
+	// SB_KUBEPOD_TOOLBOX_FOLLOW_VERSION=true (the chart's default),
+	// ToolboxImage is it with this worker's release version as its tag
+	// (toolboxImageFor), so an in-place upgrade reaches new sandbox pods.
+	ToolboxImageConfigured string
+	// SandboxNodeSelector and SandboxTolerations go on every sandbox pod,
+	// to keep sandboxes on machines of their own
+	// (SB_KUBEPOD_SANDBOX_NODE_SELECTOR, a JSON object;
+	// SB_KUBEPOD_SANDBOX_TOLERATIONS, a JSON list).
+	SandboxNodeSelector map[string]string
+	SandboxTolerations  []KubepodToleration
 	// WorkerCAConfigMap is the ConfigMap in Namespace with the worker CA's
 	// certificate, which each pod's toolboxd checks this worker against.
 	// SB_KUBEPOD_WORKER_CA_CONFIGMAP.
@@ -223,6 +234,9 @@ func (c *Config) loadKubepod() error {
 		return fmt.Errorf("SB_KUBEPOD_SPEC_DIR must be an absolute path, got %q", k.SpecDir)
 	}
 	if err := c.loadKubepodEgress(&k); err != nil {
+		return err
+	}
+	if err := loadKubepodSandboxPods(&k); err != nil {
 		return err
 	}
 	pool, err := loadKubepodPool()

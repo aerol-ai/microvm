@@ -118,11 +118,21 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
 	if why == "" && !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
-		// Not started yet, so nothing runs that a refusal would stop. The
-		// webhook refuses these names at create; this holds when it could
-		// not: on a first install the operator is not up to answer it, and
-		// its failure policy lets the create through.
-		why, reason = RefuseLongNames(&c, r.WorkerNamespace), "NamesTooLong"
+		// The webhook refuses these names at create; this holds when it
+		// could not: on a first install the operator is not up to answer
+		// it, and its failure policy lets the create through. Only while
+		// the cluster has no nodes, so nothing runs that a refusal would
+		// stop: not the Bootstrapped condition alone, which a status that
+		// was lost (a restore) or a pool added before server 0 answered
+		// also leaves unset, and a refusal then would stop a running
+		// cluster's reconcile until someone renamed it.
+		nodes, err := listNodes(ctx, r.Client, &c)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(nodes) == 0 {
+			why, reason = RefuseLongNames(&c, r.WorkerNamespace), "NamesTooLong"
+		}
 	}
 	if why != "" {
 		r.setCondition(&c, CondRefused, metav1.ConditionTrue, reason, why)

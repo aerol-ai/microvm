@@ -109,6 +109,10 @@ type imageResult struct {
 	// skipped counts the device files and FIFOs the layers held: the guest
 	// never makes one (the sandbox's /dev is the kernel's).
 	skipped int
+	// config is the image config's program fields (program.go), checked
+	// with the config's digest: nil on a cold start, whose drive holds the
+	// agent only.
+	config *imageConfig
 }
 
 // installImage reads the image drive r, checks it against digest (the
@@ -151,7 +155,12 @@ func installImage(r io.Reader, digest string, root *os.Root) (res imageResult, e
 	if hdr.Name != driveConfig {
 		return res, fmt.Errorf("the drive holds %q where the config belongs", hdr.Name)
 	}
-	if _, err := readBlob(tr, hdr, m.Config, maxConfig); err != nil {
+	configRaw, err := readBlob(tr, hdr, m.Config, maxConfig)
+	if err != nil {
+		return res, fmt.Errorf("config: %w", err)
+	}
+	config, err := parseImageConfig(configRaw)
+	if err != nil {
 		return res, fmt.Errorf("config: %w", err)
 	}
 	for i, layer := range m.Layers {
@@ -168,7 +177,7 @@ func installImage(r io.Reader, digest string, root *os.Root) (res imageResult, e
 		}
 	}
 	agent, err := installAgent(tr, root)
-	agent.skipped = res.skipped
+	agent.skipped, agent.config = res.skipped, &config
 	return agent, err
 }
 

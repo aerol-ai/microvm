@@ -58,7 +58,9 @@ type releaseFixture struct {
 	published map[int]string
 	agent     string
 	image     string
-	kms       confidential.KMS
+	// command is the create's container_command (nil: the image's own).
+	command []string
+	kms     confidential.KMS
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
@@ -93,14 +95,14 @@ func (f *releaseFixture) on(svc *Service) {
 }
 
 func (f *releaseFixture) expect(sandboxID, owner string) releaseExpect {
-	return releaseExpect{sandboxID: sandboxID, ownerRef: owner, image: f.image,
+	return releaseExpect{sandboxID: sandboxID, ownerRef: owner, image: f.image, command: confidential.CommandText(f.command),
 		identity: models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}}
 }
 
 // doc is the NSM's answer for a guest of sandboxID: the measures a good
 // guest has, with edit applied.
 func (f *releaseFixture) doc(sandboxID, owner string, nonce []byte, edit func(*nat.Doc)) []byte {
-	m := confidential.Measures{Image: confidential.PulledDigest(f.image), Agent: f.agent, Profile: confidential.ProfileSealed,
+	m := confidential.Measures{Image: confidential.PulledDigest(f.image), Agent: f.agent, Command: f.command, Profile: confidential.ProfileSealed,
 		SandboxID: sandboxID, Owner: owner, KMS: f.kms}
 	pcrs := map[int][]byte{}
 	for i, h := range f.published {
@@ -202,10 +204,16 @@ func TestReleaseGuestTokenRefuses(t *testing.T) {
 		want   string
 	}{
 		{name: "another image (PCR16)", doc: func(f *releaseFixture, d *nat.Doc) {
-			d.PCRs[16] = confidential.MeasuredPCR(fmt.Sprintf(confidential.ImageMeasure, "sha256:"+strings.Repeat("e", 64), f.agent))
+			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText("sha256:"+strings.Repeat("e", 64), f.agent, confidential.CommandImage))
 		}, want: "PCR16 is not image"},
 		{name: "an agent this server does not know (PCR16)", doc: func(f *releaseFixture, d *nat.Doc) {
-			d.PCRs[16] = confidential.MeasuredPCR(fmt.Sprintf(confidential.ImageMeasure, confidential.PulledDigest(f.image), "sha256:"+strings.Repeat("f", 64)))
+			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(f.image), "sha256:"+strings.Repeat("f", 64), confidential.CommandImage))
+		}, want: "PCR16 is not image"},
+		// The host changed the program: the guest measured and runs
+		// another command than the create named.
+		{name: "another program (PCR16 cmd=)", doc: func(f *releaseFixture, d *nat.Doc) {
+			d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(f.image), f.agent,
+				confidential.CommandText([]string{"/bin/sh", "-c", "other"})))
 		}, want: "PCR16 is not image"},
 		{name: "a profile this server does not release to (PCR17)", setup: func(h *identityHarness, _ *releaseFixture) {
 			h.svc.cfg.ConfidentialProfiles = []string{confidential.ProfileOpen}
@@ -302,6 +310,8 @@ func TestReleaseGuestTokenNeeds(t *testing.T) {
 	for name, edit := range map[string]func(*releaseExpect){
 		"an identity with no aws_role_arn": func(e *releaseExpect) { e.identity.AWSRoleARN = "" },
 		"an image not named by a digest":   func(e *releaseExpect) { e.image = "alpine:3.20" },
+		// The create named a program; the guest runs the image's own.
+		"a guest that does not run the create's command": func(e *releaseExpect) { e.command = confidential.CommandText([]string{"/srv/app"}) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, f := newReleaseHarness(t)
@@ -456,6 +466,24 @@ func TestReleaseGuestTokenFromTheRow(t *testing.T) {
 	if _, err := h.svc.GuestReleaseNonceFor(bg, "", false, cluster.GuestReleaseNonceRequest{SandboxID: resp.ID, IncarnationID: "another"}); err == nil {
 		t.Fatal("a nonce for another lifetime")
 	}
+	// The row's container_command is the program the guest must run.
+	withCmd, err := h.svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: f.image, ContainerCommand: []string{"/srv/app", "--port", "8080"},
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce, err = h.svc.GuestReleaseNonce(bg, withCmd.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.ReleaseGuestToken(bg, withCmd.ID, nonce, f.doc(withCmd.ID, "team:payments", nonce, nil)); !errors.Is(err, ErrGuestReleaseRefused) {
+		t.Fatalf("a guest of the image's own command = %v", err)
+	}
+	f.command = []string{"/srv/app", "--port", "8080"}
+	if _, err := h.svc.ReleaseGuestToken(bg, withCmd.ID, nonce, f.doc(withCmd.ID, "team:payments", nonce, nil)); err != nil {
+		t.Fatalf("the guest of the row's command: %v", err)
+	}
+	f.command = nil
 	// A sandbox with no identity has nothing to release.
 	plain, err := h.svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: f.image})
 	if err != nil {
@@ -541,11 +569,73 @@ func TestReleaseGuestTokenOnceServersSign(t *testing.T) {
 	_ = wk
 }
 
+// A mixed node (a server that also runs sandboxes) releases to its own
+// confidential sandbox's guest, before and after servers sign. Once they
+// sign, it asks itself as the owner node, so the owner check still holds:
+// a sandbox another node owns gets no nonce and no release from it. In the
+// live moves run m2-mv-12041724 the target was such a node, and every
+// start of the moved sandbox failed with "only the sandbox's owner node may
+// ask for its tokens".
+func TestReleaseGuestTokenOnAMixedNode(t *testing.T) {
+	h, _, srv, _ := identityPair(t)
+	f := newReleaseFixture(t)
+	f.on(h.svc)
+	ctx := secrets.ContextWithIncarnationID(context.Background(), "inc-1")
+	h.allow(t, "acme", "deploy", "runner")
+	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	release := func(id string) (map[string]any, error) {
+		t.Helper()
+		nonce, err := h.svc.GuestReleaseNonce(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("nonce: %w", err)
+		}
+		rel, err := h.svc.ReleaseGuestToken(ctx, id, nonce, f.doc(id, "team:acme", nonce, nil))
+		if err != nil {
+			return nil, fmt.Errorf("release: %w", err)
+		}
+		return f.tokenClaims(rel.Sealed), nil
+	}
+
+	// Before servers sign: the node is its own server, for its create.
+	done := h.svc.beginGuestRelease(f.expect("sb-conf", "team:acme"))
+	if claims, err := release("sb-conf"); err != nil || claims["sandbox"] != "sb-conf" {
+		t.Fatalf("before servers sign: %v, %v", claims, err)
+	}
+	done()
+
+	turnOnServerSigning(t, h.svc, time.Now())
+	if err := h.svc.UpkeepServerIdentityKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	own := confidentialPlacement(f.image)
+	own.OwnerNodeID = "srv-1"
+	srv.placements["sb-c"] = own
+	if claims, err := release("sb-c"); err != nil || claims["sandbox"] != "sb-c" {
+		t.Fatalf("its own sandbox once servers sign: %v, %v", claims, err)
+	}
+
+	// Another node's sandbox: refused at the nonce, and at the release
+	// with a nonce made while this node still owned it.
+	nonce, err := h.svc.GuestReleaseNonce(ctx, "sb-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.placements["sb-c"] = confidentialPlacement(f.image) // wkr-1's
+	if _, err := h.svc.GuestReleaseNonce(ctx, "sb-c"); !errors.Is(err, ErrSignNotOwner) {
+		t.Fatalf("a nonce for another node's sandbox = %v", err)
+	}
+	if _, err := h.svc.ReleaseGuestToken(ctx, "sb-c", nonce, f.doc("sb-c", "team:acme", nonce, nil)); !errors.Is(err, ErrSignNotOwner) {
+		t.Fatalf("a release for another node's sandbox = %v", err)
+	}
+}
+
 // confidentialPlacement is a placement a server recorded as confidential,
 // with image, for wkr-1 in its lifetime inc-1.
 func confidentialPlacement(image string) cluster.Placement {
 	return cluster.Placement{SandboxID: "sb-c", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:acme",
-		Confidential: true, ConfidentialImage: image,
+		Confidential: true, ConfidentialImage: image, ConfidentialCommand: confidential.CommandImage,
 		Spec: &models.CreateSandboxRequest{Image: image, Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}}}
 }
 
@@ -578,7 +668,7 @@ func TestReleaseGuestTokenUsesTheServersRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	asOther := f.doc("sb-c", "team:acme", nonce, func(d *nat.Doc) {
-		d.PCRs[16] = confidential.MeasuredPCR(fmt.Sprintf(confidential.ImageMeasure, confidential.PulledDigest(other), f.agent))
+		d.PCRs[16] = confidential.MeasuredPCR(confidential.ImageText(confidential.PulledDigest(other), f.agent, confidential.CommandImage))
 	})
 	if _, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, asOther); !errors.Is(err, ErrGuestReleaseRefused) || !strings.Contains(err.Error(), "PCR16") {
 		t.Fatalf("a guest of the spec's rewritten image = %v", err)
@@ -697,5 +787,62 @@ func TestReleaseAgents(t *testing.T) {
 	}
 	if got := late.releaseAgents(); len(got) != 1 || got[0] != "sha256:"+hex.EncodeToString(sum[:]) {
 		t.Fatalf("agents once the file is there = %v", got)
+	}
+}
+
+// The program a server releases against is the one it recorded at create
+// (PCR16 cmd=), not the spec's: an owner node that rewrites the spec's
+// container_command, and boots its guest with that command, gets no token;
+// the guest of the recorded command gets its token. A record made before
+// cluster version 24 has no command, and its guest gets nothing.
+func TestReleaseGuestTokenChecksTheRecordedProgram(t *testing.T) {
+	h, worker, srv, _ := identityPair(t)
+	f := newReleaseFixture(t)
+	f.on(h.svc)
+	f.on(worker)
+	ctx := secrets.ContextWithIncarnationID(context.Background(), "inc-1")
+	h.allow(t, "acme", "deploy", "runner")
+	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turnOnServerSigning(t, h.svc, time.Now())
+	if err := h.svc.UpkeepServerIdentityKeys(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recorded := []string{"/srv/app", "--port", "8080"}
+	p := confidentialPlacement(f.image)
+	p.ConfidentialCommand = confidential.CommandText(recorded)
+	p.Spec.ContainerCommand = []string{"/bin/sh", "-c", "other"} // the owner's spec write
+	srv.placements["sb-c"] = p
+
+	nonce, err := worker.GuestReleaseNonce(ctx, "sb-c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.command = p.Spec.ContainerCommand
+	if _, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, f.doc("sb-c", "team:acme", nonce, nil)); !errors.Is(err, ErrGuestReleaseRefused) ||
+		!strings.Contains(err.Error(), "PCR16") {
+		t.Fatalf("a guest of the spec's rewritten command = %v", err)
+	}
+	f.command = nil
+	if _, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, f.doc("sb-c", "team:acme", nonce, nil)); !errors.Is(err, ErrGuestReleaseRefused) {
+		t.Fatalf("a guest of the image's own command = %v", err)
+	}
+	f.command = recorded
+	rel, err := worker.ReleaseGuestToken(ctx, "sb-c", nonce, f.doc("sb-c", "team:acme", nonce, nil))
+	if err != nil {
+		t.Fatalf("the guest of the recorded command: %v", err)
+	}
+	if claims := f.tokenClaims(rel.Sealed); claims["sandbox"] != "sb-c" {
+		t.Fatalf("claims = %v", claims)
+	}
+
+	// A record from before version 24: no program, no nonce.
+	p.ConfidentialCommand = ""
+	srv.placements["sb-c"] = p
+	_, err = h.svc.GuestReleaseNonceFor(ctx, "wkr-1", false, cluster.GuestReleaseNonceRequest{SandboxID: "sb-c", IncarnationID: "inc-1"})
+	if !errors.Is(err, ErrGuestReleaseRefused) || !strings.Contains(err.Error(), fmt.Sprintf("has no program: a server records it at create from cluster version %d",
+		cluster.ConfidentialCommandFSMOpsVersion)) {
+		t.Fatalf("a nonce for a record with no program = %v", err)
 	}
 }

@@ -57,6 +57,10 @@ type Config struct {
 	// copies toolboxd into each sandbox pod.
 	ToolboxImage string
 	ToolboxPath  string
+	// NodeSelector and Tolerations go on every sandbox pod, to keep
+	// sandboxes on machines of their own. Nil: any machine.
+	NodeSelector map[string]string
+	Tolerations  []Toleration
 	// ToolboxPort is where toolboxd listens in the pod.
 	ToolboxPort int
 	// SpecDir keeps each sandbox's pod spec on the worker's state volume
@@ -179,6 +183,9 @@ type Driver struct {
 	listFailing bool
 	// renewNow asks RunLease for a pass at once (RenewNow).
 	renewNow chan struct{}
+	// toolboxVersions is the toolboxd versions other than this worker's
+	// that an adopt met, each logged once (noteToolboxVersion).
+	toolboxVersions sync.Map
 
 	// The warm pool (warm.go). warmMu guards: warm and parkGW, set once
 	// at wiring; parked, the pool pods this process made and has not
@@ -893,6 +900,22 @@ var _ sbruntime.NetRulesReporter = (*Driver)(nil)
 // sends the pod none, and the driver refuses any it is sent
 // (networkRuleFields).
 func (d *Driver) NetRulesEnabled() bool { return d.cfg.Egress != nil && d.cfg.Egress.Enforced }
+
+var _ sbruntime.NetRulesExplainer = (*Driver)(nil)
+
+// NetRulesOffReason is the refusal's text in pod mode: a pod has no host
+// firewall, so the host-firewall settings the other runtimes name would
+// not help. Empty while the rules hold.
+func (d *Driver) NetRulesOffReason() string {
+	switch {
+	case d.cfg.Egress == nil:
+		return "pod mode sends no sandbox pod through the egress gateway on this worker (SB_KUBEPOD_EGRESS_SERVICE is not set), so nothing would hold the rules. Install pod mode with the Helm chart, which sets it"
+	case !d.cfg.Egress.Enforced:
+		return "in pod mode the rules hold only while the sandbox namespace's NetworkPolicy keeps every sandbox pod on the egress gateway, and this worker is not told it is enforced (SB_KUBEPOD_EGRESS_ENFORCED). " +
+			"Once your network plugin enforces NetworkPolicy, set networkPolicy.enabled=true and podMode.networkPolicyEnforced=true in the Helm chart"
+	}
+	return ""
+}
 
 // stateOf maps a pod to a sandbox state. A pod still starting, or one whose
 // node stopped reporting (phase Unknown), still exists: it is started with

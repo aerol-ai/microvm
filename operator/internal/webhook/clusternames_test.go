@@ -57,9 +57,10 @@ func longestWorkerNamespace(t *testing.T, c *v1.AerolCluster, pool string) strin
 	return ""
 }
 
-// TestClusterNames: a create whose names would give a gateway or a worker
-// a record over gossip's limit is refused, naming the limit; one at the
-// longest allowed names passes. An update is never refused for names.
+// TestClusterNames: a create whose names would cut a gateway's or a
+// worker's record, or a server's past its first cut-down copy, is
+// refused, naming the limit; one at the longest allowed names passes. An
+// update is never refused for names.
 func TestClusterNames(t *testing.T) {
 	const domain = "sandboxes.payments-bank.example.com"
 	base := namedCluster("payments-prod", ns, "gvisor-general", domain)
@@ -77,7 +78,11 @@ func TestClusterNames(t *testing.T) {
 		{name: "the longest worker namespace allowed", op: admissionv1.Create, cluster: base, workerNS: longestNS},
 		{name: "one character longer", op: admissionv1.Create, cluster: base, workerNS: longestNS + "n",
 			want: "a worker in pool gvisor-general would gossip"},
-		{name: "a gateway's names", op: admissionv1.Create, cluster: namedCluster(longCluster, ns, "a", domain), workerNS: "w",
+		{name: "a server's names", op: admissionv1.Create, cluster: namedCluster(longCluster, ns, "a", domain), workerNS: "w",
+			want: "a server would gossip"},
+		// A server's cut-down copy has no public host, so a long domain
+		// binds the gateway first.
+		{name: "a gateway's names", op: admissionv1.Create, cluster: namedCluster("aerolvm", ns, "a", strings.Repeat("d", 200)+".example.com"), workerNS: "w",
 			want: "a gateway would gossip"},
 		{name: "the namespace from the request", op: admissionv1.Create, cluster: namedCluster(longCluster, "", "a", domain), reqNS: ns, workerNS: "w",
 			want: "namespace " + ns},

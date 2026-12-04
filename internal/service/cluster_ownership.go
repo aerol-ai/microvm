@@ -527,9 +527,14 @@ func (s *Service) specFromSandbox(ctx context.Context, sb *models.Sandbox) (*mod
 
 // isStoppedFirecrackerSnapshotRow reports a stopped Firecracker sandbox,
 // on either backend: no VM runs, and what Start needs (a KVM memory
-// snapshot, or a Nitro VM's kept disk) is only on this node's disk.
+// snapshot, or a Nitro VM's kept disk) is only on this node's disk. It is
+// every row reconcile keeps with no VM (reconcileKeepsUnlistedFirecracker):
+// a move's import that an older build left in error after a failed start
+// is such a sandbox too. The periodic replay looks only at these among the
+// rows with no VM, and it is the one path that settles a row whose
+// placement is deleted; a row it skipped kept its disk for good.
 func isStoppedFirecrackerSnapshotRow(sb *models.Sandbox) bool {
-	return sb != nil && models.IsFirecracker(sb.Runtime) && sb.Status == models.SandboxStatusStopped
+	return sb != nil && models.IsFirecracker(sb.Runtime) && reconcileKeepsUnlistedFirecracker(sb)
 }
 
 func clusterPortsFromSandbox(sb *models.Sandbox) map[int]cluster.ExposedPortRoute {

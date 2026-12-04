@@ -42,7 +42,7 @@ func TestOtherSystem(t *testing.T) {
 		"cryptDisk":  second(s.cryptDisk("vda", 8, nil)),
 		"switchRoot": s.switchRoot(),
 		"resolver":   s.resolver(""),
-		"exec":       s.exec(nil, nil, nil),
+		"exec":       s.exec(nil, nil, nil, ""),
 	} {
 		if !errors.Is(err, errLinuxOnly) {
 			t.Errorf("%s = %v", name, err)

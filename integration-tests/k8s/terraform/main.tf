@@ -10,8 +10,9 @@ terraform {
   required_version = ">= 1.5.0"
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.50"
+      source = "hashicorp/aws"
+      # 5.79 is the first with EKS Auto Mode (compute_config, var.auto_mode).
+      version = "~> 5.79"
     }
     # teardown.tf zips the teardown Lambda.
     archive = {
@@ -132,6 +133,97 @@ resource "aws_iam_role_policy_attachment" "cluster" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
 }
 
+# EKS Auto Mode (var.auto_mode): EKS itself runs the machines, their disks,
+# their network and load balancers, with these rights on the cluster role.
+# Block storage is V2, the one AWS's Auto Mode cluster role page names now.
+resource "aws_iam_role_policy_attachment" "cluster_auto" {
+  for_each = var.auto_mode ? toset([
+    "arn:aws:iam::aws:policy/AmazonEKSComputePolicy",
+    "arn:aws:iam::aws:policy/AmazonEKSBlockStoragePolicyV2",
+    "arn:aws:iam::aws:policy/AmazonEKSLoadBalancingPolicy",
+    "arn:aws:iam::aws:policy/AmazonEKSNetworkingPolicy",
+  ]) : toset([])
+  role       = aws_iam_role.cluster.name
+  policy_arn = each.value
+}
+
+# The managed Auto Mode policies let EKS put only its own tag keys (eks:*,
+# kubernetes.io/cluster/*) on what it makes. The run's NodeClass and gp3
+# class add the run's tags (aerol:run, aerol:ttl, ...; m4/nodes.yaml), which
+# the teardown timer, reap.sh and leak-check.sh find it by, so without this
+# every machine launch and volume create is refused and no machine ever
+# starts. This is AWS's custom-tags policy for the Auto Mode cluster role
+# (docs.aws.amazon.com/eks/latest/userguide/auto-cluster-iam-role.html):
+# its Compute, Storage and Networking statements and the tag changes, each
+# held to this cluster by the eks:eks-cluster-name tag EKS sets. The name is
+# written out rather than read from the role session's own tag, so the
+# rights reach no other cluster even if that tag changed.
+data "aws_iam_policy_document" "cluster_auto_tags" {
+  count = var.auto_mode ? 1 : 0
+  statement {
+    sid       = "Compute"
+    actions   = ["ec2:CreateFleet", "ec2:RunInstances", "ec2:CreateLaunchTemplate"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/eks:kubernetes-node-class-name"
+      values   = ["*"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/eks:kubernetes-node-pool-name"
+      values   = ["*"]
+    }
+  }
+  statement {
+    sid       = "Storage"
+    actions   = ["ec2:CreateVolume", "ec2:CreateSnapshot"]
+    resources = ["arn:aws:ec2:*:*:volume/*", "arn:aws:ec2:*:*:snapshot/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+  }
+  statement {
+    sid       = "Networking"
+    actions   = ["ec2:CreateNetworkInterface"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/eks:kubernetes-cni-node-name"
+      values   = ["*"]
+    }
+  }
+  statement {
+    sid       = "ModifyTagsOnClusterResources"
+    actions   = ["ec2:CreateTags", "ec2:DeleteTags"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_auto_tags" {
+  count  = var.auto_mode ? 1 : 0
+  name   = "auto-mode-run-tags"
+  role   = aws_iam_role.cluster.id
+  policy = data.aws_iam_policy_document.cluster_auto_tags[0].json
+}
+
 data "aws_iam_policy_document" "node_assume" {
   statement {
     actions = ["sts:AssumeRole"]
@@ -159,6 +251,17 @@ resource "aws_iam_role_policy_attachment" "node" {
   policy_arn = each.value
 }
 
+# An Auto Mode machine takes the node role through the run's NodeClass
+# (m4/nodes.yaml): the two policies AWS names for such a machine.
+resource "aws_iam_role_policy_attachment" "node_auto" {
+  for_each = var.auto_mode ? toset([
+    "arn:aws:iam::aws:policy/AmazonEKSWorkerNodeMinimalPolicy",
+    "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryPullOnly",
+  ]) : toset([])
+  role       = aws_iam_role.node.name
+  policy_arn = each.value
+}
+
 # --- EKS ---------------------------------------------------------------
 
 resource "aws_eks_cluster" "this" {
@@ -178,15 +281,82 @@ resource "aws_eks_cluster" "this" {
     public_access_cidrs     = var.api_allowed_cidrs
   }
 
+  # EKS Auto Mode (var.auto_mode). EKS runs DNS, kube-proxy, the VPC CNI and
+  # the EBS driver on each machine itself, so it wants its own add-ons off,
+  # and compute, block storage and load balancing on together. No built-in
+  # node pools: the run's own NodeClass tags every machine with the run and
+  # its NodePool caps them (m4/nodes.yaml), so the cost guards, the teardown
+  # timer and reap.sh see all of them. Both defaults below are what a
+  # cluster without auto_mode always had, so today's runs plan no change.
+  bootstrap_self_managed_addons = !var.auto_mode
+  dynamic "compute_config" {
+    for_each = var.auto_mode ? [1] : []
+    content {
+      enabled    = true
+      node_pools = []
+    }
+  }
+  dynamic "kubernetes_network_config" {
+    for_each = var.auto_mode ? [1] : []
+    content {
+      elastic_load_balancing {
+        enabled = true
+      }
+    }
+  }
+  dynamic "storage_config" {
+    for_each = var.auto_mode ? [1] : []
+    content {
+      block_storage {
+        enabled = true
+      }
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.auto_mode || (var.worker_count == 0 && !var.karpenter && var.nitro_count == 0 && !var.ebs_csi && !var.network_policy && !var.bank_drills)
+      error_message = "auto_mode runs every machine from the run's own NodePool, with EKS's own disks and network policy: it takes no worker_count, karpenter, nitro_count, ebs_csi, network_policy or bank_drills."
+    }
+  }
+
   # The teardown timer (teardown.tf) outlives the cluster on a destroy:
   # Terraform removes the cluster first, then the schedules and the rights
   # that would remove it.
-  depends_on = [aws_iam_role_policy_attachment.cluster, aws_scheduler_schedule.teardown, aws_iam_role_policy.teardown]
+  depends_on = [aws_iam_role_policy_attachment.cluster, aws_iam_role_policy_attachment.cluster_auto, aws_iam_role_policy.cluster_auto_tags, aws_scheduler_schedule.teardown, aws_iam_role_policy.teardown]
+}
+
+# A NodeClass with a role of its own (the run's, m4/nodes.yaml) needs an
+# EC2 access entry for that role: EKS makes one only for its built-in node
+# pools, which an auto_mode run turns off.
+resource "aws_eks_access_entry" "auto_node" {
+  count         = var.auto_mode ? 1 : 0
+  cluster_name  = aws_eks_cluster.this.name
+  principal_arn = aws_iam_role.node.arn
+  type          = "EC2"
+}
+
+resource "aws_eks_access_policy_association" "auto_node" {
+  count         = var.auto_mode ? 1 : 0
+  cluster_name  = aws_eks_cluster.this.name
+  principal_arn = aws_iam_role.node.arn
+  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy"
+  access_scope {
+    type = "cluster"
+  }
+  depends_on = [aws_eks_access_entry.auto_node]
 }
 
 # One small untainted node for the system add-ons (CoreDNS), so the worker
-# node can carry the worker taint and hold nothing but the worker pod.
+# node can carry the worker taint and hold nothing but the worker pod. None
+# with auto_mode: EKS runs those add-ons on every machine itself.
+moved {
+  from = aws_eks_node_group.system
+  to   = aws_eks_node_group.system[0]
+}
+
 resource "aws_eks_node_group" "system" {
+  count           = var.auto_mode ? 0 : 1
   cluster_name    = aws_eks_cluster.this.name
   node_group_name = "system"
   node_role_arn   = aws_iam_role.node.arn

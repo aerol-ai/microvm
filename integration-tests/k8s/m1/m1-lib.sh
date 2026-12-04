@@ -1,5 +1,7 @@
 # m1-lib.sh: helpers for m1-eks.sh (the M1 EKS drill). Source it; it needs
-# name, sd, dry, sha and K8S (integration-tests/k8s) set first.
+# name, sd, dry, sha and K8S (integration-tests/k8s) set first. The M4 kit
+# (m4/m4-eks.sh) sources it too, with M1LIB_KIT=m4 (its log and result
+# files, its script's name in the keeper check) and M1LIB_GW_PORT set.
 # shellcheck shell=bash
 #
 # Every call that reaches AWS or the cluster goes through x (or k, hm), so a
@@ -13,7 +15,7 @@ ns=aerolvm-system
 workers=aerolvm-workers
 cname=aerolvm
 release=aerolvm
-gw_lport="${M1_GW_PORT:-21410}"
+gw_lport="${M1LIB_GW_PORT:-${M1_GW_PORT:-21410}}"
 DEBUG_IMAGE=public.ecr.aws/amazonlinux/amazonlinux:2023
 ALPINE=public.ecr.aws/docker/library/alpine:3.20
 # Not the warm pool's image: a gVisor sandbox that must move with its memory
@@ -21,11 +23,11 @@ ALPINE=public.ecr.aws/docker/library/alpine:3.20
 # carries the pool's park socket; live run m1d-2).
 BUSYBOX=public.ecr.aws/docker/library/busybox:1.36
 
-say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$sd/m1.log" >&2; }
-# result PASS|FAIL|SKIP|INFO <item> <detail>: one line in $sd/m1.txt.
+say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$sd/${M1LIB_KIT:-m1}.log" >&2; }
+# result PASS|FAIL|SKIP|INFO <item> <detail>: one line in $sd/m1.txt (m4.txt).
 result() {
   if [[ "$dry" == 1 ]]; then echo "dry-run: (a result line for $2; no verdict in a dry run)" >&2; return 0; fi
-  echo "$1 $2 $3" | tee -a "$sd/m1.txt" "$sd/m1.log"
+  echo "$1 $2 $3" | tee -a "$sd/${M1LIB_KIT:-m1}.txt" "$sd/${M1LIB_KIT:-m1}.log"
 }
 now() { date +%s; }
 
@@ -51,6 +53,7 @@ tfout() {
       zones) echo '["us-east-1a","us-east-1b"]' ;;
       region) echo us-east-1 ;;
       ecr_registry) echo "111122223333.dkr.ecr.us-east-1.amazonaws.com/$name" ;;
+      subnet_ids) echo '["subnet-dry-a","subnet-dry-b"]' ;;
       *) echo "dry-$1" ;;
     esac
     return 0
@@ -67,7 +70,7 @@ tfout() {
 # or another cluster's kubeconfig. gated says a gate passed in this run.
 refused=0
 gated=0
-refuse() { echo "m1-eks.sh: refusing to run: $*" >&2; refused=1; exit 2; }
+refuse() { echo "${M1LIB_KIT:-m1}-eks.sh: refusing to run: $*" >&2; refused=1; exit 2; }
 # bounded <seconds> <command...>: command with a time limit; its own exit
 # status (128 + n when signal n ended it), or 124 (timeout(1)'s) when the
 # limit ended it. macOS has no GNU timeout, and GNU timeout would put the
@@ -279,7 +282,7 @@ gw_keeper_stop() {
   # port-forward on this run's port with this run's kubeconfig. A pid the
   # system has given to another process since is left alone. The files are
   # emptied once read.
-  if [[ -n "$k" ]] && pid_runs "$k" "m1-eks.sh $name "; then kill "$k" 2>/dev/null || true; fi
+  if [[ -n "$k" ]] && pid_runs "$k" "${M1LIB_KIT:-m1}-eks.sh $name "; then kill "$k" 2>/dev/null || true; fi
   if [[ -n "$f" ]] && pid_runs "$f" "port-forward svc/aerolvm-gateway $gw_lport:21212" && pid_runs "$f" "$sd/kubeconfig"; then
     kill "$f" 2>/dev/null || true
   fi

@@ -33,16 +33,19 @@ func TestEvidencePackListsVerifyRules(t *testing.T) {
 	}
 }
 
-// Every check verify reports on a full cluster-mode install is a rule in
-// the registry, and every rule is reported: the registry is the whole list.
+// Every check verify reports on a full cluster-mode install, default or pod
+// mode, is a rule in the registry, and every rule is reported by one of the
+// two: the registry is the whole list.
 func TestVerifyReportsEveryRule(t *testing.T) {
 	seen := map[string]bool{}
-	for _, c := range k8sVerify(context.Background(), clusterK8s().env(), k8sClusterOpts) {
-		name := c.Name
-		for _, rt := range k8sClusterOpts.probeRuntimes {
-			name = strings.Replace(name, "a "+rt+" sandbox", "a <runtime> sandbox", 1)
+	for _, f := range []*fakeK8s{clusterK8s(), podModeClusterK8s()} {
+		for _, c := range k8sVerify(context.Background(), f.env(), k8sClusterOpts) {
+			name := c.Name
+			for _, rt := range k8sClusterOpts.probeRuntimes {
+				name = strings.Replace(name, "a "+rt+" sandbox", "a <runtime> sandbox", 1)
+			}
+			seen[name] = true
 		}
-		seen[name] = true
 	}
 	for _, rule := range k8sVerifyRules {
 		if !seen[rule] {

@@ -445,6 +445,13 @@ func (s *linuxSystem) resolver(conf string) error {
 var initrdFiles = []string{"/init", mkfsBinary, mkfsConf, "/etc/mtab", initrdResolvConf, mkfsLoader,
 	"/lib/libext2fs.so.2", "/lib/libe2p.so.2", "/lib/libcom_err.so.2", "/lib/libblkid.so.1", "/lib/libuuid.so.1", "/lib/libc.so.6"}
 
-func (s *linuxSystem) exec(agent *os.File, argv, env []string) error {
+func (s *linuxSystem) exec(agent *os.File, argv, env []string, dir string) error {
+	// After switchRoot: dir resolves inside the sandbox's root.
+	if dir != "" {
+		_ = sysMkdirAll(dir, 0o755)
+		if err := sysChdir(dir); err != nil {
+			return fmt.Errorf("the image's working folder %s: %w", dir, err)
+		}
+	}
 	return sysExecveat(agent.Fd(), argv, env)
 }

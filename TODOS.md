@@ -12,6 +12,31 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## `aerolvm k8s verify` reads two pod-mode rules by their text (CLI, Kubernetes)
+
+- **What:** two pod-mode checks in `cmd/aerolvm/k8s_podmode.go` stop short
+  of what they name.
+  - `k8sRuntimeClasses` takes an admission policy as the RuntimeClass rule
+    when one of its expressions contains `runtimeClassName`. An expression
+    that names the field and allows a pod without it still passes. Which
+    namespaces, pods and operations the policy and its binding take is
+    checked (their `matchConstraints` and `matchResources`).
+  - In cluster mode, `k8sGatewayPolicies` reads only the NetworkPolicies
+    for "each worker's sandboxes reach their own worker's gateway alone".
+    The probe's test sandboxes try private addresses and the API server,
+    not the gateway ports of other workers.
+- **Why:** found in the review of M4 PR 12 (#1579). Neither is a hole in
+  the install, which the chart makes right; they are what verify would
+  miss on a cluster someone changed by hand.
+- **Fix sketch:** for the first, make a test pod with no
+  `runtimeClassName` in the sandbox namespace with `--dry-run=server` and
+  expect the admission refusal, in place of the text match. For the
+  second, have one probe sandbox per worker dial another worker's gateway
+  port and expect a timeout.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## An orphaned recreate-policy sandbox answers 410 while it waits for room (API, cluster)
 
 - **What:** a `failover.policy=recreate` sandbox orphaned because no node had
@@ -26,6 +51,33 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
   503 with Retry-After ("waiting for a node with room") instead of 410, in
   both lookups and in the error classifier. Keep 410 for every other orphan.
 - **Effort:** human S / CC S. **Priority:** P2.
+
+---
+
+## A stopped isolate sandbox is deleted after a sandboxd restart (runtime, isolate)
+
+- **What:** at boot the isolate driver takes back only started sandboxes
+  (`AdoptSandboxes` in `internal/runtime/isolate/adopt.go`, and
+  `AdoptIsolateSandboxes` in `internal/service/isolate_adopt.go`; both keep
+  rows whose status is started). A stopped isolate row is then not in the
+  driver: `Driver.Inspect` answers no state and no error, which reconcile
+  reads as gone, and the first pass deletes the row, its routes and its
+  placement (the "no runtime" branch of `Reconcile`, which keeps unlisted
+  WASM and Firecracker rows only). A start that comes before that pass
+  finds no record either: `Driver.Start` also answers no state and no
+  error, and `startSandboxLocked` reads `state.StartedAt` from it.
+- **Why:** found while auditing failed-start paths (#1589). Checked with a
+  throwaway reconcile test: a stopped isolate row
+  that the driver does not list is deleted. Within one sandboxd run the
+  driver keeps a stopped sandbox's record (`Driver.Stop`), so it takes a
+  restart.
+- **Fix sketch:** register stopped isolate rows at boot too, for a reload
+  on their next start, as `registerForReload` does for a started row whose
+  host is gone; or keep an unlisted stopped isolate row in reconcile, as a
+  WASM one is kept. Make `Driver.Start` answer an error for a sandbox it
+  does not know, not (nil, nil).
+- **Effort:** human S / CC S. **Priority:** P1 (a restart loses stopped
+  sandboxes).
 
 ---
 

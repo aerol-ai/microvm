@@ -1,0 +1,658 @@
+#!/usr/bin/env bash
+# m4-eks.sh: the live proof for M4, pod mode (plans/security-gaps-m1-m4.md
+# §6.5): AerolVM with install.mode: pod on an EKS Auto Mode cluster, each
+# sandbox a pod on Auto Mode's isolated-sandbox RuntimeClass, and N1's
+# numbers for §6.4.
+#
+#   m4-eks.sh <name> estimate          # the cost table; makes nothing
+#   m4-eks.sh <name> all               # every step below in order, then down
+#   m4-eks.sh <name> <step> [step...]
+#   DRY_RUN=1 m4-eks.sh <name> all     # the plan, the cost and every AWS,
+#                                      # kubectl and Helm call; calls none
+#
+# It spends real AWS money (README.md beside it): the owner says yes first.
+#
+# Run it from a checkout of the commit under test. cluster.sh and its
+# Terraform state (integration-tests/k8s/.state/<name>/) are this
+# checkout's; the chart, `aerolvm k8s verify` and the images come from the
+# commit AEROL_BUILD_REF names (default HEAD), never from the working tree.
+# The images are built inside the cluster from that commit's source (~12 MB
+# to S3). Nothing large leaves this machine.
+#
+# One cluster (us-east-1, EKS 1.36, Auto Mode, two zones) with no node
+# group: every machine comes from the run's NodePool (nodes.yaml), of the
+# types M4_TYPES, at most M4_MAX_CPU CPUs of them at once, each tagged with
+# the run. AWS's own teardown timer deletes the cluster at the TTL.
+#
+# Steps, in the order `all` runs them:
+#   estimate  cost.py: planned and worst case; exit 3 past M4_CEILING ($8)
+#   up        estimate, then cluster.sh up --auto-mode
+#   nodes     the run's NodeClass and NodePool, network policy on, a gp3
+#             class; the RuntimeClass M4_RUNTIME_CLASS must be there, and
+#             one machine, tagged with the run, Ready (8 minutes at most)
+#   build     source to S3; aerolvm and aerolvm-operator built in the cluster
+#   install   cert-manager; the chart in pod mode, cluster mode
+#             (values.yaml); the AerolCluster Ready, 2 workers Serving
+#   verify    aerolvm k8s verify (pod mode's own walls)
+#   n1        N1 from a pod in the cluster (n1/bench.sh pm-*), one worker
+#             open: cold creates, warm-pool creates, a burst, exec round
+#             trips, and the Kubernetes writes per create; n1-stats.py
+#   proof     podmode-cluster.sh on this cluster (AEROL_PODCLUSTER_EKS=1): a
+#             gateway per worker, failover behind the fence, a lost worker's
+#             sandboxes swept, drain, a cut-off worker kept
+#   final     verify again; evidence
+#   down      the chart, its volumes and the worker namespace, cluster.sh
+#             down (the NodePool and NodeClass first), leak-check.sh; a
+#             leak or a spend past the limit fails the run (exit 6)
+# Not in `all`: teardown (diag, then down: what on_exit runs, with no
+# terminal).
+#
+# up, nodes, build and install are what the rest needs: one that fails ends
+# the run (and `all` tears it down unless M4_KEEP=1). verify, n1, proof and
+# final are checks: a failure is a FAIL line in .state/<name>/m4.txt, its
+# diagnostics are saved, and the run goes on.
+#
+# Cost guards: up refuses when cost.py's worst case passes M4_CEILING. After
+# every step the spend so far and its projection go to .state/<name>/cost.log;
+# a projection past M4_COST_LIMIT stops the run and tears it down. A run of
+# `all` tears itself down whatever stops it (on_exit), in a session of its
+# own that a second Ctrl-C does not reach. The cluster, its machines and
+# volumes carry aerol:ttl; the teardown timer deletes the cluster at that
+# time, and reap.sh removes what is left after it. down tears down by name
+# (cluster.sh down <name>), then leak-check.sh lists anything of the run
+# still in AWS.
+#
+# Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M4_CEILING (8),
+# M4_COST_LIMIT (5.5), M4_TTL_HOURS (4), M4_KEEP (0|1), M4_TEARDOWN_ON_EXIT
+# (0|1), HELM (a Helm 3.8+), M4_RUNTIME_CLASS (isolated-sandbox), M4_TYPES
+# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (16), M4_DISK_GIB (60),
+# M4_N1_COLD (30), M4_N1_WARM (30), M4_N1_BURST (10), M4_N1_EXEC (20),
+# M4_N1_COLD_CPU (1), M4_N1_MEMORY_MB (512), M4_N1_PHASE_WAIT (1500),
+# M4_PROOF_MEMORY_MB (512), M4_GW_PORT (21420, the local end of the API's
+# port-forward), M4_PROOF_PORT (21421, the proof's own).
+set -euo pipefail
+# bash 4 or newer: macOS's /bin/bash is 3.2 (`brew install bash`).
+[[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m4-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
+# ME: the folder this file is in: the checkout's m4/, or .state/<name>/ for
+# the copy on_exit runs (keep_copy). HERE: the kit's folder, which that copy
+# is told (M4_KIT_DIR).
+ME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="${M4_KIT_DIR:-$ME}"
+K8S="$(cd "$HERE/.." && pwd)"
+REPO="$(cd "$K8S/../.." && pwd)"
+usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+name="${1:-}"; [[ -n "$name" ]] || usage
+shift
+[[ $# -gt 0 ]] || usage
+bad() { echo "m4-eks.sh: $*; nothing ran" >&2; exit 2; }
+case "${DRY_RUN:-0}" in
+  0|1) dry="${DRY_RUN:-0}" ;;
+  *) bad "DRY_RUN must be 0 or 1, not \"$DRY_RUN\"" ;;
+esac
+[[ "$name" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || bad "\"$name\" is not a cluster.sh run name"
+# The settings, checked before anything runs: each goes into a manifest, a
+# request or a flag as it is.
+class="${M4_RUNTIME_CLASS:-isolated-sandbox}"
+types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
+max_cpu="${M4_MAX_CPU:-16}"
+disk="${M4_DISK_GIB:-60}"
+ttl_h="${M4_TTL_HOURS:-4}"
+[[ "$class" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || bad "M4_RUNTIME_CLASS \"$class\" is not a RuntimeClass name"
+[[ "$types" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large(,[a-z][a-z0-9-]*\.[0-9]*x?large)*$ ]] ||
+  bad "M4_TYPES is machine types, comma-separated (m7i.xlarge,m6i.xlarge)"
+[[ "$max_cpu" =~ ^[1-9][0-9]*$ && "$disk" =~ ^[1-9][0-9]*$ && "$ttl_h" =~ ^[1-9][0-9]?$ ]] ||
+  bad "M4_MAX_CPU, M4_DISK_GIB and M4_TTL_HOURS are whole numbers above 0"
+for v in M4_N1_COLD M4_N1_WARM M4_N1_BURST M4_N1_EXEC M4_N1_MEMORY_MB M4_N1_PHASE_WAIT M4_PROOF_MEMORY_MB M4_GW_PORT M4_PROOF_PORT; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+$ ]] || bad "$v is a whole number"
+done
+for v in M4_N1_COLD_CPU M4_CEILING M4_COST_LIMIT; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad "$v is a number"
+done
+for v in M4_KEEP M4_TEARDOWN_ON_EXIT; do
+  case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
+done
+sd="$K8S/.state/$name"
+mkdir -p "$sd/evidence"
+# Owner only: the folder holds the run's kubeconfig, the admin token, the
+# Terraform state and build-job.yaml (a presigned URL that carries a
+# session token). cluster.sh may have made it first, with the default mode.
+chmod 700 "$sd"
+# keep_copy: this script and m1-lib.sh copied into $sd, and SELF set to the
+# copy, which on_exit's teardown runs: a branch switched in the checkout
+# while the run goes on must not change what tears it down. Each copy is a
+# new file moved into place, never a copy over the old one (a teardown still
+# reading the old one keeps it). The copy itself (ME is $sd) copies nothing.
+keep_copy() {
+  SELF="$sd/$(basename "${BASH_SOURCE[0]}")"
+  [[ "$ME" != "$sd" ]] || return 0
+  cp "${BASH_SOURCE[0]}" "$SELF.new.$$"
+  mv -f "$SELF.new.$$" "$SELF"
+  cp "$K8S/m1/m1-lib.sh" "$sd/m1-lib.sh.new.$$"
+  mv -f "$sd/m1-lib.sh.new.$$" "$sd/m1-lib.sh"
+}
+keep_copy
+lib="$K8S/m1/m1-lib.sh"
+[[ "$ME" != "$sd" ]] || lib="$sd/m1-lib.sh"
+sha="$(git -C "$REPO" rev-parse "${AEROL_BUILD_REF:-HEAD}^{commit}")"
+T1=v0.0.0-m4pod.1
+# m1-lib.sh's helpers, with this kit's log and result files (m4.log, m4.txt)
+# and its own API port.
+M1LIB_KIT="m4"
+M1LIB_GW_PORT="${M4_GW_PORT:-21420}"
+# shellcheck source=../m1/m1-lib.sh
+source "$lib"
+# made_here: this process called cluster.sh up (step_up sets it).
+made_here=0
+CERT_MANAGER_VERSION=v1.21.3
+CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
+sns=aerolvm-sandboxes
+
+chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tree)/charts/aerolvm"; }
+# m4_diag <label>: m1-lib.sh's diag, and what pod mode adds: the sandbox
+# pods, the machines and what Auto Mode made for them, the RuntimeClasses.
+m4_diag() {
+  diag "$1"
+  [[ "$dry" == 1 ]] && return 0
+  ctx_ok || return 0
+  local d; d="$sd/evidence/diag-$1-podmode-$(date +%H%M%S)"
+  mkdir -p "$d"
+  kr -n "$sns" get pods -o wide > "$d/sandbox-pods.txt" 2>&1 || true
+  kr -n "$sns" get events --sort-by=.lastTimestamp > "$d/sandbox-events.txt" 2>&1 || true
+  kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone > "$d/nodes.txt" 2>&1 || true
+  kr get nodepools.karpenter.sh,nodeclaims.karpenter.sh -o wide > "$d/nodeclaims.txt" 2>&1 || true
+  kr get runtimeclass -o yaml > "$d/runtimeclasses.yaml" 2>&1 || true
+}
+workers_serving() {
+  local n=0 p
+  for p in $(worker_pods); do serving "$p" && n=$((n + 1)); done
+  [[ "$n" -ge "$1" ]]
+}
+cluster_ready() {
+  [[ "$(kr -n "$ns" get aerolcluster "$cname" -o jsonpath='{.status.phase}' 2>/dev/null)" == Ready ]] && workers_serving 2
+}
+
+plan() {
+  echo "PLAN m4 run $name: steps ${steps[*]}"
+  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-operator); chart in pod mode, cluster mode; RuntimeClass $class"
+  echo "PLAN machines: EKS Auto Mode, NodePool of $types, at most $max_cpu CPUs at once, ${disk} GiB disk each; TTL ${ttl_h} h"
+  echo "PLAN guards: refuse past \$${M4_CEILING:-8} worst case; stop and tear down past \$${M4_COST_LIMIT:-5.5} projected;" \
+    "AWS's timer deletes the cluster at the TTL; leak check after down"
+}
+
+# --- estimate and up ---------------------------------------------------------------
+step_estimate() {
+  python3 -I "$HERE/cost.py" --ceiling "${M4_CEILING:-8}" --ttl-hours "$ttl_h" --types "$types" --max-cpu "$max_cpu" \
+    --json "$sd/estimate.json" | tee "$sd/estimate.txt"
+}
+step_up() {
+  step_estimate
+  # From here this process makes the cluster, so on_exit may tear it down.
+  # Not before: a refused estimate never tears down an older cluster that
+  # used the same name (its Terraform state is in the same folder).
+  made_here=1
+  # The running cost (cost_check) counts the cluster from here.
+  [[ "$dry" == 1 ]] || date +%s > "$sd/cost-start"
+  # --type: the zones are those that offer the first machine type.
+  x "$K8S/cluster.sh" up "$name" --auto-mode --ttl "${ttl_h}h" --zones 2 --type "${types%%,*}" \
+    --ecr aerolvm,aerolvm-operator --teardown
+}
+
+# --- nodes, build, install ---------------------------------------------------------
+step_nodes() {
+  gate
+  local ttl subnets zones
+  ttl="$(jq -r .ttl "$sd/run.tfvars.json" 2>/dev/null || echo dry-ttl)"
+  subnets="$(tfout subnet_ids | jq -r '.[] | "    - id: \"" + . + "\""')"
+  zones="$(tfout zones | jq -r 'join(", ")')"
+  sed -e "s|@@NODE_ROLE@@|$(tfout node_role_name)|" -e "s|@@CLUSTER_SG@@|$(tfout cluster_security_group_id)|" \
+    -e "s|@@DISK_GIB@@|$disk|" -e "s|@@TTL@@|$ttl|g" -e "s|@@NAME@@|$name|g" -e "s|@@TYPES@@|${types//,/, }|" \
+    -e "s|@@ZONES@@|$zones|" -e "s|@@MAX_CPU@@|$max_cpu|" "$HERE/nodes.yaml" |
+    SUBNETS="$subnets" awk '$0 == "@@SUBNETS@@" {print ENVIRON["SUBNETS"]; next} {print}' > "$sd/nodes.yaml"
+  k apply -f - < "$sd/nodes.yaml" >/dev/null
+  # Auto Mode's own RuntimeClass (Kubernetes 1.36 and later): pod mode's
+  # sandboxes all run on it.
+  if ! wait_until 300 "RuntimeClass $class" kr get runtimeclass "$class"; then
+    say "nodes: no RuntimeClass $class in the cluster"
+    return 1
+  fi
+  # One machine of the NodePool, Ready and tagged with the run, before any
+  # step puts work on it. If EKS may not set the run's tags (the cluster
+  # role's custom-tags policy, terraform/main.tf), it launches nothing, and
+  # each later step would wait out its own long timeout instead. Nothing
+  # is pending yet, so a small pod asks for the machine.
+  k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: { name: m4-first-machine, namespace: default }
+spec:
+  nodeSelector: { karpenter.sh/nodepool: aerolvm }
+  containers:
+    - name: wait
+      image: $ALPINE
+      command: [sleep, "3600"]
+      resources: { requests: { cpu: 100m, memory: 64Mi } }
+YAML
+  local up=0
+  wait_until 480 "a machine of NodePool aerolvm Ready, tagged aerol:run=$name" tagged_machine_ready && up=1
+  k -n default delete pod m4-first-machine --ignore-not-found --wait=false >/dev/null || true
+  if [[ "$up" != 1 ]]; then
+    say "nodes: no machine of NodePool aerolvm came up tagged with the run in 8 minutes; the NodeClaims in the diagnostics say why"
+    m4_diag nodes
+    return 1
+  fi
+  say "nodes: NodePool aerolvm ($types, at most $max_cpu CPUs), network policy on; RuntimeClass $class; a tagged machine Ready"
+}
+# tagged_machine_ready: a node of the NodePool is Ready, and AWS shows a
+# running machine with both the run's tag and EKS's cluster tag.
+tagged_machine_ready() {
+  kr get nodes -l karpenter.sh/nodepool=aerolvm \
+    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | grep -qx True &&
+    [[ -n "$(aws ec2 describe-instances --region us-east-1 --filters "Name=tag:aerol:run,Values=$name" \
+      "Name=tag:eks:eks-cluster-name,Values=$name" Name=instance-state-name,Values=running \
+      --query 'Reservations[].Instances[].InstanceId' --output text)" ]]
+}
+
+# ecr_secret <registry host>: the ecr-push Secret (a docker config.json for
+# BuildKit), with the ECR password read from stdin.
+ecr_secret() {
+  python3 -I -c '
+import base64, json, sys
+host, pw = sys.argv[1], sys.stdin.read().strip()
+b64 = lambda x: base64.b64encode(x.encode()).decode()
+conf = json.dumps({"auths": {host: {"username": "AWS", "password": pw, "auth": b64("AWS:" + pw)}}})
+print(json.dumps({"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+                  "metadata": {"name": "ecr-push", "namespace": "aerolvm-build"},
+                  "data": {".dockerconfigjson": b64(conf)}}))' "$1"
+}
+step_build() {
+  gate
+  local region reg bucket key url pass st=""
+  region="$(tfout region)"; reg="$(tfout ecr_registry)"
+  if [[ "$dry" == 1 ]]; then bucket=aerol-itest-artifacts-111122223333; else
+    bucket="aerol-itest-artifacts-$(aws sts get-caller-identity --query Account --output text)"; fi
+  key="k8s-m4/$sha.tar.gz"
+  if [[ "$dry" == 1 ]]; then
+    echo "dry-run: git archive --format=tar.gz $sha | aws s3 cp --region us-east-1 - s3://$bucket/$key (if absent)" >&2
+    url="https://$bucket.s3.amazonaws.com/$key?X-Amz-Signature=dry&X-Amz-Expires=21600"
+    pass=dry
+  else
+    aws s3api head-object --region us-east-1 --bucket "$bucket" --key "$key" >/dev/null 2>&1 ||
+      git -C "$REPO" archive --format=tar.gz "$sha" | aws s3 cp --region us-east-1 - "s3://$bucket/$key" >/dev/null
+    url="$(aws s3 presign "s3://$bucket/$key" --expires-in 21600 --region us-east-1)"
+    pass="$(aws ecr get-login-password --region "$region")"
+  fi
+  say "build: $sha as $T1; source s3://$bucket/$key"
+  k create namespace aerolvm-build --dry-run=client -o yaml | k apply -f - >/dev/null
+  # ECR's push token (12 hours), for BuildKit only; in a dry run a
+  # placeholder. The Secret is built from stdin, so the token is on no
+  # command line and never printed.
+  printf '%s' "$pass" | ecr_secret "${reg%%/*}" | k apply -f - >/dev/null
+  # In a sed replacement & is "what matched": the presigned URL's & signs
+  # are escaped. The file is made new, owner only: the URL carries a
+  # session token.
+  ( umask 077
+    rm -f "$sd/build-job.yaml"
+    sed -e "s|@@SOURCE_URL@@|${url//&/\\&}|" -e "s|@@REGISTRY@@|$reg|g" -e "s|@@SHA@@|$sha|g" \
+      -e "s|@@SHORT@@|${sha:0:8}|g" -e "s|@@T1@@|$T1|g" "$HERE/build-job.yaml" > "$sd/build-job.yaml" )
+  k apply -f - < "$sd/build-job.yaml" >/dev/null
+  if [[ "$dry" == 1 ]]; then echo "dry-run: (wait up to 45 min for job/images-${sha:0:8})" >&2; return 0; fi
+  for _ in $(seq 1 180); do
+    st="$(kr -n aerolvm-build get "job/images-${sha:0:8}" -o jsonpath='{.status.succeeded}/{.status.failed}')"
+    [[ "$st" == 1/* || "$st" == */1 ]] && break
+    sleep 15
+  done
+  kr -n aerolvm-build logs "job/images-${sha:0:8}" --all-containers --tail=-1 > "$sd/build.log" 2>&1 || true
+  if [[ "$st" != 1/* ]] || ! grep -q 'images: done' "$sd/build.log"; then
+    say "build: FAILED ($st); last lines:"; tail -30 "$sd/build.log" >&2
+    return 1
+  fi
+  say "build: images pushed to $reg"
+}
+
+step_install() {
+  gate
+  local zones
+  x curl -fsSL -o "$sd/cert-manager.yaml" "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+  [[ "$dry" == 1 ]] || echo "$CERT_MANAGER_SHA256  $sd/cert-manager.yaml" | shasum -a 256 -c - >/dev/null
+  # Cluster mode needs it: the operator's webhook certificate.
+  k apply -f "$sd/cert-manager.yaml" >/dev/null
+  k -n cert-manager wait --for=condition=Available deployment --all --timeout=10m >/dev/null
+  # Servers, gateways and the operator run under restricted, as the workers
+  # do (the chart labels the worker and sandbox namespaces).
+  k create namespace "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null
+  k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
+  zones="$(tfout zones | jq -r 'join(", ")')"
+  sed -e "s|@@REGISTRY@@|$(tfout ecr_registry)|" -e "s|@@TAG@@|$T1|g" -e "s|@@ZONES@@|$zones|" \
+    -e "s|@@CLASS@@|$class|" "$HERE/values.yaml" > "$sd/values.yaml"
+  hm upgrade --install "$release" "$(chart_dir)" -n "$ns" -f "$sd/values.yaml" >/dev/null
+  if ! wait_until 1500 "the AerolCluster Ready and 2 workers Serving" cluster_ready; then m4_diag install; return 1; fi
+  say "install: chart $T1 in pod mode; workers: $(worker_pods | tr '\n' ' ')"
+}
+
+# --- checks ------------------------------------------------------------------------
+step_verify() { gate; verify pod; }
+
+# bench_up: the N1 bench pod (Amazon Linux 2023: bash, curl; bench.sh adds
+# kubectl and jq), in a namespace of its own. The admin token reaches it as
+# a Secret; its service account may only watch pods and events in the
+# sandbox namespace, to count the writes each create costs there.
+bench_up() {
+  [[ "$dry" != 1 ]] && kr -n m4-bench get pod m4-bench >/dev/null 2>&1 && return 0
+  k create namespace m4-bench --dry-run=client -o yaml | k apply -f - >/dev/null
+  if [[ "$dry" == 1 ]]; then echo "dry-run: secret m4-bench/bench-token from the admin token (never printed)" >&2
+  else kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench create secret generic bench-token --from-file=TOKEN="$(token_file)" \
+    --dry-run=client -o yaml | kubectl --kubeconfig "$sd/kubeconfig" apply -f - >/dev/null; fi
+  k -n m4-bench create configmap bench --from-file=bench.sh="$K8S/n1/bench.sh" --from-file=n1-run.sh="$HERE/n1-run.sh" \
+    --dry-run=client -o yaml | k apply -f - >/dev/null
+  k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: m4-bench, namespace: m4-bench }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: m4-bench-watch, namespace: $sns }
+rules:
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: m4-bench-watch, namespace: $sns }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: m4-bench-watch }
+subjects: [{ kind: ServiceAccount, name: m4-bench, namespace: m4-bench }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: m4-bench, namespace: m4-bench }
+spec:
+  serviceAccountName: m4-bench
+  containers:
+    - name: bench
+      image: $DEBUG_IMAGE
+      command: [sleep, infinity]
+      env:
+        - { name: AV_URL, value: "http://aerolvm-gateway.$ns.svc:21212" }
+        - name: AV_TOKEN
+          valueFrom: { secretKeyRef: { name: bench-token, key: TOKEN } }
+        - { name: WATCH_NS, value: "$sns" }
+        - { name: PM_RUNTIME, value: gvisor }
+        - { name: PM_COLD_CPU, value: "${M4_N1_COLD_CPU:-1}" }
+        - { name: PM_MEMORY_MB, value: "${M4_N1_MEMORY_MB:-512}" }
+      volumeMounts: [{ name: bench, mountPath: /bench }]
+      resources: { requests: { cpu: 500m, memory: 256Mi } }
+  volumes: [{ name: bench, configMap: { name: bench } }]
+YAML
+  k -n m4-bench wait --for=condition=Ready pod/m4-bench --timeout=10m >/dev/null
+}
+bench_done() { bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- grep -q "^N1 done $1" "/tmp/n1-$1.log" 2>/dev/null; }
+# bench_stop <phase>: ends a phase still running at its time limit (its
+# process group, n1-run.sh), before the next one starts.
+bench_stop() {
+  [[ "$dry" == 1 ]] && return 0
+  # The script expands in the pod, not here.
+  # shellcheck disable=SC2016
+  bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- bash -c '
+    p="$(cat "/tmp/n1-$1.pid" 2>/dev/null)"
+    case "$p" in ""|*[!0-9]*) exit 0 ;; esac
+    kill -s KILL -- "-$p" 2>/dev/null && echo "N1 stopped $1 at the time limit" >> "/tmp/n1-$1.log"
+    true' bash "$1" || true
+}
+step_n1() {
+  gate
+  local out="$sd/evidence/n1" open p ph pname
+  local ncold="${M4_N1_COLD:-30}" nwarm="${M4_N1_WARM:-30}" limit="${M4_N1_PHASE_WAIT:-1500}"
+  mkdir -p "$out"
+  bench_up
+  # One worker open, the rest take no new sandbox meanwhile (AerolVM's
+  # admission-only cordon): the warm pool is per worker, so every create
+  # meets the same pool. check_exit lifts the cordons if the step stops.
+  open="$(worker_pods | tr ' ' '\n' | grep . | head -1)"
+  [[ -n "$open" ]] || { result FAIL n1 "no worker pod"; return 0; }
+  for p in $(worker_pods); do [[ "$p" == "$open" ]] || api_cordon "$p"; done
+  echo "open worker $open on $(machine_of "$open")" > "$out/sides.txt"
+  : > "$out/bench.log"
+  for ph in "pm-cold $ncold" "pm-warm $nwarm" "pm-burst ${M4_N1_BURST:-10}" "pm-exec ${M4_N1_EXEC:-20}"; do
+    pname="${ph%% *}"
+    # shellcheck disable=SC2086 # the phase and its count, two words
+    k -n m4-bench exec m4-bench -- bash /bench/n1-run.sh $ph
+    if ! wait_until "$limit" "N1 $pname finished" bench_done "$pname"; then
+      say "n1: stopping phase $pname before the next one; what it timed is kept"
+      bench_stop "$pname"
+    fi
+    [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- cat "/tmp/n1-$pname.log" >> "$out/bench.log" 2>&1 || true
+  done
+  for p in $(worker_pods); do [[ "$p" == "$open" ]] || api_uncordon "$p"; done
+  # Every phase must have at least half the creates (or exec round trips)
+  # asked for, so a log that lost a phase, or a phase that mostly failed,
+  # fails N1.
+  local need="pm-cold=$ncold,pm-warm=$nwarm,pm-burst=${M4_N1_BURST:-10},pm-exec=${M4_N1_EXEC:-20}"
+  [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $need" >&2; return 0; }
+  if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$need" > "$out/stats.txt" 2>&1; then
+    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:' "$out/stats.txt" | tr '\n' ';')"
+  else
+    result FAIL n1 "$(grep -E '^pm-|VERDICT|NO DATA' "$out/stats.txt" | tr '\n' ';')"
+  fi
+}
+
+# proof: podmode-cluster.sh, the kind proof of pod mode in a cluster, on
+# this EKS cluster (its opt-in: this cluster's name, and the run's own
+# kubeconfig, whose context must be it). Its sandboxes run on gvisor, the
+# RuntimeClass values.yaml maps it to; each worker must report the quota
+# values.yaml gives it.
+step_proof() {
+  gate
+  local out="$sd/evidence/proof.txt" rc=0
+  local run=(env KUBECONFIG="$sd/kubeconfig" AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER="$name" AEROL_NAMESPACE="$ns"
+    AEROL_PODCLUSTER_RUNTIME=gvisor AEROL_PODCLUSTER_MEMORY_MB="${M4_PROOF_MEMORY_MB:-512}"
+    AEROL_PODCLUSTER_PORT="${M4_PROOF_PORT:-21421}"
+    AEROL_PODCLUSTER_QUOTA="quota=true cpu_cores=4 memory_mb=8192 memory_floor=off disk_floor=off"
+    bash "$K8S/podmode-cluster.sh")
+  # A dry run prints the call where it can be seen, not into the evidence.
+  [[ "$dry" == 1 ]] && { x "${run[@]}"; return 0; }
+  "${run[@]}" > "$out" 2>&1 || rc=$?
+  grep -E '^(PASS|FAIL) ' "$out" | sed 's/^/proof: /' >&2 || true
+  if [[ "$rc" == 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $(grep -c '^PASS ' "$out") steps passed"
+  else result FAIL proof "podmode-cluster.sh exited $rc: $(grep '^FAIL ' "$out" | head -3 | tr '\n' ' ')"; fi
+}
+
+step_final() {
+  gate
+  verify final
+  kr -n "$ns" get aerolcluster,aerolnodes -o wide > "$sd/evidence/final-nodes.txt" 2>&1 || true
+  kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone > "$sd/evidence/final-machines.txt" 2>&1 || true
+  [[ "$dry" == 1 ]] || { echo "--- results"; cat "$sd/m4.txt"; } | tee "$sd/evidence/summary.txt"
+}
+
+step_down() {
+  same_account
+  gw_keeper_stop
+  # The chart goes only from the run's own cluster: a kubeconfig that names
+  # another context is never used (cluster.sh down still runs; it checks the
+  # account and works from the run's Terraform state).
+  if [[ "$dry" == 1 ]] || ctx_ok; then
+    # stdout only to /dev/null: a dry run prints each call on stderr.
+    hm uninstall "$release" -n "$ns" --wait --timeout 10m >/dev/null || true
+    # The servers' volumes, while Auto Mode's disk driver still runs.
+    k -n "$ns" delete pvc --all --wait=true --timeout=5m >/dev/null || true
+    # The chart keeps the worker namespace on an uninstall (deleting it
+    # would end every sandbox), and the worker pods in it, made by the
+    # operator the uninstall just removed, carry karpenter.sh/do-not-disrupt.
+    # Left there, they hold their machines, and deleting the NodePool
+    # (cluster.sh down) waits on them. The run is over: they go now, with
+    # the sandbox namespace and the run's own.
+    k delete namespace "$workers" "$sns" m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m >/dev/null || true
+  fi
+  # The NodePool and NodeClass go first (cluster.sh down, --auto-mode), so
+  # EKS ends their machines before the cluster goes.
+  x "$K8S/cluster.sh" down "$name"
+  [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
+  # Anything of the run still in AWS, or a spend past the limit, fails the
+  # run: a FAIL line now, and exit 6 once the steps are done (the run is
+  # down, so it is not torn down again).
+  if ! x "$K8S/m1/leak-check.sh" "$name" | tee "$sd/leaks.txt"; then
+    say "down: something is left; see $sd/leaks.txt"
+    result FAIL leak-check "something of $name is left in AWS: $(grep -Ev ': none$|^artifact bucket|^leak-check:' "$sd/leaks.txt" | head -5 | tr '\n' ';')"
+    down_failed=1
+  fi
+  if ! cost_check down; then
+    result FAIL cost "the run's spend passed \$${M4_COST_LIMIT:-5.5}; see $sd/cost.log"
+    down_failed=1
+  fi
+}
+
+# --- cost and results -------------------------------------------------------------
+# cost_check <step>: the run's spend so far and its projection (cost.py
+# --running), logged after every step. Past M4_COST_LIMIT it returns 4 and
+# the run stops and tears down.
+cost_check() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: (cost check after $1)" >&2; return 0; }
+  echo "$1" >> "$sd/done-steps"
+  local out rc=0
+  out="$(python3 -I "$HERE/cost.py" --running --limit "${M4_COST_LIMIT:-5.5}" --types "$types" --max-cpu "$max_cpu" \
+    --cell-start "$(cat "$sd/cost-start" 2>/dev/null || echo 0)" --cell-end "$(cat "$sd/cost-end" 2>/dev/null || echo 0)" \
+    --done "$(paste -sd, "$sd/done-steps")" --plan "$(IFS=,; echo "${steps[*]}")")" || rc=$?
+  say "after $1: $out"
+  echo "$(date -u +%FT%TZ) after $1: $out" >> "$sd/cost.log"
+  return "$rc"
+}
+stop_run() { # stop_run <why>: a FAIL line, then out; on_exit tears the run down
+  say "STOP: $1"
+  result FAIL run-stopped "$1"
+  stop_teardown=1
+  exit 5
+}
+
+# --- running steps ------------------------------------------------------------------
+# As m1-eks.sh runs its own (its comments say why each part is so).
+core=(up nodes build install)
+checks=(verify n1 proof final)
+check_pid=""
+# run_check <step>: one check in a subshell of its own with errexit on, in
+# the background with a wait (a signal here is handled at once), in a
+# process group of its own (set -m) that stop_check ends whole.
+run_check() {
+  local s="$1" rc=0
+  set +e
+  set -m
+  (
+    set +m
+    set -e
+    trap check_exit EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    "step_$s"
+  ) < /dev/null &
+  check_pid=$!
+  set +m
+  wait "$check_pid"
+  rc=$?
+  check_pid=""
+  set -e
+  # Exit 2 is the gate's refusal: nothing more is read or changed.
+  if [[ "$rc" == 2 ]]; then result FAIL "$s" "refused by the gate (see above)"
+  elif [[ "$rc" != 0 ]]; then result FAIL "$s" "the step exited $rc"; m4_diag "$s"; fi
+  return 0
+}
+# check_exit: a check's EXIT trap. It lifts the AerolVM cordons the check
+# placed and did not lift (n1's), unless on_exit tears the run down next.
+check_exit() {
+  local rc=$?
+  trap : INT TERM
+  [[ -f "$sd/.teardown-next" ]] || lift_cordons || true
+  exit "$rc"
+}
+kill_tree() {
+  local kid
+  for kid in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$kid"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+# stop_check: TERM, then CONT, to the running check's whole process group;
+# its tree if it still runs after 5 s.
+stop_check() {
+  [[ -n "$check_pid" ]] || return 0
+  local _
+  if kill -0 "$check_pid" 2>/dev/null; then
+    kill -TERM -- "-$check_pid" 2>/dev/null || kill -TERM "$check_pid" 2>/dev/null || true
+    kill -CONT -- "-$check_pid" 2>/dev/null || kill -CONT "$check_pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$check_pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$check_pid" 2>/dev/null; then kill_tree "$check_pid"; kill -CONT -- "-$check_pid" 2>/dev/null || true; fi
+    wait "$check_pid" 2>/dev/null || true
+  fi
+  kill -TERM -- "-$check_pid" 2>/dev/null || true
+  kill -CONT -- "-$check_pid" 2>/dev/null || true
+  check_pid=""
+}
+
+steps=("$@")
+# run_all is read here, at the top level: an EXIT trap's "$*" is the
+# arguments of the function bash exits from, not the script's.
+run_all=0
+[[ "$*" == all ]] && run_all=1
+[[ "$run_all" == 1 ]] && steps=("${core[@]}" "${checks[@]}" down)
+for s in "${steps[@]}"; do
+  case "$s" in
+    estimate|up|nodes|build|install|verify|n1|proof|final|down|teardown) ;;
+    *) bad "unknown step $s" ;;
+  esac
+done
+[[ "$dry" != 1 ]] || plan
+torn=0
+stop_teardown=0
+# down_failed: down found something of the run left in AWS, or a spend
+# past the limit (step_down).
+down_failed=0
+# on_exit: whatever ends the script (a failed core step, the cost limit,
+# Ctrl-C, TERM, a closed terminal) tears the run down for `all` (and after
+# stop_run, or with M4_TEARDOWN_ON_EXIT=1), unless M4_KEEP=1. Only a cluster
+# this process made (made_here) or passed the gate for: never after a
+# refused estimate, so an older cluster that used the name is not taken
+# down.
+on_exit() {
+  local rc=$? teardown=0
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [[ "$rc" == 129 ]]; then exec > /dev/null 2>&1 < /dev/null || true; fi
+  if [[ "$rc" != 0 && ( "$run_all" == 1 || "$stop_teardown" == 1 || "${M4_TEARDOWN_ON_EXIT:-0}" == 1 ) &&
+        "${M4_KEEP:-0}" != 1 && "$torn" == 0 && "$dry" != 1 && -f "$sd/terraform.tfstate" ]] &&
+     [[ "$made_here" == 1 || ( "$refused" == 0 && "$gated" == 1 ) ]]; then
+    teardown=1
+    : > "$sd/.teardown-next"
+  fi
+  stop_check
+  gw_keeper_stop
+  if [[ "$teardown" == 1 ]]; then
+    say "the run stopped (exit $rc): tearing $name down (M4_KEEP=1 keeps it)" || true
+    # Credentials first, here in the foreground, where an MFA prompt can be
+    # answered; then the teardown with no terminal (m1-lib.sh detach).
+    [[ "$rc" == 129 ]] || refresh_credentials || true
+    if ! teardown_detached env M4_TEARDOWN_ON_EXIT=0 M4_KIT_DIR="$HERE" "$BASH" "$SELF" "$name" teardown; then
+      say "down did not finish: run ./m4-eks.sh $name down again, or ../reap.sh after the TTL" || true
+    fi
+  fi
+  rm -f "$sd/.teardown-next"
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+for s in "${steps[@]}"; do
+  case "$s" in
+    estimate|up|nodes|build|install) "step_$s" ;;
+    down) step_down; torn=1 ;;
+    teardown) m4_diag exit || true; step_down; torn=1 ;;
+    # The API's port-forward keeper, from this (the main) shell, once the
+    # gate passes: each check runs in a subshell, which must never own it.
+    verify|n1|proof|final)
+      if ( gate ) 2>/dev/null; then gated=1; gw_keeper_start; fi
+      run_check "$s" ;;
+  esac
+  if [[ "$s" != down && "$s" != teardown && "$s" != estimate ]]; then
+    cost_check "$s" || [[ "$dry" == 1 ]] || stop_run "the projected cost passed \$${M4_COST_LIMIT:-5.5} after $s"
+  fi
+done
+# A leak or an overspend that down found fails the run, after it is down
+# (torn=1, so on_exit does not tear it down again).
+[[ "$down_failed" == 0 ]] || { say "the run is down, but down found a problem (FAIL lines in $sd/m4.txt)"; exit 6; }

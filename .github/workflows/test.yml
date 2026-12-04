@@ -352,6 +352,18 @@ jobs:
           sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
             go test -count=1 -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady)$' -v ./pkg/wasm/worker
 
+      # A confidential guest's agent runs as root and starts the sandbox's
+      # program as the image's user (cmd/toolboxd main_user.go). The start
+      # as another user needs root too, so without sudo the test only
+      # checks the refusal and skips. It gates: it needs only sudo and
+      # /bin/sh, which every runner has, and it is the one proof that the
+      # program does not run as root.
+      - name: The agent starts the program as the image's user, as root
+        if: matrix.group == 'rest'
+        run: |
+          sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
+            go test -count=1 -run '^TestStartUserCommandRunsAsTheMainUser$' -v ./cmd/toolboxd
+
       - name: Upload coverage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
