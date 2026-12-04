@@ -1580,7 +1580,20 @@ M3c: on request.
   folder's manifest; Stop/Start/timers/idle stop/fleet suspend back,
   Pause still refused. Moves (a disk-only move that carries the wrapped
   key, D19) are not built here: they come in a follow-up PR after this
-  stack. (4) The `sealed` profile in toolboxd
+  stack. **Built (follow-up PR):** a decommission moves a KMS sandbox
+  by its disk through the snapshot-move steps: the source stops it, the
+  target imports the stopped folder (manifest with the wrapped key, the
+  dm-crypt disk; no memory) and boots it cold through the normal KMS
+  start (a fresh attestation, a server release read from the placement's
+  confidential record, the guest's own KMS Decrypt). Only once servers
+  sign and the placement carries the server's record, checked on both
+  workers; the swap keeps the record and no worker can write one. The
+  target must run confidential guests, the source's build (same PCR0),
+  and the same KMS key and issuer (checked before the disk comes over).
+  A KMS sandbox now stops at a decommission's deadline; a recreate move
+  is still refused (a new, empty disk). Live moves and Pause stay
+  refused. Placement also sends a KMS create on a confidential node only
+  to one whose egress gateway is ready (review P3). (4) The `sealed` profile in toolboxd
   (PCR17; no exec, files, sessions, terminals, git or interpreters for
   the host), and the workload's token by attestation too: a new agent
   key and NSM document per delivery, tokens kept at one hour. (5)

@@ -104,6 +104,13 @@ const (
 	// snapshot's sandboxes get the overlay disk as their root's write
 	// layer. An older agent answers "unknown op", which means read-only.
 	OpRootOverlay VsockOp = "root_overlay"
+	// OpStartCommand starts the container_command a Firecracker guest was
+	// booted with, which the agent holds until then so that the command
+	// gets the env set_env delivers (held_command.go). No data. The agent
+	// starts it once; a repeat is acked and does nothing. An agent with no
+	// command held answers with an error, as an older agent answers
+	// "unknown op": the host fails the create rather than run nothing.
+	OpStartCommand VsockOp = "start_command"
 )
 
 // VsockMessage is the request shape. Newline-delimited JSON, one
@@ -158,6 +165,11 @@ type vsockFreezeHandler interface {
 // vsockRootOverlayHandler is the optional root_overlay capability.
 type vsockRootOverlayHandler interface {
 	OnRootOverlay(ctx context.Context) error
+}
+
+// vsockCommandHandler is the optional start_command capability.
+type vsockCommandHandler interface {
+	OnStartCommand(ctx context.Context) error
 }
 
 // identityAdopter is the part of the server the adopt op drives.
@@ -256,6 +268,11 @@ func dispatchVsock(ctx context.Context, msg VsockMessage, handler VsockHandler) 
 			return h.OnRootOverlay(ctx)
 		}
 		return fmt.Errorf("unknown op %q", msg.Op)
+	case OpStartCommand:
+		if h, ok := handler.(vsockCommandHandler); ok {
+			return h.OnStartCommand(ctx)
+		}
+		return fmt.Errorf("unknown op %q", msg.Op)
 	case "":
 		return errors.New("missing op")
 	default:
@@ -321,6 +338,8 @@ type quiesceHandler struct {
 	env *sandboxenv.Store
 	// identity receives adopt; nil answers adopt with an error.
 	identity identityAdopter
+	// command receives start_command; nil answers it with an error.
+	command heldCommandStarter
 
 	// freeze tracks a freeze_fs in progress and its safety thaw.
 	freeze freezeState

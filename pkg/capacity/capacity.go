@@ -114,6 +114,14 @@ type Request struct {
 	// egress rules). Placement sends it only to peers advertising
 	// EgressGatewayReady (plans/egress-domain-filtering.md CEO D20).
 	NeedsEgressGateway bool
+	// NeedsEgressGatewayIfConfidential marks a Firecracker create that
+	// needs the gateway only on a node that runs confidential guests
+	// (Snapshot.ConfidentialGuests): with an AWS role and a policy that
+	// restricts egress, such a node adds the STS and KMS host names its
+	// guest calls at boot (models.ConfidentialKMSNeedsGateway). Placement
+	// sends it to a confidential node only when that node's gateway is
+	// ready. An older peer ignores the field.
+	NeedsEgressGatewayIfConfidential bool
 	// NeedsMediatedEgress marks a WASM or isolate create that sets an egress
 	// field. Placement sends it only to peers advertising MediatedEgress.
 	NeedsMediatedEgress bool

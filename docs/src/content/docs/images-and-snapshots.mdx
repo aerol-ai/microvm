@@ -700,6 +700,8 @@ Building a template needs the server's operator token. See [Firecracker template
 
 A container sandbox runs its image's own start command when it starts: the `ENTRYPOINT` and `CMD` from the image's Dockerfile. To run something else, pass `containerCommand`.
 
+A Firecracker sandbox never runs its image's start command. It runs `containerCommand` when you pass one, and otherwise only its agent. There the command can be up to 768 bytes as JSON, and a create with one always boots the kernel instead of using a template snapshot or the warm pool. See [The start command](/firecracker-architecture/#the-start-command).
+
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
     ```ts
