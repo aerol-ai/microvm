@@ -410,11 +410,21 @@ func readMoveRow(r io.Reader) (moveRow, error) {
 // when it fails.
 func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster.MoveRecreate) (err error) {
 	id, source = strings.TrimSpace(id), strings.TrimSpace(source)
+	var lifetime string
+	defer func() {
+		// The leader gets the error in its answer, but this node is where
+		// the refusal happened, and its own log said nothing of it. Only
+		// the ids and the error: never anything read from the bundle.
+		if err != nil && s.logger != nil {
+			s.logger.Warn("cluster: a sandbox moving here was not imported", "sandbox_id", id, "lifetime", lifetime, "source", source, "err", err)
+		}
+	}()
 	c := s.Cluster()
 	if c == nil {
 		return errors.New("snapshot moves need cluster mode")
 	}
 	p, ok := c.PlacementOf(id)
+	lifetime = strings.TrimSpace(p.IncarnationID)
 	if !ok || strings.TrimSpace(p.OwnerNodeID) != source {
 		return fmt.Errorf("import %s: the placement does not name %s", id, source)
 	}

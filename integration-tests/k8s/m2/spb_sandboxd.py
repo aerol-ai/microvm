@@ -38,6 +38,7 @@ so the safety tests run it off the machine.
 """
 import json
 import os
+import re
 import signal
 import time
 import urllib.error
@@ -111,6 +112,25 @@ def run_cmd(sid, command):
     it)."""
     st, _, out = exec_cmd(sid, command)
     return st, out
+
+
+# What the guest kernel's boot_id holds: a random UUID, lower case.
+BOOT_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def boot_id(sid):
+    """The guest kernel's boot ID, or "" when the read did not answer 200
+    with exit code 0, or its output is not a boot ID: "new boot" and "same
+    boot" compare two of them, and a failed read's error text must never
+    pass for one."""
+    st, code, out = exec_cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    return out if st == 200 and code == 0 and BOOT_ID_RE.fullmatch(out) else ""
+
+
+def boot_note(*ids):
+    """What a step prints after its boot verdict: why it failed when a
+    boot ID read did, else nothing."""
+    return "" if all(ids) else " (a boot ID read failed)"
 
 
 def pct(values, p):
@@ -193,7 +213,7 @@ def stop_start(sid, say):
     """Stop and start one sandbox; what it keeps and what it does not."""
     r = {}
     run_cmd(sid, "echo persist > /root/spb-keep.txt && sync")
-    _, boot_before = run_cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    boot_before = boot_id(sid)
     _, ip_before = run_cmd(sid, "ip -4 -o addr show eth0 | awk '{print $4}'")
     st, js, stop_ms = call("POST", "/v1/sandboxes/%s/stop" % sid)
     r["stop_answer"] = "HTTP %s %s" % (st, json.dumps(js)[:240])
@@ -203,7 +223,7 @@ def stop_start(sid, say):
     started = st < 300
     _, kept = run_cmd(sid, "cat /root/spb-keep.txt")
     _, env = run_cmd(sid, "echo $SPB_ENV")
-    _, boot_after = run_cmd(sid, "cat /proc/sys/kernel/random/boot_id")
+    boot_after = boot_id(sid)
     _, ip_after = run_cmd(sid, "ip -4 -o addr show eth0 | awk '{print $4}'")
     r.update({
         "stop_ms": round(stop_ms), "start_ms": round(start_ms),
@@ -212,8 +232,9 @@ def stop_start(sid, say):
         "new_boot": bool(boot_before) and bool(boot_after) and boot_before != boot_after,
     })
     r["stop_start_ok"] = stopped and started and r["file_kept"] and r["env_kept"] and r["same_address"] and r["new_boot"]
-    say("sandboxd stop/start: stop %s ms, start %s ms; file kept %s, env kept %s, same address %s (%s), new boot %s"
-        % (r["stop_ms"], r["start_ms"], r["file_kept"], r["env_kept"], r["same_address"], ip_after, r["new_boot"]))
+    say("sandboxd stop/start: stop %s ms, start %s ms; file kept %s, env kept %s, same address %s (%s), new boot %s%s"
+        % (r["stop_ms"], r["start_ms"], r["file_kept"], r["env_kept"], r["same_address"], ip_after, r["new_boot"],
+           boot_note(boot_before, boot_after)))
     return r
 
 

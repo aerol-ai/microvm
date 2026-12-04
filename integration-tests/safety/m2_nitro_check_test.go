@@ -550,7 +550,7 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 			reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro"})
 		case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 			cmd, _ := body["command"].(string)
-			out := ""
+			out, code := "", 0
 			switch {
 			case strings.Contains(cmd, "ran-"):
 				out = "ran-42"
@@ -572,7 +572,12 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 			case cmd == "cat /root/spb-keep.txt":
 				out = g.file
 			case cmd == "cat /proc/sys/kernel/random/boot_id":
-				out = fmt.Sprintf("boot-%d", g.boot)
+				out = fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", g.boot)
+				if s.fault == "boot-id-err" {
+					// The same error text on each read: a kit that trusts
+					// it sees the same boot across the refused stop.
+					out, code = "cat: /proc/sys/kernel/random/boot_id: Input/output error", 1
+				}
 			case cmd == "echo still-here":
 				out = "still-here"
 			case cmd == "cat /proc/mounts":
@@ -590,7 +595,7 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 					_ = f.Close()
 				}
 			}
-			reply(200, map[string]any{"stdout": out, "exit_code": 0})
+			reply(200, map[string]any{"stdout": out, "exit_code": code})
 		case strings.HasSuffix(r.URL.Path, "/stop") && s.fault != "stop-accepted":
 			reply(http.StatusConflict, map[string]any{"error": "refused for a confidential sandbox: it cannot stop", "code": "confidential_refused"})
 		case strings.HasSuffix(r.URL.Path, "/stop"):
@@ -654,6 +659,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 		{"canary-on-disk", "FAIL"},  // a value written in the guest is on the disk file
 		{"root-not-mapped", "FAIL"}, // the guest's root is not the dm-crypt mapping
 		{"stop-accepted", "FAIL"},   // a confidential stop went through
+		{"boot-id-err", "FAIL"},     // every boot ID read fails (exit 1) with the same error text
 		{"tag-accepted", "FAIL"},    // a create by tag was not refused
 		{"boot-line", "FAIL"},       // the guest booted a per-sandbox command line, not the EIF's
 		{"no-record", "FAIL"},       // no boot attestation kept
@@ -687,6 +693,10 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			m := regexp.MustCompile(`(?m)^SPB VERDICT sandboxd-confidential: .* -> (PASS|FAIL)$`).FindStringSubmatch(string(out))
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
+			}
+			// A failed boot ID read says so, not just "same boot False".
+			if failed := strings.Contains(string(out), "same boot False (a boot ID read failed)"); failed != (c.fault == "boot-id-err") {
+				t.Errorf("the failed boot ID read named: %v\n%s", failed, out)
 			}
 			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + standInAgent + " cmd=image env=none")[:24]) {
 				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
