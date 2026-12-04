@@ -43,6 +43,11 @@ type Host struct {
 	// seam like addNetns; production leaves it nil and reads them over
 	// netlink (hostnet.NetnsIPv4Addrs).
 	readIPv4 func(path string) ([]string, error)
+	// pinAt reads what a netns path holds. Test seam like addNetns: a
+	// stand-in build binds no namespace, so production's statfs would
+	// call every one of them stale. Production leaves it nil
+	// (nsbuild.PinAt).
+	pinAt func(path string) (nsbuild.Pin, error)
 }
 
 func (h *Host) Realize(ctx context.Context, slot Slot) (string, string, error) {
@@ -101,6 +106,26 @@ func (h *Host) IPv4Addrs(_ context.Context, slot Slot) ([]string, error) {
 	return hostnet.NetnsIPv4Addrs(path)
 }
 
+// PinLive reports whether a realized slot's netns path still holds a
+// namespace. The boot reconcile and a held slot's renewal ask it: a
+// restart takes every namespace, and where the netns folder outlives it
+// (a Kubernetes emptyDir) the path keeps a file with none behind it.
+func (h *Host) PinLive(_ context.Context, slot Slot) (bool, error) {
+	path := strings.TrimSpace(slot.NetnsPath)
+	if path == "" {
+		return false, errors.New("netns host: slot has no netns path")
+	}
+	pin, err := h.pin(path)
+	return pin == nsbuild.PinLive, err
+}
+
+func (h *Host) pin(path string) (nsbuild.Pin, error) {
+	if h.pinAt != nil {
+		return h.pinAt(path)
+	}
+	return nsbuild.PinAt(path)
+}
+
 // createNetns creates a persistent named netns (bind-mounted at
 // <root>/<name>). Idempotent: an already-present netns is not an error.
 // It used to fork `ip netns add`, and loopback another `ip`: two process
@@ -147,6 +172,17 @@ func (h *Host) Remove(ctx context.Context, slot Slot) error {
 	path := strings.TrimSpace(slot.NetnsPath)
 	if path == "" {
 		path = filepath.Join(h.netnsRoot(), name)
+	}
+	// A stale pin (nsbuild.PinStale) fails CNI DEL before DEL frees the
+	// address lease: the bridge plugin frees it only once it has entered
+	// the namespace or found nothing at the path. Deleted first, DEL finds
+	// nothing and frees the lease in this pass, instead of failing and
+	// parking the slot for the retry. Only the file at the name's own
+	// path, the one Delete removes anyway.
+	if pin, err := h.pin(path); err == nil && pin == nsbuild.PinStale && path == h.netnsPathFor(name) {
+		if err := h.deleteNetns(ctx, name); err != nil {
+			return fmt.Errorf("netns host: remove stale netns file %s: %w", path, err)
+		}
 	}
 	return h.steps().Remove(ctx, name, path, slot.ContainerIP)
 }

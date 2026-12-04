@@ -797,6 +797,29 @@ the skip.
 
 ---
 
+## A restart can leave split-mode sandboxes unable to start (containerd, privilege mode split)
+
+- **What:** in privilege mode split the root helper builds each sandbox's
+  network namespace and pins it under `/run/aerolvm-rootd/netns`. That
+  folder is on no pod volume, so after a worker restart the pin file is
+  gone. The helper host has no `PinLive`, so `RuntimeHandoff.Renew`
+  (`internal/network/netns/handoff.go`) does nothing there, and a stopped
+  sandbox made before the restart likely cannot start again: its task
+  joins a namespace that no longer exists. Single mode has this fixed by
+  `Renew` (#1590).
+- **Why it is only a TODO:** found in review of #1590 by reading the code;
+  not reproduced. Split mode was left as it was on purpose in #1590.
+- **Fix:** give the helper's host a `PinLive` (an open plus fstatfs of the
+  pin, as `Host.PinLive` does) and a way to build a held slot again
+  through the helper, then let `Renew` run in split mode. Check where the
+  helper's IPAM state lives first: `Renew` assumes the lease state lasts
+  as long as the pin folder.
+- **Start:** `internal/runtime/containerd/netns_renew.go` (`renewNetns`),
+  the helper's netns host, and the worker pod's volumes in the chart.
+- **Effort / priority:** M, P2.
+
+---
+
 ## A cancelled warm-pool park can leave its slot's container (containerd)
 
 - **What:** the containerd warm pool's park path

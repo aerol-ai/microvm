@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/network/cni"
+	"github.com/aerol-ai/microvm/internal/network/nsbuild"
 	"github.com/aerol-ai/microvm/internal/store"
 )
 
@@ -75,6 +76,9 @@ func ipv6TestHost(t *testing.T, runner cni.Runner, deleted *[]string) *Host {
 		delNetns:   func(_ context.Context, name string) error { *deleted = append(*deleted, name); return nil },
 		loopbackUp: func(context.Context, string) error { return nil },
 		readIPv4:   runnerAddrs(runner),
+		// addNetns makes no file, so the real pin read would find none:
+		// every slot's namespace answers, as on a host that did not restart.
+		pinAt: func(string) (nsbuild.Pin, error) { return nsbuild.PinLive, nil },
 	}
 }
 
