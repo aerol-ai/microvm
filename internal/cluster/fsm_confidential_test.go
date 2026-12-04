@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -485,20 +486,86 @@ func TestFSMRefusesAConfidentialCommandNotItsOwn(t *testing.T) {
 		{"image for a create with none", command{Confidential: true, ConfidentialImage: image, ConfidentialCommand: "image", Spec: confidentialSpec(image)}, true},
 		{"no command (version 23)", command{Confidential: true, ConfidentialImage: image, Spec: commandSpec(image, "sh")}, true},
 	} {
+		// Below 24 the command is neither checked nor kept, by any replica
+		// (TestFSMConfidentialRecordFieldsBelowTheirVersion).
 		for _, fv := range []int{confidentialRecordFSMOpsVersion, confidentialCommandFSMOpsVersion} {
 			f := newPlacementFSM()
 			f.activeFV.Store(int64(fv))
 			cmd := tc.cmd
 			cmd.Op, cmd.SandboxID, cmd.OwnerNodeID, cmd.IncarnationID = opReserve, "sb-1", "wkr-1", "inc-1"
 			cmd.ExpiresUnix = time.Now().Add(time.Hour).Unix()
+			ok := tc.ok || fv < confidentialCommandFSMOpsVersion
 			err, _ := applyFSMCommand(t, f, 1, cmd).(error)
-			if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, ErrInvalidConfidentialRecord)) {
+			if ok != (err == nil) || (!ok && !errors.Is(err, ErrInvalidConfidentialRecord)) {
 				t.Errorf("fv %d, %s: %v", fv, tc.name, err)
 			}
-			if _, written := f.get("sb-1"); written != tc.ok {
+			if _, written := f.get("sb-1"); written != ok {
 				t.Errorf("fv %d, %s: placement written %v", fv, tc.name, written)
 			}
+			if ok && fv < confidentialCommandFSMOpsVersion {
+				if got := recordCommandOf(t, f, "sb-1"); got != "" {
+					t.Errorf("fv %d, %s: command %q kept", fv, tc.name, got)
+				}
+			}
 		}
+	}
+}
+
+// A rolling upgrade (rule 6): a replica on an older build drops a record
+// field it does not know, and a leader on that build passes a worker's
+// proposal on as it came. So below a field's version a replica on this
+// build must end in the same state as one that never saw the field: it
+// neither refuses the entry for that field nor keeps it. From the version
+// on, the same entry is refused.
+func TestFSMConfidentialRecordFieldsBelowTheirVersion(t *testing.T) {
+	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	sh := confidential.CommandText([]string{"sh"})
+	for _, tc := range []struct {
+		name  string
+		fv    int
+		cmd   command
+		strip func(command) command // what a replica on the older build decodes
+	}{
+		{"a command not the spec's, at 23", confidentialRecordFSMOpsVersion,
+			command{Confidential: true, ConfidentialImage: image, ConfidentialCommand: sh, Spec: commandSpec(image, "bash")},
+			func(c command) command { c.ConfidentialCommand = ""; return c }},
+		{"a command with no flag, at 23", confidentialRecordFSMOpsVersion,
+			command{ConfidentialCommand: sh, Spec: commandSpec(image, "sh")},
+			func(c command) command { c.ConfidentialCommand = ""; return c }},
+		{"an image not the spec's, at 22", confidentialRecordFSMOpsVersion - 1,
+			command{Confidential: true, ConfidentialImage: image + "x", ConfidentialCommand: sh, Spec: commandSpec(image, "sh")},
+			func(c command) command {
+				c.Confidential, c.ConfidentialImage, c.ConfidentialCommand = false, "", ""
+				return c
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var states []string
+			for _, cmd := range []command{tc.cmd, tc.strip(tc.cmd)} {
+				f := newPlacementFSM()
+				f.activeFV.Store(int64(tc.fv))
+				cmd.Op, cmd.SandboxID, cmd.OwnerNodeID, cmd.IncarnationID = opReserve, "sb-1", "wkr-1", "inc-1"
+				cmd.ExpiresUnix = time.Now().Add(time.Hour).Unix()
+				if err, _ := applyFSMCommand(t, f, 1, cmd).(error); err != nil {
+					t.Fatalf("fv %d: %v", tc.fv, err)
+				}
+				flag, img := recordOf(t, f, "sb-1")
+				p, _ := f.get("sb-1")
+				states = append(states, fmt.Sprintf("owner %s record %v %q %q", p.OwnerNodeID, flag, img, recordCommandOf(t, f, "sb-1")))
+			}
+			if states[0] != states[1] {
+				t.Fatalf("this build: %s; an older build: %s", states[0], states[1])
+			}
+			// From the field's version, the same entry is refused.
+			f := newPlacementFSM()
+			f.activeFV.Store(confidentialCommandFSMOpsVersion)
+			cmd := tc.cmd
+			cmd.Op, cmd.SandboxID, cmd.OwnerNodeID, cmd.IncarnationID = opReserve, "sb-1", "wkr-1", "inc-1"
+			cmd.ExpiresUnix = time.Now().Add(time.Hour).Unix()
+			if err, _ := applyFSMCommand(t, f, 1, cmd).(error); !errors.Is(err, ErrInvalidConfidentialRecord) {
+				t.Fatalf("at %d: %v", confidentialCommandFSMOpsVersion, err)
+			}
+		})
 	}
 }
 

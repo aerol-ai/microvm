@@ -107,12 +107,27 @@ func hasConfidentialRecord(cmd command) bool {
 // own: an image or a command with no flag, or an image or a command that
 // is not the spec's. A record may lack the command (a server stamps it
 // from confidentialCommandFSMOpsVersion only).
-func checkConfidentialRecord(cmd command) error {
-	if !cmd.Confidential && cmd.ConfidentialImage == "" && cmd.ConfidentialCommand == "" {
+//
+// Each field is checked only from the version that brought it (active is
+// the active cluster version), as apply takes it only from then. A replica
+// on an older build drops a field it does not know, whatever the field
+// holds, and a leader on that build passes a worker's proposal on as it
+// came (peer_proposals.go). So a newer replica that refused the entry for
+// that field would part from the others during an upgrade. Below its
+// version a field is ignored by every replica alike.
+func checkConfidentialRecord(cmd command, active int) error {
+	if active < confidentialRecordFSMOpsVersion {
+		return nil
+	}
+	text := cmd.ConfidentialCommand
+	if active < confidentialCommandFSMOpsVersion {
+		text = ""
+	}
+	if !cmd.Confidential && cmd.ConfidentialImage == "" && text == "" {
 		return nil
 	}
 	if !cmd.Confidential || cmd.Spec == nil || strings.TrimSpace(cmd.ConfidentialImage) != strings.TrimSpace(cmd.Spec.Image) ||
-		(cmd.ConfidentialCommand != "" && cmd.ConfidentialCommand != confidential.CommandText(cmd.Spec.ContainerCommand)) {
+		(text != "" && text != confidential.CommandText(cmd.Spec.ContainerCommand)) {
 		return fmt.Errorf("%w: sandbox %s", ErrInvalidConfidentialRecord, cmd.SandboxID)
 	}
 	return nil

@@ -126,11 +126,11 @@ func saveImageConfig(root *os.Root, c imageConfig) error {
 }
 
 // loadImageConfig reads what the first boot saved. The sandbox's own
-// programs can change that file, as they can any file on their disk; the
-// worker cannot read or write the disk. A file that is gone or unreadable
-// gives no image fields: the sandbox then runs its container_command, if
-// BOOT named one, with the agent's environment only, and otherwise only
-// the agent. note says why, for the console.
+// programs can change that file, as they can any file on their disk. The
+// worker cannot read the disk or write what it says, but the disk has no
+// integrity check, so the worker can garble it. A file that is gone or
+// unreadable gives no image fields and a note that says why: start then
+// starts only the agent, never the program as root without its Env.
 func loadImageConfig(root *os.Root) (c imageConfig, note string) {
 	f, err := root.Open(imageConfigPath[1:])
 	if err != nil {

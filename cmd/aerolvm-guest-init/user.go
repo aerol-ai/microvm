@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -62,9 +63,26 @@ func (u execUser) env() string {
 }
 
 // lookupUser finds spec (an image's User; "" is root) in the image's
-// files under root.
+// files under root. With no User the program runs as root, as on Docker,
+// whatever the files hold: /etc/passwd only gives root's HOME when it can
+// be read, and a file that cannot be read (too big, a link out of the
+// root) matters only when the image names a User.
 func lookupUser(root *os.Root, spec string) (execUser, error) {
-	u := execUser{home: "/", named: spec != ""}
+	if spec == "" {
+		u := execUser{home: "/"}
+		users, _ := readIDFile(root, passwdPath)
+		for _, f := range users {
+			if len(f) < 6 {
+				continue
+			}
+			if uid, err := parseID(f[2]); err == nil && uid == 0 {
+				u.home = cmp.Or(f[5], "/")
+				break
+			}
+		}
+		return u, nil
+	}
+	u := execUser{home: "/", named: true}
 	userArg, groupArg, _ := strings.Cut(spec, ":")
 	uidArg, uidErr := parseID(userArg)
 	gidArg, gidErr := parseID(groupArg)
@@ -174,7 +192,9 @@ func readIDFile(root *os.Root, name string) ([][]string, error) {
 	var lines [][]string
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || line[0] == '#' {
+		// A NUL byte makes the entry invalid: a home that holds one would
+		// put it in the agent's HOME, and no exec takes such a variable.
+		if line == "" || line[0] == '#' || strings.IndexByte(line, 0) >= 0 {
 			continue
 		}
 		lines = append(lines, strings.Split(line, ":"))

@@ -2559,7 +2559,7 @@ func (f *placementFSM) checkReservationLocked(cmd command, existing Placement, e
 	if cmd.SandboxID == "" || cmd.OwnerNodeID == "" {
 		return fmt.Errorf("placementFSM: opReserve requires sandbox_id and owner_node_id")
 	}
-	if err := checkConfidentialRecord(cmd); err != nil {
+	if err := checkConfidentialRecord(cmd, f.activeFVValue()); err != nil {
 		return err
 	}
 	if cmd.hasSecretUpdate() {

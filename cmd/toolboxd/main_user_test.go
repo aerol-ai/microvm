@@ -170,9 +170,16 @@ func TestStartUserCommandRunsAsTheMainUser(t *testing.T) {
 		t.Skip("running as another user needs root")
 	}
 	withMainUser(t, mainUserSetting{cred: &syscall.Credential{Uid: 65534, Gid: 65533, Groups: []uint32{65532}}})
+	// The program writes here as uid 65534. t.TempDir's parent is root's
+	// and 0700, so it must open for the program to reach its folder.
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o777); err != nil {
-		t.Fatal(err)
+	for _, d := range []struct {
+		path string
+		mode os.FileMode
+	}{{filepath.Dir(dir), 0o755}, {dir, 0o777}} {
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out := filepath.Join(dir, "id")
 	startUserCommand(slog.New(slog.NewTextHandler(io.Discard, nil)), []string{"/bin/sh", "-c", `printf '%s %s %s' "$(id -u)" "$(id -g)" "$(id -G)" > "$0"`, out})

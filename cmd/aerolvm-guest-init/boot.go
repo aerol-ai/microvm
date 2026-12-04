@@ -640,16 +640,24 @@ func start(s system, agent *os.File, cfg bootConfig) error {
 	note := ""
 	if err := withRoot(func(root *os.Root) error {
 		img, note = loadImageConfig(root)
-		user, userErr = lookupUser(root, img.User)
+		if note == "" {
+			user, userErr = lookupUser(root, img.User)
+		}
 		return nil
 	}); err != nil {
 		note = fmt.Sprintf("the sandbox's root: %v", err)
 	}
-	if note != "" {
-		fmt.Fprintf(s.console(), "aerolvm-guest-init: %s; the image's Entrypoint, Cmd, Env, WorkingDir and User are not used\n", note)
-	}
 	p := cfg.program(img, user)
-	if userErr != nil {
+	switch {
+	case note != "":
+		// Without the saved fields the program would run as root, in /,
+		// without the image's Env: not as the image says. The disk is
+		// encrypted but has no integrity check, so the host can garble
+		// the file, though not choose what it says. Fail closed, as for a
+		// User that cannot be found.
+		fmt.Fprintf(s.console(), "aerolvm-guest-init: %s; the program does not start\n", note)
+		p.argv = p.argv[:1]
+	case userErr != nil:
 		// As Docker, which fails the start: the program never runs as
 		// another user than the image names. The agent still starts, so
 		// the sandbox can be reached and ended.

@@ -157,6 +157,64 @@ func TestLookupUserBounds(t *testing.T) {
 	}
 }
 
+// With no User the program runs as root, as on Docker, whatever the
+// image's files hold: they give only root's HOME, when they can be read.
+// The same files refuse a named User (TestLookupUserBounds), which fails
+// closed.
+func TestLookupUserWithNoUserNeedsNoFiles(t *testing.T) {
+	linkOut := func(t *testing.T) *os.Root {
+		outside := filepath.Join(t.TempDir(), "passwd")
+		if err := os.WriteFile(outside, []byte("root:x:0:0::/elsewhere:/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dir, "etc", "passwd")); err != nil {
+			t.Fatal(err)
+		}
+		r, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.Close() })
+		return r
+	}
+	for _, tc := range []struct {
+		name, home string
+		root       func(*testing.T) *os.Root
+	}{
+		{"an /etc/passwd too big to read", "/", func(t *testing.T) *os.Root { return idRoot(t, strings.Repeat("#", maxIDFile+1), "") }},
+		{"an /etc/passwd that links out of the root", "/", linkOut},
+		{"an /etc/group too big to read", "/root", func(t *testing.T) *os.Root { return idRoot(t, testPasswd, strings.Repeat("#", maxIDFile+1)) }},
+		{"root's entry with a NUL byte", "/second", func(t *testing.T) *os.Root {
+			return idRoot(t, "root:x:0:0::/r\x00oot:/bin/sh\nshort\ntoor:x:0:0::/second:/bin/sh\n", "")
+		}},
+		{"root's entry with no home", "/", func(t *testing.T) *os.Root { return idRoot(t, "root:x:0:0:::/bin/sh\n", "") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := lookupUser(tc.root(t), "")
+			if err != nil || u.uid != 0 || u.gid != 0 || u.groups != nil || u.named || u.home != tc.home {
+				t.Fatalf("lookupUser = %+v, %v; want root, home %s", u, err, tc.home)
+			}
+		})
+	}
+}
+
+// An entry with a NUL byte is not an entry: a named User it would match
+// is not found (the program does not start), and a number runs with no
+// home from it.
+func TestLookupUserSkipsAnEntryWithANUL(t *testing.T) {
+	root := idRoot(t, "app:x:1000:1000::/home/a\x00pp:/bin/sh\n", "app:x:1000:\nwheel:x:27:app\n")
+	if u, err := lookupUser(root, "app"); err == nil || !strings.Contains(err.Error(), `no user "app"`) {
+		t.Fatalf("lookupUser(app) = %+v, %v", u, err)
+	}
+	if u, err := lookupUser(root, "1000"); err != nil || u.uid != 1000 || u.home != "/" || strings.IndexByte(u.home, 0) >= 0 {
+		t.Fatalf("lookupUser(1000) = %+v, %v", u, err)
+	}
+}
+
 func TestExecUserEnv(t *testing.T) {
 	for u, want := range map[*execUser]string{
 		{uid: 1000, gid: 1000}:                            "1000:1000",

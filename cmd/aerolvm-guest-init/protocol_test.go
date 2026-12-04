@@ -1131,7 +1131,7 @@ func TestStart(t *testing.T) {
 		!slices.Equal(f.execEnv, cfg.agentEnv(imageConfig{}, execUser{})) || !slices.Equal(f.execd, []string{agentPath}) || f.execDir != "" {
 		t.Fatalf("start = %v (argv %v, env %v, dir %q)", err, f.execd, f.execEnv, f.execDir)
 	}
-	if !strings.Contains(f.log.String(), "the image's Entrypoint, Cmd, Env, WorkingDir and User are not used") {
+	if !strings.Contains(f.log.String(), "the sandbox's root: ") || !strings.Contains(f.log.String(), "; the program does not start") {
 		t.Errorf("no console line for the missing config:\n%s", f.log.String())
 	}
 	// start closes the agent's file once exec has failed: the init ends.

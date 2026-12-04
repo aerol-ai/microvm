@@ -273,6 +273,49 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 			t.Errorf("console:\n%s", log)
 		}
 	})
+	// A later start whose saved fields are gone or garbled (the disk has
+	// no integrity check): the program does not start, not even BOOT's
+	// command, which would run as root, in /, without the image's Env. The
+	// agent does, with its own settings, and the console says why.
+	for _, tc := range []struct {
+		name, saved, want string
+		command           []string
+	}{
+		{"a garbled saved config", "\x8f\x13garbled", "the image config saved at /etc/aerolvm/image-config.json: invalid character", nil},
+		{"a garbled saved config and a command", "\x8f\x13garbled", "the image config saved at /etc/aerolvm/image-config.json: invalid character", []string{"/bin/server"}},
+		{"no saved config", "", "no image config saved at /etc/aerolvm/image-config.json", []string{"/bin/server"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := &fakeSystem{}
+			old := newRoot
+			newRoot = t.TempDir()
+			t.Cleanup(func() { newRoot = old })
+			if tc.saved != "" {
+				if err := os.MkdirAll(filepath.Join(newRoot, "etc", "aerolvm"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(newRoot, "etc", "aerolvm", "image-config.json"), []byte(tc.saved), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a, err := os.CreateTemp(t.TempDir(), "agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := goodConfig()
+			if tc.command != nil {
+				cfg["command"] = tc.command
+			}
+			_ = start(g, a, parsedConfig(t, cfg))
+			wantEnv := []string{"HOME=/", "TERM=linux", agentPATH, "SB_TOOLBOX_PROFILE=open", "SB_TOOLBOX_PORT=2280", "SB_TOOLBOX_TOKEN=t"}
+			if !slices.Equal(g.execd, []string{agentPath}) || !slices.Equal(g.execEnv, wantEnv) || g.execDir != "" {
+				t.Fatalf("argv %v env %v dir %q", g.execd, g.execEnv, g.execDir)
+			}
+			if log := g.log.String(); !strings.Contains(log, tc.want) || !strings.Contains(log, "; the program does not start") {
+				t.Errorf("console:\n%s", log)
+			}
+		})
+	}
 	t.Run("BOOT refuses a command the guest could not run as measured", func(t *testing.T) {
 		f := bootSystem(t)
 		cfg := goodConfig()
