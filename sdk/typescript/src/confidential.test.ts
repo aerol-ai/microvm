@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  MicroVMApiError,
+  MicroVMConfidentialUnavailableError,
+  MicroVMConfidentialUnsupportedError,
+  MicroVMConflictError,
+} from "./index.js";
+import { MicroVM } from "./MicroVM.js";
+
+const DIGEST_IMAGE = "python@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+const sandboxBody = (extra: Record<string, unknown> = {}) => ({
+  id: "sb-conf",
+  image: DIGEST_IMAGE,
+  status: "started",
+  cpu: 1,
+  memory_mb: 512,
+  disk_gb: 10,
+  os_user: "root",
+  network_block_all: false,
+  toolbox_enabled: true,
+  exposed_ports: [],
+  created_at: "2026-12-04T10:00:00Z",
+  updated_at: "2026-12-04T10:00:00Z",
+  last_active_at: "2026-12-04T10:00:00Z",
+  runtime: "firecracker-nitro",
+  ...extra,
+});
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+/** A fake server: GET /v1/confidential answers `info`, POST /v1/sandboxes answers `create`. */
+function fakeServer(info: () => Response, create: (body: Record<string, unknown>) => Response = () => jsonResponse(201, sandboxBody({ confidential: { profile: "sealed" } }))) {
+  const seen: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+  const fetchFn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    const text = await request.text();
+    const body = text === "" ? undefined : (JSON.parse(text) as Record<string, unknown>);
+    seen.push({ method: request.method, path, body });
+    if (request.method === "GET" && path === "/v1/confidential") return info();
+    if (request.method === "POST" && path === "/v1/sandboxes") return create(body ?? {});
+    return jsonResponse(404, { error: "unexpected" });
+  };
+  return { seen, fetchFn };
+}
+
+test("confidentialInfo reads GET /v1/confidential", async () => {
+  for (const [reply, want] of [
+    [{ available: true, profiles: ["open", "sealed"] }, { available: true, profiles: ["open", "sealed"] }],
+    [{ available: false, profiles: null }, { available: false, profiles: [] }],
+    [{}, { available: false, profiles: [] }],
+  ] as const) {
+    const { seen, fetchFn } = fakeServer(() => jsonResponse(200, reply));
+    const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+    assert.deepEqual(await sdk.confidentialInfo(), want);
+    assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["GET /v1/confidential"]);
+  }
+});
+
+test("a confidential create checks the server once, sends the option, and reads sandbox.confidential", async () => {
+  const { seen, fetchFn } = fakeServer(() => jsonResponse(200, { available: true, profiles: ["sealed"] }));
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+
+  await sdk.create({ image: "alpine" });
+  const options = { image: DIGEST_IMAGE, confidential: { profile: "sealed" as const } };
+  const sandbox = await sdk.create(options);
+  await sdk.create({ image: DIGEST_IMAGE, runtime: "firecracker-nitro", confidential: {} });
+
+  assert.deepEqual(sandbox.confidential, { profile: "sealed" });
+  assert.equal("runtime" in options, false, "the caller's options are not changed");
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), [
+    "POST /v1/sandboxes",
+    "GET /v1/confidential",
+    "POST /v1/sandboxes",
+    "POST /v1/sandboxes",
+  ]);
+  assert.equal(seen[0]?.body?.confidential, undefined);
+  assert.equal(seen[0]?.body?.runtime, undefined);
+  assert.deepEqual(seen[2]?.body?.confidential, { profile: "sealed" });
+  assert.equal(seen[2]?.body?.runtime, "firecracker-nitro");
+  assert.deepEqual(seen[3]?.body?.confidential, {});
+});
+
+test("a confidential create on an old server is not sent", async () => {
+  const { seen, fetchFn } = fakeServer(() => jsonResponse(404, { error: "404 page not found" }));
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(sdk.create({ image: DIGEST_IMAGE, confidential: {} }), (err: unknown) => {
+      assert.ok(err instanceof MicroVMConfidentialUnsupportedError);
+      assert.match((err as Error).message, /does not support confidential sandboxes/);
+      return true;
+    });
+  }
+  // A "no" is not kept, so each call asks; nothing was created.
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["GET /v1/confidential", "GET /v1/confidential"]);
+});
+
+test("a failed support check is thrown as it is", async () => {
+  const { seen, fetchFn } = fakeServer(() => jsonResponse(403, { error: "forbidden" }));
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+  await assert.rejects(sdk.create({ image: DIGEST_IMAGE, confidential: {} }), (err: unknown) => {
+    assert.ok(err instanceof MicroVMApiError);
+    assert.equal((err as MicroVMApiError).status, 403);
+    return true;
+  });
+  assert.equal(seen.length, 1);
+});
+
+test("409 confidential_unavailable is a typed error and still a conflict", async () => {
+  const message = 'confidential_unavailable: no node runs confidential sandboxes with the "open" profile';
+  const { fetchFn } = fakeServer(
+    () => jsonResponse(200, { available: true, profiles: ["sealed"] }),
+    () => jsonResponse(409, { error: message, code: "confidential_unavailable" }),
+  );
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+  await assert.rejects(sdk.create({ image: DIGEST_IMAGE, confidential: { profile: "open" } }), (err: unknown) => {
+    assert.ok(err instanceof MicroVMConfidentialUnavailableError);
+    assert.ok(err instanceof MicroVMConflictError);
+    assert.equal((err as MicroVMApiError).code, "confidential_unavailable");
+    assert.equal((err as Error).message, message);
+    return true;
+  });
+  // Another 409 stays a plain conflict.
+  const other = fakeServer(
+    () => jsonResponse(200, { available: true, profiles: ["sealed"] }),
+    () => jsonResponse(409, { error: "refused", code: "confidential_refused" }),
+  );
+  const sdk2 = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: other.fetchFn });
+  await assert.rejects(sdk2.create({ image: DIGEST_IMAGE, confidential: {} }), (err: unknown) => {
+    assert.ok(err instanceof MicroVMConflictError);
+    assert.ok(!(err instanceof MicroVMConfidentialUnavailableError));
+    return true;
+  });
+});

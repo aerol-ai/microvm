@@ -67,14 +67,38 @@ const API_ERROR_CLASSES: Record<number, typeof MicroVMApiError> = {
   504: MicroVMTimeoutError,
 };
 
-/** The most specific {@link MicroVMApiError} subclass for a status. */
+/**
+ * HTTP 409 `confidential_unavailable`: a create with `confidential` that no
+ * node can run now. None runs confidential sandboxes, or none runs the
+ * profile asked for; `message` says which. It is a
+ * {@link MicroVMConflictError}, so code that catches that still does.
+ */
+export class MicroVMConfidentialUnavailableError extends MicroVMConflictError {}
+
+/** The most specific {@link MicroVMApiError} subclass for a status and code. */
 export function apiErrorFor(
   status: number,
   message: string,
   options: { code?: string; retryAfterMs?: number } = {},
 ): MicroVMApiError {
+  if (status === 409 && options.code === "confidential_unavailable") {
+    return new MicroVMConfidentialUnavailableError(status, message, options);
+  }
   const ErrorClass = API_ERROR_CLASSES[status] ?? MicroVMApiError;
   return new ErrorClass(status, message, options);
+}
+
+/**
+ * The server is too old to know the `confidential` create option (it has
+ * no `GET /v1/confidential`). Such a server would drop the option and make
+ * an ordinary sandbox, so the SDK does not send the create. Upgrade
+ * sandboxd first.
+ */
+export class MicroVMConfidentialUnsupportedError extends Error {
+  constructor() {
+    super("this server does not support confidential sandboxes; upgrade sandboxd before you ask for one");
+    this.name = "MicroVMConfidentialUnsupportedError";
+  }
 }
 
 /**
