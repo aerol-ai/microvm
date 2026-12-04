@@ -21,6 +21,8 @@ import "context"
 //	                                                       the claim's own address
 //	a park that failed half way                park id     the whole address
 //	boot reconcile (netns Pool.Reconcile)      dead owner  the whole address (SetAddressClearer)
+//	a start whose namespace a restart took     sandbox id  the whole old address; the holder
+//	  (renewNetns, netns RuntimeHandoff.Renew)             keeps the slot, built again
 //
 // Rule clears used to run before the release, outside the lock, so two
 // paths giving the same address back (a leftover's Destroy and the pool's

@@ -134,6 +134,20 @@ func (p *Pool) Reconcile(ctx context.Context, host HostManager, live LiveSandbox
 		default:
 			continue
 		}
+		if !orphan && pinGone(ctx, host, slot) {
+			if slot.State != store.NetnsSlotStatePooled {
+				// Its sandbox's still: the container's spec pins this
+				// path, and its next start builds the namespace again
+				// under the same name (RuntimeHandoff.Renew). Nothing
+				// here can turn IPv6 off in a namespace that is gone.
+				p.log().Info("containerd netns reconcile: a held slot's namespace did not outlive the restart; its sandbox's next start builds it again",
+					"slot_id", slot.SlotID, "sandbox_id", slot.SandboxID, "netns", slot.NetnsPath)
+				continue
+			}
+			p.log().Info("containerd netns reconcile: a warm slot's namespace did not outlive the restart; rebuilding it",
+				"slot_id", slot.SlotID, "netns", slot.NetnsPath)
+			orphan = true
+		}
 		if !orphan && slot.State == store.NetnsSlotStatePooled && !p.warmSlotHoldsItsAddress(ctx, host, slot) {
 			// The netns at the recorded path is not the one the row
 			// describes: rebuild the slot rather than hand it out.
@@ -166,6 +180,24 @@ func (p *Pool) Reconcile(ctx context.Context, host HostManager, live LiveSandbox
 		unlock()
 	}
 	return reaped, nil
+}
+
+// pinChecker is the optional HostManager step that tells whether a slot's
+// recorded path still holds its namespace (*Host implements it). Without
+// it, as in privilege mode split, a slot's namespace is taken to be there.
+type pinChecker interface {
+	PinLive(ctx context.Context, slot Slot) (bool, error)
+}
+
+// pinGone reports whether host knows slot's namespace is gone. A check
+// that fails says nothing: the slot is then treated as before.
+func pinGone(ctx context.Context, host HostManager, slot *Slot) bool {
+	c, ok := host.(pinChecker)
+	if !ok || strings.TrimSpace(slot.NetnsPath) == "" {
+		return false
+	}
+	live, err := c.PinLive(ctx, *slot)
+	return err == nil && !live
 }
 
 // addressReader is the optional HostManager step Reconcile runs on every

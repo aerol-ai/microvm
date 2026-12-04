@@ -2,6 +2,7 @@ package netns
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/store"
@@ -192,6 +193,108 @@ func (h *RuntimeHandoff) AddressHolder(ctx context.Context, ip string) (holder s
 // releaseAfterGet is set only by tests, to change the slot's ownership in the
 // window between Release's first read and its lock.
 var releaseAfterGet func(slotID string)
+
+// renewAfterGet is releaseAfterGet for Renew.
+var renewAfterGet func(slotID string)
+
+// Renew makes sure the slot sandboxID holds still has its namespace, for a
+// start of the sandbox's container, whose spec pins the slot's path. A
+// restart takes every namespace; where the netns folder outlives it (a
+// Kubernetes emptyDir) the path keeps a file with none behind it, and on a
+// bare host it keeps nothing. A task made there fails in runc, so the
+// sandbox could never start again. Renew builds the namespace again at the
+// same path, under the slot's lock, and records the address CNI gave it.
+//
+// It answers the slot's path and address, and renewed=true only when it
+// built them now: the address may have changed, and the caller reports the
+// new one. A sandbox with no slot gets "", "", false, nil.
+//
+// The slot's old address is given back as a release gives it: its rules
+// cleared with clear (nil in privilege mode split, whose teardown clears
+// them), then the teardown, whose CNI DEL frees the lease. The lease was
+// the slot's until then: the IPAM state outlives a restart with the netns
+// folder (both emptyDirs), so no other slot can hold the address.
+//
+// Idempotent and safe beside a second start or a release of the same
+// sandbox: the holder and the namespace are read and checked under the
+// slot's lock, never before it, so a racing start waits, finds the
+// namespace built and answers the new address (a check before the lock
+// could see the new namespace and the old row). The row is written only
+// while the sandbox still holds the slot. A build the row cannot record is
+// undone, so a retry builds again. Hosts that cannot tell a live namespace
+// (privilege mode split) renew nothing.
+//
+// Not on the create path: the driver asks only when it makes a task again
+// for a stopped container. Then it is one row read, one slot lock nobody
+// else holds, a second read and one open and statfs of the path.
+func (h *RuntimeHandoff) Renew(ctx context.Context, sandboxID string, clear func(ip string)) (netnsPath, containerIP string, renewed bool, err error) {
+	if h == nil || h.pool == nil || h.host == nil {
+		return "", "", false, nil
+	}
+	if _, ok := h.host.(pinChecker); !ok {
+		return "", "", false, nil
+	}
+	slot, err := h.pool.Get(ctx, sandboxID)
+	if err != nil || slot == nil {
+		return "", "", false, err
+	}
+	if !held(slot) {
+		return slot.NetnsPath, slot.ContainerIP, false, nil
+	}
+	locked := slot.SlotID
+	if renewAfterGet != nil {
+		renewAfterGet(locked)
+	}
+	unlock := h.pool.lockSlot(locked)
+	defer unlock()
+	slot, err = h.pool.Get(ctx, sandboxID)
+	if err != nil {
+		return "", "", false, err
+	}
+	if slot == nil || slot.SlotID != locked {
+		return "", "", false, fmt.Errorf("netns renew: %s no longer holds slot %s", sandboxID, locked)
+	}
+	if !renewable(ctx, h.host, slot) {
+		return slot.NetnsPath, slot.ContainerIP, false, nil
+	}
+	if clear != nil && slot.ContainerIP != "" {
+		clear(slot.ContainerIP)
+	}
+	if err := h.host.Remove(ctx, *slot); err != nil {
+		return "", "", false, fmt.Errorf("netns renew: clear slot %s: %w", slot.SlotID, err)
+	}
+	path, ip, err := h.host.Realize(ctx, *slot)
+	if err != nil {
+		// The old address went back with the teardown: the row must stop
+		// naming it, or a later give-back would clear the rules of the
+		// slot that holds it next. The holder keeps the slot, with no
+		// address, and its next start builds it again.
+		_ = h.pool.st.RenewContainerNetnsSlot(ctx, slot.SlotID, sandboxID, slot.NetnsPath, "", h.now())
+		return "", "", false, fmt.Errorf("netns renew: build slot %s: %w", slot.SlotID, err)
+	}
+	if err := h.pool.st.RenewContainerNetnsSlot(ctx, slot.SlotID, sandboxID, path, ip, h.now()); err != nil {
+		// Nothing records the new build: undone, as the failed build
+		// above, so a retry builds again.
+		built := *slot
+		built.NetnsPath, built.ContainerIP = path, ip
+		_ = h.host.Remove(ctx, built)
+		_ = h.pool.st.RenewContainerNetnsSlot(ctx, slot.SlotID, sandboxID, slot.NetnsPath, "", h.now())
+		return "", "", false, fmt.Errorf("netns renew: record slot %s: %w", slot.SlotID, err)
+	}
+	h.pool.log().Info("containerd netns: built a held slot's namespace again; it did not outlive a restart",
+		"slot_id", slot.SlotID, "sandbox_id", sandboxID, "netns", path, "old_ip", slot.ContainerIP, "container_ip", ip)
+	return path, ip, true, nil
+}
+
+// held: a slot built for its holder (realized or adopted).
+func held(slot *Slot) bool {
+	return slot.State == store.NetnsSlotStateRealized || slot.State == store.NetnsSlotStateAdopted
+}
+
+// renewable: a held slot whose namespace host knows is gone.
+func renewable(ctx context.Context, host HostManager, slot *Slot) bool {
+	return held(slot) && pinGone(ctx, host, slot)
+}
 
 // ReassignOwner transfers netns slot ownership from a park slot id to the
 // adopted sandbox id (rename-free warm adopt).
