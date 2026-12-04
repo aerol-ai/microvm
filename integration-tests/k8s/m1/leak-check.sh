@@ -12,7 +12,10 @@
 # those carry no aerol:* tag: the VPC CNI's network interfaces, the EBS CSI
 # driver's volumes (24 such volumes were found by hand on 2026-11-19), EKS's
 # cluster security group and its log group, and on an Auto Mode cluster
-# (M4) the machines and network interfaces EKS tags eks:eks-cluster-name.
+# (M4) the machines, network interfaces, load balancers and security groups
+# EKS tags eks:eks-cluster-name. Instance profiles carry no tag a list call
+# returns: it lists those that hold one of the run's roles (<run name>-*),
+# which keep the role from being deleted.
 # To delete what it finds:
 # integration-tests/k8s/cluster.sh down <name> again, then
 # integration-tests/k8s/reap.sh once the TTL has passed (DRY_RUN=1 first);
@@ -45,11 +48,12 @@ check "instances (run, cluster, VM)" "aws ec2 describe-instances $r --filters Na
 check "volumes (run tag)" "aws ec2 describe-volumes $r --filters Name=tag:aerol:run,Values=$name,$vm --query 'Volumes[].VolumeId' --output text"
 check "volumes (Kubernetes cluster tag)" "aws ec2 describe-volumes $r --filters Name=tag-key,Values=kubernetes.io/cluster/$name --query 'Volumes[].VolumeId' --output text"
 check "network interfaces (VPC CNI, Auto Mode)" "aws ec2 describe-network-interfaces $r --filters Name=tag:cluster.k8s.amazonaws.com/name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text; aws ec2 describe-network-interfaces $r --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text"
-check "security groups" "aws ec2 describe-security-groups $r --filters Name=tag:aws:eks:cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:aerol:run,Values=$name,$vm --query 'SecurityGroups[].GroupId' --output text"
+check "security groups" "aws ec2 describe-security-groups $r --filters Name=tag:aws:eks:cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:aerol:run,Values=$name,$vm --query 'SecurityGroups[].GroupId' --output text"
 check "VPC" "aws ec2 describe-vpcs $r --filters Name=tag:aerol:run,Values=$name --query 'Vpcs[].VpcId' --output text"
-check "load balancers" "for a in \$(aws elbv2 describe-load-balancers $r --query 'LoadBalancers[].LoadBalancerArn' --output text); do aws elbv2 describe-tags $r --resource-arns \$a --query \"TagDescriptions[?Tags[?(Key=='elbv2.k8s.aws/cluster' || Key=='aerol:run') && Value=='$name']].ResourceArn\" --output text; done"
+check "load balancers" "for a in \$(aws elbv2 describe-load-balancers $r --query 'LoadBalancers[].LoadBalancerArn' --output text); do aws elbv2 describe-tags $r --resource-arns \$a --query \"TagDescriptions[?Tags[?(Key=='elbv2.k8s.aws/cluster' || Key=='eks:eks-cluster-name' || Key=='aerol:run') && Value=='$name']].ResourceArn\" --output text; done"
 check "ECR repositories" "aws ecr describe-repositories $r --query \"repositories[?starts_with(repositoryName, '$name/')].repositoryName\" --output text"
 check "IAM roles" "aws iam list-roles --query \"Roles[?starts_with(RoleName, '$name-')].RoleName\" --output text"
+check "instance profiles (holding the run's roles)" "aws iam list-instance-profiles --query \"InstanceProfiles[?Roles[?starts_with(RoleName, '$name-')]].InstanceProfileName\" --output text"
 check "OIDC providers" "aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text | tr '\t' '\n' | while read -r p; do [ -n \"\$p\" ] && aws iam list-open-id-connect-provider-tags --open-id-connect-provider-arn \"\$p\" --query \"Tags[?Key=='aerol:run' && Value=='$name'].Value\" --output text | grep -q . && echo \"\$p\"; done; true"
 check "teardown Lambda" "aws lambda list-functions $r --query \"Functions[?FunctionName == '$name-teardown'].FunctionName\" --output text"
 check "schedules" "aws scheduler list-schedules $r --name-prefix $name- --query 'Schedules[].Name' --output text"

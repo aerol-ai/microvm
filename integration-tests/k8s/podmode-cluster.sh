@@ -113,6 +113,10 @@ step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; f
 j() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 pf=""
 made=()
+# auth: a file (0600, mktemp's mode) holding the API's Authorization header,
+# which curl reads with -H @file, so the admin token is on no command line
+# (ps shows every process's arguments to every user). Removed on exit.
+auth=""
 # shellcheck disable=SC2329 # called from the EXIT trap below
 cleanup() {
   local rc=$?
@@ -121,11 +125,12 @@ cleanup() {
     failed=1
   fi
   k -n "$wns" delete networkpolicy "$partition" --ignore-not-found >/dev/null 2>&1 || true
-  if [[ "${AEROL_PODCLUSTER_KEEP:-}" != 1 && -n "$pf" ]]; then
+  if [[ "${AEROL_PODCLUSTER_KEEP:-}" != 1 && -n "$pf" && -n "$auth" ]]; then
     for id in "${made[@]+"${made[@]}"}"; do
-      curl -s --max-time 60 -o /dev/null -H "$auth" -X DELETE "$api/sandboxes/$id" || true
+      curl -s --max-time 60 -o /dev/null -H "@$auth" -X DELETE "$api/sandboxes/$id" || true
     done
   fi
+  [[ -n "$auth" ]] && rm -f "$auth"
   [[ -n "$pf" ]] && kill "$pf" 2>/dev/null || true
   echo "== podmode-cluster.sh: $([[ "$failed" == 0 ]] && echo 'all steps passed' || echo 'some steps FAILED')"
   exit "$failed"
@@ -181,19 +186,21 @@ k -n "$ns" port-forward svc/aerolvm-gateway "$port:21212" >/dev/null 2>&1 &
 pf=$!
 for _ in $(seq 1 30); do curl -sf --max-time 5 -o /dev/null "http://127.0.0.1:$port/ready" && break; sleep 1; done
 api="http://127.0.0.1:$port/v1"
-token="$(k -n "$ns" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
-auth="Authorization: Bearer $token"
+auth="$(mktemp "${TMPDIR:-/tmp}/podmode-auth.XXXXXX")"
+# printf is a shell builtin: the token reaches the file through no
+# process's arguments.
+printf 'Authorization: Bearer %s\n' "$(k -n "$ns" get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)" > "$auth"
 # create sets out (the answer) and id (the new sandbox's), and keeps the
 # id for the clean-up.
 create() {
-  out="$(curl -s --max-time 240 -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes" -d "$1")"
+  out="$(curl -s --max-time 240 -H "@$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes" -d "$1")"
   id="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
   if [[ -n "$id" ]]; then made+=("$id"); fi
 }
 run() { # sandbox, shell command: prints what the command printed
   local body
   body="$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1]}))' "$2")"
-  curl -s --max-time 90 -H "$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body" |
+  curl -s --max-time 90 -H "@$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body" |
     j "d.get('result','')+d.get('stdout','')+d.get('stderr','')" 2>/dev/null
 }
 # pod_of prints "pod-name worker uid" of sandbox id's pod.

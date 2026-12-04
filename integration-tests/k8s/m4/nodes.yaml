@@ -58,6 +58,12 @@ spec:
           operator: In
           values: [amd64]
       expireAfter: 24h
+      # The longest a machine being removed waits for its pods. Worker and
+      # sandbox pods carry karpenter.sh/do-not-disrupt, which otherwise
+      # holds a machine until those pods go: a teardown that deletes this
+      # NodePool would then wait on them. m4-eks.sh down deletes their
+      # namespaces first; this bounds it if something is left.
+      terminationGracePeriod: 10m
   # The cost cap: never more than this many CPUs of machines at once.
   limits:
     cpu: "@@MAX_CPU@@"

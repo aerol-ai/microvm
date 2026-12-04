@@ -320,7 +320,7 @@ func TestEKSBankTerraformGuards(t *testing.T) {
 		`allowed_account_ids = var.aws_account == "" ? null : [var.aws_account]`,
 		// us-east-1 only, and the cluster outlives nothing of its timer.
 		`condition     = var.region == "us-east-1"`,
-		`depends_on = [aws_iam_role_policy_attachment.cluster, aws_iam_role_policy_attachment.cluster_auto, aws_scheduler_schedule.teardown, aws_iam_role_policy.teardown]`,
+		`depends_on = [aws_iam_role_policy_attachment.cluster, aws_iam_role_policy_attachment.cluster_auto, aws_iam_role_policy.cluster_auto_tags, aws_scheduler_schedule.teardown, aws_iam_role_policy.teardown]`,
 	} {
 		if !strings.Contains(main, want) {
 			t.Errorf("the Terraform has no %q", want)

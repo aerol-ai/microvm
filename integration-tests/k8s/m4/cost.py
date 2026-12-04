@@ -45,7 +45,7 @@ SERVER_DISKS_GB = 3 * 10  # the three servers' volumes (values.yaml)
 # Each step's planned minutes, in run order (m4-eks.sh).
 STEPS = [
     ("up", 20, "cluster.sh up --auto-mode: EKS, ECR, teardown timer"),
-    ("nodes", 3, "NodeClass, NodePool, network policy on, gp3 class; RuntimeClass check"),
+    ("nodes", 8, "NodeClass, NodePool, network policy on, gp3 class; RuntimeClass; a tagged machine Ready"),
     ("build", 25, "source to S3; aerolvm and aerolvm-operator built in the cluster"),
     ("install", 15, "cert-manager, the chart in pod mode (cluster mode); workers Serving"),
     ("verify", 5, "aerolvm k8s verify (pod mode's walls)"),

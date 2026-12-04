@@ -28,7 +28,8 @@
 #   estimate  cost.py: planned and worst case; exit 3 past M4_CEILING ($8)
 #   up        estimate, then cluster.sh up --auto-mode
 #   nodes     the run's NodeClass and NodePool, network policy on, a gp3
-#             class; the RuntimeClass M4_RUNTIME_CLASS must be there
+#             class; the RuntimeClass M4_RUNTIME_CLASS must be there, and
+#             one machine, tagged with the run, Ready (8 minutes at most)
 #   build     source to S3; aerolvm and aerolvm-operator built in the cluster
 #   install   cert-manager; the chart in pod mode, cluster mode
 #             (values.yaml); the AerolCluster Ready, 2 workers Serving
@@ -40,8 +41,9 @@
 #             gateway per worker, failover behind the fence, a lost worker's
 #             sandboxes swept, drain, a cut-off worker kept
 #   final     verify again; evidence
-#   down      the chart and its volumes, cluster.sh down (the NodePool and
-#             NodeClass first), leak-check.sh
+#   down      the chart, its volumes and the worker namespace, cluster.sh
+#             down (the NodePool and NodeClass first), leak-check.sh; a
+#             leak or a spend past the limit fails the run (exit 6)
 # Not in `all`: teardown (diag, then down: what on_exit runs, with no
 # terminal).
 #
@@ -111,6 +113,10 @@ for v in M4_KEEP M4_TEARDOWN_ON_EXIT; do
 done
 sd="$K8S/.state/$name"
 mkdir -p "$sd/evidence"
+# Owner only: the folder holds the run's kubeconfig, the admin token, the
+# Terraform state and build-job.yaml (a presigned URL that carries a
+# session token). cluster.sh may have made it first, with the default mode.
+chmod 700 "$sd"
 # keep_copy: this script and m1-lib.sh copied into $sd, and SELF set to the
 # copy, which on_exit's teardown runs: a branch switched in the checkout
 # while the run goes on must not change what tears it down. Each copy is a
@@ -209,7 +215,41 @@ step_nodes() {
     say "nodes: no RuntimeClass $class in the cluster"
     return 1
   fi
-  say "nodes: NodePool aerolvm ($types, at most $max_cpu CPUs), network policy on; RuntimeClass $class"
+  # One machine of the NodePool, Ready and tagged with the run, before any
+  # step puts work on it. If EKS may not set the run's tags (the cluster
+  # role's custom-tags policy, terraform/main.tf), it launches nothing, and
+  # each later step would wait out its own long timeout instead. Nothing
+  # is pending yet, so a small pod asks for the machine.
+  k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: { name: m4-first-machine, namespace: default }
+spec:
+  nodeSelector: { karpenter.sh/nodepool: aerolvm }
+  containers:
+    - name: wait
+      image: $ALPINE
+      command: [sleep, "3600"]
+      resources: { requests: { cpu: 100m, memory: 64Mi } }
+YAML
+  local up=0
+  wait_until 480 "a machine of NodePool aerolvm Ready, tagged aerol:run=$name" tagged_machine_ready && up=1
+  k -n default delete pod m4-first-machine --ignore-not-found --wait=false >/dev/null || true
+  if [[ "$up" != 1 ]]; then
+    say "nodes: no machine of NodePool aerolvm came up tagged with the run in 8 minutes; the NodeClaims in the diagnostics say why"
+    m4_diag nodes
+    return 1
+  fi
+  say "nodes: NodePool aerolvm ($types, at most $max_cpu CPUs), network policy on; RuntimeClass $class; a tagged machine Ready"
+}
+# tagged_machine_ready: a node of the NodePool is Ready, and AWS shows a
+# running machine with both the run's tag and EKS's cluster tag.
+tagged_machine_ready() {
+  kr get nodes -l karpenter.sh/nodepool=aerolvm \
+    -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | grep -qx True &&
+    [[ -n "$(aws ec2 describe-instances --region us-east-1 --filters "Name=tag:aerol:run,Values=$name" \
+      "Name=tag:eks:eks-cluster-name,Values=$name" Name=instance-state-name,Values=running \
+      --query 'Reservations[].Instances[].InstanceId' --output text)" ]]
 }
 
 # ecr_secret <registry host>: the ecr-push Secret (a docker config.json for
@@ -248,9 +288,12 @@ step_build() {
   # command line and never printed.
   printf '%s' "$pass" | ecr_secret "${reg%%/*}" | k apply -f - >/dev/null
   # In a sed replacement & is "what matched": the presigned URL's & signs
-  # are escaped.
-  sed -e "s|@@SOURCE_URL@@|${url//&/\\&}|" -e "s|@@REGISTRY@@|$reg|g" -e "s|@@SHA@@|$sha|g" \
-    -e "s|@@SHORT@@|${sha:0:8}|g" -e "s|@@T1@@|$T1|g" "$HERE/build-job.yaml" > "$sd/build-job.yaml"
+  # are escaped. The file is made new, owner only: the URL carries a
+  # session token.
+  ( umask 077
+    rm -f "$sd/build-job.yaml"
+    sed -e "s|@@SOURCE_URL@@|${url//&/\\&}|" -e "s|@@REGISTRY@@|$reg|g" -e "s|@@SHA@@|$sha|g" \
+      -e "s|@@SHORT@@|${sha:0:8}|g" -e "s|@@T1@@|$T1|g" "$HERE/build-job.yaml" > "$sd/build-job.yaml" )
   k apply -f - < "$sd/build-job.yaml" >/dev/null
   if [[ "$dry" == 1 ]]; then echo "dry-run: (wait up to 45 min for job/images-${sha:0:8})" >&2; return 0; fi
   for _ in $(seq 1 180); do
@@ -381,12 +424,13 @@ step_n1() {
     [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- cat "/tmp/n1-$pname.log" >> "$out/bench.log" 2>&1 || true
   done
   for p in $(worker_pods); do [[ "$p" == "$open" ]] || api_uncordon "$p"; done
-  # Cold and warm must each have at least half the creates asked for, so a
-  # log that lost a phase fails.
-  local need="pm-cold=$ncold,pm-warm=$nwarm"
+  # Every phase must have at least half the creates (or exec round trips)
+  # asked for, so a log that lost a phase, or a phase that mostly failed,
+  # fails N1.
+  local need="pm-cold=$ncold,pm-warm=$nwarm,pm-burst=${M4_N1_BURST:-10},pm-exec=${M4_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $need" >&2; return 0; }
   if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$need" > "$out/stats.txt" 2>&1; then
-    result PASS n1 "$(grep -E '^pm-(cold|warm|exec):|writes:' "$out/stats.txt" | tr '\n' ';')"
+    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:' "$out/stats.txt" | tr '\n' ';')"
   else
     result FAIL n1 "$(grep -E '^pm-|VERDICT|NO DATA' "$out/stats.txt" | tr '\n' ';')"
   fi
@@ -432,14 +476,30 @@ step_down() {
     hm uninstall "$release" -n "$ns" --wait --timeout 10m >/dev/null || true
     # The servers' volumes, while Auto Mode's disk driver still runs.
     k -n "$ns" delete pvc --all --wait=true --timeout=5m >/dev/null || true
-    k delete namespace m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=5m >/dev/null || true
+    # The chart keeps the worker namespace on an uninstall (deleting it
+    # would end every sandbox), and the worker pods in it, made by the
+    # operator the uninstall just removed, carry karpenter.sh/do-not-disrupt.
+    # Left there, they hold their machines, and deleting the NodePool
+    # (cluster.sh down) waits on them. The run is over: they go now, with
+    # the sandbox namespace and the run's own.
+    k delete namespace "$workers" "$sns" m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m >/dev/null || true
   fi
   # The NodePool and NodeClass go first (cluster.sh down, --auto-mode), so
   # EKS ends their machines before the cluster goes.
   x "$K8S/cluster.sh" down "$name"
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
-  x "$K8S/m1/leak-check.sh" "$name" | tee "$sd/leaks.txt" || say "down: something is left; see $sd/leaks.txt"
-  cost_check down || true
+  # Anything of the run still in AWS, or a spend past the limit, fails the
+  # run: a FAIL line now, and exit 6 once the steps are done (the run is
+  # down, so it is not torn down again).
+  if ! x "$K8S/m1/leak-check.sh" "$name" | tee "$sd/leaks.txt"; then
+    say "down: something is left; see $sd/leaks.txt"
+    result FAIL leak-check "something of $name is left in AWS: $(grep -Ev ': none$|^artifact bucket|^leak-check:' "$sd/leaks.txt" | head -5 | tr '\n' ';')"
+    down_failed=1
+  fi
+  if ! cost_check down; then
+    result FAIL cost "the run's spend passed \$${M4_COST_LIMIT:-5.5}; see $sd/cost.log"
+    down_failed=1
+  fi
 }
 
 # --- cost and results -------------------------------------------------------------
@@ -540,6 +600,9 @@ done
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0
+# down_failed: down found something of the run left in AWS, or a spend
+# past the limit (step_down).
+down_failed=0
 # on_exit: whatever ends the script (a failed core step, the cost limit,
 # Ctrl-C, TERM, a closed terminal) tears the run down for `all` (and after
 # stop_run, or with M4_TEARDOWN_ON_EXIT=1), unless M4_KEEP=1. Only a cluster
@@ -590,3 +653,6 @@ for s in "${steps[@]}"; do
     cost_check "$s" || [[ "$dry" == 1 ]] || stop_run "the projected cost passed \$${M4_COST_LIMIT:-5.5} after $s"
   fi
 done
+# A leak or an overspend that down found fails the run, after it is down
+# (torn=1, so on_exit does not tear it down again).
+[[ "$down_failed" == 0 ]] || { say "the run is down, but down found a problem (FAIL lines in $sd/m4.txt)"; exit 6; }

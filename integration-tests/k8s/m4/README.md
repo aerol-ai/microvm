@@ -24,8 +24,9 @@ Every check writes one line, `PASS` or `FAIL`, to
 | Check (result line) | What passes |
 |---|---|
 | `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
-| `n1` | cold and warm-pool creates each have at least half the creates asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
+| `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
 | `proof` | every step of `podmode-cluster.sh` passes on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept |
+| `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, or the spend passed `M4_COST_LIMIT`. Either one makes the run exit 6, after it is torn down |
 
 N1 (`n1/bench.sh`, from a pod inside the cluster, with one worker open so
 every create meets the same warm pool):
@@ -50,7 +51,7 @@ m7i.xlarge; check them before a run):
 | | |
 |---|---|
 | Per hour | $1.053: EKS $0.10, plus 4 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 270 GB of gp3 |
-| Planned (146 min) | $3.06; $3.70 if every step takes 1.25 times as long |
+| Planned (151 min) | $3.15; $3.81 if every step takes 1.25 times as long |
 | Worst case | $5.24: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
 | Ceiling | $8: `up` refuses when the worst case passes it |
 
@@ -72,10 +73,15 @@ The cost guards:
   It works as the M1 kit's does (`../m1/README.md`): detached from the
   terminal, from a copy of the kit made when the run started, and only for
   a cluster this run made.
-- **Teardown by name.** `down` removes the chart and its volumes, then runs
-  `cluster.sh down <name>`. With `--auto-mode`, that first deletes the
-  NodePool and NodeClass, so EKS ends their machines, then destroys the
-  run's Terraform state.
+- **Teardown by name.** `down` removes the chart and its volumes, and the
+  worker and sandbox namespaces (the chart keeps the worker namespace, and
+  its pods carry `karpenter.sh/do-not-disrupt`, which would hold their
+  machines). Then it runs `cluster.sh down <name>`. With `--auto-mode`,
+  that first deletes the NodePool and NodeClass, so EKS ends their
+  machines, then destroys the run's Terraform state. The NodePool's
+  `terminationGracePeriod` (10 minutes) bounds how long a machine waits
+  for its pods. If the destroy fails because an instance profile still
+  holds the node role, the retry removes that profile.
 - **A timer in AWS.** `cluster.sh up --teardown` has AWS delete the cluster
   at the TTL (`M4_TTL_HOURS`, 4 h), even if this computer is gone. Deleting
   an Auto Mode cluster ends its machines.
@@ -83,8 +89,14 @@ The cost guards:
   volumes (the gp3 class) carry `aerol:purpose`, `aerol:run` and
   `aerol:ttl`. `../reap.sh` removes what is left after the TTL.
 - **A leak check.** `../m1/leak-check.sh` lists anything of the run still
-  in AWS, Auto Mode's machines and network interfaces included. It only
-  reads. `down` runs it at the end.
+  in AWS: Auto Mode's machines, network interfaces, load balancers and
+  security groups (by EKS's `eks:eks-cluster-name` tag), and instance
+  profiles that hold the run's roles, included. It only reads. `down` runs
+  it at the end, and anything it finds fails the run.
+- **Owner-only files.** The state folder (`.state/<name>/`) is `0700`: it
+  holds the kubeconfig, the admin token and the Terraform state.
+  `build-job.yaml` is `0600`: its source link is presigned with a session
+  token.
 - **One account, one cluster.** Every step after `up` talks only to the
   kubeconfig `cluster.sh` wrote for this run, only if it names this EKS
   cluster, and only with this account's credentials.
@@ -133,11 +145,14 @@ This kit has not run on AWS yet. These parts are new and may need a fix on
 the first run:
 
 - The Auto Mode Terraform (`terraform/main.tf`, `auto_mode`): the node
-  role's access entry, and Auto Mode with no built-in node pools.
+  role's access entry, Auto Mode with no built-in node pools, and the
+  cluster role's custom-tags policy, which lets EKS put the run's own tags
+  on the machines and volumes it makes. `nodes` stops the run within 8
+  minutes if no tagged machine comes up.
 - Whether the run's own NodePool can start machines for the
   `isolated-sandbox` RuntimeClass, and whether a NodePool with these
-  machine types is accepted for it. `nodes` checks only that the
-  RuntimeClass exists.
+  machine types is accepted for it. `nodes` checks that the RuntimeClass
+  exists and that one plain machine starts.
 - Whether the cluster's network policy drops a flow that was already open
   when the policy changed. If it does not, the proof's cut-off step fails
   and says so (the kind proof drops those flows by hand; on EKS that step

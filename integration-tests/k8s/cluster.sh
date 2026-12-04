@@ -395,6 +395,20 @@ remove_leftovers() {
     aws ec2 delete-security-group --region "$region" --group-id "$id" >/dev/null &&
       echo "down: removed EKS's cluster security group $id"
   done
+  # An instance profile that Auto Mode or Karpenter made for a NodeClass,
+  # left holding the run's node role because that NodeClass was not deleted
+  # in time (cmd_down's kubectl calls are bounded): IAM refuses to delete a
+  # role a profile still holds, so the destroy fails at the role. Terraform
+  # makes no instance profile, so any profile holding this run's node role
+  # is one of theirs. Only on the retry after a failed destroy, when the run
+  # is ending anyway: a machine still using the profile loses its role.
+  local role="$name-node" p
+  for p in $(aws iam list-instance-profiles-for-role --role-name "$role" \
+      --query 'InstanceProfiles[].InstanceProfileName' --output text 2>/dev/null); do
+    aws iam remove-role-from-instance-profile --instance-profile-name "$p" --role-name "$role" &&
+      aws iam delete-instance-profile --instance-profile-name "$p" &&
+      echo "down: removed instance profile $p, which held the node role $role"
+  done
 }
 
 # The bank drills' audit buckets are emptied with lib/common.sh's
@@ -443,7 +457,12 @@ cmd_down() {
     # Terraform's state. Deleting the NodePools ends the machines; deleting
     # the NodeClasses ends the instance profiles, which would otherwise keep
     # the node role from being deleted. EKS owns the machines, so any still
-    # left end with the cluster itself (the destroy below).
+    # left end with the cluster itself (the destroy below). A machine whose
+    # pods carry karpenter.sh/do-not-disrupt waits for them, up to the
+    # NodePool's terminationGracePeriod (10m in m4/nodes.yaml); m4-eks.sh
+    # down deletes those pods' namespaces first. A profile still holding the
+    # node role when the destroy fails is removed on the retry
+    # (remove_leftovers).
     KUBECONFIG="$sd/kubeconfig" kubectl delete nodepools.karpenter.sh --all --timeout=10m >/dev/null 2>&1 || true
     KUBECONFIG="$sd/kubeconfig" kubectl delete nodeclasses.eks.amazonaws.com --all --timeout=5m >/dev/null 2>&1 || true
   fi

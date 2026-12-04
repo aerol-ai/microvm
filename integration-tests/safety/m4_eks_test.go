@@ -162,28 +162,40 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		// The plan and the cost table first.
 		"PLAN m4 run m4t-1: steps up nodes build install verify n1 proof final down",
 		"PLAN machines: EKS Auto Mode, NodePool of m7i.xlarge,m6i.xlarge,m5.xlarge, at most 16 CPUs at once",
-		"Auto Mode fee 12%", "TOTAL 146 min", "ceiling $8.00",
+		"Auto Mode fee 12%", "TOTAL 151 min", "ceiling $8.00",
 		// Every step's calls.
 		"cluster.sh up m4t-1 --auto-mode --ttl 4h --zones 2 --type m7i.xlarge --ecr aerolvm\\,aerolvm-operator --teardown",
 		"kind: NodeClass", "kind: NodePool", `- id: "subnet-dry-a"`, `cpu: "16"`, `"aerol:run": "m4t-1"`,
 		`enable-network-policy-controller: "true"`, "provisioner: ebs.csi.eks.amazonaws.com",
 		"(wait up to 300s) RuntimeClass isolated-sandbox",
+		// nodes waits for one machine, tagged with the run, Ready.
+		"terminationGracePeriod: 10m", "name: m4-first-machine", "nodeSelector: { karpenter.sh/nodepool: aerolvm }",
+		"(wait up to 480s) a machine of NodePool aerolvm Ready, tagged aerol:run=m4t-1",
+		"delete pod m4-first-machine",
 		"k8s-m4/" + strings.TrimSpace(string(sha)) + ".tar.gz",
 		"name: images-" + string(sha[:8]),
 		"cert-manager/releases/download/v1.21.3/cert-manager.yaml",
 		"upgrade --install aerolvm", "aerolvm k8s verify (pod)",
 		"bash /bench/n1-run.sh pm-cold 30", "bash /bench/n1-run.sh pm-warm 30",
 		"bash /bench/n1-run.sh pm-burst 10", "bash /bench/n1-run.sh pm-exec 20",
+		// Every N1 phase must keep half its count.
+		"--need pm-cold=30,pm-warm=30,pm-burst=10,pm-exec=20",
 		"API POST /v1/cluster/nodes/aerolvm-worker-b/cordon", "API POST /v1/cluster/nodes/aerolvm-worker-b/uncordon",
 		"AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "AEROL_PODCLUSTER_RUNTIME=gvisor",
-		"uninstall aerolvm", "cluster.sh down m4t-1", "m1/leak-check.sh m4t-1",
+		"uninstall aerolvm",
+		// The kept worker namespace goes before the NodePool does.
+		"delete namespace aerolvm-workers aerolvm-sandboxes m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m",
+		"cluster.sh down m4t-1", "m1/leak-check.sh m4t-1",
 	} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the dry run lacks %q", w)
 		}
 	}
+	if strings.Index(out, "delete namespace aerolvm-workers") > strings.Index(out, "cluster.sh down m4t-1") {
+		t.Error("the worker namespace is deleted after cluster.sh down")
+	}
 	// The cost table comes before the first call that would make anything.
-	if strings.Index(out, "TOTAL 146 min") > strings.Index(out, "cluster.sh up m4t-1") {
+	if strings.Index(out, "TOTAL 151 min") > strings.Index(out, "cluster.sh up m4t-1") {
 		t.Error("cluster.sh up is printed before the cost table")
 	}
 	// A dry run asks AWS for no ECR token; the Secret holds a placeholder.
@@ -214,6 +226,70 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 	for _, f := range []string{"m4-eks.sh", "m1-lib.sh"} {
 		if _, err := os.Stat(filepath.Join(sd, f)); err != nil {
 			t.Errorf("no copy of %s in the state folder: %v", f, err)
+		}
+	}
+	// Owner only: the folder holds the kubeconfig, the admin token and the
+	// Terraform state; build-job.yaml a presigned URL with a session token.
+	for f, want := range map[string]os.FileMode{sd: 0o700, filepath.Join(sd, "build-job.yaml"): 0o600} {
+		st, err := os.Stat(f)
+		if err != nil {
+			t.Errorf("%s: %v", f, err)
+		} else if st.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v", f, st.Mode().Perm(), want)
+		}
+	}
+}
+
+// down fails the run when the leak check finds something of the run left
+// in AWS: a FAIL line in m4.txt and exit 6, after the teardown (not before
+// it, and with no second teardown). A clean check passes. Fakes only:
+// cluster.sh and leak-check.sh are stand-ins, aws and the rest fail.
+func TestM4DownFailsOnALeak(t *testing.T) {
+	root := m4Kit(t)
+	k8s := filepath.Join(root, "integration-tests", "k8s")
+	log := filepath.Join(t.TempDir(), "fake.log")
+	for f, body := range map[string]string{
+		"cluster.sh": `echo "cluster.sh $*" >> "$FAKE_LOG"; exit 0`,
+		filepath.Join("m1", "leak-check.sh"): `echo "leak-check.sh $*" >> "$FAKE_LOG"
+echo "EKS cluster: none"
+if [ "$FAKE_LEAK" = 1 ]; then
+  echo "instance profiles (holding the run's roles): eks-m4t-8-profile"
+  echo "leak-check: something of $1 or $1-vm is left (above)"
+  exit 1
+fi
+echo "leak-check: nothing of $1 or $1-vm is left"`,
+	} {
+		if err := os.WriteFile(filepath.Join(k8s, f), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name, leak string
+		code       int
+	}{{"a leak", "1", 6}, {"nothing left", "0", 0}} {
+		sd := filepath.Join(k8s, ".state", "m4t-8")
+		_ = os.Remove(filepath.Join(sd, "m4.txt"))
+		_ = os.WriteFile(log, nil, 0o644)
+		out, code, calls := m4Run(t, root, []string{"FAKE_LOG=" + log, "FAKE_LEAK=" + c.leak}, "m4t-8", "down")
+		if code != c.code {
+			t.Errorf("%s: exit %d, want %d\n%s", c.name, code, c.code, out)
+		}
+		// The teardown ran first, then the check, and nothing ran twice.
+		got := readLog(t, log)
+		if strings.Count(got, "cluster.sh down m4t-8") != 1 || strings.Count(got, "leak-check.sh m4t-8") != 1 ||
+			strings.Index(got, "cluster.sh down") > strings.Index(got, "leak-check.sh") {
+			t.Errorf("%s: the calls:\n%s", c.name, got)
+		}
+		if calls != "" {
+			t.Errorf("%s: a real tool was called:\n%s", c.name, calls)
+		}
+		res, _ := os.ReadFile(filepath.Join(sd, "m4.txt"))
+		failed := strings.Contains(string(res), "FAIL leak-check something of m4t-8 is left in AWS: instance profiles (holding the run's roles): eks-m4t-8-profile;")
+		if failed != (c.leak == "1") {
+			t.Errorf("%s: m4.txt:\n%s\n%s", c.name, res, out)
+		}
+		if strings.Contains(string(res), "leak-check: ") || strings.Contains(string(res), "EKS cluster: none") {
+			t.Errorf("%s: the FAIL line carries the check's own summary or its clean lines:\n%s", c.name, res)
 		}
 	}
 }
@@ -586,6 +662,51 @@ func TestHarnessAutoModeTerraform(t *testing.T) {
 			t.Errorf("%s is not made only with auto_mode", r)
 		}
 	}
+	if !strings.Contains(blocks["resource.aws_iam_role_policy_attachment.cluster_auto"], `"arn:aws:iam::aws:policy/AmazonEKSBlockStoragePolicyV2"`) {
+		t.Error("the cluster role does not get AmazonEKSBlockStoragePolicyV2")
+	}
+	// The run's own tags on what Auto Mode makes (nodes.yaml's NodeClass
+	// and gp3 class): the managed policies allow only EKS's tag keys, so
+	// without these rights no machine or volume is ever made. Each
+	// statement is held to this cluster by EKS's cluster-name tag.
+	tags, tagsDoc := blocks["resource.aws_iam_role_policy.cluster_auto_tags"], blocks["data.aws_iam_policy_document.cluster_auto_tags"]
+	if !onlyAuto.MatchString(tags) || !strings.Contains(tags, "role   = aws_iam_role.cluster.id") ||
+		!strings.Contains(tags, "data.aws_iam_policy_document.cluster_auto_tags[0].json") {
+		t.Errorf("the custom-tags policy is not the cluster role's, made only with auto_mode:\n%s", tags)
+	}
+	if !onlyAuto.MatchString(tagsDoc) {
+		t.Errorf("the custom-tags policy document is made without auto_mode:\n%s", tagsDoc)
+	}
+	stmts := regexp.MustCompile(`(?s)statement \{\s*sid\s+= "([A-Za-z]+)"\s*actions\s+= \[([^\]]*)\]\s*resources\s+= \[[^\]]*\](.*?)\n  \}`).FindAllStringSubmatch(tagsDoc, -1)
+	want := map[string][]string{
+		"Compute":                      {`"ec2:CreateFleet"`, `"ec2:RunInstances"`, `"ec2:CreateLaunchTemplate"`},
+		"Storage":                      {`"ec2:CreateVolume"`, `"ec2:CreateSnapshot"`},
+		"Networking":                   {`"ec2:CreateNetworkInterface"`},
+		"ModifyTagsOnClusterResources": {`"ec2:CreateTags"`, `"ec2:DeleteTags"`},
+	}
+	if len(stmts) != len(want) {
+		t.Errorf("the custom-tags policy has %d statements, want %d:\n%s", len(stmts), len(want), tagsDoc)
+	}
+	tagKey := map[bool]string{true: "aws:ResourceTag/eks:eks-cluster-name", false: "aws:RequestTag/eks:eks-cluster-name"}
+	for _, s := range stmts {
+		acts, ok := want[s[1]]
+		if !ok {
+			t.Errorf("an unexpected statement %s in the custom-tags policy", s[1])
+			continue
+		}
+		for _, a := range acts {
+			if !strings.Contains(s[2], a) {
+				t.Errorf("statement %s lacks %s", s[1], a)
+			}
+		}
+		held := regexp.MustCompile(`condition \{\s*test\s+= "StringEquals"\s*variable = "` + regexp.QuoteMeta(tagKey[s[1] == "ModifyTagsOnClusterResources"]) + `"\s*values\s+= \[var\.name\]\s*\}`)
+		if !held.MatchString(s[3]) {
+			t.Errorf("statement %s is not held to this cluster's eks:eks-cluster-name:\n%s", s[1], s[3])
+		}
+	}
+	if !strings.Contains(cluster, "aws_iam_role_policy.cluster_auto_tags,") {
+		t.Error("the cluster does not wait for the custom-tags policy (and outlives it on a destroy)")
+	}
 	if !strings.Contains(teardown, `AUTO_MODE = var.auto_mode ? "1" : ""`) {
 		t.Error("the teardown Lambda is not told the cluster is Auto Mode")
 	}
@@ -633,8 +754,9 @@ func TestTeardownLambdaAutoModeDeletesTheClusterAtCompute(t *testing.T) {
 }
 
 // leak-check.sh's dry run (the M4 run's down runs it): it reads Auto
-// Mode's machines and network interfaces by EKS's own tag too, and the
-// M4 kit's artifacts, and calls nothing.
+// Mode's machines, network interfaces, load balancers and security groups
+// by EKS's own tag too, the instance profiles that hold the run's roles,
+// and the M4 kit's artifacts, and calls nothing.
 func TestM4LeakCheckDryRun(t *testing.T) {
 	needTools(t, "jq")
 	bin, calls := fakeTools(t)
@@ -647,10 +769,122 @@ func TestM4LeakCheckDryRun(t *testing.T) {
 	if c := readLog(t, calls); c != "" {
 		t.Fatalf("the dry run called a tool:\n%s", c)
 	}
-	for _, w := range []string{"Key=='eks:eks-cluster-name'", "tag:eks:eks-cluster-name", "k8s-m4/"} {
-		if !strings.Contains(string(out), w) {
-			t.Errorf("lacks %q:\n%s", w, out)
+	lines := map[string]string{}
+	for _, l := range strings.Split(string(out), "\n") {
+		if what, call, ok := strings.Cut(strings.TrimPrefix(l, "dry-run: "), ": "); ok {
+			lines[what] = call
 		}
+	}
+	for what, w := range map[string]string{
+		"instances (run, cluster, VM)":                "Key=='eks:eks-cluster-name'",
+		"network interfaces (VPC CNI, Auto Mode)":     "tag:eks:eks-cluster-name,Values=m4t-1",
+		"security groups":                             "tag:eks:eks-cluster-name,Values=m4t-1",
+		"load balancers":                              "Key=='eks:eks-cluster-name'",
+		"instance profiles (holding the run's roles)": "aws iam list-instance-profiles --query \"InstanceProfiles[?Roles[?starts_with(RoleName, 'm4t-1-')]].InstanceProfileName\"",
+	} {
+		if !strings.Contains(lines[what], w) {
+			t.Errorf("%s lacks %q:\n%s", what, w, out)
+		}
+	}
+	if !strings.Contains(string(out), "k8s-m4/") {
+		t.Errorf("lacks the M4 artifacts:\n%s", out)
+	}
+}
+
+// cluster.sh down on an Auto Mode run whose destroy fails because an
+// instance profile still holds the node role: the retry removes the role
+// from that profile and deletes it, then destroys again. Only profiles the
+// list call returns for the run's own node role are touched.
+func TestClusterDownAutoModeRemovesAProfileHoldingTheNodeRole(t *testing.T) {
+	needTools(t, "jq", "python3")
+	root := t.TempDir()
+	for _, f := range []string{"k8s/cluster.sh", "k8s/helm-fetch.sh", "lib/common.sh", "lib/stage.sh"} {
+		raw, err := os.ReadFile(filepath.Join(integrationDir(t), f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, f), raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := filepath.Join(root, "k8s", ".state", "m4t-9")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for f, body := range map[string]string{"terraform.tfstate": "{}", "run.tfvars.json": `{"name": "m4t-9", "auto_mode": true, "karpenter": false}`} {
+		if err := os.WriteFile(filepath.Join(state, f), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin, log := t.TempDir(), filepath.Join(t.TempDir(), "calls.log")
+	stubs := map[string]string{
+		"aws": `echo "aws $*" >> "$STUB_LOG"
+case "$*" in
+  *list-instance-profiles-for-role*) echo "eks-m4t-9-profile" ;;
+esac
+exit 0`,
+		// The full destroy fails once (the role is held), then passes.
+		"terraform": `echo "terraform $*" >> "$STUB_LOG"
+case "$*" in
+  *output*region*) echo us-east-1 ;;
+  *destroy*-target=*) ;;
+  *destroy*) if [ ! -f "$STUB_LOG.failed" ]; then : > "$STUB_LOG.failed"; exit 1; fi ;;
+esac
+exit 0`,
+		"kubectl": `echo "kubectl $*" >> "$STUB_LOG"; exit 0`,
+	}
+	for n, b := range stubs {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte("#!/bin/sh\n"+b+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", filepath.Join(root, "k8s", "cluster.sh"), "down", "m4t-9")
+	cmd.Env = append(cleanEnviron(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_LOG="+log)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cluster.sh down: %v\n%s", err, out)
+	}
+	calls := readLog(t, log)
+	order := []string{
+		"kubectl delete nodepools.karpenter.sh --all",
+		"kubectl delete nodeclasses.eks.amazonaws.com --all",
+		"aws iam list-instance-profiles-for-role --role-name m4t-9-node",
+		"aws iam remove-role-from-instance-profile --instance-profile-name eks-m4t-9-profile --role-name m4t-9-node",
+		"aws iam delete-instance-profile --instance-profile-name eks-m4t-9-profile",
+	}
+	at := -1
+	for _, w := range order {
+		i := strings.Index(calls, w)
+		if i < 0 || i < at {
+			t.Fatalf("%q missing or out of order:\n%s", w, calls)
+		}
+		at = i
+	}
+	// The profile goes only on the retry: after the first full destroy (the
+	// one that failed), and before the second.
+	var full []int
+	list := -1
+	for i, l := range strings.Split(calls, "\n") {
+		if strings.HasPrefix(l, "terraform ") && strings.Contains(l, " destroy ") && !strings.Contains(l, "-target=") {
+			full = append(full, i)
+		}
+		if strings.Contains(l, "list-instance-profiles-for-role") {
+			if list >= 0 {
+				t.Errorf("the profiles were listed twice:\n%s", calls)
+			}
+			list = i
+		}
+	}
+	if len(full) != 2 || list < full[0] || list > full[1] {
+		t.Errorf("the profile was not removed between the failed destroy and the retry:\n%s", calls)
+	}
+	if !strings.Contains(string(out), "down: removed instance profile eks-m4t-9-profile, which held the node role m4t-9-node") {
+		t.Errorf("the removal is not reported:\n%s", out)
 	}
 }
 

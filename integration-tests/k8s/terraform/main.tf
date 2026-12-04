@@ -135,15 +135,93 @@ resource "aws_iam_role_policy_attachment" "cluster" {
 
 # EKS Auto Mode (var.auto_mode): EKS itself runs the machines, their disks,
 # their network and load balancers, with these rights on the cluster role.
+# Block storage is V2, the one AWS's Auto Mode cluster role page names now.
 resource "aws_iam_role_policy_attachment" "cluster_auto" {
   for_each = var.auto_mode ? toset([
     "arn:aws:iam::aws:policy/AmazonEKSComputePolicy",
-    "arn:aws:iam::aws:policy/AmazonEKSBlockStoragePolicy",
+    "arn:aws:iam::aws:policy/AmazonEKSBlockStoragePolicyV2",
     "arn:aws:iam::aws:policy/AmazonEKSLoadBalancingPolicy",
     "arn:aws:iam::aws:policy/AmazonEKSNetworkingPolicy",
   ]) : toset([])
   role       = aws_iam_role.cluster.name
   policy_arn = each.value
+}
+
+# The managed Auto Mode policies let EKS put only its own tag keys (eks:*,
+# kubernetes.io/cluster/*) on what it makes. The run's NodeClass and gp3
+# class add the run's tags (aerol:run, aerol:ttl, ...; m4/nodes.yaml), which
+# the teardown timer, reap.sh and leak-check.sh find it by, so without this
+# every machine launch and volume create is refused and no machine ever
+# starts. This is AWS's custom-tags policy for the Auto Mode cluster role
+# (docs.aws.amazon.com/eks/latest/userguide/auto-cluster-iam-role.html):
+# its Compute, Storage and Networking statements and the tag changes, each
+# held to this cluster by the eks:eks-cluster-name tag EKS sets. The name is
+# written out rather than read from the role session's own tag, so the
+# rights reach no other cluster even if that tag changed.
+data "aws_iam_policy_document" "cluster_auto_tags" {
+  count = var.auto_mode ? 1 : 0
+  statement {
+    sid       = "Compute"
+    actions   = ["ec2:CreateFleet", "ec2:RunInstances", "ec2:CreateLaunchTemplate"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/eks:kubernetes-node-class-name"
+      values   = ["*"]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/eks:kubernetes-node-pool-name"
+      values   = ["*"]
+    }
+  }
+  statement {
+    sid       = "Storage"
+    actions   = ["ec2:CreateVolume", "ec2:CreateSnapshot"]
+    resources = ["arn:aws:ec2:*:*:volume/*", "arn:aws:ec2:*:*:snapshot/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+  }
+  statement {
+    sid       = "Networking"
+    actions   = ["ec2:CreateNetworkInterface"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+    condition {
+      test     = "StringLike"
+      variable = "aws:RequestTag/eks:kubernetes-cni-node-name"
+      values   = ["*"]
+    }
+  }
+  statement {
+    sid       = "ModifyTagsOnClusterResources"
+    actions   = ["ec2:CreateTags", "ec2:DeleteTags"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:ResourceTag/eks:eks-cluster-name"
+      values   = [var.name]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "cluster_auto_tags" {
+  count  = var.auto_mode ? 1 : 0
+  name   = "auto-mode-run-tags"
+  role   = aws_iam_role.cluster.id
+  policy = data.aws_iam_policy_document.cluster_auto_tags[0].json
 }
 
 data "aws_iam_policy_document" "node_assume" {
@@ -245,7 +323,7 @@ resource "aws_eks_cluster" "this" {
   # The teardown timer (teardown.tf) outlives the cluster on a destroy:
   # Terraform removes the cluster first, then the schedules and the rights
   # that would remove it.
-  depends_on = [aws_iam_role_policy_attachment.cluster, aws_iam_role_policy_attachment.cluster_auto, aws_scheduler_schedule.teardown, aws_iam_role_policy.teardown]
+  depends_on = [aws_iam_role_policy_attachment.cluster, aws_iam_role_policy_attachment.cluster_auto, aws_iam_role_policy.cluster_auto_tags, aws_scheduler_schedule.teardown, aws_iam_role_policy.teardown]
 }
 
 # A NodeClass with a role of its own (the run's, m4/nodes.yaml) needs an
