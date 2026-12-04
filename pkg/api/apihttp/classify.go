@@ -293,6 +293,13 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, service.ErrConfidentialRefused):
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused, Message: err.Error()}
+	// A confidential create no node can take: 409 with a code and no
+	// Retry-After, as for a placement rule; the message says what is
+	// missing.
+	case errors.Is(err, models.ErrConfidentialUnavailable):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialUnavailable, Message: truncate(err.Error())}
+	case errors.Is(err, models.ErrInvalidConfidential):
+		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error())}
 	case errors.Is(err, service.ErrEgressPolicyBusy):
 		return Classification{Status: http.StatusConflict, RetryAfter: 1, Message: err.Error()}
 	case errors.Is(err, service.ErrPublicTrafficDisabled):

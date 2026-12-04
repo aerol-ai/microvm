@@ -68,11 +68,22 @@ func (h *handlers) capacity(w http.ResponseWriter, r *http.Request) {
 // and writes nothing, so a retry is free. Everyone sees names, features and
 // availability; only fleet admins see how many nodes offer each runtime,
 // under the same rule capacity applies to pool details above. Node names
-// never appear.
+// never appear. firecracker-nitro says confidential while some node runs
+// confidential guests.
 func (h *handlers) listRuntimes(w http.ResponseWriter, r *http.Request) {
 	access, ok := controlplane.AccessFromContext(r.Context())
 	withNodes := ok && access.Can(controlplane.PermFleetAdmin)
-	apihttp.WriteJSON(w, http.StatusOK, models.ListRuntimes(h.deps.Service.RuntimeOffers(), withNodes))
+	apihttp.WriteJSON(w, http.StatusOK, h.deps.Service.ListRuntimes(withNodes))
+}
+
+// confidentialInfo answers GET /v1/confidential: whether a create with the
+// confidential field can be placed now, and which profiles it can ask for
+// (models.ConfidentialInfo). Like GET /v1/runtimes it reads only capacity
+// this node already holds and writes nothing, so a retry is free, and it
+// never names a node. A server too old to know the field answers 404 here,
+// which is how a client tells it would drop the field.
+func (h *handlers) confidentialInfo(w http.ResponseWriter, r *http.Request) {
+	apihttp.WriteJSON(w, http.StatusOK, h.deps.Service.ConfidentialInfo())
 }
 
 func setCreateServerTiming(w http.ResponseWriter, start time.Time, timing *docker.CreateTiming, containerEngine string) {

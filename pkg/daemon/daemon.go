@@ -315,7 +315,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	host.SupportedRuntimes = advertised
 	// A server records the Firecracker sandboxes it places here as
 	// confidential (internal/cluster fsm_confidential.go).
-	host.ConfidentialGuests = slices.Contains(advertised, models.RuntimeFirecrackerNitro) && cfg.FirecrackerConfidential()
+	host.ConfidentialGuests, host.ConfidentialProfile = confidentialHost(cfg, advertised)
 	warnSwitchedOffRuntimes(logger, switchedOff)
 	host.Labels = hostLabels(cfg)
 	// Phase 5: the per-VMM RSS sampler is constructed up front when
@@ -2763,4 +2763,17 @@ func hostLabels(cfg config.Config) map[string]string {
 		out[cluster.CheckpointMovesLabel] = cluster.CheckpointMovesSplit
 	}
 	return out
+}
+
+// confidentialHost is what this node's capacity says about confidential
+// guests. guests: its Firecracker sandboxes run as confidential Nitro
+// guests, so a server records the ones it places here as confidential
+// (internal/cluster fsm_confidential.go). profile: the profile they run,
+// which also tells placement this build takes a create's confidential
+// field; empty on any other node.
+func confidentialHost(cfg config.Config, advertised []string) (guests bool, profile string) {
+	if !slices.Contains(advertised, models.RuntimeFirecrackerNitro) || !cfg.FirecrackerConfidential() {
+		return false, ""
+	}
+	return true, cfg.FirecrackerNitroProfile
 }

@@ -31,7 +31,10 @@ const (
 	// PCR16-19 (19: where the disk key lives) before the disk exists, and
 	// a new DISK builds it, with a key from KMS released to the guest's
 	// own key (or from the NSM, as 3 did); a cold start reopens the disk.
-	protocolVersion = 4
+	// 5: BOOT names the program (command), PCR16 measures it
+	// ("aerolvm-image/3 ... cmd= env=none"), and the agent starts it with
+	// the image config's Env, WorkingDir and User.
+	protocolVersion = 5
 	// maxNonce is the NSM's limit on a nonce, in bytes.
 	maxNonce = 512
 	// maxLine bounds one request line. A BOOT line, its config in base64,
@@ -138,8 +141,7 @@ func run(s system, attempts int) error {
 		}
 		_ = c.Close()
 		if done && g.booted {
-			fmt.Fprintf(log, "aerolvm-guest-init: starting the sandbox (%s)\n", agentPath)
-			return start(s, g.agent, g.cfg.agentEnv())
+			return start(s, g.agent, g.cfg)
 		}
 		if g.measuring && !g.booted {
 			return errBootFailed

@@ -117,6 +117,12 @@ func TestClassify(t *testing.T) {
 		// A confidential sandbox refuses what would reach its guest through
 		// the host in the clear: 409 with its code, and the reason kept.
 		{"confidential refused", fmt.Errorf("%w: env is not supported yet", service.ErrConfidentialRefused), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
+		// A confidential create no node can take: 409 with its code and no
+		// Retry-After, as a placement rule; a malformed one is a 400 it
+		// names, not an unclassified one.
+		{"confidential unavailable", models.ConfidentialUnavailableError("sealed", true), http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
+		{"confidential invalid", fmt.Errorf("%w: bad", models.ErrInvalidConfidential), http.StatusBadRequest, 0, "", ErrKindOther},
+		{"control plane without confidential placement", cluster.ErrConfidentialPlacementUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		{"capacity", cluster.ErrCapacityExceeded, http.StatusServiceUnavailable, cluster.CapacityRetryAfterSeconds, "", ErrKindOther},
 		// A placement rule no node satisfies: 409 with its code and no
 		// Retry-After (waiting gives no node a label); malformed is a 400.

@@ -25,10 +25,14 @@ import (
 // once with SHA-384(text) and locks it, so a PCR holds SHA-384(48 zero bytes
 // || SHA-384(text)) (MeasuredPCR). The /N is the text's version.
 const (
-	// ImageMeasure (PCR16): the digest the create named and the SHA-256 of
-	// the agent. "disk=guest-verified": the guest checked and unpacked the
-	// image itself, onto a disk it encrypted.
-	ImageMeasure = "aerolvm-image/2 disk=guest-verified digest=%s agent=%s"
+	// ImageMeasure (PCR16): the digest the create named, the SHA-256 of
+	// the agent, and the program the agent starts (CommandText: the
+	// create's container_command, or "image" for the image's own
+	// Entrypoint and Cmd). "disk=guest-verified": the guest checked and
+	// unpacked the image itself, onto a disk it encrypted. "env=none": the
+	// program gets no env from the create yet. Version 2 had no cmd= or
+	// env=; its guests ran no program.
+	ImageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none"
 	// ProfileMeasure (PCR17): the host operations the agent allows.
 	ProfileMeasure = "aerolvm-profile/1 name=%s"
 	// SandboxMeasure (PCR18): the sandbox and its owner ("" for an
@@ -76,10 +80,10 @@ func MeasuredPCRHex(text string) string { return hex.EncodeToString(MeasuredPCR(
 // against. integration-tests/safety keeps them equal to the pins
 // (TestDriverPinsTheGuestPCRs).
 const (
-	PCR0 = "4af9a1a2781d0c14c88eeb9eb5d8a323774a11a5e398ce795c16a005e572aa9137fdf6705bf64434e17c1e5c7196ba26"
-	PCR1 = "629451c2d947f1e1c51cce0c22293eb28212f6094579066b7259c1fa2684099809d303d57d355e23c7da7080786d718b"
+	PCR0 = "4364772d2422db5c138b7b2a2cc234a2a590f7754925e4c9f05a7f3fb1bb72d2908954bcba4e2a2a825aa9144982d775"
+	PCR1 = "faedf7557f5f12c5c4a665e5906bb5a6bbd908566adb9b1f8d16b0d9de0e57055b6b82f08b3e16d36ecb44eef3c83ecc"
 	PCR2 = "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a"
-	PCR6 = "8f56e976db8ef04d41d09839f261f198a22feb4e23ba54c09562dcb4a92e678f3474dc3b25076bb081482aa625c811b6"
+	PCR6 = "739d9a313332ea092738859851be4c8c901ccef2c30011e280e932dc7f1975423410174184054803214c68d6435f9e60"
 )
 
 // PublishedPCRs are the pins by PCR index.
@@ -173,7 +177,10 @@ func (k KMS) KMSHost() string { return "kms." + k.Region + ".amazonaws.com" }
 
 // Measures are the four texts a sandbox's guest measures into PCR16-19.
 type Measures struct {
-	Image, Agent     string // the create's digest; the agent's sha256:<hex>
+	Image, Agent string // the create's digest; the agent's sha256:<hex>
+	// Command is the create's container_command: nil runs the image's
+	// own Entrypoint and Cmd.
+	Command          []string
 	Profile          string
 	SandboxID, Owner string
 	KMS              KMS
@@ -182,7 +189,7 @@ type Measures struct {
 // Texts are PCR16-19's texts, in order.
 func (m Measures) Texts() [4]string {
 	return [4]string{
-		fmt.Sprintf(ImageMeasure, m.Image, m.Agent),
+		ImageText(m.Image, m.Agent, CommandText(m.Command)),
 		fmt.Sprintf(ProfileMeasure, m.Profile),
 		fmt.Sprintf(SandboxMeasure, m.SandboxID, m.Owner),
 		m.KMS.Text(),

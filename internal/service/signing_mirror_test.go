@@ -434,3 +434,102 @@ func TestTokensWhereEveryServerNamesNoRole(t *testing.T) {
 		t.Fatalf("the worker read the feed %d times", got)
 	}
 }
+
+// confirm, the confidential move check's read of the feed, never answers
+// "no" from a copy, however new: a copy that says servers do not sign is
+// read again now (view would keep it for signingKeysStaleOff and not try
+// again within signingKeysRetryWait), and a read that does not answer is
+// an error, never "no". A copy that says they sign is kept, unread.
+func TestMirrorConfirmNeverAnswersFromAnOldNo(t *testing.T) {
+	down := errors.New("no server answered")
+	for _, tc := range []struct {
+		name string
+		// copied is the copy's Since, read and tried just now; -1: nothing
+		// read yet.
+		copied int64
+		feed   int64
+		fail   error
+		on     bool
+		err    bool
+		reads  int32
+	}{
+		{name: "a copy that says servers sign is kept", copied: 5, fail: down, on: true},
+		{name: "nothing read yet", copied: -1, feed: 5, on: true, reads: 1},
+		{name: "a new copy that says they do not is read again", copied: 0, feed: 5, on: true, reads: 1},
+		{name: "they still do not", copied: 0, reads: 1},
+		{name: "the read does not answer", copied: 0, fail: down, err: true, reads: 1},
+		{name: "nothing read yet, and the read does not answer", copied: -1, fail: down, err: true, reads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			m := &signingKeyMirror{fetch: func(context.Context) (cluster.SigningKeys, error) {
+				reads.Add(1)
+				return cluster.SigningKeys{SinceUnixNano: tc.feed}, tc.fail
+			}}
+			if tc.copied >= 0 {
+				m.known, m.since, m.fetchedAt, m.triedAt = true, tc.copied, time.Now(), time.Now()
+			}
+			mode, err := m.confirm()
+			if (err != nil) != tc.err || mode.on != tc.on || reads.Load() != tc.reads {
+				t.Fatalf("confirm = %+v, %v after %d reads; want on %v, an error %v, %d reads", mode, err, reads.Load(), tc.on, tc.err, tc.reads)
+			}
+			if err != nil && !errors.Is(err, errSigningFeedUnread) {
+				t.Fatalf("confirm's error = %v", err)
+			}
+			if err == nil && !mode.known {
+				t.Fatalf("confirm answered %+v without a read", mode)
+			}
+		})
+	}
+}
+
+// confirm waits for the read in flight rather than start a second one, and
+// at most the read's own timeout: a move check never holds the leader's
+// pass for long, and a read that never ends is an error.
+func TestMirrorConfirmSharesTheReadInFlight(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var reads atomic.Int32
+	m := &signingKeyMirror{fetch: func(context.Context) (cluster.SigningKeys, error) {
+		if reads.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return cluster.SigningKeys{SinceUnixNano: 5}, nil
+	}}
+	m.known = true
+	go m.refresh()
+	<-started
+	type answer struct {
+		mode signingMode
+		err  error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		mode, err := m.confirm()
+		answered <- answer{mode, err}
+	}()
+	select {
+	case a := <-answered:
+		t.Fatalf("confirm answered %+v before the read in flight ended", a)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if a := <-answered; a.err != nil || !a.mode.on {
+		t.Fatalf("confirm after the read in flight = %+v", a)
+	}
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("%d reads for a refresh and a confirm", n)
+	}
+
+	hung := &signingKeyMirror{fetch: func(context.Context) (cluster.SigningKeys, error) {
+		return cluster.SigningKeys{}, errors.New("not in this test")
+	}}
+	hung.known, hung.inflight = true, make(chan struct{})
+	start := time.Now()
+	if _, err := hung.confirm(); !errors.Is(err, errSigningFeedUnread) {
+		t.Fatalf("confirm behind a read that never ends = %v", err)
+	}
+	if d := time.Since(start); d < signingKeysFetchTimeout || d > signingKeysFetchTimeout+3*time.Second {
+		t.Fatalf("confirm waited %v", d)
+	}
+}

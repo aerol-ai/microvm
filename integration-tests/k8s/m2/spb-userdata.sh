@@ -7,11 +7,30 @@
 # (the kernel and the EIF a release ships) and checks their SHA-256,
 # installs spb-run.sh as a unit for the second boot, reserves the pool
 # (nitro_enclaves.mempool=@POOL@) and reboots once. Powering off
-# terminates the machine.
+# terminates the machine. In the move proof (spb-move.sh) the other
+# machine waits on this one through an S3 mailbox (spb_move.py): a first
+# boot that stops tells it there (tell), and it stops waiting.
 exec >>/var/log/spb.log 2>&1
 say() { echo "SPB $*"; echo "SPB $*" >/dev/console; }
-stop() { say "$*"; say "DONE"; sync; sleep 90; poweroff; exit 0; }
-deadline=$(( $(date +%s) + @TTL_MIN@ * 60 ))
+# tell <why>: this machine's mailbox object says it stopped ("abort") and
+# went on to its end ("done"), with the run's nonce. Its link is signed for
+# application/json. A run of spb.sh has no mailbox (none).
+tell() {
+  local mail_put='@MAIL_PUT@'
+  [ "$mail_put" != none ] || return 0
+  (
+    set -o pipefail
+    python3 -I -c 'import json, sys
+role, nonce, why = sys.argv[1:4]
+print(json.dumps({"role": role, "nonce": nonce, "phases": {
+    "abort": {"why": "%s: first boot: %s" % (role.upper(), why)}, "done": {"first_boot_failed": True}}}))' \
+      '@MAIL_ROLE@' '@MAIL_NONCE@' "$1" |
+      curl -fsS --retry 3 -X PUT -H 'Content-Type: application/json' --data-binary @- "$mail_put" -o /dev/null
+  ) || say "could not tell the other machine through the mailbox"
+}
+stop() { say "$*"; tell "$*"; say "DONE"; sync; sleep 90; poweroff; exit 0; }
+ttl_min='@TTL_MIN@'
+deadline=$(( $(date +%s) + ttl_min * 60 ))
 echo "$deadline" >/etc/spb-deadline
 cat >/usr/local/sbin/spb-deadline <<'SH'
 #!/bin/sh

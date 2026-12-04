@@ -35,10 +35,19 @@ func (c *Client) CreateWithIdempotencyKey(ctx context.Context, opts CreateOption
 	if key == "" {
 		key = newIdempotencyKey()
 	}
+	// A confidential create first checks the server knows the field
+	// (confidential.go). opts is this call's copy, so the caller's options
+	// are not changed.
+	if err := c.prepareConfidentialCreate(ctx, &opts); err != nil {
+		return nil, "", err
+	}
 	header := http.Header{}
 	header.Set(HeaderIdempotencyKey, key)
 	var response models.CreateSandboxResponse
 	if _, err := c.doJSONRequest(ctx, http.MethodPost, c.versionPrefix+"/sandboxes", opts, &response, retryIdempotent, header); err != nil {
+		return nil, "", err
+	}
+	if err := c.checkConfidentialSandbox(ctx, opts.Confidential, response.Sandbox); err != nil {
 		return nil, "", err
 	}
 	return c.wrap(response.Sandbox), response.SSHPrivateKey, nil

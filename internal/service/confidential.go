@@ -65,22 +65,37 @@ import (
 // stopped folder (the manifest with the wrapped key, and the encrypted
 // disk; never memory), and the start there goes through the same
 // attestation, server release and KMS unwrap as any start. Only once
-// servers sign and a server recorded the sandbox as confidential
-// (confidentialMoveRefusal): the target's release must read the server's
-// record, never a row the source sent. One the move cannot take is
-// stopped at the decommission's deadline, as any sandbox that can stop.
+// servers sign and the leader confirms a server recorded the sandbox as
+// confidential (confidentialMoveRefusal): the target's release must read
+// the server's record, never a row the source sent. One the move cannot
+// take is stopped at the decommission's deadline, as any sandbox that can
+// stop.
 // It is never rebuilt on another node from its image (a recreate move):
 // that would give it a new, empty disk.
 
 // ErrConfidentialRefused is a create or a policy change that would hand a
 // confidential sandbox a secret through the host in the clear (409,
 // models.ErrorCodeConfidentialRefused). The wrapped message says which.
-var ErrConfidentialRefused = errors.New("refused for a confidential sandbox")
+// It is the models sentinel, so the create field's own checks
+// (models.NormalizeConfidentialCreate) answer with the same 409.
+var ErrConfidentialRefused = models.ErrConfidentialRefused
 
 // firecrackerConfidential reports whether this node's Firecracker sandboxes
 // are confidential: one interface check on the registered driver.
 func (s *Service) firecrackerConfidential() bool {
 	return s.firecracker != nil && runtime.IsConfidential(s.firecracker)
+}
+
+// confidentialProfile is the profile this node's confidential guests run
+// (SB_FIRECRACKER_NITRO_PROFILE), with ok false (and no profile) on a node
+// whose Firecracker sandboxes are not confidential. It is the one place the
+// node's profile is read, so no caller can report a profile for an
+// ordinary node.
+func (s *Service) confidentialProfile() (profile string, ok bool) {
+	if !s.firecrackerConfidential() {
+		return "", false
+	}
+	return s.cfg.FirecrackerNitroProfile, true
 }
 
 // confidentialKMS reports whether this node's confidential sandboxes get
@@ -191,26 +206,56 @@ var errConfidentialNotMovable = runtime.NotMovable("a confidential sandbox whose
 var errConfidentialNotRebuilt = runtime.NotMovable("a confidential sandbox is not rebuilt on another node: that would give it a new, empty disk; without failover.policy=recreate it moves with its disk")
 
 // errConfidentialMoveNoRecord answers a disk move of a confidential
-// sandbox that the control plane cannot vouch for: no server's
-// confidential record, or servers do not sign yet. Its start on the target
-// would then trust a row the source sent. A refusal for good: the record
-// is set at create or never, and turning server signing on is the
-// operator's step; the leader asks again in a later decommission.
-var errConfidentialMoveNoRecord = runtime.NotMovable("a confidential sandbox moves only once servers sign tokens and a server recorded it as confidential at create: the target's release must read that record, not a row the source sends")
+// sandbox whose placement, as the leader answers it, has no server's
+// confidential record, or with cluster mode off (a single node's Cluster
+// is the Noop, which keeps no record; only the cluster's move route asks,
+// so this is a guard, not a path in use). Its start on
+// the target would then trust a row the source sent. A refusal for good
+// (runtime.ErrNotMovable, which the leader remembers for the whole
+// decommission): the record is set at create or never. Only an
+// authoritative answer gives it; anything this node cannot confirm yet is
+// errConfidentialMoveUnconfirmed.
+var errConfidentialMoveNoRecord = runtime.NotMovable("a confidential sandbox moves only with a server's confidential record of it, which a server sets at create: the leader's placement has none, so the target's release would have to trust a row the source sends")
+
+// errConfidentialMoveUnconfirmed wraps why this node cannot confirm yet
+// that a confidential sandbox's disk may move: servers do not sign yet
+// (the leader writes the record itself once its gate opens), the feed
+// that says whether they do did not answer, or the leader's placement
+// could not be read (an election, a lost link). A plain error, never
+// runtime.ErrNotMovable: the leader asks again next pass, and the move
+// goes ahead once it can be confirmed. Until then the sandbox is where it
+// was, and a decommission stops it at its deadline as before.
+var errConfidentialMoveUnconfirmed = errors.New("cannot confirm yet that this confidential sandbox's disk may move")
 
 // confidentialMoveRefusal is why a confidential sandbox's disk may not
-// move off or onto this node, or nil: servers must sign (so the target's
-// release reads the placement, confidential_release.go), and the placement
-// must carry a server's confidential record (cluster fsm_confidential.go),
-// which no worker can write and every reassign keeps. The record is read
-// from this node's view: it is set at the create and never changes for the
-// sandbox's lifetime. A node that is not confidential reads nothing.
-func (s *Service) confidentialMoveRefusal(id string) error {
+// move off or onto this node, or nil. The source asks before it stops the
+// sandbox; the target before it keeps anything (ImportMove), since its
+// release is the one that must read the server's record. Servers must sign
+// (so that release goes to a server, confidential_release.go), read as
+// confirmedSigningMode answers it: never from a worker's old copy of the
+// feed. And the placement must carry a server's confidential record
+// (cluster fsm_confidential.go), which no worker can write and every
+// reassign keeps, read from the leader (AuthoritativePlacementsByIDs, the
+// mTLS internal read): never this node's own view, which on a server can
+// lag and on a worker is a server's answer that turns a failed read into
+// "no placement". Only the leader's answer refuses for good.
+func (s *Service) confidentialMoveRefusal(ctx context.Context, id string) error {
 	c := s.Cluster()
-	if c == nil || !s.currentSigningMode().on {
+	if c == nil || !s.ClusterEnabled() {
 		return errConfidentialMoveNoRecord
 	}
-	if p, ok := c.PlacementOf(id); !ok || !p.Confidential {
+	mode, err := s.confirmedSigningMode()
+	if err != nil {
+		return fmt.Errorf("%w: whether servers sign tokens: %v", errConfidentialMoveUnconfirmed, err)
+	}
+	if !mode.on {
+		return fmt.Errorf("%w: servers do not sign tokens yet, so the target's release could not read a server's record", errConfidentialMoveUnconfirmed)
+	}
+	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
+	if err != nil {
+		return fmt.Errorf("%w: the leader's placement: %v", errConfidentialMoveUnconfirmed, err)
+	}
+	if p, ok := got[id]; !ok || !p.Confidential {
 		return errConfidentialMoveNoRecord
 	}
 	return nil
@@ -302,6 +347,44 @@ func (s *Service) sweepDecision(sb *models.Sandbox, now time.Time, globalIdle ti
 
 func isStarted(status models.SandboxStatus) bool    { return status == models.SandboxStatusStarted }
 func isNotStarted(status models.SandboxStatus) bool { return status != models.SandboxStatusStarted }
+
+// checkConfidentialCreate is the check of a create's confidential field on
+// the node that would run the sandbox: the field's own rules
+// (models.NormalizeConfidentialCreate, which settles the runtime to
+// firecracker-nitro), then this node. Its Firecracker guests must be
+// confidential and run the profile asked for, or the create is refused
+// with ErrConfidentialUnavailable (409): a sandbox whose create asked to be
+// confidential is never made as an ordinary one. On a single node this is
+// the whole check; in a cluster placement already filtered on it, and this
+// catches a node whose settings changed since its last heartbeat. A failover
+// recreate is checked too, for the same reason. A create without the field
+// reads one pointer. In memory only.
+func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) error {
+	if req.Confidential == nil {
+		return nil
+	}
+	if err := models.NormalizeConfidentialCreate(req); err != nil {
+		return err
+	}
+	profile := req.Confidential.Profile
+	nodeProfile, _ := s.confidentialProfile()
+	if !models.ConfidentialFits(profile, nodeProfile) {
+		return models.ConfidentialUnavailableError(profile, nodeProfile != "")
+	}
+	return nil
+}
+
+// sandboxConfidential is what a Firecracker sandbox created now on this
+// node records in Sandbox.Confidential: its guest's profile on a
+// confidential node, nil on any other. Every Firecracker create here is
+// confidential, with the field or without it.
+func (s *Service) sandboxConfidential() *models.SandboxConfidential {
+	profile, ok := s.confidentialProfile()
+	if !ok {
+		return nil
+	}
+	return &models.SandboxConfidential{Profile: profile}
+}
 
 // RefuseConfidentialCreate is the create-time check for a cluster create on
 // this node, before its secrets are sealed and sent to peers
