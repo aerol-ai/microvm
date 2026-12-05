@@ -3,7 +3,7 @@
 case.
 
     python3 -I cost.py [--ceiling 8] [--ttl-hours 4] [--json out.json]
-                       [--types m7i.xlarge,m6i.xlarge,m5.xlarge] [--max-cpu 16]
+                       [--types m7i.xlarge,m6i.xlarge,m5.xlarge] [--max-cpu 20]
     python3 -I cost.py --running --cell-start <epoch> [--cell-end <epoch>]
                        --done up,nodes --plan up,nodes,build --limit 5.5
 
@@ -93,7 +93,7 @@ def main():
     ap.add_argument("--ceiling", type=float, default=8.0)
     ap.add_argument("--ttl-hours", type=float, default=4.0)
     ap.add_argument("--types", default="m7i.xlarge,m6i.xlarge,m5.xlarge")
-    ap.add_argument("--max-cpu", type=float, default=16)
+    ap.add_argument("--max-cpu", type=float, default=20)
     ap.add_argument("--json")
     ap.add_argument("--running", action="store_true", help="the run's spend so far and its projection")
     ap.add_argument("--cell-start", type=float, default=0, help="epoch the cluster's up began (0: not up)")
