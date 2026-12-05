@@ -126,20 +126,30 @@ const maxRefusedInput = 64 << 10
 
 // refuseUnread answers 403 on a connection the proxy refuses before reading
 // its request (a source that is not, or no longer, an attached sandbox; a
-// blocked one), so the client always gets the whole answer. A plain Close
-// would lose it: the answer goes out in many small segments, the first
-// window's worth leaves at once and the rest waits for the client's acks,
-// and closing a socket whose input (the client's request) is unread makes
-// Linux send a reset and drop what still waits. A loaded client then saw
-// half an answer and EOF. So the answer is followed by a FIN instead, and
-// the client's input is read and dropped until it closes, bounded by the
-// time and size a request is given anyway.
+// blocked one), so the client gets the whole answer. Closing a socket whose
+// input (the client's request) is unread makes Linux send a reset, which
+// drops whatever of the answer has not gone out yet. writeHTTPError sends
+// the answer in one write, so it has normally gone out before the close.
+// The drain makes it certain where it can: the answer ends with a FIN, and
+// the client's input is read and dropped until the client closes, or for
+// refuseDrainTime and maxRefusedInput at most.
+//
+// This runs before the connection caps, which do not count it, so the drain
+// has its own: refuseDrainSlots connections at a time. A refusal that finds
+// every slot taken closes at once, keeping only the one-write answer.
 func (p *Proxy) refuseUnread(c net.Conn, msg string) {
 	writeHTTPError(c, http.StatusForbidden, msg)
+	select {
+	case p.refuseDrain <- struct{}{}:
+		defer func() { <-p.refuseDrain }()
+	default:
+		_ = c.Close()
+		return
+	}
 	if hc, ok := c.(interface{ CloseWrite() error }); ok {
 		_ = hc.CloseWrite()
 	}
-	_ = c.SetReadDeadline(time.Now().Add(p.cfg.HelloTimeout))
+	_ = c.SetReadDeadline(time.Now().Add(min(p.cfg.HelloTimeout, refuseDrainTime)))
 	_, _ = io.CopyN(io.Discard, c, maxRefusedInput)
 	_ = c.Close()
 }

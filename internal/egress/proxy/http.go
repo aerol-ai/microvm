@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -335,5 +336,13 @@ func writeHTTPError(c net.Conn, status int, body string) {
 		ContentLength: int64(len(body) + 1),
 		Close:         true,
 	}
-	_ = resp.Write(c)
+	// One write. http.Response.Write writes the answer in many small pieces
+	// (the status line, each part of each header, the body), and with
+	// TCP_NODELAY each piece is a segment. Past the first window the rest
+	// waits for acks, and a close that resets the connection (input left
+	// unread) drops it: the client saw half an answer. As one write the
+	// whole answer goes out at once.
+	var b bytes.Buffer
+	_ = resp.Write(&b)
+	_, _ = c.Write(b.Bytes())
 }
