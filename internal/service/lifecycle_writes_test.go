@@ -350,3 +350,57 @@ func TestReconcileDoesNotBringBackARowDestroyedDuringThePass(t *testing.T) {
 		t.Fatalf("the pass stopped early: sb-kept is %s %q", sb.Status, sb.StatusReason)
 	}
 }
+
+// A start is activity: it moves last_active_at to the start. A restart on
+// failure is not, so it keeps the stored time, including one written while
+// the restart ran that is newer than what the restart read.
+func TestStartRecordsActivityAndARestartKeepsTheStoredTime(t *testing.T) {
+	ctx := context.Background()
+	old := time.Now().UTC().Add(-2 * time.Hour).Round(time.Second)
+	newer := time.Now().UTC().Add(-time.Minute).Round(time.Second)
+	stoppedRow := func(t *testing.T, svc *Service) {
+		t.Helper()
+		private := false
+		if err := svc.store.Create(ctx, &models.Sandbox{
+			ID: "sb-1", Image: "alpine:3.20", Status: models.SandboxStatusStopped, StatusReason: models.StatusReasonCrashed,
+			ContainerID: "ctr-sb-1", Runtime: models.RuntimeDocker, CPU: 1, MemoryMB: 256, DiskGB: 5,
+			AllowPublicTraffic: &private, CreatedAt: old, UpdatedAt: old, LastActiveAt: old,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("start", func(t *testing.T) {
+		svc, _ := newHookService(t)
+		stoppedRow(t, svc)
+		began := time.Now().UTC().Add(-time.Second)
+		if _, err := svc.StartSandbox(ctx, "sb-1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := rowStatus(t, svc, "sb-1").LastActiveAt; got.Before(began) {
+			t.Fatalf("last_active_at = %v after a start at %v: the start was not recorded as activity", got, began)
+		}
+	})
+
+	t.Run("restart", func(t *testing.T) {
+		svc, _ := newHookService(t)
+		stoppedRow(t, svc)
+		svc.routeWriter = &hookRoutes{publicRouteWriter: svc.caddy, onDelete: func() {
+			if err := svc.store.Touch(ctx, "sb-1", newer); err != nil {
+				t.Error(err)
+			}
+		}}
+		unlock, err := svc.lifecycleLocks.lockCtx(ctx, "sb-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = svc.startSandboxLocked(ctx, "sb-1", startForRestart)
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := rowStatus(t, svc, "sb-1").LastActiveAt; !got.Equal(newer) {
+			t.Fatalf("last_active_at = %v after a restart, want the %v written during it", got, newer)
+		}
+	})
+}

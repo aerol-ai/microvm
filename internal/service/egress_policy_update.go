@@ -46,6 +46,13 @@ type isolateEgressPolicyUpdater interface {
 // egressPolicyLocks serializes policy updates per sandbox (§5.8 step 2). A
 // fixed set of stripes keeps memory flat across sandbox churn; two sandboxes
 // sharing a stripe only queue behind each other.
+//
+// Lock order: a sandbox's lifecycle lock first, then this one. The start
+// and the stop take this lock while they hold the lifecycle lock; nothing
+// takes a lifecycle lock while it holds this one, and nothing holding it
+// takes it again (it is not reentrant). Because of the stripes this holds
+// across sandboxes too: a policy change that waited on any lifecycle lock
+// could deadlock with a start of another sandbox on its stripe.
 type egressPolicyLocks [64]sync.Mutex
 
 func (l *egressPolicyLocks) lock(id string) func() {
@@ -54,6 +61,16 @@ func (l *egressPolicyLocks) lock(id string) func() {
 	mu := &l[h.Sum32()%uint32(len(l))]
 	mu.Lock()
 	return mu.Unlock
+}
+
+// getAfterPolicyChange reads a sandbox's row once no policy change for it
+// is under way. The start reads its row back this way: a change that read
+// the row while it still said stopped stores its policy before this read,
+// and one that starts later reads started and applies itself.
+func (s *Service) getAfterPolicyChange(ctx context.Context, id string) (*models.Sandbox, error) {
+	unlock := s.egressPolicyLocks.lock(id)
+	defer unlock()
+	return s.store.Get(ctx, id)
 }
 
 // UpdateNetworkPolicy replaces a sandbox's egress policy live
