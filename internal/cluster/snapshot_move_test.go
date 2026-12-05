@@ -889,9 +889,10 @@ func TestConfidentialDiskMoveSelection(t *testing.T) {
 		}
 	}
 
-	confidential := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true, ConfidentialGuests: true}
+	confidential := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true, ConfidentialGuests: true,
+		ConfidentialKMS: testKMSA}
 	plain := confidential
-	plain.ConfidentialGuests = false
+	plain.ConfidentialGuests, plain.ConfidentialKMS = false, ""
 	worker := func(id string, snap capacity.Snapshot) Member {
 		return Member{NodeID: id, Alive: true, Role: config.NodeRoleWorker, Capacity: snap, Arch: "amd64", Version: "v1"}
 	}
@@ -932,6 +933,100 @@ func TestConfidentialDiskMoveSelection(t *testing.T) {
 	}
 }
 
+// Two KMS fingerprints: one key, and another key of the same issuer.
+var (
+	testKMSA = capacity.ConfidentialKMSFingerprint("arn:aws:kms:us-east-1:111122223333:key/a", "https://issuer.example.com")
+	testKMSB = capacity.ConfidentialKMSFingerprint("arn:aws:kms:us-east-1:111122223333:key/b", "https://issuer.example.com")
+)
+
+// A KMS sandbox's disk moves only between nodes of one KMS fingerprint, and
+// a node that reports none (an older build, or no KMS key) never matches,
+// the source included. Whether the check applies is the sandbox's own: a
+// plain sandbox, a gVisor one, or a confidential one with no AWS role
+// moves as before, whatever fingerprints the nodes report.
+func TestSnapshotTargetFitsKMSFingerprint(t *testing.T) {
+	otherIssuer := capacity.ConfidentialKMSFingerprint("arn:aws:kms:us-east-1:111122223333:key/a", "https://other.example.com")
+	node := func(id, kms string, guests bool) Member {
+		snap := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, ConfidentialGuests: guests, ConfidentialKMS: kms,
+			Labels: map[string]string{CheckpointMovesLabel: CheckpointMovesSingle}}
+		return Member{NodeID: id, Alive: true, Role: config.NodeRoleWorker, Capacity: snap, Arch: "amd64", Version: "v1"}
+	}
+	kms := Placement{SandboxID: "sb", Confidential: true, Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro,
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}}
+	direct := Placement{SandboxID: "sb", Confidential: true, Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro}}
+	plain := Placement{SandboxID: "sb", Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker}}
+	gvisor := Placement{SandboxID: "sb", Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeGvisor}}
+	for _, tc := range []struct {
+		name           string
+		p              Placement
+		source, target Member
+		want           string // "" when it fits; else a part of why not
+	}{
+		{"KMS: the same key and issuer", kms, node("src", testKMSA, true), node("b", testKMSA, true), ""},
+		{"KMS: another key", kms, node("src", testKMSA, true), node("b", testKMSB, true), "target b uses another KMS key or issuer than the source"},
+		{"KMS: another issuer", kms, node("src", testKMSA, true), node("b", otherIssuer, true), "target b uses another KMS key or issuer than the source"},
+		{"KMS: a target that reports none (an older build, or no KMS key)", kms, node("src", testKMSA, true), node("b", "", true), "target b reports no KMS key fingerprint"},
+		{"KMS: a source that reports none", kms, node("src", "", true), node("b", testKMSA, true), "the source src reports no KMS key fingerprint"},
+		{"KMS: neither reports one", kms, node("src", "", true), node("b", "", true), "the source src reports no KMS key fingerprint"},
+		{"KMS: a target with no confidential guests", kms, node("src", testKMSA, true), node("b", testKMSA, false), "target b runs no confidential guests"},
+		{"plain: neither reports one", plain, node("src", "", false), node("b", "", false), ""},
+		{"plain: from a KMS node to a node with none", plain, node("src", testKMSA, true), node("b", "", false), ""},
+		{"plain: from a node with none to a KMS node", plain, node("src", "", false), node("b", testKMSA, true), ""},
+		{"plain: two other keys", plain, node("src", testKMSA, true), node("b", testKMSB, true), ""},
+		{"gVisor: from a KMS node to a node with none", gvisor, node("src", testKMSA, true), node("b", "", false), ""},
+		{"gVisor: two other keys", gvisor, node("src", testKMSA, true), node("b", testKMSB, true), ""},
+		{"confidential, no AWS role: neither reports one", direct, node("src", "", true), node("b", "", true), ""},
+		{"confidential, no AWS role: one reports none", direct, node("src", testKMSA, true), node("b", "", true), ""},
+		{"confidential, no AWS role: two other keys", direct, node("src", testKMSA, true), node("b", testKMSB, true), ""},
+	} {
+		why := snapshotTargetFits(tc.p, tc.source, tc.target)
+		if (tc.want == "") != (why == "") || !strings.Contains(why, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, why, tc.want)
+		}
+	}
+}
+
+// A pass judges a KMS sandbox by the fingerprints too: no other worker of
+// the source's key means it stays, a worker with no heartbeat yet counts
+// as one with the source's key, and a source with none moves no KMS
+// sandbox. In the same pass a confidential sandbox with no AWS role, and a
+// plain one, get their own answers.
+func TestSnapshotRestorersKMS(t *testing.T) {
+	node := func(id, kms string) Member {
+		snap := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, ConfidentialGuests: true, ConfidentialKMS: kms}
+		return Member{NodeID: id, Alive: true, Role: config.NodeRoleWorker, Capacity: snap, Arch: "amd64", Version: "v1"}
+	}
+	kms := Placement{SandboxID: "sb", Confidential: true, Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro,
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}}
+	direct := Placement{SandboxID: "sb", Confidential: true, Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro}}
+	plain := Placement{SandboxID: "sb", Spec: &models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker}}
+	stale := Member{NodeID: "s", Alive: true, Role: config.NodeRoleWorker, CapacityStale: true, Arch: "amd64", Version: "v1"}
+	for _, tc := range []struct {
+		name    string
+		source  Member
+		members []Member
+		want    string
+	}{
+		{"a worker with the source's key", node("src", testKMSA), []Member{node("b", testKMSB), node("c", testKMSA)}, ""},
+		{"only another key", node("src", testKMSA), []Member{node("b", testKMSB)},
+			"no other worker can restore its disk (target b uses another KMS key or issuer than the source)"},
+		{"only an older build", node("src", testKMSA), []Member{node("b", "")}, "no other worker can restore its disk (target b reports no KMS key fingerprint"},
+		{"no heartbeat yet: like the source", node("src", testKMSA), []Member{node("b", testKMSB), stale}, ""},
+		{"a source with none", node("src", ""), []Member{node("c", testKMSA), stale}, "the source src reports no KMS key fingerprint"},
+	} {
+		r := &snapshotRestorers{source: tc.source, members: append([]Member{tc.source}, tc.members...), loaded: true}
+		got := r.refusal(kms)
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+		for _, other := range []Placement{direct, plain} {
+			if again := r.refusal(other); again != "" {
+				t.Errorf("%s: a %s sandbox without a KMS release is refused: %q", tc.name, other.Spec.Runtime, again)
+			}
+		}
+	}
+}
+
 // A confidential Nitro sandbox whose disk key KMS wraps moves by its disk
 // (D19), in the order a snapshot move takes: release on the source naming
 // the target, import on the target, the swap, the start on the target.
@@ -951,9 +1046,11 @@ func TestEvacuateNodeMovesAConfidentialSandboxByItsDisk(t *testing.T) {
 	c.moves.peers = map[string]MoveHandler{"wkr-b": target}
 	c.moves.mu.Unlock()
 	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true,
-		SupportedRuntimes: []string{models.RuntimeFirecrackerNitro}}
+		SupportedRuntimes: []string{models.RuntimeFirecrackerNitro}, ConfidentialKMS: testKMSA}
 	self, _ := c.gossip.lookupMember(c.nodeID)
 	self.Role = config.NodeRoleMixed
+	self.Capacity = room
+	self.Capacity.ConfidentialGuests = true
 	worker := Member{NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}
 	seedGossipView(t, c, []Member{self, worker})
 
@@ -1011,6 +1108,127 @@ func TestEvacuateNodeMovesAConfidentialSandboxByItsDisk(t *testing.T) {
 	}
 	if got := strings.Join(target.calls, "; "); got != "import sb-conf from "+c.nodeID+"; start sb-conf from "+image {
 		t.Fatalf("target calls: %s", got)
+	}
+}
+
+// kmsMoveFleet is a leader that is also the source, draining, with a KMS
+// sandbox (sb-conf) and a plain Firecracker one (sb-plain), and one worker
+// that runs confidential guests and Firecracker. setWorker reports the
+// worker's KMS fingerprint, as its next heartbeat would; the source's is
+// testKMSA.
+func kmsMoveFleet(t *testing.T, name string) (c *Cluster, source *fakeSnapshotMoves, setWorker func(kms string), cleanup func()) {
+	t.Helper()
+	c, cleanup = newTestClusterWithCfg(t, name, true, nil, func(cfg *config.Config) { cfg.NodeRole = config.NodeRoleMixed })
+	waitForLeader(t, c, 10*time.Second)
+	source = &fakeSnapshotMoves{}
+	c.AttachMoveHandler(source)
+	c.moves.mu.Lock()
+	c.moves.peers = map[string]MoveHandler{"wkr-b": &fakeSnapshotMoves{}}
+	c.moves.mu.Unlock()
+	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true,
+		SupportedRuntimes: []string{models.RuntimeFirecracker, models.RuntimeFirecrackerNitro}, ConfidentialGuests: true}
+	self, _ := c.gossip.lookupMember(c.nodeID)
+	self.Role = config.NodeRoleMixed
+	self.Capacity = room
+	self.Capacity.ConfidentialKMS = testKMSA
+	setWorker = func(kms string) {
+		worker := Member{NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}
+		worker.Capacity.ConfidentialKMS = kms
+		seedGossipView(t, c, []Member{self, worker})
+	}
+
+	c.fsm.activeFV.Store(confidentialRecordFSMOpsVersion)
+	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	spec := models.CreateSandboxRequest{Image: image, CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}
+	for _, cmd := range []command{
+		{Op: opReserve, SandboxID: "sb-conf", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-conf", Spec: &spec,
+			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image},
+		{Op: opPlace, SandboxID: "sb-conf", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, ExpectedIncarnationID: "inc-sb-conf"},
+		{Op: opPlace, SandboxID: "sb-plain", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-plain",
+			Spec: &models.CreateSandboxRequest{Image: image, CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecracker}},
+	} {
+		raw, err := encodeCommand(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.raft.raft.Apply(raw, 2*time.Second).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	applyDrain(t, c, c.nodeID)
+	return c, source, setWorker, cleanup
+}
+
+// A KMS sandbox never goes toward a worker whose start would refuse its
+// disk key: with only a worker of another key, or one that reports none
+// (an older build), the pass releases nothing for it, so it keeps
+// running, and says why. It stays counted (Remaining), so the
+// decommission does not end, and each pass checks again: once a worker of
+// the source's key is there, it moves. A plain sandbox moves to the same
+// worker all along.
+func TestEvacuateNodeNeverReleasesAKMSSandboxTowardAnotherKey(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, source, setWorker, cleanup := kmsMoveFleet(t, "ldr-kms")
+	defer cleanup()
+	for i, tc := range []struct{ name, kms, want string }{
+		{"another key", testKMSB, "target wkr-b uses another KMS key or issuer than the source"},
+		{"an older build", "", "target wkr-b reports no KMS key fingerprint"},
+	} {
+		setWorker(tc.kms)
+		res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		why := res.Failed["sb-conf"]
+		if !strings.HasPrefix(why, "not moved: no other worker can restore its disk (") || !strings.Contains(why, tc.want) {
+			t.Fatalf("%s: why = %q", tc.name, why)
+		}
+		if res.Remaining != 1 || res.RemainingMovable != 0 || res.Done || res.Stopped != 0 {
+			t.Fatalf("%s: pass = %+v", tc.name, res)
+		}
+		if moved := strings.Join(res.Moved, ","); (i == 0) != (moved == "sb-plain") {
+			t.Fatalf("%s: moved %q", tc.name, moved)
+		}
+		if got := strings.Join(source.calls, "; "); got != "release sb-plain for wkr-b" || len(source.stopped) != 0 {
+			t.Fatalf("%s: source calls %q, stopped %v", tc.name, got, source.stopped)
+		}
+	}
+
+	setWorker(testKMSA)
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(res.Moved, ",") != "sb-conf" || !res.Done {
+		t.Fatalf("pass with the source's key = %+v", res)
+	}
+	if got := strings.Join(source.calls, "; "); got != "release sb-plain for wkr-b; release sb-conf for wkr-b" {
+		t.Fatalf("source calls: %s", got)
+	}
+}
+
+// At the deadline a KMS sandbox no worker can take is stopped with the
+// rest, as any sandbox that cannot move is, and still never released.
+func TestEvacuateNodeStopsAKMSSandboxWithNoTargetAtTheDeadline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, source, setWorker, cleanup := kmsMoveFleet(t, "ldr-kms-deadline")
+	defer cleanup()
+	setWorker(testKMSB)
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{StopRemaining: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(res.Moved, ",") != "sb-plain" || !strings.Contains(res.Failed["sb-conf"], "uses another KMS key or issuer") ||
+		res.Stopped != 1 || res.Remaining != 1 || res.RemainingMovable != 0 {
+		t.Fatalf("deadline pass = %+v", res)
+	}
+	if got := strings.Join(source.calls, "; "); got != "release sb-plain for wkr-b" || strings.Join(source.stopped, ",") != "sb-conf" {
+		t.Fatalf("source calls %q, stopped %v", got, source.stopped)
 	}
 }
 
