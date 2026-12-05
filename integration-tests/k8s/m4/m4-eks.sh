@@ -60,7 +60,10 @@
 # volumes carry aerol:ttl; the teardown timer deletes the cluster at that
 # time, and reap.sh removes what is left after it. down tears down by name
 # (cluster.sh down <name>), then leak-check.sh lists anything of the run
-# still in AWS.
+# still in AWS: by tag, and by each machine, volume and network interface
+# ID the run recorded (record_ids). up refuses to start on an AWS CLI too
+# old for that check to see Auto Mode's machines (leak-check.sh
+# --cli-check).
 #
 # Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M4_CEILING (8),
 # M4_COST_LIMIT (5.5), M4_TTL_HOURS (4), M4_KEEP (0|1), M4_TEARDOWN_ON_EXIT
@@ -176,7 +179,7 @@ plan() {
   echo "PLAN build $sha as $T1 (aerolvm, aerolvm-operator); chart in pod mode, cluster mode; RuntimeClass $class"
   echo "PLAN machines: EKS Auto Mode, NodePool of $types, at most $max_cpu CPUs at once, ${disk} GiB disk each; TTL ${ttl_h} h"
   echo "PLAN guards: refuse past \$${M4_CEILING:-8} worst case; stop and tear down past \$${M4_COST_LIMIT:-5.5} projected;" \
-    "AWS's timer deletes the cluster at the TTL; leak check after down"
+    "AWS's timer deletes the cluster at the TTL; leak check after down, by tag and by each recorded ID"
 }
 
 # --- estimate and up ---------------------------------------------------------------
@@ -529,9 +532,46 @@ step_final() {
   [[ "$dry" == 1 ]] || { echo "--- results"; cat "$sd/m4.txt"; } | tee "$sd/evidence/summary.txt"
 }
 
+# --- the run's IDs, for the leak check ---------------------------------------------
+# record_ids: adds to $sd/aws-ids.txt the ID of each machine the cluster
+# names (its nodes' and NodeClaims' providerID), of each volume behind its
+# PersistentVolumes (spec.csi.volumeHandle), and of each such machine's own
+# volumes and network interfaces, read from EC2 while the machine runs (EC2
+# no longer lists them for a terminated one). down's leak check asks EC2
+# for each by ID (leak-check.sh --ids). EC2 answers an ask by ID whatever
+# its managed-resource visibility; Auto Mode's machines are managed
+# instances, which a filtered list leaves out by default. Called after
+# every step and twice in down. Best effort: what one call cannot read, a
+# later one adds.
+record_ids() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: (record the run's machine, volume and network interface IDs in $sd/aws-ids.txt)" >&2; return 0; }
+  local f="$sd/aws-ids.txt" kube aws_ids="" id before after
+  touch "$f"
+  ctx_ok || return 0
+  if ! kube="$(kr get nodes,nodeclaims.karpenter.sh,pv -o json 2>/dev/null |
+      jq -r '.items[]? | (.spec.providerID?, .status.providerID?, .spec.csi.volumeHandle?) | strings' |
+      sed -nE 's#^(aws:///[^/]+/)?((i|vol)-[0-9a-f]{8,17})$#\2#p')"; then
+    say "ids: could not read all of the cluster's nodes, NodeClaims and volumes; the leak check has what was recorded before"
+  fi
+  while read -r id; do
+    aws_ids+=" $(aws ec2 describe-instances --region us-east-1 --instance-ids "$id" \
+      --query 'Reservations[].Instances[].[NetworkInterfaces[].NetworkInterfaceId, BlockDeviceMappings[].Ebs.VolumeId]' \
+      --output text 2>/dev/null || true)"
+  done < <(grep -E '^i-' <<<"$kube" | sort -u)
+  before="$(($(wc -l < "$f")))"
+  { cat "$f"; printf '%s\n' "$kube"; grep -oE '(eni|vol)-[0-9a-f]{8,17}' <<<"$aws_ids"; } |
+    { grep -E '^(i|vol|eni)-[0-9a-f]{8,17}$' || true; } | sort -u > "$f.new"
+  mv -f "$f.new" "$f"
+  after="$(($(wc -l < "$f")))"
+  [[ "$after" == "$before" ]] || say "ids: $((after - before)) more machine, volume or network interface IDs recorded for the leak check ($after in all)"
+}
+
 step_down() {
   same_account
   gw_keeper_stop
+  # The machines and volumes the cluster names, before the chart and the
+  # claims go.
+  record_ids || true
   # The chart goes only from the run's own cluster: a kubeconfig that names
   # another context is never used (cluster.sh down still runs; it checks the
   # account and works from the run's Terraform state).
@@ -548,6 +588,8 @@ step_down() {
     # the sandbox namespace and the run's own.
     k delete namespace "$workers" "$sns" m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m >/dev/null || true
   fi
+  # Again, right before the NodePool and the cluster go.
+  record_ids || true
   # The NodePool and NodeClass go first (cluster.sh down, --auto-mode), so
   # EKS ends their machines before the cluster goes.
   x "$K8S/cluster.sh" down "$name"
@@ -555,7 +597,7 @@ step_down() {
   # Anything of the run still in AWS, or a spend past the limit, fails the
   # run: a FAIL line now, and exit 6 once the steps are done (the run is
   # down, so it is not torn down again).
-  if ! x "$K8S/m1/leak-check.sh" "$name" | tee "$sd/leaks.txt"; then
+  if ! x "$K8S/m1/leak-check.sh" --ids "$sd/aws-ids.txt" "$name" | tee "$sd/leaks.txt"; then
     say "down: something is left; see $sd/leaks.txt"
     result FAIL leak-check "something of $name is left in AWS: $(grep -Ev ': none$|^artifact bucket|^leak-check:' "$sd/leaks.txt" | head -5 | tr '\n' ';')"
     down_failed=1
@@ -661,6 +703,12 @@ for s in "${steps[@]}"; do
     *) bad "unknown step $s" ;;
   esac
 done
+# Auto Mode's machines are EC2 managed instances: the leak check after down
+# sees them only on an AWS CLI new enough to ask EC2 for them. A run that
+# makes a cluster checks that first, before it makes anything.
+if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
+  "$K8S/m1/leak-check.sh" --cli-check || bad "the leak check after down needs a newer AWS CLI (above)"
+fi
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0
@@ -715,6 +763,7 @@ for s in "${steps[@]}"; do
   esac
   if [[ "$s" != down && "$s" != teardown && "$s" != estimate ]]; then
     cost_check "$s" || [[ "$dry" == 1 ]] || stop_run "the projected cost passed \$${M4_COST_LIMIT:-5.5} after $s"
+    record_ids || true
   fi
 done
 # A leak or an overspend that down found fails the run, after it is down
