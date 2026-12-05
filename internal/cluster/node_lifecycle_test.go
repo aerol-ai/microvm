@@ -384,7 +384,9 @@ func TestDeadOwnerLoopEvictsDeniedNodeStillOwningPlacements(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a raft node")
 	}
-	leader, cleanup := newTestCluster(t, "deny-backstop", true, nil)
+	leader, cleanup := newTestClusterWithCfg(t, "deny-backstop", true, nil, func(cfg *config.Config) {
+		cfg.ClusterDeadOwnerGrace = time.Millisecond
+	})
 	defer cleanup()
 	waitForLeader(t, leader, 10*time.Second)
 	ctx := context.Background()
@@ -394,7 +396,6 @@ func TestDeadOwnerLoopEvictsDeniedNodeStillOwningPlacements(t *testing.T) {
 	if _, err := leader.writeNodeDeny(ctx, "wkr-half", config.NodeRoleWorker); err != nil {
 		t.Fatal(err)
 	}
-	leader.cfg.ClusterDeadOwnerGrace = time.Millisecond
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		leader.reconcileDeadOwners(ctx)

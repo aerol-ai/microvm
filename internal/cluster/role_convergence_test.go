@@ -2,67 +2,12 @@ package cluster
 
 import (
 	"context"
-	"fmt"
-	"io"
-	"log/slog"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
 )
-
-// newTestClusterWithRoleAndGrace mirrors newTestClusterWithRole but lets the
-// caller shorten ClusterDeadOwnerGrace so tests don't have to wait the full
-// 30s production default. Kept narrow on purpose; broader cfg mutators
-// belong on newTestClusterWithCfg.
-func newTestClusterWithRoleAndGrace(t *testing.T, nodeID, role string, bootstrap bool, gossipPeers []string, grace time.Duration) (*Cluster, func()) {
-	t.Helper()
-	testClusterMu.Lock()
-	dir := t.TempDir()
-	apiURL := fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t))
-
-	cfg := config.Config{
-		EnableCluster:                 true,
-		NodeID:                        nodeID,
-		NodeRole:                      role,
-		RaftBindAddr:                  "127.0.0.1:0",
-		RaftAdvertiseAddr:             "127.0.0.1:0",
-		RaftDataDir:                   filepath.Join(dir, "raft"),
-		GossipBindAddr:                "127.0.0.1:0",
-		GossipAdvertiseAddr:           "127.0.0.1:0",
-		BootstrapPeers:                gossipPeers,
-		ClusterBootstrap:              bootstrap,
-		SelfAPIAdvertiseURL:           apiURL,
-		ClusterRaftCommitTimeout:      2 * time.Second,
-		ClusterCapacityGossipInterval: time.Second,
-		ClusterDeadOwnerGrace:         grace,
-		ClusterTLSDir:                 writeTestClusterTLSDir(t, nodeID),
-		ClusterInternalListenAddr:     "127.0.0.1:0",
-	}
-
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	c, err := New(cfg, logger, nil)
-	testClusterMu.Unlock()
-	if err != nil {
-		t.Fatalf("cluster.New(%s, role=%s): %v", nodeID, role, err)
-	}
-	// Idempotent close: the convergence test deliberately Close()s the
-	// worker mid-test, so the deferred cleanup must not double-shut
-	// memberlist (which panics).
-	var once sync.Once
-	return c, func() {
-		once.Do(func() {
-			testClusterMu.Lock()
-			defer testClusterMu.Unlock()
-			if err := c.Close(); err != nil {
-				t.Logf("cluster.Close(%s): %v", nodeID, err)
-			}
-			time.Sleep(50 * time.Millisecond)
-		})
-	}
-}
 
 // TestRoleSplitConvergenceOnWorkerDeath drives the headline release-gate
 // scenario from plans/data-plane-load-balancer.md Phase 5 in a single
@@ -80,10 +25,13 @@ func TestRoleSplitConvergenceOnWorkerDeath(t *testing.T) {
 		t.Skip("integration test: requires real raft/memberlist sockets")
 	}
 
-	server, cleanupServer := newTestClusterWithRoleAndGrace(t, "srv-cv", config.NodeRoleServer, true, nil, 200*time.Millisecond)
+	server, cleanupServer := newTestClusterWithRoleCfg(t, "srv-cv", config.NodeRoleServer, true, nil, func(cfg *config.Config) {
+		// A short grace, so the test does not wait the 30 s default.
+		cfg.ClusterDeadOwnerGrace = 200 * time.Millisecond
+		cfg.ClusterMaxAutoVoters = 10
+	})
 	defer cleanupServer()
 	waitForLeader(t, server, 10*time.Second)
-	server.cfg.ClusterMaxAutoVoters = 10
 
 	worker, cleanupWorkerRaw := newTestAgentWithRole(t, "wkr-cv", config.NodeRoleWorker,
 		[]string{server.gossip.ml.LocalNode().Address()})
