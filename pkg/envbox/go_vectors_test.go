@@ -142,6 +142,7 @@ func buildGoVectors(t *testing.T) goVectors {
 	}
 	const arn = "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
 	const mrk = "arn:aws:kms:eu-west-1:111122223333:key/mrk-0123456789abcdef0123456789abcdef"
+	longARN := "arn:aws:kms:us-east-1:111122223333:key/" + strings.Repeat("k", 1200-len("arn:aws:kms:us-east-1:111122223333:key/"))
 	image := "sha256:" + strings.Repeat("ab", 32)
 	many := map[string]string{"LONG": strings.Repeat("x", 1000)}
 	for i := range 40 {
@@ -178,6 +179,13 @@ func buildGoVectors(t *testing.T) goVectors {
 			name: "lengths over one byte: 41 names, a 1000-byte value, a 256-character owner", label: "long",
 			keyARN: arn, owner: strings.Repeat("o", 256), env: many,
 		},
+		{
+			// Node's hkdfSync refuses info over 1024 bytes, which is why the
+			// TypeScript and Java SDKs build HKDF on HMAC: this case is the proof.
+			name: "HKDF info over 1024 bytes: a 1200-character key ARN", label: "info",
+			keyARN: longARN, owner: "team:acme", argv: []string{"/app/run"},
+			env: map[string]string{"API_TOKEN": "t"},
+		},
 	}
 	out := goVectors{
 		Comment: "aerolvm-envbox/1 vectors made by pkg/envbox (go_vectors_test.go), through seal with the given one-time key and nonce. " +
@@ -204,6 +212,9 @@ func buildGoVectors(t *testing.T) goVectors {
 		parsed, err := ParseHeader(box)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if in.label == "info" && len(Version)+len(parsed.Encode()) <= 1024 {
+			t.Fatalf("%s: HKDF info is %d bytes, want over 1024", in.name, len(Version)+len(parsed.Encode()))
 		}
 		z := secretFor(t, envKey, box)
 		key, err := Key(z, parsed.Encode())
@@ -252,6 +263,11 @@ func buildGoVectors(t *testing.T) goVectors {
 	compressed := append(bytes.Clone(pubDER[:26]), 0x02|pubDER[26+64]&1)
 	compressed = append(compressed, pubDER[27:27+32]...)
 	compressed[1], compressed[24] = byte(len(compressed)-2), byte(len(compressed)-25)
+	// The env key with its y coordinate's last bit flipped, and with x
+	// and y both zero: the right shape, but not points on P-256.
+	offCurve := bytes.Clone(pubDER)
+	offCurve[len(offCurve)-1] ^= 1
+	zeroPoint := append(bytes.Clone(pubDER[:27]), make([]byte, 64)...)
 	for _, r := range []goVectorRefusedKey{
 		{"not DER", base64.StdEncoding.EncodeToString([]byte("not a key")), []string{notSPKI}},
 		{"empty", "", []string{notSPKI}},
@@ -261,6 +277,10 @@ func buildGoVectors(t *testing.T) goVectors {
 		{"P-256 with a NULL after the curve", base64.StdEncoding.EncodeToString(nullAfterCurve(pubDER)), []string{notCanonical, notSPKI}},
 		{"P-256 with a compressed point", base64.StdEncoding.EncodeToString(compressed), []string{notCanonical, notSPKI}},
 		{"P-256 with a byte after it", base64.StdEncoding.EncodeToString(append(bytes.Clone(pubDER), 0)), []string{notCanonical, notSPKI}},
+		// The JDK parses both of these without a word (EnvBox.java checks the
+		// curve itself), and ECDH needs a point on the curve.
+		{"P-256 with a point off the curve", base64.StdEncoding.EncodeToString(offCurve), []string{notSPKI, notP256}},
+		{"P-256 with the point (0, 0)", base64.StdEncoding.EncodeToString(zeroPoint), []string{notSPKI, notP256}},
 	} {
 		key := unb64(t, r.Key)
 		_, err := ParsePublicKey(key)
