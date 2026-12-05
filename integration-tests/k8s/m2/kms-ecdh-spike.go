@@ -448,11 +448,14 @@ type spikeProbeResult struct {
 	PCR20  string `json:"pcr20,omitempty"`
 	Locked bool   `json:"pcr20_locked"`
 	// ExtendRefused: the NSM refused one more extend of PCR20.
-	ExtendRefused bool       `json:"pcr20_extend_refused"`
-	Error         string     `json:"error,omitempty"`
-	STS           spikeCall  `json:"sts"`
-	Derive        spikeCall  `json:"derive"`
-	Decrypt       *spikeCall `json:"decrypt,omitempty"`
+	ExtendRefused bool `json:"pcr20_extend_refused"`
+	// TokenWaitMS is how long the probe waited for the sandbox's first
+	// token (spikeProbeTokenWait).
+	TokenWaitMS int64      `json:"token_wait_ms"`
+	Error       string     `json:"error,omitempty"`
+	STS         spikeCall  `json:"sts"`
+	Derive      spikeCall  `json:"derive"`
+	Decrypt     *spikeCall `json:"decrypt,omitempty"`
 }
 
 // spikeProbeMain runs the probe inside a sandbox's own program: the role
@@ -477,13 +480,46 @@ func spikeProbeMain(args []string, nsm func([]byte) ([]byte, error), sleep func(
 	if role == "" || file == "" {
 		return errors.New("no AWS_ROLE_ARN or AWS_WEB_IDENTITY_TOKEN_FILE: not a KMS guest's program")
 	}
-	token, err := os.ReadFile(file)
+	token, waited, err := spikeWaitToken(file, sleep)
 	if err != nil {
 		return fmt.Errorf("the token: %w", err)
 	}
 	res := spikeProbe(nsm, sleep, j, role, string(bytes.TrimSpace(token)))
 	clear(token)
+	res.TokenWaitMS = waited.Milliseconds()
 	return json.NewEncoder(out).Encode(res)
+}
+
+// spikeProbeTokenWait bounds the probe's wait for the sandbox's first
+// token. sandboxd delivers it after the create has answered, off the
+// response path (internal/service identity_push.go, pushIdentityTokenSoon;
+// for a confidential sandbox a full release, confidential_refresh.go), so a
+// program that starts at once can look before the file exists. The step
+// reads the probe's answer for PROBE_WAIT_S (60 s): this stays well under.
+const (
+	spikeProbeTokenWait = 30 * time.Second
+	spikeProbeTokenPoll = 250 * time.Millisecond
+)
+
+// spikeWaitToken reads the token file once it holds a token, looking every
+// spikeProbeTokenPoll for at most spikeProbeTokenWait, and says how long it
+// waited. A file that cannot be read for another reason fails at once.
+func spikeWaitToken(file string, sleep func(time.Duration)) ([]byte, time.Duration, error) {
+	var waited time.Duration
+	for {
+		token, err := os.ReadFile(file)
+		if err == nil && len(bytes.TrimSpace(token)) > 0 {
+			return token, waited, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, waited, err
+		}
+		if waited >= spikeProbeTokenWait {
+			return nil, waited, fmt.Errorf("no token in %s after %s: the sandbox's first token has not arrived", file, waited)
+		}
+		sleep(spikeProbeTokenPoll)
+		waited += spikeProbeTokenPoll
+	}
 }
 
 // spikeProbe reads PCR20, tries to extend it once more, and then makes

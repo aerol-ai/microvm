@@ -122,6 +122,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -180,10 +181,23 @@ ENV_VAR = "SPB_SEALED_ENV"
 # at PROBE_URL (%s is the sandbox's container_ip, as in PROGRAM_URL).
 PROBE = os.environ.get("SPB_PROBE", "/opt/spb/spb-kms-ecdh")
 PROBE_PORT = 8081
-PROBE_SH = ("mkdir -p /tmp/spb; nc -l -p %d </dev/null | tar -x -C /tmp/spb; chmod 0755 /tmp/spb/spb-kms-ecdh; "
-            "/tmp/spb/spb-kms-ecdh probe -job /tmp/spb/job.json >/tmp/spb/result 2>/dev/null; "
-            "while :; do { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %%d\\r\\n\\r\\n' $(wc -c </tmp/spb/result); cat /tmp/spb/result; } "
-            "| nc -l -p %d >/dev/null 2>&1 || sleep 1; done") % (PROBE_PORT, PROBE_PORT)
+
+
+def probe_sh(d="/tmp/spb", port=PROBE_PORT):
+    """The probe's shell, in folder d. When the tool fails or prints no
+    JSON line, it serves {"error": ...} with the tool's exit code and the
+    end of its stderr (quotes, backslashes and control bytes dropped), so
+    a failed probe never reads as one that ran and found nothing."""
+    return ("mkdir -p %(d)s; nc -l -p %(port)d </dev/null | tar -x -C %(d)s; chmod 0755 %(d)s/spb-kms-ecdh; "
+            "%(d)s/spb-kms-ecdh probe -job %(d)s/job.json >%(d)s/result 2>%(d)s/stderr; rc=$?; "
+            "if [ \"$rc\" != 0 ] || [ \"$(head -c 1 %(d)s/result)\" != '{' ]; then "
+            "printf '{\"error\":\"spb-kms-ecdh exited %%s with no JSON line: %%s\"}\\n' \"$rc\" "
+            "\"$(tail -c 300 %(d)s/stderr | tr -d '\\000-\\037\"\\\\')\" >%(d)s/result; fi; "
+            "while :; do { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %%d\\r\\n\\r\\n' $(wc -c <%(d)s/result); cat %(d)s/result; } "
+            "| nc -l -p %(port)d >/dev/null 2>&1 || sleep 1; done") % {"d": d, "port": port}
+
+
+PROBE_SH = probe_sh()
 PROBE_ADDR = os.environ.get("SPB_PROBE_ADDR", "%s:" + str(PROBE_PORT))
 PROBE_URL = os.environ.get("SPB_PROBE_URL", "http://%s:" + str(PROBE_PORT) + "/")
 PROBE_WAIT_S = float(os.environ.get("SPB_PROBE_WAIT_S", "60"))
@@ -810,7 +824,9 @@ def push_probe(ip, job):
 
 def probe_result(ip):
     """The probe's JSON line, once the program serves it (within
-    PROBE_WAIT_S); {} when it never does or it is not JSON."""
+    PROBE_WAIT_S). An answer that is not one JSON object, or no answer,
+    comes back as {"error": ...}: a probe that failed must never read as
+    one that ran and found nothing."""
     deadline = time.monotonic() + PROBE_WAIT_S
     while True:
         st, got = raw("GET", PROBE_URL % ip, timeout=10)
@@ -818,11 +834,29 @@ def probe_result(ip):
             try:
                 v = json.loads(got)
             except ValueError:
-                return {}
-            return v if isinstance(v, dict) else {}
+                v = None
+            if isinstance(v, dict):
+                return v
+            return {"error": "the probe served no JSON object (%d bytes)" % len(got or b"")}
         if time.monotonic() >= deadline:
-            return {}
+            return {"error": "the probe served no answer in %g s" % PROBE_WAIT_S}
         time.sleep(1)
+
+
+def short_error(text, n=160):
+    """A probe's error as the step keeps it: one line, at most n
+    characters, cut where an AWS refusal's words start ("is not
+    authorized"), and no ARN or account number."""
+    s = " ".join(str(text or "").split())
+    s = s.split("is not authorized")[0].rstrip()
+    s = re.sub(r"arn:aws[\w-]*:\S*", "<arn>", s)
+    s = re.sub(r"\b[0-9]{12}\b", "<account>", s)
+    return s[:n]
+
+
+def probe_note(p):
+    """'; probe error: ...' when probe p has one, for the step's lines."""
+    return "; probe error: %s" % p["probe_error"] if (p or {}).get("probe_error") else ""
 
 
 def denied(c):
@@ -848,7 +882,7 @@ def after_handoff(sid, job, disk):
     st, js, _ = call("GET", "/v1/sandboxes/" + sid)
     ip = (js or {}).get("container_ip") if st == 200 and isinstance(js, dict) else ""
     sent = bool(ip) and push_probe(ip, job)
-    res = probe_result(ip) if sent else {}
+    res = probe_result(ip) if sent else {"error": "the probe was not sent"}
     r = {"sent": sent, "ran_in": res.get("ran_in") == sid,
          "pcr20_after": str(res.get("pcr20") or "").lower() == handoff_after(),
          "pcr20_locked": res.get("pcr20_locked") is True and res.get("pcr20_extend_refused") is True,
@@ -863,8 +897,11 @@ def after_handoff(sid, job, disk):
     # KMS or STS answered.
     r["codes"] = {k: (res.get(k) or {}).get("code") or ("answered" if (res.get(k) or {}).get("ok") else "")
                   for k in ("sts", "derive", "decrypt") if isinstance(res.get(k), dict)}
+    # How long the probe waited for the sandbox's first token, which
+    # sandboxd delivers after the create has answered.
+    r["token_wait_ms"] = res.get("token_wait_ms")
     if res.get("error"):
-        r["probe_error"] = str(res["error"])[:200]
+        r["probe_error"] = short_error(res["error"])
     r["ok"] = all(checks) and not res.get("error")
     return r
 
@@ -1048,15 +1085,18 @@ def sealed_env(body, digest, agent, env, say):
         "stopped, manifest keeps the box %s; started again, the env is back %s; refused with no token: a swapped box (by the server) %s, "
         "no box (by the server) %s, another owner's box (by the guest) %s, another image's box (by the guest) %s; serves after %s; "
         "no-document call denied %s; canaries in %d files %s; after the hand-off: E's own program refused the env key %s and "
-        "the disk key %s (explicit deny %s, PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s), Y %s's program "
-        "refused E's env key %s (explicit deny %s, PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s)"
+        "the disk key %s (explicit deny %s, PCR20 the hand-off's value %s, locked %s, role taken %s, token after %s ms; codes %s%s), "
+        "Y %s's program refused E's env key %s (explicit deny %s, PCR20 the hand-off's value %s, locked %s, role taken %s, "
+        "token after %s ms; codes %s%s)"
         % (sid, r["create_ms"], r["pcr16_env"], r["released"], r["reaches_program"], r["manifest_keeps_box"], r["back_after_start"],
            (r.get("swapped") or {}).get("ok"), (r.get("dropped") or {}).get("ok"), (r.get("other_owner") or {}).get("ok"),
            (r.get("other_image") or {}).get("ok"), r.get("serves_after_refusals"), r["no_document_denied"], len(found), found[:5],
            r["own_probe"].get("env_denied"), r["own_probe"].get("disk_denied"), r["own_probe"].get("explicit_deny"),
-           r["own_probe"].get("pcr20_after"), r["own_probe"].get("pcr20_locked"), r["own_probe"].get("role"), r["own_probe"].get("codes"),
+           r["own_probe"].get("pcr20_after"), r["own_probe"].get("pcr20_locked"), r["own_probe"].get("role"),
+           r["own_probe"].get("token_wait_ms"), r["own_probe"].get("codes"), probe_note(r["own_probe"]),
            r["other_probe"].get("id"), r["other_probe"].get("env_denied"), r["other_probe"].get("explicit_deny"), r["other_probe"].get("pcr20_after"),
-           r["other_probe"].get("pcr20_locked"), r["other_probe"].get("role"), r["other_probe"].get("codes")))
+           r["other_probe"].get("pcr20_locked"), r["other_probe"].get("role"), r["other_probe"].get("token_wait_ms"),
+           r["other_probe"].get("codes"), probe_note(r["other_probe"])))
     return r
 
 
@@ -1216,8 +1256,8 @@ def verdict(r):
                       "P's own program measured and served %s, another program refused its token %s; "
                       "sealed env: reaches the program %s, back after stop/start %s, swapped %s and dropped %s refused by the server, "
                       "another owner's %s and image's %s by the guest, no-document call denied %s, no leak %s; "
-                      "after the hand-off KMS refused E's own program the env key %s and the disk key %s (explicit deny %s), "
-                      "and another sandbox's program E's env key %s (explicit deny %s); "
+                      "after the hand-off KMS refused E's own program the env key %s and the disk key %s (explicit deny %s%s), "
+                      "and another sandbox's program E's env key %s (explicit deny %s%s); "
                       "unknown agent refused %s; open profile refused by KMS (the PCR17 Deny) %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
                       "%s TAPs%s"
                       % (r.get("key_arn"), (r.get("pcr19") or "")[:24], r.get("pcr19_is_the_policys"), parts["publish"],
@@ -1229,8 +1269,9 @@ def verdict(r):
                          (se.get("dropped") or {}).get("ok"), (se.get("other_owner") or {}).get("ok"), (se.get("other_image") or {}).get("ok"),
                          se.get("no_document_denied"), se.get("no_leak"),
                          (se.get("own_probe") or {}).get("env_denied"), (se.get("own_probe") or {}).get("disk_denied"),
-                         (se.get("own_probe") or {}).get("explicit_deny"),
+                         (se.get("own_probe") or {}).get("explicit_deny"), probe_note(se.get("own_probe")),
                          (se.get("other_probe") or {}).get("env_denied"), (se.get("other_probe") or {}).get("explicit_deny"),
+                         probe_note(se.get("other_probe")),
                          parts["wrong_agent"], parts["open_profile"], parts["cleanup"],
                          (stop or {}).get("stopped", "n/a"), left.get("firecracker_processes"), left.get("sandbox_taps"),
                          ("; " + errors[:300]) if errors else ""))

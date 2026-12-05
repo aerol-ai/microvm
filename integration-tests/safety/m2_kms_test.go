@@ -1145,6 +1145,13 @@ func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 	if g.box != nil {
 		res["decrypt"] = deny("Decrypt", s.keyARN, explicit)
 	}
+	// Y's program starts with its create, before sandboxd delivers its
+	// first token, so its probe waits for it; E's, long after its start,
+	// does not.
+	res["token_wait_ms"] = 0
+	if g.box == nil {
+		res["token_wait_ms"] = 750
+	}
 	switch {
 	case s.fault == "probe-env-answered" && g.box != nil:
 		res["derive"] = answered // E's own program got its env key
@@ -1170,6 +1177,21 @@ func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 		res["decrypt"] = deny("Decrypt", s.keyARN, implicit)
 	case s.fault == "probe-other-implicit" && g.box == nil:
 		res["derive"] = deny("DeriveSharedSecret", s.envARN, implicit)
+	case s.fault == "probe-empty" && g.box == nil:
+		// What env3's Y served: the tool failed, its stderr was dropped,
+		// and the program served the empty result.
+		s.probes[g.ip] = []byte{}
+		return
+	case s.fault == "probe-tool-failed" && g.box == nil:
+		// The probe's shell, when the tool fails: its exit code and the
+		// end of its stderr.
+		s.probes[g.ip] = []byte(`{"error":"spb-kms-ecdh exited 1 with no JSON line: spb-kms-ecdh probe: the token: ` +
+			`no token in /run/aerolvm/identity/token after 30s: the sandbox's first token has not arrived"}`)
+		return
+	case s.fault == "probe-error-words" && g.box == nil:
+		// An error that names an ARN and carries an AWS refusal's words:
+		// the step keeps neither.
+		res["error"] = "STS: arn:aws:iam::" + kmsDryAccount + ":role/standin-probe-role " + kmsDenyWords + ": sts:AssumeRoleWithWebIdentity"
 	}
 	s.probes[g.ip], _ = json.Marshal(res)
 }
@@ -1700,12 +1722,15 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 		{"probe-env-implicit", "FAIL"},       // E's env key refused, but by no Allow, not the Deny
 		{"probe-disk-implicit", "FAIL"},      // ...or its disk key
 		{"probe-other-implicit", "FAIL"},     // ...or Y's call
+		{"probe-empty", "FAIL"},              // Y's probe served an empty answer (env3's Y)
+		{"probe-tool-failed", "FAIL"},        // Y's probe tool failed: the shell serves its error
+		{"probe-error-words", "FAIL"},        // Y's probe error names an ARN and an AWS refusal
 		{"probe-silent", "FAIL"},             // the probe never answered
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			// Each fault has its own stand-in, folders and harness, and the
 			// kit's waits poll for what the stand-in answers at once, so the
-			// faults run side by side (42 of them, about 1 s each).
+			// faults run side by side (45 of them, about 1 s each).
 			t.Parallel()
 			work := t.TempDir()
 			envKey, err := ecdh.P256().GenerateKey(rand.Reader)
@@ -1784,7 +1809,7 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"env-leak-log":      "canaries in 1 files ['" + filepath.Join(stand.dir, "sandboxd.log") + "']",
 				"env-leak-file":     "canaries in 1 files ['" + filepath.Join(stand.dir, "run", "boot.json") + "']",
 				"probe-env-answered": "E's own program refused the env key False and the disk key True (explicit deny False, PCR20 the hand-off's value True, " +
-					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'answered', 'decrypt': 'AccessDeniedException'})",
+					"locked True, role taken True, token after 0 ms; codes {'sts': 'answered', 'derive': 'answered', 'decrypt': 'AccessDeniedException'})",
 				"probe-disk-answered":  "E's own program refused the env key True and the disk key False",
 				"probe-other-answered": "'s program refused E's env key False (explicit deny False, PCR20 the hand-off's value True, locked True, role taken True",
 				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (explicit deny True, PCR20 the hand-off's value False, locked True",
@@ -1792,12 +1817,22 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"probe-no-role":        "E's own program refused the env key False and the disk key False (explicit deny False, PCR20 the hand-off's value True, locked True, role taken False",
 				"probe-other-code":     "codes {'sts': 'answered', 'derive': 'ValidationException', 'decrypt': 'AccessDeniedException'}",
 				"probe-env-implicit": "E's own program refused the env key True and the disk key True (explicit deny False, PCR20 the hand-off's value True, " +
-					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'AccessDeniedException', 'decrypt': 'AccessDeniedException'})",
+					"locked True, role taken True, token after 0 ms; codes {'sts': 'answered', 'derive': 'AccessDeniedException', 'decrypt': 'AccessDeniedException'})",
 				"probe-disk-implicit":  "E's own program refused the env key True and the disk key True (explicit deny False",
 				"probe-other-implicit": "'s program refused E's env key True (explicit deny False, PCR20 the hand-off's value True, locked True, role taken True",
-				"probe-silent":         "E's own program refused the env key False and the disk key False (explicit deny False, PCR20 the hand-off's value False, locked False, role taken False; codes {})",
+				"probe-silent": "E's own program refused the env key False and the disk key False (explicit deny False, PCR20 the hand-off's value False, " +
+					"locked False, role taken False, token after None ms; codes {}; probe error: the probe served no answer in 2 s)",
+				"probe-empty": "'s program refused E's env key False (explicit deny False, PCR20 the hand-off's value False, locked False, role taken False, " +
+					"token after None ms; codes {}; probe error: the probe served no JSON object (1 bytes))",
+				"probe-tool-failed": "codes {}; probe error: spb-kms-ecdh exited 1 with no JSON line: spb-kms-ecdh probe: the token: " +
+					"no token in /run/aerolvm/identity/token after 30s",
+				"probe-error-words": "role taken True, token after 750 ms; codes {'sts': 'answered', 'derive': 'AccessDeniedException'}; probe error: STS: <arn>)",
 			}[c.fault]; ok && !strings.Contains(string(out), why) {
 				t.Errorf("fault %s: the output lacks %q\n%s", c.fault, why, out)
+			}
+			// The verdict line names Y's probe error too.
+			if w := "and another sandbox's program E's env key False (explicit deny False; probe error: the probe served no JSON object (1 bytes)); "; c.fault == "probe-empty" && !strings.Contains(string(out), w) {
+				t.Errorf("the verdict lacks %q\n%s", w, out)
 			}
 			// up's JWKS has no key: no create before sandboxd's is public.
 			if c.fault == "publish-mismatch" && !strings.Contains(string(out), "first: skipped: sandboxd's issuer documents are not public") {
@@ -1809,7 +1844,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 					"sealed env: reaches the program True, back after stop/start True, swapped True and dropped True refused by the server, " +
 						"another owner's True and image's True by the guest, no-document call denied True, no leak True; " +
 						"after the hand-off KMS refused E's own program the env key True and the disk key True (explicit deny True), " +
-						"and another sandbox's program E's env key True (explicit deny True)"} {
+						"and another sandbox's program E's env key True (explicit deny True)",
+					"locked True, role taken True, token after 750 ms; codes {'sts': 'answered', 'derive': 'AccessDeniedException'})"} {
 					if !strings.Contains(string(out), w) {
 						t.Errorf("the verdict lacks %q\n%s", w, out)
 					}
@@ -1830,7 +1866,7 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			// No link, admin token, wrapped key, sealed env value or KMS
 			// refusal message in the output or results.
 			results, _ := os.ReadFile(filepath.Join(work, "results.jsonl"))
-			for _, secret := range append(append([]string{"standin-link", pat, kmsDenyWords}, stand.keys...), canaries...) {
+			for _, secret := range append(append([]string{"standin-link", pat, kmsDenyWords, "standin-probe-role"}, stand.keys...), canaries...) {
 				if secret == "" {
 					continue
 				}

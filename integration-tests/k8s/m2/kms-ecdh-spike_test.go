@@ -550,13 +550,19 @@ func TestSpikeProbeMain(t *testing.T) {
 	after := spikeHandoff()
 	for _, c := range []struct {
 		name, job, unset, tokenFile, wantErr string
+		// late: the token file appears after this many polls (the
+		// sandbox's first token arrives after its program started).
+		late int
 	}{
 		{name: "the program's own role and token", job: jobFile},
+		{name: "the first token arrives after the program starts", job: jobFile, tokenFile: dir + "/late", late: 3},
 		{name: "no job file", job: dir + "/none.json", wantErr: "the job"},
 		{name: "a job that is not JSON", job: dir + "/bad.json", wantErr: "not JSON"},
 		{name: "no role", job: jobFile, unset: "AWS_ROLE_ARN", wantErr: "not a KMS guest's program"},
 		{name: "no token file named", job: jobFile, unset: "AWS_WEB_IDENTITY_TOKEN_FILE", wantErr: "not a KMS guest's program"},
-		{name: "no token file", job: jobFile, tokenFile: dir + "/gone", wantErr: "the token"},
+		{name: "no token file", job: jobFile, tokenFile: dir + "/gone", wantErr: "the sandbox's first token has not arrived"},
+		{name: "an empty token file", job: jobFile, tokenFile: dir + "/empty", wantErr: "the sandbox's first token has not arrived"},
+		{name: "a token file that cannot be read", job: jobFile, tokenFile: dir, wantErr: "the token"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			getenv := func(k string) string {
@@ -568,12 +574,32 @@ func TestSpikeProbeMain(t *testing.T) {
 				}
 				return env[k]
 			}
+			if c.name == "an empty token file" {
+				if err := os.WriteFile(c.tokenFile, []byte("\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var out bytes.Buffer
 			nsm := &spikeNSM{pcr20: after, locked20: true}
-			err := spikeProbeMain([]string{"-job", c.job}, nsm.call, func(time.Duration) {}, getenv, &out)
+			polls := 0
+			sleep := func(d time.Duration) {
+				if d != spikeProbeTokenPoll {
+					return
+				}
+				if polls++; c.late > 0 && polls == c.late {
+					if err := os.WriteFile(c.tokenFile, []byte(f.token+"\n"), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			err := spikeProbeMain([]string{"-job", c.job}, nsm.call, sleep, getenv, &out)
 			if c.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantErr) || out.Len() != 0 {
 					t.Fatalf("err %v, output %q, want %q", err, out.String(), c.wantErr)
+				}
+				// A token that never comes is waited for, a bounded time.
+				if strings.Contains(c.wantErr, "has not arrived") && polls != int(spikeProbeTokenWait/spikeProbeTokenPoll) {
+					t.Errorf("%d polls, want %d", polls, spikeProbeTokenWait/spikeProbeTokenPoll)
 				}
 				return
 			}
@@ -587,6 +613,9 @@ func TestSpikeProbeMain(t *testing.T) {
 			if res.RanIn != "sb-e" || !res.STS.OK || res.Derive.Code != "AccessDeniedException" || res.Decrypt == nil ||
 				res.Decrypt.Code != "AccessDeniedException" || res.PCR20 != hex.EncodeToString(after) {
 				t.Errorf("%+v", res)
+			}
+			if want := int64(c.late) * spikeProbeTokenPoll.Milliseconds(); res.TokenWaitMS != want {
+				t.Errorf("token_wait_ms %d, want %d", res.TokenWaitMS, want)
 			}
 			if strings.Contains(out.String(), f.token) {
 				t.Error("the token reached the output")
