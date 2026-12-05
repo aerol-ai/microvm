@@ -225,8 +225,10 @@ same_account() {
 # masked: stdin to stdout, with each 12-digit number (the form of an AWS
 # account ID) written as <account>. For command output that goes into the
 # run's log: a log is quoted in reports, and the account ID must not be.
+# Each line is written as it comes ($| = 1): into a file, perl would hold
+# up to about 8 KB, lost if the run is stopped (M4's proof.txt).
 masked() {
-  perl -pe 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
+  perl -pe 'BEGIN { $| = 1 } s/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
 }
 
 # run_leak_check <leak-check.sh> <args...>: runs the leak check (with x).
