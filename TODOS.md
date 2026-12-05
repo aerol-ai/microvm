@@ -1009,31 +1009,41 @@ the skip.
   (`--external-ca`); `internal/cluster/join_cert.go`;
   `internal/cluster/tls.go` (cert checks and reload).
 
-## A sealed-env sandbox's disk move does not check the env key (cluster, confidential)
+## A sealed-env sandbox's moves and creates do not check the env key (cluster, confidential, release-blocking)
 
 - **What:** a decommission moves a KMS sandbox's disk only to a worker
   whose KMS key and issuer fingerprint match the source's
   (`Snapshot.ConfidentialKMS`, checked in `snapshotTargetFits` in
-  `internal/cluster/snapshot_move.go`, #1604). The env key is not part
-  of that check. A sandbox with a sealed env can be moved to a worker
-  with the same disk key but another env key
-  (`SB_CONFIDENTIAL_ENV_KEY_ARN`). A worker that opens no sealed env is
-  never a target: the move's scan keeps `NeedsSealedEnv`, and so does
-  #1608's "only workers with another KMS key" check
+  `internal/cluster/snapshot_move.go`, #1604). The env key
+  (`SB_CONFIDENTIAL_ENV_KEY_ARN`) is not part of that check, nor of the
+  create placement. A sandbox with a sealed env can be sent to a worker
+  with the same disk key but another env key. A worker that opens no
+  sealed env is never a target: the move's scan keeps `NeedsSealedEnv`,
+  and so does #1608's "only workers with another KMS key" check
   (`TestSealedEnvMoveTargetsOpenASealedEnv`).
-- **Why it is safe today:** the import on that worker fails closed. Its
-  driver refuses a box sealed to another env key (`checkSealedEnv` in
-  `internal/runtime/firecracker/nitro_guest.go`, through
+- **What goes wrong:** that worker refuses the sandbox (`checkSealedEnv`
+  in `internal/runtime/firecracker/nitro_guest.go`, through
   `moveManifestRefusal`, 409 `confidential_unavailable`) when the
-  manifest arrives, before the disk comes over. Nothing is opened. The
-  cost is the loop #1604 fixed for the disk key: the release stops the
-  sandbox, the target refuses it, and the source starts it again, each
-  pass until the deadline, said as "failed (retrying)".
-- **Fix:** report an env-key fingerprint next to `ConfidentialKMS` (only
-  on a node where `confidential.OpensSealedEnv` holds), and make
-  `snapshotTargetFits` refuse a move of a sandbox whose record has a
-  sealed env when the source or the target reports none, or the two
-  differ. Its own PR after #1600.
+  manifest arrives, before the disk comes over. Nothing is opened. But
+  the same worker is picked again on every pass: a refused move leaves
+  no reservation on it, so if it is the emptiest worker by
+  reservations, it stays the best pick. Each try stops the sandbox,
+  the target refuses it, and the source boots it again from cold; the
+  next try waits out the 5-minute move fence (`MoveFenceTTL`). That is
+  about 6 tries in a 45-minute drain, each said as "failed (retrying)",
+  and then the sandbox is stopped at the deadline, even though a worker
+  with its env key has room. A create can land on a worker with another
+  env key the same way, and get the 409. It happens only while the env
+  key changes, or when workers that share a disk key are set by hand
+  with different env keys.
+- **Release-blocking:** fix it before the next release.
+- **Fix:** report an env-key fingerprint in capacity next to
+  `ConfidentialKMS` (only on a node where `confidential.OpensSealedEnv`
+  holds), and make the move picks (`snapshotTargetFits`, the
+  decommission's scans) and the create placement take only workers
+  whose fingerprint matches the sandbox's sealed env. A sealed-env
+  sandbox with no such worker is said as not moved, not as failed
+  retries. Its own PR after #1600.
 - **Where to start:** `pkg/capacity/capacity.go`
   (`ConfidentialKMSFingerprint`, `Snapshot.SealedEnv`),
   `internal/cluster/snapshot_move.go` (`snapshotTargetFits`,

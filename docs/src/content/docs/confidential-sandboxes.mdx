@@ -294,6 +294,8 @@ PCR19 is the disk key's value: it names the disk key, the role, the region and y
 
 Give the workers the env key in two settings: `SB_CONFIDENTIAL_ENV_KEY_ARN`, its full ARN, and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, its public key in base64 (the DER that KMS `GetPublicKey` returns). Set both on every server and ingress node too, with the same values. `GET /v1/confidential` tells a client which key to seal to, and the node that gets the call answers it from its own settings: the call is never forwarded. With the Helm chart, put both in `worker.extraEnv`: like every `SB_CONFIDENTIAL_*` setting there, they reach the servers and gateways as well.
 
+Every worker that uses the same disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`) must use the same env key. AerolVM does not yet check the env key when it picks a worker for a create or a move, and a worker with another env key refuses a sandbox with a sealed env (`409 confidential_unavailable`). So while you change the env key, creates and moves of sandboxes with a sealed env can fail, until every worker has the new key.
+
 ## Step 3: create the sandbox
 
 Create it on the `firecracker-nitro` runtime, with the image named by its digest and an identity that names your role. The create is refused with `409` before anything starts when:
@@ -584,6 +586,7 @@ A move needs all of these. Without them, the sandbox stays on its worker and sto
 - Servers [sign tokens](/sandbox-tokens/), and the sandbox has a record (see [In a cluster](#in-a-cluster)).
 - Another worker runs confidential guests with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`, and the same AerolVM release. Another release has another PCR0, which your key policy may not name.
 - The sandbox has no external storage mounted.
+- For a sandbox with a sealed env: the other worker uses the same `SB_CONFIDENTIAL_ENV_KEY_ARN`. The decommission does not check this yet. It can pick a worker with another env key on every pass; that worker refuses the sandbox each time, and the sandbox stops at the deadline, even when a worker with its env key has room.
 
 The decommission only picks a new worker whose key and issuer match the old worker's. Workers report a fingerprint of the two, never the key itself. A worker with another key, no key, or an older AerolVM release (which reports none) is never picked. Until a matching worker is there, the sandbox keeps running on its old worker, and each pass checks again.
 
