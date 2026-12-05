@@ -133,6 +133,14 @@ func SealedEnvUnavailableError() error {
 		ErrConfidentialUnavailable)
 }
 
+// SealedEnvKeyUnavailableError is the refusal for a create with a sealed
+// env when some node opens sealed env, but none with the env key the box
+// was sealed to: while an env key changes, or with workers set apart.
+func SealedEnvKeyUnavailableError() error {
+	return fmt.Errorf("%w: no node opens env sealed to the env key this sealed env names: seal it to the key GET /v1/confidential names",
+		ErrConfidentialUnavailable)
+}
+
 // ConfidentialUnavailableError is the refusal for a confidential create no
 // node can take. profile is the one asked for ("" for any). anyNode says
 // whether some node runs confidential guests at all, so the message names
@@ -273,6 +281,20 @@ func CheckSealedEnvOwner(req *CreateSandboxRequest, owner string) error {
 // node that opens a sealed env.
 func (r *CreateSandboxRequest) SealedEnvPlacement() bool {
 	return r != nil && r.Confidential != nil && len(r.Confidential.SealedEnv) > 0
+}
+
+// SealedEnvKeyARN is the env key the create's sealed env was sealed to, as
+// its header names it, or "" with no sealed env or one whose header does
+// not parse (the create's own checks refuse that one).
+func (r *CreateSandboxRequest) SealedEnvKeyARN() string {
+	if !r.SealedEnvPlacement() {
+		return ""
+	}
+	h, err := envbox.ParseHeader(r.Confidential.SealedEnv)
+	if err != nil {
+		return ""
+	}
+	return h.KeyARN
 }
 
 // ConfidentialPlacement is what placement needs from a create: whether it

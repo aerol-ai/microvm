@@ -165,6 +165,17 @@ func (*moveOtherKeysOnlyError) Error() string {
 	return "only workers with another KMS key or issuer than the source can take it now"
 }
 
+// moveNoEnvKeyError is a sealed-env sandbox's snapshot move that found no
+// target, where no worker reports the env key its sealed env was sealed
+// to (envKeyWorkerFor): none could open it, room or not. Like
+// moveOtherKeysOnlyError it is not a failed try, as the move released
+// nothing: the pass says it as not moved and counts it as not_moved, and
+// the next pass looks again (an env key may be on its way to the
+// workers). Past the deadline it stops with the rest.
+type moveNoEnvKeyError struct{}
+
+func (*moveNoEnvKeyError) Error() string { return "no worker opens its sealed env key" }
+
 // MoveRecreate is RecreateInputs of a moved sandbox's placement, as the
 // leader read it: what the target needs to rebuild the sandbox.
 type MoveRecreate struct {
@@ -386,6 +397,9 @@ func (c *Cluster) pickSnapshotTarget(p Placement, source Member, v *evacuateView
 	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone, v) {
 		return PlacementTarget{}, Member{}, &moveOtherKeysOnlyError{}
 	}
+	if errors.Is(err, ErrNoReassignTarget) && hasSealedEnv(p.Spec) && !c.envKeyWorkerFor(p, source, v) {
+		return PlacementTarget{}, Member{}, &moveNoEnvKeyError{}
+	}
 	if err != nil {
 		return PlacementTarget{}, Member{}, err
 	}
@@ -398,6 +412,9 @@ func (c *Cluster) pickSnapshotTarget(p Placement, source Member, v *evacuateView
 	}
 	tm.Capacity = c.heartbeatCapacity(tm)
 	if why := snapshotTargetFits(p, source, tm); why != "" {
+		return PlacementTarget{}, Member{}, errors.New("snapshot move: " + why)
+	}
+	if why := sealedEnvKeyRefusal(p, tm); why != "" {
 		return PlacementTarget{}, Member{}, errors.New("snapshot move: " + why)
 	}
 	return target, tm, nil
@@ -528,6 +545,70 @@ func (c *Cluster) otherKMSKeyTakes(p Placement, source Member, zone string, v *e
 	}
 	_, err := c.selectRecreationTargetIn(v, p, zone, other, source.NodeID)
 	return err == nil
+}
+
+// sealedEnvKeyRefusal is why target cannot open p's sealed env, or "": a
+// sandbox whose spec has a sealed env goes only to a node that reports
+// the fingerprint of the env key its box was sealed to
+// (capacity.Snapshot.ConfidentialEnvKey). Such a node refuses a box
+// sealed to another key when the manifest arrives, so any other target
+// costs a stop and a cold start for nothing. A node that reports none (an
+// older build) never matches, as for the KMS fingerprint
+// (snapshotTargetFits). The move's scan keeps only such nodes already
+// (confidentialFits), but it may read the pass's view (evacuateView).
+// This checks the target as read fresh, so a heartbeat that came in after
+// the view was read, with another key or none, is still caught. Not part
+// of snapshotTargetFits: a sandbox no worker opens is still movable, and
+// says so (moveNoEnvKeyError), not stopped as one no worker can restore.
+func sealedEnvKeyRefusal(p Placement, target Member) string {
+	if !hasSealedEnv(p.Spec) {
+		return ""
+	}
+	want := capacity.ConfidentialEnvKeyFingerprint(p.Spec.SealedEnvKeyARN())
+	switch {
+	case want == "":
+		// A header that does not parse: the scan named no key either,
+		// and the target's own check refuses the box.
+		return ""
+	case target.Capacity.ConfidentialEnvKey == "":
+		return fmt.Sprintf("target %s reports no env key fingerprint: an older build, or no env key", target.NodeID)
+	case target.Capacity.ConfidentialEnvKey != want:
+		return fmt.Sprintf("target %s opens env sealed to another env key", target.NodeID)
+	}
+	return ""
+}
+
+// envKeyWorkerFor reports whether some worker other than source may open
+// p's sealed env: alive, may own sandboxes, neither drained nor denied,
+// and reporting the env key its box was sealed to. One with no fresh
+// heartbeat counts too: its key is unknown now, not another, so the pass
+// does not say that none opens it. One that reports no fingerprint (an
+// older build) does not count: placement never picks it. Run only after
+// p's pick found no target, so a move that finds one pays nothing for it.
+// It scans the same view as that pick, as otherKMSKeyTakes does (nil: the
+// fleet read now): a pass then reads the members once, not once more per
+// sealed-env sandbox no worker can take.
+func (c *Cluster) envKeyWorkerFor(p Placement, source Member, v *evacuateView) bool {
+	want := capacity.ConfidentialEnvKeyFingerprint(p.Spec.SealedEnvKeyARN())
+	if want == "" {
+		return true
+	}
+	var members []Member
+	var drained, denied map[string]bool
+	if v != nil {
+		members, drained, denied = v.members, v.drained, v.denied
+	} else {
+		members, drained, denied = c.membersWithCapacity(), c.fsm.drainedNodesSnapshot(), c.fsm.deniedNodeSet()
+	}
+	for _, m := range members {
+		if m.NodeID == source.NodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || drained[m.NodeID] || denied[m.NodeID] {
+			continue
+		}
+		if m.CapacityStale || !hasCapacitySnapshot(m.Capacity) || m.Capacity.ConfidentialEnvKey == want {
+			return true
+		}
+	}
+	return false
 }
 
 // resumeSource asks source to start p again at once, after a snapshot move

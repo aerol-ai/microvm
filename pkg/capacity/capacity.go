@@ -143,6 +143,18 @@ type Request struct {
 	// as for NeedsConfidential, an agent whose control plane did not
 	// filter on it fails closed (SelectPlacementResponse.SealedEnvChecked).
 	NeedsSealedEnv bool `json:"NeedsSealedEnv,omitempty"`
+	// SealedEnvKey is the fingerprint of the env key the create's sealed
+	// env was sealed to (ConfidentialEnvKeyFingerprint). Placement sends
+	// the create only to a peer that reports the same
+	// Snapshot.ConfidentialEnvKey: a node with another env key refuses
+	// the box (409), and a move to one costs the sandbox a stop and a
+	// cold start for nothing. A peer that reports none (an older build)
+	// never matches. Empty from a requester on an older build, which
+	// names no key: then only NeedsSealedEnv is checked, and the node's
+	// own check refuses a box sealed to another key. As for
+	// NeedsSealedEnv, an agent whose control plane did not filter on it
+	// fails closed (SelectPlacementResponse.SealedEnvKeyChecked).
+	SealedEnvKey string `json:"SealedEnvKey,omitempty"`
 	// Labels are the node labels the request requires, zone included under
 	// "zone" (plans/placement-rules.md). Placement keeps only peers whose
 	// heartbeat Labels carry every one with the same value. nil = no rule.
@@ -267,6 +279,13 @@ type Snapshot struct {
 	// capacity data carries neither the key ARN nor its account. A peer
 	// that leaves it out (an older build, or no KMS key) takes no such move.
 	ConfidentialKMS string `json:"confidential_kms,omitempty"`
+	// ConfidentialEnvKey is the fingerprint of the env key this node's
+	// guests open sealed env with (ConfidentialEnvKeyFingerprint), set
+	// only with SealedEnv. A sealed-env sandbox is created on, or moved
+	// to, only a node of its box's fingerprint (Request.SealedEnvKey). A
+	// hash, as for ConfidentialKMS. A peer that leaves it out (an older
+	// build) takes no sealed-env create or move that names a key.
+	ConfidentialEnvKey string `json:"confidential_env_key,omitempty"`
 	// OwnershipLeaseFile is true when this node writes its ownership lease
 	// for the runtime supervisor (SB_OWNERSHIP_LEASE_FILE), so its
 	// recreate-policy sandboxes freeze at the lease limit even with
@@ -409,6 +428,11 @@ type HostInfo struct {
 	// (ConfidentialKMSFingerprint); empty without a KMS key. Static;
 	// reported in Snapshot only with ConfidentialGuests.
 	ConfidentialKMS string
+	// ConfidentialEnvKey is the fingerprint of the env key those guests
+	// open sealed env with (ConfidentialEnvKeyFingerprint); empty when
+	// SealedEnv is false. Static; reported in Snapshot only with
+	// ConfidentialGuests and SealedEnv.
+	ConfidentialEnvKey string
 }
 
 // ConfidentialKMSFingerprint is the fingerprint of the KMS settings a
@@ -425,6 +449,21 @@ func ConfidentialKMSFingerprint(keyARN, issuer string) string {
 	for _, v := range []string{keyARN, issuer} {
 		h.Write([]byte("|" + strconv.Itoa(len(v)) + ":" + v))
 	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ConfidentialEnvKeyFingerprint is the fingerprint of the env key a sealed
+// env is sealed to, or a node opens sealed env with: the key's ARN, as the
+// box's header names it (pkg/envbox). Hex SHA-256 over a domain tag and
+// the ARN after its length, as for ConfidentialKMSFingerprint, under
+// another tag, so the two never share a value. "" without an ARN.
+func ConfidentialEnvKeyFingerprint(keyARN string) string {
+	if keyARN == "" {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte("aerolvm-env-key-v1"))
+	h.Write([]byte("|" + strconv.Itoa(len(keyARN)) + ":" + keyARN))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -513,6 +552,16 @@ func (a *Admitter) confidentialKMS() string {
 		return ""
 	}
 	return a.host.ConfidentialKMS
+}
+
+// confidentialEnvKey is the env-key fingerprint the snapshot reports:
+// only on a host whose confidential guests open sealed env, as for
+// SealedEnv.
+func (a *Admitter) confidentialEnvKey() string {
+	if !a.host.ConfidentialGuests || !a.host.SealedEnv {
+		return ""
+	}
+	return a.host.ConfidentialEnvKey
 }
 
 // ParkReclaimer gives up to slots warm-pool slots back to the admitter and
@@ -1048,6 +1097,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		ConfidentialProfile:       a.confidentialProfile(),
 		SealedEnv:                 a.host.ConfidentialGuests && a.host.SealedEnv,
 		ConfidentialKMS:           a.confidentialKMS(),
+		ConfidentialEnvKey:        a.confidentialEnvKey(),
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),
