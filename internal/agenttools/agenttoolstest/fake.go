@@ -149,6 +149,10 @@ type Server struct {
 	RuntimeNodes bool
 	// FailRuntimes makes GET /v1/runtimes fail with 500.
 	FailRuntimes bool
+	// Confidential is GET /v1/confidential's answer (EnvKey.Info makes
+	// one). Nil answers 404, like a server that predates confidential
+	// creates, so the SDK refuses to send one.
+	Confidential *models.ConfidentialInfo
 
 	// Observations.
 
@@ -281,6 +285,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.create(w, r)
 	case path == "/runtimes" && r.Method == http.MethodGet:
 		s.runtimes(w)
+	case path == "/confidential" && r.Method == http.MethodGet:
+		s.confidentialInfo(w)
 	case strings.HasPrefix(path, "/sandboxes/"):
 		rest := strings.TrimPrefix(path, "/sandboxes/")
 		id, sub, _ := strings.Cut(rest, "/")
@@ -398,6 +404,14 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if req.Confidential != nil && len(req.Env) > 0 {
+		// sandboxd's answer (models.ErrConfidentialPlainEnv), so a client
+		// that sent plain env on a confidential create is caught here.
+		s.mu.Unlock()
+		writeJSON(w, http.StatusConflict, models.ErrorResponse{Code: models.ErrorCodeConfidentialRefused,
+			Error: "refused for a confidential sandbox: env would reach the guest through the host in the clear"})
+		return
+	}
 	id := s.newIDLocked()
 	runtime := req.Runtime
 	if runtime == "" {
@@ -414,6 +428,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if req.Lifecycle != nil {
 		sb.Lifecycle = *req.Lifecycle
 	}
+	sb.Confidential = s.confidentialRowLocked(req.Confidential)
 	s.sandboxes[id] = sb
 	s.CreatedIDs = append(s.CreatedIDs, id)
 	drop := s.DropAfterCreate > 0

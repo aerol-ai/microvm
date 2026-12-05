@@ -11,6 +11,7 @@
 package agenttools
 
 import (
+	"bytes"
 	"net/http"
 	"strings"
 
@@ -48,6 +49,17 @@ type Config struct {
 	// Warn receives non-fatal notices, such as an existing sandbox whose
 	// image differs from a create request. Nil discards them.
 	Warn func(string)
+	// EnvKey is the public half of the customer's env key (DER, PEM, or
+	// the base64 text `aws kms get-public-key` prints): a confidential
+	// create's env is sealed to it on this machine (microvm.SealEnv).
+	//
+	// Only the front end sets it, from the user's own settings, never
+	// from a request or a tool call: the SDK checks it against the key
+	// the server names, and that check is worth nothing if whoever asks
+	// for the create can also choose the key. Unlike APIURL and Token it
+	// has no environment fallback here: sandboxd, which builds Tools for
+	// its remote MCP endpoint, has an env key setting of its own.
+	EnvKey []byte
 }
 
 // Tools runs agent operations against one sandboxd.
@@ -57,6 +69,10 @@ type Tools struct {
 	source  Source
 	warn    func(string)
 	newName func() (string, error)
+	envKey  []byte
+	// serverSide marks Tools that run on a server (ServerSide): a
+	// confidential create's env is refused there.
+	serverSide bool
 }
 
 // New connects to sandboxd. Nothing is sent until the first operation.
@@ -78,7 +94,22 @@ func New(cfg Config) (*Tools, error) {
 	if warn == nil {
 		warn = func(string) {}
 	}
-	return &Tools{client: client, apiURL: strings.TrimSpace(cfg.APIURL), source: source, warn: warn, newName: autoName}, nil
+	return &Tools{client: client, apiURL: strings.TrimSpace(cfg.APIURL), source: source, warn: warn, newName: autoName,
+		envKey: bytes.Clone(cfg.EnvKey)}, nil
+}
+
+// ServerSide returns a copy of t for a front end that runs on a server
+// rather than on the user's machine: sandboxd's remote /mcp endpoint
+// (agentmcp.New calls it for Options.Remote). Its creates refuse env for a
+// confidential sandbox. Env in a tool call has already reached the server
+// in the clear by then, so sealing it there would hide the leak, not
+// prevent it: only a client on the user's machine (an SDK, the CLI, the
+// local `aerolvm mcp`) may seal. The copy drops the env key too, so
+// nothing on a server ever seals.
+func (t *Tools) ServerSide() *Tools {
+	cp := *t
+	cp.serverSide, cp.envKey = true, nil
+	return &cp
 }
 
 // Client is the underlying SDK client, for operations agenttools doesn't

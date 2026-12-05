@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/sdk/go/pkg/microvm"
 )
 
@@ -33,6 +34,11 @@ const (
 	CodeBinaryFile         = "binary_file"
 	CodeEditConflict       = "edit_conflict"
 	CodeCreateLimit        = "create_limit"
+	// CodeConfidentialRefused and CodeConfidentialUnavailable are
+	// sandboxd's own codes (models.ErrorCode*), so a refusal reads the same
+	// whether this side caught it before sending or the server answered.
+	CodeConfidentialRefused     = models.ErrorCodeConfidentialRefused
+	CodeConfidentialUnavailable = models.ErrorCodeConfidentialUnavailable
 )
 
 // Error is the machine-readable failure every agenttools operation returns.
@@ -84,6 +90,15 @@ func Classify(err error) *Error {
 	if errors.Is(err, microvm.ErrNameLookupUnsupported) {
 		return &Error{Code: CodeServerUnsupported, Message: err.Error(), cause: err}
 	}
+	// Before the APIError match: a confidential create that came back as an
+	// ordinary sandbox may also wrap the API error of its clean-up delete,
+	// which is not what failed. SealEnv's texts never hold the env.
+	switch {
+	case errors.Is(err, microvm.ErrConfidentialUnsupported):
+		return &Error{Code: CodeServerUnsupported, Message: err.Error(), cause: err}
+	case errors.Is(err, microvm.ErrSealedEnv):
+		return &Error{Code: CodeInvalidArgument, Message: err.Error(), cause: err}
+	}
 	var apiErr *microvm.APIError
 	if errors.As(err, &apiErr) {
 		code := apiErr.Code
@@ -102,6 +117,10 @@ func Classify(err error) *Error {
 	// came back empty), but it means the same thing as a 404.
 	if errors.Is(err, microvm.ErrNotFound) {
 		return &Error{Code: CodeNotFound, Message: err.Error(), HTTPStatus: http.StatusNotFound, cause: err}
+	}
+	// SealEnv's own form of the 409: GET /v1/confidential names no env key.
+	if errors.Is(err, microvm.ErrConfidentialUnavailable) {
+		return &Error{Code: CodeConfidentialUnavailable, Message: err.Error(), cause: err}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return &Error{Code: CodeTimeout, Message: "timed out", cause: err}

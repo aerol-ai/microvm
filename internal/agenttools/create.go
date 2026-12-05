@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/sdk/go/pkg/microvm"
 	sdktypes "github.com/aerol-ai/microvm/sdk/go/pkg/types"
@@ -32,7 +34,22 @@ type CreateSpec struct {
 	// host:port pairs and CIDRs; everything else is refused
 	// (plans/egress-domain-filtering.md P2-3).
 	AllowOut []string
+	// Confidential asks for a confidential sandbox (plans/security-gaps-
+	// m1-m4.md §5, M3). Nil is an ordinary create. With it, Env is never
+	// sent as plain env: it is sealed here to the env key (Config.EnvKey).
+	Confidential *Confidential
 }
+
+// Confidential is a confidential create's settings.
+type Confidential struct {
+	// Profile is the guest profile the sandbox must run: "sealed" (the
+	// host gets no exec or files), "open", or empty for the profile of
+	// the node it lands on. A sealed env needs "sealed" or empty.
+	Profile string
+}
+
+// ConfidentialProfiles are the profiles a confidential create can name.
+var ConfidentialProfiles = []string{confidential.ProfileSealed, confidential.ProfileOpen}
 
 // HostList is a repeatable egress-destination flag (CreateSpec.AllowOut) that
 // also takes a comma list, so the flags a printed MCP client config carries
@@ -90,17 +107,102 @@ func (t *Tools) GetOrCreate(ctx context.Context, spec CreateSpec) (CreateResult,
 		return CreateResult{}, &Error{Code: CodeInvalidArgument, Message: err.Error(), cause: err}
 	}
 
+	opts := t.createOptions(name, spec)
+	if err := t.prepareConfidential(ctx, &opts, spec); err != nil {
+		return CreateResult{}, err
+	}
 	// The lookup, create and 409-then-lookup flow lives in the SDK
 	// (Client.GetOrCreate, plan S4), so the CLI, MCP and SDK callers share
-	// one implementation of the race handling.
-	sb, created, err := t.client.GetOrCreate(ctx, name, t.createOptions(name, spec))
+	// one implementation of the race handling. The SDK sends opts as they
+	// are on each retry of the POST, so a sealed env is sealed once.
+	sb, created, err := t.client.GetOrCreate(ctx, name, opts)
 	if err != nil {
 		return CreateResult{}, Classify(err)
 	}
 	if !created {
+		if err := CheckExistingConfidential(sb, spec); err != nil {
+			return CreateResult{}, err
+		}
 		t.warnIfDifferent(sb, spec)
 	}
 	return CreateResult{Sandbox: sb, Created: created}, nil
+}
+
+// EnvKeyFileVar names the file with the env key's public half when no
+// --env-key-file flag does: the CLI's create and its local MCP server read
+// it at start, never from a request (Config.EnvKey).
+const EnvKeyFileVar = "AEROLVM_ENV_KEY_FILE"
+
+// prepareConfidential fills in a confidential create's field and seals its
+// env, before anything is sent. The env leaves this process only sealed:
+// to the env key on the user's machine, or not at all.
+//
+//	confidential? ─no─► ordinary create (env as plain env)
+//	   │ yes: profile known? ─no─► invalid_argument
+//	   ├─ no env ─────────────────► create with the field
+//	   ├─ ServerSide ─────────────► confidential_refused (use an SDK or the local CLI)
+//	   ├─ no env key ─────────────► invalid_argument (set AEROLVM_ENV_KEY_FILE)
+//	   └─ SealEnv (refuses a key the server does not name) ─► create with the box
+func (t *Tools) prepareConfidential(ctx context.Context, opts *sdktypes.CreateSandboxOptions, spec CreateSpec) error {
+	if spec.Confidential == nil {
+		return nil
+	}
+	profile := strings.ToLower(strings.TrimSpace(spec.Confidential.Profile))
+	if profile != "" && !slices.Contains(ConfidentialProfiles, profile) {
+		return newError(CodeInvalidArgument, "confidential profile %q: want %s", spec.Confidential.Profile, strings.Join(ConfidentialProfiles, " or "))
+	}
+	opts.Confidential = &sdktypes.ConfidentialOptions{Profile: profile}
+	if len(spec.Env) == 0 {
+		return nil
+	}
+	switch {
+	case t.serverSide:
+		return &Error{
+			Code:    CodeConfidentialRefused,
+			Message: "a confidential sandbox takes env only sealed on your own machine, and this MCP endpoint runs on a server, so it refuses env for one",
+			Hint:    "use an SDK, or the aerolvm CLI on your machine (aerolvm create --confidential --sealed-env, or a local aerolvm mcp), which seal env before it leaves; or create the sandbox here without env",
+		}
+	case len(t.envKey) == 0:
+		return &Error{
+			Code:    CodeInvalidArgument,
+			Message: "a confidential sandbox's env is sealed on this machine to your env key, and no env key is set",
+			Hint:    "set " + EnvKeyFileVar + " or --env-key-file to a file with the env key's public half (aws kms get-public-key --query PublicKey --output text); a tool call cannot set it",
+		}
+	}
+	if err := t.client.SealEnv(ctx, opts, t.envKey, spec.Env); err != nil {
+		return Classify(err)
+	}
+	return nil
+}
+
+// CheckExistingConfidential refuses an existing sandbox that lacks what a
+// confidential create asked for. A different image is only a warning, but
+// handing back an ordinary sandbox for a confidential ask would let the
+// caller trust it with secrets as if it were one. The env given now was
+// not used either way: an existing sandbox keeps the env it was made with.
+// GetOrCreate runs it; a front end that answers with an existing sandbox
+// by itself (agentmcp at its create cap) must run it too.
+func CheckExistingConfidential(sb *microvm.Sandbox, spec CreateSpec) error {
+	if spec.Confidential == nil || sb == nil {
+		return nil
+	}
+	got, profile := sb.Confidential, strings.ToLower(strings.TrimSpace(spec.Confidential.Profile))
+	var why string
+	switch {
+	case got == nil:
+		why = "is not confidential"
+	case profile != "" && got.Profile != profile:
+		why = fmt.Sprintf("runs the %q profile, not %q", got.Profile, profile)
+	case len(spec.Env) > 0 && !got.SealedEnv:
+		why = "has no sealed env"
+	default:
+		return nil
+	}
+	return &Error{
+		Code:    CodeConflict,
+		Message: fmt.Sprintf("sandbox %q already exists and %s", sb.Name, why),
+		Hint:    "pick another name, or destroy that sandbox first",
+	}
 }
 
 func (t *Tools) createOptions(name string, spec CreateSpec) sdktypes.CreateSandboxOptions {
@@ -111,13 +213,18 @@ func (t *Tools) createOptions(name string, spec CreateSpec) sdktypes.CreateSandb
 	if _, set := tags[CreatedByTag]; !set {
 		tags[CreatedByTag] = string(t.source)
 	}
+	env := spec.Env
+	if spec.Confidential != nil {
+		// Sealed or refused by prepareConfidential: never plain env.
+		env = nil
+	}
 	return sdktypes.CreateSandboxOptions{
 		Name:            name,
 		Image:           strings.TrimSpace(spec.Image),
 		Runtime:         strings.TrimSpace(spec.Runtime),
 		CPU:             spec.CPU,
 		MemoryMB:        spec.MemoryMB,
-		Env:             spec.Env,
+		Env:             env,
 		Tags:            tags,
 		Lifecycle:       spec.Lifecycle,
 		NetworkBlockAll: spec.BlockNetwork,

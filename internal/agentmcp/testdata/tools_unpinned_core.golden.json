@@ -422,6 +422,14 @@
             "array"
           ]
         },
+        "confidential": {
+          "description": "make a confidential sandbox: a VM (runtime firecracker-nitro) whose memory the server cannot read; the image must be named by its digest (repo@sha256:...). sealed: the server also cannot run commands or read files in it, so exec and the file tools do not work on it; env is sealed to the user's env key and only the sandbox reads it. open: exec and the file tools work, and env is refused. Omit for an ordinary sandbox",
+          "enum": [
+            "sealed",
+            "open"
+          ],
+          "type": "string"
+        },
         "cpu": {
           "description": "CPU cores",
           "type": "number"
@@ -434,7 +442,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "environment variables",
+          "description": "environment variables; with confidential they are sealed on the user's machine so that only the sandbox can read them",
           "type": "object"
         },
         "image": {
@@ -467,6 +475,9 @@
     "outputSchema": {
       "additionalProperties": false,
       "properties": {
+        "confidential": {
+          "type": "string"
+        },
         "created": {
           "type": "boolean"
         },
@@ -579,6 +590,9 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "confidential": {
+                "type": "string"
+              },
               "created_at": {
                 "type": "string"
               },

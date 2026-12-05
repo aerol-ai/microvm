@@ -363,7 +363,13 @@ func (a *app) tools(ctx context.Context, c *commonFlags) (*agenttools.Tools, err
 // always passed: the SDK falls back to the process environment for an empty
 // one, which would bypass connection's rules.
 func (a *app) toolsFor(c *commonFlags, conn connection) (*agenttools.Tools, error) {
-	cfg := agenttools.Config{
+	return a.newTools(a.toolsConfig(c, conn))
+}
+
+// toolsConfig is toolsFor's config, for a verb that adds to it (create's
+// env key).
+func (a *app) toolsConfig(c *commonFlags, conn connection) agenttools.Config {
+	return agenttools.Config{
 		APIURL: conn.apiURL,
 		Token:  conn.token,
 		// The SDK sends the team on every request and on the WebSocket
@@ -374,7 +380,6 @@ func (a *app) toolsFor(c *commonFlags, conn connection) (*agenttools.Tools, erro
 		HTTPClient: a.apiHTTPClient(c, conn),
 		Warn:       func(s string) { a.note("aerolvm: %s", s) },
 	}
-	return a.newTools(cfg)
 }
 
 // kvList is a repeatable K=V flag.

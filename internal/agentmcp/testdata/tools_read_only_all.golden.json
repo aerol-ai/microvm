@@ -439,6 +439,9 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "confidential": {
+                "type": "string"
+              },
               "created_at": {
                 "type": "string"
               },

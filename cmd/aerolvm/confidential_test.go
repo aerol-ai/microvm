@@ -1,0 +1,272 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/aerol-ai/microvm/internal/agenttools"
+	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// cliCanary stands in for a secret: it may reach the sealed box only.
+const cliCanary = "bank-canary-cli"
+
+const cliDigestImage = "registry.example.com/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac"
+
+// confidentialHarness is a harness whose fake runs sealed confidential
+// nodes that open env sealed to the returned key, written to keyFile as
+// the base64 text `aws kms get-public-key` prints.
+func confidentialHarness(t *testing.T) (h *harness, key *agenttoolstest.EnvKey, keyFile string) {
+	t.Helper()
+	h = newHarness(t)
+	key = agenttoolstest.NewEnvKey(t)
+	h.fake.Observe(func(s *agenttoolstest.Server) { s.Confidential = key.Info("team:a") })
+	keyFile = filepath.Join(t.TempDir(), "env-key.txt")
+	if err := os.WriteFile(keyFile, []byte(base64.StdEncoding.EncodeToString(key.PublicKey)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return h, key, keyFile
+}
+
+// sealedEnvOf opens the last create's box as the guest would.
+func sealedEnvOf(t *testing.T, h *harness, key *agenttoolstest.EnvKey) (sent models.CreateSandboxRequest, env map[string]string) {
+	t.Helper()
+	h.fake.Observe(func(s *agenttoolstest.Server) { sent = s.LastCreate })
+	if sent.Confidential == nil {
+		t.Fatalf("the create had no confidential field: %+v", sent)
+	}
+	_, env, err := key.Open(sent.Confidential.SealedEnv)
+	if err != nil {
+		t.Fatalf("the guest cannot open the box: %v", err)
+	}
+	return sent, env
+}
+
+// TestCreateSealedEnv: --sealed-env K reads the value from this shell and
+// K=V takes it as given; both reach only the box, sealed to the key from
+// --env-key-file or AEROLVM_ENV_KEY_FILE. Nothing printed holds a value.
+func TestCreateSealedEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		viaFlag bool
+		json    bool
+	}{
+		{"flag", true, false},
+		{"environment variable", false, false},
+		{"json", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, key, keyFile := confidentialHarness(t)
+			h.env["API_TOKEN"] = cliCanary
+			args := []string{"create", "--name", "vault", "--image", cliDigestImage, "--confidential=sealed", "--sealed-env", "API_TOKEN", "--sealed-env", "REGION=eu-west-1"}
+			if tc.viaFlag {
+				args = append(args, "--env-key-file", keyFile)
+			} else {
+				h.env[agenttools.EnvKeyFileVar] = keyFile
+			}
+			if tc.json {
+				args = append(args, "--json")
+			}
+			if code := h.run(args...); code != exitOK {
+				t.Fatalf("create = %d, stderr %q", code, h.stderr.String())
+			}
+			out := h.stdout.String() + h.stderr.String()
+			if strings.Contains(out, cliCanary) {
+				t.Fatalf("output holds the env value:\n%s", out)
+			}
+			sent, env := sealedEnvOf(t, h, key)
+			if len(sent.Env) != 0 || !maps.Equal(env, map[string]string{"API_TOKEN": cliCanary, "REGION": "eu-west-1"}) {
+				t.Fatalf("plain env %d names; the box holds %d names", len(sent.Env), len(env))
+			}
+			raw, _ := json.Marshal(sent)
+			if strings.Contains(string(raw), cliCanary) {
+				t.Fatal("the create carried the env value in the clear")
+			}
+			if tc.json {
+				var got map[string]any
+				if err := json.Unmarshal([]byte(h.stdout.String()), &got); err != nil || got["created"] != true || got["confidential"] == nil {
+					t.Fatalf("json = %s (%v)", h.stdout.String(), err)
+				}
+				return
+			}
+			if !strings.Contains(h.stderr.String(), "created confidential sandbox vault (") || !strings.Contains(h.stderr.String(), "): profile sealed, sealed env") {
+				t.Fatalf("stderr = %q", h.stderr.String())
+			}
+		})
+	}
+}
+
+// TestCreateConfidentialWithoutEnv: bare --confidential asks for the
+// node's profile and needs no key; a second create of the name reuses it.
+func TestCreateConfidentialWithoutEnv(t *testing.T) {
+	h, _, _ := confidentialHarness(t)
+	h.env[agenttools.EnvKeyFileVar] = filepath.Join(t.TempDir(), "missing")
+	if code := h.run("create", "--name", "box", "--image", cliDigestImage, "--confidential"); code != exitOK {
+		t.Fatalf("create = %d %q", code, h.stderr.String())
+	}
+	if !strings.Contains(h.stderr.String(), "created confidential sandbox box (") || !strings.HasSuffix(strings.TrimSpace(h.stderr.String()), "profile sealed") {
+		t.Fatalf("stderr = %q", h.stderr.String())
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		if c := s.LastCreate.Confidential; c == nil || c.Profile != "" || len(c.SealedEnv) != 0 {
+			t.Fatalf("sent %+v", c)
+		}
+	})
+	if code := h.run("create", "--name", "box", "--image", cliDigestImage, "--confidential"); code != exitOK || !strings.Contains(h.stderr.String(), "using existing confidential sandbox box") {
+		t.Fatalf("reuse = %d %q", code, h.stderr.String())
+	}
+}
+
+// TestCreateConfidentialRefusals: flag mixes that would send a secret in
+// the clear, or could not seal it, stop before any request; bad key files
+// and a key the server does not name stop before the create. No message
+// holds the value, even when the shell expanded it where a name belongs.
+func TestCreateConfidentialRefusals(t *testing.T) {
+	dir := t.TempDir()
+	empty, big, junk := filepath.Join(dir, "empty"), filepath.Join(dir, "big"), filepath.Join(dir, "junk")
+	for path, data := range map[string]string{empty: " \n", big: strings.Repeat("A", maxEnvKeyFile+1), junk: "not a key"} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := []string{"create", "--name", "vault", "--image", cliDigestImage}
+	for _, tc := range []struct {
+		name string
+		args []string
+		// keyFile: use the harness's good key file.
+		keyFile bool
+		code    int
+		want    string
+	}{
+		{"sealed env without confidential", []string{"--sealed-env", "API_TOKEN"}, true, exitUsage, "--sealed-env needs --confidential"},
+		{"plain env with confidential", []string{"--confidential", "--env", "API_TOKEN=" + cliCanary}, true, exitUsage, "--env sends its values to the server in the clear"},
+		{"no name", []string{"--confidential", "--sealed-env", "=" + cliCanary}, true, exitUsage, "--sealed-env #1 has no name"},
+		{"value where a name belongs", []string{"--confidential", "--sealed-env", "A=1", "--sealed-env", cliCanary}, true, exitUsage, "--sealed-env #2 names a variable that is empty or not set"},
+		{"no key", []string{"--confidential", "--sealed-env", "API_TOKEN"}, false, exitUsage, "needs your env key's public half"},
+		{"profile after a space", []string{"--confidential", "sealed"}, true, exitUsage, "write --confidential=sealed"},
+		{"value after a space", []string{"--confidential", "--sealed-env", "API_TOKEN", cliCanary}, true, exitUsage, "unexpected argument, not shown"},
+		{"unknown profile", []string{"--confidential=secret"}, true, exitUsage, "want sealed or open"},
+		{"missing key file", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", filepath.Join(dir, "nope")}, false, exitError, "--env-key-file: open"},
+		{"empty key file", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", empty}, false, exitError, "is empty"},
+		{"huge key file", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", big}, false, exitError, "too large to be a public key"},
+		{"not a key", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", junk}, false, exitError, "the env key"},
+		{"open profile", []string{"--confidential=open", "--sealed-env", "API_TOKEN"}, true, exitError, `needs the "sealed" profile`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, keyFile := confidentialHarness(t)
+			h.env["API_TOKEN"] = cliCanary
+			if tc.keyFile {
+				h.env[agenttools.EnvKeyFileVar] = keyFile
+			}
+			code := h.run(append(append([]string{}, base...), tc.args...)...)
+			out := h.stdout.String() + h.stderr.String()
+			if code != tc.code || !strings.Contains(out, tc.want) {
+				t.Fatalf("exit %d, output %q; want %d naming %q", code, out, tc.code, tc.want)
+			}
+			if strings.Contains(out, cliCanary) {
+				t.Fatalf("the refusal shows the env value: %q", out)
+			}
+			h.fake.Observe(func(s *agenttoolstest.Server) {
+				if s.CreatePosts != 0 {
+					t.Fatalf("a refused create posted %d creates", s.CreatePosts)
+				}
+			})
+		})
+	}
+
+	// A key the server does not name: the SDK stops before the create.
+	h, _, _ := confidentialHarness(t)
+	other := agenttoolstest.NewEnvKey(t)
+	otherFile := filepath.Join(dir, "other.der")
+	if err := os.WriteFile(otherFile, other.PublicKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.env["API_TOKEN"] = cliCanary
+	code := h.run(append(append([]string{}, base...), "--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", otherFile, "--json")...)
+	var envelope struct {
+		Error agenttools.Error `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(h.stderr.String()), &envelope); err != nil || code != exitError ||
+		envelope.Error.Code != agenttools.CodeInvalidArgument || !strings.Contains(envelope.Error.Message, "is not the key passed") {
+		t.Fatalf("another key = %d %q (%v)", code, h.stderr.String(), err)
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != 0 {
+			t.Fatalf("posted %d creates with another key", s.CreatePosts)
+		}
+	})
+}
+
+// TestConfidentialFlagValues: the flag's text forms, and that --sealed-env
+// prints names only, never values (flag defaults and errors call String).
+func TestConfidentialFlagValues(t *testing.T) {
+	for _, tc := range []struct {
+		set, want string
+		on        bool
+	}{
+		{"true", "true", true},
+		{"false", "false", false},
+		{" Sealed ", "sealed", true},
+		{"open", "open", true},
+	} {
+		var f confidentialFlag
+		if err := f.Set(tc.set); err != nil || f.String() != tc.want || f.on != tc.on || (f.spec() != nil) != tc.on {
+			t.Fatalf("Set(%q) = %q on=%v (%v)", tc.set, f.String(), f.on, err)
+		}
+	}
+	s := &sealedEnv{getenv: func(string) string { return cliCanary }}
+	for _, arg := range []string{"B=" + cliCanary, "A"} {
+		if err := s.Set(arg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.String(); got != "A,B" || !maps.Equal(s.vars, map[string]string{"A": cliCanary, "B": cliCanary}) {
+		t.Fatalf("String() = %q, vars %d", got, len(s.vars))
+	}
+	// After the first problem, later entries are not read.
+	_ = s.Set("=x")
+	_ = s.Set("C=1")
+	if !strings.Contains(s.problem, "#3") || len(s.vars) != 2 || (&sealedEnv{}).orNil() != nil {
+		t.Fatalf("problem %q, vars %d", s.problem, len(s.vars))
+	}
+}
+
+// TestMCPSealsWithStartupKey: `aerolvm mcp` reads the env key once at
+// start, from its own settings, and sandbox_create seals to it; a key
+// file it cannot read stops it before it serves anything.
+func TestMCPSealsWithStartupKey(t *testing.T) {
+	h, key, keyFile := confidentialHarness(t)
+	h.env[agenttools.EnvKeyFileVar] = keyFile
+	rpc, done := runMCPInProcess(t, h)
+	rpc.send(mcpHandshake[0])
+	rpc.waitFor(1)
+	rpc.send(mcpHandshake[1])
+	rpc.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"name":"vault","image":%q,"confidential":"sealed","env":{"API_TOKEN":%q}}}}`, cliDigestImage, cliCanary))
+	res := rpc.waitFor(2)
+	raw, _ := json.Marshal(res)
+	if strings.Contains(string(raw), cliCanary) || !strings.Contains(string(raw), `\"confidential\": \"sealed\"`) {
+		t.Fatalf("sandbox_create = %s", raw)
+	}
+	_ = rpc.in.Close()
+	if code := waitExit(t, done); code != exitOK {
+		t.Fatalf("exit = %d %q", code, h.stderr.String())
+	}
+	if _, env := sealedEnvOf(t, h, key); env["API_TOKEN"] != cliCanary {
+		t.Fatalf("the box holds %d names", len(env))
+	}
+
+	h = newHarness(t)
+	if code := h.run("mcp", "--env-key-file", filepath.Join(t.TempDir(), "nope")); code != exitError || !strings.Contains(h.stderr.String(), "--env-key-file") {
+		t.Fatalf("mcp with a missing key file = %d %q", code, h.stderr.String())
+	}
+	if code := h.run("mcp", "config", "claude-code", "--env-key-file", keyFile); code != exitOK || !strings.Contains(h.stdout.String(), "--env-key-file "+keyFile) {
+		t.Fatalf("mcp config = %d %q", code, h.stdout.String())
+	}
+}

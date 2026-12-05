@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/kubeapi"
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/clustercreate"
@@ -198,5 +200,41 @@ func TestKubeBackendSpecs(t *testing.T) {
 	none := &KubeBackend{specs: func() cluster.SpecSummaryReader { return nil }, now: time.Now}
 	if got := none.Specs(context.Background(), []kubeapi.SpecRef{{ID: "sb-a"}}); len(got) != 0 {
 		t.Fatalf("no reader = %v", got)
+	}
+}
+
+// confidentialFirecracker is a Firecracker driver on a confidential Nitro
+// node: the create refuses before it calls any of its other methods.
+type confidentialFirecracker struct{ runtime.Runtime }
+
+func (confidentialFirecracker) Confidential() bool { return true }
+
+// TestKubeBackendConfidentialNodeRefusesPlainEnv: an agent-sandbox create
+// with env on a node whose sandboxes are confidential gets the API's 409
+// confidential_refused as a Kubernetes Conflict, names no value, and
+// makes nothing. Kubernetes clients cannot seal, so their env has no way
+// into such a sandbox.
+func TestKubeBackendConfidentialNodeRefusesPlainEnv(t *testing.T) {
+	const canary = "bank-canary-kube"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st, err := store.Open(filepath.Join(t.TempDir(), "kube.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cfg := config.Config{Runtime: models.RuntimeFirecrackerNitro, EnableFirecracker: true}
+	svc := service.New(cfg, logger, st, nil, nil, nil, nil, nil, nil)
+	svc.SetFirecrackerRuntime(confidentialFirecracker{})
+	b := NewServer(logger, svc, nil, nil, cfg, "pat-token", nil).KubeBackend()
+	_, err = b.Create(kubeCtx(), "team:a", models.CreateSandboxRequest{Name: "web", Image: "python:3.12", Env: map[string]string{"TOKEN": canary}}, "kubeapi/a/web")
+	var se *kubeapi.StatusError
+	if !errors.As(err, &se) || se.Code != http.StatusConflict || se.Reason != "Conflict" || !strings.Contains(se.Message, "env would reach the guest") {
+		t.Fatalf("create = %#v, want a 409 Conflict naming env", err)
+	}
+	if strings.Contains(se.Message, canary) {
+		t.Fatalf("the refusal names the env value: %s", se.Message)
+	}
+	if rows, err := st.List(context.Background()); err != nil || len(rows) != 0 {
+		t.Fatalf("a refused create left %v (%v)", rows, err)
 	}
 }

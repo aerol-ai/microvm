@@ -57,6 +57,12 @@ func New(tools *agenttools.Tools, opts Options, version string, options ...Serve
 	if err := opts.Validate(); err != nil {
 		return nil, err
 	}
+	if opts.Remote {
+		// Here, not in pkg/api/remotemcp: every server the remote endpoint
+		// builds comes through New with Remote set (ParseQuery sets it), so
+		// no tool registered now or later can seal env on sandboxd.
+		tools = tools.ServerSide()
+	}
 	s := &Server{opts: opts, tools: tools}
 	for _, o := range options {
 		o(s)
@@ -283,7 +289,7 @@ type toolSpec struct {
 
 // addTool registers a typed tool. The input schema is inferred from In and
 // then adjusted: the sandbox argument is removed in pinned mode, and the
-// runtime enum is filled in where present. Each result carries
+// enums in enumProps are filled in where present. Each result carries
 // structuredContent plus a text rendering for clients that only read text.
 func addTool[In, Out any](s *Server, spec toolSpec, h func(context.Context, In) (Out, string, error)) {
 	if spec.fleet && s.opts.pinned() {
@@ -300,12 +306,14 @@ func addTool[In, Out any](s *Server, spec toolSpec, h func(context.Context, In) 
 		delete(schema.Properties, "sandbox")
 		schema.Required = without(schema.Required, "sandbox")
 	}
-	if p, ok := schema.Properties["runtime"]; ok {
-		enum := make([]any, len(MCPRuntimes))
-		for i, r := range MCPRuntimes {
-			enum[i] = r
+	for prop, values := range enumProps {
+		if p, ok := schema.Properties[prop]; ok {
+			enum := make([]any, len(values))
+			for i, v := range values {
+				enum[i] = v
+			}
+			p.Enum = enum
 		}
-		p.Enum = enum
 	}
 	tool := *spec.tool
 	tool.InputSchema = schema
@@ -326,12 +334,19 @@ func addTool[In, Out any](s *Server, spec toolSpec, h func(context.Context, In) 
 	})
 }
 
+// enumProps are the input properties whose allowed values addTool fills in,
+// by property name, wherever a tool has one.
+var enumProps = map[string][]string{
+	"runtime":      MCPRuntimes,
+	"confidential": agenttools.ConfidentialProfiles,
+}
+
 // schemaCache holds the inferred input schema per input type. Inference is
 // reflection work, and the remote endpoint builds a server per request.
 var schemaCache sync.Map // reflect.Type -> *jsonschema.Schema
 
 // inputSchema returns a private copy of In's inferred schema that addTool
-// may edit: the property map, required list and runtime property are
+// may edit: the property map, required list and enumProps properties are
 // copied; untouched property schemas are shared read-only.
 func inputSchema[In any](tool string) *jsonschema.Schema {
 	key := reflect.TypeFor[In]()
@@ -349,9 +364,11 @@ func inputSchema[In any](tool string) *jsonschema.Schema {
 	for k, v := range base.Properties {
 		cp.Properties[k] = v
 	}
-	if rt, ok := cp.Properties["runtime"]; ok {
-		rtCopy := *rt
-		cp.Properties["runtime"] = &rtCopy
+	for prop := range enumProps {
+		if p, ok := cp.Properties[prop]; ok {
+			pCopy := *p
+			cp.Properties[prop] = &pCopy
+		}
 	}
 	cp.Required = append([]string(nil), base.Required...)
 	return &cp

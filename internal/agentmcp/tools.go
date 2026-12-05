@@ -159,10 +159,13 @@ type SandboxRow struct {
 	Runtime   string            `json:"runtime,omitempty"`
 	CreatedAt string            `json:"created_at"`
 	Tags      map[string]string `json:"tags,omitempty"`
+	// Confidential is the profile of a confidential sandbox: with
+	// "sealed" the model learns why exec and the file tools are refused.
+	Confidential string `json:"confidential,omitempty"`
 }
 
 func rowOf(sb *microvm.Sandbox) SandboxRow {
-	return SandboxRow{
+	row := SandboxRow{
 		ID:        sb.ID,
 		Name:      sb.Name,
 		Status:    string(sb.Status),
@@ -170,6 +173,10 @@ func rowOf(sb *microvm.Sandbox) SandboxRow {
 		CreatedAt: sb.CreatedAt.UTC().Format(time.RFC3339),
 		Tags:      sb.Tags,
 	}
+	if sb.Confidential != nil {
+		row.Confidential = sb.Confidential.Profile
+	}
+	return row
 }
 
 func asJSON(v any) string {
@@ -186,9 +193,13 @@ type createIn struct {
 	Runtime              string            `json:"runtime,omitempty" jsonschema:"isolation runtime; omit for the server default"`
 	CPU                  float64           `json:"cpu,omitempty" jsonschema:"CPU cores"`
 	MemoryMB             int               `json:"memory_mb,omitempty" jsonschema:"memory in MiB"`
-	Env                  map[string]string `json:"env,omitempty" jsonschema:"environment variables"`
+	Env                  map[string]string `json:"env,omitempty" jsonschema:"environment variables; with confidential they are sealed on the user's machine so that only the sandbox can read them"`
 	DestroyIfIdleMinutes int               `json:"destroy_if_idle_minutes,omitempty" jsonschema:"destroy after this many idle minutes (default 1440)"`
 	AllowHosts           []string          `json:"allow_hosts,omitempty" jsonschema:"allow outbound network to only these destinations: hosts like pypi.org, wildcards like *.github.com, host:port or CIDRs; omit for open outbound"`
+	// Confidential is a profile, never a key: the env key comes from the
+	// user's settings when the server starts (agenttools.Config.EnvKey),
+	// so the model cannot choose which key the env is sealed to.
+	Confidential string `json:"confidential,omitempty" jsonschema:"make a confidential sandbox: a VM (runtime firecracker-nitro) whose memory the server cannot read; the image must be named by its digest (repo@sha256:...). sealed: the server also cannot run commands or read files in it, so exec and the file tools do not work on it; env is sealed to the user's env key and only the sandbox reads it. open: exec and the file tools work, and env is refused. Omit for an ordinary sandbox"`
 }
 
 type createOut struct {
@@ -202,11 +213,28 @@ func (s *Server) sandboxCreate(ctx context.Context, in createIn) (createOut, str
 	if in.DestroyIfIdleMinutes < 0 {
 		return createOut{}, "", &agenttools.Error{Code: agenttools.CodeInvalidArgument, Message: "destroy_if_idle_minutes must be positive"}
 	}
+	spec := agenttools.CreateSpec{
+		Name:      in.Name,
+		Image:     in.Image,
+		Runtime:   in.Runtime,
+		CPU:       in.CPU,
+		MemoryMB:  in.MemoryMB,
+		Env:       in.Env,
+		Lifecycle: s.opts.lifecycle(minutes(in.DestroyIfIdleMinutes)),
+		AllowOut:  in.AllowHosts,
+	}
+	if in.Confidential != "" {
+		spec.Confidential = &agenttools.Confidential{Profile: in.Confidential}
+	}
 	// The cap (CEO review C4) counts creates that happened. A name that
-	// already exists isn't a create, so it is answered even at the cap.
+	// already exists isn't a create, so it is answered even at the cap,
+	// with the same confidential check GetOrCreate makes on reuse.
 	if s.opts.MaxCreates > 0 && s.created >= s.opts.MaxCreates {
 		if name := strings.TrimSpace(in.Name); name != "" {
 			if existing, err := s.tools.Client().GetByName(ctx, name); err == nil {
+				if err := agenttools.CheckExistingConfidential(existing, spec); err != nil {
+					return createOut{}, "", err
+				}
 				return createOut{SandboxRow: rowOf(existing)}, asJSON(createOut{SandboxRow: rowOf(existing)}), nil
 			}
 		}
@@ -216,16 +244,7 @@ func (s *Server) sandboxCreate(ctx context.Context, in createIn) (createOut, str
 			Hint:    "reuse a sandbox from sandbox_list, destroy one with sandbox_destroy, or ask the user to raise --max-creates",
 		}
 	}
-	res, err := s.tools.GetOrCreate(ctx, agenttools.CreateSpec{
-		Name:      in.Name,
-		Image:     in.Image,
-		Runtime:   in.Runtime,
-		CPU:       in.CPU,
-		MemoryMB:  in.MemoryMB,
-		Env:       in.Env,
-		Lifecycle: s.opts.lifecycle(minutes(in.DestroyIfIdleMinutes)),
-		AllowOut:  in.AllowHosts,
-	})
+	res, err := s.tools.GetOrCreate(ctx, spec)
 	if err != nil {
 		return createOut{}, "", err
 	}
