@@ -300,11 +300,13 @@ func TestCreateCallerContextEnds(t *testing.T) {
 	d := newTestDriver(t, f, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// waiting counts the reads of the stored pod made while the caller
-	// still waited. Only the wait for the start makes one, after the
-	// create was answered. A create that got no answer reads the pod too,
-	// but only once the caller's context has ended (undoUnanswered, the
-	// path of TestCreateGetsNoAnswer).
+	// waiting counts the reads of the stored pod made while the caller's
+	// context was still live. The wait for the start makes one, after the
+	// create was answered. A create that got no answer reads the pod too
+	// (undoUnanswered): after the context ended, the path of
+	// TestCreateGetsNoAnswer, or after a dropped connection, with the
+	// context still live. This test drops no connection, so here a read
+	// while the context is live is the wait's.
 	var waiting atomic.Int32
 	f.setKubelet(func(*Pod) {
 		if ctx.Err() == nil {
@@ -317,7 +319,7 @@ func TestCreateCallerContextEnds(t *testing.T) {
 		t.Fatalf("Create = %v, want the caller's context, ended while the pod started", err)
 	}
 	if waiting.Load() == 0 {
-		t.Fatal("no read of the pod came while the caller waited: the create was never answered")
+		t.Fatal("the context ended before the driver's first read of the pod")
 	}
 	// The undo ran on a context of its own, after the caller's ended.
 	if dc := f.deleteCalls(); len(dc) != 1 || dc[0].uid != "uid-1" {
