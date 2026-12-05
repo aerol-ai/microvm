@@ -81,6 +81,9 @@ func capacityRequestFromSpec(spec *models.CreateSandboxRequest) capacity.Request
 	// rides the replicated spec.
 	out.NeedsConfidential, out.ConfidentialProfile = spec.ConfidentialPlacement()
 	out.NeedsSealedEnv = spec.SealedEnvPlacement()
+	// And to one with its box's env key, the move of one too: the box
+	// rides the replicated spec.
+	out.SealedEnvKey = capacity.ConfidentialEnvKeyFingerprint(spec.SealedEnvKeyARN())
 	if spec.GPUs != nil {
 		want := spec.GPUs.Count
 		if want <= 0 {
@@ -255,15 +258,24 @@ type candidateScan struct {
 	// profileMatched: some node runs the profile, whether or not it opens
 	// a sealed env, so a create with one names the sealed env as missing.
 	profileMatched bool
+	// sealedEnvMatched: some node runs the profile and opens sealed env,
+	// whatever its env key, so a create sealed to a key none of them opens
+	// names the key as missing.
+	sealedEnvMatched bool
 }
 
 // confidentialFits reports whether m can take a create with the
 // confidential field: the profile, and a sealed env when the create has
-// one. No unknown-allow rule: a node that omits the profile or the sealed
-// env flag (an older build) would drop the field, or the env.
+// one, with the env key its box was sealed to. No unknown-allow rule: a
+// node that omits the profile or the sealed env flag (an older build)
+// would drop the field, or the env, and one that omits its env key's
+// fingerprint may open env sealed to another key: as for the KMS
+// fingerprint (snapshotTargetFits), unknown is refused. A request that
+// names no key (an older requester) checks the flag only.
 func confidentialFits(req capacity.Request, m Member) bool {
 	return models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile) &&
-		(!req.NeedsSealedEnv || m.Capacity.SealedEnv)
+		(!req.NeedsSealedEnv || m.Capacity.SealedEnv) &&
+		(!req.NeedsSealedEnv || req.SealedEnvKey == "" || m.Capacity.ConfidentialEnvKey == req.SealedEnvKey)
 }
 
 // noteConfidential records what m says for a confidential create.
@@ -273,6 +285,9 @@ func (r *candidateScan) noteConfidential(req capacity.Request, m Member) {
 	}
 	if models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile) {
 		r.profileMatched = true
+		if m.Capacity.SealedEnv {
+			r.sealedEnvMatched = true
+		}
 	}
 	if confidentialFits(req, m) {
 		r.confidentialMatched = true
@@ -1112,6 +1127,9 @@ func noPlacementTargetError(req capacity.Request, r candidateScan) error {
 		return models.PlacementUnsatisfiableError(req.Labels)
 	}
 	if req.NeedsConfidential && !r.confidentialMatched {
+		if req.NeedsSealedEnv && r.sealedEnvMatched {
+			return models.SealedEnvKeyUnavailableError()
+		}
 		if req.NeedsSealedEnv && r.profileMatched {
 			return models.SealedEnvUnavailableError()
 		}

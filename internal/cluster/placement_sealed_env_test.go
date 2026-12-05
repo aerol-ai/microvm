@@ -190,9 +190,8 @@ func TestRecreationTargetNeedsSealedEnv(t *testing.T) {
 // sandbox, key or no key, and the move fails as any other with no target;
 // with one that does, the pass says only workers with another key could.
 // A worker with the source's key that opens a sealed env is the move's
-// target. Another env key is not in the fingerprint: such a target is
-// picked, and refuses the disk when the manifest arrives (the driver's
-// moveManifestRefusal, TODOS.md).
+// target. (envBox names no env key a pick can read, so the env key's own
+// rule is left out here: placement_env_key_test.go has it.)
 func TestSealedEnvMoveTargetsOpenASealedEnv(t *testing.T) {
 	source := sealedEnvWorker("src", "sealed", true)
 	source.Capacity.ConfidentialKMS = testKMSA
