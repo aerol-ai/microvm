@@ -780,3 +780,42 @@ func TestRecreateWasmDurableSandboxEdgeBranches(t *testing.T) {
 		}
 	})
 }
+
+// A WASM sandbox brought back from its checkpoint clears the spent
+// checkpoint path in its row, together with its run state.
+func TestWasmRehydrateClearsTheCheckpointPath(t *testing.T) {
+	ctx := context.Background()
+	modulesDir := t.TempDir()
+	checkpointPath := filepath.Join(modulesDir, "sb-ckpt", "mem.snap")
+	seedWasmSnapshot(t, checkpointPath, "gen-ckpt")
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now().UTC()
+	if err := st.Create(ctx, &models.Sandbox{
+		ID: "sb-ckpt", Runtime: models.RuntimeWasm, Durability: models.DurabilityDurable, ModuleRef: "file:///tmp/demo.wasm",
+		Status: models.SandboxStatusPassivated, CheckpointPath: checkpointPath, CloneGeneration: "gen-ckpt",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	rt := &fakeWasmRecreateRuntime{}
+	svc := New(config.Config{EnableWasm: true, WasmModulesDir: modulesDir}, slog.Default(), st, rt, nil, nil, nil, nil, nil)
+	svc.SetWasmRuntime(rt)
+	sb, err := st.Get(ctx, "sb-ckpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.rehydrateWasmIfNeeded(ctx, sb, nil); err != nil {
+		t.Fatalf("rehydrate: %v", err)
+	}
+	got, err := st.Get(ctx, "sb-ckpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != models.SandboxStatusStarted || got.CheckpointPath != "" {
+		t.Fatalf("after rehydrate: status %s, checkpoint path %q; want started and no path", got.Status, got.CheckpointPath)
+	}
+}
