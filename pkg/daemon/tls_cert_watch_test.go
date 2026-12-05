@@ -48,9 +48,7 @@ func TestWatchTLSCertificate(t *testing.T) {
 		t.Fatalf("%d reloads with no change", n)
 	}
 	// A renewal: the first reload fails, the next tick succeeds, then no more.
-	if err := os.WriteFile(cert, []byte("renewed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	replaceFile(t, cert, "renewed")
 	waitUntil(t, func() bool { return count() >= 2 })
 	time.Sleep(60 * time.Millisecond)
 	if n := count(); n != 2 {
@@ -83,6 +81,21 @@ func TestWatchTLSCertificateStartsWithoutTheFile(t *testing.T) {
 	}, slog.New(slog.NewTextHandler(&logs, nil)))
 	if !strings.Contains(logs.String(), "cannot read the certificate yet") {
 		t.Fatalf("logs: %s", logs.String())
+	}
+}
+
+// replaceFile swaps in a new path at once, as the kubelet updates a
+// mounted Secret. os.WriteFile truncates and then writes, and a 10 ms tick
+// on a loaded runner read the empty file in between: two "changes" for one
+// renewal, so three reloads where the test wants two.
+func replaceFile(t *testing.T, path, content string) {
+	t.Helper()
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
 	}
 }
 

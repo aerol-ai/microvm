@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/hashicorp/raft"
 )
@@ -308,12 +309,13 @@ func TestDeadOwnerLoopFinishesADeletedNodesDelete(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
 	}
-	c, cleanup := newEvictFenceCluster(t, "srv-abandoned-loop")
+	c, cleanup := newEvictFenceClusterCfg(t, "srv-abandoned-loop", func(cfg *config.Config) {
+		cfg.ClusterDeadOwnerGrace = time.Millisecond
+	})
 	defer cleanup()
 	const owner = "wkr-half-deleted"
 	abandonedDeleting(t, c, "sb-left-deleting", owner)
 	denyNodeForTest(t, c, owner)
-	c.cfg.ClusterDeadOwnerGrace = time.Millisecond
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		c.reconcileDeadOwners(context.Background())

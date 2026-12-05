@@ -288,6 +288,7 @@ func newTestClusterFromConfig(t *testing.T, cfg config.Config) (*Cluster, func()
 	if err != nil {
 		t.Fatalf("cluster.New(%s): %v", nodeID, err)
 	}
+	guardClusterConfig(t, &c.cfg)
 	return c, func() {
 		testClusterMu.Lock()
 		defer testClusterMu.Unlock()

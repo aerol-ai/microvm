@@ -228,6 +228,7 @@ func TestRestartedSeedRejoinsAfterEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed New: %v", err)
 	}
+	guardClusterConfig(t, &seed.cfg)
 	waitForLeader(t, seed, 10*time.Second)
 	seedGossip := seed.gossip.ml.LocalNode().Address()
 
@@ -271,6 +272,7 @@ func TestRestartedSeedRejoinsAfterEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed restart: %v", err)
 	}
+	guardClusterConfig(t, &restarted.cfg)
 	defer func() {
 		testClusterMu.Lock()
 		_ = restarted.Close()
