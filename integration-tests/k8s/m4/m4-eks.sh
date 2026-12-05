@@ -50,7 +50,18 @@
 # up, nodes, build and install are what the rest needs: one that fails ends
 # the run (and `all` tears it down unless M4_KEEP=1). verify, n1, proof and
 # final are checks: a failure is a FAIL line in .state/<name>/m4.txt, its
-# diagnostics are saved, and the run goes on.
+# diagnostics are saved, and the run goes on. Once every step has run (for
+# `all`, once it is down) a FAIL line this run wrote makes it exit 7. A
+# NOT-PROVEN line (a proof check that ran but could not show what it is for
+# on EKS) does not.
+#
+# Exit codes: 0 no FAIL; 2 refused (a bad setting, the gate, an AWS CLI too
+# old for the leak check); 3 the estimate passed M4_CEILING; 5 stopped (the
+# cost limit), torn down; 6 down found something of the run left, could
+# not check (the leak check did not run), or a spend past the limit; 7 a
+# check FAILed; 129, 130, 143 a hangup, Ctrl-C or TERM. A run with both 6
+# and 7 exits 6. Only 7 is a verdict of a run that went to its end:
+# on_exit never tears down for it.
 #
 # Cost guards: up refuses when cost.py's worst case passes M4_CEILING. After
 # every step the spend so far and its projection go to .state/<name>/cost.log;
@@ -68,7 +79,7 @@
 # Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M4_CEILING (8),
 # M4_COST_LIMIT (5.5), M4_TTL_HOURS (4), M4_KEEP (0|1), M4_TEARDOWN_ON_EXIT
 # (0|1), HELM (a Helm 3.8+), M4_RUNTIME_CLASS (isolated-sandbox), M4_TYPES
-# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (16), M4_DISK_GIB (60),
+# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (60),
 # M4_N1_COLD (30), M4_N1_WARM (30), M4_N1_BURST (10), M4_N1_EXEC (20),
 # M4_N1_COLD_CPU (1), M4_N1_MEMORY_MB (512), M4_N1_PHASE_WAIT (1500),
 # M4_PROOF_MEMORY_MB (512), M4_GW_PORT (21420, the local end of the API's
@@ -97,7 +108,13 @@ esac
 # request or a flag as it is.
 class="${M4_RUNTIME_CLASS:-isolated-sandbox}"
 types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
-max_cpu="${M4_MAX_CPU:-16}"
+# The NodePool's CPU limit: five 4-CPU machines. N1 leaves pods that hold
+# machines (the bench pod until down, the open worker's parked pods for
+# their 15 minute idle time), and the proof then needs a machine with room
+# in each worker's zone. In run m4p-1205b, with 16, the four machines up
+# after N1 left no room for a new one in us-east-1b, and the create there
+# got no pod. 20 leaves room for one more machine.
+max_cpu="${M4_MAX_CPU:-20}"
 disk="${M4_DISK_GIB:-60}"
 ttl_h="${M4_TTL_HOURS:-4}"
 [[ "$class" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || bad "M4_RUNTIME_CLASS \"$class\" is not a RuntimeClass name"
@@ -164,6 +181,39 @@ m4_diag() {
   kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone > "$d/nodes.txt" 2>&1 || true
   kr get nodepools.karpenter.sh,nodeclaims.karpenter.sh -o wide > "$d/nodeclaims.txt" 2>&1 || true
   kr get runtimeclass -o yaml > "$d/runtimeclasses.yaml" 2>&1 || true
+}
+# record_machines <file>: what a create can wait on, with times: each
+# NodeClaim (a machine Auto Mode is making or made: when it was asked for,
+# launched, registered and ready), the nodes, and the sandbox namespace's
+# events, oldest first (FailedScheduling, Nominated, Pulling, Started...).
+# Kept after n1 and after proof, whether they passed or not: consolidation
+# removes an empty machine 5 minutes after its last pod, so the end of the
+# run no longer shows the machine a burst waited for (as in run
+# m4p-1205b). Masked: a providerID or an event can name the account.
+record_machines() {
+  [[ "$dry" == 1 ]] && return 0
+  ctx_ok || return 0
+  {
+    echo "== NodeClaims: name, created, then each condition's time (Launched, Registered, Initialized, Ready), node, type, zone"
+    kr get nodeclaims.karpenter.sh -o json | python3 -I -c '
+import json, sys
+for c in json.load(sys.stdin)["items"]:
+    m, s = c["metadata"], c.get("status", {})
+    when = {x["type"]: x.get("lastTransitionTime", "") for x in s.get("conditions", []) if x.get("status") == "True"}
+    lb = m.get("labels", {})
+    print(m["name"], "created=" + m["creationTimestamp"],
+          *(k + "=" + when.get(k, "-") for k in ("Launched", "Registered", "Initialized", "Ready")),
+          "node=" + (s.get("nodeName") or "-"), lb.get("node.kubernetes.io/instance-type", "-"),
+          lb.get("topology.kubernetes.io/zone", "-"), ("deleting=" + m["deletionTimestamp"]) if m.get("deletionTimestamp") else "")'
+    echo "== nodes"
+    kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone
+    echo "== events in $sns, oldest first"
+    kr -n "$sns" get events --sort-by=.lastTimestamp \
+      -o custom-columns=FIRST:.firstTimestamp,LAST:.lastTimestamp,TIME:.eventTime,COUNT:.count,REASON:.reason,OBJECT:.involvedObject.name,FROM:.source.component,MESSAGE:.message
+    echo "== events about NodeClaims"
+    kr get events -A --field-selector involvedObject.kind=NodeClaim --sort-by=.lastTimestamp \
+      -o custom-columns=LAST:.lastTimestamp,REASON:.reason,OBJECT:.involvedObject.name,MESSAGE:.message
+  } 2>&1 | masked > "$1" || true
 }
 workers_serving() {
   local n=0 p
@@ -488,16 +538,19 @@ step_n1() {
       say "n1: stopping phase $pname before the next one; what it timed is kept"
       bench_stop "$pname"
     fi
-    [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- cat "/tmp/n1-$pname.log" >> "$out/bench.log" 2>&1 || true
+    # Masked here too, not only by bench.sh: an event's message can name an
+    # image in the run's ECR, whose address starts with the account ID.
+    [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- cat "/tmp/n1-$pname.log" 2>&1 | masked >> "$out/bench.log" || true
   done
   for p in $(worker_pods); do [[ "$p" == "$open" ]] || api_uncordon "$p"; done
+  record_machines "$out/machines.txt"
   # Every phase must have at least half the creates (or exec round trips)
   # asked for, so a log that lost a phase, or a phase that mostly failed,
   # fails N1.
   local need="pm-cold=$ncold,pm-warm=$nwarm,pm-burst=${M4_N1_BURST:-10},pm-exec=${M4_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $need" >&2; return 0; }
   if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$need" > "$out/stats.txt" 2>&1; then
-    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:' "$out/stats.txt" | tr '\n' ';')"
+    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:|writes by aerolvm:|writes not counted:' "$out/stats.txt" | tr '\n' ';')"
   else
     result FAIL n1 "$(grep -E '^pm-|VERDICT|NO DATA' "$out/stats.txt" | tr '\n' ';')"
   fi
@@ -507,21 +560,52 @@ step_n1() {
 # this EKS cluster (its opt-in: this cluster's name, and the run's own
 # kubeconfig, whose context must be it). Its sandboxes run on gvisor, the
 # RuntimeClass values.yaml maps it to; each worker must report the quota
-# values.yaml gives it.
+# values.yaml gives it. A create may take 360 s, past values.yaml's
+# podMode.startTimeout (5m): one that waits for a machine then ends with
+# the worker's answer, which names what its pod waited for. Run m4p-1205b's
+# create in us-east-1b gave curl's 240 s limit and an empty answer.
 step_proof() {
   gate
-  local out="$sd/evidence/proof.txt" rc=0
+  local out="$sd/evidence/proof.txt" rc=0 l passes fails skips np ps
   local run=(env KUBECONFIG="$sd/kubeconfig" AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER="$name" AEROL_NAMESPACE="$ns"
     AEROL_PODCLUSTER_RUNTIME=gvisor AEROL_PODCLUSTER_MEMORY_MB="${M4_PROOF_MEMORY_MB:-512}"
-    AEROL_PODCLUSTER_PORT="${M4_PROOF_PORT:-21421}"
+    AEROL_PODCLUSTER_PORT="${M4_PROOF_PORT:-21421}" AEROL_PODCLUSTER_CREATE_TIMEOUT=360
     AEROL_PODCLUSTER_QUOTA="quota=true cpu_cores=4 memory_mb=8192 memory_floor=off disk_floor=off"
     bash "$K8S/podmode-cluster.sh")
   # A dry run prints the call where it can be seen, not into the evidence.
   [[ "$dry" == 1 ]] && { x "${run[@]}"; return 0; }
-  "${run[@]}" > "$out" 2>&1 || rc=$?
-  grep -E '^(PASS|FAIL) ' "$out" | sed 's/^/proof: /' >&2 || true
-  if [[ "$rc" == 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $(grep -c '^PASS ' "$out") steps passed"
-  else result FAIL proof "podmode-cluster.sh exited $rc: $(grep '^FAIL ' "$out" | head -3 | tr '\n' ' ')"; fi
+  # Masked as it is written, so its raw text never reaches the disk: a
+  # kubectl error in it (a Forbidden one names the IAM role, and with it
+  # the account) is part of the script's output. If the mask fails,
+  # nothing of it is kept.
+  { "${run[@]}" 2>&1 | masked > "$out"; ps=("${PIPESTATUS[@]}"); } || true
+  rc="${ps[0]}"
+  record_machines "$sd/evidence/proof-machines.txt"
+  if [[ "${ps[1]:-1}" != 0 ]]; then
+    : > "$out"
+    result FAIL proof "podmode-cluster.sh exited $rc, and its output could not be masked, so none of it is kept"
+    return 0
+  fi
+  # The proof always prints its steps. Nothing out of the mask (a perl that
+  # exits 0 but writes nothing) would read as "0 steps passed" and pass.
+  if [[ ! -s "$out" ]]; then
+    result FAIL proof "podmode-cluster.sh exited $rc, and nothing came out of the mask, so there is nothing to check"
+    return 0
+  fi
+  grep -E '^(PASS|FAIL|SKIP|NOT PROVEN) ' "$out" | sed 's/^/proof: /' >&2 || true
+  # One result line for each FAIL and each NOT PROVEN, so none hides
+  # another; then the counts, SKIPs too. NOT PROVEN lines do not fail the
+  # run. A SKIP is only ever behind a FAIL (podmode-cluster.sh's skip), so
+  # a SKIP in a run that exited 0 is a FAIL here as well. So is a run with
+  # no PASS at all: whatever it printed, no check was seen to pass.
+  while IFS= read -r l; do result FAIL proof "${l#FAIL }"; done < <(grep '^FAIL ' "$out")
+  while IFS= read -r l; do result NOT-PROVEN proof "${l#NOT PROVEN }"; done < <(grep '^NOT PROVEN ' "$out")
+  passes="$(grep -c '^PASS ' "$out" || true)"
+  fails="$(grep -c '^FAIL ' "$out" || true)"
+  skips="$(grep -c '^SKIP ' "$out" || true)"
+  np="$(grep -c '^NOT PROVEN ' "$out" || true)"
+  if [[ "$rc" == 0 && "$skips" == 0 && "$passes" -gt 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $passes steps passed, $skips skipped, $np not proven"
+  else result FAIL proof "podmode-cluster.sh exited $rc: $fails FAIL, $passes PASS, $skips SKIP, $np NOT PROVEN (each FAIL above; $out)"; fi
 }
 
 step_final() {
@@ -724,21 +808,29 @@ fi
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0
-# down_failed: down found something of the run left in AWS, or a spend
-# past the limit (step_down).
+# down_failed: down found something of the run left in AWS, could not
+# check (the leak check did not run), or a spend past the limit (step_down).
 down_failed=0
+# results_from: how many lines the results file had before this run. The
+# FAIL lines after them are this run's own; an earlier run of the name
+# wrote the rest, and they do not decide this run's exit.
+results_from=0
+if [[ -f "$sd/m4.txt" ]]; then results_from="$(wc -l < "$sd/m4.txt" | tr -d ' ')"; fi
+# verdict: set just before exit 7. A run that ends because a check FAILed
+# ran every step it was asked for: not a reason to tear it down.
+verdict=0
 # on_exit: whatever ends the script (a failed core step, the cost limit,
 # Ctrl-C, TERM, a closed terminal) tears the run down for `all` (and after
-# stop_run, or with M4_TEARDOWN_ON_EXIT=1), unless M4_KEEP=1. Only a cluster
-# this process made (made_here) or passed the gate for: never after a
-# refused estimate, so an older cluster that used the name is not taken
-# down.
+# stop_run, or with M4_TEARDOWN_ON_EXIT=1), unless M4_KEEP=1 or it is the
+# verdict exit (7). Only a cluster this process made (made_here) or passed
+# the gate for: never after a refused estimate, so an older cluster that
+# used the name is not taken down.
 on_exit() {
   local rc=$? teardown=0
   trap - EXIT
   trap '' INT TERM HUP
   if [[ "$rc" == 129 ]]; then exec > /dev/null 2>&1 < /dev/null || true; fi
-  if [[ "$rc" != 0 && ( "$run_all" == 1 || "$stop_teardown" == 1 || "${M4_TEARDOWN_ON_EXIT:-0}" == 1 ) &&
+  if [[ "$rc" != 0 && "$verdict" == 0 && ( "$run_all" == 1 || "$stop_teardown" == 1 || "${M4_TEARDOWN_ON_EXIT:-0}" == 1 ) &&
         "${M4_KEEP:-0}" != 1 && "$torn" == 0 && "$dry" != 1 && -f "$sd/terraform.tfstate" ]] &&
      [[ "$made_here" == 1 || ( "$refused" == 0 && "$gated" == 1 ) ]]; then
     teardown=1
@@ -781,3 +873,12 @@ done
 # A leak or an overspend that down found fails the run, after it is down
 # (torn=1, so on_exit does not tear it down again).
 [[ "$down_failed" == 0 ]] || { say "the run is down, but down found a problem (FAIL lines in $sd/m4.txt)"; exit 6; }
+# A check that FAILed fails the run too (exit 7), once every step asked
+# for has run and, for `all`, the run is down: the FAIL lines in m4.txt
+# say which. NOT-PROVEN lines do not. Only this run's lines count.
+fails="$(tail -n "+$((results_from + 1))" "$sd/m4.txt" 2>/dev/null | grep -c '^FAIL ' || true)"
+if [[ "${fails:-0}" != 0 ]]; then
+  verdict=1
+  say "$fails FAIL line(s) in $sd/m4.txt: the run fails (exit 7)"
+  exit 7
+fi
