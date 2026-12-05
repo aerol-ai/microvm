@@ -292,6 +292,8 @@ A sandbox can get its environment as a sealed env, sealed to a second KMS key of
 
 PCR19 is the disk key's value: it names the disk key, the role, the region and your issuer, which is how the guest that opens the env got its token. `DeriveSharedSecret` takes no encryption context, so this key cannot name the sandbox the way the disk key does. The sandbox's record does instead: the server releases a token only to a guest whose PCR16 shows the sealed env the sandbox was made with, and the guest checks that the sealed env names its own image, owner and program. PCR20 matters even more here than on the disk key: without it, the program in any sandbox with your role could ask for another sandbox's env.
 
+Give the workers the env key in two settings: `SB_CONFIDENTIAL_ENV_KEY_ARN`, its full ARN, and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, its public key in base64 (the DER that KMS `GetPublicKey` returns). Set both on every server and ingress node too, with the same values. `GET /v1/confidential` tells a client which key to seal to, and the node that gets the call answers it from its own settings: the call is never forwarded. With the Helm chart, put both in `worker.extraEnv`: like every `SB_CONFIDENTIAL_*` setting there, they reach the servers and gateways as well.
+
 ## Step 3: create the sandbox
 
 Create it on the `firecracker-nitro` runtime, with the image named by its digest and an identity that names your role. The create is refused with `409` before anything starts when:
