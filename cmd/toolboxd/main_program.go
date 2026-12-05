@@ -35,6 +35,9 @@ type mainProgramState struct {
 	signal    string
 	startedAt time.Time
 	endedAt   time.Time
+	// stopping is set once toolboxd has handled a stop signal
+	// (markStopping). No main program starts after that.
+	stopping bool
 }
 
 var mainProgram = &mainProgramState{state: mainProgramNone}
@@ -43,8 +46,28 @@ var mainProgram = &mainProgramState{state: mainProgramNone}
 var mainProgramClock = func() time.Time { return time.Now().UTC() }
 
 // lockForStart is held by startUserCommand across cmd.Start; started or
-// failedToStart releases it.
-func (m *mainProgramState) lockForStart() { m.mu.Lock() }
+// failedToStart releases it. Once toolboxd is stopping it reports false and
+// does not hold the lock: the stop signal was handled already, so a program
+// started now would never get it.
+func (m *mainProgramState) lockForStart() bool {
+	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// markStopping records that toolboxd is stopping and returns the pid to
+// forward the stop signal to, or 0 when no main program runs. It takes the
+// start lock, so a start already past fork has recorded its pid by then,
+// and a start that comes later does not run (lockForStart).
+func (m *mainProgramState) markStopping() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopping = true
+	return int(userCommandPID.Load())
+}
 
 func (m *mainProgramState) started(pid int) {
 	defer m.mu.Unlock()

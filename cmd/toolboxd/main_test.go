@@ -447,30 +447,41 @@ func TestMainUtilityErrorBranches(t *testing.T) {
 	})
 
 	t.Run("forward_shutdown_signals", func(t *testing.T) {
-		pidBefore := userCommandPID.Load()
-		t.Cleanup(func() { userCommandPID.Store(pidBefore) })
+		pidBefore, programBefore := userCommandPID.Load(), mainProgram
+		// The stop marks the main program as stopping; the tests after this
+		// one need a main program that can still start.
+		mainProgram = &mainProgramState{state: mainProgramNone}
+		t.Cleanup(func() { userCommandPID.Store(pidBefore); mainProgram = programBefore })
 		userCommandPID.Store(999999)
 
 		srv := &http.Server{}
-		done := make(chan struct{})
-		go func() {
-			forwardShutdownSignals(logger, srv)
-			close(done)
-		}()
-
-		time.Sleep(50 * time.Millisecond)
-		proc, err := os.FindProcess(os.Getpid())
-		if err != nil {
-			t.Fatalf("FindProcess: %v", err)
-		}
-		if err := proc.Signal(syscall.SIGTERM); err != nil {
-			t.Fatalf("Signal: %v", err)
+		shutDown := make(chan struct{})
+		srv.RegisterOnShutdown(func() { close(shutDown) })
+		// It catches the signals before it returns, so no wait is needed
+		// before the SIGTERM. Waiting for the shutdown (not for the call to
+		// return) keeps the handler's read of userCommandPID inside this
+		// subtest, before the cleanup puts the old value back.
+		forwardShutdownSignals(logger, srv)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("Kill: %v", err)
 		}
 
 		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("forwardShutdownSignals did not return")
+		case <-shutDown:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the SIGTERM did not shut the server down")
+		}
+
+		// A user command that comes after the stop does not start: the
+		// stop was handled already, so it would never get the signal.
+		userCommandPID.Store(0)
+		startUserCommand(logger, []string{"/bin/sh", "-c", "sleep 30"})
+		if pid := int(userCommandPID.Load()); pid != 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			t.Fatalf("user command started after the stop (pid %d)", pid)
+		}
+		if snap := mainProgram.snapshot(); snap["state"] != mainProgramNone {
+			t.Fatalf("main program after a refused start = %v, want none", snap)
 		}
 	})
 

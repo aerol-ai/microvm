@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,12 @@ type allowedPortsPush struct {
 }
 
 type recordingRuntime struct {
+	// mu guards what the runtime methods below record. The service calls
+	// them from more than one goroutine when a test drives it that way
+	// (two destroys at once, say). A test reads the records after those
+	// calls have returned, so it does not take mu.
+	mu sync.Mutex
+
 	createCalls      int
 	createState      *models.SandboxRuntimeState
 	createErr        error
@@ -79,6 +86,8 @@ type leaderCluster struct {
 func (c *leaderCluster) Leader() string { return c.leader }
 
 func (r *recordingRuntime) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.createCalls++
 	r.lastCreateHostCapable = hostCapable(ctx)
 	r.lastCreateReq = req
@@ -104,6 +113,8 @@ func (r *recordingRuntime) Create(ctx context.Context, req models.CreateSandboxR
 }
 
 func (r *recordingRuntime) Start(_ context.Context, containerRef string) (*models.SandboxRuntimeState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.startRefs = append(r.startRefs, containerRef)
 	if r.startErr != nil {
 		return nil, r.startErr
@@ -116,11 +127,15 @@ func (r *recordingRuntime) Start(_ context.Context, containerRef string) (*model
 }
 
 func (r *recordingRuntime) Stop(_ context.Context, containerRef string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.stopRefs = append(r.stopRefs, containerRef)
 	return r.stopErr
 }
 
 func (r *recordingRuntime) Destroy(_ context.Context, sandbox *models.Sandbox) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if sandbox != nil {
 		r.destroyIDs = append(r.destroyIDs, sandbox.ID)
 		copied := *sandbox
@@ -170,11 +185,15 @@ func (r *recordingRuntime) RuntimeHealth(context.Context) string {
 }
 
 func (r *recordingRuntime) RemoveImage(_ context.Context, imageRef string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.removeImages = append(r.removeImages, imageRef)
 	return nil
 }
 
 func (r *recordingRuntime) PushAllowedPorts(_ context.Context, containerIP, toolboxToken string, ports []int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	copyPorts := append([]int(nil), ports...)
 	r.pushes = append(r.pushes, allowedPortsPush{containerIP: containerIP, token: toolboxToken, ports: copyPorts})
 	return nil
@@ -185,21 +204,29 @@ func (r *recordingRuntime) ClearNetworkRules(string) error { return nil }
 func (r *recordingRuntime) ApplyEgressPolicy(string, []string, []string) error { return nil }
 func (r *recordingRuntime) ClearEgressPolicy(string, []string, []string) error { return nil }
 func (r *recordingRuntime) ApplyNetworkBlockAll(containerIP string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.applyNetworkBlockAllCalls = append(r.applyNetworkBlockAllCalls, containerIP)
 	return nil
 }
 
 func (r *recordingRuntime) ApplyNetworkBlockIngress(containerIP string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.applyNetworkBlockIngresses = append(r.applyNetworkBlockIngresses, containerIP)
 	return nil
 }
 
 func (r *recordingRuntime) ClearNetworkBlockIngress(containerIP string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.clearNetworkBlockIngresses = append(r.clearNetworkBlockIngresses, containerIP)
 	return nil
 }
 
 func (r *recordingRuntime) ClearNetworkBlockEgress(containerIP string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.clearNetworkBlockEgresses = append(r.clearNetworkBlockEgresses, containerIP)
 	return nil
 }
