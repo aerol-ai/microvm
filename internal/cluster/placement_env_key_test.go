@@ -235,6 +235,13 @@ func TestSnapshotMoveSaysNoWorkerOpensTheEnvKey(t *testing.T) {
 		denied := map[string]bool{"wkr-set-apart": true}
 		c.fsm.deniedSet.Store(&denied)
 	}
+	// A server has the key but takes no sandboxes, so it does not count.
+	server := envKeyWorker("srv-a", envKeyFPA, 16)
+	server.Role = config.NodeRoleServer
+	// A worker whose heartbeat went stale is judged as unknown now, not
+	// by its last snapshot, which said key B: the key may have changed.
+	staleB := envKeyWorker("wkr-stale-b", envKeyFPB, 16)
+	staleB.CapacityStale = true
 	for _, tc := range []struct {
 		name    string
 		workers []Member
@@ -246,8 +253,10 @@ func TestSnapshotMoveSaysNoWorkerOpensTheEnvKey(t *testing.T) {
 		{"a dead worker with the key", []Member{dead, envKeyWorker("wkr-b", envKeyFPB, 16)}, true, nil},
 		{"a drained worker with the key", []Member{envKeyWorker("wkr-set-apart", envKeyFPA, 16)}, true, drain},
 		{"a denied worker with the key", []Member{envKeyWorker("wkr-set-apart", envKeyFPA, 16)}, true, deny},
+		{"a server with the key", []Member{server, envKeyWorker("wkr-b", envKeyFPB, 16)}, true, nil},
 		{"a full worker with the key", []Member{full, envKeyWorker("wkr-b", envKeyFPB, 16)}, false, nil},
 		{"a worker not heard from", []Member{stale, envKeyWorker("wkr-b", envKeyFPB, 16)}, false, nil},
+		{"a worker whose heartbeat went stale", []Member{staleB}, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := envKeyMoveCluster(append([]Member{source}, tc.workers...)...)
@@ -404,9 +413,15 @@ func envKeyMoveFleet(t *testing.T, name string) (c *Cluster, source *fakeSnapsho
 	self.Capacity = room
 	self.Capacity.ConfidentialEnvKey = envKeyFPA
 	setWorker = func(fp string) {
-		w := Member{NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}
-		w.Capacity.ConfidentialEnvKey = fp
+		// As in production, wkr-b's gossip member carries no capacity
+		// (gossip.go): its heartbeat, the capacity lease, is the only
+		// place its env key shows. A check that read the member before
+		// the heartbeat overlay would see no key at all.
+		w := Member{NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Arch: self.Arch, Version: self.Version}
 		seedGossipView(t, c, []Member{self, w})
+		beat := room
+		beat.ConfidentialEnvKey = fp
+		c.capacityLeases.set("wkr-b", beat, time.Now())
 	}
 
 	c.fsm.activeFV.Store(confidentialEnvFSMOpsVersion)
@@ -494,5 +509,38 @@ func TestEvacuateNodeWaitsForAWorkerWithTheEnvKey(t *testing.T) {
 		if !tc.deadline && (res.RemainingMovable != 1 || res.Remaining != 0 || res.Stopped != 0) {
 			t.Fatalf("%s: pass = %+v", tc.name, res)
 		}
+	}
+}
+
+// The move itself, fed as production feeds it: wkr-b's gossip member has
+// no capacity, and its env key shows only in its heartbeat. The pass
+// picks wkr-b, the fresh check reads wkr-b's heartbeat (not the bare
+// member, which reports no key), and sb-env moves there. Checking the
+// bare member would refuse every sealed-env move in a real cluster.
+func TestEvacuateNodeMovesASealedEnvSandboxToTheWorkerWithItsKey(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, source, worker, setWorker, cleanup := envKeyMoveFleet(t, "ldr-env-key-moves")
+	defer cleanup()
+	setWorker(envKeyFPA)
+	if m, ok := c.gossip.lookupMember("wkr-b"); !ok || hasCapacitySnapshot(m.Capacity) {
+		t.Fatalf("wkr-b's gossip member: found %v, capacity %+v; want one with no capacity", ok, m.Capacity)
+	}
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, ok := res.Failed["sb-env"]; ok {
+		t.Fatalf("sb-env not moved: %q (pass %+v)", why, res)
+	}
+	if moved := strings.Join(res.Moved, ","); !strings.Contains(moved, "sb-env") {
+		t.Fatalf("moved %q, want sb-env among them", moved)
+	}
+	if got := strings.Join(source.calls, "; "); !strings.Contains(got, "release sb-env for wkr-b") {
+		t.Fatalf("source calls %q, want sb-env released for wkr-b", got)
+	}
+	if got := strings.Join(worker.calls, "; "); !strings.Contains(got, "sb-env") {
+		t.Fatalf("wkr-b was not asked to take sb-env: %q", got)
 	}
 }
