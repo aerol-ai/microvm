@@ -19,11 +19,11 @@ import (
 //	grep -q 'rc=28' <<<"$out"; step "... $(date) ..." $? "$out"
 //
 // $? was date's exit, 0, and the step passed whatever grep said. Three
-// steps in podmode.sh and podmode-warm.sh did this. An echo, a local or a
-// plain assignment run between a check and its $? hides the check the
-// same way.
+// steps in podmode.sh and podmode-warm.sh did this, and three in
+// podmode-cluster.sh (fixed by #1612). An echo, a local or a plain
+// assignment run between a check and its $? hides the check the same way.
 //
-// podmode.sh and podmode-warm.sh now take the exit code first,
+// The three kind proofs now take the exit code first,
 // "<check>; step $? <name> [why]", so $? is read before anything in the
 // name runs and nothing can sit between the check and the read. The tests
 // below hold every shell script in the repo to the rule, and run the three
@@ -511,16 +511,6 @@ func stepStatusViolations(src string) []stepViolation {
 	return out
 }
 
-// stepStatusPending lists steps that still read $? the wrong way on main
-// and are fixed in an open change. Each is matched by its file and a piece
-// of the step's text. The three in podmode-cluster.sh are fixed by #1612.
-// Once it merges they match nothing, which is fine; remove them then.
-var stepStatusPending = []struct{ file, text string }{
-	{"integration-tests/k8s/podmode-cluster.sh", "cannot reach another worker's proxy"},
-	{"integration-tests/k8s/podmode-cluster.sh", "nor another worker's DNS port"},
-	{"integration-tests/k8s/podmode-cluster.sh", "drain: worker"},
-}
-
 // repoShellScripts returns every .sh file in the repo, relative to its
 // root. It skips dependency folders, build output and the .claude folder
 // (other worktrees live there).
@@ -560,7 +550,6 @@ func TestStepReadsItsChecksStatus(t *testing.T) {
 	if len(scripts) < 50 {
 		t.Fatalf("found %d shell scripts; this guard would pass having checked almost nothing", len(scripts))
 	}
-	used := make([]bool, len(stepStatusPending))
 	rcFirst := map[string]bool{}
 	for _, rel := range scripts {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
@@ -568,25 +557,14 @@ func TestStepReadsItsChecksStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 		rcFirst[rel] = rcFirstStep.Match(raw)
-	next:
 		for _, v := range stepStatusViolations(string(raw)) {
-			for i, p := range stepStatusPending {
-				if rel == p.file && strings.Contains(v.cmd, p.text) {
-					used[i] = true
-					continue next
-				}
-			}
 			t.Errorf("%s:%d: %s\n\t%s", rel, v.line, v.why, v.cmd)
 		}
 	}
-	for i, p := range stepStatusPending {
-		if !used[i] {
-			t.Logf("%s: %q is fixed; remove it from stepStatusPending", p.file, p.text)
-		}
-	}
-	// The step order is what the rule holds these two to; if the helper
-	// moved or changed shape, the step checks above silently stopped.
-	for _, rel := range []string{"integration-tests/k8s/podmode.sh", "integration-tests/k8s/podmode-warm.sh"} {
+	// The step order is what the rule holds the kind proofs to; if a
+	// helper moved or changed shape, the step checks above silently
+	// stopped for that script.
+	for _, rel := range []string{"integration-tests/k8s/podmode.sh", "integration-tests/k8s/podmode-warm.sh", "integration-tests/k8s/podmode-cluster.sh"} {
 		if !rcFirst[rel] {
 			t.Errorf("%s: no step() that takes the exit code first; the step checks did not run on it", rel)
 		}

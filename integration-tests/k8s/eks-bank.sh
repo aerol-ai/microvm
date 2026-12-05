@@ -1400,6 +1400,9 @@ run_check() {
     set -e
     trap check_exit EXIT
     trap 'exit 143' TERM
+    # bash 3.2 (macOS) ignores SIGINT in this background subshell, trap or
+    # not: there a Ctrl-C ends the run only, and on_exit's TERM (stop_check)
+    # starts the undo.
     trap 'exit 130' INT
     "$@"
   ) &
