@@ -184,7 +184,8 @@ var (
 	// decommissionMoves counts each pass's outcome per sandbox it tried:
 	// moved; failed (a failed move or pick, with refused or given_up added
 	// when it no longer moves); not_moved (a KMS sandbox only workers with
-	// another key could take, before the deadline). The
+	// another key could take, or a sealed-env sandbox no worker opens,
+	// before the deadline). The
 	// AerolVMDecommissionMovesFailing alert reads failed only.
 	decommissionMoves = expvar.NewMap("aerolvm_cluster_decommission_moves_total")
 )
@@ -611,6 +612,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		counted := "failed"
 		var refused *moveRefusedError
 		var otherKeys *moveOtherKeysOnlyError
+		var noEnvKey *moveNoEnvKeyError
 		var noTarget *noTargetError
 		switch {
 		case errors.As(o.err, &refused):
@@ -642,6 +644,11 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			// only "failed").
 			counted = "not_moved"
 			notMoved(id, otherKeys.Error())
+		case errors.As(o.err, &noEnvKey):
+			// The same for a sealed-env sandbox no worker opens: it waits
+			// for a worker with its env key (moveNoEnvKeyError).
+			counted = "not_moved"
+			notMoved(id, noEnvKey.Error())
 		case errors.As(o.err, &noTarget):
 			// Before the deadline, a sandbox no worker can take now: its
 			// pick released nothing, so it is said as not moved, and the

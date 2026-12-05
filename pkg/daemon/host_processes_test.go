@@ -201,8 +201,23 @@ func TestSealedEnvHost(t *testing.T) {
 		if tc.edit != nil {
 			tc.edit(&cfg)
 		}
-		if got := sealedEnvHost(cfg, tc.guests); got != tc.want {
+		got, envKey := sealedEnvHost(cfg, tc.guests)
+		if got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+		// The fingerprint of the env key, only on a node that opens one.
+		wantKey := ""
+		if tc.want {
+			wantKey = capacity.ConfidentialEnvKeyFingerprint("arn:aws:kms:eu-west-1:111122223333:key/env")
+		}
+		if envKey != wantKey {
+			t.Errorf("%s: env key %q, want %q", tc.name, envKey, wantKey)
+		}
+	}
+	// The setting is trimmed as the create's check reads it.
+	padded := keys
+	padded.ConfidentialEnvKeyARN = " " + keys.ConfidentialEnvKeyARN + "\n"
+	if _, envKey := sealedEnvHost(padded, true); envKey != capacity.ConfidentialEnvKeyFingerprint(keys.ConfidentialEnvKeyARN) {
+		t.Errorf("a padded setting: env key %q", envKey)
 	}
 }

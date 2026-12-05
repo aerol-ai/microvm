@@ -317,7 +317,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// A server records the Firecracker sandboxes it places here as
 	// confidential (internal/cluster fsm_confidential.go).
 	host.ConfidentialGuests, host.ConfidentialProfile, host.ConfidentialKMS = confidentialHost(cfg, advertised)
-	host.SealedEnv = sealedEnvHost(cfg, host.ConfidentialGuests)
+	host.SealedEnv, host.ConfidentialEnvKey = sealedEnvHost(cfg, host.ConfidentialGuests)
 	warnSwitchedOffRuntimes(logger, switchedOff)
 	host.Labels = hostLabels(cfg)
 	// Phase 5: the per-VMM RSS sampler is constructed up front when
@@ -2784,8 +2784,14 @@ func confidentialHost(cfg config.Config, advertised []string) (guests bool, prof
 }
 
 // sealedEnvHost reports whether this node's confidential guests open a
-// create's sealed env (confidential.OpensSealedEnv). Placement sends a
-// create with a sealed env only to such a node.
-func sealedEnvHost(cfg config.Config, guests bool) bool {
-	return guests && confidential.OpensSealedEnv(cfg.ConfidentialKMSKeyARN, cfg.ConfidentialEnvKeyARN, cfg.FirecrackerNitroProfile)
+// create's sealed env (confidential.OpensSealedEnv), and the fingerprint
+// of the env key they open it with. Placement sends a create with a
+// sealed env only to such a node, of its box's key.
+func sealedEnvHost(cfg config.Config, guests bool) (opens bool, envKey string) {
+	if !guests || !confidential.OpensSealedEnv(cfg.ConfidentialKMSKeyARN, cfg.ConfidentialEnvKeyARN, cfg.FirecrackerNitroProfile) {
+		return false, ""
+	}
+	// Trimmed as the create's check reads it (Service.checkSealedEnvKey):
+	// the box's header names the ARN exactly.
+	return true, capacity.ConfidentialEnvKeyFingerprint(strings.TrimSpace(cfg.ConfidentialEnvKeyARN))
 }

@@ -1130,6 +1130,8 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	// guests on a build that takes the field (no unknown-allow rule).
 	out.NeedsConfidential, out.ConfidentialProfile = req.ConfidentialPlacement()
 	out.NeedsSealedEnv = req.SealedEnvPlacement()
+	// And to a node with the env key its sealed env was sealed to.
+	out.SealedEnvKey = capacity.ConfidentialEnvKeyFingerprint(req.SealedEnvKeyARN())
 	if req.GPUs != nil {
 		want := req.GPUs.Count
 		if want <= 0 {

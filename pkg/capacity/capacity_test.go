@@ -1149,6 +1149,86 @@ func TestConfidentialKMSFingerprint(t *testing.T) {
 	}
 }
 
+// The env-key fingerprint tells placement where a sealed-env sandbox can
+// be created or moved. It is reported only by a node that opens sealed
+// env (confidential guests and SealedEnv), crosses the lease as
+// confidential_env_key, stays off the wire when empty, and a peer that
+// omits it (an older build) reads as none. A request names its key only
+// when it has one.
+func TestSnapshotCarriesConfidentialEnvKey(t *testing.T) {
+	fp := ConfidentialEnvKeyFingerprint("arn:aws:kms:us-east-1:111122223333:key/env1")
+	for _, tc := range []struct {
+		guests, sealed bool
+		want           string
+	}{
+		{true, true, fp},
+		{false, true, ""},
+		{true, false, ""},
+	} {
+		a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, ConfidentialGuests: tc.guests, ConfidentialProfile: "sealed", SealedEnv: tc.sealed,
+			ConfidentialEnvKey: fp}, Limits{}, fakeProbe{free: 100})
+		snap := a.Snapshot()
+		if snap.ConfidentialEnvKey != tc.want {
+			t.Fatalf("guests=%v sealed=%v: ConfidentialEnvKey = %q, want %q", tc.guests, tc.sealed, snap.ConfidentialEnvKey, tc.want)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(raw), `"confidential_env_key"`); got != (tc.want != "") {
+			t.Fatalf("guests=%v sealed=%v: confidential_env_key on the wire = %v: %s", tc.guests, tc.sealed, got, raw)
+		}
+		var back Snapshot
+		if err := json.Unmarshal(raw, &back); err != nil || back.ConfidentialEnvKey != tc.want {
+			t.Fatalf("round trip = %q, %v", back.ConfidentialEnvKey, err)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2,"confidential_guests":true,"confidential_profile":"sealed","sealed_env":true}`), &old); err != nil || old.ConfidentialEnvKey != "" || !old.SealedEnv {
+		t.Fatalf("a peer that omits the field must read as no fingerprint: %+v, %v", old, err)
+	}
+	if raw, _ := json.Marshal(Request{}); strings.Contains(string(raw), `"SealedEnvKey"`) {
+		t.Fatalf("a plain request carries the env key field: %s", raw)
+	}
+	var req Request
+	if err := json.Unmarshal([]byte(`{"NeedsSealedEnv":true,"SealedEnvKey":"`+fp+`"}`), &req); err != nil || req.SealedEnvKey != fp {
+		t.Fatalf("the agent RPC's request = %+v, %v", req, err)
+	}
+}
+
+// The env-key fingerprint is the same for the same ARN and differs for
+// another; it is tagged, in a fixed format, never the KMS fingerprint of
+// the same ARN, and says nothing without an ARN.
+func TestConfidentialEnvKeyFingerprint(t *testing.T) {
+	const arn = "arn:aws:kms:us-east-1:111122223333:key/env1"
+	fp := ConfidentialEnvKeyFingerprint(arn)
+	if len(fp) != 64 || strings.Trim(fp, "0123456789abcdef") != "" {
+		t.Fatalf("fingerprint %q is not hex SHA-256", fp)
+	}
+	if again := ConfidentialEnvKeyFingerprint(arn); again != fp {
+		t.Fatalf("not stable: %q, %q", fp, again)
+	}
+	if got := ConfidentialEnvKeyFingerprint(arn + "x"); got == fp || got == "" {
+		t.Fatalf("another key: %q", got)
+	}
+	if got := ConfidentialKMSFingerprint(arn, ""); got == fp {
+		t.Fatal("the env key's fingerprint is the KMS fingerprint of the same ARN")
+	}
+	bare := sha256.Sum256([]byte(arn))
+	if fp == hex.EncodeToString(bare[:]) {
+		t.Fatal("the fingerprint is a bare hash of the ARN")
+	}
+	// The exact format, worked out apart from this code: SHA-256 of
+	// "aerolvm-env-key-v1|43:<arn>". Every node computes it the same way,
+	// so a change here is a change of the format's version.
+	if want := "2b79665b8c43ab0af3915ea2fbd0dabd3c2b9ff78422ce47f750277118089efc"; fp != want {
+		t.Fatalf("fingerprint %q, want %q", fp, want)
+	}
+	if got := ConfidentialEnvKeyFingerprint(""); got != "" {
+		t.Fatalf("no ARN: %q", got)
+	}
+}
+
 // A cluster server or gateway has room on paper but turns every create
 // away: it publishes can_admit 0, so SandboxdNoAdmitWorkers, which sums the
 // gauge over every node, sees only the workers (issue #1343). Its snapshot

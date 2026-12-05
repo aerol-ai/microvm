@@ -464,6 +464,22 @@ still fails at the deadline, the sandbox is stopped instead of moved.
 - No room: add room (see [AerolVMHeadroomLow](#aerolvmheadroomlow)).
 - An image that cannot be pulled: fix the registry or the image.
 
+**Not counted by this alert.** Two kinds of confidential sandbox wait for
+a worker with the right key instead of failing: a sandbox that only
+workers with another KMS key could take, and a sandbox with a sealed env
+that no worker's env key opens. Each pass says `not moved` for them and
+looks again. They count as `not_moved`, not `failed`, so this alert stays
+quiet. But at the deadline they still stop.
+
+- During a decommission, watch
+  `aerolvm_cluster_decommission_moves_total{key="not_moved"}` (the
+  "Decommission moves" panel on the Kubernetes overview dashboard) and
+  `aerolvm describe node <name>` for the sandboxes still on the node.
+- If `not_moved` keeps growing pass after pass, give a worker the key
+  those sandboxes need (the same `SB_CONFIDENTIAL_KMS_KEY_ARN`, or the env
+  key their env was sealed to), or recreate them with their env sealed to
+  the key the workers have.
+
 ## AerolVMCertSignerDenied
 
 **What it means.** The servers refused a node's request to join, for a
