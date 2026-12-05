@@ -2,10 +2,14 @@
 """cost.py: what an M2 spike run (spa.sh, spb.sh) costs, before it starts.
 
     python3 -I cost.py --ceiling 10 --leg <name>:<type>:<planned min>:<ttl min>:<disk GB> ...
+                       [--fixed <name>:<dollars> ...]
 
 Planned is the run as expected. Worst is every machine running until it
 powers itself off (its ttl) plus 10 minutes to end. Each machine also pays
-one public IPv4 address and its gp3 disk. Makes nothing and calls nothing.
+one public IPv4 address and its gp3 disk. A --fixed row is a cost that
+does not depend on the machines' time (the KMS key's at most $0.25: AWS
+keeps a key 7 days before it deletes it); it counts in planned and worst.
+Makes nothing and calls nothing.
 
 Prices are on-demand, us-east-1, per hour. m7i.xlarge and c5.metal are from
 AWS's price list on 2026-11-24 (k8s/m1/cost.py). The m8i prices are list
@@ -52,14 +56,27 @@ def parse_leg(text):
     return name, itype, planned, ttl, disk
 
 
+def parse_fixed(text):
+    name, sep, usd = text.rpartition(":")
+    try:
+        v = float(usd)
+    except ValueError:
+        v = -1.0
+    if not sep or not name or not v >= 0:
+        raise ValueError("fixed %r: want name:dollars" % text)
+    return name, v
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--leg", action="append", default=[], required=True)
+    ap.add_argument("--fixed", action="append", default=[])
     ap.add_argument("--ceiling", type=float, required=True)
     ap.add_argument("--json")
     a = ap.parse_args(argv)
     try:
         legs = [parse_leg(x) for x in a.leg]
+        fixed = [parse_fixed(x) for x in a.fixed]
     except ValueError as e:
         print("cost.py: %s" % e)
         return 2
@@ -80,13 +97,17 @@ def main(argv=None):
     for r in rows:
         print("%-18s %-12s %9.4f %8g %8.2f %8g %8.2f" % (r["leg"], r["type"], r["hourly"], r["planned_min"],
                                                       r["planned"], r["worst_min"], r["worst"]))
-    planned = round(sum(r["planned"] for r in rows), 2)
-    worst = round(sum(r["worst"] for r in rows), 2)
-    print("COST planned $%.2f; worst $%.2f (every machine to its ttl, plus %d min to end); ceiling $%.2f"
-          % (planned, worst, END_MIN, a.ceiling))
+    for name, usd in fixed:
+        print("%-18s %-12s %9s %8s %8.2f %8s %8.2f" % (name, "fixed", "-", "-", usd, "-", usd))
+    extra = sum(usd for _, usd in fixed)
+    planned = round(sum(r["planned"] for r in rows) + extra, 2)
+    worst = round(sum(r["worst"] for r in rows) + extra, 2)
+    print("COST planned $%.2f; worst $%.2f (every machine to its ttl, plus %d min to end%s); ceiling $%.2f"
+          % (planned, worst, END_MIN, "".join("; %s $%.2f" % f for f in fixed), a.ceiling))
     if a.json:
         with open(a.json, "w") as fh:
-            json.dump({"legs": rows, "planned": planned, "worst": worst, "ceiling": a.ceiling}, fh)
+            json.dump({"legs": rows, "fixed": [{"name": n, "usd": u} for n, u in fixed], "planned": planned, "worst": worst,
+                       "ceiling": a.ceiling}, fh)
             fh.write("\n")
     if worst > a.ceiling:
         print("REFUSED: the worst case $%.2f passes the ceiling $%.2f" % (worst, a.ceiling))

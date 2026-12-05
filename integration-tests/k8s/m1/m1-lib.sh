@@ -1,5 +1,7 @@
 # m1-lib.sh: helpers for m1-eks.sh (the M1 EKS drill). Source it; it needs
-# name, sd, dry, sha and K8S (integration-tests/k8s) set first.
+# name, sd, dry, sha and K8S (integration-tests/k8s) set first. The M4 kit
+# (m4/m4-eks.sh) sources it too, with M1LIB_KIT=m4 (its log and result
+# files, its script's name in the keeper check) and M1LIB_GW_PORT set.
 # shellcheck shell=bash
 #
 # Every call that reaches AWS or the cluster goes through x (or k, hm), so a
@@ -13,7 +15,7 @@ ns=aerolvm-system
 workers=aerolvm-workers
 cname=aerolvm
 release=aerolvm
-gw_lport="${M1_GW_PORT:-21410}"
+gw_lport="${M1LIB_GW_PORT:-${M1_GW_PORT:-21410}}"
 DEBUG_IMAGE=public.ecr.aws/amazonlinux/amazonlinux:2023
 ALPINE=public.ecr.aws/docker/library/alpine:3.20
 # Not the warm pool's image: a gVisor sandbox that must move with its memory
@@ -21,11 +23,11 @@ ALPINE=public.ecr.aws/docker/library/alpine:3.20
 # carries the pool's park socket; live run m1d-2).
 BUSYBOX=public.ecr.aws/docker/library/busybox:1.36
 
-say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$sd/m1.log" >&2; }
-# result PASS|FAIL|SKIP|INFO <item> <detail>: one line in $sd/m1.txt.
+say() { echo "$(date -u +%H:%M:%S) $*" | tee -a "$sd/${M1LIB_KIT:-m1}.log" >&2; }
+# result PASS|FAIL|SKIP|INFO <item> <detail>: one line in $sd/m1.txt (m4.txt).
 result() {
   if [[ "$dry" == 1 ]]; then echo "dry-run: (a result line for $2; no verdict in a dry run)" >&2; return 0; fi
-  echo "$1 $2 $3" | tee -a "$sd/m1.txt" "$sd/m1.log"
+  echo "$1 $2 $3" | tee -a "$sd/${M1LIB_KIT:-m1}.txt" "$sd/${M1LIB_KIT:-m1}.log"
 }
 now() { date +%s; }
 
@@ -51,6 +53,7 @@ tfout() {
       zones) echo '["us-east-1a","us-east-1b"]' ;;
       region) echo us-east-1 ;;
       ecr_registry) echo "111122223333.dkr.ecr.us-east-1.amazonaws.com/$name" ;;
+      subnet_ids) echo '["subnet-dry-a","subnet-dry-b"]' ;;
       *) echo "dry-$1" ;;
     esac
     return 0
@@ -67,7 +70,7 @@ tfout() {
 # or another cluster's kubeconfig. gated says a gate passed in this run.
 refused=0
 gated=0
-refuse() { echo "m1-eks.sh: refusing to run: $*" >&2; refused=1; exit 2; }
+refuse() { echo "${M1LIB_KIT:-m1}-eks.sh: refusing to run: $*" >&2; refused=1; exit 2; }
 # bounded <seconds> <command...>: command with a time limit; its own exit
 # status (128 + n when signal n ended it), or 124 (timeout(1)'s) when the
 # limit ended it. macOS has no GNU timeout, and GNU timeout would put the
@@ -219,17 +222,71 @@ same_account() {
   [[ "$got" == "$want" ]] || refuse "this machine's AWS credentials (\"$got\") are not the account $name was made in"
 }
 
+# masked: stdin to stdout, with each 12-digit number (the form of an AWS
+# account ID) written as <account>. For command output that goes into the
+# run's log: a log is quoted in reports, and the account ID must not be.
+# Each line is written as it comes ($| = 1): into a file, perl would hold
+# up to about 8 KB, lost if the run is stopped (M4's proof.txt).
+masked() {
+  perl -pe 'BEGIN { $| = 1 } s/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
+}
+
+# run_leak_check <leak-check.sh> <args...>: runs the leak check (with x).
+# What it finds goes to stdout and $sd/leaks.txt; the check masks that
+# itself. What it says on stderr (why it could not run) goes to
+# $sd/leaks.err and to stderr, masked here: no such message carries AWS
+# text today, but a later one might. If the mask does not work (no perl, a
+# broken one, or nothing out of something), that text is never shown
+# unmasked: only the check's own line about perl, which holds no AWS text,
+# and a line that says the rest is held back. Returns the check's exit
+# code: 1, something is left; 2, it could not run.
+run_leak_check() {
+  local rc=0 raw="$sd/leaks.err.raw" out
+  x "$@" 2> "$raw" | tee "$sd/leaks.txt" || rc=$?
+  if out="$(masked < "$raw" 2>/dev/null)" && [[ -n "$out" || ! -s "$raw" ]]; then
+    { [[ -z "$out" ]] || printf '%s\n' "$out"; } > "$sd/leaks.err"
+  else
+    { grep -E '^leak-check: needs a working perl' "$raw" || true
+      echo "leak-check: what it said is held back: it could not be masked (perl does not work here)"; } > "$sd/leaks.err"
+  fi
+  rm -f "$raw"
+  cat "$sd/leaks.err" >&2
+  return "$rc"
+}
+# leak_not_run: the FAIL text for a leak check that could not run (exit
+# 2), with the first reason it gave in $sd/leaks.err (masked already).
+leak_not_run() {
+  local why
+  why="$(grep -m 1 '^leak-check: ' "$sd/leaks.err" | cut -c1-200)" || true
+  why="${why#leak-check: }"
+  why="${why%; nothing was checked}"
+  echo "the leak check could not run: ${why:-it gave no reason}; nothing was checked"
+}
+
 # wait_until <seconds> <what> <cmd...>: polls every 5 s. A dry run waits not.
+# Each try's output and errors go to a file, not to /dev/null. On a time-out
+# the log gets the last try's exit status and last lines, masked: a check
+# that failed with no word for 8 minutes left nothing that said why (live
+# run m4p-1205a). The command still runs in this shell, as before. Each
+# line is masked before it is cut to 300 characters: an account ID cut in
+# two is too short for the mask, and its first digits would show.
 wait_until() {
-  local limit="$1" what="$2" end
+  local limit="$1" what="$2" end out rc=""
   shift 2
   [[ "$dry" == 1 ]] && { echo "dry-run: (wait up to ${limit}s) $what" >&2; return 0; }
+  out="$(mktemp "$sd/.wait.XXXXXX")" || return 1
   end=$(( $(now) + limit ))
   while (( $(now) < end )); do
-    "$@" >/dev/null 2>&1 && return 0
+    "$@" >"$out" 2>&1 && { rm -f "$out"; return 0; }
+    rc=$?
     sleep 5
   done
   say "timed out after ${limit}s: $what"
+  if [[ -n "$rc" ]]; then
+    say "  last try: exit status $rc"
+    tail -n 10 "$out" | masked | cut -c1-300 | while IFS= read -r l; do say "  last try: $l"; done || true
+  fi
+  rm -f "$out"
   return 1
 }
 
@@ -279,7 +336,7 @@ gw_keeper_stop() {
   # port-forward on this run's port with this run's kubeconfig. A pid the
   # system has given to another process since is left alone. The files are
   # emptied once read.
-  if [[ -n "$k" ]] && pid_runs "$k" "m1-eks.sh $name "; then kill "$k" 2>/dev/null || true; fi
+  if [[ -n "$k" ]] && pid_runs "$k" "${M1LIB_KIT:-m1}-eks.sh $name "; then kill "$k" 2>/dev/null || true; fi
   if [[ -n "$f" ]] && pid_runs "$f" "port-forward svc/aerolvm-gateway $gw_lport:21212" && pid_runs "$f" "$sd/kubeconfig"; then
     kill "$f" 2>/dev/null || true
   fi

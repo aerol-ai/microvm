@@ -134,6 +134,26 @@ subjects:
   - kind: ServiceAccount
     name: {{ $sa }}
     namespace: {{ $workerNS }}
+{{- with $p.egressOperatorFile }}
+---
+# The egress operator file (SB_EGRESS_OPERATOR_FILE): the private network's
+# internal zone (with pod_mode: true, sandbox pods may reach it), the
+# default policy, the ceiling, the deny list, org profiles, an upstream
+# proxy. sandboxd and the egress gateway both mount it, next to the worker,
+# and read a change again within about a minute (the kubelet's ConfigMap
+# sync, then their 10-second poll). A file that does not validate refuses
+# every create until it is fixed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "aerolvm.podEgressOperatorConfigMap" $ }}
+  namespace: {{ $workerNS }}
+  labels:
+    {{- include "aerolvm.labels" $ | nindent 4 }}
+data:
+  operator.yaml: |
+    {{- toYaml . | nindent 4 }}
+{{- end }}
 {{- if $p.issuerDiscovery }}
 ---
 # A sandbox pod proves who it is with a token the kubelet projects into it;

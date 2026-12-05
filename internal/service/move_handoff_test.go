@@ -74,6 +74,10 @@ func (c *handoffMoveCluster) AbortMoveHandoff(_ context.Context, _, _ string) er
 // after aborting the move's handoff, so the import's late swap is refused
 // and the target never starts its copy: one executor. In the other order
 // the swap lands first, and the source leaves its copy stopped.
+//
+// The fence lapses by hand, after the import: a short real fence could
+// lapse before the import pulls the bundle on a busy machine, and the
+// source refuses the pull once its fence is gone.
 func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 	for _, swapFirst := range []bool{false, true} {
 		name := "fence lapses first"
@@ -87,7 +91,6 @@ func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			src, srcRT, srcC := moveWorker(t, "worker-a", cipher)
-			src.moveTimings.fenceTTL = 40 * time.Millisecond
 			dst, dstRT, dstC := moveWorker(t, "worker-b", cipher)
 			ledger := &handoffLedger{}
 			src.AttachCluster(&handoffMoveCluster{moveStubCluster: srcC, ledger: ledger})
@@ -101,7 +104,7 @@ func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 			dstC.srv = srv
 
 			ledger.begin("tok-1", "worker-a") // the leader, before its release
-			if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
 				t.Fatal(got)
 			}
 			if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
@@ -120,7 +123,7 @@ func TestSlowSnapshotMoveCannotOutliveTheSourceFence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			time.Sleep(60 * time.Millisecond) // the fence lapses; the import's swap has not come
+			src.moves.set("sb-vm", time.Now().Add(-time.Second), "") // the fence lapses; the import's swap has not come
 			if swapFirst {
 				leaderSwap()
 			}
@@ -231,7 +234,7 @@ func TestProveMoveAbortedAbortsTheHandoff(t *testing.T) {
 func TestCheckpointMoveSurvivesATargetAgentRestart(t *testing.T) {
 	ctx := context.Background()
 	src, dst, _, dstRT, dstC := gvisorMovePair(t)
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 		t.Fatal(got)
 	}
 	if err := dst.ImportMove(ctx, "sb-g", "worker-a", gvisorRecreate(dstC)); err != nil {
@@ -277,7 +280,7 @@ func TestResumeMovedInAtAgentStart(t *testing.T) {
 
 	t.Run("moved here: started", func(t *testing.T) {
 		src, dst, _, _, dstC := gvisorMovePair(t)
-		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 			t.Fatal(got)
 		}
 		if err := dst.ImportMove(ctx, "sb-g", "worker-a", gvisorRecreate(dstC)); err != nil {
@@ -295,7 +298,7 @@ func TestResumeMovedInAtAgentStart(t *testing.T) {
 	})
 	t.Run("never moved: dropped when its time is up", func(t *testing.T) {
 		src, dst, _, dstRT, dstC := gvisorMovePair(t)
-		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 			t.Fatal(got)
 		}
 		if err := dst.ImportMove(ctx, "sb-g", "worker-a", gvisorRecreate(dstC)); err != nil {
@@ -329,7 +332,7 @@ func TestResumeMovedInAtAgentStart(t *testing.T) {
 		srv := serveBundles(src, "worker-b")
 		defer srv.Close()
 		dstC.srv = srv
-		if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
 			t.Fatal(got)
 		}
 		if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
@@ -347,7 +350,7 @@ func TestResumeMovedInAtAgentStart(t *testing.T) {
 	})
 	t.Run("an unanswered read: checked again", func(t *testing.T) {
 		src, dst, _, _, dstC := gvisorMovePair(t)
-		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 			t.Fatal(got)
 		}
 		if err := dst.ImportMove(ctx, "sb-g", "worker-a", gvisorRecreate(dstC)); err != nil {
@@ -417,7 +420,7 @@ func TestMovedInHeldReadsTheRow(t *testing.T) {
 	if svc.movedInHeld(started, now) {
 		t.Fatal("a started sandbox is held")
 	}
-	svc.movesIn.set("sb-run", now.Add(time.Minute))
+	svc.movesIn.set("sb-run", now.Add(time.Minute), "")
 	if !svc.movedInHeld(started, now) {
 		t.Fatal("this process's own hold is not honoured")
 	}
@@ -429,7 +432,7 @@ func TestMovedInHeldReadsTheRow(t *testing.T) {
 func TestMovedInRowEdges(t *testing.T) {
 	ctx := context.Background()
 	src, dst, _, dstRT, dstC := gvisorMovePair(t)
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 		t.Fatal(got)
 	}
 	if err := dst.ImportMove(ctx, "sb-g", "worker-a", gvisorRecreate(dstC)); err != nil {
@@ -522,7 +525,7 @@ func importedGvisor(t *testing.T, rc bool, tm moveTimings) (*Service, *fakeGviso
 	ctx := context.Background()
 	src, dst, _, dstRT, dstC := gvisorMovePair(t)
 	dst.moveTimings = tm
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 		t.Fatal(got)
 	}
 	var recreate *cluster.MoveRecreate
@@ -554,7 +557,7 @@ func importedFirecracker(t *testing.T, tm moveTimings) (*Service, *fakeMoverRunt
 	srv := serveBundles(src, "worker-b")
 	t.Cleanup(srv.Close)
 	dstC.srv = srv
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
 		t.Fatal(got)
 	}
 	if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err != nil {
@@ -657,7 +660,7 @@ func TestMoveInChecksGenerations(t *testing.T) {
 func TestCheckMovedInOnceUnfinished(t *testing.T) {
 	ctx := context.Background()
 	step := func(svc *Service, id string) error {
-		return svc.checkMovedInOnce(ctx, moveInCheck{id: id})
+		return svc.checkMovedInOnce(ctx, &moveInCheck{id: id})
 	}
 
 	t.Run("a start that fails within the move's time", func(t *testing.T) {
@@ -728,7 +731,7 @@ func TestMoveInFailures(t *testing.T) {
 	released := func(t *testing.T) (*Service, *fakeGvisorMoveRuntime, *moveStubCluster) {
 		t.Helper()
 		src, dst, _, dstRT, dstC := gvisorMovePair(t)
-		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", ""); got != MoveReleased {
+		if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "", ""); got != MoveReleased {
 			t.Fatal(got)
 		}
 		return dst, dstRT, dstC
@@ -805,7 +808,7 @@ func TestResumeLapsedMoveRuntimeFailure(t *testing.T) {
 	if got := svc.ReleaseForMove(ctx, []string{"sb-rt"}, map[string]string{"sb-rt": "inc-now"}); got["sb-rt"] != MoveReleased {
 		t.Fatalf("release: %v", got)
 	}
-	svc.moves.set("sb-rt", time.Now().Add(-time.Second))
+	svc.moves.set("sb-rt", time.Now().Add(-time.Second), "")
 	if svc.resumeLapsedMove(ctx, "sb-rt") {
 		t.Fatal("reported a start the runtime refused")
 	}
@@ -832,7 +835,7 @@ func importedAgo(t *testing.T, svc *Service, id string, ago time.Duration) {
 func TestMoveInCheckGivesUp(t *testing.T) {
 	ctx := context.Background()
 	step := func(svc *Service, id string) error {
-		return svc.checkMovedInOnce(ctx, moveInCheck{id: id})
+		return svc.checkMovedInOnce(ctx, &moveInCheck{id: id})
 	}
 
 	t.Run("gVisor with no recreate inputs", func(t *testing.T) {
@@ -863,7 +866,9 @@ func TestMoveInCheckGivesUp(t *testing.T) {
 			t.Fatalf("a start that kept failing was not given up: %v", err)
 		}
 		sb, err := dst.store.Get(ctx, "sb-vm")
-		if err != nil || sb.Status != models.SandboxStatusError || sb.LastError == "" || sb.StatusReason != statusReasonMoveStartFailed || dstRT.imported == nil {
+		// Stopped, not in error: reconcile reaps a Firecracker row in
+		// error with no VM, disk and placement with it (start_failure.go).
+		if err != nil || sb.Status != models.SandboxStatusStopped || sb.LastError == "" || sb.StatusReason != statusReasonMoveStartFailed || dstRT.imported == nil {
 			t.Fatalf("the row left behind: %+v %v, %d bytes staged", sb, err, len(dstRT.imported))
 		}
 		dstRT.startErr = nil
@@ -933,7 +938,7 @@ func TestFirecrackerImportRowNotStored(t *testing.T) {
 	srv := serveBundles(src, "worker-b")
 	t.Cleanup(srv.Close)
 	dstC.srv = srv
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", ""); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-vm", "worker-b", "", ""); got != MoveReleased {
 		t.Fatal(got)
 	}
 	if err := dst.ImportMove(ctx, "sb-vm", "worker-a", nil); err == nil {
@@ -965,7 +970,7 @@ func (c *lifetimeCluster) AuthoritativePlacementsByIDs(_ context.Context, ids []
 func TestMoveInCheckDropsAnotherLifetime(t *testing.T) {
 	ctx := context.Background()
 	step := func(svc *Service, id string) error {
-		return svc.checkMovedInOnce(ctx, moveInCheck{id: id})
+		return svc.checkMovedInOnce(ctx, &moveInCheck{id: id})
 	}
 	t.Run("gVisor", func(t *testing.T) {
 		dst, dstRT, dstC := importedGvisor(t, true, moveTimings{})
@@ -1120,7 +1125,7 @@ func TestStartMovedChecksTheLifetime(t *testing.T) {
 		// under the lock, a new one.
 		pc := &placementCluster{moveStubCluster: &moveStubCluster{Noop: c.Noop, self: "worker-b", owner: "worker-b", srv: c.srv}, lifetimes: []string{"inc-1", "inc-new"}}
 		dst.AttachCluster(pc)
-		if err := dst.checkMovedInOnce(ctx, moveInCheck{id: "sb-vm"}); err == nil {
+		if err := dst.checkMovedInOnce(ctx, &moveInCheck{id: "sb-vm"}); err == nil {
 			t.Fatal("the check finished; it must look again")
 		}
 		if pc.reads != 2 {
@@ -1355,7 +1360,7 @@ func TestMoveInCheckRetriesAStartThatCouldNotCheck(t *testing.T) {
 	here := func(c *moveStubCluster) *moveStubCluster {
 		return &moveStubCluster{Noop: c.Noop, self: "worker-b", owner: "worker-b", srv: c.srv, spec: c.spec}
 	}
-	step := func(svc *Service, id string) error { return svc.checkMovedInOnce(ctx, moveInCheck{id: id}) }
+	step := func(svc *Service, id string) error { return svc.checkMovedInOnce(ctx, &moveInCheck{id: id}) }
 	t.Run("gVisor: the start's read fails", func(t *testing.T) {
 		dst, dstRT, dstC := importedGvisor(t, true, moveTimings{inFenceTTL: time.Minute})
 		importedAgo(t, dst, "sb-g", 90*time.Second) // the move's time is up

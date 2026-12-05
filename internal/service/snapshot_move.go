@@ -185,8 +185,9 @@ func (s *Service) loadMovedIn(ctx context.Context, id string) (rec movedInRecord
 }
 
 // awaitingMovedStart reports whether sb is a Firecracker row a move
-// imported here that has not started yet: stopped as moved in, or in error
-// after a start that failed (it keeps the reason).
+// imported here that has not started yet: stopped as moved in (a start
+// that failed leaves it so, start_failure.go), or in error, as an older
+// build left it after a start that failed (the reason is kept).
 func awaitingMovedStart(sb *models.Sandbox) bool {
 	return sb != nil && sb.StatusReason == statusReasonMovedIn &&
 		(sb.Status == models.SandboxStatusStopped || sb.Status == models.SandboxStatusError)
@@ -253,8 +254,10 @@ func (s *Service) snapshotMoverFor(sb *models.Sandbox) (snapshotMover, error) {
 
 // ReleaseForSnapshotMove stops and fences id, as ReleaseForMove does, and
 // names target as the only node that may pull its bundle. lifetime is the
-// incarnation the leader chose to move, as for ReleaseForMove (R10).
-func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime string) string {
+// incarnation the leader chose to move, as for ReleaseForMove (R10). token
+// is the move's handoff token: the fence keeps it, so only a resume for
+// this release ends it early (ResumeMove).
+func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token string) string {
 	id, target = strings.TrimSpace(id), strings.TrimSpace(target)
 	sb, err := s.store.Get(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -275,9 +278,10 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 		return moveErrorAnswer(ErrNotSnapshotMovable)
 	}
 	// Before the stop: a disk move the target would refuse for want of the
-	// server's record should not cost the sandbox a stop and a start.
+	// server's record should not cost the sandbox a stop and a start. Only
+	// the leader's "no record" is a refusal for good; the rest is retried.
 	if s.isConfidentialSandbox(sb) {
-		if err := s.confidentialMoveRefusal(id); err != nil {
+		if err := s.confidentialMoveRefusal(ctx, id); err != nil {
 			return moveErrorAnswer(err)
 		}
 	}
@@ -290,7 +294,7 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 		ctx = runtime.WithCheckpoint(ctx)
 	}
 	s.moveTargets.set(id, target)
-	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot)
+	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot, token)
 	if out != MoveReleased {
 		s.moveTargets.clear(id)
 	}
@@ -408,11 +412,21 @@ func readMoveRow(r io.Reader) (moveRow, error) {
 // when it fails.
 func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster.MoveRecreate) (err error) {
 	id, source = strings.TrimSpace(id), strings.TrimSpace(source)
+	var lifetime string
+	defer func() {
+		// The leader gets the error in its answer, but this node is where
+		// the refusal happened, and its own log said nothing of it. Only
+		// the ids and the error: never anything read from the bundle.
+		if err != nil && s.logger != nil {
+			s.logger.Warn("cluster: a sandbox moving here was not imported", "sandbox_id", id, "lifetime", lifetime, "source", source, "err", err)
+		}
+	}()
 	c := s.Cluster()
 	if c == nil {
 		return errors.New("snapshot moves need cluster mode")
 	}
 	p, ok := c.PlacementOf(id)
+	lifetime = strings.TrimSpace(p.IncarnationID)
 	if !ok || strings.TrimSpace(p.OwnerNodeID) != source {
 		return fmt.Errorf("import %s: the placement does not name %s", id, source)
 	}
@@ -431,7 +445,7 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 			return derr
 		}
 	}
-	s.movesIn.set(id, time.Now().Add(s.moveTimings.inFence()))
+	s.movesIn.set(id, time.Now().Add(s.moveTimings.inFence()), "")
 	placed := false
 	var mover snapshotMover
 	defer func() {
@@ -472,9 +486,11 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 		return fmt.Errorf("import %s: %w", id, err)
 	}
 	// Checked again here, not only on the source: this node's release is
-	// the one that must read the server's record.
+	// the one that must read the server's record. On a worker this also
+	// brings its copy of the signing feed up to date before the start, so
+	// that release goes to a server.
 	if s.isConfidentialSandbox(&row.Sandbox) {
-		if err := s.confidentialMoveRefusal(id); err != nil {
+		if err := s.confidentialMoveRefusal(ctx, id); err != nil {
 			return fmt.Errorf("import %s: %w", id, err)
 		}
 	}
@@ -808,7 +824,7 @@ func (s *Service) resumeMovedIn(ctx context.Context) {
 	now := time.Now()
 	for id, at := range pending {
 		if until := at.Add(s.moveTimings.inFence()); now.Before(until) {
-			s.movesIn.set(id, until)
+			s.movesIn.set(id, until, "")
 		}
 		s.armMovedInCheck(ctx, id, 0)
 	}
@@ -850,11 +866,17 @@ func (m *moveInChecks) done(id string, g uint64) {
 	}
 }
 
-// moveInCheck is one sandbox's move-in check: the sandbox, and the
-// generation it was armed as.
+// moveInCheck is one sandbox's move-in check: the sandbox, the generation
+// it was armed as, and the move's time as its first step read it.
 type moveInCheck struct {
 	id  string
 	gen uint64
+	// until is read once: a Firecracker import's time is read from its
+	// row's update time, which each failed start moves, so a deadline
+	// read again at every step never came and a start that kept failing
+	// was tried every retry for as long as the agent ran. A restart arms
+	// a new check, which reads it again: one more move's time at most.
+	until time.Time
 }
 
 // armMovedInCheck runs id's move-in check after d, in place of any before.
@@ -932,7 +954,7 @@ func (s *Service) checkMovedIn(ctx context.Context, ck moveInCheck) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, moveInCheckTimeout)
 	defer cancel()
-	if err := s.checkMovedInOnce(rctx, ck); err != nil {
+	if err := s.checkMovedInOnce(rctx, &ck); err != nil {
 		if s.logger != nil && !errors.Is(err, errMoveInWaiting) {
 			s.logger.Warn("cluster: a move taken in here is not finished; checking again", "sandbox_id", ck.id, "err", err)
 		}
@@ -950,15 +972,20 @@ var errMoveInWaiting = errors.New("the placement still names the move's source")
 // dropped, given up on, or no longer pending. It is bounded: a start that
 // can never work (a stored row that does not open, or one with no recreate
 // inputs, from a leader older than its target) is given up on at once, one
-// that keeps failing once the move's time is up, and a drop that keeps
-// failing once that time has passed again.
-func (s *Service) checkMovedInOnce(ctx context.Context, ck moveInCheck) error {
+// that keeps failing once the move's time is up (as the check's first step
+// read it, moveInCheck), and a drop that keeps failing once that time has
+// passed again.
+func (s *Service) checkMovedInOnce(ctx context.Context, ck *moveInCheck) error {
 	id := ck.id
 	st, err := s.movedInPending(ctx, id)
 	c := s.Cluster()
 	if err != nil || !st.pending || c == nil {
 		return err
 	}
+	if ck.until.IsZero() {
+		ck.until = st.until
+	}
+	st.until = ck.until
 	if st.unreadable {
 		return s.giveUpMovedIn(ctx, id, errors.New("its stored row does not open"))
 	}

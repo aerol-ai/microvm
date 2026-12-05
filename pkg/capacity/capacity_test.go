@@ -1,6 +1,8 @@
 package capacity
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1001,6 +1003,123 @@ func TestSnapshotCarriesConfidentialGuests(t *testing.T) {
 	var old Snapshot
 	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2}`), &old); err != nil || old.ConfidentialGuests {
 		t.Fatalf("a peer that omits the field must read as no confidential guests: %+v, %v", old, err)
+	}
+}
+
+// The profile says a node takes a create's confidential field: placement
+// sends such a create only to a node that reports one. A profile with no
+// confidential guests is not reported, and a peer that omits it (an older
+// build) reads as none.
+func TestSnapshotCarriesConfidentialProfile(t *testing.T) {
+	for _, tc := range []struct {
+		guests  bool
+		profile string
+		want    string
+	}{
+		{guests: true, profile: "sealed", want: "sealed"},
+		{guests: true, profile: "open", want: "open"},
+		{guests: false, profile: "sealed", want: ""},
+		{guests: true, profile: "", want: ""},
+	} {
+		a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, ConfidentialGuests: tc.guests, ConfidentialProfile: tc.profile}, Limits{}, fakeProbe{free: 100})
+		if got := a.Snapshot().ConfidentialProfile; got != tc.want {
+			t.Fatalf("guests=%v profile=%q: ConfidentialProfile = %q, want %q", tc.guests, tc.profile, got, tc.want)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2,"confidential_guests":true}`), &old); err != nil || old.ConfidentialProfile != "" {
+		t.Fatalf("a peer that omits the field must read as no profile: %+v, %v", old, err)
+	}
+	// The request's fields cross the agent RPC by these names, and an
+	// empty one stays off the wire.
+	raw, err := json.Marshal(Request{NeedsConfidential: true, ConfidentialProfile: "sealed"})
+	if err != nil || !strings.Contains(string(raw), `"NeedsConfidential":true`) || !strings.Contains(string(raw), `"ConfidentialProfile":"sealed"`) {
+		t.Fatalf("request JSON = %s, %v", raw, err)
+	}
+	// Named keys, not "Confidential": NeedsEgressGatewayIfConfidential is
+	// another field, always on the wire.
+	if raw, _ := json.Marshal(Request{}); strings.Contains(string(raw), `"NeedsConfidential"`) || strings.Contains(string(raw), `"ConfidentialProfile"`) {
+		t.Fatalf("a plain request carries the confidential fields: %s", raw)
+	}
+}
+
+// The KMS fingerprint tells a leader where a KMS sandbox's disk can move
+// (internal/cluster snapshotTargetFits). It is reported only with
+// confidential guests, as the profile is; it crosses the lease as
+// confidential_kms, stays off the wire when empty, and a peer that omits
+// it (an older build) reads as none.
+func TestSnapshotCarriesConfidentialKMS(t *testing.T) {
+	fp := ConfidentialKMSFingerprint("arn:aws:kms:us-east-1:111122223333:key/k1", "https://issuer.example.com")
+	for _, tc := range []struct {
+		guests bool
+		kms    string
+		want   string
+	}{
+		{guests: true, kms: fp, want: fp},
+		{guests: false, kms: fp, want: ""},
+		{guests: true, kms: "", want: ""},
+	} {
+		a := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, ConfidentialGuests: tc.guests, ConfidentialKMS: tc.kms}, Limits{}, fakeProbe{free: 100})
+		snap := a.Snapshot()
+		if snap.ConfidentialKMS != tc.want {
+			t.Fatalf("guests=%v: ConfidentialKMS = %q, want %q", tc.guests, snap.ConfidentialKMS, tc.want)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(raw), `"confidential_kms"`); got != (tc.want != "") {
+			t.Fatalf("guests=%v: confidential_kms on the wire = %v: %s", tc.guests, got, raw)
+		}
+		var back Snapshot
+		if err := json.Unmarshal(raw, &back); err != nil || back.ConfidentialKMS != tc.want {
+			t.Fatalf("guests=%v: round trip = %q, %v", tc.guests, back.ConfidentialKMS, err)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2,"confidential_guests":true,"confidential_profile":"sealed"}`), &old); err != nil || old.ConfidentialKMS != "" {
+		t.Fatalf("a peer that omits the field must read as no fingerprint: %+v, %v", old, err)
+	}
+}
+
+// The fingerprint is the same for the same key and issuer, and differs when
+// either does, even when the two values only split one string differently.
+// It is tagged and in a fixed format, and it says nothing without a key
+// ARN.
+func TestConfidentialKMSFingerprint(t *testing.T) {
+	const key, issuer = "arn:aws:kms:us-east-1:111122223333:key/k1", "https://issuer.example.com"
+	fp := ConfidentialKMSFingerprint(key, issuer)
+	if len(fp) != 64 || strings.Trim(fp, "0123456789abcdef") != "" {
+		t.Fatalf("fingerprint %q is not hex SHA-256", fp)
+	}
+	if again := ConfidentialKMSFingerprint(key, issuer); again != fp {
+		t.Fatalf("not stable: %q, %q", fp, again)
+	}
+	for _, tc := range []struct{ name, key, issuer string }{
+		{"another key", "arn:aws:kms:us-east-1:111122223333:key/k2", issuer},
+		{"another issuer", key, "https://other.example.com"},
+		{"no issuer", key, ""},
+		{"the split moves", key + "h", "ttps://issuer.example.com"},
+	} {
+		if got := ConfidentialKMSFingerprint(tc.key, tc.issuer); got == fp || got == "" {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+	}
+	if a, b := ConfidentialKMSFingerprint("ab", "c"), ConfidentialKMSFingerprint("a", "bc"); a == b {
+		t.Fatal("two pairs that join to one string share a fingerprint")
+	}
+	bare := sha256.Sum256([]byte(key + issuer))
+	if fp == hex.EncodeToString(bare[:]) {
+		t.Fatal("the fingerprint is a bare hash of the values")
+	}
+	// The exact format, worked out apart from this code: SHA-256 of
+	// "aerolvm-kms-v1|41:<key>|26:<issuer>". Every node computes it the
+	// same way, so a change here is a change of the format's version.
+	if want := "34838106d044502d2a469b4bb45f6edadd777e7cd4cb64d45f657c88367e5aa6"; fp != want {
+		t.Fatalf("fingerprint %q, want %q", fp, want)
+	}
+	if got := ConfidentialKMSFingerprint("", issuer); got != "" {
+		t.Fatalf("no key ARN: %q", got)
 	}
 }
 

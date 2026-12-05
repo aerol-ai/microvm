@@ -41,12 +41,14 @@ func isoRow(id, tenant string) *models.Sandbox {
 // TestAdoptSandboxesKeepsLiveIsolates: a started sandbox a surviving host
 // still holds is registered on that host, under its group key, and a
 // request reaches it without a reload; one no host holds is registered for
-// a reload; a host whose sandboxes are all gone is stopped.
+// a reload; a host whose sandboxes are all gone is stopped. A stopped
+// sandbox is registered, stopped, for a reload on its next start, and a
+// host that still holds it lets it go.
 func TestAdoptSandboxesKeepsLiveIsolates(t *testing.T) {
 	live := newFakeGroupHost()
 	empty := newFakeGroupHost()
 	sup := &adoptingSupervisor{groups: []AdoptedGroup{
-		{Key: "warm-1a-3", Host: live, Loaded: []string{"sb-1", "sb-2", "sb-gone", "sb-bad"}},
+		{Key: "warm-1a-3", Host: live, Loaded: []string{"sb-1", "sb-2", "sb-gone", "sb-bad", "sb-stopped"}},
 		{Key: "acme2", Host: empty, Loaded: []string{"sb-destroyed"}},
 	}}
 	d := New(Config{JailUID: 1000, JailGID: 1000, JailChrootBase: "/srv/jail"}, nil)
@@ -56,20 +58,23 @@ func TestAdoptSandboxesKeepsLiveIsolates(t *testing.T) {
 	bad.ModuleRef = "sha256:refused"
 	blocked := isoRow("sb-2", "acme")
 	blocked.NetworkBlockAll = true
+	stopped := isoRow("sb-stopped", "acme")
+	stopped.Status = models.SandboxStatusStopped
 	rows := []*models.Sandbox{
 		isoRow("sb-1", "acme"), blocked, bad,
 		isoRow("sb-fresh", "other"),
-		{ID: "sb-stopped", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusStopped},
+		stopped,
+		{ID: "sb-error", Runtime: models.RuntimeIsolate, Status: models.SandboxStatusError},
 		{ID: "sb-wasm", Runtime: models.RuntimeWasm, Status: models.SandboxStatusStarted},
 	}
 	report := d.AdoptSandboxes(context.Background(), rows)
-	if report.Groups != 1 || report.Adopted != 2 || report.Reloading != 2 {
+	if report.Groups != 1 || report.Adopted != 2 || report.Reloading != 2 || report.Stopped != 1 {
 		t.Fatalf("report = %+v", report)
 	}
 	if !empty.isStopped() || live.isStopped() {
 		t.Fatalf("stopped: live=%v empty=%v", live.isStopped(), empty.isStopped())
 	}
-	if live.loaded["sb-gone"] || live.loaded["sb-bad"] || !live.loaded["sb-1"] || !live.loaded["sb-2"] {
+	if live.loaded["sb-gone"] || live.loaded["sb-bad"] || live.loaded["sb-stopped"] || !live.loaded["sb-1"] || !live.loaded["sb-2"] {
 		t.Fatalf("live host holds %v", live.loaded)
 	}
 	d.groupsMu.Lock()
@@ -95,9 +100,9 @@ func TestAdoptSandboxesKeepsLiveIsolates(t *testing.T) {
 	if sup.spawns != 0 {
 		t.Fatalf("adopted sandbox spawned a new group (%d spawns)", sup.spawns)
 	}
-	// A sandbox no host kept is registered for a reload, and its next
-	// request spawns a fresh group.
-	if rec := d.byID["sb-fresh"]; rec == nil || !rec.needsReload || rec.state.Status != models.SandboxStatusStopped {
+	// A sandbox no host kept is registered for a reload, still started,
+	// and its next request spawns a fresh group.
+	if rec := d.byID["sb-fresh"]; rec == nil || !rec.needsReload || rec.state.Status != models.SandboxStatusStarted {
 		t.Fatalf("reload record = %+v", rec)
 	}
 	if resp, err := d.InvokeHTTP(context.Background(), "sb-fresh", req); err != nil {
@@ -108,8 +113,22 @@ func TestAdoptSandboxesKeepsLiveIsolates(t *testing.T) {
 	if sup.spawns != 1 {
 		t.Fatalf("reload spawns = %d, want 1", sup.spawns)
 	}
-	if _, ok := d.byID["sb-stopped"]; ok {
-		t.Fatal("a stopped row was registered")
+	// The stopped sandbox is kept, stopped, and its next start loads it
+	// on its group's host.
+	if rec := d.byID["sb-stopped"]; rec == nil || !rec.needsReload || rec.state.Status != models.SandboxStatusStopped {
+		t.Fatalf("stopped record = %+v", rec)
+	}
+	if state, err := d.Inspect(context.Background(), "sb-stopped"); err != nil || state == nil || state.Status != models.SandboxStatusStopped {
+		t.Fatalf("stopped sandbox inspect = %+v, %v", state, err)
+	}
+	if state, err := d.Start(context.Background(), "sb-stopped"); err != nil || state.Status != models.SandboxStatusStarted {
+		t.Fatalf("stopped sandbox start = %+v, %v", state, err)
+	}
+	if !live.loaded["sb-stopped"] || sup.spawns != 1 {
+		t.Fatalf("stopped sandbox not loaded on its group's host: loaded %v, spawns %d", live.loaded, sup.spawns)
+	}
+	if _, ok := d.byID["sb-error"]; ok {
+		t.Fatal("a row in error was registered")
 	}
 	if _, ok := d.byID["sb-wasm"]; ok {
 		t.Fatal("a WASM row was registered")

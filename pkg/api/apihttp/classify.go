@@ -235,6 +235,10 @@ func Classify(err error) Classification {
 	// without it, F13): the node's configuration again, logged once at boot.
 	case errors.Is(err, mounts.ErrMountsUnavailable):
 		return Classification{Status: http.StatusNotImplemented, Code: models.ErrorCodeMountsUnavailable, Message: err.Error()}
+	// An expose_port no link could serve (a pod-mode sandbox). It also
+	// matches ErrRuntimeNotImplemented, so it comes first to keep its code.
+	case errors.Is(err, service.ErrPodLinksUnsupported):
+		return Classification{Status: http.StatusNotImplemented, Code: models.ErrorCodeSandboxLinksUnavailable, Message: err.Error()}
 
 	// The node cannot keep IPv6 off its sandbox networks right now. The
 	// cause (a netlink error) is for the node's log, not the caller.
@@ -289,6 +293,13 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, service.ErrConfidentialRefused):
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused, Message: err.Error()}
+	// A confidential create no node can take: 409 with a code and no
+	// Retry-After, as for a placement rule; the message says what is
+	// missing.
+	case errors.Is(err, models.ErrConfidentialUnavailable):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialUnavailable, Message: truncate(err.Error())}
+	case errors.Is(err, models.ErrInvalidConfidential):
+		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error())}
 	case errors.Is(err, service.ErrEgressPolicyBusy):
 		return Classification{Status: http.StatusConflict, RetryAfter: 1, Message: err.Error()}
 	case errors.Is(err, service.ErrPublicTrafficDisabled):

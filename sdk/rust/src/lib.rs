@@ -7,6 +7,7 @@ mod types;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -49,7 +50,7 @@ pub use types::{
     AddCustomDomainOptions, AuditCoverage, AuditEvent, AuditOptions, AuditPage, BuildImageOptions,
     EgressInject, EgressProfile, EgressProfileList, EgressProfileOptions, EgressProfileRef, EgressRule,
     IdentityOptions, IdentityRole, IdentityRoleList, IdentityRoleOptions, ListIdentityRolesOptions,
-    SandboxIdentity,
+    SandboxIdentity, ConfidentialInfo, ConfidentialOptions, SandboxConfidential,
     ListEgressProfilesOptions, ListSnapshotsOptions, SnapshotList, NetworkLearned, NetworkLearnedEntry,
     NetworkPolicy, NetworkPolicyCheckOptions, NetworkPolicyCheckResult, NetworkPolicyOptions,
     BuildImagePushOptions, BuildImageResult,
@@ -155,6 +156,10 @@ pub enum Error {
     /// refused or ended the run, or the connection dropped. It carries what
     /// the run produced before that.
     CodeRun(CodeRunError),
+    /// A create asked for `confidential`, but the option did not reach a
+    /// server that knows it. Upgrade sandboxd first. See
+    /// [`ConfidentialUnsupportedError`].
+    ConfidentialUnsupported(ConfidentialUnsupportedError),
     WebSocket(WebSocketError),
     Http(http::Error),
     SerdeJson(serde_json::Error),
@@ -175,6 +180,7 @@ impl fmt::Display for Error {
             Error::Client(message) => write!(f, "API error: {}", message),
             Error::UnsupportedFeature(err) => write!(f, "{}", err),
             Error::CodeRun(err) => write!(f, "{}", err),
+            Error::ConfidentialUnsupported(err) => write!(f, "{}", err),
             Error::WebSocket(err) => write!(f, "WebSocket error: {}", err),
             Error::Http(err) => write!(f, "HTTP request build error: {}", err),
             Error::SerdeJson(err) => write!(f, "JSON error: {}", err),
@@ -209,6 +215,12 @@ impl Error {
     /// The server answered 503. See [`ApiError::is_capacity`].
     pub fn is_capacity(&self) -> bool {
         self.api_error().is_some_and(ApiError::is_capacity)
+    }
+
+    /// No node can run this confidential create now. See
+    /// [`ApiError::is_confidential_unavailable`].
+    pub fn is_confidential_unavailable(&self) -> bool {
+        self.api_error().is_some_and(ApiError::is_confidential_unavailable)
     }
 
     /// The call timed out: the server answered 408 or 504
@@ -297,6 +309,65 @@ impl fmt::Display for UnsupportedFeatureError {
 
 impl std::error::Error for UnsupportedFeatureError {}
 
+/// Returned as [`Error::ConfidentialUnsupported`]: a create asked for
+/// `confidential`, but the option did not reach a server that knows it.
+///
+/// Either the server has no `GET /v1/confidential`, so it would drop the
+/// option and make an ordinary sandbox; then the SDK does not send the
+/// create. Or the create came back as an ordinary sandbox: behind a load
+/// balancer the check can reach an upgraded server while the create
+/// reaches an older one. Then [`sandbox_id`](Self::sandbox_id) names that
+/// sandbox. The SDK deletes it; when the delete fails,
+/// [`delete_error`](Self::delete_error) says why, and you should delete it
+/// yourself.
+#[derive(Debug, Default)]
+pub struct ConfidentialUnsupportedError {
+    sandbox_id: String,
+    reason: String,
+    delete_error: Option<Box<Error>>,
+}
+
+impl ConfidentialUnsupportedError {
+    /// The sandbox a create made without `confidential`, or empty when the
+    /// create was not sent.
+    pub fn sandbox_id(&self) -> &str {
+        &self.sandbox_id
+    }
+
+    /// Why deleting that sandbox failed, or `None` when it was deleted (or
+    /// no sandbox was made).
+    pub fn delete_error(&self) -> Option<&Error> {
+        self.delete_error.as_deref()
+    }
+}
+
+impl fmt::Display for ConfidentialUnsupportedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "this server does not support confidential sandboxes; upgrade sandboxd before you ask for one"
+        )?;
+        if self.sandbox_id.is_empty() {
+            return Ok(());
+        }
+        write!(
+            f,
+            ": sandbox {} {}: a server or node on the way does not know the option. ",
+            self.sandbox_id, self.reason
+        )?;
+        match &self.delete_error {
+            None => write!(f, "It was deleted."),
+            Some(err) => write!(f, "Deleting it failed ({}); delete it yourself.", err),
+        }
+    }
+}
+
+impl std::error::Error for ConfidentialUnsupportedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.delete_error.as_deref().map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
+
 /// An HTTP error response from the AerolVM server, returned as
 /// [`Error::Api`].
 ///
@@ -383,6 +454,14 @@ impl ApiError {
     /// shedding load. The client has already retried it.
     pub fn is_capacity(&self) -> bool {
         self.status() == 503
+    }
+
+    /// HTTP 409 with code `"confidential_unavailable"`: a create with
+    /// `confidential` that no node can run now. None runs confidential
+    /// sandboxes, or none runs the profile asked for; the message says
+    /// which. [`ApiError::is_conflict`] is true for it too.
+    pub fn is_confidential_unavailable(&self) -> bool {
+        self.status() == 409 && self.code() == Some("confidential_unavailable")
     }
 
     /// HTTP 408 or 504: the server, or a proxy in front of it, gave up
@@ -808,6 +887,9 @@ pub struct Client {
     /// The cell each sandbox lives in, learned from 421 answers
     /// ([`CELL_ENDPOINT_HEADER`]). Clones share it.
     cells: Arc<CellRoutes>,
+    /// The server said yes to `GET /v1/confidential` once. Only a yes is
+    /// kept, so an upgraded server is asked again. Clones share it.
+    confidential_supported: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -1323,6 +1405,7 @@ impl Client {
             retry_config: config.retry.unwrap_or_default(),
             toolbox_features: Arc::default(),
             cells: Arc::default(),
+            confidential_supported: Arc::default(),
         })
     }
 
@@ -1336,7 +1419,10 @@ impl Client {
     /// this call. Either way it is sent unchanged on each of the call's
     /// automatic retries, so a create retried after a timeout gets back the
     /// sandbox the first attempt made instead of making a second one.
-    pub fn create(&self, opts: CreateOptions) -> Result<Sandbox, Error> {
+    pub fn create(&self, mut opts: CreateOptions) -> Result<Sandbox, Error> {
+        if opts.confidential.is_some() {
+            self.prepare_confidential_create(&mut opts)?;
+        }
         let key = opts
             .idempotency_key
             .as_deref()
@@ -1351,11 +1437,79 @@ impl Client {
             RetryPolicy::Idempotent,
             &[(IDEMPOTENCY_KEY_HEADER, key.as_str())],
         )?;
+        if let Some(asked) = &opts.confidential {
+            self.check_confidential_sandbox(asked, &raw.sandbox)?;
+        }
         Ok(Sandbox::new_with_ssh_private_key(
             self.clone(),
             raw.sandbox,
             raw.ssh_private_key,
         ))
+    }
+
+    /// Runs after a confidential create returns. Behind a load balancer,
+    /// the check before it can reach an upgraded server while the create
+    /// reaches an older one that drops the option and makes an ordinary
+    /// sandbox. Only the client can see that: the sandbox comes back
+    /// without `confidential`, or with another profile than the one asked
+    /// for. Then the sandbox is deleted (best effort) and the create fails
+    /// with [`Error::ConfidentialUnsupported`] naming it.
+    fn check_confidential_sandbox(&self, asked: &ConfidentialOptions, sandbox: &SandboxData) -> Result<(), Error> {
+        let want = asked.profile.as_deref().unwrap_or("").trim().to_lowercase();
+        let reason = match &sandbox.confidential {
+            None => "came back without confidential".to_string(),
+            Some(got) if !want.is_empty() && got.profile.trim().to_lowercase() != want => {
+                format!("came back with profile {:?}, not {:?}", got.profile, want)
+            }
+            Some(_) => return Ok(()),
+        };
+        let delete_error = match self.destroy(&sandbox.id) {
+            Ok(()) => None,
+            // A 404 means it is gone already, which is what the delete is for.
+            Err(err) if err.is_not_found() => None,
+            Err(err) => Some(Box::new(err)),
+        };
+        Err(Error::ConfidentialUnsupported(ConfidentialUnsupportedError {
+            sandbox_id: sandbox.id.clone(),
+            reason,
+            delete_error,
+        }))
+    }
+
+    /// Runs before a create with `confidential`. The first time, it asks
+    /// the server whether it knows the option: an older server ignores
+    /// unknown fields, so it would make an ordinary sandbox. A 404 stops the
+    /// create with [`Error::ConfidentialUnsupported`]; any other failure is
+    /// returned as it is. It also names the runtime when the caller did
+    /// not, so a node that drops the option still gets a create it can only
+    /// run on firecracker-nitro.
+    fn prepare_confidential_create(&self, opts: &mut CreateOptions) -> Result<(), Error> {
+        if !self.confidential_supported.load(Ordering::Acquire) {
+            match self.confidential_info() {
+                Ok(_) => self.confidential_supported.store(true, Ordering::Release),
+                Err(err) if err.is_not_found() => {
+                    return Err(Error::ConfidentialUnsupported(ConfidentialUnsupportedError::default()))
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if opts.runtime.as_deref().map_or(true, str::is_empty) {
+            opts.runtime = Some("firecracker-nitro".to_string());
+        }
+        Ok(())
+    }
+
+    /// Whether a create with `confidential` can be placed now
+    /// (`available`) and which profiles it can ask for. Any caller that can
+    /// read sandboxes may ask. It only reads, so a retry is safe, and it
+    /// never names a node. [`Client::create`] calls it by itself once,
+    /// before the first confidential create.
+    pub fn confidential_info(&self) -> Result<ConfidentialInfo, Error> {
+        self.do_json::<(), ConfidentialInfo>(
+            Method::GET,
+            &format!("{}/confidential", self.version_prefix()),
+            None,
+        )
     }
 
     pub fn build_image(&self, image: &Image) -> Result<String, Error> {
@@ -3808,6 +3962,7 @@ mod tests {
             tags: None,
             idempotency_key: None,
             identity: None,
+            confidential: None,
         }
     }
 
@@ -8669,5 +8824,297 @@ mod tests {
         let bare: FileEvent = serde_json::from_str(r#"{"type":"chmod"}"#).expect("event should parse");
         assert_eq!(bare.path, "");
         assert_eq!(bare.reason, None);
+    }
+
+    const CONFIDENTIAL_IMAGE: &str =
+        "python@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn confidential_sandbox_json(profile: Option<&str>) -> String {
+        let mut body = serde_json::json!({
+            "id": "sb-conf",
+            "image": CONFIDENTIAL_IMAGE,
+            "status": "started",
+            "public_url": "https://sb-conf.example.com",
+            "cpu": 1,
+            "memory_mb": 512,
+            "disk_gb": 10,
+            "os_user": "root",
+            "network_block_all": false,
+            "toolbox_enabled": true,
+            "exposed_ports": [],
+            "created_at": "2026-12-04T10:00:00Z",
+            "updated_at": "2026-12-04T10:00:00Z",
+            "last_active_at": "2026-12-04T10:00:00Z",
+            "runtime": "firecracker-nitro"
+        });
+        if let Some(profile) = profile {
+            body["confidential"] = serde_json::json!({ "profile": profile });
+        }
+        body.to_string()
+    }
+
+    /// The request line ("GET /v1/confidential") and the JSON body (Null
+    /// when there is none) of a raw request.
+    fn request_summary(raw: &str) -> (String, Value) {
+        let line = raw.lines().next().unwrap_or_default();
+        let line = line.rsplit_once(' ').map_or(line, |(head, _)| head).to_string();
+        let body = raw.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+        (line, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn confidential_options_on_the_wire() {
+        let body = |confidential| {
+            serde_json::to_value(CreateOptions {
+                image: "a".to_string(),
+                confidential,
+                ..Default::default()
+            })
+            .expect("options should serialize")
+        };
+        let sealed = Some(ConfidentialOptions { profile: Some("sealed".to_string()) });
+        assert_eq!(body(sealed)["confidential"], serde_json::json!({"profile": "sealed"}));
+        // An empty object asks for any profile, so it is still sent.
+        assert_eq!(body(Some(ConfidentialOptions::default()))["confidential"], serde_json::json!({}));
+        assert!(body(None).get("confidential").is_none());
+
+        let sandbox: SandboxData =
+            serde_json::from_str(&confidential_sandbox_json(Some("sealed"))).expect("sandbox should parse");
+        assert_eq!(sandbox.confidential, Some(SandboxConfidential { profile: "sealed".to_string() }));
+        let plain: SandboxData =
+            serde_json::from_str(&confidential_sandbox_json(None)).expect("sandbox should parse");
+        assert_eq!(plain.confidential, None);
+    }
+
+    #[test]
+    fn confidential_info_reads_the_route() {
+        let (url, _, requests) = spawn_recording_scripted_server(vec![
+            Reply::ok(r#"{"available":true,"profiles":["open","sealed"]}"#.to_string()),
+            Reply::ok(r#"{"available":false,"profiles":null}"#.to_string()),
+            Reply::ok("{}".to_string()),
+        ]);
+        let client = fast_retry_client(&url);
+        let want = [(true, vec!["open", "sealed"]), (false, vec![]), (false, vec![])];
+        for (available, profiles) in want {
+            let info = client.confidential_info().expect("info should load");
+            assert_eq!(info.available, available);
+            assert_eq!(info.profiles, profiles);
+        }
+        let requests = requests.lock().expect("requests lock");
+        assert!(requests.iter().all(|raw| request_summary(raw).0 == "GET /v1/confidential"));
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
+    fn confidential_create_checks_the_server_once() {
+        let (url, _, requests) = spawn_recording_scripted_server(vec![
+            Reply::ok(confidential_sandbox_json(None)),
+            Reply::ok(r#"{"available":true,"profiles":["sealed"]}"#.to_string()),
+            Reply::ok(confidential_sandbox_json(Some("sealed"))),
+            Reply::ok(confidential_sandbox_json(Some("sealed"))),
+        ]);
+        let client = fast_retry_client(&url);
+        let plain = client
+            .create(CreateOptions { image: "alpine".to_string(), ..Default::default() })
+            .expect("plain create should work");
+        assert_eq!(plain.data.confidential, None);
+        let sandbox = client
+            .create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                confidential: Some(ConfidentialOptions { profile: Some("sealed".to_string()) }),
+                ..Default::default()
+            })
+            .expect("confidential create should work");
+        assert_eq!(sandbox.data.confidential, Some(SandboxConfidential { profile: "sealed".to_string() }));
+        // A clone shares the yes, so it does not ask again.
+        client
+            .clone()
+            .create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                runtime: Some("firecracker-nitro".to_string()),
+                confidential: Some(ConfidentialOptions::default()),
+                ..Default::default()
+            })
+            .expect("second confidential create should work");
+
+        let seen: Vec<(String, Value)> =
+            requests.lock().expect("requests lock").iter().map(|raw| request_summary(raw)).collect();
+        let lines: Vec<&str> = seen.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(
+            lines,
+            ["POST /v1/sandboxes", "GET /v1/confidential", "POST /v1/sandboxes", "POST /v1/sandboxes"]
+        );
+        assert!(seen[0].1.get("confidential").is_none());
+        assert!(seen[0].1.get("runtime").is_none());
+        assert_eq!(seen[2].1["confidential"], serde_json::json!({"profile": "sealed"}));
+        assert_eq!(seen[2].1["runtime"], "firecracker-nitro");
+        assert_eq!(seen[3].1["confidential"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn confidential_create_on_an_old_server_is_not_sent() {
+        let (url, hits) = spawn_scripted_server(vec![Reply::status("404 Not Found")]);
+        let client = fast_retry_client(&url);
+        for _ in 0..2 {
+            let err = client
+                .create(CreateOptions {
+                    image: CONFIDENTIAL_IMAGE.to_string(),
+                    confidential: Some(ConfidentialOptions::default()),
+                    ..Default::default()
+                })
+                .expect_err("an old server must stop the create");
+            assert!(
+                matches!(&err, Error::ConfidentialUnsupported(e) if e.sandbox_id().is_empty()),
+                "{:?}",
+                err
+            );
+            assert!(err.to_string().contains("does not support confidential sandboxes"));
+        }
+        // A "no" is not kept, so each call asks; nothing was created.
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn confidential_check_failure_is_returned_as_it_is() {
+        let (url, hits) = spawn_scripted_server(vec![Reply::status("403 Forbidden")]);
+        let err = fast_retry_client(&url)
+            .create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                confidential: Some(ConfidentialOptions::default()),
+                ..Default::default()
+            })
+            .expect_err("a refused check must stop the create");
+        assert_eq!(err.api_error().map(ApiError::status), Some(403));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn confidential_unavailable_is_a_typed_conflict() {
+        let message = r#"confidential_unavailable: no node runs confidential sandboxes with the \"open\" profile"#;
+        let (url, _) = spawn_scripted_server(vec![
+            Reply::ok(r#"{"available":true,"profiles":["sealed"]}"#.to_string()),
+            Reply::Json {
+                status: "409 Conflict",
+                body: format!(r#"{{"error":"{}","code":"confidential_unavailable"}}"#, message),
+                delay: Duration::ZERO,
+            },
+        ]);
+        let err = fast_retry_client(&url)
+            .create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                confidential: Some(ConfidentialOptions { profile: Some("open".to_string()) }),
+                ..Default::default()
+            })
+            .expect_err("no node can run it");
+        assert!(err.is_confidential_unavailable());
+        assert!(err.is_conflict());
+        assert_eq!(err.api_error().and_then(ApiError::code), Some("confidential_unavailable"));
+        // Another 409 stays a plain conflict.
+        let other = ApiError::from_response(
+            reqwest::StatusCode::CONFLICT,
+            None,
+            r#"{"error":"refused","code":"confidential_refused"}"#,
+        );
+        assert!(other.is_conflict());
+        assert!(!other.is_confidential_unavailable());
+        assert!(!Error::ConfidentialUnsupported(ConfidentialUnsupportedError::default()).is_confidential_unavailable());
+    }
+
+    // Behind a load balancer the check can reach an upgraded server while
+    // the create reaches an older one that drops the option. A sandbox that
+    // comes back without confidential, or with another profile, is deleted
+    // and the create fails with Error::ConfidentialUnsupported naming it.
+    #[test]
+    fn confidential_create_that_comes_back_ordinary_is_deleted() {
+        let info = || Reply::ok(r#"{"available":true,"profiles":["sealed"]}"#.to_string());
+        let cases: [(&str, Option<&str>, Option<&str>, Option<&str>); 5] = [
+            ("present", Some("sealed"), Some("sealed"), None),
+            ("present, any profile", None, Some("open"), None),
+            ("present, profile case", Some(" Sealed "), Some("sealed"), None),
+            ("missing", None, None, Some("sandbox sb-conf came back without confidential")),
+            (
+                "other profile",
+                Some("sealed"),
+                Some("open"),
+                Some(r#"sandbox sb-conf came back with profile "open", not "sealed""#),
+            ),
+        ];
+        for (name, asked, got, want) in cases {
+            let (url, _, requests) = spawn_recording_scripted_server(vec![
+                info(),
+                Reply::ok(confidential_sandbox_json(got)),
+                Reply::status("204 No Content"),
+            ]);
+            let result = fast_retry_client(&url).create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                confidential: Some(ConfidentialOptions { profile: asked.map(String::from) }),
+                ..Default::default()
+            });
+            let lines: Vec<String> =
+                requests.lock().expect("requests lock").iter().map(|raw| request_summary(raw).0).collect();
+            let Some(want) = want else {
+                assert_eq!(result.expect(name).data.id, "sb-conf", "{}", name);
+                assert_eq!(lines, ["GET /v1/confidential", "POST /v1/sandboxes"], "{}", name);
+                continue;
+            };
+            let err = result.expect_err(name);
+            let Error::ConfidentialUnsupported(detail) = &err else {
+                panic!("{}: {:?}", name, err);
+            };
+            assert_eq!(detail.sandbox_id(), "sb-conf", "{}", name);
+            assert!(detail.delete_error().is_none(), "{}", name);
+            let text = err.to_string();
+            assert!(text.contains(want) && text.ends_with("It was deleted."), "{}: {}", name, text);
+            assert_eq!(
+                lines,
+                ["GET /v1/confidential", "POST /v1/sandboxes", "DELETE /v1/sandboxes/sb-conf"],
+                "{}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn confidential_create_whose_delete_fails_names_the_sandbox() {
+        let (url, _, requests) = spawn_recording_scripted_server(vec![
+            Reply::ok(r#"{"available":true,"profiles":["sealed"]}"#.to_string()),
+            Reply::ok(confidential_sandbox_json(None)),
+            Reply::status("500 Internal Server Error"),
+        ]);
+        let err = fast_retry_client(&url)
+            .create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                confidential: Some(ConfidentialOptions::default()),
+                ..Default::default()
+            })
+            .expect_err("an ordinary sandbox must be refused");
+        let Error::ConfidentialUnsupported(detail) = &err else {
+            panic!("{:?}", err);
+        };
+        assert_eq!(detail.sandbox_id(), "sb-conf");
+        assert_eq!(detail.delete_error().and_then(Error::api_error).map(ApiError::status), Some(500));
+        assert!(std::error::Error::source(detail).is_some());
+        let text = err.to_string();
+        assert!(text.contains("sandbox sb-conf came back without confidential"), "{}", text);
+        assert!(text.contains("Deleting it failed (") && text.ends_with("delete it yourself."), "{}", text);
+        // The delete was tried (and retried, as any delete is).
+        let lines: Vec<String> =
+            requests.lock().expect("requests lock").iter().map(|raw| request_summary(raw).0).collect();
+        assert!(lines.len() > 2 && lines[2..].iter().all(|l| l == "DELETE /v1/sandboxes/sb-conf"), "{:?}", lines);
+
+        // A 404 on the delete means it is gone: that counts as deleted.
+        let (url, _) = spawn_scripted_server(vec![
+            Reply::ok(r#"{"available":true,"profiles":["sealed"]}"#.to_string()),
+            Reply::ok(confidential_sandbox_json(None)),
+            Reply::status("404 Not Found"),
+        ]);
+        let err = fast_retry_client(&url)
+            .create(CreateOptions {
+                image: CONFIDENTIAL_IMAGE.to_string(),
+                confidential: Some(ConfidentialOptions::default()),
+                ..Default::default()
+            })
+            .expect_err("an ordinary sandbox must be refused");
+        assert!(err.to_string().ends_with("It was deleted."), "{}", err);
     }
 }

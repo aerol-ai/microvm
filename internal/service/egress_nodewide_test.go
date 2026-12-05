@@ -142,6 +142,53 @@ func TestNodeControlEndpoints(t *testing.T) {
 	}
 }
 
+// TestNodeControlEndpointsListGossipAddresses: each member's gossip address
+// (memberlist's, always an IP) is guarded on every control port, so a
+// member whose other addresses are names, or whose gossiped record was cut
+// down to fit, is still covered. Members that advertise IPs give the same
+// list as before.
+func TestNodeControlEndpointsListGossipAddresses(t *testing.T) {
+	prev := localIPv4s
+	localIPv4s = func() []netip.Addr { return nil }
+	t.Cleanup(func() { localIPv4s = prev })
+	svc := &Service{cfg: config.Config{APIPort: 21212, SSHListenAddr: "0.0.0.0:2220", RaftBindAddr: "0.0.0.0:7000",
+		GossipBindAddr: "0.0.0.0:7001", ClusterInternalListenAddr: "0.0.0.0:7002"}}
+	every := func(ip string) []netip.AddrPort {
+		var out []netip.AddrPort
+		for _, p := range svc.controlPorts() {
+			out = append(out, netip.AddrPortFrom(netip.MustParseAddr(ip), p))
+		}
+		return egress.SortedControl(out)
+	}
+	ipMember := cluster.Member{Alive: true, NodeID: "w0", APIURL: "http://10.0.0.5:21212", InternalURL: "https://10.0.0.5:7002", RaftAddr: "10.0.0.5:7000"}
+	withGossip := ipMember
+	withGossip.GossipAddr = "10.0.0.5:7001"
+	cases := []struct {
+		name    string
+		members []cluster.Member
+		want    []netip.AddrPort
+	}{
+		{name: "a server whose addresses are all names", members: []cluster.Member{{Alive: true, NodeID: "s0", Role: "server",
+			APIURL: "http://aerolvm-server-0.aerolvm-servers.aerolvm-system.svc:21212", InternalURL: "https://aerolvm-server-0.aerolvm-servers.aerolvm-system.svc:7002",
+			RaftAddr: "aerolvm-server-0.aerolvm-servers.aerolvm-system.svc:7000", GossipAddr: "10.244.0.5:7001"}}, want: every("10.244.0.5")},
+		{name: "a worker whose record was cut past its internal URL", members: []cluster.Member{{Alive: true, NodeID: "w1", Role: "worker",
+			APIURL: "http://w1.long-workers.long-namespace.svc:21212", GossipAddr: "10.244.3.4:7001"}}, want: every("10.244.3.4")},
+		{name: "a worker cut to its node ID", members: []cluster.Member{{Alive: true, NodeID: "w1", GossipAddr: "10.244.3.4:7001"}}, want: every("10.244.3.4")},
+		{name: "IP addresses, no gossip address (as on main)", members: []cluster.Member{ipMember}, want: every("10.0.0.5")},
+		{name: "IP addresses with the same gossip address", members: []cluster.Member{withGossip}, want: every("10.0.0.5")},
+		{name: "a dead member", members: []cluster.Member{{NodeID: "w2", GossipAddr: "10.244.9.9:7001"}}, want: []netip.AddrPort{}},
+		{name: "an IPv6 gossip address", members: []cluster.Member{{Alive: true, NodeID: "w3", GossipAddr: "[fd00::3]:7001"}}, want: []netip.AddrPort{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc.cluster = membersClient{members: tc.members}
+			if got := svc.nodeControlEndpoints(); !slices.Equal(got, tc.want) {
+				t.Fatalf("guarded %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestSyncNodeControl: pushed with the operator guard on, only when the
 // list changed, again after a full sync (gateway restart), cleared when the
 // guard is turned off, and never without an operator file.

@@ -40,7 +40,7 @@ func TestFCHostDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		`"ClientToken": "`, `"InstanceInitiatedShutdownBehavior": "terminate"`,
 		`{"Key": "owner", "Value": "aerolvm-spike"}`, `{"Key": "itest", "Value": "true"}`,
 		`"ResourceType": "volume"`, `"ResourceType": "network-interface"`,
-		"builds/spike-m2/m2t-fch/kit.tgz", "Key=spike-m2/m2t-fch/fchost-results.tgz",
+		"builds/spike-m2/m2t-fch/kit.tgz", `"Key": "spike-m2/m2t-fch/fchost-results.tgz"}, ExpiresIn=14400) signed with s3v4`,
 		"create-security-group", "'FCH ' lines", "until 'FCH DONE'",
 		"terminate-instances", "wait instance-terminated", "delete-security-group",
 		"leak check instances", "leak check volumes", "leak check network interfaces",

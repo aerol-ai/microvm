@@ -114,6 +114,15 @@ func TestM2SpikeDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 				t.Errorf("%s %v: output has %q", c.script, c.args, bad)
 			}
 		}
+		// Every PUT link a machine gets is SigV4 (launch.py presign-put):
+		// boto3's S3 default in us-east-1 is SigV2. (The pod leg has none.)
+		if n := strings.Count(out, "generate_presigned_url(put_object"); n != strings.Count(out, ") signed with s3v4") {
+			t.Errorf("%s %v: %d PUT links, not all SigV4\n%s", c.script, c.args, n, out)
+		}
+		// No KMS step, no KMS key to pay for.
+		if strings.Contains(out, "kms-key") {
+			t.Errorf("%s %v: a KMS key in the cost with no KMS step", c.script, c.args)
+		}
 	}
 }
 
@@ -667,7 +676,9 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 		"m2/spa-userdata.sh": {"--build-from-source 2>&1 | mask", "| mask | gzip", "mask </var/log/spa.log"},
 		// The same for the sandboxd step: its log and its setup log go
 		// up masked, and so does a failed setup's tail on the console.
-		"m2/spb-run.sh": {`for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do`, `sed "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" "$f" | gzip`, `tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat`},
+		// The move proof's join token (move.env) is masked in them too.
+		"m2/spb-run.sh": {`for f in /var/log/sandboxd.log /root/spb-sandboxd-setup.log; do`, `jt="$(sed -n 's/^TOKEN=//p' /opt/spb/kit/move.env`,
+			`sed -e "s/$(cat /root/pat 2>/dev/null || echo NOPAT)/<pat>/g" -e "s/${jt:-NOTOKEN}/<token>/g" "$f" | gzip`, `tail -15 /root/spb-sandboxd-setup.log | sed "s/$(cat /root/pat`},
 	} {
 		b, err := os.ReadFile(k8sFile(t, f))
 		if err != nil {
@@ -679,7 +690,7 @@ func TestM2SpikeUserDataHasADeadlineAndChecksums(t *testing.T) {
 			}
 		}
 	}
-	for _, f := range []string{"spa.sh", "spb.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh", "spb-attest-init.sh"} {
+	for _, f := range []string{"spa.sh", "spb.sh", "spb-move.sh", "leak-check.sh", "lib.sh", "spa-userdata.sh", "spb-userdata.sh", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "spa-pod.sh", "spb-attest-init.sh"} {
 		if out, err := exec.Command("bash", "-n", k8sFile(t, "m2", f)).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", f, err, out)
 		}
@@ -703,7 +714,10 @@ type nitroStandIn struct {
 	memRefusal bool
 	// noParked: the parked pool never serves a claim (every create boots).
 	noParked bool
-	sb       map[string]*nitroGuest
+	// badBoot: once a sandbox has started again, its boot ID read
+	// fails (exit 1) with error text, which differs from the first read.
+	badBoot bool
+	sb      map[string]*nitroGuest
 	// The parked pool (#1525): its one shape, nitroParkedShape, and its
 	// counters as /debug/vars shows them.
 	parked, hits, misses int
@@ -807,7 +821,7 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro", "backend": "nitro"})
 	case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 		cmd, _ := body["command"].(string)
-		out := ""
+		out, code := "", 0
 		switch {
 		case strings.Contains(cmd, "ran-"):
 			out = "ran-42"
@@ -825,7 +839,10 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(cmd, "echo $"):
 			out, _ = g.env[strings.TrimPrefix(cmd, "echo $")].(string)
 		case cmd == "cat /proc/sys/kernel/random/boot_id":
-			out = fmt.Sprintf("boot-%d", g.boot)
+			out = fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", g.boot)
+			if s.badBoot && g.boot > 0 {
+				out, code = "cat: /proc/sys/kernel/random/boot_id: Input/output error", 1
+			}
 		case strings.HasPrefix(cmd, "ip -4 -o addr show eth0"):
 			out = "172.16.0.2/30"
 		case cmd == "uname -r":
@@ -837,7 +854,7 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			out = "0"
 		}
-		reply(200, map[string]any{"stdout": out, "exit_code": 0})
+		reply(200, map[string]any{"stdout": out, "exit_code": code})
 	case strings.HasSuffix(r.URL.Path, "/stop"):
 		reply(200, map[string]any{"status": "stopped"})
 	case strings.HasSuffix(r.URL.Path, "/start"):
@@ -877,6 +894,7 @@ func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 		{"the budget is Firecracker's refusal, not AerolVM's", &nitroStandIn{rawRefusal: true}, "VERDICT SP-B: NO GO"},
 		{"the refusal names the memory pool, before the vCPU budget is used", &nitroStandIn{memRefusal: true}, "VERDICT SP-B: NO GO"},
 		{"the parked pool never serves a claim", &nitroStandIn{noParked: true}, "VERDICT SP-B: NO GO"},
+		{"the boot ID read fails after the start", &nitroStandIn{badBoot: true}, "VERDICT SP-B: NO GO"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := httptest.NewServer(c.stand)
@@ -897,8 +915,13 @@ func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 				"SPB_SETTLE=0", "SPB_RETRY_AFTER=0", "SPB_NITRO_SYSFS="+filepath.Join(dir, "no-nitro"),
 				"SPB_PARKED_POOL_FILE="+pool, "SPB_SANDBOXD_PID_FILE="+filepath.Join(dir, "no-pid"), "SPB_HOST_VCPUS=2")
 			run.Dir = filepath.Dir(spb)
-			if out, err := run.CombinedOutput(); err != nil {
-				t.Fatalf("spb.py sandboxd: %v\n%s", err, out)
+			ran, err := run.CombinedOutput()
+			if err != nil {
+				t.Fatalf("spb.py sandboxd: %v\n%s", err, ran)
+			}
+			// A failed boot ID read says so, not just "new boot False".
+			if failed := strings.Contains(string(ran), "new boot False (a boot ID read failed)"); failed != c.stand.badBoot {
+				t.Errorf("the failed boot ID read named: %v, want %v\n%s", failed, c.stand.badBoot, ran)
 			}
 			v := exec.Command("python3", spb, "verdict", "--results", results, "--steps", "sandboxd")
 			v.Dir = filepath.Dir(spb)

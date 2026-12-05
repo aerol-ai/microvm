@@ -13,6 +13,10 @@ running. EventBridge Scheduler invokes it with {"phase": ...}:
              cluster itself once its node groups are gone, and the
              unattached volumes the run's claims left (tagged aerol:run).
 
+An EKS Auto Mode run (AUTO_MODE=1, cluster.sh up --auto-mode) has no node
+group: EKS owns its machines, and deleting the cluster is what ends them.
+So there the compute phase already does what the cluster phase does.
+
 Karpenter may still be launching a machine when it loses its rights: the
 machines are ended twice, SECOND_SWEEP_DELAY (60) seconds apart.
 
@@ -35,6 +39,7 @@ CLUSTER = os.environ["CLUSTER"]
 KARPENTER_ROLE = os.environ.get("KARPENTER_ROLE", "")
 SECOND_SWEEP_DELAY = float(os.environ.get("SECOND_SWEEP_DELAY", "60"))
 TTL = os.environ.get("TTL", "")
+AUTO_MODE = os.environ.get("AUTO_MODE", "") == "1"
 
 
 def ours():
@@ -140,7 +145,7 @@ def handler(event, _context):
     eks, elb = boto3.client("eks"), boto3.client("elbv2")
     left = delete_nodegroups(eks)
     delete_load_balancers(elb)
-    if phase == "cluster":
+    if phase == "cluster" or AUTO_MODE:
         if left:
             _log(step="cluster-delete", skipped="node groups still deleting", nodegroups=left)
         else:

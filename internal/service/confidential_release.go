@@ -89,7 +89,10 @@ type releaseExpect struct {
 	sandboxID string
 	ownerRef  string
 	image     string // the create's image reference
-	identity  models.IdentityRequest
+	// command is PCR16's cmd= text: the program the guest may run
+	// (confidential.CommandText of the create's container_command).
+	command  string
+	identity models.IdentityRequest
 }
 
 // guestReleaseState is the service's part of releases: the creates in
@@ -288,7 +291,14 @@ func (s *Service) releaseExpectation(ctx context.Context, peerID string, peerIsS
 			return releaseExpect{}, fmt.Errorf("%w: sandbox %s has no confidential record: a server records one at create, on a confidential node, from cluster version %d",
 				ErrGuestReleaseRefused, sandboxID, cluster.ConfidentialRecordFSMOpsVersion)
 		}
-		return releaseExpect{sandboxID: sandboxID, ownerRef: p.OwnerRef, image: p.ConfidentialImage, identity: *p.Spec.Identity}, nil
+		// So does the program (PCR16 cmd=), from the version that brought
+		// it: a record made before says nothing of what the guest may run.
+		if p.ConfidentialCommand == "" {
+			return releaseExpect{}, fmt.Errorf("%w: sandbox %s's confidential record has no program: a server records it at create from cluster version %d; delete the sandbox and create it again",
+				ErrGuestReleaseRefused, sandboxID, cluster.ConfidentialCommandFSMOpsVersion)
+		}
+		return releaseExpect{sandboxID: sandboxID, ownerRef: p.OwnerRef, image: p.ConfidentialImage, command: p.ConfidentialCommand,
+			identity: *p.Spec.Identity}, nil
 	}
 	// No server signs: this node is its own server, and only its own
 	// driver asks (in process, with no peer).
@@ -314,7 +324,7 @@ func (s *Service) releaseExpectation(ctx context.Context, peerID string, peerIsS
 	if err != nil {
 		return releaseExpect{}, err
 	}
-	return releaseExpect{sandboxID: sandboxID, ownerRef: sb.OwnerRef, image: sb.Image,
+	return releaseExpect{sandboxID: sandboxID, ownerRef: sb.OwnerRef, image: sb.Image, command: confidential.CommandText(sb.ContainerCommand),
 		identity: models.IdentityRequest{RoleTag: row.RoleTag, Audience: row.Audience, AWSRoleARN: row.AWSRoleARN}}, nil
 }
 
@@ -464,8 +474,8 @@ func (s *Service) checkReleaseDocument(nsmAnswer, nonce []byte, issued, now time
 	if len(agents) == 0 {
 		return nil, refuse("this server knows no agent to release to (SB_CONFIDENTIAL_AGENT_SHA256, or SB_TOOLBOX_BINARY_PATH)")
 	}
-	if !measuredOneOf(doc.PCRs[16], agents, func(a string) string { return fmt.Sprintf(confidential.ImageMeasure, image, a) }) {
-		return nil, refuse("PCR16 is not image %s with an agent this server releases to", image)
+	if !measuredOneOf(doc.PCRs[16], agents, func(a string) string { return confidential.ImageText(image, a, exp.command) }) {
+		return nil, refuse("PCR16 is not image %s running program %s with an agent this server releases to", image, exp.command)
 	}
 	if !measuredOneOf(doc.PCRs[17], s.cfg.ConfidentialProfiles, func(p string) string { return fmt.Sprintf(confidential.ProfileMeasure, p) }) {
 		return nil, refuse("PCR17 is not a profile this server releases to (%s)", strings.Join(s.cfg.ConfidentialProfiles, ", "))
@@ -506,18 +516,37 @@ func (s *Service) releaseIncarnation(ctx context.Context, sandboxID string) stri
 	return id
 }
 
+// releaseRoute is where this node's own guests' releases go. Once servers
+// sign, a worker's go through its agent to a server (agent set), and a
+// server's (a mixed node's) stay in this process with peer set to this
+// node: releaseExpectation then checks that the placement names it as the
+// owner, as it does for a worker that asks, so a server releases only for
+// the sandboxes it runs. Before servers sign, every node is its own server
+// and names no peer (the create in flight, or the row).
+func (s *Service) releaseRoute() (agent guestReleaseCluster, peer string) {
+	c := s.Cluster()
+	if c == nil || !s.currentSigningMode().on {
+		return nil, ""
+	}
+	if a, ok := c.(guestReleaseCluster); ok {
+		return a, ""
+	}
+	return nil, c.SelfNodeID()
+}
+
 // GuestReleaseNonce gets a nonce for sandboxID's guest: from a server once
-// servers sign, else from this node.
+// servers sign (this one, on a server), else from this node.
 func (s *Service) GuestReleaseNonce(ctx context.Context, sandboxID string) ([]byte, error) {
 	req := cluster.GuestReleaseNonceRequest{SandboxID: sandboxID, IncarnationID: s.releaseIncarnation(ctx, sandboxID)}
-	if agent, ok := s.Cluster().(guestReleaseCluster); ok && s.currentSigningMode().on {
+	agent, peer := s.releaseRoute()
+	if agent != nil {
 		resp, err := agent.GuestReleaseNonce(ctx, req)
 		if err != nil {
 			return nil, fmt.Errorf("a server made no nonce: %w", err)
 		}
 		return resp.Nonce, nil
 	}
-	resp, err := s.GuestReleaseNonceFor(ctx, "", false, req)
+	resp, err := s.GuestReleaseNonceFor(ctx, peer, false, req)
 	return resp.Nonce, err
 }
 
@@ -527,13 +556,13 @@ func (s *Service) ReleaseGuestToken(ctx context.Context, sandboxID string, nonce
 	req := cluster.GuestReleaseRequest{SandboxID: sandboxID, IncarnationID: s.releaseIncarnation(ctx, sandboxID), Nonce: nonce, Document: nsmAnswer}
 	var resp cluster.GuestReleaseResponse
 	var err error
-	if agent, ok := s.Cluster().(guestReleaseCluster); ok && s.currentSigningMode().on {
+	if agent, peer := s.releaseRoute(); agent != nil {
 		resp, err = agent.ReleaseGuestToken(ctx, req)
 		if errors.Is(err, cluster.ErrIdentityRoleGone) {
 			err = errIdentityRoleRemoved
 		}
 	} else {
-		resp, err = s.ReleaseGuestTokenFor(ctx, "", false, req)
+		resp, err = s.ReleaseGuestTokenFor(ctx, peer, false, req)
 	}
 	if err != nil {
 		return runtime.GuestRelease{}, err

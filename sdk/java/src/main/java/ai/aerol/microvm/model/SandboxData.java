@@ -93,6 +93,8 @@ public class SandboxData {
     public GpuOptions gpus;
     /** The sandbox's cloud identity, when it was created with one. */
     public SandboxIdentity identity;
+    /** Set only for a confidential sandbox. */
+    public SandboxConfidential confidential;
 
     public SandboxData copy() {
         SandboxData copy = new SandboxData();
@@ -145,5 +147,6 @@ public class SandboxData {
         tenantId = other.tenantId;
         gpus = other.gpus == null ? null : other.gpus.copy();
         identity = other.identity == null ? null : other.identity.copy();
+        confidential = other.confidential == null ? null : other.confidential.copy();
     }
 }

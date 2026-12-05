@@ -8,81 +8,22 @@ import (
 	"net"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/version"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/gossipwire"
 	"github.com/hashicorp/memberlist"
 )
 
-// nodeMeta is the per-node identity broadcast through memberlist. memberlist's
-// MetaMaxSize is a hardcoded 512-byte constant (not configurable on Config),
-// so this struct must stay small. Capacity used to live here but pushed the
-// encoded blob past 512 bytes, which triggered NodeMeta()'s fallback path and
-// stripped RaftAddr from peers' view — breaking voter auto-join entirely
-// (see voter_autojoin.go which gates on peerRaftAddr != ""). Capacity now
-// travels as authenticated /v1/capacity heartbeats into capacityLeaseCache;
-// placement rejects worker candidates without a fresh heartbeat.
-type nodeMeta struct {
-	NodeID string `json:"node_id"`
-	// NodeName is the operator-friendly label (SB_NODE_NAME). Empty for
-	// peers running pre-NodeName builds; consumers fall back to NodeID for
-	// display.
-	NodeName      string `json:"node_name,omitempty"`
-	APIURL        string `json:"api_url"`
-	DataPlaneHost string `json:"data_plane_host,omitempty"`
-	RaftAddr      string `json:"raft_addr,omitempty"`
-	// InternalURL is this node's required cluster-internal mTLS endpoint.
-	InternalURL string `json:"internal_url,omitempty"`
-	// Role is the gossiped SB_NODE_ROLE — the leader's voter-promotion code
-	// uses this to decline to AddVoter a peer that announced itself as
-	// worker/ingress. Empty (older builds) is treated as "mixed" to preserve
-	// rolling-upgrade compatibility.
-	Role string `json:"role,omitempty"`
-	// PublicHost is the operator-configured public address users point DNS at
-	// — SB_INGRESS_ADVERTISE_HOST in cluster mode, SB_PUBLIC_HOST single-node
-	// (see config.EffectivePublicHost). Aggregated across live ingress nodes
-	// by Cluster.IngressTargets so the DNS-helper API can return the actual
-	// CNAME / A targets without separate operator config. Empty for peers
-	// running pre-PublicHost builds or with no public host set (IP-mode
-	// deployments where custom domains are disabled anyway).
-	PublicHost string `json:"public_host,omitempty"`
-	// FSMOpsVersion is the FSM op set this build applies (fsmOpsVersion). A
-	// missing field, an older build, reads as 0. Leaders gate writes that
-	// need newer ops on every Raft server reporting it (D19), so it rides
-	// every fallback tier that keeps RaftAddr: dropping it would block those
-	// writes, never allow them early.
-	FSMOpsVersion int `json:"fv,omitempty"`
-	// PATScope is the gossiped SB_PAT_SCOPE: "host", or empty for the
-	// default "any". Empty is omitted, so a default node's meta is byte for
-	// byte what it was. Peers compare it with their own for the
-	// aerolvm_pat_scope_drift gauge; it grants nothing, since an owner under
-	// host scope checks each forwarded PAT's origin itself.
-	PATScope string `json:"ps,omitempty"`
-	// BuildVersion is this node's sandboxd build (internal/version), so
-	// `aerolvm get nodes` can show every node's version without asking each
-	// one (plans/kubectl-style-cluster-ops.md §6.5). Display only in this
-	// release: nothing gates on it. A short key, because the 512-byte cap
-	// above is shared with fields that carry Raft identity; an older peer
-	// sends none and reads as "". It rides only the first two fallback tiers,
-	// so a meta near the cap loses the version before it loses RaftAddr.
-	BuildVersion string `json:"bv,omitempty"`
-	// Arch is this node's CPU type (GOARCH: "amd64", "arm64"), so a rollout
-	// knows which release files each node needs, a down node's included,
-	// and servers cache every type the fleet runs (§6.3, Codex eng finding
-	// 6). It rides the same two tiers as bv; an older peer sends none.
-	Arch string `json:"ar,omitempty"`
-	// Restarting is set on SIGTERM, just before the node leaves (C8): it
-	// is going down to come back, so peers wait the restart window
-	// (SB_CLUSTER_RESTART_WINDOW) before moving its sandboxes, and
-	// placement sends it nothing new meanwhile. It rides the same two
-	// fallback tiers as bv; a peer that never sees it treats the leave as
-	// before, which only fails over sooner. Omitted while false, so a
-	// running node's meta is byte for byte what it was.
-	Restarting bool `json:"rs,omitempty"`
-}
+// nodeMeta is the per-node identity broadcast through memberlist. Its
+// fields, and the cut-down copies sent when it outgrows memberlist's
+// 512-byte limit, live in pkg/gossipwire, so the Kubernetes operator can
+// check a node's record before it names the node.
+type nodeMeta = gossipwire.NodeMeta
 
 // GossipPATScope is the value a node gossips for its SB_PAT_SCOPE: "host",
 // or "" for anything else (the default "any").
@@ -116,6 +57,10 @@ type gossipDelegate struct {
 	arch         string
 	// restarting is gossiped as "rs" once announceRestart runs.
 	restarting bool
+	// logger, when set, warns when the record outgrows memberlist's limit;
+	// warnedCut is the dropped-field list it last warned about.
+	logger    *slog.Logger
+	warnedCut string
 }
 
 func newGossipDelegate(nodeID, nodeName, apiURL, dataPlaneHost, raftAddr, internalURL, role, publicHost string, admitter *capacity.Admitter) *gossipDelegate {
@@ -158,51 +103,45 @@ func (d *gossipDelegate) refreshMeta() {
 		FSMOpsVersion: fsmOpsVersion, PATScope: patScope, BuildVersion: d.buildVersion, Arch: d.arch,
 		Restarting: restarting,
 	}
-	enc, err := json.Marshal(meta)
-	if err != nil {
-		// nodeMeta has only string fields; json.Marshal cannot fail. Keep the
-		// minimal fallback for paranoia so peers still see us if it ever does.
-		minimal, _ := json.Marshal(nodeMeta{NodeID: d.nodeID, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost})
-		enc = minimal
+	enc := gossipwire.Encode(meta)
+	var dropped []string
+	if len(enc) > gossipwire.MaxSize {
+		_, dropped = gossipwire.Fit(meta, gossipwire.MaxSize)
 	}
+	cut := strings.Join(dropped, ",")
 	d.mu.Lock()
 	d.selfMeta = meta
 	d.encoded = enc
+	logger, warn := d.logger, false
+	if logger != nil {
+		// Once per change: a restart notice or a new PAT scope can move
+		// the record across the limit, or to another cut-down copy.
+		warn = cut != "" && cut != d.warnedCut
+		d.warnedCut = cut
+	}
 	d.mu.Unlock()
+	if warn {
+		// Peers see this node without these fields; without internal_url
+		// they cannot forward to it. The Kubernetes operator refuses
+		// gateway and worker names that lead here when a cluster is made.
+		logger.Warn("cluster gossip: this node's record is over the size limit; peers get a cut-down copy",
+			"full_bytes", len(enc), "limit_bytes", gossipwire.MaxSize, "dropped", dropped)
+	}
 }
 
+// NodeMeta is the record as gossiped: whole, or cut down to fit limit
+// (gossipwire.Fit).
 func (d *gossipDelegate) NodeMeta(limit int) []byte {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if limit <= 0 {
 		return nil
 	}
-	if len(d.encoded) > limit {
-		// Truncated metadata is worse than minimal metadata because peers
-		// cannot decode partial JSON. Drop display/convenience fields first,
-		// but preserve raft join identity as long as it fits.
-		fallbacks := []nodeMeta{
-			// PublicHost dropped first — DNS-helper feature degrades cleanly
-			// (the node just doesn't show up as a target) whereas
-			// raft/identity loss breaks voter join and cross-node routing.
-			// PATScope rides the first two tiers: dropping it only raises a
-			// false drift alert, never widens access.
-			{NodeID: d.nodeID, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost, RaftAddr: d.raftAddr, InternalURL: d.internalURL, Role: d.role, FSMOpsVersion: fsmOpsVersion, PATScope: d.selfMeta.PATScope, BuildVersion: d.buildVersion, Arch: d.arch, Restarting: d.selfMeta.Restarting},
-			{NodeID: d.nodeID, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost, RaftAddr: d.raftAddr, Role: d.role, FSMOpsVersion: fsmOpsVersion, PATScope: d.selfMeta.PATScope, BuildVersion: d.buildVersion, Arch: d.arch, Restarting: d.selfMeta.Restarting},
-			{NodeID: d.nodeID, APIURL: d.apiURL, RaftAddr: d.raftAddr, Role: d.role, FSMOpsVersion: fsmOpsVersion},
-			{NodeID: d.nodeID, RaftAddr: d.raftAddr, Role: d.role, FSMOpsVersion: fsmOpsVersion},
-			{NodeID: d.nodeID, RaftAddr: d.raftAddr, FSMOpsVersion: fsmOpsVersion},
-			{NodeID: d.nodeID},
-		}
-		for _, meta := range fallbacks {
-			fallback, _ := json.Marshal(meta)
-			if len(fallback) <= limit {
-				return fallback
-			}
-		}
-		return []byte("{}")
+	if len(d.encoded) <= limit {
+		return d.encoded
 	}
-	return d.encoded
+	enc, _ := gossipwire.Fit(d.selfMeta, limit)
+	return enc
 }
 
 // NotifyMsg, GetBroadcasts, LocalState, MergeRemoteState are required by the
@@ -689,6 +628,8 @@ func setupGossip(cfg gossipSetupConfig, admitter *capacity.Admitter, logger *slo
 	}
 
 	delegate := newGossipDelegate(cfg.NodeID, cfg.NodeName, cfg.APIURL, cfg.DataPlaneHost, cfg.RaftAddr, cfg.InternalURL, cfg.Role, cfg.PublicHost, admitter)
+	// Set before setPATScope, whose rebuild warns if the record is cut.
+	delegate.logger = logger
 	delegate.setPATScope(cfg.PATScope)
 	memberIndex := newGossipMemberIndex()
 	memberIndex.selfPATScope = GossipPATScope(cfg.PATScope)
@@ -1035,6 +976,9 @@ func memberFromMemberlistNode(n *memberlist.Node) Member {
 		return Member{}
 	}
 	m := Member{NodeID: n.Name, Alive: n.State == memberlist.StateAlive}
+	if len(n.Addr) > 0 {
+		m.GossipAddr = n.Address()
+	}
 	if n.Meta != nil {
 		var meta nodeMeta
 		if err := json.Unmarshal(n.Meta, &meta); err == nil {
@@ -1083,6 +1027,7 @@ func (g *gossipNode) selfMember() Member {
 		DataPlaneHost: meta.DataPlaneHost,
 		RaftAddr:      meta.RaftAddr,
 		InternalURL:   meta.InternalURL,
+		GossipAddr:    g.selfGossipAddr,
 		Role:          meta.Role,
 		PublicHost:    meta.PublicHost,
 		FSMOpsVersion: meta.FSMOpsVersion,

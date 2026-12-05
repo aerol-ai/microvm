@@ -65,6 +65,8 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 		DefaultRuntime:    k.DefaultRuntime,
 		ToolboxImage:      k.ToolboxImage,
 		ToolboxPath:       k.ToolboxPath,
+		NodeSelector:      k.SandboxNodeSelector,
+		Tolerations:       kubepodTolerations(k.SandboxTolerations),
 		ToolboxPort:       cfg.ToolboxPort,
 		SpecDir:           k.SpecDir,
 		StartTimeout:      k.StartTimeout,
@@ -107,6 +109,26 @@ func wireKubepod(ctx context.Context, cfg config.Config, logger *slog.Logger, sv
 	}
 	go d.RunParkedSweep(ctx, sweepEvery)
 	logger.Info("pod mode: each sandbox is a Kubernetes pod",
-		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease, "egress_gateway", k.EgressService, "zone", dc.Zone)
+		"namespace", k.Namespace, "worker", cfg.NodeID, "runtime_classes", k.RuntimeClasses, "lease", dc.Lease, "egress_gateway", k.EgressService, "zone", dc.Zone,
+		"toolbox_image", k.ToolboxImage)
+	if k.ToolboxImage != k.ToolboxImageConfigured {
+		// An in-place upgrade changed this worker's image but not its env:
+		// new sandbox pods follow the worker's version.
+		logger.Info("pod mode: new sandbox pods get this worker's version of toolboxd",
+			"configured", k.ToolboxImageConfigured, "toolbox_image", k.ToolboxImage)
+	}
 	return d, nil
+}
+
+// kubepodTolerations is the sandbox pods' tolerations as the driver writes
+// them.
+func kubepodTolerations(in []config.KubepodToleration) []kubepod.Toleration {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]kubepod.Toleration, len(in))
+	for i, t := range in {
+		out[i] = kubepod.Toleration(t)
+	}
+	return out
 }

@@ -586,6 +586,103 @@ chart: the namespace label, the worker NodePool, the EC2NodeClass's
 metadata settings, `br_netfilter` on worker machines, cert-manager,
 Prometheus, and the two audit buckets with the nodes' IAM role.
 
+## 12. Pod mode: no privileged pod
+
+Sections 1 to 11 describe the default install. With `install.mode: pod`,
+no AerolVM pod is privileged. Each sandbox is a Kubernetes pod of its own,
+with a RuntimeClass (gVisor, Kata, or `isolated-sandbox` on EKS). The
+kubelet and the machine's own container runtime do the root work, as for
+any other pod. The docs page "Pod mode" says when to choose it and what it
+does not run.
+
+| Namespace | Pod Security level | Pods |
+|---|---|---|
+| Your release namespace | `restricted`, which you set | The operator, servers and gateways, as in section 1 |
+| The worker namespace (`aerolvm-workers`) | `restricted`, set by the chart | One worker pod per worker |
+| The sandbox namespace (`podMode.sandboxNamespace`, `aerolvm-sandboxes`) | `baseline`, set by the chart | One pod per sandbox, and nothing else |
+
+| Pod or container | Runs as | Rights | Kubernetes API |
+|---|---|---|---|
+| Worker `setup` (cluster mode) | user 65531 | None: all capabilities dropped, read-only root disk | Its token for the operator only, as in section 2 |
+| Worker `agent` (`sandboxd`) | user 65531 | None: all capabilities dropped, read-only root disk, `RuntimeDefault` seccomp, no host path | Create, delete, get, list and watch pods in the sandbox namespace, and read the cluster's service account signing keys (`system:service-account-issuer-discovery`, which Kubernetes gives every account by default) to check each sandbox pod's identity token. Nothing else: no Secret, no ConfigMap, no other namespace |
+| Worker `egress` (the egress gateway) | user 65532 | None. To serve DNS on port 53 the pod sets `net.ipv4.ip_unprivileged_port_start=53`, a namespaced sysctl that `restricted` allows | None |
+| Sandbox pod | The image's own user (root is allowed) | `baseline`: not privileged, no host path, no host network or PID. A `ValidatingAdmissionPolicy` refuses any pod there without one of the allowed RuntimeClasses; plain runc only with `podMode.allowRunc` | None: no service account token for the API. The kubelet gives the pod a 10-minute token for one audience (`aerolvm-adopt`), which proves to its worker which pod it is; the API refuses it |
+| Operator, added in pod mode | as in section 2 | as in section 2 | In the sandbox namespace: get, list and delete pods (to remove a lost worker's sandbox pods); create ConfigMaps, and get and update the one that holds the cell's CA; with `networkPolicy.enabled`, NetworkPolicies (one gateway policy per worker) |
+
+**Network wall.** The sandbox namespace's NetworkPolicy lets only workers
+in, and lets each sandbox pod reach only its own worker's egress gateway:
+the web proxy and DNS at that worker pod's address (cluster mode), or the
+gateway Service (single mode). The gateway checks every connection and DNS
+lookup against the sandbox's egress rules and refuses every private
+address and the cloud metadata address, even ones a sandbox's rules list.
+A program that ignores the proxy reaches nothing. This wall holds only if
+the network plugin enforces NetworkPolicy, and Kubernetes cannot tell. So
+until you say it does (`podMode.networkPolicyEnforced`), `sandboxd`
+answers `501 network_policy_unenforced` to every request for egress rules.
+The chart only refuses the install when a setting needs the wall:
+`worker.blockPrivateByDefault`, `worker.egressDenyFloor` or
+`worker.egressPrivateRanges` without `podMode.networkPolicyEnforced`, or
+any of them without `networkPolicy.enabled`.
+
+**No secret in a pod spec.** A pod spec is stored in etcd in the clear, so
+the worker never puts the toolbox token or the sandbox's env in it. The
+sandbox pod's agent starts parked, trusts only the cell's worker CA and the
+one worker its pod spec names, and takes the token and env over that
+worker's mutual TLS link.
+
+**Two copies never run at once.** A `failover.policy: recreate` sandbox's
+pod holds a lease that its worker renews. If the worker is lost, the pod
+ends itself when the lease runs out (15 seconds), and the new worker makes
+the new pod only after the old one is gone from Kubernetes. If the old
+pod's machine never confirms it stopped, the new worker removes it by
+force only once twice its lease has passed.
+
+**On kind** (2026-12-03, `integration-tests/k8s/podmode-cluster.sh`, kind
+v0.33.0, three zones with one machine each; 42 checks passed, none
+failed). **This is kind, not EKS.** Kind has no gVisor, so the sandbox
+pods ran on a `runc` RuntimeClass, allowed on purpose for the test
+(`podMode.allowRunc`).
+
+- Three pod-mode workers were Serving, one per zone. Each worker pod ran
+  `sandboxd` and its egress gateway, with no `runtime` container. The
+  worker namespace enforced `restricted`.
+- Each worker reported its pool's quota as its capacity
+  (2 CPUs and 4,096 MB in that run), not its machine's.
+- The operator fetched the cell's CA through the join service, checked it
+  against the join token, and published it in the sandbox namespace.
+- The operator made one gateway policy per worker. Each sandbox pod ran in
+  its worker's zone, used its own worker's gateway as proxy and DNS server,
+  reached an allowed host (200) and was refused another (403). It could not
+  reach another worker's proxy or DNS port: the packets were dropped.
+- A worker pod was deleted. The fenced sandbox's old pod ended itself 15 s
+  later (exit 75, "the worker's lease ran out"). The sandbox was made again
+  on the replacement worker 17 s after the loss, never beside its old pod,
+  and its egress rules held there. The lost worker's unfenced sandbox pod
+  was deleted once that worker left the cluster.
+- A worker was drained. Its fenced sandbox moved in 32 s, never beside its
+  old pod, with its rules intact.
+- A worker cut off by a deny-all NetworkPolicy was marked not serving
+  (Restarting) 33 s later. It was not removed, and its sandbox pod kept the
+  same UID. With the policy gone, it was Serving again, with no container
+  restarts.
+- After the run, gateway policies existed for exactly the three live
+  workers.
+
+Earlier kind runs (single mode, M4 PR 9) measured a cold create at
+2,131 ms p50 and a warm-pool create at 77 ms p50, through the API.
+
+**Not yet proven:**
+
+- Any of this on EKS, and with an isolating RuntimeClass: gVisor, Kata, or
+  `isolated-sandbox` (AWS Nitro Sandboxes). Kind runs on Docker Desktop, so
+  its create times are not a real cluster's.
+- The create-speed numbers on a real cluster (the N1 benchmark).
+- Spot interruptions. A sandbox pod carries `karpenter.sh/do-not-disrupt`,
+  so Karpenter does not move it to save money or to replace an old
+  machine. Nothing stops AWS from taking back a spot machine, and a
+  drain with `--force` still removes the pod: its sandbox then ends
+  (`failover.policy: recreate` makes it again on another worker).
+
 ## What `aerolvm k8s verify` checks
 
 Run `aerolvm k8s verify --namespace <release namespace> --worker-namespace
@@ -596,6 +693,15 @@ mode only; the
 Gateway rules run when the chart made Gateway API routes
 (`cluster.gateways.gatewayRef`); the probe runs once per runtime.
 
+In pod mode (section 12), found from the worker pods' own settings, no pod
+may be privileged at all. The rules that start "in pod mode" run in place
+of the privileged worker namespace and the worker egress policy, and the
+gateway rule runs in cluster mode only. The probe then uses the runtimes
+the install offers (`podMode.runtimeClasses`), and leaves out the egress
+gateway's ports, which sandbox pods reach by design. Whether the network
+plugin enforces NetworkPolicy at all is what the probe proves: with a
+plugin that ignores it, the probe reaches the Kubernetes API and fails.
+
 <!-- verify-rules:start -->
 - AerolVM pods found
 - images signed by the AerolVM release workflow
@@ -605,8 +711,14 @@ Gateway rules run when the chart made Gateway API routes
 - privileged containers only in the worker pods' runtime and agent
 - each worker pool's privilege mode
 - the worker namespace's Pod Security label is privileged
+- in pod mode, the worker namespace enforces restricted Pod Security
 - the release namespace enforces restricted Pod Security
 - a NetworkPolicy limits the worker pods' egress
+- in pod mode, the sandbox namespace enforces baseline or restricted Pod Security
+- in pod mode, the worker's Kubernetes rights stop at pods in the sandbox namespace
+- in pod mode, a NetworkPolicy limits what each sandbox pod reaches and who reaches it
+- in pod mode, each worker's sandbox pods may reach only that worker's egress gateway
+- in pod mode, the sandbox RuntimeClasses exist and an admission policy requires one
 - a NetworkPolicy limits who reaches the worker pods
 - a NetworkPolicy limits who reaches the servers
 - worker machines allow IMDSv2 only, with a hop limit of 1

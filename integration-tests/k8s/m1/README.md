@@ -163,7 +163,11 @@ The cost guards:
   `vm-n1.sh` ends it on any exit.
 - **A leak check.** `leak-check.sh` lists anything of the run still in AWS
   (cluster, machines, disks, network parts, load balancers, ECR, IAM, the
-  timer). It only reads. `down` runs it at the end.
+  timer). It only reads. `down` runs it at the end. It needs AWS CLI
+  2.34.35 or newer, and refuses to run on an older one. It asks EC2 to
+  include managed instances (EKS Auto Mode's machines), and older CLIs
+  cannot. So `up` checks the CLI first, before it makes anything. `down`
+  never checks it, so a teardown always runs.
 - **One account, one cluster.** Every step after `up` talks only to the
   kubeconfig `cluster.sh` wrote for this run, only if it names this EKS
   cluster, and only with this account's credentials. A refused step changes
@@ -174,7 +178,8 @@ The cost guards:
 ## How to run it
 
 You need: AWS credentials for the test account, the artifact bucket
-(`make itest-artifacts-init`), `aws`, `kubectl`, Helm 3.8 or newer (`HELM=`),
+(`make itest-artifacts-init`), AWS CLI 2.34.35 or newer (for the leak
+check), `kubectl`, Helm 3.8 or newer (`HELM=`),
 `terraform`, `jq`, `go`, `git`, `python3` and bash 4 or newer for
 `m1-eks.sh` (macOS: `brew install bash`). Run it from a checkout of the
 commit under test. The images, the chart and `aerolvm k8s verify` are built

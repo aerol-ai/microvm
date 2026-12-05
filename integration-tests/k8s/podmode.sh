@@ -230,6 +230,18 @@ grep -q -e "$canary" -e SB_TOOLBOX_TOKEN <<<"$spec" && leak=1
 step "the pod spec holds neither the env nor a toolbox token" "$leak" "found in the spec"
 rc="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["spec"]; print(s.get("runtimeClassName",""), s.get("automountServiceAccountToken"))' <<<"$spec")"
 [[ "$rc" == "runc False" ]]; step "the pod names its RuntimeClass and gets no API token ($rc)" $? "$rc"
+dnd="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["metadata"]["annotations"].get("karpenter.sh/do-not-disrupt",""))' <<<"$spec")"
+[[ "$dnd" == true ]]; step "Karpenter may not move the pod (karpenter.sh/do-not-disrupt: $dnd)" $? "$dnd"
+
+# A sandbox link cannot reach a pod-mode sandbox: a clear 501, the same on
+# a retry, and the sandbox unchanged (still private, no port kept).
+expose() { curl -s --max-time 30 -H "$auth" -w ' %{http_code}' -X POST "$api/sandboxes/$id/ports/8080"; }
+first="$(expose)"
+again="$(expose)"
+after="$(curl -s --max-time 30 -H "$auth" "$api/sandboxes/$id")"
+links="$(j "(d.get('allow_public_traffic') or False, len(d.get('exposed_ports') or []))" <<<"$after" 2>/dev/null || true)"
+[[ "$first" == *'"sandbox_links_unavailable"'*' 501' && "$again" == *'"sandbox_links_unavailable"'*' 501' && "$links" == "(False, 0)" ]]
+step "expose_port: 501 sandbox_links_unavailable, the same on a retry, and the sandbox unchanged ($links)" $? "$first / $again / $links"
 
 code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/stop")"
 gone="$(k -n "$sns" get pod "$id" -o name 2>&1 || true)"

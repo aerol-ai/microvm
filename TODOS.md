@@ -12,6 +12,83 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
+
+- **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds
+  machines, unattached volumes and a VPC's free network interfaces with
+  filtered `describe-instances`, `describe-volumes` and
+  `describe-network-interfaces` calls. None asks EC2 for managed
+  resources (`--include-managed-resources`). So it cannot see EKS Auto
+  Mode's machines, which are EC2 managed instances, or the disks and
+  network interfaces EC2 manages with them. In accounts that had no
+  managed resources before AWS added the visibility setting, EC2 hides
+  them from filtered lists by default.
+- **Why it is safe today:** `reap.sh` could not end a managed machine
+  even if it saw one: EC2 does not let you terminate a managed instance.
+  EKS ends those machines when their cluster is deleted, and `reap.sh`
+  deletes an expired Auto Mode cluster (it has no node groups to wait
+  for). After the m4p-1205a run, EC2 no longer knew its machine's
+  network interface when asked by ID. The M4 leak check
+  (`integration-tests/k8s/m1/leak-check.sh`) does ask, and checks each ID
+  the run recorded, so a leftover fails the run.
+- **Fix sketch:** add the flag to the three lists, behind the same AWS
+  CLI 2.34.35 check (`leak-check.sh --cli-check`). Skip terminate for a
+  machine whose `Operator.Managed` is true, and report it as ending with
+  its cluster.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
+## cluster.sh down's leftover cleanup cannot see EKS Auto Mode's disks and network interfaces (integration harness, EKS)
+
+- **What:** `remove_leftovers` in `integration-tests/k8s/cluster.sh`
+  deletes the free network interfaces and unattached volumes a run left,
+  found with filtered `describe-network-interfaces` and
+  `describe-volumes` calls. Neither asks EC2 for managed resources
+  (`--include-managed-resources`), so it cannot see the disks and network
+  interfaces EC2 manages with EKS Auto Mode's machines.
+- **Why it is safe today:** `cluster.sh down` deletes the Auto Mode
+  NodePool and then the cluster, and EKS ends the managed machines when
+  they go. After the m4p-1205a run, EC2 no longer knew its machine's
+  network interface when asked by ID. The M4 leak check runs right
+  after `cluster.sh down`. It asks for managed resources and checks each
+  ID the run recorded, so anything left fails the run. A leftover network
+  interface would also stop Terraform from deleting the run's VPC, which
+  fails the destroy.
+- **Caveat:** adding the flag needs AWS CLI 2.34.35 or newer, and a
+  failed list in `remove_leftovers` is skipped without a word. Without a
+  version check first, an older CLI would quietly stop the cleanup it
+  does today for the M1 kit, whose network interfaces and volumes are
+  not managed.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
+## `aerolvm k8s verify` reads two pod-mode rules by their text (CLI, Kubernetes)
+
+- **What:** two pod-mode checks in `cmd/aerolvm/k8s_podmode.go` stop short
+  of what they name.
+  - `k8sRuntimeClasses` takes an admission policy as the RuntimeClass rule
+    when one of its expressions contains `runtimeClassName`. An expression
+    that names the field and allows a pod without it still passes. Which
+    namespaces, pods and operations the policy and its binding take is
+    checked (their `matchConstraints` and `matchResources`).
+  - In cluster mode, `k8sGatewayPolicies` reads only the NetworkPolicies
+    for "each worker's sandboxes reach their own worker's gateway alone".
+    The probe's test sandboxes try private addresses and the API server,
+    not the gateway ports of other workers.
+- **Why:** found in the review of M4 PR 12 (#1579). Neither is a hole in
+  the install, which the chart makes right; they are what verify would
+  miss on a cluster someone changed by hand.
+- **Fix sketch:** for the first, make a test pod with no
+  `runtimeClassName` in the sandbox namespace with `--dry-run=server` and
+  expect the admission refusal, in place of the text match. For the
+  second, have one probe sandbox per worker dial another worker's gateway
+  port and expect a timeout.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## An orphaned recreate-policy sandbox answers 410 while it waits for room (API, cluster)
 
 - **What:** a `failover.policy=recreate` sandbox orphaned because no node had
@@ -742,6 +819,29 @@ the skip.
   Phase 3; the witness writer is `internal/service/secret_audit_witness.go`.
 - **Effort / priority:** L, P3.
 - **Depends on:** `plans/customer-key-custody.md` Phase 3 merged.
+
+---
+
+## A restart can leave split-mode sandboxes unable to start (containerd, privilege mode split)
+
+- **What:** in privilege mode split the root helper builds each sandbox's
+  network namespace and pins it under `/run/aerolvm-rootd/netns`. That
+  folder is on no pod volume, so after a worker restart the pin file is
+  gone. The helper host has no `PinLive`, so `RuntimeHandoff.Renew`
+  (`internal/network/netns/handoff.go`) does nothing there, and a stopped
+  sandbox made before the restart likely cannot start again: its task
+  joins a namespace that no longer exists. Single mode has this fixed by
+  `Renew` (#1590).
+- **Why it is only a TODO:** found in review of #1590 by reading the code;
+  not reproduced. Split mode was left as it was on purpose in #1590.
+- **Fix:** give the helper's host a `PinLive` (an open plus fstatfs of the
+  pin, as `Host.PinLive` does) and a way to build a held slot again
+  through the helper, then let `Renew` run in split mode. Check where the
+  helper's IPAM state lives first: `Renew` assumes the lease state lasts
+  as long as the pin folder.
+- **Start:** `internal/runtime/containerd/netns_renew.go` (`renewNetns`),
+  the helper's netns host, and the worker pod's volumes in the chart.
+- **Effort / priority:** M, P2.
 
 ---
 

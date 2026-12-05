@@ -104,3 +104,46 @@ func TestChartGuardsWorkerEvictions(t *testing.T) {
 		t.Errorf("the eviction rule has an objectSelector, which an Eviction never matches: %+v", evict.ObjectSelector)
 	}
 }
+
+// The chart sends AerolCluster creates, and nothing else, to the name
+// check, failing open: an update is never refused for names, and on a
+// first install the operator is not up to answer (the cluster controller
+// refuses the same names then). Same rendered chart as above.
+func TestChartChecksClusterNamesOnCreate(t *testing.T) {
+	path := os.Getenv("AEROLVM_CHART_OPERATOR")
+	if path == "" {
+		t.Skip("AEROLVM_CHART_OPERATOR not set: no rendered chart to check")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []admissionregistrationv1.ValidatingWebhook
+	for _, doc := range strings.Split("\n"+string(raw), "\n---") {
+		var c admissionregistrationv1.ValidatingWebhookConfiguration
+		if err := yaml.Unmarshal([]byte(doc), &c); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		for _, h := range c.Webhooks {
+			for _, r := range h.Rules {
+				if slices.Contains(r.Resources, "aerolclusters") {
+					found = append(found, h)
+				}
+			}
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("the chart sends AerolClusters to %d webhook rules, want 1", len(found))
+	}
+	h := found[0]
+	if r := h.Rules[0]; len(h.Rules) != 1 || !slices.Equal(r.Operations, []admissionregistrationv1.OperationType{admissionregistrationv1.Create}) ||
+		!slices.Equal(r.APIGroups, []string{v1.GroupVersion.Group}) || !slices.Equal(r.APIVersions, []string{v1.GroupVersion.Version}) {
+		t.Errorf("the rule must be AerolCluster CREATE only: %+v", h.Rules)
+	}
+	if h.ClientConfig.Service == nil || h.ClientConfig.Service.Path == nil || *h.ClientConfig.Service.Path != ClusterNamesPath {
+		t.Errorf("the rule must call %s", ClusterNamesPath)
+	}
+	if h.FailurePolicy == nil || *h.FailurePolicy != admissionregistrationv1.Ignore {
+		t.Error("the rule must fail open (failurePolicy Ignore)")
+	}
+}

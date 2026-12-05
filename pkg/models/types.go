@@ -959,6 +959,11 @@ type CreateSandboxRequest struct {
 	// (plans/sandbox-cloud-identity.md). It rides the replicated spec, so a
 	// failover recreate keeps it; it holds no secret.
 	Identity *IdentityRequest `json:"identity,omitempty"`
+	// Confidential asks for a confidential sandbox (confidential.go): it
+	// runs only on a node whose guests the host cannot read, or the create
+	// is refused. It rides the replicated spec, so a failover recreate
+	// keeps the demand. No facade sets it.
+	Confidential *ConfidentialRequest `json:"confidential,omitempty"`
 }
 
 func (r CreateSandboxRequest) ImageDistribution() ImageDistributionMetadata {
@@ -1241,6 +1246,11 @@ type Sandbox struct {
 	// Identity is the sandbox's cloud identity, when it was created with
 	// one (plans/sandbox-cloud-identity.md). It never carries the token.
 	Identity *SandboxIdentity `json:"identity,omitempty"`
+	// Confidential is set on a sandbox that runs as a confidential guest:
+	// the profile its create got. Only the create writes it, with the row;
+	// any path that carries the row to another node carries it unchanged.
+	// Nil for any other sandbox and for a row made before the field.
+	Confidential *SandboxConfidential `json:"confidential,omitempty"`
 }
 
 // ModuleRefForCreate returns the WASM module reference from a create request.
@@ -1825,6 +1835,13 @@ const ErrorCodeMountToolUnavailable = "mount_tool_unavailable"
 // Retrying won't help; the operator turns external storage on, or the
 // caller creates the sandbox without the mount.
 const ErrorCodeMountsUnavailable = "mounts_unavailable"
+
+// ErrorCodeSandboxLinksUnavailable is returned (501) for an expose_port on a
+// sandbox this node cannot give a link: a pod-mode sandbox on Kubernetes,
+// whose ports answer only its own worker, with no HTTPS edge in front.
+// Nothing is changed, so a retry gets the same answer; the sandbox's
+// toolbox API still works through the node's API.
+const ErrorCodeSandboxLinksUnavailable = "sandbox_links_unavailable"
 
 // ErrorCodeOverloaded is returned (503, with Retry-After) when the node shed
 // the request: it already runs as many requests of that kind (cluster-wide

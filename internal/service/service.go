@@ -41,6 +41,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/docker"
@@ -590,8 +591,8 @@ type Service struct {
 	warmPoolKick     chan struct{}
 	warmPoolKickOnce sync.Once
 
-	// runtimeOffers caches the cluster's runtime offers for GET
-	// /v1/runtimes (runtimes.go).
+	// runtimeOffers caches the cluster's runtime and confidential offers
+	// for GET /v1/runtimes and GET /v1/confidential (runtimes.go).
 	runtimeOffers runtimeOffersCache
 
 	// API tokens (api_tokens.go). apiTokenSet is the single-node in-memory
@@ -2027,6 +2028,14 @@ func (s *Service) replayClusterExposedPorts(ctx context.Context, id string, expo
 	var firstErr error
 	for port, route := range exposedPorts {
 		if _, err := s.exposePort(ctx, id, port, route.Protocol, route.Visibility, route.HostPort); err != nil {
+			if errors.Is(err, ErrPodLinksUnsupported) {
+				// A port stored before pod mode refused links: nothing can
+				// serve it, and every retry gets the same answer, so it must
+				// not fail the recreate the owner watcher would retry.
+				s.logger.Info("cluster: a pod-mode sandbox's stored port is not exposed again; pod mode serves no links",
+					"sandbox_id", id, "port", port)
+				continue
+			}
 			s.logger.Warn("cluster: re-expose after recreate failed; owner watcher will retry",
 				"sandbox_id", id, "port", port, "protocol", route.Protocol, "host_port", route.HostPort, "err", err)
 			if firstErr == nil {
@@ -2322,6 +2331,14 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// catches a router on an older build or labels changed by a restart. An
 	// in-memory map compare, so no boot-path cost.
 	if err := s.checkPlacementRule(&req); err != nil {
+		return nil, err
+	}
+	// A create with the confidential field: checked, its runtime settled
+	// to firecracker-nitro, and refused unless this node's guests are
+	// confidential with the profile asked for (confidential.go). After the
+	// image normalization, which pins image_digest into the image. Field
+	// reads only, so no boot-path cost.
+	if err := s.checkConfidentialCreate(&req); err != nil {
 		return nil, err
 	}
 	clock.Mark("svc_validate")
@@ -3349,7 +3366,8 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		// The guest asks for its token while it boots, before the row
 		// exists: a node that is its own server checks the attestation
 		// against this create (confidential_release.go). A map write.
-		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image, identity: *req.Identity})()
+		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image,
+			command: confidential.CommandText(req.ContainerCommand), identity: *req.Identity})()
 	}
 	if gatewayMode && !hasBinariesRule(req.NetworkEgressRules) {
 		if cr, ok := runtime.AsContainerRuntime(s.firecracker); ok {
@@ -3472,6 +3490,9 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		TemplateID:    strings.TrimSpace(req.TemplateID),
 		OverlaySizeGB: req.OverlaySizeGB,
 		Durability:    req.Durability,
+		// The profile its guest runs, on a confidential node; written with
+		// the row the create already writes.
+		Confidential: s.sandboxConfidential(),
 	}
 	if len(req.CustomDomains) > 0 {
 		sandbox.CustomDomains = make([]models.CustomDomain, 0, len(req.CustomDomains))
@@ -4163,6 +4184,8 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if err != nil {
 		return nil, err
 	}
+	// Read before anything below changes the row in memory.
+	failStatus := s.failedStartStatus(sandbox)
 	// A row a move release fenced, which this process never saw (it
 	// restarted since): refused like any fenced sandbox until the fence in
 	// the row lapses (R11), and after that started only once the leader
@@ -4242,6 +4265,15 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		releaseAdmission()
 		return nil, err
 	}
+	// A WASM or isolate sandbox's egress is enforced by its runtime's own
+	// proxy, not host rules: the proxy takes the stored policy now, before
+	// the sandbox runs (egressUnsupportedOnStart lets it through below).
+	if err := s.enforceMediatedEgressOnStart(ctx, sandbox); err != nil {
+		_ = s.mounts.UnmountAll(id)
+		releaseAdmission()
+		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
+		return nil, err
+	}
 	var state *models.SandboxRuntimeState
 	if s.isWasmSandbox(sandbox) {
 		if host, ok := s.wasm.(wasmruntime.StartHost); ok {
@@ -4252,14 +4284,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			if err := s.attachWasmRegistryAuth(ctx, sandbox); err != nil {
 				_ = s.mounts.UnmountAll(id)
 				releaseAdmission()
-				_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+				_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 				return nil, err
 			}
 			state, err = host.StartSandbox(ctx, sandbox, hostBinds)
 			if err != nil {
 				_ = s.mounts.UnmountAll(id)
 				releaseAdmission()
-				_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+				_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 				s.invalidateWarm(id)
 				return nil, err
 			}
@@ -4293,6 +4325,13 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		} else {
 			state, err = rt.Start(startCtx, s.runtimeRef(sandbox))
 		}
+		if err == nil && state == nil {
+			// No state and no error: the runtime does not have the
+			// sandbox (the isolate driver answered so for one it never
+			// registered). Everything below reads the state, so it is a
+			// failed start.
+			err = fmt.Errorf("start %s: the runtime answered no state: %w", id, runtime.ErrInstanceNotFound)
+		}
 		if err != nil {
 			kmsGate.undo()
 			_ = s.mounts.UnmountAll(id)
@@ -4311,7 +4350,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 				s.invalidateWarm(id)
 				return nil, err
 			}
-			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 			s.invalidateWarm(id)
 			return nil, err
 		}
@@ -4327,8 +4366,18 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// A start answers whatever stopped the sandbox. The store writes these
 	// only with the status change, so a start racing its own start event
 	// still lands one clean record.
+	answered := sandbox.StatusReason
 	sandbox.StatusReason = ""
 	sandbox.ExitCode = nil
+	// It also clears the error of a start that failed before (the store
+	// writes last_error with every write): a stopped row with last_error is
+	// how a failed start shows (start_failure.go), and a started one must
+	// not keep showing it. A restart on failure keeps it: there it is the
+	// record of the crash the restart answered, shown with the restarted
+	// reason and the crash's exit code.
+	if cause != startForRestart || !isRestartFailureReason(answered) {
+		sandbox.LastError = ""
+	}
 	sandbox.UpdatedAt = time.Now().UTC()
 	if cause != startForRestart {
 		sandbox.LastActiveAt = time.Now().UTC()
@@ -4342,7 +4391,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		kmsGate.undo()
 		_ = s.mounts.UnmountAll(id)
 		releaseAdmission()
-		_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 		return nil, err
 	}
 	// Put the stored egress policy back before the start reports success or
@@ -4375,7 +4424,7 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			_ = rt.Stop(ctx, s.runtimeRef(sandbox))
 			_ = s.mounts.UnmountAll(id)
 			releaseAdmission()
-			_ = s.store.UpdateStatus(ctx, id, models.SandboxStatusError, err.Error())
+			_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
 			return nil, err
 		}
 	} else if err := egressUnsupportedOnStart(sandbox); err != nil {
@@ -4394,7 +4443,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		}
 	}
 
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the run state: the rest of the row was read before the runtime
+	// call, and a policy change, new tags or a resize made since then are
+	// the row's now (store.RunState).
+	run := store.RunStateOf(sandbox)
+	if cause != startForRestart {
+		run.LastActiveAt = &sandbox.LastActiveAt
+	}
+	if err := s.store.WriteRunState(ctx, id, run); err != nil {
 		return nil, err
 	}
 	// A start by a call answers a crash too: a restart still waiting for
@@ -4412,9 +4468,24 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	s.settleEgressAttach(id)
 	s.settleEnforcedEgress(ctx, sandbox, clearGen)
 	warmGen := s.warmGen.Load()
-	refreshed, err := s.store.Get(ctx, id)
+	// Under the policy lock: a change that read the row before the write
+	// above (it said stopped) may still be storing its policy, in a cluster
+	// after a Raft commit. This read waits for it, so its policy is in this
+	// read; a change that starts after it reads started and applies itself.
+	refreshed, err := s.getAfterPolicyChange(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	// A policy change that came after this start put its policy in, and
+	// before its row said started, found a stopped container: it was stored
+	// with its transition recorded, and applied to nothing. The row keeps it
+	// (the run-state write above), so finish it now, as reconcile's next
+	// pass would, rather than run the older policy until then. Only then:
+	// with no such change the two policies are the same.
+	if refreshed.Status == models.SandboxStatusStarted && !samePolicy(sandbox, refreshed) {
+		if err := s.rebuildEgress(ctx, id, sandbox, false); err != nil {
+			s.logger.Warn("egress: a policy changed during the start was not applied; held", "sandbox_id", id, "error", err)
+		}
 	}
 	s.syncAllowedPorts(ctx, refreshed)
 	// Populate the warm-preflight cache so the convoy of HTTP requests
@@ -4428,9 +4499,16 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 }
 
 // egressUnsupportedOnStart refuses a start on a runtime without host rules
-// when the sandbox has egress enforcement for them to carry.
+// when the sandbox has egress enforcement for them to carry. A runtime that
+// enforces egress in its own proxy (WASM, isolate) is not refused: its
+// proxy took the stored policy before the start (enforceMediatedEgressOnStart).
+// That is the rule create uses (requireNetRules, models.RuntimeMediatesEgress).
+// It used to refuse them too, so a stopped WASM or isolate sandbox with any
+// egress policy could not be started again.
 func egressUnsupportedOnStart(sb *models.Sandbox) error {
 	switch {
+	case models.RuntimeMediatesEgress(sb.Runtime):
+		return nil
 	case sb.NetworkBlockAll:
 		return fmt.Errorf("apply network block on start: runtime %q does not support network_block_all", sb.Runtime)
 	case isGatewayMode(sb):
@@ -5550,7 +5628,19 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 		sandbox.DiskGB = req.DiskGB
 	}
 	sandbox.UpdatedAt = time.Now().UTC()
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the size: a resize does not hold the lifecycle lock, so a start
+	// or stop may have changed the rest of the row since its read.
+	if err := s.store.SetResources(ctx, id, sandbox.AuditIncarnationID, sandbox.CPU, sandbox.MemoryMB, sandbox.DiskGB, sandbox.UpdatedAt); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// The sandbox was destroyed during the resize, or destroyed and
+			// created again with this ID. Nothing is put back: its runtime
+			// is gone or going, and a new sandbox's runtime may answer to
+			// the same ref (the ID, for Firecracker, WASM and isolate). The
+			// deferred undo gives the quota hold back; it leaves an entry a
+			// destroy released or a new sandbox wrote alone. Host admission
+			// is the destroy's to release, after its row delete.
+			return nil, err
+		}
 		settled = !s.revertResizeAfterStoreFailure(ctx, rt, &before, req, err)
 		return nil, err
 	}
@@ -5757,6 +5847,11 @@ func (s *Service) exposePort(ctx context.Context, id string, port int, protocol,
 	requestedVisibility, err := models.ValidExposedPortVisibility(visibility)
 	if err != nil {
 		return models.ExposePortResponse{}, fmt.Errorf("%w: %v", ErrTokenVisibilityInvalid, err)
+	}
+	// Pod mode: no link can reach the pod. Before the public flip below,
+	// so a refused call changes nothing.
+	if isPodSandbox(sandbox) {
+		return models.ExposePortResponse{}, ErrPodLinksUnsupported
 	}
 	// IRON RULE (plans/custom-domains.md): a sandbox with custom domains
 	// cannot also publish protocol=tcp/tls exposures. The L4 listener is
@@ -7329,7 +7424,9 @@ func (s *Service) Reconcile(ctx context.Context) error {
 					continue
 				}
 			}
-			if s.isFirecrackerSandbox(sandbox) && sandbox.Status == models.SandboxStatusStopped {
+			// A Firecracker sandbox with no VM is not gone while its kept
+			// disk is its state (start_failure.go).
+			if s.isFirecrackerSandbox(sandbox) && reconcileKeepsUnlistedFirecracker(sandbox) {
 				if s.admitter != nil {
 					s.admitter.Release(sandbox.ID)
 				}
@@ -7671,8 +7768,18 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, models.StatusReasonReconcile)
 			recordSandboxStop(models.StatusReasonReconcile)
 		}
-		err := s.store.Upsert(ctx, sandbox)
+		// Only the run state: this pass read every row before it asked the
+		// runtimes, and a change made since (a policy, tags, lifecycle
+		// settings, activity) is the row's now. The URL is written only if
+		// public traffic is still what it was made for.
+		run := store.RunStateOf(sandbox)
+		run.PublicURL, run.PublicURLAllow = &sandbox.PublicURL, sandbox.AllowPublicTraffic
+		err := s.store.WriteRunState(ctx, sandbox.ID, run)
 		recordFound(err)
+		if errors.Is(err, store.ErrNotFound) {
+			// Destroyed during the pass: nothing to record.
+			continue
+		}
 		if err != nil {
 			return err
 		}

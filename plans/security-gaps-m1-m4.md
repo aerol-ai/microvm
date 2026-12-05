@@ -1715,10 +1715,10 @@ cluster-wide rights (its issue #1440).
 | | Default install | Pod mode |
 |---|---|---|
 | Privileged pods | One container (`runtime`) after M1 | **None** |
-| Cold create | 232 ms p50 (gVisor, EKS) | About agent-sandbox's: 1–4 s, depending on the RuntimeClass |
-| Warm create | 19 ms | Env push plus start: 77 ms p50 on kind through the API, the claim itself about 7 ms (M4 PR 9; cold 2,131 ms p50 on the same kind) |
+| Cold create | 232 ms p50 (gVisor, EKS) | 5,491 ms p50 on EKS Auto Mode, `isolated-sandbox` (live, below). The plan's guess was 1–4 s |
+| Warm create | 19 ms | 33 ms p50 on EKS through the API (live, below). On kind: 77 ms p50, the claim itself about 7 ms (M4 PR 9; cold 2,131 ms p50 on the same kind) |
 | Sandboxes per machine | 1,000 (m7i.4xlarge) | The pod limit, or 5 per vCPU on Nitro |
-| Kubernetes writes per sandbox | 0 | 2 cold, 0 warm |
+| Kubernetes writes per sandbox | 0 | AerolVM's own: 2 cold (the pod's create and its delete), 0 warm on the create path. Live, all writers: 20.3 per cold create (below) |
 | Snapshots, moves with memory | Yes | No |
 | Egress by hostname, audit, sealed env, SSO, SDKs, facades | Yes | Yes |
 
@@ -1733,12 +1733,95 @@ pod is gone, or after the lease has lapsed plus a grace period. So two
 copies never run at once, even with the old node unreachable, and the new
 pod never clashes with a surviving one of the same name.
 
+**Live numbers: run m4p-1205b, 2026-12-05.** EKS Auto Mode, sandboxes on
+`isolated-sandbox`, m6i.xlarge machines, from main `f7a102abf`
+(`integration-tests/k8s/m4/m4-eks.sh`). It cost $1.11, and nothing of it
+was left in AWS. N1 ran from a pod in the cluster, with one worker open:
+
+| N1, pod mode | p50 | p90 | p99 |
+|---|---|---|---|
+| Cold create (1 CPU, 512 MB, skips the warm pool), 30 | 5,491 ms | 5,529 ms | 6,467 ms |
+| Warm create (0.25 CPU, 256 MB), 30 of 30 from the pool | 33 ms | 39 ms | 43 ms |
+| Burst: 10 creates at once, all made in 46.5 s | 39,118 ms | 46,470 ms | 46,511 ms |
+| Exec round trip, 20 | 10 ms | 11 ms | 45 ms |
+
+- Kubernetes writes, counted as watch events on the sandbox namespace's
+  pods and events: 609 for 30 cold creates (20.3 each: 12.3 pod writes,
+  8.0 events), and 602 for 30 warm creates (20.1 each). These count every
+  writer. AerolVM's own are 2 per cold create: the driver's only writes are
+  the pod's create and its delete. A warm create makes no write: the claim
+  writes nothing, and the refill that replaces the pod and the delete at
+  the end are off the create path. The rest are the scheduler's binding,
+  the kubelet's status updates, the final removal and the events. The run
+  did not record who made each write; the kit now does (`pm_writes` in
+  `n1/bench.sh`).
+- The burst: 2 creates came from the warm pool (59 and 84 ms), 2 were cold
+  (about 6 s), and 6 took 39 to 46 s, all of it in the worker's wait for
+  its pod. The 6 most likely waited for a new machine: the run made one
+  during N1, and Auto Mode removed it once it was empty. The run kept no
+  pod or machine times to prove it; the kit now keeps them.
+
+Proven on EKS: pod mode's walls (`aerolvm k8s verify`, twice), a sandbox's
+gateway is its own worker's (checked on three workers: the first one in
+us-east-1a, and the two the failover and the drain moved a sandbox to; not
+on the us-east-1b worker, whose create failed), a sandbox that cannot
+reach another worker's gateway, failover
+behind the fence (the new pod made only once the old one was gone, 62 s
+after its worker went), a lost worker's unfenced sandbox swept, and drain.
+Not proven: a sandbox in the second zone (the create had no answer in
+240 s; most likely there was no room for a machine under the NodePool's
+16-CPU limit), the fenced pod ending by its own lease (one failed read was
+taken as "gone"), and a cut-off worker kept (EKS keeps flows that were
+open before a network policy, so the worker was never cut off). The kit's
+README lists what it now records for each.
+
 ### 6.5 Tests
 
 Offline: the driver against client-go's fake clientset. Kind (tag-gated):
 gVisor as a RuntimeClass, the full create, exec, files, egress and warm-pool
 proof. Live: EKS Auto Mode with `isolated-sandbox`, and the N1 benchmark for
 the numbers in 6.4.
+
+### 6.6 What PR 12 added (2026-12-04)
+
+Writing the pod mode page (PR 11) turned up gaps in pod mode itself. PR 12
+closes them in one PR:
+
+- **Links.** A pod-mode sandbox takes calls only from its own worker, and
+  pod mode runs no HTTPS edge, so a link can never reach it. A port expose
+  now answers `501 sandbox_links_unavailable` and changes nothing (before:
+  `200`, a dead link, and the sandbox made public). The facades follow: the
+  Daytona preview link answers 501, and an E2B create with `mcp` fails with
+  501 and rolls back. A failover recreate skips a stored port instead of
+  failing.
+- **Egress refusal text.** On a worker whose NetworkPolicy is not marked
+  enforced, a request for egress rules names the pod-mode settings to set,
+  not the host firewall's text.
+- **The toolbox image follows the release.** With `podMode.toolbox.image`
+  empty, new sandbox pods get the running release's toolboxd after an
+  upgrade. A sandbox with another version is counted and logged once.
+- **Pull before the upgrade swap.** The operator pulls the new agent image
+  onto the machine with a short-lived pod before it restarts the worker, so
+  the worker is down only for its restart, not for the download. A pull
+  that fails or runs past 10 minutes holds the swap (event
+  `PrePullFailing`). A kubelet that refuses the pull pod, as on a full
+  machine, is tried 3 times; then the swap goes on without it (event
+  `PrePullSkipped`). The worker pod owns the pull pod, and both go with the
+  node.
+- **Sandbox pod node pools.** `podMode.sandboxPods` sets a nodeSelector and
+  tolerations for sandbox pods.
+- **Karpenter.** Every sandbox pod carries `karpenter.sh/do-not-disrupt:
+  "true"`, so a consolidation does not end a running sandbox.
+- **The egress operator file in the chart.** `podMode.egressOperatorFile`
+  mounts the operator's egress file in sandboxd and the egress gateway, so
+  private hosts in an internal zone can be reached.
+- **Verify.** `aerolvm k8s verify` checks a pod-mode install against pod
+  mode's own walls (six checks): Pod Security on the worker and sandbox
+  namespaces, the worker's rights, the sandbox pods' NetworkPolicy, each
+  worker's own egress gateway, and the RuntimeClasses with the admission
+  policy that requires one. Two checks still read text rather than ask the
+  cluster (the RuntimeClass name in the policy, and the cluster-mode
+  gateway path); they are in `TODOS.md`.
 
 ---
 

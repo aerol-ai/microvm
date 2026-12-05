@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -213,6 +215,178 @@ func TestEvacuateNodeNeedsTheLeader(t *testing.T) {
 	var nilC *Cluster
 	if _, err := nilC.EvacuateNode(context.Background(), "n", EvacuateRequest{}); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("nil = %v", err)
+	}
+}
+
+// pickRig is a leader that is also the source, draining, with one worker
+// (wkr-b) that has room for small sandboxes only. On the source are stuck
+// recreate-policy sandboxes, sb-big-000 and on, too large for any worker,
+// so their target picks find none, and after them by ID one that fits,
+// sb-small.
+func pickRig(t *testing.T, name string, stuck int) (*Cluster, *fakeMoves, func()) {
+	t.Helper()
+	c, cleanup := newTestClusterWithCfg(t, name, true, nil, func(cfg *config.Config) {
+		cfg.NodeRole = config.NodeRoleMixed
+	})
+	waitForLeader(t, c, 10*time.Second)
+	moves := &fakeMoves{}
+	c.AttachMoveHandler(moves)
+	c.moves.mu.Lock()
+	c.moves.peers = map[string]MoveHandler{"wkr-b": &fakeMoves{}}
+	c.moves.mu.Unlock()
+	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true}
+	self, _ := c.gossip.lookupMember(c.nodeID)
+	self.Role = config.NodeRoleMixed
+	seedGossipView(t, c, []Member{self, {NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room}})
+	place := func(id string, memoryMB int) {
+		p := failoverRecreatePlacement(id, c.nodeID)
+		p.Spec.MemoryMB = memoryMB
+		raw, err := encodeCommand(command{Op: opPlace, SandboxID: id, OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID,
+			IncarnationID: p.IncarnationID, Spec: p.Spec})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.raft.raft.Apply(raw, 2*time.Second).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range stuck {
+		place(fmt.Sprintf("sb-big-%03d", i), 1<<20)
+	}
+	place("sb-small", 128)
+	applyDrain(t, c, c.nodeID)
+	return c, moves, cleanup
+}
+
+// failedIDs is the sandboxes a pass reports as failed or not moved, as a
+// sorted list.
+func failedIDs(res EvacuateResult) string {
+	ids := make([]string, 0, len(res.Failed))
+	for id := range res.Failed {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
+}
+
+// bigIDs is sb-big-from to sb-big-to, both included.
+func bigIDs(from, to int) []string {
+	var ids []string
+	for i := from; i <= to; i++ {
+		ids = append(ids, fmt.Sprintf("sb-big-%03d", i))
+	}
+	return ids
+}
+
+// A sandbox whose target pick finds none takes no move slot: the pass goes
+// on to the next. Here more sandboxes than a pass has slots are too large
+// for any worker, and come before one that fits. Before, they used every
+// slot of every pass: the one that fits never moved before the deadline,
+// and was then stopped with the rest. The deadline does not change: what
+// cannot move is stopped.
+func TestEvacuateNodePicksPastSandboxesWithNoTarget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	stuck := defaultEvacuateMoves + 1
+	c, moves, cleanup := pickRig(t, "ldr-pick", stuck)
+	defer cleanup()
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(res.Moved, ",") != "sb-small" || strings.Join(moves.released, ",") != "sb-small" {
+		t.Fatalf("first pass = %+v, released %v", res, moves.released)
+	}
+	if got, want := failedIDs(res), strings.Join(bigIDs(0, stuck-1), ","); got != want {
+		t.Fatalf("failed %s, want %s", got, want)
+	}
+	for id, why := range res.Failed {
+		if why != ErrNoReassignTarget.Error() {
+			t.Fatalf("%s: why = %q", id, why)
+		}
+	}
+	if res.RemainingMovable != stuck || res.Remaining != 0 || res.Done || res.Stopped != 0 {
+		t.Fatalf("first pass = %+v", res)
+	}
+
+	res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{StopRemaining: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stopped != stuck || res.Remaining != stuck || res.RemainingMovable != 0 || strings.Join(moves.stopped, ",") != strings.Join(bigIDs(0, stuck-1), ",") {
+		t.Fatalf("deadline pass = %+v, stopped %v", res, moves.stopped)
+	}
+	if strings.Join(moves.released, ",") != "sb-small" {
+		t.Fatalf("released %v", moves.released)
+	}
+}
+
+// At most maxEvacuatePickFailures picks find none in one pass, and the next
+// pass goes on after the last sandbox tried, wrapping round to the first.
+// So a sandbox behind more than that many still gets its pick, on a later
+// pass. A new leader, with no memory of the node, starts from the first.
+func TestEvacuateNodeBoundsPicksWithNoTarget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	stuck := maxEvacuatePickFailures + 6
+	c, moves, cleanup := pickRig(t, "ldr-pick-cap", stuck)
+	defer cleanup()
+	pass := func(name string, wantMoved string, wantFailed []string) {
+		t.Helper()
+		res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(wantFailed)
+		if got := failedIDs(res); got != strings.Join(wantFailed, ",") {
+			t.Fatalf("%s: failed %s, want %s", name, got, strings.Join(wantFailed, ","))
+		}
+		if got := strings.Join(res.Moved, ","); got != wantMoved {
+			t.Fatalf("%s: moved %q, want %q", name, got, wantMoved)
+		}
+	}
+	most := maxEvacuatePickFailures
+	pass("the first pass", "", bigIDs(0, most-1))
+	// After sb-big-063: the six left, sb-small, then from the first again,
+	// up to sb-big-057.
+	left := stuck - most
+	pass("the next pass", "sb-small", append(bigIDs(most, stuck-1), bigIDs(0, most-left-1)...))
+	if strings.Join(moves.released, ",") != "sb-small" {
+		t.Fatalf("released %v", moves.released)
+	}
+	// After sb-big-057: the twelve to the end, then from the first again.
+	last := most - left - 1
+	left = stuck - last - 1
+	pass("the pass after", "", append(bigIDs(last+1, stuck-1), bigIDs(0, most-left-1)...))
+	// A new leader has no memory of the node: it starts from the first.
+	c.keepDecommission(c.nodeID, nil)
+	pass("a new leader's first pass", "", bigIDs(0, most-1))
+}
+
+// rotateAfter starts at the first ID after the given one, and wraps.
+func TestRotateAfter(t *testing.T) {
+	movable := []evacuee{{p: Placement{SandboxID: "a"}}, {p: Placement{SandboxID: "b"}}, {p: Placement{SandboxID: "c"}}, {p: Placement{SandboxID: "d"}}}
+	for _, tc := range []struct{ after, want string }{
+		{"", "a,b,c,d"},
+		{"b", "c,d,a,b"},
+		{"bb", "c,d,a,b"}, // an ID that has left since
+		{"d", "a,b,c,d"},
+		{"z", "a,b,c,d"},
+		{"0", "a,b,c,d"},
+	} {
+		got := rotateAfter(movable, tc.after)
+		ids := make([]string, len(got))
+		for i, e := range got {
+			ids[i] = e.p.SandboxID
+		}
+		if strings.Join(ids, ",") != tc.want {
+			t.Fatalf("after %q: %v, want %s", tc.after, ids, tc.want)
+		}
+	}
+	if movable[0].p.SandboxID != "a" || movable[3].p.SandboxID != "d" {
+		t.Fatalf("the input changed: %v", movable)
 	}
 }
 
@@ -707,6 +881,48 @@ func TestDecommissionMemory(t *testing.T) {
 	}
 }
 
+// A hold is for one lifetime of one sandbox on one node, ends at its time,
+// and goes with the sandbox when it leaves the node (it moved or was
+// deleted) or with the node's whole memory (deleted, or uncordoned:
+// TestForgetUncordoned).
+func TestMoveHold(t *testing.T) {
+	c := &Cluster{}
+	now := time.Now()
+	p := Placement{SandboxID: "sb-a", IncarnationID: "inc-1"}
+	until := now.Add(MoveFenceTTL)
+	c.holdMove("n1", p, until)
+	for _, tc := range []struct {
+		name string
+		node string
+		p    Placement
+		at   time.Time
+		want time.Time
+	}{
+		{"the same lifetime", "n1", p, now, until},
+		{"a new lifetime is not held", "n1", Placement{SandboxID: "sb-a", IncarnationID: "inc-2"}, now, time.Time{}},
+		{"another sandbox", "n1", Placement{SandboxID: "sb-b", IncarnationID: "inc-1"}, now, time.Time{}},
+		{"another node", "n2", p, now, time.Time{}},
+		{"just before it ends", "n1", p, until.Add(-time.Nanosecond), until},
+	} {
+		if got := c.heldUntil(tc.node, tc.p, tc.at); !got.Equal(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// Once it ends it is forgotten, so a later read finds nothing either.
+	if got := c.heldUntil("n1", p, until); !got.IsZero() {
+		t.Fatalf("an ended hold still holds: %v", got)
+	}
+	if _, ok := c.moves.decom["n1"].held["sb-a"]; ok {
+		t.Fatal("an ended hold is still remembered")
+	}
+	c.holdMove("n1", p, until)
+	c.holdMove("n1", Placement{SandboxID: "sb-b", IncarnationID: "inc-1"}, until)
+	c.keepDecommission("n1", map[string]bool{"sb-b": true})
+	if !c.heldUntil("n1", p, now).IsZero() || c.heldUntil("n1", Placement{SandboxID: "sb-b", IncarnationID: "inc-1"}, now).IsZero() {
+		t.Fatal("keepDecommission kept the hold of a sandbox that left the node, or dropped one still there")
+	}
+}
+
 // A pass cuts its moves at its budget, or a little before its caller's
 // deadline, keeping back at most a fifth of the caller's time.
 func TestPassMovesDeadline(t *testing.T) {
@@ -775,9 +991,14 @@ func TestForgetUncordoned(t *testing.T) {
 		c := &Cluster{}
 		p := Placement{SandboxID: "sb-a", IncarnationID: "inc-1"}
 		c.markUnmovable("n1", p, "its move past the deadline failed")
+		held := Placement{SandboxID: "sb-h", IncarnationID: "inc-1"}
+		c.holdMove("n1", held, time.Now().Add(time.Hour))
 		c.forgetUncordoned(tc.cmd)
 		if forgot := c.unmovableReason("n1", p) == ""; forgot != tc.forget {
 			t.Errorf("%s: forgot %v, want %v", tc.name, forgot, tc.forget)
+		}
+		if forgot := c.heldUntil("n1", held, time.Now()).IsZero(); forgot != tc.forget {
+			t.Errorf("%s: forgot the hold %v, want %v", tc.name, forgot, tc.forget)
 		}
 	}
 }

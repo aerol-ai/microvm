@@ -9,6 +9,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/privmode"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -136,5 +137,45 @@ func TestHostLabels(t *testing.T) {
 	}
 	if pool[cluster.CheckpointMovesLabel] != "" {
 		t.Fatal("hostLabels wrote into the config's own map")
+	}
+}
+
+// A node's capacity reports confidential guests, their profile and their
+// KMS fingerprint only when it offers firecracker-nitro in confidential
+// mode: the profile is what draws creates with the confidential field, so
+// a node in direct mode, or one that does not offer the runtime, reports
+// none. The fingerprint needs a KMS key too.
+func TestConfidentialHost(t *testing.T) {
+	nitro := []string{models.RuntimeDocker, models.RuntimeFirecrackerNitro}
+	const key = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	const issuer = "https://issuer.example.com"
+	confidentialCfg := config.Config{FirecrackerBackend: config.FirecrackerBackendNitro,
+		FirecrackerNitroMode: config.FirecrackerNitroModeConfidential, FirecrackerNitroProfile: "sealed"}
+	withKMS := confidentialCfg
+	withKMS.ConfidentialKMSKeyARN, withKMS.IdentityIssuerURL = key, issuer
+	direct := withKMS
+	direct.FirecrackerNitroMode = config.FirecrackerNitroModeDirect
+	fp := capacity.ConfidentialKMSFingerprint(key, issuer)
+	for _, tc := range []struct {
+		name       string
+		cfg        config.Config
+		advertised []string
+		guests     bool
+		profile    string
+		kms        string
+	}{
+		{"confidential, no KMS key", confidentialCfg, nitro, true, "sealed", ""},
+		{"confidential with a KMS key", withKMS, nitro, true, "sealed", fp},
+		{"direct mode", direct, nitro, false, "", ""},
+		{"runtime not offered", withKMS, []string{models.RuntimeDocker}, false, "", ""},
+		{"no firecracker at all", config.Config{FirecrackerNitroProfile: "open", ConfidentialKMSKeyARN: key}, nitro, false, "", ""},
+	} {
+		guests, profile, kms := confidentialHost(tc.cfg, tc.advertised)
+		if guests != tc.guests || profile != tc.profile || kms != tc.kms {
+			t.Errorf("%s: (%v, %q, %q), want (%v, %q, %q)", tc.name, guests, profile, kms, tc.guests, tc.profile, tc.kms)
+		}
+	}
+	if fp == "" {
+		t.Fatal("no fingerprint for a KMS key")
 	}
 }

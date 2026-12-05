@@ -56,7 +56,7 @@ ns=aerolvm-system; workers=aerolvm-workers; release=aerolvm
 if [[ "${1:-}" == "$name" ]]; then shift; fi
 log() { echo "$*" >> "$OUT/log"; }
 say() { log "say $*"; }
-result() { log "result $1 $2"; }
+result() { log "result $1 $2"; echo "$1 $2 ${3:-}" >> "$sd/m1.txt"; }
 diag() { log "diag $1"; }
 gw_keeper_start() { :; }
 gw_keeper_stop() { log keeper-stop; }
@@ -66,7 +66,7 @@ workers_in() { echo worker-a; }
 api() { log "api $*"; echo 200; echo '{}'; }
 k() { log "k $*"; }
 x() { log "x $*"; [[ "${FAIL_STEP:-}:${FAIL_HOW:-}" != up:cmd ]]; }
-step_down() { log down-start; command sleep 1; log down-done; }
+step_down() { log down-start; command sleep 1; [[ -z "${DOWN_FAILS:-}" ]] || down_failed=1; log down-done; }
 same_account() { :; }
 ctx_ok() { :; }
 hm() {
@@ -103,7 +103,9 @@ behave() {
 	// shellFuncIf: node_cordon, node_uncordon and forget are newer than
 	// this harness; the code before them runs without (and shows what it
 	// did).
-	for _, fn := range []string{"api_cordon", "api_uncordon", "node_cordon", "node_uncordon", "forget", "lift_cordons", "bounded", "refresh_credentials", "detach"} {
+	// masked, run_leak_check and leak_not_run: step_down's leak check, run
+	// through the stubbed x (which prints nothing and passes).
+	for _, fn := range []string{"api_cordon", "api_uncordon", "node_cordon", "node_uncordon", "forget", "lift_cordons", "bounded", "refresh_credentials", "detach", "masked", "run_leak_check", "leak_not_run"} {
 		b.WriteString(shellFuncIf(t, "m1/m1-lib.sh", fn))
 	}
 	b.WriteString("if [[ \"${DOWN:-}\" == real ]]; then\n" + shellFunc(t, "m1/m1-eks.sh", "step_down") + "fi\n")
@@ -141,10 +143,22 @@ type m1Run struct {
 // $OUT as cluster.sh up leaves one.
 func startM1(t *testing.T, steps []string, env ...string) m1Run {
 	t.Helper()
+	return startM1Before(t, "", steps, env...)
+}
+
+// startM1Before is startM1 with old, when not "", as the results file
+// ($OUT/m1.txt) an earlier run of the name left.
+func startM1Before(t *testing.T, old string, steps []string, env ...string) m1Run {
+	t.Helper()
 	needTools(t, "python3")
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(`{"resources": [{"type": "aws_eks_cluster"}]}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	if old != "" {
+		if err := os.WriteFile(filepath.Join(dir, "m1.txt"), []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out, err := os.Create(filepath.Join(dir, "out"))
 	if err != nil {
@@ -337,11 +351,11 @@ func TestM1HangupInAllTearsDown(t *testing.T) {
 
 // A command that fails inside a check ends that check (a FAIL line), lifts
 // the cordons it left (AerolVM's and the machine's), and the run goes on
-// to the next check.
+// to the next check; at the end the FAIL line makes the run exit 7.
 func TestM1CheckStopsAtAFailedCommand(t *testing.T) {
 	r := startM1(t, []string{"kernel", "shape"}, "FAIL_STEP=kernel", "FAIL_HOW=cordon")
-	if code := r.end(t); code != 0 {
-		t.Errorf("exit %d, want 0 (a failed check is a FAIL line, not the end of the run)", code)
+	if code := r.end(t); code != 7 {
+		t.Errorf("exit %d, want 7 (a failed check is a FAIL line, then exit 7 at the end of the run)", code)
 	}
 	log := r.log(t)
 	for _, want := range []string{"result FAIL kernel", "api POST /v1/cluster/nodes/worker-b/uncordon", "k uncordon machine-1", "start shape", "end shape"} {
@@ -351,6 +365,39 @@ func TestM1CheckStopsAtAFailedCommand(t *testing.T) {
 	}
 	if strings.Contains(log, "after-false kernel") || strings.Contains(log, "down-start") {
 		t.Errorf("the check went on past the failed command, or the run tore down:\n%s", log)
+	}
+}
+
+// A check's FAIL fails the run with exit 7, once every step has run: for
+// `all` after down, which runs once (on_exit does not tear down again);
+// with M1_TEARDOWN_ON_EXIT=1 a run of checks alone is not torn down for
+// it either (the verdict exit). Only this run's FAIL lines count: one an
+// earlier run of the name left in m1.txt does not; a run with no FAIL of
+// its own exits 0. A down that finds a leak exits 6, even with a FAIL.
+func TestM1FailedCheckFailsTheRun(t *testing.T) {
+	for _, tc := range []struct {
+		desc  string
+		steps []string
+		env   []string
+		old   string // m1.txt before the run
+		code  int
+		downs int // "down-done" lines: step_down runs
+	}{
+		{desc: "all, a check fails", steps: []string{"all"}, env: []string{"FAIL_STEP=shape", "FAIL_HOW=cmd"}, code: 7, downs: 1},
+		{desc: "checks alone, teardown on exit asked", steps: []string{"kernel", "shape"},
+			env: []string{"FAIL_STEP=shape", "FAIL_HOW=cmd", "M1_TEARDOWN_ON_EXIT=1"}, code: 7},
+		{desc: "an earlier run's FAIL", steps: []string{"kernel"}, old: "FAIL shape an earlier run\n", code: 0},
+		{desc: "a leak and a FAIL", steps: []string{"shape", "down"}, env: []string{"FAIL_STEP=shape", "FAIL_HOW=cmd", "DOWN_FAILS=1"}, code: 6, downs: 1},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			r := startM1Before(t, tc.old, tc.steps, tc.env...)
+			if code := r.end(t); code != tc.code {
+				t.Errorf("exit %d, want %d:\n%s", code, tc.code, r.log(t))
+			}
+			if n := strings.Count(r.log(t), "down-done"); n != tc.downs {
+				t.Errorf("down ran %d times, want %d:\n%s", n, tc.downs, r.log(t))
+			}
+		})
 	}
 }
 

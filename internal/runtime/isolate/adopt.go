@@ -15,6 +15,12 @@ import (
 // sandboxd's cgroup) is registered for a reload: its next request starts a
 // fresh isolate, as after an idle-TTL reap. Before, reconcile found the
 // driver empty and deleted the row 1.4 s after boot (T14).
+//
+// A stopped sandbox is registered too, stopped, for a reload on its next
+// start. Within one sandboxd run the driver keeps a stopped sandbox's
+// record (Stop); a new driver that did not take it back answered "no such
+// sandbox" for it, so the first reconcile after a restart deleted every
+// stopped isolate sandbox, and a start that came first failed.
 
 // AdoptedGroup is a group host the supervisor took over at boot. Key is
 // the host's own key (its run dir, chroot and cgroup); Loaded are the
@@ -30,26 +36,36 @@ type groupAdopter interface {
 	AdoptGroups(ctx context.Context) []AdoptedGroup
 }
 
-// AdoptReport counts what AdoptSandboxes did with the started rows.
+// AdoptReport counts what AdoptSandboxes did with the rows.
 type AdoptReport struct {
 	Groups    int // group hosts taken over
 	Adopted   int // sandboxes whose isolate kept running
-	Reloading int // sandboxes registered for a fresh isolate on next use
+	Reloading int // started sandboxes registered for a fresh isolate on next use
+	Stopped   int // stopped sandboxes registered for their next start
 }
 
 // AdoptSandboxes takes over the group hosts a previous sandboxd left running
 // and registers every started isolate row: on the host that still holds it,
-// or for a reload. Call it once at boot, before any create or reconcile.
-// Rows that are not started isolate rows are ignored. Each adopted sandbox
+// or for a reload. It registers every stopped isolate row for a reload on
+// its next start; a host that still holds one lets it go, as Stop would
+// have kept it pinned only within the previous run. Call it once at boot,
+// before any create or reconcile. Other rows are ignored. Each adopted sandbox
 // gets the egress policy the row names but no secrets; the service sets
 // the full policy right after (Service.AdoptIsolateSandboxes). Its egress
 // slot is the one it had, so its isolate is the same one.
 func (d *Driver) AdoptSandboxes(ctx context.Context, rows []*models.Sandbox) AdoptReport {
 	var report AdoptReport
 	started := make(map[string]*models.Sandbox, len(rows))
+	var stopped []*models.Sandbox
 	for _, sb := range rows {
-		if sb != nil && sb.Runtime == models.RuntimeIsolate && sb.Status == models.SandboxStatusStarted {
+		if sb == nil || sb.Runtime != models.RuntimeIsolate {
+			continue
+		}
+		switch sb.Status {
+		case models.SandboxStatusStarted:
 			started[sb.ID] = sb
+		case models.SandboxStatusStopped:
+			stopped = append(stopped, sb)
 		}
 	}
 	var hosts []AdoptedGroup
@@ -70,9 +86,13 @@ func (d *Driver) AdoptSandboxes(ctx context.Context, rows []*models.Sandbox) Ado
 		d.registerForReload(sb)
 		report.Reloading++
 	}
-	if d.logger != nil && (report.Groups+report.Adopted+report.Reloading) > 0 {
+	for _, sb := range stopped {
+		d.registerForReload(sb)
+		report.Stopped++
+	}
+	if d.logger != nil && (report.Groups+report.Adopted+report.Reloading+report.Stopped) > 0 {
 		d.logger.Info("isolate adopt: sandboxes from the previous sandboxd",
-			"groups", report.Groups, "adopted", report.Adopted, "reloading", report.Reloading)
+			"groups", report.Groups, "adopted", report.Adopted, "reloading", report.Reloading, "stopped", report.Stopped)
 	}
 	return report
 }
@@ -148,11 +168,17 @@ func (d *Driver) adoptGroup(ctx context.Context, h AdoptedGroup, started map[str
 	return true
 }
 
-// registerForReload registers a started sandbox whose isolate did not
-// survive: kept, and given a fresh isolate on its next request, like a
-// sandbox whose group the idle reaper stopped.
+// registerForReload registers a sandbox with no isolate, in the status its
+// row has: a started one whose isolate did not survive is still started,
+// and its next request loads a fresh isolate, like a sandbox whose group
+// the idle reaper stopped; a stopped one stays stopped until its start
+// loads it. A request to a stopped one is refused (ensureLoaded).
 func (d *Driver) registerForReload(sb *models.Sandbox) {
 	ref := localBundleRef(sb)
+	status := models.SandboxStatusStopped
+	if sb.Status == models.SandboxStatusStarted {
+		status = models.SandboxStatusStarted
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.byID[sb.ID] != nil {
@@ -161,7 +187,7 @@ func (d *Driver) registerForReload(sb *models.Sandbox) {
 	d.byID[sb.ID] = &sandboxRecord{
 		state: &models.SandboxRuntimeState{
 			SandboxID:    sb.ID,
-			Status:       models.SandboxStatusStopped,
+			Status:       status,
 			ModuleRef:    ref,
 			ModuleDigest: sb.ModuleDigest,
 			ModulePath:   sb.ModuleDigest,

@@ -47,6 +47,7 @@ var (
 	_ runtime.Runtime            = (*gatewayPodDriver)(nil)
 	_ runtime.EnvIdentityStarter = (*gatewayPodDriver)(nil)
 	_ runtime.NetRulesReporter   = (*gatewayPodDriver)(nil)
+	_ runtime.NetRulesExplainer  = (*gatewayPodDriver)(nil)
 )
 
 func (d *gatewayPodDriver) newPod(ctx context.Context, ref string) (*models.SandboxRuntimeState, error) {
@@ -143,6 +144,17 @@ func (d *gatewayPodDriver) Resize(context.Context, string, models.ResizeSandboxR
 func (d *gatewayPodDriver) Ping(context.Context) error                { return nil }
 func (d *gatewayPodDriver) RemoveImage(context.Context, string) error { return nil }
 func (d *gatewayPodDriver) NetRulesEnabled() bool                     { return d.enforced }
+
+// podRulesOffReason is the fake driver's refusal text, as the kubepod
+// driver's names pod mode's settings.
+const podRulesOffReason = "in pod mode the rules hold only while the NetworkPolicy keeps every sandbox pod on the egress gateway"
+
+func (d *gatewayPodDriver) NetRulesOffReason() string {
+	if d.enforced {
+		return ""
+	}
+	return podRulesOffReason
+}
 
 func (d *gatewayPodDriver) lastReq() models.CreateSandboxRequest {
 	d.mu.Lock()
@@ -350,8 +362,14 @@ func TestPodEgressRefusesWhatTheGatewayCannotHold(t *testing.T) {
 // off. A create with no policy still goes through the gateway.
 func TestPodEgressUnenforcedRefusesRules(t *testing.T) {
 	svc, gw, _ := newPodGatewayService(t, false)
-	if _, err := svc.CreateSandbox(context.Background(), models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}}); !errors.Is(err, ErrNetworkPolicyUnenforced) {
+	_, err := svc.CreateSandbox(context.Background(), models.CreateSandboxRequest{Image: "alpine", NetworkAllowOut: []string{"pypi.org"}})
+	if !errors.Is(err, ErrNetworkPolicyUnenforced) || !errors.Is(err, models.ErrRuntimeNotImplemented) {
 		t.Fatalf("CreateSandbox = %v, want network_policy_unenforced", err)
+	}
+	// The text is pod mode's: a worker pod has no host firewall to turn on.
+	if msg := err.Error(); msg != "network_allow_out refused: "+podRulesOffReason ||
+		strings.Contains(msg, "SB_ENABLE_NETWORK_RULES") {
+		t.Fatalf("refusal = %q, want the pod driver's reason", msg)
 	}
 	sb, err := svc.CreateSandbox(context.Background(), models.CreateSandboxRequest{Image: "alpine"})
 	if err != nil || !gw.isAttached(sb.ID) {

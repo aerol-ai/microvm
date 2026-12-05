@@ -1,0 +1,235 @@
+# The M4 pod-mode run on EKS
+
+This run proves, on real AWS machines, that AerolVM works in pod mode
+(`install.mode: pod`): no privileged pod, and each sandbox its own pod on
+a RuntimeClass. It runs pod mode in cluster mode on an EKS Auto Mode
+cluster, with each sandbox on Auto Mode's `isolated-sandbox` RuntimeClass.
+It also takes N1's numbers for pod mode. This is the live proof the plan
+asks for (`plans/security-gaps-m1-m4.md` §6.5).
+
+**It spends real AWS money. The owner must say yes before each run.**
+
+The cluster: EKS 1.36 in us-east-1, Auto Mode, two zones, no node group.
+Every machine comes from the run's own NodePool (`nodes.yaml`): m7i.xlarge,
+m6i.xlarge or m5.xlarge, on-demand, at most 20 CPUs of them at once (five
+machines). The chart runs three servers, two gateways and two or three
+pod-mode workers (`values.yaml`).
+
+## What it proves
+
+Every check writes a line, `PASS`, `FAIL` or `NOT-PROVEN`, to
+`integration-tests/k8s/.state/<name>/m4.txt`. Evidence goes to
+`.state/<name>/evidence/`. `NOT-PROVEN` is a proof step that ran but could
+not show what it is for on this cluster (below). It does not fail the
+run.
+
+| Check (result line) | What passes |
+|---|---|
+| `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
+| `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
+| `proof` | no step of `podmode-cluster.sh` fails on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
+| `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, could not check (the leak check did not run), or the spend passed `M4_COST_LIMIT`. Any one makes the run exit 6, after it is torn down |
+
+N1 (`n1/bench.sh`, from a pod inside the cluster, with one worker open so
+every create meets the same warm pool):
+
+- `pm-cold`: creates that skip the warm pool (a create with a command),
+  at 1 CPU and 512 MB (`M4_N1_COLD_CPU`, `M4_N1_MEMORY_MB`).
+- `pm-warm`: creates that the warm pool should answer. A create the pool
+  could not answer is counted as `pm-warm-miss`, apart from the hits.
+- `pm-burst`: ten creates at once; the total time and the p50.
+- `pm-exec`: exec round trips into one sandbox.
+- The Kubernetes writes each create costs (pods and events in the sandbox
+  namespace), per phase, split into AerolVM's own (each pod it makes, and
+  each delete it asks for) and Kubernetes' (the scheduler, the kubelets and
+  every event), with the events by reason.
+- For each pod a phase makes, when it was made, scheduled and ready, and
+  on which machine (`N1P` lines in `bench.log`), and each event off a
+  pod's usual path, such as `FailedScheduling` or `Nominated` (`N1E`,
+  masked: a `Failed` or `BackOff` event names the toolbox image, whose ECR
+  address starts with the account ID). Each create's `N1T` line has when
+  it was asked for and answered (`t0`, `t1`, Unix ms). A phase whose
+  watch could not start (no resourceVersion) says its writes were not
+  counted, never 0.
+
+After `n1` and after `proof` the run keeps the NodeClaims with their
+times, the nodes, and the sandbox namespace's events
+(`evidence/n1/machines.txt`, `evidence/proof-machines.txt`). Auto Mode
+removes an empty machine 5 minutes after its last pod, so the end of the
+run no longer shows the machine a burst waited for.
+
+`n1-stats.py` prints p50, p90 and p99 per phase. The plan's targets
+(§6.4) are read against these numbers by hand; the run does not grade them.
+
+## What it costs
+
+From `cost.py` (on-demand prices for us-east-1, read on 2026-11-24 for
+m7i.xlarge; check them before a run):
+
+| | |
+|---|---|
+| Per hour | $1.290: EKS $0.10, plus 5 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 330 GB of gp3 |
+| Planned (151 min) | $3.75; $4.56 if every step takes 1.25 times as long |
+| Worst case | $6.31: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
+| Ceiling | $8: `up` refuses when the worst case passes it |
+
+Both planned and worst case count five machines for the whole run, so the
+real bill is lower. Run m4p-1205b, with the limit at 16 CPUs, cost $1.11.
+
+The cost guards:
+
+- **A spend limit.** `up` prints the cost table and refuses when the worst
+  case passes `M4_CEILING` ($8). A machine type with no price in `cost.py`
+  is refused too, unless `M4_PRICE_<TYPE>` gives one. After every step the
+  run writes what it spent so far, and what the rest will cost, to
+  `.state/<name>/cost.log`. When that passes `M4_COST_LIMIT` ($5.50), the
+  run stops and tears itself down.
+- **A cap on machines.** The NodePool allows at most `M4_MAX_CPU` (20) CPUs
+  of machines at once, whatever the pods ask for. That is five 4-CPU
+  machines: the four that were up after N1 in run m4p-1205b, and room for
+  one more in the zone a proof step needs (below).
+- **A teardown on any stop.** A run started with `all` tears itself down
+  whatever stops it: a step that fails, the spend limit, Ctrl-C or a kill.
+  It works as the M1 kit's does (`../m1/README.md`): detached from the
+  terminal, from a copy of the kit made when the run started, and only for
+  a cluster this run made.
+- **Teardown by name.** `down` removes the chart and its volumes, and the
+  worker and sandbox namespaces (the chart keeps the worker namespace, and
+  its pods carry `karpenter.sh/do-not-disrupt`, which would hold their
+  machines). Then it runs `cluster.sh down <name>`. With `--auto-mode`,
+  that first deletes the NodePool and NodeClass, so EKS ends their
+  machines, then destroys the run's Terraform state. The NodePool's
+  `terminationGracePeriod` (10 minutes) bounds how long a machine waits
+  for its pods. If the destroy fails because an instance profile still
+  holds the node role, the retry removes that profile.
+- **A timer in AWS.** `cluster.sh up --teardown` has AWS delete the cluster
+  at the TTL (`M4_TTL_HOURS`, 4 h), even if this computer is gone. Deleting
+  an Auto Mode cluster ends its machines.
+- **Tags and the reaper.** The cluster, the machines (`nodes.yaml`) and the
+  volumes (the gp3 class) carry `aerol:purpose`, `aerol:run` and
+  `aerol:ttl`. `../reap.sh` removes what is left after the TTL.
+- **A leak check.** `../m1/leak-check.sh` lists anything of the run still
+  in AWS: Auto Mode's machines, network interfaces, load balancers and
+  security groups (by EKS's `eks:eks-cluster-name` tag), and instance
+  profiles that hold the run's roles, included. It only reads. `down` runs
+  it at the end, and anything it finds fails the run.
+  Auto Mode's machines are EC2 *managed instances*. EC2 can hide them, and
+  their disks and network interfaces, from a list that filters by tag. So
+  the check asks EC2 to include them (`--include-managed-resources`). It
+  also checks each machine, volume and network interface the run saw by
+  its ID. EC2 always answers a question by ID. After every step, and twice
+  in `down`, the run writes those IDs to `.state/<name>/aws-ids.txt`. They
+  come from the nodes, the NodeClaims, the PersistentVolumes and each
+  machine's own disks and interfaces. A machine that is not terminated
+  fails the check. So does a volume or interface that EC2 still knows.
+- **Owner-only files.** The state folder (`.state/<name>/`) is `0700`: it
+  holds the kubeconfig, the admin token and the Terraform state.
+  `build-job.yaml` is `0600`: its source link is presigned with a session
+  token.
+- **One account, one cluster.** Every step after `up` talks only to the
+  kubeconfig `cluster.sh` wrote for this run, only if it names this EKS
+  cluster, and only with this account's credentials.
+
+## How to run it
+
+You need: AWS credentials for the test account, the artifact bucket
+(`make itest-artifacts-init`), AWS CLI 2.34.35 or newer, `kubectl`, Helm 3.8
+or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3`, `dig`, `nc`
+and bash 4 or newer (macOS: `brew install bash`). Older AWS CLIs cannot ask
+EC2 for managed instances, so the leak check could not see Auto Mode's
+machines. `up` refuses to start on one. Run it from a checkout of the
+commit under test. The images, the chart and `aerolvm k8s verify` are built from that
+commit (`AEROL_BUILD_REF`, default `HEAD`), not from your working tree.
+Use a new name for every run.
+
+```bash
+cd integration-tests/k8s/m4
+
+# Free: the cost table, and every call printed without making anything.
+./m4-eks.sh m4p-1 estimate
+DRY_RUN=1 ./m4-eks.sh m4p-1 all
+
+# The run (after the owner says yes). It tears down at the end.
+HELM=<helm 3.8+> ./m4-eks.sh m4p-1 all
+
+# If a run was kept (M4_KEEP=1) or a teardown did not finish:
+./m4-eks.sh m4p-1 down
+```
+
+Exit codes:
+
+| Code | What |
+|---|---|
+| 0 | no `FAIL` line from this run |
+| 2 | refused before anything ran: a bad setting, the gate, an AWS CLI too old for the leak check |
+| 3 | the estimate passed `M4_CEILING` |
+| 5 | stopped part way (the cost limit), then torn down |
+| 6 | `down` found something of the run still in AWS, could not check, or the spend passed the limit |
+| 7 | every step ran (for `all`, the run is down), and a check wrote a `FAIL` line |
+| 129, 130, 143 | a hangup, Ctrl-C or TERM |
+
+A run with both 6 and 7 exits 6. Only the lines this run wrote count:
+`m4.txt` keeps the lines of earlier runs of the name. Exit 7 never tears
+the run down by itself. `m1-eks.sh` uses the same codes.
+
+Settings (each is checked before anything runs):
+
+| Setting | Default | What |
+|---|---|---|
+| `M4_CEILING` | 8 | the worst case `up` allows, in USD |
+| `M4_COST_LIMIT` | 5.5 | the projected spend that stops the run |
+| `M4_TTL_HOURS` | 4 | when AWS's timer deletes the cluster |
+| `M4_RUNTIME_CLASS` | `isolated-sandbox` | the RuntimeClass every sandbox runs on |
+| `M4_TYPES` | `m7i.xlarge,m6i.xlarge,m5.xlarge` | the NodePool's machine types |
+| `M4_MAX_CPU` | 20 | the NodePool's CPU limit |
+| `M4_DISK_GIB` | 60 | each machine's disk |
+| `M4_N1_COLD`, `M4_N1_WARM`, `M4_N1_BURST`, `M4_N1_EXEC` | 30, 30, 10, 20 | N1's counts |
+| `M4_KEEP` | 0 | 1 keeps the cluster when the run stops |
+
+## Not proven yet
+
+The kit ran end to end once: m4p-1205b, on 2026-12-05, from main
+`f7a102abf`. It cost $1.11, and the leak check found nothing left. It
+showed these parts work on EKS Auto Mode: the Auto Mode Terraform and the
+run's tags on its machines and volumes, machines for the `isolated-sandbox`
+RuntimeClass from the run's own NodePool (m6i.xlarge), BuildKit on an Auto
+Mode machine, 512 MB sandboxes, `aerolvm k8s verify`, N1, and in the proof
+a gateway per worker (in us-east-1a), failover behind the fence (the new
+pod only once the old one was gone), a lost worker's sandboxes swept, and
+drain. Still open:
+
+- **A cut-off worker is kept.** NOT PROVEN on EKS. After the deny-all
+  policy the worker stayed Serving for 196 s, then 90 s more. EKS checks a
+  network policy on new connections only, so the worker's gossip, open
+  before the policy, went on. Also, the chart's own worker-ingress policy
+  still lets the servers, gateways and other workers reach a worker:
+  policies add up, so a deny-all policy takes none of that away. The kind
+  proof drops the open flows on its nodes by hand. Nothing here may change
+  EKS's machines, so this step needs another way to cut a worker off.
+- **The fenced pod ends by its own lease.** In m4p-1205b one failed
+  `kubectl get` was read as "the pod is gone", while the pod was still
+  Running. So the run did not see how the pod ended. The step now counts
+  only NotFound as gone, and says whether the lease ended the pod or a
+  delete came first (then NOT PROVEN, with who asked for the delete). The
+  fence held either way: the new pod was made only after the old one was
+  gone.
+- **A sandbox in the second zone.** The create in us-east-1b gave no
+  answer before curl gave up at 240 s. The likely cause: no room for its
+  pod. The NodePool was at its 16-CPU limit (four 4-CPU machines, one of
+  them made for N1's burst and still up), and the only us-east-1b machine
+  was full. A new us-east-1b machine came about 8 minutes into the proof.
+  The evidence has no events or NodeClaims from that time to prove it. A
+  create now waits 360 s, past the worker's 5 minute start timeout, so the
+  worker's own answer (what the pod waited for) is kept. A create that
+  fails also keeps the HTTP status, the pods not running, the latest
+  events and the NodeClaims. The limit is now 20 CPUs, so the NodePool
+  has room for that machine while N1's are still up.
+- **What the burst waited for.** In N1's burst, 6 of 10 creates took 39 to
+  46 s, all of it in the worker's wait for its pod. They most likely waited
+  for a new machine (the run made one during N1), but the evidence has no
+  machine or pod times. The run now keeps them (see N1 above).
+- **The leak check finding a real leak.** It ran against AWS in m4p-1205b
+  and found nothing. That it names something left is shown only against a
+  fake `aws`.
+- **The smallest sandbox on `isolated-sandbox`.** 512 MB worked. Smaller
+  sizes were not tried.

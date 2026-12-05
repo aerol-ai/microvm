@@ -271,7 +271,8 @@ Bundles stored in a registry, so that any worker can fetch them, are planned.
 - **No shell, no files, no programs.** `exec` only calls your fetch handler. The other toolbox calls (the toolbox is the helper the SDK talks to for files, sessions and processes) return `501 Not Implemented`. SSH is not available.
 - **No code interpreter.** The Daytona `codeInterpreter` and the E2B code interpreter return `501`. So do Daytona's `process.codeRun` and streaming exec. They need a shell or a running program, and an isolate has neither. Use `exec` to call your handler.
 - **No images or storage.** Container images, mounts and platform volumes are rejected.
-- **Lost on restart.** Isolates use `durability: "ephemeral"` by default. `passivatable` is rejected because there is nothing to save: the bundle is the whole sandbox. `durable` is not available yet.
+- **Lost on restart.** Isolates use `durability: "ephemeral"` by default. `passivatable` is rejected because there is nothing to save: the bundle is the whole sandbox. `durable` is not available yet. The sandbox itself is kept when `sandboxd` restarts, whether it was running or stopped; you can start a stopped one again.
+- **A stopped sandbox does not run.** Until you start it, `exec` returns `409` and requests to its URL do not reach your code. (A [serverless](/ghost-sandboxes/) sandbox is started by a request, the same way a start call starts it. An isolate that an older AerolVM version showed as stopped with reason `reconcile`, only because it sat idle, is started the same way by its next request or `exec`.) Starting it puts back its outbound rules, including any you changed while it was stopped. If a start fails, the sandbox stays stopped and `lastError` says why. A running sandbox that sat idle stays running: the server frees its memory, and its next request loads it again.
 - **No GPU, no templates.** `gpus` and `template_id` are rejected.
 
 ## Next steps

@@ -33,8 +33,9 @@ type apiProbe struct {
 	// env adds to cluster.sh's environment.
 	helm string
 	env  []string
-	// args adds to `cluster.sh up bank-1 --karpenter --workers 0`.
-	args []string
+	// args adds to `cluster.sh up bank-1 --karpenter --workers 0`; base,
+	// when set, takes the place of `--karpenter --workers 0`.
+	args, base []string
 }
 
 type apiProbeResult struct {
@@ -129,7 +130,12 @@ echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("bash", append([]string{filepath.Join(root, "k8s", "cluster.sh"), "up", "bank-1", "--karpenter", "--workers", "0"}, p.args...)...)
+	base := p.base
+	if base == nil {
+		base = []string{"--karpenter", "--workers", "0"}
+	}
+	argv := append([]string{filepath.Join(root, "k8s", "cluster.sh"), "up", "bank-1"}, base...)
+	cmd := exec.Command("bash", append(argv, p.args...)...)
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"STUB_LOG="+log, "STUB_DIR="+world, "STUB_IP="+p.ip, "STUB_IP_LATER="+p.later, "STUB_CIDR="+p.cidr,
 		"CLUSTER_API_WAIT="+p.wait, "CLUSTER_API_ROUND="+p.round, "HELM=helm", "TF_VAR_region=")

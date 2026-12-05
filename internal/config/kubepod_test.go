@@ -52,8 +52,8 @@ func TestLoadKubepod(t *testing.T) {
 		}
 		want := KubepodConfig{
 			Namespace: "aerolvm-sandboxes", RuntimeClasses: map[string]string{"gvisor": "gvisor", "kata": "kata-qemu"},
-			DefaultRuntime: "gvisor", ToolboxImage: "ghcr.io/aerol-ai/aerolvm:v1", WorkerCAConfigMap: "aerolvm-worker-ca",
-			ClientCertFile: "/certs/tls.crt", ClientKeyFile: "/certs/tls.key",
+			DefaultRuntime: "gvisor", ToolboxImage: "ghcr.io/aerol-ai/aerolvm:v1", ToolboxImageConfigured: "ghcr.io/aerol-ai/aerolvm:v1",
+			WorkerCAConfigMap: "aerolvm-worker-ca", ClientCertFile: "/certs/tls.crt", ClientKeyFile: "/certs/tls.key",
 			SpecDir: "/var/lib/sandboxd/kubepod-specs", StartTimeout: 90 * time.Second,
 			EgressProxyPort: DefaultEgressProxyPort,
 		}

@@ -46,6 +46,13 @@ type isolateEgressPolicyUpdater interface {
 // egressPolicyLocks serializes policy updates per sandbox (§5.8 step 2). A
 // fixed set of stripes keeps memory flat across sandbox churn; two sandboxes
 // sharing a stripe only queue behind each other.
+//
+// Lock order: a sandbox's lifecycle lock first, then this one. The start
+// and the stop take this lock while they hold the lifecycle lock; nothing
+// takes a lifecycle lock while it holds this one, and nothing holding it
+// takes it again (it is not reentrant). Because of the stripes this holds
+// across sandboxes too: a policy change that waited on any lifecycle lock
+// could deadlock with a start of another sandbox on its stripe.
 type egressPolicyLocks [64]sync.Mutex
 
 func (l *egressPolicyLocks) lock(id string) func() {
@@ -54,6 +61,16 @@ func (l *egressPolicyLocks) lock(id string) func() {
 	mu := &l[h.Sum32()%uint32(len(l))]
 	mu.Lock()
 	return mu.Unlock
+}
+
+// getAfterPolicyChange reads a sandbox's row once no policy change for it
+// is under way. The start reads its row back this way: a change that read
+// the row while it still said stopped stores its policy before this read,
+// and one that starts later reads started and applies itself.
+func (s *Service) getAfterPolicyChange(ctx context.Context, id string) (*models.Sandbox, error) {
+	unlock := s.egressPolicyLocks.lock(id)
+	defer unlock()
+	return s.store.Get(ctx, id)
 }
 
 // UpdateNetworkPolicy replaces a sandbox's egress policy live
@@ -615,6 +632,46 @@ func (s *Service) applyWasmPolicy(ctx context.Context, sb *models.Sandbox) error
 	}
 	overIn, overOut := quotaOver(sb)
 	s.syncWasmNetworkPolicy(ctx, sb, overIn, overOut)
+	return nil
+}
+
+// enforceMediatedEgressOnStart gives a WASM or isolate sandbox's egress
+// proxy its stored policy as it starts, before it runs: the WASM worker
+// carries it into the instance's first instruction, and the isolate's
+// reload pushes it with the bundle. Under the policy lock, so a PUT cannot
+// interleave, and from the stored row, so a PUT that finished since the
+// caller read it is what goes in (as enforceEgressOnStart does for host
+// rules). A WASM driver that a restart left without the sandbox otherwise
+// started it with no policy and no blocks. Any other runtime is a no-op.
+//
+// Fail closed: a sandbox with a policy whose proxy does not take it does
+// not start. One with no policy and no proxy to configure starts open, as
+// before.
+func (s *Service) enforceMediatedEgressOnStart(ctx context.Context, sb *models.Sandbox) error {
+	if !models.RuntimeMediatesEgress(sb.Runtime) {
+		return nil
+	}
+	unlock := s.egressPolicyLocks.lock(sb.ID)
+	defer unlock()
+	if cur, err := s.store.Get(ctx, sb.ID); err == nil {
+		adoptStoredPolicy(sb, cur)
+	} else if hasEgressConfig(sb) {
+		return fmt.Errorf("apply egress policy on start: %w", err)
+	}
+	var err error
+	switch {
+	case s.isWasmSandbox(sb):
+		if _, ok := s.wasm.(wasmEgressPolicySetter); ok || hasEgressConfig(sb) {
+			err = s.applyWasmPolicy(ctx, sb)
+		}
+	case s.isIsolateSandbox(sb):
+		if _, ok := s.isolate.(isolateEgressPolicyUpdater); ok || hasEgressConfig(sb) {
+			err = s.applyIsolatePolicy(ctx, sb)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("apply egress policy on start: %w", err)
+	}
 	return nil
 }
 

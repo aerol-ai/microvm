@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -17,10 +18,13 @@ import (
 // opUpsertSpec, an ownership replay, an orphan claim), and the owner
 // node's root is exactly what the check must not trust.
 //
-// So a server stamps two fields on the placement when it reserves a
+// So a server stamps the record on the placement when it reserves a
 // Firecracker sandbox on a node whose capacity lease says it runs
 // confidential guests (capacity.Snapshot.ConfidentialGuests):
-// Confidential, and ConfidentialImage, the create's image. Then:
+// Confidential; ConfidentialImage, the create's image; and
+// ConfidentialCommand, PCR16's cmd= text for the create's
+// container_command ("image" with none: the image's own Entrypoint and
+// Cmd, which the image's digest binds). Then:
 //
 //   - only a server's opReserve sets them (peerMayPropose refuses any other
 //     node's command that carries them, whatever the op);
@@ -30,7 +34,7 @@ import (
 //     new create of the ID, is a new lifetime with the new server's record.
 //
 // The service reads them: ReleaseGuestTokenFor checks PCR16 against
-// ConfidentialImage, and SignIdentityTokenFor refuses a confidential
+// ConfidentialImage and ConfidentialCommand, and SignIdentityTokenFor refuses a confidential
 // sandbox (its token goes only sealed to its attested guest).
 //
 // A node that leaves ConfidentialGuests out of its lease (an older build,
@@ -47,9 +51,20 @@ import (
 // applies an entry alike, and a replay of an older log adds nothing).
 const confidentialRecordFSMOpsVersion = 23
 
+// confidentialCommandFSMOpsVersion is the same rule for
+// ConfidentialCommand (M3 PR 1): a server stamps it, and apply takes it,
+// only from this version. A record made before has none, and its guest
+// gets no release: guests measure their program from the same release,
+// so an older record cannot say what the guest may run.
+const confidentialCommandFSMOpsVersion = 24
+
 // ConfidentialRecordFSMOpsVersion is confidentialRecordFSMOpsVersion for
 // other packages.
 const ConfidentialRecordFSMOpsVersion = confidentialRecordFSMOpsVersion
+
+// ConfidentialCommandFSMOpsVersion is confidentialCommandFSMOpsVersion for
+// other packages.
+const ConfidentialCommandFSMOpsVersion = confidentialCommandFSMOpsVersion
 
 // ErrInvalidConfidentialRecord is a reservation whose confidential record
 // does not match its own spec.
@@ -58,29 +73,30 @@ var ErrInvalidConfidentialRecord = errors.New("cluster: invalid confidential rec
 // confidentialRecordFor is the record a server stamps on a reservation of
 // spec on a node that runs confidential guests (or not): a Firecracker
 // create, as placement reads the runtime (CapacityRequestFromCreate: a
-// template means Firecracker, no runtime means docker).
-func confidentialRecordFor(confidentialNode bool, spec *models.CreateSandboxRequest) (bool, string) {
+// template means Firecracker, no runtime means docker). command is
+// PCR16's cmd= text (confidential.CommandText).
+func confidentialRecordFor(confidentialNode bool, spec *models.CreateSandboxRequest) (ok bool, image, command string) {
 	if !confidentialNode || spec == nil {
-		return false, ""
+		return false, "", ""
 	}
 	rt := strings.TrimSpace(spec.Runtime)
 	if rt == "" && strings.TrimSpace(spec.TemplateID) != "" {
 		rt = models.RuntimeFirecracker
 	}
 	if !models.IsFirecracker(rt) {
-		return false, ""
+		return false, "", ""
 	}
-	return true, strings.TrimSpace(spec.Image)
+	return true, strings.TrimSpace(spec.Image), confidential.CommandText(spec.ContainerCommand)
 }
 
 // hasConfidentialRecord reports whether cmd, or any reservation it
 // carries, sets a confidential record.
 func hasConfidentialRecord(cmd command) bool {
-	if cmd.Confidential || cmd.ConfidentialImage != "" {
+	if cmd.Confidential || cmd.ConfidentialImage != "" || cmd.ConfidentialCommand != "" {
 		return true
 	}
 	for _, r := range cmd.Reservations {
-		if r.Confidential || r.ConfidentialImage != "" {
+		if r.Confidential || r.ConfidentialImage != "" || r.ConfidentialCommand != "" {
 			return true
 		}
 	}
@@ -88,12 +104,30 @@ func hasConfidentialRecord(cmd command) bool {
 }
 
 // checkConfidentialRecord refuses a record that is not the reservation's
-// own: an image with no flag, or an image that is not the spec's.
-func checkConfidentialRecord(cmd command) error {
-	if !cmd.Confidential && cmd.ConfidentialImage == "" {
+// own: an image or a command with no flag, or an image or a command that
+// is not the spec's. A record may lack the command (a server stamps it
+// from confidentialCommandFSMOpsVersion only).
+//
+// Each field is checked only from the version that brought it (active is
+// the active cluster version), as apply takes it only from then. A replica
+// on an older build drops a field it does not know, whatever the field
+// holds, and a leader on that build passes a worker's proposal on as it
+// came (peer_proposals.go). So a newer replica that refused the entry for
+// that field would part from the others during an upgrade. Below its
+// version a field is ignored by every replica alike.
+func checkConfidentialRecord(cmd command, active int) error {
+	if active < confidentialRecordFSMOpsVersion {
 		return nil
 	}
-	if !cmd.Confidential || cmd.Spec == nil || strings.TrimSpace(cmd.ConfidentialImage) != strings.TrimSpace(cmd.Spec.Image) {
+	text := cmd.ConfidentialCommand
+	if active < confidentialCommandFSMOpsVersion {
+		text = ""
+	}
+	if !cmd.Confidential && cmd.ConfidentialImage == "" && text == "" {
+		return nil
+	}
+	if !cmd.Confidential || cmd.Spec == nil || strings.TrimSpace(cmd.ConfidentialImage) != strings.TrimSpace(cmd.Spec.Image) ||
+		(text != "" && text != confidential.CommandText(cmd.Spec.ContainerCommand)) {
 		return fmt.Errorf("%w: sandbox %s", ErrInvalidConfidentialRecord, cmd.SandboxID)
 	}
 	return nil
@@ -107,6 +141,9 @@ func (f *placementFSM) applyConfidentialRecordLocked(p *Placement, cmd command) 
 	}
 	p.Confidential = true
 	p.ConfidentialImage = strings.TrimSpace(cmd.ConfidentialImage)
+	if f.activeFVValue() >= confidentialCommandFSMOpsVersion {
+		p.ConfidentialCommand = cmd.ConfidentialCommand
+	}
 }
 
 // keptConfidentialImage is the record's image a place keeps.
@@ -115,4 +152,12 @@ func keptConfidentialImage(existing Placement, exists bool) string {
 		return ""
 	}
 	return existing.ConfidentialImage
+}
+
+// keptConfidentialCommand is the record's command a place keeps.
+func keptConfidentialCommand(existing Placement, exists bool) string {
+	if !exists {
+		return ""
+	}
+	return existing.ConfidentialCommand
 }

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -349,37 +350,53 @@ func TestM2NitroCheckDryRunStagesTheGuestFiles(t *testing.T) {
 	}
 }
 
-// TestM2SPBKitShipsEveryModule: the machine runs only what spb.sh stages
-// in the kit, so every spb_*.py module spb.py imports and the guest init
-// spb-setup.sh installs must be in the kit's list.
+// TestM2SPBKitShipsEveryModule: the machine runs only what spb.sh (or
+// spb-move.sh) stages in the kit, so every spb_*.py module spb.py imports
+// and the guest init spb-setup.sh installs must be in the kit's list.
+// spb_move.py's steps run only on spb-move.sh's machines (spb.sh refuses
+// them), so spb.sh's kit may leave it out; spb-move.sh's kit carries the
+// run's kms.env and move.env too.
 func TestM2SPBKitShipsEveryModule(t *testing.T) {
-	spb := string(mustRead(t, k8sFile(t, "m2", "spb.sh")))
-	m := regexp.MustCompile(`m2_stage_kit kit "\$here" ((?:[^\n]*\\\n)*[^\n]*)`).FindStringSubmatch(spb)
-	if m == nil {
-		t.Fatal("spb.sh has no m2_stage_kit kit line")
-	}
-	staged := strings.Fields(strings.ReplaceAll(m[1], "\\\n", " "))
 	mods, err := filepath.Glob(k8sFile(t, "m2", "spb_*.py"))
 	if err != nil || len(mods) == 0 {
 		t.Fatalf("no spb_*.py modules: %v", err)
 	}
-	want := []string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
-		"kms-ecdh-spike.go", "spb-ecdh-init.sh"}
-	for _, f := range mods {
-		// spb_*_aws.py runs on the operator's machine (spb.sh), never on
-		// the Nitro machine: it is not part of the kit.
-		if strings.HasSuffix(f, "_aws.py") {
-			continue
+	for _, c := range []struct {
+		script string
+		skip   string
+		extra  []string
+	}{
+		{script: "spb.sh", skip: "spb_move.py"},
+		{script: "spb-move.sh", extra: []string{"kms.env", "move.env"}},
+	} {
+		src := string(mustRead(t, k8sFile(t, "m2", c.script)))
+		m := regexp.MustCompile(`m2_stage_kit kit "\$here" ((?:[^\n]*\\\n)*[^\n]*)`).FindStringSubmatch(src)
+		if m == nil {
+			t.Fatalf("%s has no m2_stage_kit kit line", c.script)
 		}
-		want = append(want, filepath.Base(f))
-	}
-	for _, w := range want {
-		found := false
+		staged := strings.Fields(strings.ReplaceAll(m[1], "\\\n", " "))
+		// spb-setup.sh builds the sealed env spike's tool and init on
+		// every run (set -e), so both kits carry kms-ecdh-spike.go and
+		// spb-ecdh-init.sh.
+		want := append([]string{"spb.py", "spb-run.sh", "spb-setup.sh", "spb-sandboxd.sh", "nsm-attest.go", "spb-attest-init.sh",
+			"kms-ecdh-spike.go", "spb-ecdh-init.sh"}, c.extra...)
+		for _, f := range mods {
+			// spb_*_aws.py runs on the operator's machine (spb.sh), never on
+			// the Nitro machine: it is not part of the kit.
+			if strings.HasSuffix(f, "_aws.py") || filepath.Base(f) == c.skip {
+				continue
+			}
+			want = append(want, filepath.Base(f))
+		}
+		for _, w := range want {
+			if !slices.Contains(staged, w) {
+				t.Errorf("%s's kit does not stage %s (staged: %v)", c.script, w, staged)
+			}
+		}
 		for _, s := range staged {
-			found = found || s == w
-		}
-		if !found {
-			t.Errorf("the kit does not stage %s (staged: %v)", w, staged)
+			if strings.HasSuffix(s, "_aws.py") {
+				t.Errorf("%s's kit stages %s, which holds the operator's AWS calls", c.script, s)
+			}
 		}
 	}
 }
@@ -430,7 +447,7 @@ func (s *confidentialStandIn) attest(t *testing.T, id string, g *confidentialGue
 		agent = "sha256:" + strings.Repeat("4", 64)
 	}
 	texts := map[string]string{
-		"16": "aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + agent,
+		"16": "aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + agent + " cmd=image env=none",
 		"17": "aerolvm-profile/1 name=open",
 		"18": "aerolvm-sandbox/1 id=" + id + " owner=" + owner,
 	}
@@ -533,7 +550,7 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 			reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro"})
 		case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 			cmd, _ := body["command"].(string)
-			out := ""
+			out, code := "", 0
 			switch {
 			case strings.Contains(cmd, "ran-"):
 				out = "ran-42"
@@ -555,7 +572,12 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 			case cmd == "cat /root/spb-keep.txt":
 				out = g.file
 			case cmd == "cat /proc/sys/kernel/random/boot_id":
-				out = fmt.Sprintf("boot-%d", g.boot)
+				out = fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", g.boot)
+				if s.fault == "boot-id-err" {
+					// The same error text on each read: a kit that trusts
+					// it sees the same boot across the refused stop.
+					out, code = "cat: /proc/sys/kernel/random/boot_id: Input/output error", 1
+				}
 			case cmd == "echo still-here":
 				out = "still-here"
 			case cmd == "cat /proc/mounts":
@@ -573,7 +595,7 @@ func (s *confidentialStandIn) handler(t *testing.T) http.Handler {
 					_ = f.Close()
 				}
 			}
-			reply(200, map[string]any{"stdout": out, "exit_code": 0})
+			reply(200, map[string]any{"stdout": out, "exit_code": code})
 		case strings.HasSuffix(r.URL.Path, "/stop") && s.fault != "stop-accepted":
 			reply(http.StatusConflict, map[string]any{"error": "refused for a confidential sandbox: it cannot stop", "code": "confidential_refused"})
 		case strings.HasSuffix(r.URL.Path, "/stop"):
@@ -637,6 +659,7 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 		{"canary-on-disk", "FAIL"},  // a value written in the guest is on the disk file
 		{"root-not-mapped", "FAIL"}, // the guest's root is not the dm-crypt mapping
 		{"stop-accepted", "FAIL"},   // a confidential stop went through
+		{"boot-id-err", "FAIL"},     // every boot ID read fails (exit 1) with the same error text
 		{"tag-accepted", "FAIL"},    // a create by tag was not refused
 		{"boot-line", "FAIL"},       // the guest booted a per-sandbox command line, not the EIF's
 		{"no-record", "FAIL"},       // no boot attestation kept
@@ -671,7 +694,11 @@ func TestM2SandboxdConfidentialStepVerdict(t *testing.T) {
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
 			}
-			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/2 disk=guest-verified digest=" + digest + " agent=" + standInAgent)[:24]) {
+			// A failed boot ID read says so, not just "same boot False".
+			if failed := strings.Contains(string(out), "same boot False (a boot ID read failed)"); failed != (c.fault == "boot-id-err") {
+				t.Errorf("the failed boot ID read named: %v\n%s", failed, out)
+			}
+			if c.fault == "" && !strings.Contains(string(out), "PCR16 "+measureHex("aerolvm-image/3 disk=guest-verified digest=" + digest + " agent=" + standInAgent + " cmd=image env=none")[:24]) {
 				t.Errorf("the verdict does not show the pinned image's PCR16\n%s", out)
 			}
 		})

@@ -34,15 +34,23 @@ import (
 //     pulls the image, the source stops and fences its copy, then one
 //     compare-and-swap on the source as owner moves the placement, and the
 //     target's owner watcher recreates it. The target is in another zone
-//     when one has room (C10).
+//     when one has room (C10). Targets are picked first, in ID order from
+//     where the last pass stopped: a sandbox with no target takes no slot,
+//     and at most maxEvacuatePickFailures picks find none (pickMoves).
 //   - tells the owner of every other sandbox, once per leader, that it
 //     stops at the deadline (an audit record on the sandbox);
 //   - with StopRemaining (the deadline passed), stops those others. They
 //     are orphaned when the node is deleted.
 //
-// A move whose release or swap fails is left for the next pass. A source
-// that dies mid-decommission is no longer evacuated: the dead-owner
-// failover takes it from there.
+// A move whose release or swap fails is left for the next pass. A snapshot
+// move that fails before its swap is the exception when its source starts
+// the sandbox again at once (the resume action, never on the deadline's
+// pass, whose stop follows): passes leave it running for MoveFenceTTL
+// first (moveHold). A source that dies mid-decommission is
+// no longer evacuated: the dead-owner failover takes it from there. A KMS
+// sandbox's move that finds no target, where only workers with another
+// KMS key or issuer could take it, is left for the next pass too, but said
+// as not moved (moveOtherKeysOnlyError): it released nothing.
 //
 // A sandbox that cannot move is one of the others, whatever its policy
 // asked for: it is noticed, stopped at the deadline and orphaned (a
@@ -52,9 +60,11 @@ import (
 //   - its placement says so: its image is kept on this node only
 //     (local_only, or built here), so no other node can run it;
 //   - no other worker can restore its snapshot (snapshotRestorers): a
-//     gVisor checkpoint of the source's privilege mode, or a build and
-//     architecture the source's snapshot fits. Checked again every pass, so
-//     a worker that joins makes it movable again;
+//     gVisor checkpoint of the source's privilege mode, a build and
+//     architecture the source's snapshot fits, or, for a KMS sandbox's
+//     disk, the source's KMS key and issuer. Checked again every pass, so
+//     a worker that joins makes it movable again. Nothing stops it before
+//     the deadline: no release, no fence;
 //   - its source refused the move for good (MoveRefusedPrefix: a warm-pool
 //     gVisor sandbox, a runtime that moves nothing by snapshot). This
 //     leader remembers that for the decommission; a new leader asks again;
@@ -125,6 +135,11 @@ type EvacuateResult struct {
 const (
 	defaultEvacuateMoves = 8
 	maxEvacuateMoves     = 64
+	// maxEvacuatePickFailures bounds the target picks that find none in one
+	// pass (pickMoves). Such a pick takes no move slot, so without a bound
+	// a node with thousands of sandboxes no worker can take now would make
+	// one pass scan the fleet for each of them.
+	maxEvacuatePickFailures = 64
 	// prepareMoveTimeout bounds the target's image pull. A slower pull is
 	// left to the recreate: the move goes on without it.
 	prepareMoveTimeout = 90 * time.Second
@@ -137,6 +152,14 @@ const (
 	evacuateWrapUp = 30 * time.Second
 	// moveStepTimeout bounds the release call to the source.
 	moveStepTimeout = 30 * time.Second
+	// MoveFenceTTL is how long a source keeps a sandbox it released for a
+	// move fenced (the worker's default, service defaultMoveFenceTTL): if
+	// the leader never swaps the placement, the source starts the sandbox
+	// again once it lapses. It is also how long this leader leaves a
+	// sandbox running after a snapshot move that failed before its swap and
+	// that its source took back at once (moveResumedError), before a pass
+	// tries to move it again.
+	MoveFenceTTL = 5 * time.Minute
 	// MoveSuffix is the worker's internal move route: POST
 	// /v1/cluster/nodes/{id}/move.
 	MoveSuffix = "/move"
@@ -158,13 +181,19 @@ var (
 	// ErrNoMoveHandler: the worker side was never attached.
 	ErrNoMoveHandler = errors.New("cluster: this node cannot release sandboxes for a move")
 
+	// decommissionMoves counts each pass's outcome per sandbox it tried:
+	// moved; failed (a failed move or pick, with refused or given_up added
+	// when it no longer moves); not_moved (a KMS sandbox only workers with
+	// another key could take, before the deadline). The
+	// AerolVMDecommissionMovesFailing alert reads failed only.
 	decommissionMoves = expvar.NewMap("aerolvm_cluster_decommission_moves_total")
 )
 
 // MoveAction is the body of the worker's internal move route.
 type MoveAction struct {
 	// Action is release, stop, notice or prepare; for a snapshot move
-	// (snapshot_move.go) release-snapshot, import, drop or start-moved.
+	// (snapshot_move.go) release-snapshot, import, drop, start-moved or
+	// resume.
 	Action string   `json:"action"`
 	IDs    []string `json:"ids,omitempty"`
 	// Incarnations names, per id, the lifetime the leader read when it
@@ -183,6 +212,12 @@ type MoveAction struct {
 	// from, out of the leader's full placement (a worker's placement reads
 	// carry no spec).
 	Recreate *MoveRecreate `json:"recreate,omitempty"`
+	// MoveToken is release-snapshot's and resume's: the handoff token of
+	// the snapshot move they belong to ("" where the cluster records no
+	// handoffs). The source keeps it with the release's fence, and a resume
+	// ends only the fence of the release that named the same token, never
+	// a later release's. A worker from before it ignores it.
+	MoveToken string `json:"move_token,omitempty"`
 }
 
 // MoveActionResult answers a move action.
@@ -212,7 +247,7 @@ func RunMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (MoveAction
 			return MoveActionResult{Error: err.Error()}, nil
 		}
 		return MoveActionResult{}, nil
-	case "release-snapshot", "import", "drop", "start-moved":
+	case "release-snapshot", "import", "drop", "start-moved", "resume":
 		return runSnapshotMoveAction(ctx, h, a)
 	default:
 		return MoveActionResult{}, errors.New("unknown move action " + a.Action)
@@ -232,11 +267,63 @@ type moveHandlerHolder struct {
 	peers map[string]MoveHandler
 }
 
-// decomMemory is one node's: the sandboxes whose owners were told, and
-// those this leader no longer tries to move.
+// decomMemory is one node's: the sandboxes whose owners were told, those
+// this leader no longer tries to move, those it leaves running for now
+// after a move its source took back (moveHold), and where its next pass
+// starts picking (pickFrom).
 type decomMemory struct {
 	noticed   map[string]bool
 	unmovable map[string]unmovableMark
+	held      map[string]moveHold
+	// pickFrom is the ID after which the next pass picks first, when the
+	// last one stopped before the end of its movable sandboxes (pickMoves);
+	// "" for the first. One ID per node, not per sandbox. A new leader
+	// starts from the first, which only means the first sandboxes get
+	// their picks again.
+	pickFrom string
+}
+
+// moveOutcome is how one sandbox's move, or its pick, ended in a pass.
+type moveOutcome struct {
+	p   Placement
+	err error
+}
+
+// pickFrom is the ID after which this leader's next pass over nodeID
+// picks first, or "" for the first.
+func (c *Cluster) pickFrom(nodeID string) string {
+	c.moves.mu.RLock()
+	defer c.moves.mu.RUnlock()
+	if m := c.moves.decom[nodeID]; m != nil {
+		return m.pickFrom
+	}
+	return ""
+}
+
+// setPickFrom records where this leader's next pass over nodeID picks
+// first. A node with no memory yet gets none for "".
+func (c *Cluster) setPickFrom(nodeID, id string) {
+	c.moves.mu.Lock()
+	defer c.moves.mu.Unlock()
+	if id == "" && c.moves.decom[nodeID] == nil {
+		return
+	}
+	c.moves.decomLocked(nodeID).pickFrom = id
+}
+
+// moveHold is a sandbox a pass leaves on its source until until: its last
+// snapshot move failed before the swap, and its source started it again at
+// once (moveResumedError). Without it, the next pass, seconds later, would
+// stop it again for a move that may well fail again. It is for the lifetime
+// the move was for: a new lifetime with the same id is not held.
+//
+// Leader memory only, like the rest of decomMemory: a new leader holds
+// nothing, so its first pass may try the move once more, which costs one
+// stop and one start more. That try is an ordinary move, so the handoff
+// still keeps it to one copy (N3).
+type moveHold struct {
+	incarnation string
+	until       time.Time
 }
 
 // unmovableMark is why a sandbox no longer moves, for the lifetime it was
@@ -285,7 +372,7 @@ func (h *moveHandlerHolder) decomLocked(nodeID string) *decomMemory {
 	}
 	m := h.decom[nodeID]
 	if m == nil {
-		m = &decomMemory{noticed: map[string]bool{}, unmovable: map[string]unmovableMark{}}
+		m = &decomMemory{noticed: map[string]bool{}, unmovable: map[string]unmovableMark{}, held: map[string]moveHold{}}
 		h.decom[nodeID] = m
 	}
 	return m
@@ -314,6 +401,33 @@ func (c *Cluster) markUnmovable(nodeID string, p Placement, reason string) {
 	c.moves.mu.Lock()
 	defer c.moves.mu.Unlock()
 	c.moves.decomLocked(nodeID).unmovable[p.SandboxID] = unmovableMark{incarnation: strings.TrimSpace(p.IncarnationID), reason: reason}
+}
+
+// holdMove records that this leader leaves p running on nodeID until until.
+func (c *Cluster) holdMove(nodeID string, p Placement, until time.Time) {
+	c.moves.mu.Lock()
+	defer c.moves.mu.Unlock()
+	c.moves.decomLocked(nodeID).held[p.SandboxID] = moveHold{incarnation: strings.TrimSpace(p.IncarnationID), until: until}
+}
+
+// heldUntil is when this leader tries to move p off nodeID again, or zero
+// when nothing holds it at now. A hold that ended is forgotten.
+func (c *Cluster) heldUntil(nodeID string, p Placement, now time.Time) time.Time {
+	c.moves.mu.Lock()
+	defer c.moves.mu.Unlock()
+	m := c.moves.decom[nodeID]
+	if m == nil {
+		return time.Time{}
+	}
+	h, ok := m.held[p.SandboxID]
+	if !ok || h.incarnation != strings.TrimSpace(p.IncarnationID) {
+		return time.Time{}
+	}
+	if !now.Before(h.until) {
+		delete(m.held, p.SandboxID)
+		return time.Time{}
+	}
+	return h.until
 }
 
 // unmovableReason is why this leader no longer tries to move p off nodeID,
@@ -355,6 +469,11 @@ func (c *Cluster) keepDecommission(nodeID string, owned map[string]bool) {
 	for id := range m.unmovable {
 		if !owned[id] {
 			delete(m.unmovable, id)
+		}
+	}
+	for id := range m.held {
+		if !owned[id] {
+			delete(m.held, id)
 		}
 	}
 }
@@ -426,6 +545,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		}
 		res.Failed[id] = "not moved: " + why
 	}
+	now := time.Now()
 	for _, id := range c.fsm.idsOwnedBy(nodeID) {
 		p, ok := c.fsm.get(id)
 		if !ok || strings.TrimSpace(p.OwnerNodeID) != nodeID || p.IsDeleting() {
@@ -433,6 +553,12 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		}
 		kind, why := c.evacuationOf(p, source, restorers)
 		if kind != evacuateStays {
+			// Still movable, and counted so, but left running for now. Past
+			// the deadline it gets its last try with the rest.
+			if until := c.heldUntil(nodeID, p, now); !until.IsZero() && !req.StopRemaining {
+				notMoved(id, "its last move failed and it runs here again; the next try is after "+until.UTC().Format(time.RFC3339))
+				continue
+			}
 			movable = append(movable, evacuee{p: p, kind: kind})
 			continue
 		}
@@ -443,29 +569,35 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 	}
 	sort.Slice(movable, func(i, j int) bool { return movable[i].p.SandboxID < movable[j].p.SandboxID })
 
-	// Moves run side by side: the slow part is each target's image pull.
-	// They get the pass's time less its wrap-up, so a move that runs long (a
-	// VM's import may take 15 minutes) is cut by the pass itself, and the
-	// notice, the deadline stop and the count still fit in this pass.
-	batch := movable[:min(limit, len(movable))]
+	// Targets are picked first, in leader memory: a sandbox whose pick
+	// finds none takes no move slot, and is reported with the moves that
+	// failed. Moves run side by side: the slow part is each target's image
+	// pull. They get the pass's time less its wrap-up, so a move that runs
+	// long (a VM's import may take 15 minutes) is cut by the pass itself,
+	// and the notice, the deadline stop and the count still fit in this
+	// pass.
+	batch, pickFailed := c.pickMoves(nodeID, movable, source, limit)
 	mctx, cancelMoves := context.WithDeadlineCause(ctx, passMovesDeadline(ctx, time.Now()), ErrEvacuatePassTimeout)
 	defer cancelMoves()
-	type outcome struct {
-		p   Placement
-		err error
+	results := make(chan moveOutcome, len(batch)+len(pickFailed))
+	for _, o := range pickFailed {
+		results <- o
 	}
-	results := make(chan outcome, len(batch))
 	var wg sync.WaitGroup
-	for _, e := range batch {
+	for _, pk := range batch {
 		wg.Add(1)
-		go func(e evacuee) {
+		go func(pk movePick) {
 			defer wg.Done()
-			move := c.moveOne
-			if e.kind == evacuateSnapshot {
-				move = c.moveSnapshotOne
+			var err error
+			if pk.e.kind == evacuateSnapshot {
+				// Past the deadline a failed move is stopped below, so its
+				// source must not start it again first.
+				err = c.moveSnapshotOne(mctx, pk, source, !req.StopRemaining)
+			} else {
+				err = c.moveOne(mctx, pk, source)
 			}
-			results <- outcome{p: e.p, err: move(mctx, e.p, source)}
-		}(e)
+			results <- moveOutcome{p: pk.e.p, err: err}
+		}(pk)
 	}
 	wg.Wait()
 	close(results)
@@ -476,8 +608,9 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			decommissionMoves.Add("moved", 1)
 			continue
 		}
-		decommissionMoves.Add("failed", 1)
+		counted := "failed"
 		var refused *moveRefusedError
+		var otherKeys *moveOtherKeysOnlyError
 		switch {
 		case errors.As(o.err, &refused):
 			// Trying again changes nothing: it does not move, from now on.
@@ -496,13 +629,32 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			c.logger.Warn("cluster: decommission: a sandbox did not move by the deadline; it stops with the rest", "node_id", nodeID, "sandbox_id", id, "err", o.err)
 			notMoved(id, why)
 			stays(o.p)
+		case errors.As(o.err, &otherKeys):
+			// Before the deadline, a KMS sandbox only workers with another
+			// key could take: not a failed try, as the move released
+			// nothing, so it is said as not moved. It stays movable, so
+			// the next pass looks again, and past the deadline the case
+			// above stops it. Its owner is told then, with the rest, as
+			// for any sandbox that may still move. Counted apart from
+			// failed moves: a sandbox waiting for a worker with its key
+			// is no move failing (AerolVMDecommissionMovesFailing reads
+			// only "failed").
+			counted = "not_moved"
+			notMoved(id, otherKeys.Error())
 		default:
-			// Before the deadline: the next pass tries again.
+			// Before the deadline: the next pass tries again. One whose
+			// source runs it again is left running for a fence's time
+			// first, not stopped again by the next pass seconds later.
+			var resumed *moveResumedError
+			if errors.As(o.err, &resumed) {
+				c.holdMove(nodeID, o.p, time.Now().Add(MoveFenceTTL))
+			}
 			if res.Failed == nil {
 				res.Failed = make(map[string]string)
 			}
 			res.Failed[id] = o.err.Error()
 		}
+		decommissionMoves.Add(counted, 1)
 	}
 	sort.Strings(res.Moved)
 	sort.Strings(others)
@@ -661,15 +813,84 @@ func releaseAction(action string, p Placement) MoveAction {
 	return a
 }
 
-// moveOne moves p off source, prepare before break. The order is what keeps
-// one executor: the source's copy is stopped and fenced before the
-// placement names the target, and the swap is fenced on source as owner and
-// on p's incarnation, so a placement another path moved meanwhile stays put.
-func (c *Cluster) moveOne(ctx context.Context, p Placement, source Member) error {
-	target, err := c.selectRecreationTargetAvoiding(p, c.lastKnownZone(source.NodeID), source.NodeID)
-	if err != nil {
-		return err
+// movePick is a move whose target is picked: what takes one of a pass's
+// move slots (pickMoves).
+type movePick struct {
+	e      evacuee
+	target PlacementTarget
+	// tm is a snapshot move's target member, read with its fresh capacity
+	// (pickSnapshotTarget).
+	tm Member
+}
+
+// pickMove picks e's target off source. Like the picks it calls, it reads
+// leader memory only: a pick that finds none has released, fenced and
+// started nothing.
+func (c *Cluster) pickMove(e evacuee, source Member) (movePick, error) {
+	if e.kind == evacuateSnapshot {
+		target, tm, err := c.pickSnapshotTarget(e.p, source)
+		return movePick{e: e, target: target, tm: tm}, err
 	}
+	target, err := c.selectRecreationTargetAvoiding(e.p, c.lastKnownZone(source.NodeID), source.NodeID)
+	return movePick{e: e, target: target}, err
+}
+
+// pickMoves picks the targets of up to limit of movable's moves off
+// nodeID, in ID order from where this leader's last pass over nodeID
+// stopped (pickFrom). A sandbox whose pick finds none takes no slot: it
+// released and started nothing, so the pass goes on to the next one, and
+// it is reported with the moves that failed (failed). Without that, the
+// first limit sandboxes by ID, if no worker could take them, used every
+// slot of every pass, and a sandbox behind them that could move waited
+// for the deadline and was stopped.
+//
+// At most maxEvacuatePickFailures picks find none in one pass: each scans
+// the fleet. A pass that stops before the end of movable leaves where it
+// stopped for the next, so each sandbox gets its pick in turn however
+// many cannot move.
+func (c *Cluster) pickMoves(nodeID string, movable []evacuee, source Member, limit int) (picks []movePick, failed []moveOutcome) {
+	order := rotateAfter(movable, c.pickFrom(nodeID))
+	next := ""
+	for i, e := range order {
+		if len(picks) == limit || len(failed) == maxEvacuatePickFailures {
+			next = order[i-1].p.SandboxID
+			break
+		}
+		pk, err := c.pickMove(e, source)
+		if err != nil {
+			failed = append(failed, moveOutcome{p: e.p, err: err})
+			continue
+		}
+		picks = append(picks, pk)
+	}
+	if len(failed) == maxEvacuatePickFailures && next != "" {
+		c.logger.Info("cluster: decommission: a pass stopped picking targets, as too many sandboxes have none; the next pass goes on after the last one tried",
+			"node_id", nodeID, "picks_without_target", len(failed), "last_tried", next)
+	}
+	c.setPickFrom(nodeID, next)
+	return picks, failed
+}
+
+// rotateAfter is movable (sorted by ID) starting at the first sandbox
+// after the ID after, then the rest from the first: ID order, from where a
+// pass stopped. All of movable, from the first, when after is "".
+func rotateAfter(movable []evacuee, after string) []evacuee {
+	if after == "" {
+		return movable
+	}
+	i := sort.Search(len(movable), func(i int) bool { return movable[i].p.SandboxID > after })
+	out := make([]evacuee, 0, len(movable))
+	out = append(out, movable[i:]...)
+	return append(out, movable[:i]...)
+}
+
+// moveOne moves pk's sandbox off source to its picked target, prepare
+// before break. The order is what keeps one executor: the source's copy is
+// stopped and fenced before the placement names the target, and the swap
+// is fenced on source as owner and on p's incarnation, so a placement
+// another path moved meanwhile stays put.
+func (c *Cluster) moveOne(ctx context.Context, pk movePick, source Member) error {
+	p, target := pk.e.p, pk.target
 	if p.Spec != nil {
 		if m, ok := c.gossip.lookupMember(target.NodeID); ok || target.IsSelf {
 			if target.IsSelf {

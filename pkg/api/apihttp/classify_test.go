@@ -101,6 +101,8 @@ func TestClassify(t *testing.T) {
 		{"network policy unenforced", errors.Join(service.ErrNetworkPolicyUnenforced, models.ErrRuntimeNotImplemented), http.StatusNotImplemented, 0, models.ErrorCodeNetworkPolicyUnenforced, ErrKindOther},
 		{"mount tool unavailable", missingMountS3, http.StatusNotImplemented, 0, models.ErrorCodeMountToolUnavailable, ErrKindOther},
 		{"external storage off on this node", fmt.Errorf("%w: external storage is off on this Kubernetes worker", mounts.ErrMountsUnavailable), http.StatusNotImplemented, 0, models.ErrorCodeMountsUnavailable, ErrKindOther},
+		// It matches ErrRuntimeNotImplemented too; it keeps its code.
+		{"no link for a pod-mode sandbox", service.ErrPodLinksUnsupported, http.StatusNotImplemented, 0, models.ErrorCodeSandboxLinksUnavailable, ErrKindOther},
 		// A mount tool that ran and failed (bad bucket, bad credentials) is
 		// the caller's to fix: it stays the 400.
 		{"mount tool failed", errors.New("mount 0 (s3): mount tool exited before the mount was ready: exit status 2 (mount tool output: bucket does not exist)"), http.StatusBadRequest, 0, "", ErrKindUnclassified},
@@ -115,6 +117,12 @@ func TestClassify(t *testing.T) {
 		// A confidential sandbox refuses what would reach its guest through
 		// the host in the clear: 409 with its code, and the reason kept.
 		{"confidential refused", fmt.Errorf("%w: env is not supported yet", service.ErrConfidentialRefused), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
+		// A confidential create no node can take: 409 with its code and no
+		// Retry-After, as a placement rule; a malformed one is a 400 it
+		// names, not an unclassified one.
+		{"confidential unavailable", models.ConfidentialUnavailableError("sealed", true), http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
+		{"confidential invalid", fmt.Errorf("%w: bad", models.ErrInvalidConfidential), http.StatusBadRequest, 0, "", ErrKindOther},
+		{"control plane without confidential placement", cluster.ErrConfidentialPlacementUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		{"capacity", cluster.ErrCapacityExceeded, http.StatusServiceUnavailable, cluster.CapacityRetryAfterSeconds, "", ErrKindOther},
 		// A placement rule no node satisfies: 409 with its code and no
 		// Retry-After (waiting gives no node a label); malformed is a 400.

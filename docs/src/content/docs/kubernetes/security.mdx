@@ -42,6 +42,10 @@ To contain it:
 - No worker container holds a Kubernetes API credential.
 - The node's cloud identity is out of reach: the IMDS hop limit is 1 ([below](#the-metadata-service)).
 
+<Aside>
+**Your cluster allows no privileged pod?** [Pod mode](/kubernetes/pod-mode/) runs each sandbox as a Kubernetes pod of its own, with a RuntimeClass. No AerolVM pod is privileged, and the worker has no rights on its machine. It leaves out snapshots, sandbox links, SSH and Firecracker.
+</Aside>
+
 If you run Kyverno or Gatekeeper pod-security policies, exempt the worker pods (labelled `app.kubernetes.io/name=aerolvm` and `app.kubernetes.io/component=worker`, in the worker namespace), and only these containers:
 
 | Container | Exempt from |
@@ -62,6 +66,7 @@ The chart's `templates/operator.yaml` names every one:
 - **In `default`:** read the `kubernetes` Service and its EndpointSlice, to keep sandboxes away from the API server.
 - **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node.
 - **In enterprise mode only:** open a port-forward to a pod in its own namespace, to make its own API token on a server ([below](#turn-on-enterprise-mode)).
+- **In [pod mode](/kubernetes/pod-mode/) only, in the sandbox namespace:** get, list and delete pods (to remove a lost worker's sandbox pods); create ConfigMaps, and get and update the one that holds the cell's CA; with NetworkPolicy on, manage NetworkPolicies (one gateway policy per worker).
 - **Not:** `pods/exec`, any other namespace, or any RBAC object.
 
 During a cluster-mode `helm upgrade`, a short Job also runs with rights to get and update the two AerolVM CRDs, by name, and nothing else. Helm deletes it, with its role, when it succeeds. If it fails, its pod stays: delete it once fixed, or `aerolvm k8s verify` counts it as a pod holding an API credential.
@@ -264,6 +269,16 @@ It exits 1 if any rule fails:
 - a runc and a gVisor sandbox cannot reach the worker, another pod, or the Kubernetes API.
 
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
+
+**In [pod mode](/kubernetes/pod-mode/)** it finds pod mode from the worker pods' own settings, and no pod may be privileged at all. In place of the privileged worker namespace and the worker egress policy, it checks:
+
+- the worker namespace enforces `restricted`, and the sandbox namespace `baseline` or `restricted`;
+- the worker's account may only create, delete, get, list and watch pods in the sandbox namespace, and read the cluster's OIDC keys. Your kubectl context also needs to read RoleBindings, ClusterRoleBindings, Roles, ClusterRoles, RuntimeClasses and ValidatingAdmissionPolicies;
+- a NetworkPolicy limits every sandbox pod both ways, none lets one sandbox pod reach another, and the workers count on it (`podMode.networkPolicyEnforced`);
+- in cluster mode, each worker has its own gateway policy, and no policy lets sandbox pods reach another worker's gateway;
+- each RuntimeClass in `podMode.runtimeClasses` exists, and an admission policy refuses a sandbox pod that names none.
+
+Its test sandboxes then use the runtimes the install offers, unless you pass `--probe-runtimes`. If your network plugin ignores NetworkPolicy, they reach the Kubernetes API, and the run fails.
 
 The IMDS check reads the machines with your own `aws` CLI and credentials (`ec2:DescribeInstances`). Without them, or off AWS, it prints `SKIP` and the run can still pass.
 

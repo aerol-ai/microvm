@@ -119,9 +119,27 @@ func WorkerName(cluster, pool, suffix string) string {
 	return fmt.Sprintf("%s-%s-%s", cluster, pool, suffix)
 }
 
+// GatewayName is a new gateway's name; a replaced gateway is a new node too.
+func GatewayName(cluster, suffix string) string { return cluster + "-gateway-" + suffix }
+
+// nameSuffix is the length of the random part of a gateway's or worker's
+// name (randomToken).
+const nameSuffix = 5
+
 // ServersService is the headless Service that gives each server a stable
 // DNS name, which Raft advertises (C4).
 func ServersService(cluster string) string { return cluster + "-servers" }
+
+// GatewaysService and WorkersService give each gateway and each worker a
+// stable DNS name, as ServersService does for servers. The cluster keeps a
+// node's addresses where it placed a sandbox, so an address that changed
+// when the machine restarted would leave those records pointing nowhere;
+// a name follows the pod to its new IP. WorkersService is in the worker
+// namespace, beside the worker pods.
+func GatewaysService(cluster string) string { return cluster + "-gateways" }
+
+// WorkersService: see GatewaysService.
+func WorkersService(cluster string) string { return cluster + "-workers" }
 
 // APIService is the ClusterIP Service in front of the servers' API.
 func APIService(cluster string) string { return cluster + "-api" }
@@ -137,7 +155,24 @@ func JoinSecret(node string) string { return node + "-join" }
 
 // ServerDNS is server node's stable DNS name.
 func ServerDNS(node, cluster, namespace string) string {
-	return fmt.Sprintf("%s.%s.%s.svc", node, ServersService(cluster), namespace)
+	return nodeDNS(node, ServersService(cluster), namespace)
+}
+
+// nodeDNS is a pod's name under a headless Service: the pod's hostname
+// and subdomain, in namespace.
+func nodeDNS(node, service, namespace string) string {
+	return fmt.Sprintf("%s.%s.%s.svc", node, service, namespace)
+}
+
+// roleService is the headless Service that names role's pods.
+func roleService(role, cluster string) string {
+	switch role {
+	case v1.RoleServer:
+		return ServersService(cluster)
+	case v1.RoleGateway:
+		return GatewaysService(cluster)
+	}
+	return WorkersService(cluster)
 }
 
 // sandboxdRole maps an AerolNode role to SB_NODE_ROLE: the gateway is
@@ -254,9 +289,6 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 		mergeSelector(&pod.Spec, c.Spec.Servers.NodeSelector)
 		pod.Spec.Tolerations = append(pod.Spec.Tolerations, c.Spec.Servers.Tolerations...)
 		setResources(&pod.Spec, AgentContainer, c.Spec.Servers.Resources)
-		// A stable DNS name under the servers' headless Service (C4).
-		pod.Spec.Hostname = n.Name
-		pod.Spec.Subdomain = ServersService(c.Name)
 		if in.PVC == "" {
 			return nil, fmt.Errorf("server %s has no volume claim", n.Name)
 		}
@@ -288,6 +320,10 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	default:
 		return nil, fmt.Errorf("unknown role %q", n.Spec.Role)
 	}
+	// A stable DNS name under the role's headless Service (C4), which the
+	// node advertises (advertise).
+	pod.Spec.Hostname = n.Name
+	pod.Spec.Subdomain = roleService(n.Spec.Role, c.Name)
 
 	setEnv(&pod.Spec, AgentContainer, nodeEnv(in))
 	if externalCA(c) {
@@ -327,13 +363,23 @@ func nodeEnv(in StampInput) []corev1.EnvVar {
 	if n.Spec.Role == v1.RoleWorker && in.Pool != nil && len(in.Pool.Runtimes) > 0 {
 		env = append(env, corev1.EnvVar{Name: "SB_NODE_LABELS", Value: "aerolvm.io/pool=" + in.Pool.Name})
 	}
-	if n.Spec.Role == v1.RoleServer {
-		// cluster.env keeps the server's DNS name, which Raft advertises
-		// (C4). Gossip needs an IP: the kubelet's, at every start, so a
-		// new pod never waits on its own DNS record and a moved one
-		// advertises where it is now. The pod's own setting beats
-		// cluster.env.
-		env = append(env, podIPEnv(), corev1.EnvVar{Name: "SB_GOSSIP_ADVERTISE_ADDR", Value: fmt.Sprintf("$(POD_IP):%d", GossipPort)})
+	// cluster.env keeps the node's DNS name (advertise), which its API and
+	// data-plane addresses use: the cluster stores both with each sandbox
+	// the node owns, so they must still lead to it after its machine
+	// restarts and its pod IP changes. Gossip needs an IP: the kubelet's,
+	// at every start, so a new pod never waits on its own DNS record and a
+	// restarted one advertises where it is now. The pod's own setting
+	// beats cluster.env.
+	env = append(env, podIPEnv(), corev1.EnvVar{Name: "SB_GOSSIP_ADVERTISE_ADDR", Value: fmt.Sprintf("$(POD_IP):%d", GossipPort)})
+	if n.Spec.Role != v1.RoleServer {
+		// A gateway's or worker's cluster-internal URL is read only from
+		// gossip, which carries the new one after each start, so it is the
+		// pod IP too: peers forward to it with no DNS lookup, the gossiped
+		// metadata stays far from memberlist's 512-byte limit (past it,
+		// peers get a cut-down copy, which can lack this URL), and the
+		// node-wide egress guard, which reads members' addresses as IPs,
+		// still covers this node. Servers keep their name here, as before.
+		env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_INTERNAL_ADVERTISE", Value: fmt.Sprintf("https://$(POD_IP):%d", InternalPort)})
 	}
 	return env
 }
@@ -344,13 +390,10 @@ func podIPEnv() corev1.EnvVar {
 	}}
 }
 
-// advertise is the address the node gives the cluster: a server's stable
-// DNS name (C4), anyone else's pod IP.
+// advertise is the address the node gives the cluster: its stable DNS
+// name (C4), in the namespace its pod runs in.
 func advertise(in StampInput) string {
-	if in.Node.Spec.Role == v1.RoleServer {
-		return ServerDNS(in.Node.Name, in.Cluster.Name, in.Namespace)
-	}
-	return "$(POD_IP)"
+	return nodeDNS(in.Node.Name, roleService(in.Node.Spec.Role, in.Cluster.Name), in.Namespace)
 }
 
 // setupScript writes sandboxd.env from the pod's own SB_ settings, then
