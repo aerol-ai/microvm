@@ -305,6 +305,11 @@ def seal(env_key: bytes, header: Header, env: Dict[str, str]) -> bytes:
 def _seal_with(one_time_private: bytes, nonce: bytes, env_key: bytes, header: Header, env: Dict[str, str]) -> bytes:
     """Tests only: seal with a fixed one-time key (a P-256 scalar) and nonce,
     the vectors' path, so the bytes can be checked against Go's."""
+    # A test hook, never called by the SDK: the vectors need a fixed one-time
+    # key and nonce to give Go's bytes. Two boxes sealed with the same ones
+    # for the same header share an AES-GCM key and nonce, which breaks both,
+    # so create seals only through seal, which makes a fresh key and nonce
+    # for each box. Keep it off every public path.
     c = _crypto()
     public = parse_public_key(env_key)
     one_time = c.ec.derive_private_key(int.from_bytes(one_time_private, "big"), c.ec.SECP256R1())
@@ -312,6 +317,9 @@ def _seal_with(one_time_private: bytes, nonce: bytes, env_key: bytes, header: He
 
 
 def _seal(c: Any, one_time: Any, nonce: bytes, public: Any, header: Header, plain: bytes) -> bytes:
+    # Takes the one-time key and nonce so seal and the _seal_with test hook
+    # share one path. Only seal passes fresh ones; no public path reaches it
+    # with a key or nonce from the caller.
     sealed_for = dataclasses.replace(header, ephemeral_key=_spki(c, one_time.public_key()))
     sealed_for.check()
     encoded = sealed_for.encode()

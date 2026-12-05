@@ -26,6 +26,7 @@ import unittest.mock
 import urllib.parse
 
 from microvm import (
+    Image,
     MicroVM,
     MicroVMConfidentialUnavailableError,
     MicroVMConfidentialUnsupportedError,
@@ -142,6 +143,21 @@ def open_box(box):
 
 def _sealed_reply(box):
     return {"profile": "sealed", "sealed_env": True, "env_digest": "sha256:" + hashlib.sha256(box).hexdigest()}
+
+
+# Each (name, reply, reason): a sealed create's answer the client refuses.
+WRONG_REPLIES = [
+    ("no sealed_env", lambda box: {"profile": "sealed"}, "came back without its sealed env"),
+    ("sealed_env false", lambda box: {"profile": "sealed", "sealed_env": False}, "came back without its sealed env"),
+    ("another digest", lambda box: dict(_sealed_reply(box + b"x")), "came back with another sealed env"),
+    ("no digest", lambda box: {"profile": "sealed", "sealed_env": True}, "came back without its sealed env's digest"),
+    ("the open profile", lambda box: dict(_sealed_reply(box), profile="open"), 'came back with profile "open", not "sealed"'),
+    ("no confidential", lambda box: None, "came back without confidential"),
+]
+NOT_DELETED = (
+    "It was not deleted: this create used your own idempotency key, so an earlier call may have made it; "
+    "check it, and delete it if it should not run."
+)
 
 
 class FakeServer:
@@ -637,24 +653,75 @@ class SealedEnvCreateTests(_Canary, unittest.TestCase):
         self.assertEqual(fake.requests, [])
 
     def test_a_sandbox_that_did_not_get_its_box_is_deleted(self):
-        for name, reply, want in [
-            ("no sealed_env", lambda box: {"profile": "sealed"}, "came back without its sealed env"),
-            ("sealed_env false", lambda box: {"profile": "sealed", "sealed_env": False}, "came back without its sealed env"),
-            ("another digest", lambda box: dict(_sealed_reply(box + b"x")), "came back with another sealed env"),
-            ("no digest", lambda box: {"profile": "sealed", "sealed_env": True}, "came back with another sealed env"),
-            ("the open profile", lambda box: dict(_sealed_reply(box), profile="open"), 'came back with profile "open", not "sealed"'),
-            ("no confidential", lambda box: None, "came back without confidential"),
-        ]:
+        # No idempotency_key: the SDK made a random one, so the sandbox
+        # under it is this call's and is deleted.
+        for name, reply, want in WRONG_REPLIES:
             with self.subTest(name):
                 fake = FakeServer(self)
                 fake.reply = reply
                 with self.assertRaises(MicroVMConfidentialUnsupportedError) as ctx:
                     fake.client().create(image=IMAGE, confidential=self.sealed())
                 self.assertEqual(ctx.exception.sandbox_id, "sb-sealed")
-                self.assertIn("sandbox sb-sealed " + want, str(ctx.exception))
+                self.assertIn("sandbox sb-sealed " + want + ":", str(ctx.exception))
                 self.assertTrue(str(ctx.exception).endswith("It was deleted."))
+                self.assertTrue(ctx.exception.deleted)
+                self.assertTrue(fake.posts()[0][2]["Idempotency-Key"])
                 self.assertEqual(fake.calls()[-1], ("DELETE", "/v1/sandboxes/sb-sealed"))
                 self.assert_private(ctx.exception)
+
+    def test_under_your_own_idempotency_key_a_wrong_sandbox_is_not_deleted(self):
+        # The answer does not say whether the server made the sandbox or
+        # replayed one an earlier call made under this key, so it is left
+        # alone. Every reason, sealed or not, and get_or_create too.
+        cases = [(name, reply, want, self.sealed()) for name, reply, want in WRONG_REPLIES]
+        cases.append(("no env, no confidential", lambda box: None, "came back without confidential", {}))
+        for name, reply, want, confidential in cases:
+            for how, call in [
+                ("create", lambda c, conf: c.create(image=IMAGE, confidential=conf, idempotency_key=" order-7 ")),
+                ("idempotencyKey", lambda c, conf: c.create({"image": IMAGE, "confidential": conf, "idempotencyKey": "order-7"})),
+                ("get_or_create", lambda c, conf: c.get_or_create("named", image=IMAGE, confidential=conf, idempotency_key="order-7")),
+            ]:
+                with self.subTest(name, how=how):
+                    fake = FakeServer(self)
+                    fake.reply = reply
+                    with self.assertRaises(MicroVMConfidentialUnsupportedError) as ctx:
+                        call(fake.client(), confidential)
+                    self.assertEqual(ctx.exception.sandbox_id, "sb-sealed")
+                    self.assertIn("sandbox sb-sealed " + want + ":", str(ctx.exception))
+                    self.assertTrue(str(ctx.exception).endswith(NOT_DELETED), str(ctx.exception))
+                    self.assertFalse(ctx.exception.deleted)
+                    self.assertIsNone(ctx.exception.delete_error)
+                    self.assertEqual({p[2]["Idempotency-Key"] for p in fake.posts()}, {"order-7"})
+                    self.assertNotIn("DELETE", [method for method, _ in fake.calls()])
+                    self.assert_private(ctx.exception)
+
+    def test_a_create_that_seals_with_no_env_key_target_sends_nothing(self):
+        # Not reachable today: a create that seals always asks the server
+        # for the env key first. Forced here, so a later change to that step
+        # cannot send a create without the env it was given.
+        fake = FakeServer(self)
+        client = fake.client()
+
+        def no_target(options, sealing=None):
+            return None
+            yield  # a generator, like the step it stands in for
+
+        client._op_prepare_confidential_create = no_target
+        with self.assertRaises(MicroVMSealedEnvError) as ctx:
+            client.create(image=IMAGE, confidential=self.sealed())
+        self.assertEqual(str(ctx.exception), "sealed env: the server was not asked for the env key")
+        self.assertEqual(fake.requests, [])
+
+    def test_a_fluent_image_is_refused_before_its_build(self):
+        # A build always names its image by a tag, so a sealed create with
+        # an Image would fail after the build. It fails first, sending no
+        # build, no GET /v1/confidential and no create.
+        self.assert_refused_locally([
+            ("an Image", {"image": Image.base("python:3.12").run_commands("pip install x"), "confidential": self.sealed()},
+             "sealed env: the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it"),
+            ("an Image from a digest", {"image": Image.base(IMAGE), "confidential": self.sealed()},
+             "sealed env: the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it"),
+        ])
 
     def test_a_confidential_create_without_env_is_unchanged(self):
         # No env and no env_key: the old path. Plain env is sent as it was
@@ -714,6 +781,34 @@ class AsyncSealedEnvTests(unittest.TestCase):
         self.assertEqual(open_box(box)[1], {"A": "canary-async"})
         self.assertNotIn(b"canary-async", posts[0][3])
         self.assertEqual(first.confidential, _sealed_reply(box))
+
+    def test_async_under_your_own_idempotency_key_a_wrong_sandbox_is_not_deleted(self):
+        from microvm import AsyncMicroVM
+
+        fake = FakeServer(self)
+        fake.reply = lambda box: {"profile": "sealed"}
+
+        async def go():
+            async with AsyncMicroVM(fake.url, "pat", config=_FAST) as client:
+                with self.assertRaises(MicroVMConfidentialUnsupportedError) as own:
+                    await client.create(
+                        image=IMAGE, confidential={"env": {"A": "canary-async"}, "env_key": ENV_KEY_B64}, idempotency_key="order-7"
+                    )
+                with self.assertRaises(MicroVMConfidentialUnsupportedError) as minted:
+                    await client.create(image=IMAGE, confidential={"env": {"A": "canary-async"}, "env_key": ENV_KEY_B64})
+                return own.exception, minted.exception
+
+        own, minted = asyncio.run(go())
+        self.assertEqual(own.sandbox_id, "sb-sealed")
+        self.assertIn("sandbox sb-sealed came back without its sealed env:", str(own))
+        self.assertTrue(str(own).endswith(NOT_DELETED))
+        self.assertTrue(str(minted).endswith("It was deleted."))
+        self.assertNotIn("canary-async", str(own) + str(minted))
+        self.assertEqual(
+            fake.calls(),
+            [("GET", "/v1/confidential"), ("POST", "/v1/sandboxes"),
+             ("GET", "/v1/confidential"), ("POST", "/v1/sandboxes"), ("DELETE", "/v1/sandboxes/sb-sealed")],
+        )
 
 
 @needs_crypto

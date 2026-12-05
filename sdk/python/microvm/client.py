@@ -497,16 +497,36 @@ class MicroVMConfidentialUnsupportedError(MicroVMError):
     It is also raised when a confidential create came back as an ordinary
     sandbox: behind a load balancer the check can reach an upgraded server
     while the create reaches an older one. Then ``sandbox_id`` names that
-    sandbox. The SDK deletes it; when the delete fails, ``delete_error``
-    holds why, and you should delete the sandbox yourself."""
+    sandbox. When the SDK made the create's idempotency key (you passed no
+    ``idempotency_key``), it deletes the sandbox; when the delete fails,
+    ``delete_error`` holds why, and you should delete the sandbox yourself.
+    Under your own ``idempotency_key`` the SDK does not delete it
+    (``deleted`` is False): an earlier call may have made it, so check it
+    and delete it if it should not run."""
 
-    def __init__(self, sandbox_id: str = "", reason: str = "", delete_error: Optional[BaseException] = None) -> None:
+    def __init__(
+        self,
+        sandbox_id: str = "",
+        reason: str = "",
+        delete_error: Optional[BaseException] = None,
+        *,
+        deleted: bool = True,
+    ) -> None:
         self.sandbox_id = sandbox_id
         self.delete_error = delete_error
+        self.deleted = bool(sandbox_id) and deleted and delete_error is None
         message = "this server does not support confidential sandboxes; upgrade sandboxd before you ask for one"
         if sandbox_id:
             message += f": sandbox {sandbox_id} {reason}: a server or node on the way does not know the option. "
-            message += "It was deleted." if delete_error is None else f"Deleting it failed ({delete_error}); delete it yourself."
+            if not deleted:
+                message += (
+                    "It was not deleted: this create used your own idempotency key, so an earlier call may "
+                    "have made it; check it, and delete it if it should not run."
+                )
+            elif delete_error is None:
+                message += "It was deleted."
+            else:
+                message += f"Deleting it failed ({delete_error}); delete it yourself."
         super().__init__(message)
 
 
@@ -1702,10 +1722,21 @@ class _MicroVMCore:
         # One key per call, sent unchanged on each of its automatic retries: a
         # create retried after a timeout gets back the sandbox the first
         # attempt made instead of making a second one.
-        key = str(_first_of(resolved_options, "idempotency_key", "idempotencyKey") or "").strip() or _new_idempotency_key()
+        key = str(_first_of(resolved_options, "idempotency_key", "idempotencyKey") or "").strip()
+        # A key the SDK made is random and held by no other call, so the
+        # sandbox that comes back under it is this call's own. The confidential
+        # check deletes a wrong sandbox only then.
+        minted = key == ""
+        if minted:
+            key = _new_idempotency_key()
         payload = _to_api_create_options(resolved_options)
         box: Optional[bytes] = None
-        if sealing is not None and target is not None:
+        if sealing is not None:
+            # Never reached: a create that seals always asks the server for
+            # the env key first, and that step raises or names one. A create
+            # must not go out without the env it was given.
+            if target is None:
+                raise MicroVMSealedEnvError("the server was not asked for the env key")
             # Sealed once per call, outside the transport's retry loop: its
             # retries resend these bytes under the same Idempotency-Key.
             # Sealing again would make other bytes, which the key refuses.
@@ -1720,7 +1751,7 @@ class _MicroVMCore:
         ))
         wrapped = self._wrap_sandbox(sandbox)
         if asked is not None:
-            yield from self._op_check_confidential_sandbox(asked, wrapped, box)
+            yield from self._op_check_confidential_sandbox(asked, wrapped, box, minted)
         wrapped.destroy_on_exit = destroy_on_exit
         return wrapped
 
@@ -2338,16 +2369,24 @@ class _MicroVMCore:
             options["runtime"] = "firecracker-nitro"
         return target
 
-    def _op_check_confidential_sandbox(self, asked: Any, sandbox: Any, box: Optional[bytes] = None):
+    def _op_check_confidential_sandbox(self, asked: Any, sandbox: Any, box: Optional[bytes], minted: bool):
         # Runs after a confidential create returns. Behind a load balancer,
         # the check above can reach an upgraded server while the create
         # reaches an older one that drops the option and makes an ordinary
         # sandbox. Only the client can see that: the sandbox comes back
         # without ``confidential``, or with another profile than the one
-        # asked for. Then the sandbox is deleted (best effort) and the
-        # create fails with MicroVMConfidentialUnsupportedError naming it.
+        # asked for. Then the create fails with
+        # MicroVMConfidentialUnsupportedError naming the sandbox.
         # With a sealed env (``box``) the sandbox must also say it got that
         # box: a server that dropped sealed_env would boot it with no env.
+        #
+        # The sandbox is deleted (best effort) only when this call made it,
+        # which the SDK knows only when it minted the Idempotency-Key itself
+        # (``minted``): a random key no other call holds, so the sandbox
+        # under it is this call's. The answer does not say whether the
+        # server created or replayed it. Under the caller's own key the
+        # sandbox may be one an earlier call made, so it is left alone and
+        # the error says to check it.
         want = "sealed" if box is not None else str(_first_of(asked, "profile") or "").strip().lower()
         got = sandbox.confidential
         if not got:
@@ -2356,10 +2395,15 @@ class _MicroVMCore:
             reason = f'came back with profile "{got.get("profile")}", not "{want}"'
         elif box is not None and got.get("sealed_env") is not True:
             reason = "came back without its sealed env"
+        elif box is not None and not got.get("env_digest"):
+            # A server that keeps the box always names its digest.
+            reason = "came back without its sealed env's digest"
         elif box is not None and got.get("env_digest") != "sha256:" + hashlib.sha256(box).hexdigest():
             reason = "came back with another sealed env"
         else:
             return
+        if not minted:
+            raise MicroVMConfidentialUnsupportedError(sandbox.id, reason, deleted=False)
         delete_error: Optional[BaseException] = None
         try:
             yield from self._op_destroy(sandbox.id)
@@ -4717,6 +4761,9 @@ def _confidential_option(options: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     )
 
 
+_IMAGE_NOT_BY_DIGEST = "the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it"
+
+
 class _SealedEnv:
     """A create's ``confidential["env"]``, checked and ready to seal once the
     server has named the env key's ARN and the owner."""
@@ -4773,10 +4820,12 @@ def _sealed_env_plan(options: Dict[str, Any], asked: Optional[Dict[str, Any]]) -
     der = _envbox.env_key_der(env_key)
     _envbox.parse_public_key(der)
     image = _first_of(options, "image")
-    # An Image is built first and named by a tag, which the check refuses
-    # after the build.
-    if not isinstance(image, Image):
-        _sealed_image_digest(image)
+    # A fluent Image is refused here, before its build: POST /v1/images/build
+    # always names what it builds by a tag (aerolvm-build/...:latest), never
+    # by a digest, so the seal would refuse it after a build for nothing.
+    if isinstance(image, Image):
+        raise MicroVMSealedEnvError(_IMAGE_NOT_BY_DIGEST)
+    _sealed_image_digest(image)
     argv = _first_of(options, "containerCommand", "container_command") or []
     if not isinstance(argv, (list, tuple)) or not all(isinstance(arg, str) for arg in argv):
         raise TypeError("container_command must be a list of str")
@@ -4794,9 +4843,7 @@ def _sealed_image_digest(image: Any) -> str:
 
     _, at, digest = str(image or "").strip().partition("@")
     if not at or not _envbox.is_digest(digest):
-        raise MicroVMSealedEnvError(
-            "the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it"
-        )
+        raise MicroVMSealedEnvError(_IMAGE_NOT_BY_DIGEST)
     return digest
 
 

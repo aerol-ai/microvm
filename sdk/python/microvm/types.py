@@ -299,7 +299,8 @@ class ConfidentialOptions(TypedDict, total=False):
     # The sandbox's env, sealed in this process to your env key: only the
     # measured guest opens it (it asks KMS), never the host or AerolVM.
     # Needs env_key, the "sealed" profile (the default with env) and an
-    # image named by its digest. Each create call seals anew, so a second
+    # image named by its digest: a string, not a fluent Image, which builds
+    # to a tag. Each create call seals anew, so a second
     # call with your own idempotency_key gets "idempotency_key_reused": get
     # the sandbox instead. Sealing needs the optional cryptography
     # package: pip install "aerolvm-sdk[confidential]".
