@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"expvar"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -274,7 +275,11 @@ func TestSnapshotMoveStopsWhenTheHandoffIsRefused(t *testing.T) {
 	}
 	p.IncarnationID = "inc-stale"
 	self, _ := c.gossip.lookupMember(c.nodeID)
-	if err := c.moveSnapshotOne(context.Background(), p, self, true); !errors.Is(err, ErrIncarnationConflict) {
+	pk, err := c.pickMove(evacuee{p: p, kind: evacuateSnapshot}, self)
+	if err != nil {
+		t.Fatalf("pick = %v", err)
+	}
+	if err := c.moveSnapshotOne(context.Background(), pk, self, true); !errors.Is(err, ErrIncarnationConflict) {
 		t.Fatalf("move on a stale read = %v, want ErrIncarnationConflict", err)
 	}
 	if len(source.calls)+len(target.calls) != 0 {
@@ -1229,6 +1234,102 @@ func TestEvacuateNodeStopsAKMSSandboxWithNoTargetAtTheDeadline(t *testing.T) {
 	}
 	if got := strings.Join(source.calls, "; "); got != "release sb-plain for wkr-b" || strings.Join(source.stopped, ",") != "sb-conf" {
 		t.Fatalf("source calls %q, stopped %v", got, source.stopped)
+	}
+}
+
+// A worker has the source's KMS key (wkr-c), so the restorer says a KMS
+// sandbox can move, but wkr-c cannot take it now (it runs no Firecracker
+// on Nitro), and the only worker that can, wkr-b, has another key. The
+// pass never releases the sandbox toward wkr-b: the target pick and the
+// recheck both refuse it, and the second pick, which only says why, never
+// becomes a target. The pass says the sandbox is not moved, and why. It
+// stays counted as movable, so each pass looks again, and at the deadline
+// it stops with the rest. Where wkr-b reports no fingerprint (an older
+// build), its key is unknown, not another: the try fails as any other
+// does. A plain sandbox moves to wkr-b all along.
+func TestEvacuateNodeNeverReleasesAKMSSandboxTowardTheOnlyWorkerWithRoom(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, source, setWorker, cleanup := kmsMoveFleet(t, "ldr-kms-room")
+	defer cleanup()
+	keyed := &fakeSnapshotMoves{}
+	c.moves.mu.Lock()
+	c.moves.peers["wkr-c"] = keyed
+	other := c.moves.peers["wkr-b"].(*fakeSnapshotMoves)
+	c.moves.mu.Unlock()
+	// setWorkers reports wkr-b's fingerprint, beside wkr-c with the
+	// source's key but Docker only.
+	setWorkers := func(kms string) {
+		setWorker(kms)
+		self, _ := c.gossip.lookupMember(c.nodeID)
+		b, _ := c.gossip.lookupMember("wkr-b")
+		wc := b
+		wc.NodeID, wc.APIURL = "wkr-c", "http://wkr-c"
+		wc.Capacity.SupportedRuntimes = []string{models.RuntimeDocker}
+		wc.Capacity.ConfidentialKMS = testKMSA
+		seedGossipView(t, c, []Member{self, b, wc})
+	}
+	const otherKeys = "only workers with another KMS key or issuer than the source can take it now"
+	counter := func(key string) int64 {
+		if v, ok := decommissionMoves.Get(key).(*expvar.Int); ok {
+			return v.Value()
+		}
+		return 0
+	}
+	for _, tc := range []struct {
+		name, kms string
+		deadline  bool
+		want      string
+		moved     string
+		// noticed: the KMS sandbox's owner is told only at the deadline,
+		// with the rest, as for any sandbox that may still move.
+		noticed int
+		// What the pass adds to the metric for it. A sandbox waiting for
+		// a worker with its key is not_moved, never failed, so
+		// AerolVMDecommissionMovesFailing does not fire for it.
+		failed, notMoved, givenUp int64
+	}{
+		{"another key", testKMSB, false, "not moved: " + otherKeys, "sb-plain", 0, 0, 1, 0},
+		{"another key, the next pass", testKMSB, false, "not moved: " + otherKeys, "", 0, 0, 1, 0},
+		{"an older build", "", false, ErrNoReassignTarget.Error(), "", 0, 1, 0, 0},
+		{"another key, at the deadline", testKMSB, true, "not moved: its move past the deadline failed: " + otherKeys, "", 1, 1, 0, 1},
+	} {
+		setWorkers(tc.kms)
+		before := map[string]int64{"failed": counter("failed"), "not_moved": counter("not_moved"), "given_up": counter("given_up")}
+		res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{StopRemaining: tc.deadline})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Noticed != tc.noticed {
+			t.Fatalf("%s: noticed %d, want %d", tc.name, res.Noticed, tc.noticed)
+		}
+		for key, want := range map[string]int64{"failed": tc.failed, "not_moved": tc.notMoved, "given_up": tc.givenUp} {
+			if got := counter(key) - before[key]; got != want {
+				t.Fatalf("%s: %s counted %d, want %d", tc.name, key, got, want)
+			}
+		}
+		if got := strings.Join(source.calls, "; "); got != "release sb-plain for wkr-b" {
+			t.Fatalf("%s: source calls %q", tc.name, got)
+		}
+		for _, w := range []*fakeSnapshotMoves{other, keyed} {
+			if got := strings.Join(w.calls, "; "); strings.Contains(got, "sb-conf") {
+				t.Fatalf("%s: a worker was asked about sb-conf: %q", tc.name, got)
+			}
+		}
+		if got := res.Failed["sb-conf"]; got != tc.want {
+			t.Fatalf("%s: why = %q, want %q", tc.name, got, tc.want)
+		}
+		if moved := strings.Join(res.Moved, ","); moved != tc.moved {
+			t.Fatalf("%s: moved %q", tc.name, moved)
+		}
+		if tc.deadline {
+			if res.Stopped != 1 || res.Remaining != 1 || res.RemainingMovable != 0 || strings.Join(source.stopped, ",") != "sb-conf" {
+				t.Fatalf("%s: pass = %+v, stopped %v", tc.name, res, source.stopped)
+			}
+		} else if res.Remaining != 0 || res.RemainingMovable != 1 || res.Done || res.Stopped != 0 || len(source.stopped) != 0 {
+			t.Fatalf("%s: pass = %+v, stopped %v", tc.name, res, source.stopped)
+		}
 	}
 }
 

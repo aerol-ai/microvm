@@ -103,7 +103,9 @@ behave() {
 	// shellFuncIf: node_cordon, node_uncordon and forget are newer than
 	// this harness; the code before them runs without (and shows what it
 	// did).
-	for _, fn := range []string{"api_cordon", "api_uncordon", "node_cordon", "node_uncordon", "forget", "lift_cordons", "bounded", "refresh_credentials", "detach"} {
+	// masked, run_leak_check and leak_not_run: step_down's leak check, run
+	// through the stubbed x (which prints nothing and passes).
+	for _, fn := range []string{"api_cordon", "api_uncordon", "node_cordon", "node_uncordon", "forget", "lift_cordons", "bounded", "refresh_credentials", "detach", "masked", "run_leak_check", "leak_not_run"} {
 		b.WriteString(shellFuncIf(t, "m1/m1-lib.sh", fn))
 	}
 	b.WriteString("if [[ \"${DOWN:-}\" == real ]]; then\n" + shellFunc(t, "m1/m1-eks.sh", "step_down") + "fi\n")
