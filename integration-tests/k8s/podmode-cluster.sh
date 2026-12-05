@@ -34,7 +34,9 @@
 #   - a cut-off worker is not swept: a worker whose pod is still there but
 #     cut off from the network (on kind a deny-all NetworkPolicy on its
 #     pod, on EKS a ClusterNetworkPolicy Deny) keeps its sandbox pods; the
-#     operator sweeps only a worker gone for good.
+#     operator sweeps only a worker gone for good. The cut is lifted at the
+#     step's end and again on exit, and read back each time: one still
+#     there is a FAIL.
 # AEROL_PODCLUSTER_KEEP=1 keeps the sandboxes for a look afterwards. Exits 0
 # only when no step FAILed; a step that cannot run is a FAIL, and the
 # script stopping early is one too.
@@ -75,7 +77,9 @@
 # says how). On an EKS cluster without that resource the NetworkPolicy is
 # used, and a worker still Serving at the end of the wait is then NOT
 # PROVEN, not a FAIL, and the "not swept" check after it is NOT PROVEN too:
-# it was never cut off.
+# it was never cut off. A failed read of whether the resource is there is
+# a FAIL, not "no resource". Any other pod the cut reaches is named in a
+# NOTE line, which m4-eks.sh keeps in its results.
 # AEROL_PODCLUSTER_RUNTIME (docker), AEROL_PODCLUSTER_CPU (0.25) and
 # AEROL_PODCLUSTER_MEMORY_MB (128) size each sandbox the steps make: on EKS
 # Auto Mode the runtime is gvisor, which the m4 kit maps to the
@@ -97,8 +101,10 @@ port="${AEROL_PODCLUSTER_PORT:-31221}"
 # (scripts/k8s-dev.sh: cpu 2, memoryGiB 4).
 quota="${AEROL_PODCLUSTER_QUOTA:-quota=true cpu_cores=2 memory_mb=4096 memory_floor=off disk_floor=off}"
 partition=podcluster-partition
-# What cut the worker off (cut_on), for the verdict and the clean-up.
-cut_by="" cut_err=""
+# What cut the worker off (cut_on), for the verdict; cut_tried is the kind
+# of policy cut_on began to make, set before its apply, for the lift
+# (cut_off_end), which empties it once the policy is gone.
+cut_by="" cut_err="" cut_tried=""
 runtime="${AEROL_PODCLUSTER_RUNTIME:-docker}"
 cpu="${AEROL_PODCLUSTER_CPU:-0.25}"
 memory_mb="${AEROL_PODCLUSTER_MEMORY_MB:-128}"
@@ -169,10 +175,12 @@ cleanup() {
     echo "FAIL the script stopped early (exit $rc)"
     failed=1
   fi
-  k -n "$wns" delete networkpolicy "$partition" --ignore-not-found >/dev/null 2>&1 || true
-  # On EKS whether or not cut_on got to set cut_by: a worker left cut off
-  # would read as lost. An error (no such resource here) is ignored.
-  if [[ "$eks" == 1 ]]; then k delete clusternetworkpolicy "$partition" --ignore-not-found >/dev/null 2>&1 || true; fi
+  # The cut, if this run made one (or began to: cut_tried is set before the
+  # apply) and it is still on. A worker left cut off would read as lost to
+  # what runs next (m4-eks.sh's final check). It is read back, and one
+  # still there is a FAIL (lift_cut). cut_tried is empty until cut_on runs,
+  # which is after cut_off_end is defined below.
+  [[ -z "$cut_tried" ]] || cut_off_end "on exit"
   if [[ "${AEROL_PODCLUSTER_KEEP:-}" != 1 && -n "$pf" && -n "$auth" ]]; then
     for id in "${made[@]+"${made[@]}"}"; do
       curl -s --max-time 60 -o /dev/null -H "@$auth" -X DELETE "$api/sandboxes/$id" || true
@@ -696,21 +704,38 @@ echo "== a cut-off worker is not swept"
 # and 90 s more). The chart's worker-ingress policy lets the servers,
 # gateways and other workers in, and NetworkPolicies add up. And EKS's
 # network policy agent keeps an open flow's verdict until the pod's policy
-# state changes: the worker's ingress was under a policy already, and a
-# reply rides the flow it answers, so gossip went on. Nothing here may
-# change EKS's machines to drop those flows. Where the cluster has EKS's
-# ClusterNetworkPolicy (networking.k8s.aws), the cut is a Deny rule each
-# way in its Admin tier instead. An Admin Deny is checked before any
-# NetworkPolicy and nothing overrides it (AWS's "Use Network Policies with
-# EKS Auto Mode"). It is the worker's first cluster-tier rule, which
-# changes its policy state, and the agent checks each open flow again at
-# its next packet when that state changed (aws-network-policy-agent,
-# tc.v4ingress.bpf.c), so the Deny ends them too. Kubelet's probes come
-# from the node, not a pod, and still reach it, as on kind.
+# state changes. Its NetworkPolicy state is one value, written to both
+# directions. The worker-ingress policy had set it already ("policies
+# applied", with an allow-all on egress, as that policy has no egress
+# rules), so the deny-all changed the rules but neither direction's state,
+# and gossip went on. Nothing here may change EKS's machines to drop those
+# flows. Where the cluster has EKS's ClusterNetworkPolicy
+# (networking.k8s.aws), the cut is a Deny rule each way in its Admin tier
+# instead. An Admin Deny is checked before any NetworkPolicy and nothing
+# overrides it (AWS's "Use Network Policies with EKS Auto Mode"). It is
+# the worker's first cluster-tier rule, which changes its policy state,
+# and the agent checks an open flow again when that state changed, at its
+# next packet in the direction that opened it (aws-network-policy-agent,
+# tc.v4ingress.bpf.c and tc.v4egress.bpf.c), so the Deny ends them too.
+# Gossip sends both ways (memberlist's UDP probe and ack, and TCP), so
+# each flow is cut within about one round trip. Kubelet's probes come from
+# the node, not a pod, and still reach it, as on kind.
+#
+# Whether the cluster has the resource is read with --ignore-not-found: no
+# resource is an empty answer. A read that fails (no answer, a lost login)
+# is not "no resource": it returns 1 with the error in cut_err, a FAIL. It
+# used to fall back to the NetworkPolicy, and then to NOT PROVEN lines
+# saying the cluster had no ClusterNetworkPolicy (review of #1618).
 cut_on() {
-  local out
+  local out crd=""
   cut_by="" cut_err=""
-  if [[ "$eks" == 1 ]] && k get crd clusternetworkpolicies.networking.k8s.aws >/dev/null 2>&1; then
+  if [[ "$eks" == 1 ]] && ! crd="$(k get crd clusternetworkpolicies.networking.k8s.aws --ignore-not-found -o name 2>&1)"; then
+    cut_err="could not read whether this cluster has ClusterNetworkPolicy: $(mask <<<"$crd" | tr '\n' ' ' | cut -c1-300)"
+    return 1
+  fi
+  # The name, not just any output: a warning on stderr is not the resource.
+  if [[ "$eks" == 1 && "$crd" == */clusternetworkpolicies.networking.k8s.aws* ]]; then
+    cut_tried=ClusterNetworkPolicy
     if ! out="$(k apply -f - 2>&1 <<EOF
 apiVersion: networking.k8s.aws/v1alpha1
 kind: ClusterNetworkPolicy
@@ -738,6 +763,7 @@ EOF
     cut_by=ClusterNetworkPolicy
     return 0
   fi
+  cut_tried=NetworkPolicy
   if ! out="$(k -n "$wns" apply -f - 2>&1 <<EOF
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -752,12 +778,41 @@ EOF
   fi
   cut_by=NetworkPolicy
 }
-# cut_off_end: removes the cut cut_on made.
+# lift_cut <when> <kind> [-n <namespace>]: deletes the cut's policy of that
+# kind, then reads it back, up to 5 times, 2 s apart, until the API says it
+# is gone (an empty answer to --ignore-not-found). A FAIL line (failed=1)
+# when it is still there or no read worked, with kubectl's last words,
+# masked: a worker left cut off reads as lost to what runs next
+# (m4-eks.sh's final check). Before, a delete that failed ("You must be
+# logged in to the server") went unseen and the run passed (review of
+# #1618). --wait=false and --request-timeout keep it short: a finalizer
+# or an API that does not answer must not hold the exit for long.
+lift_cut() {
+  local when="$1" kind="$2" del="" got="" rc=0 i why
+  shift 2
+  for i in 1 2 3 4 5; do
+    del="$(k "$@" delete "$kind" "$partition" --ignore-not-found --wait=false --request-timeout=10s 2>&1)"
+    rc=0
+    got="$(k "$@" get "$kind" "$partition" --ignore-not-found -o name --request-timeout=10s 2>&1)" || rc=$?
+    # The name, not just any output: a warning on stderr is not the policy.
+    [[ "$rc" == 0 && "$got" != *"/$partition"* ]] && return 0
+    [[ "$i" == 5 ]] || sleep 2
+  done
+  why="it is still there after 5 deletes, 2 s apart"
+  [[ "$rc" == 0 ]] || why="no read of it worked in 5 tries"
+  echo "FAIL the cut is lifted $when: $kind $partition: $why. The last delete said: $(printf '%s' "${del:-nothing}" | mask | tr '\n' ' ' | cut -c1-200); the last read: $(printf '%s' "${got:-nothing}" | mask | tr '\n' ' ' | cut -c1-200)"
+  failed=1
+  return 1
+}
+# cut_off_end <when>: lifts what cut_on made or began to make (cut_tried)
+# and reads it back (lift_cut). At the step's end, and again on exit
+# (cleanup), where it does nothing once the cut is gone.
 cut_off_end() {
-  case "$cut_by" in
-    ClusterNetworkPolicy) k delete clusternetworkpolicy "$partition" --ignore-not-found >/dev/null ;;
-    NetworkPolicy) k -n "$wns" delete networkpolicy "$partition" --ignore-not-found >/dev/null ;;
+  case "$cut_tried" in
+    ClusterNetworkPolicy) lift_cut "$1" clusternetworkpolicy || return 1 ;;
+    NetworkPolicy) lift_cut "$1" networkpolicy -n "$wns" || return 1 ;;
   esac
+  cut_tried=""
 }
 # cut_mates: the other pods the cut reaches on EKS. Its network policy
 # agent applies a policy to every pod on the node with the same namespace
@@ -783,6 +838,36 @@ policies_in_force() {
   fi
   k -n "$wns" get networkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.policyTypes}{"; "}{end}' 2>&1 | mask | tr -s ' ' | cut -c1-200
 }
+# cut_endpoints: for the FAIL line of a ClusterNetworkPolicy cut, what
+# EKS's controller made of it: each ClusterPolicyEndpoint whose
+# policyRef.name is the cut's, with the pods it applies to and how many
+# ingress and egress entries it has. None, the wrong pods or no entries
+# point at the controller; the worker's pod with entries both ways points
+# at the agent on its node. A failed read says so. Only a note: it is
+# never read for the verdict. Its stderr is kept apart from the JSON, as
+# in pod_state; the answer is masked and cut.
+cut_endpoints() {
+  local o e rc=0
+  e="$(mktemp "${TMPDIR:-/tmp}/podmode-cpe.XXXXXX")" || { echo "endpoints: no temporary file to read them"; return 0; }
+  o="$(k get clusterpolicyendpoints.networking.k8s.aws -o json --request-timeout=20s 2>"$e")" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    echo "endpoints: the read failed: $(head -c 300 "$e" | mask | tr '\n' ' ' | cut -c1-200)"
+    rm -f "$e"
+    return 0
+  fi
+  rm -f "$e"
+  python3 -c '
+import json, sys
+name, out = sys.argv[1], []
+for i in json.load(sys.stdin).get("items") or []:
+    s = i.get("spec") or {}
+    if (s.get("policyRef") or {}).get("name") != name:
+        continue
+    pods = ",".join(p.get("name", "?") for p in s.get("podSelectorEndpoints") or []) or "no pods"
+    out.append("%s: pods %s, %d ingress, %d egress" % ((i.get("metadata") or {}).get("name", "?"), pods, len(s.get("ingress") or []), len(s.get("egress") or [])))
+print("endpoints: " + ("; ".join(out) or "none for " + name))' "$partition" <<<"$o" 2>/dev/null | mask | cut -c1-300 ||
+    echo "endpoints: the answer was not JSON"
+}
 # cut_verdict <state seen> <seconds> <policy> <reads>: whether the worker
 # was seen cut off. Returns 0 when it was (the "not swept" check follows);
 # else it says why not, with how many reads of its state worked (reads,
@@ -790,9 +875,11 @@ policies_in_force() {
 # Serving for the whole wait), and returns 1. A worker still Serving is a
 # FAIL, but NOT PROVEN on an EKS cluster without ClusterNetworkPolicy,
 # where only the NetworkPolicy could be used, which does not cut it off
-# there (cut_on says why).
+# there (cut_on says why). The FAIL of a ClusterNetworkPolicy cut also
+# says what the controller made of it (cut_endpoints), read before the
+# step, so it cannot change the step's result.
 cut_verdict() {
-  local seen="$1" s="$2" policy="$3" reads="$4" what="the cut-off worker $pw is seen as not serving"
+  local seen="$1" s="$2" policy="$3" reads="$4" what="the cut-off worker $pw is seen as not serving" cpe=""
   if [[ -n "$seen" && "$seen" != Serving ]]; then
     step "$what ($seen), $s s after the cut" 0
     return 0
@@ -801,7 +888,8 @@ cut_verdict() {
     not_proven "$what" "on EKS it was Serving at every read that worked ($reads), over $s s after the deny-all policy ($policy): this cluster has no ClusterNetworkPolicy, and a NetworkPolicy does not end the gossip flows open before it, nor take away the chart's worker-ingress policy, which lets its peers in, so it was never cut off"
     not_proven "90 s cut off: its sandbox pod is still there" "the worker was never seen cut off, so whether a cut-off worker's pods are kept was not tested"
   else
-    step "$what, $s s after the cut" 1 "${seen:-no state read}; $reads; policy: $policy"
+    if [[ "$cut_by" == ClusterNetworkPolicy ]]; then cpe="; $(cut_endpoints)"; fi
+    step "$what, $s s after the cut" 1 "${seen:-no state read}; $reads; policy: $policy$cpe"
     skip "90 s cut off: its sandbox pod is still there" "the worker was never seen cut off"
   fi
   return 1
@@ -841,6 +929,42 @@ watch_cut() {
   done
   return 0
 }
+# cut_off_step: with a sandbox pod (puid, of sandbox pid) on worker pw, cuts
+# the worker off (cut_on), names any other pod the cut reaches on EKS (a
+# NOTE line), waits to see it not serving (watch_cut, cut_verdict), checks
+# its sandbox pod is kept 90 s on, and lifts the cut (cut_off_end). A
+# policy that was not made is a FAIL of its own, and the check after it a
+# SKIP; cleanup lifts whatever cut_on began to make.
+cut_off_step() {
+  local policy mates t_cut t_seen state uid_now
+  if [[ -z "$puid" ]]; then
+    skip "a cut-off worker is not swept" "no sandbox pod on a worker to cut off"
+  elif ! cut_on; then
+    step "worker $pw is cut off" 1 "the policy was not made: $cut_err"
+    skip "90 s cut off: its sandbox pod is still there" "the worker was not cut off"
+  else
+    policy="$(policies_in_force)"
+    if [[ "$eks" == 1 ]]; then
+      mates="$(cut_mates)"
+      [[ -z "$mates" ]] || echo "NOTE the cut ($cut_by) also reaches $mates: same node, same name before the last \"-\""
+    fi
+    pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
+    t_cut=$(now_ms)
+    watch_cut
+    t_seen=$(now_ms)
+    if cut_verdict "$seen" "$(( (t_seen - t_cut) / 1000 ))" "$policy" "$cut_reads of $((cut_reads + cut_errs)) reads of its state worked"; then
+      # Five leases and more after that: long past the point a lost
+      # worker's sweep runs.
+      while (( $(now_ms) - t_seen < 90000 )); do sleep 5; done
+      state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
+      read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
+      [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]
+      step "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" $? "state $state uid ${uid_now:-gone}"
+    fi
+    cut_off_end "at the step's end"
+  fi
+  return 0
+}
 read -r pw pz _ <<<"$(serving_workers | grep -v "^$moved_owner " | head -1)"
 puid=""
 if [[ -z "$pw" ]]; then
@@ -852,31 +976,6 @@ else
   read -r _ powner puid _ <<<"$(pod_of_wait "$pid")"
   [[ -n "$puid" && "$powner" == "$pw" ]]; step "an unfenced sandbox on worker $pw ($pid)" $? "$out / owner $powner"
 fi
-if [[ -z "$puid" ]]; then
-  skip "a cut-off worker is not swept" "no sandbox pod on a worker to cut off"
-elif ! cut_on; then
-  step "worker $pw is cut off" 1 "the policy was not made: $cut_err"
-  skip "90 s cut off: its sandbox pod is still there" "the worker was not cut off"
-else
-  policy="$(policies_in_force)"
-  if [[ "$eks" == 1 ]]; then
-    mates="$(cut_mates)"
-    [[ -z "$mates" ]] || echo "NOTE the cut ($cut_by) also reaches $mates: same node, same name before the last \"-\""
-  fi
-  pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
-  t_cut=$(now_ms)
-  watch_cut
-  t_seen=$(now_ms)
-  if cut_verdict "$seen" "$(( (t_seen - t_cut) / 1000 ))" "$policy" "$cut_reads of $((cut_reads + cut_errs)) reads of its state worked"; then
-    # Five leases and more after that: long past the point a lost
-    # worker's sweep runs.
-    while (( $(now_ms) - t_seen < 90000 )); do sleep 5; done
-    state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
-    read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
-    [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]
-    step "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" $? "state $state uid ${uid_now:-gone}"
-  fi
-  cut_off_end
-fi
+cut_off_step
 
 [[ "$failed" == 0 ]]

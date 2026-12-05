@@ -21,13 +21,13 @@ Every check writes a line, `PASS`, `FAIL` or `NOT-PROVEN`, to
 `integration-tests/k8s/.state/<name>/m4.txt`. Evidence goes to
 `.state/<name>/evidence/`. `NOT-PROVEN` is a proof step that ran but could
 not show what it is for on this cluster (below). It does not fail the
-run.
+run. Nor does an `INFO` line: a note from the proof.
 
 | Check (result line) | What passes |
 |---|---|
 | `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
 | `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
-| `proof` | no step of `podmode-cluster.sh` fails on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
+| `proof` | no step of `podmode-cluster.sh` fails on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, and each `NOTE` (another pod the cut-off worker's cut reached) an `INFO` line, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
 | `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, could not check (the leak check did not run), or the spend passed `M4_COST_LIMIT`. Any one makes the run exit 6, after it is torn down |
 
 N1 (`n1/bench.sh`, from a pod inside the cluster, with one worker open so
@@ -201,19 +201,27 @@ drain. Still open:
 - **A cut-off worker is kept.** NOT PROVEN on EKS in m4p-1205b. After a
   deny-all NetworkPolicy the worker stayed Serving for 196 s, then 90 s
   more, for two reasons. EKS's network policy agent keeps an open flow's
-  verdict until the pod's policy state changes, so the worker's gossip,
-  open before the policy, went on. And the chart's own worker-ingress
+  verdict until the pod's policy state changes. The chart's worker-ingress
+  policy had already set the worker's NetworkPolicy state, which is one
+  value for both directions, so the deny-all did not change it, and the
+  worker's gossip, open before the policy, went on. And the worker-ingress
   policy still lets the servers, gateways and other workers reach a
   worker: NetworkPolicies add up. The proof now cuts the worker off with
   EKS's ClusterNetworkPolicy instead: a Deny rule each way in the Admin
   tier, on the worker's pod alone. An Admin Deny comes before any
   NetworkPolicy and cannot be overridden. It is also the pod's first
   cluster-tier rule, which changes its policy state, so the agent checks
-  each open flow again at its next packet, and the Deny ends it. Nothing
-  on EKS's machines changes, and it costs nothing. The next run shows
-  whether it works; a worker still Serving after it is now a FAIL. On a
-  cluster without ClusterNetworkPolicy the proof falls back to the
-  NetworkPolicy and says NOT PROVEN, as before.
+  each open flow again at its next packet in the direction that opened
+  it, and the Deny ends it. Gossip sends both ways, so that takes about
+  one round trip. Nothing on EKS's machines changes, and it costs
+  nothing. The next run shows whether it works; a worker still Serving
+  after it is now a FAIL, which also says what EKS's controller made of
+  the policy (its ClusterPolicyEndpoints). On a cluster without
+  ClusterNetworkPolicy the proof falls back to the NetworkPolicy and says
+  NOT PROVEN, as before; a failed read of whether the cluster has it is a
+  FAIL. The cut is lifted at the step's end and on exit, and read back: a
+  policy still there is a FAIL, as the worker would read as lost to the
+  final check.
 - **The fenced pod ends by its own lease.** In m4p-1205b one failed
   `kubectl get` was read as "the pod is gone", while the pod was still
   Running. So the run did not see how the pod ended. The step now counts

@@ -1295,9 +1295,9 @@ func TestM4MaskedWritesEachLine(t *testing.T) {
 
 // step_proof masks podmode-cluster.sh's output as it writes proof.txt;
 // writes a line for each FAIL and each NOT PROVEN (as NOT-PROVEN, never
-// FAIL), then the counts with the SKIPs; fails a run that exited 0 with a
-// SKIP, or with no PASS; and keeps nothing when the mask fails or gives
-// nothing.
+// FAIL) and each NOTE (as INFO), then the counts with the SKIPs; fails a
+// run that exited 0 with a SKIP, or with no PASS; and keeps nothing when
+// the mask fails or gives nothing.
 func TestM4StepProofLines(t *testing.T) {
 	needTools(t, "perl")
 	for _, c := range []struct {
@@ -1316,6 +1316,13 @@ func TestM4StepProofLines(t *testing.T) {
 		{"passed, one NOT PROVEN", "PASS a\nNOT PROVEN b: c\n", "0", "",
 			func(string) string {
 				return "NOT-PROVEN proof b: c\nPASS proof podmode-cluster.sh on EKS: 1 steps passed, 0 skipped, 1 not proven\n"
+			}, true},
+		// Review of #1618: the NOTE that the cut reached another worker was
+		// only in proof.txt. It is an INFO line now, and decides nothing.
+		{"passed, with a NOTE", "PASS a\nNOTE the cut (ClusterNetworkPolicy) also reaches aerolvm-general-qafyx: same node\nPASS b\n", "0", "",
+			func(string) string {
+				return "INFO proof the cut (ClusterNetworkPolicy) also reaches aerolvm-general-qafyx: same node\n" +
+					"PASS proof podmode-cluster.sh on EKS: 2 steps passed, 0 skipped, 0 not proven\n"
 			}, true},
 		{"a SKIP in a run that exited 0", "PASS a\nSKIP b: c\n", "0", "",
 			func(p string) string {
