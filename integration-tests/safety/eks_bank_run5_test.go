@@ -712,7 +712,8 @@ func TestEKSBankClosingLineNamesDrillFails(t *testing.T) {
 func TestStopCheckLeavesAnUndoThatBegan(t *testing.T) {
 	extra := `
 slow_undo() { log undo-start; bash -c 'sleep 6; echo undo-done >> "$OUT/log"'; }
-slow_check() { check_undo=slow_undo; echo "$BASHPID" > "$OUT/check.pid"; log check-running; command sleep 20 & echo $! >> "$OUT/drill-sleeps"; wait; }
+# The check's own PID: sh's parent. bash 3.2 (macOS) has no BASHPID.
+slow_check() { check_undo=slow_undo; sh -c 'echo "$PPID"' > "$OUT/check.pid"; log check-running; command sleep 20 & echo $! >> "$OUT/drill-sleeps"; wait; }
 `
 	r := startUndoWith(t, extra, "slow slow_check", "12 0 12", "RUN_ALL=0")
 	r.waitLog(t, "check-running")
@@ -721,7 +722,13 @@ slow_check() { check_undo=slow_undo; echo "$BASHPID" > "$OUT/check.pid"; log che
 		t.Fatal("no check pid")
 	}
 	_ = syscall.Kill(pid, syscall.SIGINT)
-	r.waitLog(t, "undo-start")
+	// bash 3.2 (macOS's /bin/bash) ignores SIGINT in a background
+	// subshell, its trap or not, so there the check does not start its undo
+	// on the Ctrl-C. on_exit's TERM (stop_check) starts it instead, and the
+	// mark keeps kill_tree away all the same.
+	if bashMajor("bash") >= 4 {
+		r.waitLog(t, "undo-start")
+	}
 	_ = syscall.Kill(r.cmd.Process.Pid, syscall.SIGINT)
 	r.end(t)
 	if rest := r.after(t, "undo-start"); !strings.Contains(rest, "undo-done") {
