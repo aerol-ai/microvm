@@ -233,7 +233,7 @@ func TestSealedEnvMoveTargetsOpenASealedEnv(t *testing.T) {
 				t.Fatalf("target %+v, %v; want %s", target, err, tc.target)
 			}
 			if tc.target == "" {
-				if got := c.otherKMSKeyTakes(p, source, ""); got != tc.otherKeys {
+				if got := c.otherKMSKeyTakes(p, source, "", nil); got != tc.otherKeys {
 					t.Fatalf("only workers with another key could take it: %v, want %v", got, tc.otherKeys)
 				}
 			}
