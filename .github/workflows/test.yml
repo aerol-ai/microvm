@@ -934,8 +934,12 @@ jobs:
           go install github.com/mikefarah/yq/v4@v4.53.3
           sudo install -m 0755 "$(go env GOPATH)/bin/yq" /usr/local/bin/yq
 
+      # The safety package runs every kit against fakes, one after another:
+      # 418-474 s on ubuntu-latest in early December 2026, and each new kit
+      # adds more. Go's default 10-minute limit would soon fail it at random,
+      # so it gets the same headroom as the other long suites.
       - name: Run the harness safety tests and Terraform's validate tests
-        run: go test -count=1 ./integration-tests/safety/ ./Terraform/validate/
+        run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./Terraform/validate/
 
       # The live suite (build tag integration) only runs against a real
       # cluster, so a test there that reads source instead of a cluster used
