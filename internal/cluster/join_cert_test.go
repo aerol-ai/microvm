@@ -151,9 +151,12 @@ func TestJoinByCert(t *testing.T) {
 	if JoinErrorStatus(ErrExternalCAMode) != http.StatusPreconditionFailed || JoinReason(ErrExternalCAMode) != "ca_mode" {
 		t.Fatal("the mode refusal's answer")
 	}
-	// Out of the mode, a join by certificate is refused.
-	leader.cfg.ClusterExternalCA = false
-	if _, err := leader.JoinByCert(context.Background(), leaf, req, src); !errors.Is(err, ErrJoinByCertOff) {
+	// Out of the mode, a join by certificate is refused. The setting goes on
+	// a copy: the running leader's loops read its config with no lock
+	// (guardClusterConfig).
+	off := &Cluster{cfg: leader.cfg}
+	off.cfg.ClusterExternalCA = false
+	if _, err := off.JoinByCert(context.Background(), leaf, req, src); !errors.Is(err, ErrJoinByCertOff) {
 		t.Fatalf("out of the mode = %v", err)
 	}
 }

@@ -57,6 +57,7 @@ func newTestClusterWithRoleCfg(t *testing.T, nodeID, role string, bootstrap bool
 	if err != nil {
 		t.Fatalf("cluster.New(%s, role=%s): %v", nodeID, role, err)
 	}
+	guardClusterConfig(t, &c.cfg)
 	return c, func() {
 		testClusterMu.Lock()
 		defer testClusterMu.Unlock()
@@ -65,6 +66,11 @@ func newTestClusterWithRoleCfg(t *testing.T, nodeID, role string, bootstrap bool
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// maxAutoVoters is a config edit that sets the voter cap before New.
+func maxAutoVoters(n int) func(*config.Config) {
+	return func(cfg *config.Config) { cfg.ClusterMaxAutoVoters = n }
 }
 
 func newTestAgentWithRole(t *testing.T, nodeID, role string, gossipPeers []string) (*Agent, func()) {
@@ -90,6 +96,7 @@ func newTestAgentWithRole(t *testing.T, nodeID, role string, gossipPeers []strin
 	if err != nil {
 		t.Fatalf("cluster.NewAgent(%s, role=%s): %v", nodeID, role, err)
 	}
+	guardClusterConfig(t, &a.cfg)
 	return a, func() {
 		testClusterMu.Lock()
 		defer testClusterMu.Unlock()
@@ -109,11 +116,10 @@ func TestRoleSplitWorkerDoesNotJoinRaft(t *testing.T) {
 		t.Skip("integration test: requires real raft/memberlist sockets")
 	}
 
-	leader, cleanupLeader := newTestClusterWithRole(t, "ldr-server", config.NodeRoleServer, true, nil)
+	// Cap is high — worker role itself must keep it out of voter status.
+	leader, cleanupLeader := newTestClusterWithRoleCfg(t, "ldr-server", config.NodeRoleServer, true, nil, maxAutoVoters(10))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	// Cap is high — worker role itself must keep it out of voter status.
-	leader.cfg.ClusterMaxAutoVoters = 10
 
 	worker, cleanupWorker := newTestAgentWithRole(t, "wkr", config.NodeRoleWorker,
 		[]string{leader.gossip.ml.LocalNode().Address()})
@@ -134,10 +140,9 @@ func TestRoleSplitIngressDoesNotJoinRaft(t *testing.T) {
 		t.Skip("integration test: requires real raft/memberlist sockets")
 	}
 
-	leader, cleanupLeader := newTestClusterWithRole(t, "ldr-srv2", config.NodeRoleServer, true, nil)
+	leader, cleanupLeader := newTestClusterWithRoleCfg(t, "ldr-srv2", config.NodeRoleServer, true, nil, maxAutoVoters(10))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	leader.cfg.ClusterMaxAutoVoters = 10
 
 	_, cleanupIngress := newTestAgentWithRole(t, "ing", config.NodeRoleIngress,
 		[]string{leader.gossip.ml.LocalNode().Address()})
@@ -223,10 +228,9 @@ func TestRoleSplitHybridWorkerIngressDoesNotJoinRaft(t *testing.T) {
 		t.Skip("integration test: requires real raft/memberlist sockets")
 	}
 
-	leader, cleanupLeader := newTestClusterWithRole(t, "ldr-hyb-wi", config.NodeRoleServer, true, nil)
+	leader, cleanupLeader := newTestClusterWithRoleCfg(t, "ldr-hyb-wi", config.NodeRoleServer, true, nil, maxAutoVoters(10))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	leader.cfg.ClusterMaxAutoVoters = 10
 
 	// Canonical form is sorted, matching what config.Load() produces. Either
 	// order would work at the gate (the helper is order-independent) but we

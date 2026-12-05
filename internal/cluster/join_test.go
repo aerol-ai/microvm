@@ -100,6 +100,7 @@ func newJoinTestCluster(t *testing.T, nodeID string, bootstrap bool, peers []str
 	if err != nil {
 		t.Fatalf("cluster.New(%s): %v", nodeID, err)
 	}
+	guardClusterConfig(t, &c.cfg)
 	c.AttachInternalHandler(joinTestHandler(c))
 	return c, func() {
 		testClusterMu.Lock()
@@ -836,6 +837,7 @@ func TestJoinPortOnlyOnServers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	guardClusterConfig(t, &a.cfg)
 	defer a.Close()
 	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 		_ = conn.Close()

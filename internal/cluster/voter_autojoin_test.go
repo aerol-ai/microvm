@@ -53,10 +53,9 @@ func TestVoterAutoJoinAddsNonvoterAfterCap(t *testing.T) {
 		t.Skip("integration test: requires opening real raft/memberlist sockets")
 	}
 
-	leader, cleanupLeader := newTestCluster(t, "ldr-cap", true, nil)
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-cap", true, nil, maxAutoVoters(1))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	leader.cfg.ClusterMaxAutoVoters = 1
 
 	_, cleanupFollower := newTestCluster(t, "nonvoter", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()
