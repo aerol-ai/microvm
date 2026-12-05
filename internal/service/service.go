@@ -4271,6 +4271,15 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		releaseAdmission()
 		return nil, err
 	}
+	// A WASM or isolate sandbox's egress is enforced by its runtime's own
+	// proxy, not host rules: the proxy takes the stored policy now, before
+	// the sandbox runs (egressUnsupportedOnStart lets it through below).
+	if err := s.enforceMediatedEgressOnStart(ctx, sandbox); err != nil {
+		_ = s.mounts.UnmountAll(id)
+		releaseAdmission()
+		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
+		return nil, err
+	}
 	var state *models.SandboxRuntimeState
 	if s.isWasmSandbox(sandbox) {
 		if host, ok := s.wasm.(wasmruntime.StartHost); ok {
@@ -4440,7 +4449,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		}
 	}
 
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the run state: the rest of the row was read before the runtime
+	// call, and a policy change, new tags or a resize made since then are
+	// the row's now (store.RunState).
+	run := store.RunStateOf(sandbox)
+	if cause != startForRestart {
+		run.LastActiveAt = &sandbox.LastActiveAt
+	}
+	if err := s.store.WriteRunState(ctx, id, run); err != nil {
 		return nil, err
 	}
 	// A start by a call answers a crash too: a restart still waiting for
@@ -4462,6 +4478,17 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if err != nil {
 		return nil, err
 	}
+	// A policy change that came after this start put its policy in, and
+	// before its row said started, found a stopped container: it was stored
+	// with its transition recorded, and applied to nothing. The row keeps it
+	// (the run-state write above), so finish it now, as reconcile's next
+	// pass would, rather than run the older policy until then. Only then:
+	// with no such change the two policies are the same.
+	if refreshed.Status == models.SandboxStatusStarted && !samePolicy(sandbox, refreshed) {
+		if err := s.rebuildEgress(ctx, id, sandbox, false); err != nil {
+			s.logger.Warn("egress: a policy changed during the start was not applied; held", "sandbox_id", id, "error", err)
+		}
+	}
 	s.syncAllowedPorts(ctx, refreshed)
 	// Populate the warm-preflight cache so the convoy of HTTP requests
 	// released by this wake skips the SQLite preflight on the way to
@@ -4474,9 +4501,16 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 }
 
 // egressUnsupportedOnStart refuses a start on a runtime without host rules
-// when the sandbox has egress enforcement for them to carry.
+// when the sandbox has egress enforcement for them to carry. A runtime that
+// enforces egress in its own proxy (WASM, isolate) is not refused: its
+// proxy took the stored policy before the start (enforceMediatedEgressOnStart).
+// That is the rule create uses (requireNetRules, models.RuntimeMediatesEgress).
+// It used to refuse them too, so a stopped WASM or isolate sandbox with any
+// egress policy could not be started again.
 func egressUnsupportedOnStart(sb *models.Sandbox) error {
 	switch {
+	case models.RuntimeMediatesEgress(sb.Runtime):
+		return nil
 	case sb.NetworkBlockAll:
 		return fmt.Errorf("apply network block on start: runtime %q does not support network_block_all", sb.Runtime)
 	case isGatewayMode(sb):
@@ -5596,7 +5630,9 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 		sandbox.DiskGB = req.DiskGB
 	}
 	sandbox.UpdatedAt = time.Now().UTC()
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the size: a resize does not hold the lifecycle lock, so a start
+	// or stop may have changed the rest of the row since its read.
+	if err := s.store.SetResources(ctx, id, sandbox.CPU, sandbox.MemoryMB, sandbox.DiskGB, sandbox.UpdatedAt); err != nil {
 		settled = !s.revertResizeAfterStoreFailure(ctx, rt, &before, req, err)
 		return nil, err
 	}
@@ -7724,8 +7760,18 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, models.StatusReasonReconcile)
 			recordSandboxStop(models.StatusReasonReconcile)
 		}
-		err := s.store.Upsert(ctx, sandbox)
+		// Only the run state: this pass read every row before it asked the
+		// runtimes, and a change made since (a policy, tags, lifecycle
+		// settings, activity) is the row's now. The URL is written only if
+		// public traffic is still what it was made for.
+		run := store.RunStateOf(sandbox)
+		run.PublicURL, run.PublicURLAllow = &sandbox.PublicURL, sandbox.AllowPublicTraffic
+		err := s.store.WriteRunState(ctx, sandbox.ID, run)
 		recordFound(err)
+		if errors.Is(err, store.ErrNotFound) {
+			// Destroyed during the pass: nothing to record.
+			continue
+		}
 		if err != nil {
 			return err
 		}

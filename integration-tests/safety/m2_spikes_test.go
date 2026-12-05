@@ -714,7 +714,10 @@ type nitroStandIn struct {
 	memRefusal bool
 	// noParked: the parked pool never serves a claim (every create boots).
 	noParked bool
-	sb       map[string]*nitroGuest
+	// badBoot: once a sandbox has started again, its boot ID read
+	// fails (exit 1) with error text, which differs from the first read.
+	badBoot bool
+	sb      map[string]*nitroGuest
 	// The parked pool (#1525): its one shape, nitroParkedShape, and its
 	// counters as /debug/vars shows them.
 	parked, hits, misses int
@@ -818,7 +821,7 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(http.StatusCreated, map[string]any{"id": id, "status": "started", "runtime": "firecracker-nitro", "backend": "nitro"})
 	case strings.HasSuffix(r.URL.Path, "/toolbox/process/execute"):
 		cmd, _ := body["command"].(string)
-		out := ""
+		out, code := "", 0
 		switch {
 		case strings.Contains(cmd, "ran-"):
 			out = "ran-42"
@@ -836,7 +839,10 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(cmd, "echo $"):
 			out, _ = g.env[strings.TrimPrefix(cmd, "echo $")].(string)
 		case cmd == "cat /proc/sys/kernel/random/boot_id":
-			out = fmt.Sprintf("boot-%d", g.boot)
+			out = fmt.Sprintf("0b5e55ed-0000-4000-8000-%012x", g.boot)
+			if s.badBoot && g.boot > 0 {
+				out, code = "cat: /proc/sys/kernel/random/boot_id: Input/output error", 1
+			}
 		case strings.HasPrefix(cmd, "ip -4 -o addr show eth0"):
 			out = "172.16.0.2/30"
 		case cmd == "uname -r":
@@ -848,7 +854,7 @@ func (s *nitroStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			out = "0"
 		}
-		reply(200, map[string]any{"stdout": out, "exit_code": 0})
+		reply(200, map[string]any{"stdout": out, "exit_code": code})
 	case strings.HasSuffix(r.URL.Path, "/stop"):
 		reply(200, map[string]any{"status": "stopped"})
 	case strings.HasSuffix(r.URL.Path, "/start"):
@@ -888,6 +894,7 @@ func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 		{"the budget is Firecracker's refusal, not AerolVM's", &nitroStandIn{rawRefusal: true}, "VERDICT SP-B: NO GO"},
 		{"the refusal names the memory pool, before the vCPU budget is used", &nitroStandIn{memRefusal: true}, "VERDICT SP-B: NO GO"},
 		{"the parked pool never serves a claim", &nitroStandIn{noParked: true}, "VERDICT SP-B: NO GO"},
+		{"the boot ID read fails after the start", &nitroStandIn{badBoot: true}, "VERDICT SP-B: NO GO"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := httptest.NewServer(c.stand)
@@ -908,8 +915,13 @@ func TestM2SPBSandboxdStepVerdict(t *testing.T) {
 				"SPB_SETTLE=0", "SPB_RETRY_AFTER=0", "SPB_NITRO_SYSFS="+filepath.Join(dir, "no-nitro"),
 				"SPB_PARKED_POOL_FILE="+pool, "SPB_SANDBOXD_PID_FILE="+filepath.Join(dir, "no-pid"), "SPB_HOST_VCPUS=2")
 			run.Dir = filepath.Dir(spb)
-			if out, err := run.CombinedOutput(); err != nil {
-				t.Fatalf("spb.py sandboxd: %v\n%s", err, out)
+			ran, err := run.CombinedOutput()
+			if err != nil {
+				t.Fatalf("spb.py sandboxd: %v\n%s", err, ran)
+			}
+			// A failed boot ID read says so, not just "new boot False".
+			if failed := strings.Contains(string(ran), "new boot False (a boot ID read failed)"); failed != c.stand.badBoot {
+				t.Errorf("the failed boot ID read named: %v, want %v\n%s", failed, c.stand.badBoot, ran)
 			}
 			v := exec.Command("python3", spb, "verdict", "--results", results, "--steps", "sandboxd")
 			v.Dir = filepath.Dir(spb)

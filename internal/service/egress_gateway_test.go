@@ -359,6 +359,9 @@ func TestEventsDetachGatewayMode(t *testing.T) {
 	now := time.Now().UTC()
 	sb := &models.Sandbox{ID: "sb-ev", Image: "alpine", Status: models.SandboxStatusStarted, Runtime: models.RuntimeDocker,
 		ContainerIP: "10.0.0.9", NetworkAllowOut: []string{"pypi.org"}, CreatedAt: now, UpdatedAt: now, LastActiveAt: now}
+	if err := svc.store.Create(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.markSandboxStopped(ctx, sb, docker.DockerEvent{SandboxID: sb.ID, Action: "die", Time: now}); err != nil {
 		t.Fatal(err)
 	}

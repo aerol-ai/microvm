@@ -18,25 +18,11 @@ import (
 // entrypoint, so the port is not forwarded into the worker.
 func (d *Driver) guestHTTPProxy(sandboxID string, guestPort int, w http.ResponseWriter, r *http.Request) error {
 	_ = guestPort
-	if err := d.ensureLoaded(r.Context(), sandboxID); err != nil {
+	host, err := d.loadedHost(r.Context(), sandboxID)
+	if err != nil {
 		return err
 	}
-	d.mu.Lock()
-	rec := d.byID[sandboxID]
-	d.mu.Unlock()
-	if rec == nil || rec.groupKey == "" {
-		return fmt.Errorf("isolate: sandbox %q not loaded", sandboxID)
-	}
-	d.touchGroup(rec.groupKey)
-
-	d.groupsMu.Lock()
-	g := d.groups[rec.groupKey]
-	d.groupsMu.Unlock()
-	if g == nil {
-		return fmt.Errorf("isolate: group %q gone", rec.groupKey)
-	}
-
-	resp, err := g.host.Invoke(r.Context(), sandboxID, r)
+	resp, err := host.Invoke(r.Context(), sandboxID, r)
 	if err != nil {
 		return err
 	}
@@ -51,21 +37,82 @@ func (d *Driver) guestHTTPProxy(sandboxID string, guestPort int, w http.Response
 	return err
 }
 
-// ensureLoaded re-pins a sandbox onto a group host after an idle-TTL reap (or
-// a Start on a stopped sandbox). No-op when the sandbox is already loaded.
+// loadedHost is the group host that serves a request or an exec to a
+// started sandbox, after ensureLoaded. The status is read again after the
+// load: a stop that landed while the bundle loaded wins, and the request
+// is refused.
+func (d *Driver) loadedHost(ctx context.Context, sandboxID string) (GroupHost, error) {
+	if err := d.ensureLoaded(ctx, sandboxID); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	rec := d.byID[sandboxID]
+	var groupKey string
+	stopped := false
+	if rec != nil {
+		groupKey = rec.groupKey
+		stopped = rec.state.Status != models.SandboxStatusStarted
+	}
+	d.mu.Unlock()
+	if rec == nil || groupKey == "" {
+		return nil, fmt.Errorf("isolate: sandbox %q not loaded", sandboxID)
+	}
+	if stopped {
+		return nil, notRunning(sandboxID)
+	}
+	d.groupsMu.Lock()
+	g := d.groups[groupKey]
+	d.groupsMu.Unlock()
+	if g == nil {
+		return nil, fmt.Errorf("isolate: group %q gone", groupKey)
+	}
+	d.touchGroup(groupKey)
+	return g.host, nil
+}
+
+// ensureLoaded loads a started sandbox's bundle on demand, for a request or
+// an exec: after an idle-TTL reap, or a sandboxd restart, the sandbox is
+// still started and its next request loads it again. A stopped sandbox is
+// refused with ErrSandboxNotRunning: only Start loads one, and the service
+// starts a sandbox only through its own start, which takes admission and
+// checks quota. A request that loaded a stopped sandbox ran its handler and
+// made the driver report it started, so reconcile wrote its row started
+// with no start at all.
 func (d *Driver) ensureLoaded(ctx context.Context, sandboxID string) error {
+	d.mu.Lock()
+	rec := d.byID[sandboxID]
+	stopped := rec != nil && rec.state.Status != models.SandboxStatusStarted
+	d.mu.Unlock()
+	if stopped {
+		return notRunning(sandboxID)
+	}
+	return d.loadIfUnloaded(ctx, sandboxID)
+}
+
+// loadIfUnloaded loads a sandbox's bundle onto a group host when it has none
+// (an idle-TTL reap, a restart, or a stopped sandbox's start). No-op when
+// it is loaded, or unknown.
+func (d *Driver) loadIfUnloaded(ctx context.Context, sandboxID string) error {
 	d.mu.Lock()
 	rec := d.byID[sandboxID]
 	needs := rec != nil && (rec.needsReload || rec.groupKey == "")
 	d.mu.Unlock()
-	if rec == nil || !needs {
+	if !needs {
 		return nil
 	}
 	return d.reloadSandbox(ctx, sandboxID)
 }
 
 // reloadSandbox re-acquires the sandbox's group and re-loads its bundle +
-// egress policy. Used after idle-TTL reap and by Start.
+// egress policy. It leaves the sandbox's status as it is: Start sets it,
+// and a stop that lands during an on-demand reload must win.
+//
+// A reload from a request or an exec holds no lifecycle lock, so a destroy
+// can run while it loads. The destroy finds no group to release the
+// sandbox from (it has none yet), so the reload releases it when it finds
+// the record gone: otherwise its member id and its loaded bundle stay on
+// the group until the idle reaper or a restart, and keep the group from
+// its last-member teardown.
 func (d *Driver) reloadSandbox(ctx context.Context, sandboxID string) error {
 	d.mu.Lock()
 	rec := d.byID[sandboxID]
@@ -99,16 +146,19 @@ func (d *Driver) reloadSandbox(ctx context.Context, sandboxID string) error {
 		return err
 	}
 	d.mu.Lock()
-	if rec := d.byID[sandboxID]; rec != nil {
-		// Read the policy again and push it under d.mu: a live update
-		// (UpdateEgressPolicy) that landed during the reload must win.
-		if setter, ok := host.(EgressPolicySetter); ok {
-			setter.SetEgressPolicy(sandboxID, rec.egress)
-		}
-		rec.groupKey = groupKey
-		rec.needsReload = false
-		rec.state.Status = models.SandboxStatusStarted
+	rec = d.byID[sandboxID]
+	if rec == nil {
+		d.mu.Unlock()
+		d.releaseFromGroup(groupKey, sandboxID)
+		return unknownSandbox(sandboxID)
 	}
+	// Read the policy again and push it under d.mu: a live update
+	// (UpdateEgressPolicy) that landed during the reload must win.
+	if setter, ok := host.(EgressPolicySetter); ok {
+		setter.SetEgressPolicy(sandboxID, rec.egress)
+	}
+	rec.groupKey = groupKey
+	rec.needsReload = false
 	d.mu.Unlock()
 	d.touchGroup(groupKey)
 	return nil

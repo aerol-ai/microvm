@@ -3,6 +3,7 @@ package isolate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -121,6 +122,12 @@ func (d *Driver) serveExec(ctx context.Context, sandboxID string, w http.Respons
 	}
 	start := time.Now()
 	resp, err := d.InvokeHTTP(ctx, sandboxID, httpReq)
+	if errors.Is(err, ErrSandboxNotRunning) {
+		// The 409 any stopped sandbox's toolbox gives. The service refuses
+		// first (toolbox_proxy.go); this is a stop that lands after its read.
+		writeToolboxError(w, http.StatusConflict, ErrSandboxNotRunning.Error())
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -140,23 +147,12 @@ func (d *Driver) serveExec(ctx context.Context, sandboxID string, w http.Respons
 	_ = json.NewEncoder(w).Encode(result)
 }
 
-// InvokeHTTP calls the sandbox's fetch handler directly (tests + P0 gate).
+// InvokeHTTP calls the sandbox's fetch handler directly (exec, tests, P0
+// gate). A stopped sandbox is refused with ErrSandboxNotRunning.
 func (d *Driver) InvokeHTTP(ctx context.Context, sandboxID string, r *http.Request) (*http.Response, error) {
-	if err := d.ensureLoaded(ctx, sandboxID); err != nil {
+	host, err := d.loadedHost(ctx, sandboxID)
+	if err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
-	rec := d.byID[sandboxID]
-	d.mu.Unlock()
-	if rec == nil || rec.groupKey == "" {
-		return nil, fmt.Errorf("isolate: sandbox %q not loaded", sandboxID)
-	}
-	d.groupsMu.Lock()
-	g := d.groups[rec.groupKey]
-	d.groupsMu.Unlock()
-	if g == nil {
-		return nil, fmt.Errorf("isolate: group %q gone", rec.groupKey)
-	}
-	d.touchGroup(rec.groupKey)
-	return g.host.Invoke(ctx, sandboxID, r)
+	return host.Invoke(ctx, sandboxID, r)
 }
