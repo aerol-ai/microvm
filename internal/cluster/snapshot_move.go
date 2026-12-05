@@ -62,9 +62,9 @@ import (
 // readable on either host, and no memory moves. The record rides the
 // placement: the swap (opReassign) edits the placement in place, so it
 // keeps the record, and no worker can write one (peerMayPropose). Its
-// target must run confidential guests and the source's build
-// (snapshotTargetFits). Pause and a live move of a running VM stay
-// refused: AWS gives a Nitro VM no memory snapshot.
+// target must run confidential guests, the source's build, and the
+// source's KMS key and issuer (snapshotTargetFits). Pause and a live move
+// of a running VM stay refused: AWS gives a Nitro VM no memory snapshot.
 
 const (
 	// PublicInternalMovePath prefixes the source's per-sandbox bundle route.
@@ -252,10 +252,25 @@ func checkpointMode(m Member) string {
 // confidential sandbox's disk goes only to a node that runs confidential
 // guests, and of the same build too: the same build boots the same
 // published guest image, whose PCR0 the customer's key policy names.
+//
+// A KMS sandbox's disk (placementMovesDisk: the sandbox's own record and
+// role, never the nodes') goes only to a node with the source's KMS
+// fingerprint: a start refuses a disk key wrapped for another key or
+// issuer (the driver's confidentialStartMeasure), so any other target
+// would cost a stop and a failed import for nothing. A node that reports
+// none (an older build, or no KMS key) never matches, the source
+// included: unknown is refused, as a refused target costs nothing. Any
+// other sandbox ignores fingerprints.
 func snapshotTargetFits(p Placement, source, target Member) string {
 	switch {
 	case p.Confidential && !target.Capacity.ConfidentialGuests:
 		return fmt.Sprintf("target %s runs no confidential guests", target.NodeID)
+	case placementMovesDisk(p) && source.Capacity.ConfidentialKMS == "":
+		return fmt.Sprintf("the source %s reports no KMS key fingerprint: an older build, or no KMS key", source.NodeID)
+	case placementMovesDisk(p) && target.Capacity.ConfidentialKMS == "":
+		return fmt.Sprintf("target %s reports no KMS key fingerprint: an older build, or no KMS key", target.NodeID)
+	case placementMovesDisk(p) && target.Capacity.ConfidentialKMS != source.Capacity.ConfidentialKMS:
+		return fmt.Sprintf("target %s uses another KMS key or issuer than the source", target.NodeID)
 	case p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor && !checkpointMover(target):
 		return fmt.Sprintf("target %s does not restore gVisor checkpoints", target.NodeID)
 	case p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor && checkpointMode(target) != checkpointMode(source):
@@ -297,6 +312,11 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 	if p.Confidential {
 		rt += "|confidential"
 	}
+	if placementMovesDisk(p) {
+		// A KMS sandbox's answer also rests on the fingerprints, which a
+		// confidential one without a role ignores.
+		rt += "|kms"
+	}
 	if why, ok := r.why[rt]; ok {
 		return why
 	}
@@ -312,10 +332,12 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 			// Its labels ride its heartbeats, and none is fresh (a new
 			// leader has none for its first seconds): judge it by what
 			// gossip carries, as if it moved gVisor sandboxes in the
-			// source's mode and ran confidential guests as the source
-			// does. Never "cannot move" for want of a heartbeat.
+			// source's mode and ran confidential guests under the source's
+			// KMS key, as the source does. Never "cannot move" for want of
+			// a heartbeat: the move itself checks the target's own.
 			m.Capacity.Labels = map[string]string{CheckpointMovesLabel: r.source.Capacity.Labels[CheckpointMovesLabel]}
 			m.Capacity.ConfidentialGuests = r.source.Capacity.ConfidentialGuests
+			m.Capacity.ConfidentialKMS = r.source.Capacity.ConfidentialKMS
 		}
 		w := snapshotTargetFits(p, r.source, m)
 		if w == "" {

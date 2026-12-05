@@ -93,6 +93,8 @@ func m4Kit(t *testing.T) string {
 		}
 	}
 	copyIn(filepath.Join("m1", "m1-lib.sh"))
+	// up asks it whether this AWS CLI can see Auto Mode's machines.
+	copyIn(filepath.Join("m1", "leak-check.sh"))
 	git := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com",
@@ -185,7 +187,9 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		"uninstall aerolvm",
 		// The kept worker namespace goes before the NodePool does.
 		"delete namespace aerolvm-workers aerolvm-sandboxes m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m",
-		"cluster.sh down m4t-1", "m1/leak-check.sh m4t-1",
+		"cluster.sh down m4t-1",
+		// The leak check asks EC2 for each ID the run recorded, too.
+		"m1/leak-check.sh --ids ", "/.state/m4t-1/aws-ids.txt m4t-1",
 	} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the dry run lacks %q", w)
@@ -193,6 +197,16 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 	}
 	if strings.Index(out, "delete namespace aerolvm-workers") > strings.Index(out, "cluster.sh down m4t-1") {
 		t.Error("the worker namespace is deleted after cluster.sh down")
+	}
+	// The IDs are recorded after each of the eight steps before down, then
+	// twice in down: before the chart goes and right before cluster.sh down.
+	rec := "(record the run's machine, volume and network interface IDs in "
+	if n := strings.Count(out, rec); n != 10 {
+		t.Errorf("the IDs are recorded %d times, want 10", n)
+	}
+	if strings.LastIndex(out, rec) > strings.Index(out, "cluster.sh down m4t-1") ||
+		strings.LastIndex(out, rec) < strings.Index(out, "delete namespace aerolvm-workers") {
+		t.Error("the last record is not between the namespaces' delete and cluster.sh down")
 	}
 	// The cost table comes before the first call that would make anything.
 	if strings.Index(out, "TOTAL 151 min") > strings.Index(out, "cluster.sh up m4t-1") {
@@ -275,10 +289,16 @@ echo "leak-check: nothing of $1 or $1-vm is left"`,
 			t.Errorf("%s: exit %d, want %d\n%s", c.name, code, c.code, out)
 		}
 		// The teardown ran first, then the check, and nothing ran twice.
+		// The check gets the run's recorded IDs: a file that is there,
+		// empty here (no kubeconfig, so nothing was read).
 		got := readLog(t, log)
-		if strings.Count(got, "cluster.sh down m4t-8") != 1 || strings.Count(got, "leak-check.sh m4t-8") != 1 ||
+		ids := filepath.Join(sd, "aws-ids.txt")
+		if strings.Count(got, "cluster.sh down m4t-8") != 1 || strings.Count(got, "leak-check.sh --ids "+ids+" m4t-8") != 1 ||
 			strings.Index(got, "cluster.sh down") > strings.Index(got, "leak-check.sh") {
 			t.Errorf("%s: the calls:\n%s", c.name, got)
+		}
+		if st, err := os.Stat(ids); err != nil || st.Size() != 0 {
+			t.Errorf("%s: %s: %v", c.name, ids, err)
 		}
 		if calls != "" {
 			t.Errorf("%s: a real tool was called:\n%s", c.name, calls)

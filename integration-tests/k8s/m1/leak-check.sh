@@ -3,8 +3,9 @@
 # (m4/m4-eks.sh), in AWS. Read-only: describe, list and get calls only; it
 # deletes nothing.
 #
-#   leak-check.sh <run name> [vm name]     # exit 1 if anything is left
-#   DRY_RUN=1 leak-check.sh <run name>     # print the calls, make none
+#   leak-check.sh [--ids <file>] <run name> [vm name]   # exit 1 if anything is left
+#   leak-check.sh --cli-check                           # exit 2 if this AWS CLI is too old
+#   DRY_RUN=1 leak-check.sh <run name>                  # print the calls, make none
 #
 # <run name> is m1-eks.sh's or m4-eks.sh's; [vm name] is vm-n1.sh's
 # (default <run name>-vm). Besides the run's own tags (aerol:run), it looks
@@ -16,38 +17,121 @@
 # EKS tags eks:eks-cluster-name. Instance profiles carry no tag a list call
 # returns: it lists those that hold one of the run's roles (<run name>-*),
 # which keep the role from being deleted.
+#
+# EKS Auto Mode's machines are EC2 managed instances. EC2 leaves them, and
+# their volumes and network interfaces, out of a filtered list unless the
+# call asks for them (--include-managed-resources); in an account that had
+# no managed resources before that setting came, they are hidden by
+# default. Every EC2 list here asks. AWS CLI 2.34.35 is the first that can,
+# so on an older one the check refuses to run (exit 2): it would list
+# nothing and pass. --cli-check checks only that, so a run can refuse to
+# start on such a CLI instead of failing here at the end.
+#
+# --ids <file>: machine, volume and network interface IDs the run recorded
+# (m4-eks.sh writes them, one per line), each also asked for by ID, which
+# EC2 answers whatever the visibility setting. A machine counts as left
+# unless it is terminated; one shutting down gets the CLI's own wait (up
+# to 10 minutes) first. A volume or network interface counts as left until
+# EC2 no longer knows it.
+#
 # To delete what it finds:
 # integration-tests/k8s/cluster.sh down <name> again, then
 # integration-tests/k8s/reap.sh once the TTL has passed (DRY_RUN=1 first);
 # a VM left running: aws ec2 terminate-instances, or `make integration-reap`
 # after its 3 h ttl tag.
 set -uo pipefail
-name="${1:?usage: leak-check.sh <run name> [vm name]}"
-vm="${2:-$name-vm}"
 region=us-east-1
 case "${DRY_RUN:-0}" in 0|1) dry="${DRY_RUN:-0}" ;; *) echo "DRY_RUN must be 0 or 1" >&2; exit 2 ;; esac
+
+need_cli=2.34.35
+# cli_ok: the AWS CLI on PATH is $need_cli or newer; if not, why, on stderr.
+cli_ok() {
+  local raw v a b c x y z
+  raw="$(aws --version 2>&1)"
+  raw="${raw%%$'\n'*}"
+  v="$(sed -n 's|^aws-cli/\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*|\1 \2 \3|p' <<<"$raw")"
+  read -r a b c <<<"$v"
+  IFS=. read -r x y z <<<"$need_cli"
+  if [[ -n "$v" ]] && (( a > x || (a == x && (b > y || (b == y && c >= z))) )); then return 0; fi
+  echo "leak-check: needs AWS CLI $need_cli or newer to see EKS Auto Mode's machines (this is: ${raw:0:80}); nothing was checked" >&2
+  return 1
+}
+
+ids=""
+case "${1:-}" in
+  --cli-check) cli_ok || exit 2; exit 0 ;;
+  --ids) ids="${2:-}"; [[ -n "$ids" ]] || { echo "usage: leak-check.sh [--ids <file>] <run name> [vm name]" >&2; exit 2; }; shift 2 ;;
+esac
+name="${1:?usage: leak-check.sh [--ids <file>] <run name> [vm name]}"
+vm="${2:-$name-vm}"
 [[ "$name" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || { echo "leak-check: bad run name" >&2; exit 2; }
+# The recorded IDs, checked before any call: a line that is not one is a
+# file this check cannot trust.
+recorded=""
+if [[ -n "$ids" && ( -e "$ids" || "$dry" != 1 ) ]]; then
+  [[ -f "$ids" && -r "$ids" ]] || { echo "leak-check: cannot read $ids" >&2; exit 2; }
+  while read -r l || [[ -n "$l" ]]; do
+    [[ -n "$l" ]] || continue
+    [[ "$l" =~ ^(i|vol|eni)-[0-9a-f]{8,17}$ ]] ||
+      { echo "leak-check: $ids: \"${l:0:40}\" is not a machine, volume or network interface ID" >&2; exit 2; }
+    recorded+=" $l"
+  done < "$ids"
+fi
+[[ "$dry" == 1 ]] || cli_ok || exit 2
 
 left=0
-check() { # check <what> <shell>
+# report <what> <found>: one line; anything found counts as left.
+report() {
   local got
-  if [[ "$dry" == 1 ]]; then echo "dry-run: $1: $2"; return 0; fi
-  if got="$(bash -c "$2" 2>&1)"; then
-    got="$(tr -s '\t\n ' ' ' <<<"$got" | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
-  else
-    got="could not list: ${got:0:160}"
-  fi
+  got="$(tr -s '\t\n ' ' ' <<<"$2" | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
   echo "$1: ${got:-none}"
   [[ -z "$got" ]] || left=1
 }
+check() { # check <what> <shell>
+  local got
+  if [[ "$dry" == 1 ]]; then echo "dry-run: $1: $2"; return 0; fi
+  if got="$(bash -c "$2" 2>&1)"; then report "$1" "$got"; else report "$1" "could not list: ${got:0:160}"; fi
+}
 r="--region $region"
+m="--include-managed-resources"
 acct="$( [[ "$dry" == 1 ]] && echo 111122223333 || aws sts get-caller-identity --query Account --output text 2>/dev/null)"
 
+# still_there <id>: "<id> (<state>)" while EC2 still has it; nothing once
+# it is gone. Another answer, or none, is reported and counts as left.
+still_there() {
+  local id="$1" out rc=0
+  case "$id" in
+    i-*) out="$(aws ec2 describe-instances --region "$region" --instance-ids "$id" --query 'Reservations[].Instances[].State.Name' --output text 2>&1)" || rc=$? ;;
+    vol-*) out="$(aws ec2 describe-volumes --region "$region" --volume-ids "$id" --query 'Volumes[].State' --output text 2>&1)" || rc=$? ;;
+    *) out="$(aws ec2 describe-network-interfaces --region "$region" --network-interface-ids "$id" --query 'NetworkInterfaces[].Status' --output text 2>&1)" || rc=$? ;;
+  esac
+  if [[ "$rc" != 0 ]]; then
+    [[ "$out" == *.NotFound* ]] || echo "$id (could not ask: $(tr -s '\t\n ' ' ' <<<"${out:0:160}"))"
+    return 0
+  fi
+  out="$(tr -s '\t\n ' ' ' <<<"$out" | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
+  if [[ "$id" == i-* && "$out" == shutting-down ]] &&
+     aws ec2 wait instance-terminated --region "$region" --instance-ids "$id" >/dev/null 2>&1; then
+    out=terminated
+  fi
+  [[ "$id" == i-* && "$out" == terminated ]] || echo "$id (${out:-no answer})"
+}
+
+[[ "$dry" == 1 ]] && echo "dry-run: (AWS CLI $need_cli or newer, checked first: every EC2 list asks for managed resources too)"
 check "EKS cluster" "aws eks list-clusters $r --query \"clusters[?@ == '$name']\" --output text"
-check "instances (run, cluster, VM)" "aws ec2 describe-instances $r --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query \"Reservations[].Instances[?Tags[?(Key=='aerol:run' && (Value=='$name' || Value=='$vm')) || ((Key=='eks:cluster-name' || Key=='eks:eks-cluster-name') && Value=='$name') || (Key=='Name' && Value=='$vm')]].InstanceId\" --output text"
-check "volumes (run tag)" "aws ec2 describe-volumes $r --filters Name=tag:aerol:run,Values=$name,$vm --query 'Volumes[].VolumeId' --output text"
-check "volumes (Kubernetes cluster tag)" "aws ec2 describe-volumes $r --filters Name=tag-key,Values=kubernetes.io/cluster/$name --query 'Volumes[].VolumeId' --output text"
-check "network interfaces (VPC CNI, Auto Mode)" "aws ec2 describe-network-interfaces $r --filters Name=tag:cluster.k8s.amazonaws.com/name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text; aws ec2 describe-network-interfaces $r --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text"
+check "instances (run, cluster, VM)" "aws ec2 describe-instances $r $m --filters Name=instance-state-name,Values=pending,running,stopping,stopped --query \"Reservations[].Instances[?Tags[?(Key=='aerol:run' && (Value=='$name' || Value=='$vm')) || ((Key=='eks:cluster-name' || Key=='eks:eks-cluster-name') && Value=='$name') || (Key=='Name' && Value=='$vm')]].InstanceId\" --output text"
+check "volumes (run tag)" "aws ec2 describe-volumes $r $m --filters Name=tag:aerol:run,Values=$name,$vm --query 'Volumes[].VolumeId' --output text"
+check "volumes (Kubernetes cluster tag)" "aws ec2 describe-volumes $r $m --filters Name=tag-key,Values=kubernetes.io/cluster/$name --query 'Volumes[].VolumeId' --output text"
+check "network interfaces (VPC CNI, Auto Mode)" "aws ec2 describe-network-interfaces $r $m --filters Name=tag:cluster.k8s.amazonaws.com/name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text; aws ec2 describe-network-interfaces $r $m --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text"
+if [[ -n "$ids" ]]; then
+  if [[ "$dry" == 1 ]]; then
+    echo "dry-run: recorded IDs (by ID, from $ids): aws ec2 describe-instances $r --instance-ids <id> (left unless terminated); aws ec2 describe-volumes $r --volume-ids <id>, aws ec2 describe-network-interfaces $r --network-interface-ids <id> (left until EC2 no longer knows it)"
+  else
+    found=""
+    for id in $recorded; do found+=" $(still_there "$id")"; done
+    report "recorded IDs (by ID, $(wc -w <<<"$recorded" | tr -d ' ') in $ids)" "$found"
+  fi
+fi
 check "security groups" "aws ec2 describe-security-groups $r --filters Name=tag:aws:eks:cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:aerol:run,Values=$name,$vm --query 'SecurityGroups[].GroupId' --output text"
 check "VPC" "aws ec2 describe-vpcs $r --filters Name=tag:aerol:run,Values=$name --query 'Vpcs[].VpcId' --output text"
 check "load balancers" "for a in \$(aws elbv2 describe-load-balancers $r --query 'LoadBalancers[].LoadBalancerArn' --output text); do aws elbv2 describe-tags $r --resource-arns \$a --query \"TagDescriptions[?Tags[?(Key=='elbv2.k8s.aws/cluster' || Key=='eks:eks-cluster-name' || Key=='aerol:run') && Value=='$name']].ResourceArn\" --output text; done"
