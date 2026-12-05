@@ -519,31 +519,48 @@ func extendHandoff(s system, text string) error {
 	return nil
 }
 
-// helperSysctls name the kernel's user-mode helpers that can start in this
-// guest: programs the kernel itself runs, as root with every capability,
-// from a path it keeps in a sysctl. The uevent helper (kernel/hotplug;
-// the guest kernel sets it to /sbin/hotplug) runs on any device event,
-// which the host can cause, by resizing a drive say. modprobe
-// (kernel/modprobe) runs when something asks for a module. After the root
-// switch those paths name the image's own files, and /dev/nsm is there:
-// such a helper would be the image's code, run as root before the agent.
-// The init empties both as soon as /proc is mounted, before it measures
-// anything or asks KMS for anything (noHelpers), so none ever runs here.
-var helperSysctls = []string{"kernel/hotplug", "kernel/modprobe"}
+// kernelLocks are the sysctls the init sets as soon as /proc is mounted,
+// before it measures anything or asks KMS for anything (lockKernel), each
+// with the value it must read back.
+//
+// The first two are the kernel's user-mode helpers: programs the kernel
+// itself runs, as root with every capability, from a path it keeps in a
+// sysctl. The uevent helper (kernel/hotplug; the guest kernel sets it to
+// /sbin/hotplug) runs on any device event, which the host can cause, by
+// resizing a drive say. modprobe (kernel/modprobe) runs when something
+// asks for a module. After the root switch those paths name the image's
+// own files, and /dev/nsm is there: such a helper would be the image's
+// code, run as root before the agent. Both are emptied.
+//
+// The last two are one-way switches, set to 1 until the guest stops: no
+// module loads (kernel/modules_disabled; this kernel, CONFIG_MICROVM,
+// starts with it set) and no other kernel is loaded (kexec_load and
+// kexec_file_load; kernel/kexec_load_disabled). With either, root in the
+// sandbox could run code of its own in the kernel, and that code could
+// read all of the guest's memory. The guest kernel has no /proc/kcore
+// (packaging/guest-kernel), and the measured command line zeroes each page
+// as it is freed (init_on_free=1, packaging/guest-initrd): what the init
+// held is gone when it execs the agent, and these keep it so.
+var kernelLocks = []struct{ name, value string }{
+	{"kernel/hotplug", "\n"},
+	{"kernel/modprobe", "\n"},
+	{"kernel/modules_disabled", "1\n"},
+	{"kernel/kexec_load_disabled", "1\n"},
+}
 
-// noHelpers empties every helper path in helperSysctls and reads each one
-// back. A write that fails, or a path still set after it, ends the boot.
-// A kernel built without a helper has no sysctl for it: nothing to empty.
-func noHelpers(s system) error {
-	for _, name := range helperSysctls {
-		got, err := s.sysctl(name, "\n")
+// lockKernel sets every sysctl in kernelLocks and reads each one back. A
+// write that fails, a value that does not read back, or a sysctl the
+// kernel lacks ends the boot: a kernel without one of them is not the
+// guest kernel this init was built for (the safety suite checks the guest
+// kernel's config makes each one).
+func lockKernel(s system) error {
+	for _, l := range kernelLocks {
+		got, err := s.sysctl(l.name, l.value)
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			continue
 		case err != nil:
-			return fmt.Errorf("empty %s: %w", name, err)
-		case strings.TrimRight(got, "\n") != "":
-			return fmt.Errorf("%s is still %q after it was emptied", name, got)
+			return fmt.Errorf("set %s: %w", l.name, err)
+		case strings.TrimRight(got, "\n") != strings.TrimRight(l.value, "\n"):
+			return fmt.Errorf("%s is %q after it was set to %q", l.name, got, l.value)
 		}
 	}
 	return nil
@@ -772,7 +789,7 @@ func network(s system, n bootNetwork) error {
 // does the root switch: from there on a path such as /sbin/hotplug names
 // the image's own file, so the switch is the first point where the
 // image's code could run, before the agent does. The kernel's helpers
-// that run such a path by themselves are off (noHelpers), and DISK wiped
+// that run such a path by themselves are off (lockKernel), and DISK wiped
 // the guest's key (wipeKey).
 func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 	defer clear(env)

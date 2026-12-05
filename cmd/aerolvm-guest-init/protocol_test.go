@@ -295,7 +295,7 @@ type fakeSystem struct {
 	execHandoff       []byte
 	execHandoffLocked bool
 	// handoff is every step whose order keeps KMS from the sandbox's
-	// code: each helper emptied (by its sysctl), each PCR20 extend (by
+	// code: each kernel lock set (by its sysctl), each PCR20 extend (by
 	// its text), the lock, each document (by PCR20's value then), the
 	// sealed env's memfd, the root switch and exec.
 	handoff []string
@@ -309,19 +309,29 @@ type fakeSystem struct {
 	envFiled   []byte
 }
 
+// guestKernelSysctls are the guest kernel's sysctls that lockKernel sets,
+// as the kernel boots with them.
+func guestKernelSysctls() map[string]string {
+	return map[string]string{
+		"kernel/hotplug": "/sbin/hotplug\n", "kernel/modprobe": "/sbin/modprobe\n",
+		"kernel/modules_disabled": "1\n", "kernel/kexec_load_disabled": "0\n",
+	}
+}
+
 func (f *fakeSystem) pid() int     { return f.pidVal }
 func (f *fakeSystem) mount() error { return f.mountErr }
 
 // sysctl keeps value as the kernel would and answers it back. Unless a
-// test sets sysctls, the kernel has the guest kernel's two helpers, set
-// as its config sets them.
+// test sets sysctls, the kernel has the guest kernel's four, set as it
+// boots: the two helpers' paths, modules off (CONFIG_MICROVM) and kexec
+// on.
 func (f *fakeSystem) sysctl(name, value string) (string, error) {
-	f.handoff = append(f.handoff, "empty "+name)
+	f.handoff = append(f.handoff, "set "+name)
 	if f.sysctlFn != nil {
 		return f.sysctlFn(name, value)
 	}
 	if f.sysctls == nil {
-		f.sysctls = map[string]string{"kernel/hotplug": "/sbin/hotplug\n", "kernel/modprobe": "/sbin/modprobe\n"}
+		f.sysctls = guestKernelSysctls()
 	}
 	if _, ok := f.sysctls[name]; !ok {
 		return "", fs.ErrNotExist

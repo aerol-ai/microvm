@@ -131,7 +131,11 @@ func TestGuestInitrdPins(t *testing.T) {
 // (ip=), no other root or init, keeps PCI on (Nitro devices are PCI), turns
 // IPv6 off on the guest's interfaces as every KVM guest's line does
 // (internal/runtime/firecracker guestNoIPv6Arg), and has no quote or
-// backslash (it is written as is into pcrs.json).
+// backslash (it is written as is into pcrs.json). It zeroes each page as
+// it is freed (init_on_free=1), so nothing the init held (its key, the
+// copies Go made of it) is left in memory the sandbox's code could read:
+// nothing that turns that off (page poisoning, which takes precedence)
+// or tells the kernel to keep memory as it is.
 func TestGuestInitrdCmdline(t *testing.T) {
 	cmdline := readGuestInitrdEnv(t)["NITRO_GUEST_CMDLINE"]
 	words := strings.Fields(cmdline)
@@ -139,16 +143,20 @@ func TestGuestInitrdCmdline(t *testing.T) {
 	if noIPv6 == "" {
 		t.Fatal("internal/runtime/firecracker has no guestNoIPv6Arg")
 	}
-	for _, want := range []string{"console=ttyS0", "panic=1", "initcall_blacklist=i8042_init", noIPv6} {
+	for _, want := range []string{"console=ttyS0", "panic=1", "initcall_blacklist=i8042_init", noIPv6, "init_on_free=1"} {
 		if !slices.Contains(words, want) {
 			t.Errorf("NITRO_GUEST_CMDLINE %q lacks %s", cmdline, want)
 		}
 	}
 	for _, w := range words {
-		for _, bad := range []string{"ip=", "root=", "init=", "rdinit=", "pci=", "nokaslr", "debug", "earlyprintk", "nomodules"} {
+		for _, bad := range []string{"ip=", "root=", "init=", "rdinit=", "pci=", "nokaslr", "debug", "earlyprintk", "nomodules",
+			"page_poison", "init_on_alloc", "crashkernel", "memmap", "mem="} {
 			if strings.HasPrefix(w, bad) {
 				t.Errorf("NITRO_GUEST_CMDLINE has %q", w)
 			}
+		}
+		if strings.HasPrefix(w, "init_on_free=") && w != "init_on_free=1" {
+			t.Errorf("NITRO_GUEST_CMDLINE has %q: the last init_on_free wins", w)
 		}
 	}
 	if strings.ContainsAny(cmdline, "\"\\\t\n") || strings.Join(words, " ") != cmdline {

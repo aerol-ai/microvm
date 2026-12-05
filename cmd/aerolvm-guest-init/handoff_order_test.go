@@ -16,74 +16,89 @@ import (
 	"testing"
 )
 
-// The kernel's helpers are emptied first: before the init dials the host,
-// so before BOOT measures anything and before any KMS call. A helper the
-// kernel lacks is fine; one that cannot be emptied, or reads back set,
-// ends the boot there, before any dial or NSM call.
-func TestNoHelpers(t *testing.T) {
+// The kernel is locked first: before the init dials the host, so before
+// BOOT measures anything and before any KMS call. Each sysctl must exist,
+// take its value and read it back; any failure ends the boot there,
+// before any dial or NSM call.
+func TestLockKernel(t *testing.T) {
+	failOn := func(name string, err error) func(string, string) (string, error) {
+		return func(n, value string) (string, error) {
+			if n == name {
+				return "", err
+			}
+			return value, nil
+		}
+	}
+	readsBack := func(name, got string) func(string, string) (string, error) {
+		return func(n, value string) (string, error) {
+			if n == name {
+				return got, nil
+			}
+			return value, nil
+		}
+	}
+	without := func(name string) map[string]string {
+		m := guestKernelSysctls()
+		delete(m, name)
+		return m
+	}
 	for _, c := range []struct {
 		name    string
 		sysctls map[string]string
 		fn      func(name, value string) (string, error)
 		err     string
 	}{
-		{name: "both emptied"},
-		{name: "a kernel without the uevent helper", sysctls: map[string]string{"kernel/modprobe": "/sbin/modprobe\n"}},
-		{name: "a kernel without either", sysctls: map[string]string{}},
-		{name: "the uevent helper cannot be written", fn: func(name, value string) (string, error) {
-			if name == "kernel/hotplug" {
-				return "", syscall.EACCES
-			}
-			return value, nil
-		}, err: "empty kernel/hotplug: permission denied"},
-		{name: "modprobe cannot be written", fn: func(name, value string) (string, error) {
-			if name == "kernel/modprobe" {
-				return "", syscall.EROFS
-			}
-			return value, nil
-		}, err: "empty kernel/modprobe: read-only file system"},
-		{name: "the uevent helper reads back set", fn: func(name, value string) (string, error) {
-			if name == "kernel/hotplug" {
-				return "/sbin/hotplug\n", nil
-			}
-			return value, nil
-		}, err: `kernel/hotplug is still "/sbin/hotplug\n" after it was emptied`},
-		{name: "modprobe reads back set", fn: func(name, value string) (string, error) {
-			if name == "kernel/modprobe" {
-				return "/x", nil
-			}
-			return value, nil
-		}, err: `kernel/modprobe is still "/x" after it was emptied`},
+		{name: "all four set"},
+		{name: "a kernel without the uevent helper", sysctls: without("kernel/hotplug"), err: "set kernel/hotplug: file does not exist"},
+		{name: "a kernel without modules", sysctls: without("kernel/modprobe"), err: "set kernel/modprobe: file does not exist"},
+		{name: "a kernel without modules_disabled", sysctls: without("kernel/modules_disabled"), err: "set kernel/modules_disabled: file does not exist"},
+		{name: "a kernel without kexec", sysctls: without("kernel/kexec_load_disabled"), err: "set kernel/kexec_load_disabled: file does not exist"},
+		{name: "a kernel without any", sysctls: map[string]string{}, err: "set kernel/hotplug: file does not exist"},
+		{name: "the uevent helper cannot be written", fn: failOn("kernel/hotplug", syscall.EACCES), err: "set kernel/hotplug: permission denied"},
+		{name: "modprobe cannot be written", fn: failOn("kernel/modprobe", syscall.EROFS), err: "set kernel/modprobe: read-only file system"},
+		{name: "modules_disabled cannot be written", fn: failOn("kernel/modules_disabled", syscall.EPERM), err: "set kernel/modules_disabled: operation not permitted"},
+		{name: "kexec_load_disabled cannot be written", fn: failOn("kernel/kexec_load_disabled", syscall.EINVAL), err: "set kernel/kexec_load_disabled: invalid argument"},
+		{name: "the uevent helper reads back set", fn: readsBack("kernel/hotplug", "/sbin/hotplug\n"),
+			err: `kernel/hotplug is "/sbin/hotplug\n" after it was set to "\n"`},
+		{name: "modprobe reads back set", fn: readsBack("kernel/modprobe", "/x"), err: `kernel/modprobe is "/x" after it was set to "\n"`},
+		{name: "modules read back on", fn: readsBack("kernel/modules_disabled", "0\n"),
+			err: `kernel/modules_disabled is "0\n" after it was set to "1\n"`},
+		{name: "kexec reads back on", fn: readsBack("kernel/kexec_load_disabled", "0\n"),
+			err: `kernel/kexec_load_disabled is "0\n" after it was set to "1\n"`},
+		{name: "kexec reads back empty", fn: readsBack("kernel/kexec_load_disabled", ""),
+			err: `kernel/kexec_load_disabled is "" after it was set to "1\n"`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeSystem{pidVal: 1, sysctls: c.sysctls, sysctlFn: c.fn, dials: []error{nil}, host: "ATTEST 01\n"}
 			err := run(f, 1)
 			if c.err != "" {
-				if err == nil || err.Error() != "the kernel's helpers: "+c.err {
-					t.Fatalf("run = %v, want the kernel's helpers: %s", err, c.err)
+				if err == nil || err.Error() != "lock the kernel: "+c.err {
+					t.Fatalf("run = %v, want lock the kernel: %s", err, c.err)
 				}
 				if len(f.conns) != 0 || len(f.nsmLog) != 0 {
-					t.Fatalf("after a helper left set: %d connections, NSM calls %v", len(f.conns), f.nsmLog)
+					t.Fatalf("after a lock failed: %d connections, NSM calls %v", len(f.conns), f.nsmLog)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			for name, v := range f.sysctls {
-				if v != "\n" {
-					t.Errorf("%s = %q, want it emptied", name, v)
-				}
+			want := map[string]string{"kernel/hotplug": "\n", "kernel/modprobe": "\n", "kernel/modules_disabled": "1\n", "kernel/kexec_load_disabled": "1\n"}
+			if !reflect.DeepEqual(f.sysctls, want) {
+				t.Errorf("sysctls = %q, want %q", f.sysctls, want)
 			}
-			if got := strings.Join(f.handoff[:2], ", "); got != "empty kernel/hotplug, empty kernel/modprobe" {
+			if got := strings.Join(f.handoff[:4], ", "); got != lockSteps {
 				t.Fatalf("first steps: %s", got)
 			}
 			if len(f.conns) != 1 {
-				t.Fatalf("%d connections after the helpers were emptied, want 1", len(f.conns))
+				t.Fatalf("%d connections after the kernel was locked, want 1", len(f.conns))
 			}
 		})
 	}
 }
+
+// lockSteps are lockKernel's steps, in order, as the fake system logs them.
+const lockSteps = "set kernel/hotplug, set kernel/modprobe, set kernel/modules_disabled, set kernel/kexec_load_disabled"
 
 // The whole boot through run, in the order that keeps KMS from the
 // sandbox's code: the helpers emptied first, BOOT's extend, then (DONE)
@@ -94,13 +109,14 @@ func TestRunOrder(t *testing.T) {
 	if err := run(f, 1); err == nil || !strings.Contains(err.Error(), "fake exec returned") {
 		t.Fatalf("run = %v, want the start's exec", err)
 	}
-	want := "empty kernel/hotplug, empty kernel/modprobe, extend " + handoffBoot + ", document with PCR20 boot, extend " + handoffRun +
+	want := lockSteps + ", extend " + handoffBoot + ", document with PCR20 boot, extend " + handoffRun +
 		", lock, switch root, exec"
 	if got := strings.Join(f.handoff, ", "); got != want {
 		t.Fatalf("steps:\n got %s\nwant %s", got, want)
 	}
-	if f.sysctls["kernel/hotplug"] != "\n" || f.sysctls["kernel/modprobe"] != "\n" {
-		t.Fatalf("helpers after the boot: %q", f.sysctls)
+	if f.sysctls["kernel/hotplug"] != "\n" || f.sysctls["kernel/modprobe"] != "\n" ||
+		f.sysctls["kernel/modules_disabled"] != "1\n" || f.sysctls["kernel/kexec_load_disabled"] != "1\n" {
+		t.Fatalf("the kernel after the boot: %q", f.sysctls)
 	}
 }
 
@@ -230,7 +246,7 @@ func TestWipeNumbersShapes(t *testing.T) {
 
 // DISK wipes the guest's key and drops it, whether it built the disk or
 // failed: the key opens nothing after DISK, and it is gone long before
-// the root switch. Its public half stays for ATTEST.
+// the root switch. Its public half goes too: a later ATTEST names no key.
 func TestDiskWipesTheKey(t *testing.T) {
 	k := newTestEnvKey(t)
 	box := k.sealFor(t, map[string]string{"K": "v"}, nil)
@@ -253,10 +269,19 @@ func TestDiskWipesTheKey(t *testing.T) {
 			if g.agent != nil {
 				_ = g.agent.Close()
 			}
-			if g.measure.key != nil || string(g.measure.pub) != string(pub) {
-				t.Fatalf("after DISK: key %v, public half kept %v", g.measure.key != nil, string(g.measure.pub) == string(pub))
+			if g.measure.key != nil || g.measure.pub != nil {
+				t.Fatalf("after DISK: key kept %v, public half kept %v", g.measure.key != nil, g.measure.pub != nil)
 			}
 			checkWiped(t, key)
+			// An ATTEST after DISK makes a document that names no key, so
+			// no server or KMS seals anything to the wiped one.
+			f.nsmPub = nil
+			if got := g.answer("ATTEST 01"); !strings.HasPrefix(got, "DOC ") {
+				t.Fatalf("ATTEST after DISK = %q", got)
+			}
+			if last := f.nsmLog[len(f.nsmLog)-1]; last != "Attestation" || f.nsmPub != nil || len(pub) == 0 {
+				t.Fatalf("after DISK the NSM was asked %s with key %x", last, f.nsmPub)
+			}
 		})
 	}
 }

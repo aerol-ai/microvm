@@ -15,7 +15,8 @@ import (
 // PCR20 pin in them must be the value the guest's documents show before
 // the hand-off (pkg/confidential HandoffPinnedHex): in the disk key's and
 // the env key's Allow, and in the Deny that refuses a document made after
-// the hand-off. A pin that drifts from the code either locks every
+// the hand-off. The two Allow statements are checked whole, every PCR,
+// action and condition. A pin that drifts from the code either locks every
 // customer's sandboxes out of their keys or lets the sandbox's own
 // documents through. The Deny statements must be the five the live run's
 // key policy carries (TestKMSUp, spb_kms_aws.py), by name, actions and
@@ -58,11 +59,45 @@ func TestConfidentialDocsKeyPolicy(t *testing.T) {
 		}
 	}
 
-	for _, sid := range []string{"AerolVMConfidentialDiskKey", "AerolVMConfidentialEnvKey"} {
-		cond, _ := statements[sid]["Condition"].(map[string]any)
-		eq, _ := cond["StringEqualsIgnoreCase"].(map[string]any)
-		if statements[sid]["Effect"] != "Allow" || eq["kms:RecipientAttestation:PCR20"] != pinned {
-			t.Errorf("%s: %v, want an Allow that pins PCR20 to %s", sid, statements[sid], pinned)
+	// The two Allow statements, whole: the role, the actions and every
+	// condition. Each pins the release's PCR0, the sealed profile's PCR17,
+	// the customer's PCR19 and the first PCR20. Without PCR17 a guest of
+	// the open profile gets the key; without PCR19 a guest of any role or
+	// issuer; a wider action lets the guest do more with the key than it
+	// needs. The disk key's also binds the data key to the sandbox and its
+	// purpose; the env key's allows only ECDH.
+	role := map[string]any{"AWS": "arn:aws:iam::111122223333:role/aerolvm-payments-confidential"}
+	sealedPCR17 := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, confidential.ProfileSealed))
+	attested := func(pcr19 string) map[string]any {
+		return map[string]any{
+			"kms:RecipientAttestation:PCR0":  "<PCR0 from nitro-guest_x86_64.pcrs.json>",
+			"kms:RecipientAttestation:PCR17": sealedPCR17,
+			"kms:RecipientAttestation:PCR19": pcr19,
+			"kms:RecipientAttestation:PCR20": pinned,
+		}
+	}
+	allows := []struct {
+		sid    string
+		action any
+		cond   map[string]any
+	}{
+		{"AerolVMConfidentialDiskKey", []any{"kms:GenerateDataKey", "kms:Decrypt"}, map[string]any{
+			"StringEqualsIgnoreCase": attested("<your PCR19, see below>"),
+			"StringEquals": map[string]any{
+				"kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
+				"kms:EncryptionContext:purpose": "disk",
+			},
+		}},
+		{"AerolVMConfidentialEnvKey", "kms:DeriveSharedSecret", map[string]any{
+			"StringEqualsIgnoreCase": attested("<your PCR19, the disk key's>"),
+			"StringEquals":           map[string]any{"kms:KeyAgreementAlgorithm": "ECDH"},
+		}},
+	}
+	for _, a := range allows {
+		st := statements[a.sid]
+		want := map[string]any{"Sid": a.sid, "Effect": "Allow", "Principal": role, "Action": a.action, "Resource": "*", "Condition": a.cond}
+		if !reflect.DeepEqual(st, want) {
+			t.Errorf("%s = %v\nwant %v", a.sid, st, want)
 		}
 	}
 
