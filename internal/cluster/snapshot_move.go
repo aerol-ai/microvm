@@ -370,19 +370,11 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 	return why
 }
 
-// moveSnapshotOne moves p off source by snapshot. resume is whether a move
-// that fails before its swap asks the source to start the sandbox again at
-// once (resumeSource): not on the deadline's pass, whose stop follows and
-// would stop it again.
-func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Member, resume bool) error {
-	importTimeout := importMoveTimeout
-	pre := ctx
-	if p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor {
-		var cancel context.CancelFunc
-		pre, cancel = context.WithTimeout(ctx, checkpointMoveBudget)
-		defer cancel()
-		importTimeout = checkpointMoveBudget
-	}
+// pickSnapshotTarget is the target of p's snapshot move off source, and the
+// member the move's actions go to, read with its own fresh capacity. It
+// reads leader memory only: it releases, fences and starts nothing, so a
+// pick that finds none costs a pass no move (pickMoves).
+func (c *Cluster) pickSnapshotTarget(p Placement, source Member) (PlacementTarget, Member, error) {
 	// Only a worker that can restore the snapshot: with any target, a fleet
 	// of both gVisor privilege modes failed every move that drew the other
 	// mode, though a worker of the source's mode had room.
@@ -390,21 +382,39 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 	zone := c.lastKnownZone(source.NodeID)
 	target, err := c.selectRecreationTargetWhere(p, zone, restores, source.NodeID)
 	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone) {
-		return &moveOtherKeysOnlyError{}
+		return PlacementTarget{}, Member{}, &moveOtherKeysOnlyError{}
 	}
 	if err != nil {
-		return err
+		return PlacementTarget{}, Member{}, err
 	}
 	tm, ok := c.gossip.lookupMember(target.NodeID)
 	if target.IsSelf {
 		tm, ok = c.gossip.selfMember(), true
 	}
 	if !ok {
-		return fmt.Errorf("target %s is not a member", target.NodeID)
+		return PlacementTarget{}, Member{}, fmt.Errorf("target %s is not a member", target.NodeID)
 	}
 	tm.Capacity = c.heartbeatCapacity(tm)
 	if why := snapshotTargetFits(p, source, tm); why != "" {
-		return errors.New("snapshot move: " + why)
+		return PlacementTarget{}, Member{}, errors.New("snapshot move: " + why)
+	}
+	return target, tm, nil
+}
+
+// moveSnapshotOne moves pk's sandbox off source by snapshot, to the target
+// pickSnapshotTarget picked. resume is whether a move that fails before
+// its swap asks the source to start the sandbox again at once
+// (resumeSource): not on the deadline's pass, whose stop follows and would
+// stop it again.
+func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Member, resume bool) error {
+	p, target, tm := pk.e.p, pk.target, pk.tm
+	importTimeout := importMoveTimeout
+	pre := ctx
+	if p.Spec != nil && strings.TrimSpace(p.Spec.Runtime) == models.RuntimeGvisor {
+		var cancel context.CancelFunc
+		pre, cancel = context.WithTimeout(ctx, checkpointMoveBudget)
+		defer cancel()
+		importTimeout = checkpointMoveBudget
 	}
 	// Opened before the release: from here on, a source that takes the
 	// sandbox back (its fence lapsed during a slow import) makes the swap
@@ -499,7 +509,7 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 
 // otherKMSKeyTakes reports whether a worker with another KMS fingerprint
 // than the source's could take KMS sandbox p, were it not for that: the
-// pick moveSnapshotOne made, again, with only the fingerprint match left
+// pick pickSnapshotTarget made, again, with only the fingerprint match left
 // out, and only over workers that report a fingerprint (one that reports
 // none may be an older build: its key is unknown, not another). Its answer
 // only says why p does not move; it never becomes a target. Run only after

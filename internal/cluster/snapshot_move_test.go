@@ -274,7 +274,11 @@ func TestSnapshotMoveStopsWhenTheHandoffIsRefused(t *testing.T) {
 	}
 	p.IncarnationID = "inc-stale"
 	self, _ := c.gossip.lookupMember(c.nodeID)
-	if err := c.moveSnapshotOne(context.Background(), p, self, true); !errors.Is(err, ErrIncarnationConflict) {
+	pk, err := c.pickMove(evacuee{p: p, kind: evacuateSnapshot}, self)
+	if err != nil {
+		t.Fatalf("pick = %v", err)
+	}
+	if err := c.moveSnapshotOne(context.Background(), pk, self, true); !errors.Is(err, ErrIncarnationConflict) {
 		t.Fatalf("move on a stale read = %v, want ErrIncarnationConflict", err)
 	}
 	if len(source.calls)+len(target.calls) != 0 {
