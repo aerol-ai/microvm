@@ -137,7 +137,10 @@ func TestGuestInitrdPins(t *testing.T) {
 // nothing that turns that off (page poisoning, which takes precedence),
 // tells the kernel to keep memory as it is, or points it at a saved
 // memory image to resume from (resume=, resume_offset=, hibernate=: the
-// guest kernel builds hibernation).
+// guest kernel builds hibernation). Nor anything that changes the guest
+// before /init runs: initrd= (the x86 EFI stub loads one more initrd after
+// the measured one) or a sysctl. word (the kernel sets that sysctl before
+// /init runs, kernel.core_pattern say).
 func TestGuestInitrdCmdline(t *testing.T) {
 	cmdline := readGuestInitrdEnv(t)["NITRO_GUEST_CMDLINE"]
 	words := strings.Fields(cmdline)
@@ -152,7 +155,7 @@ func TestGuestInitrdCmdline(t *testing.T) {
 	}
 	for _, w := range words {
 		for _, bad := range []string{"ip=", "root=", "init=", "rdinit=", "pci=", "nokaslr", "debug", "earlyprintk", "nomodules",
-			"page_poison", "init_on_alloc", "crashkernel", "memmap", "mem=", "resume=", "resume_offset=", "hibernate="} {
+			"page_poison", "init_on_alloc", "crashkernel", "memmap", "mem=", "resume=", "resume_offset=", "hibernate=", "initrd=", "sysctl."} {
 			if strings.HasPrefix(w, bad) {
 				t.Errorf("NITRO_GUEST_CMDLINE has %q", w)
 			}
