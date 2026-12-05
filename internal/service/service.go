@@ -4468,7 +4468,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	s.settleEgressAttach(id)
 	s.settleEnforcedEgress(ctx, sandbox, clearGen)
 	warmGen := s.warmGen.Load()
-	refreshed, err := s.store.Get(ctx, id)
+	// Under the policy lock: a change that read the row before the write
+	// above (it said stopped) may still be storing its policy, in a cluster
+	// after a Raft commit. This read waits for it, so its policy is in this
+	// read; a change that starts after it reads started and applies itself.
+	refreshed, err := s.getAfterPolicyChange(ctx, id)
 	if err != nil {
 		return nil, err
 	}
