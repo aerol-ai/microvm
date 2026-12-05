@@ -173,10 +173,11 @@ func runWithAutoCancel(t *testing.T, delay time.Duration, makeProvider ProviderF
 }
 
 // runUntilServing is runWithAutoCancel, and also reports whether the stop
-// came after Run said serving. ready, when not nil, must also report true
+// came after Run said serving. ready, when not nil, must also return nil
 // before the stop: it is for work Run starts during boot but does not wait
-// for before it serves (a pool's first refill, say).
-func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFactory, ready func() bool) (served bool, err error) {
+// for before it serves (a pool's first refill, say). If it never does, its
+// last error is the test's failure.
+func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFactory, ready func() error) (served bool, err error) {
 	t.Helper()
 	if delay < 500*time.Millisecond {
 		delay = 500 * time.Millisecond
@@ -190,7 +191,8 @@ func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFac
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	returned := make(chan struct{})
-	var sawServing, neverServed atomic.Bool
+	var sawServing atomic.Bool
+	var notReady atomic.Pointer[string] // why the safety net stopped Run
 	go func() {
 		select {
 		case <-time.After(delay):
@@ -198,9 +200,13 @@ func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFac
 			return
 		}
 		deadline := time.Now().Add(bootFailureSafetyNet)
-		for !livezServing(sock) || (ready != nil && !ready()) {
+		for {
+			why := notReadyReason(sock, ready)
+			if why == "" {
+				break
+			}
 			if time.Now().After(deadline) {
-				neverServed.Store(true)
+				notReady.Store(&why)
 				cancel()
 				return
 			}
@@ -216,10 +222,24 @@ func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFac
 
 	err = Run(ctx, testLogger(), makeProvider)
 	close(returned)
-	if neverServed.Load() {
-		t.Fatalf("Run was not serving and ready within %s (Run = %v)", bootFailureSafetyNet, err)
+	if why := notReady.Load(); why != nil {
+		t.Fatalf("Run was not ready within %s: %s (Run = %v)", bootFailureSafetyNet, *why, err)
 	}
 	return sawServing.Load(), err
+}
+
+// notReadyReason is why runUntilServing may not stop Run yet, or "" once
+// it may.
+func notReadyReason(sock string, ready func() error) string {
+	if !livezServing(sock) {
+		return "it did not report serving"
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
 }
 
 // A boot slower than the helper's delay is not stopped mid-boot: here the

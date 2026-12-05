@@ -742,11 +742,14 @@ func TestRun_SplitMode(t *testing.T) {
 	// The pool's refiller builds the warm namespace in the background, and
 	// Run serves without waiting for it, so the stop waits for the build
 	// too. A warm slot that came from somewhere else never counts here,
-	// and the wait then fails the test.
-	builtThroughHelper := func() bool {
+	// and the wait then fails the test with this error.
+	builtThroughHelper := func() error {
 		net.mu.Lock()
 		defer net.mu.Unlock()
-		return net.next > 0
+		if net.next == 0 {
+			return errors.New("no namespace was built through the helper: the warm slot came from somewhere else")
+		}
+		return nil
 	}
 	if _, err := runUntilServing(t, 300*time.Millisecond, nil, builtThroughHelper); err != nil {
 		t.Fatalf("Run in split mode: %v", err)
