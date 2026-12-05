@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -66,17 +67,94 @@ func sealedEnvCreate(f *driverFixture, id string, box []byte) (*models.SandboxRu
 }
 
 // noCanaryUnder fails if any file under dir holds the sealed env's value.
+// The run folder holds the VM's 10 GiB sparse rootfs and overlay: reading
+// them whole (os.ReadFile) took 10 GiB each, which macOS's compressed zero
+// pages hid and which ended CI's Linux runner. So it reads only the files'
+// data ranges (dataRanges, SEEK_DATA/SEEK_HOLE), a MiB at a time.
 func noCanaryUnder(t *testing.T, dir string) {
 	t.Helper()
 	_ = filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
-		if err != nil || e.IsDir() || e.Type()&fs.ModeSocket != 0 {
+		if err != nil || !e.Type().IsRegular() {
 			return nil
 		}
-		if raw, err := os.ReadFile(path); err == nil && bytes.Contains(raw, []byte(sealedEnvCanary)) {
+		if holds, err := fileHolds(path, []byte(sealedEnvCanary)); err != nil {
+			t.Errorf("read %s: %v", path, err)
+		} else if holds {
 			t.Errorf("%s holds the sealed env's value", path)
 		}
 		return nil
 	})
+}
+
+// fileHolds reports whether the file at path holds needle. A hole reads
+// as zeros and needle holds no zero byte, so no match spans a hole; within
+// a range, each MiB overlaps the next by len(needle)-1 bytes.
+func fileHolds(path string, needle []byte) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	buf := make([]byte, sparseBufSize+len(needle)-1)
+	for _, r := range dataRanges(f, st.Size()) {
+		for pos := r.start; pos < r.end; pos += sparseBufSize {
+			n, err := f.ReadAt(buf[:min(int64(len(buf)), r.end-pos)], pos)
+			if bytes.Contains(buf[:n], needle) {
+				return true, nil
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return false, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// The canary scan still finds the value across a MiB boundary and after a
+// hole, and finds nothing in a sparse file without it.
+func TestFileHoldsFindsTheCanary(t *testing.T) {
+	needle := []byte(sealedEnvCanary)
+	for _, c := range []struct {
+		name string
+		size int64 // the file's length: past the written bytes is a hole
+		at   int64 // where the value is written; -1 for nowhere
+		want bool
+	}{
+		{"across a MiB boundary", 3 * sparseBufSize, sparseBufSize - 5, true},
+		{"after a hole", 64 << 20, 40 << 20, true},
+		{"at the end", 2 * sparseBufSize, 2*sparseBufSize - int64(len(needle)), true},
+		{"nowhere", 64 << 20, -1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "disk.img")
+			f, err := os.Create(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteAt([]byte("ext4 superblock stand-in"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if c.at >= 0 {
+				if _, err := f.WriteAt(needle, c.at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.Truncate(c.size); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+			if got, err := fileHolds(path, needle); err != nil || got != c.want {
+				t.Fatalf("fileHolds = %v, %v; want %v", got, err, c.want)
+			}
+		})
+	}
+	if _, err := fileHolds(filepath.Join(t.TempDir(), "gone"), needle); err == nil {
+		t.Fatal("a missing file read as clean")
+	}
 }
 
 // A create with a sealed env hands the guest the box in BOOT and measures
