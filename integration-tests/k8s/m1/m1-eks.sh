@@ -1070,7 +1070,16 @@ step_down() {
   # evidence; remove the folder by hand once the leak check is clean.
   x "$K8S/cluster.sh" down "$name"
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
-  x "$HERE/leak-check.sh" "$name" "${M1_VM_NAME:-$name-vm}" | tee "$sd/leaks.txt" || say "down: something is left; see $sd/leaks.txt"
+  # A leak check that could not run (exit 2) checked nothing: a FAIL line
+  # with its reason, as in M4, so the record never reads as a clean down.
+  local leak_rc=0
+  run_leak_check "$HERE/leak-check.sh" "$name" "${M1_VM_NAME:-$name-vm}" || leak_rc=$?
+  if [[ "$leak_rc" == 2 ]]; then
+    say "down: the leak check could not run; see $sd/leaks.err"
+    result FAIL leak-check "$(leak_not_run)"
+  elif [[ "$leak_rc" != 0 ]]; then
+    say "down: something is left; see $sd/leaks.txt"
+  fi
   cost_check down || true
 }
 

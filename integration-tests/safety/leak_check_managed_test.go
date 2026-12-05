@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +30,10 @@ import (
 // each call to FAKE_LOG. A filtered list leaves out what is managed,
 // unless the call asks for it and the world honors that (honor_flag), or
 // fails as list_errors says; an ask by ID always answers, or fails with
-// EC2's NotFound code. Load balancers (lbs) are all the run's.
+// EC2's NotFound code. Load balancers (lbs) are all the run's. OIDC
+// providers (oidc) map an ARN to its aerol:run tag. A call silent_fail
+// names (by its operation, e.g. describe-load-balancers) fails and prints
+// nothing.
 const fakeEC2 = `#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
@@ -41,6 +45,16 @@ if a[:1] == ["--version"]:
 w = json.load(open(os.environ["FAKE_WORLD"]))
 def opt(n):
     return a[a.index(n) + 1] if n in a else None
+if len(a) > 1 and a[1] in w.get("silent_fail", []):
+    sys.exit(254)
+if a[:2] == ["iam", "list-open-id-connect-providers"]:
+    print("\t".join(w.get("oidc", {})))
+    sys.exit(0)
+if a[:2] == ["iam", "list-open-id-connect-provider-tags"]:
+    run = w.get("oidc", {}).get(opt("--open-id-connect-provider-arn"))
+    if run and ("Value=='%s'" % run) in opt("--query"):
+        print(run)
+    sys.exit(0)
 kinds = {
     "describe-instances": ("--instance-ids", "instances", "InvalidInstanceID.NotFound", ("pending", "running", "stopping", "stopped")),
     "describe-volumes": ("--volume-ids", "volumes", "InvalidVolume.NotFound", None),
@@ -105,11 +119,20 @@ type ec2World struct {
 	ListErrors map[string]string `json:"list_errors,omitempty"` // by EC2 call, e.g. describe-volumes
 	LBs        []string          `json:"lbs,omitempty"`
 	Honor      bool              `json:"honor_flag,omitempty"`
+	OIDC       map[string]string `json:"oidc,omitempty"`        // ARN to its aerol:run tag
+	SilentFail []string          `json:"silent_fail,omitempty"` // operations that fail and print nothing
 }
 
 // runLeakCheck runs leak-check.sh with fakeEC2 as aws, in a world of its
 // own. It returns the output, the exit code and the aws calls.
 func runLeakCheck(t *testing.T, w ec2World, env []string, args ...string) (string, int, string) {
+	t.Helper()
+	return runLeakCheckWith(t, w, nil, env, args...)
+}
+
+// runLeakCheckWith is runLeakCheck with more fake tools (name to script)
+// next to the fake aws, first on PATH.
+func runLeakCheckWith(t *testing.T, w ec2World, tools map[string]string, env []string, args ...string) (string, int, string) {
 	t.Helper()
 	needTools(t, "python3")
 	dir := t.TempDir()
@@ -117,8 +140,15 @@ func runLeakCheck(t *testing.T, w ec2World, env []string, args ...string) (strin
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "aws"), []byte(fakeEC2), 0o755); err != nil {
-		t.Fatal(err)
+	tools = maps.Clone(tools)
+	if tools == nil {
+		tools = map[string]string{}
+	}
+	tools["aws"] = fakeEC2
+	for n, body := range tools {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	raw, err := json.Marshal(w)
 	if err != nil {
@@ -153,6 +183,11 @@ func idsFile(t *testing.T, ids ...string) string {
 		t.Fatal(err)
 	}
 	return f
+}
+
+// oidcARN is an EKS OIDC provider's ARN in the test account.
+func oidcARN(id string) string {
+	return "arn:aws:iam::111122223333:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/" + id
 }
 
 // listCall is an EC2 list of machines, volumes or network interfaces by
@@ -226,6 +261,41 @@ func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 		world: ec2World{Instances: []ec2Thing{{ID: idMachine, State: "running", Managed: true}}, Honor: true},
 		code:  1,
 		want:  []string{"instances (run, cluster, VM): " + idMachine},
+	}, {
+		// A call that fails and prints nothing gives an empty string, which
+		// must never read as "none": not the ask by ID, not the list a loop
+		// reads, not a call inside the loop.
+		name:  "an ask by ID that fails with no text counts as left",
+		world: ec2World{Errors: map[string]string{idMachine: ""}},
+		ids:   []string{idMachine}, code: 1,
+		want: []string{idMachine + " (could not ask: (it gave no error text))"},
+	}, {
+		name:  "a load balancer list that fails with no text is not none",
+		world: ec2World{SilentFail: []string{"describe-load-balancers"}},
+		code:  1,
+		want:  []string{"load balancers: could not list: (it gave no error text)", "leak-check: something of m4t-1"},
+	}, {
+		name:  "an OIDC provider list that fails with no text is not none",
+		world: ec2World{SilentFail: []string{"list-open-id-connect-providers"}},
+		code:  1,
+		want:  []string{"OIDC providers: could not list: (it gave no error text)"},
+	}, {
+		name:  "an OIDC provider's tags that fail with no text are not none",
+		world: ec2World{OIDC: map[string]string{oidcARN("A1"): "m4t-1"}, SilentFail: []string{"list-open-id-connect-provider-tags"}},
+		code:  1,
+		want:  []string{"OIDC providers: could not list: (it gave no error text)"},
+	}, {
+		// The run's provider is named (its ARN masked); another run's is not.
+		name:  "an OIDC provider of the run is left",
+		world: ec2World{OIDC: map[string]string{oidcARN("A1"): "m4t-1", oidcARN("B2"): "m4t-2"}},
+		code:  1,
+		want: []string{"OIDC providers: arn:aws:iam::<account>:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/A1\n",
+			"leak-check: something of m4t-1"},
+	}, {
+		name:  "an OIDC provider of another run is not",
+		world: ec2World{OIDC: map[string]string{oidcARN("B2"): "m4t-2"}},
+		code:  0,
+		want:  []string{"OIDC providers: none", "leak-check: nothing of m4t-1"},
 	}} {
 		t.Run(c.name, func(t *testing.T) {
 			args := []string{"m4t-1"}
@@ -376,11 +446,102 @@ func TestLeakCheckRefusesWithoutPerl(t *testing.T) {
 		cancel()
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) || ee.ExitCode() != 2 ||
-			!strings.Contains(string(out), "leak-check: needs perl, to mask the account ID in what it prints; nothing was checked") {
+			!strings.Contains(string(out), perlBroken) {
 			t.Errorf("%v: %v\n%s", args, err, out)
 		}
 		if calls := readLog(t, log); calls != "aws --version\n" {
 			t.Errorf("%v: calls:\n%s", args, calls)
+		}
+	}
+}
+
+// perlBroken is what the check says when its mask does not work.
+const perlBroken = "leak-check: needs a working perl, to mask the account ID in what it prints; nothing was checked"
+
+// fakePerl is a perl whose first PERL_GOOD runs are the real one
+// (REAL_PERL), and every run after that fails (PERL_BAD=fail: exit 1) or
+// prints nothing (PERL_BAD=silent: exit 0). PERL_N counts the runs.
+const fakePerl = `#!/bin/sh
+n=$(( $(cat "$PERL_N" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$PERL_N"
+[ "$n" -le "$PERL_GOOD" ] && exec "$REAL_PERL" "$@"
+case "$PERL_BAD" in
+  fail) echo "perl: broken" >&2; exit 1 ;;
+  silent) cat >/dev/null; exit 0 ;;
+esac
+exit 3
+`
+
+// A perl that is there but does not work must never let the check pass.
+// The check runs its mask once on a known line before any call to AWS: a
+// perl that fails or prints nothing there is refused (exit 2), --cli-check
+// too. A perl that works for that and then breaks mid-run gives lines that
+// say the mask failed, never "none" and never unmasked text, and whatever
+// was found still counts (exit 1).
+func TestLeakCheckNeverPassesOnABrokenPerl(t *testing.T) {
+	realPerl, err := exec.LookPath("perl")
+	if err != nil {
+		t.Skip("no perl")
+	}
+	left := ec2World{Instances: []ec2Thing{{ID: idMachine, State: "running"}}}
+	// What it finds and the errors it gets name the account.
+	named := ec2World{
+		ListErrors: map[string]string{"describe-volumes": "An error occurred (AccessDenied) when calling the AssumeRole operation: User: arn:aws:sts::111122223333:assumed-role/itest/x is not authorized"},
+		Errors:     map[string]string{idVolume: "An error occurred (UnauthorizedOperation): arn:aws:sts::111122223333:assumed-role/itest/x"},
+		LBs:        []string{"arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/net/k8s-m4t1-gw/0a1b2c3d4e5f6071"},
+	}
+	for _, bad := range []string{"fail", "silent"} {
+		for _, c := range []struct {
+			name  string
+			good  int // the runs of perl that work
+			world ec2World
+			ids   []string
+			code  int
+			want  []string
+		}{
+			{"broken from the start", 0, left, nil, 2, []string{perlBroken}},
+			{"broken after the check of it, a machine left", 1, left, nil, 1, []string{
+				"instances (run, cluster, VM): could not mask what was found; counted as left",
+				"leak-check: something of m4t-1 or m4t-1-vm is left"}},
+			{"broken after the check of it, the account named", 1, named, []string{idVolume}, 1, []string{
+				"volumes (run tag): could not list: (its error could not be masked)",
+				"load balancers: could not mask what was found; counted as left",
+				"recorded IDs (by ID, 1 in ",
+				"leak-check: something of m4t-1 or m4t-1-vm is left"}},
+		} {
+			t.Run(bad+": "+c.name, func(t *testing.T) {
+				args := []string{"m4t-1"}
+				if c.ids != nil {
+					args = append([]string{"--ids", idsFile(t, c.ids...)}, args...)
+				}
+				env := []string{"REAL_PERL=" + realPerl, "PERL_N=" + filepath.Join(t.TempDir(), "n"),
+					"PERL_GOOD=" + fmt.Sprint(c.good), "PERL_BAD=" + bad}
+				tools := map[string]string{"perl": fakePerl}
+				out, code, calls := runLeakCheckWith(t, c.world, tools, env, args...)
+				if code != c.code {
+					t.Errorf("exit %d, want %d\n%s", code, c.code, out)
+				}
+				for _, w := range c.want {
+					if !strings.Contains(out, w) {
+						t.Errorf("lacks %q:\n%s", w, out)
+					}
+				}
+				if strings.Contains(out, "111122") || strings.Contains(out, "leak-check: nothing") {
+					t.Errorf("unmasked text, or a pass:\n%s", out)
+				}
+				if c.code == 2 && calls != "aws --version\n" {
+					t.Errorf("a refused check called AWS:\n%s", calls)
+				}
+				if c.code != 2 {
+					return
+				}
+				// --cli-check refuses it too, so a run's up stops first.
+				env[1] = "PERL_N=" + filepath.Join(t.TempDir(), "n")
+				out, code, _ = runLeakCheckWith(t, c.world, tools, env, "--cli-check")
+				if code != 2 || !strings.Contains(out, perlBroken) {
+					t.Errorf("--cli-check: exit %d\n%s", code, out)
+				}
+			})
 		}
 	}
 }
@@ -753,6 +914,57 @@ func TestM1UpRefusesAnOldAWSCLI(t *testing.T) {
 			}
 			if strings.Contains(out, "needs a newer AWS CLI") || strings.Contains(readLog(t, calls), "aws --version") {
 				t.Errorf("%s asked for the CLI's version:\n%s\n%s", step, readLog(t, calls), out)
+			}
+		})
+	}
+}
+
+// M1's down, as M4's: a leak check that could not run (exit 2) gives a
+// FAIL line in m1.txt with its reason, masked, and "nothing was checked"
+// once; what it said on stderr goes to leaks.err, masked. A check that
+// finds something left says so; a clean one gives no FAIL line.
+func TestM1DownFailsWhenTheLeakCheckCannotRun(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "fake.log")
+	k8s := m1Kit(t, map[string]string{
+		"cluster.sh": `echo "cluster.sh $*" >> "$FAKE_LOG"; exit 0`,
+		filepath.Join("m1", "leak-check.sh"): `echo "leak-check.sh $*" >> "$FAKE_LOG"
+case "$FAKE_LEAK" in
+  2) echo "leak-check: cannot read /home/u/111122223333/aws-ids.txt" >&2; exit 2 ;;
+  1) echo "IAM roles: m1t-6-node"; echo "leak-check: something of $1 or $2 is left (above)"; exit 1 ;;
+esac
+echo "leak-check: nothing of $1 or $2 is left"`,
+	})
+	bin, _ := cliTools(t)
+	for _, c := range []struct {
+		leak, fail, say, errs string
+	}{
+		{"2", "FAIL leak-check the leak check could not run: cannot read /home/u/<account>/aws-ids.txt; nothing was checked\n",
+			"down: the leak check could not run; see ", "leak-check: cannot read /home/u/<account>/aws-ids.txt\n"},
+		{"1", "", "down: something is left; see ", ""},
+		{"0", "", "", ""},
+	} {
+		t.Run("exit "+c.leak, func(t *testing.T) {
+			sd := filepath.Join(k8s, ".state", "m1t-6")
+			_ = os.Remove(filepath.Join(sd, "m1.txt"))
+			_ = os.WriteFile(log, nil, 0o644)
+			out, _ := kitRun(t, filepath.Join(k8s, "m1", "m1-eks.sh"), bin, []string{"FAKE_LOG=" + log, "FAKE_LEAK=" + c.leak}, "m1t-6", "down")
+			if got := readLog(t, log); got != "cluster.sh down m1t-6\nleak-check.sh m1t-6 m1t-6-vm\n" {
+				t.Errorf("the calls:\n%s\n%s", got, out)
+			}
+			res, _ := os.ReadFile(filepath.Join(sd, "m1.txt"))
+			if c.fail != "" && !strings.Contains(string(res), c.fail) || strings.Count(string(res), "FAIL leak-check") != strings.Count(c.fail, "FAIL leak-check") {
+				t.Errorf("m1.txt:\n%s\n%s", res, out)
+			}
+			said := strings.Contains(out, " down: the leak check could not run") || strings.Contains(out, " down: something is left")
+			if c.say != "" && !strings.Contains(out, c.say) || c.say == "" && said {
+				t.Errorf("want %q:\n%s", c.say, out)
+			}
+			errs, _ := os.ReadFile(filepath.Join(sd, "leaks.err"))
+			if string(errs) != c.errs {
+				t.Errorf("leaks.err:\n%s\nwant:\n%s", errs, c.errs)
+			}
+			if strings.Contains(out, "111122223333") || strings.Contains(string(res), "111122223333") {
+				t.Errorf("the account ID shows:\n%s\n%s", res, out)
 			}
 		})
 	}

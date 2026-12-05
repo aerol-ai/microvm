@@ -599,17 +599,15 @@ step_down() {
   # Anything of the run still in AWS, or a spend past the limit, fails the
   # run: a FAIL line now, and exit 6 once the steps are done (the run is
   # down, so it is not torn down again). The leak check exits 2 when it
-  # could not run at all (an old AWS CLI, no perl, an IDs file it cannot
-  # read) and says why on stderr. That is a FAIL of its own, with its
-  # reason: nothing was checked, so nothing can be named as left.
-  local leak_rc=0 why
-  x "$K8S/m1/leak-check.sh" --ids "$sd/aws-ids.txt" "$name" 2> "$sd/leaks.err" | tee "$sd/leaks.txt" || leak_rc=$?
-  cat "$sd/leaks.err" >&2
+  # could not run at all (an old AWS CLI, no working perl, an IDs file it
+  # cannot read) and says why on stderr. That is a FAIL of its own, with its
+  # reason (run_leak_check, leak_not_run): nothing was checked, so nothing
+  # can be named as left.
+  local leak_rc=0
+  run_leak_check "$K8S/m1/leak-check.sh" --ids "$sd/aws-ids.txt" "$name" || leak_rc=$?
   if [[ "$leak_rc" == 2 ]]; then
-    say "down: the leak check could not run; nothing was checked (see $sd/leaks.err)"
-    why="$(grep -m 1 '^leak-check: ' "$sd/leaks.err" | cut -c1-200)" || true
-    why="${why#leak-check: }"
-    result FAIL leak-check "the leak check could not run, so nothing was checked: ${why:-it gave no reason}"
+    say "down: the leak check could not run; see $sd/leaks.err"
+    result FAIL leak-check "$(leak_not_run)"
     down_failed=1
   elif [[ "$leak_rc" != 0 ]]; then
     say "down: something is left; see $sd/leaks.txt"
