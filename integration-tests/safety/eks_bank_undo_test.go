@@ -75,7 +75,8 @@ drills() {
   # scale_back (the first unfill only).
   if [[ "$1" == unfill && -n "${INTERRUPT_UNFILL:-}" && ! -f "$OUT/interrupted" ]]; then
     : > "$OUT/interrupted"
-    kill -TERM "$BASHPID"
+    # This shell's PID is sh's parent: bash 3.2 (macOS) has no BASHPID.
+    sh -c 'kill -TERM "$PPID"'
   fi
   case "$1" in
     ecr-storm) [[ -z "${ECR_FAIL:-}" ]] || return 3 ;;
