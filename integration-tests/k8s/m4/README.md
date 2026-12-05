@@ -11,7 +11,7 @@ asks for (`plans/security-gaps-m1-m4.md` §6.5).
 
 The cluster: EKS 1.36 in us-east-1, Auto Mode, two zones, no node group.
 Every machine comes from the run's own NodePool (`nodes.yaml`): m7i.xlarge,
-m6i.xlarge or m5.xlarge, on-demand, at most 16 CPUs of them at once (four
+m6i.xlarge or m5.xlarge, on-demand, at most 20 CPUs of them at once (five
 machines). The chart runs three servers, two gateways and two or three
 pod-mode workers (`values.yaml`).
 
@@ -68,13 +68,13 @@ m7i.xlarge; check them before a run):
 
 | | |
 |---|---|
-| Per hour | $1.053: EKS $0.10, plus 4 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 270 GB of gp3 |
-| Planned (151 min) | $3.15; $3.81 if every step takes 1.25 times as long |
-| Worst case | $5.24: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
+| Per hour | $1.290: EKS $0.10, plus 5 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 330 GB of gp3 |
+| Planned (151 min) | $3.75; $4.56 if every step takes 1.25 times as long |
+| Worst case | $6.31: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
 | Ceiling | $8: `up` refuses when the worst case passes it |
 
-Both planned and worst case count four machines for the whole run, so the
-real bill is lower.
+Both planned and worst case count five machines for the whole run, so the
+real bill is lower. Run m4p-1205b, with the limit at 16 CPUs, cost $1.11.
 
 The cost guards:
 
@@ -84,8 +84,10 @@ The cost guards:
   run writes what it spent so far, and what the rest will cost, to
   `.state/<name>/cost.log`. When that passes `M4_COST_LIMIT` ($5.50), the
   run stops and tears itself down.
-- **A cap on machines.** The NodePool allows at most `M4_MAX_CPU` (16) CPUs
-  of machines at once, whatever the pods ask for.
+- **A cap on machines.** The NodePool allows at most `M4_MAX_CPU` (20) CPUs
+  of machines at once, whatever the pods ask for. That is five 4-CPU
+  machines: the four that were up after N1 in run m4p-1205b, and room for
+  one more in the zone a proof step needs (below).
 - **A teardown on any stop.** A run started with `all` tears itself down
   whatever stops it: a step that fails, the spend limit, Ctrl-C or a kill.
   It works as the M1 kit's does (`../m1/README.md`): detached from the
@@ -179,7 +181,7 @@ Settings (each is checked before anything runs):
 | `M4_TTL_HOURS` | 4 | when AWS's timer deletes the cluster |
 | `M4_RUNTIME_CLASS` | `isolated-sandbox` | the RuntimeClass every sandbox runs on |
 | `M4_TYPES` | `m7i.xlarge,m6i.xlarge,m5.xlarge` | the NodePool's machine types |
-| `M4_MAX_CPU` | 16 | the NodePool's CPU limit |
+| `M4_MAX_CPU` | 20 | the NodePool's CPU limit |
 | `M4_DISK_GIB` | 60 | each machine's disk |
 | `M4_N1_COLD`, `M4_N1_WARM`, `M4_N1_BURST`, `M4_N1_EXEC` | 30, 30, 10, 20 | N1's counts |
 | `M4_KEEP` | 0 | 1 keeps the cluster when the run stops |
@@ -220,7 +222,8 @@ drain. Still open:
   create now waits 360 s, past the worker's 5 minute start timeout, so the
   worker's own answer (what the pod waited for) is kept. A create that
   fails also keeps the HTTP status, the pods not running, the latest
-  events and the NodeClaims.
+  events and the NodeClaims. The limit is now 20 CPUs, so the NodePool
+  has room for that machine while N1's are still up.
 - **What the burst waited for.** In N1's burst, 6 of 10 creates took 39 to
   46 s, all of it in the worker's wait for its pod. They most likely waited
   for a new machine (the run made one during N1), but the evidence has no
