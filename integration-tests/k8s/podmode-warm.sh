@@ -70,7 +70,11 @@ if ! kind load docker-image --name "$cluster" "$image" >/dev/null 2>&1; then
 fi
 
 failed=0
-step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; failed=1; fi; }
+# step <exit code> <name> [why]: as podmode.sh's. The exit code comes
+# first, and each check is "<check>; step $? <name> <why>" on one line:
+# $? is read before a $(...) in the name or the reason runs, and nothing
+# else runs between the check and the read (TestStepReadsItsChecksStatus).
+step() { if [[ "$1" == 0 ]]; then echo "PASS $2"; else echo "FAIL $2: ${3:-}"; failed=1; fi; }
 
 made_runtimeclass=0
 if ! k get runtimeclass runc >/dev/null 2>&1; then
@@ -123,10 +127,10 @@ h upgrade --install "$release" "$ROOT/charts/aerolvm" -n "$ns" "${flags[@]}" >/d
 for _ in $(seq 1 30); do k -n "$ns" get pod "$release-0" >/dev/null 2>&1 && break; sleep 1; done
 if ! k -n "$ns" wait --for=condition=Ready "pod/$release-0" --timeout=3m >/dev/null; then
   k -n "$ns" logs "$release-0" -c agent --tail=40 || true
-  step "the worker starts" 1 "not ready"
+  step 1 "the worker starts" "not ready"
   exit 1
 fi
-step "the worker starts with the warm pool on" 0
+step 0 "the worker starts with the warm pool on"
 set +e
 
 port="${AEROL_PODMODE_PORT:-31229}"
@@ -140,7 +144,7 @@ start_pf() {
   done
   return 1
 }
-start_pf || { step "port-forward to the worker on $port" 1 "is the port in use?"; exit 1; }
+start_pf || { step 1 "port-forward to the worker on $port" "is the port in use?"; exit 1; }
 api="http://127.0.0.1:$port/v1"
 token="$(k -n "$ns" get secret "$release-api-token" -o jsonpath='{.data.SB_PAT_TOKEN}' | base64 -d)"
 auth="Authorization: Bearer $token"
@@ -179,19 +183,17 @@ wait_parked() { # count, timeout seconds
 }
 
 echo "== the pool parks the pinned image"
-wait_parked "$depth" 180; step "$depth parked pods of $image run" $? "$(parked | tr '\n' ' ')"
+wait_parked "$depth" 180; step $? "$depth parked pods of $image run" "$(parked | tr '\n' ' ')"
 p1="$(parked | head -1)"
 meta() { k -n "$sns" get pod "$1" -o json | python3 -c 'import json,sys; m=json.load(sys.stdin)["metadata"]; print(m["uid"], m.get("generation"), json.dumps(m.get("labels",{}), sort_keys=True), json.dumps(m.get("annotations",{}), sort_keys=True))'; }
 spec="$(k -n "$sns" get pod "$p1" -o json)"
-python3 - "$spec" <<'PY'
+python3 -c '
 import json, sys
 p = json.loads(sys.argv[1])
 env = {e["name"]: e.get("value") for c in p["spec"]["containers"] for e in c.get("env", [])}
 ann = p["metadata"].get("annotations", {})
 ok = "SB_SANDBOX_ID" not in env and "aerolvm.io/sandbox-id" not in ann and p["metadata"]["labels"].get("aerolvm.io/warm-pool") == "true"
-sys.exit(0 if ok else 1)
-PY
-step "a parked pod names no sandbox: no SB_SANDBOX_ID, no sandbox annotation, the pool's label ($p1)" $?
+sys.exit(0 if ok else 1)' "$spec"; step $? "a parked pod names no sandbox: no SB_SANDBOX_ID, no sandbox annotation, the pool's label ($p1)"
 
 echo "== a parked pod's address is held shut at the gateway"
 # kubectl exec runs beside the parked toolboxd, with the pod spec's env:
@@ -199,7 +201,7 @@ echo "== a parked pod's address is held shut at the gateway"
 # address the gateway does not know would answer "not a sandbox".
 # shellcheck disable=SC2016 # the pod's shell expands it
 out="$(k -n "$sns" exec "$p1" -c sandbox -- sh -c 'curl -s --max-time 10 -x "$SB_POD_EGRESS_PROXY" http://'"$allowed_host"'/' 2>&1)"
-grep -q 'blocked for this sandbox' <<<"$out"; step "the parked pod's address is shut at the gateway, not unknown" $? "$out"
+grep -q 'blocked for this sandbox' <<<"$out"; step $? "the parked pod's address is shut at the gateway, not unknown" "$out"
 
 echo "== a create served from a parked pod"
 # Every parked pod's metadata as the pool made it, to compare with the one
@@ -214,21 +216,19 @@ wid="$(j "d['id']" <<<"$out" 2>/dev/null)"
 wpod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)"
 claimed="$wpod"
 timing="$(grep -i '^server-timing' "$hdrs" | tr -d '\r')"
-[[ -n "$wid" && "$wpod" == aerolvm-park-* ]] && grep -q 'kubepod_pool;[^,]*desc=hit' <<<"$timing"
-step "create $wid is served from parked pod $wpod ($warm_ms ms; $(grep -o 'kubepod_pool;[^,]*' <<<"$timing"))" $? "$out $timing"
+[[ -n "$wid" && "$wpod" == aerolvm-park-* ]] && grep -q 'kubepod_pool;[^,]*desc=hit' <<<"$timing"; step $? "create $wid is served from parked pod $wpod ($warm_ms ms; $(grep -o 'kubepod_pool;[^,]*' <<<"$timing"))" "$out $timing"
 after="$(meta "$wpod")"
-[[ -n "${before[$wpod]:-}" && "${before[$wpod]}" == "$after" ]]
-step "the claim wrote nothing to Kubernetes: UID, generation, labels and annotations unchanged" $? "${before[$wpod]:-not parked before} | $after"
+[[ -n "${before[$wpod]:-}" && "${before[$wpod]}" == "$after" ]]; step $? "the claim wrote nothing to Kubernetes: UID, generation, labels and annotations unchanged" "${before[$wpod]:-not parked before} | $after"
 # shellcheck disable=SC2016 # the sandbox's shell expands it
 out="$(run "$wid" 'echo "$WARM_CANARY $SB_SANDBOX_ID"')"
-grep -q "$canary $wid" <<<"$out"; step "the claiming sandbox's env and ID are in it" $? "$out"
+grep -q "$canary $wid" <<<"$out"; step $? "the claiming sandbox's env and ID are in it" "$out"
 rc=0
 k -n "$sns" get pod "$wpod" -o json | grep -q "$canary" && rc=1
-step "its pod spec holds no env" "$rc"
+step "$rc" "its pod spec holds no env"
 out="$(run "$wid" "curl -s -o /dev/null -w code=%{http_code} --max-time 20 https://$allowed_host")"
-grep -q 'code=200' <<<"$out"; step "its rules hold: https://$allowed_host answers through the gateway" $? "$out"
+grep -q 'code=200' <<<"$out"; step $? "its rules hold: https://$allowed_host answers through the gateway" "$out"
 out="$(run "$wid" "curl -s -o /dev/null -w code=%{http_code} --max-time 20 http://$blocked_host/")"
-grep -q 'code=403' <<<"$out"; step "its rules hold: $blocked_host is refused (403)" $? "$out"
+grep -q 'code=403' <<<"$out"; step $? "its rules hold: $blocked_host is refused (403)" "$out"
 audit=""
 for _ in $(seq 1 20); do
   audit="$(curl -s --max-time 10 -H "$auth" "$api/sandboxes/$wid/audit")"
@@ -239,29 +239,27 @@ python3 -c '
 import json, sys
 host, sid = sys.argv[1], sys.argv[2]
 evs = json.load(sys.stdin).get("events") or []
-sys.exit(0 if any(host in (e.get("destination") or "") and e.get("sandbox_id") == sid for e in evs) else 1)' "$blocked_host" "$wid" <<<"$audit"
-step "the refusal is in its audit log, under its ID" $? "$(head -c 400 <<<"$audit")"
+sys.exit(0 if any(host in (e.get("destination") or "") and e.get("sandbox_id") == sid for e in evs) else 1)' "$blocked_host" "$wid" <<<"$audit"; step $? "the refusal is in its audit log, under its ID" "$(head -c 400 <<<"$audit")"
 
 code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$wid/stop")"
 gone="$(k -n "$sns" get pod "$wpod" -o name 2>&1)"
-[[ "$code" == 200 && "$gone" == *NotFound* ]]; step "stop: the warm sandbox's pod is deleted" $? "$code $gone"
+[[ "$code" == 200 && "$gone" == *NotFound* ]]; step $? "stop: the warm sandbox's pod is deleted" "$code $gone"
 code="$(curl -s --max-time 180 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$wid/start")"
 # shellcheck disable=SC2016 # the sandbox's shell expands it
 out="$(run "$wid" 'echo "after-start $WARM_CANARY"')"
 ann="$(k -n "$sns" get pod "$wpod" -o jsonpath='{.metadata.annotations.aerolvm\.io/sandbox-id}' 2>&1)"
-[[ "$code" == 200 && "$ann" == "$wid" ]] && grep -q "after-start $canary" <<<"$out"
-step "start: its pod again, under its name, bound to it, env back" $? "$code $ann $out"
+[[ "$code" == 200 && "$ann" == "$wid" ]] && grep -q "after-start $canary" <<<"$out"; step $? "start: its pod again, under its name, bound to it, env back" "$code $ann $out"
 
 echo "== a size the pool has not parked: a miss, then learned"
 small='"cpu":0.25,"memory_mb":128,"disk_gb":1'
 out="$(create '{"image":"'"$image"'",'"$small"'}')"
 mid="$(j "d['id']" <<<"$out" 2>/dev/null)"
-[[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$mid" ]]; step "a size not parked makes its own pod ($mid)" $? "$out"
+[[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$mid" ]]; step $? "a size not parked makes its own pod ($mid)" "$out"
 destroy "$mid" >/dev/null
-wait_parked $((depth * 2)) 180; step "the pool learned that size and parked it" $? "$(parked | tr '\n' ' ')"
+wait_parked $((depth * 2)) 180; step $? "the pool learned that size and parked it" "$(parked | tr '\n' ' ')"
 out="$(create '{"image":"'"$image"'",'"$small"'}')"
 lid="$(j "d['id']" <<<"$out" 2>/dev/null)"
-[[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == aerolvm-park-* ]]; step "the next create of that size is served warm ($lid)" $? "$out"
+[[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == aerolvm-park-* ]]; step $? "the next create of that size is served warm ($lid)" "$out"
 destroy "$lid" >/dev/null
 
 echo "== a worker restart"
@@ -289,10 +287,10 @@ for _ in $(seq 1 120); do
   [[ -z "$left" ]] && break
   sleep 1
 done
-[[ -z "$left" ]]; step "the old sandboxd's parked pods are removed after its restart (restarts $restarts -> $now)" $? "$left"
-wait_parked "$depth" 180; step "the new worker parks its own" $? "$(parked | tr '\n' ' ')"
+[[ -z "$left" ]]; step $? "the old sandboxd's parked pods are removed after its restart (restarts $restarts -> $now)" "$left"
+wait_parked "$depth" 180; step $? "the new worker parks its own" "$(parked | tr '\n' ' ')"
 out="$(run "$wid" 'echo still-here')"
-grep -q still-here <<<"$out"; step "the warm sandbox still answers after the restart" $? "$out"
+grep -q still-here <<<"$out"; step $? "the warm sandbox still answers after the restart" "$out"
 
 echo "== a gateway restart"
 # The gateway restarts: sandboxd syncs it in full, parked pods in it, and
@@ -307,11 +305,11 @@ for _ in $(seq 1 30); do
   grep -q 'code=200' <<<"$out" && break
   sleep 2
 done
-grep -q 'code=200' <<<"$out"; step "after a gateway restart (restarts $gw_before -> $(gw_restarts)) the warm sandbox's rules hold again" $? "$out"
+grep -q 'code=200' <<<"$out"; step $? "after a gateway restart (restarts $gw_before -> $(gw_restarts)) the warm sandbox's rules hold again" "$out"
 
 code="$(destroy "$wid")"
-[[ "$code" == 200 || "$code" == 204 ]]; step "destroy the warm sandbox ($code)" $?
-[[ -z "$(k -n "$sns" get pod "$wpod" -o name 2>/dev/null)" ]]; step "its pod is gone" $?
+[[ "$code" == 200 || "$code" == 204 ]]; step $? "destroy the warm sandbox ($code)"
+[[ -z "$(k -n "$sns" get pod "$wpod" -o name 2>/dev/null)" ]]; step $? "its pod is gone"
 claimed=""
 
 echo "== a parked pod Kubernetes removes"
@@ -327,12 +325,12 @@ out="$(create '{"image":"'"$image"'"}')"
 did="$(j "d['id']" <<<"$out" 2>/dev/null)"
 dpod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)"
 if [[ "$depth" -ge 2 ]]; then
-  [[ "$dpod" == aerolvm-park-* && "$dpod" != "$gone" ]]; step "a parked pod deleted by hand: the next create is served from another ($dpod)" $? "$out"
+  [[ "$dpod" == aerolvm-park-* && "$dpod" != "$gone" ]]; step $? "a parked pod deleted by hand: the next create is served from another ($dpod)" "$out"
 else
-  [[ -n "$did" && "$dpod" == "$did" ]]; step "a parked pod deleted by hand, none other parked: the next create makes its own pod ($dpod)" $? "$out"
+  [[ -n "$did" && "$dpod" == "$did" ]]; step $? "a parked pod deleted by hand, none other parked: the next create makes its own pod ($dpod)" "$out"
 fi
 destroy "$did" >/dev/null
-wait_parked "$depth" 180; step "the pool parks again after the removed pod" $? "$(parked | tr '\n' ' ')"
+wait_parked "$depth" 180; step $? "the pool parks again after the removed pod" "$(parked | tr '\n' ' ')"
 
 echo "== latency: $n warm creates against $n cold"
 warm=() cold=()
@@ -357,23 +355,22 @@ done
 stats() { python3 -c 'import sys,statistics as s; v=sorted(int(x) for x in sys.argv[1:]); q=lambda p: v[min(len(v)-1,int(round(p*(len(v)-1))))]; print(f"n={len(v)} p50={q(0.5)} p90={q(0.9)} min={v[0]} max={v[-1]} ms")' "$@"; }
 echo "  warm: $(stats "${warm[@]}")   [${warm[*]}]"
 echo "  cold: $(stats "${cold[@]}")   [${cold[*]}]"
-[[ "${#warm[@]}" == "$n" && "${#cold[@]}" == "$n" ]]; step "every warm create was served warm, every cold one made its own pod" $? "warm ${#warm[@]}, cold ${#cold[@]}"
+[[ "${#warm[@]}" == "$n" && "${#cold[@]}" == "$n" ]]; step $? "every warm create was served warm, every cold one made its own pod" "warm ${#warm[@]}, cold ${#cold[@]}"
 wp50="$(python3 -c 'import sys,statistics; print(int(statistics.median(int(x) for x in sys.argv[1:])))' "${warm[@]}")"
 cp50="$(python3 -c 'import sys,statistics; print(int(statistics.median(int(x) for x in sys.argv[1:])))' "${cold[@]}")"
-[[ "$wp50" -lt "$cp50" ]]; step "warm create p50 ${wp50} ms against cold ${cp50} ms" $?
+[[ "$wp50" -lt "$cp50" ]]; step $? "warm create p50 ${wp50} ms against cold ${cp50} ms"
 
 if [[ "${AEROL_PODMODE_KEEP:-}" != 1 ]]; then
   kill "$pf" 2>/dev/null; pf=""
   worker_log
-  h uninstall "$release" -n "$ns" --wait >/dev/null
-  step "helm uninstall" $?
+  h uninstall "$release" -n "$ns" --wait >/dev/null; step $? "helm uninstall"
   left=""
   for _ in $(seq 1 60); do
     left="$(k -n "$sns" get pods -o name 2>/dev/null)"
     [[ -z "$left" ]] && break
     sleep 2
   done
-  [[ -z "$left" ]]; step "no sandbox pods left" $? "$left"
+  [[ -z "$left" ]]; step $? "no sandbox pods left" "$left"
 fi
 rm -f "$hdrs"
 exit "$failed"

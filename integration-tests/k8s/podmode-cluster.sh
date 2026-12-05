@@ -79,7 +79,7 @@
 # Auto Mode the runtime is gvisor, which the m4 kit maps to the
 # isolated-sandbox RuntimeClass.
 # shellcheck disable=SC2319
-# No errexit: each check is "[[ test ]]; step name $?", and under bash 5 a
+# No errexit: each check is "[[ test ]]; step $? name", and under bash 5 a
 # failed [[ ]] would end the script before step could print FAIL.
 set -uo pipefail
 cluster="${AEROL_KIND_CLUSTER:-aerolvm-podcluster}"
@@ -140,12 +140,16 @@ fi
 k() { kubectl --kubeconfig "$kc" --context "$ctx" "$@"; }
 now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 failed=0
-step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; failed=1; fi; }
+# step <exit code> <name> [why]: as podmode.sh's. The exit code comes
+# first, and each check is "<check>; step $? <name> <why>" on one line:
+# $? is read before a $(...) in the name or the reason runs, and nothing
+# else runs between the check and the read (TestStepReadsItsChecksStatus).
+step() { if [[ "$1" == 0 ]]; then echo "PASS $2"; else echo "FAIL $2: ${3:-}"; failed=1; fi; }
 # skip <check> <why>: a check that needed what an earlier FAIL did not give.
 # A SKIP with no FAIL before it is a FAIL itself: a check that could not
 # run must never leave the run green (review of #1612: one empty read made
 # drain a SKIP, and the run passed).
-skip() { if [[ "$failed" == 0 ]]; then step "$1" 1 "it could not run ($2), and no step before it failed"; else echo "SKIP $1: $2"; fi; }
+skip() { if [[ "$failed" == 0 ]]; then step 1 "$1" "it could not run ($2), and no step before it failed"; else echo "SKIP $1: $2"; fi; }
 # not_proven <check> <why>: it ran, and could not show what it is for here.
 not_proven() { echo "NOT PROVEN $1: $2"; }
 # mask: stdin to stdout, each 12-digit number (the form of an AWS account
@@ -191,7 +195,7 @@ for _ in $(seq 1 60); do
   [[ "$phase" == Ready ]] && break
   sleep 5
 done
-[[ "$phase" == Ready ]]; step "the AerolCluster is Ready" $? "$phase"
+[[ "$phase" == Ready ]]; step $? "the AerolCluster is Ready" "$phase"
 # serving_workers prints "name zone pod-ip" for each Serving worker.
 serving_workers() {
   k -n "$ns" get aerolnodes -o json | python3 -c '
@@ -204,23 +208,23 @@ for n in json.load(sys.stdin)["items"]:
 }
 workers="$(serving_workers)"
 zones="$(awk '{print $2}' <<<"$workers" | sort -u | wc -l | tr -d ' ')"
-[[ "$(wc -l <<<"$workers" | tr -d ' ')" -ge 2 && "$zones" -ge 2 ]]; step "two or more workers Serving, in $zones zones" $? "$workers"
+[[ "$(wc -l <<<"$workers" | tr -d ' ')" -ge 2 && "$zones" -ge 2 ]]; step $? "two or more workers Serving, in $zones zones" "$workers"
 bad=""
 while read -r name _ _; do
   cs="$(k -n "$wns" get pod "$name" -o jsonpath='{.spec.containers[*].name}')"
   [[ "$cs" == "agent egress" ]] || bad="$bad $name:[$cs]"
 done <<<"$workers"
-[[ -z "$bad" ]]; step "each worker pod is a pod-mode worker: sandboxd and its egress gateway, no runtime container" $? "$bad"
+[[ -z "$bad" ]]; step $? "each worker pod is a pod-mode worker: sandboxd and its egress gateway, no runtime container" "$bad"
 bad=""
 while read -r name _ _; do
   line="$(k -n "$wns" logs "$name" -c agent 2>/dev/null | grep -m1 'pod mode: capacity is what the worker may place')"
   [[ "$line" == *"$quota"* ]] || bad="$bad $name:[${line:-no capacity line}]"
 done <<<"$workers"
-[[ -z "$bad" ]]; step "each worker reports its pool's quota as its capacity, machine floors off ($quota)" $? "$bad"
+[[ -z "$bad" ]]; step $? "each worker reports its pool's quota as its capacity, machine floors off ($quota)" "$bad"
 enforce="$(k get namespace "$wns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')"
-[[ "$enforce" == restricted ]]; step "the worker namespace enforces Pod Security restricted" $? "$enforce"
+[[ "$enforce" == restricted ]]; step $? "the worker namespace enforces Pod Security restricted" "$enforce"
 ca="$(k -n "$sns" get configmap aerolvm-worker-ca -o jsonpath='{.data.ca\.crt}' 2>/dev/null)"
-grep -q "BEGIN CERTIFICATE" <<<"$ca"; step "the operator published the cell's CA in the sandbox namespace" $? "no aerolvm-worker-ca"
+grep -q "BEGIN CERTIFICATE" <<<"$ca"; step $? "the operator published the cell's CA in the sandbox namespace" "no aerolvm-worker-ca"
 
 echo "== the API"
 k -n "$ns" port-forward svc/aerolvm-gateway "$port:21212" >/dev/null 2>&1 &
@@ -304,11 +308,11 @@ import json, sys
 s = json.load(sys.stdin)["spec"]
 env = {e["name"]: e.get("value") for c in s["containers"] for e in c.get("env", [])}
 print(s.get("dnsConfig", {}).get("nameservers"), env.get("SB_POD_EGRESS_PROXY"))')"
-  [[ "$out" == "['$wip'] http://$wip:15080" ]]; step "$what: the pod's DNS server and proxy are its own worker's gateway ($wip)" $? "$out"
+  [[ "$out" == "['$wip'] http://$wip:15080" ]]; step $? "$what: the pod's DNS server and proxy are its own worker's gateway ($wip)" "$out"
   out="$(run "$id" "curl -sS -m 20 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
-  grep -q 'code=200' <<<"$out"; step "$what: an allowed host answers through the gateway" $? "$out"
+  grep -q 'code=200' <<<"$out"; step $? "$what: an allowed host answers through the gateway" "$out"
   out="$(run "$id" "curl -sS -m 20 -o /dev/null https://$blocked_host/ 2>&1; echo rc=\$?")"
-  grep -q '403' <<<"$out"; step "$what: a host the rules do not allow is refused (403)" $? "$out"
+  grep -q '403' <<<"$out"; step $? "$what: a host the rules do not allow is refused (403)" "$out"
 }
 rules='"network_allow_out":["'"$allowed_host"'"]'
 body() { echo '{"image":"'"$image"'","runtime":"'"$runtime"'","cpu":'"$cpu"',"memory_mb":'"$memory_mb"',"container_command":["sleep","36000"],'"$rules$1"'}'; }
@@ -322,21 +326,21 @@ body() { echo '{"image":"'"$image"'","runtime":"'"$runtime"'","cpu":'"$cpu"',"me
 gateway_step() {
   local name="$1" zone="$2" wip="$3" pod owner aff node_zone
   if ! create "$(body ',"placement":{"zone":"'"$zone"'"}')"; then
-    step "a sandbox placed in $zone runs on worker $name" 1 "the create gave no sandbox: $why"
+    step 1 "a sandbox placed in $zone runs on worker $name" "the create gave no sandbox: $why"
     skip "worker $name: its pod's zone and its gateway" "no sandbox on it"
     return 0
   fi
   read -r pod owner _ _ <<<"$(pod_of_wait "$id")"
   if [[ -z "$pod" ]]; then
-    step "a sandbox placed in $zone runs on worker $name ($id)" 1 "no pod of the sandbox in $sns"
+    step 1 "a sandbox placed in $zone runs on worker $name ($id)" "no pod of the sandbox in $sns"
     skip "worker $name: its pod's zone and its gateway" "no pod to check"
     return 0
   fi
   if [[ -z "$first_id" ]]; then first_id="$id" first_ip="$wip"; fi
-  [[ "$owner" == "$name" ]]; step "a sandbox placed in $zone runs on worker $name ($id)" $? "$out / owner $owner"
+  [[ "$owner" == "$name" ]]; step $? "a sandbox placed in $zone runs on worker $name ($id)" "$out / owner $owner"
   aff="$(k -n "$sns" get pod "$pod" -o jsonpath='{.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]}')"
   node_zone="$(k get node "$(k -n "$sns" get pod "$pod" -o jsonpath='{.spec.nodeName}')" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')"
-  [[ "$aff" == "$zone" && "$node_zone" == "$zone" ]]; step "its pod is pinned to and runs in its worker's zone ($aff, on a $node_zone machine)" $? "$aff $node_zone"
+  [[ "$aff" == "$zone" && "$node_zone" == "$zone" ]]; step $? "its pod is pinned to and runs in its worker's zone ($aff, on a $node_zone machine)" "$aff $node_zone"
   egress_check "$id" "$wip" "worker $name"
 }
 
@@ -355,9 +359,8 @@ curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
 # workers. A second worker with no address is a FAIL here: nothing above
 # failed for it.
 #
-# curl's exit is read before each check: a $(...) in step's text runs
-# after the check, and step would read its exit (0), not the check's, so
-# the step would always pass.
+# curl's exit (crc) is read before each check, for the check and for the
+# step's text.
 cross_worker_step() {
   local other_ip out crc
   other_ip="$(awk -v f="$first_ip" '$3 != f {print $3; exit}' <<<"$workers")"
@@ -366,18 +369,16 @@ cross_worker_step() {
   elif [[ "$(grep -c . <<<"$workers")" -lt 2 ]]; then
     skip "a sandbox reaches its own worker's proxy, and no other worker's" "no second worker (above)"
   elif [[ -z "$other_ip" ]]; then
-    step "a sandbox reaches its own worker's proxy, and no other worker's" 1 "no other worker has a pod address: $(tr '\n' ';' <<<"$workers")"
+    step 1 "a sandbox reaches its own worker's proxy, and no other worker's" "no other worker has a pod address: $(tr '\n' ';' <<<"$workers")"
   else
     out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
-    grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
+    grep -q 'code=200' <<<"$out"; step $? "a sandbox reaches its own worker's proxy by address ($first_ip)" "$out"
     out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
     crc="$(curl_rc "$out")"
-    [[ "$crc" == 28 && "$out" != *"code=200"* ]]
-    step "the same sandbox cannot reach another worker's proxy ($other_ip; curl $crc)" $? "$out"
+    [[ "$crc" == 28 && "$out" != *"code=200"* ]]; step $? "the same sandbox cannot reach another worker's proxy ($other_ip; curl $crc)" "$out"
     out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
     crc="$(curl_rc "$out")"
-    [[ "$crc" == 28 ]]
-    step "nor another worker's DNS port ($other_ip:53, TCP; curl $crc)" $? "$out"
+    [[ "$crc" == 28 ]]; step $? "nor another worker's DNS port ($other_ip:53, TCP; curl $crc)" "$out"
   fi
   return 0
 }
@@ -436,7 +437,7 @@ pod_answer() {
 old_pod_gone_step() {
   local old_state
   old_state="$(pod_answer "$1" "$2")"
-  [[ "$old_state" == gone ]]; step "the old pod (by UID) is gone before the new one runs" $? "the old pod: $old_state"
+  [[ "$old_state" == gone ]]; step $? "the old pod (by UID) is gone before the new one runs" "the old pod: $old_state"
 }
 # sweep_step: once worker wa has left the cluster (its AerolNode is gone),
 # its unfenced sandbox's pod (upod, by UID uuid) is deleted. Only the
@@ -450,7 +451,7 @@ sweep_step() {
     if [[ "$ust" == gone ]]; then swept=0; break; fi
     sleep 2
   done
-  step "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "$swept" "the pod: ${ust:-not read}; $(k -n "$sns" get pod "$upod" -o wide 2>&1 | mask | tail -1)"
+  step "$swept" "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "the pod: ${ust:-not read}; $(k -n "$sns" get pod "$upod" -o wide 2>&1 | mask | tail -1)"
 }
 # who_deleted <pod> <lost worker>: who asked for the old pod's delete, from
 # the logs of the last 15 minutes: a worker taking the sandbox over (kubepod
@@ -491,18 +492,18 @@ lease_verdict() {
   [[ -n "$gone" ]] && after="gone"
   [[ -n "$ended" ]] && after="exit $ended"
   if [[ -n "$owners" && "$owners" != 0 ]]; then
-    step "the fenced sandbox's old pod has no owner, so no garbage collector removes it" 1 "$owners ownerReferences"
+    step 1 "the fenced sandbox's old pod has no owner, so no garbage collector removes it" "$owners ownerReferences"
   fi
   if [[ "$ended" == "75 aerolvm:"* ]]; then
-    step "$name, $s s after its worker went (exit $ended; $seen)" 0
+    step 0 "$name, $s s after its worker went (exit $ended; $seen)"
   elif [[ -n "$del" ]]; then
     not_proven "$name" "it was deleted first, $del s after its worker went (asked by ${who:-no log line names it}), then $after; $seen"
   elif [[ -n "$gone" && -z "$ended" ]]; then
     not_proven "$name" "it was removed at once, gone $gone s after its worker went, never seen being deleted or ending (asked by ${who:-no log line names it}); $seen"
   elif [[ -n "$ended" ]]; then
-    step "$name, $s s after its worker went" 1 "it ended another way: exit $ended; $seen"
+    step 1 "$name, $s s after its worker went" "it ended another way: exit $ended; $seen"
   else
-    step "$name, $s s after its worker went" 1 "it did not end; $seen"
+    step 1 "$name, $s s after its worker went" "it did not end; $seen"
   fi
 }
 
@@ -555,7 +556,7 @@ drain_step() {
   done
   read -r fpod fowner fuid _ <<<"$(pod_of_wait "$fid")"
   if [[ -z "$fowner" ]]; then
-    step "drain: the fenced sandbox moves, and its rules hold" 1 "no pod of it on a worker after the failover (pod ${fpod:-none}): reads failed, or the pod went away"
+    step 1 "drain: the fenced sandbox moves, and its rules hold" "no pod of it on a worker after the failover (pod ${fpod:-none}): reads failed, or the pod went away"
     return 0
   fi
   k -n "$ns" annotate aerolnode "$fowner" aerolvm.io/decommission=true --overwrite >/dev/null
@@ -574,11 +575,9 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
     [[ "$n" -gt 1 ]] && overlap=1
     sleep 2
   done
-  # The time is read before the check: a $(...) in step's text would run
-  # after it, and step would read that command's exit, not the check's.
+  # The time, for the step's text, read once before the check.
   t_moved=$(( ($(now_ms) - t_drain) / 1000 ))
-  [[ -n "$moved_uid" && "$moved_owner" != "$fowner" && "$overlap" == 0 ]]
-  step "drain: worker $fowner's fenced sandbox moves to $moved_owner, $t_moved s after the decommission, never beside its old pod" $? "owner $moved_owner overlap $overlap"
+  [[ -n "$moved_uid" && "$moved_owner" != "$fowner" && "$overlap" == 0 ]]; step $? "drain: worker $fowner's fenced sandbox moves to $moved_owner, $t_moved s after the decommission, never beside its old pod" "owner $moved_owner overlap $overlap"
   if [[ -n "$moved_uid" ]]; then
     mip="$(k -n "$wns" get pod "$moved_owner" -o jsonpath='{.status.podIP}')"
     for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
@@ -591,11 +590,11 @@ echo "== failover behind the fence (plan D17)"
 read -r wa za _ <<<"$(head -1 <<<"$workers")"
 fid="" fpod="" new_owner="" new_uid="" upod="" uuid="" moved_owner=""
 if ! create "$(body ',"placement":{"zone":"'"$za"'"},"failover":{"policy":"recreate"}')"; then
-  step "a failover.policy=recreate sandbox on worker $wa" 1 "the create gave no sandbox: $why"
+  step 1 "a failover.policy=recreate sandbox on worker $wa" "the create gave no sandbox: $why"
 else
   fid="$id"
   read -r fpod fowner fuid _ <<<"$(pod_of_wait "$fid")"
-  [[ -n "$fpod" && "$fowner" == "$wa" ]]; step "a failover.policy=recreate sandbox on worker $wa ($fid)" $? "$out / owner $fowner"
+  [[ -n "$fpod" && "$fowner" == "$wa" ]]; step $? "a failover.policy=recreate sandbox on worker $wa ($fid)" "$out / owner $fowner"
 fi
 if [[ -z "$fpod" ]]; then
   skip "failover behind the fence, a lost worker's leftovers, drain" "no fenced sandbox pod"
@@ -604,15 +603,15 @@ else
 import json, sys
 s = json.load(sys.stdin)["spec"]
 print({e["name"]: e.get("value") for c in s["containers"] for e in c.get("env", [])}.get("SB_POD_LEASE_MS", ""))')"
-  [[ -n "$lease" ]]; step "its pod holds a lease (SB_POD_LEASE_MS=$lease)" $? "no lease"
+  [[ -n "$lease" ]]; step $? "its pod holds a lease (SB_POD_LEASE_MS=$lease)" "no lease"
   # The fence's placement rule says only where it was made: a recreate goes
   # wherever there is room. An unfenced sandbox beside it stays with A.
   if ! create "$(body ',"placement":{"zone":"'"$za"'"}')"; then
-    step "an unfenced sandbox beside it on $wa" 1 "the create gave no sandbox: $why"
+    step 1 "an unfenced sandbox beside it on $wa" "the create gave no sandbox: $why"
   else
     uid_sb="$id"
     read -r upod uowner uuid _ <<<"$(pod_of_wait "$uid_sb")"
-    [[ "$uowner" == "$wa" ]]; step "an unfenced sandbox beside it on $wa ($uid_sb)" $? "$out / owner $uowner"
+    [[ "$uowner" == "$wa" ]]; step $? "an unfenced sandbox beside it on $wa ($uid_sb)" "$out / owner $uowner"
   fi
   run "$fid" 'echo before > /tmp/marker' >/dev/null
 
@@ -652,8 +651,7 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
     sleep 2
   done
   t_new=$(now_ms)
-  [[ -n "$new_uid" && "$new_owner" != "$wa" && "$overlap" == 0 ]]
-  step "the sandbox is recreated on worker $new_owner, $(( (t_new - t_lost) / 1000 )) s after $wa went, never beside its old pod" $? "owner $new_owner uid $new_uid overlap $overlap"
+  [[ -n "$new_uid" && "$new_owner" != "$wa" && "$overlap" == 0 ]]; step $? "the sandbox is recreated on worker $new_owner, $(( (t_new - t_lost) / 1000 )) s after $wa went, never beside its old pod" "owner $new_owner uid $new_uid overlap $overlap"
   old_pod_gone_step "$fpod" "$fuid"
   if [[ -z "$new_uid" ]]; then
     skip "after the failover: the recreated sandbox's gateway and files" "no new pod"
@@ -662,7 +660,7 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
     for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
     egress_check "$fid" "$nip" "after the failover, on $new_owner"
     out="$(run "$fid" 'cat /tmp/marker 2>&1 || echo NOFILE')"
-    grep -q NOFILE <<<"$out"; step "the recreated sandbox is a new copy (a pod's files do not move)" $? "$out"
+    grep -q NOFILE <<<"$out"; step $? "the recreated sandbox is a new copy (a pod's files do not move)" "$out"
   fi
 
   echo "== a lost worker's leftovers"
@@ -701,14 +699,14 @@ policies_in_force() {
 cut_verdict() {
   local seen="$1" s="$2" policy="$3" reads="$4" what="the cut-off worker $pw is seen as not serving"
   if [[ -n "$seen" && "$seen" != Serving ]]; then
-    step "$what ($seen), $s s after the cut" 0
+    step 0 "$what ($seen), $s s after the cut"
     return 0
   fi
   if [[ "$eks" == 1 && "$seen" == Serving ]]; then
     not_proven "$what" "on EKS it was Serving at every read that worked ($reads), over $s s after the deny-all policy ($policy): the policy holds for new connections only, the gossip flows open before it went on, and the chart's worker-ingress policy still lets its peers in, so it was never cut off"
     not_proven "90 s cut off: its sandbox pod is still there" "the worker was never seen cut off, so whether a cut-off worker's pods are kept was not tested"
   else
-    step "$what, $s s after the cut" 1 "${seen:-no state read}; $reads; policy: $policy"
+    step 1 "$what, $s s after the cut" "${seen:-no state read}; $reads; policy: $policy"
     skip "90 s cut off: its sandbox pod is still there" "the worker was never seen cut off"
   fi
   return 1
@@ -751,13 +749,13 @@ watch_cut() {
 read -r pw pz _ <<<"$(serving_workers | grep -v "^$moved_owner " | head -1)"
 puid=""
 if [[ -z "$pw" ]]; then
-  step "an unfenced sandbox on a worker to cut off" 1 "no Serving worker but $moved_owner"
+  step 1 "an unfenced sandbox on a worker to cut off" "no Serving worker but $moved_owner"
 elif ! create "$(body ',"placement":{"zone":"'"$pz"'"}')"; then
-  step "an unfenced sandbox on worker $pw" 1 "the create gave no sandbox: $why"
+  step 1 "an unfenced sandbox on worker $pw" "the create gave no sandbox: $why"
 else
   pid="$id"
   read -r _ powner puid _ <<<"$(pod_of_wait "$pid")"
-  [[ -n "$puid" && "$powner" == "$pw" ]]; step "an unfenced sandbox on worker $pw ($pid)" $? "$out / owner $powner"
+  [[ -n "$puid" && "$powner" == "$pw" ]]; step $? "an unfenced sandbox on worker $pw ($pid)" "$out / owner $powner"
 fi
 if [[ -z "$puid" ]]; then
   skip "a cut-off worker is not swept" "no sandbox pod on a worker to cut off"
@@ -781,8 +779,7 @@ EOF
     while (( $(now_ms) - t_seen < 90000 )); do sleep 5; done
     state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
     read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
-    [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]
-    step "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" $? "state $state uid ${uid_now:-gone}"
+    [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]; step $? "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" "state $state uid ${uid_now:-gone}"
   fi
   k -n "$wns" delete networkpolicy "$partition" >/dev/null
 fi
