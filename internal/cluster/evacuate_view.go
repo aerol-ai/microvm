@@ -53,9 +53,8 @@ type pickedLoad struct {
 	runtimes map[string]int
 }
 
-// newEvacuateView reads the fleet for one pass's picks, in the order a
-// pick read it (selectRecreationTargetWhere): the members before the
-// pending load, as pendingLoadByNode asks.
+// newEvacuateView reads the fleet for one pass's picks: the FSM's
+// reservations, then a copy of the unreported load, then the members.
 //
 // The unreported load is copied, not looked up live. A peer's heartbeat
 // stored during the picks clears that peer's entries in the tracker, while
@@ -64,15 +63,29 @@ type pickedLoad struct {
 // pick could send a second sandbox to a worker with room for one. A
 // recreate move releases the source before the target admits it (moveOne),
 // so the target's refusal sent the sandbox to handBackRefusedPlacement,
-// which re-places it or, with no room anywhere, orphans it. Copied after
-// the members, the gap is only the time between the two reads, as for one
-// create's decision. A promote during the picks is still counted once: in
-// the view's reservations, read before the copy.
+// which re-places it or, with no room anywhere, orphans it.
+//
+// The order is the opposite of the one pendingLoadByNode asks of a create
+// (members first), so that a change between two reads counts a sandbox
+// twice, never zero times. A heartbeat stored after the copy shows load
+// the copy still has. A promote after the reservations are read is in
+// them, and in the copy too when it came before the copy. Counted twice, a
+// sandbox may hold a pick back for one pass; counted nowhere, a second
+// sandbox went to a full worker. With the members read first, a heartbeat
+// stored before the copy wiped load the view's older member did not show;
+// with the copy taken first, a promote between the copy and the
+// reservations was in neither. Reading the members re-reads this server's
+// own admitter, which shows promotes here that the copy also holds.
+// EvacuateNode re-read it at the start of the pass (heartbeatCapacity of
+// the source), so only promotes here since then count twice.
 func (c *Cluster) newEvacuateView() *evacuateView {
 	v := &evacuateView{drained: c.fsm.drainedNodesSnapshot(), denied: c.fsm.deniedNodeSet()}
-	v.members = c.membersWithCapacity()
 	v.pending = c.pendingLoadByNode(time.Now().Unix())
 	v.pending.unreported = v.pending.unreported.frozen()
+	if c.evacuateViewReadHook != nil {
+		c.evacuateViewReadHook()
+	}
+	v.members = c.membersWithCapacity()
 	return v
 }
 

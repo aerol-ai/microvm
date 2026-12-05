@@ -612,3 +612,104 @@ func TestEvacuateNodeFreshCheckAfterTheView(t *testing.T) {
 		t.Fatal("noTargetError is not ErrNoReassignTarget")
 	}
 }
+
+// A change that lands between the view's reads must count a sandbox at
+// least once. wkr-b has room for one 2-CPU sandbox and sb-2 must move.
+// "a heartbeat": sb-1 went to wkr-b in pass 1 (unreported), and wkr-b's
+// heartbeat that shows it is stored between the reads. "a promote": sb-x's
+// reservation on wkr-b is promoted between the reads, so its load leaves
+// the FSM's reservations for the unreported load. Either way wkr-b is full.
+func TestEvacuateViewCountsAChangeBetweenItsReads(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 2, MemoryMB: 128}
+	apply := func(t *testing.T, c *Cluster, cmd command) {
+		t.Helper()
+		raw, err := encodeCommand(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fut := c.raft.raft.Apply(raw, 2*time.Second)
+		if err := fut.Error(); err != nil {
+			t.Fatal(err)
+		}
+		if err, ok := fut.Response().(error); ok && err != nil {
+			t.Fatalf("op %v: %v", cmd.Op, err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, c *Cluster) func()
+		ids   []string
+	}{
+		{"a heartbeat", func(t *testing.T, c *Cluster) func() {
+			res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{Max: 1})
+			if err != nil || strings.Join(res.Moved, ",") != "sb-1" {
+				t.Fatalf("first pass = %+v %v", res, err)
+			}
+			b, _ := c.gossip.lookupMember("wkr-b")
+			snap := c.heartbeatCapacity(b)
+			snap.ReservedCPU += 2 // wkr-b's next heartbeat shows sb-1
+			mark := c.capacityLeases.unreportedMark()
+			return func() { c.capacityLeases.setReported("wkr-b", snap, time.Now(), mark) }
+		}, []string{"sb-1", "sb-2"}},
+		{"a promote", func(t *testing.T, c *Cluster) func() {
+			apply(t, c, command{Op: opReserve, SandboxID: "sb-x", OwnerNodeID: "wkr-b", OwnerAPIURL: "http://wkr-b", Spec: spec, IncarnationID: "inc-x", ExpiresUnix: time.Now().Unix() + 120})
+			return func() {
+				apply(t, c, command{Op: opPlace, SandboxID: "sb-x", OwnerNodeID: "wkr-b", OwnerAPIURL: "http://wkr-b", Spec: spec, IncarnationID: "inc-x", ExpectedIncarnationID: "inc-x"})
+			}
+		}, []string{"sb-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, cleanup := evacuateLoadRig(t, "ldr-reads", 2, map[string]int{"wkr-b": 1}, tc.ids...)
+			defer cleanup()
+			c.evacuateViewReadHook = tc.setup(t, c)
+			defer func() { c.evacuateViewReadHook = nil }()
+			res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Moved) != 0 || res.Failed["sb-2"] != "not moved: no worker can take it now" {
+				t.Fatalf("moved %v, failed %v; want sb-2 not moved (wkr-b is full)", res.Moved, res.Failed)
+			}
+		})
+	}
+}
+
+// Counted twice is the safe side, and it costs one pass. wkr-b has room for
+// two; sb-1 went there in pass 1, and wkr-b's heartbeat that shows it is
+// stored between pass 2's reads: after the copy, which still has sb-1, and
+// before the members, whose heartbeat now shows it too. So pass 2 sees
+// wkr-b full and holds sb-2 back, and pass 3, with sb-1 counted once,
+// moves it.
+func TestEvacuateViewCountedTwiceHoldsBackOnePass(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, _, cleanup := evacuateLoadRig(t, "ldr-twice", 2, map[string]int{"wkr-b": 2}, "sb-1", "sb-2")
+	defer cleanup()
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{Max: 1})
+	if err != nil || strings.Join(res.Moved, ",") != "sb-1" {
+		t.Fatalf("first pass = %+v %v", res, err)
+	}
+	b, _ := c.gossip.lookupMember("wkr-b")
+	snap := c.heartbeatCapacity(b)
+	snap.ReservedCPU += 2
+	mark := c.capacityLeases.unreportedMark()
+	c.evacuateViewReadHook = func() { c.capacityLeases.setReported("wkr-b", snap, time.Now(), mark) }
+	res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	c.evacuateViewReadHook = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Moved) != 0 || res.Failed["sb-2"] != "not moved: no worker can take it now" {
+		t.Fatalf("second pass moved %v, failed %v; want sb-2 held back (sb-1 counted twice)", res.Moved, res.Failed)
+	}
+	if res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{}); err != nil || strings.Join(res.Moved, ",") != "sb-2" {
+		t.Fatalf("third pass = %+v %v; want sb-2 moved", res, err)
+	}
+	if got := owners(t, c, "sb-1", "sb-2"); got != "sb-1=wkr-b,sb-2=wkr-b" {
+		t.Fatalf("owners %s", got)
+	}
+}

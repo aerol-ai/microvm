@@ -207,6 +207,10 @@ type Cluster struct {
 	// a heartbeat between the two. Set only before a pass starts; always
 	// nil in production.
 	evacuateViewHook func()
+	// evacuateViewReadHook runs between newEvacuateView's reads: after the
+	// unreported load is copied, before the members are read. Always nil in
+	// production.
+	evacuateViewReadHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
 
