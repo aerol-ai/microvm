@@ -1,12 +1,14 @@
 package safety
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -176,30 +178,39 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 // test), with the policies in force, and failed stays 0. The FAIL of a
 // ClusterNetworkPolicy cut also says what EKS's controller made of it
 // (cut_endpoints, here a stub that fails: a note never changes the
-// verdict); no other line reads it.
+// verdict); no other line reads it. With a fenced sandbox on the worker
+// (cfuid), its lease check follows the sweep check's lead: NOT PROVEN, or
+// a SKIP, never a line where there is no fenced sandbox.
 func TestPodmodeClusterCutVerdict(t *testing.T) {
-	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 eks="$STUB_EKS" cut_by="$STUB_CUT"
-cut_endpoints() { echo cut_endpoints >> "$OUT/calls"; echo "endpoints: podcluster-partition-x7k2p: pods aerolvm-general-zlpf2, 1 ingress, 2 egress"; return 1; }`, []string{"cut_verdict"},
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 eks="$STUB_EKS" cut_by="$STUB_CUT" cfuid="$STUB_CFUID"
+cut_endpoints() { echo cut_endpoints >> "$OUT/calls"; echo "endpoints: podcluster-partition-x7k2p: pods aerolvm-general-zlpf2, 1 ingress, 2 egress"; return 1; }`, []string{"cut_verdict", "cut_lease_name"},
 		`cut_verdict "$STUB_SEEN" 196 "aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];" "1 of 60 reads of its state worked"; echo "rc=$? failed=$failed"`)
 	const endpoints = "; endpoints: podcluster-partition-x7k2p: pods aerolvm-general-zlpf2, 1 ingress, 2 egress\n"
+	const lease = "the fenced sandbox's pod on cut-off worker aerolvm-general-zlpf2 ends by its lease"
 	for _, c := range []struct {
-		name, eks, cut, seen string
-		notProven, endpoints bool
-		want                 []string
+		name, eks, cut, seen, cfuid string
+		notProven, endpoints        bool
+		want                        []string
 	}{
-		{"seen cut off", "1", "ClusterNetworkPolicy", "Suspect", false, false, []string{"PASS the cut-off worker aerolvm-general-zlpf2 is seen as not serving (Suspect), 196 s after the cut", "rc=0 failed=0"}},
-		{"EKS, no cluster policy, kept it", "1", "NetworkPolicy", "Serving", true, false, []string{
+		{"seen cut off", "1", "ClusterNetworkPolicy", "Suspect", "", false, false, []string{"PASS the cut-off worker aerolvm-general-zlpf2 is seen as not serving (Suspect), 196 s after the cut", "rc=0 failed=0"}},
+		{"seen cut off, with a fenced sandbox", "1", "ClusterNetworkPolicy", "Joining", "u-cf", false, false, []string{"PASS the cut-off worker aerolvm-general-zlpf2 is seen as not serving (Joining), 196 s after the cut\nrc=0 failed=0\n"}},
+		{"EKS, no cluster policy, kept it", "1", "NetworkPolicy", "Serving", "", true, false, []string{
 			"NOT PROVEN the cut-off worker aerolvm-general-zlpf2 is seen as not serving: on EKS it was Serving at every read that worked (1 of 60 reads of its state worked), over 196 s after the deny-all policy (aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];): this cluster has no ClusterNetworkPolicy",
 			"NOT PROVEN 90 s cut off: its sandbox pod is still there: the worker was never seen cut off", "rc=1 failed=0"}},
-		{"EKS, cluster policy, kept it", "1", "ClusterNetworkPolicy", "Serving", false, true, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy: aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];" + endpoints,
+		{"EKS, no cluster policy, kept it, with a fenced sandbox", "1", "NetworkPolicy", "Serving", "u-cf", true, false, []string{
+			"NOT PROVEN " + lease + ": the worker was never seen cut off, so whether a cut-off worker's fenced pod ends by its lease was not tested\nNOT PROVEN 90 s cut off:",
+			"rc=1 failed=0"}},
+		{"EKS, cluster policy, kept it", "1", "ClusterNetworkPolicy", "Serving", "", false, true, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy: aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];" + endpoints,
 			"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off", "rc=1 failed=1"}},
-		{"kind kept it", "0", "NetworkPolicy", "Serving", false, false, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy: aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];\n",
+		{"EKS, cluster policy, kept it, with a fenced sandbox", "1", "ClusterNetworkPolicy", "Serving", "u-cf", false, true, []string{endpoints +
+			"SKIP " + lease + ": the worker was never seen cut off\nSKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off\nrc=1 failed=1\n"}},
+		{"kind kept it", "0", "NetworkPolicy", "Serving", "", false, false, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy: aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];\n",
 			"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off", "rc=1 failed=1"}},
-		{"no state read", "1", "ClusterNetworkPolicy", "", false, true, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: no state read; 1 of 60 reads of its state worked; policy: aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];" + endpoints, "rc=1 failed=1"}},
+		{"no state read", "1", "ClusterNetworkPolicy", "", "", false, true, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: no state read; 1 of 60 reads of its state worked; policy: aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];" + endpoints, "rc=1 failed=1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_EKS="+c.eks, "STUB_CUT="+c.cut, "STUB_SEEN="+c.seen)
+			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_EKS="+c.eks, "STUB_CUT="+c.cut, "STUB_SEEN="+c.seen, "STUB_CFUID="+c.cfuid)
 			for _, w := range c.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("lacks %q:\n%s", w, got)
@@ -207,6 +218,9 @@ cut_endpoints() { echo cut_endpoints >> "$OUT/calls"; echo "endpoints: podcluste
 			}
 			if !c.notProven && strings.Contains(got, "NOT PROVEN") {
 				t.Errorf("NOT PROVEN where the cut could be made, or with a state seen:\n%s", got)
+			}
+			if strings.Contains(got, lease) != (c.cfuid != "" && c.seen == "Serving") {
+				t.Errorf("a lease line: %v, with cfuid %q and the worker %q:\n%s", strings.Contains(got, lease), c.cfuid, c.seen, got)
 			}
 			if n := strings.Count(readLog(t, filepath.Join(dir, "calls")), "cut_endpoints"); n != map[bool]int{false: 0, true: 1}[c.endpoints] {
 				t.Errorf("cut_endpoints ran %d times, want it: %v", n, c.endpoints)
@@ -626,7 +640,7 @@ k() {
 // lifted at the step's end, whatever the verdict; on EKS a NOTE names any
 // other pod the cut reaches, and on kind no one is asked.
 func TestPodmodeClusterCutOffStep(t *testing.T) {
-	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 pid=sb-p puid="$STUB_PUID" eks="$STUB_EKS" ns=aerolvm-system wns=aerolvm-workers failed="$STUB_FAILED" cut_by="" cut_err="" cut_tried=""
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 pid=sb-p puid="$STUB_PUID" cfuid="$STUB_CFUID" eks="$STUB_EKS" ns=aerolvm-system wns=aerolvm-workers failed="$STUB_FAILED" cut_by="" cut_err="" cut_tried=""
 cut_on() { echo cut_on >> "$OUT/calls"; if [ -n "$STUB_REFUSED" ]; then cut_err="$STUB_REFUSED"; return 1; fi; cut_by="$STUB_BY" cut_tried="$STUB_BY"; }
 policies_in_force() { printf '%s' "podcluster-partition Admin in:Deny out:Deny;"; }
 cut_mates() { echo cut_mates >> "$OUT/calls"; printf '%s' "$STUB_MATES"; }
@@ -634,35 +648,54 @@ cut_endpoints() { echo "endpoints: none for podcluster-partition"; }
 k() { case "$*" in *podIP*) echo 10.0.1.9 ;; *"get aerolnode"*) echo "$STUB_STATE" ;; esac; }
 now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; echo $((n + 1)) > "$OUT/clock"; echo $((n * 30000)); }
 watch_cut() { echo watch_cut >> "$OUT/calls"; seen="$STUB_SEEN" cut_reads=3 cut_errs=1; }
+cut_lease_step() { echo "cut_lease_step $1 $2" >> "$OUT/calls"; echo "PASS the lease check (stub)"; }
 pod_of_wait() { echo "sb-p aerolvm-general-zlpf2 $STUB_UID_NOW"; }
 sleep() { :; }
-cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict", "cut_off_step"}, `cut_off_step; echo "failed=$failed"`)
+cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict", "cut_lease_name", "cut_off_step"}, `cut_off_step; echo "failed=$failed"`)
 	const w = "aerolvm-general-zlpf2"
+	const lease = "the fenced sandbox's pod on cut-off worker " + w + " ends by its lease"
 	for _, c := range []struct {
-		name, puid, failed, eks, refused, by, seen, mates, uidNow, want, calls string
+		name, puid, cfuid, failed, eks, refused, by, seen, mates, uidNow, want, calls string
 	}{
-		{"no sandbox pod, behind a FAIL", "", "1", "1", "", "", "", "", "",
+		{"no sandbox pod, behind a FAIL", "", "", "1", "1", "", "", "", "", "",
 			"SKIP a cut-off worker is not swept: no sandbox pod on a worker to cut off\nfailed=1\n", ""},
-		{"the policy was not made", "u1", "0", "1", "could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server", "", "", "", "",
+		{"the policy was not made", "u1", "", "0", "1", "could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server", "", "", "", "",
 			"FAIL worker " + w + " is cut off: the policy was not made: could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server\n" +
 				"SKIP 90 s cut off: its sandbox pod is still there: the worker was not cut off\nfailed=1\n", "cut_on\n"},
-		{"EKS: cut off and kept, with a cut mate", "u1", "0", "1", "", "ClusterNetworkPolicy", "Suspect", "aerolvm-general-qafyx", "u1",
+		{"the policy was not made, with a fenced sandbox", "u1", "u-cf", "0", "1", "Unable to connect to the server", "", "", "", "",
+			"FAIL worker " + w + " is cut off: the policy was not made: Unable to connect to the server\n" +
+				"SKIP " + lease + ": the worker was not cut off\n" +
+				"SKIP 90 s cut off: its sandbox pod is still there: the worker was not cut off\nfailed=1\n", "cut_on\n"},
+		{"EKS: cut off and kept, with a cut mate", "u1", "", "0", "1", "", "ClusterNetworkPolicy", "Suspect", "aerolvm-general-qafyx", "u1",
 			"NOTE the cut (ClusterNetworkPolicy) also reaches aerolvm-general-qafyx: same node, same name before the last \"-\"\n" +
 				"PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
 				"PASS 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID)\nfailed=0\n",
 			"cut_on\ncut_mates\nwatch_cut\ncut_off_end at the step's end\n"},
-		{"EKS: still Serving", "u1", "0", "1", "", "ClusterNetworkPolicy", "Serving", "", "u1",
+		// The lease check gets the cut's time and the time the worker was
+		// seen cut off (the clock's first two reads), and runs before the
+		// 90 s check.
+		{"EKS: cut off, with a fenced sandbox", "u1", "u-cf", "0", "1", "", "ClusterNetworkPolicy", "Joining", "", "u1",
+			"PASS the cut-off worker " + w + " is seen as not serving (Joining), 30 s after the cut\n" +
+				"PASS the lease check (stub)\n" +
+				"PASS 90 s cut off: worker " + w + " is Joining, and its sandbox pod is still there (same UID)\nfailed=0\n",
+			"cut_on\ncut_mates\nwatch_cut\ncut_lease_step 0 30000\ncut_off_end at the step's end\n"},
+		{"EKS: still Serving", "u1", "", "0", "1", "", "ClusterNetworkPolicy", "Serving", "", "u1",
 			"FAIL the cut-off worker " + w + " is seen as not serving, 30 s after the cut: Serving; 3 of 4 reads of its state worked; policy: podcluster-partition Admin in:Deny out:Deny;; endpoints: none for podcluster-partition\n" +
 				"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off\nfailed=1\n",
 			"cut_on\ncut_mates\nwatch_cut\ncut_off_end at the step's end\n"},
-		{"kind: its sandbox pod is swept", "u1", "0", "0", "", "NetworkPolicy", "Suspect", "never asked", "",
+		{"EKS: still Serving, with a fenced sandbox", "u1", "u-cf", "0", "1", "", "ClusterNetworkPolicy", "Serving", "", "u1",
+			"FAIL the cut-off worker " + w + " is seen as not serving, 30 s after the cut: Serving; 3 of 4 reads of its state worked; policy: podcluster-partition Admin in:Deny out:Deny;; endpoints: none for podcluster-partition\n" +
+				"SKIP " + lease + ": the worker was never seen cut off\n" +
+				"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off\nfailed=1\n",
+			"cut_on\ncut_mates\nwatch_cut\ncut_off_end at the step's end\n"},
+		{"kind: its sandbox pod is swept", "u1", "", "0", "0", "", "NetworkPolicy", "Suspect", "never asked", "",
 			"PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
 				"FAIL 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID): state Suspect uid gone\nfailed=1\n",
 			"cut_on\nwatch_cut\ncut_off_end at the step's end\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_PUID="+c.puid, "STUB_FAILED="+c.failed, "STUB_EKS="+c.eks,
+			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_PUID="+c.puid, "STUB_CFUID="+c.cfuid, "STUB_FAILED="+c.failed, "STUB_EKS="+c.eks,
 				"STUB_REFUSED="+c.refused, "STUB_BY="+c.by, "STUB_SEEN="+c.seen, "STUB_MATES="+c.mates, "STUB_UID_NOW="+c.uidNow, "STUB_STATE="+c.seen)
 			if got != c.want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
@@ -851,21 +884,31 @@ egress_check() { echo "egress $1 $2 $3" >> "$OUT/calls"; }`, []string{"gateway_s
 
 // watch_old_pod, the lease step's wait for the old pod: a failed read is
 // counted and the wait goes on (run m4p-1205b read one as gone); a delete
-// seen is kept with when; the container's own end ends the wait.
+// seen is kept with when; the container's own end ends the wait. With a
+// bound (the cut-off worker's lease check), the first read past it ends the
+// wait too; alive is the last read that found the pod with no end. The
+// clock reads 5 s after the start, every time.
 func TestPodmodeClusterWatchOldPod(t *testing.T) {
 	script := podmodeHarness(t, "now_ms() { echo 5000; }\nsleep() { :; }\n"+answersStub("pod_state"), []string{"watch_old_pod"},
-		`watch_old_pod sb-f u1 0; echo "ended=[$ended] del=[$del_at] gone=[$gone_at] errs=$errs owners=[$owners] reads=$(wc -l < "$OUT/pod_state.n" | tr -d ' ')"`)
-	for _, c := range []struct{ name, answers, want string }{
-		{"a failed read, then Running, then gone", "error Unable to connect to the server\nthere Running - 0 - -\ngone",
-			"ended=[] del=[] gone=[5] errs=1 owners=[0] reads=3"},
-		{"a delete, then its lease", "there Running - 0 - -\nthere Running 2026-12-05T05:09:00Z 0 - -\nthere Running 2026-12-05T05:09:00Z 0 75 aerolvm: the lease ran out",
-			"ended=[75 aerolvm: the lease ran out] del=[5] gone=[] errs=0 owners=[0] reads=3"},
-		{"only failed reads", "error x", "ended=[] del=[] gone=[] errs=240 owners=[] reads=240"},
+		`watch_old_pod sb-f u1 0 $STUB_BOUND; echo "ended=[$ended] del=[$del_at] gone=[$gone_at] errs=$errs owners=[$owners] reads=$(wc -l < "$OUT/pod_state.n" | tr -d ' ') seen=[$seen_at] alive=[$alive_at]"`)
+	for _, c := range []struct{ name, bound, answers, want string }{
+		{"a failed read, then Running, then gone", "", "error Unable to connect to the server\nthere Running - 0 - -\ngone",
+			"ended=[] del=[] gone=[5] errs=1 owners=[0] reads=3 seen=[5] alive=[5]"},
+		{"a delete, then its lease", "", "there Running - 0 - -\nthere Running 2026-12-05T05:09:00Z 0 - -\nthere Running 2026-12-05T05:09:00Z 0 75 aerolvm: the lease ran out",
+			"ended=[75 aerolvm: the lease ran out] del=[5] gone=[] errs=0 owners=[0] reads=3 seen=[5] alive=[5]"},
+		{"its lease at the first read", "", "there Failed - 0 75 aerolvm: the worker's lease ran out",
+			"ended=[75 aerolvm: the worker's lease ran out] del=[] gone=[] errs=0 owners=[0] reads=1 seen=[5] alive=[]"},
+		{"only failed reads", "", "error x", "ended=[] del=[] gone=[] errs=240 owners=[] reads=240 seen=[5] alive=[]"},
+		{"running, read past the bound", "4", "there Running - 0 - -", "ended=[] del=[] gone=[] errs=0 owners=[0] reads=1 seen=[5] alive=[5]"},
+		{"a failed read past the bound", "4", "error x", "ended=[] del=[] gone=[] errs=1 owners=[] reads=1 seen=[5] alive=[]"},
+		{"running, read at the bound, not past it", "5", "there Running - 0 - -", "ended=[] del=[] gone=[] errs=0 owners=[0] reads=240 seen=[5] alive=[5]"},
+		{"its lease past the bound is still read", "4", "there Failed - 0 75 aerolvm: the worker's lease ran out",
+			"ended=[75 aerolvm: the worker's lease ran out] del=[] gone=[] errs=0 owners=[0] reads=1 seen=[5] alive=[]"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
 			writeAnswers(t, out, "pod_state", c.answers)
-			if got := strings.TrimSpace(runPodmodeHarness(t, script, "OUT="+out)); got != c.want {
+			if got := strings.TrimSpace(runPodmodeHarness(t, script, "OUT="+out, "STUB_BOUND="+c.bound)); got != c.want {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
@@ -1104,6 +1147,493 @@ k() {
 		t.Run(c.name, func(t *testing.T) {
 			if got := runPodmodeHarness(t, script, "STUB_CUT="+c.cut, "STUB_ERR="+c.err); got != c.want {
 				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// aerolNodesJSON is kubectl's list of AerolNodes, on one line, as read at
+// base: a server (the workers' wait reads only workers) and a worker for
+// each "name zone state reason", its status written 40 s before. A worker
+// with a reason has the MachineGone condition, true for 300 s, and one
+// that is not true (not printed).
+func aerolNodesJSON(t *testing.T, base time.Time, workers ...[4]string) string {
+	t.Helper()
+	items := []any{map[string]any{
+		"metadata": map[string]any{"name": "aerolvm-server-0"},
+		"spec":     map[string]any{"role": "server", "zone": "us-east-1a"},
+		"status":   map[string]any{"state": "Serving"},
+	}}
+	for _, w := range workers {
+		st := map[string]any{"state": w[2], "podName": w[0], "lastUpdated": ago(base, 40)}
+		if w[3] != "" {
+			st["reason"] = w[3]
+			st["conditions"] = []any{
+				map[string]any{"type": "MachineGone", "status": "True", "lastTransitionTime": ago(base, 300)},
+				map[string]any{"type": "Draining", "status": "False", "lastTransitionTime": ago(base, 10)},
+			}
+		}
+		items = append(items, map[string]any{
+			"metadata": map[string]any{"name": w[0]},
+			"spec":     map[string]any{"role": "worker", "zone": w[1]},
+			"status":   st,
+		})
+	}
+	return oneLineJSON(t, map[string]any{"items": items})
+}
+
+// workerPod is one pod of the worker namespace, for workerPodsJSON. A pod
+// whose agent waits (waiting set) is not ready, for 60 s; one whose agent
+// runs is ready, for 120 s.
+type workerPod struct {
+	name, ip, node, waiting string
+	restarts                int
+}
+
+// workerPodsJSON is kubectl's list of the worker namespace's pods, on one
+// line, as read at base.
+func workerPodsJSON(t *testing.T, base time.Time, pods ...workerPod) string {
+	t.Helper()
+	items := []any{}
+	for _, p := range pods {
+		agent := map[string]any{"name": "agent", "ready": true, "restartCount": p.restarts, "state": map[string]any{"running": map[string]any{}}}
+		ready := map[string]any{"type": "Ready", "status": "True", "lastTransitionTime": ago(base, 120)}
+		if p.waiting != "" {
+			agent["ready"] = false
+			agent["state"] = map[string]any{"waiting": map[string]any{"reason": p.waiting}}
+			ready = map[string]any{"type": "Ready", "status": "False", "lastTransitionTime": ago(base, 60)}
+		}
+		items = append(items, map[string]any{
+			"metadata": map[string]any{"name": p.name},
+			"spec":     map[string]any{"nodeName": p.node},
+			"status": map[string]any{
+				"phase": "Running", "podIP": p.ip,
+				"containerStatuses": []any{agent, map[string]any{"name": "egress", "ready": true, "restartCount": 0}},
+				"conditions":        []any{map[string]any{"type": "PodScheduled", "status": "True"}, ready},
+			},
+		})
+	}
+	return oneLineJSON(t, map[string]any{"items": items})
+}
+
+// ago is the API's time s seconds before base.
+func ago(base time.Time, s int) string {
+	return base.Add(-time.Duration(s) * time.Second).UTC().Format(time.RFC3339)
+}
+
+func oneLineJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// The install's wait for two or more workers Serving in two or more zones
+// (workers_step). Run m4p-1205c read them once, with no wait, at the end
+// of N1's load, and gave a FAIL with one Serving worker and no word on the
+// other. It reads every 5 s, for up to 5 minutes, each kubectl call bounded
+// by --request-timeout; a failed read is counted and the wait goes on. A
+// PASS keeps every worker's record as one evidence line. A FAIL says how
+// many reads worked, what the last failed one said, and every worker's
+// state, reason, conditions and pod (from the last read that worked),
+// masked. The clock moves 5 s at each read: read k is 5(k-1) s after the
+// first.
+func TestPodmodeClusterWorkersStep(t *testing.T) {
+	needTools(t, "python3")
+	base := time.UnixMilli(1764910000000)
+	script := podmodeHarness(t, `ns=aerolvm-system wns=aerolvm-workers TMPDIR="$OUT"
+now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; echo $((n + 1)) > "$OUT/clock"; echo $((1764910000000 + n * 5000)); }
+sleep() { echo "sleep $*" >> "$OUT/sleeps"; }
+k() {
+  echo "k $*" >> "$OUT/calls"
+  case "$*" in
+    "-n aerolvm-workers get pods -o json --request-timeout=10s") cat "$OUT/pods"; return ;;
+    "-n aerolvm-system get aerolnodes -o json --request-timeout=10s") ;;
+    *) echo "an unexpected call: $*" >&2; return 1 ;;
+  esac
+  echo x >> "$OUT/nodes.n"
+  local n a
+  n=$(wc -l < "$OUT/nodes.n")
+  a="$(sed -n "${n}p" "$OUT/nodes.answers")"
+  [ -n "$a" ] || a="$(tail -n 1 "$OUT/nodes.answers")"
+  case "$a" in ERR*) echo "${a#ERR }" >&2; return 1 ;; esac
+  printf '%s\n' "$a"
+}`, []string{"workers_read", "wait_workers", "workers_step"},
+		`workers_step; echo "failed=$failed reads=$worker_tries"; printf 'workers=[%s]\n' "$workers"`)
+	const (
+		a, b        = "aerolvm-general-f72im", "aerolvm-general-kert6"
+		unreachable = "ERR Unable to connect to the server: arn:aws:eks:us-east-1:111122223333:cluster/m4p-1205c"
+		masked      = "Unable to connect to the server: arn:aws:eks:us-east-1:<account>:cluster/m4p-1205c"
+	)
+	healthy := workerPodsJSON(t, base, workerPod{name: a, ip: "10.80.3.81", node: "ip-10-80-3-9"}, workerPod{name: b, ip: "10.80.6.20", node: "ip-10-80-6-2"})
+	crashing := workerPodsJSON(t, base, workerPod{name: a, ip: "10.80.3.81", node: "ip-10-80-3-9"},
+		workerPod{name: b, ip: "10.80.6.20", node: "ip-10-80-6-2", waiting: "CrashLoopBackOff", restarts: 3})
+	joining := aerolNodesJSON(t, base, [4]string{a, "us-east-1a", "Serving", ""}, [4]string{b, "us-east-1b", "Joining", "gossip: not a member yet"})
+	serving := aerolNodesJSON(t, base, [4]string{a, "us-east-1a", "Serving", ""}, [4]string{b, "us-east-1b", "Serving", ""},
+		[4]string{"aerolvm-general-zz9x1", "us-east-1c", "Pending", ""})
+	oneZone := aerolNodesJSON(t, base, [4]string{a, "us-east-1a", "Serving", ""}, [4]string{b, "us-east-1a", "Serving", ""})
+	// A reason may hold an ARN, and with it the account.
+	const arn = "the machine arn:aws:ec2:us-east-1:111122223333:instance/i-0abc is gone"
+	const arnMasked = "the machine arn:aws:ec2:us-east-1:<account>:instance/i-0abc is gone"
+	// The account ID across the error's 200-character cut: masked first,
+	// the cut leaves "<acco"; cut first, it would leave 5 of its digits,
+	// too few for the mask to see.
+	across := strings.Repeat("x", 195) + "111122223333 more"
+	servingARN := aerolNodesJSON(t, base, [4]string{a, "us-east-1a", "Serving", ""}, [4]string{b, "us-east-1b", "Serving", arn})
+	joiningARN := aerolNodesJSON(t, base, [4]string{a, "us-east-1a", "Serving", ""}, [4]string{b, "us-east-1b", "Joining", arn})
+	// Each worker's record, at read 1 (0 s), 3 (10 s) and 60 (295 s).
+	aAt := func(s int) string {
+		return a + " (us-east-1a): Serving, status written " + itoa(40+s) + " s ago; pod Running, 2/2 ready, 0 restarts, ready for " + itoa(120+s) + " s, on ip-10-80-3-9"
+	}
+	bJoining := func(s int) string {
+		return b + " (us-east-1b): Joining (gossip: not a member yet), status written " + itoa(40+s) + " s ago, MachineGone for " + itoa(300+s) +
+			" s; pod Running, 1/2 ready, 3 restarts, agent CrashLoopBackOff, not ready for " + itoa(60+s) + " s, on ip-10-80-6-2"
+	}
+	const aServing = a + " us-east-1a 10.80.3.81"
+	for _, c := range []struct {
+		name, nodes, pods string
+		want              []string
+		reads, podReads   int
+	}{
+		{"Serving on the 3rd read", joining + "\n" + unreachable + "\n" + serving, healthy, []string{
+			"PASS two or more workers Serving, in 2 zones, after 10 s\n   workers: " + aAt(10) + "; " +
+				b + " (us-east-1b): Serving, status written 50 s ago; pod Running, 2/2 ready, 0 restarts, ready for 130 s, on ip-10-80-6-2; " +
+				"aerolvm-general-zz9x1 (us-east-1c): Pending, status written 50 s ago; no pod\n" +
+				"failed=0 reads=3\nworkers=[" + aServing + "\n" + b + " us-east-1b 10.80.6.20]\n"}, 3, 2},
+		{"never: one Serving, one Joining with its agent crashing", joining, crashing, []string{
+			"FAIL two or more workers Serving, in 1 zones, after 300 s: 1 Serving (" + aServing + "), 60 of 60 reads worked; every worker: " +
+				aAt(295) + "; " + bJoining(295) + "\nfailed=1 reads=60\nworkers=[" + aServing + "]\n"}, 60, 60},
+		{"never: two Serving, in one zone", oneZone, healthy, []string{
+			"FAIL two or more workers Serving, in 1 zones, after 300 s: 2 Serving (" + aServing + "; " + b + " us-east-1a 10.80.6.20), 60 of 60 reads worked; every worker: " + aAt(295) + "; "}, 60, 60},
+		// The record kept is the last read that worked.
+		{"one read, then only failed reads", joining + "\n" + unreachable, crashing, []string{
+			"FAIL two or more workers Serving, in 1 zones, after 300 s: 1 Serving (" + aServing + "), 1 of 60 reads worked; the last read failed: " + masked +
+				"; every worker: " + aAt(0) + "; " + bJoining(0) + "\nfailed=1 reads=60\nworkers=[" + aServing + "]\n"}, 60, 1},
+		{"no read works", unreachable, healthy, []string{
+			"FAIL two or more workers Serving, in 0 zones, after 300 s: 0 Serving, 0 of 60 reads worked; the last read failed: " + masked +
+				"; every worker: none read\nfailed=1 reads=60\nworkers=[]\n"}, 60, 0},
+		{"the pods' read fails", joining, "", []string{
+			"FAIL two or more workers Serving, in 0 zones, after 300 s: 0 Serving, 0 of 60 reads worked; the last read failed: cat: ", "; every worker: none read\nfailed=1 reads=60\n"}, 60, 60},
+		{"not JSON", "<html>", healthy, []string{
+			"FAIL two or more workers Serving, in 0 zones, after 300 s: 0 Serving, 0 of 60 reads worked; the last read failed: the answer was not JSON; every worker: none read\n"}, 60, 60},
+		{"the account ID across the cut of the error", "ERR " + across, healthy, []string{
+			"the last read failed: " + strings.Repeat("x", 195) + "<acco; every worker: none read\n"}, 60, 0},
+		{"Serving at once, a reason naming the account", servingARN, healthy, []string{
+			"PASS two or more workers Serving, in 2 zones, after 0 s\n   workers: " + aAt(0) + "; " + b + " (us-east-1b): Serving (" + arnMasked +
+				"), status written 40 s ago, MachineGone for 300 s; pod Running, 2/2 ready, 0 restarts, ready for 120 s, on ip-10-80-6-2\nfailed=0 reads=1\n"}, 1, 1},
+		{"never, a reason naming the account", joiningARN, healthy, []string{
+			"FAIL two or more workers Serving, in 1 zones, after 300 s: 1 Serving (" + aServing + "), 60 of 60 reads worked; every worker: " + aAt(295) +
+				"; " + b + " (us-east-1b): Joining (" + arnMasked + "), status written 335 s ago,"}, 60, 60},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			writeAnswers(t, out, "nodes", c.nodes)
+			if c.pods != "" {
+				if err := os.WriteFile(filepath.Join(out, "pods"), []byte(c.pods+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := runPodmodeHarness(t, script, "OUT="+out)
+			for _, w := range c.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("lacks %q:\n%s", w, got)
+				}
+			}
+			if strings.Contains(got, "11112") {
+				t.Errorf("the account ID, or part of it, shows:\n%s", got)
+			}
+			calls := readLog(t, filepath.Join(out, "calls"))
+			if n := strings.Count(calls, "get aerolnodes -o json --request-timeout=10s\n"); n != c.reads {
+				t.Errorf("%d reads of the AerolNodes, want %d:\n%s", n, c.reads, calls)
+			}
+			if n := strings.Count(calls, "get pods -o json --request-timeout=10s\n"); n != c.podReads {
+				t.Errorf("%d reads of the worker pods, want %d:\n%s", n, c.podReads, calls)
+			}
+			if n := strings.Count(calls, "\n"); n != c.reads+c.podReads {
+				t.Errorf("%d kubectl calls, want only those reads:\n%s", n, calls)
+			}
+			left, err := filepath.Glob(filepath.Join(out, "podmode-workers.*"))
+			if err != nil || len(left) != 0 {
+				t.Errorf("temporary files left: %v %v", left, err)
+			}
+			// 5 s between reads, and none after the last.
+			if sleeps := readLog(t, filepath.Join(out, "sleeps")); sleeps != strings.Repeat("sleep 5\n", c.reads-1) {
+				t.Errorf("sleeps:\n%s\nwant %d of 5 s", sleeps, c.reads-1)
+			}
+		})
+	}
+}
+
+// How the fenced sandbox's pod on the cut-off worker ended. Nothing but
+// its lease may end it there: exit 75 with an "aerolvm:" message, never
+// seen running past the bound, is a PASS; the lease's end seen only past
+// the bound, still running past it, another end, or no read that worked is
+// a FAIL; a worker taking the sandbox over that had to stop it first is a
+// FAIL (the leader waits out the lease first); a sweep, or a delete no log
+// line names, is NOT PROVEN. NOT PROVEN never sets failed.
+func TestPodmodeClusterCutLeaseVerdict(t *testing.T) {
+	script := podmodeHarness(t, "pw=aerolvm-general-kert6", []string{"cut_lease_name", "cut_lease_verdict"},
+		`cut_lease_verdict "$@"; echo "failed=$failed"`)
+	const (
+		name  = "the fenced sandbox's pod on cut-off worker aerolvm-general-kert6 ends by its lease"
+		lease = "75 aerolvm: the worker's lease ran out"
+	)
+	for _, c := range []struct {
+		name string
+		args []string // ended at alive del gone errs who bound
+		want string
+	}{
+		{"its lease", []string{lease, "20", "18", "", "", "0", "", "45"},
+			"PASS " + name + ", within 45 s of the cut (exit " + lease + "; last read 20 s after the cut, last seen running at 18, delete asked at none seen, gone at not seen, 0 failed reads)\nfailed=0\n"},
+		{"its lease, at the first read", []string{lease, "9", "", "", "", "2", "", "45"},
+			"PASS " + name + ", within 45 s of the cut (exit " + lease + "; last read 9 s after the cut, last seen running at none, delete asked at none seen, gone at not seen, 2 failed reads)\nfailed=0\n"},
+		{"its lease, last seen running at the bound", []string{lease, "47", "45", "", "", "0", "", "45"},
+			"PASS " + name + ", within 45 s of the cut (exit " + lease + "; last read 47 s after the cut, last seen running at 45, delete asked at none seen, gone at not seen, 0 failed reads)\nfailed=0\n"},
+		{"its lease, after a takeover's delete", []string{lease, "40", "38", "36", "", "0", "", "45"},
+			"PASS " + name + ", within 45 s of the cut (exit " + lease + "; last read 40 s after the cut, last seen running at 38, delete asked at 36, gone at not seen, 0 failed reads)\nfailed=0\n"},
+		{"its lease, but it ran past the bound", []string{lease, "48", "46", "", "", "0", "", "45"},
+			"FAIL " + name + ", within 45 s of the cut: it ended by its lease, but ran past 45 s: exit " + lease + "; last read 48 s after the cut, last seen running at 46, delete asked at none seen, gone at not seen, 0 failed reads\nfailed=1\n"},
+		{"still running past the bound", []string{"", "46", "46", "", "", "1", "", "45"},
+			"FAIL " + name + ", within 45 s of the cut: no end seen: it was running 46 s after the cut; last read 46 s after the cut, last seen running at 46, delete asked at none seen, gone at not seen, 1 failed reads\nfailed=1\n"},
+		{"swept", []string{"", "4", "2", "", "4", "0", "the operator sweeping aerolvm-general-kert6's pods", "45"},
+			"NOT PROVEN " + name + ": it was removed at once, gone 4 s after the cut, never seen being deleted or ending (asked by the operator sweeping aerolvm-general-kert6's pods); last read 4 s after the cut, last seen running at 2, delete asked at none seen, gone at 4, 0 failed reads\nfailed=0\n"},
+		{"deleted, by no one a log line names", []string{"143 -", "12", "10", "10", "", "0", "", "45"},
+			"NOT PROVEN " + name + ": it was deleted first, 10 s after the cut (asked by no log line names it), then exit 143 -; last read 12 s after the cut, last seen running at 10, delete asked at 10, gone at not seen, 0 failed reads\nfailed=0\n"},
+		{"deleted, and still there at the bound", []string{"", "46", "46", "40", "", "0", "", "45"},
+			"NOT PROVEN " + name + ": it was deleted first, 40 s after the cut (asked by no log line names it), then still there;"},
+		{"a takeover had to stop it", []string{"143 -", "36", "34", "34", "", "0", "worker aerolvm-general-sfjbr taking the sandbox over", "45"},
+			"FAIL " + name + ", within 45 s of the cut: worker aerolvm-general-sfjbr taking the sandbox over had to stop it (delete asked at 34, then exit 143 -) before its lease ended it, which it should have first; last read 36 s after the cut, last seen running at 34, delete asked at 34, gone at not seen, 0 failed reads\nfailed=1\n"},
+		{"a takeover removed it at once", []string{"", "36", "34", "", "36", "0", "worker aerolvm-general-sfjbr taking the sandbox over", "45"},
+			"FAIL " + name + ", within 45 s of the cut: worker aerolvm-general-sfjbr taking the sandbox over had to stop it (delete asked at none seen, then gone) before its lease ended it"},
+		{"another end", []string{"1 -", "14", "12", "", "", "0", "", "45"},
+			"FAIL " + name + ", within 45 s of the cut: it ended another way: exit 1 -; last read 14 s after the cut"},
+		// The sandbox's own command may exit 75: only toolboxd's message
+		// says the lease ended it.
+		{"exit 75 with no aerolvm: message", []string{"75 -", "14", "12", "", "", "0", "", "45"},
+			"FAIL " + name + ", within 45 s of the cut: it ended another way: exit 75 -; last read 14 s after the cut"},
+		{"only failed reads", []string{"", "46", "", "", "", "92", "", "45"},
+			"FAIL " + name + ", within 45 s of the cut: no read of it worked; last read 46 s after the cut, last seen running at none, delete asked at none seen, gone at not seen, 92 failed reads\nfailed=1\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cmd := exec.Command("bash", append([]string{script}, c.args...)...)
+			cmd.Env = m4Environ()
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if !strings.Contains(string(out), c.want) {
+				t.Errorf("got:\n%s\nwant:\n%s", out, c.want)
+			}
+			if strings.HasPrefix(c.want, "FAIL") != strings.Contains(string(out), "failed=1") {
+				t.Errorf("failed is set where it should not be, or not set:\n%s", out)
+			}
+		})
+	}
+}
+
+// cut_lease_step, the lease check on the cut-off worker, with
+// watch_old_pod and the verdict as they are: the old pod is read until
+// its end, or the first read past the lease and 30 s; who asked for a
+// delete is read only for a delete or removal with no lease end first;
+// then, for the rest of the 90 s after the worker was seen cut off (at
+// least one read), the sandbox may be made again, and if it is, that is
+// on another worker, never beside its old pod. The clock moves STUB_STEP
+// ms at each read of it; the worker was seen cut off 4 s after the cut.
+func TestPodmodeClusterCutLeaseStep(t *testing.T) {
+	script := podmodeHarness(t, `pw=aerolvm-general-kert6 cfid=sb-cf cfpod=sb-cf cfuid=u-cf cflease="$STUB_LEASE"
+now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$OUT/clock"; echo $((n * STUB_STEP)); }
+sleep() { :; }
+who_deleted() { echo "who_deleted $1 $2" >> "$OUT/calls"; printf '%s' "$STUB_WHO"; }
+watch_recreate() { echo "watch_recreate $1 $2 $3" >> "$OUT/calls"; new_owner="$STUB_NEW_OWNER" new_uid="$STUB_NEW_UID" overlap="$STUB_OVERLAP"; }
+`+answersStub("pod_state"), []string{"cut_lease_name", "cut_lease_verdict", "watch_old_pod", "cut_lease_step"},
+		`cut_lease_step 0 "$STUB_SEEN_MS"; echo "failed=$failed"`)
+	const (
+		name    = "the fenced sandbox's pod on cut-off worker aerolvm-general-kert6 ends by its lease"
+		running = "there Running - 0 - -\n"
+		ended   = "there Failed - 0 75 aerolvm: the worker's lease ran out"
+		sfjbr   = "aerolvm-general-sfjbr"
+		again   = "PASS the fenced sandbox is made again on worker " + sfjbr + ", "
+	)
+	// Ended at the 10th read, 20 s after the cut, last seen running at 18.
+	byLease := strings.Repeat(running, 9) + ended
+	const passed = "PASS " + name + ", within 45 s of the cut (exit 75 aerolvm: the worker's lease ran out; last read 20 s after the cut, last seen running at 18, delete asked at none seen, gone at not seen, 0 failed reads)\n"
+	for _, c := range []struct {
+		name, lease, step, answers, who, newOwner, overlap, want, calls string
+	}{
+		{"ended by its lease, made again elsewhere", "15000", "2000", byLease, "", sfjbr, "0",
+			passed + again + "24 s after the cut, never beside its old pod\nfailed=0\n", "watch_recreate sb-cf u-cf 36\n"},
+		{"ended by its lease, made again beside its old pod", "15000", "2000", byLease, "", sfjbr, "1",
+			passed + "FAIL the fenced sandbox is made again on worker " + sfjbr + ", 24 s after the cut, never beside its old pod: owner " + sfjbr + " uid u-new overlap 1\nfailed=1\n", "watch_recreate sb-cf u-cf 36\n"},
+		{"ended by its lease, made again on the cut-off worker", "15000", "2000", byLease, "", "aerolvm-general-kert6", "0",
+			passed + "FAIL the fenced sandbox is made again on worker aerolvm-general-kert6, 24 s after the cut, never beside its old pod: owner aerolvm-general-kert6 uid u-new overlap 0\nfailed=1\n", "watch_recreate sb-cf u-cf 36\n"},
+		{"ended by its lease, not made again", "15000", "2000", byLease, "", "", "0",
+			passed + "   the fenced sandbox was not made again within 24 s of the cut\nfailed=0\n", "watch_recreate sb-cf u-cf 36\n"},
+		// A lease end after a delete is still the lease: no one is asked who
+		// deleted it.
+		{"deleted, then ended by its lease", "15000", "2000", strings.Repeat(running, 5) + "there Running 2026-12-06T01:50:00Z 0 - -\nthere Failed 2026-12-06T01:50:00Z 0 75 aerolvm: the worker's lease ran out",
+			"worker " + sfjbr + " taking the sandbox over", "", "0",
+			"PASS " + name + ", within 45 s of the cut (exit 75 aerolvm: the worker's lease ran out; last read 14 s after the cut, last seen running at 12, delete asked at 12, gone at not seen, 0 failed reads)\n", "watch_recreate sb-cf u-cf 39\n"},
+		// Read past 15 + 30 s: the 23rd read, 46 s after the cut.
+		{"still running past the bound", "15000", "2000", running, "", "", "0",
+			"FAIL " + name + ", within 45 s of the cut: no end seen: it was running 46 s after the cut; last read 46 s after the cut, last seen running at 46, delete asked at none seen, gone at not seen, 0 failed reads\n" +
+				"   the fenced sandbox was not made again within 50 s of the cut\nfailed=1\n", "watch_recreate sb-cf u-cf 23\n"},
+		{"a longer lease, a longer bound", "20000", "2000", running, "", "", "0",
+			"FAIL " + name + ", within 50 s of the cut: no end seen: it was running 52 s after the cut;", "watch_recreate sb-cf u-cf 20\n"},
+		{"swept", "15000", "2000", running + "gone", "the operator sweeping aerolvm-general-kert6's pods", sfjbr, "0",
+			"NOT PROVEN " + name + ": it was removed at once, gone 4 s after the cut, never seen being deleted or ending (asked by the operator sweeping aerolvm-general-kert6's pods); last read 4 s after the cut, last seen running at 2, delete asked at none seen, gone at 4, 0 failed reads\n" +
+				again + "8 s after the cut, never beside its old pod\nfailed=0\n", "who_deleted sb-cf aerolvm-general-kert6\nwatch_recreate sb-cf u-cf 44\n"},
+		{"a takeover had to stop it", "15000", "2000", strings.Repeat(running, 16) + "there Running 2026-12-06T01:50:00Z 0 - -\nthere Failed 2026-12-06T01:50:00Z 0 143 -",
+			"worker " + sfjbr + " taking the sandbox over", sfjbr, "0",
+			"FAIL " + name + ", within 45 s of the cut: worker " + sfjbr + " taking the sandbox over had to stop it (delete asked at 34, then exit 143 -) before its lease ended it, which it should have first; last read 36 s after the cut, last seen running at 34, delete asked at 34, gone at not seen, 0 failed reads\n" +
+				again + "40 s after the cut, never beside its old pod\nfailed=1\n", "who_deleted sb-cf aerolvm-general-kert6\nwatch_recreate sb-cf u-cf 28\n"},
+		// Reads that take 31 s each: the 90 s are gone after the lease
+		// check, and the sandbox is still read once.
+		{"slow reads", "15000", "31000", running, "", "", "0",
+			"FAIL " + name + ", within 45 s of the cut: no end seen: it was running 62 s after the cut; last read 62 s after the cut, last seen running at 62, delete asked at none seen, gone at not seen, 0 failed reads\n" +
+				"   the fenced sandbox was not made again within 124 s of the cut\nfailed=1\n", "watch_recreate sb-cf u-cf 1\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			// An empty last line would be read as a failed read.
+			writeAnswers(t, out, "pod_state", strings.TrimSuffix(c.answers, "\n"))
+			newUID := ""
+			if c.newOwner != "" {
+				newUID = "u-new"
+			}
+			got := runPodmodeHarness(t, script, "OUT="+out, "STUB_LEASE="+c.lease, "STUB_STEP="+c.step, "STUB_SEEN_MS=4000", "STUB_WHO="+c.who,
+				"STUB_NEW_OWNER="+c.newOwner, "STUB_NEW_UID="+newUID, "STUB_OVERLAP="+c.overlap)
+			if !strings.Contains(got, c.want) {
+				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
+			}
+			if calls := readLog(t, filepath.Join(out, "calls")); calls != c.calls {
+				t.Errorf("calls:\n%s\nwant:\n%s", calls, c.calls)
+			}
+		})
+	}
+}
+
+// watch_recreate, shared by the failover and the cut-off worker's lease
+// check: it reads the sandbox's pod until one with another UID is there,
+// at most the reads it is given; a read that finds two pods of the
+// sandbox at once (by name or by its sandbox-id annotation) is the new
+// one beside the old; an empty read (the old pod gone) is no new pod.
+func TestPodmodeClusterWatchRecreate(t *testing.T) {
+	needTools(t, "python3")
+	script := podmodeHarness(t, "sns=aerolvm-sandboxes\nsleep() { :; }\n"+answersStub("pod_of")+answersStub("k"), []string{"watch_recreate"},
+		`watch_recreate sb-f u-old "$STUB_READS"; echo "owner=[$new_owner] uid=[$new_uid] overlap=$overlap reads=$(wc -l < "$OUT/pod_of.n" | tr -d ' ')"`)
+	const (
+		one  = `{"items":[{"metadata":{"name":"sb-f","uid":"u-old"}},{"metadata":{"name":"sb-other","uid":"u-x"}}]}`
+		two  = `{"items":[{"metadata":{"name":"sb-f","uid":"u-old"}},{"metadata":{"name":"sb-f-2","uid":"u-new","annotations":{"aerolvm.io/sandbox-id":"sb-f"}}},{"metadata":{"name":"sb-other","uid":"u-x"}}]}`
+		none = `{"items":[]}`
+	)
+	for _, c := range []struct{ name, reads, podOf, k, want string }{
+		{"made again on the 3rd read", "240", "sb-f w1 u-old\nsb-f w1 u-old\nsb-f w2 u-new", one, "owner=[w2] uid=[u-new] overlap=0 reads=3"},
+		{"beside its old pod", "240", "sb-f w1 u-old\nsb-f w1 u-old\nsb-f w2 u-new", one + "\n" + two, "owner=[w2] uid=[u-new] overlap=1 reads=3"},
+		{"the old pod gone, then made again", "240", "EMPTY\nsb-f w2 u-new", none, "owner=[w2] uid=[u-new] overlap=0 reads=2"},
+		{"not made again", "5", "sb-f w1 u-old", one, "owner=[] uid=[] overlap=0 reads=5"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			writeAnswers(t, out, "pod_of", c.podOf)
+			writeAnswers(t, out, "k", c.k)
+			if got := strings.TrimSpace(runPodmodeHarness(t, script, "OUT="+out, "STUB_READS="+c.reads)); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// cut_target: the worker to cut off is never the one the drain moved the
+// fenced sandbox to, and is one alone in its zone when there is one, as
+// the sandboxes on it are placed by zone only; else the first other one.
+func TestPodmodeClusterCutTarget(t *testing.T) {
+	script := podmodeHarness(t, "moved_owner=\"$STUB_MOVED\"\nserving_workers() { printf '%s' \"$STUB_WORKERS\"; }", []string{"cut_target"},
+		`echo "target=[$(cut_target)]"`)
+	for _, c := range []struct{ name, workers, moved, want string }{
+		{"alone in its zone", "w1 us-east-1a 10.0.0.1\nw2 us-east-1a 10.0.0.2\nw3 us-east-1b 10.0.0.3\n", "", "target=[w3 us-east-1b]"},
+		{"the one alone is the moved-to worker", "w1 us-east-1a 10.0.0.1\nw2 us-east-1a 10.0.0.2\nw3 us-east-1b 10.0.0.3\n", "w3", "target=[w1 us-east-1a]"},
+		{"the moved-to worker's zone counts", "w1 us-east-1a 10.0.0.1\nw2 us-east-1b 10.0.0.2\nw3 us-east-1a 10.0.0.3\n", "w3", "target=[w2 us-east-1b]"},
+		{"none alone", "w1 us-east-1a 10.0.0.1\nw2 us-east-1b 10.0.0.2\nw3 us-east-1b 10.0.0.3\n", "w1", "target=[w2 us-east-1b]"},
+		{"only the moved-to worker", "w1 us-east-1a 10.0.0.1\n", "w1", "target=[]"},
+		{"no worker", "", "", "target=[]"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := strings.TrimSpace(runPodmodeHarness(t, script, "STUB_WORKERS="+c.workers, "STUB_MOVED="+c.moved)); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// cut_sandboxes: an unfenced sandbox and, beside it, a fenced one
+// (failover.policy=recreate), both placed in the cut-off worker's zone.
+// The fenced one's pod must be on that worker and hold a lease; one
+// failed read of the lease is read again. Otherwise it is a FAIL, and
+// cfuid is empty, so the lease check does not run. A create that gives no
+// sandbox is one FAIL that says why.
+func TestPodmodeClusterCutSandboxes(t *testing.T) {
+	script := podmodeHarness(t, `moved_owner=w3 made=()
+serving_workers() { printf '%s' "$STUB_WORKERS"; }
+body() { echo "{$1}"; }
+create() {
+  echo "create $1" >> "$OUT/calls"
+  echo x >> "$OUT/create.n"
+  local n a
+  n=$(wc -l < "$OUT/create.n")
+  a="$(sed -n "${n}p" "$OUT/create.answers")"
+  if [ "$a" = FAIL ]; then why="HTTP 503, curl exit 0, after 2 s: no room"; return 1; fi
+  id="$a" out="{\"id\":\"$a\"}"
+}
+pod_of_wait() { echo "pod_of_wait $1" >> "$OUT/calls"; case "$1" in sb-p) echo "sb-p w1 u-p" ;; sb-cf) printf '%s\n' "$STUB_CFPOD" ;; esac; }
+sleep() { :; }
+`+answersStub("lease_ms_of"), []string{"cut_target", "cut_sandboxes"},
+		`cut_sandboxes; echo "failed=$failed pw=$pw pz=$pz puid=[$puid] cfid=[$cfid] cfpod=[$cfpod] cfuid=[$cfuid] cflease=[$cflease] leases=$(cat "$OUT/lease_ms_of.n" 2>/dev/null | wc -l | tr -d ' ')"`)
+	const (
+		two      = "w1 us-east-1a 10.0.0.1\nw3 us-east-1b 10.0.0.3\n"
+		unfenced = `create {,"placement":{"zone":"us-east-1a"}}` + "\npod_of_wait sb-p\n"
+		fenced   = `create {,"placement":{"zone":"us-east-1a"},"failover":{"policy":"recreate"}}` + "\n"
+		passP    = "PASS an unfenced sandbox on worker w1 (sb-p)\n"
+	)
+	for _, c := range []struct {
+		name, workers, creates, cfpod, leases, want, calls string
+	}{
+		{"both on the worker, the fenced one holding a lease", two, "sb-p\nsb-cf", "sb-cf w1 u-cf", "15000",
+			passP + "PASS a failover.policy=recreate sandbox beside it on worker w1 (sb-cf), its pod holding a lease (SB_POD_LEASE_MS=15000)\n" +
+				"failed=0 pw=w1 pz=us-east-1a puid=[u-p] cfid=[sb-cf] cfpod=[sb-cf] cfuid=[u-cf] cflease=[15000] leases=1\n", unfenced + fenced + "pod_of_wait sb-cf\n"},
+		{"a failed read of the lease, then the lease", two, "sb-p\nsb-cf", "sb-cf w1 u-cf", "EMPTY\n15000",
+			passP + "PASS a failover.policy=recreate sandbox beside it on worker w1 (sb-cf), its pod holding a lease (SB_POD_LEASE_MS=15000)\n" +
+				"failed=0 pw=w1 pz=us-east-1a puid=[u-p] cfid=[sb-cf] cfpod=[sb-cf] cfuid=[u-cf] cflease=[15000] leases=2\n", unfenced + fenced + "pod_of_wait sb-cf\n"},
+		{"no lease", two, "sb-p\nsb-cf", "sb-cf w1 u-cf", "EMPTY",
+			passP + `FAIL a failover.policy=recreate sandbox beside it on worker w1 (sb-cf), its pod holding a lease: {"id":"sb-cf"} / owner w1, lease none` + "\n" +
+				"failed=1 pw=w1 pz=us-east-1a puid=[u-p] cfid=[sb-cf] cfpod=[sb-cf] cfuid=[] cflease=[] leases=3\n", unfenced + fenced + "pod_of_wait sb-cf\n"},
+		{"the fenced one on another worker", two, "sb-p\nsb-cf", "sb-cf w2 u-cf", "15000",
+			passP + `FAIL a failover.policy=recreate sandbox beside it on worker w1 (sb-cf), its pod holding a lease: {"id":"sb-cf"} / owner w2, lease 15000` + "\n" +
+				"failed=1 pw=w1 pz=us-east-1a puid=[u-p] cfid=[sb-cf] cfpod=[sb-cf] cfuid=[] cflease=[15000] leases=1\n", unfenced + fenced + "pod_of_wait sb-cf\n"},
+		{"no pod of the fenced one", two, "sb-p\nsb-cf", "", "15000",
+			passP + `FAIL a failover.policy=recreate sandbox beside it on worker w1 (sb-cf), its pod holding a lease: {"id":"sb-cf"} / owner none, lease none` + "\n" +
+				"failed=1 pw=w1 pz=us-east-1a puid=[u-p] cfid=[sb-cf] cfpod=[] cfuid=[] cflease=[] leases=0\n", unfenced + fenced + "pod_of_wait sb-cf\n"},
+		{"the fenced create gives no sandbox", two, "sb-p\nFAIL", "", "15000",
+			passP + "FAIL a failover.policy=recreate sandbox beside it on worker w1: the create gave no sandbox: HTTP 503, curl exit 0, after 2 s: no room\n" +
+				"failed=1 pw=w1 pz=us-east-1a puid=[u-p] cfid=[] cfpod=[] cfuid=[] cflease=[] leases=0\n", unfenced + fenced},
+		{"the unfenced create gives no sandbox", two, "FAIL", "", "15000",
+			"FAIL an unfenced sandbox on worker w1: the create gave no sandbox: HTTP 503, curl exit 0, after 2 s: no room\n" +
+				"failed=1 pw=w1 pz=us-east-1a puid=[] cfid=[] cfpod=[] cfuid=[] cflease=[] leases=0\n", `create {,"placement":{"zone":"us-east-1a"}}` + "\n"},
+		{"no worker but the moved-to one", "w3 us-east-1b 10.0.0.3\n", "sb-p", "", "15000",
+			"FAIL an unfenced sandbox on a worker to cut off: no Serving worker but w3\n" +
+				"failed=1 pw= pz= puid=[] cfid=[] cfpod=[] cfuid=[] cflease=[] leases=0\n", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			writeAnswers(t, out, "create", c.creates)
+			writeAnswers(t, out, "lease_ms_of", c.leases)
+			got := runPodmodeHarness(t, script, "OUT="+out, "STUB_WORKERS="+c.workers, "STUB_CFPOD="+c.cfpod)
+			if got != c.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
+			}
+			if calls := readLog(t, filepath.Join(out, "calls")); calls != c.calls {
+				t.Errorf("calls:\n%s\nwant:\n%s", calls, c.calls)
 			}
 		})
 	}
