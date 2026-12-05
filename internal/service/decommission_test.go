@@ -96,6 +96,17 @@ func TestMoveFences(t *testing.T) {
 	if !f.endEarly("g", "tok-4", now.Add(time.Minute)) || f.restoreEarly("g", now) {
 		t.Fatal("a lapsed fence: wrong early rule")
 	}
+	// A new release between a resume and its start's proof: its set drops
+	// the saved early entry, so the start cannot put back the older,
+	// shorter fence over the new release's.
+	f.set("h", now.Add(time.Minute), "tok-5")
+	if !f.endEarly("h", "tok-5", now) {
+		t.Fatal("tok-5's resume did not end its fence")
+	}
+	f.set("h", now.Add(5*time.Minute), "tok-6")
+	if f.restoreEarly("h", now) || !f.held("h", now.Add(2*time.Minute)) || f.token["h"] != "tok-6" {
+		t.Fatalf("an older fence came back over a newer release's: until +%s, token %q", f.until["h"].Sub(now), f.token["h"])
+	}
 	var nilSvc *Service
 	if nilSvc.moveFenced("a") {
 		t.Fatal("nil service fenced")
