@@ -470,24 +470,34 @@ func TestSealEnvOncePerCreate(t *testing.T) {
 }
 
 // TestSealEnvSandboxCheck: a sandbox that comes back without the sealed
-// env, or with another one, is deleted and the create fails, as a sandbox
-// that comes back ordinary is.
+// env, without its digest, or with another one fails the create, as a
+// sandbox that comes back ordinary does. It is deleted only when the
+// client minted the Idempotency-Key, so the sandbox is this call's; under
+// the caller's own key it is left alone and the error names it.
 func TestSealEnvSandboxCheck(t *testing.T) {
 	k := readEnvKey(t)
 	for _, tc := range []struct {
-		name  string
-		reply func(box []byte) string
-		want  string
+		name   string
+		reply  func(box []byte) string
+		key    string
+		want   string
+		delete bool
 	}{
 		{"no sealed env", func([]byte) string {
 			return `{"id":"sb-noenv","confidential":{"profile":"sealed"}}`
-		}, "sandbox sb-noenv came back without its sealed env"},
+		}, "", "sandbox sb-noenv came back without its sealed env", true},
 		{"another sealed env", func([]byte) string {
 			return `{"id":"sb-other","confidential":{"profile":"sealed","sealed_env":true,"env_digest":"sha256:` + strings.Repeat("0", 64) + `"}}`
-		}, "sandbox sb-other came back with another sealed env"},
+		}, "", "sandbox sb-other came back with another sealed env", true},
 		{"no digest in the answer", func([]byte) string {
-			return `{"id":"sb-ok","confidential":{"profile":"sealed","sealed_env":true}}`
-		}, ""},
+			return `{"id":"sb-nodigest","confidential":{"profile":"sealed","sealed_env":true}}`
+		}, "", "sandbox sb-nodigest came back without its sealed env's digest", true},
+		{"the caller's own key: not deleted", func([]byte) string {
+			return `{"id":"sb-theirs","confidential":{"profile":"sealed"}}`
+		}, "my-key", "sandbox sb-theirs came back without its sealed env", false},
+		{"its own box", func(box []byte) string {
+			return `{"id":"sb-ok","confidential":{"profile":"sealed","sealed_env":true,"env_digest":"` + envbox.Digest(box) + `"}}`
+		}, "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &sealedEnvServer{info: sealedEnvInfoJSON(k, "team:acme"), reply: tc.reply}
@@ -496,15 +506,24 @@ func TestSealEnvSandboxCheck(t *testing.T) {
 			if err := client.SealEnv(context.Background(), &opts, k.der, map[string]string{"K": "v"}); err != nil {
 				t.Fatal(err)
 			}
-			sb, _, err := client.Create(context.Background(), opts)
+			sb, _, err := client.CreateWithIdempotencyKey(context.Background(), opts, tc.key)
 			if tc.want == "" {
 				if err != nil || sb.ID != "sb-ok" || len(s.deletes) != 0 {
 					t.Fatalf("Create = %+v, %v, deletes %v", sb, err, s.deletes)
 				}
 				return
 			}
-			if !errors.Is(err, ErrConfidentialUnsupported) || !strings.Contains(err.Error(), tc.want) || len(s.deletes) != 1 {
-				t.Fatalf("Create = %v, deletes %v; want %q and a delete", err, s.deletes, tc.want)
+			if !errors.Is(err, ErrConfidentialUnsupported) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Create = %v; want %q", err, tc.want)
+			}
+			if tc.delete {
+				if len(s.deletes) != 1 || !strings.Contains(err.Error(), "It was deleted") {
+					t.Fatalf("Create = %v, deletes %v; want a delete", err, s.deletes)
+				}
+				return
+			}
+			if len(s.deletes) != 0 || !strings.Contains(err.Error(), "It was not deleted") {
+				t.Fatalf("Create = %v, deletes %v; under the caller's key nothing is deleted", err, s.deletes)
 			}
 		})
 	}

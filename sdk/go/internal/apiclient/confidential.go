@@ -68,11 +68,16 @@ func (c *Client) prepareConfidentialCreate(ctx context.Context, opts *CreateOpti
 // create reaches an older one that drops the field and makes an ordinary
 // sandbox. Only the client can see that: the sandbox comes back without
 // Confidential, with another profile than the one asked for, or without
-// the sealed env the create sent (or with another one). Then the
-// sandbox is deleted (best effort) and the create fails with
-// ErrConfidentialUnsupported. The error names the sandbox, and says so when
-// the delete failed, so the caller can delete it.
-func (c *Client) checkConfidentialSandbox(ctx context.Context, asked *models.ConfidentialRequest, sb models.Sandbox) error {
+// the sealed env the create sent (or with another one). Then the create
+// fails with ErrConfidentialUnsupported, and the error names the sandbox.
+//
+// The sandbox is deleted (best effort) only when this call made it, which
+// the client knows only when it minted the Idempotency-Key itself
+// (minted): a random key no other call holds, so the sandbox under it is
+// this call's. The answer does not say whether the server created or
+// replayed it. Under the caller's own key the sandbox may be one an
+// earlier call made, so it is left alone and the error says to check it.
+func (c *Client) checkConfidentialSandbox(ctx context.Context, asked *models.ConfidentialRequest, sb models.Sandbox, minted bool) error {
 	if asked == nil {
 		return nil
 	}
@@ -89,6 +94,9 @@ func (c *Client) checkConfidentialSandbox(ctx context.Context, asked *models.Con
 		}
 	}
 	err := fmt.Errorf("%w: sandbox %s %s: a server or node on the way does not know the option", ErrConfidentialUnsupported, sb.ID, reason)
+	if !minted {
+		return fmt.Errorf("%w. It was not deleted: this create used your own idempotency key, so an earlier call may have made it; check it, and delete it if it should not run", err)
+	}
 	// A 404 means it is gone already, which is what the delete is for.
 	if derr := c.Destroy(ctx, sb.ID); derr != nil && !errors.Is(derr, ErrNotFound) {
 		return fmt.Errorf("%w. Deleting it failed (%w); delete it yourself", err, derr)

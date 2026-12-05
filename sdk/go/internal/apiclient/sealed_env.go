@@ -168,10 +168,13 @@ func checkSealedEnvSandbox(asked *models.ConfidentialRequest, got *models.Sandbo
 	if asked == nil || len(asked.SealedEnv) == 0 || got == nil {
 		return ""
 	}
-	if !got.SealedEnv {
+	switch {
+	case !got.SealedEnv:
 		return "came back without its sealed env"
-	}
-	if got.EnvDigest != "" && got.EnvDigest != envbox.Digest(asked.SealedEnv) {
+	case got.EnvDigest == "":
+		// A server that keeps the box always names its digest.
+		return "came back without its sealed env's digest"
+	case got.EnvDigest != envbox.Digest(asked.SealedEnv):
 		return "came back with another sealed env"
 	}
 	return ""

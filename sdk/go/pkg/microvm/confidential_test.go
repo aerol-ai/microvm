@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/aerol-ai/microvm/pkg/envbox"
 	sdktypes "github.com/aerol-ai/microvm/sdk/go/pkg/types"
 )
 
@@ -100,7 +101,7 @@ func TestSealEnv(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
 			_ = json.NewDecoder(r.Body).Decode(&sent)
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"id":"sb-s","runtime":"firecracker-nitro","confidential":{"profile":"sealed","sealed_env":true}}`))
+			_, _ = w.Write([]byte(`{"id":"sb-s","runtime":"firecracker-nitro","confidential":{"profile":"sealed","sealed_env":true,"env_digest":"` + envbox.Digest(sent.Confidential.SealedEnv) + `"}}`))
 		default:
 			http.NotFound(w, r)
 		}
