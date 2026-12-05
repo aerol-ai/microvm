@@ -1252,10 +1252,48 @@ kr() {
 	}
 }
 
+// masked (m1-lib.sh, used for proof.txt and bench.log) writes each line as
+// it comes. Into a file, perl would hold up to about 8 KB until its input
+// ends, and a run stopped meanwhile would lose that much of proof.txt.
+func TestM4MaskedWritesEachLine(t *testing.T) {
+	needTools(t, "perl")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "m.sh")
+	if err := os.WriteFile(p, []byte(shellFunc(t, "m1/m1-lib.sh", "masked")+`masked > "$OUT/out"`+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", p)
+	cmd.Env = append(m4Environ(), "OUT="+dir)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// The input stays open while the file is read: only a flush puts the
+	// line there before the end.
+	defer func() { _ = in.Close(); _ = cmd.Wait() }()
+	if _, err := in.Write([]byte("PASS a 111122223333\n")); err != nil {
+		t.Fatal(err)
+	}
+	want := "PASS a <account>\n"
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		got, _ := os.ReadFile(filepath.Join(dir, "out"))
+		if string(got) == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 10 s the file has %q, want %q: the line is held, not written", got, want)
+		}
+	}
+}
+
 // step_proof masks podmode-cluster.sh's output as it writes proof.txt;
 // writes a line for each FAIL and each NOT PROVEN (as NOT-PROVEN, never
 // FAIL), then the counts with the SKIPs; fails a run that exited 0 with a
-// SKIP; and keeps nothing when the mask fails.
+// SKIP, or with no PASS; and keeps nothing when the mask fails or gives
+// nothing.
 func TestM4StepProofLines(t *testing.T) {
 	needTools(t, "perl")
 	for _, c := range []struct {
@@ -1283,6 +1321,15 @@ func TestM4StepProofLines(t *testing.T) {
 			func(string) string {
 				return "FAIL proof podmode-cluster.sh exited 1, and its output could not be masked, so none of it is kept\n"
 			}, false},
+		// A perl that exits 0 but writes nothing: "0 steps passed" must not pass.
+		{"the mask gives nothing", "PASS a\nPASS b\n", "0", "silent",
+			func(string) string {
+				return "FAIL proof podmode-cluster.sh exited 0, and nothing came out of the mask, so there is nothing to check\n"
+			}, false},
+		{"exited 0, and no PASS", "== the install\n", "0", "",
+			func(p string) string {
+				return "FAIL proof podmode-cluster.sh exited 0: 0 FAIL, 0 PASS, 0 SKIP, 0 NOT PROVEN (each FAIL above; " + p + ")\n"
+			}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
@@ -1303,7 +1350,11 @@ gate() { :; }
 record_machines() { echo "machines $1" >> "$OUT/calls"; }
 x() { echo "x $*" >> "$OUT/calls"; }
 result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }`, []string{"masked"}, []string{"step_proof"},
-				`[ -z "${MASK_FAILS:-}" ] || masked() { cat > /dev/null; return 1; }
+				`case "${MASK_FAILS:-}" in
+  "") ;;
+  silent) masked() { cat > /dev/null; } ;;
+  *) masked() { cat > /dev/null; return 1; } ;;
+esac
 mkdir -p "$sd/evidence"
 step_proof`)
 			runM4Func(t, script, "OUT="+out, "STUB_LINES="+lines, "STUB_RC="+c.rc, "MASK_FAILS="+c.maskFails)
@@ -1327,22 +1378,40 @@ step_proof`)
 
 // step_n1 masks each phase's log as it copies it out of the bench pod:
 // bench.sh masks its N1E lines too, but a line it does not know can still
-// name the account (an ECR image address starts with it).
+// name the account (an ECR image address starts with it). A mask that
+// gives nothing leaves no N1 line, and N1 FAILs (NO DATA), never passes.
 func TestM4N1CopyIsMasked(t *testing.T) {
 	needTools(t, "python3", "perl")
-	out := t.TempDir()
-	script := m4FuncHarness(t, `set -euo pipefail
+	for _, c := range []struct{ name, silent, result string }{
+		{"masked", "", "PASS n1 pm-cold: n=1 failed=0 p50=900"},
+		{"the mask gives nothing", "1", "FAIL n1 NO DATA: no N1 line in "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			script := m4FuncHarness(t, `set -euo pipefail
 sd="$OUT" dry=0 HERE="$M4_DIR"
 gate() { :; }; bench_up() { :; }; worker_pods() { echo w1; }; api_cordon() { :; }; api_uncordon() { :; }
 machine_of() { echo m1; }; k() { :; }; wait_until() { return 0; }; bench_done() { :; }; bench_stop() { :; }
 say() { :; }; record_machines() { :; }
 result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }
-kubectl() { case "$*" in *"cat /tmp/n1-"*) echo "N1 pm-cold warning: image 111122223333.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:1 not found" ;; esac; }`,
-		[]string{"masked"}, []string{"step_n1"}, `step_n1`)
-	runM4Func(t, script, "OUT="+out, "M4_DIR="+k8sFile(t, "m4"))
-	got := readLog(t, filepath.Join(out, "evidence", "n1", "bench.log"))
-	if !strings.Contains(got, "image <account>.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:1") || strings.Contains(got, "111122223333") {
-		t.Errorf("bench.log is not masked:\n%s", got)
+kubectl() {
+  case "$*" in *"cat /tmp/n1-"*)
+    local p="$*"; p="${p##*/tmp/n1-}"; p="${p%.log}"
+    echo "N1 $p 1: 900 ms"
+    echo "N1 $p warning: image 111122223333.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:1 not found" ;;
+  esac
+}`, []string{"masked"}, []string{"step_n1"}, `[ -z "${SILENT:-}" ] || masked() { cat > /dev/null; }
+step_n1`)
+			runM4Func(t, script, "OUT="+out, "M4_DIR="+k8sFile(t, "m4"), "SILENT="+c.silent,
+				"M4_N1_COLD=1", "M4_N1_WARM=1", "M4_N1_BURST=1", "M4_N1_EXEC=1")
+			got := readLog(t, filepath.Join(out, "evidence", "n1", "bench.log"))
+			if strings.Contains(got, "111122223333") || (c.silent == "" && !strings.Contains(got, "N1 pm-exec warning: image <account>.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:1")) {
+				t.Errorf("bench.log is not masked:\n%s", got)
+			}
+			if m4 := readLog(t, filepath.Join(out, "m4.txt")); !strings.HasPrefix(m4, c.result) || strings.Count(m4, "\n") != 1 {
+				t.Errorf("m4.txt: %q, want one line that starts %q", m4, c.result)
+			}
+		})
 	}
 }
 

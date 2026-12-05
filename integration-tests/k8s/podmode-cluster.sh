@@ -349,26 +349,39 @@ while read -r name zone wip; do gateway_step "$name" "$zone" "$wip"; done <<<"$w
 # refused connect (7) would mean they reached the other worker's pod. From
 # the first sandbox made above, to any other worker.
 curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
-other_ip="$(awk -v f="$first_ip" '$3 != f {print $3; exit}' <<<"$workers")"
-# A SKIP only for a cause that already FAILed above: no sandbox made (each
-# gateway step failed), or fewer than two workers. A second worker with
-# no address is a FAIL here: nothing above failed for it.
-if [[ -z "$first_id" ]]; then
-  skip "a sandbox reaches its own worker's proxy, and no other worker's" "no sandbox was made above"
-elif [[ "$(grep -c . <<<"$workers")" -lt 2 ]]; then
-  skip "a sandbox reaches its own worker's proxy, and no other worker's" "no second worker (above)"
-elif [[ -z "$other_ip" ]]; then
-  step "a sandbox reaches its own worker's proxy, and no other worker's" 1 "no other worker has a pod address: $(tr '\n' ';' <<<"$workers")"
-else
-  out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
-  grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
-  out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
-  [[ "$(curl_rc "$out")" == 28 && "$out" != *"code=200"* ]]
-  step "the same sandbox cannot reach another worker's proxy ($other_ip; curl $(curl_rc "$out"))" $? "$out"
-  out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
-  [[ "$(curl_rc "$out")" == 28 ]]
-  step "nor another worker's DNS port ($other_ip:53, TCP; curl $(curl_rc "$out"))" $? "$out"
-fi
+# cross_worker_step: the check above, from first_id (on first_ip) to the
+# next worker in workers. A SKIP only for a cause that already FAILed
+# above: no sandbox made (each gateway step failed), or fewer than two
+# workers. A second worker with no address is a FAIL here: nothing above
+# failed for it.
+#
+# curl's exit is read before each check: a $(...) in step's text runs
+# after the check, and step would read its exit (0), not the check's, so
+# the step would always pass.
+cross_worker_step() {
+  local other_ip out crc
+  other_ip="$(awk -v f="$first_ip" '$3 != f {print $3; exit}' <<<"$workers")"
+  if [[ -z "$first_id" ]]; then
+    skip "a sandbox reaches its own worker's proxy, and no other worker's" "no sandbox was made above"
+  elif [[ "$(grep -c . <<<"$workers")" -lt 2 ]]; then
+    skip "a sandbox reaches its own worker's proxy, and no other worker's" "no second worker (above)"
+  elif [[ -z "$other_ip" ]]; then
+    step "a sandbox reaches its own worker's proxy, and no other worker's" 1 "no other worker has a pod address: $(tr '\n' ';' <<<"$workers")"
+  else
+    out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
+    grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
+    out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
+    crc="$(curl_rc "$out")"
+    [[ "$crc" == 28 && "$out" != *"code=200"* ]]
+    step "the same sandbox cannot reach another worker's proxy ($other_ip; curl $crc)" $? "$out"
+    out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
+    crc="$(curl_rc "$out")"
+    [[ "$crc" == 28 ]]
+    step "nor another worker's DNS port ($other_ip:53, TCP; curl $crc)" $? "$out"
+  fi
+  return 0
+}
+cross_worker_step
 
 # pod_state <pod> <uid>: one read of the pod, by UID, as
 #   there <phase> <deletionTimestamp or -> <owners> <exit or -> <message>
@@ -416,6 +429,28 @@ pod_answer() {
     sleep 1
   done
   echo "$st"
+}
+# old_pod_gone_step <pod> <uid>: the old pod (by UID) is gone before the
+# new one runs. Only gone passes: there fails, and so does error (reads
+# that kept failing prove nothing).
+old_pod_gone_step() {
+  local old_state
+  old_state="$(pod_answer "$1" "$2")"
+  [[ "$old_state" == gone ]]; step "the old pod (by UID) is gone before the new one runs" $? "the old pod: $old_state"
+}
+# sweep_step: once worker wa has left the cluster (its AerolNode is gone),
+# its unfenced sandbox's pod (upod, by UID uuid) is deleted. Only the
+# API's NotFound (or a new pod of the name) is deleted: a failed read
+# proves nothing (m4p-1205b), so it never passes this.
+sweep_step() {
+  local swept=1 ust=""
+  for _ in $(seq 1 180); do
+    k -n "$ns" get aerolnode "$wa" >/dev/null 2>&1 && { sleep 2; continue; }
+    read -r ust _ <<<"$(pod_state "$upod" "$uuid")"
+    if [[ "$ust" == gone ]]; then swept=0; break; fi
+    sleep 2
+  done
+  step "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "$swept" "the pod: ${ust:-not read}; $(k -n "$sns" get pod "$upod" -o wide 2>&1 | mask | tail -1)"
 }
 # who_deleted <pod> <lost worker>: who asked for the old pod's delete, from
 # the logs of the last 15 minutes: a worker taking the sandbox over (kubepod
@@ -508,7 +543,7 @@ watch_old_pod() {
 # (failed reads, or a pod that went away), that is a FAIL: a SKIP here
 # once left a run green with drain never tried (review of #1612).
 drain_step() {
-  local owner uid n _
+  local owner uid n t_moved _
   if [[ -z "$new_uid" ]]; then
     skip "drain: the fenced sandbox moves, and its rules hold" "no recreated pod (the failover above)"
     return 0
@@ -539,8 +574,11 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
     [[ "$n" -gt 1 ]] && overlap=1
     sleep 2
   done
+  # The time is read before the check: a $(...) in step's text would run
+  # after it, and step would read that command's exit, not the check's.
+  t_moved=$(( ($(now_ms) - t_drain) / 1000 ))
   [[ -n "$moved_uid" && "$moved_owner" != "$fowner" && "$overlap" == 0 ]]
-  step "drain: worker $fowner's fenced sandbox moves to $moved_owner, $(( ($(now_ms) - t_drain) / 1000 )) s after the decommission, never beside its old pod" $? "owner $moved_owner overlap $overlap"
+  step "drain: worker $fowner's fenced sandbox moves to $moved_owner, $t_moved s after the decommission, never beside its old pod" $? "owner $moved_owner overlap $overlap"
   if [[ -n "$moved_uid" ]]; then
     mip="$(k -n "$wns" get pod "$moved_owner" -o jsonpath='{.status.podIP}')"
     for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
@@ -616,8 +654,7 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
   t_new=$(now_ms)
   [[ -n "$new_uid" && "$new_owner" != "$wa" && "$overlap" == 0 ]]
   step "the sandbox is recreated on worker $new_owner, $(( (t_new - t_lost) / 1000 )) s after $wa went, never beside its old pod" $? "owner $new_owner uid $new_uid overlap $overlap"
-  old_state="$(pod_answer "$fpod" "$fuid")"
-  [[ "$old_state" == gone ]]; step "the old pod (by UID) is gone before the new one runs" $? "the old pod: $old_state"
+  old_pod_gone_step "$fpod" "$fuid"
   if [[ -z "$new_uid" ]]; then
     skip "after the failover: the recreated sandbox's gateway and files" "no new pod"
   else
@@ -632,16 +669,7 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
   if [[ -z "$upod" ]]; then
     skip "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "no unfenced sandbox pod"
   else
-    # Only the API's NotFound (or a new pod of the name) is deleted: a
-    # failed read proves nothing (m4p-1205b), so it never passes this.
-    swept=1 ust=""
-    for _ in $(seq 1 180); do
-      k -n "$ns" get aerolnode "$wa" >/dev/null 2>&1 && { sleep 2; continue; }
-      read -r ust _ <<<"$(pod_state "$upod" "$uuid")"
-      if [[ "$ust" == gone ]]; then swept=0; break; fi
-      sleep 2
-    done
-    step "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "$swept" "the pod: ${ust:-not read}; $(k -n "$sns" get pod "$upod" -o wide 2>&1 | mask | tail -1)"
+    sweep_step
   fi
 
   echo "== drain"

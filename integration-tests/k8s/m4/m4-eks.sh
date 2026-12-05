@@ -580,18 +580,25 @@ step_proof() {
     result FAIL proof "podmode-cluster.sh exited $rc, and its output could not be masked, so none of it is kept"
     return 0
   fi
+  # The proof always prints its steps. Nothing out of the mask (a perl that
+  # exits 0 but writes nothing) would read as "0 steps passed" and pass.
+  if [[ ! -s "$out" ]]; then
+    result FAIL proof "podmode-cluster.sh exited $rc, and nothing came out of the mask, so there is nothing to check"
+    return 0
+  fi
   grep -E '^(PASS|FAIL|SKIP|NOT PROVEN) ' "$out" | sed 's/^/proof: /' >&2 || true
   # One result line for each FAIL and each NOT PROVEN, so none hides
   # another; then the counts, SKIPs too. NOT PROVEN lines do not fail the
   # run. A SKIP is only ever behind a FAIL (podmode-cluster.sh's skip), so
-  # a SKIP in a run that exited 0 is a FAIL here as well.
+  # a SKIP in a run that exited 0 is a FAIL here as well. So is a run with
+  # no PASS at all: whatever it printed, no check was seen to pass.
   while IFS= read -r l; do result FAIL proof "${l#FAIL }"; done < <(grep '^FAIL ' "$out")
   while IFS= read -r l; do result NOT-PROVEN proof "${l#NOT PROVEN }"; done < <(grep '^NOT PROVEN ' "$out")
   passes="$(grep -c '^PASS ' "$out" || true)"
   fails="$(grep -c '^FAIL ' "$out" || true)"
   skips="$(grep -c '^SKIP ' "$out" || true)"
   np="$(grep -c '^NOT PROVEN ' "$out" || true)"
-  if [[ "$rc" == 0 && "$skips" == 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $passes steps passed, $skips skipped, $np not proven"
+  if [[ "$rc" == 0 && "$skips" == 0 && "$passes" -gt 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $passes steps passed, $skips skipped, $np not proven"
   else result FAIL proof "podmode-cluster.sh exited $rc: $fails FAIL, $passes PASS, $skips SKIP, $np NOT PROVEN (each FAIL above; $out)"; fi
 }
 
