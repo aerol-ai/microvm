@@ -254,8 +254,10 @@ func (s *Service) snapshotMoverFor(sb *models.Sandbox) (snapshotMover, error) {
 
 // ReleaseForSnapshotMove stops and fences id, as ReleaseForMove does, and
 // names target as the only node that may pull its bundle. lifetime is the
-// incarnation the leader chose to move, as for ReleaseForMove (R10).
-func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime string) string {
+// incarnation the leader chose to move, as for ReleaseForMove (R10). token
+// is the move's handoff token: the fence keeps it, so only a resume for
+// this release ends it early (ResumeMove).
+func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifetime, token string) string {
 	id, target = strings.TrimSpace(id), strings.TrimSpace(target)
 	sb, err := s.store.Get(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -292,7 +294,7 @@ func (s *Service) ReleaseForSnapshotMove(ctx context.Context, id, target, lifeti
 		ctx = runtime.WithCheckpoint(ctx)
 	}
 	s.moveTargets.set(id, target)
-	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot)
+	out := s.stopOne(ctx, id, lifetime, releaseForSnapshot, token)
 	if out != MoveReleased {
 		s.moveTargets.clear(id)
 	}
@@ -443,7 +445,7 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 			return derr
 		}
 	}
-	s.movesIn.set(id, time.Now().Add(s.moveTimings.inFence()))
+	s.movesIn.set(id, time.Now().Add(s.moveTimings.inFence()), "")
 	placed := false
 	var mover snapshotMover
 	defer func() {
@@ -822,7 +824,7 @@ func (s *Service) resumeMovedIn(ctx context.Context) {
 	now := time.Now()
 	for id, at := range pending {
 		if until := at.Add(s.moveTimings.inFence()); now.Before(until) {
-			s.movesIn.set(id, until)
+			s.movesIn.set(id, until, "")
 		}
 		s.armMovedInCheck(ctx, id, 0)
 	}
