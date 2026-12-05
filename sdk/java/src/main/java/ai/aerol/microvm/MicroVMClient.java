@@ -362,6 +362,16 @@ public class MicroVMClient {
      * this call. Either way it is sent unchanged on each of the call's
      * automatic retries, so a create retried after a timeout gets back the
      * sandbox the first attempt made instead of making a second one.
+     *
+     * <p>With {@link ConfidentialOptions#setEnv}, the env is sealed here, in
+     * this process, to the customer's env key
+     * ({@link ConfidentialOptions#setEnvKey(String)}, the public key
+     * {@code aws kms get-public-key} prints), and only the sandbox's measured
+     * guest opens it. The create sends the sealed box only, never the plain
+     * env. It is sealed once per call, so the call's retries resend the same
+     * bytes; a second call seals anew, which with your own idempotency key
+     * gets {@code idempotency_key_reused} (get the sandbox instead). A local
+     * refusal throws {@link MicroVMSealedEnvException} before any request.
      */
     public Sandbox create(CreateOptions options) {
         if (options != null && options.confidential != null) {
@@ -384,21 +394,15 @@ public class MicroVMClient {
      * check before it can reach an upgraded server while the create reaches
      * an older one that drops the option and makes an ordinary sandbox. Only
      * the client can see that: the sandbox comes back without
-     * {@code confidential}, or with another profile than the one asked for.
-     * Then the sandbox is deleted (best effort) and the create fails with
+     * {@code confidential}, or with another profile than the one asked for,
+     * or without the sealed env it sent. Then the sandbox is deleted (best
+     * effort) and the create fails with
      * {@link MicroVMConfidentialUnsupportedException} naming it.
      */
     private void checkConfidentialSandbox(ConfidentialOptions asked, SandboxData sandbox) {
-        String want = asked.getProfile() == null ? "" : asked.getProfile().trim().toLowerCase(Locale.ROOT);
-        String reason;
-        if (sandbox.confidential == null) {
-            reason = "came back without confidential";
-        } else {
-            String got = sandbox.confidential.profile == null ? "" : sandbox.confidential.profile;
-            if (want.isEmpty() || got.trim().toLowerCase(Locale.ROOT).equals(want)) {
-                return;
-            }
-            reason = "came back with profile \"" + got + "\", not \"" + want + "\"";
+        String reason = confidentialMismatch(asked, sandbox);
+        if (reason == null) {
+            return;
         }
         RuntimeException deleteError = null;
         try {
@@ -411,12 +415,38 @@ public class MicroVMClient {
         throw new MicroVMConfidentialUnsupportedException(sandbox.id, reason, deleteError);
     }
 
+    /** Why a confidential create's sandbox is not what it asked for, or null when it is. */
+    private static String confidentialMismatch(ConfidentialOptions asked, SandboxData sandbox) {
+        if (sandbox.confidential == null) {
+            return "came back without confidential";
+        }
+        String want = asked.getProfile() == null ? "" : asked.getProfile().trim().toLowerCase(Locale.ROOT);
+        String got = sandbox.confidential.profile == null ? "" : sandbox.confidential.profile;
+        if (!want.isEmpty() && !got.trim().toLowerCase(Locale.ROOT).equals(want)) {
+            return "came back with profile \"" + got + "\", not \"" + want + "\"";
+        }
+        if (!(asked instanceof SealedConfidential)) {
+            return null;
+        }
+        // A node that dropped the box starts the program without its env,
+        // and another digest means the box was swapped on the way.
+        if (!sandbox.confidential.sealedEnv) {
+            return "came back without its sealed env";
+        }
+        String digest = sandbox.confidential.envDigest;
+        if (digest != null && !digest.isEmpty() && !digest.equals(((SealedConfidential) asked).digest)) {
+            return "came back with another sealed env";
+        }
+        return null;
+    }
+
     /**
      * Whether a create with {@code confidential} can be placed now
-     * ({@code available}) and which profiles it can ask for. Any caller that
-     * can read sandboxes may ask. It only reads, so a retry is safe, and it
-     * never names a node. {@link #create} calls it by itself once, before the
-     * first confidential create.
+     * ({@code available}), which profiles it can ask for, and the env key and
+     * owner a sealed env is sealed for. Any caller that can read sandboxes
+     * may ask. It only reads, so a retry is safe, and it never names a node.
+     * {@link #create} calls it by itself once, before the first confidential
+     * create, and before every create that seals env.
      */
     public ConfidentialInfo confidentialInfo() {
         ConfidentialInfo info = doJson("GET", versioned("/confidential"), null, ConfidentialInfo.class);
@@ -425,6 +455,9 @@ public class MicroVMClient {
         }
         if (info.profiles == null) {
             info.profiles = new ArrayList<>();
+        }
+        if (info.owner == null) {
+            info.owner = "";
         }
         return info;
     }
@@ -438,13 +471,12 @@ public class MicroVMClient {
      * can only run on firecracker-nitro. The caller's options are not changed.
      */
     private CreateOptions prepareConfidentialCreate(CreateOptions options) {
+        ConfidentialOptions asked = options.confidential;
+        if (asked.getEnv() != null || asked.getEnvKey() != null) {
+            return sealConfidentialCreate(options);
+        }
         if (!confidentialSupported.get()) {
-            try {
-                confidentialInfo();
-            } catch (MicroVMNotFoundException e) {
-                throw new MicroVMConfidentialUnsupportedException();
-            }
-            confidentialSupported.set(true);
+            askConfidentialInfo();
         }
         if (trimToNull(options.runtime) != null) {
             return options;
@@ -452,6 +484,105 @@ public class MicroVMClient {
         CreateOptions copy = copyCreateOptions(options);
         copy.runtime = "firecracker-nitro";
         return copy;
+    }
+
+    /** GET /v1/confidential for a create: a 404 is a server too old to know the option. */
+    private ConfidentialInfo askConfidentialInfo() {
+        ConfidentialInfo info;
+        try {
+            info = confidentialInfo();
+        } catch (MicroVMNotFoundException e) {
+            throw new MicroVMConfidentialUnsupportedException();
+        }
+        confidentialSupported.set(true);
+        return info;
+    }
+
+    /**
+     * Seals {@code confidential.env} for a create and returns the options to
+     * send: a copy whose confidential field holds the box only. Every local
+     * check runs before any request. Then it asks the server for its env key
+     * and the owner on every such create, as the owner depends on the
+     * credential and the key can change, but it seals only to the caller's
+     * key: a server that named another key could read the env.
+     */
+    private CreateOptions sealConfidentialCreate(CreateOptions options) {
+        ConfidentialOptions asked = options.confidential;
+        Map<String, String> env = asked.getEnv();
+        byte[] keyInput = asked.getEnvKey();
+        if (keyInput == null) {
+            throw EnvBox.refuse("confidential.env needs confidential.envKey: the env key's public key, as aws kms get-public-key prints it");
+        }
+        if (env == null) {
+            throw EnvBox.refuse("confidential.envKey without confidential.env: there is no env to seal");
+        }
+        byte[] plain = EnvBox.encodeEnv(env);
+        try {
+            if (options.env != null && !options.env.isEmpty()) {
+                throw EnvBox.refuse("plain env on a confidential create would reach the host in the clear; put it in confidential.env, which the SDK seals");
+            }
+            String profile = asked.getProfile() == null ? "" : asked.getProfile().trim().toLowerCase(Locale.ROOT);
+            if (!profile.isEmpty() && !profile.equals(EnvBox.PROFILE_SEALED)) {
+                throw EnvBox.refuse("a sealed env needs the \"sealed\" profile: with \"open\" the host can run commands in the guest and read the program's env");
+            }
+            byte[] envKey = EnvBox.envKeyDer(keyInput);
+            String image = EnvBox.imageDigest(options.image);
+            String command = EnvBox.commandText(options.containerCommand);
+
+            ConfidentialInfo info = askConfidentialInfo();
+            if (info.envKey == null) {
+                throw new MicroVMConfidentialUnavailableException(409, MicroVMConfidentialUnavailableException.CODE,
+                    "no node opens a sealed env now: GET /v1/confidential names no env key", null);
+            }
+            if (!EnvBox.VERSION.equals(info.envKey.alg)) {
+                throw EnvBox.refuse("the server's env key is for " + info.envKey.alg + "; this SDK seals "
+                    + EnvBox.VERSION + " only: upgrade the SDK");
+            }
+            if (!java.util.Arrays.equals(decodeBase64OrNull(info.envKey.publicKey), envKey)) {
+                throw EnvBox.refuse("the server's env key (" + info.envKey.keyArn + ") is not the key in confidential.envKey: "
+                    + "seal with the public key of the key the server names, or fix the server's settings");
+            }
+            EnvBox.Header header = new EnvBox.Header(
+                info.envKey.keyArn, image, EnvBox.PROFILE_SEALED, info.owner, command);
+            CreateOptions copy = copyCreateOptions(options);
+            copy.env = null;
+            if (trimToNull(copy.runtime) == null) {
+                copy.runtime = "firecracker-nitro";
+            }
+            copy.confidential = new SealedConfidential(EnvBox.seal(envKey, header, plain));
+            return copy;
+        } finally {
+            java.util.Arrays.fill(plain, (byte) 0);
+        }
+    }
+
+    private static byte[] decodeBase64OrNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            return java.util.Base64.getDecoder().decode(value);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The confidential field of a create that sealed env: the profile and
+     * the box (base64 on the wire, as Jackson writes a byte[]), never the
+     * plain env or the env key, which the superclass keeps out of JSON.
+     */
+    static final class SealedConfidential extends ConfidentialOptions {
+        @com.fasterxml.jackson.annotation.JsonProperty("sealed_env")
+        private final byte[] sealedEnv;
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private final String digest;
+
+        SealedConfidential(byte[] box) {
+            setProfile(EnvBox.PROFILE_SEALED);
+            this.sealedEnv = box;
+            this.digest = EnvBox.digest(box);
+        }
     }
 
     /** A fresh create key: 128 random bits as 32 lowercase hex characters. */
