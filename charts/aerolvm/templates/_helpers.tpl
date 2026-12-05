@@ -117,6 +117,17 @@ with no path (cloudidentity.ValidateIssuerURL): every pod would crash. */}}
 {{- if and $issuer (not (regexMatch "^https://[^/?#@[:space:]]+/?$" $issuer)) }}
 {{- fail (printf "cloudIdentity.issuerURL %q is not an HTTPS address with no path, such as https://api.example.com: every node would refuse to start." $issuer) }}
 {{- end }}
+{{- /* sandboxd refuses at boot a KMS key with no issuer
+(config.validateConfidential): a confidential guest gets its disk key as the
+sandbox's role, with the sandbox's OIDC token. The key reaches every pod
+(worker.extraEnv, and SB_CONFIDENTIAL_* on servers and gateways), so every
+pod would crash. worker.extraEnv's issuer counts in single mode only: cluster
+mode refuses it above. */}}
+{{- $kmsKey := index $env "SB_CONFIDENTIAL_KMS_KEY_ARN" | default "" | toString | trim }}
+{{- $envIssuer := index $env "SB_IDENTITY_ISSUER_URL" | default "" | toString | trim }}
+{{- if and $kmsKey (not $issuer) (not $envIssuer) }}
+{{- fail "worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN needs cloudIdentity.issuerURL: every node with a KMS key refuses to start without the cloud identity issuer, which a confidential sandbox's guest uses to get its key. Set cloudIdentity.issuerURL to your API's HTTPS address, such as https://api.example.com." }}
+{{- end }}
 {{- if and $fileOn (not $identity.enabled) }}
 {{- fail "identity.file needs identity.enabled=true: with API tokens off, sandboxd never reads the identity file." }}
 {{- end }}
