@@ -1035,6 +1035,53 @@ the skip.
 
 ---
 
+## No alert for sandboxes a decommission keeps not moving (cluster, alerts)
+
+- **What:** a decommission counts a confidential sandbox that waits for a
+  worker with its key as `not_moved`, not `failed`: a KMS sandbox only
+  workers with another KMS key could take (#1608), and a sealed-env
+  sandbox no worker's env key opens (#1620). So
+  `AerolVMDecommissionMovesFailing`, which reads `failed` only, stays
+  quiet, and those sandboxes still stop at the deadline. Today an
+  operator has to watch
+  `aerolvm_cluster_decommission_moves_total{key="not_moved"}` by hand
+  (`setup/runbooks/kubernetes.md`, AerolVMDecommissionMovesFailing).
+- **Why it waits:** `not_moved` is right for one pass (a key may be on its
+  way to the workers), and the deadline still stops the sandbox, so
+  nothing runs on the wrong worker. The gap is a warning before the stop.
+- **Fix ideas:** a warning alert when `not_moved` grows on every pass for
+  as long as the decommission's deadline leaves room for a fix (for
+  example 30 minutes); or one series per reason (`not_moved` split by the
+  KMS key and the env key) so the alert can name what is missing.
+- **Where to start:** `decommissionMoves` in
+  `internal/cluster/decommission.go`; the `aerolvm.kubernetes.decommission`
+  group in `charts/aerolvm/monitoring/rules.yaml`; the alert list in
+  `setup/prometheus/k8s_chart_test.go`.
+
+---
+
+## The 409 for a sealed env no worker opens can send a client in a loop (confidential, docs)
+
+- **What:** a create sealed to an env key no worker has gets 409
+  `confidential_unavailable: no node opens env sealed to the env key this
+  sealed env names: seal it to the key GET /v1/confidential names`. But
+  `GET /v1/confidential` answers from the node that gets the call, so
+  while the env key changes it may name the new key before any worker has
+  it. A client that follows the advice seals to that key again and gets
+  the same 409. The docs row now says what to do then (seal to the old
+  key, or wait until every worker has the new key).
+- **Why it waits:** it fails closed and ends when the key change ends; the
+  docs cover the window.
+- **Fix ideas:** have `GET /v1/confidential` name only an env key some
+  worker that takes sandboxes reports (by fingerprint), or list each key
+  the workers have; or name the keys the fleet has in the 409 itself (by
+  fingerprint, never the ARN).
+- **Where to start:** `models.SealedEnvKeyUnavailableError` in
+  `pkg/models/confidential.go`; the `/v1/confidential` handler in
+  `pkg/api/v1/`; `capacity.Snapshot.ConfidentialEnvKey`.
+
+---
+
 ## Done
 
 ## Daytona delete and Runloop shutdown of a sandbox on a deleted node (API, cluster)
