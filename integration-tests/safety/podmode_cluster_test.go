@@ -123,35 +123,57 @@ k() { echo "k $*" >> "$OUT/calls"; echo "from the API: arn:aws:eks:us-east-1:111
 	}
 }
 
-// How the fenced sandbox's old pod ended: exit 75 with an "aerolvm:"
-// message is its lease (a PASS, even after a delete); a delete or a
-// removal before that is NOT PROVEN, with who asked; any other end, or
-// none, is a FAIL; and an owner (garbage collection could remove it) is a
-// FAIL of its own. NOT PROVEN never sets failed.
+// How the fenced sandbox's old pod ended after the failover, by the rule
+// the cut-off check uses too (lease_end): a worker taking the sandbox over
+// that asked to delete it while it still ran, or deleted or removed it
+// with no lease end, is a FAIL, even when its lease ended it next (review
+// of #1623: that was a false PASS here); exit 75 with an "aerolvm:"
+// message is otherwise its lease, a PASS that names who asked for a
+// delete, if one was seen; a delete or a removal by anyone else before
+// that is NOT PROVEN, with who asked; any other end, or none, is a FAIL;
+// and an owner (garbage collection could remove it) is a FAIL of its own.
+// NOT PROVEN never sets failed.
 func TestPodmodeClusterLeaseVerdict(t *testing.T) {
-	script := podmodeHarness(t, "", []string{"lease_verdict"},
+	script := podmodeHarness(t, "", []string{"lease_end", "lease_verdict"},
 		`lease_verdict "$@"; echo "failed=$failed"`)
+	const (
+		name     = "the fenced sandbox's old pod ends by its lease"
+		takeover = "worker w2 taking the sandbox over"
+		sweep    = "the operator sweeping w1's pods"
+	)
 	for _, c := range []struct {
 		name string
-		args []string // s ended del gone errs owners who
+		args []string // s ended alive del gone errs owners who
 		want []string
 	}{
-		{"its lease", []string{"18", "75 aerolvm: the lease ran out", "", "", "0", "0", ""},
-			[]string{"PASS the fenced sandbox's old pod ends by its lease, 18 s after its worker went (exit 75 aerolvm: the lease ran out; delete asked at none seen", "failed=0"}},
-		{"its lease, after a delete", []string{"18", "75 aerolvm: x", "12", "", "0", "0", ""},
-			[]string{"PASS the fenced sandbox's old pod ends by its lease", "delete asked at 12, ", "failed=0"}},
-		{"deleted first", []string{"30", "", "12", "30", "2", "0", "worker w2 taking the sandbox over"},
-			[]string{"NOT PROVEN the fenced sandbox's old pod ends by its lease: it was deleted first, 12 s after its worker went (asked by worker w2 taking the sandbox over), then gone;",
-				"2 failed reads, 0 owners", "failed=0"}},
-		{"deleted, then ended", []string{"20", "143 -", "12", "", "0", "0", ""},
+		{"its lease", []string{"18", "75 aerolvm: the lease ran out", "16", "", "", "0", "0", ""},
+			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: the lease ran out; last seen running at 16, delete asked at none seen, gone at not seen, 0 failed reads, 0 owners)\n", "failed=0"}},
+		// Asked to delete it at 12 s, it still ran at 14 s.
+		{"its lease, after a takeover's delete", []string{"18", "75 aerolvm: x", "14", "12", "", "0", "0", takeover},
+			[]string{"FAIL " + name + ", 18 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at 12, then exit 75 aerolvm: x): its lease should have ended it first; last seen running at 14, delete asked at 12,", "failed=1"}},
+		// The delete first seen in the read that found the lease's end.
+		{"its lease, a takeover's delete seen with it", []string{"18", "75 aerolvm: x", "14", "18", "", "0", "0", takeover},
+			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: x; last seen running at 14, delete asked at 18, gone at not seen, 0 failed reads, 0 owners; the delete asked by " + takeover + ")\n", "failed=0"}},
+		{"its lease, after the operator's delete", []string{"18", "75 aerolvm: x", "14", "12", "", "0", "0", sweep},
+			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: x; last seen running at 14, delete asked at 12, gone at not seen, 0 failed reads, 0 owners; the delete asked by " + sweep + ")\n", "failed=0"}},
+		{"its lease, after a delete no log line names", []string{"18", "75 aerolvm: x", "14", "12", "", "0", "0", ""},
+			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: x; last seen running at 14, delete asked at 12, gone at not seen, 0 failed reads, 0 owners; the delete asked by no log line names it)\n", "failed=0"}},
+		// No lease end at all: the takeover stopped it.
+		{"deleted first, by a takeover", []string{"30", "", "10", "12", "30", "2", "0", takeover},
+			[]string{"FAIL " + name + ", 30 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at 12, then gone): its lease should have ended it first;", "2 failed reads, 0 owners", "failed=1"}},
+		{"deleted first, by the operator", []string{"30", "", "10", "12", "30", "2", "0", sweep},
+			[]string{"NOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + sweep + "), then gone;", "2 failed reads, 0 owners", "failed=0"}},
+		{"deleted, then ended", []string{"20", "143 -", "10", "12", "", "0", "0", ""},
 			[]string{"NOT PROVEN", "(asked by no log line names it), then exit 143 -;", "failed=0"}},
-		{"removed at once", []string{"20", "", "", "20", "0", "0", ""},
-			[]string{"NOT PROVEN the fenced sandbox's old pod ends by its lease: it was removed at once, gone 20 s after its worker went", "failed=0"}},
-		{"another end", []string{"20", "1 -", "", "", "0", "0", ""},
-			[]string{"FAIL the fenced sandbox's old pod ends by its lease, 20 s after its worker went: it ended another way: exit 1 -", "failed=1"}},
-		{"no end", []string{"120", "", "", "", "3", "0", ""},
-			[]string{"FAIL the fenced sandbox's old pod ends by its lease, 120 s after its worker went: it did not end;", "failed=1"}},
-		{"an owner", []string{"18", "75 aerolvm: x", "", "", "0", "1", ""},
+		{"removed at once", []string{"20", "", "18", "", "20", "0", "0", ""},
+			[]string{"NOT PROVEN " + name + ": it was removed at once, gone 20 s after its worker went", "failed=0"}},
+		{"removed at once, by a takeover", []string{"20", "", "18", "", "20", "0", "0", takeover},
+			[]string{"FAIL " + name + ", 20 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at none seen, then gone)", "failed=1"}},
+		{"another end", []string{"20", "1 -", "18", "", "", "0", "0", ""},
+			[]string{"FAIL " + name + ", 20 s after its worker went: it ended another way: exit 1 -", "failed=1"}},
+		{"no end", []string{"120", "", "120", "", "", "3", "0", ""},
+			[]string{"FAIL " + name + ", 120 s after its worker went: it did not end;", "failed=1"}},
+		{"an owner", []string{"18", "75 aerolvm: x", "", "", "", "0", "1", ""},
 			[]string{"FAIL the fenced sandbox's old pod has no owner, so no garbage collector removes it: 1 ownerReferences", "PASS the fenced", "failed=1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -165,6 +187,60 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 				if !strings.Contains(string(out), w) {
 					t.Errorf("lacks %q:\n%s", w, out)
 				}
+			}
+		})
+	}
+}
+
+// failover_lease_step, the failover's lease check, with watch_lease,
+// watch_old_pod and the verdict as they are: who asked is read whenever a
+// delete or a removal was seen, a lease end after it too, and the time
+// the pod was last seen running reaches the verdict (review of #1623). A
+// takeover's delete of a running pod, then its lease's end, is a FAIL; the
+// operator's delete, or one no log line names, then its lease's end, is a
+// PASS that names who asked. The clock moves 2 s at each read of it.
+func TestPodmodeClusterFailoverLeaseStep(t *testing.T) {
+	script := podmodeHarness(t, `fpod=sb-f fuid=u-f wa=w1 sns=aerolvm-sandboxes
+now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$OUT/clock"; echo $((n * 2000)); }
+sleep() { :; }
+who_deleted() { echo "who_deleted $1 $2" >> "$OUT/calls"; printf '%s' "$STUB_WHO"; }
+k() { printf '%s' "$STUB_PHASE"; }
+`+answersStub("pod_state"), []string{"lease_end", "lease_verdict", "watch_old_pod", "watch_lease", "failover_lease_step"},
+		`failover_lease_step 0; echo "failed=$failed"`)
+	const (
+		name     = "the fenced sandbox's old pod ends by its lease"
+		running  = "there Running - 0 - -\n"
+		deleting = "there Running 2026-12-06T01:50:00Z 0 - -\n"
+		takeover = "worker w2 taking the sandbox over"
+		sweep    = "the operator sweeping w1's pods"
+		asked    = "who_deleted sb-f w1\n"
+	)
+	// Running at 2-10 s, the delete seen at 12 s while it ran, its lease's
+	// end at 14 s; the clock's next read, 16 s, is when the watch ended.
+	deletedThenLease := strings.Repeat(running, 5) + deleting + "there Failed 2026-12-06T01:50:00Z 0 75 aerolvm: the lease ran out"
+	const rec = "last seen running at 12, delete asked at 12, gone at not seen, 0 failed reads, 0 owners"
+	for _, c := range []struct{ name, answers, who, phase, want, calls string }{
+		{"a takeover's delete, then its lease", deletedThenLease, takeover, "Failed",
+			"   the old pod: then Failed\nFAIL " + name + ", 16 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at 12, then exit 75 aerolvm: the lease ran out): its lease should have ended it first; " + rec + "\nfailed=1\n", asked},
+		{"the operator's delete, then its lease", deletedThenLease, sweep, "Failed",
+			"   the old pod: then Failed\nPASS " + name + ", 16 s after its worker went (exit 75 aerolvm: the lease ran out; " + rec + "; the delete asked by " + sweep + ")\nfailed=0\n", asked},
+		{"a delete no log line names, then its lease", deletedThenLease, "", "Failed",
+			"   the old pod: then Failed\nPASS " + name + ", 16 s after its worker went (exit 75 aerolvm: the lease ran out; " + rec + "; the delete asked by no log line names it)\nfailed=0\n", asked},
+		// No delete seen: no one is asked.
+		{"its lease, no delete", strings.Repeat(running, 5) + "there Failed - 0 75 aerolvm: the lease ran out", takeover, "Failed",
+			"   the old pod: then Failed\nPASS " + name + ", 14 s after its worker went (exit 75 aerolvm: the lease ran out; last seen running at 10, delete asked at none seen, gone at not seen, 0 failed reads, 0 owners)\nfailed=0\n", ""},
+		{"swept at once", running + "gone", sweep, "",
+			"   the old pod: then gone\nNOT PROVEN " + name + ": it was removed at once, gone 4 s after its worker went, never seen being deleted or ending (asked by " + sweep + "); last seen running at 2, delete asked at none seen, gone at 4, 0 failed reads, 0 owners\nfailed=0\n", asked},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			writeAnswers(t, out, "pod_state", c.answers)
+			got := runPodmodeHarness(t, script, "OUT="+out, "STUB_WHO="+c.who, "STUB_PHASE="+c.phase)
+			if got != c.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
+			}
+			if calls := readLog(t, filepath.Join(out, "calls")); calls != c.calls {
+				t.Errorf("calls:\n%s\nwant:\n%s", calls, c.calls)
 			}
 		})
 	}
@@ -1421,7 +1497,7 @@ k() {
 // delete no log line names, with no lease end, is NOT PROVEN. NOT PROVEN
 // never sets failed.
 func TestPodmodeClusterCutLeaseVerdict(t *testing.T) {
-	script := podmodeHarness(t, "pw=aerolvm-general-kert6", []string{"cut_lease_name", "cut_lease_verdict"},
+	script := podmodeHarness(t, "pw=aerolvm-general-kert6", []string{"lease_end", "cut_lease_name", "cut_lease_verdict"},
 		`cut_lease_verdict "$@"; echo "failed=$failed"`)
 	const (
 		name     = "the fenced sandbox's pod on cut-off worker aerolvm-general-kert6 ends by its lease"
@@ -1522,7 +1598,7 @@ now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; n=$((n + 1));
 sleep() { :; }
 who_deleted() { echo "who_deleted $1 $2" >> "$OUT/calls"; printf '%s' "$STUB_WHO"; }
 watch_recreate() { echo "watch_recreate $1 $2 $3 $4" >> "$OUT/calls"; new_owner="$STUB_NEW_OWNER" new_uid="$STUB_NEW_UID" overlap="$STUB_OVERLAP"; }
-`+answersStub("pod_state"), []string{"cut_lease_name", "cut_lease_verdict", "watch_old_pod", "cut_lease_step"},
+`+answersStub("pod_state"), []string{"lease_end", "cut_lease_name", "cut_lease_verdict", "watch_old_pod", "watch_lease", "cut_lease_step"},
 		`cut_lease_step 0 "$STUB_SEEN_MS"; echo "failed=$failed"`)
 	const (
 		name     = "the fenced sandbox's pod on cut-off worker aerolvm-general-kert6 ends by its lease"

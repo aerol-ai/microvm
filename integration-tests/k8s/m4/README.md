@@ -276,7 +276,9 @@ What is still open, and what the kit now does about it:
   NOT PROVEN, with who asked. If the sandbox is made again within 90 s
   of the worker being seen cut off (a deadline on the clock; each
   kubectl read bounded at 10 s), it must be on another worker, never
-  beside its old pod. The failover's own lease check is as it was.
+  beside its old pod. The failover's own lease check reads the pod's end
+  by the same rule, in the same function, so a takeover's delete of a
+  pod that still ran is a FAIL there too.
 - **A sandbox in the second zone.** Not tried in m4p-1205c: with one
   worker Serving, the gateway step made a sandbox in us-east-1a only. The
   wait for two Serving workers (above) should give it its second worker.
