@@ -17,6 +17,15 @@ import (
 // after New wouldn't change what peers see.
 func newTestClusterWithRole(t *testing.T, nodeID, role string, bootstrap bool, gossipPeers []string) (*Cluster, func()) {
 	t.Helper()
+	return newTestClusterWithRoleCfg(t, nodeID, role, bootstrap, gossipPeers, nil)
+}
+
+// newTestClusterWithRoleCfg is newTestClusterWithRole with edit applied to
+// the config before the cluster starts. Its loops read c.cfg (the
+// dead-owner loop copies all of it every tick), so a test that writes a
+// setting after New races with them.
+func newTestClusterWithRoleCfg(t *testing.T, nodeID, role string, bootstrap bool, gossipPeers []string, edit func(*config.Config)) (*Cluster, func()) {
+	t.Helper()
 	testClusterMu.Lock()
 	dir := t.TempDir()
 	apiURL := fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t))
@@ -37,6 +46,9 @@ func newTestClusterWithRole(t *testing.T, nodeID, role string, bootstrap bool, g
 		ClusterCapacityGossipInterval: time.Second,
 		ClusterTLSDir:                 writeTestClusterTLSDir(t, nodeID),
 		ClusterInternalListenAddr:     "127.0.0.1:0",
+	}
+	if edit != nil {
+		edit(&cfg)
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
