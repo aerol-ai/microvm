@@ -55,7 +55,9 @@
 #   f8        a split worker pod force-deleted with sandboxes running leaves
 #             nothing on its machine
 #   final     verify, evidence
-#   down      the chart and its volumes, cluster.sh down, leak-check.sh
+#   down      the chart and its volumes, cluster.sh down, leak-check.sh; a
+#             leak, a leak check that could not run, or a spend past the
+#             limit fails the run (exit 6)
 # Not in `all`: verifynow (aerolvm k8s verify on its own, labelled
 # M1_VERIFY_LABEL), for a run resumed by hand; teardown (diag, then down:
 # what on_exit runs, with no terminal).
@@ -63,7 +65,16 @@
 # up, setup, build and install are what the rest needs: one that fails ends
 # the run (and `all` tears it down unless M1_KEEP=1). Every later step is a
 # check: a failure is a FAIL line in .state/<name>/m1.txt, its diagnostics
-# are saved, and the run goes on.
+# are saved, and the run goes on. Once every step has run (for `all`, once
+# it is down) a FAIL line this run wrote makes it exit 7.
+#
+# Exit codes: 0 no FAIL; 2 refused (a bad setting, the gate, an AWS CLI too
+# old for the leak check); 3 the estimate passed M1_CEILING; 5 stopped (the
+# cost limit, or no split worker after switch1), torn down; 6 down found
+# something of the run left, could not check, or a spend past the limit;
+# 7 a check FAILed; 129, 130, 143 a hangup, Ctrl-C or TERM. A run with both
+# 6 and 7 exits 6. Only 7 is a verdict of a run that went to its end:
+# on_exit never tears down for it.
 #
 # Cost guards: up refuses when cost.py's worst case passes M1_CEILING. After
 # every step the spend so far and its projection go to .state/<name>/cost.log;
@@ -1070,17 +1081,26 @@ step_down() {
   # evidence; remove the folder by hand once the leak check is clean.
   x "$K8S/cluster.sh" down "$name"
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
-  # A leak check that could not run (exit 2) checked nothing: a FAIL line
-  # with its reason, as in M4, so the record never reads as a clean down.
+  # As in M4: anything of the run still in AWS, a leak check that could
+  # not run (exit 2: it checked nothing), or a spend past the limit fails
+  # the run: a FAIL line now, and exit 6 once the steps are done (the run
+  # is down, so it is not torn down again). A leak used to leave no FAIL
+  # line and exit 0.
   local leak_rc=0
   run_leak_check "$HERE/leak-check.sh" "$name" "${M1_VM_NAME:-$name-vm}" || leak_rc=$?
   if [[ "$leak_rc" == 2 ]]; then
     say "down: the leak check could not run; see $sd/leaks.err"
     result FAIL leak-check "$(leak_not_run)"
+    down_failed=1
   elif [[ "$leak_rc" != 0 ]]; then
     say "down: something is left; see $sd/leaks.txt"
+    result FAIL leak-check "something of $name is left in AWS: $(grep -Ev ': none$|^artifact bucket|^leak-check:' "$sd/leaks.txt" 2>/dev/null | head -5 | tr '\n' ';')"
+    down_failed=1
   fi
-  cost_check down || true
+  if ! cost_check down; then
+    result FAIL cost "the run's spend passed \$${M1_COST_LIMIT:-6.15}; see $sd/cost.log"
+    down_failed=1
+  fi
 }
 
 # --- cost and results -------------------------------------------------------------
@@ -1195,12 +1215,24 @@ run_all=0
 [[ "$run_all" == 1 ]] && steps=("${core[@]}" "${checks[@]}" down)
 torn=0
 stop_teardown=0
+# down_failed: down found something of the run left in AWS, could not
+# check, or a spend past the limit (step_down).
+down_failed=0
+# results_from: how many lines the results file had before this run. The
+# FAIL lines after them are this run's own; an earlier run of the name
+# wrote the rest, and they do not decide this run's exit.
+results_from=0
+if [[ -f "$sd/m1.txt" ]]; then results_from="$(wc -l < "$sd/m1.txt" | tr -d ' ')"; fi
+# verdict: set just before exit 7. A run that ends because a check FAILed
+# ran every step it was asked for: not a reason to tear it down.
+verdict=0
 # on_exit: whatever ends the script (a failed command in a step, a step
 # that returns non-zero, the cost limit, Ctrl-C, TERM, or a closed
 # terminal) tears the run down
 # for `all` (and after stop_run, or with M1_TEARDOWN_ON_EXIT=1), unless
-# M1_KEEP=1. Only a cluster this process made (made_here, set just before
-# cluster.sh up) or passed the gate for: never after a refused estimate,
+# M1_KEEP=1 or it is the verdict exit (7). Only a cluster this process
+# made (made_here, set just before cluster.sh up) or passed the gate for:
+# never after a refused estimate,
 # so an older cluster that used the name is not taken down. A gate that
 # refuses after this run's own up (an STS blip) does not keep it up:
 # cluster.sh down checks the account itself.
@@ -1215,7 +1247,7 @@ on_exit() {
   # write must not end this handler (errexit): nothing more goes to it.
   # The teardown's output still reaches $sd/teardown.log (below).
   if [[ "$rc" == 129 ]]; then exec > /dev/null 2>&1 < /dev/null || true; fi
-  if [[ "$rc" != 0 && ( "$run_all" == 1 || "$stop_teardown" == 1 || "${M1_TEARDOWN_ON_EXIT:-0}" == 1 ) &&
+  if [[ "$rc" != 0 && "$verdict" == 0 && ( "$run_all" == 1 || "$stop_teardown" == 1 || "${M1_TEARDOWN_ON_EXIT:-0}" == 1 ) &&
         "${M1_KEEP:-0}" != 1 && "$torn" == 0 && "$dry" != 1 && -f "$sd/terraform.tfstate" ]] &&
      [[ "$made_here" == 1 || ( "$refused" == 0 && "$gated" == 1 ) ]]; then
     teardown=1
@@ -1275,3 +1307,16 @@ for s in "${steps[@]}"; do
     stop_run "no worker came back in split after the first switch"
   fi
 done
+# A leak, a leak check that could not run, or an overspend that down found
+# fails the run, after it is down (torn=1, so on_exit does not tear it down
+# again).
+[[ "$down_failed" == 0 ]] || { say "the run is down, but down found a problem (FAIL lines in $sd/m1.txt)"; exit 6; }
+# A check that FAILed fails the run too (exit 7), once every step asked
+# for has run and, for `all`, the run is down: the FAIL lines in m1.txt
+# say which. Only this run's lines count.
+fails="$(tail -n "+$((results_from + 1))" "$sd/m1.txt" 2>/dev/null | grep -c '^FAIL ' || true)"
+if [[ "${fails:-0}" != 0 ]]; then
+  verdict=1
+  say "$fails FAIL line(s) in $sd/m1.txt: the run fails (exit 7)"
+  exit 7
+fi
