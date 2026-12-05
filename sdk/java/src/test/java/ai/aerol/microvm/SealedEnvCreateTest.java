@@ -453,11 +453,16 @@ class SealedEnvCreateTest {
         otherDigest.put("env_digest", "sha256:" + "00".repeat(32));
         Map<String, Object> noDigest = new LinkedHashMap<>(noSealedEnv);
         noDigest.put("sealed_env", true);
+        Map<String, Object> emptyDigest = new LinkedHashMap<>(noDigest);
+        emptyDigest.put("env_digest", "");
+        // A server that keeps the box always names its digest, so an answer
+        // without one fails as an answer with another one does.
         Object[][] cases = {
             {"no sealed_env", noSealedEnv, "sandbox sb-sealed came back without its sealed env"},
             {"sealed_env false", sealedFalse, "sandbox sb-sealed came back without its sealed env"},
             {"another digest", otherDigest, "sandbox sb-sealed came back with another sealed env"},
-            {"no digest", noDigest, null},
+            {"no digest", noDigest, "sandbox sb-sealed came back without its sealed env's digest"},
+            {"an empty digest", emptyDigest, "sandbox sb-sealed came back without its sealed env's digest"},
         };
         for (Object[] c : cases) {
             List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
@@ -468,11 +473,6 @@ class SealedEnvCreateTest {
                 ? created(body, confidential)
                 : sealing.apply(line, body));
             try {
-                if (c[2] == null) {
-                    assertEquals("sb-sealed", clientFor(server).create(sealedCreate(Map.of("API_TOKEN", CANARY))).id);
-                    assertEquals(List.of("GET /v1/confidential", "POST /v1/sandboxes"), lines(seen), (String) c[0]);
-                    continue;
-                }
                 MicroVMConfidentialUnsupportedException err = assertThrows(MicroVMConfidentialUnsupportedException.class,
                     () -> clientFor(server).create(sealedCreate(Map.of("API_TOKEN", CANARY))), (String) c[0]);
                 assertEquals("sb-sealed", err.getSandboxId());
@@ -481,6 +481,120 @@ class SealedEnvCreateTest {
                 noCanary(err.getMessage());
                 assertEquals(List.of("GET /v1/confidential", "POST /v1/sandboxes", "DELETE /v1/sandboxes/sb-sealed"),
                     lines(seen), (String) c[0]);
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
+    /**
+     * Under the caller's own idempotency key the answer may be a replay of a
+     * sandbox an earlier call made, and it does not say which. So a sandbox
+     * that comes back wrong is left alone, for any reason, and the error
+     * names it and says it was not deleted. getOrCreate's create sends the
+     * caller's key too, and mints one when there is none, as create does.
+     */
+    @Test
+    void aSandboxUnderTheCallersKeyIsRefusedButNotDeleted() throws Exception {
+        Map<String, Object> noDigest = new LinkedHashMap<>();
+        noDigest.put("profile", "sealed");
+        noDigest.put("sealed_env", true);
+        Map<String, Object> otherDigest = new LinkedHashMap<>(noDigest);
+        otherDigest.put("env_digest", "sha256:" + "00".repeat(32));
+        Map<String, Object> noSealedEnv = Map.of("profile", "sealed");
+        Map<String, Object> openProfile = Map.of("profile", "open");
+        Object[][] cases = {
+            // name, create answer's confidential, wanted reason, through getOrCreate
+            {"no sealed env", noSealedEnv, "came back without its sealed env", false},
+            {"no digest", noDigest, "came back without its sealed env's digest", false},
+            {"another digest", otherDigest, "came back with another sealed env", false},
+            {"another profile", openProfile, "came back with profile \"open\", not \"sealed\"", false},
+            {"getOrCreate, no digest", noDigest, "came back without its sealed env's digest", true},
+        };
+        for (Object[] c : cases) {
+            String name = (String) c[0];
+            @SuppressWarnings("unchecked")
+            Map<String, Object> confidential = (Map<String, Object>) c[1];
+            boolean viaGetOrCreate = (Boolean) c[3];
+            for (String callerKey : new String[] {"order-42", null}) {
+                List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
+                BiFunction<String, byte[], Reply> sealing = sealingServer("team:acme");
+                HttpServer server = start(seen, (line, body) -> line.equals("GET /v1/sandboxes")
+                    ? new Reply(200, "[]")
+                    : line.equals("POST /v1/sandboxes") ? created(body, confidential) : sealing.apply(line, body));
+                try {
+                    MicroVMClient client = clientFor(server);
+                    CreateOptions options = sealedCreate(Map.of("API_TOKEN", CANARY)).setIdempotencyKey(callerKey);
+                    MicroVMConfidentialUnsupportedException err = assertThrows(MicroVMConfidentialUnsupportedException.class,
+                        () -> {
+                            if (viaGetOrCreate) {
+                                client.getOrCreate("app", options);
+                            } else {
+                                client.create(options);
+                            }
+                        }, name);
+                    assertEquals("sb-sealed", err.getSandboxId(), name);
+                    assertTrue(err.getMessage().contains("sandbox sb-sealed " + c[2]), name + ": " + err.getMessage());
+                    noCanary(err.getMessage());
+                    List<String> want = new ArrayList<>();
+                    if (viaGetOrCreate) {
+                        want.add("GET /v1/sandboxes");
+                    }
+                    want.add("GET /v1/confidential");
+                    want.add("POST /v1/sandboxes");
+                    Seen post = seen.get(want.size() - 1);
+                    if (callerKey == null) {
+                        // A key the SDK minted: the sandbox is this call's, so it is deleted.
+                        assertTrue(post.idempotencyKey.matches("[0-9a-f]{32}"), post.idempotencyKey);
+                        assertTrue(err.getMessage().endsWith("It was deleted."), name + ": " + err.getMessage());
+                        want.add("DELETE /v1/sandboxes/sb-sealed");
+                        assertEquals(want, lines(seen), name);
+                        continue;
+                    }
+                    assertEquals(callerKey, post.idempotencyKey, name);
+                    assertNull(err.getCause(), name);
+                    assertTrue(err.getMessage().endsWith("It was not deleted: this create used your own idempotency key, "
+                        + "so an earlier call may have made it; check it, and delete it if it should not run."),
+                        name + ": " + err.getMessage());
+                    assertEquals(want, lines(seen), name + ": no DELETE under the caller's key");
+                } finally {
+                    server.stop(0);
+                }
+            }
+        }
+    }
+
+    /**
+     * getOrCreate runs create's local sealed-env checks before its name
+     * lookup, so a sealed env the SDK would refuse fails before any request,
+     * even when a sandbox with the name exists.
+     */
+    @Test
+    void getOrCreateRefusesABadSealedEnvBeforeTheLookup() throws Exception {
+        Map<String, String> env = Map.of("API_TOKEN", CANARY);
+        Object[][] cases = {
+            {"env without envKey", new CreateOptions().setImage(IMAGE).setConfidential(new ConfidentialOptions().setEnv(env)),
+                "sealed env: confidential.env needs confidential.envKey"},
+            {"envKey without env", new CreateOptions().setImage(IMAGE).setConfidential(new ConfidentialOptions().setEnvKey(ENV_KEY_B64)),
+                "sealed env: confidential.envKey without confidential.env"},
+            {"an image by tag", sealedCreate(env).setImage("registry.example.com/team/app:latest"),
+                "sealed env: the image must be named by its digest"},
+            {"plain env too", sealedCreate(env).setEnv(Map.of("API_TOKEN", CANARY)),
+                "sealed env: plain env on a confidential create would reach the host in the clear"},
+            {"a bad key", new CreateOptions().setImage(IMAGE).setConfidential(new ConfidentialOptions().setEnv(env).setEnvKey("not a key")),
+                "sealed env: the env key: not a SubjectPublicKeyInfo"},
+        };
+        for (Object[] c : cases) {
+            List<Seen> seen = Collections.synchronizedList(new ArrayList<>());
+            // The name exists: without the check first, getOrCreate would return it.
+            HttpServer server = start(seen, (line, body) -> new Reply(200,
+                List.of(Map.of("id", "sb-app", "name", "app", "image", IMAGE, "status", "started"))));
+            try {
+                MicroVMSealedEnvException err = assertThrows(MicroVMSealedEnvException.class,
+                    () -> clientFor(server).getOrCreate("app", (CreateOptions) c[1]), (String) c[0]);
+                assertTrue(err.getMessage().startsWith((String) c[2]), c[0] + ": " + err.getMessage());
+                noCanary(err.getMessage());
+                assertEquals(List.of(), lines(seen), (String) c[0]);
             } finally {
                 server.stop(0);
             }

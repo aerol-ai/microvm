@@ -157,10 +157,15 @@ final class EnvBox {
     }
 
     /**
-     * Test hook: {@link #seal} with the one-time key and the nonce given, so
-     * the tests make the vectors' bytes. {@code ephScalar} is the private
-     * key (32 bytes, big-endian); {@code ephPublic} is its public key's SPKI,
-     * as the JDK has no public API that derives the point from a scalar.
+     * Test hook only: {@link #seal} with the one-time key and the nonce
+     * given, as the vectors need a fixed one-time key and nonce to make their
+     * bytes. Two boxes sealed with one key and nonce break AES-GCM's secrecy,
+     * so nothing but EnvBoxTest calls this: the class is package-private, and
+     * no method in the package passes it caller input. Create seals through
+     * {@link #seal}, which makes a fresh one-time key and nonce every call.
+     * {@code ephScalar} is the private key (32 bytes, big-endian);
+     * {@code ephPublic} is its public key's SPKI, as the JDK has no public
+     * API that derives the point from a scalar.
      */
     static byte[] sealWith(byte[] ephScalar, byte[] ephPublic, byte[] nonce, byte[] envKey, Header h, byte[] plain) {
         ECPrivateKey eph;
