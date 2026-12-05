@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -287,18 +288,43 @@ func TestCreateAPIErrors(t *testing.T) {
 	})
 }
 
+// TestCreateCallerContextEnds: the create is answered, then the caller's
+// context ends while the driver waits for the pod to start. The pod must
+// still be deleted, so the undo runs on a context of its own. The context
+// ends from the fake on the driver's first read of the pod, which comes
+// only after the answer, never on a timer: a short deadline could run out
+// first on a loaded machine, before the pod was even made, and leave
+// nothing to delete.
 func TestCreateCallerContextEnds(t *testing.T) {
 	f := newFakeAPI(t)
 	d := newTestDriver(t, f, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// waiting counts the reads of the stored pod made while the caller
+	// still waited. Only the wait for the start makes one, after the
+	// create was answered. A create that got no answer reads the pod too,
+	// but only once the caller's context has ended (undoUnanswered, the
+	// path of TestCreateGetsNoAnswer).
+	var waiting atomic.Int32
+	f.setKubelet(func(*Pod) {
+		if ctx.Err() == nil {
+			waiting.Add(1)
+		}
+		cancel()
+	})
 	_, err := d.Create(ctx, testReq, testID, "tok", nil)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Create = %v, want the caller's deadline", err)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "did not start") {
+		t.Fatalf("Create = %v, want the caller's context, ended while the pod started", err)
+	}
+	if waiting.Load() == 0 {
+		t.Fatal("no read of the pod came while the caller waited: the create was never answered")
 	}
 	// The undo ran on a context of its own, after the caller's ended.
-	if dc := f.deleteCalls(); len(dc) != 1 {
-		t.Errorf("deletes = %+v, want the pod deleted", dc)
+	if dc := f.deleteCalls(); len(dc) != 1 || dc[0].uid != "uid-1" {
+		t.Errorf("deletes = %+v, want the pod deleted by its UID", dc)
+	}
+	if hasSpec(d, testID) {
+		t.Error("spec kept for a create that failed")
 	}
 }
 

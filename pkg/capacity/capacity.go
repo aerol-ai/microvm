@@ -18,10 +18,13 @@
 package capacity
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -255,6 +258,15 @@ type Snapshot struct {
 	// Placement sends a create with a sealed env only to a node that sets
 	// it; an older build omits it and gets none.
 	SealedEnv bool `json:"sealed_env,omitempty"`
+	// ConfidentialKMS is the fingerprint of the KMS key and identity issuer
+	// this node's confidential guests wrap their disk keys for
+	// (ConfidentialKMSFingerprint), set only with ConfidentialGuests and a
+	// KMS key. A KMS sandbox's disk moves only between nodes of one
+	// fingerprint: a target's start refuses a disk key wrapped for another
+	// key or issuer (internal/cluster snapshotTargetFits). A hash, so
+	// capacity data carries neither the key ARN nor its account. A peer
+	// that leaves it out (an older build, or no KMS key) takes no such move.
+	ConfidentialKMS string `json:"confidential_kms,omitempty"`
 	// OwnershipLeaseFile is true when this node writes its ownership lease
 	// for the runtime supervisor (SB_OWNERSHIP_LEASE_FILE), so its
 	// recreate-policy sandboxes freeze at the lease limit even with
@@ -393,6 +405,27 @@ type HostInfo struct {
 	// SealedEnv: those guests open a create's sealed env; reported only
 	// with ConfidentialGuests. Static; reported in Snapshot.
 	SealedEnv bool
+	// ConfidentialKMS is those guests' KMS fingerprint
+	// (ConfidentialKMSFingerprint); empty without a KMS key. Static;
+	// reported in Snapshot only with ConfidentialGuests.
+	ConfidentialKMS string
+}
+
+// ConfidentialKMSFingerprint is the fingerprint of the KMS settings a
+// node's confidential guests wrap their disk keys for: the key ARN and the
+// identity issuer, the two values a start compares with the ones the disk
+// key was wrapped for. Hex SHA-256 over a domain tag and each value after
+// its length, so no two pairs of values share one. "" without a key ARN.
+func ConfidentialKMSFingerprint(keyARN, issuer string) string {
+	if keyARN == "" {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte("aerolvm-kms-v1"))
+	for _, v := range []string{keyARN, issuer} {
+		h.Write([]byte("|" + strconv.Itoa(len(v)) + ":" + v))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Admitter is the thread-safe admission controller. Construct with New and
@@ -471,6 +504,15 @@ func (a *Admitter) confidentialProfile() string {
 		return ""
 	}
 	return a.host.ConfidentialProfile
+}
+
+// confidentialKMS is the KMS fingerprint the snapshot reports: only on a
+// host that runs confidential guests, as for the profile.
+func (a *Admitter) confidentialKMS() string {
+	if !a.host.ConfidentialGuests {
+		return ""
+	}
+	return a.host.ConfidentialKMS
 }
 
 // ParkReclaimer gives up to slots warm-pool slots back to the admitter and
@@ -1005,6 +1047,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		ConfidentialGuests:        a.host.ConfidentialGuests,
 		ConfidentialProfile:       a.confidentialProfile(),
 		SealedEnv:                 a.host.ConfidentialGuests && a.host.SealedEnv,
+		ConfidentialKMS:           a.confidentialKMS(),
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),
