@@ -13,8 +13,9 @@
 # injects: internal/runtime/firecracker/coldboot_agent.go) and
 # spb-attest-init, nsm-attest, a static guest tool that asks /dev/nsm for
 # an attestation document, spb-kms-ecdh with spb-ecdh-init (the
-# kms-ecdh-spike step's tool and init), and envbox-seal (the sandboxd-kms
-# step's sealed env boxes, sealed as the SDK seals them with pkg/envbox).
+# kms-ecdh-spike step's tool and init; the sandboxd-kms step's hand-off
+# probe is the same tool), and envbox-seal (the sandboxd-kms step's sealed
+# env boxes, sealed as the SDK seals them with pkg/envbox).
 # Creates the jailer user, IPv4 forwarding and
 # a NAT rule so guests reach the internet through their TAPs.
 #
@@ -51,7 +52,8 @@ export PATH=/usr/local/go/bin:$PATH GOFLAGS=-buildvcs=false
 mkdir -p "$src/cmd/spb-nsm-attest"
 grep -v '^//go:build ignore$' "$kit/nsm-attest.go" >"$src/cmd/spb-nsm-attest/main.go"
 (cd "$src" && CGO_ENABLED=0 go build -ldflags "-s -w" -o "$D/nsm-attest" ./cmd/spb-nsm-attest)
-# spb-kms-ecdh (the kms-ecdh-spike step): the kit's tool with a copy of the
+# spb-kms-ecdh (the kms-ecdh-spike step, and the sandboxd-kms step's
+# hand-off probe, which a sandbox's own program runs): the kit's tool with a copy of the
 # measured init's own files, not its main.go, so its NSM calls, STS and KMS
 # client and CMS opener are the init's code. A module of its own: the init
 # imports the standard library only. The init itself is not changed. A
@@ -66,7 +68,7 @@ printf 'module spbkmsecdh\n\ngo %s\n' "$gov" >"$D/ecdh-build/go.mod"
 if (cd "$D/ecdh-build" && CGO_ENABLED=0 GOWORK=off go build -ldflags "-s -w" -o "$D/spb-kms-ecdh" .); then
   ecdh_ok=yes
 else
-  echo "setup: spb-kms-ecdh did not build; the kms-ecdh-spike step will fail"
+  echo "setup: spb-kms-ecdh did not build; the kms-ecdh-spike step and the sandboxd-kms step's hand-off probe will fail"
 fi
 
 # envbox-seal (the sandboxd-kms step's sealed env): the kit's tool built

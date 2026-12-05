@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"archive/tar"
 	"bytes"
 	"cmp"
 	"crypto/ecdh"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/confidential"
@@ -32,8 +35,9 @@ import (
 // spb_kms_aws.py for its AWS pieces). These tests keep, off the machine
 // and with no AWS call: the AWS script's dry run prints every call it
 // would make, and its key policy pins exactly PCR0 (the release's),
-// PCR17 (the sealed profile), PCR19 (computed here with pkg/confidential)
-// and the encryption context, with no wildcard principal; its up and down
+// PCR17 (the sealed profile), PCR19 (computed here with pkg/confidential),
+// PCR20 (the hand-off's first value, pkg/confidential) and the encryption
+// context, with no wildcard principal; its up and down
 // against a fake boto3 (an account that forbids a public bucket, pieces
 // already gone, pieces of another run); spb.sh's dry run makes and removes
 // the pieces around the machine and ships kms.env in the kit; and the
@@ -50,6 +54,9 @@ const (
 	kmsDryPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ=="
 	// The sealed profile's PCR17, as the task and the key policy name it.
 	kmsSealedPCR17 = "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3"
+	// PCR20 after the guest's first extend, before the hand-off, as both
+	// key policies pin it (pkg/confidential HandoffPinnedHex).
+	kmsHandoffPCR20 = "802d51d766f922046e67b3b084a57457c72f6eb2e4784c1760660d2ccb664bc25d8260646eb3a6a0bad7c585aa247534"
 )
 
 // kmsAWSHarness runs spb_kms_aws.py in this process with boto3 replaced:
@@ -444,6 +451,9 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 	if sealed := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, confidential.ProfileSealed)); sealed != kmsSealedPCR17 {
 		t.Fatalf("the sealed profile's PCR17 is %s, want %s", sealed, kmsSealedPCR17)
 	}
+	if h := confidential.HandoffPinnedHex(); h != kmsHandoffPCR20 {
+		t.Fatalf("the hand-off's pinned PCR20 is %s, want %s", h, kmsHandoffPCR20)
+	}
 	if !confidential.KnownProfile(profile) {
 		t.Fatalf("profile %q", profile)
 	}
@@ -460,7 +470,8 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 				"StringEqualsIgnoreCase": map[string]any{
 					"kms:RecipientAttestation:PCR0":  pcr0,
 					"kms:RecipientAttestation:PCR17": pcr17,
-					"kms:RecipientAttestation:PCR19": pcr19},
+					"kms:RecipientAttestation:PCR19": pcr19,
+					"kms:RecipientAttestation:PCR20": kmsHandoffPCR20},
 				"StringEquals": map[string]any{
 					"kms:EncryptionContext:" + cloudidentity.SessionTagSandbox: "${aws:PrincipalTag/" + cloudidentity.SessionTagSandbox + "}",
 					"kms:EncryptionContext:purpose":                            "disk"}}},
@@ -494,6 +505,14 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
 			"Resource":  "*",
 			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}},
+		// ...and a document made after the hand-off: the sandbox's own
+		// code shares the guest, its token and its NSM, but its documents
+		// show PCR20's second value (or none at all, from a guest that
+		// never extends it), so it gets no key material.
+		map[string]any{"Sid": "NoKeyMaterialAfterTheHandoff", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR20": kmsHandoffPCR20}}},
 	}}
 	if !reflect.DeepEqual(kpol, wantKP) {
 		got, _ := json.MarshalIndent(kpol, "", " ")
@@ -526,7 +545,8 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 // key: the env key (ECC_NIST_P256, KEY_AGREEMENT) made after the disk
 // key's policy, its exact policy (DeriveSharedSecret with ECDH for the
 // role, only with an attestation of the release's PCR0, the sealed
-// profile's PCR17 and the run's PCR19, and the four Denies), its public
+// profile's PCR17, the run's PCR19 and the hand-off's PCR20, and the five
+// Denies), its public
 // key read, and then up's own DeriveSharedSecret with no attestation,
 // which the policy refuses. The cost line counts both keys.
 func checkEnvKeyUpCalls(t *testing.T, out, run, pcr0 string) {
@@ -584,12 +604,14 @@ func checkEnvKeyUpCalls(t *testing.T, out, run, pcr0 string) {
 				"StringEqualsIgnoreCase": map[string]any{
 					"kms:RecipientAttestation:PCR0":  pcr0,
 					"kms:RecipientAttestation:PCR17": kmsSealedPCR17,
-					"kms:RecipientAttestation:PCR19": pcr19},
+					"kms:RecipientAttestation:PCR19": pcr19,
+					"kms:RecipientAttestation:PCR20": kmsHandoffPCR20},
 				"StringEquals": map[string]any{"kms:KeyAgreementAlgorithm": "ECDH"}}},
 		deny("NoKeyMaterialWithoutAttestation", map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR0": "true"}}),
 		deny("NoKeyMaterialForAnotherImage", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}),
 		deny("NoKeyMaterialUnlessSealed", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR17": kmsSealedPCR17}}),
 		deny("NoKeyMaterialForAnotherRoleOrIssuer", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}),
+		deny("NoKeyMaterialAfterTheHandoff", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR20": kmsHandoffPCR20}}),
 	}}
 	if got := jsonField(t, envPolicy, "Policy"); !reflect.DeepEqual(got, wantPolicy) {
 		g, _ := json.MarshalIndent(got, "", " ")
@@ -1011,7 +1033,10 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 // audit log's guest_attestation and identity.token_issued records. Its
 // guests open a sealed env with the env key's private half (envKey), as a
 // guest does with KMS's Z, check a box's header at BOOT, and measure its
-// digest (PCR16 env=). fault names the one thing it gets wrong.
+// digest (PCR16 env=). Its programs run the hand-off probe (part h) as a
+// guest after the hand-off does: the tar the step sends comes to one TCP
+// listener (serveProbes), the answer is served at /probe/<ip>/. fault
+// names the one thing it gets wrong.
 type kmsStandIn struct {
 	mu                             sync.Mutex
 	dir, envFile                   string
@@ -1028,6 +1053,110 @@ type kmsStandIn struct {
 	canaries []string
 	roleOK   bool
 	noted    bool
+	// probeBin is the kit's spb-kms-ecdh (SPB_PROBE); probes the probe's
+	// answer by guest address.
+	probeBin []byte
+	probes   map[string][]byte
+}
+
+// serveProbes takes the step's probe tars, one per connection, until ln
+// closes. It closes each connection only once the probe's answer is
+// stored, so the step's read after the send finds it.
+func (s *kmsStandIn) serveProbes(t *testing.T, ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		raw, _ := io.ReadAll(c)
+		s.probe(t, raw)
+		_ = c.Close()
+	}
+}
+
+// probe runs the job in raw (a tar of the tool and job.json) as the
+// guest it names would, after the hand-off: its documents show PCR20's
+// second value, locked, STS gives it the role, and KMS refuses each call.
+// A job that is not the one the step should send gets an error back.
+func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
+	files, modes := map[string][]byte{}, map[string]int64{}
+	tr := tar.NewReader(bytes.NewReader(raw))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		b, _ := io.ReadAll(tr)
+		files[h.Name], modes[h.Name] = b, h.Mode
+	}
+	var job struct {
+		RanIn      string `json:"ran_in"`
+		Region     string `json:"region"`
+		EnvKeyARN  string `json:"env_key_arn"`
+		PublicKey  []byte `json:"public_key"`
+		DiskKeyARN string `json:"disk_key_arn"`
+		Wrapped    []byte `json:"wrapped_key"`
+		Sandbox    string `json:"sandbox"`
+	}
+	_ = json.Unmarshal(files["job.json"], &job)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.sb[job.RanIn]
+	if g == nil || g.status != "started" || len(g.command) == 0 || s.fault == "probe-silent" {
+		return // no program to run it
+	}
+	if s.probes == nil {
+		s.probes = map[string][]byte{}
+	}
+	// E's box's one-time key: the only create with a box.
+	var epk []byte
+	for _, sg := range s.sb {
+		if h, err := envbox.ParseHeader(sg.box); sg.box != nil && err == nil {
+			epk = h.EphemeralKey
+		}
+	}
+	problem := ""
+	switch {
+	case !bytes.Equal(files["spb-kms-ecdh"], s.probeBin) || modes["spb-kms-ecdh"]&0o111 == 0:
+		problem = "the tar holds no executable spb-kms-ecdh, or another one"
+	case job.Region != "us-east-1" || job.EnvKeyARN != s.envARN || epk == nil || !bytes.Equal(job.PublicKey, epk):
+		problem = "the job names another region or env key, or not E's box's one-time key"
+	case g.box != nil && (job.DiskKeyARN != s.keyARN || job.Sandbox != job.RanIn || base64.StdEncoding.EncodeToString(job.Wrapped) != g.key):
+		problem = "E's job names another disk key, sandbox or wrapped key"
+	case g.box == nil && (job.DiskKeyARN != "" || len(job.Wrapped) > 0):
+		problem = "Y's job asks a disk key"
+	}
+	if problem != "" {
+		s.probes[g.ip], _ = json.Marshal(map[string]any{"ran_in": job.RanIn, "error": problem})
+		return
+	}
+	refused := func(code string) map[string]any { return map[string]any{"ok": false, "code": code, "ms": 12.5} }
+	answered := map[string]any{"ok": true, "ms": 20.1, "sha256": strings.Repeat("ab", 32), "len": 32, "key_id_matches": true}
+	res := map[string]any{"ran_in": job.RanIn, "pcr20": confidential.HandoffAfterHex(), "pcr20_locked": true, "pcr20_extend_refused": true,
+		"sts": map[string]any{"ok": true, "ms": 80.2}, "derive": refused("AccessDeniedException")}
+	if g.box != nil {
+		res["decrypt"] = refused("AccessDeniedException")
+	}
+	switch {
+	case s.fault == "probe-env-answered" && g.box != nil:
+		res["derive"] = answered // E's own program got its env key
+	case s.fault == "probe-disk-answered" && g.box != nil:
+		res["decrypt"] = answered // ...or its disk key
+	case s.fault == "probe-other-answered" && g.box == nil:
+		res["derive"] = answered // Y's program got E's env key
+	case s.fault == "probe-no-handoff":
+		res["pcr20"] = confidential.HandoffPinnedHex() // the program runs before the hand-off
+	case s.fault == "probe-unlocked":
+		res["pcr20_locked"], res["pcr20_extend_refused"] = false, false
+	case s.fault == "probe-no-role":
+		// STS refused the program's token: KMS never saw a call.
+		res["sts"], res["derive"] = refused("AccessDenied"), map[string]any{"ok": false, "ms": 0}
+		delete(res, "decrypt")
+	case s.fault == "probe-other-code":
+		res["derive"] = refused("ValidationException")
+	}
+	s.probes[g.ip], _ = json.Marshal(res)
 }
 
 type kmsGuest struct {
@@ -1330,6 +1459,15 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			}
 			s.attest(t, nid, "verified", profile, measured)
 			reply(http.StatusCreated, map[string]any{"id": nid, "status": "started", "runtime": "firecracker-nitro"})
+		case strings.HasPrefix(p, "/probe/"):
+			// The probe's answer, once it ran, from a started guest.
+			for _, sg := range s.sb {
+				if got, ok := s.probes[sg.ip]; ok && p == "/probe/"+sg.ip+"/" && sg.status == "started" {
+					_, _ = w.Write(append(got, '\n'))
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
 		case strings.HasPrefix(p, "/program/"):
 			// A guest's own address: only a started guest whose program
 			// serves (a container_command) answers.
@@ -1490,9 +1628,12 @@ spb.verdict(spb.RESULTS, {"sandboxd-kms"})
 // back under the KMS key across a stop and a start; another sandbox's
 // key is refused; a sandbox with a container_command measures that
 // program into PCR16 and serves, and a start whose manifest names another
-// program gets no token; an unknown agent and the open profile are each
-// refused where they should be; and nothing is left. Each fault fails it.
-// No link, token or wrapped key reaches its output or its results.
+// program gets no token; a sealed env reaches its program and only its
+// program; after the hand-off, KMS refuses E's own program the env key and
+// the disk key, and another sandbox's program E's env key; an unknown
+// agent and the open profile are each refused where they should be; and
+// nothing is left. Each fault fails it. No link, token or wrapped key
+// reaches its output or its results.
 func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 	needTools(t, "python3", "bash", "go")
 	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -1531,11 +1672,19 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 		{"env-image-server", "FAIL"},         // another image's box was refused by the server, not the guest
 		{"env-leak-log", "FAIL"},             // sandboxd's log holds the opened env
 		{"env-leak-file", "FAIL"},            // a file under the data folder holds it
+		{"probe-env-answered", "FAIL"},       // after the hand-off, E's own program got its env key
+		{"probe-disk-answered", "FAIL"},      // ...or its disk key
+		{"probe-other-answered", "FAIL"},     // Y's program got E's env key
+		{"probe-no-handoff", "FAIL"},         // the program's documents show PCR20's first value
+		{"probe-unlocked", "FAIL"},           // PCR20 was not locked: the program extended it
+		{"probe-no-role", "FAIL"},            // STS refused the program: KMS never judged a call
+		{"probe-other-code", "FAIL"},         // refused, but not by the key policy (AccessDeniedException)
+		{"probe-silent", "FAIL"},             // the probe never answered
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			// Each fault has its own stand-in, folders and harness, and the
 			// kit's waits poll for what the stand-in answers at once, so the
-			// faults run side by side (31 of them, about 1 s each).
+			// faults run side by side (39 of them, about 1 s each).
 			t.Parallel()
 			work := t.TempDir()
 			envKey, err := ecdh.P256().GenerateKey(rand.Reader)
@@ -1555,6 +1704,17 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			mustMkdir(t, stand.dir)
 			srv := httptest.NewServer(stand.handler(t))
 			defer srv.Close()
+			// The kit's probe tool, as far as the stand-in checks it: the
+			// bytes the step must send.
+			probeBin := filepath.Join(work, "spb-kms-ecdh")
+			stand.probeBin = []byte("standin spb-kms-ecdh " + c.fault)
+			mustWrite(t, probeBin, string(stand.probeBin))
+			probes, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer probes.Close()
+			go stand.serveProbes(t, probes)
 			stand.issuer = srv.URL + "/s3"
 			k := confidential.KMS{Region: "us-east-1", RoleARN: stand.roleARN, KeyARN: stand.keyARN, Issuer: stand.issuer}
 			stand.pcr19 = confidential.MeasuredPCRHex(k.Text())
@@ -1577,7 +1737,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"SPB_STOPPED_DISK_PATH="+filepath.Join(stand.dir, "stopped", "%s", "rootfs.ext4"),
 				"SPB_SANDBOXD_START=exec sleep 30", "SPB_RESTART_WAIT_S=5", "SPB_FOLDER_WAIT_S=0.2", "SPB_PUBLISH_WAIT_S=0.5",
 				"SPB_AGENT_SHA256="+kmsAgent, "SPB_PROGRAM_URL="+srv.URL+"/program/%s/", "SPB_PROGRAM_WAIT_S=0.3",
-				"SPB_ENVBOX_SEAL="+seal, "SPB_LEAK_PATHS="+stand.dir)
+				"SPB_ENVBOX_SEAL="+seal, "SPB_LEAK_PATHS="+stand.dir,
+				"SPB_PROBE="+probeBin, "SPB_PROBE_ADDR="+probes.Addr().String(), "SPB_PROBE_URL="+srv.URL+"/probe/%s/", "SPB_PROBE_WAIT_S=2")
 			out, err := run.CombinedOutput()
 			if err != nil {
 				t.Fatalf("harness: %v\n%s", err, out)
@@ -1601,6 +1762,15 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"env-image-server":  "another owner's box (by the guest) True, another image's box (by the guest) False",
 				"env-leak-log":      "canaries in 1 files ['" + filepath.Join(stand.dir, "sandboxd.log") + "']",
 				"env-leak-file":     "canaries in 1 files ['" + filepath.Join(stand.dir, "run", "boot.json") + "']",
+				"probe-env-answered": "E's own program refused the env key False and the disk key True (PCR20 the second value True, " +
+					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'answered', 'decrypt': 'AccessDeniedException'})",
+				"probe-disk-answered":  "E's own program refused the env key True and the disk key False",
+				"probe-other-answered": "'s program refused E's env key False (PCR20 the second value True, locked True, role taken True",
+				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (PCR20 the second value False, locked True",
+				"probe-unlocked":       "E's own program refused the env key True and the disk key True (PCR20 the second value True, locked False",
+				"probe-no-role":        "E's own program refused the env key False and the disk key False (PCR20 the second value True, locked True, role taken False",
+				"probe-other-code":     "codes {'sts': 'answered', 'derive': 'ValidationException', 'decrypt': 'AccessDeniedException'}",
+				"probe-silent":         "E's own program refused the env key False and the disk key False (PCR20 the second value False, locked False, role taken False; codes {})",
 			}[c.fault]; ok && !strings.Contains(string(out), why) {
 				t.Errorf("fault %s: the output lacks %q\n%s", c.fault, why, out)
 			}
@@ -1612,7 +1782,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				for _, w := range []string{"disk back under the key True (11 of 12 parts, same wrapped key True)", "PCR19 " + stand.pcr19[:24] + " (the policy's True)",
 					"P's own program measured and served True, another program refused its token True",
 					"sealed env: reaches the program True, back after stop/start True, swapped True and dropped True refused by the server, " +
-						"another owner's True and image's True by the guest, no-document call denied True, no leak True"} {
+						"another owner's True and image's True by the guest, no-document call denied True, no leak True; " +
+						"after the hand-off KMS refused E's own program the env key True and the disk key True, and another sandbox's program E's env key True"} {
 					if !strings.Contains(string(out), w) {
 						t.Errorf("the verdict lacks %q\n%s", w, out)
 					}

@@ -80,9 +80,21 @@ Checks, each recorded:
      refuses its release: PCR16 measured that box), no box (dropped; the
      server refuses: PCR16 env=none), a box for another owner and one for
      another image (the guest refuses its BOOT: no document at all). E
-     starts and serves again. Last, a leak check: neither canary is in
-     sandboxd's log, the audit log or any file under its data folders
-     (SPB_LEAK_PATHS). The step itself never prints or records them;
+     starts and serves again. The hand-off, while E runs after its first
+     stop and start: the step sends E's own program the kit's
+     spb-kms-ecdh with a job (E's box's one-time key, E's wrapped disk
+     key), and the program runs it with its own role and token: it reads
+     PCR20 and tries one more extend, then asks KMS, with a Recipient
+     document of its own, for DeriveSharedSecret on E's box and Decrypt of
+     E's disk key, as E's init did before the program started. PCR20 must
+     be the hand-off's second value and locked, STS must give it the role,
+     and KMS must refuse both (AccessDeniedException): both key policies
+     pin PCR20's first value. Then sandbox Y, another sealed sandbox, runs
+     the probe with E's box's one-time key and no disk key: refused too.
+     Y is deleted. Last, a leak check: neither canary is in any file under
+     the logs (sandboxd's and journald's), sandboxd's and the jailer's
+     data folders, /tmp, /var/tmp or /run (SPB_LEAK_PATHS). The step
+     itself never prints or records them;
   i. every sandbox deleted (with its stopped folder), sandboxd stopped,
      and nothing left: no Firecracker process, no TAP.
 Since A started and restarted through the same STS and KMS path, B's and
@@ -92,19 +104,24 @@ broken path.
 The token, the AWS credentials and the disk keys never reach this step,
 and the canaries reach only envbox-seal's stdin;
 the wrapped keys and the PUT links are never printed or recorded (only a
-SHA-256 prefix of a wrapped key). Stdlib only. The paths (SPB_KMS_ENV,
-SPB_MANIFEST_PATH, SPB_STOPPED_DISK_PATH, the env file, the audit log, the
-pid file, SPB_PROGRAM_URL, SPB_ENVBOX_SEAL, SPB_LEAK_PATHS) and the way
+SHA-256 prefix of a wrapped key; the probe gets E's wrapped key, which
+is ciphertext, inside E's own guest only). Stdlib only. The
+paths (SPB_KMS_ENV, SPB_MANIFEST_PATH, SPB_STOPPED_DISK_PATH, the env
+file, the audit log, the pid file, SPB_PROGRAM_URL, SPB_ENVBOX_SEAL,
+SPB_PROBE, SPB_PROBE_ADDR, SPB_PROBE_URL, SPB_LEAK_PATHS) and the way
 sandboxd starts (SPB_SANDBOXD_START)
 can be pointed at a stand-in, so the safety tests run this off the machine.
 """
 import base64
 import errno
 import hashlib
+import io
 import json
 import os
+import socket
 import stat
 import subprocess
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -151,15 +168,41 @@ PROGRAM_WAIT_S = float(os.environ.get("SPB_PROGRAM_WAIT_S", "30"))
 # the value), and the owner and image of the boxes a host might swap in.
 ENVBOX_SEAL = os.environ.get("SPB_ENVBOX_SEAL", "/opt/spb/envbox-seal")
 ENV_VAR = "SPB_SEALED_ENV"
+# The hand-off probe (part h): the kit's spb-kms-ecdh (spb-setup.sh builds
+# it), run by a sandbox's own program. PROBE_SH, in a program, takes one
+# tar on PROBE_PORT (the tool and its job), runs the probe, and then
+# serves its one JSON line on that port, with BusyBox nc and tar as P's
+# program serves. The step sends the tar to PROBE_ADDR and reads the line
+# at PROBE_URL (%s is the sandbox's container_ip, as in PROGRAM_URL).
+PROBE = os.environ.get("SPB_PROBE", "/opt/spb/spb-kms-ecdh")
+PROBE_PORT = 8081
+PROBE_SH = ("mkdir -p /tmp/spb; nc -l -p %d </dev/null | tar -x -C /tmp/spb; chmod 0755 /tmp/spb/spb-kms-ecdh; "
+            "/tmp/spb/spb-kms-ecdh probe -job /tmp/spb/job.json >/tmp/spb/result 2>/dev/null; "
+            "while :; do { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %%d\\r\\n\\r\\n' $(wc -c </tmp/spb/result); cat /tmp/spb/result; } "
+            "| nc -l -p %d >/dev/null 2>&1 || sleep 1; done") % (PROBE_PORT, PROBE_PORT)
+PROBE_ADDR = os.environ.get("SPB_PROBE_ADDR", "%s:" + str(PROBE_PORT))
+PROBE_URL = os.environ.get("SPB_PROBE_URL", "http://%s:" + str(PROBE_PORT) + "/")
+PROBE_WAIT_S = float(os.environ.get("SPB_PROBE_WAIT_S", "60"))
+# Sandbox Y's program: the probe alone.
+PROBE_PROGRAM = ["/bin/sh", "-c", PROBE_SH]
+# PCR20's two texts (pkg/confidential HandoffBootMeasure and
+# HandoffRunMeasure): the init extends PCR20 with the first before its
+# first KMS call, and with the second, and locks it, just before the
+# sandbox's agent and program start.
+HANDOFF_BOOT, HANDOFF_RUN = "aerolvm-handoff/1 boot", "aerolvm-handoff/1 run"
+# E's program serves the SHA-256 of its sealed env on 8080, and runs the
+# probe beside it.
 ENV_PROGRAM = ["/bin/sh", "-c",
+               "(" + PROBE_SH + ") & "
                "while :; do v=$(printf %s \"$" + ENV_VAR + "\" | sha256sum | cut -c1-64); "
                "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 65\\r\\n\\r\\n%s\\n' \"$v\" | nc -l -p 8080 >/dev/null 2>&1 || sleep 1; done"]
 OTHER_OWNER = "team:spb-other"
 OTHER_IMAGE = "sha256:" + "e" * 64
-# Where the leak check looks for the canaries: sandboxd's log, its data
-# folder (the database, the audit log, stopped folders) and the jailer's
-# (the VMs' run folders). Files only; holes are skipped.
-LEAK_PATHS = [x for x in os.environ.get("SPB_LEAK_PATHS", "/var/log/sandboxd.log:/var/lib/sandboxd:/srv/jailer").split(":") if x]
+# Where the leak check looks for the canaries: the logs (sandboxd's, and
+# journald's), sandboxd's data folder (the database, the audit log,
+# stopped folders), the jailer's (the VMs' run folders) and the host's
+# scratch and runtime folders. Files only; holes are skipped.
+LEAK_PATHS = [x for x in os.environ.get("SPB_LEAK_PATHS", "/var/log:/var/lib/sandboxd:/srv/jailer:/tmp:/var/tmp:/run").split(":") if x]
 CHUNK = 64 << 10
 KIND_ATTEST = "guest_attestation"
 KIND_TOKEN = "identity.token_issued"
@@ -689,6 +732,146 @@ def box_digest(b64):
         return ""
 
 
+def box_public_key(b64):
+    """The one-time public key in a box's header (pkg/envbox: the version,
+    then u32 big-endian length-prefixed fields: the key ARN, the one-time
+    key, ...), base64; "" when the box is not one."""
+    try:
+        box = base64.b64decode(b64, validate=True)
+    except ValueError:
+        return ""
+    head = b"aerolvm-envbox/1"
+    at, fields = len(head), []
+    if not box.startswith(head):
+        return ""
+    for _ in range(2):
+        if len(box) - at < 4:
+            return ""
+        n = int.from_bytes(box[at:at + 4], "big")
+        at += 4
+        if n > len(box) - at:
+            return ""
+        fields.append(box[at:at + n])
+        at += n
+    return base64.b64encode(fields[1]).decode()
+
+
+def handoff_after():
+    """PCR20 after the hand-off, as the program's own documents show it:
+    the first value extended with the second text (pkg/confidential
+    HandoffAfterHex)."""
+    first = bytes.fromhex(spb_guest.measure(HANDOFF_BOOT.encode()))
+    return hashlib.sha384(first + hashlib.sha384(HANDOFF_RUN.encode()).digest()).hexdigest()
+
+
+def push_probe(ip, job):
+    """The probe and its job, as one tar, to the program's PROBE_PORT, once
+    the program listens (within PROBE_WAIT_S); True once sent. The job
+    holds no secret: ARNs, a box's one-time public key, a wrapped key's
+    ciphertext. It waits for the program to close the connection."""
+    try:
+        with open(PROBE, "rb") as f:
+            tool = f.read()
+    except OSError:
+        return False
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, data, mode in (("spb-kms-ecdh", tool, 0o755), ("job.json", json.dumps(job).encode(), 0o644)):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
+            tar.addfile(info, io.BytesIO(data))
+    payload = buf.getvalue()
+    host, _, port = (PROBE_ADDR % ip if "%s" in PROBE_ADDR else PROBE_ADDR).rpartition(":")
+    deadline = time.monotonic() + PROBE_WAIT_S
+    while True:
+        try:
+            conn = socket.create_connection((host, int(port)), timeout=30)
+        except (OSError, ValueError):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+            continue
+        try:
+            conn.sendall(payload)
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            conn.close()
+            return False
+        try:
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
+        conn.close()
+        return True
+
+
+def probe_result(ip):
+    """The probe's JSON line, once the program serves it (within
+    PROBE_WAIT_S); {} when it never does or it is not JSON."""
+    deadline = time.monotonic() + PROBE_WAIT_S
+    while True:
+        st, got = raw("GET", PROBE_URL % ip, timeout=10)
+        if st == 200:
+            try:
+                v = json.loads(got)
+            except ValueError:
+                return {}
+            return v if isinstance(v, dict) else {}
+        if time.monotonic() >= deadline:
+            return {}
+        time.sleep(1)
+
+
+def denied(c):
+    return isinstance(c, dict) and c.get("ok") is False and c.get("code") == "AccessDeniedException"
+
+
+def after_handoff(sid, job, disk):
+    """The probe run in sid's own program (part h), and its checks: it ran
+    there; its documents show PCR20's second value, locked, and one more
+    extend was refused; STS gave it the role, so KMS saw its calls; and
+    KMS refused each (the env key, and the disk key when disk) with
+    AccessDeniedException."""
+    st, js, _ = call("GET", "/v1/sandboxes/" + sid)
+    ip = (js or {}).get("container_ip") if st == 200 and isinstance(js, dict) else ""
+    sent = bool(ip) and push_probe(ip, job)
+    res = probe_result(ip) if sent else {}
+    r = {"sent": sent, "ran_in": res.get("ran_in") == sid,
+         "pcr20_after": str(res.get("pcr20") or "").lower() == handoff_after(),
+         "pcr20_locked": res.get("pcr20_locked") is True and res.get("pcr20_extend_refused") is True,
+         "role": (res.get("sts") or {}).get("ok") is True, "env_denied": denied(res.get("derive"))}
+    if disk:
+        r["disk_denied"] = denied(res.get("decrypt"))
+    checks = list(r.values())
+    # The codes (never a message, which names the role and keys) say what
+    # KMS or STS answered.
+    r["codes"] = {k: (res.get(k) or {}).get("code") or ("answered" if (res.get(k) or {}).get("ok") else "")
+                  for k in ("sts", "derive", "decrypt") if isinstance(res.get(k), dict)}
+    if res.get("error"):
+        r["probe_error"] = str(res["error"])[:200]
+    r["ok"] = all(checks) and not res.get("error")
+    return r
+
+
+def other_probe(body, epk, env):
+    """Sandbox Y: another sealed sandbox, whose own program, after its
+    hand-off, asks the env key for E's box (E's one-time key). Y is
+    deleted after; its ID is in the result for the cleanup."""
+    st, js, _ = call("POST", "/v1/sandboxes", dict(body, container_command=PROBE_PROGRAM))
+    sid = (js or {}).get("id")
+    r = {"id": sid, "started": st < 300 and bool(sid) and (js or {}).get("status", "started") == "started"}
+    if not r["started"]:
+        r["answer"], r["ok"] = answer(st, js), False
+        return r
+    job = {"ran_in": sid, "region": env.get("REGION", ""), "env_key_arn": env.get("ENV_KEY_ARN", ""), "public_key": epk}
+    probe = after_handoff(sid, job, False)
+    r["deleted"] = delete(sid)
+    r.update(probe)
+    r["ok"] = bool(probe["ok"] and r["deleted"])
+    return r
+
+
 def leaks(needles, paths=None):
     """The files under paths that hold any of needles (bytes), by name
     only. Regular files only: a socket or a FIFO is never opened. Holes
@@ -812,6 +995,19 @@ def sealed_env(body, digest, agent, env, say):
     recs = wait_audit(off, lambda rs: verified(rs, sid) and released(rs, sid))
     v = verified(recs, sid)
     r["back_after_start"] = bool(r["restarted"] and v and ref_value(v[-1], "pcr16") == own and released(recs, sid) and serves(sid, want))
+    # The hand-off: E's own program, now running, asks KMS for what E's
+    # init asked before it started (the env key on E's box, E's disk key),
+    # with E's own role and token; then another sandbox's program asks for
+    # E's env key. KMS must refuse each: their documents show PCR20's
+    # second value, and both key policies pin the first.
+    epk = box_public_key(box)
+    if r["back_after_start"] and epk and wrapped_of(m):
+        r["own_probe"] = after_handoff(sid, {"ran_in": sid, "region": env.get("REGION", ""), "env_key_arn": env["ENV_KEY_ARN"],
+                                             "public_key": epk, "disk_key_arn": env.get("KEY_ARN", ""),
+                                             "wrapped_key": wrapped_of(m), "sandbox": sid}, True)
+        r["other_probe"] = other_probe(body, epk, env)
+    else:
+        r["own_probe"] = r["other_probe"] = {"ok": False, "error": "skipped: E did not start again, or no box or wrapped key"}
     r["stopped_again"], _, _ = stop(sid)
     m = manifest(sid)
     if r["stopped_again"] and m and (m.get("guest_measure") or {}).get("sealed_env") == box:
@@ -831,14 +1027,20 @@ def sealed_env(body, digest, agent, env, say):
     refusals = ("swapped", "dropped", "other_owner", "other_image")
     r["ok"] = bool(r["no_document_denied"] and r["pcr16_env"] and r["released"] and r["reaches_program"] and r["stopped"]
                    and r["manifest_keeps_box"] and r["back_after_start"] and all((r.get(k) or {}).get("ok") for k in refusals)
-                   and r.get("serves_after_refusals") and r["no_leak"])
+                   and r.get("serves_after_refusals") and r["no_leak"] and r["own_probe"].get("ok") and r["other_probe"].get("ok"))
     say("sandboxd-kms sandbox E %s (sealed env): create %s ms; PCR16 names the box %s, released %s, the env reaches the program %s; "
         "stopped, manifest keeps the box %s; started again, the env is back %s; refused with no token: a swapped box (by the server) %s, "
         "no box (by the server) %s, another owner's box (by the guest) %s, another image's box (by the guest) %s; serves after %s; "
-        "no-document call denied %s; canaries in %d files %s"
+        "no-document call denied %s; canaries in %d files %s; after the hand-off: E's own program refused the env key %s and "
+        "the disk key %s (PCR20 the second value %s, locked %s, role taken %s; codes %s), Y %s's program refused E's env key %s "
+        "(PCR20 the second value %s, locked %s, role taken %s; codes %s)"
         % (sid, r["create_ms"], r["pcr16_env"], r["released"], r["reaches_program"], r["manifest_keeps_box"], r["back_after_start"],
            (r.get("swapped") or {}).get("ok"), (r.get("dropped") or {}).get("ok"), (r.get("other_owner") or {}).get("ok"),
-           (r.get("other_image") or {}).get("ok"), r.get("serves_after_refusals"), r["no_document_denied"], len(found), found[:5]))
+           (r.get("other_image") or {}).get("ok"), r.get("serves_after_refusals"), r["no_document_denied"], len(found), found[:5],
+           r["own_probe"].get("env_denied"), r["own_probe"].get("disk_denied"), r["own_probe"].get("pcr20_after"),
+           r["own_probe"].get("pcr20_locked"), r["own_probe"].get("role"), r["own_probe"].get("codes"),
+           r["other_probe"].get("id"), r["other_probe"].get("env_denied"), r["other_probe"].get("pcr20_after"),
+           r["other_probe"].get("pcr20_locked"), r["other_probe"].get("role"), r["other_probe"].get("codes")))
     return r
 
 
@@ -949,7 +1151,8 @@ def run(a, record, say):
         out["sealed_env"] = {"ok": False, "error": "skipped: no pinned image, no agent digest, or the issuer documents are not public"}
     else:
         out["sealed_env"] = guarded(sealed_env, body, digest, agent, env, say)
-    ids = [sid_a, out["wrong_sandbox"].get("b"), out["program"].get("id"), out["sealed_env"].get("id")]
+    ids = [sid_a, out["wrong_sandbox"].get("b"), out["program"].get("id"), out["sealed_env"].get("id"),
+           (out["sealed_env"].get("other_probe") or {}).get("id")]
     out["deleted"] = guarded(delete_all, ids, say)
     if orig:
         out["wrong_agent"] = guarded(refused_create, body, {"SB_CONFIDENTIAL_AGENT_SHA256": ZERO_AGENT}, orig, say, "release_refused")
@@ -976,7 +1179,9 @@ def verdict(r):
     sealed env reached its program and came back after a stop and a start,
     a swapped or dropped box was refused by the server and another owner's
     or image's by the guest, a call with no attestation was denied, and the
-    env is in no log or file; another sandbox's key, an unknown agent and
+    env is in no log or file; after the hand-off, KMS refused E's own
+    program the env key and the disk key, and another sandbox's program
+    E's env key; another sandbox's key, an unknown agent and
     the open profile were each refused where they should be; everything was
     deleted, sandboxd stopped, nothing left."""
     if not r:
@@ -995,6 +1200,7 @@ def verdict(r):
                       "P's own program measured and served %s, another program refused its token %s; "
                       "sealed env: reaches the program %s, back after stop/start %s, swapped %s and dropped %s refused by the server, "
                       "another owner's %s and image's %s by the guest, no-document call denied %s, no leak %s; "
+                      "after the hand-off KMS refused E's own program the env key %s and the disk key %s, and another sandbox's program E's env key %s; "
                       "unknown agent refused %s; open profile refused by KMS (the PCR17 Deny) %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
                       "%s TAPs%s"
                       % (r.get("key_arn"), (r.get("pcr19") or "")[:24], r.get("pcr19_is_the_policys"), parts["publish"],
@@ -1005,6 +1211,8 @@ def verdict(r):
                          se.get("reaches_program"), se.get("back_after_start"), (se.get("swapped") or {}).get("ok"),
                          (se.get("dropped") or {}).get("ok"), (se.get("other_owner") or {}).get("ok"), (se.get("other_image") or {}).get("ok"),
                          se.get("no_document_denied"), se.get("no_leak"),
+                         (se.get("own_probe") or {}).get("env_denied"), (se.get("own_probe") or {}).get("disk_denied"),
+                         (se.get("other_probe") or {}).get("env_denied"),
                          parts["wrong_agent"], parts["open_profile"], parts["cleanup"],
                          (stop or {}).get("stopped", "n/a"), left.get("firecracker_processes"), left.get("sandbox_taps"),
                          ("; " + errors[:300]) if errors else ""))
