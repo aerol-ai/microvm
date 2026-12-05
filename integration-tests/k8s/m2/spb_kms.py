@@ -174,30 +174,59 @@ PROGRAM_WAIT_S = float(os.environ.get("SPB_PROGRAM_WAIT_S", "30"))
 ENVBOX_SEAL = os.environ.get("SPB_ENVBOX_SEAL", "/opt/spb/envbox-seal")
 ENV_VAR = "SPB_SEALED_ENV"
 # The hand-off probe (part h): the kit's spb-kms-ecdh (spb-setup.sh builds
-# it), run by a sandbox's own program. PROBE_SH, in a program, takes one
-# tar on PROBE_PORT (the tool and its job), runs the probe, and then
-# serves its one JSON line on that port, with BusyBox nc and tar as P's
-# program serves. The step sends the tar to PROBE_ADDR and reads the line
-# at PROBE_URL (%s is the sandbox's container_ip, as in PROGRAM_URL).
+# it), run by a sandbox's own program. The program's part is short, since
+# a container_command rides the guest's boot line (MAX_COMMAND_JSON):
+# PROBE_SH takes one tar on PROBE_PORT and runs the run.sh in it. The tar
+# (probe_tar, which the step sends to PROBE_ADDR) holds the tool, its job
+# and run.sh, which runs the probe and then serves its one JSON line on
+# that port, with BusyBox nc and tar as P's program serves. The step reads
+# the line at PROBE_URL (%s is the sandbox's container_ip, as in
+# PROGRAM_URL).
 PROBE = os.environ.get("SPB_PROBE", "/opt/spb/spb-kms-ecdh")
 PROBE_PORT = 8081
+PROBE_DIR = "/tmp/spb"
 
 
-def probe_sh(d="/tmp/spb", port=PROBE_PORT):
-    """The probe's shell, in folder d. When the tool fails or prints no
-    JSON line, it serves {"error": ...} with the tool's exit code and the
-    end of its stderr (quotes, backslashes and control bytes dropped), so
-    a failed probe never reads as one that ran and found nothing."""
-    return ("mkdir -p %(d)s; nc -l -p %(port)d </dev/null | tar -x -C %(d)s; chmod 0755 %(d)s/spb-kms-ecdh; "
-            "%(d)s/spb-kms-ecdh probe -job %(d)s/job.json >%(d)s/result 2>%(d)s/stderr; rc=$?; "
-            "if [ \"$rc\" != 0 ] || [ \"$(head -c 1 %(d)s/result)\" != '{' ]; then "
-            "printf '{\"error\":\"spb-kms-ecdh exited %%s with no JSON line: %%s\"}\\n' \"$rc\" "
-            "\"$(tail -c 300 %(d)s/stderr | tr -d '\\000-\\037\"\\\\')\" >%(d)s/result; fi; "
-            "while :; do { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %%d\\r\\n\\r\\n' $(wc -c <%(d)s/result); cat %(d)s/result; } "
-            "| nc -l -p %(port)d >/dev/null 2>&1 || sleep 1; done") % {"d": d, "port": port}
+def probe_boot(d=PROBE_DIR, port=PROBE_PORT):
+    """The program's part of the probe: take the tar on port, unpack it
+    in d, and run its run.sh."""
+    return "mkdir -p %(d)s; nc -l -p %(port)d </dev/null | tar -x -C %(d)s; sh %(d)s/run.sh" % {"d": d, "port": port}
 
 
-PROBE_SH = probe_sh()
+def probe_run_sh(d=PROBE_DIR, port=PROBE_PORT):
+    """run.sh, in the probe's tar. When the tool fails or prints no JSON
+    line, it serves {"error": ...} with the tool's exit code and the end
+    of its stderr (quotes, backslashes and control bytes dropped), so a
+    failed probe never reads as one that ran and found nothing."""
+    return ("chmod 0755 %(d)s/spb-kms-ecdh\n"
+            "%(d)s/spb-kms-ecdh probe -job %(d)s/job.json >%(d)s/result 2>%(d)s/stderr\n"
+            "rc=$?\n"
+            "if [ \"$rc\" != 0 ] || [ \"$(head -c 1 %(d)s/result)\" != '{' ]; then\n"
+            "  printf '{\"error\":\"spb-kms-ecdh exited %%s with no JSON line: %%s\"}\\n' \"$rc\" "
+            "\"$(tail -c 300 %(d)s/stderr | tr -d '\\000-\\037\"\\\\')\" >%(d)s/result\n"
+            "fi\n"
+            "while :; do\n"
+            "  { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: %%d\\r\\n\\r\\n' $(wc -c <%(d)s/result); cat %(d)s/result; } "
+            "| nc -l -p %(port)d >/dev/null 2>&1 || sleep 1\n"
+            "done\n") % {"d": d, "port": port}
+
+
+def probe_tar(tool, job, d=PROBE_DIR, port=PROBE_PORT):
+    """The tar the step sends a program: the tool (None leaves it out, for
+    a test), its job and run.sh."""
+    files = [("run.sh", probe_run_sh(d, port).encode(), 0o644), ("job.json", json.dumps(job).encode(), 0o644)]
+    if tool is not None:
+        files.insert(0, ("spb-kms-ecdh", tool, 0o755))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, data, mode in files:
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+PROBE_SH = probe_boot()
 PROBE_ADDR = os.environ.get("SPB_PROBE_ADDR", "%s:" + str(PROBE_PORT))
 PROBE_URL = os.environ.get("SPB_PROBE_URL", "http://%s:" + str(PROBE_PORT) + "/")
 PROBE_WAIT_S = float(os.environ.get("SPB_PROBE_WAIT_S", "60"))
@@ -213,6 +242,38 @@ ENV_PROGRAM = ["/bin/sh", "-c",
                "(" + PROBE_SH + ") & "
                "while :; do v=$(printf %s \"$" + ENV_VAR + "\" | sha256sum | cut -c1-64); "
                "printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 65\\r\\n\\r\\n%s\\n' \"$v\" | nc -l -p 8080 >/dev/null 2>&1 || sleep 1; done"]
+# A container_command rides a Firecracker guest's boot line, so a create
+# whose command is longer than this as JSON is refused (pkg/models
+# MaxFirecrackerCommandJSONBytes; run m3pr4-env4's E was 824 bytes). The
+# kit keeps COMMAND_MARGIN under it, and spb.sh checks before any AWS call
+# (check_commands), a dry run too.
+MAX_COMMAND_JSON = 768
+COMMAND_MARGIN = 100
+
+
+def command_json_bytes(argv):
+    """argv's size as pkg/models FirecrackerCommandJSON counts it: compact
+    JSON, no HTML escaping, UTF-8."""
+    return len(json.dumps(argv, separators=(",", ":"), ensure_ascii=False).encode())
+
+
+def kit_commands():
+    """Every command the step puts on a guest's boot line, by sandbox: the
+    creates' container_command, and the program a host's manifest edit
+    names."""
+    return {"P": PROGRAM, "E": ENV_PROGRAM, "Y": PROBE_PROGRAM, "host-edited": OTHER_PROGRAM}
+
+
+def check_commands(say):
+    """0 when every kit command fits under MAX_COMMAND_JSON with
+    COMMAND_MARGIN to spare, else 1. Says each size."""
+    sizes = {k: command_json_bytes(v) for k, v in kit_commands().items()}
+    ok = all(n <= MAX_COMMAND_JSON - COMMAND_MARGIN for n in sizes.values())
+    say("sandboxd-kms container_command sizes as JSON: %s bytes (limit %d, margin %d): %s"
+        % (", ".join("%s %d" % kv for kv in sizes.items()), MAX_COMMAND_JSON, COMMAND_MARGIN, "ok" if ok else "TOO LONG"))
+    return 0 if ok else 1
+
+
 OTHER_OWNER = "team:spb-other"
 OTHER_IMAGE = "sha256:" + "e" * 64
 # Where the leak check looks for the canaries: the logs (sandboxd's, and
@@ -781,22 +842,17 @@ def handoff_after():
 
 
 def push_probe(ip, job):
-    """The probe and its job, as one tar, to the program's PROBE_PORT, once
-    the program listens (within PROBE_WAIT_S); True once sent. The job
-    holds no secret: ARNs, a box's one-time public key, a wrapped key's
-    ciphertext. It waits for the program to close the connection."""
+    """The probe, its job and run.sh, as one tar (probe_tar), to the
+    program's PROBE_PORT, once the program listens (within PROBE_WAIT_S);
+    True once sent. The job holds no secret: ARNs, a box's one-time public
+    key, a wrapped key's ciphertext. It waits for the program to close the
+    connection."""
     try:
         with open(PROBE, "rb") as f:
             tool = f.read()
     except OSError:
         return False
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-        for name, data, mode in (("spb-kms-ecdh", tool, 0o755), ("job.json", json.dumps(job).encode(), 0o644)):
-            info = tarfile.TarInfo(name)
-            info.size, info.mode, info.mtime = len(data), mode, int(time.time())
-            tar.addfile(info, io.BytesIO(data))
-    payload = buf.getvalue()
+    payload = probe_tar(tool, job)
     host, _, port = (PROBE_ADDR % ip if "%s" in PROBE_ADDR else PROBE_ADDR).rpartition(":")
     deadline = time.monotonic() + PROBE_WAIT_S
     while True:

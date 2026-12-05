@@ -29,6 +29,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/envbox"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // The Nitro live check's sandboxd-kms step (k8s/m2 spb_kms.py, and
@@ -983,9 +984,10 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 	sd := filepath.Join(state, "m2t-kms")
 	checkKMSEnv(t, filepath.Join(sd, "kms", "kms.env"), "m2t-kms", confidential.ProfileSealed)
 	checkKMSEnvKey(t, filepath.Join(sd, "kms", "kms.env"))
-	// The cost counts the two KMS keys (disk and env) AWS keeps 7 days
-	// after down, and down schedules both.
-	order := []string{"COST planned", "kms-keys $0.50); ceiling", "dry-run: kms.put_key_policy", "dry-run: kms.derive_shared_secret",
+	// Every command the step sends fits the guest's boot line, checked
+	// first. The cost counts the two KMS keys (disk and env) AWS keeps 7
+	// days after down, and down schedules both.
+	order := []string{"sandboxd-kms container_command sizes as JSON: P ", "(limit 768, margin 100): ok", "COST planned", "kms-keys $0.50); ceiling", "dry-run: kms.put_key_policy", "dry-run: kms.derive_shared_secret",
 		"--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(", "dry-run: aws ec2 terminate-instances", "dry-run: kms.schedule_key_deletion",
 		"dry-run: kms.delete_alias {\"AliasName\": \"alias/aerol-itest-env-m2t-kms\"}", "dry-run: s3.delete_bucket", "leak check"}
 	last := -1
@@ -1015,8 +1017,19 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 	// Without the step, no KMS piece is made or removed.
 	out, code, _ = m2RunAt(t, filepath.Join(g.m2, "spb.sh"), []string{"M2_STATE=" + t.TempDir(), "M2_SPB_GUEST_DIR=" + g.guest, "M2_SPB_STEPS=eif-attest"},
 		"--dry-run", "--run", "m2t-nokms")
-	if code != 0 || strings.Contains(out, "kms.") || strings.Contains(out, "COST kms") {
+	if code != 0 || strings.Contains(out, "kms.") || strings.Contains(out, "COST kms") || strings.Contains(out, "container_command") {
 		t.Fatalf("without sandboxd-kms: exit %d, or KMS calls\n%s", code, out)
+	}
+
+	// A command the boot line cannot carry stops the run before the cost
+	// and any AWS call, as it would have stopped run m3pr4-env4.
+	kms := filepath.Join(g.m2, "spb_kms.py")
+	mustWrite(t, kms, string(mustRead(t, kms))+"\nENV_PROGRAM = [\"/bin/sh\", \"-c\", \"x\" * 805]\n")
+	out, code, calls = m2RunAt(t, filepath.Join(g.m2, "spb.sh"), []string{"M2_STATE=" + t.TempDir(), "M2_SPB_GUEST_DIR=" + g.guest, "M2_SPB_STEPS=sandboxd-kms"},
+		"--dry-run", "--run", "m2t-kms-long")
+	if code != 2 || calls != "" || !strings.Contains(out, "E 824, ") || !strings.Contains(out, "(limit 768, margin 100): TOO LONG") ||
+		strings.Contains(out, "COST planned") || strings.Contains(out, "dry-run:") {
+		t.Fatalf("a too-long command: exit %d, aws calls %q, or it went on\n%s", code, calls, out)
 	}
 }
 
@@ -1070,7 +1083,7 @@ func (s *kmsStandIn) serveProbes(t *testing.T, ln net.Listener) {
 	}
 }
 
-// probe runs the job in raw (a tar of the tool and job.json) as the
+// probe runs the job in raw (a tar of the tool, job.json and run.sh) as the
 // guest it names would, after the hand-off: PCR20 at the hand-off's value,
 // locked, so its documents list it; STS gives it the role, and KMS refuses
 // each call.
@@ -1114,6 +1127,8 @@ func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 	}
 	problem := ""
 	switch {
+	case !bytes.Contains(files["run.sh"], []byte("/spb-kms-ecdh probe -job ")):
+		problem = "the tar holds no run.sh that runs the probe"
 	case !bytes.Equal(files["spb-kms-ecdh"], s.probeBin) || modes["spb-kms-ecdh"]&0o111 == 0:
 		problem = "the tar holds no executable spb-kms-ecdh, or another one"
 	case job.Region != "us-east-1" || job.EnvKeyARN != s.envARN || epk == nil || !bytes.Equal(job.PublicKey, epk):
@@ -1443,11 +1458,18 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 				reply(http.StatusBadRequest, map[string]string{"error": "not a confidential KMS create"})
 				return
 			}
+			// The Nitro driver refuses a command the guest's boot line
+			// cannot carry (checkConfidentialCreate), as it refused run
+			// m3pr4-env4's E.
+			command := stringList(body["container_command"])
+			if _, err := models.FirecrackerCommandJSON(command); err != nil {
+				reply(http.StatusBadRequest, map[string]string{"error": "firecracker runtime: " + err.Error()})
+				return
+			}
 			s.next++
 			nid := fmt.Sprintf("sb-k%d", s.next)
 			env := s.env()
 			_, image, _ := strings.Cut(fmt.Sprint(body["image"]), "@")
-			command := stringList(body["container_command"])
 			// A sealed env: the server checks the box is for this create
 			// (pkg/models), and the guest opens it and measures its digest.
 			var box []byte

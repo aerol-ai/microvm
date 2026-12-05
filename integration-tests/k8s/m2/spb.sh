@@ -129,6 +129,14 @@ mkdir -p "$sd"
 report="$sd/report.txt"
 : >"$report"
 say "SP-B $run: $itype with Nitro Enclaves, pool $pool, steps: $steps; source ${sha:0:12}"
+# Every command the sandboxd-kms step puts on a guest's boot line must fit
+# it (spb_kms.py check_commands): run m3pr4-env4's sandbox E was refused
+# at 824 bytes. Checked before the cost and any AWS call, a dry run too.
+if [[ "$kms_step" == sandboxd-kms ]]; then
+  cmd_sizes="$("$M2_PY" -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import spb_kms; sys.exit(spb_kms.check_commands(print))' "$here")" ||
+    { say "${cmd_sizes:-sandboxd-kms: the container_command check did not run}"; exit 2; }
+  say "$cmd_sizes"
+fi
 # The run's KMS keys, which AWS keeps 7 days after down: at most about
 # $0.25 each (sandboxd-kms's disk and env keys; kms-ecdh-spike's two).
 kms_cost=()
