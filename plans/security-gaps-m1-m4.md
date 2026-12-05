@@ -1761,8 +1761,11 @@ was left in AWS. N1 ran from a pod in the cluster, with one worker open:
   during N1, and Auto Mode removed it once it was empty. The run kept no
   pod or machine times to prove it; the kit now keeps them.
 
-Proven on EKS: pod mode's walls (`aerolvm k8s verify`, twice), a gateway per
-worker, a sandbox that cannot reach another worker's gateway, failover
+Proven on EKS: pod mode's walls (`aerolvm k8s verify`, twice), a sandbox's
+gateway is its own worker's (checked on three workers: the first one in
+us-east-1a, and the two the failover and the drain moved a sandbox to; not
+on the us-east-1b worker, whose create failed), a sandbox that cannot
+reach another worker's gateway, failover
 behind the fence (the new pod made only once the old one was gone, 62 s
 after its worker went), a lost worker's unfenced sandbox swept, and drain.
 Not proven: a sandbox in the second zone (the create had no answer in

@@ -42,7 +42,8 @@
 # curl's exit, how long it took and the answer (masked, cut), then what the
 # sandbox namespace was waiting for (pods not running, the latest events,
 # and on EKS the machines being made). The checks that needed that sandbox
-# are SKIP lines, not FAILs of their own. AEROL_PODCLUSTER_CREATE_TIMEOUT
+# are SKIP lines, not FAILs of their own. A SKIP is only ever behind a
+# FAIL: one with no FAIL before it is a FAIL. AEROL_PODCLUSTER_CREATE_TIMEOUT
 # (240) is how many seconds a create may take: keep it past the workers'
 # start timeout (podMode.startTimeout), so a create that waits for a
 # machine ends with the worker's own answer, which names what its pod
@@ -141,7 +142,10 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 failed=0
 step() { if [[ "$2" == 0 ]]; then echo "PASS $1"; else echo "FAIL $1: ${3:-}"; failed=1; fi; }
 # skip <check> <why>: a check that needed what an earlier FAIL did not give.
-skip() { echo "SKIP $1: $2"; }
+# A SKIP with no FAIL before it is a FAIL itself: a check that could not
+# run must never leave the run green (review of #1612: one empty read made
+# drain a SKIP, and the run passed).
+skip() { if [[ "$failed" == 0 ]]; then step "$1" 1 "it could not run ($2), and no step before it failed"; else echo "SKIP $1: $2"; fi; }
 # not_proven <check> <why>: it ran, and could not show what it is for here.
 not_proven() { echo "NOT PROVEN $1: $2"; }
 # mask: stdin to stdout, each 12-digit number (the form of an AWS account
@@ -277,6 +281,18 @@ for p in json.load(sys.stdin)["items"]:
     if m.get("annotations", {}).get("aerolvm.io/sandbox-id") == id or m["name"] == id:
         print(m["name"], m.get("labels", {}).get("aerolvm.io/node", ""), m["uid"], m.get("deletionTimestamp", ""))' "$1"
 }
+# pod_of_wait: pod_of, read again (5 reads, 2 s apart) while it prints
+# nothing. A failed kubectl call prints nothing, as a missing pod does, so
+# one failed read must not decide a step (run m4p-1205b).
+pod_of_wait() {
+  local o="" _
+  for _ in 1 2 3 4 5; do
+    o="$(pod_of "$1")"
+    [[ -n "$o" ]] && break
+    sleep 2
+  done
+  printf '%s\n' "$o"
+}
 # egress_check sandbox, worker pod IP, label: the pod's DNS server and
 # proxy are the worker's own gateway; an allowed host answers and another
 # is refused.
@@ -297,19 +313,24 @@ print(s.get("dnsConfig", {}).get("nameservers"), env.get("SB_POD_EGRESS_PROXY"))
 rules='"network_allow_out":["'"$allowed_host"'"]'
 body() { echo '{"image":"'"$image"'","runtime":"'"$runtime"'","cpu":'"$cpu"',"memory_mb":'"$memory_mb"',"container_command":["sleep","36000"],'"$rules$1"'}'; }
 
-echo "== a gateway per worker"
-first_id="" first_ip=""
-while read -r name zone wip; do
+# gateway_step <worker> <zone> <worker pod IP>: a sandbox placed in the
+# worker's zone runs on it, its pod is pinned to that zone, and its
+# gateway is the worker's own. A create that gives no sandbox, or a
+# sandbox with no pod, is one FAIL, and the checks that needed it a SKIP
+# behind it. The first sandbox made is kept (first_id, first_ip) for the
+# checks after.
+gateway_step() {
+  local name="$1" zone="$2" wip="$3" pod owner aff node_zone
   if ! create "$(body ',"placement":{"zone":"'"$zone"'"}')"; then
     step "a sandbox placed in $zone runs on worker $name" 1 "the create gave no sandbox: $why"
     skip "worker $name: its pod's zone and its gateway" "no sandbox on it"
-    continue
+    return 0
   fi
-  read -r pod owner _ _ <<<"$(pod_of "$id")"
+  read -r pod owner _ _ <<<"$(pod_of_wait "$id")"
   if [[ -z "$pod" ]]; then
     step "a sandbox placed in $zone runs on worker $name ($id)" 1 "no pod of the sandbox in $sns"
     skip "worker $name: its pod's zone and its gateway" "no pod to check"
-    continue
+    return 0
   fi
   if [[ -z "$first_id" ]]; then first_id="$id" first_ip="$wip"; fi
   [[ "$owner" == "$name" ]]; step "a sandbox placed in $zone runs on worker $name ($id)" $? "$out / owner $owner"
@@ -317,7 +338,11 @@ while read -r name zone wip; do
   node_zone="$(k get node "$(k -n "$sns" get pod "$pod" -o jsonpath='{.spec.nodeName}')" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')"
   [[ "$aff" == "$zone" && "$node_zone" == "$zone" ]]; step "its pod is pinned to and runs in its worker's zone ($aff, on a $node_zone machine)" $? "$aff $node_zone"
   egress_check "$id" "$wip" "worker $name"
-done <<<"$workers"
+}
+
+echo "== a gateway per worker"
+first_id="" first_ip=""
+while read -r name zone wip; do gateway_step "$name" "$zone" "$wip"; done <<<"$workers"
 # Its own worker's proxy, named by hand, answers; another worker's does not
 # answer at all: the sandbox pod's gateway policy reaches its worker only.
 # The policy drops the packets, so the connect times out (curl exit 28). A
@@ -325,8 +350,15 @@ done <<<"$workers"
 # the first sandbox made above, to any other worker.
 curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
 other_ip="$(awk -v f="$first_ip" '$3 != f {print $3; exit}' <<<"$workers")"
-if [[ -z "$first_id" || -z "$other_ip" ]]; then
-  skip "a sandbox reaches its own worker's proxy, and no other worker's" "no sandbox was made above, or no second worker"
+# A SKIP only for a cause that already FAILed above: no sandbox made (each
+# gateway step failed), or fewer than two workers. A second worker with
+# no address is a FAIL here: nothing above failed for it.
+if [[ -z "$first_id" ]]; then
+  skip "a sandbox reaches its own worker's proxy, and no other worker's" "no sandbox was made above"
+elif [[ "$(grep -c . <<<"$workers")" -lt 2 ]]; then
+  skip "a sandbox reaches its own worker's proxy, and no other worker's" "no second worker (above)"
+elif [[ -z "$other_ip" ]]; then
+  step "a sandbox reaches its own worker's proxy, and no other worker's" 1 "no other worker has a pod address: $(tr '\n' ';' <<<"$workers")"
 else
   out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
   grep -q 'code=200' <<<"$out"; step "a sandbox reaches its own worker's proxy by address ($first_ip)" $? "$out"
@@ -343,13 +375,19 @@ fi
 # (owners: how many ownerReferences it has; exit and message: its
 # container's own record of its end, the message's first line), or "gone"
 # (the API says NotFound, or the name is a new pod's now), or "error
-# <why>" (the read failed some other way: that proves nothing).
+# <why>" (the read failed some other way: that proves nothing). Its stderr
+# is kept apart from the JSON: a warning there (an exec plugin's, say)
+# must not turn a good read into an error.
 pod_state() {
-  local o
-  if ! o="$(k -n "$sns" get pod "$1" -o json 2>&1)"; then
-    if [[ "$o" == *"(NotFound)"* ]]; then echo gone; else echo "error $(head -1 <<<"$o" | tr -s ' ' | cut -c1-100)"; fi
+  local o e rc=0
+  e="$(mktemp "${TMPDIR:-/tmp}/podmode-state.XXXXXX")" || { echo "error no temporary file"; return 0; }
+  o="$(k -n "$sns" get pod "$1" -o json 2>"$e")" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    if grep -q '(NotFound)' "$e"; then echo gone; else echo "error $(head -1 "$e" | tr -s ' ' | cut -c1-100)"; fi
+    rm -f "$e"
     return 0
   fi
+  rm -f "$e"
   python3 -c '
 import json, sys
 p = json.load(sys.stdin)
@@ -364,19 +402,34 @@ for c in p.get("status", {}).get("containerStatuses", []):
         msg = (t.get("message") or "").splitlines()
         end = "%s %s" % (t.get("exitCode"), msg[0][:80] if msg else "-")
         break
-print("there", p.get("status", {}).get("phase") or "-", m.get("deletionTimestamp") or "-", len(m.get("ownerReferences") or []), end)' "$2" <<<"$o"
+print("there", p.get("status", {}).get("phase") or "-", m.get("deletionTimestamp") or "-", len(m.get("ownerReferences") or []), end)' "$2" <<<"$o" 2>/dev/null ||
+    echo "error the answer was not a pod's JSON"
+}
+# pod_answer <pod> <uid>: pod_state's first word (there, gone or error),
+# read again (10 reads, 1 s apart) while it is error: a failed read is not
+# "gone" (m4p-1205b), so only the API's answer decides.
+pod_answer() {
+  local st=error _
+  for _ in $(seq 1 10); do
+    read -r st _ <<<"$(pod_state "$1" "$2")"
+    [[ "$st" == error ]] || break
+    sleep 1
+  done
+  echo "$st"
 }
 # who_deleted <pod> <lost worker>: who asked for the old pod's delete, from
 # the logs of the last 15 minutes: a worker taking the sandbox over (kubepod
 # retire), or the operator sweeping the pods of a worker gone for good.
+# The last grep reads all it is given (no -q): one that stops at its first
+# match can end the pipe with SIGPIPE (141 under pipefail), a false "no".
 who_deleted() {
   local p by=""
   for p in $(k -n "$wns" get pods -o name 2>/dev/null); do
-    if k -n "$wns" logs "$p" -c agent --since=15m 2>/dev/null | grep -F 'asked Kubernetes to stop its earlier pod' | grep -qF "$1"; then
+    if k -n "$wns" logs "$p" -c agent --since=15m 2>/dev/null | grep -F 'asked Kubernetes to stop its earlier pod' | grep -F "$1" >/dev/null; then
       by="$by, worker ${p#pod/} taking the sandbox over"
     fi
   done
-  if k -n "$ns" logs deploy/aerolvm-operator --since=15m 2>/dev/null | grep -F 'removed the sandbox pods of a worker that left the cluster' | grep -qF "$2"; then
+  if k -n "$ns" logs deploy/aerolvm-operator --since=15m 2>/dev/null | grep -F 'removed the sandbox pods of a worker that left the cluster' | grep -F "$2" >/dev/null; then
     by="$by, the operator sweeping $2's pods"
   fi
   echo "${by#, }"
@@ -418,14 +471,92 @@ lease_verdict() {
   fi
 }
 
+# watch_old_pod <pod> <uid> <t_lost>: the old pod ends by its own lease
+# once nobody renews it: toolboxd exits 75 with an "aerolvm: ..."
+# termination message (the pod never restarts: restartPolicy Never). Reads
+# it every half second (pod_state), for up to 2 minutes, until its
+# container's own record shows an end, or it is gone. Sets ended ("<exit>
+# <message>"), del_at and gone_at (seconds after t_lost: when a delete was
+# first seen, when it went), errs (reads that failed and proved nothing)
+# and owners. Only gone (the API's NotFound, or a new UID) ends the wait as
+# gone: run m4p-1205b read one failed kubectl call as gone while the pod
+# was still Running. The kubelet records the container's end a moment
+# before the pod's phase, so the check is on the container's own record.
+watch_old_pod() {
+  local st dts own ex msg at _
+  ended="" del_at="" gone_at="" errs=0 owners=""
+  for _ in $(seq 1 240); do
+    read -r st _ dts own ex msg <<<"$(pod_state "$1" "$2")"
+    at=$(( ($(now_ms) - $3) / 1000 ))
+    case "$st" in
+      gone) gone_at="$at"; break ;;
+      there)
+        owners="$own"
+        [[ -z "$del_at" && "$dts" != - ]] && del_at="$at"
+        if [[ "$ex" != - ]]; then ended="$ex $msg"; break; fi ;;
+      *) errs=$((errs + 1)) ;;
+    esac
+    sleep 0.5
+  done
+  return 0
+}
+# drain_step: the worker that holds the fenced sandbox after the failover
+# is decommissioned; the sandbox moves to another worker, never beside its
+# old pod, and its rules hold. With no recreated pod (new_uid) the
+# failover step has the FAIL, and this is a SKIP behind it. Otherwise the
+# sandbox's pod is read until a read gives it (pod_of_wait); if none does
+# (failed reads, or a pod that went away), that is a FAIL: a SKIP here
+# once left a run green with drain never tried (review of #1612).
+drain_step() {
+  local owner uid n _
+  if [[ -z "$new_uid" ]]; then
+    skip "drain: the fenced sandbox moves, and its rules hold" "no recreated pod (the failover above)"
+    return 0
+  fi
+  # The cluster keeps its workers: a replacement for $wa joins.
+  for _ in $(seq 1 90); do
+    [[ "$(serving_workers | grep -v "^$new_owner " | grep -vc "^$wa ")" -ge 1 ]] && break
+    sleep 5
+  done
+  read -r fpod fowner fuid _ <<<"$(pod_of_wait "$fid")"
+  if [[ -z "$fowner" ]]; then
+    step "drain: the fenced sandbox moves, and its rules hold" 1 "no pod of it on a worker after the failover (pod ${fpod:-none}): reads failed, or the pod went away"
+    return 0
+  fi
+  k -n "$ns" annotate aerolnode "$fowner" aerolvm.io/decommission=true --overwrite >/dev/null
+  t_drain=$(now_ms)
+  moved_owner="" moved_uid="" overlap=0
+  for _ in $(seq 1 240); do
+    read -r _ owner uid _ <<<"$(pod_of "$fid")"
+    if [[ -n "$uid" && "$uid" != "$fuid" ]]; then
+      moved_owner="$owner" moved_uid="$uid"
+      break
+    fi
+    n="$(k -n "$sns" get pods -o json | python3 -c '
+import json, sys
+id = sys.argv[1]
+print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == id or p["metadata"].get("annotations", {}).get("aerolvm.io/sandbox-id") == id))' "$fid")"
+    [[ "$n" -gt 1 ]] && overlap=1
+    sleep 2
+  done
+  [[ -n "$moved_uid" && "$moved_owner" != "$fowner" && "$overlap" == 0 ]]
+  step "drain: worker $fowner's fenced sandbox moves to $moved_owner, $(( ($(now_ms) - t_drain) / 1000 )) s after the decommission, never beside its old pod" $? "owner $moved_owner overlap $overlap"
+  if [[ -n "$moved_uid" ]]; then
+    mip="$(k -n "$wns" get pod "$moved_owner" -o jsonpath='{.status.podIP}')"
+    for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
+    egress_check "$fid" "$mip" "after the drain, on $moved_owner"
+  fi
+  return 0
+}
+
 echo "== failover behind the fence (plan D17)"
 read -r wa za _ <<<"$(head -1 <<<"$workers")"
-fid="" fpod="" new_owner="" upod="" moved_owner=""
+fid="" fpod="" new_owner="" new_uid="" upod="" uuid="" moved_owner=""
 if ! create "$(body ',"placement":{"zone":"'"$za"'"},"failover":{"policy":"recreate"}')"; then
   step "a failover.policy=recreate sandbox on worker $wa" 1 "the create gave no sandbox: $why"
 else
   fid="$id"
-  read -r fpod fowner fuid _ <<<"$(pod_of "$fid")"
+  read -r fpod fowner fuid _ <<<"$(pod_of_wait "$fid")"
   [[ -n "$fpod" && "$fowner" == "$wa" ]]; step "a failover.policy=recreate sandbox on worker $wa ($fid)" $? "$out / owner $fowner"
 fi
 if [[ -z "$fpod" ]]; then
@@ -442,7 +573,7 @@ print({e["name"]: e.get("value") for c in s["containers"] for e in c.get("env", 
     step "an unfenced sandbox beside it on $wa" 1 "the create gave no sandbox: $why"
   else
     uid_sb="$id"
-    read -r upod uowner _ _ <<<"$(pod_of "$uid_sb")"
+    read -r upod uowner uuid _ <<<"$(pod_of_wait "$uid_sb")"
     [[ "$uowner" == "$wa" ]]; step "an unfenced sandbox beside it on $wa ($uid_sb)" $? "$out / owner $uowner"
   fi
   run "$fid" 'echo before > /tmp/marker' >/dev/null
@@ -451,29 +582,7 @@ print({e["name"]: e.get("value") for c in s["containers"] for e in c.get("env", 
   k -n "$wns" annotate pod "$wa" aerolvm.io/force-delete=true --overwrite >/dev/null
   t_lost=$(now_ms)
   k -n "$wns" delete pod "$wa" --wait=false >/dev/null
-  # The old pod ends by its own lease once nobody renews it: toolboxd exits
-  # 75 with an "aerolvm: ..." termination message (the pod never restarts:
-  # restartPolicy Never). Read every half second (pod_state) until its
-  # container's own record shows an end, or it is gone: when a delete was
-  # asked for (deletionTimestamp) and when it went are kept, and only the
-  # API's NotFound counts as gone. The live run m4p-1205b read one failed
-  # kubectl call as "gone" while the pod was still Running. The kubelet
-  # records the container's end a moment before the pod's phase, so the
-  # check is on the container's own record; the phase is reported as seen.
-  ended="" del_at="" gone_at="" errs=0 owners=""
-  for _ in $(seq 1 240); do
-    read -r st _ dts own ex msg <<<"$(pod_state "$fpod" "$fuid")"
-    at=$(( ($(now_ms) - t_lost) / 1000 ))
-    case "$st" in
-      gone) gone_at="$at"; break ;;
-      there)
-        owners="$own"
-        [[ -z "$del_at" && "$dts" != - ]] && del_at="$at"
-        if [[ "$ex" != - ]]; then ended="$ex $msg"; break; fi ;;
-      *) errs=$((errs + 1)) ;;
-    esac
-    sleep 0.5
-  done
+  watch_old_pod "$fpod" "$fuid" "$t_lost"
   t_ended=$(now_ms)
   who=""
   [[ -n "$del_at" || -n "$gone_at" ]] && [[ "$ended" != "75 aerolvm:"* ]] && who="$(who_deleted "$fpod" "$wa")"
@@ -507,8 +616,8 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
   t_new=$(now_ms)
   [[ -n "$new_uid" && "$new_owner" != "$wa" && "$overlap" == 0 ]]
   step "the sandbox is recreated on worker $new_owner, $(( (t_new - t_lost) / 1000 )) s after $wa went, never beside its old pod" $? "owner $new_owner uid $new_uid overlap $overlap"
-  old_still="$(k -n "$sns" get pod "$fpod" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
-  [[ "$old_still" != "$fuid" ]]; step "the old pod (by UID) is gone before the new one runs" $? "$old_still"
+  old_state="$(pod_answer "$fpod" "$fuid")"
+  [[ "$old_state" == gone ]]; step "the old pod (by UID) is gone before the new one runs" $? "the old pod: $old_state"
   if [[ -z "$new_uid" ]]; then
     skip "after the failover: the recreated sandbox's gateway and files" "no new pod"
   else
@@ -523,74 +632,55 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
   if [[ -z "$upod" ]]; then
     skip "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "no unfenced sandbox pod"
   else
-    swept=1
+    # Only the API's NotFound (or a new pod of the name) is deleted: a
+    # failed read proves nothing (m4p-1205b), so it never passes this.
+    swept=1 ust=""
     for _ in $(seq 1 180); do
       k -n "$ns" get aerolnode "$wa" >/dev/null 2>&1 && { sleep 2; continue; }
-      if ! k -n "$sns" get pod "$upod" >/dev/null 2>&1; then swept=0; break; fi
+      read -r ust _ <<<"$(pod_state "$upod" "$uuid")"
+      if [[ "$ust" == gone ]]; then swept=0; break; fi
       sleep 2
     done
-    step "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "$swept" "$(k -n "$sns" get pod "$upod" -o wide 2>&1 | tail -1)"
+    step "once worker $wa has left the cluster, its unfenced sandbox's pod is deleted" "$swept" "the pod: ${ust:-not read}; $(k -n "$sns" get pod "$upod" -o wide 2>&1 | mask | tail -1)"
   fi
 
   echo "== drain"
-  # The cluster keeps its workers: a replacement for $wa joins.
-  for _ in $(seq 1 90); do
-    [[ "$(serving_workers | grep -v "^$new_owner " | grep -vc "^$wa ")" -ge 1 ]] && break
-    sleep 5
-  done
-  read -r fpod fowner fuid _ <<<"$(pod_of "$fid")"
-  if [[ -z "$fowner" ]]; then
-    skip "drain: the fenced sandbox moves, and its rules hold" "no pod of it on a worker"
-  else
-    k -n "$ns" annotate aerolnode "$fowner" aerolvm.io/decommission=true --overwrite >/dev/null
-    t_drain=$(now_ms)
-    moved_owner="" moved_uid="" overlap=0
-    for _ in $(seq 1 240); do
-      read -r _ owner uid _ <<<"$(pod_of "$fid")"
-      if [[ -n "$uid" && "$uid" != "$fuid" ]]; then
-        moved_owner="$owner" moved_uid="$uid"
-        break
-      fi
-      n="$(k -n "$sns" get pods -o json | python3 -c '
-import json, sys
-id = sys.argv[1]
-print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == id or p["metadata"].get("annotations", {}).get("aerolvm.io/sandbox-id") == id))' "$fid")"
-      [[ "$n" -gt 1 ]] && overlap=1
-      sleep 2
-    done
-    [[ -n "$moved_uid" && "$moved_owner" != "$fowner" && "$overlap" == 0 ]]
-    step "drain: worker $fowner's fenced sandbox moves to $moved_owner, $(( ($(now_ms) - t_drain) / 1000 )) s after the decommission, never beside its old pod" $? "owner $moved_owner overlap $overlap"
-    if [[ -n "$moved_uid" ]]; then
-      mip="$(k -n "$wns" get pod "$moved_owner" -o jsonpath='{.status.podIP}')"
-      for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
-      egress_check "$fid" "$mip" "after the drain, on $moved_owner"
-    fi
-  fi
+  drain_step
 fi
 
 echo "== a cut-off worker is not swept"
 # A worker whose pod is still there, cut off from the network: gossip sees
 # it gone, but it has not left the cluster for good, so the operator must
 # keep its sandbox pods.
-# cut_verdict <state seen> <seconds> <policy>: whether the worker was seen
-# cut off. Returns 0 when it was (the "not swept" check follows); else it
-# says why not and returns 1. On EKS a worker still Serving is NOT PROVEN:
-# EKS checks a policy on new connections only, so gossip's flows, open
-# before the cut, go on (on kind, forget_flows drops them; nothing here
-# may change EKS's machines), and the chart's worker-ingress policy still
-# lets the servers, gateways and other workers reach the worker (policies
-# add up, so the deny-all one takes none of that away).
+# policies_in_force: the worker namespace's network policies and their
+# types, as read back: the cut, and every other policy (they add up).
+# Masked and cut: an error here (a Forbidden one names the IAM role, and
+# with it the account) goes into the output.
+policies_in_force() {
+  k -n "$wns" get networkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.policyTypes}{"; "}{end}' 2>&1 | mask | tr -s ' ' | cut -c1-200
+}
+# cut_verdict <state seen> <seconds> <policy> <reads>: whether the worker
+# was seen cut off. Returns 0 when it was (the "not swept" check follows);
+# else it says why not, with how many reads of its state worked (reads,
+# from watch_cut: a worker read once, then never again, was not seen
+# Serving for the whole wait), and returns 1. On EKS a worker still
+# Serving is NOT PROVEN: EKS checks a policy on new connections only, so
+# gossip's flows, open before the cut, go on (on kind, forget_flows drops
+# them; nothing here may change EKS's machines), and the chart's
+# worker-ingress policy still lets the servers, gateways and other workers
+# reach the worker (policies add up, so the deny-all one takes none of
+# that away).
 cut_verdict() {
-  local seen="$1" s="$2" policy="$3" what="the cut-off worker $pw is seen as not serving"
+  local seen="$1" s="$2" policy="$3" reads="$4" what="the cut-off worker $pw is seen as not serving"
   if [[ -n "$seen" && "$seen" != Serving ]]; then
     step "$what ($seen), $s s after the cut" 0
     return 0
   fi
   if [[ "$eks" == 1 && "$seen" == Serving ]]; then
-    not_proven "$what" "on EKS it stayed Serving $s s after the deny-all policy ($policy): the policy holds for new connections only, the gossip flows open before it went on, and the chart's worker-ingress policy still lets its peers in, so it was never cut off"
+    not_proven "$what" "on EKS it was Serving at every read that worked ($reads), over $s s after the deny-all policy ($policy): the policy holds for new connections only, the gossip flows open before it went on, and the chart's worker-ingress policy still lets its peers in, so it was never cut off"
     not_proven "90 s cut off: its sandbox pod is still there" "the worker was never seen cut off, so whether a cut-off worker's pods are kept was not tested"
   else
-    step "$what, $s s after the cut" 1 "${seen:-no state read}; policy: $policy"
+    step "$what, $s s after the cut" 1 "${seen:-no state read}; $reads; policy: $policy"
     skip "90 s cut off: its sandbox pod is still there" "the worker was never seen cut off"
   fi
   return 1
@@ -611,16 +701,17 @@ forget_flows() {
 }
 # watch_cut: reads the cut-off worker's state every 2 s, for up to 2
 # minutes, until it is not Serving. Sets seen (the last state read, or
-# nothing) and cut_errs. A read that fails, or gives no state, is not a
-# state: it is counted and the wait goes on. One failed read used to end
-# the wait with no state, as one ended the old pod's wait in m4p-1205b.
+# nothing), cut_reads (reads that worked) and cut_errs. A read that fails,
+# or gives no state, is not a state: it is counted and the wait goes on.
+# One failed read used to end the wait with no state, as one ended the
+# old pod's wait in m4p-1205b.
 watch_cut() {
   local i st
-  seen="" cut_errs=0
+  seen="" cut_reads=0 cut_errs=0
   for i in $(seq 1 60); do
     [[ "$i" == 2 || "$i" == 6 ]] && forget_flows
     if st="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null)" && [[ -n "$st" ]]; then
-      seen="$st"
+      seen="$st" cut_reads=$((cut_reads + 1))
       [[ "$st" != Serving ]] && return 0
     else
       cut_errs=$((cut_errs + 1))
@@ -637,7 +728,7 @@ elif ! create "$(body ',"placement":{"zone":"'"$pz"'"}')"; then
   step "an unfenced sandbox on worker $pw" 1 "the create gave no sandbox: $why"
 else
   pid="$id"
-  read -r _ powner puid _ <<<"$(pod_of "$pid")"
+  read -r _ powner puid _ <<<"$(pod_of_wait "$pid")"
   [[ -n "$puid" && "$powner" == "$pw" ]]; step "an unfenced sandbox on worker $pw ($pid)" $? "$out / owner $powner"
 fi
 if [[ -z "$puid" ]]; then
@@ -651,20 +742,17 @@ spec:
   podSelector: {matchLabels: {aerolvm.io/node: "$pw"}}
   policyTypes: [Ingress, Egress]
 EOF
-  # What is in force, as read back: the cut, and every policy in the
-  # worker namespace (they add up).
-  policy="$(k -n "$wns" get networkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.policyTypes}{"; "}{end}' 2>&1 | tr -s ' ' | cut -c1-200)"
+  policy="$(policies_in_force)"
   pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
   t_cut=$(now_ms)
   watch_cut
   t_seen=$(now_ms)
-  [[ "$cut_errs" == 0 ]] || echo "   $cut_errs reads of the worker's state failed or were empty"
-  if cut_verdict "$seen" "$(( (t_seen - t_cut) / 1000 ))" "$policy"; then
+  if cut_verdict "$seen" "$(( (t_seen - t_cut) / 1000 ))" "$policy" "$cut_reads of $((cut_reads + cut_errs)) reads of its state worked"; then
     # Five leases and more after that: long past the point a lost
     # worker's sweep runs.
     while (( $(now_ms) - t_seen < 90000 )); do sleep 5; done
     state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
-    read -r _ _ uid_now _ <<<"$(pod_of "$pid")"
+    read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
     [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]
     step "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" $? "state $state uid ${uid_now:-gone}"
   fi

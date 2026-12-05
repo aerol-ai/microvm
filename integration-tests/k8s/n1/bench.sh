@@ -64,12 +64,19 @@ watch_stop() {
 # from the same watch events), but each event is kept whole, so
 # pm_writes can say whose writes they were. Through the API's own watch
 # (kubectl get --raw), one JSON event a line, in WATCH_NS (the sandbox
-# namespace), from the moment it starts.
+# namespace), from the moment it starts: from the resourceVersion of a
+# list. With none (the list failed), no watch: one from no resourceVersion
+# would first replay every object already there as ADDED, and count them
+# as this phase's writes. pm_writes then says the writes were not counted.
 pm_watch_start() {
   rm -f /tmp/pw.*
   local r rv
   for r in pods events; do
-    rv="$(kubectl get --raw "/api/v1/namespaces/$WATCH_NS/$r?limit=1" | jq -r '.metadata.resourceVersion')"
+    rv="$(kubectl get --raw "/api/v1/namespaces/$WATCH_NS/$r?limit=1" | jq -r '.metadata.resourceVersion // empty' 2>/dev/null)"
+    if [[ -z "$rv" ]]; then
+      echo "N1 $phase warning: no resourceVersion for $r, so no watch of them"
+      continue
+    fi
     kubectl get --raw "/api/v1/namespaces/$WATCH_NS/$r?watch=true&resourceVersion=$rv" > "/tmp/pw.$r" 2>/dev/null &
   done
   sleep 3
@@ -89,9 +96,17 @@ pm_watch_stop() {
 # and every event (AerolVM writes none). Then, per pod made in the phase,
 # when it was made, scheduled and ready, and on which machine (N1P); and
 # each event that is not a pod's usual path, such as FailedScheduling or
-# Nominated (N1E, 40 at most).
+# Nominated (N1E, 40 at most). An N1E line is masked (each 12-digit number
+# as <account>) before its message is cut: a Failed or BackOff event names
+# the toolbox image, and its ECR address starts with the account ID. With
+# no watch file (pm_watch_start found no resourceVersion), the phase's
+# writes were not counted: it says so, and prints no 0s.
 pm_writes() {
   local pods events
+  if [[ ! -f "$1" || ! -f "$2" ]]; then
+    echo "N1 $phase writes not counted: no watch of pods and events (see the warning above)"
+    return 0
+  fi
   pods="$(jq -c -R 'fromjson? | select(.type == "ADDED" or .type == "MODIFIED" or .type == "DELETED")' "$1" 2>/dev/null)"
   events="$(jq -c -R 'fromjson? | select(.type == "ADDED" or .type == "MODIFIED" or .type == "DELETED")' "$2" 2>/dev/null)"
   printf '%s\n' "$pods" | jq -s -r --arg ph "$phase" --argjson ne "$(printf '%s\n' "$events" | jq -s length)" '
@@ -110,6 +125,7 @@ pm_writes() {
         | ([$o[].status.conditions // [] | .[] | select(.type == "Ready" and .status == "True") | .lastTransitionTime] | first // "-") as $r
         | "N1P \($ph) \($o[0].metadata.name) created=\($o[0].metadata.creationTimestamp) scheduled=\($s) ready=\($r) node=\([$o[].spec.nodeName // empty] | first // "-")")'
   printf '%s\n' "$events" | jq -s -r --arg ph "$phase" '
+    def mask: gsub("(?<![0-9])[0-9]{12}(?![0-9])"; "<account>");
     map(.object) as $e
     | "N1 \($ph) event writes by reason: " + ($e | group_by((.reportingComponent // .source.component // "-") + "/" + (.reason // "-"))
         | map("\(.[0].reportingComponent // .[0].source.component // "-")/\(.[0].reason // "-")=\(length)") | join(" ")
@@ -117,7 +133,7 @@ pm_writes() {
       ($e | group_by(.metadata.uid) | map(last)
         | map(select(.reason | IN("Scheduled", "Pulling", "Pulled", "Created", "Started", "Killing") | not))
         | limit(40; .[])
-        | "N1E \($ph) \(.reason) \(.involvedObject.name) first=\(.firstTimestamp // .eventTime // "-") last=\(.lastTimestamp // .series.lastObservedTime // "-") count=\(.count // .series.count // 1) \((.message // "") | gsub("\n"; " ") | .[0:160])")'
+        | "N1E \($ph) \(.reason) \(.involvedObject.name) first=\(.firstTimestamp // .eventTime // "-") last=\(.lastTimestamp // .series.lastObservedTime // "-") count=\(.count // .series.count // 1) \((.message // "") | gsub("\n"; " ") | mask | .[0:160])" | mask)'
 }
 
 sandbox_yaml() {

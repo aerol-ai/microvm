@@ -57,10 +57,11 @@
 #
 # Exit codes: 0 no FAIL; 2 refused (a bad setting, the gate, an AWS CLI too
 # old for the leak check); 3 the estimate passed M4_CEILING; 5 stopped (the
-# cost limit), torn down; 6 down found something of the run left, or a
-# spend past the limit; 7 a check FAILed; 129, 130, 143 a hangup, Ctrl-C or
-# TERM. A run with both 6 and 7 exits 6. Only 7 is a verdict of a run that
-# went to its end: on_exit never tears down for it.
+# cost limit), torn down; 6 down found something of the run left, could
+# not check (the leak check did not run), or a spend past the limit; 7 a
+# check FAILed; 129, 130, 143 a hangup, Ctrl-C or TERM. A run with both 6
+# and 7 exits 6. Only 7 is a verdict of a run that went to its end:
+# on_exit never tears down for it.
 #
 # Cost guards: up refuses when cost.py's worst case passes M4_CEILING. After
 # every step the spend so far and its projection go to .state/<name>/cost.log;
@@ -531,7 +532,9 @@ step_n1() {
       say "n1: stopping phase $pname before the next one; what it timed is kept"
       bench_stop "$pname"
     fi
-    [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- cat "/tmp/n1-$pname.log" >> "$out/bench.log" 2>&1 || true
+    # Masked here too, not only by bench.sh: an event's message can name an
+    # image in the run's ECR, whose address starts with the account ID.
+    [[ "$dry" == 1 ]] || kubectl --kubeconfig "$sd/kubeconfig" -n m4-bench exec m4-bench -- cat "/tmp/n1-$pname.log" 2>&1 | masked >> "$out/bench.log" || true
   done
   for p in $(worker_pods); do [[ "$p" == "$open" ]] || api_uncordon "$p"; done
   record_machines "$out/machines.txt"
@@ -541,7 +544,7 @@ step_n1() {
   local need="pm-cold=$ncold,pm-warm=$nwarm,pm-burst=${M4_N1_BURST:-10},pm-exec=${M4_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $need" >&2; return 0; }
   if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$need" > "$out/stats.txt" 2>&1; then
-    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:|writes by aerolvm:' "$out/stats.txt" | tr '\n' ';')"
+    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:|writes by aerolvm:|writes not counted:' "$out/stats.txt" | tr '\n' ';')"
   else
     result FAIL n1 "$(grep -E '^pm-|VERDICT|NO DATA' "$out/stats.txt" | tr '\n' ';')"
   fi
@@ -557,7 +560,7 @@ step_n1() {
 # create in us-east-1b gave curl's 240 s limit and an empty answer.
 step_proof() {
   gate
-  local out="$sd/evidence/proof.txt" rc=0 l passes fails np
+  local out="$sd/evidence/proof.txt" rc=0 l passes fails skips np ps
   local run=(env KUBECONFIG="$sd/kubeconfig" AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER="$name" AEROL_NAMESPACE="$ns"
     AEROL_PODCLUSTER_RUNTIME=gvisor AEROL_PODCLUSTER_MEMORY_MB="${M4_PROOF_MEMORY_MB:-512}"
     AEROL_PODCLUSTER_PORT="${M4_PROOF_PORT:-21421}" AEROL_PODCLUSTER_CREATE_TIMEOUT=360
@@ -565,18 +568,31 @@ step_proof() {
     bash "$K8S/podmode-cluster.sh")
   # A dry run prints the call where it can be seen, not into the evidence.
   [[ "$dry" == 1 ]] && { x "${run[@]}"; return 0; }
-  "${run[@]}" > "$out" 2>&1 || rc=$?
+  # Masked as it is written, so its raw text never reaches the disk: a
+  # kubectl error in it (a Forbidden one names the IAM role, and with it
+  # the account) is part of the script's output. If the mask fails,
+  # nothing of it is kept.
+  { "${run[@]}" 2>&1 | masked > "$out"; ps=("${PIPESTATUS[@]}"); } || true
+  rc="${ps[0]}"
   record_machines "$sd/evidence/proof-machines.txt"
+  if [[ "${ps[1]:-1}" != 0 ]]; then
+    : > "$out"
+    result FAIL proof "podmode-cluster.sh exited $rc, and its output could not be masked, so none of it is kept"
+    return 0
+  fi
   grep -E '^(PASS|FAIL|SKIP|NOT PROVEN) ' "$out" | sed 's/^/proof: /' >&2 || true
   # One result line for each FAIL and each NOT PROVEN, so none hides
-  # another; then the count. NOT PROVEN lines do not fail the run.
-  while IFS= read -r l; do result FAIL proof "${l#FAIL }"; done < <(grep '^FAIL ' "$out" | masked)
-  while IFS= read -r l; do result NOT-PROVEN proof "${l#NOT PROVEN }"; done < <(grep '^NOT PROVEN ' "$out" | masked)
+  # another; then the counts, SKIPs too. NOT PROVEN lines do not fail the
+  # run. A SKIP is only ever behind a FAIL (podmode-cluster.sh's skip), so
+  # a SKIP in a run that exited 0 is a FAIL here as well.
+  while IFS= read -r l; do result FAIL proof "${l#FAIL }"; done < <(grep '^FAIL ' "$out")
+  while IFS= read -r l; do result NOT-PROVEN proof "${l#NOT PROVEN }"; done < <(grep '^NOT PROVEN ' "$out")
   passes="$(grep -c '^PASS ' "$out" || true)"
   fails="$(grep -c '^FAIL ' "$out" || true)"
+  skips="$(grep -c '^SKIP ' "$out" || true)"
   np="$(grep -c '^NOT PROVEN ' "$out" || true)"
-  if [[ "$rc" == 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $passes steps passed, $np not proven"
-  else result FAIL proof "podmode-cluster.sh exited $rc: $fails FAIL, $passes PASS, $np NOT PROVEN (each FAIL above; $out)"; fi
+  if [[ "$rc" == 0 && "$skips" == 0 ]]; then result PASS proof "podmode-cluster.sh on EKS: $passes steps passed, $skips skipped, $np not proven"
+  else result FAIL proof "podmode-cluster.sh exited $rc: $fails FAIL, $passes PASS, $skips SKIP, $np NOT PROVEN (each FAIL above; $out)"; fi
 }
 
 step_final() {
@@ -779,8 +795,8 @@ fi
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0
-# down_failed: down found something of the run left in AWS, or a spend
-# past the limit (step_down).
+# down_failed: down found something of the run left in AWS, could not
+# check (the leak check did not run), or a spend past the limit (step_down).
 down_failed=0
 # results_from: how many lines the results file had before this run. The
 # FAIL lines after them are this run's own; an earlier run of the name

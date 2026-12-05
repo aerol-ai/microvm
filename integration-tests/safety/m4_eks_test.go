@@ -547,6 +547,8 @@ func TestM4N1Stats(t *testing.T) {
 	b.WriteString("N1 pm-cold writes by kubernetes: 240 (scheduler binds 30, other pod writes 90, events 120)\n")
 	b.WriteString("N1 pm-cold event writes by reason: default-scheduler/Scheduled=30 kubelet/Pulled=30\n")
 	b.WriteString("N1P pm-cold sb-1 created=2026-12-05T05:00:00Z scheduled=2026-12-05T05:00:01Z ready=2026-12-05T05:00:05Z node=i-1\n")
+	// A phase whose watch could not start: said as it is, never as 0.
+	b.WriteString("N1 pm-burst writes not counted: no watch of pods and events (see the warning above)\n")
 	log := filepath.Join(t.TempDir(), "bench.log")
 	if err := os.WriteFile(log, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -568,6 +570,7 @@ func TestM4N1Stats(t *testing.T) {
 		"pm-cold writes by aerolvm: 60 in 30 creates (2.0 per create; pod creates 30, pod deletes 30)",
 		"pm-cold writes by kubernetes: 240 in 30 creates (8.0 per create; scheduler binds 30, other pod writes 90, events 120)",
 		"pm-cold event writes by reason: default-scheduler/Scheduled=30 kubelet/Pulled=30",
+		"pm-burst writes not counted: no watch of pods and events",
 		"pm-burst-total 10 of 10", "VERDICT ok"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("lacks %q:\n%s", w, out)
@@ -734,19 +737,40 @@ N1E pm-burst Nominated sb-1 first=2026-12-05T05:00:02Z last=2026-12-05T05:00:02Z
 `
 	for _, c := range []struct{ name, pods, events, want string }{
 		{"a burst", pf, ef, want},
-		// A watch that never started (no file): nothing counted, no error.
-		{"no watch", filepath.Join(dir, "none"), filepath.Join(dir, "none"), `N1 pm-burst writes pods: 0
-N1 pm-burst writes events: 0
-N1 pm-burst writes total: 0
-N1 pm-burst writes by aerolvm: 0 (pod creates 0, pod deletes 0)
-N1 pm-burst writes by kubernetes: 0 (scheduler binds 0, other pod writes 0, events 0)
-N1 pm-burst event writes by reason: none
-`},
+		// A watch that never started (no file): not counted, and no 0s.
+		{"no watch", filepath.Join(dir, "none"), filepath.Join(dir, "none"),
+			"N1 pm-burst writes not counted: no watch of pods and events (see the warning above)\n"},
 	} {
 		out, err := exec.Command("bash", hp, c.pods, c.events).CombinedOutput()
 		if err != nil || string(out) != c.want {
 			t.Errorf("%s: %v\n%s\nwant:\n%s", c.name, err, out, c.want)
 		}
+	}
+	// Review of #1612: Failed and BackOff events name the toolbox image,
+	// and its ECR address starts with the account ID. Each N1E line is
+	// masked, before its message is cut, so the raw ID never reaches the
+	// bench log.
+	pull := strings.Join([]string{
+		`{"type":"ADDED","object":{"metadata":{"uid":"e4"},"reason":"Failed","source":{"component":"kubelet"},"involvedObject":{"name":"sb-2"},"firstTimestamp":"2026-12-05T05:00:03Z","lastTimestamp":"2026-12-05T05:00:03Z","count":1,"message":"Failed to pull image \"111122223333.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:0.7.7\": not found"}}`,
+		`{"type":"ADDED","object":{"metadata":{"uid":"e5"},"reason":"BackOff","source":{"component":"kubelet"},"involvedObject":{"name":"sb-2"},"firstTimestamp":"2026-12-05T05:00:04Z","lastTimestamp":"2026-12-05T05:00:09Z","count":3,"message":"Back-off pulling image \"111122223333.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:0.7.7\""}}`,
+		`{"type":"ADDED","object":{"metadata":{"uid":"e6"},"reason":"Failed","source":{"component":"kubelet"},"involvedObject":{"name":"sb-3"},"message":"` + strings.Repeat("x", 152) + `111122223333.dkr.ecr"}}`,
+	}, "\n")
+	ef2 := filepath.Join(dir, "pull-events")
+	if err := os.WriteFile(ef2, []byte(pull+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("bash", hp, pf, ef2).CombinedOutput()
+	for _, w := range []string{
+		`N1E pm-burst Failed sb-2 first=2026-12-05T05:00:03Z last=2026-12-05T05:00:03Z count=1 Failed to pull image "<account>.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:0.7.7": not found`,
+		`N1E pm-burst BackOff sb-2 first=2026-12-05T05:00:04Z last=2026-12-05T05:00:09Z count=3 Back-off pulling image "<account>.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:0.7.7"`,
+		"N1E pm-burst Failed sb-3 first=- last=- count=1 " + strings.Repeat("x", 152) + "<account\n",
+	} {
+		if err != nil || !strings.Contains(string(out), w) {
+			t.Errorf("Failed and BackOff events: %v, lacks %q:\n%s", err, w, out)
+		}
+	}
+	if strings.Contains(string(out), "111122223333") || strings.Contains(string(out), "11112222") {
+		t.Errorf("the account ID, or part of it, is in the N1E lines:\n%s", out)
 	}
 }
 
@@ -1166,5 +1190,314 @@ kill -s KILL 0
 	if code != 2 || !strings.Contains(out, "no kind cluster named aerolvm-podcluster") || !strings.Contains(got, "kind get clusters") ||
 		strings.Contains(got, "kubectl") {
 		t.Errorf("the kind default: exit %d, calls %q\n%s", code, got, out)
+	}
+}
+
+// m4FuncHarness is a bash script: pre, then m1-lib.sh's functions libFns
+// and m4-eks.sh's functions fns, then body. It returns the script's path.
+func m4FuncHarness(t *testing.T, pre string, libFns, fns []string, body string) string {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString(pre + "\n")
+	for _, fn := range libFns {
+		b.WriteString(shellFunc(t, "m1/m1-lib.sh", fn))
+	}
+	for _, fn := range fns {
+		b.WriteString(shellFunc(t, "m4/m4-eks.sh", fn))
+	}
+	b.WriteString(body + "\n")
+	p := filepath.Join(t.TempDir(), "harness.sh")
+	if err := os.WriteFile(p, []byte(b.String()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func runM4Func(t *testing.T, script string, env ...string) string {
+	t.Helper()
+	cmd := exec.Command(bash4(t), script)
+	cmd.Env = append(m4Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return string(out)
+}
+
+// record_machines keeps the NodeClaims with their times, the nodes and the
+// events, masked: an event or a providerID can name the account.
+func TestM4RecordMachinesMasks(t *testing.T) {
+	needTools(t, "python3", "perl")
+	out := t.TempDir()
+	script := m4FuncHarness(t, `dry=0 sns=aerolvm-sandboxes
+ctx_ok() { :; }
+kr() {
+  case "$*" in
+    *"nodeclaims.karpenter.sh -o json"*) echo '{"items":[{"metadata":{"name":"nc-1","creationTimestamp":"2026-12-05T05:00:00Z","labels":{"node.kubernetes.io/instance-type":"m6i.xlarge","topology.kubernetes.io/zone":"us-east-1b"}},"status":{"nodeName":"i-1","conditions":[{"type":"Launched","status":"True","lastTransitionTime":"2026-12-05T05:00:30Z"}]}}]}' ;;
+    *) echo "kr $*: Failed to pull image 111122223333.dkr.ecr.us-east-1.amazonaws.com/t:1" ;;
+  esac
+}`, []string{"masked"}, []string{"record_machines"}, `record_machines "$OUT/m.txt"`)
+	runM4Func(t, script, "OUT="+out)
+	got := readLog(t, filepath.Join(out, "m.txt"))
+	for _, w := range []string{
+		"nc-1 created=2026-12-05T05:00:00Z Launched=2026-12-05T05:00:30Z Registered=- Initialized=- Ready=- node=i-1 m6i.xlarge us-east-1b",
+		"== events in aerolvm-sandboxes, oldest first", "<account>.dkr.ecr.us-east-1.amazonaws.com/t:1",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("lacks %q:\n%s", w, got)
+		}
+	}
+	if strings.Contains(got, "111122223333") {
+		t.Errorf("the account ID is on disk:\n%s", got)
+	}
+}
+
+// step_proof masks podmode-cluster.sh's output as it writes proof.txt;
+// writes a line for each FAIL and each NOT PROVEN (as NOT-PROVEN, never
+// FAIL), then the counts with the SKIPs; fails a run that exited 0 with a
+// SKIP; and keeps nothing when the mask fails.
+func TestM4StepProofLines(t *testing.T) {
+	needTools(t, "perl")
+	for _, c := range []struct {
+		name, lines, rc, maskFails string
+		want                       func(proof string) string // m4.txt
+		kept                       bool                      // proof.txt has the lines
+	}{
+		{"a FAIL that names the account", "== the install\nPASS the AerolCluster is Ready\n" +
+			"FAIL the cut-off worker: Error from server (Forbidden): User \"arn:aws:sts::111122223333:assumed-role/x/y\" cannot list\n" +
+			"SKIP 90 s cut off: no state\nNOT PROVEN the cut-off worker is seen as not serving: on EKS it was Serving\n", "1", "",
+			func(p string) string {
+				return "FAIL proof the cut-off worker: Error from server (Forbidden): User \"arn:aws:sts::<account>:assumed-role/x/y\" cannot list\n" +
+					"NOT-PROVEN proof the cut-off worker is seen as not serving: on EKS it was Serving\n" +
+					"FAIL proof podmode-cluster.sh exited 1: 1 FAIL, 1 PASS, 1 SKIP, 1 NOT PROVEN (each FAIL above; " + p + ")\n"
+			}, true},
+		{"passed, one NOT PROVEN", "PASS a\nNOT PROVEN b: c\n", "0", "",
+			func(string) string {
+				return "NOT-PROVEN proof b: c\nPASS proof podmode-cluster.sh on EKS: 1 steps passed, 0 skipped, 1 not proven\n"
+			}, true},
+		{"a SKIP in a run that exited 0", "PASS a\nSKIP b: c\n", "0", "",
+			func(p string) string {
+				return "FAIL proof podmode-cluster.sh exited 0: 0 FAIL, 1 PASS, 1 SKIP, 0 NOT PROVEN (each FAIL above; " + p + ")\n"
+			}, true},
+		{"the mask fails", "FAIL a: 111122223333\n", "1", "1",
+			func(string) string {
+				return "FAIL proof podmode-cluster.sh exited 1, and its output could not be masked, so none of it is kept\n"
+			}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			k8s := filepath.Join(out, "k8s")
+			if err := os.MkdirAll(k8s, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(k8s, "podmode-cluster.sh"), []byte("cat \"$STUB_LINES\"\nexit \"$STUB_RC\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			lines := filepath.Join(out, "lines")
+			if err := os.WriteFile(lines, []byte(c.lines), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			script := m4FuncHarness(t, `set -euo pipefail
+sd="$OUT" dry=0 name=m4t-1 ns=aerolvm-system K8S="$OUT/k8s"
+gate() { :; }
+record_machines() { echo "machines $1" >> "$OUT/calls"; }
+x() { echo "x $*" >> "$OUT/calls"; }
+result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }`, []string{"masked"}, []string{"step_proof"},
+				`[ -z "${MASK_FAILS:-}" ] || masked() { cat > /dev/null; return 1; }
+mkdir -p "$sd/evidence"
+step_proof`)
+			runM4Func(t, script, "OUT="+out, "STUB_LINES="+lines, "STUB_RC="+c.rc, "MASK_FAILS="+c.maskFails)
+			proof := filepath.Join(out, "evidence", "proof.txt")
+			if got, want := readLog(t, filepath.Join(out, "m4.txt")), c.want(proof); got != want {
+				t.Errorf("m4.txt:\n%s\nwant:\n%s", got, want)
+			}
+			p := readLog(t, proof)
+			if strings.Contains(p, "111122223333") {
+				t.Errorf("proof.txt has the account ID:\n%s", p)
+			}
+			if (p != "") != c.kept {
+				t.Errorf("proof.txt kept: %v, want %v:\n%s", p != "", c.kept, p)
+			}
+			if !strings.Contains(readLog(t, filepath.Join(out, "calls")), "machines "+filepath.Join(out, "evidence", "proof-machines.txt")) {
+				t.Errorf("no machines record")
+			}
+		})
+	}
+}
+
+// step_n1 masks each phase's log as it copies it out of the bench pod:
+// bench.sh masks its N1E lines too, but a line it does not know can still
+// name the account (an ECR image address starts with it).
+func TestM4N1CopyIsMasked(t *testing.T) {
+	needTools(t, "python3", "perl")
+	out := t.TempDir()
+	script := m4FuncHarness(t, `set -euo pipefail
+sd="$OUT" dry=0 HERE="$M4_DIR"
+gate() { :; }; bench_up() { :; }; worker_pods() { echo w1; }; api_cordon() { :; }; api_uncordon() { :; }
+machine_of() { echo m1; }; k() { :; }; wait_until() { return 0; }; bench_done() { :; }; bench_stop() { :; }
+say() { :; }; record_machines() { :; }
+result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }
+kubectl() { case "$*" in *"cat /tmp/n1-"*) echo "N1 pm-cold warning: image 111122223333.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:1 not found" ;; esac; }`,
+		[]string{"masked"}, []string{"step_n1"}, `step_n1`)
+	runM4Func(t, script, "OUT="+out, "M4_DIR="+k8sFile(t, "m4"))
+	got := readLog(t, filepath.Join(out, "evidence", "n1", "bench.log"))
+	if !strings.Contains(got, "image <account>.dkr.ecr.us-east-1.amazonaws.com/aerolvm/toolbox:1") || strings.Contains(got, "111122223333") {
+		t.Errorf("bench.log is not masked:\n%s", got)
+	}
+}
+
+// pm_watch_start watches from a list's resourceVersion, and starts no
+// watch without one: a watch from none replays every pod and event
+// already there as ADDED, and pm_writes would count them as the phase's.
+func TestM4BenchPodModeWatchStart(t *testing.T) {
+	needTools(t, "jq")
+	fn := strings.ReplaceAll(shellFunc(t, "n1/bench.sh", "pm_watch_start"), "/tmp/pw.", "$OUT/pw.")
+	for _, c := range []struct {
+		name, list, want string
+		watches          int
+	}{
+		{"a resourceVersion", `{"metadata":{"resourceVersion":"42"}}`, "", 2},
+		{"none", `{"metadata":{}}`, "N1 pm-cold warning: no resourceVersion for pods, so no watch of them\nN1 pm-cold warning: no resourceVersion for events, so no watch of them\n", 0},
+		{"the list failed", "", "N1 pm-cold warning: no resourceVersion for pods, so no watch of them\nN1 pm-cold warning: no resourceVersion for events, so no watch of them\n", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			hp := filepath.Join(out, "harness.sh")
+			pre := `phase=pm-cold WATCH_NS=aerolvm-sandboxes
+sleep() { :; }
+kubectl() { echo "kubectl $*" >> "$OUT/calls"; case "$*" in *limit=1*) printf '%s' "$STUB_LIST" ;; esac; }
+`
+			if err := os.WriteFile(hp, []byte(pre+fn+"pm_watch_start\nwait\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", hp)
+			cmd.Env = append(m4Environ(), "OUT="+out, "STUB_LIST="+c.list)
+			got, err := cmd.CombinedOutput()
+			if err != nil || string(got) != c.want {
+				t.Errorf("%v: got %q, want %q", err, got, c.want)
+			}
+			calls := readLog(t, filepath.Join(out, "calls"))
+			if n := strings.Count(calls, "watch=true&resourceVersion=42"); n != c.watches {
+				t.Errorf("%d watches from resourceVersion 42, want %d:\n%s", n, c.watches, calls)
+			}
+			if strings.Contains(calls, "resourceVersion=\n") || strings.Contains(calls, "resourceVersion=null") {
+				t.Errorf("a watch from no resourceVersion:\n%s", calls)
+			}
+			for _, r := range []string{"pods", "events"} {
+				if _, err := os.Stat(filepath.Join(out, "pw."+r)); (err == nil) != (c.watches > 0) {
+					t.Errorf("pw.%s there: %v, want %v", r, err == nil, c.watches > 0)
+				}
+			}
+		})
+	}
+}
+
+// m4ExitHarness is a bash script holding m4-eks.sh's real stop_run and its
+// whole "running steps" section (run_check, stop_check, on_exit, the
+// traps, the step loop and the exit codes), around stubs that log to
+// $OUT/log. Each step logs "start <step>", and the one FAIL_STEP names
+// runs a command that fails. step_down sets down_failed for DOWN_FAILS=1.
+// on_exit's teardown (teardown_detached) runs step_down here, so a
+// teardown shows as a second "down-done".
+func m4ExitHarness(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile(k8sFile(t, "m4/m4-eks.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := strings.Index(string(src), "\n# --- running steps")
+	if i < 0 {
+		t.Fatal(`m4-eks.sh has no "# --- running steps" section`)
+	}
+	var b strings.Builder
+	b.WriteString(`set -euo pipefail
+SELF="$0"
+sd="$OUT"; dry=0; name=m4t-1; HERE="$OUT"; K8S="$OUT/k8s"; refused=0; gated=0; made_here=0
+log() { echo "$*" >> "$OUT/log"; }
+say() { log "say $*"; }
+result() { log "result $1 $2"; echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }
+m4_diag() { log "diag $1"; }
+lift_cordons() { :; }
+gw_keeper_start() { :; }
+gw_keeper_stop() { :; }
+gate() { :; }
+cost_check() { :; }
+record_ids() { :; }
+refresh_credentials() { :; }
+teardown_detached() { log "teardown $*"; step_down; }
+bad() { echo "bad: $*" >&2; exit 2; }
+plan() { :; }
+behave() { log "start $1"; if [[ "${FAIL_STEP:-}" == "$1" ]]; then false; fi; log "end $1"; }
+step_down() { log down-start; [[ -z "${DOWN_FAILS:-}" ]] || down_failed=1; log down-done; }
+# up makes the cluster: on_exit tears down only what this process made.
+step_up() { made_here=1; behave up; }
+`)
+	for _, s := range []string{"estimate", "nodes", "build", "install", "verify", "n1", "proof", "final"} {
+		b.WriteString("step_" + s + "() { behave " + s + "; }\n")
+	}
+	b.WriteString(shellFunc(t, "m4/m4-eks.sh", "stop_run"))
+	b.WriteString(string(src[i:]))
+	return b.String()
+}
+
+// A run with a FAIL line of its own exits 7 once its steps are done, and
+// exit 7 never tears it down (review of #1612: with the verdict latch gone,
+// checks run with M4_TEARDOWN_ON_EXIT=1 were torn down). An earlier run's
+// FAIL lines do not count; a leak (6) wins over 7; a core step that fails
+// in `all` still tears the run down.
+func TestM4FailedCheckFailsTheRun(t *testing.T) {
+	bash := bash4(t)
+	for _, tc := range []struct {
+		desc  string
+		steps []string
+		env   []string
+		old   string // m4.txt before the run
+		code  int
+		downs int // "down-done" lines: step_down runs
+	}{
+		{desc: "all, a check fails", steps: []string{"all"}, env: []string{"FAIL_STEP=proof"}, code: 7, downs: 1},
+		{desc: "checks alone, teardown on exit asked", steps: []string{"verify", "proof"},
+			env: []string{"FAIL_STEP=proof", "M4_TEARDOWN_ON_EXIT=1"}, code: 7},
+		{desc: "an earlier run's FAIL", steps: []string{"verify"}, old: "FAIL proof an earlier run\n", code: 0},
+		{desc: "a leak and a FAIL", steps: []string{"proof", "down"}, env: []string{"FAIL_STEP=proof", "DOWN_FAILS=1"}, code: 6, downs: 1},
+		{desc: "all, a core step fails", steps: []string{"all"}, env: []string{"FAIL_STEP=build"}, code: 1, downs: 1},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "terraform.tfstate"), []byte(`{"resources": [{"type": "aws_eks_cluster"}]}`+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.old != "" {
+				if err := os.WriteFile(filepath.Join(dir, "m4.txt"), []byte(tc.old), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The leak check's CLI gate, which a run with up asks first.
+			if err := os.MkdirAll(filepath.Join(dir, "k8s", "m1"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "k8s", "m1", "leak-check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			harness := writeHarness(t, dir, "m4-eks.sh", m4ExitHarness(t))
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bash, append([]string{harness}, tc.steps...)...)
+			cmd.Env = append(m4Environ(), append([]string{"OUT=" + dir}, tc.env...)...)
+			out, err := cmd.CombinedOutput()
+			code := 0
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			log := readLog(t, filepath.Join(dir, "log"))
+			if code != tc.code {
+				t.Errorf("exit %d, want %d:\n%s\n%s", code, tc.code, log, out)
+			}
+			if n := strings.Count(log, "down-done"); n != tc.downs {
+				t.Errorf("down ran %d times, want %d:\n%s", n, tc.downs, log)
+			}
+		})
 	}
 }

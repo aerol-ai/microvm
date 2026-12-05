@@ -27,8 +27,8 @@ run.
 |---|---|
 | `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
 | `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
-| `proof` | no step of `podmode-cluster.sh` fails on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, then one line with the counts. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt` |
-| `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, or the spend passed `M4_COST_LIMIT`. Either one makes the run exit 6, after it is torn down |
+| `proof` | no step of `podmode-cluster.sh` fails on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written |
+| `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, could not check (the leak check did not run), or the spend passed `M4_COST_LIMIT`. Any one makes the run exit 6, after it is torn down |
 
 N1 (`n1/bench.sh`, from a pod inside the cluster, with one worker open so
 every create meets the same warm pool):
@@ -45,9 +45,12 @@ every create meets the same warm pool):
   every event), with the events by reason.
 - For each pod a phase makes, when it was made, scheduled and ready, and
   on which machine (`N1P` lines in `bench.log`), and each event off a
-  pod's usual path, such as `FailedScheduling` or `Nominated` (`N1E`).
-  Each create's `N1T` line has when it was asked for and answered (`t0`,
-  `t1`, Unix ms).
+  pod's usual path, such as `FailedScheduling` or `Nominated` (`N1E`,
+  masked: a `Failed` or `BackOff` event names the toolbox image, whose ECR
+  address starts with the account ID). Each create's `N1T` line has when
+  it was asked for and answered (`t0`, `t1`, Unix ms). A phase whose
+  watch could not start (no resourceVersion) says its writes were not
+  counted, never 0.
 
 After `n1` and after `proof` the run keeps the NodeClaims with their
 times, the nodes, and the sandbox namespace's events

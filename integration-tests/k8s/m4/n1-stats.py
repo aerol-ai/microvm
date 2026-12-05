@@ -52,6 +52,9 @@ def main():
             if re.match(r"^N1 \S+ event writes by reason: ", line):
                 reasons.append(line[3:])
                 continue
+            if re.match(r"^N1 \S+ writes not counted: ", line):
+                reasons.append(line[3:])
+                continue
             if line.startswith(("N1 pm-burst-total ", "N1 pm-warm-rounds ")):
                 totals.append(line[3:])
     if not runs:
