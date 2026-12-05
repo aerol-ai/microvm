@@ -98,6 +98,80 @@ func TestEnvBoxVectors(t *testing.T) {
 	}
 }
 
+// The boxes each SDK sent from its create path (pkg/envbox testdata/sdk,
+// written by each SDK's tests) pass BOOT's check for the sandbox their
+// create names and open with the init's own opener: the guest takes what
+// all five SDKs make.
+func TestEnvBoxSDKBoxes(t *testing.T) {
+	raw, err := os.ReadFile("../../pkg/envbox/testdata/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v envboxVectors
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := hex.DecodeString(v.EnvKeyPrivate)
+	envKey, err := ecdh.P256().NewPrivateKey(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sdk := range []string{"go", "typescript", "python", "rust", "java"} {
+		raw, err := os.ReadFile(filepath.Join("../../pkg/envbox/testdata/sdk", sdk+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f struct {
+			Creates []struct {
+				Name    string            `json:"name"`
+				Owner   string            `json:"owner"`
+				Env     map[string]string `json:"env"`
+				Request struct {
+					Image            string   `json:"image"`
+					ContainerCommand []string `json:"container_command"`
+					Confidential     struct {
+						Profile   string `json:"profile"`
+						SealedEnv []byte `json:"sealed_env"`
+					} `json:"confidential"`
+				} `json:"request"`
+			} `json:"creates"`
+		}
+		if err := json.Unmarshal(raw, &f); err != nil || len(f.Creates) == 0 {
+			t.Fatalf("%s: %d creates, %v", sdk, len(f.Creates), err)
+		}
+		for _, c := range f.Creates {
+			box := c.Request.Confidential.SealedEnv
+			cfg := bootConfig{
+				Image: confidential.PulledDigest(c.Request.Image), Profile: c.Request.Confidential.Profile, Owner: c.Owner,
+				Command: c.Request.ContainerCommand, KMS: &bootKMS{Region: "us-east-1"}, SealedEnv: box,
+			}
+			if err := cfg.checkSealedEnv(); err != nil {
+				t.Fatalf("%s %s: BOOT refuses the box: %v", sdk, c.Name, err)
+			}
+			h, _, err := parseEnvHeader(box)
+			if err != nil {
+				t.Fatal(err)
+			}
+			epk, err := envbox.ParsePublicKey(h.epk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			z, err := envKey.ECDH(epk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plain, err := openEnvBox(box, z)
+			if err != nil {
+				t.Fatalf("%s %s: %v", sdk, c.Name, err)
+			}
+			var env map[string]string
+			if err := json.Unmarshal(plain, &env); err != nil || !maps.Equal(env, c.Env) {
+				t.Fatalf("%s %s: opened %d names, want the %d the SDK sealed (%v)", sdk, c.Name, len(env), len(c.Env), err)
+			}
+		}
+	}
+}
+
 // The init's checks of an env agree with pkg/envbox's, case by case.
 func TestCheckEnvJSONAgreesWithEnvbox(t *testing.T) {
 	for _, plain := range []string{

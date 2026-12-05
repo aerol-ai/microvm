@@ -20,6 +20,10 @@ dependencies = [
 # dependency: pip install "aerolvm-sdk[async]".
 [project.optional-dependencies]
 async = ["httpx>=0.27,<1"]
+# Sealing a confidential sandbox's env (confidential={"env": ...}): ECDH,
+# HKDF and AES-GCM. Optional, and loaded only when a create seals:
+# pip install "aerolvm-sdk[confidential]".
+confidential = ["cryptography>=42"]
 
 # Only the microvm package goes in the wheel. Plain discovery also picked up
 # tests/ and examples/ and installed them as top-level packages, where they

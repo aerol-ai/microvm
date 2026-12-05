@@ -60,13 +60,28 @@ class ConfidentialTests(unittest.TestCase):
     def test_sandbox_view(self):
         self.assertEqual(_from_api_sandbox(_sandbox(confidential={"profile": "sealed"}))["confidential"], {"profile": "sealed"})
         self.assertNotIn("confidential", _from_api_sandbox(_sandbox()))
+        sealed = {"profile": "sealed", "sealed_env": True, "env_digest": "sha256:ab"}
+        self.assertEqual(_from_api_sandbox(_sandbox(confidential=sealed))["confidential"], sealed)
+        self.assertEqual(
+            _from_api_sandbox(_sandbox(confidential={"profile": "sealed", "sealed_env": False, "env_digest": ""}))["confidential"],
+            {"profile": "sealed"},
+        )
 
     def test_confidential_info(self):
         for reply, want in [
-            ({"available": True, "profiles": ["open", "sealed"]}, {"available": True, "profiles": ["open", "sealed"]}),
-            ({"available": False, "profiles": None}, {"available": False, "profiles": []}),
-            ({}, {"available": False, "profiles": []}),
-            (None, {"available": False, "profiles": []}),
+            ({"available": True, "profiles": ["open", "sealed"]}, {"available": True, "profiles": ["open", "sealed"], "owner": ""}),
+            ({"available": False, "profiles": None}, {"available": False, "profiles": [], "owner": ""}),
+            ({}, {"available": False, "profiles": [], "owner": ""}),
+            (None, {"available": False, "profiles": [], "owner": ""}),
+            # The sealed-env fields: the owner always, the env key when a
+            # node opens sealed env.
+            (
+                {"available": True, "profiles": ["sealed"], "owner": "team:acme",
+                 "env_key": {"key_arn": "arn:k", "public_key": "MFkw", "alg": "aerolvm-envbox/1"}},
+                {"available": True, "profiles": ["sealed"], "owner": "team:acme",
+                 "env_key": {"key_arn": "arn:k", "public_key": "MFkw", "alg": "aerolvm-envbox/1"}},
+            ),
+            ({"available": True, "profiles": ["sealed"], "env_key": None}, {"available": True, "profiles": ["sealed"], "owner": ""}),
         ]:
             client = ConfidentialRecordingMicroVM(reply)
             self.assertEqual(client.confidential_info(), want)
@@ -224,7 +239,7 @@ class AsyncConfidentialTests(unittest.TestCase):
                     await client.close()
 
         info, first = asyncio.run(go())
-        self.assertEqual(info, {"available": True, "profiles": ["sealed"]})
+        self.assertEqual(info, {"available": True, "profiles": ["sealed"], "owner": ""})
         self.assertEqual(first.confidential, {"profile": "sealed"})
         self.assertEqual(
             [(m, p) for m, p, _ in seen],

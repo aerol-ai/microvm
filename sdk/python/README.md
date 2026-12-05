@@ -15,6 +15,13 @@ For the asyncio client, `AsyncMicroVM`, add the `async` extra. It pulls in
 pip install "aerolvm-sdk[async]"
 ```
 
+To seal a confidential sandbox's env, add the `confidential` extra. It pulls
+in `cryptography`:
+
+```bash
+pip install "aerolvm-sdk[confidential]"
+```
+
 For local development from this repository:
 
 ```bash
@@ -89,6 +96,25 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+## Confidential sandboxes: sealed env
+
+A confidential sandbox refuses plain `env`, because the host would see it.
+Put the env in `confidential["env"]` instead. The SDK seals it in your
+process to your KMS env key, and only the measured guest can open it.
+`env_key` is the key's public key, as `aws kms get-public-key --query
+PublicKey --output text` prints it. The image must be named by its digest.
+
+```python
+sandbox = client.create(
+	image="registry.example.com/team/app@sha256:<64 hex>",
+	confidential={"env": {"API_TOKEN": "..."}, "env_key": env_key_public_key},
+)
+print(sandbox.confidential)  # {"profile": "sealed", "sealed_env": True, "env_digest": "sha256:..."}
+```
+
+Each create call seals anew. If you set your own `idempotency_key`, a second
+create call with it gets `idempotency_key_reused`: get the sandbox instead.
 
 ## Build Images
 

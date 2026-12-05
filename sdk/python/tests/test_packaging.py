@@ -61,6 +61,7 @@ class WheelContentsTests(unittest.TestCase):
         # The include pattern must keep the subpackages, not just microvm/.
         for module in (
             "microvm/__init__.py",
+            "microvm/_envbox.py",
             "microvm/client.py",
             "microvm/image.py",
             "microvm/types.py",

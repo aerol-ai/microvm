@@ -32,7 +32,8 @@ func newIdempotencyKey() string {
 // "idempotency_key_reused"; that 422 is not retried.
 func (c *Client) CreateWithIdempotencyKey(ctx context.Context, opts CreateOptions, key string) (*Sandbox, string, error) {
 	key = strings.TrimSpace(key)
-	if key == "" {
+	minted := key == ""
+	if minted {
 		key = newIdempotencyKey()
 	}
 	// A confidential create first checks the server knows the field
@@ -47,7 +48,7 @@ func (c *Client) CreateWithIdempotencyKey(ctx context.Context, opts CreateOption
 	if _, err := c.doJSONRequest(ctx, http.MethodPost, c.versionPrefix+"/sandboxes", opts, &response, retryIdempotent, header); err != nil {
 		return nil, "", err
 	}
-	if err := c.checkConfidentialSandbox(ctx, opts.Confidential, response.Sandbox); err != nil {
+	if err := c.checkConfidentialSandbox(ctx, opts.Confidential, response.Sandbox, minted); err != nil {
 		return nil, "", err
 	}
 	return c.wrap(response.Sandbox), response.SSHPrivateKey, nil

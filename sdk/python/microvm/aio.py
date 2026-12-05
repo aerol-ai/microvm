@@ -1320,9 +1320,10 @@ class AsyncMicroVM(_MicroVMCore):
             return await self._run(self._op_whoami())
 
     async def confidential_info(self, *, timeout: Optional[float] = None) -> ConfidentialInfo:
-        """Whether a create with ``confidential`` can be placed now, and the
-        profiles it can ask for. :meth:`create` calls it by itself once,
-        before the first confidential create."""
+        """Whether a create with ``confidential`` can be placed now, the
+        profiles it can ask for, the env key a sealed env is sealed to and
+        the owner. :meth:`create` calls it by itself once, before the first
+        confidential create, and on every create that seals env."""
         with _call_deadline(timeout):
             return await self._run(self._op_confidential_info())
 

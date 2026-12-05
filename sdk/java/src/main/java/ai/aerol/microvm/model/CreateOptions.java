@@ -141,7 +141,8 @@ public class CreateOptions {
     /**
      * Ask for a confidential sandbox (see {@link ConfidentialOptions}).
      * Before the first such create, {@code MicroVMClient.create} checks once
-     * that the server knows this option, and sends
+     * that the server knows this option (before every create that seals env,
+     * {@link ConfidentialOptions#setEnv}), and sends
      * {@code runtime = "firecracker-nitro"} when {@code runtime} is null.
      */
     public ConfidentialOptions confidential;

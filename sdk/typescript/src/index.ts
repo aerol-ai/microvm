@@ -12,6 +12,7 @@ export {
   MicroVMConflictError,
   MicroVMFileTooLargeError,
   MicroVMNotFoundError,
+  MicroVMSealedEnvError,
   MicroVMTimeoutError,
   MicroVMUnsupportedFeatureError,
 } from "./errors.js";
@@ -45,6 +46,7 @@ export type {
   IdentityRoleOptions,
   ListIdentityRolesOptions,
   SandboxIdentity,
+  ConfidentialEnvKey,
   ConfidentialInfo,
   ConfidentialOptions,
   ConfidentialProfile,

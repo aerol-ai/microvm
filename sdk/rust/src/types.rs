@@ -332,21 +332,67 @@ pub struct CreateOptions {
     /// Ask for a confidential sandbox: a Firecracker VM on an AWS Nitro
     /// node set up for confidential work. `Some(ConfidentialOptions::default())`
     /// takes any profile. The image must be named by digest, and plain
-    /// `env` is refused. Before the first such create, [`Client::create`](crate::Client::create)
-    /// checks once that the server knows this option, and fills in
+    /// `env` is refused: pass the env as [`ConfidentialOptions::env`], which
+    /// the SDK seals. Before the first such create, [`Client::create`](crate::Client::create)
+    /// checks once that the server knows this option (a create with a
+    /// sealed env checks every time), and fills in
     /// `runtime = "firecracker-nitro"` when `runtime` is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidential: Option<ConfidentialOptions>,
 }
 
 /// What a confidential create asks for.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `env` and `env_key` never go on the wire: [`Client::create`](crate::Client::create)
+/// sends only the sealed box made from them.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct ConfidentialOptions {
     /// `"sealed"` (the host can run nothing in the sandbox and read nothing
     /// from it) or `"open"` (commands and files work as on any sandbox).
-    /// `None` takes either.
+    /// `None` takes either; with `env` it must be `None` or `"sealed"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The sandbox's env, sealed. [`Client::create`](crate::Client::create)
+    /// seals it in this process to the customer's env key (`env_key`), and
+    /// only the sandbox's measured guest can open it (it asks KMS, which
+    /// answers only that guest). No AerolVM server or worker can read it;
+    /// the create sends only the sealed box. It needs the `"sealed"`
+    /// profile, an image named by its digest (`repo@sha256:...`) and no
+    /// plain [`CreateOptions::env`]. 1 to 1024 names; names that start
+    /// with `SB_` or `AEROLVM_` (in any case) are AerolVM's own.
+    ///
+    /// Each `create` call seals anew, and a new box is a new body. So with
+    /// your own [`CreateOptions::idempotency_key`], a second `create` call
+    /// gets the error code `"idempotency_key_reused"`: get the sandbox
+    /// instead. The call's own automatic retries resend the same box.
+    #[serde(skip)]
+    pub env: Option<std::collections::HashMap<String, String>>,
+    /// The env key's public key, required with `env`: what `aws kms
+    /// get-public-key` gives for the customer's env key (ECC_NIST_P256,
+    /// KEY_AGREEMENT). Pass the base64 text `--query PublicKey --output
+    /// text` prints, its DER bytes, or PEM. The SDK seals only to this key
+    /// and refuses a server that names another: a server that lied about
+    /// the key could otherwise read the env.
+    #[serde(skip)]
+    pub env_key: Option<Vec<u8>>,
+}
+
+// By hand: an env value can be a secret, so Debug shows how many names the
+// env has and how long the key is, never a name, a value or the key.
+impl std::fmt::Debug for ConfidentialOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Count(usize, &'static str);
+        impl std::fmt::Debug for Count {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "<{} {}>", self.0, self.1)
+            }
+        }
+        f.debug_struct("ConfidentialOptions")
+            .field("profile", &self.profile)
+            .field("env", &self.env.as_ref().map(|env| Count(env.len(), "names")))
+            .field("env_key", &self.env_key.as_ref().map(|key| Count(key.len(), "bytes")))
+            .finish()
+    }
 }
 
 /// The confidential part of a sandbox, as `get` shows it.
@@ -355,6 +401,13 @@ pub struct SandboxConfidential {
     /// The profile of the node the sandbox runs on: `"sealed"` or `"open"`.
     #[serde(default)]
     pub profile: String,
+    /// The create gave the guest a sealed env ([`ConfidentialOptions::env`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sealed_env: bool,
+    /// That sealed env's digest, `"sha256:<hex>"`, which the guest measures.
+    /// The server keeps the digest, never the env. Empty without one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub env_digest: String,
 }
 
 /// The body of `GET /v1/confidential`, from [`Client::confidential_info`](crate::Client::confidential_info).
@@ -367,6 +420,27 @@ pub struct ConfidentialInfo {
     /// The profiles a create can ask for now, sorted.
     #[serde(deserialize_with = "null_as_empty_strings")]
     pub profiles: Vec<String>,
+    /// The env key a sealed env ([`ConfidentialOptions::env`]) is sealed
+    /// to, when a node that takes creates opens sealed env; `None` otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env_key: Option<ConfidentialEnvKey>,
+    /// The caller's owner as a confidential guest measures it, which a
+    /// sealed env must name: `""` for an operator.
+    pub owner: String,
+}
+
+/// The customer's env key, as `GET /v1/confidential` names it.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConfidentialEnvKey {
+    /// The key's ARN: a sealed env names it, and the guest asks this key
+    /// for the secret that opens the env.
+    pub key_arn: String,
+    /// The key's public half: a P-256 SubjectPublicKeyInfo in DER, as
+    /// base64 text (as on the wire, and as `aws kms get-public-key` prints).
+    pub public_key: String,
+    /// The sealed env's format: `"aerolvm-envbox/1"`.
+    pub alg: String,
 }
 
 /// A cloud identity for a sandbox. The server signs a one-hour token whose

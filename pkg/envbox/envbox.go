@@ -37,7 +37,10 @@
 // env or nothing. The guest's init opens boxes with the standard library
 // only and keeps its own copy of this format (cmd/aerolvm-guest-init
 // envbox.go); testdata/vectors.json holds the boxes every copy, the five
-// SDKs' included, must make and open byte for byte.
+// SDKs' included, must make and open byte for byte. The SDKs seal with
+// their own code: testdata/go_vectors.json is this package's output for
+// the cases a second copy gets wrong first, and testdata/sdk/ holds what
+// each SDK's create sent, which this package and the init open.
 package envbox
 
 import (
