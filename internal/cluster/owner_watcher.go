@@ -430,6 +430,13 @@ func (c *Cluster) selectRecreationTargetAvoiding(p Placement, avoidZone string, 
 // the members accept takes (all, when nil): a snapshot move's target must
 // restore the snapshot, not merely have room.
 func (c *Cluster) selectRecreationTargetWhere(p Placement, avoidZone string, accept func(Member) bool, exclude ...string) (PlacementTarget, error) {
+	return c.selectRecreationTargetIn(nil, p, avoidZone, accept, exclude...)
+}
+
+// selectRecreationTargetIn is selectRecreationTargetWhere over v, one
+// decommission pass's view of the fleet with the load of the pass's picks
+// so far (evacuate_view.go), or, with v nil, over the fleet read now.
+func (c *Cluster) selectRecreationTargetIn(v *evacuateView, p Placement, avoidZone string, accept func(Member) bool, exclude ...string) (PlacementTarget, error) {
 	spec := p.Spec
 	if spec == nil {
 		return PlacementTarget{}, ErrNoReassignTarget
@@ -446,18 +453,26 @@ func (c *Cluster) selectRecreationTargetWhere(p Placement, avoidZone string, acc
 	// failover of a sandbox that has no secret row. The full deterministic scan
 	// is needed only when exclusions apply or a small recipient set constrains
 	// the candidates.
-	if !placementHasSecretHandle(p) && len(exclude) == 0 && accept == nil {
+	if v == nil && !placementHasSecretHandle(p) && len(exclude) == 0 && accept == nil {
 		target, _, err := c.selectPlacement(req, placementOpts{avoidZone: avoidZone})
 		return target, err
 	}
-	drained := c.fsm.drainedNodesSnapshot()
-	denied := c.fsm.deniedNodeSet()
 	// Score every eligible candidate that isn't excluded and pick the one with
 	// the highest headroom. Secret-bearing placements normally have only the
 	// owner plus two backups, so the recipient lookup remains O(recipients)
 	// rather than scanning a 2,000-node fleet for every failed sandbox.
-	all := c.withCatalogueTemplateHolders(c.recreationCandidates(p), req.TemplateID)
-	pending := c.pendingLoadByNode(time.Now().Unix())
+	var drained, denied map[string]bool
+	var all []Member
+	var pending pendingLoad
+	if v == nil {
+		drained = c.fsm.drainedNodesSnapshot()
+		denied = c.fsm.deniedNodeSet()
+		all = c.withCatalogueTemplateHolders(c.recreationCandidates(p), req.TemplateID)
+		pending = c.pendingLoadByNode(time.Now().Unix())
+	} else {
+		drained, denied, pending = v.drained, v.denied, v.pending
+		all = v.candidates(c, p)
+	}
 	var best Member
 	bestScore := -1.0
 	found := false
@@ -472,6 +487,9 @@ func (c *Cluster) selectRecreationTargetWhere(p Placement, avoidZone string, acc
 		// sandbox would move again when it leaves.
 		if !m.Alive || m.Restarting {
 			continue
+		}
+		if v != nil {
+			m = v.withTemplate(c, m, req.TemplateID)
 		}
 		if !CanOwnSandboxRole(m.Role) {
 			continue
@@ -511,7 +529,7 @@ func (c *Cluster) selectRecreationTargetWhere(p Placement, avoidZone string, acc
 		if gatewayMissing(req, m) {
 			continue
 		}
-		extra, extraByRuntime := pending.of(m.NodeID)
+		extra, extraByRuntime := v.loadOf(pending, m.NodeID)
 		if !nodeFits(m, req, extra) {
 			continue
 		}

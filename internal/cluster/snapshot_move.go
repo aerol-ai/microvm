@@ -373,15 +373,17 @@ func (r *snapshotRestorers) refusal(p Placement) string {
 // pickSnapshotTarget is the target of p's snapshot move off source, and the
 // member the move's actions go to, read with its own fresh capacity. It
 // reads leader memory only: it releases, fences and starts nothing, so a
-// pick that finds none costs a pass no move (pickMoves).
-func (c *Cluster) pickSnapshotTarget(p Placement, source Member) (PlacementTarget, Member, error) {
+// pick that finds none costs a pass no move (pickMoves). It scans v, the
+// pass's view, or the fleet read now when v is nil; the target's own
+// check below is always a fresh read.
+func (c *Cluster) pickSnapshotTarget(p Placement, source Member, v *evacuateView) (PlacementTarget, Member, error) {
 	// Only a worker that can restore the snapshot: with any target, a fleet
 	// of both gVisor privilege modes failed every move that drew the other
 	// mode, though a worker of the source's mode had room.
 	restores := func(m Member) bool { return snapshotTargetFits(p, source, m) == "" }
 	zone := c.lastKnownZone(source.NodeID)
-	target, err := c.selectRecreationTargetWhere(p, zone, restores, source.NodeID)
-	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone) {
+	target, err := c.selectRecreationTargetIn(v, p, zone, restores, source.NodeID)
+	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone, v) {
 		return PlacementTarget{}, Member{}, &moveOtherKeysOnlyError{}
 	}
 	if err != nil {
@@ -514,8 +516,8 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 // none may be an older build: its key is unknown, not another). Its answer
 // only says why p does not move; it never becomes a target. Run only after
 // the first pick found none, so a move that finds a target pays nothing
-// for it.
-func (c *Cluster) otherKMSKeyTakes(p Placement, source Member, zone string) bool {
+// for it. It scans the same view as that pick (nil: the fleet read now).
+func (c *Cluster) otherKMSKeyTakes(p Placement, source Member, zone string, v *evacuateView) bool {
 	other := func(m Member) bool {
 		kms := m.Capacity.ConfidentialKMS
 		if kms == "" || kms == source.Capacity.ConfidentialKMS {
@@ -524,7 +526,7 @@ func (c *Cluster) otherKMSKeyTakes(p Placement, source Member, zone string) bool
 		m.Capacity.ConfidentialKMS = source.Capacity.ConfidentialKMS
 		return snapshotTargetFits(p, source, m) == ""
 	}
-	_, err := c.selectRecreationTargetWhere(p, zone, other, source.NodeID)
+	_, err := c.selectRecreationTargetIn(v, p, zone, other, source.NodeID)
 	return err == nil
 }
 
