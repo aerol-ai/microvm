@@ -110,7 +110,7 @@ func kmsGuestWith(t *testing.T, wrapped string, edit func(map[string]any)) (*fak
 // gets the same key; the drive then holds the agent only.
 func TestBuildDiskWithKMS(t *testing.T) {
 	f, cfg, b, sealed, aws := kmsGuest(t, "")
-	agent, wrapped, err := buildDisk(f, cfg, b, sealed)
+	agent, wrapped, _, err := buildDisk(f, cfg, b, sealed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestBuildDiskWithKMS(t *testing.T) {
 	// agent written again.
 	f2, cfg2, b2, sealed2, aws2 := kmsGuest(t, base64.StdEncoding.EncodeToString(wrapped))
 	f2.drives["vdb"] = agentDrive(t, fixtureAgent)
-	agent, wrapped, err = buildDisk(f2, cfg2, b2, sealed2)
+	agent, wrapped, _, err = buildDisk(f2, cfg2, b2, sealed2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +169,7 @@ func TestBuildDiskWithKMSFreshDocumentPerTry(t *testing.T) {
 				if a, ok := m["Attestation"].(map[string]any); ok {
 					if pub, _ := a["public_key"].([]byte); pub != nil {
 						n++
-						f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now().Add(time.Duration(n)*time.Second), pub)
+						f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now().Add(time.Duration(n)*time.Second), pub, f.lockedPCRs())
 						return attestationAnswer(f.nsmDoc), nil
 					}
 				}
@@ -177,7 +177,7 @@ func TestBuildDiskWithKMSFreshDocumentPerTry(t *testing.T) {
 		}
 		return f.fakeNSM(req)
 	}
-	agent, wrapped, err := buildDisk(f, cfg, b, sealed)
+	agent, wrapped, _, err := buildDisk(f, cfg, b, sealed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestSTSSessionName(t *testing.T) {
 	// encryption context still names the whole ID.
 	id := strings.Repeat("s", 128)
 	f, cfg, bt, sealed, aws := kmsGuestWith(t, "", func(c map[string]any) { c["sandbox_id"] = id })
-	agent, _, err := buildDisk(f, cfg, bt, sealed)
+	agent, _, _, err := buildDisk(f, cfg, bt, sealed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestBuildDiskWithKMSRefuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cfg, b, sealed, aws := kmsGuest(t, "")
 			tc.edit(f, aws, &sealed)
-			agent, _, err := buildDisk(f, cfg, b, sealed)
+			agent, _, _, err := buildDisk(f, cfg, b, sealed)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("buildDisk = %v, want %q", err, tc.want)
 			}
@@ -284,7 +284,7 @@ func TestBuildDiskWithKMSRefuses(t *testing.T) {
 	t.Run("a wrapped key that is not base64", func(t *testing.T) {
 		f, cfg, b, sealed, _ := kmsGuest(t, "")
 		cfg.WrappedKey = "!!"
-		if _, _, err := buildDisk(f, cfg, b, sealed); err == nil || !strings.Contains(err.Error(), "wrapped_key is not base64") {
+		if _, _, _, err := buildDisk(f, cfg, b, sealed); err == nil || !strings.Contains(err.Error(), "wrapped_key is not base64") {
 			t.Fatalf("buildDisk = %v", err)
 		}
 	})
@@ -342,7 +342,7 @@ func TestInstallAgentOnly(t *testing.T) {
 // indefinite-length map with integer keys, tagged or not.
 func TestDocTimestamp(t *testing.T) {
 	at := time.UnixMilli(1_800_000_000_123).UTC()
-	doc := coseDoc(at, []byte("pub"))
+	doc := coseDoc(at, []byte("pub"), map[int][]byte{0: make([]byte, 48)})
 	for name, d := range map[string][]byte{"untagged": doc, "tag 18": append([]byte{0xD2}, doc...)} {
 		got, err := docTimestamp(d)
 		if err != nil || !got.Equal(at) {

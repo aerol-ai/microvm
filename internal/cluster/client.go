@@ -1174,33 +1174,54 @@ func (c *Cluster) ReserveOnTarget(ctx context.Context, sandboxID string, target 
 		OwnerRef:             secrets.OwnerRef,
 		ExpiresUnix:          time.Now().Add(ttl).Unix(),
 	}
-	cmd.Confidential, cmd.ConfidentialImage, cmd.ConfidentialCommand = c.confidentialRecord(target.NodeID, redacted)
+	rec, err := c.confidentialRecord(target.NodeID, redacted)
+	if err != nil {
+		return err
+	}
+	cmd.Confidential, cmd.ConfidentialImage, cmd.ConfidentialCommand, cmd.ConfidentialEnv = rec.ok, rec.image, rec.command, rec.env
 	return c.applyCommand(ctx, cmd)
 }
 
 // confidentialRecord is the record this node stamps on a reservation of
 // spec on nodeID (fsm_confidential.go): only a server stamps one, only
-// once every server keeps it (the active cluster version; the command
-// from a later version than the rest), and only for a Firecracker create
-// on a node whose lease says it runs confidential guests. Boot path: one
-// map read under a read lock for every create; the role check (the Raft
-// configuration, held in memory) and one SHA-256 of the command only for
-// a confidential one.
-func (c *Cluster) confidentialRecord(nodeID string, spec *models.CreateSandboxRequest) (ok bool, image, command string) {
+// once every server keeps it (the active cluster version; the command and
+// the env from later versions than the rest), and only for a Firecracker
+// create on a node whose lease says it runs confidential guests. Boot
+// path: one map read under a read lock for every create; the role check
+// (the Raft configuration, held in memory), one SHA-256 of the command and
+// one of the sealed env only for a confidential one.
+//
+// A create with a sealed env that this node would reserve without the
+// env's digest in the record is refused (ErrConfidentialUnavailable): its
+// guest measures the digest, and a release reads it from the record only,
+// so such a sandbox could never boot.
+func (c *Cluster) confidentialRecord(nodeID string, spec *models.CreateSandboxRequest) (confidentialRecordFields, error) {
 	if c == nil || c.fsm == nil {
-		return false, "", ""
+		return confidentialRecordFields{}, nil
 	}
-	ok, image, command = confidentialRecordFor(c.capacityLeases.confidentialGuests(nodeID), spec)
+	rec := confidentialRecordFor(c.capacityLeases.confidentialGuests(nodeID), spec)
 	fv := c.fsm.activeFVValue()
 	// A node the leader would not take for a server would see its whole
 	// reservation refused (peerMayPropose), so it stamps nothing.
-	if !ok || fv < confidentialRecordFSMOpsVersion || c.PeerRoleFor(c.nodeID, "") != JoinRoleServer {
-		return false, "", ""
+	if !rec.ok || fv < confidentialRecordFSMOpsVersion || c.PeerRoleFor(c.nodeID, "") != JoinRoleServer {
+		rec = confidentialRecordFields{}
 	}
 	if fv < confidentialCommandFSMOpsVersion {
-		command = ""
+		rec.command = ""
 	}
-	return true, image, command
+	if hasSealedEnv(spec) {
+		switch {
+		case !rec.ok:
+			return confidentialRecordFields{}, fmt.Errorf("%w: a sealed env needs a server to record the sandbox as confidential at create, on a node that runs confidential guests; this create is not one a server records",
+				ErrConfidentialUnavailable)
+		case fv < confidentialEnvFSMOpsVersion:
+			return confidentialRecordFields{}, fmt.Errorf("%w: a sealed env needs cluster version %d on every server; this cluster runs %d (finish the upgrade first)",
+				ErrConfidentialUnavailable, confidentialEnvFSMOpsVersion, fv)
+		}
+	}
+	// Below confidentialEnvFSMOpsVersion rec.env is already "": a create
+	// with a sealed env was refused above, and one without has no digest.
+	return rec, nil
 }
 
 // ReserveBatchOnTargets commits multiple reservation intents in one Raft entry.
@@ -1245,8 +1266,12 @@ func (c *Cluster) ReserveBatchOnTargets(ctx context.Context, reservations []Plac
 			OwnerRef:             r.Secrets.OwnerRef,
 			ExpiresUnix:          now.Add(r.TTL).Unix(),
 		})
+		rec, err := c.confidentialRecord(r.Target.NodeID, r.Redacted)
+		if err != nil {
+			return err
+		}
 		last := &cmd.Reservations[len(cmd.Reservations)-1]
-		last.Confidential, last.ConfidentialImage, last.ConfidentialCommand = c.confidentialRecord(r.Target.NodeID, r.Redacted)
+		last.Confidential, last.ConfidentialImage, last.ConfidentialCommand, last.ConfidentialEnv = rec.ok, rec.image, rec.command, rec.env
 	}
 	return c.applyCommand(ctx, cmd)
 }

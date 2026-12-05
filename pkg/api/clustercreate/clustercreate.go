@@ -251,6 +251,13 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 		writeConfidentialCreateError(w, err, writeError)
 		return Decision{}, false
 	}
+	// A sealed env for another owner than the caller's: its guest would
+	// refuse it at boot. The target checks it again, with the owner its
+	// sandbox gets.
+	if err := models.CheckSealedEnvOwner(&req, service.OwnerRefForCreate(r.Context())); err != nil {
+		writeConfidentialCreateError(w, err, writeError)
+		return Decision{}, false
+	}
 	// The rule is validated and made canonical before placement reads it,
 	// and before SyncBody, so the target and the replicated spec carry the
 	// same rule the router filtered on.
@@ -1122,6 +1129,7 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	// A confidential create goes only to a node that runs confidential
 	// guests on a build that takes the field (no unknown-allow rule).
 	out.NeedsConfidential, out.ConfidentialProfile = req.ConfidentialPlacement()
+	out.NeedsSealedEnv = req.SealedEnvPlacement()
 	if req.GPUs != nil {
 		want := req.GPUs.Count
 		if want <= 0 {

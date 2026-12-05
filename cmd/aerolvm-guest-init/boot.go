@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -51,8 +52,10 @@ const (
 	agentPATH   = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	maxBootFile = 16 << 10
 	// maxBootConfig is the most JSON a BOOT takes: its base64 fits in a
-	// line (maxLine), so a config too big is told so, not cut off.
-	maxBootConfig = 40 << 10
+	// line (maxLine), so a config too big is told so, not cut off. A
+	// sealed env (at most maxSealedEnv, base64 in the JSON) takes most of
+	// it; the rest was 40 KiB before sealed env.
+	maxBootConfig = 160 << 10
 	maxOwner      = 256
 	maxSandboxID  = 128
 	// maxWrappedKey bounds a wrapped key's base64: KMS's CiphertextBlob
@@ -82,11 +85,13 @@ const (
 	// digest (the index or manifest digest the create named) onto a disk
 	// it encrypted; agent is the SHA-256 of the agent it runs; cmd is the
 	// program the agent starts (commandText: BOOT's command, or "image"
-	// for the image's own Entrypoint and Cmd). "env=none": the program
-	// gets no env from the create. Version 1 was "disk=host-built", a disk
-	// the host made; version 2 had no cmd= or env=, and its guests ran no
-	// program: a verifier can never take one for another.
-	imageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none"
+	// for the image's own Entrypoint and Cmd). env is the create's sealed
+	// env (envbox.go envText): "none", or the SHA-256 of the box BOOT
+	// carries, which the server's record names; with none the text is the
+	// same bytes as before sealed env. Version 1 was "disk=host-built", a
+	// disk the host made; version 2 had no cmd= or env=, and its guests ran
+	// no program: a verifier can never take one for another.
+	imageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=%s"
 	// PCR17: the confidential profile, the host operations the sandbox
 	// allows (§5.2 point 5).
 	profileMeasure = "aerolvm-profile/1 name=%s"
@@ -97,6 +102,23 @@ const (
 	// key stays in the guest, and the sandbox cannot stop and start).
 	kmsMeasure = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
 	kmsNone    = "aerolvm-kms/1 none"
+)
+
+// The hand-off (pkg/confidential HandoffPCR). A document from the NSM
+// lists only the PCRs locked when it is made ("map of all locked PCRs at
+// the moment the attestation document was generated",
+// aws-nitro-enclaves-nsm-api docs/attestation_process.md). BOOT and DISK
+// leave PCR20 open, so no document the init makes for KMS shows PCR20.
+// start, before it switches to the sandbox's root, extends PCR20 once
+// with SHA-384(handoffRun) and locks it. A document made after that, by
+// the agent, the program or anything else in the guest (root too, which
+// has /dev/nsm), shows PCR20, and a lock is never undone. The customer's
+// key policies answer only a document with no PCR20 and deny any document
+// with one, so KMS answers only the init, before any sandbox code could
+// run.
+const (
+	handoffPCR = 20
+	handoffRun = "aerolvm-handoff/1 run"
 )
 
 // profiles are the confidential profiles the agent keeps (PCR17). "open"
@@ -134,6 +156,10 @@ type machine interface {
 	// switchRoot makes newRoot the root: /dev moves with it, and /proc,
 	// /sys, /tmp and /dev/pts are mounted there for the agent.
 	switchRoot() error
+	// envFile puts env in a sealed memfd the agent inherits across exec
+	// (not close-on-exec) and returns its number. It is in memory only:
+	// never in a file on a disk or a drive.
+	envFile(env []byte) (int, error)
 	// exec runs the open file agent in place of the init (execveat, by
 	// the file, not by a name), in the folder dir of the new root (made
 	// if missing, as Docker makes an image's WorkingDir; "" stays at /).
@@ -180,6 +206,10 @@ type bootConfig struct {
 	// starts (program.go): measured in PCR16 (cmd=). None runs the
 	// image's own Entrypoint and Cmd.
 	Command []string `json:"command,omitempty"`
+	// SealedEnv is the create's env, sealed to the customer's env key
+	// (envbox.go): its digest is measured in PCR16 (env=), and DISK opens
+	// it with KMS. None gives the program no env from the create.
+	SealedEnv []byte `json:"sealed_env,omitempty"`
 }
 
 // bootKMS is where the disk key lives: the customer's KMS key, the role
@@ -314,6 +344,9 @@ func (c bootConfig) check() error {
 			return err
 		}
 	}
+	if err := c.checkSealedEnv(); err != nil {
+		return fmt.Errorf("sealed_env: %w", err)
+	}
 	_, _, _, _, err := c.Network.parse()
 	return err
 }
@@ -362,7 +395,7 @@ func (c bootConfig) measurements() [measuredPCRs]string {
 		kms = fmt.Sprintf(kmsMeasure, c.KMS.Region, c.KMS.RoleARN, c.KMS.KeyARN, c.KMS.Issuer)
 	}
 	return [measuredPCRs]string{
-		fmt.Sprintf(imageMeasure, c.Image, c.Agent, commandText(c.Command)),
+		fmt.Sprintf(imageMeasure, c.Image, c.Agent, commandText(c.Command), c.envText()),
 		fmt.Sprintf(profileMeasure, c.Profile),
 		fmt.Sprintf(sandboxMeasure, c.SandboxID, c.Owner),
 		kms,
@@ -379,7 +412,8 @@ const agentProfileEnv = "SB_TOOLBOX_PROFILE"
 const identityTokenFile = "/run/aerolvm/identity/token"
 
 // booted is what BOOT left for DISK: the PCR values the NSM answered and,
-// with KMS, the guest's own key.
+// with KMS, the guest's own key, which DISK wipes once it is done with it
+// (wipeKey).
 type booted struct {
 	pcrs [measuredPCRs][]byte
 	key  *rsa.PrivateKey
@@ -387,35 +421,21 @@ type booted struct {
 }
 
 // bootGuest is BOOT's work: PCR16-19 extended with cfg's measurements and
-// locked, then the network, and with KMS the resolver the AWS calls use and
-// the guest's own key. Nothing of the sandbox exists yet.
+// locked, then the network, and with KMS the resolver the AWS calls use
+// and the guest's own key. PCR20 stays open, so DISK's documents leave it
+// out (the hand-off, above). Nothing of the sandbox exists yet.
 func bootGuest(s system, cfg bootConfig) (booted, error) {
 	var b booted
 	for i, text := range cfg.measurements() {
-		index := firstSandboxPCR + i
-		sum := sha512.Sum384([]byte(text))
-		raw, err := s.nsm(extendPCRRequest(index, sum[:]))
+		value, err := extendPCR(s, firstSandboxPCR+i, text)
 		if err != nil {
-			return b, fmt.Errorf("extend PCR%d: nsm: %w", index, err)
-		}
-		fields, err := nsmAnswer(raw, "ExtendPCR")
-		if err != nil {
-			return b, fmt.Errorf("extend PCR%d: %w", index, err)
-		}
-		value, ok := fields["data"].([]byte)
-		if !ok || len(value) != sha512.Size384 {
-			return b, fmt.Errorf("extend PCR%d: the NSM answered no 48-byte value", index)
+			return b, err
 		}
 		b.pcrs[i] = value
 	}
 	for i := range b.pcrs {
-		index := firstSandboxPCR + i
-		raw, err := s.nsm(lockPCRRequest(index))
-		if err == nil {
-			_, err = nsmAnswer(raw, "LockPCR")
-		}
-		if err != nil {
-			return b, fmt.Errorf("lock PCR%d: %w", index, err)
+		if err := lockPCR(s, firstSandboxPCR+i); err != nil {
+			return b, err
 		}
 	}
 	if err := network(s, cfg.Network); err != nil {
@@ -434,6 +454,112 @@ func bootGuest(s system, cfg bootConfig) (booted, error) {
 	return b, nil
 }
 
+// extendPCR extends PCR index with SHA-384(text) and returns the value the
+// NSM answered.
+func extendPCR(s system, index int, text string) ([]byte, error) {
+	sum := sha512.Sum384([]byte(text))
+	raw, err := s.nsm(extendPCRRequest(index, sum[:]))
+	if err != nil {
+		return nil, fmt.Errorf("extend PCR%d: nsm: %w", index, err)
+	}
+	fields, err := nsmAnswer(raw, "ExtendPCR")
+	if err != nil {
+		return nil, fmt.Errorf("extend PCR%d: %w", index, err)
+	}
+	value, ok := fields["data"].([]byte)
+	if !ok || len(value) != sha512.Size384 {
+		return nil, fmt.Errorf("extend PCR%d: the NSM answered no 48-byte value", index)
+	}
+	return value, nil
+}
+
+// lockPCR locks PCR index: no request changes it again.
+func lockPCR(s system, index int) error {
+	raw, err := s.nsm(lockPCRRequest(index))
+	if err == nil {
+		_, err = nsmAnswer(raw, "LockPCR")
+	}
+	if err != nil {
+		return fmt.Errorf("lock PCR%d: %w", index, err)
+	}
+	return nil
+}
+
+// handOff is PCR20's one extend, and its lock (above). The NSM's answer
+// must be one extend from zeros (handoffValue): any other value means
+// PCR20 was extended before. Any failure ends the boot: the root never
+// switches, and the agent never starts, while PCR20 could still be open
+// and a document could still leave it out.
+func handOff(s system) error {
+	value, err := extendPCR(s, handoffPCR, handoffRun)
+	if err != nil {
+		return err
+	}
+	if want := handoffValue(handoffRun); !bytes.Equal(value, want) {
+		return fmt.Errorf("extend PCR%d: the NSM answered %x, not the hand-off's %x", handoffPCR, value, want)
+	}
+	return lockPCR(s, handoffPCR)
+}
+
+// kernelLocks are the sysctls the init sets as soon as /proc is mounted,
+// before it measures anything or asks KMS for anything (lockKernel), each
+// with the value it must read back.
+//
+// The first two are the kernel's user-mode helpers: programs the kernel
+// itself runs, as root with every capability, from a path it keeps in a
+// sysctl. The uevent helper (kernel/hotplug; the guest kernel sets it to
+// /sbin/hotplug) runs on any device event, which the host can cause, by
+// resizing a drive say. modprobe (kernel/modprobe) runs when something
+// asks for a module. After the root switch those paths name the image's
+// own files, and /dev/nsm is there: such a helper would be the image's
+// code, run as root before the agent. Both are emptied.
+//
+// The last two are one-way switches, set to 1 until the guest stops: no
+// module loads (kernel/modules_disabled) and no other kernel is loaded
+// (kexec_load and kexec_file_load; kernel/kexec_load_disabled). With
+// either, root in the sandbox could run code of its own in the kernel.
+// They do not keep root from reading memory that is still in use. What
+// guards the memory the init held is the measured command line's
+// init_on_free=1 (packaging/guest-initrd): the kernel zeroes each page as
+// it is freed, so the init's memory is zeros once it execs the agent,
+// before any of the sandbox's code runs.
+var kernelLocks = []struct{ name, value string }{
+	{"kernel/hotplug", "\n"},
+	{"kernel/modprobe", "\n"},
+	{"kernel/modules_disabled", "1\n"},
+	{"kernel/kexec_load_disabled", "1\n"},
+}
+
+// lockKernel sets every sysctl in kernelLocks and reads each one back. A
+// write that fails, a value that does not read back, or a sysctl the
+// kernel lacks ends the boot: a kernel without one of them is not the
+// guest kernel this init was built for (the safety suite checks the guest
+// kernel's config makes each one).
+func lockKernel(s system) error {
+	for _, l := range kernelLocks {
+		got, err := s.sysctl(l.name, l.value)
+		switch {
+		case err != nil:
+			return fmt.Errorf("set %s: %w", l.name, err)
+		case strings.TrimRight(got, "\n") != strings.TrimRight(l.value, "\n"):
+			return fmt.Errorf("%s is %q after it was set to %q", l.name, got, l.value)
+		}
+	}
+	return nil
+}
+
+// handoffValue is PCR20 after extends with SHA-384 of each text, from
+// zeros (pkg/confidential HandoffAfterHex is the value after handoffRun).
+func handoffValue(texts ...string) []byte {
+	v := make([]byte, sha512.Size384)
+	for _, text := range texts {
+		sum := sha512.Sum384([]byte(text))
+		next := sha512.Sum384(append(v, sum[:]...))
+		v = next[:]
+	}
+	return v
+}
+
 // buildDisk is DISK's work: the disk key (from KMS with the sealed token,
 // or from the NSM), the encrypted disk, the image unpacked onto it (or on
 // a cold start only the agent written again), the agent checked against
@@ -441,59 +567,67 @@ func bootGuest(s system, cfg bootConfig) (booted, error) {
 // read, for start, and on a first boot with KMS the wrapped key the host
 // keeps. Nothing of the sandbox runs before start; a failure leaves a disk
 // whose key dies with this guest.
-func buildDisk(s system, cfg bootConfig, b booted, sealed []byte) (agent *os.File, wrapped []byte, err error) {
+//
+// With a sealed env, KMS opens it after the disk key and before the disk
+// is touched (envbox.go); env is the opened env, which start hands the
+// agent. A box that does not open ends the boot like a key that does not.
+func buildDisk(s system, cfg bootConfig, b booted, sealed []byte) (agent *os.File, wrapped, env []byte, err error) {
 	defer func() {
-		if err != nil && agent != nil {
-			_ = agent.Close()
-			agent = nil
+		if err != nil {
+			if agent != nil {
+				_ = agent.Close()
+				agent = nil
+			}
+			clear(env)
+			env = nil
 		}
 	}()
 	log := s.console()
 	began := time.Now()
 	if err := waitDrive(s, cfg.Disk); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sectors, err := s.diskSectors(cfg.Disk)
 	if err != nil {
-		return nil, nil, fmt.Errorf("the disk /dev/%s: %w", cfg.Disk, err)
+		return nil, nil, nil, fmt.Errorf("the disk /dev/%s: %w", cfg.Disk, err)
 	}
 	var key []byte
 	switch {
 	case cfg.KMS != nil && len(sealed) == 0:
-		return nil, nil, errors.New("the disk's key: KMS needs the token a server released to this guest")
+		return nil, nil, nil, errors.New("the disk's key: KMS needs the token a server released to this guest")
 	case cfg.KMS != nil:
-		key, wrapped, err = kmsDiskKey(s, cfg, b.key, b.pub, sealed)
+		key, wrapped, env, err = kmsRelease(s, cfg, b.key, b.pub, sealed)
 	case len(sealed) != 0:
-		return nil, nil, errors.New("the disk's key: a released token, but no KMS was measured")
+		return nil, nil, nil, errors.New("the disk's key: a released token, but no KMS was measured")
 	default:
 		key, err = diskKey(s.nsm)
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("the disk's key: %w", err)
+		return nil, nil, nil, fmt.Errorf("the disk's key: %w", err)
 	}
 	mapped, err := s.cryptDisk(cfg.Disk, sectors, key)
 	clear(key)
 	if err != nil {
-		return nil, nil, fmt.Errorf("encrypt the disk /dev/%s: %w", cfg.Disk, err)
+		return nil, nil, env, fmt.Errorf("encrypt the disk /dev/%s: %w", cfg.Disk, err)
 	}
 	cold := cfg.WrappedKey != ""
 	if !cold {
 		if err := s.mkfs(mapped); err != nil {
-			return nil, nil, fmt.Errorf("format the encrypted disk: %w", err)
+			return nil, nil, env, fmt.Errorf("format the encrypted disk: %w", err)
 		}
 	}
 	if err := s.mountRoot(mapped); err != nil {
-		return nil, nil, fmt.Errorf("mount the encrypted disk: %w", err)
+		return nil, nil, env, fmt.Errorf("mount the encrypted disk: %w", err)
 	}
 	fmt.Fprintf(log, "aerolvm-guest-init: disk /dev/%s encrypted (%s), %s, in %s\n", cfg.Disk, cryptCipher,
 		map[bool]string{false: "formatted", true: "opened again"}[cold], time.Since(began).Round(time.Millisecond))
 	img, err := installFromDrive(s, cfg)
 	agent = img.agentFile
 	if err != nil {
-		return agent, nil, err
+		return agent, nil, env, err
 	}
 	if img.agent != cfg.Agent {
-		return agent, nil, fmt.Errorf("the agent on the drive is %s, not the %s BOOT measured", img.agent, cfg.Agent)
+		return agent, nil, env, fmt.Errorf("the agent on the drive is %s, not the %s BOOT measured", img.agent, cfg.Agent)
 	}
 	fmt.Fprintf(log, "aerolvm-guest-init: image %s, agent %s (%d device files skipped), %s in all\n",
 		cfg.Image, img.agent, img.skipped, time.Since(began).Round(time.Millisecond))
@@ -511,9 +645,9 @@ func buildDisk(s system, cfg bootConfig, b booted, sealed []byte) (agent *os.Fil
 		}
 		return nil
 	}); err != nil {
-		return agent, nil, err
+		return agent, nil, env, err
 	}
-	return agent, wrapped, nil
+	return agent, wrapped, env, nil
 }
 
 // waitDrive waits for /dev/<device> to appear.
@@ -627,13 +761,34 @@ func network(s system, n bootNetwork) error {
 // start makes the sandbox's disk the root and runs the agent there as its
 // first process, the file prepare wrote and measured, run through its
 // open file, with the sandbox's program (program.go): its argv after the
-// agent's path, its environment, its working folder. It returns only if
-// that fails.
-func start(s system, agent *os.File, cfg bootConfig) error {
+// agent's path, its environment, its working folder. env is the opened
+// sealed env, if any: the agent inherits it in a sealed memfd, whose
+// number sealedEnvFDEnv names. It returns only if any of that fails.
+//
+// The order is what keeps KMS from the sandbox's code. The hand-off
+// (handOff) comes first, before the init reads anything of the root. The
+// env goes into its memfd next, and the init's copy is wiped. Only then
+// does the root switch: from there on a path such as /sbin/hotplug names
+// the image's own file, so the switch is the first point where the
+// image's code could run, before the agent does. The kernel's helpers
+// that run such a path by themselves are off (lockKernel), and DISK wiped
+// the guest's key (wipeKey).
+func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
+	defer clear(env)
 	if agent == nil {
 		return errors.New("no agent was written")
 	}
 	defer agent.Close()
+	if len(cfg.SealedEnv) != 0 && len(env) == 0 {
+		// DISK opened no env for a BOOT that measured one: never run the
+		// program without the env the create sealed for it.
+		return errors.New("the sealed env was not opened")
+	}
+	// From here no document the guest makes opens a KMS key. Nothing in
+	// this step and none after it asks the NSM or KMS for anything else.
+	if err := handOff(s); err != nil {
+		return fmt.Errorf("the hand-off: %w", err)
+	}
 	var img imageConfig
 	var user execUser
 	var userErr error
@@ -666,6 +821,16 @@ func start(s system, agent *os.File, cfg bootConfig) error {
 	}
 	fmt.Fprintf(s.console(), "aerolvm-guest-init: starting the sandbox (%s, program cmd=%s, %d arguments)\n",
 		agentPath, commandText(cfg.Command), len(p.argv)-1)
+	if len(env) != 0 {
+		// The memfd belongs to this process, not to a root: made here, it
+		// is the agent's after the switch all the same.
+		fd, err := s.envFile(env)
+		if err != nil {
+			return fmt.Errorf("hand the agent its sealed env: %w", err)
+		}
+		clear(env)
+		p.env = append(p.env, sealedEnvFDEnv+"="+strconv.Itoa(fd))
+	}
 	if err := s.switchRoot(); err != nil {
 		return fmt.Errorf("switch to the sandbox's root: %w", err)
 	}

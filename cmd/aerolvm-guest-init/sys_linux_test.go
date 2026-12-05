@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -345,6 +347,54 @@ func TestResolver(t *testing.T) {
 	}
 }
 
+// sysctl writes the value to /proc/sys/<name>, opened to write without
+// O_CREATE (a sysctl the kernel lacks stays ENOENT), then reads it back.
+// Each step's failure comes back, the missing sysctl as fs.ErrNotExist.
+func TestSysctl(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "hotplug")
+	mustWriteFile(t, file, "/sbin/hotplug\n")
+	var opened string
+	var flags int
+	open := func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		opened, flags = name, flag
+		return os.OpenFile(file, flag, perm)
+	}
+	swap(t, &sysOpenFile, open)
+	swap(t, &sysReadFile, func(name string) ([]byte, error) {
+		if name != "/proc/sys/kernel/hotplug" {
+			t.Errorf("read back %s", name)
+		}
+		return os.ReadFile(file)
+	})
+	got, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n")
+	if err != nil || got != "\n" || opened != "/proc/sys/kernel/hotplug" || flags&os.O_CREATE != 0 || flags&os.O_WRONLY == 0 {
+		t.Fatalf("sysctl = %q, %v; opened %s with %#x", got, err, opened, flags)
+	}
+
+	swap(t, &sysOpenFile, func(string, int, os.FileMode) (*os.File, error) { return nil, syscall.ENOENT })
+	if _, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a sysctl the kernel lacks = %v, want fs.ErrNotExist", err)
+	}
+	// A file open to read only: the write fails.
+	swap(t, &sysOpenFile, func(string, int, os.FileMode) (*os.File, error) { return os.Open(file) })
+	if _, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n"); err == nil || !strings.Contains(err.Error(), "write /proc/sys/kernel/hotplug") {
+		t.Fatalf("a failed write = %v", err)
+	}
+	swap(t, &sysOpenFile, open)
+	swap(t, &sysReadFile, func(string) ([]byte, error) { return nil, syscall.EIO })
+	if _, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n"); err == nil || !strings.Contains(err.Error(), "read /proc/sys/kernel/hotplug back") {
+		t.Fatalf("a failed read back = %v", err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMountRoot(t *testing.T) {
 	dir := t.TempDir()
 	swap(t, &newRoot, filepath.Join(dir, "newroot"))
@@ -664,5 +714,121 @@ func TestExecveat(t *testing.T) {
 	// A file that is not executable is refused, and the process goes on.
 	if err := execveat(tempFile(t).Fd(), []string{"x"}, nil); !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("execveat of a plain file = %v, want EACCES", err)
+	}
+}
+
+// The sealed env's memfd: the init's bytes, sealed against every change,
+// not close-on-exec, read from its start, and in no file system.
+func TestEnvFile(t *testing.T) {
+	s := &linuxSystem{log: io.Discard}
+	fd, err := s.envFile([]byte(`{"K":"v"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0)
+	if errno != 0 || flags&syscall.FD_CLOEXEC != 0 {
+		t.Fatalf("fd flags %#x, %v: the agent would not inherit it", flags, errno)
+	}
+	const fGetSeals = 1024 + 10
+	seals, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), fGetSeals, 0)
+	if errno != 0 || seals != fSealSeal|fSealShrink|fSealGrow|fSealWrite {
+		t.Fatalf("seals %#x, %v", seals, errno)
+	}
+	if link, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd)); !strings.HasPrefix(link, "/memfd:aerolvm-sealed-env") {
+		t.Fatalf("fd %d is %q, not a memfd", fd, link)
+	}
+	buf := make([]byte, 64)
+	n, _ := syscall.Read(fd, buf)
+	if string(buf[:n]) != `{"K":"v"}` {
+		t.Fatalf("the memfd holds %q", buf[:n])
+	}
+	if _, err := syscall.Write(fd, []byte("x")); err == nil {
+		t.Fatal("wrote to a sealed memfd")
+	}
+	if err := syscall.Ftruncate(fd, 0); err == nil {
+		t.Fatal("cut a sealed memfd")
+	}
+}
+
+// Each failure closes what it made and says which step failed.
+func TestEnvFileFails(t *testing.T) {
+	s := &linuxSystem{log: io.Discard}
+	swap(t, &memfdCreate, func(string, uintptr) (int, error) { return -1, syscall.EMFILE })
+	if _, err := s.envFile([]byte("x")); !errors.Is(err, syscall.EMFILE) || !strings.Contains(err.Error(), "memfd_create") {
+		t.Fatalf("envFile = %v", err)
+	}
+	// A file opened to read only: the write fails.
+	var made int
+	swap(t, &memfdCreate, func(string, uintptr) (int, error) {
+		fd, err := syscall.Open(os.DevNull, syscall.O_RDONLY, 0)
+		made = fd
+		return fd, err
+	})
+	if _, err := s.envFile([]byte("x")); err == nil || !strings.Contains(err.Error(), "write the memfd") {
+		t.Fatalf("envFile = %v", err)
+	}
+	if _, err := syscall.Write(made, nil); !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("the fd stayed open: %v", err)
+	}
+	// A plain file takes no seals.
+	path := filepath.Join(t.TempDir(), "plain")
+	swap(t, &memfdCreate, func(string, uintptr) (int, error) {
+		return syscall.Open(path, syscall.O_RDWR|syscall.O_CREAT, 0o600)
+	})
+	if _, err := s.envFile([]byte("x")); err == nil || !strings.Contains(err.Error(), "seal the memfd") {
+		t.Fatalf("envFile = %v", err)
+	}
+}
+
+// The agent inherits the memfd across a real exec: a child makes it, runs
+// this test binary again in its place with the number in
+// SB_TOOLBOX_SEALED_ENV_FD, and that program reads the env from it.
+func TestEnvFileInheritedAcrossExec(t *testing.T) {
+	switch os.Getenv("GUEST_INIT_ENVFILE_CHILD") {
+	case "read":
+		fd, _ := strconv.Atoi(os.Getenv(sealedEnvFDEnv))
+		buf := make([]byte, 64)
+		n, err := syscall.Read(fd, buf)
+		fmt.Printf("read %q %v\n", buf[:n], err)
+		os.Exit(0)
+	case "exec":
+		fd, err := (&linuxSystem{log: io.Discard}).envFile([]byte(`{"K":"inherited"}`))
+		if err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		// The first value of a name wins, so the child's own mode goes.
+		var env []string
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, "GUEST_INIT_ENVFILE_CHILD=") {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, "GUEST_INIT_ENVFILE_CHILD=read", sealedEnvFDEnv+"="+strconv.Itoa(fd))
+		fmt.Println(syscall.Exec(os.Args[0], []string{os.Args[0], "-test.run=^TestEnvFileInheritedAcrossExec$"}, env))
+		os.Exit(1)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEnvFileInheritedAcrossExec$")
+	cmd.Env = append(os.Environ(), "GUEST_INIT_ENVFILE_CHILD=exec")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), `read "{\"K\":\"inherited\"}" <nil>`) {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+}
+
+// memfd_create's own refusals reach envFile as errors: a name with a NUL,
+// flags the kernel does not know, and an architecture whose call number
+// the init does not carry.
+func TestMemfdCreateRefuses(t *testing.T) {
+	if _, err := memfdCreate("a\x00b", mfdAllowSealing); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("a name with a NUL: %v", err)
+	}
+	if _, err := memfdCreate("aerolvm-test", 1<<30); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("unknown flags: %v", err)
+	}
+	swap(t, &nrMemfdCreate, 0)
+	if _, err := memfdCreate("aerolvm-test", mfdAllowSealing); !errors.Is(err, syscall.ENOSYS) {
+		t.Fatalf("no call number: %v", err)
 	}
 }

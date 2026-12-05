@@ -3,6 +3,7 @@ package models
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -71,7 +72,7 @@ func TestNormalizeConfidentialCreate(t *testing.T) {
 				t.Fatalf("profile = %q, want %q", req.Confidential.Profile, tc.wantProfile)
 			}
 			// The caller's own field is never written through the pointer.
-			if orig != nil && *orig != *before {
+			if orig != nil && !reflect.DeepEqual(*orig, *before) {
 				t.Fatalf("the caller's field changed: %+v, was %+v", *orig, *before)
 			}
 			// A second run changes nothing.
@@ -152,7 +153,7 @@ func TestNewConfidentialInfo(t *testing.T) {
 	}
 	none := NewConfidentialInfo(nil)
 	raw, err := json.Marshal(none)
-	if err != nil || string(raw) != `{"available":false,"profiles":[]}` {
+	if err != nil || string(raw) != `{"available":false,"profiles":[],"owner":""}` {
 		t.Fatalf("empty info JSON = %s, %v", raw, err)
 	}
 }

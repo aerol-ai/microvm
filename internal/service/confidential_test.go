@@ -38,7 +38,7 @@ func TestConfidentialCreateRefusesPlaintextSecrets(t *testing.T) {
 		// (created), or the sentinel it refuses with.
 		plain error
 	}{
-		{"env", models.CreateSandboxRequest{Env: map[string]string{"BANK_SECRET": confidentialCanary}}, "env is not supported yet", nil},
+		{"env", models.CreateSandboxRequest{Env: map[string]string{"BANK_SECRET": confidentialCanary}}, "env would reach the guest through the host in the clear", nil},
 		{"inject rule", models.CreateSandboxRequest{Env: map[string]string{"API_KEY": confidentialCanary}, NetworkEgressRules: inject}, "credential injection", models.ErrRuntimeNotImplemented},
 		{"inspect rule", models.CreateSandboxRequest{NetworkEgressRules: inspect}, "TLS inspection", models.ErrRuntimeNotImplemented},
 	} {
@@ -143,7 +143,7 @@ func TestRefuseConfidentialCreateOrder(t *testing.T) {
 		{"identity with its env", models.CreateSandboxRequest{Identity: identity, Env: env}, "cloud identity"},
 		{"inject with its env", models.CreateSandboxRequest{Env: env, NetworkEgressRules: inject}, "credential injection"},
 		{"inspect and env", models.CreateSandboxRequest{Env: env, NetworkEgressRules: inspect}, "TLS inspection"},
-		{"env alone", models.CreateSandboxRequest{Env: env}, "env is not supported yet"},
+		{"env alone", models.CreateSandboxRequest{Env: env}, "pass it as a sealed env"},
 	} {
 		err := refuseConfidentialCreate(&tc.req, false)
 		if tc.want == "" {

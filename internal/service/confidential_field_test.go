@@ -160,19 +160,19 @@ func TestCreateSandboxConfidentialField(t *testing.T) {
 // driver, and marks the firecracker-nitro row in GET /v1/runtimes.
 func TestConfidentialInfoSingleNode(t *testing.T) {
 	svc := &Service{cfg: config.Config{}}
-	if got := svc.ConfidentialInfo(); got.Available || len(got.Profiles) != 0 {
+	if got := svc.ConfidentialInfo(context.Background()); got.Available || len(got.Profiles) != 0 {
 		t.Fatalf("no Firecracker driver: %+v", got)
 	}
 	rt := &policyRuntime{holdRuntime: &holdRuntime{recordingRuntime: &recordingRuntime{}}}
 	svc.SetFirecrackerRuntime(firewalledFC{rt})
-	if got := svc.ConfidentialInfo(); got.Available {
+	if got := svc.ConfidentialInfo(context.Background()); got.Available {
 		t.Fatalf("a plain Firecracker node: %+v", got)
 	}
 	assertNitroMarked(t, svc.ListRuntimes(false), false)
 
 	svc.cfg.FirecrackerNitroProfile = "open"
 	svc.SetFirecrackerRuntime(confidentialFC{firewalledFC{rt}})
-	if got := svc.ConfidentialInfo(); !got.Available || !slices.Equal(got.Profiles, []string{"open"}) {
+	if got := svc.ConfidentialInfo(context.Background()); !got.Available || !slices.Equal(got.Profiles, []string{"open"}) {
 		t.Fatalf("a confidential node: %+v, want open", got)
 	}
 	assertNitroMarked(t, svc.ListRuntimes(false), true)
@@ -210,7 +210,7 @@ func TestConfidentialInfoCluster(t *testing.T) {
 			}
 			svc := &Service{cfg: config.Config{EnableCluster: true}}
 			svc.AttachCluster(stub)
-			got := svc.ConfidentialInfo()
+			got := svc.ConfidentialInfo(context.Background())
 			if got.Available != (len(tc.want) > 0) || !slices.Equal(got.Profiles, tc.want) {
 				t.Fatalf("info = %+v, want profiles %v", got, tc.want)
 			}

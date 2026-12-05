@@ -21,8 +21,11 @@
 # With kms (the sandboxd-kms step, spb_kms.py): the same, plus the customer's
 # KMS key from the kit's kms.env (spb_kms_aws.py up wrote it):
 # SB_CONFIDENTIAL_KMS_KEY_ARN, SB_IDENTITY_ISSUER_URL (sandboxd signs the
-# sandboxes' tokens) and the sealed profile. kms.env is read line by line,
-# never sourced: its PUT links are full of "&".
+# sandboxes' tokens) and the sealed profile; and, when kms.env names one
+# (spb_kms_aws.py --keys disk-env), the env key a sealed env is sealed to:
+# SB_CONFIDENTIAL_ENV_KEY_ARN and SB_CONFIDENTIAL_ENV_PUBLIC_KEY, which
+# sandboxd checks at boot. kms.env is read line by line, never sourced: its
+# PUT links are full of "&".
 # With move (the move-a and move-b steps, spb_move.py): kms with the open
 # profile (kms.env's PROFILE must say open, and the server releases to it:
 # SB_CONFIDENTIAL_PROFILES=sealed,open), as a node of a two-machine cluster:
@@ -114,6 +117,16 @@ SB_IDENTITY_ISSUER_URL=$issuer
 SB_CONFIDENTIAL_KMS_KEY_ARN=$key_arn
 SB_FIRECRACKER_NITRO_PROFILE=$profile"
   kms_note="; KMS key $key_arn, issuer $issuer, profile $profile"
+  env_key="$(kv ENV_KEY_ARN)"
+  if [ -n "$env_key" ]; then
+    env_pub="$(kv ENV_PUBLIC_KEY)"
+    [[ "$env_key" =~ ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$ ]] || { echo "sandboxd-setup: kms.env's ENV_KEY_ARN is not a KMS key ARN"; exit 1; }
+    [[ "$env_pub" =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo "sandboxd-setup: kms.env's ENV_PUBLIC_KEY is not base64"; exit 1; }
+    mode_env="$mode_env
+SB_CONFIDENTIAL_ENV_KEY_ARN=$env_key
+SB_CONFIDENTIAL_ENV_PUBLIC_KEY=$env_pub"
+    kms_note="$kms_note, env key $env_key"
+  fi
 fi
 if [ "$mode" = move ]; then
   # A cluster node: its peer reaches its API (forwarded calls), and the

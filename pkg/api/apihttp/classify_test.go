@@ -121,6 +121,11 @@ func TestClassify(t *testing.T) {
 		// Retry-After, as a placement rule; a malformed one is a 400 it
 		// names, not an unclassified one.
 		{"confidential unavailable", models.ConfidentialUnavailableError("sealed", true), http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
+		// A start on a node whose env key is not the box's (the driver's
+		// checkSealedEnv, under the service's start): the same 409.
+		{"a start on a node with another env key", fmt.Errorf("firecracker runtime: start sb-1: %w",
+			fmt.Errorf("%w: the sealed env is sealed to env key a, and this node's is b", models.ErrConfidentialUnavailable)),
+			http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
 		{"confidential invalid", fmt.Errorf("%w: bad", models.ErrInvalidConfidential), http.StatusBadRequest, 0, "", ErrKindOther},
 		{"control plane without confidential placement", cluster.ErrConfidentialPlacementUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		{"capacity", cluster.ErrCapacityExceeded, http.StatusServiceUnavailable, cluster.CapacityRetryAfterSeconds, "", ErrKindOther},

@@ -170,6 +170,29 @@ func (s *linuxSystem) mount() error {
 	return nil
 }
 
+// sysctl writes value to /proc/sys/<name> and reads it back. The file is
+// opened without O_CREATE: a sysctl the kernel lacks is ENOENT, not a
+// refused create.
+func (s *linuxSystem) sysctl(name, value string) (string, error) {
+	path := "/proc/sys/" + name
+	f, err := sysOpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	_, err = io.WriteString(f, value)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", fmt.Errorf("write %s: %w", path, err)
+	}
+	raw, err := sysReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s back: %w", path, err)
+	}
+	return string(raw), nil
+}
+
 func (s *linuxSystem) release() string {
 	var u syscall.Utsname
 	if err := syscall.Uname(&u); err != nil {
@@ -444,6 +467,68 @@ func (s *linuxSystem) resolver(conf string) error {
 // would stay taken.
 var initrdFiles = []string{"/init", mkfsBinary, mkfsConf, "/etc/mtab", initrdResolvConf, mkfsLoader,
 	"/lib/libext2fs.so.2", "/lib/libe2p.so.2", "/lib/libcom_err.so.2", "/lib/libblkid.so.1", "/lib/libuuid.so.1", "/lib/libc.so.6"}
+
+// The memfd calls, from include/uapi/linux/{memfd,fcntl}.h. Package
+// syscall's list for amd64 has no memfd_create, so its number is written
+// here, as execveat's is.
+const (
+	mfdAllowSealing = 0x2
+	fAddSeals       = 1024 + 9 // F_LINUX_SPECIFIC_BASE + 9
+	fSealSeal       = 0x1
+	fSealShrink     = 0x2
+	fSealGrow       = 0x4
+	fSealWrite      = 0x8
+)
+
+var nrMemfdCreate = map[string]uintptr{"amd64": 319, "arm64": 279}[runtime.GOARCH]
+
+// memfdCreate is memfd_create(name, flags); the tests replace it.
+var memfdCreate = func(name string, flags uintptr) (int, error) {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return -1, err
+	}
+	if nrMemfdCreate == 0 {
+		return -1, syscall.ENOSYS
+	}
+	fd, _, errno := syscall.Syscall(nrMemfdCreate, uintptr(unsafe.Pointer(p)), flags, 0)
+	if errno != 0 {
+		return -1, errno
+	}
+	return int(fd), nil
+}
+
+// envFile writes env to a memfd made without close-on-exec, so the agent
+// inherits it, then seals it (no write, no size change, no other seal)
+// and rewinds it: the agent reads exactly what the init opened. The env
+// never touches a file system.
+func (s *linuxSystem) envFile(env []byte) (int, error) {
+	fd, err := memfdCreate("aerolvm-sealed-env", mfdAllowSealing)
+	if err != nil {
+		return -1, fmt.Errorf("memfd_create: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = syscall.Close(fd)
+		}
+	}()
+	for rest := env; len(rest) > 0; {
+		n, err := syscall.Write(fd, rest)
+		if err != nil {
+			return -1, fmt.Errorf("write the memfd: %w", err)
+		}
+		rest = rest[n:]
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), fAddSeals, fSealSeal|fSealShrink|fSealGrow|fSealWrite); errno != 0 {
+		return -1, fmt.Errorf("seal the memfd: %w", errno)
+	}
+	if _, err := syscall.Seek(fd, 0, io.SeekStart); err != nil {
+		return -1, fmt.Errorf("rewind the memfd: %w", err)
+	}
+	ok = true
+	return fd, nil
+}
 
 func (s *linuxSystem) exec(agent *os.File, argv, env []string, dir string) error {
 	// After switchRoot: dir resolves inside the sandbox's root.
