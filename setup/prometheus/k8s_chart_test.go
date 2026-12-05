@@ -1114,6 +1114,76 @@ func TestKubernetesChartServerSigningSettings(t *testing.T) {
 	}
 }
 
+// The confidential settings in worker.extraEnv (SB_CONFIDENTIAL_*) reach
+// every role: the workers run the guests, the servers check each guest's
+// release with the KMS key, profiles and agents, and the gateways answer
+// GET /v1/confidential, which names the sealed env key from the answering
+// node's own settings. They pass by prefix, so the env key pair, which
+// sandboxd reads from a later release, needs no chart change; a worker's own
+// Firecracker setting stays on the workers. A KMS key with no issuer does
+// not render: sandboxd refuses it at boot on every node.
+func TestKubernetesChartConfidentialSettings(t *testing.T) {
+	root := repoRoot(t)
+	helm := chartTool(t, "HELM", "helm")
+	if v, _ := runTool(t, root, helm, "version", "--short"); !helmAtLeast(v, 3, 8) {
+		t.Skipf("helm %s is older than 3.8, the chart's minimum", strings.TrimSpace(v))
+	}
+	cluster := []string{"mode=cluster", "cluster.zones={a}", "cluster.workerPools[0].name=g",
+		"cluster.workerPools[0].machine.cpu=8", "cluster.workerPools[0].machine.memoryGiB=32"}
+	with := func(sets ...string) []string { return append(append([]string{}, cluster...), sets...) }
+	const url = "https://api.example.test"
+	const key = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	settings := map[string]string{
+		"SB_CONFIDENTIAL_KMS_KEY_ARN":    key,
+		"SB_CONFIDENTIAL_PROFILES":       "sealed,open",
+		"SB_CONFIDENTIAL_AGENT_SHA256":   "sha256:" + strings.Repeat("ab", 32),
+		"SB_CONFIDENTIAL_ENV_KEY_ARN":    "arn:aws:kms:us-east-1:111122223333:key/abcd1234-34cd-56ef-78ab-abcdef123456",
+		"SB_CONFIDENTIAL_ENV_PUBLIC_KEY": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE",
+	}
+	sets := []string{"cloudIdentity.issuerURL=" + url, "worker.extraEnv.SB_FIRECRACKER_NITRO_PROFILE=sealed"}
+	for k, v := range settings {
+		sets = append(sets, "worker.extraEnv."+k+"="+strings.ReplaceAll(v, ",", `\,`))
+	}
+	docs, err := renderChart(t, root, helm, with(sets...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	templates := podTemplates(t, docs)
+	for _, role := range []string{"server", "gateway", "worker"} {
+		for k, v := range settings {
+			if !strings.Contains(templates[role], k+`, value: "`+v+`"`) {
+				t.Errorf("the %s template has no %s=%s", role, k, v)
+			}
+		}
+		if got := strings.Contains(templates[role], "SB_FIRECRACKER_NITRO_PROFILE"); got != (role == "worker") {
+			t.Errorf("the %s template carries the workers' SB_FIRECRACKER_NITRO_PROFILE = %v", role, got)
+		}
+	}
+
+	const refused = "worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN needs cloudIdentity.issuerURL"
+	for _, tc := range []struct {
+		name string
+		sets []string
+		want string // "" renders
+	}{
+		{"cluster mode, no issuer", with("worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN=" + key), refused},
+		{"single mode, no issuer", []string{"worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN=" + key}, refused},
+		// Single mode still takes the issuer in worker.extraEnv.
+		{"single mode, the issuer in worker.extraEnv", []string{"worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN=" + key, "worker.extraEnv.SB_IDENTITY_ISSUER_URL=" + url}, ""},
+		{"single mode, cloudIdentity.issuerURL", []string{"worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN=" + key, "cloudIdentity.issuerURL=" + url}, ""},
+		// An empty key turns nothing on.
+		{"an empty key", with("worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN="), ""},
+	} {
+		_, err := renderChart(t, root, helm, tc.sets...)
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "Set cloudIdentity.issuerURL")):
+			t.Errorf("%s: %v; want a refusal naming %q that says what to set", tc.name, err, tc.want)
+		}
+	}
+}
+
 // envHas reports whether any container in containers sets name to value.
 func envHas(containers any, name, value string) bool {
 	list, _ := containers.([]any)

@@ -34,6 +34,11 @@ The operator sets these on every worker that runs confidential sandboxes:
 | `SB_CONFIDENTIAL_KMS_KEY_ARN` | your key's full ARN, `arn:aws:kms:<region>:<account>:key/<id>`. An alias is not taken, and neither is a key outside the `aws` partition (such as `aws-cn` or `aws-us-gov`). |
 | `SB_IDENTITY_ISSUER_URL` | the [cloud identity](/sandbox-cloud-identity/) issuer, on every node |
 
+In a cluster, set every `SB_CONFIDENTIAL_*` setting you use on each server and ingress node too (the server and gateway pods on Kubernetes), with the same values as on the workers. A server checks each guest against them before it releases the guest's token. A server without `SB_CONFIDENTIAL_KMS_KEY_ARN` refuses every release, so no KMS sandbox can start. Ingress nodes and gateway pods answer the API, so give them the same values.
+
+- **With the Helm chart**, put them in `worker.extraEnv`. The chart passes every `SB_CONFIDENTIAL_*` setting there to the servers and gateways as well. Set the issuer with `cloudIdentity.issuerURL`: the chart refuses a KMS key without it.
+- **On VM nodes**, add them on each server and ingress node as you do on the workers, in [a settings file of your own](/getting-started/installer-options/#keep-your-own-settings). The installer rewrites `/etc/sandboxd/sandboxd.env` each time it runs. With Terraform, `extra_sandboxd_env` reaches every node.
+
 Your servers check releases with `SB_CONFIDENTIAL_PROFILES`: the profiles a server releases tokens to. The default is `sealed`. A `sealed` guest runs nothing the host asks for and shows the host no file, so what KMS gives it stays inside. To release to `open` guests too, set `SB_CONFIDENTIAL_PROFILES=sealed,open` on the servers. Do that only if you trust the machines that run those sandboxes: the host can run commands in an `open` guest and read what it got.
 
 The guest calls `sts.<region>.amazonaws.com` and `kms.<region>.amazonaws.com` over HTTPS (TCP port 443), in your key's region. Choose how it reaches them:
