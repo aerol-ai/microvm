@@ -23,11 +23,21 @@ import "github.com/aerol-ai/microvm/pkg/models"
 // Reconcile keeps a stopped or passivated WASM row with no instance, and
 // reaps a row in error with its state (cleanupWasmSandboxArtifacts).
 //
-// The rollback rule for a start of a stopped sandbox of either runtime (a
-// Firecracker one moved here or not, a WASM one stopped or passivated;
-// CLAUDE.md non-negotiable 4): whichever step fails, the start undoes what
-// it set up (the VM or instance, a TAP, the admission, mounts and egress)
-// and writes the row stopped, with the error in last_error. It never
+// A V8-isolate sandbox is kept across a sandboxd restart by the boot step
+// (AdoptIsolateSandboxes), which registers its started and stopped rows
+// with the new driver. A row in error is not registered, so the first
+// reconcile pass after the restart deletes it. A start of a stopped isolate
+// that failed (a bundle that does not resolve, a group host that does not
+// spawn) used to leave the row in error: reconcile set it back to stopped
+// only on its next pass, and a restart before that pass lost the sandbox.
+// An isolate is never passivated (create refuses durability passivatable).
+//
+// The rollback rule for a start of a stopped sandbox of any of these
+// runtimes (a Firecracker one moved here or not, a WASM one stopped or
+// passivated, a stopped isolate; CLAUDE.md non-negotiable 4): whichever
+// step fails, the start undoes what it set up (the VM, instance or loaded
+// bundle, a TAP, the admission, mounts and egress) and writes the row
+// stopped, with the error in last_error. It never
 // deletes the disk, the durable state, the row or the placement: only a
 // destroy does, or the drop of a move that did not happen (DropMove). The
 // sandbox stays on this node, owned by it, and a later start (the
@@ -35,13 +45,15 @@ import "github.com/aerol-ai/microvm/pkg/models"
 
 // failedStartStatus is the status a failed start of sb leaves: stopped for
 // a Firecracker sandbox that was stopped or is a move's import waiting for
-// its start, and for a WASM sandbox that was stopped or passivated; error
-// for any other sandbox, as before (a container runtime still lists a
-// container that did not start, so reconcile does not reap its row).
+// its start, for a WASM sandbox that was stopped or passivated, and for an
+// isolate sandbox that was stopped; error for any other sandbox, as before
+// (a container runtime still lists a container that did not start, so
+// reconcile does not reap its row).
 func (s *Service) failedStartStatus(sb *models.Sandbox) models.SandboxStatus {
 	switch {
 	case s.isFirecrackerSandbox(sb) && (sb.Status == models.SandboxStatusStopped || awaitingMovedStart(sb)),
-		s.isWasmSandbox(sb) && (sb.Status == models.SandboxStatusStopped || sb.Status == models.SandboxStatusPassivated):
+		s.isWasmSandbox(sb) && (sb.Status == models.SandboxStatusStopped || sb.Status == models.SandboxStatusPassivated),
+		s.isIsolateSandbox(sb) && sb.Status == models.SandboxStatusStopped:
 		return models.SandboxStatusStopped
 	}
 	return models.SandboxStatusError

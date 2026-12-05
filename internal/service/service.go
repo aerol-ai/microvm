@@ -4265,6 +4265,15 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		releaseAdmission()
 		return nil, err
 	}
+	// A WASM or isolate sandbox's egress is enforced by its runtime's own
+	// proxy, not host rules: the proxy takes the stored policy now, before
+	// the sandbox runs (egressUnsupportedOnStart lets it through below).
+	if err := s.enforceMediatedEgressOnStart(ctx, sandbox); err != nil {
+		_ = s.mounts.UnmountAll(id)
+		releaseAdmission()
+		_ = s.store.UpdateStatus(ctx, id, failStatus, err.Error())
+		return nil, err
+	}
 	var state *models.SandboxRuntimeState
 	if s.isWasmSandbox(sandbox) {
 		if host, ok := s.wasm.(wasmruntime.StartHost); ok {
@@ -4468,9 +4477,16 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 }
 
 // egressUnsupportedOnStart refuses a start on a runtime without host rules
-// when the sandbox has egress enforcement for them to carry.
+// when the sandbox has egress enforcement for them to carry. A runtime that
+// enforces egress in its own proxy (WASM, isolate) is not refused: its
+// proxy took the stored policy before the start (enforceMediatedEgressOnStart).
+// That is the rule create uses (requireNetRules, models.RuntimeMediatesEgress).
+// It used to refuse them too, so a stopped WASM or isolate sandbox with any
+// egress policy could not be started again.
 func egressUnsupportedOnStart(sb *models.Sandbox) error {
 	switch {
+	case models.RuntimeMediatesEgress(sb.Runtime):
+		return nil
 	case sb.NetworkBlockAll:
 		return fmt.Errorf("apply network block on start: runtime %q does not support network_block_all", sb.Runtime)
 	case isGatewayMode(sb):

@@ -105,7 +105,6 @@ func TestReloadSandbox(t *testing.T) {
 	rec := d.byID["sb-1"]
 	rec.groupKey = ""
 	rec.needsReload = true
-	rec.state.Status = models.SandboxStatusStopped
 	d.mu.Unlock()
 
 	if err := d.reloadSandbox(ctx, "sb-1"); err != nil {
@@ -114,6 +113,8 @@ func TestReloadSandbox(t *testing.T) {
 	d.mu.Lock()
 	rec = d.byID["sb-1"]
 	d.mu.Unlock()
+	// Loaded again; its status is still the one it had (a reload is not
+	// a start).
 	if rec.groupKey == "" || rec.needsReload || rec.state.Status != models.SandboxStatusStarted {
 		t.Fatalf("after reload: %+v", rec)
 	}

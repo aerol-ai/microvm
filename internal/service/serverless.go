@@ -213,6 +213,10 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	// a restart on failure takes this stop's reason, since its status will
 	// not change and Upsert keeps the reason of a write that changes none.
 	alreadyStopped := sandbox.Status == models.SandboxStatusStopped
+	// A stop of an older build's lazy isolate must stop its wake on
+	// traffic, and Upsert keeps the "reconcile" reason that marks it
+	// (isolateLegacyLazyStop): the reason is written below.
+	legacyLazy := isolateLegacyLazyStop(sandbox)
 
 	// Drop the warm-preflight cache up front. From this moment on the
 	// ingress proxy must take the slow path (store hit → cold-start
@@ -311,6 +315,13 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	sandbox.UpdatedAt = time.Now().UTC()
 	if err := s.store.Upsert(ctx, sandbox); err != nil {
 		return nil, err
+	}
+	if legacyLazy {
+		// Failing the stop keeps it retried rather than reported done
+		// while traffic still wakes the sandbox.
+		if err := s.store.SetStatusReason(ctx, id, reason, nil); err != nil {
+			return nil, err
+		}
 	}
 	// A stop is never undone by a restart on failure: drop any pending one,
 	// including one a crash scheduled while this stop was on its way.
@@ -616,6 +627,9 @@ func (s *Service) forgetWakeFlight(id string) {
 //     with a 15s budget. On admission failure or start error the
 //     breaker counter advances; 5 failures inside 60s trip it for
 //     60s. Success resets the counter.
+//   - an isolate an older build marked stopped only because it was not
+//     loaded (isolateLegacyLazyStop) is eligible to wake the same way,
+//     whatever its lifecycle: the older build answered its traffic.
 //
 // Same single-flight pattern as EnsureLayer4Ready, but per-sandbox:
 // the wave of HTTP requests waking the same sandbox collapses to one
@@ -646,16 +660,20 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 		finish(false, nil)
 		return sandbox, nil
 	}
-	if !s.cfg.EnableServerless || !sandbox.Lifecycle.Serverless {
-		finish(false, nil)
-		return sandbox, nil
-	}
-	// Stopped serverless sandbox: WakeArmed=false means the operator
-	// (or a non-armed involuntary classifier) explicitly disarmed
-	// wake. Refuse to auto-resume; the caller surfaces 409.
-	if !sandbox.WakeArmed {
-		finish(false, ErrSandboxManuallyStopped)
-		return nil, ErrSandboxManuallyStopped
+	// An isolate an older build marked stopped only because it was not
+	// loaded wakes like an armed serverless sandbox (isolate_legacy_wake.go).
+	if !s.legacyIsolateWakes(sandbox) {
+		if !s.cfg.EnableServerless || !sandbox.Lifecycle.Serverless {
+			finish(false, nil)
+			return sandbox, nil
+		}
+		// Stopped serverless sandbox: WakeArmed=false means the operator
+		// (or a non-armed involuntary classifier) explicitly disarmed
+		// wake. Refuse to auto-resume; the caller surfaces 409.
+		if !sandbox.WakeArmed {
+			finish(false, ErrSandboxManuallyStopped)
+			return nil, ErrSandboxManuallyStopped
+		}
 	}
 
 	flight := s.wakeFlightFor(id)
@@ -724,8 +742,8 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 // wake's own checks read it before the wait, and a manual stop that got the
 // boundary in between disarmed the wake (ErrSandboxManuallyStopped), which a
 // wake must not undo. A sandbox another call started meanwhile, or one that
-// is no longer a stopped serverless sandbox, is returned as it is, as the
-// wake's first checks do.
+// is no longer a stopped serverless sandbox or an older build's lazy
+// isolate, is returned as it is, as the wake's first checks do.
 func (s *Service) wakeSandbox(ctx context.Context, id string) (*models.Sandbox, error) {
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
@@ -736,7 +754,15 @@ func (s *Service) wakeSandbox(ctx context.Context, id string) (*models.Sandbox, 
 	if err != nil {
 		return nil, err
 	}
-	if sandbox.Status != models.SandboxStatusStopped || !s.cfg.EnableServerless || !sandbox.Lifecycle.Serverless {
+	if sandbox.Status != models.SandboxStatusStopped {
+		return sandbox, nil
+	}
+	// A stop that got the boundary first recorded its own reason, so the
+	// row no longer wakes as an older build's lazy isolate.
+	if s.legacyIsolateWakes(sandbox) {
+		return s.startSandboxLocked(ctx, id, startRequested)
+	}
+	if !s.cfg.EnableServerless || !sandbox.Lifecycle.Serverless {
 		return sandbox, nil
 	}
 	if !sandbox.WakeArmed {
