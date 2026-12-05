@@ -175,11 +175,11 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 	for _, w := range []string{
 		// The plan and the cost table first.
 		"PLAN m4 run m4t-1: steps up nodes build install verify n1 proof final down",
-		"PLAN machines: EKS Auto Mode, NodePool of m7i.xlarge,m6i.xlarge,m5.xlarge, at most 16 CPUs at once",
+		"PLAN machines: EKS Auto Mode, NodePool of m7i.xlarge,m6i.xlarge,m5.xlarge, at most 20 CPUs at once",
 		"Auto Mode fee 12%", "TOTAL 151 min", "ceiling $8.00",
 		// Every step's calls.
 		"cluster.sh up m4t-1 --auto-mode --ttl 4h --zones 2 --type m7i.xlarge --ecr aerolvm\\,aerolvm-operator --teardown",
-		"kind: NodeClass", "kind: NodePool", `- id: "subnet-dry-a"`, `cpu: "16"`, `"aerol:run": "m4t-1"`,
+		"kind: NodeClass", "kind: NodePool", `- id: "subnet-dry-a"`, `cpu: "20"`, `"aerol:run": "m4t-1"`,
 		`enable-network-policy-controller: "true"`, "provisioner: ebs.csi.eks.amazonaws.com",
 		"(wait up to 300s) RuntimeClass isolated-sandbox",
 		// nodes waits for one machine, tagged with the run, Ready.
@@ -412,7 +412,11 @@ func TestM4KitCostGuards(t *testing.T) {
 	if err := json.Unmarshal(raw, &est); err != nil {
 		t.Fatal(err)
 	}
-	if est.PerHour < 1.0 || est.PerHour > 1.2 || est.Machines != 4 || est.Planned > 4 || est.Margin > 4 || est.Worst > 5.5 || est.Ceiling != 8 {
+	// Five machines: the NodePool's 20 CPUs leave room for the proof's
+	// machine with N1's four still up (run m4p-1205b had 16 and none).
+	// A run whose steps all take 1.25 times as long (Margin) must stay
+	// under M4_COST_LIMIT ($5.50), or the cost guard would stop it.
+	if est.PerHour < 1.2 || est.PerHour > 1.4 || est.Machines != 5 || est.Planned > 4 || est.Margin >= 5.5 || est.Worst > 6.5 || est.Ceiling != 8 {
 		t.Errorf("the estimate left its budget: %+v", est)
 	}
 
@@ -422,7 +426,7 @@ func TestM4KitCostGuards(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"past the ceiling", []string{"DRY_RUN=1", "M4_CEILING=5"}, []string{"m4t-3", "all"}, "REFUSED: the worst case $5.24 passes the ceiling $5.00"},
+		{"past the ceiling", []string{"DRY_RUN=1", "M4_CEILING=5"}, []string{"m4t-3", "all"}, "REFUSED: the worst case $6.31 passes the ceiling $5.00"},
 		{"more machines", []string{"DRY_RUN=1", "M4_MAX_CPU=64"}, []string{"m4t-4", "up"}, "REFUSED: the worst case"},
 		{"a longer TTL", []string{"DRY_RUN=1", "M4_TTL_HOURS=12"}, []string{"m4t-5", "up"}, "REFUSED: the worst case"},
 		{"a type with no price", []string{"DRY_RUN=1", "M4_TYPES=m7i.xlarge,z9.xlarge"}, []string{"m4t-6", "all"}, "REFUSED: no price for z9.xlarge"},
@@ -514,7 +518,7 @@ func TestM4CostRunningLimit(t *testing.T) {
 		return string(out), 0
 	}
 	now := time.Now().Unix()
-	if out, code := run("--cell-start", fmt.Sprint(now-600), "--done", "up", "--limit", "5.5"); code != 0 || !strings.Contains(out, "COST spent $0.1") {
+	if out, code := run("--cell-start", fmt.Sprint(now-600), "--done", "up", "--limit", "5.5"); code != 0 || !strings.Contains(out, "COST spent $0.2") {
 		t.Errorf("ten minutes in: exit %d\n%s", code, out)
 	}
 	// Four hours in with most steps still to go: past $5.50.
