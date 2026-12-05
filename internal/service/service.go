@@ -4472,6 +4472,17 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if err != nil {
 		return nil, err
 	}
+	// A policy change that came after this start put its policy in, and
+	// before its row said started, found a stopped container: it was stored
+	// with its transition recorded, and applied to nothing. The row keeps it
+	// (the run-state write above), so finish it now, as reconcile's next
+	// pass would, rather than run the older policy until then. Only then:
+	// with no such change the two policies are the same.
+	if refreshed.Status == models.SandboxStatusStarted && !samePolicy(sandbox, refreshed) {
+		if err := s.rebuildEgress(ctx, id, sandbox, false); err != nil {
+			s.logger.Warn("egress: a policy changed during the start was not applied; held", "sandbox_id", id, "error", err)
+		}
+	}
 	s.syncAllowedPorts(ctx, refreshed)
 	// Populate the warm-preflight cache so the convoy of HTTP requests
 	// released by this wake skips the SQLite preflight on the way to
