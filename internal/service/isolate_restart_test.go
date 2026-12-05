@@ -20,6 +20,7 @@ import (
 type restartHost struct {
 	mu     sync.Mutex
 	loaded map[string]bool
+	egress map[string]isolateruntime.EgressPolicy
 }
 
 func (h *restartHost) Load(id string, _ *jsbundle.Bundle) error {
@@ -52,6 +53,24 @@ func (h *restartHost) holds(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.loaded[id]
+}
+
+// SetEgressPolicy records the policy the host's egress proxy enforces for
+// a sandbox.
+func (h *restartHost) SetEgressPolicy(id string, p isolateruntime.EgressPolicy) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.egress == nil {
+		h.egress = map[string]isolateruntime.EgressPolicy{}
+	}
+	h.egress[id] = p
+}
+
+func (h *restartHost) policy(id string) (isolateruntime.EgressPolicy, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p, ok := h.egress[id]
+	return p, ok
 }
 
 // restartHosts hands out its one host from the warm pool, so no jail is

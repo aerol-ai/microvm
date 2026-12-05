@@ -212,7 +212,7 @@ func TestConfidentialKMSSandboxMovesByItsDisk(t *testing.T) {
 	if row, _ := src.store.Get(ctx, "sb-kms"); row.Status != models.SandboxStatusStarted || src.moves.known("sb-kms") {
 		t.Fatalf("a refused recreate move stopped or fenced it: %s", row.Status)
 	}
-	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1"); got != MoveReleased {
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
 		t.Fatalf("release = %q", got)
 	}
 	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
@@ -309,7 +309,7 @@ func TestConfidentialDiskMoveSourceReadsTheServers(t *testing.T) {
 			}
 			kmsSandboxOn(t, src, "sb-kms")
 			for i, want := range tc.want {
-				got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1")
+				got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", "")
 				if want == MoveReleased {
 					if got != MoveReleased {
 						t.Fatalf("ask %d answered %q, want %q", i+1, got, want)
@@ -355,7 +355,7 @@ func TestConfidentialDiskMoveTargetOnAWorker(t *testing.T) {
 			src, srcRT, _ := kmsMoveWorker(t, "worker-a", cipher)
 			srcRT.snapshot = []byte("ciphertext disk")
 			kmsSandboxOn(t, src, "sb-kms")
-			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1"); got != MoveReleased {
+			if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
 				t.Fatalf("release = %q", got)
 			}
 			srv := serveBundles(src, "worker-b")

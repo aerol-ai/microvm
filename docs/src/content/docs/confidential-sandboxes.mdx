@@ -538,6 +538,8 @@ A move needs all of these. Without them, the sandbox stays on its worker and sto
 - Another worker runs confidential guests with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`, and the same AerolVM release. Another release has another PCR0, which your key policy may not name.
 - The sandbox has no external storage mounted.
 
+If the new worker still refuses the disk, for example because its `SB_CONFIDENTIAL_KMS_KEY_ARN` is another key, the sandbox boots again on its old worker at once. The decommission tries to move it again 5 minutes later.
+
 A sandbox created with `failover.policy: recreate` is not rebuilt on another worker: a new copy would get a new, empty disk. It stops at the deadline instead.
 
 ## Limits

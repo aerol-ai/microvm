@@ -42,7 +42,8 @@ func TestIdleReaperTearsDownIdleGroup(t *testing.T) {
 	d.mu.Lock()
 	rec := d.byID["sb-1"]
 	d.mu.Unlock()
-	if rec == nil || rec.state.Status != models.SandboxStatusStopped || !rec.needsReload {
+	// A reap is not a stop: the sandbox stays started, marked for a reload.
+	if rec == nil || rec.state.Status != models.SandboxStatusStarted || !rec.needsReload || rec.groupKey != "" {
 		t.Fatalf("sandbox record after reap = %+v", rec)
 	}
 }

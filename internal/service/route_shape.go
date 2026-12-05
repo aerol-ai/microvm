@@ -79,6 +79,8 @@ func (s *Service) bypassEnabledFor(kind RouteKind) bool {
 // The decision tree:
 //
 //   - Destroyed → none.
+//   - An older build's lazy isolate (isolateLegacyLazyStop), with the
+//     serverless gate on → wake.
 //   - Non-serverless (or serverless rollout gate off) → direct always
 //     (today's behavior for the entire non-serverless surface).
 //   - Bypass disabled for kind → wake always for serverless sandboxes
@@ -95,6 +97,11 @@ func (s *Service) chooseRouteShape(sandbox *models.Sandbox, kind RouteKind) Rout
 	}
 	if sandbox.Status == models.SandboxStatusDestroyed {
 		return RouteShapeNone
+	}
+	// An older build's lazy isolate wakes on traffic, so its requests go
+	// to the wake ingress, as a stopped armed serverless sandbox's do.
+	if s.legacyIsolateWakes(sandbox) {
+		return RouteShapeWake
 	}
 	if !s.serverlessWakeEnabled(sandbox) {
 		return RouteShapeDirect
