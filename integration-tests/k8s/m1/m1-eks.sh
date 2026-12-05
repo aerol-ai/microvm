@@ -71,7 +71,8 @@
 # `all` tears itself down whatever stops it (on_exit), in a process group of
 # its own that a second Ctrl-C does not reach. down tears down by name
 # (cluster.sh down <name>), then leak-check.sh lists anything of the run
-# still in AWS.
+# still in AWS. up refuses to start on an AWS CLI too old for that check
+# (leak-check.sh --cli-check).
 #
 # Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M1_CEILING (8),
 # M1_COST_LIMIT (6.15), M1_TTL_HOURS (5), M1_KEEP (0|1), HELM (a Helm 3.8+;
@@ -100,6 +101,15 @@ case "${DRY_RUN:-0}" in
   *) echo "m1-eks.sh: DRY_RUN must be 0 or 1, not \"$DRY_RUN\"; nothing ran" >&2; exit 2 ;;
 esac
 [[ "$name" =~ ^[a-z][a-z0-9-]{2,30}$ ]] || { echo "m1-eks.sh: \"$name\" is not a cluster.sh run name" >&2; exit 2; }
+# The leak check after down needs an AWS CLI new enough to ask EC2 for
+# managed instances, and refuses an older one. A run that makes a cluster
+# checks that first, before it makes anything, rather than spend money and
+# fail at the end. down and teardown never ask: a teardown runs whatever
+# the CLI.
+if [[ "$dry" != 1 ]] && [[ " $* " == *" up "* || "$*" == all ]]; then
+  "$HERE/leak-check.sh" --cli-check ||
+    { echo "m1-eks.sh: the leak check after down needs a newer AWS CLI (above); nothing ran" >&2; exit 2; }
+fi
 sd="$K8S/.state/$name"
 mkdir -p "$sd/evidence"
 # keep_copy: this script and m1-lib.sh copied into $sd, and SELF set to
@@ -1060,7 +1070,16 @@ step_down() {
   # evidence; remove the folder by hand once the leak check is clean.
   x "$K8S/cluster.sh" down "$name"
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
-  x "$HERE/leak-check.sh" "$name" "${M1_VM_NAME:-$name-vm}" | tee "$sd/leaks.txt" || say "down: something is left; see $sd/leaks.txt"
+  # A leak check that could not run (exit 2) checked nothing: a FAIL line
+  # with its reason, as in M4, so the record never reads as a clean down.
+  local leak_rc=0
+  run_leak_check "$HERE/leak-check.sh" "$name" "${M1_VM_NAME:-$name-vm}" || leak_rc=$?
+  if [[ "$leak_rc" == 2 ]]; then
+    say "down: the leak check could not run; see $sd/leaks.err"
+    result FAIL leak-check "$(leak_not_run)"
+  elif [[ "$leak_rc" != 0 ]]; then
+    say "down: something is left; see $sd/leaks.txt"
+  fi
   cost_check down || true
 }
 

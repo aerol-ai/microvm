@@ -229,11 +229,45 @@ masked() {
   perl -pe 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
 }
 
+# run_leak_check <leak-check.sh> <args...>: runs the leak check (with x).
+# What it finds goes to stdout and $sd/leaks.txt; the check masks that
+# itself. What it says on stderr (why it could not run) goes to
+# $sd/leaks.err and to stderr, masked here: no such message carries AWS
+# text today, but a later one might. If the mask does not work (no perl, a
+# broken one, or nothing out of something), that text is never shown
+# unmasked: only the check's own line about perl, which holds no AWS text,
+# and a line that says the rest is held back. Returns the check's exit
+# code: 1, something is left; 2, it could not run.
+run_leak_check() {
+  local rc=0 raw="$sd/leaks.err.raw" out
+  x "$@" 2> "$raw" | tee "$sd/leaks.txt" || rc=$?
+  if out="$(masked < "$raw" 2>/dev/null)" && [[ -n "$out" || ! -s "$raw" ]]; then
+    { [[ -z "$out" ]] || printf '%s\n' "$out"; } > "$sd/leaks.err"
+  else
+    { grep -E '^leak-check: needs a working perl' "$raw" || true
+      echo "leak-check: what it said is held back: it could not be masked (perl does not work here)"; } > "$sd/leaks.err"
+  fi
+  rm -f "$raw"
+  cat "$sd/leaks.err" >&2
+  return "$rc"
+}
+# leak_not_run: the FAIL text for a leak check that could not run (exit
+# 2), with the first reason it gave in $sd/leaks.err (masked already).
+leak_not_run() {
+  local why
+  why="$(grep -m 1 '^leak-check: ' "$sd/leaks.err" | cut -c1-200)" || true
+  why="${why#leak-check: }"
+  why="${why%; nothing was checked}"
+  echo "the leak check could not run: ${why:-it gave no reason}; nothing was checked"
+}
+
 # wait_until <seconds> <what> <cmd...>: polls every 5 s. A dry run waits not.
 # Each try's output and errors go to a file, not to /dev/null. On a time-out
 # the log gets the last try's exit status and last lines, masked: a check
 # that failed with no word for 8 minutes left nothing that said why (live
-# run m4p-1205a). The command still runs in this shell, as before.
+# run m4p-1205a). The command still runs in this shell, as before. Each
+# line is masked before it is cut to 300 characters: an account ID cut in
+# two is too short for the mask, and its first digits would show.
 wait_until() {
   local limit="$1" what="$2" end out rc=""
   shift 2
@@ -248,7 +282,7 @@ wait_until() {
   say "timed out after ${limit}s: $what"
   if [[ -n "$rc" ]]; then
     say "  last try: exit status $rc"
-    tail -n 10 "$out" | cut -c1-300 | masked | while IFS= read -r l; do say "  last try: $l"; done || true
+    tail -n 10 "$out" | masked | cut -c1-300 | while IFS= read -r l; do say "  last try: $l"; done || true
   fi
   rm -f "$out"
   return 1

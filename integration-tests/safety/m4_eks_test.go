@@ -93,6 +93,8 @@ func m4Kit(t *testing.T) string {
 		}
 	}
 	copyIn(filepath.Join("m1", "m1-lib.sh"))
+	// up asks it whether this AWS CLI can see Auto Mode's machines.
+	copyIn(filepath.Join("m1", "leak-check.sh"))
 	git := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com",
@@ -127,8 +129,20 @@ func fakeTools(t *testing.T) (bin, calls string) {
 // fake tools received.
 func m4Run(t *testing.T, root string, env []string, args ...string) (string, int, string) {
 	t.Helper()
+	return m4RunWith(t, root, nil, env, args...)
+}
+
+// m4RunWith is m4Run with more fake tools (name to script) next to the
+// others.
+func m4RunWith(t *testing.T, root string, tools map[string]string, env []string, args ...string) (string, int, string) {
+	t.Helper()
 	bash := bash4(t)
 	bin, calls := fakeTools(t)
+	for n, body := range tools {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bash, append([]string{filepath.Join(root, "integration-tests", "k8s", "m4", "m4-eks.sh")}, args...)...)
@@ -185,7 +199,9 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		"uninstall aerolvm",
 		// The kept worker namespace goes before the NodePool does.
 		"delete namespace aerolvm-workers aerolvm-sandboxes m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m",
-		"cluster.sh down m4t-1", "m1/leak-check.sh m4t-1",
+		"cluster.sh down m4t-1",
+		// The leak check asks EC2 for each ID the run recorded, too.
+		"m1/leak-check.sh --ids ", "/.state/m4t-1/aws-ids.txt m4t-1",
 	} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the dry run lacks %q", w)
@@ -193,6 +209,16 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 	}
 	if strings.Index(out, "delete namespace aerolvm-workers") > strings.Index(out, "cluster.sh down m4t-1") {
 		t.Error("the worker namespace is deleted after cluster.sh down")
+	}
+	// The IDs are recorded after each of the eight steps before down, then
+	// twice in down: before the chart goes and right before cluster.sh down.
+	rec := "(record the run's machine, volume and network interface IDs in "
+	if n := strings.Count(out, rec); n != 10 {
+		t.Errorf("the IDs are recorded %d times, want 10", n)
+	}
+	if strings.LastIndex(out, rec) > strings.Index(out, "cluster.sh down m4t-1") ||
+		strings.LastIndex(out, rec) < strings.Index(out, "delete namespace aerolvm-workers") {
+		t.Error("the last record is not between the namespaces' delete and cluster.sh down")
 	}
 	// The cost table comes before the first call that would make anything.
 	if strings.Index(out, "TOTAL 151 min") > strings.Index(out, "cluster.sh up m4t-1") {
@@ -242,15 +268,35 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 
 // down fails the run when the leak check finds something of the run left
 // in AWS: a FAIL line in m4.txt and exit 6, after the teardown (not before
-// it, and with no second teardown). A clean check passes. Fakes only:
-// cluster.sh and leak-check.sh are stand-ins, aws and the rest fail.
+// it, and with no second teardown). A check that could not run at all
+// (exit 2: here an old AWS CLI) fails it too, with a line that gives the
+// check's own reason, once, rather than one that names nothing as left.
+// That reason, and all the check says on stderr (leaks.err), is masked; if
+// the mask does not work, only the check's own line about perl is kept. A
+// clean check passes. Fakes only: cluster.sh and leak-check.sh are
+// stand-ins, aws and the rest fail, and perl's mask (-pe) is broken where a
+// case says.
 func TestM4DownFailsOnALeak(t *testing.T) {
+	realPerl, err := exec.LookPath("perl")
+	if err != nil {
+		t.Skip("no perl")
+	}
 	root := m4Kit(t)
 	k8s := filepath.Join(root, "integration-tests", "k8s")
 	log := filepath.Join(t.TempDir(), "fake.log")
 	for f, body := range map[string]string{
 		"cluster.sh": `echo "cluster.sh $*" >> "$FAKE_LOG"; exit 0`,
 		filepath.Join("m1", "leak-check.sh"): `echo "leak-check.sh $*" >> "$FAKE_LOG"
+case "$FAKE_LEAK" in
+  2) echo "leak-check: needs AWS CLI 2.34.35 or newer to see EKS Auto Mode's machines (this is: aws-cli/2.27.35); nothing was checked" >&2
+     exit 2 ;;
+  named) echo "leak-check: cannot read /home/u/111122223333/aws-ids.txt" >&2
+     echo "and AWS said: arn:aws:iam::111122223333:role/x" >&2
+     exit 2 ;;
+  perl) echo "leak-check: needs a working perl, to mask the account ID in what it prints; nothing was checked" >&2
+     echo "and AWS said: arn:aws:iam::111122223333:role/x" >&2
+     exit 2 ;;
+esac
 echo "EKS cluster: none"
 if [ "$FAKE_LEAK" = 1 ]; then
   echo "instance profiles (holding the run's roles): eks-m4t-8-profile"
@@ -263,30 +309,77 @@ echo "leak-check: nothing of $1 or $1-vm is left"`,
 			t.Fatal(err)
 		}
 	}
+	// A perl whose mask (-pe) fails or prints nothing; the rest is the real
+	// one, for m1-lib.sh's other uses.
+	perl := `#!/bin/sh
+if [ "$1" = -pe ]; then
+  case "$PERL_BAD" in fail) echo "perl: broken" >&2; exit 1 ;; silent) cat >/dev/null; exit 0 ;; esac
+fi
+exec "$REAL_PERL" "$@"
+`
+	const heldBack = "leak-check: what it said is held back: it could not be masked (perl does not work here)\n"
+	perlLine := "leak-check: needs a working perl, to mask the account ID in what it prints; nothing was checked\n"
 	for _, c := range []struct {
-		name, leak string
-		code       int
-	}{{"a leak", "1", 6}, {"nothing left", "0", 0}} {
+		name, leak, perl string
+		code             int
+		fail             string // the FAIL line in m4.txt, if any
+		errs             string // leaks.err, if not ""
+	}{
+		{"a leak", "1", "", 6, "FAIL leak-check something of m4t-8 is left in AWS: instance profiles (holding the run's roles): eks-m4t-8-profile;", ""},
+		{"the check could not run", "2", "", 6, "FAIL leak-check the leak check could not run: " +
+			"needs AWS CLI 2.34.35 or newer to see EKS Auto Mode's machines (this is: aws-cli/2.27.35); nothing was checked\n", ""},
+		{"its reason names the account", "named", "", 6, "FAIL leak-check the leak check could not run: " +
+			"cannot read /home/u/<account>/aws-ids.txt; nothing was checked\n",
+			"leak-check: cannot read /home/u/<account>/aws-ids.txt\nand AWS said: arn:aws:iam::<account>:role/x\n"},
+		{"perl's mask fails", "perl", "fail", 6, "FAIL leak-check the leak check could not run: " +
+			"needs a working perl, to mask the account ID in what it prints; nothing was checked\n", perlLine + heldBack},
+		{"perl's mask prints nothing", "perl", "silent", 6, "FAIL leak-check the leak check could not run: " +
+			"needs a working perl, to mask the account ID in what it prints; nothing was checked\n", perlLine + heldBack},
+		{"nothing left", "0", "", 0, "", ""},
+	} {
 		sd := filepath.Join(k8s, ".state", "m4t-8")
 		_ = os.Remove(filepath.Join(sd, "m4.txt"))
 		_ = os.WriteFile(log, nil, 0o644)
-		out, code, calls := m4Run(t, root, []string{"FAKE_LOG=" + log, "FAKE_LEAK=" + c.leak}, "m4t-8", "down")
+		var tools map[string]string
+		if c.perl != "" {
+			tools = map[string]string{"perl": perl}
+		}
+		out, code, calls := m4RunWith(t, root, tools, []string{"FAKE_LOG=" + log, "FAKE_LEAK=" + c.leak,
+			"REAL_PERL=" + realPerl, "PERL_BAD=" + c.perl}, "m4t-8", "down")
+		errs, _ := os.ReadFile(filepath.Join(sd, "leaks.err"))
+		if c.errs != "" && string(errs) != c.errs {
+			t.Errorf("%s: leaks.err:\n%s\nwant:\n%s", c.name, errs, c.errs)
+		}
+		if _, err := os.Stat(filepath.Join(sd, "leaks.err.raw")); !os.IsNotExist(err) {
+			t.Errorf("%s: leaks.err.raw is left: %v", c.name, err)
+		}
+		if strings.Contains(out, "111122223333") || strings.Contains(string(errs), "111122223333") {
+			t.Errorf("%s: the account ID shows:\n%s\n%s", c.name, errs, out)
+		}
 		if code != c.code {
 			t.Errorf("%s: exit %d, want %d\n%s", c.name, code, c.code, out)
 		}
 		// The teardown ran first, then the check, and nothing ran twice.
+		// The check gets the run's recorded IDs: a file that is there,
+		// empty here (no kubeconfig, so nothing was read).
 		got := readLog(t, log)
-		if strings.Count(got, "cluster.sh down m4t-8") != 1 || strings.Count(got, "leak-check.sh m4t-8") != 1 ||
+		ids := filepath.Join(sd, "aws-ids.txt")
+		if strings.Count(got, "cluster.sh down m4t-8") != 1 || strings.Count(got, "leak-check.sh --ids "+ids+" m4t-8") != 1 ||
 			strings.Index(got, "cluster.sh down") > strings.Index(got, "leak-check.sh") {
 			t.Errorf("%s: the calls:\n%s", c.name, got)
+		}
+		if st, err := os.Stat(ids); err != nil || st.Size() != 0 {
+			t.Errorf("%s: %s: %v", c.name, ids, err)
 		}
 		if calls != "" {
 			t.Errorf("%s: a real tool was called:\n%s", c.name, calls)
 		}
 		res, _ := os.ReadFile(filepath.Join(sd, "m4.txt"))
-		failed := strings.Contains(string(res), "FAIL leak-check something of m4t-8 is left in AWS: instance profiles (holding the run's roles): eks-m4t-8-profile;")
-		if failed != (c.leak == "1") {
+		if c.fail != "" && !strings.Contains(string(res), c.fail) || strings.Count(string(res), "FAIL leak-check") != strings.Count(c.fail, "FAIL leak-check") {
 			t.Errorf("%s: m4.txt:\n%s\n%s", c.name, res, out)
+		}
+		if strings.Count(string(res), "nothing was checked") > 1 || strings.Contains(string(res), "111122223333") {
+			t.Errorf("%s: m4.txt says nothing was checked twice, or shows the account ID:\n%s", c.name, res)
 		}
 		if strings.Contains(string(res), "leak-check: ") || strings.Contains(string(res), "EKS cluster: none") {
 			t.Errorf("%s: the FAIL line carries the check's own summary or its clean lines:\n%s", c.name, res)
