@@ -120,6 +120,20 @@ export class MicroVMConfidentialUnsupportedError extends Error {
 }
 
 /**
+ * The SDK refused to seal a confidential create's env (`confidential.env`),
+ * before or instead of sending it: the env, the env key or the create does
+ * not fit a sealed env, or the server names another env key than yours.
+ * The message starts with `sealed env: ` and never quotes a name or a value
+ * of the env, as a value can be a secret.
+ */
+export class MicroVMSealedEnvError extends Error {
+  constructor(reason: string) {
+    super(`sealed env: ${reason}`);
+    this.name = "MicroVMSealedEnvError";
+  }
+}
+
+/**
  * The sandbox's agent (toolboxd) is older than an option this call needs. An
  * older agent would silently ignore the option (an overwrite guard, an output
  * cap), so the SDK refuses instead of sending it. Restart the sandbox, or

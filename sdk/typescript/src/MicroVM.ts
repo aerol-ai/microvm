@@ -635,7 +635,10 @@ export class MicroVM {
    * Whether a create with `confidential` can be placed now (`available`)
    * and which profiles it can ask for. Any caller that can read sandboxes
    * may ask. It is a read, so a retry is safe, and it never names a node.
-   * `create` calls it by itself once, before the first confidential create.
+   * `envKey` is the env key a `confidential.env` is sealed to (absent when
+   * no node opens a sealed env now), and `owner` is the owner it is sealed
+   * for. `create` calls it by itself once, before the first confidential
+   * create, and on every create that seals an env.
    */
   async confidentialInfo(call?: CallOptions): Promise<ConfidentialInfo> {
     return this.clientFor(call).confidentialInfo();

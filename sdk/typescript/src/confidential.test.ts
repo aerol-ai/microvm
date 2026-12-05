@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 
 import {
   type CreateOptions,
+  Image,
   MicroVMApiError,
   MicroVMConfidentialUnavailableError,
   MicroVMConfidentialUnsupportedError,
   MicroVMConflictError,
+  MicroVMSealedEnvError,
 } from "./index.js";
 import { MicroVM } from "./MicroVM.js";
 
@@ -60,9 +63,14 @@ function fakeServer(
 
 test("confidentialInfo reads GET /v1/confidential", async () => {
   for (const [reply, want] of [
-    [{ available: true, profiles: ["open", "sealed"] }, { available: true, profiles: ["open", "sealed"] }],
-    [{ available: false, profiles: null }, { available: false, profiles: [] }],
-    [{}, { available: false, profiles: [] }],
+    [{ available: true, profiles: ["open", "sealed"] }, { available: true, profiles: ["open", "sealed"], owner: "" }],
+    [{ available: false, profiles: null }, { available: false, profiles: [], owner: "" }],
+    [{}, { available: false, profiles: [], owner: "" }],
+    [
+      { available: true, profiles: ["sealed"], env_key: { key_arn: "arn:k", public_key: "MFkw", alg: "aerolvm-envbox/1" }, owner: "team:acme" },
+      { available: true, profiles: ["sealed"], envKey: { keyArn: "arn:k", publicKey: "MFkw", alg: "aerolvm-envbox/1" }, owner: "team:acme" },
+    ],
+    [{ available: true, profiles: ["sealed"], env_key: null, owner: "" }, { available: true, profiles: ["sealed"], owner: "" }],
   ] as const) {
     const { seen, fetchFn } = fakeServer(() => jsonResponse(200, reply));
     const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
@@ -226,4 +234,299 @@ test("a failed delete of an ordinary sandbox is still refused and names the sand
   );
   const sdk2 = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: gone.fetchFn });
   await assert.rejects(sdk2.create({ image: DIGEST_IMAGE, confidential: {} }), /It was deleted\./);
+});
+
+// Sealed env (confidential.env): the SDK seals the env to the caller's env
+// key inside create and sends only the box. envbox.test.ts opens the boxes;
+// these tests cover the create flow around the seal.
+
+// pkg/envbox/testdata/vectors.json's test env key.
+const ENV_KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==";
+const KEY_ARN = "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+// Neither may show up in an error text: a value can be a secret.
+const CANARY_NAME = "CANARY_SECRET_NAME";
+const CANARY_VALUE = "canary-secret-value-7f3a";
+const CANARY_ENV = { [CANARY_NAME]: CANARY_VALUE };
+
+const sealedInfo = (extra: Record<string, unknown> = {}) =>
+  jsonResponse(200, {
+    available: true,
+    profiles: ["sealed"],
+    env_key: { key_arn: KEY_ARN, public_key: ENV_KEY, alg: "aerolvm-envbox/1" },
+    owner: "team:acme",
+    ...extra,
+  });
+
+function digestOf(body: string): string {
+  const box = Buffer.from((JSON.parse(body) as { confidential: { sealed_env: string } }).confidential.sealed_env, "base64");
+  return `sha256:${createHash("sha256").update(box).digest("hex")}`;
+}
+
+/**
+ * A fake server that keeps each request's raw body and Idempotency-Key.
+ * `create` gets the body text and the attempt number (from 1); by default
+ * it answers a sandbox that got the box it was sent.
+ */
+function sealedServer(info: () => Response = () => sealedInfo(), create?: (text: string, attempt: number) => Response) {
+  const seen: Array<{ method: string; path: string; text: string; key: string }> = [];
+  let posts = 0;
+  const fetchFn = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    const text = await request.text();
+    seen.push({ method: request.method, path, text, key: request.headers.get("idempotency-key") ?? "" });
+    if (request.method === "GET" && path === "/v1/confidential") return info();
+    if (request.method === "POST" && path === "/v1/images/build") return jsonResponse(200, { image: "aerolvm-build:0123abcd" });
+    if (request.method === "POST" && path === "/v1/sandboxes") {
+      posts++;
+      if (create) return create(text, posts);
+      const sealed = (JSON.parse(text) as { confidential?: { sealed_env?: string } }).confidential?.sealed_env;
+      return jsonResponse(201, sandboxBody({ confidential: sealed ? { profile: "sealed", sealed_env: true, env_digest: digestOf(text) } : { profile: "sealed" } }));
+    }
+    if (request.method === "DELETE" && path.startsWith("/v1/sandboxes/")) return new Response(null, { status: 204 });
+    return jsonResponse(404, { error: "unexpected" });
+  };
+  const sdk = new MicroVM({
+    patToken: "avm_tenant",
+    apiUrl: "https://api.example.com",
+    fetch: fetchFn,
+    retry: { maxRetries: 2, baseDelayMs: 1, maxDelayMs: 1 },
+  });
+  return { seen, sdk };
+}
+
+function assertNoCanary(err: unknown): void {
+  const text = `${(err as Error).message} ${String((err as Error).cause ?? "")}`;
+  assert.ok(!text.includes(CANARY_NAME) && !text.includes(CANARY_VALUE), `an env name or value in: ${text}`);
+}
+
+test("a sealed create asks the server each time, seals, and sends no plain env", async () => {
+  const { seen, sdk } = sealedServer();
+  const options: CreateOptions = { image: DIGEST_IMAGE, confidential: { env: { ...CANARY_ENV, MODE: "prod" }, envKey: ENV_KEY } };
+  const before = JSON.stringify(options);
+  const first = await sdk.create(options);
+  await sdk.create(options);
+  assert.equal(JSON.stringify(options), before, "the caller's options are not changed");
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), [
+    "GET /v1/confidential",
+    "POST /v1/sandboxes",
+    "GET /v1/confidential",
+    "POST /v1/sandboxes",
+  ]);
+  const bodies = [seen[1], seen[3]].map((r) => JSON.parse(r.text) as Record<string, unknown>);
+  for (const [i, body] of bodies.entries()) {
+    assert.ok(!seen[1 + 2 * i].text.includes(CANARY_NAME) && !seen[1 + 2 * i].text.includes(CANARY_VALUE));
+    assert.equal(body.env, undefined);
+    assert.equal(body.runtime, "firecracker-nitro");
+    assert.deepEqual(Object.keys(body.confidential as object).sort(), ["profile", "sealed_env"]);
+    assert.equal((body.confidential as { profile: string }).profile, "sealed");
+  }
+  // A new one-time key and nonce on each call.
+  assert.notEqual((bodies[0].confidential as { sealed_env: string }).sealed_env, (bodies[1].confidential as { sealed_env: string }).sealed_env);
+  assert.notEqual(seen[1].key, seen[3].key);
+  assert.deepEqual(first.confidential, { profile: "sealed", sealedEnv: true, envDigest: digestOf(seen[1].text) });
+
+  // A confidential create without env is as before: the support check is
+  // kept, and only the profile goes on the wire.
+  await sdk.create({ image: DIGEST_IMAGE, confidential: { profile: "sealed" } });
+  assert.deepEqual(seen.at(-1)?.path, "/v1/sandboxes");
+  assert.deepEqual((JSON.parse(seen.at(-1)?.text ?? "{}") as Record<string, unknown>).confidential, { profile: "sealed" });
+  assert.equal(seen.length, 5);
+});
+
+test("a sealed create the SDK can refuse alone sends nothing", async () => {
+  const p384 = generateKeyPairSync("ec", { namedCurve: "secp384r1" }).publicKey.export({ format: "der", type: "spki" });
+  const cases: Array<{ name: string; options: CreateOptions; want: string }> = [
+    {
+      name: "env without envKey",
+      options: { image: DIGEST_IMAGE, confidential: { env: CANARY_ENV } },
+      want: "sealed env: confidential.env needs confidential.envKey: the env key's public key, as aws kms get-public-key prints it",
+    },
+    {
+      name: "envKey without env",
+      options: { image: DIGEST_IMAGE, confidential: { envKey: ENV_KEY } },
+      want: "sealed env: confidential.envKey without confidential.env: there is no env to seal",
+    },
+    { name: "an empty env", options: { image: DIGEST_IMAGE, confidential: { env: {}, envKey: ENV_KEY } }, want: "sealed env: an env of 0 names, not 1 to 1024" },
+    {
+      name: "the open profile",
+      options: { image: DIGEST_IMAGE, confidential: { profile: "open", env: CANARY_ENV, envKey: ENV_KEY } },
+      want: 'sealed env: a sealed env needs the "sealed" profile: with "open" the host can run commands in the guest and read the program\'s env',
+    },
+    {
+      name: "plain env too",
+      options: { image: DIGEST_IMAGE, env: { OTHER: "x" }, confidential: { env: CANARY_ENV, envKey: ENV_KEY } },
+      want: "sealed env: plain env on a confidential create would reach the host in the clear; put it in confidential.env, which the SDK seals",
+    },
+    {
+      name: "an image by tag",
+      options: { image: "python:3.12", confidential: { env: CANARY_ENV, envKey: ENV_KEY } },
+      want: "sealed env: the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it",
+    },
+    {
+      name: "a bad key",
+      options: { image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: "bm90IGEga2V5" } },
+      want: "sealed env: the env key: not a SubjectPublicKeyInfo",
+    },
+    {
+      name: "a P-384 key",
+      options: { image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: p384 } },
+      want: "sealed env: the env key: not a P-256 key (ECC_NIST_P256)",
+    },
+    {
+      name: "a reserved name",
+      options: { image: DIGEST_IMAGE, confidential: { env: { SB_CANARY_SECRET_NAME: CANARY_VALUE }, envKey: ENV_KEY } },
+      want: "sealed env: names that start with SB_ or AEROLVM_ are AerolVM's own",
+    },
+    {
+      name: "a NUL in a value",
+      options: { image: DIGEST_IMAGE, confidential: { env: { [CANARY_NAME]: `${CANARY_VALUE}\0` }, envKey: ENV_KEY } },
+      want: "sealed env: a name is empty or holds '=' or a NUL byte, or a value holds a NUL byte",
+    },
+    {
+      name: "env that is not an object",
+      options: { image: DIGEST_IMAGE, confidential: { env: CANARY_VALUE as unknown as Record<string, string>, envKey: ENV_KEY } },
+      want: "sealed env: confidential.env must be an object",
+    },
+    {
+      name: "an envKey that is neither text nor bytes",
+      options: { image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: 7 as unknown as string } },
+      want: "sealed env: confidential.envKey must be a string or a Uint8Array",
+    },
+  ];
+  for (const c of cases) {
+    const { seen, sdk } = sealedServer();
+    for (const call of [() => sdk.create(c.options), () => sdk.getOrCreate("named", c.options)]) {
+      await assert.rejects(call(), (err: unknown) => {
+        assert.ok(err instanceof MicroVMSealedEnvError, `${c.name}: ${String(err)}`);
+        assert.equal((err as Error).name, "MicroVMSealedEnvError");
+        assert.ok((err as Error).message.startsWith(c.want), `${c.name}: ${(err as Error).message}`);
+        assertNoCanary(err);
+        return true;
+      });
+    }
+    assert.equal(seen.length, 0, `${c.name}: nothing was sent`);
+  }
+});
+
+test("the server's answer stops a sealed create before the create is sent", async () => {
+  const other = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  const options: CreateOptions = { image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: ENV_KEY } };
+  const cases: Array<{ name: string; info: () => Response; check: (err: unknown) => void }> = [
+    {
+      name: "an old server",
+      info: () => jsonResponse(404, { error: "404 page not found" }),
+      check: (err) => {
+        assert.ok(err instanceof MicroVMConfidentialUnsupportedError);
+        assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "");
+      },
+    },
+    {
+      name: "no env key",
+      info: () => jsonResponse(200, { available: true, profiles: ["sealed"], owner: "team:acme" }),
+      check: (err) => {
+        assert.ok(err instanceof MicroVMConfidentialUnavailableError);
+        assert.equal((err as MicroVMApiError).status, 409);
+        assert.equal((err as MicroVMApiError).code, "confidential_unavailable");
+        assert.equal((err as Error).message, "no node opens a sealed env now: GET /v1/confidential names no env key");
+      },
+    },
+    {
+      name: "another key",
+      info: () => sealedInfo({ env_key: { key_arn: KEY_ARN, public_key: other, alg: "aerolvm-envbox/1" } }),
+      check: (err) => {
+        assert.ok(err instanceof MicroVMSealedEnvError);
+        assert.equal(
+          (err as Error).message,
+          `sealed env: the server's env key (${KEY_ARN}) is not the key in confidential.envKey: seal with the public key of the key the server names, or fix the server's settings`,
+        );
+      },
+    },
+    {
+      name: "another format",
+      info: () => sealedInfo({ env_key: { key_arn: KEY_ARN, public_key: ENV_KEY, alg: "aerolvm-envbox/2" } }),
+      check: (err) => {
+        assert.ok(err instanceof MicroVMSealedEnvError);
+        assert.equal((err as Error).message, "sealed env: the server's env key is for aerolvm-envbox/2; this SDK seals aerolvm-envbox/1 only: upgrade the SDK");
+      },
+    },
+    {
+      name: "an owner the guest cannot measure",
+      info: () => sealedInfo({ owner: "team acme" }),
+      check: (err) => {
+        assert.ok(err instanceof MicroVMSealedEnvError);
+        assert.match((err as Error).message, /^sealed env: the owner is longer than 256 characters, or not printable ASCII without spaces$/);
+      },
+    },
+  ];
+  for (const c of cases) {
+    const { seen, sdk } = sealedServer(c.info);
+    await assert.rejects(sdk.create(options), (err: unknown) => {
+      c.check(err);
+      assertNoCanary(err);
+      return true;
+    });
+    assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["GET /v1/confidential"], c.name);
+  }
+});
+
+test("a fluent Image is built, then refused as a tag before the create is sent", async () => {
+  const { seen, sdk } = sealedServer();
+  await assert.rejects(sdk.create({ image: Image.base("python:3.12"), confidential: { env: CANARY_ENV, envKey: ENV_KEY } }), (err: unknown) => {
+    assert.ok(err instanceof MicroVMSealedEnvError);
+    assert.equal((err as Error).message, "sealed env: the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it");
+    return true;
+  });
+  assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["GET /v1/confidential", "POST /v1/images/build"]);
+});
+
+test("an automatic retry of a sealed create resends the same bytes and key", async () => {
+  for (const idempotencyKey of [undefined, "my-key-1"]) {
+    const { seen, sdk } = sealedServer(undefined, (text, attempt) =>
+      attempt === 1
+        ? jsonResponse(503, { error: "overloaded", code: "overloaded" })
+        : jsonResponse(201, sandboxBody({ confidential: { profile: "sealed", sealed_env: true, env_digest: digestOf(text) } })),
+    );
+    const sandbox = await sdk.create({ image: DIGEST_IMAGE, idempotencyKey, confidential: { env: CANARY_ENV, envKey: ENV_KEY } });
+    assert.equal(sandbox.id, "sb-conf");
+    const posts = seen.filter((r) => r.method === "POST");
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].text, posts[0].text, "the same body bytes");
+    assert.ok(posts[0].key !== "");
+    assert.equal(posts[1].key, posts[0].key, "the same Idempotency-Key");
+    if (idempotencyKey) assert.equal(posts[0].key, idempotencyKey);
+    assert.equal(seen.filter((r) => r.method === "GET").length, 1, "sealed once, asked once");
+  }
+});
+
+test("a sealed create that comes back without its box, or with another, is deleted and refused", async () => {
+  const cases = [
+    { name: "sealed_env absent", reply: () => ({ profile: "sealed" }), want: /sandbox sb-conf came back without its sealed env.*It was deleted\./ },
+    { name: "sealed_env false", reply: () => ({ profile: "sealed", sealed_env: false }), want: /came back without its sealed env/ },
+    {
+      name: "another digest",
+      reply: () => ({ profile: "sealed", sealed_env: true, env_digest: `sha256:${"0".repeat(64)}` }),
+      want: /sandbox sb-conf came back with another sealed env.*It was deleted\./,
+    },
+    { name: "the open profile", reply: () => ({ profile: "open", sealed_env: true }), want: /came back with profile "open", not "sealed"/ },
+    { name: "no confidential", reply: () => undefined, want: /came back without confidential/ },
+    { name: "the box, no digest", reply: () => ({ profile: "sealed", sealed_env: true }), want: undefined },
+  ];
+  for (const c of cases) {
+    const { seen, sdk } = sealedServer(undefined, () => jsonResponse(201, sandboxBody(c.reply() ? { confidential: c.reply() } : {})));
+    const create = sdk.create({ image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: ENV_KEY } });
+    if (c.want === undefined) {
+      assert.deepEqual((await create).confidential, { profile: "sealed", sealedEnv: true }, c.name);
+      assert.ok(!seen.some((r) => r.method === "DELETE"), c.name);
+      continue;
+    }
+    await assert.rejects(create, (err: unknown) => {
+      assert.ok(err instanceof MicroVMConfidentialUnsupportedError, c.name);
+      assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
+      assert.match((err as Error).message, c.want);
+      assertNoCanary(err);
+      return true;
+    });
+    assert.deepEqual(`${seen.at(-1)?.method} ${seen.at(-1)?.path}`, "DELETE /v1/sandboxes/sb-conf", c.name);
+  }
 });

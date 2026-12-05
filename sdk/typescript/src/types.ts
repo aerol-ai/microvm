@@ -405,8 +405,9 @@ export interface CreateOptions {
    * memory (an AWS Nitro node in confidential mode), or fail the create with
    * {@link MicroVMConfidentialUnavailableError}. The runtime becomes
    * `"firecracker-nitro"`, the image must be named by its digest
-   * (`repo@sha256:...`), and plain `env` is refused. Before the first such
-   * create the SDK checks that the server knows this option.
+   * (`repo@sha256:...`), and plain `env` is refused: pass the env as
+   * `confidential.env`, which the SDK seals. Before the first such create
+   * the SDK checks that the server knows this option.
    */
   confidential?: ConfidentialOptions;
 }
@@ -415,9 +416,34 @@ export interface CreateOptions {
 export interface ConfidentialOptions {
   /**
    * The profile the guest must run: `"sealed"` or `"open"`. Leave it out
-   * to take any. A node runs one profile, set by its operator.
+   * to take any. A node runs one profile, set by its operator. A create
+   * with `env` needs `"sealed"` (left out, it becomes `"sealed"`).
    */
   profile?: ConfidentialProfile;
+  /**
+   * The sandbox's env, sealed. The SDK seals it in this process to your
+   * env key (`envKey`), and only the sandbox's measured guest can open it:
+   * the guest needs KMS to open it, and your key's policy names that guest.
+   * No AerolVM server or host sees the values; the create carries only the
+   * sealed box (`confidential.sealed_env`). It needs `envKey`, the
+   * `"sealed"` profile and an image named by its digest; plain `env` on
+   * the same create is refused.
+   *
+   * Each create call seals anew (a new one-time key and nonce), so a
+   * second create call with your own `idempotencyKey` gets
+   * `idempotency_key_reused`: get the sandbox instead. The SDK's own
+   * retries of one call resend the same sealed bytes.
+   */
+  env?: Record<string, string>;
+  /**
+   * Your env key's public key: the KMS key (ECC_NIST_P256, key usage
+   * KEY_AGREEMENT) the guest opens the env with. Pass what
+   * `aws kms get-public-key --key-id <key> --query PublicKey --output text`
+   * prints (base64), a PEM `PUBLIC KEY` block, or the DER bytes. Needed
+   * with `env`. The SDK seals only to this key and checks that the server
+   * names the same one, so a server cannot swap in a key it holds.
+   */
+  envKey?: string | Uint8Array;
 }
 
 /**
@@ -431,6 +457,13 @@ export type ConfidentialProfile = "sealed" | "open";
 export interface SandboxConfidential {
   /** The profile its guest runs. */
   profile: string;
+  /** True when the create gave the guest a sealed env (`confidential.env`). */
+  sealedEnv?: boolean;
+  /**
+   * The sealed env's digest, `sha256:<hex>`, which the guest measures. The
+   * server keeps the digest, never the env.
+   */
+  envDigest?: string;
 }
 
 /** The answer of `microvm.confidentialInfo()`. */
@@ -439,6 +472,26 @@ export interface ConfidentialInfo {
   available: boolean;
   /** The profiles a create can ask for now, sorted. Empty when none. */
   profiles: string[];
+  /**
+   * The env key a create's `confidential.env` is sealed to. Absent when no
+   * node that takes creates opens a sealed env now.
+   */
+  envKey?: ConfidentialEnvKey;
+  /**
+   * The caller's owner as a confidential guest measures it; a sealed env
+   * is sealed for it. "" for an operator.
+   */
+  owner: string;
+}
+
+/** The customer's env key, as `confidentialInfo()` names it. */
+export interface ConfidentialEnvKey {
+  /** The KMS key's ARN. */
+  keyArn: string;
+  /** Its public key: a P-256 SubjectPublicKeyInfo in DER, base64 as on the wire. */
+  publicKey: string;
+  /** The sealed-env format the server takes, `"aerolvm-envbox/1"`. */
+  alg: string;
 }
 
 /**

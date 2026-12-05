@@ -1,0 +1,48 @@
+{
+  "comment": "Boxes made by sdk/typescript's create path against a fake server (src/internal/envbox.test.ts). pkg/envbox TestSDKBoxes and cmd/aerolvm-guest-init TestEnvBoxSDKBoxes open them. Rewrite: ENVBOX_WRITE_SDK_BOXES=1 npm test, in sdk/typescript.",
+  "sdk": "typescript",
+  "creates": [
+    {
+      "name": "the image's own command, a team's sandbox, the env key as base64 DER",
+      "owner": "team:acme",
+      "key_arn": "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+      "env": {
+        "API_TOKEN": "canary-sdk-typescript",
+        "MODE": "prod"
+      },
+      "request": {
+        "image": "registry.example.com/team/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac",
+        "runtime": "firecracker-nitro",
+        "confidential": {
+          "profile": "sealed",
+          "sealed_env": "YWVyb2x2bS1lbnZib3gvMQAAAEthcm46YXdzOmttczp1cy1lYXN0LTE6MTExMTIyMjIzMzMzOmtleS8wYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAAAABbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEBWSK4XeUjgdQcIk/am6JKoo5sYLltam2X64dXiWBD3F4PvfqAHTG1nX8h5w5BLA85yVd2vid+4u88URiXlwncwAAAEdzaGEyNTY6MDM2ZjdlOGQ1MDU3NzY0ZDkyMzJhNTNiMDAxNGQ3NjYwNzZlYjllY2I4MTg5ZDYyNjc5MTIxYjQzYjU3ZjJhYwAAAAZzZWFsZWQAAAAJdGVhbTphY21lAAAABWltYWdlEU5QP4MkMxln2VfAXFCUVzxcHLjaYqHWz46Ujeykz3opoocDGjjcfDVCwo7ZiuiVf9cIW2XEb9mFowJXhArXy9g3l97XVUBNWjbBHbUdgQ=="
+        }
+      }
+    },
+    {
+      "name": "a container_command, an operator's sandbox, the env key as PEM",
+      "owner": "",
+      "key_arn": "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+      "env": {
+        "DB_URL": "postgres://u:p@db/x?a=1&b=<2>",
+        "MULTI": "line one\nline\ttwo \"quoted\" back\\slash",
+        "UNICODE": "café ☃ 😀",
+        "SEP": "a b",
+        "EMPTY": ""
+      },
+      "request": {
+        "image": "registry.example.com/team/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac",
+        "container_command": [
+          "/http-echo",
+          "-text=awake",
+          "-listen=:8080"
+        ],
+        "runtime": "firecracker-nitro",
+        "confidential": {
+          "profile": "sealed",
+          "sealed_env": "YWVyb2x2bS1lbnZib3gvMQAAAEthcm46YXdzOmttczp1cy1lYXN0LTE6MTExMTIyMjIzMzMzOmtleS8wYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAAAABbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEddgFPZ1JJc8oZTe3GssS/87x0VL9fnEtYv0ATrW5BX2cHgxfjDDvgGLCLa2XEJtA3yrwq0uVOGNqMsZRXZypdAAAAEdzaGEyNTY6MDM2ZjdlOGQ1MDU3NzY0ZDkyMzJhNTNiMDAxNGQ3NjYwNzZlYjllY2I4MTg5ZDYyNjc5MTIxYjQzYjU3ZjJhYwAAAAZzZWFsZWQAAAAAAAAAR3NoYTI1NjphMmRjZjVjMTA5YWRlZjRjNDkxMWM0ZTJiNDE4NGQzMTM5YjI0ZDVmMDM0ZGIzZWZiY2U2M2MyNTJkODhkMDViEL8o+v9pFTGf2QQoAUWiQD96s4HeYckL9w6SEMtsDIZHbZ99XGLRBISuLhZU/Vf005M9ZQmWMPXDBz3TrVwhVju0yMqCYEann4qcL1hka2hFFwHQcTa7dbCS8kH2TmVb47Kv6lWlJs+WtEgT15dkVPrKom/1IrTP7ji7F4TxqoqWQCDy4gpIrr8vVrkdA37mA6WolqknrMJw5IWm29ipRs6tcUR5nVgSBLLnPN0GLIeRrw=="
+        }
+      }
+    }
+  ]
+}

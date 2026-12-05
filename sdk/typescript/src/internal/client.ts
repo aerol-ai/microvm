@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { gzipSync } from "node:zlib";
 
 import { tarArchive, type TarEntry } from "./tar.js";
+import { ENVBOX_VERSION, commandText, encodeEnv, envDigest, envKeyDER, imageDigest, sealEnv } from "./envbox.js";
 import {
   ExecutionValue,
   FEATURE_CODE_INTERPRETER,
@@ -22,10 +23,12 @@ import {
 } from "./api/v1/paths.js";
 import {
   MicroVMApiError,
+  MicroVMConfidentialUnavailableError,
   MicroVMConfidentialUnsupportedError,
   MicroVMConflictError,
   MicroVMFileTooLargeError,
   MicroVMNotFoundError,
+  MicroVMSealedEnvError,
   MicroVMUnsupportedFeatureError,
   apiErrorFor,
 } from "../errors.js";
@@ -524,7 +527,7 @@ interface ApiSandbox {
   module_digest?: string;
   tenant_id?: string;
   identity?: ApiSandboxIdentity;
-  confidential?: { profile: string };
+  confidential?: { profile: string; sealed_env?: boolean; env_digest?: string };
 }
 
 interface ApiSandboxIdentity {
@@ -1120,22 +1123,35 @@ export class APIClient {
 
   async create(options: CreateOptions): Promise<SandboxResource> {
     checkConfidentialOption(options);
-    if (options.confidential) {
-      options = await this.prepareConfidentialCreate(options);
+    // Every local refusal of a sealed env comes before any request.
+    const sealing = checkSealedEnv(options);
+    try {
+      let target: SealTarget | undefined;
+      if (options.confidential) {
+        ({ options, target } = await this.prepareConfidentialCreate(options, sealing));
+      }
+      const resolved = await this.resolveImage(options);
+      // Sealed once per call, outside the retry loop: each automatic retry
+      // resends these bytes under the same Idempotency-Key. A second seal
+      // makes other bytes (a new one-time key and nonce), which the key
+      // would refuse.
+      const box = sealing ? sealForCreate(sealing, target, resolved) : undefined;
+      // One key per call, sent unchanged on each of its automatic retries: a
+      // create retried after a timeout gets back the sandbox the first attempt
+      // made instead of making a second one.
+      const key = options.idempotencyKey?.trim() || newIdempotencyKey();
+      const response = await this.doJSON<ApiCreateSandboxResponse>("POST", this.versioned("/sandboxes"), toApiCreateOptions(resolved, box), {
+        headers: { [IDEMPOTENCY_KEY_HEADER]: key },
+      });
+      const sandbox = fromApiCreateSandboxResponse(response);
+      if (options.confidential) {
+        await this.checkConfidentialSandbox(options.confidential, sandbox, box);
+      }
+      return new SandboxResource(this, sandbox);
+    } finally {
+      // Best effort: the env's plain bytes do not outlive the call.
+      sealing?.plain.fill(0);
     }
-    const resolved = await this.resolveImage(options);
-    // One key per call, sent unchanged on each of its automatic retries: a
-    // create retried after a timeout gets back the sandbox the first attempt
-    // made instead of making a second one.
-    const key = options.idempotencyKey?.trim() || newIdempotencyKey();
-    const response = await this.doJSON<ApiCreateSandboxResponse>("POST", this.versioned("/sandboxes"), toApiCreateOptions(resolved), {
-      headers: { [IDEMPOTENCY_KEY_HEADER]: key },
-    });
-    const sandbox = fromApiCreateSandboxResponse(response);
-    if (options.confidential) {
-      await this.checkConfidentialSandbox(options.confidential, sandbox);
-    }
-    return new SandboxResource(this, sandbox);
   }
 
   /**
@@ -1283,8 +1299,9 @@ export class APIClient {
       throw new Error(`options name "${given}" differs from "${wanted}"`);
     }
     // Before the lookup, so a bad value fails the same way whether or not
-    // the name exists.
+    // the name exists. create runs the sealed-env checks again and seals.
     checkConfidentialOption(options);
+    checkSealedEnv(options)?.plain.fill(0);
     const existing = await this.getByName(wanted);
     if (existing !== null) {
       return { sandbox: existing, created: false };
@@ -2409,8 +2426,14 @@ export class APIClient {
    * safe. It names no node.
    */
   async confidentialInfo(): Promise<ConfidentialInfo> {
-    const response = await this.doJSON<{ available?: boolean; profiles?: string[] | null } | null>("GET", this.versioned("/confidential"));
-    return { available: response?.available === true, profiles: [...(response?.profiles ?? [])] };
+    const response = await this.doJSON<ApiConfidentialInfo | null>("GET", this.versioned("/confidential"));
+    const key = response?.env_key;
+    return {
+      available: response?.available === true,
+      profiles: [...(response?.profiles ?? [])],
+      ...(key ? { envKey: { keyArn: key.key_arn ?? "", publicKey: key.public_key ?? "", alg: key.alg ?? "" } } : {}),
+      owner: typeof response?.owner === "string" ? response.owner : "",
+    };
   }
 
   /**
@@ -2421,19 +2444,29 @@ export class APIClient {
    * runtime when the caller did not, so a node that drops the option still
    * gets a create it can only run on firecracker-nitro. Returns a copy; the
    * caller's options are not changed.
+   *
+   * A create that seals an env asks every time, and gets back the key ARN
+   * and the owner to seal for: the owner depends on the credential, and
+   * the operator can change the env key.
    */
-  private async prepareConfidentialCreate(options: CreateOptions): Promise<CreateOptions> {
+  private async prepareConfidentialCreate(
+    options: CreateOptions,
+    sealing: SealedEnvPlan | undefined,
+  ): Promise<{ options: CreateOptions; target?: SealTarget }> {
     const root = this.root ?? this;
-    if (!root.confidentialSupported) {
+    let target: SealTarget | undefined;
+    if (sealing || !root.confidentialSupported) {
+      let info: ConfidentialInfo;
       try {
-        await this.confidentialInfo();
+        info = await this.confidentialInfo();
       } catch (err) {
         if (err instanceof MicroVMNotFoundError) throw new MicroVMConfidentialUnsupportedError();
         throw err;
       }
       root.confidentialSupported = true;
+      if (sealing) target = sealTarget(info, sealing.envKey);
     }
-    return options.runtime ? options : { ...options, runtime: "firecracker-nitro" };
+    return { options: options.runtime ? options : { ...options, runtime: "firecracker-nitro" }, target };
   }
 
   /**
@@ -2444,14 +2477,24 @@ export class APIClient {
    * with another profile than the one asked for. Then the sandbox is
    * deleted (best effort) and a {@link MicroVMConfidentialUnsupportedError}
    * names it, with the delete's error as `cause` when the delete failed.
+   *
+   * With `box` (the create sealed an env) the sandbox must also say it got
+   * a sealed env, and the digest it names, if any, must be this box's: a
+   * node that dropped or swapped the box would boot the guest without the
+   * caller's env.
    */
-  private async checkConfidentialSandbox(asked: ConfidentialOptions, sandbox: Sandbox): Promise<void> {
-    const want = (asked.profile ?? "").trim().toLowerCase();
+  private async checkConfidentialSandbox(asked: ConfidentialOptions, sandbox: Sandbox, box?: Uint8Array): Promise<void> {
+    // A sealed create asks for the sealed profile on the wire.
+    const want = box ? "sealed" : (asked.profile ?? "").trim().toLowerCase();
     let reason: string;
     if (!sandbox.confidential) {
       reason = "came back without confidential";
     } else if (want && sandbox.confidential.profile.trim().toLowerCase() !== want) {
       reason = `came back with profile "${sandbox.confidential.profile}", not "${want}"`;
+    } else if (box && sandbox.confidential.sealedEnv !== true) {
+      reason = "came back without its sealed env";
+    } else if (box && sandbox.confidential.envDigest && sandbox.confidential.envDigest !== envDigest(box)) {
+      reason = "came back with another sealed env";
     } else {
       return;
     }
@@ -3035,7 +3078,9 @@ export class SandboxResource implements Sandbox {
   }
 }
 
-function toApiCreateOptions(options: CreateOptions): Record<string, unknown> {
+// sealedEnv is the box a confidential create sealed its env into; with it
+// no plain env goes on the wire.
+function toApiCreateOptions(options: CreateOptions, sealedEnv?: Uint8Array): Record<string, unknown> {
   return {
     name: options.name,
     tags: options.tags,
@@ -3043,7 +3088,7 @@ function toApiCreateOptions(options: CreateOptions): Record<string, unknown> {
     cpu: options.cpu,
     memory_mb: options.memoryMB,
     disk_gb: options.diskGB,
-    env: options.env,
+    env: sealedEnv ? undefined : options.env,
     os_user: options.osUser,
     network_block_all: options.networkBlockAll,
     network_allow_out: options.networkAllowOut,
@@ -3070,8 +3115,15 @@ function toApiCreateOptions(options: CreateOptions): Record<string, unknown> {
     gpus: options.gpus ? toApiGPUOptions(options.gpus) : undefined,
     template_id: options.templateId,
     identity: options.identity ? toApiIdentity(options.identity) : undefined,
-    confidential: options.confidential ? { profile: options.confidential.profile } : undefined,
+    confidential: options.confidential ? toApiConfidential(options.confidential, sealedEnv) : undefined,
   };
+}
+
+// Only the profile and the sealed box go on the wire: never
+// confidential.env or confidential.envKey.
+function toApiConfidential(options: ConfidentialOptions, sealedEnv: Uint8Array | undefined): Record<string, unknown> {
+  if (sealedEnv) return { profile: "sealed", sealed_env: Buffer.from(sealedEnv).toString("base64") };
+  return { profile: options.profile };
 }
 
 function toApiGPUOptions(gpus: GPUOptions): Record<string, unknown> {
@@ -3192,7 +3244,16 @@ function fromApiSandbox(sandbox: ApiSandbox): Sandbox {
     moduleDigest: sandbox.module_digest,
     tenantId: sandbox.tenant_id,
     identity: fromApiSandboxIdentity(sandbox.identity),
-    confidential: sandbox.confidential ? { profile: sandbox.confidential.profile } : undefined,
+    confidential: sandbox.confidential ? fromApiSandboxConfidential(sandbox.confidential) : undefined,
+  };
+}
+
+// sealedEnv and envDigest are left out when the server leaves them out.
+function fromApiSandboxConfidential(confidential: NonNullable<ApiSandbox["confidential"]>): SandboxConfidential {
+  return {
+    profile: confidential.profile,
+    ...(confidential.sealed_env === true ? { sealedEnv: true } : {}),
+    ...(confidential.env_digest ? { envDigest: confidential.env_digest } : {}),
   };
 }
 
@@ -3228,6 +3289,123 @@ function checkConfidentialOption(options: CreateOptions): void {
       `confidential must be an object, such as {} for any profile or { profile: "sealed" }; got ${Array.isArray(value) ? "array" : typeof value}`,
     );
   }
+}
+
+/** The body of GET /v1/confidential. */
+interface ApiConfidentialInfo {
+  available?: boolean;
+  profiles?: string[] | null;
+  env_key?: { key_arn?: string; public_key?: string; alg?: string } | null;
+  owner?: string;
+}
+
+/** A sealed env that passed the local checks, ready to seal. */
+interface SealedEnvPlan {
+  /**
+   * The env's sealed form, made at check time, so a change to the caller's
+   * object while the create waits on the server cannot skip the checks.
+   */
+  plain: Buffer;
+  /** The caller's env key, in canonical DER. */
+  envKey: Buffer;
+}
+
+/** What GET /v1/confidential says to seal for. */
+interface SealTarget {
+  keyArn: string;
+  owner: string;
+}
+
+const IMAGE_NOT_BY_DIGEST = "the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it";
+
+/**
+ * The local checks of `confidential.env` and `confidential.envKey`, run
+ * before any request. Returns undefined when the create seals no env: a
+ * confidential create without `env` sends plain `env` as before, which the
+ * server refuses. No error text quotes a name or a value of the env.
+ */
+function checkSealedEnv(options: CreateOptions): SealedEnvPlan | undefined {
+  const confidential = options.confidential;
+  if (!confidential) return undefined;
+  const env: unknown = confidential.env;
+  const envKey: unknown = confidential.envKey;
+  const hasEnv = env !== undefined && env !== null;
+  const hasKey = envKey !== undefined && envKey !== null;
+  if (!hasEnv && !hasKey) return undefined;
+  if (!hasKey) {
+    throw new MicroVMSealedEnvError("confidential.env needs confidential.envKey: the env key's public key, as aws kms get-public-key prints it");
+  }
+  if (!hasEnv) throw new MicroVMSealedEnvError("confidential.envKey without confidential.env: there is no env to seal");
+  if (typeof env !== "object" || Array.isArray(env)) {
+    throw new MicroVMSealedEnvError("confidential.env must be an object of names to string values");
+  }
+  const plain = encodeEnv(env as Record<string, string>);
+  try {
+    if (options.env && Object.keys(options.env).length > 0) {
+      throw new MicroVMSealedEnvError(
+        "plain env on a confidential create would reach the host in the clear; put it in confidential.env, which the SDK seals",
+      );
+    }
+    const profile = (confidential.profile ?? "").trim().toLowerCase();
+    if (profile !== "" && profile !== "sealed") {
+      throw new MicroVMSealedEnvError(
+        'a sealed env needs the "sealed" profile: with "open" the host can run commands in the guest and read the program\'s env',
+      );
+    }
+    if (typeof envKey !== "string" && !(envKey instanceof Uint8Array)) {
+      throw new MicroVMSealedEnvError("confidential.envKey must be a string or a Uint8Array");
+    }
+    const der = envKeyDER(envKey);
+    // A fluent Image is built first and checked in sealForCreate.
+    if (typeof options.image === "string" && imageDigest(options.image) === "") {
+      throw new MicroVMSealedEnvError(IMAGE_NOT_BY_DIGEST);
+    }
+    return { plain, envKey: der };
+  } catch (err) {
+    plain.fill(0);
+    throw err;
+  }
+}
+
+/**
+ * Checks the env key the server names against the caller's. The caller's
+ * key is the pin: the SDK never seals to a key it only got from the
+ * server, since a server that named a key it holds could open the env.
+ */
+function sealTarget(info: ConfidentialInfo, envKey: Buffer): SealTarget {
+  const key = info.envKey;
+  if (!key) {
+    throw new MicroVMConfidentialUnavailableError(409, "no node opens a sealed env now: GET /v1/confidential names no env key", {
+      code: "confidential_unavailable",
+    });
+  }
+  if (key.alg !== ENVBOX_VERSION) {
+    throw new MicroVMSealedEnvError(`the server's env key is for ${key.alg}; this SDK seals ${ENVBOX_VERSION} only: upgrade the SDK`);
+  }
+  if (!Buffer.from(key.publicKey, "base64").equals(envKey)) {
+    throw new MicroVMSealedEnvError(
+      `the server's env key (${key.keyArn}) is not the key in confidential.envKey: seal with the public key of the key the server names, or fix the server's settings`,
+    );
+  }
+  return { keyArn: key.keyArn, owner: info.owner };
+}
+
+/**
+ * Seals the env for this create: the header binds the box to the key, the
+ * image's digest, the sealed profile, the owner and the command, which the
+ * guest checks against what it measured before it opens the box.
+ */
+function sealForCreate(plan: SealedEnvPlan, target: SealTarget | undefined, options: CreateOptions & { image: string }): Buffer {
+  // Never reached: a create that seals always asks the server first. A
+  // create must not go out without the env it was given.
+  if (!target) throw new Error("sealed env: the server was not asked for the env key");
+  const image = imageDigest(options.image);
+  if (image === "") throw new MicroVMSealedEnvError(IMAGE_NOT_BY_DIGEST);
+  return sealEnv(
+    plan.envKey,
+    { keyArn: target.keyArn, image, profile: "sealed", owner: target.owner, command: commandText(options.containerCommand) },
+    plan.plain,
+  );
 }
 
 function fromApiCreateSandboxResponse(response: ApiCreateSandboxResponse): Sandbox {
