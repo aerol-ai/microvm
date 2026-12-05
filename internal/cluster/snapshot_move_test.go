@@ -275,7 +275,7 @@ func TestSnapshotMoveStopsWhenTheHandoffIsRefused(t *testing.T) {
 	}
 	p.IncarnationID = "inc-stale"
 	self, _ := c.gossip.lookupMember(c.nodeID)
-	pk, err := c.pickMove(evacuee{p: p, kind: evacuateSnapshot}, self)
+	pk, err := c.pickMove(evacuee{p: p, kind: evacuateSnapshot}, self, nil)
 	if err != nil {
 		t.Fatalf("pick = %v", err)
 	}
@@ -1165,6 +1165,22 @@ func kmsMoveFleet(t *testing.T, name string) (c *Cluster, source *fakeSnapshotMo
 	return c, source, setWorker, cleanup
 }
 
+// withKeyedDockerWorker reports wkr-b's KMS fingerprint (setWorker of
+// kmsMoveFleet), beside wkr-c with the source's key but Docker only: the
+// restorers count wkr-c for a KMS sandbox, so it is movable, but wkr-c
+// cannot take it.
+func withKeyedDockerWorker(t *testing.T, c *Cluster, setWorker func(kms string), kms string) {
+	t.Helper()
+	setWorker(kms)
+	self, _ := c.gossip.lookupMember(c.nodeID)
+	b, _ := c.gossip.lookupMember("wkr-b")
+	wc := b
+	wc.NodeID, wc.APIURL = "wkr-c", "http://wkr-c"
+	wc.Capacity.SupportedRuntimes = []string{models.RuntimeDocker}
+	wc.Capacity.ConfidentialKMS = testKMSA
+	seedGossipView(t, c, []Member{self, b, wc})
+}
+
 // A KMS sandbox never goes toward a worker whose start would refuse its
 // disk key: with only a worker of another key, or one that reports none
 // (an older build), the pass releases nothing for it, so it keeps
@@ -1258,18 +1274,7 @@ func TestEvacuateNodeNeverReleasesAKMSSandboxTowardTheOnlyWorkerWithRoom(t *test
 	c.moves.peers["wkr-c"] = keyed
 	other := c.moves.peers["wkr-b"].(*fakeSnapshotMoves)
 	c.moves.mu.Unlock()
-	// setWorkers reports wkr-b's fingerprint, beside wkr-c with the
-	// source's key but Docker only.
-	setWorkers := func(kms string) {
-		setWorker(kms)
-		self, _ := c.gossip.lookupMember(c.nodeID)
-		b, _ := c.gossip.lookupMember("wkr-b")
-		wc := b
-		wc.NodeID, wc.APIURL = "wkr-c", "http://wkr-c"
-		wc.Capacity.SupportedRuntimes = []string{models.RuntimeDocker}
-		wc.Capacity.ConfidentialKMS = testKMSA
-		seedGossipView(t, c, []Member{self, b, wc})
-	}
+	setWorkers := func(kms string) { withKeyedDockerWorker(t, c, setWorker, kms) }
 	const otherKeys = "only workers with another KMS key or issuer than the source can take it now"
 	counter := func(key string) int64 {
 		if v, ok := decommissionMoves.Get(key).(*expvar.Int); ok {
@@ -1292,7 +1297,9 @@ func TestEvacuateNodeNeverReleasesAKMSSandboxTowardTheOnlyWorkerWithRoom(t *test
 	}{
 		{"another key", testKMSB, false, "not moved: " + otherKeys, "sb-plain", 0, 0, 1, 0},
 		{"another key, the next pass", testKMSB, false, "not moved: " + otherKeys, "", 0, 0, 1, 0},
-		{"an older build", "", false, ErrNoReassignTarget.Error(), "", 0, 1, 0, 0},
+		// No worker can take it, and none reports another key (wkr-b
+		// reports none): no target, said as not moved, counted as failed.
+		{"an older build", "", false, "not moved: no worker can take it now", "", 0, 1, 0, 0},
 		{"another key, at the deadline", testKMSB, true, "not moved: its move past the deadline failed: " + otherKeys, "", 1, 1, 0, 1},
 	} {
 		setWorkers(tc.kms)

@@ -36,6 +36,12 @@ const (
 	// overCapCloseSlots bounds concurrent over-cap alert writes per node, so a
 	// flood of over-cap connections can't itself exhaust the gateway (F2).
 	overCapCloseSlots = 64
+	// refuseDrainSlots and refuseDrainTime bound refuseUnread's drain. It
+	// runs before the connection caps, so they do not count it: without its
+	// own bound, every refused connection would hold a goroutine, a buffer
+	// and a descriptor for as long as its client kept it open.
+	refuseDrainSlots = 64
+	refuseDrainTime  = time.Second
 )
 
 // Denial reasons (audit and explainable denials, CEO D4/D10).
@@ -138,7 +144,9 @@ type Proxy struct {
 	cfg     Config
 	limit   *netsplice.Limiter
 	overCap chan struct{}
-	log     *slog.Logger
+	// refuseDrain holds refuseUnread's drain slots (refuseDrainSlots).
+	refuseDrain chan struct{}
+	log         *slog.Logger
 
 	mu      sync.Mutex
 	active  int
@@ -207,8 +215,9 @@ func New(src Sources, observe Observer, cfg Config) *Proxy {
 	perKey, global := cfg.MaxConnsPerSandbox, cfg.MaxConns
 	return &Proxy{
 		src: src, observe: observe, cfg: cfg, log: cfg.Logger,
-		limit:   netsplice.NewLimiter(func() int { return perKey }, func() int { return global }),
-		overCap: make(chan struct{}, overCapCloseSlots),
+		limit:       netsplice.NewLimiter(func() int { return perKey }, func() int { return global }),
+		overCap:     make(chan struct{}, overCapCloseSlots),
+		refuseDrain: make(chan struct{}, refuseDrainSlots),
 	}
 }
 
