@@ -1,0 +1,60 @@
+{
+  "comment": "Boxes made by sdk/go's create path (SealEnv, then Create) against a fake server (sdk/go/internal/apiclient sealed_env_test.go). pkg/envbox TestSDKBoxes and cmd/aerolvm-guest-init TestEnvBoxSDKBoxes open them. Rewrite: ENVBOX_WRITE_SDK_BOXES=1 go test -run TestSealEnvSDKBoxes ./sdk/go/internal/apiclient/",
+  "creates": [
+    {
+      "name": "the image's own command, a team's sandbox, the env key as base64 DER",
+      "owner": "team:acme",
+      "key_arn": "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+      "env": {
+        "API_TOKEN": "canary-sdk-go",
+        "MODE": "prod"
+      },
+      "request": {
+        "image": "registry.example.com/team/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac",
+        "cpu": 0,
+        "memory_mb": 0,
+        "disk_gb": 0,
+        "env": null,
+        "os_user": "",
+        "network_block_all": false,
+        "runtime": "firecracker-nitro",
+        "confidential": {
+          "profile": "sealed",
+          "sealed_env": "YWVyb2x2bS1lbnZib3gvMQAAAEthcm46YXdzOmttczp1cy1lYXN0LTE6MTExMTIyMjIzMzMzOmtleS8wYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAAAABbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbXCj4/edYj6DgS0dWDDSAQQCpsg2VRIB8zQgVvpMwVosSG97zU4FprJ2LIZgeUEZ6k0OUjcQF2Dm+/Z80LU6wQAAAEdzaGEyNTY6MDM2ZjdlOGQ1MDU3NzY0ZDkyMzJhNTNiMDAxNGQ3NjYwNzZlYjllY2I4MTg5ZDYyNjc5MTIxYjQzYjU3ZjJhYwAAAAZzZWFsZWQAAAAJdGVhbTphY21lAAAABWltYWdlbvSv/bZAVhvPKfCwIrxNWpitvW+abO4NzQBwQbbwKrGmV1p3UTppckkNqHCklCtA82FXjdpXDNoJDqA7O3vEjM6MwCFQ080="
+        }
+      }
+    },
+    {
+      "name": "a container_command, an operator's sandbox, the env key as PEM",
+      "owner": "",
+      "key_arn": "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+      "env": {
+        "DB_URL": "postgres://u:p@db/x?a=1&b=<2>",
+        "EMPTY": "",
+        "MULTI": "line one\nline\ttwo \"quoted\" back\\slash",
+        "SEP": "a\u2028b",
+        "UNICODE": "café ☃ 😀"
+      },
+      "request": {
+        "image": "registry.example.com/team/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac",
+        "cpu": 0,
+        "memory_mb": 0,
+        "disk_gb": 0,
+        "env": null,
+        "os_user": "",
+        "network_block_all": false,
+        "container_command": [
+          "/http-echo",
+          "-text=awake",
+          "-listen=:8080"
+        ],
+        "runtime": "firecracker-nitro",
+        "confidential": {
+          "profile": "sealed",
+          "sealed_env": "YWVyb2x2bS1lbnZib3gvMQAAAEthcm46YXdzOmttczp1cy1lYXN0LTE6MTExMTIyMjIzMzMzOmtleS8wYjFjMmQzZS00ZjUwLTYxNzItODM5NC1hNWI2YzdkOGU5ZjAAAABbMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECWaKcWD+h1P19xRvPwdTgfb6FxpVsBCYqsaPIAVQ7/VOH483FX0VqXWIwAR9lA9jRgjuPECZN0qheDDG5u1I4AAAAEdzaGEyNTY6MDM2ZjdlOGQ1MDU3NzY0ZDkyMzJhNTNiMDAxNGQ3NjYwNzZlYjllY2I4MTg5ZDYyNjc5MTIxYjQzYjU3ZjJhYwAAAAZzZWFsZWQAAAAAAAAAR3NoYTI1NjphMmRjZjVjMTA5YWRlZjRjNDkxMWM0ZTJiNDE4NGQzMTM5YjI0ZDVmMDM0ZGIzZWZiY2U2M2MyNTJkODhkMDViuch0dSz6IVzqDP1gkOfap1ee9puIc/3L4d9Ji3Xt2kIYgytxc97u1z6ve6ePkcs7ssi42PGRcik8pSzfsWF8uhWeJzSfuOxhaYQ8irWHvEGv0niIZ5XfhcxXeuaqNV79aXGmif6bf6RF8iotZ+aOnCqMjbh37+/uw529+NfuYjDe2kj8Y+NafO8mvK0uEYNYqhmWIc59WtQVWM7AzmKify4OIk3o4xZegbIoahPvI/ygeA=="
+        }
+      }
+    }
+  ],
+  "sdk": "go"
+}

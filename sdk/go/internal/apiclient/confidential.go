@@ -67,7 +67,8 @@ func (c *Client) prepareConfidentialCreate(ctx context.Context, opts *CreateOpti
 // a load balancer, the check above can reach an upgraded server while the
 // create reaches an older one that drops the field and makes an ordinary
 // sandbox. Only the client can see that: the sandbox comes back without
-// Confidential, or with another profile than the one asked for. Then the
+// Confidential, with another profile than the one asked for, or without
+// the sealed env the create sent (or with another one). Then the
 // sandbox is deleted (best effort) and the create fails with
 // ErrConfidentialUnsupported. The error names the sandbox, and says so when
 // the delete failed, so the caller can delete it.
@@ -83,7 +84,9 @@ func (c *Client) checkConfidentialSandbox(ctx context.Context, asked *models.Con
 	case want != "" && strings.ToLower(strings.TrimSpace(sb.Confidential.Profile)) != want:
 		reason = fmt.Sprintf("came back with profile %q, not %q", sb.Confidential.Profile, want)
 	default:
-		return nil
+		if reason = checkSealedEnvSandbox(asked, sb.Confidential); reason == "" {
+			return nil
+		}
 	}
 	err := fmt.Errorf("%w: sandbox %s %s: a server or node on the way does not know the option", ErrConfidentialUnsupported, sb.ID, reason)
 	// A 404 means it is gone already, which is what the delete is for.
