@@ -229,6 +229,51 @@ func TestSealOpen(t *testing.T) {
 	}
 }
 
+// TestSealKeyIsNewEachTime: each Seal of one env, one header and one env
+// key has a one-time key, an AES key, a nonce and a ciphertext no other
+// seal has, so no AES key encrypts twice (the reason for the #nosec G407 in
+// Seal).
+func TestSealKeyIsNewEachTime(t *testing.T) {
+	k, pub := newEnvKey(t)
+	env := map[string]string{"API_TOKEN": "canary-envbox-fresh-key"}
+	const seals = 64
+	seen := map[string]map[string]bool{"one-time key": {}, "AES key": {}, "nonce": {}, "ciphertext": {}}
+	for range seals {
+		box, err := Seal(rand.Reader, pub, testHeader(), env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := ParseHeader(box)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := h.Encode()
+		if !bytes.HasPrefix(box, header) {
+			t.Fatal("the box does not start with its header")
+		}
+		key, err := Key(secretFor(t, k, box), header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rest := box[len(header):]
+		for name, v := range map[string][]byte{"one-time key": h.EphemeralKey, "AES key": key,
+			"nonce": rest[:NonceSize], "ciphertext": rest[NonceSize:]} {
+			if seen[name][string(v)] {
+				t.Fatalf("two seals share a %s", name)
+			}
+			seen[name][string(v)] = true
+		}
+		if _, got, err := Open(box, secretFor(t, k, box)); err != nil || !maps.Equal(got, env) {
+			t.Fatalf("Open = %v, %v", got, err)
+		}
+	}
+	for name, s := range seen {
+		if len(s) != seals {
+			t.Errorf("%d different %ss in %d seals", len(s), name, seals)
+		}
+	}
+}
+
 func TestSealRefuses(t *testing.T) {
 	_, pub := newEnvKey(t)
 	p384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)

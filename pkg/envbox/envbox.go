@@ -254,7 +254,14 @@ func Seal(rand io.Reader, envKey []byte, h Header, env map[string]string) ([]byt
 	if _, err := io.ReadFull(rand, nonce); err != nil {
 		return nil, err
 	}
-	return seal(eph, nonce, pub, h, plain)
+	// The AES key encrypts this one box only, as in HPKE's single-shot
+	// base mode (RFC 9180 §6.1) or age's X25519 stanza: eph is made just
+	// above, on every call (a header that names a one-time key is refused),
+	// the key is HKDF over ECDH(eph, envKey) with the header (eph's public
+	// key in it) as info, and seal calls gcm.Seal once. A retried create
+	// sends the same box; it does not seal again. The nonce is random too.
+	// TestSealKeyIsNewEachTime checks it.
+	return seal(eph, nonce, pub, h, plain) // #nosec G407 -- a random nonce, under a key made for this one box
 }
 
 // seal is Seal with the one-time key and the nonce given: the vectors'
