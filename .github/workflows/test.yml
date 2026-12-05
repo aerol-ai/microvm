@@ -137,14 +137,24 @@ jobs:
               # which compare the chart's copies of setup alerts.
               - 'setup/**'
               - 'charts/aerolvm/monitoring/**'
+            # Each SDK's tests also read the sealed env vectors
+            # (pkg/envbox/testdata, pkg/confidential/testdata), so a change
+            # there re-runs all five. go_main's pkg/** runs the Go side,
+            # which opens every SDK's boxes (pkg/envbox TestSDKBoxes).
             go_sdk:
               - 'sdk/go/**'
               - 'go.mod'
               - 'go.sum'
+              - 'pkg/envbox/testdata/**'
+              - 'pkg/confidential/testdata/**'
             java_sdk:
               - 'sdk/java/**'
+              - 'pkg/envbox/testdata/**'
+              - 'pkg/confidential/testdata/**'
             python_sdk:
               - 'sdk/python/**'
+              - 'pkg/envbox/testdata/**'
+              - 'pkg/confidential/testdata/**'
             # The integration packages run on the Python SDK, so an SDK
             # change re-runs their tests too.
             python_integrations:
@@ -152,8 +162,12 @@ jobs:
               - 'sdk/python/**'
             typescript_sdk:
               - 'sdk/typescript/**'
+              - 'pkg/envbox/testdata/**'
+              - 'pkg/confidential/testdata/**'
             rust_sdk:
               - 'sdk/rust/**'
+              - 'pkg/envbox/testdata/**'
+              - 'pkg/confidential/testdata/**'
             # AerolVM's Caddy plugin: its own Go module, so go-tests (./...
             # from the root) never reaches it.
             caddy_plugin:
