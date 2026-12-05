@@ -233,8 +233,47 @@ A sandbox pod has no firewall of its own. Its traffic goes out through its worke
 What a sandbox sees:
 
 - A host its rules do not allow: the proxy answers `403`, with `aerolvm egress policy: host <host:port> not allowed`. A name lookup for it fails (NXDOMAIN).
+- Too many connections open at once: the proxy answers `429 Too Many Requests`, with `aerolvm egress policy: connection cap reached for this sandbox`. HTTPS clients see this as a failed `CONNECT`: a proxy error with status 429. See **Connection caps** below.
 - A bare host rule, such as `pypi.org`, opens ports 80 and 443. A `host:port` rule opens that port through the proxy's `CONNECT`.
 - Programs that use the proxy work: most HTTP clients, `pip`, `npm`, `git` over HTTPS, `curl`. Programs that ignore it, such as `ssh`, reach nothing.
+
+**Connection caps.** Each worker's egress gateway limits how many proxy connections can be open at the same time. It has two caps: one for the whole worker, and one for each sandbox. It sets both from the memory limit of the worker pod's `egress` container. That way it turns new connections away before it runs out of memory.
+
+| `worker.egress.resources.limits.memory` | Cap per worker | Cap per sandbox |
+|---|---|---|
+| `128Mi` (the default) | 1024 | 64 |
+| `256Mi` | 3072 | 192 |
+| `512Mi` | 7168 | 448 |
+| `1Gi` | 15360 | 512 (the most) |
+
+- **Per worker:** (limit in MiB − 64) × 16. So `128Mi` gives (128 − 64) × 16 = 1024. It is never less than 256, and never more than 16384 (reached at `1088Mi`).
+- **Per sandbox:** the worker's cap ÷ 16. It is never less than 32, and never more than 512 (reached at `576Mi`). At the default, 16 sandboxes using their full 64 fill the whole worker.
+- Every open connection counts until it closes, idle ones too, such as the kept-alive connections in an HTTP client's pool. The gateway closes a connection after 30 minutes with no traffic.
+- A new connection over either cap gets the `429`. Connections already open keep working. A sandbox under its own cap can still get `429` when the whole worker is full: the message says "for this sandbox" either way.
+- During a large burst, the gateway may close some new connections with no answer instead of a `429`.
+
+**Raise the caps** by giving the `egress` container more memory. Pod mode has no other setting for them. Keep requests equal to limits for both CPU and memory, as the default does. That keeps the worker pod in the Guaranteed QoS class, which Kubernetes evicts last.
+
+```yaml
+worker:
+  egress:
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { cpu: 100m, memory: 256Mi }
+```
+
+A `helm upgrade` changes the worker template, not worker pods that are already running:
+
+- **Cluster mode:** workers made after the upgrade get the new limit. A running worker keeps the old limit. To apply the new limit to it, [replace its machine](/kubernetes/operations/#replace-a-machine).
+- **Single mode:** the worker's StatefulSet uses the `OnDelete` update strategy, so the pod gets the new limit only when you delete it. On the default `emptyDir` state volume, the new worker pod then removes every sandbox pod (see [Upgrades](#upgrades)).
+
+**Check the caps.** Each `egress` container logs both caps when it starts. `max_conns` is the worker's cap, and `max_conns_per_sandbox` is the cap per sandbox:
+
+```
+kubectl -n <namespace> logs <worker-pod> -c egress | grep max_conns
+```
+
+On the worker's metrics ([Monitoring](/kubernetes/operations/#monitoring)), `aerolvm_egress_proxy_connections` is how many proxy connections are open now, and `aerolvm_egress_proxy_connections_cap` is the worker's cap. No metric shows the cap per sandbox. `aerolvm_egress_denied_total{key="conn_cap"}` counts connections turned away by a cap. It does not say which cap.
 
 **Internal hosts.** The egress operator file's `internal_zone` names hosts inside your network that sandboxes may reach. Pod-mode sandboxes reach them only with `pod_mode: true` in that zone ([Private networks](/advanced-network-rules/#private-networks)). Give the file's contents as `podMode.egressOperatorFile`. The chart puts it in a ConfigMap next to the worker, and both `sandboxd` and the egress gateway read it:
 
