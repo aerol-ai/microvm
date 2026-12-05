@@ -138,9 +138,9 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 	// row is read only once it is held. The wait holds up only this
 	// sandbox's queue (event_queues.go), not other sandboxes' events. The
 	// row is read after the wait because an event that read it first and then
-	// waited out a stop, a start or a destroy would write that old read back
-	// (Upsert inserts a missing row). Holding it from the die's record to the
-	// restart it schedules means no stop or pause can come between them; one
+	// waited out a stop, a start or a destroy would write that old run state
+	// back. Holding it from the die's record to the restart it schedules
+	// means no stop or pause can come between them; one
 	// that came first has already written its reason, which the die keeps.
 	// A start or an OOM record changes nothing the boundary guards.
 	switch event.Action {
@@ -246,7 +246,7 @@ func (s *Service) handleDockerEvent(ctx context.Context, event docker.DockerEven
 // or involuntarily arms wake_armed so the next inbound HTTP request can
 // transparently resurrect it.
 //
-// Ordering matters: route work runs BEFORE the row Upsert so the wake_armed
+// Ordering matters: route work runs BEFORE the row write so the wake_armed
 // bit we persist reflects whether a wake route was actually installed. The
 // API stop path (stopSandboxInternal) already installed the wake route
 // before docker.Stop fired; tearDownPortRoutesForStop is the shared helper
@@ -318,7 +318,7 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 	// A stop sandboxd asked for carries the reason the stop call recorded;
 	// anything else is named from the exit. Docker's stop event follows its
 	// die and finds the row already stopped, so the store keeps the die's
-	// reason (Upsert writes a reason only with a status change).
+	// reason (the store writes a reason only with a status change).
 	if mode == stopModeInvoluntary {
 		sandbox.StatusReason, sandbox.ExitCode = stopReasonForExit(oomKilled, event.ExitCode)
 	} else {
@@ -341,7 +341,9 @@ func (s *Service) markSandboxStopped(ctx context.Context, sandbox *models.Sandbo
 		sandbox.LastError = fmt.Sprintf("container exited with code %d", event.ExitCode)
 	}
 
-	err := s.store.Upsert(ctx, sandbox)
+	// Only the run state: the row was read before the teardown above, and
+	// a change made since is the row's now.
+	err := s.store.WriteRunState(ctx, sandbox.ID, store.RunStateOf(sandbox))
 	recordExit(err)
 	// Again for a request that read the row while it still said started
 	// (toolbox_calls.go).
@@ -535,7 +537,7 @@ func (s *Service) handleStartEvent(ctx context.Context, sandbox *models.Sandbox)
 		_ = rt.Stop(ctx, s.runtimeRef(sandbox))
 		sandbox.Status = models.SandboxStatusError
 		sandbox.LastError = err.Error()
-		if uerr := s.store.Upsert(ctx, sandbox); uerr != nil {
+		if uerr := s.store.WriteRunState(ctx, sandbox.ID, store.RunStateOf(sandbox)); uerr != nil {
 			s.logger.Warn("record start-event egress failure", "sandbox_id", sandbox.ID, "error", uerr)
 		}
 		return fmt.Errorf("reapply egress on start event: %w", err)
@@ -545,7 +547,8 @@ func (s *Service) handleStartEvent(ctx context.Context, sandbox *models.Sandbox)
 	// drop wake_armed. The next stop is the one that decides whether
 	// to re-arm.
 	sandbox.WakeArmed = false
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the run state, as for the exit above.
+	if err := s.store.WriteRunState(ctx, sandbox.ID, store.RunStateOf(sandbox)); err != nil {
 		return fmt.Errorf("update sandbox runtime: %w", err)
 	}
 	s.settleEnforcedEgress(ctx, sandbox, clearGen)

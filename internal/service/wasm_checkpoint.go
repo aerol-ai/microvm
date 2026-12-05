@@ -386,7 +386,11 @@ func (s *Service) rehydrateWasmIfNeeded(ctx context.Context, sandbox *models.San
 	sandbox.ContainerIP = state.ContainerIP
 	sandbox.Status = state.Status
 	sandbox.CheckpointPath = ""
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the run state and the spent checkpoint: the rest of the row was
+	// read before the checkpoint pull and restore.
+	run := store.RunStateOf(sandbox)
+	run.CheckpointPath = &sandbox.CheckpointPath
+	if err := s.store.WriteRunState(ctx, sandbox.ID, run); err != nil {
 		return nil, err
 	}
 	return s.store.Get(ctx, sandbox.ID)

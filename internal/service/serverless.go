@@ -211,10 +211,10 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 	}
 	// Read before anything changes: a sandbox already down and waiting for
 	// a restart on failure takes this stop's reason, since its status will
-	// not change and Upsert keeps the reason of a write that changes none.
+	// not change and the store keeps the reason of a write that changes none.
 	alreadyStopped := sandbox.Status == models.SandboxStatusStopped
 	// A stop of an older build's lazy isolate must stop its wake on
-	// traffic, and Upsert keeps the "reconcile" reason that marks it
+	// traffic, and the store keeps the "reconcile" reason that marks it
 	// (isolateLegacyLazyStop): the reason is written below.
 	legacyLazy := isolateLegacyLazyStop(sandbox)
 
@@ -313,7 +313,9 @@ func (s *Service) stopSandboxLocked(ctx context.Context, id string, mode stopMod
 		sandbox.ContainerIP = ""
 	}
 	sandbox.UpdatedAt = time.Now().UTC()
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the run state: the rest of the row was read before the runtime
+	// stopped the sandbox, and a change made since is the row's now.
+	if err := s.store.WriteRunState(ctx, id, store.RunStateOf(sandbox)); err != nil {
 		return nil, err
 	}
 	if legacyLazy {
