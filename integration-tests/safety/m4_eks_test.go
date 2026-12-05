@@ -256,8 +256,11 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 
 // down fails the run when the leak check finds something of the run left
 // in AWS: a FAIL line in m4.txt and exit 6, after the teardown (not before
-// it, and with no second teardown). A clean check passes. Fakes only:
-// cluster.sh and leak-check.sh are stand-ins, aws and the rest fail.
+// it, and with no second teardown). A check that could not run at all
+// (exit 2: here an old AWS CLI) fails it too, with a line that gives the
+// check's own reason rather than one that names nothing as left. A clean
+// check passes. Fakes only: cluster.sh and leak-check.sh are stand-ins,
+// aws and the rest fail.
 func TestM4DownFailsOnALeak(t *testing.T) {
 	root := m4Kit(t)
 	k8s := filepath.Join(root, "integration-tests", "k8s")
@@ -265,6 +268,10 @@ func TestM4DownFailsOnALeak(t *testing.T) {
 	for f, body := range map[string]string{
 		"cluster.sh": `echo "cluster.sh $*" >> "$FAKE_LOG"; exit 0`,
 		filepath.Join("m1", "leak-check.sh"): `echo "leak-check.sh $*" >> "$FAKE_LOG"
+if [ "$FAKE_LEAK" = 2 ]; then
+  echo "leak-check: needs AWS CLI 2.34.35 or newer to see EKS Auto Mode's machines (this is: aws-cli/2.27.35); nothing was checked" >&2
+  exit 2
+fi
 echo "EKS cluster: none"
 if [ "$FAKE_LEAK" = 1 ]; then
   echo "instance profiles (holding the run's roles): eks-m4t-8-profile"
@@ -280,7 +287,13 @@ echo "leak-check: nothing of $1 or $1-vm is left"`,
 	for _, c := range []struct {
 		name, leak string
 		code       int
-	}{{"a leak", "1", 6}, {"nothing left", "0", 0}} {
+		fail       string // the FAIL line in m4.txt, if any
+	}{
+		{"a leak", "1", 6, "FAIL leak-check something of m4t-8 is left in AWS: instance profiles (holding the run's roles): eks-m4t-8-profile;"},
+		{"the check could not run", "2", 6, "FAIL leak-check the leak check could not run, so nothing was checked: " +
+			"needs AWS CLI 2.34.35 or newer to see EKS Auto Mode's machines (this is: aws-cli/2.27.35); nothing was checked\n"},
+		{"nothing left", "0", 0, ""},
+	} {
 		sd := filepath.Join(k8s, ".state", "m4t-8")
 		_ = os.Remove(filepath.Join(sd, "m4.txt"))
 		_ = os.WriteFile(log, nil, 0o644)
@@ -304,8 +317,7 @@ echo "leak-check: nothing of $1 or $1-vm is left"`,
 			t.Errorf("%s: a real tool was called:\n%s", c.name, calls)
 		}
 		res, _ := os.ReadFile(filepath.Join(sd, "m4.txt"))
-		failed := strings.Contains(string(res), "FAIL leak-check something of m4t-8 is left in AWS: instance profiles (holding the run's roles): eks-m4t-8-profile;")
-		if failed != (c.leak == "1") {
+		if c.fail != "" && !strings.Contains(string(res), c.fail) || strings.Count(string(res), "FAIL leak-check") != strings.Count(c.fail, "FAIL leak-check") {
 			t.Errorf("%s: m4.txt:\n%s\n%s", c.name, res, out)
 		}
 		if strings.Contains(string(res), "leak-check: ") || strings.Contains(string(res), "EKS cluster: none") {

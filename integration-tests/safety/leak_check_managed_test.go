@@ -27,8 +27,9 @@ import (
 
 // fakeEC2 is an aws that answers from FAKE_WORLD (a JSON file) and logs
 // each call to FAKE_LOG. A filtered list leaves out what is managed,
-// unless the call asks for it and the world honors that (honor_flag); an
-// ask by ID always answers, or fails with EC2's NotFound code.
+// unless the call asks for it and the world honors that (honor_flag), or
+// fails as list_errors says; an ask by ID always answers, or fails with
+// EC2's NotFound code. Load balancers (lbs) are all the run's.
 const fakeEC2 = `#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
@@ -59,8 +60,18 @@ if a[:1] == ["ec2"] and len(a) > 1 and a[1] in kinds:
                 sys.exit(0)
         print("An error occurred (%s) when calling the %s operation: '%s' does not exist" % (notfound, a[1], want), file=sys.stderr)
         sys.exit(254)
+    if a[1] in w.get("list_errors", {}):
+        print(w["list_errors"][a[1]], file=sys.stderr)
+        sys.exit(254)
     asks = "--include-managed-resources" in a and w.get("honor_flag", False)
     print("\t".join(t["id"] for t in things if (asks or not t.get("managed")) and (live is None or t["state"] in live)))
+    sys.exit(0)
+if a[:2] == ["elbv2", "describe-load-balancers"]:
+    print("\t".join(w.get("lbs", [])))
+    sys.exit(0)
+if a[:2] == ["elbv2", "describe-tags"]:
+    if opt("--resource-arns") in w.get("lbs", []):
+        print(opt("--resource-arns"))
     sys.exit(0)
 if a[:3] == ["ec2", "wait", "instance-terminated"]:
     for t in w.get("instances", []):
@@ -87,11 +98,13 @@ type ec2Thing struct {
 }
 
 type ec2World struct {
-	Instances []ec2Thing        `json:"instances,omitempty"`
-	Volumes   []ec2Thing        `json:"volumes,omitempty"`
-	ENIs      []ec2Thing        `json:"enis,omitempty"`
-	Errors    map[string]string `json:"errors,omitempty"`
-	Honor     bool              `json:"honor_flag,omitempty"`
+	Instances  []ec2Thing        `json:"instances,omitempty"`
+	Volumes    []ec2Thing        `json:"volumes,omitempty"`
+	ENIs       []ec2Thing        `json:"enis,omitempty"`
+	Errors     map[string]string `json:"errors,omitempty"`      // by ID
+	ListErrors map[string]string `json:"list_errors,omitempty"` // by EC2 call, e.g. describe-volumes
+	LBs        []string          `json:"lbs,omitempty"`
+	Honor      bool              `json:"honor_flag,omitempty"`
 }
 
 // runLeakCheck runs leak-check.sh with fakeEC2 as aws, in a world of its
@@ -193,6 +206,21 @@ func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 		ids:   all, code: 1,
 		want: []string{idMachine + " (could not ask: An error occurred (UnauthorizedOperation)"},
 	}, {
+		// EC2 answers the ask by ID with nothing: not "gone", which only
+		// its NotFound code says.
+		name:  "an empty answer by ID counts as left",
+		world: ec2World{Instances: []ec2Thing{{ID: idMachine, State: "", Managed: true}}},
+		ids:   []string{idMachine}, code: 1,
+		want: []string{idMachine + " (no answer)", "leak-check: something of m4t-1 or m4t-1-vm is left"},
+	}, {
+		// A list that fails says so and counts as left: it is never taken
+		// for an empty one.
+		name:  "a list that fails is not none",
+		world: ec2World{ListErrors: map[string]string{"describe-volumes": "An error occurred (RequestLimitExceeded) when calling the DescribeVolumes operation: Request limit exceeded."}},
+		code:  1,
+		want: []string{"volumes (run tag): could not list: An error occurred (RequestLimitExceeded)",
+			"leak-check: something of m4t-1 or m4t-1-vm is left"},
+	}, {
 		// No recorded IDs: the list itself must ask, and then sees it.
 		name:  "a managed machine the list sees once it asks",
 		world: ec2World{Instances: []ec2Thing{{ID: idMachine, State: "running", Managed: true}}, Honor: true},
@@ -224,6 +252,52 @@ func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 			}
 			if !strings.HasPrefix(calls, "aws --version\n") {
 				t.Errorf("the CLI was not checked first:\n%s", calls)
+			}
+		})
+	}
+}
+
+// What the leak check prints goes into the run's log, which is quoted in
+// reports, so it masks the account ID: in AWS's error text, which can name
+// the account, and in what it finds (a load balancer's ARN names it). An
+// error is cut to 160 characters, and the mask runs first: an ID cut in
+// two is too short for the mask, and its first digits would show. Two of
+// these errors put the ID across column 160.
+func TestLeakCheckMasksTheAccountID(t *testing.T) {
+	across := func(op string) (says, shows string) {
+		head := "An error occurred (UnauthorizedOperation) when calling the " + op + " operation: "
+		pad := strings.Repeat("x", 154-len(head))
+		return head + pad + "111122223333 may not", head + pad + "<accou"
+	}
+	listSays, listShows := across("DescribeVolumes")
+	askSays, askShows := across("DescribeInstances")
+	lb := "arn:aws:elasticloadbalancing:us-east-1:%s:loadbalancer/net/k8s-m4t1-gw/0a1b2c3d4e5f6071"
+	for _, c := range []struct {
+		name  string
+		world ec2World
+		ids   []string
+		want  string
+	}{
+		{"a list error, the ID across column 160", ec2World{ListErrors: map[string]string{"describe-volumes": listSays}}, nil,
+			"volumes (run tag): could not list: " + listShows + "\n"},
+		{"an error by ID, the ID across column 160", ec2World{Errors: map[string]string{idMachine: askSays}}, []string{idMachine},
+			idMachine + " (could not ask: " + askShows + ")\n"},
+		{"an assume-role error", ec2World{ListErrors: map[string]string{"describe-network-interfaces": "An error occurred (AccessDenied) when calling the AssumeRole operation: User: arn:aws:sts::111122223333:assumed-role/itest/x is not authorized"}}, nil,
+			"network interfaces (VPC CNI, Auto Mode): could not list: An error occurred (AccessDenied) when calling the AssumeRole operation: User: arn:aws:sts::<account>:assumed-role/itest/x is not authorized"},
+		{"a load balancer left", ec2World{LBs: []string{fmt.Sprintf(lb, "111122223333")}}, nil,
+			"load balancers: " + fmt.Sprintf(lb, "<account>") + "\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			args := []string{"m4t-1"}
+			if c.ids != nil {
+				args = append([]string{"--ids", idsFile(t, c.ids...)}, args...)
+			}
+			out, code, _ := runLeakCheck(t, c.world, nil, args...)
+			if code != 1 || !strings.Contains(out, c.want) {
+				t.Errorf("exit %d, want 1 and %q:\n%s", code, c.want, out)
+			}
+			if strings.Contains(out, "111122") {
+				t.Errorf("the account ID, or part of it, shows:\n%s", out)
 			}
 		})
 	}
@@ -272,6 +346,42 @@ func TestLeakCheckRefusesAnOldAWSCLI(t *testing.T) {
 				t.Errorf("a refused check called AWS:\n%s", calls)
 			}
 		})
+	}
+}
+
+// The check masks what it prints with perl. Without perl each masked line
+// would come out empty, and the check would pass on nothing, so it refuses
+// (exit 2) after the CLI's version and before any other call; --cli-check
+// too, so a run's up refuses before it makes anything. PATH here holds only
+// a fake aws and sed.
+func TestLeakCheckRefusesWithoutPerl(t *testing.T) {
+	sed, err := exec.LookPath("sed")
+	if err != nil {
+		t.Skip("no sed")
+	}
+	bin, log := t.TempDir(), filepath.Join(t.TempDir(), "aws.log")
+	aws := "#!/bin/sh\necho \"aws $*\" >> \"$FAKE_LOG\"\n[ \"$1\" = --version ] && echo 'aws-cli/2.34.35 Python/3.13.11 Linux/6.8 exe/x86_64'\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "aws"), []byte(aws), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sed, filepath.Join(bin, "sed")); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"--cli-check"}, {"m4t-1"}} {
+		_ = os.WriteFile(log, nil, 0o644)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		cmd := exec.CommandContext(ctx, "bash", append([]string{k8sFile(t, "m1", "leak-check.sh")}, args...)...)
+		cmd.Env = append(m4Environ(), "PATH="+bin, "FAKE_LOG="+log)
+		out, err := cmd.CombinedOutput()
+		cancel()
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 2 ||
+			!strings.Contains(string(out), "leak-check: needs perl, to mask the account ID in what it prints; nothing was checked") {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
+		if calls := readLog(t, log); calls != "aws --version\n" {
+			t.Errorf("%v: calls:\n%s", args, calls)
+		}
 	}
 }
 
@@ -412,7 +522,7 @@ record_ids
 	if strings.Contains(again, "say:") {
 		t.Errorf("the second call found nothing new, but said:\n%s", again)
 	}
-	if !strings.Contains(calls, "kr get nodes,nodeclaims.karpenter.sh,pv -o json") ||
+	if !strings.Contains(calls, "kr get nodes,nodeclaims.karpenter.sh,pv --request-timeout=60s -o json") ||
 		!strings.Contains(calls, "aws ec2 describe-instances --region us-east-1 --instance-ids i-0aaaaaaaaaaaaaaa2 ") ||
 		strings.Contains(calls, "0bad") || strings.Contains(calls, "--instance-ids i-0fffffffffffffff9") {
 		t.Errorf("the calls:\n%s", calls)
@@ -546,8 +656,9 @@ func checkUpCLI(t *testing.T, kit string, refused bool, out string, code int, ca
 }
 
 // M4's up refuses to start on an AWS CLI that cannot see Auto Mode's
-// machines, before it makes anything; on a new enough one it goes on to
-// cluster.sh up. down never asks (TestM4DownFailsOnALeak: no tool call).
+// machines, before it makes anything (all as well, which runs up); on a
+// new enough one it goes on to cluster.sh up. down and teardown never
+// ask: on an old CLI they still run cluster.sh down and the leak check.
 func TestM4UpRefusesAnOldAWSCLI(t *testing.T) {
 	root := m4Kit(t)
 	k8s := filepath.Join(root, "integration-tests", "k8s")
@@ -563,6 +674,37 @@ func TestM4UpRefusesAnOldAWSCLI(t *testing.T) {
 			out, code := kitRun(t, filepath.Join(k8s, "m4", "m4-eks.sh"), bin, []string{"FAKE_LOG=" + log, "FAKE_CLI=" + c.cli}, "m4t-9", "up")
 			checkUpCLI(t, "m4-eks.sh", c.refused, out, code, readLog(t, calls), readLog(t, log),
 				"cluster.sh up m4t-9 --auto-mode --ttl 4h --zones 2 --type m7i.xlarge --ecr aerolvm,aerolvm-operator --teardown\n")
+		})
+	}
+	t.Run("all on an old CLI", func(t *testing.T) {
+		_ = os.WriteFile(calls, nil, 0o644)
+		_ = os.WriteFile(log, nil, 0o644)
+		out, code := kitRun(t, filepath.Join(k8s, "m4", "m4-eks.sh"), bin, []string{"FAKE_LOG=" + log, "FAKE_CLI=" + upCLIs[0].cli}, "m4t-8", "all")
+		checkUpCLI(t, "m4-eks.sh", true, out, code, readLog(t, calls), readLog(t, log), "")
+	})
+
+	// down and teardown, with stand-ins for cluster.sh and the leak check.
+	k8s = filepath.Join(m4Kit(t), "integration-tests", "k8s")
+	for f, body := range map[string]string{
+		"cluster.sh":                         `echo "cluster.sh $*" >> "$FAKE_LOG"; exit 0`,
+		filepath.Join("m1", "leak-check.sh"): `echo "leak-check.sh $*" >> "$FAKE_LOG"; echo "leak-check: nothing of $3 is left"`,
+	} {
+		if err := os.WriteFile(filepath.Join(k8s, f), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, step := range []string{"down", "teardown"} {
+		t.Run(step+" on an old CLI", func(t *testing.T) {
+			_ = os.WriteFile(calls, nil, 0o644)
+			_ = os.WriteFile(log, nil, 0o644)
+			out, code := kitRun(t, filepath.Join(k8s, "m4", "m4-eks.sh"), bin, []string{"FAKE_LOG=" + log, "FAKE_CLI=" + upCLIs[0].cli}, "m4t-7", step)
+			want := "cluster.sh down m4t-7\nleak-check.sh --ids " + filepath.Join(k8s, ".state", "m4t-7", "aws-ids.txt") + " m4t-7\n"
+			if got := readLog(t, log); code != 0 || got != want {
+				t.Errorf("exit %d, the calls:\n%s\n%s", code, got, out)
+			}
+			if strings.Contains(out, "needs a newer AWS CLI") || strings.Contains(readLog(t, calls), "aws --version") {
+				t.Errorf("%s asked for the CLI's version:\n%s\n%s", step, readLog(t, calls), out)
+			}
 		})
 	}
 }

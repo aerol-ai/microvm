@@ -548,7 +548,9 @@ record_ids() {
   local f="$sd/aws-ids.txt" kube aws_ids="" id before after
   touch "$f"
   ctx_ok || return 0
-  if ! kube="$(kr get nodes,nodeclaims.karpenter.sh,pv -o json 2>/dev/null |
+  # A cluster that does not answer must not hold up a step or down: the
+  # read gives up after 60 s, and a later call adds what this one missed.
+  if ! kube="$(kr get nodes,nodeclaims.karpenter.sh,pv --request-timeout=60s -o json 2>/dev/null |
       jq -r '.items[]? | (.spec.providerID?, .status.providerID?, .spec.csi.volumeHandle?) | strings' |
       sed -nE 's#^(aws:///[^/]+/)?((i|vol)-[0-9a-f]{8,17})$#\2#p')"; then
     say "ids: could not read all of the cluster's nodes, NodeClaims and volumes; the leak check has what was recorded before"
@@ -596,8 +598,20 @@ step_down() {
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
   # Anything of the run still in AWS, or a spend past the limit, fails the
   # run: a FAIL line now, and exit 6 once the steps are done (the run is
-  # down, so it is not torn down again).
-  if ! x "$K8S/m1/leak-check.sh" --ids "$sd/aws-ids.txt" "$name" | tee "$sd/leaks.txt"; then
+  # down, so it is not torn down again). The leak check exits 2 when it
+  # could not run at all (an old AWS CLI, no perl, an IDs file it cannot
+  # read) and says why on stderr. That is a FAIL of its own, with its
+  # reason: nothing was checked, so nothing can be named as left.
+  local leak_rc=0 why
+  x "$K8S/m1/leak-check.sh" --ids "$sd/aws-ids.txt" "$name" 2> "$sd/leaks.err" | tee "$sd/leaks.txt" || leak_rc=$?
+  cat "$sd/leaks.err" >&2
+  if [[ "$leak_rc" == 2 ]]; then
+    say "down: the leak check could not run; nothing was checked (see $sd/leaks.err)"
+    why="$(grep -m 1 '^leak-check: ' "$sd/leaks.err" | cut -c1-200)" || true
+    why="${why#leak-check: }"
+    result FAIL leak-check "the leak check could not run, so nothing was checked: ${why:-it gave no reason}"
+    down_failed=1
+  elif [[ "$leak_rc" != 0 ]]; then
     say "down: something is left; see $sd/leaks.txt"
     result FAIL leak-check "something of $name is left in AWS: $(grep -Ev ': none$|^artifact bucket|^leak-check:' "$sd/leaks.txt" | head -5 | tr '\n' ';')"
     down_failed=1

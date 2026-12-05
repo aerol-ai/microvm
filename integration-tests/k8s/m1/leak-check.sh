@@ -4,7 +4,7 @@
 # deletes nothing.
 #
 #   leak-check.sh [--ids <file>] <run name> [vm name]   # exit 1 if anything is left
-#   leak-check.sh --cli-check                           # exit 2 if this AWS CLI is too old
+#   leak-check.sh --cli-check                           # exit 2 if this AWS CLI is too old, or no perl
 #   DRY_RUN=1 leak-check.sh <run name>                  # print the calls, make none
 #
 # <run name> is m1-eks.sh's or m4-eks.sh's; [vm name] is vm-n1.sh's
@@ -22,10 +22,12 @@
 # their volumes and network interfaces, out of a filtered list unless the
 # call asks for them (--include-managed-resources); in an account that had
 # no managed resources before that setting came, they are hidden by
-# default. Every EC2 list here asks. AWS CLI 2.34.35 is the first that can,
-# so on an older one the check refuses to run (exit 2): it would list
-# nothing and pass. --cli-check checks only that, so a run can refuse to
-# start on such a CLI instead of failing here at the end.
+# default. Every EC2 list here asks. AWS CLI 2.34.35 is the first that can.
+# An older one rejects the option, so each of those lists would fail
+# ("could not list") and the check would report a leak it never looked
+# for. So on an older CLI the check refuses to run (exit 2) and says why.
+# --cli-check checks only that, so a run can refuse to start on such a CLI
+# instead of failing here at the end.
 #
 # --ids <file>: machine, volume and network interface IDs the run recorded
 # (m4-eks.sh writes them, one per line), each also asked for by ID, which
@@ -56,10 +58,17 @@ cli_ok() {
   echo "leak-check: needs AWS CLI $need_cli or newer to see EKS Auto Mode's machines (this is: ${raw:0:80}); nothing was checked" >&2
   return 1
 }
+# perl_ok: masked (below) needs perl. Without it, each line it masks would
+# come out empty, and the check would pass on nothing; so it refuses.
+perl_ok() {
+  command -v perl >/dev/null 2>&1 && return 0
+  echo "leak-check: needs perl, to mask the account ID in what it prints; nothing was checked" >&2
+  return 1
+}
 
 ids=""
 case "${1:-}" in
-  --cli-check) cli_ok || exit 2; exit 0 ;;
+  --cli-check) { cli_ok && perl_ok; } || exit 2; exit 0 ;;
   --ids) ids="${2:-}"; [[ -n "$ids" ]] || { echo "usage: leak-check.sh [--ids <file>] <run name> [vm name]" >&2; exit 2; }; shift 2 ;;
 esac
 name="${1:?usage: leak-check.sh [--ids <file>] <run name> [vm name]}"
@@ -77,20 +86,30 @@ if [[ -n "$ids" && ( -e "$ids" || "$dry" != 1 ) ]]; then
     recorded+=" $l"
   done < "$ids"
 fi
-[[ "$dry" == 1 ]] || cli_ok || exit 2
+[[ "$dry" == 1 ]] || { cli_ok && perl_ok; } || exit 2
 
 left=0
-# report <what> <found>: one line; anything found counts as left.
+# masked: stdin to stdout, with each 12-digit number (the form of an AWS
+# account ID) written as <account>, the same mask as m1-lib.sh's. What this
+# check prints goes into the run's log, and a log is quoted in reports.
+# AWS's error text can name the account (a permission or assume-role error
+# does), and so can what it finds (a load balancer's or an OIDC provider's
+# ARN). Text is masked before it is cut: an ID cut in two is too short for
+# the mask, and its first digits would show.
+masked() {
+  perl -pe 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g'
+}
+# report <what> <found>: one line, masked; anything found counts as left.
 report() {
   local got
-  got="$(tr -s '\t\n ' ' ' <<<"$2" | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
+  got="$(masked <<<"$2" | tr -s '\t\n ' ' ' | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
   echo "$1: ${got:-none}"
   [[ -z "$got" ]] || left=1
 }
 check() { # check <what> <shell>
   local got
   if [[ "$dry" == 1 ]]; then echo "dry-run: $1: $2"; return 0; fi
-  if got="$(bash -c "$2" 2>&1)"; then report "$1" "$got"; else report "$1" "could not list: ${got:0:160}"; fi
+  if got="$(bash -c "$2" 2>&1)"; then report "$1" "$got"; else got="$(masked <<<"$got")"; report "$1" "could not list: ${got:0:160}"; fi
 }
 r="--region $region"
 m="--include-managed-resources"
@@ -106,7 +125,9 @@ still_there() {
     *) out="$(aws ec2 describe-network-interfaces --region "$region" --network-interface-ids "$id" --query 'NetworkInterfaces[].Status' --output text 2>&1)" || rc=$? ;;
   esac
   if [[ "$rc" != 0 ]]; then
-    [[ "$out" == *.NotFound* ]] || echo "$id (could not ask: $(tr -s '\t\n ' ' ' <<<"${out:0:160}"))"
+    [[ "$out" == *.NotFound* ]] && return 0
+    out="$(masked <<<"$out")"
+    echo "$id (could not ask: $(tr -s '\t\n ' ' ' <<<"${out:0:160}" | sed 's/ $//'))"
     return 0
   fi
   out="$(tr -s '\t\n ' ' ' <<<"$out" | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
