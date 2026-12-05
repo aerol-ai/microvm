@@ -181,6 +181,11 @@ var (
 	// ErrNoMoveHandler: the worker side was never attached.
 	ErrNoMoveHandler = errors.New("cluster: this node cannot release sandboxes for a move")
 
+	// decommissionMoves counts each pass's outcome per sandbox it tried:
+	// moved; failed (a failed move or pick, with refused or given_up added
+	// when it no longer moves); not_moved (a KMS sandbox only workers with
+	// another key could take, before the deadline). The
+	// AerolVMDecommissionMovesFailing alert reads failed only.
 	decommissionMoves = expvar.NewMap("aerolvm_cluster_decommission_moves_total")
 )
 
@@ -603,7 +608,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			decommissionMoves.Add("moved", 1)
 			continue
 		}
-		decommissionMoves.Add("failed", 1)
+		counted := "failed"
 		var refused *moveRefusedError
 		var otherKeys *moveOtherKeysOnlyError
 		switch {
@@ -629,7 +634,12 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			// key could take: not a failed try, as the move released
 			// nothing, so it is said as not moved. It stays movable, so
 			// the next pass looks again, and past the deadline the case
-			// above stops it.
+			// above stops it. Its owner is told then, with the rest, as
+			// for any sandbox that may still move. Counted apart from
+			// failed moves: a sandbox waiting for a worker with its key
+			// is no move failing (AerolVMDecommissionMovesFailing reads
+			// only "failed").
+			counted = "not_moved"
 			notMoved(id, otherKeys.Error())
 		default:
 			// Before the deadline: the next pass tries again. One whose
@@ -644,6 +654,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			}
 			res.Failed[id] = o.err.Error()
 		}
+		decommissionMoves.Add(counted, 1)
 	}
 	sort.Strings(res.Moved)
 	sort.Strings(others)

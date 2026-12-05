@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"expvar"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1270,21 +1271,43 @@ func TestEvacuateNodeNeverReleasesAKMSSandboxTowardTheOnlyWorkerWithRoom(t *test
 		seedGossipView(t, c, []Member{self, b, wc})
 	}
 	const otherKeys = "only workers with another KMS key or issuer than the source can take it now"
+	counter := func(key string) int64 {
+		if v, ok := decommissionMoves.Get(key).(*expvar.Int); ok {
+			return v.Value()
+		}
+		return 0
+	}
 	for _, tc := range []struct {
 		name, kms string
 		deadline  bool
 		want      string
 		moved     string
+		// noticed: the KMS sandbox's owner is told only at the deadline,
+		// with the rest, as for any sandbox that may still move.
+		noticed int
+		// What the pass adds to the metric for it. A sandbox waiting for
+		// a worker with its key is not_moved, never failed, so
+		// AerolVMDecommissionMovesFailing does not fire for it.
+		failed, notMoved, givenUp int64
 	}{
-		{"another key", testKMSB, false, "not moved: " + otherKeys, "sb-plain"},
-		{"another key, the next pass", testKMSB, false, "not moved: " + otherKeys, ""},
-		{"an older build", "", false, ErrNoReassignTarget.Error(), ""},
-		{"another key, at the deadline", testKMSB, true, "not moved: its move past the deadline failed: " + otherKeys, ""},
+		{"another key", testKMSB, false, "not moved: " + otherKeys, "sb-plain", 0, 0, 1, 0},
+		{"another key, the next pass", testKMSB, false, "not moved: " + otherKeys, "", 0, 0, 1, 0},
+		{"an older build", "", false, ErrNoReassignTarget.Error(), "", 0, 1, 0, 0},
+		{"another key, at the deadline", testKMSB, true, "not moved: its move past the deadline failed: " + otherKeys, "", 1, 1, 0, 1},
 	} {
 		setWorkers(tc.kms)
+		before := map[string]int64{"failed": counter("failed"), "not_moved": counter("not_moved"), "given_up": counter("given_up")}
 		res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{StopRemaining: tc.deadline})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if res.Noticed != tc.noticed {
+			t.Fatalf("%s: noticed %d, want %d", tc.name, res.Noticed, tc.noticed)
+		}
+		for key, want := range map[string]int64{"failed": tc.failed, "not_moved": tc.notMoved, "given_up": tc.givenUp} {
+			if got := counter(key) - before[key]; got != want {
+				t.Fatalf("%s: %s counted %d, want %d", tc.name, key, got, want)
+			}
 		}
 		if got := strings.Join(source.calls, "; "); got != "release sb-plain for wkr-b" {
 			t.Fatalf("%s: source calls %q", tc.name, got)
