@@ -707,6 +707,48 @@ func TestDecommissionMemory(t *testing.T) {
 	}
 }
 
+// A hold is for one lifetime of one sandbox on one node, ends at its time,
+// and goes with the sandbox when it leaves the node (it moved or was
+// deleted) or with the node's whole memory (deleted, or uncordoned:
+// TestForgetUncordoned).
+func TestMoveHold(t *testing.T) {
+	c := &Cluster{}
+	now := time.Now()
+	p := Placement{SandboxID: "sb-a", IncarnationID: "inc-1"}
+	until := now.Add(MoveFenceTTL)
+	c.holdMove("n1", p, until)
+	for _, tc := range []struct {
+		name string
+		node string
+		p    Placement
+		at   time.Time
+		want time.Time
+	}{
+		{"the same lifetime", "n1", p, now, until},
+		{"a new lifetime is not held", "n1", Placement{SandboxID: "sb-a", IncarnationID: "inc-2"}, now, time.Time{}},
+		{"another sandbox", "n1", Placement{SandboxID: "sb-b", IncarnationID: "inc-1"}, now, time.Time{}},
+		{"another node", "n2", p, now, time.Time{}},
+		{"just before it ends", "n1", p, until.Add(-time.Nanosecond), until},
+	} {
+		if got := c.heldUntil(tc.node, tc.p, tc.at); !got.Equal(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// Once it ends it is forgotten, so a later read finds nothing either.
+	if got := c.heldUntil("n1", p, until); !got.IsZero() {
+		t.Fatalf("an ended hold still holds: %v", got)
+	}
+	if _, ok := c.moves.decom["n1"].held["sb-a"]; ok {
+		t.Fatal("an ended hold is still remembered")
+	}
+	c.holdMove("n1", p, until)
+	c.holdMove("n1", Placement{SandboxID: "sb-b", IncarnationID: "inc-1"}, until)
+	c.keepDecommission("n1", map[string]bool{"sb-b": true})
+	if !c.heldUntil("n1", p, now).IsZero() || c.heldUntil("n1", Placement{SandboxID: "sb-b", IncarnationID: "inc-1"}, now).IsZero() {
+		t.Fatal("keepDecommission kept the hold of a sandbox that left the node, or dropped one still there")
+	}
+}
+
 // A pass cuts its moves at its budget, or a little before its caller's
 // deadline, keeping back at most a fifth of the caller's time.
 func TestPassMovesDeadline(t *testing.T) {
@@ -775,9 +817,14 @@ func TestForgetUncordoned(t *testing.T) {
 		c := &Cluster{}
 		p := Placement{SandboxID: "sb-a", IncarnationID: "inc-1"}
 		c.markUnmovable("n1", p, "its move past the deadline failed")
+		held := Placement{SandboxID: "sb-h", IncarnationID: "inc-1"}
+		c.holdMove("n1", held, time.Now().Add(time.Hour))
 		c.forgetUncordoned(tc.cmd)
 		if forgot := c.unmovableReason("n1", p) == ""; forgot != tc.forget {
 			t.Errorf("%s: forgot %v, want %v", tc.name, forgot, tc.forget)
+		}
+		if forgot := c.heldUntil("n1", held, time.Now()).IsZero(); forgot != tc.forget {
+			t.Errorf("%s: forgot the hold %v, want %v", tc.name, forgot, tc.forget)
 		}
 	}
 }
