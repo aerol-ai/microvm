@@ -57,15 +57,13 @@ func (p *Proxy) handleExplicit(c net.Conn) {
 	src, ok := p.src.Source(peerAddr(c))
 	if !ok {
 		p.observe(Decision{Reason: ReasonUnknownSource})
-		writeHTTPError(c, http.StatusForbidden, "aerolvm egress policy: this address is not a sandbox this gateway serves")
-		_ = c.Close()
+		p.refuseUnread(c, "aerolvm egress policy: this address is not a sandbox this gateway serves")
 		return
 	}
 	id := src.Spec.ID
 	if src.Blocked != 0 {
 		p.observe(Decision{SandboxID: id, Reason: ReasonBlocked, Mode: src.Mode})
-		writeHTTPError(c, http.StatusForbidden, "aerolvm egress policy: egress is blocked for this sandbox")
-		_ = c.Close()
+		p.refuseUnread(c, "aerolvm egress policy: egress is blocked for this sandbox")
 		return
 	}
 	release, ok := p.limit.TryAcquire(id, nil, nil)
@@ -107,6 +105,40 @@ func (p *Proxy) handleExplicit(c net.Conn) {
 		return
 	}
 	p.serveHTTPLoop(c, br, src, netip.AddrPort{}, httpMode{first: req, target: absoluteTarget, explicit: true})
+}
+
+// maxRefusedInput bounds what refuseUnread reads and drops from a client
+// it has refused: a request head, with room to spare.
+const maxRefusedInput = 64 << 10
+
+// refuseUnread answers 403 on a connection the proxy refuses before reading
+// its request (a source that is not, or no longer, an attached sandbox; a
+// blocked one), so the client gets the whole answer. Closing a socket whose
+// input (the client's request) is unread makes Linux send a reset, which
+// drops whatever of the answer has not gone out yet. writeHTTPError sends
+// the answer in one write, so it has normally gone out before the close.
+// The drain makes it certain where it can: the answer ends with a FIN, and
+// the client's input is read and dropped until the client closes, or for
+// refuseDrainTime and maxRefusedInput at most.
+//
+// This runs before the connection caps, which do not count it, so the drain
+// has its own: refuseDrainSlots connections at a time. A refusal that finds
+// every slot taken closes at once, keeping only the one-write answer.
+func (p *Proxy) refuseUnread(c net.Conn, msg string) {
+	writeHTTPError(c, http.StatusForbidden, msg)
+	select {
+	case p.refuseDrain <- struct{}{}:
+		defer func() { <-p.refuseDrain }()
+	default:
+		_ = c.Close()
+		return
+	}
+	if hc, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+	}
+	_ = c.SetReadDeadline(time.Now().Add(min(p.cfg.HelloTimeout, refuseDrainTime)))
+	_, _ = io.CopyN(io.Discard, c, maxRefusedInput)
+	_ = c.Close()
 }
 
 // absoluteTarget is a plain proxy request's destination: the host and port

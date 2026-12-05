@@ -189,6 +189,31 @@ func (u *unreportedLoad) load(nodeID string) (capacity.Request, map[string]int, 
 	return n.sum, n.runtimes, true
 }
 
+// frozen is each node's load as of now, copied under one read lock, for a
+// reader that looks nodes up many times against members it read once: a
+// decommission pass's view (evacuate_view.go). Looked up live, a heartbeat
+// stored during the pass clears load that the view's older copy of that
+// member does not show, and the load counts nowhere for the rest of the
+// pass.
+//
+// The runtime maps are shared, not copied: record and reported replace a
+// node's map, never write one in place. The copy keeps no entries, so it
+// is read with load only: never recorded into or cleared.
+func (u *unreportedLoad) frozen() *unreportedLoad {
+	if u == nil {
+		return nil
+	}
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	out := &unreportedLoad{seq: u.seq, nodes: make(map[string]*unreportedNodeLoad, len(u.nodes))}
+	sums := make([]unreportedNodeLoad, 0, len(u.nodes))
+	for id, n := range u.nodes {
+		sums = append(sums, unreportedNodeLoad{sum: n.sum, runtimes: n.runtimes})
+		out.nodes[id] = &sums[len(sums)-1]
+	}
+	return out
+}
+
 // pendingLoad is what placement adds to each node's last capacity heartbeat:
 // reservations still in flight (the FSM) and load the FSM stopped counting
 // that the heartbeat does not show yet.

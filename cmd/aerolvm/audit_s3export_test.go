@@ -156,6 +156,16 @@ func newDenseAuditNode(id string, start time.Time, n, per int, step time.Duratio
 	return node
 }
 
+// denseNodeStart is where a walk test's dense node starts: yesterday at
+// 00:00 UTC, so its two hours of batches are in the past and all on one
+// day. A start of now-3h put them across midnight when a test ran between
+// 02:53 and 02:59 UTC: the walk's first day then held one to three
+// batches, so no more downloads than that could run at once, and the
+// Ctrl-C case waited in vain for four (CI run 47470309422).
+func denseNodeStart() time.Time {
+	return time.Now().UTC().Truncate(24 * time.Hour).Add(-24 * time.Hour)
+}
+
 func (n *auditNode) putExport(fake *s3fake.Server) {
 	for _, b := range n.batches {
 		fake.Put("audit", b.key, batchBody(b.evs))
@@ -207,7 +217,7 @@ func TestAuditSearchReadsS3BatchesInParallel(t *testing.T) {
 	fake := auditFake(t)
 	w := watchS3(t, fake)
 	w.pairUp, w.delay = true, time.Millisecond
-	start := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Minute)
+	start := denseNodeStart()
 	node := newDenseAuditNode("node-a", start, 120, 2, time.Minute)
 	node.putExport(fake)
 
@@ -239,7 +249,7 @@ func TestAuditSearchReadsS3BatchesInParallel(t *testing.T) {
 // 1 is the old one-at-a-time reader, and a value out of range is a usage
 // error on every verb that reads the export.
 func TestAuditFetchConcurrencyFlag(t *testing.T) {
-	start := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Minute)
+	start := denseNodeStart()
 	for _, n := range []int{1, 3} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			fake := auditFake(t)
@@ -271,7 +281,7 @@ func TestAuditFetchConcurrencyFlag(t *testing.T) {
 // the export, a batch that cannot be read, a body cut short, Ctrl-C) the
 // downloads in flight are stopped and nothing is left under TMPDIR.
 func TestAuditS3SpoolIsRemovedOnEveryExit(t *testing.T) {
-	start := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Minute)
+	start := denseNodeStart()
 	node := newDenseAuditNode("node-a", start, 120, 2, time.Minute)
 	mid := node.batches[30].key[strings.LastIndex(node.batches[30].key, "/")+1:]
 	cases := []struct {
