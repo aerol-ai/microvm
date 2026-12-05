@@ -64,7 +64,9 @@ spec:
       # NodePool would then wait on them. m4-eks.sh down deletes their
       # namespaces first; this bounds it if something is left.
       terminationGracePeriod: 10m
-  # The cost cap: never more than this many CPUs of machines at once.
+  # The cost cap: never more than this many CPUs of machines at once
+  # (M4_MAX_CPU, 20 by default: room for the proof's machines with N1's
+  # still up; m4-eks.sh says why).
   limits:
     cpu: "@@MAX_CPU@@"
   disruption:
