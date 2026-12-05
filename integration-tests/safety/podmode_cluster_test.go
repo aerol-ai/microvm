@@ -250,10 +250,10 @@ func TestPodmodeClusterCutOn(t *testing.T) {
 	needTools(t, "python3")
 	script := cutOnHarness(t)
 	const crdRead = "k get crd clusternetworkpolicies.networking.k8s.aws --ignore-not-found -o name"
-	liftNP := []string{"k -n aerolvm-workers delete networkpolicy podcluster-partition --ignore-not-found --wait=false --request-timeout=10s",
-		"k -n aerolvm-workers get networkpolicy podcluster-partition --ignore-not-found -o name --request-timeout=10s"}
-	liftCNP := []string{"k delete clusternetworkpolicy podcluster-partition --ignore-not-found --wait=false --request-timeout=10s",
-		"k get clusternetworkpolicy podcluster-partition --ignore-not-found -o name --request-timeout=10s"}
+	liftNP := strings.Split(strings.TrimSpace(liftCalls("-n aerolvm-workers ", "networkpolicy", "dg")), "\n")
+	liftCNP := strings.Split(strings.TrimSpace(liftCalls("", "clusternetworkpolicy", "dg")), "\n")
+	const forbidden = `Error from server (Forbidden): user "arn:aws:sts::111122223333:assumed-role/x" cannot create`
+	const forbiddenMasked = `Error from server (Forbidden): user "arn:aws:sts::<account>:assumed-role/x" cannot create`
 	for _, c := range []struct {
 		name, eks, crd, crdWarn, crdErr, applyErr string
 		rc                                        string // cut_on's line
@@ -271,10 +271,14 @@ func TestPodmodeClusterCutOn(t *testing.T) {
 		{"EKS with it, a warning on stderr", "1", "1", "W1205 an exec plugin's warning", "", "", "rc=0 by=ClusterNetworkPolicy tried=ClusterNetworkPolicy err=\n",
 			append([]string{crdRead, "k apply -f -"}, liftCNP...), "ClusterNetworkPolicy"},
 		// Refused: nothing is known to be made, but cut_tried keeps the kind,
-		// so the end (and the exit) still delete it and read it back.
-		{"EKS, apply refused", "1", "1", "", "", `Error from server (Forbidden): user "arn:aws:sts::111122223333:assumed-role/x" cannot create`,
-			`rc=1 by= tried=ClusterNetworkPolicy err=Error from server (Forbidden): user "arn:aws:sts::<account>:assumed-role/x" cannot create`,
+		// so the end (and the exit) still delete it and read it back. What
+		// kubectl said is masked.
+		{"EKS, apply refused", "1", "1", "", "", forbidden,
+			"rc=1 by= tried=ClusterNetworkPolicy err=" + forbiddenMasked,
 			append([]string{crdRead, "k apply -f -"}, liftCNP...), "ClusterNetworkPolicy"},
+		{"kind, apply refused", "0", "", "", "", forbidden,
+			"rc=1 by= tried=NetworkPolicy err=" + forbiddenMasked,
+			append([]string{"k -n aerolvm-workers apply -f -"}, liftNP...), "NetworkPolicy"},
 		{"EKS, the read of the resource fails", "1", "", "", "Unable to connect to the server: net/http: TLS handshake timeout (arn:aws:eks:us-east-1:111122223333:cluster/x)", "",
 			"rc=1 by= tried= err=could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server: net/http: TLS handshake timeout (arn:aws:eks:us-east-1:<account>:cluster/x)",
 			[]string{crdRead}, ""},
@@ -376,11 +380,29 @@ func runPodmodeHarnessRC(t *testing.T, script string, env ...string) (string, in
 	return string(out), 0
 }
 
+// liftCalls spells lift_cut's kubectl calls, as a k stub records them: d
+// a delete, g a read. ns is "" or "-n <namespace> ".
+func liftCalls(ns, kind, calls string) string {
+	del := "k " + ns + "delete " + kind + " podcluster-partition --ignore-not-found --wait=false --request-timeout=10s\n"
+	read := "k " + ns + "get " + kind + ` podcluster-partition --ignore-not-found --request-timeout=10s -o jsonpath={"policy="}{.metadata.name}{" deleting="}{.metadata.deletionTimestamp}{" end"}` + "\n"
+	var b strings.Builder
+	for _, c := range calls {
+		if c == 'd' {
+			b.WriteString(del)
+		} else {
+			b.WriteString(read)
+		}
+	}
+	return b.String()
+}
+
 // liftStub is a k for lift_cut: it records each call; a delete fails with
 // STUB_DEL_ERR when set; each read (get) answers with the next line of
-// $OUT/get.answers (the last again once they run out): GONE (nothing),
-// WARN (a warning on stderr, nothing on stdout), THERE (the policy's
-// name) or "ERR <words>" (those words on stderr, and exit 1).
+// $OUT/get.answers (the last again once they run out), as kubectl's
+// jsonpath does: GONE (nothing), WARN (a warning on stderr, nothing on
+// stdout), THERE (the policy, with no deletionTimestamp), DELETING (the
+// policy, with one: a finalizer holds it) or "ERR <words>" (those words
+// on stderr, and exit 1).
 const liftStub = `sleep() { echo sleep >> "$OUT/sleeps"; }
 k() {
   echo "k $*" >> "$OUT/calls"
@@ -394,37 +416,62 @@ k() {
       [ -n "$a" ] || a="$(tail -n 1 "$OUT/get.answers")"
       case "$a" in
         WARN) echo "W1205 an exec plugin's warning" >&2 ;;
-        THERE) echo "clusternetworkpolicy.networking.k8s.aws/podcluster-partition" ;;
+        THERE) printf 'policy=podcluster-partition deleting= end' ;;
+        DELETING) printf 'policy=podcluster-partition deleting=2026-12-05T10:00:00Z end' ;;
         ERR*) echo "${a#ERR }" >&2; return 1 ;;
       esac ;;
   esac
 }`
 
 // lift_cut deletes the cut's policy and reads it back until the API says
-// it is gone, 5 tries at most, 2 s apart. One still there, or no read that
-// worked, is a FAIL line that fails the run, with kubectl's last words,
-// masked (review of #1618: a delete that failed went unseen, and the run
-// passed with the worker still cut off). A warning on stderr is not the
-// policy.
+// it is gone, 2 s apart. One still there with no deletionTimestamp (5
+// tries), or 5 reads that fail, is a FAIL line that fails the run, with
+// kubectl's last words, masked (review of #1618: a delete that failed went
+// unseen, and the run passed with the worker still cut off). One being
+// deleted is waited for, with no new delete, up to 30 reads: EKS's
+// finalizer holds a ClusterNetworkPolicy for a while (second review of
+// #1618: with 5 reads that was a FAIL that stuck). A warning on stderr is
+// not the policy.
 func TestPodmodeClusterLiftCut(t *testing.T) {
 	needTools(t, "python3")
 	script := podmodeHarness(t, `wns=aerolvm-workers partition=podcluster-partition
 `+liftStub, []string{"lift_cut"}, `lift_cut "at the step's end" $STUB_ARGS; echo "rc=$? failed=$failed"`)
 	const unauth = "error: You must be logged in to the server (Unauthorized) arn:aws:sts::111122223333:assumed-role/x"
 	const unauthMasked = "error: You must be logged in to the server (Unauthorized) arn:aws:sts::<account>:assumed-role/x"
+	const fail = "FAIL the cut is lifted at the step's end: "
 	for _, c := range []struct {
 		name, args, delErr, answers, want string
-		tries                             int
+		calls                             string // d a delete, g a read
 	}{
-		{"gone at the first read", "clusternetworkpolicy", "", "GONE", "rc=0 failed=0\n", 1},
-		{"gone, with a warning", "networkpolicy -n aerolvm-workers", "", "WARN", "rc=0 failed=0\n", 1},
-		{"a failed read, still there, then gone", "clusternetworkpolicy", "", "ERR Unable to connect to the server\nTHERE\nGONE", "rc=0 failed=0\n", 3},
-		{"still there", "clusternetworkpolicy", "", "THERE",
-			"FAIL the cut is lifted at the step's end: clusternetworkpolicy podcluster-partition: it is still there after 5 deletes, 2 s apart. " +
-				"The last delete said: nothing; the last read: clusternetworkpolicy.networking.k8s.aws/podcluster-partition\nrc=1 failed=1\n", 5},
+		{"gone at the first read", "clusternetworkpolicy", "", "GONE", "rc=0 failed=0\n", "dg"},
+		{"gone, with a warning", "networkpolicy -n aerolvm-workers", "", "WARN", "rc=0 failed=0\n", "dg"},
+		{"a failed read, still there, then gone", "clusternetworkpolicy", "", "ERR Unable to connect to the server\nTHERE\nGONE", "rc=0 failed=0\n", "dgdgdg"},
+		{"being deleted for 6 reads, then gone", "clusternetworkpolicy", "", strings.Repeat("DELETING\n", 6) + "GONE", "rc=0 failed=0\n", "dggggggg"},
+		// A failed read is not "being deleted": the delete is sent again.
+		{"being deleted, a failed read, then gone", "clusternetworkpolicy", "", "DELETING\nERR Unable to connect to the server\nGONE", "rc=0 failed=0\n", "dggdg"},
+		{"being deleted for 29 reads, then gone", "clusternetworkpolicy", "", strings.Repeat("DELETING\n", 29) + "GONE", "rc=0 failed=0\n", "d" + strings.Repeat("g", 30)},
+		{"still being deleted after 30 reads", "clusternetworkpolicy", "", "DELETING",
+			fail + "clusternetworkpolicy podcluster-partition: it was still being deleted after 30 reads, 2 s apart (a finalizer holds it). " +
+				"The last delete said: nothing; the last read: policy=podcluster-partition deleting=2026-12-05T10:00:00Z end\nrc=1 failed=1\n",
+			"d" + strings.Repeat("g", 30)},
+		// The 30th read fails: the reason does not blame a finalizer.
+		{"being deleted for 29 reads, then a failed read", "clusternetworkpolicy", "", strings.Repeat("DELETING\n", 29) + "ERR Unable to connect to the server",
+			fail + "clusternetworkpolicy podcluster-partition: it did not go in 30 reads, 2 s apart. " +
+				"The last delete said: nothing; the last read: Unable to connect to the server\nrc=1 failed=1\n",
+			"d" + strings.Repeat("g", 30)},
+		{"still there, and not being deleted", "clusternetworkpolicy", "", "THERE",
+			fail + "clusternetworkpolicy podcluster-partition: it is still there, and not being deleted, after 5 deletes, 2 s apart. " +
+				"The last delete said: nothing; the last read: policy=podcluster-partition deleting= end\nrc=1 failed=1\n",
+			strings.Repeat("dg", 5)},
+		// Being deleted does not reset the count of the times it was there.
+		{"there, being deleted, there again", "clusternetworkpolicy", "", "THERE\nTHERE\nDELETING\nTHERE",
+			fail + "clusternetworkpolicy podcluster-partition: it is still there, and not being deleted, after 5 deletes, 2 s apart. " +
+				"The last delete said: nothing; the last read: policy=podcluster-partition deleting= end\nrc=1 failed=1\n",
+			"dgdgdggdgdg"},
 		{"the login is lost", "networkpolicy -n aerolvm-workers", unauth, "ERR " + unauth,
-			"FAIL the cut is lifted at the step's end: networkpolicy podcluster-partition: no read of it worked in 5 tries. " +
-				"The last delete said: " + unauthMasked + "; the last read: " + unauthMasked + "\nrc=1 failed=1\n", 5},
+			fail + "networkpolicy podcluster-partition: 5 reads of it failed. " +
+				"The last delete said: " + unauthMasked + "; the last read: " + unauthMasked + "\nrc=1 failed=1\n",
+			strings.Repeat("dg", 5)},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -436,13 +483,59 @@ func TestPodmodeClusterLiftCut(t *testing.T) {
 			if ns != "" {
 				ns += " "
 			}
-			one := "k " + ns + "delete " + kind + " podcluster-partition --ignore-not-found --wait=false --request-timeout=10s\n" +
-				"k " + ns + "get " + kind + " podcluster-partition --ignore-not-found -o name --request-timeout=10s\n"
-			if calls := readLog(t, filepath.Join(dir, "calls")); calls != strings.Repeat(one, c.tries) {
-				t.Errorf("calls:\n%s\nwant %d times:\n%s", calls, c.tries, one)
+			if calls, want := readLog(t, filepath.Join(dir, "calls")), liftCalls(ns, kind, c.calls); calls != want {
+				t.Errorf("calls:\n%s\nwant (%s):\n%s", calls, c.calls, want)
 			}
-			if n := strings.Count(readLog(t, filepath.Join(dir, "sleeps")), "sleep"); n != c.tries-1 {
-				t.Errorf("%d sleeps, want %d: none after the last try", n, c.tries-1)
+			reads := strings.Count(c.calls, "g")
+			if n := strings.Count(readLog(t, filepath.Join(dir, "sleeps")), "sleep"); n != reads-1 {
+				t.Errorf("%d sleeps, want %d: one between reads, none after the last", n, reads-1)
+			}
+		})
+	}
+}
+
+// The second review of #1618, in its own shape: the cut is lifted at the
+// step's end, then the exit lifts whatever is left. A ClusterNetworkPolicy
+// that EKS's finalizer holds for a while is waited for, and neither lift
+// FAILs. One held past the bound, or one the delete did not reach, FAILs
+// at the step's end and again on exit, and the run exits 1.
+func TestPodmodeClusterLiftWaitsForTheFinalizer(t *testing.T) {
+	needTools(t, "python3")
+	script := podmodeHarness(t, `wns=aerolvm-workers partition=podcluster-partition cut_tried=ClusterNetworkPolicy pf="" auth="" made=()
+`+liftStub, []string{"cleanup", "lift_cut", "cut_off_end"},
+		`cut_off_end "at the step's end"; echo "after the step: tried=$cut_tried failed=$failed"; cleanup`)
+	held := func(when, reads string) string {
+		return "FAIL the cut is lifted " + when + ": clusternetworkpolicy podcluster-partition: it was still being deleted after " + reads +
+			" reads, 2 s apart (a finalizer holds it). The last delete said: nothing; the last read: policy=podcluster-partition deleting=2026-12-05T10:00:00Z end\n"
+	}
+	there := func(when string) string {
+		return "FAIL the cut is lifted " + when + ": clusternetworkpolicy podcluster-partition: it is still there, and not being deleted, after 5 deletes, 2 s apart. " +
+			"The last delete said: nothing; the last read: policy=podcluster-partition deleting= end\n"
+	}
+	for _, c := range []struct {
+		name, answers, want, calls string
+		rc                         int
+	}{
+		{"held for 6 reads, then gone", strings.Repeat("DELETING\n", 6) + "GONE",
+			"after the step: tried= failed=0\n== podmode-cluster.sh: no step FAILed\n", "dggggggg", 0},
+		{"held past the bound", "DELETING",
+			held("at the step's end", "30") + "after the step: tried=ClusterNetworkPolicy failed=1\n" + held("on exit", "30") +
+				"== podmode-cluster.sh: some steps FAILED\n",
+			"d" + strings.Repeat("g", 30) + "d" + strings.Repeat("g", 30), 1},
+		{"never marked for deletion", "THERE",
+			there("at the step's end") + "after the step: tried=ClusterNetworkPolicy failed=1\n" + there("on exit") +
+				"== podmode-cluster.sh: some steps FAILED\n",
+			strings.Repeat("dg", 10), 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeAnswers(t, dir, "get", c.answers)
+			got, rc := runPodmodeHarnessRC(t, script, "OUT="+dir)
+			if got != c.want || rc != c.rc {
+				t.Errorf("exit %d, output:\n%s\nwant exit %d:\n%s", rc, got, c.rc, c.want)
+			}
+			if calls, want := readLog(t, filepath.Join(dir, "calls")), liftCalls("", "clusternetworkpolicy", c.calls); calls != want {
+				t.Errorf("calls:\n%s\nwant (%s):\n%s", calls, c.calls, want)
 			}
 		})
 	}
@@ -458,24 +551,22 @@ func TestPodmodeClusterCleanupEndsTheCut(t *testing.T) {
 	needTools(t, "python3")
 	script := podmodeHarness(t, `wns=aerolvm-workers partition=podcluster-partition cut_tried="$STUB_TRIED" pf="" auth="" made=()
 `+liftStub, []string{"cleanup", "lift_cut", "cut_off_end"}, `cleanup`)
-	lift := func(ns, kind string) string {
-		return "k " + ns + "delete " + kind + " podcluster-partition --ignore-not-found --wait=false --request-timeout=10s\n" +
-			"k " + ns + "get " + kind + " podcluster-partition --ignore-not-found -o name --request-timeout=10s\n"
-	}
+	np := func(calls string) string { return liftCalls("-n aerolvm-workers ", "networkpolicy", calls) }
+	cnp := func(calls string) string { return liftCalls("", "clusternetworkpolicy", calls) }
 	const unauth = "error: You must be logged in to the server (Unauthorized)"
 	for _, c := range []struct {
 		name, tried, delErr, answers, calls, want string
 		rc                                        int
 	}{
 		{"no cut tried", "", "", "GONE", "", "== podmode-cluster.sh: no step FAILed\n", 0},
-		{"the NetworkPolicy", "NetworkPolicy", "", "GONE", lift("-n aerolvm-workers ", "networkpolicy"), "== podmode-cluster.sh: no step FAILed\n", 0},
-		{"the ClusterNetworkPolicy", "ClusterNetworkPolicy", "", "GONE", lift("", "clusternetworkpolicy"), "== podmode-cluster.sh: no step FAILed\n", 0},
-		{"the login is lost", "ClusterNetworkPolicy", unauth, "ERR " + unauth, strings.Repeat(lift("", "clusternetworkpolicy"), 5),
-			"FAIL the cut is lifted on exit: clusternetworkpolicy podcluster-partition: no read of it worked in 5 tries. The last delete said: " + unauth +
+		{"the NetworkPolicy", "NetworkPolicy", "", "GONE", np("dg"), "== podmode-cluster.sh: no step FAILed\n", 0},
+		{"the ClusterNetworkPolicy", "ClusterNetworkPolicy", "", "GONE", cnp("dg"), "== podmode-cluster.sh: no step FAILed\n", 0},
+		{"the login is lost", "ClusterNetworkPolicy", unauth, "ERR " + unauth, cnp(strings.Repeat("dg", 5)),
+			"FAIL the cut is lifted on exit: clusternetworkpolicy podcluster-partition: 5 reads of it failed. The last delete said: " + unauth +
 				"; the last read: " + unauth + "\n== podmode-cluster.sh: some steps FAILED\n", 1},
-		{"a NetworkPolicy that stays", "NetworkPolicy", "", "THERE", strings.Repeat(lift("-n aerolvm-workers ", "networkpolicy"), 5),
-			"FAIL the cut is lifted on exit: networkpolicy podcluster-partition: it is still there after 5 deletes, 2 s apart. The last delete said: nothing; " +
-				"the last read: clusternetworkpolicy.networking.k8s.aws/podcluster-partition\n== podmode-cluster.sh: some steps FAILED\n", 1},
+		{"a NetworkPolicy that stays", "NetworkPolicy", "", "THERE", np(strings.Repeat("dg", 5)),
+			"FAIL the cut is lifted on exit: networkpolicy podcluster-partition: it is still there, and not being deleted, after 5 deletes, 2 s apart. " +
+				"The last delete said: nothing; the last read: policy=podcluster-partition deleting= end\n== podmode-cluster.sh: some steps FAILED\n", 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()

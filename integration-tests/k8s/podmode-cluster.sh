@@ -35,8 +35,9 @@
 #     cut off from the network (on kind a deny-all NetworkPolicy on its
 #     pod, on EKS a ClusterNetworkPolicy Deny) keeps its sandbox pods; the
 #     operator sweeps only a worker gone for good. The cut is lifted at the
-#     step's end and again on exit, and read back each time: one still
-#     there is a FAIL.
+#     step's end and again on exit, and read back each time: one being
+#     deleted is waited for, about 60 s at most; one still there after
+#     that is a FAIL.
 # AEROL_PODCLUSTER_KEEP=1 keeps the sandboxes for a look afterwards. Exits 0
 # only when no step FAILed; a step that cannot run is a FAIL, and the
 # script stopping early is one too.
@@ -779,27 +780,53 @@ EOF
   cut_by=NetworkPolicy
 }
 # lift_cut <when> <kind> [-n <namespace>]: deletes the cut's policy of that
-# kind, then reads it back, up to 5 times, 2 s apart, until the API says it
-# is gone (an empty answer to --ignore-not-found). A FAIL line (failed=1)
-# when it is still there or no read worked, with kubectl's last words,
-# masked: a worker left cut off reads as lost to what runs next
-# (m4-eks.sh's final check). Before, a delete that failed ("You must be
-# logged in to the server") went unseen and the run passed (review of
-# #1618). --wait=false and --request-timeout keep it short: a finalizer
-# or an API that does not answer must not hold the exit for long.
+# kind, then reads it back, 2 s apart, until the API says it is gone (an
+# empty answer to --ignore-not-found). A FAIL line (failed=1) when it does
+# not go, with kubectl's last words, masked: a worker left cut off reads
+# as lost to what runs next (m4-eks.sh's final check). Before, a delete
+# that failed ("You must be logged in to the server") went unseen and the
+# run passed (review of #1618).
+#
+# A policy being deleted (it has a deletionTimestamp) is waited for, up to
+# 30 reads (about 60 s). EKS's controller keeps a finalizer on it
+# (networking.k8s.aws/cnp-resources on a ClusterNetworkPolicy) until it
+# has taken the rules away, so it can be read for a while after the
+# delete. With 5 reads it gave a FAIL that stuck, though the policy went a
+# moment later (second review of #1618). A policy still there with no
+# deletionTimestamp (the delete did not take), or a read that fails, is a
+# bad try: the delete is sent again, and 5 bad tries of one kind end the
+# wait. --wait=false and --request-timeout keep each call short.
 lift_cut() {
-  local when="$1" kind="$2" del="" got="" rc=0 i why
+  local when="$1" kind="$2" del="" got="" rc i state="" there=0 unread=0 why
   shift 2
-  for i in 1 2 3 4 5; do
-    del="$(k "$@" delete "$kind" "$partition" --ignore-not-found --wait=false --request-timeout=10s 2>&1)"
+  for i in $(seq 1 30); do
+    # Once it is being deleted, another delete changes nothing.
+    [[ "$state" == deleting ]] || del="$(k "$@" delete "$kind" "$partition" --ignore-not-found --wait=false --request-timeout=10s 2>&1)"
     rc=0
-    got="$(k "$@" get "$kind" "$partition" --ignore-not-found -o name --request-timeout=10s 2>&1)" || rc=$?
-    # The name, not just any output: a warning on stderr is not the policy.
-    [[ "$rc" == 0 && "$got" != *"/$partition"* ]] && return 0
-    [[ "$i" == 5 ]] || sleep 2
+    got="$(k "$@" get "$kind" "$partition" --ignore-not-found --request-timeout=10s -o jsonpath='{"policy="}{.metadata.name}{" deleting="}{.metadata.deletionTimestamp}{" end"}' 2>&1)" || rc=$?
+    # The policy's own line, not just any output: a warning on stderr is
+    # not the policy.
+    if [[ "$rc" != 0 ]]; then
+      state=unread unread=$((unread + 1))
+    elif [[ "$got" == *"policy=$partition deleting= end"* ]]; then
+      state=there there=$((there + 1))
+    elif [[ "$got" == *"policy=$partition deleting="*" end"* ]]; then
+      state=deleting
+    else
+      return 0
+    fi
+    [[ "$there" -lt 5 && "$unread" -lt 5 && "$i" -lt 30 ]] || break
+    sleep 2
   done
-  why="it is still there after 5 deletes, 2 s apart"
-  [[ "$rc" == 0 ]] || why="no read of it worked in 5 tries"
+  if [[ "$there" -ge 5 ]]; then
+    why="it is still there, and not being deleted, after 5 deletes, 2 s apart"
+  elif [[ "$unread" -ge 5 ]]; then
+    why="5 reads of it failed"
+  elif [[ "$state" == deleting ]]; then
+    why="it was still being deleted after 30 reads, 2 s apart (a finalizer holds it)"
+  else
+    why="it did not go in 30 reads, 2 s apart"
+  fi
   echo "FAIL the cut is lifted $when: $kind $partition: $why. The last delete said: $(printf '%s' "${del:-nothing}" | mask | tr '\n' ' ' | cut -c1-200); the last read: $(printf '%s' "${got:-nothing}" | mask | tr '\n' ' ' | cut -c1-200)"
   failed=1
   return 1

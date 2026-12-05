@@ -219,9 +219,11 @@ drain. Still open:
   the policy (its ClusterPolicyEndpoints). On a cluster without
   ClusterNetworkPolicy the proof falls back to the NetworkPolicy and says
   NOT PROVEN, as before; a failed read of whether the cluster has it is a
-  FAIL. The cut is lifted at the step's end and on exit, and read back: a
-  policy still there is a FAIL, as the worker would read as lost to the
-  final check.
+  FAIL. The cut is lifted at the step's end and on exit, and read back. A
+  policy being deleted is waited for, up to about 60 s: EKS's controller
+  keeps a finalizer on a ClusterNetworkPolicy until it has taken the
+  rules away. A policy still there after that, or not being deleted at
+  all, is a FAIL, as the worker would read as lost to the final check.
 - **The fenced pod ends by its own lease.** In m4p-1205b one failed
   `kubectl get` was read as "the pod is gone", while the pod was still
   Running. So the run did not see how the pod ended. The step now counts
