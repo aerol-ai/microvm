@@ -125,8 +125,22 @@ containers:
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       {{- /* A server makes a platform volume's record, from the same
-      settings the workers mount it with; a gateway needs none. */}}
-      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
+      settings the workers mount it with; a gateway needs none.
+      SB_CONFIDENTIAL_* goes to servers and gateways by its prefix, not a
+      list, so a new one needs no change here. The prefix also means a new
+      SB_CONFIDENTIAL_* setting must never name a worker-only file or
+      device that sandboxd checks at start: control pods have neither, so
+      they would not start. A server checks each confidential guest's
+      release against the KMS key, profiles and agents (internal/service
+      confidential_release.go). A gateway takes the public API
+      (edge-config.yaml). With the sealed env (#1600), GET
+      /v1/confidential is never forwarded: the gateway answers it from
+      its own settings, so the sealed env key it names
+      (SB_CONFIDENTIAL_ENV_KEY_ARN, SB_CONFIDENTIAL_ENV_PUBLIC_KEY) must be
+      the gateway's too. Neither runs a guest: the settings make no node a
+      confidential host (pkg/daemon confidentialHost needs
+      firecracker-nitro). */}}
+      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
       {{- end }}
       {{- end }}
