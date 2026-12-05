@@ -120,6 +120,23 @@ func serveBundles(src *Service, peer string) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
+// changedBundles serves the source's bundle with its last byte changed: the
+// header, the row and the first chunks open, the last chunk does not.
+func changedBundles(src *Service, peer string) *httptest.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+cluster.PublicInternalMovePath+"{id}/bundle", func(w http.ResponseWriter, r *http.Request) {
+		var b bytes.Buffer
+		if err := src.ExportMove(r.Context(), r.PathValue("id"), peer, &b); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		raw := b.Bytes()
+		raw[len(raw)-1] ^= 0xff
+		_, _ = w.Write(raw)
+	})
+	return httptest.NewServer(mux)
+}
+
 // A Firecracker sandbox moves from worker-a to worker-b with its memory: the
 // target ends up with the source's row, toolbox token included, and its
 // snapshot, held from the stale sweep until the swap, then starts.
@@ -181,7 +198,8 @@ func TestSnapshotMoveBetweenTwoWorkers(t *testing.T) {
 }
 
 // Only the named target gets the bundle, and only while the sandbox is
-// released; an import that cannot open the bundle leaves nothing behind.
+// released; an import that fails, before or after the bundle opens, leaves
+// nothing behind and logs nothing the bundle holds.
 func TestSnapshotMoveRefusals(t *testing.T) {
 	ctx := context.Background()
 	cipher, _ := secrets.NewCipher("", filepath.Join(t.TempDir(), "cluster.key"))
@@ -219,16 +237,49 @@ func TestSnapshotMoveRefusals(t *testing.T) {
 	}
 	// The target logs its refusal with the ids and the error the leader
 	// gets, and nothing the bundle holds.
-	for _, want := range []string{"level=WARN", "a sandbox moving here was not imported", "sandbox_id=sb-vm", "lifetime=inc-1", "source=worker-a", err.Error()} {
-		if !strings.Contains(logs.String(), want) {
-			t.Errorf("the target's log lacks %q:\n%s", want, logs.String())
+	refusalLogged := func(name, id, logs string, err error) {
+		t.Helper()
+		for _, want := range []string{"level=WARN", "a sandbox moving here was not imported", "sandbox_id=" + id, "lifetime=inc-1", "source=worker-a", err.Error()} {
+			if !strings.Contains(logs, want) {
+				t.Errorf("%s: the target's log lacks %q:\n%s", name, want, logs)
+			}
+		}
+		for _, secret := range []string{"guest-token", "vm memory"} {
+			if strings.Contains(logs, secret) {
+				t.Errorf("%s: the target's log has %q from the bundle:\n%s", name, secret, logs)
+			}
 		}
 	}
-	for _, secret := range []string{"guest-token", "vm memory"} {
-		if strings.Contains(logs.String(), secret) {
-			t.Errorf("the target's log has %q from the bundle:\n%s", secret, logs.String())
-		}
+	refusalLogged("another key", "sb-vm", logs.String(), err)
+
+	// The wrong key fails before the bundle opens, so the log above could
+	// not have held any of it. This import fails after: the bundle opens,
+	// its row (toolbox token included) is read, and the memory is on its
+	// way in when the bundle's changed last chunk does not open.
+	srcRT.snapshot = bytes.Repeat([]byte("vm memory "), 20_000)
+	if err := src.store.Create(ctx, &models.Sandbox{ID: "sb-late", Name: "sb-late", Image: "alpine", Runtime: models.RuntimeFirecracker,
+		Status: models.SandboxStatusStarted, ContainerID: "vm-late", ToolboxToken: "guest-token"}); err != nil {
+		t.Fatal(err)
 	}
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-late", "worker-b", "", ""); got != MoveReleased {
+		t.Fatalf("release = %q", got)
+	}
+	changed := changedBundles(src, "worker-b")
+	defer changed.Close()
+	late, lateRT, lateC := moveWorker(t, "worker-b", cipher)
+	lateC.srv = changed
+	var lateLogs bytes.Buffer
+	late.logger = slog.New(slog.NewTextHandler(&lateLogs, nil))
+	err = late.ImportMove(ctx, "sb-late", "worker-a", nil)
+	// Chunk 0 holds the row: a later chunk failing means it was read.
+	if err == nil || !strings.Contains(err.Error(), "does not open") || strings.Contains(err.Error(), "chunk 0 ") {
+		t.Fatalf("import of a bundle changed in its last chunk = %v, want a later chunk that does not open", err)
+	}
+	if _, err := late.store.Get(ctx, "sb-late"); err == nil || late.movesIn.held("sb-late", time.Now()) || lateRT.dropped == 0 {
+		t.Fatalf("a failed import left something: row err %v, held %v, dropped %d", err, late.movesIn.held("sb-late", time.Now()), lateRT.dropped)
+	}
+	refusalLogged("a changed last chunk", "sb-late", lateLogs.String(), err)
+
 	// A sandbox that is not Firecracker is not moved by snapshot, and never
 	// will be from here: refused for good, so the leader stops asking.
 	_ = src.store.Create(ctx, &models.Sandbox{ID: "sb-ctr", Name: "sb-ctr", Image: "alpine", Runtime: models.RuntimeGvisor, Status: models.SandboxStatusStarted})

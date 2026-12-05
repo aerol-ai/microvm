@@ -109,6 +109,10 @@ func TestEventClearsAreOwnerChecked(t *testing.T) {
 				}
 				var err error
 				if event == "stop" {
+					// The event reads the row before it gets here.
+					if err := st.Create(ctx, old); err != nil {
+						t.Fatal(err)
+					}
 					err = svc.markSandboxStopped(ctx, old, docker.DockerEvent{SandboxID: old.ID, Action: "die", Time: now})
 				} else {
 					err = svc.handleDestroyEvent(ctx, old)

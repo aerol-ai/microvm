@@ -2546,12 +2546,15 @@ func (s *Store) Upsert(ctx context.Context, sandbox *models.Sandbox) error {
 	//
 	// The same staleness rule covers status_reason and exit_code: the writer
 	// that changes the status says why, and a write that keeps the status
-	// keeps the reason. Every path that changes status (the API stop, the
-	// die event, reconcile, start) writes the whole row from its own earlier
-	// read, so without it a duplicate event, or a reconcile pass that read
-	// the row a moment before a stop, would replace "user_stop" with its own
-	// guess. A reason that changes with no status change goes through
-	// SetStatusReason.
+	// keeps the reason. WriteRunState, which every lifecycle step uses now,
+	// keeps the same rule: without it a duplicate event, or a reconcile pass
+	// that read the row a moment before a stop, would replace "user_stop"
+	// with its own guess. A reason that changes with no status change goes
+	// through SetStatusReason.
+	//
+	// No lifecycle step writes the whole row any more: each records only
+	// its run state (WriteRunState) or its own columns, so a change another
+	// writer made after the step's read is kept.
 	//
 	// The restart-on-failure backoff state (restart_failures, restart_at,
 	// last_restarted_at) is not updated here at all: only ScheduleRestart,
