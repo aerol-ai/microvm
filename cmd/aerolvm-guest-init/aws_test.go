@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -160,6 +161,137 @@ func (f *fakeAWS) nextOdd(kind string) func(http.ResponseWriter) {
 	return nil
 }
 
+// coseDoc is a document as the NSM writes one, as far as the init reads
+// it: a COSE_Sign1 whose payload is an indefinite-length map, with pcrs
+// (an indefinite-length map with integer keys) and the timestamp in
+// milliseconds. pcrs holds the PCRs given, which for fakeNSM are the
+// locked ones (lockedPCRs).
+func coseDoc(at time.Time, pub []byte, pcrs map[int][]byte) []byte {
+	payload := []byte{0xBF}
+	payload = cborBytes(cborText(payload, "module_id"), []byte("i-test"))
+	payload = cborText(payload, "pcrs")
+	payload = append(payload, 0xBF)
+	for _, i := range slices.Sorted(maps.Keys(pcrs)) {
+		payload = cborBytes(cborHead(payload, 0, i), pcrs[i])
+	}
+	payload = append(payload, 0xFF)
+	payload = cborText(payload, "timestamp")
+	payload = cborHead(payload, 0, 0) // placeholder replaced below
+	payload = payload[:len(payload)-1]
+	ms := uint64(at.UnixMilli())
+	payload = append(payload, 0x1B, byte(ms>>56), byte(ms>>48), byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms))
+	payload = cborBytes(cborText(payload, "public_key"), pub)
+	payload = append(payload, 0xFF)
+	doc := []byte{0x84}
+	doc = cborBytes(doc, []byte{0xA1, 0x01, 0x38, 0x22})
+	doc = append(doc, 0xA0)
+	doc = cborBytes(doc, payload)
+	return cborBytes(doc, make([]byte, 96))
+}
+
+// docField is where field name's value starts in the payload of a
+// document coseDoc made. docField, docPCRs and docPublicKey are in this
+// file because the ECDH spike's module takes it (TestM2ECDHSpikeTool),
+// and the spike's fakes use them too.
+func docField(doc []byte, name string) ([]byte, error) {
+	v, _, err := cborDecode(doc, 0)
+	arr, ok := v.([]any)
+	if err != nil || !ok || len(arr) != 4 {
+		return nil, fmt.Errorf("not a COSE_Sign1: %v", err)
+	}
+	payload, _ := arr[2].([]byte)
+	if len(payload) == 0 || payload[0] != 0xBF {
+		return nil, errors.New("the payload is not an indefinite map")
+	}
+	for b := payload[1:]; len(b) > 0 && b[0] != 0xFF; {
+		k, rest, err := cborDecode(b, 0)
+		if err != nil {
+			return nil, err
+		}
+		if k == name {
+			return rest, nil
+		}
+		if b, err = cborSkip(rest, 0); err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("no %s", name)
+}
+
+// docPCRs reads the pcrs of a document coseDoc made, by index: what KMS
+// reads the kms:RecipientAttestation:PCR keys from.
+func docPCRs(doc []byte) (map[int][]byte, error) {
+	rest, err := docField(doc, "pcrs")
+	if err != nil {
+		return nil, err
+	}
+	if len(rest) == 0 || rest[0] != 0xBF {
+		return nil, errors.New("pcrs is not an indefinite map")
+	}
+	pcrs := map[int][]byte{}
+	for rest = rest[1:]; len(rest) > 0 && rest[0] != 0xFF; {
+		var i, value any
+		if i, rest, err = cborDecode(rest, 0); err != nil {
+			return nil, err
+		}
+		if value, rest, err = cborDecode(rest, 0); err != nil {
+			return nil, err
+		}
+		pcrs[int(i.(uint64))] = value.([]byte)
+	}
+	return pcrs, nil
+}
+
+// docPublicKey is the public_key of a document coseDoc made: the key KMS
+// encrypts its answer to.
+func docPublicKey(doc []byte) ([]byte, error) {
+	rest, err := docField(doc, "public_key")
+	if err != nil {
+		return nil, err
+	}
+	v, _, err := cborDecode(rest, 0)
+	pub, ok := v.([]byte)
+	if err != nil || !ok {
+		return nil, fmt.Errorf("public_key is not bytes: %v", err)
+	}
+	return pub, nil
+}
+
+// initDoc is a document as the init makes one for KMS: PCR0-15 (the
+// Nitro System's, locked from the start) and PCR16-19 (locked at BOOT),
+// and no PCR20 (open until the hand-off).
+func initDoc() []byte {
+	pcrs := map[int][]byte{}
+	for i := range 20 {
+		pcrs[i] = make([]byte, 48)
+	}
+	return coseDoc(time.Now(), []byte("pub"), pcrs)
+}
+
+// keyPolicyRefuses is why the customer's key policies (docs
+// confidential-sandboxes.mdx) refuse a Recipient, or "" when they answer
+// it. The Allow pins PCR0, PCR17 and PCR19, so a document must list them;
+// it asks for no PCR20, and a Deny refuses any document that lists PCR20,
+// the hand-off. A document lists only the PCRs locked when it was made.
+func keyPolicyRefuses(rec map[string]any) string {
+	b64, _ := rec["AttestationDocument"].(string)
+	doc, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(doc) == 0 {
+		return "no attestation document"
+	}
+	pcrs, err := docPCRs(doc)
+	if err != nil {
+		return "an attestation document KMS cannot read: " + err.Error()
+	}
+	if _, after := pcrs[handoffPCR]; after {
+		return "with an explicit deny in a resource-based policy (the document lists PCR20)"
+	}
+	if pcrs[0] == nil || pcrs[17] == nil || pcrs[19] == nil {
+		return "because no resource-based policy allows it (the document does not list PCR0, PCR17 and PCR19)"
+	}
+	return ""
+}
+
 func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	kind, _, _ := strings.Cut(r.Host, ".")
@@ -213,6 +345,11 @@ func (f *fakeAWS) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		ec, _ := in["EncryptionContext"].(map[string]any)
 		rec, _ := in["Recipient"].(map[string]any)
+		if why := keyPolicyRefuses(rec); why != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, `{"__type":"AccessDeniedException","message":%q}`, "not authorized to perform this call "+why)
+			return
+		}
 		if r.Header.Get("X-Amz-Target") == "TrentService.DeriveSharedSecret" {
 			f.deriveSharedSecret(w, in, rec)
 			return
@@ -328,7 +465,7 @@ func TestAWSClient(t *testing.T) {
 		t.Errorf("session name %q", got)
 	}
 	in := map[string]any{"KeyId": keyARN, "NumberOfBytes": 64, "EncryptionContext": map[string]string{"sandbox": "sb-1", "purpose": "disk"},
-		"Recipient": kmsRecipient{AttestationDocument: []byte("doc"), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
+		"Recipient": kmsRecipient{AttestationDocument: initDoc(), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
 	ans, err := c.kms(creds, "GenerateDataKey", fixed(in))
 	if err != nil || ans.KeyID != keyARN || string(ans.CiphertextBlob) != "wrapped:sb-1" {
 		t.Fatalf("GenerateDataKey = %+v, %v", ans, err)
@@ -392,7 +529,7 @@ func TestAWSClientOddAnswers(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := map[string]any{"KeyId": keyARN, "NumberOfBytes": 64, "EncryptionContext": map[string]string{"sandbox": "sb-1", "purpose": "disk"},
-		"Recipient": kmsRecipient{AttestationDocument: []byte("doc"), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
+		"Recipient": kmsRecipient{AttestationDocument: initDoc(), KeyEncryptionAlgorithm: kmsKeyAlgorithm}}
 	write := func(body string) func(http.ResponseWriter) {
 		return func(w http.ResponseWriter) { io.WriteString(w, body) }
 	}

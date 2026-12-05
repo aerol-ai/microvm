@@ -127,9 +127,10 @@ func run(s system, attempts int) error {
 		return fmt.Errorf("mount: %w", err)
 	}
 	// First, before BOOT measures anything and long before any KMS call:
-	// no kernel helper runs a program in this guest (boot.go).
-	if err := noHelpers(s); err != nil {
-		return fmt.Errorf("the kernel's helpers: %w", err)
+	// no kernel helper runs a program in this guest, and no module or
+	// other kernel loads (boot.go).
+	if err := lockKernel(s); err != nil {
+		return fmt.Errorf("lock the kernel: %w", err)
 	}
 	log := s.console()
 	hello := fmt.Sprintf("AEROLVM-GUEST-INIT %d %s", protocolVersion, s.release())
@@ -179,7 +180,8 @@ func run(s system, attempts int) error {
 //	guest: BYE
 //
 // ATTEST may come any number of times, before BOOT or after it (then the
-// document carries PCR16-19). Each read and write has ioTimeout.
+// document carries PCR16-19, and until DISK the guest's key). Each read
+// and write has ioTimeout.
 func serve(c conn, hello string, answer func(string) string) (done bool, err error) {
 	if err := c.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
 		return false, fmt.Errorf("set a deadline: %w", err)
@@ -240,8 +242,8 @@ func (g *guest) answer(line string) string {
 // when it is an Attestation with a document. Any other answer (the NSM's
 // {"Error": ...} among them) is ERR, so a DOC line always carries a
 // document; the host checks the document itself either way. pub, the
-// guest's own key once BOOT made one, goes in the document: a server seals
-// the sandbox's token to it.
+// guest's own key from BOOT until DISK wiped it, goes in the document: a
+// server seals the sandbox's token to it.
 func attest(arg string, nsm func([]byte) ([]byte, error), pub []byte) string {
 	nonce, err := hex.DecodeString(arg)
 	if err != nil {
@@ -309,9 +311,10 @@ func (g *guest) disk(arg string) string {
 	agent, wrapped, env, err := buildDisk(g.sys, g.cfg, g.measure, sealed)
 	// DISK made the guest's last KMS call, so its key has nothing left to
 	// open. Wiped here, whatever DISK's outcome, it is gone long before
-	// the root switch (start).
+	// the root switch (start). Its public part goes too: a document made
+	// after DISK names no key, so nothing is sealed to a key that is gone.
 	wipeKey(g.measure.key)
-	g.measure.key = nil
+	g.measure.key, g.measure.pub = nil, nil
 	if err != nil {
 		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: disk: %v\n", err)
 		return "ERR " + err.Error()

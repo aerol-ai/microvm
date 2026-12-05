@@ -23,7 +23,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -37,10 +36,11 @@ import (
 
 // spikeNSM answers as the NSM does: ExtendPCR with SHA-384(old || data),
 // refused once locked; LockPCR with its name; DescribePCR of PCR20 with
-// its value and lock; Attestation with a COSE_Sign1 whose payload holds
-// the time, the public key and PCR20 (a text key here: the real
-// document's PCR map has integer keys, which the init's decoder and so
-// this fake's KMS do not read).
+// its value and lock; Attestation with a document (the init's coseDoc)
+// that lists only the locked PCRs, as the real one does ("map of all
+// locked PCRs at the moment the attestation document was generated",
+// aws-nitro-enclaves-nsm-api docs/attestation_process.md): PCR0-15, the
+// Nitro System's, PCR16 once locked, and PCR20 only once locked.
 type spikeNSM struct {
 	pcr    []byte
 	locked bool
@@ -62,7 +62,11 @@ func (n *spikeNSM) call(req []byte) ([]byte, error) {
 		if n.locked20 {
 			return cborText([]byte{0xA1, 0x65, 'E', 'r', 'r', 'o', 'r'}, "ReadOnlyIndex"), nil
 		}
-		sum := sha512.Sum384(append(append([]byte(nil), n.pcr20...), e["data"].([]byte)...))
+		base := append([]byte(nil), n.pcr20...)
+		if base == nil {
+			base = make([]byte, 48) // never extended: zeros
+		}
+		sum := sha512.Sum384(append(base, e["data"].([]byte)...))
 		n.pcr20 = sum[:]
 		return cborBytes(cborText([]byte{0xA1, 0x69, 'E', 'x', 't', 'e', 'n', 'd', 'P', 'C', 'R', 0xA1}, "data"), sum[:]), nil
 	}
@@ -95,14 +99,17 @@ func (n *spikeNSM) call(req []byte) ([]byte, error) {
 	if a, ok := m["Attestation"].(map[string]any); ok {
 		n.docs++
 		pub, _ := a["public_key"].([]byte)
-		payload := cborText([]byte{0xA3}, "timestamp")
-		payload = append(payload, 0x1B)
-		payload = append(payload, big.NewInt(time.Now().UnixMilli()).FillBytes(make([]byte, 8))...)
-		payload = cborBytes(cborText(payload, "public_key"), pub)
-		payload = cborBytes(cborText(payload, "pcr20"), n.pcr20)
-		// [protected (empty), unprotected (an empty map), payload, signature]
-		doc := append([]byte{0x84, 0x40, 0xA0}, cborBytes(nil, payload)...)
-		doc = cborBytes(doc, []byte("sig"))
+		pcrs := map[int][]byte{}
+		for i := range 16 {
+			pcrs[i] = make([]byte, 48)
+		}
+		if n.locked {
+			pcrs[spikePCR] = n.pcr
+		}
+		if n.locked20 {
+			pcrs[spikeProbePCR] = n.pcr20
+		}
+		doc := coseDoc(time.Now(), pub, pcrs)
 		return cborBytes(cborText([]byte{0xA1, 0x6B, 'A', 't', 't', 'e', 's', 't', 'a', 't', 'i', 'o', 'n', 0xA1}, "document"), doc), nil
 	}
 	return nil, io.ErrUnexpectedEOF
@@ -113,8 +120,9 @@ func (n *spikeNSM) call(req []byte) ([]byte, error) {
 // and Decrypt opens the RSA ciphertext (or, on the disk key, a wrapped
 // disk key for its sandbox's encryption context), each answered to the
 // Recipient's key; a call with no Recipient is refused, as the key
-// policy's Deny does, and so is one whose document shows another PCR20
-// than pcr20, when set (both key policies pin the hand-off's first value).
+// policy's Deny does, and so, with denyHandoff, is one whose document
+// lists PCR20 (both key policies deny a document made after the
+// hand-off, which is the one that lists PCR20).
 type spikeKMSFake struct {
 	t        *testing.T
 	ecdhKey  *ecdh.PrivateKey
@@ -124,7 +132,8 @@ type spikeKMSFake struct {
 	token    string
 	leak     bool // KMS puts the plain secret next to CiphertextForRecipient
 	allowNil bool // KMS answers a call with no Recipient
-	pcr20    []byte
+	// denyHandoff: refuse a Recipient whose document lists PCR20.
+	denyHandoff bool
 	// diskARN, sandbox and wrapped: the disk key, and the one wrapped
 	// disk key it opens (spikeDiskKey), for that sandbox's disk.
 	diskARN, sandbox string
@@ -178,10 +187,9 @@ func (f *spikeKMSFake) serve(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	if in.Recipient != nil && f.pcr20 != nil {
-		doc, _, _ := cborDecode(in.Recipient.AttestationDocument, 0)
-		payload, _, _ := cborDecode(doc.([]any)[2].([]byte), 0)
-		if got, _ := payload.(map[string]any)["pcr20"].([]byte); !bytes.Equal(got, f.pcr20) {
+	if in.Recipient != nil && f.denyHandoff {
+		pcrs, err := docPCRs(in.Recipient.AttestationDocument)
+		if _, after := pcrs[spikeProbePCR]; err != nil || after {
 			deny()
 			return
 		}
@@ -247,9 +255,11 @@ func (f *spikeKMSFake) serve(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
-		doc, _, _ := cborDecode(in.Recipient.AttestationDocument, 0)
-		payload, _, _ := cborDecode(doc.([]any)[2].([]byte), 0)
-		der := payload.(map[string]any)["public_key"].([]byte)
+		der, err := docPublicKey(in.Recipient.AttestationDocument)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		pub, err := x509.ParsePKIXPublicKey(der)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -416,15 +426,12 @@ func TestSpikeSDK(t *testing.T) {
 	}
 }
 
-// spikeHandoff is PCR20 after the init's extends with texts, from zeros.
-func spikeHandoff(texts ...string) []byte {
-	v := make([]byte, 48)
-	for _, text := range texts {
-		inner := sha512.Sum384([]byte(text))
-		sum := sha512.Sum384(append(v, inner[:]...))
-		v = sum[:]
-	}
-	return v
+// spikeHandoff is PCR20 after the init's hand-off: one extend with its
+// text, from zeros.
+func spikeHandoff() []byte {
+	inner := sha512.Sum384([]byte("aerolvm-handoff/1 run"))
+	sum := sha512.Sum384(append(make([]byte, 48), inner[:]...))
+	return sum[:]
 }
 
 // spikeProbeJobFor is the job spb_kms.py sends a program: f's env key with
@@ -437,15 +444,15 @@ func spikeProbeJobFor(t *testing.T, f *spikeKMSFake) (spikeProbeJob, spikeSDKRes
 		DiskKeyARN: f.diskARN, Wrapped: f.wrapped, Sandbox: f.sandbox}, sdk
 }
 
-// TestSpikeProbe: after the hand-off (PCR20 at its second value, locked),
-// the probe's own documents get neither the env key nor the disk key, and
-// it says so: PCR20's value and lock, the refused extend, each refusal's
-// code. A guest whose PCR20 still shows the first value gets both, and
-// the probe reports that too (by SHA-256 only): a key policy that let the
-// sandbox's code in shows up as answered calls, not as a pass.
+// TestSpikeProbe: after the hand-off (PCR20 extended and locked), the
+// probe's own documents list PCR20 and get neither the env key nor the
+// disk key, and it says so: PCR20's value and lock, the refused extend,
+// each refusal's code. A guest whose PCR20 is still open, extended or
+// not, makes documents that leave it out, and gets both; the probe
+// reports that too (by SHA-256 only): a guest or a key policy that let
+// the sandbox's code in shows up as answered calls, not as a pass.
 func TestSpikeProbe(t *testing.T) {
-	pinned := spikeHandoff("aerolvm-handoff/1 boot")
-	after := spikeHandoff("aerolvm-handoff/1 boot", "aerolvm-handoff/1 run")
+	after := spikeHandoff()
 	diskSum := sha256.Sum256(spikeDiskKey)
 	for _, c := range []struct {
 		name          string
@@ -461,9 +468,9 @@ func TestSpikeProbe(t *testing.T) {
 	}{
 		{name: "after the hand-off", pcr20: after, locked: true, wantPCR20: after, extendRefused: true,
 			derive: "denied", disk: "denied", wantCalls: []string{"DeriveSharedSecret", "Decrypt"}},
-		{name: "PCR20 left open: the probe's own extend moves it on", pcr20: after, wantPCR20: after,
-			derive: "denied", disk: "denied", wantCalls: []string{"DeriveSharedSecret", "Decrypt"}},
-		{name: "PCR20 locked at the first value: KMS answers", pcr20: pinned, locked: true, wantPCR20: pinned, extendRefused: true,
+		{name: "PCR20 extended but left open: KMS answers", pcr20: after, wantPCR20: after,
+			derive: "answered", disk: "answered", wantCalls: []string{"DeriveSharedSecret", "Decrypt"}},
+		{name: "no hand-off at all: KMS answers", pcr20: make([]byte, 48), wantPCR20: make([]byte, 48),
 			derive: "answered", disk: "answered", wantCalls: []string{"DeriveSharedSecret", "Decrypt"}},
 		{name: "no disk key in the job", pcr20: after, locked: true, noDisk: true, wantPCR20: after, extendRefused: true,
 			derive: "denied", wantCalls: []string{"DeriveSharedSecret"}},
@@ -472,7 +479,7 @@ func TestSpikeProbe(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newSpikeKMS(t)
-			f.pcr20 = pinned
+			f.denyHandoff = true
 			j, sdk := spikeProbeJobFor(t, f)
 			if c.noDisk {
 				j.DiskKeyARN = ""
@@ -525,7 +532,7 @@ func TestSpikeProbe(t *testing.T) {
 // file, and prints one JSON line; without them it stops and says why.
 func TestSpikeProbeMain(t *testing.T) {
 	f := newSpikeKMS(t)
-	f.pcr20 = spikeHandoff("aerolvm-handoff/1 boot")
+	f.denyHandoff = true
 	j, _ := spikeProbeJobFor(t, f)
 	dir := t.TempDir()
 	job, _ := json.Marshal(j)
@@ -540,16 +547,22 @@ func TestSpikeProbeMain(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := map[string]string{"AWS_ROLE_ARN": "arn:aws:iam::111122223333:role/aerol-itest-kms-r", "AWS_WEB_IDENTITY_TOKEN_FILE": tokenFile}
-	after := spikeHandoff("aerolvm-handoff/1 boot", "aerolvm-handoff/1 run")
+	after := spikeHandoff()
 	for _, c := range []struct {
 		name, job, unset, tokenFile, wantErr string
+		// late: the token file appears after this many polls (the
+		// sandbox's first token arrives after its program started).
+		late int
 	}{
 		{name: "the program's own role and token", job: jobFile},
+		{name: "the first token arrives after the program starts", job: jobFile, tokenFile: dir + "/late", late: 3},
 		{name: "no job file", job: dir + "/none.json", wantErr: "the job"},
 		{name: "a job that is not JSON", job: dir + "/bad.json", wantErr: "not JSON"},
 		{name: "no role", job: jobFile, unset: "AWS_ROLE_ARN", wantErr: "not a KMS guest's program"},
 		{name: "no token file named", job: jobFile, unset: "AWS_WEB_IDENTITY_TOKEN_FILE", wantErr: "not a KMS guest's program"},
-		{name: "no token file", job: jobFile, tokenFile: dir + "/gone", wantErr: "the token"},
+		{name: "no token file", job: jobFile, tokenFile: dir + "/gone", wantErr: "the sandbox's first token has not arrived"},
+		{name: "an empty token file", job: jobFile, tokenFile: dir + "/empty", wantErr: "the sandbox's first token has not arrived"},
+		{name: "a token file that cannot be read", job: jobFile, tokenFile: dir, wantErr: "the token"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			getenv := func(k string) string {
@@ -561,12 +574,32 @@ func TestSpikeProbeMain(t *testing.T) {
 				}
 				return env[k]
 			}
+			if c.name == "an empty token file" {
+				if err := os.WriteFile(c.tokenFile, []byte("\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var out bytes.Buffer
 			nsm := &spikeNSM{pcr20: after, locked20: true}
-			err := spikeProbeMain([]string{"-job", c.job}, nsm.call, func(time.Duration) {}, getenv, &out)
+			polls := 0
+			sleep := func(d time.Duration) {
+				if d != spikeProbeTokenPoll {
+					return
+				}
+				if polls++; c.late > 0 && polls == c.late {
+					if err := os.WriteFile(c.tokenFile, []byte(f.token+"\n"), 0o600); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			err := spikeProbeMain([]string{"-job", c.job}, nsm.call, sleep, getenv, &out)
 			if c.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), c.wantErr) || out.Len() != 0 {
 					t.Fatalf("err %v, output %q, want %q", err, out.String(), c.wantErr)
+				}
+				// A token that never comes is waited for, a bounded time.
+				if strings.Contains(c.wantErr, "has not arrived") && polls != int(spikeProbeTokenWait/spikeProbeTokenPoll) {
+					t.Errorf("%d polls, want %d", polls, spikeProbeTokenWait/spikeProbeTokenPoll)
 				}
 				return
 			}
@@ -580,6 +613,9 @@ func TestSpikeProbeMain(t *testing.T) {
 			if res.RanIn != "sb-e" || !res.STS.OK || res.Derive.Code != "AccessDeniedException" || res.Decrypt == nil ||
 				res.Decrypt.Code != "AccessDeniedException" || res.PCR20 != hex.EncodeToString(after) {
 				t.Errorf("%+v", res)
+			}
+			if want := int64(c.late) * spikeProbeTokenPoll.Milliseconds(); res.TokenWaitMS != want {
+				t.Errorf("token_wait_ms %d, want %d", res.TokenWaitMS, want)
 			}
 			if strings.Contains(out.String(), f.token) {
 				t.Error("the token reached the output")

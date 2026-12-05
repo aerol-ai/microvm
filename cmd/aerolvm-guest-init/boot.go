@@ -104,21 +104,21 @@ const (
 	kmsNone    = "aerolvm-kms/1 none"
 )
 
-// The hand-off (pkg/confidential HandoffPCR). The init extends PCR20
-// twice. BOOT extends it with SHA-384(handoffBoot), before any KMS call,
-// and leaves it open. start, before it switches to the sandbox's root,
-// extends it with SHA-384(handoffRun) and locks it. The customer's key
-// policies pin PCR20 to the one-extend value, so KMS answers only
-// documents the init made, before any sandbox code could run. A document
-// made later, by the agent, the program or anything else in the guest
-// (root too, which has /dev/nsm), shows the two-extend value, and KMS
-// refuses it. The pin is a value, not zeros: a document leaves out a PCR
-// no one extended, and a key policy cannot pin a PCR the document leaves
-// out.
+// The hand-off (pkg/confidential HandoffPCR). A document from the NSM
+// lists only the PCRs locked when it is made ("map of all locked PCRs at
+// the moment the attestation document was generated",
+// aws-nitro-enclaves-nsm-api docs/attestation_process.md). BOOT and DISK
+// leave PCR20 open, so no document the init makes for KMS shows PCR20.
+// start, before it switches to the sandbox's root, extends PCR20 once
+// with SHA-384(handoffRun) and locks it. A document made after that, by
+// the agent, the program or anything else in the guest (root too, which
+// has /dev/nsm), shows PCR20, and a lock is never undone. The customer's
+// key policies answer only a document with no PCR20 and deny any document
+// with one, so KMS answers only the init, before any sandbox code could
+// run.
 const (
-	handoffPCR  = 20
-	handoffBoot = "aerolvm-handoff/1 boot"
-	handoffRun  = "aerolvm-handoff/1 run"
+	handoffPCR = 20
+	handoffRun = "aerolvm-handoff/1 run"
 )
 
 // profiles are the confidential profiles the agent keeps (PCR17). "open"
@@ -421,9 +421,9 @@ type booted struct {
 }
 
 // bootGuest is BOOT's work: PCR16-19 extended with cfg's measurements and
-// locked, PCR20 extended for the hand-off and left open, then the network,
-// and with KMS the resolver the AWS calls use and the guest's own key.
-// Nothing of the sandbox exists yet.
+// locked, then the network, and with KMS the resolver the AWS calls use
+// and the guest's own key. PCR20 stays open, so DISK's documents leave it
+// out (the hand-off, above). Nothing of the sandbox exists yet.
 func bootGuest(s system, cfg bootConfig) (booted, error) {
 	var b booted
 	for i, text := range cfg.measurements() {
@@ -432,11 +432,6 @@ func bootGuest(s system, cfg bootConfig) (booted, error) {
 			return b, err
 		}
 		b.pcrs[i] = value
-	}
-	// PCR20's first extend: before DISK's KMS calls, the value the key
-	// policies pin. start makes the second.
-	if err := extendHandoff(s, handoffBoot); err != nil {
-		return b, err
 	}
 	for i := range b.pcrs {
 		if err := lockPCR(s, firstSandboxPCR+i); err != nil {
@@ -490,67 +485,71 @@ func lockPCR(s system, index int) error {
 	return nil
 }
 
-// handOff is PCR20's second extend, and its lock (above). Any failure ends
-// the boot: the root never switches, and the agent never starts, while a
-// document could still show the value the key policies pin.
+// handOff is PCR20's one extend, and its lock (above). The NSM's answer
+// must be one extend from zeros (handoffValue): any other value means
+// PCR20 was extended before. Any failure ends the boot: the root never
+// switches, and the agent never starts, while PCR20 could still be open
+// and a document could still leave it out.
 func handOff(s system) error {
-	if err := extendHandoff(s, handoffRun); err != nil {
+	value, err := extendPCR(s, handoffPCR, handoffRun)
+	if err != nil {
 		return err
+	}
+	if want := handoffValue(handoffRun); !bytes.Equal(value, want) {
+		return fmt.Errorf("extend PCR%d: the NSM answered %x, not the hand-off's %x", handoffPCR, value, want)
 	}
 	return lockPCR(s, handoffPCR)
 }
 
-// extendHandoff extends PCR20 with text and checks the NSM's answer is the
-// value of the hand-off's extends so far, in order (handoffValue): BOOT's
-// one only, then start's two. Any other value means PCR20 was extended
-// out of order, and ends the boot.
-func extendHandoff(s system, text string) error {
-	value, err := extendPCR(s, handoffPCR, text)
-	if err != nil {
-		return err
-	}
-	want := handoffValue(handoffBoot)
-	if text == handoffRun {
-		want = handoffValue(handoffBoot, handoffRun)
-	}
-	if !bytes.Equal(value, want) {
-		return fmt.Errorf("extend PCR%d: the NSM answered %x, not the hand-off's %q", handoffPCR, value, text)
-	}
-	return nil
+// kernelLocks are the sysctls the init sets as soon as /proc is mounted,
+// before it measures anything or asks KMS for anything (lockKernel), each
+// with the value it must read back.
+//
+// The first two are the kernel's user-mode helpers: programs the kernel
+// itself runs, as root with every capability, from a path it keeps in a
+// sysctl. The uevent helper (kernel/hotplug; the guest kernel sets it to
+// /sbin/hotplug) runs on any device event, which the host can cause, by
+// resizing a drive say. modprobe (kernel/modprobe) runs when something
+// asks for a module. After the root switch those paths name the image's
+// own files, and /dev/nsm is there: such a helper would be the image's
+// code, run as root before the agent. Both are emptied.
+//
+// The last two are one-way switches, set to 1 until the guest stops: no
+// module loads (kernel/modules_disabled) and no other kernel is loaded
+// (kexec_load and kexec_file_load; kernel/kexec_load_disabled). With
+// either, root in the sandbox could run code of its own in the kernel.
+// They do not keep root from reading memory that is still in use. What
+// guards the memory the init held is the measured command line's
+// init_on_free=1 (packaging/guest-initrd): the kernel zeroes each page as
+// it is freed, so the init's memory is zeros once it execs the agent,
+// before any of the sandbox's code runs.
+var kernelLocks = []struct{ name, value string }{
+	{"kernel/hotplug", "\n"},
+	{"kernel/modprobe", "\n"},
+	{"kernel/modules_disabled", "1\n"},
+	{"kernel/kexec_load_disabled", "1\n"},
 }
 
-// helperSysctls name the kernel's user-mode helpers that can start in this
-// guest: programs the kernel itself runs, as root with every capability,
-// from a path it keeps in a sysctl. The uevent helper (kernel/hotplug;
-// the guest kernel sets it to /sbin/hotplug) runs on any device event,
-// which the host can cause, by resizing a drive say. modprobe
-// (kernel/modprobe) runs when something asks for a module. After the root
-// switch those paths name the image's own files, and /dev/nsm is there:
-// such a helper would be the image's code, run as root before the agent.
-// The init empties both as soon as /proc is mounted, before it measures
-// anything or asks KMS for anything (noHelpers), so none ever runs here.
-var helperSysctls = []string{"kernel/hotplug", "kernel/modprobe"}
-
-// noHelpers empties every helper path in helperSysctls and reads each one
-// back. A write that fails, or a path still set after it, ends the boot.
-// A kernel built without a helper has no sysctl for it: nothing to empty.
-func noHelpers(s system) error {
-	for _, name := range helperSysctls {
-		got, err := s.sysctl(name, "\n")
+// lockKernel sets every sysctl in kernelLocks and reads each one back. A
+// write that fails, a value that does not read back, or a sysctl the
+// kernel lacks ends the boot: a kernel without one of them is not the
+// guest kernel this init was built for (the safety suite checks the guest
+// kernel's config makes each one).
+func lockKernel(s system) error {
+	for _, l := range kernelLocks {
+		got, err := s.sysctl(l.name, l.value)
 		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			continue
 		case err != nil:
-			return fmt.Errorf("empty %s: %w", name, err)
-		case strings.TrimRight(got, "\n") != "":
-			return fmt.Errorf("%s is still %q after it was emptied", name, got)
+			return fmt.Errorf("set %s: %w", l.name, err)
+		case strings.TrimRight(got, "\n") != strings.TrimRight(l.value, "\n"):
+			return fmt.Errorf("%s is %q after it was set to %q", l.name, got, l.value)
 		}
 	}
 	return nil
 }
 
 // handoffValue is PCR20 after extends with SHA-384 of each text, from
-// zeros (pkg/confidential HandoffPinned is the value after handoffBoot).
+// zeros (pkg/confidential HandoffAfterHex is the value after handoffRun).
 func handoffValue(texts ...string) []byte {
 	v := make([]byte, sha512.Size384)
 	for _, text := range texts {
@@ -772,7 +771,7 @@ func network(s system, n bootNetwork) error {
 // does the root switch: from there on a path such as /sbin/hotplug names
 // the image's own file, so the switch is the first point where the
 // image's code could run, before the agent does. The kernel's helpers
-// that run such a path by themselves are off (noHelpers), and DISK wiped
+// that run such a path by themselves are off (lockKernel), and DISK wiped
 // the guest's key (wipeKey).
 func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 	defer clear(env)

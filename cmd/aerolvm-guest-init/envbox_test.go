@@ -381,7 +381,7 @@ func TestStartRefusesWithoutTheSealedEnv(t *testing.T) {
 	if err := start(f, agent(t), cfg, nil); err == nil || err.Error() != "the sealed env was not opened" || f.switched {
 		t.Fatalf("start with no env = %v (switched %v)", err, f.switched)
 	}
-	f = afterBoot(bootSystem(t))
+	f = bootSystem(t)
 	f.envFileErr = errors.New("ENOMEM")
 	if err := start(f, agent(t), cfg, []byte(`{"K":"v"}`)); err == nil || !strings.Contains(err.Error(), "hand the agent its sealed env: ENOMEM") || f.execd != nil || f.switched {
 		t.Fatalf("start with no memfd = %v (switched %v)", err, f.switched)

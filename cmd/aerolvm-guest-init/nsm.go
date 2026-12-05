@@ -20,8 +20,9 @@ import (
 //
 //	{"Attestation": {"user_data": null, "nonce": <nonce, or null when empty>, "public_key": <pub, or null>}}
 //
-// pub is the guest's own key (release.go), from BOOT on when the guest
-// gets its disk key from KMS: KMS and the server seal their answers to it.
+// pub is the guest's own key (release.go), from BOOT until DISK when the
+// guest gets its disk key from KMS: KMS and the server seal their answers
+// to it.
 func attestationRequest(nonce, pub []byte) []byte {
 	r := []byte{0xA1} // a map with one pair
 	r = cborText(r, "Attestation")

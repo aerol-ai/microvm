@@ -46,9 +46,10 @@
 //	    it once more, then asks KMS with a Recipient document of its own
 //	    for what the init asks before the hand-off: DeriveSharedSecret on
 //	    the env key with a box's one-time key and, when the job names the
-//	    disk key, Decrypt of a wrapped disk key. Both key policies pin
-//	    PCR20's first value, so each must be refused. It prints one JSON
-//	    line, with no secret: an answered call only as SHA-256.
+//	    disk key, Decrypt of a wrapped disk key. Its documents list PCR20,
+//	    locked at the hand-off, and both key policies deny a document that
+//	    lists PCR20, so each must be refused. It prints one JSON line, with
+//	    no secret: an answered call only as SHA-256.
 //
 // The guest's calls, in order: PCR16 extended with the job's text and
 // locked (the run's key policies pin it: this guest is not the release's
@@ -413,8 +414,9 @@ func spikeRun(nsm func([]byte) ([]byte, error), sleep func(time.Duration), j spi
 }
 
 // spikeProbePCR is the hand-off PCR (pkg/confidential HandoffPCR): the
-// init extends it once before its first KMS call and again, and locks
-// it, just before the sandbox's agent and program start.
+// init leaves it open through its KMS calls, so its documents leave it
+// out, and extends it once, and locks it, just before the sandbox's agent
+// and program start, so every later document lists it.
 const spikeProbePCR = 20
 
 // spikeProbeJob is what spb_kms.py hands a sandbox's own program with the
@@ -446,11 +448,14 @@ type spikeProbeResult struct {
 	PCR20  string `json:"pcr20,omitempty"`
 	Locked bool   `json:"pcr20_locked"`
 	// ExtendRefused: the NSM refused one more extend of PCR20.
-	ExtendRefused bool       `json:"pcr20_extend_refused"`
-	Error         string     `json:"error,omitempty"`
-	STS           spikeCall  `json:"sts"`
-	Derive        spikeCall  `json:"derive"`
-	Decrypt       *spikeCall `json:"decrypt,omitempty"`
+	ExtendRefused bool `json:"pcr20_extend_refused"`
+	// TokenWaitMS is how long the probe waited for the sandbox's first
+	// token (spikeProbeTokenWait).
+	TokenWaitMS int64      `json:"token_wait_ms"`
+	Error       string     `json:"error,omitempty"`
+	STS         spikeCall  `json:"sts"`
+	Derive      spikeCall  `json:"derive"`
+	Decrypt     *spikeCall `json:"decrypt,omitempty"`
 }
 
 // spikeProbeMain runs the probe inside a sandbox's own program: the role
@@ -475,20 +480,53 @@ func spikeProbeMain(args []string, nsm func([]byte) ([]byte, error), sleep func(
 	if role == "" || file == "" {
 		return errors.New("no AWS_ROLE_ARN or AWS_WEB_IDENTITY_TOKEN_FILE: not a KMS guest's program")
 	}
-	token, err := os.ReadFile(file)
+	token, waited, err := spikeWaitToken(file, sleep)
 	if err != nil {
 		return fmt.Errorf("the token: %w", err)
 	}
 	res := spikeProbe(nsm, sleep, j, role, string(bytes.TrimSpace(token)))
 	clear(token)
+	res.TokenWaitMS = waited.Milliseconds()
 	return json.NewEncoder(out).Encode(res)
+}
+
+// spikeProbeTokenWait bounds the probe's wait for the sandbox's first
+// token. sandboxd delivers it after the create has answered, off the
+// response path (internal/service identity_push.go, pushIdentityTokenSoon;
+// for a confidential sandbox a full release, confidential_refresh.go), so a
+// program that starts at once can look before the file exists. The step
+// reads the probe's answer for PROBE_WAIT_S (60 s): this stays well under.
+const (
+	spikeProbeTokenWait = 30 * time.Second
+	spikeProbeTokenPoll = 250 * time.Millisecond
+)
+
+// spikeWaitToken reads the token file once it holds a token, looking every
+// spikeProbeTokenPoll for at most spikeProbeTokenWait, and says how long it
+// waited. A file that cannot be read for another reason fails at once.
+func spikeWaitToken(file string, sleep func(time.Duration)) ([]byte, time.Duration, error) {
+	var waited time.Duration
+	for {
+		token, err := os.ReadFile(file)
+		if err == nil && len(bytes.TrimSpace(token)) > 0 {
+			return token, waited, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, waited, err
+		}
+		if waited >= spikeProbeTokenWait {
+			return nil, waited, fmt.Errorf("no token in %s after %s: the sandbox's first token has not arrived", file, waited)
+		}
+		sleep(spikeProbeTokenPoll)
+		waited += spikeProbeTokenPoll
+	}
 }
 
 // spikeProbe reads PCR20, tries to extend it once more, and then makes
 // the job's KMS calls with a Recipient document of its own, through the
-// init's own client. After the hand-off each must be refused: the
-// documents show PCR20's second value, and both key policies pin the
-// first.
+// init's own client. After the hand-off each must be refused: PCR20 is
+// locked, so the documents list it, and both key policies deny a
+// document that lists PCR20.
 func spikeProbe(nsm func([]byte) ([]byte, error), sleep func(time.Duration), j spikeProbeJob, role, token string) (res spikeProbeResult) {
 	res.RanIn = j.RanIn
 	raw, err := nsm(describePCRRequest(spikeProbePCR))

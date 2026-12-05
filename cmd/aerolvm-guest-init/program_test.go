@@ -233,7 +233,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 			if err != nil || !bytes.Contains(saved, []byte(`"User":"app"`)) {
 				t.Fatalf("saved config %s, %v", saved, err)
 			}
-			g := afterBoot(&fakeSystem{})
+			g := &fakeSystem{}
 			a, err := os.CreateTemp(t.TempDir(), "agent")
 			if err != nil {
 				t.Fatal(err)
@@ -248,7 +248,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 	// not start (never as root in its place); the agent does, and the
 	// console says why.
 	t.Run("a User the image does not have", func(t *testing.T) {
-		g := afterBoot(&fakeSystem{})
+		g := &fakeSystem{}
 		old := newRoot
 		newRoot = t.TempDir()
 		t.Cleanup(func() { newRoot = old })
@@ -286,7 +286,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 		{"no saved config", "", "no image config saved at /etc/aerolvm/image-config.json", []string{"/bin/server"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := afterBoot(&fakeSystem{})
+			g := &fakeSystem{}
 			old := newRoot
 			newRoot = t.TempDir()
 			t.Cleanup(func() { newRoot = old })

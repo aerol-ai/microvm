@@ -151,6 +151,71 @@ func TestGuestKernelConfig(t *testing.T) {
 	}
 }
 
+// TestGuestKernelKeepsTheGuestsMemory: root in a confidential sandbox must
+// not read memory the kernel does not hand it, such as what the guest's
+// init held before it ran the sandbox. The measured command line zeroes
+// each page as it is freed (TestGuestInitrdCmdline); this config must not
+// undo that (page poisoning takes precedence over init_on_free) and must
+// not offer a way around it: no /proc/kcore, /dev/mem kept off RAM, no
+// kprobes or function tracing to attach BPF programs that read kernel
+// memory, no crash kernel. The init sets four sysctls before anything else
+// and stops the boot if one is missing (cmd/aerolvm-guest-init
+// kernelLocks): the options that make them must stay, so a config change
+// fails here, not in a live boot.
+func TestGuestKernelKeepsTheGuestsMemory(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "packaging", "guest-kernel", "nitro-x86_64.config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := map[string]bool{}
+	for _, l := range strings.Split(string(raw), "\n") {
+		lines[l] = true
+	}
+	for _, want := range []string{
+		"# CONFIG_PROC_KCORE is not set", "CONFIG_STRICT_DEVMEM=y", "# CONFIG_PAGE_POISONING is not set",
+		"# CONFIG_KPROBES is not set", "# CONFIG_FTRACE is not set", "# CONFIG_CRASH_DUMP is not set",
+		"CONFIG_PROC_SYSCTL=y",
+	} {
+		if !lines[want] {
+			t.Errorf("nitro-x86_64.config lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"CONFIG_PROC_KCORE=y", "CONFIG_DEVKMEM=y", "CONFIG_BPF_EVENTS=y", "CONFIG_INIT_ON_FREE_DEFAULT_ON=y"} {
+		if lines[bad] {
+			t.Errorf("nitro-x86_64.config has %q", bad)
+		}
+	}
+
+	// The option that makes each sysctl the init sets. A sysctl the init
+	// adds needs its option here.
+	makes := map[string]string{
+		"kernel/hotplug":             "CONFIG_UEVENT_HELPER=y",
+		"kernel/modprobe":            "CONFIG_MODULES=y",
+		"kernel/modules_disabled":    "CONFIG_MODULES=y",
+		"kernel/kexec_load_disabled": "CONFIG_KEXEC_CORE=y",
+	}
+	boot := readRepoFile(t, "cmd", "aerolvm-guest-init", "boot.go")
+	block := regexp.MustCompile(`(?s)var kernelLocks = \[\]struct\{ name, value string \}\{\n(.*?)\n\}`).FindStringSubmatch(boot)
+	if block == nil {
+		t.Fatal("cmd/aerolvm-guest-init/boot.go has no kernelLocks list")
+	}
+	names := regexp.MustCompile(`\{"([a-z_/]+)", "[^"]*"\}`).FindAllStringSubmatch(block[1], -1)
+	var got []string
+	for _, n := range names {
+		got = append(got, n[1])
+		option, ok := makes[n[1]]
+		switch {
+		case !ok:
+			t.Errorf("the init sets %s: name the config option that makes it", n[1])
+		case !lines[option]:
+			t.Errorf("the init sets %s, but nitro-x86_64.config lacks %q, which makes it", n[1], option)
+		}
+	}
+	if want := []string{"kernel/hotplug", "kernel/modprobe", "kernel/modules_disabled", "kernel/kexec_load_disabled"}; !slices.Equal(got, want) {
+		t.Errorf("the init sets %v, want %v", got, want)
+	}
+}
+
 // TestGuestKernelBuildScript: build.sh takes the source only with its pins,
 // installs nothing but the pinned packages from the dated snapshot, fixes
 // every stamp a kernel build writes, and stops when olddefconfig would

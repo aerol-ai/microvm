@@ -71,10 +71,12 @@ func newReleaseKey() (*rsa.PrivateKey, []byte, error) {
 // crypto/rsa keeps inside it for its own math, which no exported field
 // reaches, so a reflection walk does (wipeNumbers). The key is useless
 // after. Go may still hold copies it made while the key was in use (a
-// decryption's temporaries, freed but not cleared). What keeps the
-// sandbox's code from those is that none of it runs before the hand-off,
-// and no kernel helper runs at all (start, noHelpers); this only leaves
-// less behind.
+// decryption's temporaries, freed but not cleared). Those die with the
+// init's memory when it execs the agent: the guest kernel zeroes each page
+// as it is freed (init_on_free=1 on the measured command line). That is
+// the guard. Root in the sandbox may still read memory in use, but by then
+// the init's memory is zeros. Before the exec, none of the sandbox's code
+// runs (start). This only leaves less behind sooner.
 func wipeKey(key *rsa.PrivateKey) {
 	if key == nil {
 		return

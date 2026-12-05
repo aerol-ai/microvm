@@ -196,7 +196,7 @@ func TestSnapshotMovePicksTheWorkerWithTheEnvKey(t *testing.T) {
 		envKeyWorker("wkr-old", "", 32))
 	picks := map[string]int{}
 	for range 200 {
-		target, tm, err := c.pickSnapshotTarget(p, source)
+		target, tm, err := c.pickSnapshotTarget(p, source, nil)
 		if err != nil {
 			t.Fatalf("pick: %v", err)
 		}
@@ -238,7 +238,7 @@ func TestSnapshotMoveSaysNoWorkerOpensTheEnvKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := envKeyMoveCluster(append([]Member{source}, tc.workers...)...)
-			_, _, err := c.pickSnapshotTarget(p, source)
+			_, _, err := c.pickSnapshotTarget(p, source, nil)
 			var noKey *moveNoEnvKeyError
 			if got := errors.As(err, &noKey); got != tc.noKey {
 				t.Fatalf("pick = %v; no worker opens its key: %v, want %v", err, got, tc.noKey)
@@ -256,7 +256,7 @@ func TestSnapshotMoveSaysNoWorkerOpensTheEnvKey(t *testing.T) {
 	plain.Spec = envKeySpec(t, envKeyA)
 	plain.Spec.Confidential.SealedEnv = nil
 	var noKey *moveNoEnvKeyError
-	if _, _, err := envKeyMoveCluster(source).pickSnapshotTarget(plain, source); !errors.Is(err, ErrNoReassignTarget) || errors.As(err, &noKey) {
+	if _, _, err := envKeyMoveCluster(source).pickSnapshotTarget(plain, source, nil); !errors.Is(err, ErrNoReassignTarget) || errors.As(err, &noKey) {
 		t.Fatalf("a sandbox without a sealed env: %v", err)
 	}
 }
