@@ -922,7 +922,9 @@ func TestM1UpRefusesAnOldAWSCLI(t *testing.T) {
 // M1's down, as M4's: a leak check that could not run (exit 2) gives a
 // FAIL line in m1.txt with its reason, masked, and "nothing was checked"
 // once; what it said on stderr goes to leaks.err, masked. A check that
-// finds something left says so; a clean one gives no FAIL line.
+// finds something left says so, with a FAIL line naming it; a clean one
+// gives no FAIL line. Either FAIL ends the run with exit 6 once it is down,
+// as in M4 (a leak used to exit 0).
 func TestM1DownFailsWhenTheLeakCheckCannotRun(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "fake.log")
 	k8s := m1Kit(t, map[string]string{
@@ -937,17 +939,21 @@ echo "leak-check: nothing of $1 or $2 is left"`,
 	bin, _ := cliTools(t)
 	for _, c := range []struct {
 		leak, fail, say, errs string
+		code                  int
 	}{
 		{"2", "FAIL leak-check the leak check could not run: cannot read /home/u/<account>/aws-ids.txt; nothing was checked\n",
-			"down: the leak check could not run; see ", "leak-check: cannot read /home/u/<account>/aws-ids.txt\n"},
-		{"1", "", "down: something is left; see ", ""},
-		{"0", "", "", ""},
+			"down: the leak check could not run; see ", "leak-check: cannot read /home/u/<account>/aws-ids.txt\n", 6},
+		{"1", "FAIL leak-check something of m1t-6 is left in AWS: IAM roles: m1t-6-node;\n", "down: something is left; see ", "", 6},
+		{"0", "", "", "", 0},
 	} {
 		t.Run("exit "+c.leak, func(t *testing.T) {
 			sd := filepath.Join(k8s, ".state", "m1t-6")
 			_ = os.Remove(filepath.Join(sd, "m1.txt"))
 			_ = os.WriteFile(log, nil, 0o644)
-			out, _ := kitRun(t, filepath.Join(k8s, "m1", "m1-eks.sh"), bin, []string{"FAKE_LOG=" + log, "FAKE_LEAK=" + c.leak}, "m1t-6", "down")
+			out, code := kitRun(t, filepath.Join(k8s, "m1", "m1-eks.sh"), bin, []string{"FAKE_LOG=" + log, "FAKE_LEAK=" + c.leak}, "m1t-6", "down")
+			if code != c.code {
+				t.Errorf("exit %d, want %d\n%s", code, c.code, out)
+			}
 			if got := readLog(t, log); got != "cluster.sh down m1t-6\nleak-check.sh m1t-6 m1t-6-vm\n" {
 				t.Errorf("the calls:\n%s\n%s", got, out)
 			}
