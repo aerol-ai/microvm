@@ -55,9 +55,11 @@ import (
 //   - its placement says so: its image is kept on this node only
 //     (local_only, or built here), so no other node can run it;
 //   - no other worker can restore its snapshot (snapshotRestorers): a
-//     gVisor checkpoint of the source's privilege mode, or a build and
-//     architecture the source's snapshot fits. Checked again every pass, so
-//     a worker that joins makes it movable again;
+//     gVisor checkpoint of the source's privilege mode, a build and
+//     architecture the source's snapshot fits, or, for a KMS sandbox's
+//     disk, the source's KMS key and issuer. Checked again every pass, so
+//     a worker that joins makes it movable again. Nothing stops it before
+//     the deadline: no release, no fence;
 //   - its source refused the move for good (MoveRefusedPrefix: a warm-pool
 //     gVisor sandbox, a runtime that moves nothing by snapshot). This
 //     leader remembers that for the decommission; a new leader asks again;
