@@ -58,8 +58,16 @@ func CommandText(argv []string) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
-// ImageText is PCR16's text: the image's digest, the agent's, and cmd=
-// (CommandText).
-func ImageText(image, agent, cmd string) string {
-	return fmt.Sprintf(ImageMeasure, image, agent, cmd)
+// ImageText is PCR16's text: the image's digest, the agent's, cmd=
+// (CommandText) and env= (EnvText).
+func ImageText(image, agent, cmd, env string) string {
+	return fmt.Sprintf(ImageMeasure, image, agent, cmd, env)
+}
+
+// EnvText is PCR16's env= for a sealed env's digest: EnvNone for none.
+func EnvText(digest string) string {
+	if digest == "" {
+		return EnvNone
+	}
+	return digest
 }

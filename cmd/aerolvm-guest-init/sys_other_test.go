@@ -15,6 +15,9 @@ func TestOtherSystem(t *testing.T) {
 	if err := s.mount(); !errors.Is(err, errLinuxOnly) {
 		t.Errorf("mount = %v", err)
 	}
+	if _, err := s.sysctl("kernel/hotplug", "\n"); !errors.Is(err, errLinuxOnly) {
+		t.Errorf("sysctl = %v", err)
+	}
 	if _, err := s.dial(); !errors.Is(err, errLinuxOnly) {
 		t.Errorf("dial = %v", err)
 	}

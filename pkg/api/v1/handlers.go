@@ -83,7 +83,7 @@ func (h *handlers) listRuntimes(w http.ResponseWriter, r *http.Request) {
 // never names a node. A server too old to know the field answers 404 here,
 // which is how a client tells it would drop the field.
 func (h *handlers) confidentialInfo(w http.ResponseWriter, r *http.Request) {
-	apihttp.WriteJSON(w, http.StatusOK, h.deps.Service.ConfidentialInfo())
+	apihttp.WriteJSON(w, http.StatusOK, h.deps.Service.ConfidentialInfo(r.Context()))
 }
 
 func setCreateServerTiming(w http.ResponseWriter, start time.Time, timing *docker.CreateTiming, containerEngine string) {

@@ -11,7 +11,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
+	"unsafe"
 )
 
 // The disk key from KMS (plans/security-gaps-m1-m4.md §5.2 points 3 and 4;
@@ -33,7 +35,9 @@ import (
 // The customer's key policy lets the team role use the key only with an
 // attestation document whose PCR0, PCR17 and PCR19 are the ones it pins,
 // and only for the sandbox its session tag names (D13), so a guest of
-// another sandbox, image or profile gets nothing.
+// another sandbox, image or profile gets nothing. With a sealed env, the
+// same session then asks the customer's env key for the env's shared
+// secret (envbox.go): one more KMS call, on every boot.
 
 const (
 	// releaseKeyBits is the guest's key: KMS's smallest Recipient key,
@@ -60,6 +64,57 @@ func newReleaseKey() (*rsa.PrivateKey, []byte, error) {
 		return nil, nil, err
 	}
 	return key, spki, nil
+}
+
+// wipeKey zeroes key, the guest's own (newReleaseKey), once DISK has made
+// its last KMS call: the numbers in its fields, and those in the copy
+// crypto/rsa keeps inside it for its own math, which no exported field
+// reaches, so a reflection walk does (wipeNumbers). The key is useless
+// after. Go may still hold copies it made while the key was in use (a
+// decryption's temporaries, freed but not cleared). Those die with the
+// init's memory when it execs the agent: the guest kernel zeroes each page
+// as it is freed (init_on_free=1 on the measured command line). That is
+// the guard. Root in the sandbox may still read memory in use, but by then
+// the init's memory is zeros. Before the exec, none of the sandbox's code
+// runs (start). This only leaves less behind sooner.
+func wipeKey(key *rsa.PrivateKey) {
+	if key == nil {
+		return
+	}
+	wipeNumbers(reflect.ValueOf(key), map[uintptr]bool{})
+}
+
+// wipeNumbers zeroes every slice of unsigned integers reachable from v, to
+// its capacity: a big.Int's words, a bigmod.Nat's limbs, a byte slice.
+// Fields reflection may only read (unexported ones) are written through
+// their address.
+func wipeNumbers(v reflect.Value, seen map[uintptr]bool) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() || seen[v.Pointer()] {
+			return
+		}
+		seen[v.Pointer()] = true
+		wipeNumbers(v.Elem(), seen)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			f := v.Field(i)
+			wipeNumbers(reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem(), seen)
+		}
+	case reflect.Slice:
+		switch v.Type().Elem().Kind() {
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			v.Slice(0, v.Cap()).Clear()
+			return
+		}
+		for i := range v.Len() {
+			wipeNumbers(v.Index(i), seen)
+		}
+	case reflect.Array:
+		for i := range v.Len() {
+			wipeNumbers(v.Index(i), seen)
+		}
+	}
 }
 
 // attestDocument asks the NSM for a document on nonce with pub and returns
@@ -129,41 +184,66 @@ func nsmClock(doc []byte) (func() time.Time, error) {
 	return func() time.Time { return t0.Add(time.Since(started)) }, nil
 }
 
-// kmsDiskKey gets the disk key for cfg's guest from KMS (above), with the
-// token the server sealed to key (pub its public half). It returns the
-// key, and on a first boot the CiphertextBlob the host keeps.
-func kmsDiskKey(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byte) (diskKey, wrapped []byte, err error) {
+// kmsSession is one DISK's access to KMS: the client, the team role's
+// credentials, and a Recipient made fresh for each try.
+type kmsSession struct {
+	c         *awsClient
+	creds     awsCreds
+	recipient func() (kmsRecipient, error)
+}
+
+// kmsRelease gets the disk key for cfg's guest from KMS (above), with the
+// token the server sealed to key (pub its public half), and with a sealed
+// env opens it too (envbox.go). It returns the key, on a first boot the
+// CiphertextBlob the host keeps, and the env.
+func kmsRelease(s system, cfg bootConfig, key *rsa.PrivateKey, pub, sealed []byte) (diskKey, wrapped, env []byte, err error) {
 	token, err := openBox(key, sealed)
 	if err != nil {
-		return nil, nil, fmt.Errorf("the released token: %w", err)
+		return nil, nil, nil, fmt.Errorf("the released token: %w", err)
 	}
 	defer clear(token)
 	// A first document gives the NSM's time; each KMS try makes its own.
 	_, doc, err := attestDocument(s.nsm, nil, pub)
 	if err != nil {
-		return nil, nil, fmt.Errorf("attest for KMS: %w", err)
+		return nil, nil, nil, fmt.Errorf("attest for KMS: %w", err)
 	}
 	clock, err := nsmClock(doc)
 	if err != nil {
-		return nil, nil, fmt.Errorf("the NSM's time: %w", err)
+		return nil, nil, nil, fmt.Errorf("the NSM's time: %w", err)
 	}
 	c := newAWSClient(cfg.KMS.Region, clock, s.sleep)
 	creds, err := c.assumeRole(cfg.KMS.RoleARN, stsSessionName(cfg.SandboxID), string(token))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer creds.wipe()
-	ec := map[string]string{diskContextSandbox: cfg.SandboxID, diskContextPurpose: diskPurpose}
 	// Each KMS try carries a document made for it: KMS takes a Recipient's
 	// document only while it is a few minutes old, and STS's tries, then
 	// this call's, can take longer than that (awsTries).
-	recipient := func() (kmsRecipient, error) {
+	k := &kmsSession{c: c, creds: creds, recipient: func() (kmsRecipient, error) {
 		_, doc, err := attestDocument(s.nsm, nil, pub)
 		if err != nil {
 			return kmsRecipient{}, fmt.Errorf("attest for KMS: %w", err)
 		}
 		return kmsRecipient{AttestationDocument: doc, KeyEncryptionAlgorithm: kmsKeyAlgorithm}, nil
+	}}
+	if diskKey, wrapped, err = k.diskKey(cfg, key); err != nil {
+		return nil, nil, nil, err
 	}
+	if len(cfg.SealedEnv) != 0 {
+		if env, err = k.sealedEnv(cfg.SealedEnv, key); err != nil {
+			clear(diskKey)
+			return nil, nil, nil, fmt.Errorf("the sealed env: %w", err)
+		}
+	}
+	return diskKey, wrapped, env, nil
+}
+
+// diskKey asks the disk key (PCR19's) for this sandbox's: on a first boot
+// GenerateDataKey, on a cold start Decrypt of the blob BOOT carries.
+func (k *kmsSession) diskKey(cfg bootConfig, key *rsa.PrivateKey) (diskKey, wrapped []byte, err error) {
+	c, creds, recipient := k.c, k.creds, k.recipient
+	ec := map[string]string{diskContextSandbox: cfg.SandboxID, diskContextPurpose: diskPurpose}
 	var ans kmsAnswer
 	if cfg.WrappedKey == "" {
 		ans, err = c.kms(creds, "GenerateDataKey", func() (any, error) {

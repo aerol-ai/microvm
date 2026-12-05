@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -21,10 +22,12 @@ import (
 // So a server stamps the record on the placement when it reserves a
 // Firecracker sandbox on a node whose capacity lease says it runs
 // confidential guests (capacity.Snapshot.ConfidentialGuests):
-// Confidential; ConfidentialImage, the create's image; and
+// Confidential; ConfidentialImage, the create's image;
 // ConfidentialCommand, PCR16's cmd= text for the create's
 // container_command ("image" with none: the image's own Entrypoint and
-// Cmd, which the image's digest binds). Then:
+// Cmd, which the image's digest binds); and ConfidentialEnv, the digest of
+// the create's sealed env (pkg/envbox Digest; PCR16's env=), empty with
+// none. Then:
 //
 //   - only a server's opReserve sets them (peerMayPropose refuses any other
 //     node's command that carries them, whatever the op);
@@ -34,8 +37,12 @@ import (
 //     new create of the ID, is a new lifetime with the new server's record.
 //
 // The service reads them: ReleaseGuestTokenFor checks PCR16 against
-// ConfidentialImage and ConfidentialCommand, and SignIdentityTokenFor refuses a confidential
-// sandbox (its token goes only sealed to its attested guest).
+// ConfidentialImage, ConfidentialCommand and ConfidentialEnv, and
+// SignIdentityTokenFor refuses a confidential sandbox (its token goes only
+// sealed to its attested guest). The env's digest is what binds a sealed
+// env to its sandbox: KMS cannot (an asymmetric key takes no encryption
+// context), so a guest booted with another box, or none, measures another
+// PCR16 and gets no release.
 //
 // A node that leaves ConfidentialGuests out of its lease (an older build,
 // or a lying worker) gets no record on its sandboxes: their guests then get
@@ -58,6 +65,18 @@ const confidentialRecordFSMOpsVersion = 23
 // so an older record cannot say what the guest may run.
 const confidentialCommandFSMOpsVersion = 24
 
+// confidentialEnvFSMOpsVersion is the same rule for ConfidentialEnv (M3
+// PR 4): a server stamps it, and apply takes it, only from this version,
+// and refuses a create with a sealed env below it (Cluster
+// confidentialRecord). A record made before has none, which a release
+// reads as env=none: such a create could carry no sealed env, so its
+// guest measures none.
+const confidentialEnvFSMOpsVersion = 25
+
+// ConfidentialEnvFSMOpsVersion is confidentialEnvFSMOpsVersion for other
+// packages.
+const ConfidentialEnvFSMOpsVersion = confidentialEnvFSMOpsVersion
+
 // ConfidentialRecordFSMOpsVersion is confidentialRecordFSMOpsVersion for
 // other packages.
 const ConfidentialRecordFSMOpsVersion = confidentialRecordFSMOpsVersion
@@ -70,33 +89,57 @@ const ConfidentialCommandFSMOpsVersion = confidentialCommandFSMOpsVersion
 // does not match its own spec.
 var ErrInvalidConfidentialRecord = errors.New("cluster: invalid confidential record")
 
+// confidentialRecordFields is a reservation's confidential record.
+type confidentialRecordFields struct {
+	ok      bool
+	image   string
+	command string
+	env     string
+}
+
 // confidentialRecordFor is the record a server stamps on a reservation of
 // spec on a node that runs confidential guests (or not): a Firecracker
 // create, as placement reads the runtime (CapacityRequestFromCreate: a
 // template means Firecracker, no runtime means docker). command is
-// PCR16's cmd= text (confidential.CommandText).
-func confidentialRecordFor(confidentialNode bool, spec *models.CreateSandboxRequest) (ok bool, image, command string) {
+// PCR16's cmd= text (confidential.CommandText); env is the sealed env's
+// digest (sealedEnvDigest).
+func confidentialRecordFor(confidentialNode bool, spec *models.CreateSandboxRequest) confidentialRecordFields {
 	if !confidentialNode || spec == nil {
-		return false, "", ""
+		return confidentialRecordFields{}
 	}
 	rt := strings.TrimSpace(spec.Runtime)
 	if rt == "" && strings.TrimSpace(spec.TemplateID) != "" {
 		rt = models.RuntimeFirecracker
 	}
 	if !models.IsFirecracker(rt) {
-		return false, "", ""
+		return confidentialRecordFields{}
 	}
-	return true, strings.TrimSpace(spec.Image), confidential.CommandText(spec.ContainerCommand)
+	return confidentialRecordFields{ok: true, image: strings.TrimSpace(spec.Image),
+		command: confidential.CommandText(spec.ContainerCommand), env: sealedEnvDigest(spec)}
+}
+
+// hasSealedEnv reports whether spec carries a sealed env.
+func hasSealedEnv(spec *models.CreateSandboxRequest) bool {
+	return spec != nil && spec.Confidential != nil && len(spec.Confidential.SealedEnv) > 0
+}
+
+// sealedEnvDigest is the digest of spec's sealed env (pkg/envbox Digest),
+// or "" with none.
+func sealedEnvDigest(spec *models.CreateSandboxRequest) string {
+	if !hasSealedEnv(spec) {
+		return ""
+	}
+	return envbox.Digest(spec.Confidential.SealedEnv)
 }
 
 // hasConfidentialRecord reports whether cmd, or any reservation it
 // carries, sets a confidential record.
 func hasConfidentialRecord(cmd command) bool {
-	if cmd.Confidential || cmd.ConfidentialImage != "" || cmd.ConfidentialCommand != "" {
+	if cmd.Confidential || cmd.ConfidentialImage != "" || cmd.ConfidentialCommand != "" || cmd.ConfidentialEnv != "" {
 		return true
 	}
 	for _, r := range cmd.Reservations {
-		if r.Confidential || r.ConfidentialImage != "" || r.ConfidentialCommand != "" {
+		if r.Confidential || r.ConfidentialImage != "" || r.ConfidentialCommand != "" || r.ConfidentialEnv != "" {
 			return true
 		}
 	}
@@ -104,9 +147,12 @@ func hasConfidentialRecord(cmd command) bool {
 }
 
 // checkConfidentialRecord refuses a record that is not the reservation's
-// own: an image or a command with no flag, or an image or a command that
-// is not the spec's. A record may lack the command (a server stamps it
-// from confidentialCommandFSMOpsVersion only).
+// own: an image, a command or an env with no flag, or one that is not the
+// spec's. A record may lack the command (a server stamps it from
+// confidentialCommandFSMOpsVersion only). From
+// confidentialEnvFSMOpsVersion its env must be the spec's sealed env's
+// digest exactly: none with none, so no record names an env the spec does
+// not carry, and none leaves out the env the spec does.
 //
 // Each field is checked only from the version that brought it (active is
 // the active cluster version), as apply takes it only from then. A replica
@@ -123,11 +169,16 @@ func checkConfidentialRecord(cmd command, active int) error {
 	if active < confidentialCommandFSMOpsVersion {
 		text = ""
 	}
-	if !cmd.Confidential && cmd.ConfidentialImage == "" && text == "" {
+	env := cmd.ConfidentialEnv
+	if active < confidentialEnvFSMOpsVersion {
+		env = ""
+	}
+	if !cmd.Confidential && cmd.ConfidentialImage == "" && text == "" && env == "" {
 		return nil
 	}
 	if !cmd.Confidential || cmd.Spec == nil || strings.TrimSpace(cmd.ConfidentialImage) != strings.TrimSpace(cmd.Spec.Image) ||
-		(text != "" && text != confidential.CommandText(cmd.Spec.ContainerCommand)) {
+		(text != "" && text != confidential.CommandText(cmd.Spec.ContainerCommand)) ||
+		(active >= confidentialEnvFSMOpsVersion && env != sealedEnvDigest(cmd.Spec)) {
 		return fmt.Errorf("%w: sandbox %s", ErrInvalidConfidentialRecord, cmd.SandboxID)
 	}
 	return nil
@@ -143,6 +194,9 @@ func (f *placementFSM) applyConfidentialRecordLocked(p *Placement, cmd command) 
 	p.ConfidentialImage = strings.TrimSpace(cmd.ConfidentialImage)
 	if f.activeFVValue() >= confidentialCommandFSMOpsVersion {
 		p.ConfidentialCommand = cmd.ConfidentialCommand
+	}
+	if f.activeFVValue() >= confidentialEnvFSMOpsVersion {
+		p.ConfidentialEnv = cmd.ConfidentialEnv
 	}
 }
 
@@ -160,4 +214,12 @@ func keptConfidentialCommand(existing Placement, exists bool) string {
 		return ""
 	}
 	return existing.ConfidentialCommand
+}
+
+// keptConfidentialEnv is the record's sealed env digest a place keeps.
+func keptConfidentialEnv(existing Placement, exists bool) string {
+	if !exists {
+		return ""
+	}
+	return existing.ConfidentialEnv
 }

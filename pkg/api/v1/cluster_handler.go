@@ -2158,6 +2158,24 @@ func (h *handlers) clusterInternalDrainedNodes(w http.ResponseWriter, r *http.Re
 	apihttp.WriteJSON(w, http.StatusOK, cluster.DrainedNodesResponse{Drained: ids})
 }
 
+// clusterInternalActiveVersion serves this server's active cluster version,
+// read from its FSM, so a worker or gateway reads the version a server
+// reads (cluster.Agent ActiveFSMOpsVersion). As for the drained set, only a
+// node holding the FSM answers: an agent would only ask a server again.
+func (h *handlers) clusterInternalActiveVersion(w http.ResponseWriter, r *http.Request) {
+	c := h.deps.Service.Cluster()
+	if c == nil {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
+		return
+	}
+	reader, ok := c.(interface{ ActiveFSMOpsVersion() int })
+	if _, isAgent := c.(*cluster.Agent); isAgent || !ok {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: the active version is served by control-plane nodes only")
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, cluster.ActiveVersionResponse{FSMOpsVersion: reader.ActiveFSMOpsVersion()})
+}
+
 // clusterWasmMigrate orchestrates §4.8.1 checkpoint export from the current
 // owner and import on target_node_id.
 func (h *handlers) clusterWasmMigrate(w http.ResponseWriter, r *http.Request) {

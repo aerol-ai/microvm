@@ -12,6 +12,7 @@ import (
 	"time"
 
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -122,6 +123,31 @@ func TestGuestBootTimeout(t *testing.T) {
 	}
 }
 
+// The wait for the init's dial grows with the guest's memory, which the
+// kernel zeroes before the init starts (init_on_free=1): 30 s, plus 4 s for
+// every GiB, at most 30 minutes.
+func TestGuestInitDialTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		memMiB int
+		want   time.Duration
+	}{
+		{0, 30 * time.Second},
+		{-1, 30 * time.Second},
+		{nitroMinMemoryMiB, 31 * time.Second},
+		{1024, 34 * time.Second},
+		{2048, 38 * time.Second},
+		{16 << 10, 94 * time.Second},
+		{256 << 10, 30*time.Second + 1024*time.Second},
+		{442 << 10, 30*time.Second + 1768*time.Second},
+		{443 << 10, 30 * time.Minute},
+		{1 << 40, 30 * time.Minute},
+	} {
+		if got := guestInitDialTimeout(tc.memMiB); got != tc.want {
+			t.Errorf("guestInitDialTimeout(%d) = %s, want %s", tc.memMiB, got, tc.want)
+		}
+	}
+}
+
 // A KMS boot's DISK waits at least as long as the guest may spend on its
 // two AWS calls, STS then KMS, each with all its retries, on top of the
 // disk work: else the driver gives up on a guest that is still retrying.
@@ -148,10 +174,16 @@ func TestGuestDiskTimeoutCoversTheAWSBudget(t *testing.T) {
 	// One call: every try times out, with the waits between them.
 	perCall := time.Duration(tries*call)*time.Second + time.Duration(tries*(tries-1)/2*wait)*time.Second
 	for _, size := range []int64{0, 64 << 20, 1 << 40} {
-		if got, want := guestDiskTimeout(size, true), guestBootTimeout(size)+2*perCall; got < want {
+		kms := guestMeasure{KMS: &confidential.KMS{}}
+		if got, want := guestDiskTimeout(size, kms.awsCalls()), guestBootTimeout(size)+2*perCall; got < want {
 			t.Errorf("a KMS DISK of a %d-byte drive waits %s, under the disk work plus two AWS calls (%s)", size, got, want)
 		}
-		if got := guestDiskTimeout(size, false); got != guestBootTimeout(size) {
+		// A sealed env adds DeriveSharedSecret.
+		kms.SealedEnv = []byte("box")
+		if got, want := guestDiskTimeout(size, kms.awsCalls()), guestBootTimeout(size)+3*perCall; got < want {
+			t.Errorf("a KMS DISK with a sealed env of a %d-byte drive waits %s, under the disk work plus three AWS calls (%s)", size, got, want)
+		}
+		if got := guestDiskTimeout(size, (guestMeasure{}).awsCalls()); got != guestBootTimeout(size) {
 			t.Errorf("a DISK without KMS waits %s, want %s", got, guestBootTimeout(size))
 		}
 	}

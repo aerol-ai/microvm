@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/nitroattest"
 )
@@ -63,12 +65,12 @@ const (
 	// guestInitPort is the vsock port aerolvm-guest-init dials on the
 	// parent; Firecracker hands it to <vsock UDS>_<port> next to the VM.
 	guestInitPort = 5000
-	// guestInitProtocol is the init's protocol this driver speaks. 5:
-	// BOOT names the program (command) and measures it in PCR16 with
-	// PCR16-19, and DISK builds the disk, its key from KMS released to
-	// the guest's own key or from the NSM (cmd/aerolvm-guest-init
-	// protocol.go).
-	guestInitProtocol = 5
+	// guestInitProtocol is the init's protocol this driver speaks. 6:
+	// BOOT names the program (command) and the sealed env (sealed_env),
+	// and measures both in PCR16 with PCR16-19; DISK builds the disk, its
+	// key from KMS released to the guest's own key or from the NSM, and
+	// opens the sealed env with KMS (cmd/aerolvm-guest-init protocol.go).
+	guestInitProtocol = 6
 	// eifFileName is the EIF's name inside the VM's run folder (the jail).
 	eifFileName = "nitro-guest.eif"
 	// guestAttestationName is the record of the boot's attestation, in the
@@ -87,9 +89,20 @@ const (
 	// create names none (the service names models.DefaultDiskGB). Sparse:
 	// the host stores only what the guest writes.
 	confidentialDefaultDiskGB = 10
-	// guestInitDialTimeout bounds the wait from InstanceStart to the
-	// init's dial; the live check measured about 1.2 s.
-	guestInitDialTimeout = 30 * time.Second
+	// guestInitDialBase, guestInitDialPerGiB and guestInitDialMax bound the
+	// wait from InstanceStart to the init's dial (guestInitDialTimeout).
+	// The live check measured about 1.2 s before the guest's command line
+	// had init_on_free=1 (packaging/guest-initrd). With it, the kernel
+	// zeroes all of the guest's memory before the init starts, so the
+	// wait grows with the memory: 30 s, plus 4 s for every GiB, at most 30
+	// minutes. Under QEMU with software emulation the zeroing cost about
+	// 4 s per GiB (+3.7 s at 1 GiB, +8.0 s at 2 GiB); a real core does it
+	// in about 0.05-0.1 s per GiB, and a node that runs 5 sandbox vCPUs
+	// per host vCPU (nitro_budget.go) can be several times slower than
+	// that. The bound only ends a guest that hangs, so it is generous.
+	guestInitDialBase   = 30 * time.Second
+	guestInitDialPerGiB = 4 * time.Second
+	guestInitDialMax    = 30 * time.Minute
 	// guestInitStepTimeout bounds each answer of the init but BOOT's.
 	guestInitStepTimeout = 30 * time.Second
 	// guestBootBase, guestBootRate and guestBootMax bound BOOT's answer: the
@@ -202,6 +215,12 @@ type guestMeasure struct {
 	// customer's key (base64 of the CiphertextBlob): ciphertext only, kept
 	// with the VM and its stopped disk so a start opens the disk again.
 	WrappedKey string `json:"wrapped_key,omitempty"`
+	// SealedEnv is the create's sealed env (pkg/envbox): a box only the
+	// guest opens, with KMS. Ciphertext only, kept with the VM and its
+	// stopped disk like the wrapped key, so a start, here or on the node a
+	// move takes it to, hands the guest the same box and the program gets
+	// its env back. Its digest is PCR16's env=.
+	SealedEnv []byte `json:"sealed_env,omitempty"`
 }
 
 // newGuestMeasure is a create's measure: the sandbox, its owner (the
@@ -212,6 +231,9 @@ type guestMeasure struct {
 func (d *Driver) newGuestMeasure(req models.CreateSandboxRequest, sandboxID, owner string) (guestMeasure, error) {
 	m := guestMeasure{SandboxID: sandboxID, Owner: owner, Image: pulledDigest(req.Image), Profile: d.guestProfile(),
 		Command: slices.Clone(req.ContainerCommand)}
+	if req.Confidential != nil {
+		m.SealedEnv = slices.Clone(req.Confidential.SealedEnv)
+	}
 	if d.confidential() && d.cfg.ConfidentialKMSKeyARN != "" {
 		k, err := d.guestKMS(req)
 		if err != nil {
@@ -270,7 +292,24 @@ func (m guestMeasure) measures() confidential.Measures {
 	if m.KMS != nil {
 		out.KMS = *m.KMS
 	}
+	if len(m.SealedEnv) > 0 {
+		out.Env = envbox.Digest(m.SealedEnv)
+	}
 	return out
+}
+
+// awsCalls are the AWS calls the guest makes before it answers DISK: none
+// without KMS; STS AssumeRoleWithWebIdentity and one KMS call for the
+// disk key (GenerateDataKey on the first boot, Decrypt on a start); and
+// KMS DeriveSharedSecret for a sealed env.
+func (m guestMeasure) awsCalls() int {
+	switch {
+	case m.KMS == nil:
+		return 0
+	case len(m.SealedEnv) > 0:
+		return 3
+	}
+	return 2
 }
 
 // texts are the PCR16-19 texts.
@@ -304,6 +343,7 @@ type guestBootConfig struct {
 	KMS        *confidential.KMS `json:"kms,omitempty"`
 	WrappedKey string            `json:"wrapped_key,omitempty"`
 	Command    []string          `json:"command,omitempty"`
+	SealedEnv  []byte            `json:"sealed_env,omitempty"`
 }
 
 type guestBootNetwork struct {
@@ -321,7 +361,7 @@ func guestBoot(m guestMeasure, slot *TapSlot, toolboxToken string) (guestBootCon
 	}
 	return guestBootConfig{
 		SandboxID: m.SandboxID, Owner: m.Owner, Image: m.Image, Agent: m.Agent, Profile: m.Profile, KMS: m.KMS, WrappedKey: m.WrappedKey,
-		Command: m.Command,
+		Command: m.Command, SealedEnv: m.SealedEnv,
 		Network: guestBootNetwork{
 			MAC:     macFromSlot(slot),
 			Address: n.GuestIP + "/" + strconv.Itoa(n.PrefixLen),
@@ -370,6 +410,39 @@ func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error 
 				models.ErrRuntimeNotImplemented)
 		}
 	}
+	if req.Confidential != nil && len(req.Confidential.SealedEnv) > 0 {
+		if err := d.checkSealedEnv(req.Confidential.SealedEnv); err != nil {
+			return fmt.Errorf("firecracker runtime: %w", err)
+		}
+	}
+	return nil
+}
+
+// errNoSealedEnv is a sealed env on a node whose guests cannot open one:
+// no KMS (SB_CONFIDENTIAL_KMS_KEY_ARN), no env key
+// (SB_CONFIDENTIAL_ENV_KEY_ARN), or a profile other than sealed.
+var errNoSealedEnv = errors.New("this node does not open a sealed env: it needs SB_CONFIDENTIAL_KMS_KEY_ARN, SB_CONFIDENTIAL_ENV_KEY_ARN and the sealed profile")
+
+// checkSealedEnv refuses a sealed env this node's guest would refuse at
+// boot, before a VM exists: one this node cannot open, or one sealed to
+// another env key or for another profile. The guest checks the rest of
+// the header (the image, the owner, the command) against what it
+// measures; the service checks them at the create's edge.
+func (d *Driver) checkSealedEnv(box []byte) error {
+	if !confidential.OpensSealedEnv(d.cfg.ConfidentialKMSKeyARN, d.cfg.ConfidentialEnvKeyARN, d.guestProfile()) {
+		return fmt.Errorf("%w: %w", errNoSealedEnv, models.ErrRuntimeNotImplemented)
+	}
+	h, err := envbox.ParseHeader(box)
+	if err != nil {
+		return err
+	}
+	// A refusal, not a failure: a 409 the caller can act on (start the
+	// sandbox where the create's env key is), as the service's create
+	// check (checkSealedEnvKey) answers.
+	if h.KeyARN != d.cfg.ConfidentialEnvKeyARN {
+		return fmt.Errorf("%w: the sealed env is sealed to env key %s, and this node's is %s (SB_CONFIDENTIAL_ENV_KEY_ARN): seal it to the key GET /v1/confidential names, or start it on a node with that key",
+			models.ErrConfidentialUnavailable, h.KeyARN, d.cfg.ConfidentialEnvKeyARN)
+	}
 	return nil
 }
 
@@ -404,6 +477,14 @@ func (d *Driver) buildConfidentialDisks(ctx context.Context, req models.CreateSa
 	return drive, nil
 }
 
+// guestInitDialTimeout bounds the wait for the init's dial in a guest of
+// memMiB of memory. No Nitro Sandbox has less than nitroMinMemoryMiB; the
+// clamp only keeps the product from overflowing.
+func guestInitDialTimeout(memMiB int) time.Duration {
+	perMiB := guestInitDialPerGiB / 1024
+	return min(guestInitDialBase+time.Duration(min(max(memMiB, 0), 1<<30))*perMiB, guestInitDialMax)
+}
+
 // guestBootTimeout bounds DISK's answer for an image drive of size bytes.
 func guestBootTimeout(size int64) time.Duration {
 	return min(guestBootBase+time.Duration(size/guestBootRate)*time.Second, guestBootMax)
@@ -420,21 +501,14 @@ const (
 	guestAWSCallTimeout = 30 * time.Second
 	guestAWSRetryWait   = 2 * time.Second
 	guestAWSCallBudget  = guestAWSTries*guestAWSCallTimeout + guestAWSTries*(guestAWSTries-1)/2*guestAWSRetryWait
-	// guestKMSCalls are the calls a KMS boot makes before it answers DISK:
-	// STS AssumeRoleWithWebIdentity, then one KMS call (GenerateDataKey
-	// on the first boot, Decrypt on a start).
-	guestKMSCalls = 2
 )
 
 // guestDiskTimeout bounds DISK's answer: the disk work for an image drive
-// of size bytes and, with KMS, the guest's AWS calls with all their
-// retries (7 minutes), so the driver never gives up on a guest that is
-// still retrying.
-func guestDiskTimeout(size int64, kms bool) time.Duration {
-	if !kms {
-		return guestBootTimeout(size)
-	}
-	return guestBootTimeout(size) + guestKMSCalls*guestAWSCallBudget
+// of size bytes and the guest's AWS calls (guestMeasure.awsCalls) with all
+// their retries (3.5 minutes each), so the driver never gives up on a
+// guest that is still retrying.
+func guestDiskTimeout(size int64, awsCalls int) time.Duration {
+	return guestBootTimeout(size) + time.Duration(awsCalls)*guestAWSCallBudget
 }
 
 // checkConfidential refuses a confidential create or start this node
@@ -508,7 +582,7 @@ type guestAttestation struct {
 // the document (checkGuestDocument), writes the record into runDir, and
 // says DONE. Every wait is bounded; ctx ends them all. Whatever the
 // outcome, it hands the recorder one result.
-func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m *guestMeasure, driveSize int64) (err error) {
+func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m *guestMeasure, driveSize int64, memMiB int) (err error) {
 	res := sbruntime.GuestAttestation{SandboxID: m.SandboxID, Owner: m.Owner, Check: sbruntime.GuestAttestationGuestFailed}
 	defer func() {
 		if err == nil {
@@ -518,7 +592,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 			d.attestRecorder.RecordGuestAttestation(ctx, res)
 		}
 	}()
-	deadline := time.Now().Add(guestInitDialTimeout)
+	deadline := time.Now().Add(guestInitDialTimeout(memMiB))
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
@@ -657,7 +731,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 			return fmt.Errorf("the sandbox's egress for STS and KMS: %w", err)
 		}
 	}
-	answer, err = step(disk, guestDiskTimeout(driveSize, m.KMS != nil))
+	answer, err = step(disk, guestDiskTimeout(driveSize, m.awsCalls()))
 	if err != nil {
 		return fmt.Errorf("DISK: %w", err)
 	}
@@ -712,6 +786,12 @@ func (d *Driver) checkGuestDocument(nsmAnswer []byte, m guestMeasure, nonce []by
 	doc, err := nitroattest.Verify(cose, want)
 	if doc != nil {
 		res.PCR0, res.PCR16, res.PCR17, res.PCR18, res.PCR19 = doc.PCR(0), doc.PCR(16), doc.PCR(17), doc.PCR(18), doc.PCR(19)
+		// Which PCRs the document lists, never their values. An NSM
+		// document lists only the PCRs locked when it is made, and a KMS
+		// key policy sees only those: here, before the hand-off, PCR20
+		// must be missing. One line per boot shows it in the node's log.
+		d.logger.Info("firecracker create: the guest's attestation document",
+			"sandbox_id", m.SandboxID, "pcrs", pcrIndices(doc.PCRs))
 	}
 	if err != nil {
 		if c := nitroattest.CheckOf(err); c != "" {
@@ -720,6 +800,29 @@ func (d *Driver) checkGuestDocument(nsmAnswer []byte, m guestMeasure, nonce []by
 		return fmt.Errorf("the guest's attestation: %w", err)
 	}
 	return nil
+}
+
+// pcrIndices names the PCRs in pcrs by index, with runs as ranges:
+// "0-19", or "0-2,6,16-19". "none" when there are none.
+func pcrIndices(pcrs map[int][]byte) string {
+	if len(pcrs) == 0 {
+		return "none"
+	}
+	idx := slices.Sorted(maps.Keys(pcrs))
+	var parts []string
+	for i := 0; i < len(idx); {
+		j := i
+		for j+1 < len(idx) && idx[j+1] == idx[j]+1 {
+			j++
+		}
+		if i == j {
+			parts = append(parts, strconv.Itoa(idx[i]))
+		} else {
+			parts = append(parts, strconv.Itoa(idx[i])+"-"+strconv.Itoa(idx[j]))
+		}
+		i = j + 1
+	}
+	return strings.Join(parts, ",")
 }
 
 // guestAttestWant is what m's boot's document must show.
@@ -786,10 +889,16 @@ func writeGuestAttestation(runDir string, rec guestAttestation) error {
 	return nil
 }
 
+// guestLineMax is how much of a line from the guest an error keeps. A KMS
+// or STS refusal from DISK runs to about 500 bytes with the longest role
+// and session names, and its last words say which policy refused (an
+// explicit deny, or no statement that allows). 1 KiB keeps all of it.
+const guestLineMax = 1 << 10
+
 // guestLine cuts a line from the guest for an error message.
 func guestLine(s string) string {
-	if len(s) > 300 {
-		return s[:300] + "..."
+	if len(s) > guestLineMax {
+		return s[:guestLineMax] + "..."
 	}
 	return s
 }
@@ -821,9 +930,11 @@ type measuredBoot struct {
 	measure guestMeasure
 	// driveSize is the image drive's, which bounds BOOT's answer.
 	driveSize int64
+	// memMiB is the guest's memory, which bounds the wait for its dial.
+	memMiB int
 }
 
-func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken, runDir string, driveSize int64) (*measuredBoot, error) {
+func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken, runDir string, driveSize int64, memMiB int) (*measuredBoot, error) {
 	if !d.confidential() {
 		return nil, nil
 	}
@@ -835,7 +946,7 @@ func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: listen for the measured guest's init: %w", err)
 	}
-	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m, driveSize: driveSize}, nil
+	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m, driveSize: driveSize, memMiB: memMiB}, nil
 }
 
 // finish boots the init; nil-safe. b.measure then holds what the boot
@@ -844,7 +955,7 @@ func (b *measuredBoot) finish(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
-	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, &b.measure, b.driveSize); err != nil {
+	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, &b.measure, b.driveSize, b.memMiB); err != nil {
 		return fmt.Errorf("firecracker runtime: measured guest: %w", err)
 	}
 	return nil
@@ -887,7 +998,15 @@ func (d *Driver) confidentialStartMeasure(sandboxID string, manifest *sandboxSna
 		return nil, fmt.Errorf("firecracker runtime: start %s: nothing releases a confidential guest's token on this node (the service sets it at start): %w",
 			sandboxID, models.ErrRuntimeNotImplemented)
 	}
+	// A sealed env goes with the disk: a node that cannot open it, or
+	// opens another env key's, would boot the program without its env.
+	if len(m.SealedEnv) > 0 {
+		if err := d.checkSealedEnv(m.SealedEnv); err != nil {
+			return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
+		}
+	}
 	out := *m
+	out.SealedEnv = slices.Clone(m.SealedEnv)
 	return &out, nil
 }
 

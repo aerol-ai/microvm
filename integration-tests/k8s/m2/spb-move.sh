@@ -129,7 +129,7 @@ src_url="$(m2_get_url "$M2_KEY")"
 # spb-setup.sh builds the sealed env spike's tool on every run, so the
 # spike's files ride along although this run does not use them.
 m2_stage_kit kit "$here" spb-run.sh spb-setup.sh spb.py spb_attest.py nsm-attest.go spb-sandboxd.sh spb_sandboxd.py \
-  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_move.py spb_ecdh.py kms-ecdh-spike.go spb-ecdh-init.sh \
+  spb_guest.py spb-attest-init.sh spb_confidential.py spb_kms.py spb_move.py spb_ecdh.py kms-ecdh-spike.go spb-ecdh-init.sh envbox-seal.go \
   -C "$sd/kms" kms.env move.env
 kit_sum="$M2_SUM"
 kit_url="$(m2_get_url "$M2_KEY")"

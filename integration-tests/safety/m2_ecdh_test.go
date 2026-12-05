@@ -171,7 +171,7 @@ func checkECDHEnv(t *testing.T, path, run string) {
 	t.Helper()
 	env := readEnvFile(t, path)
 	want := map[string]string{"ECDH_KEY_ARN": kmsDryKeyARN, "RSA_KEY_ARN": kmsDryKeyARN,
-		"ECDH_PUBLIC_KEY": base64.StdEncoding.EncodeToString([]byte("dry-run public key")),
+		"ECDH_PUBLIC_KEY": kmsDryPublicKey,
 		"RSA_CIPHERTEXT":  base64.StdEncoding.EncodeToString([]byte("dry-run ciphertext")),
 		"ROLE_ARN":        "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-" + run,
 		"ISSUER":          "https://aerol-itest-issuer-" + run + ".s3.us-east-1.amazonaws.com", "REGION": "us-east-1",
