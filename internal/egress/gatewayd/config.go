@@ -86,16 +86,18 @@ const (
 // FromEnv reads the SB_EGRESS_* environment.
 func FromEnv() (Config, error) {
 	cfg := Config{
-		SocketPath:         envOr("SB_EGRESS_GATEWAY_SOCKET", DefaultSocketPath),
-		StateDir:           envOr("SB_EGRESS_STATE_DIR", DefaultStateDir),
-		ProcidSocket:       envOr("SB_EGRESS_PROCID_SOCKET", procid.DefaultSocket),
-		DNSPort:            DefaultDNSPort,
-		ProxyPort:          DefaultProxyPort,
-		DNSQPS:             dnsfilter.DefaultQPS,
-		LearnedMax:         egress.DefaultLearnedMax,
-		LearnMax:           1024,
-		ProxyMaxConns:      proxy.DefaultMaxConns,
-		ProxyMaxPerSandbox: proxy.DefaultMaxConnsPerSandbox,
+		SocketPath:   envOr("SB_EGRESS_GATEWAY_SOCKET", DefaultSocketPath),
+		StateDir:     envOr("SB_EGRESS_STATE_DIR", DefaultStateDir),
+		ProcidSocket: envOr("SB_EGRESS_PROCID_SOCKET", procid.DefaultSocket),
+		DNSPort:      DefaultDNSPort,
+		ProxyPort:    DefaultProxyPort,
+		DNSQPS:       dnsfilter.DefaultQPS,
+		LearnedMax:   egress.DefaultLearnedMax,
+		LearnMax:     1024,
+		// 0: Run fills both caps in (fitProxyConns): the node cap fits
+		// the memory limit, and the per-sandbox one is a share of it.
+		ProxyMaxConns:      0,
+		ProxyMaxPerSandbox: 0,
 		AuditBuffer:        egress.DefaultAuditBuffer,
 		InspectMaxBody:     proxy.DefaultInspectMaxBody,
 		PeerUIDs:           []uint32{0},
