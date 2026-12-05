@@ -198,14 +198,22 @@ a gateway per worker (in us-east-1a), failover behind the fence (the new
 pod only once the old one was gone), a lost worker's sandboxes swept, and
 drain. Still open:
 
-- **A cut-off worker is kept.** NOT PROVEN on EKS. After the deny-all
-  policy the worker stayed Serving for 196 s, then 90 s more. EKS checks a
-  network policy on new connections only, so the worker's gossip, open
-  before the policy, went on. Also, the chart's own worker-ingress policy
-  still lets the servers, gateways and other workers reach a worker:
-  policies add up, so a deny-all policy takes none of that away. The kind
-  proof drops the open flows on its nodes by hand. Nothing here may change
-  EKS's machines, so this step needs another way to cut a worker off.
+- **A cut-off worker is kept.** NOT PROVEN on EKS in m4p-1205b. After a
+  deny-all NetworkPolicy the worker stayed Serving for 196 s, then 90 s
+  more, for two reasons. EKS's network policy agent keeps an open flow's
+  verdict until the pod's policy state changes, so the worker's gossip,
+  open before the policy, went on. And the chart's own worker-ingress
+  policy still lets the servers, gateways and other workers reach a
+  worker: NetworkPolicies add up. The proof now cuts the worker off with
+  EKS's ClusterNetworkPolicy instead: a Deny rule each way in the Admin
+  tier, on the worker's pod alone. An Admin Deny comes before any
+  NetworkPolicy and cannot be overridden. It is also the pod's first
+  cluster-tier rule, which changes its policy state, so the agent checks
+  each open flow again at its next packet, and the Deny ends it. Nothing
+  on EKS's machines changes, and it costs nothing. The next run shows
+  whether it works; a worker still Serving after it is now a FAIL. On a
+  cluster without ClusterNetworkPolicy the proof falls back to the
+  NetworkPolicy and says NOT PROVEN, as before.
 - **The fenced pod ends by its own lease.** In m4p-1205b one failed
   `kubectl get` was read as "the pod is gone", while the pod was still
   Running. So the run did not see how the pod ended. The step now counts
