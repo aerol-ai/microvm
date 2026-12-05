@@ -44,6 +44,13 @@ func quietOrphanLoop(c *Cluster) {
 	c.orphanRetry.mu.Unlock() //nolint:staticcheck // waits for a pass in flight
 }
 
+// orphanRetryRate sets the retry rate before the cluster starts: its
+// dead-owner loop copies c.cfg every 5 s, and quietOrphanLoop does not stop
+// that loop, so a write after New is a data race.
+func orphanRetryRate(n int) func(*config.Config) {
+	return func(cfg *config.Config) { cfg.ClusterOrphanRetryRate = n }
+}
+
 func keyIDs(keys []orphanKey) []string {
 	ids := make([]string, 0, len(keys))
 	for _, k := range keys {
@@ -203,13 +210,13 @@ func TestOrphanRetryPassIsBoundedByTheRate(t *testing.T) {
 	// move is a Raft write with an fsync. On a busy machine a move took about
 	// 20 ms, so the budget ended the first pass before the rate's 50 moves.
 	// This test is about the rate, so the budget is set out of reach
-	// (TestOrphanRetryBoundsAWalkThatFindsNoRoom covers the budget). It is
-	// set before the cluster starts, so the cluster's orphan loop never
-	// reads it while the test writes it.
+	// (TestOrphanRetryBoundsAWalkThatFindsNoRoom covers the budget). It and
+	// the rate are set before the cluster starts, so the cluster's own loops
+	// never read them while the test writes them.
 	oldBudget := orphanRetryBudget
 	t.Cleanup(func() { orphanRetryBudget = oldBudget })
 	orphanRetryBudget = time.Hour
-	c, cleanup := newTestClusterWithRole(t, "srv-recovery-pages", config.NodeRoleServer, true, nil)
+	c, cleanup := newTestClusterWithRoleCfg(t, "srv-recovery-pages", config.NodeRoleServer, true, nil, orphanRetryRate(50))
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
 	quietOrphanLoop(c)
@@ -227,7 +234,6 @@ func TestOrphanRetryPassIsBoundedByTheRate(t *testing.T) {
 		recreateCandidate("room-2", config.NodeRoleWorker, 128),
 		recreateCandidate("room-3", config.NodeRoleWorker, 128),
 	})
-	c.cfg.ClusterOrphanRetryRate = 50
 	if moved := c.retryOrphanedRecoveries(context.Background()); moved != 50 {
 		t.Fatalf("first pass moved %d, want the rate's 50", moved)
 	}
@@ -244,7 +250,7 @@ func TestOrphanRetryPassIsBoundedByTheRate(t *testing.T) {
 // creates that run alongside it (N6: one page of 64 every 5 s capped it at
 // 12.8 sandboxes a second).
 func TestOrphanRetryDrainsALargeBacklogWithinItsBudget(t *testing.T) {
-	c, cleanup := newTestClusterWithRole(t, "srv-recovery-zone", config.NodeRoleServer, true, nil)
+	c, cleanup := newTestClusterWithRoleCfg(t, "srv-recovery-zone", config.NodeRoleServer, true, nil, orphanRetryRate(100))
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
 	quietOrphanLoop(c)
@@ -260,7 +266,6 @@ func TestOrphanRetryDrainsALargeBacklogWithinItsBudget(t *testing.T) {
 		room = append(room, recreateCandidate(fmt.Sprintf("room-%d", i), config.NodeRoleWorker, 512))
 	}
 	seedGossipView(t, c, room)
-	c.cfg.ClusterOrphanRetryRate = 100
 	before := failoverRecoveryRecovered.Value()
 	total, passes := 0, 0
 	for c.fsm.orphanedRecoveryLen() > 0 && passes < 30 {
@@ -352,7 +357,7 @@ func TestOrphanRetryBoundsAWalkThatFindsNoRoom(t *testing.T) {
 // back the rest of its tick, so a create waits at most about one pass's
 // budget behind recovery, not the whole drain.
 func TestOrphanRetryLeavesRoomForCreates(t *testing.T) {
-	c, cleanup := newTestClusterWithRole(t, "srv-recovery-creates", config.NodeRoleServer, true, nil)
+	c, cleanup := newTestClusterWithRoleCfg(t, "srv-recovery-creates", config.NodeRoleServer, true, nil, orphanRetryRate(100))
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
 	quietOrphanLoop(c)
@@ -368,7 +373,6 @@ func TestOrphanRetryLeavesRoomForCreates(t *testing.T) {
 		room = append(room, recreateCandidate(fmt.Sprintf("room-%d", i), config.NodeRoleWorker, 512))
 	}
 	seedGossipView(t, c, room)
-	c.cfg.ClusterOrphanRetryRate = 100
 
 	// Foreground creates, one after another, for as long as the drain runs.
 	stop := make(chan struct{})

@@ -47,6 +47,13 @@ func TestMainProgramStateTransitions(t *testing.T) {
 		}, want: map[string]any{"state": "exited", "exit_code": 3, "started_at": at.Format(time.RFC3339Nano), "ended_at": at.Format(time.RFC3339Nano)}},
 		{name: "failed to start", run: func(m *mainProgramState) bool { m.lockForStart(); m.failedToStart(); return false },
 			want: map[string]any{"state": "exited", "exit_code": 127, "started_at": at.Format(time.RFC3339Nano), "ended_at": at.Format(time.RFC3339Nano)}},
+		{name: "a start after the stop does not run", run: func(m *mainProgramState) bool {
+			m.markStopping()
+			if m.lockForStart() {
+				m.started(42)
+			}
+			return false
+		}, want: map[string]any{"state": "none"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -64,6 +71,36 @@ func TestMainProgramStateTransitions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestMarkStoppingWaitsForAStartInFlight: a stop handled while a start
+// holds the lock (between fork and the pid's record) waits for it and gets
+// its pid, so the signal reaches the program. A start after the stop does
+// not take the lock.
+func TestMarkStoppingWaitsForAStartInFlight(t *testing.T) {
+	pidBefore := userCommandPID.Load()
+	t.Cleanup(func() { userCommandPID.Store(pidBefore) })
+	userCommandPID.Store(0)
+
+	m := &mainProgramState{state: mainProgramNone}
+	if !m.lockForStart() {
+		t.Fatal("lockForStart refused before any stop")
+	}
+	got := make(chan int, 1)
+	go func() { got <- m.markStopping() }()
+	select {
+	case pid := <-got:
+		t.Fatalf("markStopping returned %d while a start held the lock", pid)
+	case <-time.After(50 * time.Millisecond):
+	}
+	userCommandPID.Store(4242)
+	m.started(4242)
+	if pid := <-got; pid != 4242 {
+		t.Fatalf("markStopping = %d, want the started pid 4242", pid)
+	}
+	if m.lockForStart() {
+		t.Fatal("a start after the stop took the lock")
 	}
 }
 
