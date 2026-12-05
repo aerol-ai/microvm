@@ -24,8 +24,7 @@ import (
 // leader mid-test.
 func newReplicaBudgetCluster(t *testing.T, nodeID string) (*Cluster, func()) {
 	t.Helper()
-	c, cleanup := newTestCluster(t, nodeID, true, nil)
-	c.cfg.ClusterMaxAutoVoters = 1
+	c, cleanup := newTestClusterWithCfg(t, nodeID, true, nil, maxAutoVoters(1))
 	waitForLeader(t, c, 10*time.Second)
 	return c, cleanup
 }

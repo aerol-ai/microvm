@@ -684,6 +684,7 @@ func newTestClusterWithTLSDir(t *testing.T, nodeID string, bootstrap bool, gossi
 	if err != nil {
 		t.Fatalf("cluster.New(%s, tls): %v", nodeID, err)
 	}
+	guardClusterConfig(t, &c.cfg)
 	return c, func() {
 		testClusterMu.Lock()
 		defer testClusterMu.Unlock()
@@ -720,6 +721,7 @@ func newTestAgentWithTLS(t *testing.T, nodeID, role string, gossipPeers []string
 	if err != nil {
 		t.Fatalf("cluster.NewAgent(%s, tls): %v", nodeID, err)
 	}
+	guardClusterConfig(t, &a.cfg)
 	return a, func() {
 		testClusterMu.Lock()
 		defer testClusterMu.Unlock()

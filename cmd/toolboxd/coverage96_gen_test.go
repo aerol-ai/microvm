@@ -133,7 +133,6 @@ func cover96_ptr_server(recv *server) {
 
 func cover96_funcs() {
 	cover96Call(func() { envdPermissionString(zero96[os.FileMode]()) })                                // envd.go:1034
-	cover96Call(func() { forwardShutdownSignals(zero96[*slog.Logger](), zero96[*http.Server]()) })     // main.go:285
 	cover96Call(func() { interpretWaitResult(zero96[error]()) })                                       // exec_stream.go:312
 	cover96Call(func() { listEnvdEntries(zero96[string](), zero96[int]()) })                           // envd.go:1042
 	cover96Call(func() { normalizeSandboxPath(zero96[string](), zero96[string]()) })                   // main.go:483

@@ -325,6 +325,10 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	// Before the bind: readiness goes out right after it (see below), and
+	// a stop can come as soon as the create returns.
+	forwardShutdownSignalsFn(logger, httpServer)
+
 	ln, err := netListenFn("tcp", addr)
 	if err != nil {
 		logger.Error("toolboxd listen failed", "error", err)
@@ -379,8 +383,6 @@ func main() {
 	if len(os.Args) > 1 && !srv.parkedMode {
 		startUserCommandFn(logger, os.Args[1:])
 	}
-
-	go forwardShutdownSignalsFn(logger, httpServer)
 
 	// Start the vsock listener alongside HTTP. On Linux guests with a
 	// virtio-vsock device this binds (CID 3, port 1024) and accepts
@@ -482,7 +484,10 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 	}
 	// Held from fork until the pid is recorded: the reaper waits on it, so a
 	// command that exits at once is still known as the main program.
-	mainProgram.lockForStart()
+	if !mainProgram.lockForStart() {
+		logger.Info("user command not started: toolboxd is stopping", "args", len(args))
+		return
+	}
 	if err := cmd.Start(); err != nil {
 		mainProgram.failedToStart()
 		logger.Error("failed to start user command", "args", len(args), "error", err)
@@ -500,25 +505,36 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 // and propagates them to the user command's process group, then shuts the
 // HTTP server down. Without this, the user command gets SIGKILLed after the
 // docker stop grace period with no chance to clean up.
+//
+// It registers for the signals before it returns and waits on its own
+// goroutine. main calls it before it binds the port, so the handler is set
+// before readiness is pushed. The create returns on that push, and a stop
+// can come at once; with no handler, SIGTERM would end toolboxd with
+// nothing forwarded and no HTTP shutdown. A stop that lands before the user
+// command starts is not lost: the command is then not started
+// (markStopping).
 func forwardShutdownSignals(logger *slog.Logger, srv *http.Server) {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
-	sig := <-sigs
-	logger.Info("toolboxd received shutdown signal", "signal", sig.String())
+	go func() {
+		sig := <-sigs
+		pid := mainProgram.markStopping()
+		logger.Info("toolboxd received shutdown signal", "signal", sig.String())
 
-	if pid := int(userCommandPID.Load()); pid > 0 {
-		// Negative PID targets the process group, so children of the user
-		// command also receive the signal.
-		if err := syscall.Kill(-pid, sig.(syscall.Signal)); err != nil {
-			logger.Warn("failed to forward signal to user command", "error", err)
+		if pid > 0 {
+			// Negative PID targets the process group, so children of the user
+			// command also receive the signal.
+			if err := syscall.Kill(-pid, sig.(syscall.Signal)); err != nil {
+				logger.Warn("failed to forward signal to user command", "error", err)
+			}
 		}
-	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("http shutdown error", "error", err)
-	}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("http shutdown error", "error", err)
+		}
+	}()
 }
 
 func startReaper(logger *slog.Logger) {
