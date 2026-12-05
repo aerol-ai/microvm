@@ -1,5 +1,6 @@
 mod cells;
 mod code_interpreter;
+mod envbox;
 mod files;
 mod fleet;
 mod image;
@@ -34,6 +35,7 @@ pub use files::{
     CopyFileOptions, DeleteFileOptions, FileInfo, FileList, FileMatch, ListFilesOptions, MakeDirOptions,
     DownloadFileOptions, MoveFileOptions, UploadFileOptions, DEFAULT_LIST_LIMIT,
 };
+pub use envbox::SealedEnvError;
 pub use fleet::SandboxGuard;
 pub use image::Image;
 pub use types::CreateSandboxResponse;
@@ -50,7 +52,7 @@ pub use types::{
     AddCustomDomainOptions, AuditCoverage, AuditEvent, AuditOptions, AuditPage, BuildImageOptions,
     EgressInject, EgressProfile, EgressProfileList, EgressProfileOptions, EgressProfileRef, EgressRule,
     IdentityOptions, IdentityRole, IdentityRoleList, IdentityRoleOptions, ListIdentityRolesOptions,
-    SandboxIdentity, ConfidentialInfo, ConfidentialOptions, SandboxConfidential,
+    SandboxIdentity, ConfidentialEnvKey, ConfidentialInfo, ConfidentialOptions, SandboxConfidential,
     ListEgressProfilesOptions, ListSnapshotsOptions, SnapshotList, NetworkLearned, NetworkLearnedEntry,
     NetworkPolicy, NetworkPolicyCheckOptions, NetworkPolicyCheckResult, NetworkPolicyOptions,
     BuildImagePushOptions, BuildImageResult,
@@ -160,6 +162,9 @@ pub enum Error {
     /// server that knows it. Upgrade sandboxd first. See
     /// [`ConfidentialUnsupportedError`].
     ConfidentialUnsupported(ConfidentialUnsupportedError),
+    /// A create with a sealed env ([`ConfidentialOptions::env`]) that the
+    /// SDK would not seal, so it sent no create. See [`SealedEnvError`].
+    SealedEnv(SealedEnvError),
     WebSocket(WebSocketError),
     Http(http::Error),
     SerdeJson(serde_json::Error),
@@ -181,6 +186,7 @@ impl fmt::Display for Error {
             Error::UnsupportedFeature(err) => write!(f, "{}", err),
             Error::CodeRun(err) => write!(f, "{}", err),
             Error::ConfidentialUnsupported(err) => write!(f, "{}", err),
+            Error::SealedEnv(err) => write!(f, "{}", err),
             Error::WebSocket(err) => write!(f, "WebSocket error: {}", err),
             Error::Http(err) => write!(f, "HTTP request build error: {}", err),
             Error::SerdeJson(err) => write!(f, "JSON error: {}", err),
@@ -506,6 +512,12 @@ impl From<http::Error> for Error {
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
         Error::SerdeJson(err)
+    }
+}
+
+impl From<SealedEnvError> for Error {
+    fn from(err: SealedEnvError) -> Self {
+        Error::SealedEnv(err)
     }
 }
 
@@ -1419,10 +1431,15 @@ impl Client {
     /// this call. Either way it is sent unchanged on each of the call's
     /// automatic retries, so a create retried after a timeout gets back the
     /// sandbox the first attempt made instead of making a second one.
+    ///
+    /// With [`ConfidentialOptions::env`], the env is sealed here, in this
+    /// process, to the customer's env key, and only the sandbox's measured
+    /// guest can open it; the request carries the sealed box, never the
+    /// values. Each call seals anew (see that field for what this means
+    /// for your own idempotency key). Any refusal the SDK can see first is
+    /// an [`Error::SealedEnv`], before anything is sent.
     pub fn create(&self, mut opts: CreateOptions) -> Result<Sandbox, Error> {
-        if opts.confidential.is_some() {
-            self.prepare_confidential_create(&mut opts)?;
-        }
+        let sealing = envbox::Sealing::check(&opts)?;
         let key = opts
             .idempotency_key
             .as_deref()
@@ -1430,15 +1447,44 @@ impl Client {
             .filter(|key| !key.is_empty())
             .map(String::from)
             .unwrap_or_else(new_idempotency_key);
-        let (raw, _) = self.send_json_with_headers::<CreateOptions, CreateSandboxResponse>(
-            Method::POST,
-            &format!("{}/sandboxes", self.version_prefix()),
-            Some(&opts),
-            RetryPolicy::Idempotent,
-            &[(IDEMPOTENCY_KEY_HEADER, key.as_str())],
-        )?;
+        let path = format!("{}/sandboxes", self.version_prefix());
+        let headers = [(IDEMPOTENCY_KEY_HEADER, key.as_str())];
+        let mut sealed = None;
+        let (raw, _) = match &sealing {
+            Some(sealing) => {
+                let (body, sealed_box) = self.seal_confidential_create(&mut opts, sealing)?;
+                sealed = Some(sealed_box);
+                // Sealed once, before the retry loop: each retry sends these
+                // same bytes, as the Idempotency-Key needs. Sealing again
+                // would make other bytes, which the server refuses.
+                self.send_with_retry::<CreateSandboxResponse>(
+                    Method::POST,
+                    &path,
+                    RetryPolicy::Idempotent,
+                    &headers,
+                    None,
+                    |builder| {
+                        builder
+                            .header(reqwest::header::CONTENT_TYPE, "application/json")
+                            .body(body.clone())
+                    },
+                )?
+            }
+            None => {
+                if opts.confidential.is_some() {
+                    self.prepare_confidential_create(&mut opts)?;
+                }
+                self.send_json_with_headers::<CreateOptions, CreateSandboxResponse>(
+                    Method::POST,
+                    &path,
+                    Some(&opts),
+                    RetryPolicy::Idempotent,
+                    &headers,
+                )?
+            }
+        };
         if let Some(asked) = &opts.confidential {
-            self.check_confidential_sandbox(asked, &raw.sandbox)?;
+            self.check_confidential_sandbox(asked, &raw.sandbox, sealed.as_deref())?;
         }
         Ok(Sandbox::new_with_ssh_private_key(
             self.clone(),
@@ -1453,13 +1499,26 @@ impl Client {
     /// sandbox. Only the client can see that: the sandbox comes back
     /// without `confidential`, or with another profile than the one asked
     /// for. Then the sandbox is deleted (best effort) and the create fails
-    /// with [`Error::ConfidentialUnsupported`] naming it.
-    fn check_confidential_sandbox(&self, asked: &ConfidentialOptions, sandbox: &SandboxData) -> Result<(), Error> {
+    /// with [`Error::ConfidentialUnsupported`] naming it. `sealed` is the
+    /// box a create with a sealed env sent: a sandbox that dropped it would
+    /// start without its env, and one with another digest holds another box.
+    fn check_confidential_sandbox(
+        &self,
+        asked: &ConfidentialOptions,
+        sandbox: &SandboxData,
+        sealed: Option<&[u8]>,
+    ) -> Result<(), Error> {
         let want = asked.profile.as_deref().unwrap_or("").trim().to_lowercase();
         let reason = match &sandbox.confidential {
             None => "came back without confidential".to_string(),
             Some(got) if !want.is_empty() && got.profile.trim().to_lowercase() != want => {
                 format!("came back with profile {:?}, not {:?}", got.profile, want)
+            }
+            Some(got) if sealed.is_some() && !got.sealed_env => "came back without its sealed env".to_string(),
+            Some(got)
+                if sealed.is_some_and(|sealed| !got.env_digest.is_empty() && got.env_digest != envbox::digest(sealed)) =>
+            {
+                "came back with another sealed env".to_string()
             }
             Some(_) => return Ok(()),
         };
@@ -1499,11 +1558,56 @@ impl Client {
         Ok(())
     }
 
+    /// Runs before a create with a sealed env, after its local checks. It
+    /// asks `GET /v1/confidential` on every such create, not once: the
+    /// owner the box must name depends on the credential, and the operator
+    /// can change the key. That answer also stands for
+    /// [`Client::prepare_confidential_create`]'s check. It returns the
+    /// request body, which carries the box and no plain value, and the box.
+    fn seal_confidential_create(
+        &self,
+        opts: &mut CreateOptions,
+        sealing: &envbox::Sealing,
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let info = match self.confidential_info() {
+            Ok(info) => info,
+            Err(err) if err.is_not_found() => {
+                return Err(Error::ConfidentialUnsupported(ConfidentialUnsupportedError::default()))
+            }
+            Err(err) => return Err(err),
+        };
+        self.confidential_supported.store(true, Ordering::Release);
+        let Some(env_key) = &info.env_key else {
+            // The same typed error a create gets from the server when no
+            // node can take it, so a caller handles both one way.
+            return Err(Error::Api(ApiError {
+                status: reqwest::StatusCode::CONFLICT,
+                code: Some("confidential_unavailable".to_string()),
+                message: "no node opens a sealed env now: GET /v1/confidential names no env key".to_string(),
+                retry_after: None,
+            }));
+        };
+        let sealed = sealing.seal(env_key, &info.owner)?;
+        if opts.runtime.as_deref().unwrap_or_default().is_empty() {
+            opts.runtime = Some("firecracker-nitro".to_string());
+        }
+        // The plain env stays here: only the box goes on the wire.
+        opts.env = None;
+        opts.confidential = Some(ConfidentialOptions {
+            profile: Some(envbox::PROFILE_SEALED.to_string()),
+            ..Default::default()
+        });
+        let mut body = serde_json::to_value(&*opts)?;
+        body["confidential"]["sealed_env"] = Value::String(envbox::wire(&sealed));
+        Ok((serde_json::to_vec(&body)?, sealed))
+    }
+
     /// Whether a create with `confidential` can be placed now
     /// (`available`) and which profiles it can ask for. Any caller that can
     /// read sandboxes may ask. It only reads, so a retry is safe, and it
     /// never names a node. [`Client::create`] calls it by itself once,
-    /// before the first confidential create.
+    /// before the first confidential create, and before every create with
+    /// a sealed env, whose box names the env key and owner it gives.
     pub fn confidential_info(&self) -> Result<ConfidentialInfo, Error> {
         self.do_json::<(), ConfidentialInfo>(
             Method::GET,
@@ -8872,7 +8976,7 @@ mod tests {
             })
             .expect("options should serialize")
         };
-        let sealed = Some(ConfidentialOptions { profile: Some("sealed".to_string()) });
+        let sealed = Some(ConfidentialOptions { profile: Some("sealed".to_string()), ..Default::default() });
         assert_eq!(body(sealed)["confidential"], serde_json::json!({"profile": "sealed"}));
         // An empty object asks for any profile, so it is still sent.
         assert_eq!(body(Some(ConfidentialOptions::default()))["confidential"], serde_json::json!({}));
@@ -8880,7 +8984,7 @@ mod tests {
 
         let sandbox: SandboxData =
             serde_json::from_str(&confidential_sandbox_json(Some("sealed"))).expect("sandbox should parse");
-        assert_eq!(sandbox.confidential, Some(SandboxConfidential { profile: "sealed".to_string() }));
+        assert_eq!(sandbox.confidential, Some(SandboxConfidential { profile: "sealed".to_string(), ..Default::default() }));
         let plain: SandboxData =
             serde_json::from_str(&confidential_sandbox_json(None)).expect("sandbox should parse");
         assert_eq!(plain.confidential, None);
@@ -8921,11 +9025,11 @@ mod tests {
         let sandbox = client
             .create(CreateOptions {
                 image: CONFIDENTIAL_IMAGE.to_string(),
-                confidential: Some(ConfidentialOptions { profile: Some("sealed".to_string()) }),
+                confidential: Some(ConfidentialOptions { profile: Some("sealed".to_string()), ..Default::default() }),
                 ..Default::default()
             })
             .expect("confidential create should work");
-        assert_eq!(sandbox.data.confidential, Some(SandboxConfidential { profile: "sealed".to_string() }));
+        assert_eq!(sandbox.data.confidential, Some(SandboxConfidential { profile: "sealed".to_string(), ..Default::default() }));
         // A clone shares the yes, so it does not ask again.
         client
             .clone()
@@ -9002,7 +9106,7 @@ mod tests {
         let err = fast_retry_client(&url)
             .create(CreateOptions {
                 image: CONFIDENTIAL_IMAGE.to_string(),
-                confidential: Some(ConfidentialOptions { profile: Some("open".to_string()) }),
+                confidential: Some(ConfidentialOptions { profile: Some("open".to_string()), ..Default::default() }),
                 ..Default::default()
             })
             .expect_err("no node can run it");
@@ -9047,7 +9151,7 @@ mod tests {
             ]);
             let result = fast_retry_client(&url).create(CreateOptions {
                 image: CONFIDENTIAL_IMAGE.to_string(),
-                confidential: Some(ConfidentialOptions { profile: asked.map(String::from) }),
+                confidential: Some(ConfidentialOptions { profile: asked.map(String::from), ..Default::default() }),
                 ..Default::default()
             });
             let lines: Vec<String> =
@@ -9116,5 +9220,501 @@ mod tests {
             })
             .expect_err("an ordinary sandbox must be refused");
         assert!(err.to_string().ends_with("It was deleted."), "{}", err);
+    }
+
+    // Sealed env (envbox.rs): create seals ConfidentialOptions::env to the
+    // pinned env key and sends only the box.
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use std::collections::BTreeMap;
+
+    const ENV_KEY_ARN: &str = "arn:aws:kms:us-east-1:111122223333:key/0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0";
+    const SEALED_IMAGE: &str =
+        "registry.example.com/team/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac";
+    /// pkg/envbox/testdata/vectors.json's env key, as `aws kms get-public-key` prints it.
+    const ENV_KEY_BASE64: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==";
+    const ENV_KEY_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYD
+k12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==
+-----END PUBLIC KEY-----
+";
+    /// Another P-256 key: vectors.json's first one-time key.
+    const OTHER_P256_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE/fmXS66uDqFqmO7saF0qnfoH8AvSddGRjT9Z5I5i9Epqgs7JfcxGO1UHXpXqFsqRzY06X3NJsSpdXXO26yOUvA==";
+    const CANARY_NAME: &str = "CANARY_NAME_7f3a";
+    const CANARY_VALUE: &str = "canary-value-91c4";
+
+    fn sealed_info(owner: &str) -> Value {
+        serde_json::json!({
+            "available": true,
+            "profiles": ["sealed"],
+            "env_key": {"key_arn": ENV_KEY_ARN, "public_key": ENV_KEY_BASE64, "alg": "aerolvm-envbox/1"},
+            "owner": owner,
+        })
+    }
+
+    /// The sandbox a server that took `request`'s sealed env answers with.
+    fn sealed_sandbox_json(request: &Value) -> String {
+        let sealed = STANDARD
+            .decode(request["confidential"]["sealed_env"].as_str().unwrap_or_default())
+            .unwrap_or_default();
+        let mut body: Value = serde_json::from_str(&confidential_sandbox_json(None)).expect("sandbox json");
+        body["confidential"] =
+            serde_json::json!({"profile": "sealed", "sealed_env": true, "env_digest": envbox::digest(&sealed)});
+        body.to_string()
+    }
+
+    /// Answers a request from its line ("POST /v1/sandboxes"), its JSON body
+    /// and how many requests came before it.
+    type Answer = Box<dyn Fn(&str, &Value, usize) -> (&'static str, String) + Send>;
+
+    /// Serves every request with `answer` and keeps each raw request.
+    fn spawn_answering_server(answer: Answer) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
+        let addr = listener.local_addr().expect("listener address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let raw = read_http_request(&mut stream);
+                let (line, body) = request_summary(&raw);
+                seen.lock().expect("requests lock").push(raw);
+                let (status, body) = answer(&line, &body, i);
+                let head = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        (format!("http://{}", addr), requests)
+    }
+
+    /// A server that opens sealed env, answering GET /v1/confidential with `info`.
+    fn sealed_server(info: Value) -> Answer {
+        Box::new(move |line, body, _| match line {
+            "GET /v1/confidential" => ("200 OK", info.to_string()),
+            "POST /v1/sandboxes" => ("200 OK", sealed_sandbox_json(body)),
+            line if line.starts_with("DELETE ") => ("204 No Content", String::new()),
+            _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+        })
+    }
+
+    fn sealed_options() -> CreateOptions {
+        CreateOptions {
+            image: SEALED_IMAGE.to_string(),
+            confidential: Some(ConfidentialOptions {
+                env: Some(HashMap::from([
+                    (CANARY_NAME.to_string(), CANARY_VALUE.to_string()),
+                    ("MODE".to_string(), "prod".to_string()),
+                ])),
+                env_key: Some(ENV_KEY_BASE64.as_bytes().to_vec()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn lines_of(requests: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        requests.lock().expect("requests lock").iter().map(|raw| request_summary(raw).0).collect()
+    }
+
+    /// An error's text and Debug never hold an env name or value.
+    fn assert_no_canary(err: &Error) {
+        for text in [err.to_string(), format!("{:?}", err)] {
+            assert!(!text.contains(CANARY_NAME) && !text.contains(CANARY_VALUE), "{}", text);
+        }
+    }
+
+    /// A sealed create's body: no plain env and no plain value, the sealed
+    /// profile, and a box that opens to `env` and names this create.
+    fn check_sealed_request(body: &Value, env: &HashMap<String, String>, owner: &str, argv: &[String]) {
+        if let Some(plain) = body.get("env") {
+            assert_eq!(plain, &serde_json::json!({}), "{}", body);
+        }
+        let text = body.to_string();
+        for value in env.values().filter(|value| value.len() >= 6) {
+            let escaped = serde_json::to_string(value).expect("json");
+            assert!(!text.contains(value.as_str()) && !text.contains(&escaped[1..escaped.len() - 1]), "{}", text);
+        }
+        assert_eq!(body["runtime"], "firecracker-nitro");
+        let confidential = body["confidential"].as_object().expect("confidential");
+        assert_eq!(confidential.keys().collect::<Vec<_>>(), ["profile", "sealed_env"]);
+        assert_eq!(confidential["profile"], "sealed");
+        let sealed = STANDARD.decode(confidential["sealed_env"].as_str().expect("base64")).expect("base64");
+        let (header, opened) =
+            envbox::tests::open(&sealed, &envbox::tests::env_key_private()).expect("the box should open");
+        assert_eq!(opened, env.clone().into_iter().collect::<BTreeMap<_, _>>());
+        assert_eq!(header.key_arn, ENV_KEY_ARN);
+        assert_eq!(header.owner, owner);
+        assert_eq!(header.image, SEALED_IMAGE.split_once('@').expect("digest").1);
+        assert_eq!(header.profile, "sealed");
+        assert_eq!(header.command, envbox::command_text(argv));
+    }
+
+    #[derive(Serialize)]
+    struct SdkBoxes {
+        comment: &'static str,
+        sdk: &'static str,
+        creates: Vec<SdkCreate>,
+    }
+
+    #[derive(Serialize)]
+    struct SdkCreate {
+        name: &'static str,
+        owner: &'static str,
+        key_arn: &'static str,
+        env: BTreeMap<String, String>,
+        request: Value,
+    }
+
+    const SDK_BOXES: &str = "pkg/envbox/testdata/sdk/rust.json";
+
+    // Both creates every SDK makes, through the public create. With
+    // ENVBOX_WRITE_SDK_BOXES=1 the test writes pkg/envbox/testdata/sdk/
+    // rust.json, which pkg/envbox TestSDKBoxes and the guest's init open
+    // with Go's real code.
+    #[test]
+    fn sealed_env_creates_make_boxes_the_guest_opens() {
+        struct Scenario {
+            name: &'static str,
+            owner: &'static str,
+            argv: Vec<String>,
+            profile: Option<&'static str>,
+            env: HashMap<String, String>,
+            key: &'static [u8],
+        }
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let scenarios = [
+            Scenario {
+                name: "the image's own command, a team's sandbox, the env key as base64 DER",
+                owner: "team:acme",
+                argv: vec![],
+                profile: None,
+                env: env(&[("API_TOKEN", "canary-sdk-rust"), ("MODE", "prod")]),
+                key: ENV_KEY_BASE64.as_bytes(),
+            },
+            Scenario {
+                name: "a container_command, an operator's sandbox, the env key as PEM",
+                owner: "",
+                argv: vec!["/http-echo".to_string(), "-text=awake".to_string(), "-listen=:8080".to_string()],
+                profile: Some("sealed"),
+                env: env(&[
+                    ("DB_URL", "postgres://u:p@db/x?a=1&b=<2>"),
+                    ("MULTI", "line one\nline\ttwo \"quoted\" back\\slash"),
+                    ("UNICODE", "café ☃ 😀"),
+                    ("SEP", "a\u{2028}b"),
+                    ("EMPTY", ""),
+                ]),
+                key: ENV_KEY_PEM.as_bytes(),
+            },
+        ];
+        let names: Vec<&str> = scenarios.iter().map(|s| s.name).collect();
+        let mut creates = Vec::new();
+        for Scenario { name, owner, argv, profile, env, key } in scenarios {
+            let (url, requests) = spawn_answering_server(sealed_server(sealed_info(owner)));
+            let sandbox = fast_retry_client(&url)
+                .create(CreateOptions {
+                    image: SEALED_IMAGE.to_string(),
+                    container_command: (!argv.is_empty()).then(|| argv.clone()),
+                    confidential: Some(ConfidentialOptions {
+                        profile: profile.map(String::from),
+                        env: Some(env.clone()),
+                        env_key: Some(key.to_vec()),
+                    }),
+                    ..Default::default()
+                })
+                .expect(name);
+            assert!(sandbox.data.confidential.expect("confidential").sealed_env, "{}", name);
+            assert_eq!(lines_of(&requests), ["GET /v1/confidential", "POST /v1/sandboxes"], "{}", name);
+            let request = request_summary(&requests.lock().expect("requests lock")[1]).1;
+            check_sealed_request(&request, &env, owner, &argv);
+            creates.push(SdkCreate { name, owner, key_arn: ENV_KEY_ARN, env: env.into_iter().collect(), request });
+        }
+
+        let path = envbox::tests::repo_path(SDK_BOXES);
+        if std::env::var("ENVBOX_WRITE_SDK_BOXES").as_deref() == Ok("1") {
+            let file = SdkBoxes {
+                comment: "Boxes made by sdk/rust's create path against a fake server (src/lib.rs). pkg/envbox TestSDKBoxes and cmd/aerolvm-guest-init TestEnvBoxSDKBoxes open them. Rewrite: ENVBOX_WRITE_SDK_BOXES=1 cargo test, in sdk/rust.",
+                sdk: "rust",
+                creates,
+            };
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                std::fs::create_dir_all(dir).expect("testdata/sdk");
+            }
+            let text = serde_json::to_string_pretty(&file).expect("json") + "\n";
+            std::fs::write(&path, text).expect("write rust.json");
+        }
+        // The committed file holds these creates, and its boxes open too.
+        let Ok(raw) = std::fs::read_to_string(&path) else { return };
+        let file: Value = serde_json::from_str(&raw).expect("rust.json");
+        assert_eq!(file["sdk"], "rust");
+        let creates = file["creates"].as_array().expect("creates");
+        let got: Vec<&str> = creates.iter().map(|c| c["name"].as_str().unwrap_or_default()).collect();
+        assert_eq!(got, names);
+        for create in creates {
+            let env: HashMap<String, String> = serde_json::from_value(create["env"].clone()).expect("env");
+            let argv: Vec<String> =
+                serde_json::from_value(create["request"]["container_command"].clone()).unwrap_or_default();
+            assert_eq!(create["key_arn"], ENV_KEY_ARN);
+            check_sealed_request(&create["request"], &env, create["owner"].as_str().expect("owner"), &argv);
+        }
+    }
+
+    #[test]
+    fn sealed_env_asks_the_server_on_each_create() {
+        let (url, requests) = spawn_answering_server(sealed_server(sealed_info("team:acme")));
+        let client = fast_retry_client(&url);
+        let mut boxes = Vec::new();
+        for _ in 0..2 {
+            client.create(sealed_options()).expect("sealed create");
+        }
+        for raw in requests.lock().expect("requests lock").iter() {
+            if let Some(sealed) = request_summary(raw).1["confidential"]["sealed_env"].as_str() {
+                boxes.push(sealed.to_string());
+            }
+        }
+        assert_eq!(
+            lines_of(&requests),
+            ["GET /v1/confidential", "POST /v1/sandboxes", "GET /v1/confidential", "POST /v1/sandboxes"]
+        );
+        // Each call seals anew.
+        assert_eq!(boxes.len(), 2);
+        assert_ne!(boxes[0], boxes[1]);
+    }
+
+    /// A sealed create the server's GET /v1/confidential answer stops:
+    /// nothing is created.
+    fn refused_after_the_check(answer: Answer) -> Error {
+        let (url, requests) = spawn_answering_server(answer);
+        let err = fast_retry_client(&url).create(sealed_options()).expect_err("the create must stop");
+        assert_eq!(lines_of(&requests), ["GET /v1/confidential"], "{}", err);
+        assert_no_canary(&err);
+        err
+    }
+
+    #[test]
+    fn sealed_env_server_refusals_send_no_create() {
+        // An old server: no GET /v1/confidential.
+        let err = refused_after_the_check(Box::new(|_, _, _| ("404 Not Found", r#"{"error":"not found"}"#.to_string())));
+        assert!(matches!(&err, Error::ConfidentialUnsupported(e) if e.sandbox_id().is_empty()), "{:?}", err);
+
+        // No node opens a sealed env: the server's own typed refusal.
+        let mut info = sealed_info("");
+        info.as_object_mut().expect("object").remove("env_key");
+        let err = refused_after_the_check(sealed_server(info));
+        assert!(err.is_confidential_unavailable() && err.is_conflict(), "{:?}", err);
+        assert_eq!(err.api_error().and_then(ApiError::code), Some("confidential_unavailable"));
+        assert!(err.to_string().contains("no node opens a sealed env now: GET /v1/confidential names no env key"));
+
+        let sealed_env_text = |info: Value| {
+            let err = refused_after_the_check(sealed_server(info));
+            let Error::SealedEnv(detail) = &err else { panic!("{:?}", err) };
+            assert_eq!(err.to_string(), format!("sealed env: {}", detail.reason()));
+            err.to_string()
+        };
+        let mut info = sealed_info("");
+        info["env_key"]["public_key"] = OTHER_P256_KEY.into();
+        assert_eq!(
+            sealed_env_text(info),
+            format!("sealed env: the server's env key ({}) is not the key in confidential.env_key: seal with the public key of the key the server names, or fix the server's settings", ENV_KEY_ARN)
+        );
+        let mut info = sealed_info("");
+        info["env_key"]["alg"] = "aerolvm-envbox/2".into();
+        assert_eq!(
+            sealed_env_text(info),
+            "sealed env: the server's env key is for aerolvm-envbox/2; this SDK seals aerolvm-envbox/1 only: upgrade the SDK"
+        );
+        // An owner the guest could not measure.
+        let text = sealed_env_text(sealed_info("team acme"));
+        assert!(text.contains("the owner is longer than 256 characters"), "{}", text);
+    }
+
+    #[test]
+    fn sealed_env_local_refusals_send_nothing() {
+        let go_vectors = envbox::tests::testdata("pkg/envbox/testdata/go_vectors.json");
+        let p384 = go_vectors["refused_keys"]
+            .as_array()
+            .and_then(|keys| keys.iter().find(|k| k["name"] == "P-384"))
+            .and_then(|k| k["key"].as_str())
+            .expect("a P-384 key")
+            .to_string();
+        let with = |change: &dyn Fn(&mut CreateOptions)| {
+            let mut opts = sealed_options();
+            change(&mut opts);
+            opts
+        };
+        fn asked(opts: &mut CreateOptions) -> &mut ConfidentialOptions {
+            opts.confidential.as_mut().expect("confidential")
+        }
+        let cases: Vec<(&str, CreateOptions, String)> = vec![
+            (
+                "env without a key",
+                with(&|o| asked(o).env_key = None),
+                "confidential.env needs confidential.env_key: the env key's public key, as aws kms get-public-key prints it".into(),
+            ),
+            (
+                "a key without env",
+                with(&|o| asked(o).env = None),
+                "confidential.env_key without confidential.env: there is no env to seal".into(),
+            ),
+            ("an empty env", with(&|o| asked(o).env = Some(HashMap::new())), "an env of 0 names, not 1 to 1024".into()),
+            (
+                "a reserved name",
+                with(&|o| asked(o).env = Some(HashMap::from([("aerolvm_x".to_string(), CANARY_VALUE.to_string())]))),
+                "names that start with SB_ or AEROLVM_ are AerolVM's own".into(),
+            ),
+            (
+                "the open profile",
+                with(&|o| asked(o).profile = Some("open".to_string())),
+                "a sealed env needs the \"sealed\" profile: with \"open\" the host can run commands in the guest and read the program's env".into(),
+            ),
+            (
+                "plain env as well",
+                with(&|o| o.env = Some(HashMap::from([(CANARY_NAME.to_string(), CANARY_VALUE.to_string())]))),
+                "plain env on a confidential create would reach the host in the clear; put it in confidential.env, which the SDK seals".into(),
+            ),
+            (
+                "an image by tag",
+                with(&|o| o.image = "registry.example.com/team/app:1.0".to_string()),
+                "the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it".into(),
+            ),
+            (
+                "a bad key",
+                with(&|o| asked(o).env_key = Some(b"not a key".to_vec())),
+                "the env key: not a SubjectPublicKeyInfo".into(),
+            ),
+            (
+                "a P-384 key",
+                with(&|o| asked(o).env_key = Some(p384.clone().into_bytes())),
+                "the env key: not a P-256 key (ECC_NIST_P256)".into(),
+            ),
+        ];
+        let (url, requests) = spawn_answering_server(sealed_server(sealed_info("")));
+        let client = fast_retry_client(&url);
+        for (name, opts, want) in cases {
+            let err = client.create(opts).expect_err(name);
+            assert!(matches!(&err, Error::SealedEnv(_)), "{}: {:?}", name, err);
+            assert_eq!(err.to_string(), format!("sealed env: {}", want), "{}", name);
+            assert_no_canary(&err);
+        }
+        assert!(requests.lock().expect("requests lock").is_empty());
+        // Empty plain env is no env: the create goes on.
+        let mut opts = sealed_options();
+        opts.env = Some(HashMap::new());
+        client.create(opts).expect("an empty plain env is fine");
+        let request = request_summary(&requests.lock().expect("requests lock")[1]).1;
+        assert!(request.get("env").is_none(), "{}", request);
+    }
+
+    // A retry after a 503 sends the box sealed once: the same bytes and the
+    // same Idempotency-Key, so the server can tell it is the same create.
+    #[test]
+    fn sealed_env_retry_resends_the_same_bytes() {
+        let info = sealed_info("team:acme");
+        let posts = Arc::new(AtomicUsize::new(0));
+        let (url, requests) = spawn_answering_server(Box::new(move |line, body, _| match line {
+            "GET /v1/confidential" => ("200 OK", info.to_string()),
+            "POST /v1/sandboxes" if posts.fetch_add(1, Ordering::SeqCst) == 0 => {
+                ("503 Service Unavailable", r#"{"error":"busy","code":"overloaded"}"#.to_string())
+            }
+            "POST /v1/sandboxes" => ("200 OK", sealed_sandbox_json(body)),
+            _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+        }));
+        fast_retry_client(&url).create(sealed_options()).expect("the retry should succeed");
+        let raws = requests.lock().expect("requests lock").clone();
+        assert_eq!(lines_of(&requests), ["GET /v1/confidential", "POST /v1/sandboxes", "POST /v1/sandboxes"]);
+        let body_of = |raw: &str| raw.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+        let key_of = |raw: &str| {
+            raw.lines().find_map(|line| {
+                line.split_once(':')
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(IDEMPOTENCY_KEY_HEADER))
+                    .map(|(_, value)| value.trim().to_string())
+            })
+        };
+        assert!(!body_of(&raws[1]).is_empty());
+        assert_eq!(body_of(&raws[1]), body_of(&raws[2]));
+        assert!(key_of(&raws[1]).is_some());
+        assert_eq!(key_of(&raws[1]), key_of(&raws[2]));
+    }
+
+    // A sandbox that came back without the box the create sent, or with
+    // another one, is deleted, as one that came back ordinary is.
+    #[test]
+    fn sealed_env_sandbox_without_its_box_is_deleted() {
+        let other = format!("sha256:{}", "0".repeat(64));
+        let cases = [
+            ("absent", serde_json::json!({"profile": "sealed"}), "came back without its sealed env"),
+            ("false", serde_json::json!({"profile": "sealed", "sealed_env": false}), "came back without its sealed env"),
+            (
+                "another digest",
+                serde_json::json!({"profile": "sealed", "sealed_env": true, "env_digest": other}),
+                "came back with another sealed env",
+            ),
+            ("another profile", serde_json::json!({"profile": "open", "sealed_env": true}), "came back with profile \"open\", not \"sealed\""),
+        ];
+        for (name, confidential, want) in cases {
+            let info = sealed_info("");
+            let (url, requests) = spawn_answering_server(Box::new(move |line, _, _| match line {
+                "GET /v1/confidential" => ("200 OK", info.to_string()),
+                "POST /v1/sandboxes" => {
+                    let mut body: Value = serde_json::from_str(&confidential_sandbox_json(None)).expect("json");
+                    body["confidential"] = confidential.clone();
+                    ("200 OK", body.to_string())
+                }
+                line if line.starts_with("DELETE ") => ("204 No Content", String::new()),
+                _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+            }));
+            let err = fast_retry_client(&url).create(sealed_options()).expect_err(name);
+            let Error::ConfidentialUnsupported(detail) = &err else { panic!("{}: {:?}", name, err) };
+            assert_eq!(detail.sandbox_id(), "sb-conf", "{}", name);
+            let text = err.to_string();
+            assert!(text.contains(&format!("sandbox sb-conf {}", want)) && text.ends_with("It was deleted."), "{}: {}", name, text);
+            assert_eq!(
+                lines_of(&requests),
+                ["GET /v1/confidential", "POST /v1/sandboxes", "DELETE /v1/sandboxes/sb-conf"],
+                "{}",
+                name
+            );
+            assert_no_canary(&err);
+        }
+    }
+
+    #[test]
+    fn sealed_env_stays_off_the_wire_and_out_of_debug() {
+        let opts = sealed_options();
+        let wire = serde_json::to_value(&opts).expect("options should serialize");
+        assert_eq!(wire["confidential"], serde_json::json!({}));
+        assert!(wire.get("env").is_none());
+        let debug = format!("{:?}", opts);
+        assert!(!debug.contains(CANARY_NAME) && !debug.contains(CANARY_VALUE) && !debug.contains("MFkw"), "{}", debug);
+        assert!(
+            debug.contains("profile: None, env: Some(<2 names>), env_key: Some(<124 bytes>)"),
+            "{}",
+            debug
+        );
+
+        let info: ConfidentialInfo = serde_json::from_value(sealed_info("team:acme")).expect("info");
+        assert_eq!(info.owner, "team:acme");
+        assert_eq!(
+            info.env_key,
+            Some(ConfidentialEnvKey {
+                key_arn: ENV_KEY_ARN.to_string(),
+                public_key: ENV_KEY_BASE64.to_string(),
+                alg: "aerolvm-envbox/1".to_string(),
+            })
+        );
+        // An older server's answer has neither.
+        let old: ConfidentialInfo =
+            serde_json::from_str(r#"{"available":true,"profiles":["sealed"]}"#).expect("info");
+        assert_eq!((old.env_key, old.owner.as_str()), (None, ""));
+        let sandbox: SandboxData = serde_json::from_str(&sealed_sandbox_json(&serde_json::json!({}))).expect("sandbox");
+        let got = sandbox.confidential.expect("confidential");
+        assert!(got.sealed_env && got.env_digest.starts_with("sha256:"));
     }
 }
