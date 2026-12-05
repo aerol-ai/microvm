@@ -37,7 +37,7 @@ func TestWriteRunStateLeavesTheRestOfTheRow(t *testing.T) {
 		{"lifecycle", func() error { return st.UpdateLifecycle(ctx, sb.ID, models.Lifecycle{StopIfIdleFor: time.Hour}) }},
 		{"byte limits", func() error { return st.SetNetworkLimits(ctx, sb.ID, 4096, 8192) }},
 		{"fleet suspend", func() error { return st.SetFleetSuspended(ctx, sb.ID, true) }},
-		{"resize", func() error { return st.SetResources(ctx, sb.ID, 4, 4096, 40, time.Now()) }},
+		{"resize", func() error { return st.SetResources(ctx, sb.ID, "", 4, 4096, 40, time.Now()) }},
 		{"activity", func() error { return st.Touch(ctx, sb.ID, active) }},
 		{"public traffic", func() error { return st.SetAllowPublicTraffic(ctx, sb.ID, false, "") }},
 		{"auto import", func() error { return st.SetAutoImportPending(ctx, sb.ID, true) }},
@@ -216,7 +216,7 @@ func TestRowWritersDoNotBringBackAGoneRow(t *testing.T) {
 	if err := st.WriteRunState(ctx, sb.ID, RunStateOf(read)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("run state of a gone row: %v, want ErrNotFound", err)
 	}
-	if err := st.SetResources(ctx, sb.ID, 1, 512, 5, time.Now()); !errors.Is(err, ErrNotFound) {
+	if err := st.SetResources(ctx, sb.ID, "", 1, 512, 5, time.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("resources of a gone row: %v, want ErrNotFound", err)
 	}
 	if _, err := st.Get(ctx, sb.ID); !errors.Is(err, ErrNotFound) {
@@ -236,7 +236,7 @@ func TestSetResourcesWritesOnlyTheSize(t *testing.T) {
 	if err := st.UpdateStatusWithReason(ctx, sb.ID, models.SandboxStatusStopped, "", models.StatusReasonUserStop, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetResources(ctx, sb.ID, 4, 4096, 40, time.Now()); err != nil {
+	if err := st.SetResources(ctx, sb.ID, "", 4, 4096, 40, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.Get(ctx, sb.ID)
@@ -248,6 +248,32 @@ func TestSetResourcesWritesOnlyTheSize(t *testing.T) {
 	}
 	if got.Status != models.SandboxStatusStopped || got.StatusReason != models.StatusReasonUserStop {
 		t.Fatalf("status %s %q, want stopped user_stop", got.Status, got.StatusReason)
+	}
+}
+
+// TestSetResourcesKeepsALaterSandboxsSize: a resize whose sandbox was
+// destroyed and created again with the same ID while it ran does not write
+// its size onto the new sandbox. Its own sandbox's row is still written.
+func TestSetResourcesKeepsALaterSandboxsSize(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	sb := sampleSandbox("sb-size-inc")
+	sb.AuditIncarnationID = "inc-1"
+	sb.CPU, sb.MemoryMB, sb.DiskGB = 1, 512, 5
+	if err := st.Create(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetResources(ctx, sb.ID, "inc-0", 4, 4096, 40, time.Now()); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("size for an earlier sandbox with the same ID: %v, want ErrNotFound", err)
+	}
+	if got, _ := st.Get(ctx, sb.ID); got.CPU != 1 || got.MemoryMB != 512 || got.DiskGB != 5 {
+		t.Fatalf("the later sandbox's size was written: %v/%d/%d, want 1/512/5", got.CPU, got.MemoryMB, got.DiskGB)
+	}
+	if err := st.SetResources(ctx, sb.ID, "inc-1", 2, 1024, 10, time.Now()); err != nil {
+		t.Fatalf("size for the sandbox's own incarnation: %v", err)
+	}
+	if got, _ := st.Get(ctx, sb.ID); got.CPU != 2 || got.MemoryMB != 1024 || got.DiskGB != 10 {
+		t.Fatalf("size %v/%d/%d, want 2/1024/10", got.CPU, got.MemoryMB, got.DiskGB)
 	}
 }
 
@@ -266,7 +292,7 @@ func TestRowWritersReportAStoreError(t *testing.T) {
 	if err := st.WriteRunState(ctx, sb.ID, RunStateOf(sb)); err == nil || errors.Is(err, ErrNotFound) {
 		t.Fatalf("run state on a closed store: %v", err)
 	}
-	if err := st.SetResources(ctx, sb.ID, 1, 512, 5, time.Now()); err == nil || errors.Is(err, ErrNotFound) {
+	if err := st.SetResources(ctx, sb.ID, "", 1, 512, 5, time.Now()); err == nil || errors.Is(err, ErrNotFound) {
 		t.Fatalf("resources on a closed store: %v", err)
 	}
 }

@@ -114,12 +114,14 @@ func (s *Store) WriteRunState(ctx context.Context, id string, st RunState) error
 // SetResources records a resize's new size and leaves the rest of the row
 // alone. A resize does not hold the lifecycle boundary, so a whole-row write
 // from its read would put back the status of a start or stop that ran
-// during it.
-func (s *Store) SetResources(ctx context.Context, id string, cpu float64, memoryMB, diskGB int, updatedAt time.Time) error {
+// during it. incarnationID fences it as it fences WriteRunState: a sandbox
+// destroyed during the resize and created again with the same ID is a
+// different sandbox, and keeps its own size (ErrNotFound).
+func (s *Store) SetResources(ctx context.Context, id, incarnationID string, cpu float64, memoryMB, diskGB int, updatedAt time.Time) error {
 	result, err := s.db.ExecContext(ctx, `
-		UPDATE sandboxes SET cpu = ?, memory_mb = ?, disk_gb = ?, updated_at = ?
-		WHERE id = ?
-	`, cpu, memoryMB, diskGB, updatedAt.UTC(), id)
+		UPDATE sandboxes SET cpu = ?1, memory_mb = ?2, disk_gb = ?3, updated_at = ?4
+		WHERE id = ?5 AND (?6 = '' OR audit_incarnation_id = '' OR audit_incarnation_id = ?6)
+	`, cpu, memoryMB, diskGB, updatedAt.UTC(), id, strings.TrimSpace(incarnationID))
 	if err != nil {
 		return fmt.Errorf("set resources: %w", err)
 	}

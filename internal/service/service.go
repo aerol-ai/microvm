@@ -5630,7 +5630,17 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 	sandbox.UpdatedAt = time.Now().UTC()
 	// Only the size: a resize does not hold the lifecycle lock, so a start
 	// or stop may have changed the rest of the row since its read.
-	if err := s.store.SetResources(ctx, id, sandbox.CPU, sandbox.MemoryMB, sandbox.DiskGB, sandbox.UpdatedAt); err != nil {
+	if err := s.store.SetResources(ctx, id, sandbox.AuditIncarnationID, sandbox.CPU, sandbox.MemoryMB, sandbox.DiskGB, sandbox.UpdatedAt); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// The sandbox was destroyed during the resize, or destroyed and
+			// created again with this ID. Nothing is put back: its runtime
+			// is gone or going, and a new sandbox's runtime may answer to
+			// the same ref (the ID, for Firecracker, WASM and isolate). The
+			// deferred undo gives the quota hold back; it leaves an entry a
+			// destroy released or a new sandbox wrote alone. Host admission
+			// is the destroy's to release, after its row delete.
+			return nil, err
+		}
 		settled = !s.revertResizeAfterStoreFailure(ctx, rt, &before, req, err)
 		return nil, err
 	}
