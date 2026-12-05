@@ -236,21 +236,41 @@ func TestRetriesStayWithinTheWindow(t *testing.T) {
 // first call (the supervisor starting it) is reached by that call.
 func TestFirstCallWaitsOutAShortGap(t *testing.T) {
 	sock := sockPath(t)
-	c := newClient(t, sock) // 500 ms
+	// DefaultTimeout's 2 s, not newClient's 500 ms. With 500 ms the call
+	// tries for the last time about 300 ms after its first try: one more
+	// 250 ms wait would pass the window. A pause of a few hundred ms on a
+	// busy CI runner used that up, and the helper came up after the last
+	// try. 2 s leaves about 1.65 s.
+	c := New(Config{Socket: sock, Timeout: 2 * time.Second, AgentVersion: "agent-test", HelperUID: uint32(os.Getuid())})
+	t.Cleanup(func() { _ = c.Close() })
+	type helper struct {
+		srv *grpc.Server
+		at  time.Duration // when it listened, from the call's start
+		err error
+	}
+	up := make(chan helper, 1)
+	start := time.Now()
 	go func() {
 		time.Sleep(100 * time.Millisecond)
 		ln, err := net.Listen("unix", sock)
 		if err != nil {
+			up <- helper{err: err}
 			return
 		}
 		srv := grpc.NewServer()
 		rootdpb.RegisterRootHelperServer(srv, &swapHelper{name: "late"})
 		go func() { _ = srv.Serve(ln) }()
-		t.Cleanup(srv.Stop)
+		up <- helper{srv: srv, at: time.Since(start)}
 	}()
 	resp, err := c.EnsureHostFiles(ctxT(t), &rootdpb.EnsureHostFilesRequest{ContainerId: "sb-1"})
+	ended := time.Since(start)
+	h := <-up
+	if h.err != nil {
+		t.Fatalf("the helper could not listen: %v", h.err)
+	}
+	t.Cleanup(h.srv.Stop)
 	if err != nil || resp.GetHostnamePath() != "late" {
-		t.Fatalf("EnsureHostFiles = %v, %v", resp, err)
+		t.Fatalf("EnsureHostFiles = %v, %v; the call ended %v after it began, the helper listened at %v", resp, err, ended, h.at)
 	}
 }
 
