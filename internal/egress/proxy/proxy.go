@@ -212,22 +212,74 @@ func New(src Sources, observe Observer, cfg Config) *Proxy {
 	}
 }
 
-// Serve accepts redirected connections until ln closes.
+// Serve accepts redirected connections until ln closes (see acceptLoop).
 func (p *Proxy) Serve(ln net.Listener) error {
+	return p.acceptLoop(ln, p.handle)
+}
+
+// Accept retry delays, as net/http's: the first retry waits
+// acceptRetryFirst, each next one twice as long, up to acceptRetryMax.
+const (
+	acceptRetryFirst = 5 * time.Millisecond
+	acceptRetryMax   = time.Second
+)
+
+// acceptLoop accepts until ln closes, and serves each connection with
+// handle. An accept error that passes (acceptRetryable: out of file
+// descriptors or memory for a moment, a connection that failed before it
+// was accepted) waits and tries again, so the listener outlives it. Any
+// other error ends the loop and is returned: the listener cannot accept
+// again, and the caller must not run on as if it could.
+func (p *Proxy) acceptLoop(ln net.Listener, handle func(net.Conn)) error {
+	var delay time.Duration
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
+			if !acceptRetryable(err) {
+				return err
 			}
-			return err
+			delay = nextAcceptDelay(delay)
+			p.log.Warn("egress proxy: accept failed; retrying", "error", err, "retry_in", delay)
+			time.Sleep(delay)
+			continue
 		}
-		go p.handle(c)
+		delay = 0
+		go handle(c)
 	}
+}
+
+// nextAcceptDelay is the wait after delay: acceptRetryFirst at first,
+// then twice the last, up to acceptRetryMax.
+func nextAcceptDelay(delay time.Duration) time.Duration {
+	return min(max(2*delay, acceptRetryFirst), acceptRetryMax)
+}
+
+// acceptRetryable reports whether an accept error passes: a timeout, a
+// limit reached for now (file descriptors, kernel memory), or an error
+// that belonged to one incoming connection. accept(2) on Linux returns a
+// pending network error of the new connection (ENETDOWN, EPROTO,
+// ENOPROTOOPT, EHOSTDOWN, EHOSTUNREACH, EOPNOTSUPP, ENETUNREACH) and says
+// to retry those; EPERM is a firewall rule refusing one connection.
+// Anything else (EBADF, EINVAL, ENOTSOCK) means the listener is broken.
+func acceptRetryable(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	for _, e := range []syscall.Errno{
+		syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM,
+		syscall.ECONNABORTED, syscall.ECONNRESET, syscall.EINTR, syscall.EAGAIN, syscall.EPERM,
+		syscall.ENETDOWN, syscall.EPROTO, syscall.ENOPROTOOPT, syscall.EHOSTDOWN,
+		syscall.EHOSTUNREACH, syscall.EOPNOTSUPP, syscall.ENETUNREACH,
+	} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // Active returns the number of connections being proxied.
