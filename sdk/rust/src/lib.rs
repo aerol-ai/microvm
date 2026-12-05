@@ -323,14 +323,20 @@ impl std::error::Error for UnsupportedFeatureError {}
 /// create. Or the create came back as an ordinary sandbox: behind a load
 /// balancer the check can reach an upgraded server while the create
 /// reaches an older one. Then [`sandbox_id`](Self::sandbox_id) names that
-/// sandbox. The SDK deletes it; when the delete fails,
-/// [`delete_error`](Self::delete_error) says why, and you should delete it
-/// yourself.
+/// sandbox. The SDK deletes it when the create used a key the SDK made;
+/// when the delete fails, [`delete_error`](Self::delete_error) says why,
+/// and you should delete it yourself. Under your own
+/// [`CreateOptions::idempotency_key`] the SDK leaves it alone, since an
+/// earlier call may have made it: check it, and delete it if it should not
+/// run.
 #[derive(Debug, Default)]
 pub struct ConfidentialUnsupportedError {
     sandbox_id: String,
     reason: String,
     delete_error: Option<Box<Error>>,
+    /// The create used the caller's own idempotency key, so the sandbox
+    /// was left alone.
+    kept: bool,
 }
 
 impl ConfidentialUnsupportedError {
@@ -340,8 +346,9 @@ impl ConfidentialUnsupportedError {
         &self.sandbox_id
     }
 
-    /// Why deleting that sandbox failed, or `None` when it was deleted (or
-    /// no sandbox was made).
+    /// Why deleting that sandbox failed, or `None` when it was deleted,
+    /// was left alone under your own idempotency key, or no sandbox was
+    /// made.
     pub fn delete_error(&self) -> Option<&Error> {
         self.delete_error.as_deref()
     }
@@ -361,6 +368,12 @@ impl fmt::Display for ConfidentialUnsupportedError {
             ": sandbox {} {}: a server or node on the way does not know the option. ",
             self.sandbox_id, self.reason
         )?;
+        if self.kept {
+            return write!(
+                f,
+                "It was not deleted: this create used your own idempotency key, so an earlier call may have made it; check it, and delete it if it should not run."
+            );
+        }
         match &self.delete_error {
             None => write!(f, "It was deleted."),
             Some(err) => write!(f, "Deleting it failed ({}); delete it yourself.", err),
@@ -1440,13 +1453,11 @@ impl Client {
     /// an [`Error::SealedEnv`], before anything is sent.
     pub fn create(&self, mut opts: CreateOptions) -> Result<Sandbox, Error> {
         let sealing = envbox::Sealing::check(&opts)?;
-        let key = opts
-            .idempotency_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map(String::from)
-            .unwrap_or_else(new_idempotency_key);
+        let own_key = opts.idempotency_key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+        // Only a key made here is this call's alone; see
+        // check_confidential_sandbox.
+        let minted = own_key.is_none();
+        let key = own_key.map(String::from).unwrap_or_else(new_idempotency_key);
         let path = format!("{}/sandboxes", self.version_prefix());
         let headers = [(IDEMPOTENCY_KEY_HEADER, key.as_str())];
         let mut sealed = None;
@@ -1484,7 +1495,7 @@ impl Client {
             }
         };
         if let Some(asked) = &opts.confidential {
-            self.check_confidential_sandbox(asked, &raw.sandbox, sealed.as_deref())?;
+            self.check_confidential_sandbox(asked, &raw.sandbox, sealed.as_deref(), minted)?;
         }
         Ok(Sandbox::new_with_ssh_private_key(
             self.clone(),
@@ -1498,15 +1509,24 @@ impl Client {
     /// reaches an older one that drops the option and makes an ordinary
     /// sandbox. Only the client can see that: the sandbox comes back
     /// without `confidential`, or with another profile than the one asked
-    /// for. Then the sandbox is deleted (best effort) and the create fails
-    /// with [`Error::ConfidentialUnsupported`] naming it. `sealed` is the
-    /// box a create with a sealed env sent: a sandbox that dropped it would
-    /// start without its env, and one with another digest holds another box.
+    /// for. Then the create fails with [`Error::ConfidentialUnsupported`]
+    /// naming the sandbox. `sealed` is the box a create with a sealed env
+    /// sent: a sandbox that dropped it would start without its env, and one
+    /// with another digest holds another box.
+    ///
+    /// The sandbox is deleted (best effort) only when this call made it,
+    /// which the client knows only when it made the Idempotency-Key itself
+    /// (`minted`): a random key no other call holds, so the sandbox under
+    /// it is this call's. The answer does not say whether the server
+    /// created or replayed it. Under the caller's own key the sandbox may
+    /// be one an earlier call made, so it is left alone and the error says
+    /// to check it.
     fn check_confidential_sandbox(
         &self,
         asked: &ConfidentialOptions,
         sandbox: &SandboxData,
         sealed: Option<&[u8]>,
+        minted: bool,
     ) -> Result<(), Error> {
         let want = asked.profile.as_deref().unwrap_or("").trim().to_lowercase();
         let reason = match &sandbox.confidential {
@@ -1515,23 +1535,26 @@ impl Client {
                 format!("came back with profile {:?}, not {:?}", got.profile, want)
             }
             Some(got) if sealed.is_some() && !got.sealed_env => "came back without its sealed env".to_string(),
-            Some(got)
-                if sealed.is_some_and(|sealed| !got.env_digest.is_empty() && got.env_digest != envbox::digest(sealed)) =>
-            {
+            // A server that keeps the box always names its digest.
+            Some(got) if sealed.is_some() && got.env_digest.is_empty() => {
+                "came back without its sealed env's digest".to_string()
+            }
+            Some(got) if sealed.is_some_and(|sealed| got.env_digest != envbox::digest(sealed)) => {
                 "came back with another sealed env".to_string()
             }
             Some(_) => return Ok(()),
         };
-        let delete_error = match self.destroy(&sandbox.id) {
-            Ok(()) => None,
+        let delete_error = match minted.then(|| self.destroy(&sandbox.id)) {
+            None | Some(Ok(())) => None,
             // A 404 means it is gone already, which is what the delete is for.
-            Err(err) if err.is_not_found() => None,
-            Err(err) => Some(Box::new(err)),
+            Some(Err(err)) if err.is_not_found() => None,
+            Some(Err(err)) => Some(Box::new(err)),
         };
         Err(Error::ConfidentialUnsupported(ConfidentialUnsupportedError {
             sandbox_id: sandbox.id.clone(),
             reason,
             delete_error,
+            kept: !minted,
         }))
     }
 
@@ -9643,14 +9666,42 @@ k12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==
         assert_eq!(key_of(&raws[1]), key_of(&raws[2]));
     }
 
-    // A sandbox that came back without the box the create sent, or with
-    // another one, is deleted, as one that came back ordinary is.
+    /// A server whose create answers with `confidential` (none when Null),
+    /// whose name lookups find nothing, and which deletes anything.
+    fn mismatch_server(confidential: Value) -> Answer {
+        let info = sealed_info("");
+        Box::new(move |line, _, _| match line {
+            "GET /v1/confidential" => ("200 OK", info.to_string()),
+            line if line.starts_with("GET /v1/sandboxes?") => ("200 OK", "[]".to_string()),
+            "POST /v1/sandboxes" => {
+                let mut body: Value = serde_json::from_str(&confidential_sandbox_json(None)).expect("json");
+                body["confidential"] = confidential.clone();
+                ("200 OK", body.to_string())
+            }
+            line if line.starts_with("DELETE ") => ("204 No Content", String::new()),
+            _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
+        })
+    }
+
+    // A sandbox that came back without the box the create sent, without
+    // its digest, or with another one, is deleted, as one that came back
+    // ordinary is.
     #[test]
     fn sealed_env_sandbox_without_its_box_is_deleted() {
         let other = format!("sha256:{}", "0".repeat(64));
         let cases = [
             ("absent", serde_json::json!({"profile": "sealed"}), "came back without its sealed env"),
             ("false", serde_json::json!({"profile": "sealed", "sealed_env": false}), "came back without its sealed env"),
+            (
+                "no digest",
+                serde_json::json!({"profile": "sealed", "sealed_env": true}),
+                "came back without its sealed env's digest",
+            ),
+            (
+                "an empty digest",
+                serde_json::json!({"profile": "sealed", "sealed_env": true, "env_digest": ""}),
+                "came back without its sealed env's digest",
+            ),
             (
                 "another digest",
                 serde_json::json!({"profile": "sealed", "sealed_env": true, "env_digest": other}),
@@ -9659,17 +9710,7 @@ k12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==
             ("another profile", serde_json::json!({"profile": "open", "sealed_env": true}), "came back with profile \"open\", not \"sealed\""),
         ];
         for (name, confidential, want) in cases {
-            let info = sealed_info("");
-            let (url, requests) = spawn_answering_server(Box::new(move |line, _, _| match line {
-                "GET /v1/confidential" => ("200 OK", info.to_string()),
-                "POST /v1/sandboxes" => {
-                    let mut body: Value = serde_json::from_str(&confidential_sandbox_json(None)).expect("json");
-                    body["confidential"] = confidential.clone();
-                    ("200 OK", body.to_string())
-                }
-                line if line.starts_with("DELETE ") => ("204 No Content", String::new()),
-                _ => ("404 Not Found", r#"{"error":"not found"}"#.to_string()),
-            }));
+            let (url, requests) = spawn_answering_server(mismatch_server(confidential));
             let err = fast_retry_client(&url).create(sealed_options()).expect_err(name);
             let Error::ConfidentialUnsupported(detail) = &err else { panic!("{}: {:?}", name, err) };
             assert_eq!(detail.sandbox_id(), "sb-conf", "{}", name);
@@ -9681,6 +9722,79 @@ k12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==
                 "{}",
                 name
             );
+            assert_no_canary(&err);
+        }
+    }
+
+    // The answer does not say whether the server made the sandbox or
+    // replayed an earlier call's. Under the caller's own idempotency key it
+    // may be an earlier call's, so a mismatch fails naming it and nothing
+    // is deleted. get_or_create hands its options' key to create, so the
+    // same holds there; with a key the SDK made, it deletes.
+    #[test]
+    fn confidential_create_under_your_own_key_is_not_deleted() {
+        const NOT_DELETED: &str = "It was not deleted: this create used your own idempotency key, so an earlier call may have made it; check it, and delete it if it should not run.";
+        let ordinary = CreateOptions {
+            image: CONFIDENTIAL_IMAGE.to_string(),
+            confidential: Some(ConfidentialOptions::default()),
+            ..Default::default()
+        };
+        let other = format!("sha256:{}", "0".repeat(64));
+        let cases = [
+            ("ordinary", ordinary, Value::Null, "came back without confidential"),
+            ("no box", sealed_options(), serde_json::json!({"profile": "sealed"}), "came back without its sealed env"),
+            (
+                "no digest",
+                sealed_options(),
+                serde_json::json!({"profile": "sealed", "sealed_env": true}),
+                "came back without its sealed env's digest",
+            ),
+            (
+                "another digest",
+                sealed_options(),
+                serde_json::json!({"profile": "sealed", "sealed_env": true, "env_digest": other}),
+                "came back with another sealed env",
+            ),
+            (
+                "another profile",
+                sealed_options(),
+                serde_json::json!({"profile": "open", "sealed_env": true}),
+                "came back with profile \"open\", not \"sealed\"",
+            ),
+        ];
+        for (name, mut opts, confidential, want) in cases {
+            opts.idempotency_key = Some(" order-42 ".to_string());
+            let (url, requests) = spawn_answering_server(mismatch_server(confidential));
+            let err = fast_retry_client(&url).create(opts).expect_err(name);
+            let Error::ConfidentialUnsupported(detail) = &err else { panic!("{}: {:?}", name, err) };
+            assert_eq!(detail.sandbox_id(), "sb-conf", "{}", name);
+            assert!(detail.delete_error().is_none(), "{}", name);
+            let text = err.to_string();
+            assert!(
+                text.contains(&format!("sandbox sb-conf {}", want)) && text.ends_with(NOT_DELETED),
+                "{}: {}",
+                name,
+                text
+            );
+            assert_eq!(lines_of(&requests), ["GET /v1/confidential", "POST /v1/sandboxes"], "{}", name);
+            let post = requests.lock().expect("requests lock")[1].clone();
+            assert_eq!(idempotency_key_of(&post).as_deref(), Some("order-42"), "{}", name);
+            assert_no_canary(&err);
+        }
+
+        for (key, deleted) in [(Some("order-42"), false), (None, true)] {
+            let (url, requests) = spawn_answering_server(mismatch_server(serde_json::json!({"profile": "sealed"})));
+            let mut opts = sealed_options();
+            opts.idempotency_key = key.map(String::from);
+            let err = fast_retry_client(&url).get_or_create("agent-1", opts).expect_err("a mismatch");
+            let text = err.to_string();
+            let tail = if deleted { "It was deleted." } else { NOT_DELETED };
+            assert!(text.contains("sandbox sb-conf came back without its sealed env") && text.ends_with(tail), "{}", text);
+            let mut want = vec!["GET /v1/sandboxes?name=agent-1", "GET /v1/confidential", "POST /v1/sandboxes"];
+            if deleted {
+                want.push("DELETE /v1/sandboxes/sb-conf");
+            }
+            assert_eq!(lines_of(&requests), want, "{:?}", key);
             assert_no_canary(&err);
         }
     }

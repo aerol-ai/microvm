@@ -385,11 +385,13 @@ fn agreement_failed() -> SealedEnvError {
 /// in HPKE's single-shot base mode. A retried create resends the box; it
 /// never seals again.
 pub(crate) fn seal(env_key: &[u8], header: Header, plain: &[u8]) -> Result<Vec<u8>, SealedEnvError> {
-    let one_time = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rand::SystemRandom::new())
-        .map_err(|_| crypto_failed())?;
+    let rng = rand::SystemRandom::new();
+    let one_time =
+        agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).map_err(|_| crypto_failed())?;
     let one_time_key = one_time_spki(&one_time.compute_public_key().map_err(|_| crypto_failed())?)?;
-    let mut nonce = [0u8; NONCE_SIZE];
-    rand::fill(&mut nonce).map_err(|_| crypto_failed())?;
+    // rand::generate returns the nonce straight from the system RNG, so the
+    // code never binds a fixed value as a nonce, not even one filled later.
+    let nonce: [u8; NONCE_SIZE] = rand::generate(&rng).map_err(|_| crypto_failed())?.expose();
     let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, env_key);
     agreement::agree_ephemeral(one_time, peer, agreement_failed(), |z| {
         seal_with(z, one_time_key, nonce, header, plain)
