@@ -46,7 +46,10 @@ type fakeCluster struct {
 	movable       map[string][]string // node -> recreate-policy sandboxes evacuate moves
 	// held is, per node, a sandbox the leader holds back ("not moved") for
 	// this many passes before it moves it: no worker could take it yet.
-	held        map[string]map[string]int
+	held map[string]map[string]int
+	// script is, per node, what each evacuate pass says of the node's one
+	// sandbox, in order: why it failed or is not moved, or "" once it moves.
+	script      map[string][]string
 	evacuations int
 	badMember   bool
 	badNode     bool
@@ -218,6 +221,19 @@ func (f *fakeCluster) serveNode(w http.ResponseWriter, r *http.Request, rest str
 		// One pass moves one sandbox, so drain must call until none is left.
 		f.evacuations++
 		res := map[string]any{"node_id": id}
+		if steps := f.script[id]; len(steps) > 0 {
+			sb := f.owned[id][0]
+			f.script[id] = steps[1:]
+			res["remaining_movable"] = 1
+			if steps[0] == "" {
+				f.owned[id] = without(f.owned[id], sb)
+				res["moved"], res["remaining_movable"] = []string{sb}, 0
+			} else {
+				res["failed"] = map[string]string{sb: steps[0]}
+			}
+			writeFakeJSON(w, http.StatusOK, res)
+			return
+		}
 		if held := f.held[id]; len(held) > 0 {
 			failed := map[string]string{}
 			var moved []string
@@ -916,5 +932,29 @@ func TestDrainEvacuateRechecksAHeldBackSandbox(t *testing.T) {
 	}
 	if f.evacuations != 4 {
 		t.Fatalf("evacuate passes = %d, want 4 (3 held back, then the move)", f.evacuations)
+	}
+}
+
+// A sandbox no worker has room for is said once per change, not on every
+// pass: once when it is first held back, and again only after a pass
+// where its move was tried and failed. A move that was tried and failed
+// is said each time, as "failed (retrying)".
+func TestDrainEvacuateSaysNoRoomOncePerChange(t *testing.T) {
+	h, f := standardFleet(t)
+	f.owned["wkr-1"] = []string{"sb-r"}
+	const noRoom = "not moved: no worker has room for it now"
+	f.script = map[string][]string{"wkr-1": {noRoom, noRoom, noRoom, "release on wkr-1: busy", noRoom, noRoom, ""}}
+	if code := h.run("drain", "wkr-1", "--evacuate", "--timeout", "1m"); code != exitOK {
+		t.Fatalf("drain = %d %q", code, h.stderr.String())
+	}
+	out := h.stderr.String()
+	if n := strings.Count(out, "sandbox sb-r stays on wkr-1: no worker has room for it now"); n != 2 {
+		t.Fatalf("no room said %d times, want 2 (before and after the failed try): %q", n, out)
+	}
+	if n := strings.Count(out, "moving sandbox sb-r failed (retrying): release on wkr-1: busy"); n != 1 {
+		t.Fatalf("the failed try said %d times, want 1: %q", n, out)
+	}
+	if !strings.Contains(out, "moved sandbox sb-r off wkr-1") || f.evacuations != 7 {
+		t.Fatalf("passes %d, output %q", f.evacuations, out)
 	}
 }
