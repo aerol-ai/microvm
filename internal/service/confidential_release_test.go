@@ -849,3 +849,49 @@ func TestReleaseGuestTokenChecksTheRecordedProgram(t *testing.T) {
 		t.Fatalf("a nonce for a record with no program = %v", err)
 	}
 }
+
+// The release check ignores PCR20, the hand-off (pkg/confidential
+// HandoffPCR): the init's first release comes before the hand-off, the
+// agent's token refreshes after it, and an older guest has no PCR20. Each
+// gets its token, from the create in flight and from the row.
+func TestReleaseGuestTokenIgnoresTheHandoff(t *testing.T) {
+	pinned, _ := hex.DecodeString(confidential.HandoffPinnedHex())
+	after, _ := hex.DecodeString(confidential.HandoffAfterHex())
+	pcr20 := map[string]func(*nat.Doc){
+		"the init's, before the hand-off": func(d *nat.Doc) { d.PCRs[confidential.HandoffPCR] = pinned },
+		"the agent's refresh, after it":   func(d *nat.Doc) { d.PCRs[confidential.HandoffPCR] = after },
+		"an older guest's, with no PCR20": func(d *nat.Doc) { delete(d.PCRs, confidential.HandoffPCR) },
+	}
+	for name, edit := range pcr20 {
+		t.Run(name, func(t *testing.T) {
+			h, f := newReleaseHarness(t)
+			ctx := context.Background()
+			done := h.svc.beginGuestRelease(f.expect("sb-conf", "team:acme"))
+			nonce, err := h.svc.GuestReleaseNonce(ctx, "sb-conf")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.svc.ReleaseGuestToken(ctx, "sb-conf", nonce, f.doc("sb-conf", "team:acme", nonce, edit)); err != nil {
+				t.Fatalf("in flight: %v", err)
+			}
+			done()
+			h.allow(t, "payments", "deploy", "runner")
+			resp, err := h.svc.CreateSandbox(controlplane.ContextWithAccess(ctx, paymentsToken()), models.CreateSandboxRequest{Image: f.image,
+				Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nonce, err = h.svc.GuestReleaseNonce(ctx, resp.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rel, err := h.svc.ReleaseGuestToken(ctx, resp.ID, nonce, f.doc(resp.ID, "team:payments", nonce, edit))
+			if err != nil {
+				t.Fatalf("from the row: %v", err)
+			}
+			if claims := f.tokenClaims(rel.Sealed); claims["sandbox"] != resp.ID {
+				t.Fatalf("claims = %v", claims)
+			}
+		})
+	}
+}

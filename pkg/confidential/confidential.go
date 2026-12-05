@@ -94,6 +94,16 @@ const (
 // KnownProfile reports whether p is a profile the agent keeps.
 func KnownProfile(p string) bool { return p == ProfileOpen || p == ProfileSealed }
 
+// OpensSealedEnv reports whether a node's confidential guests open a
+// create's sealed env: they get their disk key from the customer's KMS key
+// (kmsKeyARN), the node has the customer's env key (envKeyARN), and they
+// run the sealed profile (an open guest lets the host's exec read the
+// program's env). The one rule for the daemon's advertisement
+// (capacity.Snapshot.SealedEnv), the service's checks and the driver's.
+func OpensSealedEnv(kmsKeyARN, envKeyARN, profile string) bool {
+	return strings.TrimSpace(kmsKeyARN) != "" && strings.TrimSpace(envKeyARN) != "" && profile == ProfileSealed
+}
+
 // MeasuredPCR is the value a PCR has after one extend with SHA-384(text)
 // from zeros: SHA-384(48 zero bytes || SHA-384(text)). The recipe of PCR0-2
 // and of AWS's own PCR4.

@@ -218,7 +218,7 @@ func TestCreate_NitroConfidentialSealedEnvRefused(t *testing.T) {
 		{"an open node", func(f *driverFixture) { f.driver.cfg.NitroProfile = "open" }, nil, "does not open a sealed env"},
 		{"another env key", nil, func(t *testing.T) []byte {
 			return sealTestEnv(t, strings.Replace(testEnvKey, "0987dcba", "aaaaaaaa", 1))
-		}, "sealed to env key"},
+		}, "confidential_unavailable: the sealed env is sealed to env key"},
 		{"not a box", nil, func(*testing.T) []byte { return []byte("not a box") }, "sealed env"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -254,11 +254,15 @@ func TestNitroConfidentialSealedEnvStartRefuses(t *testing.T) {
 		name string
 		edit func(f *driverFixture)
 		want string
+		// is is the error the refusal wraps, which sets its HTTP status
+		// (apihttp: 501 not implemented, 409 confidential_unavailable).
+		is error
 	}{
-		{"a node without the env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = "" }, "does not open a sealed env"},
+		{"a node without the env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = "" }, "does not open a sealed env",
+			models.ErrRuntimeNotImplemented},
 		{"a node with another env key", func(f *driverFixture) {
 			f.driver.cfg.ConfidentialEnvKeyARN = strings.Replace(testEnvKey, "0987dcba", "bbbbbbbb", 1)
-		}, "sealed to env key"},
+		}, "sealed to env key", models.ErrConfidentialUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			init := &fakeInit{}
@@ -279,8 +283,8 @@ func TestNitroConfidentialSealedEnvStartRefuses(t *testing.T) {
 			}
 			f.client.restOrder = nil
 			_, err = f.driver.StartWithIdentityEnv(context.Background(), "sb-env", "sb-env", "tok", func(context.Context) (map[string]string, error) { return nil, nil })
-			if err == nil || !strings.Contains(err.Error(), tc.want) || len(init.boots) != 1 || len(f.client.restOrder) != 0 {
-				t.Fatalf("Start = %v, want %q, and no VM", err, tc.want)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !errors.Is(err, tc.is) || len(init.boots) != 1 || len(f.client.restOrder) != 0 {
+				t.Fatalf("Start = %v, want %q (%v), and no VM", err, tc.want, tc.is)
 			}
 		})
 	}

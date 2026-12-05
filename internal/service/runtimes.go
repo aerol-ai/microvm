@@ -242,8 +242,20 @@ func clusterOffers(c cluster.Client) fleetOffers {
 			}
 		}
 	}
+	// A sealed env needs cluster version ConfidentialEnvFSMOpsVersion on
+	// every server: below it a server refuses the create (Cluster
+	// confidentialRecord). So a cluster below it, or one whose version
+	// this client cannot read, offers no sealed env, and GET
+	// /v1/confidential names no env key for a create to seal to.
+	if v, ok := c.(activeVersionReader); !ok || v.ActiveFSMOpsVersion() < cluster.ConfidentialEnvFSMOpsVersion {
+		offers.sealedEnvNodes = 0
+	}
 	return offers
 }
+
+// activeVersionReader is a cluster client that reads the active cluster
+// version (cluster.Cluster ActiveFSMOpsVersion).
+type activeVersionReader interface{ ActiveFSMOpsVersion() int }
 
 // memberTakesSandboxes reports whether placement would consider m at all:
 // alive, not restarting, a role that runs sandboxes, and a fresh capacity

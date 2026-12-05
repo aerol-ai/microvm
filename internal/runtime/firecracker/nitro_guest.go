@@ -417,16 +417,19 @@ var errNoSealedEnv = errors.New("this node does not open a sealed env: it needs 
 // the header (the image, the owner, the command) against what it
 // measures; the service checks them at the create's edge.
 func (d *Driver) checkSealedEnv(box []byte) error {
-	if d.cfg.ConfidentialKMSKeyARN == "" || d.cfg.ConfidentialEnvKeyARN == "" || d.guestProfile() != confidential.ProfileSealed {
+	if !confidential.OpensSealedEnv(d.cfg.ConfidentialKMSKeyARN, d.cfg.ConfidentialEnvKeyARN, d.guestProfile()) {
 		return fmt.Errorf("%w: %w", errNoSealedEnv, models.ErrRuntimeNotImplemented)
 	}
 	h, err := envbox.ParseHeader(box)
 	if err != nil {
 		return err
 	}
+	// A refusal, not a failure: a 409 the caller can act on (start the
+	// sandbox where the create's env key is), as the service's create
+	// check (checkSealedEnvKey) answers.
 	if h.KeyARN != d.cfg.ConfidentialEnvKeyARN {
-		return fmt.Errorf("the sealed env is sealed to env key %s, and this node's is %s (SB_CONFIDENTIAL_ENV_KEY_ARN): seal it to the key GET /v1/confidential names",
-			h.KeyARN, d.cfg.ConfidentialEnvKeyARN)
+		return fmt.Errorf("%w: the sealed env is sealed to env key %s, and this node's is %s (SB_CONFIDENTIAL_ENV_KEY_ARN): seal it to the key GET /v1/confidential names, or start it on a node with that key",
+			models.ErrConfidentialUnavailable, h.KeyARN, d.cfg.ConfidentialEnvKeyARN)
 	}
 	return nil
 }

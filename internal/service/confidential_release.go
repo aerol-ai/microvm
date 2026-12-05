@@ -447,6 +447,13 @@ func (s *Service) releaseAgents() []string {
 // after the nonce and before now (give or take the clock skew), showing
 // the published PCR0-2 and PCR6, the sandbox's PCR16-19, and a public key
 // the token can be sealed to.
+//
+// It must not compare PCR20, the hand-off (pkg/confidential HandoffPCR).
+// The init's first release comes before the hand-off and the agent's
+// token refreshes after it, so one guest shows two PCR20 values over its
+// life, and an older guest shows none. PCR20 matters where a key opens:
+// the customer's key policies pin it, so a token, which opens no key by
+// itself, gives the program nothing of the customer's keys.
 func (s *Service) checkReleaseDocument(nsmAnswer, nonce []byte, issued, now time.Time, exp releaseExpect) (*nitroattest.Document, error) {
 	refuse := func(format string, args ...any) error {
 		return fmt.Errorf("%w: %s", ErrGuestReleaseRefused, fmt.Sprintf(format, args...))

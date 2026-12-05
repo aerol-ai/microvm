@@ -329,3 +329,54 @@ func TestReserveOnTargetStampsTheConfidentialEnv(t *testing.T) {
 		t.Fatalf("a sealed env on a node with no confidential guests = %v", err)
 	}
 }
+
+// A reservation's retry, or a second reserve of the same ID, that carries
+// another box never swaps the record's env or the spec's box: the same
+// owner's retry only refreshes the reservation, another target's reserve
+// and a reserve of a placed sandbox are refused.
+func TestFSMReserveRetryKeepsTheFirstEnv(t *testing.T) {
+	f := newPlacementFSM()
+	f.activeFV.Store(int64(confidentialEnvFSMOpsVersion))
+	exp := time.Now().Add(time.Hour).Unix()
+	first := command{Op: opReserve, SandboxID: "sb-1", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:a",
+		Spec: envSpec(envImage, envBox), ExpiresUnix: exp,
+		Confidential: true, ConfidentialImage: envImage, ConfidentialCommand: "image", ConfidentialEnv: envbox.Digest(envBox)}
+	if err, _ := applyFSMCommand(t, f, 1, first).(error); err != nil {
+		t.Fatal(err)
+	}
+	keeps := func(step string) {
+		t.Helper()
+		f.mu.RLock()
+		p, ok := f.fullPlacementLocked("sb-1")
+		f.mu.RUnlock()
+		if !ok || p.ConfidentialEnv != envbox.Digest(envBox) || p.Spec == nil || p.Spec.Confidential == nil ||
+			!bytes.Equal(p.Spec.Confidential.SealedEnv, envBox) {
+			t.Fatalf("%s: the record's env is %q and the spec's box changed", step, p.ConfidentialEnv)
+		}
+	}
+	retry := first
+	retry.Spec = envSpec(envImage, swappedBox)
+	retry.ConfidentialEnv = envbox.Digest(swappedBox)
+	for _, step := range []struct {
+		name string
+		cmd  command
+		want error // nil: applied, and changes neither
+	}{
+		{"the same owner's retry", retry, nil},
+		{"another target's reserve", func() command { c := retry; c.OwnerNodeID = "wkr-2"; return c }(), ErrReservationConflict},
+	} {
+		err, _ := applyFSMCommand(t, f, 2, step.cmd).(error)
+		if (step.want == nil) != (err == nil) || (step.want != nil && !errors.Is(err, step.want)) {
+			t.Fatalf("%s = %v, want %v", step.name, err, step.want)
+		}
+		keeps(step.name)
+	}
+	place := command{Op: opPlace, SandboxID: "sb-1", OwnerNodeID: "wkr-1", ExpectedIncarnationID: "inc-1", Spec: envSpec(envImage, envBox)}
+	if err, _ := applyFSMCommand(t, f, 3, place).(error); err != nil {
+		t.Fatal(err)
+	}
+	if err, _ := applyFSMCommand(t, f, 4, retry).(error); !errors.Is(err, ErrReservationConflict) {
+		t.Fatalf("a reserve of a placed sandbox = %v", err)
+	}
+	keeps("placed")
+}

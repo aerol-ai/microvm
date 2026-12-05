@@ -379,11 +379,11 @@ func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) erro
 }
 
 // confidentialSealedEnv reports whether this node's guests open a create's
-// sealed env: KMS, the customer's env key and the sealed profile (the
-// daemon advertises the same as capacity.Snapshot.SealedEnv).
+// sealed env (confidential.OpensSealedEnv; the daemon advertises the same
+// as capacity.Snapshot.SealedEnv).
 func (s *Service) confidentialSealedEnv() bool {
-	profile, _ := s.confidentialProfile()
-	return s.confidentialKMS() && strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN) != "" && profile == confidential.ProfileSealed
+	profile, ok := s.confidentialProfile()
+	return ok && confidential.OpensSealedEnv(s.cfg.ConfidentialKMSKeyARN, s.cfg.ConfidentialEnvKeyARN, profile)
 }
 
 // checkSealedEnvKey refuses a sealed env this node's guests cannot open:

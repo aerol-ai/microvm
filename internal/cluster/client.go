@@ -1210,9 +1210,8 @@ func (c *Cluster) confidentialRecord(nodeID string, spec *models.CreateSandboxRe
 				ErrConfidentialUnavailable, confidentialEnvFSMOpsVersion, fv)
 		}
 	}
-	if fv < confidentialEnvFSMOpsVersion {
-		rec.env = ""
-	}
+	// Below confidentialEnvFSMOpsVersion rec.env is already "": a create
+	// with a sealed env was refused above, and one without has no digest.
 	return rec, nil
 }
 

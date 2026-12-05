@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -312,6 +313,13 @@ func TestConfidentialInfoSealedEnv(t *testing.T) {
 	}
 	svc.cfg.ConfidentialKMSKeyARN = releaseKey
 	sealedEnvNode(svc, spki)
+	// The key alone names nothing: this node's guests must open sealed env,
+	// and the open profile's do not.
+	svc.cfg.FirecrackerNitroProfile = confidential.ProfileOpen
+	if got := svc.ConfidentialInfo(paymentsCtx()); got.EnvKey != nil {
+		t.Fatalf("a node with the key whose guests open no sealed env: %+v", got)
+	}
+	svc.cfg.FirecrackerNitroProfile = confidential.ProfileSealed
 	got := svc.ConfidentialInfo(paymentsCtx())
 	if got.EnvKey == nil || got.EnvKey.KeyARN != sealedEnvKey || !bytes.Equal(got.EnvKey.PublicKey, spki) || got.EnvKey.Alg != envbox.Version {
 		t.Fatalf("a node that opens sealed env: %+v", got)
@@ -340,9 +348,66 @@ func TestClusterOffersSealedEnv(t *testing.T) {
 		return m
 	}
 	// c: a flag with no profile, which placement would not take.
-	c := &runtimeOffersCluster{Noop: cluster.NewNoop("srv", "http://srv", ""),
+	c := &runtimeOffersCluster{Noop: cluster.NewNoop("srv", "http://srv", ""), fv: cluster.ConfidentialEnvFSMOpsVersion,
 		members: []cluster.Member{member("a", "sealed", true), member("b", "open", false), member("c", "", true)}}
 	if got := clusterOffers(c); got.sealedEnvNodes != 1 || got.confidentialNodes != 3 || got.clone().sealedEnvNodes != 1 {
 		t.Fatalf("offers %+v", got)
+	}
+	// Below the version that records a sealed env, no node offers one: a
+	// server would refuse the create.
+	for _, fv := range []int{0, cluster.ConfidentialEnvFSMOpsVersion - 1} {
+		c.fv = fv
+		if got := clusterOffers(c); got.sealedEnvNodes != 0 || got.confidentialNodes != 3 {
+			t.Fatalf("cluster version %d: offers %+v", fv, got)
+		}
+	}
+	// Nor does a client that cannot read the version.
+	if got := clusterOffers(membersOnly{Noop: c.Noop, members: c.members}); got.sealedEnvNodes != 0 || got.confidentialNodes != 3 {
+		t.Fatalf("no version: offers %+v", got)
+	}
+}
+
+// membersOnly is a cluster client that reads the members and not the
+// active cluster version.
+type membersOnly struct {
+	*cluster.Noop
+	members []cluster.Member
+}
+
+func (c membersOnly) Members() []cluster.Member { return c.members }
+
+// GET /v1/confidential on a cluster names the env key only while a member
+// opens sealed env, the cluster runs the version that records it, and this
+// node has the key: a node with the key names none while no member could
+// take the create.
+func TestConfidentialInfoSealedEnvOnACluster(t *testing.T) {
+	_, spki := envKeyPair(t)
+	member := func(sealed bool) cluster.Member {
+		m := offerMember("w1", "worker", models.RuntimeFirecrackerNitro)
+		m.Capacity.ConfidentialGuests, m.Capacity.ConfidentialProfile, m.Capacity.SealedEnv = true, confidential.ProfileSealed, sealed
+		return m
+	}
+	for _, tc := range []struct {
+		name   string
+		sealed bool
+		fv     int
+		key    string
+		want   bool
+	}{
+		{"a member opens it, at the version", true, cluster.ConfidentialEnvFSMOpsVersion, sealedEnvKey, true},
+		{"a member opens it, below the version", true, cluster.ConfidentialEnvFSMOpsVersion - 1, sealedEnvKey, false},
+		{"no version written yet", true, 0, sealedEnvKey, false},
+		{"this node has the key, no member opens it", false, cluster.ConfidentialEnvFSMOpsVersion, sealedEnvKey, false},
+		{"a member opens it, this node has no key", true, cluster.ConfidentialEnvFSMOpsVersion, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{cfg: config.Config{EnableCluster: true, ConfidentialEnvKeyARN: tc.key, ConfidentialEnvPublicKey: spki}}
+			svc.AttachCluster(&runtimeOffersCluster{Noop: cluster.NewNoop("srv", "http://srv", ""), fv: tc.fv,
+				members: []cluster.Member{member(tc.sealed)}})
+			got := svc.ConfidentialInfo(paymentsCtx())
+			if (got.EnvKey != nil) != tc.want || (tc.want && got.EnvKey.KeyARN != sealedEnvKey) {
+				t.Fatalf("env key %+v, want one: %v", got.EnvKey, tc.want)
+			}
+		})
 	}
 }

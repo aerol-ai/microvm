@@ -42,6 +42,26 @@ func TestHandoff(t *testing.T) {
 	}
 }
 
+// A node opens a sealed env only with both keys and the sealed profile.
+func TestOpensSealedEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		kms, env, profile string
+		want              bool
+	}{
+		{"both keys, sealed", testKey, testKey + "-env", ProfileSealed, true},
+		{"no KMS key", "", testKey + "-env", ProfileSealed, false},
+		{"a blank KMS key", "  ", testKey + "-env", ProfileSealed, false},
+		{"no env key", testKey, "", ProfileSealed, false},
+		{"the open profile", testKey, testKey + "-env", ProfileOpen, false},
+		{"no profile", testKey, testKey + "-env", "", false},
+	} {
+		if got := OpensSealedEnv(tc.kms, tc.env, tc.profile); got != tc.want {
+			t.Errorf("%s: OpensSealedEnv = %v", tc.name, got)
+		}
+	}
+}
+
 func TestKMS(t *testing.T) {
 	k, err := NewKMS(testRole, testKey, testIss)
 	if err != nil {

@@ -3,6 +3,8 @@ package cluster
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/secrets"
 )
 
 // Regression tests for a create with a sealed env (M3 PR 4): placement
@@ -134,6 +137,47 @@ func TestAgentSelectPlacementSealedEnv(t *testing.T) {
 			}
 			if reqs := capture.selectRequestsSnapshot(); len(reqs) != 1 || !reqs[0].Request.NeedsSealedEnv {
 				t.Fatalf("the field must reach the control plane: %+v", reqs)
+			}
+		})
+	}
+}
+
+// A failover recreate or a disk move of a sandbox with a sealed env goes
+// only to a node that opens one, on each path: the scan of a sealed
+// secret's recipients, the fast path of one with none, and a move's scan
+// over the members it accepts. Elsewhere the program would boot without
+// its env.
+func TestRecreationTargetNeedsSealedEnv(t *testing.T) {
+	index := newGossipMemberIndex()
+	index.upsert(sealedEnvWorker("worker-no-env", "sealed", false))
+	index.upsert(sealedEnvWorker("worker-env", "sealed", true))
+	c := &Cluster{nodeID: "leader", fsm: newPlacementFSM(), gossip: &gossipNode{memberIndex: index},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
+		Confidential: &models.ConfidentialRequest{Profile: "sealed", SealedEnv: envBox}}
+	all := func(Member) bool { return true }
+	for _, tc := range []struct {
+		name string
+		pick func() (PlacementTarget, error)
+	}{
+		{"the recipients' scan", func() (PlacementTarget, error) {
+			return c.selectRecreationTargetFor(Placement{SandboxID: "sb-1", Spec: spec, SecretRef: "present", SecretVersion: secrets.RefVersion,
+				SecretSealGeneration: 1, SecretRecipients: []string{"dead", "worker-no-env", "worker-env"}})
+		}},
+		{"the fast path", func() (PlacementTarget, error) {
+			return c.selectRecreationTargetFor(Placement{SandboxID: "sb-2", Spec: spec})
+		}},
+		{"a move's scan", func() (PlacementTarget, error) {
+			return c.selectRecreationTargetWhere(Placement{SandboxID: "sb-3", Spec: spec}, "", all, "src")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Power-of-two choices picks at random: enough tries that a
+			// path ignoring the flag picks the other node.
+			for range 20 {
+				if target, err := tc.pick(); err != nil || target.NodeID != "worker-env" {
+					t.Fatalf("target %+v, %v; want worker-env", target, err)
+				}
 			}
 		})
 	}

@@ -2781,11 +2781,8 @@ func confidentialHost(cfg config.Config, advertised []string) (guests bool, prof
 }
 
 // sealedEnvHost reports whether this node's confidential guests open a
-// create's sealed env: they get their disk key from the customer's KMS key,
-// the node has the customer's env key, and they run the sealed profile (an
-// open guest lets the host's exec read the program's env). Placement sends
-// a create with a sealed env only to such a node.
+// create's sealed env (confidential.OpensSealedEnv). Placement sends a
+// create with a sealed env only to such a node.
 func sealedEnvHost(cfg config.Config, guests bool) bool {
-	return guests && cfg.ConfidentialKMSKeyARN != "" && cfg.ConfidentialEnvKeyARN != "" &&
-		cfg.FirecrackerNitroProfile == confidential.ProfileSealed
+	return guests && confidential.OpensSealedEnv(cfg.ConfidentialKMSKeyARN, cfg.ConfidentialEnvKeyARN, cfg.FirecrackerNitroProfile)
 }
