@@ -70,15 +70,13 @@ func (p *Proxy) handleExplicit(c net.Conn) {
 	src, ok := p.src.Source(peerAddr(c))
 	if !ok {
 		p.observe(Decision{Reason: ReasonUnknownSource})
-		writeHTTPError(c, http.StatusForbidden, "aerolvm egress policy: this address is not a sandbox this gateway serves")
-		_ = c.Close()
+		p.refuseUnread(c, "aerolvm egress policy: this address is not a sandbox this gateway serves")
 		return
 	}
 	id := src.Spec.ID
 	if src.Blocked != 0 {
 		p.observe(Decision{SandboxID: id, Reason: ReasonBlocked, Mode: src.Mode})
-		writeHTTPError(c, http.StatusForbidden, "aerolvm egress policy: egress is blocked for this sandbox")
-		_ = c.Close()
+		p.refuseUnread(c, "aerolvm egress policy: egress is blocked for this sandbox")
 		return
 	}
 	release, ok := p.limit.TryAcquire(id, nil, nil)
@@ -120,6 +118,30 @@ func (p *Proxy) handleExplicit(c net.Conn) {
 		return
 	}
 	p.serveHTTPLoop(c, br, src, netip.AddrPort{}, httpMode{first: req, target: absoluteTarget, explicit: true})
+}
+
+// maxRefusedInput bounds what refuseUnread reads and drops from a client
+// it has refused: a request head, with room to spare.
+const maxRefusedInput = 64 << 10
+
+// refuseUnread answers 403 on a connection the proxy refuses before reading
+// its request (a source that is not, or no longer, an attached sandbox; a
+// blocked one), so the client always gets the whole answer. A plain Close
+// would lose it: the answer goes out in many small segments, the first
+// window's worth leaves at once and the rest waits for the client's acks,
+// and closing a socket whose input (the client's request) is unread makes
+// Linux send a reset and drop what still waits. A loaded client then saw
+// half an answer and EOF. So the answer is followed by a FIN instead, and
+// the client's input is read and dropped until it closes, bounded by the
+// time and size a request is given anyway.
+func (p *Proxy) refuseUnread(c net.Conn, msg string) {
+	writeHTTPError(c, http.StatusForbidden, msg)
+	if hc, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+	}
+	_ = c.SetReadDeadline(time.Now().Add(p.cfg.HelloTimeout))
+	_, _ = io.CopyN(io.Discard, c, maxRefusedInput)
+	_ = c.Close()
 }
 
 // absoluteTarget is a plain proxy request's destination: the host and port
