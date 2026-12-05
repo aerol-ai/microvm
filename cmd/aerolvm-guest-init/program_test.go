@@ -238,7 +238,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = start(g, a, parsedConfig(t, cfg))
+			_ = start(g, a, parsedConfig(t, cfg), nil)
 			if !slices.Equal(g.execd, tc.argv) || !slices.Equal(g.execEnv, wantEnv) || g.execDir != "/srv" {
 				t.Fatalf("a later start: argv %v env %v dir %q", g.execd, g.execEnv, g.execDir)
 			}
@@ -265,7 +265,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := goodConfig()
-		_ = start(g, a, parsedConfig(t, cfg))
+		_ = start(g, a, parsedConfig(t, cfg), nil)
 		if !slices.Equal(g.execd, []string{agentPath}) || slices.ContainsFunc(g.execEnv, func(kv string) bool { return strings.HasPrefix(kv, mainUserEnv) }) {
 			t.Fatalf("argv %v env %v", g.execd, g.execEnv)
 		}
@@ -306,7 +306,7 @@ func TestRunStartsTheMeasuredProgram(t *testing.T) {
 			if tc.command != nil {
 				cfg["command"] = tc.command
 			}
-			_ = start(g, a, parsedConfig(t, cfg))
+			_ = start(g, a, parsedConfig(t, cfg), nil)
 			wantEnv := []string{"HOME=/", "TERM=linux", agentPATH, "SB_TOOLBOX_PROFILE=open", "SB_TOOLBOX_PORT=2280", "SB_TOOLBOX_TOKEN=t"}
 			if !slices.Equal(g.execd, []string{agentPath}) || !slices.Equal(g.execEnv, wantEnv) || g.execDir != "" {
 				t.Fatalf("argv %v env %v dir %q", g.execd, g.execEnv, g.execDir)

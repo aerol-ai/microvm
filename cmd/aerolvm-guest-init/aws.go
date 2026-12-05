@@ -255,16 +255,17 @@ type kmsRecipient struct {
 	KeyEncryptionAlgorithm string `json:"KeyEncryptionAlgorithm"`
 }
 
-// kmsAnswer is what GenerateDataKey and Decrypt answer with a Recipient.
+// kmsAnswer is what GenerateDataKey, Decrypt and DeriveSharedSecret
+// answer with a Recipient.
 type kmsAnswer struct {
 	KeyID                  string `json:"KeyId"`
 	CiphertextBlob         []byte `json:"CiphertextBlob"`
 	CiphertextForRecipient []byte `json:"CiphertextForRecipient"`
 }
 
-// kms calls KMS's action (GenerateDataKey, Decrypt) with what in makes,
-// signed with creds. in runs once per try, so each try can carry a
-// Recipient document made for it (release.go kmsDiskKey).
+// kms calls KMS's action (GenerateDataKey, Decrypt, DeriveSharedSecret)
+// with what in makes, signed with creds. in runs once per try, so each try
+// can carry a Recipient document made for it (release.go kmsSession).
 func (c *awsClient) kms(creds awsCreds, action string, in func() (any, error)) (kmsAnswer, error) {
 	raw, err := c.do(func(ctx context.Context) (*http.Request, error) {
 		v, err := in()

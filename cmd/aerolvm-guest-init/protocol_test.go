@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
+	"github.com/aerol-ai/microvm/pkg/confidential"
 )
 
 func TestAttestationRequest(t *testing.T) {
@@ -216,29 +218,6 @@ func nonceOf(t *testing.T, req []byte) []byte {
 	return nonce
 }
 
-// coseDoc is a document as the NSM writes one, as far as the init reads
-// it: a COSE_Sign1 whose payload is an indefinite-length map with integer
-// keys (the PCRs) and the timestamp in milliseconds.
-func coseDoc(at time.Time, pub []byte) []byte {
-	payload := []byte{0xBF}
-	payload = cborBytes(cborText(payload, "module_id"), []byte("i-test"))
-	payload = cborText(payload, "pcrs")
-	payload = append(payload, 0xBF, 0x00) // {0: ...} indefinite, an int key
-	payload = append(cborBytes(payload, make([]byte, 48)), 0xFF)
-	payload = cborText(payload, "timestamp")
-	payload = cborHead(payload, 0, 0) // placeholder replaced below
-	payload = payload[:len(payload)-1]
-	ms := uint64(at.UnixMilli())
-	payload = append(payload, 0x1B, byte(ms>>56), byte(ms>>48), byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms))
-	payload = cborBytes(cborText(payload, "public_key"), pub)
-	payload = append(payload, 0xFF)
-	doc := []byte{0x84}
-	doc = cborBytes(doc, []byte{0xA1, 0x01, 0x38, 0x22})
-	doc = append(doc, 0xA0)
-	doc = cborBytes(doc, payload)
-	return cborBytes(doc, make([]byte, 96))
-}
-
 // fakeSystem plays the machine for run, BOOT and the start. Its NSM keeps
 // PCRs the way the real one does (fakeNSM) unless nsmFn replaces it; its
 // netlink acknowledges every request unless netlinkFn replaces it.
@@ -281,15 +260,62 @@ type fakeSystem struct {
 	mounted    string
 	switchErr  error
 	switched   bool
-	execErr    error
-	execd      []string
-	execEnv    []string
-	execDir    string
-	execBody   []byte // the bytes of the file exec ran
+	// onSwitch runs when the root switches, to look at what the init
+	// still holds then.
+	onSwitch func()
+	execErr  error
+	execd    []string
+	execEnv  []string
+	execDir  string
+	execBody []byte // the bytes of the file exec ran
+	// execHandoff and execHandoffLocked are PCR20 and its lock when exec
+	// ran.
+	execHandoff       []byte
+	execHandoffLocked bool
+	// handoff is every step whose order keeps KMS from the sandbox's
+	// code: each kernel lock set (by its sysctl), each PCR20 extend (by
+	// its text), the lock, each document (by PCR20's value then), the
+	// sealed env's memfd, the root switch and exec.
+	handoff []string
+	// sysctls are the sysctls the kernel has, by name, as written last;
+	// a name not here is one the kernel lacks. sysctlFn replaces sysctl's
+	// answer.
+	sysctls  map[string]string
+	sysctlFn func(name, value string) (string, error)
+	// envFileErr is envFile's answer; envFiled is the env it was given.
+	envFileErr error
+	envFiled   []byte
 }
 
-func (f *fakeSystem) pid() int           { return f.pidVal }
-func (f *fakeSystem) mount() error       { return f.mountErr }
+// guestKernelSysctls are the guest kernel's sysctls that lockKernel sets,
+// as the kernel boots with them.
+func guestKernelSysctls() map[string]string {
+	return map[string]string{
+		"kernel/hotplug": "/sbin/hotplug\n", "kernel/modprobe": "/sbin/modprobe\n",
+		"kernel/modules_disabled": "0\n", "kernel/kexec_load_disabled": "0\n",
+	}
+}
+
+func (f *fakeSystem) pid() int     { return f.pidVal }
+func (f *fakeSystem) mount() error { return f.mountErr }
+
+// sysctl keeps value as the kernel would and answers it back. Unless a
+// test sets sysctls, the kernel has the guest kernel's four, set as a
+// kernel boots: the two helpers' paths, and modules and kexec on.
+func (f *fakeSystem) sysctl(name, value string) (string, error) {
+	f.handoff = append(f.handoff, "set "+name)
+	if f.sysctlFn != nil {
+		return f.sysctlFn(name, value)
+	}
+	if f.sysctls == nil {
+		f.sysctls = guestKernelSysctls()
+	}
+	if _, ok := f.sysctls[name]; !ok {
+		return "", fs.ErrNotExist
+	}
+	f.sysctls[name] = value
+	return value, nil
+}
 func (f *fakeSystem) console() io.Writer { return &f.log }
 func (f *fakeSystem) release() string    { return "6.18.62" }
 func (f *fakeSystem) dial() (conn, error) {
@@ -323,9 +349,30 @@ func (f *fakeSystem) nsm(req []byte) ([]byte, error) {
 	return f.fakeNSM(req)
 }
 
-// fakeNSM answers as the NSM does: Attestation with a document, ExtendPCR
-// with SHA-384(old || data) (refused once locked), LockPCR with its name,
-// GetRandom with 256 bytes.
+// lockedPCRs are the PCRs a document lists now: the locked ones ("map of
+// all locked PCRs at the moment the attestation document was generated",
+// aws-nitro-enclaves-nsm-api docs/attestation_process.md). PCR0-15 are
+// the Nitro System's, locked from the start (zeros here); the rest are
+// the ones the init locked. An open PCR is left out, extended or not.
+func (f *fakeSystem) lockedPCRs() map[int][]byte {
+	pcrs := map[int][]byte{}
+	for i := range 16 {
+		pcrs[i] = make([]byte, 48)
+	}
+	for i, locked := range f.locked {
+		if locked {
+			pcrs[i] = f.pcrs[i]
+			if pcrs[i] == nil {
+				pcrs[i] = make([]byte, 48)
+			}
+		}
+	}
+	return pcrs
+}
+
+// fakeNSM answers as the NSM does: Attestation with a document of the
+// locked PCRs (lockedPCRs), ExtendPCR with SHA-384(old || data) (refused
+// once locked), LockPCR with its name, GetRandom with 256 bytes.
 func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 	if f.pcrs == nil {
 		f.pcrs, f.locked = map[int][]byte{}, map[int]bool{}
@@ -339,15 +386,24 @@ func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 	}
 	m := v.(map[string]any)
 	if a, ok := m["Attestation"].(map[string]any); ok {
+		pcrs := f.lockedPCRs()
+		if v, listed := pcrs[handoffPCR]; listed {
+			f.handoff = append(f.handoff, "document with PCR20 "+handoffState(v))
+		} else {
+			f.handoff = append(f.handoff, "document without PCR20")
+		}
 		pub, _ := a["public_key"].([]byte)
 		if pub == nil {
 			return attestationAnswer([]byte{1}), nil
 		}
-		f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now(), pub)
+		f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now(), pub, pcrs)
 		return attestationAnswer(f.nsmDoc), nil
 	}
 	if e, ok := m["ExtendPCR"].(map[string]any); ok {
 		i := int(e["index"].(uint64))
+		if i == handoffPCR {
+			f.handoff = append(f.handoff, "extend "+handoffText(e["data"].([]byte)))
+		}
 		if f.locked[i] {
 			return cborText([]byte{0xA1, 0x65, 'E', 'r', 'r', 'o', 'r'}, "ReadOnlyIndex"), nil
 		}
@@ -360,10 +416,47 @@ func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 		return cborBytes(cborText([]byte{0xA1, 0x69, 'E', 'x', 't', 'e', 'n', 'd', 'P', 'C', 'R', 0xA1}, "data"), sum[:]), nil
 	}
 	if l, ok := m["LockPCR"].(map[string]any); ok {
+		if l["index"] == uint64(handoffPCR) {
+			f.handoff = append(f.handoff, "lock")
+		}
 		f.locked[int(l["index"].(uint64))] = true
 		return cborText(nil, "LockPCR"), nil
 	}
 	return nil, fmt.Errorf("fake NSM: unknown request %v", m)
+}
+
+// handoffState names a PCR20 value: unextended, after the hand-off's
+// extend, or another.
+func handoffState(v []byte) string {
+	switch {
+	case v == nil || bytes.Equal(v, make([]byte, 48)):
+		return "unextended"
+	case bytes.Equal(v, handoffValue(handoffRun)):
+		return "run"
+	}
+	return "other"
+}
+
+// handoffText names the text an extend's SHA-384 is of.
+func handoffText(sum []byte) string {
+	if s := sha512.Sum384([]byte(handoffRun)); bytes.Equal(sum, s[:]) {
+		return handoffRun
+	}
+	return "another text"
+}
+
+// nsmFailPCR makes the NSM answer answer, err to one kind of request
+// (ExtendPCR, LockPCR) for PCR index, and the rest as fakeNSM does.
+func nsmFailPCR(f *fakeSystem, kind string, index int, answer []byte, err error) func([]byte) ([]byte, error) {
+	return func(req []byte) ([]byte, error) {
+		v, _, _ := cborDecode(req, 0)
+		if m, ok := v.(map[string]any); ok {
+			if r, ok := m[kind].(map[string]any); ok && r["index"] == uint64(index) {
+				return answer, err
+			}
+		}
+		return f.fakeNSM(req)
+	}
 }
 
 func (f *fakeSystem) links() ([]link, error) {
@@ -415,9 +508,26 @@ func (f *fakeSystem) mountRoot(device string) error {
 	return nil
 }
 
-func (f *fakeSystem) switchRoot() error { f.switched = true; return f.switchErr }
+func (f *fakeSystem) switchRoot() error {
+	f.handoff = append(f.handoff, "switch root")
+	f.switched = true
+	if f.onSwitch != nil {
+		f.onSwitch()
+	}
+	return f.switchErr
+}
 
 func (f *fakeSystem) resolver(conf string) error { f.resolved = conf; return f.resolverErr }
+
+// envFile keeps a copy of env; the agent's memfd is number 3.
+func (f *fakeSystem) envFile(env []byte) (int, error) {
+	f.handoff = append(f.handoff, "env file")
+	if f.envFileErr != nil {
+		return -1, f.envFileErr
+	}
+	f.envFiled = append([]byte(nil), env...)
+	return 3, nil
+}
 
 func (f *fakeSystem) exec(agent *os.File, argv, env []string, dir string) error {
 	body, err := io.ReadAll(io.NewSectionReader(agent, 0, maxAgent))
@@ -425,6 +535,8 @@ func (f *fakeSystem) exec(agent *os.File, argv, env []string, dir string) error 
 		return err
 	}
 	f.execBody, f.execd, f.execEnv, f.execDir = body, argv, env, dir
+	f.execHandoff, f.execHandoffLocked = f.pcrs[handoffPCR], f.locked[handoffPCR]
+	f.handoff = append(f.handoff, "exec")
 	if f.execErr == nil {
 		return errors.New("fake exec returned")
 	}
@@ -470,7 +582,7 @@ func TestRun(t *testing.T) {
 			if !c.closed {
 				t.Errorf("connection %d left open", i)
 			}
-			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 5 6.18.62\n"+fakeDocLine+"\nBYE\n") {
+			if !strings.HasPrefix(c.out.String(), "AEROLVM-GUEST-INIT 6 6.18.62\n"+fakeDocLine+"\nBYE\n") {
 				t.Errorf("connection %d got %q", i, c.out.String())
 			}
 		}
@@ -507,7 +619,7 @@ func TestRun(t *testing.T) {
 			t.Fatalf("run = %v, want the start's exec", err)
 		}
 		out := f.conns[0].out.String()
-		want := fmt.Sprintf("AEROLVM-GUEST-INIT 5 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
+		want := fmt.Sprintf("AEROLVM-GUEST-INIT 6 6.18.62\nMEASURED %s\n"+fakeDocLine+"\nREADY\nBYE\n", wantPCRs(goodConfig()))
 		if out != want {
 			t.Errorf("guest wrote %q, want %q", out, want)
 		}
@@ -606,7 +718,7 @@ func bootArg(t *testing.T, cfg map[string]any) string {
 	var b strings.Builder
 	b.WriteString("{")
 	first := true
-	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "command", "extra"} {
+	for _, k := range []string{"sandbox_id", "owner", "image", "agent", "profile", "network", "disk", "image_drive", "agent_env", "resolv_conf", "kms", "wrapped_key", "command", "sealed_env", "extra"} {
 		v, ok := cfg[k]
 		if !ok {
 			continue
@@ -684,7 +796,7 @@ func TestBootAnswer(t *testing.T) {
 		{name: "not base64", raw: "!!", want: "ERR boot config: not base64"},
 		{name: "not JSON", raw: base64.StdEncoding.EncodeToString([]byte("{")), want: "ERR boot config: not the JSON this init reads"},
 		{name: "two JSON values", raw: base64.StdEncoding.EncodeToString([]byte("{} {}")), want: "ERR boot config: more than one JSON value"},
-		{name: "too long", raw: base64.StdEncoding.EncodeToString(make([]byte, maxBootConfig+1)), want: "ERR boot config: 40961 bytes, over 40960"},
+		{name: "too long", raw: base64.StdEncoding.EncodeToString(make([]byte, maxBootConfig+1)), want: "ERR boot config: 163841 bytes, over 163840"},
 		{name: "an unknown field", cfg: with("extra", "x"), want: `ERR boot config: not the JSON this init reads: json: unknown field "extra"`},
 		{name: "protocol 2's root field", cfg: with("extra", nil), raw: base64.StdEncoding.EncodeToString([]byte(`{"root":"vda"}`)),
 			want: `ERR boot config: not the JSON this init reads: json: unknown field "root"`},
@@ -819,6 +931,10 @@ func TestBootGuest(t *testing.T) {
 				t.Errorf("PCR%d not locked", i)
 			}
 		}
+		// PCR20 is untouched and open: DISK's documents leave it out.
+		if got := strings.Join(f.handoff, ", "); got != "" || f.locked[handoffPCR] || f.pcrs[handoffPCR] != nil {
+			t.Errorf("PCR20 steps %q, value %x, locked %v", got, f.pcrs[handoffPCR], f.locked[handoffPCR])
+		}
 		// After the lock, no one changes them.
 		if raw, _ := f.nsm(extendPCRRequest(19, make([]byte, 48))); !bytes.Contains(raw, []byte("ReadOnlyIndex")) {
 			t.Error("a locked PCR took an extend")
@@ -921,7 +1037,7 @@ func TestBootGuest(t *testing.T) {
 func TestBuildDisk(t *testing.T) {
 	t.Run("key, disk, image, agent, resolv.conf", func(t *testing.T) {
 		f := bootSystem(t)
-		agent, wrapped, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
+		agent, wrapped, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -984,7 +1100,7 @@ func TestBuildDisk(t *testing.T) {
 			if tc.cfg != nil {
 				tc.cfg(cfg)
 			}
-			agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, tc.sealed)
+			agent, _, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, tc.sealed)
 			if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
 				t.Fatalf("buildDisk = %v, want %q", err, tc.want)
 			}
@@ -1007,7 +1123,7 @@ func TestBuildDisk(t *testing.T) {
 			f.drives["vdb"] = img.drive(t)
 			cfg := goodConfig()
 			cfg["image"], cfg["agent"] = img.digest(), digestOf(img.agent)
-			if agent, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), tc.want) || agent != nil {
+			if agent, _, _, err := buildDisk(f, parsedConfig(t, cfg), booted{}, nil); err == nil || !strings.Contains(err.Error(), tc.want) || agent != nil {
 				t.Fatalf("buildDisk = %v, agent %v", err, agent)
 			}
 		})
@@ -1016,7 +1132,7 @@ func TestBuildDisk(t *testing.T) {
 		f := bootSystem(t)
 		f.driveErrs["vda"] = []error{fs.ErrNotExist}
 		f.driveErrs["vdb"] = []error{fs.ErrNotExist}
-		agent, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
+		agent, _, _, err := buildDisk(f, parsedConfig(t, goodConfig()), booted{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1070,8 +1186,11 @@ func TestBootConfigFitsALine(t *testing.T) {
 	// MaxFirecrackerCommandJSONBytes); BOOT's own JSON writes a byte of it
 	// as at most six.
 	const command = 768 * 6
-	if 2*maxBootFile+command >= maxBootConfig {
-		t.Fatalf("resolv.conf and the env (%d bytes each) and a command (%d) do not fit a %d-byte config", maxBootFile, command, maxBootConfig)
+	// A sealed env of the largest size is base64 in BOOT's JSON.
+	sealedEnv := base64.StdEncoding.EncodedLen(maxSealedEnv)
+	if 2*maxBootFile+command+sealedEnv >= maxBootConfig {
+		t.Fatalf("resolv.conf and the env (%d bytes each), a command (%d) and a sealed env (%d) do not fit a %d-byte config",
+			maxBootFile, command, sealedEnv, maxBootConfig)
 	}
 }
 
@@ -1116,18 +1235,18 @@ func TestStart(t *testing.T) {
 	t.Cleanup(func() { newRoot = old })
 	cfg := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t"}}
 	f := &fakeSystem{}
-	if err := start(f, nil, cfg); err == nil || err.Error() != "no agent was written" || f.switched {
+	if err := start(f, nil, cfg, nil); err == nil || err.Error() != "no agent was written" || f.switched {
 		t.Fatalf("start with no agent = %v (switched %v)", err, f.switched)
 	}
 	f = &fakeSystem{switchErr: errors.New("EINVAL")}
-	if err := start(f, agent(t), cfg); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
+	if err := start(f, agent(t), cfg, nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
 		t.Fatalf("start = %v (exec %v)", err, f.execd)
 	}
 	// No root to read the saved config from: the agent alone, its own
 	// environment, a line on the console saying why.
 	f = &fakeSystem{execErr: errors.New("ENOENT")}
 	a := agent(t)
-	if err := start(f, a, cfg); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" ||
+	if err := start(f, a, cfg, nil); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" ||
 		!slices.Equal(f.execEnv, cfg.agentEnv(imageConfig{}, execUser{})) || !slices.Equal(f.execd, []string{agentPath}) || f.execDir != "" {
 		t.Fatalf("start = %v (argv %v, env %v, dir %q)", err, f.execd, f.execEnv, f.execDir)
 	}
@@ -1137,5 +1256,220 @@ func TestStart(t *testing.T) {
 	// start closes the agent's file once exec has failed: the init ends.
 	if err := a.Close(); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("the agent's file is still open after a failed start: %v", err)
+	}
+}
+
+// The hand-off: start extends PCR20 with handoffRun before anything else
+// it does, checks the value is that one extend from zeros, and locks it,
+// all before the root switch, the first point where the image's own code
+// could run. If an NSM call fails, or the value is another (PCR20 extended
+// before, or locked), the root never switches and the agent never runs.
+func TestStartHandsOffBeforeTheAgent(t *testing.T) {
+	old := newRoot
+	newRoot = filepath.Join(t.TempDir(), "no-root")
+	t.Cleanup(func() { newRoot = old })
+	cfg := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t"}}
+	booted := func(f *fakeSystem) { f.pcrs, f.locked = map[int][]byte{}, map[int]bool{} }
+	for _, c := range []struct {
+		name  string
+		setup func(f *fakeSystem)
+		err   string // "" for an agent that runs
+	}{
+		{"handed off", booted, ""},
+		{"extend fails", func(f *fakeSystem) {
+			booted(f)
+			f.nsmFn = nsmFailPCR(f, "ExtendPCR", handoffPCR, nil, errors.New("EIO"))
+		}, "the hand-off: extend PCR20: nsm: EIO"},
+		{"extend refused", func(f *fakeSystem) {
+			booted(f)
+			f.nsmFn = nsmFailPCR(f, "ExtendPCR", handoffPCR, cborText([]byte{0xA1, 0x65, 'E', 'r', 'r', 'o', 'r'}, "ReadOnlyIndex"), nil)
+		}, "the hand-off: extend PCR20: "},
+		{"no value", func(f *fakeSystem) {
+			booted(f)
+			f.nsmFn = nsmFailPCR(f, "ExtendPCR", handoffPCR, cborBytes(cborText([]byte{0xA1, 0x69, 'E', 'x', 't', 'e', 'n', 'd', 'P', 'C', 'R', 0xA1}, "data"), []byte{1}), nil)
+		}, "the hand-off: extend PCR20: the NSM answered no 48-byte value"},
+		{"lock fails", func(f *fakeSystem) {
+			booted(f)
+			f.nsmFn = nsmFailPCR(f, "LockPCR", handoffPCR, nil, errors.New("EIO"))
+		}, "the hand-off: lock PCR20: EIO"},
+		{"already locked", func(f *fakeSystem) { booted(f); f.locked[handoffPCR] = true }, "the hand-off: extend PCR20: "},
+		{"extended before", func(f *fakeSystem) {
+			booted(f)
+			f.pcrs[handoffPCR] = handoffValue(handoffRun)
+		}, `the hand-off: extend PCR20: the NSM answered `},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeSystem{execErr: errors.New("ENOENT")}
+			c.setup(f)
+			a, err := os.CreateTemp(t.TempDir(), "agent")
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := []byte(`{"K":"v"}`)
+			envAtSwitch := ""
+			f.onSwitch = func() { envAtSwitch = string(env) }
+			err = start(f, a, cfg, env)
+			if c.err != "" {
+				if err == nil || !strings.HasPrefix(err.Error(), c.err) || f.execd != nil || f.switched || f.envFiled != nil {
+					t.Fatalf("start = %v, exec %v, switched %v, env file %q; want %q, and no root switch, env or agent",
+						err, f.execd, f.switched, f.envFiled, c.err)
+				}
+				return
+			}
+			want := handoffValue(handoffRun)
+			if f.execd == nil || !bytes.Equal(f.execHandoff, want) || !f.execHandoffLocked {
+				t.Fatalf("exec %v with PCR20 %x (locked %v), want %x locked", f.execd, f.execHandoff, f.execHandoffLocked, want)
+			}
+			// The hand-off comes first, then the env's memfd, then the
+			// root switch, then the agent.
+			if got := strings.Join(f.handoff, ", "); got != "extend "+handoffRun+", lock, env file, switch root, exec" {
+				t.Fatalf("steps: %s", got)
+			}
+			// The opened env is in the memfd; the init's own copy is
+			// wiped before the switch.
+			if string(f.envFiled) != `{"K":"v"}` || envAtSwitch != string(make([]byte, len(env))) {
+				t.Fatalf("memfd %q, the init's env at the switch %q: want it in the memfd and wiped", f.envFiled, envAtSwitch)
+			}
+		})
+	}
+}
+
+// The fake NSM lists only locked PCRs in a document, as the real one
+// does: an extended PCR that is still open is left out until its lock. A
+// fake that listed open PCRs hid the first live run's NO GO.
+func TestFakeNSMListsOnlyLockedPCRs(t *testing.T) {
+	f := &fakeSystem{}
+	listed := func() map[int][]byte {
+		t.Helper()
+		_, doc, err := attestDocument(f.fakeNSM, []byte("n"), []byte("pub"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pcrs, err := docPCRs(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pcrs
+	}
+	if got := slices.Sorted(maps.Keys(listed())); len(got) != 16 || got[0] != 0 || got[15] != 15 {
+		t.Fatalf("a fresh NSM's document lists PCRs %v, want 0-15", got)
+	}
+	value, err := extendPCR(f, handoffPCR, handoffRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := listed()[handoffPCR]; ok {
+		t.Fatal("the document lists PCR20 while it is open")
+	}
+	if err := lockPCR(f, handoffPCR); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed()[handoffPCR]; !bytes.Equal(got, value) {
+		t.Fatalf("after the lock the document lists PCR20 %x, want %x", got, value)
+	}
+}
+
+// The fake KMS answers as the customer's key policies do (docs
+// confidential-sandboxes.mdx): a document the init makes for DISK lists
+// PCR0-19 and no PCR20, and gets the key; a document that lists PCR20 was
+// made after the hand-off and meets the explicit deny; one without PCR19
+// matches no Allow; no document at all is refused.
+func TestFakeKMSKeyPolicy(t *testing.T) {
+	zeros := func(last int) map[int][]byte {
+		pcrs := map[int][]byte{}
+		for i := 0; i <= last; i++ {
+			pcrs[i] = make([]byte, 48)
+		}
+		return pcrs
+	}
+	rec := func(doc []byte) map[string]any {
+		return map[string]any{"AttestationDocument": base64.StdEncoding.EncodeToString(doc)}
+	}
+	for _, c := range []struct {
+		name string
+		rec  map[string]any
+		want string
+	}{
+		{"DISK's document", rec(initDoc()), ""},
+		{"after the hand-off", rec(coseDoc(time.Now(), []byte("pub"), zeros(handoffPCR))), "with an explicit deny"},
+		{"no PCR19", rec(coseDoc(time.Now(), []byte("pub"), zeros(18))), "because no resource-based policy allows it"},
+		{"no document", map[string]any{}, "no attestation document"},
+	} {
+		if got := keyPolicyRefuses(c.rec); (c.want == "") != (got == "") || !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// The whole hand-off, BOOT to exec, with KMS and a sealed env: nothing
+// touches PCR20 before start, so every document DISK makes for KMS (the
+// disk key, the env) leaves it out, as the key policies require; start
+// extends it once and locks it just before exec, and a document after
+// that lists it, which the key policies deny.
+func TestHandoffOrder(t *testing.T) {
+	k := newTestEnvKey(t)
+	box := k.sealFor(t, map[string]string{"K": "v"}, nil)
+	f, cfg, b, sealed, aws := sealedEnvGuest(t, k, box, "")
+	g := &guest{sys: f, measured: true, measuring: true, measure: b, cfg: cfg}
+	if got := g.answer("DISK " + base64.StdEncoding.EncodeToString(sealed)); !strings.HasPrefix(got, "READY ") {
+		t.Fatalf("DISK = %q", got)
+	}
+	if err := start(f, g.agent, g.cfg, g.env); err == nil || f.execd == nil {
+		t.Fatalf("start = %v, exec %v", err, f.execd)
+	}
+	if len(aws.kmsCalls) != 2 {
+		t.Fatalf("%d KMS calls, want the disk key's and the env's", len(aws.kmsCalls))
+	}
+	// DISK makes a document for each KMS call and one for the NSM's clock.
+	var want []string
+	for range len(aws.kmsCalls) + 1 {
+		want = append(want, "document without PCR20")
+	}
+	want = append(want, "extend "+handoffRun, "lock", "env file", "switch root", "exec")
+	if got := strings.Join(f.handoff, ", "); got != strings.Join(want, ", ") {
+		t.Fatalf("PCR20 steps:\n got %s\nwant %s", got, strings.Join(want, ", "))
+	}
+	for _, call := range aws.kmsCalls {
+		if rec, _ := call["Recipient"].(map[string]any); rec["AttestationDocument"] == nil {
+			t.Fatalf("a KMS call without a document: %v", call)
+		}
+	}
+	// Every KMS call's document lists the PCRs the key policies pin
+	// (PCR0, PCR17, PCR19) and not PCR20.
+	for _, call := range aws.kmsCalls {
+		raw, _ := base64.StdEncoding.DecodeString(call["Recipient"].(map[string]any)["AttestationDocument"].(string))
+		pcrs, err := docPCRs(raw)
+		_, has20 := pcrs[handoffPCR]
+		if err != nil || pcrs[0] == nil || pcrs[17] == nil || pcrs[19] == nil || has20 {
+			t.Fatalf("a KMS call's document lists PCRs %v (%v), want 0, 17 and 19 and no PCR20", slices.Sorted(maps.Keys(pcrs)), err)
+		}
+	}
+	// A document made after the hand-off lists PCR20 at the value
+	// pkg/confidential names, and KMS refuses it.
+	got := g.answer("ATTEST 01")
+	if !strings.HasPrefix(got, "DOC ") || f.handoff[len(f.handoff)-1] != "document with PCR20 run" {
+		t.Fatalf("ATTEST after the hand-off = %q, steps %v", got, f.handoff)
+	}
+	if hex.EncodeToString(handoffValue(handoffRun)) != confidential.HandoffAfterHex() {
+		t.Fatal("the init's hand-off value is not pkg/confidential's")
+	}
+	// The sandbox's own program asks the NSM for a document with a key of
+	// its own, as the init's DISK did, to send KMS.
+	answer, err := f.nsm(attestationRequest(nil, []byte("the program's own key")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, err := nsmAnswer(answer, "Attestation")
+	doc, _ := fields["document"].([]byte)
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("the NSM gave the program no document: %v", err)
+	}
+	pcrs, err := docPCRs(doc)
+	if err != nil || hex.EncodeToString(pcrs[handoffPCR]) != confidential.HandoffAfterHex() {
+		t.Fatalf("the document after the hand-off lists PCR20 %x (%v), want %s", pcrs[handoffPCR], err, confidential.HandoffAfterHex())
+	}
+	rec := map[string]any{"AttestationDocument": base64.StdEncoding.EncodeToString(doc)}
+	if why := keyPolicyRefuses(rec); !strings.HasPrefix(why, "with an explicit deny") {
+		t.Fatalf("the key policy on the document after the hand-off: %q, want the hand-off's explicit deny", why)
 	}
 }

@@ -1,9 +1,9 @@
 // Package confidential is what the measured guest of a confidential Nitro
 // sandbox, the driver that boots it and the server that releases its
 // secrets must agree on (plans/security-gaps-m1-m4.md §5.2): the texts the
-// guest's init measures into PCR16-19, how a text becomes a PCR value, the
-// PCRs a release publishes for its measured guest, and the KMS release
-// settings PCR19 names.
+// guest's init measures into PCR16-19, the hand-off it makes in PCR20, how
+// a text becomes a PCR value, the PCRs a release publishes for its
+// measured guest, and the KMS release settings PCR19 names.
 //
 // The init (cmd/aerolvm-guest-init) imports the standard library only and
 // keeps its own copies of the texts; integration-tests/safety keeps the two
@@ -29,10 +29,15 @@ const (
 	// the agent, and the program the agent starts (CommandText: the
 	// create's container_command, or "image" for the image's own
 	// Entrypoint and Cmd). "disk=guest-verified": the guest checked and
-	// unpacked the image itself, onto a disk it encrypted. "env=none": the
-	// program gets no env from the create yet. Version 2 had no cmd= or
-	// env=; its guests ran no program.
-	ImageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=none"
+	// unpacked the image itself, onto a disk it encrypted. env= is the
+	// create's sealed env (EnvText): "none", or the digest of the box the
+	// guest opened (pkg/envbox Digest), which the server's record names.
+	// A text with env=none is the same bytes as before sealed env, so a
+	// sandbox without one keeps its PCR16. Version 2 had no cmd= or env=;
+	// its guests ran no program.
+	ImageMeasure = "aerolvm-image/3 disk=guest-verified digest=%s agent=%s cmd=%s env=%s"
+	// EnvNone is env= for a sandbox with no sealed env.
+	EnvNone = "none"
 	// ProfileMeasure (PCR17): the host operations the agent allows.
 	ProfileMeasure = "aerolvm-profile/1 name=%s"
 	// SandboxMeasure (PCR18): the sandbox and its owner ("" for an
@@ -49,6 +54,31 @@ const (
 	KMSNone = "aerolvm-kms/1 none"
 )
 
+// The hand-off (PCR20). A document from the NSM lists only the PCRs that
+// are locked when it is made: "map of all locked PCRs at the moment the
+// attestation document was generated" (aws-nitro-enclaves-nsm-api,
+// docs/attestation_process.md, the AttestationDocument's pcrs). The init
+// leaves PCR20 open through BOOT and DISK, so every document it makes for
+// KMS (the disk key, the sealed env) has no PCR20. As its last step
+// before it runs the agent, the init extends PCR20 once with
+// HandoffRunMeasure and locks it, so every document the agent or the
+// sandbox's program makes shows PCR20 (HandoffAfterHex). A lock is never
+// undone. A customer's key policy answers only a document with no PCR20
+// (a Null condition in its Allow) and denies any document that shows one
+// (a Null condition in a Deny): the key answers only before the hand-off,
+// so only the init, before any sandbox code runs, gets an answer. A pinned
+// value cannot work: the init's documents leave an open PCR out, whatever
+// it holds. The server's release check does not compare PCR20
+// (internal/service checkReleaseDocument).
+const (
+	HandoffPCR        = 20
+	HandoffRunMeasure = "aerolvm-handoff/1 run"
+)
+
+// HandoffAfterHex is PCR20 after the hand-off, in lower-case hex: what the
+// agent's and the program's documents show, and KMS refuses.
+func HandoffAfterHex() string { return MeasuredPCRHex(HandoffRunMeasure) }
+
 // The profiles (PCR17). ProfileOpen allows every host operation, as every
 // sandbox does without this tier. ProfileSealed refuses the host's exec,
 // file, session, process-list and code-interpreter calls: with it, root on
@@ -61,13 +91,31 @@ const (
 // KnownProfile reports whether p is a profile the agent keeps.
 func KnownProfile(p string) bool { return p == ProfileOpen || p == ProfileSealed }
 
+// OpensSealedEnv reports whether a node's confidential guests open a
+// create's sealed env: they get their disk key from the customer's KMS key
+// (kmsKeyARN), the node has the customer's env key (envKeyARN), and they
+// run the sealed profile (an open guest lets the host's exec read the
+// program's env). The one rule for the daemon's advertisement
+// (capacity.Snapshot.SealedEnv), the service's checks and the driver's.
+func OpensSealedEnv(kmsKeyARN, envKeyARN, profile string) bool {
+	return strings.TrimSpace(kmsKeyARN) != "" && strings.TrimSpace(envKeyARN) != "" && profile == ProfileSealed
+}
+
 // MeasuredPCR is the value a PCR has after one extend with SHA-384(text)
 // from zeros: SHA-384(48 zero bytes || SHA-384(text)). The recipe of PCR0-2
 // and of AWS's own PCR4.
-func MeasuredPCR(text string) []byte {
-	inner := sha512.Sum384([]byte(text))
-	outer := sha512.Sum384(append(make([]byte, sha512.Size384), inner[:]...))
-	return outer[:]
+func MeasuredPCR(text string) []byte { return ExtendedPCR(text) }
+
+// ExtendedPCR is the value a PCR has after one extend with SHA-384 of each
+// text, in order, from zeros.
+func ExtendedPCR(texts ...string) []byte {
+	v := make([]byte, sha512.Size384)
+	for _, text := range texts {
+		inner := sha512.Sum384([]byte(text))
+		outer := sha512.Sum384(append(v, inner[:]...))
+		v = outer[:]
+	}
+	return v
 }
 
 // MeasuredPCRHex is MeasuredPCR in lower-case hex.
@@ -80,10 +128,10 @@ func MeasuredPCRHex(text string) string { return hex.EncodeToString(MeasuredPCR(
 // against. integration-tests/safety keeps them equal to the pins
 // (TestDriverPinsTheGuestPCRs).
 const (
-	PCR0 = "4364772d2422db5c138b7b2a2cc234a2a590f7754925e4c9f05a7f3fb1bb72d2908954bcba4e2a2a825aa9144982d775"
-	PCR1 = "faedf7557f5f12c5c4a665e5906bb5a6bbd908566adb9b1f8d16b0d9de0e57055b6b82f08b3e16d36ecb44eef3c83ecc"
+	PCR0 = "3e799056b0c9ada7191ab9f0f9ac3dc39dec6a39ba3efcbbabd286a7e8064eef3434e868fa0a65cbdef4c2c40b138961"
+	PCR1 = "a6ee7d374055dd4c9179f68d98ff1de2119b91e75743abce2bfed412baedf24fd40afdc2256720d2c3806ff80df4253c"
 	PCR2 = "21b9efbc184807662e966d34f390821309eeac6802309798826296bf3e8bec7c10edb30948c90ba67310f7b964fc500a"
-	PCR6 = "739d9a313332ea092738859851be4c8c901ccef2c30011e280e932dc7f1975423410174184054803214c68d6435f9e60"
+	PCR6 = "be285d9c0efe4dc140649cbbe445c073a02ca243237626247f1598886a7289ef0ac6afe7df7b3fae35e81434fbfb11ff"
 )
 
 // PublishedPCRs are the pins by PCR index.
@@ -180,7 +228,10 @@ type Measures struct {
 	Image, Agent string // the create's digest; the agent's sha256:<hex>
 	// Command is the create's container_command: nil runs the image's
 	// own Entrypoint and Cmd.
-	Command          []string
+	Command []string
+	// Env is the digest of the create's sealed env (pkg/envbox Digest);
+	// "" for none.
+	Env              string
 	Profile          string
 	SandboxID, Owner string
 	KMS              KMS
@@ -189,7 +240,7 @@ type Measures struct {
 // Texts are PCR16-19's texts, in order.
 func (m Measures) Texts() [4]string {
 	return [4]string{
-		ImageText(m.Image, m.Agent, CommandText(m.Command)),
+		ImageText(m.Image, m.Agent, CommandText(m.Command), EnvText(m.Env)),
 		fmt.Sprintf(ProfileMeasure, m.Profile),
 		fmt.Sprintf(SandboxMeasure, m.SandboxID, m.Owner),
 		m.KMS.Text(),

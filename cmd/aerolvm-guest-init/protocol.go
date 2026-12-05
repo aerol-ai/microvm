@@ -33,14 +33,16 @@ const (
 	// own key (or from the NSM, as 3 did); a cold start reopens the disk.
 	// 5: BOOT names the program (command), PCR16 measures it
 	// ("aerolvm-image/3 ... cmd= env=none"), and the agent starts it with
-	// the image config's Env, WorkingDir and User.
-	protocolVersion = 5
+	// the image config's Env, WorkingDir and User. 6: BOOT may carry a
+	// sealed env (sealed_env), measured in PCR16 (env=<its digest>), which
+	// DISK opens with KMS and the agent gets in a memfd (envbox.go).
+	protocolVersion = 6
 	// maxNonce is the NSM's limit on a nonce, in bytes.
 	maxNonce = 512
 	// maxLine bounds one request line. A BOOT line, its config in base64,
 	// is the longest (maxBootConfig). A longer line ends the connection
 	// instead of growing a buffer.
-	maxLine = 64 << 10
+	maxLine = 256 << 10
 	// retryDelay is the wait between two dials of the parent. The guest
 	// dials until the parent listens; once a second costs nothing.
 	retryDelay = time.Second
@@ -65,6 +67,10 @@ type system interface {
 	pid() int
 	// mount mounts /proc, /sys and /dev, and opens the console.
 	mount() error
+	// sysctl writes value to /proc/sys/<name> and returns what reading
+	// the file back gives. A name the kernel has no sysctl for is an
+	// error that is fs.ErrNotExist.
+	sysctl(name, value string) (string, error)
 	// console is where the init logs: the kernel's console once mounted.
 	console() io.Writer
 	// release is the running kernel's release (`uname -r`).
@@ -103,6 +109,9 @@ type guest struct {
 	// agent is the agent DISK wrote and checked, open to read: start runs
 	// it through this file.
 	agent *os.File
+	// env is the sealed env DISK opened (JSON), for start to hand the
+	// agent; nil without one. It lives in this process's memory only.
+	env []byte
 }
 
 // run mounts the guest's file systems, then serves the parent: it dials
@@ -116,6 +125,12 @@ func run(s system, attempts int) error {
 	}
 	if err := s.mount(); err != nil {
 		return fmt.Errorf("mount: %w", err)
+	}
+	// First, before BOOT measures anything and long before any KMS call:
+	// no kernel helper runs a program in this guest, and no module or
+	// other kernel loads (boot.go).
+	if err := lockKernel(s); err != nil {
+		return fmt.Errorf("lock the kernel: %w", err)
 	}
 	log := s.console()
 	hello := fmt.Sprintf("AEROLVM-GUEST-INIT %d %s", protocolVersion, s.release())
@@ -141,7 +156,7 @@ func run(s system, attempts int) error {
 		}
 		_ = c.Close()
 		if done && g.booted {
-			return start(s, g.agent, g.cfg)
+			return start(s, g.agent, g.cfg, g.env)
 		}
 		if g.measuring && !g.booted {
 			return errBootFailed
@@ -154,7 +169,7 @@ func run(s system, attempts int) error {
 // each request line with one line, until the parent closes the connection
 // or sends DONE (done is true then):
 //
-//	guest: AEROLVM-GUEST-INIT 4 <kernel release>
+//	guest: AEROLVM-GUEST-INIT 6 <kernel release>
 //	host:  ATTEST [<nonce in hex>]
 //	guest: DOC <the NSM's raw CBOR answer, an Attestation, base64>   or   ERR <reason>
 //	host:  BOOT <the sandbox's boot config, JSON in base64>   (boot.go)
@@ -165,7 +180,8 @@ func run(s system, attempts int) error {
 //	guest: BYE
 //
 // ATTEST may come any number of times, before BOOT or after it (then the
-// document carries PCR16-19). Each read and write has ioTimeout.
+// document carries PCR16-19, and until DISK the guest's key). Each read
+// and write has ioTimeout.
 func serve(c conn, hello string, answer func(string) string) (done bool, err error) {
 	if err := c.SetDeadline(time.Now().Add(ioTimeout)); err != nil {
 		return false, fmt.Errorf("set a deadline: %w", err)
@@ -226,8 +242,8 @@ func (g *guest) answer(line string) string {
 // when it is an Attestation with a document. Any other answer (the NSM's
 // {"Error": ...} among them) is ERR, so a DOC line always carries a
 // document; the host checks the document itself either way. pub, the
-// guest's own key once BOOT made one, goes in the document: a server seals
-// the sandbox's token to it.
+// guest's own key from BOOT until DISK wiped it, goes in the document: a
+// server seals the sandbox's token to it.
 func attest(arg string, nsm func([]byte) ([]byte, error), pub []byte) string {
 	nonce, err := hex.DecodeString(arg)
 	if err != nil {
@@ -292,12 +308,18 @@ func (g *guest) disk(arg string) string {
 		}
 	}
 	g.measured = false // one try: a failure ends the boot
-	agent, wrapped, err := buildDisk(g.sys, g.cfg, g.measure, sealed)
+	agent, wrapped, env, err := buildDisk(g.sys, g.cfg, g.measure, sealed)
+	// DISK made the guest's last KMS call, so its key has nothing left to
+	// open. Wiped here, whatever DISK's outcome, it is gone long before
+	// the root switch (start). Its public part goes too: a document made
+	// after DISK names no key, so nothing is sealed to a key that is gone.
+	wipeKey(g.measure.key)
+	g.measure.key, g.measure.pub = nil, nil
 	if err != nil {
 		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: disk: %v\n", err)
 		return "ERR " + err.Error()
 	}
-	g.booted, g.agent = true, agent
+	g.booted, g.agent, g.env = true, agent, env
 	if len(wrapped) == 0 {
 		return "READY"
 	}

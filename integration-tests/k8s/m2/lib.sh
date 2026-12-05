@@ -274,7 +274,8 @@ m2_guest_stage() {
 # the kit is staged, since the kit carries their kms.env; removed by
 # m2_finish on every exit, after the machines are gone, even when up
 # stopped half way. m2_kms_keys is spb_kms_aws.py --keys: the disk key
-# (sandboxd-kms, spb-move.sh) or the sealed env spike's two keys.
+# (spb-move.sh), the disk and env keys (sandboxd-kms) or the sealed env
+# spike's two keys.
 m2_kms_made=0
 m2_kms_keys=disk
 m2_kms_aws() { # <up|down> [args]: spb_kms_aws.py, its lines in the report
@@ -285,9 +286,10 @@ m2_kms_aws() { # <up|down> [args]: spb_kms_aws.py, its lines in the report
   return "$rc"
 }
 
-# m2_kms_up <pcrs.json> <disk|ecdh-spike> [sealed|open]: the pieces, with
-# the policies for those keys (the disk key's pinning that profile; the
-# spike's keys pin none); kms.env in $sd/kms (mode 0700).
+# m2_kms_up <pcrs.json> <disk|disk-env|ecdh-spike> [sealed|open]: the
+# pieces, with the policies for those keys (the disk key's pinning that
+# profile, the env key's the sealed one; the spike's keys pin none);
+# kms.env in $sd/kms (mode 0700).
 m2_kms_up() {
   local prof=()
   m2_kms_keys="$2"

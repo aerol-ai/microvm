@@ -179,3 +179,30 @@ func TestConfidentialHost(t *testing.T) {
 		t.Fatal("no fingerprint for a KMS key")
 	}
 }
+
+// A node opens a sealed env only with confidential guests, both customer
+// keys and the sealed profile.
+func TestSealedEnvHost(t *testing.T) {
+	keys := config.Config{ConfidentialKMSKeyARN: "arn:aws:kms:eu-west-1:111122223333:key/disk",
+		ConfidentialEnvKeyARN: "arn:aws:kms:eu-west-1:111122223333:key/env", FirecrackerNitroProfile: "sealed"}
+	for _, tc := range []struct {
+		name   string
+		edit   func(*config.Config)
+		guests bool
+		want   bool
+	}{
+		{"confidential, both keys, sealed", nil, true, true},
+		{"no confidential guests", nil, false, false},
+		{"no env key", func(c *config.Config) { c.ConfidentialEnvKeyARN = "" }, true, false},
+		{"no disk key", func(c *config.Config) { c.ConfidentialKMSKeyARN = "" }, true, false},
+		{"open guests", func(c *config.Config) { c.FirecrackerNitroProfile = "open" }, true, false},
+	} {
+		cfg := keys
+		if tc.edit != nil {
+			tc.edit(&cfg)
+		}
+		if got := sealedEnvHost(cfg, tc.guests); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

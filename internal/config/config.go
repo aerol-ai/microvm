@@ -1385,6 +1385,12 @@ type Config struct {
 	ConfidentialKMSKeyARN   string
 	ConfidentialAgentSHA256 []string
 	ConfidentialProfiles    []string
+	// ConfidentialEnvKeyARN and ConfidentialEnvPublicKey are the
+	// customer's env key, which a create's sealed env is sealed to, and its
+	// public key (DER SubjectPublicKeyInfo); both or neither
+	// (confidential.go).
+	ConfidentialEnvKeyARN    string
+	ConfidentialEnvPublicKey []byte
 	// FirecrackerNitroParkedPool is a Nitro node's parked pool (eng review
 	// D21): per image and VM shape, how many VMs to keep booted ahead of
 	// time with the agent waiting inside, so a create of that image and

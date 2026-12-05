@@ -103,7 +103,8 @@ for step in $(cat /opt/spb/steps); do
     sandboxd-kms)
       # Confidential mode with the customer's KMS key (kms.env in the kit,
       # from spb_kms_aws.py up): sealed guests whose disk key KMS keeps, so
-      # they stop and start; and the refusals (spb_kms.py).
+      # they stop and start; a sealed env only the guest opens; and the
+      # refusals (spb_kms.py).
       if bash /opt/spb/kit/spb-sandboxd.sh /opt/spb/src /opt/spb/kit kms >/root/spb-sandboxd-setup.log 2>&1; then
         say "sandboxd setup: $(tail -1 /root/spb-sandboxd-setup.log | cut -c1-300)"
         spb sandboxd-kms

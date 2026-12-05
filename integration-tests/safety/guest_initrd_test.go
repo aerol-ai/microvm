@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/aerol-ai/microvm/pkg/confidential"
 )
 
 // The measured guest for confidential Nitro sandboxes (packaging/guest-
@@ -129,7 +131,16 @@ func TestGuestInitrdPins(t *testing.T) {
 // (ip=), no other root or init, keeps PCI on (Nitro devices are PCI), turns
 // IPv6 off on the guest's interfaces as every KVM guest's line does
 // (internal/runtime/firecracker guestNoIPv6Arg), and has no quote or
-// backslash (it is written as is into pcrs.json).
+// backslash (it is written as is into pcrs.json). It zeroes each page as
+// it is freed (init_on_free=1), so nothing the init held (its key, the
+// copies Go made of it) is left in memory the sandbox's code could read:
+// nothing that turns that off (page poisoning, which takes precedence),
+// tells the kernel to keep memory as it is, or points it at a saved
+// memory image to resume from (resume=, resume_offset=, hibernate=: the
+// guest kernel builds hibernation). Nor anything that changes the guest
+// before /init runs: initrd= (the x86 EFI stub loads one more initrd after
+// the measured one) or a sysctl. word (the kernel sets that sysctl before
+// /init runs, kernel.core_pattern say).
 func TestGuestInitrdCmdline(t *testing.T) {
 	cmdline := readGuestInitrdEnv(t)["NITRO_GUEST_CMDLINE"]
 	words := strings.Fields(cmdline)
@@ -137,16 +148,20 @@ func TestGuestInitrdCmdline(t *testing.T) {
 	if noIPv6 == "" {
 		t.Fatal("internal/runtime/firecracker has no guestNoIPv6Arg")
 	}
-	for _, want := range []string{"console=ttyS0", "panic=1", "initcall_blacklist=i8042_init", noIPv6} {
+	for _, want := range []string{"console=ttyS0", "panic=1", "initcall_blacklist=i8042_init", noIPv6, "init_on_free=1"} {
 		if !slices.Contains(words, want) {
 			t.Errorf("NITRO_GUEST_CMDLINE %q lacks %s", cmdline, want)
 		}
 	}
 	for _, w := range words {
-		for _, bad := range []string{"ip=", "root=", "init=", "rdinit=", "pci=", "nokaslr", "debug", "earlyprintk", "nomodules"} {
+		for _, bad := range []string{"ip=", "root=", "init=", "rdinit=", "pci=", "nokaslr", "debug", "earlyprintk", "nomodules",
+			"page_poison", "init_on_alloc", "crashkernel", "memmap", "mem=", "resume=", "resume_offset=", "hibernate=", "initrd=", "sysctl."} {
 			if strings.HasPrefix(w, bad) {
 				t.Errorf("NITRO_GUEST_CMDLINE has %q", w)
 			}
+		}
+		if strings.HasPrefix(w, "init_on_free=") && w != "init_on_free=1" {
+			t.Errorf("NITRO_GUEST_CMDLINE has %q: the last init_on_free wins", w)
 		}
 	}
 	if strings.ContainsAny(cmdline, "\"\\\t\n") || strings.Join(words, " ") != cmdline {
@@ -778,14 +793,28 @@ func TestGuestPCRDocs(t *testing.T) {
 	} {
 		text := string(mustRead(t, filepath.Join(repoRoot(t), doc)))
 		// Confidential sandboxes boot this image, so a running sandbox's
-		// PCR0-2 are these values, and PCR16-18 name its image, profile
-		// and sandbox, each with the text a verifier rebuilds.
-		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
-			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
-			"aerolvm-image/3 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
+		// PCR0-2 are these values, PCR16-19 name its image, profile,
+		// sandbox and KMS settings, each with the text a verifier
+		// rebuilds, and PCR20 is the hand-off: a document lists only
+		// locked PCRs, so it shows PCR20 only after the hand-off locks it.
+		wants := []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
+			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18", "PCR19", "PCR20",
+			"aerolvm-image/3 disk=guest-verified digest=", "aerolvm-profile/1 name=sealed", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id=",
+			"aerolvm-kms/1 region=", confidential.HandoffRunMeasure, "lists only the PCRs that are locked"}
+		// The release notes give the value PCR20 holds after the
+		// hand-off, the one an ATTEST document of a running sandbox shows.
+		if doc == "RELEASE-VERIFICATION.md" {
+			wants = append(wants, confidential.HandoffAfterHex())
+		}
+		for _, want := range wants {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}
+		}
+		// The guest no longer extends PCR20 at boot: a document made
+		// before the hand-off has no PCR20 to show.
+		if strings.Contains(text, "aerolvm-handoff/1 boot") {
+			t.Errorf("%s still names the boot extend of PCR20", doc)
 		}
 	}
 }
@@ -884,6 +913,8 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 		"sandboxMeasure":  "SandboxMeasure",
 		"kmsMeasure":      "KMSMeasure",
 		"kmsNone":         "KMSNone",
+		"handoffPCR":      "HandoffPCR",
+		"handoffRun":      "HandoffRunMeasure",
 		"agentPath":       "guestToolboxPath",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
@@ -902,6 +933,36 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 			t.Errorf("the init's %s = %q, pkg/confidential's %s = %q", initName, initCmd[initName], confName, confCmd[confName])
 		}
 	}
+	// The sealed env (M3 PR 4): the init (stdlib only) keeps a copy of
+	// pkg/envbox's format and bounds, and both open the same vectors
+	// (pkg/envbox/testdata/vectors.json); PCR16's env= for none is
+	// pkg/confidential's; and the init names the agent's memfd with the
+	// name toolboxd reads.
+	initEnv := goConsts(t, filepath.Join(initDir, "envbox.go"))
+	envboxConsts := goConsts(t, filepath.Join(root, "pkg", "envbox", "envbox.go"))
+	toolboxEnv := goConsts(t, filepath.Join(root, "cmd", "toolboxd", "sealed_env.go"))
+	for _, pair := range []struct{ initName, otherName, other string }{
+		{"envboxVersion", "Version", envboxConsts["Version"]},
+		{"maxSealedEnvVars", "MaxVars", envboxConsts["MaxVars"]},
+		{"envNoneMeasure", "pkg/confidential EnvNone", drv["EnvNone"]},
+		{"sealedEnvFDEnv", "cmd/toolboxd sealedEnvFDEnv", toolboxEnv["sealedEnvFDEnv"]},
+	} {
+		if initEnv[pair.initName] == "" || initEnv[pair.initName] != pair.other {
+			t.Errorf("the init's %s = %q, %s = %q", pair.initName, initEnv[pair.initName], pair.otherName, pair.other)
+		}
+	}
+	// MaxBox is written 64 << 10 in both: a shift, not a literal.
+	for path, name := range map[string]string{filepath.Join(initDir, "envbox.go"): "maxSealedEnv", filepath.Join(root, "pkg", "envbox", "envbox.go"): "MaxBox"} {
+		if !strings.Contains(string(mustRead(t, path)), name+" = 64 << 10") {
+			t.Errorf("%s: %s is not 64 << 10", path, name)
+		}
+	}
+	// The init sets the memfd's name for the agent and nothing else may:
+	// it is one of the names the init keeps for itself.
+	if !strings.HasPrefix(initEnv["sealedEnvFDEnv"], "SB_") {
+		t.Errorf("the memfd's name %q is not one the init reserves (SB_)", initEnv["sealedEnvFDEnv"])
+	}
+
 	// The image drive's entries: pkg/oci writes them, the init reads them.
 	image := goConsts(t, filepath.Join(initDir, "image.go"))
 	oci := goConsts(t, filepath.Join(root, "pkg", "oci", "image_drive.go"))

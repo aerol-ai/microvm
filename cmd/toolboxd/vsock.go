@@ -616,9 +616,15 @@ func (h *quiesceHandler) OnSetEnv(_ context.Context, raw json.RawMessage) error 
 	}
 	// The host's env would reach a confidential guest in the clear, and
 	// could change what its programs do: sandboxd sends none (its driver
-	// refuses it too), and the agent takes none.
-	if confidentialGuest() && len(data.Env) > 0 {
-		return errors.New("set_env: a confidential sandbox takes no env from the host")
+	// refuses it too), and the agent takes none. An empty push changes
+	// nothing either: Replace would drop the sealed env the measured init
+	// handed the agent (sealed_env.go).
+	if confidentialGuest() {
+		if len(data.Env) > 0 {
+			return errors.New("set_env: a confidential sandbox takes no env from the host")
+		}
+		h.logger.Info("vsock: set_env ignored; a confidential sandbox keeps the env its init gave it")
+		return nil
 	}
 	changed, err := h.env.Replace(data.Env)
 	if err != nil {

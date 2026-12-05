@@ -137,6 +137,10 @@ type SelectPlacementResponse struct {
 	// the create anywhere: it fails closed
 	// (ErrConfidentialPlacementUnsupported).
 	ConfidentialChecked bool `json:"confidential_checked,omitempty"`
+	// SealedEnvChecked says this control plane filtered on
+	// Request.NeedsSealedEnv; an agent that asked and does not get it back
+	// fails closed, as for ConfidentialChecked.
+	SealedEnvChecked bool `json:"sealed_env_checked,omitempty"`
 }
 
 // SelectPlacementErrorResponse renders a placement failure for an agent.
@@ -159,6 +163,7 @@ func SelectPlacementErrorResponse(err error) SelectPlacementResponse {
 func SelectPlacementAnswer(req capacity.Request, resp SelectPlacementResponse) SelectPlacementResponse {
 	resp.LabelsChecked = len(req.Labels) > 0
 	resp.ConfidentialChecked = req.NeedsConfidential
+	resp.SealedEnvChecked = req.NeedsSealedEnv
 	return resp
 }
 
@@ -174,6 +179,9 @@ type DrainStateResponse struct {
 type Agent struct {
 	// drained caches the control plane's drained set (drained_nodes.go).
 	drained drainedNodesCache
+	// activeVersion caches the control plane's active cluster version
+	// (active_version.go).
+	activeVersion activeVersionCache
 	// profiles caches the egress profiles this worker's sandboxes use
 	// (egress_profiles.go): a worker holds no FSM.
 	profiles egressProfileCache
@@ -589,7 +597,7 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 	if len(body.Request.Labels) > 0 && !resp.LabelsChecked {
 		return PlacementTarget{}, nil, nil, ErrPlacementRulesUnsupported
 	}
-	if body.Request.NeedsConfidential && !resp.ConfidentialChecked {
+	if (body.Request.NeedsConfidential && !resp.ConfidentialChecked) || (body.Request.NeedsSealedEnv && !resp.SealedEnvChecked) {
 		return PlacementTarget{}, nil, nil, ErrConfidentialPlacementUnsupported
 	}
 	if resp.Target.NodeID == a.nodeID {

@@ -19,6 +19,15 @@ type runtimeOffersCluster struct {
 	*cluster.Noop
 	members []cluster.Member
 	reads   atomic.Int32
+	// fv is the active cluster version the client reads; fvReads counts
+	// the reads (on a worker or gateway, each is a control-plane call).
+	fv      int
+	fvReads atomic.Int32
+}
+
+func (c *runtimeOffersCluster) ActiveFSMOpsVersion() int {
+	c.fvReads.Add(1)
+	return c.fv
 }
 
 func (c *runtimeOffersCluster) Members() []cluster.Member {

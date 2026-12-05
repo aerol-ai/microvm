@@ -2,8 +2,12 @@ package cluster
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/version"
@@ -90,5 +94,98 @@ func TestGossipCarriesArch(t *testing.T) {
 	var meta nodeMeta
 	if len(out) > memberlist.MetaMaxSize || json.Unmarshal(out, &meta) != nil || meta.RaftAddr == "" || meta.FSMOpsVersion != fsmOpsVersion || meta.Arch != "riscv64" {
 		t.Fatalf("largest meta = %d bytes: %+v", len(out), meta)
+	}
+}
+
+// A worker or gateway reads the active version from a server
+// (PublicInternalActiveVersionPath), so it offers what the version turns on
+// exactly when a server would (a sealed env: service ConfidentialInfo). It
+// asks at most once per TTL, answered or not; until a server answers, and
+// from a server too old to know the route, it reads 0, which offers
+// nothing; a failed refresh keeps the last answer.
+func TestAgentActiveFSMOpsVersion(t *testing.T) {
+	var calls atomic.Int32
+	var fail, old atomic.Bool
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != PublicInternalActiveVersionPath || r.Method != http.MethodGet || old.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		if fail.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ActiveVersionResponse{FSMOpsVersion: ConfidentialEnvFSMOpsVersion})
+	}), Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleIngress})
+
+	expire := func() {
+		agent.activeVersion.mu.Lock()
+		agent.activeVersion.fetchedAt = time.Now().Add(-2 * activeVersionTTL)
+		agent.activeVersion.mu.Unlock()
+	}
+	old.Store(true)
+	if got := agent.ActiveFSMOpsVersion(); got != 0 {
+		t.Fatalf("a server without the route: fv %d, want 0", got)
+	}
+	old.Store(false)
+	if got := agent.ActiveFSMOpsVersion(); got != 0 || calls.Load() != 0 {
+		t.Fatalf("within the TTL of a failed ask: fv %d after %d calls, want 0 and no new ask", got, calls.Load())
+	}
+	expire()
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 1 {
+		t.Fatalf("first read: fv %d after %d calls, want %d after 1", got, calls.Load(), ConfidentialEnvFSMOpsVersion)
+	}
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 1 {
+		t.Fatalf("within the TTL: fv %d after %d calls, want no new call", got, calls.Load())
+	}
+	expire()
+	fail.Store(true)
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 2 {
+		t.Fatalf("failed refresh: fv %d after %d calls, want the last answer after a retry", got, calls.Load())
+	}
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 2 {
+		t.Fatalf("after a failed refresh: fv %d after %d calls, want the last answer and no new ask", got, calls.Load())
+	}
+	if (*Agent)(nil).ActiveFSMOpsVersion() != 0 || (*Cluster)(nil).ActiveFSMOpsVersion() != 0 {
+		t.Fatal("nil clients must read 0")
+	}
+}
+
+// A server that fails is asked once per TTL, however many callers ask the
+// agent at once or one after another: a cold GET /v1/confidential, or a
+// burst of them, waits on one ask at most, and a node that never had an
+// answer still reads 0.
+func TestAgentActiveVersionFailureWaitsTheTTL(t *testing.T) {
+	var calls atomic.Int32
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, "boom", http.StatusServiceUnavailable)
+	}), Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleIngress})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := agent.ActiveFSMOpsVersion(); got != 0 {
+				t.Errorf("fv %d from a failing server, want 0", got)
+			}
+		}()
+	}
+	wg.Wait()
+	for range 4 {
+		if got := agent.ActiveFSMOpsVersion(); got != 0 {
+			t.Fatalf("fv %d from a failing server, want 0", got)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d asks inside one TTL of a failing server, want 1", n)
+	}
+	agent.activeVersion.mu.Lock()
+	agent.activeVersion.fetchedAt = time.Now().Add(-activeVersionTTL - time.Second)
+	agent.activeVersion.mu.Unlock()
+	if got := agent.ActiveFSMOpsVersion(); got != 0 || calls.Load() != 2 {
+		t.Fatalf("after the TTL: fv %d after %d asks, want 0 after 2", got, calls.Load())
 	}
 }

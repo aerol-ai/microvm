@@ -441,7 +441,7 @@ func (d *Driver) startNitro(ctx context.Context, sandboxID, toolboxToken string,
 	}
 	var measured *measuredBoot
 	if measure != nil {
-		if measured, err = d.prepareMeasuredBoot(*measure, slot, toolboxToken, handle.RunDir(), driveSize); err != nil {
+		if measured, err = d.prepareMeasuredBoot(*measure, slot, toolboxToken, handle.RunDir(), driveSize, manifest.MemSizeMib); err != nil {
 			return nil, err
 		}
 		defer measured.close()
