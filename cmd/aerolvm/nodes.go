@@ -493,7 +493,9 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 	var deleted, evacuated []string
 	movable := evacuate
 	// stays is, per sandbox the leader does not move, the reason last
-	// shown, so a reason is shown once and again only when it changes.
+	// shown, so a reason is shown once and again only when it changes. A
+	// failed try in between is a change: the reason is shown again after
+	// it.
 	stays := map[string]string{}
 	waitCtx := ctx
 	if timeout > 0 {
@@ -537,6 +539,7 @@ func runDrain(ctx context.Context, a *app, args []string) int {
 					}
 					continue
 				}
+				delete(stays, id)
 				a.progress(c, "aerolvm: moving sandbox %s failed (retrying): %s", id, why)
 			}
 			// Passes go on while anything can move, or may later: a sandbox
