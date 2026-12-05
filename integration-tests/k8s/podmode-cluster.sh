@@ -244,7 +244,9 @@ for n in json.load(sys.stdin)["items"]:
 # cut: cut first, an account ID across the cut would keep too few of its
 # digits for the mask to see), when a read failed or its answer was not
 # JSON: that is no answer, never "no worker". stderr is kept apart from
-# the JSON, as in pod_state.
+# the JSON, as in pod_state. The state's reason is cut to 100 characters
+# too, and so it is masked first, in the python: the operator can write
+# an issuer's error there (externalca.go), and an error can name an ARN.
 workers_read() {
   local e n="" p="" rc=0
   workers_all="" workers_err=""
@@ -252,7 +254,7 @@ workers_read() {
   n="$(k -n "$ns" get aerolnodes -o json --request-timeout=10s 2>"$e")" &&
     p="$(k -n "$wns" get pods -o json --request-timeout=10s 2>>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    workers_err="$(head -c 300 "$e" | mask | tr -s '\n' ' ' | cut -c1-200)"
+    workers_err="$(mask < "$e" | tr -s '\n' ' ' | cut -c1-200)"
     workers_err="${workers_err% }"
     rm -f "$e"
     return 1
@@ -261,8 +263,10 @@ workers_read() {
   # The two answers go in one stream, split at a record separator: JSON
   # never holds that byte unescaped.
   if ! workers_all="$(printf '%s\036%s' "$n" "$p" | python3 -c '
-import calendar, json, sys, time
+import calendar, json, re, sys, time
 now = int(sys.argv[1]) / 1000
+def mask(s):  # as mask() does, for a field cut here
+    return re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<account>", s)
 nodes, pods = sys.stdin.read().split("\x1e")
 nodes = json.loads(nodes).get("items") or []
 pods = {(q.get("metadata") or {}).get("name"): q for q in json.loads(pods).get("items") or []}
@@ -278,7 +282,7 @@ for n in nodes:
     name, zone, state = n["metadata"]["name"], sp.get("zone") or "-", st.get("state") or "-"
     d = "%s (%s): %s" % (name, zone, state)
     if st.get("reason"):
-        d += " (%s)" % st["reason"][:100]
+        d += " (%s)" % mask(st["reason"])[:100]
     if st.get("lastUpdated"):
         d += ", status written %s ago" % ago(st["lastUpdated"])
     for c in st.get("conditions") or []:
@@ -428,9 +432,11 @@ run() { # sandbox, shell command: prints what the command printed
   curl -s --max-time 90 -H "@$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body" |
     j "d.get('result','')+d.get('stdout','')+d.get('stderr','')" 2>/dev/null
 }
-# pod_of prints "pod-name worker uid" of sandbox id's pod.
+# pod_of prints "pod-name worker uid" of sandbox id's pod. Each read here
+# of the sandbox pods is bounded by --request-timeout, so a hung API call
+# cannot hold a timed wait.
 pod_of() {
-  k -n "$sns" get pods -o json | python3 -c '
+  k -n "$sns" get pods -o json --request-timeout=10s | python3 -c '
 import json, sys
 id = sys.argv[1]
 for p in json.load(sys.stdin)["items"]:
@@ -453,7 +459,7 @@ pod_of_wait() {
 # lease_ms_of <pod>: the lease its spec gives it (SB_POD_LEASE_MS, in ms),
 # or nothing: a fenced sandbox's pod holds one, an unfenced one none.
 lease_ms_of() {
-  k -n "$sns" get pod "$1" -o json | python3 -c '
+  k -n "$sns" get pod "$1" -o json --request-timeout=10s | python3 -c '
 import json, sys
 s = json.load(sys.stdin)["spec"]
 print({e["name"]: e.get("value") for c in s["containers"] for e in c.get("env", [])}.get("SB_POD_LEASE_MS", ""))'
@@ -552,19 +558,20 @@ cross_worker_step
 # (the API says NotFound, or the name is a new pod's now), or "error
 # <why>" (the read failed some other way: that proves nothing). Its stderr
 # is kept apart from the JSON: a warning there (an exec plugin's, say)
-# must not turn a good read into an error.
+# must not turn a good read into an error. The error and the message are
+# masked before they are cut, as in workers_read.
 pod_state() {
   local o e rc=0
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-state.XXXXXX")" || { echo "error no temporary file"; return 0; }
-  o="$(k -n "$sns" get pod "$1" -o json 2>"$e")" || rc=$?
+  o="$(k -n "$sns" get pod "$1" -o json --request-timeout=10s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    if grep -q '(NotFound)' "$e"; then echo gone; else echo "error $(head -1 "$e" | tr -s ' ' | cut -c1-100)"; fi
+    if grep -q '(NotFound)' "$e"; then echo gone; else echo "error $(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"; fi
     rm -f "$e"
     return 0
   fi
   rm -f "$e"
   python3 -c '
-import json, sys
+import json, re, sys
 p = json.load(sys.stdin)
 m = p["metadata"]
 if m["uid"] != sys.argv[1]:
@@ -575,6 +582,8 @@ for c in p.get("status", {}).get("containerStatuses", []):
     t = c.get("state", {}).get("terminated")
     if t:
         msg = (t.get("message") or "").splitlines()
+        if msg:  # masked as mask() does, then cut
+            msg[0] = re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<account>", msg[0])
         end = "%s %s" % (t.get("exitCode"), msg[0][:80] if msg else "-")
         break
 print("there", p.get("status", {}).get("phase") or "-", m.get("deletionTimestamp") or "-", len(m.get("ownerReferences") or []), end)' "$2" <<<"$o" 2>/dev/null ||
@@ -703,12 +712,17 @@ watch_old_pod() {
   done
   return 0
 }
-# watch_recreate <sandbox> <old uid> <reads>: reads the sandbox's pod every
-# 2 s, at most reads times, until one with another UID is there: the
-# sandbox made again. Sets new_owner and new_uid (or nothing), and overlap
-# to 1 when a read found two pods of the sandbox at once: the new one
-# beside the old. While the old pod exists, no second pod of the sandbox
-# may.
+# watch_recreate <sandbox> <old uid> <reads> [<deadline ms>]: reads the
+# sandbox's pod every 2 s, at most reads times, until one with another UID
+# is there: the sandbox made again. With a deadline (a now_ms time), it
+# also stops at the first read that ends at or past it, but it always
+# reads once. The deadline is on the clock, not a count of reads: a read
+# takes its own time (two kubectl calls), and counting reads as 2 s each
+# would stretch the cut-off worker's 90 s to about 110 s at 300 ms a
+# call, and to about 160 s at 1 s (review of #1623). Sets new_owner and
+# new_uid (or nothing), and overlap to 1 when a read found two pods of the
+# sandbox at once: the new one beside the old. While the old pod exists,
+# no second pod of the sandbox may.
 watch_recreate() {
   local owner uid n _
   new_owner="" new_uid="" overlap=0
@@ -718,11 +732,12 @@ watch_recreate() {
       new_owner="$owner" new_uid="$uid"
       break
     fi
-    n="$(k -n "$sns" get pods -o json | python3 -c '
+    n="$(k -n "$sns" get pods -o json --request-timeout=10s | python3 -c '
 import json, sys
 id = sys.argv[1]
 print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == id or p["metadata"].get("annotations", {}).get("aerolvm.io/sandbox-id") == id))' "$1")"
     [[ "$n" -gt 1 ]] && overlap=1
+    [[ -n "${4:-}" ]] && (( $(now_ms) >= $4 )) && break
     sleep 2
   done
   return 0
@@ -759,7 +774,7 @@ drain_step() {
       moved_owner="$owner" moved_uid="$uid"
       break
     fi
-    n="$(k -n "$sns" get pods -o json | python3 -c '
+    n="$(k -n "$sns" get pods -o json --request-timeout=10s | python3 -c '
 import json, sys
 id = sys.argv[1]
 print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == id or p["metadata"].get("annotations", {}).get("aerolvm.io/sandbox-id") == id))' "$fid")"
@@ -1035,7 +1050,7 @@ cut_endpoints() {
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-cpe.XXXXXX")" || { echo "endpoints: no temporary file to read them"; return 0; }
   o="$(k get clusterpolicyendpoints.networking.k8s.aws -o json --request-timeout=20s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    echo "endpoints: the read failed: $(head -c 300 "$e" | mask | tr '\n' ' ' | cut -c1-200)"
+    echo "endpoints: the read failed: $(mask < "$e" | tr '\n' ' ' | cut -c1-200)"
     rm -f "$e"
     return 0
   fi
@@ -1083,46 +1098,57 @@ cut_verdict() {
 # cut_lease_name: the name of the lease check on the cut-off worker.
 cut_lease_name() { echo "the fenced sandbox's pod on cut-off worker $pw ends by its lease"; }
 # cut_lease_verdict <ended> <seen at> <alive at> <deleted at> <gone at>
-# <errors> <who> <bound>: how the fenced sandbox's pod on the cut-off
-# worker ended, from watch_old_pod (the "at"s are seconds after the cut,
-# or empty; who is who_deleted's answer). Cut off, the worker can renew
-# the pod's lease no more, and the operator keeps a cut-off worker's
-# pods, so the lease alone should end it, within the lease and a margin
-# (bound):
+# <errors> <who> <cut seen at> <bound>: how the fenced sandbox's pod on
+# the cut-off worker ended, from watch_old_pod (the "at"s are seconds
+# after the cut, or empty; who is who_deleted's answer, asked whenever a
+# delete or a removal was seen). Cut off, the worker can renew the pod's
+# lease no more, and the operator keeps a cut-off worker's pods, so the
+# lease alone should end it. A cut may work only some time after it is
+# made, and it works at the latest when the worker is seen cut off (cut
+# seen at, seconds after the cut). So the lease must end the pod within
+# bound seconds (the lease and a margin) of that time, not of the cut:
+# counted from the cut, a cut seen late was a false FAIL. The line gives
+# both times.
+#   - a worker taking the sandbox over asked for its delete while it still
+#     ran (seen running with the delete asked), or deleted or removed it
+#     with no lease end: FAIL, even if its lease ended it after that. The
+#     leader hands a sandbox on only once it has seen its worker dead for
+#     SB_DEAD_OWNER_GRACE (30 s), twice the ownership lease, and a pod's
+#     lease never runs past that (Service.PodLeaseEnd): its lease should
+#     have ended it first;
 #   - exit 75 with an "aerolvm:" message, never seen running past the
-#     bound: PASS (as lease_verdict reads the end);
-#   - deleted (a deletionTimestamp seen), or gone, before any such end, by
-#     a worker taking the sandbox over: FAIL. The leader hands a sandbox
-#     on only once it has seen its worker dead for SB_DEAD_OWNER_GRACE
-#     (30 s), twice the ownership lease, and a pod's lease never runs past
-#     that (Service.PodLeaseEnd): its lease should have ended it first;
+#     bound: PASS (as lease_verdict reads the end), saying who asked for a
+#     delete, if one was seen;
 #   - deleted, or gone, before any such end, by anyone else: NOT PROVEN,
 #     with who asked (the operator sweeping it, which the "not swept"
 #     check then FAILs, or no log line);
 #   - the lease's end but seen running past the bound, another end, still
 #     there with no end past the bound, or no read that worked: FAIL.
 cut_lease_verdict() {
-  local ended="$1" at="$2" alive="$3" del="$4" gone="$5" errs="$6" who="$7" bound="$8" name seen after="still there"
+  local ended="$1" at="$2" alive="$3" del="$4" gone="$5" errs="$6" who="$7" cs="$8" bound="$9" name rec last when after="still there"
   name="$(cut_lease_name)"
-  seen="last read ${at:-none} s after the cut, last seen running at ${alive:-none}, delete asked at ${del:-none seen}, gone at ${gone:-not seen}, $errs failed reads"
+  last=$(( cs + bound ))
+  when="within $bound s of being seen cut off"
+  rec="cut at 0 s, seen cut off at $cs s, so the lease must end it by $last s; last read ${at:-none} s after the cut, last seen running at ${alive:-none}, delete asked at ${del:-none seen}, gone at ${gone:-not seen}, $errs failed reads"
   [[ -n "$gone" ]] && after="gone"
   [[ -n "$ended" ]] && after="exit $ended"
-  if [[ "$ended" == "75 aerolvm:"* ]] && [[ -z "$alive" || "$alive" -le "$bound" ]]; then
-    step 0 "$name, within $bound s of the cut (exit $ended; $seen)"
+  if [[ "$who" == *"taking the sandbox over"* ]] &&
+    { [[ -n "$del" && -n "$alive" && "$alive" -ge "$del" ]] || [[ -n "$del$gone" && "$ended" != "75 aerolvm:"* ]]; }; then
+    step 1 "$name, $when" "${who} asked to delete it while it still ran (delete asked at ${del:-none seen}, then $after): its lease should have ended it first; $rec"
+  elif [[ "$ended" == "75 aerolvm:"* ]] && [[ -z "$alive" || "$alive" -le "$last" ]]; then
+    step 0 "$name, $when (exit $ended; $rec${del:+; the delete asked by ${who:-no log line names it}})"
   elif [[ "$ended" == "75 aerolvm:"* ]]; then
-    step 1 "$name, within $bound s of the cut" "it ended by its lease, but ran past $bound s: exit $ended; $seen"
-  elif [[ -n "$del$gone" && "$who" == *"taking the sandbox over"* ]]; then
-    step 1 "$name, within $bound s of the cut" "${who} had to stop it (delete asked at ${del:-none seen}, then $after) before its lease ended it, which it should have first; $seen"
+    step 1 "$name, $when" "it ended by its lease, but ran past $last s: exit $ended; $rec"
   elif [[ -n "$del" ]]; then
-    not_proven "$name" "it was deleted first, $del s after the cut (asked by ${who:-no log line names it}), then $after; $seen"
+    not_proven "$name" "it was deleted first, $del s after the cut (asked by ${who:-no log line names it}), then $after; $rec"
   elif [[ -n "$gone" ]]; then
-    not_proven "$name" "it was removed at once, gone $gone s after the cut, never seen being deleted or ending (asked by ${who:-no log line names it}); $seen"
+    not_proven "$name" "it was removed at once, gone $gone s after the cut, never seen being deleted or ending (asked by ${who:-no log line names it}); $rec"
   elif [[ -n "$ended" ]]; then
-    step 1 "$name, within $bound s of the cut" "it ended another way: exit $ended; $seen"
+    step 1 "$name, $when" "it ended another way: exit $ended; $rec"
   elif [[ -n "$alive" ]]; then
-    step 1 "$name, within $bound s of the cut" "no end seen: it was running $alive s after the cut; $seen"
+    step 1 "$name, $when" "no end seen: it was running $alive s after the cut; $rec"
   else
-    step 1 "$name, within $bound s of the cut" "no read of it worked; $seen"
+    step 1 "$name, $when" "no read of it worked; $rec"
   fi
 }
 # cut_lease_step <t_cut> <t_seen>: the fenced sandbox beside the unfenced
@@ -1132,19 +1158,20 @@ cut_lease_verdict() {
 # the old pod 4 s later, before its lease could end it. A cut-off worker
 # is not gone for good, so the operator keeps its pods, and only the lease
 # can end this one. watch_old_pod reads it until it ends, is gone, or was
-# read past the lease and 30 s more; cut_lease_verdict judges. Then, until
-# 90 s after the worker was seen cut off (t_seen), it waits for the
-# sandbox to be made again (failover.policy=recreate): if it is, that is
-# on another worker, never beside its old pod.
+# read past the lease and 30 s more after the worker was seen cut off
+# (t_seen); who_deleted is asked whenever a delete or a removal was seen;
+# cut_lease_verdict judges. Then, until 90 s after t_seen (a deadline on
+# the clock), it waits for the sandbox to be made again
+# (failover.policy=recreate): if it is, that is on another worker, never
+# beside its old pod.
 cut_lease_step() {
-  local bound who="" reads s
+  local cs bound who="" s
+  cs=$(( ($2 - $1) / 1000 ))
   bound=$(( ${cflease:-15000} / 1000 + 30 ))
-  watch_old_pod "$cfpod" "$cfuid" "$1" "$bound"
-  [[ -n "$del_at" || -n "$gone_at" ]] && [[ "$ended" != "75 aerolvm:"* ]] && who="$(who_deleted "$cfpod" "$pw")"
-  cut_lease_verdict "$ended" "$seen_at" "$alive_at" "$del_at" "$gone_at" "$errs" "$who" "$bound"
-  reads=$(( (90000 - ($(now_ms) - $2)) / 2000 ))
-  [[ "$reads" -ge 1 ]] || reads=1
-  watch_recreate "$cfid" "$cfuid" "$reads"
+  watch_old_pod "$cfpod" "$cfuid" "$1" "$(( cs + bound ))"
+  [[ -n "$del_at" || -n "$gone_at" ]] && who="$(who_deleted "$cfpod" "$pw")"
+  cut_lease_verdict "$ended" "$seen_at" "$alive_at" "$del_at" "$gone_at" "$errs" "$who" "$cs" "$bound"
+  watch_recreate "$cfid" "$cfuid" 240 "$(( $2 + 90000 ))"
   s=$(( ($(now_ms) - $1) / 1000 ))
   if [[ -n "$new_uid" ]]; then
     [[ "$new_owner" != "$pw" && "$overlap" == 0 ]]; step $? "the fenced sandbox is made again on worker $new_owner, $s s after the cut, never beside its old pod" "owner $new_owner uid $new_uid overlap $overlap"

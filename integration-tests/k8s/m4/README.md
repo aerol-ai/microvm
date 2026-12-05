@@ -264,12 +264,19 @@ What is still open, and what the kit now does about it:
   the lease on the cut-off worker, whose pods the operator keeps. Beside
   the unfenced sandbox there is a fenced one (failover.policy=recreate,
   a 15 s lease). Its pod must end by its lease (exit 75, with toolboxd's
-  "aerolvm:" message) within the lease and 30 s of the cut. If a worker
-  taking the sandbox over had to stop it first, that is a FAIL: the
-  leader hands a sandbox on only after its lease has run out. A delete
-  by anyone else is NOT PROVEN, with who asked. If the sandbox is made
-  again in the step's 90 s, it must be on another worker, never beside
-  its old pod. The failover's own lease check is as it was.
+  "aerolvm:" message) within the lease and 30 s of the time the worker
+  is seen cut off. A cut can start to work some time after it is made,
+  and it works at the latest by then; the line gives both times. Who
+  asked for a delete is read each time one is seen. If a worker taking
+  the sandbox over asked to delete the pod while it still ran, or
+  stopped it before any lease end, that is a FAIL, even if its lease
+  ended it after that: the leader hands a sandbox on only after its
+  lease has run out. A lease end after anyone else's delete is a PASS
+  that names who asked. A delete by anyone else, with no lease end, is
+  NOT PROVEN, with who asked. If the sandbox is made again within 90 s
+  of the worker being seen cut off (a deadline on the clock; each
+  kubectl read bounded at 10 s), it must be on another worker, never
+  beside its old pod. The failover's own lease check is as it was.
 - **A sandbox in the second zone.** Not tried in m4p-1205c: with one
   worker Serving, the gateway step made a sandbox in us-east-1a only. The
   wait for two Serving workers (above) should give it its second worker.
