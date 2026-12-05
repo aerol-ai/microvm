@@ -410,6 +410,8 @@ func TestParseEnvHeaderRefusesMore(t *testing.T) {
 		t.Fatal(err)
 	}
 	rest := good[len(h.Encode()):]
+	debug := h
+	debug.Profile = "debug"
 	h.Image = "registry.example/app:latest"
 	for _, c := range []struct {
 		name string
@@ -418,6 +420,7 @@ func TestParseEnvHeaderRefusesMore(t *testing.T) {
 	}{
 		{"cut inside a length", []byte(envboxVersion + "\x00\x00"), "the sealed env's header is cut short"},
 		{"an image that is not a digest", append(h.Encode(), rest...), "the sealed env's image is not a sha256 digest"},
+		{"a profile the guest does not keep", append(debug.Encode(), rest...), "the sealed env's profile is not one this guest keeps"},
 	} {
 		if _, _, err := parseEnvHeader(c.box); err == nil || err.Error() != c.want {
 			t.Errorf("%s: %v, want %q", c.name, err, c.want)
