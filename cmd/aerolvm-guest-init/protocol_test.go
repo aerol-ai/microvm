@@ -314,7 +314,7 @@ type fakeSystem struct {
 func guestKernelSysctls() map[string]string {
 	return map[string]string{
 		"kernel/hotplug": "/sbin/hotplug\n", "kernel/modprobe": "/sbin/modprobe\n",
-		"kernel/modules_disabled": "1\n", "kernel/kexec_load_disabled": "0\n",
+		"kernel/modules_disabled": "0\n", "kernel/kexec_load_disabled": "0\n",
 	}
 }
 
@@ -322,9 +322,8 @@ func (f *fakeSystem) pid() int     { return f.pidVal }
 func (f *fakeSystem) mount() error { return f.mountErr }
 
 // sysctl keeps value as the kernel would and answers it back. Unless a
-// test sets sysctls, the kernel has the guest kernel's four, set as it
-// boots: the two helpers' paths, modules off (CONFIG_MICROVM) and kexec
-// on.
+// test sets sysctls, the kernel has the guest kernel's four, set as a
+// kernel boots: the two helpers' paths, and modules and kexec on.
 func (f *fakeSystem) sysctl(name, value string) (string, error) {
 	f.handoff = append(f.handoff, "set "+name)
 	if f.sysctlFn != nil {

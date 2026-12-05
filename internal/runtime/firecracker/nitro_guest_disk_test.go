@@ -123,6 +123,31 @@ func TestGuestBootTimeout(t *testing.T) {
 	}
 }
 
+// The wait for the init's dial grows with the guest's memory, which the
+// kernel zeroes before the init starts (init_on_free=1): 30 s, plus 4 s for
+// every GiB, at most 30 minutes.
+func TestGuestInitDialTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		memMiB int
+		want   time.Duration
+	}{
+		{0, 30 * time.Second},
+		{-1, 30 * time.Second},
+		{nitroMinMemoryMiB, 31 * time.Second},
+		{1024, 34 * time.Second},
+		{2048, 38 * time.Second},
+		{16 << 10, 94 * time.Second},
+		{256 << 10, 30*time.Second + 1024*time.Second},
+		{442 << 10, 30*time.Second + 1768*time.Second},
+		{443 << 10, 30 * time.Minute},
+		{1 << 40, 30 * time.Minute},
+	} {
+		if got := guestInitDialTimeout(tc.memMiB); got != tc.want {
+			t.Errorf("guestInitDialTimeout(%d) = %s, want %s", tc.memMiB, got, tc.want)
+		}
+	}
+}
+
 // A KMS boot's DISK waits at least as long as the guest may spend on its
 // two AWS calls, STS then KMS, each with all its retries, on top of the
 // disk work: else the driver gives up on a guest that is still retrying.

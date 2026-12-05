@@ -73,9 +73,9 @@ func newReleaseKey() (*rsa.PrivateKey, []byte, error) {
 // after. Go may still hold copies it made while the key was in use (a
 // decryption's temporaries, freed but not cleared). Those die with the
 // init's memory when it execs the agent: the guest kernel zeroes each page
-// as it is freed (init_on_free=1 on the measured command line), and has no
-// way left to read memory it does not hand out (no /proc/kcore, no module,
-// no other kernel: lockKernel). Before that, none of the sandbox's code
+// as it is freed (init_on_free=1 on the measured command line). That is
+// the guard. Root in the sandbox may still read memory in use, but by then
+// the init's memory is zeros. Before the exec, none of the sandbox's code
 // runs (start). This only leaves less behind sooner.
 func wipeKey(key *rsa.PrivateKey) {
 	if key == nil {

@@ -703,7 +703,7 @@ func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
 		}
 		defer ln.Close()
 		go (&fakeInit{doc: liveDoc}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
-		return d.bootMeasuredGuest(context.Background(), ln, dir, boot, &m, 0)
+		return d.bootMeasuredGuest(context.Background(), ln, dir, boot, &m, 0, 0)
 	}
 	if err := attempt(); err != nil {
 		t.Fatalf("bootMeasuredGuest = %v", err)
@@ -802,7 +802,7 @@ func TestBootMeasuredGuestNeedsANonce(t *testing.T) {
 	defer ln.Close()
 	go (&fakeInit{}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
 	m := guestMeasure{SandboxID: "sb-n", Profile: "open", Agent: testAgentDigest}
-	if err := d.bootMeasuredGuest(context.Background(), ln, dir, guestBootConfig{SandboxID: "sb-n", Agent: testAgentDigest, Profile: "open"}, &m, 0); err == nil || !strings.Contains(err.Error(), "no entropy") {
+	if err := d.bootMeasuredGuest(context.Background(), ln, dir, guestBootConfig{SandboxID: "sb-n", Agent: testAgentDigest, Profile: "open"}, &m, 0, 0); err == nil || !strings.Contains(err.Error(), "no entropy") {
 		t.Fatalf("bootMeasuredGuest = %v", err)
 	}
 	if got := rec.results(); len(got) != 1 || got[0].Check != "guest_failed" {
@@ -933,7 +933,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		defer ln.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()
-		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, &m, 0); err == nil || !strings.Contains(err.Error(), "did not dial vsock port 5000") {
+		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, &m, 0, 0); err == nil || !strings.Contains(err.Error(), "did not dial vsock port 5000") {
 			t.Fatalf("bootMeasuredGuest = %v", err)
 		}
 	})
@@ -948,7 +948,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		go g.serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
 		ctx, cancel := context.WithCancel(context.Background())
 		time.AfterFunc(100*time.Millisecond, cancel)
-		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, &m, 0); !errors.Is(err, context.Canceled) {
+		if err := d.bootMeasuredGuest(ctx, ln, dir, boot, &m, 0, 0); !errors.Is(err, context.Canceled) {
 			t.Fatalf("bootMeasuredGuest = %v, want the context's end", err)
 		}
 	})
@@ -967,7 +967,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 				c.Close()
 			}
 		}()
-		if err := d.bootMeasuredGuest(context.Background(), ln, dir, boot, &m, 0); err == nil || !strings.Contains(err.Error(), "a line longer than") {
+		if err := d.bootMeasuredGuest(context.Background(), ln, dir, boot, &m, 0, 0); err == nil || !strings.Contains(err.Error(), "a line longer than") {
 			t.Fatalf("bootMeasuredGuest = %v", err)
 		}
 	})
@@ -980,7 +980,7 @@ func TestBootMeasuredGuestWaits(t *testing.T) {
 		}
 		defer ln.Close()
 		go (&fakeInit{}).serve(t, filepath.Join(dir, hostVsockUDSName+"_5000"))
-		if err := d.bootMeasuredGuest(context.Background(), ln, filepath.Join(dir, "no", "such"), boot, &m, 0); err == nil || !strings.Contains(err.Error(), "keep the attestation document") {
+		if err := d.bootMeasuredGuest(context.Background(), ln, filepath.Join(dir, "no", "such"), boot, &m, 0, 0); err == nil || !strings.Contains(err.Error(), "keep the attestation document") {
 			t.Fatalf("bootMeasuredGuest = %v", err)
 		}
 	})
@@ -1042,20 +1042,26 @@ func TestPrepareMeasuredBoot(t *testing.T) {
 	f := confidentialFixture(t, &fakeInit{})
 	m := guestMeasure{SandboxID: "sb-p", Profile: "open"}
 	slot := &TapSlot{GuestIP: "172.16.0.2", HostIP: "172.16.0.1", CIDR: "172.16.0.0/30", VsockCID: 3}
-	if _, err := f.driver.prepareMeasuredBoot(m, &TapSlot{}, "tok", shortDir(t), 0); err == nil || !strings.Contains(err.Error(), "no usable IPv4 address") {
+	if _, err := f.driver.prepareMeasuredBoot(m, &TapSlot{}, "tok", shortDir(t), 0, 0); err == nil || !strings.Contains(err.Error(), "no usable IPv4 address") {
 		t.Fatalf("no address: %v", err)
 	}
-	if _, err := f.driver.prepareMeasuredBoot(m, slot, "tok", filepath.Join(shortDir(t), "missing"), 0); err == nil || !strings.Contains(err.Error(), "listen for the measured guest's init") {
+	if _, err := f.driver.prepareMeasuredBoot(m, slot, "tok", filepath.Join(shortDir(t), "missing"), 0, 0); err == nil || !strings.Contains(err.Error(), "listen for the measured guest's init") {
 		t.Fatalf("no run folder: %v", err)
 	}
+	// The guest's memory is kept for finish: it bounds the wait for the dial.
+	b, err := f.driver.prepareMeasuredBoot(m, slot, "tok", shortDir(t), 1<<20, 2048)
+	if err != nil || b.memMiB != 2048 || b.driveSize != 1<<20 {
+		t.Fatalf("prepared %+v, %v", b, err)
+	}
+	b.close()
 	f.driver.cfg.NitroMode = "direct"
-	if b, err := f.driver.prepareMeasuredBoot(m, slot, "tok", shortDir(t), 0); b != nil || err != nil {
+	if b, err := f.driver.prepareMeasuredBoot(m, slot, "tok", shortDir(t), 0, 0); b != nil || err != nil {
 		t.Fatalf("direct mode prepared %v, %v", b, err)
 	}
 	// nil-safe, as Create calls them on every node.
-	var b *measuredBoot
-	b.close()
-	if err := b.finish(context.Background()); err != nil {
+	var none *measuredBoot
+	none.close()
+	if err := none.finish(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := guestLine(strings.Repeat("x", 400)); len(got) != 303 || !strings.HasSuffix(got, "...") {

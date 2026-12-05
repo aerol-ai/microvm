@@ -134,8 +134,10 @@ func TestGuestInitrdPins(t *testing.T) {
 // backslash (it is written as is into pcrs.json). It zeroes each page as
 // it is freed (init_on_free=1), so nothing the init held (its key, the
 // copies Go made of it) is left in memory the sandbox's code could read:
-// nothing that turns that off (page poisoning, which takes precedence)
-// or tells the kernel to keep memory as it is.
+// nothing that turns that off (page poisoning, which takes precedence),
+// tells the kernel to keep memory as it is, or points it at a saved
+// memory image to resume from (resume=, resume_offset=, hibernate=: the
+// guest kernel builds hibernation).
 func TestGuestInitrdCmdline(t *testing.T) {
 	cmdline := readGuestInitrdEnv(t)["NITRO_GUEST_CMDLINE"]
 	words := strings.Fields(cmdline)
@@ -150,7 +152,7 @@ func TestGuestInitrdCmdline(t *testing.T) {
 	}
 	for _, w := range words {
 		for _, bad := range []string{"ip=", "root=", "init=", "rdinit=", "pci=", "nokaslr", "debug", "earlyprintk", "nomodules",
-			"page_poison", "init_on_alloc", "crashkernel", "memmap", "mem="} {
+			"page_poison", "init_on_alloc", "crashkernel", "memmap", "mem=", "resume=", "resume_offset=", "hibernate="} {
 			if strings.HasPrefix(w, bad) {
 				t.Errorf("NITRO_GUEST_CMDLINE has %q", w)
 			}

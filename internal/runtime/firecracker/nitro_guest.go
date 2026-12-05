@@ -88,9 +88,20 @@ const (
 	// create names none (the service names models.DefaultDiskGB). Sparse:
 	// the host stores only what the guest writes.
 	confidentialDefaultDiskGB = 10
-	// guestInitDialTimeout bounds the wait from InstanceStart to the
-	// init's dial; the live check measured about 1.2 s.
-	guestInitDialTimeout = 30 * time.Second
+	// guestInitDialBase, guestInitDialPerGiB and guestInitDialMax bound the
+	// wait from InstanceStart to the init's dial (guestInitDialTimeout).
+	// The live check measured about 1.2 s before the guest's command line
+	// had init_on_free=1 (packaging/guest-initrd). With it, the kernel
+	// zeroes all of the guest's memory before the init starts, so the
+	// wait grows with the memory: 30 s, plus 4 s for every GiB, at most 30
+	// minutes. Under QEMU with software emulation the zeroing cost about
+	// 4 s per GiB (+3.7 s at 1 GiB, +8.0 s at 2 GiB); a real core does it
+	// in about 0.05-0.1 s per GiB, and a node that runs 5 sandbox vCPUs
+	// per host vCPU (nitro_budget.go) can be several times slower than
+	// that. The bound only ends a guest that hangs, so it is generous.
+	guestInitDialBase   = 30 * time.Second
+	guestInitDialPerGiB = 4 * time.Second
+	guestInitDialMax    = 30 * time.Minute
 	// guestInitStepTimeout bounds each answer of the init but BOOT's.
 	guestInitStepTimeout = 30 * time.Second
 	// guestBootBase, guestBootRate and guestBootMax bound BOOT's answer: the
@@ -465,6 +476,14 @@ func (d *Driver) buildConfidentialDisks(ctx context.Context, req models.CreateSa
 	return drive, nil
 }
 
+// guestInitDialTimeout bounds the wait for the init's dial in a guest of
+// memMiB of memory. No Nitro Sandbox has less than nitroMinMemoryMiB; the
+// clamp only keeps the product from overflowing.
+func guestInitDialTimeout(memMiB int) time.Duration {
+	perMiB := guestInitDialPerGiB / 1024
+	return min(guestInitDialBase+time.Duration(min(max(memMiB, 0), 1<<30))*perMiB, guestInitDialMax)
+}
+
 // guestBootTimeout bounds DISK's answer for an image drive of size bytes.
 func guestBootTimeout(size int64) time.Duration {
 	return min(guestBootBase+time.Duration(size/guestBootRate)*time.Second, guestBootMax)
@@ -562,7 +581,7 @@ type guestAttestation struct {
 // the document (checkGuestDocument), writes the record into runDir, and
 // says DONE. Every wait is bounded; ctx ends them all. Whatever the
 // outcome, it hands the recorder one result.
-func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m *guestMeasure, driveSize int64) (err error) {
+func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, runDir string, boot guestBootConfig, m *guestMeasure, driveSize int64, memMiB int) (err error) {
 	res := sbruntime.GuestAttestation{SandboxID: m.SandboxID, Owner: m.Owner, Check: sbruntime.GuestAttestationGuestFailed}
 	defer func() {
 		if err == nil {
@@ -572,7 +591,7 @@ func (d *Driver) bootMeasuredGuest(ctx context.Context, ln *net.UnixListener, ru
 			d.attestRecorder.RecordGuestAttestation(ctx, res)
 		}
 	}()
-	deadline := time.Now().Add(guestInitDialTimeout)
+	deadline := time.Now().Add(guestInitDialTimeout(memMiB))
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
@@ -875,9 +894,11 @@ type measuredBoot struct {
 	measure guestMeasure
 	// driveSize is the image drive's, which bounds BOOT's answer.
 	driveSize int64
+	// memMiB is the guest's memory, which bounds the wait for its dial.
+	memMiB int
 }
 
-func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken, runDir string, driveSize int64) (*measuredBoot, error) {
+func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken, runDir string, driveSize int64, memMiB int) (*measuredBoot, error) {
 	if !d.confidential() {
 		return nil, nil
 	}
@@ -889,7 +910,7 @@ func (d *Driver) prepareMeasuredBoot(m guestMeasure, slot *TapSlot, toolboxToken
 	if err != nil {
 		return nil, fmt.Errorf("firecracker runtime: listen for the measured guest's init: %w", err)
 	}
-	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m, driveSize: driveSize}, nil
+	return &measuredBoot{d: d, ln: ln, runDir: runDir, boot: boot, measure: m, driveSize: driveSize, memMiB: memMiB}, nil
 }
 
 // finish boots the init; nil-safe. b.measure then holds what the boot
@@ -898,7 +919,7 @@ func (b *measuredBoot) finish(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
-	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, &b.measure, b.driveSize); err != nil {
+	if err := b.d.bootMeasuredGuest(ctx, b.ln, b.runDir, b.boot, &b.measure, b.driveSize, b.memMiB); err != nil {
 		return fmt.Errorf("firecracker runtime: measured guest: %w", err)
 	}
 	return nil

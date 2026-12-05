@@ -1157,7 +1157,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		if confidentialDrive != nil {
 			measure.Agent, driveSize = confidentialDrive.Agent, confidentialDrive.SizeBytes
 		}
-		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir(), driveSize); err != nil {
+		if measured, err = d.prepareMeasuredBoot(measure, slot, toolboxToken, handle.RunDir(), driveSize, req.MemoryMB); err != nil {
 			return nil, err
 		}
 		defer measured.close()

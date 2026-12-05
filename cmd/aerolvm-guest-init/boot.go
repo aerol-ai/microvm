@@ -533,14 +533,14 @@ func extendHandoff(s system, text string) error {
 // code, run as root before the agent. Both are emptied.
 //
 // The last two are one-way switches, set to 1 until the guest stops: no
-// module loads (kernel/modules_disabled; this kernel, CONFIG_MICROVM,
-// starts with it set) and no other kernel is loaded (kexec_load and
-// kexec_file_load; kernel/kexec_load_disabled). With either, root in the
-// sandbox could run code of its own in the kernel, and that code could
-// read all of the guest's memory. The guest kernel has no /proc/kcore
-// (packaging/guest-kernel), and the measured command line zeroes each page
-// as it is freed (init_on_free=1, packaging/guest-initrd): what the init
-// held is gone when it execs the agent, and these keep it so.
+// module loads (kernel/modules_disabled) and no other kernel is loaded
+// (kexec_load and kexec_file_load; kernel/kexec_load_disabled). With
+// either, root in the sandbox could run code of its own in the kernel.
+// They do not keep root from reading memory that is still in use. What
+// guards the memory the init held is the measured command line's
+// init_on_free=1 (packaging/guest-initrd): the kernel zeroes each page as
+// it is freed, so the init's memory is zeros once it execs the agent,
+// before any of the sandbox's code runs.
 var kernelLocks = []struct{ name, value string }{
 	{"kernel/hotplug", "\n"},
 	{"kernel/modprobe", "\n"},
