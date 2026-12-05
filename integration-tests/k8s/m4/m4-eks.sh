@@ -79,7 +79,7 @@
 # Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M4_CEILING (8),
 # M4_COST_LIMIT (5.5), M4_TTL_HOURS (4), M4_KEEP (0|1), M4_TEARDOWN_ON_EXIT
 # (0|1), HELM (a Helm 3.8+), M4_RUNTIME_CLASS (isolated-sandbox), M4_TYPES
-# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (16), M4_DISK_GIB (60),
+# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (60),
 # M4_N1_COLD (30), M4_N1_WARM (30), M4_N1_BURST (10), M4_N1_EXEC (20),
 # M4_N1_COLD_CPU (1), M4_N1_MEMORY_MB (512), M4_N1_PHASE_WAIT (1500),
 # M4_PROOF_MEMORY_MB (512), M4_GW_PORT (21420, the local end of the API's
@@ -108,7 +108,13 @@ esac
 # request or a flag as it is.
 class="${M4_RUNTIME_CLASS:-isolated-sandbox}"
 types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
-max_cpu="${M4_MAX_CPU:-16}"
+# The NodePool's CPU limit: five 4-CPU machines. N1 leaves pods that hold
+# machines (the bench pod until down, the open worker's parked pods for
+# their 15 minute idle time), and the proof then needs a machine with room
+# in each worker's zone. In run m4p-1205b, with 16, the four machines up
+# after N1 left no room for a new one in us-east-1b, and the create there
+# got no pod. 20 leaves room for one more machine.
+max_cpu="${M4_MAX_CPU:-20}"
 disk="${M4_DISK_GIB:-60}"
 ttl_h="${M4_TTL_HOURS:-4}"
 [[ "$class" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || bad "M4_RUNTIME_CLASS \"$class\" is not a RuntimeClass name"
