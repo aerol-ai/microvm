@@ -168,12 +168,17 @@ func (d *Driver) adoptGroup(ctx context.Context, h AdoptedGroup, started map[str
 	return true
 }
 
-// registerForReload registers a sandbox with no isolate: a started one
-// whose isolate did not survive, or a stopped one. It is kept, stopped,
-// and given a fresh isolate on its next request or start, like a sandbox
-// whose group the idle reaper stopped.
+// registerForReload registers a sandbox with no isolate, in the status its
+// row has: a started one whose isolate did not survive is still started,
+// and its next request loads a fresh isolate, like a sandbox whose group
+// the idle reaper stopped; a stopped one stays stopped until its start
+// loads it. A request to a stopped one is refused (ensureLoaded).
 func (d *Driver) registerForReload(sb *models.Sandbox) {
 	ref := localBundleRef(sb)
+	status := models.SandboxStatusStopped
+	if sb.Status == models.SandboxStatusStarted {
+		status = models.SandboxStatusStarted
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.byID[sb.ID] != nil {
@@ -182,7 +187,7 @@ func (d *Driver) registerForReload(sb *models.Sandbox) {
 	d.byID[sb.ID] = &sandboxRecord{
 		state: &models.SandboxRuntimeState{
 			SandboxID:    sb.ID,
-			Status:       models.SandboxStatusStopped,
+			Status:       status,
 			ModuleRef:    ref,
 			ModuleDigest: sb.ModuleDigest,
 			ModulePath:   sb.ModuleDigest,

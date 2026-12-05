@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -208,7 +210,13 @@ func TestPlacementFeedWanted(t *testing.T) {
 			t.Errorf("%s = %v, want %v", name, got, tc.want)
 		}
 	}
-	a := &Agent{cfg: config.Config{AgentSandboxAPI: true, NodeRole: config.NodeRoleIngress}}
+	// The feed goroutine starts at once and logs its first failed resync
+	// (this agent has no control plane), so it needs a logger: without one
+	// it panics when it runs before stopPlacementFeed.
+	a := &Agent{
+		cfg:    config.Config{AgentSandboxAPI: true, NodeRole: config.NodeRoleIngress},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
 	a.startPlacementFeed()
 	defer a.stopPlacementFeed()
 	if a.feed == nil {

@@ -16,6 +16,7 @@ package isolate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -55,6 +56,10 @@ type Driver struct {
 // route the unload and trigger last-member teardown). needsReload is set when
 // the idle-TTL reaper tore the group down out from under a still-registered
 // sandbox — the next Start/Invoke re-acquires a group and re-pins the bundle.
+// state.Status is the sandbox's own status, started or stopped, which only
+// Create, Start, Stop and the boot step (AdoptSandboxes) set: whether its
+// bundle is loaded is needsReload and groupKey. Reconcile reads the status, so a reap or a reload that
+// changed it would start or stop the sandbox's row with no start or stop.
 type sandboxRecord struct {
 	state       *models.SandboxRuntimeState
 	groupKey    string
@@ -130,11 +135,22 @@ func notImplemented(op string) error {
 	return fmt.Errorf("isolate runtime %s: pending plans/isolate-runtime.md Phase 2: %w", op, models.ErrRuntimeNotImplemented)
 }
 
-// Start re-affirms a running isolate, and re-pins the bundle after an idle-TTL
-// reap tore the group down. An unknown id, or one destroyed while its bundle
-// loaded, is an error wrapping runtime.ErrInstanceNotFound: a start has no
-// state to answer with, and the service reads the state of every start that
-// did not fail. (Inspect answers nil, nil for one; that is its own contract.)
+// ErrSandboxNotRunning is a request or an exec to a stopped sandbox. The
+// driver does not load or run a stopped sandbox on demand: only Start does.
+var ErrSandboxNotRunning = errors.New("sandbox is not running")
+
+// notRunning is the refusal of a request or an exec to a stopped sandbox.
+func notRunning(sandboxID string) error {
+	return fmt.Errorf("isolate: sandbox %q: %w", sandboxID, ErrSandboxNotRunning)
+}
+
+// Start re-affirms a running isolate, and loads the bundle of one that has
+// none: a stopped one, or one whose group the idle reaper tore down. It is
+// the only call that loads a stopped sandbox. An unknown id, or one
+// destroyed while its bundle loaded, is an error wrapping
+// runtime.ErrInstanceNotFound: a start has no state to answer with, and the
+// service reads the state of every start that did not fail. (Inspect
+// answers nil, nil for one; that is its own contract.)
 func (d *Driver) Start(ctx context.Context, sandboxID string) (*models.SandboxRuntimeState, error) {
 	d.mu.Lock()
 	rec := d.byID[sandboxID]
@@ -142,7 +158,7 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) (*models.SandboxRu
 	if rec == nil {
 		return nil, unknownSandbox(sandboxID)
 	}
-	if err := d.ensureLoaded(ctx, sandboxID); err != nil {
+	if err := d.loadIfUnloaded(ctx, sandboxID); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
@@ -163,8 +179,9 @@ func unknownSandbox(sandboxID string) error {
 }
 
 // Stop marks a sandbox stopped but keeps its bundle pinned so a later Start is
-// instant. The group process stays up for co-resident sandboxes; true teardown
-// is Destroy. Idle groups are reaped by RunIdleReaper.
+// instant. A stopped sandbox answers no request and no exec until Start
+// (ensureLoaded). The group process stays up for co-resident sandboxes; true
+// teardown is Destroy. Idle groups are reaped by RunIdleReaper.
 func (d *Driver) Stop(ctx context.Context, sandboxID string) error {
 	d.mu.Lock()
 	rec := d.byID[sandboxID]

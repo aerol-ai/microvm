@@ -22,7 +22,7 @@ func (d *Driver) UpdateEgressPolicy(sandboxID string, blockAll bool, allow, deny
 	defer d.mu.Unlock()
 	rec := d.byID[sandboxID]
 	if rec == nil {
-		return fmt.Errorf("isolate: unknown sandbox %q", sandboxID)
+		return unknownSandbox(sandboxID)
 	}
 	rec.egress = p
 	if rec.groupKey == "" || rec.needsReload {
