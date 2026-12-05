@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/version"
@@ -49,6 +51,56 @@ func (c *Cluster) ActiveFSMOpsVersion() int {
 		return 0
 	}
 	return c.fsm.activeFVValue()
+}
+
+// PublicInternalActiveVersionPath serves a server's active version to the
+// nodes that hold no FSM: workers and gateways (Agent.ActiveFSMOpsVersion).
+const PublicInternalActiveVersionPath = "/v1/cluster/internal/active-version"
+
+// ActiveVersionResponse is the wire shape of PublicInternalActiveVersionPath.
+type ActiveVersionResponse struct {
+	FSMOpsVersion int `json:"fsm_ops_version"`
+}
+
+// activeVersionTTL bounds how often an agent asks. The version moves only at
+// an upgrade's end; 10s of lag only delays what it turns on, and caps the
+// load at one request per agent per 10s, as for the drained set.
+const activeVersionTTL = 10 * time.Second
+
+type activeVersionCache struct {
+	mu        sync.Mutex
+	fv        int
+	fetchedAt time.Time
+	have      bool
+}
+
+// ActiveFSMOpsVersion returns the control plane's active version, cached for
+// activeVersionTTL, so a gateway or worker reads the same version a server
+// reads from its FSM. 0 until a server has answered: a node that cannot
+// read the version must not offer what the version turns on. A failed
+// refresh keeps the last answer, which is never too high: the active version
+// only moves forward.
+func (a *Agent) ActiveFSMOpsVersion() int {
+	if a == nil {
+		return 0
+	}
+	a.activeVersion.mu.Lock()
+	defer a.activeVersion.mu.Unlock()
+	if a.activeVersion.have && time.Since(a.activeVersion.fetchedAt) < activeVersionTTL {
+		return a.activeVersion.fv
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), controlPlaneRequestTimeout)
+	defer cancel()
+	var resp ActiveVersionResponse
+	if err := a.doControlPlaneJSON(ctx, http.MethodGet, PublicInternalActiveVersionPath, PublicInternalActiveVersionPath, nil, &resp); err != nil {
+		if a.logger != nil {
+			a.logger.Warn("cluster agent: active version lookup failed; using the last known one", "err", err, "fv", a.activeVersion.fv)
+		}
+		return a.activeVersion.fv
+	}
+	a.activeVersion.fv = resp.FSMOpsVersion
+	a.activeVersion.fetchedAt, a.activeVersion.have = time.Now(), true
+	return a.activeVersion.fv
 }
 
 // raftServersSupport is the cross-node write gate: the active version when

@@ -2,8 +2,11 @@ package cluster
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/version"
@@ -90,5 +93,50 @@ func TestGossipCarriesArch(t *testing.T) {
 	var meta nodeMeta
 	if len(out) > memberlist.MetaMaxSize || json.Unmarshal(out, &meta) != nil || meta.RaftAddr == "" || meta.FSMOpsVersion != fsmOpsVersion || meta.Arch != "riscv64" {
 		t.Fatalf("largest meta = %d bytes: %+v", len(out), meta)
+	}
+}
+
+// A worker or gateway reads the active version from a server
+// (PublicInternalActiveVersionPath), so it offers what the version turns on
+// exactly when a server would (a sealed env: service ConfidentialInfo). It
+// asks at most once per TTL; until a server answers, and from a server too
+// old to know the route, it reads 0, which offers nothing; a failed refresh
+// keeps the last answer.
+func TestAgentActiveFSMOpsVersion(t *testing.T) {
+	var calls atomic.Int32
+	var fail, old atomic.Bool
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != PublicInternalActiveVersionPath || r.Method != http.MethodGet || old.Load() {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		if fail.Load() {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ActiveVersionResponse{FSMOpsVersion: ConfidentialEnvFSMOpsVersion})
+	}), Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleIngress})
+
+	old.Store(true)
+	if got := agent.ActiveFSMOpsVersion(); got != 0 {
+		t.Fatalf("a server without the route: fv %d, want 0", got)
+	}
+	old.Store(false)
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 1 {
+		t.Fatalf("first read: fv %d after %d calls, want %d after 1", got, calls.Load(), ConfidentialEnvFSMOpsVersion)
+	}
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 1 {
+		t.Fatalf("within the TTL: fv %d after %d calls, want no new call", got, calls.Load())
+	}
+	agent.activeVersion.mu.Lock()
+	agent.activeVersion.fetchedAt = time.Now().Add(-2 * activeVersionTTL)
+	agent.activeVersion.mu.Unlock()
+	fail.Store(true)
+	if got := agent.ActiveFSMOpsVersion(); got != ConfidentialEnvFSMOpsVersion || calls.Load() != 2 {
+		t.Fatalf("failed refresh: fv %d after %d calls, want the last answer after a retry", got, calls.Load())
+	}
+	if (*Agent)(nil).ActiveFSMOpsVersion() != 0 || (*Cluster)(nil).ActiveFSMOpsVersion() != 0 {
+		t.Fatal("nil clients must read 0")
 	}
 }

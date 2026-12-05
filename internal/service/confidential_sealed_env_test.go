@@ -365,7 +365,21 @@ func TestClusterOffersSealedEnv(t *testing.T) {
 	if got := clusterOffers(membersOnly{Noop: c.Noop, members: c.members}); got.sealedEnvNodes != 0 || got.confidentialNodes != 3 {
 		t.Fatalf("no version: offers %+v", got)
 	}
+	// With no member that opens a sealed env, the version is not read: on
+	// a worker or gateway that read is a control-plane call.
+	plain := &runtimeOffersCluster{Noop: c.Noop, fv: cluster.ConfidentialEnvFSMOpsVersion, members: []cluster.Member{member("b", "open", false)}}
+	if got := clusterOffers(plain); got.sealedEnvNodes != 0 || plain.fvReads.Load() != 0 {
+		t.Fatalf("no sealed env member: offers %+v after %d version reads", got, plain.fvReads.Load())
+	}
 }
+
+// A server reads the active version from its FSM, and a worker or gateway
+// from a server: on Kubernetes the gateways answer GET /v1/confidential, so
+// both must read it, or a gateway would never name the env key.
+var (
+	_ activeVersionReader = (*cluster.Cluster)(nil)
+	_ activeVersionReader = (*cluster.Agent)(nil)
+)
 
 // membersOnly is a cluster client that reads the members and not the
 // active cluster version.

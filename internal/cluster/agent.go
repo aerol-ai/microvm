@@ -179,6 +179,9 @@ type DrainStateResponse struct {
 type Agent struct {
 	// drained caches the control plane's drained set (drained_nodes.go).
 	drained drainedNodesCache
+	// activeVersion caches the control plane's active cluster version
+	// (active_version.go).
+	activeVersion activeVersionCache
 	// profiles caches the egress profiles this worker's sandboxes use
 	// (egress_profiles.go): a worker holds no FSM.
 	profiles egressProfileCache

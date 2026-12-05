@@ -123,10 +123,12 @@ func (s *Service) ListRuntimes(withNodes bool) models.ListRuntimesResponse {
 // For a sealed env it adds what a client seals to: the caller's owner, as
 // the sandbox's guest will measure it, and, while some node opens a sealed
 // env, the customer's env key. The key is this node's own setting
-// (SB_CONFIDENTIAL_ENV_KEY_ARN, SB_CONFIDENTIAL_ENV_PUBLIC_KEY), which
-// every node of a deployment shares: a node without it names none, and a
-// client then has nothing to seal to. Only a public key: nothing here opens
-// a box.
+// (SB_CONFIDENTIAL_ENV_KEY_ARN, SB_CONFIDENTIAL_ENV_PUBLIC_KEY), so every
+// node that answers the API (servers, and on Kubernetes the gateways) must
+// carry the workers' key: a node without it names none, and a client then
+// has nothing to seal to; a node with another key names one no worker
+// opens, and the worker refuses the create (409 confidential_unavailable).
+// Only a public key: nothing here opens a box.
 func (s *Service) ConfidentialInfo(ctx context.Context) models.ConfidentialInfo {
 	offers := s.offers()
 	out := models.NewConfidentialInfo(offers.profiles)
@@ -246,15 +248,20 @@ func clusterOffers(c cluster.Client) fleetOffers {
 	// every server: below it a server refuses the create (Cluster
 	// confidentialRecord). So a cluster below it, or one whose version
 	// this client cannot read, offers no sealed env, and GET
-	// /v1/confidential names no env key for a create to seal to.
-	if v, ok := c.(activeVersionReader); !ok || v.ActiveFSMOpsVersion() < cluster.ConfidentialEnvFSMOpsVersion {
-		offers.sealedEnvNodes = 0
+	// /v1/confidential names no env key for a create to seal to. Read only
+	// when some member opens one: on a worker or gateway it is a
+	// control-plane call (cluster.Agent, cached).
+	if offers.sealedEnvNodes > 0 {
+		if v, ok := c.(activeVersionReader); !ok || v.ActiveFSMOpsVersion() < cluster.ConfidentialEnvFSMOpsVersion {
+			offers.sealedEnvNodes = 0
+		}
 	}
 	return offers
 }
 
 // activeVersionReader is a cluster client that reads the active cluster
-// version (cluster.Cluster ActiveFSMOpsVersion).
+// version: a server from its FSM (cluster.Cluster), a worker or gateway
+// from a server (cluster.Agent).
 type activeVersionReader interface{ ActiveFSMOpsVersion() int }
 
 // memberTakesSandboxes reports whether placement would consider m at all:
