@@ -225,19 +225,39 @@ func TestSnapshotMoveSaysNoWorkerOpensTheEnvKey(t *testing.T) {
 	stale := Member{NodeID: "wkr-stale", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-stale"}
 	dead := envKeyWorker("wkr-dead", envKeyFPA, 4)
 	dead.Alive = false
+	// A drained or denied worker with the key takes no move, so on the
+	// fleet read now it does not count either, as in the pass's view
+	// (TestSnapshotMoveEnvKeyWhyReadsTheView).
+	drain := func(t *testing.T, c *Cluster) {
+		applyOp(t, c.fsm, command{Op: opSetNodeDrainState, NodeID: "wkr-set-apart", Drained: true})
+	}
+	deny := func(_ *testing.T, c *Cluster) {
+		denied := map[string]bool{"wkr-set-apart": true}
+		c.fsm.deniedSet.Store(&denied)
+	}
 	for _, tc := range []struct {
 		name    string
 		workers []Member
 		noKey   bool
+		setUp   func(t *testing.T, c *Cluster)
 	}{
-		{"another key only", []Member{envKeyWorker("wkr-b", envKeyFPB, 16)}, true},
-		{"an older build only", []Member{envKeyWorker("wkr-old", "", 16)}, true},
-		{"a dead worker with the key", []Member{dead, envKeyWorker("wkr-b", envKeyFPB, 16)}, true},
-		{"a full worker with the key", []Member{full, envKeyWorker("wkr-b", envKeyFPB, 16)}, false},
-		{"a worker not heard from", []Member{stale, envKeyWorker("wkr-b", envKeyFPB, 16)}, false},
+		{"another key only", []Member{envKeyWorker("wkr-b", envKeyFPB, 16)}, true, nil},
+		{"an older build only", []Member{envKeyWorker("wkr-old", "", 16)}, true, nil},
+		{"a dead worker with the key", []Member{dead, envKeyWorker("wkr-b", envKeyFPB, 16)}, true, nil},
+		{"a drained worker with the key", []Member{envKeyWorker("wkr-set-apart", envKeyFPA, 16)}, true, drain},
+		{"a denied worker with the key", []Member{envKeyWorker("wkr-set-apart", envKeyFPA, 16)}, true, deny},
+		{"a full worker with the key", []Member{full, envKeyWorker("wkr-b", envKeyFPB, 16)}, false, nil},
+		{"a worker not heard from", []Member{stale, envKeyWorker("wkr-b", envKeyFPB, 16)}, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := envKeyMoveCluster(append([]Member{source}, tc.workers...)...)
+			if tc.setUp != nil {
+				// The worker takes the move until it is set apart.
+				if _, _, err := c.pickSnapshotTarget(p, source, nil); err != nil {
+					t.Fatalf("pick before it is set apart = %v", err)
+				}
+				tc.setUp(t, c)
+			}
 			_, _, err := c.pickSnapshotTarget(p, source, nil)
 			var noKey *moveNoEnvKeyError
 			if got := errors.As(err, &noKey); got != tc.noKey {
