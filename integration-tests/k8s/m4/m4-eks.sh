@@ -592,14 +592,17 @@ step_proof() {
     result FAIL proof "podmode-cluster.sh exited $rc, and nothing came out of the mask, so there is nothing to check"
     return 0
   fi
-  grep -E '^(PASS|FAIL|SKIP|NOT PROVEN) ' "$out" | sed 's/^/proof: /' >&2 || true
+  grep -E '^(PASS|FAIL|SKIP|NOT PROVEN|NOTE) ' "$out" | sed 's/^/proof: /' >&2 || true
   # One result line for each FAIL and each NOT PROVEN, so none hides
   # another; then the counts, SKIPs too. NOT PROVEN lines do not fail the
   # run. A SKIP is only ever behind a FAIL (podmode-cluster.sh's skip), so
   # a SKIP in a run that exited 0 is a FAIL here as well. So is a run with
-  # no PASS at all: whatever it printed, no check was seen to pass.
+  # no PASS at all: whatever it printed, no check was seen to pass. Each
+  # NOTE (another pod the cut-off worker's cut reached) is an INFO line, so
+  # the results say it too, not only proof.txt; it decides nothing.
   while IFS= read -r l; do result FAIL proof "${l#FAIL }"; done < <(grep '^FAIL ' "$out")
   while IFS= read -r l; do result NOT-PROVEN proof "${l#NOT PROVEN }"; done < <(grep '^NOT PROVEN ' "$out")
+  while IFS= read -r l; do result INFO proof "${l#NOTE }"; done < <(grep '^NOTE ' "$out")
   passes="$(grep -c '^PASS ' "$out" || true)"
   fails="$(grep -c '^FAIL ' "$out" || true)"
   skips="$(grep -c '^SKIP ' "$out" || true)"
