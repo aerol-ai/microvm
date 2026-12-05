@@ -441,6 +441,30 @@ func TestM4KitCostGuards(t *testing.T) {
 	}
 }
 
+// A check that FAILs makes the run exit 7 once every step asked for has
+// run: here verify, which the gate refuses (no cluster state for the
+// name), so it calls no tool at all. Only this run's FAIL lines count: a
+// later estimate, with that FAIL still in m4.txt, exits 0. A dry run
+// writes no verdict, and exits 0.
+func TestM4FailedCheckExits7(t *testing.T) {
+	root := m4Kit(t)
+	res := filepath.Join(root, "integration-tests", "k8s", ".state", "m4t-10", "m4.txt")
+	out, code, calls := m4Run(t, root, nil, "m4t-10", "verify")
+	got, _ := os.ReadFile(res)
+	if code != 7 || !strings.Contains(out, "the run fails (exit 7)") || !strings.Contains(string(got), "FAIL verify refused by the gate") {
+		t.Errorf("a refused check: exit %d (want 7)\n%s\nm4.txt:\n%s", code, out, got)
+	}
+	if calls != "" {
+		t.Errorf("a refused check called a tool:\n%s", calls)
+	}
+	if out, code, _ := m4Run(t, root, nil, "m4t-10", "estimate"); code != 0 {
+		t.Errorf("an earlier run's FAIL decided this run's exit: %d\n%s", code, out)
+	}
+	if out, code, calls := m4Run(t, root, []string{"DRY_RUN=1"}, "m4t-10", "verify"); code != 0 || calls != "" {
+		t.Errorf("a dry run: exit %d, calls %q\n%s", code, calls, out)
+	}
+}
+
 // Each setting goes into a manifest, a request or a flag as it is: a bad
 // one is refused before anything runs.
 func TestM4KitRefusesBadSettings(t *testing.T) {
@@ -517,7 +541,12 @@ func TestM4N1Stats(t *testing.T) {
 	}
 	b.WriteString("N1 pm-warm-miss 21: 950 ms\nN1 pm-warm-miss 22: -1 ms\nN1 pm-warm writes total: 220\n")
 	b.WriteString("N1 pm-warm-rounds 22 creates, 20 from the pool\nN1 pm-burst-total 10 of 10 created in 2500 ms; per create ms: min 900 p50 1200 max 2400\n")
-	b.WriteString("N1T pm-cold 1 code=201 id=sb-1 pool=none\n")
+	b.WriteString("N1T pm-cold 1 code=201 id=sb-1 pool=none t0=1764910000000 t1=1764910005491\n")
+	// pm_writes' split, and its per-pod and event lines (not counted).
+	b.WriteString("N1 pm-cold writes by aerolvm: 60 (pod creates 30, pod deletes 30)\n")
+	b.WriteString("N1 pm-cold writes by kubernetes: 240 (scheduler binds 30, other pod writes 90, events 120)\n")
+	b.WriteString("N1 pm-cold event writes by reason: default-scheduler/Scheduled=30 kubelet/Pulled=30\n")
+	b.WriteString("N1P pm-cold sb-1 created=2026-12-05T05:00:00Z scheduled=2026-12-05T05:00:01Z ready=2026-12-05T05:00:05Z node=i-1\n")
 	log := filepath.Join(t.TempDir(), "bench.log")
 	if err := os.WriteFile(log, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
@@ -536,6 +565,9 @@ func TestM4N1Stats(t *testing.T) {
 	for _, w := range []string{"pm-cold: n=30 failed=0 p50=915 p90=927 p99=930", "pm-warm: n=20 failed=0 p50=51 p90=58",
 		"pm-warm-miss: n=2 failed=1", "pm-cold writes: 300 in 30 creates (10.0 per create",
 		"pm-warm writes: 220 in 22 creates (10.0 per create", "pm-warm-rounds 22 creates, 20 from the pool",
+		"pm-cold writes by aerolvm: 60 in 30 creates (2.0 per create; pod creates 30, pod deletes 30)",
+		"pm-cold writes by kubernetes: 240 in 30 creates (8.0 per create; scheduler binds 30, other pod writes 90, events 120)",
+		"pm-cold event writes by reason: default-scheduler/Scheduled=30 kubelet/Pulled=30",
 		"pm-burst-total 10 of 10", "VERDICT ok"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("lacks %q:\n%s", w, out)
@@ -644,6 +676,76 @@ esac
 			if b := strings.TrimSpace(readLog(t, filepath.Join(out, "bodies"))); b != c.body {
 				t.Errorf("%s: body %s, want %s", c.name, b, c.body)
 			}
+		}
+		// When it was asked for and answered, in Unix ms, for the pods' and
+		// machines' own times.
+		if !regexp.MustCompile(`(?m)^N1T \S+ \d+ code=\d+ id=\S+ pool=\S+ t0=\d{13} t1=\d{13}`).Match(got) {
+			t.Errorf("%s: no t0 and t1 on the N1T line:\n%s", c.name, got)
+		}
+	}
+}
+
+// bench.sh pm_writes, on a watch's events: AerolVM's own writes (each pod
+// it made, each pod whose delete it asked for, once) apart from
+// Kubernetes' (the scheduler's binding of a pod made in the phase, the
+// rest of the pod writes, every event); a pod that was there before the
+// phase is no bind of it. Each new pod's times (N1P), and each unusual
+// event once, with its count (N1E). A BOOKMARK and a line cut short by the
+// watch's end are no write.
+func TestM4BenchPodModeWrites(t *testing.T) {
+	needTools(t, "jq")
+	dir := t.TempDir()
+	pods := strings.Join([]string{
+		`{"type":"ADDED","object":{"metadata":{"name":"sb-1","uid":"u1","creationTimestamp":"2026-12-05T05:00:00Z"},"spec":{},"status":{"phase":"Pending"}}}`,
+		`{"type":"MODIFIED","object":{"metadata":{"name":"sb-1","uid":"u1","creationTimestamp":"2026-12-05T05:00:00Z"},"spec":{"nodeName":"i-1"},"status":{"conditions":[{"type":"PodScheduled","status":"True","lastTransitionTime":"2026-12-05T05:00:40Z"}]}}}`,
+		`{"type":"MODIFIED","object":{"metadata":{"name":"sb-1","uid":"u1","creationTimestamp":"2026-12-05T05:00:00Z"},"spec":{"nodeName":"i-1"},"status":{"conditions":[{"type":"PodScheduled","status":"True","lastTransitionTime":"2026-12-05T05:00:40Z"},{"type":"Ready","status":"True","lastTransitionTime":"2026-12-05T05:00:46Z"}]}}}`,
+		`{"type":"MODIFIED","object":{"metadata":{"name":"sb-1","uid":"u1","creationTimestamp":"2026-12-05T05:00:00Z","deletionTimestamp":"2026-12-05T05:01:00Z"},"spec":{"nodeName":"i-1"},"status":{}}}`,
+		`{"type":"DELETED","object":{"metadata":{"name":"sb-1","uid":"u1","creationTimestamp":"2026-12-05T05:00:00Z","deletionTimestamp":"2026-12-05T05:01:00Z"},"spec":{"nodeName":"i-1"},"status":{}}}`,
+		`{"type":"MODIFIED","object":{"metadata":{"name":"old","uid":"u0","creationTimestamp":"2026-12-05T04:00:00Z"},"spec":{"nodeName":"i-0"},"status":{}}}`,
+		`{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"9"}}}`,
+		`{"type":"MODIF`,
+	}, "\n")
+	events := strings.Join([]string{
+		`{"type":"ADDED","object":{"metadata":{"uid":"e1"},"reason":"FailedScheduling","source":{"component":"default-scheduler"},"involvedObject":{"name":"sb-1"},"eventTime":"2026-12-05T05:00:01.000000Z","message":"0/4 nodes are available:\n insufficient cpu"}}`,
+		`{"type":"ADDED","object":{"metadata":{"uid":"e2"},"reason":"Nominated","reportingComponent":"karpenter","involvedObject":{"name":"sb-1"},"firstTimestamp":"2026-12-05T05:00:02Z","lastTimestamp":"2026-12-05T05:00:02Z","count":1,"message":"Pod should schedule on: nodeclaim/aerolvm-x"}}`,
+		`{"type":"ADDED","object":{"metadata":{"uid":"e3"},"reason":"Scheduled","source":{"component":"default-scheduler"},"involvedObject":{"name":"sb-1"},"message":"ok"}}`,
+		`{"type":"MODIFIED","object":{"metadata":{"uid":"e1"},"reason":"FailedScheduling","source":{"component":"default-scheduler"},"involvedObject":{"name":"sb-1"},"eventTime":"2026-12-05T05:00:01.000000Z","series":{"count":3,"lastObservedTime":"2026-12-05T05:00:30Z"},"message":"0/4 nodes are available"}}`,
+	}, "\n")
+	pf, ef := filepath.Join(dir, "pods"), filepath.Join(dir, "events")
+	if err := os.WriteFile(pf, []byte(pods+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ef, []byte(events+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hp := filepath.Join(dir, "harness.sh")
+	if err := os.WriteFile(hp, []byte("phase=pm-burst\n"+shellFunc(t, "n1/bench.sh", "pm_writes")+`pm_writes "$1" "$2"`+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := `N1 pm-burst writes pods: 6
+N1 pm-burst writes events: 4
+N1 pm-burst writes total: 10
+N1 pm-burst writes by aerolvm: 2 (pod creates 1, pod deletes 1)
+N1 pm-burst writes by kubernetes: 8 (scheduler binds 1, other pod writes 3, events 4)
+N1P pm-burst sb-1 created=2026-12-05T05:00:00Z scheduled=2026-12-05T05:00:40Z ready=2026-12-05T05:00:46Z node=i-1
+N1 pm-burst event writes by reason: default-scheduler/FailedScheduling=2 default-scheduler/Scheduled=1 karpenter/Nominated=1
+N1E pm-burst FailedScheduling sb-1 first=2026-12-05T05:00:01.000000Z last=2026-12-05T05:00:30Z count=3 0/4 nodes are available
+N1E pm-burst Nominated sb-1 first=2026-12-05T05:00:02Z last=2026-12-05T05:00:02Z count=1 Pod should schedule on: nodeclaim/aerolvm-x
+`
+	for _, c := range []struct{ name, pods, events, want string }{
+		{"a burst", pf, ef, want},
+		// A watch that never started (no file): nothing counted, no error.
+		{"no watch", filepath.Join(dir, "none"), filepath.Join(dir, "none"), `N1 pm-burst writes pods: 0
+N1 pm-burst writes events: 0
+N1 pm-burst writes total: 0
+N1 pm-burst writes by aerolvm: 0 (pod creates 0, pod deletes 0)
+N1 pm-burst writes by kubernetes: 0 (scheduler binds 0, other pod writes 0, events 0)
+N1 pm-burst event writes by reason: none
+`},
+	} {
+		out, err := exec.Command("bash", hp, c.pods, c.events).CombinedOutput()
+		if err != nil || string(out) != c.want {
+			t.Errorf("%s: %v\n%s\nwant:\n%s", c.name, err, out, c.want)
 		}
 	}
 }

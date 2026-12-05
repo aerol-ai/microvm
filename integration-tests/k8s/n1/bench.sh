@@ -25,7 +25,10 @@
 #   pm-burst  n creates at once, warm-pool shaped; the total and p50.
 #   pm-exec   one command's round trip in one sandbox, n times.
 # Each create prints "N1 <label> <i>: <ms> ms" (-1 when it failed) and an
-# "N1T" line with the code, id and Server-Timing header.
+# "N1T" line with the code, id, when it was asked for and answered (t0, t1,
+# Unix ms) and the Server-Timing header. pm-cold, pm-warm and pm-burst also
+# split the phase's writes into AerolVM's own and Kubernetes' (pm_writes),
+# and print each new pod's times (N1P) and each unusual event (N1E).
 set -uo pipefail
 phase="$1"; n="${2:-10}"; image="${3:-alpine:3.20}"
 now() { date +%s%3N; }
@@ -55,6 +58,66 @@ watch_stop() {
   local total=0 f c
   for f in /tmp/w.*; do c=$(wc -l < "$f"); total=$((total + c)); echo "N1 $phase writes ${f#/tmp/w.}: $c"; done
   echo "N1 $phase writes total: $total"
+}
+
+# The pm-* phases' watch: as watch_start and watch_stop (the same counts,
+# from the same watch events), but each event is kept whole, so
+# pm_writes can say whose writes they were. Through the API's own watch
+# (kubectl get --raw), one JSON event a line, in WATCH_NS (the sandbox
+# namespace), from the moment it starts.
+pm_watch_start() {
+  rm -f /tmp/pw.*
+  local r rv
+  for r in pods events; do
+    rv="$(kubectl get --raw "/api/v1/namespaces/$WATCH_NS/$r?limit=1" | jq -r '.metadata.resourceVersion')"
+    kubectl get --raw "/api/v1/namespaces/$WATCH_NS/$r?watch=true&resourceVersion=$rv" > "/tmp/pw.$r" 2>/dev/null &
+  done
+  sleep 3
+}
+pm_watch_stop() {
+  sleep 3
+  # shellcheck disable=SC2046 # the watches' PIDs, one a word
+  kill $(jobs -p) 2>/dev/null; wait 2>/dev/null
+  pm_writes /tmp/pw.pods /tmp/pw.events
+}
+# pm_writes <pod events> <event events>: one write is one watch event
+# (ADDED, MODIFIED or DELETED). AerolVM's own are each pod it made (ADDED)
+# and each pod whose delete it asked for (a deletionTimestamp, once a
+# pod); its driver makes no other write (kubepod Client: CreatePod,
+# DeletePod). The rest are Kubernetes': the scheduler binding each pod to
+# a machine, the kubelets' status updates, the API server's final removal,
+# and every event (AerolVM writes none). Then, per pod made in the phase,
+# when it was made, scheduled and ready, and on which machine (N1P); and
+# each event that is not a pod's usual path, such as FailedScheduling or
+# Nominated (N1E, 40 at most).
+pm_writes() {
+  local pods events
+  pods="$(jq -c -R 'fromjson? | select(.type == "ADDED" or .type == "MODIFIED" or .type == "DELETED")' "$1" 2>/dev/null)"
+  events="$(jq -c -R 'fromjson? | select(.type == "ADDED" or .type == "MODIFIED" or .type == "DELETED")' "$2" 2>/dev/null)"
+  printf '%s\n' "$pods" | jq -s -r --arg ph "$phase" --argjson ne "$(printf '%s\n' "$events" | jq -s length)" '
+    (map(select(.type == "ADDED")) | length) as $c
+    | (map(select(.object.metadata.deletionTimestamp)) | map(.object.metadata.uid) | unique | length) as $d
+    | (group_by(.object.metadata.uid) | map(select((.[0].object.spec.nodeName | not) and any(.[]; .object.spec.nodeName))) | length) as $b
+    | "N1 \($ph) writes pods: \(length)",
+      "N1 \($ph) writes events: \($ne)",
+      "N1 \($ph) writes total: \(length + $ne)",
+      "N1 \($ph) writes by aerolvm: \($c + $d) (pod creates \($c), pod deletes \($d))",
+      "N1 \($ph) writes by kubernetes: \(length - $c - $d + $ne) (scheduler binds \($b), other pod writes \(length - $c - $d - $b), events \($ne))",
+      (group_by(.object.metadata.uid)[]
+        | select(any(.[]; .type == "ADDED"))
+        | map(.object) as $o
+        | ([$o[].status.conditions // [] | .[] | select(.type == "PodScheduled" and .status == "True") | .lastTransitionTime] | first // "-") as $s
+        | ([$o[].status.conditions // [] | .[] | select(.type == "Ready" and .status == "True") | .lastTransitionTime] | first // "-") as $r
+        | "N1P \($ph) \($o[0].metadata.name) created=\($o[0].metadata.creationTimestamp) scheduled=\($s) ready=\($r) node=\([$o[].spec.nodeName // empty] | first // "-")")'
+  printf '%s\n' "$events" | jq -s -r --arg ph "$phase" '
+    map(.object) as $e
+    | "N1 \($ph) event writes by reason: " + ($e | group_by((.reportingComponent // .source.component // "-") + "/" + (.reason // "-"))
+        | map("\(.[0].reportingComponent // .[0].source.component // "-")/\(.[0].reason // "-")=\(length)") | join(" ")
+        | if . == "" then "none" else . end),
+      ($e | group_by(.metadata.uid) | map(last)
+        | map(select(.reason | IN("Scheduled", "Pulling", "Pulled", "Created", "Started", "Killing") | not))
+        | limit(40; .[])
+        | "N1E \($ph) \(.reason) \(.involvedObject.name) first=\(.firstTimestamp // .eventTime // "-") last=\(.lastTimestamp // .series.lastObservedTime // "-") count=\(.count // .series.count // 1) \((.message // "") | gsub("\n"; " ") | .[0:160])")'
 }
 
 sandbox_yaml() {
@@ -129,7 +192,9 @@ pm_one() {
   [[ "$label" == pm-warm && "$pm_last" != hit ]] && label=pm-warm-miss
   [[ -n "$pm_id" && ( "$code" == 200 || "$code" == 201 ) ]] && ms=$(( t1 - t0 ))
   echo "N1 $label $i: $ms ms"
-  echo "N1T $label $i code=$code id=${pm_id:-none} pool=$pm_last $st"
+  # t0 and t1: when it was asked for and answered (Unix ms), to set beside
+  # the pods' and NodeClaims' own times (pm_watch_stop, m4-eks.sh).
+  echo "N1T $label $i code=$code id=${pm_id:-none} pool=$pm_last t0=$t0 t1=$t1 $st"
   if [[ -z "${4:-}" && -n "$pm_id" ]]; then av "/v1/sandboxes/$pm_id" -X DELETE >/dev/null 2>&1; fi
   return 0
 }
@@ -251,9 +316,9 @@ case "$phase" in
     cold="$(pm_body "${PM_COLD_CPU:-1}" "${PM_MEMORY_MB:-512}" '["sleep","infinity"]')"
     # One untimed create first, so the image is on a machine already.
     pm_one pm-cold-prime 0 "$cold" >/dev/null
-    watch_start pods events
+    pm_watch_start
     for i in $(seq 1 "$n"); do pm_one pm-cold "$i" "$cold"; done
-    watch_stop ;;
+    pm_watch_stop ;;
   pm-warm)
     warm="$(pm_body 0.25 256)"
     # Untimed: a miss, which teaches the pool this image, runtime and size.
@@ -261,7 +326,7 @@ case "$phase" in
     pm_one pm-warm-teach 0 "$warm" >/dev/null
     sleep "${PM_REFILL_WAIT:-60}"
     # Refills are counted too: each claimed pod is replaced by a new one.
-    watch_start pods events
+    pm_watch_start
     hits=0; i=0
     while (( hits < n && i < 3 * n )); do
       i=$((i + 1))
@@ -269,21 +334,27 @@ case "$phase" in
       if [[ "$pm_last" == hit ]]; then hits=$((hits + 1)); sleep "${PM_HIT_PAUSE:-5}"
       else sleep "${PM_MISS_PAUSE:-30}"; fi
     done
-    watch_stop
+    pm_watch_stop
     echo "N1 pm-warm-rounds $i creates, $hits from the pool" ;;
   pm-burst)
     warm="$(pm_body 0.25 256)"
     sleep "${PM_REFILL_WAIT:-60}"
+    # Watched too: when each pod was scheduled and ready, and what it waited
+    # for (a new machine, its image), beside each create's own t0 and t1.
+    pm_watch_start
     t0=$(now)
-    for i in $(seq 1 "$n"); do pm_one pm-burst "$i" "$warm" keep & done > /tmp/pm-burst.txt
-    wait
+    # Only the creates are waited for here: the watch runs on.
+    pids=()
+    for i in $(seq 1 "$n"); do pm_one pm-burst "$i" "$warm" keep & pids+=($!); done > /tmp/pm-burst.txt
+    wait "${pids[@]}"
     t1=$(now)
     cat /tmp/pm-burst.txt
     sed -n 's/^N1 pm-burst [0-9]*: \(-\{0,1\}[0-9]*\) ms$/\1/p' /tmp/pm-burst.txt | sort -n |
       awk -v n="$n" -v tot=$(( t1 - t0 )) '$1 >= 0 {a[++k]=$1} END {print "N1 pm-burst-total " k " of " n " created in " tot " ms; per create ms: min " a[1] " p50 " a[int(k/2)+1] " max " a[k]}'
     sed -n 's/^N1T pm-burst [0-9]* code=[0-9]* id=\([^ ]*\) .*/\1/p' /tmp/pm-burst.txt | while read -r id; do
       [[ "$id" == none ]] || av "/v1/sandboxes/$id" -X DELETE >/dev/null 2>&1
-    done ;;
+    done
+    pm_watch_stop ;;
   pm-exec)
     pm_one pm-exec-sandbox 0 "$(pm_body 0.25 256)" keep >/dev/null
     id="$pm_id"

@@ -1715,10 +1715,10 @@ cluster-wide rights (its issue #1440).
 | | Default install | Pod mode |
 |---|---|---|
 | Privileged pods | One container (`runtime`) after M1 | **None** |
-| Cold create | 232 ms p50 (gVisor, EKS) | About agent-sandbox's: 1–4 s, depending on the RuntimeClass |
-| Warm create | 19 ms | Env push plus start: 77 ms p50 on kind through the API, the claim itself about 7 ms (M4 PR 9; cold 2,131 ms p50 on the same kind) |
+| Cold create | 232 ms p50 (gVisor, EKS) | 5,491 ms p50 on EKS Auto Mode, `isolated-sandbox` (live, below). The plan's guess was 1–4 s |
+| Warm create | 19 ms | 33 ms p50 on EKS through the API (live, below). On kind: 77 ms p50, the claim itself about 7 ms (M4 PR 9; cold 2,131 ms p50 on the same kind) |
 | Sandboxes per machine | 1,000 (m7i.4xlarge) | The pod limit, or 5 per vCPU on Nitro |
-| Kubernetes writes per sandbox | 0 | 2 cold, 0 warm |
+| Kubernetes writes per sandbox | 0 | AerolVM's own: 2 cold (the pod's create and its delete), 0 warm on the create path. Live, all writers: 20.3 per cold create (below) |
 | Snapshots, moves with memory | Yes | No |
 | Egress by hostname, audit, sealed env, SSO, SDKs, facades | Yes | Yes |
 
@@ -1732,6 +1732,45 @@ processes. The new owner recreates only after Kubernetes confirms the old
 pod is gone, or after the lease has lapsed plus a grace period. So two
 copies never run at once, even with the old node unreachable, and the new
 pod never clashes with a surviving one of the same name.
+
+**Live numbers: run m4p-1205b, 2026-12-05.** EKS Auto Mode, sandboxes on
+`isolated-sandbox`, m6i.xlarge machines, from main `f7a102abf`
+(`integration-tests/k8s/m4/m4-eks.sh`). It cost $1.11, and nothing of it
+was left in AWS. N1 ran from a pod in the cluster, with one worker open:
+
+| N1, pod mode | p50 | p90 | p99 |
+|---|---|---|---|
+| Cold create (1 CPU, 512 MB, skips the warm pool), 30 | 5,491 ms | 5,529 ms | 6,467 ms |
+| Warm create (0.25 CPU, 256 MB), 30 of 30 from the pool | 33 ms | 39 ms | 43 ms |
+| Burst: 10 creates at once, all made in 46.5 s | 39,118 ms | 46,470 ms | 46,511 ms |
+| Exec round trip, 20 | 10 ms | 11 ms | 45 ms |
+
+- Kubernetes writes, counted as watch events on the sandbox namespace's
+  pods and events: 609 for 30 cold creates (20.3 each: 12.3 pod writes,
+  8.0 events), and 602 for 30 warm creates (20.1 each). These count every
+  writer. AerolVM's own are 2 per cold create: the driver's only writes are
+  the pod's create and its delete. A warm create makes no write: the claim
+  writes nothing, and the refill that replaces the pod and the delete at
+  the end are off the create path. The rest are the scheduler's binding,
+  the kubelet's status updates, the final removal and the events. The run
+  did not record who made each write; the kit now does (`pm_writes` in
+  `n1/bench.sh`).
+- The burst: 2 creates came from the warm pool (59 and 84 ms), 2 were cold
+  (about 6 s), and 6 took 39 to 46 s, all of it in the worker's wait for
+  its pod. The 6 most likely waited for a new machine: the run made one
+  during N1, and Auto Mode removed it once it was empty. The run kept no
+  pod or machine times to prove it; the kit now keeps them.
+
+Proven on EKS: pod mode's walls (`aerolvm k8s verify`, twice), a gateway per
+worker, a sandbox that cannot reach another worker's gateway, failover
+behind the fence (the new pod made only once the old one was gone, 62 s
+after its worker went), a lost worker's unfenced sandbox swept, and drain.
+Not proven: a sandbox in the second zone (the create had no answer in
+240 s; most likely there was no room for a machine under the NodePool's
+16-CPU limit), the fenced pod ending by its own lease (one failed read was
+taken as "gone"), and a cut-off worker kept (EKS keeps flows that were
+open before a network policy, so the worker was never cut off). The kit's
+README lists what it now records for each.
 
 ### 6.5 Tests
 
