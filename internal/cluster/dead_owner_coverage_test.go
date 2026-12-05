@@ -61,7 +61,9 @@ func TestEvictDeadOwnerNoTargetAndReconcileEdges(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	c, cleanup := newTestCluster(t, "ldr-evict", true, nil)
+	c, cleanup := newTestClusterWithCfg(t, "ldr-evict", true, nil, func(cfg *config.Config) {
+		cfg.ClusterDeadOwnerGrace = time.Millisecond
+	})
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
 
@@ -84,7 +86,6 @@ func TestEvictDeadOwnerNoTargetAndReconcileEdges(t *testing.T) {
 		{NodeID: "", Alive: false},
 		{NodeID: "ghost", Alive: true, Role: config.NodeRoleServer, APIURL: "http://g"},
 	})
-	c.cfg.ClusterDeadOwnerGrace = time.Millisecond
 	c.reconcileDeadOwners(context.Background())
 }
 
@@ -177,8 +178,8 @@ func TestEvictDeadOwnerReassignFailAndRemoveServerFail(t *testing.T) {
 	// Follower RemoveServer fails (not leader).
 	follower.removeDeadOwnerServer(leader.nodeID)
 
-	// Default grace (<=0) branch + markDead from raft config for missing gossip peers.
-	leader.cfg.ClusterDeadOwnerGrace = 0
+	// Default grace (<=0) branch: the harness config sets no grace. Plus
+	// markDead from raft config for missing gossip peers.
 	leader.deadOwners.markDead("absent-voter", time.Now().Add(-time.Hour))
 	leader.gossip.memberIndex.replace([]Member{
 		{NodeID: leader.nodeID, Alive: true, Role: config.NodeRoleServer, APIURL: leader.apiURL},

@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -25,20 +24,17 @@ import (
 // run prints the plan, the cost and every call and makes none; up refuses
 // past the cost ceiling; a bad setting runs nothing. No AWS, no network.
 
-// bash4 is a bash of version 4 or newer (m4-eks.sh needs one), or a skip.
+// bash4 is a bash of version 4 or newer (m1-eks.sh and m4-eks.sh need
+// one), or a skip.
 func bash4(t *testing.T) string {
 	t.Helper()
 	for _, b := range []string{"bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash"} {
-		p, err := exec.LookPath(b)
-		if err != nil {
-			continue
-		}
-		out, err := exec.Command(p, "-c", `echo "${BASH_VERSINFO[0]}"`).Output()
-		if v, _ := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && v >= 4 {
+		if bashMajor(b) >= 4 {
+			p, _ := exec.LookPath(b)
 			return p
 		}
 	}
-	t.Skip("m4-eks.sh needs bash 4 or newer")
+	t.Skip("the M1 and M4 kits need bash 4 or newer")
 	return ""
 }
 

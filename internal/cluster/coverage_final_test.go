@@ -151,10 +151,9 @@ func TestHandleMemberJoinSkipsConfiguredNonVoterWithSameAddr(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	leader, cleanupLeader := newTestCluster(t, "ldr-nv-join", true, nil)
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-nv-join", true, nil, maxAutoVoters(1))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	leader.cfg.ClusterMaxAutoVoters = 1
 
 	follower, cleanupFollower := newTestCluster(t, "fol-nv-join", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()

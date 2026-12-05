@@ -336,7 +336,14 @@ func TestEvictDeadOwnerOrphansASandboxWhoseRecreateWasTurnedOff(t *testing.T) {
 // member index; the loop would otherwise rewrite the index from memberlist.
 func newEvictFenceCluster(t *testing.T, nodeID string) (*Cluster, func()) {
 	t.Helper()
-	c, cleanup := newTestCluster(t, nodeID, true, nil)
+	return newEvictFenceClusterCfg(t, nodeID, nil)
+}
+
+// newEvictFenceClusterCfg is newEvictFenceCluster with mutate applied to the
+// config before New (newTestClusterWithCfg).
+func newEvictFenceClusterCfg(t *testing.T, nodeID string, mutate func(*config.Config)) (*Cluster, func()) {
+	t.Helper()
+	c, cleanup := newTestClusterWithCfg(t, nodeID, true, nil, mutate)
 	waitForLeader(t, c, 10*time.Second)
 	stopGossipRefresh(t, c)
 	seedSelfFailoverCapacity(c)
@@ -530,14 +537,16 @@ func TestEvictDeadOwnerStopsWhenTheNodeRejoins(t *testing.T) {
 
 // newTestClusterWithCfg is newTestCluster but with a hook to mutate the
 // generated config before it's handed to New. Used by tests that need to
-// shorten time-based knobs.
+// shorten time-based knobs. It must run before New: the started cluster's
+// loops read c.cfg with no lock (guardClusterConfig).
 func newTestClusterWithCfg(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string, mutate func(*config.Config)) (*Cluster, func()) {
 	t.Helper()
-	c, cleanup := newTestCluster(t, nodeID, bootstrap, gossipPeers)
+	apiURL := fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t))
+	cfg := testClusterConfig(t, nodeID, bootstrap, gossipPeers, apiURL, t.TempDir())
 	if mutate != nil {
-		mutate(&c.cfg)
+		mutate(&cfg)
 	}
-	return c, cleanup
+	return newTestClusterFromConfig(t, cfg)
 }
 
 func seedSelfFailoverCapacity(c *Cluster) {

@@ -167,7 +167,11 @@ func startM1Before(t *testing.T, old string, steps []string, env ...string) m1Ru
 	t.Cleanup(func() { out.Close() })
 	// From a file: on_exit's teardown runs it again ($0, step teardown).
 	harness := writeHarness(t, dir, "m1-eks.sh", m1Harness(t))
-	cmd := exec.Command("bash", append([]string{harness}, steps...)...)
+	// A bash the kit runs under. m1-eks.sh refuses one older than 4 before
+	// anything else (TestKitsRefuseBashOlderThan4); the harness is the part
+	// after that guard, so on macOS's /bin/bash (3.2) it would test a run
+	// that cannot happen. Its stubs use BASHPID (bash 4) too.
+	cmd := exec.Command(bash4(t), append([]string{harness}, steps...)...)
 	var clean []string
 	for _, e := range cleanEnviron() {
 		if !strings.HasPrefix(e, "M1_") {

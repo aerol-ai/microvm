@@ -52,17 +52,34 @@ func TestVoterAutoJoinAndDeadOwnerUnitBranches(t *testing.T) {
 
 }
 
+// promoteToVoter waits for follower in leader's raft configuration and makes
+// it a voter by hand. The two tests below start the leader with the voter cap
+// at 1, which auto-join reads, so the follower first comes in as a non-voter.
+// The cap is set before New because the leader's loops read its config with
+// no lock (guardClusterConfig).
+func promoteToVoter(t *testing.T, leader, follower *Cluster) {
+	t.Helper()
+	var addr string
+	waitFor(t, 20*time.Second, "the follower in the raft configuration", func() bool {
+		srv, ok := leader.configuredServer(follower.nodeID)
+		addr = string(srv.Address)
+		return ok
+	})
+	leader.addMemberAsVoter(follower.nodeID, addr)
+	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+}
+
 func TestVoterAutoJoinAddrChangeAndAddErrors(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	leader, cleanupLeader := newTestCluster(t, "ldr-vaj", true, nil)
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-vaj", true, nil, maxAutoVoters(1))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
 	follower, cleanupFollower := newTestCluster(t, "fol-vaj", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	promoteToVoter(t, leader, follower)
 
 	// Already configured voter with same addr → early return.
 	leader.handleMemberJoin(follower.nodeID)
@@ -82,7 +99,6 @@ func TestVoterAutoJoinAddrChangeAndAddErrors(t *testing.T) {
 	leader.addMemberAsNonvoter("ghost-non", "127.0.0.1:1")
 
 	// Cap reached with unreadable config is true; with real raft count works.
-	leader.cfg.ClusterMaxAutoVoters = 1
 	if !leader.voterCapReached() {
 		t.Fatal("voter cap should be reached with max=1 and existing voter")
 	}
@@ -92,13 +108,13 @@ func TestVoterAutoJoinReAddVoterAndNonvoterPaths(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
-	leader, cleanupLeader := newTestCluster(t, "ldr-vaj2", true, nil)
+	leader, cleanupLeader := newTestClusterWithCfg(t, "ldr-vaj2", true, nil, maxAutoVoters(1))
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
 	follower, cleanupFollower := newTestCluster(t, "fol-vaj2", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	promoteToVoter(t, leader, follower)
 
 	leader.gossip.memberIndex.upsert(Member{
 		NodeID: follower.nodeID, Alive: true, Role: config.NodeRoleServer,
@@ -106,7 +122,6 @@ func TestVoterAutoJoinReAddVoterAndNonvoterPaths(t *testing.T) {
 	})
 	leader.handleMemberJoin(follower.nodeID)
 
-	leader.cfg.ClusterMaxAutoVoters = 1
 	leader.addMemberAsNonvoter(follower.nodeID, "127.0.0.1:2")
 	leader.gossip.memberIndex.upsert(Member{
 		NodeID: follower.nodeID, Alive: true, Role: config.NodeRoleServer,
