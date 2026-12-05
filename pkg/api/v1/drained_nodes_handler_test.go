@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -91,11 +92,15 @@ func TestClusterInternalActiveVersion(t *testing.T) {
 	}
 	t.Run("no cluster", func(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		h := &handlers{deps: Deps{Service: service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil), Logger: logger}}
+		svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+		// service.New attaches a single-node stand-in; with it the handler
+		// would answer from its other branch.
+		svc.ClearClusterForTest()
+		h := &handlers{deps: Deps{Service: svc, Logger: logger}}
 		rr := httptest.NewRecorder()
 		h.clusterInternalActiveVersion(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalActiveVersionPath, nil))
-		if rr.Code != http.StatusServiceUnavailable {
-			t.Fatalf("status = %d, want 503", rr.Code)
+		if rr.Code != http.StatusServiceUnavailable || !strings.Contains(rr.Body.String(), "not enabled on this node") {
+			t.Fatalf("status = %d (%s), want 503: not enabled", rr.Code, rr.Body.String())
 		}
 	})
 }

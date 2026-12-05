@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -343,6 +344,54 @@ func TestResolver(t *testing.T) {
 	}
 	if !found {
 		t.Error("the switch leaves the initramfs's resolv.conf")
+	}
+}
+
+// sysctl writes the value to /proc/sys/<name>, opened to write without
+// O_CREATE (a sysctl the kernel lacks stays ENOENT), then reads it back.
+// Each step's failure comes back, the missing sysctl as fs.ErrNotExist.
+func TestSysctl(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "hotplug")
+	mustWriteFile(t, file, "/sbin/hotplug\n")
+	var opened string
+	var flags int
+	open := func(name string, flag int, perm os.FileMode) (*os.File, error) {
+		opened, flags = name, flag
+		return os.OpenFile(file, flag, perm)
+	}
+	swap(t, &sysOpenFile, open)
+	swap(t, &sysReadFile, func(name string) ([]byte, error) {
+		if name != "/proc/sys/kernel/hotplug" {
+			t.Errorf("read back %s", name)
+		}
+		return os.ReadFile(file)
+	})
+	got, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n")
+	if err != nil || got != "\n" || opened != "/proc/sys/kernel/hotplug" || flags&os.O_CREATE != 0 || flags&os.O_WRONLY == 0 {
+		t.Fatalf("sysctl = %q, %v; opened %s with %#x", got, err, opened, flags)
+	}
+
+	swap(t, &sysOpenFile, func(string, int, os.FileMode) (*os.File, error) { return nil, syscall.ENOENT })
+	if _, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a sysctl the kernel lacks = %v, want fs.ErrNotExist", err)
+	}
+	// A file open to read only: the write fails.
+	swap(t, &sysOpenFile, func(string, int, os.FileMode) (*os.File, error) { return os.Open(file) })
+	if _, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n"); err == nil || !strings.Contains(err.Error(), "write /proc/sys/kernel/hotplug") {
+		t.Fatalf("a failed write = %v", err)
+	}
+	swap(t, &sysOpenFile, open)
+	swap(t, &sysReadFile, func(string) ([]byte, error) { return nil, syscall.EIO })
+	if _, err := (&linuxSystem{}).sysctl("kernel/hotplug", "\n"); err == nil || !strings.Contains(err.Error(), "read /proc/sys/kernel/hotplug back") {
+		t.Fatalf("a failed read back = %v", err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

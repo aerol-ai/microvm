@@ -11,7 +11,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
+	"unsafe"
 )
 
 // The disk key from KMS (plans/security-gaps-m1-m4.md §5.2 points 3 and 4;
@@ -62,6 +64,55 @@ func newReleaseKey() (*rsa.PrivateKey, []byte, error) {
 		return nil, nil, err
 	}
 	return key, spki, nil
+}
+
+// wipeKey zeroes key, the guest's own (newReleaseKey), once DISK has made
+// its last KMS call: the numbers in its fields, and those in the copy
+// crypto/rsa keeps inside it for its own math, which no exported field
+// reaches, so a reflection walk does (wipeNumbers). The key is useless
+// after. Go may still hold copies it made while the key was in use (a
+// decryption's temporaries, freed but not cleared). What keeps the
+// sandbox's code from those is that none of it runs before the hand-off,
+// and no kernel helper runs at all (start, noHelpers); this only leaves
+// less behind.
+func wipeKey(key *rsa.PrivateKey) {
+	if key == nil {
+		return
+	}
+	wipeNumbers(reflect.ValueOf(key), map[uintptr]bool{})
+}
+
+// wipeNumbers zeroes every slice of unsigned integers reachable from v, to
+// its capacity: a big.Int's words, a bigmod.Nat's limbs, a byte slice.
+// Fields reflection may only read (unexported ones) are written through
+// their address.
+func wipeNumbers(v reflect.Value, seen map[uintptr]bool) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if v.IsNil() || seen[v.Pointer()] {
+			return
+		}
+		seen[v.Pointer()] = true
+		wipeNumbers(v.Elem(), seen)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			f := v.Field(i)
+			wipeNumbers(reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem(), seen)
+		}
+	case reflect.Slice:
+		switch v.Type().Elem().Kind() {
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			v.Slice(0, v.Cap()).Clear()
+			return
+		}
+		for i := range v.Len() {
+			wipeNumbers(v.Index(i), seen)
+		}
+	case reflect.Array:
+		for i := range v.Len() {
+			wipeNumbers(v.Index(i), seen)
+		}
+	}
 }
 
 // attestDocument asks the NSM for a document on nonce with pub and returns

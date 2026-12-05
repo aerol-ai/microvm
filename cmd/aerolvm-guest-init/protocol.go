@@ -67,6 +67,10 @@ type system interface {
 	pid() int
 	// mount mounts /proc, /sys and /dev, and opens the console.
 	mount() error
+	// sysctl writes value to /proc/sys/<name> and returns what reading
+	// the file back gives. A name the kernel has no sysctl for is an
+	// error that is fs.ErrNotExist.
+	sysctl(name, value string) (string, error)
 	// console is where the init logs: the kernel's console once mounted.
 	console() io.Writer
 	// release is the running kernel's release (`uname -r`).
@@ -121,6 +125,11 @@ func run(s system, attempts int) error {
 	}
 	if err := s.mount(); err != nil {
 		return fmt.Errorf("mount: %w", err)
+	}
+	// First, before BOOT measures anything and long before any KMS call:
+	// no kernel helper runs a program in this guest (boot.go).
+	if err := noHelpers(s); err != nil {
+		return fmt.Errorf("the kernel's helpers: %w", err)
 	}
 	log := s.console()
 	hello := fmt.Sprintf("AEROLVM-GUEST-INIT %d %s", protocolVersion, s.release())
@@ -298,6 +307,11 @@ func (g *guest) disk(arg string) string {
 	}
 	g.measured = false // one try: a failure ends the boot
 	agent, wrapped, env, err := buildDisk(g.sys, g.cfg, g.measure, sealed)
+	// DISK made the guest's last KMS call, so its key has nothing left to
+	// open. Wiped here, whatever DISK's outcome, it is gone long before
+	// the root switch (start).
+	wipeKey(g.measure.key)
+	g.measure.key = nil
 	if err != nil {
 		fmt.Fprintf(g.sys.console(), "aerolvm-guest-init: disk: %v\n", err)
 		return "ERR " + err.Error()

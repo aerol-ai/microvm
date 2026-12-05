@@ -106,14 +106,15 @@ const (
 
 // The hand-off (pkg/confidential HandoffPCR). The init extends PCR20
 // twice. BOOT extends it with SHA-384(handoffBoot), before any KMS call,
-// and leaves it open. Just before it runs the agent, start extends it with
-// SHA-384(handoffRun) and locks it. The customer's key policies pin PCR20
-// to the one-extend value, so KMS answers only documents the init made,
-// before any sandbox code ran. A document made later, by the agent, the
-// program or anything else in the guest (root too, which has /dev/nsm),
-// shows the two-extend value, and KMS refuses it. The pin is a value, not
-// zeros: a document leaves out a PCR no one extended, and a key policy
-// cannot pin a PCR the document leaves out.
+// and leaves it open. start, before it switches to the sandbox's root,
+// extends it with SHA-384(handoffRun) and locks it. The customer's key
+// policies pin PCR20 to the one-extend value, so KMS answers only
+// documents the init made, before any sandbox code could run. A document
+// made later, by the agent, the program or anything else in the guest
+// (root too, which has /dev/nsm), shows the two-extend value, and KMS
+// refuses it. The pin is a value, not zeros: a document leaves out a PCR
+// no one extended, and a key policy cannot pin a PCR the document leaves
+// out.
 const (
 	handoffPCR  = 20
 	handoffBoot = "aerolvm-handoff/1 boot"
@@ -411,7 +412,8 @@ const agentProfileEnv = "SB_TOOLBOX_PROFILE"
 const identityTokenFile = "/run/aerolvm/identity/token"
 
 // booted is what BOOT left for DISK: the PCR values the NSM answered and,
-// with KMS, the guest's own key.
+// with KMS, the guest's own key, which DISK wipes once it is done with it
+// (wipeKey).
 type booted struct {
 	pcrs [measuredPCRs][]byte
 	key  *rsa.PrivateKey
@@ -489,8 +491,8 @@ func lockPCR(s system, index int) error {
 }
 
 // handOff is PCR20's second extend, and its lock (above). Any failure ends
-// the boot: the agent never starts while a document could still show the
-// value the key policies pin.
+// the boot: the root never switches, and the agent never starts, while a
+// document could still show the value the key policies pin.
 func handOff(s system) error {
 	if err := extendHandoff(s, handoffRun); err != nil {
 		return err
@@ -513,6 +515,36 @@ func extendHandoff(s system, text string) error {
 	}
 	if !bytes.Equal(value, want) {
 		return fmt.Errorf("extend PCR%d: the NSM answered %x, not the hand-off's %q", handoffPCR, value, text)
+	}
+	return nil
+}
+
+// helperSysctls name the kernel's user-mode helpers that can start in this
+// guest: programs the kernel itself runs, as root with every capability,
+// from a path it keeps in a sysctl. The uevent helper (kernel/hotplug;
+// the guest kernel sets it to /sbin/hotplug) runs on any device event,
+// which the host can cause, by resizing a drive say. modprobe
+// (kernel/modprobe) runs when something asks for a module. After the root
+// switch those paths name the image's own files, and /dev/nsm is there:
+// such a helper would be the image's code, run as root before the agent.
+// The init empties both as soon as /proc is mounted, before it measures
+// anything or asks KMS for anything (noHelpers), so none ever runs here.
+var helperSysctls = []string{"kernel/hotplug", "kernel/modprobe"}
+
+// noHelpers empties every helper path in helperSysctls and reads each one
+// back. A write that fails, or a path still set after it, ends the boot.
+// A kernel built without a helper has no sysctl for it: nothing to empty.
+func noHelpers(s system) error {
+	for _, name := range helperSysctls {
+		got, err := s.sysctl(name, "\n")
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue
+		case err != nil:
+			return fmt.Errorf("empty %s: %w", name, err)
+		case strings.TrimRight(got, "\n") != "":
+			return fmt.Errorf("%s is still %q after it was emptied", name, got)
+		}
 	}
 	return nil
 }
@@ -732,8 +764,16 @@ func network(s system, n bootNetwork) error {
 // open file, with the sandbox's program (program.go): its argv after the
 // agent's path, its environment, its working folder. env is the opened
 // sealed env, if any: the agent inherits it in a sealed memfd, whose
-// number sealedEnvFDEnv names. Just before the agent runs it makes the
-// hand-off (handOff). It returns only if any of that fails.
+// number sealedEnvFDEnv names. It returns only if any of that fails.
+//
+// The order is what keeps KMS from the sandbox's code. The hand-off
+// (handOff) comes first, before the init reads anything of the root. The
+// env goes into its memfd next, and the init's copy is wiped. Only then
+// does the root switch: from there on a path such as /sbin/hotplug names
+// the image's own file, so the switch is the first point where the
+// image's code could run, before the agent does. The kernel's helpers
+// that run such a path by themselves are off (noHelpers), and DISK wiped
+// the guest's key (wipeKey).
 func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 	defer clear(env)
 	if agent == nil {
@@ -744,6 +784,11 @@ func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 		// DISK opened no env for a BOOT that measured one: never run the
 		// program without the env the create sealed for it.
 		return errors.New("the sealed env was not opened")
+	}
+	// From here no document the guest makes opens a KMS key. Nothing in
+	// this step and none after it asks the NSM or KMS for anything else.
+	if err := handOff(s); err != nil {
+		return fmt.Errorf("the hand-off: %w", err)
 	}
 	var img imageConfig
 	var user execUser
@@ -777,20 +822,18 @@ func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 	}
 	fmt.Fprintf(s.console(), "aerolvm-guest-init: starting the sandbox (%s, program cmd=%s, %d arguments)\n",
 		agentPath, commandText(cfg.Command), len(p.argv)-1)
-	if err := s.switchRoot(); err != nil {
-		return fmt.Errorf("switch to the sandbox's root: %w", err)
-	}
 	if len(env) != 0 {
+		// The memfd belongs to this process, not to a root: made here, it
+		// is the agent's after the switch all the same.
 		fd, err := s.envFile(env)
 		if err != nil {
 			return fmt.Errorf("hand the agent its sealed env: %w", err)
 		}
+		clear(env)
 		p.env = append(p.env, sealedEnvFDEnv+"="+strconv.Itoa(fd))
 	}
-	// The last step before any sandbox code runs: from here no document
-	// the guest makes opens a KMS key.
-	if err := handOff(s); err != nil {
-		return fmt.Errorf("the hand-off: %w", err)
+	if err := s.switchRoot(); err != nil {
+		return fmt.Errorf("switch to the sandbox's root: %w", err)
 	}
 	err := s.exec(agent, p.argv, p.env, p.dir)
 	return fmt.Errorf("run %s: %w", agentPath, err)

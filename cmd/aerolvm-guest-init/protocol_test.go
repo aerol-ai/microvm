@@ -291,17 +291,41 @@ type fakeSystem struct {
 	// ran.
 	execHandoff       []byte
 	execHandoffLocked bool
-	// handoff is every step that touches or shows PCR20, in order: each
-	// extend (by its text), the lock, each document (by PCR20's value
-	// then) and exec (handoffStep).
+	// handoff is every step whose order keeps KMS from the sandbox's
+	// code: each helper emptied (by its sysctl), each PCR20 extend (by
+	// its text), the lock, each document (by PCR20's value then), the
+	// sealed env's memfd, the root switch and exec.
 	handoff []string
+	// sysctls are the sysctls the kernel has, by name, as written last;
+	// a name not here is one the kernel lacks. sysctlFn replaces sysctl's
+	// answer.
+	sysctls  map[string]string
+	sysctlFn func(name, value string) (string, error)
 	// envFileErr is envFile's answer; envFiled is the env it was given.
 	envFileErr error
 	envFiled   []byte
 }
 
-func (f *fakeSystem) pid() int           { return f.pidVal }
-func (f *fakeSystem) mount() error       { return f.mountErr }
+func (f *fakeSystem) pid() int     { return f.pidVal }
+func (f *fakeSystem) mount() error { return f.mountErr }
+
+// sysctl keeps value as the kernel would and answers it back. Unless a
+// test sets sysctls, the kernel has the guest kernel's two helpers, set
+// as its config sets them.
+func (f *fakeSystem) sysctl(name, value string) (string, error) {
+	f.handoff = append(f.handoff, "empty "+name)
+	if f.sysctlFn != nil {
+		return f.sysctlFn(name, value)
+	}
+	if f.sysctls == nil {
+		f.sysctls = map[string]string{"kernel/hotplug": "/sbin/hotplug\n", "kernel/modprobe": "/sbin/modprobe\n"}
+	}
+	if _, ok := f.sysctls[name]; !ok {
+		return "", fs.ErrNotExist
+	}
+	f.sysctls[name] = value
+	return value, nil
+}
 func (f *fakeSystem) console() io.Writer { return &f.log }
 func (f *fakeSystem) release() string    { return "6.18.62" }
 func (f *fakeSystem) dial() (conn, error) {
@@ -478,12 +502,17 @@ func (f *fakeSystem) mountRoot(device string) error {
 	return nil
 }
 
-func (f *fakeSystem) switchRoot() error { f.switched = true; return f.switchErr }
+func (f *fakeSystem) switchRoot() error {
+	f.handoff = append(f.handoff, "switch root")
+	f.switched = true
+	return f.switchErr
+}
 
 func (f *fakeSystem) resolver(conf string) error { f.resolved = conf; return f.resolverErr }
 
 // envFile keeps a copy of env; the agent's memfd is number 3.
 func (f *fakeSystem) envFile(env []byte) (int, error) {
+	f.handoff = append(f.handoff, "env file")
 	if f.envFileErr != nil {
 		return -1, f.envFileErr
 	}
@@ -1207,7 +1236,7 @@ func TestStart(t *testing.T) {
 	if err := start(f, nil, cfg, nil); err == nil || err.Error() != "no agent was written" || f.switched {
 		t.Fatalf("start with no agent = %v (switched %v)", err, f.switched)
 	}
-	f = &fakeSystem{switchErr: errors.New("EINVAL")}
+	f = afterBoot(&fakeSystem{switchErr: errors.New("EINVAL")})
 	if err := start(f, agent(t), cfg, nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
 		t.Fatalf("start = %v (exec %v)", err, f.execd)
 	}
@@ -1228,11 +1257,12 @@ func TestStart(t *testing.T) {
 	}
 }
 
-// The hand-off's second half: start extends PCR20 with handoffRun after
-// everything else it does, checks the value is BOOT's extend then its own,
-// and locks it, all before the agent runs. If an NSM call fails, the value
-// is another (BOOT's extend missing, or PCR20 locked), the agent never
-// runs.
+// The hand-off's second half: start extends PCR20 with handoffRun before
+// anything else it does, checks the value is BOOT's extend then its own,
+// and locks it, all before the root switch, the first point where the
+// image's own code could run. If an NSM call fails, or the value is
+// another (BOOT's extend missing, or PCR20 locked), the root never
+// switches and the agent never runs.
 func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 	old := newRoot
 	newRoot = filepath.Join(t.TempDir(), "no-root")
@@ -1275,10 +1305,11 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = start(f, a, cfg, nil)
+			err = start(f, a, cfg, []byte(`{"K":"v"}`))
 			if c.err != "" {
-				if err == nil || !strings.HasPrefix(err.Error(), c.err) || f.execd != nil {
-					t.Fatalf("start = %v, exec %v; want %q and no agent", err, f.execd, c.err)
+				if err == nil || !strings.HasPrefix(err.Error(), c.err) || f.execd != nil || f.switched || f.envFiled != nil {
+					t.Fatalf("start = %v, exec %v, switched %v, env file %q; want %q, and no root switch, env or agent",
+						err, f.execd, f.switched, f.envFiled, c.err)
 				}
 				return
 			}
@@ -1286,9 +1317,10 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 			if f.execd == nil || !bytes.Equal(f.execHandoff, want) || !f.execHandoffLocked {
 				t.Fatalf("exec %v with PCR20 %x (locked %v), want %x locked", f.execd, f.execHandoff, f.execHandoffLocked, want)
 			}
-			// The hand-off is the last NSM work before the agent.
-			if got := strings.Join(f.handoff, ", "); got != "extend "+handoffRun+", lock, exec" {
-				t.Fatalf("PCR20 steps: %s", got)
+			// The hand-off comes first, then the env's memfd, then the
+			// root switch, then the agent.
+			if got := strings.Join(f.handoff, ", "); got != "extend "+handoffRun+", lock, env file, switch root, exec" {
+				t.Fatalf("steps: %s", got)
 			}
 		})
 	}
@@ -1318,7 +1350,7 @@ func TestHandoffOrder(t *testing.T) {
 	for range len(aws.kmsCalls) + 1 {
 		want = append(want, "document with PCR20 boot")
 	}
-	want = append(want, "extend "+handoffRun, "lock", "exec")
+	want = append(want, "extend "+handoffRun, "lock", "env file", "switch root", "exec")
 	if got := strings.Join(f.handoff, ", "); got != strings.Join(want, ", ") {
 		t.Fatalf("PCR20 steps:\n got %s\nwant %s", got, strings.Join(want, ", "))
 	}

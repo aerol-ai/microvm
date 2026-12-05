@@ -20,7 +20,7 @@ This gives you three things:
 3. The worker takes the document to a server. The server checks it: AWS's signature, the nonce, the time, the release's PCR0, PCR1, PCR2 and PCR6, and the sandbox's own PCR16 to PCR19. Only then does it sign the sandbox's OIDC token, with the sandbox's ID as an AWS session tag, and seal it to the guest's key. The worker carries the sealed token back. It cannot open it.
 4. The guest opens the token and calls AWS STS to assume your role. Then it asks KMS for the disk key, sending its attestation document. KMS checks the document against your key policy and answers with the key encrypted to the guest's own key.
 5. On the first boot KMS makes a new key, and the worker keeps only the copy wrapped by your KMS key. On a start, the guest sends that copy back and KMS unwraps it.
-6. Just before the sandbox's programs start, the guest moves PCR20 to its second value and locks it. Your key policy accepts only the first value, so from then on KMS refuses every document made inside the sandbox, even one made by root.
+6. Before any file of the sandbox can run, the guest moves PCR20 to its second value and locks it. Your key policy accepts only the first value, so from then on KMS refuses every document made inside the sandbox, even one made by root.
 
 The same release happens about every half hour for the sandbox's programs: a new key and a new document each time.
 
@@ -189,7 +189,7 @@ What each condition of the first statement holds:
 - **PCR0** is the guest image of an AerolVM release: its kernel, command line and first program. Take it from that release's `nitro-guest_x86_64.pcrs.json`, and [check it yourself](/firecracker-architecture/#verify-the-pcrs-of-a-release) if you like.
 - **PCR17** is the `sealed` profile. The value above is the same for every release.
 - **PCR19** is this key, this role, the key's region and your issuer. It stops a guest that was set up for another key or role.
-- **PCR20** is the hand-off. The guest extends it once, with `aerolvm-handoff/1 boot`, before it asks KMS for anything, and once more, with `aerolvm-handoff/1 run`, just before the sandbox's programs start. Then it locks it. The value above is the first one, the same in every release that has the hand-off. A guest from a release before the hand-off has no PCR20, so add the PCR20 lines only once every confidential node runs a release that makes it. Until then, leave the PCR20 lines out.
+- **PCR20** is the hand-off. The guest extends it once, with `aerolvm-handoff/1 boot`, before it asks KMS for anything, and once more, with `aerolvm-handoff/1 run`, before any file of the sandbox can run. Then it locks it. The value above is the first one, the same in every release that has the hand-off. A guest from a release before the hand-off has no PCR20, so add the PCR20 lines only once every confidential node runs a release that makes it. Until then, leave the PCR20 lines out.
 - **The encryption context** holds the sandbox's ID. KMS makes each disk key with it, and the condition matches it to the session tag in the role's session, so one sandbox's guest cannot open another sandbox's disk.
 
 Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`. PCR19's text is:

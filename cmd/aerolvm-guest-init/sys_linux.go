@@ -170,6 +170,29 @@ func (s *linuxSystem) mount() error {
 	return nil
 }
 
+// sysctl writes value to /proc/sys/<name> and reads it back. The file is
+// opened without O_CREATE: a sysctl the kernel lacks is ENOENT, not a
+// refused create.
+func (s *linuxSystem) sysctl(name, value string) (string, error) {
+	path := "/proc/sys/" + name
+	f, err := sysOpenFile(path, os.O_WRONLY|os.O_TRUNC|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	_, err = io.WriteString(f, value)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", fmt.Errorf("write %s: %w", path, err)
+	}
+	raw, err := sysReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s back: %w", path, err)
+	}
+	return string(raw), nil
+}
+
 func (s *linuxSystem) release() string {
 	var u syscall.Utsname
 	if err := syscall.Uname(&u); err != nil {

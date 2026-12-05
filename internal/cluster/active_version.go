@@ -68,10 +68,12 @@ type ActiveVersionResponse struct {
 const activeVersionTTL = 10 * time.Second
 
 type activeVersionCache struct {
-	mu        sync.Mutex
-	fv        int
+	mu sync.Mutex
+	fv int
+	// fetchedAt is when a server was last asked, whether it answered or
+	// not: a failed ask waits out the TTL too, so a hung server costs each
+	// agent one wait per TTL, not one per caller.
 	fetchedAt time.Time
-	have      bool
 }
 
 // ActiveFSMOpsVersion returns the control plane's active version, cached for
@@ -79,16 +81,17 @@ type activeVersionCache struct {
 // reads from its FSM. 0 until a server has answered: a node that cannot
 // read the version must not offer what the version turns on. A failed
 // refresh keeps the last answer, which is never too high: the active version
-// only moves forward.
+// only moves forward. It is not asked again for activeVersionTTL either way.
 func (a *Agent) ActiveFSMOpsVersion() int {
 	if a == nil {
 		return 0
 	}
 	a.activeVersion.mu.Lock()
 	defer a.activeVersion.mu.Unlock()
-	if a.activeVersion.have && time.Since(a.activeVersion.fetchedAt) < activeVersionTTL {
+	if !a.activeVersion.fetchedAt.IsZero() && time.Since(a.activeVersion.fetchedAt) < activeVersionTTL {
 		return a.activeVersion.fv
 	}
+	a.activeVersion.fetchedAt = time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), controlPlaneRequestTimeout)
 	defer cancel()
 	var resp ActiveVersionResponse
@@ -99,7 +102,6 @@ func (a *Agent) ActiveFSMOpsVersion() int {
 		return a.activeVersion.fv
 	}
 	a.activeVersion.fv = resp.FSMOpsVersion
-	a.activeVersion.fetchedAt, a.activeVersion.have = time.Now(), true
 	return a.activeVersion.fv
 }
 

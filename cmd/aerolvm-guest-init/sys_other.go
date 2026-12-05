@@ -19,6 +19,7 @@ func newSystem() system { return otherSystem{} }
 
 func (otherSystem) pid() int                                { return os.Getpid() }
 func (otherSystem) mount() error                            { return errLinuxOnly }
+func (otherSystem) sysctl(string, string) (string, error)   { return "", errLinuxOnly }
 func (otherSystem) console() io.Writer                      { return os.Stderr }
 func (otherSystem) release() string                         { return "" }
 func (otherSystem) dial() (conn, error)                     { return nil, errLinuxOnly }
