@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,12 @@ import (
 // newExplicitRig serves ServeExplicit with spec attached at peer; a spec
 // with no ID attaches nothing (an unknown source).
 func newExplicitRig(t *testing.T, spec egress.Spec, cfg Config) *rig {
+	t.Helper()
+	return newExplicitRigOn(t, spec, cfg, nil)
+}
+
+// newExplicitRigOn is newExplicitRig serving through wrap's listener.
+func newExplicitRigOn(t *testing.T, spec egress.Spec, cfg Config, wrap func(net.Listener) net.Listener) *rig {
 	t.Helper()
 	gw := egress.New(egress.Options{Backend: egress.NewMemBackend()})
 	if err := gw.Bootstrap(); err != nil {
@@ -47,7 +54,11 @@ func newExplicitRig(t *testing.T, spec egress.Spec, cfg Config) *rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	go func() { _ = r.proxy.ServeExplicit(ln) }()
+	served := ln
+	if wrap != nil {
+		served = wrap(ln)
+	}
+	go func() { _ = r.proxy.ServeExplicit(served) }()
 	r.addr = ln.Addr().String()
 	return r
 }
@@ -405,6 +416,304 @@ func TestExplicitUnknownBlockedAndCapped(t *testing.T) {
 	}
 	if d := r.last(); d.Reason != ReasonBlocked {
 		t.Fatalf("decision = %+v", d)
+	}
+}
+
+// spyConn records how the proxy ends a connection: how much of the
+// client's input it had read, and whether it had half-closed, at Close.
+type spyConn struct {
+	net.Conn
+	closed chan struct{}
+
+	mu                      sync.Mutex
+	read, readAtClose       int
+	halfClosed, halfAtClose bool
+	once                    sync.Once
+}
+
+func (c *spyConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.mu.Lock()
+	c.read += n
+	c.mu.Unlock()
+	return n, err
+}
+
+func (c *spyConn) CloseWrite() error {
+	c.mu.Lock()
+	c.halfClosed = true
+	c.mu.Unlock()
+	return c.Conn.(*net.TCPConn).CloseWrite()
+}
+
+func (c *spyConn) Close() error {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.readAtClose, c.halfAtClose = c.read, c.halfClosed
+		c.mu.Unlock()
+		close(c.closed)
+	})
+	return c.Conn.Close()
+}
+
+// gatedListener hands the proxy a connection only once the test's client
+// has sent its request, so the proxy decides with the request waiting.
+type gatedListener struct {
+	net.Listener
+	sent  chan struct{}
+	conns chan *spyConn
+}
+
+func (l *gatedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-l.sent:
+	case <-time.After(5 * time.Second):
+	}
+	s := &spyConn{Conn: c, closed: make(chan struct{})}
+	l.conns <- s
+	return s, nil
+}
+
+// A client the proxy refuses before reading its request (its address is
+// not, or no longer, an attached sandbox; it is blocked) gets the whole
+// 403. The order is forced: the request is sent before the proxy decides.
+// Closing then, with the request unread, made Linux reset the connection
+// and drop the end of the answer still waiting to go out: right after a
+// detach, a loaded client read half a 403 and EOF. The proxy must end the
+// answer with a FIN and read the client's input until the client closes,
+// or until the hello timeout for a client that never does.
+func TestExplicitRefusalBeforeTheRequestIsRead(t *testing.T) {
+	const req = "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n"
+	for _, tc := range []struct {
+		name, reason, msg string
+		spec              egress.Spec
+		block, holdOpen   bool
+	}{
+		{name: "unknown source", reason: ReasonUnknownSource, msg: "not a sandbox this gateway serves"},
+		{name: "blocked", reason: ReasonBlocked, msg: "egress is blocked", spec: allowSpec("pypi.org"), block: true},
+		{name: "a client that never closes", reason: ReasonUnknownSource, msg: "not a sandbox this gateway serves", holdOpen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gl := &gatedListener{sent: make(chan struct{}), conns: make(chan *spyConn, 1)}
+			cfg := Config{}
+			if tc.holdOpen {
+				cfg.HelloTimeout = 50 * time.Millisecond
+			}
+			r := newExplicitRigOn(t, tc.spec, cfg, func(ln net.Listener) net.Listener { gl.Listener = ln; return gl })
+			if tc.block {
+				if err := r.gw.SetBlocked("sb", egress.BlockHold, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, err := net.Dial("tcp", r.addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(c, req); err != nil {
+				t.Fatal(err)
+			}
+			close(gl.sent)
+			br := bufio.NewReader(c)
+			resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatalf("no whole answer: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), tc.msg) {
+				t.Fatalf("answer = %d %q %v, want a whole 403", resp.StatusCode, body, err)
+			}
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Fatalf("after the answer: %v, want EOF (a FIN, not a reset)", err)
+			}
+			sc := <-gl.conns
+			if !tc.holdOpen {
+				_ = c.Close()
+			}
+			select {
+			case <-sc.closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the proxy never closed the refused connection")
+			}
+			sc.mu.Lock()
+			read, half := sc.readAtClose, sc.halfAtClose
+			sc.mu.Unlock()
+			if !half || read != len(req) {
+				t.Fatalf("closed after a half-close %v, with %d of the request's %d bytes read: want both", half, read, len(req))
+			}
+			if d := r.last(); d.Reason != tc.reason {
+				t.Fatalf("decision = %+v", d)
+			}
+		})
+	}
+}
+
+// The drain reads and drops at most maxRefusedInput: a refused client that
+// keeps sending is cut off there, not read for as long as it sends.
+func TestExplicitRefusalDrainStopsAtItsSizeCap(t *testing.T) {
+	gl := &gatedListener{sent: make(chan struct{}), conns: make(chan *spyConn, 1)}
+	r := newExplicitRigOn(t, egress.Spec{}, Config{}, func(ln net.Listener) net.Listener { gl.Listener = ln; return gl })
+	c, err := net.Dial("tcp", r.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	wrote := make(chan struct{})
+	go func() {
+		defer close(wrote)
+		_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(c, "CONNECT pypi.org:443 HTTP/1.1\r\nX-Pad: "+strings.Repeat("x", 4*maxRefusedInput))
+	}()
+	close(gl.sent)
+	sc := <-gl.conns
+	select {
+	case <-sc.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the proxy never closed the refused connection")
+	}
+	sc.mu.Lock()
+	read, half := sc.readAtClose, sc.halfAtClose
+	sc.mu.Unlock()
+	if !half || read != maxRefusedInput {
+		t.Fatalf("closed after a half-close %v, with %d bytes read: want a drain of exactly %d", half, read, maxRefusedInput)
+	}
+	_ = c.Close()
+	<-wrote
+}
+
+// With every drain slot taken, a refusal closes at once: no half-close, no
+// read. The client still gets the whole 403, which went out in one write.
+func TestExplicitRefusalWithEveryDrainSlotTaken(t *testing.T) {
+	const req = "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n"
+	gl := &gatedListener{sent: make(chan struct{}), conns: make(chan *spyConn, 1)}
+	r := newExplicitRigOn(t, egress.Spec{}, Config{}, func(ln net.Listener) net.Listener { gl.Listener = ln; return gl })
+	for range refuseDrainSlots {
+		r.proxy.refuseDrain <- struct{}{}
+	}
+	c, err := net.Dial("tcp", r.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(c, req); err != nil {
+		t.Fatal(err)
+	}
+	close(gl.sent)
+	sc := <-gl.conns
+	select {
+	case <-sc.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the proxy never closed the refused connection")
+	}
+	sc.mu.Lock()
+	read, half := sc.readAtClose, sc.halfAtClose
+	sc.mu.Unlock()
+	if half || read != 0 {
+		t.Fatalf("with no slot free: half-close %v, %d bytes read; want a plain close", half, read)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("no whole answer: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "not a sandbox this gateway serves") {
+		t.Fatalf("answer = %d %q %v, want a whole 403", resp.StatusCode, body, err)
+	}
+}
+
+// drainCountingListener counts, across its connections, how many the proxy
+// is draining at once: from a connection's half-close to its close.
+type drainCountingListener struct {
+	net.Listener
+
+	mu                                   sync.Mutex
+	draining, maxDraining, closed, plain int
+}
+
+func (l *drainCountingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &drainCountingConn{Conn: c, l: l}, nil
+}
+
+type drainCountingConn struct {
+	net.Conn
+	l    *drainCountingListener
+	half bool // under l.mu
+	once sync.Once
+}
+
+func (c *drainCountingConn) CloseWrite() error {
+	c.l.mu.Lock()
+	c.half = true
+	c.l.draining++
+	c.l.maxDraining = max(c.l.maxDraining, c.l.draining)
+	c.l.mu.Unlock()
+	return c.Conn.(*net.TCPConn).CloseWrite()
+}
+
+func (c *drainCountingConn) Close() error {
+	c.once.Do(func() {
+		c.l.mu.Lock()
+		if c.half {
+			c.l.draining--
+		} else {
+			c.l.plain++
+		}
+		c.l.closed++
+		c.l.mu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+// A flood of refused clients that never close holds at most
+// refuseDrainSlots drains (each a goroutine and a descriptor) at a time;
+// the rest are closed at once. The drain runs before the connection caps,
+// so nothing else bounds it.
+func TestExplicitRefusalFloodDrainsAtMostTheSlots(t *testing.T) {
+	const n = 2*refuseDrainSlots + 32
+	cl := &drainCountingListener{}
+	r := newExplicitRigOn(t, egress.Spec{}, Config{}, func(ln net.Listener) net.Listener { cl.Listener = ln; return cl })
+	clients := make([]net.Conn, 0, n)
+	t.Cleanup(func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+	})
+	for range n {
+		c, err := net.Dial("tcp", r.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, c)
+		_, _ = io.WriteString(c, "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cl.mu.Lock()
+		closed, most, plain := cl.closed, cl.maxDraining, cl.plain
+		cl.mu.Unlock()
+		if most > refuseDrainSlots {
+			t.Fatalf("%d refused connections drained at once, want at most %d", most, refuseDrainSlots)
+		}
+		if closed == n {
+			if plain == 0 {
+				t.Fatalf("no refusal found the drain slots full (%d drained at most at once)", most)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d refused connections closed", closed, n)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
