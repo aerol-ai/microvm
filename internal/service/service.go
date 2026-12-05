@@ -4443,7 +4443,14 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 		}
 	}
 
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the run state: the rest of the row was read before the runtime
+	// call, and a policy change, new tags or a resize made since then are
+	// the row's now (store.RunState).
+	run := store.RunStateOf(sandbox)
+	if cause != startForRestart {
+		run.LastActiveAt = &sandbox.LastActiveAt
+	}
+	if err := s.store.WriteRunState(ctx, id, run); err != nil {
 		return nil, err
 	}
 	// A start by a call answers a crash too: a restart still waiting for
@@ -5606,7 +5613,9 @@ func (s *Service) ResizeSandbox(ctx context.Context, id string, req models.Resiz
 		sandbox.DiskGB = req.DiskGB
 	}
 	sandbox.UpdatedAt = time.Now().UTC()
-	if err := s.store.Upsert(ctx, sandbox); err != nil {
+	// Only the size: a resize does not hold the lifecycle lock, so a start
+	// or stop may have changed the rest of the row since its read.
+	if err := s.store.SetResources(ctx, id, sandbox.CPU, sandbox.MemoryMB, sandbox.DiskGB, sandbox.UpdatedAt); err != nil {
 		settled = !s.revertResizeAfterStoreFailure(ctx, rt, &before, req, err)
 		return nil, err
 	}
@@ -7734,8 +7743,18 @@ func (s *Service) Reconcile(ctx context.Context) error {
 			recordFound = s.beginSystemActionReason(ctx, sandbox.ID, systemActionFoundStopped, models.StatusReasonReconcile)
 			recordSandboxStop(models.StatusReasonReconcile)
 		}
-		err := s.store.Upsert(ctx, sandbox)
+		// Only the run state: this pass read every row before it asked the
+		// runtimes, and a change made since (a policy, tags, lifecycle
+		// settings, activity) is the row's now. The URL is written only if
+		// public traffic is still what it was made for.
+		run := store.RunStateOf(sandbox)
+		run.PublicURL, run.PublicURLAllow = &sandbox.PublicURL, sandbox.AllowPublicTraffic
+		err := s.store.WriteRunState(ctx, sandbox.ID, run)
 		recordFound(err)
+		if errors.Is(err, store.ErrNotFound) {
+			// Destroyed during the pass: nothing to record.
+			continue
+		}
 		if err != nil {
 			return err
 		}

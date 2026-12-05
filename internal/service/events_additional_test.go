@@ -599,6 +599,10 @@ func TestMarkSandboxStoppedErrorBranches(t *testing.T) {
 			ContainerIP: "10.0.0.10",
 			Runtime:     models.RuntimeDocker,
 		}
+		// The event reads the row before it gets here.
+		if err := svc.store.Create(ctx, sb); err != nil {
+			t.Fatal(err)
+		}
 		if err := svc.markSandboxStopped(ctx, sb, docker.DockerEvent{
 			SandboxID: "sb-stop-error",
 			Action:    "die",
@@ -755,6 +759,10 @@ func TestHandleStartEventBranchErrors(t *testing.T) {
 					Protocol: models.ExposedPortProtocolHTTP,
 				},
 			},
+		}
+		// The event reads the row before it gets here.
+		if err := svc.store.Create(ctx, sb); err != nil {
+			t.Fatal(err)
 		}
 		if err := svc.handleStartEvent(ctx, sb); err != nil {
 			t.Fatalf("handleStartEvent port warning path: %v", err)
