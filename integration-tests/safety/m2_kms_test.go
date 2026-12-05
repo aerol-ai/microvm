@@ -36,8 +36,9 @@ import (
 // and with no AWS call: the AWS script's dry run prints every call it
 // would make, and its key policy pins exactly PCR0 (the release's),
 // PCR17 (the sealed profile), PCR19 (computed here with pkg/confidential),
-// PCR20 (the hand-off's first value, pkg/confidential) and the encryption
-// context, with no wildcard principal; its up and down
+// no PCR20 (a document made before the hand-off: a document lists only
+// locked PCRs, and the init locks PCR20 at the hand-off) and the
+// encryption context, with no wildcard principal; its up and down
 // against a fake boto3 (an account that forbids a public bucket, pieces
 // already gone, pieces of another run); spb.sh's dry run makes and removes
 // the pieces around the machine and ships kms.env in the kit; and the
@@ -54,9 +55,6 @@ const (
 	kmsDryPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ=="
 	// The sealed profile's PCR17, as the task and the key policy name it.
 	kmsSealedPCR17 = "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3"
-	// PCR20 after the guest's first extend, before the hand-off, as both
-	// key policies pin it (pkg/confidential HandoffPinnedHex).
-	kmsHandoffPCR20 = "802d51d766f922046e67b3b084a57457c72f6eb2e4784c1760660d2ccb664bc25d8260646eb3a6a0bad7c585aa247534"
 )
 
 // kmsAWSHarness runs spb_kms_aws.py in this process with boto3 replaced:
@@ -451,9 +449,6 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 	if sealed := confidential.MeasuredPCRHex(fmt.Sprintf(confidential.ProfileMeasure, confidential.ProfileSealed)); sealed != kmsSealedPCR17 {
 		t.Fatalf("the sealed profile's PCR17 is %s, want %s", sealed, kmsSealedPCR17)
 	}
-	if h := confidential.HandoffPinnedHex(); h != kmsHandoffPCR20 {
-		t.Fatalf("the hand-off's pinned PCR20 is %s, want %s", h, kmsHandoffPCR20)
-	}
 	if !confidential.KnownProfile(profile) {
 		t.Fatalf("profile %q", profile)
 	}
@@ -470,8 +465,8 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 				"StringEqualsIgnoreCase": map[string]any{
 					"kms:RecipientAttestation:PCR0":  pcr0,
 					"kms:RecipientAttestation:PCR17": pcr17,
-					"kms:RecipientAttestation:PCR19": pcr19,
-					"kms:RecipientAttestation:PCR20": kmsHandoffPCR20},
+					"kms:RecipientAttestation:PCR19": pcr19},
+				"Null": map[string]any{"kms:RecipientAttestation:PCR20": "true"},
 				"StringEquals": map[string]any{
 					"kms:EncryptionContext:" + cloudidentity.SessionTagSandbox: "${aws:PrincipalTag/" + cloudidentity.SessionTagSandbox + "}",
 					"kms:EncryptionContext:purpose":                            "disk"}}},
@@ -506,13 +501,13 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 			"Resource":  "*",
 			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}},
 		// ...and a document made after the hand-off: the sandbox's own
-		// code shares the guest, its token and its NSM, but its documents
-		// show PCR20's second value (or none at all, from a guest that
-		// never extends it), so it gets no key material.
+		// code shares the guest, its token and its NSM, but PCR20 is
+		// locked by then, so its documents list PCR20, and it gets no key
+		// material.
 		map[string]any{"Sid": "NoKeyMaterialAfterTheHandoff", "Effect": "Deny", "Principal": "*",
 			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
 			"Resource":  "*",
-			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR20": kmsHandoffPCR20}}},
+			"Condition": map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR20": "false"}}},
 	}}
 	if !reflect.DeepEqual(kpol, wantKP) {
 		got, _ := json.MarshalIndent(kpol, "", " ")
@@ -545,8 +540,8 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 // key: the env key (ECC_NIST_P256, KEY_AGREEMENT) made after the disk
 // key's policy, its exact policy (DeriveSharedSecret with ECDH for the
 // role, only with an attestation of the release's PCR0, the sealed
-// profile's PCR17, the run's PCR19 and the hand-off's PCR20, and the five
-// Denies), its public
+// profile's PCR17, the run's PCR19 and no PCR20, and the five Denies),
+// its public
 // key read, and then up's own DeriveSharedSecret with no attestation,
 // which the policy refuses. The cost line counts both keys.
 func checkEnvKeyUpCalls(t *testing.T, out, run, pcr0 string) {
@@ -604,14 +599,14 @@ func checkEnvKeyUpCalls(t *testing.T, out, run, pcr0 string) {
 				"StringEqualsIgnoreCase": map[string]any{
 					"kms:RecipientAttestation:PCR0":  pcr0,
 					"kms:RecipientAttestation:PCR17": kmsSealedPCR17,
-					"kms:RecipientAttestation:PCR19": pcr19,
-					"kms:RecipientAttestation:PCR20": kmsHandoffPCR20},
+					"kms:RecipientAttestation:PCR19": pcr19},
+				"Null":         map[string]any{"kms:RecipientAttestation:PCR20": "true"},
 				"StringEquals": map[string]any{"kms:KeyAgreementAlgorithm": "ECDH"}}},
 		deny("NoKeyMaterialWithoutAttestation", map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR0": "true"}}),
 		deny("NoKeyMaterialForAnotherImage", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}),
 		deny("NoKeyMaterialUnlessSealed", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR17": kmsSealedPCR17}}),
 		deny("NoKeyMaterialForAnotherRoleOrIssuer", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}),
-		deny("NoKeyMaterialAfterTheHandoff", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR20": kmsHandoffPCR20}}),
+		deny("NoKeyMaterialAfterTheHandoff", map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR20": "false"}}),
 	}}
 	if got := jsonField(t, envPolicy, "Policy"); !reflect.DeepEqual(got, wantPolicy) {
 		g, _ := json.MarshalIndent(got, "", " ")
@@ -1076,8 +1071,9 @@ func (s *kmsStandIn) serveProbes(t *testing.T, ln net.Listener) {
 }
 
 // probe runs the job in raw (a tar of the tool and job.json) as the
-// guest it names would, after the hand-off: its documents show PCR20's
-// second value, locked, STS gives it the role, and KMS refuses each call.
+// guest it names would, after the hand-off: PCR20 at the hand-off's value,
+// locked, so its documents list it; STS gives it the role, and KMS refuses
+// each call.
 // A job that is not the one the step should send gets an error back.
 func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 	files, modes := map[string][]byte{}, map[string]int64{}
@@ -1146,7 +1142,7 @@ func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 	case s.fault == "probe-other-answered" && g.box == nil:
 		res["derive"] = answered // Y's program got E's env key
 	case s.fault == "probe-no-handoff":
-		res["pcr20"] = confidential.HandoffPinnedHex() // the program runs before the hand-off
+		res["pcr20"] = strings.Repeat("0", 96) // the program runs before the hand-off
 	case s.fault == "probe-unlocked":
 		res["pcr20_locked"], res["pcr20_extend_refused"] = false, false
 	case s.fault == "probe-no-role":
@@ -1675,7 +1671,7 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 		{"probe-env-answered", "FAIL"},       // after the hand-off, E's own program got its env key
 		{"probe-disk-answered", "FAIL"},      // ...or its disk key
 		{"probe-other-answered", "FAIL"},     // Y's program got E's env key
-		{"probe-no-handoff", "FAIL"},         // the program's documents show PCR20's first value
+		{"probe-no-handoff", "FAIL"},         // the program runs before the hand-off: PCR20 unextended
 		{"probe-unlocked", "FAIL"},           // PCR20 was not locked: the program extended it
 		{"probe-no-role", "FAIL"},            // STS refused the program: KMS never judged a call
 		{"probe-other-code", "FAIL"},         // refused, but not by the key policy (AccessDeniedException)
@@ -1762,15 +1758,15 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"env-image-server":  "another owner's box (by the guest) True, another image's box (by the guest) False",
 				"env-leak-log":      "canaries in 1 files ['" + filepath.Join(stand.dir, "sandboxd.log") + "']",
 				"env-leak-file":     "canaries in 1 files ['" + filepath.Join(stand.dir, "run", "boot.json") + "']",
-				"probe-env-answered": "E's own program refused the env key False and the disk key True (PCR20 the second value True, " +
+				"probe-env-answered": "E's own program refused the env key False and the disk key True (PCR20 the hand-off's value True, " +
 					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'answered', 'decrypt': 'AccessDeniedException'})",
 				"probe-disk-answered":  "E's own program refused the env key True and the disk key False",
-				"probe-other-answered": "'s program refused E's env key False (PCR20 the second value True, locked True, role taken True",
-				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (PCR20 the second value False, locked True",
-				"probe-unlocked":       "E's own program refused the env key True and the disk key True (PCR20 the second value True, locked False",
-				"probe-no-role":        "E's own program refused the env key False and the disk key False (PCR20 the second value True, locked True, role taken False",
+				"probe-other-answered": "'s program refused E's env key False (PCR20 the hand-off's value True, locked True, role taken True",
+				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (PCR20 the hand-off's value False, locked True",
+				"probe-unlocked":       "E's own program refused the env key True and the disk key True (PCR20 the hand-off's value True, locked False",
+				"probe-no-role":        "E's own program refused the env key False and the disk key False (PCR20 the hand-off's value True, locked True, role taken False",
 				"probe-other-code":     "codes {'sts': 'answered', 'derive': 'ValidationException', 'decrypt': 'AccessDeniedException'}",
-				"probe-silent":         "E's own program refused the env key False and the disk key False (PCR20 the second value False, locked False, role taken False; codes {})",
+				"probe-silent":         "E's own program refused the env key False and the disk key False (PCR20 the hand-off's value False, locked False, role taken False; codes {})",
 			}[c.fault]; ok && !strings.Contains(string(out), why) {
 				t.Errorf("fault %s: the output lacks %q\n%s", c.fault, why, out)
 			}

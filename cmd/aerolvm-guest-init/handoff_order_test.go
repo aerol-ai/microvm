@@ -101,16 +101,16 @@ func TestLockKernel(t *testing.T) {
 const lockSteps = "set kernel/hotplug, set kernel/modprobe, set kernel/modules_disabled, set kernel/kexec_load_disabled"
 
 // The whole boot through run, in the order that keeps KMS from the
-// sandbox's code: the helpers emptied first, BOOT's extend, then (DONE)
-// the hand-off, the root switch and the agent, nothing in between.
+// sandbox's code: the helpers emptied first, documents with no PCR20 until
+// DONE, then the hand-off, the root switch and the agent, nothing in
+// between.
 func TestRunOrder(t *testing.T) {
 	f := bootSystem(t)
 	f.pidVal, f.dials, f.host = 1, []error{nil}, "BOOT "+bootArg(t, goodConfig())+"\nATTEST 01\nDISK\nDONE\n"
 	if err := run(f, 1); err == nil || !strings.Contains(err.Error(), "fake exec returned") {
 		t.Fatalf("run = %v, want the start's exec", err)
 	}
-	want := lockSteps + ", extend " + handoffBoot + ", document with PCR20 boot, extend " + handoffRun +
-		", lock, switch root, exec"
+	want := lockSteps + ", document without PCR20, extend " + handoffRun + ", lock, switch root, exec"
 	if got := strings.Join(f.handoff, ", "); got != want {
 		t.Fatalf("steps:\n got %s\nwant %s", got, want)
 	}

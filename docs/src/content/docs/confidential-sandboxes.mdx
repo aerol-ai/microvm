@@ -15,12 +15,12 @@ This gives you three things:
 
 ## How it works
 
-1. The worker boots the guest. Before any of the sandbox's code runs, the guest measures what it is into four PCRs and locks them: the image (PCR16), the profile (PCR17), the sandbox and its owner (PCR18), and the KMS key, role, region and issuer (PCR19). It also sets PCR20, the hand-off, to its first value.
+1. The worker boots the guest. Before any of the sandbox's code runs, the guest measures what it is into four PCRs and locks them: the image (PCR16), the profile (PCR17), the sandbox and its owner (PCR18), and the KMS key, role, region and issuer (PCR19). It leaves PCR20, the hand-off, open. An attestation document lists only the PCRs that are locked, so the guest's documents have no PCR20 yet.
 2. The guest makes a new RSA key and asks its Nitro Security Module for an attestation document. The document carries the guest's public key and a nonce that an AerolVM server made.
 3. The worker takes the document to a server. The server checks it: AWS's signature, the nonce, the time, the release's PCR0, PCR1, PCR2 and PCR6, and the sandbox's own PCR16 to PCR19. Only then does it sign the sandbox's OIDC token, with the sandbox's ID as an AWS session tag, and seal it to the guest's key. The worker carries the sealed token back. It cannot open it.
 4. The guest opens the token and calls AWS STS to assume your role. Then it asks KMS for the disk key, sending its attestation document. KMS checks the document against your key policy and answers with the key encrypted to the guest's own key.
 5. On the first boot KMS makes a new key, and the worker keeps only the copy wrapped by your KMS key. On a start, the guest sends that copy back and KMS unwraps it.
-6. Before any file of the sandbox can run, the guest moves PCR20 to its second value and locks it. Your key policy accepts only the first value, so from then on KMS refuses every document made inside the sandbox, even one made by root.
+6. Before any file of the sandbox can run, the guest extends PCR20 and locks it. From then on every attestation document shows PCR20, and your key policy refuses any document that shows it. The key answers only before the hand-off; after it, every attestation shows PCR20 and KMS refuses, even a document made by root.
 
 The same release happens about every half hour for the sandbox's programs: a new key and a new document each time.
 
@@ -93,7 +93,7 @@ Give that role this trust policy:
 
 ## Step 2: write the key policy
 
-Use a KMS key that holds only confidential sandboxes' disk keys. Add these six statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows four PCR values, and only for the sandbox its session names. The other five refuse, to everyone, every call that could hand out the key's material, unless it carries an attestation document with those same four PCR values:
+Use a KMS key that holds only confidential sandboxes' disk keys. Add these six statements to its key policy, next to the statement that keeps your account as the key's admin. The first lets the role use the key only from a guest whose document shows three PCR values and no PCR20, and only for the sandbox its session names. The other five refuse, to everyone, every call that could hand out the key's material, unless it carries an attestation document with those same three PCR values and no PCR20:
 
 ```json
 [
@@ -107,9 +107,9 @@ Use a KMS key that holds only confidential sandboxes' disk keys. Add these six s
       "StringEqualsIgnoreCase": {
         "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>",
         "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3",
-        "kms:RecipientAttestation:PCR19": "<your PCR19, see below>",
-        "kms:RecipientAttestation:PCR20": "802d51d766f922046e67b3b084a57457c72f6eb2e4784c1760660d2ccb664bc25d8260646eb3a6a0bad7c585aa247534"
+        "kms:RecipientAttestation:PCR19": "<your PCR19, see below>"
       },
+      "Null": { "kms:RecipientAttestation:PCR20": "true" },
       "StringEquals": {
         "kms:EncryptionContext:sandbox": "${aws:PrincipalTag/sandbox}",
         "kms:EncryptionContext:purpose": "disk"
@@ -163,7 +163,7 @@ Use a KMS key that holds only confidential sandboxes' disk keys. Add these six s
     "Action": ["kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"],
     "Resource": "*",
     "Condition": {
-      "StringNotEqualsIgnoreCase": { "kms:RecipientAttestation:PCR20": "802d51d766f922046e67b3b084a57457c72f6eb2e4784c1760660d2ccb664bc25d8260646eb3a6a0bad7c585aa247534" }
+      "Null": { "kms:RecipientAttestation:PCR20": "false" }
     }
   }
 ]
@@ -175,11 +175,11 @@ The five `Deny` statements matter because the first statement is not the only wa
 - **`AerolVMNoKeyMaterialForAnotherImage`: a document that is not of AerolVM's guest image.** Its PCR0 is not one you list. This stops a principal with its own grant on the key from taking the key into an enclave it built itself.
 - **`AerolVMNoKeyMaterialUnlessSealed`: a guest that is not `sealed`.** Its PCR17 is not the `sealed` value. The host can run commands in an `open` guest and read what it got, so this stops a principal with its own grant from booting AerolVM's image as `open` and reading the key out.
 - **`AerolVMNoKeyMaterialForAnotherRoleOrIssuer`: a guest set up for another key, role, region or issuer.** Its PCR19 is not yours. With your role and issuer, a guest's token comes only from an AerolVM server, after the server checks the guest's image and agent (PCR16) and its sandbox (PCR18). A guest set up for someone else's role and issuer takes any token its host hands it, and runs any agent its host names. So without this statement, root on a worker, with a grant of its own, could open a stopped sandbox's disk under an agent of its own.
-- **`AerolVMNoKeyMaterialAfterTheHandoff`: a document made after the sandbox's code started.** Its PCR20 is not the first value. The sandbox's own code can ask the Nitro Security Module for a document, and the sandbox has your role. Without this statement, a program in a sandbox could send its own document to KMS and take its sandbox's disk key out of the guest, or, with the env key, open another sandbox's sealed env.
+- **`AerolVMNoKeyMaterialAfterTheHandoff`: a document made after the sandbox's code started.** It shows PCR20, so `Null` is false. The sandbox's own code can ask the Nitro Security Module for a document, and the sandbox has your role. Without this statement, a program in a sandbox could send its own document to KMS and take its sandbox's disk key out of the guest, or, with the env key, open another sandbox's sealed env.
 
 That is why these four PCRs are enough. PCR16 and PCR18 change with every image and sandbox, so no key policy can list them: the server checks them, PCR19 makes sure every guest that gets the key went through that check, and PCR20 makes sure only the guest's first program asks.
 
-They are separate statements because all the conditions of one statement must hold for it to apply: one statement with every condition would refuse only a call that fails them all. A "not equal" condition is also true when the value is missing, so the last four refuse a call with no document too; the `Null` statement says it plainly. Use the same values as in the first statement.
+They are separate statements because all the conditions of one statement must hold for it to apply: one statement with every condition would refuse only a call that fails them all. A "not equal" condition is also true when the value is missing, so the three "not equal" statements refuse a call with no document too; the first `Null` statement says it plainly. Use the same values as in the first statement.
 
 The calls they refuse:
 
@@ -194,7 +194,7 @@ What each condition of the first statement holds:
 - **PCR0** is the guest image of an AerolVM release: its kernel, command line and first program. Take it from that release's `nitro-guest_x86_64.pcrs.json`, and [check it yourself](/firecracker-architecture/#verify-the-pcrs-of-a-release) if you like.
 - **PCR17** is the `sealed` profile. The value above is the same for every release.
 - **PCR19** is this key, this role, the key's region and your issuer. It stops a guest that was set up for another key or role.
-- **PCR20** is the hand-off. The guest extends it once, with `aerolvm-handoff/1 boot`, before it asks KMS for anything, and once more, with `aerolvm-handoff/1 run`, before any file of the sandbox can run. Then it locks it. The value above is the first one, the same in every release that has the hand-off. A guest from a release before the hand-off has no PCR20, so add the PCR20 lines only once every confidential node runs a release that makes it. Until then, leave the PCR20 lines out.
+- **No PCR20** is the hand-off. An attestation document lists only the PCRs that are locked when it is made. The guest leaves PCR20 open while it asks KMS for the disk key and the sealed env, so those documents have no PCR20. Before any file of the sandbox can run, it extends PCR20 with `aerolvm-handoff/1 run` and locks it, and a lock cannot be undone, so every document made after that shows PCR20. The key answers only before the hand-off; after it, every attestation shows PCR20 and KMS refuses. That is why the policy asks for no PCR20 rather than a value: a document never shows PCR20 while it is open.
 - **The encryption context** holds the sandbox's ID. KMS makes each disk key with it, and the condition matches it to the session tag in the role's session, so one sandbox's guest cannot open another sandbox's disk.
 
 Each PCR holds `SHA-384(48 zero bytes || SHA-384(text))`. PCR19's text is:
@@ -264,7 +264,7 @@ Compute it with any SDK language:
 <Aside type="caution">
 PCR0 changes with every AerolVM release that changes the guest. Before you upgrade the workers, add the new release's PCR0 to the policy, in the first statement and in the `AerolVMNoKeyMaterialForAnotherImage` statement (a condition value can be a list; in the `Deny`, a list refuses only a PCR0 that matches none of its values), or the upgraded workers cannot start stopped sandboxes or make new ones. Remove the old value once no worker runs the old release.
 
-A release does not change PCR17, PCR19 or PCR20. PCR19 changes only when you change the key, the role, the region or the issuer: then put the new value in the first statement and in the `AerolVMNoKeyMaterialForAnotherRoleOrIssuer` statement. PCR20 is new: upgrade every worker to a release with the hand-off first, then add its condition to the first statement and the `AerolVMNoKeyMaterialAfterTheHandoff` statement.
+A release does not change PCR17, PCR19 or the PCR20 conditions. PCR19 changes only when you change the key, the role, the region or the issuer: then put the new value in the first statement and in the `AerolVMNoKeyMaterialForAnotherRoleOrIssuer` statement. The PCR20 conditions are new, and you can add them before you upgrade. A guest from an older release never locks PCR20, so its documents have no PCR20 and pass them. That also means they protect only guests of a release with the hand-off: an older release's guest is stopped only when you remove its PCR0.
 </Aside>
 
 ### The env key's policy
@@ -282,15 +282,15 @@ A sandbox can get its environment as a sealed env, sealed to a second KMS key of
     "StringEqualsIgnoreCase": {
       "kms:RecipientAttestation:PCR0": "<PCR0 from nitro-guest_x86_64.pcrs.json>",
       "kms:RecipientAttestation:PCR17": "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3",
-      "kms:RecipientAttestation:PCR19": "<your PCR19, the disk key's>",
-      "kms:RecipientAttestation:PCR20": "802d51d766f922046e67b3b084a57457c72f6eb2e4784c1760660d2ccb664bc25d8260646eb3a6a0bad7c585aa247534"
+      "kms:RecipientAttestation:PCR19": "<your PCR19, the disk key's>"
     },
+    "Null": { "kms:RecipientAttestation:PCR20": "true" },
     "StringEquals": { "kms:KeyAgreementAlgorithm": "ECDH" }
   }
 }
 ```
 
-PCR19 is the disk key's value: it names the disk key, the role, the region and your issuer, which is how the guest that opens the env got its token. `DeriveSharedSecret` takes no encryption context, so this key cannot name the sandbox the way the disk key does. The sandbox's record does instead: the server releases a token only to a guest whose PCR16 shows the sealed env the sandbox was made with, and the guest checks that the sealed env names its own image, owner and program. PCR20 matters even more here than on the disk key: without it, the program in any sandbox with your role could ask for another sandbox's env.
+PCR19 is the disk key's value: it names the disk key, the role, the region and your issuer, which is how the guest that opens the env got its token. `DeriveSharedSecret` takes no encryption context, so this key cannot name the sandbox the way the disk key does. The sandbox's record does instead: the server releases a token only to a guest whose PCR16 shows the sealed env the sandbox was made with, and the guest checks that the sealed env names its own image, owner and program. The PCR20 conditions matter even more here than on the disk key: without them, the program in any sandbox with your role could ask for another sandbox's env.
 
 Give the workers the env key in two settings: `SB_CONFIDENTIAL_ENV_KEY_ARN`, its full ARN, and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, its public key in base64 (the DER that KMS `GetPublicKey` returns). Set both on every server and ingress node too, with the same values. `GET /v1/confidential` tells a client which key to seal to, and the node that gets the call answers it from its own settings: the call is never forwarded. With the Helm chart, put both in `worker.extraEnv`: like every `SB_CONFIDENTIAL_*` setting there, they reach the servers and gateways as well.
 
@@ -556,9 +556,9 @@ The `open` profile allows everything, as on any sandbox. By default a server rel
 | PCR17: the profile | the server (`SB_CONFIDENTIAL_PROFILES`, `sealed` by default), and your key policy | an `open` guest getting your key |
 | PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
 | PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
-| PCR20: the hand-off | your key policy | the sandbox's own code getting your key with a document it made itself |
+| PCR20: the hand-off (no PCR20 before it) | your key policy | the sandbox's own code getting your key with a document it made itself |
 | the sandbox's ID in the encryption context | your key policy, with the session tag | one sandbox opening another's disk |
-| a document with your PCR0, PCR17, PCR19 and PCR20 on every call that returns key material | your key policy (the five `Deny` statements) | anyone, even an admin or a principal with its own grant, getting the key in the clear, into an enclave of another image, into an `open` guest, into a guest that skips the server's checks, or into the sandbox's own code |
+| a document with your PCR0, PCR17 and PCR19, and no PCR20, on every call that returns key material | your key policy (the five `Deny` statements) | anyone, even an admin or a principal with its own grant, getting the key in the clear, into an enclave of another image, into an `open` guest, into a guest that skips the server's checks, or into the sandbox's own code |
 | the `sandbox` session tag | your role's trust policy | an ordinary sandbox's token becoming the role |
 
 The server's checks run on a server, not on the worker, once your cluster's servers sign tokens. On a single node the node is its own server, so root on that machine holds the signing key and the list of known agents. Your key policy still refuses any guest that is not AerolVM's image, `sealed`, and set up for your key and role. But it cannot check PCR16 or PCR18, so root there could open a sandbox's disk under an agent of its own, or another program. If you must guard against root on the machines that run confidential sandboxes, use a cluster whose servers sign tokens, and do not run confidential sandboxes on the servers.

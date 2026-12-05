@@ -23,22 +23,16 @@ func TestMeasuredPCR(t *testing.T) {
 	}
 }
 
-// The hand-off's two values, computed by hand: the pinned one is one
-// extend with BOOT's text, the other a second extend with start's on top.
-// Neither is zeros, and they differ.
+// The hand-off's value, computed by hand: one extend with start's text
+// from zeros. It is not zeros, and PCR20 is past the measured PCR16-19.
 func TestHandoff(t *testing.T) {
-	boot := sha512.Sum384([]byte("aerolvm-handoff/1 boot"))
-	pinned := sha512.Sum384(append(make([]byte, 48), boot[:]...))
 	run := sha512.Sum384([]byte("aerolvm-handoff/1 run"))
-	after := sha512.Sum384(append(pinned[:], run[:]...))
-	if got := HandoffPinnedHex(); got != hex.EncodeToString(pinned[:]) || got != MeasuredPCRHex(HandoffBootMeasure) {
-		t.Fatalf("HandoffPinnedHex = %s", got)
-	}
+	after := sha512.Sum384(append(make([]byte, 48), run[:]...))
 	if got := HandoffAfterHex(); got != hex.EncodeToString(after[:]) {
 		t.Fatalf("HandoffAfterHex = %s", got)
 	}
-	if HandoffPinnedHex() == HandoffAfterHex() || !bytes.Equal(ExtendedPCR(), make([]byte, 48)) || HandoffPCR <= 19 {
-		t.Fatalf("PCR%d: pinned %s, after %s", HandoffPCR, HandoffPinnedHex(), HandoffAfterHex())
+	if bytes.Equal(after[:], make([]byte, 48)) || !bytes.Equal(ExtendedPCR(), make([]byte, 48)) || HandoffPCR <= 19 {
+		t.Fatalf("PCR%d: after %s", HandoffPCR, HandoffAfterHex())
 	}
 }
 

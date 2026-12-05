@@ -54,33 +54,30 @@ const (
 	KMSNone = "aerolvm-kms/1 none"
 )
 
-// The hand-off (PCR20). The init extends PCR20 twice. At BOOT, before any
-// KMS call, with HandoffBootMeasure, and it leaves PCR20 open. Then, as
-// its last step before it runs the agent, with HandoffRunMeasure, and it
-// locks PCR20. So every document the init makes for KMS (the disk key,
-// the sealed env) shows HandoffPinnedHex, and every document the agent or
-// the sandbox's program makes shows HandoffAfterHex. A customer's key
-// policy pins PCR20 to HandoffPinnedHex, in its Allow and in a Deny: only
-// the init, before any sandbox code runs, gets an answer from the key.
-// The pin is a value, not zeros: a document leaves out a PCR no one
-// extended, and a policy cannot pin a PCR the document leaves out. The
-// server's release check does not compare PCR20 (internal/service
-// checkReleaseDocument).
+// The hand-off (PCR20). A document from the NSM lists only the PCRs that
+// are locked when it is made: "map of all locked PCRs at the moment the
+// attestation document was generated" (aws-nitro-enclaves-nsm-api,
+// docs/attestation_process.md, the AttestationDocument's pcrs). The init
+// leaves PCR20 open through BOOT and DISK, so every document it makes for
+// KMS (the disk key, the sealed env) has no PCR20. As its last step
+// before it runs the agent, the init extends PCR20 once with
+// HandoffRunMeasure and locks it, so every document the agent or the
+// sandbox's program makes shows PCR20 (HandoffAfterHex). A lock is never
+// undone. A customer's key policy answers only a document with no PCR20
+// (a Null condition in its Allow) and denies any document that shows one
+// (a Null condition in a Deny): the key answers only before the hand-off,
+// so only the init, before any sandbox code runs, gets an answer. A pinned
+// value cannot work: the init's documents leave an open PCR out, whatever
+// it holds. The server's release check does not compare PCR20
+// (internal/service checkReleaseDocument).
 const (
-	HandoffPCR         = 20
-	HandoffBootMeasure = "aerolvm-handoff/1 boot"
-	HandoffRunMeasure  = "aerolvm-handoff/1 run"
+	HandoffPCR        = 20
+	HandoffRunMeasure = "aerolvm-handoff/1 run"
 )
-
-// HandoffPinnedHex is PCR20 in every document the init makes for KMS, in
-// lower-case hex: the value a key policy pins.
-func HandoffPinnedHex() string { return hex.EncodeToString(ExtendedPCR(HandoffBootMeasure)) }
 
 // HandoffAfterHex is PCR20 after the hand-off, in lower-case hex: what the
 // agent's and the program's documents show, and KMS refuses.
-func HandoffAfterHex() string {
-	return hex.EncodeToString(ExtendedPCR(HandoffBootMeasure, HandoffRunMeasure))
-}
+func HandoffAfterHex() string { return MeasuredPCRHex(HandoffRunMeasure) }
 
 // The profiles (PCR17). ProfileOpen allows every host operation, as every
 // sandbox does without this tier. ProfileSealed refuses the host's exec,

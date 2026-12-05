@@ -87,9 +87,10 @@ Checks, each recorded:
      PCR20 and tries one more extend, then asks KMS, with a Recipient
      document of its own, for DeriveSharedSecret on E's box and Decrypt of
      E's disk key, as E's init did before the program started. PCR20 must
-     be the hand-off's second value and locked, STS must give it the role,
-     and KMS must refuse both (AccessDeniedException): both key policies
-     pin PCR20's first value. Then sandbox Y, another sealed sandbox, runs
+     be the hand-off's value and locked (so the program's documents list
+     it), STS must give it the role, and KMS must refuse both
+     (AccessDeniedException): both key policies deny a document that
+     lists PCR20. Then sandbox Y, another sealed sandbox, runs
      the probe with E's box's one-time key and no disk key: refused too.
      Y is deleted. Last, a leak check: neither canary is in any file under
      the logs (sandboxd's and journald's), sandboxd's and the jailer's
@@ -185,11 +186,10 @@ PROBE_URL = os.environ.get("SPB_PROBE_URL", "http://%s:" + str(PROBE_PORT) + "/"
 PROBE_WAIT_S = float(os.environ.get("SPB_PROBE_WAIT_S", "60"))
 # Sandbox Y's program: the probe alone.
 PROBE_PROGRAM = ["/bin/sh", "-c", PROBE_SH]
-# PCR20's two texts (pkg/confidential HandoffBootMeasure and
-# HandoffRunMeasure): the init extends PCR20 with the first before its
-# first KMS call, and with the second, and locks it, just before the
-# sandbox's agent and program start.
-HANDOFF_BOOT, HANDOFF_RUN = "aerolvm-handoff/1 boot", "aerolvm-handoff/1 run"
+# PCR20's text (pkg/confidential HandoffRunMeasure): the init leaves PCR20
+# open through its KMS calls and extends it with this, and locks it, just
+# before the sandbox's agent and program start.
+HANDOFF_RUN = "aerolvm-handoff/1 run"
 # E's program serves the SHA-256 of its sealed env on 8080, and runs the
 # probe beside it.
 ENV_PROGRAM = ["/bin/sh", "-c",
@@ -758,10 +758,9 @@ def box_public_key(b64):
 
 def handoff_after():
     """PCR20 after the hand-off, as the program's own documents show it:
-    the first value extended with the second text (pkg/confidential
+    one extend with its text from zeros (pkg/confidential
     HandoffAfterHex)."""
-    first = bytes.fromhex(spb_guest.measure(HANDOFF_BOOT.encode()))
-    return hashlib.sha384(first + hashlib.sha384(HANDOFF_RUN.encode()).digest()).hexdigest()
+    return spb_guest.measure(HANDOFF_RUN.encode())
 
 
 def push_probe(ip, job):
@@ -829,8 +828,8 @@ def denied(c):
 
 def after_handoff(sid, job, disk):
     """The probe run in sid's own program (part h), and its checks: it ran
-    there; its documents show PCR20's second value, locked, and one more
-    extend was refused; STS gave it the role, so KMS saw its calls; and
+    there; its documents list PCR20 at the hand-off's value, locked, and
+    one more extend was refused; STS gave it the role, so KMS saw its calls; and
     KMS refused each (the env key, and the disk key when disk) with
     AccessDeniedException."""
     st, js, _ = call("GET", "/v1/sandboxes/" + sid)
@@ -998,8 +997,8 @@ def sealed_env(body, digest, agent, env, say):
     # The hand-off: E's own program, now running, asks KMS for what E's
     # init asked before it started (the env key on E's box, E's disk key),
     # with E's own role and token; then another sandbox's program asks for
-    # E's env key. KMS must refuse each: their documents show PCR20's
-    # second value, and both key policies pin the first.
+    # E's env key. KMS must refuse each: their documents list PCR20, and
+    # both key policies deny a document that lists PCR20.
     epk = box_public_key(box)
     if r["back_after_start"] and epk and wrapped_of(m):
         r["own_probe"] = after_handoff(sid, {"ran_in": sid, "region": env.get("REGION", ""), "env_key_arn": env["ENV_KEY_ARN"],
@@ -1032,8 +1031,8 @@ def sealed_env(body, digest, agent, env, say):
         "stopped, manifest keeps the box %s; started again, the env is back %s; refused with no token: a swapped box (by the server) %s, "
         "no box (by the server) %s, another owner's box (by the guest) %s, another image's box (by the guest) %s; serves after %s; "
         "no-document call denied %s; canaries in %d files %s; after the hand-off: E's own program refused the env key %s and "
-        "the disk key %s (PCR20 the second value %s, locked %s, role taken %s; codes %s), Y %s's program refused E's env key %s "
-        "(PCR20 the second value %s, locked %s, role taken %s; codes %s)"
+        "the disk key %s (PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s), Y %s's program refused E's env key %s "
+        "(PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s)"
         % (sid, r["create_ms"], r["pcr16_env"], r["released"], r["reaches_program"], r["manifest_keeps_box"], r["back_after_start"],
            (r.get("swapped") or {}).get("ok"), (r.get("dropped") or {}).get("ok"), (r.get("other_owner") or {}).get("ok"),
            (r.get("other_image") or {}).get("ok"), r.get("serves_after_refusals"), r["no_document_denied"], len(found), found[:5],

@@ -169,7 +169,7 @@ func TestBuildDiskWithKMSFreshDocumentPerTry(t *testing.T) {
 				if a, ok := m["Attestation"].(map[string]any); ok {
 					if pub, _ := a["public_key"].([]byte); pub != nil {
 						n++
-						f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now().Add(time.Duration(n)*time.Second), pub)
+						f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now().Add(time.Duration(n)*time.Second), pub, f.lockedPCRs())
 						return attestationAnswer(f.nsmDoc), nil
 					}
 				}
@@ -342,7 +342,7 @@ func TestInstallAgentOnly(t *testing.T) {
 // indefinite-length map with integer keys, tagged or not.
 func TestDocTimestamp(t *testing.T) {
 	at := time.UnixMilli(1_800_000_000_123).UTC()
-	doc := coseDoc(at, []byte("pub"))
+	doc := coseDoc(at, []byte("pub"), map[int][]byte{0: make([]byte, 48)})
 	for name, d := range map[string][]byte{"untagged": doc, "tag 18": append([]byte{0xD2}, doc...)} {
 		got, err := docTimestamp(d)
 		if err != nil || !got.Equal(at) {

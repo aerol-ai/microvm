@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -11,10 +12,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -423,6 +427,8 @@ func confidentialFixture(t *testing.T, init *fakeInit) *driverFixture {
 func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 	init := &fakeInit{}
 	f := confidentialFixture(t, init)
+	var logs bytes.Buffer
+	f.driver.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	timed, timing := createtiming.With(context.Background())
 	ctx := sbruntime.WithCreateOwner(timed, "team:acme")
 	state, err := f.driver.Create(ctx, models.CreateSandboxRequest{
@@ -505,6 +511,11 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 	if m, ok := f.driver.guestMeasureOf("sb-conf"); !ok || m.Owner != "team:acme" {
 		t.Fatalf("measure kept %+v %v", m, ok)
 	}
+	// The node's log names the PCRs the document lists, on one line, with
+	// no values: the published PCR0-2 and PCR6, PCR16-19, and no PCR20.
+	if got := docLogLines(logs.String()); len(got) != 1 || !strings.HasSuffix(got[0], " sandbox_id=sb-conf pcrs=0-2,6,16-19") || regexp.MustCompile(`[0-9a-f]{96}`).MatchString(got[0]) {
+		t.Fatalf("the document's log lines %q\n%s", got, logs.String())
+	}
 	if _, err := os.Stat(filepath.Join(f.vmm.runDir, hostVsockUDSName+"_5000")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the init's socket is left after the boot: %v", err)
 	}
@@ -512,6 +523,59 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 		t.Errorf("no fc_guest_init stage: %v", stageMap(timing))
 	}
 }
+
+// docLogLines are the log's lines about the guest's attestation document.
+func docLogLines(logs string) []string {
+	var out []string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, `msg="firecracker create: the guest's attestation document"`) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// pcrIndices names a document's PCRs by index, runs as ranges.
+func TestPCRIndices(t *testing.T) {
+	set := func(idx ...int) map[int][]byte {
+		m := map[int][]byte{}
+		for _, i := range idx {
+			m[i] = make([]byte, 48)
+		}
+		return m
+	}
+	span := func(from, to int, more ...int) map[int][]byte {
+		var idx []int
+		for i := from; i <= to; i++ {
+			idx = append(idx, i)
+		}
+		return set(append(idx, more...)...)
+	}
+	for _, c := range []struct {
+		pcrs map[int][]byte
+		want string
+	}{
+		{nil, "none"},
+		{set(3), "3"},
+		{span(0, 19), "0-19"},
+		{span(0, 20), "0-20"},
+		{span(0, 15, 17, 19), "0-15,17,19"},
+		{set(0, 1, 2, 6, 16, 17, 18, 19), "0-2,6,16-19"},
+		{set(20, 0, 31), "0,20,31"},
+	} {
+		if got := pcrIndices(c.pcrs); got != c.want {
+			t.Errorf("pcrIndices(%v) = %q, want %q", slices.Sorted(maps.Keys(c.pcrs)), got, c.want)
+		}
+	}
+}
+
+// kmsRefusal is the init's answer to a DISK that KMS refused, with the
+// longest role and session names IAM takes (64 characters each). The last
+// words say which policy refused, so an error must keep all of it.
+var kmsRefusal = "ERR the disk's key: KMS GenerateDataKey: HTTP 400 AccessDeniedException: User: arn:aws:sts::111122223333:assumed-role/" +
+	strings.Repeat("r", 64) + "/" + strings.Repeat("s", 64) +
+	" is not authorized to perform: kms:GenerateDataKey on resource: arn:aws:kms:us-east-1:111122223333:key/" +
+	"1234abcd-12ab-34cd-56ef-1234567890ab with an explicit deny in a resource-based policy"
 
 // Each way the init can let the boot down fails the create, which unwinds
 // as every failed create does: the VM ends and the slot goes back.
@@ -528,6 +592,7 @@ func TestCreate_NitroConfidentialFailures(t *testing.T) {
 		{"a PCR other than the measure's", &fakeInit{measured: "MEASURED " + strings.Repeat("ab", 48) + " x y z"}, "PCR16 is abab", "measure_mismatch"},
 		{"not four values", &fakeInit{measured: "MEASURED 1 2"}, "not 4 PCR values", "guest_failed"},
 		{"the disk fails", &fakeInit{ready: "ERR encrypt the disk: EINVAL"}, "the guest could not build its disk: ERR encrypt the disk", "guest_failed"},
+		{"KMS refuses the disk key: the whole reason is kept", &fakeInit{ready: kmsRefusal}, "the guest could not build its disk: " + kmsRefusal, "guest_failed"},
 		{"a wrapped key from a guest with no KMS", &fakeInit{ready: "READY d3JhcHBlZA=="}, "with a wrapped key it should not have made", "guest_failed"},
 		{"no document", &fakeInit{doc: "ERR nsm: no /dev/nsm"}, "no attestation document: ERR nsm", "no_document"},
 		{"a document that is not base64", &fakeInit{doc: "DOC !!!"}, "not base64", "no_document"},
@@ -671,7 +736,8 @@ func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
 	}
 	liveDoc := "DOC " + strings.TrimSpace(string(raw))
 	at := time.UnixMilli(1796200195814)
-	d := New(Config{}, nil)
+	var logs bytes.Buffer
+	d := New(Config{}, slog.New(slog.NewTextHandler(&logs, nil)))
 	rec := &attestRecorder{}
 	d.SetGuestAttestationRecorder(rec)
 	d.guestAttest = guestAttestPolicy{
@@ -711,6 +777,12 @@ func TestBootMeasuredGuestChecksALiveDocument(t *testing.T) {
 	got := rec.results()
 	if len(got) != 1 || !got[0].Verified || got[0].PCR0 != d.guestAttest.pcrs[0] || got[0].PCR18 != m.pcrs()[2] {
 		t.Fatalf("recorded %+v", got)
+	}
+	// The real document lists PCR0-15, which the Nitro System locks, and
+	// the PCR16-18 that guest locked: no PCR19, which it did not measure,
+	// and nothing past it. A document lists only locked PCRs.
+	if got := docLogLines(logs.String()); len(got) != 1 || !strings.HasSuffix(got[0], " sandbox_id=sb-35463c6a0e685da9 pcrs=0-18") {
+		t.Fatalf("the live document's log lines %q", got)
 	}
 	// The same document an hour later is a replay: refused.
 	d.guestAttest.now = func() time.Time { return at.Add(time.Hour) }
@@ -1064,7 +1136,10 @@ func TestPrepareMeasuredBoot(t *testing.T) {
 	if err := none.finish(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := guestLine(strings.Repeat("x", 400)); len(got) != 303 || !strings.HasSuffix(got, "...") {
+	if got := guestLine(strings.Repeat("x", 2000)); len(got) != guestLineMax+3 || !strings.HasSuffix(got, "...") {
 		t.Fatalf("guestLine = %d bytes", len(got))
+	}
+	if got := guestLine(kmsRefusal); got != kmsRefusal {
+		t.Fatalf("guestLine cut a KMS refusal to %q", got)
 	}
 }

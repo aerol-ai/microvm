@@ -46,9 +46,10 @@
 //	    it once more, then asks KMS with a Recipient document of its own
 //	    for what the init asks before the hand-off: DeriveSharedSecret on
 //	    the env key with a box's one-time key and, when the job names the
-//	    disk key, Decrypt of a wrapped disk key. Both key policies pin
-//	    PCR20's first value, so each must be refused. It prints one JSON
-//	    line, with no secret: an answered call only as SHA-256.
+//	    disk key, Decrypt of a wrapped disk key. Its documents list PCR20,
+//	    locked at the hand-off, and both key policies deny a document that
+//	    lists PCR20, so each must be refused. It prints one JSON line, with
+//	    no secret: an answered call only as SHA-256.
 //
 // The guest's calls, in order: PCR16 extended with the job's text and
 // locked (the run's key policies pin it: this guest is not the release's
@@ -413,8 +414,9 @@ func spikeRun(nsm func([]byte) ([]byte, error), sleep func(time.Duration), j spi
 }
 
 // spikeProbePCR is the hand-off PCR (pkg/confidential HandoffPCR): the
-// init extends it once before its first KMS call and again, and locks
-// it, just before the sandbox's agent and program start.
+// init leaves it open through its KMS calls, so its documents leave it
+// out, and extends it once, and locks it, just before the sandbox's agent
+// and program start, so every later document lists it.
 const spikeProbePCR = 20
 
 // spikeProbeJob is what spb_kms.py hands a sandbox's own program with the
@@ -486,9 +488,9 @@ func spikeProbeMain(args []string, nsm func([]byte) ([]byte, error), sleep func(
 
 // spikeProbe reads PCR20, tries to extend it once more, and then makes
 // the job's KMS calls with a Recipient document of its own, through the
-// init's own client. After the hand-off each must be refused: the
-// documents show PCR20's second value, and both key policies pin the
-// first.
+// init's own client. After the hand-off each must be refused: PCR20 is
+// locked, so the documents list it, and both key policies deny a
+// document that lists PCR20.
 func spikeProbe(nsm func([]byte) ([]byte, error), sleep func(time.Duration), j spikeProbeJob, role, token string) (res spikeProbeResult) {
 	res.RanIn = j.RanIn
 	raw, err := nsm(describePCRRequest(spikeProbePCR))

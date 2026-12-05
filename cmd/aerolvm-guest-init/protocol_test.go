@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -217,29 +218,6 @@ func nonceOf(t *testing.T, req []byte) []byte {
 	return nonce
 }
 
-// coseDoc is a document as the NSM writes one, as far as the init reads
-// it: a COSE_Sign1 whose payload is an indefinite-length map with integer
-// keys (the PCRs) and the timestamp in milliseconds.
-func coseDoc(at time.Time, pub []byte) []byte {
-	payload := []byte{0xBF}
-	payload = cborBytes(cborText(payload, "module_id"), []byte("i-test"))
-	payload = cborText(payload, "pcrs")
-	payload = append(payload, 0xBF, 0x00) // {0: ...} indefinite, an int key
-	payload = append(cborBytes(payload, make([]byte, 48)), 0xFF)
-	payload = cborText(payload, "timestamp")
-	payload = cborHead(payload, 0, 0) // placeholder replaced below
-	payload = payload[:len(payload)-1]
-	ms := uint64(at.UnixMilli())
-	payload = append(payload, 0x1B, byte(ms>>56), byte(ms>>48), byte(ms>>40), byte(ms>>32), byte(ms>>24), byte(ms>>16), byte(ms>>8), byte(ms))
-	payload = cborBytes(cborText(payload, "public_key"), pub)
-	payload = append(payload, 0xFF)
-	doc := []byte{0x84}
-	doc = cborBytes(doc, []byte{0xA1, 0x01, 0x38, 0x22})
-	doc = append(doc, 0xA0)
-	doc = cborBytes(doc, payload)
-	return cborBytes(doc, make([]byte, 96))
-}
-
 // fakeSystem plays the machine for run, BOOT and the start. Its NSM keeps
 // PCRs the way the real one does (fakeNSM) unless nsmFn replaces it; its
 // netlink acknowledges every request unless netlinkFn replaces it.
@@ -371,9 +349,30 @@ func (f *fakeSystem) nsm(req []byte) ([]byte, error) {
 	return f.fakeNSM(req)
 }
 
-// fakeNSM answers as the NSM does: Attestation with a document, ExtendPCR
-// with SHA-384(old || data) (refused once locked), LockPCR with its name,
-// GetRandom with 256 bytes.
+// lockedPCRs are the PCRs a document lists now: the locked ones ("map of
+// all locked PCRs at the moment the attestation document was generated",
+// aws-nitro-enclaves-nsm-api docs/attestation_process.md). PCR0-15 are
+// the Nitro System's, locked from the start (zeros here); the rest are
+// the ones the init locked. An open PCR is left out, extended or not.
+func (f *fakeSystem) lockedPCRs() map[int][]byte {
+	pcrs := map[int][]byte{}
+	for i := range 16 {
+		pcrs[i] = make([]byte, 48)
+	}
+	for i, locked := range f.locked {
+		if locked {
+			pcrs[i] = f.pcrs[i]
+			if pcrs[i] == nil {
+				pcrs[i] = make([]byte, 48)
+			}
+		}
+	}
+	return pcrs
+}
+
+// fakeNSM answers as the NSM does: Attestation with a document of the
+// locked PCRs (lockedPCRs), ExtendPCR with SHA-384(old || data) (refused
+// once locked), LockPCR with its name, GetRandom with 256 bytes.
 func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 	if f.pcrs == nil {
 		f.pcrs, f.locked = map[int][]byte{}, map[int]bool{}
@@ -387,12 +386,17 @@ func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 	}
 	m := v.(map[string]any)
 	if a, ok := m["Attestation"].(map[string]any); ok {
-		f.handoff = append(f.handoff, "document with PCR20 "+handoffState(f.pcrs[handoffPCR]))
+		pcrs := f.lockedPCRs()
+		if v, listed := pcrs[handoffPCR]; listed {
+			f.handoff = append(f.handoff, "document with PCR20 "+handoffState(v))
+		} else {
+			f.handoff = append(f.handoff, "document without PCR20")
+		}
 		pub, _ := a["public_key"].([]byte)
 		if pub == nil {
 			return attestationAnswer([]byte{1}), nil
 		}
-		f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now(), pub)
+		f.nsmPub, f.nsmDoc = pub, coseDoc(time.Now(), pub, pcrs)
 		return attestationAnswer(f.nsmDoc), nil
 	}
 	if e, ok := m["ExtendPCR"].(map[string]any); ok {
@@ -421,32 +425,22 @@ func (f *fakeSystem) fakeNSM(req []byte) ([]byte, error) {
 	return nil, fmt.Errorf("fake NSM: unknown request %v", m)
 }
 
-// handoffState names a PCR20 value: unextended, after BOOT's extend (the
-// value the key policies pin), after start's too, or another.
+// handoffState names a PCR20 value: unextended, after the hand-off's
+// extend, or another.
 func handoffState(v []byte) string {
 	switch {
 	case v == nil || bytes.Equal(v, make([]byte, 48)):
 		return "unextended"
-	case bytes.Equal(v, handoffValue(handoffBoot)):
-		return "boot"
-	case bytes.Equal(v, handoffValue(handoffBoot, handoffRun)):
-		return "boot+run"
+	case bytes.Equal(v, handoffValue(handoffRun)):
+		return "run"
 	}
 	return "other"
 }
 
-// afterBoot is f with PCR20 as BOOT leaves it: extended once, open.
-func afterBoot(f *fakeSystem) *fakeSystem {
-	f.pcrs, f.locked = map[int][]byte{handoffPCR: handoffValue(handoffBoot)}, map[int]bool{}
-	return f
-}
-
 // handoffText names the text an extend's SHA-384 is of.
 func handoffText(sum []byte) string {
-	for _, text := range []string{handoffBoot, handoffRun} {
-		if s := sha512.Sum384([]byte(text)); bytes.Equal(sum, s[:]) {
-			return text
-		}
+	if s := sha512.Sum384([]byte(handoffRun)); bytes.Equal(sum, s[:]) {
+		return handoffRun
 	}
 	return "another text"
 }
@@ -929,7 +923,7 @@ func TestBootGuest(t *testing.T) {
 		if got := fmt.Sprintf("%x %x %x %x", b.pcrs[0], b.pcrs[1], b.pcrs[2], b.pcrs[3]); got != wantPCRs(goodConfig()) {
 			t.Errorf("PCRs %s, want %s", got, wantPCRs(goodConfig()))
 		}
-		if got := strings.Join(f.nsmLog, ","); got != "ExtendPCR,ExtendPCR,ExtendPCR,ExtendPCR,ExtendPCR,LockPCR,LockPCR,LockPCR,LockPCR" {
+		if got := strings.Join(f.nsmLog, ","); got != "ExtendPCR,ExtendPCR,ExtendPCR,ExtendPCR,LockPCR,LockPCR,LockPCR,LockPCR" {
 			t.Errorf("NSM requests %s", got)
 		}
 		for i := 16; i <= 19; i++ {
@@ -937,8 +931,8 @@ func TestBootGuest(t *testing.T) {
 				t.Errorf("PCR%d not locked", i)
 			}
 		}
-		// PCR20 holds BOOT's extend, open for start's.
-		if got := strings.Join(f.handoff, ", "); got != "extend "+handoffBoot || f.locked[handoffPCR] || handoffState(f.pcrs[handoffPCR]) != "boot" {
+		// PCR20 is untouched and open: DISK's documents leave it out.
+		if got := strings.Join(f.handoff, ", "); got != "" || f.locked[handoffPCR] || f.pcrs[handoffPCR] != nil {
 			t.Errorf("PCR20 steps %q, value %x, locked %v", got, f.pcrs[handoffPCR], f.locked[handoffPCR])
 		}
 		// After the lock, no one changes them.
@@ -989,13 +983,6 @@ func TestBootGuest(t *testing.T) {
 			f.nsmFn = nsmFail(f, "ExtendPCR", cborBytes(cborText([]byte{0xA1, 0x69, 'E', 'x', 't', 'e', 'n', 'd', 'P', 'C', 'R', 0xA1}, "data"), []byte{1}), nil)
 		}, "extend PCR16: the NSM answered no 48-byte value"},
 		{"a lock fails", false, func(f *fakeSystem) { f.nsmFn = nsmFail(f, "LockPCR", nil, errors.New("EIO")) }, "lock PCR16: EIO"},
-		{"the hand-off's extend fails", false, func(f *fakeSystem) {
-			f.nsmFn = nsmFailPCR(f, "ExtendPCR", handoffPCR, nil, errors.New("EIO"))
-		}, "extend PCR20: nsm: EIO"},
-		{"PCR20 was extended before", false, func(f *fakeSystem) {
-			f.pcrs, f.locked = map[int][]byte{handoffPCR: handoffValue(handoffRun)}, map[int]bool{}
-		}, "extend PCR20: the NSM answered "},
-		{"PCR20 is locked", false, func(f *fakeSystem) { f.pcrs, f.locked = map[int][]byte{}, map[int]bool{handoffPCR: true} }, "extend PCR20: "},
 		{"a lock answers something else", false, func(f *fakeSystem) { f.nsmFn = nsmFail(f, "LockPCR", cborText(nil, "LockPCRs"), nil) }, "lock PCR16: the NSM did not answer LockPCR"},
 		{"no interface with the MAC", false, func(f *fakeSystem) {
 			f.linksFn = func() ([]link, error) { return []link{{name: "lo", index: 1}}, nil }
@@ -1251,13 +1238,13 @@ func TestStart(t *testing.T) {
 	if err := start(f, nil, cfg, nil); err == nil || err.Error() != "no agent was written" || f.switched {
 		t.Fatalf("start with no agent = %v (switched %v)", err, f.switched)
 	}
-	f = afterBoot(&fakeSystem{switchErr: errors.New("EINVAL")})
+	f = &fakeSystem{switchErr: errors.New("EINVAL")}
 	if err := start(f, agent(t), cfg, nil); err == nil || !strings.Contains(err.Error(), "switch to the sandbox's root: EINVAL") || f.execd != nil {
 		t.Fatalf("start = %v (exec %v)", err, f.execd)
 	}
 	// No root to read the saved config from: the agent alone, its own
 	// environment, a line on the console saying why.
-	f = afterBoot(&fakeSystem{execErr: errors.New("ENOENT")})
+	f = &fakeSystem{execErr: errors.New("ENOENT")}
 	a := agent(t)
 	if err := start(f, a, cfg, nil); err == nil || err.Error() != "run /usr/local/bin/toolboxd: ENOENT" ||
 		!slices.Equal(f.execEnv, cfg.agentEnv(imageConfig{}, execUser{})) || !slices.Equal(f.execd, []string{agentPath}) || f.execDir != "" {
@@ -1272,18 +1259,17 @@ func TestStart(t *testing.T) {
 	}
 }
 
-// The hand-off's second half: start extends PCR20 with handoffRun before
-// anything else it does, checks the value is BOOT's extend then its own,
-// and locks it, all before the root switch, the first point where the
-// image's own code could run. If an NSM call fails, or the value is
-// another (BOOT's extend missing, or PCR20 locked), the root never
-// switches and the agent never runs.
+// The hand-off: start extends PCR20 with handoffRun before anything else
+// it does, checks the value is that one extend from zeros, and locks it,
+// all before the root switch, the first point where the image's own code
+// could run. If an NSM call fails, or the value is another (PCR20 extended
+// before, or locked), the root never switches and the agent never runs.
 func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 	old := newRoot
 	newRoot = filepath.Join(t.TempDir(), "no-root")
 	t.Cleanup(func() { newRoot = old })
 	cfg := bootConfig{Profile: "sealed", AgentEnv: map[string]string{"SB_TOOLBOX_TOKEN": "t"}}
-	booted := func(f *fakeSystem) { afterBoot(f) }
+	booted := func(f *fakeSystem) { f.pcrs, f.locked = map[int][]byte{}, map[int]bool{} }
 	for _, c := range []struct {
 		name  string
 		setup func(f *fakeSystem)
@@ -1307,10 +1293,9 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 			f.nsmFn = nsmFailPCR(f, "LockPCR", handoffPCR, nil, errors.New("EIO"))
 		}, "the hand-off: lock PCR20: EIO"},
 		{"already locked", func(f *fakeSystem) { booted(f); f.locked[handoffPCR] = true }, "the hand-off: extend PCR20: "},
-		{"BOOT's extend missing", func(*fakeSystem) {}, `the hand-off: extend PCR20: the NSM answered `},
-		{"extended twice before", func(f *fakeSystem) {
+		{"extended before", func(f *fakeSystem) {
 			booted(f)
-			f.pcrs[handoffPCR] = handoffValue(handoffBoot, handoffBoot)
+			f.pcrs[handoffPCR] = handoffValue(handoffRun)
 		}, `the hand-off: extend PCR20: the NSM answered `},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1331,7 +1316,7 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 				}
 				return
 			}
-			want := handoffValue(handoffBoot, handoffRun)
+			want := handoffValue(handoffRun)
 			if f.execd == nil || !bytes.Equal(f.execHandoff, want) || !f.execHandoffLocked {
 				t.Fatalf("exec %v with PCR20 %x (locked %v), want %x locked", f.execd, f.execHandoff, f.execHandoffLocked, want)
 			}
@@ -1349,11 +1334,78 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 	}
 }
 
-// The whole hand-off, BOOT to exec, with KMS and a sealed env: BOOT
-// extends PCR20 before any document; every document DISK makes for KMS
-// (the disk key, the env) shows BOOT's value, the one the key policies
-// pin; start extends it again and locks it just before exec; nothing else
-// touches PCR20.
+// The fake NSM lists only locked PCRs in a document, as the real one
+// does: an extended PCR that is still open is left out until its lock. A
+// fake that listed open PCRs hid the first live run's NO GO.
+func TestFakeNSMListsOnlyLockedPCRs(t *testing.T) {
+	f := &fakeSystem{}
+	listed := func() map[int][]byte {
+		t.Helper()
+		_, doc, err := attestDocument(f.fakeNSM, []byte("n"), []byte("pub"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pcrs, err := docPCRs(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pcrs
+	}
+	if got := slices.Sorted(maps.Keys(listed())); len(got) != 16 || got[0] != 0 || got[15] != 15 {
+		t.Fatalf("a fresh NSM's document lists PCRs %v, want 0-15", got)
+	}
+	value, err := extendPCR(f, handoffPCR, handoffRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := listed()[handoffPCR]; ok {
+		t.Fatal("the document lists PCR20 while it is open")
+	}
+	if err := lockPCR(f, handoffPCR); err != nil {
+		t.Fatal(err)
+	}
+	if got := listed()[handoffPCR]; !bytes.Equal(got, value) {
+		t.Fatalf("after the lock the document lists PCR20 %x, want %x", got, value)
+	}
+}
+
+// The fake KMS answers as the customer's key policies do (docs
+// confidential-sandboxes.mdx): a document the init makes for DISK lists
+// PCR0-19 and no PCR20, and gets the key; a document that lists PCR20 was
+// made after the hand-off and meets the explicit deny; one without PCR19
+// matches no Allow; no document at all is refused.
+func TestFakeKMSKeyPolicy(t *testing.T) {
+	zeros := func(last int) map[int][]byte {
+		pcrs := map[int][]byte{}
+		for i := 0; i <= last; i++ {
+			pcrs[i] = make([]byte, 48)
+		}
+		return pcrs
+	}
+	rec := func(doc []byte) map[string]any {
+		return map[string]any{"AttestationDocument": base64.StdEncoding.EncodeToString(doc)}
+	}
+	for _, c := range []struct {
+		name string
+		rec  map[string]any
+		want string
+	}{
+		{"DISK's document", rec(initDoc()), ""},
+		{"after the hand-off", rec(coseDoc(time.Now(), []byte("pub"), zeros(handoffPCR))), "with an explicit deny"},
+		{"no PCR19", rec(coseDoc(time.Now(), []byte("pub"), zeros(18))), "because no resource-based policy allows it"},
+		{"no document", map[string]any{}, "no attestation document"},
+	} {
+		if got := keyPolicyRefuses(c.rec); (c.want == "") != (got == "") || !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// The whole hand-off, BOOT to exec, with KMS and a sealed env: nothing
+// touches PCR20 before start, so every document DISK makes for KMS (the
+// disk key, the env) leaves it out, as the key policies require; start
+// extends it once and locks it just before exec, and a document after
+// that lists it, which the key policies deny.
 func TestHandoffOrder(t *testing.T) {
 	k := newTestEnvKey(t)
 	box := k.sealFor(t, map[string]string{"K": "v"}, nil)
@@ -1369,9 +1421,9 @@ func TestHandoffOrder(t *testing.T) {
 		t.Fatalf("%d KMS calls, want the disk key's and the env's", len(aws.kmsCalls))
 	}
 	// DISK makes a document for each KMS call and one for the NSM's clock.
-	want := []string{"extend " + handoffBoot}
+	var want []string
 	for range len(aws.kmsCalls) + 1 {
-		want = append(want, "document with PCR20 boot")
+		want = append(want, "document without PCR20")
 	}
 	want = append(want, "extend "+handoffRun, "lock", "env file", "switch root", "exec")
 	if got := strings.Join(f.handoff, ", "); got != strings.Join(want, ", ") {
@@ -1382,9 +1434,22 @@ func TestHandoffOrder(t *testing.T) {
 			t.Fatalf("a KMS call without a document: %v", call)
 		}
 	}
-	// The values are pkg/confidential's, which the key policies pin.
-	if hex.EncodeToString(handoffValue(handoffBoot)) != confidential.HandoffPinnedHex() ||
-		hex.EncodeToString(handoffValue(handoffBoot, handoffRun)) != confidential.HandoffAfterHex() {
-		t.Fatal("the init's hand-off values are not pkg/confidential's")
+	// Every KMS call's document lists the PCRs the key policies pin
+	// (PCR0, PCR17, PCR19) and not PCR20.
+	for _, call := range aws.kmsCalls {
+		raw, _ := base64.StdEncoding.DecodeString(call["Recipient"].(map[string]any)["AttestationDocument"].(string))
+		pcrs, err := docPCRs(raw)
+		_, has20 := pcrs[handoffPCR]
+		if err != nil || pcrs[0] == nil || pcrs[17] == nil || pcrs[19] == nil || has20 {
+			t.Fatalf("a KMS call's document lists PCRs %v (%v), want 0, 17 and 19 and no PCR20", slices.Sorted(maps.Keys(pcrs)), err)
+		}
+	}
+	// A document made after the hand-off lists PCR20 at the value
+	// pkg/confidential names, and KMS refuses it.
+	if got := g.answer("ATTEST 01"); !strings.HasPrefix(got, "DOC ") || f.handoff[len(f.handoff)-1] != "document with PCR20 run" {
+		t.Fatalf("ATTEST after the hand-off = %q, steps %v", got, f.handoff)
+	}
+	if hex.EncodeToString(handoffValue(handoffRun)) != confidential.HandoffAfterHex() {
+		t.Fatal("the init's hand-off value is not pkg/confidential's")
 	}
 }

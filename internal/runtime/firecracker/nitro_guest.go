@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -785,6 +786,12 @@ func (d *Driver) checkGuestDocument(nsmAnswer []byte, m guestMeasure, nonce []by
 	doc, err := nitroattest.Verify(cose, want)
 	if doc != nil {
 		res.PCR0, res.PCR16, res.PCR17, res.PCR18, res.PCR19 = doc.PCR(0), doc.PCR(16), doc.PCR(17), doc.PCR(18), doc.PCR(19)
+		// Which PCRs the document lists, never their values. An NSM
+		// document lists only the PCRs locked when it is made, and a KMS
+		// key policy sees only those: here, before the hand-off, PCR20
+		// must be missing. One line per boot shows it in the node's log.
+		d.logger.Info("firecracker create: the guest's attestation document",
+			"sandbox_id", m.SandboxID, "pcrs", pcrIndices(doc.PCRs))
 	}
 	if err != nil {
 		if c := nitroattest.CheckOf(err); c != "" {
@@ -793,6 +800,29 @@ func (d *Driver) checkGuestDocument(nsmAnswer []byte, m guestMeasure, nonce []by
 		return fmt.Errorf("the guest's attestation: %w", err)
 	}
 	return nil
+}
+
+// pcrIndices names the PCRs in pcrs by index, with runs as ranges:
+// "0-19", or "0-2,6,16-19". "none" when there are none.
+func pcrIndices(pcrs map[int][]byte) string {
+	if len(pcrs) == 0 {
+		return "none"
+	}
+	idx := slices.Sorted(maps.Keys(pcrs))
+	var parts []string
+	for i := 0; i < len(idx); {
+		j := i
+		for j+1 < len(idx) && idx[j+1] == idx[j]+1 {
+			j++
+		}
+		if i == j {
+			parts = append(parts, strconv.Itoa(idx[i]))
+		} else {
+			parts = append(parts, strconv.Itoa(idx[i])+"-"+strconv.Itoa(idx[j]))
+		}
+		i = j + 1
+	}
+	return strings.Join(parts, ",")
 }
 
 // guestAttestWant is what m's boot's document must show.
@@ -859,10 +889,16 @@ func writeGuestAttestation(runDir string, rec guestAttestation) error {
 	return nil
 }
 
+// guestLineMax is how much of a line from the guest an error keeps. A KMS
+// or STS refusal from DISK runs to about 500 bytes with the longest role
+// and session names, and its last words say which policy refused (an
+// explicit deny, or no statement that allows). 1 KiB keeps all of it.
+const guestLineMax = 1 << 10
+
 // guestLine cuts a line from the guest for an error message.
 func guestLine(s string) string {
-	if len(s) > 300 {
-		return s[:300] + "..."
+	if len(s) > guestLineMax {
+		return s[:guestLineMax] + "..."
 	}
 	return s
 }

@@ -851,16 +851,18 @@ func TestReleaseGuestTokenChecksTheRecordedProgram(t *testing.T) {
 }
 
 // The release check ignores PCR20, the hand-off (pkg/confidential
-// HandoffPCR): the init's first release comes before the hand-off, the
-// agent's token refreshes after it, and an older guest has no PCR20. Each
-// gets its token, from the create in flight and from the row.
+// HandoffPCR). A document lists only locked PCRs: the init's first
+// release comes before the hand-off locks PCR20, so its document has no
+// PCR20, and the agent's token refreshes after it, so theirs show the
+// hand-off's value. A PCR20 of any other value is no business of the
+// server's either. Each gets its token, from the create in flight and
+// from the row.
 func TestReleaseGuestTokenIgnoresTheHandoff(t *testing.T) {
-	pinned, _ := hex.DecodeString(confidential.HandoffPinnedHex())
 	after, _ := hex.DecodeString(confidential.HandoffAfterHex())
 	pcr20 := map[string]func(*nat.Doc){
-		"the init's, before the hand-off": func(d *nat.Doc) { d.PCRs[confidential.HandoffPCR] = pinned },
+		"the init's, before the hand-off": func(d *nat.Doc) { delete(d.PCRs, confidential.HandoffPCR) },
 		"the agent's refresh, after it":   func(d *nat.Doc) { d.PCRs[confidential.HandoffPCR] = after },
-		"an older guest's, with no PCR20": func(d *nat.Doc) { delete(d.PCRs, confidential.HandoffPCR) },
+		"a PCR20 of another value":        func(d *nat.Doc) { d.PCRs[confidential.HandoffPCR] = bytes.Repeat([]byte{0x20}, 48) },
 	}
 	for name, edit := range pcr20 {
 		t.Run(name, func(t *testing.T) {

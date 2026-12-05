@@ -14,8 +14,8 @@ key: an ECC_NIST_P256 KEY_AGREEMENT key (alias alias/aerol-itest-env-R)
 that sealed env boxes are sealed to (pkg/envbox; the SDK needs only its
 public key). Its policy lets the role DeriveSharedSecret, with ECDH only,
 only with a Recipient attestation of the sealed guest the disk key names
-(PCR0, PCR17 sealed, PCR19, PCR20 before the hand-off), and has the disk
-key's five Denies. up reads
+(PCR0, PCR17 sealed, PCR19, and no PCR20: made before the hand-off), and
+has the disk key's five Denies. up reads
 its public key (GetPublicKey) and then asks DeriveSharedSecret itself, with
 the operator's own credentials and no attestation: the key policy must
 refuse that (AccessDeniedException); an answer means a policy that hands
@@ -67,11 +67,12 @@ aerol:run=R, itest=true where AWS takes tags):
     the account root as admin and lets the role GenerateDataKey and
     Decrypt only with a Nitro attestation (a Recipient) whose PCR0 is the
     release's measured guest (pcrs.json), PCR17 the sealed profile,
-    PCR19 this key, role, region and issuer, and PCR20 the hand-off's
-    first value (the guest's first program, before the sandbox's own code
-    runs; pkg/confidential), and only for the sandbox its session tag
-    names, for its disk; and denies everyone every key-material call that
-    carries no attestation, or another PCR0, PCR17, PCR19 or PCR20.
+    PCR19 this key, role, region and issuer, and no PCR20 (a document
+    made before the hand-off, by the guest's first program, before the
+    sandbox's own code runs; pkg/confidential), and only for the sandbox
+    its session tag names, for its disk; and denies everyone every
+    key-material call that carries no attestation, another PCR0, PCR17
+    or PCR19, or a PCR20 at all.
     --profile open pins the open profile's PCR17 instead (spb-move.sh:
     the two-machine move proof writes a file in the guest and reads it
     back after the move, which a sealed guest refuses). Such a key is
@@ -120,12 +121,17 @@ SESSION_TAG = "sandbox"
 # PCR17 and PCR19's texts (pkg/confidential ProfileMeasure, KMSMeasure).
 PROFILE_TEXT = "aerolvm-profile/1 name=%s"
 KMS_TEXT = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
-# PCR20's first text (pkg/confidential HandoffBootMeasure): the guest's
-# first program extends PCR20 with it before its first KMS call, and with
-# a second text just before the sandbox's agent and program start. Both
-# keys pin PCR20 to measure(HANDOFF_TEXT), so KMS answers only that first
-# program.
-HANDOFF_TEXT = "aerolvm-handoff/1 boot"
+# PCR20 is the hand-off (pkg/confidential HandoffPCR). A Nitro attestation
+# document lists only the PCRs locked when it was made ("map of all
+# locked PCRs at the moment the attestation document was generated",
+# aws-nitro-enclaves-nsm-api docs/attestation_process.md). The guest's
+# first program leaves PCR20 open through its KMS calls, so its documents
+# have no PCR20, and extends and locks it just before the sandbox's agent
+# and program start, so every later document has one. Both keys answer
+# only a document with no PCR20 (HANDOFF_BEFORE, in the Allow) and deny
+# any document with one (HANDOFF_AFTER, in a Deny).
+HANDOFF_BEFORE = {"Null": {"kms:RecipientAttestation:PCR20": "true"}}
+HANDOFF_AFTER = {"Null": {"kms:RecipientAttestation:PCR20": "false"}}
 KEY_WAIT_DAYS = 7
 LINK_SECONDS = 2 * 3600
 # --keys: the disk key (spb-move.sh), the disk and env keys (sandboxd-kms)
@@ -250,7 +256,7 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
     one, so it is refused outright), and one each whose document is not of
     this release's guest image (PCR0), not of the sealed profile (PCR17),
     not set up for this key, role, region and issuer (PCR19), or made after
-    the hand-off (PCR20). So no other statement, IAM policy or grant can
+    the hand-off (it lists PCR20). So no other statement, IAM policy or grant can
     hand the key out in the clear, into an enclave of someone else's image,
     into an open guest whose host can run commands in it, into a guest that
     took its token from another role or issuer, or to the sandbox's own
@@ -261,10 +267,11 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
     host declares, so with a grant of its own a host could put its own
     agent on another sandbox's disk. PCR20 matters because the sandbox's
     own code runs in the same guest, with the same token and the same NSM:
-    the guest's first program extends PCR20 once before its first KMS call
-    and again, and locks it, before the sandbox's agent and program start,
-    so only documents made before that second extend carry the pinned
-    value. They are separate statements because the conditions of one
+    the guest's first program leaves PCR20 open through its KMS calls and
+    extends and locks it before the sandbox's agent and program start, so
+    only documents made before that leave PCR20 out (HANDOFF_BEFORE). The
+    key answers only before the hand-off; after it, every attestation
+    shows PCR20 and KMS refuses. They are separate statements because the conditions of one
     statement must all hold: two conditions in one statement would deny
     only a call that fails both. The admin calls (the policy, the alias,
     the deletion) are not key-material calls, so the root stays the key's
@@ -273,7 +280,6 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
     if profile not in PROFILES:
         raise ValueError("profile %r is not one of %s" % (profile, ", ".join(PROFILES)))
     pinned = measure(PROFILE_TEXT % profile)
-    handoff = measure(HANDOFF_TEXT)
     name = profile.capitalize()
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
@@ -284,8 +290,8 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
              "StringEqualsIgnoreCase": {
                  "kms:RecipientAttestation:PCR0": pcr0.lower(),
                  "kms:RecipientAttestation:PCR17": pinned,
-                 "kms:RecipientAttestation:PCR19": pcr19,
-                 "kms:RecipientAttestation:PCR20": handoff},
+                 "kms:RecipientAttestation:PCR19": pcr19},
+             "Null": HANDOFF_BEFORE["Null"],
              "StringEquals": {
                  "kms:EncryptionContext:" + SESSION_TAG: "${aws:PrincipalTag/%s}" % SESSION_TAG,
                  "kms:EncryptionContext:purpose": "disk"}}},
@@ -296,8 +302,7 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR17": pinned}}),
         deny_key_material("NoKeyMaterialForAnotherRoleOrIssuer",
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR19": pcr19}}),
-        deny_key_material("NoKeyMaterialAfterTheHandoff",
-                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR20": handoff}}),
+        deny_key_material("NoKeyMaterialAfterTheHandoff", HANDOFF_AFTER),
     ]}
 
 
@@ -305,20 +310,20 @@ def env_key_policy(account, role_arn, pcr0, pcr19):
     """The env key's policy (--keys disk-env): the account root as admin,
     and the role's one call, DeriveSharedSecret with ECDH, only for an
     attested guest of the release's image (PCR0), the sealed profile
-    (PCR17), the disk key's KMS text (PCR19) and the hand-off's first value
-    (PCR20): the guests that open a sealed env are the ones the disk key
-    serves, and only sealed ones, whose host cannot run commands in them or
-    read their env, and only their first program, before the sandbox's own
-    code runs. Then the disk key's five Denies, for everyone, of every
-    key-material call: no attestation document, another image, another
-    profile, another role or issuer, a document made after the hand-off.
-    DeriveSharedSecret takes no encryption context, so the key
+    (PCR17), the disk key's KMS text (PCR19) and a document made before
+    the hand-off (no PCR20): the guests that open a sealed env are the
+    ones the disk key serves, and only sealed ones, whose host cannot run
+    commands in them or read their env, and only their first program,
+    before the sandbox's own code runs. Then the disk key's five Denies,
+    for everyone, of every key-material call: no attestation document,
+    another image, another profile, another role or issuer, a document
+    made after the hand-off (one that lists PCR20). DeriveSharedSecret
+    takes no encryption context, so the key
     cannot name the sandbox the way the disk key does: what binds a box to
     its sandbox is the box's header (the guest checks it at BOOT) and its
     digest in PCR16, which the server's release compares with the
     sandbox's record."""
     sealed = measure(PROFILE_TEXT % "sealed")
-    handoff = measure(HANDOFF_TEXT)
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
          "Action": "kms:*", "Resource": "*"},
@@ -328,8 +333,8 @@ def env_key_policy(account, role_arn, pcr0, pcr19):
              "StringEqualsIgnoreCase": {
                  "kms:RecipientAttestation:PCR0": pcr0.lower(),
                  "kms:RecipientAttestation:PCR17": sealed,
-                 "kms:RecipientAttestation:PCR19": pcr19,
-                 "kms:RecipientAttestation:PCR20": handoff},
+                 "kms:RecipientAttestation:PCR19": pcr19},
+             "Null": HANDOFF_BEFORE["Null"],
              "StringEquals": {"kms:KeyAgreementAlgorithm": "ECDH"}}},
         deny_key_material("NoKeyMaterialWithoutAttestation", {"Null": {"kms:RecipientAttestation:PCR0": "true"}}),
         deny_key_material("NoKeyMaterialForAnotherImage",
@@ -338,8 +343,7 @@ def env_key_policy(account, role_arn, pcr0, pcr19):
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR17": sealed}}),
         deny_key_material("NoKeyMaterialForAnotherRoleOrIssuer",
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR19": pcr19}}),
-        deny_key_material("NoKeyMaterialAfterTheHandoff",
-                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR20": handoff}}),
+        deny_key_material("NoKeyMaterialAfterTheHandoff", HANDOFF_AFTER),
     ]}
 
 
