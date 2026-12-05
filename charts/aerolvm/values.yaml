@@ -204,6 +204,10 @@ worker:
     resources:
       requests: { cpu: 500m, memory: 1Gi }
       limits: { cpu: 500m, memory: 1Gi }
+  # The egress gateway's proxy takes as many connections at once as its
+  # memory limit holds: 1024 at 128Mi, and 1024 more for each 64Mi added.
+  # Past that it turns new connections away instead of running out of
+  # memory.
   egress:
     resources:
       requests: { cpu: 100m, memory: 128Mi }

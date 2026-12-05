@@ -51,6 +51,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 	} else if shutdown != nil {
 		defer func() { _ = shutdown(context.WithoutCancel(ctx)) }()
 	}
+	fitProxyConns(&cfg, "/sys/fs/cgroup", "/proc/self/cgroup", log)
 	be, ct := productionKernel()
 	if cfg.Explicit {
 		// No kernel table: the sets stay in memory, as bookkeeping for the
