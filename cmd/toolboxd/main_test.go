@@ -447,8 +447,11 @@ func TestMainUtilityErrorBranches(t *testing.T) {
 	})
 
 	t.Run("forward_shutdown_signals", func(t *testing.T) {
-		pidBefore := userCommandPID.Load()
-		t.Cleanup(func() { userCommandPID.Store(pidBefore) })
+		pidBefore, programBefore := userCommandPID.Load(), mainProgram
+		// The stop marks the main program as stopping; the tests after this
+		// one need a main program that can still start.
+		mainProgram = &mainProgramState{state: mainProgramNone}
+		t.Cleanup(func() { userCommandPID.Store(pidBefore); mainProgram = programBefore })
 		userCommandPID.Store(999999)
 
 		srv := &http.Server{}
@@ -467,6 +470,18 @@ func TestMainUtilityErrorBranches(t *testing.T) {
 		case <-shutDown:
 		case <-time.After(10 * time.Second):
 			t.Fatal("the SIGTERM did not shut the server down")
+		}
+
+		// A user command that comes after the stop does not start: the
+		// stop was handled already, so it would never get the signal.
+		userCommandPID.Store(0)
+		startUserCommand(logger, []string{"/bin/sh", "-c", "sleep 30"})
+		if pid := int(userCommandPID.Load()); pid != 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			t.Fatalf("user command started after the stop (pid %d)", pid)
+		}
+		if snap := mainProgram.snapshot(); snap["state"] != mainProgramNone {
+			t.Fatalf("main program after a refused start = %v, want none", snap)
 		}
 	})
 

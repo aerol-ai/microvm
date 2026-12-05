@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -128,16 +129,22 @@ func (o *helperOutput) String() string {
 	return o.buf.String()
 }
 
+// userCommandEndWait is how long a stopped helper's user command may
+// outlive it. The command writes to the helper's output, so the output
+// stays open while the command runs, and cmd.Wait waits this long for it
+// (exec.Cmd.WaitDelay).
+const userCommandEndWait = 10 * time.Second
+
 // stopHelperWhenListening starts cmd, waits until it logs "toolboxd
-// listening", sends it SIGTERM, and returns its output once it has exited.
-// main registers for SIGTERM before it logs that line; a SIGTERM sent on a
-// timer instead could beat the registration on a loaded machine and end
-// the helper with the default action ("signal: terminated").
+// listening", sends it SIGTERM, and returns its output once it has exited
+// (waitHelperStopped). A SIGTERM sent on a timer instead could come before
+// main set up its stop handler.
 func stopHelperWhenListening(t *testing.T, cmd *exec.Cmd) string {
 	t.Helper()
 	out := newHelperOutput("toolboxd listening")
 	cmd.Stdout = out
 	cmd.Stderr = out
+	cmd.WaitDelay = userCommandEndWait
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper: %v", err)
 	}
@@ -154,10 +161,29 @@ func stopHelperWhenListening(t *testing.T, cmd *exec.Cmd) string {
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatalf("signal helper: %v", err)
 	}
-	if err := <-exited; err != nil {
-		t.Fatalf("wait helper: %v output=%s", err, out.String())
-	}
+	waitHelperStopped(t, cmd, exited, out)
 	return out.String()
+}
+
+// waitHelperStopped waits for a helper that was sent SIGTERM. It fails with
+// the helper's output if the helper does not exit 0 within 30 s, or if the
+// helper's user command still runs userCommandEndWait after the helper
+// exited: toolboxd did not pass the stop on to it.
+func waitHelperStopped(t *testing.T, cmd *exec.Cmd, exited <-chan error, out *helperOutput) {
+	t.Helper()
+	select {
+	case err := <-exited:
+		switch {
+		case errors.Is(err, exec.ErrWaitDelay):
+			t.Fatalf("toolboxd exited, but its user command still ran %s later: the SIGTERM did not reach it. output=%s",
+				userCommandEndWait, out.String())
+		case err != nil:
+			t.Fatalf("wait helper: %v output=%s", err, out.String())
+		}
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("helper still running 30s after SIGTERM: output=%s", out.String())
+	}
 }
 
 func TestMainServeSubprocess(t *testing.T) {
@@ -184,6 +210,8 @@ func TestHelperProcessMainServe(t *testing.T) {
 	os.Exit(0)
 }
 
+// The stop reaches the user command: toolboxd sends it on to the command's
+// process group, so the command ends with toolboxd (waitHelperStopped).
 func TestMainServeWithUserCommandSubprocess(t *testing.T) {
 	recordingDir := filepath.Join(t.TempDir(), "recordings")
 	cmd := exec.Command(os.Args[0], "-test.run=TestHelperProcessMainServeWithUserCommand")
