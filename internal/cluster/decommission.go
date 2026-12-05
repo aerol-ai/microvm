@@ -45,7 +45,10 @@ import (
 // the sandbox again at once (the resume action, never on the deadline's
 // pass, whose stop follows): passes leave it running for MoveFenceTTL
 // first (moveHold). A source that dies mid-decommission is
-// no longer evacuated: the dead-owner failover takes it from there.
+// no longer evacuated: the dead-owner failover takes it from there. A KMS
+// sandbox's move that finds no target, where only workers with another
+// KMS key or issuer could take it, is left for the next pass too, but said
+// as not moved (moveOtherKeysOnlyError): it released nothing.
 //
 // A sandbox that cannot move is one of the others, whatever its policy
 // asked for: it is noticed, stopped at the deadline and orphaned (a
@@ -558,6 +561,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		}
 		decommissionMoves.Add("failed", 1)
 		var refused *moveRefusedError
+		var otherKeys *moveOtherKeysOnlyError
 		switch {
 		case errors.As(o.err, &refused):
 			// Trying again changes nothing: it does not move, from now on.
@@ -576,6 +580,13 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			c.logger.Warn("cluster: decommission: a sandbox did not move by the deadline; it stops with the rest", "node_id", nodeID, "sandbox_id", id, "err", o.err)
 			notMoved(id, why)
 			stays(o.p)
+		case errors.As(o.err, &otherKeys):
+			// Before the deadline, a KMS sandbox only workers with another
+			// key could take: not a failed try, as the move released
+			// nothing, so it is said as not moved. It stays movable, so
+			// the next pass looks again, and past the deadline the case
+			// above stops it.
+			notMoved(id, otherKeys.Error())
 		default:
 			// Before the deadline: the next pass tries again. One whose
 			// source runs it again is left running for a fence's time

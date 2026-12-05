@@ -154,6 +154,17 @@ func (e *moveResumedError) Error() string {
 
 func (e *moveResumedError) Unwrap() error { return e.err }
 
+// moveOtherKeysOnlyError is a KMS sandbox's snapshot move that found no
+// target, where only workers with another KMS key or issuer than the
+// source could take it (otherKMSKeyTakes). Not a failed try: the move
+// released nothing, so the pass says it as not moved, and the next pass
+// looks again.
+type moveOtherKeysOnlyError struct{}
+
+func (*moveOtherKeysOnlyError) Error() string {
+	return "only workers with another KMS key or issuer than the source can take it now"
+}
+
 // MoveRecreate is RecreateInputs of a moved sandbox's placement, as the
 // leader read it: what the target needs to rebuild the sandbox.
 type MoveRecreate struct {
@@ -376,7 +387,11 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 	// of both gVisor privilege modes failed every move that drew the other
 	// mode, though a worker of the source's mode had room.
 	restores := func(m Member) bool { return snapshotTargetFits(p, source, m) == "" }
-	target, err := c.selectRecreationTargetWhere(p, c.lastKnownZone(source.NodeID), restores, source.NodeID)
+	zone := c.lastKnownZone(source.NodeID)
+	target, err := c.selectRecreationTargetWhere(p, zone, restores, source.NodeID)
+	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone) {
+		return &moveOtherKeysOnlyError{}
+	}
 	if err != nil {
 		return err
 	}
@@ -480,6 +495,27 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, p Placement, source Membe
 	}
 	c.logger.Warn("cluster: snapshot move: moved, but the start on the target failed; the target's own check starts it", "sandbox_id", p.SandboxID, "target", tm.NodeID, "err", err)
 	return nil
+}
+
+// otherKMSKeyTakes reports whether a worker with another KMS fingerprint
+// than the source's could take KMS sandbox p, were it not for that: the
+// pick moveSnapshotOne made, again, with only the fingerprint match left
+// out, and only over workers that report a fingerprint (one that reports
+// none may be an older build: its key is unknown, not another). Its answer
+// only says why p does not move; it never becomes a target. Run only after
+// the first pick found none, so a move that finds a target pays nothing
+// for it.
+func (c *Cluster) otherKMSKeyTakes(p Placement, source Member, zone string) bool {
+	other := func(m Member) bool {
+		kms := m.Capacity.ConfidentialKMS
+		if kms == "" || kms == source.Capacity.ConfidentialKMS {
+			return false
+		}
+		m.Capacity.ConfidentialKMS = source.Capacity.ConfidentialKMS
+		return snapshotTargetFits(p, source, m) == ""
+	}
+	_, err := c.selectRecreationTargetWhere(p, zone, other, source.NodeID)
+	return err == nil
 }
 
 // resumeSource asks source to start p again at once, after a snapshot move
