@@ -21,6 +21,15 @@ import (
 // Subcommand is how sandboxd is invoked to run the gateway.
 const Subcommand = "egress-gateway"
 
+// Where Run reads its own memory limit (fitProxyConns), and how it builds
+// the daemon. Tests point these at a fake cgroup tree and catch the Config
+// Run hands New, so a Run that stops fitting the caps fails a test.
+var (
+	cgroupRoot     = "/sys/fs/cgroup"
+	procSelfCgroup = "/proc/self/cgroup"
+	newDaemon      = New
+)
+
 // Run is the production entry: real nftables, conntrack, SO_PEERCRED and a
 // socket from systemd activation (or the configured path).
 func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
@@ -51,13 +60,14 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 	} else if shutdown != nil {
 		defer func() { _ = shutdown(context.WithoutCancel(ctx)) }()
 	}
+	fitProxyConns(&cfg, cgroupRoot, procSelfCgroup, log)
 	be, ct := productionKernel()
 	if cfg.Explicit {
 		// No kernel table: the sets stay in memory, as bookkeeping for the
 		// same Gateway state the proxy and DNS filter decide on.
 		be, ct = egress.NewMemBackend(), nil
 	}
-	d, err = New(cfg, Deps{
+	d, err = newDaemon(cfg, Deps{
 		Backend:     be,
 		Conntrack:   ct,
 		OriginalDst: proxy.OriginalDst,
