@@ -373,7 +373,7 @@ func main() {
 		startUserCommandFn(logger, os.Args[1:])
 	}
 
-	go forwardShutdownSignalsFn(logger, httpServer)
+	forwardShutdownSignalsFn(logger, httpServer)
 
 	// Start the vsock listener alongside HTTP. On Linux guests with a
 	// virtio-vsock device this binds (CID 3, port 1024) and accepts
@@ -490,25 +490,33 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 // and propagates them to the user command's process group, then shuts the
 // HTTP server down. Without this, the user command gets SIGKILLed after the
 // docker stop grace period with no chance to clean up.
+//
+// It registers for the signals before it returns and waits on its own
+// goroutine. main calls it before it logs "toolboxd listening", so a signal
+// sent after that line is always caught. When the registration ran on the
+// waiting goroutine, a SIGTERM that came before the goroutine did took the
+// default action: toolboxd ended with nothing forwarded and no HTTP shutdown.
 func forwardShutdownSignals(logger *slog.Logger, srv *http.Server) {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
-	sig := <-sigs
-	logger.Info("toolboxd received shutdown signal", "signal", sig.String())
+	go func() {
+		sig := <-sigs
+		logger.Info("toolboxd received shutdown signal", "signal", sig.String())
 
-	if pid := int(userCommandPID.Load()); pid > 0 {
-		// Negative PID targets the process group, so children of the user
-		// command also receive the signal.
-		if err := syscall.Kill(-pid, sig.(syscall.Signal)); err != nil {
-			logger.Warn("failed to forward signal to user command", "error", err)
+		if pid := int(userCommandPID.Load()); pid > 0 {
+			// Negative PID targets the process group, so children of the user
+			// command also receive the signal.
+			if err := syscall.Kill(-pid, sig.(syscall.Signal)); err != nil {
+				logger.Warn("failed to forward signal to user command", "error", err)
+			}
 		}
-	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		logger.Warn("http shutdown error", "error", err)
-	}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("http shutdown error", "error", err)
+		}
+	}()
 }
 
 func startReaper(logger *slog.Logger) {

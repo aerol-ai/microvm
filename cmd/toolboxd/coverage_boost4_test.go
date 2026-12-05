@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -83,12 +84,80 @@ func TestHelperProcessForwardShutdownSignals(t *testing.T) {
 	if err != nil {
 		os.Exit(2)
 	}
+	shutDown := make(chan struct{})
+	srv.RegisterOnShutdown(func() { close(shutDown) })
 	go srv.Serve(ln)
-	go forwardShutdownSignals(logger, srv)
-	time.Sleep(100 * time.Millisecond)
+	// Registered once it returns, so the SIGTERM below is caught.
+	forwardShutdownSignals(logger, srv)
 	_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
-	time.Sleep(300 * time.Millisecond)
-	os.Exit(0)
+	select {
+	case <-shutDown:
+		os.Exit(0)
+	case <-time.After(30 * time.Second):
+		os.Exit(3)
+	}
+}
+
+// helperOutput collects a helper process's output and closes ready once
+// the output holds the line the test waits for.
+type helperOutput struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	want  string
+	ready chan struct{}
+	once  sync.Once
+}
+
+func newHelperOutput(want string) *helperOutput {
+	return &helperOutput{want: want, ready: make(chan struct{})}
+}
+
+func (o *helperOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.buf.Write(p)
+	if strings.Contains(o.buf.String(), o.want) {
+		o.once.Do(func() { close(o.ready) })
+	}
+	return len(p), nil
+}
+
+func (o *helperOutput) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.buf.String()
+}
+
+// stopHelperWhenListening starts cmd, waits until it logs "toolboxd
+// listening", sends it SIGTERM, and returns its output once it has exited.
+// main registers for SIGTERM before it logs that line; a SIGTERM sent on a
+// timer instead could beat the registration on a loaded machine and end
+// the helper with the default action ("signal: terminated").
+func stopHelperWhenListening(t *testing.T, cmd *exec.Cmd) string {
+	t.Helper()
+	out := newHelperOutput("toolboxd listening")
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case <-out.ready:
+	case err := <-exited:
+		t.Fatalf("helper exited before it was listening: %v output=%s", err, out.String())
+	case <-time.After(60 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("helper not listening after 60s: output=%s", out.String())
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal helper: %v", err)
+	}
+	if err := <-exited; err != nil {
+		t.Fatalf("wait helper: %v output=%s", err, out.String())
+	}
+	return out.String()
 }
 
 func TestMainServeSubprocess(t *testing.T) {
@@ -100,20 +169,7 @@ func TestMainServeSubprocess(t *testing.T) {
 		"SB_RECORDING_DIR="+recordingDir,
 		"SB_RECORDING_RETENTION=1h",
 	)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start helper: %v", err)
-	}
-	time.Sleep(700 * time.Millisecond)
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("signal helper: %v", err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("wait helper: %v output=%s", err, out.String())
-	}
-	text := out.String()
+	text := stopHelperWhenListening(t, cmd)
 	if !strings.Contains(text, "toolboxd listening") {
 		t.Fatalf("helper output missing startup log: %s", text)
 	}
@@ -136,20 +192,7 @@ func TestMainServeWithUserCommandSubprocess(t *testing.T) {
 		"SB_TOOLBOX_PORT=0",
 		"SB_RECORDING_DIR="+recordingDir,
 	)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start helper: %v", err)
-	}
-	time.Sleep(700 * time.Millisecond)
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("signal helper: %v", err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("wait helper: %v output=%s", err, out.String())
-	}
-	text := out.String()
+	text := stopHelperWhenListening(t, cmd)
 	if !strings.Contains(text, "user command started") {
 		t.Fatalf("helper output missing user command startup log: %s", text)
 	}

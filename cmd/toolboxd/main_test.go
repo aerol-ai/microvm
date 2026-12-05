@@ -452,25 +452,21 @@ func TestMainUtilityErrorBranches(t *testing.T) {
 		userCommandPID.Store(999999)
 
 		srv := &http.Server{}
-		done := make(chan struct{})
-		go func() {
-			forwardShutdownSignals(logger, srv)
-			close(done)
-		}()
-
-		time.Sleep(50 * time.Millisecond)
-		proc, err := os.FindProcess(os.Getpid())
-		if err != nil {
-			t.Fatalf("FindProcess: %v", err)
-		}
-		if err := proc.Signal(syscall.SIGTERM); err != nil {
-			t.Fatalf("Signal: %v", err)
+		shutDown := make(chan struct{})
+		srv.RegisterOnShutdown(func() { close(shutDown) })
+		// It catches the signals before it returns, so no wait is needed
+		// before the SIGTERM. Waiting for the shutdown (not for the call to
+		// return) keeps the handler's read of userCommandPID inside this
+		// subtest, before the cleanup puts the old value back.
+		forwardShutdownSignals(logger, srv)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatalf("Kill: %v", err)
 		}
 
 		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("forwardShutdownSignals did not return")
+		case <-shutDown:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the SIGTERM did not shut the server down")
 		}
 	})
 
