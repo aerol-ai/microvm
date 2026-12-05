@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,9 +61,26 @@ func TestV1WriteForbidden(t *testing.T) {
 	}
 }
 
+// patternMux is the real mux, and the list of what was mounted on it, so a
+// test can walk the route table instead of a list of its own.
+type patternMux struct {
+	*http.ServeMux
+	patterns []string
+}
+
+func (m *patternMux) Handle(pattern string, h http.Handler) {
+	m.patterns = append(m.patterns, pattern)
+	m.ServeMux.Handle(pattern, h)
+}
+
 // Only the node: principal reaches a cluster-internal handler: a fleet
 // admin token over the same peer certificate is refused before
-// withInternalMTLS runs, and the node then still needs live membership.
+// withInternalMTLS runs, and the node then still needs a verified peer
+// certificate and live membership. Every route under the internal prefix
+// is checked, read from the route table, so a route added later is too.
+// The refusals happen before the handler, so they are checked for every
+// method; "reaches the handler" is checked for the GET routes, whose
+// handlers need no body.
 func TestClusterInternalNeedsTheNodePrincipal(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st, err := storepkg.Open(filepath.Join(t.TempDir(), "state.db"))
@@ -71,35 +91,70 @@ func TestClusterInternalNeedsTheNodePrincipal(t *testing.T) {
 	svc := service.New(config.Config{}, logger, st, nil, nil, nil, nil, nil, nil)
 	svc.AttachCluster(&secretInternalTestCluster{Noop: cluster.NewNoop("node-a", "http://node-a", "")})
 	var caller controlplane.Access
-	mux := http.NewServeMux()
+	mux := &patternMux{ServeMux: http.NewServeMux()}
 	RegisterRoutes(mux, Deps{Service: svc, Logger: logger, Auth: func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			next.ServeHTTP(w, r.WithContext(controlplane.ContextWithAccess(r.Context(), caller)))
 		})
 	}})
-	for name, tc := range map[string]struct {
-		access controlplane.Access
-		peer   string
-		want   int
-	}{
-		"admin token over mTLS": {fleetToken(controlplane.RoleAdmin), "peer-test", http.StatusForbidden},
-		"operator over mTLS":    {controlplane.OperatorAccess(), "peer-test", http.StatusForbidden},
-		"live node":             {controlplane.NodeAccess("peer-test", controlplane.NodeRoleServer), "peer-test", http.StatusOK},
-		"node not a member":     {controlplane.NodeAccess("ghost", controlplane.NodeRoleServer), "ghost", http.StatusForbidden},
-	} {
-		caller = tc.access
-		req := httptest.NewRequest(http.MethodGet, cluster.PublicInternalDrainedNodesPath, nil)
-		addVerifiedClientCertificate(req, &x509.Certificate{DNSNames: []string{"node:" + tc.peer}})
-		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, req)
-		if tc.want == http.StatusOK {
-			if rec.Code == http.StatusForbidden {
-				t.Errorf("%s: refused %q; a live node must reach the handler", name, rec.Body.String())
-			}
+	const internalPrefix = PathPrefix + "/cluster/internal/"
+	// Handlers that answer this empty request 403 themselves, once the
+	// node got through: their own text shows the handler ran.
+	handlerRefusals := map[string]string{
+		"GET " + cluster.PublicInternalMovePath + "{id}/bundle":        "no snapshot move of this sandbox names this node",
+		"GET " + cluster.PublicInternalWasmMigratePath + "{id}/export": "a WASM migration export goes only to a server",
+	}
+	wildcard := regexp.MustCompile(`\{[^}]*\}`)
+	var gets []string
+	checked := 0
+	for _, pattern := range mux.patterns {
+		method, path, ok := strings.Cut(pattern, " ")
+		if !ok || !strings.HasPrefix(path, internalPrefix) {
 			continue
 		}
-		if rec.Code != tc.want {
-			t.Errorf("%s: %d %q, want %d", name, rec.Code, rec.Body.String(), tc.want)
+		checked++
+		target := wildcard.ReplaceAllString(path, "x")
+		if method == http.MethodGet {
+			gets = append(gets, path)
+		}
+		for name, tc := range map[string]struct {
+			access controlplane.Access
+			peer   string
+			want   int
+		}{
+			"admin token over mTLS":      {fleetToken(controlplane.RoleAdmin), "peer-test", http.StatusForbidden},
+			"operator over mTLS":         {controlplane.OperatorAccess(), "peer-test", http.StatusForbidden},
+			"live node without its cert": {controlplane.NodeAccess("peer-test", controlplane.NodeRoleServer), "", http.StatusForbidden},
+			"node not a member":          {controlplane.NodeAccess("ghost", controlplane.NodeRoleServer), "ghost", http.StatusForbidden},
+			"live node":                  {controlplane.NodeAccess("peer-test", controlplane.NodeRoleServer), "peer-test", http.StatusOK},
+		} {
+			if tc.want == http.StatusOK && method != http.MethodGet {
+				continue
+			}
+			caller = tc.access
+			req := httptest.NewRequest(method, target, nil)
+			if tc.peer != "" {
+				addVerifiedClientCertificate(req, &x509.Certificate{DNSNames: []string{"node:" + tc.peer}})
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if tc.want == http.StatusOK {
+				own, ok := handlerRefusals[pattern]
+				if rec.Code == http.StatusForbidden && (!ok || !strings.Contains(rec.Body.String(), own)) {
+					t.Errorf("%s %s: refused %q; a live node must reach the handler", name, pattern, rec.Body.String())
+				}
+				continue
+			}
+			if rec.Code != tc.want {
+				t.Errorf("%s %s: %d %q, want %d", name, pattern, rec.Code, rec.Body.String(), tc.want)
+			}
+		}
+	}
+	// The walk found the table: the routes this PR and earlier ones added
+	// are in it.
+	for _, path := range []string{cluster.PublicInternalDrainedNodesPath, cluster.PublicInternalActiveVersionPath, cluster.PublicInternalDeniedNodesPath} {
+		if !slices.Contains(gets, path) {
+			t.Errorf("GET %s is not among the internal routes checked (%d checked)", path, checked)
 		}
 	}
 }

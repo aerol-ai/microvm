@@ -11,6 +11,10 @@
 //  2. For the record: does KMS Decrypt take EncryptionAlgorithm
 //     RSAES_OAEP_SHA_256 with a Recipient on an RSA_3072 key (the fallback)?
 //
+// The sandboxd-kms step (spb_kms.py) uses its probe command too: the
+// sandbox's own code, after the hand-off, asking KMS for the env key and
+// the disk key.
+//
 // It is never part of AerolVM. spb-setup.sh builds it on the Nitro machine
 // in a module of its own, from this file (its "ignore" build tag dropped)
 // and a copy of cmd/aerolvm-guest-init's files without their main.go. So
@@ -34,6 +38,18 @@
 //	    port 5000, reads one job line (JSON), does the calls below and
 //	    answers with one result line (JSON). It sends no secret back: Z and
 //	    the RSA plaintext only as SHA-256.
+//	spb-kms-ecdh probe -job FILE
+//	    the sandboxd-kms step's hand-off probe (spb_kms.py part h): run by
+//	    a confidential sandbox's own program, after the init's hand-off,
+//	    with the program's own role and token (AWS_ROLE_ARN,
+//	    AWS_WEB_IDENTITY_TOKEN_FILE). It reads PCR20 and tries to extend
+//	    it once more, then asks KMS with a Recipient document of its own
+//	    for what the init asks before the hand-off: DeriveSharedSecret on
+//	    the env key with a box's one-time key and, when the job names the
+//	    disk key, Decrypt of a wrapped disk key. Its documents list PCR20,
+//	    locked at the hand-off, and both key policies deny a document that
+//	    lists PCR20, so each must be refused. It prints one JSON line, with
+//	    no secret: an answered call only as SHA-256.
 //
 // The guest's calls, in order: PCR16 extended with the job's text and
 // locked (the run's key policies pin it: this guest is not the release's
@@ -91,7 +107,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: spb-kms-ecdh issuer|sdk|guest ...")
+		fmt.Fprintln(os.Stderr, "usage: spb-kms-ecdh issuer|sdk|guest|probe ...")
 		os.Exit(2)
 	}
 	var err error
@@ -102,6 +118,9 @@ func main() {
 		err = spikeSDKMain(os.Args[2:], os.Stdout)
 	case "guest":
 		err = spikeGuestMain(newSystem())
+	case "probe":
+		s := newSystem()
+		err = spikeProbeMain(os.Args[2:], s.nsm, s.sleep, os.Getenv, os.Stdout)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -392,6 +411,169 @@ func spikeRun(nsm func([]byte) ([]byte, error), sleep func(time.Duration), j spi
 		}{j.RSA.Ciphertext, j.RSA.KeyARN, kmsKeyAlgorithm, r}, err
 	})
 	return res
+}
+
+// spikeProbePCR is the hand-off PCR (pkg/confidential HandoffPCR): the
+// init leaves it open through its KMS calls, so its documents leave it
+// out, and extends it once, and locks it, just before the sandbox's agent
+// and program start, so every later document lists it.
+const spikeProbePCR = 20
+
+// spikeProbeJob is what spb_kms.py hands a sandbox's own program with the
+// probe (part h): the calls to try, after the hand-off, as the init makes
+// them before it.
+type spikeProbeJob struct {
+	// RanIn is the sandbox the job was sent to, echoed in the result so
+	// the step reads its own probe's answer.
+	RanIn  string `json:"ran_in"`
+	Region string `json:"region"`
+	// EnvKeyARN and PublicKey: DeriveSharedSecret on the env key with a
+	// box's one-time public key (SubjectPublicKeyInfo DER), as the init
+	// opens a sealed env.
+	EnvKeyARN string `json:"env_key_arn"`
+	PublicKey []byte `json:"public_key"`
+	// DiskKeyARN, Wrapped and Sandbox: Decrypt of a stopped sandbox's
+	// wrapped disk key with its encryption context, as the init's cold
+	// start asks. No DiskKeyARN: no Decrypt.
+	DiskKeyARN string `json:"disk_key_arn,omitempty"`
+	Wrapped    []byte `json:"wrapped_key,omitempty"`
+	Sandbox    string `json:"sandbox,omitempty"`
+}
+
+// spikeProbeResult is what the probe prints: PCR20 as its documents show
+// it, and each call's outcome. No secret: an answered call records only
+// the SHA-256 of what KMS gave.
+type spikeProbeResult struct {
+	RanIn  string `json:"ran_in"`
+	PCR20  string `json:"pcr20,omitempty"`
+	Locked bool   `json:"pcr20_locked"`
+	// ExtendRefused: the NSM refused one more extend of PCR20.
+	ExtendRefused bool       `json:"pcr20_extend_refused"`
+	Error         string     `json:"error,omitempty"`
+	STS           spikeCall  `json:"sts"`
+	Derive        spikeCall  `json:"derive"`
+	Decrypt       *spikeCall `json:"decrypt,omitempty"`
+}
+
+// spikeProbeMain runs the probe inside a sandbox's own program: the role
+// and the token are the program's own (AWS_ROLE_ARN and
+// AWS_WEB_IDENTITY_TOKEN_FILE, which the init hands every program of a
+// KMS guest), the job is -job's file.
+func spikeProbeMain(args []string, nsm func([]byte) ([]byte, error), sleep func(time.Duration), getenv func(string) string, out io.Writer) error {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	path := fs.String("job", "", "the job's file (JSON)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(*path)
+	if err != nil {
+		return fmt.Errorf("the job: %w", err)
+	}
+	var j spikeProbeJob
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return fmt.Errorf("the job is not JSON: %w", err)
+	}
+	role, file := getenv("AWS_ROLE_ARN"), getenv("AWS_WEB_IDENTITY_TOKEN_FILE")
+	if role == "" || file == "" {
+		return errors.New("no AWS_ROLE_ARN or AWS_WEB_IDENTITY_TOKEN_FILE: not a KMS guest's program")
+	}
+	token, err := os.ReadFile(file)
+	if err != nil {
+		return fmt.Errorf("the token: %w", err)
+	}
+	res := spikeProbe(nsm, sleep, j, role, string(bytes.TrimSpace(token)))
+	clear(token)
+	return json.NewEncoder(out).Encode(res)
+}
+
+// spikeProbe reads PCR20, tries to extend it once more, and then makes
+// the job's KMS calls with a Recipient document of its own, through the
+// init's own client. After the hand-off each must be refused: PCR20 is
+// locked, so the documents list it, and both key policies deny a
+// document that lists PCR20.
+func spikeProbe(nsm func([]byte) ([]byte, error), sleep func(time.Duration), j spikeProbeJob, role, token string) (res spikeProbeResult) {
+	res.RanIn = j.RanIn
+	raw, err := nsm(describePCRRequest(spikeProbePCR))
+	var fields map[string]any
+	if err == nil {
+		fields, err = nsmAnswer(raw, "DescribePCR")
+	}
+	if err != nil {
+		res.Error = fmt.Sprintf("describe PCR%d: %v", spikeProbePCR, err)
+		return res
+	}
+	value, _ := fields["data"].([]byte)
+	res.PCR20, res.Locked = hex.EncodeToString(value), fields["lock"] == true
+	sum := sha512.Sum384([]byte("aerolvm-probe/1 after the hand-off"))
+	raw, err = nsm(extendPCRRequest(spikeProbePCR, sum[:]))
+	if err == nil {
+		_, err = nsmAnswer(raw, "ExtendPCR")
+	}
+	res.ExtendRefused = err != nil
+	key, pub, err := newReleaseKey()
+	if err != nil {
+		res.Error = "the probe's key: " + err.Error()
+		return res
+	}
+	_, doc, err := attestDocument(nsm, nil, pub)
+	if err != nil {
+		res.Error = "attest: " + err.Error()
+		return res
+	}
+	clock, err := nsmClock(doc)
+	if err != nil {
+		res.Error = "the NSM's time: " + err.Error()
+		return res
+	}
+	c := newAWSClient(j.Region, clock, sleep)
+	t := time.Now()
+	creds, err := c.assumeRole(role, "spb-probe", token)
+	res.STS = spikeCall{OK: err == nil, MS: ms(time.Since(t))}
+	if err != nil {
+		res.STS.Code, res.STS.Error = codeOf(err), err.Error()
+		return res
+	}
+	defer creds.wipe()
+	recipient := func() (*kmsRecipient, error) {
+		_, d, err := attestDocument(nsm, nil, pub)
+		if err != nil {
+			return nil, fmt.Errorf("attest for KMS: %w", err)
+		}
+		return &kmsRecipient{AttestationDocument: d, KeyEncryptionAlgorithm: kmsKeyAlgorithm}, nil
+	}
+	res.Derive = spikeKMS(c, creds, key, "DeriveSharedSecret", j.EnvKeyARN, func() (any, error) {
+		r, err := recipient()
+		return struct {
+			KeyID                 string        `json:"KeyId"`
+			KeyAgreementAlgorithm string        `json:"KeyAgreementAlgorithm"`
+			PublicKey             []byte        `json:"PublicKey"`
+			Recipient             *kmsRecipient `json:"Recipient"`
+		}{j.EnvKeyARN, "ECDH", j.PublicKey, r}, err
+	})
+	if j.DiskKeyARN != "" {
+		ec := map[string]string{diskContextSandbox: j.Sandbox, diskContextPurpose: diskPurpose}
+		call := spikeKMS(c, creds, key, "Decrypt", j.DiskKeyARN, func() (any, error) {
+			r, err := recipient()
+			return struct {
+				CiphertextBlob    []byte            `json:"CiphertextBlob"`
+				KeyID             string            `json:"KeyId"`
+				EncryptionContext map[string]string `json:"EncryptionContext"`
+				Recipient         *kmsRecipient     `json:"Recipient"`
+			}{j.Wrapped, j.DiskKeyARN, ec, r}, err
+		})
+		res.Decrypt = &call
+	}
+	return res
+}
+
+// describePCRRequest is {"DescribePCR": {"index": <index>}}: the NSM
+// answers with the PCR's value and whether it is locked.
+func describePCRRequest(index int) []byte {
+	r := []byte{0xA1}
+	r = cborText(r, "DescribePCR")
+	r = append(r, 0xA1)
+	r = cborText(r, "index")
+	return cborHead(r, 0, index)
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }

@@ -55,11 +55,21 @@ func TestCommandTextVectors(t *testing.T) {
 func TestImageText(t *testing.T) {
 	d, a := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
 	want := "aerolvm-image/3 disk=guest-verified digest=" + d + " agent=" + a + " cmd=image env=none"
-	if got := ImageText(d, a, CommandImage); got != want {
+	if got := ImageText(d, a, CommandImage, EnvText("")); got != want {
 		t.Fatalf("ImageText = %q", got)
 	}
 	m := Measures{Image: d, Agent: a, Command: []string{"sh"}, Profile: ProfileOpen, SandboxID: "sb", KMS: KMS{}}
-	if got := m.Texts()[0]; got != ImageText(d, a, CommandText([]string{"sh"})) || !strings.Contains(got, " cmd=sha256:") {
+	if got := m.Texts()[0]; got != ImageText(d, a, CommandText([]string{"sh"}), EnvNone) || !strings.Contains(got, " cmd=sha256:") || !strings.HasSuffix(got, " env=none") {
 		t.Fatalf("PCR16 with a command = %q", got)
+	}
+	// A sealed env puts its box's digest in env=; none keeps the bytes
+	// every guest measured before sealed env.
+	e := "sha256:" + strings.Repeat("c", 64)
+	m.Env = e
+	if got := m.Texts()[0]; !strings.HasSuffix(got, " env="+e) || got == ImageText(d, a, CommandText([]string{"sh"}), EnvNone) {
+		t.Fatalf("PCR16 with a sealed env = %q", got)
+	}
+	if EnvText(e) != e || EnvText("") != EnvNone {
+		t.Fatal("EnvText")
 	}
 }

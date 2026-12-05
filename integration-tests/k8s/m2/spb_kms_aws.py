@@ -5,11 +5,24 @@ on the operator's machine, never on the Nitro machine: "up" after the
 approval gate and before the kit is staged, "down" on every exit.
 
     spb_kms_aws.py [--dry-run] up --run R --region REG --pcrs PCRS.json --out kms.env
-                   [--keys disk|ecdh-spike] [--profile sealed|open]
-    spb_kms_aws.py [--dry-run] down --run R --region REG [--keys disk|ecdh-spike]
+                   [--keys disk|disk-env|ecdh-spike] [--profile sealed|open]
+    spb_kms_aws.py [--dry-run] down --run R --region REG [--keys disk|disk-env|ecdh-spike]
 
---keys says which keys the run has; disk (the default) is sandboxd-kms's,
-below. ecdh-spike makes, in place of the disk key, the kms-ecdh-spike
+--keys says which keys the run has; disk (the default) is the disk key
+below (spb-move.sh's). disk-env (sandboxd-kms's) is the disk key and an env
+key: an ECC_NIST_P256 KEY_AGREEMENT key (alias alias/aerol-itest-env-R)
+that sealed env boxes are sealed to (pkg/envbox; the SDK needs only its
+public key). Its policy lets the role DeriveSharedSecret, with ECDH only,
+only with a Recipient attestation of the sealed guest the disk key names
+(PCR0, PCR17 sealed, PCR19, and no PCR20: made before the hand-off), and
+has the disk key's five Denies. up reads
+its public key (GetPublicKey) and then asks DeriveSharedSecret itself, with
+the operator's own credentials and no attestation: the key policy must
+refuse that (AccessDeniedException); an answer means a policy that hands
+the env key out, and up fails without printing it. kms.env gets
+ENV_KEY_ARN, ENV_PUBLIC_KEY (base64 DER) and ENV_NO_DOCUMENT (the refusal's
+code). The env key pins the sealed profile, so disk-env takes no --profile
+open. ecdh-spike makes, in place of the disk key, the kms-ecdh-spike
 step's two keys: an ECC_NIST_P256 KEY_AGREEMENT key (alias
 alias/aerol-itest-ecdh-R) the role may use only for DeriveSharedSecret
 with ECDH, and an RSA_3072 ENCRYPT_DECRYPT key (alias
@@ -53,10 +66,13 @@ aerol:run=R, itest=true where AWS takes tags):
   - a symmetric KMS key (alias alias/aerol-itest-kms-R) whose policy keeps
     the account root as admin and lets the role GenerateDataKey and
     Decrypt only with a Nitro attestation (a Recipient) whose PCR0 is the
-    release's measured guest (pcrs.json), PCR17 the sealed profile and
-    PCR19 this key, role, region and issuer (pkg/confidential), and only
-    for the sandbox its session tag names, for its disk; and denies
-    everyone every key-material call that carries no attestation.
+    release's measured guest (pcrs.json), PCR17 the sealed profile,
+    PCR19 this key, role, region and issuer, and no PCR20 (a document
+    made before the hand-off, by the guest's first program, before the
+    sandbox's own code runs; pkg/confidential), and only for the sandbox
+    its session tag names, for its disk; and denies everyone every
+    key-material call that carries no attestation, another PCR0, PCR17
+    or PCR19, or a PCR20 at all.
     --profile open pins the open profile's PCR17 instead (spb-move.sh:
     the two-machine move proof writes a file in the guest and reads it
     back after the move, which a sealed guest refuses). Such a key is
@@ -105,16 +121,40 @@ SESSION_TAG = "sandbox"
 # PCR17 and PCR19's texts (pkg/confidential ProfileMeasure, KMSMeasure).
 PROFILE_TEXT = "aerolvm-profile/1 name=%s"
 KMS_TEXT = "aerolvm-kms/1 region=%s role=%s key=%s issuer=%s"
+# PCR20 is the hand-off (pkg/confidential HandoffPCR). A Nitro attestation
+# document lists only the PCRs locked when it was made ("map of all
+# locked PCRs at the moment the attestation document was generated",
+# aws-nitro-enclaves-nsm-api docs/attestation_process.md). The guest's
+# first program leaves PCR20 open through its KMS calls, so its documents
+# have no PCR20, and extends and locks it just before the sandbox's agent
+# and program start, so every later document has one. Both keys answer
+# only a document with no PCR20 (HANDOFF_BEFORE, in the Allow) and deny
+# any document with one (HANDOFF_AFTER, in a Deny).
+HANDOFF_BEFORE = {"Null": {"kms:RecipientAttestation:PCR20": "true"}}
+HANDOFF_AFTER = {"Null": {"kms:RecipientAttestation:PCR20": "false"}}
 KEY_WAIT_DAYS = 7
 LINK_SECONDS = 2 * 3600
-# --keys: the disk key (sandboxd-kms) or the spike's two (kms-ecdh-spike).
-KEY_SETS = ("disk", "ecdh-spike")
+# --keys: the disk key (spb-move.sh), the disk and env keys (sandboxd-kms)
+# or the spike's two (kms-ecdh-spike).
+KEY_SETS = ("disk", "disk-env", "ecdh-spike")
 # The text the spike's guest measures into PCR16, which its keys pin.
 SPIKE_TEXT = "aerolvm-spike/1 kms-ecdh run=%s"
 # Dry-run placeholders: the account m2_account prints, and a key ID of the
 # shape KMS gives.
 DRY_ACCOUNT = "111122223333"
 DRY_KEY_ID = "00000000-0000-0000-0000-000000000000"
+# The env key's (--keys disk-env), so kms.env's two keys differ as
+# sandboxd requires.
+DRY_ENV_KEY_ID = "00000000-0000-0000-0000-000000000001"
+# A dry run's public key: a valid P-256 SubjectPublicKeyInfo (pkg/envbox's
+# test vectors' env key), so sandboxd and the seal tool take the kms.env a
+# dry run writes.
+DRY_PUBLIC_KEY = base64.b64decode("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==")
+# A P-256 SubjectPublicKeyInfo's DER before its 65-byte uncompressed point.
+P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+# How long up waits for the env key's new policy to refuse a call with no
+# attestation (KMS applies a policy change within seconds, at most minutes).
+DENY_TRIES, DENY_WAIT_S = 24, 5.0
 # Error codes that mean "already gone".
 GONE = {"NoSuchEntity", "NotFoundException", "NoSuchBucket", "404", "NotFound",
         "NoSuchPublicAccessBlockConfiguration", "NoSuchTagSet", "NoSuchTagSetError"}
@@ -136,12 +176,13 @@ def names(run, region):
     host = "%s.s3.%s.amazonaws.com" % (bucket, region)
     return {"bucket": bucket, "host": host, "issuer": "https://" + host,
             "role": "aerol-itest-kms-" + run, "alias": "alias/aerol-itest-kms-" + run,
-            "ecdh_alias": "alias/aerol-itest-ecdh-" + run, "rsa_alias": "alias/aerol-itest-rsa-" + run}
+            "ecdh_alias": "alias/aerol-itest-ecdh-" + run, "rsa_alias": "alias/aerol-itest-rsa-" + run,
+            "env_alias": "alias/aerol-itest-env-" + run}
 
 
 def aliases(n, keys):
     """The aliases of the run's keys for --keys."""
-    return [n["alias"]] if keys == "disk" else [n["ecdh_alias"], n["rsa_alias"]]
+    return {"disk": [n["alias"]], "disk-env": [n["alias"], n["env_alias"]]}.get(keys) or [n["ecdh_alias"], n["rsa_alias"]]
 
 
 def tags(run):
@@ -209,26 +250,33 @@ PROFILES = ("sealed", "open")
 def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
     """The account root as admin (so the key can never lock everyone out),
     and the role's two disk-key calls, only for an attested guest of the
-    sealed profile with this KMS text, and only for its own sandbox. Then
-    four Denies, for everyone, of every key-material call: one that carries
-    no attestation document (ReEncrypt never carries one, so it is refused
-    outright), and one each whose document is not of this release's guest
-    image (PCR0), not of the sealed profile (PCR17), or not set up for this
-    key, role, region and issuer (PCR19). So no other statement, IAM policy
-    or grant can hand the key out in the clear, into an enclave of someone
-    else's image, into an open guest whose host can run commands in it, or
-    into a guest that took its token from another role or issuer. That last
-    one matters because the role and issuer are what make a guest's token
-    come from a server's release, which checks PCR16 (the image and a known
-    agent): a guest of the published image set up for a role of its own
-    takes whatever token its host hands it and runs whatever agent its host
-    declares, so with a grant of its own a host could put its own agent on
-    another sandbox's disk. They are separate statements because the
-    conditions of one statement must all hold: two conditions in one
-    statement would deny only a call that fails both. The admin calls (the
-    policy, the alias, the deletion) are not key-material calls, so the
-    root stays the key's admin. With profile open, the profile pinned is
-    the open one (a test key, spb-move.sh): its Sids name that profile."""
+    sealed profile with this KMS text, before the hand-off, and only for
+    its own sandbox. Then five Denies, for everyone, of every key-material
+    call: one that carries no attestation document (ReEncrypt never carries
+    one, so it is refused outright), and one each whose document is not of
+    this release's guest image (PCR0), not of the sealed profile (PCR17),
+    not set up for this key, role, region and issuer (PCR19), or made after
+    the hand-off (it lists PCR20). So no other statement, IAM policy or grant can
+    hand the key out in the clear, into an enclave of someone else's image,
+    into an open guest whose host can run commands in it, into a guest that
+    took its token from another role or issuer, or to the sandbox's own
+    code. The role and issuer matter because they are what make a guest's
+    token come from a server's release, which checks PCR16 (the image and a
+    known agent): a guest of the published image set up for a role of its
+    own takes whatever token its host hands it and runs whatever agent its
+    host declares, so with a grant of its own a host could put its own
+    agent on another sandbox's disk. PCR20 matters because the sandbox's
+    own code runs in the same guest, with the same token and the same NSM:
+    the guest's first program leaves PCR20 open through its KMS calls and
+    extends and locks it before the sandbox's agent and program start, so
+    only documents made before that leave PCR20 out (HANDOFF_BEFORE). The
+    key answers only before the hand-off; after it, every attestation
+    shows PCR20 and KMS refuses. They are separate statements because the conditions of one
+    statement must all hold: two conditions in one statement would deny
+    only a call that fails both. The admin calls (the policy, the alias,
+    the deletion) are not key-material calls, so the root stays the key's
+    admin. With profile open, the profile pinned is the open one (a test
+    key, spb-move.sh): its Sids name that profile."""
     if profile not in PROFILES:
         raise ValueError("profile %r is not one of %s" % (profile, ", ".join(PROFILES)))
     pinned = measure(PROFILE_TEXT % profile)
@@ -243,6 +291,7 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
                  "kms:RecipientAttestation:PCR0": pcr0.lower(),
                  "kms:RecipientAttestation:PCR17": pinned,
                  "kms:RecipientAttestation:PCR19": pcr19},
+             "Null": HANDOFF_BEFORE["Null"],
              "StringEquals": {
                  "kms:EncryptionContext:" + SESSION_TAG: "${aws:PrincipalTag/%s}" % SESSION_TAG,
                  "kms:EncryptionContext:purpose": "disk"}}},
@@ -253,6 +302,48 @@ def key_policy(account, role_arn, pcr0, pcr19, profile="sealed"):
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR17": pinned}}),
         deny_key_material("NoKeyMaterialForAnotherRoleOrIssuer",
                           {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR19": pcr19}}),
+        deny_key_material("NoKeyMaterialAfterTheHandoff", HANDOFF_AFTER),
+    ]}
+
+
+def env_key_policy(account, role_arn, pcr0, pcr19):
+    """The env key's policy (--keys disk-env): the account root as admin,
+    and the role's one call, DeriveSharedSecret with ECDH, only for an
+    attested guest of the release's image (PCR0), the sealed profile
+    (PCR17), the disk key's KMS text (PCR19) and a document made before
+    the hand-off (no PCR20): the guests that open a sealed env are the
+    ones the disk key serves, and only sealed ones, whose host cannot run
+    commands in them or read their env, and only their first program,
+    before the sandbox's own code runs. Then the disk key's five Denies,
+    for everyone, of every key-material call: no attestation document,
+    another image, another profile, another role or issuer, a document
+    made after the hand-off (one that lists PCR20). DeriveSharedSecret
+    takes no encryption context, so the key
+    cannot name the sandbox the way the disk key does: what binds a box to
+    its sandbox is the box's header (the guest checks it at BOOT) and its
+    digest in PCR16, which the server's release compares with the
+    sandbox's record."""
+    sealed = measure(PROFILE_TEXT % "sealed")
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root" % account},
+         "Action": "kms:*", "Resource": "*"},
+        {"Sid": "AttestedSealedGuestEnv", "Effect": "Allow", "Principal": {"AWS": role_arn},
+         "Action": "kms:DeriveSharedSecret", "Resource": "*",
+         "Condition": {
+             "StringEqualsIgnoreCase": {
+                 "kms:RecipientAttestation:PCR0": pcr0.lower(),
+                 "kms:RecipientAttestation:PCR17": sealed,
+                 "kms:RecipientAttestation:PCR19": pcr19},
+             "Null": HANDOFF_BEFORE["Null"],
+             "StringEquals": {"kms:KeyAgreementAlgorithm": "ECDH"}}},
+        deny_key_material("NoKeyMaterialWithoutAttestation", {"Null": {"kms:RecipientAttestation:PCR0": "true"}}),
+        deny_key_material("NoKeyMaterialForAnotherImage",
+                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR0": pcr0.lower()}}),
+        deny_key_material("NoKeyMaterialUnlessSealed",
+                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR17": sealed}}),
+        deny_key_material("NoKeyMaterialForAnotherRoleOrIssuer",
+                          {"StringNotEqualsIgnoreCase": {"kms:RecipientAttestation:PCR19": pcr19}}),
+        deny_key_material("NoKeyMaterialAfterTheHandoff", HANDOFF_AFTER),
     ]}
 
 
@@ -288,6 +379,11 @@ class DryGone(Exception):
     response = {"Error": {"Code": "NotFoundException"}}
 
 
+class DryDenied(Exception):
+    """A dry run's key policy refusal: what up's no-attestation call gets."""
+    response = {"Error": {"Code": "AccessDeniedException"}}
+
+
 class AWS:
     """The calls, made with boto3, or printed with --dry-run."""
 
@@ -318,8 +414,12 @@ class AWS:
         n = names(self.run, self.region)
         if self.cmd == "up" and (svc, op) == ("kms", "describe_key"):
             raise DryGone()
-        key_arn = "arn:aws:kms:%s:%s:key/%s" % (self.region, DRY_ACCOUNT, DRY_KEY_ID)
-        meta = {"KeyId": DRY_KEY_ID, "Arn": key_arn, "KeyState": "Enabled", "KeyManager": "CUSTOMER"}
+        if (svc, op) == ("kms", "derive_shared_secret"):
+            raise DryDenied()
+        env_key = kw.get("KeyId") in (n["env_alias"], DRY_ENV_KEY_ID) or "sealed env" in str(kw.get("Description") or "")
+        kid = DRY_ENV_KEY_ID if env_key else DRY_KEY_ID
+        key_arn = "arn:aws:kms:%s:%s:key/%s" % (self.region, DRY_ACCOUNT, kid)
+        meta = {"KeyId": kid, "Arn": key_arn, "KeyState": "Enabled", "KeyManager": "CUSTOMER"}
         return {
             ("sts", "get_caller_identity"): {"Account": DRY_ACCOUNT},
             ("s3control", "get_public_access_block"): {"PublicAccessBlockConfiguration": {}},
@@ -337,7 +437,7 @@ class AWS:
             ("kms", "list_resource_tags"): {"Tags": [{"TagKey": k, "TagValue": v} for k, v in tags(self.run)]},
             ("s3", "get_bucket_tagging"): {"TagSet": [{"Key": k, "Value": v} for k, v in tags(self.run)]},
             ("s3", "list_object_versions"): {"Versions": [], "DeleteMarkers": [], "IsTruncated": False},
-            ("kms", "get_public_key"): {"PublicKey": b"dry-run public key", "KeySpec": "ECC_NIST_P256"},
+            ("kms", "get_public_key"): {"PublicKey": DRY_PUBLIC_KEY, "KeySpec": "ECC_NIST_P256"},
             ("kms", "encrypt"): {"CiphertextBlob": b"dry-run ciphertext"},
         }.get((svc, op), {})
 
@@ -377,6 +477,8 @@ def read_pcr0(path):
 # kms.env's names, in order, for each --keys.
 ENV_NAMES = {
     "disk": ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PROFILE", "PUT_DISCOVERY", "PUT_JWKS"),
+    "disk-env": ("KEY_ARN", "ROLE_ARN", "ISSUER", "REGION", "PCR19", "PROFILE", "PUT_DISCOVERY", "PUT_JWKS",
+                 "ENV_KEY_ARN", "ENV_PUBLIC_KEY", "ENV_NO_DOCUMENT"),
     "ecdh-spike": ("ECDH_KEY_ARN", "ECDH_PUBLIC_KEY", "RSA_KEY_ARN", "RSA_CIPHERTEXT", "RSA_PLAINTEXT_SHA256",
                    "ROLE_ARN", "ISSUER", "REGION", "PCR16_TEXT", "PCR16", "PUT_DISCOVERY", "PUT_JWKS"),
 }
@@ -390,7 +492,7 @@ def write_env(path, values, keys="disk"):
         os.fchmod(f.fileno(), 0o600)
         f.write("# spb_kms_aws.py up: the %s step's settings. The PUT links\n"
                 "# are bearer links (2 hours): keep this file private.\n"
-                % ("sandboxd-kms" if keys == "disk" else "kms-ecdh-spike"))
+                % ("kms-ecdh-spike" if keys == "ecdh-spike" else "sandboxd-kms"))
         for k in ENV_NAMES[keys]:
             f.write("%s=%s\n" % (k, values[k]))
 
@@ -490,10 +592,63 @@ def up(aws, a):
           {"MalformedPolicyDocumentException"})
     say("key %s (%s): the role may GenerateDataKey and Decrypt only for an attested %s guest, PCR0 %s..., "
         "PCR19 %s..., its own sandbox, purpose disk" % (key_arn, n["alias"], a.profile, pcr0[:16], pcr19[:16]))
-    write_env(a.out, {"KEY_ARN": key_arn, "ROLE_ARN": role_arn, "ISSUER": n["issuer"], "REGION": a.region,
-                      "PCR19": pcr19, "PROFILE": a.profile, "PUT_DISCOVERY": links["PUT_DISCOVERY"], "PUT_JWKS": links["PUT_JWKS"]})
+    values = {"KEY_ARN": key_arn, "ROLE_ARN": role_arn, "ISSUER": n["issuer"], "REGION": a.region,
+              "PCR19": pcr19, "PROFILE": a.profile, "PUT_DISCOVERY": links["PUT_DISCOVERY"], "PUT_JWKS": links["PUT_JWKS"]}
+    if a.keys == "disk-env":
+        got = up_env_key(aws, a, n, account, role_arn, pcr0, pcr19)
+        if not isinstance(got, dict):
+            return got
+        values.update(got)
+    write_env(a.out, values, a.keys)
     say("settings written to %s (mode 0600)" % a.out)
     return 0
+
+
+def is_p256_spki(der):
+    """Whether der is a P-256 SubjectPublicKeyInfo with an uncompressed
+    point (what GetPublicKey gives for ECC_NIST_P256, and what sandboxd's
+    SB_CONFIDENTIAL_ENV_PUBLIC_KEY takes)."""
+    return (isinstance(der, (bytes, bytearray)) and len(der) == len(P256_SPKI_PREFIX) + 65
+            and der.startswith(P256_SPKI_PREFIX) and der[len(P256_SPKI_PREFIX)] == 4)
+
+
+def up_env_key(aws, a, n, account, role_arn, pcr0, pcr19):
+    """--keys disk-env: the env key, its policy, its public key, and the
+    policy's refusal of a call with no attestation document (the module's
+    text). kms.env's ENV_* values, or an exit code."""
+    env_arn = run_key(aws, a.run, n["env_alias"], "KEY_AGREEMENT", "ECC_NIST_P256", "sandboxd-kms step, sealed env")
+    if env_arn is None:
+        return 2
+    policy = json.dumps(env_key_policy(account, role_arn, pcr0, pcr19))
+    retry(lambda: aws.call("kms", "put_key_policy", KeyId=env_arn, PolicyName="default", Policy=policy),
+          {"MalformedPolicyDocumentException"})
+    public_key = aws.call("kms", "get_public_key", KeyId=env_arn)["PublicKey"]
+    if not is_p256_spki(public_key):
+        print("spb_kms_aws.py: the env key's public key is not a P-256 SubjectPublicKeyInfo", file=sys.stderr)
+        return 1
+    say("key %s (%s): ECC_NIST_P256 key agreement; the role may DeriveSharedSecret (ECDH) only for an attested sealed "
+        "guest, PCR0 %s..., PCR19 %s..." % (env_arn, n["env_alias"], pcr0[:16], pcr19[:16]))
+    # The policy's Deny, seen from outside: the operator's own call, with
+    # no attestation, must be refused. The key's own public key is a valid
+    # peer key. KMS applies a new policy within seconds, so an answer is
+    # tried again for a while; a secret it answers with is dropped unread.
+    code = ""
+    for i in range(DENY_TRIES):
+        try:
+            aws.call("kms", "derive_shared_secret", KeyId=env_arn, KeyAgreementAlgorithm="ECDH", PublicKey=public_key)
+            code = "answered"
+        except Exception as e:
+            code = code_of(e) or type(e).__name__
+        if code != "answered":
+            break
+        if i < DENY_TRIES - 1:
+            time.sleep(DENY_WAIT_S)
+    if code != "AccessDeniedException":
+        print("spb_kms_aws.py: the env key's policy did not refuse DeriveSharedSecret with no attestation (%s): "
+              "down removes the key" % code, file=sys.stderr)
+        return 1
+    say("key %s: DeriveSharedSecret with no attestation document refused (%s), as its policy says" % (n["env_alias"], code))
+    return {"ENV_KEY_ARN": env_arn, "ENV_PUBLIC_KEY": base64.b64encode(public_key).decode(), "ENV_NO_DOCUMENT": code}
 
 
 def run_key(aws, run, alias, usage, spec, what):
@@ -747,7 +902,8 @@ def main(argv=None):
         p.add_argument("--run", required=True)
         p.add_argument("--region", required=True)
         p.add_argument("--dry-run", dest="dry_sub", action="store_true")
-        p.add_argument("--keys", choices=KEY_SETS, default="disk", help="the run's keys: the disk key or the spike's two")
+        p.add_argument("--keys", choices=KEY_SETS, default="disk",
+                       help="the run's keys: the disk key, the disk and env keys, or the spike's two")
         if name == "up":
             p.add_argument("--pcrs", required=True, help="the release's nitro-guest_x86_64.pcrs.json")
             p.add_argument("--out", required=True, help="kms.env to write (mode 0600)")
@@ -757,10 +913,14 @@ def main(argv=None):
                            help="the profile whose PCR17 the disk key's policy pins (default sealed; open: spb-move.sh's test key)")
     a = ap.parse_args(argv)
     if a.cmd == "up":
-        if a.profile is not None and a.keys != "disk":
+        if a.profile is not None and a.keys == "ecdh-spike":
             print("spb_kms_aws.py: --profile is for the disk key; the %s keys pin no profile" % a.keys, file=sys.stderr)
             return 2
         a.profile = a.profile or "sealed"
+        if a.keys == "disk-env" and a.profile != "sealed":
+            print("spb_kms_aws.py: the env key opens a sealed env only in sealed guests: disk-env takes no --profile %s"
+                  % a.profile, file=sys.stderr)
+            return 2
     if not RUN_RE.match(a.run):
         print("spb_kms_aws.py: --run must match %s (it names a bucket)" % RUN_RE.pattern, file=sys.stderr)
         return 2

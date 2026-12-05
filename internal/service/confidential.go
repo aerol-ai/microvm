@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -136,7 +137,7 @@ func refuseConfidentialCreate(req *models.CreateSandboxRequest, kms bool) error 
 		return err
 	}
 	if len(req.Env) > 0 {
-		return fmt.Errorf("%w: env is not supported yet: it would reach the guest through the host in the clear; create the sandbox without env", ErrConfidentialRefused)
+		return models.ErrConfidentialPlainEnv
 	}
 	return nil
 }
@@ -371,19 +372,62 @@ func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) erro
 	if !models.ConfidentialFits(profile, nodeProfile) {
 		return models.ConfidentialUnavailableError(profile, nodeProfile != "")
 	}
+	if req.SealedEnvPlacement() {
+		return s.checkSealedEnvKey(req.Confidential.SealedEnv)
+	}
+	return nil
+}
+
+// confidentialSealedEnv reports whether this node's guests open a create's
+// sealed env (confidential.OpensSealedEnv; the daemon advertises the same
+// as capacity.Snapshot.SealedEnv).
+func (s *Service) confidentialSealedEnv() bool {
+	profile, ok := s.confidentialProfile()
+	return ok && confidential.OpensSealedEnv(s.cfg.ConfidentialKMSKeyARN, s.cfg.ConfidentialEnvKeyARN, profile)
+}
+
+// checkSealedEnvKey refuses a sealed env this node's guests cannot open:
+// none of them opens one, or it is sealed to another env key than this
+// node's (409, confidential_unavailable). Every node of a deployment uses
+// one env key, the one GET /v1/confidential names.
+func (s *Service) checkSealedEnvKey(box []byte) error {
+	if !s.confidentialSealedEnv() {
+		return models.SealedEnvUnavailableError()
+	}
+	h, err := envbox.ParseHeader(box)
+	if err != nil {
+		return fmt.Errorf("%w: confidential.sealed_env: %v", models.ErrInvalidConfidential, err)
+	}
+	if h.KeyARN != strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN) {
+		return fmt.Errorf("%w: confidential.sealed_env is sealed to env key %s, and this node opens env sealed to %s only: seal it to the key GET /v1/confidential names",
+			models.ErrConfidentialUnavailable, h.KeyARN, strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN))
+	}
 	return nil
 }
 
 // sandboxConfidential is what a Firecracker sandbox created now on this
 // node records in Sandbox.Confidential: its guest's profile on a
-// confidential node, nil on any other. Every Firecracker create here is
-// confidential, with the field or without it.
-func (s *Service) sandboxConfidential() *models.SandboxConfidential {
+// confidential node, nil on any other, and whether req gave it a sealed
+// env, by the box's digest (never the box, nor the env). Every Firecracker
+// create here is confidential, with the field or without it.
+func (s *Service) sandboxConfidential(req *models.CreateSandboxRequest) *models.SandboxConfidential {
 	profile, ok := s.confidentialProfile()
 	if !ok {
 		return nil
 	}
-	return &models.SandboxConfidential{Profile: profile}
+	out := &models.SandboxConfidential{Profile: profile}
+	if d := requestEnvDigest(req); d != "" {
+		out.SealedEnv, out.EnvDigest = true, d
+	}
+	return out
+}
+
+// requestEnvDigest is the digest of req's sealed env, or "".
+func requestEnvDigest(req *models.CreateSandboxRequest) string {
+	if !req.SealedEnvPlacement() {
+		return ""
+	}
+	return envbox.Digest(req.Confidential.SealedEnv)
 }
 
 // RefuseConfidentialCreate is the create-time check for a cluster create on

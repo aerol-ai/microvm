@@ -1,14 +1,18 @@
 package safety
 
 import (
+	"archive/tar"
 	"bytes"
 	"cmp"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,17 +24,21 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 )
 
 // The Nitro live check's sandboxd-kms step (k8s/m2 spb_kms.py, and
 // spb_kms_aws.py for its AWS pieces). These tests keep, off the machine
 // and with no AWS call: the AWS script's dry run prints every call it
 // would make, and its key policy pins exactly PCR0 (the release's),
-// PCR17 (the sealed profile), PCR19 (computed here with pkg/confidential)
-// and the encryption context, with no wildcard principal; its up and down
+// PCR17 (the sealed profile), PCR19 (computed here with pkg/confidential),
+// no PCR20 (a document made before the hand-off: a document lists only
+// locked PCRs, and the init locks PCR20 at the hand-off) and the
+// encryption context, with no wildcard principal; its up and down
 // against a fake boto3 (an account that forbids a public bucket, pieces
 // already gone, pieces of another run); spb.sh's dry run makes and removes
 // the pieces around the machine and ships kms.env in the kit; and the
@@ -40,6 +48,11 @@ import (
 const (
 	kmsDryAccount = "111122223333"
 	kmsDryKeyARN  = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000000"
+	// The env key's dry-run ARN, and the public key every dry-run
+	// GetPublicKey answers with: a valid P-256 SubjectPublicKeyInfo
+	// (pkg/envbox's test vectors' env key).
+	kmsDryEnvKeyARN = "arn:aws:kms:us-east-1:111122223333:key/00000000-0000-0000-0000-000000000001"
+	kmsDryPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ=="
 	// The sealed profile's PCR17, as the task and the key policy name it.
 	kmsSealedPCR17 = "b82b77b15e4652aa81235a45addf7c7909ca2090967a8d45d5dc9947ccf7e5b2411374f76cfc78660650f1ecd92d34a3"
 )
@@ -68,10 +81,17 @@ state = {"policy_tries": 0, "objects": 2, "put": set()}
 run_tag = "other-run" if case == "down-other-run" else RUN
 # Keys by alias (the disk key's, the spike's two), each key's state, and
 # the keys create_key made, in order.
-KEYS = [KEY, "2234abcd-12ab-34cd-56ef-1234567890ab", "3234abcd-12ab-34cd-56ef-1234567890ab"]
+KEYS = [KEY, "2234abcd-12ab-34cd-56ef-1234567890ab", "3234abcd-12ab-34cd-56ef-1234567890ab", "4234abcd-12ab-34cd-56ef-1234567890ab"]
 aliases = {}
 if "key" in present:
-    aliases = {"alias/aerol-itest-kms-" + RUN: KEYS[0], "alias/aerol-itest-ecdh-" + RUN: KEYS[1], "alias/aerol-itest-rsa-" + RUN: KEYS[2]}
+    aliases = {"alias/aerol-itest-kms-" + RUN: KEYS[0], "alias/aerol-itest-ecdh-" + RUN: KEYS[1], "alias/aerol-itest-rsa-" + RUN: KEYS[2],
+               "alias/aerol-itest-env-" + RUN: KEYS[3]}
+# The env key's public key, a P-256 SubjectPublicKeyInfo ("env-" cases;
+# the spike's tests take any bytes), and the secret a policy that does not
+# refuse a call with no attestation hands out ("env-answers").
+import base64
+SPKI = base64.b64decode("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgVE1EKmCtGhc8BgdifvMIs4PtLYDk12t4JTHPIPFESv2povu40vNasxunYOgfsI9HBiyyHfEyh85MBeayP5CHQ==") if case.startswith("env-") else b"fake spki"
+SECRET = b"fake-shared-secret-never-printed"
 key_state = {}
 made = []
 
@@ -169,7 +189,13 @@ def handle(svc, op, kw):
         if op == "schedule_key_deletion":
             key_state[kw["KeyId"]] = "PendingDeletion"
         if op == "get_public_key":
-            return {"PublicKey": b"fake spki", "KeySpec": "ECC_NIST_P256"}
+            return {"PublicKey": SPKI, "KeySpec": "ECC_NIST_P256"}
+        if op == "derive_shared_secret":
+            # A new policy takes a moment: the first call is answered.
+            state["derive"] = state.get("derive", 0) + 1
+            if case == "env-answers" or state["derive"] == 1:
+                return {"SharedSecret": SECRET, "KeyId": kw["KeyId"]}
+            raise Err("AccessDeniedException")
         if op == "encrypt":
             return {"CiphertextBlob": b"fake ciphertext", "KeyId": kw["KeyId"]}
         return {}
@@ -440,6 +466,7 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 					"kms:RecipientAttestation:PCR0":  pcr0,
 					"kms:RecipientAttestation:PCR17": pcr17,
 					"kms:RecipientAttestation:PCR19": pcr19},
+				"Null": map[string]any{"kms:RecipientAttestation:PCR20": "true"},
 				"StringEquals": map[string]any{
 					"kms:EncryptionContext:" + cloudidentity.SessionTagSandbox: "${aws:PrincipalTag/" + cloudidentity.SessionTagSandbox + "}",
 					"kms:EncryptionContext:purpose":                            "disk"}}},
@@ -473,6 +500,14 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
 			"Resource":  "*",
 			"Condition": map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}},
+		// ...and a document made after the hand-off: the sandbox's own
+		// code shares the guest, its token and its NSM, but PCR20 is
+		// locked by then, so its documents list PCR20, and it gets no key
+		// material.
+		map[string]any{"Sid": "NoKeyMaterialAfterTheHandoff", "Effect": "Deny", "Principal": "*",
+			"Action":    []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"},
+			"Resource":  "*",
+			"Condition": map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR20": "false"}}},
 	}}
 	if !reflect.DeepEqual(kpol, wantKP) {
 		got, _ := json.MarshalIndent(kpol, "", " ")
@@ -490,8 +525,120 @@ func checkKMSUpCalls(t *testing.T, out, run, pcr0, profile string) {
 	if strings.Contains(out, "X-Amz-Signature") {
 		t.Errorf("a PUT link was printed\n%s", out)
 	}
-	if !strings.Contains(out, "COST kms: one KMS key at about $1 a month") || !strings.Contains(out, "7 days") {
-		t.Errorf("no cost line\n%s", out)
+	// The cost line counts the keys up makes: the disk key, and the env
+	// key with --keys disk-env.
+	cost := "COST kms: one KMS key at about $1 a month"
+	if n := strings.Count(out, "dry-run: kms.create_key "); n > 1 {
+		cost = fmt.Sprintf("COST kms: %d KMS keys at about $1 a month", n)
+	}
+	if !strings.Contains(out, cost) || !strings.Contains(out, "7 days") {
+		t.Errorf("no cost line %q\n%s", cost, out)
+	}
+}
+
+// checkEnvKeyUpCalls checks a dry run of up --keys disk-env past the disk
+// key: the env key (ECC_NIST_P256, KEY_AGREEMENT) made after the disk
+// key's policy, its exact policy (DeriveSharedSecret with ECDH for the
+// role, only with an attestation of the release's PCR0, the sealed
+// profile's PCR17, the run's PCR19 and no PCR20, and the five Denies),
+// its public
+// key read, and then up's own DeriveSharedSecret with no attestation,
+// which the policy refuses. The cost line counts both keys.
+func checkEnvKeyUpCalls(t *testing.T, out, run, pcr0 string) {
+	t.Helper()
+	calls := dryCalls(t, out)
+	roleARN := "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-" + run
+	issuer := "https://aerol-itest-issuer-" + run + ".s3.us-east-1.amazonaws.com"
+	envAlias := "alias/aerol-itest-env-" + run
+	var order []string
+	var envPolicy, envKey, derive map[string]any
+	for _, c := range calls {
+		switch {
+		case c.op == "kms.put_key_policy" && c.args["KeyId"] == kmsDryKeyARN:
+			order = append(order, "disk policy")
+		case c.op == "kms.create_key" && c.args["KeyUsage"] == "KEY_AGREEMENT":
+			order, envKey = append(order, "env key"), c.args
+		case c.op == "kms.create_alias" && c.args["AliasName"] == envAlias:
+			order = append(order, "env alias")
+		case c.op == "kms.put_key_policy" && c.args["KeyId"] == kmsDryEnvKeyARN:
+			order, envPolicy = append(order, "env policy"), c.args
+		case c.op == "kms.get_public_key" && c.args["KeyId"] == kmsDryEnvKeyARN:
+			order = append(order, "public key")
+		case c.op == "kms.derive_shared_secret":
+			order, derive = append(order, "no-document call"), c.args
+		}
+	}
+	if want := []string{"disk policy", "env key", "env alias", "env policy", "public key", "no-document call"}; !reflect.DeepEqual(order, want) {
+		t.Fatalf("the env key's calls %v, want %v\n%s", order, want, out)
+	}
+	if envKey["KeySpec"] != "ECC_NIST_P256" || !strings.Contains(fmt.Sprint(envKey["Description"]), "sealed env") {
+		t.Errorf("env key %v", envKey)
+	}
+	// The no-document call: the env key, ECDH, a P-256 public key (the
+	// key's own) and no Recipient.
+	if want := map[string]any{"KeyId": kmsDryEnvKeyARN, "KeyAgreementAlgorithm": "ECDH", "PublicKey": "<91 bytes>"}; !reflect.DeepEqual(derive, want) {
+		t.Errorf("derive_shared_secret %v, want %v", derive, want)
+	}
+	k, err := confidential.NewKMS(roleARN, kmsDryKeyARN, issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcr19 := confidential.MeasuredPCRHex(k.Text())
+	actions := []any{"kms:Decrypt", "kms:DeriveSharedSecret", "kms:GenerateDataKey*", "kms:ReEncrypt*"}
+	deny := func(sid string, cond map[string]any) map[string]any {
+		return map[string]any{"Sid": sid, "Effect": "Deny", "Principal": "*", "Action": actions, "Resource": "*", "Condition": cond}
+	}
+	wantPolicy := map[string]any{"Version": "2012-10-17", "Statement": []any{
+		map[string]any{"Sid": "AccountRootAdmin", "Effect": "Allow", "Principal": map[string]any{"AWS": "arn:aws:iam::" + kmsDryAccount + ":root"},
+			"Action": "kms:*", "Resource": "*"},
+		// The role's one call, for a guest the disk key serves, sealed only:
+		// the env opens only where the host cannot run commands.
+		map[string]any{"Sid": "AttestedSealedGuestEnv", "Effect": "Allow", "Principal": map[string]any{"AWS": roleARN},
+			"Action": "kms:DeriveSharedSecret", "Resource": "*",
+			"Condition": map[string]any{
+				"StringEqualsIgnoreCase": map[string]any{
+					"kms:RecipientAttestation:PCR0":  pcr0,
+					"kms:RecipientAttestation:PCR17": kmsSealedPCR17,
+					"kms:RecipientAttestation:PCR19": pcr19},
+				"Null":         map[string]any{"kms:RecipientAttestation:PCR20": "true"},
+				"StringEquals": map[string]any{"kms:KeyAgreementAlgorithm": "ECDH"}}},
+		deny("NoKeyMaterialWithoutAttestation", map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR0": "true"}}),
+		deny("NoKeyMaterialForAnotherImage", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR0": pcr0}}),
+		deny("NoKeyMaterialUnlessSealed", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR17": kmsSealedPCR17}}),
+		deny("NoKeyMaterialForAnotherRoleOrIssuer", map[string]any{"StringNotEqualsIgnoreCase": map[string]any{"kms:RecipientAttestation:PCR19": pcr19}}),
+		deny("NoKeyMaterialAfterTheHandoff", map[string]any{"Null": map[string]any{"kms:RecipientAttestation:PCR20": "false"}}),
+	}}
+	if got := jsonField(t, envPolicy, "Policy"); !reflect.DeepEqual(got, wantPolicy) {
+		g, _ := json.MarshalIndent(got, "", " ")
+		w, _ := json.MarshalIndent(wantPolicy, "", " ")
+		t.Errorf("env key policy\n%s\nwant\n%s", g, w)
+	}
+	if !strings.Contains(out, "COST kms: 2 KMS keys at about $1 a month") || !strings.Contains(out, "at most about $0.50") {
+		t.Errorf("the cost line does not count the env key\n%s", out)
+	}
+}
+
+// checkKMSEnvKey checks kms.env's env key values: the env key's ARN, a
+// public key sandboxd and the seal tool take (pkg/envbox), and the code of
+// the no-document call's refusal.
+func checkKMSEnvKey(t *testing.T, path string) {
+	t.Helper()
+	env := readEnvFile(t, path)
+	want := map[string]string{"ENV_KEY_ARN": kmsDryEnvKeyARN, "ENV_PUBLIC_KEY": kmsDryPublicKey, "ENV_NO_DOCUMENT": "AccessDeniedException"}
+	for name, v := range want {
+		if env[name] != v {
+			t.Errorf("kms.env %s=%q, want %q", name, env[name], v)
+		}
+	}
+	der, err := base64.StdEncoding.DecodeString(env["ENV_PUBLIC_KEY"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := envbox.ParsePublicKey(der); err != nil {
+		t.Errorf("ENV_PUBLIC_KEY is not a key sandboxd takes: %v", err)
+	}
+	if env["ENV_KEY_ARN"] == env["KEY_ARN"] {
+		t.Errorf("the env key is the disk key: %s", env["KEY_ARN"])
 	}
 }
 
@@ -538,10 +685,14 @@ func TestM2KMSAWSDryRunUp(t *testing.T) {
 	for _, c := range []struct {
 		args    []string
 		profile string
+		envKey  bool
 	}{
-		{nil, confidential.ProfileSealed},
-		{[]string{"--profile", "sealed"}, confidential.ProfileSealed},
-		{[]string{"--profile", "open"}, confidential.ProfileOpen},
+		{nil, confidential.ProfileSealed, false},
+		{[]string{"--profile", "sealed"}, confidential.ProfileSealed, false},
+		{[]string{"--profile", "open"}, confidential.ProfileOpen, false},
+		// sandboxd-kms's keys: the disk key and the sealed env's env key.
+		{[]string{"--keys", "disk-env"}, confidential.ProfileSealed, true},
+		{[]string{"--keys", "disk-env", "--profile", "sealed"}, confidential.ProfileSealed, true},
 	} {
 		envPath := filepath.Join(t.TempDir(), "kms", "kms.env")
 		args := append([]string{"--dry-run", "up", "--run", "m2t-kms", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath}, c.args...)
@@ -551,10 +702,18 @@ func TestM2KMSAWSDryRunUp(t *testing.T) {
 		}
 		checkKMSUpCalls(t, out, "m2t-kms", pcr0, c.profile)
 		checkKMSEnv(t, envPath, "m2t-kms", c.profile)
+		if c.envKey {
+			checkEnvKeyUpCalls(t, out, "m2t-kms", pcr0)
+			checkKMSEnvKey(t, envPath)
+		} else if strings.Contains(out, "KEY_AGREEMENT") || strings.Contains(out, "derive_shared_secret") || readEnvFile(t, envPath)["ENV_KEY_ARN"] != "" {
+			t.Errorf("up %v makes an env key\n%s", c.args, out)
+		}
 	}
-	// Refused before any call: a profile that is not sealed or open, and
-	// any --profile with the sealed env spike's keys, which pin none.
-	for _, bad := range [][]string{{"--profile", "debug"}, {"--keys", "ecdh-spike", "--profile", "open"}, {"--keys", "ecdh-spike", "--profile", "sealed"}} {
+	// Refused before any call: a profile that is not sealed or open, any
+	// --profile with the sealed env spike's keys, which pin none, and the
+	// open profile with the env key, which opens only in sealed guests.
+	for _, bad := range [][]string{{"--profile", "debug"}, {"--keys", "ecdh-spike", "--profile", "open"}, {"--keys", "ecdh-spike", "--profile", "sealed"},
+		{"--keys", "disk-env", "--profile", "open"}} {
 		envPath := filepath.Join(t.TempDir(), "kms", "kms.env")
 		args := append([]string{"--dry-run", "up", "--run", "m2t-kms", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath}, bad...)
 		out, code, _ := runKMSAWS(t, "dry", args...)
@@ -598,6 +757,33 @@ func TestM2KMSAWSDryRunDown(t *testing.T) {
 				t.Errorf("%s names %s=%v, not the run's", c.op, f, v)
 			}
 		}
+	}
+	if strings.Contains(out, "alias/aerol-itest-env-") {
+		t.Errorf("down --keys disk touches the env key's alias\n%s", out)
+	}
+
+	// --keys disk-env: both keys' deletion scheduled, both aliases gone.
+	out, code, _ = runKMSAWS(t, "dry", "down", "--dry-run", "--run", run, "--region", "us-east-1", "--keys", "disk-env")
+	if code != 0 {
+		t.Fatalf("down --dry-run --keys disk-env: exit %d\n%s", code, out)
+	}
+	var scheduled, aliases []string
+	for _, c := range dryCalls(t, out) {
+		switch c.op {
+		case "kms.schedule_key_deletion":
+			scheduled = append(scheduled, fmt.Sprint(c.args["KeyId"]))
+			if c.args["PendingWindowInDays"] != float64(7) {
+				t.Errorf("schedule_key_deletion %v", c.args)
+			}
+		case "kms.delete_alias":
+			aliases = append(aliases, fmt.Sprint(c.args["AliasName"]))
+		}
+	}
+	if want := []string{"00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000001"}; !reflect.DeepEqual(scheduled, want) {
+		t.Errorf("deletions scheduled for %v, want %v\n%s", scheduled, want, out)
+	}
+	if want := []string{"alias/aerol-itest-kms-" + run, "alias/aerol-itest-env-" + run}; !reflect.DeepEqual(aliases, want) {
+		t.Errorf("aliases deleted %v, want %v", aliases, want)
 	}
 }
 
@@ -649,6 +835,63 @@ func TestM2KMSAWSFakeBoto3(t *testing.T) {
 		}
 		if strings.Contains(out, "X-Amz-Signature") {
 			t.Errorf("a PUT link was printed\n%s", out)
+		}
+	})
+	// --keys disk-env: the env key made once, its policy put, its public
+	// key read; up's own call with no attestation is answered once (the
+	// policy takes a moment), tried again and refused. The secret that one
+	// answer carried is printed nowhere.
+	t.Run("up, env key", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), "kms.env")
+		out, code, calls := runKMSAWS(t, "env-up", "up", "--run", "m2t-fake", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath,
+			"--keys", "disk-env")
+		if code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		for op, n := range map[string]int{"kms.create_key": 2, "kms.create_alias": 2, "kms.put_key_policy": 3, "kms.get_public_key": 1,
+			"kms.derive_shared_secret": 2} {
+			if hasOp(calls, op) != n {
+				t.Errorf("%s called %d times, want %d: %v", op, hasOp(calls, op), n, callOps(calls))
+			}
+		}
+		env := readEnvFile(t, envPath)
+		if env["ENV_NO_DOCUMENT"] != "AccessDeniedException" || !strings.HasSuffix(env["ENV_KEY_ARN"], "/2234abcd-12ab-34cd-56ef-1234567890ab") ||
+			env["ENV_PUBLIC_KEY"] != kmsDryPublicKey {
+			t.Errorf("kms.env %v", env)
+		}
+		if strings.Contains(out, "fake-shared-secret") || strings.Contains(string(mustRead(t, envPath)), "fake-shared-secret") {
+			t.Errorf("the secret of the answered call was printed or written\n%s", out)
+		}
+	})
+	// A policy that never refuses the no-document call: up fails, writes
+	// no kms.env, and prints no secret.
+	t.Run("up, env key handed out", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), "kms.env")
+		out, code, calls := runKMSAWS(t, "env-answers", "up", "--run", "m2t-fake", "--region", "us-east-1", "--pcrs", pcrs, "--out", envPath,
+			"--keys", "disk-env")
+		if code != 1 || !strings.Contains(out, "did not refuse DeriveSharedSecret with no attestation") {
+			t.Fatalf("exit %d, want 1 and why\n%s", code, out)
+		}
+		if hasOp(calls, "kms.derive_shared_secret") != 24 {
+			t.Errorf("derive_shared_secret tried %d times, want 24", hasOp(calls, "kms.derive_shared_secret"))
+		}
+		if _, err := os.Stat(envPath); err == nil {
+			t.Error("kms.env written for a key policy that hands the env key out")
+		}
+		if strings.Contains(out, "fake-shared-secret") {
+			t.Errorf("the secret was printed\n%s", out)
+		}
+	})
+	t.Run("down, disk and env keys there", func(t *testing.T) {
+		out, code, calls := runKMSAWS(t, "down-present", "down", "--run", "m2t-fake", "--region", "us-east-1", "--keys", "disk-env")
+		if code != 0 || !strings.Contains(out, "left: none") {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		if hasOp(calls, "kms.schedule_key_deletion") != 2 || hasOp(calls, "kms.delete_alias") != 2 {
+			t.Errorf("calls %v", callOps(calls))
+		}
+		if !regexp.MustCompile(`pending deletion, as expected \(AWS waits 7 days; at most about \$0\.25 each\): 1234abcd-[^,]+, 4234abcd-`).MatchString(out) {
+			t.Errorf("both keys are not listed pending deletion\n%s", out)
 		}
 	})
 	t.Run("account block", func(t *testing.T) {
@@ -736,11 +979,15 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 		t.Fatalf("spb.sh --dry-run: exit %d, aws calls %q\n%s", code, calls, out)
 	}
 	checkKMSUpCalls(t, out, "m2t-kms", g.pcrs["PCR0"], confidential.ProfileSealed)
+	checkEnvKeyUpCalls(t, out, "m2t-kms", g.pcrs["PCR0"])
 	sd := filepath.Join(state, "m2t-kms")
 	checkKMSEnv(t, filepath.Join(sd, "kms", "kms.env"), "m2t-kms", confidential.ProfileSealed)
-	// The cost counts the KMS key AWS keeps 7 days after down.
-	order := []string{"COST planned", "kms-key $0.25); ceiling", "dry-run: kms.put_key_policy", "--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(",
-		"dry-run: aws ec2 terminate-instances", "dry-run: kms.schedule_key_deletion", "dry-run: s3.delete_bucket", "leak check"}
+	checkKMSEnvKey(t, filepath.Join(sd, "kms", "kms.env"))
+	// The cost counts the two KMS keys (disk and env) AWS keeps 7 days
+	// after down, and down schedules both.
+	order := []string{"COST planned", "kms-keys $0.50); ceiling", "dry-run: kms.put_key_policy", "dry-run: kms.derive_shared_secret",
+		"--key builds/spike-m2/m2t-kms/kit.tgz", "ec2.run_instances(", "dry-run: aws ec2 terminate-instances", "dry-run: kms.schedule_key_deletion",
+		"dry-run: kms.delete_alias {\"AliasName\": \"alias/aerol-itest-env-m2t-kms\"}", "dry-run: s3.delete_bucket", "leak check"}
 	last := -1
 	for _, w := range order {
 		i := strings.Index(out, w)
@@ -753,7 +1000,7 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tar -tzf: %v\n%s", err, list)
 	}
-	for _, f := range []string{"kms.env", "spb_kms.py", "spb-sandboxd.sh"} {
+	for _, f := range []string{"kms.env", "spb_kms.py", "spb-sandboxd.sh", "envbox-seal.go"} {
 		if !regexp.MustCompile(`(?m)^(\./)?` + regexp.QuoteMeta(f) + `$`).Match(list) {
 			t.Errorf("kit.tgz lacks %s:\n%s", f, list)
 		}
@@ -778,19 +1025,134 @@ func TestM2SPBDryRunKMSPieces(t *testing.T) {
 // the issuer documents go to (/s3/...). It reads the env file the step
 // rewrites (profile, agents) on each create, keeps each stopped sandbox's
 // manifest and disk where sandboxd does (stopped/<id>/), and writes the
-// audit log's guest_attestation and identity.token_issued records. fault
+// audit log's guest_attestation and identity.token_issued records. Its
+// guests open a sealed env with the env key's private half (envKey), as a
+// guest does with KMS's Z, check a box's header at BOOT, and measure its
+// digest (PCR16 env=). Its programs run the hand-off probe (part h) as a
+// guest after the hand-off does: the tar the step sends comes to one TCP
+// listener (serveProbes), the answer is served at /probe/<ip>/. fault
 // names the one thing it gets wrong.
 type kmsStandIn struct {
 	mu                             sync.Mutex
 	dir, envFile                   string
 	issuer, keyARN, roleARN, pcr19 string
+	envARN                         string
+	envKey                         *ecdh.PrivateKey
 	fault                          string
 	next, starts                   int
 	sb                             map[string]*kmsGuest
 	s3                             map[string][]byte
 	keys                           []string
-	roleOK                         bool
-	noted                          bool
+	// canaries are the sealed env values the guests opened: none may reach
+	// the step's output or results.
+	canaries []string
+	roleOK   bool
+	noted    bool
+	// probeBin is the kit's spb-kms-ecdh (SPB_PROBE); probes the probe's
+	// answer by guest address.
+	probeBin []byte
+	probes   map[string][]byte
+}
+
+// serveProbes takes the step's probe tars, one per connection, until ln
+// closes. It closes each connection only once the probe's answer is
+// stored, so the step's read after the send finds it.
+func (s *kmsStandIn) serveProbes(t *testing.T, ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		raw, _ := io.ReadAll(c)
+		s.probe(t, raw)
+		_ = c.Close()
+	}
+}
+
+// probe runs the job in raw (a tar of the tool and job.json) as the
+// guest it names would, after the hand-off: PCR20 at the hand-off's value,
+// locked, so its documents list it; STS gives it the role, and KMS refuses
+// each call.
+// A job that is not the one the step should send gets an error back.
+func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
+	files, modes := map[string][]byte{}, map[string]int64{}
+	tr := tar.NewReader(bytes.NewReader(raw))
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			break
+		}
+		b, _ := io.ReadAll(tr)
+		files[h.Name], modes[h.Name] = b, h.Mode
+	}
+	var job struct {
+		RanIn      string `json:"ran_in"`
+		Region     string `json:"region"`
+		EnvKeyARN  string `json:"env_key_arn"`
+		PublicKey  []byte `json:"public_key"`
+		DiskKeyARN string `json:"disk_key_arn"`
+		Wrapped    []byte `json:"wrapped_key"`
+		Sandbox    string `json:"sandbox"`
+	}
+	_ = json.Unmarshal(files["job.json"], &job)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	g := s.sb[job.RanIn]
+	if g == nil || g.status != "started" || len(g.command) == 0 || s.fault == "probe-silent" {
+		return // no program to run it
+	}
+	if s.probes == nil {
+		s.probes = map[string][]byte{}
+	}
+	// E's box's one-time key: the only create with a box.
+	var epk []byte
+	for _, sg := range s.sb {
+		if h, err := envbox.ParseHeader(sg.box); sg.box != nil && err == nil {
+			epk = h.EphemeralKey
+		}
+	}
+	problem := ""
+	switch {
+	case !bytes.Equal(files["spb-kms-ecdh"], s.probeBin) || modes["spb-kms-ecdh"]&0o111 == 0:
+		problem = "the tar holds no executable spb-kms-ecdh, or another one"
+	case job.Region != "us-east-1" || job.EnvKeyARN != s.envARN || epk == nil || !bytes.Equal(job.PublicKey, epk):
+		problem = "the job names another region or env key, or not E's box's one-time key"
+	case g.box != nil && (job.DiskKeyARN != s.keyARN || job.Sandbox != job.RanIn || base64.StdEncoding.EncodeToString(job.Wrapped) != g.key):
+		problem = "E's job names another disk key, sandbox or wrapped key"
+	case g.box == nil && (job.DiskKeyARN != "" || len(job.Wrapped) > 0):
+		problem = "Y's job asks a disk key"
+	}
+	if problem != "" {
+		s.probes[g.ip], _ = json.Marshal(map[string]any{"ran_in": job.RanIn, "error": problem})
+		return
+	}
+	refused := func(code string) map[string]any { return map[string]any{"ok": false, "code": code, "ms": 12.5} }
+	answered := map[string]any{"ok": true, "ms": 20.1, "sha256": strings.Repeat("ab", 32), "len": 32, "key_id_matches": true}
+	res := map[string]any{"ran_in": job.RanIn, "pcr20": confidential.HandoffAfterHex(), "pcr20_locked": true, "pcr20_extend_refused": true,
+		"sts": map[string]any{"ok": true, "ms": 80.2}, "derive": refused("AccessDeniedException")}
+	if g.box != nil {
+		res["decrypt"] = refused("AccessDeniedException")
+	}
+	switch {
+	case s.fault == "probe-env-answered" && g.box != nil:
+		res["derive"] = answered // E's own program got its env key
+	case s.fault == "probe-disk-answered" && g.box != nil:
+		res["decrypt"] = answered // ...or its disk key
+	case s.fault == "probe-other-answered" && g.box == nil:
+		res["derive"] = answered // Y's program got E's env key
+	case s.fault == "probe-no-handoff":
+		res["pcr20"] = strings.Repeat("0", 96) // the program runs before the hand-off
+	case s.fault == "probe-unlocked":
+		res["pcr20_locked"], res["pcr20_extend_refused"] = false, false
+	case s.fault == "probe-no-role":
+		// STS refused the program's token: KMS never saw a call.
+		res["sts"], res["derive"] = refused("AccessDenied"), map[string]any{"ok": false, "ms": 0}
+		delete(res, "decrypt")
+	case s.fault == "probe-other-code":
+		res["derive"] = refused("ValidationException")
+	}
+	s.probes[g.ip], _ = json.Marshal(res)
 }
 
 type kmsGuest struct {
@@ -800,6 +1162,11 @@ type kmsGuest struct {
 	// program the guest runs and measures (PCR16 cmd=).
 	image   string
 	command []string
+	// box is the create's sealed env and envDigest its digest, the record
+	// a start's box must match; envHash is the SHA-256 of the opened env's
+	// SPB_SEALED_ENV, what sandbox E's program serves.
+	box                []byte
+	envDigest, envHash string
 }
 
 const (
@@ -810,7 +1177,58 @@ const (
 
 // pcr16 is what a guest of image running command measures.
 func kmsPCR16(image string, command []string) string {
-	return measureHex(confidential.ImageText(image, kmsAgent, confidential.CommandText(command)))
+	return kmsPCR16Env(image, command, "")
+}
+
+// kmsPCR16Env is what a guest of image running command with the sealed env
+// of this digest ("" for none) measures.
+func kmsPCR16Env(image string, command []string, envDigest string) string {
+	return measureHex(confidential.ImageText(image, kmsAgent, confidential.CommandText(command), confidential.EnvText(envDigest)))
+}
+
+// open opens box as a guest does: Z from the env key and the box's
+// one-time key (KMS DeriveSharedSecret), then the AEAD. It returns the
+// SHA-256 of SPB_SEALED_ENV, the value E's program serves.
+func (s *kmsStandIn) open(t *testing.T, box []byte) string {
+	h, err := envbox.ParseHeader(box)
+	if err != nil {
+		t.Errorf("a box the stand-in cannot read: %v", err)
+		return ""
+	}
+	peer, err := envbox.ParsePublicKey(h.EphemeralKey)
+	if err != nil {
+		t.Error(err)
+		return ""
+	}
+	z, err := s.envKey.ECDH(peer)
+	if err != nil {
+		t.Error(err)
+		return ""
+	}
+	_, env, err := envbox.Open(box, z)
+	if err != nil {
+		t.Errorf("a box the stand-in cannot open: %v", err)
+		return ""
+	}
+	v := env["SPB_SEALED_ENV"]
+	s.canaries = append(s.canaries, v)
+	switch s.fault {
+	case "env-leak-log":
+		// sandboxd's log holds the opened env.
+		f, _ := os.OpenFile(filepath.Join(s.dir, "sandboxd.log"), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+		if f != nil {
+			_, _ = fmt.Fprintf(f, "level=DEBUG msg=\"guest env\" env=%s\n", v)
+			_ = f.Close()
+		}
+	case "env-leak-file":
+		// A file under sandboxd's data folder holds it.
+		_ = os.MkdirAll(filepath.Join(s.dir, "run"), 0o700)
+		_ = os.WriteFile(filepath.Join(s.dir, "run", "boot.json"), []byte(`{"env":{"SPB_SEALED_ENV":"`+v+`"}}`), 0o600)
+	case "env-not-served":
+		v = ""
+	}
+	sum := sha256.Sum256([]byte(v))
+	return fmt.Sprintf("%x", sum)
 }
 
 func (s *kmsStandIn) env() map[string]string {
@@ -934,6 +1352,14 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			reply(200, map[string]any{"runtimes": []map[string]any{
 				{"name": "firecracker", "backend": "kvm", "available": false},
 				{"name": "firecracker-nitro", "backend": "nitro", "available": true}}})
+		case p == "/v1/confidential":
+			pub, _ := x509.MarshalPKIXPublicKey(s.envKey.PublicKey())
+			if s.fault == "env-key-mismatch" {
+				other, _ := ecdh.P256().GenerateKey(rand.Reader)
+				pub, _ = x509.MarshalPKIXPublicKey(other.PublicKey())
+			}
+			reply(200, map[string]any{"available": true, "profiles": []string{"sealed"}, "owner": "",
+				"env_key": map[string]any{"key_arn": s.envARN, "public_key": pub, "alg": envbox.Version}})
 		case p == "/.well-known/openid-configuration":
 			reply(200, map[string]any{"issuer": s.issuer, "jwks_uri": s.issuer + "/.well-known/jwks.json", "id_token_signing_alg_values_supported": []string{"RS256"}})
 		case p == "/.well-known/jwks.json":
@@ -978,9 +1404,26 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			env := s.env()
 			_, image, _ := strings.Cut(fmt.Sprint(body["image"]), "@")
 			command := stringList(body["container_command"])
-			measured := kmsPCR16(image, command)
+			// A sealed env: the server checks the box is for this create
+			// (pkg/models), and the guest opens it and measures its digest.
+			var box []byte
+			envDigest := ""
+			if conf, _ := body["confidential"].(map[string]any); conf != nil && conf["sealed_env"] != nil {
+				box, _ = base64.StdEncoding.DecodeString(fmt.Sprint(conf["sealed_env"]))
+				h, err := envbox.ParseHeader(box)
+				if err != nil || h.KeyARN != s.envARN || h.Image != image || h.Owner != "" || h.Profile != "sealed" ||
+					h.Command != confidential.CommandText(command) {
+					reply(http.StatusBadRequest, map[string]string{"error": "invalid confidential: the sealed env is not for this create"})
+					return
+				}
+				envDigest = envbox.Digest(box)
+			}
+			measured := kmsPCR16Env(image, command, envDigest)
 			if s.fault == "program-image" {
 				measured = kmsPCR16(image, nil) // the guest ran the image's program
+			}
+			if s.fault == "env-pcr16" && box != nil {
+				measured = kmsPCR16(image, command) // the guest measured no env
 			}
 			// The server releases only to the profiles it lists, sealed
 			// alone by default (internal/config confidential.go).
@@ -1002,17 +1445,35 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 				reply(500, map[string]string{"error": "create failed"})
 				return
 			}
-			s.sb[nid] = &kmsGuest{status: "started", key: s.newKey(), ip: fmt.Sprintf("10.9.0.%d", s.next), image: image, command: command}
+			s.sb[nid] = &kmsGuest{status: "started", key: s.newKey(), ip: fmt.Sprintf("10.9.0.%d", s.next), image: image, command: command,
+				box: box, envDigest: envDigest}
+			if box != nil {
+				s.sb[nid].envHash = s.open(t, box)
+			}
 			if s.fault != "no-release" {
 				s.token(t, nid)
 			}
 			s.attest(t, nid, "verified", profile, measured)
 			reply(http.StatusCreated, map[string]any{"id": nid, "status": "started", "runtime": "firecracker-nitro"})
+		case strings.HasPrefix(p, "/probe/"):
+			// The probe's answer, once it ran, from a started guest.
+			for _, sg := range s.sb {
+				if got, ok := s.probes[sg.ip]; ok && p == "/probe/"+sg.ip+"/" && sg.status == "started" {
+					_, _ = w.Write(append(got, '\n'))
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
 		case strings.HasPrefix(p, "/program/"):
 			// A guest's own address: only a started guest whose program
 			// serves (a container_command) answers.
 			for _, sg := range s.sb {
 				if p == "/program/"+sg.ip+"/" && sg.status == "started" && len(sg.command) > 0 && s.fault != "program-silent" {
+					if sg.envDigest != "" {
+						// E's program serves its env's SHA-256.
+						_, _ = io.WriteString(w, sg.envHash+"\n")
+						return
+					}
 					_, _ = io.WriteString(w, "spb-program-ok\n")
 					return
 				}
@@ -1054,6 +1515,9 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			if s.fault != "no-wrapped-key" {
 				gm["wrapped_key"] = g.key
 			}
+			if g.box != nil && s.fault != "env-not-kept" {
+				gm["sealed_env"] = base64.StdEncoding.EncodeToString(g.box)
+			}
 			m, _ := json.Marshal(map[string]any{"version": 1, "sandbox_id": id, "vsock_cid": 3, "cold": true, "guest_measure": gm})
 			_ = os.MkdirAll(s.stoppedDir(id), 0o755)
 			_ = os.WriteFile(filepath.Join(s.stoppedDir(id), "manifest.json"), m, 0o600)
@@ -1064,14 +1528,41 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 				GuestMeasure struct {
 					WrappedKey string   `json:"wrapped_key"`
 					Command    []string `json:"command"`
+					SealedEnv  []byte   `json:"sealed_env"`
 				} `json:"guest_measure"`
 			}
 			mraw, _ := os.ReadFile(filepath.Join(s.stoppedDir(id), "manifest.json"))
 			_ = json.Unmarshal(mraw, &m)
 			s.starts++
-			// The guest runs and measures the manifest's program; the
-			// server releases only to the create's.
-			measured := kmsPCR16(g.image, m.GuestMeasure.Command)
+			box := m.GuestMeasure.SealedEnv
+			envDigest := ""
+			if len(box) > 0 {
+				envDigest = envbox.Digest(box)
+				// The guest checks the box's header against its BOOT: a box
+				// for another owner or image ends the boot before any
+				// document (no PCR16 in the record).
+				h, err := envbox.ParseHeader(box)
+				other := err != nil || h.Owner != "" || h.Image != g.image
+				if other && s.fault != "env-owner-starts" {
+					g.status = "error"
+					if s.fault == "env-image-server" && h.Image != g.image {
+						s.attest(t, id, "release_refused", profile, kmsPCR16Env(g.image, m.GuestMeasure.Command, envDigest))
+					} else {
+						s.attest(t, id, "guest_failed", profile, "")
+					}
+					reply(500, map[string]string{"error": "start failed"})
+					return
+				}
+			}
+			// The guest runs and measures the manifest's program and box;
+			// the server releases only to the create's.
+			measured := kmsPCR16Env(g.image, m.GuestMeasure.Command, envDigest)
+			if envDigest != g.envDigest && !(s.fault == "env-swap-starts" && len(box) > 0) && !(s.fault == "env-drop-starts" && len(box) == 0) {
+				g.status = "error"
+				s.attest(t, id, "release_refused", profile, measured)
+				reply(500, map[string]string{"error": "start failed"})
+				return
+			}
 			if !slices.Equal(m.GuestMeasure.Command, g.command) && s.fault != "changed-program-starts" {
 				g.status = "error"
 				if s.fault == "changed-program-released" {
@@ -1094,6 +1585,12 @@ func (s *kmsStandIn) handler(t *testing.T) http.Handler {
 			g.boot++
 			if s.fault == "new-key-on-start" {
 				g.key = s.newKey()
+			}
+			switch {
+			case len(box) > 0 && s.fault == "env-lost-on-start":
+				g.envHash = fmt.Sprintf("%x", sha256.Sum256(nil))
+			case len(box) > 0:
+				g.envHash = s.open(t, box)
 			}
 			g.status = "started"
 			s.token(t, id)
@@ -1127,12 +1624,18 @@ spb.verdict(spb.RESULTS, {"sandboxd-kms"})
 // back under the KMS key across a stop and a start; another sandbox's
 // key is refused; a sandbox with a container_command measures that
 // program into PCR16 and serves, and a start whose manifest names another
-// program gets no token; an unknown agent and the open profile are each
-// refused where they should be; and nothing is left. Each fault fails it.
-// No link, token or wrapped key reaches its output or its results.
+// program gets no token; a sealed env reaches its program and only its
+// program; after the hand-off, KMS refuses E's own program the env key and
+// the disk key, and another sandbox's program E's env key; an unknown
+// agent and the open profile are each refused where they should be; and
+// nothing is left. Each fault fails it. No link, token or wrapped key
+// reaches its output or its results.
 func TestM2SandboxdKMSStepVerdict(t *testing.T) {
-	needTools(t, "python3", "bash")
+	needTools(t, "python3", "bash", "go")
 	const digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	// The step seals with the kit's envbox-seal, built as spb-setup.sh
+	// builds it: inside the module, on pkg/envbox.
+	seal := buildEnvboxSeal(t)
 	for _, c := range []struct{ fault, verdict string }{
 		{"", "PASS"},
 		{"publish-mismatch", "FAIL"},         // the public issuer URL gives back other bytes
@@ -1153,14 +1656,61 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 		{"open-not-released", "FAIL"},        // the open guest was refused by the server, not KMS
 		{"leftover", "FAIL"},                 // a stopped folder (a wrapped key) outlived its sandbox
 		{"leftover-program", "FAIL"},         // P's stopped folder outlived it
+		{"env-key-mismatch", "FAIL"},         // GET /v1/confidential names another env key than the run's
+		{"env-no-deny", "FAIL"},              // up's call with no attestation was not refused
+		{"env-pcr16", "FAIL"},                // E's guest measured no env (PCR16 env=none)
+		{"env-not-served", "FAIL"},           // the env did not reach E's program
+		{"env-not-kept", "FAIL"},             // E's stopped folder dropped its box
+		{"env-lost-on-start", "FAIL"},        // the env did not come back after a stop and a start
+		{"env-swap-starts", "FAIL"},          // a swapped box got its token
+		{"env-drop-starts", "FAIL"},          // a start with no box got its token
+		{"env-owner-starts", "FAIL"},         // another owner's or image's box got past the guest
+		{"env-image-server", "FAIL"},         // another image's box was refused by the server, not the guest
+		{"env-leak-log", "FAIL"},             // sandboxd's log holds the opened env
+		{"env-leak-file", "FAIL"},            // a file under the data folder holds it
+		{"probe-env-answered", "FAIL"},       // after the hand-off, E's own program got its env key
+		{"probe-disk-answered", "FAIL"},      // ...or its disk key
+		{"probe-other-answered", "FAIL"},     // Y's program got E's env key
+		{"probe-no-handoff", "FAIL"},         // the program runs before the hand-off: PCR20 unextended
+		{"probe-unlocked", "FAIL"},           // PCR20 was not locked: the program extended it
+		{"probe-no-role", "FAIL"},            // STS refused the program: KMS never judged a call
+		{"probe-other-code", "FAIL"},         // refused, but not by the key policy (AccessDeniedException)
+		{"probe-silent", "FAIL"},             // the probe never answered
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
+			// Each fault has its own stand-in, folders and harness, and the
+			// kit's waits poll for what the stand-in answers at once, so the
+			// faults run side by side (39 of them, about 1 s each).
+			t.Parallel()
 			work := t.TempDir()
+			envKey, err := ecdh.P256().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
 			stand := &kmsStandIn{dir: filepath.Join(work, "node"), envFile: filepath.Join(work, "sandboxd.env"), fault: c.fault,
-				keyARN: kmsDryKeyARN, roleARN: "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-m2t"}
+				keyARN: kmsDryKeyARN, roleARN: "arn:aws:iam::" + kmsDryAccount + ":role/aerol-itest-kms-m2t", envARN: kmsDryEnvKeyARN, envKey: envKey}
+			envPub, err := x509.MarshalPKIXPublicKey(envKey.PublicKey())
+			if err != nil {
+				t.Fatal(err)
+			}
+			noDocument := "AccessDeniedException"
+			if c.fault == "env-no-deny" {
+				noDocument = "answered"
+			}
 			mustMkdir(t, stand.dir)
 			srv := httptest.NewServer(stand.handler(t))
 			defer srv.Close()
+			// The kit's probe tool, as far as the stand-in checks it: the
+			// bytes the step must send.
+			probeBin := filepath.Join(work, "spb-kms-ecdh")
+			stand.probeBin = []byte("standin spb-kms-ecdh " + c.fault)
+			mustWrite(t, probeBin, string(stand.probeBin))
+			probes, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer probes.Close()
+			go stand.serveProbes(t, probes)
 			stand.issuer = srv.URL + "/s3"
 			k := confidential.KMS{Region: "us-east-1", RoleARN: stand.roleARN, KeyARN: stand.keyARN, Issuer: stand.issuer}
 			stand.pcr19 = confidential.MeasuredPCRHex(k.Text())
@@ -1170,7 +1720,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			mustWrite(t, stand.envFile, origEnv)
 			link := func(name string) string { return srv.URL + "/s3/.well-known/" + name + "?X-Amz-Signature=standin-link" }
 			mustWrite(t, filepath.Join(work, "kms.env"), "# test\nKEY_ARN="+stand.keyARN+"\nROLE_ARN="+stand.roleARN+"\nISSUER="+stand.issuer+
-				"\nREGION=us-east-1\nPCR19="+stand.pcr19+"\nPUT_DISCOVERY="+link("openid-configuration")+"\nPUT_JWKS="+link("jwks.json")+"\n")
+				"\nREGION=us-east-1\nPCR19="+stand.pcr19+"\nPUT_DISCOVERY="+link("openid-configuration")+"\nPUT_JWKS="+link("jwks.json")+
+				"\nENV_KEY_ARN="+kmsDryEnvKeyARN+"\nENV_PUBLIC_KEY="+base64.StdEncoding.EncodeToString(envPub)+"\nENV_NO_DOCUMENT="+noDocument+"\n")
 			script := filepath.Join(t.TempDir(), "harness.py")
 			mustWrite(t, script, kmsStepHarness)
 			run := exec.Command("python3", "-I", "-B", script, filepath.Dir(k8sFile(t, "m2", "spb.py")), work)
@@ -1181,7 +1732,9 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"SPB_MANIFEST_PATH="+filepath.Join(stand.dir, "stopped", "%s", "manifest.json"),
 				"SPB_STOPPED_DISK_PATH="+filepath.Join(stand.dir, "stopped", "%s", "rootfs.ext4"),
 				"SPB_SANDBOXD_START=exec sleep 30", "SPB_RESTART_WAIT_S=5", "SPB_FOLDER_WAIT_S=0.2", "SPB_PUBLISH_WAIT_S=0.5",
-				"SPB_AGENT_SHA256="+kmsAgent, "SPB_PROGRAM_URL="+srv.URL+"/program/%s/", "SPB_PROGRAM_WAIT_S=0.3")
+				"SPB_AGENT_SHA256="+kmsAgent, "SPB_PROGRAM_URL="+srv.URL+"/program/%s/", "SPB_PROGRAM_WAIT_S=0.3",
+				"SPB_ENVBOX_SEAL="+seal, "SPB_LEAK_PATHS="+stand.dir,
+				"SPB_PROBE="+probeBin, "SPB_PROBE_ADDR="+probes.Addr().String(), "SPB_PROBE_URL="+srv.URL+"/probe/%s/", "SPB_PROBE_WAIT_S=2")
 			out, err := run.CombinedOutput()
 			if err != nil {
 				t.Fatalf("harness: %v\n%s", err, out)
@@ -1190,13 +1743,43 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			if m == nil || m[1] != c.verdict {
 				t.Fatalf("want %s\n%s", c.verdict, out)
 			}
+			// Each sealed env fault fails the check made for it, not
+			// another one by chance.
+			if why, ok := map[string]string{
+				"env-key-mismatch":  "sealed_env: GET /v1/confidential: HTTP 200, env key True, public key False",
+				"env-no-deny":       "no-document call denied False",
+				"env-pcr16":         "PCR16 names the box False",
+				"env-not-served":    "the env reaches the program False",
+				"env-not-kept":      "manifest keeps the box False",
+				"env-lost-on-start": "started again, the env is back False",
+				"env-swap-starts":   "a swapped box (by the server) False",
+				"env-drop-starts":   "no box (by the server) False",
+				"env-owner-starts":  "another owner's box (by the guest) False, another image's box (by the guest) False",
+				"env-image-server":  "another owner's box (by the guest) True, another image's box (by the guest) False",
+				"env-leak-log":      "canaries in 1 files ['" + filepath.Join(stand.dir, "sandboxd.log") + "']",
+				"env-leak-file":     "canaries in 1 files ['" + filepath.Join(stand.dir, "run", "boot.json") + "']",
+				"probe-env-answered": "E's own program refused the env key False and the disk key True (PCR20 the hand-off's value True, " +
+					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'answered', 'decrypt': 'AccessDeniedException'})",
+				"probe-disk-answered":  "E's own program refused the env key True and the disk key False",
+				"probe-other-answered": "'s program refused E's env key False (PCR20 the hand-off's value True, locked True, role taken True",
+				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (PCR20 the hand-off's value False, locked True",
+				"probe-unlocked":       "E's own program refused the env key True and the disk key True (PCR20 the hand-off's value True, locked False",
+				"probe-no-role":        "E's own program refused the env key False and the disk key False (PCR20 the hand-off's value True, locked True, role taken False",
+				"probe-other-code":     "codes {'sts': 'answered', 'derive': 'ValidationException', 'decrypt': 'AccessDeniedException'}",
+				"probe-silent":         "E's own program refused the env key False and the disk key False (PCR20 the hand-off's value False, locked False, role taken False; codes {})",
+			}[c.fault]; ok && !strings.Contains(string(out), why) {
+				t.Errorf("fault %s: the output lacks %q\n%s", c.fault, why, out)
+			}
 			// up's JWKS has no key: no create before sandboxd's is public.
 			if c.fault == "publish-mismatch" && !strings.Contains(string(out), "first: skipped: sandboxd's issuer documents are not public") {
 				t.Errorf("the first create ran though the issuer documents were not public\n%s", out)
 			}
 			if c.fault == "" {
 				for _, w := range []string{"disk back under the key True (11 of 12 parts, same wrapped key True)", "PCR19 " + stand.pcr19[:24] + " (the policy's True)",
-					"P's own program measured and served True, another program refused its token True"} {
+					"P's own program measured and served True, another program refused its token True",
+					"sealed env: reaches the program True, back after stop/start True, swapped True and dropped True refused by the server, " +
+						"another owner's True and image's True by the guest, no-document call denied True, no leak True; " +
+						"after the hand-off KMS refused E's own program the env key True and the disk key True, and another sandbox's program E's env key True"} {
 					if !strings.Contains(string(out), w) {
 						t.Errorf("the verdict lacks %q\n%s", w, out)
 					}
@@ -1206,14 +1789,123 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			if got := string(mustRead(t, stand.envFile)); c.fault == "" && got != origEnv {
 				t.Errorf("sandboxd's env file not restored:\n%s", got)
 			}
-			// No link, admin token or wrapped key in the output or results.
+			stand.mu.Lock()
+			canaries := slices.Clone(stand.canaries)
+			stand.mu.Unlock()
+			// The guests opened E's box (twice at least: the create and a
+			// start) and the swapped one.
+			if c.fault == "" && len(canaries) < 3 {
+				t.Errorf("the guests opened %d sealed envs, want 3 or more", len(canaries))
+			}
+			// No link, admin token, wrapped key or sealed env value in the
+			// output or results.
 			results, _ := os.ReadFile(filepath.Join(work, "results.jsonl"))
-			for _, secret := range append([]string{"standin-link", pat}, stand.keys...) {
+			for _, secret := range append(append([]string{"standin-link", pat}, stand.keys...), canaries...) {
+				if secret == "" {
+					continue
+				}
 				if strings.Contains(string(out), secret) || bytes.Contains(results, []byte(secret)) {
 					t.Errorf("%q reached the output or the results", secret[:min(len(secret), 12)])
 				}
 			}
 		})
+	}
+}
+
+// buildEnvboxSeal builds the kit's envbox-seal.go (its ignore tag keeps
+// it out of the module's own builds; go build of the named file reads it).
+func buildEnvboxSeal(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "envbox-seal")
+	cmd := exec.Command("go", "build", "-o", bin, k8sFile(t, "m2", "envbox-seal.go"))
+	cmd.Dir = repoRoot(t)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build envbox-seal.go: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// TestM2EnvboxSeal: the kit's seal tool seals the env on its stdin into a
+// box pkg/envbox opens with the env key, for the image, owner, profile
+// and command it is told; the env is in no argument and not in its
+// output; and it refuses a public key that is not P-256 or an env that
+// is not one JSON object, saying neither.
+func TestM2EnvboxSeal(t *testing.T) {
+	needTools(t, "go")
+	seal := buildEnvboxSeal(t)
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(priv.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := "sha256:" + strings.Repeat("ab", 32)
+	argv := []string{"/bin/sh", "-c", "serve"}
+	run := func(env string, args ...string) (string, string, error) {
+		cmd := exec.Command(seal, args...)
+		cmd.Stdin = strings.NewReader(env)
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		return out.String(), errb.String(), err
+	}
+	command, _ := json.Marshal(argv)
+	args := []string{"-public-key", base64.StdEncoding.EncodeToString(spki), "-key-arn", kmsDryEnvKeyARN, "-image", image, "-owner", "team:a",
+		"-command", string(command)}
+	out, stderr, err := run(`{"SPB_SEALED_ENV":"seal-canary-1"}`, args...)
+	if err != nil {
+		t.Fatalf("%v: %s", err, stderr)
+	}
+	if strings.Contains(out, "seal-canary-1") {
+		t.Fatal("the box shows the env")
+	}
+	box, err := base64.StdEncoding.DecodeString(strings.TrimSpace(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := envbox.ParseHeader(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (envbox.Header{KeyARN: kmsDryEnvKeyARN, EphemeralKey: h.EphemeralKey, Image: image, Profile: "sealed", Owner: "team:a",
+		Command: confidential.CommandText(argv)}); !reflect.DeepEqual(h, want) {
+		t.Fatalf("header %+v, want %+v", h, want)
+	}
+	peer, err := envbox.ParsePublicKey(h.EphemeralKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z, err := priv.ECDH(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, env, err := envbox.Open(box, z); err != nil || env["SPB_SEALED_ENV"] != "seal-canary-1" || len(env) != 1 {
+		t.Fatalf("open: %v %v", env, err)
+	}
+	// No -command: the image's own program.
+	out, _, err = run(`{"K":"v"}`, args[:len(args)-2]...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, _ = base64.StdEncoding.DecodeString(strings.TrimSpace(out))
+	if h, err := envbox.ParseHeader(box); err != nil || h.Command != confidential.CommandImage {
+		t.Fatalf("no -command: %+v %v", h, err)
+	}
+	for _, c := range []struct {
+		name, env string
+		args      []string
+	}{
+		{"not one JSON object", `["seal-canary-2"]`, args},
+		{"an RSA-sized key", `{"K":"seal-canary-2"}`, append([]string{"-public-key", "AAAA"}, args[2:]...)},
+		{"a name AerolVM keeps", `{"SB_X":"seal-canary-2"}`, args},
+	} {
+		out, stderr, err := run(c.env, c.args...)
+		if err == nil || out != "" || strings.Contains(stderr, "seal-canary-2") {
+			t.Errorf("%s: err %v, out %q, stderr %q", c.name, err, out, stderr)
+		}
 	}
 }
 

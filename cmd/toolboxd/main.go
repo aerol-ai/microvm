@@ -286,6 +286,13 @@ func main() {
 	if mainUser.err != nil {
 		logger.Error("the sandbox's program will not start", "error", mainUser.err)
 	}
+	// A confidential guest's sealed env (sealed_env.go), loaded before any
+	// child can start.
+	if sealedEnvErr = takeSealedEnv(os.Getenv, os.Unsetenv, sandboxEnv); sealedEnvErr != nil {
+		logger.Error("the sandbox's program will not start", "error", sealedEnvErr)
+	} else if sandboxEnv.Len() > 0 {
+		logger.Info("sealed env loaded", "keys", sandboxEnv.Len())
+	}
 	scrubReadyEnv()
 	// A Firecracker guest's container_command, held until the host's
 	// start_command (held_command.go). Taken out of the env before any
@@ -469,6 +476,9 @@ func startMainProgram(logger *slog.Logger, args, env []string, resolveOnChildPat
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := mainUser.apply(cmd.SysProcAttr); err != nil {
 		cmd.Err = err // Start returns it: the program never runs as another user
+	}
+	if sealedEnvErr != nil {
+		cmd.Err = sealedEnvErr // nor without the env its create sealed for it
 	}
 	// Held from fork until the pid is recorded: the reaper waits on it, so a
 	// command that exits at once is still known as the main program.

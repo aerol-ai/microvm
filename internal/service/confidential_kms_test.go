@@ -302,7 +302,7 @@ func TestConfidentialKMSCreateRefuses(t *testing.T) {
 			r.Identity.AzureClientID = "11111111-2222-3333-4444-555555555555"
 			r.Identity.AzureTenantID = "11111111-2222-3333-4444-666666666666"
 		}, "AWS only"},
-		{"env", func(r *models.CreateSandboxRequest) { r.Env = map[string]string{"K": confidentialCanary} }, "env is not supported"},
+		{"env", func(r *models.CreateSandboxRequest) { r.Env = map[string]string{"K": confidentialCanary} }, "pass it as a sealed env"},
 		{"inject", func(r *models.CreateSandboxRequest) {
 			r.Env = map[string]string{"API_KEY": confidentialCanary}
 			r.NetworkEgressRules = inject
@@ -336,7 +336,7 @@ func TestRefuseConfidentialCreateWithKMS(t *testing.T) {
 		{"no identity", models.CreateSandboxRequest{}, "aws_role_arn", ""},
 		{"an identity with no role", models.CreateSandboxRequest{Identity: &models.IdentityRequest{RoleTag: "deploy"}}, "aws_role_arn", "cloud identity needs"},
 		{"stop, serverless, restart", models.CreateSandboxRequest{Identity: aws, Lifecycle: stop}, "", "stop timers"},
-		{"env", models.CreateSandboxRequest{Identity: aws, Env: map[string]string{"K": "v"}}, "env is not supported", "cloud identity needs"},
+		{"env", models.CreateSandboxRequest{Identity: aws, Env: map[string]string{"K": "v"}}, "pass it as a sealed env", "cloud identity needs"},
 	} {
 		for kms, want := range map[bool]string{true: tc.kms, false: tc.plain} {
 			req := tc.req

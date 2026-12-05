@@ -258,8 +258,8 @@ func TestHasConfidentialRecord(t *testing.T) {
 	}
 	// A cluster with no FSM (not started) stamps nothing.
 	var c *Cluster
-	if got, image, cmd := c.confidentialRecord("wkr-1", &models.CreateSandboxRequest{Image: "img", Runtime: models.RuntimeFirecracker}); got || image != "" || cmd != "" {
-		t.Fatalf("a nil cluster stamped %v %q %q", got, image, cmd)
+	if got, err := c.confidentialRecord("wkr-1", &models.CreateSandboxRequest{Image: "img", Runtime: models.RuntimeFirecracker}); err != nil || got != (confidentialRecordFields{}) {
+		t.Fatalf("a nil cluster stamped %+v (%v)", got, err)
 	}
 }
 
@@ -287,9 +287,9 @@ func TestConfidentialRecordFor(t *testing.T) {
 		{"firecracker on another node", false, &models.CreateSandboxRequest{Image: image, Runtime: models.RuntimeFirecrackerNitro}, false, "", ""},
 		{"no spec", true, nil, false, "", ""},
 	} {
-		got, gotImage, gotCommand := confidentialRecordFor(tc.node, tc.spec)
-		if got != tc.want || gotImage != tc.wantImage || gotCommand != tc.wantCommand {
-			t.Errorf("%s: %v %q %q, want %v %q %q", tc.name, got, gotImage, gotCommand, tc.want, tc.wantImage, tc.wantCommand)
+		rec := confidentialRecordFor(tc.node, tc.spec)
+		if rec.ok != tc.want || rec.image != tc.wantImage || rec.command != tc.wantCommand || rec.env != "" {
+			t.Errorf("%s: %+v, want %v %q %q", tc.name, rec, tc.want, tc.wantImage, tc.wantCommand)
 		}
 	}
 }

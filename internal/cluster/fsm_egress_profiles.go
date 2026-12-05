@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 24
+	fsmOpsVersion              = 25
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -86,7 +86,9 @@ const (
 // signing it carries (serverSigningFSMOpsVersion in fsm_server_signing.go);
 // 23 is a placement's confidential record (confidentialRecordFSMOpsVersion
 // in fsm_confidential.go); 24 is the program in that record
-// (confidentialCommandFSMOpsVersion in fsm_confidential.go).
+// (confidentialCommandFSMOpsVersion in fsm_confidential.go); 25 is the
+// sealed env's digest in that record (confidentialEnvFSMOpsVersion in
+// fsm_confidential.go).
 // Versions
 // 6 to 8 are the gates in the block above.
 

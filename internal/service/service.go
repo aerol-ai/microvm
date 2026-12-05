@@ -2351,6 +2351,12 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// best-effort because attribution on the sandbox row is the source of
 	// truth, and a noop store/owner-less create has nothing to record.
 	ownerRef := s.ownerRefForCreateOrRecreate(ctx, idOverride)
+	// A sealed env names the owner it is for, which the guest measures
+	// (PCR18) and checks: one for another owner is refused here, before
+	// any write, rather than by the guest after the boot. A header read.
+	if err := models.CheckSealedEnvOwner(&req, ownerRef); err != nil {
+		return nil, err
+	}
 	if ownerRef != "" {
 		access, _ := controlplane.AccessFromContext(ctx)
 		if err := s.store.UpsertAccountMapping(ctx, ownerRef, access.Identity.ExternalID); err != nil {
@@ -3367,7 +3373,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		// exists: a node that is its own server checks the attestation
 		// against this create (confidential_release.go). A map write.
 		defer s.beginGuestRelease(releaseExpect{sandboxID: sandboxID, ownerRef: ownerRef, image: req.Image,
-			command: confidential.CommandText(req.ContainerCommand), identity: *req.Identity})()
+			command: confidential.CommandText(req.ContainerCommand), env: requestEnvDigest(&req), identity: *req.Identity})()
 	}
 	if gatewayMode && !hasBinariesRule(req.NetworkEgressRules) {
 		if cr, ok := runtime.AsContainerRuntime(s.firecracker); ok {
@@ -3492,7 +3498,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		Durability:    req.Durability,
 		// The profile its guest runs, on a confidential node; written with
 		// the row the create already writes.
-		Confidential: s.sandboxConfidential(),
+		Confidential: s.sandboxConfidential(&req),
 	}
 	if len(req.CustomDomains) > 0 {
 		sandbox.CustomDomains = make([]models.CustomDomain, 0, len(req.CustomDomains))

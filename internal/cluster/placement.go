@@ -80,6 +80,7 @@ func capacityRequestFromSpec(spec *models.CreateSandboxRequest) capacity.Request
 	// that runs confidential guests, and so does its recreate: the field
 	// rides the replicated spec.
 	out.NeedsConfidential, out.ConfidentialProfile = spec.ConfidentialPlacement()
+	out.NeedsSealedEnv = spec.SealedEnvPlacement()
 	if spec.GPUs != nil {
 		want := spec.GPUs.Count
 		if want <= 0 {
@@ -251,19 +252,27 @@ type candidateScan struct {
 	// and the two say what is missing.
 	confidentialSeen    bool
 	confidentialMatched bool
+	// profileMatched: some node runs the profile, whether or not it opens
+	// a sealed env, so a create with one names the sealed env as missing.
+	profileMatched bool
 }
 
 // confidentialFits reports whether m can take a create with the
-// confidential field. No unknown-allow rule: a node that omits the
-// profile (an older build) would drop the field.
+// confidential field: the profile, and a sealed env when the create has
+// one. No unknown-allow rule: a node that omits the profile or the sealed
+// env flag (an older build) would drop the field, or the env.
 func confidentialFits(req capacity.Request, m Member) bool {
-	return models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile)
+	return models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile) &&
+		(!req.NeedsSealedEnv || m.Capacity.SealedEnv)
 }
 
 // noteConfidential records what m says for a confidential create.
 func (r *candidateScan) noteConfidential(req capacity.Request, m Member) {
 	if m.Capacity.ConfidentialProfile != "" {
 		r.confidentialSeen = true
+	}
+	if models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile) {
+		r.profileMatched = true
 	}
 	if confidentialFits(req, m) {
 		r.confidentialMatched = true
@@ -1103,6 +1112,9 @@ func noPlacementTargetError(req capacity.Request, r candidateScan) error {
 		return models.PlacementUnsatisfiableError(req.Labels)
 	}
 	if req.NeedsConfidential && !r.confidentialMatched {
+		if req.NeedsSealedEnv && r.profileMatched {
+			return models.SealedEnvUnavailableError()
+		}
 		return models.ConfidentialUnavailableError(req.ConfidentialProfile, r.confidentialSeen)
 	}
 	if (req.NeedsEgressGateway || req.NeedsEgressGatewayIfConfidential) && r.rejects["egress_gateway"] > 0 {

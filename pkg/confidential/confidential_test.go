@@ -1,6 +1,7 @@
 package confidential
 
 import (
+	"bytes"
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
@@ -19,6 +20,39 @@ func TestMeasuredPCR(t *testing.T) {
 	outer := sha512.Sum384(append(make([]byte, 48), inner[:]...))
 	if got := MeasuredPCRHex("x"); got != hex.EncodeToString(outer[:]) || len(MeasuredPCR("x")) != 48 {
 		t.Fatalf("MeasuredPCRHex = %s", got)
+	}
+}
+
+// The hand-off's value, computed by hand: one extend with start's text
+// from zeros. It is not zeros, and PCR20 is past the measured PCR16-19.
+func TestHandoff(t *testing.T) {
+	run := sha512.Sum384([]byte("aerolvm-handoff/1 run"))
+	after := sha512.Sum384(append(make([]byte, 48), run[:]...))
+	if got := HandoffAfterHex(); got != hex.EncodeToString(after[:]) {
+		t.Fatalf("HandoffAfterHex = %s", got)
+	}
+	if bytes.Equal(after[:], make([]byte, 48)) || !bytes.Equal(ExtendedPCR(), make([]byte, 48)) || HandoffPCR <= 19 {
+		t.Fatalf("PCR%d: after %s", HandoffPCR, HandoffAfterHex())
+	}
+}
+
+// A node opens a sealed env only with both keys and the sealed profile.
+func TestOpensSealedEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		kms, env, profile string
+		want              bool
+	}{
+		{"both keys, sealed", testKey, testKey + "-env", ProfileSealed, true},
+		{"no KMS key", "", testKey + "-env", ProfileSealed, false},
+		{"a blank KMS key", "  ", testKey + "-env", ProfileSealed, false},
+		{"no env key", testKey, "", ProfileSealed, false},
+		{"the open profile", testKey, testKey + "-env", ProfileOpen, false},
+		{"no profile", testKey, testKey + "-env", "", false},
+	} {
+		if got := OpensSealedEnv(tc.kms, tc.env, tc.profile); got != tc.want {
+			t.Errorf("%s: OpensSealedEnv = %v", tc.name, got)
+		}
 	}
 }
 

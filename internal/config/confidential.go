@@ -1,12 +1,14 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/envbox"
 )
 
 // The confidential tier's release settings (plans/security-gaps-m1-m4.md
@@ -30,6 +32,22 @@ import (
 //	                              guests run: sealed by default on a node
 //	                              with SB_CONFIDENTIAL_KMS_KEY_ARN, open on
 //	                              any other
+//	SB_CONFIDENTIAL_ENV_KEY_ARN   the customer's env key (pkg/envbox): a
+//	                              second KMS key, ECC_NIST_P256 for key
+//	                              agreement, that a create's sealed env is
+//	                              sealed to; only a guest opens it
+//	SB_CONFIDENTIAL_ENV_PUBLIC_KEY  that key's public key, base64 of the
+//	                              DER SubjectPublicKeyInfo (what KMS
+//	                              GetPublicKey answers): GET
+//	                              /v1/confidential gives it to the SDKs,
+//	                              which seal to it with no AWS credentials
+//
+// The two env settings come together or not at all, and need
+// SB_CONFIDENTIAL_KMS_KEY_ARN in the same region: the guest opens the
+// sealed env after its disk key, with the same role, from the same
+// regional KMS. Nothing here calls AWS: the key's spec is checked by its
+// public key (P-256); its usage (KEY_AGREEMENT) and its policy are the
+// customer's, and a guest whose key cannot derive fails its boot.
 //
 // Why sealed by default (plan §5.2 point 5): an open guest lets the host
 // exec, read files and open sessions in it, so the host could read
@@ -51,6 +69,14 @@ func loadConfidential(cfg *Config) error {
 		nodeProfile = confidential.ProfileSealed
 	}
 	cfg.FirecrackerNitroProfile = strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_PROFILE", nodeProfile)))
+	cfg.ConfidentialEnvKeyARN = strings.TrimSpace(os.Getenv("SB_CONFIDENTIAL_ENV_KEY_ARN"))
+	if raw := strings.TrimSpace(os.Getenv("SB_CONFIDENTIAL_ENV_PUBLIC_KEY")); raw != "" {
+		der, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil {
+			return fmt.Errorf("SB_CONFIDENTIAL_ENV_PUBLIC_KEY: not base64 (the DER SubjectPublicKeyInfo KMS GetPublicKey answers): %w", err)
+		}
+		cfg.ConfidentialEnvPublicKey = der
+	}
 	return validateConfidential(*cfg)
 }
 
@@ -65,6 +91,9 @@ func validateConfidential(cfg Config) error {
 			return fmt.Errorf("SB_CONFIDENTIAL_KMS_KEY_ARN needs SB_IDENTITY_ISSUER_URL: a confidential guest assumes the customer's role with its sandbox's OIDC token")
 		}
 	}
+	if err := validateConfidentialEnvKey(cfg); err != nil {
+		return err
+	}
 	for _, d := range cfg.ConfidentialAgentSHA256 {
 		if !agentDigestRE.MatchString(d) {
 			return fmt.Errorf("SB_CONFIDENTIAL_AGENT_SHA256: %q is not sha256:<64 lower-case hex digits>", d)
@@ -78,6 +107,33 @@ func validateConfidential(cfg Config) error {
 			return fmt.Errorf("confidential profile %q: must be %s or %s (SB_FIRECRACKER_NITRO_PROFILE, SB_CONFIDENTIAL_PROFILES)",
 				p, confidential.ProfileOpen, confidential.ProfileSealed)
 		}
+	}
+	return nil
+}
+
+// validateConfidentialEnvKey checks the env key settings: both or
+// neither, a KMS key ARN other than the disk key's, in the disk key's
+// region, and a P-256 public key.
+func validateConfidentialEnvKey(cfg Config) error {
+	switch {
+	case cfg.ConfidentialEnvKeyARN == "" && len(cfg.ConfidentialEnvPublicKey) == 0:
+		return nil
+	case cfg.ConfidentialEnvKeyARN == "" || len(cfg.ConfidentialEnvPublicKey) == 0:
+		return fmt.Errorf("SB_CONFIDENTIAL_ENV_KEY_ARN and SB_CONFIDENTIAL_ENV_PUBLIC_KEY come together: set both, or neither")
+	case cfg.ConfidentialKMSKeyARN == "":
+		return fmt.Errorf("SB_CONFIDENTIAL_ENV_KEY_ARN needs SB_CONFIDENTIAL_KMS_KEY_ARN: a guest opens its sealed env with KMS, after its disk key")
+	case cfg.ConfidentialEnvKeyARN == cfg.ConfidentialKMSKeyARN:
+		return fmt.Errorf("SB_CONFIDENTIAL_ENV_KEY_ARN is the disk key: the env key is a second key, ECC_NIST_P256 for key agreement")
+	}
+	region, err := confidential.KeyRegion(cfg.ConfidentialEnvKeyARN)
+	if err != nil {
+		return fmt.Errorf("SB_CONFIDENTIAL_ENV_KEY_ARN: %w", err)
+	}
+	if diskRegion, _ := confidential.KeyRegion(cfg.ConfidentialKMSKeyARN); region != diskRegion {
+		return fmt.Errorf("SB_CONFIDENTIAL_ENV_KEY_ARN is in %s and SB_CONFIDENTIAL_KMS_KEY_ARN in %s: a guest asks one regional KMS for both", region, diskRegion)
+	}
+	if _, err := envbox.ParsePublicKey(cfg.ConfidentialEnvPublicKey); err != nil {
+		return fmt.Errorf("SB_CONFIDENTIAL_ENV_PUBLIC_KEY: %w (an ECC_NIST_P256 key's public key)", err)
 	}
 	return nil
 }
