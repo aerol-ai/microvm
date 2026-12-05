@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/aerol-ai/microvm/pkg/confidential"
 )
 
 // The measured guest for confidential Nitro sandboxes (packaging/guest-
@@ -778,11 +780,14 @@ func TestGuestPCRDocs(t *testing.T) {
 	} {
 		text := string(mustRead(t, filepath.Join(repoRoot(t), doc)))
 		// Confidential sandboxes boot this image, so a running sandbox's
-		// PCR0-2 are these values, and PCR16-18 name its image, profile
-		// and sandbox, each with the text a verifier rebuilds.
+		// PCR0-2 are these values, PCR16-19 name its image, profile,
+		// sandbox and KMS settings, each with the text a verifier
+		// rebuilds, and PCR20 is the hand-off, with the value key
+		// policies pin.
 		for _, want := range []string{guestPCRsName, guestEIFName, "packaging/guest-initrd/build.sh --pcrs", "packaging/guest-initrd/build.sh --verify",
-			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18",
-			"aerolvm-image/3 disk=guest-verified digest=", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id="} {
+			"Confidential sandboxes boot this image", "PCR16", "PCR17", "PCR18", "PCR19", "PCR20",
+			"aerolvm-image/3 disk=guest-verified digest=", "aerolvm-profile/1 name=sealed", "aerolvm-profile/1 name=open", "aerolvm-sandbox/1 id=",
+			"aerolvm-kms/1 region=", confidential.HandoffBootMeasure, confidential.HandoffRunMeasure, confidential.HandoffPinnedHex()} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s lacks %q", doc, want)
 			}

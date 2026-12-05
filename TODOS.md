@@ -1009,6 +1009,57 @@ the skip.
   (`--external-ca`); `internal/cluster/join_cert.go`;
   `internal/cluster/tls.go` (cert checks and reload).
 
+## A sealed-env sandbox's disk move does not check the env key (cluster, confidential)
+
+- **What:** a decommission moves a KMS sandbox's disk only to a worker
+  whose KMS key and issuer fingerprint match the source's
+  (`Snapshot.ConfidentialKMS`, checked in `snapshotTargetFits` in
+  `internal/cluster/snapshot_move.go`, #1604). The env key is not part
+  of that check. A sandbox with a sealed env can be moved to a worker
+  with the same disk key but another env key
+  (`SB_CONFIDENTIAL_ENV_KEY_ARN`), or none.
+- **Why it is safe today:** the start on that worker fails closed. Its
+  driver refuses a box sealed to another env key (`checkSealedEnv` in
+  `internal/runtime/firecracker/nitro_guest.go`, 409
+  `confidential_unavailable`) before the VM boots. Nothing is opened. The
+  cost is the loop #1604 fixed for the disk key: the release stops the
+  sandbox, the target refuses it, and the source starts it again, each
+  pass until the deadline.
+- **Fix:** report an env-key fingerprint next to `ConfidentialKMS` (only
+  on a node where `confidential.OpensSealedEnv` holds), and make
+  `snapshotTargetFits` refuse a move of a sandbox whose record has a
+  sealed env when the source or the target reports none, or the two
+  differ. Its own PR after #1600.
+- **Where to start:** `pkg/capacity/capacity.go`
+  (`ConfidentialKMSFingerprint`, `Snapshot.SealedEnv`),
+  `internal/cluster/snapshot_move.go` (`snapshotTargetFits`,
+  `placementMovesDisk`), `pkg/daemon/daemon.go` (`sealedEnvHost`), and
+  #1604's tests in `internal/cluster/snapshot_move_test.go`.
+
+## sandboxd accepts one guest build, so confidential boots fail while a node's sandboxd and guest differ (confidential, upgrades)
+
+- **What:** each sandboxd checks a confidential guest's document against
+  the one set of guest PCRs compiled into it
+  (`confidential.PublishedPCRs`, used by `guestAttestWant` in
+  `internal/runtime/firecracker/nitro_guest.go` and by
+  `checkReleaseDocument` in `internal/service/confidential_release.go`).
+  The guest image is a separate file on the node
+  (`SB_FIRECRACKER_NITRO_EIF`). Any release that changes the guest's
+  init changes PCR0 (#1600 does). So during a rolling upgrade, while a
+  node's sandboxd and its EIF come from different releases, every
+  confidential create and start on that node fails its attestation.
+  (Customer key policies already have a documented path: list both PCR0
+  values during the upgrade, `confidential-sandboxes.mdx` step 2.)
+- **Why it is safe today:** it fails closed: no token is released and no
+  key opens. It was already true before #1600.
+- **Fix ideas:** accept the previous release's guest PCRs for one release
+  (two compiled-in sets), or ship the EIF with sandboxd so the two cannot
+  differ; document the upgrade order (the EIF and sandboxd together).
+- **Where to start:** `pkg/confidential/confidential.go`
+  (`PublishedPCRs`), `internal/runtime/firecracker/nitro_guest.go`
+  (`guestAttestWant`, and the guest protocol version check), and
+  `RELEASE-VERIFICATION.md` (the Nitro measured guest section).
+
 ---
 
 ## Done
