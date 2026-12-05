@@ -275,7 +275,7 @@ func TestSnapshotMoveStopsWhenTheHandoffIsRefused(t *testing.T) {
 	}
 	p.IncarnationID = "inc-stale"
 	self, _ := c.gossip.lookupMember(c.nodeID)
-	pk, err := c.pickMove(evacuee{p: p, kind: evacuateSnapshot}, self)
+	pk, err := c.pickMove(evacuee{p: p, kind: evacuateSnapshot}, self, nil)
 	if err != nil {
 		t.Fatalf("pick = %v", err)
 	}
@@ -1292,7 +1292,9 @@ func TestEvacuateNodeNeverReleasesAKMSSandboxTowardTheOnlyWorkerWithRoom(t *test
 	}{
 		{"another key", testKMSB, false, "not moved: " + otherKeys, "sb-plain", 0, 0, 1, 0},
 		{"another key, the next pass", testKMSB, false, "not moved: " + otherKeys, "", 0, 0, 1, 0},
-		{"an older build", "", false, ErrNoReassignTarget.Error(), "", 0, 1, 0, 0},
+		// No worker can take it, and none reports another key (wkr-b
+		// reports none): no room, said as not moved, counted as failed.
+		{"an older build", "", false, "not moved: no worker has room for it now", "", 0, 1, 0, 0},
 		{"another key, at the deadline", testKMSB, true, "not moved: its move past the deadline failed: " + otherKeys, "", 1, 1, 0, 1},
 	} {
 		setWorkers(tc.kms)

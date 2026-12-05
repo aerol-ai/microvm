@@ -611,6 +611,7 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 		counted := "failed"
 		var refused *moveRefusedError
 		var otherKeys *moveOtherKeysOnlyError
+		var noRoom *noRoomError
 		switch {
 		case errors.As(o.err, &refused):
 			// Trying again changes nothing: it does not move, from now on.
@@ -641,6 +642,14 @@ func (c *Cluster) EvacuateNode(ctx context.Context, nodeID string, req EvacuateR
 			// only "failed").
 			counted = "not_moved"
 			notMoved(id, otherKeys.Error())
+		case errors.As(o.err, &noRoom):
+			// Before the deadline, a sandbox no worker has room for now:
+			// its pick released nothing, so it is said as not moved, and
+			// the next pass looks again. Still counted as failed: unlike
+			// the wait for a worker with its KMS key, room may never
+			// come, and then it stops at the deadline, which is what
+			// AerolVMDecommissionMovesFailing warns of.
+			notMoved(id, noRoom.Error())
 		default:
 			// Before the deadline: the next pass tries again. One whose
 			// source runs it again is left running for a fence's time
@@ -823,17 +832,39 @@ type movePick struct {
 	tm Member
 }
 
-// pickMove picks e's target off source. Like the picks it calls, it reads
-// leader memory only: a pick that finds none has released, fenced and
-// started nothing.
-func (c *Cluster) pickMove(e evacuee, source Member) (movePick, error) {
+// pickMove picks e's target off source, over v, the pass's view (the
+// fleet read now when v is nil). Like the picks it calls, it reads leader
+// memory only: a pick that finds none has released, fenced and started
+// nothing. One that finds no worker with room says so (noRoomError).
+func (c *Cluster) pickMove(e evacuee, source Member, v *evacuateView) (movePick, error) {
+	var pk movePick
+	var err error
 	if e.kind == evacuateSnapshot {
-		target, tm, err := c.pickSnapshotTarget(e.p, source)
-		return movePick{e: e, target: target, tm: tm}, err
+		var target PlacementTarget
+		var tm Member
+		target, tm, err = c.pickSnapshotTarget(e.p, source, v)
+		pk = movePick{e: e, target: target, tm: tm}
+	} else {
+		var target PlacementTarget
+		target, err = c.selectRecreationTargetIn(v, e.p, c.lastKnownZone(source.NodeID), nil, source.NodeID)
+		pk = movePick{e: e, target: target}
 	}
-	target, err := c.selectRecreationTargetAvoiding(e.p, c.lastKnownZone(source.NodeID), source.NodeID)
-	return movePick{e: e, target: target}, err
+	if errors.Is(err, ErrNoReassignTarget) {
+		err = &noRoomError{}
+	}
+	return pk, err
 }
+
+// noRoomError is a pick that found no target (ErrNoReassignTarget): no
+// worker has room for the sandbox now. The pass says it as not moved, so
+// the CLI prints it once, not as a failed try on every pass. It is still
+// counted as failed: if no room comes by the deadline the sandbox stops,
+// which is what AerolVMDecommissionMovesFailing warns of.
+type noRoomError struct{}
+
+func (*noRoomError) Error() string { return "no worker has room for it now" }
+
+func (*noRoomError) Unwrap() error { return ErrNoReassignTarget }
 
 // pickMoves picks the targets of up to limit of movable's moves off
 // nodeID, in ID order from where this leader's last pass over nodeID
@@ -848,19 +879,28 @@ func (c *Cluster) pickMove(e evacuee, source Member) (movePick, error) {
 // the fleet. A pass that stops before the end of movable leaves where it
 // stopped for the next, so each sandbox gets its pick in turn however
 // many cannot move.
+//
+// The picks share one view of the fleet (evacuateView), read here, and
+// each pick's sandbox counts on its target for the picks after it, so two
+// picks never fill one worker past what it has room for.
 func (c *Cluster) pickMoves(nodeID string, movable []evacuee, source Member, limit int) (picks []movePick, failed []moveOutcome) {
 	order := rotateAfter(movable, c.pickFrom(nodeID))
+	v := c.newEvacuateView()
+	if c.evacuateViewHook != nil {
+		c.evacuateViewHook()
+	}
 	next := ""
 	for i, e := range order {
 		if len(picks) == limit || len(failed) == maxEvacuatePickFailures {
 			next = order[i-1].p.SandboxID
 			break
 		}
-		pk, err := c.pickMove(e, source)
+		pk, err := c.pickMove(e, source, v)
 		if err != nil {
 			failed = append(failed, moveOutcome{p: e.p, err: err})
 			continue
 		}
+		v.add(pk.target.NodeID, e.p.Spec)
 		picks = append(picks, pk)
 	}
 	if len(failed) == maxEvacuatePickFailures && next != "" {

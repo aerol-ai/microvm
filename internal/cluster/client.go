@@ -202,6 +202,11 @@ type Cluster struct {
 	// makes, so tests can move a placement or revive the node between the
 	// read and the write. Always nil in production.
 	evictDeadOwnerStepHook func(step evictDeadOwnerStep, sandboxID string)
+	// evacuateViewHook runs right after a decommission pass reads its view
+	// of the fleet, before its first pick (pickMoves), so tests can change
+	// a heartbeat between the two. Set only before a pass starts; always
+	// nil in production.
+	evacuateViewHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
 
