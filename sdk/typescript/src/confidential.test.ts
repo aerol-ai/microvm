@@ -265,7 +265,8 @@ function digestOf(body: string): string {
 /**
  * A fake server that keeps each request's raw body and Idempotency-Key.
  * `create` gets the body text and the attempt number (from 1); by default
- * it answers a sandbox that got the box it was sent.
+ * it answers a sandbox that got the box it was sent. A name lookup finds
+ * nothing, so getOrCreate creates.
  */
 function sealedServer(info: () => Response = () => sealedInfo(), create?: (text: string, attempt: number) => Response) {
   const seen: Array<{ method: string; path: string; text: string; key: string }> = [];
@@ -276,6 +277,7 @@ function sealedServer(info: () => Response = () => sealedInfo(), create?: (text:
     const text = await request.text();
     seen.push({ method: request.method, path, text, key: request.headers.get("idempotency-key") ?? "" });
     if (request.method === "GET" && path === "/v1/confidential") return info();
+    if (request.method === "GET" && path === "/v1/sandboxes") return jsonResponse(200, []);
     if (request.method === "POST" && path === "/v1/images/build") return jsonResponse(200, { image: "aerolvm-build:0123abcd" });
     if (request.method === "POST" && path === "/v1/sandboxes") {
       posts++;
@@ -470,14 +472,23 @@ test("the server's answer stops a sealed create before the create is sent", asyn
   }
 });
 
-test("a fluent Image is built, then refused as a tag before the create is sent", async () => {
-  const { seen, sdk } = sealedServer();
-  await assert.rejects(sdk.create({ image: Image.base("python:3.12"), confidential: { env: CANARY_ENV, envKey: ENV_KEY } }), (err: unknown) => {
-    assert.ok(err instanceof MicroVMSealedEnvError);
-    assert.equal((err as Error).message, "sealed env: the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it");
-    return true;
-  });
-  assert.deepEqual(seen.map((r) => `${r.method} ${r.path}`), ["GET /v1/confidential", "POST /v1/images/build"]);
+// A build always answers with a tag, never a digest, so a fluent Image
+// could only be built and then thrown away. Even one built on a digest
+// base comes back as a tag.
+test("a fluent Image with a sealed env is refused before its build: no build, no create", async () => {
+  for (const image of [Image.base("python:3.12"), Image.base(DIGEST_IMAGE)]) {
+    const { seen, sdk } = sealedServer();
+    const options: CreateOptions = { image, confidential: { env: CANARY_ENV, envKey: ENV_KEY } };
+    for (const call of [() => sdk.create(options), () => sdk.getOrCreate("named", options)]) {
+      await assert.rejects(call(), (err: unknown) => {
+        assert.ok(err instanceof MicroVMSealedEnvError);
+        assert.equal((err as Error).message, "sealed env: the image must be named by its digest (repo@sha256:<64 hex>) to seal env for it");
+        assertNoCanary(err);
+        return true;
+      });
+    }
+    assert.deepEqual(seen, [], "nothing was sent: no build, no support check, no create");
+  }
 });
 
 test("an automatic retry of a sealed create resends the same bytes and key", async () => {
@@ -499,34 +510,90 @@ test("an automatic retry of a sealed create resends the same bytes and key", asy
   }
 });
 
-test("a sealed create that comes back without its box, or with another, is deleted and refused", async () => {
-  const cases = [
-    { name: "sealed_env absent", reply: () => ({ profile: "sealed" }), want: /sandbox sb-conf came back without its sealed env.*It was deleted\./ },
-    { name: "sealed_env false", reply: () => ({ profile: "sealed", sealed_env: false }), want: /came back without its sealed env/ },
-    {
-      name: "another digest",
-      reply: () => ({ profile: "sealed", sealed_env: true, env_digest: `sha256:${"0".repeat(64)}` }),
-      want: /sandbox sb-conf came back with another sealed env.*It was deleted\./,
-    },
-    { name: "the open profile", reply: () => ({ profile: "open", sealed_env: true }), want: /came back with profile "open", not "sealed"/ },
-    { name: "no confidential", reply: () => undefined, want: /came back without confidential/ },
-    { name: "the box, no digest", reply: () => ({ profile: "sealed", sealed_env: true }), want: undefined },
-  ];
-  for (const c of cases) {
-    const { seen, sdk } = sealedServer(undefined, () => jsonResponse(201, sandboxBody(c.reply() ? { confidential: c.reply() } : {})));
-    const create = sdk.create({ image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: ENV_KEY } });
-    if (c.want === undefined) {
-      assert.deepEqual((await create).confidential, { profile: "sealed", sealedEnv: true }, c.name);
-      assert.ok(!seen.some((r) => r.method === "DELETE"), c.name);
-      continue;
+// Each way a sealed create's answer can miss the box. The reason is followed
+// by ": " in the message, so "without its sealed env" does not also match
+// the digest case.
+const SEALED_MISMATCHES: Array<{ name: string; reply: (text: string) => Record<string, unknown> | undefined; want: RegExp }> = [
+  { name: "sealed_env absent", reply: () => ({ profile: "sealed" }), want: /sandbox sb-conf came back without its sealed env: / },
+  { name: "sealed_env false", reply: () => ({ profile: "sealed", sealed_env: false }), want: /sandbox sb-conf came back without its sealed env: / },
+  // A server that keeps the box always names its digest.
+  { name: "the box, no digest", reply: () => ({ profile: "sealed", sealed_env: true }), want: /sandbox sb-conf came back without its sealed env's digest: / },
+  {
+    name: "another digest",
+    reply: () => ({ profile: "sealed", sealed_env: true, env_digest: `sha256:${"0".repeat(64)}` }),
+    want: /sandbox sb-conf came back with another sealed env: /,
+  },
+  { name: "the open profile", reply: (text) => ({ profile: "open", sealed_env: true, env_digest: digestOf(text) }), want: /came back with profile "open", not "sealed"/ },
+  { name: "no confidential", reply: () => undefined, want: /came back without confidential/ },
+];
+
+const replyWith = (reply: (text: string) => Record<string, unknown> | undefined) => (text: string) => {
+  const confidential = reply(text);
+  return jsonResponse(201, sandboxBody(confidential ? { confidential } : {}));
+};
+
+test("a sealed create that comes back without its box, its digest, or with another box is deleted and refused", async () => {
+  // The answer a server that kept the box gives passes.
+  const good = sealedServer();
+  const sandbox = await good.sdk.create({ image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: ENV_KEY } });
+  assert.deepEqual(sandbox.confidential, { profile: "sealed", sealedEnv: true, envDigest: digestOf(good.seen[1].text) });
+  assert.ok(!good.seen.some((r) => r.method === "DELETE"));
+
+  // getOrCreate's create gets a key the SDK made too, so the same rule holds.
+  for (const c of SEALED_MISMATCHES) {
+    for (const call of ["create", "getOrCreate"] as const) {
+      const { seen, sdk } = sealedServer(undefined, replyWith(c.reply));
+      const options: CreateOptions = { image: DIGEST_IMAGE, confidential: { env: CANARY_ENV, envKey: ENV_KEY } };
+      await assert.rejects(call === "create" ? sdk.create(options) : sdk.getOrCreate("named", options), (err: unknown) => {
+        assert.ok(err instanceof MicroVMConfidentialUnsupportedError, `${c.name} (${call})`);
+        assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
+        assert.match((err as Error).message, c.want);
+        assert.match((err as Error).message, /It was deleted\.$/);
+        assertNoCanary(err);
+        return true;
+      });
+      assert.deepEqual(`${seen.at(-1)?.method} ${seen.at(-1)?.path}`, "DELETE /v1/sandboxes/sb-conf", `${c.name} (${call})`);
     }
-    await assert.rejects(create, (err: unknown) => {
-      assert.ok(err instanceof MicroVMConfidentialUnsupportedError, c.name);
-      assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
-      assert.match((err as Error).message, c.want);
-      assertNoCanary(err);
-      return true;
-    });
-    assert.deepEqual(`${seen.at(-1)?.method} ${seen.at(-1)?.path}`, "DELETE /v1/sandboxes/sb-conf", c.name);
   }
+});
+
+// The answer does not say whether the server made the sandbox or replayed
+// one an earlier call made under the same key. Only a key the SDK made
+// proves the sandbox is this call's; under the caller's own key, deleting
+// it could delete a sandbox the caller still uses.
+test("under the caller's own idempotencyKey a mismatching sandbox is refused, named, and not deleted", async () => {
+  const notDeleted =
+    /It was not deleted: this create used your own idempotency key, so an earlier call may have made it; check it, and delete it if it should not run\.$/;
+  for (const c of SEALED_MISMATCHES) {
+    for (const call of ["create", "getOrCreate"] as const) {
+      const { seen, sdk } = sealedServer(undefined, replyWith(c.reply));
+      const options: CreateOptions = { image: DIGEST_IMAGE, idempotencyKey: "my-key-1", confidential: { env: CANARY_ENV, envKey: ENV_KEY } };
+      await assert.rejects(call === "create" ? sdk.create(options) : sdk.getOrCreate("named", options), (err: unknown) => {
+        assert.ok(err instanceof MicroVMConfidentialUnsupportedError, `${c.name} (${call})`);
+        assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
+        assert.match((err as Error).message, c.want);
+        assert.match((err as Error).message, notDeleted);
+        assert.equal((err as Error).cause, undefined);
+        assertNoCanary(err);
+        return true;
+      });
+      assert.equal(seen.find((r) => r.method === "POST" && r.path === "/v1/sandboxes")?.key, "my-key-1", `${c.name} (${call})`);
+      assert.ok(!seen.some((r) => r.method === "DELETE"), `${c.name} (${call}): no DELETE`);
+    }
+  }
+
+  // A confidential create without a sealed env follows the same rule.
+  const { seen, fetchFn } = fakeServer(
+    () => jsonResponse(200, { available: true, profiles: ["sealed"] }),
+    () => jsonResponse(201, sandboxBody()),
+  );
+  const sdk = new MicroVM({ patToken: "avm_tenant", apiUrl: "https://api.example.com", fetch: fetchFn });
+  await assert.rejects(sdk.create({ image: DIGEST_IMAGE, idempotencyKey: "my-key-2", confidential: {} }), (err: unknown) => {
+    assert.ok(err instanceof MicroVMConfidentialUnsupportedError);
+    assert.equal((err as MicroVMConfidentialUnsupportedError).sandboxID, "sb-conf");
+    assert.match((err as Error).message, /sandbox sb-conf came back without confidential: /);
+    assert.match((err as Error).message, notDeleted);
+    return true;
+  });
+  assert.ok(!seen.some((r) => r.method === "DELETE"), "no DELETE");
 });

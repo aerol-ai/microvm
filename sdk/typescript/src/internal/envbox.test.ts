@@ -134,7 +134,8 @@ function assertSealedEnvError(fn: () => unknown, want: string | string[], what: 
 
 test("every vector's box, byte for byte: plaintext, header, key, box and digest", () => {
   const all = [...vectors.cases.map((c) => ["vectors.json", c] as const), ...goVectors.cases.map((c) => ["go_vectors.json", c] as const)];
-  assert.ok(all.length >= 5);
+  assert.ok(all.length >= 6);
+  let longInfo = 0;
   for (const [file, c] of all) {
     const what = `${file}: ${c.name}`;
     const plain = encodeEnv(c.env);
@@ -144,8 +145,16 @@ test("every vector's box, byte for byte: plaintext, header, key, box and digest"
     assert.equal(header.toString("base64"), c.header, what);
     const z = Buffer.from(c.shared_secret, "hex");
     assert.equal(envBoxKey(z, header).toString("hex"), c.aes_key, what);
-    // The KDF on HMAC agrees with Node's own HKDF where that takes the info.
-    assert.equal(Buffer.from(hkdfSync("sha256", z, Buffer.alloc(0), Buffer.concat([Buffer.from(ENVBOX_VERSION), header]), 32)).toString("hex"), c.aes_key, what);
+    // The KDF on HMAC agrees with Node's own HKDF where that takes the
+    // info. Over 1024 bytes hkdfSync refuses it, which is why envBoxKey
+    // is built on HMAC; go_vectors.json has a case for that.
+    const info = Buffer.concat([Buffer.from(ENVBOX_VERSION), header]);
+    if (info.length <= 1024) {
+      assert.equal(Buffer.from(hkdfSync("sha256", z, Buffer.alloc(0), info, 32)).toString("hex"), c.aes_key, what);
+    } else {
+      longInfo++;
+      assert.throws(() => hkdfSync("sha256", z, Buffer.alloc(0), info, 32), RangeError, what);
+    }
     const box = sealWith(Buffer.from(c.ephemeral_private_key, "hex"), Buffer.from(c.nonce, "hex"), ENV_KEY_DER, headerOf(c), plain);
     assert.equal(box.toString("base64"), c.box, what);
     assert.equal(envDigest(box), c.digest, what);
@@ -154,6 +163,7 @@ test("every vector's box, byte for byte: plaintext, header, key, box and digest"
     assert.deepEqual(opened.env, c.env, what);
     assert.deepEqual(opened.header, headerOf(c), what);
   }
+  assert.ok(longInfo >= 1, "a vector whose HKDF info is over 1024 bytes");
 });
 
 test("every refused env in go_vectors.json is refused", () => {
@@ -289,6 +299,23 @@ test("imageDigest takes the part after the first @", () => {
   assert.equal(imageDigest("app@sha256:abc"), "");
   assert.equal(imageDigest(`app@${DIGEST.toUpperCase()}`), "");
   assert.equal(imageDigest(`a@b@${DIGEST}`), "");
+});
+
+// sealWith takes a fixed one-time key and nonce, which only a test may do.
+// Without an "exports" map a user could deep-import it from dist/internal;
+// with one, only the package root resolves. The test imports the package
+// by its own name (Node's self-reference), so it needs `npm run build`.
+test("the package exports its root only, so sealWith cannot be deep-imported", async () => {
+  // Specifiers in variables, so tsc does not try to resolve them.
+  const root = "@aerol-ai/aerolvm-sdk";
+  const deep = `${root}/dist/internal/envbox.js`;
+  const pkg = (await import(root)) as Record<string, unknown>;
+  assert.equal(typeof pkg.MicroVM, "function");
+  assert.equal(pkg.sealWith, undefined);
+  await assert.rejects(import(deep), (err: unknown) => {
+    assert.equal((err as { code?: string }).code, "ERR_PACKAGE_PATH_NOT_EXPORTED");
+    return true;
+  });
 });
 
 // Test B: the boxes the public create path sends open with the env key, and

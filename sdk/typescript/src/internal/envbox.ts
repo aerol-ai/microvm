@@ -267,8 +267,10 @@ export function sealEnv(envKey: Uint8Array, header: EnvBoxHeader, plain: Uint8Ar
 
 /**
  * {@link sealEnv} with the one-time private key (a 32-byte scalar) and the
- * nonce given: the vectors' path, for tests only. A real seal never reuses
- * either.
+ * nonce given: the vectors' path. A test hook only: a real seal never
+ * reuses either, and a box sealed with a known key is open to anyone. It
+ * is exported for envbox.test.ts; the package.json "exports" map keeps it
+ * (and all of dist/internal) out of the published package's surface.
  */
 export function sealWith(ephemeralPrivateKey: Uint8Array, nonce: Uint8Array, envKey: Uint8Array, header: EnvBoxHeader, plain: Uint8Array): Buffer {
   const ecdh = createECDH("prime256v1");

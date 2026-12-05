@@ -1139,13 +1139,15 @@ export class APIClient {
       // One key per call, sent unchanged on each of its automatic retries: a
       // create retried after a timeout gets back the sandbox the first attempt
       // made instead of making a second one.
-      const key = options.idempotencyKey?.trim() || newIdempotencyKey();
+      const given = options.idempotencyKey?.trim() ?? "";
+      const minted = given === "";
+      const key = minted ? newIdempotencyKey() : given;
       const response = await this.doJSON<ApiCreateSandboxResponse>("POST", this.versioned("/sandboxes"), toApiCreateOptions(resolved, box), {
         headers: { [IDEMPOTENCY_KEY_HEADER]: key },
       });
       const sandbox = fromApiCreateSandboxResponse(response);
       if (options.confidential) {
-        await this.checkConfidentialSandbox(options.confidential, sandbox, box);
+        await this.checkConfidentialSandbox(options.confidential, sandbox, box, minted);
       }
       return new SandboxResource(this, sandbox);
     } finally {
@@ -2474,16 +2476,23 @@ export class APIClient {
    * check above can reach an upgraded server while the create reaches an
    * older one that drops the option and makes an ordinary sandbox. Only the
    * client can see that: the sandbox comes back without `confidential`, or
-   * with another profile than the one asked for. Then the sandbox is
-   * deleted (best effort) and a {@link MicroVMConfidentialUnsupportedError}
-   * names it, with the delete's error as `cause` when the delete failed.
+   * with another profile than the one asked for. Then the create fails
+   * with a {@link MicroVMConfidentialUnsupportedError} that names the
+   * sandbox.
    *
    * With `box` (the create sealed an env) the sandbox must also say it got
-   * a sealed env, and the digest it names, if any, must be this box's: a
-   * node that dropped or swapped the box would boot the guest without the
-   * caller's env.
+   * a sealed env and name this box's digest: a node that dropped or swapped
+   * the box would boot the guest without the caller's env.
+   *
+   * The sandbox is deleted (best effort, the delete's error as `cause` when
+   * it fails) only when this call made it, which the client knows only when
+   * it `minted` the Idempotency-Key itself: a random key no other call
+   * holds, so the sandbox under it is this call's. The answer does not say
+   * whether the server created or replayed it. Under the caller's own key
+   * the sandbox may be one an earlier call made, so it is left alone and
+   * the error says to check it.
    */
-  private async checkConfidentialSandbox(asked: ConfidentialOptions, sandbox: Sandbox, box?: Uint8Array): Promise<void> {
+  private async checkConfidentialSandbox(asked: ConfidentialOptions, sandbox: Sandbox, box: Uint8Array | undefined, minted: boolean): Promise<void> {
     // A sealed create asks for the sealed profile on the wire.
     const want = box ? "sealed" : (asked.profile ?? "").trim().toLowerCase();
     let reason: string;
@@ -2493,11 +2502,15 @@ export class APIClient {
       reason = `came back with profile "${sandbox.confidential.profile}", not "${want}"`;
     } else if (box && sandbox.confidential.sealedEnv !== true) {
       reason = "came back without its sealed env";
-    } else if (box && sandbox.confidential.envDigest && sandbox.confidential.envDigest !== envDigest(box)) {
+    } else if (box && !sandbox.confidential.envDigest) {
+      // A server that keeps the box always names its digest.
+      reason = "came back without its sealed env's digest";
+    } else if (box && sandbox.confidential.envDigest !== envDigest(box)) {
       reason = "came back with another sealed env";
     } else {
       return;
     }
+    if (!minted) throw new MicroVMConfidentialUnsupportedError(sandbox.id, reason, undefined, true);
     let deleteError: unknown;
     try {
       await this.destroy(sandbox.id);
@@ -3356,8 +3369,10 @@ function checkSealedEnv(options: CreateOptions): SealedEnvPlan | undefined {
       throw new MicroVMSealedEnvError("confidential.envKey must be a string or a Uint8Array");
     }
     const der = envKeyDER(envKey);
-    // A fluent Image is built first and checked in sealForCreate.
-    if (typeof options.image === "string" && imageDigest(options.image) === "") {
+    // A fluent Image is refused here, before its build runs: a build always
+    // answers with a tag (aerolvm-build/...:latest), never a digest, so the
+    // build would only be thrown away.
+    if (options.image instanceof Image || (typeof options.image === "string" && imageDigest(options.image) === "")) {
       throw new MicroVMSealedEnvError(IMAGE_NOT_BY_DIGEST);
     }
     return { plain, envKey: der };
