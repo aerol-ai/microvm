@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net/http"
@@ -157,18 +158,96 @@ func setBaseRunEnv(t *testing.T) runTestPaths {
 	return paths
 }
 
+// runWithAutoCancel runs Run and stops it once it reports serving on its
+// liveness socket, and not before delay (at least 500 ms) has passed. The
+// stop used to be the timer alone: on a loaded runner a boot slower than
+// the timer was stopped mid-boot, which Run reports as a clean exit
+// (bootStopped), so the test went on to find the boot's work half done.
+// Waiting for serving ends that; the delay keeps a fast boot running as
+// long as it always did. A boot that never serves is stopped after
+// bootFailureSafetyNet and fails the test.
 func runWithAutoCancel(t *testing.T, delay time.Duration, makeProvider ProviderFactory) error {
+	t.Helper()
+	_, err := runUntilServing(t, delay, makeProvider, nil)
+	return err
+}
+
+// runUntilServing is runWithAutoCancel, and also reports whether the stop
+// came after Run said serving. ready, when not nil, must also report true
+// before the stop: it is for work Run starts during boot but does not wait
+// for before it serves (a pool's first refill, say).
+func runUntilServing(t *testing.T, delay time.Duration, makeProvider ProviderFactory, ready func() bool) (served bool, err error) {
 	t.Helper()
 	if delay < 500*time.Millisecond {
 		delay = 500 * time.Millisecond
 	}
+	sock := os.Getenv("SB_LIVENESS_SOCKET")
+	if sock == "" || sock == config.LivenessSocketOff {
+		sock = filepath.Join(shortDir(t), "live.sock")
+		t.Setenv("SB_LIVENESS_SOCKET", sock)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	stop := time.AfterFunc(delay, cancel)
-	t.Cleanup(func() { stop.Stop() })
+	returned := make(chan struct{})
+	var sawServing, neverServed atomic.Bool
+	go func() {
+		select {
+		case <-time.After(delay):
+		case <-returned:
+			return
+		}
+		deadline := time.Now().Add(bootFailureSafetyNet)
+		for !livezServing(sock) || (ready != nil && !ready()) {
+			if time.Now().After(deadline) {
+				neverServed.Store(true)
+				cancel()
+				return
+			}
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-returned:
+				return
+			}
+		}
+		sawServing.Store(true)
+		cancel()
+	}()
 
-	return Run(ctx, testLogger(), makeProvider)
+	err = Run(ctx, testLogger(), makeProvider)
+	close(returned)
+	if neverServed.Load() {
+		t.Fatalf("Run was not serving and ready within %s (Run = %v)", bootFailureSafetyNet, err)
+	}
+	return sawServing.Load(), err
+}
+
+// A boot slower than the helper's delay is not stopped mid-boot: here the
+// provider takes 700 ms to build, past the 500 ms delay that used to end
+// Run whatever it was doing.
+func TestRunWithAutoCancelWaitsOutASlowBoot(t *testing.T) {
+	setBaseRunEnv(t)
+	served, err := runUntilServing(t, 0, func(context.Context, FleetConfig) (controlplane.Provider, error) {
+		time.Sleep(700 * time.Millisecond)
+		return controlplane.Noop(), nil
+	}, nil)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !served {
+		t.Fatal("Run was stopped before it reported serving")
+	}
+}
+
+// livezServing reports whether the liveness socket at path says serving.
+func livezServing(path string) bool {
+	resp, err := livezClient(path).Get("http://localhost" + livenessPath)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var got livenessAnswer
+	return json.NewDecoder(resp.Body).Decode(&got) == nil && got.Phase == livenessPhaseName(livenessPhaseServing)
 }
 
 // bootFailureSafetyNet stops a runUntilBootFails Run that booted when it

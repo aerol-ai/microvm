@@ -739,13 +739,17 @@ func TestRun_SplitMode(t *testing.T) {
 	t.Setenv("SB_CONTAINERD_RUN_DIR", filepath.Join(dir, "ctr"))
 	t.Setenv("SB_EGRESS_FQDN_ENABLED", "false")
 	t.Setenv("SB_CONTAINERD_NETNS_POOL_DEPTH", "1")
-	if err := runWithAutoCancel(t, 300*time.Millisecond, nil); err != nil {
-		t.Fatalf("Run in split mode: %v", err)
+	// The pool's refiller builds the warm namespace in the background, and
+	// Run serves without waiting for it, so the stop waits for the build
+	// too. A warm slot that came from somewhere else never counts here,
+	// and the wait then fails the test.
+	builtThroughHelper := func() bool {
+		net.mu.Lock()
+		defer net.mu.Unlock()
+		return net.next > 0
 	}
-	net.mu.Lock()
-	defer net.mu.Unlock()
-	if net.next == 0 {
-		t.Fatal("no namespace was built through the helper: the warm slot came from somewhere else")
+	if _, err := runUntilServing(t, 300*time.Millisecond, nil, builtThroughHelper); err != nil {
+		t.Fatalf("Run in split mode: %v", err)
 	}
 }
 
