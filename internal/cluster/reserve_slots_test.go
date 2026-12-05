@@ -49,10 +49,11 @@ func TestReserveSlotsBoundTheLeader(t *testing.T) {
 // On a real leader the bound turns a reservation away at once, and only a
 // reservation: other ops still apply while every slot is held.
 func TestLeaderRefusesReservationsPastTheLimit(t *testing.T) {
-	c, cleanup := newTestCluster(t, "reserve-bound", true, nil)
+	c, cleanup := newTestClusterWithCfg(t, "reserve-bound", true, nil, func(cfg *config.Config) {
+		cfg.ClusterReserveApplyLimit = 1
+	})
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
-	c.cfg.ClusterReserveApplyLimit = 1
 	hold, err := c.acquireReserveSlot()
 	if err != nil {
 		t.Fatal(err)
