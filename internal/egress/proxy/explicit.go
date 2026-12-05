@@ -48,22 +48,9 @@ import (
 // per-binary rules for pod mode anyway; this is the gateway's own belt.
 
 // ServeExplicit accepts connections that sandboxes opened to this proxy by
-// name, until ln closes.
+// name, until ln closes (see acceptLoop).
 func (p *Proxy) ServeExplicit(ln net.Listener) error {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				continue
-			}
-			return err
-		}
-		go p.handleExplicit(c)
-	}
+	return p.acceptLoop(ln, p.handleExplicit)
 }
 
 func (p *Proxy) handleExplicit(c net.Conn) {

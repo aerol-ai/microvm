@@ -61,7 +61,7 @@ Networking dashboard (`setup/grafana/d7-ingress-networking.json`).
 | `aerolvm_egress_proxy_connections` | Connections the proxy holds open now. |
 | `aerolvm_egress_selftest_ok` | 0 while some sandbox bridge fails its self-test. |
 | `aerolvm_egress_selftest_failures_total` | Failed self-test runs. |
-| `aerolvm_egress_proxy_connections_cap` | The node-wide proxy connection cap (`SB_EGRESS_PROXY_MAX_CONNS`). |
+| `aerolvm_egress_proxy_connections_cap` | The node-wide proxy connection cap: `SB_EGRESS_PROXY_MAX_CONNS`, or, when that is unset, as many connections as the gateway's memory limit holds (16384 with no limit). |
 
 The capacity heartbeat (`GET /v1/capacity`) also carries
 `egress_gateway_ready`. In a cluster, placement sends hostname-filtered

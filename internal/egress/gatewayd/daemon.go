@@ -55,6 +55,9 @@ type Daemon struct {
 	srv   *egress.Server
 	deps  Deps
 	dirty chan struct{}
+	// proxyFailed carries the first error a proxy listener ended with;
+	// Serve returns it (proxyEnded).
+	proxyFailed chan error
 
 	learnMu sync.Mutex
 	learn   map[string]*egresspolicy.Recorder
@@ -103,6 +106,7 @@ func New(cfg Config, deps Deps, log *slog.Logger) (*Daemon, error) {
 		cfg: cfg, log: log, deps: deps,
 		hub:          egress.NewEventHub(cfg.AuditBuffer),
 		dirty:        make(chan struct{}, 1),
+		proxyFailed:  make(chan error, 1),
 		learn:        map[string]*egresspolicy.Recorder{},
 		savedLearn:   map[string]uint64{},
 		probes:       map[netip.Addr]*egress.ProbeResult{},
@@ -381,6 +385,7 @@ func (d *Daemon) Serve(ctx context.Context, ln net.Listener) error {
 	select {
 	case <-ctx.Done():
 	case err = <-errc:
+	case err = <-d.proxyFailed:
 	}
 	stopLoops()
 	_ = ln.Close()
@@ -404,12 +409,30 @@ func (d *Daemon) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 // serveExplicitProxy serves the explicit proxy (pod mode): sandboxes send
 // CONNECT and absolute-URL requests, and there is no self-test probe.
 func (d *Daemon) serveExplicitProxy(ln net.Listener) {
-	_ = d.px.ServeExplicit(ln)
+	d.proxyEnded(ln, d.px.ServeExplicit(ln))
 }
 
 // serveProxy wraps the proxy listener so probe connections are noted.
 func (d *Daemon) serveProxy(ln net.Listener) {
-	_ = d.px.Serve(&probeListener{Listener: ln, d: d})
+	d.proxyEnded(ln, d.px.Serve(&probeListener{Listener: ln, d: d}))
+}
+
+// proxyEnded stops the gateway when a proxy listener ends with an error.
+// The proxy retries the accept errors that pass, so this one does not: the
+// listener is gone, and running on would leave the process up with nothing
+// accepting on it. Serve returns the error instead, the process exits, and
+// systemd or the kubelet starts it again, which binds afresh. A listener
+// closed on purpose (a bridge removed, shutdown) ends with no error.
+func (d *Daemon) proxyEnded(ln net.Listener, err error) {
+	if err == nil {
+		return
+	}
+	err = fmt.Errorf("egress gateway: proxy listener %s: %w", ln.Addr(), err)
+	d.log.Error("egress gateway: proxy listener failed; stopping", "error", err)
+	select {
+	case d.proxyFailed <- err:
+	default:
+	}
 }
 
 type probeListener struct {
