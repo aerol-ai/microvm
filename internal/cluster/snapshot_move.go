@@ -397,7 +397,7 @@ func (c *Cluster) pickSnapshotTarget(p Placement, source Member, v *evacuateView
 	if errors.Is(err, ErrNoReassignTarget) && placementMovesDisk(p) && c.otherKMSKeyTakes(p, source, zone, v) {
 		return PlacementTarget{}, Member{}, &moveOtherKeysOnlyError{}
 	}
-	if errors.Is(err, ErrNoReassignTarget) && hasSealedEnv(p.Spec) && !c.envKeyWorkerFor(p, source) {
+	if errors.Is(err, ErrNoReassignTarget) && hasSealedEnv(p.Spec) && !c.envKeyWorkerFor(p, source, v) {
 		return PlacementTarget{}, Member{}, &moveNoEnvKeyError{}
 	}
 	if err != nil {
@@ -555,8 +555,10 @@ func (c *Cluster) otherKMSKeyTakes(p Placement, source Member, zone string, v *e
 // costs a stop and a cold start for nothing. A node that reports none (an
 // older build) never matches, as for the KMS fingerprint
 // (snapshotTargetFits). The move's scan keeps only such nodes already
-// (confidentialFits); this checks the target as read fresh. Not part of
-// snapshotTargetFits: a sandbox no worker opens is still movable, and
+// (confidentialFits), but it may read the pass's view (evacuateView).
+// This checks the target as read fresh, so a heartbeat that came in after
+// the view was read, with another key or none, is still caught. Not part
+// of snapshotTargetFits: a sandbox no worker opens is still movable, and
 // says so (moveNoEnvKeyError), not stopped as one no worker can restore.
 func sealedEnvKeyRefusal(p Placement, target Member) string {
 	if !hasSealedEnv(p.Spec) {
@@ -583,13 +585,22 @@ func sealedEnvKeyRefusal(p Placement, target Member) string {
 // does not say that none opens it. One that reports no fingerprint (an
 // older build) does not count: placement never picks it. Run only after
 // p's pick found no target, so a move that finds one pays nothing for it.
-func (c *Cluster) envKeyWorkerFor(p Placement, source Member) bool {
+// It scans the same view as that pick, as otherKMSKeyTakes does (nil: the
+// fleet read now): a pass then reads the members once, not once more per
+// sealed-env sandbox no worker can take.
+func (c *Cluster) envKeyWorkerFor(p Placement, source Member, v *evacuateView) bool {
 	want := capacity.ConfidentialEnvKeyFingerprint(p.Spec.SealedEnvKeyARN())
 	if want == "" {
 		return true
 	}
-	drained, denied := c.fsm.drainedNodesSnapshot(), c.fsm.deniedNodeSet()
-	for _, m := range c.membersWithCapacity() {
+	var members []Member
+	var drained, denied map[string]bool
+	if v != nil {
+		members, drained, denied = v.members, v.drained, v.denied
+	} else {
+		members, drained, denied = c.membersWithCapacity(), c.fsm.drainedNodesSnapshot(), c.fsm.deniedNodeSet()
+	}
+	for _, m := range members {
 		if m.NodeID == source.NodeID || !m.Alive || !CanOwnSandboxRole(m.Role) || drained[m.NodeID] || denied[m.NodeID] {
 			continue
 		}

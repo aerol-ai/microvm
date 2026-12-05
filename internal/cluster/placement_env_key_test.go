@@ -291,8 +291,75 @@ func TestSealedEnvKeyRefusal(t *testing.T) {
 		}
 	}
 	c := envKeyMoveCluster(envKeyWorker("src", envKeyFPA, 8))
-	if !c.envKeyWorkerFor(Placement{SandboxID: "sb", Spec: &models.CreateSandboxRequest{Confidential: &models.ConfidentialRequest{SealedEnv: envBox}}}, Member{NodeID: "src"}) {
+	if !c.envKeyWorkerFor(Placement{SandboxID: "sb", Spec: &models.CreateSandboxRequest{Confidential: &models.ConfidentialRequest{SealedEnv: envBox}}}, Member{NodeID: "src"}, nil) {
 		t.Fatal("a box with no key to read: the pass claims no worker opens it")
+	}
+}
+
+// A decommission pass picks over its view (evacuateView), read once, and
+// then checks the target it picked as read fresh. Here the view is read
+// while wkr-x reports key A, and then wkr-x's heartbeat changes: to key B,
+// or to no fingerprint (a build before it, as after a rollback). The pick
+// over the view takes wkr-x, and the fresh check refuses it, so no move
+// starts toward a worker that would refuse the box. The fleet read now (no
+// view) sees the change in the scan itself: no worker opens the key.
+func TestSnapshotMoveChecksTheEnvKeyFresh(t *testing.T) {
+	source := envKeyWorker("src", envKeyFPA, 8)
+	p := Placement{SandboxID: "sb-env", OwnerNodeID: "src", Confidential: true, Spec: envKeySpec(t, envKeyA)}
+	for _, tc := range []struct{ name, fresh, want string }{
+		{"another key", envKeyFPB, "snapshot move: target wkr-x opens env sealed to another env key"},
+		{"an older build", "", "snapshot move: target wkr-x reports no env key fingerprint: an older build, or no env key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := envKeyMoveCluster(source, envKeyWorker("wkr-x", envKeyFPA, 4))
+			v := c.newEvacuateView()
+			c.gossip.memberIndex.upsert(envKeyWorker("wkr-x", tc.fresh, 4))
+			if _, _, err := c.pickSnapshotTarget(p, source, v); err == nil || err.Error() != tc.want {
+				t.Fatalf("pick over the view = %v, want %q", err, tc.want)
+			}
+			var noKey *moveNoEnvKeyError
+			if _, _, err := c.pickSnapshotTarget(p, source, nil); !errors.As(err, &noKey) {
+				t.Fatalf("pick over the fleet now = %v, want no worker opens its key", err)
+			}
+		})
+	}
+}
+
+// Why a pick found no target comes from the same view as the pick, as the
+// KMS second scan's does (otherKMSKeyTakes). The view has wkr-x with key A
+// but full; then wkr-x's heartbeat shows key B. Over the view, a worker
+// with the key exists, so the pass says no target, not that no worker
+// opens the key: it does not say one thing from its view and another from
+// a later read. Over the fleet read now, no worker opens it.
+func TestSnapshotMoveEnvKeyWhyReadsTheView(t *testing.T) {
+	source := envKeyWorker("src", envKeyFPA, 8)
+	p := Placement{SandboxID: "sb-env", OwnerNodeID: "src", Confidential: true, Spec: envKeySpec(t, envKeyA)}
+	full := envKeyWorker("wkr-x", envKeyFPA, 4)
+	full.Capacity.ReservedCPU = 4
+	c := envKeyMoveCluster(source, full)
+	v := c.newEvacuateView()
+	c.gossip.memberIndex.upsert(envKeyWorker("wkr-x", envKeyFPB, 4))
+	var noKey *moveNoEnvKeyError
+	if _, _, err := c.pickSnapshotTarget(p, source, v); !errors.Is(err, ErrNoReassignTarget) || errors.As(err, &noKey) {
+		t.Fatalf("pick over the view = %v, want no target, and not that no worker opens its key", err)
+	}
+	if _, _, err := c.pickSnapshotTarget(p, source, nil); !errors.As(err, &noKey) {
+		t.Fatalf("pick over the fleet now = %v, want no worker opens its key", err)
+	}
+	if !c.envKeyWorkerFor(p, source, v) || c.envKeyWorkerFor(p, source, nil) {
+		t.Fatal("envKeyWorkerFor does not read the view it is given")
+	}
+	// A drained or denied worker in the view does not count, as on the
+	// fleet read now.
+	for name, set := range map[string]func(v *evacuateView){
+		"drained": func(v *evacuateView) { v.drained = map[string]bool{"wkr-x": true} },
+		"denied":  func(v *evacuateView) { v.denied = map[string]bool{"wkr-x": true} },
+	} {
+		v := envKeyMoveCluster(source, full).newEvacuateView()
+		set(v)
+		if c.envKeyWorkerFor(p, source, v) {
+			t.Errorf("%s: a worker the view lists as %s counts as one that opens the key", name, name)
+		}
 	}
 }
 
