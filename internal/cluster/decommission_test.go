@@ -302,7 +302,7 @@ func TestEvacuateNodePicksPastSandboxesWithNoTarget(t *testing.T) {
 		t.Fatalf("failed %s, want %s", got, want)
 	}
 	for id, why := range res.Failed {
-		if why != "not moved: no worker has room for it now" {
+		if why != "not moved: no worker can take it now" {
 			t.Fatalf("%s: why = %q", id, why)
 		}
 	}

@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -262,6 +265,81 @@ func TestPendingLoadOfAddsUnreportedToReservations(t *testing.T) {
 		t.Fatal("a nil lease cache reported a mark")
 	}
 	noCache.setReported("w1", capacity.Snapshot{}, time.Now(), 1)
+}
+
+// A frozen copy holds each node's load as it was when copied, as a
+// decommission pass's view needs (newEvacuateView): a heartbeat or a
+// record after it changes the tracker, not the copy. It is copied under
+// the tracker's lock, so a copy taken while promotes and heartbeats write
+// the tracker never races them (run with -race), and each node's sum and
+// runtime counts in it are from the same moment.
+func TestUnreportedLoadFrozen(t *testing.T) {
+	var none *unreportedLoad
+	if none.frozen() != nil {
+		t.Fatal("a nil tracker froze into one")
+	}
+	u := newUnreportedLoad()
+	u.record("w1", capacity.Request{CPU: 2, MemoryMB: 256, DiskGB: 1, GPUs: 1, Runtime: models.RuntimeGvisor})
+	u.record("w1", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.record("w2", capacity.Request{CPU: 4, Runtime: models.RuntimeDocker})
+	f := u.frozen()
+	u.reported("w1", u.mark()) // w1's heartbeat now shows both
+	u.record("w2", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	u.record("w3", capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+	for _, tc := range []struct {
+		node string
+		cpu  float64
+		rts  map[string]int
+	}{
+		{"w1", 3, map[string]int{models.RuntimeGvisor: 1, models.RuntimeDocker: 1}},
+		{"w2", 4, map[string]int{models.RuntimeDocker: 1}},
+		{"w3", 0, nil},
+	} {
+		got, rts, ok := f.load(tc.node)
+		if ok != (tc.rts != nil) || got.CPU != tc.cpu || !maps.Equal(rts, tc.rts) {
+			t.Fatalf("%s: frozen load = %+v %v %v, want %v CPUs %v", tc.node, got, rts, ok, tc.cpu, tc.rts)
+		}
+	}
+	if got, _, _ := f.load("w1"); got.MemoryMB != 256 || got.DiskGB != 1 || got.GPUs != 1 {
+		t.Fatalf("w1's memory, disk or GPUs were not copied: %+v", got)
+	}
+	if _, _, ok := u.load("w1"); ok {
+		t.Fatal("the heartbeat did not clear w1 in the tracker")
+	}
+
+	// Each record below is 1 CPU of Docker, so a node's CPUs in a copy are
+	// its Docker count, unless the copy caught a write half done.
+	u = newUnreportedLoad()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			id := fmt.Sprintf("w%d", i%8)
+			u.record(id, capacity.Request{CPU: 1, Runtime: models.RuntimeDocker})
+			if i%3 == 0 {
+				u.reported(id, u.mark())
+			}
+		}
+	}()
+	for range 2000 {
+		f := u.frozen()
+		for id, n := range f.nodes {
+			if n.sum.CPU != float64(n.runtimes[models.RuntimeDocker]) {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("%s: a copy of %v CPUs with %v docker sandboxes", id, n.sum.CPU, n.runtimes)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
 }
 
 // Which FSM writes move load out of the pending sums before a heartbeat can

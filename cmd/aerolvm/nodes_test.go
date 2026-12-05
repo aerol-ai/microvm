@@ -935,21 +935,21 @@ func TestDrainEvacuateRechecksAHeldBackSandbox(t *testing.T) {
 	}
 }
 
-// A sandbox no worker has room for is said once per change, not on every
+// A sandbox no worker can take is said once per change, not on every
 // pass: once when it is first held back, and again only after a pass
 // where its move was tried and failed. A move that was tried and failed
 // is said each time, as "failed (retrying)".
-func TestDrainEvacuateSaysNoRoomOncePerChange(t *testing.T) {
+func TestDrainEvacuateSaysNoTargetOncePerChange(t *testing.T) {
 	h, f := standardFleet(t)
 	f.owned["wkr-1"] = []string{"sb-r"}
-	const noRoom = "not moved: no worker has room for it now"
-	f.script = map[string][]string{"wkr-1": {noRoom, noRoom, noRoom, "release on wkr-1: busy", noRoom, noRoom, ""}}
+	const noTarget = "not moved: no worker can take it now"
+	f.script = map[string][]string{"wkr-1": {noTarget, noTarget, noTarget, "release on wkr-1: busy", noTarget, noTarget, ""}}
 	if code := h.run("drain", "wkr-1", "--evacuate", "--timeout", "1m"); code != exitOK {
 		t.Fatalf("drain = %d %q", code, h.stderr.String())
 	}
 	out := h.stderr.String()
-	if n := strings.Count(out, "sandbox sb-r stays on wkr-1: no worker has room for it now"); n != 2 {
-		t.Fatalf("no room said %d times, want 2 (before and after the failed try): %q", n, out)
+	if n := strings.Count(out, "sandbox sb-r stays on wkr-1: no worker can take it now"); n != 2 {
+		t.Fatalf("no target said %d times, want 2 (before and after the failed try): %q", n, out)
 	}
 	if n := strings.Count(out, "moving sandbox sb-r failed (retrying): release on wkr-1: busy"); n != 1 {
 		t.Fatalf("the failed try said %d times, want 1: %q", n, out)

@@ -56,10 +56,23 @@ type pickedLoad struct {
 // newEvacuateView reads the fleet for one pass's picks, in the order a
 // pick read it (selectRecreationTargetWhere): the members before the
 // pending load, as pendingLoadByNode asks.
+//
+// The unreported load is copied, not looked up live. A peer's heartbeat
+// stored during the picks clears that peer's entries in the tracker, while
+// the view keeps the member's older snapshot that does not show them: read
+// live, that load counted nowhere for the rest of the pass, and a later
+// pick could send a second sandbox to a worker with room for one. A
+// recreate move releases the source before the target admits it (moveOne),
+// so the target's refusal sent the sandbox to handBackRefusedPlacement,
+// which re-places it or, with no room anywhere, orphans it. Copied after
+// the members, the gap is only the time between the two reads, as for one
+// create's decision. A promote during the picks is still counted once: in
+// the view's reservations, read before the copy.
 func (c *Cluster) newEvacuateView() *evacuateView {
 	v := &evacuateView{drained: c.fsm.drainedNodesSnapshot(), denied: c.fsm.deniedNodeSet()}
 	v.members = c.membersWithCapacity()
 	v.pending = c.pendingLoadByNode(time.Now().Unix())
+	v.pending.unreported = v.pending.unreported.frozen()
 	return v
 }
 

@@ -195,9 +195,9 @@ func TestEvacuateViewPicksAsBefore(t *testing.T) {
 	// The pass has every kind of answer, so the comparison above covers
 	// each path of a pick.
 	for _, want := range []string{
-		"sb-01-big -> worker-0001", "sb-02-big -> worker-0007", "sb-03-big: *cluster.noRoomError",
+		"sb-01-big -> worker-0001", "sb-02-big -> worker-0007", "sb-03-big: *cluster.noTargetError",
 		"sb-05-template -> worker-0008", "sb-06-template -> worker-0008",
-		"sb-07-sealed -> worker-0011", "sb-08-zone-b -> ", "sb-09-no-zone: ", "sb-10-huge: *cluster.noRoomError",
+		"sb-07-sealed -> worker-0011", "sb-08-zone-b -> ", "sb-09-no-zone: ", "sb-10-huge: *cluster.noTargetError",
 		"sb-11-gvisor -> worker-002", "sb-13-kms -> worker-001", "sb-14-kms: *cluster.moveOtherKeysOnlyError",
 	} {
 		if !strings.Contains(strings.Join(view, "\n"), want) {
@@ -347,7 +347,7 @@ func owners(t *testing.T, c *Cluster, ids ...string) string {
 // as it was when the pass began: both sandboxes here were picked for
 // wkr-b, which has room for one, and both moves were made, so wkr-b was
 // filled past its room. Now the second goes to the next worker with room,
-// or, with none, is not moved: no worker has room for it now.
+// or, with none, is not moved: no worker can take it now.
 func TestEvacuateNodeCountsEachPickOnItsTarget(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
@@ -360,7 +360,7 @@ func TestEvacuateNodeCountsEachPickOnItsTarget(t *testing.T) {
 		failed map[string]string
 	}{
 		{"no other worker has room", map[string]int{"wkr-b": 1}, "sb-1", "sb-1=wkr-b,sb-2=source",
-			map[string]string{"sb-2": "not moved: no worker has room for it now"}},
+			map[string]string{"sb-2": "not moved: no worker can take it now"}},
 		{"another worker has room", map[string]int{"wkr-b": 1, "wkr-c": 1}, "sb-1,sb-2", "sb-1=wkr-b,sb-2=wkr-c", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -411,7 +411,7 @@ func TestEvacuateNodeCountsAMoveOnceAcrossPasses(t *testing.T) {
 	if got := strings.Join(res.Moved, ","); got != "sb-2" {
 		t.Fatalf("second pass moved %q, want sb-2 (failed %v)", got, res.Failed)
 	}
-	if got := res.Failed["sb-3"]; got != "not moved: no worker has room for it now" || len(res.Failed) != 1 {
+	if got := res.Failed["sb-3"]; got != "not moved: no worker can take it now" || len(res.Failed) != 1 {
 		t.Fatalf("second pass failed %v", res.Failed)
 	}
 	if got := owners(t, c, "sb-1", "sb-2", "sb-3"); got != "sb-1=wkr-b,sb-2=wkr-b,sb-3=source" {
@@ -419,16 +419,143 @@ func TestEvacuateNodeCountsAMoveOnceAcrossPasses(t *testing.T) {
 	}
 }
 
+// A heartbeat stored while a pass picks does not lose load for the pass.
+// wkr-b has room for one 2-CPU sandbox. The first pass moves sb-1 there,
+// counted in the unreported load until wkr-b's heartbeat shows it. That
+// heartbeat comes before the next pass, or while it picks, after its view
+// is read. It clears sb-1 from the unreported load, and the view keeps
+// wkr-b's older heartbeat, without sb-1. When the view looked the
+// unreported load up live, sb-1 then counted nowhere for the rest of the
+// pass, and sb-2 was sent to wkr-b too: its recreate move released it on
+// the source before wkr-b's admitter could refuse it. Now the view copies
+// the unreported load when it reads the members, so sb-2 is not moved
+// either way.
+func TestEvacuateNodeKeepsLoadAHeartbeatClearsMidPass(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	for _, midPass := range []bool{false, true} {
+		name := "heartbeat before the pass"
+		if midPass {
+			name = "heartbeat after the view is read"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, workers, cleanup := evacuateLoadRig(t, "ldr-beat", 2, map[string]int{"wkr-b": 1}, "sb-1", "sb-2")
+			defer cleanup()
+			res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{Max: 1})
+			if err != nil || strings.Join(res.Moved, ",") != "sb-1" {
+				t.Fatalf("first pass = %+v %v", res, err)
+			}
+			b, _ := c.gossip.lookupMember("wkr-b")
+			snap := c.heartbeatCapacity(b)
+			snap.ReservedCPU += 2 // wkr-b's next heartbeat shows sb-1
+			mark := c.capacityLeases.unreportedMark()
+			beat := func() { c.capacityLeases.setReported("wkr-b", snap, time.Now(), mark) }
+			if midPass {
+				c.evacuateViewHook = beat
+				defer func() { c.evacuateViewHook = nil }()
+			} else {
+				beat()
+			}
+			res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Moved) != 0 || res.Failed["sb-2"] != "not moved: no worker can take it now" || len(res.Failed) != 1 {
+				t.Fatalf("second pass moved %v, failed %v; want sb-2 not moved (owners %s)", res.Moved, res.Failed, owners(t, c, "sb-1", "sb-2"))
+			}
+			if got := owners(t, c, "sb-1", "sb-2"); got != "sb-1=wkr-b,sb-2=source" {
+				t.Fatalf("owners %s", got)
+			}
+			if _, _, ok := c.capacityLeases.unreported.load("wkr-b"); ok {
+				t.Fatal("the heartbeat did not clear sb-1 from the unreported load")
+			}
+			if got := strings.Join(workers["wkr-b"].prepared, ","); got != "alpine" {
+				t.Fatalf("wkr-b was asked to prepare %q, want sb-1 alone", got)
+			}
+		})
+	}
+}
+
+// A pass with nothing to move reads no view of the fleet: about 4 MB at
+// 2,000 workers, for a pass whose sandboxes all stay or are held back. It
+// still clears where the next pass starts picking, as a pass that went
+// through every sandbox does. One sandbox to move is one view.
+func TestPickMovesReadsNoFleetWithNothingToMove(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, _, cleanup := evacuateLoadRig(t, "ldr-none", 2, map[string]int{"wkr-b": 1}, "sb-1")
+	defer cleanup()
+	views := 0
+	c.evacuateViewHook = func() { views++ }
+	defer func() { c.evacuateViewHook = nil }()
+	source, _ := c.gossip.lookupMember(c.nodeID)
+	c.setPickFrom(c.nodeID, "sb-0")
+	picks, failed := c.pickMoves(c.nodeID, nil, source, defaultEvacuateMoves)
+	if views != 0 || picks != nil || failed != nil {
+		t.Fatalf("nothing to move: %d views, picks %v, failed %v", views, picks, failed)
+	}
+	if got := c.pickFrom(c.nodeID); got != "" {
+		t.Fatalf("the next pass picks from %q, want the first", got)
+	}
+	p, _ := c.fsm.get("sb-1")
+	picks, failed = c.pickMoves(c.nodeID, []evacuee{{p: p, kind: evacuateRecreate}}, source, defaultEvacuateMoves)
+	if views != 1 || len(picks) != 1 || picks[0].target.NodeID != "wkr-b" || len(failed) != 0 {
+		t.Fatalf("one to move: %d views, picks %v, failed %v", views, picks, failed)
+	}
+}
+
+// The KMS second scan (otherKMSKeyTakes) reads the pass's view, with the
+// load of the pass's picks, as the first scan does. sb-a, picked first,
+// takes all of wkr-b, the only worker that runs Firecracker on Nitro,
+// whose KMS key is not the source's. So no worker can take sb-conf now.
+// Scanning the fleet without the pass's picks, the second scan would see
+// wkr-b with room and say that only workers with another key can take
+// sb-conf, which is not so, and would count it as not_moved, not failed.
+func TestEvacuateNodeKMSSecondScanCountsThePassPicks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, source, setWorker, cleanup := kmsMoveFleet(t, "ldr-kms-view")
+	defer cleanup()
+	withKeyedDockerWorker(t, c, setWorker, testKMSB)
+	spec := models.CreateSandboxRequest{Image: "alpine", CPU: 8, MemoryMB: 128, Runtime: models.RuntimeFirecracker}
+	raw, err := encodeCommand(command{Op: opPlace, SandboxID: "sb-a", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-a", Spec: &spec})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.raft.raft.Apply(raw, 2*time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(res.Moved, ","); got != "sb-a" {
+		t.Fatalf("moved %q, want sb-a (failed %v)", got, res.Failed)
+	}
+	want := map[string]string{"sb-conf": "not moved: no worker can take it now", "sb-plain": "not moved: no worker can take it now"}
+	if !maps.Equal(res.Failed, want) {
+		t.Fatalf("failed %v, want %v", res.Failed, want)
+	}
+	if got := strings.Join(source.calls, "; "); got != "release sb-a for wkr-b" {
+		t.Fatalf("source calls %q", got)
+	}
+}
+
 // M14: a snapshot pick whose target passed on the pass's view but fails
 // the target's own fresh check (its heartbeat changed after the view was
 // read) moves nothing: no worker is asked anything about it, it takes no
 // move slot, so the next sandbox still moves in the same pass, and it is a
-// failed try, said as one (no "not moved"), counted as failed.
+// failed try, said as one (no "not moved"), counted as failed. Nor does it
+// count on its target: wkr-b has room for one 1-CPU sandbox, and sb-b
+// still goes there.
 func TestEvacuateNodeFreshCheckAfterTheView(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
 	}
-	single := gvisorWorker{mode: CheckpointMovesSingle, cpus: 64}
+	single := gvisorWorker{mode: CheckpointMovesSingle, cpus: 1}
 	g := newGvisorRig(t, "ldr-fresh", CheckpointMovesSingle, map[string]gvisorWorker{"wkr-b": single}, "sb-a")
 	defer g.cleanup()
 	c := g.c
@@ -442,7 +569,7 @@ func TestEvacuateNodeFreshCheckAfterTheView(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := c.gossip.lookupMember("wkr-b")
-	b.Capacity = gvisorRoom(64)
+	b.Capacity = gvisorRoom(1)
 	hooked := 0
 	c.evacuateViewHook = func() {
 		hooked++
@@ -481,7 +608,7 @@ func TestEvacuateNodeFreshCheckAfterTheView(t *testing.T) {
 	if got := owners(t, c, "sb-a", "sb-b"); got != "sb-a=source,sb-b=wkr-b" {
 		t.Fatalf("owners %s", got)
 	}
-	if !errors.Is(&noRoomError{}, ErrNoReassignTarget) {
-		t.Fatal("noRoomError is not ErrNoReassignTarget")
+	if !errors.Is(&noTargetError{}, ErrNoReassignTarget) {
+		t.Fatal("noTargetError is not ErrNoReassignTarget")
 	}
 }

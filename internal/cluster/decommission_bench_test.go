@@ -38,6 +38,9 @@ func evacuateBenchFleet(n int, room func(int) bool, edit func(int, *Member)) *Cl
 //     have room, so each pick that finds none scans the fleet a second
 //     time to say why (otherKMSKeyTakes).
 //   - all-fit: every pick finds a target, maxEvacuateMoves of them.
+//   - all-fit-unreported: all-fit, and every worker holds a landed move
+//     its heartbeat does not show yet, so the view copies 2,000 sums of
+//     unreported load (newEvacuateView).
 func BenchmarkEvacuatePass(b *testing.B) {
 	const workers, sandboxes = 2000, 1000
 	recreate := func(memoryMB int) []evacuee {
@@ -83,6 +86,7 @@ func BenchmarkEvacuatePass(b *testing.B) {
 			}
 		}), kms(), kmsSource, defaultEvacuateMoves, 0, maxEvacuatePickFailures},
 		{"all-fit", evacuateBenchFleet(workers, func(int) bool { return true }, nil), recreate(128), source, maxEvacuateMoves, maxEvacuateMoves, 0},
+		{"all-fit-unreported", withUnreportedLoad(evacuateBenchFleet(workers, func(int) bool { return true }, nil)), recreate(128), source, maxEvacuateMoves, maxEvacuateMoves, 0},
 	} {
 		b.Run(fmt.Sprintf("%s/workers=%d", bc.name, workers), func(b *testing.B) {
 			b.ReportAllocs()
@@ -95,6 +99,17 @@ func BenchmarkEvacuatePass(b *testing.B) {
 			}
 		})
 	}
+}
+
+// withUnreportedLoad records one landed 1-CPU move on every worker of c,
+// as the FSM does when a move lands, before any heartbeat shows it.
+func withUnreportedLoad(c *Cluster) *Cluster {
+	for _, m := range c.gossip.members() {
+		if m.Role == config.NodeRoleWorker {
+			c.capacityLeases.unreported.record(m.NodeID, capacity.Request{CPU: 1, MemoryMB: 128, Runtime: models.RuntimeDocker})
+		}
+	}
+	return c
 }
 
 func firstErr(failed []moveOutcome) error {
