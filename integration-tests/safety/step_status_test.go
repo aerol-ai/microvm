@@ -25,9 +25,9 @@ import (
 //
 // The three kind proofs now take the exit code first,
 // "<check>; step $? <name> [why]", so $? is read before anything in the
-// name runs and nothing can sit between the check and the read. The tests
-// below hold every shell script in the repo to the rule, and run the three
-// steps with a failing check.
+// name runs. The check starts the step's line, so a reader sees which
+// command the step reports. The tests below hold every shell script in the
+// repo to the rule, and run the three steps with a failing check.
 
 // shCmd is one command between two separators (";", a newline, "&&",
 // "||", "|" or "&"), as the scanner sees it.
@@ -65,8 +65,8 @@ type shSeg struct {
 	reads            []shRead
 }
 
-// lexShell splits a script into commands and finds the $? each one reads.
-// It knows quotes, escapes, comments, $(...), backquotes, ${...},
+// lexShell splits a script into commands and finds the $? (and ${?}) each
+// one reads. It knows quotes, escapes, comments, $(...), backquotes, ${...},
 // $((...)), process substitution and here-documents (it skips their
 // bodies). It does not know a case pattern's ")" inside a $(...); no
 // script here has one outside quotes. Text in single quotes or in a
@@ -239,6 +239,11 @@ func (lx *shLexer) dollar(seg *shSeg, inQuotes bool) {
 		lx.i += 2
 		lx.list(')', seg.sub)
 		seg.sub = true
+	case lx.at("${?"):
+		// ${?} is $? too; param reads the rest of it.
+		seg.reads = append(seg.reads, shRead{line: lx.line, afterSub: seg.sub})
+		lx.i += 2
+		lx.param(seg, inQuotes)
 	case lx.at("${"):
 		lx.i += 2
 		lx.param(seg, inQuotes)
@@ -461,9 +466,71 @@ func setsItsOwnStatus(text string) (string, bool) {
 // rcFirstStep finds a step helper that takes the exit code first.
 var rcFirstStep = regexp.MustCompile(`(?m)^step\(\) \{ if \[\[ "\$1" == 0 \]\]`)
 
-// stepFirstArg is what may come first in a call to that helper: the check's
-// $?, a fixed 0 or 1, or a variable that holds an exit code.
-var stepFirstArg = regexp.MustCompile(`^(\$\?|0|1|"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)$`)
+// stepFirstArg is what else may come first in a call to that helper: a
+// fixed 0 or 1, or a variable that holds an exit code.
+var stepFirstArg = regexp.MustCompile(`^(0|1|"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?"?)$`)
+
+// statusWord reports whether a word is a read of $?: $? or ${?}, quoted or
+// not.
+func statusWord(w string) bool {
+	switch strings.Trim(w, `"`) {
+	case "$?", "${?}":
+		return true
+	}
+	return false
+}
+
+func firstWord(text string) string {
+	if w := shWords(text); len(w) > 0 {
+		return w[0]
+	}
+	return ""
+}
+
+// compoundEnd names the compound command a command closes (fi, done, esac,
+// "}", or a subshell's ")"), or "".
+func compoundEnd(text string) string {
+	switch w := firstWord(text); w {
+	case "fi", "done", "esac", "}":
+		return w
+	}
+	if strings.HasSuffix(text, ")") && !strings.Contains(text, "(") {
+		return ")"
+	}
+	return ""
+}
+
+// stepCheckProblem says why a "step $?" may not report its check, or ""
+// when it does. The check is the command just before the step, after ";"
+// on the same line, with any commands joined to it by &&, || or |. It must
+// be the first thing on its line (a then, do, else, "{" or "(" in front of
+// it is fine), so no other command runs between it and the step. It must
+// not close a compound command: that exits with whatever ran last inside
+// it, or 0. And the step must not open a then, do or else branch, where $?
+// is the condition's.
+func stepCheckProblem(c *shCmd) string {
+	switch w := firstWord(c.text); w {
+	case "then", "do", "else":
+		return "step $? opens a " + w + " branch: there $? is the condition's, so the step does not report a check"
+	}
+	p := c.prev
+	if c.sep != ";" || p == nil || p.endLine != c.line {
+		return `write the check and "step $?" on one line, joined by ";"`
+	}
+	if end := compoundEnd(p.text); end != "" {
+		return "step $? right after " + end + ": a compound command exits with what ran last inside it, which need not be the check; put the check itself before the step"
+	}
+	head := p
+	for head.prev != nil && (head.sep == "&&" || head.sep == "||" || head.sep == "|") {
+		head = head.prev
+	}
+	w := firstWord(head.text)
+	opensBody := w == "then" || w == "do" || w == "else" || w == "{" || strings.HasPrefix(w, "(")
+	if head.prev != nil && head.prev.endLine >= head.line && !opensBody {
+		return `more than one command comes before "step $?" on its line, and step $? reads only the last; leave the check alone there (also on the line: ` + head.prev.text + `)`
+	}
+	return ""
+}
 
 type stepViolation struct {
 	line int
@@ -472,11 +539,13 @@ type stepViolation struct {
 }
 
 // stepStatusViolations returns every place in a script that reads $? from
-// something other than the check before it.
+// something other than the check before it. A command that breaks the
+// first two rules is not also held to the step rule: one reason is enough.
 func stepStatusViolations(src string) []stepViolation {
 	var out []stepViolation
 	rcFirst := rcFirstStep.MatchString(src)
 	for _, c := range lexShell(src) {
+		before := len(out)
 		for _, r := range c.reads {
 			if r.afterSub {
 				out = append(out, stepViolation{r.line, c.text, "reads $? after a $(...) earlier in the same command, so it gets that exit, not the check's"})
@@ -493,19 +562,21 @@ func stepStatusViolations(src string) []stepViolation {
 				out = append(out, stepViolation{c.line, c.text, "reads $? right after " + what + ", which sets $? itself"})
 			}
 		}
-		if !rcFirst {
+		if !rcFirst || len(out) > before {
 			continue
 		}
 		w := cmdWords(c.text)
 		if len(w) == 0 || w[0] != "step" {
 			continue
 		}
-		if len(w) < 2 || !stepFirstArg.MatchString(w[1]) {
+		if len(w) < 2 || !(statusWord(w[1]) || stepFirstArg.MatchString(w[1])) {
 			out = append(out, stepViolation{c.line, c.text, "step takes the exit code first: <check>; step $? <name> [why]"})
 			continue
 		}
-		if w[1] == "$?" && (c.sep != ";" || c.prev == nil || c.prev.endLine != c.line) {
-			out = append(out, stepViolation{c.line, c.text, `write the check and "step $?" on one line, joined by ";", so nothing can run between them`})
+		if statusWord(w[1]) {
+			if why := stepCheckProblem(c); why != "" {
+				out = append(out, stepViolation{c.line, c.text, why})
+			}
 		}
 	}
 	return out
@@ -588,6 +659,9 @@ func TestStepStatusScanner(t *testing.T) {
 		{"single quotes", `false; f '$(true) $?'`, nil},
 		{"escaped", `false; f "\$(true)" $?; g "\$?"`, nil},
 		{"comment", "false; f $? # $(true) $?\n# f \"$(x)\" $?", nil},
+		{"${?} after a sub", `false; f "x $(true)" ${?}`, []int{1}},
+		{"${?} in quotes after a sub", `false; f "x $(true) ${?}"`, []int{1}},
+		{"${?} first", `false; f ${?} "x $(true)"`, nil},
 		{"sub in an earlier command", "x=$(false); f $?", nil},
 		{"assignment from a sub, then $?", "x=$(false)\nrc=$?", nil},
 		{"nested", `f "$(g "$(h)" $?)"`, []int{1}},
@@ -615,6 +689,25 @@ func TestStepStatusScanner(t *testing.T) {
 		{"step after echo", rcFirstHelper + "false; echo x; step $? y", []int{2}},
 		{"step after a multi-line check", rcFirstHelper + "python3 -c '\nimport sys\nsys.exit(1)' x; step $? y", nil},
 		{"step forms", rcFirstHelper + "false; step $? \"a $(b)\" \"$c\"\nstep 0 x\nstep 1 x y\nstep \"$rc\" x\nstep $rc x\n{ step 1 x; exit 1; }", nil},
+		{"step ${?}", rcFirstHelper + "false; step ${?} x\nfalse; step \"$?\" y", nil},
+		{"old step order with ${?}", rcFirstHelper + `false; step "x $(y)" ${?}`, []int{2}},
+		// The check must start the step's line and be the command the step
+		// reads.
+		{"a command between the check and step", rcFirstHelper + "grep -q x f; rm -f f; step $? y", []int{2}},
+		{"a command between, across a line continuation", rcFirstHelper + "grep -q x f; rm \\\n  -f f; step $? y", []int{3}},
+		{"check in a { } with an echo last", rcFirstHelper + "{ grep -q x f; echo hi; }; step $? y", []int{2}},
+		{"if ! check; then echo; fi; step", rcFirstHelper + "if ! grep -q x f; then echo no; fi; step $? y", []int{2}},
+		{"a loop's done, then step", rcFirstHelper + "until grep -q x f; do\n  sleep 1\ndone; step $? y", []int{4}},
+		{"case ... esac, then step", rcFirstHelper + "case \"$out\" in *x*) : ;; *) echo no ;; esac; step $? y", []int{2}},
+		{"check ends a subshell", rcFirstHelper + "( cd d; grep -q x f ); step $? y", []int{2}},
+		{"step opens a then branch", rcFirstHelper + "if grep -q x f; then step $? y; fi", []int{2}},
+		{"step opens an else branch", rcFirstHelper + "if grep -q x f; then :; else step $? y; fi", []int{2}},
+		{"step opens a do branch", rcFirstHelper + "while grep -q x f; do step $? y; done", []int{2}},
+		{"check is a chain", rcFirstHelper + "grep -q a f && ! grep -q b f || false; step $? y", nil},
+		{"check is a pipeline", rcFirstHelper + "k get x | grep -q y; step $? z", nil},
+		{"check starts a then branch", rcFirstHelper + "if a; then grep -q x f; step $? y; fi", nil},
+		{"check starts a { }", rcFirstHelper + "a || { grep -q x f; step $? y; }", nil},
+		{"a loop, then the check on its own line", rcFirstHelper + "until grep -q x f; do sleep 1; done\ngrep -q x f; step $? y", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

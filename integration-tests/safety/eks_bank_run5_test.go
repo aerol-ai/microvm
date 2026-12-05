@@ -741,6 +741,19 @@ slow_check() { check_undo=slow_undo; sh -c 'echo "$PPID"' > "$OUT/check.pid"; lo
 	}
 }
 
+// (6a, the trap order) bash 5.2 does not run the INT trap of a background
+// subshell started without job control when the subshell set its EXIT
+// trap first: the Ctrl-C stays ignored, and the test above fails ("no
+// undo-start") on bash 5.2. bash 5.3, CI's bash, runs it in either order,
+// so only this test holds the order on CI.
+func TestRunCheckSetsItsIntTrapBeforeItsExitTrap(t *testing.T) {
+	fn := shellFunc(t, "eks-bank.sh", "run_check")
+	intAt, exitAt := strings.Index(fn, "trap 'exit 130' INT"), strings.Index(fn, "trap check_exit EXIT")
+	if intAt < 0 || exitAt < 0 || intAt > exitAt {
+		t.Errorf("run_check must set its INT trap before its EXIT trap (bash 5.2 ignores a Ctrl-C to the check otherwise):\n%s", fn)
+	}
+}
+
 // (6b) The teardown runs as a job of its own process group, so a second
 // Ctrl-C (to the run's group) reaches none of it: Terraform turns SIGINT
 // back on although it starts with it ignored. The stand-in here does the

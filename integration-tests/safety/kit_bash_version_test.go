@@ -66,6 +66,9 @@ func TestKitsRefuseBashOlderThan4(t *testing.T) {
 					t.Fatal(err)
 				}
 				name := "kbv-" + strconv.Itoa(os.Getpid())
+				state := k8sFile(t, ".state", name)
+				// A kit that fails this test may have made its state folder.
+				t.Cleanup(func() { _ = os.RemoveAll(state) })
 				script := k8sFile(t, kit)
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
@@ -91,7 +94,7 @@ func TestKitsRefuseBashOlderThan4(t *testing.T) {
 				if raw, err := os.ReadFile(calls); err == nil {
 					t.Errorf("it ran tools before it refused:\n%s", raw)
 				}
-				if _, err := os.Stat(k8sFile(t, ".state", name)); err == nil {
+				if _, err := os.Stat(state); err == nil {
 					t.Errorf("it made its state folder before it refused")
 				}
 			})

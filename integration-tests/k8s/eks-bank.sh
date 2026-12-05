@@ -1398,12 +1398,15 @@ run_check() {
   set +e
   (
     set -e
+    # The INT trap comes before the EXIT trap. bash ignores SIGINT in a
+    # background subshell started without job control; the subshell's own
+    # INT trap turns it back on, but bash 5.2 does that only while no EXIT
+    # trap is set (5.3 fixed it). bash 3.2 (macOS) never does: there a
+    # Ctrl-C ends the run only, and on_exit's TERM (stop_check) starts the
+    # undo.
+    trap 'exit 130' INT
     trap check_exit EXIT
     trap 'exit 143' TERM
-    # bash 3.2 (macOS) ignores SIGINT in this background subshell, trap or
-    # not: there a Ctrl-C ends the run only, and on_exit's TERM (stop_check)
-    # starts the undo.
-    trap 'exit 130' INT
     "$@"
   ) &
   check_pid=$!
