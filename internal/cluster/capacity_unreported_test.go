@@ -271,8 +271,8 @@ func TestPendingLoadOfAddsUnreportedToReservations(t *testing.T) {
 // decommission pass's view needs (newEvacuateView): a heartbeat or a
 // record after it changes the tracker, not the copy. It is copied under
 // the tracker's lock, so a copy taken while promotes and heartbeats write
-// the tracker never races them (run with -race), and each node's sum and
-// runtime counts in it are from the same moment.
+// the tracker never races them, and each node's sum and runtime counts in
+// it are from the same moment.
 func TestUnreportedLoadFrozen(t *testing.T) {
 	var none *unreportedLoad
 	if none.frozen() != nil {
@@ -308,7 +308,10 @@ func TestUnreportedLoadFrozen(t *testing.T) {
 	}
 
 	// Each record below is 1 CPU of Docker, so a node's CPUs in a copy are
-	// its Docker count, unless the copy caught a write half done.
+	// its Docker count, unless the copy caught a write half done. 20,000
+	// copies: with fewer, a copy taken without the lock got through a plain
+	// run (no -race) unseen; with these, the runtime stopped it every time
+	// (concurrent map iteration and map write). About 30 ms.
 	u = newUnreportedLoad()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -328,7 +331,7 @@ func TestUnreportedLoadFrozen(t *testing.T) {
 			}
 		}
 	}()
-	for range 2000 {
+	for range 20000 {
 		f := u.frozen()
 		for id, n := range f.nodes {
 			if n.sum.CPU != float64(n.runtimes[models.RuntimeDocker]) {

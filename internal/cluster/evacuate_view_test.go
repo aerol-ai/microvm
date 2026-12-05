@@ -588,7 +588,7 @@ func TestEvacuateNodeFreshCheckAfterTheView(t *testing.T) {
 		t.Fatalf("the view was read %d times in one pass", hooked)
 	}
 	if got := strings.Join(res.Moved, ","); got != "sb-b" {
-		t.Fatalf("moved %q, want sb-b: the failed pick took the pass's one slot (failed %v)", got, res.Failed)
+		t.Fatalf("moved %q, want sb-b: the failed pick took the pass's one slot, or wkr-b's room (failed %v)", got, res.Failed)
 	}
 	why := res.Failed["sb-a"]
 	if !strings.HasPrefix(why, "snapshot move: ") || !strings.Contains(why, "privilege mode split") || len(res.Failed) != 1 {
