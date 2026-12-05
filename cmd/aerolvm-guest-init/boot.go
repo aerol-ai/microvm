@@ -104,6 +104,22 @@ const (
 	kmsNone    = "aerolvm-kms/1 none"
 )
 
+// The hand-off (pkg/confidential HandoffPCR). The init extends PCR20
+// twice. BOOT extends it with SHA-384(handoffBoot), before any KMS call,
+// and leaves it open. Just before it runs the agent, start extends it with
+// SHA-384(handoffRun) and locks it. The customer's key policies pin PCR20
+// to the one-extend value, so KMS answers only documents the init made,
+// before any sandbox code ran. A document made later, by the agent, the
+// program or anything else in the guest (root too, which has /dev/nsm),
+// shows the two-extend value, and KMS refuses it. The pin is a value, not
+// zeros: a document leaves out a PCR no one extended, and a key policy
+// cannot pin a PCR the document leaves out.
+const (
+	handoffPCR  = 20
+	handoffBoot = "aerolvm-handoff/1 boot"
+	handoffRun  = "aerolvm-handoff/1 run"
+)
+
 // profiles are the confidential profiles the agent keeps (PCR17). "open"
 // allows every host operation (exec, files, sessions, process lists,
 // logs). "sealed" refuses the host's exec, files, sessions, process lists
@@ -403,35 +419,26 @@ type booted struct {
 }
 
 // bootGuest is BOOT's work: PCR16-19 extended with cfg's measurements and
-// locked, then the network, and with KMS the resolver the AWS calls use and
-// the guest's own key. Nothing of the sandbox exists yet.
+// locked, PCR20 extended for the hand-off and left open, then the network,
+// and with KMS the resolver the AWS calls use and the guest's own key.
+// Nothing of the sandbox exists yet.
 func bootGuest(s system, cfg bootConfig) (booted, error) {
 	var b booted
 	for i, text := range cfg.measurements() {
-		index := firstSandboxPCR + i
-		sum := sha512.Sum384([]byte(text))
-		raw, err := s.nsm(extendPCRRequest(index, sum[:]))
+		value, err := extendPCR(s, firstSandboxPCR+i, text)
 		if err != nil {
-			return b, fmt.Errorf("extend PCR%d: nsm: %w", index, err)
-		}
-		fields, err := nsmAnswer(raw, "ExtendPCR")
-		if err != nil {
-			return b, fmt.Errorf("extend PCR%d: %w", index, err)
-		}
-		value, ok := fields["data"].([]byte)
-		if !ok || len(value) != sha512.Size384 {
-			return b, fmt.Errorf("extend PCR%d: the NSM answered no 48-byte value", index)
+			return b, err
 		}
 		b.pcrs[i] = value
 	}
+	// PCR20's first extend: before DISK's KMS calls, the value the key
+	// policies pin. start makes the second.
+	if err := extendHandoff(s, handoffBoot); err != nil {
+		return b, err
+	}
 	for i := range b.pcrs {
-		index := firstSandboxPCR + i
-		raw, err := s.nsm(lockPCRRequest(index))
-		if err == nil {
-			_, err = nsmAnswer(raw, "LockPCR")
-		}
-		if err != nil {
-			return b, fmt.Errorf("lock PCR%d: %w", index, err)
+		if err := lockPCR(s, firstSandboxPCR+i); err != nil {
+			return b, err
 		}
 	}
 	if err := network(s, cfg.Network); err != nil {
@@ -448,6 +455,78 @@ func bootGuest(s system, cfg bootConfig) (booted, error) {
 		b.key, b.pub = key, pub
 	}
 	return b, nil
+}
+
+// extendPCR extends PCR index with SHA-384(text) and returns the value the
+// NSM answered.
+func extendPCR(s system, index int, text string) ([]byte, error) {
+	sum := sha512.Sum384([]byte(text))
+	raw, err := s.nsm(extendPCRRequest(index, sum[:]))
+	if err != nil {
+		return nil, fmt.Errorf("extend PCR%d: nsm: %w", index, err)
+	}
+	fields, err := nsmAnswer(raw, "ExtendPCR")
+	if err != nil {
+		return nil, fmt.Errorf("extend PCR%d: %w", index, err)
+	}
+	value, ok := fields["data"].([]byte)
+	if !ok || len(value) != sha512.Size384 {
+		return nil, fmt.Errorf("extend PCR%d: the NSM answered no 48-byte value", index)
+	}
+	return value, nil
+}
+
+// lockPCR locks PCR index: no request changes it again.
+func lockPCR(s system, index int) error {
+	raw, err := s.nsm(lockPCRRequest(index))
+	if err == nil {
+		_, err = nsmAnswer(raw, "LockPCR")
+	}
+	if err != nil {
+		return fmt.Errorf("lock PCR%d: %w", index, err)
+	}
+	return nil
+}
+
+// handOff is PCR20's second extend, and its lock (above). Any failure ends
+// the boot: the agent never starts while a document could still show the
+// value the key policies pin.
+func handOff(s system) error {
+	if err := extendHandoff(s, handoffRun); err != nil {
+		return err
+	}
+	return lockPCR(s, handoffPCR)
+}
+
+// extendHandoff extends PCR20 with text and checks the NSM's answer is the
+// value of the hand-off's extends so far, in order (handoffValue): BOOT's
+// one only, then start's two. Any other value means PCR20 was extended
+// out of order, and ends the boot.
+func extendHandoff(s system, text string) error {
+	value, err := extendPCR(s, handoffPCR, text)
+	if err != nil {
+		return err
+	}
+	want := handoffValue(handoffBoot)
+	if text == handoffRun {
+		want = handoffValue(handoffBoot, handoffRun)
+	}
+	if !bytes.Equal(value, want) {
+		return fmt.Errorf("extend PCR%d: the NSM answered %x, not the hand-off's %q", handoffPCR, value, text)
+	}
+	return nil
+}
+
+// handoffValue is PCR20 after extends with SHA-384 of each text, from
+// zeros (pkg/confidential HandoffPinned is the value after handoffBoot).
+func handoffValue(texts ...string) []byte {
+	v := make([]byte, sha512.Size384)
+	for _, text := range texts {
+		sum := sha512.Sum384([]byte(text))
+		next := sha512.Sum384(append(v, sum[:]...))
+		v = next[:]
+	}
+	return v
 }
 
 // buildDisk is DISK's work: the disk key (from KMS with the sealed token,
@@ -653,7 +732,8 @@ func network(s system, n bootNetwork) error {
 // open file, with the sandbox's program (program.go): its argv after the
 // agent's path, its environment, its working folder. env is the opened
 // sealed env, if any: the agent inherits it in a sealed memfd, whose
-// number sealedEnvFDEnv names. It returns only if that fails.
+// number sealedEnvFDEnv names. Just before the agent runs it makes the
+// hand-off (handOff). It returns only if any of that fails.
 func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 	defer clear(env)
 	if agent == nil {
@@ -706,6 +786,11 @@ func start(s system, agent *os.File, cfg bootConfig, env []byte) error {
 			return fmt.Errorf("hand the agent its sealed env: %w", err)
 		}
 		p.env = append(p.env, sealedEnvFDEnv+"="+strconv.Itoa(fd))
+	}
+	// The last step before any sandbox code runs: from here no document
+	// the guest makes opens a KMS key.
+	if err := handOff(s); err != nil {
+		return fmt.Errorf("the hand-off: %w", err)
 	}
 	err := s.exec(agent, p.argv, p.env, p.dir)
 	return fmt.Errorf("run %s: %w", agentPath, err)

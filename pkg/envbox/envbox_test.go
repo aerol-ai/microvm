@@ -352,6 +352,10 @@ func TestParsePublicKey(t *testing.T) {
 		{"trailing bytes", append(bytes.Clone(pub), 0), "not a SubjectPublicKeyInfo"},
 		{"RSA", rsaDER, "not a P-256 key"},
 		{"X25519", xDER, "not a P-256 key"},
+		// Go's parser takes this one, so only the canonical compare
+		// refuses it: a second encoding of one key would be a second
+		// header, and a second digest, for one box's key.
+		{"a NULL after the curve", nullAfterCurve(pub), "not in its canonical encoding"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -455,4 +459,15 @@ func TestErrorsNameNoValue(t *testing.T) {
 	if _, err := ParseEnv([]byte(`{"` + canary + `":"a","` + canary + `":"b"}`)); err == nil || strings.Contains(err.Error(), canary) {
 		t.Fatalf("ParseEnv error %v", err)
 	}
+}
+
+// nullAfterCurve re-encodes a canonical P-256 SubjectPublicKeyInfo with a
+// NULL after the curve OID: the same key, in an encoding
+// x509.ParsePKIXPublicKey still accepts.
+func nullAfterCurve(spki []byte) []byte {
+	// 30 59 | 30 13 <ecPublicKey OID> <P-256 OID> | 03 42 00 04 X Y
+	algo := append([]byte{0x30, spki[3] + 2}, spki[4:4+int(spki[3])]...)
+	algo = append(algo, 0x05, 0x00)
+	body := append(algo, spki[4+int(spki[3]):]...)
+	return append([]byte{0x30, byte(len(body))}, body...)
 }

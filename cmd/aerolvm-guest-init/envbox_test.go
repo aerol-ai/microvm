@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -197,6 +198,9 @@ func TestBootChecksTheSealedEnv(t *testing.T) {
 		{"not a box", sealedConfig([]byte("aerolvm-envbox/1 garbage")), "header is cut short"},
 		{"another format", sealedConfig(append([]byte("aerolvm-envbox/2"), good[16:]...)), "not an aerolvm-envbox/1 box"},
 		{"too big", sealedConfig(append(bytes.Clone(good), make([]byte, maxSealedEnv)...)), "over 65536"},
+		// Go's parser takes this encoding of the same key; only the
+		// canonical compare refuses it.
+		{"a one-time key in another encoding", sealedConfig(otherEncoding(t, good)), "not in its canonical encoding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := parseBootConfig(bootArg(t, tc.cfg)); err == nil || !strings.Contains(err.Error(), "sealed_env: ") || !strings.Contains(err.Error(), tc.want) {
@@ -383,4 +387,23 @@ func TestOpenEnvBoxRefusesAShortSecret(t *testing.T) {
 	if _, err := openEnvBox(box, []byte("short")); err == nil || !strings.Contains(err.Error(), "shared secret of 5 bytes") {
 		t.Fatalf("openEnvBox = %v", err)
 	}
+}
+
+// otherEncoding rewrites box's one-time key with a NULL after the curve
+// OID: the same P-256 key, in an encoding x509.ParsePKIXPublicKey takes.
+func otherEncoding(t *testing.T, box []byte) []byte {
+	t.Helper()
+	h, _, err := parseEnvHeader(box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki := h.epk // 30 59 | 30 13 <ecPublicKey OID> <P-256 OID> | 03 42 00 04 X Y
+	algo := append([]byte{0x30, spki[3] + 2}, spki[4:4+int(spki[3])]...)
+	body := append(append(algo, 0x05, 0x00), spki[4+int(spki[3]):]...)
+	other := append([]byte{0x30, byte(len(body))}, body...)
+	field := func(v []byte) []byte { return append(binary.BigEndian.AppendUint32(nil, uint32(len(v))), v...) }
+	if !bytes.Contains(box, field(spki)) {
+		t.Fatal("no one-time key field in the box")
+	}
+	return bytes.Replace(box, field(spki), field(other), 1)
 }

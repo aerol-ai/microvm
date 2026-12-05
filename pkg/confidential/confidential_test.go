@@ -1,6 +1,7 @@
 package confidential
 
 import (
+	"bytes"
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
@@ -19,6 +20,25 @@ func TestMeasuredPCR(t *testing.T) {
 	outer := sha512.Sum384(append(make([]byte, 48), inner[:]...))
 	if got := MeasuredPCRHex("x"); got != hex.EncodeToString(outer[:]) || len(MeasuredPCR("x")) != 48 {
 		t.Fatalf("MeasuredPCRHex = %s", got)
+	}
+}
+
+// The hand-off's two values, computed by hand: the pinned one is one
+// extend with BOOT's text, the other a second extend with start's on top.
+// Neither is zeros, and they differ.
+func TestHandoff(t *testing.T) {
+	boot := sha512.Sum384([]byte("aerolvm-handoff/1 boot"))
+	pinned := sha512.Sum384(append(make([]byte, 48), boot[:]...))
+	run := sha512.Sum384([]byte("aerolvm-handoff/1 run"))
+	after := sha512.Sum384(append(pinned[:], run[:]...))
+	if got := HandoffPinnedHex(); got != hex.EncodeToString(pinned[:]) || got != MeasuredPCRHex(HandoffBootMeasure) {
+		t.Fatalf("HandoffPinnedHex = %s", got)
+	}
+	if got := HandoffAfterHex(); got != hex.EncodeToString(after[:]) {
+		t.Fatalf("HandoffAfterHex = %s", got)
+	}
+	if HandoffPinnedHex() == HandoffAfterHex() || !bytes.Equal(ExtendedPCR(), make([]byte, 48)) || HandoffPCR <= 19 {
+		t.Fatalf("PCR%d: pinned %s, after %s", HandoffPCR, HandoffPinnedHex(), HandoffAfterHex())
 	}
 }
 

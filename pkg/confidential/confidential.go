@@ -1,9 +1,9 @@
 // Package confidential is what the measured guest of a confidential Nitro
 // sandbox, the driver that boots it and the server that releases its
 // secrets must agree on (plans/security-gaps-m1-m4.md §5.2): the texts the
-// guest's init measures into PCR16-19, how a text becomes a PCR value, the
-// PCRs a release publishes for its measured guest, and the KMS release
-// settings PCR19 names.
+// guest's init measures into PCR16-19, the hand-off it makes in PCR20, how
+// a text becomes a PCR value, the PCRs a release publishes for its
+// measured guest, and the KMS release settings PCR19 names.
 //
 // The init (cmd/aerolvm-guest-init) imports the standard library only and
 // keeps its own copies of the texts; integration-tests/safety keeps the two
@@ -54,6 +54,34 @@ const (
 	KMSNone = "aerolvm-kms/1 none"
 )
 
+// The hand-off (PCR20). The init extends PCR20 twice. At BOOT, before any
+// KMS call, with HandoffBootMeasure, and it leaves PCR20 open. Then, as
+// its last step before it runs the agent, with HandoffRunMeasure, and it
+// locks PCR20. So every document the init makes for KMS (the disk key,
+// the sealed env) shows HandoffPinnedHex, and every document the agent or
+// the sandbox's program makes shows HandoffAfterHex. A customer's key
+// policy pins PCR20 to HandoffPinnedHex, in its Allow and in a Deny: only
+// the init, before any sandbox code runs, gets an answer from the key.
+// The pin is a value, not zeros: a document leaves out a PCR no one
+// extended, and a policy cannot pin a PCR the document leaves out. The
+// server's release check does not compare PCR20 (internal/service
+// checkReleaseDocument).
+const (
+	HandoffPCR         = 20
+	HandoffBootMeasure = "aerolvm-handoff/1 boot"
+	HandoffRunMeasure  = "aerolvm-handoff/1 run"
+)
+
+// HandoffPinnedHex is PCR20 in every document the init makes for KMS, in
+// lower-case hex: the value a key policy pins.
+func HandoffPinnedHex() string { return hex.EncodeToString(ExtendedPCR(HandoffBootMeasure)) }
+
+// HandoffAfterHex is PCR20 after the hand-off, in lower-case hex: what the
+// agent's and the program's documents show, and KMS refuses.
+func HandoffAfterHex() string {
+	return hex.EncodeToString(ExtendedPCR(HandoffBootMeasure, HandoffRunMeasure))
+}
+
 // The profiles (PCR17). ProfileOpen allows every host operation, as every
 // sandbox does without this tier. ProfileSealed refuses the host's exec,
 // file, session, process-list and code-interpreter calls: with it, root on
@@ -69,10 +97,18 @@ func KnownProfile(p string) bool { return p == ProfileOpen || p == ProfileSealed
 // MeasuredPCR is the value a PCR has after one extend with SHA-384(text)
 // from zeros: SHA-384(48 zero bytes || SHA-384(text)). The recipe of PCR0-2
 // and of AWS's own PCR4.
-func MeasuredPCR(text string) []byte {
-	inner := sha512.Sum384([]byte(text))
-	outer := sha512.Sum384(append(make([]byte, sha512.Size384), inner[:]...))
-	return outer[:]
+func MeasuredPCR(text string) []byte { return ExtendedPCR(text) }
+
+// ExtendedPCR is the value a PCR has after one extend with SHA-384 of each
+// text, in order, from zeros.
+func ExtendedPCR(texts ...string) []byte {
+	v := make([]byte, sha512.Size384)
+	for _, text := range texts {
+		inner := sha512.Sum384([]byte(text))
+		outer := sha512.Sum384(append(v, inner[:]...))
+		v = outer[:]
+	}
+	return v
 }
 
 // MeasuredPCRHex is MeasuredPCR in lower-case hex.

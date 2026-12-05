@@ -884,6 +884,9 @@ func TestGuestInitMatchesTheDriver(t *testing.T) {
 		"sandboxMeasure":  "SandboxMeasure",
 		"kmsMeasure":      "KMSMeasure",
 		"kmsNone":         "KMSNone",
+		"handoffPCR":      "HandoffPCR",
+		"handoffBoot":     "HandoffBootMeasure",
+		"handoffRun":      "HandoffRunMeasure",
 		"agentPath":       "guestToolboxPath",
 	} {
 		if init[initName] == "" || init[initName] != drv[drvName] {
