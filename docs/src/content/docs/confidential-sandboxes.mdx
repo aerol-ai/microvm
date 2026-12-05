@@ -20,7 +20,7 @@ This gives you three things:
 3. The worker takes the document to a server. The server checks it: AWS's signature, the nonce, the time, the release's PCR0, PCR1, PCR2 and PCR6, and the sandbox's own PCR16 to PCR19. Only then does it sign the sandbox's OIDC token, with the sandbox's ID as an AWS session tag, and seal it to the guest's key. The worker carries the sealed token back. It cannot open it.
 4. The guest opens the token and calls AWS STS to assume your role. Then it asks KMS for the disk key, sending its attestation document. KMS checks the document against your key policy and answers with the key encrypted to the guest's own key.
 5. On the first boot KMS makes a new key, and the worker keeps only the copy wrapped by your KMS key. On a start, the guest sends that copy back and KMS unwraps it.
-6. Before any file of the sandbox can run, the guest extends PCR20 and locks it. From then on every attestation document shows PCR20, and your key policy refuses any document that shows it. The key answers only before the hand-off; after it, every attestation shows PCR20 and KMS refuses, even a document made by root.
+6. Before any file of the sandbox can run, the guest extends PCR20 and locks it. The key answers only before the hand-off; after it, every attestation shows PCR20 and KMS refuses, even a document made by root.
 
 The same release happens about every half hour for the sandbox's programs: a new key and a new document each time.
 

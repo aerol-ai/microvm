@@ -1128,11 +1128,22 @@ func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 		return
 	}
 	refused := func(code string) map[string]any { return map[string]any{"ok": false, "code": code, "ms": 12.5} }
+	// KMS's refusal as the probe passes it on ("HTTP <status> <code>:
+	// <message>"). A key policy's Deny says "with an explicit deny"; no
+	// matching Allow says "because no resource-based policy allows". The
+	// step keeps only which one, never the message (kmsDenyWords).
+	deny := func(action, key, why string) map[string]any {
+		r := refused("AccessDeniedException")
+		r["error"] = "HTTP 400 AccessDeniedException: User: arn:aws:sts::" + kmsDryAccount + ":assumed-role/aerol-itest-kms-m2t/spb-probe " +
+			kmsDenyWords + ": kms:" + action + " on resource: " + key + " " + why
+		return r
+	}
+	const explicit, implicit = "with an explicit deny in a resource-based policy", "because no resource-based policy allows the action"
 	answered := map[string]any{"ok": true, "ms": 20.1, "sha256": strings.Repeat("ab", 32), "len": 32, "key_id_matches": true}
 	res := map[string]any{"ran_in": job.RanIn, "pcr20": confidential.HandoffAfterHex(), "pcr20_locked": true, "pcr20_extend_refused": true,
-		"sts": map[string]any{"ok": true, "ms": 80.2}, "derive": refused("AccessDeniedException")}
+		"sts": map[string]any{"ok": true, "ms": 80.2}, "derive": deny("DeriveSharedSecret", s.envARN, explicit)}
 	if g.box != nil {
-		res["decrypt"] = refused("AccessDeniedException")
+		res["decrypt"] = deny("Decrypt", s.keyARN, explicit)
 	}
 	switch {
 	case s.fault == "probe-env-answered" && g.box != nil:
@@ -1151,6 +1162,14 @@ func (s *kmsStandIn) probe(t *testing.T, raw []byte) {
 		delete(res, "decrypt")
 	case s.fault == "probe-other-code":
 		res["derive"] = refused("ValidationException")
+	case s.fault == "probe-env-implicit" && g.box != nil:
+		// Refused, but because no Allow matched: the hand-off's Deny
+		// never fired.
+		res["derive"] = deny("DeriveSharedSecret", s.envARN, implicit)
+	case s.fault == "probe-disk-implicit" && g.box != nil:
+		res["decrypt"] = deny("Decrypt", s.keyARN, implicit)
+	case s.fault == "probe-other-implicit" && g.box == nil:
+		res["derive"] = deny("DeriveSharedSecret", s.envARN, implicit)
 	}
 	s.probes[g.ip], _ = json.Marshal(res)
 }
@@ -1173,6 +1192,9 @@ const (
 	kmsZeroAgent = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 	// kmsAgent is the agent sandboxd hands its guests (SPB_AGENT_SHA256).
 	kmsAgent = "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	// kmsDenyWords is in every KMS refusal message the stand-in's probe
+	// gives: none may reach the step's output or results.
+	kmsDenyWords = "is not authorized to perform"
 )
 
 // pcr16 is what a guest of image running command measures.
@@ -1675,12 +1697,15 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 		{"probe-unlocked", "FAIL"},           // PCR20 was not locked: the program extended it
 		{"probe-no-role", "FAIL"},            // STS refused the program: KMS never judged a call
 		{"probe-other-code", "FAIL"},         // refused, but not by the key policy (AccessDeniedException)
+		{"probe-env-implicit", "FAIL"},       // E's env key refused, but by no Allow, not the Deny
+		{"probe-disk-implicit", "FAIL"},      // ...or its disk key
+		{"probe-other-implicit", "FAIL"},     // ...or Y's call
 		{"probe-silent", "FAIL"},             // the probe never answered
 	} {
 		t.Run("fault "+c.fault, func(t *testing.T) {
 			// Each fault has its own stand-in, folders and harness, and the
 			// kit's waits poll for what the stand-in answers at once, so the
-			// faults run side by side (39 of them, about 1 s each).
+			// faults run side by side (42 of them, about 1 s each).
 			t.Parallel()
 			work := t.TempDir()
 			envKey, err := ecdh.P256().GenerateKey(rand.Reader)
@@ -1758,15 +1783,19 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 				"env-image-server":  "another owner's box (by the guest) True, another image's box (by the guest) False",
 				"env-leak-log":      "canaries in 1 files ['" + filepath.Join(stand.dir, "sandboxd.log") + "']",
 				"env-leak-file":     "canaries in 1 files ['" + filepath.Join(stand.dir, "run", "boot.json") + "']",
-				"probe-env-answered": "E's own program refused the env key False and the disk key True (PCR20 the hand-off's value True, " +
+				"probe-env-answered": "E's own program refused the env key False and the disk key True (explicit deny False, PCR20 the hand-off's value True, " +
 					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'answered', 'decrypt': 'AccessDeniedException'})",
 				"probe-disk-answered":  "E's own program refused the env key True and the disk key False",
-				"probe-other-answered": "'s program refused E's env key False (PCR20 the hand-off's value True, locked True, role taken True",
-				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (PCR20 the hand-off's value False, locked True",
-				"probe-unlocked":       "E's own program refused the env key True and the disk key True (PCR20 the hand-off's value True, locked False",
-				"probe-no-role":        "E's own program refused the env key False and the disk key False (PCR20 the hand-off's value True, locked True, role taken False",
+				"probe-other-answered": "'s program refused E's env key False (explicit deny False, PCR20 the hand-off's value True, locked True, role taken True",
+				"probe-no-handoff":     "E's own program refused the env key True and the disk key True (explicit deny True, PCR20 the hand-off's value False, locked True",
+				"probe-unlocked":       "E's own program refused the env key True and the disk key True (explicit deny True, PCR20 the hand-off's value True, locked False",
+				"probe-no-role":        "E's own program refused the env key False and the disk key False (explicit deny False, PCR20 the hand-off's value True, locked True, role taken False",
 				"probe-other-code":     "codes {'sts': 'answered', 'derive': 'ValidationException', 'decrypt': 'AccessDeniedException'}",
-				"probe-silent":         "E's own program refused the env key False and the disk key False (PCR20 the hand-off's value False, locked False, role taken False; codes {})",
+				"probe-env-implicit": "E's own program refused the env key True and the disk key True (explicit deny False, PCR20 the hand-off's value True, " +
+					"locked True, role taken True; codes {'sts': 'answered', 'derive': 'AccessDeniedException', 'decrypt': 'AccessDeniedException'})",
+				"probe-disk-implicit":  "E's own program refused the env key True and the disk key True (explicit deny False",
+				"probe-other-implicit": "'s program refused E's env key True (explicit deny False, PCR20 the hand-off's value True, locked True, role taken True",
+				"probe-silent":         "E's own program refused the env key False and the disk key False (explicit deny False, PCR20 the hand-off's value False, locked False, role taken False; codes {})",
 			}[c.fault]; ok && !strings.Contains(string(out), why) {
 				t.Errorf("fault %s: the output lacks %q\n%s", c.fault, why, out)
 			}
@@ -1779,7 +1808,8 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 					"P's own program measured and served True, another program refused its token True",
 					"sealed env: reaches the program True, back after stop/start True, swapped True and dropped True refused by the server, " +
 						"another owner's True and image's True by the guest, no-document call denied True, no leak True; " +
-						"after the hand-off KMS refused E's own program the env key True and the disk key True, and another sandbox's program E's env key True"} {
+						"after the hand-off KMS refused E's own program the env key True and the disk key True (explicit deny True), " +
+						"and another sandbox's program E's env key True (explicit deny True)"} {
 					if !strings.Contains(string(out), w) {
 						t.Errorf("the verdict lacks %q\n%s", w, out)
 					}
@@ -1797,10 +1827,10 @@ func TestM2SandboxdKMSStepVerdict(t *testing.T) {
 			if c.fault == "" && len(canaries) < 3 {
 				t.Errorf("the guests opened %d sealed envs, want 3 or more", len(canaries))
 			}
-			// No link, admin token, wrapped key or sealed env value in the
-			// output or results.
+			// No link, admin token, wrapped key, sealed env value or KMS
+			// refusal message in the output or results.
 			results, _ := os.ReadFile(filepath.Join(work, "results.jsonl"))
-			for _, secret := range append(append([]string{"standin-link", pat}, stand.keys...), canaries...) {
+			for _, secret := range append(append([]string{"standin-link", pat, kmsDenyWords}, stand.keys...), canaries...) {
 				if secret == "" {
 					continue
 				}

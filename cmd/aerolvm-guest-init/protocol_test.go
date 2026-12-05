@@ -1446,10 +1446,30 @@ func TestHandoffOrder(t *testing.T) {
 	}
 	// A document made after the hand-off lists PCR20 at the value
 	// pkg/confidential names, and KMS refuses it.
-	if got := g.answer("ATTEST 01"); !strings.HasPrefix(got, "DOC ") || f.handoff[len(f.handoff)-1] != "document with PCR20 run" {
+	got := g.answer("ATTEST 01")
+	if !strings.HasPrefix(got, "DOC ") || f.handoff[len(f.handoff)-1] != "document with PCR20 run" {
 		t.Fatalf("ATTEST after the hand-off = %q, steps %v", got, f.handoff)
 	}
 	if hex.EncodeToString(handoffValue(handoffRun)) != confidential.HandoffAfterHex() {
 		t.Fatal("the init's hand-off value is not pkg/confidential's")
+	}
+	// The sandbox's own program asks the NSM for a document with a key of
+	// its own, as the init's DISK did, to send KMS.
+	answer, err := f.nsm(attestationRequest(nil, []byte("the program's own key")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, err := nsmAnswer(answer, "Attestation")
+	doc, _ := fields["document"].([]byte)
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("the NSM gave the program no document: %v", err)
+	}
+	pcrs, err := docPCRs(doc)
+	if err != nil || hex.EncodeToString(pcrs[handoffPCR]) != confidential.HandoffAfterHex() {
+		t.Fatalf("the document after the hand-off lists PCR20 %x (%v), want %s", pcrs[handoffPCR], err, confidential.HandoffAfterHex())
+	}
+	rec := map[string]any{"AttestationDocument": base64.StdEncoding.EncodeToString(doc)}
+	if why := keyPolicyRefuses(rec); !strings.HasPrefix(why, "with an explicit deny") {
+		t.Fatalf("the key policy on the document after the hand-off: %q, want the hand-off's explicit deny", why)
 	}
 }

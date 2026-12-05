@@ -89,9 +89,12 @@ Checks, each recorded:
      E's disk key, as E's init did before the program started. PCR20 must
      be the hand-off's value and locked (so the program's documents list
      it), STS must give it the role, and KMS must refuse both
-     (AccessDeniedException): both key policies deny a document that
-     lists PCR20. Then sandbox Y, another sealed sandbox, runs
-     the probe with E's box's one-time key and no disk key: refused too.
+     (AccessDeniedException) with an explicit deny: both key policies
+     deny a document that lists PCR20, so a Deny must have fired, not just
+     no Allow matched. The step reads that from KMS's message and keeps
+     only the yes or no, never the message. Then sandbox Y, another sealed
+     sandbox, runs the probe with E's box's one-time key and no disk key:
+     refused too, the same way.
      Y is deleted. Last, a leak check: neither canary is in any file under
      the logs (sandboxd's and journald's), sandboxd's and the jailer's
      data folders, /tmp, /var/tmp or /run (SPB_LEAK_PATHS). The step
@@ -826,12 +829,22 @@ def denied(c):
     return isinstance(c, dict) and c.get("ok") is False and c.get("code") == "AccessDeniedException"
 
 
+def explicit_deny(c):
+    """denied, and KMS's message says a Deny fired ("... with an explicit
+    deny in a resource-based policy"), not that no Allow matched ("...
+    because no resource-based policy allows ..."). The kit's role has no
+    Deny, so the key policy's did. Only this yes or no is kept: the
+    message names the role and the key."""
+    return denied(c) and "with an explicit deny" in str(c.get("error") or "").lower()
+
+
 def after_handoff(sid, job, disk):
     """The probe run in sid's own program (part h), and its checks: it ran
     there; its documents list PCR20 at the hand-off's value, locked, and
     one more extend was refused; STS gave it the role, so KMS saw its calls; and
     KMS refused each (the env key, and the disk key when disk) with
-    AccessDeniedException."""
+    AccessDeniedException and an explicit deny (explicit_deny: every one
+    of them)."""
     st, js, _ = call("GET", "/v1/sandboxes/" + sid)
     ip = (js or {}).get("container_ip") if st == 200 and isinstance(js, dict) else ""
     sent = bool(ip) and push_probe(ip, job)
@@ -840,8 +853,11 @@ def after_handoff(sid, job, disk):
          "pcr20_after": str(res.get("pcr20") or "").lower() == handoff_after(),
          "pcr20_locked": res.get("pcr20_locked") is True and res.get("pcr20_extend_refused") is True,
          "role": (res.get("sts") or {}).get("ok") is True, "env_denied": denied(res.get("derive"))}
+    calls = [res.get("derive")]
     if disk:
         r["disk_denied"] = denied(res.get("decrypt"))
+        calls.append(res.get("decrypt"))
+    r["explicit_deny"] = all(explicit_deny(c) for c in calls)
     checks = list(r.values())
     # The codes (never a message, which names the role and keys) say what
     # KMS or STS answered.
@@ -997,8 +1013,9 @@ def sealed_env(body, digest, agent, env, say):
     # The hand-off: E's own program, now running, asks KMS for what E's
     # init asked before it started (the env key on E's box, E's disk key),
     # with E's own role and token; then another sandbox's program asks for
-    # E's env key. KMS must refuse each: their documents list PCR20, and
-    # both key policies deny a document that lists PCR20.
+    # E's env key. KMS must refuse each with an explicit deny: their
+    # documents list PCR20, and both key policies deny a document that
+    # lists PCR20.
     epk = box_public_key(box)
     if r["back_after_start"] and epk and wrapped_of(m):
         r["own_probe"] = after_handoff(sid, {"ran_in": sid, "region": env.get("REGION", ""), "env_key_arn": env["ENV_KEY_ARN"],
@@ -1031,14 +1048,14 @@ def sealed_env(body, digest, agent, env, say):
         "stopped, manifest keeps the box %s; started again, the env is back %s; refused with no token: a swapped box (by the server) %s, "
         "no box (by the server) %s, another owner's box (by the guest) %s, another image's box (by the guest) %s; serves after %s; "
         "no-document call denied %s; canaries in %d files %s; after the hand-off: E's own program refused the env key %s and "
-        "the disk key %s (PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s), Y %s's program refused E's env key %s "
-        "(PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s)"
+        "the disk key %s (explicit deny %s, PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s), Y %s's program "
+        "refused E's env key %s (explicit deny %s, PCR20 the hand-off's value %s, locked %s, role taken %s; codes %s)"
         % (sid, r["create_ms"], r["pcr16_env"], r["released"], r["reaches_program"], r["manifest_keeps_box"], r["back_after_start"],
            (r.get("swapped") or {}).get("ok"), (r.get("dropped") or {}).get("ok"), (r.get("other_owner") or {}).get("ok"),
            (r.get("other_image") or {}).get("ok"), r.get("serves_after_refusals"), r["no_document_denied"], len(found), found[:5],
-           r["own_probe"].get("env_denied"), r["own_probe"].get("disk_denied"), r["own_probe"].get("pcr20_after"),
-           r["own_probe"].get("pcr20_locked"), r["own_probe"].get("role"), r["own_probe"].get("codes"),
-           r["other_probe"].get("id"), r["other_probe"].get("env_denied"), r["other_probe"].get("pcr20_after"),
+           r["own_probe"].get("env_denied"), r["own_probe"].get("disk_denied"), r["own_probe"].get("explicit_deny"),
+           r["own_probe"].get("pcr20_after"), r["own_probe"].get("pcr20_locked"), r["own_probe"].get("role"), r["own_probe"].get("codes"),
+           r["other_probe"].get("id"), r["other_probe"].get("env_denied"), r["other_probe"].get("explicit_deny"), r["other_probe"].get("pcr20_after"),
            r["other_probe"].get("pcr20_locked"), r["other_probe"].get("role"), r["other_probe"].get("codes")))
     return r
 
@@ -1199,7 +1216,8 @@ def verdict(r):
                       "P's own program measured and served %s, another program refused its token %s; "
                       "sealed env: reaches the program %s, back after stop/start %s, swapped %s and dropped %s refused by the server, "
                       "another owner's %s and image's %s by the guest, no-document call denied %s, no leak %s; "
-                      "after the hand-off KMS refused E's own program the env key %s and the disk key %s, and another sandbox's program E's env key %s; "
+                      "after the hand-off KMS refused E's own program the env key %s and the disk key %s (explicit deny %s), "
+                      "and another sandbox's program E's env key %s (explicit deny %s); "
                       "unknown agent refused %s; open profile refused by KMS (the PCR17 Deny) %s; cleanup %s; sandboxd stopped %s; left: %s processes, "
                       "%s TAPs%s"
                       % (r.get("key_arn"), (r.get("pcr19") or "")[:24], r.get("pcr19_is_the_policys"), parts["publish"],
@@ -1211,7 +1229,8 @@ def verdict(r):
                          (se.get("dropped") or {}).get("ok"), (se.get("other_owner") or {}).get("ok"), (se.get("other_image") or {}).get("ok"),
                          se.get("no_document_denied"), se.get("no_leak"),
                          (se.get("own_probe") or {}).get("env_denied"), (se.get("own_probe") or {}).get("disk_denied"),
-                         (se.get("other_probe") or {}).get("env_denied"),
+                         (se.get("own_probe") or {}).get("explicit_deny"),
+                         (se.get("other_probe") or {}).get("env_denied"), (se.get("other_probe") or {}).get("explicit_deny"),
                          parts["wrong_agent"], parts["open_profile"], parts["cleanup"],
                          (stop or {}).get("stopped", "n/a"), left.get("firecracker_processes"), left.get("sandbox_taps"),
                          ("; " + errors[:300]) if errors else ""))
