@@ -294,7 +294,7 @@ PCR19 is the disk key's value: it names the disk key, the role, the region and y
 
 Give the workers the env key in two settings: `SB_CONFIDENTIAL_ENV_KEY_ARN`, its full ARN, and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, its public key in base64 (the DER that KMS `GetPublicKey` returns). Set both on every server and ingress node too, with the same values. `GET /v1/confidential` tells a client which key to seal to, and the node that gets the call answers it from its own settings: the call is never forwarded. With the Helm chart, put both in `worker.extraEnv`: like every `SB_CONFIDENTIAL_*` setting there, they reach the servers and gateways as well.
 
-Every worker that uses the same disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`) must use the same env key. AerolVM does not yet check the env key when it picks a worker for a create or a move, and a worker with another env key refuses a sandbox with a sealed env (`409 confidential_unavailable`). So while you change the env key, creates and moves of sandboxes with a sealed env can fail, until every worker has the new key.
+Give every worker that uses the same disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`) the same env key. Each worker reports a fingerprint of its env key, never the key itself. A sandbox with a sealed env is created on, or moved to, only a worker whose env key is the one its sealed env was sealed to. A worker on an older AerolVM release reports no fingerprint, so it never gets such a sandbox. While you change the env key, a create sealed to a key no worker has yet is refused with `409 confidential_unavailable`, and a move waits until a worker has the key.
 
 ## Step 3: create the sandbox
 
@@ -586,9 +586,9 @@ A move needs all of these. Without them, the sandbox stays on its worker and sto
 - Servers [sign tokens](/sandbox-tokens/), and the sandbox has a record (see [In a cluster](#in-a-cluster)).
 - Another worker runs confidential guests with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`, and the same AerolVM release. Another release has another PCR0, which your key policy may not name.
 - The sandbox has no external storage mounted.
-- For a sandbox with a sealed env: the other worker uses the same `SB_CONFIDENTIAL_ENV_KEY_ARN`. The decommission does not check this yet. It can pick a worker with another env key on every pass; that worker refuses the sandbox each time, and the sandbox stops at the deadline, even when a worker with its env key has room.
+- For a sandbox with a sealed env: the other worker has the env key the sandbox's env was sealed to. Until one does, each pass says `not moved: no worker opens its sealed env key` and looks again.
 
-The decommission only picks a new worker whose key and issuer match the old worker's. Workers report a fingerprint of the two, never the key itself. A worker with another key, no key, or an older AerolVM release (which reports none) is never picked. Until a matching worker is there, the sandbox keeps running on its old worker, and each pass checks again.
+The decommission only picks a new worker whose key and issuer match the old worker's, and, for a sandbox with a sealed env, whose env key opens it. Workers report a fingerprint of each key, never the key itself. A worker with another key, no key, or an older AerolVM release (which reports none) is never picked. Until a matching worker is there, the sandbox keeps running on its old worker, and each pass checks again.
 
 If the new worker still refuses the disk, the sandbox boots again on its old worker at once. The decommission tries to move it again 5 minutes later.
 
@@ -621,6 +621,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 | A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes` | The create has `confidential`, but no node that takes sandboxes runs confidential guests now. `confidentialInfo()` shows `available: false`. If no node offers `firecracker-nitro` at all, the message starts with `runtime "firecracker-nitro" is not offered here` and lists the runtimes that are. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes with the "open" profile` | No node runs the profile you asked for. `confidentialInfo()` lists the profiles you can ask for. |
+| 409 `... confidential_unavailable: no node opens env sealed to the env key this sealed env names` | Some workers open a sealed env, but none with the env key your sealed env was sealed to: the env key is changing, or the workers have different ones. Seal it again to the key `GET /v1/confidential` names. |
 | 400 `invalid confidential create: ...` | The create has `confidential` with another runtime, a template, an image not named by its digest, or a profile other than `sealed` or `open`. |
 | 409 `confidential_refused: ... env would reach the guest through the host in the clear` | The create has `confidential` and plain `env`. Leave `env` out. |
 | The SDK fails with `this server does not support confidential sandboxes` | The server is too old to know `confidential`, so the SDK sent nothing. If the message names a sandbox, the create reached an older server and came back as an ordinary sandbox; the message says whether the SDK deleted it. Upgrade `sandboxd`. See [Ask for a confidential node](#ask-for-a-confidential-node). |
