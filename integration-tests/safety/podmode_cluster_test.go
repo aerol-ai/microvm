@@ -4,8 +4,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // podmode-cluster.sh's verdicts, from its own functions around stubs: what
@@ -165,35 +168,193 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 }
 
 // A cut-off worker seen as not serving passes on to the "not swept" check.
-// One still Serving is NOT PROVEN on EKS (twice: the cut, and the sweep it
-// could not test), with the policies in force, and failed stays 0; on kind
-// it is a FAIL, and the sweep check a SKIP.
+// One still Serving is a FAIL, and the sweep check a SKIP: on kind, and on
+// EKS when the cut was its ClusterNetworkPolicy, which does cut it off. Only
+// an EKS cluster without that resource, where the cut could only be a
+// NetworkPolicy, is NOT PROVEN (twice: the cut, and the sweep it could not
+// test), with the policies in force, and failed stays 0.
 func TestPodmodeClusterCutVerdict(t *testing.T) {
-	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 eks="$STUB_EKS"`, []string{"cut_verdict"},
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 eks="$STUB_EKS" cut_by="$STUB_CUT"`, []string{"cut_verdict"},
 		`cut_verdict "$STUB_SEEN" 196 "aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];" "1 of 60 reads of its state worked"; echo "rc=$? failed=$failed"`)
 	for _, c := range []struct {
-		name, eks, seen string
-		want            []string
+		name, eks, cut, seen string
+		notProven            bool
+		want                 []string
 	}{
-		{"seen cut off", "1", "Suspect", []string{"PASS the cut-off worker aerolvm-general-zlpf2 is seen as not serving (Suspect), 196 s after the cut", "rc=0 failed=0"}},
-		{"EKS kept it", "1", "Serving", []string{
-			"NOT PROVEN the cut-off worker aerolvm-general-zlpf2 is seen as not serving: on EKS it was Serving at every read that worked (1 of 60 reads of its state worked), over 196 s after the deny-all policy (aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];)",
+		{"seen cut off", "1", "ClusterNetworkPolicy", "Suspect", false, []string{"PASS the cut-off worker aerolvm-general-zlpf2 is seen as not serving (Suspect), 196 s after the cut", "rc=0 failed=0"}},
+		{"EKS, no cluster policy, kept it", "1", "NetworkPolicy", "Serving", true, []string{
+			"NOT PROVEN the cut-off worker aerolvm-general-zlpf2 is seen as not serving: on EKS it was Serving at every read that worked (1 of 60 reads of its state worked), over 196 s after the deny-all policy (aerolvm-worker-ingress [Ingress]; podcluster-partition [Ingress,Egress];): this cluster has no ClusterNetworkPolicy",
 			"NOT PROVEN 90 s cut off: its sandbox pod is still there: the worker was never seen cut off", "rc=1 failed=0"}},
-		{"kind kept it", "0", "Serving", []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy:",
+		{"EKS, cluster policy, kept it", "1", "ClusterNetworkPolicy", "Serving", false, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy:",
 			"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off", "rc=1 failed=1"}},
-		{"no state read", "1", "", []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: no state read", "rc=1 failed=1"}},
+		{"kind kept it", "0", "NetworkPolicy", "Serving", false, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: Serving; 1 of 60 reads of its state worked; policy:",
+			"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off", "rc=1 failed=1"}},
+		{"no state read", "1", "ClusterNetworkPolicy", "", false, []string{"FAIL the cut-off worker aerolvm-general-zlpf2 is seen as not serving, 196 s after the cut: no state read", "rc=1 failed=1"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := runPodmodeHarness(t, script, "STUB_EKS="+c.eks, "STUB_SEEN="+c.seen)
+			got := runPodmodeHarness(t, script, "STUB_EKS="+c.eks, "STUB_CUT="+c.cut, "STUB_SEEN="+c.seen)
 			for _, w := range c.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("lacks %q:\n%s", w, got)
 				}
 			}
-			if c.name != "EKS kept it" && strings.Contains(got, "NOT PROVEN") {
-				t.Errorf("NOT PROVEN off EKS or with a state seen:\n%s", got)
+			if !c.notProven && strings.Contains(got, "NOT PROVEN") {
+				t.Errorf("NOT PROVEN where the cut could be made, or with a state seen:\n%s", got)
 			}
 		})
+	}
+}
+
+// cutOnHarness runs cut_on and then cut_off_end around a k that records
+// each call (and what apply was given), finds EKS's ClusterNetworkPolicy
+// resource when STUB_CRD is set, and fails apply with STUB_APPLY_ERR.
+func cutOnHarness(t *testing.T) string {
+	return podmodeHarness(t, `pw=aerolvm-general-zlpf2 wns=aerolvm-workers partition=podcluster-partition eks="$STUB_EKS" cut_by="" cut_err=""
+k() {
+  echo "k $*" >> "$OUT/calls"
+  case "$*" in
+    "get crd clusternetworkpolicies.networking.k8s.aws") [ -n "${STUB_CRD:-}" ] ;;
+    *"apply -f -") cat > "$OUT/applied"; if [ -n "${STUB_APPLY_ERR:-}" ]; then echo "$STUB_APPLY_ERR" >&2; return 1; fi ;;
+  esac
+}`, []string{"cut_on", "cut_off_end"},
+		`cut_on; echo "rc=$? by=$cut_by err=$cut_err"; cut_off_end`)
+}
+
+// On kind, and on an EKS cluster without the ClusterNetworkPolicy
+// resource, the cut is the deny-all NetworkPolicy on the worker's pod. On
+// EKS with it, the cut is one ClusterNetworkPolicy: Admin tier, a Deny
+// rule each way, from and to every pod and (out) every address, on the
+// worker's pod alone; no NetworkPolicy. The end removes what was made. A
+// policy that is not made says why, masked, and leaves nothing to remove.
+func TestPodmodeClusterCutOn(t *testing.T) {
+	needTools(t, "python3")
+	script := cutOnHarness(t)
+	for _, c := range []struct {
+		name, eks, crd, applyErr string
+		by                       string
+		calls                    []string
+	}{
+		{"kind", "0", "", "", "NetworkPolicy", []string{"k -n aerolvm-workers apply -f -", "k -n aerolvm-workers delete networkpolicy podcluster-partition --ignore-not-found"}},
+		{"EKS without ClusterNetworkPolicy", "1", "", "", "NetworkPolicy", []string{"k get crd clusternetworkpolicies.networking.k8s.aws", "k -n aerolvm-workers apply -f -", "k -n aerolvm-workers delete networkpolicy podcluster-partition --ignore-not-found"}},
+		{"EKS with ClusterNetworkPolicy", "1", "1", "", "ClusterNetworkPolicy", []string{"k get crd clusternetworkpolicies.networking.k8s.aws", "k apply -f -", "k delete clusternetworkpolicy podcluster-partition --ignore-not-found"}},
+		{"EKS, apply refused", "1", "1", `Error from server (Forbidden): user "arn:aws:sts::123456789012:assumed-role/x" cannot create`, "", []string{"k get crd clusternetworkpolicies.networking.k8s.aws", "k apply -f -"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_EKS="+c.eks, "STUB_CRD="+c.crd, "STUB_APPLY_ERR="+c.applyErr)
+			wantRC := "rc=0 by=" + c.by + " err="
+			if c.applyErr != "" {
+				wantRC = "rc=1 by= err=Error from server (Forbidden)"
+			}
+			if !strings.Contains(got, wantRC) {
+				t.Errorf("want %q:\n%s", wantRC, got)
+			}
+			if strings.Contains(got, "123456789012") {
+				t.Errorf("the account id is not masked:\n%s", got)
+			}
+			calls := strings.Split(strings.TrimSpace(readLog(t, filepath.Join(dir, "calls"))), "\n")
+			if strings.Join(calls, "\n") != strings.Join(c.calls, "\n") {
+				t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(c.calls, "\n"))
+			}
+			var doc map[string]any
+			if err := yaml.Unmarshal([]byte(readLog(t, filepath.Join(dir, "applied"))), &doc); err != nil {
+				t.Fatalf("what was applied is not YAML: %v", err)
+			}
+			if c.by == "NetworkPolicy" {
+				checkCutNetworkPolicy(t, doc)
+			} else {
+				checkCutClusterPolicy(t, doc)
+			}
+		})
+	}
+}
+
+func checkCutNetworkPolicy(t *testing.T, doc map[string]any) {
+	t.Helper()
+	want := map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata":   map[string]any{"name": "podcluster-partition", "namespace": "aerolvm-workers"},
+		"spec": map[string]any{
+			"podSelector": map[string]any{"matchLabels": map[string]any{"aerolvm.io/node": "aerolvm-general-zlpf2"}},
+			"policyTypes": []any{"Ingress", "Egress"},
+		},
+	}
+	if !reflect.DeepEqual(doc, want) {
+		t.Errorf("the NetworkPolicy:\n%#v\nwant:\n%#v", doc, want)
+	}
+}
+
+// checkCutClusterPolicy holds the ClusterNetworkPolicy to the shape EKS's
+// CRD takes (aws/amazon-network-policy-controller-k8s,
+// api/v1alpha1/clusternetworkpolicy_types.go): a peer names exactly one of
+// namespaces, pods or networks; an empty namespace selector means every
+// namespace.
+func checkCutClusterPolicy(t *testing.T, doc map[string]any) {
+	t.Helper()
+	all := map[string]any{"namespaces": map[string]any{"matchLabels": map[string]any{}}}
+	want := map[string]any{
+		"apiVersion": "networking.k8s.aws/v1alpha1",
+		"kind":       "ClusterNetworkPolicy",
+		"metadata":   map[string]any{"name": "podcluster-partition"},
+		"spec": map[string]any{
+			"tier":     "Admin",
+			"priority": 0,
+			"subject": map[string]any{"pods": map[string]any{
+				"namespaceSelector": map[string]any{"matchLabels": map[string]any{"kubernetes.io/metadata.name": "aerolvm-workers"}},
+				"podSelector":       map[string]any{"matchLabels": map[string]any{"aerolvm.io/node": "aerolvm-general-zlpf2"}},
+			}},
+			"ingress": []any{map[string]any{"name": "cut-off", "action": "Deny", "from": []any{all}}},
+			"egress": []any{map[string]any{"name": "cut-off", "action": "Deny", "to": []any{all,
+				map[string]any{"networks": []any{"0.0.0.0/0"}}}}},
+		},
+	}
+	if !reflect.DeepEqual(doc, want) {
+		t.Errorf("the ClusterNetworkPolicy:\n%#v\nwant:\n%#v", doc, want)
+	}
+}
+
+// The clean-up on exit removes the cut: the NetworkPolicy always, and on
+// EKS the ClusterNetworkPolicy too, whether or not cut_on got to record it
+// (a run stopped between the apply and cut_by would otherwise leave the
+// worker cut off, and it would read as lost).
+func TestPodmodeClusterCleanupEndsTheCut(t *testing.T) {
+	script := podmodeHarness(t, `wns=aerolvm-workers partition=podcluster-partition eks="$STUB_EKS" cut_by="" pf="" auth="" made=()
+k() { echo "k $*" >> "$OUT/calls"; }`, []string{"cleanup"}, `cleanup`)
+	for _, c := range []struct {
+		eks  string
+		want []string
+	}{
+		{"0", []string{"k -n aerolvm-workers delete networkpolicy podcluster-partition --ignore-not-found"}},
+		{"1", []string{"k -n aerolvm-workers delete networkpolicy podcluster-partition --ignore-not-found", "k delete clusternetworkpolicy podcluster-partition --ignore-not-found"}},
+	} {
+		t.Run("eks="+c.eks, func(t *testing.T) {
+			dir := t.TempDir()
+			runPodmodeHarness(t, script, "OUT="+dir, "STUB_EKS="+c.eks)
+			if got := strings.TrimSpace(readLog(t, filepath.Join(dir, "calls"))); got != strings.Join(c.want, "\n") {
+				t.Errorf("calls:\n%s\nwant:\n%s", got, strings.Join(c.want, "\n"))
+			}
+		})
+	}
+}
+
+// cut_mates names the other pods of the worker namespace on the cut
+// worker's node with its name before the last "-": EKS's agent applies a
+// policy to all of them. Another pool's worker, or one on another node, is
+// not named; a failed read names nothing.
+func TestPodmodeClusterCutMates(t *testing.T) {
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 wns=aerolvm-workers
+k() {
+  case "$*" in
+    *"get pod aerolvm-general-zlpf2 "*) [ -z "${STUB_ERR:-}" ] && printf ip-10-0-1-5 ;;
+    *"get pods --field-selector spec.nodeName=ip-10-0-1-5 "*) printf '%s\n' aerolvm-general-zlpf2 aerolvm-general-qafyx aerolvm-gpu-abcde aerolvm-generalx-zzzzz ;;
+  esac
+}`, []string{"cut_mates"}, `echo "mates=[$(cut_mates)]"`)
+	if got := runPodmodeHarness(t, script); !strings.Contains(got, "mates=[aerolvm-general-qafyx]") {
+		t.Errorf("want only aerolvm-general-qafyx:\n%s", got)
+	}
+	if got := runPodmodeHarness(t, script, "STUB_ERR=1"); !strings.Contains(got, "mates=[]") {
+		t.Errorf("a failed read named a pod:\n%s", got)
 	}
 }
 
@@ -589,16 +750,23 @@ run() {
 // and BSD cut does not, and $(...) drops either.
 func TestPodmodeClusterPoliciesInForce(t *testing.T) {
 	needTools(t, "python3")
-	script := podmodeHarness(t, `wns=aerolvm-workers
-k() { if [ -n "$STUB_ERR" ]; then echo "$STUB_ERR" >&2; return 1; fi; printf '%s' 'aerolvm-worker-ingress ["Ingress"];  podcluster-partition ["Ingress","Egress"]; '; }`,
+	script := podmodeHarness(t, `wns=aerolvm-workers partition=podcluster-partition cut_by="${STUB_CUT:-}"
+k() {
+  if [ -n "$STUB_ERR" ]; then echo "$STUB_ERR" >&2; return 1; fi
+  case "$1" in
+    get) printf '%s' 'podcluster-partition Admin in:Deny out:Deny; ' ;;
+    *) printf '%s' 'aerolvm-worker-ingress ["Ingress"];  podcluster-partition ["Ingress","Egress"]; ' ;;
+  esac
+}`,
 		[]string{"policies_in_force"}, `echo "$(policies_in_force || true)"`)
-	for _, c := range []struct{ name, err, want string }{
-		{"read back", "", `aerolvm-worker-ingress ["Ingress"]; podcluster-partition ["Ingress","Egress"]; ` + "\n"},
-		{"forbidden", `Error from server (Forbidden): networkpolicies is forbidden: User "arn:aws:sts::111122223333:assumed-role/itest/x" cannot list`,
+	for _, c := range []struct{ name, cut, err, want string }{
+		{"read back", "NetworkPolicy", "", `aerolvm-worker-ingress ["Ingress"]; podcluster-partition ["Ingress","Egress"]; ` + "\n"},
+		{"the cluster policy first", "ClusterNetworkPolicy", "", `podcluster-partition Admin in:Deny out:Deny; aerolvm-worker-ingress ["Ingress"]; podcluster-partition ["Ingress","Egress"]; ` + "\n"},
+		{"forbidden", "NetworkPolicy", `Error from server (Forbidden): networkpolicies is forbidden: User "arn:aws:sts::111122223333:assumed-role/itest/x" cannot list`,
 			`Error from server (Forbidden): networkpolicies is forbidden: User "arn:aws:sts::<account>:assumed-role/itest/x" cannot list` + "\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := runPodmodeHarness(t, script, "STUB_ERR="+c.err); got != c.want {
+			if got := runPodmodeHarness(t, script, "STUB_CUT="+c.cut, "STUB_ERR="+c.err); got != c.want {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
 		})
