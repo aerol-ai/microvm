@@ -816,3 +816,19 @@ func TestEnvFileInheritedAcrossExec(t *testing.T) {
 		t.Fatalf("child: %v\n%s", err, out)
 	}
 }
+
+// memfd_create's own refusals reach envFile as errors: a name with a NUL,
+// flags the kernel does not know, and an architecture whose call number
+// the init does not carry.
+func TestMemfdCreateRefuses(t *testing.T) {
+	if _, err := memfdCreate("a\x00b", mfdAllowSealing); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("a name with a NUL: %v", err)
+	}
+	if _, err := memfdCreate("aerolvm-test", 1<<30); !errors.Is(err, syscall.EINVAL) {
+		t.Fatalf("unknown flags: %v", err)
+	}
+	swap(t, &nrMemfdCreate, 0)
+	if _, err := memfdCreate("aerolvm-test", mfdAllowSealing); !errors.Is(err, syscall.ENOSYS) {
+		t.Fatalf("no call number: %v", err)
+	}
+}

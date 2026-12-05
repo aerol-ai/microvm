@@ -108,6 +108,10 @@ func TestTakeSealedEnvRefuses(t *testing.T) {
 	}
 	prev := openSealedEnvFD
 	t.Cleanup(func() { openSealedEnvFD = prev })
+	// The real opener refuses a number that names no file at all.
+	if f, err := openSealedEnvFD(-1); f != nil || err == nil || !strings.Contains(err.Error(), "not an open file") {
+		t.Fatalf("openSealedEnvFD(-1) = %v, %v", f, err)
+	}
 	openSealedEnvFD = func(int) (*os.File, error) { return nil, errors.New("not an open file") }
 	if err := takeSealedEnv(initEnv("9"), func(string) error { return nil }, &sandboxenv.Store{}); err == nil || !strings.Contains(err.Error(), "not an open file") {
 		t.Fatalf("takeSealedEnv = %v", err)

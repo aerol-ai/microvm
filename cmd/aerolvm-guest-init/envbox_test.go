@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io/fs"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,7 +103,7 @@ func TestCheckEnvJSONAgreesWithEnvbox(t *testing.T) {
 	for _, plain := range []string{
 		`{"K":"v"}`, `{"K":"v","L":""}`, ` {"K" : "v"} `, `{}`, `[]`, `{"K":1}`, `{"K":"v","K":"v"}`, `{"K":"v"}x`,
 		`{"K":"v"}{}`, `{"SB_X":"v"}`, `{"aerolvm_x":"v"}`, `{"A=B":"v"}`, `{"":"v"}`, `{"K":"\u0000"}`, "{\"K\":\"\xff\"}",
-		`{"K":"v"`, `{"K"}`, `{"K":null}`, `{"K":{"a":"b"}}`, `"K"`,
+		`{"K":"v"`, `{"K"}`, `{"K":null}`, `{"K":{"a":"b"}}`, `"K"`, `{1:"v"}`, `{,}`,
 	} {
 		_, want := envbox.ParseEnv([]byte(plain))
 		if got := checkEnvJSON([]byte(plain)); (got == nil) != (want == nil) {
@@ -296,6 +297,13 @@ func TestBuildDiskSealedEnvRefuses(t *testing.T) {
 		}, "not the env key"},
 		{"a box sealed to another env key", other.sealFor(t, env, func(h *envbox.Header) { h.KeyARN = k.arn }), nil,
 			"does not open with KMS's secret"},
+		{"KMS's answer does not open", k.sealFor(t, env, nil), func(aws *fakeAWS) {
+			// The disk key's call goes as usual; the env's answer names
+			// the env key but holds no CMS the guest's key opens.
+			aws.odd["kms"] = []func(http.ResponseWriter){nil, func(w http.ResponseWriter) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"KeyId": k.arn, "KeyAgreementAlgorithm": "ECDH", "CiphertextForRecipient": []byte{0, 0, 0}})
+			}}
+		}, "the sealed env: KMS's answer: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, cfg, b, sealed, aws := sealedEnvGuest(t, k, tc.box, "")
@@ -391,6 +399,35 @@ func TestOpenEnvBoxRefusesAShortSecret(t *testing.T) {
 
 // otherEncoding rewrites box's one-time key with a NULL after the curve
 // OID: the same P-256 key, in an encoding x509.ParsePKIXPublicKey takes.
+// What the vectors do not reach: a header cut off inside a length, and
+// one whose image is not a digest. The KMS step refuses a box it cannot
+// read before it asks KMS anything (its session here has no client).
+func TestParseEnvHeaderRefusesMore(t *testing.T) {
+	k := newTestEnvKey(t)
+	good := k.sealFor(t, map[string]string{"K": "v"}, nil)
+	h, err := envbox.ParseHeader(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest := good[len(h.Encode()):]
+	h.Image = "registry.example/app:latest"
+	for _, c := range []struct {
+		name string
+		box  []byte
+		want string
+	}{
+		{"cut inside a length", []byte(envboxVersion + "\x00\x00"), "the sealed env's header is cut short"},
+		{"an image that is not a digest", append(h.Encode(), rest...), "the sealed env's image is not a sha256 digest"},
+	} {
+		if _, _, err := parseEnvHeader(c.box); err == nil || err.Error() != c.want {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+	if z, err := (&kmsSession{}).sealedEnv([]byte("not a box"), nil); err == nil || z != nil || !strings.Contains(err.Error(), "not an "+envboxVersion+" box") {
+		t.Fatalf("sealedEnv = %v, %v", z, err)
+	}
+}
+
 func otherEncoding(t *testing.T, box []byte) []byte {
 	t.Helper()
 	h, _, err := parseEnvHeader(box)

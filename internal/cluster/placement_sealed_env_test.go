@@ -182,3 +182,61 @@ func TestRecreationTargetNeedsSealedEnv(t *testing.T) {
 		})
 	}
 }
+
+// A sealed-env KMS sandbox's disk move keeps the sealed-env rule in the
+// pick that only says why it does not move (otherKMSKeyTakes, #1608):
+// that pick runs the same scan, so a worker of another KMS key counts only
+// if it opens a sealed env. With one that does not, nothing could take the
+// sandbox, key or no key, and the move fails as any other with no target;
+// with one that does, the pass says only workers with another key could.
+// A worker with the source's key that opens a sealed env is the move's
+// target. Another env key is not in the fingerprint: such a target is
+// picked, and refuses the disk when the manifest arrives (the driver's
+// moveManifestRefusal, TODOS.md).
+func TestSealedEnvMoveTargetsOpenASealedEnv(t *testing.T) {
+	source := sealedEnvWorker("src", "sealed", true)
+	source.Capacity.ConfidentialKMS = testKMSA
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
+		Confidential: &models.ConfidentialRequest{Profile: "sealed", SealedEnv: envBox},
+		Identity:     &models.IdentityRequest{AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}
+	p := Placement{SandboxID: "sb-env", OwnerNodeID: "src", Confidential: true, Spec: spec}
+	if !placementMovesDisk(p) {
+		t.Fatal("the sandbox does not move by its disk")
+	}
+	for _, tc := range []struct {
+		name      string
+		kms       string
+		sealedEnv bool
+		target    string // "" for none
+		otherKeys bool
+	}{
+		{"another key, no sealed env", testKMSB, false, "", false},
+		{"another key, a sealed env", testKMSB, true, "", true},
+		{"the source's key, no sealed env", testKMSA, false, "", false},
+		{"the source's key, a sealed env", testKMSA, true, "worker", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := sealedEnvWorker("worker", "sealed", tc.sealedEnv)
+			worker.Capacity.ConfidentialKMS = tc.kms
+			index := newGossipMemberIndex()
+			index.upsert(source)
+			index.upsert(worker)
+			c := &Cluster{nodeID: "leader", fsm: newPlacementFSM(), gossip: &gossipNode{memberIndex: index},
+				logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			restores := func(m Member) bool { return snapshotTargetFits(p, source, m) == "" }
+			target, err := c.selectRecreationTargetWhere(p, "", restores, source.NodeID)
+			if tc.target == "" {
+				if !errors.Is(err, ErrNoReassignTarget) {
+					t.Fatalf("target %+v, %v; want none", target, err)
+				}
+			} else if err != nil || target.NodeID != tc.target {
+				t.Fatalf("target %+v, %v; want %s", target, err, tc.target)
+			}
+			if tc.target == "" {
+				if got := c.otherKMSKeyTakes(p, source, ""); got != tc.otherKeys {
+					t.Fatalf("only workers with another key could take it: %v, want %v", got, tc.otherKeys)
+				}
+			}
+		})
+	}
+}

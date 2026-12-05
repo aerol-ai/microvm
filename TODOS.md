@@ -1017,14 +1017,18 @@ the skip.
   `internal/cluster/snapshot_move.go`, #1604). The env key is not part
   of that check. A sandbox with a sealed env can be moved to a worker
   with the same disk key but another env key
-  (`SB_CONFIDENTIAL_ENV_KEY_ARN`), or none.
-- **Why it is safe today:** the start on that worker fails closed. Its
+  (`SB_CONFIDENTIAL_ENV_KEY_ARN`). A worker that opens no sealed env is
+  never a target: the move's scan keeps `NeedsSealedEnv`, and so does
+  #1608's "only workers with another KMS key" check
+  (`TestSealedEnvMoveTargetsOpenASealedEnv`).
+- **Why it is safe today:** the import on that worker fails closed. Its
   driver refuses a box sealed to another env key (`checkSealedEnv` in
-  `internal/runtime/firecracker/nitro_guest.go`, 409
-  `confidential_unavailable`) before the VM boots. Nothing is opened. The
+  `internal/runtime/firecracker/nitro_guest.go`, through
+  `moveManifestRefusal`, 409 `confidential_unavailable`) when the
+  manifest arrives, before the disk comes over. Nothing is opened. The
   cost is the loop #1604 fixed for the disk key: the release stops the
   sandbox, the target refuses it, and the source starts it again, each
-  pass until the deadline.
+  pass until the deadline, said as "failed (retrying)".
 - **Fix:** report an env-key fingerprint next to `ConfidentialKMS` (only
   on a node where `confidential.OpensSealedEnv` holds), and make
   `snapshotTargetFits` refuse a move of a sandbox whose record has a

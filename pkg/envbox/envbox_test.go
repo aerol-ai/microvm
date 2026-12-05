@@ -420,6 +420,7 @@ func TestParseEnv(t *testing.T) {
 		{"not JSON", `K=v`, "not one JSON object"},
 		{"cut short", `{"K":"v"`, "not one JSON object"},
 		{"a name with no value", `{"K"}`, "not one JSON object"},
+		{"a number for a name", `{1:"v"}`, "not one JSON object"},
 		{"an object value", `{"K":{}}`, "not one JSON object"},
 		{"a bool value", `{"K":true}`, "not one JSON object"},
 		{"a second object", `{"K":"v"}{"L":"w"}`, "not one JSON object"},

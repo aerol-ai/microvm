@@ -204,6 +204,14 @@ func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 			}
 		})
 	}
+	// The key check reads the header itself as well, so a box whose header
+	// cannot be read is refused there too, as invalid, not as a key that
+	// does not match.
+	kmsSvc, _, _ := newKMSHarness(t)
+	sealedEnvNode(kmsSvc, spki)
+	if err := kmsSvc.checkSealedEnvKey([]byte("not a box")); !errors.Is(err, models.ErrInvalidConfidential) || !strings.Contains(err.Error(), "confidential.sealed_env: ") {
+		t.Fatalf("an unreadable box = %v", err)
+	}
 	// No KMS: such a node opens no sealed env, whatever its env key.
 	svc, _ := newConfidentialFieldHarness(t, confidential.ProfileSealed)
 	sealedEnvNode(svc, spki)

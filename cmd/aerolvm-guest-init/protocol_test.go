@@ -282,11 +282,14 @@ type fakeSystem struct {
 	mounted    string
 	switchErr  error
 	switched   bool
-	execErr    error
-	execd      []string
-	execEnv    []string
-	execDir    string
-	execBody   []byte // the bytes of the file exec ran
+	// onSwitch runs when the root switches, to look at what the init
+	// still holds then.
+	onSwitch func()
+	execErr  error
+	execd    []string
+	execEnv  []string
+	execDir  string
+	execBody []byte // the bytes of the file exec ran
 	// execHandoff and execHandoffLocked are PCR20 and its lock when exec
 	// ran.
 	execHandoff       []byte
@@ -505,6 +508,9 @@ func (f *fakeSystem) mountRoot(device string) error {
 func (f *fakeSystem) switchRoot() error {
 	f.handoff = append(f.handoff, "switch root")
 	f.switched = true
+	if f.onSwitch != nil {
+		f.onSwitch()
+	}
 	return f.switchErr
 }
 
@@ -1305,7 +1311,10 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = start(f, a, cfg, []byte(`{"K":"v"}`))
+			env := []byte(`{"K":"v"}`)
+			envAtSwitch := ""
+			f.onSwitch = func() { envAtSwitch = string(env) }
+			err = start(f, a, cfg, env)
 			if c.err != "" {
 				if err == nil || !strings.HasPrefix(err.Error(), c.err) || f.execd != nil || f.switched || f.envFiled != nil {
 					t.Fatalf("start = %v, exec %v, switched %v, env file %q; want %q, and no root switch, env or agent",
@@ -1321,6 +1330,11 @@ func TestStartHandsOffBeforeTheAgent(t *testing.T) {
 			// root switch, then the agent.
 			if got := strings.Join(f.handoff, ", "); got != "extend "+handoffRun+", lock, env file, switch root, exec" {
 				t.Fatalf("steps: %s", got)
+			}
+			// The opened env is in the memfd; the init's own copy is
+			// wiped before the switch.
+			if string(f.envFiled) != `{"K":"v"}` || envAtSwitch != string(make([]byte, len(env))) {
+				t.Fatalf("memfd %q, the init's env at the switch %q: want it in the memfd and wiped", f.envFiled, envAtSwitch)
 			}
 		})
 	}
