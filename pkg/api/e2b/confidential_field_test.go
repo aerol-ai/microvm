@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
-	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/runtimetest"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -43,12 +43,6 @@ func TestTranslateCreateNeverSetsConfidential(t *testing.T) {
 	}
 }
 
-// confidentialFirecracker is a Firecracker driver on a confidential Nitro
-// node: the create refuses before it calls any of its other methods.
-type confidentialFirecracker struct{ runtime.Runtime }
-
-func (confidentialFirecracker) Confidential() bool { return true }
-
 // TestCreatePlainEnvOnConfidentialNode: an E2B create with envVars on a
 // node whose sandboxes are confidential gets 409 in E2B's error shape
 // ({"code": 409, "message"}), names no value, and makes nothing. The E2B
@@ -57,7 +51,7 @@ func TestCreatePlainEnvOnConfidentialNode(t *testing.T) {
 	const canary = "bank-canary-e2b"
 	svc, st, handler := newE2BHandlerTestEnvWithRuntime(t, newFakeE2BRuntime(),
 		config.Config{PublicHost: "sandbox.test", ToolboxPort: 2280, Runtime: models.RuntimeFirecrackerNitro, EnableFirecracker: true})
-	svc.SetFirecrackerRuntime(confidentialFirecracker{})
+	svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
 
 	body := `{"templateID":"base","envVars":{"TOKEN":"` + canary + `"}}`
 	rr := httptest.NewRecorder()

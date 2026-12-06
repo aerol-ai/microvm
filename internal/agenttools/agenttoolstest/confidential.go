@@ -4,7 +4,9 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/x509"
+	"errors"
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/confidential"
@@ -96,4 +98,44 @@ func (s *Server) confidentialRowLocked(req *models.ConfidentialRequest) *models.
 		row.SealedEnv, row.EnvDigest = true, envbox.Digest(req.SealedEnv)
 	}
 	return row
+}
+
+// checkConfidentialLocked is sandboxd's check of a create's confidential
+// field (service checkConfidentialCreate): first the rules every node
+// shares (models.NormalizeConfidentialCreate: 400 for another runtime, an
+// image not named by its digest or an unknown profile; 409
+// confidential_refused for plain env), then, with the Confidential knob
+// set, what the fake's nodes can take. With the knob nil a create that
+// passes the shared rules is taken, so tests that do not care need no
+// setup.
+func (s *Server) checkConfidentialLocked(req *models.CreateSandboxRequest) error {
+	if err := models.NormalizeConfidentialCreate(req); err != nil || req.Confidential == nil || s.Confidential == nil {
+		return err
+	}
+	info, profile := s.Confidential, req.Confidential.Profile
+	if fits := len(info.Profiles) > 0 && (profile == "" || slices.Contains(info.Profiles, profile)); !fits {
+		return models.ConfidentialUnavailableError(profile, len(info.Profiles) > 0)
+	}
+	if !req.SealedEnvPlacement() {
+		return nil
+	}
+	switch {
+	case info.EnvKey == nil:
+		return models.SealedEnvUnavailableError()
+	case req.SealedEnvKeyARN() != info.EnvKey.KeyARN:
+		return models.SealedEnvKeyUnavailableError()
+	}
+	return models.CheckSealedEnvOwner(req, info.Owner)
+}
+
+// confidentialRefusal is the status and body sandboxd answers a refused
+// confidential create with (apihttp's classification).
+func confidentialRefusal(err error) (int, models.ErrorResponse) {
+	switch {
+	case errors.Is(err, models.ErrConfidentialRefused):
+		return http.StatusConflict, models.ErrorResponse{Code: models.ErrorCodeConfidentialRefused, Error: err.Error()}
+	case errors.Is(err, models.ErrConfidentialUnavailable):
+		return http.StatusConflict, models.ErrorResponse{Code: models.ErrorCodeConfidentialUnavailable, Error: err.Error()}
+	}
+	return http.StatusBadRequest, models.ErrorResponse{Error: err.Error()}
 }

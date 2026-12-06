@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -40,6 +41,10 @@ type CreateSpec struct {
 	Confidential *Confidential
 }
 
+// SealsEnv reports whether the create has env to seal: a confidential
+// create with env.
+func (s CreateSpec) SealsEnv() bool { return s.Confidential != nil && len(s.Env) > 0 }
+
 // Confidential is a confidential create's settings.
 type Confidential struct {
 	// Profile is the guest profile the sandbox must run: "sealed" (the
@@ -75,6 +80,11 @@ type CreateResult struct {
 	// name that already existed, or a 409 that resolved to the same name,
 	// reports false.
 	Created bool
+	// SealedEnvNotApplied is true when the create had env to seal
+	// (CreateSpec.SealsEnv) and landed on a sandbox that already existed:
+	// that sandbox keeps the env it was made with, and this env was not
+	// sent. Front ends say so, so the caller does not think it took.
+	SealedEnvNotApplied bool
 }
 
 // GetOrCreate returns the caller's sandbox called spec.Name, creating it if
@@ -89,6 +99,10 @@ type CreateResult struct {
 //	        ├─ 201 ──────────────► {created:true}
 //	        ├─ 409 ─► GET ?name= ─► the caller's sandbox   (names are unique per owner, D4)
 //	        └─ lost reply ─► SDK retries the same POST ─► 201, or 409 as above
+//
+// A confidential create with env looks the name up first and seals only
+// on a miss (prepareConfidential); a hit, here or after a 409, keeps the
+// env it was made with (CreateResult.SealedEnvNotApplied).
 //
 // A plain create retried after a lost reply would make a duplicate; keying
 // every create by name is what makes the retry land on the same row. A
@@ -108,8 +122,26 @@ func (t *Tools) GetOrCreate(ctx context.Context, spec CreateSpec) (CreateResult,
 	}
 
 	opts := t.createOptions(name, spec)
-	if err := t.prepareConfidential(ctx, &opts, spec); err != nil {
+	if err := t.prepareConfidential(&opts, spec); err != nil {
 		return CreateResult{}, err
+	}
+	if spec.SealsEnv() {
+		// Look the name up before sealing. Sealing asks the server for its
+		// env key, and the answer can change (a key rotation, no node that
+		// opens a sealed env for now). A re-run for a sandbox that exists
+		// must still return it, so only a miss seals. The SDK's
+		// GetOrCreate below looks again, which covers a create that lands
+		// in between.
+		existing, err := t.client.GetByName(ctx, name)
+		switch {
+		case err == nil:
+			return t.reuse(existing, spec)
+		case !errors.Is(err, microvm.ErrNotFound):
+			return CreateResult{}, Classify(err)
+		}
+		if err := t.client.SealEnv(ctx, &opts, t.envKey, spec.Env); err != nil {
+			return CreateResult{}, Classify(err)
+		}
 	}
 	// The lookup, create and 409-then-lookup flow lives in the SDK
 	// (Client.GetOrCreate, plan S4), so the CLI, MCP and SDK callers share
@@ -120,12 +152,18 @@ func (t *Tools) GetOrCreate(ctx context.Context, spec CreateSpec) (CreateResult,
 		return CreateResult{}, Classify(err)
 	}
 	if !created {
-		if err := CheckExistingConfidential(sb, spec); err != nil {
-			return CreateResult{}, err
-		}
-		t.warnIfDifferent(sb, spec)
+		return t.reuse(sb, spec)
 	}
-	return CreateResult{Sandbox: sb, Created: created}, nil
+	return CreateResult{Sandbox: sb, Created: true}, nil
+}
+
+// reuse is GetOrCreate's answer for a name that already exists.
+func (t *Tools) reuse(sb *microvm.Sandbox, spec CreateSpec) (CreateResult, error) {
+	if err := CheckExistingConfidential(sb, spec); err != nil {
+		return CreateResult{}, err
+	}
+	t.warnIfDifferent(sb, spec)
+	return CreateResult{Sandbox: sb, SealedEnvNotApplied: spec.SealsEnv()}, nil
 }
 
 // EnvKeyFileVar names the file with the env key's public half when no
@@ -133,17 +171,19 @@ func (t *Tools) GetOrCreate(ctx context.Context, spec CreateSpec) (CreateResult,
 // it at start, never from a request (Config.EnvKey).
 const EnvKeyFileVar = "AEROLVM_ENV_KEY_FILE"
 
-// prepareConfidential fills in a confidential create's field and seals its
-// env, before anything is sent. The env leaves this process only sealed:
-// to the env key on the user's machine, or not at all.
+// prepareConfidential fills in a confidential create's field and makes the
+// refusals that need nothing from the server, before anything is sent.
+// The env leaves this process only sealed (GetOrCreate seals it, after a
+// name lookup misses), to the env key on the user's machine, or not at all.
 //
 //	confidential? ─no─► ordinary create (env as plain env)
 //	   │ yes: profile known? ─no─► invalid_argument
 //	   ├─ no env ─────────────────► create with the field
 //	   ├─ ServerSide ─────────────► confidential_refused (use an SDK or the local CLI)
 //	   ├─ no env key ─────────────► invalid_argument (set AEROLVM_ENV_KEY_FILE)
-//	   └─ SealEnv (refuses a key the server does not name) ─► create with the box
-func (t *Tools) prepareConfidential(ctx context.Context, opts *sdktypes.CreateSandboxOptions, spec CreateSpec) error {
+//	   └─ GetOrCreate: name exists? ─yes─► reuse (env not applied)
+//	        └─ no: SealEnv (refuses a key the server does not name) ─► create with the box
+func (t *Tools) prepareConfidential(opts *sdktypes.CreateSandboxOptions, spec CreateSpec) error {
 	if spec.Confidential == nil {
 		return nil
 	}
@@ -168,9 +208,6 @@ func (t *Tools) prepareConfidential(ctx context.Context, opts *sdktypes.CreateSa
 			Message: "a confidential sandbox's env is sealed on this machine to your env key, and no env key is set",
 			Hint:    "set " + EnvKeyFileVar + " or --env-key-file to a file with the env key's public half (aws kms get-public-key --query PublicKey --output text); a tool call cannot set it",
 		}
-	}
-	if err := t.client.SealEnv(ctx, opts, t.envKey, spec.Env); err != nil {
-		return Classify(err)
 	}
 	return nil
 }

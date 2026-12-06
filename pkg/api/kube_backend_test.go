@@ -16,7 +16,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/kubeapi"
-	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/runtimetest"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/clustercreate"
@@ -203,12 +203,6 @@ func TestKubeBackendSpecs(t *testing.T) {
 	}
 }
 
-// confidentialFirecracker is a Firecracker driver on a confidential Nitro
-// node: the create refuses before it calls any of its other methods.
-type confidentialFirecracker struct{ runtime.Runtime }
-
-func (confidentialFirecracker) Confidential() bool { return true }
-
 // TestKubeBackendConfidentialNodeRefusesPlainEnv: an agent-sandbox create
 // with env on a node whose sandboxes are confidential gets the API's 409
 // confidential_refused as a Kubernetes Conflict, names no value, and
@@ -224,7 +218,7 @@ func TestKubeBackendConfidentialNodeRefusesPlainEnv(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	cfg := config.Config{Runtime: models.RuntimeFirecrackerNitro, EnableFirecracker: true}
 	svc := service.New(cfg, logger, st, nil, nil, nil, nil, nil, nil)
-	svc.SetFirecrackerRuntime(confidentialFirecracker{})
+	svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
 	b := NewServer(logger, svc, nil, nil, cfg, "pat-token", nil).KubeBackend()
 	_, err = b.Create(kubeCtx(), "team:a", models.CreateSandboxRequest{Name: "web", Image: "python:3.12", Env: map[string]string{"TOKEN": canary}}, "kubeapi/a/web")
 	var se *kubeapi.StatusError

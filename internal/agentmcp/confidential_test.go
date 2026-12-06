@@ -2,6 +2,7 @@ package agentmcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"strings"
@@ -63,6 +64,16 @@ func TestSandboxCreateConfidential(t *testing.T) {
 			t.Fatalf("the guest opened %d names: %v", len(opened), err)
 		}
 	})
+	if r.data["env_not_applied"] != nil {
+		t.Fatalf("a create that made the sandbox says its env was not applied: %+v", r.data)
+	}
+
+	// Again: the sandbox exists, so this env goes nowhere, and the result
+	// says so in words, not only by created: false.
+	r = e.call("sandbox_create", map[string]any{"name": "vault", "image": mcpDigestImage, "confidential": "sealed", "env": map[string]any{"API_TOKEN": "other-" + mcpCanary}})
+	if note, _ := r.data["env_not_applied"].(string); r.isError || r.data["created"] != false || !strings.Contains(note, "not applied") || strings.Contains(r.text, mcpCanary) {
+		t.Fatalf("re-create = %+v", r)
+	}
 
 	// The same server without a key: refused, with the way to set one.
 	keyless := connectWithEnvKey(t, fake, nil, Options{})
@@ -79,33 +90,15 @@ func TestSandboxCreateConfidential(t *testing.T) {
 // sandbox but never name the key its env is sealed to (owner decision 17:
 // a server that could choose the key could read the env).
 func TestSandboxCreateSchemaTakesNoKey(t *testing.T) {
-	e := newEnv(t, Options{})
-	res, err := e.client.ListTools(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
+	props := createInputProps(t, newEnv(t, Options{}))
+	if p, ok := props["confidential"]; !ok || len(p.Enum) != len(agenttools.ConfidentialProfiles) {
+		t.Fatalf("sandbox_create's confidential = %+v, want the profile enum", p)
 	}
-	for _, tool := range res.Tools {
-		if tool.Name != "sandbox_create" {
-			continue
+	for name := range props {
+		if strings.Contains(name, "key") {
+			t.Fatalf("sandbox_create takes %q: the key must come from the user's settings", name)
 		}
-		raw, _ := json.Marshal(tool.InputSchema)
-		var schema struct {
-			Properties map[string]json.RawMessage `json:"properties"`
-		}
-		if err := json.Unmarshal(raw, &schema); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := schema.Properties["confidential"]; !ok {
-			t.Fatalf("sandbox_create has no confidential: %s", raw)
-		}
-		for name := range schema.Properties {
-			if strings.Contains(name, "key") {
-				t.Fatalf("sandbox_create takes %q: the key must come from the user's settings", name)
-			}
-		}
-		return
 	}
-	t.Fatal("no sandbox_create tool")
 }
 
 // TestRemoteServerRefusesConfidentialEnv: a server built for the remote
@@ -166,22 +159,35 @@ func TestCreateCapChecksExistingConfidential(t *testing.T) {
 	e.fake.AddSandbox(models.Sandbox{Name: "plain"})
 	e.fake.AddSandbox(models.Sandbox{Name: "vault", Runtime: models.RuntimeFirecrackerNitro,
 		Confidential: &models.SandboxConfidential{Profile: "sealed"}})
+	e.fake.AddSandbox(models.Sandbox{Name: "vault-env", Runtime: models.RuntimeFirecrackerNitro,
+		Confidential: &models.SandboxConfidential{Profile: "sealed", SealedEnv: true, EnvDigest: "sha256:" + strings.Repeat("a", 64)}})
 	for _, tc := range []struct {
 		name, sandbox, profile, want string
+		env                          bool
 	}{
-		{"ordinary sandbox", "plain", "sealed", "is not confidential"},
-		{"other profile", "vault", "open", `runs the "sealed" profile, not "open"`},
-		{"same profile", "vault", "sealed", ""},
-		{"ordinary ask", "plain", "", ""},
+		{name: "ordinary sandbox", sandbox: "plain", profile: "sealed", want: "is not confidential"},
+		{name: "other profile", sandbox: "vault", profile: "open", want: `runs the "sealed" profile, not "open"`},
+		{name: "no sealed env", sandbox: "vault", profile: "sealed", env: true, want: "has no sealed env"},
+		{name: "same profile", sandbox: "vault", profile: "sealed"},
+		{name: "same profile with env", sandbox: "vault-env", profile: "sealed", env: true},
+		{name: "ordinary ask", sandbox: "plain"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := map[string]any{"name": tc.sandbox}
 			if tc.profile != "" {
 				args["confidential"] = tc.profile
 			}
+			if tc.env {
+				args["env"] = map[string]any{"API_TOKEN": mcpCanary}
+			}
 			r := e.call("sandbox_create", args)
+			if strings.Contains(r.text, mcpCanary) {
+				t.Fatalf("the result holds the env value: %s", r.text)
+			}
 			if tc.want == "" {
-				if r.isError || r.data["created"] != false {
+				// The env of a call that created nothing went nowhere,
+				// and the result says so.
+				if note, _ := r.data["env_not_applied"].(string); r.isError || r.data["created"] != false || (note != "") != tc.env {
 					t.Fatalf("existing %s at the cap = %+v", tc.sandbox, r)
 				}
 				return
@@ -191,4 +197,106 @@ func TestCreateCapChecksExistingConfidential(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSandboxCreateArgsCannotPickTheKey: whatever the model passes, the
+// env is sealed to the key the server started with, never to one a call
+// names. The fake plays a taken-over server that names its own env key,
+// so the SDK refuses every seal (owner decision 17), unless an argument
+// could swap in that same key. Each free-text argument sandbox_create
+// takes (whatever its name, including ones added later) is set in turn to
+// that key, and no call may seal or send a create.
+func TestSandboxCreateArgsCannotPickTheKey(t *testing.T) {
+	user, taken := agenttoolstest.NewEnvKey(t), agenttoolstest.NewEnvKey(t)
+	fake := agenttoolstest.New(t)
+	fake.Confidential = taken.Info("team:a")
+	e := connectWithEnvKey(t, fake, user.PublicKey, Options{})
+	takenKey := base64.StdEncoding.EncodeToString(taken.PublicKey)
+
+	base := func(name string) map[string]any {
+		return map[string]any{"name": name, "image": mcpDigestImage, "confidential": "sealed", "env": map[string]any{"API_TOKEN": mcpCanary}}
+	}
+	if r := e.call("sandbox_create", base("vault")); !r.isError || !strings.Contains(r.text, "is not the key passed") {
+		t.Fatalf("a server naming another key = %+v, want the SDK's refusal", r)
+	}
+	tried := 0
+	for prop, schema := range createInputProps(t, e) {
+		if _, set := base("")[prop]; set || schema.Enum != nil {
+			continue
+		}
+		var v any
+		switch {
+		case schema.has("string"):
+			v = takenKey
+		case schema.has("array"):
+			v = []any{takenKey}
+		case schema.has("object"):
+			v = map[string]any{"key": takenKey, "env_key": takenKey, "recipient": takenKey}
+		default:
+			continue
+		}
+		args := base("vault-" + strings.ReplaceAll(prop, "_", "-"))
+		args[prop] = v
+		if r := e.call("sandbox_create", args); !r.isError {
+			t.Fatalf("with %s set to another key the create went through: %+v", prop, r)
+		}
+		tried++
+	}
+	if tried == 0 {
+		t.Fatal("sandbox_create has no free-text argument to try")
+	}
+	if n := createPosts(fake); n != 0 {
+		t.Fatalf("posted %d creates sealed to a key the user did not set", n)
+	}
+}
+
+// propSchema is the part of an input property's JSON Schema the key test
+// reads: its type (one, or a list such as ["null", "array"]) and enum.
+type propSchema struct {
+	Type any   `json:"type"`
+	Enum []any `json:"enum"`
+}
+
+func (p propSchema) has(typ string) bool {
+	switch v := p.Type.(type) {
+	case string:
+		return v == typ
+	case []any:
+		for _, x := range v {
+			if x == typ {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// createInputProps lists sandbox_create's input properties as the client
+// sees them.
+func createInputProps(t *testing.T, e *env) map[string]propSchema {
+	t.Helper()
+	res, err := e.client.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name != "sandbox_create" {
+			continue
+		}
+		raw, _ := json.Marshal(tool.InputSchema)
+		var schema struct {
+			Properties map[string]propSchema `json:"properties"`
+		}
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatal(err)
+		}
+		return schema.Properties
+	}
+	t.Fatal("no sandbox_create tool")
+	return nil
+}
+
+func createPosts(fake *agenttoolstest.Server) (n int) {
+	fake.Observe(func(s *agenttoolstest.Server) { n = s.CreatePosts })
+	return n
 }

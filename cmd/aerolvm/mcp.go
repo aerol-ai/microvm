@@ -82,9 +82,16 @@ func runMCP(ctx context.Context, a *app, args []string) int {
 	// Read once, at start, from the user's settings: no tool call can name
 	// or swap the key a confidential env is sealed to. Without one the
 	// server still runs; a confidential create with env says how to set it.
+	// A bad --env-key-file stops the server: the user asked for that file.
+	// A bad AEROLVM_ENV_KEY_FILE only warns: a shell can carry it into
+	// every agent host's config, and most sessions never seal anything
+	// (create does the same: it reads the key only for a sealed env).
 	envKey, err := a.envKey(*envKeyFile)
 	if err != nil {
-		return a.fail(c, err, exitError)
+		if strings.TrimSpace(*envKeyFile) != "" {
+			return a.fail(c, err, exitError)
+		}
+		a.note("aerolvm mcp: warning: %s; running without an env key, so a confidential create with env is refused", agenttools.Classify(err).Message)
 	}
 	conn, err := a.resolve(ctx, c)
 	if err != nil {

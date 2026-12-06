@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
-	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/runtimetest"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -47,12 +47,6 @@ func TestTranslateCreateNeverSetsConfidential(t *testing.T) {
 	}
 }
 
-// confidentialFirecracker is a Firecracker driver on a confidential Nitro
-// node: the create refuses before it calls any of its other methods.
-type confidentialFirecracker struct{ runtime.Runtime }
-
-func (confidentialFirecracker) Confidential() bool { return true }
-
 // facadeCanary stands in for a secret: a refusal must never name it.
 const facadeCanary = "bank-canary-daytona"
 
@@ -68,7 +62,7 @@ func TestCreatePlainEnvOnConfidentialNode(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	svc := service.New(config.Config{Runtime: models.RuntimeFirecrackerNitro, EnableFirecracker: true}, logger, st, nil, nil, nil, nil, nil, nil)
-	svc.SetFirecrackerRuntime(confidentialFirecracker{})
+	svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
 	mux := http.NewServeMux()
 	RegisterRoutes(mux, Deps{Service: svc, Logger: logger, Auth: func(next http.Handler) http.Handler { return next }})
 

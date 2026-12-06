@@ -52,9 +52,11 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 		case conf.on && slices.Contains(agenttools.ConfidentialProfiles, pos[0]):
 			// --confidential is a bool flag, so a space ends it.
 			return a.usageError(c, "create", "unexpected argument %q (write --confidential=%s)", pos[0], pos[0])
-		case sealed.count > 0:
-			// It may be a value meant for --sealed-env ("--sealed-env K v").
-			return a.usageError(c, "create", "unexpected argument, not shown since it may be a --sealed-env value (use --name for the name, and K=V or K for --sealed-env)")
+		case conf.on || sealed.count > 0 || strings.Contains(pos[0], "="):
+			// It may be a secret: a value meant for --sealed-env
+			// ("--sealed-env K v"), or K=V typed without its flag.
+			// Pointed to by position only.
+			return a.usageError(c, "create", "unexpected argument (the first one that is not a flag; not shown, since it may hold a secret): use --name for the name, and --sealed-env K or K=V for env")
 		}
 		return a.usageError(c, "create", "unexpected argument %q (use --name)", pos[0])
 	}
@@ -104,8 +106,17 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	if err != nil {
 		return a.fail(c, err, exitError)
 	}
+	if res.SealedEnvNotApplied {
+		// Said in both output modes: created=false alone is easy to read
+		// as "the env took".
+		a.note("aerolvm: warning: --sealed-env was not applied: sandbox %s already existed and keeps the env it was made with (destroy it and create it again to change its env)", res.Sandbox.Name)
+	}
 	if c.json {
-		a.printJSON(withFields(res.Sandbox.Sandbox, map[string]any{"created": res.Created}))
+		fields := map[string]any{"created": res.Created}
+		if spec.SealsEnv() {
+			fields["sealed_env_applied"] = !res.SealedEnvNotApplied
+		}
+		a.printJSON(withFields(res.Sandbox.Sandbox, fields))
 		return exitOK
 	}
 	what, detail := "sandbox", ""
@@ -130,6 +141,8 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 // confidential_refused there); sealing needs the confidential field.
 func (a *app) checkConfidentialFlags(c *commonFlags, conf confidentialFlag, sealed *sealedEnv, env kvList) (int, bool) {
 	switch {
+	case conf.problem != "":
+		return a.usageError(c, "create", "%s", conf.problem), true
 	case sealed.problem != "":
 		return a.usageError(c, "create", "%s", sealed.problem), true
 	case len(sealed.vars) > 0 && !conf.on:

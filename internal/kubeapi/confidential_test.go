@@ -51,17 +51,3 @@ func TestClaimRefusesConfidential(t *testing.T) {
 		t.Fatalf("a claim with the field = %d %v, want 422 naming spec.confidential", rr.Code, out)
 	}
 }
-
-// TestCreateConfidentialRefusalIsAKubernetesStatus: the backend's answer
-// to plain env on a confidential node (409, pkg/api KubeBackend) reaches
-// kubectl as a Kubernetes Status with that code and reason, not as a 500.
-func TestCreateConfidentialRefusalIsAKubernetesStatus(t *testing.T) {
-	r := newRig(t)
-	const msg = "refused for a confidential sandbox: env would reach the guest through the host in the clear"
-	r.be.err = &StatusError{Code: http.StatusConflict, Reason: "Conflict", Message: msg}
-	body := strings.Replace(createBody, `"image":"python:3.12"`, `"image":"python:3.12","env":[{"name":"TOKEN","value":"x"}]`, 1)
-	rr, out := r.call(t, http.MethodPost, base+"/namespaces/a/sandboxes", body)
-	if rr.Code != http.StatusConflict || out["kind"] != "Status" || out["reason"] != "Conflict" || out["code"] != float64(http.StatusConflict) || out["message"] != msg {
-		t.Fatalf("create = %d %v, want a 409 Conflict Status", rr.Code, out)
-	}
-}

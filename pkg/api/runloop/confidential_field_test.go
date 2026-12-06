@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
-	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/runtimetest"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -39,12 +39,6 @@ func TestCreateDevboxNeverSetsConfidential(t *testing.T) {
 	}
 }
 
-// confidentialFirecracker is a Firecracker driver on a confidential Nitro
-// node: the create refuses before it calls any of its other methods.
-type confidentialFirecracker struct{ runtime.Runtime }
-
-func (confidentialFirecracker) Confidential() bool { return true }
-
 // TestCreateDevboxPlainEnvOnConfidentialNode: a Runloop create with env
 // on a node whose sandboxes are confidential gets 409 in Runloop's error
 // shape ({"message"}, with x-should-retry: false so the SDK does not
@@ -53,7 +47,7 @@ func (confidentialFirecracker) Confidential() bool { return true }
 func TestCreateDevboxPlainEnvOnConfidentialNode(t *testing.T) {
 	const canary = "bank-canary-runloop"
 	env := newTestEnvWithConfig(t, func(cfg *config.Config) { cfg.Runtime, cfg.EnableFirecracker = models.RuntimeFirecrackerNitro, true })
-	env.svc.SetFirecrackerRuntime(confidentialFirecracker{})
+	env.svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
 	rr := env.do(t, http.MethodPost, "", map[string]any{"environment_variables": map[string]string{"TOKEN": canary}}, nil)
 	var got map[string]any
 	_ = json.Unmarshal(rr.Body.Bytes(), &got)

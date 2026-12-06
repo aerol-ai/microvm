@@ -91,7 +91,7 @@ func TestCreateSealedEnv(t *testing.T) {
 			}
 			if tc.json {
 				var got map[string]any
-				if err := json.Unmarshal([]byte(h.stdout.String()), &got); err != nil || got["created"] != true || got["confidential"] == nil {
+				if err := json.Unmarshal([]byte(h.stdout.String()), &got); err != nil || got["created"] != true || got["confidential"] == nil || got["sealed_env_applied"] != true {
 					t.Fatalf("json = %s (%v)", h.stdout.String(), err)
 				}
 				return
@@ -151,8 +151,11 @@ func TestCreateConfidentialRefusals(t *testing.T) {
 		{"value where a name belongs", []string{"--confidential", "--sealed-env", "A=1", "--sealed-env", cliCanary}, true, exitUsage, "--sealed-env #2 names a variable that is empty or not set"},
 		{"no key", []string{"--confidential", "--sealed-env", "API_TOKEN"}, false, exitUsage, "needs your env key's public half"},
 		{"profile after a space", []string{"--confidential", "sealed"}, true, exitUsage, "write --confidential=sealed"},
-		{"value after a space", []string{"--confidential", "--sealed-env", "API_TOKEN", cliCanary}, true, exitUsage, "unexpected argument, not shown"},
-		{"unknown profile", []string{"--confidential=secret"}, true, exitUsage, "want sealed or open"},
+		{"value after a space", []string{"--confidential", "--sealed-env", "API_TOKEN", cliCanary}, true, exitUsage, "the first one that is not a flag; not shown"},
+		{"unknown profile", []string{"--confidential=secret"}, true, exitUsage, "--confidential takes sealed or open"},
+		{"a secret as the profile", []string{"--confidential=API_TOKEN=" + cliCanary}, true, exitUsage, "the value given is not shown"},
+		{"K=V without its flag", []string{"--confidential", "API_TOKEN=" + cliCanary}, true, exitUsage, "the first one that is not a flag; not shown"},
+		{"K=V without its flag, ordinary create", []string{"API_TOKEN=" + cliCanary}, true, exitUsage, "the first one that is not a flag; not shown"},
 		{"missing key file", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", filepath.Join(dir, "nope")}, false, exitError, "--env-key-file: open"},
 		{"empty key file", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", empty}, false, exitError, "is empty"},
 		{"huge key file", []string{"--confidential", "--sealed-env", "API_TOKEN", "--env-key-file", big}, false, exitError, "too large to be a public key"},
@@ -217,8 +220,16 @@ func TestConfidentialFlagValues(t *testing.T) {
 		{"open", "open", true},
 	} {
 		var f confidentialFlag
-		if err := f.Set(tc.set); err != nil || f.String() != tc.want || f.on != tc.on || (f.spec() != nil) != tc.on {
+		if err := f.Set(tc.set); err != nil || f.String() != tc.want || f.on != tc.on || (f.spec() != nil) != tc.on || f.problem != "" {
 			t.Fatalf("Set(%q) = %q on=%v (%v)", tc.set, f.String(), f.on, err)
+		}
+	}
+	// A bad value is no error the flag package would quote: it is kept,
+	// unnamed, for after the parse.
+	for _, bad := range []string{"secret", "API_TOKEN=" + cliCanary, ""} {
+		var f confidentialFlag
+		if err := f.Set(bad); err != nil || !f.on || f.problem == "" || strings.Contains(f.problem, cliCanary) || strings.Contains(f.String(), cliCanary) {
+			t.Fatalf("Set(bad) = %v, on=%v, problem %q", err, f.on, f.problem)
 		}
 	}
 	s := &sealedEnv{getenv: func(string) string { return cliCanary }}
@@ -269,4 +280,80 @@ func TestMCPSealsWithStartupKey(t *testing.T) {
 	if code := h.run("mcp", "config", "claude-code", "--env-key-file", keyFile); code != exitOK || !strings.Contains(h.stdout.String(), "--env-key-file "+keyFile) {
 		t.Fatalf("mcp config = %d %q", code, h.stdout.String())
 	}
+}
+
+// TestCreateSealedEnvNotApplied: --sealed-env for a name that already
+// exists goes nowhere (that sandbox keeps the env it was made with), and
+// the CLI says so plainly in both output modes, not only by "using
+// existing".
+func TestCreateSealedEnvNotApplied(t *testing.T) {
+	h, _, keyFile := confidentialHarness(t)
+	h.env["API_TOKEN"] = cliCanary
+	h.env[agenttools.EnvKeyFileVar] = keyFile
+	args := []string{"create", "--name", "vault", "--image", cliDigestImage, "--confidential", "--sealed-env", "API_TOKEN"}
+	if code := h.run(args...); code != exitOK || strings.Contains(h.stderr.String(), "not applied") {
+		t.Fatalf("first create = %d %q", code, h.stderr.String())
+	}
+	for _, asJSON := range []bool{false, true} {
+		run := args
+		if asJSON {
+			run = append(append([]string{}, args...), "--json")
+		}
+		code := h.run(run...)
+		out := h.stdout.String() + h.stderr.String()
+		if code != exitOK || !strings.Contains(h.stderr.String(), "--sealed-env was not applied: sandbox vault already existed") || strings.Contains(out, cliCanary) {
+			t.Fatalf("re-create (json %v) = %d %q", asJSON, code, out)
+		}
+		if asJSON {
+			var got map[string]any
+			if err := json.Unmarshal([]byte(h.stdout.String()), &got); err != nil || got["created"] != false || got["sealed_env_applied"] != false {
+				t.Fatalf("json = %s (%v)", h.stdout.String(), err)
+			}
+		}
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != 1 {
+			t.Fatalf("posted %d creates, want 1", s.CreatePosts)
+		}
+	})
+}
+
+// TestMCPEnvKeyFileVarOnlyWarns: a bad AEROLVM_ENV_KEY_FILE does not stop
+// `aerolvm mcp` (a shell can carry it into every agent host's config): it
+// warns, without the file's contents, and runs without a key, so a
+// confidential create with env is refused and every other tool works. A
+// bad --env-key-file, which the user gave on purpose, stops it
+// (TestMCPSealsWithStartupKey).
+func TestMCPEnvKeyFileVarOnlyWarns(t *testing.T) {
+	h, _, _ := confidentialHarness(t)
+	notAKey := filepath.Join(t.TempDir(), "not-a-key")
+	if err := os.WriteFile(notAKey, []byte(strings.Repeat(cliCanary, maxEnvKeyFile)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(t.TempDir(), "missing"), notAKey} {
+		h.env[agenttools.EnvKeyFileVar] = path
+		h.stderr.Reset()
+		rpc, done := runMCPInProcess(t, h)
+		rpc.send(mcpHandshake[0])
+		rpc.waitFor(1)
+		rpc.send(mcpHandshake[1])
+		rpc.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"name":"vault","image":%q,"confidential":"sealed","env":{"API_TOKEN":%q}}}}`, cliDigestImage, cliCanary))
+		raw, _ := json.Marshal(rpc.waitFor(2))
+		if !strings.Contains(string(raw), "no env key is set") || strings.Contains(string(raw), cliCanary) {
+			t.Fatalf("sandbox_create without a key = %s", raw)
+		}
+		_ = rpc.in.Close()
+		if code := waitExit(t, done); code != exitOK {
+			t.Fatalf("exit = %d %q", code, h.stderr.String())
+		}
+		if errOut := h.stderr.String(); !strings.Contains(errOut, "aerolvm mcp: warning: "+agenttools.EnvKeyFileVar) ||
+			!strings.Contains(errOut, "running without an env key") || strings.Contains(errOut, cliCanary) {
+			t.Fatalf("stderr = %q", errOut)
+		}
+	}
+	h.fake.Observe(func(s *agenttoolstest.Server) {
+		if s.CreatePosts != 0 {
+			t.Fatalf("posted %d creates", s.CreatePosts)
+		}
+	})
 }

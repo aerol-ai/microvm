@@ -16,9 +16,15 @@ import (
 
 // confidentialFlag is --confidential[=sealed|open]. Bare, the sandbox runs
 // the profile of the node it lands on.
+//
+// Set never fails, for the reason sealedEnv.Set does not: the flag package
+// quotes a refused value, and a mistyped flag can carry a secret
+// (--confidential=TOKEN=...). A bad value is kept as problem, unnamed,
+// and reported after the parse.
 type confidentialFlag struct {
 	on      bool
 	profile string
+	problem string
 }
 
 func (f *confidentialFlag) IsBoolFlag() bool { return true }
@@ -39,10 +45,13 @@ func (f *confidentialFlag) Set(s string) error {
 		f.on, f.profile = b, ""
 		return nil
 	}
+	f.on = true
 	if !slices.Contains(agenttools.ConfidentialProfiles, v) {
-		return fmt.Errorf("want %s", strings.Join(agenttools.ConfidentialProfiles, " or "))
+		f.problem = fmt.Sprintf("--confidential takes %s, or no value; the value given is not shown, since it may hold a secret",
+			strings.Join(agenttools.ConfidentialProfiles, " or "))
+		return nil
 	}
-	f.on, f.profile = true, v
+	f.profile = v
 	return nil
 }
 

@@ -205,7 +205,14 @@ type createIn struct {
 type createOut struct {
 	SandboxRow
 	Created bool `json:"created"`
+	// EnvNotApplied says, in words the model reads, that a confidential
+	// create's env went nowhere: the sandbox already existed and keeps
+	// the env it was made with.
+	EnvNotApplied string `json:"env_not_applied,omitempty"`
 }
+
+// envNotApplied is createOut.EnvNotApplied's text.
+const envNotApplied = "this sandbox already existed, so the env in this call was not applied: it keeps the env it was made with. To change it, destroy the sandbox and create it again"
 
 func (s *Server) sandboxCreate(ctx context.Context, in createIn) (createOut, string, error) {
 	s.createMu.Lock()
@@ -235,7 +242,11 @@ func (s *Server) sandboxCreate(ctx context.Context, in createIn) (createOut, str
 				if err := agenttools.CheckExistingConfidential(existing, spec); err != nil {
 					return createOut{}, "", err
 				}
-				return createOut{SandboxRow: rowOf(existing)}, asJSON(createOut{SandboxRow: rowOf(existing)}), nil
+				out := createOut{SandboxRow: rowOf(existing)}
+				if spec.SealsEnv() {
+					out.EnvNotApplied = envNotApplied
+				}
+				return out, asJSON(out), nil
 			}
 		}
 		return createOut{}, "", &agenttools.Error{
@@ -252,6 +263,9 @@ func (s *Server) sandboxCreate(ctx context.Context, in createIn) (createOut, str
 		s.created++
 	}
 	out := createOut{SandboxRow: rowOf(res.Sandbox), Created: res.Created}
+	if res.SealedEnvNotApplied {
+		out.EnvNotApplied = envNotApplied
+	}
 	return out, asJSON(out), nil
 }
 

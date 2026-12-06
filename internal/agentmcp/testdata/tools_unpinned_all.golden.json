@@ -700,6 +700,9 @@
         "created_at": {
           "type": "string"
         },
+        "env_not_applied": {
+          "type": "string"
+        },
         "id": {
           "type": "string"
         },

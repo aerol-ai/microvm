@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
 	"github.com/aerol-ai/microvm/pkg/confidential"
@@ -97,6 +100,7 @@ func TestGetOrCreateConfidentialWithoutEnv(t *testing.T) {
 	ctx := context.Background()
 	key := agenttoolstest.NewEnvKey(t)
 	tools, fake, _ := newConfidentialTools(t, key, nil)
+	fake.Observe(func(s *agenttoolstest.Server) { s.Confidential.Profiles = ConfidentialProfiles })
 	res, err := tools.ServerSide().GetOrCreate(ctx, CreateSpec{Name: "open-box", Image: digestImage, Confidential: &Confidential{Profile: " open "}})
 	if err != nil {
 		t.Fatalf("GetOrCreate: %v", err)
@@ -243,4 +247,129 @@ func createPosts(fake *agenttoolstest.Server) (n int) {
 func lastCreate(fake *agenttoolstest.Server) (req models.CreateSandboxRequest) {
 	fake.Observe(func(s *agenttoolstest.Server) { req = s.LastCreate })
 	return req
+}
+
+// TestGetOrCreateSealedEnvLooksUpFirst: a confidential create with env
+// looks its name up before it asks the server for the env key. A re-run
+// for a sandbox that exists returns it even when sealing would now fail
+// (the env key rotated, no node opens a sealed env for now, an old
+// server), and says the env was not applied. Only a miss seals.
+func TestGetOrCreateSealedEnvLooksUpFirst(t *testing.T) {
+	key, rotated := agenttoolstest.NewEnvKey(t), agenttoolstest.NewEnvKey(t)
+	noEnvKey := key.Info("team:a")
+	noEnvKey.EnvKey = nil
+	env := map[string]string{"API_TOKEN": envCanary}
+	for _, tc := range []struct {
+		name   string
+		info   *models.ConfidentialInfo
+		exists bool
+		// noLookup: the server ignores ?name=, so no lookup can be trusted.
+		noLookup bool
+		code     string // the miss's error code; "" seals and creates
+	}{
+		{name: "hit, key rotated", info: rotated.Info("team:a"), exists: true},
+		{name: "hit, no node opens a sealed env", info: noEnvKey, exists: true},
+		{name: "hit, old server", exists: true},
+		{name: "miss, key rotated", info: rotated.Info("team:a"), code: CodeInvalidArgument},
+		{name: "miss, no node opens a sealed env", info: noEnvKey, code: CodeConfidentialUnavailable},
+		{name: "miss, same key", info: key.Info("team:a")},
+		{name: "no trustworthy lookup", info: key.Info("team:a"), noLookup: true, code: CodeServerUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tools, fake, _ := newConfidentialTools(t, key, key.PublicKey)
+			fake.Observe(func(s *agenttoolstest.Server) { s.Confidential = tc.info })
+			if tc.noLookup {
+				fake.AddSandbox(models.Sandbox{Name: "a"})
+				fake.AddSandbox(models.Sandbox{Name: "b"})
+				fake.Observe(func(s *agenttoolstest.Server) { s.IgnoreNameFilter = true })
+			}
+			if tc.exists {
+				fake.AddSandbox(models.Sandbox{ID: "sb-00000000000000aa", Name: "vault", Image: digestImage, Runtime: models.RuntimeFirecrackerNitro,
+					Confidential: &models.SandboxConfidential{Profile: confidential.ProfileSealed, SealedEnv: true, EnvDigest: "sha256:" + strings.Repeat("a", 64)}})
+			}
+			res, err := tools.GetOrCreate(context.Background(), CreateSpec{Name: "vault", Image: digestImage, Env: env, Confidential: &Confidential{}})
+			asked := len(requestsMatching(fake, "GET /v1/confidential")) > 0
+			switch {
+			case tc.exists:
+				if err != nil || res.Created || res.Sandbox.ID != "sb-00000000000000aa" || !res.SealedEnvNotApplied || asked || createPosts(fake) != 0 {
+					t.Fatalf("re-run = %+v %v (asked for the key %v, posts %d), want the sandbox back, env not applied, nothing sealed", res, err, asked, createPosts(fake))
+				}
+			case tc.code != "":
+				if !IsCode(err, tc.code) || createPosts(fake) != 0 || (tc.noLookup && asked) {
+					t.Fatalf("miss = %v, posts %d, want %s and no create", err, createPosts(fake), tc.code)
+				}
+			default:
+				if err != nil || !res.Created || res.SealedEnvNotApplied || !asked {
+					t.Fatalf("miss = %+v %v, want a sealed create", res, err)
+				}
+				if _, opened, err := key.Open(lastCreate(fake).Confidential.SealedEnv); err != nil || !maps.Equal(opened, env) {
+					t.Fatalf("the guest opened %d names: %v", len(opened), err)
+				}
+			}
+			if err != nil {
+				assertNoCanary(t, fake, Classify(err).Message)
+			}
+		})
+	}
+}
+
+// TestGetOrCreateSealedEnvLosesARace: a sandbox of the name that appears
+// after the lookups and before the POST (another caller won) makes the
+// POST a 409; the SDK reads the winner, which comes back through the same
+// checks, with the env not applied.
+func TestGetOrCreateSealedEnvLosesARace(t *testing.T) {
+	key := agenttoolstest.NewEnvKey(t)
+	tools, fake, _ := newConfidentialTools(t, key, key.PublicKey)
+	gate := make(chan struct{})
+	fake.Observe(func(s *agenttoolstest.Server) { s.CreateGate = gate })
+	type result struct {
+		res CreateResult
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, err := tools.GetOrCreate(context.Background(), CreateSpec{Name: "vault", Image: digestImage,
+			Env: map[string]string{"API_TOKEN": envCanary}, Confidential: &Confidential{}})
+		done <- result{res, err}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for createPosts(fake) == 0 {
+		if time.Now().After(deadline) {
+			close(gate)
+			t.Fatal("the create never reached the server")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	winner := fake.AddSandbox(models.Sandbox{Name: "vault", Image: digestImage, Runtime: models.RuntimeFirecrackerNitro,
+		Confidential: &models.SandboxConfidential{Profile: confidential.ProfileSealed, SealedEnv: true, EnvDigest: "sha256:" + strings.Repeat("b", 64)}})
+	close(gate)
+	got := <-done
+	if got.err != nil || got.res.Created || got.res.Sandbox.ID != winner.ID || !got.res.SealedEnvNotApplied {
+		t.Fatalf("lost race = %+v %v, want the winner, env not applied", got.res, got.err)
+	}
+	if n := createPosts(fake); n != 1 {
+		t.Fatalf("posts = %d, want the one that lost", n)
+	}
+}
+
+// TestNewIgnoresEnvKeyFileVar: only a front end sets the env key, from
+// the user's settings (Config.EnvKey). New never falls back to
+// AEROLVM_ENV_KEY_FILE, as it does for APIURL and Token: sandboxd builds
+// Tools for its remote endpoint, and its environment is not the user's.
+func TestNewIgnoresEnvKeyFileVar(t *testing.T) {
+	key := agenttoolstest.NewEnvKey(t)
+	path := filepath.Join(t.TempDir(), "env-key.der")
+	if err := os.WriteFile(path, key.PublicKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(EnvKeyFileVar, path)
+	tools, fake, _ := newConfidentialTools(t, key, nil)
+	_, err := tools.GetOrCreate(context.Background(), CreateSpec{Name: "vault", Image: digestImage,
+		Env: map[string]string{"API_TOKEN": envCanary}, Confidential: &Confidential{}})
+	if !IsCode(err, CodeInvalidArgument) || !strings.Contains(err.Error(), "no env key is set") || len(tools.envKey) != 0 {
+		t.Fatalf("err = %v, key %d bytes; want no env key, whatever %s names", err, len(tools.envKey), EnvKeyFileVar)
+	}
+	if n := createPosts(fake); n != 0 {
+		t.Fatalf("posted %d creates", n)
+	}
 }
