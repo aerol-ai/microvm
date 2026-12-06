@@ -90,7 +90,7 @@ func TestUnfencedRecreateCreateLeavesTheParkedPod(t *testing.T) {
 	req := warmReq
 	req.Failover = &models.Failover{Policy: models.FailoverPolicyRecreate}
 	st, err := d.Create(context.Background(), req, testID, "tok", nil)
-	if err != nil || st.ContainerID != testID || st.AdoptedParkID != "" {
+	if err != nil || st.ContainerID != testPod || st.AdoptedParkID != "" {
 		t.Fatalf("Create = %+v, %v; want its own pod", st, err)
 	}
 	if reason() != before+1 {
@@ -114,7 +114,7 @@ func TestClaimCheckFailureGoesCold(t *testing.T) {
 	}
 	gate := &recGate{}
 	st, err := d.Create(sbruntime.WithAddressObserver(context.Background(), gate), warmReq, testID, "tok", nil)
-	if err != nil || st.ContainerID != testID {
+	if err != nil || st.ContainerID != testPod {
 		t.Fatalf("Create = %+v, %v; want its own pod", st, err)
 	}
 	if got := gate.got(); len(got) == 0 || got[0] != "known "+st.ContainerIP || slices.Contains(got, "known "+slot.ContainerIP) {
@@ -218,13 +218,13 @@ func TestAddressHoldersCountsALeavingPodOnlyAlone(t *testing.T) {
 	}{
 		{"a leaving pod and the address's new pod: only the new one",
 			[]*Pod{at("sb-old", PhaseRunning, true), at("sb-new", PhasePending, false), at("sb-gone", PhaseSucceeded, false)},
-			[]string{"sb-new"}},
+			[]string{podName("sb-new")}},
 		{"a leaving pod alone still holds its address through its grace",
 			[]*Pod{at("sb-old", PhaseRunning, true)},
-			[]string{"sb-old"}},
+			[]string{podName("sb-old")}},
 		{"two leaving pods alone: both",
 			[]*Pod{at("sb-old", PhaseRunning, true), at("sb-older", PhaseRunning, true)},
-			[]string{"sb-old", "sb-older"}},
+			[]string{podName("sb-old"), podName("sb-older")}},
 		{"an ended pod never holds it",
 			[]*Pod{at("sb-gone", PhaseFailed, false)},
 			nil},
@@ -267,7 +267,7 @@ func TestWarmClaimOverTheRealLink(t *testing.T) {
 		}
 	})
 	const slotID = "park-00000000000000ab"
-	parked := parkNamePrefix + "00000000000000ab"
+	parked := parkName(slotID)
 	proving := parked
 	h.tb.identity = func() string {
 		uid := ""
@@ -302,7 +302,7 @@ func TestWarmClaimOverTheRealLink(t *testing.T) {
 	// The worker's certificate changes to one the parked pods' CA never
 	// signed: the next parked pod fails the fresh handshake, and the create
 	// goes cold instead of failing at the adopt.
-	proving = parkNamePrefix + "00000000000000ac"
+	proving = parkName("park-00000000000000ac")
 	slot2, err := h.d.WarmSpawner().Park(context.Background(), "park-00000000000000ac", kubepodpool.KeyOf(warmReq, h.d.DefaultRuntime()))
 	if err != nil {
 		t.Fatalf("second Park: %v", err)

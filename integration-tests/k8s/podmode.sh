@@ -226,13 +226,21 @@ create_ms=$(($(now_ms) - t0))
 id="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
 engine="$(j "d.get('engine')" <<<"$out" 2>/dev/null || true)"
 [[ -n "$id" && "$engine" == kubepod ]]; step $? "create: engine kubepod, $id, $create_ms ms" "$out"
+# The pod's name is the sandbox's container_id: the ID and "-0", so the
+# part before the last "-" is this sandbox's own (the AWS VPC CNI keys
+# network policy state by it; internal/runtime/kubepod podNameSuffix).
+pod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null || true)"
+[[ -n "$id" && "$pod" == "$id-0" ]]; step $? "the pod is named after the sandbox, up to its last '-' ($pod)" "$out"
+# shellcheck disable=SC2016 # the sandbox's shell expands it
+out="$(run "$id" 'echo "host=$(uname -n)."')"
+grep -q "host=$id\." <<<"$out"; step $? "the sandbox's hostname is its ID" "$out"
 
 out="$(run "$id" 'echo pod-mode-hello')"
 grep -q pod-mode-hello <<<"$out"; step $? "exec through the API (the pinned mTLS link)" "$out"
 # shellcheck disable=SC2016 # the sandbox's shell expands it
 out="$(run "$id" 'echo $PM_CANARY')"
 grep -q "$canary" <<<"$out"; step $? "the create's env is in the sandbox" "$out"
-spec="$(k -n "$sns" get pod "$id" -o json)"
+spec="$(k -n "$sns" get pod "$pod" -o json)"
 leak=0
 grep -q -e "$canary" -e SB_TOOLBOX_TOKEN <<<"$spec" && leak=1
 step "$leak" "the pod spec holds neither the env nor a toolbox token" "found in the spec"
@@ -251,7 +259,7 @@ links="$(j "(d.get('allow_public_traffic') or False, len(d.get('exposed_ports') 
 [[ "$first" == *'"sandbox_links_unavailable"'*' 501' && "$again" == *'"sandbox_links_unavailable"'*' 501' && "$links" == "(False, 0)" ]]; step $? "expose_port: 501 sandbox_links_unavailable, the same on a retry, and the sandbox unchanged ($links)" "$first / $again / $links"
 
 code="$(curl -s --max-time 120 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/stop")"
-gone="$(k -n "$sns" get pod "$id" -o name 2>&1 || true)"
+gone="$(k -n "$sns" get pod "$pod" -o name 2>&1 || true)"
 [[ "$code" == 200 && "$gone" == *NotFound* ]]; step $? "stop: the pod is deleted" "$code $gone"
 t0=$(now_ms)
 code="$(curl -s --max-time 180 -o /dev/null -w '%{http_code}' -H "$auth" -X POST "$api/sandboxes/$id/start")"
@@ -327,7 +335,7 @@ out="$(run "$id" 'cat /etc/resolv.conf; env | grep -i _proxy | sort')"
 grep -q "nameserver $gw_ip" <<<"$out" && grep -q "HTTPS_PROXY=http://$gw_ip:3128" <<<"$out" && grep -q "NO_PROXY=localhost" <<<"$out"; step $? "the sandbox's DNS server and proxy are the egress gateway's Service ($gw_ip)" "$out"
 out="$(run "$id" 'nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1 && echo RESOLVED || echo NODNS')"
 grep -q RESOLVED <<<"$out"; step $? "a sandbox with no rules resolves names through the gateway's DNS" "$out"
-spec="$(k -n "$sns" get pod "$id" -o json)"
+spec="$(k -n "$sns" get pod "$pod" -o json)"
 dns="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["spec"]; print(s.get("dnsPolicy"), s.get("dnsConfig",{}).get("nameservers"))' <<<"$spec")"
 [[ "$dns" == "None ['$gw_ip']" ]]; step $? "the pod spec names the gateway, and nothing secret ($dns)" "$dns"
 

@@ -123,21 +123,25 @@ func TestWatchServesReadsAndWaits(t *testing.T) {
 	if err != nil || all[testID] == nil {
 		t.Fatalf("ListManaged = %v, %v", all, err)
 	}
-	if err := d.Stop(context.Background(), testID); err != nil {
+	if err := d.Stop(context.Background(), testPod); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
 	if got, err := d.Inspect(context.Background(), testID); err != nil || got.Status != models.SandboxStatusStopped {
 		t.Fatalf("Inspect after stop = %+v, %v", got, err)
 	}
-	if _, err := d.Start(context.Background(), testID); err != nil {
+	if _, err := d.Start(context.Background(), testPod); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	if err := d.Destroy(context.Background(), &models.Sandbox{ID: testID}); err != nil {
 		t.Fatalf("Destroy: %v", err)
 	}
 
-	if n := f.count(podReadPrefix); n != 0 {
-		t.Errorf("%d pod reads went to the API server with a live watch, want 0", n)
+	// One read is meant: the create's fence reads the sandbox's earlier
+	// pod name from the API server (earlierNameTaken), since the watch's
+	// view holds no other worker's pod. Nothing else reads.
+	earlier := f.count(podReadPrefix + testID + "$")
+	if n := f.count(podReadPrefix) - earlier; n != 0 || earlier != 1 {
+		t.Errorf("%d pod reads went to the API server with a live watch, want 0 (and the fence's 1 read of the earlier name, got %d)", n, earlier)
 	}
 	if n := lists(f); n != 1 {
 		t.Errorf("lists = %d, want the one the watch started from", n)
@@ -161,12 +165,12 @@ func TestWatchEvents(t *testing.T) {
 	mustCreate(t, d)
 	ev := nextEvent(t, events)
 	started := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
-	if ev.Action != "start" || ev.SandboxID != testID || ev.ContainerID != testID || !ev.Time.Equal(started) {
+	if ev.Action != "start" || ev.SandboxID != testID || ev.ContainerID != testPod || !ev.Time.Equal(started) {
 		t.Fatalf("event = %+v, want start at the container's start", ev)
 	}
 
 	finished := started.Add(time.Minute)
-	f.change(testNS, testID, func(p *Pod) {
+	f.change(testNS, testPod, func(p *Pod) {
 		p.Status.ContainerStatuses[0].State = ContainerState{Terminated: &StateTerminated{ExitCode: 137, Reason: "OOMKilled", FinishedAt: &finished}}
 	})
 	if ev := nextEvent(t, events); ev.Action != "oom" || ev.SandboxID != testID {
@@ -176,12 +180,12 @@ func TestWatchEvents(t *testing.T) {
 		t.Fatalf("event = %+v, want die 137 at the finish", ev)
 	}
 	// The same end seen again (another status change) is not a second exit.
-	f.change(testNS, testID, func(p *Pod) { p.Status.Phase = PhaseFailed })
+	f.change(testNS, testPod, func(p *Pod) { p.Status.Phase = PhaseFailed })
 	noEvent(t, events)
 
 	// A running pod removed with no end seen exits at its deletion time,
 	// with ExitLost: never 0, which the service reads as a clean exit.
-	f.forceRemove(testNS, "sb-a000000000000000")
+	f.forceRemove(testNS, podName("sb-a000000000000000"))
 	if ev := nextEvent(t, events); ev.Action != "die" || ev.SandboxID != "sb-a000000000000000" || ev.ExitCode != ExitLost ||
 		!ev.Time.Equal(time.Date(2026, 11, 26, 11, 0, 0, 0, time.UTC)) {
 		t.Fatalf("event = %+v, want die at the deletion time", ev)
@@ -219,7 +223,7 @@ func TestWatchResumesAndRelists(t *testing.T) {
 	f.cutWatches()
 	waitLive(t, d, false)
 	before := f.count(podReadPrefix)
-	if st, err := d.Inspect(context.Background(), "sb-a000000000000000"); err != nil || st.Status != models.SandboxStatusStarted {
+	if st, err := d.Inspect(context.Background(), podName("sb-a000000000000000")); err != nil || st.Status != models.SandboxStatusStarted {
 		t.Fatalf("Inspect during the outage = %+v, %v", st, err)
 	}
 	if f.count(podReadPrefix) != before+1 {
@@ -228,10 +232,10 @@ func TestWatchResumesAndRelists(t *testing.T) {
 	// Meanwhile one sandbox ends and the other's pod goes away, and the
 	// API server forgets the history.
 	finished := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	f.change(testNS, "sb-a000000000000000", func(p *Pod) {
+	f.change(testNS, podName("sb-a000000000000000"), func(p *Pod) {
 		p.Status.ContainerStatuses = []ContainerStatus{{Name: sandboxContainer, State: ContainerState{Terminated: &StateTerminated{ExitCode: 3, FinishedAt: &finished}}}}
 	})
-	f.forceRemove(testNS, "sb-b000000000000000")
+	f.forceRemove(testNS, podName("sb-b000000000000000"))
 	f.compact()
 	f.setFailWatch(0)
 	waitLive(t, d, true)
