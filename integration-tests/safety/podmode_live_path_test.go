@@ -91,21 +91,73 @@ serving_workers() { printf 'w3 us-east-1a 10.0.0.3\nw2 us-east-1b 10.0.0.2\n'; }
 	}
 }
 
-// No function's local may take the name of a global k() reads: bash would
-// hand the local to every kubectl call made below that function (run
-// m4p-1205f).
+// No function's local may take the name of a global that a helper used
+// everywhere reads or sets: bash would hand the local to the helper
+// whenever it is called below that function. Run m4p-1205f: a local "ctx"
+// hid k()'s kubectl context. The helpers: k (kubectl), run (the sandbox
+// exec), step and skip (the verdict), and cleanup (the EXIT trap, which
+// can run from inside any function). The names are read from their own
+// bodies, so a helper that starts to use a new global is covered; and
+// never fewer than the ones they use today (review of #1636: a local
+// "auth" in isolation_checks, which run() reads, passed the old test).
 func TestPodmodeClusterNoLocalHidesKubectlsGlobals(t *testing.T) {
 	src, err := os.ReadFile(k8sFile(t, "podmode-cluster.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	const kLine = `k() { kubectl --kubeconfig "$kc" --context "$ctx" "$@"; }`
-	if !strings.Contains(string(src), kLine) {
-		t.Fatalf("k() changed; this test checks the names it reads: kc and ctx")
+	name := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	quoted := regexp.MustCompile(`"[^"]*"|'[^']*'`)
+	// localsOf: the names a "local" line declares, past any quoted value.
+	localsOf := func(line string) []string {
+		var out []string
+		for _, w := range strings.Fields(quoted.ReplaceAllString(line, `""`))[1:] {
+			if n, _, _ := strings.Cut(w, "="); name.MatchString(n) {
+				out = append(out, n)
+			}
+		}
+		return out
 	}
-	bad := regexp.MustCompile(`(?m)^\s*local\b[^\n]*[\s](kc|ctx)(=|\s|$)`)
-	for _, m := range bad.FindAllString(string(src), -1) {
-		t.Errorf("a local hides a global k() reads: %s", strings.TrimSpace(m))
+	used := regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)|(?:^|[\s;{(])([A-Za-z_][A-Za-z0-9_]*)=`)
+	loopVar := regexp.MustCompile(`\bfor ([A-Za-z_][A-Za-z0-9_]*) in\b`)
+	watched := map[string]string{}
+	for _, h := range []string{"k", "run", "step", "skip", "cleanup"} {
+		body := shellFunc(t, "podmode-cluster.sh", h)
+		own := map[string]bool{}
+		for _, l := range strings.Split(body, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(l), "local ") {
+				for _, n := range localsOf(strings.TrimSpace(l)) {
+					own[n] = true
+				}
+			}
+		}
+		for _, m := range loopVar.FindAllStringSubmatch(body, -1) {
+			own[m[1]] = true
+		}
+		for _, m := range used.FindAllStringSubmatch(body, -1) {
+			n := m[1] + m[2]
+			if own[n] || strings.Contains(watched[n], h+"()") {
+				continue
+			}
+			if watched[n] != "" {
+				watched[n] += " and "
+			}
+			watched[n] += h + "()"
+		}
+	}
+	for _, n := range []string{"kc", "ctx", "auth", "api", "failed", "cut_tried", "pf", "made"} {
+		if watched[n] == "" {
+			t.Errorf("the helpers no longer read or set %q, or this test no longer sees it: check what it reads", n)
+		}
+	}
+	for i, l := range strings.Split(string(src), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(l), "local ") {
+			continue
+		}
+		for _, n := range localsOf(strings.TrimSpace(l)) {
+			if h := watched[n]; h != "" {
+				t.Errorf("podmode-cluster.sh:%d: a local %q hides the global that %s use: %s", i+1, n, h, strings.TrimSpace(l))
+			}
+		}
 	}
 }
 
@@ -122,6 +174,10 @@ func TestPodmodeClusterTrimpath(t *testing.T) {
 		{"kubectl's error, no path", "error: the server doesn't have a resource type \"policyendpoints\"", "error: the server doesn't have a resource type \"policyendpoints\"\n"},
 		{"a path later in the line", "error: open /Users/x/kubeconfig: no such file or directory", "error: open /Users/x/kubeconfig: no such file or directory\n"},
 		{"a relative path", "integration-tests/k8s/podmode-cluster.sh: line 1: x", "integration-tests/k8s/podmode-cluster.sh: line 1: x\n"},
+		// Review of #1636: only bash's own shape, a path then ": line N: ".
+		// An API's path is the message.
+		{"an API path, not bash's error", "/v1/sandboxes/sb-1: not found", "/v1/sandboxes/sb-1: not found\n"},
+		{"a path, then no line number", "/Users/x/podmode-cluster.sh: cannot execute binary file", "/Users/x/podmode-cluster.sh: cannot execute binary file\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := runPodmodeHarness(t, script, "IN="+c.in); got != c.want {
