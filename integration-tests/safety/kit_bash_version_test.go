@@ -39,15 +39,15 @@ func oldBash(t *testing.T) string {
 	return ""
 }
 
-// The M1 and M4 kits need bash 4. An operator who runs one with macOS's
-// /bin/bash (by name, or through "#!/usr/bin/env bash" with it first in
-// PATH) gets a refusal at once: exit 2, a line that says why, and nothing
+// The M1, M4 and M2-on-EKS kits need bash 4. An operator who runs one with
+// macOS's /bin/bash (by name, or through "#!/usr/bin/env bash" with it first
+// in PATH) gets a refusal at once: exit 2, a line that says why, and nothing
 // run. No AWS call, no state folder, so no cluster and nothing to tear
 // down. The rest of each kit, and the tests that run its parts
 // (startM1), assume bash 4.
 func TestKitsRefuseBashOlderThan4(t *testing.T) {
 	old := oldBash(t)
-	for _, kit := range []string{"m1/m1-eks.sh", "m4/m4-eks.sh"} {
+	for _, kit := range []string{"m1/m1-eks.sh", "m4/m4-eks.sh", "m2-eks/m2-eks.sh"} {
 		for _, how := range []string{"by name", "by its #! line"} {
 			t.Run(kit+" "+how, func(t *testing.T) {
 				dir := t.TempDir()

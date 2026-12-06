@@ -1,0 +1,72 @@
+# nodes-nitro.yaml: the Nitro worker pool of the M2-on-EKS run (m2-eks.sh
+# nitro-nodes), M2 (b) and M3: Karpenter machines launched with Nitro
+# Enclaves on, whose first boot reserves the Nitro memory pool.
+#
+# The same shape as the one-click stack's NitroSandboxes option
+# (packaging/eks/aerolvm-eks.yaml nitro_workers): Karpenter 1.15.1's
+# EC2NodeClass field spec.enclaveOptions.enabled (with true, Karpenter
+# keeps to types whose NitroEnclavesSupport is supported). Karpenter does
+# not reserve the memory pool; the user data does: packaging/eks/
+# nitro-node.sh (the kernel 6.18 line if needed, nitro_enclaves.mempool on
+# the kernel line, one reboot), the script the stack and the harness's
+# node group (terraform/nitro.tf) also run. EKS Auto Mode's NodeClass has
+# no enclave field and takes no user data, so this run uses self-managed
+# Karpenter.
+#
+# A machine cannot have nested virtualization and Nitro Enclaves at once
+# (AWS), so this is a pool of its own; m2-eks.sh makes it only once the KVM
+# pool's machines are gone.
+# Placeholders in @@...@@ are filled by m2-eks.sh; @@USERDATA@@ is the
+# script itself, indented.
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: m2e-nitro
+spec:
+  amiSelectorTerms: [{ alias: al2023@latest }]
+  role: "@@NODE_ROLE@@"
+  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "@@NAME@@" } }]
+  securityGroupSelectorTerms: [{ id: "@@CLUSTER_SG@@" }]
+  metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+  enclaveOptions: { enabled: true }
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs: { volumeSize: "@@DISK_GIB@@Gi", volumeType: gp3, encrypted: true }
+  tags:
+    "aerol:purpose": "m2-eks"
+    "aerol:owner": "itest"
+    "aerol:ttl": "@@TTL@@"
+    "aerol:run": "@@NAME@@"
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="//"
+
+    --//
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+@@USERDATA@@
+
+    --//--
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: m2e-nitro
+spec:
+  template:
+    metadata:
+      labels: { aerolvm.io/pool: firecracker-nitro }
+    spec:
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: m2e-nitro }
+      taints: [{ key: aerolvm.io/pool, value: firecracker-nitro, effect: NoSchedule }]
+      expireAfter: Never
+      terminationGracePeriod: 10m
+      requirements:
+        - { key: node.kubernetes.io/instance-type, operator: In, values: ["@@TYPE@@"] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+        - { key: topology.kubernetes.io/zone, operator: In, values: [@@ZONES@@] }
+  limits:
+    cpu: "@@MAX_CPU@@"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m

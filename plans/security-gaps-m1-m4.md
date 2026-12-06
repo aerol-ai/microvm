@@ -1298,6 +1298,16 @@ when to pick (a) or (b).
   (`packaging/eks/README.md`). Before it, the cheaper `spa.sh --legs
   pod-m8i` (about $0.51, at most $0.80) checks the chart's warm pool in the
   worker pod on one nested m8i.2xlarge.
+- **The kit for M2 on EKS (2026-12-06, offline; no AWS):**
+  `integration-tests/k8s/m2-eks/` runs (a), (b) and M3 on one EKS cluster
+  with self-managed Karpenter, one phase at a time (`kvm`, `nitro`,
+  `confidential`, or `all`). EKS Auto Mode cannot do either: its NodeClass
+  has no CPU option or enclave option and takes no user data. Karpenter
+  1.15.1's `EC2NodeClass` has both (`cpuOptions.nestedVirtualization`,
+  `enclaveOptions.enabled`). Its README has the scenario matrix (must,
+  should, later) and the cost: `kvm` about $3.80 planned ($6.55 worst),
+  `nitro` $3.54 ($6.40), `confidential` $3.03 ($5.76), `all` $6.99
+  ($11.83 worst, a $12 ceiling). Not run yet: it waits for the owner.
 
 ---
 
