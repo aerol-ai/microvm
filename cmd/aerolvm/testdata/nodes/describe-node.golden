@@ -16,6 +16,9 @@ Public host:        -
 FSM ops version:    11
 Zone:               az-1
 Labels:             gpu=a10,zone=az-1
+Privilege mode:     single
+Backend:            kvm
+Runtimes:           docker,gvisor,firecracker
 Sandboxes owned:    2
 Sandboxes running:  1
 CPU reserved:       2.0 of 8.0 (25%)

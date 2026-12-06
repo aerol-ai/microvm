@@ -4076,7 +4076,7 @@ finish_firecracker_after_switch_back() {
 # firecracker_environment prints the sandboxd.env lines for
 # --with-firecracker. SB_ENABLE_FIRECRACKER also advertises "firecracker" to
 # cluster placement, even next to the SB_HOST_RUNTIMES --with-gvisor writes
-# (pkg/daemon supportedRuntimesForConfig appends it). In single every path
+# (pkg/runtimeoffer Settings.Runtimes appends it). In single every path
 # is the daemon's default; only the jailer's identity has to be written.
 #
 # In split the root helper runs each VM, and it reads these from this same

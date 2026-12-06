@@ -62,7 +62,7 @@ func TestPodPreflight(t *testing.T) {
 			if tc.kvm {
 				backend = PodFirecrackerKVM
 			}
-			r := PodPreflight(p, backend)
+			r := PodPreflight(p, backend, nil)
 			var failed []string
 			for _, c := range r.Checks {
 				if c.Status == StatusFail {
@@ -159,7 +159,7 @@ func TestPodPreflightNitro(t *testing.T) {
 					write(filepath.Join(p.NitroSysfs, "mem_pool", "total"), tc.m.pool)
 				}
 			}
-			r := PodPreflight(p, PodFirecrackerNitro)
+			r := PodPreflight(p, PodFirecrackerNitro, nil)
 			var failed []string
 			for _, c := range r.Checks {
 				if c.Name == "kvm" {
@@ -183,5 +183,105 @@ func TestPodPreflightNitro(t *testing.T) {
 func TestDefaultPathsNitroSysfs(t *testing.T) {
 	if p := DefaultPaths(); p.NitroSysfs != "/sys/class/misc/nitro_enclaves" {
 		t.Fatalf("NitroSysfs = %q", p.NitroSysfs)
+	}
+}
+
+// The nested virtualization check (plan §11): it tells a pool that has
+// /dev/kvm whether a VM's host passes it through or the machine is metal,
+// and a pool without it why, with what to change. It never fails: the kvm
+// check decides.
+func TestCheckNestedVirt(t *testing.T) {
+	const (
+		vmCPU    = "processor\t: 0\nflags\t\t: fpu vme de pse vmx hypervisor lahf_lm\n\nprocessor\t: 1\nflags\t\t: fpu vme de pse vmx hypervisor lahf_lm\n"
+		metalCPU = "processor\t: 0\nflags\t\t: fpu vme de pse vmx lahf_lm\n"
+		armCPU   = "processor\t: 0\nFeatures\t: fp asimd evtstrm aes\nCPU implementer\t: 0x41\n"
+	)
+	for _, tc := range []struct {
+		name    string
+		cpuinfo string // "" = no file
+		kvm     bool
+		status  CheckStatus
+		detail  string // the detail's start
+		fix     string // a word the fix holds; "" = no fix
+	}{
+		{"an m8i with nested virtualization", vmCPU, true, StatusOK, "found: this machine is a VM", ""},
+		{"a metal machine", metalCPU, true, StatusOK, "not needed: no hypervisor flag", ""},
+		{"kvm on an Arm machine", armCPU, true, StatusOK, "/dev/kvm is present; cannot tell", ""},
+		{"a VM without nested virtualization", vmCPU, false, StatusWarn, "not found: this machine is a VM", "NestedVirtualization=enabled"},
+		{"metal with virtualization off", metalCPU, false, StatusWarn, "not found: no hypervisor flag", "VT-x or AMD-V"},
+		{"no cpuinfo and no kvm", "", false, StatusWarn, "no /dev/kvm, and cannot tell", "metal machine"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Paths{CPUInfo: filepath.Join(t.TempDir(), "cpuinfo")}
+			if tc.cpuinfo != "" {
+				mustWrite(t, p.CPUInfo, tc.cpuinfo)
+			}
+			c := checkNestedVirt(p, tc.kvm)
+			if c.Name != "nested virt" || c.Status != tc.status || !strings.HasPrefix(c.Detail, tc.detail) {
+				t.Fatalf("check = %+v, want %s %q...", c, tc.status, tc.detail)
+			}
+			if (tc.fix == "") != (c.Fix == "") || !strings.Contains(c.Fix, tc.fix) {
+				t.Fatalf("fix = %q, want one with %q", c.Fix, tc.fix)
+			}
+		})
+	}
+	if p := DefaultPaths(); p.CPUInfo != "/proc/cpuinfo" {
+		t.Fatalf("CPUInfo = %q", p.CPUInfo)
+	}
+}
+
+// A worker pod's preflight ends with what the worker will offer, read from
+// the settings the chart gives it, through the daemon's own function. A
+// pod from an older chart has none and prints no offers line, not a wrong
+// one; on a failure the one-line summary stays last, for the AerolNode.
+func TestPodPreflightOffers(t *testing.T) {
+	dir := t.TempDir()
+	p := Paths{CgroupRoot: dir, KVMSysfs: filepath.Join(dir, "kvm"), OSRelease: filepath.Join(dir, "osrelease"),
+		BridgeNF: filepath.Join(dir, "bridge-nf"), CPUInfo: filepath.Join(dir, "cpuinfo")}
+	mustWrite(t, filepath.Join(dir, "cgroup.controllers"), "cpu memory\n")
+	mustWrite(t, p.BridgeNF, "1\n")
+	mustWrite(t, p.OSRelease, "6.1.0\n")
+	mustWrite(t, p.KVMSysfs, "")
+	mustWrite(t, p.CPUInfo, "flags\t\t: fpu vmx hypervisor\n")
+	chart := map[string]string{"SB_HOST_RUNTIMES": "docker,gvisor,wasm,isolate,firecracker", "SB_ENABLE_WASM": "true",
+		"SB_ENABLE_FIRECRACKER": "true", "SB_CONTAINER_RUNTIME": "gvisor"}
+	get := func(k string) string { return chart[k] }
+
+	r := PodPreflight(p, PodFirecrackerKVM, get)
+	if !r.OK() || strings.Join(r.Offers, ",") != "docker,gvisor,wasm,firecracker" ||
+		len(r.NotOffered) != 1 || r.NotOffered[0] != (RuntimeOff{Runtime: "isolate", Why: "SB_ENABLE_ISOLATE is off"}) {
+		t.Fatalf("report = %+v", r)
+	}
+	var out bytes.Buffer
+	r.Print(&out)
+	r.PrintPodSummary(&out)
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if last := lines[len(lines)-1]; last != "offers: docker, gvisor, wasm, firecracker" {
+		t.Fatalf("last line = %q\n%s", last, out.String())
+	}
+	if !strings.Contains(out.String(), "not offered: isolate (SB_ENABLE_ISOLATE is off)\n") || !strings.Contains(out.String(), "found: this machine is a VM") {
+		t.Fatalf("printed:\n%s", out.String())
+	}
+
+	// A failed check: sandboxd never starts, so the offers wait for the
+	// fix, and the summary is still the last line.
+	if err := os.Remove(p.KVMSysfs); err != nil {
+		t.Fatal(err)
+	}
+	r = PodPreflight(p, PodFirecrackerKVM, get)
+	out.Reset()
+	r.Print(&out)
+	r.PrintPodSummary(&out)
+	lines = strings.Split(strings.TrimSpace(out.String()), "\n")
+	if r.OK() || !strings.HasPrefix(lines[len(lines)-1], "preflight failed: kvm: ") ||
+		lines[len(lines)-2] != "offers: docker, gvisor, wasm, firecracker (once every failed check above passes)" {
+		t.Fatalf("printed:\n%s", out.String())
+	}
+
+	// No settings (an older chart), or no getter at all: no offers.
+	for _, g := range []func(string) string{nil, func(string) string { return "" }} {
+		if r := PodPreflight(p, "", g); r.Offers != nil || r.NotOffered != nil {
+			t.Fatalf("offers without settings: %+v", r)
+		}
 	}
 }

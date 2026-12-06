@@ -322,8 +322,10 @@ func (f *fakeCluster) sawQuery(q string) bool {
 	return false
 }
 
-// standardFleet is a server leader, a cordoned worker with a heartbeat, a
-// worker that is down, and a member on a build without role or version.
+// standardFleet is a server leader, a cordoned KVM worker with a heartbeat,
+// a confidential Nitro worker in split mode that is down (its last
+// heartbeat still names what it offers), and a member on a build without
+// role, version or privilege mode.
 func standardFleet(t *testing.T) (*harness, *fakeCluster) {
 	f := newFakeCluster(t)
 	f.leader = "srv-a"
@@ -333,9 +335,11 @@ func standardFleet(t *testing.T) (*harness, *fakeCluster) {
 		"zone": "az-1", "labels": map[string]string{"zone": "az-1", "gpu": "a10"}, "fsm_ops_version": 11, "node_name": "worker one",
 		"internal_url": "https://wkr-1:7002", "data_plane_host": "10.0.0.11",
 		"capacity": map[string]any{"host_cpu_cores": 8, "host_memory_total_mb": 8192, "reserved_cpu": 2, "cpu_budget": 8,
-			"reserved_memory_mb": 1024, "memory_budget_mb": 4096, "sandboxes_active": 3, "parked_slots": 1}})
+			"reserved_memory_mb": 1024, "memory_budget_mb": 4096, "sandboxes_active": 3, "parked_slots": 1,
+			"supported_runtimes": []string{"docker", "gvisor", "firecracker"}, "privilege_mode": "single"}})
 	f.addMember(map[string]any{"node_id": "wkr-2", "role": "worker", "alive": false, "version": "v0.6.11", "api_url": "https://wkr-2:21212",
-		"capacity_stale": true, "fsm_ops_version": 10, "capacity": map[string]any{"host_cpu_cores": 8}})
+		"capacity_stale": true, "fsm_ops_version": 10, "capacity": map[string]any{"host_cpu_cores": 8,
+			"supported_runtimes": []string{"docker", "firecracker-nitro"}, "confidential_guests": true, "privilege_mode": "split"}})
 	f.addMember(map[string]any{"node_id": "old-1", "alive": true, "api_url": "https://old-1:21212", "capacity": map[string]any{}})
 	f.cordoned["wkr-1"] = true
 	h := newHarness(t)
@@ -752,6 +756,50 @@ func TestNodeHelpers(t *testing.T) {
 	}
 	if kind, ok := lookupKind("NODES"); !ok || kind != kindNode {
 		t.Fatal("kinds are case-insensitive")
+	}
+}
+
+// TestNodeOffers: what `get nodes -o wide` and `describe node` say a node
+// offers (plan §11). The backend follows from the Firecracker runtime the
+// node offers, so it needs no heartbeat field; a node on an older build
+// sends no privilege mode and shows "-", as one with no heartbeat shows no
+// runtimes.
+func TestNodeOffers(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		runtimes                     []string
+		confidential                 bool
+		mode                         string
+		wantRuntimes, wantBackend    string
+		wantPrivilege, wantDescribed string
+	}{
+		{name: "an older build", wantRuntimes: "-", wantBackend: "-", wantPrivilege: "-", wantDescribed: "-"},
+		{name: "gVisor only", runtimes: []string{"gvisor"}, mode: "split",
+			wantRuntimes: "gvisor", wantBackend: "-", wantPrivilege: "split", wantDescribed: "-"},
+		{name: "KVM", runtimes: []string{"docker", "gvisor", "firecracker"}, mode: "single",
+			wantRuntimes: "docker,gvisor,firecracker", wantBackend: "kvm", wantPrivilege: "single", wantDescribed: "kvm"},
+		{name: "confidential Nitro", runtimes: []string{"docker", "firecracker-nitro"}, confidential: true, mode: "single",
+			wantRuntimes: "docker,firecracker-nitro", wantBackend: "nitro", wantPrivilege: "single", wantDescribed: "nitro (confidential guests)"},
+		{name: "pod mode", runtimes: []string{"gvisor", "docker"}, mode: "pod",
+			wantRuntimes: "gvisor,docker", wantBackend: "-", wantPrivilege: "pod", wantDescribed: "-"},
+		// SB_HOST_RUNTIMES can list a name twice; the backend is named once.
+		{name: "a name listed twice", runtimes: []string{"firecracker", "firecracker"},
+			wantRuntimes: "firecracker,firecracker", wantBackend: "kvm", wantPrivilege: "-", wantDescribed: "kvm"},
+	} {
+		var n nodeRecord
+		n.Capacity.SupportedRuntimes, n.Capacity.ConfidentialGuests, n.Capacity.PrivilegeMode = tc.runtimes, tc.confidential, tc.mode
+		if got := n.runtimes(); got != tc.wantRuntimes {
+			t.Errorf("%s: runtimes = %q, want %q", tc.name, got, tc.wantRuntimes)
+		}
+		if got := n.backend(); got != tc.wantBackend {
+			t.Errorf("%s: backend = %q, want %q", tc.name, got, tc.wantBackend)
+		}
+		if got := n.privilege(); got != tc.wantPrivilege {
+			t.Errorf("%s: privilege = %q, want %q", tc.name, got, tc.wantPrivilege)
+		}
+		if got := backendDetail(n); got != tc.wantDescribed {
+			t.Errorf("%s: described backend = %q, want %q", tc.name, got, tc.wantDescribed)
+		}
 	}
 }
 

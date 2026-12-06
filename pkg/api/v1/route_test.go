@@ -20,6 +20,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -161,7 +162,10 @@ func TestClusterInternalNeedsTheNodePrincipal(t *testing.T) {
 
 // Capacity hides template and module inventories from anyone without
 // fleet.admin: fleet scope alone (a viewer or auditor bound to every team)
-// is not enough.
+// is not enough. The privilege mode (plan §11) is hidden the same way, but
+// every node keeps it: a worker or gateway, with no fleet-admin role, pulls
+// its peers' capacity for its own leases, and `aerolvm get nodes` would show
+// "-" for every node whose lease came through one.
 func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	st, err := storepkg.Open(filepath.Join(t.TempDir(), "state.db"))
@@ -169,7 +173,8 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	svc := service.New(config.Config{}, logger, st, nil, nil, nil, nil, nil, nil)
+	admitter := capacity.New(capacity.HostInfo{CPUCores: 2, MemoryTotalMB: 2048, PrivilegeMode: "split"}, capacity.Limits{}, nil)
+	svc := service.New(config.Config{}, logger, st, nil, nil, nil, nil, nil, admitter)
 	svc.AttachCluster(cluster.NewNoop("n1", "http://n1", ""))
 	if err := st.CreateTemplate(context.Background(), &models.Template{
 		ID: "tpl-internal-app", Image: "docker://internal", Status: models.TemplateStatusReady,
@@ -181,11 +186,16 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 	for name, tc := range map[string]struct {
 		access  controlplane.Access
 		redacts bool
+		mode    bool // privilege_mode shown
 	}{
-		"fleet viewer": {fleetToken(controlplane.RoleViewer), true},
-		"auditor":      {fleetToken(controlplane.RoleAuditor), true},
-		"admin":        {fleetToken(controlplane.RoleAdmin), false},
-		"operator":     {controlplane.OperatorAccess(), false},
+		"tenant":       {controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, true, false},
+		"fleet viewer": {fleetToken(controlplane.RoleViewer), true, false},
+		"auditor":      {fleetToken(controlplane.RoleAuditor), true, false},
+		"admin":        {fleetToken(controlplane.RoleAdmin), false, true},
+		"operator":     {controlplane.OperatorAccess(), false, true},
+		"server node":  {controlplane.NodeAccess("n2", controlplane.NodeRoleServer), false, true},
+		"worker node":  {controlplane.NodeAccess("w1", controlplane.NodeRoleWorker), true, true},
+		"gateway node": {controlplane.NodeAccess("g1", controlplane.NodeRoleIngress), true, true},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/v1/capacity", nil)
 		req = req.WithContext(controlplane.ContextWithAccess(req.Context(), tc.access))
@@ -198,6 +208,16 @@ func TestCapacityRedactsInventoriesWithoutFleetAdmin(t *testing.T) {
 		if _, exposed := body["local_template_catalog_ids"]; exposed == tc.redacts {
 			t.Errorf("%s: template catalogue exposed=%v, want %v", name, exposed, !tc.redacts)
 		}
+		if got := string(body["privilege_mode"]); (got == `"split"`) != tc.mode {
+			t.Errorf("%s: privilege_mode = %s, want shown=%v", name, got, tc.mode)
+		}
+	}
+	// A request with no access at all (an internal call that set none)
+	// gets the tenant's view.
+	rec := httptest.NewRecorder()
+	h.capacity(rec, httptest.NewRequest(http.MethodGet, "/v1/capacity", nil))
+	if strings.Contains(rec.Body.String(), "privilege_mode") {
+		t.Errorf("no access: %s", rec.Body.String())
 	}
 }
 

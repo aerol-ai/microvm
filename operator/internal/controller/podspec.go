@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"encoding/base64"
 	"fmt"
 	"math"
@@ -14,6 +15,8 @@ import (
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // Pods (plans/kubernetes-v2-architecture.md §7, §8). The chart renders one
@@ -332,7 +335,10 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	addCreatePolicy(&pod.Spec, in.Cluster)
 	addFederation(&pod.Spec, in.Cluster)
 	if n.Spec.Role == v1.RoleWorker && in.Pool != nil {
-		setPoolRuntimes(&pod.Spec, in.Pool.Runtimes)
+		if err := setPoolRuntimes(&pod.Spec, in.Pool.Runtimes); err != nil {
+			return nil, fmt.Errorf("worker pool %s: %w", in.Pool.Name, err)
+		}
+		mirrorOfferEnv(&pod.Spec)
 		setEgressRanges(&pod.Spec, in.Addresses)
 		useEgressFloorFile(&pod.Spec, c.Name)
 	}
@@ -750,36 +756,71 @@ func addFederation(spec *corev1.PodSpec, c *v1.AerolCluster) {
 	setEnv(spec, AgentContainer, env)
 }
 
-// setPoolRuntimes makes a worker run only its pool's runtimes. The worker
-// advertises them (SB_HOST_RUNTIMES), so placement never sends it a create
-// that names another; and a create that names none gets the worker's
-// default, so a default outside the list becomes the pool's first runtime.
-// A gVisor-only pool then never runs a sandbox on runc. "runc" is the
-// pool's word for sandboxd's "docker" runtime.
-func setPoolRuntimes(spec *corev1.PodSpec, runtimes []string) {
-	var list []string
-	for _, r := range runtimes {
-		if r == "runc" {
-			r = "docker"
-		}
-		if r != "" && !slices.Contains(list, r) {
-			list = append(list, r)
-		}
+// setPoolRuntimes makes a worker's runtime list its pool's (SB_HOST_RUNTIMES),
+// so placement never sends it a create that names a runtime the pool leaves
+// out; a create that names none gets the worker's default, so a default the
+// list leaves out becomes the list's first runtime that can be a default
+// (runtimeoffer.PoolRuntimes). A gVisor-only pool then never runs a sandbox
+// on runc, and a pool that lists firecracker first still starts: sandboxd
+// refuses firecracker as a default. "runc" is the pool's word for sandboxd's
+// "docker" runtime. The runtime switches (worker.firecracker, wasm, isolate)
+// stay chart wide: a switched-on runtime is offered by every pool. The pool's
+// values replace every copy of the two settings, worker.extraEnv's included:
+// Kubernetes reads the last copy, and a pool's list must win.
+func setPoolRuntimes(spec *corev1.PodSpec, runtimes []string) error {
+	agent := &spec.Containers[containerIndex(spec.Containers, AgentContainer)]
+	had := envValue(agent.Env, runtimeoffer.EnvDefaultRuntime)
+	list, def, err := runtimeoffer.PoolRuntimes(runtimes, had)
+	if err != nil {
+		return err
 	}
 	if len(list) == 0 {
-		return
+		return nil
 	}
-	env := []corev1.EnvVar{{Name: "SB_HOST_RUNTIMES", Value: strings.Join(list, ",")}}
-	def := "docker"
-	for _, e := range spec.Containers[containerIndex(spec.Containers, AgentContainer)].Env {
-		if e.Name == "SB_CONTAINER_RUNTIME" && e.Value != "" {
-			def = e.Value
+	env := []corev1.EnvVar{{Name: runtimeoffer.EnvHostRuntimes, Value: strings.Join(list, ",")}}
+	// Set only when it changes: an unset default is docker already.
+	if def != cmp.Or(had, models.RuntimeDocker) {
+		env = append(env, corev1.EnvVar{Name: runtimeoffer.EnvDefaultRuntime, Value: def})
+	}
+	kept := agent.Env[:0:0]
+	for _, e := range agent.Env {
+		if !slices.ContainsFunc(env, func(set corev1.EnvVar) bool { return set.Name == e.Name }) {
+			kept = append(kept, e)
 		}
 	}
-	if !slices.Contains(list, def) {
-		env = append(env, corev1.EnvVar{Name: "SB_CONTAINER_RUNTIME", Value: list[0]})
+	agent.Env = append(kept, env...)
+	return nil
+}
+
+// offerEnv are the agent settings that decide which runtimes a worker
+// offers (runtimeoffer.RuntimeEnv), which its preflight reads
+// to end its report with them (plans/security-gaps-m1-m4.md §11).
+var offerEnv = runtimeoffer.RuntimeEnv()
+
+// mirrorOfferEnv gives the worker's preflight the agent's final offer
+// settings, after setPoolRuntimes made them the pool's: the chart renders
+// the chart-wide values, so without this a gVisor-only pool's preflight
+// would report runc too. A template with no preflight (an older chart) is
+// left as it is.
+func mirrorOfferEnv(spec *corev1.PodSpec) {
+	i := containerIndex(spec.InitContainers, PreflightContainer)
+	if i < 0 {
+		return
 	}
-	setEnv(spec, AgentContainer, env)
+	agent := spec.Containers[containerIndex(spec.Containers, AgentContainer)].Env
+	pre := &spec.InitContainers[i]
+	env := make([]corev1.EnvVar, 0, len(pre.Env))
+	for _, e := range pre.Env {
+		if !slices.Contains(offerEnv, e.Name) {
+			env = append(env, e)
+		}
+	}
+	for _, name := range offerEnv {
+		if v := envValue(agent, name); v != "" {
+			env = append(env, corev1.EnvVar{Name: name, Value: v})
+		}
+	}
+	pre.Env = env
 }
 
 // setEnv sets each of env on container name, replacing a value the

@@ -169,8 +169,12 @@ type WorkerPoolSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:MaxLength=40
 	Name string `json:"name"`
-	// Runtimes this pool runs: runc and gvisor today. Its workers run
-	// only these, so [gvisor] never runs a sandbox on runc. Empty: what
+	// Runtimes this pool's workers list, such as runc and gvisor: a create
+	// that names a runtime the list leaves out never lands here, so
+	// [gvisor] never runs a sandbox on runc. The chart's runtime switches
+	// (worker.firecracker, wasm, isolate) apply to every pool, so a
+	// switched-on runtime is offered here too. The list needs runc or
+	// gvisor, for the default a create that names none gets. Empty: what
 	// the chart's worker settings allow.
 	// +optional
 	Runtimes []string `json:"runtimes,omitempty"`

@@ -1006,6 +1006,45 @@ func TestSnapshotCarriesConfidentialGuests(t *testing.T) {
 	}
 }
 
+// The heartbeat carries the node's privilege mode for `aerolvm get nodes`
+// (plan §11). Every server pulls every node's snapshot every few seconds,
+// up to 2,000 of them, so the field costs at most 26 bytes; a node that sets
+// none (a Config from before the setting) sends nothing, and a peer on an
+// older build that omits it reads as "", which the CLI shows as "-".
+func TestSnapshotCarriesPrivilegeMode(t *testing.T) {
+	base, err := json.Marshal(New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048}, Limits{}, fakeProbe{free: 100}).Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(base), "privilege_mode") {
+		t.Fatalf("a node with no mode sent one: %s", base)
+	}
+	for _, mode := range []string{"single", "split", "pod"} {
+		snap := New(HostInfo{CPUCores: 2, MemoryTotalMB: 2048, PrivilegeMode: mode}, Limits{}, fakeProbe{free: 100}).Snapshot()
+		if snap.PrivilegeMode != mode {
+			t.Fatalf("PrivilegeMode = %q, want %q", snap.PrivilegeMode, mode)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"privilege_mode":"`+mode+`"`) {
+			t.Fatalf("%s: the heartbeat lacks the mode: %s", mode, raw)
+		}
+		if extra := len(raw) - len(base); extra > 26 {
+			t.Fatalf("%s: the mode adds %d bytes to every heartbeat, more than 26", mode, extra)
+		}
+		var back Snapshot
+		if err := json.Unmarshal(raw, &back); err != nil || back.PrivilegeMode != mode {
+			t.Fatalf("%s: a server reads back %q, %v", mode, back.PrivilegeMode, err)
+		}
+	}
+	var old Snapshot
+	if err := json.Unmarshal([]byte(`{"host_cpu_cores":2}`), &old); err != nil || old.PrivilegeMode != "" {
+		t.Fatalf("a peer that omits the field must read as no mode: %+v, %v", old, err)
+	}
+}
+
 // The profile says a node takes a create's confidential field: placement
 // sends such a create only to a node that reports one. A profile with no
 // confidential guests is not reported, and a peer that omits it (an older

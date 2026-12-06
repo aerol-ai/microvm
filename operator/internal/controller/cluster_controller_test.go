@@ -139,6 +139,8 @@ func TestRefuseSpec(t *testing.T) {
 		{func(c *v1.AerolCluster) { c.Spec.Servers.Count = 4 }, "3 or 5"},
 		{func(c *v1.AerolCluster) { c.Spec.WorkerPools = append(c.Spec.WorkerPools, c.Spec.WorkerPools[0]) }, "twice"},
 		{func(c *v1.AerolCluster) { c.Spec.WorkerPools[0].MinWorkers = 20 }, "above maxWorkers"},
+		// No default sandboxd can start with: the pool would crash-loop.
+		{func(c *v1.AerolCluster) { c.Spec.WorkerPools[0].Runtimes = []string{"firecracker", "wasm"} }, "worker pool " + testCluster().Spec.WorkerPools[0].Name + ": runtimes [firecracker wasm] has none a create can get by default"},
 		{func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas, c.Spec.Gateways.MaxReplicas = 6, 4 }, "maxReplicas (4) is below the 6 gateways"},
 		{func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas, c.Spec.Gateways.MaxReplicas = 1, 2 }, "maxReplicas (2) is below the 3 gateways"},
 		{func(c *v1.AerolCluster) { c.Spec.Federation = &v1.FederationSpec{} }, "idKeySecret.name is empty"},

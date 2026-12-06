@@ -71,6 +71,17 @@ func TestRenderedChartTemplates(t *testing.T) {
 				ic[0].Image != "registry.example/aerol/aerolvm:v0.7.2" || ic[0].TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
 				t.Fatalf("worker init containers = %+v", ic)
 			}
+			// The preflight reports what the worker will offer from the
+			// agent's own settings, the pool's applied (plan §11).
+			agentEnv := pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)].Env
+			for _, name := range offerEnv {
+				if got, want := envValue(ic[0].Env, name), envValue(agentEnv, name); got != want {
+					t.Fatalf("the preflight's %s = %q, the agent's %q", name, got, want)
+				}
+			}
+			if envValue(ic[0].Env, "SB_HOST_RUNTIMES") == "" {
+				t.Fatal("the preflight gets no SB_HOST_RUNTIMES")
+			}
 			// Setup writes files: no privilege, no capability, none of the
 			// sandbox machinery the privileged agent mounts.
 			sc := ic[1].SecurityContext

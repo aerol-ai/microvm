@@ -47,8 +47,12 @@ func withNodeSeams(t *testing.T, root bool) nodejoin.Paths {
 	if err := os.WriteFile(p.EnvFile, []byte("SB_PAT_TOKEN=p\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	origPaths, origHost, origAPI, origKey := nodePaths, newNodeHost, nodeLocalAPI, nodeKeyTool
-	t.Cleanup(func() { nodePaths, newNodeHost, nodeLocalAPI, nodeKeyTool = origPaths, origHost, origAPI, origKey })
+	origPaths, origHost, origAPI, origKey, origGetenv := nodePaths, newNodeHost, nodeLocalAPI, nodeKeyTool, nodeGetenv
+	t.Cleanup(func() {
+		nodePaths, newNodeHost, nodeLocalAPI, nodeKeyTool, nodeGetenv = origPaths, origHost, origAPI, origKey, origGetenv
+	})
+	// Never this machine's own environment: a test sets what it reads.
+	nodeGetenv = func(string) string { return "" }
 	nodePaths = func() nodejoin.Paths { return p }
 	newNodeHost = func() nodejoin.Host { return nodeCLIHost{root: root} }
 	nodeLocalAPI = "http://127.0.0.1:1"
@@ -134,9 +138,19 @@ func TestNodeCommandsRun(t *testing.T) {
 	if err := os.WriteFile(p.BridgeNF, []byte("1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if code, out, _ = runNode("preflight", "--pod"); code != 0 || strings.Contains(out, "preflight failed") {
+	if code, out, _ = runNode("preflight", "--pod"); code != 0 || strings.Contains(out, "preflight failed") || strings.Contains(out, "offers:") {
 		t.Fatalf("preflight --pod on a good machine = %d\n%s", code, out)
 	}
+	// With the settings the chart gives the preflight container, it ends
+	// with what the worker will offer.
+	nodeGetenv = func(k string) string {
+		return map[string]string{"SB_HOST_RUNTIMES": "docker,gvisor,wasm", "SB_ENABLE_WASM": "true"}[k]
+	}
+	code, out, _ = runNode("preflight", "--pod")
+	if lines := strings.Split(strings.TrimSpace(out), "\n"); code != 0 || lines[len(lines)-1] != "offers: docker, gvisor, wasm" {
+		t.Fatalf("preflight --pod with the chart's settings = %d\n%s", code, out)
+	}
+	nodeGetenv = func(string) string { return "" }
 	if code, out, _ = runNode("preflight", "--pod", "--kvm", "-o", "json"); code != 1 || !strings.Contains(out, `"ok": false`) {
 		t.Fatalf("preflight --pod --kvm with no /dev/kvm = %d\n%s", code, out)
 	}

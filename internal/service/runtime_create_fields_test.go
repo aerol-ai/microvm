@@ -14,7 +14,7 @@ import (
 )
 
 // dockerOnly gives svc a node that offers docker only, as a node with no
-// other runtime switched on is set up (supportedRuntimesForConfig).
+// other runtime switched on is set up (config.AdvertisedRuntimes).
 func dockerOnly(svc *Service) {
 	svc.admitter = capacity.New(capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 16384, SupportedRuntimes: []string{models.RuntimeDocker}},
 		capacity.Limits{CPUReservationRatio: 1, MemoryReservationRatio: 1}, nil)
