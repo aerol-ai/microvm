@@ -13,6 +13,8 @@ This gives you three things:
 - **Your key policy decides.** You can turn the key off, or change the policy, at any time. A sandbox that cannot reach the key cannot start.
 - **Cloud identity works inside.** The sandbox's programs get an AWS role, and its token arrives sealed to a key only the guest holds.
 
+To compare confidential sandboxes with every other option, see [Choose a runtime](/choose-isolation/).
+
 ## How it works
 
 1. The worker boots the guest. Before any of the sandbox's code runs, the guest measures what it is into four PCRs and locks them: the image (PCR16), the profile (PCR17), the sandbox and its owner (PCR18), and the KMS key, role, region and issuer (PCR19). It leaves PCR20, the hand-off, open. An attestation document lists only the PCRs that are locked, so the guest's documents have no PCR20 yet.
