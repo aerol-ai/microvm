@@ -779,6 +779,15 @@ test("MicroVM.runtimes.list reads GET /v1/runtimes and maps every field", async 
         available: true,
         nodes: 1,
       },
+      {
+        name: "firecracker-nitro",
+        isolation: "hardware-vm",
+        backend: "nitro",
+        features: { snapshots: false, pause: false, moves: "none", warm_pool: "parked", confidential: false },
+        limits: { min_memory_mb: 256 },
+        available: true,
+        nodes: 3,
+      },
     ],
   };
   const { seen, fetchFn } = recordingFetch((request) =>
@@ -811,6 +820,15 @@ test("MicroVM.runtimes.list reads GET /v1/runtimes and maps every field", async 
       limits: { maxCheckpointMemoryMB: 1024 },
       available: true,
       nodes: 1,
+    },
+    {
+      name: "firecracker-nitro",
+      isolation: "hardware-vm",
+      backend: "nitro",
+      features: { snapshots: false, pause: false, moves: "none", warmPool: "parked", confidential: false },
+      limits: { minMemoryMB: 256 },
+      available: true,
+      nodes: 3,
     },
   ]);
   assert.deepEqual(

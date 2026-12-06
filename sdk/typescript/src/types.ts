@@ -1349,6 +1349,11 @@ export interface RuntimeFeatures {
 /** Fixed limits a runtime has, whatever the operator sets. */
 export interface RuntimeLimits {
   /**
+   * The least memory a create of this runtime may ask for, in MiB, such as
+   * 256 for `firecracker-nitro`. A smaller `memoryMB` is refused.
+   */
+  minMemoryMB?: number;
+  /**
    * The most memory a checkpoint can restore, in MiB. A bigger sandbox
    * still runs, but cannot come back from a passivation or a move.
    */

@@ -18,7 +18,8 @@ func TestRuntimesList(t *testing.T) {
 		gotTeam = r.Header.Get(HeaderTeam)
 		_, _ = w.Write([]byte(`{"runtimes":[` +
 			`{"name":"firecracker","isolation":"hardware-vm","backend":"kvm","features":{"snapshots":true,"pause":true,"moves":"memory","warm_pool":"snapshot","confidential":false},"available":true},` +
-			`{"name":"wasm","isolation":"wasm","features":{"moves":"memory","warm_pool":"parked"},"limits":{"max_checkpoint_memory_mb":1024},"available":false}]}`))
+			`{"name":"wasm","isolation":"wasm","features":{"moves":"memory","warm_pool":"parked"},"limits":{"max_checkpoint_memory_mb":1024},"available":false},` +
+			`{"name":"firecracker-nitro","isolation":"hardware-vm","backend":"nitro","features":{"moves":"none","warm_pool":"parked"},"limits":{"min_memory_mb":256},"available":true}]}`))
 	}))
 	defer server.Close()
 	client, err := NewClientWithConfig(&sdktypes.MicroVMConfig{PATToken: "avm_tenant", APIUrl: server.URL, Team: "payments"})
@@ -32,16 +33,19 @@ func TestRuntimesList(t *testing.T) {
 	if gotTeam != "payments" {
 		t.Fatalf("%s = %q, want payments", HeaderTeam, gotTeam)
 	}
-	if len(runtimes) != 2 {
-		t.Fatalf("listed %d runtimes, want 2: %+v", len(runtimes), runtimes)
+	if len(runtimes) != 3 {
+		t.Fatalf("listed %d runtimes, want 3: %+v", len(runtimes), runtimes)
 	}
-	fc, wasm := runtimes[0], runtimes[1]
+	fc, wasm, nitro := runtimes[0], runtimes[1], runtimes[2]
 	want := sdktypes.RuntimeFeatures{Snapshots: true, Pause: true, Moves: "memory", WarmPool: "snapshot"}
 	if fc.Name != "firecracker" || fc.Backend != "kvm" || !fc.Available || fc.Features != want || fc.Limits != nil || fc.Nodes != nil {
 		t.Fatalf("firecracker = %+v", fc)
 	}
 	if wasm.Available || wasm.Limits == nil || wasm.Limits.MaxCheckpointMemoryMB != 1024 || wasm.Backend != "" {
 		t.Fatalf("wasm = %+v", wasm)
+	}
+	if nitro.Backend != "nitro" || nitro.Features.WarmPool != "parked" || nitro.Limits == nil || *nitro.Limits != (sdktypes.RuntimeLimits{MinMemoryMB: 256}) {
+		t.Fatalf("firecracker-nitro = %+v, limits %+v", nitro, nitro.Limits)
 	}
 }
 
