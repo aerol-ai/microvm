@@ -124,7 +124,8 @@ func k8sPodModeChecks(ctx context.Context, env k8sEnv, o k8sVerifyOptions, pm *k
 	policies, err := k8sPolicies(ctx, env, pm.sandboxNS)
 	checks = append(checks, k8sSandboxPolicy(pm, nsLabels, policies, err))
 	if o.workerNamespace != o.namespace {
-		checks = append(checks, k8sGatewayPolicies(pm, o.workerNamespace, policies, err))
+		checks = append(checks, k8sGatewayPolicies(pm, o.workerNamespace, policies, err),
+			k8sCrossWorkerGateways(ctx, env, o, pm, policies, err))
 	}
 	return append(checks, k8sRuntimeClasses(ctx, env, pm, nsLabels))
 }

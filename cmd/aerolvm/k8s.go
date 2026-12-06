@@ -88,7 +88,7 @@ const (
 var k8sVerifyRules = []string{
 	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
-	k8sRuleGatewayPolicy, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
+	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
 	k8sLinksPassthrough, k8sRuleProbe,
 }
 
@@ -157,6 +157,8 @@ type k8sPod struct {
 		Name      string            `json:"name"`
 		Namespace string            `json:"namespace"`
 		Labels    map[string]string `json:"labels"`
+		// DeletionTimestamp is set on a pod Kubernetes is removing.
+		DeletionTimestamp string `json:"deletionTimestamp"`
 	} `json:"metadata"`
 	Spec struct {
 		NodeName                     string `json:"nodeName"`
@@ -180,6 +182,7 @@ type k8sPod struct {
 	} `json:"spec"`
 	Status struct {
 		PodIP string `json:"podIP"`
+		Phase string `json:"phase"`
 	} `json:"status"`
 }
 
@@ -187,7 +190,8 @@ type k8sContainer struct {
 	Name  string `json:"name"`
 	Image string `json:"image"`
 	Ports []struct {
-		ContainerPort int `json:"containerPort"`
+		ContainerPort int    `json:"containerPort"`
+		Protocol      string `json:"protocol"`
 	} `json:"ports"`
 	Env []struct {
 		Name  string `json:"name"`
@@ -1076,8 +1080,8 @@ func k8sOtherPodTargets(ctx context.Context, env k8sEnv) []string {
 // cluster mode that is every AerolVM pod's ports; only workers have a
 // sandbox bridge, and every worker's is at the same address, so each target
 // is tried once. A pod-mode worker has no bridge, and its sandbox pods
-// reach its egress gateway's ports by design (the gateway policy check
-// covers whose), so those are left out.
+// reach its egress gateway's ports by design, so those are left out here:
+// whose gateway a sandbox reaches is k8sCrossWorkerGateways's to try.
 func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions) []k8sCheck {
 	var targets []string
 	seen := map[string]bool{}
@@ -1335,6 +1339,12 @@ the worker egress policy it checks:
     (podMode.networkPolicyEnforced);
   - in cluster mode, each worker has its own gateway policy, and no policy
     lets sandbox pods reach another worker's gateway;
+  - in cluster mode, a probe sandbox reaches its own worker's gateway, and
+    no other worker's gateway answers it on any port. A connection or a
+    DNS reply fails; only a timed-out try passes. A try refused at once is
+    "not proven" (a skip), as the network may reject rather than drop. So
+    is the rule unless another worker runs a sandbox pod, before and after
+    the probe;
   - each RuntimeClass the workers name exists, and an admission policy
     refuses a sandbox pod that names none.
 The probe then uses the runtimes the install offers, unless

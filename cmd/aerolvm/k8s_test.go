@@ -110,6 +110,16 @@ type fakeK8s struct {
 	runtimeClasses      map[string]bool
 	admissionPolicies   string
 	admissionBindings   string
+	// The cross-worker gateway probe (k8s_crossgateway_test.go): the
+	// AerolNodes, the sandbox pods each read returns, in order (the last one
+	// repeats), what the probe sandbox prints for the command that carries
+	// its marker, and every kubectl call made.
+	aerolNodes   string
+	kubectlCalls []string
+	sandboxPods  []string
+	podReads     int
+	crossOut     string
+	crossErr     error
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -128,9 +138,19 @@ func (f *fakeK8s) env() k8sEnv {
 	}
 	return k8sEnv{
 		kubectl: func(_ context.Context, args ...string) ([]byte, error) {
+			f.kubectlCalls = append(f.kubectlCalls, strings.Join(args, " "))
 			switch {
+			case args[0] == "get" && args[1] == "aerolnodes":
+				return answer(f.aerolNodes)
 			case args[0] == "get" && args[1] == "pods" && args[3] == "kube-system":
 				return answer(f.dnsPods)
+			case args[0] == "get" && args[1] == "pods" && args[3] == k8sSandboxNS:
+				if len(f.sandboxPods) == 0 {
+					return nil, errors.New("forbidden")
+				}
+				i := min(f.podReads, len(f.sandboxPods)-1)
+				f.podReads++
+				return answer(f.sandboxPods[i])
 			case args[0] == "get" && args[1] == "pods" && args[3] == k8sWorkerNS:
 				return answer(f.workerPods)
 			case args[0] == "get" && args[1] == "pods":
@@ -192,6 +212,9 @@ func (f *fakeK8s) env() k8sEnv {
 			f.commands = append(f.commands, runtime+" "+image+" "+command)
 			if err := f.probeErrs[runtime]; err != nil {
 				return "", err
+			}
+			if strings.Contains(command, k8sCrossMarker) {
+				return f.crossOut, f.crossErr
 			}
 			return f.probeOut[runtime], f.probeErr
 		},
