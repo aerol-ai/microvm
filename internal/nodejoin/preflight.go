@@ -18,6 +18,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // Preflight (§4.3, CEO D7): checks the machine and the network before
@@ -52,6 +53,9 @@ type Report struct {
 	// settings to read: init and join, and a worker pod from an older chart.
 	Offers     []string     `json:"offers,omitempty"`
 	NotOffered []RuntimeOff `json:"not_offered,omitempty"`
+	// NoOffers says why the node runs no sandboxes at all, in place of
+	// Offers: its role is server or ingress alone.
+	NoOffers string `json:"no_offers,omitempty"`
 }
 
 // RuntimeOff is a runtime the node's settings list but switch off.
@@ -60,14 +64,36 @@ type RuntimeOff struct {
 	Why     string `json:"why"`
 }
 
-// offer fills Offers and NotOffered through the function the daemon
-// advertises with (config.AdvertisedRuntimes), so the report says what
-// placement and GET /v1/runtimes will see, not a second opinion of it.
-func (r *Report) offer(cfg config.Config) {
+// offer fills Offers and NotOffered through the rule the daemon advertises
+// with (runtimeoffer), so the report says what placement and GET
+// /v1/runtimes will see, not a second opinion of it. A node whose role
+// owns no sandboxes offers none, whatever its runtimes say: placement never
+// sends it a create.
+func (r *Report) offer(s runtimeoffer.Settings) {
+	if !runtimeoffer.IsWorker(s.NodeRole) {
+		r.NoOffers = "its role, " + strings.TrimSpace(s.NodeRole) + ", runs no sandboxes; only worker and mixed nodes do"
+		return
+	}
 	var off []string
-	r.Offers, off = cfg.AdvertisedRuntimes()
+	r.Offers, off = s.Runtimes()
 	for _, name := range off {
-		r.NotOffered = append(r.NotOffered, RuntimeOff{Runtime: name, Why: cfg.RuntimeSwitchedOff(name)})
+		r.NotOffered = append(r.NotOffered, RuntimeOff{Runtime: name, Why: s.SwitchedOff(name)})
+	}
+}
+
+// offerAs is offer for a node about to join as joinRole (--role, or the
+// token's): `sandboxd join` writes that role as SB_NODE_ROLE, so it decides
+// whether the node runs sandboxes, not what the env files say now. "" (no
+// join, no --role) keeps the env files' role. A server token's join with
+// --role mixed or server,worker runs sandboxes too; preflight cannot see
+// that flag, so the line says so.
+func (r *Report) offerAs(s runtimeoffer.Settings, joinRole string) {
+	if joinRole != "" {
+		s.NodeRole = joinRole
+	}
+	r.offer(s)
+	if joinRole == cluster.JoinRoleServer && r.NoOffers != "" {
+		r.NoOffers += ", and a join with --role mixed or server,worker makes it one"
 	}
 }
 
@@ -107,6 +133,9 @@ func (r Report) Print(w io.Writer) {
 		}
 		fmt.Fprintln(w, "not offered: "+strings.Join(parts, ", "))
 	}
+	if r.NoOffers != "" {
+		fmt.Fprintln(w, "offers: none ("+r.NoOffers+")")
+	}
 	if len(r.Offers) > 0 {
 		line := "offers: " + strings.Join(r.Offers, ", ")
 		if !r.OK() {
@@ -134,7 +163,8 @@ func (r Report) PrintJSON(w io.Writer) {
 		Checks     []Check      `json:"checks"`
 		Offers     []string     `json:"offers,omitempty"`
 		NotOffered []RuntimeOff `json:"not_offered,omitempty"`
-	}{r.OK(), r.Checks, r.Offers, r.NotOffered})
+		NoOffers   string       `json:"no_offers,omitempty"`
+	}{r.OK(), r.Checks, r.Offers, r.NotOffered, r.NoOffers})
 }
 
 // Limits of the checks.
@@ -494,12 +524,10 @@ func (pf *Preflighter) Run(ctx context.Context, o PreflightOptions) (Report, err
 		minFree = DefaultMinFreeBytes
 	}
 	var r Report
-	// What the node's env files say it will offer, as they say it now: a
-	// join that sets SB_NODE_ROLE later can still change the WASM and
-	// isolate lines.
-	r.offer(config.RuntimeOfferFromEnv(env.get))
+	offer := runtimeoffer.FromEnv(env.get)
 	if o.JoinURL == "" {
 		r.add(localChecks(pf.Host, pf.Paths, env, rolePorts(portsRole, true), minFree)...)
+		r.offerAs(offer, role)
 		return r, nil
 	}
 	joinURL, err := normalizeJoinURL(o.JoinURL)
@@ -521,5 +549,10 @@ func (pf *Preflighter) Run(ctx context.Context, o PreflightOptions) (Report, err
 	}
 	r.add(localChecks(pf.Host, pf.Paths, env, rolePorts(portsRole, false), minFree)...)
 	r.add(remote.checks...)
+	joinRole := role
+	if remote.role != "" {
+		joinRole = remote.role
+	}
+	r.offerAs(offer, joinRole)
 	return r, nil
 }

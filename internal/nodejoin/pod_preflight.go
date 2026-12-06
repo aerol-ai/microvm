@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // The worker pod's preflight (plans/kubernetes-v2-architecture.md P10): an
@@ -48,8 +48,8 @@ func PodPreflight(p Paths, firecracker string, get func(string) string) Report {
 	case PodFirecrackerNitro:
 		r.add(checkNitroDevice(p), checkNitroPool(p), checkNitroKernel(p))
 	}
-	if get != nil && strings.TrimSpace(get("SB_HOST_RUNTIMES")) != "" {
-		r.offer(config.RuntimeOfferFromEnv(get))
+	if get != nil && strings.TrimSpace(get(runtimeoffer.EnvHostRuntimes)) != "" {
+		r.offer(runtimeoffer.FromEnv(get))
 	}
 	return r
 }
@@ -201,7 +201,7 @@ func checkKVMSysfs(p Paths) Check {
 	c := Check{Name: "kvm", Status: StatusOK}
 	if _, err := os.Stat(p.KVMSysfs); err != nil {
 		c.Status, c.Detail = StatusFail, "this machine has no /dev/kvm ("+p.KVMSysfs+" is missing), and this worker pool runs Firecracker"
-		c.Fix = "use a metal machine or one with nested virtualization on (on EKS: m7i, c7i, r7i, m8i, c8i or r8i), or turn worker.firecracker off for this pool"
+		c.Fix = "use a metal machine or one with nested virtualization on (on EKS: m7i, c7i, r7i, m8i, c8i or r8i); worker.firecracker is on for every pool, so every pool needs such machines, or turn it off"
 		return c
 	}
 	c.Detail = "/dev/kvm is present (" + p.KVMSysfs + ")"

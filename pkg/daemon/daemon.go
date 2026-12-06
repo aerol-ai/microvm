@@ -312,15 +312,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	host.DiskTotalGB = max(cfg.HostDiskGB, 0)
 	host.GPUCount = cfg.HostGPUCount
 	host.GPUVendor = cfg.HostGPUVendor
-	advertised, switchedOff := cfg.AdvertisedRuntimes()
-	host.SupportedRuntimes = advertised
-	// A server records the Firecracker sandboxes it places here as
-	// confidential (internal/cluster fsm_confidential.go).
-	host.ConfidentialGuests, host.ConfidentialProfile, host.ConfidentialKMS = confidentialHost(cfg, advertised)
-	host.SealedEnv, host.ConfidentialEnvKey = sealedEnvHost(cfg, host.ConfidentialGuests)
-	host.PrivilegeMode = hostPrivilegeMode(cfg)
-	warnSwitchedOffRuntimes(logger, switchedOff)
-	host.Labels = hostLabels(cfg)
+	warnSwitchedOffRuntimes(logger, advertiseHost(cfg, &host))
 	// Phase 5: the per-VMM RSS sampler is constructed up front when
 	// firecracker is enabled so admission can be wired against it from
 	// the start (capacity holds the RSSSource by reference, not value).
@@ -2672,6 +2664,22 @@ func hostLabels(cfg config.Config) map[string]string {
 		out[cluster.CheckpointMovesLabel] = cluster.CheckpointMovesSplit
 	}
 	return out
+}
+
+// advertiseHost fills what this node's capacity tells the cluster about it,
+// beyond its size: the runtimes it offers, its confidential guests, its
+// privilege mode and its labels. It returns the SB_HOST_RUNTIMES names
+// dropped because their switch is off, which the daemon logs once. Static:
+// set once at start, before the admitter is made from host.
+func advertiseHost(cfg config.Config, host *capacity.HostInfo) (switchedOff []string) {
+	host.SupportedRuntimes, switchedOff = cfg.AdvertisedRuntimes()
+	// A server records the Firecracker sandboxes it places here as
+	// confidential (internal/cluster fsm_confidential.go).
+	host.ConfidentialGuests, host.ConfidentialProfile, host.ConfidentialKMS = confidentialHost(cfg, host.SupportedRuntimes)
+	host.SealedEnv, host.ConfidentialEnvKey = sealedEnvHost(cfg, host.ConfidentialGuests)
+	host.PrivilegeMode = hostPrivilegeMode(cfg)
+	host.Labels = hostLabels(cfg)
+	return switchedOff
 }
 
 // hostPrivilegeMode is the privilege mode this node's capacity reports, for

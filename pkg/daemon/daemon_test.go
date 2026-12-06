@@ -10,6 +10,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/privmode"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -148,6 +149,23 @@ func TestHostPrivilegeMode(t *testing.T) {
 		if got := hostPrivilegeMode(tc.cfg); got != tc.want {
 			t.Errorf("hostPrivilegeMode(engine %q, mode %q) = %q, want %q", tc.cfg.ContainerEngine, tc.cfg.PrivilegeMode, got, tc.want)
 		}
+	}
+}
+
+// TestAdvertiseHost: what the node's capacity says about it is set at
+// start, the privilege mode among it (plan §11): without it every node
+// shows "-" in `aerolvm get nodes`. Runtimes listed but switched off come
+// back for the start warning.
+func TestAdvertiseHost(t *testing.T) {
+	cfg := config.Config{PrivilegeMode: privmode.Split, ContainerEngine: models.ContainerEngineContainerd,
+		HostSupportedRuntimes: []string{models.RuntimeDocker, models.RuntimeWasm}, EnableFirecracker: true,
+		NodeLabels: map[string]string{"zone": "z-a"}}
+	host := capacity.HostInfo{CPUCores: 4}
+	off := advertiseHost(cfg, &host)
+	if host.PrivilegeMode != "split" || host.CPUCores != 4 || host.Labels["zone"] != "z-a" ||
+		strings.Join(host.SupportedRuntimes, ",") != "docker,firecracker" || strings.Join(off, ",") != "wasm" ||
+		host.ConfidentialGuests || host.SealedEnv {
+		t.Fatalf("host = %+v, switched off %v", host, off)
 	}
 }
 
