@@ -254,7 +254,7 @@ echo "== a size the pool has not parked: a miss, then learned"
 small='"cpu":0.25,"memory_mb":128,"disk_gb":1'
 out="$(create '{"image":"'"$image"'",'"$small"'}')"
 mid="$(j "d['id']" <<<"$out" 2>/dev/null)"
-[[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$mid" ]]; step $? "a size not parked makes its own pod ($mid)" "$out"
+[[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$mid-0" ]]; step $? "a size not parked makes its own pod ($mid)" "$out"
 destroy "$mid" >/dev/null
 wait_parked $((depth * 2)) 180; step $? "the pool learned that size and parked it" "$(parked | tr '\n' ' ')"
 out="$(create '{"image":"'"$image"'",'"$small"'}')"
@@ -327,7 +327,7 @@ dpod="$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)"
 if [[ "$depth" -ge 2 ]]; then
   [[ "$dpod" == aerolvm-park-* && "$dpod" != "$gone" ]]; step $? "a parked pod deleted by hand: the next create is served from another ($dpod)" "$out"
 else
-  [[ -n "$did" && "$dpod" == "$did" ]]; step $? "a parked pod deleted by hand, none other parked: the next create makes its own pod ($dpod)" "$out"
+  [[ -n "$did" && "$dpod" == "$did-0" ]]; step $? "a parked pod deleted by hand, none other parked: the next create makes its own pod ($dpod)" "$out"
 fi
 destroy "$did" >/dev/null
 wait_parked "$depth" 180; step $? "the pool parks again after the removed pod" "$(parked | tr '\n' ' ')"
