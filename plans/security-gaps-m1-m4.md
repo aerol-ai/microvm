@@ -3397,6 +3397,7 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Surfaced by: owner request R21 (D23)
   - Files: `pkg/models/types.go`, `pkg/api/v1/routes.go`, `sdk/*`, `cmd/aerolvm/`, `internal/agentmcp/`, `internal/nodejoin/pod_preflight.go`, `charts/aerolvm/templates/NOTES.txt`, `docs/src/content/docs/choose-isolation.mdx`, `docs/src/content.config.ts`, `charts/aerolvm/EVIDENCE.md`
   - Verify: `go test ./pkg/api/v1/... ./pkg/models/...`; each SDK's test suite; the docs-table test; `make docs-build`
+  - T13-B, the operator report (§11 PR 4), 2026-12-06: #1631 (`aerolvm get nodes -o wide` and `describe node` show privilege mode, backend and runtimes; `privilege_mode` in the capacity heartbeat; `sandboxd preflight` ends with what the node offers, from the same `config.AdvertisedRuntimes`, and checks nested virtualization) and #1632, stacked on it (the chart gives the worker preflight the agent's offer settings and the operator copies each pool's; the install notes list what each pool offers; `aerolvm k8s verify` reports each pool's runtimes and backend). T13 stays open until T13-A (feature-table docs) lands.
 
 _Effort ratios assumed: architecture work ~5x, features ~30x, tests ~50x (human ÷ CC)._
 
