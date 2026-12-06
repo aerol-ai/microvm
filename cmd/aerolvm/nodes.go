@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // Node verbs in kubectl grammar (plans/kubectl-style-cluster-ops.md §3.2,
@@ -56,6 +58,13 @@ type nodeRecord struct {
 		MemoryBudgetMB    int     `json:"memory_budget_mb"`
 		SandboxesActive   int     `json:"sandboxes_active"`
 		ParkedSlots       int     `json:"parked_slots,omitempty"`
+		// What the node offers (plan §11): its runtimes, from which the
+		// Firecracker backend follows (models.RuntimeBackend), whether its
+		// Nitro VMs are confidential, and its privilege mode, which a node
+		// on an older build does not send.
+		SupportedRuntimes  []string `json:"supported_runtimes,omitempty"`
+		ConfidentialGuests bool     `json:"confidential_guests,omitempty"`
+		PrivilegeMode      string   `json:"privilege_mode,omitempty"`
 	} `json:"capacity"`
 	// GET /v1/cluster/nodes/{id} only.
 	SandboxesOwned   int      `json:"sandboxes_owned"`
@@ -95,6 +104,46 @@ func (n nodeRecord) sandboxes() string {
 		return "-"
 	}
 	return strconv.Itoa(max(n.Capacity.SandboxesActive-n.Capacity.ParkedSlots, 0))
+}
+
+// runtimes is the node's offered runtimes, comma-joined as SB_HOST_RUNTIMES
+// writes them, or "-" when its last heartbeat named none. A stale heartbeat
+// still names them: they change only when the node restarts with new
+// settings.
+func (n nodeRecord) runtimes() string {
+	return dash(strings.Join(n.Capacity.SupportedRuntimes, ","))
+}
+
+// backend is the hardware the node runs Firecracker VMs on, so it needs no
+// field of its own in the heartbeat. "-" for a node that runs no VMs.
+func (n nodeRecord) backend() string { return dash(runtimeBackend(n.Capacity.SupportedRuntimes)) }
+
+// runtimeBackend is the backend that follows from the runtimes a node
+// offers, by the feature table (firecracker is kvm, firecracker-nitro is
+// nitro), or "" when it offers no VM runtime. A node offers one of the two,
+// never both (config.AdvertisedRuntimes); each is named once.
+func runtimeBackend(runtimes []string) string {
+	var backends []string
+	for _, rt := range runtimes {
+		if b := models.RuntimeBackend(rt); b != "" && !slices.Contains(backends, b) {
+			backends = append(backends, b)
+		}
+	}
+	return strings.Join(backends, ",")
+}
+
+// privilege is the node's privilege mode (single, split or pod), or "-"
+// from a node on a build that does not send it.
+func (n nodeRecord) privilege() string { return dash(n.Capacity.PrivilegeMode) }
+
+// backendDetail is describe's backend: the column's value, and on a Nitro
+// node whose VMs are confidential guests, that too.
+func backendDetail(n nodeRecord) string {
+	b := n.backend()
+	if n.Capacity.ConfidentialGuests {
+		b += " (confidential guests)"
+	}
+	return b
 }
 
 func percent(used, budget float64, ok bool) string {
@@ -286,8 +335,12 @@ func getNodes(ctx context.Context, a *app, c *commonFlags, call kindCall) int {
 		return exitOK
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 3, ' ', 0)
+	// What each node offers (plan §11) is in the wide view only, as kubectl
+	// keeps CONTAINER-RUNTIME there: the default stays five columns, and a
+	// script that reads the wide view by position still finds the columns
+	// it had, since the new ones come last.
 	if format == "wide" {
-		fmt.Fprintln(tw, "NAME\tROLE\tSTATUS\tVERSION\tSANDBOXES\tCPU\tMEMORY\tZONE\tAPI-URL")
+		fmt.Fprintln(tw, "NAME\tROLE\tSTATUS\tVERSION\tSANDBOXES\tCPU\tMEMORY\tZONE\tAPI-URL\tPRIVILEGE\tBACKEND\tRUNTIMES")
 	} else {
 		fmt.Fprintln(tw, "NAME\tROLE\tSTATUS\tVERSION\tSANDBOXES")
 	}
@@ -295,10 +348,10 @@ func getNodes(ctx context.Context, a *app, c *commonFlags, call kindCall) int {
 		r := n.rec
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s", r.NodeID, r.role(), r.status(), dash(r.Version), r.sandboxes())
 		if format == "wide" {
-			fmt.Fprintf(tw, "\t%s\t%s\t%s\t%s",
+			fmt.Fprintf(tw, "\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
 				percent(r.Capacity.ReservedCPU, r.Capacity.CPUBudget, r.hasHeartbeat()),
 				percent(float64(r.Capacity.ReservedMemoryMB), float64(r.Capacity.MemoryBudgetMB), r.hasHeartbeat()),
-				dash(r.Zone), dash(r.APIURL))
+				dash(r.Zone), dash(r.APIURL), r.privilege(), r.backend(), r.runtimes())
 		}
 		fmt.Fprintln(tw)
 	}
@@ -352,6 +405,9 @@ func describeNode(ctx context.Context, a *app, c *commonFlags, call kindCall) in
 		{"FSM ops version:", strconv.Itoa(r.FSMOpsVersion)},
 		{"Zone:", dash(r.Zone)},
 		{"Labels:", dash(strings.Join(labels, ","))},
+		{"Privilege mode:", r.privilege()},
+		{"Backend:", backendDetail(r)},
+		{"Runtimes:", r.runtimes()},
 		{"Sandboxes owned:", strconv.Itoa(r.SandboxesOwned)},
 		{"Sandboxes running:", running},
 	}

@@ -9,9 +9,15 @@ exit 0
     "host_memory_total_mb": 8192,
     "memory_budget_mb": 4096,
     "parked_slots": 1,
+    "privilege_mode": "single",
     "reserved_cpu": 2,
     "reserved_memory_mb": 1024,
-    "sandboxes_active": 3
+    "sandboxes_active": 3,
+    "supported_runtimes": [
+      "docker",
+      "gvisor",
+      "firecracker"
+    ]
   },
   "data_plane_host": "10.0.0.11",
   "drained": true,

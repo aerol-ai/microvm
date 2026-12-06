@@ -1989,8 +1989,16 @@ before T13. These PRs have built most of it since:
   columns; links from the confidential, pod mode and GPU pages; and
   `kubectl.mdx` lists `firecracker-nitro` as a `runtimeClassName`.
 
-Still open: T13-B (the operator report: preflight, `aerolvm k8s verify`,
-chart notes, `aerolvm get nodes`).
+- #1631 (T13-B, with #1632 merged into it): the operator report.
+  `aerolvm get nodes -o wide` and `describe node` show privilege mode,
+  backend and runtimes (`privilege_mode` rides the capacity heartbeat,
+  hidden from tenants); `sandboxd preflight` ends with what the node offers,
+  by the same rule as the daemon (`pkg/runtimeoffer`), and checks nested
+  virtualization; the worker preflight gets the agent's settings; the
+  install notes and `aerolvm k8s verify` list each pool's runtimes and
+  backend; a pool's default runtime is one sandboxd can start with.
+
+Still open: fleet admins' free capacity per pool on `GET /v1/runtimes`.
 
 **Who needs to find what:**
 
@@ -3424,7 +3432,7 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Surfaced by: owner request R21 (D23)
   - Files: `pkg/models/types.go`, `pkg/api/v1/routes.go`, `sdk/*`, `cmd/aerolvm/`, `internal/agentmcp/`, `internal/nodejoin/pod_preflight.go`, `charts/aerolvm/templates/NOTES.txt`, `docs/src/content/docs/choose-isolation.mdx`, `docs/src/content.config.ts`, `charts/aerolvm/EVIDENCE.md`
   - Verify: `go test ./pkg/api/v1/... ./pkg/models/...`; each SDK's test suite; the docs-table test; `make docs-build`
-  - Done so far (not the whole task): feature table and `GET /v1/runtimes` (#1374); SDK, CLI and MCP (#1456); create feedback (#1469, #1471); comparison page (#1373); Nitro row fix and the docs-table test (#1629); comparison rows, Kubernetes child page and `EVIDENCE.md` table (#1630). Left: the operator report (T13-B, built in parallel)
+  - Done so far (not the whole task): feature table and `GET /v1/runtimes` (#1374); SDK, CLI and MCP (#1456); create feedback (#1469, #1471); comparison page (#1373); Nitro row fix and the docs-table test (#1629); comparison rows, Kubernetes child page and `EVIDENCE.md` table (#1630); the operator report, T13-B (#1631, with #1632 merged into it): `aerolvm get nodes -o wide` shows privilege mode, backend and runtimes; `sandboxd preflight` ends with what the node offers and checks nested virtualization; the install notes and `aerolvm k8s verify` list each pool's runtimes and backend; a pool's default runtime is one sandboxd can start with. Left: fleet admins' free capacity per pool on `GET /v1/runtimes` (§11), so T13 stays open
 
 _Effort ratios assumed: architecture work ~5x, features ~30x, tests ~50x (human ÷ CC)._
 

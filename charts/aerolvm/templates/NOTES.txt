@@ -19,6 +19,7 @@ Each RuntimeClass in podMode.runtimeClasses must exist, or creates of its
 runtime wait and fail:
 
    kubectl get runtimeclass {{ include "aerolvm.podAllowedClasses" . | fromJsonArray | join " " }}
+{{- include "aerolvm.runtimeNotes" . }}
 
 The worker pod passes Pod Security restricted: label this namespace for it
 (pod-security.kubernetes.io/enforce=restricted).
@@ -185,6 +186,7 @@ renews its own API token, and once that expires (within 30 days) it can
 reach no server still in enterprise mode.
 {{- end }}
 {{- include "aerolvm.privilegeModeNotes" . }}
+{{- include "aerolvm.runtimeNotes" . }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 
 Health: every AerolNode says Serving; a worker that says Failed names the
@@ -235,6 +237,7 @@ AerolVM is starting in {{ .Release.Namespace }} ({{ .Values.mode }} mode).
 
    kubectl -n {{ .Release.Namespace }} get secret {{ include "aerolvm.tokenSecret" . }} -o jsonpath='{.data.SB_PAT_TOKEN}' | base64 -d
 {{- include "aerolvm.privilegeModeNotes" . }}
+{{- include "aerolvm.runtimeNotes" . }}
 
 Health: `kubectl -n {{ .Release.Namespace }} get pod {{ include "aerolvm.name" . }}-0` shows {{ if .Values.edge.enabled }}4/4{{ else }}3/3{{ end }} READY
 when sandboxd serves; `aerolvm health` (the CLI) reports the same through the API.

@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -44,6 +45,9 @@ var (
 	nodePaths    = nodejoin.DefaultPaths
 	nodeLocalAPI = ""
 	nodeKeyTool  = func(_ context.Context, args []string, out io.Writer) error { return runKeyCLI(args, out) }
+	// nodeGetenv is the worker pod's own settings, which preflight --pod
+	// reads for the runtimes the worker will offer.
+	nodeGetenv = os.Getenv
 )
 
 const initUsage = `usage: sudo sandboxd init [--role <role>] [--token <role>=<id.secret>[:<ttl>]]...
@@ -127,13 +131,17 @@ const preflightUsage = `usage: sandboxd preflight [--join <url> --token <id.secr
 
 Checks this machine, and with --join the network to the cluster, before init
 or join changes anything; prints a fix for each failure. With --join the
-join server dials this machine back on the ports its role needs.
+join server dials this machine back on the ports its role needs. It ends
+with the runtimes this node will offer ("offers:"), from its settings, and
+names any its settings list but switch off.
 
 --pod checks the machine a Kubernetes worker pod landed on (its preflight
 init container): cgroup v2, the kernel version and br_netfilter; with
---kvm /dev/kvm; with --nitro the Nitro Enclaves device, its memory pool and
-a kernel with the Nitro Sandboxes driver. Its last line names every
-failure, for the operator.
+--kvm /dev/kvm and whether nested virtualization gives it; with --nitro the
+Nitro Enclaves device, its memory pool and a kernel with the Nitro
+Sandboxes driver. Given the worker's settings (SB_HOST_RUNTIMES and the
+runtime switches), it prints what the worker will offer. On a failure its
+last line names every failure, for the operator.
 Exit status: 0 when nothing failed, 1 when a check failed, 2 for a usage error.
 `
 
@@ -412,7 +420,7 @@ func runPreflight(ctx context.Context, f *nodeFlags, host nodejoin.Host, paths n
 		case f.nitro:
 			backend = nodejoin.PodFirecrackerNitro
 		}
-		report := nodejoin.PodPreflight(paths, backend)
+		report := nodejoin.PodPreflight(paths, backend, nodeGetenv)
 		if f.output == "json" {
 			report.PrintJSON(stdout)
 		} else {

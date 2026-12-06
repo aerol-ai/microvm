@@ -34,7 +34,7 @@ In cluster mode (`mode: cluster`), each entry in `cluster.workerPools` is one ki
 
 - **Firecracker, WASM and V8 isolates are on in every pool or in none.** With `worker.firecracker.enabled`, every worker checks for `/dev/kvm` (or for Nitro), so every pool needs such machines. One cluster runs `firecracker` or `firecracker-nitro`, never both.
 - **A pool's `runtimes` picks between `docker` and `gvisor`.** `runc` and `docker` mean the same thing here. A pool with `runtimes: [gvisor]` never runs a sandbox on runc. After those names you may list `firecracker`, `firecracker-nitro`, `wasm` or `isolate`, as the examples below do, to show what the pool runs. Listing them does not turn them on or off: the `worker` values do that.
-- **List `docker`, `runc` or `gvisor` first.** If `worker.defaultRuntime` is not in the list, the AerolVM operator (the controller that manages worker pools) makes the first name the pool's default. A worker refuses to start with a VM, WASM or V8 default, so `runtimes: [firecracker-nitro]` alone leaves the pool's workers failing at start.
+- **List `docker`, `runc` or `gvisor` too.** If `worker.defaultRuntime` is not in the list, the AerolVM operator (the controller that manages worker pools) makes the first of `docker`, `runc` or `gvisor` in the list the pool's default. A worker refuses to start with a VM, WASM or V8 default. A pool that lists none of the three, such as `runtimes: [firecracker-nitro]`, is refused: `helm install` stops, and the `AerolCluster` says why.
 - **A pool with `runtimes` set labels its workers** `aerolvm.io/pool=<pool name>`. A create can ask for that label in `placement.labels`, to run on that pool only.
 
 A create never names a node pool. It names a runtime, and AerolVM sends it to a worker that offers that runtime. If no worker offers it, the create fails and lists the runtimes that are offered.
@@ -170,7 +170,10 @@ cluster:
 
 - **`aerolvm get runtimes -o wide`** lists every runtime and whether the cluster offers it now. Fleet admins also see `NODES`: how many workers offer each one. A new pool counts once its workers join the cluster.
 - **A worker that fails its machine check** has the state `Failed`. Its `AerolNode` says which check failed: `kubectl -n aerolvm-system get aerolnode <name> -o jsonpath='{.status.reason}'`.
-- **`aerolvm k8s verify`** makes test sandboxes on the runtimes the install offers and checks that they cannot reach what they must not. It also prints each pool's privilege mode. See [Check a live install](/kubernetes/security/#check-a-live-install).
+- **The install notes** that `helm install` and `helm upgrade` print list what each pool offers, and the runtime a create that names none gets there.
+- **`aerolvm get nodes -o wide`** adds three columns at the end: `PRIVILEGE` (`single`, `split` or `pod`), `BACKEND` (`kvm` or `nitro`, for Firecracker VMs) and `RUNTIMES` (what the node offers). A node shows `-` when it reports none: a server, or a node on an older version. `aerolvm describe node <name>` shows the same three.
+- **A worker's machine check** ends its log with `offers:` and the runtimes the worker will offer. A runtime that its settings list but turn off is on a `not offered:` line, with the setting to change: `kubectl -n aerolvm-workers logs <worker pod> -c preflight`.
+- **`aerolvm k8s verify`** makes test sandboxes on the runtimes the install offers and checks that they cannot reach what they must not. It also prints each pool's privilege mode, and the runtimes each pool's workers will offer with their Firecracker backend. Those two lines never fail. See [Check a live install](/kubernetes/security/#check-a-live-install).
 
 ## Same thing from the SDK
 

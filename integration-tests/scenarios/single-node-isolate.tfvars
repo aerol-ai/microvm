@@ -9,7 +9,7 @@
 # default_with_gvisor), and its JS bundles are uploaded by the UCs over the API.
 #
 # A single "mixed" node is both ingress and worker, so IsWorker() is true and
-# supportedRuntimesForConfig advertises "isolate" (EnableIsolate && IsWorker) —
+# runtimeoffer.Settings.Runtimes advertises "isolate" (EnableIsolate && IsWorker) —
 # without that, admission would reject every isolate create with
 # ErrNoPlacementTarget (the gvisor UC-87 class of bug). isolate runs in-process
 # via workerd (host-mediated, no KVM / bare metal), so the cheap t3.medium
