@@ -127,6 +127,7 @@ import type {
   ResizeOptions,
   RunCodeOptions,
   RuntimeInfo,
+  RuntimeFree,
   RuntimeLimits,
   Sandbox,
   SandboxSnapshot,
@@ -298,6 +299,14 @@ interface ApiRuntimeInfo {
   limits?: { min_memory_mb?: number; max_checkpoint_memory_mb?: number } | null;
   available?: boolean;
   nodes?: number | null;
+  free?: Array<{
+    pool?: string;
+    nodes?: number;
+    cpu?: number;
+    memory_mb?: number;
+    nitro_vcpus?: number | null;
+    nitro_memory_mb?: number | null;
+  }> | null;
 }
 
 function fromApiRuntimeInfo(r: ApiRuntimeInfo): RuntimeInfo {
@@ -327,6 +336,16 @@ function fromApiRuntimeInfo(r: ApiRuntimeInfo): RuntimeInfo {
   }
   // Only fleet admins get node counts; anyone else gets none at all.
   if (typeof r.nodes === "number") out.nodes = r.nodes;
+  // Free room is a fleet admin's too: absent, it stays absent.
+  if (Array.isArray(r.free)) {
+    out.free = r.free.map((f) => {
+      const free: RuntimeFree = { nodes: f.nodes ?? 0, cpu: f.cpu ?? 0, memoryMB: f.memory_mb ?? 0 };
+      if (f.pool) free.pool = f.pool;
+      if (typeof f.nitro_vcpus === "number") free.nitroVcpus = f.nitro_vcpus;
+      if (typeof f.nitro_memory_mb === "number") free.nitroMemoryMB = f.nitro_memory_mb;
+      return free;
+    });
+  }
   return out;
 }
 

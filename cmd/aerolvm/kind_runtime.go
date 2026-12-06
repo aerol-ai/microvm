@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -96,7 +98,7 @@ func getRuntimes(ctx context.Context, a *app, c *commonFlags, call kindCall) int
 	}
 	header := "NAME\tISOLATION\tBACKEND\tAVAILABLE\tSNAPSHOTS\tPAUSE\tMOVES\tWARM POOL"
 	if format == "wide" {
-		header += "\tCONFIDENTIAL\tMIN MEMORY\tCHECKPOINT MEMORY\tNODES"
+		header += "\tCONFIDENTIAL\tMIN MEMORY\tCHECKPOINT MEMORY\tNODES\tFREE"
 	}
 	rows := make([][]string, 0, len(runtimes))
 	for _, rt := range runtimes {
@@ -105,7 +107,7 @@ func getRuntimes(ctx context.Context, a *app, c *commonFlags, call kindCall) int
 		row := []string{r.Name, dash(r.Isolation), dash(r.Backend), yesNo(r.Available),
 			yesNo(f.Snapshots), yesNo(f.Pause), dash(f.Moves), dash(f.WarmPool)}
 		if format == "wide" {
-			row = append(row, yesNo(f.Confidential), minMemoryLimit(r.Limits), checkpointLimit(r.Limits), nodeCount(r.Nodes))
+			row = append(row, yesNo(f.Confidential), minMemoryLimit(r.Limits), checkpointLimit(r.Limits), nodeCount(r.Nodes), freeRoom(r.Free))
 		}
 		rows = append(rows, row)
 	}
@@ -138,4 +140,47 @@ func nodeCount(n *int) string {
 		return "-"
 	}
 	return strconv.Itoa(*n)
+}
+
+// freeRoom is the free room on the nodes that offer a runtime, all pools
+// added up: "6 cpu, 12288Mi", and for firecracker-nitro the Nitro figures
+// the nodes report ("nitro 15 vcpu, 4096Mi"). "-" for a caller the server
+// sends none to (anyone but a fleet admin). -o json and -o yaml keep the
+// per-pool entries.
+func freeRoom(pools []models.RuntimeFree) string {
+	if len(pools) == 0 {
+		return "-"
+	}
+	var cpu float64
+	var mem int
+	var nitroCPU, nitroMem *int
+	for _, p := range pools {
+		cpu += p.CPU
+		mem += p.MemoryMB
+		nitroCPU = sumOptional(nitroCPU, p.NitroVCPUs)
+		nitroMem = sumOptional(nitroMem, p.NitroMemoryMB)
+	}
+	out := strconv.FormatFloat(math.Round(cpu*100)/100, 'f', -1, 64) + " cpu, " + strconv.Itoa(mem) + "Mi"
+	var nitro []string
+	if nitroCPU != nil {
+		nitro = append(nitro, strconv.Itoa(*nitroCPU)+" vcpu")
+	}
+	if nitroMem != nil {
+		nitro = append(nitro, strconv.Itoa(*nitroMem)+"Mi")
+	}
+	if len(nitro) > 0 {
+		out += ", nitro " + strings.Join(nitro, ", ")
+	}
+	return out
+}
+
+func sumOptional(sum, n *int) *int {
+	if n == nil {
+		return sum
+	}
+	total := *n
+	if sum != nil {
+		total += *sum
+	}
+	return &total
 }

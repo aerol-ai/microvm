@@ -45,7 +45,7 @@ pub use types::{
     STATUS_REASON_RECONCILE, STATUS_REASON_RESTARTED, STATUS_REASON_USER_STOP,
 };
 use types::{CustomDomainListWire, ExposePortResponseWire, RuntimeListWire, WarmPoolListWire};
-pub use types::{RuntimeFeatures, RuntimeInfo, RuntimeLimits};
+pub use types::{RuntimeFeatures, RuntimeFree, RuntimeInfo, RuntimeLimits};
 pub use types::{ApiToken, ApiTokenList, CreateApiTokenOptions, CreatedApiToken, WhoAmI, WhoAmIPrincipal};
 pub use types::{CreateSandboxTokenOptions, ExposeVisibility, RevokeSandboxTokensResult, SandboxToken};
 pub use types::{
@@ -7911,6 +7911,7 @@ mod tests {
             {"name": "firecracker-nitro", "isolation": "hardware-vm", "backend": "nitro",
              "features": {"snapshots": false, "pause": false, "moves": "none", "warm_pool": "parked", "confidential": false},
              "limits": {"min_memory_mb": 256},
+             "free": [{"pool": "nitro", "nodes": 2, "cpu": 6.5, "memory_mb": 8192, "nitro_vcpus": 0, "nitro_memory_mb": 4096}, {"nodes": 1, "cpu": 1, "memory_mb": 512}],
              "available": true}
         ]});
         let (url, request_rx) = spawn_route_server(vec![("GET /v1/runtimes ", "200 OK", body.to_string())], 1);
@@ -7925,6 +7926,7 @@ mod tests {
         assert_eq!(docker.backend, None);
         assert_eq!(docker.limits, None);
         assert_eq!(docker.nodes, None, "a tenant gets no node count");
+        assert_eq!(docker.free, None, "a tenant gets no free room");
         assert!(docker.available);
         assert_eq!(
             docker.features,
@@ -7953,6 +7955,13 @@ mod tests {
         assert_eq!(nitro.backend.as_deref(), Some("nitro"));
         assert_eq!(nitro.features.warm_pool, "parked");
         assert_eq!(nitro.limits, Some(RuntimeLimits { min_memory_mb: Some(256), max_checkpoint_memory_mb: None }));
+        assert_eq!(
+            nitro.free,
+            Some(vec![
+                RuntimeFree { pool: Some("nitro".into()), nodes: 2, cpu: 6.5, memory_mb: 8192, nitro_vcpus: Some(0), nitro_memory_mb: Some(4096) },
+                RuntimeFree { pool: None, nodes: 1, cpu: 1.0, memory_mb: 512, nitro_vcpus: None, nitro_memory_mb: None },
+            ])
+        );
 
         let request = request_rx.recv().expect("request");
         assert_eq!(request.lines().next().unwrap_or_default(), "GET /v1/runtimes HTTP/1.1");
