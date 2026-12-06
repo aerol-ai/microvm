@@ -375,8 +375,9 @@ type RuntimeInfo = models.RuntimeListEntry
 type RuntimeFeatures = models.RuntimeFeatures
 
 // RuntimeLimits are fixed limits a runtime has whatever the operator sets.
-// MaxCheckpointMemoryMB is the most memory a checkpoint can restore (zero:
-// no such limit).
+// MinMemoryMB is the least memory a create may ask for (256 for
+// firecracker-nitro); MaxCheckpointMemoryMB is the most memory a checkpoint
+// can restore. Zero means no such limit.
 type RuntimeLimits = models.RuntimeLimits
 
 // CreateSandboxTokenOptions is the body of Sandbox.CreateToken: a signed

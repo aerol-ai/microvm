@@ -68,6 +68,7 @@ const kubernetesPages = [
     ['single-node', 'Single mode (quick start)'],
     ['eks', 'One-click EKS'],
     ['production', 'Production install'],
+    ['node-pools', 'Node pools for each option'],
     ['networking', 'HTTPS and networking'],
     ['security', 'Security'],
     ['pod-mode', 'Pod mode (no privileged pod)'],

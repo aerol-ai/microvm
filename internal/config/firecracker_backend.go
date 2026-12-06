@@ -5,27 +5,25 @@ import (
 	"path/filepath"
 
 	"github.com/aerol-ai/microvm/internal/privmode"
-	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // Firecracker backends (SB_FIRECRACKER_BACKEND) and Nitro modes
-// (SB_FIRECRACKER_NITRO_MODE). plans/security-gaps-m1-m4.md §4.3.
+// (SB_FIRECRACKER_NITRO_MODE). plans/security-gaps-m1-m4.md §4.3. The
+// backends are runtimeoffer's, which the CLI reads too.
 const (
-	FirecrackerBackendKVM   = "kvm"
-	FirecrackerBackendNitro = "nitro"
+	FirecrackerBackendKVM   = runtimeoffer.BackendKVM
+	FirecrackerBackendNitro = runtimeoffer.BackendNitro
 
 	FirecrackerNitroModeDirect       = "direct"
-	FirecrackerNitroModeConfidential = "confidential"
+	FirecrackerNitroModeConfidential = runtimeoffer.NitroModeConfidential
 )
 
 // FirecrackerRuntime is the runtime this node's Firecracker VMs are created
 // as: firecracker-nitro on the Nitro backend, firecracker otherwise. A node
 // offers one or the other, never both.
 func (c Config) FirecrackerRuntime() string {
-	if c.FirecrackerBackend == FirecrackerBackendNitro {
-		return models.RuntimeFirecrackerNitro
-	}
-	return models.RuntimeFirecracker
+	return runtimeoffer.FirecrackerRuntime(c.FirecrackerBackend)
 }
 
 // FirecrackerConfidential reports whether this node's Firecracker VMs are

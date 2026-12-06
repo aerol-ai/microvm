@@ -55,7 +55,9 @@ type fakeAPI struct {
 	goneAfter int
 	reads     map[string]int
 	// fail answers a call with this status when its "METHOD path" starts
-	// with a key; failOnce removes the key after one use.
+	// with a key (callMatches: a key ending in "$" must be the whole call:
+	// a sandbox's earlier pod name is a prefix of its name now); failOnce
+	// removes the key after one use.
 	fail     map[string]int
 	failOnce bool
 	// token is the bearer token every call must carry, when set.
@@ -362,7 +364,7 @@ func (f *fakeAPI) count(prefix string) int {
 	defer f.mu.Unlock()
 	n := 0
 	for _, c := range f.calls {
-		if strings.HasPrefix(c, prefix) {
+		if callMatches(c, prefix) {
 			n++
 		}
 	}
@@ -377,7 +379,7 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	for k, code := range f.fail {
-		if strings.HasPrefix(call, k) {
+		if callMatches(call, k) {
 			if f.failOnce {
 				delete(f.fail, k)
 			}
@@ -675,4 +677,13 @@ func (f *fakeAPI) watch(w http.ResponseWriter, r *http.Request, ns string) {
 			return
 		}
 	}
+}
+
+// callMatches reports whether call ("METHOD path") is what key names: the
+// whole call for a key ending in "$", else any call that starts with key.
+func callMatches(call, key string) bool {
+	if exact, ok := strings.CutSuffix(key, "$"); ok {
+		return call == exact
+	}
+	return strings.HasPrefix(call, key)
 }

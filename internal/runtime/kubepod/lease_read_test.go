@@ -232,12 +232,12 @@ func TestNoFencedPodBeforeTheFirstRead(t *testing.T) {
 	if err := h.d.specs.put(p); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, nil); !errors.Is(err, ErrNoLease) || creates() != 0 {
+	if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, nil); !errors.Is(err, ErrNoLease) || creates() != 0 {
 		t.Fatalf("fenced start before the first read = %v, pod creates %d", err, creates())
 	}
 	// The first read lands: both go through.
 	wl.set(time.Now().Add(15*time.Second), true)
-	if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, nil); err != nil || creates() != 1 {
+	if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, nil); err != nil || creates() != 1 {
 		t.Fatalf("fenced start after the first read = %v, pod creates %d", err, creates())
 	}
 	// An unfenced create is not held back.

@@ -40,8 +40,9 @@ privilegeMode: single
 #            its machine (Pod Security restricted); its only Kubernetes
 #            rights are pods create, delete, get, list and watch in the
 #            sandbox namespace. It costs speed: a create is a pod create
-#            (one to four seconds, by RuntimeClass). mode: single only for
-#            now (cluster mode's operator comes in M4 PR 10). It refuses at
+#            (one to four seconds, by RuntimeClass). It works in mode: single
+#            and mode: cluster (the operator makes each worker of
+#            cluster.workerPools a pod-mode worker; podMode below). It refuses at
 #            install what it cannot run: the edge, WASM, V8 isolates,
 #            Firecracker, external storage, gVisor moves, the SSH gateway,
 #            and the worker settings that need rights on its machine.

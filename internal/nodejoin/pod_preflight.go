@@ -5,8 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // The worker pod's preflight (plans/kubernetes-v2-architecture.md P10): an
@@ -29,18 +32,76 @@ const (
 )
 
 // PodPreflight runs the worker pod's checks. firecracker is the pool's
-// Firecracker backend: "kvm" adds the kvm check, "nitro" the Nitro
-// Enclaves checks, "" neither.
-func PodPreflight(p Paths, firecracker string) Report {
+// Firecracker backend: "kvm" adds the kvm and nested virtualization
+// checks, "nitro" the Nitro Enclaves checks, "" neither. get reads the
+// settings the chart gives this container, the agent's own (SB_HOST_RUNTIMES
+// and the runtime switches): with them the report ends with what the worker
+// will offer. A pod from an older chart has none, and gets no offers line
+// rather than a wrong one.
+func PodPreflight(p Paths, firecracker string, get func(string) string) Report {
 	var r Report
 	r.add(checkCgroupRequired(p), checkKernel(p), checkBridgeNF(p))
 	switch firecracker {
 	case PodFirecrackerKVM:
-		r.add(checkKVMSysfs(p))
+		kvm := checkKVMSysfs(p)
+		r.add(kvm, checkNestedVirt(p, kvm.Status == StatusOK))
 	case PodFirecrackerNitro:
 		r.add(checkNitroDevice(p), checkNitroPool(p), checkNitroKernel(p))
 	}
+	if get != nil && strings.TrimSpace(get(runtimeoffer.EnvHostRuntimes)) != "" {
+		r.offer(runtimeoffer.FromEnv(get))
+	}
 	return r
+}
+
+// checkNestedVirt says whether this machine gets its /dev/kvm through nested
+// virtualization: a VM (the CPU shows the hypervisor flag) whose host passes
+// virtualization through, as EC2's m8i does with
+// CpuOptions.NestedVirtualization=enabled. A metal machine has its own and
+// needs none. It never fails: the kvm check before it decides; this says
+// why a pool that has no /dev/kvm has none, and what to change.
+func checkNestedVirt(p Paths, kvm bool) Check {
+	c := Check{Name: "nested virt", Status: StatusOK}
+	vm, known := hypervisorFlag(p.CPUInfo)
+	const vmFix = "launch the machine with nested virtualization on (on EC2: CpuOptions.NestedVirtualization=enabled, on m8i, c8i, r8i, m7i, c7i or r7i), or use a metal machine"
+	switch {
+	case kvm && vm:
+		c.Detail = "found: this machine is a VM (its CPU shows the hypervisor flag) and has /dev/kvm, so its host passes virtualization through"
+	case kvm && known:
+		c.Detail = "not needed: no hypervisor flag, so this is a metal machine and /dev/kvm is its own"
+	case kvm:
+		c.Detail = "/dev/kvm is present; cannot tell if this machine is a VM (no CPU flags in " + p.CPUInfo + ")"
+	case vm:
+		c.Status, c.Fix = StatusWarn, vmFix
+		c.Detail = "not found: this machine is a VM (its CPU shows the hypervisor flag) without nested virtualization, so it has no /dev/kvm"
+	case known:
+		c.Status = StatusWarn
+		c.Detail = "not found: no hypervisor flag (a metal machine), and no /dev/kvm: virtualization is off in its firmware, or the kvm module is not loaded"
+		c.Fix = "turn on VT-x or AMD-V in the firmware, and load kvm_intel or kvm_amd"
+	default:
+		c.Status, c.Fix = StatusWarn, vmFix
+		c.Detail = "no /dev/kvm, and cannot tell if this machine is a VM (no CPU flags in " + p.CPUInfo + ")"
+	}
+	return c
+}
+
+// hypervisorFlag reads an x86 flags line of cpuinfo: vm says the CPU shows
+// the hypervisor flag, known that there was a flags line to read. Arm CPUs
+// list no such flag, so there it is unknown, not "metal".
+func hypervisorFlag(path string) (vm, known bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, false
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		key, flags, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(key) != "flags" {
+			continue
+		}
+		// Every CPU repeats the same flags; the first line is enough.
+		return slices.Contains(strings.Fields(flags), "hypervisor"), true
+	}
+	return false, false
 }
 
 // MinNitroKernel is the oldest parent kernel with the Nitro Sandboxes driver
@@ -140,7 +201,7 @@ func checkKVMSysfs(p Paths) Check {
 	c := Check{Name: "kvm", Status: StatusOK}
 	if _, err := os.Stat(p.KVMSysfs); err != nil {
 		c.Status, c.Detail = StatusFail, "this machine has no /dev/kvm ("+p.KVMSysfs+" is missing), and this worker pool runs Firecracker"
-		c.Fix = "use a metal machine or one with nested virtualization on (on EKS: m7i, c7i, r7i, m8i, c8i or r8i), or turn worker.firecracker off for this pool"
+		c.Fix = "use a metal machine or one with nested virtualization on (on EKS: m7i, c7i, r7i, m8i, c8i or r8i); worker.firecracker is on for every pool, so every pool needs such machines, or turn it off"
 		return c
 	}
 	c.Detail = "/dev/kvm is present (" + p.KVMSysfs + ")"

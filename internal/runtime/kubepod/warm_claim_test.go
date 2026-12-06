@@ -82,7 +82,7 @@ func TestWarmRaceForTheLastSlotGoesCold(t *testing.T) {
 	p := &flakyPool{}
 	d.SetWarmPool(p, nil)
 	st, err := d.Create(context.Background(), warmReq, testID, "tok", nil)
-	if err != nil || st.ContainerID != testID || p.misses != 1 {
+	if err != nil || st.ContainerID != testPod || p.misses != 1 {
 		t.Fatalf("Create = %+v, %v (acquires %d)", st, err, p.misses)
 	}
 }

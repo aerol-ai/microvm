@@ -141,8 +141,8 @@ func TestRenderPodShape(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := p.Metadata
-	if m.Name != "sb-0011223344556677" || m.Namespace != "aerolvm-sandboxes" {
-		t.Errorf("name = %s/%s", m.Namespace, m.Name)
+	if m.Name != "sb-0011223344556677-0" || m.Namespace != "aerolvm-sandboxes" || p.Spec.Hostname != "sb-0011223344556677" {
+		t.Errorf("name = %s/%s, hostname %q", m.Namespace, m.Name, p.Spec.Hostname)
 	}
 	wantLabels := map[string]string{
 		LabelName: "aerolvm", LabelComponent: "sandbox", LabelManagedBy: "aerolvm-worker", LabelWorker: "worker-0",
@@ -318,8 +318,8 @@ func TestRenderPodRefuses(t *testing.T) {
 }
 
 func TestPodName(t *testing.T) {
-	if got := podName("sb-0011223344556677"); got != "sb-0011223344556677" {
-		t.Errorf("a generated ID is its own pod name, got %q", got)
+	if got := podName("sb-0011223344556677"); got != "sb-0011223344556677-0" {
+		t.Errorf("a generated ID's pod name is the ID and -0, got %q", got)
 	}
 	odd := []string{"Sb-Upper", "sb_under", strings.Repeat("a", 64), "-lead", "trail-"}
 	seen := map[string]bool{}

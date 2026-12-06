@@ -17,6 +17,10 @@ var forbiddenDeps = []string{
 	"github.com/aerol-ai/microvm/internal/cluster",
 	"github.com/aerol-ai/microvm/internal/runtime",
 	"github.com/aerol-ai/microvm/internal/pool",
+	// sandboxd's config pulls in its cloud, KMS and telemetry clients
+	// (about 220 packages; the stripped binary nearly doubles). What the
+	// CLI needs of it, the runtime rule, is pkg/runtimeoffer.
+	"github.com/aerol-ai/microvm/internal/config",
 	"github.com/aerol-ai/microvm/pkg/api",
 	"github.com/aerol-ai/microvm/pkg/caddy",
 	"github.com/aerol-ai/microvm/pkg/daemon",

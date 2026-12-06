@@ -106,7 +106,7 @@ What a claim does, in order:
 
 Know this about warm sandboxes:
 
-- The pod keeps the pool's name (`aerolvm-park-...`) and its `aerolvm.io/warm-pool` label for its life, because a claim writes nothing to Kubernetes. The sandbox's `container_id` names its pod. The pod's hostname is that name too, not the sandbox ID.
+- The pod keeps the pool's name (`aerolvm-park-...-0`) and its `aerolvm.io/warm-pool` label for its life, because a claim writes nothing to Kubernetes. The sandbox's `container_id` names its pod. The pod's hostname is that name without the `-0`, not the sandbox ID.
 - Each parked pod is a real pod. It holds its CPU, memory and disk in the cluster, and counts against the worker's capacity until a create uses it. A create that does not fit takes the space of parked pods first.
 - A restarted worker removes the parked pods of the one before, and parks its own. A parked pod that Kubernetes removes (evicted, say) is dropped, and a create finds the next one.
 - A parked pod runs the image its tag named when the pod was made. If a tag moves (`latest`, say) and every create must get the new image, give the image by digest (`image@sha256:...`), or turn the pool off for it.
@@ -197,7 +197,7 @@ Each entry in `cluster.workerPools`:
 | `machine` | One machine's size, `cpu` and `memoryGiB`. The worker pod asks for nearly all of it. In pod mode the worker pod stays small, and `machine` is the default `quota`. | required |
 | `quota` | Pod mode only: what one worker may place, as `cpu` and `memoryGiB`, the CPU and memory of all its sandbox pods together, parked warm-pool pods included. The worker reports it as its capacity. See [Capacity](/kubernetes/pod-mode/#capacity). | `machine` |
 | `minWorkers`, `maxWorkers` | The floor and the cap, spread over the zones. | required |
-| `runtimes` | The only runtimes this pool's workers run, such as `[gvisor]`. | what `worker` allows |
+| `runtimes` | Which of `docker` and `gvisor` this pool's workers run, such as `[gvisor]`. `runc` means the same as `docker`. List `docker`, `runc` or `gvisor` first: when `worker.defaultRuntime` is not in the list, the AerolVM operator (the controller that manages worker pools) makes the first name the pool's default, and a worker will not start with a VM, WASM or V8 default. Firecracker, WASM and V8 isolates follow the `worker` values, so they run in every pool or in none. Listing them here does not change that. See [Node pools for each option](/kubernetes/node-pools/). | what `worker` allows |
 | `nodeSelector`, `tolerations` | Pick the pool's machines. | none |
 | `headroomPercent` | Free room kept in each zone. The operator adds a worker when a zone has less. At 0, it adds one only when a zone is full. Most pools want 10 to 20. | `0` |
 | `zoneLossReservePercent` | Extra room per zone, so a lost zone's sandboxes come back quickly. | `0` |

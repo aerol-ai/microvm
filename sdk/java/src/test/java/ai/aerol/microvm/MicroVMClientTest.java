@@ -2253,16 +2253,20 @@ class MicroVMClientTest {
     @Test
     void runtimesListReadsEveryFieldTheServerSends() throws Exception {
         List<String> requests = new ArrayList<>();
-        // Two rows as GET /v1/runtimes sends them: a VM with a backend and
-        // a fleet admin's node count, and a WASM row with limits and no
-        // backend, as a tenant sees it (no nodes).
+        // Three rows as GET /v1/runtimes sends them: a VM with a backend and
+        // a fleet admin's node count, a WASM row with limits and no
+        // backend, as a tenant sees it (no nodes), and a Nitro VM with a
+        // memory floor.
         String body = "{\"runtimes\":["
             + "{\"name\":\"firecracker\",\"isolation\":\"hardware-vm\",\"backend\":\"kvm\","
             + "\"features\":{\"snapshots\":true,\"pause\":true,\"moves\":\"memory\",\"warm_pool\":\"snapshot\",\"confidential\":false},"
             + "\"available\":true,\"nodes\":3},"
             + "{\"name\":\"wasm\",\"isolation\":\"wasm\","
             + "\"features\":{\"snapshots\":false,\"pause\":false,\"moves\":\"memory\",\"warm_pool\":\"parked\",\"confidential\":false},"
-            + "\"limits\":{\"max_checkpoint_memory_mb\":1024},\"available\":false,\"future_field\":\"ignored\"}"
+            + "\"limits\":{\"max_checkpoint_memory_mb\":1024},\"available\":false,\"future_field\":\"ignored\"},"
+            + "{\"name\":\"firecracker-nitro\",\"isolation\":\"hardware-vm\",\"backend\":\"nitro\","
+            + "\"features\":{\"snapshots\":false,\"pause\":false,\"moves\":\"none\",\"warm_pool\":\"parked\",\"confidential\":false},"
+            + "\"limits\":{\"min_memory_mb\":256},\"available\":true}"
             + "]}";
         HttpServer server = startServer(exchange -> {
             requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getRawPath()
@@ -2278,7 +2282,7 @@ class MicroVMClientTest {
             );
             List<ai.aerol.microvm.model.RuntimeInfo> runtimes = client.runtimes().list();
             assertEquals(List.of("GET /v1/runtimes team=payments"), requests);
-            assertEquals(2, runtimes.size());
+            assertEquals(3, runtimes.size());
 
             ai.aerol.microvm.model.RuntimeInfo fc = runtimes.get(0);
             assertEquals("firecracker", fc.name);
@@ -2298,8 +2302,15 @@ class MicroVMClientTest {
             assertNull(wasm.backend);
             assertEquals("parked", wasm.features.warmPool);
             assertEquals(Integer.valueOf(1024), wasm.limits.maxCheckpointMemoryMb);
+            assertNull(wasm.limits.minMemoryMb);
             assertFalse(wasm.available);
             assertNull(wasm.nodes);
+
+            ai.aerol.microvm.model.RuntimeInfo nitro = runtimes.get(2);
+            assertEquals("nitro", nitro.backend);
+            assertEquals("parked", nitro.features.warmPool);
+            assertEquals(Integer.valueOf(256), nitro.limits.minMemoryMb);
+            assertNull(nitro.limits.maxCheckpointMemoryMb);
         } finally {
             server.stop(0);
         }

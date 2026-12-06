@@ -47,11 +47,11 @@ func TestStartHandsOverToThePodItStarted(t *testing.T) {
 				handed = p
 				return nil
 			}
-			st, err := d.StartWithIdentityEnv(context.Background(), testID, testID, "tok", nil)
+			st, err := d.StartWithIdentityEnv(context.Background(), testPod, testID, "tok", nil)
 			if err != nil {
 				t.Fatalf("StartWithIdentityEnv = %v; a read after the start must not be needed", err)
 			}
-			if handed == nil || handed.Metadata.Name != testID || handed.Metadata.UID == "" || st.ContainerIP == "" {
+			if handed == nil || handed.Metadata.Name != testPod || handed.Metadata.UID == "" || st.ContainerIP == "" {
 				t.Fatalf("handed over to %+v, state %+v", handed, st)
 			}
 		})
@@ -66,11 +66,11 @@ func TestStartHandsOverToThePodItStarted(t *testing.T) {
 			uid = p.Metadata.UID
 			return errors.New("the pod did not take the adopt")
 		}
-		if _, err := d.StartWithIdentityEnv(context.Background(), testID, testID, "tok", nil); err == nil {
+		if _, err := d.StartWithIdentityEnv(context.Background(), testPod, testID, "tok", nil); err == nil {
 			t.Fatal("want the hand-over's error")
 		}
 		dc := f.deleteCalls()
-		if len(dc) != 1 || dc[0].uid != uid || f.get(testNS, testID) != nil || !hasSpec(d, testID) {
+		if len(dc) != 1 || dc[0].uid != uid || f.get(testNS, testPod) != nil || !hasSpec(d, testID) {
 			t.Fatalf("deletes %+v (uid %s); want the started pod stopped by UID and the spec kept", dc, uid)
 		}
 	})
@@ -85,8 +85,8 @@ func TestStopAndDestroyForgetAStaleLink(t *testing.T) {
 		put  *Pod
 		call func(d *Driver) error
 	}{
-		{"stop, no pod", nil, func(d *Driver) error { return d.Stop(context.Background(), testID) }},
-		{"stop, another worker's pod", podOf("worker-7", testID), func(d *Driver) error { return d.Stop(context.Background(), testID) }},
+		{"stop, no pod", nil, func(d *Driver) error { return d.Stop(context.Background(), testPod) }},
+		{"stop, another worker's pod", podOf("worker-7", testID), func(d *Driver) error { return d.Stop(context.Background(), testPod) }},
 		{"destroy, no pod", nil, func(d *Driver) error { return d.Destroy(context.Background(), sandboxOf(testID)) }},
 		{"destroy, another worker's pod", podOf("worker-7", testID), func(d *Driver) error {
 			return d.Destroy(context.Background(), sandboxOf(testID))
@@ -99,11 +99,11 @@ func TestStopAndDestroyForgetAStaleLink(t *testing.T) {
 			if tc.put != nil {
 				f.put(tc.put)
 			}
-			d.links[testID] = &podLink{uid: "uid-gone", base: "https://10.0.0.1:2281", client: &http.Client{Transport: httpsOnly{next: &http.Transport{}}}}
+			d.links[testPod] = &podLink{uid: "uid-gone", base: "https://10.0.0.1:2281", client: &http.Client{Transport: httpsOnly{next: &http.Transport{}}}}
 			if err := tc.call(d); err != nil {
 				t.Fatal(err)
 			}
-			if _, kept := d.links[testID]; kept {
+			if _, kept := d.links[testPod]; kept {
 				t.Fatal("the stale link is still cached")
 			}
 		})
@@ -115,13 +115,13 @@ func TestPodLinkTransport(t *testing.T) {
 	if err := h.create(t); err != nil {
 		t.Fatal(err)
 	}
-	l := h.d.links[testID]
+	l := h.d.links[testPod]
 	tr, ok := l.client.Transport.(httpsOnly)
 	if !ok || tr.next.IdleConnTimeout != linkIdleTimeout || linkIdleTimeout <= 0 {
 		t.Fatalf("link transport = %T: want the https-only pinned transport with an idle timeout", l.client.Transport)
 	}
 
-	base, rt, err := h.d.ToolboxChannel(context.Background(), testID)
+	base, rt, err := h.d.ToolboxChannel(context.Background(), testPod)
 	if err != nil || !strings.HasPrefix(base, "https://") {
 		t.Fatalf("ToolboxChannel = %q, %v", base, err)
 	}
@@ -151,8 +151,8 @@ func TestPodLinkTransport(t *testing.T) {
 	}
 
 	// Proving the pod again (a new UID) replaces the link.
-	h.d.links[testID].uid = "uid-older"
-	if _, err := h.d.link(context.Background(), testID, h.currentUID(), "127.0.0.1"); err != nil {
+	h.d.links[testPod].uid = "uid-older"
+	if _, err := h.d.link(context.Background(), testPod, h.currentUID(), "127.0.0.1"); err != nil {
 		t.Fatal(err)
 	}
 	if calls, _, _ := h.tb.snapshot(); countOf(calls, podtrust.IdentityPath) != 2 {
@@ -199,11 +199,11 @@ func TestProofWaitsForToolboxdToListen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := h2.d.proveWhenListening(ctx, addr, testID, "uid-1"); err == nil || time.Since(start) > 5*time.Second {
+	if _, err := h2.d.proveWhenListening(ctx, addr, testPod, "uid-1"); err == nil || time.Since(start) > 5*time.Second {
 		t.Fatalf("a pod that never listens = %v after %s", err, time.Since(start))
 	}
 	start = time.Now()
-	if _, err := h2.d.proveWhenListening(context.Background(), addr, testID, "uid-1"); !errors.Is(err, syscall.ECONNREFUSED) || time.Since(start) > h2.d.listenWait+5*time.Second {
+	if _, err := h2.d.proveWhenListening(context.Background(), addr, testPod, "uid-1"); !errors.Is(err, syscall.ECONNREFUSED) || time.Since(start) > h2.d.listenWait+5*time.Second {
 		t.Fatalf("listenWait %s: %v after %s; want the refusal, once the wait is over", h2.d.listenWait, err, time.Since(start))
 	}
 }
@@ -223,28 +223,28 @@ func TestARunningPodKeepsItsLink(t *testing.T) {
 	link := func() *podLink {
 		h.d.linkMu.Lock()
 		defer h.d.linkMu.Unlock()
-		return h.d.links[testID]
+		return h.d.links[testPod]
 	}
 	l := link()
 	h.f.setFail("DELETE ", 503, false)
-	if err := h.d.Stop(context.Background(), testID); err == nil {
+	if err := h.d.Stop(context.Background(), testPod); err == nil {
 		t.Fatal("Stop with the delete refused succeeded")
 	}
-	h.d.undo(context.Background(), testID, h.currentUID(), false)
+	h.d.undo(context.Background(), testPod, h.currentUID(), false)
 	if link() != l {
 		t.Fatal("a failed stop or clean-up dropped the running pod's link")
 	}
 	h.f.setFail("DELETE ", 0, false)
 
 	// Two callers prove the same pod at once: one link wins and both use it.
-	h.d.forgetLink(testID)
+	h.d.forgetLink(testPod)
 	var wg sync.WaitGroup
 	got := make([]*podLink, 4)
 	for i := range got {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			got[i], _ = h.d.link(context.Background(), testID, h.currentUID(), "127.0.0.1")
+			got[i], _ = h.d.link(context.Background(), testPod, h.currentUID(), "127.0.0.1")
 		}(i)
 	}
 	wg.Wait()
@@ -257,7 +257,7 @@ func TestARunningPodKeepsItsLink(t *testing.T) {
 	// The link is gone and the API server is down: the renewal proves the
 	// pod again with the keys it already holds, and grants.
 	h.d.renewAll(context.Background(), 5*time.Second)() // a list, while the API server is up
-	h.d.forgetLink(testID)
+	h.d.forgetLink(testPod)
 	h.f.setFail("GET ", 503, false)
 	grants := len(h.tb.grants())
 	h.d.renewAll(context.Background(), 5*time.Second)()
@@ -277,7 +277,7 @@ func TestAFailedProofIsNotRetried(t *testing.T) {
 	}
 	h.d.listenWait = 5 * time.Second
 	start := time.Now()
-	_, err := h.d.proveWhenListening(context.Background(), "127.0.0.1:"+strconv.Itoa(h.tb.port), testID, "uid-1")
+	_, err := h.d.proveWhenListening(context.Background(), "127.0.0.1:"+strconv.Itoa(h.tb.port), testPod, "uid-1")
 	if !errors.Is(err, ErrNotThisPod) || time.Since(start) > 2*time.Second {
 		t.Fatalf("a failed proof = %v after %s; want ErrNotThisPod at once", err, time.Since(start))
 	}

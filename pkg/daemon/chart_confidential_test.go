@@ -50,7 +50,7 @@ func TestChartConfidentialSettingsMakeNoControlPodAHost(t *testing.T) {
 				t.Fatalf("the %s starts with key %q, issuer %q, profiles %v, agents %v: not the chart's", role,
 					cfg.ConfidentialKMSKeyARN, cfg.IdentityIssuerURL, cfg.ConfidentialProfiles, cfg.ConfidentialAgentSHA256)
 			}
-			advertised, _ := supportedRuntimesForConfig(cfg)
+			advertised, _ := cfg.AdvertisedRuntimes()
 			guests, profile, kms := confidentialHost(cfg, advertised)
 			if guests || profile != "" || kms != "" {
 				t.Fatalf("the %s reports confidential guests %v, profile %q, KMS fingerprint %q: it runs no guest", role, guests, profile, kms)
@@ -73,7 +73,7 @@ func TestChartConfidentialSettingsMakeNoControlPodAHost(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sandboxd refuses the chart's confidential worker: %v", err)
 		}
-		advertised, _ := supportedRuntimesForConfig(cfg)
+		advertised, _ := cfg.AdvertisedRuntimes()
 		guests, profile, kms := confidentialHost(cfg, advertised)
 		if want := capacity.ConfidentialKMSFingerprint(key, issuer); !guests || profile != "sealed" || kms != want {
 			t.Fatalf("the worker reports (%v, %q, %q), want (true, sealed, %q)", guests, profile, kms, want)

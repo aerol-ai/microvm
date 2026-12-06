@@ -34,6 +34,9 @@ type ObjectMeta struct {
 
 // PodSpec is the part of core/v1 PodSpec the driver sets.
 type PodSpec struct {
+	// Hostname is the pod's hostname (podHostname). Set, the kubelet uses
+	// it instead of the pod's name.
+	Hostname                      string              `json:"hostname,omitempty"`
 	RuntimeClassName              string              `json:"runtimeClassName,omitempty"`
 	RestartPolicy                 string              `json:"restartPolicy,omitempty"`
 	AutomountServiceAccountToken  *bool               `json:"automountServiceAccountToken,omitempty"`

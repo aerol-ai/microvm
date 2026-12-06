@@ -23,7 +23,7 @@ Every node should show `Ready`, and one should show `Leader`. A node that shows 
 sudo sandboxd preflight
 ```
 
-It checks the disk space, the ports, the clock and more. It prints a `fix:` line for each problem it finds.
+It checks the disk space, the ports, the clock and more. It prints a `fix:` line for each problem it finds. Its last line, `offers:`, lists the runtimes the node will offer. A runtime that the node's settings list but turn off is on the `not offered:` line, with the setting to turn on.
 
 ### 3. Read the log
 

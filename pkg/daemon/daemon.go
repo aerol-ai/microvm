@@ -312,14 +312,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	host.DiskTotalGB = max(cfg.HostDiskGB, 0)
 	host.GPUCount = cfg.HostGPUCount
 	host.GPUVendor = cfg.HostGPUVendor
-	advertised, switchedOff := supportedRuntimesForConfig(cfg)
-	host.SupportedRuntimes = advertised
-	// A server records the Firecracker sandboxes it places here as
-	// confidential (internal/cluster fsm_confidential.go).
-	host.ConfidentialGuests, host.ConfidentialProfile, host.ConfidentialKMS = confidentialHost(cfg, advertised)
-	host.SealedEnv, host.ConfidentialEnvKey = sealedEnvHost(cfg, host.ConfidentialGuests)
-	warnSwitchedOffRuntimes(logger, switchedOff)
-	host.Labels = hostLabels(cfg)
+	warnSwitchedOffRuntimes(logger, advertiseHost(cfg, &host))
 	// Phase 5: the per-VMM RSS sampler is constructed up front when
 	// firecracker is enabled so admission can be wired against it from
 	// the start (capacity holds the RSSSource by reference, not value).
@@ -2199,87 +2192,6 @@ func registerSlotPoolsProvider(cfg config.Config, client any, pools func(context
 	})
 }
 
-// supportedRuntimesForConfig builds the host's advertised runtime list from the
-// daemon config. This is what cluster placement (placement.go nodeFits) filters
-// candidate nodes against: a runtime absent here makes the host an invalid
-// placement target for that runtime and every create is rejected with
-// ErrNoPlacementTarget — even single-node, which runs as a 1-member cluster.
-// The same list is what GET /v1/runtimes reports as available, and what a
-// refused create names as offered.
-//
-// SB_HOST_RUNTIMES (cfg.HostSupportedRuntimes) is the explicit override; when
-// unset we default to docker and then advertise each runtime the host actually
-// has enabled. Firecracker, WASM and isolate each gate on their own enable flag
-// so a host that wired the driver also tells the cluster it can place that
-// runtime.
-//
-// The flags gate SB_HOST_RUNTIMES too: a name it lists whose switch is off
-// (firecracker without SB_ENABLE_FIRECRACKER; wasm or isolate without its flag,
-// or on a node that is not a worker) is dropped and returned in switchedOff,
-// which the daemon logs once at start. Advertising it made GET /v1/runtimes
-// call it available and let placement send its creates to a node that refuses
-// every one. If nothing is left, the node advertises docker, as it does with
-// SB_HOST_RUNTIMES unset: an empty list would read as a legacy node that takes
-// any runtime.
-//
-// gVisor is the exception: it has no SB_ENABLE_* flag (it rides on the docker
-// driver + a runsc OCI runtime registered in daemon.json). Its capability is
-// only advertised via SB_HOST_RUNTIMES — which install.sh --with-gvisor now
-// writes. But a node configured with SB_RUNTIME=gvisor as its *default* runtime
-// can clearly run gVisor too, so infer the advertisement from cfg.Runtime as
-// well. Without this, such a node runs gVisor locally yet is invisible to
-// cluster placement and every gVisor create is rejected with
-// ErrNoPlacementTarget (the same class of bug the firecracker/wasm flags fixed).
-func supportedRuntimesForConfig(cfg config.Config) (runtimes, switchedOff []string) {
-	// A fresh slice: appending to cfg.HostSupportedRuntimes could write into
-	// the config's own backing array.
-	for _, name := range cfg.HostSupportedRuntimes {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		if runtimeSwitchedOff(cfg, name) {
-			switchedOff = append(switchedOff, name)
-			continue
-		}
-		runtimes = append(runtimes, name)
-	}
-	if len(runtimes) == 0 {
-		runtimes = []string{models.RuntimeDocker}
-	}
-	if cfg.Runtime == models.RuntimeGvisor {
-		runtimes = appendRuntimeIfMissing(runtimes, models.RuntimeGvisor)
-	}
-	if cfg.EnableFirecracker {
-		// One name per node: firecracker-nitro on the Nitro backend, so a
-		// create that asked for KVM's snapshots and pause never lands here.
-		runtimes = appendRuntimeIfMissing(runtimes, cfg.FirecrackerRuntime())
-	}
-	if cfg.EnableWasm && cfg.IsWorker() {
-		runtimes = appendRuntimeIfMissing(runtimes, models.RuntimeWasm)
-	}
-	if cfg.EnableIsolate && cfg.IsWorker() {
-		runtimes = appendRuntimeIfMissing(runtimes, models.RuntimeIsolate)
-	}
-	return runtimes, switchedOff
-}
-
-// runtimeSwitchedOff reports whether name is a runtime with its own switch
-// that this node has off. Names with no switch (docker, gvisor, the reserved
-// kata, free text) are never switched off here. The two Firecracker names
-// are one switch and the backend: only the node's own backend is on.
-func runtimeSwitchedOff(cfg config.Config, name string) bool {
-	switch name {
-	case models.RuntimeFirecracker, models.RuntimeFirecrackerNitro:
-		return !cfg.EnableFirecracker || name != cfg.FirecrackerRuntime()
-	case models.RuntimeWasm:
-		return !cfg.EnableWasm || !cfg.IsWorker()
-	case models.RuntimeIsolate:
-		return !cfg.EnableIsolate || !cfg.IsWorker()
-	}
-	return false
-}
-
 // warnSwitchedOffRuntimes logs, once at start, the SB_HOST_RUNTIMES names
 // this node does not advertise because their switch is off.
 func warnSwitchedOffRuntimes(logger *slog.Logger, switchedOff []string) {
@@ -2288,19 +2200,6 @@ func warnSwitchedOffRuntimes(logger *slog.Logger, switchedOff []string) {
 	}
 	logger.Warn("SB_HOST_RUNTIMES lists runtimes this node cannot run, so it does not advertise them: turn on SB_ENABLE_FIRECRACKER, SB_ENABLE_WASM or SB_ENABLE_ISOLATE (WASM and isolate run only on a worker; firecracker-nitro only with SB_FIRECRACKER_BACKEND=nitro, firecracker only without it), or remove them from SB_HOST_RUNTIMES",
 		"runtimes", strings.Join(switchedOff, ","))
-}
-
-func appendRuntimeIfMissing(runtimes []string, runtimeName string) []string {
-	runtimeName = strings.TrimSpace(runtimeName)
-	if runtimeName == "" {
-		return runtimes
-	}
-	for _, existing := range runtimes {
-		if strings.TrimSpace(existing) == runtimeName {
-			return runtimes
-		}
-	}
-	return append(runtimes, runtimeName)
 }
 
 // writeBypassMarker persists the current bypass flag for the next boot's
@@ -2765,6 +2664,39 @@ func hostLabels(cfg config.Config) map[string]string {
 		out[cluster.CheckpointMovesLabel] = cluster.CheckpointMovesSplit
 	}
 	return out
+}
+
+// advertiseHost fills what this node's capacity tells the cluster about it,
+// beyond its size: the runtimes it offers, its confidential guests, its
+// privilege mode and its labels. It returns the SB_HOST_RUNTIMES names
+// dropped because their switch is off, which the daemon logs once. Static:
+// set once at start, before the admitter is made from host.
+func advertiseHost(cfg config.Config, host *capacity.HostInfo) (switchedOff []string) {
+	host.SupportedRuntimes, switchedOff = cfg.AdvertisedRuntimes()
+	// A server records the Firecracker sandboxes it places here as
+	// confidential (internal/cluster fsm_confidential.go).
+	host.ConfidentialGuests, host.ConfidentialProfile, host.ConfidentialKMS = confidentialHost(cfg, host.SupportedRuntimes)
+	host.SealedEnv, host.ConfidentialEnvKey = sealedEnvHost(cfg, host.ConfidentialGuests)
+	host.PrivilegeMode = hostPrivilegeMode(cfg)
+	host.Labels = hostLabels(cfg)
+	return switchedOff
+}
+
+// hostPrivilegeMode is the privilege mode this node's capacity reports, for
+// `aerolvm get nodes` (plan §11). A pod-mode worker is "pod" whatever
+// SB_PRIVILEGE_MODE says: its sandboxd has no rights at all, and the chart
+// does not set the mode there. `aerolvm k8s verify` names the three the
+// same way (k8sPrivilegeMode).
+func hostPrivilegeMode(cfg config.Config) string {
+	if cfg.ContainerEngine == models.ContainerEngineKubepod {
+		return "pod"
+	}
+	if cfg.PrivilegeMode == "" {
+		// A Config that did not come through Load (privmode.Parse reads
+		// absent as single).
+		return string(privmode.Single)
+	}
+	return string(cfg.PrivilegeMode)
 }
 
 // confidentialHost is what this node's capacity says about confidential
