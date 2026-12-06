@@ -197,7 +197,17 @@ func (s *Service) localFree(runtimes map[string]int) map[string][]models.Runtime
 }
 
 // freeByRuntime adds up free room per runtime name and node pool.
-type freeByRuntime map[string]map[string]*models.RuntimeFree
+type freeByRuntime map[string]map[string]*freeEntry
+
+// freeEntry is one pool's sum, with how many of its nodes reported each
+// Nitro figure: list keeps a figure only when all of them did, so a pool
+// where some node reports none (an older build; a server-and-worker node,
+// whose own view comes from its lease) never reads as having only the
+// room the others report.
+type freeEntry struct {
+	models.RuntimeFree
+	nitroVCPUNodes, nitroMemNodes int
+}
 
 // add counts one node that offers runtime: its admitter's free CPU and
 // memory and, for firecracker-nitro, its free Nitro vCPUs and pool memory
@@ -206,12 +216,12 @@ func (f freeByRuntime) add(runtime string, snap capacity.Snapshot) {
 	pool := snap.Labels[models.NodePoolLabel]
 	byPool := f[runtime]
 	if byPool == nil {
-		byPool = map[string]*models.RuntimeFree{}
+		byPool = map[string]*freeEntry{}
 		f[runtime] = byPool
 	}
 	e := byPool[pool]
 	if e == nil {
-		e = &models.RuntimeFree{Pool: pool}
+		e = &freeEntry{RuntimeFree: models.RuntimeFree{Pool: pool}}
 		byPool[pool] = e
 	}
 	e.Nodes++
@@ -223,22 +233,33 @@ func (f freeByRuntime) add(runtime string, snap capacity.Snapshot) {
 	for _, p := range snap.SlotPools {
 		if p.Name == capacity.SlotPoolNitroVcpus {
 			e.AddNitroVCPUs(p.Free)
+			e.nitroVCPUNodes++
+			break
 		}
 	}
 	if snap.NitroMemoryFreeMB != nil {
 		e.AddNitroMemoryMB(*snap.NitroMemoryFreeMB)
+		e.nitroMemNodes++
 	}
 }
 
 // list is the entries per runtime, CPU rounded to hundredths so sums of
-// fractions read cleanly. Never nil: a cluster with no member has no free
-// room, which is not the same as not having read it.
+// fractions read cleanly, and each Nitro figure kept only when every node
+// in the entry reported it. Never nil: a cluster with no member has no
+// free room, which is not the same as not having read it.
 func (f freeByRuntime) list() map[string][]models.RuntimeFree {
 	out := make(map[string][]models.RuntimeFree, len(f))
 	for name, byPool := range f {
 		for _, e := range byPool {
-			e.CPU = math.Round(e.CPU*100) / 100
-			out[name] = append(out[name], *e)
+			free := e.RuntimeFree
+			free.CPU = math.Round(free.CPU*100) / 100
+			if e.nitroVCPUNodes < free.Nodes {
+				free.NitroVCPUs = nil
+			}
+			if e.nitroMemNodes < free.Nodes {
+				free.NitroMemoryMB = nil
+			}
+			out[name] = append(out[name], free)
 		}
 	}
 	return out

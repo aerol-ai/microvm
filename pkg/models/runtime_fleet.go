@@ -34,8 +34,10 @@ type RuntimeFree struct {
 	MemoryMB int     `json:"memory_mb"`
 	// NitroVCPUs is the free part of their Nitro sandbox vCPU budget (the
 	// nitro_vcpus slot pool), and NitroMemoryMB of their Nitro VM memory
-	// pool. Set on firecracker-nitro only, and only when some node in the
-	// entry reports it: a peer on an older build reports neither.
+	// pool. Set on firecracker-nitro only, and only when every node in the
+	// entry reports it: a peer on an older build reports neither, and a
+	// server-and-worker node reports no pool memory for itself, so a sum
+	// over only some nodes would read as the whole pool's room.
 	NitroVCPUs    *int `json:"nitro_vcpus,omitempty"`
 	NitroMemoryMB *int `json:"nitro_memory_mb,omitempty"`
 }

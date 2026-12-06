@@ -180,8 +180,15 @@ func TestListRuntimesFreeAndPodMode(t *testing.T) {
 	nitro1.Capacity.SlotPools = []capacity.SlotPool{{Name: capacity.SlotPoolNitroVcpus, Runtimes: []string{models.RuntimeFirecrackerNitro}, Total: 20, Free: 15}}
 	nitro1.Capacity.NitroMemoryFreeMB = intPtr(4096)
 	nitro2 := fleetMember("n2", "nitro", "single", 1.255, 1024, models.RuntimeGvisor, models.RuntimeFirecrackerNitro) // an older build: no Nitro figures
+	// A newer pool: n3 reports both Nitro figures, n4 only its vCPUs (a
+	// server-and-worker node: its own lease has no pool memory).
+	nitro3 := fleetMember("n3", "nitro-new", "single", 4, 4096, models.RuntimeFirecrackerNitro)
+	nitro3.Capacity.SlotPools = []capacity.SlotPool{{Name: capacity.SlotPoolNitroVcpus, Runtimes: []string{models.RuntimeFirecrackerNitro}, Total: 20, Free: 10}}
+	nitro3.Capacity.NitroMemoryFreeMB = intPtr(2048)
+	nitro4 := fleetMember("n4", "nitro-new", "single", 1, 512, models.RuntimeFirecrackerNitro)
+	nitro4.Capacity.SlotPools = nitro3.Capacity.SlotPools
 	members := []cluster.Member{
-		nitro1, nitro2,
+		nitro1, nitro2, nitro3, nitro4,
 		fleetMember("p1", "pods", "pod", 24, 98304, models.RuntimeGvisor, models.RuntimeDocker),
 		fleetMember("p2", "pods", "pod", 20, 65536, models.RuntimeDocker),
 		fleetMember("vm", "", "", 3.5, 2048, models.RuntimeWasm),
@@ -199,7 +206,11 @@ func TestListRuntimesFreeAndPodMode(t *testing.T) {
 		runtime string
 		want    []models.RuntimeFree
 	}{
-		{models.RuntimeFirecrackerNitro, []models.RuntimeFree{{Pool: "nitro", Nodes: 2, CPU: 3.26, MemoryMB: 9216, NitroVCPUs: intPtr(15), NitroMemoryMB: intPtr(4096)}}},
+		// A Nitro figure shows only when every node in the pool reported it:
+		// "nitro" has an older build (neither), "nitro-new" a node with no
+		// pool memory (vCPUs only).
+		{models.RuntimeFirecrackerNitro, []models.RuntimeFree{{Pool: "nitro", Nodes: 2, CPU: 3.26, MemoryMB: 9216},
+			{Pool: "nitro-new", Nodes: 2, CPU: 5, MemoryMB: 4608, NitroVCPUs: intPtr(20)}}},
 		// gVisor is on Nitro and pod-mode nodes: one entry per pool, sorted.
 		{models.RuntimeGvisor, []models.RuntimeFree{{Pool: "nitro", Nodes: 2, CPU: 3.26, MemoryMB: 9216}, {Pool: "pods", Nodes: 1, CPU: 24, MemoryMB: 98304}}},
 		{models.RuntimeDocker, []models.RuntimeFree{{Pool: "pods", Nodes: 2, CPU: 44, MemoryMB: 163840}}},
