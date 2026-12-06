@@ -3,7 +3,9 @@
 // start, destroy, ports), the toolbox file and exec endpoints, the exec
 // WebSocket, and sessions. Tests in agenttools, agentmcp and cmd/aerolvm
 // share it so the three layers are checked against the same wire behaviour.
-// It never imports server packages.
+// It imports no server package but internal/cloudidentity, for the
+// identity option's own checks (pure functions, no server state), so a
+// create is refused here as sandboxd refuses it.
 package agenttoolstest
 
 import (
@@ -26,6 +28,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -160,6 +163,13 @@ type Server struct {
 	// with a sealed env none opens, gets 409 confidential_unavailable
 	// (models.NewConfidentialInfo(nil) refuses every one).
 	Confidential *models.ConfidentialInfo
+	// ConfidentialKMS makes the fake's confidential nodes keep their disk
+	// key with the customer's KMS key (SB_CONFIDENTIAL_KMS_KEY_ARN), with
+	// the Confidential knob set. Then a confidential create needs an AWS
+	// role and may stop; without it, it takes no identity and no stop
+	// timer (models.RefuseConfidentialCreate). Only a KMS node opens a
+	// sealed env (confidential.OpensSealedEnv), so EnvKey.Info needs it.
+	ConfidentialKMS bool
 
 	// Observations.
 
@@ -416,7 +426,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := s.checkConfidentialLocked(&req); err != nil {
+	if err := s.checkCreateLocked(&req); err != nil {
 		s.mu.Unlock()
 		status, body := confidentialRefusal(err)
 		writeJSON(w, status, body)
@@ -439,6 +449,10 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		sb.Lifecycle = *req.Lifecycle
 	}
 	sb.Confidential = s.confidentialRowLocked(req.Confidential)
+	if idr := req.Identity; idr != nil {
+		sb.Identity = &models.SandboxIdentity{RoleTag: idr.RoleTag, Audience: idr.Audience, AWSRoleARN: idr.AWSRoleARN,
+			AzureClientID: idr.AzureClientID, AzureTenantID: idr.AzureTenantID, TokenFile: cloudidentity.TokenFile}
+	}
 	s.sandboxes[id] = sb
 	s.CreatedIDs = append(s.CreatedIDs, id)
 	drop := s.DropAfterCreate > 0

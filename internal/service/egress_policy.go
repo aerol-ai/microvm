@@ -86,7 +86,7 @@ func (s *Service) checkFirecrackerEgress(req *models.CreateSandboxRequest) error
 	// it can never have inspect or inject, even once Firecracker takes
 	// rules (confidential.go).
 	if s.firecrackerConfidential() {
-		if err := refuseConfidentialEgress(req.NetworkEgressRules); err != nil {
+		if err := models.RefuseConfidentialEgress(req.NetworkEgressRules); err != nil {
 			return err
 		}
 	}

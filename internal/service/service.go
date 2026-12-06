@@ -3279,7 +3279,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	// field reads on a confidential node.
 	kms := s.confidentialKMS()
 	if s.firecrackerConfidential() {
-		if err := refuseConfidentialCreate(&req, kms); err != nil {
+		if err := models.RefuseConfidentialCreate(&req, kms); err != nil {
 			return nil, err
 		}
 	}

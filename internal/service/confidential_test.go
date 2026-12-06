@@ -126,38 +126,6 @@ func TestConfidentialSandboxWithoutSecretsAndItsPolicy(t *testing.T) {
 	}
 }
 
-// refuseConfidentialCreate names the first path that would carry a secret,
-// in a fixed order: identity, inject, inspect, env. Identity and inject come
-// first because each brings env keys of its own.
-func TestRefuseConfidentialCreateOrder(t *testing.T) {
-	identity := &models.IdentityRequest{RoleTag: "reader"}
-	inject := []models.EgressRule{{Host: "a.example", Inject: &models.EgressInject{Header: "X-Key", SecretRef: "env:K"}}}
-	inspect := []models.EgressRule{{Host: "a.example", Inspect: true}}
-	env := map[string]string{"K": confidentialCanary}
-	for _, tc := range []struct {
-		name string
-		req  models.CreateSandboxRequest
-		want string // "" is no refusal
-	}{
-		{"nothing secret", models.CreateSandboxRequest{NetworkEgressRules: []models.EgressRule{{Host: "a.example"}}}, ""},
-		{"identity with its env", models.CreateSandboxRequest{Identity: identity, Env: env}, "cloud identity"},
-		{"inject with its env", models.CreateSandboxRequest{Env: env, NetworkEgressRules: inject}, "credential injection"},
-		{"inspect and env", models.CreateSandboxRequest{Env: env, NetworkEgressRules: inspect}, "TLS inspection"},
-		{"env alone", models.CreateSandboxRequest{Env: env}, "pass it as a sealed env"},
-	} {
-		err := refuseConfidentialCreate(&tc.req, false)
-		if tc.want == "" {
-			if err != nil {
-				t.Errorf("%s: %v, want none", tc.name, err)
-			}
-			continue
-		}
-		if !errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), confidentialCanary) {
-			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
-		}
-	}
-}
-
 // Only a registered driver that says so makes the node confidential.
 func TestFirecrackerConfidential(t *testing.T) {
 	svc, _, rt := newPolicyHarness(t)
@@ -171,27 +139,6 @@ func TestFirecrackerConfidential(t *testing.T) {
 	svc.SetFirecrackerRuntime(confidentialFC{firewalledFC{rt}})
 	if !svc.firecrackerConfidential() {
 		t.Fatal("a confidential driver")
-	}
-}
-
-// Lifecycle options that stop or start a sandbox are refused for a
-// confidential one; destroy timers are not.
-func TestRefuseConfidentialLifecycle(t *testing.T) {
-	for _, tc := range []struct {
-		l    *models.Lifecycle
-		want string
-	}{
-		{nil, ""},
-		{&models.Lifecycle{DestroyIfIdleFor: time.Hour, DestroyAtAge: time.Hour}, ""},
-		{&models.Lifecycle{StopIfIdleFor: time.Minute}, "stop timers"},
-		{&models.Lifecycle{StopAtAge: time.Hour}, "stop timers"},
-		{&models.Lifecycle{Serverless: true}, "serverless"},
-		{&models.Lifecycle{RestartOnFailure: true}, "restart_on_failure"},
-	} {
-		err := refuseConfidentialCreate(&models.CreateSandboxRequest{Lifecycle: tc.l}, false)
-		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), tc.want)) {
-			t.Errorf("%+v: %v, want %q", tc.l, err, tc.want)
-		}
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testDigestImage = "python@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -219,4 +220,94 @@ func TestMarkConfidential(t *testing.T) {
 	check(ListRuntimes(offers, false), false)
 	var nilResp *ListRuntimesResponse
 	nilResp.MarkConfidential(true)
+}
+
+// confidentialCanary stands in for a secret: no refusal may name it.
+const confidentialCanary = "bank-canary-c0nf1d"
+
+// testRoleARN is a placeholder role, in no real account.
+const testRoleARN = "arn:aws:iam::000000000000:role/test-role"
+
+// RefuseConfidentialCreate names the first path that would carry a secret,
+// in a fixed order: identity, inject, inspect, env. Identity and inject come
+// first because each brings env keys of its own.
+func TestRefuseConfidentialCreateOrder(t *testing.T) {
+	identity := &IdentityRequest{RoleTag: "reader"}
+	inject := []EgressRule{{Host: "a.example", Inject: &EgressInject{Header: "X-Key", SecretRef: "env:K"}}}
+	inspect := []EgressRule{{Host: "a.example", Inspect: true}}
+	env := map[string]string{"K": confidentialCanary}
+	for _, tc := range []struct {
+		name string
+		req  CreateSandboxRequest
+		want string // "" is no refusal
+	}{
+		{"nothing secret", CreateSandboxRequest{NetworkEgressRules: []EgressRule{{Host: "a.example"}}}, ""},
+		{"identity with its env", CreateSandboxRequest{Identity: identity, Env: env}, "cloud identity"},
+		{"inject with its env", CreateSandboxRequest{Env: env, NetworkEgressRules: inject}, "credential injection"},
+		{"inspect and env", CreateSandboxRequest{Env: env, NetworkEgressRules: inspect}, "TLS inspection"},
+		{"env alone", CreateSandboxRequest{Env: env}, "pass it as a sealed env"},
+	} {
+		err := RefuseConfidentialCreate(&tc.req, false)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v, want none", tc.name, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), confidentialCanary) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// Lifecycle options that stop or start a sandbox are refused for a
+// confidential one on a node without KMS; destroy timers are not.
+func TestRefuseConfidentialLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		l    *Lifecycle
+		want string
+	}{
+		{nil, ""},
+		{&Lifecycle{DestroyIfIdleFor: time.Hour, DestroyAtAge: time.Hour}, ""},
+		{&Lifecycle{StopIfIdleFor: time.Minute}, "stop timers"},
+		{&Lifecycle{StopAtAge: time.Hour}, "stop timers"},
+		{&Lifecycle{Serverless: true}, "serverless"},
+		{&Lifecycle{RestartOnFailure: true}, "restart_on_failure"},
+	} {
+		err := RefuseConfidentialCreate(&CreateSandboxRequest{Lifecycle: tc.l}, false)
+		if tc.want == "" && err != nil || tc.want != "" && (!errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%+v: %v, want %q", tc.l, err, tc.want)
+		}
+	}
+}
+
+// The create-time rules with KMS and without, side by side. A create
+// passes on exactly one kind of node: with an AWS role on a KMS node,
+// without any identity on a node without KMS.
+func TestRefuseConfidentialCreateWithKMS(t *testing.T) {
+	aws := &IdentityRequest{RoleTag: "deploy", AWSRoleARN: testRoleARN}
+	azure := &IdentityRequest{RoleTag: "deploy", AWSRoleARN: testRoleARN,
+		AzureClientID: "11111111-2222-3333-4444-555555555555", AzureTenantID: "11111111-2222-3333-4444-666666666666"}
+	stop := &Lifecycle{StopIfIdleFor: time.Minute, Serverless: true, RestartOnFailure: true}
+	for _, tc := range []struct {
+		name       string
+		req        CreateSandboxRequest
+		kms, plain string // "" is no refusal
+	}{
+		{"an AWS identity", CreateSandboxRequest{Identity: aws}, "", "cloud identity needs"},
+		{"no identity", CreateSandboxRequest{}, "aws_role_arn", ""},
+		{"an identity with no role", CreateSandboxRequest{Identity: &IdentityRequest{RoleTag: "deploy"}}, "aws_role_arn", "cloud identity needs"},
+		{"a blank role", CreateSandboxRequest{Identity: &IdentityRequest{RoleTag: "deploy", AWSRoleARN: " "}}, "aws_role_arn", "cloud identity needs"},
+		{"Azure too", CreateSandboxRequest{Identity: azure}, "AWS only", "cloud identity needs"},
+		{"stop, serverless, restart", CreateSandboxRequest{Identity: aws, Lifecycle: stop}, "", "stop timers"},
+		{"env", CreateSandboxRequest{Identity: aws, Env: map[string]string{"K": "v"}}, "pass it as a sealed env", "cloud identity needs"},
+	} {
+		for kms, want := range map[bool]string{true: tc.kms, false: tc.plain} {
+			req := tc.req
+			err := RefuseConfidentialCreate(&req, kms)
+			if want == "" && err != nil || want != "" && (!errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), want)) {
+				t.Errorf("%s (kms %v): %v, want %q", tc.name, kms, err, want)
+			}
+		}
+	}
 }
