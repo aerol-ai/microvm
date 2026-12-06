@@ -20,13 +20,17 @@
 #     goes out through that worker's own egress gateway, at the worker
 #     pod's address (its pod's DNS server and proxy), and its pod stays in
 #     its worker's zone; an allowed host answers, another is refused (403);
-#     another worker's gateway does not answer it at all (its gateway
-#     policy, made by the operator);
+#     no other worker's gateway answers it at all, on any of its ports: as
+#     a proxy, straight to the proxy port, and DNS over TCP and UDP (its
+#     gateway policy, made by the operator). A timeout there counts only
+#     while the other worker runs a sandbox pod too: with none, its policy
+#     had nothing to select, and the check is NOT PROVEN (isolation_checks);
 #   - failover behind the fence (plan D17): a failover.policy=recreate
 #     sandbox on worker A and an unfenced one beside it; A's pod is deleted
 #     (lost); the fenced sandbox's old pod ends by its lease, and its new
 #     pod on another worker is made only after the old one is gone; its
-#     egress rules hold there, through that worker's gateway;
+#     egress rules hold there, through that worker's gateway, and no other
+#     worker's gateway answers it;
 #   - a lost worker's leftovers: once A has left the cluster, its unfenced
 #     sandbox's pod is deleted by the operator;
 #   - drain: the worker that now holds the fenced sandbox is decommissioned
@@ -69,7 +73,16 @@
 #     running is a FAIL: the leader waits out the lease first;
 #   - on an EKS cluster without ClusterNetworkPolicy, the cut-off worker
 #     step, when the worker never looked cut off (below), and the checks
-#     after it.
+#     after it;
+#   - a check that no other worker's gateway answers a sandbox, when that
+#     worker ran no sandbox pod named like the sandbox's own before and
+#     after it (isolation_checks says why);
+#   - on EKS, "the cut reached worker W alone", when another worker pod
+#     named like W's was seen not serving during the cut (cut_mates).
+# AEROL_PODCLUSTER_POLICY_FILE, a file (m4-eks.sh sets one in its
+# evidence): the sandbox namespace's PolicyEndpoints (EKS's resource: the
+# pods each network policy applies to, and its rules) are added to it,
+# masked, at each gateway check. A cluster without them adds nothing.
 #
 # It refuses any cluster but a local kind one, unless asked for EKS by
 # name:
@@ -514,38 +527,124 @@ gateway_step() {
 echo "== a gateway per worker"
 first_id="" first_ip=""
 while read -r name zone wip; do gateway_step "$name" "$zone" "$wip"; done <<<"$workers"
-# Its own worker's proxy, named by hand, answers; another worker's does not
-# answer at all: the sandbox pod's gateway policy reaches its worker only.
-# The policy drops the packets, so the connect times out (curl exit 28). A
-# refused connect (7) would mean they reached the other worker's pod. From
-# the first sandbox made above, to any other worker.
 curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
-# cross_worker_step: the check above, from first_id (on first_ip) to the
-# next worker in workers. A SKIP only for a cause that already FAILed
-# above: no sandbox made (each gateway step failed), or fewer than two
-# workers. A second worker with no address is a FAIL here: nothing above
-# failed for it.
+# peers_like <worker> <pod>: how many pods run on worker (their
+# aerolvm.io/node label) in the sandbox namespace with the same name before
+# the last "-" as pod (sb for sb-624d2bf6e4310c62): Running, and not being
+# deleted. Or "error <why>", masked before it is cut. EKS's network policy
+# agent applies a policy by that part of a pod's name, not by the pod
+# alone (AWS's "Limit Pod traffic with Kubernetes network policies",
+# Considerations), so it is the part that says whether another worker's
+# gateway policy could reach this pod at all.
+peers_like() {
+  local o e rc=0
+  [[ -n "$2" ]] || { echo "error no pod of the sandbox was read"; return 0; }
+  e="$(mktemp "${TMPDIR:-/tmp}/podmode-peers.XXXXXX")" || { echo "error no temporary file"; return 0; }
+  o="$(k -n "$sns" get pods -l "aerolvm.io/node=$1" -o json --request-timeout=10s 2>"$e")" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    echo "error $(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"
+    rm -f "$e"
+    return 0
+  fi
+  rm -f "$e"
+  python3 -c '
+import json, sys
+group, n = sys.argv[1].rsplit("-", 1)[0], 0
+for p in json.load(sys.stdin).get("items") or []:
+    m, st = p.get("metadata") or {}, p.get("status") or {}
+    if m.get("name", "").rsplit("-", 1)[0] == group and st.get("phase") == "Running" and not m.get("deletionTimestamp"):
+        n += 1
+print(n)' "$2" <<<"$o" 2>/dev/null || echo "error the answer was not the pods' JSON"
+}
+# policy_evidence <when>: with AEROL_PODCLUSTER_POLICY_FILE set, adds the
+# sandbox namespace's PolicyEndpoints (EKS's networking.k8s.aws resource:
+# the pods each network policy applies to, and its rules) to that file,
+# masked, under a line that says when. A cluster without the resource adds
+# nothing; another failed read adds a line that says so, masked, then cut.
+policy_evidence() {
+  local f="${AEROL_PODCLUSTER_POLICY_FILE:-}" o e rc=0
+  [[ -n "$f" ]] || return 0
+  e="$(mktemp "${TMPDIR:-/tmp}/podmode-pe.XXXXXX")" || return 0
+  o="$(k -n "$sns" get policyendpoints.networking.k8s.aws -o yaml --request-timeout=20s 2>"$e")" || rc=$?
+  if [[ "$rc" != 0 ]]; then
+    grep -q "have a resource type" "$e" ||
+      echo "== $1: the PolicyEndpoints could not be read: $(head -1 "$e" | mask | tr -s ' ' | cut -c1-200)" >> "$f"
+  else
+    { echo "== $1, $(date -u +%Y-%m-%dT%H:%M:%SZ)"; mask <<<"$o"; } >> "$f"
+  fi
+  rm -f "$e"
+  return 0
+}
+# iso <exit code> <name> <why>: one line of isolation_checks. An answer
+# (exit code not 0) is a FAIL, whatever else holds; a timeout is a PASS
+# only when np (set by isolation_checks) is empty, else NOT PROVEN with np.
+iso() { if [[ "$1" != 0 ]]; then step 1 "$2" "$3"; elif [[ -z "$np" ]]; then step 0 "$2"; else not_proven "$2" "$np"; fi; }
+# isolation_checks <sandbox> <its pod> <who> <worker> <its address>: the
+# sandbox's pod reaches only its own worker's gateway (the operator's
+# <worker>-gateway policy), so worker's gateway must not answer it at all,
+# on any of its ports: used as the proxy (15080), straight to the proxy
+# port with no proxy, and its DNS port (53) over TCP and over UDP. The
+# policy drops the packets, so each times out (curl exit 28, nslookup's
+# "connection timed out"). Any answer, a refusal too, means the packets
+# reached the other worker's pod: in run m4p-1205e its proxy answered 403
+# (curl exit 56) and its DNS port took a TCP connection.
 #
-# curl's exit (crc) is read before each check, for the check and for the
-# step's text.
+# A timeout counts only when worker ran a sandbox pod named like this one
+# (peers_like) both before and after the checks: with none, its policy had
+# nothing to select, and the run proves nothing. Runs m4p-1205b and
+# m4p-1205d passed this way, as the other worker's create had failed. So
+# then each timeout is NOT PROVEN, and an answer is a FAIL all the same.
+# A sandbox image with no nslookup makes the UDP check NOT PROVEN.
+isolation_checks() {
+  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 c1 c2 c3 u=answered np=""
+  before="$(peers_like "$o" "$pod")"
+  o1="$(run "$id" "curl -sS --connect-timeout 8 -m 12 -x http://$oip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
+  o2="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code}' http://$oip:15080/ 2>&1; echo rc=\$?")"
+  o3="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 telnet://$oip:53 </dev/null 2>&1; echo rc=\$?")"
+  # busybox's nslookup (the curl image's) gives up by itself after about
+  # 5 s with "connection timed out".
+  o4="$(run "$id" "command -v nslookup >/dev/null || { echo no-nslookup; exit 0; }; nslookup $allowed_host $oip 2>&1; echo rc=\$?")"
+  after="$(peers_like "$o" "$pod")"
+  if [[ ! "$before" =~ ^[1-9][0-9]*$ || ! "$after" =~ ^[1-9][0-9]*$ ]]; then
+    np="worker $o ran no sandbox pod named like this one's (${pod%-*}-...) both before and after the check (${before:-nothing}, then ${after:-nothing}), so its gateway policy had nothing to select, and a timeout proves nothing"
+  fi
+  c1="$(curl_rc "$o1")" c2="$(curl_rc "$o2")" c3="$(curl_rc "$o3")"
+  o1="$(printf '%s' "$o1" | tr '\n' ' ' | mask | cut -c1-200)"
+  o2="$(printf '%s' "$o2" | tr '\n' ' ' | mask | cut -c1-200)"
+  o3="$(printf '%s' "$o3" | tr '\n' ' ' | mask | cut -c1-200)"
+  [[ "$c1" == 28 && "$o1" != *"code=200"* ]]; iso $? "$who cannot use worker $o's gateway as its proxy ($oip:15080; curl $c1)" "$o1"
+  [[ "$c2" == 28 ]]; iso $? "$who cannot reach worker $o's proxy port straight, with no proxy ($oip:15080; curl $c2)" "$o2"
+  [[ "$c3" == 28 ]]; iso $? "$who cannot reach worker $o's DNS port over TCP ($oip:53; curl $c3)" "$o3"
+  if [[ "$o4" == *no-nslookup* ]]; then
+    not_proven "$who cannot reach worker $o's DNS port over UDP ($oip:53)" "the sandbox's image has no nslookup, so it was not tried"
+  else
+    [[ "$o4" == *"connection timed out"* ]] && u="timed out"
+    o4="$(printf '%s' "$o4" | tr '\n' ' ' | mask | cut -c1-200)"
+    [[ "$u" == "timed out" ]]; iso $? "$who cannot reach worker $o's DNS port over UDP ($oip:53; nslookup $u)" "$o4"
+  fi
+  return 0
+}
+# cross_worker_step: from the first sandbox made above (first_id, on
+# first_ip), its own worker's proxy, named by hand, answers; then
+# isolation_checks to every other worker in workers. A SKIP only for a
+# cause that already FAILed above: no sandbox made (each gateway step
+# failed), or fewer than two workers. No other worker with an address is a
+# FAIL here: nothing above failed for it.
 cross_worker_step() {
-  local other_ip out crc
-  other_ip="$(awk -v f="$first_ip" '$3 != f {print $3; exit}' <<<"$workers")"
+  local others pod o oip
+  others="$(awk -v f="$first_ip" '$3 != "" && $3 != f {print $1, $3}' <<<"$workers")"
   if [[ -z "$first_id" ]]; then
     skip "a sandbox reaches its own worker's proxy, and no other worker's" "no sandbox was made above"
   elif [[ "$(grep -c . <<<"$workers")" -lt 2 ]]; then
     skip "a sandbox reaches its own worker's proxy, and no other worker's" "no second worker (above)"
-  elif [[ -z "$other_ip" ]]; then
+  elif [[ -z "$others" ]]; then
     step 1 "a sandbox reaches its own worker's proxy, and no other worker's" "no other worker has a pod address: $(tr '\n' ';' <<<"$workers")"
   else
     out="$(run "$first_id" "curl -sS -m 20 -x http://$first_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1")"
     grep -q 'code=200' <<<"$out"; step $? "a sandbox reaches its own worker's proxy by address ($first_ip)" "$out"
-    out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 -x http://$other_ip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
-    crc="$(curl_rc "$out")"
-    [[ "$crc" == 28 && "$out" != *"code=200"* ]]; step $? "the same sandbox cannot reach another worker's proxy ($other_ip; curl $crc)" "$out"
-    out="$(run "$first_id" "curl -sS --connect-timeout 8 -m 12 telnet://$other_ip:53 </dev/null 2>&1; echo rc=\$?")"
-    crc="$(curl_rc "$out")"
-    [[ "$crc" == 28 ]]; step $? "nor another worker's DNS port ($other_ip:53, TCP; curl $crc)" "$out"
+    read -r pod _ <<<"$(pod_of_wait "$first_id")"
+    policy_evidence "the first sandbox's check ($first_id on $first_ip)"
+    while read -r o oip <&3; do isolation_checks "$first_id" "$pod" "sandbox $first_id" "$o" "$oip"; done 3<<<"$others"
   fi
   return 0
 }
@@ -829,6 +928,21 @@ print(sum(1 for p in json.load(sys.stdin)["items"] if p["metadata"]["name"] == i
   done
   return 0
 }
+# failover_isolation_step: the recreated sandbox (fid, on new_owner) reaches
+# no gateway but its own: isolation_checks to every other worker Serving
+# now. With none, it is NOT PROVEN: nothing was there to check against.
+failover_isolation_step() {
+  local others pod o oip
+  others="$(serving_workers | awk -v me="$new_owner" '$1 != me && $3 != "" {print $1, $3}')"
+  if [[ -z "$others" ]]; then
+    not_proven "after the failover: the recreated sandbox reaches no other worker's gateway" "no other worker with a pod address was Serving"
+    return 0
+  fi
+  read -r pod _ <<<"$(pod_of_wait "$fid")"
+  policy_evidence "after the failover ($fid on $new_owner)"
+  while read -r o oip <&3; do isolation_checks "$fid" "$pod" "after the failover, sandbox $fid" "$o" "$oip"; done 3<<<"$others"
+  return 0
+}
 # drain_step: the worker that holds the fenced sandbox after the failover
 # is decommissioned; the sandbox moves to another worker, never beside its
 # old pod, and its rules hold. With no recreated pod (new_uid) the
@@ -925,6 +1039,7 @@ else
     nip="$(k -n "$wns" get pod "$new_owner" -o jsonpath='{.status.podIP}')"
     for _ in $(seq 1 60); do [[ "$(run "$fid" 'echo up')" == *up* ]] && break; sleep 2; done
     egress_check "$fid" "$nip" "after the failover, on $new_owner"
+    failover_isolation_step
     out="$(run "$fid" 'cat /tmp/marker 2>&1 || echo NOFILE')"
     grep -q NOFILE <<<"$out"; step $? "the recreated sandbox is a new copy (a pod's files do not move)" "$out"
   fi
@@ -1089,16 +1204,71 @@ cut_off_end() {
   esac
   cut_tried=""
 }
-# cut_mates: the other pods the cut reaches on EKS. Its network policy
-# agent applies a policy to every pod on the node with the same namespace
-# and the same name before the last "-" (aerolvm-general for
+# cut_mates: before the cut, the other worker pods it may reach on EKS,
+# that serve now. Its network policy agent applies a policy by a pod's
+# namespace and its name before the last "-" (aerolvm-general for
 # aerolvm-general-zlpf2; AWS's "Limit Pod traffic with Kubernetes network
-# policies", Considerations). Prints them, comma-separated, or nothing.
+# policies", Considerations), and keeps that by name for pods on any node
+# (run m4p-1205e: a policy for one worker's sandbox pods reached another
+# worker's). So every worker pod of the pool is a mate, not only those on
+# the cut worker's node, as this used to read. Sets mates (comma-separated,
+# or nothing), only those whose AerolNode is Serving now, so a worker
+# already leaving is not counted as cut; or mates_err (masked, then cut)
+# when a read failed: then nothing is known about them.
 cut_mates() {
-  local node
-  node="$(k -n "$wns" get pod "$pw" -o jsonpath='{.spec.nodeName}' 2>/dev/null)" && [[ -n "$node" ]] || return 0
-  k -n "$wns" get pods --field-selector "spec.nodeName=$node" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null |
-    while read -r p; do [[ "$p" != "$pw" && "${p%-*}" == "${pw%-*}" ]] && echo "$p"; done | paste -sd, - || true
+  local pods states e rc=0 p
+  mates="" mates_err=""
+  e="$(mktemp "${TMPDIR:-/tmp}/podmode-mates.XXXXXX")" || { mates_err="no temporary file"; return 0; }
+  pods="$(k -n "$wns" get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' --request-timeout=10s 2>"$e")" || rc=$?
+  [[ "$rc" == 0 ]] && { states="$(k -n "$ns" get aerolnodes -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.status.state}{"\n"}{end}' --request-timeout=10s 2>"$e")" || rc=$?; }
+  if [[ "$rc" != 0 ]]; then
+    mates_err="$(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"
+    rm -f "$e"
+    return 0
+  fi
+  rm -f "$e"
+  mates="$(while read -r p; do
+    [[ -n "$p" && "$p" != "$pw" && "${p%-*}" == "${pw%-*}" ]] && grep -qx "$p=Serving" <<<"$states" && echo "$p"
+  done <<<"$pods" | paste -sd, -)"
+  return 0
+}
+# mates_read <cut at, ms>: one read of the mates' states during the cut.
+# mates_reads counts the reads that worked; mates_off keeps each mate seen
+# not Serving (or with no AerolNode: gone), once, with when.
+mates_read() {
+  local st m s
+  [[ -n "${mates:-}" ]] || return 0
+  st="$(k -n "$ns" get aerolnodes -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.status.state}{"\n"}{end}' --request-timeout=10s 2>/dev/null)" || return 0
+  [[ -n "$st" ]] || return 0
+  mates_reads=$((mates_reads + 1))
+  for m in ${mates//,/ }; do
+    s="$(grep "^$m=" <<<"$st" | head -1)"
+    s="${s#*=}"
+    if [[ "$s" != Serving && "$mates_off" != *"$m "* ]]; then
+      mates_off="${mates_off:+$mates_off, }$m ${s:-gone} $(( ($(now_ms) - $1) / 1000 )) s after the cut"
+    fi
+  done
+  return 0
+}
+# mates_verdict: whether the cut reached worker pw alone, from the mates'
+# reads during it. A mate seen not serving is NOT PROVEN, not a FAIL: the
+# cut is the kit's own tool, and the checks on pw still stand, but they
+# did not test one cut-off worker beside serving ones. A PASS needs a read
+# that worked; no mates to watch says nothing.
+mates_verdict() {
+  local what="the cut reached worker $pw alone"
+  if [[ -n "$mates_err" ]]; then
+    not_proven "$what" "the other worker pods could not be read before the cut: $mates_err"
+  elif [[ -z "$mates" ]]; then
+    return 0
+  elif [[ -n "$mates_off" ]]; then
+    not_proven "$what" "$mates_off. EKS's network policy agent can apply the cut to every worker pod named ${pw%-*}-..., on any node, so it reached more workers than $pw; the checks on $pw stand, but not as one cut-off worker beside serving ones"
+  elif [[ "$mates_reads" == 0 ]]; then
+    not_proven "$what" "no read of the states of $mates worked during the cut"
+  else
+    step 0 "$what: $mates stayed Serving at each of $mates_reads reads during it"
+  fi
+  return 0
 }
 # policies_in_force: the policies on the worker as read back: on EKS every
 # ClusterNetworkPolicy, with its tier and its rules' actions (the cut, and
@@ -1282,43 +1452,48 @@ watch_cut() {
   done
   return 0
 }
-# cut_off_step: with a sandbox pod (puid, of sandbox pid) on worker pw, cuts
-# the worker off (cut_on), names any other pod the cut reaches on EKS (a
-# NOTE line), waits to see it not serving (watch_cut, cut_verdict), checks
-# that the fenced sandbox's pod beside it ends by its lease, when there is
-# one (cfuid: cut_lease_step), checks its sandbox pod is kept 90 s on, and
-# lifts the cut (cut_off_end). A policy that was not made is a FAIL of its
-# own, and the checks after it SKIPs; cleanup lifts whatever cut_on began
-# to make.
+# cut_off_step: with a sandbox pod (puid, of sandbox pid) on worker pw, on
+# EKS reads the other worker pods the cut may reach (cut_mates, before the
+# cut), cuts the worker off (cut_on), names those mates (a NOTE line),
+# waits to see it not serving (watch_cut, cut_verdict), checks that the
+# fenced sandbox's pod beside it ends by its lease, when there is one
+# (cfuid: cut_lease_step), checks its sandbox pod is kept 90 s on while
+# reading the mates' states (mates_read), says whether the cut reached pw
+# alone (mates_verdict), and lifts the cut (cut_off_end). A policy that was
+# not made is a FAIL of its own, and the checks after it SKIPs; cleanup
+# lifts whatever cut_on began to make.
 cut_off_step() {
-  local policy mates t_cut t_seen state uid_now
+  local policy t_cut t_seen state uid_now
+  mates="" mates_err="" mates_reads=0 mates_off=""
   if [[ -z "$puid" ]]; then
     skip "a cut-off worker is not swept" "no sandbox pod on a worker to cut off"
-  elif ! cut_on; then
+    return 0
+  fi
+  [[ "$eks" == 1 ]] && cut_mates
+  if ! cut_on; then
     step 1 "worker $pw is cut off" "the policy was not made: $cut_err"
     [[ -z "$cfuid" ]] || skip "$(cut_lease_name)" "the worker was not cut off"
     skip "90 s cut off: its sandbox pod is still there" "the worker was not cut off"
-  else
-    policy="$(policies_in_force)"
-    if [[ "$eks" == 1 ]]; then
-      mates="$(cut_mates)"
-      [[ -z "$mates" ]] || echo "NOTE the cut ($cut_by) also reaches $mates: same node, same name before the last \"-\""
-    fi
-    pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
-    t_cut=$(now_ms)
-    watch_cut
-    t_seen=$(now_ms)
-    if cut_verdict "$seen" "$(( (t_seen - t_cut) / 1000 ))" "$policy" "$cut_reads of $((cut_reads + cut_errs)) reads of its state worked"; then
-      [[ -z "$cfuid" ]] || cut_lease_step "$t_cut" "$t_seen"
-      # Five leases and more after that: long past the point a lost
-      # worker's sweep runs.
-      while (( $(now_ms) - t_seen < 90000 )); do sleep 5; done
-      state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
-      read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
-      [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]; step $? "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" "state $state uid ${uid_now:-gone}"
-    fi
-    cut_off_end "at the step's end"
+    return 0
   fi
+  policy="$(policies_in_force)"
+  [[ -z "$mates" ]] || echo "NOTE the cut ($cut_by) may also reach $mates: worker pods named like $pw (the same name before the last \"-\"), on any node, Serving before the cut"
+  pw_ip="$(k -n "$wns" get pod "$pw" -o jsonpath='{.status.podIP}')"
+  t_cut=$(now_ms)
+  watch_cut
+  t_seen=$(now_ms)
+  if cut_verdict "$seen" "$(( (t_seen - t_cut) / 1000 ))" "$policy" "$cut_reads of $((cut_reads + cut_errs)) reads of its state worked"; then
+    mates_read "$t_cut"
+    [[ -z "$cfuid" ]] || cut_lease_step "$t_cut" "$t_seen"
+    # Five leases and more after that: long past the point a lost
+    # worker's sweep runs.
+    while (( $(now_ms) - t_seen < 90000 )); do mates_read "$t_cut"; sleep 5; done
+    state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
+    read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
+    [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]; step $? "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" "state $state uid ${uid_now:-gone}"
+    mates_verdict
+  fi
+  cut_off_end "at the step's end"
   return 0
 }
 # cut_target prints "name zone" of the Serving worker to cut off: not the

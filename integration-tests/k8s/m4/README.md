@@ -28,7 +28,7 @@ run. Nor does an `INFO` line: a note from the proof.
 | `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
 | `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
 | `room` | a `FAIL` only when there is no room. Before the proof, the run frees what N1 left: it deletes each sandbox the API still lists, through the API, and the bench pod. N1's parked warm-pool pods go by themselves, 3 minutes after N1's last create of their kind (`values.yaml`: `podMode.warmPool.idleTTL`). A delete that fails (any answer but 2xx or 404), a list that fails or is not a JSON list, or a bench pod that would not go is an `INFO` line, and the run goes on: the wait below reads the cluster as it is. Then it waits up to `M4_ROOM_WAIT` (600 s) for room for one of the proof's sandbox pods in every zone: a Ready machine there that takes one, or a new machine. The NodePool's CPU limit is shared, so it must hold a new machine for every zone with no machine that takes one (`room.py`; each try goes to `evidence/room.txt`). Out of time, the line starts `kit capacity, not AerolVM` and gives the NodePool's limit, each zone's machines and the pods on each. Then the proof does not run, and `proof` is a `SKIP` line |
-| `proof` | no step of `podmode-cluster.sh` fails on this cluster: two or more workers Serving in two zones (waited for, up to 5 minutes), a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept, with the fenced sandbox beside it ended by its lease. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, and each `NOTE` (another pod the cut-off worker's cut reached) an `INFO` line, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
+| `proof` | no step of `podmode-cluster.sh` fails on this cluster: two or more workers Serving in two zones (waited for, up to 5 minutes), a gateway per worker, and no other worker's gateway answering a sandbox (below), failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept, with the fenced sandbox beside it ended by its lease. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, and each `NOTE` (the other worker pods the cut-off worker's cut may reach) an `INFO` line, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
 | `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, could not check (the leak check did not run), or the spend passed `M4_COST_LIMIT`. Any one makes the run exit 6, after it is torn down |
 
 N1 (`n1/bench.sh`, from a pod inside the cluster, with one worker open so
@@ -62,6 +62,26 @@ run no longer shows the machine a burst waited for.
 `n1-stats.py` prints p50, p90 and p99 per phase. The plan's targets
 (§6.4) are read against these numbers by hand; the run does not grade them.
 
+Sandboxes on different workers must stay apart. Each worker has its own
+egress gateway, and a sandbox may talk only to its own worker's gateway.
+The proof checks that from the first sandbox it makes, and again from the
+sandbox the failover made again on another worker. Every other worker's
+gateway must not answer at all, on any of its ports: used as a proxy,
+reached straight with no proxy, and DNS over TCP and over UDP. Each must
+time out; any answer, even a refusal, is a `FAIL`. A timeout counts only
+while the other worker runs a sandbox of its own, before and after the
+check. With none, that worker's gateway policy has nothing to select, so
+the timeout proves nothing, and the line is `NOT PROVEN`, not `PASS`. At
+each of these checks the proof also keeps the sandbox namespace's
+PolicyEndpoints (EKS's record of which pods each network policy applies
+to, and its rules), masked, in `evidence/policyendpoints.txt`. A cluster
+without them keeps nothing there.
+
+The run keeps EKS Auto Mode's network policy default, `DefaultAllow`
+(`nodes.yaml`). It is what a cluster has unless someone changes it, and
+AerolVM's own policies must keep sandboxes apart on it, with no
+cluster-wide deny behind them. So the run tests the default on purpose.
+
 ## What it costs
 
 From `cost.py` (on-demand prices for us-east-1, read on 2026-11-24 for
@@ -84,6 +104,11 @@ Run m4p-1205d cost $1.36. Its proof took 11.4 minutes, 5 of them a create
 that waited for a machine. The longest proof so far took 13.8 minutes
 (m4p-1205b). The wait for room before the proof adds at most 10 minutes,
 so the 25 minutes planned still cover it.
+Run m4p-1205e cost $1.26. Its proof took 12.4 minutes, its wait for room
+included. The stronger gateway checks add about 1.5 minutes: each check
+that should time out waits up to 8 s, and there are two more from the
+first sandbox and four for each other worker after the failover. So the
+plan and the costs above stand.
 
 The cost guards:
 
@@ -200,7 +225,7 @@ Settings (each is checked before anything runs):
 
 ## Not proven yet
 
-The kit has run end to end three times, and each time the leak check
+The kit has run end to end four times, and each time the leak check
 found nothing left.
 
 - m4p-1205b, on 2026-12-05, from main `f7a102abf`, cost $1.11. It showed
@@ -221,8 +246,41 @@ found nothing left.
   failover's fenced pod ended by its lease 17 s after its worker went, and
   the cut-off worker's within 45 s of the cut. A sandbox in us-east-1b
   passed. The FAIL was the kit's capacity, not AerolVM (below).
+- m4p-1205e, on 2026-12-06, from main `5da41cb93`, cost $1.26. The proof
+  gave 37 PASS and 2 FAIL. The wait for room worked: both zone creates
+  passed. Failover (its lease ended the old pod 17 s after the worker
+  went; the new pod 25 s after), drain (37 s) and the cut-off worker's
+  lease passed. The 2 FAILs were real (below).
 
 What is still open, and what the kit now does about it:
+
+- **Sandboxes on different workers stay apart.** The 2 FAILs of
+  m4p-1205e. A sandbox on one worker reached another worker's gateway:
+  that gateway's proxy answered it (with a refusal, 403), and its DNS
+  port took a TCP connection. Both should have timed out. It is an
+  AerolVM bug in how its per-worker network policies work on EKS, and it
+  is being fixed in its own change. The gateway still refused the
+  sandbox, but the network should never have let it get there. Earlier
+  runs passed this check only by luck: in m4p-1205b and m4p-1205d the
+  other worker had no sandbox running when it ran, so its policy had
+  nothing to select. The check is now harder to pass by luck, as
+  hardening (see "What it proves" above): it says `NOT PROVEN` when the
+  other worker runs no sandbox; it tries every gateway port, also
+  straight with no proxy and DNS over UDP; it runs again after the
+  failover; and it keeps the PolicyEndpoints as evidence. It does not run
+  from a sandbox the warm pool gave: that would need the pool taught on
+  two workers, with parked pods holding the machine room the wait for
+  room frees on purpose, and a refill wait, so it is not cheap.
+- **What else a cut reaches.** EKS's network policy agent can apply a
+  policy to every worker pod whose name matches the cut worker's up to
+  the last "-", on any node, not only to the pod it selects. The cut-off
+  step used to look only at pods on the cut worker's node. Now it names
+  every such worker pod Serving before the cut (a `NOTE` line), reads
+  their states while the cut is on, and says whether the cut reached the
+  one worker alone: a `PASS` when all of them stayed Serving, or
+  `NOT PROVEN` when one was seen not serving. The checks on the cut
+  worker stand either way, but then they did not test one cut-off worker
+  next to serving ones.
 
 - **Two workers Serving when the proof starts.** The FAIL of m4p-1205c.
   Both workers were Serving at the install. The proof read them once,
@@ -230,7 +288,7 @@ What is still open, and what the kit now does about it:
   Serving. The other, aerolvm-general-kert6 in us-east-1b, was Serving
   again by the cut-off step. The run kept nothing of its state at that
   read, so why it was not Serving is not known, and the check that a
-  sandbox reaches no other worker's proxy was a SKIP. The proof now waits
+  sandbox reaches no other worker's gateway was a SKIP. The proof now waits
   for two Serving workers in two zones, up to 5 minutes, reading every
   5 s, each kubectl call bounded at 10 s. Either way it prints every
   worker: its zone, state and reason, how long ago its status was

@@ -781,13 +781,16 @@ k() {
 // cut_off_step, the cut-off step's main flow: with no sandbox pod it is a
 // SKIP; a policy not made is a FAIL of its own (the SKIP after it is not
 // one), and nothing is lifted (cleanup does it on exit); a cut is always
-// lifted at the step's end, whatever the verdict; on EKS a NOTE names any
-// other pod the cut reaches, and on kind no one is asked.
+// lifted at the step's end, whatever the verdict; on EKS the worker pods
+// the cut may reach are read before it (cut_mates), a NOTE names them,
+// their states are read during the 90 s (mates_read), and mates_verdict
+// says whether the cut reached the worker alone; on kind no one is asked.
 func TestPodmodeClusterCutOffStep(t *testing.T) {
 	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 pid=sb-p puid="$STUB_PUID" cfuid="$STUB_CFUID" eks="$STUB_EKS" ns=aerolvm-system wns=aerolvm-workers failed="$STUB_FAILED" cut_by="" cut_err="" cut_tried=""
 cut_on() { echo cut_on >> "$OUT/calls"; if [ -n "$STUB_REFUSED" ]; then cut_err="$STUB_REFUSED"; return 1; fi; cut_by="$STUB_BY" cut_tried="$STUB_BY"; }
 policies_in_force() { printf '%s' "podcluster-partition Admin in:Deny out:Deny;"; }
-cut_mates() { echo cut_mates >> "$OUT/calls"; printf '%s' "$STUB_MATES"; }
+cut_mates() { echo cut_mates >> "$OUT/calls"; mates="$STUB_MATES" mates_err="${STUB_MATES_ERR:-}"; }
+mates_read() { [ -n "$mates" ] || return 0; echo "mates_read $1" >> "$OUT/calls"; mates_reads=$((mates_reads + 1)); mates_off="${STUB_MATE_OFF:-}"; }
 cut_endpoints() { echo "endpoints: none for podcluster-partition"; }
 k() { case "$*" in *podIP*) echo 10.0.1.9 ;; *"get aerolnode"*) echo "$STUB_STATE" ;; esac; }
 now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; echo $((n + 1)) > "$OUT/clock"; echo $((n * 30000)); }
@@ -795,52 +798,76 @@ watch_cut() { echo watch_cut >> "$OUT/calls"; seen="$STUB_SEEN" cut_reads=3 cut_
 cut_lease_step() { echo "cut_lease_step $1 $2" >> "$OUT/calls"; echo "PASS the lease check (stub)"; }
 pod_of_wait() { echo "sb-p aerolvm-general-zlpf2 $STUB_UID_NOW"; }
 sleep() { :; }
-cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict", "cut_lease_name", "cut_off_step"}, `cut_off_step; echo "failed=$failed"`)
+cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict", "cut_lease_name", "mates_verdict", "cut_off_step"}, `cut_off_step; echo "failed=$failed"`)
 	const w = "aerolvm-general-zlpf2"
 	const lease = "the fenced sandbox's pod on cut-off worker " + w + " ends by its lease"
+	const note = "NOTE the cut (ClusterNetworkPolicy) may also reach aerolvm-general-qafyx: worker pods named like " + w +
+		" (the same name before the last \"-\"), on any node, Serving before the cut\n"
+	// The clock's reads: the cut at 0, seen at 30 s, then the 90 s wait
+	// reads it at 60 s and 90 s after the cut (two mate reads) and stops at
+	// 120 s; one mate read comes before the wait.
+	const mateReads = "mates_read 0\nmates_read 0\nmates_read 0\n"
 	for _, c := range []struct {
-		name, puid, cfuid, failed, eks, refused, by, seen, mates, uidNow, want, calls string
+		name, puid, cfuid, failed, eks, refused, by, seen, mates, matesErr, mateOff, uidNow, want, calls string
 	}{
-		{"no sandbox pod, behind a FAIL", "", "", "1", "1", "", "", "", "", "",
-			"SKIP a cut-off worker is not swept: no sandbox pod on a worker to cut off\nfailed=1\n", ""},
-		{"the policy was not made", "u1", "", "0", "1", "could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server", "", "", "", "",
-			"FAIL worker " + w + " is cut off: the policy was not made: could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server\n" +
-				"SKIP 90 s cut off: its sandbox pod is still there: the worker was not cut off\nfailed=1\n", "cut_on\n"},
-		{"the policy was not made, with a fenced sandbox", "u1", "u-cf", "0", "1", "Unable to connect to the server", "", "", "", "",
-			"FAIL worker " + w + " is cut off: the policy was not made: Unable to connect to the server\n" +
+		{name: "no sandbox pod, behind a FAIL", failed: "1", eks: "1",
+			want: "SKIP a cut-off worker is not swept: no sandbox pod on a worker to cut off\nfailed=1\n"},
+		{name: "the policy was not made", puid: "u1", failed: "0", eks: "1", refused: "could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server",
+			want: "FAIL worker " + w + " is cut off: the policy was not made: could not read whether this cluster has ClusterNetworkPolicy: Unable to connect to the server\n" +
+				"SKIP 90 s cut off: its sandbox pod is still there: the worker was not cut off\nfailed=1\n", calls: "cut_mates\ncut_on\n"},
+		{name: "the policy was not made, with a fenced sandbox", puid: "u1", cfuid: "u-cf", failed: "0", eks: "1", refused: "Unable to connect to the server",
+			want: "FAIL worker " + w + " is cut off: the policy was not made: Unable to connect to the server\n" +
 				"SKIP " + lease + ": the worker was not cut off\n" +
-				"SKIP 90 s cut off: its sandbox pod is still there: the worker was not cut off\nfailed=1\n", "cut_on\n"},
-		{"EKS: cut off and kept, with a cut mate", "u1", "", "0", "1", "", "ClusterNetworkPolicy", "Suspect", "aerolvm-general-qafyx", "u1",
-			"NOTE the cut (ClusterNetworkPolicy) also reaches aerolvm-general-qafyx: same node, same name before the last \"-\"\n" +
+				"SKIP 90 s cut off: its sandbox pod is still there: the worker was not cut off\nfailed=1\n", calls: "cut_mates\ncut_on\n"},
+		{name: "EKS: cut off and kept, a mate kept Serving", puid: "u1", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Suspect", mates: "aerolvm-general-qafyx", uidNow: "u1",
+			want: note +
 				"PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
-				"PASS 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID)\nfailed=0\n",
-			"cut_on\ncut_mates\nwatch_cut\ncut_off_end at the step's end\n"},
+				"PASS 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID)\n" +
+				"PASS the cut reached worker " + w + " alone: aerolvm-general-qafyx stayed Serving at each of 3 reads during it\nfailed=0\n",
+			calls: "cut_mates\ncut_on\nwatch_cut\n" + mateReads + "cut_off_end at the step's end\n"},
+		// Review of the m4p-1205e run: the agent keeps a policy by name on
+		// every node, so the cut may reach other workers. A mate seen not
+		// Serving is NOT PROVEN, never a PASS of "alone", and no FAIL.
+		{name: "EKS: cut off and kept, a mate cut too", puid: "u1", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Suspect", mates: "aerolvm-general-qafyx",
+			mateOff: "aerolvm-general-qafyx Suspect 4 s after the cut", uidNow: "u1",
+			want: note +
+				"PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
+				"PASS 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID)\n" +
+				"NOT PROVEN the cut reached worker " + w + " alone: aerolvm-general-qafyx Suspect 4 s after the cut. EKS's network policy agent can apply the cut to every worker pod named aerolvm-general-..., on any node, so it reached more workers than " + w + "; the checks on " + w + " stand, but not as one cut-off worker beside serving ones\nfailed=0\n",
+			calls: "cut_mates\ncut_on\nwatch_cut\n" + mateReads + "cut_off_end at the step's end\n"},
+		{name: "EKS: the mates could not be read", puid: "u1", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Suspect", matesErr: "Unable to connect to the server", uidNow: "u1",
+			want: "PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
+				"PASS 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID)\n" +
+				"NOT PROVEN the cut reached worker " + w + " alone: the other worker pods could not be read before the cut: Unable to connect to the server\nfailed=0\n",
+			calls: "cut_mates\ncut_on\nwatch_cut\ncut_off_end at the step's end\n"},
 		// The lease check gets the cut's time and the time the worker was
 		// seen cut off (the clock's first two reads), and runs before the
 		// 90 s check.
-		{"EKS: cut off, with a fenced sandbox", "u1", "u-cf", "0", "1", "", "ClusterNetworkPolicy", "Joining", "", "u1",
-			"PASS the cut-off worker " + w + " is seen as not serving (Joining), 30 s after the cut\n" +
+		{name: "EKS: cut off, with a fenced sandbox", puid: "u1", cfuid: "u-cf", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Joining", uidNow: "u1",
+			want: "PASS the cut-off worker " + w + " is seen as not serving (Joining), 30 s after the cut\n" +
 				"PASS the lease check (stub)\n" +
 				"PASS 90 s cut off: worker " + w + " is Joining, and its sandbox pod is still there (same UID)\nfailed=0\n",
-			"cut_on\ncut_mates\nwatch_cut\ncut_lease_step 0 30000\ncut_off_end at the step's end\n"},
-		{"EKS: still Serving", "u1", "", "0", "1", "", "ClusterNetworkPolicy", "Serving", "", "u1",
-			"FAIL the cut-off worker " + w + " is seen as not serving, 30 s after the cut: Serving; 3 of 4 reads of its state worked; policy: podcluster-partition Admin in:Deny out:Deny;; endpoints: none for podcluster-partition\n" +
+			calls: "cut_mates\ncut_on\nwatch_cut\ncut_lease_step 0 30000\ncut_off_end at the step's end\n"},
+		{name: "EKS: still Serving", puid: "u1", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Serving", mates: "aerolvm-general-qafyx", uidNow: "u1",
+			want: note +
+				"FAIL the cut-off worker " + w + " is seen as not serving, 30 s after the cut: Serving; 3 of 4 reads of its state worked; policy: podcluster-partition Admin in:Deny out:Deny;; endpoints: none for podcluster-partition\n" +
 				"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off\nfailed=1\n",
-			"cut_on\ncut_mates\nwatch_cut\ncut_off_end at the step's end\n"},
-		{"EKS: still Serving, with a fenced sandbox", "u1", "u-cf", "0", "1", "", "ClusterNetworkPolicy", "Serving", "", "u1",
-			"FAIL the cut-off worker " + w + " is seen as not serving, 30 s after the cut: Serving; 3 of 4 reads of its state worked; policy: podcluster-partition Admin in:Deny out:Deny;; endpoints: none for podcluster-partition\n" +
+			calls: "cut_mates\ncut_on\nwatch_cut\ncut_off_end at the step's end\n"},
+		{name: "EKS: still Serving, with a fenced sandbox", puid: "u1", cfuid: "u-cf", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Serving", uidNow: "u1",
+			want: "FAIL the cut-off worker " + w + " is seen as not serving, 30 s after the cut: Serving; 3 of 4 reads of its state worked; policy: podcluster-partition Admin in:Deny out:Deny;; endpoints: none for podcluster-partition\n" +
 				"SKIP " + lease + ": the worker was never seen cut off\n" +
 				"SKIP 90 s cut off: its sandbox pod is still there: the worker was never seen cut off\nfailed=1\n",
-			"cut_on\ncut_mates\nwatch_cut\ncut_off_end at the step's end\n"},
-		{"kind: its sandbox pod is swept", "u1", "", "0", "0", "", "NetworkPolicy", "Suspect", "never asked", "",
-			"PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
+			calls: "cut_mates\ncut_on\nwatch_cut\ncut_off_end at the step's end\n"},
+		{name: "kind: its sandbox pod is swept", puid: "u1", failed: "0", eks: "0", by: "NetworkPolicy", seen: "Suspect", mates: "never asked",
+			want: "PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
 				"FAIL 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID): state Suspect uid gone\nfailed=1\n",
-			"cut_on\nwatch_cut\ncut_off_end at the step's end\n"},
+			calls: "cut_on\nwatch_cut\ncut_off_end at the step's end\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
 			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_PUID="+c.puid, "STUB_CFUID="+c.cfuid, "STUB_FAILED="+c.failed, "STUB_EKS="+c.eks,
-				"STUB_REFUSED="+c.refused, "STUB_BY="+c.by, "STUB_SEEN="+c.seen, "STUB_MATES="+c.mates, "STUB_UID_NOW="+c.uidNow, "STUB_STATE="+c.seen)
+				"STUB_REFUSED="+c.refused, "STUB_BY="+c.by, "STUB_SEEN="+c.seen, "STUB_MATES="+c.mates, "STUB_MATES_ERR="+c.matesErr,
+				"STUB_MATE_OFF="+c.mateOff, "STUB_UID_NOW="+c.uidNow, "STUB_STATE="+c.seen)
 			if got != c.want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
 			}
@@ -851,23 +878,105 @@ cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict
 	}
 }
 
-// cut_mates names the other pods of the worker namespace on the cut
-// worker's node with its name before the last "-": EKS's agent applies a
-// policy to all of them. Another pool's worker, or one on another node, is
-// not named; a failed read names nothing.
+// cut_mates names, before the cut, every other worker pod with the cut
+// worker's name before the last "-", on any node, whose AerolNode is
+// Serving: EKS's agent keeps a policy by that name on every node (run
+// m4p-1205e). It used to read the cut worker's node only. Another pool's
+// worker, a worker already leaving, or a pod with no AerolNode is not
+// named. A failed read names nothing and says why, masked before it is
+// cut; each read is bounded.
 func TestPodmodeClusterCutMates(t *testing.T) {
-	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 wns=aerolvm-workers
+	needTools(t, "python3")
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 wns=aerolvm-workers ns=aerolvm-system
 k() {
+  echo "k $*" >> "$OUT/calls"
   case "$*" in
-    *"get pod aerolvm-general-zlpf2 "*) [ -z "${STUB_ERR:-}" ] && printf ip-10-0-1-5 ;;
-    *"get pods --field-selector spec.nodeName=ip-10-0-1-5 "*) printf '%s\n' aerolvm-general-zlpf2 aerolvm-general-qafyx aerolvm-gpu-abcde aerolvm-generalx-zzzzz ;;
+    "-n aerolvm-workers get pods -o jsonpath="*" --request-timeout=10s")
+      [ -z "${STUB_PODS_ERR:-}" ] || { echo "$STUB_PODS_ERR" >&2; return 1; }
+      printf '%s\n' aerolvm-general-zlpf2 aerolvm-general-qafyx aerolvm-general-dr41n aerolvm-general-n0de5 aerolvm-general-b7k2x aerolvm-gpu-abcde aerolvm-generalx-zzzzz ;;
+    "-n aerolvm-system get aerolnodes -o jsonpath="*" --request-timeout=10s")
+      [ -z "${STUB_NODES_ERR:-}" ] || { echo "$STUB_NODES_ERR" >&2; return 1; }
+      printf '%s\n' aerolvm-general-zlpf2=Serving aerolvm-general-qafyx=Serving aerolvm-general-dr41n=Draining aerolvm-general-b7k2x=Serving aerolvm-gpu-abcde=Serving aerolvm-generalx-zzzzz=Serving aerolvm-server-0= ;;
+    *) echo "unexpected k $*" >&2; return 1 ;;
   esac
-}`, []string{"cut_mates"}, `echo "mates=[$(cut_mates)]"`)
-	if got := runPodmodeHarness(t, script); !strings.Contains(got, "mates=[aerolvm-general-qafyx]") {
-		t.Errorf("want only aerolvm-general-qafyx:\n%s", got)
+}`, []string{"cut_mates"}, `cut_mates; echo "mates=[$mates] err=[$mates_err]"`)
+	long := strings.Repeat("x", 95) + "111122223333 timed out"
+	for _, c := range []struct {
+		name, podsErr, nodesErr, want string
+	}{
+		{"two mates, on any node", "", "", "mates=[aerolvm-general-qafyx,aerolvm-general-b7k2x] err=[]\n"},
+		{"the pods cannot be read", long, "", "mates=[] err=[" + strings.Repeat("x", 95) + "<acco]\n"},
+		{"the states cannot be read", "", "Unable to connect to the server", "mates=[] err=[Unable to connect to the server]\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			got := runPodmodeHarness(t, script, "OUT="+out, "STUB_PODS_ERR="+c.podsErr, "STUB_NODES_ERR="+c.nodesErr)
+			if got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+			if calls := readLog(t, filepath.Join(out, "calls")); strings.Contains(calls, "field-selector") {
+				t.Errorf("read by node again:\n%s", calls)
+			}
+		})
 	}
-	if got := runPodmodeHarness(t, script, "STUB_ERR=1"); !strings.Contains(got, "mates=[]") {
-		t.Errorf("a failed read named a pod:\n%s", got)
+}
+
+// mates_read, during the cut: each mate seen not Serving, or with no
+// AerolNode (gone), is kept once, with when; a read that fails or gives
+// nothing is not counted; with no mates nothing is read.
+func TestPodmodeClusterMatesRead(t *testing.T) {
+	script := podmodeHarness(t, `ns=aerolvm-system mates="$STUB_MATES" mates_reads=0 mates_off=""
+now_ms() { echo 7000; }
+k() {
+  echo x >> "$OUT/n"
+  local n a
+  n=$(wc -l < "$OUT/n")
+  a="$(sed -n "${n}p" "$OUT/answers")"
+  [ "$a" = ERR ] && return 1
+  [ "$a" = EMPTY ] && return 0
+  printf '%s\n' $a
+}`, []string{"mates_read"}, `for _ in 1 2 3 4; do mates_read 2000; done; echo "reads=$mates_reads off=[$mates_off] k=$(cat "$OUT/n" 2>/dev/null | wc -l | tr -d ' ')"`)
+	for _, c := range []struct {
+		name, mates, answers, want string
+	}{
+		{"both stay Serving", "a-1,a-2", "a-1=Serving a-2=Serving\na-1=Serving a-2=Serving\nERR\nEMPTY", "reads=2 off=[] k=4\n"},
+		{"one cut too, once", "a-1,a-2", "a-1=Serving a-2=Serving\na-1=Suspect a-2=Serving\na-1=Joining a-2=Serving\na-1=Serving a-2=Serving", "reads=4 off=[a-1 Suspect 5 s after the cut] k=4\n"},
+		{"one gone", "a-1,a-2", "a-1=Serving\na-1=Serving\nERR\nERR", "reads=2 off=[a-2 gone 5 s after the cut] k=4\n"},
+		{"no mates", "", "a-1=Suspect", "reads=0 off=[] k=0\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := t.TempDir()
+			writeFile(t, filepath.Join(out, "answers"), c.answers+"\n")
+			if got := runPodmodeHarness(t, script, "OUT="+out, "STUB_MATES="+c.mates); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// mates_verdict: a PASS of "alone" only with mates that stayed Serving at
+// a read that worked; a mate seen not serving, no read that worked, or
+// mates that could not be read is NOT PROVEN (the cut is the kit's tool);
+// no mates says nothing. It never FAILs.
+func TestPodmodeClusterMatesVerdict(t *testing.T) {
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 mates="$STUB_MATES" mates_err="$STUB_ERR" mates_off="$STUB_OFF" mates_reads="$STUB_READS"`,
+		[]string{"mates_verdict"}, `mates_verdict; echo "failed=$failed"`)
+	const what = "the cut reached worker aerolvm-general-zlpf2 alone"
+	for _, c := range []struct {
+		name, mates, err, off, reads, want string
+	}{
+		{"stayed Serving", "a-1,a-2", "", "", "18", "PASS " + what + ": a-1,a-2 stayed Serving at each of 18 reads during it\nfailed=0\n"},
+		{"one seen cut", "a-1,a-2", "", "a-2 Restarting 9 s after the cut", "18", "NOT PROVEN " + what + ": a-2 Restarting 9 s after the cut. EKS's"},
+		{"no read worked", "a-1", "", "", "0", "NOT PROVEN " + what + ": no read of the states of a-1 worked during the cut\nfailed=0\n"},
+		{"not read before the cut", "", "Unable to connect to the server", "", "0", "NOT PROVEN " + what + ": the other worker pods could not be read before the cut: Unable to connect to the server\nfailed=0\n"},
+		{"no mates", "", "", "", "0", "failed=0\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := runPodmodeHarness(t, script, "STUB_MATES="+c.mates, "STUB_ERR="+c.err, "STUB_OFF="+c.off, "STUB_READS="+c.reads)
+			if !strings.HasPrefix(got, c.want) || !strings.HasSuffix(got, "failed=0\n") {
+				t.Errorf("got %q, want it to start %q, and failed=0", got, c.want)
+			}
+		})
 	}
 }
 
@@ -1215,9 +1324,13 @@ k() {
 }
 
 // The cross-worker check, from the first sandbox made: its own worker's
-// proxy answers, another worker's (and its DNS port) times out. It SKIPs
-// only for a cause that FAILed above (no sandbox, one worker); a second
-// worker with no address is a FAIL even behind another FAIL.
+// proxy answers; every other worker's gateway times out, as a proxy,
+// straight to its proxy port with no proxy, and DNS over TCP and UDP. A
+// timeout is a PASS only when the other worker ran a sandbox pod named like
+// this one's before and after; else NOT PROVEN. An answer, a refusal too
+// (run m4p-1205e), is a FAIL either way. It SKIPs only for a cause that
+// FAILed above (no sandbox, one worker); a second worker with no address
+// is a FAIL even behind another FAIL.
 func TestPodmodeClusterCrossWorkerStep(t *testing.T) {
 	src, err := os.ReadFile(k8sFile(t, "podmode-cluster.sh"))
 	if err != nil {
@@ -1232,52 +1345,137 @@ func TestPodmodeClusterCrossWorkerStep(t *testing.T) {
 	if curlRC == "" {
 		t.Fatal("podmode-cluster.sh has no curl_rc")
 	}
+	needTools(t, "python3")
 	script := podmodeHarness(t, `first_id="$STUB_ID" first_ip=10.0.0.1 allowed_host=example.com failed="$STUB_FAILED" workers="$STUB_WORKERS"
 run() {
+  echo "run $1 $2" >> "$OUT/runs"
   echo "run $1" >> "$OUT/calls"
   case "$2" in
-    *"10.0.0.1:15080"*) echo "code=200" ;;
-    *"10.0.0.2:15080"*) if [ "$STUB_OPEN" = proxy ]; then echo "code=200"; echo "rc=0"; else echo "curl: (28) timed out"; echo "rc=28"; fi ;;
-    *"telnet://10.0.0.2:53"*) if [ "$STUB_OPEN" = dns ]; then echo "rc=0"; else echo "curl: (28) timed out"; echo "rc=28"; fi ;;
+    *"-x http://10.0.0.1:15080"*) echo "code=200" ;;
+    *nslookup*)
+      if [ -n "${STUB_NO_NSLOOKUP:-}" ]; then echo no-nslookup
+      elif [[ " $STUB_OPEN " == *" udp "* ]]; then echo "Server: 10.0.0.2"; echo "** server can't find example.com: REFUSED"; echo "rc=1"
+      else echo ";; connection timed out; no servers could be reached"; echo; echo "rc=1"; fi ;;
+    *"telnet://"*) if [[ " $STUB_OPEN " == *" dns "* ]]; then echo "rc=0"; else echo "curl: (28) Connection timed out after 8001 milliseconds"; echo "rc=28"; fi ;;
+    *"--noproxy"*"15080/"*) if [[ " $STUB_OPEN " == *" direct "* ]]; then echo "code=400"; echo "rc=0"; else echo "curl: (28) Connection timed out after 8001 milliseconds"; echo "rc=28"; fi ;;
+    *"-x http://"*) if [[ " $STUB_OPEN " == *" proxylong "* ]]; then printf '%0195d' 0 | tr 0 x; echo 111122223333; echo "rc=56"; elif [[ " $STUB_OPEN " == *" proxy "* ]]; then echo "curl: (56) CONNECT tunnel failed, response 403"; echo "rc=56"; else echo "curl: (28) Connection timed out after 8001 milliseconds"; echo "rc=28"; fi ;;
     *) echo "unexpected run $2" ;;
   esac
 }
-`+curlRC, []string{"cross_worker_step"}, `cross_worker_step; echo "failed=$failed"`)
+peers_like() {
+  echo "peers $1 $2" >> "$OUT/calls"
+  local n a
+  n=$(( $(cat "$OUT/pn" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$OUT/pn"
+  a="$(printf '%s' "${STUB_PEERS:-1}" | awk -F'|' -v n="$n" '{print $n}')"
+  echo "${a:-1}"
+}
+pod_of_wait() { echo "sb-624d2bf6e4310c62 w1 u1"; }
+policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
+`+curlRC, []string{"iso", "isolation_checks", "cross_worker_step"}, `cross_worker_step; echo "failed=$failed"`)
 	const what = "a sandbox reaches its own worker's proxy, and no other worker's"
+	const own = "PASS a sandbox reaches its own worker's proxy by address (10.0.0.1)\n"
 	two := "w1 us-east-1a 10.0.0.1\nw2 us-east-1b 10.0.0.2"
+	// The four checks to worker w at ip, each line's verdict and, for a
+	// FAIL, its reason.
+	names := func(w, ip string, curls [3]string, udp string) [4]string {
+		return [4]string{
+			"sandbox sb-1 cannot use worker " + w + "'s gateway as its proxy (" + ip + ":15080; curl " + curls[0] + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s proxy port straight, with no proxy (" + ip + ":15080; curl " + curls[1] + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over TCP (" + ip + ":53; curl " + curls[2] + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over UDP (" + ip + ":53; nslookup " + udp + ")",
+		}
+	}
+	shut := names("w2", "10.0.0.2", [3]string{"28", "28", "28"}, "timed out")
+	pass := func(n [4]string) string {
+		return "PASS " + n[0] + "\nPASS " + n[1] + "\nPASS " + n[2] + "\nPASS " + n[3] + "\n"
+	}
+	np := func(w, before, after string) string {
+		return "worker " + w + " ran no sandbox pod named like this one's (sb-...) both before and after the check (" + before + ", then " + after +
+			"), so its gateway policy had nothing to select, and a timeout proves nothing"
+	}
+	notProven := func(n [4]string, why string) string {
+		return "NOT PROVEN " + n[0] + ": " + why + "\nNOT PROVEN " + n[1] + ": " + why + "\nNOT PROVEN " + n[2] + ": " + why + "\nNOT PROVEN " + n[3] + ": " + why + "\n"
+	}
 	for _, c := range []struct {
-		name, id, failed, workers, open, want string
-		runs                                  int
+		name, id, failed, workers, open, peers, noNslookup, want string
+		runs                                                     int
 	}{
-		{"no sandbox made above", "", "1", two, "", "SKIP " + what + ": no sandbox was made above\nfailed=1\n", 0},
-		{"one worker", "sb-1", "1", "w1 us-east-1a 10.0.0.1", "", "SKIP " + what + ": no second worker (above)\nfailed=1\n", 0},
-		{"no other worker has an address", "sb-1", "1", "w1 us-east-1a 10.0.0.1\nw2 us-east-1b", "",
-			"FAIL " + what + ": no other worker has a pod address: w1 us-east-1a 10.0.0.1;w2 us-east-1b;\nfailed=1\n", 0},
-		{"its own worker's proxy only", "sb-1", "0", two, "",
-			"PASS a sandbox reaches its own worker's proxy by address (10.0.0.1)\n" +
-				"PASS the same sandbox cannot reach another worker's proxy (10.0.0.2; curl 28)\n" +
-				"PASS nor another worker's DNS port (10.0.0.2:53, TCP; curl 28)\nfailed=0\n", 3},
-		// Each check's own result decides its step: before, curl's exit was
-		// read inside the step's text, and these two always passed.
-		{"another worker's proxy answers", "sb-1", "0", two, "proxy",
-			"PASS a sandbox reaches its own worker's proxy by address (10.0.0.1)\n" +
-				"FAIL the same sandbox cannot reach another worker's proxy (10.0.0.2; curl 0): code=200\nrc=0\n" +
-				"PASS nor another worker's DNS port (10.0.0.2:53, TCP; curl 28)\nfailed=1\n", 3},
-		{"another worker's DNS port answers", "sb-1", "0", two, "dns",
-			"PASS a sandbox reaches its own worker's proxy by address (10.0.0.1)\n" +
-				"PASS the same sandbox cannot reach another worker's proxy (10.0.0.2; curl 28)\n" +
-				"FAIL nor another worker's DNS port (10.0.0.2:53, TCP; curl 0): rc=0\nfailed=1\n", 3},
+		{name: "no sandbox made above", failed: "1", workers: two, want: "SKIP " + what + ": no sandbox was made above\nfailed=1\n"},
+		{name: "one worker", id: "sb-1", failed: "1", workers: "w1 us-east-1a 10.0.0.1", want: "SKIP " + what + ": no second worker (above)\nfailed=1\n"},
+		{name: "no other worker has an address", id: "sb-1", failed: "1", workers: "w1 us-east-1a 10.0.0.1\nw2 us-east-1b",
+			want: "FAIL " + what + ": no other worker has a pod address: w1 us-east-1a 10.0.0.1;w2 us-east-1b;\nfailed=1\n"},
+		{name: "its own worker's gateway only", id: "sb-1", failed: "0", workers: two, want: own + pass(shut) + "failed=0\n", runs: 5},
+		// Review of m4p-1205e: runs m4p-1205b and m4p-1205d passed with no
+		// sandbox pod on the other worker, so its policy had nothing to
+		// select. A timeout then is NOT PROVEN.
+		{name: "no sandbox pod on the other worker", id: "sb-1", failed: "0", workers: two, peers: "0|0",
+			want: own + notProven(shut, np("w2", "0", "0")) + "failed=0\n", runs: 5},
+		{name: "its sandbox pod went during the check", id: "sb-1", failed: "0", workers: two, peers: "1|0",
+			want: own + notProven(shut, np("w2", "1", "0")) + "failed=0\n", runs: 5},
+		{name: "the other worker's pods could not be read", id: "sb-1", failed: "0", workers: two, peers: "error Unable to connect to the server|1",
+			want: own + notProven(shut, np("w2", "error Unable to connect to the server", "1")) + "failed=0\n", runs: 5},
+		// Run m4p-1205e: the proxy refused (403, curl 56), and the DNS port
+		// took a TCP connection. Both are answers: FAIL.
+		{name: "m4p-1205e: the proxy refuses, DNS over TCP connects", id: "sb-1", failed: "0", workers: two, open: "proxy dns",
+			want: own +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "")[0] + ": curl: (56) CONNECT tunnel failed, response 403 rc=56\n" +
+				"PASS " + shut[1] + "\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "28", "0"}, "")[2] + ": rc=0\n" +
+				"PASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		// An answer is a FAIL even when nothing ran on the other worker.
+		{name: "the proxy refuses, no sandbox pod there", id: "sb-1", failed: "0", workers: two, open: "proxy", peers: "0|0",
+			want: own +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "")[0] + ": curl: (56) CONNECT tunnel failed, response 403 rc=56\n" +
+				"NOT PROVEN " + shut[1] + ": " + np("w2", "0", "0") + "\n" +
+				"NOT PROVEN " + shut[2] + ": " + np("w2", "0", "0") + "\n" +
+				"NOT PROVEN " + shut[3] + ": " + np("w2", "0", "0") + "\nfailed=1\n", runs: 5},
+		// An answer is masked before it is cut to 200 characters: cut
+		// first, part of an account ID would stay.
+		{name: "an answer that names the account", id: "sb-1", failed: "0", workers: two, open: "proxylong",
+			want: own +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "")[0] + ": " + strings.Repeat("x", 195) + "<acco\n" +
+				"PASS " + shut[1] + "\nPASS " + shut[2] + "\nPASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		{name: "the proxy port answers straight", id: "sb-1", failed: "0", workers: two, open: "direct",
+			want: own + "PASS " + shut[0] + "\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "0", "28"}, "")[1] + ": code=400 rc=0\n" +
+				"PASS " + shut[2] + "\nPASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		{name: "DNS over UDP answers", id: "sb-1", failed: "0", workers: two, open: "udp",
+			want: own + "PASS " + shut[0] + "\nPASS " + shut[1] + "\nPASS " + shut[2] + "\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{}, "answered")[3] + ": Server: 10.0.0.2 ** server can't find example.com: REFUSED rc=1\nfailed=1\n", runs: 5},
+		{name: "no nslookup in the image", id: "sb-1", failed: "0", workers: two, noNslookup: "1",
+			want: own + "PASS " + shut[0] + "\nPASS " + shut[1] + "\nPASS " + shut[2] + "\n" +
+				"NOT PROVEN sandbox sb-1 cannot reach worker w2's DNS port over UDP (10.0.0.2:53): the sandbox's image has no nslookup, so it was not tried\nfailed=0\n", runs: 5},
+		{name: "every other worker", id: "sb-1", failed: "0", workers: two + "\nw3 us-east-1b 10.0.0.3",
+			want: own + pass(shut) + pass(names("w3", "10.0.0.3", [3]string{"28", "28", "28"}, "timed out")) + "failed=0\n", runs: 9},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
 			got := runPodmodeHarness(t, script, "OUT="+out, "STUB_ID="+c.id, "STUB_FAILED="+c.failed,
-				"STUB_WORKERS="+c.workers, "STUB_OPEN="+c.open)
+				"STUB_WORKERS="+c.workers, "STUB_OPEN="+c.open, "STUB_PEERS="+c.peers, "STUB_NO_NSLOOKUP="+c.noNslookup)
 			if got != c.want {
-				t.Errorf("got %q, want %q", got, c.want)
+				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
 			}
-			calls, _ := os.ReadFile(filepath.Join(out, "calls"))
-			if n := strings.Count(string(calls), "run sb-1\n"); n != c.runs {
+			calls := readLog(t, filepath.Join(out, "calls"))
+			if n := strings.Count(calls, "run sb-1\n"); n != c.runs {
 				t.Errorf("%d runs in the sandbox, want %d:\n%s", n, c.runs, calls)
+			}
+			if c.runs == 0 {
+				return
+			}
+			// The peers are read before and after each worker's checks, for
+			// the sandbox's own pod; the evidence is taken once, first.
+			if !strings.HasPrefix(calls, "run sb-1\npolicy_evidence the first sandbox's check (sb-1 on 10.0.0.1)\npeers w2 sb-624d2bf6e4310c62\nrun sb-1\n") ||
+				!strings.Contains(calls, "run sb-1\npeers w2 sb-624d2bf6e4310c62\n") {
+				t.Errorf("not the evidence, the peers, the checks, the peers again:\n%s", calls)
+			}
+			// Straight means no proxy, for each port.
+			runs := readLog(t, filepath.Join(out, "runs"))
+			for _, w := range []string{"--noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code}' http://10.0.0.2:15080/",
+				"--noproxy '*' --connect-timeout 8 -m 12 telnet://10.0.0.2:53 </dev/null", "nslookup example.com 10.0.0.2 2>&1"} {
+				if !strings.Contains(runs, w) {
+					t.Errorf("no run with %q:\n%s", w, runs)
+				}
 			}
 		})
 	}
