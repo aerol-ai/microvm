@@ -8,18 +8,20 @@ of the run's NodePool? (m4-eks.sh proof_room)
 
 The four files are kubectl's JSON: the NodePool, every node, every pod
 (all namespaces) and the RuntimeClass the sandboxes run on. A zone has room
-when the NodePool may make one more machine (its CPU limit less the CPUs
-it has, at least the smallest machine type it allows), or when a node in
-the zone takes a sandbox pod now: Ready, schedulable, not being deleted,
-with the RuntimeClass's node labels, every taint tolerated by it, and as
-much of each resource free (allocatable less what its pods ask for) as
-the pod asks for: the create's CPU, memory and disk, the RuntimeClass's
-overhead (podFixed) and one pod.
+when a node in it takes a sandbox pod now: Ready, schedulable, not being
+deleted, with the RuntimeClass's node labels, every taint tolerated by it,
+and as much of each resource free (allocatable less what its pods ask for)
+as the pod asks for: the create's CPU, memory and disk, the RuntimeClass's
+overhead (podFixed) and one pod. The zones with no such node each need a
+new machine, and the NodePool must have room for all of them at once: its
+CPU limit less the CPUs it has (status.resources.cpu) is at least that
+many of the smallest machine type it allows.
 
 Exit 0, with one line that says where the room is; 1, no room in some
 zone, with one line that says the NodePool's limit, each zone's machines
 and the pods on each, a karpenter.sh/do-not-disrupt one marked *; 2, a
-file it could not read. Makes nothing and calls nothing.
+file it could not read, or a NodePool with no CPU limit or no count of
+its CPUs. Makes nothing and calls nothing.
 """
 import argparse
 import json
@@ -142,9 +144,13 @@ def room(a):
     if limit_s is None:
         raise Bad("the NodePool has no CPU limit")
     limit = qty(limit_s)
-    # Karpenter's own count of the CPUs the NodePool's machines have.
-    used = qty(((np.get("status") or {}).get("resources") or {}).get("cpu", "0"))
-    headroom = limit - used >= machine
+    # Karpenter's own count of the CPUs the NodePool's machines have. With
+    # none, there is nothing to measure room against: reading it as 0 would
+    # find room everywhere.
+    used_s = ((np.get("status") or {}).get("resources") or {}).get("cpu")
+    if used_s is None:
+        raise Bad("the NodePool has no status.resources.cpu (Karpenter's count of its machines' CPUs)")
+    used = qty(used_s)
 
     sched = rc.get("scheduling") or {}
     selector = sched.get("nodeSelector") or {}
@@ -190,19 +196,18 @@ def room(a):
 
     zones = zones or sorted(by_zone)
     pool_line = "NodePool %s: %g of %g CPUs in machines, a machine has %d" % (pool, used, limit, machine)
-    where = []
-    for z in zones:
-        if headroom:
-            where.append("%s: a new machine" % z)
-        elif fits.get(z):
-            where.append("%s: on %s" % (z, fits[z][0]))
-    if len(where) == len(zones):
+    # A machine is in one zone, and the NodePool's CPU limit is shared by
+    # all of them: each zone with no node that takes the pod needs a machine
+    # of its own under that one limit.
+    lacking = [z for z in zones if not fits.get(z)]
+    can = max(int((limit - used) // machine), 0)
+    if can >= len(lacking):
+        where = ["%s: on %s" % (z, fits[z][0]) if fits.get(z) else "%s: a new machine" % z for z in zones]
         print("room in every zone (%s): %s" % (pool_line, "; ".join(where)))
         return 0
 
     sandbox = "%g CPU, %d MiB, %d GiB disk, plus %s's overhead" % (
         a.cpu, a.memory_mb, a.disk_gb, (rc.get("metadata") or {}).get("name", "the RuntimeClass"))
-    lacking = [z for z in zones if not fits.get(z)]
     parts = []
     for z in zones:
         ms = []
@@ -219,8 +224,9 @@ def room(a):
             state = why.get(name, "takes a sandbox")
             ms.append("%s (%s): %s%s" % (name, state, ", ".join(held[:MAX_PODS]) or "no pods", more))
         parts.append("%s: %s" % (z, "; ".join(ms) or "no machine"))
-    print("no room for a sandbox pod (%s) in %s: %s, so it cannot make one more, and no machine there takes one."
-          " Machines by zone (* karpenter.sh/do-not-disrupt): %s" % (sandbox, ", ".join(lacking), pool_line, " | ".join(parts)))
+    print("no room for a sandbox pod (%s) in %s: no machine there takes one, and %s, so it can make %d more, not the %d"
+          " needed. Machines by zone (* karpenter.sh/do-not-disrupt): %s" % (
+              sandbox, ", ".join(lacking), pool_line, can, len(lacking), " | ".join(parts)))
     return 1
 
 

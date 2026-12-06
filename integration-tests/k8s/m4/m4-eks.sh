@@ -569,20 +569,39 @@ step_n1() {
 # does that 3 minutes after N1's last create of their kind. No API can
 # drop them sooner (an API warm-pool entry is per image, and pod mode
 # parks per image and size).
+# Each delete's answer counts: 2xx deleted, 404 already gone, anything
+# else not deleted. A list that fails or is not a JSON list, a delete that
+# fails, or a bench pod that would not go is an INFO line in m4.txt, and
+# the run goes on to the wait for room. It does not stop here: the wait
+# reads the cluster as it is, so a leftover that holds a machine is named
+# in its FAIL line, and one that holds nothing the proof needs does not
+# cost the proof.
 release_n1() {
-  local out ids id n=0
+  local out code ids="" id n=0 gone=0 bad="" problems=""
   out="$(api GET /v1/sandboxes)"
-  if [[ "$(code_of "$out")" == 200 ]]; then
-    ids="$(body_of "$out" | jq -r '.[]?.id // empty' 2>/dev/null || true)"
-    for id in $ids; do
-      api DELETE "/v1/sandboxes/$id" >/dev/null
-      n=$((n + 1))
-    done
-  else
-    say "room: could not list the sandboxes N1 left (HTTP $(code_of "$out")); the wait below shows any pod left"
+  code="$(code_of "$out")"
+  if [[ "$dry" == 1 ]]; then
+    :
+  elif [[ "$code" != 200 ]]; then
+    problems="the list of sandboxes answered HTTP $code"
+  elif ! ids="$(body_of "$out" | jq -r 'if type == "array" then .[] | .id // empty else error("not a list") end' 2>/dev/null)"; then
+    ids=""
+    problems="the list of sandboxes was not a JSON list"
   fi
-  k -n m4-bench delete pod m4-bench --ignore-not-found --wait=false >/dev/null || true
-  say "room: asked the API to delete $n sandbox(es) N1 left; the bench pod goes"
+  for id in $ids; do
+    code="$(code_of "$(api DELETE "/v1/sandboxes/$id")")"
+    case "$code" in
+      2??) n=$((n + 1)) ;;
+      404) gone=$((gone + 1)) ;;
+      *) bad="${bad:+$bad, }$id (HTTP $code)" ;;
+    esac
+  done
+  [[ -z "$bad" ]] || problems="${problems:+$problems; }not deleted: $bad"
+  k -n m4-bench delete pod m4-bench --ignore-not-found --wait=false >/dev/null ||
+    problems="${problems:+$problems; }the bench pod's delete failed"
+  say "room: N1's sandboxes: $n deleted, $gone already gone${bad:+, not deleted: $bad}; the bench pod goes"
+  [[ -z "$problems" ]] ||
+    result INFO room "N1's leftovers were not all freed ($problems); the wait for room goes on, and its line names what holds each machine"
 }
 # room_now <cpu> <memory MB> <disk GB>: room.py on the cluster as it is
 # now: room for a sandbox pod of that size in every zone of the NodePool?
@@ -622,10 +641,12 @@ proof_room() {
     rc=0
     report="$(room_now "$@")" || rc=$?
     echo "$(date -u +%T) $report" | masked >> "$sd/evidence/room.txt"
-    if [[ "$rc" == 0 ]]; then say "room: $report"; return 0; fi
+    if [[ "$rc" == 0 ]]; then say "room: $(masked <<<"$report")"; return 0; fi
     (( $(now) < end )) || break
     sleep 15
   done
+  # Masked, then cut: a cut first can leave part of an account number,
+  # fewer than the 12 digits the mask looks for.
   result FAIL room "kit capacity, not AerolVM: after ${limit} s, $(masked <<<"$report" | cut -c1-1500)"
   return 1
 }

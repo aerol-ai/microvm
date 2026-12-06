@@ -181,10 +181,11 @@ func runRoomPy(t *testing.T, dir string) (string, int) {
 
 // room.py: room in a zone is a Ready, schedulable node there that the
 // RuntimeClass may use and that has the sandbox's CPU, memory, disk and
-// overhead free, or room under the NodePool's CPU limit for one more of
-// its smallest machine. With none in some zone it names the limit and
-// each zone's machines, with the pods that hold them (DaemonSets left
-// out, do-not-disrupt marked *). A file it cannot read is exit 2.
+// overhead free, or a new machine of the smallest type, where the
+// NodePool's one CPU limit must hold a new machine for every zone with no
+// such node. With none in some zone it names the limit and each zone's
+// machines, with the pods that hold them (DaemonSets left out,
+// do-not-disrupt marked *). A file it cannot read is exit 2.
 func TestM4RoomPy(t *testing.T) {
 	needTools(t, "python3")
 	fits := func(name, zone string) roomNode { return roomNode{name: name, zone: zone} }
@@ -217,22 +218,34 @@ func TestM4RoomPy(t *testing.T) {
 			nodes: []roomNode{fits("i-a1", "us-east-1a"), fits("i-b1", "us-east-1b")}, code: 0,
 			wants: []string{"room in every zone (NodePool aerolvm: 20 of 20 CPUs in machines, a machine has 4): ",
 				"us-east-1a: on i-a1 (3.92 CPU, 15.2 GiB, 56.0 GiB disk free); us-east-1b: on i-b1 ("}},
-		// Exactly one machine's CPUs left is room for one more machine.
-		{name: "room for one more machine, no node", np: roomNodePool("16"), code: 0,
-			wants: []string{"16 of 20 CPUs in machines, a machine has 4): us-east-1a: a new machine; us-east-1b: a new machine"}},
+		// Exactly two machines' CPUs left is room for a machine in each zone.
+		{name: "room for a machine in each zone, no node", np: roomNodePool("12"), code: 0,
+			wants: []string{"12 of 20 CPUs in machines, a machine has 4): us-east-1a: a new machine; us-east-1b: a new machine"}},
+		// Review of #1626: the limit is shared. One machine's CPUs left is
+		// room for one new machine, not one in each zone (the reviewer's
+		// fixture: no isolated-sandbox node in us-east-1a, us-east-1b's full).
+		{name: "room for one machine, two zones short", np: roomNodePool("16"),
+			nodes: []roomNode{{name: "i-a0", zone: "us-east-1a", base: true}, {name: "i-b0", zone: "us-east-1b", base: true}, fits("i-b1", "us-east-1b")},
+			pods:  full, code: 1,
+			wants: []string{"no room for a sandbox pod (0.25 CPU, 512 MiB, 10 GiB disk, plus isolated-sandbox's overhead) in us-east-1a, us-east-1b: " +
+				"no machine there takes one, and NodePool aerolvm: 16 of 20 CPUs in machines, a machine has 4, so it can make 1 more, not the 2 needed. ",
+				"us-east-1b: i-b0 (not a node for isolated-sandbox pods): no pods; i-b1 (ephemeral-storage: 6.0 GiB free, 10.0 GiB needed): "}},
+		{name: "room for one machine, one zone short", np: roomNodePool("16"),
+			nodes: []roomNode{{name: "i-a0", zone: "us-east-1a", base: true}, fits("i-b1", "us-east-1b")}, code: 0,
+			wants: []string{"16 of 20 CPUs in machines, a machine has 4): us-east-1a: a new machine; us-east-1b: on i-b1 (3.92 CPU"}},
 		{name: "less than a machine left", np: roomNodePool("17"), nodes: []roomNode{fits("i-b1", "us-east-1b")}, code: 1,
 			wants: []string{"no room for a sandbox pod (0.25 CPU, 512 MiB, 10 GiB disk, plus isolated-sandbox's overhead) in us-east-1a: " +
-				"NodePool aerolvm: 17 of 20 CPUs in machines, a machine has 4, so it cannot make one more, and no machine there takes one. " +
+				"no machine there takes one, and NodePool aerolvm: 17 of 20 CPUs in machines, a machine has 4, so it can make 0 more, not the 1 needed. " +
 				"Machines by zone (* karpenter.sh/do-not-disrupt): us-east-1a: no machine | us-east-1b: i-b1 (takes a sandbox): no pods"}},
 		// The smallest type the NodePool allows is the machine it can make.
-		{name: "the smallest machine type counts", np: roomNodePool("18", "m7i.large", "m7i.xlarge"), code: 0,
-			wants: []string{"18 of 20 CPUs in machines, a machine has 2): us-east-1a: a new machine"}},
+		{name: "the smallest machine type counts", np: roomNodePool("16", "m7i.large", "m7i.xlarge"), code: 0,
+			wants: []string{"16 of 20 CPUs in machines, a machine has 2): us-east-1a: a new machine; us-east-1b: a new machine"}},
 		// Run m4p-1205d at its proof create: us-east-1a's only machine is not
 		// for isolated-sandbox pods, us-east-1b's is full of parked pods.
 		{name: "m4p-1205d: no nitro machine in one zone, parked pods fill the other", np: roomNodePool("20"),
 			nodes: []roomNode{{name: "i-a0", zone: "us-east-1a", base: true}, fits("i-b1", "us-east-1b")},
 			pods:  append([]roomPod{worker, proxy}, full...), code: 1,
-			wants: []string{"in us-east-1a, us-east-1b: NodePool aerolvm: 20 of 20 CPUs",
+			wants: []string{"in us-east-1a, us-east-1b: no machine there takes one, and NodePool aerolvm: 20 of 20 CPUs in machines, a machine has 4, so it can make 0 more, not the 2 needed.",
 				"us-east-1a: i-a0 (not a node for isolated-sandbox pods): aerolvm-workers/aerolvm-general-k4mfs* | ",
 				"us-east-1b: i-b1 (ephemeral-storage: 6.0 GiB free, 10.0 GiB needed): aerolvm-sandboxes/aerolvm-park-p1*, "},
 			nots: []string{"kube-proxy"}},
@@ -328,6 +341,8 @@ func TestM4RoomPyBadInput(t *testing.T) {
 	noLimit := roomNodePool("4")
 	delete(noLimit["spec"].(map[string]any), "limits")
 	badQty := roomNodePool("4 cores")
+	noStatus := roomNodePool("4")
+	delete(noStatus, "status")
 	for _, c := range []struct {
 		name string
 		np   map[string]any
@@ -338,6 +353,8 @@ func TestM4RoomPyBadInput(t *testing.T) {
 		{"nodes not JSON", roomNodePool("4"), func(d string) { writeFile(t, filepath.Join(d, "nodes.json"), "Error from server") }, "could not read the cluster: the nodes: not JSON"},
 		{"no RuntimeClass file", roomNodePool("4"), func(d string) { _ = os.Remove(filepath.Join(d, "rc.json")) }, "could not read the cluster: the RuntimeClass: No such file"},
 		{"no CPU limit", noLimit, nil, "could not read the cluster: the NodePool has no CPU limit"},
+		// Review of #1626: no count of its CPUs was read as 0, room everywhere.
+		{"no count of its CPUs", noStatus, nil, "could not read the cluster: the NodePool has no status.resources.cpu"},
 		{"a bad quantity", badQty, nil, "could not read the cluster: not a quantity: '4 cores'"},
 		{"no type of a known size", roomNodePool("4", "t3.medium"), nil, "could not read the cluster: the NodePool names no machine type of a known size: ['t3.medium']"},
 	} {
@@ -359,7 +376,7 @@ func TestM4RoomPyBadInput(t *testing.T) {
 // last use (values.yaml), Auto Mode removes an empty machine
 // consolidateAfter later (nodes.yaml), and the default M4_ROOM_WAIT
 // (m4-eks.sh) covers both with 2 minutes to spare. And idleTTL stays
-// above N1's longest gap between creates of one kind (84 s in run
+// above N1's longest gap between timed creates of one kind (84 s in run
 // m4p-1205d), so N1's warm creates still meet parked pods.
 func TestM4RoomWaitCoversTheIdleTime(t *testing.T) {
 	read := func(rel, re string) int {
@@ -385,7 +402,7 @@ func TestM4RoomWaitCoversTheIdleTime(t *testing.T) {
 		t.Errorf("idleTTL %d s + consolidateAfter %d s + 120 s is past M4_ROOM_WAIT's %d s", idle, empty, wait)
 	}
 	if idle < 120 {
-		t.Errorf("idleTTL %d s: N1's creates of one kind can be 84 s apart; keep it at 2 minutes or more", idle)
+		t.Errorf("idleTTL %d s: N1's timed creates of one kind can be 84 s apart; keep it at 2 minutes or more", idle)
 	}
 }
 
@@ -438,47 +455,71 @@ ls -A "$sd" | grep -v calls || true`)
 }
 
 // release_n1 deletes each sandbox the API lists, through the API, and the
-// bench pod. A list that fails deletes no sandbox, says so, and the bench
-// pod still goes; a kubectl that fails stops nothing.
+// bench pod, and counts each answer: 2xx deleted, 404 already gone, any
+// other not deleted. A list that fails or is not a JSON list, a delete that
+// fails, or a bench pod that would not go is one INFO line in m4.txt
+// (review of #1626: a failed delete was counted as asked, and a list jq
+// could not read as 0); none of them stops the run. A dry run deletes
+// nothing and writes no INFO line.
 func TestM4ReleaseN1(t *testing.T) {
 	needTools(t, "jq")
+	const tail = "; the wait for room goes on, and its line names what holds each machine\n"
 	for _, c := range []struct {
-		name, code, body, kFails string
-		wants                    []string
-		deletes                  int
+		name, code, body, delCodes, kFails, dry string
+		say, info                               string
+		deletes                                 int
 	}{
-		{"two sandboxes left", "200", `[{"id":"sb-f51edd20353fb065","state":"running"},{"id":"sb-2"}]`, "",
-			[]string{"api DELETE /v1/sandboxes/sb-f51edd20353fb065\n", "api DELETE /v1/sandboxes/sb-2\n",
-				"k -n m4-bench delete pod m4-bench --ignore-not-found --wait=false\n",
-				"say room: asked the API to delete 2 sandbox(es) N1 left; the bench pod goes\n"}, 2},
-		{"none left", "200", `[]`, "", []string{"say room: asked the API to delete 0 sandbox(es) N1 left; the bench pod goes\n"}, 0},
-		{"the list fails", "000", `{"error":"no port-forward"}`, "1",
-			[]string{"say room: could not list the sandboxes N1 left (HTTP 000); the wait below shows any pod left\n",
-				"k -n m4-bench delete pod m4-bench --ignore-not-found --wait=false\n",
-				"say room: asked the API to delete 0 sandbox(es) N1 left; the bench pod goes\n"}, 0},
+		{name: "two sandboxes left", code: "200", body: `[{"id":"sb-f51edd20353fb065","state":"running"},{"id":"sb-2"}]`,
+			say: "N1's sandboxes: 2 deleted, 0 already gone; the bench pod goes", deletes: 2},
+		{name: "none left", code: "200", body: `[]`, say: "N1's sandboxes: 0 deleted, 0 already gone; the bench pod goes"},
+		{name: "deletes that fail", code: "200", body: `[{"id":"sb-1"},{"id":"sb-2"},{"id":"sb-3"},{"id":"sb-4"}]`,
+			delCodes: "sb-2=404 sb-3=500 sb-4=000",
+			say:      "N1's sandboxes: 1 deleted, 1 already gone, not deleted: sb-3 (HTTP 500), sb-4 (HTTP 000); the bench pod goes",
+			info:     "INFO room N1's leftovers were not all freed (not deleted: sb-3 (HTTP 500), sb-4 (HTTP 000))" + tail, deletes: 4},
+		{name: "the list fails, and the bench pod's delete", code: "000", body: `{"error":"no port-forward"}`, kFails: "1",
+			say:  "N1's sandboxes: 0 deleted, 0 already gone; the bench pod goes",
+			info: "INFO room N1's leftovers were not all freed (the list of sandboxes answered HTTP 000; the bench pod's delete failed)" + tail},
+		{name: "the list is not a list", code: "200", body: `{"error":"x"}`,
+			say:  "N1's sandboxes: 0 deleted, 0 already gone; the bench pod goes",
+			info: "INFO room N1's leftovers were not all freed (the list of sandboxes was not a JSON list)" + tail},
+		{name: "the list is not JSON", code: "200", body: `<html>bad gateway</html>`,
+			info: "INFO room N1's leftovers were not all freed (the list of sandboxes was not a JSON list)" + tail},
+		{name: "an entry with no id", code: "200", body: `[{"id":"sb-1"},{"name":"x"}]`,
+			say: "N1's sandboxes: 1 deleted, 0 already gone; the bench pod goes", deletes: 1},
+		// m1-lib.sh's api answers 200 and {} to every call in a dry run.
+		{name: "a dry run", code: "200", body: `{}`, dry: "1", say: "N1's sandboxes: 0 deleted, 0 already gone; the bench pod goes"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
 			script := m4FuncHarness(t, `set -euo pipefail
-sd="$OUT" dry=0
+sd="$OUT" dry="${DRY:-0}"
 say() { echo "say $*" >> "$OUT/calls"; }
+result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }
 k() { echo "k $*" >> "$OUT/calls"; [[ -z "${K_FAILS:-}" ]]; }
 api() {
   echo "api $*" >> "$OUT/calls"
-  if [[ "$1 $2" == "GET /v1/sandboxes" ]]; then echo "$LIST_CODE"; echo "$LIST_BODY"; else echo 204; echo; fi
+  if [[ "$1 $2" == "GET /v1/sandboxes" ]]; then echo "$LIST_CODE"; echo "$LIST_BODY"; return 0; fi
+  local id="${2##*/}" c=204 kv
+  for kv in ${DEL_CODES:-}; do [[ "${kv%%=*}" != "$id" ]] || c="${kv#*=}"; done
+  echo "$c"; echo '{}'
 }`, []string{"code_of", "body_of"}, []string{"release_n1"}, `release_n1; echo done >> "$OUT/calls"`)
-			runM4Func(t, script, "OUT="+out, "LIST_CODE="+c.code, "LIST_BODY="+c.body, "K_FAILS="+c.kFails)
+			runM4Func(t, script, "OUT="+out, "LIST_CODE="+c.code, "LIST_BODY="+c.body, "DEL_CODES="+c.delCodes,
+				"K_FAILS="+c.kFails, "DRY="+c.dry)
 			calls := readLog(t, filepath.Join(out, "calls"))
 			if !strings.HasPrefix(calls, "api GET /v1/sandboxes\n") || !strings.HasSuffix(calls, "done\n") {
 				t.Errorf("not the list first, or it stopped:\n%s", calls)
 			}
-			for _, w := range c.wants {
-				if !strings.Contains(calls, w) {
-					t.Errorf("lacks %q:\n%s", w, calls)
-				}
+			if !strings.Contains(calls, "k -n m4-bench delete pod m4-bench --ignore-not-found --wait=false\n") {
+				t.Errorf("the bench pod is kept:\n%s", calls)
+			}
+			if c.say != "" && !strings.Contains(calls, "say room: "+c.say+"\n") {
+				t.Errorf("lacks the line %q:\n%s", c.say, calls)
 			}
 			if n := strings.Count(calls, "api DELETE "); n != c.deletes {
 				t.Errorf("%d deletes, want %d:\n%s", n, c.deletes, calls)
+			}
+			if got := readLog(t, filepath.Join(out, "m4.txt")); got != c.info {
+				t.Errorf("m4.txt:\n%s\nwant:\n%s", got, c.info)
 			}
 		})
 	}
@@ -487,20 +528,25 @@ api() {
 // proof_room frees what N1 left, then reads room every 15 s until there is
 // room, or M4_ROOM_WAIT (600 s) runs out: then one FAIL line that says it
 // is the kit's capacity, not AerolVM, with room.py's line, masked, and it
-// returns 1. Each read goes to evidence/room.txt, masked. A dry run waits
-// for nothing.
+// returns 1. Each read goes to evidence/room.txt, masked, and so does the
+// room line. A dry run waits for nothing.
 func TestM4ProofRoom(t *testing.T) {
 	needTools(t, "perl")
 	report := "no room for a sandbox pod in us-east-1a: NodePool aerolvm: 20 of 20 CPUs; i-0a on 111122223333"
 	masked := strings.Replace(report, "111122223333", "<account>", 1)
+	// Review of #1626 (E12): a line longer than the 1500 characters kept,
+	// with an account number across the cut. Masked first, the number is
+	// <account>, cut to "<accou"; cut first, its first 6 digits would stay.
+	long := strings.Repeat("x", 1494) + "111122223333 and more"
 	for _, c := range []struct {
 		name, roomAt, noRoomRC, wait, dry string
+		report                            string // room.py's line when there is no room; report if empty
 		rc, tries                         int
 		m4                                string
 		say                               string
 	}{
 		{name: "room at the second read", roomAt: "2", rc: 0, tries: 2,
-			say: "say room: room in every zone (NodePool aerolvm: 16 of 20 CPUs in machines, a machine has 4): us-east-1a: a new machine\n"},
+			say: "say room: room in every zone (NodePool aerolvm: 16 of 20 CPUs in machines, a machine has 4): us-east-1a: on i-0b (<account>)\n"},
 		{name: "room at once", roomAt: "1", rc: 0, tries: 1},
 		{name: "no room in 30 s", wait: "30", rc: 1, tries: 3,
 			m4: "FAIL room kit capacity, not AerolVM: after 30 s, " + masked + "\n"},
@@ -509,6 +555,8 @@ func TestM4ProofRoom(t *testing.T) {
 			m4: "FAIL room kit capacity, not AerolVM: after 600 s, " + masked + "\n"},
 		{name: "the cluster cannot be read", noRoomRC: "2", wait: "15", rc: 1, tries: 2,
 			m4: "FAIL room kit capacity, not AerolVM: after 15 s, " + masked + "\n"},
+		{name: "a long line, masked before the cut", report: long, wait: "15", rc: 1, tries: 2,
+			m4: "FAIL room kit capacity, not AerolVM: after 15 s, " + strings.Repeat("x", 1494) + "<accou\n"},
 		{name: "a dry run", dry: "1", rc: 0, tries: 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -528,7 +576,7 @@ room_now() {
   n=$(( $(cat "$OUT/tries" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$OUT/tries"
   if [[ -n "${ROOM_AT:-}" && "$n" -ge "$ROOM_AT" ]]; then
-    echo "room in every zone (NodePool aerolvm: 16 of 20 CPUs in machines, a machine has 4): us-east-1a: a new machine"
+    echo "room in every zone (NodePool aerolvm: 16 of 20 CPUs in machines, a machine has 4): us-east-1a: on i-0b (111122223333)"
     return 0
   fi
   echo "$REPORT"
@@ -536,7 +584,12 @@ room_now() {
 }`, []string{"masked"}, []string{"proof_room"}, `rc=0
 proof_room 0.25 512 10 2> "$OUT/stderr" || rc=$?
 echo "rc=$rc"`)
-			env := []string{"OUT=" + out, "ROOM_AT=" + c.roomAt, "NO_ROOM_RC=" + c.noRoomRC, "DRY=" + c.dry, "REPORT=" + report}
+			rep := c.report
+			if rep == "" {
+				rep = report
+			}
+			repMasked := strings.Replace(rep, "111122223333", "<account>", 1)
+			env := []string{"OUT=" + out, "ROOM_AT=" + c.roomAt, "NO_ROOM_RC=" + c.noRoomRC, "DRY=" + c.dry, "REPORT=" + rep}
 			if c.wait != "" {
 				env = append(env, "M4_ROOM_WAIT="+c.wait)
 			}
@@ -558,11 +611,14 @@ echo "rc=$rc"`)
 				t.Errorf("m4.txt:\n%s\nwant:\n%s", got, c.m4)
 			}
 			if c.say != "" && !strings.HasSuffix(calls, c.say) {
-				t.Errorf("no room line last:\n%s", calls)
+				t.Errorf("no room line last, masked:\n%s", calls)
+			}
+			if strings.Contains(calls, "111122") || strings.Contains(readLog(t, filepath.Join(out, "m4.txt")), "111122") {
+				t.Errorf("part of the account ID is in a line:\n%s", calls)
 			}
 			room := readLog(t, filepath.Join(out, "evidence", "room.txt"))
 			if strings.Count(room, "\n") != c.tries || strings.Contains(room, "111122223333") ||
-				(c.rc == 1 && !strings.Contains(room, " "+masked+"\n")) {
+				(c.rc == 1 && !strings.Contains(room, " "+repMasked+"\n")) {
 				t.Errorf("room.txt is not each read, masked:\n%s", room)
 			}
 			stderr := readLog(t, filepath.Join(out, "stderr"))
