@@ -288,10 +288,17 @@ func TestCapacityRequestFromSpecPopulatesAllAxes(t *testing.T) {
 	}
 }
 
-func TestCapacityRequestFromSpecDefaultsRuntimeToDocker(t *testing.T) {
+// A spec that names no runtime is placed by the default each node fills
+// in (runtimeFor), so its request names none: never docker.
+func TestCapacityRequestFromSpecLeavesNoRuntimeToTheNode(t *testing.T) {
 	got := capacityRequestFromSpec(&models.CreateSandboxRequest{})
-	if got.Runtime != models.RuntimeDocker {
-		t.Fatalf("Runtime = %q, want docker", got.Runtime)
+	if got.Runtime != "" || got.DefaultRuntimeFloor != "" {
+		t.Fatalf("Runtime = %q, floor = %q, want both empty", got.Runtime, got.DefaultRuntimeFloor)
+	}
+	// Every default is a container runtime, which filters hostnames in the
+	// node's gateway: a hostname rule on a no-runtime create still needs one.
+	if got := capacityRequestFromSpec(&models.CreateSandboxRequest{NetworkAllowOut: []string{"example.com"}}); !got.NeedsEgressGateway {
+		t.Fatalf("no-runtime create with a hostname rule: NeedsEgressGateway = false (%+v)", got)
 	}
 }
 
@@ -640,16 +647,17 @@ func TestSelectPlacementHeteroDockerStaysOnDockerCapableWorker(t *testing.T) {
 	}
 }
 
-// TestSelectPlacementHeteroUnspecifiedRuntimeDefaultsToDockerWorker is the
+// TestSelectPlacementHeteroUnspecifiedRuntimeOnContainerWorker is the
 // offline guard for the cluster-hetero default-runtime routing bug: a create
 // that omits runtime must not reach server/ingress roles and must land on a
-// worker that advertises docker.
-func TestSelectPlacementHeteroUnspecifiedRuntimeDefaultsToDockerWorker(t *testing.T) {
+// worker that runs a container default. These workers report no default (an
+// older build), so they are judged as docker, as they were.
+func TestSelectPlacementHeteroUnspecifiedRuntimeOnContainerWorker(t *testing.T) {
 	c, workers := heteroPlacementCluster()
 	allowed := workers[models.RuntimeDocker]
 	req := capacityRequestFromSpec(&models.CreateSandboxRequest{CPU: 1, MemoryMB: 100})
-	if req.Runtime != models.RuntimeDocker {
-		t.Fatalf("capacityRequestFromSpec defaulted runtime to %q, want docker", req.Runtime)
+	if req.Runtime != "" {
+		t.Fatalf("capacityRequestFromSpec named runtime %q, want none (each worker's default)", req.Runtime)
 	}
 	for i := 0; i < 200; i++ {
 		target, err := c.SelectPlacement(req)

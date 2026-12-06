@@ -39,13 +39,19 @@ In cluster mode (`mode: cluster`), each entry in `cluster.workerPools` is one ki
 
 A create never names a node pool. It names a runtime, and AerolVM sends it to a worker that offers that runtime. If no worker offers it, the create fails and lists the runtimes that are offered.
 
-**In cluster mode, always set `runtime`.** Today a create with no runtime goes to a worker that runs `docker`. In a cluster where no pool runs `docker`, it finds no worker. `worker.defaultRuntime` sets each worker's own default and its warm pool; it does not change which worker a create with no runtime goes to.
+**A create with no runtime gets the install's default.** The install's default is `worker.defaultRuntime`, or `SB_CONTAINER_RUNTIME` in `worker.extraEnv`, which wins when both are set. In pod mode it is `gvisor` when `podMode.runtimeClasses` maps it, even with no `worker.defaultRuntime`. A pool with `runtimes` gets its own default from the rule above: its values beat `worker.extraEnv` for the runtimes it offers and its default. In cluster mode, a create that names no runtime goes only to a worker whose own default is the install's default, and gets that worker's default:
+
+- **gVisor default:** the create never runs on runc. A pool whose default is weaker than the install's default gets no creates that name no runtime. For example, a `[runc]` pool in a gVisor install takes only creates that name `docker`.
+- **runc default, or none set:** the create goes to a pool whose default is runc. It gets gVisor only when no runc pool could run it, such as in a cluster of gVisor pools.
+- **No worker qualifies:** the create fails and lists the runtimes the cluster offers. A create of an image that only one runc worker holds (a built image, for example) fails with `default_runtime_too_weak`. Name `runtime: "docker"` to run it there.
+
+Set `runtime` on each create for results you can predict.
 
 ## Example layouts
 
 ### gVisor only, on ordinary machines
 
-The simplest layout for untrusted code. Every sandbox runs on gVisor, and no sandbox runs on runc. Set `runtime: "gvisor"` on each create (see above): no worker here runs `docker`.
+The simplest layout for untrusted code. Every sandbox runs on gVisor, and no sandbox runs on runc. A create with no runtime gets gVisor, the same as one with `runtime: "gvisor"`.
 
 ```yaml title="values.yaml (part)"
 mode: cluster
@@ -66,7 +72,7 @@ cluster:
 
 ### runc for trusted code, gVisor for the rest
 
-Two pools on ordinary machines. A create with `runtime: "docker"` goes to the `trusted` pool, and one with `runtime: "gvisor"` goes to `untrusted`. Set `runtime` on each create (see above).
+Two pools on ordinary machines. A create with `runtime: "docker"` goes to the `trusted` pool. One with `runtime: "gvisor"`, or with no runtime, goes to `untrusted`: the install's default is gVisor, and the `trusted` pool's runc default is weaker.
 
 ```yaml title="values.yaml (part)"
 mode: cluster

@@ -2667,12 +2667,19 @@ func hostLabels(cfg config.Config) map[string]string {
 }
 
 // advertiseHost fills what this node's capacity tells the cluster about it,
-// beyond its size: the runtimes it offers, its confidential guests, its
-// privilege mode and its labels. It returns the SB_HOST_RUNTIMES names
-// dropped because their switch is off, which the daemon logs once. Static:
-// set once at start, before the admitter is made from host.
+// beyond its size: the runtimes it offers, the default a create that names
+// none gets here, its confidential guests, its privilege mode and its
+// labels. It returns the SB_HOST_RUNTIMES names dropped because their
+// switch is off, which the daemon logs once. Static: set once at start,
+// before the admitter is made from host.
+//
+// The default (SB_CONTAINER_RUNTIME, as the operator or chart stamped it)
+// rides the heartbeat because this node, not the router, fills it in:
+// cluster placement sends a create that names no runtime only to a node
+// whose own default it offers and that meets the placing node's default.
 func advertiseHost(cfg config.Config, host *capacity.HostInfo) (switchedOff []string) {
 	host.SupportedRuntimes, switchedOff = cfg.AdvertisedRuntimes()
+	host.DefaultRuntime = cfg.Runtime
 	// A server records the Firecracker sandboxes it places here as
 	// confidential (internal/cluster fsm_confidential.go).
 	host.ConfidentialGuests, host.ConfidentialProfile, host.ConfidentialKMS = confidentialHost(cfg, host.SupportedRuntimes)

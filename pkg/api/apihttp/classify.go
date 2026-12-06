@@ -448,6 +448,10 @@ func Classify(err error) Classification {
 	// (plans/placement-rules.md P1.4). The message names the rule.
 	case errors.Is(err, models.ErrPlacementUnsatisfiable):
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodePlacementUnsatisfiable, Message: truncate(err.Error())}
+	// A create that names no runtime, bound to one node whose default is
+	// weaker than this deployment's: 409, no Retry-After, as for a rule.
+	case errors.Is(err, models.ErrDefaultRuntimeTooWeak):
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeDefaultRuntimeTooWeak, Message: truncate(err.Error())}
 	case errors.Is(err, capacity.ErrCapacityExceeded), errors.Is(err, cluster.ErrCapacityExceeded):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CapacityRetryAfterSeconds, Message: truncate(err.Error()), LogLevel: slog.LevelInfo, Log: true}
 	case errors.Is(err, cluster.ErrCreateBackpressure):

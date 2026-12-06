@@ -137,6 +137,10 @@ type Server struct {
 	// CreateWait bounds how long a create waits to see its sandbox in the
 	// hub before answering.
 	CreateWait time.Duration
+	// DefaultRuntime is the install's default runtime, the one a sandbox
+	// with no runtimeClassName gets (this gateway's SB_CONTAINER_RUNTIME;
+	// "" is docker). A patch that drops the class asks for it.
+	DefaultRuntime string
 }
 
 const (
@@ -718,7 +722,7 @@ func (s *Server) patch(w http.ResponseWriter, r *http.Request, ns, name string) 
 		spec = &sm
 	}
 	cur := SandboxFrom(it, ns, spec)
-	m, err := mergeSandboxPatch(cur, spec, raw, time.Unix(it.Placement.CreatedUnix, 0))
+	m, err := mergeSandboxPatch(cur, spec, raw, time.Unix(it.Placement.CreatedUnix, 0), s.DefaultRuntime)
 	if err != nil {
 		return err
 	}

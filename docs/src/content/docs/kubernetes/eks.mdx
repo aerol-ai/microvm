@@ -224,7 +224,7 @@ The stack's **Events** tab shows which part failed. For the install itself, the 
 |---|---|
 | The cluster or node group fails with an instance or capacity error | The zones or the account cannot run the machine type. Pick other zones, or ask AWS to raise your EC2 vCPU quota. |
 | The stack fails at `waiting for the AerolVM cluster to be Ready` | Usually a worker machine did not start. In the log, look at `nodeclaims` and the `aerolvm-workers` pods. |
-| A create fails with `no worker placement target available` | The create named no runtime. This stack's workers run gVisor only, so name it: `runtime: "gvisor"`, as in [Step 3](#step-3-create-a-sandbox). |
+| A create fails with `no worker placement target available` | No worker could take it just now: none is ready yet, or all are full. Wait a minute and try again. A create that names no runtime gets gVisor, this stack's default. On AerolVM 0.7.7 and older, such a create fails this way: name the runtime, `runtime: "gvisor"`, as in [Step 3](#step-3-create-a-sandbox). |
 | The stack is stuck in `DELETE_FAILED` | Something outside the stack still uses the VPC. The failed resource's reason names it. Remove it, then delete the stack again. |
 
 ## What this stack does not do

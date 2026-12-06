@@ -266,10 +266,13 @@ func TestCapacityRequestFromCreateIncludesWasmModuleRef(t *testing.T) {
 	}
 }
 
-func TestCapacityRequestFromCreateTreatsBuiltImagesAsDocker(t *testing.T) {
+// A built local image that names no runtime runs the build worker's own
+// default, a container runtime like every default; placement judges the
+// worker by that default, not as docker.
+func TestCapacityRequestFromCreateBuiltImageRunsTheWorkersDefault(t *testing.T) {
 	got := capacityRequestFromCreate(models.CreateSandboxRequest{Image: docker.BuiltImageNamespace + "/abc:latest"})
-	if got.Runtime != models.RuntimeDocker {
-		t.Fatalf("placement Runtime = %q, want docker for built local image", got.Runtime)
+	if got.Runtime != "" {
+		t.Fatalf("placement Runtime = %q, want none (the worker's default) for a built local image", got.Runtime)
 	}
 }
 
@@ -289,14 +292,14 @@ func TestNormalizeCreateRuntimeForPlacementPreservesHostDefault(t *testing.T) {
 	if req.Runtime != "" {
 		t.Fatalf("Runtime = %q, want empty so the selected worker applies its configured default", req.Runtime)
 	}
-	// The two halves of the gvisor-by-default design must hold together: the
-	// forwarded runtime stays empty (above) AND placement still filters by docker
-	// (here). A "fix" that drops both defaults would reintroduce the misrouting
-	// bug — an omitted-runtime create scoring onto a wasm/firecracker-only
-	// worker. A gvisor node advertises "docker" too, so docker filtering keeps the
-	// create on a container-capable worker without forcing its runtime.
-	if got := capacityRequestFromCreate(req); got.Runtime != models.RuntimeDocker {
-		t.Fatalf("placement filter runtime = %q, want docker", got.Runtime)
+	// The forwarded runtime stays empty (above) AND placement names none
+	// (here): each worker is judged by the default it fills in (cluster
+	// runtimeFor), which it must offer, so an omitted-runtime create still
+	// never scores onto a wasm/firecracker-only worker (cluster
+	// TestNoRuntimeCreateFitsByTheWorkersDefault), and a gVisor-only pool is
+	// no longer skipped as if the create were docker.
+	if got := capacityRequestFromCreate(req); got.Runtime != "" {
+		t.Fatalf("placement filter runtime = %q, want none", got.Runtime)
 	}
 }
 
@@ -328,9 +331,11 @@ func TestClusterCreateWrapRejectsTemplateIDWithDockerRuntimeBeforePlacement(t *t
 	}
 }
 
+// A create that names no runtime is placed with this node's default as the
+// floor, and forwarded with no runtime, so the worker fills in its own.
 func TestClusterCreateWrapForwardsUnspecifiedRuntimeUnchanged(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
+	svc := service.New(config.Config{Runtime: models.RuntimeGvisor}, logger, nil, nil, nil, nil, nil, nil, nil)
 	fakeCluster := &createForwardCluster{
 		Noop:   cluster.NewNoop("router", "http://router", ""),
 		target: cluster.PlacementTarget{NodeID: "worker-gvisor", APIURL: "http://worker-gvisor:21212", IsSelf: false},
@@ -345,8 +350,9 @@ func TestClusterCreateWrapForwardsUnspecifiedRuntimeUnchanged(t *testing.T) {
 	if rr.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want %d: %s", rr.Code, http.StatusAccepted, rr.Body.String())
 	}
-	if len(fakeCluster.selectRequests) != 1 || fakeCluster.selectRequests[0].Runtime != models.RuntimeDocker {
-		t.Fatalf("placement request = %+v, want docker filter for omitted runtime", fakeCluster.selectRequests)
+	if len(fakeCluster.selectRequests) != 1 || fakeCluster.selectRequests[0].Runtime != "" ||
+		fakeCluster.selectRequests[0].DefaultRuntimeFloor != models.RuntimeGvisor {
+		t.Fatalf("placement request = %+v, want no runtime and this node's gvisor default as the floor", fakeCluster.selectRequests)
 	}
 	var forwarded models.CreateSandboxRequest
 	if err := json.Unmarshal([]byte(fakeCluster.forwardedBody), &forwarded); err != nil {
@@ -574,8 +580,8 @@ func TestClusterCreateWrapRoutesLocalOnlyImageOffNonWorkerNode(t *testing.T) {
 	if len(fakeCluster.reserveCalls) != 0 {
 		t.Fatalf("ReserveOnTarget calls = %d, want 0 for local-only image", len(fakeCluster.reserveCalls))
 	}
-	if len(fakeCluster.selectRequests) != 1 || fakeCluster.selectRequests[0].Runtime != models.RuntimeDocker {
-		t.Fatalf("placement request = %+v, want docker runtime", fakeCluster.selectRequests)
+	if len(fakeCluster.selectRequests) != 1 || fakeCluster.selectRequests[0].Runtime != "" {
+		t.Fatalf("placement request = %+v, want no runtime (the build worker's default)", fakeCluster.selectRequests)
 	}
 }
 

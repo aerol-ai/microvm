@@ -134,6 +134,10 @@ func TestClassify(t *testing.T) {
 		{"placement unsatisfiable", models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"}), http.StatusConflict, 0, models.ErrorCodePlacementUnsatisfiable, ErrKindOther},
 		{"placement invalid", fmt.Errorf("%w: bad", models.ErrInvalidPlacement), http.StatusBadRequest, 0, "", ErrKindUnclassified},
 		{"control plane without placement rules", cluster.ErrPlacementRulesUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
+		// A no-runtime create bound to one node whose default is weaker: 409
+		// with its code and no Retry-After; an older control plane is a 503.
+		{"default runtime too weak", models.DefaultRuntimeTooWeakError("w1", models.RuntimeDocker, models.RuntimeGvisor), http.StatusConflict, 0, models.ErrorCodeDefaultRuntimeTooWeak, ErrKindOther},
+		{"control plane without the default-runtime floor", cluster.ErrDefaultRuntimePlacementUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		// Team quotas: 429 with its code and no Retry-After (only a delete or
 		// a raised quota frees room); a missing quota is 404; an unreachable
 		// quota store is a retryable 503.
