@@ -1373,6 +1373,27 @@ class RuntimeInfo(TypedDict, total=False):
     # How many nodes offer it. The server sends it to fleet admins only;
     # other callers never see node names or counts.
     nodes: int
+    # The free room on the nodes that offer it, one entry per node pool.
+    # Fleet admins only, like ``nodes``; left out for everyone else.
+    free: List["RuntimeFree"]
+
+
+class RuntimeFree(TypedDict, total=False):
+    """The free room, now, on the nodes that offer a runtime and share one
+    node pool (fleet admins only). A node that offers several runtimes
+    counts under each. ``nodes``, ``cpu`` and ``memoryMB`` are always set."""
+
+    # The nodes' ``aerolvm.io/pool`` label; left out for nodes without one.
+    pool: str
+    # How many nodes this entry adds up.
+    nodes: int
+    # CPU and memory (MiB) their admitters would still admit.
+    cpu: float
+    memoryMB: int
+    # Free Nitro sandbox vCPUs and Nitro VM pool memory (MiB), on
+    # firecracker-nitro only, when the nodes report them.
+    nitroVcpus: int
+    nitroMemoryMB: int
 
 
 class SandboxToken(TypedDict, total=False):

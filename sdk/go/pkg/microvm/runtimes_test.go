@@ -19,7 +19,8 @@ func TestRuntimesList(t *testing.T) {
 		_, _ = w.Write([]byte(`{"runtimes":[` +
 			`{"name":"firecracker","isolation":"hardware-vm","backend":"kvm","features":{"snapshots":true,"pause":true,"moves":"memory","warm_pool":"snapshot","confidential":false},"available":true},` +
 			`{"name":"wasm","isolation":"wasm","features":{"moves":"memory","warm_pool":"parked"},"limits":{"max_checkpoint_memory_mb":1024},"available":false},` +
-			`{"name":"firecracker-nitro","isolation":"hardware-vm","backend":"nitro","features":{"moves":"none","warm_pool":"parked"},"limits":{"min_memory_mb":256},"available":true}]}`))
+			`{"name":"firecracker-nitro","isolation":"hardware-vm","backend":"nitro","features":{"moves":"none","warm_pool":"parked"},"limits":{"min_memory_mb":256},"available":true,` +
+			`"free":[{"pool":"nitro","nodes":2,"cpu":6.5,"memory_mb":8192,"nitro_vcpus":0,"nitro_memory_mb":4096}]}]}`))
 	}))
 	defer server.Close()
 	client, err := NewClientWithConfig(&sdktypes.MicroVMConfig{PATToken: "avm_tenant", APIUrl: server.URL, Team: "payments"})
@@ -46,6 +47,13 @@ func TestRuntimesList(t *testing.T) {
 	}
 	if nitro.Backend != "nitro" || nitro.Features.WarmPool != "parked" || nitro.Limits == nil || *nitro.Limits != (sdktypes.RuntimeLimits{MinMemoryMB: 256}) {
 		t.Fatalf("firecracker-nitro = %+v, limits %+v", nitro, nitro.Limits)
+	}
+	if len(nitro.Free) != 1 || nitro.Free[0].Pool != "nitro" || nitro.Free[0].Nodes != 2 || nitro.Free[0].CPU != 6.5 || nitro.Free[0].MemoryMB != 8192 ||
+		nitro.Free[0].NitroVCPUs == nil || *nitro.Free[0].NitroVCPUs != 0 || nitro.Free[0].NitroMemoryMB == nil || *nitro.Free[0].NitroMemoryMB != 4096 {
+		t.Fatalf("firecracker-nitro free = %+v", nitro.Free)
+	}
+	if fc.Free != nil || wasm.Free != nil {
+		t.Fatalf("free room the server did not send: %+v %+v", fc.Free, wasm.Free)
 	}
 }
 

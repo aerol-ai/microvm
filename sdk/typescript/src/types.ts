@@ -1382,6 +1382,32 @@ export interface RuntimeInfo {
    * everyone else never sees node names or counts.
    */
   nodes?: number;
+  /**
+   * The free room on the nodes that offer it, one entry per node pool.
+   * Fleet admins only, like `nodes`; absent for everyone else and when no
+   * node offers it.
+   */
+  free?: RuntimeFree[];
+}
+
+/**
+ * The free room, now, on the nodes that offer a runtime and share one node
+ * pool (`GET /v1/runtimes`, fleet admins only). A node that offers several
+ * runtimes counts under each of them.
+ */
+export interface RuntimeFree {
+  /** The nodes' `aerolvm.io/pool` label; absent for nodes without one. */
+  pool?: string;
+  /** How many nodes this entry adds up. */
+  nodes: number;
+  /** CPU their admitters would still admit. */
+  cpu: number;
+  /** Memory, in MiB, their admitters would still admit. */
+  memoryMB: number;
+  /** Free Nitro sandbox vCPUs (`firecracker-nitro` only, when reported). */
+  nitroVcpus?: number;
+  /** Free Nitro VM pool memory, in MiB (`firecracker-nitro` only, when reported). */
+  nitroMemoryMB?: number;
 }
 
 /** One destination a learn-mode sandbox reached. */

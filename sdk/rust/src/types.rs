@@ -2129,8 +2129,37 @@ pub struct RuntimeLimits {
     pub max_checkpoint_memory_mb: Option<u32>,
 }
 
-/// One runtime as `client.runtimes().list()` returns it.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+/// The free room, now, on the nodes that offer a runtime and share one node
+/// pool. `GET /v1/runtimes` sends it to fleet admins only. A node that
+/// offers several runtimes counts under each of them.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(default)]
+// A response type: non_exhaustive, so a field a later server adds is not a
+// breaking change for code that matches on it.
+#[non_exhaustive]
+pub struct RuntimeFree {
+    /// The nodes' `aerolvm.io/pool` label; `None` for nodes without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// How many nodes this entry adds up.
+    pub nodes: u32,
+    /// CPU their admitters would still admit.
+    pub cpu: f64,
+    /// Memory (MiB) their admitters would still admit.
+    pub memory_mb: u64,
+    /// Free Nitro sandbox vCPUs, on `firecracker-nitro` only, when the
+    /// nodes report them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nitro_vcpus: Option<u32>,
+    /// Free Nitro VM pool memory (MiB), on `firecracker-nitro` only, when
+    /// the nodes report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nitro_memory_mb: Option<u64>,
+}
+
+/// One runtime as `client.runtimes().list()` returns it. Not `Eq`: the free
+/// room's CPU is a float.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(default)]
 // A response type: non_exhaustive, so a field a later server adds is not a
 // breaking change for code that matches on it.
@@ -2157,6 +2186,10 @@ pub struct RuntimeInfo {
     /// only; for everyone else it is `None`. Node names are never sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<u32>,
+    /// The free room on the nodes that offer it, one entry per node pool.
+    /// Fleet admins only, like `nodes`; `None` for everyone else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free: Option<Vec<RuntimeFree>>,
 }
 
 /// The body of `GET /v1/runtimes`. `client.runtimes().list()` returns its
