@@ -233,5 +233,6 @@ It is a fast, safe start, not every setup. For these, use the [production instal
 
 - An existing VPC or EKS cluster.
 - runc sandboxes. This stack runs gVisor, and Firecracker VMs when you turn them on.
+- [Pod mode](/kubernetes/pod-mode/). For pod mode on EKS, including a `DefaultDeny` NodeClass for sandbox machines, see [Pod mode on EKS](/kubernetes/pod-mode/#on-eks).
 - The regulated preset, `values-bank-eks.yaml`, with HTTPS, monitoring and a create policy.
 - A NAT gateway in every zone. Here, if the NAT gateway's zone fails, the other zones lose outbound internet until it is back.
