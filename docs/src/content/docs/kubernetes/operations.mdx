@@ -78,6 +78,14 @@ What happens:
 2. **The operator rolls**, as a normal Deployment.
 3. **The operator upgrades the cluster in order:** servers one at a time with the Raft leader last, then gateways, then workers in batches. On each worker it swaps the AerolVM server in place. **Sandboxes keep running.**
 
+**Creates with no runtime keep working during the walk.** For most of it, the gateways are new and the workers are old. An old worker does not report its default runtime, so the gateway reads it from the runtimes the worker offers:
+
+- A worker that offers only `gvisor` takes such a create, and runs gVisor.
+- A worker that offers only `docker` runs runc, so it takes one only when the install's default is runc.
+- A worker that offers both takes one as it did before the upgrade.
+
+Once a worker is upgraded, it reports its default and is judged by that. The servers go first, so no new gateway asks an old server to place a create. A gateway that did would refuse a create with no runtime with a 503 to retry, in an install whose default is not runc.
+
 Watch it: `kubectl -n aerolvm-system get aerolcluster` shows `VERSION` (wanted) and `RUNNING`. `aerolvm upgrade status` shows each node.
 
 **To roll back**, run `helm upgrade` again with the old `--version`, or set `cluster.version` back. A `helm rollback` works too, and keeps the newer CRDs: their new fields do no harm to an older operator.
