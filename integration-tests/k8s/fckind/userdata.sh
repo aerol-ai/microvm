@@ -873,6 +873,9 @@ if [ -z "$id" ]; then
 fi
 ex() { api -X POST http://127.0.0.1:$port/v1/sandboxes/$id/toolbox/process/execute -d "{\"command\":\"$1\"}" | head -c 300; }
 say "exec before: $(ex 'echo booted-$(cat /proc/sys/kernel/random/boot_id | cut -c1-8) && uname -r')"
+# toolboxd-init's /dev/shm: a write there reads back.
+shm=$(ex 'echo 7 > /dev/shm/fckind && echo shm-$(cat /dev/shm/fckind)-$(grep -c dev/shm /proc/mounts)')
+say "/dev/shm: $shm"
 vmm() { k exec $pod -c agent -- sh -c 'for p in $(pgrep -x firecracker); do echo "$p=$(sed -n "s#^0::.*/sandboxes/##p" /proc/$p/cgroup)"; done' | tr '\n' ' '; }
 before=$(vmm)
 say "VMs before: $before"
@@ -892,5 +895,5 @@ fwd
 say "sandbox after: $(api http://127.0.0.1:$port/v1/sandboxes/$id | head -c 200)"
 say "exec after: $(ex 'echo still-$(cat /proc/sys/kernel/random/boot_id | cut -c1-8)')"
 say "adoption: $(k logs $pod -c agent 2>&1 | grep -iE 'adopt|taken over' | grep -i -E 'vm|firecracker' | tail -3 | tr '\n' ' ')"
-if [ "${n:-0}" -ge 1 ] && [ "$r" = true ] && [ -n "$before" ] && [ "$before" = "$after" ]; then say "RESULT PASS: the agent restarted and the same VM runs on"; else say "RESULT FAIL"; fi
+if [ "${n:-0}" -ge 1 ] && [ "$r" = true ] && [ -n "$before" ] && [ "$before" = "$after" ] && [[ "$shm" == *shm-7-1* ]]; then say "RESULT PASS: the agent restarted and the same VM runs on; /dev/shm works"; else say "RESULT FAIL"; fi
 finish

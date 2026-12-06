@@ -19,8 +19,9 @@
 # kernel panics; boot args carry `panic=1` so the VMM exits cleanly and
 # the host's cleanup contract fires rather than leaving a hung guest.
 
-# The pseudo-filesystems toolboxd needs. A function: the root overlay below
-# moves the root, and they are mounted again on the new one.
+# The pseudo-filesystems toolboxd and the sandbox's programs need. A
+# function: the root overlay below moves the root, and they are mounted
+# again on the new one.
 mount_system() {
 	mount -t proc     proc /proc        2>/dev/null || true
 	mount -t sysfs    sys  /sys         2>/dev/null || true
@@ -31,9 +32,24 @@ mount_system() {
 	# without it, opening /dev/ptmx fails with ENODEV. A container runtime
 	# mounts it from the OCI spec; in a VM nothing does but us. It goes
 	# after /dev, which would hide it, with the options runc uses (gid 5 is
-	# "tty").
-	mkdir -p /dev/pts
+	# "tty"). One mkdir for every folder below: each command here is a
+	# process started on the boot path.
+	mkdir -p /dev/pts /dev/shm /dev/mqueue
 	mount -t devpts -o newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts 2>/dev/null || true
+
+	# POSIX shared memory (shm_open, sem_open) lives in /dev/shm: Python's
+	# multiprocessing, Chromium, PostgreSQL and PyTorch's DataLoader fail
+	# without it, and devtmpfs has no such folder. The options and the
+	# 64 MiB cap are the container's (containerd's default spec, Docker's
+	# default --shm-size), so a program that fits in a container sandbox
+	# fits here. The cap is a limit, not a reservation: tmpfs takes memory
+	# only as files are written. /dev/mqueue is the container's too (POSIX
+	# message queues). A template's snapshot holds both mounts, so its
+	# sandboxes resume with them and pay nothing; a template built before
+	# them keeps this script as it was on its disk, without them, until it
+	# is created again.
+	mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=65536k shm /dev/shm 2>/dev/null || true
+	mount -t mqueue -o nosuid,nodev,noexec mqueue /dev/mqueue 2>/dev/null || true
 }
 mount_system
 
