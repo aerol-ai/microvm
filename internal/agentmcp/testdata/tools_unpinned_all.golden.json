@@ -437,6 +437,9 @@
                 "properties": {
                   "max_checkpoint_memory_mb": {
                     "type": "integer"
+                  },
+                  "min_memory_mb": {
+                    "type": "integer"
                   }
                 },
                 "type": [

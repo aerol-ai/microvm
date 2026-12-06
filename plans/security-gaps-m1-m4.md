@@ -1965,6 +1965,33 @@ how to turn one on. The docs have one page per runtime and no page that
 compares them. Once Nitro lands there are two Firecracker options, and
 nothing says which is which.
 
+**Built so far (T13, as of 2026-12-06).** The paragraph above was written
+before T13. These PRs have built most of it since:
+
+- #1373: the `choose-isolation.mdx` comparison page.
+- #1374: the feature table in `pkg/models` and `GET /v1/runtimes`.
+- #1456: `runtimes.list()` in all five SDKs, `aerolvm get runtimes` and the
+  MCP tool `list_runtimes`.
+- #1469: a refused create names the offered runtimes; sandboxes carry
+  `backend` and `warm`.
+- #1471: nodes advertise only the runtimes they can run.
+- #1525: the Nitro parked warm pool (D21).
+- #1629 (T13-A1): the `firecracker-nitro` row says what the code does
+  (warm pool `parked`; `limits.min_memory_mb` 256 in the API, the CLI and
+  all five SDKs); the docs feature table has the code table's shape and
+  rows; `TestChooseIsolationTableMatchesRuntimeTable` fails when the two
+  disagree.
+- #1630 (T13-A2): `choose-isolation.mdx` rows for Nitro Firecracker,
+  confidential and pod mode (speed, density, features, where each runs, how
+  an operator turns it on, and five-SDK create examples); the Kubernetes
+  child page `kubernetes/node-pools.mdx` ("Node pools for each option");
+  the `EVIDENCE.md` table with the same rows plus cost and where-it-runs
+  columns; links from the confidential, pod mode and GPU pages; and
+  `kubectl.mdx` lists `firecracker-nitro` as a `runtimeClassName`.
+
+Still open: T13-B (the operator report: preflight, `aerolvm k8s verify`,
+chart notes, `aerolvm get nodes`).
+
 **Who needs to find what:**
 
 | Who | Question | Where the answer is |
@@ -3397,6 +3424,7 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Surfaced by: owner request R21 (D23)
   - Files: `pkg/models/types.go`, `pkg/api/v1/routes.go`, `sdk/*`, `cmd/aerolvm/`, `internal/agentmcp/`, `internal/nodejoin/pod_preflight.go`, `charts/aerolvm/templates/NOTES.txt`, `docs/src/content/docs/choose-isolation.mdx`, `docs/src/content.config.ts`, `charts/aerolvm/EVIDENCE.md`
   - Verify: `go test ./pkg/api/v1/... ./pkg/models/...`; each SDK's test suite; the docs-table test; `make docs-build`
+  - Done so far (not the whole task): feature table and `GET /v1/runtimes` (#1374); SDK, CLI and MCP (#1456); create feedback (#1469, #1471); comparison page (#1373); Nitro row fix and the docs-table test (#1629); comparison rows, Kubernetes child page and `EVIDENCE.md` table (#1630). Left: the operator report (T13-B, built in parallel)
 
 _Effort ratios assumed: architecture work ~5x, features ~30x, tests ~50x (human ÷ CC)._
 

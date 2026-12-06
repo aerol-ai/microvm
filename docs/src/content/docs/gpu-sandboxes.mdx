@@ -7,7 +7,7 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
 A GPU sandbox can use the graphics card (GPU) of the server it runs on. Use one for machine learning, CUDA or ROCm programs, or video work. The GPU is passed straight through, so programs in the sandbox see the real device.
 
-GPU sandboxes are normal container sandboxes (`runtime: "docker"`, the default). gVisor, Firecracker, WebAssembly and V8 isolate sandboxes cannot use a GPU. If you ask for a GPU together with `runtime: "gvisor"`, the create call fails with an error.
+GPU sandboxes are normal container sandboxes (`runtime: "docker"`, the default). gVisor, Firecracker (KVM or Nitro), WebAssembly and V8 isolate sandboxes cannot use a GPU, and neither can pod mode. [Choose a runtime](/choose-isolation/) compares them all. If you ask for a GPU together with `runtime: "gvisor"`, the create call fails with an error.
 
 ## How it works
 
@@ -373,6 +373,7 @@ GPU passthrough is built into the Docker engine only. AerolVM can also run conta
 ## Next steps
 
 - [Create and manage sandboxes](/sandboxes/): every other create option.
+- [Choose a runtime](/choose-isolation/): every runtime, and which ones can use a GPU.
 - [CPU, memory and disk](/sandboxes/#give-the-sandbox-more-cpu-memory-or-disk): pick CPU and memory.
 - [Lifecycle](/lifecycle/): stop or delete a sandbox automatically.
 - [Run commands](/exec-streaming/): run your GPU program and stream its output.

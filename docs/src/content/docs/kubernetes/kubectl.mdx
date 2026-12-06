@@ -102,7 +102,7 @@ spec:
             limits: { cpu: "1", memory: 1Gi }
 ```
 
-`runtimeClassName` picks the AerolVM runtime: `gvisor`, `firecracker` or `docker`. You do not need a RuntimeClass object in your cluster, because a sandbox is not a pod.
+`runtimeClassName` picks the AerolVM runtime: `gvisor`, `firecracker`, `firecracker-nitro` or `docker`. Use one your cluster offers (see [Choose a runtime](/choose-isolation/)). In the default install you do not need a RuntimeClass object in your cluster, because a sandbox is not a pod.
 
 Create it and wait until it runs:
 
@@ -262,7 +262,7 @@ Of the 133 objects in agent-sandbox v1.0.11's own examples, 52 work as written, 
 | Sandbox, Template | `containers[].imagePullPolicy` | Unset or `IfNotPresent`: AerolVM pulls an image the machine does not have. |
 | Sandbox, Template | `podTemplate.spec.restartPolicy` | Unset or `Never`. AerolVM runs the command once and never restarts it; the sandbox stays up after the command exits. |
 | Sandbox, Template | `podTemplate.spec.automountServiceAccountToken` | Unset or `false`. A sandbox never gets a Kubernetes token. |
-| Sandbox, Template | `podTemplate.spec.runtimeClassName` | `gvisor` (or `runsc`), `firecracker`, `docker` (or `runc`). |
+| Sandbox, Template | `podTemplate.spec.runtimeClassName` | `gvisor` (or `runsc`), `firecracker`, `firecracker-nitro`, `docker` (or `runc`). WASM and V8 isolates cannot be made this way. |
 | Sandbox, Template | `podTemplate.metadata` | `labels` become tags too; the sandbox's own labels win a clash. `annotations` are accepted and not kept. |
 | Sandbox | `spec.operatingMode` | `Running` or `Suspended`. A sandbox is created `Running`. |
 | Sandbox | `spec.shutdownTime`, `spec.shutdownPolicy` | Yes. |

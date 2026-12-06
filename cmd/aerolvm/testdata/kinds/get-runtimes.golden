@@ -5,7 +5,7 @@ docker              container           -         yes         yes         no    
 gvisor              user-space-kernel   -         no          no          no      memory   parked
 kata                hardware-vm         -         no          no          no      none     none
 firecracker         hardware-vm         kvm       yes         yes         yes     memory   snapshot
-firecracker-nitro   hardware-vm         nitro     no          no          no      none     none
+firecracker-nitro   hardware-vm         nitro     no          no          no      none     parked
 wasm                wasm                -         yes         no          no      memory   parked
 isolate             v8-isolate          -         no          no          no      none     parked
 --- stderr

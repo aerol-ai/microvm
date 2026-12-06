@@ -7,9 +7,11 @@ import (
 
 // The runtime feature table (plans/security-gaps-m1-m4.md §11): what each
 // runtime name a create accepts can do. It is the one place this is
-// written down. GET /v1/runtimes reads it today; the create error that
-// names the offered runtimes and the docs comparison table are meant to
-// read it too, so the API, the errors and the docs cannot drift apart.
+// written down. GET /v1/runtimes and the create error that names the
+// offered runtimes read it. The docs comparison table
+// (docs/src/content/docs/choose-isolation.mdx) is written by hand, and
+// TestChooseIsolationTableMatchesRuntimeTable fails when it says something
+// else, so the API, the errors and the docs cannot drift apart.
 // TestRuntimeTableCoversValidRuntimes fails when a name ValidRuntime
 // accepts has no row here.
 //
@@ -40,8 +42,10 @@ const (
 const (
 	// MovesMemory: running programs and memory move with it.
 	MovesMemory = "memory"
-	// MovesDisk: its files move, its memory does not. No runtime does this
-	// yet; the value is reserved so a later runtime can say so.
+	// MovesDisk: its files move, its memory does not. No row says it: only
+	// some firecracker-nitro sandboxes move this way (the confidential ones
+	// whose disk key KMS keeps, internal/cluster placementMovesDisk), not
+	// every sandbox of the runtime.
 	MovesDisk = "disk"
 	// MovesNone: nothing moves; it is stopped, or rebuilt fresh by recreate.
 	MovesNone = "none"
@@ -88,11 +92,21 @@ const ErrorCodeConfidentialRefused = "confidential_refused"
 // RuntimeLimits are fixed limits a runtime has whatever the operator sets.
 // Zero means no such limit.
 type RuntimeLimits struct {
+	// MinMemoryMB: the least memory_mb a create of this runtime may ask
+	// for. A smaller one is refused before any work.
+	MinMemoryMB int `json:"min_memory_mb,omitempty"`
 	// MaxCheckpointMemoryMB: the most memory a checkpoint can restore. A
 	// bigger sandbox still runs, but cannot come back from a passivation or
 	// a move.
 	MaxCheckpointMemoryMB int `json:"max_checkpoint_memory_mb,omitempty"`
 }
+
+// FirecrackerNitroMinMemoryMB is AWS's memory floor for a Nitro Sandbox
+// ("Give each Nitro Sandbox at least 256 MiB of memory"). The table's
+// firecracker-nitro row, the driver's create check (firecracker
+// checkNitroShape) and the parked pool's start check (config
+// validateNitroParkedPool) all read this one value.
+const FirecrackerNitroMinMemoryMB = 256
 
 // RuntimeInfo is one row of the table.
 type RuntimeInfo struct {
@@ -156,15 +170,19 @@ var runtimeTable = []RuntimeInfo{
 		// Firecracker through Nitro Sandboxes (plans/security-gaps-m1-m4.md
 		// §4.3): the same driver on SB_FIRECRACKER_BACKEND=nitro nodes. AWS
 		// gives a Nitro VM no memory snapshots and no paused state, so no
-		// snapshots, no pause and no memory moves; no warm pool yet. Stop
-		// keeps the disk and Start boots it again (firecracker nitro.go).
-		// Moves stays none: only a confidential sandbox whose disk key KMS
-		// keeps moves, by its disk (firecracker nitro_move.go), not every
-		// sandbox of this runtime.
+		// snapshots, no pause and no memory moves. Stop keeps the disk and
+		// Start boots it again (firecracker nitro.go). Moves stays none:
+		// only a confidential sandbox whose disk key KMS keeps moves, by its
+		// disk (firecracker nitro_move.go), not every sandbox of this
+		// runtime. The parked pool keeps whole VMs booted ahead of time
+		// (firecracker nitro_park.go, SB_FIRECRACKER_NITRO_PARKED_POOL; not
+		// on a confidential node). A create below AWS's memory floor is
+		// refused (firecracker checkNitroShape).
 		Name:      RuntimeFirecrackerNitro,
 		Isolation: IsolationHardwareVM,
 		Backend:   "nitro",
-		Features:  RuntimeFeatures{Moves: MovesNone, WarmPool: WarmPoolKindNone},
+		Features:  RuntimeFeatures{Moves: MovesNone, WarmPool: WarmPoolKindParked},
+		Limits:    &RuntimeLimits{MinMemoryMB: FirecrackerNitroMinMemoryMB},
 	},
 	{
 		// A snapshot is a checkpoint file, not an image a create can start

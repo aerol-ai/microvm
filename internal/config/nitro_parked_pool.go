@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // NitroParkedPoolEntry is one line of a Nitro node's parked pool (eng review
@@ -26,9 +28,9 @@ type NitroParkedPoolEntry struct {
 
 // nitroParkedMinMemoryMB is AWS's floor for a Nitro Sandbox, the one the
 // driver's admission checks (firecracker nitro_budget.go
-// nitroMinMemoryMiB). Repeated here so a parked pool that could never boot
-// fails at start, not on every refill.
-const nitroParkedMinMemoryMB = 256
+// nitroMinMemoryMiB) and GET /v1/runtimes reports. Checked here too so a
+// parked pool that could never boot fails at start, not on every refill.
+const nitroParkedMinMemoryMB = models.FirecrackerNitroMinMemoryMB
 
 // parseNitroParkedPool reads SB_FIRECRACKER_NITRO_PARKED_POOL: empty is off;
 // otherwise a JSON list of entries. An unknown field is an error, so a typo

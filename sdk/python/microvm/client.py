@@ -4237,6 +4237,8 @@ def _from_api_runtime(payload: Dict[str, Any]) -> RuntimeInfo:
     limits = payload.get("limits")
     if isinstance(limits, dict):
         result["limits"] = {}
+        if limits.get("min_memory_mb"):
+            result["limits"]["minMemoryMB"] = int(limits["min_memory_mb"])
         if limits.get("max_checkpoint_memory_mb"):
             result["limits"]["maxCheckpointMemoryMB"] = int(limits["max_checkpoint_memory_mb"])
     # A count of 0 is still sent to fleet admins, so test for presence.

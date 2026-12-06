@@ -7907,13 +7907,17 @@ mod tests {
             {"name": "wasm", "isolation": "wasm",
              "features": {"snapshots": false, "pause": false, "moves": "memory", "warm_pool": "parked", "confidential": false},
              "limits": {"max_checkpoint_memory_mb": 1024},
-             "available": true, "nodes": 3}
+             "available": true, "nodes": 3},
+            {"name": "firecracker-nitro", "isolation": "hardware-vm", "backend": "nitro",
+             "features": {"snapshots": false, "pause": false, "moves": "none", "warm_pool": "parked", "confidential": false},
+             "limits": {"min_memory_mb": 256},
+             "available": true}
         ]});
         let (url, request_rx) = spawn_route_server(vec![("GET /v1/runtimes ", "200 OK", body.to_string())], 1);
         let client = team_client(&url, Some("payments"));
 
         let runtimes = client.runtimes().list().expect("list should succeed");
-        assert_eq!(runtimes.len(), 3);
+        assert_eq!(runtimes.len(), 4);
 
         let docker = &runtimes[0];
         assert_eq!(docker.name, "docker");
@@ -7942,8 +7946,13 @@ mod tests {
         assert_eq!(fc.nodes, Some(0));
 
         let wasm = &runtimes[2];
-        assert_eq!(wasm.limits, Some(RuntimeLimits { max_checkpoint_memory_mb: Some(1024) }));
+        assert_eq!(wasm.limits, Some(RuntimeLimits { max_checkpoint_memory_mb: Some(1024), min_memory_mb: None }));
         assert_eq!(wasm.nodes, Some(3));
+
+        let nitro = &runtimes[3];
+        assert_eq!(nitro.backend.as_deref(), Some("nitro"));
+        assert_eq!(nitro.features.warm_pool, "parked");
+        assert_eq!(nitro.limits, Some(RuntimeLimits { min_memory_mb: Some(256), max_checkpoint_memory_mb: None }));
 
         let request = request_rx.recv().expect("request");
         assert_eq!(request.lines().next().unwrap_or_default(), "GET /v1/runtimes HTTP/1.1");
