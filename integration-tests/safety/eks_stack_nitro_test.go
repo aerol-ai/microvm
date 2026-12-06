@@ -329,3 +329,21 @@ func TestEKSStackOldCRDGetsNoAllocatable(t *testing.T) {
 		t.Errorf("a Nitro NodePool was applied for a release without the field:\n%s", run.log)
 	}
 }
+
+// TestEKSStackStopsWhenItCannotReadTheCRDs: if `helm show crds` fails (the
+// registry is down, the release does not exist), the installer stops there
+// and says so, before any NodePool or install: going on would send the
+// chart values that a newer CRD needs, or leave them out, by guess.
+func TestEKSStackStopsWhenItCannotReadTheCRDs(t *testing.T) {
+	script := eksInstallerScript(t, eksStack(t))
+	for _, extra := range []map[string]string{{"STUB_FAIL_CRDS": "1"}, {"STUB_FAIL_CRDS": "1", "NITRO_SANDBOXES": "Enabled"}} {
+		run := runEKSInstaller(t, script, eksInstallerEnv(), eksChartValues(t), extra)
+		status, reason, _ := eksRunAnswer(run)
+		if run.err == nil || status != "FAILED" || !strings.Contains(reason, "reading the CRDs of AerolVM 0.7.7") {
+			t.Fatalf("%v: the installer answered %s (%s), err %v", extra, status, reason, run.err)
+		}
+		if strings.Contains(run.log, "EC2NodeClass") || strings.Contains(run.log, "helm upgrade --install aerolvm") {
+			t.Errorf("%v: the installer went on after `helm show crds` failed:\n%s", extra, run.log)
+		}
+	}
+}
