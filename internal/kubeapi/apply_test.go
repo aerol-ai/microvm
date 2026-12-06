@@ -76,16 +76,16 @@ func TestMergeSandboxPatchComparesValues(t *testing.T) {
 			"resources": map[string]any{"requests": map[string]any{"cpu": "500m", "memory": "1Gi"}, "limits": map[string]any{"cpu": "500m", "memory": "1Gi"}},
 		}},
 	}}}}
-	m, err := mergeSandboxPatch(cur, spec, patch, time.Unix(1700000000, 0))
+	m, err := mergeSandboxPatch(cur, spec, patch, time.Unix(1700000000, 0), "")
 	if err != nil || len(m.warnings) != 0 || m.mode != OperatingModeRunning {
 		t.Fatalf("same values, other spelling = %+v %v", m, err)
 	}
 	patch["spec"].(map[string]any)["podTemplate"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["resources"] =
 		map[string]any{"limits": map[string]any{"cpu": "1", "memory": "1Gi"}}
-	if _, err := mergeSandboxPatch(cur, spec, patch, time.Unix(1700000000, 0)); err == nil || !strings.Contains(err.Error(), "cpu") {
+	if _, err := mergeSandboxPatch(cur, spec, patch, time.Unix(1700000000, 0), ""); err == nil || !strings.Contains(err.Error(), "cpu") {
 		t.Fatalf("another CPU = %v", err)
 	}
-	if _, err := mergeSandboxPatch(cur, spec, map[string]any{"spec": map[string]any{"operatingMode": "Paused"}}, time.Unix(1700000000, 0)); err == nil {
+	if _, err := mergeSandboxPatch(cur, spec, map[string]any{"spec": map[string]any{"operatingMode": "Paused"}}, time.Unix(1700000000, 0), ""); err == nil {
 		t.Fatal("an unknown mode passed")
 	}
 }
@@ -100,11 +100,11 @@ func TestMergePatchRefusalsAndWarnings(t *testing.T) {
 		"containers": []any{map[string]any{"name": "main", "image": "python:3.12",
 			"resources": map[string]any{"limits": map[string]any{"cpu": "500m", "memory": "2Gi"}}}},
 	}}}}
-	if _, err := mergeSandboxPatch(cur, spec, mem, created); err == nil || !strings.Contains(err.Error(), "memory") {
+	if _, err := mergeSandboxPatch(cur, spec, mem, created, ""); err == nil || !strings.Contains(err.Error(), "memory") {
 		t.Fatalf("another memory size = %v", err)
 	}
 	notString := map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": 1}}}
-	if _, err := mergeSandboxPatch(cur, spec, notString, created); err == nil {
+	if _, err := mergeSandboxPatch(cur, spec, notString, created, ""); err == nil {
 		t.Fatal("a label that is a number passed")
 	}
 
@@ -124,5 +124,48 @@ func TestMergePatchRefusalsAndWarnings(t *testing.T) {
 	}
 	if _, err := mergeClaimPatch(claim, "pool", tags, notString); err == nil {
 		t.Fatal("a claim label that is a number passed")
+	}
+}
+
+// A sandbox created with no runtimeClassName has the runtime its owner
+// filled in written into its spec (docker shows as no class, gVisor as
+// gvisor). A class that names the runtime it runs is no change, and one
+// that names another is. No class (kubectl apply sends null when the
+// manifest drops it) asks for the install default: no change for a sandbox
+// that runs it or docker, a change for a gVisor sandbox on a runc install.
+func TestMergeSandboxPatchDefaultRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name, specRuntime, class, installDefault string
+		want                                     bool
+	}{
+		{"docker sandbox, class dropped, runc install", "docker", "", "", true},
+		{"docker sandbox, class dropped, gVisor install", "docker", "", "gvisor", true},
+		{"gVisor sandbox, class dropped, gVisor install", "gvisor", "", "gvisor", true},
+		{"gVisor sandbox, class dropped, runc install", "gvisor", "", "docker", false},
+		{"gVisor sandbox, class dropped, unset install", "gvisor", "", "", false},
+		{"gVisor sandbox, same class", "gvisor", "gvisor", "", true},
+		{"gVisor sandbox, runc asked", "gvisor", "runc", "gvisor", false},
+		{"docker sandbox, gvisor asked", "docker", "gvisor", "gvisor", false},
+		{"older spec with no runtime, class dropped", "", "", "gvisor", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &SpecSummary{Image: "python:3.12", Runtime: tc.specRuntime, CPU: 0.5, MemoryMB: 1024}
+			cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: 3}, "a", spec)
+			podSpec := map[string]any{"runtimeClassName": tc.class}
+			if tc.class == "" {
+				podSpec = map[string]any{"runtimeClassName": nil}
+			}
+			patch := map[string]any{"spec": map[string]any{"operatingMode": "Suspended", "podTemplate": map[string]any{"spec": podSpec}}}
+			m, err := mergeSandboxPatch(cur, spec, patch, time.Unix(1700000000, 0), tc.installDefault)
+			if got := err == nil; got != tc.want {
+				t.Fatalf("accepted = %v (%v), want %v", got, err, tc.want)
+			}
+			if !tc.want && !strings.Contains(err.Error(), "runtimeClassName") {
+				t.Fatalf("refusal = %v, want runtimeClassName named", err)
+			}
+			if tc.want && m.mode != OperatingModeSuspended {
+				t.Fatalf("mode = %q, want Suspended", m.mode)
+			}
+		})
 	}
 }

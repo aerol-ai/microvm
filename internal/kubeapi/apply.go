@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // A second `kubectl apply` (plan §16.1, a C17 follow-up). kubectl sends a
@@ -36,9 +38,29 @@ type mergedSandbox struct {
 	warnings []string
 }
 
+// runtimeChanged reports whether a patched object's runtime (asked, from
+// its runtimeClassName) changes the runtime the sandbox runs (ran, from its
+// spec). A class that names a runtime is compared as it is. No class
+// (kubectl apply sends null when a manifest drops it) asks for the
+// install's default, def (the gateway's SB_CONTAINER_RUNTIME; "" is
+// docker), so it matches a sandbox that runs that default, one that runs
+// docker (shown as no class, runtimeClass), or an old spec with none.
+// Removing gvisor from a gVisor sandbox on a runc install is a change.
+func runtimeChanged(asked, ran, def string) bool {
+	if asked != "" {
+		return asked != ran
+	}
+	if def == "" {
+		def = models.RuntimeDocker
+	}
+	return ran != "" && ran != models.RuntimeDocker && ran != def
+}
+
 // mergeSandboxPatch merges patch onto cur and checks the result as a
-// create would. created dates a shutdownTime as the create did.
-func mergeSandboxPatch(cur Sandbox, spec *SpecSummary, patch map[string]any, created time.Time) (mergedSandbox, error) {
+// create would. created dates a shutdownTime as the create did. def is the
+// install's default runtime, which a patch with no runtimeClassName asks
+// for (runtimeChanged).
+func mergeSandboxPatch(cur Sandbox, spec *SpecSummary, patch map[string]any, created time.Time, def string) (mergedSandbox, error) {
 	if spec == nil {
 		// The shown object has no image or size then: nothing to compare.
 		return mergedSandbox{}, &StatusError{Code: http.StatusServiceUnavailable, Reason: "ServiceUnavailable",
@@ -80,7 +102,7 @@ func mergeSandboxPatch(cur Sandbox, spec *SpecSummary, patch map[string]any, cre
 	if !slices.Equal(req.ContainerCommand, spec.Command) {
 		changed = append(changed, "command and args")
 	}
-	if req.Runtime != spec.Runtime {
+	if runtimeChanged(req.Runtime, spec.Runtime, def) {
 		changed = append(changed, "runtimeClassName")
 	}
 	if math.Abs(req.CPU-spec.CPU) > 1e-9 {

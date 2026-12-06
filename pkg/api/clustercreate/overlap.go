@@ -274,6 +274,7 @@ func OverlapCreateAndPromote(
 	var promoteErr error
 	if opts.PromoteWithSpec {
 		redacted := service.RedactClusterSecrets(replicated)
+		SetRanRuntime(&redacted, cr.resp)
 		promoteErr = c.RecordPlacement(promoteCtx, reservationID, &redacted, sr.secrets)
 	} else {
 		promoteErr = c.RecordPlacement(promoteCtx, reservationID, nil, sr.secrets)

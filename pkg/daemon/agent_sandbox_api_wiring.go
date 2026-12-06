@@ -167,6 +167,8 @@ func startAgentSandboxAPI(ctx context.Context, cfg config.Config, c cluster.Clie
 			Backend: backend,
 			Store:   kc,
 			Owners:  kubeapi.OwnerMap{Explicit: cfg.AgentSandboxAPINamespaces},
+			// A patch that drops runtimeClassName asks for the install default.
+			DefaultRuntime: cfg.Runtime,
 		},
 		TLSConfig:         agentSandboxTLS(&certReloader{certFile: cfg.AgentSandboxAPICertFile, keyFile: cfg.AgentSandboxAPIKeyFile}, fp),
 		ReadHeaderTimeout: 10 * time.Second,

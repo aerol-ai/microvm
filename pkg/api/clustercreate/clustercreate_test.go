@@ -695,8 +695,8 @@ func TestPrepare_GuardsAndPlacementBranches(t *testing.T) {
 		if len(stub.reserveCalls) != 0 {
 			t.Fatalf("ReserveOnTarget calls = %d, want 0 for local-only image", len(stub.reserveCalls))
 		}
-		if len(stub.selectReqs) != 1 || stub.selectReqs[0].Runtime != models.RuntimeDocker {
-			t.Fatalf("placement request = %+v, want docker runtime", stub.selectReqs)
+		if len(stub.selectReqs) != 1 || stub.selectReqs[0].Runtime != "" {
+			t.Fatalf("placement request = %+v, want no runtime (the build worker's default)", stub.selectReqs)
 		}
 	})
 
@@ -750,8 +750,8 @@ func TestPrepare_GuardsAndPlacementBranches(t *testing.T) {
 
 func TestCapacityRequestFromCreateIncludesModuleAndBuiltImageRuntime(t *testing.T) {
 	def := CapacityRequestFromCreate(models.CreateSandboxRequest{})
-	if def.Runtime != models.RuntimeDocker {
-		t.Fatalf("default runtime = %q, want docker", def.Runtime)
+	if def.Runtime != "" || def.DefaultRuntimeFloor != "" {
+		t.Fatalf("no runtime named: runtime=%q floor=%q, want none (placementRequest adds the floor)", def.Runtime, def.DefaultRuntimeFloor)
 	}
 
 	wasm := CapacityRequestFromCreate(models.CreateSandboxRequest{
@@ -764,8 +764,8 @@ func TestCapacityRequestFromCreateIncludesModuleAndBuiltImageRuntime(t *testing.
 	}
 
 	built := CapacityRequestFromCreate(models.CreateSandboxRequest{Image: docker.BuiltImageNamespace + "/abc:latest"})
-	if built.Runtime != models.RuntimeDocker {
-		t.Fatalf("built image runtime = %q, want docker", built.Runtime)
+	if built.Runtime != "" {
+		t.Fatalf("built image runtime = %q, want none (the build worker's default)", built.Runtime)
 	}
 }
 

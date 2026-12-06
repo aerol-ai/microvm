@@ -243,8 +243,11 @@ func TestEvacuateViewLoad(t *testing.T) {
 	got, rts := v.loadOf(pending, "w")
 	ra, rb := capacityRequestFromSpec(a), capacityRequestFromSpec(b)
 	want := capacity.Request{CPU: 4, MemoryMB: 410, DiskGB: 1 + ra.DiskGB + rb.DiskGB, GPUs: 1}
-	if got.CPU != want.CPU || got.MemoryMB != want.MemoryMB || got.DiskGB != want.DiskGB || got.GPUs != want.GPUs || rts[models.RuntimeDocker] != 2 || rts[models.RuntimeGvisor] != 1 || len(rts) != 2 {
-		t.Fatalf("load = %+v %v, want %+v docker 2 gvisor 1", got, rts, want)
+	// b names no runtime: it is counted under "", the default of the worker
+	// it lands on (freeSlotsAfterPending), not as docker.
+	if got.CPU != want.CPU || got.MemoryMB != want.MemoryMB || got.DiskGB != want.DiskGB || got.GPUs != want.GPUs ||
+		rts[models.RuntimeDocker] != 1 || rts[""] != 1 || rts[models.RuntimeGvisor] != 1 || len(rts) != 3 {
+		t.Fatalf("load = %+v %v, want %+v docker 1, no runtime 1, gvisor 1", got, rts, want)
 	}
 	if pending.runtimes["w"][models.RuntimeDocker] != 1 {
 		t.Fatalf("the FSM's runtime map was written: %v", pending.runtimes)

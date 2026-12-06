@@ -1292,3 +1292,74 @@ func TestSnapshotCanAdmitGaugeZeroWhenNodeOwnsNoSandboxes(t *testing.T) {
 		t.Fatalf("back to a worker: gauge=%d, want 1", hostPressureCanAdmit.Value())
 	}
 }
+
+// TestSnapshotReportsDefaultRuntime: the heartbeat carries the default a
+// create that names no runtime gets here, so cluster placement judges the
+// node by what it will fill in. A host that sets none reports none (an
+// older build's heartbeat reads the same), and the field survives the JSON
+// the capacity lease fetches.
+func TestSnapshotReportsDefaultRuntime(t *testing.T) {
+	for _, def := range []string{"gvisor", "docker", ""} {
+		a := New(HostInfo{CPUCores: 1, MemoryTotalMB: 100, SupportedRuntimes: []string{"docker", "gvisor"}, DefaultRuntime: def}, Limits{}, nil)
+		raw, err := json.Marshal(a.Snapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap Snapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.DefaultRuntime != def {
+			t.Errorf("DefaultRuntime = %q, want %q", snap.DefaultRuntime, def)
+		}
+		if def == "" && strings.Contains(string(raw), "default_runtime") {
+			t.Errorf("an unset default is left out of the heartbeat: %s", raw)
+		}
+	}
+}
+
+// TestRequestDefaultRuntimeFloorJSON: the floor crosses the agent's
+// select-placement RPC by name, and a request without one (a create that
+// named a runtime) does not carry the key.
+func TestRequestDefaultRuntimeFloorJSON(t *testing.T) {
+	raw, err := json.Marshal(Request{DefaultRuntimeFloor: "gvisor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Request
+	if err := json.Unmarshal(raw, &back); err != nil || back.DefaultRuntimeFloor != "gvisor" {
+		t.Fatalf("round trip = %+v, %v (%s)", back, err, raw)
+	}
+	if raw, _ := json.Marshal(Request{Runtime: "docker"}); strings.Contains(string(raw), "DefaultRuntimeFloor") {
+		t.Fatalf("no floor, no key: %s", raw)
+	}
+}
+
+// TestHeartbeatSizeWithDefaultRuntimeAndPrivilegeMode: every server pulls
+// every node's snapshot every few seconds, up to 2,000 of them, so the two
+// fields added for the operator and for placement stay small: the default
+// runtime adds at most 27 bytes (`,"default_runtime":"gvisor"`), the
+// privilege mode at most 26 (TestSnapshotCarriesPrivilegeMode), and both
+// together at most 53, every value a node can set.
+func TestHeartbeatSizeWithDefaultRuntimeAndPrivilegeMode(t *testing.T) {
+	size := func(h HostInfo) int {
+		t.Helper()
+		h.CPUCores, h.MemoryTotalMB = 2, 2048
+		raw, err := json.Marshal(New(h, Limits{}, fakeProbe{free: 100}).Snapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw)
+	}
+	base := size(HostInfo{})
+	for _, def := range []string{"docker", "gvisor", "kata"} {
+		if extra := size(HostInfo{DefaultRuntime: def}) - base; extra > 27 {
+			t.Errorf("default %q adds %d bytes to every heartbeat, more than 27", def, extra)
+		}
+		for _, mode := range []string{"single", "split", "pod"} {
+			if extra := size(HostInfo{DefaultRuntime: def, PrivilegeMode: mode}) - base; extra > 53 {
+				t.Errorf("default %q and mode %q add %d bytes to every heartbeat, more than 53", def, mode, extra)
+			}
+		}
+	}
+}
