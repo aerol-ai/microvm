@@ -178,12 +178,27 @@ func (t *Tools) GetOrCreate(ctx context.Context, spec CreateSpec) (CreateResult,
 	// are on each retry of the POST, so a sealed env is sealed once.
 	sb, created, err := t.client.GetOrCreate(ctx, name, opts)
 	if err != nil {
-		return CreateResult{}, Classify(err)
+		return CreateResult{}, createError(err, spec)
 	}
 	if !created {
 		return t.reuse(sb, spec)
 	}
 	return CreateResult{Sandbox: sb, Created: true}, nil
+}
+
+// createError classifies a create the server refused. A confidential
+// create with no AWS role and no env is sent (only the node knows whether
+// it has KMS), and a KMS node refuses it in words that cannot name this
+// side's settings, so that refusal gets roleHint. Matching the node's own
+// phrase keeps the hint off every other refusal: a node without KMS
+// refusing a stop timer, say, does not want a role.
+func createError(err error, spec CreateSpec) *Error {
+	e := Classify(err)
+	if e.Code == CodeConfidentialRefused && spec.Confidential != nil && awsRole(spec.Identity) == "" &&
+		strings.Contains(e.Message, models.ConfidentialNeedsAWSRole) {
+		return WithHint(e, roleHint)
+	}
+	return e
 }
 
 // reuse is GetOrCreate's answer for a name that already exists.
@@ -260,7 +275,7 @@ func (t *Tools) prepareConfidential(opts *sdktypes.CreateSandboxOptions, spec Cr
 	if err := models.RefuseConfidentialCreate(opts, true); err != nil {
 		return &Error{
 			Code:    CodeConfidentialRefused,
-			Message: "a sealed env opens only on a node with your KMS key, and that node takes a confidential sandbox only with an AWS role: the create needs identity with aws_role_arn",
+			Message: "a sealed env opens only on a node with your KMS key, and that node takes a confidential sandbox only with an AWS role: " + models.ConfidentialNeedsAWSRole,
 			Hint:    roleHint,
 			cause:   err,
 		}

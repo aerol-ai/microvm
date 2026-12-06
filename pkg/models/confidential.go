@@ -248,6 +248,12 @@ func RefuseConfidentialCreate(req *CreateSandboxRequest, kms bool) error {
 	return nil
 }
 
+// ConfidentialNeedsAWSRole ends a KMS node's refusal of a confidential
+// create with no AWS role (refuseConfidentialIdentity). A client looks
+// for it to say where its own role setting is: the node cannot name the
+// client's flags.
+const ConfidentialNeedsAWSRole = "the create needs identity with aws_role_arn"
+
 // refuseConfidentialIdentity is the identity part of the create check.
 // Without KMS the token would reach the guest through the host in the
 // clear. With KMS the guest assumes the AWS role itself, for its disk key,
@@ -260,7 +266,7 @@ func refuseConfidentialIdentity(idr *IdentityRequest, kms bool) error {
 	case !kms:
 		return nil
 	case idr == nil || strings.TrimSpace(idr.AWSRoleARN) == "":
-		return fmt.Errorf("%w: this node keeps a confidential sandbox's disk key with the customer's KMS key, which the guest reaches as the sandbox's own AWS role: the create needs identity with aws_role_arn", ErrConfidentialRefused)
+		return fmt.Errorf("%w: this node keeps a confidential sandbox's disk key with the customer's KMS key, which the guest reaches as the sandbox's own AWS role: %s", ErrConfidentialRefused, ConfidentialNeedsAWSRole)
 	case strings.TrimSpace(idr.AzureClientID) != "" || strings.TrimSpace(idr.AzureTenantID) != "":
 		return fmt.Errorf("%w: a confidential sandbox's identity is AWS only (aws_role_arn): its guest assumes that role itself", ErrConfidentialRefused)
 	}

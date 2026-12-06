@@ -403,7 +403,7 @@ func TestCreateRole(t *testing.T) {
 		{name: "sealed env with a role tag only", args: append(append([]string{}, sealed...), "--role-tag", agenttoolstest.RoleTag),
 			code: exitError, want: "needs identity with aws_role_arn"},
 		{name: "confidential without env or role on a KMS node", args: []string{"create", "--name", "box", "--image", cliDigestImage, "--confidential"},
-			code: exitError, want: "the create needs identity with aws_role_arn", posts: 1},
+			code: exitError, want: "the create needs identity with aws_role_arn\nhint: pass --role-tag and --aws-role-arn", posts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, keyFile := confidentialHarness(t)
@@ -413,6 +413,11 @@ func TestCreateRole(t *testing.T) {
 			out := h.stdout.String() + h.stderr.String()
 			if code != tc.code || !strings.Contains(out, tc.want) || strings.Contains(out, cliCanary) {
 				t.Fatalf("exit %d, output %q; want %d naming %q", code, out, tc.code, tc.want)
+			}
+			// The role is no secret, but it carries the account's ID: no
+			// output names it, the usage error included.
+			if strings.Contains(out, agenttoolstest.RoleARN) || strings.Contains(out, "arn:aws") {
+				t.Fatalf("the output names the role: %q", out)
 			}
 			h.fake.Observe(func(s *agenttoolstest.Server) {
 				if s.CreatePosts != tc.posts {

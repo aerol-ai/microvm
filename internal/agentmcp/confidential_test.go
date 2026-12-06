@@ -325,7 +325,10 @@ func createPosts(fake *agenttoolstest.Server) (n int) {
 // argument sandbox_create takes (whatever its name, including ones added
 // later), set in turn to another role, changes nothing: every create sent
 // carries the role the server started with, and a server started with
-// none sends none.
+// none sends none. The server holds an env key, so env set to role names
+// is sealed and sent: a role read from the tool's env would show up in
+// the create, or, for a server started with none, as a create at all (a
+// sealed env with no role is refused before any request).
 func TestSandboxCreateArgsCannotPickTheRole(t *testing.T) {
 	const otherRole = "arn:aws:iam::000000000000:role/test-other"
 	for name := range createInputProps(t, newEnv(t, Options{})) {
@@ -338,20 +341,21 @@ func TestSandboxCreateArgsCannotPickTheRole(t *testing.T) {
 		opts Options
 		kms  bool
 		want *models.IdentityRequest
+		// envPosts: whether the call with env set sends a create.
+		envPosts bool
 	}{
-		{"started with a role", roleOpts(Options{}), true, &models.IdentityRequest{RoleTag: agenttoolstest.RoleTag, AWSRoleARN: agenttoolstest.RoleARN}},
-		{"started with none", Options{}, false, nil},
+		{"started with a role", roleOpts(Options{}), true, &models.IdentityRequest{RoleTag: agenttoolstest.RoleTag, AWSRoleARN: agenttoolstest.RoleARN}, true},
+		{"started with none", Options{}, false, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			key := agenttoolstest.NewEnvKey(t)
 			fake := agenttoolstest.New(t)
-			info := models.NewConfidentialInfo(agenttools.ConfidentialProfiles)
-			fake.Confidential, fake.ConfidentialKMS = &info, tc.kms
-			fake.Confidential.Owner = "team:a"
-			e := connectWithEnvKey(t, fake, nil, tc.opts)
+			fake.Confidential, fake.ConfidentialKMS = key.Info("team:a"), tc.kms
+			e := connectWithEnvKey(t, fake, key.PublicKey, tc.opts)
 			base := func(name string) map[string]any {
-				return map[string]any{"name": name, "image": mcpDigestImage, "confidential": "open"}
+				return map[string]any{"name": name, "image": mcpDigestImage, "confidential": "sealed"}
 			}
-			tried, posts := 0, 0
+			tried, posts, envPosted := 0, 0, false
 			for prop, schema := range createInputProps(t, e) {
 				if _, set := base("")[prop]; set || schema.Enum != nil {
 					continue
@@ -363,7 +367,7 @@ func TestSandboxCreateArgsCannotPickTheRole(t *testing.T) {
 				case schema.has("array"):
 					v = []any{otherRole}
 				case schema.has("object"):
-					v = map[string]any{"aws_role_arn": otherRole, "role_tag": "other", "AWS_ROLE_ARN": otherRole}
+					v = map[string]any{"aws_role_arn": otherRole, "role_tag": "other", "AWS_ROLE_ARN": otherRole, "ROLE_TAG": "other"}
 				default:
 					continue
 				}
@@ -376,13 +380,14 @@ func TestSandboxCreateArgsCannotPickTheRole(t *testing.T) {
 						return
 					}
 					posts = s.CreatePosts
+					envPosted = envPosted || prop == "env"
 					if got := s.LastCreate.Identity; (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
 						t.Fatalf("with %s set to another role the create carried identity %+v (result %+v)", prop, got, r)
 					}
 				})
 			}
-			if tried == 0 || posts == 0 {
-				t.Fatalf("tried %d arguments, %d creates sent: nothing checked", tried, posts)
+			if tried == 0 || posts == 0 || envPosted != tc.envPosts {
+				t.Fatalf("tried %d arguments, %d creates sent, env sent %v (want %v): nothing checked", tried, posts, envPosted, tc.envPosts)
 			}
 		})
 	}
@@ -394,6 +399,7 @@ func TestSandboxCreateArgsCannotPickTheRole(t *testing.T) {
 // refuses stop timers. A stop the user set is sent as set, and refused
 // there with the node's reason; `--stop-if-idle 0` turns the idle stop
 // off for every create. Ordinary creates get the defaults and no role.
+// A KMS node's refusal of a create with no role names the role settings.
 func TestSandboxCreateConfidentialLifecycle(t *testing.T) {
 	minutes := func(m int) *time.Duration { d := time.Duration(m) * time.Minute; return &d }
 	defaults := &models.Lifecycle{StopIfIdleFor: DefaultStopIfIdle, DestroyIfIdleFor: DefaultDestroyIfIdle}
@@ -406,6 +412,7 @@ func TestSandboxCreateConfidentialLifecycle(t *testing.T) {
 		want         *models.Lifecycle // what the create sent
 		role         bool              // the create carried the server's role
 		refused      string            // "" is created
+		roleHint     bool              // the refusal names the role settings
 	}{
 		{name: "no KMS: the default stop is left out", confidential: true, want: noStop},
 		{name: "no KMS: a stop the user set is sent and refused", opts: Options{StopIfIdle: minutes(10)}, confidential: true,
@@ -414,7 +421,7 @@ func TestSandboxCreateConfidentialLifecycle(t *testing.T) {
 		// the node names the first rule the create breaks (its stop).
 		{name: "no KMS: a role is refused", opts: roleOpts(Options{}), confidential: true, want: defaults, role: true, refused: "refused for a confidential sandbox"},
 		{name: "KMS: the defaults stay", opts: roleOpts(Options{}), kms: true, confidential: true, want: defaults, role: true},
-		{name: "KMS: no role is refused", kms: true, confidential: true, want: noStop, refused: "aws_role_arn"},
+		{name: "KMS: no role is refused", kms: true, confidential: true, want: noStop, refused: "aws_role_arn", roleHint: true},
 		{name: "ordinary: the defaults, no role", opts: roleOpts(Options{}), want: defaults},
 		{name: "stop off", opts: Options{StopIfIdle: minutes(0)}, want: noStop},
 		{name: "stop off, confidential", opts: Options{StopIfIdle: minutes(0)}, confidential: true, want: noStop},
@@ -431,6 +438,12 @@ func TestSandboxCreateConfidentialLifecycle(t *testing.T) {
 			r := e.call("sandbox_create", args)
 			if tc.refused == "" && r.isError || tc.refused != "" && (!r.isError || !strings.Contains(r.text, "[code: confidential_refused]") || !strings.Contains(r.text, tc.refused)) {
 				t.Fatalf("create = %+v, want refused naming %q", r, tc.refused)
+			}
+			// Only a KMS node's refusal of a create with no role says where
+			// the role is set: the node cannot name this server's settings.
+			if named := strings.Contains(r.text, "Next: pass --role-tag and --aws-role-arn") &&
+				strings.Contains(r.text, agenttools.AWSRoleARNVar); named != tc.roleHint {
+				t.Fatalf("create = %+v, role hint %v, want %v", r, named, tc.roleHint)
 			}
 			fake.Observe(func(s *agenttoolstest.Server) {
 				sent := s.LastCreate

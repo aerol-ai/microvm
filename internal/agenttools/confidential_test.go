@@ -1,6 +1,7 @@
 package agenttools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -213,7 +214,9 @@ func TestServerSideDropsEnvKey(t *testing.T) {
 // reused only when it is what the confidential create asked for. An
 // ordinary sandbox, another profile, another AWS role (none included), or
 // no sealed env for an env ask is a conflict, so the caller never takes
-// it for a confidential one. No message names a role.
+// it for a confidential one. Another role tag with the same AWS role is
+// reused with a warning: the guest does not measure the tag. No message
+// or warning names a role.
 func TestGetOrCreateConfidentialExisting(t *testing.T) {
 	const otherRole = "arn:aws:iam::000000000000:role/test-other"
 	sealedWithEnv := &models.SandboxConfidential{Profile: confidential.ProfileSealed, SealedEnv: true, EnvDigest: "sha256:" + strings.Repeat("a", 64)}
@@ -221,27 +224,34 @@ func TestGetOrCreateConfidentialExisting(t *testing.T) {
 		name     string
 		existing *models.SandboxConfidential
 		// existingRole and role: the existing sandbox's AWS role and the
-		// one the create asks for; "" is none.
-		existingRole, role string
-		spec               Confidential
-		env                bool
-		want               string
+		// one the create asks for; "" is none. existingTag is the existing
+		// sandbox's role tag; "" is agenttoolstest.RoleTag.
+		existingRole, role, existingTag string
+		spec                            Confidential
+		env                             bool
+		want                            string // in the conflict; "" reuses
+		warn                            string // in a warning; "" is no identity warning
 	}{
-		{"ordinary", nil, "", "", Confidential{}, false, "is not confidential"},
-		{"other profile", &models.SandboxConfidential{Profile: confidential.ProfileOpen}, "", "", Confidential{Profile: "sealed"}, false, `runs the "open" profile, not "sealed"`},
-		{"no sealed env", &models.SandboxConfidential{Profile: confidential.ProfileSealed}, agenttoolstest.RoleARN, agenttoolstest.RoleARN, Confidential{}, true, "has no sealed env"},
-		{"same", sealedWithEnv, agenttoolstest.RoleARN, agenttoolstest.RoleARN, Confidential{Profile: "sealed"}, true, ""},
-		{"any profile", &models.SandboxConfidential{Profile: confidential.ProfileOpen}, "", "", Confidential{}, false, ""},
-		{"another role", sealedWithEnv, otherRole, agenttoolstest.RoleARN, Confidential{}, true, "runs as another AWS role"},
-		{"no role on it", sealedWithEnv, "", agenttoolstest.RoleARN, Confidential{}, true, "runs as another AWS role"},
-		{"a role on it, none asked", sealedWithEnv, agenttoolstest.RoleARN, "", Confidential{}, false, "runs as another AWS role"},
+		{name: "ordinary", want: "is not confidential"},
+		{name: "other profile", existing: &models.SandboxConfidential{Profile: confidential.ProfileOpen}, spec: Confidential{Profile: "sealed"},
+			want: `runs the "open" profile, not "sealed"`},
+		{name: "no sealed env", existing: &models.SandboxConfidential{Profile: confidential.ProfileSealed}, existingRole: agenttoolstest.RoleARN,
+			role: agenttoolstest.RoleARN, env: true, want: "has no sealed env"},
+		{name: "same", existing: sealedWithEnv, existingRole: agenttoolstest.RoleARN, role: agenttoolstest.RoleARN, spec: Confidential{Profile: "sealed"}, env: true},
+		{name: "any profile", existing: &models.SandboxConfidential{Profile: confidential.ProfileOpen}},
+		{name: "another role", existing: sealedWithEnv, existingRole: otherRole, role: agenttoolstest.RoleARN, env: true, want: "runs as another AWS role"},
+		{name: "no role on it", existing: sealedWithEnv, role: agenttoolstest.RoleARN, env: true, want: "runs as another AWS role"},
+		{name: "a role on it, none asked", existing: sealedWithEnv, existingRole: agenttoolstest.RoleARN, want: "runs as another AWS role"},
+		{name: "same role, another tag", existing: sealedWithEnv, existingRole: agenttoolstest.RoleARN, role: agenttoolstest.RoleARN,
+			existingTag: "other-tag", env: true, warn: "another cloud identity than requested"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := agenttoolstest.NewEnvKey(t)
-			tools, fake, _ := newConfidentialTools(t, key, key.PublicKey)
+			tools, fake, warnings := newConfidentialTools(t, key, key.PublicKey)
 			existing := models.Sandbox{ID: "sb-00000000000000aa", Name: "vault", Image: digestImage, Confidential: tc.existing}
 			if tc.existingRole != "" {
-				existing.Identity = &models.SandboxIdentity{RoleTag: agenttoolstest.RoleTag, AWSRoleARN: tc.existingRole}
+				tag := cmp.Or(tc.existingTag, agenttoolstest.RoleTag)
+				existing.Identity = &models.SandboxIdentity{RoleTag: tag, AWSRoleARN: tc.existingRole}
 			}
 			fake.AddSandbox(existing)
 			spec := CreateSpec{Name: "vault", Image: digestImage, Confidential: &tc.spec}
@@ -259,6 +269,10 @@ func TestGetOrCreateConfidentialExisting(t *testing.T) {
 				t.Fatalf("err = %v, want a conflict naming %q", err, tc.want)
 			case err != nil && strings.Contains(err.Error(), "arn:"):
 				t.Fatalf("the conflict names a role: %v", err)
+			}
+			warned := strings.Join(*warnings, "\n")
+			if got := strings.Contains(warned, "another cloud identity"); got != (tc.warn != "") || !strings.Contains(warned, tc.warn) || strings.Contains(warned, "arn:") {
+				t.Fatalf("warnings %q, want an identity warning naming %q (and no role)", warned, tc.warn)
 			}
 			if n := createPosts(fake); n != 0 {
 				t.Fatalf("posted %d creates for an existing name", n)
@@ -482,5 +496,49 @@ func TestGetOrCreateIdentity(t *testing.T) {
 	}
 	if n := createPosts(fake); n != 1 {
 		t.Fatalf("posts = %d, want 1", n)
+	}
+}
+
+// TestGetOrCreateRoleRefusalHint: a confidential create with no env and no
+// AWS role is sent, since only the node knows whether it has KMS. A KMS
+// node's refusal then gets the hint that names the role settings, on this
+// side and the server side alike. Other refusals of a create with no role
+// (a node without KMS refusing a stop timer) and a refusal of a create
+// with a role do not.
+func TestGetOrCreateRoleRefusalHint(t *testing.T) {
+	stop := &models.Lifecycle{StopIfIdleFor: time.Minute}
+	for _, tc := range []struct {
+		name       string
+		kms        bool
+		serverSide bool
+		identity   *models.IdentityRequest
+		lifecycle  *models.Lifecycle
+		want       string // in the refusal
+		hint       string // the refusal's hint
+	}{
+		{name: "KMS node, no role", kms: true, want: models.ConfidentialNeedsAWSRole, hint: roleHint},
+		{name: "KMS node, a role tag only", kms: true, identity: &models.IdentityRequest{RoleTag: agenttoolstest.RoleTag},
+			want: models.ConfidentialNeedsAWSRole, hint: roleHint},
+		{name: "KMS node, server side", kms: true, serverSide: true, want: models.ConfidentialNeedsAWSRole, hint: roleHint},
+		{name: "no KMS, a stop timer", lifecycle: stop, want: "stop timers"},
+		{name: "no KMS, a role", identity: awsIdentity(), want: "cloud identity needs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := agenttoolstest.NewEnvKey(t)
+			tools, fake, _ := newConfidentialTools(t, key, nil)
+			fake.Observe(func(s *agenttoolstest.Server) { s.ConfidentialKMS = tc.kms })
+			if tc.serverSide {
+				tools = tools.ServerSide()
+			}
+			_, err := tools.GetOrCreate(context.Background(), CreateSpec{Name: "box", Image: digestImage, Confidential: &Confidential{},
+				Identity: tc.identity, Lifecycle: tc.lifecycle})
+			e := Classify(err)
+			if !IsCode(err, CodeConfidentialRefused) || !strings.Contains(e.Message, tc.want) || e.Hint != tc.hint {
+				t.Fatalf("err = %v (hint %q), want confidential_refused naming %q with hint %q", err, e.Hint, tc.want, tc.hint)
+			}
+			if n := createPosts(fake); n != 1 {
+				t.Fatalf("posted %d creates, want the one the node refused", n)
+			}
+		})
 	}
 }
