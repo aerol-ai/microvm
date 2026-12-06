@@ -1307,13 +1307,21 @@ when to pick (a) or (b).
   `enclaveOptions.enabled`). Its README has the scenario matrix (must,
   should, later) and the cost: `kvm` about $3.80 planned ($6.55 worst),
   `nitro` $3.54 ($6.40), `confidential` $3.03 ($5.76), `all` $6.99
-  ($11.83 worst, a $12 ceiling). Not run yet: it waits for the owner.
-  Found offline: a Nitro machine sets its memory pool aside at boot (6 GiB
-  on an m7i.xlarge), so it has about 9 GiB allocatable, but the one-click
-  stack sizes its Nitro worker pod for the whole 16 GiB machine (about
-  13.7 GiB), which would never be scheduled. The kit sizes it for 9 GiB and
-  writes whether the stack's 16 would have fit (`nitro-node-room-stack`);
-  the stack is fixed after the live run shows it.
+  ($11.83 worst, a $12 ceiling).
+- **Worker size (live run m2e-1206a, 2026-12-06):** the run stopped at
+  `kvm-node-room`: a new m8i.xlarge offered 14052 MiB to pods (15705 MiB
+  of memory less the kubelet's 1553 for 118 pods and 100 for evictions),
+  and the worker pod, then 92% of the machine less 1 GiB, asked for 14049.
+  The operator now sizes it from `machine.allocatableMemoryMiB` less 1 GiB,
+  or, empty, from an estimate that fits every EKS m, c and r machine on
+  stock Karpenter (13443 MiB on 4 CPUs and 16 GiB). The kernel still
+  counts a Nitro memory pool (spike SP-B: still 15705 MiB with a 6 GiB
+  pool), and the kubelet offers it to pods unless it is hugepages, so a
+  Nitro pool must give the figure less the pool (not again for hugepages;
+  which of the two it is was not recorded yet). The one-click stack passes a
+  figure per type; the kit reads it from each pool's first machine
+  (`*-node-room`, `*-node-room-stack`) and records MemTotal, HugePages and
+  CmaTotal.
 
 ---
 

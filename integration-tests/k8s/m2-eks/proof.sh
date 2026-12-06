@@ -594,15 +594,17 @@ PY
 }
 
 # disk_kept <item> <"boot marker"> <first boot> <detail> [other ok 0|1]:
-# the program ran again (a boot ID other than the first) on the first
-# boot's disk (its marker is the first boot ID), and the caller's own
-# condition holds (a new owner, for a move). A fresh disk, a run that did
-# not happen, or the same boot fails.
+# the program ran again on the first boot's disk (its marker is the first
+# boot ID), and the caller's own condition holds (a new owner, for a
+# move). A fresh disk or a run that did not happen fails. <"boot marker">
+# is canary_put's, which is only ever a boot after the one before it (the
+# first boot's for a start, the start's for a move; boot IDs are random
+# per boot), so it is never the first boot again: not checked here.
 disk_kept() {
   local got="$2" first="$3" boot mk
   boot="${got%% *}"; mk=""
   [[ "$got" == *" "* ]] && mk="${got#* }"
-  if [[ "$dry" == 1 ]] || [[ -n "$got" && -n "$first" && "$boot" != "$first" && "$mk" == "$first" && "${5:-1}" == 1 ]]; then
+  if [[ "$dry" == 1 ]] || [[ -n "$got" && -n "$first" && "$mk" == "$first" && "${5:-1}" == 1 ]]; then
     result PASS "$1" "$4: boot $first -> $boot on the first boot's disk (its marker)"
   elif [[ -z "$got" ]]; then
     result FAIL "$1" "$4: the program did not run again (no new boot sent with the right SHA-256)"

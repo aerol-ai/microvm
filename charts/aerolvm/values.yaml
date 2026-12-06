@@ -736,6 +736,16 @@ cluster:
   #     nodeSelector: { aerolvm.io/pool: gvisor-general }
   #     tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
   #     machine: { cpu: 32, memoryGiB: 128 }
+  #     # The worker pod asks for the machine's allocatable memory (MiB)
+  #     # less 1 GiB for its DaemonSets. Empty allocatableMemoryMiB: worked
+  #     # out from cpu and memoryGiB the way EKS and Karpenter reserve
+  #     # memory, to fit any EKS m, c or r machine of that size (115415 on
+  #     # 32 CPUs and 128 GiB). Set it to give the worker more: no more than
+  #     # a machine of the pool offers (kubectl get node, field
+  #     # status.allocatable.memory) nor what Karpenter expects a new one to
+  #     # offer (118312 on an m7i.8xlarge). Firecracker on Nitro needs it,
+  #     # less the Nitro memory pool (docs: kubernetes/node-pools).
+  #     #   machine: { cpu: 32, memoryGiB: 128, allocatableMemoryMiB: 118312 }
   #     minWorkers: 3
   #     maxWorkers: 300
   #     headroomPercent: 15

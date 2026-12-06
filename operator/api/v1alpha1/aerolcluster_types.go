@@ -238,6 +238,21 @@ type MachineSpec struct {
 	CPU int32 `json:"cpu"`
 	// +kubebuilder:validation:Minimum=1
 	MemoryGiB int32 `json:"memoryGiB"`
+	// AllocatableMemoryMiB is the memory, in MiB, a new machine of this
+	// pool offers to pods (a node's allocatable memory). The worker pod
+	// asks for it less 1 GiB for the machine's add-ons (its DaemonSets).
+	// Take it from a machine of the pool (kubectl get node, field
+	// status.allocatable.memory, in Ki: divide by 1024), and no more than
+	// Karpenter expects a new machine to offer (docs: kubernetes/node-pools).
+	// Take off any memory the machine keeps for something else, such as a
+	// Nitro memory pool, unless the node already leaves it out (as
+	// hugepages: the node lists hugepages-2Mi or hugepages-1Gi capacity).
+	// The chart needs it set for Firecracker on Nitro.
+	// At most memoryGiB x 1024. Empty: worked out from cpu and memoryGiB to
+	// fit any EKS m, c or r machine of that size (workerPodSize).
+	// +optional
+	// +kubebuilder:validation:Minimum=1025
+	AllocatableMemoryMiB int32 `json:"allocatableMemoryMiB,omitempty"`
 }
 
 // QuotaSpec is one pod-mode worker's quota. The maximums are sandboxd's

@@ -619,7 +619,9 @@ func setPodQuota(spec *corev1.PodSpec, pool *v1.WorkerPoolSpec) {
 
 // sizeWorker gives the worker pod nearly the whole machine (§8.1): request
 // equals limit (Guaranteed), the runtime container taking all that the
-// other containers do not.
+// other containers do not. The runtime container holds every sandbox, so
+// a machine that leaves it under minRuntimeMemoryMiB, or no CPU, is
+// refused, with the machine figures that caused it.
 func sizeWorker(spec *corev1.PodSpec, m v1.MachineSpec) error {
 	cpu, mem := workerPodSize(m)
 	i := containerIndex(spec.Containers, RuntimeContainer)
@@ -634,24 +636,102 @@ func sizeWorker(spec *corev1.PodSpec, m v1.MachineSpec) error {
 		cpu.Sub(lim[corev1.ResourceCPU])
 		mem.Sub(lim[corev1.ResourceMemory])
 	}
-	if cpu.Sign() <= 0 || mem.Sign() <= 0 {
-		return fmt.Errorf("machine %d CPU / %d GiB is too small for a worker pod", m.CPU, m.MemoryGiB)
+	if cpu.Sign() <= 0 || mem.Value() < minRuntimeMemoryMiB<<20 {
+		from := fmt.Sprintf("memoryGiB %d", m.MemoryGiB)
+		if m.AllocatableMemoryMiB > 0 {
+			from = fmt.Sprintf("allocatableMemoryMiB %d", m.AllocatableMemoryMiB)
+		}
+		return fmt.Errorf("machine (cpu %d, %s) is too small for a worker pod: its runtime container, which holds the sandboxes, would get %s CPU and %d MiB, and needs more than 0 CPU and at least %d MiB; use a bigger machine or a larger machine.allocatableMemoryMiB",
+			m.CPU, from, cpu.String(), mem.Value()>>20, minRuntimeMemoryMiB)
 	}
 	rl := corev1.ResourceList{corev1.ResourceCPU: cpu, corev1.ResourceMemory: mem}
 	spec.Containers[i].Resources = corev1.ResourceRequirements{Requests: rl, Limits: rl.DeepCopy()}
 	return nil
 }
 
-// workerPodSize is what the worker pod asks for on machine m: allocatable
-// (the machine less the kubelet's reserve, about 3% CPU and 8% memory on
-// EKS and AKS) less what the per-machine add-ons take (0.5 CPU, 1 GiB),
-// rounded down. On 32 CPU and 128 GiB that is 30.5 CPU and about 116.7
-// GiB, the plan's example.
+// minRuntimeMemoryMiB is the least memory the runtime container may get:
+// room for containerd, a gVisor sandbox's own overhead and a few small
+// sandboxes. Less than that makes a worker that takes a machine and
+// refuses nearly every create (a 2 CPU, 4 GiB machine would leave it about
+// 340 MiB after the agent's 1 GiB and the egress container).
+const minRuntimeMemoryMiB = 1024
+
+// workerPodSize is what the worker pod asks for on machine m: the
+// machine's allocatable CPU and memory less what the per-machine add-ons
+// (DaemonSets) take, 0.5 CPU and 1 GiB, rounded down. CPU allocatable is
+// about 97% of the machine (the kubelet's CPU reserve). Memory allocatable
+// is m.AllocatableMemoryMiB when the pool sets it, else allocatableMiB's
+// estimate. On 32 CPU and 128 GiB with nothing set that is 30.5 CPU and
+// 114391 MiB (about 111.7 GiB).
 func workerPodSize(m v1.MachineSpec) (resource.Quantity, resource.Quantity) {
 	milli := int64(math.Floor(float64(m.CPU)*970-500)/100) * 100
-	mib := int64(float64(m.MemoryGiB)*1024*0.92) - 1024
+	alloc := int64(m.AllocatableMemoryMiB)
+	if alloc <= 0 {
+		alloc = allocatableMiB(m.CPU, m.MemoryGiB)
+	}
+	mib := alloc - addOnMemoryMiB
 	return *resource.NewMilliQuantity(max(milli, 0), resource.DecimalSI),
 		*resource.NewQuantity(max(mib, 0)*1024*1024, resource.BinarySI)
+}
+
+// addOnMemoryMiB is the memory left on each machine for its DaemonSets.
+const addOnMemoryMiB = 1024
+
+// allocatableMiB is the memory a new machine of cpu vCPUs and gib GiB
+// offers to pods on EKS, worked out the way the EKS AL2023 AMI (nodeadm)
+// and Karpenter reserve it, so a worker pod sized from it is scheduled:
+//
+//   - 64 MiB that a Graviton (arm64) machine keeps for itself, which
+//     Karpenter takes off before anything else (memory, in its
+//     instancetype types.go). The size alone does not say the CPU, so it
+//     comes off every machine;
+//   - the operating system: Karpenter plans a type it has not launched yet
+//     with 7.5% of the rest taken off (VM_MEMORY_OVERHEAD_PERCENT). The
+//     real loss is smaller (a 16 GiB m7i or m8i reports 15705 MiB), so
+//     this is the figure that decides whether Karpenter launches a
+//     machine for the pod;
+//   - the kubelet's reserve, 11 MiB per pod the node may hold plus 255
+//     MiB, and 100 MiB for its hard eviction threshold (both nodeadm's and
+//     Karpenter's defaults);
+//   - the pods a node may hold: the most an EKS node of that many vCPUs
+//     can have among the m, c and r families (eksMaxPods), since the
+//     machine size alone does not say which family it is.
+//
+// Before, this was 92% of the machine, and live run m2e-1206a found it too
+// much: an m8i.xlarge (16 GiB, 118 pods) offered 14052 MiB, and the worker
+// asked for 14049 MiB before its DaemonSets. Here a 4 CPU, 16 GiB machine
+// gives 13443 MiB, Karpenter's own figure for an m9g.xlarge (13502 for an
+// m8i.xlarge). Other platforms reserve less (an EKS Auto Mode m6i.xlarge
+// has offered 15524 MiB): set AllocatableMemoryMiB there to use it.
+func allocatableMiB(cpu, gib int32) int64 {
+	total := int64(gib)*1024 - gravitonReserveMiB
+	osOverhead := (total*75 + 999) / 1000 // 7.5%, rounded up as Karpenter does
+	pods := eksMaxPods(cpu)
+	return total - osOverhead - (11*pods + 255) - 100
+}
+
+// gravitonReserveMiB is the memory Karpenter takes off an arm64 machine
+// before its 7.5% ("Gravitons have an extra 64 MiB of cma reserved
+// memory").
+const gravitonReserveMiB = 64
+
+// eksMaxPods is the most pods an EKS AL2023 node of cpu vCPUs may hold
+// among the m, c and r families of generations 5 to 9 (Intel, AMD and
+// Graviton, the n, d and z kinds included): nodeadm's max pods, the
+// network interfaces times (IPv4 addresses per interface less one) plus
+// two, from its instance-info.jsonl (awslabs/amazon-eks-ami, read on
+// 2026-12-06). The kubelet reserves memory per pod, so more pods is more
+// reserve; the largest keeps every type of that size safe.
+func eksMaxPods(cpu int32) int64 {
+	for _, b := range []struct {
+		cpu  int32
+		pods int64
+	}{{2, 78}, {4, 118}, {8, 158}, {16, 394}, {32, 492}, {64, 1010}} {
+		if cpu <= b.cpu {
+			return b.pods
+		}
+	}
+	return 1514
 }
 
 func setReleaseImage(c *corev1.Container, registry, version string) {

@@ -76,7 +76,7 @@ aws cloudformation wait stack-create-complete --stack-name aerolvm
 | Who may reach the Kubernetes API | `0.0.0.0/0` | Addresses that may reach the cluster's API from the internet. EKS still checks credentials. Narrow it to your office or VPN. |
 | Another cluster admin | none | An IAM role or user that also gets cluster admin, such as your team's SSO role. |
 | Firecracker VMs on AWS Nitro | `Disabled` | `Enabled` launches every worker machine with AWS Nitro Enclaves on, so it also runs Firecracker VMs (`firecracker-nitro`) next to gVisor. Needs an AerolVM version newer than 0.7.7. Set it when you create the stack. See [Hardware isolation on EKS](/hardware-isolation-on-eks/). |
-| Memory for Nitro VMs per machine (GiB) | `0` | The memory each worker machine sets aside for its Nitro VMs. `0` sizes it for the machine type, such as 6 GiB on an `m7i.xlarge`. Used only with Nitro on. |
+| Memory for Nitro VMs per machine (GiB) | `0` | The memory each worker machine sets aside for its Nitro VMs. `0` sizes it for the machine type, such as 6 GiB on an `m7i.xlarge`. The worker pod on each machine gets that much less memory. Used only with Nitro on. |
 
 ## Step 2: Connect
 

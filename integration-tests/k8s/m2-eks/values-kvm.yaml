@@ -15,7 +15,7 @@ cluster:
       runtimes: [gvisor, firecracker]
       nodeSelector: { aerolvm.io/pool: firecracker-kvm }
       tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-      machine: { cpu: @@CPU@@, memoryGiB: @@MEM_GIB@@ }
+      machine: { cpu: @@CPU@@, memoryGiB: @@MEM_GIB@@, allocatableMemoryMiB: @@ALLOC_MIB@@ }
       minWorkers: @@WORKERS@@
       maxWorkers: @@WORKERS@@
       headroomPercent: 15

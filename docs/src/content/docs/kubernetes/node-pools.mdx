@@ -138,13 +138,13 @@ cluster:
       runtimes: [gvisor, firecracker-nitro]
       nodeSelector: { aerolvm.io/pool: firecracker-nitro }
       tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-      machine: { cpu: 4, memoryGiB: 16 }
+      machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 8018 }   # less the 6 GiB Nitro pool
       minWorkers: 3
       maxWorkers: 6
       provisioner: karpenter
 ```
 
-The Nitro machines need Nitro Enclaves on at launch, a memory pool, and one reboot. [Hardware isolation on EKS](/hardware-isolation-on-eks/#turn-it-on-in-your-own-eks-cluster) has the Karpenter node pool and the node script.
+The Nitro machines need Nitro Enclaves on at launch, a memory pool, and one reboot. `allocatableMemoryMiB` is the memory the machine offers, less the pool: see [How big each worker is](#how-big-each-worker-is). [Hardware isolation on EKS](/hardware-isolation-on-eks/#turn-it-on-in-your-own-eks-cluster) has the Karpenter node pool and the node script.
 
 ### Pod mode
 
@@ -171,6 +171,63 @@ cluster:
 ```
 
 [Pod mode](/kubernetes/pod-mode/) covers the RuntimeClasses, capacity and zones.
+
+## How big each worker is
+
+In cluster mode, each worker pod asks for nearly all of its machine, so each machine runs one worker. (Pod mode is different: there the worker pod stays small.) The worker pod asks for the memory the machine offers to pods (its allocatable memory), less 1 GiB for the machine's DaemonSets. The CPU is about 97% of the machine, less half a CPU.
+
+You set the allocatable memory with `machine.allocatableMemoryMiB`, in MiB. If you leave it empty, AerolVM works it out from `cpu` and `memoryGiB` the way EKS and Karpenter do:
+
+- 7.5% of the memory goes to the system. This is the amount Karpenter takes off by default before it starts a machine.
+- The kubelet keeps 11 MiB for each pod the machine may hold, plus 255 MiB. It also keeps 100 MiB free, so it can evict pods before memory runs out. These are the Amazon Linux 2023 image's defaults.
+- AerolVM counts the most pods any EKS machine with that many CPUs may hold.
+- It also takes off the 64 MiB that Karpenter keeps back on Graviton (Arm) machines, since the size alone does not say the CPU.
+
+This fits every m, c and r machine of generations 5 to 9 on EKS, Graviton too. On 4 CPUs and 16 GiB it is 13443 MiB. Real machines offer more, so you can give the worker more memory:
+
+- **Read the real figure from a machine of the pool.** Run `kubectl get node <name> -o jsonpath='{.status.allocatable.memory}'`. It prints Ki, so divide by 1024. Use the same machine type for the whole pool.
+- **With Karpenter, also check Karpenter's figure.** Karpenter starts a machine only if the worker pod fits the memory it expects a new machine to have. With its default settings that is the first column below. If you [lower Karpenter's memory guess to 4%](/kubernetes/production/#karpenter), use the second column. Set a figure no higher than Karpenter's, or the worker pod may stay `Pending`.
+- **On Nitro machines, take off the memory pool.** The machine still counts the pool as its own memory, but the Nitro VMs need it. With Firecracker on Nitro, `helm install` stops if `allocatableMemoryMiB` is empty. One exception: if the node lists the pool as hugepages (`kubectl get node <name> -o jsonpath='{.status.capacity}'` shows `hugepages-2Mi` or `hugepages-1Gi`), its allocatable memory already leaves the pool out, so do not take it off again.
+
+| Machine | Karpenter's default settings | Karpenter at 4% (the [one-click EKS stack](/kubernetes/eks/)) |
+|---|---|---|
+| `m7i.xlarge` | 14162 | 14735 |
+| `m7i.2xlarge` | 29317 | 30464 |
+| `m7i.4xlarge` | 57691 | 59985 |
+| `m7i.8xlarge` | 118312 | 122900 |
+| `m8i.xlarge` | 13502 | 14075 |
+| `m8i.2xlarge` | 28657 | 29804 |
+| `m8i.4xlarge` | 55931 | 58225 |
+| `m8i.8xlarge` | 115474 | 120062 |
+
+All figures are MiB. An `m8i` holds more pods than an `m7i` of the same size, so the kubelet keeps more of it. On the 16 GiB machines, the second column is 23 MiB above what the machine really offers (a new `m8i.xlarge` offered 14052 MiB in a live test). The 1 GiB kept for DaemonSets covers that.
+
+For example, an `m7i.xlarge` pool with a 6 GiB Nitro memory pool and Karpenter's default settings:
+
+```yaml title="values.yaml (part)"
+cluster:
+  workerPools:
+    - name: firecracker-nitro
+      machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 8018 }   # 14162 - 6144
+```
+
+A figure above `memoryGiB` is refused, since a machine cannot offer more memory than it has. It is most likely the Ki that `kubectl` shows. A figure under 1025 is refused too: it is most likely GiB. A machine so small that the worker's sandboxes would get less than 1 GiB is refused, and the `AerolNode` says which figure to raise.
+
+### When you upgrade to v0.7.8
+
+`allocatableMemoryMiB` is new in v0.7.8. Before it, a worker pod asked for 92% of `memoryGiB` less 1 GiB. That was too much for some machines: a new `m8i.xlarge` offered 14052 MiB, and the worker asked for 14049.
+
+If your pools leave `allocatableMemoryMiB` empty, **new workers are smaller than before**. Workers that are already running keep their size. The change reaches only workers made after the upgrade: new workers as the cluster grows, and replacements, such as each `maxMachineAge` turn. With more workers each smaller, the operator may add machines to keep its headroom.
+
+| Machine | Worker pod before | Worker pod now, nothing set | Change |
+|---|---|---|---|
+| 2 CPUs, 4 GiB | 2744 MiB | none: refused, the sandboxes would get less than 1 GiB | refused |
+| 4 CPUs, 16 GiB | 14049 MiB | 12419 MiB | −11.6% |
+| 8 CPUs, 32 GiB | 29122 MiB | 27134 MiB | −6.8% |
+| 16 CPUs, 64 GiB | 59269 MiB | 54848 MiB | −7.5% |
+| 32 CPUs, 128 GiB | 119562 MiB | 114391 MiB | −4.3% |
+
+To keep about the old size, set `allocatableMemoryMiB` before you upgrade. If your Karpenter takes 4% off (as [Production](/kubernetes/production/#karpenter) used to say), use the "Karpenter at 4%" column of the machine table above. On an `m7i.4xlarge` that is 59985, and the worker pod gets 58961 MiB instead of 59269.
 
 ## Check what each pool offers
 

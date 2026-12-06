@@ -42,8 +42,8 @@ and `NitroSandboxes` options use. Two more AWS facts shape the run:
 - In `all`, KVM runs first, then Nitro, then confidential (which shares the
   Nitro pool). Why not Nitro first: if a Nitro step stops the run, the KVM
   phase has already given its full results; with Nitro first, that stop
-  would end the run before KVM ran at all. The Nitro sizing that was the
-  likeliest stop is fixed (below, "Nitro worker size"), and `nitro-node-room`
+  would end the run before KVM ran at all. The worker sizing that stopped
+  run m2e-1206a is fixed (below, "Worker size"), and `nitro-node-room`
   stops a bad pool before any Nitro install.
 
 ## Scenario matrix
@@ -58,8 +58,8 @@ says why.
 |---|---|---|
 | `kvm-node-setup` | Karpenter makes an m8i machine with nested virtualization, tagged with the run; it has `/dev/kvm` and the `vmx` flag, and no Nitro device | must |
 | `nitro-node-setup` | Karpenter makes an m7i machine with Nitro Enclaves; after its one reboot it has `/dev/nitro_enclaves` and `nitro_enclaves.mempool=6G@0` on its kernel line | must |
-| `kvm-node-room`, `nitro-node-room` | the machine has room for the worker pod the operator will ask for (its memory x 0.92 less 1 GiB); if not, the run stops at the nodes step, before any install | must |
-| `nitro-node-room-stack` | `INFO`: would the one-click stack's worker pod (sized for the whole 16 GiB machine) fit on a Nitro machine? | should |
+| `kvm-node-room`, `nitro-node-room` | the worker pod the chart will ask for (the pool's first machine's allocatable memory, or Karpenter's plan if lower, less the Nitro pool unless it is in hugepages, and 1 GiB) is at least a quarter of the machine, and with the DaemonSets fits what that machine offers; if not, the run stops at the nodes step, before any install | must |
+| `kvm-node-room-stack`, `nitro-node-room-stack` | `INFO`: would the one-click stack's worker pod for that type fit on that machine? | should |
 | (core step `nitro-nodes`) | the Nitro pool is made only once no KVM machine is left | must |
 | - | the one-click stack's `NestedVirtSandboxes` and `NitroSandboxes` options end to end (CloudFormation) | later: needs a published release with the chart; the kit applies the same NodeClass shapes from the commit |
 | - | the managed node group path for Nitro (`cluster.sh --nitro`) | later: Karpenter is the shipped path |
@@ -248,7 +248,6 @@ Settings (each is checked before anything runs):
 | `M2E_WORKERS` | 3 | workers (and machines) per pool |
 | `M2E_KVM_TYPE`, `M2E_NITRO_TYPE`, `M2E_SYSTEM_TYPE` | m8i.xlarge, m7i.xlarge, m7i.xlarge | machine types |
 | `M2E_NITRO_POOL` | 6G@0 on an xlarge | the Nitro memory pool |
-| `M2E_KVM_MEM_GIB`, `M2E_NITRO_MEM_GIB` | KVM 4 per vCPU (16 on an xlarge); Nitro that less the pool and 1 (9) | the machine memory the chart is told; it sizes the worker pod |
 | `M2E_GUEST_DIR` | none | the Nitro guest files (needed by `nitro` and `confidential`) |
 | `M2E_N1_COLD`, `M2E_N1_WARM`, `M2E_N1_BURST`, `M2E_N1_EXEC` | 20, 20, 10, 20 | N1's counts |
 | `M2E_SPA_CYCLES`, `M2E_SPA_IDLE` | 40, 20 | SP-A's pause/resume cycles |
@@ -256,16 +255,25 @@ Settings (each is checked before anything runs):
 
 ## Known risks for the first live run
 
-- **Nitro worker size.** A Nitro machine sets its memory pool (6 GiB on an
-  m7i.xlarge) aside at boot, so it reports about 9 GiB allocatable. A
-  worker pod sized for the whole 16 GiB machine (about 13.7 GiB, as the
-  one-click stack sizes it) would never be scheduled. So the kit tells the
-  chart the Nitro machine has 4 GiB per vCPU less the pool and 1 GiB (9 GiB
-  on an xlarge; `M2E_NITRO_MEM_GIB` overrides it). `nitro-node-room` checks
-  the room before any install, and `nitro-node-room-stack` (`INFO`) says
-  whether the stack's 16 GiB sizing would have fit: the evidence for fixing
-  the stack (`packaging/eks/aerolvm-eks.yaml`, `WorkerMachine` MemoryGiB
-  with `NitroPool`) after this run.
+- **Worker size.** Live run m2e-1206a stopped at `kvm-node-room`: its
+  m8i.xlarge offered 14052 MiB to pods, and the worker pod, then sized at
+  92% of the 16 GiB machine less 1 GiB, asked for 14049 MiB, which left 3
+  MiB for the DaemonSets. The operator now sizes the worker pod from the
+  pool's `machine.allocatableMemoryMiB` less 1 GiB, and the kit reads it
+  from the pool's first machine at the nodes step: the smaller of what
+  that machine offers and what Karpenter plans a new one to offer (it buys
+  the other two by its plan), less the Nitro memory pool on a Nitro
+  machine. The kernel still counts the pool (spike SP-B: with a 6 GiB pool
+  an m7i.xlarge still counted 15705 MiB), and the kubelet offers it to
+  pods unless it is hugepages, so it comes off, except when the node's
+  hugepages capacity already holds it. Which of the two it is has not been
+  recorded yet: the node evidence now has MemTotal, HugePages_Total and
+  CmaTotal. `*-node-room` checks that the worker pod is at least a
+  quarter of the machine and that it and the DaemonSets fit what the
+  machine offers, before any install, and
+  `*-node-room-stack` (`INFO`) says whether the one-click stack's figure
+  for that type (`packaging/eks/aerolvm-eks.yaml`, `WorkerMachine`) would
+  fit there too.
 - The parked pool skips a create that carries an egress policy. If the
   private-range deny list (`worker.blockPrivateByDefault`) reaches the
   create as one, `nitro-n1-parked` fails; the worker's

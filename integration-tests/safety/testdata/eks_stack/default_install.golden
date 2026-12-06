@@ -16,6 +16,7 @@ parameters:
 kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml
 kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
+helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7
 kubectl apply -f -
 apiVersion: karpenter.k8s.aws/v1
 kind: EC2NodeClass
@@ -91,7 +92,7 @@ cluster:
       runtimes: [gvisor]
       nodeSelector: { aerolvm.io/pool: gvisor-general }
       tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-      machine: { cpu: 4, memoryGiB: 16 }
+      machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 14735 }
       minWorkers: 3
       maxWorkers: 6
       headroomPercent: 15

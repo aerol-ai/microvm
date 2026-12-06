@@ -146,6 +146,10 @@ func TestChartNitroEKSStackValues(t *testing.T) {
 	if sel := fmt.Sprint(pools[0]["nodeSelector"]); sel != "map[aerolvm.io/pool:firecracker-nitro]" {
 		t.Errorf("the Nitro pool selects %s", sel)
 	}
+	// Sized from the machine's allocatable memory less the Nitro pool.
+	if m := fmt.Sprint(pools[0]["machine"]); m != "map[allocatableMemoryMiB:8591 cpu:4 memoryGiB:16]" {
+		t.Errorf("the Nitro pool's machine is %s", m)
+	}
 	if rt := fmt.Sprint(pools[0]["runtimes"]); rt != "["+models.RuntimeGvisor+" "+models.RuntimeFirecrackerNitro+"]" {
 		t.Errorf("the Nitro pool runs %s", rt)
 	}
@@ -199,7 +203,11 @@ func eksStackValuesFiles(t *testing.T) map[string]string {
 		t.Fatalf("the installer's buildspec: %v", err)
 	}
 	vars := strings.NewReplacer("${z1}", "us-east-1a", "${z2}", "us-east-1b", "${z3}", "us-east-1c",
-		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6")
+		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6",
+		// An m7i.xlarge stack with a release whose CRD has the field
+		// (WorkerMachine: AllocMiB, NestedAllocMiB; the Nitro pool is AllocMiB
+		// less the 6 GiB pool).
+		"${gv_alloc}", ", allocatableMemoryMiB: 14735", "${NESTED_ALLOC_MIB}", "14075", "${nitro_alloc}", "8591")
 	files := map[string]string{}
 	for _, m := range regexp.MustCompile(`(?s)cat > /tmp/(values[a-z-]*\.yaml) <<EOF\n(.*?\n)EOF\n`).FindAllStringSubmatch(spec.Phases.Build.Commands[0], -1) {
 		files[m[1]] = vars.Replace(m[2])

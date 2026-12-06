@@ -29,6 +29,7 @@ func eksInstallerEnv() map[string]string {
 		// The Install custom resource.
 		"INSTALLER_REVISION": "1", "AEROLVM_VERSION": "0.7.7", "ZONES": "us-east-1a,us-east-1b,us-east-1c",
 		"WORKER_INSTANCE_TYPE": "m7i.xlarge", "WORKER_CPU": "4", "WORKER_MEMORY_GIB": "16", "WORKER_DISK_GIB": "100",
+		"WORKER_ALLOC_MIB": "14735", "NESTED_ALLOC_MIB": "14075",
 		"MAX_WORKERS": "6", "NITRO_SANDBOXES": "Disabled", "NITRO_MEMPOOL": "6G@0",
 	}
 }
@@ -61,7 +62,7 @@ for a in "$@"; do
   fi
   prev="$a"
 done
-case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; esac`,
+case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) cat "$STUB_CHART_CRDS" ;; esac`,
 	"aerolvm": `log "aerolvm $*"
 case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
@@ -123,7 +124,8 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 	logPath, response := filepath.Join(dir, "calls.log"), filepath.Join(dir, "response.json")
 	cmd := exec.Command("bash", path)
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values)
+		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values,
+		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"))
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

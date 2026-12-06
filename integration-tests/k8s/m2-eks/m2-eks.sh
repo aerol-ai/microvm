@@ -70,10 +70,9 @@
 # M2E_CEILING (12), M2E_COST_LIMIT (0: from the plan), M2E_TTL_HOURS (0:
 # from the plan), M2E_KEEP (0|1), M2E_TEARDOWN_ON_EXIT (0|1), HELM (a Helm
 # 3.8+), M2E_WORKERS (3), M2E_SYSTEM (2), M2E_SYSTEM_TYPE (m7i.xlarge),
-# M2E_KVM_TYPE (m8i.xlarge), M2E_NITRO_TYPE (m7i.xlarge), M2E_KVM_MEM_GIB and
-# M2E_NITRO_MEM_GIB (the machine memory the chart is told: 4 GiB a vCPU, for
-# Nitro less the pool and 1 GiB: pool_mem_gib), M2E_NITRO_POOL
-# (by type: 6G@0 on an xlarge), M2E_DISK_GIB (60), M2E_GUEST_DIR (the Nitro
+# M2E_KVM_TYPE (m8i.xlarge), M2E_NITRO_TYPE (m7i.xlarge), M2E_NITRO_POOL
+# (by type: 6G@0 on an xlarge; the worker pods are sized from the first
+# machine of each pool: pool_room), M2E_DISK_GIB (60), M2E_GUEST_DIR (the Nitro
 # guest files: gh run download <run> -n dist-nitro-guest-kernel -n
 # dist-nitro-guest-image -D <dir>), M2E_N1_COLD (20), M2E_N1_WARM (20),
 # M2E_N1_BURST (10), M2E_N1_EXEC (20), M2E_SPA_CYCLES (40),
@@ -107,7 +106,7 @@ kvm_type="${M2E_KVM_TYPE:-m8i.xlarge}"
 nitro_type="${M2E_NITRO_TYPE:-m7i.xlarge}"
 disk="${M2E_DISK_GIB:-60}"
 [[ "$scope" == all || "$scope" == must ]] || bad "M2E_SCOPE is all or must"
-for v in M2E_WORKERS M2E_SYSTEM M2E_DISK_GIB M2E_KVM_MEM_GIB M2E_NITRO_MEM_GIB M2E_TTL_HOURS M2E_N1_COLD M2E_N1_WARM M2E_N1_BURST M2E_N1_EXEC \
+for v in M2E_WORKERS M2E_SYSTEM M2E_DISK_GIB M2E_TTL_HOURS M2E_N1_COLD M2E_N1_WARM M2E_N1_BURST M2E_N1_EXEC \
          M2E_SPA_CYCLES M2E_SPA_IDLE M2E_CAP_TRIES M2E_GW_PORT; do
   [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+$ ]] || bad "$v is a whole number"
 done
@@ -398,22 +397,6 @@ YAML
 # --- worker pools -------------------------------------------------------------------
 pool_label() { [[ "$1" == kvm ]] && echo firecracker-kvm || echo firecracker-nitro; }
 pool_type() { [[ "$1" == kvm ]] && echo "$kvm_type" || echo "$nitro_type"; }
-# pool_mem_gib <kvm|nitro>: the pool's machine memory as the chart is told
-# it (cluster.workerPools[].machine.memoryGiB), which sizes the worker pod
-# (x 0.92 less 1 GiB, Guaranteed): M2E_KVM_MEM_GIB or M2E_NITRO_MEM_GIB.
-# KVM: 4 GiB per vCPU (an m-family xlarge: 16). Nitro: the same less the
-# memory pool and 1 GiB more (an xlarge with 6G@0: 9). Why: the pool is
-# set aside at boot, so a Nitro machine reports about 9 GiB allocatable,
-# and a worker pod sized for 16 would never be scheduled. The one-click
-# stack still sizes it for 16; nitro-nodes writes whether that would fit
-# (nitro-node-room-stack).
-pool_mem_gib() {
-  local v
-  v="M2E_$(tr a-z A-Z <<<"$1")_MEM_GIB"
-  if [[ -n "${!v:-}" ]]; then echo "${!v}"; return 0; fi
-  if [[ "$1" == nitro ]]; then echo $(( $(cpus_of "$nitro_type") * 4 - ${nitro_pool%%G@*} - 1 ))
-  else echo $(( $(cpus_of "$kvm_type") * 4 )); fi
-}
 # mib_of <quantity>: a Kubernetes memory quantity (Ki, Mi, Gi) in MiB.
 mib_of() {
   case "$1" in
@@ -423,6 +406,103 @@ mib_of() {
     *[0-9]) echo $(( $1 / 1048576 )) ;;
     *) echo 0 ;;
   esac
+}
+# karpenter_plan_mib <memory MiB> <pods>: the memory Karpenter 1.15.1, as
+# cluster.sh installs it (its defaults), plans a new machine to offer pods
+# before it has made one of that type: the machine's memory less 7.5%
+# (VM_MEMORY_OVERHEAD_PERCENT, rounded up), less the kubelet's reserve on
+# the EKS AL2023 image, 11 MiB a pod plus 255 MiB, and 100 MiB for its
+# eviction threshold (nodeadm's defaults, which Karpenter takes too).
+karpenter_plan_mib() { echo $(( $1 - ($1 * 75 + 999) / 1000 - (11 * $2 + 255) - 100 )); }
+# stack_alloc_mib <kvm|nitro> <type>: the allocatableMemoryMiB the one-click
+# stack gives such a pool on that type (packaging/eks/aerolvm-eks.yaml, the
+# WorkerMachine map: NestedAllocMiB for an m8i, AllocMiB less this run's pool for
+# Nitro on an m7i). Nothing when the stack does not offer the type.
+stack_alloc_mib() {
+  local col row
+  case "$1/${2%%.*}" in kvm/m8i) col=NestedAllocMiB ;; nitro/m7i) col=AllocMiB ;; *) return 0 ;; esac
+  row="$(grep -E "^    m7i\.${2#*.}: \{.* $col: \"[0-9]+\"" "$REPO/packaging/eks/aerolvm-eks.yaml")" || return 0
+  row="$(sed -E "s/.* $col: \"([0-9]+)\".*/\1/" <<<"$row")"
+  [[ "$1" == nitro ]] && row=$(( row - ${nitro_pool%%G@*} * 1024 ))
+  echo "$row"
+}
+# daemonset_mib <node>: the memory the DaemonSets' pods on the node ask
+# for, in MiB rounded up, as the scheduler counts it: per pod, the larger
+# of its containers' sum and its largest init container. The machine is
+# tainted for the pool, so they and the worker pod are all it runs (the
+# probe pod and node_sh's debug pods come and go).
+daemonset_mib() {
+  kr get pods -A --field-selector "spec.nodeName=$1" -o json | jq -r '
+    def bytes: if . == null then 0 else tostring | capture("^(?<n>[0-9.]+)(?<u>[A-Za-z]*)$")
+      | (.n | tonumber) * ({"": 1, "k": 1e3, "M": 1e6, "G": 1e9, "Ki": 1024, "Mi": 1048576, "Gi": 1073741824}[.u]
+        // error("memory request in unknown units: \(.u)")) end;
+    [.items[] | select(any(.metadata.ownerReferences[]?; .kind == "DaemonSet"))
+      | select(.status.phase != "Succeeded" and .status.phase != "Failed")
+      | [([.spec.containers[].resources.requests.memory | bytes] | add // 0),
+         ([(.spec.initContainers // [])[].resources.requests.memory | bytes] | max // 0)] | max]
+    | add // 0 | . / 1048576 | ceil'
+}
+# pool_room <kvm|nitro> <node>: the pool's worker pod size, from the first
+# machine Karpenter made for it, written to $sd/machine-<pool> as "<cpu>
+# <memoryGiB> <allocatableMemoryMiB>" for the chart. allocatableMemoryMiB is
+# the smaller of what the machine offers and what Karpenter plans a new one
+# to offer (it buys the other workers' machines by its plan), less a Nitro
+# machine's memory pool when the machine still offers it to pods: the
+# kernel counts the pool (spike SP-B), and the kubelet leaves it out only
+# when it is hugepages (the node's hugepages-* capacity holds it). The
+# worker pod asks for that less 1 GiB. It must be at least a quarter of
+# the machine, and fit what the machine offers with the DaemonSets'
+# requests; if not, the run stops here, before the chart, early and cheap.
+pool_room() {
+  local p="$1" m="$2" cpu mem pods have ds hp=0 poolsize=0 pool=0 plan alloc need floor stack node
+  cpu="$(cpus_of "$(pool_type "$p")")"
+  [[ "$p" == nitro ]] && poolsize=$(( ${nitro_pool%%G@*} * 1024 ))
+  if [[ "$dry" == 1 ]]; then
+    # No machine: an m machine (4 GiB a vCPU), the kubelet's default of 110
+    # pods, offering what Karpenter plans.
+    mem=$(( cpu * 4096 )); pods=110; ds=0
+    have="$(karpenter_plan_mib "$mem" "$pods")"
+  else
+    node="$(kr get node "$m" -o json)"
+    mem="$(jq -r '.metadata.labels["karpenter.k8s.aws/instance-memory"] // ""' <<<"$node")"
+    pods="$(jq -r '.status.capacity.pods // ""' <<<"$node")"
+    have="$(mib_of "$(jq -r '.status.allocatable.memory // ""' <<<"$node")")"
+    if ! [[ "$mem" =~ ^[0-9]+$ && "$pods" =~ ^[0-9]+$ && "$have" -gt 0 ]]; then
+      say "$p-nodes: machine $m does not say its memory (label karpenter.k8s.aws/instance-memory: \"$mem\"), pods (\"$pods\") or allocatable memory ($have MiB)"
+      result FAIL "$p-node-room" "machine $m: memory \"$mem\", pods \"$pods\", allocatable $have MiB"
+      return 1
+    fi
+    # Called after ||, so set -e is off in here: every failure is checked.
+    if ! ds="$(daemonset_mib "$m")" || ! [[ "$ds" =~ ^[0-9]+$ ]]; then
+      say "$p-nodes: could not add up the memory the DaemonSets ask for on machine $m ($ds)"
+      result FAIL "$p-node-room" "machine $m: the DaemonSets' memory requests unread"
+      return 1
+    fi
+    local q
+    for q in $(jq -r '.status.capacity // {} | to_entries[] | select(.key | startswith("hugepages-")) | .value' <<<"$node"); do
+      hp=$(( hp + $(mib_of "$q") ))
+    done
+  fi
+  (( hp >= poolsize )) || pool=$poolsize
+  plan="$(karpenter_plan_mib "$mem" "$pods")"
+  alloc=$(( (have < plan ? have : plan) - pool ))
+  need=$(( alloc - 1024 )); floor=$(( mem / 4 ))
+  echo "$cpu $(( mem / 1024 )) $alloc" > "$sd/machine-$p"
+  [[ "$dry" != 1 ]] || return 0
+  # Evidence for the one-click stack, which gives the chart a fixed figure
+  # per type: would its worker pod fit on this machine?
+  stack="$(stack_alloc_mib "$p" "$(pool_type "$p")")"
+  if [[ -n "$stack" ]]; then
+    result INFO "$p-node-room-stack" "the one-click stack's worker pod asks for $(( stack - 1024 )) MiB (allocatableMemoryMiB $stack); with the DaemonSets' $ds MiB and $(( have - pool )) MiB here: $( (( stack - 1024 + ds <= have - pool )) && echo fits || echo "does not fit")"
+  else
+    result INFO "$p-node-room-stack" "the one-click stack does not offer $(pool_type "$p")"
+  fi
+  if (( need < floor || need + ds > have - pool )); then
+    say "$p-nodes: the worker pod asks for $need MiB (at least $floor, a quarter of the machine) and the DaemonSets $ds MiB; machine $m offers $have MiB, less $pool MiB of the pool (hugepages $hp MiB)"
+    result FAIL "$p-node-room" "worker pod $need MiB (floor $floor) and DaemonSets $ds MiB; allocatable $have MiB less the pool's $pool (hugepages $hp MiB)"
+    return 1
+  fi
+  result PASS "$p-node-room" "allocatable $have MiB (Karpenter plans $plan; pool $pool off, hugepages $hp MiB), DaemonSets $ds MiB; the worker pod asks for $need MiB (allocatableMemoryMiB $alloc)"
 }
 # pool_machine_ready <label>: a Ready node of the pool whose EC2 instance
 # carries aerol:run=<name> (the teardown Lambda, reap.sh and the leak check
@@ -486,40 +566,22 @@ YAML
   m="dry-machine-1"
   [[ "$dry" == 1 ]] || m="$(kr get nodes -l "aerolvm.io/pool=$label" -o jsonpath='{.items[0].metadata.name}')"
   if [[ "$p" == kvm ]]; then
-    chk="$(node_sh "$m" 'echo "KVM=$(test -c /dev/kvm && echo yes || echo no) VMX=$(grep -c -w vmx /proc/cpuinfo) NE=$(test -e /dev/nitro_enclaves && echo yes || echo no) KERNEL=$(uname -r)"')"
+    chk="$(node_sh "$m" 'echo "KVM=$(test -c /dev/kvm && echo yes || echo no) VMX=$(grep -c -w vmx /proc/cpuinfo) NE=$(test -e /dev/nitro_enclaves && echo yes || echo no) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ") HUGEPAGES=$(sed -n "s/^HugePages_Total: *//p" /proc/meminfo)x$(sed -n "s/^Hugepagesize: *//p" /proc/meminfo | tr -d " ") CMA=$(sed -n "s/^CmaTotal: *//p" /proc/meminfo | tr -d " ")"')"
     echo "$chk" | ev "$sd/evidence/kvm-nodes.txt"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *KVM=yes* && "$chk" == *NE=no* && "$chk" != *VMX=0* ]]; then
       result PASS kvm-node-setup "$type with nested virtualization: $chk"
     else say "kvm-nodes: the machine has no /dev/kvm: $chk"; result FAIL kvm-node-setup "$chk"; return 1; fi
   else
-    chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r)"')"
+    chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ") HUGEPAGES=$(sed -n "s/^HugePages_Total: *//p" /proc/meminfo)x$(sed -n "s/^Hugepagesize: *//p" /proc/meminfo | tr -d " ") CMA=$(sed -n "s/^CmaTotal: *//p" /proc/meminfo | tr -d " ")"')"
     echo "$chk" | ev "$sd/evidence/nitro-nodes.txt"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *NE=yes* && "$chk" == *"POOL=nitro_enclaves.mempool=$nitro_pool"* ]]; then
       result PASS nitro-node-setup "$type with Nitro Enclaves and the pool: $chk"
     else say "nitro-nodes: the machine has no Nitro device or pool: $chk"; result FAIL nitro-node-setup "$chk"; return 1; fi
   fi
-  # Room for the worker pod before the chart asks for it: the operator
-  # sizes it from the pool's machine (memory x 0.92 less 1 GiB, Guaranteed).
-  # On a Nitro machine the memory pool is set aside at boot; if the machine
-  # reports less allocatable memory than that, every worker pod would wait
-  # unscheduled, so the run stops here, early and cheap.
-  local need have stack
-  need=$(( $(pool_mem_gib "$p") * 943 - 1024 ))
-  if [[ "$dry" != 1 ]]; then
-    have="$(mib_of "$(kr get node "$m" -o jsonpath='{.status.allocatable.memory}')")"
-    if [[ "$p" == nitro ]]; then
-      # Evidence for the one-click stack, which sizes a Nitro worker for the
-      # whole machine (4 GiB per vCPU): would its worker pod fit here?
-      stack=$(( $(cpus_of "$type") * 4 * 943 - 1024 ))
-      result INFO nitro-node-room-stack "the one-click stack's worker pod ($(( $(cpus_of "$type") * 4 )) GiB machine) needs about $stack MiB; allocatable $have MiB: $( (( have >= stack )) && echo fits || echo "does not fit")"
-    fi
-    if (( have < need )); then
-      say "$p-nodes: the worker pod needs about $need MiB; the machine has $have MiB allocatable (set M2E_$(tr a-z A-Z <<<"$p")_MEM_GIB lower)"
-      result FAIL "$p-node-room" "worker pod about $need MiB, allocatable $have MiB"
-      return 1
-    fi
-    result PASS "$p-node-room" "allocatable $have MiB; the worker pod needs about $need MiB"
-  fi
+  # Room for the worker pod before the chart asks for it (pool_room). The
+  # machine's MemTotal, HugePages_Total (count x size) and CmaTotal go with
+  # the checks above: on a Nitro machine they show where the pool is.
+  pool_room "$p" "$m" || return 1
   say "$p-nodes: EC2NodeClass and NodePool m2e-$p ($type, at most $nworkers machines); a tagged machine Ready"
 }
 step_kvm_nodes() { pool_nodes kvm; }
@@ -537,14 +599,19 @@ kms_env() { sed -n "s/^$1=//p" "$sd/kms/kms.env" 2>/dev/null | head -1; }
 # install <kvm|nitro|confidential>: the chart with that phase's values.
 install() {
   gate
-  local p="$1" zones files=() be
+  local p="$1" zones files=() be mcpu mgib malloc
   be="$p"; [[ "$p" == confidential ]] && be=nitro
+  # The worker pod's size, from the pool's first machine (pool_room).
+  if ! read -r mcpu mgib malloc 2>/dev/null < "$sd/machine-$be" || ! [[ "$mcpu $mgib $malloc" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]]; then
+    say "install: no worker size in $sd/machine-$be; run $be-nodes first"
+    return 1
+  fi
   zones="$(tfout zones | jq -r 'join(", ")')"
   k create namespace "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null
   k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
   sed -e "s|@@REGISTRY@@|$(tfout ecr_registry)|" -e "s|@@TAG@@|$T1|g" -e "s|@@ZONES@@|$zones|" \
     "$HERE/values.yaml" > "$sd/values.yaml"
-  sed -e "s|@@CPU@@|$(cpus_of "$(pool_type "$be")")|" -e "s|@@MEM_GIB@@|$(pool_mem_gib "$be")|" \
+  sed -e "s|@@CPU@@|$mcpu|" -e "s|@@MEM_GIB@@|$mgib|" -e "s|@@ALLOC_MIB@@|$malloc|" \
     -e "s|@@WORKERS@@|$nworkers|g" -e "s|@@PARKED_IMAGE@@|$ALPINE|" "$HERE/values-$be.yaml" > "$sd/values-$be.yaml"
   files=(-f "$sd/values.yaml" -f "$sd/values-$be.yaml")
   if [[ "$p" == confidential ]]; then

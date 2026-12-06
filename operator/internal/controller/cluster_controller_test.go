@@ -139,6 +139,13 @@ func TestRefuseSpec(t *testing.T) {
 		{func(c *v1.AerolCluster) { c.Spec.Servers.Count = 4 }, "3 or 5"},
 		{func(c *v1.AerolCluster) { c.Spec.WorkerPools = append(c.Spec.WorkerPools, c.Spec.WorkerPools[0]) }, "twice"},
 		{func(c *v1.AerolCluster) { c.Spec.WorkerPools[0].MinWorkers = 20 }, "above maxWorkers"},
+		// Ki where MiB belongs: m8i.xlarge's 14389248Ki from kubectl.
+		{func(c *v1.AerolCluster) {
+			c.Spec.WorkerPools[0].Machine = v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14389248}
+		}, "machine.allocatableMemoryMiB (14389248) is more than memoryGiB (16 GiB, 16384 MiB)"},
+		{func(c *v1.AerolCluster) {
+			c.Spec.WorkerPools[0].Machine = v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 16385}
+		}, "(16385) is more than memoryGiB"},
 		// No default sandboxd can start with: the pool would crash-loop.
 		{func(c *v1.AerolCluster) { c.Spec.WorkerPools[0].Runtimes = []string{"firecracker", "wasm"} }, "worker pool " + testCluster().Spec.WorkerPools[0].Name + ": runtimes [firecracker wasm] has none a create can get by default"},
 		{func(c *v1.AerolCluster) { c.Spec.Gateways.MinReplicas, c.Spec.Gateways.MaxReplicas = 6, 4 }, "maxReplicas (4) is below the 6 gateways"},
@@ -164,6 +171,11 @@ func TestRefuseSpec(t *testing.T) {
 	capped.Spec.Gateways.MaxReplicas = 3
 	if got := refuseSpec(capped); got != "" {
 		t.Fatalf("maxReplicas equal to the gateways kept is refused: %s", got)
+	}
+	whole := testCluster()
+	whole.Spec.WorkerPools[0].Machine = v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 16384}
+	if got := refuseSpec(whole); got != "" {
+		t.Fatalf("allocatableMemoryMiB equal to memoryGiB is refused: %s", got)
 	}
 	c := testCluster()
 	c.Spec.Security.ExternalCA = &v1.ExternalCASpec{}

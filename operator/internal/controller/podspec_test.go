@@ -143,10 +143,13 @@ func TestStampWorkerAndGateway(t *testing.T) {
 	if rt.Image != "registry.example/aerol/aerolvm-runtime:v0.7.2" || pod.Spec.Containers[2].Image != "registry.example/aerol/aerolvm-edge:v0.7.2" {
 		t.Fatalf("images %s %s", rt.Image, pod.Spec.Containers[2].Image)
 	}
-	// 30.5 CPU and 116.7 GiB for the pod, less the agent's 1 CPU / 1 GiB
-	// and the edge's 0.5 CPU / 512 MiB.
+	// 30.5 CPU and 114391 MiB for the pod (32 CPU, 128 GiB, nothing set),
+	// less the agent's 1 CPU / 1 GiB and the edge's 0.5 CPU / 512 MiB.
 	if cpu := rt.Resources.Requests[corev1.ResourceCPU]; cpu.String() != "29" {
 		t.Fatalf("runtime cpu %s", cpu.String())
+	}
+	if mem := rt.Resources.Requests.Memory().Value() >> 20; mem != 114391-1024-512 {
+		t.Fatalf("runtime memory %d MiB, want %d", mem, 114391-1024-512)
 	}
 	if !rt.Resources.Requests.Memory().Equal(*rt.Resources.Limits.Memory()) {
 		t.Fatal("request is not the limit (not Guaranteed)")
@@ -184,17 +187,129 @@ func TestStampWorkerAndGateway(t *testing.T) {
 }
 
 func TestWorkerPodSize(t *testing.T) {
-	cpu, mem := workerPodSize(v1.MachineSpec{CPU: 32, MemoryGiB: 128})
-	if cpu.String() != "30500m" {
-		t.Fatalf("cpu %s", cpu.String())
+	for _, tc := range []struct {
+		name     string
+		m        v1.MachineSpec
+		cpu      string
+		mib      int64
+		fitsMiB  int64 // a node's allocatable memory the pod (and 1 GiB of add-ons) must fit
+		fitsNote string
+	}{
+		// Live run m2e-1206a: an m8i.xlarge from Karpenter on the EKS AL2023
+		// AMI offered 14052 MiB (15705 MiB of memory less 11 x 118 pods + 255
+		// and 100). The old 92% asked for 14049 MiB before any DaemonSet.
+		{name: "m8i.xlarge, nothing set", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, cpu: "3300m", mib: 12419,
+			fitsMiB: 13443, fitsNote: "Karpenter's figure for a new m9g.xlarge, the smallest of that size (13502 for an m8i.xlarge; 14052 the node offered)"},
+		{name: "m8i.xlarge, the live allocatable", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14052}, cpu: "3300m", mib: 13028,
+			fitsMiB: 14052, fitsNote: "the node the live run had"},
+		{name: "m7i.xlarge, Karpenter's figure", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14162}, cpu: "3300m", mib: 13138,
+			fitsMiB: 14162, fitsNote: "Karpenter's figure for a new m7i.xlarge (58 pods)"},
+		{name: "m7i.xlarge Nitro, 6 GiB pool taken off", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14162 - 6144}, cpu: "3300m", mib: 6994,
+			fitsMiB: 15705 - 6144 - 893 - 100, fitsNote: "the node if the pool comes off its memory"},
+		{name: "32 CPU, 128 GiB, nothing set", m: v1.MachineSpec{CPU: 32, MemoryGiB: 128}, cpu: "30500m", mib: 114391,
+			fitsMiB: 131072 - 9831 - (11*492 + 255) - 100, fitsNote: "Karpenter's figure for an m8i.8xlarge (492 pods)"},
+		{name: "8 CPU, 32 GiB, nothing set", m: v1.MachineSpec{CPU: 8, MemoryGiB: 32}, cpu: "7200m", mib: 32704 - 2453 - (11*158 + 255) - 100 - 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpu, mem := workerPodSize(tc.m)
+			if cpu.String() != tc.cpu {
+				t.Errorf("cpu %s, want %s", cpu.String(), tc.cpu)
+			}
+			if got := mem.Value() / (1 << 20); got != tc.mib {
+				t.Errorf("memory %d MiB, want %d", got, tc.mib)
+			}
+			if tc.fitsMiB > 0 && mem.Value()/(1<<20)+addOnMemoryMiB > tc.fitsMiB {
+				t.Errorf("%d MiB and 1 GiB of add-ons do not fit %d MiB, %s", mem.Value()/(1<<20), tc.fitsMiB, tc.fitsNote)
+			}
+		})
 	}
-	gib := float64(mem.Value()) / (1 << 30)
-	if gib < 116 || gib > 117.5 {
-		t.Fatalf("memory %.2f GiB", gib)
-	}
-	cpu, mem = workerPodSize(v1.MachineSpec{CPU: 0, MemoryGiB: 0})
+	cpu, mem := workerPodSize(v1.MachineSpec{CPU: 0, MemoryGiB: 0})
 	if cpu.Sign() != 0 || mem.Sign() != 0 {
 		t.Fatal("negative size")
+	}
+}
+
+// With nothing set, the estimate is never above what Karpenter 1.15.1, at
+// its defaults, plans a new machine to offer: its memory less 64 MiB on a
+// Graviton (arm64), less 7.5% rounded up, less 11 MiB a pod plus 255 MiB,
+// less 100 MiB. Real types from nodeadm's instance-info.jsonl, the ones
+// that set each bucket's most pods, Graviton and not.
+func TestDefaultFitsKarpentersPlan(t *testing.T) {
+	plan := func(mib, pods int64, arm bool) int64 {
+		if arm {
+			mib -= 64
+		}
+		return mib - (mib*75+999)/1000 - (11*pods + 255) - 100
+	}
+	for _, tc := range []struct {
+		typ       string
+		cpu, gib  int32
+		pods      int64
+		arm, same bool // same: the estimate is exactly Karpenter's plan
+	}{
+		{"m8i.xlarge", 4, 16, 118, false, false},
+		{"m9g.xlarge", 4, 16, 118, true, true},
+		{"r8i.large", 2, 16, 59, false, false},
+		{"c8a.2xlarge", 8, 16, 158, false, false},
+		{"r8in.4xlarge", 16, 128, 394, false, false},
+		{"m8azn.12xlarge", 48, 192, 1010, false, false},
+		{"c8gn.16xlarge", 64, 128, 786, true, false},
+		{"c9g.24xlarge", 96, 192, 1514, true, true},
+	} {
+		got, want := allocatableMiB(tc.cpu, tc.gib), plan(int64(tc.gib)*1024, tc.pods, tc.arm)
+		if got > want || (tc.same && got != want) {
+			t.Errorf("%s: the estimate is %d MiB; Karpenter plans %d", tc.typ, got, want)
+		}
+	}
+}
+
+// A machine that leaves the runtime container (every sandbox) under 1 GiB,
+// or no CPU, is refused, and the message names the figure that caused it.
+func TestSizeWorkerRefusesASmallMachine(t *testing.T) {
+	spec := func() *corev1.PodSpec {
+		lim := func(cpu, mem string) corev1.ResourceRequirements {
+			return corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(cpu), corev1.ResourceMemory: resource.MustParse(mem)}}
+		}
+		return &corev1.PodSpec{Containers: []corev1.Container{{Name: RuntimeContainer}, {Name: AgentContainer, Resources: lim("500m", "1Gi")}, {Name: "egress", Resources: lim("100m", "128Mi")}}}
+	}
+	for _, tc := range []struct {
+		name string
+		m    v1.MachineSpec
+		want string // "" when it fits
+	}{
+		// 2 CPU, 4 GiB: 2516 - 1024 for add-ons - 1152 = 340 MiB.
+		{"2 CPU, 4 GiB", v1.MachineSpec{CPU: 2, MemoryGiB: 4}, "machine (cpu 2, memoryGiB 4) is too small for a worker pod: its runtime container, which holds the sandboxes, would get 800m CPU and 340 MiB, and needs more than 0 CPU and at least 1024 MiB"},
+		{"a small allocatableMemoryMiB", v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 3199}, "machine (cpu 4, allocatableMemoryMiB 3199) is too small"},
+		{"just enough", v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 3200}, ""},
+		{"no CPU left", v1.MachineSpec{CPU: 1, MemoryGiB: 16}, "would get -200m CPU"},
+	} {
+		s := spec()
+		err := sizeWorker(s, tc.m)
+		if tc.want == "" {
+			if err != nil || s.Containers[0].Resources.Limits.Memory().Value()>>20 != 1024 {
+				t.Errorf("%s: %v, runtime %v", tc.name, err, s.Containers[0].Resources.Limits)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// The pods an EKS node may hold, by its vCPUs: the largest of the m, c and
+// r families of generations 5 to 9 in nodeadm's instance-info.jsonl, so
+// every type of a size is covered (m8i.xlarge 118, m8i.8xlarge 492,
+// m7i.4xlarge 234 below 394, m9g.24xlarge 1514 at 96 vCPUs).
+func TestEKSMaxPods(t *testing.T) {
+	for cpu, want := range map[int32]int64{1: 78, 2: 78, 3: 118, 4: 118, 8: 158, 12: 394, 16: 394, 24: 492, 32: 492, 48: 1010, 64: 1010, 72: 1514, 96: 1514, 128: 1514, 192: 1514} {
+		if got := eksMaxPods(cpu); got != want {
+			t.Errorf("eksMaxPods(%d) = %d, want %d", cpu, got, want)
+		}
+	}
+	// The live node: 4 vCPUs, 118 pods, 1553 MiB of kubelet reserve.
+	if got := 11*eksMaxPods(4) + 255; got != 1553 {
+		t.Errorf("the reserve for 4 vCPUs is %d MiB, want 1553 (live run m2e-1206a)", got)
 	}
 }
 
