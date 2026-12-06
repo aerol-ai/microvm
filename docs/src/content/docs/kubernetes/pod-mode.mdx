@@ -303,6 +303,7 @@ AerolVM does this for you. A sandbox pod is named `<sandbox-id>-0` (or `sb-h-<ha
 - **Parked pods from an earlier release** are removed after the upgrade, and the pool parks new ones with the new names.
 - To keep every group one sandbox's own, pod mode refuses the sandbox IDs `sb` and `sb-h`, and IDs that start with `sb-h-`. AerolVM never makes such IDs itself.
 - Each pod now has policy state of its own on EKS. So a create that makes a new pod may take a little longer there. A create from the warm pool makes no pod and is not slower.
+- To check this on your own cluster, run [`aerolvm k8s verify`](/kubernetes/security/#check-a-live-install) while at least two workers run a sandbox. Its line "a sandbox reaches its own worker's egress gateway and no other worker's" fails if a sandbox can connect to another worker's gateway or get a DNS reply from it. It says "not proven" when no other worker runs a sandbox, or when a port refuses at once (some networks refuse blocked traffic instead of dropping it).
 
 **An extra wall on EKS Auto Mode.** You can also put sandbox pods on machines whose NodeClass sets `networkPolicy: DefaultDeny`. On those machines, any traffic that no NetworkPolicy allows is blocked, in both directions. The chart's policies still let each sandbox pod reach its gateway, and let its worker reach it. Make a NodeClass and a NodePool for sandbox machines only:
 

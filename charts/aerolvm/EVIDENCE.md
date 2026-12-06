@@ -719,6 +719,21 @@ gateway's ports, which sandbox pods reach by design. Whether the network
 plugin enforces NetworkPolicy at all is what the probe proves: with a
 plugin that ignores it, the probe reaches the Kubernetes API and fails.
 
+In cluster mode, one more probe sandbox checks the gateway walls on the
+network, not only in the policy objects. Its own worker's gateway must
+answer it, and no other worker's gateway may answer it on any of its
+ports (the proxy, and DNS over UDP and TCP). The rule fails when the probe
+makes a connection or gets a DNS reply. A port counts as closed only when
+the try times out. A try refused at once proves neither: the refusal may
+come from the other worker's pod, or from a network plugin that rejects
+blocked packets instead of dropping them, so it reports "not proven". The
+check proves something only for a worker that runs a sandbox pod, which
+its gateway policy selects, before and after the probe. Otherwise, or
+when the probe could not run, it reports "not proven" as a skip, never a
+pass: run verify again while other workers run sandboxes. It tries at most
+nine workers, those whose AerolNodes report the most sandboxes, and reads
+only those workers' sandbox pods.
+
 <!-- verify-rules:start -->
 - AerolVM pods found
 - images signed by the AerolVM release workflow
@@ -736,6 +751,7 @@ plugin that ignores it, the probe reaches the Kubernetes API and fails.
 - in pod mode, the worker's Kubernetes rights stop at pods in the sandbox namespace
 - in pod mode, a NetworkPolicy limits what each sandbox pod reaches and who reaches it
 - in pod mode, each worker's sandbox pods may reach only that worker's egress gateway
+- in pod mode, a sandbox reaches its own worker's egress gateway and no other worker's
 - in pod mode, the sandbox RuntimeClasses exist and an admission policy requires one
 - a NetworkPolicy limits who reaches the worker pods
 - a NetworkPolicy limits who reaches the servers
