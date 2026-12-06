@@ -329,7 +329,7 @@ proof_review() {
 
   # ---- R6: a removed pool; the EKS cap ----
   say "== R6: a removed pool (eks-managed)"
-  $kc patch aerolcluster aerolvm --type=json -p '[{"op":"add","path":"/spec/workerPools/-","value":{"name":"eks","runtimes":["runc"],"machine":{"cpu":2,"memoryGiB":4},"minWorkers":1,"maxWorkers":1,"provisioner":"eks-managed","decommission":{"drainWindow":"20m","deadline":"45m"}}}]' 2>&1 | head -c 200 | sed 's/^/FCK   patch: /'
+  $kc patch aerolcluster aerolvm --type=json -p '[{"op":"add","path":"/spec/workerPools/-","value":{"name":"eks","runtimes":["runc"],"machine":{"cpu":2,"memoryGiB":8},"minWorkers":1,"maxWorkers":1,"provisioner":"eks-managed","decommission":{"drainWindow":"20m","deadline":"45m"}}}]' 2>&1 | head -c 200 | sed 's/^/FCK   patch: /'
   for i in $(seq 1 72); do
     nodes worker eks | grep -q '/Serving$' && break
     sleep 5

@@ -227,7 +227,10 @@ If your pools leave `allocatableMemoryMiB` empty, **new workers are smaller than
 | 16 CPUs, 64 GiB | 59269 MiB | 54848 MiB | −7.5% |
 | 32 CPUs, 128 GiB | 119562 MiB | 114391 MiB | −4.3% |
 
-To keep about the old size, set `allocatableMemoryMiB` before you upgrade. If your Karpenter takes 4% off (as [Production](/kubernetes/production/#karpenter) used to say), use the "Karpenter at 4%" column of the machine table above. On an `m7i.4xlarge` that is 59985, and the worker pod gets 58961 MiB instead of 59269.
+Before you upgrade:
+
+- **Move a pool on 4 GiB machines (such as 2 CPUs and 4 GiB) to machines with 8 GiB or more.** From v0.7.8 such a pool cannot add or replace a worker: each new worker fails (its `AerolNode` goes `Failed` and tries again every minute) while the rest of the cluster keeps working. Setting `allocatableMemoryMiB` does not save it in most setups. Change the pool's machine type and `machine` first, then upgrade.
+- **To keep about the old worker size, set `allocatableMemoryMiB` in the values of the upgrade to v0.7.8 itself**, not in an earlier `helm upgrade` while still on v0.7.7. An older CRD does not have the field: Helm 3 drops it without a word, and Helm 4 refuses that upgrade. If your Karpenter takes 4% off (as [Production](/kubernetes/production/#karpenter) used to say), use the "Karpenter at 4%" column of the machine table above. On an `m7i.4xlarge` that is 59985, and the worker pod gets 58961 MiB instead of 59269.
 
 ## Check what each pool offers
 

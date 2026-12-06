@@ -62,7 +62,7 @@ for a in "$@"; do
   fi
   prev="$a"
 done
-case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) cat "$STUB_CHART_CRDS" ;; esac`,
+case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [ -z "${STUB_FAIL_CRDS:-}" ] || exit 1; cat "$STUB_CHART_CRDS" ;; esac`,
 	"aerolvm": `log "aerolvm $*"
 case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
