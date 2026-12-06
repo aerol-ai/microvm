@@ -650,8 +650,13 @@ func TestOptionsValidate(t *testing.T) {
 		{name: "ephemeral not remote", opts: Options{Sandbox: "x", Ephemeral: true, Remote: true}, param: "ephemeral"},
 		{name: "negative cap", opts: Options{MaxCreates: -1}, param: "max_creates"},
 		{name: "negative output", opts: Options{MaxOutputBytes: -1}, param: "max_output_bytes"},
-		{name: "negative idle", opts: Options{StopIfIdle: -time.Second}, param: "stop_if_idle"},
-		{name: "idle too long", opts: Options{DestroyIfIdle: 31 * 24 * time.Hour}, param: "destroy_if_idle"},
+		{name: "negative idle", opts: Options{StopIfIdle: new(-time.Second)}, param: "stop_if_idle"},
+		{name: "idle too long", opts: Options{DestroyIfIdle: new(31 * 24 * time.Hour)}, param: "destroy_if_idle"},
+		{name: "idle stop off", opts: Options{StopIfIdle: new(time.Duration(0))}},
+		{name: "a role", opts: Options{RoleTag: " confidential ", AWSRoleARN: " arn:aws:iam::000000000000:role/test "}},
+		{name: "a role tag alone", opts: Options{RoleTag: "confidential"}, param: "role_tag"},
+		{name: "an AWS role alone", opts: Options{AWSRoleARN: "arn:aws:iam::000000000000:role/test"}, param: "aws_role_arn"},
+		{name: "a role on the remote endpoint", opts: Options{Sandbox: "x", Remote: true, RoleTag: "confidential", AWSRoleARN: "arn:aws:iam::000000000000:role/test"}, param: "role_tag"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -681,18 +686,33 @@ func TestOptionsValidate(t *testing.T) {
 	}
 }
 
+// TestLifecycleOptions: the defaults, Keep, and timers the user set, zero
+// (off) included. With stops not allowed only the default idle stop goes:
+// a stop the user set is sent as set.
 func TestLifecycleOptions(t *testing.T) {
-	keep := (&Options{Keep: true}).lifecycle(0)
-	if keep != nil {
-		t.Fatalf("keep = %+v", keep)
-	}
-	keepWithDestroy := (&Options{Keep: true}).lifecycle(time.Hour)
-	if keepWithDestroy.StopIfIdleFor != 0 || keepWithDestroy.DestroyIfIdleFor != time.Hour {
-		t.Fatalf("keep + destroy = %+v", keepWithDestroy)
-	}
-	custom := (&Options{StopIfIdle: time.Minute, DestroyIfIdle: 2 * time.Hour}).lifecycle(0)
-	if custom.StopIfIdleFor != time.Minute || custom.DestroyIfIdleFor != 2*time.Hour {
-		t.Fatalf("custom = %+v", custom)
+	d := func(v time.Duration) *time.Duration { return &v }
+	for _, tc := range []struct {
+		name        string
+		opts        Options
+		destroy     time.Duration // the tool call's override
+		stopAllowed bool
+		want        *models.Lifecycle
+	}{
+		{"defaults", Options{}, 0, true, &models.Lifecycle{StopIfIdleFor: DefaultStopIfIdle, DestroyIfIdleFor: DefaultDestroyIfIdle}},
+		{"defaults, no stop", Options{}, 0, false, &models.Lifecycle{DestroyIfIdleFor: DefaultDestroyIfIdle}},
+		{"keep", Options{Keep: true}, 0, true, nil},
+		{"keep + destroy", Options{Keep: true}, time.Hour, true, &models.Lifecycle{DestroyIfIdleFor: time.Hour}},
+		{"keep + a stop set", Options{Keep: true, StopIfIdle: d(10 * time.Minute)}, 0, true, &models.Lifecycle{StopIfIdleFor: 10 * time.Minute}},
+		{"custom", Options{StopIfIdle: d(time.Minute), DestroyIfIdle: d(2 * time.Hour)}, 0, true, &models.Lifecycle{StopIfIdleFor: time.Minute, DestroyIfIdleFor: 2 * time.Hour}},
+		{"a stop set, no stop allowed", Options{StopIfIdle: d(time.Minute)}, 0, false, &models.Lifecycle{StopIfIdleFor: time.Minute, DestroyIfIdleFor: DefaultDestroyIfIdle}},
+		{"stop off", Options{StopIfIdle: d(0)}, 0, true, &models.Lifecycle{DestroyIfIdleFor: DefaultDestroyIfIdle}},
+		{"both off", Options{StopIfIdle: d(0), DestroyIfIdle: d(0)}, 0, true, nil},
+		{"override, no stop", Options{}, 3 * time.Hour, false, &models.Lifecycle{DestroyIfIdleFor: 3 * time.Hour}},
+	} {
+		got := (&tc.opts).lifecycle(tc.destroy, tc.stopAllowed)
+		if (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%s: lifecycle = %+v, want %+v", tc.name, got, tc.want)
+		}
 	}
 }
 
