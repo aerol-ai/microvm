@@ -149,7 +149,10 @@ lists that kind; any other word is a sandbox, as always, so
 kind is reached with "aerolvm get sb <name>".
 
 Nodes show STATUS like kubectl: Ready or NotReady, plus SchedulingDisabled
-when cordoned and Leader for the Raft leader. Listing nodes needs an admin.
+when cordoned and Leader for the Raft leader. -o wide adds what each node
+offers: PRIVILEGE (single, split or pod), BACKEND (kvm or nitro, for
+Firecracker) and RUNTIMES; "-" from a node too old to say. Listing nodes
+needs an admin.
 
 Runtimes are the values "aerolvm create --runtime" takes: what each one
 isolates with, what it can do, and AVAILABLE when a node offers it now.

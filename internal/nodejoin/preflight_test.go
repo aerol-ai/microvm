@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // One table-driven test per §4.3 check, each over a fake file system or
@@ -87,8 +88,10 @@ func TestFirecrackerDeviceChecks(t *testing.T) {
 		want     []string // each check's name and status
 	}{
 		{"Firecracker off", map[string]string{}, nitro, []string{"kvm ok"}},
-		{"KVM by default", map[string]string{"SB_ENABLE_FIRECRACKER": "true"}, nitro, []string{"kvm fail"}},
-		{"KVM asked for", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": "kvm"}, nitro, []string{"kvm fail"}},
+		// With Firecracker on KVM, the nested virtualization check says why
+		// /dev/kvm is missing; it never fails on its own.
+		{"KVM by default", map[string]string{"SB_ENABLE_FIRECRACKER": "true"}, nitro, []string{"kvm fail", "nested virt warn"}},
+		{"KVM asked for", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": "kvm"}, nitro, []string{"kvm fail", "nested virt warn"}},
 		{"a Nitro machine", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": " Nitro "}, nitro,
 			[]string{"nitro enclaves ok", "nitro memory pool ok", "nitro kernel ok"}},
 		{"Nitro asked for, no Nitro device", map[string]string{"SB_ENABLE_FIRECRACKER": "true", "SB_FIRECRACKER_BACKEND": "nitro"}, none,
@@ -327,6 +330,36 @@ func TestReportPrint(t *testing.T) {
 	if err := json.Unmarshal(b.Bytes(), &got); err != nil || got.OK || len(got.Checks) != 3 {
 		t.Fatalf("json = %s %v", b.String(), err)
 	}
+	if strings.Contains(b.String(), "offers") {
+		t.Fatalf("a report with no settings read printed offers: %s", b.String())
+	}
+
+	// With the node's settings read: what it will offer, last, and what its
+	// settings list but switch off, with why.
+	r.offer(config.Config{HostSupportedRuntimes: []string{"docker", "wasm"}, EnableFirecracker: true})
+	b.Reset()
+	r.Print(&b)
+	out = b.String()
+	if !strings.HasSuffix(out, "not offered: wasm (SB_ENABLE_WASM is off)\noffers: docker, firecracker (once every failed check above passes)\n") {
+		t.Fatalf("printed:\n%s", out)
+	}
+	b.Reset()
+	r.PrintJSON(&b)
+	var withOffers struct {
+		Offers     []string     `json:"offers"`
+		NotOffered []RuntimeOff `json:"not_offered"`
+	}
+	if err := json.Unmarshal(b.Bytes(), &withOffers); err != nil || strings.Join(withOffers.Offers, ",") != "docker,firecracker" ||
+		len(withOffers.NotOffered) != 1 || withOffers.NotOffered[0].Runtime != "wasm" || withOffers.NotOffered[0].Why != "SB_ENABLE_WASM is off" {
+		t.Fatalf("json = %s %v", b.String(), err)
+	}
+	ok := Report{Checks: []Check{{Name: "disk", Status: StatusOK}}}
+	ok.offer(config.Config{})
+	b.Reset()
+	ok.Print(&b)
+	if !strings.HasSuffix(b.String(), "\noffers: docker\n") || strings.Contains(b.String(), "not offered") {
+		t.Fatalf("printed:\n%s", b.String())
+	}
 }
 
 func TestDialBackListeners(t *testing.T) {
@@ -422,6 +455,18 @@ func TestPreflighterRun(t *testing.T) {
 	if err != nil || !r.OK() || len(r.Checks) != 4 {
 		t.Fatalf("local preflight = %+v %v", r, err)
 	}
+	// Its env files switch nothing on: docker alone.
+	if strings.Join(r.Offers, ",") != "docker" || r.NotOffered != nil {
+		t.Fatalf("offers = %v, not offered %v", r.Offers, r.NotOffered)
+	}
+	// cluster.env sits on sandboxd.env as systemd loads them, and a gVisor
+	// default runtime offers gVisor with no list: what the daemon would say.
+	mustWrite(t, p.ClusterEnv, "SB_CONTAINER_RUNTIME=gvisor\nSB_HOST_RUNTIMES=docker,isolate\nSB_ENABLE_WASM=true\n")
+	if r, err = pf.Run(ctx, PreflightOptions{}); err != nil || strings.Join(r.Offers, ",") != "docker,gvisor,wasm" ||
+		len(r.NotOffered) != 1 || r.NotOffered[0].Runtime != "isolate" {
+		t.Fatalf("offers = %v, not offered %v, %v", r.Offers, r.NotOffered, err)
+	}
+	mustWrite(t, p.ClusterEnv, "")
 	// With --join: the local checks for the token's role, then the remote ones.
 	r, err = pf.Run(ctx, PreflightOptions{JoinURL: f.url, Token: f.token(cluster.JoinRoleWorker), NodeID: "node-a"})
 	if err != nil || !r.OK() {

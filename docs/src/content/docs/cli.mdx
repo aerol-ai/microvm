@@ -332,7 +332,7 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 
 | To do this | Run |
 |---|---|
-| More columns: CPU, memory, zone, address | `aerolvm get nodes -o wide` |
+| More columns: CPU, memory, zone, address, privilege mode, Firecracker backend, runtimes | `aerolvm get nodes -o wide` |
 | One node in detail | `aerolvm describe node wrk-1` |
 | CPU and memory each node has handed out | `aerolvm top nodes` |
 | The leader, the members and the cluster version | `aerolvm cluster-info` |

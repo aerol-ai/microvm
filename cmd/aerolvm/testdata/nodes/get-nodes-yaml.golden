@@ -13,7 +13,12 @@ nodes:
     - alive: false
       api_url: https://wkr-2:21212
       capacity:
+        confidential_guests: true
         host_cpu_cores: 8
+        privilege_mode: split
+        supported_runtimes:
+            - docker
+            - firecracker-nitro
       capacity_stale: true
       fsm_ops_version: 10
       node_id: wkr-2

@@ -304,6 +304,14 @@ type Snapshot struct {
 	// and canary nodes compare engines like-for-like. Deliberately NOT a
 	// placement attribute — see plans/containerd-engine.md §2 D18.
 	ContainerEngine string `json:"container_engine,omitempty"`
+	// PrivilegeMode is how much this node's sandboxd may do on its machine:
+	// "single" (root), "split" (no rights; a root helper does the root
+	// work) or "pod" (pod mode: no rights, each sandbox a Kubernetes pod).
+	// For the operator only (`aerolvm get nodes`, plan §11), like
+	// ContainerEngine, and NOT a placement attribute: workers of both modes
+	// serve side by side while a pool switches. A peer on an older build
+	// omits it, which the CLI shows as "-". At most 26 bytes a heartbeat.
+	PrivilegeMode string `json:"privilege_mode,omitempty"`
 	// SlotPools reports this host's bounded per-sandbox slot pools (slots.go)
 	// and how many slots each has free. Placement skips a peer whose pool for
 	// the request's runtime has no free slot once its in-flight reservations
@@ -433,6 +441,9 @@ type HostInfo struct {
 	// SealedEnv is false. Static; reported in Snapshot only with
 	// ConfidentialGuests and SealedEnv.
 	ConfidentialEnvKey string
+	// PrivilegeMode is this node's privilege mode (single, split or pod).
+	// Static; reported in Snapshot for the operator, never used to admit.
+	PrivilegeMode string
 }
 
 // ConfidentialKMSFingerprint is the fingerprint of the KMS settings a
@@ -1098,6 +1109,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		SealedEnv:                 a.host.ConfidentialGuests && a.host.SealedEnv,
 		ConfidentialKMS:           a.confidentialKMS(),
 		ConfidentialEnvKey:        a.confidentialEnvKey(),
+		PrivilegeMode:             a.host.PrivilegeMode,
 		ActualRSSMB:               actualRSS,
 		EffectiveMemoryFreeMB:     effectiveFree,
 		RSSWatermarkMB:            a.rssWatermarkMB(),

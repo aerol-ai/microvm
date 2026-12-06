@@ -2592,6 +2592,9 @@ func LoadForKeyTool() (Config, error) {
 func load(keyTool bool) (Config, error) {
 	exe, _ := os.Executable()
 	defaultToolboxPath := filepath.Join(filepath.Dir(exe), "toolboxd")
+	// The settings that decide which runtimes this node advertises, read the
+	// one way the preflight reads them too (AdvertisedRuntimes).
+	offer := RuntimeOfferFromEnv(os.Getenv)
 
 	cfg := Config{
 		EnterpriseMode:                    getEnvBool("SB_ENTERPRISE_MODE", false),
@@ -2619,7 +2622,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
-		Runtime:                           getEnv("SB_CONTAINER_RUNTIME", models.RuntimeDocker),
+		Runtime:                           offer.Runtime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),
 		RootdSocket:                       getEnv("SB_ROOTD_SOCKET", DefaultRootdSocket),
 		RootdWasmSocketDir:                getEnv("SB_ROOTD_WASM_SOCKET_DIR", "/run/aerolvm-rootd/wasm"),
@@ -2774,7 +2777,7 @@ func load(keyTool bool) (Config, error) {
 		DiskFloorPath:             strings.TrimSpace(os.Getenv("SB_DISK_FLOOR_PATH")),
 		HostGPUCount:              getEnvInt("SB_HOST_GPU_COUNT", 0),
 		HostGPUVendor:             strings.ToLower(strings.TrimSpace(os.Getenv("SB_HOST_GPU_VENDOR"))),
-		HostSupportedRuntimes:     splitAndTrim(os.Getenv("SB_HOST_RUNTIMES"), ","),
+		HostSupportedRuntimes:     offer.HostSupportedRuntimes,
 
 		L4PortRangeStart: getEnvInt("SB_L4_PORT_RANGE_START", 22000),
 		L4PortRangeEnd:   getEnvInt("SB_L4_PORT_RANGE_END", 23000),
@@ -2782,7 +2785,7 @@ func load(keyTool bool) (Config, error) {
 		L4TLSFallback:    getEnv("SB_L4_TLS_FALLBACK", "127.0.0.1:8443"),
 
 		EnableCluster:                    getEnvBool("SB_ENABLE_CLUSTER", false),
-		NodeRole:                         os.Getenv("SB_NODE_ROLE"),
+		NodeRole:                         offer.NodeRole,
 		NodeID:                           strings.TrimSpace(os.Getenv("SB_NODE_ID")),
 		NodeName:                         strings.TrimSpace(os.Getenv("SB_NODE_NAME")),
 		RaftBindAddr:                     getEnv("SB_RAFT_BIND_ADDR", "0.0.0.0:7000"),
@@ -2939,8 +2942,8 @@ func load(keyTool bool) (Config, error) {
 		FleetControlPlaneContractRefresh: getEnvDuration("SB_FLEET_CONTRACT_REFRESH", 5*time.Minute),
 		FleetLiveSampleInterval:          getEnvDuration("SB_FLEET_LIVE_SAMPLE_INTERVAL", 0),
 
-		EnableFirecracker:         getEnvBool("SB_ENABLE_FIRECRACKER", false),
-		EnableWasm:                getEnvBool("SB_ENABLE_WASM", false),
+		EnableFirecracker:         offer.EnableFirecracker,
+		EnableWasm:                offer.EnableWasm,
 		WasmRunDir:                getEnv("SB_WASM_RUN_DIR", "/run/sandboxd/wasm"),
 		WasmModulesDir:            getEnv("SB_WASM_MODULES_DIR", "/var/lib/sandboxd/wasm/modules"),
 		WasmCacheDir:              getEnv("SB_WASM_CACHE_DIR", ""),
@@ -2988,7 +2991,7 @@ func load(keyTool bool) (Config, error) {
 		WasmResidentHostEnabled:      getEnvBool("SB_WASM_RESIDENT_HOST_ENABLED", true),
 		WasmResidentHostMaxInstances: getEnvInt("SB_WASM_RESIDENT_HOST_MAX_INSTANCES", 32),
 		WasmResidentHostIdleTTL:      getEnvDuration("SB_WASM_RESIDENT_HOST_IDLE_TTL", 5*time.Minute),
-		EnableIsolate:                getEnvBool("SB_ENABLE_ISOLATE", false),
+		EnableIsolate:                offer.EnableIsolate,
 		IsolateWorkerdPath:           getEnv("SB_ISOLATE_WORKERD_PATH", "/usr/local/bin/workerd"),
 		IsolateRunDir:                getEnv("SB_ISOLATE_RUN_DIR", "/run/sandboxd/isolate"),
 		IsolateGroupGranularity:      strings.ToLower(strings.TrimSpace(getEnv("SB_ISOLATE_GROUP_GRANULARITY", IsolateGroupPerTenant))),
@@ -3041,7 +3044,7 @@ func load(keyTool bool) (Config, error) {
 
 		FirecrackerOverlayEnabled:                getEnvBool("SB_FIRECRACKER_OVERLAY_ENABLED", true),
 		FirecrackerNestedVirt:                    getEnvBool("SB_FIRECRACKER_NESTED_VIRT", false),
-		FirecrackerBackend:                       strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_BACKEND", FirecrackerBackendKVM))),
+		FirecrackerBackend:                       offer.FirecrackerBackend,
 		FirecrackerNitroMode:                     strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_MODE", FirecrackerNitroModeDirect))),
 		FirecrackerNitroEIF:                      getEnv("SB_FIRECRACKER_NITRO_EIF", "/var/lib/sandboxd/firecracker/nitro-guest.eif"),
 		FirecrackerNitroParkedPoolRefillInterval: getEnvDuration("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", 5*time.Second),
@@ -4310,8 +4313,13 @@ func (c Config) DockerReadySocketDir() string {
 // checks in Load are unreachable dead code.
 const envClearSentinel = "__CLEAR__"
 
-func getEnv(key, fallback string) string {
-	value := strings.TrimSpace(os.Getenv(key))
+func getEnv(key, fallback string) string { return envString(os.Getenv, key, fallback) }
+
+// envString is getEnv over any source of settings: the preflight reads env
+// files with it (RuntimeOfferFromEnv), so a value means there what it means
+// to Load.
+func envString(get func(string) string, key, fallback string) string {
+	value := strings.TrimSpace(get(key))
 	if value == "" {
 		return fallback
 	}
@@ -4461,8 +4469,11 @@ func getEnvInt64(key string, fallback int64) int64 {
 	return parsed
 }
 
-func getEnvBool(key string, fallback bool) bool {
-	value := strings.TrimSpace(os.Getenv(key))
+func getEnvBool(key string, fallback bool) bool { return envBool(os.Getenv, key, fallback) }
+
+// envBool is getEnvBool over any source of settings, as envString is.
+func envBool(get func(string) string, key string, fallback bool) bool {
+	value := strings.TrimSpace(get(key))
 	if value == "" {
 		return fallback
 	}

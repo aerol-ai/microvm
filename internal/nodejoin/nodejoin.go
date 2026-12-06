@@ -59,6 +59,10 @@ type Paths struct {
 	// BridgeNF is br_netfilter's sysctl: present only with the module
 	// loaded (the pod preflight).
 	BridgeNF string
+	// CPUInfo is the kernel's CPU list, whose flags say whether this machine
+	// is itself a VM (the nested virtualization check). Any container can
+	// read it, the unprivileged preflight's included.
+	CPUInfo string
 }
 
 // DefaultPaths are a node's real paths.
@@ -79,6 +83,7 @@ func DefaultPaths() Paths {
 		NitroSysfs:   "/sys/class/misc/nitro_enclaves",
 		OSRelease:    "/proc/sys/kernel/osrelease",
 		BridgeNF:     "/proc/sys/net/bridge/bridge-nf-call-iptables",
+		CPUInfo:      "/proc/cpuinfo",
 	}
 }
 

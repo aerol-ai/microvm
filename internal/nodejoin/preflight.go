@@ -42,9 +42,33 @@ type Check struct {
 	Fix    string      `json:"fix,omitempty"`
 }
 
-// Report is every check, in order.
+// Report is every check, in order, and what the node will offer.
 type Report struct {
 	Checks []Check `json:"checks"`
+	// Offers is the runtimes this node will advertise once sandboxd runs
+	// with its settings, and NotOffered each runtime those settings list but
+	// switch off (plan §11: an operator asks which options a pool offers,
+	// and why not the others). Both empty when the preflight was given no
+	// settings to read: init and join, and a worker pod from an older chart.
+	Offers     []string     `json:"offers,omitempty"`
+	NotOffered []RuntimeOff `json:"not_offered,omitempty"`
+}
+
+// RuntimeOff is a runtime the node's settings list but switch off.
+type RuntimeOff struct {
+	Runtime string `json:"runtime"`
+	Why     string `json:"why"`
+}
+
+// offer fills Offers and NotOffered through the function the daemon
+// advertises with (config.AdvertisedRuntimes), so the report says what
+// placement and GET /v1/runtimes will see, not a second opinion of it.
+func (r *Report) offer(cfg config.Config) {
+	var off []string
+	r.Offers, off = cfg.AdvertisedRuntimes()
+	for _, name := range off {
+		r.NotOffered = append(r.NotOffered, RuntimeOff{Runtime: name, Why: cfg.RuntimeSwitchedOff(name)})
+	}
 }
 
 // OK reports whether no check failed.
@@ -60,7 +84,10 @@ func (r Report) OK() bool {
 func (r *Report) add(c ...Check) { r.Checks = append(r.Checks, c...) }
 
 // Print writes the report as a table, then one "fix:" line per failure or
-// warning that has one.
+// warning that has one, then what the node offers: "offers:" is the last
+// line. The worker pod prints its one-line failure summary after this, so
+// on a failure that summary stays the log's last line, the one the operator
+// shows on the AerolNode (PrintPodSummary).
 func (r Report) Print(w io.Writer) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "CHECK\tSTATUS\tDETAIL")
@@ -72,6 +99,22 @@ func (r Report) Print(w io.Writer) {
 		if c.Status != StatusOK && c.Fix != "" {
 			fmt.Fprintf(w, "%s %s: %s\n", fixPrefix(c.Status), c.Name, c.Fix)
 		}
+	}
+	if len(r.NotOffered) > 0 {
+		parts := make([]string, len(r.NotOffered))
+		for i, o := range r.NotOffered {
+			parts[i] = o.Runtime + " (" + o.Why + ")"
+		}
+		fmt.Fprintln(w, "not offered: "+strings.Join(parts, ", "))
+	}
+	if len(r.Offers) > 0 {
+		line := "offers: " + strings.Join(r.Offers, ", ")
+		if !r.OK() {
+			// sandboxd never starts past a failed check, so until then the
+			// node offers nothing at all.
+			line += " (once every failed check above passes)"
+		}
+		fmt.Fprintln(w, line)
 	}
 }
 
@@ -87,9 +130,11 @@ func (r Report) PrintJSON(w io.Writer) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(struct {
-		OK     bool    `json:"ok"`
-		Checks []Check `json:"checks"`
-	}{r.OK(), r.Checks})
+		OK         bool         `json:"ok"`
+		Checks     []Check      `json:"checks"`
+		Offers     []string     `json:"offers,omitempty"`
+		NotOffered []RuntimeOff `json:"not_offered,omitempty"`
+	}{r.OK(), r.Checks, r.Offers, r.NotOffered})
 }
 
 // Limits of the checks.
@@ -231,7 +276,11 @@ func firecrackerDeviceChecks(p Paths, env nodeEnv) []Check {
 	if env.firecracker() && env.firecrackerBackend() == config.FirecrackerBackendNitro {
 		return []Check{checkNitroDevice(p), checkNitroPool(p), checkNitroKernel(p)}
 	}
-	return []Check{checkKVM(p, env.firecracker())}
+	kvm := checkKVM(p, env.firecracker())
+	if !env.firecracker() {
+		return []Check{kvm}
+	}
+	return []Check{kvm, checkNestedVirt(p, kvm.Status == StatusOK)}
 }
 
 // dialBackListeners opens a listener on each port so the join server can
@@ -445,6 +494,10 @@ func (pf *Preflighter) Run(ctx context.Context, o PreflightOptions) (Report, err
 		minFree = DefaultMinFreeBytes
 	}
 	var r Report
+	// What the node's env files say it will offer, as they say it now: a
+	// join that sets SB_NODE_ROLE later can still change the WASM and
+	// isolate lines.
+	r.offer(config.RuntimeOfferFromEnv(env.get))
 	if o.JoinURL == "" {
 		r.add(localChecks(pf.Host, pf.Paths, env, rolePorts(portsRole, true), minFree)...)
 		return r, nil
