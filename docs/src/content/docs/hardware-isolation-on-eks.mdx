@@ -375,7 +375,7 @@ AWS Nitro Sandboxes run on M5 to M9, C5 to C9 and R5 to R9 machines, and more. A
 The machines need three things at launch:
 
 - **Nitro Enclaves on.** In a Karpenter `EC2NodeClass`, set `enclaveOptions: { enabled: true }`. In a managed node group, set `EnclaveOptions` to enabled in its launch template. It cannot be turned on after launch.
-- **The first-boot script as user data:** [`nitro-node.sh`](https://github.com/aerol-ai/microvm/blob/main/packaging/eks/nitro-node.sh) from the AerolVM repository. Put your pool size, such as `6G@0`, in place of `__AEROLVM_NITRO_MEMPOOL__`. The script loads `br_netfilter` and makes sure the kernel is Amazon Linux 2023 6.18.51-120.162 or later. Then it sets the memory pool on the kernel command line and reboots once. The kubelet starts after the reboot, so the node joins with the pool in place. Use the Amazon Linux 2023 node image (`al2023@latest` in Karpenter).
+- **The first-boot script as user data:** [`nitro-node.sh`](https://github.com/aerol-ai/microvm/blob/main/packaging/eks/nitro-node.sh) from the AerolVM repository. Put your pool size, such as `6G@0`, in place of `__AEROLVM_NITRO_MEMPOOL__`. The script loads `br_netfilter` and makes sure the kernel is Amazon Linux 2023 6.18.51-120.162 or later. Then it sets the memory pool on the kernel command line and reboots once. The kubelet starts after the reboot, so the node joins with the pool in place. If you edit the script, keep it plain ASCII: cloud-init skips a script part that has any other character, and the machine joins with no pool. Use the Amazon Linux 2023 node image (`al2023@latest` in Karpenter).
 - **A label and a taint,** so only the Nitro worker pool lands there.
 
 ```yaml title="karpenter-nitro.yaml"
@@ -468,7 +468,7 @@ Each Nitro worker checks its machine before it starts. If something is missing, 
 | Check | What it means | Fix |
 |---|---|---|
 | `nitro enclaves` | The machine was launched without Nitro Enclaves. | Turn on `enclaveOptions` (or the launch template's `EnclaveOptions`) and replace the machine. |
-| `nitro memory pool` | No memory is set aside for Nitro VMs. | Use `nitro-node.sh` as user data, with a pool size in it, and replace the machine. |
+| `nitro memory pool` | No memory is set aside for Nitro VMs. | Use `nitro-node.sh` as user data, with a pool size in it, and replace the machine. Its `aerolvm-nitro:` lines in the machine's console output (`aws ec2 get-console-output`) say what it did, and on the next boot whether the kernel came up with the pool. |
 | `nitro kernel` | The kernel has no Nitro Sandboxes driver. | Use the Amazon Linux 2023 node image with kernel 6.18.51-120.162 or later. |
 
 The script writes its own lines, starting `aerolvm-nitro:`, to the machine's serial console. Read them with `aws ec2 get-console-output --instance-id <id>`.
