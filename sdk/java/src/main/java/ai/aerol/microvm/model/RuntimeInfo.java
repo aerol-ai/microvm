@@ -27,4 +27,9 @@ public class RuntimeInfo {
      * for everyone else it is {@code null}. Node names are never sent.
      */
     public Integer nodes;
+    /**
+     * The free room on the nodes that offer it, one entry per node pool.
+     * Fleet admins only, like {@code nodes}; {@code null} for everyone else.
+     */
+    public java.util.List<RuntimeFree> free;
 }

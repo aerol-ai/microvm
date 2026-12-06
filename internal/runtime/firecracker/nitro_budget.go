@@ -384,6 +384,38 @@ func (b *nitroBudget) slotPool() capacity.SlotPool {
 	}
 }
 
+// memoryFree is the pool memory no running VM holds, for the capacity
+// report (capacity.Snapshot.NitroMemoryFreeMB): the pool, less the running
+// VMs' shares and the memory the PCIe slots took to grow. Parked VMs count
+// as free, as in slotPool. false when the device reports no pool (the
+// limit is then not checked here either). It loads the device's limits if
+// no VM has yet: one sysfs read, once.
+func (b *nitroBudget) memoryFree() (int, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loadLocked()
+	if b.poolMiB <= 0 {
+		return 0, false
+	}
+	used := 0
+	for _, h := range b.held {
+		if !h.parked {
+			used += h.memMiB
+		}
+	}
+	return max(b.poolMiB-used-slotStepsMiB(b.readSlots()), 0), true
+}
+
+// NitroMemoryFree is the driver's free Nitro pool memory, in MiB, for the
+// service's capacity report; false on a KVM node or when the device
+// reports no pool.
+func (d *Driver) NitroMemoryFree() (int, bool) {
+	if !d.nitro() || d.budget == nil {
+		return 0, false
+	}
+	return d.budget.memoryFree()
+}
+
 // nitroNeed is the pool memory one of this node's VMs takes: the root
 // disk, the network and vsock, and an overlay disk when it has one.
 func (d *Driver) nitroNeed(memMiB int, overlay bool) int {

@@ -74,10 +74,11 @@ func (h *handlers) capacity(w http.ResponseWriter, r *http.Request) {
 // what it can do (models.RuntimeTable), and whether this deployment offers it
 // now. It reads only capacity this node already holds (Service.RuntimeOffers)
 // and writes nothing, so a retry is free. Everyone sees names, features and
-// availability; only fleet admins see how many nodes offer each runtime,
-// under the same rule capacity applies to pool details above. Node names
-// never appear. firecracker-nitro says confidential while some node runs
-// confidential guests.
+// availability; only fleet admins see how many nodes offer each runtime and
+// their free room per node pool, under the same rule capacity applies to
+// pool details above. Node names never appear. firecracker-nitro says
+// confidential while some node runs confidential guests, and a runtime
+// only pod-mode nodes offer shows no snapshots, pause or moves.
 func (h *handlers) listRuntimes(w http.ResponseWriter, r *http.Request) {
 	access, ok := controlplane.AccessFromContext(r.Context())
 	withNodes := ok && access.Can(controlplane.PermFleetAdmin)
