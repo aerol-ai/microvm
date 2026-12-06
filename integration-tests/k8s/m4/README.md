@@ -68,10 +68,14 @@ The proof checks that from the first sandbox it makes, and again from the
 sandbox the failover made again on another worker. Every other worker's
 gateway must not answer at all, on any of its ports: used as a proxy,
 reached straight with no proxy, and DNS over TCP and over UDP. Each must
-time out; any answer, even a refusal, is a `FAIL`. A timeout counts only
+time out before a connection is made. Any answer is a `FAIL`: a refusal,
+or a connection that is made and then says nothing. A check that could
+not run in the sandbox (the API gave an error, or nothing at all) is
+`NOT PROVEN`, never a `FAIL`. A timeout counts only
 while the other worker runs a sandbox of its own, before and after the
 check. The proof finds those by the labels that worker's gateway policy
-selects, whatever the pods are named. With none, the policy has nothing
+selects, whatever the pods are named, and leaves out parked warm-pool
+pods, which are not sandboxes. With none, the policy has nothing
 to select, so the timeout proves nothing, and the line is `NOT PROVEN`,
 not `PASS`. Each line also gives how many of the other worker's sandbox
 pods share the checking pod's name up to its last "-". That is only
@@ -112,8 +116,14 @@ so the 25 minutes planned still cover it.
 Run m4p-1205e cost $1.26. Its proof took 12.4 minutes, its wait for room
 included. The stronger gateway checks add about 1.5 minutes: each check
 that should time out waits up to 8 s, and there are two more from the
-first sandbox and four for each other worker after the failover. So the
-plan and the costs above stand.
+first sandbox and four for each other worker after the failover. At
+worst, a full 10-minute wait for room, the longest proof so far (13.8
+minutes) and these checks come to about 25.3 minutes, just over the 25
+planned. The 25 still holds: that needs every bound hit in one run
+(m4p-1205e's wait for room took 4.5 minutes), the 1.25 times margin
+above covers it (31 minutes), and the spend limit is checked against
+the real time after each step, not the plan. So the plan and the costs
+above stand.
 
 The cost guards:
 
@@ -285,7 +295,10 @@ What is still open, and what the kit now does about it:
   one worker alone: a `PASS` when all of them stayed Serving, or
   `NOT PROVEN` when one was seen not serving. The checks on the cut
   worker stand either way, but then they did not test one cut-off worker
-  next to serving ones.
+  next to serving ones. On EKS the workers of one pool share a name up
+  to the last "-" (`aerolvm-general-...`), so the cut most likely reaches
+  every worker in the pool, and this `NOT PROVEN` may show in every run.
+  That is expected, not a regression.
 
 - **Two workers Serving when the proof starts.** The FAIL of m4p-1205c.
   Both workers were Serving at the install. The proof read them once,

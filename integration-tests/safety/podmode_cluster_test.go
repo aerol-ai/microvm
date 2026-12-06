@@ -1353,14 +1353,33 @@ run() {
   echo "run $1 $2" >> "$OUT/runs"
   echo "run $1" >> "$OUT/calls"
   case "$2" in
-    *"-x http://10.0.0.1:15080"*) echo "code=200" ;;
+    *"-x http://10.0.0.1:15080"*) echo "code=200"; return 0 ;;
+  esac
+  # A probe that did not run: no answer, or the API's error.
+  case "${STUB_NORUN:-}" in
+    none) return 0 ;;
+    error) echo "error: sandbox sb-1 is not running (111122223333)"; return 0 ;;
+    nocurl) case "$2" in *nslookup*) ;; *) echo "sh: curl: not found"; echo "rc=127"; return 0 ;; esac ;;
+  esac
+  local dropped="curl: (28) Connection timed out after 8001 milliseconds"
+  case "$2" in
     *nslookup*)
       if [ -n "${STUB_NO_NSLOOKUP:-}" ]; then echo no-nslookup
       elif [[ " $STUB_OPEN " == *" udp "* ]]; then echo "Server: 10.0.0.2"; echo "** server can't find example.com: REFUSED"; echo "rc=1"
       else echo ";; connection timed out; no servers could be reached"; echo; echo "rc=1"; fi ;;
-    *"telnet://"*) if [[ " $STUB_OPEN " == *" dns "* ]]; then echo "rc=0"; else echo "curl: (28) Connection timed out after 8001 milliseconds"; echo "rc=28"; fi ;;
-    *"--noproxy"*"15080/"*) if [[ " $STUB_OPEN " == *" direct "* ]]; then echo "code=400"; echo "rc=0"; else echo "curl: (28) Connection timed out after 8001 milliseconds"; echo "rc=28"; fi ;;
-    *"-x http://"*) if [[ " $STUB_OPEN " == *" proxylong "* ]]; then printf '%0195d' 0 | tr 0 x; echo 111122223333; echo "rc=56"; elif [[ " $STUB_OPEN " == *" proxy "* ]]; then echo "curl: (56) CONNECT tunnel failed, response 403"; echo "rc=56"; else echo "curl: (28) Connection timed out after 8001 milliseconds"; echo "rc=28"; fi ;;
+    *"telnet://"*)
+      if [[ " $STUB_OPEN " == *" dns "* ]]; then echo "connect=0.000301"; echo "rc=0"
+      elif [[ " $STUB_OPEN " == *" dnsrefused "* ]]; then echo "curl: (7) Failed to connect to 10.0.0.2 port 53 after 1 ms: Could not connect to server"; echo "connect=0.000000"; echo "rc=7"
+      elif [[ " $STUB_OPEN " == *" dnsidle "* ]]; then echo "curl: (28) Time-out"; echo "connect=0.000279"; echo "rc=28"
+      else echo "$dropped"; echo "connect=0.000000"; echo "rc=28"; fi ;;
+    *"--noproxy"*"15080/"*)
+      if [[ " $STUB_OPEN " == *" direct "* ]]; then echo "code=400 connect=0.000250"; echo "rc=0"
+      elif [[ " $STUB_OPEN " == *" directidle "* ]]; then echo "curl: (28) Operation timed out after 12002 milliseconds with 0 bytes received"; echo "code=000 connect=0.000095"; echo "rc=28"
+      else echo "$dropped"; echo "code=000 connect=0.000000"; echo "rc=28"; fi ;;
+    *"-x http://"*)
+      if [[ " $STUB_OPEN " == *" proxylong "* ]]; then printf '%0195d' 0 | tr 0 x; echo 111122223333; echo "code=000 connect=0.000300"; echo "rc=56"
+      elif [[ " $STUB_OPEN " == *" proxy "* ]]; then echo "curl: (56) CONNECT tunnel failed, response 403"; echo "code=000 connect=0.000412"; echo "rc=56"
+      else echo "$dropped"; echo "code=000 connect=0.000000"; echo "rc=28"; fi ;;
     *) echo "unexpected run $2" ;;
   esac
 }
@@ -1406,13 +1425,23 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 		return "PASS " + n[0] + "\nPASS " + n[1] + "\nPASS " + n[2] + "\nPASS " + n[3] + "\n"
 	}
 	const np = "worker w2 did not run a sandbox pod both before and after the check, so its gateway policy selected nothing, and a timeout proves nothing"
+	// The names of the four lines of a probe that did not run: no exit
+	// code to show.
+	namesNR := func(w, ip, ctx string) [4]string {
+		return [4]string{
+			"sandbox sb-1 cannot use worker " + w + "'s gateway as its proxy (" + ip + ":15080; " + ctx + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s proxy port straight, with no proxy (" + ip + ":15080; " + ctx + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over TCP (" + ip + ":53; " + ctx + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over UDP (" + ip + ":53; " + ctx + ")",
+		}
+	}
 	none := counts("w2", "0", "0", "0", "0")
 	notProven := func(n [4]string, why string) string {
 		return "NOT PROVEN " + n[0] + ": " + why + "\nNOT PROVEN " + n[1] + ": " + why + "\nNOT PROVEN " + n[2] + ": " + why + "\nNOT PROVEN " + n[3] + ": " + why + "\n"
 	}
 	for _, c := range []struct {
-		name, id, failed, workers, open, peers, noNslookup, want string
-		runs                                                     int
+		name, id, failed, workers, open, peers, noNslookup, norun, want string
+		runs                                                            int
 	}{
 		{name: "no sandbox made above", failed: "1", workers: two, want: "SKIP " + what + ": no sandbox was made above\nfailed=1\n"},
 		{name: "one worker", id: "sb-1", failed: "1", workers: "w1 us-east-1a 10.0.0.1", want: "SKIP " + what + ": no second worker (above)\nfailed=1\n"},
@@ -1437,14 +1466,14 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 		// took a TCP connection. Both are answers: FAIL.
 		{name: "m4p-1205e: the proxy refuses, DNS over TCP connects", id: "sb-1", failed: "0", workers: two, open: "proxy dns",
 			want: own +
-				"FAIL " + names("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "")[0] + ": curl: (56) CONNECT tunnel failed, response 403 rc=56\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "")[0] + ": curl: (56) CONNECT tunnel failed, response 403 code=000 connect=0.000412 rc=56\n" +
 				"PASS " + shut[1] + "\n" +
-				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "28", "0"}, "")[2] + ": rc=0\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "28", "0"}, "")[2] + ": connect=0.000301 rc=0\n" +
 				"PASS " + shut[3] + "\nfailed=1\n", runs: 5},
 		// An answer is a FAIL even when nothing ran on the other worker.
 		{name: "the proxy refuses, no sandbox pod there", id: "sb-1", failed: "0", workers: two, open: "proxy", peers: "0 0|0 0",
 			want: own +
-				"FAIL " + namesC("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "", none)[0] + ": curl: (56) CONNECT tunnel failed, response 403 rc=56\n" +
+				"FAIL " + namesC("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "", none)[0] + ": curl: (56) CONNECT tunnel failed, response 403 code=000 connect=0.000412 rc=56\n" +
 				"NOT PROVEN " + shutC(none)[1] + ": " + np + "\n" +
 				"NOT PROVEN " + shutC(none)[2] + ": " + np + "\n" +
 				"NOT PROVEN " + shutC(none)[3] + ": " + np + "\nfailed=1\n", runs: 5},
@@ -1456,8 +1485,39 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 				"PASS " + shut[1] + "\nPASS " + shut[2] + "\nPASS " + shut[3] + "\nfailed=1\n", runs: 5},
 		{name: "the proxy port answers straight", id: "sb-1", failed: "0", workers: two, open: "direct",
 			want: own + "PASS " + shut[0] + "\n" +
-				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "0", "28"}, "")[1] + ": code=400 rc=0\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "0", "28"}, "")[1] + ": code=400 connect=0.000250 rc=0\n" +
 				"PASS " + shut[2] + "\nPASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		// Review of #1633: a port that takes the connection and then says
+		// nothing also ends in curl 28, after -m; only a connect that timed
+		// out (connect=0.000000) is a drop. Taken, then idle, is a reach.
+		{name: "DNS over TCP connects, then says nothing", id: "sb-1", failed: "0", workers: two, open: "dnsidle",
+			want: own + "PASS " + shut[0] + "\nPASS " + shut[1] + "\n" +
+				"FAIL " + shut[2] + ": curl: (28) Time-out connect=0.000279 rc=28\n" +
+				"PASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		// A refused connect makes no connection either (connect=0.000000),
+		// but the packets reached the pod and it answered: only exit 28
+		// is a drop.
+		{name: "the DNS port refuses", id: "sb-1", failed: "0", workers: two, open: "dnsrefused",
+			want: own + "PASS " + shut[0] + "\nPASS " + shut[1] + "\n" +
+				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "28", "7"}, "")[2] + ": curl: (7) Failed to connect to 10.0.0.2 port 53 after 1 ms: Could not connect to server connect=0.000000 rc=7\n" +
+				"PASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		{name: "the proxy port connects straight, then says nothing", id: "sb-1", failed: "0", workers: two, open: "directidle",
+			want: own + "PASS " + shut[0] + "\n" +
+				"FAIL " + shut[1] + ": curl: (28) Operation timed out after 12002 milliseconds with 0 bytes received code=000 connect=0.000095 rc=28\n" +
+				"PASS " + shut[2] + "\nPASS " + shut[3] + "\nfailed=1\n", runs: 5},
+		// Review of #1633: an exec that failed printed nothing, and read
+		// as a FAIL, like a leak. It is NOT PROVEN: the check did not run.
+		{name: "no answer from the sandbox", id: "sb-1", failed: "0", workers: two, norun: "none",
+			want: own + notProven(namesNR("w2", "10.0.0.2", both), "the check did not run: no answer from the sandbox") + "failed=0\n", runs: 5},
+		{name: "the API's error", id: "sb-1", failed: "0", workers: two, norun: "error",
+			want: own + notProven(namesNR("w2", "10.0.0.2", both), "the check did not run: error: sandbox sb-1 is not running (<account>)") + "failed=0\n", runs: 5},
+		// A curl probe with an exit code but no connect time: curl did not
+		// run (here, not found), so no connect could be judged.
+		{name: "no curl in the sandbox", id: "sb-1", failed: "0", workers: two, norun: "nocurl",
+			want: own + "NOT PROVEN " + namesNR("w2", "10.0.0.2", both)[0] + ": the check did not run: sh: curl: not found rc=127\n" +
+				"NOT PROVEN " + namesNR("w2", "10.0.0.2", both)[1] + ": the check did not run: sh: curl: not found rc=127\n" +
+				"NOT PROVEN " + namesNR("w2", "10.0.0.2", both)[2] + ": the check did not run: sh: curl: not found rc=127\n" +
+				"PASS " + shut[3] + "\nfailed=0\n", runs: 5},
 		{name: "DNS over UDP answers", id: "sb-1", failed: "0", workers: two, open: "udp",
 			want: own + "PASS " + shut[0] + "\nPASS " + shut[1] + "\nPASS " + shut[2] + "\n" +
 				"FAIL " + names("w2", "10.0.0.2", [3]string{}, "answered")[3] + ": Server: 10.0.0.2 ** server can't find example.com: REFUSED rc=1\nfailed=1\n", runs: 5},
@@ -1470,7 +1530,7 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
 			got := runPodmodeHarness(t, script, "OUT="+out, "STUB_ID="+c.id, "STUB_FAILED="+c.failed,
-				"STUB_WORKERS="+c.workers, "STUB_OPEN="+c.open, "STUB_PEERS="+c.peers, "STUB_NO_NSLOOKUP="+c.noNslookup)
+				"STUB_WORKERS="+c.workers, "STUB_OPEN="+c.open, "STUB_PEERS="+c.peers, "STUB_NO_NSLOOKUP="+c.noNslookup, "STUB_NORUN="+c.norun)
 			if got != c.want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
 			}
@@ -1489,8 +1549,8 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 			}
 			// Straight means no proxy, for each port.
 			runs := readLog(t, filepath.Join(out, "runs"))
-			for _, w := range []string{"--noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code}' http://10.0.0.2:15080/",
-				"--noproxy '*' --connect-timeout 8 -m 12 telnet://10.0.0.2:53 </dev/null", "nslookup example.com 10.0.0.2 2>&1"} {
+			for _, w := range []string{"--noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\\n' http://10.0.0.2:15080/", "-x http://10.0.0.2:15080 -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\\n'",
+				"--noproxy '*' --connect-timeout 8 -m 12 -w 'connect=%{time_connect}\\n' telnet://10.0.0.2:53 </dev/null", "nslookup example.com 10.0.0.2 2>&1"} {
 				if !strings.Contains(runs, w) {
 					t.Errorf("no run with %q:\n%s", w, runs)
 				}

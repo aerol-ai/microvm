@@ -18,8 +18,9 @@ import (
 // sandbox_pods_on reads the pods the other worker's gateway policy
 // selects, by its labels, and counts the running ones by any name, then
 // those with the checking pod's name before the last "-" (evidence only):
-// not being deleted, not Pending. With unique pod names (the product fix)
-// the first count stays real and the second is 0. A read that fails is an
+// not being deleted, not Pending, not a warm-pool pod (review of #1633: a
+// parked pod is no sandbox). With unique pod names (the product fix) the
+// first count stays real and the second is 0. A read that fails is an
 // error, masked before it is cut, never 0; each read is bounded.
 func TestPodmodeClusterSandboxPodsOn(t *testing.T) {
 	needTools(t, "python3")
@@ -36,6 +37,10 @@ k() {
 		}
 		return `{"metadata":{"name":"` + name + `"` + d + `},"status":{"phase":"` + phase + `"}}`
 	}
+	// A parked warm-pool pod: kubepod's LabelWarmPool, "true".
+	parked := func(name string) string {
+		return `{"metadata":{"name":"` + name + `","labels":{"aerolvm.io/warm-pool":"true","app.kubernetes.io/component":"sandbox"}},"status":{"phase":"Running"}}`
+	}
 	list := func(p ...string) string { return `{"items":[` + strings.Join(p, ",") + `]}` }
 	long := strings.Repeat("x", 95) + "111122223333 timed out"
 	for _, c := range []struct {
@@ -47,7 +52,11 @@ k() {
 		{"all that run count, by any name; the others do not", "sb-624d2bf6e4310c62", list(
 			pod("sb-036413e59966e3af", "Running", false), pod("faf318bfa4f3603a-0", "Running", false),
 			pod("sb-5ea07217a3c39dda", "Running", true), pod("sb-86bad79a411ebff1", "Pending", false),
-			pod("aerolvm-park-df05d60d09f1f260", "Running", false)), "", "3 1\n"},
+			parked("aerolvm-park-df05d60d09f1f260")), "", "2 1\n"},
+		{"parked pods only", "aerolvm-park-787b7bb0e055602c", list(parked("aerolvm-park-df05d60d09f1f260"), parked("aerolvm-park-35058051144432e2")), "", "0 0\n"},
+		// The label decides, not the name: a pod named like a park but not
+		// labelled as one counts.
+		{"a park's name, no warm-pool label", "sb-1", list(pod("aerolvm-park-df05d60d09f1f260", "Running", false)), "", "1 0\n"},
 		{"none", "sb-624d2bf6e4310c62", list(), "", "0 0\n"},
 		{"no pod to compare", "", list(pod("sb-1", "Running", false)), "", "1 ?\n"},
 		{"the read fails", "sb-1", "", long, "error " + strings.Repeat("x", 95) + "<acco\n"},
@@ -59,8 +68,8 @@ k() {
 			if got != c.want {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
-			// The gateway policy's own selector, not a name.
-			if calls := readLog(t, filepath.Join(out, "calls")); calls != "k -n aerolvm-sandboxes get pods -l aerolvm.io/node=w2,app.kubernetes.io/component=sandbox -o json --request-timeout=10s\n" {
+			// The gateway policy's own selector, not a name, with no warm-pool pod.
+			if calls := readLog(t, filepath.Join(out, "calls")); calls != "k -n aerolvm-sandboxes get pods -l aerolvm.io/node=w2,app.kubernetes.io/component=sandbox,aerolvm.io/warm-pool!=true -o json --request-timeout=10s\n" {
 				t.Errorf("calls:\n%s", calls)
 			}
 		})
@@ -93,8 +102,53 @@ func TestPodmodeClusterSandboxPodsOnMatchesTheGatewayPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), `-l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox"`) {
-		t.Error("sandbox_pods_on does not read by the gateway policy's selector")
+	if !strings.Contains(string(src), `-l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox,aerolvm.io/warm-pool!=true"`) {
+		t.Error("sandbox_pods_on does not read by the gateway policy's selector, less the warm-pool pods")
+	}
+	// And the warm-pool label is kubepod's own, set on every parked pod.
+	kp, err := os.ReadFile(filepath.Join("..", "..", "internal", "runtime", "kubepod", "podspec.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`LabelWarmPool = "aerolvm.io/warm-pool"`, `labels[LabelWarmPool] = "true"`} {
+		if !strings.Contains(string(kp), w) {
+			t.Errorf("kubepod no longer has %q", w)
+		}
+	}
+}
+
+// run prints what the command printed, and the API's error as "error: ...",
+// so a probe that did not run can say why (review of #1633: an exec that
+// failed printed nothing, and its probe read as a FAIL); no answer prints
+// nothing. Stub curl only.
+func TestPodmodeClusterRunSaysWhy(t *testing.T) {
+	needTools(t, "python3")
+	src, err := os.ReadFile(k8sFile(t, "podmode-cluster.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jLine := ""
+	for _, l := range strings.Split(string(src), "\n") {
+		if strings.HasPrefix(l, "j() {") {
+			jLine = l
+		}
+	}
+	if jLine == "" {
+		t.Fatal("podmode-cluster.sh has no j")
+	}
+	script := podmodeHarness(t, `auth=/dev/null api=http://127.0.0.1:1/v1
+curl() { printf '%s' "$STUB_ANSWER"; }
+`+jLine, []string{"run"}, `out="$(run sb-1 'echo hi')"; echo "out=[$out]"`)
+	for _, c := range []struct{ name, answer, want string }{
+		{"the command's output", `{"result":"","stdout":"hi\n","stderr":""}`, "out=[hi]\n"},
+		{"the API's error", `{"error":"sandbox sb-1 is not running"}`, "out=[error: sandbox sb-1 is not running]\n"},
+		{"no answer", "", "out=[]\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := runPodmodeHarness(t, script, "STUB_ANSWER="+c.answer); got != c.want {
+				t.Errorf("got %q, want %q", got, c.want)
+			}
+		})
 	}
 }
 

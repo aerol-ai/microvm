@@ -439,11 +439,14 @@ waiting_for() {
     fi
   } | mask | cut -c1-240 | sed 's/^/   | /'
 }
-run() { # sandbox, shell command: prints what the command printed
+# run <sandbox> <shell command>: prints what the command printed. An API
+# error ({"error": ...}) is printed as "error: <it>", so a check that did
+# not run can say why (probe_line); no answer at all prints nothing.
+run() {
   local body
   body="$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1]}))' "$2")"
   curl -s --max-time 90 -H "@$auth" -H 'Content-Type: application/json' -X POST "$api/sandboxes/$1/toolbox/process/execute" -d "$body" |
-    j "d.get('result','')+d.get('stdout','')+d.get('stderr','')" 2>/dev/null
+    j "d.get('result','')+d.get('stdout','')+d.get('stderr','')+('error: '+str(d['error']) if d.get('error') else '')" 2>/dev/null
 }
 # pod_of prints "pod-name worker uid" of sandbox id's pod. Each read here
 # of the sandbox pods is bounded by --request-timeout, so a hung API call
@@ -540,10 +543,16 @@ curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
 # Pod traffic with Kubernetes network policies", Considerations), so on
 # old pod names it shows why a leak happened. It is evidence only: it
 # decides nothing, as unique pod names would make it 0 for good.
+# Warm-pool pods (aerolvm.io/warm-pool=true, kubepod's LabelWarmPool) are
+# left out, by the selector and again here: a parked pod is no sandbox. A
+# claim writes nothing to Kubernetes, so a claimed pod keeps the label and
+# is left out too; that can only make a timeout NOT PROVEN, never a false
+# PASS, and the proof's own sandboxes (with a command) never come from the
+# pool.
 sandbox_pods_on() {
   local o e rc=0
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-peers.XXXXXX")" || { echo "error no temporary file"; return 0; }
-  o="$(k -n "$sns" get pods -l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox" -o json --request-timeout=10s 2>"$e")" || rc=$?
+  o="$(k -n "$sns" get pods -l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox,aerolvm.io/warm-pool!=true" -o json --request-timeout=10s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
     echo "error $(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"
     rm -f "$e"
@@ -555,7 +564,8 @@ import json, sys
 group, n, same = sys.argv[1].rsplit("-", 1)[0], 0, 0
 for p in json.load(sys.stdin).get("items") or []:
     m, st = p.get("metadata") or {}, p.get("status") or {}
-    if st.get("phase") == "Running" and not m.get("deletionTimestamp"):
+    parked = (m.get("labels") or {}).get("aerolvm.io/warm-pool") == "true"
+    if st.get("phase") == "Running" and not m.get("deletionTimestamp") and not parked:
         n += 1
         same += m.get("name", "").rsplit("-", 1)[0] == group
 print(n, same if sys.argv[1] else "?")' "$2" <<<"$o" 2>/dev/null || echo "error the answer was not the pods' JSON"
@@ -583,15 +593,41 @@ policy_evidence() {
 # (exit code not 0) is a FAIL, whatever else holds; a timeout is a PASS
 # only when np (set by isolation_checks) is empty, else NOT PROVEN with np.
 iso() { if [[ "$1" != 0 ]]; then step 1 "$2" "$3"; elif [[ -z "$np" ]]; then step 0 "$2"; else not_proven "$2" "$np"; fi; }
+# probe_line <tcp|udp> <output> <what> <address>: the line of one probe
+# of isolation_checks (who, ctx and np are its). Output with no exit code
+# (rc=), or a curl probe with no connect time, is a probe that did not run
+# (the exec failed): NOT PROVEN, with what came back, never a FAIL that
+# reads like a leak. A curl probe passes only on exit 28 with no
+# connection made (connect=0.000000: the connect itself timed out). A
+# port that took the connection and then said nothing also ends in 28,
+# but with a connect time: that is a reach, so a FAIL. busybox's nslookup
+# passes only on "connection timed out"; with no nslookup, NOT PROVEN.
+probe_line() {
+  local kind="$1" raw="$2" what="$3" addr="$4" c shown u=answered
+  shown="$(printf '%s' "$raw" | tr '\n' ' ' | mask | cut -c1-200)"
+  if [[ "$kind" == udp && "$raw" == *no-nslookup* ]]; then
+    not_proven "$who $what ($addr; $ctx)" "the sandbox's image has no nslookup, so it was not tried"
+  elif [[ ! "$raw" =~ rc=[0-9] || ( "$kind" == tcp && "$raw" != *connect=* ) ]]; then
+    not_proven "$who $what ($addr; $ctx)" "the check did not run: ${shown:-no answer from the sandbox}"
+  elif [[ "$kind" == udp ]]; then
+    [[ "$raw" == *"connection timed out"* ]] && u="timed out"
+    [[ "$u" == "timed out" ]]; iso $? "$who $what ($addr; nslookup $u; $ctx)" "$shown"
+  else
+    c="$(curl_rc "$raw")"
+    [[ "$c" == 28 && "$raw" == *"connect=0.000000"* && "$raw" != *"code=200"* ]]; iso $? "$who $what ($addr; curl $c; $ctx)" "$shown"
+  fi
+  return 0
+}
 # isolation_checks <sandbox> <its pod> <who> <worker> <its address>: the
 # sandbox's pod reaches only its own worker's gateway (the operator's
 # <worker>-gateway policy), so worker's gateway must not answer it at all,
 # on any of its ports: used as the proxy (15080), straight to the proxy
 # port with no proxy, and its DNS port (53) over TCP and over UDP. The
-# policy drops the packets, so each times out (curl exit 28, nslookup's
-# "connection timed out"). Any answer, a refusal too, means the packets
-# reached the other worker's pod: in run m4p-1205e its proxy answered 403
-# (curl exit 56) and its DNS port took a TCP connection.
+# policy drops the packets, so each connect times out (curl exit 28 with
+# no connection made, nslookup's "connection timed out"; probe_line). Any
+# answer, a refusal or a connection that then says nothing too, means the
+# packets reached the other worker's pod: in run m4p-1205e its proxy
+# answered 403 (curl exit 56) and its DNS port took a TCP connection.
 #
 # A timeout counts only when worker ran a sandbox pod, by any name, both
 # before and after the checks (sandbox_pods_on): with none, its policy had
@@ -601,12 +637,12 @@ iso() { if [[ "$1" != 0 ]]; then step 1 "$2" "$3"; elif [[ -z "$np" ]]; then ste
 # Each line ends with both counts, the by-name-prefix one as evidence
 # only. A sandbox image with no nslookup makes the UDP check NOT PROVEN.
 isolation_checks() {
-  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 c1 c2 c3 u=answered np="" ctx
+  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 np="" ctx
   local re='^[0-9]+ [0-9?]+$' bn="" bp="" an="" ap=""
   before="$(sandbox_pods_on "$o" "$pod")"
-  o1="$(run "$id" "curl -sS --connect-timeout 8 -m 12 -x http://$oip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
-  o2="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code}' http://$oip:15080/ 2>&1; echo rc=\$?")"
-  o3="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 telnet://$oip:53 </dev/null 2>&1; echo rc=\$?")"
+  o1="$(run "$id" "curl -sS --connect-timeout 8 -m 12 -x http://$oip:15080 -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\n' https://$allowed_host/ 2>&1; echo rc=\$?")"
+  o2="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\n' http://$oip:15080/ 2>&1; echo rc=\$?")"
+  o3="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 -w 'connect=%{time_connect}\n' telnet://$oip:53 </dev/null 2>&1; echo rc=\$?")"
   # busybox's nslookup (the curl image's) gives up by itself after about
   # 5 s with "connection timed out".
   o4="$(run "$id" "command -v nslookup >/dev/null || { echo no-nslookup; exit 0; }; nslookup $allowed_host $oip 2>&1; echo rc=\$?")"
@@ -617,20 +653,10 @@ isolation_checks() {
   if [[ ! "$bn" =~ ^[1-9] || ! "$an" =~ ^[1-9] ]]; then
     np="worker $o did not run a sandbox pod both before and after the check, so its gateway policy selected nothing, and a timeout proves nothing"
   fi
-  c1="$(curl_rc "$o1")" c2="$(curl_rc "$o2")" c3="$(curl_rc "$o3")"
-  o1="$(printf '%s' "$o1" | tr '\n' ' ' | mask | cut -c1-200)"
-  o2="$(printf '%s' "$o2" | tr '\n' ' ' | mask | cut -c1-200)"
-  o3="$(printf '%s' "$o3" | tr '\n' ' ' | mask | cut -c1-200)"
-  [[ "$c1" == 28 && "$o1" != *"code=200"* ]]; iso $? "$who cannot use worker $o's gateway as its proxy ($oip:15080; curl $c1; $ctx)" "$o1"
-  [[ "$c2" == 28 ]]; iso $? "$who cannot reach worker $o's proxy port straight, with no proxy ($oip:15080; curl $c2; $ctx)" "$o2"
-  [[ "$c3" == 28 ]]; iso $? "$who cannot reach worker $o's DNS port over TCP ($oip:53; curl $c3; $ctx)" "$o3"
-  if [[ "$o4" == *no-nslookup* ]]; then
-    not_proven "$who cannot reach worker $o's DNS port over UDP ($oip:53; $ctx)" "the sandbox's image has no nslookup, so it was not tried"
-  else
-    [[ "$o4" == *"connection timed out"* ]] && u="timed out"
-    o4="$(printf '%s' "$o4" | tr '\n' ' ' | mask | cut -c1-200)"
-    [[ "$u" == "timed out" ]]; iso $? "$who cannot reach worker $o's DNS port over UDP ($oip:53; nslookup $u; $ctx)" "$o4"
-  fi
+  probe_line tcp "$o1" "cannot use worker $o's gateway as its proxy" "$oip:15080"
+  probe_line tcp "$o2" "cannot reach worker $o's proxy port straight, with no proxy" "$oip:15080"
+  probe_line tcp "$o3" "cannot reach worker $o's DNS port over TCP" "$oip:53"
+  probe_line udp "$o4" "cannot reach worker $o's DNS port over UDP" "$oip:53"
   return 0
 }
 # cross_worker_step: from the first sandbox made above (first_id, on
