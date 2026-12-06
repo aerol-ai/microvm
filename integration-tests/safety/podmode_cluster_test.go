@@ -790,7 +790,7 @@ func TestPodmodeClusterCutOffStep(t *testing.T) {
 cut_on() { echo cut_on >> "$OUT/calls"; if [ -n "$STUB_REFUSED" ]; then cut_err="$STUB_REFUSED"; return 1; fi; cut_by="$STUB_BY" cut_tried="$STUB_BY"; }
 policies_in_force() { printf '%s' "podcluster-partition Admin in:Deny out:Deny;"; }
 cut_mates() { echo cut_mates >> "$OUT/calls"; mates="$STUB_MATES" mates_err="${STUB_MATES_ERR:-}"; }
-mates_read() { [ -n "$mates" ] || return 0; echo "mates_read $1" >> "$OUT/calls"; mates_reads=$((mates_reads + 1)); mates_off="${STUB_MATE_OFF:-}"; }
+mates_read() { [ -n "$mates" ] || return 0; echo "mates_read $1" >> "$OUT/calls"; mates_reads=$((mates_reads + 1)); mates_off="${STUB_MATE_OFF:-}" mates_last="${STUB_MATE_LAST:-95}"; }
 cut_endpoints() { echo "endpoints: none for podcluster-partition"; }
 k() { case "$*" in *podIP*) echo 10.0.1.9 ;; *"get aerolnode"*) echo "$STUB_STATE" ;; esac; }
 now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; echo $((n + 1)) > "$OUT/clock"; echo $((n * 30000)); }
@@ -805,10 +805,11 @@ cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict
 		" (the same name before the last \"-\"), on any node, Serving before the cut\n"
 	// The clock's reads: the cut at 0, seen at 30 s, then the 90 s wait
 	// reads it at 60 s and 90 s after the cut (two mate reads) and stops at
-	// 120 s; one mate read comes before the wait.
-	const mateReads = "mates_read 0\nmates_read 0\nmates_read 0\n"
+	// 120 s; one mate read comes before the wait, and one after it (review
+	// of #1636).
+	const mateReads = "mates_read 0\nmates_read 0\nmates_read 0\nmates_read 0\n"
 	for _, c := range []struct {
-		name, puid, cfuid, failed, eks, refused, by, seen, mates, matesErr, mateOff, uidNow, want, calls string
+		name, puid, cfuid, failed, eks, refused, by, seen, mates, matesErr, mateOff, mateLast, uidNow, want, calls string
 	}{
 		{name: "no sandbox pod, behind a FAIL", failed: "1", eks: "1",
 			want: "SKIP a cut-off worker is not swept: no sandbox pod on a worker to cut off\nfailed=1\n"},
@@ -823,7 +824,16 @@ cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict
 			want: note +
 				"PASS the cut-off worker " + w + " is seen as not serving (Suspect), 30 s after the cut\n" +
 				"PASS 90 s cut off: worker " + w + " is Suspect, and its sandbox pod is still there (same UID)\n" +
-				"PASS the cut reached worker " + w + " alone: aerolvm-general-qafyx stayed Serving at each of 3 reads during it\nfailed=0\n",
+				"PASS the cut reached worker " + w + " alone: aerolvm-general-qafyx stayed Serving at each of 4 reads during it, the last 95 s after the cut\nfailed=0\n",
+			calls: "cut_mates\ncut_on\nwatch_cut\n" + mateReads + "cut_off_end at the step's end\n"},
+		// Review of #1636: m4p-1205f's "alone" rested on reads that all came
+		// early (its one read, 20 s after the cut). Not a PASS.
+		{name: "EKS: cut off and kept, the mates read early only", puid: "u1", failed: "0", eks: "1", by: "ClusterNetworkPolicy", seen: "Restarting", mates: "aerolvm-general-gerq4",
+			mateLast: "20", uidNow: "u1",
+			want: "NOTE the cut (ClusterNetworkPolicy) may also reach aerolvm-general-gerq4: worker pods named like " + w + " (the same name before the last \"-\"), on any node, Serving before the cut\n" +
+				"PASS the cut-off worker " + w + " is seen as not serving (Restarting), 30 s after the cut\n" +
+				"PASS 90 s cut off: worker " + w + " is Restarting, and its sandbox pod is still there (same UID)\n" +
+				"NOT PROVEN the cut reached worker " + w + " alone: aerolvm-general-gerq4 stayed Serving at each of 4 reads, but the last was 20 s after the cut, before 60 s: a cut that reached them more slowly would not have shown yet\nfailed=0\n",
 			calls: "cut_mates\ncut_on\nwatch_cut\n" + mateReads + "cut_off_end at the step's end\n"},
 		// Review of the m4p-1205e run: the agent keeps a policy by name on
 		// every node, so the cut may reach other workers. A mate seen not
@@ -867,7 +877,7 @@ cut_off_end() { echo "cut_off_end $1" >> "$OUT/calls"; }`, []string{"cut_verdict
 			dir := t.TempDir()
 			got := runPodmodeHarness(t, script, "OUT="+dir, "STUB_PUID="+c.puid, "STUB_CFUID="+c.cfuid, "STUB_FAILED="+c.failed, "STUB_EKS="+c.eks,
 				"STUB_REFUSED="+c.refused, "STUB_BY="+c.by, "STUB_SEEN="+c.seen, "STUB_MATES="+c.mates, "STUB_MATES_ERR="+c.matesErr,
-				"STUB_MATE_OFF="+c.mateOff, "STUB_UID_NOW="+c.uidNow, "STUB_STATE="+c.seen)
+				"STUB_MATE_OFF="+c.mateOff, "STUB_MATE_LAST="+c.mateLast, "STUB_UID_NOW="+c.uidNow, "STUB_STATE="+c.seen)
 			if got != c.want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
 			}
@@ -924,10 +934,11 @@ k() {
 
 // mates_read, during the cut: each mate seen not Serving, or with no
 // AerolNode (gone), is kept once, with when; a read that fails or gives
-// nothing is not counted; with no mates nothing is read.
+// nothing is not counted, and does not move the last read's time; with no
+// mates nothing is read.
 func TestPodmodeClusterMatesRead(t *testing.T) {
-	script := podmodeHarness(t, `ns=aerolvm-system mates="$STUB_MATES" mates_reads=0 mates_off=""
-now_ms() { echo 7000; }
+	script := podmodeHarness(t, `ns=aerolvm-system mates="$STUB_MATES" mates_reads=0 mates_off="" mates_last=""
+now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$OUT/clock"; echo $((2000 + n * 5000)); }
 k() {
   echo x >> "$OUT/n"
   local n a
@@ -936,14 +947,16 @@ k() {
   [ "$a" = ERR ] && return 1
   [ "$a" = EMPTY ] && return 0
   printf '%s\n' $a
-}`, []string{"mates_read"}, `for _ in 1 2 3 4; do mates_read 2000; done; echo "reads=$mates_reads off=[$mates_off] k=$(cat "$OUT/n" 2>/dev/null | wc -l | tr -d ' ')"`)
+}`, []string{"mates_read"}, `for _ in 1 2 3 4; do mates_read 2000; done; echo "reads=$mates_reads last=[$mates_last] off=[$mates_off] k=$(cat "$OUT/n" 2>/dev/null | wc -l | tr -d ' ')"`)
+	// The clock reads 5 s, 10 s, ... after the cut, once per read that
+	// worked.
 	for _, c := range []struct {
 		name, mates, answers, want string
 	}{
-		{"both stay Serving", "a-1,a-2", "a-1=Serving a-2=Serving\na-1=Serving a-2=Serving\nERR\nEMPTY", "reads=2 off=[] k=4\n"},
-		{"one cut too, once", "a-1,a-2", "a-1=Serving a-2=Serving\na-1=Suspect a-2=Serving\na-1=Joining a-2=Serving\na-1=Serving a-2=Serving", "reads=4 off=[a-1 Suspect 5 s after the cut] k=4\n"},
-		{"one gone", "a-1,a-2", "a-1=Serving\na-1=Serving\nERR\nERR", "reads=2 off=[a-2 gone 5 s after the cut] k=4\n"},
-		{"no mates", "", "a-1=Suspect", "reads=0 off=[] k=0\n"},
+		{"both stay Serving", "a-1,a-2", "a-1=Serving a-2=Serving\na-1=Serving a-2=Serving\nERR\nEMPTY", "reads=2 last=[10] off=[] k=4\n"},
+		{"one cut too, once", "a-1,a-2", "a-1=Serving a-2=Serving\na-1=Suspect a-2=Serving\na-1=Joining a-2=Serving\na-1=Serving a-2=Serving", "reads=4 last=[20] off=[a-1 Suspect 10 s after the cut] k=4\n"},
+		{"one gone", "a-1,a-2", "a-1=Serving\na-1=Serving\nERR\nERR", "reads=2 last=[10] off=[a-2 gone 5 s after the cut] k=4\n"},
+		{"no mates", "", "a-1=Suspect", "reads=0 last=[] off=[] k=0\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
@@ -956,24 +969,33 @@ k() {
 }
 
 // mates_verdict: a PASS of "alone" only with mates that stayed Serving at
-// a read that worked; a mate seen not serving, no read that worked, or
+// every read that worked, the last of them 60 s or more after the cut; a
+// mate seen not serving, no read that worked, a last read before 60 s, or
 // mates that could not be read is NOT PROVEN (the cut is the kit's tool);
 // no mates says nothing. It never FAILs.
 func TestPodmodeClusterMatesVerdict(t *testing.T) {
-	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 mates="$STUB_MATES" mates_err="$STUB_ERR" mates_off="$STUB_OFF" mates_reads="$STUB_READS"`,
+	script := podmodeHarness(t, `pw=aerolvm-general-zlpf2 mates="$STUB_MATES" mates_err="$STUB_ERR" mates_off="$STUB_OFF" mates_reads="$STUB_READS" mates_last="$STUB_LAST"`,
 		[]string{"mates_verdict"}, `mates_verdict; echo "failed=$failed"`)
 	const what = "the cut reached worker aerolvm-general-zlpf2 alone"
+	const early = "a cut that reached them more slowly would not have shown yet\nfailed=0\n"
 	for _, c := range []struct {
-		name, mates, err, off, reads, want string
+		name, mates, err, off, reads, last, want string
 	}{
-		{"stayed Serving", "a-1,a-2", "", "", "18", "PASS " + what + ": a-1,a-2 stayed Serving at each of 18 reads during it\nfailed=0\n"},
-		{"one seen cut", "a-1,a-2", "", "a-2 Restarting 9 s after the cut", "18", "NOT PROVEN " + what + ": a-2 Restarting 9 s after the cut. EKS's"},
-		{"no read worked", "a-1", "", "", "0", "NOT PROVEN " + what + ": no read of the states of a-1 worked during the cut\nfailed=0\n"},
-		{"not read before the cut", "", "Unable to connect to the server", "", "0", "NOT PROVEN " + what + ": the other worker pods could not be read before the cut: Unable to connect to the server\nfailed=0\n"},
-		{"no mates", "", "", "", "0", "failed=0\n"},
+		{"stayed Serving, the last read 95 s after the cut", "a-1,a-2", "", "", "18", "95", "PASS " + what + ": a-1,a-2 stayed Serving at each of 18 reads during it, the last 95 s after the cut\nfailed=0\n"},
+		// Review of #1636: m4p-1205f's PASS rested on one read, 20 s after
+		// the cut, when the cut worker itself had only just looked cut.
+		{"m4p-1205f: one read, 20 s after the cut", "aerolvm-general-gerq4", "", "", "1", "20",
+			"NOT PROVEN " + what + ": aerolvm-general-gerq4 stayed Serving at each of 1 reads, but the last was 20 s after the cut, before 60 s: " + early},
+		{"the last read at 60 s", "a-1", "", "", "3", "60", "PASS " + what + ": a-1 stayed Serving at each of 3 reads during it, the last 60 s after the cut\nfailed=0\n"},
+		{"the last read at 59 s", "a-1", "", "", "12", "59", "NOT PROVEN " + what + ": a-1 stayed Serving at each of 12 reads, but the last was 59 s after the cut, before 60 s: " + early},
+		{"no time for the last read", "a-1", "", "", "2", "", "NOT PROVEN " + what + ": a-1 stayed Serving at each of 2 reads, but the last was ? s after the cut, before 60 s: " + early},
+		{"one seen cut", "a-1,a-2", "", "a-2 Restarting 9 s after the cut", "18", "95", "NOT PROVEN " + what + ": a-2 Restarting 9 s after the cut. EKS's"},
+		{"no read worked", "a-1", "", "", "0", "", "NOT PROVEN " + what + ": no read of the states of a-1 worked during the cut\nfailed=0\n"},
+		{"not read before the cut", "", "Unable to connect to the server", "", "0", "", "NOT PROVEN " + what + ": the other worker pods could not be read before the cut: Unable to connect to the server\nfailed=0\n"},
+		{"no mates", "", "", "", "0", "", "failed=0\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := runPodmodeHarness(t, script, "STUB_MATES="+c.mates, "STUB_ERR="+c.err, "STUB_OFF="+c.off, "STUB_READS="+c.reads)
+			got := runPodmodeHarness(t, script, "STUB_MATES="+c.mates, "STUB_ERR="+c.err, "STUB_OFF="+c.off, "STUB_READS="+c.reads, "STUB_LAST="+c.last)
 			if !strings.HasPrefix(got, c.want) || !strings.HasSuffix(got, "failed=0\n") {
 				t.Errorf("got %q, want it to start %q, and failed=0", got, c.want)
 			}
@@ -1934,6 +1956,7 @@ now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; n=$((n + 1));
 sleep() { :; }
 who_deleted() { echo "who_deleted $1 $2" >> "$OUT/calls"; printf '%s' "$STUB_WHO"; }
 watch_recreate() { echo "watch_recreate $1 $2 $3 $4" >> "$OUT/calls"; new_owner="$STUB_NEW_OWNER" new_uid="$STUB_NEW_UID" overlap="$STUB_OVERLAP"; }
+mates_read() { local n=0; [ -f "$OUT/calls" ] && n="$(grep -c watch_recreate "$OUT/calls")"; echo "mates_read $1 $n" >> "$OUT/mates"; }
 `+answersStub("pod_state"), []string{"lease_end", "cut_lease_name", "cut_lease_verdict", "watch_old_pod", "watch_lease", "cut_lease_step"},
 		`cut_lease_step 0 "$STUB_SEEN_MS"; echo "failed=$failed"`)
 	const (
@@ -2020,6 +2043,13 @@ watch_recreate() { echo "watch_recreate $1 $2 $3 $4" >> "$OUT/calls"; new_owner=
 			}
 			if calls := readLog(t, filepath.Join(out, "calls")); calls != c.calls {
 				t.Errorf("calls:\n%s\nwant:\n%s", calls, c.calls)
+			}
+			// The other workers are read while this step takes the 90 s, from
+			// the cut's time: once after the lease's verdict, before the wait
+			// to be made again (0 waits so far), and once after it (1). Run
+			// m4p-1205f read them once in all, 20 s after the cut.
+			if m := readLog(t, filepath.Join(out, "mates")); m != "mates_read 0 0\nmates_read 0 1\n" {
+				t.Errorf("the other workers' reads:\n%s\nwant one before the wait to be made again and one after it", m)
 			}
 		})
 	}

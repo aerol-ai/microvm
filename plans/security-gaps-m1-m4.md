@@ -2014,7 +2014,16 @@ before T13. These PRs have built most of it since:
   install notes and `aerolvm k8s verify` list each pool's runtimes and
   backend; a pool's default runtime is one sandboxd can start with.
 
-Still open: fleet admins' free capacity per pool on `GET /v1/runtimes`.
+- #1639 (T13-C): fleet admins' free room on `GET /v1/runtimes`, per
+  runtime and node pool (the `aerolvm.io/pool` label): free CPU and memory
+  from each worker's capacity, and on `firecracker-nitro` free Nitro vCPUs
+  and pool memory (`nitro_memory_free_mb`, a new `/v1/capacity` field
+  peers already pull). Built from the members the gateway holds, in the
+  same 5 s cache; tenants never see it. In all five SDKs and `aerolvm get
+  runtimes -o wide`. The same read clears snapshots, pause and moves from a
+  runtime only pod-mode workers offer, for every caller.
+
+Still open: nothing. T13 is done.
 
 **Who needs to find what:**
 
@@ -3444,11 +3453,11 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Surfaced by: Architecture — R5 (D8); outside review O8 → R17 (D17)
   - Files: `internal/runtime/kubepod/`, `cmd/toolboxd/`, `charts/aerolvm/`
   - Verify: client-go fake tests; kind with a gVisor RuntimeClass; partitioned-worker fence test
-- [ ] **T13 (P2, human: ~2 weeks / CC: ~2 days)** — Discoverability — feature table, `GET /v1/runtimes`, SDK/CLI/MCP, create feedback, operator report, comparison docs
+- [x] **T13 (P2, human: ~2 weeks / CC: ~2 days)** — Discoverability — feature table, `GET /v1/runtimes`, SDK/CLI/MCP, create feedback, operator report, comparison docs
   - Surfaced by: owner request R21 (D23)
   - Files: `pkg/models/types.go`, `pkg/api/v1/routes.go`, `sdk/*`, `cmd/aerolvm/`, `internal/agentmcp/`, `internal/nodejoin/pod_preflight.go`, `charts/aerolvm/templates/NOTES.txt`, `docs/src/content/docs/choose-isolation.mdx`, `docs/src/content.config.ts`, `charts/aerolvm/EVIDENCE.md`
   - Verify: `go test ./pkg/api/v1/... ./pkg/models/...`; each SDK's test suite; the docs-table test; `make docs-build`
-  - Done so far (not the whole task): feature table and `GET /v1/runtimes` (#1374); SDK, CLI and MCP (#1456); create feedback (#1469, #1471); comparison page (#1373); Nitro row fix and the docs-table test (#1629); comparison rows, Kubernetes child page and `EVIDENCE.md` table (#1630); the operator report, T13-B (#1631, with #1632 merged into it): `aerolvm get nodes -o wide` shows privilege mode, backend and runtimes; `sandboxd preflight` ends with what the node offers and checks nested virtualization; the install notes and `aerolvm k8s verify` list each pool's runtimes and backend; a pool's default runtime is one sandboxd can start with. Left: fleet admins' free capacity per pool on `GET /v1/runtimes` (§11), so T13 stays open
+  - Done: feature table and `GET /v1/runtimes` (#1374); SDK, CLI and MCP (#1456); create feedback (#1469, #1471); comparison page (#1373); Nitro row fix and the docs-table test (#1629); comparison rows, Kubernetes child page and `EVIDENCE.md` table (#1630); the operator report, T13-B (#1631, with #1632 merged into it): `aerolvm get nodes -o wide` shows privilege mode, backend and runtimes; `sandboxd preflight` ends with what the node offers and checks nested virtualization; the install notes and `aerolvm k8s verify` list each pool's runtimes and backend; a pool's default runtime is one sandboxd can start with; fleet admins' free room per pool and pod mode's limits on `GET /v1/runtimes` (#1639)
 
 _Effort ratios assumed: architecture work ~5x, features ~30x, tests ~50x (human ÷ CC)._
 

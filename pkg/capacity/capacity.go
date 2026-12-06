@@ -341,6 +341,16 @@ type Snapshot struct {
 	// /v1/capacity and on its own lease, from a short cache. Omitted by a peer
 	// that predates the field, which placement reads as "no slot limit".
 	SlotPools []SlotPool `json:"slot_pools,omitempty"`
+	// NitroMemoryFreeMB is the free part of a Nitro node's VM memory pool
+	// (nitro_enclaves.mempool): the pool, less what running VMs and the
+	// grown PCIe slots hold. Parked VMs count as free, as in the nitro_vcpus
+	// slot pool, since a real create ends them for room. Nil off a Nitro
+	// node, when the device reports no pool, and from a peer that predates
+	// the field. The admitter does not fill it; the service overlays it on
+	// /v1/capacity, which is how peers learn it. For fleet admins (GET
+	// /v1/runtimes free room), NOT a placement attribute: the driver still
+	// refuses a VM the pool cannot hold.
+	NitroMemoryFreeMB *int `json:"nitro_memory_free_mb,omitempty"`
 	// LocalTemplateInventoryKnown distinguishes an authoritative empty
 	// Firecracker template inventory from a legacy/unknown peer. When
 	// false, placement treats LocalTemplateIDs as "unknown, allow" for

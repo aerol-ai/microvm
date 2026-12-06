@@ -37,9 +37,11 @@ type fakeKinds struct {
 	capacity  map[string]any
 	// runtimes is how many nodes offer each runtime; GET /v1/runtimes
 	// answers from it through models.ListRuntimes, as sandboxd does.
-	// runtimeNodes plays a fleet admin, who also sees the counts.
+	// runtimeNodes plays a fleet admin, who also sees the counts and
+	// runtimeFree, the free room (SetFree).
 	runtimes     map[string]int
 	runtimeNodes bool
+	runtimeFree  map[string][]models.RuntimeFree
 	pageCap      int            // the most snapshots or sandboxes one page holds
 	status       map[string]int // "METHOD path" -> answer with this status
 	sameToken    bool           // every sandbox page says "more: same"
@@ -143,7 +145,11 @@ func (f *fakeKinds) serve(w http.ResponseWriter, r *http.Request) bool {
 	case path == "/v1/capacity" && r.Method == http.MethodGet:
 		writeFakeJSON(w, http.StatusOK, f.capacity)
 	case path == "/v1/runtimes" && r.Method == http.MethodGet:
-		writeFakeJSON(w, http.StatusOK, models.ListRuntimes(f.runtimes, f.runtimeNodes))
+		list := models.ListRuntimes(f.runtimes, f.runtimeNodes)
+		if f.runtimeNodes {
+			list.SetFree(f.runtimeFree)
+		}
+		writeFakeJSON(w, http.StatusOK, list)
 	default:
 		return false
 	}
@@ -498,8 +504,17 @@ func TestRuntimeKind(t *testing.T) {
 	}
 	f.mu.Lock()
 	f.runtimeNodes = true
+	f.runtimes[models.RuntimeFirecrackerNitro] = 2
+	nitroVCPUs, nitroMem := 15, 4096
+	f.runtimeFree = map[string][]models.RuntimeFree{
+		models.RuntimeDocker:           {{Pool: "general", Nodes: 2, CPU: 12.5, MemoryMB: 24576}, {Nodes: 1, CPU: 2, MemoryMB: 4096}},
+		models.RuntimeFirecracker:      {{Nodes: 1, CPU: 2, MemoryMB: 4096}},
+		models.RuntimeFirecrackerNitro: {{Pool: "nitro", Nodes: 2, CPU: 6, MemoryMB: 8192, NitroVCPUs: &nitroVCPUs, NitroMemoryMB: &nitroMem}},
+		models.RuntimeWasm:             {{Nodes: 2, CPU: 3, MemoryMB: 1024}},
+	}
 	f.mu.Unlock()
 	kindsGolden(t, h, f, exitOK, "get-runtimes-wide-admin", "get", "runtimes", "-o", "wide")
+	kindsGolden(t, h, f, exitOK, "get-runtimes-admin-json", "get", "runtimes", "firecracker-nitro", "-o", "json")
 
 	f.mu.Lock()
 	f.status["GET /v1/runtimes"] = http.StatusForbidden
@@ -539,6 +554,12 @@ func TestRuntimeKindEdges(t *testing.T) {
 	}
 	if got := minMemoryLimit(&models.RuntimeLimits{MaxCheckpointMemoryMB: 1}); got != "-" {
 		t.Fatalf("no floor = %q", got)
+	}
+	if got := freeRoom(nil); got != "-" {
+		t.Fatalf("no free room = %q", got)
+	}
+	if got := freeRoom([]models.RuntimeFree{{CPU: 0.1, MemoryMB: 1}, {CPU: 0.2, MemoryMB: 2}}); got != "0.3 cpu, 3Mi" {
+		t.Fatalf("free room = %q", got)
 	}
 }
 

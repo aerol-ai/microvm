@@ -3133,6 +3133,10 @@ class IdentityTests(unittest.TestCase):
                         "features": {"snapshots": False, "pause": False, "moves": "none", "warm_pool": "parked", "confidential": True},
                         "limits": {"min_memory_mb": 256},
                         "available": True,
+                        "free": [
+                            {"pool": "nitro", "nodes": 2, "cpu": 6.5, "memory_mb": 8192, "nitro_vcpus": 0, "nitro_memory_mb": 4096},
+                            {"nodes": 1, "cpu": 1, "memory_mb": 512},
+                        ],
                     },
                     # A tenant's view: no backend, limits or node count.
                     {"name": "docker", "isolation": "container", "available": True},
@@ -3168,6 +3172,10 @@ class IdentityTests(unittest.TestCase):
                     "features": {"snapshots": False, "pause": False, "moves": "none", "warmPool": "parked", "confidential": True},
                     "limits": {"minMemoryMB": 256},
                     "available": True,
+                    "free": [
+                        {"pool": "nitro", "nodes": 2, "cpu": 6.5, "memoryMB": 8192, "nitroVcpus": 0, "nitroMemoryMB": 4096},
+                        {"nodes": 1, "cpu": 1.0, "memoryMB": 512},
+                    ],
                 },
                 {
                     "name": "docker",
@@ -3178,7 +3186,7 @@ class IdentityTests(unittest.TestCase):
                 },
             ],
         )
-        for key in ("backend", "limits", "nodes"):
+        for key in ("backend", "limits", "nodes", "free"):
             self.assertIsNone(listed[3].get(key), key)
         self.assertEqual([(r["method"], r["path"], r["team"]) for r in self.server.requests], [("GET", "/v1/runtimes", ["ops"])])
 

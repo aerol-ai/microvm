@@ -175,7 +175,29 @@ refused() { # what, wanted words, pod yaml args...
   grep -q "$want" <<<"$out" || rc=1
   step "$rc" "$what" "$out"
 }
+# policy_in_force: waits, up to 20 tries 0.5 s apart (about 10 s), until
+# the API refuses a pod with no RuntimeClass in the sandbox namespace.
+# Kubernetes enforces a new ValidatingAdmissionPolicy only once its own
+# cache holds it, a moment after the install: in one CI run (#1635) the
+# worker was Ready 1252 ms after the install, this check's pod was
+# admitted at 09:24:22.44, and the next check was refused at 22.51. Out of
+# time, one FAIL that says so; the checks below still run.
+policy_in_force() {
+  local out="" t0 _
+  t0=$(now_ms)
+  for _ in $(seq 1 20); do
+    out="$(pod_yaml no-class "" "" | k apply --dry-run=server -f - 2>&1)"
+    if grep -q "RuntimeClasses" <<<"$out"; then
+      echo "   the admission policy is in force, $(($(now_ms) - t0)) ms after the worker was Ready"
+      return 0
+    fi
+    sleep 0.5
+  done
+  step 1 "the admission policy is in force within about 10 s of the worker being Ready" "the last pod with no RuntimeClass was not refused: $out"
+  return 0
+}
 refused "Pod Security baseline refuses a privileged pod" "violates PodSecurity" privileged runc '{privileged: true}'
+policy_in_force
 refused "the admission policy refuses a pod with no RuntimeClass" "RuntimeClasses" no-class "" ""
 refused "the admission policy refuses a RuntimeClass the install does not offer" "RuntimeClasses" other-class "$unoffered" ""
 out="$(pod_yaml offered runc "" | k apply --dry-run=server -f - 2>&1)" && rc=0 || rc=1
