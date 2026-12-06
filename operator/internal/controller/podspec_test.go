@@ -270,6 +270,57 @@ func TestStampWorkerPoolRuntimes(t *testing.T) {
 	}
 }
 
+// A worker's preflight reports what the worker will offer from the agent's
+// own settings (plan §11), so it gets them after the pool's runtimes are
+// applied: a gVisor-only pool's preflight says gvisor, not the chart's
+// docker,gvisor. Its other settings stay, and a template with no preflight
+// stamps as before.
+func TestStampMirrorsOfferEnvToPreflight(t *testing.T) {
+	c := testCluster()
+	for _, tc := range []struct {
+		name     string
+		runtimes []string
+		want     map[string]string
+	}{
+		{name: "gVisor-only pool", runtimes: []string{"gvisor"},
+			want: map[string]string{"SB_HOST_RUNTIMES": "gvisor", "SB_CONTAINER_RUNTIME": "gvisor", "SB_ENABLE_WASM": "true", "SB_ENABLE_ISOLATE": "<unset>"}},
+		{name: "no pool list: the chart's settings", runtimes: nil,
+			want: map[string]string{"SB_HOST_RUNTIMES": "docker,gvisor,wasm", "SB_CONTAINER_RUNTIME": "<unset>", "SB_ENABLE_WASM": "true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tpl := mustTemplate(t, TemplateWorker)
+			agent := &tpl.Spec.Containers[containerIndex(tpl.Spec.Containers, AgentContainer)]
+			chart := []corev1.EnvVar{{Name: "SB_HOST_RUNTIMES", Value: "docker,gvisor,wasm"}, {Name: "SB_ENABLE_WASM", Value: "true"}}
+			agent.Env = append(agent.Env, chart...)
+			tpl.Spec.InitContainers = []corev1.Container{{Name: PreflightContainer, Image: agent.Image,
+				Env: append([]corev1.EnvVar{{Name: "KEEP_ME", Value: "1"}}, chart...)}}
+			pool := c.Spec.WorkerPools[0]
+			pool.Runtimes = tc.runtimes
+			pod, err := Stamp(tpl, StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("w", v1.RoleWorker, "general", "z-a"), Namespace: testWorkerNS, Version: "v0.7.2", Pool: &pool})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pre := pod.Spec.InitContainers[containerIndex(pod.Spec.InitContainers, PreflightContainer)]
+			a := pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)]
+			for k, v := range tc.want {
+				if got := env(pre, k); got != v || got != env(a, k) {
+					t.Errorf("%s: the preflight has %q, the agent %q, want %q", k, got, env(a, k), v)
+				}
+			}
+			if env(pre, "KEEP_ME") != "1" {
+				t.Errorf("the preflight lost its other settings: %+v", pre.Env)
+			}
+		})
+	}
+	// The fake chart's worker template has no preflight: nothing to mirror.
+	pool := c.Spec.WorkerPools[0]
+	pool.Runtimes = []string{"gvisor"}
+	pod, err := Stamp(mustTemplate(t, TemplateWorker), StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("w", v1.RoleWorker, "general", "z-a"), Namespace: testWorkerNS, Version: "v0.7.2", Pool: &pool})
+	if err != nil || containerIndex(pod.Spec.InitContainers, PreflightContainer) >= 0 {
+		t.Fatalf("a template with no preflight: %v, init containers %+v", err, pod.Spec.InitContainers)
+	}
+}
+
 func envIndex(c corev1.Container, name string) int {
 	for i, e := range c.Env {
 		if e.Name == name {

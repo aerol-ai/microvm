@@ -109,8 +109,8 @@ func TestK8sVerifyPodModePasses(t *testing.T) {
 		}
 	}
 	got := k8sResults(checks)
-	if len(checks) != 15 {
-		t.Fatalf("%d checks, want 15: %+v", len(checks), checks)
+	if len(checks) != 16 {
+		t.Fatalf("%d checks, want 16: %+v", len(checks), checks)
 	}
 	for _, rule := range []string{k8sRuleWorkerNS, k8sRuleEgress, k8sRuleGatewayPolicy, k8sRuleReleaseNS} {
 		if _, ok := got[rule]; ok {
@@ -166,8 +166,8 @@ func TestK8sVerifyPodModeClusterPasses(t *testing.T) {
 		}
 	}
 	got := k8sResults(checks)
-	if len(checks) != 21 {
-		t.Fatalf("%d checks, want 21: %+v", len(checks), checks)
+	if len(checks) != 22 {
+		t.Fatalf("%d checks, want 22: %+v", len(checks), checks)
 	}
 	for check, want := range map[string]string{
 		k8sRuleNoAPI:         "pass: the 1 operator pod(s) hold one by design; the 1 pod-mode worker(s) hold one",

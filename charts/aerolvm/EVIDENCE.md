@@ -693,6 +693,11 @@ mode only; the
 Gateway rules run when the chart made Gateway API routes
 (`cluster.gateways.gatewayRef`); the probe runs once per runtime.
 
+Two rules only report and never fail: each worker pool's privilege mode,
+and each pool's runtimes with its Firecracker backend. The runtimes are the
+ones the workers will offer, worked out from their own settings by the same
+rule sandboxd uses. Workers of one pool that differ are listed apart.
+
 In pod mode (section 12), found from the worker pods' own settings, no pod
 may be privileged at all. The rules that start "in pod mode" run in place
 of the privileged worker namespace and the worker egress policy, and the
@@ -710,6 +715,7 @@ plugin that ignores it, the probe reaches the Kubernetes API and fails.
 - no DNS provider token in the pods
 - privileged containers only in the worker pods' runtime and agent
 - each worker pool's privilege mode
+- each worker pool's runtimes and Firecracker backend
 - the worker namespace's Pod Security label is privileged
 - in pod mode, the worker namespace enforces restricted Pod Security
 - the release namespace enforces restricted Pod Security

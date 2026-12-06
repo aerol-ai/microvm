@@ -333,6 +333,7 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	addFederation(&pod.Spec, in.Cluster)
 	if n.Spec.Role == v1.RoleWorker && in.Pool != nil {
 		setPoolRuntimes(&pod.Spec, in.Pool.Runtimes)
+		mirrorOfferEnv(&pod.Spec)
 		setEgressRanges(&pod.Spec, in.Addresses)
 		useEgressFloorFile(&pod.Spec, c.Name)
 	}
@@ -780,6 +781,37 @@ func setPoolRuntimes(spec *corev1.PodSpec, runtimes []string) {
 		env = append(env, corev1.EnvVar{Name: "SB_CONTAINER_RUNTIME", Value: list[0]})
 	}
 	setEnv(spec, AgentContainer, env)
+}
+
+// offerEnv are the agent settings that decide which runtimes a worker
+// offers (sandboxd's config.RuntimeOfferFromEnv), which its preflight reads
+// to end its report with them (plans/security-gaps-m1-m4.md §11).
+var offerEnv = []string{"SB_HOST_RUNTIMES", "SB_CONTAINER_RUNTIME", "SB_ENABLE_WASM", "SB_ENABLE_ISOLATE", "SB_ENABLE_FIRECRACKER", "SB_FIRECRACKER_BACKEND"}
+
+// mirrorOfferEnv gives the worker's preflight the agent's final offer
+// settings, after setPoolRuntimes made them the pool's: the chart renders
+// the chart-wide values, so without this a gVisor-only pool's preflight
+// would report runc too. A template with no preflight (an older chart) is
+// left as it is.
+func mirrorOfferEnv(spec *corev1.PodSpec) {
+	i := containerIndex(spec.InitContainers, PreflightContainer)
+	if i < 0 {
+		return
+	}
+	agent := spec.Containers[containerIndex(spec.Containers, AgentContainer)].Env
+	pre := &spec.InitContainers[i]
+	env := make([]corev1.EnvVar, 0, len(pre.Env))
+	for _, e := range pre.Env {
+		if !slices.Contains(offerEnv, e.Name) {
+			env = append(env, e)
+		}
+	}
+	for _, name := range offerEnv {
+		if v := envValue(agent, name); v != "" {
+			env = append(env, corev1.EnvVar{Name: name, Value: v})
+		}
+	}
+	pre.Env = env
 }
 
 // setEnv sets each of env on container name, replacing a value the

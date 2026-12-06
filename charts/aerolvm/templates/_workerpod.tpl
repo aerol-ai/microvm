@@ -131,6 +131,11 @@ initContainers:
     imagePullPolicy: {{ $root.Values.image.pullPolicy }}
     command: ["sandboxd", "preflight", "--pod"{{ if $root.Values.worker.firecracker.enabled }}, {{ ternary "--nitro" "--kvm" $nitro | quote }}{{ end }}]
     terminationMessagePolicy: FallbackToLogsOnError
+    # The agent's settings that decide which runtimes it offers, so the
+    # report ends with what this worker will offer (_runtimes.tpl).
+    # Settings only, no secret.
+    env:
+      {{- include "aerolvm.workerOfferEnv" $root | nindent 6 }}
     securityContext:
       runAsUser: 65532
       runAsGroup: 65532
@@ -608,11 +613,7 @@ containers:
       # while the helper still writes there.
       - { name: RCLONE_CACHE_DIR, value: /var/lib/sandboxd/rclone-cache }
       {{- end }}
-      {{- $runtimes := list "docker" "gvisor" }}
-      {{- if $root.Values.worker.wasm.enabled }}{{ $runtimes = append $runtimes "wasm" }}{{ end }}
-      {{- if $root.Values.worker.isolate.enabled }}{{ $runtimes = append $runtimes "isolate" }}{{ end }}
-      {{- if $root.Values.worker.firecracker.enabled }}{{ $runtimes = append $runtimes (ternary "firecracker-nitro" "firecracker" $nitro) }}{{ end }}
-      - { name: SB_HOST_RUNTIMES, value: {{ join "," $runtimes | quote }} }
+      - { name: SB_HOST_RUNTIMES, value: {{ include "aerolvm.workerRuntimes" $root | quote }} }
       {{- if $wasm }}
       # WASM workers start under the runtime container's sandboxes group
       # (SB_HOST_PROCESS_CGROUP_PARENT defaults to the containerd parent).

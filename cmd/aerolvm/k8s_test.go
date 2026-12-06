@@ -218,8 +218,12 @@ func TestK8sVerifyPasses(t *testing.T) {
 	}
 	// No Gateway API in this cluster, so no route checks; one namespace, so
 	// no release namespace check.
-	if len(checks) != 12 {
-		t.Fatalf("%d checks, want 12: %+v", len(checks), checks)
+	if len(checks) != 13 {
+		t.Fatalf("%d checks, want 13: %+v", len(checks), checks)
+	}
+	// The chart sets no runtime here: sandboxd offers docker alone.
+	if got := k8sResults(checks)[k8sRuleRuntimes]; got != "pass: (single mode) (1): docker" {
+		t.Fatalf("runtimes = %q", got)
 	}
 	if got := k8sResults(checks)[k8sRulePrivilegeMode]; got != "pass: (single mode): single 1" {
 		t.Fatalf("privilege mode = %q", got)
@@ -311,6 +315,57 @@ func TestK8sVerifySplitWorker(t *testing.T) {
 	}
 	if got := k8sPrivilegeModes([]k8sPod{server}); got.Result != k8sSkip {
 		t.Errorf("no workers = %+v", got)
+	}
+}
+
+// Each worker pool's runtimes and Firecracker backend (plan §11), worked
+// out from the agent's settings by sandboxd's own rule: a switch adds its
+// runtime to the pool's list, a listed runtime whose switch is off is not
+// offered, and the last value of a setting set twice is the one read.
+// Workers of one pool that differ are listed apart. It only reports.
+func TestK8sPoolRuntimes(t *testing.T) {
+	worker := func(name, pool string, env ...string) k8sPod {
+		var p k8sPod
+		p.Metadata.Name = name
+		p.Metadata.Labels = map[string]string{k8sComponent: "worker"}
+		if pool != "" {
+			p.Metadata.Labels["aerolvm.io/pool"] = pool
+		}
+		c := k8sContainer{Name: "agent"}
+		for i := 0; i+1 < len(env); i += 2 {
+			c.Env = append(c.Env, struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			}{env[i], env[i+1]})
+		}
+		// Another container's settings are not the agent's.
+		p.Spec.Containers = []k8sContainer{{Name: "runtime", Env: c.Env[:0:0]}, c}
+		return p
+	}
+	kvm := []string{"SB_NODE_ROLE", "worker", "SB_HOST_RUNTIMES", "docker,gvisor", "SB_ENABLE_FIRECRACKER", "true"}
+	nitro := []string{"SB_HOST_RUNTIMES", "gvisor", "SB_ENABLE_FIRECRACKER", "true", "SB_FIRECRACKER_BACKEND", "nitro",
+		"SB_FIRECRACKER_NITRO_MODE", "confidential"}
+	var server k8sPod
+	server.Metadata.Labels = map[string]string{k8sComponent: "server"}
+	for _, tc := range []struct {
+		name string
+		pods []k8sPod
+		want k8sCheck
+	}{
+		{"no workers", []k8sPod{server}, k8sCheck{Result: k8sSkip, Detail: "no worker pods"}},
+		{"a single-mode worker with nothing switched on", []k8sPod{worker("w", "")}, k8sCheck{Result: k8sPass, Detail: "(single mode) (1): docker"}},
+		{"KVM and confidential Nitro pools", []k8sPod{worker("a", "kvm", kvm...), worker("b", "kvm", kvm...), worker("c", "nitro", nitro...), server},
+			k8sCheck{Result: k8sPass, Detail: "kvm (2): docker,gvisor,firecracker, Firecracker on kvm; nitro (1): gvisor,firecracker-nitro, Firecracker on nitro, confidential"}},
+		{"a pool mid-change, a list overridden, a switch off", []k8sPod{
+			worker("a", "general", "SB_HOST_RUNTIMES", "docker,gvisor,wasm"),
+			worker("b", "general", "SB_HOST_RUNTIMES", "docker,gvisor,wasm", "SB_ENABLE_WASM", "true"),
+			worker("c", "general", "SB_HOST_RUNTIMES", "docker", "SB_HOST_RUNTIMES", "docker,gvisor,wasm", "SB_ENABLE_WASM", "true")},
+			k8sCheck{Result: k8sPass, Detail: "general (1): docker,gvisor; general (2): docker,gvisor,wasm"}},
+	} {
+		got := k8sPoolRuntimes(tc.pods)
+		if got.Name != k8sRuleRuntimes || got.Result != tc.want.Result || got.Detail != tc.want.Detail {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -454,7 +509,9 @@ const (
     "volumes":[{"name":"join","secret":{"secretName":"prod-worker-a-join","items":[{"key":"join_url","path":"join_url"},{"key":"token","path":"token"},{"key":"ca_cert_hash","path":"ca_cert_hash"}]}}],
     "containers":[
     {"name":"runtime","image":"ghcr.io/aerol-ai/aerolvm-runtime:v1","securityContext":{"privileged":true}},
-    {"name":"agent","image":"ghcr.io/aerol-ai/aerolvm:v1","ports":[{"containerPort":21212}],"securityContext":{"privileged":true}},
+    {"name":"agent","image":"ghcr.io/aerol-ai/aerolvm:v1","ports":[{"containerPort":21212}],"securityContext":{"privileged":true},
+     "env":[{"name":"SB_NODE_ROLE","value":"worker"},{"name":"SB_HOST_RUNTIMES","value":"docker,gvisor"},{"name":"SB_ENABLE_FIRECRACKER","value":"true"},
+       {"name":"SB_HOST_RUNTIMES","value":"gvisor"}]},
     {"name":"edge","image":"ghcr.io/aerol-ai/aerolvm-edge:v1"}]},
   "status":{"podIP":"10.244.2.9"}}]}`
 	k8sClusterWorkerPolicy = `{"items":[{"metadata":{"name":"prod-worker-egress"},"spec":{
@@ -527,7 +584,7 @@ func TestK8sVerifyClusterModePasses(t *testing.T) {
 		}
 	}
 	got := k8sResults(checks)
-	if len(checks) != 17 || got[k8sReleaseNSCheck] == "" || got[k8sRoutesAccepted] == "" || got[k8sLinksPassthrough] == "" {
+	if len(checks) != 18 || got[k8sReleaseNSCheck] == "" || got[k8sRoutesAccepted] == "" || got[k8sLinksPassthrough] == "" {
 		t.Fatalf("%d checks: %+v", len(checks), checks)
 	}
 	for check, want := range map[string]string{
@@ -538,8 +595,11 @@ func TestK8sVerifyClusterModePasses(t *testing.T) {
 		k8sRuleIngress:       "pass: prod-worker-a (prod-worker-ingress)",
 		k8sRuleServerIngress: "pass: prod-server-0 (prod-server-ingress)",
 		k8sIMDSCheck:         "pass: 1 EC2 instance(s)",
-		k8sRoutesAccepted:    "pass: HTTPRoute prod-api, TLSRoute prod-links, TCPRoute prod-ssh",
-		k8sLinksPassthrough:  "pass: Gateway infra/bank-gw listener links",
+		// The operator set the pool's list after the chart's: the last value
+		// is the one sandboxd reads, and the switch adds Firecracker.
+		k8sRuleRuntimes:     "pass: (single mode) (1): gvisor,firecracker, Firecracker on kvm",
+		k8sRoutesAccepted:   "pass: HTTPRoute prod-api, TLSRoute prod-links, TCPRoute prod-ssh",
+		k8sLinksPassthrough: "pass: Gateway infra/bank-gw listener links",
 		"images signed by the AerolVM release workflow": "pass: ghcr.io/aerol-ai/aerolvm-edge:v1, ghcr.io/aerol-ai/aerolvm-operator:v1",
 	} {
 		if !strings.HasPrefix(got[check], want) {
@@ -705,7 +765,7 @@ func TestK8sVerifyCommand(t *testing.T) {
 		Checks []k8sCheck `json:"checks"`
 	}
 	h.jsonOut(&out)
-	if !out.OK || len(out.Checks) != 12 || strings.Contains(h.stderr.String(), "warning") {
+	if !out.OK || len(out.Checks) != 13 || strings.Contains(h.stderr.String(), "warning") {
 		t.Fatalf("%+v %s", out, h.stderr.String())
 	}
 
