@@ -14,7 +14,7 @@ To compare the options themselves (their walls, speed and features), see [Choose
 | Option | `runtime` value | Helm values | Machine it needs | Not with |
 |---|---|---|---|---|
 | Container (runc) | `docker` | On by default. | Any Linux node. | |
-| gVisor | `gvisor` | On by default. `worker.defaultRuntime: gvisor` makes it the default. | Any Linux node. | |
+| gVisor | `gvisor` | On by default. `worker.defaultRuntime: gvisor` makes it each worker's default (in cluster mode, see below). | Any Linux node. | |
 | Firecracker (KVM) | `firecracker` | `worker.firecracker.enabled: true` | `/dev/kvm`: a metal machine, or an m7i, c7i, r7i, m8i, c8i or r8i machine with nested virtualization on. | `privilegeMode: split`, pod mode |
 | Nitro Firecracker | `firecracker-nitro` | `worker.firecracker.enabled: true` and `worker.firecracker.backend: nitro` | An x86 M5 to M9, C5 to C9 or R5 to R9 machine, `xlarge` or bigger, launched with Nitro Enclaves on, with the Amazon Linux 2023 kernel 6.18 image and a memory pool for the VMs. Such a machine cannot also have nested virtualization, so it cannot run KVM Firecracker. | `privilegeMode: split`, pod mode |
 | Confidential | `firecracker-nitro` | The Nitro values, plus `worker.firecracker.nitroMode: confidential` | A Nitro machine, as above. | `privilegeMode: split`, pod mode, `worker.firecracker.nitroParkedPool` |
@@ -24,7 +24,7 @@ To compare the options themselves (their walls, speed and features), see [Choose
 
 If you turn on an option together with anything in its **Not with** cell, `helm install` stops and says why. Each worker also checks its machine before it starts: `/dev/kvm` for Firecracker, and Nitro Enclaves, the kernel and the memory pool for Nitro. A worker on a machine that fails a check never takes a sandbox.
 
-Each option has its own warm pool setting, off by default: `worker.firecracker.warmPool.depth` (KVM, per template), `worker.firecracker.nitroParkedPool` (Nitro, per image and size) and `podMode.warmPool.enabled` (pod mode). See [Helm values](/kubernetes/values/).
+The WASM and V8 isolate warm pools are on by default once those runtimes are on. The other warm pools are off by default, each with its own setting: `worker.firecracker.warmPool.depth` (KVM, per template), `worker.firecracker.nitroParkedPool` (Nitro, per image and size) and `podMode.warmPool.enabled` (pod mode). See [Helm values](/kubernetes/values/).
 
 ## How the values reach each node pool
 
@@ -33,16 +33,19 @@ In single mode (`mode: single`), one worker pod runs everything the values turn 
 In cluster mode (`mode: cluster`), each entry in `cluster.workerPools` is one kind of worker machine, matched to a node pool by its `nodeSelector` and `tolerations`. The `worker` values apply to every pool. So:
 
 - **Firecracker, WASM and V8 isolates are on in every pool or in none.** With `worker.firecracker.enabled`, every worker checks for `/dev/kvm` (or for Nitro), so every pool needs such machines. One cluster runs `firecracker` or `firecracker-nitro`, never both.
-- **A pool's `runtimes` picks between `docker` and `gvisor`.** `runc` and `docker` mean the same thing here. A pool with `runtimes: [gvisor]` never runs a sandbox on runc. If the default runtime is not in the list, the pool's first runtime becomes its default. You may also list `firecracker`, `firecracker-nitro`, `wasm` or `isolate`, as the examples below do, to show what the pool runs. Listing them does not turn them on or off: the `worker` values do that.
+- **A pool's `runtimes` picks between `docker` and `gvisor`.** `runc` and `docker` mean the same thing here. A pool with `runtimes: [gvisor]` never runs a sandbox on runc. After those names you may list `firecracker`, `firecracker-nitro`, `wasm` or `isolate`, as the examples below do, to show what the pool runs. Listing them does not turn them on or off: the `worker` values do that.
+- **List `docker`, `runc` or `gvisor` first.** If `worker.defaultRuntime` is not in the list, the AerolVM operator (the controller that manages worker pools) makes the first name the pool's default. A worker refuses to start with a VM, WASM or V8 default, so `runtimes: [firecracker-nitro]` alone leaves the pool's workers failing at start.
 - **A pool with `runtimes` set labels its workers** `aerolvm.io/pool=<pool name>`. A create can ask for that label in `placement.labels`, to run on that pool only.
 
 A create never names a node pool. It names a runtime, and AerolVM sends it to a worker that offers that runtime. If no worker offers it, the create fails and lists the runtimes that are offered.
+
+**In cluster mode, always set `runtime`.** Today a create with no runtime goes to a worker that runs `docker`. In a cluster where no pool runs `docker`, it finds no worker. `worker.defaultRuntime` sets each worker's own default and its warm pool; it does not change which worker a create with no runtime goes to.
 
 ## Example layouts
 
 ### gVisor only, on ordinary machines
 
-The simplest layout for untrusted code. Every sandbox runs on gVisor, and no sandbox runs on runc.
+The simplest layout for untrusted code. Every sandbox runs on gVisor, and no sandbox runs on runc. Set `runtime: "gvisor"` on each create (see above): no worker here runs `docker`.
 
 ```yaml title="values.yaml (part)"
 mode: cluster
@@ -63,7 +66,7 @@ cluster:
 
 ### runc for trusted code, gVisor for the rest
 
-Two pools on ordinary machines. A create with `runtime: "docker"` goes to the `trusted` pool, and one with `runtime: "gvisor"`, or with no runtime, goes to `untrusted`.
+Two pools on ordinary machines. A create with `runtime: "docker"` goes to the `trusted` pool, and one with `runtime: "gvisor"` goes to `untrusted`. Set `runtime` on each create (see above).
 
 ```yaml title="values.yaml (part)"
 mode: cluster
@@ -207,11 +210,14 @@ cluster:
         log.Fatal(err)
     }
     for _, runtime := range runtimes {
-        nodes := "-"
+        backend, nodes := "-", "-"
+        if runtime.Backend != "" {
+            backend = runtime.Backend
+        }
         if runtime.Nodes != nil {
             nodes = strconv.Itoa(*runtime.Nodes)
         }
-        fmt.Println(runtime.Name, runtime.Backend, runtime.Available, nodes)
+        fmt.Println(runtime.Name, backend, runtime.Available, nodes)
     }
     ```
   </TabItem>
@@ -237,8 +243,9 @@ cluster:
     MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
 
     for (RuntimeInfo runtime : client.runtimes().list()) {
+        String backend = runtime.backend == null ? "-" : runtime.backend;
         String nodes = runtime.nodes == null ? "-" : runtime.nodes.toString();
-        System.out.println(runtime.name + " " + runtime.backend + " " + runtime.available + " " + nodes);
+        System.out.println(runtime.name + " " + backend + " " + runtime.available + " " + nodes);
     }
     ```
   </TabItem>
