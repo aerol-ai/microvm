@@ -67,7 +67,7 @@ What each column means:
 - **Confidential**: the machine the sandbox runs on cannot read its memory. Only `firecracker-nitro` can be confidential, and only on nodes where the operator turned that on. `runtimes.list()` says `true` only while such a node exists. See [Confidential sandboxes](/confidential-sandboxes/).
 - **Limits**: limits the operator cannot change. `min_memory_mb` is the least memory a create may ask for: a `firecracker-nitro` sandbox needs at least 256 MiB, in an even number of MiB. `max_checkpoint_memory_mb` is the most memory a checkpoint can bring back: a bigger WebAssembly sandbox still runs, but cannot be saved and brought back after a clean shutdown or a move.
 
-Confidential and pod mode are not runtime names, so they have no row here. A confidential sandbox is a `firecracker-nitro` sandbox on a confidential node. In pod mode, `docker` and `gvisor` sandboxes have no snapshots, pause or moves. `runtimes.list()` does not show this: it still shows the normal rows.
+Confidential and pod mode are not runtime names, so they have no row here. A confidential sandbox is a `firecracker-nitro` sandbox on a confidential node. In pod mode, `docker` and `gvisor` sandboxes have no snapshots, pause or moves. This table keeps each runtime's own row, but `runtimes.list()` shows pod mode's limits for a runtime that only pod-mode nodes offer.
 
 ### What each one runs
 
@@ -179,7 +179,7 @@ Each runtime in the list has:
 - **`features`**: what it can do. `snapshots` (save it as an image), `pause` (a stop keeps memory), `moves` (what it keeps when the cluster moves it to another server: `memory`, `disk` or `none`), `warm_pool` (how a create can start warm: `snapshot`, `parked` or `none`) and `confidential`.
 - **`limits`**: fixed limits, when it has any: `min_memory_mb` (the least memory a create may ask for) and `max_checkpoint_memory_mb` (the most memory a checkpoint can bring back).
 
-Each SDK spells the names its own way, such as `warmPool` in TypeScript and `warm_pool` in Rust. Anyone who can read sandboxes can ask. The list never names a server. Only fleet admins also get `nodes`, the number of servers that offer each runtime.
+Each SDK spells the names its own way, such as `warmPool` in TypeScript and `warm_pool` in Rust. Anyone who can read sandboxes can ask. The list never names a server. Only fleet admins also get `nodes`, the number of servers that offer each runtime, and `free`: the free CPU and memory on those servers, one entry per node pool (plus free Nitro vCPUs and VM memory for `firecracker-nitro`).
 
 From a terminal, `aerolvm get runtimes` prints the same list as a table (see [CLI](/cli/#kubectl-style-commands)). AI agents get it from the MCP tool `list_runtimes` (see [MCP](/mcp/#what-the-agent-can-do)).
 

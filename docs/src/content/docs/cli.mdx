@@ -623,7 +623,7 @@ Every sandbox the CLI creates gets the tag `aerolvm.created_by=cli`. Find them w
 
 ### Sandbox types
 
-- **Which runtimes you can use.** `aerolvm get runtimes` lists every runtime, its kind of isolation, and `AVAILABLE` when this server or cluster offers it now. Pass one of those names to `aerolvm create --runtime`. Fleet admins also see `NODES` with `-o wide`: how many servers offer each one. See [Choose a runtime](/choose-isolation/).
+- **Which runtimes you can use.** `aerolvm get runtimes` lists every runtime, its kind of isolation, and `AVAILABLE` when this server or cluster offers it now. Pass one of those names to `aerolvm create --runtime`. Fleet admins also see `NODES` and `FREE` with `-o wide`: how many servers offer each one, and how much CPU and memory they have left. See [Choose a runtime](/choose-isolation/).
 - **WebAssembly sandboxes** run a command and print the output when it ends. They pass no input, and `-i`, `-t` and `shell` are refused. `cp -r` is refused too: a WebAssembly sandbox has no `tar`.
 - **V8 isolate sandboxes** run one request handler, with no shell and no files. `shell`, `exec`, `cp` and `ls` fail with `unsupported_runtime`. Call the handler from an SDK instead. See [V8 isolate](/isolate-sandbox/).
 

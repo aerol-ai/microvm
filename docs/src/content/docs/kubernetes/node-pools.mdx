@@ -174,7 +174,7 @@ cluster:
 
 ## Check what each pool offers
 
-- **`aerolvm get runtimes -o wide`** lists every runtime and whether the cluster offers it now. Fleet admins also see `NODES`: how many workers offer each one. A new pool counts once its workers join the cluster.
+- **`aerolvm get runtimes -o wide`** lists every runtime and whether the cluster offers it now. Fleet admins also see `NODES`, how many workers offer each one, and `FREE`, the CPU and memory those workers have left (`-o json` splits it by pool). A new pool counts once its workers join the cluster.
 - **A worker that fails its machine check** has the state `Failed`. Its `AerolNode` says which check failed: `kubectl -n aerolvm-system get aerolnode <name> -o jsonpath='{.status.reason}'`.
 - **The install notes** that `helm install` and `helm upgrade` print list what each pool offers, and the runtime a create that names none gets there.
 - **`aerolvm get nodes -o wide`** adds three columns at the end: `PRIVILEGE` (`single`, `split` or `pod`), `BACKEND` (`kvm` or `nitro`, for Firecracker VMs) and `RUNTIMES` (what the node offers). A node shows `-` when it reports none: a server, or a node on an older version. `aerolvm describe node <name>` shows the same three.
@@ -183,7 +183,7 @@ cluster:
 
 ## Same thing from the SDK
 
-`runtimes.list()` returns what `aerolvm get runtimes` prints. Run it with a fleet admin's token to see how many workers offer each runtime. Other callers get no counts.
+`runtimes.list()` returns what `aerolvm get runtimes` prints. Run it with a fleet admin's token to see how many workers offer each runtime (`nodes`) and the room they have left (`free`). Other callers get neither.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
