@@ -7,6 +7,7 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
@@ -17,6 +18,14 @@ import (
 const mcpCanary = "bank-canary-mcp"
 
 const mcpDigestImage = "registry.example.com/app@sha256:036f7e8d5057764d9232a53b0014d766076eb9ecb8189d62679121b43b57f2ac"
+
+// roleOpts are the options of a local server started with an AWS role
+// (`aerolvm mcp --role-tag ... --aws-role-arn ...`), as a confidential
+// create on a KMS node needs.
+func roleOpts(o Options) Options {
+	o.RoleTag, o.AWSRoleARN = agenttoolstest.RoleTag, agenttoolstest.RoleARN
+	return o
+}
 
 // connectWithEnvKey is connect for Tools that seal to envKey, the way
 // `aerolvm mcp` builds them from the user's settings.
@@ -35,16 +44,18 @@ func connectWithEnvKey(t *testing.T, fake *agenttoolstest.Server, envKey []byte,
 	return e
 }
 
-// TestSandboxCreateConfidential: the local server seals the model's env on
-// this machine to the key it started with. The env reaches the guest
-// (EnvKey.Open) and nothing else: not the create in the clear, not the
-// tool's result. Without a key the tool says how the user sets one, and
-// an unknown profile is refused by the schema.
+// TestSandboxCreateConfidential: end to end against a node with KMS, as
+// a sealed env needs, the local server seals the model's env on this
+// machine to the key it started with, and sends the AWS role it started
+// with. The env reaches the guest (EnvKey.Open) and nothing else: not the
+// create in the clear, not the tool's result. The sandbox can stop there,
+// so the default idle stop stays. Without a key the tool says how the
+// user sets one, and an unknown profile is refused by the schema.
 func TestSandboxCreateConfidential(t *testing.T) {
 	key := agenttoolstest.NewEnvKey(t)
 	fake := agenttoolstest.New(t)
-	fake.Confidential = key.Info("team:a")
-	e := connectWithEnvKey(t, fake, key.PublicKey, Options{})
+	fake.Confidential, fake.ConfidentialKMS = key.Info("team:a"), true
+	e := connectWithEnvKey(t, fake, key.PublicKey, roleOpts(Options{}))
 
 	env := map[string]any{"API_TOKEN": mcpCanary}
 	r := e.call("sandbox_create", map[string]any{"name": "vault", "image": mcpDigestImage, "confidential": "sealed", "env": env})
@@ -56,8 +67,12 @@ func TestSandboxCreateConfidential(t *testing.T) {
 		t.Fatalf("the result holds the env value: %s", r.text)
 	}
 	fake.Observe(func(s *agenttoolstest.Server) {
-		if len(s.LastCreate.Env) != 0 || s.LastCreate.Confidential == nil {
-			t.Fatalf("sent env %v confidential %+v", s.LastCreate.Env, s.LastCreate.Confidential)
+		sent := s.LastCreate
+		if len(sent.Env) != 0 || sent.Confidential == nil || sent.Identity == nil || *sent.Identity != (models.IdentityRequest{RoleTag: agenttoolstest.RoleTag, AWSRoleARN: agenttoolstest.RoleARN}) {
+			t.Fatalf("sent env %v confidential %+v identity %+v", sent.Env, sent.Confidential, sent.Identity)
+		}
+		if lc := sent.Lifecycle; lc == nil || lc.StopIfIdleFor != DefaultStopIfIdle || lc.DestroyIfIdleFor != DefaultDestroyIfIdle {
+			t.Fatalf("lifecycle %+v, want the defaults: a sandbox with an AWS role on a KMS node stops", lc)
 		}
 		_, opened, err := key.Open(s.LastCreate.Confidential.SealedEnv)
 		if err != nil || !maps.Equal(opened, map[string]string{"API_TOKEN": mcpCanary}) {
@@ -76,7 +91,7 @@ func TestSandboxCreateConfidential(t *testing.T) {
 	}
 
 	// The same server without a key: refused, with the way to set one.
-	keyless := connectWithEnvKey(t, fake, nil, Options{})
+	keyless := connectWithEnvKey(t, fake, nil, roleOpts(Options{}))
 	r = keyless.call("sandbox_create", map[string]any{"name": "vault2", "image": mcpDigestImage, "confidential": "sealed", "env": env})
 	if !r.isError || !strings.Contains(r.text, "[code: invalid_argument]") || !strings.Contains(r.text, agenttools.EnvKeyFileVar) || strings.Contains(r.text, mcpCanary) {
 		t.Fatalf("keyless create = %+v", r)
@@ -123,8 +138,8 @@ func TestRemoteServerRefusesConfidentialEnv(t *testing.T) {
 	if !agenttools.IsCode(err, agenttools.CodeConfidentialRefused) || strings.Contains(err.Error(), mcpCanary) {
 		t.Fatalf("remote confidential env = %v, want confidential_refused", err)
 	}
-	if hint := agenttools.Classify(err).Hint; !strings.Contains(hint, "SDK") || !strings.Contains(hint, "aerolvm mcp") {
-		t.Fatalf("hint %q must point to an SDK or the local aerolvm mcp", hint)
+	if hint := agenttools.Classify(err).Hint; !strings.Contains(hint, "SDK") || !strings.Contains(hint, "aerolvm mcp") || !strings.Contains(hint, "--aws-role-arn") {
+		t.Fatalf("hint %q must point to an SDK or the local aerolvm mcp, with the role it needs", hint)
 	}
 	fake.Observe(func(s *agenttoolstest.Server) {
 		if s.CreatePosts != 0 || strings.Contains(strings.Join(s.Requests, " "), "/confidential") {
@@ -136,12 +151,15 @@ func TestRemoteServerRefusesConfidentialEnv(t *testing.T) {
 		t.Fatalf("remote confidential create without env = %+v %v", res, err)
 	}
 
-	// The same Tools on a local server still seal.
+	// The same Tools on a local server still seal, with an AWS role, on a
+	// node with KMS (the only kind that opens a sealed env).
 	local, err := New(tools, Options{}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	fake.Observe(func(s *agenttoolstest.Server) { s.ConfidentialKMS = true })
 	spec.Name, spec.Env = "vault-local", map[string]string{"API_TOKEN": mcpCanary}
+	spec.Identity = &models.IdentityRequest{RoleTag: agenttoolstest.RoleTag, AWSRoleARN: agenttoolstest.RoleARN}
 	if _, err := local.tools.GetOrCreate(context.Background(), spec); err != nil {
 		t.Fatalf("local confidential env = %v", err)
 	}
@@ -209,8 +227,8 @@ func TestCreateCapChecksExistingConfidential(t *testing.T) {
 func TestSandboxCreateArgsCannotPickTheKey(t *testing.T) {
 	user, taken := agenttoolstest.NewEnvKey(t), agenttoolstest.NewEnvKey(t)
 	fake := agenttoolstest.New(t)
-	fake.Confidential = taken.Info("team:a")
-	e := connectWithEnvKey(t, fake, user.PublicKey, Options{})
+	fake.Confidential, fake.ConfidentialKMS = taken.Info("team:a"), true
+	e := connectWithEnvKey(t, fake, user.PublicKey, roleOpts(Options{}))
 	takenKey := base64.StdEncoding.EncodeToString(taken.PublicKey)
 
 	base := func(name string) map[string]any {
@@ -299,4 +317,130 @@ func createInputProps(t *testing.T, e *env) map[string]propSchema {
 func createPosts(fake *agenttoolstest.Server) (n int) {
 	fake.Observe(func(s *agenttoolstest.Server) { n = s.CreatePosts })
 	return n
+}
+
+// TestSandboxCreateArgsCannotPickTheRole: which AWS role a confidential
+// sandbox runs as is the user's choice, made when the server starts, never
+// the model's. The schema has no argument for it, and each free-text
+// argument sandbox_create takes (whatever its name, including ones added
+// later), set in turn to another role, changes nothing: every create sent
+// carries the role the server started with, and a server started with
+// none sends none.
+func TestSandboxCreateArgsCannotPickTheRole(t *testing.T) {
+	const otherRole = "arn:aws:iam::000000000000:role/test-other"
+	for name := range createInputProps(t, newEnv(t, Options{})) {
+		if strings.Contains(name, "role") || strings.Contains(name, "identity") || strings.Contains(name, "arn") {
+			t.Fatalf("sandbox_create takes %q: the role must come from the user's settings", name)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		opts Options
+		kms  bool
+		want *models.IdentityRequest
+	}{
+		{"started with a role", roleOpts(Options{}), true, &models.IdentityRequest{RoleTag: agenttoolstest.RoleTag, AWSRoleARN: agenttoolstest.RoleARN}},
+		{"started with none", Options{}, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := agenttoolstest.New(t)
+			info := models.NewConfidentialInfo(agenttools.ConfidentialProfiles)
+			fake.Confidential, fake.ConfidentialKMS = &info, tc.kms
+			fake.Confidential.Owner = "team:a"
+			e := connectWithEnvKey(t, fake, nil, tc.opts)
+			base := func(name string) map[string]any {
+				return map[string]any{"name": name, "image": mcpDigestImage, "confidential": "open"}
+			}
+			tried, posts := 0, 0
+			for prop, schema := range createInputProps(t, e) {
+				if _, set := base("")[prop]; set || schema.Enum != nil {
+					continue
+				}
+				var v any
+				switch {
+				case schema.has("string"):
+					v = otherRole
+				case schema.has("array"):
+					v = []any{otherRole}
+				case schema.has("object"):
+					v = map[string]any{"aws_role_arn": otherRole, "role_tag": "other", "AWS_ROLE_ARN": otherRole}
+				default:
+					continue
+				}
+				args := base("box-" + strings.ReplaceAll(prop, "_", "-"))
+				args[prop] = v
+				r := e.call("sandbox_create", args)
+				tried++
+				fake.Observe(func(s *agenttoolstest.Server) {
+					if s.CreatePosts == posts {
+						return
+					}
+					posts = s.CreatePosts
+					if got := s.LastCreate.Identity; (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+						t.Fatalf("with %s set to another role the create carried identity %+v (result %+v)", prop, got, r)
+					}
+				})
+			}
+			if tried == 0 || posts == 0 {
+				t.Fatalf("tried %d arguments, %d creates sent: nothing checked", tried, posts)
+			}
+		})
+	}
+}
+
+// TestSandboxCreateConfidentialLifecycle: the server's default idle stop
+// is left out of a confidential create only where no node that takes the
+// create would take it: no AWS role means a node without KMS, which
+// refuses stop timers. A stop the user set is sent as set, and refused
+// there with the node's reason; `--stop-if-idle 0` turns the idle stop
+// off for every create. Ordinary creates get the defaults and no role.
+func TestSandboxCreateConfidentialLifecycle(t *testing.T) {
+	minutes := func(m int) *time.Duration { d := time.Duration(m) * time.Minute; return &d }
+	defaults := &models.Lifecycle{StopIfIdleFor: DefaultStopIfIdle, DestroyIfIdleFor: DefaultDestroyIfIdle}
+	noStop := &models.Lifecycle{DestroyIfIdleFor: DefaultDestroyIfIdle}
+	for _, tc := range []struct {
+		name         string
+		opts         Options
+		kms          bool
+		confidential bool
+		want         *models.Lifecycle // what the create sent
+		role         bool              // the create carried the server's role
+		refused      string            // "" is created
+	}{
+		{name: "no KMS: the default stop is left out", confidential: true, want: noStop},
+		{name: "no KMS: a stop the user set is sent and refused", opts: Options{StopIfIdle: minutes(10)}, confidential: true,
+			want: &models.Lifecycle{StopIfIdleFor: 10 * time.Minute, DestroyIfIdleFor: DefaultDestroyIfIdle}, refused: "stop timers"},
+		// No node without KMS takes a role, so the default stop stays;
+		// the node names the first rule the create breaks (its stop).
+		{name: "no KMS: a role is refused", opts: roleOpts(Options{}), confidential: true, want: defaults, role: true, refused: "refused for a confidential sandbox"},
+		{name: "KMS: the defaults stay", opts: roleOpts(Options{}), kms: true, confidential: true, want: defaults, role: true},
+		{name: "KMS: no role is refused", kms: true, confidential: true, want: noStop, refused: "aws_role_arn"},
+		{name: "ordinary: the defaults, no role", opts: roleOpts(Options{}), want: defaults},
+		{name: "stop off", opts: Options{StopIfIdle: minutes(0)}, want: noStop},
+		{name: "stop off, confidential", opts: Options{StopIfIdle: minutes(0)}, confidential: true, want: noStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := agenttoolstest.New(t)
+			info := models.NewConfidentialInfo(agenttools.ConfidentialProfiles)
+			fake.Confidential, fake.ConfidentialKMS = &info, tc.kms
+			e := connectWithEnvKey(t, fake, nil, tc.opts)
+			args := map[string]any{"name": "box", "image": mcpDigestImage}
+			if tc.confidential {
+				args["confidential"] = "open"
+			}
+			r := e.call("sandbox_create", args)
+			if tc.refused == "" && r.isError || tc.refused != "" && (!r.isError || !strings.Contains(r.text, "[code: confidential_refused]") || !strings.Contains(r.text, tc.refused)) {
+				t.Fatalf("create = %+v, want refused naming %q", r, tc.refused)
+			}
+			fake.Observe(func(s *agenttoolstest.Server) {
+				sent := s.LastCreate
+				if lc := sent.Lifecycle; (lc == nil) != (tc.want == nil) || lc != nil && *lc != *tc.want {
+					t.Fatalf("sent lifecycle %+v, want %+v", lc, tc.want)
+				}
+				if (sent.Identity != nil) != tc.role {
+					t.Fatalf("sent identity %+v, want the server's role: %v", sent.Identity, tc.role)
+				}
+			})
+		})
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -82,6 +83,8 @@ func TestParseQueryRejects(t *testing.T) {
 		"sandbox=a&read_only=maybe":        "read_only",
 		"sandbox=a&create_if_missing=yes":  "create_if_missing",
 		"sandbox=a&toolsets=core,shell":    "toolsets",
+		"sandbox=a&role_tag=confidential":  "role_tag",
+		"sandbox=a&aws_role_arn=arn":       "aws_role_arn",
 	} {
 		q, _ := url.ParseQuery(raw)
 		_, err := ParseQuery(q)
@@ -139,5 +142,45 @@ func TestAllowHostNeedsPinnedCreate(t *testing.T) {
 	var oe *OptionError
 	if err := o.Validate(); !errors.As(err, &oe) || oe.Param != "allow_host" || oe.Flag() != "--allow-host" {
 		t.Fatalf("Validate = %v", err)
+	}
+}
+
+// TestBindFlagsIdleTimers: a timer flag is set only when given, so
+// `--stop-if-idle 0` turns the idle stop off instead of meaning the
+// default, and --keep stays off even when a tool call sets its own
+// destroy timer (the flag defaults no longer override it).
+func TestBindFlagsIdleTimers(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		destroy time.Duration // the tool call's override
+		want    *models.Lifecycle
+	}{
+		{nil, 0, &models.Lifecycle{StopIfIdleFor: DefaultStopIfIdle, DestroyIfIdleFor: DefaultDestroyIfIdle}},
+		{[]string{"--stop-if-idle", "0"}, 0, &models.Lifecycle{DestroyIfIdleFor: DefaultDestroyIfIdle}},
+		{[]string{"--stop-if-idle", "0", "--destroy-if-idle", "0"}, 0, nil},
+		{[]string{"--stop-if-idle", "5m", "--destroy-if-idle", "2h"}, 0, &models.Lifecycle{StopIfIdleFor: 5 * time.Minute, DestroyIfIdleFor: 2 * time.Hour}},
+		{[]string{"--keep"}, time.Hour, &models.Lifecycle{DestroyIfIdleFor: time.Hour}},
+	} {
+		fs := flag.NewFlagSet("t", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		parse := BindFlags(fs)
+		if err := fs.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		opts, err := parse()
+		if err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		if got := opts.lifecycle(tc.destroy, true); (got == nil) != (tc.want == nil) || got != nil && *got != *tc.want {
+			t.Errorf("%v: lifecycle = %+v, want %+v", tc.args, got, tc.want)
+		}
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	parse := BindFlags(fs)
+	_ = fs.Parse([]string{"--stop-if-idle", "-1s"})
+	var oe *OptionError
+	if _, err := parse(); !errors.As(err, &oe) || oe.Flag() != "--stop-if-idle" {
+		t.Fatalf("a negative timer = %v", err)
 	}
 }

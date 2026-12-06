@@ -39,6 +39,35 @@ type CreateSpec struct {
 	// m1-m4.md §5, M3). Nil is an ordinary create. With it, Env is never
 	// sent as plain env: it is sealed here to the env key (Config.EnvKey).
 	Confidential *Confidential
+	// Identity gives the sandbox a cloud identity (the create's identity
+	// option): a role tag on the team's allow list and, for AWS, the role
+	// its SDKs assume. A confidential sandbox on a node with the customer's
+	// KMS key needs an AWS role, and one on a node without KMS takes none
+	// (models.RefuseConfidentialCreate). Front ends fill it from the user's
+	// own flags or settings, never from a model's tool call: which role a
+	// sandbox runs as is the user's choice.
+	Identity *models.IdentityRequest
+}
+
+// awsRole is the AWS role an identity names, or "".
+func awsRole(idr *models.IdentityRequest) string {
+	if idr == nil {
+		return ""
+	}
+	return strings.TrimSpace(idr.AWSRoleARN)
+}
+
+// StopTimersAllowed reports whether the create may carry a stop timer on
+// any node that takes it. An ordinary create may. A confidential one may
+// only on a node with the customer's KMS key, and its identity decides
+// which kind of node takes it (models.RefuseConfidentialCreate): with an
+// AWS role only a KMS node does, without one only a node without KMS,
+// which refuses stop timers. So a front end with a default idle stop (the
+// MCP server) leaves that default out of a confidential create with no
+// AWS role, and keeps it otherwise. GET /v1/confidential cannot say it:
+// it names no node kind.
+func (s CreateSpec) StopTimersAllowed() bool {
+	return s.Confidential == nil || awsRole(s.Identity) != ""
 }
 
 // SealsEnv reports whether the create has env to seal: a confidential
@@ -171,6 +200,18 @@ func (t *Tools) reuse(sb *microvm.Sandbox, spec CreateSpec) (CreateResult, error
 // it at start, never from a request (Config.EnvKey).
 const EnvKeyFileVar = "AEROLVM_ENV_KEY_FILE"
 
+// RoleTagVar and AWSRoleARNVar give the local MCP server's confidential
+// creates their identity (CreateSpec.Identity) when neither --role-tag
+// nor --aws-role-arn does. It reads them at start, never from a request.
+const (
+	RoleTagVar    = "AEROLVM_ROLE_TAG"
+	AWSRoleARNVar = "AEROLVM_AWS_ROLE_ARN"
+)
+
+// roleHint says where a create's AWS role comes from.
+const roleHint = "pass --role-tag and --aws-role-arn to aerolvm create, or start aerolvm mcp with them (or with " +
+	RoleTagVar + " and " + AWSRoleARNVar + " set); a tool call cannot set them"
+
 // prepareConfidential fills in a confidential create's field and makes the
 // refusals that need nothing from the server, before anything is sent.
 // The env leaves this process only sealed (GetOrCreate seals it, after a
@@ -181,8 +222,14 @@ const EnvKeyFileVar = "AEROLVM_ENV_KEY_FILE"
 //	   ├─ no env ─────────────────► create with the field
 //	   ├─ ServerSide ─────────────► confidential_refused (use an SDK or the local CLI)
 //	   ├─ no env key ─────────────► invalid_argument (set AEROLVM_ENV_KEY_FILE)
+//	   ├─ no AWS role ────────────► confidential_refused (pass --role-tag, --aws-role-arn)
 //	   └─ GetOrCreate: name exists? ─yes─► reuse (env not applied)
 //	        └─ no: SealEnv (refuses a key the server does not name) ─► create with the box
+//
+// The AWS role refusal is the node's own rule (models.RefuseConfidentialCreate
+// for a KMS node), made here because a sealed env opens only on a node
+// with the customer's KMS key (confidential.OpensSealedEnv): no node
+// could take this create, and the server's text would not name the flags.
 func (t *Tools) prepareConfidential(opts *sdktypes.CreateSandboxOptions, spec CreateSpec) error {
 	if spec.Confidential == nil {
 		return nil
@@ -200,13 +247,22 @@ func (t *Tools) prepareConfidential(opts *sdktypes.CreateSandboxOptions, spec Cr
 		return &Error{
 			Code:    CodeConfidentialRefused,
 			Message: "a confidential sandbox takes env only sealed on your own machine, and this MCP endpoint runs on a server, so it refuses env for one",
-			Hint:    "use an SDK, or the aerolvm CLI on your machine (aerolvm create --confidential --sealed-env, or a local aerolvm mcp), which seal env before it leaves; or create the sandbox here without env",
+			Hint: "use an SDK, or the aerolvm CLI on your machine (aerolvm create --confidential --sealed-env with --role-tag and --aws-role-arn, " +
+				"or a local aerolvm mcp started with them), which seal env before it leaves; or create the sandbox here without env",
 		}
 	case len(t.envKey) == 0:
 		return &Error{
 			Code:    CodeInvalidArgument,
 			Message: "a confidential sandbox's env is sealed on this machine to your env key, and no env key is set",
 			Hint:    "set " + EnvKeyFileVar + " or --env-key-file to a file with the env key's public half (aws kms get-public-key --query PublicKey --output text); a tool call cannot set it",
+		}
+	}
+	if err := models.RefuseConfidentialCreate(opts, true); err != nil {
+		return &Error{
+			Code:    CodeConfidentialRefused,
+			Message: "a sealed env opens only on a node with your KMS key, and that node takes a confidential sandbox only with an AWS role: the create needs identity with aws_role_arn",
+			Hint:    roleHint,
+			cause:   err,
 		}
 	}
 	return nil
@@ -219,17 +275,30 @@ func (t *Tools) prepareConfidential(opts *sdktypes.CreateSandboxOptions, spec Cr
 // not used either way: an existing sandbox keeps the env it was made with.
 // GetOrCreate runs it; a front end that answers with an existing sandbox
 // by itself (agentmcp at its create cap) must run it too.
+//
+// The AWS role must match too, none included: a confidential guest
+// measures it (PCR19, with the KMS key it reaches as that role), and the
+// customer's key policy pins that measurement, so a sandbox with another
+// role is another guest than the one asked for. The role tag is not
+// measured; a different one is only a warning, as on any create.
 func CheckExistingConfidential(sb *microvm.Sandbox, spec CreateSpec) error {
 	if spec.Confidential == nil || sb == nil {
 		return nil
 	}
 	got, profile := sb.Confidential, strings.ToLower(strings.TrimSpace(spec.Confidential.Profile))
+	gotRole := ""
+	if sb.Identity != nil {
+		gotRole = strings.TrimSpace(sb.Identity.AWSRoleARN)
+	}
 	var why string
 	switch {
 	case got == nil:
 		why = "is not confidential"
 	case profile != "" && got.Profile != profile:
 		why = fmt.Sprintf("runs the %q profile, not %q", got.Profile, profile)
+	case gotRole != awsRole(spec.Identity):
+		// Neither role is named: an ARN carries the account's ID.
+		why = "runs as another AWS role than this create asks for"
 	case len(spec.Env) > 0 && !got.SealedEnv:
 		why = "has no sealed env"
 	default:
@@ -266,6 +335,7 @@ func (t *Tools) createOptions(name string, spec CreateSpec) sdktypes.CreateSandb
 		Lifecycle:       spec.Lifecycle,
 		NetworkBlockAll: spec.BlockNetwork,
 		NetworkAllowOut: spec.AllowOut,
+		Identity:        spec.Identity,
 	}
 }
 
@@ -278,6 +348,12 @@ func (t *Tools) warnIfDifferent(existing *microvm.Sandbox, spec CreateSpec) {
 	}
 	if rt := strings.TrimSpace(spec.Runtime); rt != "" && existing.Runtime != "" && rt != existing.Runtime {
 		t.warn(fmt.Sprintf("sandbox %q already exists with runtime %s (requested %s); using the existing sandbox", existing.Name, existing.Runtime, rt))
+	}
+	// An identity asked for and not had: said, never named (an ARN
+	// carries the account's ID), so the caller does not think it took.
+	if want, got := spec.Identity, existing.Identity; want != nil &&
+		(got == nil || got.RoleTag != strings.TrimSpace(want.RoleTag) || got.AWSRoleARN != awsRole(want)) {
+		t.warn(fmt.Sprintf("sandbox %q already exists with another cloud identity than requested (role tag or AWS role); using the existing sandbox", existing.Name))
 	}
 }
 

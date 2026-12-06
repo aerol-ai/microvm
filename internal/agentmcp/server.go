@@ -225,7 +225,7 @@ func (s *Server) pinnedTarget(ctx context.Context, needShell bool) (*microvm.San
 		Name:      s.opts.Sandbox,
 		Image:     s.opts.Image,
 		Runtime:   s.opts.Runtime,
-		Lifecycle: s.opts.lifecycle(0),
+		Lifecycle: s.opts.lifecycle(0, true),
 		AllowOut:  s.opts.AllowHosts,
 	})
 	if err != nil {

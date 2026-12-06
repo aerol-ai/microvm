@@ -28,6 +28,7 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	env, tags := kvList{}, kvList{}
 	var allowHosts agenttools.HostList
 	var conf confidentialFlag
+	var roleTag, awsRoleARN string
 	sealed := &sealedEnv{getenv: a.getenv}
 	fs.Var(&conf, "confidential", "")
 	fs.Var(sealed, "sealed-env", "")
@@ -43,6 +44,8 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	fs.DurationVar(&destroy, "destroy-if-idle", 0, "")
 	fs.BoolVar(&blockNetwork, "block-network", false, "")
 	fs.Var(&allowHosts, "allow-host", "")
+	fs.StringVar(&roleTag, "role-tag", "", "")
+	fs.StringVar(&awsRoleARN, "aws-role-arn", "", "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, "create", err)
@@ -66,6 +69,10 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	if code, refused := a.checkConfidentialFlags(c, conf, sealed, env); refused {
 		return code
 	}
+	roleTag, awsRoleARN = strings.TrimSpace(roleTag), strings.TrimSpace(awsRoleARN)
+	if awsRoleARN != "" && roleTag == "" {
+		return a.usageError(c, "create", "--aws-role-arn needs --role-tag: the server takes an AWS role only with a role tag on your team's identity allow list")
+	}
 	if k, ok := findKind(name); ok {
 		// Still created: the name is valid. But `get <name>` now lists a kind.
 		a.note("aerolvm: warning: %q is also a kind, so `aerolvm get %s` lists %s; reach this sandbox with `aerolvm get sb %s`",
@@ -80,6 +87,12 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	}
 	if spec.Confidential = conf.spec(); spec.Confidential != nil {
 		spec.Env = sealed.orNil()
+	}
+	// Any create may carry an identity, as with the SDK's IdentityOptions;
+	// a confidential one with a sealed env needs the AWS role
+	// (agenttools refuses it without one, before any request).
+	if roleTag != "" {
+		spec.Identity = &models.IdentityRequest{RoleTag: roleTag, AWSRoleARN: awsRoleARN}
 	}
 	// The key is read only for a sealed env, so a stale
 	// AEROLVM_ENV_KEY_FILE breaks no other create.
