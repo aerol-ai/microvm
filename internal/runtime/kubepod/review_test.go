@@ -139,16 +139,16 @@ func TestStartRebuildsTheKeptSpec(t *testing.T) {
 	if err := d.specs.put(&tampered); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Start(context.Background(), testID); err != nil {
+	if _, err := d.Start(context.Background(), testPod); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	sent := f.get(testNS, testID)
+	sent := f.get(testNS, testPod)
 	sent.Status, sent.Metadata.UID, sent.Metadata.ResourceVersion, sent.Metadata.Namespace = nil, "", "", want.Metadata.Namespace
 	if !reflect.DeepEqual(sent.Spec, want.Spec) || !reflect.DeepEqual(sent.Metadata.Labels, want.Metadata.Labels) {
 		got, _ := json.Marshal(sent)
 		t.Fatalf("start sent %s\nwant the pod rendered from the sandbox's inputs", got)
 	}
-	kept, err := d.specs.get(testID)
+	kept, err := d.specs.get(testPod)
 	if err != nil || !reflect.DeepEqual(kept.Spec, want.Spec) {
 		t.Errorf("kept spec not replaced by the rebuilt one: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestStartRefusesAKeptSpecItCannotRead(t *testing.T) {
 				tc.cfg(&cfg)
 				d = newTestDriver(t, f, func(c *Config) { *c = cfg })
 			}
-			_, err = d.Start(context.Background(), testID)
+			_, err = d.Start(context.Background(), testPod)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Start = %v, want an error with %q", err, tc.want)
 			}
@@ -302,7 +302,7 @@ func TestFailedCreateLeavesNothing(t *testing.T) {
 	if _, err := d.Create(context.Background(), testReq, testID, "tok", nil); err == nil {
 		t.Fatal("want the pull error")
 	}
-	if f.get(testNS, testID) != nil {
+	if f.get(testNS, testPod) != nil {
 		t.Fatal("the failed create returned while its pod was still there")
 	}
 	f.setKubelet(runningKubelet)
@@ -337,7 +337,7 @@ func TestLatePodIsListedAndDestroyed(t *testing.T) {
 	f := newFakeAPI(t)
 	f.setGoneAfter(1)
 	d := newTestDriver(t, f, nil)
-	d.undoUnanswered(context.Background(), errors.New("no answer"), testID, testID)
+	d.undoUnanswered(context.Background(), errors.New("no answer"), testPod, testID)
 	if n := len(f.deleteCalls()); n != 0 {
 		t.Fatalf("clean-up deleted %d pods with none there", n)
 	}
@@ -357,13 +357,13 @@ func TestLatePodIsListedAndDestroyed(t *testing.T) {
 	if err := d.Destroy(context.Background(), stub); err != nil {
 		t.Fatalf("Destroy of the listed orphan: %v", err)
 	}
-	if f.get(testNS, testID) != nil {
+	if f.get(testNS, testPod) != nil {
 		t.Error("orphan pod still there")
 	}
 	if st, err := d.Inspect(context.Background(), testID); !sbruntime.InstanceGone(st, err) {
 		t.Errorf("Inspect after the sweep = %+v, %v; want gone", st, err)
 	}
-	if _, err := os.Stat(d.specs.path(testID)); err == nil {
+	if _, err := os.Stat(d.specs.path(testPod)); err == nil {
 		t.Error("a spec appeared for the orphan")
 	}
 }

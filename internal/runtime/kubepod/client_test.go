@@ -164,10 +164,10 @@ func TestDeletePodOptions(t *testing.T) {
 	c := f.client()
 	f.put(podOf("w", "sb-1"))
 	// A grace under a second is sent as one second, never zero.
-	if err := c.DeletePod(context.Background(), testNS, "sb-1", "", 200*time.Millisecond); err != nil {
+	if err := c.DeletePod(context.Background(), testNS, podName("sb-1"), "", 200*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.DeletePod(context.Background(), testNS, "sb-1", "uid-other", 5*time.Second); !isConflict(err) {
+	if err := c.DeletePod(context.Background(), testNS, podName("sb-1"), "uid-other", 5*time.Second); !isConflict(err) {
 		t.Fatalf("delete with a stale UID = %v, want a conflict", err)
 	}
 	dc := f.deleteCalls()

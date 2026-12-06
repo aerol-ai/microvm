@@ -162,7 +162,7 @@ func TestKindDriver(t *testing.T) {
 	t.Cleanup(func() { _ = d.Destroy(context.Background(), &models.Sandbox{ID: id}) })
 
 	step("the stored pod holds no token and no env, sets every SB_POD_* value, and projects the pod-bound token", func() error {
-		p, err := client.GetPod(ctx, ns, id)
+		p, err := client.GetPod(ctx, ns, podName(id))
 		if err != nil {
 			return err
 		}
@@ -200,7 +200,7 @@ func TestKindDriver(t *testing.T) {
 		return resp.StatusCode, nil
 	}
 	api := func(path string, token bool) (int, string, error) {
-		hc, base, err := d.ToolboxEndpoint(ctx, id)
+		hc, base, err := d.ToolboxEndpoint(ctx, podName(id))
 		if err != nil {
 			return 0, "", err
 		}
@@ -254,10 +254,10 @@ func TestKindDriver(t *testing.T) {
 	})
 
 	step("stop deletes the pod and waits until it is gone", func() error {
-		if err := d.Stop(ctx, id); err != nil {
+		if err := d.Stop(ctx, podName(id)); err != nil {
 			return err
 		}
-		if _, err := client.GetPod(ctx, ns, id); !isNotFound(err) {
+		if _, err := client.GetPod(ctx, ns, podName(id)); !isNotFound(err) {
 			return fmt.Errorf("pod after stop: %v", err)
 		}
 		got, err := d.Inspect(ctx, id)
@@ -268,7 +268,7 @@ func TestKindDriver(t *testing.T) {
 	})
 
 	step("start makes the pod again, which proves itself again and gets its token and env again", func() error {
-		got, err := d.StartWithIdentityEnv(ctx, id, id, kindToolboxToken, loadEnv)
+		got, err := d.StartWithIdentityEnv(ctx, podName(id), id, kindToolboxToken, loadEnv)
 		if err != nil {
 			return err
 		}
@@ -362,23 +362,23 @@ func TestKindDriverWatch(t *testing.T) {
 		return expect(id, "start")
 	})
 	step("stop waits on the watch and a die event comes", func() error {
-		if err := d.Stop(ctx, id); err != nil {
+		if err := d.Stop(ctx, podName(id)); err != nil {
 			return err
 		}
 		return expect(id, "die")
 	})
 	step("start again gives a new start event", func() error {
-		if _, err := d.StartWithIdentityEnv(ctx, id, id, kindToolboxToken, nil); err != nil {
+		if _, err := d.StartWithIdentityEnv(ctx, podName(id), id, kindToolboxToken, nil); err != nil {
 			return err
 		}
 		return expect(id, "start")
 	})
 	step("a pod deleted behind the worker's back is a die, and the sandbox is stopped, not gone", func() error {
-		p, err := client.GetPod(ctx, ns, id)
+		p, err := client.GetPod(ctx, ns, podName(id))
 		if err != nil {
 			return err
 		}
-		if err := client.DeletePod(ctx, ns, id, p.Metadata.UID, time.Second); err != nil {
+		if err := client.DeletePod(ctx, ns, podName(id), p.Metadata.UID, time.Second); err != nil {
 			return err
 		}
 		if err := expect(id, "die"); err != nil {
@@ -430,7 +430,7 @@ func TestKindDriverLease(t *testing.T) {
 		if _, err := d.Create(ctx, req, id, kindToolboxToken, nil); err != nil {
 			return err
 		}
-		p, err := client.GetPod(ctx, ns, id)
+		p, err := client.GetPod(ctx, ns, podName(id))
 		if err != nil {
 			return err
 		}
@@ -440,7 +440,7 @@ func TestKindDriverLease(t *testing.T) {
 		return nil
 	})
 	running := func() (*Pod, error) {
-		p, err := client.GetPod(ctx, ns, id)
+		p, err := client.GetPod(ctx, ns, podName(id))
 		if err != nil {
 			return nil, err
 		}
@@ -458,7 +458,7 @@ func TestKindDriverLease(t *testing.T) {
 		owned.Store(false)
 		lost := time.Now()
 		for {
-			p, err := client.GetPod(ctx, ns, id)
+			p, err := client.GetPod(ctx, ns, podName(id))
 			if err != nil {
 				return err
 			}
@@ -489,7 +489,7 @@ func TestKindDriverLease(t *testing.T) {
 		for {
 			st, err := peer.Create(ctx, req, id, kindToolboxToken, nil)
 			if err == nil {
-				p, gerr := client.GetPod(ctx, ns, id)
+				p, gerr := client.GetPod(ctx, ns, podName(id))
 				if gerr != nil {
 					return gerr
 				}

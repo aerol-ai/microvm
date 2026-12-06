@@ -259,7 +259,7 @@ func newHarnessWith(t *testing.T, edit func(*Config)) *harness {
 }
 
 func (h *harness) currentUID() string {
-	if p := h.f.get(testNS, testID); p != nil {
+	if p := h.f.get(testNS, testPod); p != nil {
 		return p.Metadata.UID
 	}
 	return ""
@@ -278,7 +278,7 @@ func (h *harness) tokenFor(uid string, edit func(map[string]any)) string {
 		"exp": now.Add(10 * time.Minute).Unix(),
 		"kubernetes.io": map[string]any{
 			"namespace":      testNS,
-			"pod":            map[string]any{"name": testID, "uid": uid},
+			"pod":            map[string]any{"name": testPod, "uid": uid},
 			"serviceaccount": map[string]any{"name": "default", "uid": "sa-uid"},
 		},
 	}
@@ -309,7 +309,7 @@ func TestCreateProvesThePodThenAdopts(t *testing.T) {
 		t.Fatalf("adopt frame = %+v", frames)
 	}
 	// The toolbox API, over the pinned channel, with the token.
-	client, base, err := h.d.ToolboxEndpoint(context.Background(), testID)
+	client, base, err := h.d.ToolboxEndpoint(context.Background(), testPod)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestImpostorGetsNothing(t *testing.T) {
 			k := unpublished(h)
 			return h.iss.MintWith(t, map[string]any{
 				"iss": h.issuer, "aud": []string{podtrust.TokenAudience}, "exp": time.Now().Add(time.Minute).Unix(), "iat": time.Now().Unix(),
-				"kubernetes.io": map[string]any{"namespace": testNS, "pod": map[string]any{"name": testID, "uid": h.currentUID()}},
+				"kubernetes.io": map[string]any{"namespace": testNS, "pod": map[string]any{"name": testPod, "uid": h.currentUID()}},
 			}, identitytest.MintOptions{Key: &k})
 		}},
 	}
@@ -393,7 +393,7 @@ func TestImpostorGetsNothing(t *testing.T) {
 					t.Fatalf("the impostor got the token or env: %q", b)
 				}
 			}
-			if h.f.get(testNS, testID) != nil || hasSpec(h.d, testID) {
+			if h.f.get(testNS, testPod) != nil || hasSpec(h.d, testID) {
 				t.Error("the failed create left its pod or spec")
 			}
 		})
@@ -407,7 +407,7 @@ func TestPinnedKeyRefusesAnotherServer(t *testing.T) {
 	if err := h.create(t); err != nil {
 		t.Fatal(err)
 	}
-	client, base, err := h.d.ToolboxEndpoint(context.Background(), testID)
+	client, base, err := h.d.ToolboxEndpoint(context.Background(), testPod)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestPinnedKeyRefusesAnotherServer(t *testing.T) {
 		t.Fatalf("a call to a server with another key = %v; want the pin to refuse it", err)
 	}
 	// A start of the running pod re-sends the token on the same pin: refused.
-	_, err = h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, nil)
+	_, err = h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, nil)
 	if err == nil || !strings.Contains(err.Error(), "pinned") {
 		t.Fatalf("re-adopt through another server = %v; want the pin to refuse it", err)
 	}
@@ -446,7 +446,7 @@ func TestAdoptAckMustMatch(t *testing.T) {
 			if err := h.create(t); !errors.Is(err, ErrAdoptRefused) {
 				t.Fatalf("Create = %v, want ErrAdoptRefused", err)
 			}
-			if h.f.get(testNS, testID) != nil {
+			if h.f.get(testNS, testPod) != nil {
 				t.Error("pod left after a refused adopt")
 			}
 		})
@@ -458,11 +458,11 @@ func TestStartWithIdentityEnvProvesTheNewPod(t *testing.T) {
 	if err := h.create(t); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.d.Stop(context.Background(), testID); err != nil {
+	if err := h.d.Stop(context.Background(), testPod); err != nil {
 		t.Fatal(err)
 	}
 	load := func(context.Context) (map[string]string, error) { return map[string]string{"AFTER": "restart"}, nil }
-	st, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, load)
+	st, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, load)
 	if err != nil || st.ContainerIP == "" {
 		t.Fatalf("StartWithIdentityEnv = %+v, %v", st, err)
 	}
@@ -471,17 +471,17 @@ func TestStartWithIdentityEnvProvesTheNewPod(t *testing.T) {
 		t.Fatalf("calls %v frames %+v: the new pod is proved again and gets the env again", calls, frames)
 	}
 	// StartWithIdentity: no env.
-	if _, err := h.d.StartWithIdentity(context.Background(), testID, testID, secretToken); err != nil {
+	if _, err := h.d.StartWithIdentity(context.Background(), testPod, testID, secretToken); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Run("the env cannot be read: nothing starts", func(t *testing.T) {
-		if err := h.d.Stop(context.Background(), testID); err != nil {
+		if err := h.d.Stop(context.Background(), testPod); err != nil {
 			t.Fatal(err)
 		}
 		creates := h.f.count("POST ")
 		bad := func(context.Context) (map[string]string, error) { return nil, errors.New("sealed row unreadable") }
-		if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, bad); err == nil {
+		if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, bad); err == nil {
 			t.Fatal("want an error")
 		}
 		if h.f.count("POST ") != creates {
@@ -490,17 +490,17 @@ func TestStartWithIdentityEnvProvesTheNewPod(t *testing.T) {
 	})
 	t.Run("a failed hand-over stops the pod again", func(t *testing.T) {
 		h.tb.identity = func() string { return "" }
-		if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, nil); err == nil {
+		if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, nil); err == nil {
 			t.Fatal("want an error")
 		}
-		if h.f.get(testNS, testID) != nil {
+		if h.f.get(testNS, testPod) != nil {
 			t.Fatal("the unadopted pod is still running")
 		}
 		if !hasSpec(h.d, testID) {
 			t.Fatal("the stopped sandbox lost its spec")
 		}
 	})
-	if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, " ", nil); err == nil {
+	if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, " ", nil); err == nil {
 		t.Fatal("start with no token: want an error")
 	}
 }
@@ -526,15 +526,15 @@ func TestVerifierSetup(t *testing.T) {
 
 func TestToolboxEndpointRefusals(t *testing.T) {
 	h := newHarness(t)
-	if _, _, err := h.d.ToolboxEndpoint(context.Background(), testID); err == nil {
+	if _, _, err := h.d.ToolboxEndpoint(context.Background(), testPod); err == nil {
 		t.Fatal("no pod: want an error")
 	}
 	h.f.setKubelet(nil) // the pod stays pending
 	h.f.put(withPhase(podOf("worker-0", testID), PhasePending))
-	if _, _, err := h.d.ToolboxEndpoint(context.Background(), testID); err == nil {
+	if _, _, err := h.d.ToolboxEndpoint(context.Background(), testPod); err == nil {
 		t.Fatal("pod not running: want an error")
 	}
-	if _, err := h.d.link(context.Background(), testID, "", ""); err == nil {
+	if _, err := h.d.link(context.Background(), testPod, "", ""); err == nil {
 		t.Fatal("no UID or address: want an error")
 	}
 	if _, err := h.d.Create(context.Background(), testReq, "sb-1111111111111111", "", nil); err == nil {
@@ -542,7 +542,7 @@ func TestToolboxEndpointRefusals(t *testing.T) {
 	}
 	// A pod that does not answer TLS at all.
 	h.d.cfg.AdoptPort = 1
-	if err := h.d.handOver(context.Background(), &Pod{Metadata: ObjectMeta{Name: testID, UID: "uid-x"}}, "127.0.0.1", testID, secretToken, nil); err == nil {
+	if err := h.d.handOver(context.Background(), &Pod{Metadata: ObjectMeta{Name: testPod, UID: "uid-x"}}, "127.0.0.1", testID, secretToken, nil); err == nil {
 		t.Fatal("unreachable pod: want an error")
 	}
 }

@@ -333,7 +333,7 @@ func TestWarmClaimFailureStartsNothing(t *testing.T) {
 			}
 			// A retry goes cold (the pool is empty) and works.
 			d.handOverFn = func(context.Context, *Pod, string, string, string, map[string]string) error { return nil }
-			if st, err := d.Create(context.Background(), warmReq, testID, "tok", nil); err != nil || st.ContainerID != testID {
+			if st, err := d.Create(context.Background(), warmReq, testID, "tok", nil); err != nil || st.ContainerID != testPod {
 				t.Fatalf("retry = %+v, %v", st, err)
 			}
 		})
@@ -389,7 +389,7 @@ func TestUnclaimableParkedPodGoesCold(t *testing.T) {
 			gate := &recGate{}
 			ctx := sbruntime.WithAddressObserver(context.Background(), gate)
 			st, err := d.Create(ctx, warmReq, testID, "tok", nil)
-			if err != nil || st.ContainerID != testID || st.AdoptedParkID != "" {
+			if err != nil || st.ContainerID != testPod || st.AdoptedParkID != "" {
 				t.Fatalf("Create = %+v, %v; want the sandbox's own pod", st, err)
 			}
 			if got := gate.got(); len(got) == 0 || got[0] != "known "+st.ContainerIP {
@@ -611,7 +611,7 @@ func TestSweepParkedRemovesOnlyLeftovers(t *testing.T) {
 	}
 	for name, want := range map[string]bool{
 		leftover.Metadata.Name: false, kept.ContainerID: true, claimed.ContainerID: true,
-		"sb-cold": true, other.Metadata.Name: true,
+		podName("sb-cold"): true, other.Metadata.Name: true,
 	} {
 		if (f.get(testNS, name) != nil) != want {
 			t.Errorf("pod %s present = %v, want %v", name, !want, want)
@@ -754,7 +754,7 @@ func TestAddressHolders(t *testing.T) {
 	}
 	st := mustCreate(t, d)
 	startWatch(t, d)
-	waitFor(t, func() bool { m, _ := d.AddressHolders(); return slices.Equal(m[st.ContainerIP], []string{testID}) })
+	waitFor(t, func() bool { m, _ := d.AddressHolders(); return slices.Equal(m[st.ContainerIP], []string{testPod}) })
 }
 
 // The default runtime and the pool's absence.

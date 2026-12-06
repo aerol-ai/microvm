@@ -349,7 +349,7 @@ for i in $(seq 1 "$n"); do
   out="$(create '{"image":"'"$image"'","container_command":["sleep","3600"]}')"
   ms=$(($(now_ms) - t0))
   id="$(j "d['id']" <<<"$out" 2>/dev/null)"
-  [[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$id" ]] && cold+=("$ms")
+  [[ "$(j "d.get('container_id','')" <<<"$out" 2>/dev/null)" == "$id-0" ]] && cold+=("$ms")
   destroy "$id" >/dev/null
 done
 stats() { python3 -c 'import sys,statistics as s; v=sorted(int(x) for x in sys.argv[1:]); q=lambda p: v[min(len(v)-1,int(round(p*(len(v)-1))))]; print(f"n={len(v)} p50={q(0.5)} p90={q(0.9)} min={v[0]} max={v[-1]} ms")' "$@"; }

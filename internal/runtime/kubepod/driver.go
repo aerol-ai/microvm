@@ -5,9 +5,14 @@
 // worker's only rights are pods create, delete, get, list and watch in the
 // sandbox namespace.
 //
-// The pod is named after the sandbox ID. The API server keeps one object
-// per name, so it refuses a second pod for a sandbox while an earlier one
-// still exists, on this worker or any other (plan D17).
+// The pod's name is made from the sandbox ID alone (podName: the ID and
+// "-0"), so the part before its last "-" is the sandbox's own, which the
+// AWS VPC CNI's network policies need (podNameSuffix). The API server
+// keeps one object per name, so it refuses a second pod for a sandbox
+// while an earlier one still exists, on this worker or any other (plan
+// D17). A pod an earlier release made has the ID alone as its name
+// (legacyPodName); a create reads that name too before it makes a pod
+// (earlierNameTaken), so the fence holds across the upgrade.
 //
 // Nothing secret goes into a pod spec, which etcd stores in the clear: the
 // toolbox token and env reach toolboxd over the worker's pinned mTLS link
@@ -461,13 +466,10 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return nil, err
 	}
 	name := p.Metadata.Name
-	kept, err := d.specs.has(name)
-	if err != nil {
+	// This worker made this sandbox before, under either name; it is
+	// running or stopped. Local files only: a warm create pays no call.
+	if err := d.madeHere(sandboxID, name); err != nil {
 		return nil, err
-	}
-	if kept {
-		// This worker made this sandbox before; it is running or stopped.
-		return nil, fmt.Errorf("%w: sandbox %s already has a pod on this worker", dockerpkg.ErrSandboxContainerExists, sandboxID)
 	}
 	// A parked pod that is exactly this pod, if the pool has one: no
 	// Kubernetes write (warm.go).
@@ -478,6 +480,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// has just started has none before its first read): never a pod that
 	// would run, unadopted, and be undone.
 	if err := d.requireGrant(p, sandboxID); err != nil {
+		return nil, err
+	}
+	// The fence's other name: a pod an earlier release made for this
+	// sandbox is under legacyPodName, which the API server's one pod per
+	// name does not guard for this create. One read, before anything is
+	// kept or made.
+	if err := d.earlierNameTaken(ctx, sandboxID, d.fenced(req)); err != nil {
 		return nil, err
 	}
 	if err := d.specs.put(p); err != nil {
@@ -493,6 +502,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return nil, err
 	}
 	d.forgetTakeover(name)
+	d.forgetTakeover(legacyPodName(sandboxID))
 	state, err := d.waitRunning(ctx, name, created.Metadata.UID)
 	if err == nil {
 		// The pod has its address and nothing of the sandbox runs yet:
@@ -592,18 +602,35 @@ func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string, takeover
 		}
 		return err
 	}
-	switch other := sandboxIDOf(existing); {
-	case other != sandboxID:
+	if other := sandboxIDOf(existing); other != sandboxID {
 		d.forget(name)
 		return fmt.Errorf("kubepod: pod name %s is held by sandbox %q", name, other)
-	case !d.owns(existing):
+	}
+	err = d.earlierPod(ctx, existing, takeover)
+	if !errors.Is(err, dockerpkg.ErrSandboxContainerExists) {
+		// Not this worker's live pod of the sandbox: the spec just kept
+		// was for a pod that was not made.
 		d.forget(name)
+	}
+	return err
+}
+
+// earlierPod answers a create of a sandbox that met existing, a pod of the
+// same sandbox under one of its names (nameTaken; earlierNameTaken for the
+// name an earlier release gave it). Only this worker's own live pod is a
+// duplicate create, the error the service answers with the sandbox it
+// already has. Another worker's pod, met by a create that takes the
+// sandbox over (takeover: a fenced create), is retired (lease.go);
+// anything else is refused without touching that pod.
+func (d *Driver) earlierPod(ctx context.Context, existing *Pod, takeover bool) error {
+	name := existing.Metadata.Name
+	switch {
+	case !d.owns(existing):
 		if takeover && existing.Metadata.Labels[LabelComponent] == componentSandbox {
 			return d.retire(ctx, existing)
 		}
 		return fmt.Errorf("%w: pod %s belongs to worker %q", ErrOldPodPresent, name, existing.Metadata.Labels[LabelWorker])
 	case existing.Metadata.DeletionTimestamp != nil:
-		d.forget(name)
 		if takeover && leaseOf(existing) > 0 {
 			// This worker's own fenced pod, stuck stopping on a node that
 			// cannot be reached: no longer renewed (a stopping pod is not
@@ -613,9 +640,86 @@ func (d *Driver) nameTaken(ctx context.Context, name, sandboxID string, takeover
 		}
 		return fmt.Errorf("%w: pod %s is still stopping", ErrOldPodPresent, name)
 	}
-	// Ours and live: a retried or concurrent create. The spec just kept is
-	// the same sandbox's, so it stays.
+	// Ours and live: a retried or concurrent create, or a failed earlier
+	// create's leftover that the service then removes.
 	return fmt.Errorf("%w: pod %s already exists", dockerpkg.ErrSandboxContainerExists, name)
+}
+
+// earlierNameTaken is the fence's check of the name an earlier release gave
+// sandboxID's pod (legacyPodName): a create makes its pod only once no pod
+// of this sandbox is there either, on this worker or any other. So it reads
+// the API server, not the watch's view, which holds this worker's pods
+// alone. A pod of another sandbox there is not in the way: an ID's earlier
+// name can be another sandbox's pod name now ("a-0" is sandbox "a"'s pod,
+// and was sandbox "a-0"'s). A read that fails fails the create: the fence
+// cannot say the name is free.
+func (d *Driver) earlierNameTaken(ctx context.Context, sandboxID string, takeover bool) error {
+	old := legacyPodName(sandboxID)
+	existing, err := d.client.GetPod(ctx, d.cfg.Namespace, old)
+	switch {
+	case isNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("kubepod: read pod %s, the earlier name of sandbox %s's pod: %w", old, sandboxID, err)
+	case sandboxIDOf(existing) != sandboxID:
+		return nil
+	}
+	return d.earlierPod(ctx, existing, takeover)
+}
+
+// otherNameTaken is earlierNameTaken for a start that makes fenced pod p
+// again: the sandbox's name p does not have (podName or legacyPodName) is
+// read, and a pod of the sandbox there, anyone's, stops the start, as a
+// pod at p's own name does (ErrOldPodPresent). A start never takes a
+// sandbox over, so it retires nothing. Only fenced pods: a sandbox another
+// worker can be handed is the only one whose other name can hold a pod
+// that this worker's create did not meet.
+func (d *Driver) otherNameTaken(ctx context.Context, p *Pod) error {
+	id := sandboxIDOf(p)
+	for _, other := range []string{podName(id), legacyPodName(id)} {
+		if other == p.Metadata.Name {
+			continue
+		}
+		existing, err := d.client.GetPod(ctx, d.cfg.Namespace, other)
+		switch {
+		case isNotFound(err):
+			continue
+		case err != nil:
+			return fmt.Errorf("kubepod: read pod %s, the other name of sandbox %s's pod: %w", other, id, err)
+		case sandboxIDOf(existing) != id:
+			continue
+		}
+		return fmt.Errorf("%w: sandbox %s still has pod %s (worker %q)", ErrOldPodPresent, id, other, existing.Metadata.Labels[LabelWorker])
+	}
+	return nil
+}
+
+// madeHere refuses a create of sandbox id that this worker made before: a
+// kept spec under the name it gets now, or under the one an earlier
+// release gave it (legacyPodName). A readable spec under either name that
+// names another sandbox is that sandbox's: under the earlier name it is
+// not in the way (see earlierNameTaken); under this create's own name it
+// holds the name, and the create is refused as nameTaken refuses it.
+func (d *Driver) madeHere(id, name string) error {
+	for _, n := range []string{name, legacyPodName(id)} {
+		kept, err := d.specs.has(n)
+		if err != nil {
+			return err
+		}
+		if !kept {
+			continue
+		}
+		if p, err := d.specs.get(n); err == nil {
+			if other := sandboxIDOf(p); other != id {
+				if n == name {
+					return fmt.Errorf("kubepod: pod name %s is held by sandbox %q", n, other)
+				}
+				continue
+			}
+		}
+		return fmt.Errorf("%w: sandbox %s already has a pod on this worker (%s)", dockerpkg.ErrSandboxContainerExists, id, n)
+	}
+	return nil
 }
 
 // Start makes a stopped sandbox's pod again from its kept spec. A pod that
@@ -672,6 +776,11 @@ func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.San
 	if err := d.requireGrant(fresh, sandboxIDOf(fresh)); err != nil {
 		return nil, nil, err
 	}
+	if leaseOf(fresh) > 0 {
+		if err := d.otherNameTaken(ctx, fresh); err != nil {
+			return nil, nil, err
+		}
+	}
 	created, err := d.client.CreatePod(ctx, d.cfg.Namespace, fresh)
 	if err != nil {
 		if isAlreadyExists(err) {
@@ -699,8 +808,11 @@ func (d *Driver) startPod(ctx context.Context, containerRef string) (*models.San
 func (d *Driver) rebuild(ctx context.Context, kept *Pod, name string) (*Pod, error) {
 	req, id, err := sandboxRequestOf(kept)
 	// A warm claim's sandbox keeps the pool pod's name for its life: its
-	// container_id names it (warm.go).
-	ownName := podName(id) == name || isParkName(name) && kept.Metadata.Name == name
+	// container_id names it (warm.go). So does a sandbox an earlier
+	// release made, under legacyPodName: renaming it here would leave the
+	// service's container_id naming no pod until the start's row write,
+	// and the earlier name is still its own.
+	ownName := podName(id) == name || legacyPodName(id) == name || isParkName(name) && kept.Metadata.Name == name
 	if err == nil && !ownName {
 		err = fmt.Errorf("it names sandbox %q, whose pod is %s", id, podName(id))
 	}
@@ -751,20 +863,58 @@ func (d *Driver) Stop(ctx context.Context, containerRef string) error {
 	return d.deleteAndWait(ctx, p, d.cfg.StopGrace)
 }
 
-// Destroy deletes the sandbox's pod, waits until it is gone, and forgets
-// its spec. A retry after any failure starts over and converges.
+// Destroy deletes the sandbox's pods, waits until they are gone, and
+// forgets their specs. A retry after any failure starts over and
+// converges.
+//
+// It looks under the pod its container_id names, and then under every name
+// the sandbox's own pod can have: a warm claim's pool pod, podName, and the
+// legacyPodName of a release before podNameSuffix. A leftover's stub names
+// the sandbox by its ID, whose pod is under podName, and a sandbox can
+// meet the upgrade with a pod under the other name. Under those extra
+// names only a pod or kept spec of this sandbox is touched; and under the
+// container_id, nothing that names another sandbox. The stub of a leftover
+// "a-0" names "a-0", which is sandbox "a"'s pod now.
 func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	if sandbox == nil {
 		return nil
 	}
+	id := strings.TrimSpace(sandbox.ID)
 	ref := strings.TrimSpace(sandbox.ContainerID)
 	if ref == "" {
-		ref = strings.TrimSpace(sandbox.ID)
+		ref = id
 	}
-	name := d.podFor(ref)
+	names := []string{d.podFor(ref)}
+	if id != "" {
+		for _, n := range []string{d.podFor(id), podName(id), legacyPodName(id)} {
+			if !slices.Contains(names, n) {
+				names = append(names, n)
+			}
+		}
+	}
+	for i, name := range names {
+		if err := d.destroyName(ctx, name, id, i == 0); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// destroyName is Destroy under one name: byRef for the name the
+// container_id gives, whose pod and spec go unless they name another
+// sandbox than id (or none known: as before, a claim whose spec cannot be
+// read); under the sandbox's other names only a pod or spec that names id
+// goes. id "" is a sandbox known by its container_id alone.
+func (d *Driver) destroyName(ctx context.Context, name, id string, byRef bool) error {
 	if d.parkedOnly(name) {
 		// The pool's, not a sandbox's: the pool removes it.
 		return nil
+	}
+	mine := func(sid string, known bool) bool {
+		if byRef {
+			return id == "" || !known || sid == id
+		}
+		return known && sid == id
 	}
 	p, err := d.getPod(ctx, name)
 	switch {
@@ -772,6 +922,11 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	case err != nil:
 		return err
 	case d.owns(p):
+		if !mine(d.sandboxOf(p)) {
+			// Another sandbox's live pod under this name: none of it, its
+			// link included, is touched.
+			return nil
+		}
 		sbruntime.NotifyReleasingAddress(ctx, podIP(p))
 		if err := d.deleteAndWait(ctx, p, destroyGrace); err != nil {
 			return err
@@ -779,9 +934,20 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	}
 	// deleteAndWait forgot the link of a pod it deleted; with no pod of
 	// this worker's, a link held to an earlier one is stale all the same.
-	// The sandbox is gone here, and so is any takeover of it.
+	// The sandbox is gone here, and so is any takeover of it. (A takeover
+	// of another sandbox's pod, forgotten here, only starts its wait over:
+	// longer, never shorter.)
 	d.forgetLink(name)
 	d.forgetTakeover(name)
+	switch kept, err := d.specs.get(name); {
+	case err == nil && !mine(sandboxIDOf(kept), true):
+		// Another sandbox's kept spec: a stopped sandbox, not this one.
+		return nil
+	case err != nil && !errors.Is(err, fs.ErrNotExist) && !byRef:
+		// Unreadable, so whose it is cannot be told. The container_id's
+		// own is forgotten, as before; under another name it stays.
+		return nil
+	}
 	if err := d.specs.remove(name); err != nil {
 		return err
 	}
@@ -791,19 +957,49 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 
 // Inspect reads the sandbox's pod. With no pod of this worker's, a kept
 // spec is a stopped sandbox and no spec is a sandbox that is gone.
+//
+// The ref is a container_id, so the pod it names answers first, whatever
+// sandbox it serves. Only with nothing under that name is the ref read as
+// a sandbox ID (a leftover's stub; a row with no container_id): its pod
+// under podName, or under an earlier release's legacyPodName, answers
+// only if it names that sandbox. So a sandbox whose pod is under the other
+// name is never reported gone (and reaped) for want of a look there.
 func (d *Driver) Inspect(ctx context.Context, containerRef string) (*models.SandboxRuntimeState, error) {
 	name := d.podFor(containerRef)
+	st, err := d.inspectName(ctx, name, "")
+	if !errors.Is(err, sbruntime.ErrInstanceNotFound) || isParkName(name) {
+		return st, err
+	}
+	id := strings.TrimSpace(containerRef)
+	for _, n := range []string{podName(id), legacyPodName(id)} {
+		if n == name {
+			continue
+		}
+		if alt, altErr := d.inspectName(ctx, n, id); !errors.Is(altErr, sbruntime.ErrInstanceNotFound) {
+			return alt, altErr
+		}
+	}
+	return st, err
+}
+
+// inspectName is Inspect of the pod named name. With id set, a pod or kept
+// spec there that does not name sandbox id is not found.
+func (d *Driver) inspectName(ctx context.Context, name, id string) (*models.SandboxRuntimeState, error) {
 	if d.parkedOnly(name) {
 		return nil, fmt.Errorf("kubepod: %s is a parked pod, no sandbox: %w", name, sbruntime.ErrInstanceNotFound)
 	}
-	if id, claimed := d.claimOf(name); claimed && id == "" {
+	if sid, claimed := d.claimOf(name); claimed && sid == "" {
 		return nil, fmt.Errorf("kubepod: warm pod %s: its kept spec cannot be read", name)
 	}
 	p, err := d.getPod(ctx, name)
 	if err == nil && d.owns(p) {
+		sid, ok := d.sandboxOf(p)
+		if id != "" && (!ok || sid != id) {
+			return nil, fmt.Errorf("kubepod: pod %s is sandbox %q's, not %s's: %w", name, sid, id, sbruntime.ErrInstanceNotFound)
+		}
 		st := stateOf(p)
-		if id, ok := d.sandboxOf(p); ok {
-			st.SandboxID = id
+		if ok {
+			st.SandboxID = sid
 		}
 		return st, nil
 	}
@@ -816,6 +1012,9 @@ func (d *Driver) Inspect(ctx context.Context, containerRef string) (*models.Sand
 	}
 	if err != nil {
 		return nil, err
+	}
+	if id != "" && sandboxIDOf(kept) != id {
+		return nil, fmt.Errorf("kubepod: kept spec %s is sandbox %q's, not %s's: %w", name, sandboxIDOf(kept), id, sbruntime.ErrInstanceNotFound)
 	}
 	return &models.SandboxRuntimeState{SandboxID: sandboxIDOf(kept), ContainerID: name, Status: models.SandboxStatusStopped}, nil
 }
