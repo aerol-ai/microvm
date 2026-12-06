@@ -70,8 +70,13 @@ gateway must not answer at all, on any of its ports: used as a proxy,
 reached straight with no proxy, and DNS over TCP and over UDP. Each must
 time out; any answer, even a refusal, is a `FAIL`. A timeout counts only
 while the other worker runs a sandbox of its own, before and after the
-check. With none, that worker's gateway policy has nothing to select, so
-the timeout proves nothing, and the line is `NOT PROVEN`, not `PASS`. At
+check. The proof finds those by the labels that worker's gateway policy
+selects, whatever the pods are named. With none, the policy has nothing
+to select, so the timeout proves nothing, and the line is `NOT PROVEN`,
+not `PASS`. Each line also gives how many of the other worker's sandbox
+pods share the checking pod's name up to its last "-". That is only
+evidence of how a leak could happen on older pod names; it decides
+nothing, so the check can pass once pod names are unique. At
 each of these checks the proof also keeps the sandbox namespace's
 PolicyEndpoints (EKS's record of which pods each network policy applies
 to, and its rules), masked, in `evidence/policyendpoints.txt`. A cluster

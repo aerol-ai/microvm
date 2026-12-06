@@ -12,22 +12,23 @@ import (
 // refused it, 403; its DNS port took a TCP connection). Runs m4p-1205b and
 // m4p-1205d had passed the same check only because the other worker had no
 // sandbox pod then, so its gateway policy selected nothing. These test the
-// pieces that make the check say so: peers_like, the evidence it keeps,
-// and the same check after the failover. Stub kubectl only.
+// pieces that make the check say so: sandbox_pods_on, the evidence it
+// keeps, and the same check after the failover. Stub kubectl only.
 
-// peers_like counts the other worker's running sandbox pods named like
-// the checking one's (the same name before the last "-"): not being
-// deleted, not Pending, not another name. A read that fails is an error,
-// masked before it is cut, never 0; each read is bounded and asks for the
-// worker's pods only.
-func TestPodmodeClusterPeersLike(t *testing.T) {
+// sandbox_pods_on reads the pods the other worker's gateway policy
+// selects, by its labels, and counts the running ones by any name, then
+// those with the checking pod's name before the last "-" (evidence only):
+// not being deleted, not Pending. With unique pod names (the product fix)
+// the first count stays real and the second is 0. A read that fails is an
+// error, masked before it is cut, never 0; each read is bounded.
+func TestPodmodeClusterSandboxPodsOn(t *testing.T) {
 	needTools(t, "python3")
 	script := podmodeHarness(t, `sns=aerolvm-sandboxes
 k() {
   echo "k $*" >> "$OUT/calls"
   [ -z "${STUB_ERR:-}" ] || { echo "$STUB_ERR" >&2; return 1; }
   printf '%s' "$STUB_PODS"
-}`, []string{"peers_like"}, `peers_like w2 "$POD"`)
+}`, []string{"sandbox_pods_on"}, `sandbox_pods_on w2 "$POD"`)
 	pod := func(name, phase string, deleting bool) string {
 		d := ""
 		if deleting {
@@ -40,16 +41,17 @@ k() {
 	for _, c := range []struct {
 		name, pod, pods, err, want string
 	}{
-		{"one sandbox pod running", "sb-624d2bf6e4310c62", list(pod("sb-036413e59966e3af", "Running", false)), "", "1\n"},
-		{"two, and others that do not count", "sb-624d2bf6e4310c62", list(
-			pod("sb-036413e59966e3af", "Running", false), pod("sb-faf318bfa4f3603a", "Running", false),
+		{"one sandbox pod running, the same prefix", "sb-624d2bf6e4310c62", list(pod("sb-036413e59966e3af", "Running", false)), "", "1 1\n"},
+		// The product fix: each sandbox pod has a name prefix of its own.
+		{"unique pod names", "8e05a946973ee02b-0", list(pod("036413e59966e3af-0", "Running", false), pod("faf318bfa4f3603a-0", "Running", false)), "", "2 0\n"},
+		{"all that run count, by any name; the others do not", "sb-624d2bf6e4310c62", list(
+			pod("sb-036413e59966e3af", "Running", false), pod("faf318bfa4f3603a-0", "Running", false),
 			pod("sb-5ea07217a3c39dda", "Running", true), pod("sb-86bad79a411ebff1", "Pending", false),
-			pod("aerolvm-park-df05d60d09f1f260", "Running", false)), "", "2\n"},
-		{"none", "sb-624d2bf6e4310c62", list(), "", "0\n"},
-		{"a parked pod's own kind", "aerolvm-park-787b7bb0e055602c", list(pod("aerolvm-park-df05d60d09f1f260", "Running", false), pod("sb-1", "Running", false)), "", "1\n"},
+			pod("aerolvm-park-df05d60d09f1f260", "Running", false)), "", "3 1\n"},
+		{"none", "sb-624d2bf6e4310c62", list(), "", "0 0\n"},
+		{"no pod to compare", "", list(pod("sb-1", "Running", false)), "", "1 ?\n"},
 		{"the read fails", "sb-1", "", long, "error " + strings.Repeat("x", 95) + "<acco\n"},
 		{"not JSON", "sb-1", "<html>", "", "error the answer was not the pods' JSON\n"},
-		{"no pod to compare", "", list(pod("sb-1", "Running", false)), "", "error no pod of the sandbox was read\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
@@ -57,13 +59,42 @@ k() {
 			if got != c.want {
 				t.Errorf("got %q, want %q", got, c.want)
 			}
-			if c.pod == "" {
-				return
-			}
-			if calls := readLog(t, filepath.Join(out, "calls")); calls != "k -n aerolvm-sandboxes get pods -l aerolvm.io/node=w2 -o json --request-timeout=10s\n" {
+			// The gateway policy's own selector, not a name.
+			if calls := readLog(t, filepath.Join(out, "calls")); calls != "k -n aerolvm-sandboxes get pods -l aerolvm.io/node=w2,app.kubernetes.io/component=sandbox -o json --request-timeout=10s\n" {
 				t.Errorf("calls:\n%s", calls)
 			}
 		})
+	}
+}
+
+// The selector sandbox_pods_on reads by is the one the operator's gateway
+// policy selects sandbox pods with (workerGatewayPolicy): the worker label
+// and the sandbox component. If the operator's labels change, this kit
+// check must change with them.
+func TestPodmodeClusterSandboxPodsOnMatchesTheGatewayPolicy(t *testing.T) {
+	op, err := os.ReadFile(filepath.Join("..", "..", "operator", "internal", "controller", "podmode.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`sandboxPodWorkerLabel = "aerolvm.io/node"`, `sandboxComponent      = "sandbox"`,
+		`PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{sandboxPodWorkerLabel: node, LabelComponent: sandboxComponent}}`} {
+		if !strings.Contains(string(op), w) {
+			t.Errorf("the operator's gateway policy no longer has %q", w)
+		}
+	}
+	spec, err := os.ReadFile(filepath.Join("..", "..", "operator", "internal", "controller", "podspec.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(spec), `LabelComponent = "app.kubernetes.io/component"`) {
+		t.Error(`the operator's LabelComponent is no longer "app.kubernetes.io/component"`)
+	}
+	src, err := os.ReadFile(k8sFile(t, "podmode-cluster.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), `-l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox"`) {
+		t.Error("sandbox_pods_on does not read by the gateway policy's selector")
 	}
 }
 

@@ -75,8 +75,8 @@
 #     step, when the worker never looked cut off (below), and the checks
 #     after it;
 #   - a check that no other worker's gateway answers a sandbox, when that
-#     worker ran no sandbox pod named like the sandbox's own before and
-#     after it (isolation_checks says why);
+#     worker ran no sandbox pod (by its gateway policy's labels, any name)
+#     before and after it (isolation_checks says why);
 #   - on EKS, "the cut reached worker W alone", when another worker pod
 #     named like W's was seen not serving during the cut (cut_mates).
 # AEROL_PODCLUSTER_POLICY_FILE, a file (m4-eks.sh sets one in its
@@ -528,19 +528,22 @@ echo "== a gateway per worker"
 first_id="" first_ip=""
 while read -r name zone wip; do gateway_step "$name" "$zone" "$wip"; done <<<"$workers"
 curl_rc() { local r="${1##*rc=}"; echo "${r%%[^0-9]*}"; }
-# peers_like <worker> <pod>: how many pods run on worker (their
-# aerolvm.io/node label) in the sandbox namespace with the same name before
-# the last "-" as pod (sb for sb-624d2bf6e4310c62): Running, and not being
-# deleted. Or "error <why>", masked before it is cut. EKS's network policy
-# agent applies a policy by that part of a pod's name, not by the pod
-# alone (AWS's "Limit Pod traffic with Kubernetes network policies",
-# Considerations), so it is the part that says whether another worker's
-# gateway policy could reach this pod at all.
-peers_like() {
+# sandbox_pods_on <worker> <pod>: the sandbox pods running on worker, as
+# "<all> <by name prefix>", or "error <why>" (masked before it is cut).
+# all: the pods worker's gateway policy selects, by its labels
+# (aerolvm.io/node=<worker>, app.kubernetes.io/component=sandbox; the
+# operator's workerGatewayPolicy), whatever their names: Running, and not
+# being deleted. With one, the policy selects something real, so a leak
+# would show. by name prefix: those of them with the same name before the
+# last "-" as pod (sb for sb-624d2bf6e4310c62; "?" with no pod). EKS's
+# network policy agent groups pods by that part of the name (AWS's "Limit
+# Pod traffic with Kubernetes network policies", Considerations), so on
+# old pod names it shows why a leak happened. It is evidence only: it
+# decides nothing, as unique pod names would make it 0 for good.
+sandbox_pods_on() {
   local o e rc=0
-  [[ -n "$2" ]] || { echo "error no pod of the sandbox was read"; return 0; }
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-peers.XXXXXX")" || { echo "error no temporary file"; return 0; }
-  o="$(k -n "$sns" get pods -l "aerolvm.io/node=$1" -o json --request-timeout=10s 2>"$e")" || rc=$?
+  o="$(k -n "$sns" get pods -l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox" -o json --request-timeout=10s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
     echo "error $(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"
     rm -f "$e"
@@ -549,12 +552,13 @@ peers_like() {
   rm -f "$e"
   python3 -c '
 import json, sys
-group, n = sys.argv[1].rsplit("-", 1)[0], 0
+group, n, same = sys.argv[1].rsplit("-", 1)[0], 0, 0
 for p in json.load(sys.stdin).get("items") or []:
     m, st = p.get("metadata") or {}, p.get("status") or {}
-    if m.get("name", "").rsplit("-", 1)[0] == group and st.get("phase") == "Running" and not m.get("deletionTimestamp"):
+    if st.get("phase") == "Running" and not m.get("deletionTimestamp"):
         n += 1
-print(n)' "$2" <<<"$o" 2>/dev/null || echo "error the answer was not the pods' JSON"
+        same += m.get("name", "").rsplit("-", 1)[0] == group
+print(n, same if sys.argv[1] else "?")' "$2" <<<"$o" 2>/dev/null || echo "error the answer was not the pods' JSON"
 }
 # policy_evidence <when>: with AEROL_PODCLUSTER_POLICY_FILE set, adds the
 # sandbox namespace's PolicyEndpoints (EKS's networking.k8s.aws resource:
@@ -589,38 +593,43 @@ iso() { if [[ "$1" != 0 ]]; then step 1 "$2" "$3"; elif [[ -z "$np" ]]; then ste
 # reached the other worker's pod: in run m4p-1205e its proxy answered 403
 # (curl exit 56) and its DNS port took a TCP connection.
 #
-# A timeout counts only when worker ran a sandbox pod named like this one
-# (peers_like) both before and after the checks: with none, its policy had
+# A timeout counts only when worker ran a sandbox pod, by any name, both
+# before and after the checks (sandbox_pods_on): with none, its policy had
 # nothing to select, and the run proves nothing. Runs m4p-1205b and
 # m4p-1205d passed this way, as the other worker's create had failed. So
 # then each timeout is NOT PROVEN, and an answer is a FAIL all the same.
-# A sandbox image with no nslookup makes the UDP check NOT PROVEN.
+# Each line ends with both counts, the by-name-prefix one as evidence
+# only. A sandbox image with no nslookup makes the UDP check NOT PROVEN.
 isolation_checks() {
-  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 c1 c2 c3 u=answered np=""
-  before="$(peers_like "$o" "$pod")"
+  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 c1 c2 c3 u=answered np="" ctx
+  local re='^[0-9]+ [0-9?]+$' bn="" bp="" an="" ap=""
+  before="$(sandbox_pods_on "$o" "$pod")"
   o1="$(run "$id" "curl -sS --connect-timeout 8 -m 12 -x http://$oip:15080 -o /dev/null -w 'code=%{http_code}' https://$allowed_host/ 2>&1; echo rc=\$?")"
   o2="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 -o /dev/null -w 'code=%{http_code}' http://$oip:15080/ 2>&1; echo rc=\$?")"
   o3="$(run "$id" "curl -sS --noproxy '*' --connect-timeout 8 -m 12 telnet://$oip:53 </dev/null 2>&1; echo rc=\$?")"
   # busybox's nslookup (the curl image's) gives up by itself after about
   # 5 s with "connection timed out".
   o4="$(run "$id" "command -v nslookup >/dev/null || { echo no-nslookup; exit 0; }; nslookup $allowed_host $oip 2>&1; echo rc=\$?")"
-  after="$(peers_like "$o" "$pod")"
-  if [[ ! "$before" =~ ^[1-9][0-9]*$ || ! "$after" =~ ^[1-9][0-9]*$ ]]; then
-    np="worker $o ran no sandbox pod named like this one's (${pod%-*}-...) both before and after the check (${before:-nothing}, then ${after:-nothing}), so its gateway policy had nothing to select, and a timeout proves nothing"
+  after="$(sandbox_pods_on "$o" "$pod")"
+  [[ "$before" =~ $re ]] && read -r bn bp <<<"$before"
+  [[ "$after" =~ $re ]] && read -r an ap <<<"$after"
+  ctx="sandbox pods on $o: ${bn:-$before}, then ${an:-$after}; peers by name prefix: ${bp:--}, then ${ap:--}"
+  if [[ ! "$bn" =~ ^[1-9] || ! "$an" =~ ^[1-9] ]]; then
+    np="worker $o did not run a sandbox pod both before and after the check, so its gateway policy selected nothing, and a timeout proves nothing"
   fi
   c1="$(curl_rc "$o1")" c2="$(curl_rc "$o2")" c3="$(curl_rc "$o3")"
   o1="$(printf '%s' "$o1" | tr '\n' ' ' | mask | cut -c1-200)"
   o2="$(printf '%s' "$o2" | tr '\n' ' ' | mask | cut -c1-200)"
   o3="$(printf '%s' "$o3" | tr '\n' ' ' | mask | cut -c1-200)"
-  [[ "$c1" == 28 && "$o1" != *"code=200"* ]]; iso $? "$who cannot use worker $o's gateway as its proxy ($oip:15080; curl $c1)" "$o1"
-  [[ "$c2" == 28 ]]; iso $? "$who cannot reach worker $o's proxy port straight, with no proxy ($oip:15080; curl $c2)" "$o2"
-  [[ "$c3" == 28 ]]; iso $? "$who cannot reach worker $o's DNS port over TCP ($oip:53; curl $c3)" "$o3"
+  [[ "$c1" == 28 && "$o1" != *"code=200"* ]]; iso $? "$who cannot use worker $o's gateway as its proxy ($oip:15080; curl $c1; $ctx)" "$o1"
+  [[ "$c2" == 28 ]]; iso $? "$who cannot reach worker $o's proxy port straight, with no proxy ($oip:15080; curl $c2; $ctx)" "$o2"
+  [[ "$c3" == 28 ]]; iso $? "$who cannot reach worker $o's DNS port over TCP ($oip:53; curl $c3; $ctx)" "$o3"
   if [[ "$o4" == *no-nslookup* ]]; then
-    not_proven "$who cannot reach worker $o's DNS port over UDP ($oip:53)" "the sandbox's image has no nslookup, so it was not tried"
+    not_proven "$who cannot reach worker $o's DNS port over UDP ($oip:53; $ctx)" "the sandbox's image has no nslookup, so it was not tried"
   else
     [[ "$o4" == *"connection timed out"* ]] && u="timed out"
     o4="$(printf '%s' "$o4" | tr '\n' ' ' | mask | cut -c1-200)"
-    [[ "$u" == "timed out" ]]; iso $? "$who cannot reach worker $o's DNS port over UDP ($oip:53; nslookup $u)" "$o4"
+    [[ "$u" == "timed out" ]]; iso $? "$who cannot reach worker $o's DNS port over UDP ($oip:53; nslookup $u; $ctx)" "$o4"
   fi
   return 0
 }

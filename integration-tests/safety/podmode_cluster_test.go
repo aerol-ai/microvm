@@ -1326,9 +1326,11 @@ k() {
 // The cross-worker check, from the first sandbox made: its own worker's
 // proxy answers; every other worker's gateway times out, as a proxy,
 // straight to its proxy port with no proxy, and DNS over TCP and UDP. A
-// timeout is a PASS only when the other worker ran a sandbox pod named like
-// this one's before and after; else NOT PROVEN. An answer, a refusal too
-// (run m4p-1205e), is a FAIL either way. It SKIPs only for a cause that
+// timeout is a PASS only when the other worker ran a sandbox pod, by any
+// name, before and after; else NOT PROVEN. The count by name prefix is
+// shown in each line, and decides nothing: with unique pod names (the
+// product fix) it is 0, and a timeout must still PASS. An answer, a
+// refusal too (run m4p-1205e), is a FAIL either way. It SKIPs only for a cause that
 // FAILed above (no sandbox, one worker); a second worker with no address
 // is a FAIL even behind another FAIL.
 func TestPodmodeClusterCrossWorkerStep(t *testing.T) {
@@ -1362,13 +1364,13 @@ run() {
     *) echo "unexpected run $2" ;;
   esac
 }
-peers_like() {
+sandbox_pods_on() {
   echo "peers $1 $2" >> "$OUT/calls"
   local n a
   n=$(( $(cat "$OUT/pn" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$OUT/pn"
-  a="$(printf '%s' "${STUB_PEERS:-1}" | awk -F'|' -v n="$n" '{print $n}')"
-  echo "${a:-1}"
+  a="$(printf '%s' "${STUB_PEERS:-1 1}" | awk -F'|' -v n="$n" '{print $n}')"
+  echo "${a:-1 1}"
 }
 pod_of_wait() { echo "sb-624d2bf6e4310c62 w1 u1"; }
 policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
@@ -1376,24 +1378,35 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 	const what = "a sandbox reaches its own worker's proxy, and no other worker's"
 	const own = "PASS a sandbox reaches its own worker's proxy by address (10.0.0.1)\n"
 	two := "w1 us-east-1a 10.0.0.1\nw2 us-east-1b 10.0.0.2"
+	// The counts each line ends with: the other worker's sandbox pods by
+	// its gateway policy's labels, then those by name prefix, read before
+	// and after the checks.
+	counts := func(w, all1, all2, pre1, pre2 string) string {
+		return "sandbox pods on " + w + ": " + all1 + ", then " + all2 + "; peers by name prefix: " + pre1 + ", then " + pre2
+	}
 	// The four checks to worker w at ip, each line's verdict and, for a
 	// FAIL, its reason.
-	names := func(w, ip string, curls [3]string, udp string) [4]string {
+	namesC := func(w, ip string, curls [3]string, udp, ctx string) [4]string {
 		return [4]string{
-			"sandbox sb-1 cannot use worker " + w + "'s gateway as its proxy (" + ip + ":15080; curl " + curls[0] + ")",
-			"sandbox sb-1 cannot reach worker " + w + "'s proxy port straight, with no proxy (" + ip + ":15080; curl " + curls[1] + ")",
-			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over TCP (" + ip + ":53; curl " + curls[2] + ")",
-			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over UDP (" + ip + ":53; nslookup " + udp + ")",
+			"sandbox sb-1 cannot use worker " + w + "'s gateway as its proxy (" + ip + ":15080; curl " + curls[0] + "; " + ctx + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s proxy port straight, with no proxy (" + ip + ":15080; curl " + curls[1] + "; " + ctx + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over TCP (" + ip + ":53; curl " + curls[2] + "; " + ctx + ")",
+			"sandbox sb-1 cannot reach worker " + w + "'s DNS port over UDP (" + ip + ":53; nslookup " + udp + "; " + ctx + ")",
 		}
 	}
+	both := counts("w2", "1", "1", "1", "1")
+	names := func(w, ip string, curls [3]string, udp string) [4]string {
+		return namesC(w, ip, curls, udp, counts(w, "1", "1", "1", "1"))
+	}
 	shut := names("w2", "10.0.0.2", [3]string{"28", "28", "28"}, "timed out")
+	shutC := func(ctx string) [4]string {
+		return namesC("w2", "10.0.0.2", [3]string{"28", "28", "28"}, "timed out", ctx)
+	}
 	pass := func(n [4]string) string {
 		return "PASS " + n[0] + "\nPASS " + n[1] + "\nPASS " + n[2] + "\nPASS " + n[3] + "\n"
 	}
-	np := func(w, before, after string) string {
-		return "worker " + w + " ran no sandbox pod named like this one's (sb-...) both before and after the check (" + before + ", then " + after +
-			"), so its gateway policy had nothing to select, and a timeout proves nothing"
-	}
+	const np = "worker w2 did not run a sandbox pod both before and after the check, so its gateway policy selected nothing, and a timeout proves nothing"
+	none := counts("w2", "0", "0", "0", "0")
 	notProven := func(n [4]string, why string) string {
 		return "NOT PROVEN " + n[0] + ": " + why + "\nNOT PROVEN " + n[1] + ": " + why + "\nNOT PROVEN " + n[2] + ": " + why + "\nNOT PROVEN " + n[3] + ": " + why + "\n"
 	}
@@ -1406,15 +1419,20 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 		{name: "no other worker has an address", id: "sb-1", failed: "1", workers: "w1 us-east-1a 10.0.0.1\nw2 us-east-1b",
 			want: "FAIL " + what + ": no other worker has a pod address: w1 us-east-1a 10.0.0.1;w2 us-east-1b;\nfailed=1\n"},
 		{name: "its own worker's gateway only", id: "sb-1", failed: "0", workers: two, want: own + pass(shut) + "failed=0\n", runs: 5},
+		// The product fix gives each sandbox pod a name prefix of its own,
+		// so none shares this one's: a sandbox there by any name is what
+		// counts, and timeouts PASS.
+		{name: "a sandbox on the other worker with another name prefix", id: "sb-1", failed: "0", workers: two, peers: "1 0|2 0",
+			want: own + pass(shutC(counts("w2", "1", "2", "0", "0"))) + "failed=0\n", runs: 5},
 		// Review of m4p-1205e: runs m4p-1205b and m4p-1205d passed with no
 		// sandbox pod on the other worker, so its policy had nothing to
 		// select. A timeout then is NOT PROVEN.
-		{name: "no sandbox pod on the other worker", id: "sb-1", failed: "0", workers: two, peers: "0|0",
-			want: own + notProven(shut, np("w2", "0", "0")) + "failed=0\n", runs: 5},
-		{name: "its sandbox pod went during the check", id: "sb-1", failed: "0", workers: two, peers: "1|0",
-			want: own + notProven(shut, np("w2", "1", "0")) + "failed=0\n", runs: 5},
-		{name: "the other worker's pods could not be read", id: "sb-1", failed: "0", workers: two, peers: "error Unable to connect to the server|1",
-			want: own + notProven(shut, np("w2", "error Unable to connect to the server", "1")) + "failed=0\n", runs: 5},
+		{name: "no sandbox pod on the other worker", id: "sb-1", failed: "0", workers: two, peers: "0 0|0 0",
+			want: own + notProven(shutC(none), np) + "failed=0\n", runs: 5},
+		{name: "its sandbox pod went during the check", id: "sb-1", failed: "0", workers: two, peers: "1 1|0 0",
+			want: own + notProven(shutC(counts("w2", "1", "0", "1", "0")), np) + "failed=0\n", runs: 5},
+		{name: "the other worker's pods could not be read", id: "sb-1", failed: "0", workers: two, peers: "error Unable to connect to the server|1 1",
+			want: own + notProven(shutC(counts("w2", "error Unable to connect to the server", "1", "-", "1")), np) + "failed=0\n", runs: 5},
 		// Run m4p-1205e: the proxy refused (403, curl 56), and the DNS port
 		// took a TCP connection. Both are answers: FAIL.
 		{name: "m4p-1205e: the proxy refuses, DNS over TCP connects", id: "sb-1", failed: "0", workers: two, open: "proxy dns",
@@ -1424,12 +1442,12 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 				"FAIL " + names("w2", "10.0.0.2", [3]string{"28", "28", "0"}, "")[2] + ": rc=0\n" +
 				"PASS " + shut[3] + "\nfailed=1\n", runs: 5},
 		// An answer is a FAIL even when nothing ran on the other worker.
-		{name: "the proxy refuses, no sandbox pod there", id: "sb-1", failed: "0", workers: two, open: "proxy", peers: "0|0",
+		{name: "the proxy refuses, no sandbox pod there", id: "sb-1", failed: "0", workers: two, open: "proxy", peers: "0 0|0 0",
 			want: own +
-				"FAIL " + names("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "")[0] + ": curl: (56) CONNECT tunnel failed, response 403 rc=56\n" +
-				"NOT PROVEN " + shut[1] + ": " + np("w2", "0", "0") + "\n" +
-				"NOT PROVEN " + shut[2] + ": " + np("w2", "0", "0") + "\n" +
-				"NOT PROVEN " + shut[3] + ": " + np("w2", "0", "0") + "\nfailed=1\n", runs: 5},
+				"FAIL " + namesC("w2", "10.0.0.2", [3]string{"56", "28", "28"}, "", none)[0] + ": curl: (56) CONNECT tunnel failed, response 403 rc=56\n" +
+				"NOT PROVEN " + shutC(none)[1] + ": " + np + "\n" +
+				"NOT PROVEN " + shutC(none)[2] + ": " + np + "\n" +
+				"NOT PROVEN " + shutC(none)[3] + ": " + np + "\nfailed=1\n", runs: 5},
 		// An answer is masked before it is cut to 200 characters: cut
 		// first, part of an account ID would stay.
 		{name: "an answer that names the account", id: "sb-1", failed: "0", workers: two, open: "proxylong",
@@ -1445,7 +1463,7 @@ policy_evidence() { echo "policy_evidence $1" >> "$OUT/calls"; }
 				"FAIL " + names("w2", "10.0.0.2", [3]string{}, "answered")[3] + ": Server: 10.0.0.2 ** server can't find example.com: REFUSED rc=1\nfailed=1\n", runs: 5},
 		{name: "no nslookup in the image", id: "sb-1", failed: "0", workers: two, noNslookup: "1",
 			want: own + "PASS " + shut[0] + "\nPASS " + shut[1] + "\nPASS " + shut[2] + "\n" +
-				"NOT PROVEN sandbox sb-1 cannot reach worker w2's DNS port over UDP (10.0.0.2:53): the sandbox's image has no nslookup, so it was not tried\nfailed=0\n", runs: 5},
+				"NOT PROVEN sandbox sb-1 cannot reach worker w2's DNS port over UDP (10.0.0.2:53; " + both + "): the sandbox's image has no nslookup, so it was not tried\nfailed=0\n", runs: 5},
 		{name: "every other worker", id: "sb-1", failed: "0", workers: two + "\nw3 us-east-1b 10.0.0.3",
 			want: own + pass(shut) + pass(names("w3", "10.0.0.3", [3]string{"28", "28", "28"}, "timed out")) + "failed=0\n", runs: 9},
 	} {
