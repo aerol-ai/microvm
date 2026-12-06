@@ -1085,35 +1085,6 @@ the skip.
 
 ---
 
-## The CLI and MCP cannot make a sandbox with a sealed env on the nodes that open one (confidential, CLI, MCP)
-
-- **What:** `aerolvm create --confidential --sealed-env` and the local
-  MCP server's `sandbox_create` with `confidential` and `env` seal the env
-  correctly, but send no AWS role: `agenttools.CreateSpec` has no
-  identity field. Only a KMS node opens a sealed env, and a KMS node
-  refuses every confidential create without `identity.aws_role_arn`
-  (`409 confidential_refused: ... the create needs identity with
-  aws_role_arn`). So today these creates are always refused. Also, the
-  MCP server's default 30-minute idle stop is refused on a confidential
-  node without KMS (it cannot stop and start one), so a confidential
-  create there needs `aerolvm mcp --keep`. The refusal hints still point
-  to the CLI and the local MCP server. `cli.mdx` and `mcp.mdx` say all of
-  this in a caution box and send people to an SDK.
-- **Why it waits:** it fails closed: nothing is created and no value
-  leaks. The SDKs work.
-- **Fix ideas:** a role flag on `aerolvm create` and in the MCP server's
-  settings (never a tool argument, like the env key), with the role tag;
-  send no stop timer on a confidential create to a node without KMS, or
-  read `GET /v1/confidential` first. Then drop the caution boxes and
-  point the confidential page's facade line at the CLI too.
-- **Where to start:** `internal/agenttools/create.go` (`CreateSpec`,
-  `createOptions`), `cmd/aerolvm/confidential.go`,
-  `internal/agentmcp/options.go` (`lifecycle`),
-  `refuseConfidentialIdentity` and `refuseConfidentialLifecycle` in
-  `internal/service/`.
-
----
-
 ## A sealed env for Vault, OpenBao and HSM custody: a server key ring (confidential, key custody)
 
 - **What:** in v1 a sealed env needs a KMS node: the guest opens it with
@@ -1137,6 +1108,21 @@ the skip.
 ---
 
 ## Done
+
+## The CLI and MCP could not make a sandbox with a sealed env on the nodes that open one (confidential, CLI, MCP)
+
+- **Done (#1627):** `aerolvm create` takes `--role-tag` and
+  `--aws-role-arn`, and the local MCP server takes the same flags (or
+  `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN`) at start, never from a
+  tool call, for its confidential creates only
+  (`agenttools.CreateSpec.Identity`). A sealed env with no AWS role is
+  refused before any request, and a KMS node's own refusal
+  (`models.ConfidentialNeedsAWSRole`) gets the same hint. The MCP server
+  leaves its default idle stop out of a confidential create with no AWS
+  role (`CreateSpec.StopTimersAllowed`). `cli.mdx` and `mcp.mdx`
+  document the working flow (#1625).
+
+---
 
 ## Daytona delete and Runloop shutdown of a sandbox on a deleted node (API, cluster)
 

@@ -154,7 +154,12 @@ Agents forget to clean up, so sandboxes made through MCP clean up after themselv
 - They are **deleted after 24 hours idle**.
 - An agent can create **at most 5 sandboxes per session**, so an agent stuck in a loop cannot fill your server. Pinned mode has no such limit, because it uses one sandbox.
 
-Change these with `--stop-if-idle`, `--destroy-if-idle` and `--max-creates` (`0` means no limit). `--keep` turns the idle timers off.
+Change these with `--stop-if-idle`, `--destroy-if-idle` and `--max-creates`:
+
+- **`0` turns a limit off.** `--stop-if-idle 0` means no idle stop, and `--destroy-if-idle 0` means no idle delete. With both, an idle sandbox is never stopped or deleted, unless the agent sets `destroy_if_idle_minutes` on its create. `--max-creates 0` means no limit on creates.
+- **`--keep` turns both idle timers off.** A timer you also set with `--stop-if-idle` or `--destroy-if-idle` is still used.
+
+Older CLI builds read `0` as "use the default", and `--keep` also dropped a timer you set. Check your settings if you relied on either.
 
 ## Confidential sandboxes
 
@@ -172,20 +177,29 @@ Change these with `--stop-if-idle`, `--destroy-if-idle` and `--max-creates` (`0`
 
 On a confidential create, `env` becomes a [sealed env](/confidential-sandboxes/#sealed-env). The MCP server seals it on your machine, to your env key, before it leaves. Only the sandbox can open it. Your AerolVM server never sees the values.
 
-The env key comes from your settings, never from the agent:
+A sealed env also needs an AWS role: only a node with your KMS key opens a sealed env, and that node takes a confidential sandbox only with an AWS role. The env key and the role come from your settings, never from the agent:
 
-- **The MCP server reads it once, when it starts,** from `--env-key-file` or `AEROLVM_ENV_KEY_FILE`. No tool takes a key, so the agent cannot choose the key its env is sealed to.
-- **Without a key, the server still runs.** A confidential create with `env` is then refused with `invalid_argument`, and the hint says how to set the key.
-- **A bad `--env-key-file`** (missing, empty or too large) stops the server, because you asked for that file. A bad `AEROLVM_ENV_KEY_FILE` only prints a warning, and the server runs with no key. A shell can pass that variable to every program it starts, and most sessions never seal anything.
+| Setting | Flag | Or this variable (both, for the role) |
+|---|---|---|
+| The env key | `--env-key-file F` | `AEROLVM_ENV_KEY_FILE` |
+| The AWS role | `--role-tag T` and `--aws-role-arn A` | `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN` |
 
-The file is the text `aws kms get-public-key --query PublicKey --output text` prints, or PEM, or DER. Your operator gives it to you. Add the flag to the server's command, with the file's full path:
+- **The MCP server reads them once, when it starts.** No tool argument names a key or a role, so the agent cannot choose the key its env is sealed to or the role its sandbox runs as.
+- **The role goes only on confidential creates.** The agent's ordinary sandboxes get no cloud identity, so they get no AWS access. Use the role you set up in [Step 1](/confidential-sandboxes/#step-1-let-the-sandbox-assume-your-role) of the confidential guide. The role tag must be on your team's [identity allow list](/sandbox-cloud-identity/#step-1-allow-a-role-tag-for-a-team).
+- **Flags win over variables.** The role variables are used only when neither role flag is set.
+- **A bad flag stops the server,** because you asked for it: a missing, empty or too large `--env-key-file`, or one role flag without the other. A bad variable only prints a warning, and the server runs without that setting: a bad `AEROLVM_ENV_KEY_FILE`, or only one of the two role variables. A shell can pass those variables to every program it starts, and most sessions never make a confidential sandbox.
+- **Without a key or a role, the server still runs.** A confidential create with `env` is then refused before anything is sent: with `invalid_argument` and no key, or `confidential_refused` and no role. The hint says what to set. A confidential create without `env` is sent with or without a role. If a node with KMS refuses it for having no role, the result has the same hint.
+
+The key file is the text `aws kms get-public-key --query PublicKey --output text` prints, or PEM, or DER. Your operator gives it to you. Add the flags to the server's command, with the file's full path:
 
 <Tabs syncKey="mcp-client">
   <TabItem label="Claude Code">
-    The plugin has no setting for the env key yet. Add the MCP server by hand instead, in a terminal where `SB_PAT_TOKEN` is set:
+    The plugin has no setting for the env key or the role yet. Add the MCP server by hand instead, in a terminal where `SB_PAT_TOKEN` is set:
 
     ```bash
-    claude mcp add aerolvm -e SB_API_URL=http://localhost:21212 -e SB_PAT_TOKEN="$SB_PAT_TOKEN" -- aerolvm mcp --env-key-file /path/to/env-key.txt
+    claude mcp add aerolvm -e SB_API_URL=http://localhost:21212 -e SB_PAT_TOKEN="$SB_PAT_TOKEN" -- \
+      aerolvm mcp --env-key-file /path/to/env-key.txt \
+      --role-tag confidential --aws-role-arn arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential
     ```
   </TabItem>
   <TabItem label="Claude Desktop">
@@ -196,7 +210,12 @@ The file is the text `aws kms get-public-key --query PublicKey --output text` pr
       "mcpServers": {
         "aerolvm": {
           "command": "aerolvm",
-          "args": ["mcp", "--env-key-file", "/path/to/env-key.txt"],
+          "args": [
+            "mcp",
+            "--env-key-file", "/path/to/env-key.txt",
+            "--role-tag", "confidential",
+            "--aws-role-arn", "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"
+          ],
           "env": {
             "SB_API_URL": "http://localhost:21212",
             "SB_PAT_TOKEN": "<paste your AerolVM token>"
@@ -214,7 +233,12 @@ The file is the text `aws kms get-public-key --query PublicKey --output text` pr
       "mcpServers": {
         "aerolvm": {
           "command": "aerolvm",
-          "args": ["mcp", "--env-key-file", "/path/to/env-key.txt"],
+          "args": [
+            "mcp",
+            "--env-key-file", "/path/to/env-key.txt",
+            "--role-tag", "confidential",
+            "--aws-role-arn", "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"
+          ],
           "env": {
             "SB_API_URL": "http://localhost:21212",
             "SB_PAT_TOKEN": "${env:SB_PAT_TOKEN}"
@@ -233,7 +257,12 @@ The file is the text `aws kms get-public-key --query PublicKey --output text` pr
         "aerolvm": {
           "type": "stdio",
           "command": "aerolvm",
-          "args": ["mcp", "--env-key-file", "/path/to/env-key.txt"],
+          "args": [
+            "mcp",
+            "--env-key-file", "/path/to/env-key.txt",
+            "--role-tag", "confidential",
+            "--aws-role-arn", "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"
+          ],
           "env": {
             "SB_API_URL": "http://localhost:21212",
             "SB_PAT_TOKEN": "${input:aerolvm-token}"
@@ -246,11 +275,11 @@ The file is the text `aws kms get-public-key --query PublicKey --output text` pr
     Keep the `inputs` block from [Set up your AI tool](#set-up-your-ai-tool).
   </TabItem>
   <TabItem label="Other clients">
-    Add the arguments `--env-key-file /path/to/env-key.txt` after `mcp`. Or set `AEROLVM_ENV_KEY_FILE` to the file's path, next to `SB_API_URL` and `SB_PAT_TOKEN`.
+    Add the arguments `--env-key-file /path/to/env-key.txt --role-tag confidential --aws-role-arn <your role's ARN>` after `mcp`. Or set `AEROLVM_ENV_KEY_FILE`, `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN`, next to `SB_API_URL` and `SB_PAT_TOKEN`.
   </TabItem>
 </Tabs>
 
-`aerolvm mcp config <client> --env-key-file /path/to/env-key.txt` prints the setup with the flag in it. The path is not a secret: the file holds only the public half of the key.
+`aerolvm mcp config <client>` with the same three flags prints the setup with them in it. The key file holds only the public half of the key, so its path is safe to put in a config file.
 
 **If the name already exists,** `sandbox_create` returns that sandbox, as it does for any name. It looks the name up before it seals, so it does not seal or send the env, and the sandbox keeps the env it was made with. The result says so to the agent, in `env_not_applied`:
 
@@ -258,20 +287,17 @@ The file is the text `aws kms get-public-key --query PublicKey --output text` pr
 this sandbox already existed, so the env in this call was not applied: it keeps the env it was made with. To change it, destroy the sandbox and create it again
 ```
 
-An existing sandbox that is not confidential, runs the other profile, or has no sealed env is refused with `conflict` instead.
+An existing sandbox that is not confidential, runs the other profile, runs as another AWS role, or has no sealed env is refused with `conflict` instead. The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning to the MCP server's log (stderr).
 
-<Aside type="caution" title="Two limits for now">
-- **A sealed env needs an SDK.** Only a node that keeps disk keys in your KMS key opens a sealed env, and such a node needs an AWS role on every confidential create. The MCP server sends no AWS role, so a confidential create with `env` is refused with `confidential_refused` (`the create needs identity with aws_role_arn`).
-- **A node without KMS needs `--keep`.** Such a node cannot stop and start a confidential sandbox, so it refuses the MCP server's 30-minute idle stop. Start the server with `--keep` to make confidential sandboxes there, without `env`.
-</Aside>
+**Idle timers on confidential sandboxes.** A node without KMS cannot stop and start a confidential sandbox, so it refuses stop timers. A confidential create with no AWS role can only succeed on such a node. So for that create, and only that one, the MCP server leaves out its default 30-minute idle stop. The 24-hour idle delete stays. A stop timer you set yourself with `--stop-if-idle` is always sent, and a node without KMS refuses it.
 
 ### The web endpoint never seals
 
-The [web endpoint](#connect-over-the-web) runs on your server, not on your machine. Env sent to it has already reached the server in the clear, so sealing it there would come too late. So the web endpoint keeps no env key, and its address has no `confidential` parameter. Its tools refuse env for a confidential sandbox with `confidential_refused`, and the hint points to an SDK or the CLI on your machine.
+The [web endpoint](#connect-over-the-web) runs on your server, not on your machine. Env sent to it has already reached the server in the clear, so sealing it there would come too late. So the web endpoint keeps no env key and takes no role settings: its address has no `confidential` parameter, and it refuses `role_tag` or `aws_role_arn` as unknown parameters. Its tools refuse env for a confidential sandbox with `confidential_refused`, and the hint points to an SDK or the CLI on your machine.
 
 ### Same thing from the SDK
 
-This is a confidential create with a sealed env, in code. Unlike the MCP server, the SDK can set the AWS role:
+This is a confidential create with a sealed env and an AWS role, in code:
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">

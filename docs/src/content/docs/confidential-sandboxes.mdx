@@ -380,6 +380,8 @@ The sandbox can then stop and start like any Nitro sandbox, by API call, stop ti
 
 The create above works on a node that runs confidential guests. In a cluster, add `confidential` to the create to make sure it lands on one. The server then sends the create only to such a node. If no node can take it now, the create fails with `409 confidential_unavailable`. It never makes an ordinary sandbox instead.
 
+Placement looks at the profile, and for a [sealed env](#sealed-env) at the env key. It does not look at whether a node has a KMS key. A node with KMS needs an AWS role on every confidential create, and a node without KMS refuses any identity. So in a cluster with both kinds of node, a create without a sealed env can be sent to the wrong kind for its identity. It then fails there with `409 confidential_refused`, and no sandbox is made. A create with a sealed env goes only to nodes with KMS, because only they open one. To avoid the refusal, give every node that runs confidential guests the same KMS setting.
+
 `profile` is optional:
 
 - `sealed`: the node must run the [sealed profile](#the-sealed-profile).
@@ -533,13 +535,13 @@ The SDK also checks the sandbox the create returns. If it has no `confidential`,
 - **You passed no idempotency key.** The SDK made a new random key for this call, so the sandbox is this call's. The SDK deletes it. If the delete fails, the error says so, and you should delete the sandbox yourself.
 - **You passed your own idempotency key.** An earlier call with the same key may have made the sandbox, so the SDK does not delete it. The error names it and says it was not deleted. Check it, and delete it if it should not run.
 
-The Daytona, E2B, Runloop and agent-sandbox APIs cannot ask for a confidential sandbox. On a confidential node, plain `env` sent through them gets `409 confidential_refused`, and they cannot send a sealed env. Use an AerolVM SDK for both.
+The Daytona, E2B, Runloop and agent-sandbox APIs cannot ask for a confidential sandbox. On a confidential node, plain `env` sent through them gets `409 confidential_refused`, and they cannot send a sealed env. Use an AerolVM SDK or the [CLI](/cli/#make-a-confidential-sandbox) for both.
 
 ## Sealed env
 
 A confidential sandbox refuses plain `env`, because the values would pass through the host in the clear. A sealed env is how you give its program secrets, such as an API token or a database password.
 
-The SDK seals the env on your own machine, before the create leaves it. It seals it to a second KMS key of yours, the **env key**. Only the sandbox's measured guest can open it: the guest asks KMS, and your key policy answers only that guest. No AerolVM server or worker can open it. They carry and keep only the sealed bytes.
+The SDK seals the env on your own machine, before the create leaves it. It seals it to a second KMS key of yours, the **env key**. Only the sandbox's measured guest can open it: the guest asks KMS, and your key policy answers only that guest. No AerolVM server or worker can open it. They carry and keep only the sealed bytes. The [CLI](/cli/#make-a-confidential-sandbox) and the local [MCP server](/mcp/#confidential-sandboxes) seal it the same way.
 
 What you get:
 
@@ -811,7 +813,8 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 
 | Error | What it means |
 |---|---|
-| 409 `confidential_refused: ... the create needs identity with aws_role_arn` | Every confidential sandbox on this worker needs a role. |
+| 409 `confidential_refused: ... the create needs identity with aws_role_arn` | Every confidential sandbox on this worker needs a role. From the CLI or the MCP server, pass `--role-tag` and `--aws-role-arn`. |
+| 409 `confidential_refused: ... cloud identity needs a node that releases tokens only to attested guests ...` | The create has an identity and reached a node without KMS. In a cluster with both kinds of node, see [Ask for a confidential node](#ask-for-a-confidential-node). |
 | 409 `confidential_refused: ... identity is AWS only` | Azure and Google identities are not taken in a confidential sandbox. |
 | 409 `confidential_refused: ... which takes at most 64 characters; this one has <n>` | The sandbox ID is too long for the guest's STS session name. Use an ID of 64 characters or fewer. |
 | 409 `confidential_refused: ... is not an IAM role ARN in the aws partition` | The role is outside the `aws` partition. (A key outside it stops `sandboxd` at start.) |

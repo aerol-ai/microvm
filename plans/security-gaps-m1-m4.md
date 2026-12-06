@@ -1654,11 +1654,12 @@ M3c: on request.
   | 6 | #1620 | placement sends a sealed-env sandbox only to a worker with its env key | `1eb656935e5098c97174dfb8e35836e1e093b2d3` |
   | 7 | M3 PR 5, #1622 | sealing in all five SDKs: the caller's env key pinned, a missing env digest refused, the delete rule for a wrong sandbox | `007f75642106b88e24029e8b47704a7d8788348b` |
   | 8 | M3 PR 6, #1624 | the CLI (`--confidential`, `--sealed-env`, `--env-key-file`) and the MCP `confidential` input; facade refusal tests | `2ba744735aebb823f4809598358f4ce6ad6f3bf1` |
-  | 9 | M3 PR 7 (this change) | docs (`confidential-sandboxes.mdx`, `cli.mdx`, `mcp.mdx`, `firecracker-architecture.mdx`), this plan, TODOS.md | this PR |
+  | 9 | M3 PR 6b, #1627 | an AWS role for confidential creates in the CLI (`--role-tag`, `--aws-role-arn`) and the local MCP server (flags or `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN`, never a tool argument); the MCP default idle stop left out of a confidential create with no role; MCP timers of `0` mean off | `c341dc5700c9718627b055f0ba2bddb6aaee16f3` |
+  | 10 | M3 PR 7 (this change) | docs (`confidential-sandboxes.mdx`, `cli.mdx`, `mcp.mdx`, `firecracker-architecture.mdx`), this plan, TODOS.md | this PR |
 
-  Open after PR 7 (TODOS.md): the CLI and MCP send no AWS role, so on
-  the KMS nodes that open a sealed env their confidential creates are
-  refused; option B for Vault, OpenBao and HSM custody.
+  Open after PR 7 (TODOS.md): option B for Vault, OpenBao and HSM
+  custody; the 409 for a sealed env no worker opens while the env key
+  changes.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

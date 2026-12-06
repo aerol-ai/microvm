@@ -155,10 +155,13 @@ Everything else is refused. An entry can be a site name, a `*.` wildcard, `host:
 ```bash
 read -rs DB_PASSWORD && export DB_PASSWORD   # type the value: it is not shown or kept in history
 aerolvm create --name vault --image registry.example.com/payments/api@sha256:<64 hex digits> \
-  --confidential=sealed --sealed-env DB_PASSWORD --env-key-file env-key.txt
+  --confidential=sealed --sealed-env DB_PASSWORD --env-key-file env-key.txt \
+  --role-tag confidential --aws-role-arn arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential
 ```
 
 This makes a [confidential sandbox](/confidential-sandboxes/): a `firecracker-nitro` VM whose memory the server cannot read. Its image must be named by its digest. `--sealed-env` gives its program a secret as an environment variable. The CLI seals the value on your machine, so it never reaches the server: only the sandbox can open it. See [Sealed env](/confidential-sandboxes/#sealed-env).
+
+`--role-tag` and `--aws-role-arn` give the sandbox its AWS role. A sealed env needs one: only a node with your KMS key opens a sealed env, and that node takes a confidential sandbox only with an AWS role. Use the role you set up in [Step 1](/confidential-sandboxes/#step-1-let-the-sandbox-assume-your-role) of the confidential guide. The role tag must be on your team's [identity allow list](/sandbox-cloud-identity/#step-1-allow-a-role-tag-for-a-team).
 
 | Flag | What it does |
 |---|---|
@@ -168,17 +171,23 @@ This makes a [confidential sandbox](/confidential-sandboxes/): a `firecracker-ni
 | `--sealed-env K` | Seal the variable `K`, with the value it has in your shell, like `docker run -e K`. Repeat the flag for more variables. |
 | `--sealed-env K=V` | Seal `K` with the value `V`. |
 | `--env-key-file F` | A file with your env key's public key: the text `aws kms get-public-key --query PublicKey --output text` prints, or PEM, or DER. Your operator gives you this file. |
+| `--role-tag T` | Give the sandbox a [cloud identity](/sandbox-cloud-identity/) with the role tag `T`. Works on any create, as in the SDKs. |
+| `--aws-role-arn A` | The AWS role the sandbox assumes. Needs `--role-tag`. |
 
 - **Prefer `--sealed-env K` to `K=V`.** A value typed on the command line stays in your shell history, and other users of the machine can see it in the process list while the command runs. With `K`, the value never appears in the command.
 - **Write the profile with `=`.** `--confidential sealed`, with a space, is refused, because a bare `--confidential` is already a whole flag.
 - **Instead of `--env-key-file`,** you can set `AEROLVM_ENV_KEY_FILE` to the file's path. The CLI reads the file only when it seals an env.
 
-The CLI refuses these before it sends anything, and its messages never show a value:
+The CLI refuses these before it sends anything, and its messages never show a value or a role's ARN:
 
 - `--env` with `--confidential`: plain env would reach the server in the clear. Use `--sealed-env`.
 - `--sealed-env` without `--confidential`.
 - `--sealed-env` with no env key file.
 - `--sealed-env K` when `K` is empty or not set in your shell.
+- `--sealed-env` without both `--role-tag` and `--aws-role-arn`. The hint names the two flags.
+- `--aws-role-arn` without `--role-tag`, on any create (exit code 2). The server takes an AWS role only with a role tag.
+
+A bare `--confidential`, with no env, is sent with or without a role, because only the node knows whether it has KMS. A node with KMS refuses it without an AWS role, and the CLI adds the same hint. A node without KMS refuses a create with `--role-tag`. It also refuses stop timers such as `--stop-if-idle`, because it cannot stop and start a confidential sandbox.
 
 **If the name already exists,** `create` returns that sandbox. It looks the name up before it seals, so it does not seal or send your env, and the sandbox keeps the env it was made with. The CLI says so on stderr, in both normal and `--json` output:
 
@@ -186,15 +195,11 @@ The CLI refuses these before it sends anything, and its messages never show a va
 aerolvm: warning: --sealed-env was not applied: sandbox vault already existed and keeps the env it was made with (destroy it and create it again to change its env)
 ```
 
-With `--json`, the output also has `"sealed_env_applied": false`. An existing sandbox that is not confidential, runs the other profile, or has no sealed env is refused with `conflict` instead, so you never get an ordinary sandbox back when you asked for a confidential one.
-
-<Aside type="caution" title="--sealed-env needs an SDK for now">
-The CLI sends no AWS role. Only a node that keeps disk keys in your KMS key opens a sealed env, and such a node needs an AWS role on every confidential create. So today a create with `--sealed-env` is refused with `409 confidential_refused` (`the create needs identity with aws_role_arn`). Use an SDK for a sealed env until the CLI can set a role. A bare `--confidential` with no env works on a node without KMS.
-</Aside>
+With `--json`, the output also has `"sealed_env_applied": false`. An existing sandbox that is not confidential, runs the other profile, runs as another AWS role, or has no sealed env is refused with `conflict` instead, so you never get an ordinary sandbox back when you asked for a confidential one. The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning.
 
 ### Same thing from the SDK
 
-The SDKs seal the env the same way, and can also set the AWS role:
+The SDKs seal the env the same way:
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
