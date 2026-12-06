@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -342,16 +343,17 @@ func TestDefaultRuntimeMeetsFloor(t *testing.T) {
 func TestDefaultRuntimeNotOfferedError(t *testing.T) {
 	cause := ErrRuntimeNotImplemented
 	offered := OfferedRuntimes(map[string]int{RuntimeDocker: 2})
+	bothOffered := OfferedRuntimes(map[string]int{RuntimeDocker: 2, RuntimeGvisor: 1})
 	for _, tc := range []struct {
 		err  *DefaultRuntimeNotOfferedError
 		want string
 	}{
-		{&DefaultRuntimeNotOfferedError{Default: RuntimeGvisor, Offered: offered, Err: cause},
-			`no runtime named, and no node runs the default runtime "gvisor" (offered: docker; name one in runtime): ` + cause.Error()},
+		{&DefaultRuntimeNotOfferedError{Default: RuntimeGvisor, Offered: bothOffered, Err: cause},
+			`no runtime named, and no node uses "gvisor" as its default runtime (offered: docker, gvisor; name one in runtime): ` + cause.Error()},
 		{&DefaultRuntimeNotOfferedError{Default: RuntimeDocker, Offered: offered},
-			`no runtime named, and no node runs a default runtime it offers (offered: docker; name one in runtime)`},
+			`no runtime named, and no node uses a default runtime it offers (offered: docker; name one in runtime)`},
 		{&DefaultRuntimeNotOfferedError{},
-			`no runtime named, and no node runs a default runtime it offers (offered: none; name one in runtime)`},
+			`no runtime named, and no node uses a default runtime it offers (offered: none; name one in runtime)`},
 	} {
 		if got := tc.err.Error(); got != tc.want {
 			t.Errorf("Error() = %q, want %q", got, tc.want)
@@ -359,5 +361,23 @@ func TestDefaultRuntimeNotOfferedError(t *testing.T) {
 		if tc.err.Unwrap() != tc.err.Err {
 			t.Errorf("Unwrap() = %v, want %v", tc.err.Unwrap(), tc.err.Err)
 		}
+	}
+}
+
+// TestDefaultRuntimeTooWeakError: the refusal of a create bound to one node
+// whose default is weaker names the node, both defaults and the runtime to
+// name, and is ErrDefaultRuntimeTooWeak (a 409), not a capacity wait.
+func TestDefaultRuntimeTooWeakError(t *testing.T) {
+	err := DefaultRuntimeTooWeakError("worker-runc-1", RuntimeDocker, RuntimeGvisor)
+	if !errors.Is(err, ErrDefaultRuntimeTooWeak) {
+		t.Fatalf("%v is not ErrDefaultRuntimeTooWeak", err)
+	}
+	for _, want := range []string{"worker-runc-1", `uses "docker"`, `default is "gvisor"`, `runtime: "docker"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("%q does not name %s", err.Error(), want)
+		}
+	}
+	if ErrorCodeDefaultRuntimeTooWeak != "default_runtime_too_weak" {
+		t.Fatalf("code = %q", ErrorCodeDefaultRuntimeTooWeak)
 	}
 }

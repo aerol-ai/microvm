@@ -1185,6 +1185,12 @@ func writePlacementUnsatisfiable(w http.ResponseWriter, err error, writeError Er
 		writeError(w, http.StatusConflict, models.ErrorCodePlacementUnsatisfiable, err.Error())
 	case errors.Is(err, cluster.ErrConfidentialUnavailable):
 		writeError(w, http.StatusConflict, models.ErrorCodeConfidentialUnavailable, err.Error())
+	// A create that names no runtime, bound to one node (a built image, a
+	// snapshot only it holds) whose default is weaker than this node's:
+	// waiting does not change it, and the message says which runtime to
+	// name to run there.
+	case errors.Is(err, models.ErrDefaultRuntimeTooWeak):
+		writeError(w, http.StatusConflict, models.ErrorCodeDefaultRuntimeTooWeak, err.Error())
 	default:
 		return false
 	}

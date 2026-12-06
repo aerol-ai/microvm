@@ -1334,3 +1334,32 @@ func TestRequestDefaultRuntimeFloorJSON(t *testing.T) {
 		t.Fatalf("no floor, no key: %s", raw)
 	}
 }
+
+// TestHeartbeatSizeWithDefaultRuntimeAndPrivilegeMode: every server pulls
+// every node's snapshot every few seconds, up to 2,000 of them, so the two
+// fields added for the operator and for placement stay small: the default
+// runtime adds at most 27 bytes (`,"default_runtime":"gvisor"`), the
+// privilege mode at most 26 (TestSnapshotCarriesPrivilegeMode), and both
+// together at most 53, every value a node can set.
+func TestHeartbeatSizeWithDefaultRuntimeAndPrivilegeMode(t *testing.T) {
+	size := func(h HostInfo) int {
+		t.Helper()
+		h.CPUCores, h.MemoryTotalMB = 2, 2048
+		raw, err := json.Marshal(New(h, Limits{}, fakeProbe{free: 100}).Snapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw)
+	}
+	base := size(HostInfo{})
+	for _, def := range []string{"docker", "gvisor", "kata"} {
+		if extra := size(HostInfo{DefaultRuntime: def}) - base; extra > 27 {
+			t.Errorf("default %q adds %d bytes to every heartbeat, more than 27", def, extra)
+		}
+		for _, mode := range []string{"single", "split", "pod"} {
+			if extra := size(HostInfo{DefaultRuntime: def, PrivilegeMode: mode}) - base; extra > 53 {
+				t.Errorf("default %q and mode %q add %d bytes to every heartbeat, more than 53", def, mode, extra)
+			}
+		}
+	}
+}

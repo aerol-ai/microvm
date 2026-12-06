@@ -153,6 +153,12 @@ type SelectPlacementResponse struct {
 	// any node; an agent whose floor is not runc and does not get this back
 	// fails closed (ErrDefaultRuntimePlacementUnsupported).
 	DefaultRuntimeChecked bool `json:"default_runtime_checked,omitempty"`
+	// DefaultRuntimeTooWeak marks a refusal of a create that names no
+	// runtime and is bound to one node whose default is weaker than the
+	// floor (models.ErrDefaultRuntimeTooWeak); Error names the node and both
+	// defaults. Only a current agent sends such a create (an older one
+	// names docker), so only a current one reads the flag.
+	DefaultRuntimeTooWeak bool `json:"default_runtime_too_weak,omitempty"`
 }
 
 // SelectPlacementErrorResponse renders a placement failure for an agent.
@@ -165,6 +171,9 @@ func SelectPlacementErrorResponse(err error) SelectPlacementResponse {
 	}
 	if errors.Is(err, ErrConfidentialUnavailable) {
 		return SelectPlacementResponse{Error: err.Error(), ConfidentialUnavailable: true, ConfidentialChecked: true}
+	}
+	if errors.Is(err, models.ErrDefaultRuntimeTooWeak) {
+		return SelectPlacementResponse{Error: err.Error(), DefaultRuntimeTooWeak: true, DefaultRuntimeChecked: true}
 	}
 	return SelectPlacementResponse{Error: err.Error()}
 }
@@ -596,6 +605,9 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 		}
 		if resp.ConfidentialUnavailable {
 			return PlacementTarget{}, nil, nil, fmt.Errorf("%w: %s", ErrConfidentialUnavailable, strings.TrimPrefix(resp.Error, ErrConfidentialUnavailable.Error()+": "))
+		}
+		if resp.DefaultRuntimeTooWeak {
+			return PlacementTarget{}, nil, nil, fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, strings.TrimPrefix(resp.Error, models.ErrDefaultRuntimeTooWeak.Error()+": "))
 		}
 		if resp.Error == ErrNoPlacementTarget.Error() {
 			return PlacementTarget{}, nil, nil, ErrNoPlacementTarget

@@ -35,9 +35,14 @@ func TestSingleNodeNoRuntimeCreateGetsTheHostDefault(t *testing.T) {
 				t.Fatalf("runtime asked of the driver = %q, sandbox runtime = %q, want %q", rt.lastCreateReq.Runtime, resp.Runtime, def)
 			}
 			// A single node places nothing: a refused create that named no
-			// runtime is returned as it was.
+			// runtime is returned as it was, with no cluster client and with
+			// the single-node Noop the daemon attaches.
 			if got := svc.ExplainRuntimeRefusal("", cluster.ErrNoPlacementTarget); got != cluster.ErrNoPlacementTarget {
 				t.Fatalf("single node explained a no-runtime refusal: %v", got)
+			}
+			svc.AttachCluster(cluster.NewNoop("single", "http://single", ""))
+			if got := svc.ExplainRuntimeRefusal("", cluster.ErrNoPlacementTarget); got != cluster.ErrNoPlacementTarget {
+				t.Fatalf("single node with the Noop client explained a no-runtime refusal: %v", got)
 			}
 		})
 	}
@@ -54,13 +59,16 @@ func defaultMember(nodeID, def string, offered ...string) cluster.Member {
 // On a cluster, a placement refusal of a create that named no runtime names
 // this node's default and the runtimes offered, but only when no node that
 // takes sandboxes runs a default that meets it (as placement judges it:
-// one it offers; an older build counts as docker). Every other refusal is
-// returned as it was, and the status-deciding sentinel is kept.
+// one it offers; an older build by what it offers, cluster
+// WorkerDefaultRuntime). Every other refusal is returned as it was, and the
+// status-deciding sentinel is kept.
 func TestExplainDefaultRuntimeRefusalOnACluster(t *testing.T) {
 	runc := defaultMember("runc-a", models.RuntimeDocker, models.RuntimeDocker)
 	gvisor := defaultMember("gvisor-a", models.RuntimeGvisor, models.RuntimeGvisor)
 	notOffered := defaultMember("odd-a", models.RuntimeDocker, models.RuntimeGvisor)
-	older := defaultMember("old-a", "", models.RuntimeDocker, models.RuntimeGvisor)
+	olderBoth := defaultMember("old-a", "", models.RuntimeDocker, models.RuntimeGvisor)
+	olderRunc := defaultMember("old-r", "", models.RuntimeDocker)
+	olderGvisor := defaultMember("old-g", "", models.RuntimeGvisor)
 	pullErr := errors.New("image pull failed")
 	for _, tc := range []struct {
 		name      string
@@ -70,11 +78,14 @@ func TestExplainDefaultRuntimeRefusalOnACluster(t *testing.T) {
 		explained bool
 	}{
 		{"runc pool only, gVisor default", models.RuntimeGvisor, []cluster.Member{runc}, cluster.ErrNoPlacementTarget, true},
-		{"older build only, gVisor default", models.RuntimeGvisor, []cluster.Member{older}, cluster.ErrNoPlacementTarget, true},
+		{"older runc-only build, gVisor default", models.RuntimeGvisor, []cluster.Member{olderRunc}, cluster.ErrNoPlacementTarget, true},
 		{"a default not offered, runc default", models.RuntimeDocker, []cluster.Member{notOffered}, cluster.ErrNoPlacementTarget, true},
 		{"a gVisor pool exists", models.RuntimeGvisor, []cluster.Member{runc, gvisor}, cluster.ErrNoPlacementTarget, false},
 		{"runc default, any pool", models.RuntimeDocker, []cluster.Member{gvisor}, cluster.ErrNoPlacementTarget, false},
-		{"older build, runc default", models.RuntimeDocker, []cluster.Member{older}, cluster.ErrNoPlacementTarget, false},
+		// Mid-upgrade, placement takes these, so the refusal was room.
+		{"older build offering both, gVisor default", models.RuntimeGvisor, []cluster.Member{olderBoth}, cluster.ErrNoPlacementTarget, false},
+		{"older gVisor-only build, gVisor default", models.RuntimeGvisor, []cluster.Member{olderGvisor}, cluster.ErrNoPlacementTarget, false},
+		{"older build offering both, runc default", models.RuntimeDocker, []cluster.Member{olderBoth}, cluster.ErrNoPlacementTarget, false},
 		{"not a placement refusal", models.RuntimeGvisor, []cluster.Member{runc}, pullErr, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

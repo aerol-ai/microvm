@@ -2,6 +2,7 @@ package clustercreate
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -84,7 +86,7 @@ func TestPrepareExplainsANoRuntimeRefusal(t *testing.T) {
 	}{
 		{"only runc defaults under a gVisor default",
 			[]cluster.Member{defaultRuntimeMember("runc-a", models.RuntimeDocker, models.RuntimeDocker)},
-			cluster.ErrNoPlacementTarget, []string{`no node runs the default runtime "gvisor"`, "offered: docker"}, "", http.StatusServiceUnavailable},
+			cluster.ErrNoPlacementTarget, []string{`no node uses "gvisor" as its default runtime`, "offered: docker"}, "", http.StatusServiceUnavailable},
 		{"a gVisor default exists, it is only full",
 			[]cluster.Member{defaultRuntimeMember("gvisor-a", models.RuntimeGvisor, models.RuntimeGvisor)},
 			cluster.ErrClusterAtCapacity, []string{cluster.ErrNoPlacementTarget.Error()}, "no runtime named", http.StatusServiceUnavailable},
@@ -168,4 +170,47 @@ func TestSetRanRuntime(t *testing.T) {
 	if none.Runtime != "" {
 		t.Fatalf("no answer, no runtime: %q", none.Runtime)
 	}
+}
+
+// A create from an image built on one worker (builds pick any docker
+// worker) that names no runtime is placed with this node's default as the
+// floor on that worker too, never as a create with no floor: on a worker
+// whose default is weaker it is refused for good, with a 409 that names
+// the worker's default and the runtime to name, not a retried 503.
+func TestPrepareBuiltImageCreateKeepsTheFloor(t *testing.T) {
+	image := docker.BuildTagForNode("FROM alpine", nil, "runc-a")
+	stub := &clusterStub{
+		Noop:         cluster.NewNoop("gw", "http://gw", ""),
+		selectTarget: cluster.PlacementTarget{NodeID: "runc-a", APIURL: "http://runc-a"},
+		members: []cluster.Member{
+			{NodeID: "gw", APIURL: "http://gw", Alive: true, Role: config.NodeRoleIngress},
+			defaultRuntimeMember("runc-a", models.RuntimeDocker, models.RuntimeDocker),
+		},
+	}
+	svc := defaultRuntimeService(stub, models.RuntimeGvisor)
+	if _, ok := Prepare(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: image}, nil, PrepareOptions{}); ok {
+		t.Fatal("Prepare kept a create of an image another node holds")
+	}
+	if len(stub.selectReqs) != 1 || stub.selectReqs[0].RequiredNodeID != "runc-a" || stub.selectReqs[0].DefaultRuntimeFloor != models.RuntimeGvisor || stub.selectReqs[0].Runtime != "" {
+		t.Fatalf("placement request = %+v, want no runtime, bound to runc-a, with the gvisor floor", stub.selectReqs)
+	}
+
+	stub.selectReqs = nil
+	stub.selectErr = models.DefaultRuntimeTooWeakError("runc-a", models.RuntimeDocker, models.RuntimeGvisor)
+	w := httptest.NewRecorder()
+	if _, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: image}, apihttpWriteErrorCode, PrepareOptions{}); ok {
+		t.Fatal("Prepare ok on a refusal")
+	}
+	if w.Code != http.StatusConflict || w.Header().Get("Retry-After") != "" || !strings.Contains(w.Body.String(), models.ErrorCodeDefaultRuntimeTooWeak) ||
+		!strings.Contains(w.Body.String(), `runtime: \"docker\"`) {
+		t.Fatalf("refusal = %d (Retry-After %q) %s, want 409 default_runtime_too_weak naming runtime: docker, no Retry-After", w.Code, w.Header().Get("Retry-After"), w.Body.String())
+	}
+}
+
+// apihttpWriteErrorCode writes status, code and message as JSON, as the
+// v1 handlers' writer does, so a test can read the code.
+func apihttpWriteErrorCode(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": message})
 }

@@ -213,6 +213,10 @@ type Cluster struct {
 	evacuateViewReadHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
+	// runcDefaults remembers, briefly, that no worker gives runc by default
+	// (placement.go runcDefaultMemo), so a create that names no runtime
+	// under a runc floor does not pay a full scan to find none each time.
+	runcDefaults runcDefaultMemo
 
 	// Join service (join.go): the CA signer from the CA store, the join
 	// listener and the port it advertises, the dial-back dialer (tests swap

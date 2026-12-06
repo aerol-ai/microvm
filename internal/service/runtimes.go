@@ -1,7 +1,6 @@
 package service
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -39,10 +38,11 @@ type fleetOffers struct {
 	// sealedEnvNodes counts those that open a create's sealed env
 	// (Snapshot.SealedEnv).
 	sealedEnvNodes int
-	// defaults counts, per default runtime (Snapshot.DefaultRuntime), the
-	// nodes that would run a create that names none on it: their default
-	// is one they offer. A node that reports none (an older build) and
-	// offers docker counts under "", as placement judges it as docker.
+	// defaults counts, per default runtime, the nodes that would run a
+	// create that names none on it, as placement judges them
+	// (cluster.WorkerDefaultRuntime): a default they offer. An older build
+	// that offers docker keeps placement's old guess and counts under "",
+	// which takes such a create under any floor.
 	defaults map[string]int
 }
 
@@ -54,13 +54,10 @@ func (o fleetOffers) clone() fleetOffers {
 
 // defaultMeets reports whether some node would take a create that names no
 // runtime under floor, as placement judges it (cluster runtimeFor): its own
-// default meets floor, or it reports none and floor is runc.
+// default meets floor, or it is an older build still on the docker guess.
 func (o fleetOffers) defaultMeets(floor string) bool {
 	for def, n := range o.defaults {
-		if def == "" {
-			def = models.RuntimeDocker
-		}
-		if n > 0 && models.DefaultRuntimeMeetsFloor(def, floor) {
+		if n > 0 && (def == "" || models.DefaultRuntimeMeetsFloor(def, floor)) {
 			return true
 		}
 	}
@@ -291,10 +288,13 @@ func clusterOffers(c cluster.Client) fleetOffers {
 			seen[name] = true
 			offers.runtimes[name]++
 		}
-		// The default it would fill in, when it offers it (placement
-		// refuses it otherwise); an older build's counts as docker.
-		def := m.Capacity.DefaultRuntime
-		if probe := cmp.Or(def, models.RuntimeDocker); len(seen) == 0 || seen[probe] {
+		// The default it would fill in, as placement judges it, when it
+		// offers it (placement refuses it otherwise). An older build still
+		// on the docker guess counts under "".
+		switch def, guessed := cluster.WorkerDefaultRuntime(m.Capacity); {
+		case guessed:
+			offers.defaults[""]++
+		case def != "" && (len(seen) == 0 || seen[def]):
 			offers.defaults[def]++
 		}
 		if m.Capacity.ConfidentialGuests {

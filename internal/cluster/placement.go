@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -14,6 +16,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // capacityRequestFromSpec normalizes a replicated CreateSandboxRequest into the
@@ -164,9 +167,10 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 	// Zero (never written) excludes nobody.
 	f := placementFilter{
 		c: c, req: req,
-		drained:  c.fsm.drainedNodesSnapshot(),
-		denied:   c.fsm.deniedNodeSet(),
-		activeFV: c.fsm.activeFVValue(),
+		drained:         c.fsm.drainedNodesSnapshot(),
+		denied:          c.fsm.deniedNodeSet(),
+		activeFV:        c.fsm.activeFVValue(),
+		runcDefaultOnly: wantsRuncDefault(req) && !c.runcDefaults.noneRecently(time.Now()),
 	}
 	if target, candidates, ok := c.selectPlacementSampled(f, opts); ok {
 		return target, candidates, nil
@@ -179,6 +183,14 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 	}
 	f.pending = c.pendingLoadByNode(time.Now().Unix())
 	r := f.scan(all)
+	if len(r.candidates) == 0 && f.runcDefaultOnly && !r.runcDefaultSeen {
+		// No worker that could run it gives runc by default: a stronger
+		// default may take it, and the next creates skip the narrow pass
+		// for a while (runcDefaultMemo).
+		c.runcDefaults.markNone(time.Now())
+		f.runcDefaultOnly = false
+		r = f.scan(all)
+	}
 	if len(r.candidates) == 0 {
 		recordSchedulerDecision("no_target", 0, r.rejects)
 		return PlacementTarget{}, nil, noPlacementTargetError(req, r)
@@ -231,6 +243,44 @@ type placementFilter struct {
 	drained  map[string]bool
 	denied   map[string]bool
 	activeFV int
+	// runcDefaultOnly keeps a create that names no runtime, placed under a
+	// runc floor, on workers whose own default is runc (wantsRuncDefault).
+	runcDefaultOnly bool
+}
+
+// wantsRuncDefault reports whether req is a create that names no runtime,
+// placed under a runc floor (docker, or none), and free to go to any node.
+// Any default meets that floor, but a gVisor default changes what the same
+// call can do (a binaries egress rule, GPUs and checkpoint snapshots are
+// refused there), so such a create goes to a worker whose own default is
+// runc, the default the operator kept, and to a stronger default only when
+// no worker that could run it gives runc. A create bound to one node is
+// judged on that node alone.
+func wantsRuncDefault(req capacity.Request) bool {
+	floor := req.DefaultRuntimeFloor
+	return req.Runtime == "" && req.RequiredNodeID == "" && (floor == "" || floor == models.RuntimeDocker)
+}
+
+// runcDefaultMemoTTL is how long a placement remembers that no worker gave
+// runc by default. Within it, a create skips the pass that looks for one,
+// which on a cluster of gVisor pools would cost a full fleet scan per
+// create; a runc worker that joins meanwhile waits at most this long to be
+// preferred, and a create meanwhile gets a stronger default, never a
+// weaker one.
+const runcDefaultMemoTTL = 10 * time.Second
+
+// runcDefaultMemo is when that answer goes stale, in Unix nanoseconds; the
+// zero value remembers nothing.
+type runcDefaultMemo struct{ until atomic.Int64 }
+
+func (m *runcDefaultMemo) noneRecently(now time.Time) bool {
+	return m != nil && now.UnixNano() < m.until.Load()
+}
+
+func (m *runcDefaultMemo) markNone(now time.Time) {
+	if m != nil {
+		m.until.Store(now.Add(runcDefaultMemoTTL).UnixNano())
+	}
 }
 
 // candidateScan is what scan found: the members that can take the request,
@@ -267,6 +317,14 @@ type candidateScan struct {
 	// whatever its env key, so a create sealed to a key none of them opens
 	// names the key as missing.
 	sealedEnvMatched bool
+	// runcDefaultSeen: some worker that could run a create that names no
+	// runtime, if it had room, gives runc by default. Without one, a create
+	// under a runc floor may take a stronger default (wantsRuncDefault).
+	runcDefaultSeen bool
+	// requiredDefault is the default of the node a create that names no
+	// runtime is bound to (RequiredNodeID), when that default is weaker
+	// than the floor: the create is refused for good (409), never a wait.
+	requiredDefault string
 }
 
 // confidentialFits reports whether m can take a create with the
@@ -386,6 +444,28 @@ func (f placementFilter) scan(members []Member) candidateScan {
 		if f.req.NeedsMediatedEgress && !m.Capacity.MediatedEgress {
 			r.rejects["mediated_egress"]++
 			continue
+		}
+		// A create that names no runtime runs this worker's own default:
+		// one it offers, never weaker than the floor. Kept out of nodeFits
+		// so a refusal for the default is counted as one, not as a full
+		// cluster, and so an empty set can say which (requiredDefault,
+		// runcDefaultSeen).
+		if f.req.Runtime == "" {
+			rt, meets := runtimeFor(f.req, m.Capacity)
+			offered := offersRuntime(m.Capacity, rt)
+			switch {
+			case !meets || !offered:
+				if offered && f.req.RequiredNodeID != "" && m.NodeID == f.req.RequiredNodeID {
+					r.requiredDefault = rt
+				}
+				r.rejects["default_runtime"]++
+				continue
+			case rt == models.RuntimeDocker:
+				r.runcDefaultSeen = true
+			case f.runcDefaultOnly:
+				r.rejects["default_runtime"]++
+				continue
+			}
 		}
 		extra, extraByRuntime := f.pending.of(m.NodeID)
 		switch nodeFitVerdict(m, f.req, extra) {
@@ -706,20 +786,87 @@ func nodeFitVerdict(m Member, req capacity.Request, extraReserved capacity.Reque
 // whether the peer may take req at all. A named runtime is itself. A create
 // that names none runs the peer's own default (Snapshot.DefaultRuntime),
 // which must meet req.DefaultRuntimeFloor (models.DefaultRuntimeMeetsFloor),
-// so it never gets a weaker wall than the placing node's default. A peer
-// that reports no default (an older build) is judged as it was before, as
-// docker, and only under a runc floor: under any other its unknown default
-// might be the weaker one. Whether the peer offers the runtime is the
-// caller's check (nodeFitVerdict), the same as for a named one.
+// so it never gets a weaker wall than the placing node's default. Whether
+// the peer offers the runtime is the caller's check (nodeFitVerdict), the
+// same as for a named one.
+//
+// A peer that reports no default runs a build from before the field, which
+// a rolling upgrade leaves in place longest: it walks servers, then
+// gateways, then workers in batches, so upgraded gateways place onto old
+// workers for most of the walk. Refusing old workers there refused every
+// create that named no runtime until enough of them were upgraded, then
+// piled them onto the few that were. So an old worker is judged by what it
+// offers (olderWorkerDefault): one that offers a single runtime that can be
+// a default runs it, held to the floor like a reported default (a gVisor
+// pool's worker takes the create, a runc pool's does not); one that offers
+// both docker and gvisor keeps the guess placement made before this field
+// (docker, with no floor) until it reports its default, which places the
+// create exactly as before the upgrade. The guess goes away by itself: once
+// every worker reports its default, no peer takes this branch.
 func runtimeFor(req capacity.Request, cap capacity.Snapshot) (string, bool) {
 	if req.Runtime != "" {
 		return req.Runtime, true
 	}
-	def := cap.DefaultRuntime
+	def, guessed := WorkerDefaultRuntime(cap)
 	if def == "" {
-		def = models.RuntimeDocker
+		return models.RuntimeDocker, false
+	}
+	if guessed {
+		return def, true
 	}
 	return def, models.DefaultRuntimeMeetsFloor(def, req.DefaultRuntimeFloor)
+}
+
+// WorkerDefaultRuntime is the default a worker that reports cap gives a
+// create that names no runtime, as placement judges it (runtimeFor): the
+// default it reports, or, for an older build that reports none, the one its
+// offered runtimes tell (olderWorkerDefault). guessed says it is the docker
+// guess for an older worker that offers docker, which takes such a create
+// under any floor until it reports its default. def is "" for an older
+// worker that offers no runtime that can be a default. The service reads it
+// to say why such a create found no worker, with the same answer.
+func WorkerDefaultRuntime(cap capacity.Snapshot) (def string, guessed bool) {
+	if cap.DefaultRuntime != "" {
+		return cap.DefaultRuntime, false
+	}
+	return olderWorkerDefault(cap.SupportedRuntimes)
+}
+
+// olderWorkerDefault is the default a worker that reports none (an older
+// build) fills in, as far as what it offers tells. Its default is one it
+// offers (a node whose default is gvisor offers gvisor,
+// runtimeoffer.Settings.Runtimes; one whose default it does not offer
+// refuses every such create in its own admitter) and one that can be a
+// default (runtimeoffer.CanBeDefault, the rule sandboxd checks at start).
+// So a worker that offers exactly one such runtime runs it: a runc pool's
+// docker, a gVisor pool's gvisor. One that offers both docker and gvisor,
+// or reports no list (a still older build), may run either: def is docker,
+// the guess placement made before workers reported their defaults, and
+// guessed is true. def is "" when it offers none that can be a default (a
+// WASM- or Firecracker-only node).
+func olderWorkerDefault(offered []string) (def string, guessed bool) {
+	if len(offered) == 0 {
+		return models.RuntimeDocker, true
+	}
+	n := 0
+	for _, r := range offered {
+		if runtimeoffer.CanBeDefault(r) {
+			if n == 0 {
+				def = r
+			}
+			n++
+		}
+	}
+	if n > 1 {
+		return models.RuntimeDocker, true
+	}
+	return def, false
+}
+
+// offersRuntime reports whether cap offers runtimeName; an empty list (a
+// legacy peer) offers any, as nodeFitVerdict reads it.
+func offersRuntime(cap capacity.Snapshot, runtimeName string) bool {
+	return len(cap.SupportedRuntimes) == 0 || slices.Contains(cap.SupportedRuntimes, runtimeName)
 }
 
 // freeSlotsAfterPending returns how many slots m's pool for the runtime req
@@ -1049,7 +1196,9 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 			batchRuntimes[r.OwnerNodeID] = byRuntime
 		}
 		if !slotsFit(m, req, byRuntime) {
-			return fmt.Errorf("%w: worker %s has no free network slot for %s sandbox %s", ErrCapacityExceeded, r.OwnerNodeID, req.Runtime, r.SandboxID)
+			// A create that named no runtime runs the worker's default.
+			rt, _ := runtimeFor(req, m.Capacity)
+			return fmt.Errorf("%w: worker %s has no free network slot for %s sandbox %s", ErrCapacityExceeded, r.OwnerNodeID, rt, r.SandboxID)
 		}
 		byRuntime[req.Runtime]++
 		batchExtra.CPU += req.CPU
@@ -1154,12 +1303,21 @@ func gatewayMissing(req capacity.Request, m Member) bool {
 // profile) fails the same way, as ErrConfidentialUnavailable naming what is
 // missing: never a fallback to an ordinary node.
 //
+// A create that names no runtime and is bound to one node (a built image,
+// a snapshot only it holds) whose own default is weaker than the floor
+// fails as models.ErrDefaultRuntimeTooWeak naming that default: a 409, since
+// waiting does not change a node's default, and never the weaker runtime.
+//
 // Otherwise, when a worker that could run the request was turned away only
 // for room (full), the cluster is at capacity: ErrClusterAtCapacity says so,
 // and stays an ErrNoPlacementTarget for every existing 503 mapping.
 func noPlacementTargetError(req capacity.Request, r candidateScan) error {
 	if req.RequiredNodeID != "" && !r.requiredReachable {
 		return fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, req.RequiredNodeID)
+	}
+	// Set only under a floor a default can fall below, never runc or none.
+	if r.requiredDefault != "" {
+		return models.DefaultRuntimeTooWeakError(req.RequiredNodeID, r.requiredDefault, req.DefaultRuntimeFloor)
 	}
 	if len(req.Labels) > 0 && !r.labelMatched {
 		return models.PlacementUnsatisfiableError(req.Labels)
