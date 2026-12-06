@@ -28,11 +28,18 @@ podMode:
   startTimeout: 5m
   # For N1's warm creates (m4-eks.sh n1): no image is pinned; the pool
   # learns the image and size from the first create that misses.
+  # idleTTL: a kind of pod no create asked for in 3 minutes is dropped, its
+  # parked pods with it. N1's creates of one kind are at most 84 s apart
+  # (run m4p-1205d: the end of pm-warm to pm-burst). With 15m, parked pods
+  # held machines long after their creates. In m4p-1205d, verify's held a
+  # machine in us-east-1a until 02:00, so a burst create waited 4 minutes
+  # for room and timed out; then N1's held two in us-east-1b, so the
+  # proof's create in us-east-1a found no room.
   warmPool:
     enabled: true
     depth: 2
     images: []
-    idleTTL: 15m
+    idleTTL: 3m
 cluster:
   name: aerolvm
   version: "@@TAG@@"

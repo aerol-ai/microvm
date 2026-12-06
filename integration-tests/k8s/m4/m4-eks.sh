@@ -37,7 +37,9 @@
 #   n1        N1 from a pod in the cluster (n1/bench.sh pm-*), one worker
 #             open: cold creates, warm-pool creates, a burst, exec round
 #             trips, and the Kubernetes writes per create; n1-stats.py
-#   proof     podmode-cluster.sh on this cluster (AEROL_PODCLUSTER_EKS=1): a
+#   proof     first frees what N1 left (its sandboxes, the bench pod) and
+#             waits for room for a sandbox in every zone (proof_room); then
+#             podmode-cluster.sh on this cluster (AEROL_PODCLUSTER_EKS=1): a
 #             gateway per worker, failover behind the fence, a lost worker's
 #             sandboxes swept, drain, a cut-off worker kept
 #   final     verify again; evidence
@@ -82,8 +84,9 @@
 # (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (60),
 # M4_N1_COLD (30), M4_N1_WARM (30), M4_N1_BURST (10), M4_N1_EXEC (20),
 # M4_N1_COLD_CPU (1), M4_N1_MEMORY_MB (512), M4_N1_PHASE_WAIT (1500),
-# M4_PROOF_MEMORY_MB (512), M4_GW_PORT (21420, the local end of the API's
-# port-forward), M4_PROOF_PORT (21421, the proof's own).
+# M4_PROOF_MEMORY_MB (512), M4_ROOM_WAIT (600, seconds), M4_GW_PORT (21420,
+# the local end of the API's port-forward), M4_PROOF_PORT (21421, the
+# proof's own).
 set -euo pipefail
 # bash 4 or newer: macOS's /bin/bash is 3.2 (`brew install bash`).
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m4-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
@@ -108,12 +111,12 @@ esac
 # request or a flag as it is.
 class="${M4_RUNTIME_CLASS:-isolated-sandbox}"
 types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
-# The NodePool's CPU limit: five 4-CPU machines. N1 leaves pods that hold
-# machines (the bench pod until down, the open worker's parked pods for
-# their 15 minute idle time), and the proof then needs a machine with room
-# in each worker's zone. In run m4p-1205b, with 16, the four machines up
-# after N1 left no room for a new one in us-east-1b, and the create there
-# got no pod. 20 leaves room for one more machine.
+# The NodePool's CPU limit: five 4-CPU machines. The proof alone fits in
+# them: in run m4p-1205d, once what N1 left was gone, a fifth machine came
+# in us-east-1a and every later step passed. What N1 leaves is freed before
+# the proof starts, and the proof waits for room (proof_room): in runs
+# m4p-1205b (16 CPUs) and m4p-1205d (20) N1's parked pods held machines,
+# and a create in the zone with no room got no pod.
 max_cpu="${M4_MAX_CPU:-20}"
 disk="${M4_DISK_GIB:-60}"
 ttl_h="${M4_TTL_HOURS:-4}"
@@ -122,7 +125,7 @@ ttl_h="${M4_TTL_HOURS:-4}"
   bad "M4_TYPES is machine types, comma-separated (m7i.xlarge,m6i.xlarge)"
 [[ "$max_cpu" =~ ^[1-9][0-9]*$ && "$disk" =~ ^[1-9][0-9]*$ && "$ttl_h" =~ ^[1-9][0-9]?$ ]] ||
   bad "M4_MAX_CPU, M4_DISK_GIB and M4_TTL_HOURS are whole numbers above 0"
-for v in M4_N1_COLD M4_N1_WARM M4_N1_BURST M4_N1_EXEC M4_N1_MEMORY_MB M4_N1_PHASE_WAIT M4_PROOF_MEMORY_MB M4_GW_PORT M4_PROOF_PORT; do
+for v in M4_N1_COLD M4_N1_WARM M4_N1_BURST M4_N1_EXEC M4_N1_MEMORY_MB M4_N1_PHASE_WAIT M4_PROOF_MEMORY_MB M4_ROOM_WAIT M4_GW_PORT M4_PROOF_PORT; do
   [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+$ ]] || bad "$v is a whole number"
 done
 for v in M4_N1_COLD_CPU M4_CEILING M4_COST_LIMIT; do
@@ -556,6 +559,77 @@ step_n1() {
   fi
 }
 
+# --- room for the proof -------------------------------------------------------------
+# release_n1: frees what N1 holds, the product's way: each sandbox the API
+# still lists is deleted through the API (before the proof only verify and
+# N1 make sandboxes, and each deletes its own; but the bench cannot delete
+# one whose create it gave up on, as it has no id), and the bench pod, the
+# kit's own, goes. N1's parked warm-pool pods are the
+# worker's to drop: values.yaml sets podMode.warmPool.idleTTL to 3m, so it
+# does that 3 minutes after N1's last create of their kind. No API can
+# drop them sooner (an API warm-pool entry is per image, and pod mode
+# parks per image and size).
+release_n1() {
+  local out ids id n=0
+  out="$(api GET /v1/sandboxes)"
+  if [[ "$(code_of "$out")" == 200 ]]; then
+    ids="$(body_of "$out" | jq -r '.[]?.id // empty' 2>/dev/null || true)"
+    for id in $ids; do
+      api DELETE "/v1/sandboxes/$id" >/dev/null
+      n=$((n + 1))
+    done
+  else
+    say "room: could not list the sandboxes N1 left (HTTP $(code_of "$out")); the wait below shows any pod left"
+  fi
+  k -n m4-bench delete pod m4-bench --ignore-not-found --wait=false >/dev/null || true
+  say "room: asked the API to delete $n sandbox(es) N1 left; the bench pod goes"
+}
+# room_now <cpu> <memory MB> <disk GB>: room.py on the cluster as it is
+# now: room for a sandbox pod of that size in every zone of the NodePool?
+# Prints room.py's line; returns its exit code (2: a read failed).
+room_now() {
+  local d rc=0
+  d="$(mktemp -d "$sd/.room.XXXXXX")" || return 2
+  if kr get nodepools.karpenter.sh aerolvm -o json --request-timeout=20s > "$d/np.json" 2> "$d/err" &&
+    kr get nodes -o json --request-timeout=20s > "$d/nodes.json" 2>> "$d/err" &&
+    kr get pods -A -o json --request-timeout=30s > "$d/pods.json" 2>> "$d/err" &&
+    kr get runtimeclass "$class" -o json --request-timeout=20s > "$d/rc.json" 2>> "$d/err"; then
+    python3 -I "$HERE/room.py" --nodepool "$d/np.json" --nodes "$d/nodes.json" --pods "$d/pods.json" \
+      --runtimeclass "$d/rc.json" --cpu "$1" --memory-mb "$2" --disk-gb "$3" || rc=$?
+  else
+    rc=2
+    echo "could not read the cluster: $(head -1 "$d/err" | masked | cut -c1-200)"
+  fi
+  rm -f "$d/np.json" "$d/nodes.json" "$d/pods.json" "$d/rc.json" "$d/err"
+  rmdir "$d" 2>/dev/null || true
+  return "$rc"
+}
+# proof_room <cpu> <memory MB> <disk GB>: release_n1, then waits up to
+# M4_ROOM_WAIT seconds (600: the 3 minute idle time, Auto Mode's 5 minutes
+# before it removes an empty machine, and 2 for it to go) for room for one
+# of the proof's sandbox pods in every zone. Each try goes to
+# evidence/room.txt. Out of time, a FAIL line that says it is the kit's
+# capacity, not AerolVM, with the NodePool's limit, each zone's machines
+# and what holds them; returns 1, and the proof does not run. Run m4p-1205d
+# ran it anyway: a create waited out its 300 s for a machine N1's parked
+# pods held, and read as AerolVM's FAIL.
+proof_room() {
+  local limit="${M4_ROOM_WAIT:-600}" end report="" rc
+  release_n1
+  if [[ "$dry" == 1 ]]; then echo "dry-run: (wait up to ${limit}s) room for a proof sandbox in every zone" >&2; return 0; fi
+  end=$(( $(now) + limit ))
+  while :; do
+    rc=0
+    report="$(room_now "$@")" || rc=$?
+    echo "$(date -u +%T) $report" | masked >> "$sd/evidence/room.txt"
+    if [[ "$rc" == 0 ]]; then say "room: $report"; return 0; fi
+    (( $(now) < end )) || break
+    sleep 15
+  done
+  result FAIL room "kit capacity, not AerolVM: after ${limit} s, $(masked <<<"$report" | cut -c1-1500)"
+  return 1
+}
+
 # proof: podmode-cluster.sh, the kind proof of pod mode in a cluster, on
 # this EKS cluster (its opt-in: this cluster's name, and the run's own
 # kubeconfig, whose context must be it). Its sandboxes run on gvisor, the
@@ -563,15 +637,23 @@ step_n1() {
 # values.yaml gives it. A create may take 360 s, past values.yaml's
 # podMode.startTimeout (5m): one that waits for a machine then ends with
 # the worker's answer, which names what its pod waited for. Run m4p-1205b's
-# create in us-east-1b gave curl's 240 s limit and an empty answer.
+# create in us-east-1b gave curl's 240 s limit and an empty answer. Before
+# it, proof_room, with the proof's own sandbox size (podmode-cluster.sh
+# sends no disk size: the API's default, 10 GB): with no room, the proof
+# does not run, and a SKIP line says so after the room FAIL.
 step_proof() {
   gate
-  local out="$sd/evidence/proof.txt" rc=0 l passes fails skips np ps
+  local out="$sd/evidence/proof.txt" rc=0 l passes fails skips np ps cpu=0.25 mem="${M4_PROOF_MEMORY_MB:-512}"
   local run=(env KUBECONFIG="$sd/kubeconfig" AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER="$name" AEROL_NAMESPACE="$ns"
-    AEROL_PODCLUSTER_RUNTIME=gvisor AEROL_PODCLUSTER_MEMORY_MB="${M4_PROOF_MEMORY_MB:-512}"
+    AEROL_PODCLUSTER_RUNTIME=gvisor AEROL_PODCLUSTER_CPU="$cpu" AEROL_PODCLUSTER_MEMORY_MB="$mem"
     AEROL_PODCLUSTER_PORT="${M4_PROOF_PORT:-21421}" AEROL_PODCLUSTER_CREATE_TIMEOUT=360
     AEROL_PODCLUSTER_QUOTA="quota=true cpu_cores=4 memory_mb=8192 memory_floor=off disk_floor=off"
     bash "$K8S/podmode-cluster.sh")
+  if ! proof_room "$cpu" "$mem" 10; then
+    result SKIP proof "podmode-cluster.sh did not run: no room for its sandboxes (the room line above says why)"
+    record_machines "$sd/evidence/proof-machines.txt"
+    return 0
+  fi
   # A dry run prints the call where it can be seen, not into the evidence.
   [[ "$dry" == 1 ]] && { x "${run[@]}"; return 0; }
   # Masked as it is written, so its raw text never reaches the disk: a

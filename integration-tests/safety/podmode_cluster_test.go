@@ -169,6 +169,11 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 		// Another end after a takeover's delete: as after anyone's delete.
 		{"deleted by a takeover, then ended", []string{"20", "143 -", "12", "12", "", "0", "0", takeover},
 			[]string{"NOT PROVEN", "(asked by " + takeover + "), then exit 143 -;", "failed=0"}},
+		// Review of #1623 (X4): exit 75 alone is not the lease's end; only
+		// toolboxd's "aerolvm:" message is. After a takeover's delete it is
+		// NOT PROVEN, never a PASS.
+		{"deleted by a takeover, then exit 75 with no aerolvm: message", []string{"20", "75 -", "12", "12", "", "0", "0", takeover},
+			[]string{"NOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + takeover + "), then exit 75 -; last seen running at 12,", "failed=0"}},
 		{"deleted first, by the operator", []string{"30", "", "10", "12", "30", "2", "0", sweep},
 			[]string{"NOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + sweep + "), then gone;", "2 failed reads, 0 owners", "failed=0"}},
 		{"deleted, then ended", []string{"20", "143 -", "10", "12", "", "0", "0", ""},
