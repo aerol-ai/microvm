@@ -191,7 +191,11 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		// Every N1 phase must keep half its count.
 		"--need pm-cold=30,pm-warm=30,pm-burst=10,pm-exec=20",
 		"API POST /v1/cluster/nodes/aerolvm-worker-b/cordon", "API POST /v1/cluster/nodes/aerolvm-worker-b/uncordon",
+		// Before the proof: what N1 left is freed, then room is waited for.
+		"API GET /v1/sandboxes", "-n m4-bench delete pod m4-bench --ignore-not-found --wait=false",
+		"(wait up to 600s) room for a proof sandbox in every zone",
 		"AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "AEROL_PODCLUSTER_RUNTIME=gvisor",
+		"AEROL_PODCLUSTER_CPU=0.25 AEROL_PODCLUSTER_MEMORY_MB=512",
 		"uninstall aerolvm",
 		// The kept worker namespace goes before the NodePool does.
 		"delete namespace aerolvm-workers aerolvm-sandboxes m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m",
@@ -205,6 +209,11 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 	}
 	if strings.Index(out, "delete namespace aerolvm-workers") > strings.Index(out, "cluster.sh down m4t-1") {
 		t.Error("the worker namespace is deleted after cluster.sh down")
+	}
+	// N1 ends, then its sandboxes and bench pod go, then the wait, then the proof.
+	if i, j, k, l := strings.Index(out, "pm-exec 20"), strings.Index(out, "API GET /v1/sandboxes"),
+		strings.Index(out, "(wait up to 600s) room"), strings.Index(out, "AEROL_PODCLUSTER_EKS=1"); !(i < j && j < k && k < l) {
+		t.Errorf("not N1, the release, the room wait, then the proof: %d %d %d %d", i, j, k, l)
 	}
 	// The IDs are recorded after each of the eight steps before down, then
 	// twice in down: before the chart goes and right before cluster.sh down.
@@ -482,6 +491,7 @@ func TestM4KitRefusesBadSettings(t *testing.T) {
 		{[]string{"M4_MAX_CPU=0"}, []string{"m4t-1", "all"}, "whole numbers above 0"},
 		{[]string{"M4_TTL_HOURS=100"}, []string{"m4t-1", "all"}, "whole numbers above 0"},
 		{[]string{"M4_N1_COLD=ten"}, []string{"m4t-1", "all"}, "M4_N1_COLD is a whole number"},
+		{[]string{"M4_ROOM_WAIT=10m"}, []string{"m4t-1", "all"}, "M4_ROOM_WAIT is a whole number"},
 		{[]string{"M4_N1_COLD_CPU=1;x"}, []string{"m4t-1", "all"}, "M4_N1_COLD_CPU is a number"},
 		{[]string{"M4_CEILING=1e9"}, []string{"m4t-1", "all"}, "M4_CEILING is a number"},
 		{[]string{"M4_KEEP=yes"}, []string{"m4t-1", "all"}, "M4_KEEP must be 0 or 1"},
@@ -1293,14 +1303,22 @@ func TestM4MaskedWritesEachLine(t *testing.T) {
 // writes a line for each FAIL and each NOT PROVEN (as NOT-PROVEN, never
 // FAIL) and each NOTE (as INFO), then the counts with the SKIPs; fails a
 // run that exited 0 with a SKIP, or with no PASS; and keeps nothing when
-// the mask fails or gives nothing.
+// the mask fails or gives nothing. It first waits for room (proof_room)
+// with the proof's own sandbox size; with no room, podmode-cluster.sh does
+// not run, and a SKIP line says so (run m4p-1205d: the create waited out
+// its 300 s and read as AerolVM's FAIL).
 func TestM4StepProofLines(t *testing.T) {
 	needTools(t, "perl")
 	for _, c := range []struct {
 		name, lines, rc, maskFails string
 		want                       func(proof string) string // m4.txt
 		kept                       bool                      // proof.txt has the lines
+		noRoom                     bool
 	}{
+		{"no room for its sandboxes", "PASS a\n", "0", "",
+			func(string) string {
+				return "SKIP proof podmode-cluster.sh did not run: no room for its sandboxes (the room line above says why)\n"
+			}, false, true},
 		{"a FAIL that names the account", "== the install\nPASS the AerolCluster is Ready\n" +
 			"FAIL the cut-off worker: Error from server (Forbidden): User \"arn:aws:sts::111122223333:assumed-role/x/y\" cannot list\n" +
 			"SKIP 90 s cut off: no state\nNOT PROVEN the cut-off worker is seen as not serving: on EKS it was Serving\n", "1", "",
@@ -1308,35 +1326,35 @@ func TestM4StepProofLines(t *testing.T) {
 				return "FAIL proof the cut-off worker: Error from server (Forbidden): User \"arn:aws:sts::<account>:assumed-role/x/y\" cannot list\n" +
 					"NOT-PROVEN proof the cut-off worker is seen as not serving: on EKS it was Serving\n" +
 					"FAIL proof podmode-cluster.sh exited 1: 1 FAIL, 1 PASS, 1 SKIP, 1 NOT PROVEN (each FAIL above; " + p + ")\n"
-			}, true},
+			}, true, false},
 		{"passed, one NOT PROVEN", "PASS a\nNOT PROVEN b: c\n", "0", "",
 			func(string) string {
 				return "NOT-PROVEN proof b: c\nPASS proof podmode-cluster.sh on EKS: 1 steps passed, 0 skipped, 1 not proven\n"
-			}, true},
+			}, true, false},
 		// Review of #1618: the NOTE that the cut reached another worker was
 		// only in proof.txt. It is an INFO line now, and decides nothing.
 		{"passed, with a NOTE", "PASS a\nNOTE the cut (ClusterNetworkPolicy) also reaches aerolvm-general-qafyx: same node\nPASS b\n", "0", "",
 			func(string) string {
 				return "INFO proof the cut (ClusterNetworkPolicy) also reaches aerolvm-general-qafyx: same node\n" +
 					"PASS proof podmode-cluster.sh on EKS: 2 steps passed, 0 skipped, 0 not proven\n"
-			}, true},
+			}, true, false},
 		{"a SKIP in a run that exited 0", "PASS a\nSKIP b: c\n", "0", "",
 			func(p string) string {
 				return "FAIL proof podmode-cluster.sh exited 0: 0 FAIL, 1 PASS, 1 SKIP, 0 NOT PROVEN (each FAIL above; " + p + ")\n"
-			}, true},
+			}, true, false},
 		{"the mask fails", "FAIL a: 111122223333\n", "1", "1",
 			func(string) string {
 				return "FAIL proof podmode-cluster.sh exited 1, and its output could not be masked, so none of it is kept\n"
-			}, false},
+			}, false, false},
 		// A perl that exits 0 but writes nothing: "0 steps passed" must not pass.
 		{"the mask gives nothing", "PASS a\nPASS b\n", "0", "silent",
 			func(string) string {
 				return "FAIL proof podmode-cluster.sh exited 0, and nothing came out of the mask, so there is nothing to check\n"
-			}, false},
+			}, false, false},
 		{"exited 0, and no PASS", "== the install\n", "0", "",
 			func(p string) string {
 				return "FAIL proof podmode-cluster.sh exited 0: 0 FAIL, 0 PASS, 0 SKIP, 0 NOT PROVEN (each FAIL above; " + p + ")\n"
-			}, true},
+			}, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
@@ -1344,7 +1362,9 @@ func TestM4StepProofLines(t *testing.T) {
 			if err := os.MkdirAll(k8s, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(k8s, "podmode-cluster.sh"), []byte("cat \"$STUB_LINES\"\nexit \"$STUB_RC\"\n"), 0o644); err != nil {
+			stub := "echo \"podmode-cluster.sh ran: cpu=$AEROL_PODCLUSTER_CPU memory=$AEROL_PODCLUSTER_MEMORY_MB\" >> \"$OUT/calls\"\n" +
+				"cat \"$STUB_LINES\"\nexit \"$STUB_RC\"\n"
+			if err := os.WriteFile(filepath.Join(k8s, "podmode-cluster.sh"), []byte(stub), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			lines := filepath.Join(out, "lines")
@@ -1355,6 +1375,7 @@ func TestM4StepProofLines(t *testing.T) {
 sd="$OUT" dry=0 name=m4t-1 ns=aerolvm-system K8S="$OUT/k8s"
 gate() { :; }
 record_machines() { echo "machines $1" >> "$OUT/calls"; }
+proof_room() { echo "proof_room $*" >> "$OUT/calls"; [[ -z "${NO_ROOM:-}" ]]; }
 x() { echo "x $*" >> "$OUT/calls"; }
 result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }`, []string{"masked"}, []string{"step_proof"},
 				`case "${MASK_FAILS:-}" in
@@ -1364,7 +1385,18 @@ result() { echo "$1 $2 ${3:-}" >> "$sd/m4.txt"; }`, []string{"masked"}, []string
 esac
 mkdir -p "$sd/evidence"
 step_proof`)
-			runM4Func(t, script, "OUT="+out, "STUB_LINES="+lines, "STUB_RC="+c.rc, "MASK_FAILS="+c.maskFails)
+			noRoom := ""
+			if c.noRoom {
+				noRoom = "1"
+			}
+			runM4Func(t, script, "OUT="+out, "STUB_LINES="+lines, "STUB_RC="+c.rc, "MASK_FAILS="+c.maskFails, "NO_ROOM="+noRoom)
+			calls := readLog(t, filepath.Join(out, "calls"))
+			if !strings.Contains(calls, "proof_room 0.25 512 10\n") {
+				t.Errorf("no wait for room for a 0.25 CPU, 512 MB, 10 GB sandbox:\n%s", calls)
+			}
+			if ran := strings.Contains(calls, "podmode-cluster.sh ran: cpu=0.25 memory=512\n"); ran == c.noRoom {
+				t.Errorf("podmode-cluster.sh ran (with the room's size): %v, want %v:\n%s", ran, !c.noRoom, calls)
+			}
 			proof := filepath.Join(out, "evidence", "proof.txt")
 			if got, want := readLog(t, filepath.Join(out, "m4.txt")), c.want(proof); got != want {
 				t.Errorf("m4.txt:\n%s\nwant:\n%s", got, want)
@@ -1376,7 +1408,7 @@ step_proof`)
 			if (p != "") != c.kept {
 				t.Errorf("proof.txt kept: %v, want %v:\n%s", p != "", c.kept, p)
 			}
-			if !strings.Contains(readLog(t, filepath.Join(out, "calls")), "machines "+filepath.Join(out, "evidence", "proof-machines.txt")) {
+			if !strings.Contains(calls, "machines "+filepath.Join(out, "evidence", "proof-machines.txt")) {
 				t.Errorf("no machines record")
 			}
 		})

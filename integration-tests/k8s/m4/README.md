@@ -27,6 +27,7 @@ run. Nor does an `INFO` line: a note from the proof.
 |---|---|
 | `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
 | `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
+| `room` | a `FAIL` only when there is no room. Before the proof, the run frees what N1 left: it deletes each sandbox the API still lists, through the API, and the bench pod. N1's parked warm-pool pods go by themselves, 3 minutes after N1's last create of their kind (`values.yaml`: `podMode.warmPool.idleTTL`). A delete that fails (any answer but 2xx or 404), a list that fails or is not a JSON list, or a bench pod that would not go is an `INFO` line, and the run goes on: the wait below reads the cluster as it is. Then it waits up to `M4_ROOM_WAIT` (600 s) for room for one of the proof's sandbox pods in every zone: a Ready machine there that takes one, or a new machine. The NodePool's CPU limit is shared, so it must hold a new machine for every zone with no machine that takes one (`room.py`; each try goes to `evidence/room.txt`). Out of time, the line starts `kit capacity, not AerolVM` and gives the NodePool's limit, each zone's machines and the pods on each. Then the proof does not run, and `proof` is a `SKIP` line |
 | `proof` | no step of `podmode-cluster.sh` fails on this cluster: two or more workers Serving in two zones (waited for, up to 5 minutes), a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept, with the fenced sandbox beside it ended by its lease. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, and each `NOTE` (another pod the cut-off worker's cut reached) an `INFO` line, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
 | `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, could not check (the leak check did not run), or the spend passed `M4_COST_LIMIT`. Any one makes the run exit 6, after it is torn down |
 
@@ -79,6 +80,10 @@ Run m4p-1205c cost $1.31. Its proof took about 5.5 of the 25 minutes
 planned for it. The proof's newer steps add at most about 12 minutes: 5
 for two workers to be Serving, 6 for one more create (its 360 s limit)
 and 1 for the lease check, so the plan and the costs above stand.
+Run m4p-1205d cost $1.36. Its proof took 11.4 minutes, 5 of them a create
+that waited for a machine. The longest proof so far took 13.8 minutes
+(m4p-1205b). The wait for room before the proof adds at most 10 minutes,
+so the 25 minutes planned still cover it.
 
 The cost guards:
 
@@ -90,8 +95,10 @@ The cost guards:
   run stops and tears itself down.
 - **A cap on machines.** The NodePool allows at most `M4_MAX_CPU` (20) CPUs
   of machines at once, whatever the pods ask for. That is five 4-CPU
-  machines: the four that were up after N1 in run m4p-1205b, and room for
-  one more in the zone a proof step needs (below).
+  machines, and the proof alone fits in them: in run m4p-1205d, once what
+  N1 left was gone, a fifth machine came in us-east-1a and every later
+  step passed. What N1 leaves is freed before the proof, which waits for
+  room first (`room` above), so the limit stays at 20.
 - **A teardown on any stop.** A run started with `all` tears itself down
   whatever stops it: a step that fails, the spend limit, Ctrl-C or a kill.
   It works as the M1 kit's does (`../m1/README.md`): detached from the
@@ -188,12 +195,13 @@ Settings (each is checked before anything runs):
 | `M4_MAX_CPU` | 20 | the NodePool's CPU limit |
 | `M4_DISK_GIB` | 60 | each machine's disk |
 | `M4_N1_COLD`, `M4_N1_WARM`, `M4_N1_BURST`, `M4_N1_EXEC` | 30, 30, 10, 20 | N1's counts |
+| `M4_ROOM_WAIT` | 600 | how long the run waits for room for the proof's sandboxes, in seconds |
 | `M4_KEEP` | 0 | 1 keeps the cluster when the run stops |
 
 ## Not proven yet
 
-The kit has run end to end twice, and each time the leak check found
-nothing left.
+The kit has run end to end three times, and each time the leak check
+found nothing left.
 
 - m4p-1205b, on 2026-12-05, from main `f7a102abf`, cost $1.11. It showed
   these parts work on EKS Auto Mode: the Auto Mode Terraform and the run's
@@ -208,6 +216,11 @@ nothing left.
   cut worked: the cut-off worker was seen Joining 4 s after the cut, and
   its sandbox pod was kept 90 s on. Failover (the new pod 19 s after the
   worker went) and drain (37 s) passed again.
+- m4p-1205d, on 2026-12-06, from main `4a0232327`, cost $1.36. The proof
+  gave 34 PASS, 1 FAIL and 1 SKIP. Both lease checks passed: the
+  failover's fenced pod ended by its lease 17 s after its worker went, and
+  the cut-off worker's within 45 s of the cut. A sandbox in us-east-1b
+  passed. The FAIL was the kit's capacity, not AerolVM (below).
 
 What is still open, and what the kit now does about it:
 
@@ -283,10 +296,26 @@ What is still open, and what the kit now does about it:
   sandboxes at once, with no grace to wait out. So the operator's sweep
   and the new owner race to delete the old pod while its lease still
   runs, and nothing is broken.
-- **A sandbox in the second zone.** Not tried in m4p-1205c: with one
+- **A sandbox in each zone.** In m4p-1205d the create in us-east-1b
+  passed, and the one in us-east-1a got no pod in 300 s. The NodePool was
+  at its 20-CPU limit (Auto Mode: "all available instance types exceed
+  limits"), and us-east-1a had no machine for `isolated-sandbox` pods.
+  In us-east-1b, N1's parked warm-pool pods held two machines: they were
+  kept for 15 minutes after their last use, and each carries
+  `karpenter.sh/do-not-disrupt`, so Auto Mode could not remove them. Once
+  they were gone, a machine came in us-east-1a, and the later steps there
+  passed. So it read as AerolVM's FAIL, but it was the kit's. The kit now
+  frees what N1 left before the proof, keeps parked pods 3 minutes, not
+  15, and waits for room in every zone (`room` above). If there is still
+  no room, the FAIL says so, and the proof does not run. The wait is for
+  room for one sandbox in each zone, the proof's first create there. The
+  proof keeps its sandboxes until it ends, and Auto Mode makes machines
+  for the later ones; in m4p-1205d they fit under the limit once N1's
+  pods were gone.
+  Not tried in m4p-1205c: with one
   worker Serving, the gateway step made a sandbox in us-east-1a only. The
-  wait for two Serving workers (above) should give it its second worker.
-  In m4p-1205b the create in us-east-1b gave no
+  wait for two Serving workers (above) gave it its second worker in
+  m4p-1205d. In m4p-1205b the create in us-east-1b gave no
   answer before curl gave up at 240 s. The likely cause: no room for its
   pod. The NodePool was at its 16-CPU limit (four 4-CPU machines, one of
   them made for N1's burst and still up), and the only us-east-1b machine
@@ -295,12 +324,22 @@ What is still open, and what the kit now does about it:
   create now waits 360 s, past the worker's 5 minute start timeout, so the
   worker's own answer (what the pod waited for) is kept. A create that
   fails also keeps the HTTP status, the pods not running, the latest
-  events and the NodeClaims. The limit is now 20 CPUs, so the NodePool
-  has room for that machine while N1's are still up.
-- **What the burst waited for.** In N1's burst, 6 of 10 creates took 39 to
-  46 s, all of it in the worker's wait for its pod. They most likely waited
-  for a new machine (the run made one during N1), but the evidence has no
-  machine or pod times. The run now keeps them (see N1 above).
+  events and the NodeClaims. The limit is now 20 CPUs. That was not
+  enough while N1's parked pods held their machines (m4p-1205d, above).
+- **What the burst waited for.** In m4p-1205b's burst, 6 of 10 creates
+  took 39 to 46 s, all of it in the worker's wait for its pod. In
+  m4p-1205d the run kept the pod and machine times. Five creates took
+  about 45 s: Auto Mode made a new machine for them. One got no answer
+  before the bench gave up at 300 s. Its pod waited 4 minutes 17 s to be
+  scheduled: the NodePool was at its limit, while verify's parked pods
+  held a machine in us-east-1a. That machine went at 02:00:51, 20 minutes
+  after verify's create (15 minutes of idle time, then Auto Mode's 5
+  minutes for an empty machine), and a new one came for the pod. With
+  parked pods kept 3 minutes, that machine would have gone before the
+  burst. The burst gets no wait for room before it, on purpose: it is
+  there to time creates that wait for a new machine. A check for room for
+  one pod says nothing about room for ten. And one slow create does not
+  fail N1: it shows as `failed=1` in the burst's numbers.
 - **The leak check finding a real leak.** It ran against AWS in m4p-1205b
   and m4p-1205c and found nothing. That it names something left is shown only against a
   fake `aws`.
