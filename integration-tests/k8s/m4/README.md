@@ -326,9 +326,12 @@ What is still open, and what the kit now does about it:
   every worker in the pool, and this `NOT PROVEN` may show in every run.
   That is expected, not a regression. In m4p-1205f it was a `PASS`, but
   from one read only: with a fenced sandbox on the cut worker, its lease
-  check waits out the 90 s, so the other workers are read once, about
-  20 s after the cut. Reading them during that wait too is left for
-  later.
+  check waits out the 90 s, so the other workers were read once, about
+  20 s after the cut, when the cut worker itself had only just looked
+  cut. Now they are read during that lease check too, and once more
+  after the 90 s, and a `PASS` needs a read 60 s or more after the cut
+  (about twice the slowest a cut has taken to show on the cut worker
+  itself); else it is `NOT PROVEN`.
 
 - **Two workers Serving when the proof starts.** The FAIL of m4p-1205c.
   Both workers were Serving at the install. The proof read them once,

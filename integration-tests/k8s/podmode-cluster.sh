@@ -189,13 +189,15 @@ not_proven() { echo "NOT PROVEN $1: $2"; }
 # mask: stdin to stdout, each 12-digit number (the form of an AWS account
 # ID: EKS names it in ARNs and errors) written as <account>.
 mask() { python3 -c 'import re, sys; sys.stdout.write(re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<account>", sys.stdin.read()))'; }
-# trimpath: stdin to stdout, a leading absolute path cut off each line down
-# to its file name: "/Users/.../podmode-cluster.sh: line 161: ctx: unbound
-# variable" becomes "podmode-cluster.sh: line 161: ...". Bash starts its
-# own errors with the script's path, and a 100-character cut once kept
-# only that path (run m4p-1205f). Used after mask and before a cut, on the
-# errors kept from kubectl's stderr.
-trimpath() { sed -E 's#^/([^ :/]*/)+##'; }
+# trimpath: stdin to stdout, the leading absolute path of a bash error cut
+# down to its file name: "/Users/.../podmode-cluster.sh: line 161: ctx:
+# unbound variable" becomes "podmode-cluster.sh: line 161: ...". Bash
+# starts its own errors with the script's path, and a 100-character cut
+# once kept only that path (run m4p-1205f). Only that shape, a path then
+# ": line N: ": a path in another message ("/v1/sandboxes/sb-1: not
+# found") is the message, and stays. Used after mask and before a cut, on
+# the errors kept from kubectl's stderr.
+trimpath() { sed -E 's#^/([^ :/]*/)+([^ :/]+: line [0-9]+: )#\2#'; }
 j() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 pf=""
 made=()
@@ -1281,19 +1283,21 @@ cut_mates() {
   return 0
 }
 # mates_read <cut at, ms>: one read of the mates' states during the cut.
-# mates_reads counts the reads that worked; mates_off keeps each mate seen
+# mates_reads counts the reads that worked, and mates_last is when the
+# last of them was (seconds after the cut); mates_off keeps each mate seen
 # not Serving (or with no AerolNode: gone), once, with when.
 mates_read() {
-  local st m s
+  local st m s at
   [[ -n "${mates:-}" ]] || return 0
   st="$(k -n "$ns" get aerolnodes -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.status.state}{"\n"}{end}' --request-timeout=10s 2>/dev/null)" || return 0
   [[ -n "$st" ]] || return 0
-  mates_reads=$((mates_reads + 1))
+  at=$(( ($(now_ms) - $1) / 1000 ))
+  mates_reads=$((mates_reads + 1)) mates_last="$at"
   for m in ${mates//,/ }; do
     s="$(grep "^$m=" <<<"$st" | head -1)"
     s="${s#*=}"
     if [[ "$s" != Serving && "$mates_off" != *"$m "* ]]; then
-      mates_off="${mates_off:+$mates_off, }$m ${s:-gone} $(( ($(now_ms) - $1) / 1000 )) s after the cut"
+      mates_off="${mates_off:+$mates_off, }$m ${s:-gone} $at s after the cut"
     fi
   done
   return 0
@@ -1301,10 +1305,19 @@ mates_read() {
 # mates_verdict: whether the cut reached worker pw alone, from the mates'
 # reads during it. A mate seen not serving is NOT PROVEN, not a FAIL: the
 # cut is the kit's own tool, and the checks on pw still stand, but they
-# did not test one cut-off worker beside serving ones. A PASS needs a read
-# that worked; no mates to watch says nothing.
+# did not test one cut-off worker beside serving ones. A PASS needs the
+# mates Serving at every read that worked, and the last of them at least
+# late (60) seconds after the cut; else NOT PROVEN. No mates to watch
+# says nothing.
+#
+# Why 60: the cut worker itself took 1 to 20 s to look cut off in the EKS
+# runs (m4p-1205c to m4p-1205f), and 33 s on kind; a mate the cut reached
+# would take about as long, and 60 s is about twice the slowest. A count
+# of reads is not used instead: reads can all come early (run m4p-1205f:
+# one read, 20 s after the cut, then the lease check used up the rest of
+# the window), and a count says nothing about when.
 mates_verdict() {
-  local what="the cut reached worker $pw alone"
+  local what="the cut reached worker $pw alone" late=60
   if [[ -n "$mates_err" ]]; then
     not_proven "$what" "the other worker pods could not be read before the cut: $mates_err"
   elif [[ -z "$mates" ]]; then
@@ -1313,8 +1326,10 @@ mates_verdict() {
     not_proven "$what" "$mates_off. EKS's network policy agent can apply the cut to every worker pod named ${pw%-*}-..., on any node, so it reached more workers than $pw; the checks on $pw stand, but not as one cut-off worker beside serving ones"
   elif [[ "$mates_reads" == 0 ]]; then
     not_proven "$what" "no read of the states of $mates worked during the cut"
+  elif [[ ! "${mates_last:-}" =~ ^[0-9]+$ || "$mates_last" -lt "$late" ]]; then
+    not_proven "$what" "$mates stayed Serving at each of $mates_reads reads, but the last was ${mates_last:-?} s after the cut, before $late s: a cut that reached them more slowly would not have shown yet"
   else
-    step 0 "$what: $mates stayed Serving at each of $mates_reads reads during it"
+    step 0 "$what: $mates stayed Serving at each of $mates_reads reads during it, the last $mates_last s after the cut"
   fi
   return 0
 }
@@ -1456,7 +1471,11 @@ cut_lease_step() {
   bound=$(( ${cflease:-15000} / 1000 + 30 ))
   watch_lease "$cfpod" "$cfuid" "$pw" "$1" "$(( cs + bound ))"
   cut_lease_verdict "$ended" "$seen_at" "$alive_at" "$del_at" "$gone_at" "$errs" "$who" "$cs" "$bound"
+  # The other workers, read while the cut goes on: this step takes most of
+  # the 90 s (run m4p-1205f: one read of them in all, 20 s after the cut).
+  mates_read "$1"
   watch_recreate "$cfid" "$cfuid" 240 "$(( $2 + 90000 ))"
+  mates_read "$1"
   s=$(( ($(now_ms) - $1) / 1000 ))
   if [[ -n "$new_uid" ]]; then
     [[ "$new_owner" != "$pw" && "$overlap" == 0 ]]; step $? "the fenced sandbox is made again on worker $new_owner, $s s after the cut, never beside its old pod" "owner $new_owner uid $new_uid overlap $overlap"
@@ -1512,7 +1531,7 @@ watch_cut() {
 # lifts whatever cut_on began to make.
 cut_off_step() {
   local policy t_cut t_seen state uid_now
-  mates="" mates_err="" mates_reads=0 mates_off=""
+  mates="" mates_err="" mates_reads=0 mates_off="" mates_last=""
   if [[ -z "$puid" ]]; then
     skip "a cut-off worker is not swept" "no sandbox pod on a worker to cut off"
     return 0
@@ -1536,6 +1555,9 @@ cut_off_step() {
     # Five leases and more after that: long past the point a lost
     # worker's sweep runs.
     while (( $(now_ms) - t_seen < 90000 )); do mates_read "$t_cut"; sleep 5; done
+    # Once more after the 90 s, the cut still on: a read well past the
+    # time a cut takes to show (mates_verdict's 60 s).
+    mates_read "$t_cut"
     state="$(k -n "$ns" get aerolnode "$pw" -o jsonpath='{.status.state}' 2>/dev/null || echo gone)"
     read -r _ _ uid_now _ <<<"$(pod_of_wait "$pid")"
     [[ "$uid_now" == "$puid" && "$state" != gone && "$state" != Removed ]]; step $? "90 s cut off: worker $pw is $state, and its sandbox pod is still there (same UID)" "state $state uid ${uid_now:-gone}"
