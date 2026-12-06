@@ -185,7 +185,7 @@ From a terminal, `aerolvm get runtimes` prints the same list as a table (see [CL
 
 ## Pick a runtime for one sandbox
 
-Set `runtime` when you create the sandbox. On a single server, leave it out to get the server's default, which is `docker` unless your operator changed it. In cluster mode, always set `runtime`: today a create with none goes to a worker that runs `docker`.
+Set `runtime` when you create the sandbox. Leave it out to get the default, which is `docker` unless your operator changed it. In cluster mode, a create with no runtime goes only to a worker whose own default is the install's default, so it never gets a weaker wall. With a runc default (or none set), it may get gVisor when no runc worker could run it. Set `runtime` for results you can predict.
 
 This example creates a gVisor sandbox. Change `"gvisor"` to `"docker"` or `"firecracker"` for those runtimes. The rest of the code stays the same. In pod mode this same code makes a pod with the RuntimeClass your operator mapped to `gvisor`.
 
@@ -563,7 +563,7 @@ The HTTP status code is the same as it was before the list was added. The list h
 
 ## For server operators
 
-- **The default runtime.** `SB_CONTAINER_RUNTIME` sets what a create gets when it names none (`docker` unless you change it). On Kubernetes, use `worker.defaultRuntime`: `docker` (runc) or `gvisor`. The container warm pool keeps sandboxes ready in this runtime. In cluster mode it sets each worker's own default, but a create that names no runtime still goes to a worker that runs `docker` today, so ask users to set `runtime` there.
+- **The default runtime.** `SB_CONTAINER_RUNTIME` sets what a create gets when it names none (`docker` unless you change it). On Kubernetes, use `worker.defaultRuntime`: `docker` (runc) or `gvisor`. The container warm pool keeps sandboxes ready in this runtime. In cluster mode it is each worker's own default, and the servers and gateways get it too. A create that names no runtime goes only to a worker whose own default is this one. In pod mode the default is `gvisor` when it is mapped, even with none set. With runc (or none set), such a create may get gVisor when no runc worker could run it. If no worker qualifies, the create fails and lists the runtimes offered. See [Node pools for each option](/kubernetes/node-pools/).
 - **One kind of runtime per node pool.** On Kubernetes cluster mode, set `runtimes` on a worker pool, such as `[gvisor]`, to choose between `docker` and `gvisor` for its workers. WASM, V8 isolates and Firecracker are one switch for the whole cluster. [Node pools for each option](/kubernetes/node-pools/) shows how to lay out pools, and [Helm values](/kubernetes/values/#worker-pools) has every field.
 - **Nitro Firecracker, confidential and pod mode are add-ons.** Each is off until you turn it on, and none changes the KVM `firecracker` runtime. A node runs `firecracker` or `firecracker-nitro`, never both.
 - **Install flags and settings.** See [Installer options](/getting-started/installer-options/#add-more-kinds-of-sandbox) for one server, and [Cluster setup](/cluster/aws/#step-5-turn-on-more-kinds-of-sandbox-optional) for Terraform.

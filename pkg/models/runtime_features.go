@@ -1,6 +1,7 @@
 package models
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -261,6 +262,74 @@ func WarmStartKind(runtime string, warm bool) string {
 		}
 	}
 	return WarmPoolKindParked
+}
+
+// DefaultRuntimeMeetsFloor reports whether a node whose own default runtime
+// is def may take a create that names no runtime, when the node that placed
+// it has floor as its default (SB_CONTAINER_RUNTIME). The node fills in def,
+// so def must never be weaker than floor: it must be floor itself, unless
+// floor is docker (runc, which shares the server's kernel: no default is
+// weaker). An empty floor is docker. An empty def is unknown and never meets
+// a floor; callers decide what an older node that reports none gets.
+func DefaultRuntimeMeetsFloor(def, floor string) bool {
+	if def == "" {
+		return false
+	}
+	return def == floor || floor == "" || floor == RuntimeDocker
+}
+
+// DefaultRuntimeNotOfferedError is a refused create that named no runtime,
+// on a cluster where no node that takes sandboxes runs a default that meets
+// this deployment's default (DefaultRuntimeMeetsFloor). Like
+// RuntimeNotOfferedError it names the runtimes offered, so the caller can
+// name one, and unwraps to the refusal it explains: the HTTP status and
+// every errors.Is check stay what they were.
+type DefaultRuntimeNotOfferedError struct {
+	// Default is the default of the node that answered (SB_CONTAINER_RUNTIME).
+	Default string
+	// Offered is every available runtime, in the table's order.
+	Offered []string
+	Err     error
+}
+
+// Error puts the offered runtimes first, as RuntimeNotOfferedError does.
+func (e *DefaultRuntimeNotOfferedError) Error() string {
+	offered := "none"
+	if len(e.Offered) > 0 {
+		offered = strings.Join(e.Offered, ", ")
+	}
+	// "As its default": a node can offer a runtime without giving it to a
+	// create that names none, so the default and the offered list may
+	// share a name.
+	msg := fmt.Sprintf("no runtime named, and no node uses %q as its default runtime (offered: %s; name one in runtime)", e.Default, offered)
+	if e.Default == "" || e.Default == RuntimeDocker {
+		msg = fmt.Sprintf("no runtime named, and no node uses a default runtime it offers (offered: %s; name one in runtime)", offered)
+	}
+	if e.Err == nil {
+		return msg
+	}
+	return msg + ": " + e.Err.Error()
+}
+
+func (e *DefaultRuntimeNotOfferedError) Unwrap() error { return e.Err }
+
+// ErrorCodeDefaultRuntimeTooWeak is the API code of ErrDefaultRuntimeTooWeak
+// (HTTP 409).
+const ErrorCodeDefaultRuntimeTooWeak = "default_runtime_too_weak"
+
+// ErrDefaultRuntimeTooWeak is a create that names no runtime and can run on
+// one node only (an image built there, or a snapshot only it holds), whose
+// own default runtime is weaker than this deployment's default. Waiting
+// does not change a node's default, so it is a 409, never a retry, and
+// never a fallback to the weaker runtime: the caller names the runtime.
+var ErrDefaultRuntimeTooWeak = errors.New("no runtime named, and the only node that can run this create uses a weaker default runtime than this deployment's")
+
+// DefaultRuntimeTooWeakError is ErrDefaultRuntimeTooWeak naming the node,
+// its default and this deployment's default, and the runtime to name to
+// run there anyway.
+func DefaultRuntimeTooWeakError(nodeID, nodeDefault, floor string) error {
+	return fmt.Errorf("%w: node %s uses %q, this deployment's default is %q; to run it there, name the runtime: runtime: %q",
+		ErrDefaultRuntimeTooWeak, nodeID, nodeDefault, floor, nodeDefault)
 }
 
 // RuntimeNotOfferedError is a refused create that asked for a runtime this

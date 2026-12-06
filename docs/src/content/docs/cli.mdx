@@ -393,7 +393,7 @@ aerolvm upgrade plan v0.7.0
 aerolvm upgrade apply v0.7.0 --wait
 ```
 
-`plan` changes nothing. It shows each node's version, whether the jump is allowed, the order the nodes go in, and what restarts. `apply` checks every file against the release's checksums, then hands the upgrade to the cluster. The servers go one at a time with the leader last, then the ingress nodes, then the workers in batches. Each node keeps its old files and goes back to them if the new ones do not come up. Without `--wait` it returns at once, and the upgrade goes on without you.
+`plan` changes nothing. It shows each node's version, whether the jump is allowed, the order the nodes go in, and what restarts. `apply` checks every file against the release's checksums, then hands the upgrade to the cluster. The servers go one at a time with the leader last, then the ingress nodes, then the workers in batches. Each node keeps its old files and goes back to them if the new ones do not come up. Creates that name no runtime keep working through the walk: see [Upgrade](/kubernetes/operations/#upgrade). Without `--wait` it returns at once, and the upgrade goes on without you.
 
 | To do this | Run |
 |---|---|

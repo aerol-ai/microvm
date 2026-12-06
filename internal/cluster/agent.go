@@ -147,6 +147,18 @@ type SelectPlacementResponse struct {
 	// agent that named a key and does not get this back fails closed, as
 	// for SealedEnvChecked.
 	SealedEnvKeyChecked bool `json:"sealed_env_key_checked,omitempty"`
+	// DefaultRuntimeChecked says this control plane judged a create that
+	// names no runtime by each node's own default against
+	// Request.DefaultRuntimeFloor. An older build places such a create on
+	// any node; an agent whose floor is not runc and does not get this back
+	// fails closed (ErrDefaultRuntimePlacementUnsupported).
+	DefaultRuntimeChecked bool `json:"default_runtime_checked,omitempty"`
+	// DefaultRuntimeTooWeak marks a refusal of a create that names no
+	// runtime and is bound to one node whose default is weaker than the
+	// floor (models.ErrDefaultRuntimeTooWeak); Error names the node and both
+	// defaults. Only a current agent sends such a create (an older one
+	// names docker), so only a current one reads the flag.
+	DefaultRuntimeTooWeak bool `json:"default_runtime_too_weak,omitempty"`
 }
 
 // SelectPlacementErrorResponse renders a placement failure for an agent.
@@ -160,6 +172,9 @@ func SelectPlacementErrorResponse(err error) SelectPlacementResponse {
 	if errors.Is(err, ErrConfidentialUnavailable) {
 		return SelectPlacementResponse{Error: err.Error(), ConfidentialUnavailable: true, ConfidentialChecked: true}
 	}
+	if errors.Is(err, models.ErrDefaultRuntimeTooWeak) {
+		return SelectPlacementResponse{Error: err.Error(), DefaultRuntimeTooWeak: true, DefaultRuntimeChecked: true}
+	}
 	return SelectPlacementResponse{Error: err.Error()}
 }
 
@@ -171,6 +186,7 @@ func SelectPlacementAnswer(req capacity.Request, resp SelectPlacementResponse) S
 	resp.ConfidentialChecked = req.NeedsConfidential
 	resp.SealedEnvChecked = req.NeedsSealedEnv
 	resp.SealedEnvKeyChecked = req.NeedsSealedEnv && req.SealedEnvKey != ""
+	resp.DefaultRuntimeChecked = req.Runtime == ""
 	return resp
 }
 
@@ -590,6 +606,9 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 		if resp.ConfidentialUnavailable {
 			return PlacementTarget{}, nil, nil, fmt.Errorf("%w: %s", ErrConfidentialUnavailable, strings.TrimPrefix(resp.Error, ErrConfidentialUnavailable.Error()+": "))
 		}
+		if resp.DefaultRuntimeTooWeak {
+			return PlacementTarget{}, nil, nil, fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, strings.TrimPrefix(resp.Error, models.ErrDefaultRuntimeTooWeak.Error()+": "))
+		}
 		if resp.Error == ErrNoPlacementTarget.Error() {
 			return PlacementTarget{}, nil, nil, ErrNoPlacementTarget
 		}
@@ -607,6 +626,12 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 	if (body.Request.NeedsConfidential && !resp.ConfidentialChecked) || (body.Request.NeedsSealedEnv && !resp.SealedEnvChecked) ||
 		(body.Request.NeedsSealedEnv && body.Request.SealedEnvKey != "" && !resp.SealedEnvKeyChecked) {
 		return PlacementTarget{}, nil, nil, ErrConfidentialPlacementUnsupported
+	}
+	// Under a runc floor (docker, or none) an older server's answer is safe
+	// as it is: every default meets runc.
+	if floor := body.Request.DefaultRuntimeFloor; body.Request.Runtime == "" && floor != "" && floor != models.RuntimeDocker &&
+		!resp.DefaultRuntimeChecked {
+		return PlacementTarget{}, nil, nil, ErrDefaultRuntimePlacementUnsupported
 	}
 	if resp.Target.NodeID == a.nodeID {
 		resp.Target.APIURL = a.apiURL

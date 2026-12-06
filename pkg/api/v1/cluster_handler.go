@@ -345,6 +345,7 @@ func (h *handlers) createSandboxOnSelectedNode(w http.ResponseWriter, r *http.Re
 	}
 	secrets.OwnerRef = resp.Sandbox.OwnerRef
 	redacted := h.deps.Service.RedactClusterSecretsConfigured(req)
+	clustercreate.SetRanRuntime(&redacted, resp)
 	// No reservation came first, so the promote is this create's team-quota
 	// admission (plan item P2).
 	promoteErr := c.RecordPlacement(cluster.WithTeamQuotaAdmission(commitCtx), resp.Sandbox.ID, &redacted, secrets)

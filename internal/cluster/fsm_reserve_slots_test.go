@@ -32,7 +32,9 @@ func TestFSMPendingReservationRuntimesFollowEveryTransition(t *testing.T) {
 	// A placed row has already taken its slot; the heartbeat shows it.
 	applyOp(t, fsm, command{Op: opPlace, SandboxID: "sb-placed", OwnerNodeID: "B", Spec: &models.CreateSandboxRequest{CPU: 1}})
 
-	want := map[string]map[string]int{"B": {models.RuntimeDocker: 1, models.RuntimeGvisor: 1, models.RuntimeFirecracker: 1}}
+	// sb-docker names no runtime: it is counted under "", the default of
+	// the worker it lands on (freeSlotsAfterPending), not as docker.
+	want := map[string]map[string]int{"B": {"": 1, models.RuntimeGvisor: 1, models.RuntimeFirecracker: 1}}
 	if got := pendingRuntimesAt(fsm, now); !reflect.DeepEqual(got, want) {
 		t.Fatalf("pending runtimes = %v, want %v (expired and placed rows excluded)", got, want)
 	}
@@ -88,7 +90,7 @@ func TestFSMPendingReservationRuntimesFollowEveryTransition(t *testing.T) {
 func TestFSMPendingReservationRuntimesPruneOnExpiry(t *testing.T) {
 	fsm := newPlacementFSM()
 	now := time.Now()
-	applyOp(t, fsm, command{Op: opReserve, SandboxID: "sb1", OwnerNodeID: "B", Spec: &models.CreateSandboxRequest{CPU: 1}, ExpiresUnix: now.Add(10 * time.Second).Unix()})
+	applyOp(t, fsm, command{Op: opReserve, SandboxID: "sb1", OwnerNodeID: "B", Spec: &models.CreateSandboxRequest{CPU: 1, Runtime: models.RuntimeDocker}, ExpiresUnix: now.Add(10 * time.Second).Unix()})
 	if got := pendingRuntimesAt(fsm, now)["B"][models.RuntimeDocker]; got != 1 {
 		t.Fatalf("live reservation count = %d, want 1", got)
 	}
@@ -98,7 +100,7 @@ func TestFSMPendingReservationRuntimesPruneOnExpiry(t *testing.T) {
 	// The read returns copies: a caller cannot reach the FSM's maps. Read a
 	// minute ahead, where only sb2 is live: reads no longer prune, so sb1 is
 	// still in the index and still live at `now`.
-	applyOp(t, fsm, command{Op: opReserve, SandboxID: "sb2", OwnerNodeID: "B", Spec: &models.CreateSandboxRequest{CPU: 1}, ExpiresUnix: now.Add(time.Hour).Unix()})
+	applyOp(t, fsm, command{Op: opReserve, SandboxID: "sb2", OwnerNodeID: "B", Spec: &models.CreateSandboxRequest{CPU: 1, Runtime: models.RuntimeDocker}, ExpiresUnix: now.Add(time.Hour).Unix()})
 	later := now.Add(time.Minute)
 	pendingRuntimesAt(fsm, later)["B"][models.RuntimeDocker] = 99
 	if got := pendingRuntimesAt(fsm, later)["B"][models.RuntimeDocker]; got != 1 {

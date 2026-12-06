@@ -105,10 +105,15 @@ behavior, single-node no-op, and leader-change replay safety.
 - **Loop guards.** Cross-node wrappers MUST set a private header
   (`X-Cluster-Image-Build-Routed`, `X-Cluster-Template-Forwarded`, etc.) on
   forwarded requests so the receiver executes locally and does not re-fanout.
-- **Runtime in placement vs body.** Placement scoring may infer a default
-  runtime (e.g. `docker` for built images) for `SelectPlacement` filters, but
-  must not rewrite an omitted `runtime` on the forwarded create body — the
-  selected worker applies its configured default (e.g. gVisor).
+- **Runtime in placement vs body.** Placement does not place a create that
+  names no runtime as docker: it judges each worker by the default that worker
+  reports (`capacity.Snapshot.DefaultRuntime`; an older worker by what it
+  offers, `cluster.WorkerDefaultRuntime`), held to the placing node's
+  `SB_CONTAINER_RUNTIME` as a floor (`models.DefaultRuntimeMeetsFloor`; under a
+  runc floor it keeps runc-default workers first), and it must not rewrite an
+  omitted `runtime` on the forwarded create body — the selected worker applies
+  its configured default (e.g. gVisor) and records it in the promoted spec
+  (`clustercreate.SetRanRuntime`).
 - **Regression tests.** Changes to placement selection, create forwarding,
   build/template routing, or `capacityRequestFromCreate` need a test next to the
   file changed (`placement_test.go`, `clustercreate_test.go`,

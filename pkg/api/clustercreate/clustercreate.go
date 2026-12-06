@@ -323,7 +323,7 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			}
 			return Decision{}, true
 		}
-		placementReq := CapacityRequestFromCreate(req)
+		placementReq := placementRequest(svc, req)
 		if snapshotHome != "" {
 			// The snapshot's image is only on its home: a home that is gone
 			// fails as ErrArtifactNodeUnavailable below, like a built image's.
@@ -404,7 +404,7 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 	// create;dur starts (plan PR #1000 item L1). Boot-path (pr-review §2):
 	// three timer reads per cluster create, no other work.
 	placeStart := time.Now()
-	target, recipients, err := c.SelectPlacementForCreate(CapacityRequestFromCreate(req), sandboxID, recipientBackups)
+	target, recipients, err := c.SelectPlacementForCreate(placementRequest(svc, req), sandboxID, recipientBackups)
 	placeDur := time.Since(placeStart)
 	if err != nil {
 		// A runtime no worker offers is refused as before, and the refusal
@@ -1044,6 +1044,7 @@ func CreateOnSelectedNode(ctx context.Context, svc *service.Service, logger *slo
 	}
 	secrets.OwnerRef = resp.Sandbox.OwnerRef
 	redacted := service.RedactClusterSecrets(req)
+	SetRanRuntime(&redacted, resp)
 	// No reservation came first, so the promote is this create's team-quota
 	// admission: the leader checks it like a reservation (plan item P2).
 	if promoteErr := c.RecordPlacement(cluster.WithTeamQuotaAdmission(commitCtx), resp.Sandbox.ID, &redacted, secrets); promoteErr != nil {
@@ -1051,6 +1052,20 @@ func CreateOnSelectedNode(ctx context.Context, svc *service.Service, logger *slo
 		return nil, promoteErr
 	}
 	return resp, nil
+}
+
+// SetRanRuntime writes into a spec about to be promoted the runtime its
+// create ran, when the create named none: the default this node filled in.
+// The replicated spec then says what runs, so a failover, a move or an
+// evacuation replays that runtime on a node that offers it, instead of
+// whatever default the next node has (which could be a weaker wall). A
+// spec that names a runtime, or a create with no answer, is left as it is.
+// In memory only; the forwarded body was never changed (pr-review §7).
+func SetRanRuntime(spec *models.CreateSandboxRequest, resp *models.CreateSandboxResponse) {
+	if spec == nil || resp == nil || strings.TrimSpace(spec.Runtime) != "" {
+		return
+	}
+	spec.Runtime = resp.Sandbox.Runtime
 }
 
 func CancelReservationBestEffort(ctx context.Context, svc *service.Service, logger *slog.Logger, sandboxID string) {
@@ -1077,6 +1092,11 @@ func writeNoEgressGateway(w http.ResponseWriter, err error, writeError ErrorWrit
 	return true
 }
 
+// CapacityRequestFromCreate is the placement request for a create, the same
+// mapping as the cluster's capacityRequestFromSpec. A create that names no
+// runtime keeps Runtime empty: the node that runs it fills in its own
+// default, so placement judges each node by that default, not as docker
+// (internal/cluster runtimeFor). placementRequest adds the floor.
 func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request {
 	cpu := req.CPU
 	mem := req.MemoryMB
@@ -1094,9 +1114,6 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	templateID := strings.TrimSpace(req.TemplateID)
 	if templateID != "" && runtimeName == "" {
 		runtimeName = models.RuntimeFirecracker
-	}
-	if runtimeName == "" {
-		runtimeName = models.RuntimeDocker
 	}
 	out := capacity.Request{
 		CPU:        cpu,
@@ -1144,6 +1161,19 @@ func CapacityRequestFromCreate(req models.CreateSandboxRequest) capacity.Request
 	return out
 }
 
+// placementRequest is CapacityRequestFromCreate with, for a create that
+// names no runtime, this node's default as the floor (DefaultRuntimeFloor):
+// the create goes only to a node whose own default meets it, the one a
+// single node would fill in, never a weaker wall. The forwarded body keeps
+// runtime empty and the chosen node fills in its default (pr-review §7).
+func placementRequest(svc *service.Service, req models.CreateSandboxRequest) capacity.Request {
+	out := CapacityRequestFromCreate(req)
+	if out.Runtime == "" {
+		out.DefaultRuntimeFloor = svc.DefaultRuntime()
+	}
+	return out
+}
+
 // writePlacementUnsatisfiable answers a create whose placement rule no node
 // satisfies: 409 with a code and no Retry-After, since waiting does not give
 // a node a label (plans/placement-rules.md P1.4). A confidential create no
@@ -1155,6 +1185,12 @@ func writePlacementUnsatisfiable(w http.ResponseWriter, err error, writeError Er
 		writeError(w, http.StatusConflict, models.ErrorCodePlacementUnsatisfiable, err.Error())
 	case errors.Is(err, cluster.ErrConfidentialUnavailable):
 		writeError(w, http.StatusConflict, models.ErrorCodeConfidentialUnavailable, err.Error())
+	// A create that names no runtime, bound to one node (a built image, a
+	// snapshot only it holds) whose default is weaker than this node's:
+	// waiting does not change it, and the message says which runtime to
+	// name to run there.
+	case errors.Is(err, models.ErrDefaultRuntimeTooWeak):
+		writeError(w, http.StatusConflict, models.ErrorCodeDefaultRuntimeTooWeak, err.Error())
 	default:
 		return false
 	}
