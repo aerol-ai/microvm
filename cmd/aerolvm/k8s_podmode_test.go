@@ -156,18 +156,20 @@ func TestK8sVerifyPodModePasses(t *testing.T) {
 	}
 }
 
-// In cluster mode each worker's own gateway policy is checked too.
+// In cluster mode each worker's own gateway policy is checked too. With one
+// worker there is no other gateway to try, so the cross-worker probe skips
+// and says why (k8s_crossgateway_test.go tries it with two).
 func TestK8sVerifyPodModeClusterPasses(t *testing.T) {
 	f := podModeClusterK8s()
 	checks := k8sVerify(context.Background(), f.env(), k8sClusterOpts)
 	for _, c := range checks {
-		if c.Result != k8sPass {
+		if c.Result != k8sPass && c.Name != k8sRuleCrossGateway {
 			t.Errorf("%s: %s %s", c.Name, c.Result, c.Detail)
 		}
 	}
 	got := k8sResults(checks)
-	if len(checks) != 22 {
-		t.Fatalf("%d checks, want 22: %+v", len(checks), checks)
+	if len(checks) != 23 {
+		t.Fatalf("%d checks, want 23: %+v", len(checks), checks)
 	}
 	for check, want := range map[string]string{
 		k8sRuleNoAPI:         "pass: the 1 operator pod(s) hold one by design; the 1 pod-mode worker(s) hold one",
@@ -176,6 +178,7 @@ func TestK8sVerifyPodModeClusterPasses(t *testing.T) {
 		k8sRulePodRights:     "pass: ClusterRoleBinding aerolvm-worker-issuer-discovery, RoleBinding aerolvm-sandboxes/aerolvm-worker",
 		k8sRuleSandboxPolicy: "pass: namespace aerolvm-sandboxes: egress prod-sandboxes, ingress prod-sandboxes",
 		k8sRuleGatewayPolicy: "pass: prod-worker-a-gateway",
+		k8sRuleCrossGateway:  "skip: 1 pod-mode worker(s) with an address and the aerolvm.io/node label: no other worker's gateway to try",
 	} {
 		if !strings.HasPrefix(got[check], want) {
 			t.Errorf("%s = %q, want %q", check, got[check], want)
