@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -83,6 +84,10 @@ func TestPrepareSealedEnv(t *testing.T) {
 		if len(stub.selectReqs) != 1 || !stub.selectReqs[0].NeedsSealedEnv || stub.selectReqs[0].ConfidentialProfile != "sealed" {
 			t.Fatalf("placement requests %+v", stub.selectReqs)
 		}
+		// Placement also gets the box's env key, as a fingerprint.
+		if want := capacity.ConfidentialEnvKeyFingerprint("arn:aws:kms:eu-west-1:111122223333:key/env"); stub.selectReqs[0].SealedEnvKey != want {
+			t.Fatalf("placement env key %q, want %q", stub.selectReqs[0].SealedEnvKey, want)
+		}
 		if len(stub.reserveCalls) != 1 || stub.reserveCalls[0].redacted.Confidential == nil || !bytes.Equal(stub.reserveCalls[0].redacted.Confidential.SealedEnv, box) {
 			t.Fatalf("reservation spec = %+v", stub.reserveCalls)
 		}
@@ -113,8 +118,17 @@ func TestCapacityRequestFromCreateCarriesSealedEnv(t *testing.T) {
 	if got := CapacityRequestFromCreate(req); !got.NeedsSealedEnv || !got.NeedsConfidential {
 		t.Fatalf("request = %+v", got)
 	}
+	// "box" has no header to read a key from: placement checks the flag
+	// only, and the node's own check refuses it.
+	if got := CapacityRequestFromCreate(req); got.SealedEnvKey != "" {
+		t.Fatalf("a box with no header names a key: %+v", got)
+	}
+	req.Confidential.SealedEnv = sealedEnvBox(t, "alpine@sha256:"+strings.Repeat("a", 64), "")
+	if got := CapacityRequestFromCreate(req); got.SealedEnvKey != capacity.ConfidentialEnvKeyFingerprint("arn:aws:kms:eu-west-1:111122223333:key/env") {
+		t.Fatalf("env key = %q", got.SealedEnvKey)
+	}
 	req.Confidential.SealedEnv = nil
-	if got := CapacityRequestFromCreate(req); got.NeedsSealedEnv {
+	if got := CapacityRequestFromCreate(req); got.NeedsSealedEnv || got.SealedEnvKey != "" {
 		t.Fatalf("no sealed env, yet %+v", got)
 	}
 }

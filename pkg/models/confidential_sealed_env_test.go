@@ -110,6 +110,32 @@ func TestNormalizeConfidentialCreateSealedEnv(t *testing.T) {
 	}
 }
 
+// Placement reads the env key a sealed env names from its header: none
+// without a sealed env, and none for a box whose header does not parse
+// (the create's own checks refuse it). The refusal for a key no node opens
+// is a confidential_unavailable that names no key.
+func TestSealedEnvKeyARN(t *testing.T) {
+	box := sealedBox(t, func(h *envbox.Header) { h.KeyARN = "arn:aws:kms:eu-west-1:111122223333:key/env2" })
+	req := CreateSandboxRequest{Image: sealedImage, Confidential: &ConfidentialRequest{SealedEnv: box}}
+	if got := req.SealedEnvKeyARN(); got != "arn:aws:kms:eu-west-1:111122223333:key/env2" {
+		t.Fatalf("key = %q", got)
+	}
+	for name, r := range map[string]*CreateSandboxRequest{
+		"nil request":     nil,
+		"no confidential": {Image: sealedImage},
+		"no sealed env":   {Image: sealedImage, Confidential: &ConfidentialRequest{}},
+		"a bad header":    {Image: sealedImage, Confidential: &ConfidentialRequest{SealedEnv: []byte("not a box")}},
+	} {
+		if got := r.SealedEnvKeyARN(); got != "" {
+			t.Errorf("%s: key = %q", name, got)
+		}
+	}
+	err := SealedEnvKeyUnavailableError()
+	if !errors.Is(err, ErrConfidentialUnavailable) || strings.Contains(err.Error(), "arn:") {
+		t.Fatalf("refusal = %v", err)
+	}
+}
+
 // The owner a box names must be the one its sandbox gets: the caller's.
 func TestCheckSealedEnvOwner(t *testing.T) {
 	box := sealedBox(t, nil)

@@ -151,3 +151,29 @@ let handle = sandbox.attach_session(&session.id, aerolvm_sdk::SessionAttachOptio
 handle.write_string("echo attached\n")?;
 println!("{:?}", handle.wait()?);
 ```
+
+## Confidential sandboxes: sealed env
+
+A confidential sandbox refuses plain `env`, because the host would see it.
+Pass the env in `ConfidentialOptions::env` instead, with your KMS env key's
+public key (what `aws kms get-public-key --query PublicKey --output text`
+prints). `create` seals the env in your process; only the sandbox's measured
+guest can open it. The image must be named by its digest.
+
+```rust
+use std::collections::HashMap;
+use aerolvm_sdk::{ConfidentialOptions, CreateOptions};
+
+let sandbox = client.create(CreateOptions {
+	image: "registry.example.com/team/app@sha256:<64 hex>".to_string(),
+	confidential: Some(ConfidentialOptions {
+		env: Some(HashMap::from([("API_TOKEN".to_string(), token)])),
+		env_key: Some(env_key_public_key.into_bytes()),
+		..Default::default()
+	}),
+	..Default::default()
+})?;
+```
+
+Each `create` call seals anew. With your own `idempotency_key`, a second
+`create` call gets `idempotency_key_reused`; get the sandbox instead.

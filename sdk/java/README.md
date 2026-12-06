@@ -75,6 +75,30 @@ sandbox.updateLifecycle(
 );
 ```
 
+## Confidential sandboxes: sealed env
+
+A confidential sandbox refuses plain `env`, because the host would see it.
+Pass the env to `ConfidentialOptions.setEnv` instead, with your KMS env key's
+public key (what `aws kms get-public-key --query PublicKey --output text`
+prints). `create` seals the env in your process; only the sandbox's measured
+guest can open it. The image must be named by its digest.
+
+```java
+import ai.aerol.microvm.model.ConfidentialOptions;
+
+Sandbox sandbox = client.create(
+    new CreateOptions()
+        .setImage("registry.example.com/team/app@sha256:<64 hex>")
+        .setConfidential(new ConfidentialOptions()
+            .setEnv(java.util.Map.of("API_TOKEN", token))
+            .setEnvKey(envKeyPublicKey))
+);
+System.out.println(sandbox.confidential.getEnvDigest()); // sha256:...
+```
+
+Each `create` call seals anew. With your own idempotency key, a second
+`create` call gets `idempotency_key_reused`; get the sandbox instead.
+
 ## Build Images
 
 ```java

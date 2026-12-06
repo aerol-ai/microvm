@@ -121,6 +121,9 @@ impl Client {
                 return Err(Error::Client(format!("options name {given:?} differs from {wanted:?}")));
             }
         }
+        // A sealed env the SDK would refuse is refused before the lookup,
+        // so the same options fail the same way whether the name exists.
+        crate::envbox::Sealing::check(&opts)?;
         if let Some(existing) = self.get_by_name(wanted)? {
             return Ok((existing, false));
         }
@@ -404,6 +407,20 @@ pub(crate) mod tests {
             let err = client.get_or_create(name, options).expect_err(name);
             assert!(matches!(err, Error::Client(_)), "{err}");
         }
+        assert!(state.lock().unwrap().requests.is_empty());
+    }
+
+    #[test]
+    fn get_or_create_refuses_a_bad_sealed_env_before_the_lookup() {
+        let (url, state) = spawn_fake(0);
+        state.lock().unwrap().add("agent-1", json!({}), "alpine");
+        let mut options = opts("alpine");
+        options.confidential = Some(crate::ConfidentialOptions {
+            env: Some(tag_map(&[("API_TOKEN", "secret")])),
+            ..Default::default()
+        });
+        let err = fake_client(&url).get_or_create("agent-1", options).expect_err("no env key");
+        assert!(matches!(err, Error::SealedEnv(_)), "{err}");
         assert!(state.lock().unwrap().requests.is_empty());
     }
 

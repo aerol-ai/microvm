@@ -97,25 +97,50 @@ export function apiErrorFor(
  * It is also thrown when a confidential create came back as an ordinary
  * sandbox: behind a load balancer the check can reach an upgraded server
  * while the create reaches an older one. Then `sandboxID` names that
- * sandbox. The SDK deletes it; when the delete fails, `cause` holds the
- * delete's error and you should delete the sandbox yourself.
+ * sandbox. When the SDK made the create's idempotency key itself, the
+ * sandbox is this call's and the SDK deletes it; when the delete fails,
+ * `cause` holds the delete's error and you should delete the sandbox
+ * yourself. Under your own `idempotencyKey` an earlier call may have made
+ * the sandbox, so the SDK leaves it alone and the message says to check it.
  */
 export class MicroVMConfidentialUnsupportedError extends Error {
   /** The sandbox a create made without confidential, or "" when none was made. */
   readonly sandboxID: string;
 
-  constructor(sandboxID = "", reason = "", deleteError?: unknown) {
+  /**
+   * `kept` is a sandbox the SDK did not delete: the create used the
+   * caller's own idempotency key, so the sandbox may not be this call's.
+   */
+  constructor(sandboxID = "", reason = "", deleteError?: unknown, kept = false) {
     let message = "this server does not support confidential sandboxes; upgrade sandboxd before you ask for one";
     if (sandboxID) {
       message += `: sandbox ${sandboxID} ${reason}: a server or node on the way does not know the option. `;
-      message +=
-        deleteError === undefined
-          ? "It was deleted."
-          : `Deleting it failed (${deleteError instanceof Error ? deleteError.message : String(deleteError)}); delete it yourself.`;
+      if (kept) {
+        message +=
+          "It was not deleted: this create used your own idempotency key, so an earlier call may have made it; check it, and delete it if it should not run.";
+      } else if (deleteError === undefined) {
+        message += "It was deleted.";
+      } else {
+        message += `Deleting it failed (${deleteError instanceof Error ? deleteError.message : String(deleteError)}); delete it yourself.`;
+      }
     }
     super(message, deleteError === undefined ? undefined : { cause: deleteError });
     this.name = "MicroVMConfidentialUnsupportedError";
     this.sandboxID = sandboxID;
+  }
+}
+
+/**
+ * The SDK refused to seal a confidential create's env (`confidential.env`),
+ * before or instead of sending it: the env, the env key or the create does
+ * not fit a sealed env, or the server names another env key than yours.
+ * The message starts with `sealed env: ` and never quotes a name or a value
+ * of the env, as a value can be a secret.
+ */
+export class MicroVMSealedEnvError extends Error {
+  constructor(reason: string) {
+    super(`sealed env: ${reason}`);
+    this.name = "MicroVMSealedEnvError";
   }
 }
 

@@ -280,7 +280,8 @@ class CreateOptions(TypedDict, total=False):
     # memory (an AWS Nitro Enclave), or fail the create with
     # MicroVMConfidentialUnavailableError. The runtime becomes
     # "firecracker-nitro", the image must be named by its digest
-    # (repo@sha256:...), and plain env is refused. Before the first such
+    # (repo@sha256:...), and plain env is refused: put it in
+    # confidential["env"], which the SDK seals. Before the first such
     # create the SDK checks that the server knows this option.
     confidential: "ConfidentialOptions"
     # Client-side only, never sent: the returned Sandbox deletes itself when
@@ -295,6 +296,20 @@ class ConfidentialOptions(TypedDict, total=False):
     # The profile the guest must run: "sealed" or "open". Leave it out to
     # take any. A node runs one profile, set by its operator.
     profile: Literal["sealed", "open"]
+    # The sandbox's env, sealed in this process to your env key: only the
+    # measured guest opens it (it asks KMS), never the host or AerolVM.
+    # Needs env_key, the "sealed" profile (the default with env) and an
+    # image named by its digest: a string, not a fluent Image, which builds
+    # to a tag. Each create call seals anew, so a second
+    # call with your own idempotency_key gets "idempotency_key_reused": get
+    # the sandbox instead. Sealing needs the optional cryptography
+    # package: pip install "aerolvm-sdk[confidential]".
+    env: Dict[str, str]
+    # The env key's public key, as `aws kms get-public-key --query PublicKey
+    # --output text` prints it (base64), or PEM, or DER bytes. Required with
+    # env: the SDK seals only to the key you name here, and checks that the
+    # server's key is the same one. envKey is accepted too.
+    env_key: Union[str, bytes]
 
 
 class SandboxConfidential(TypedDict, total=False):
@@ -302,15 +317,39 @@ class SandboxConfidential(TypedDict, total=False):
 
     # The profile its guest runs.
     profile: str
+    # True when the create gave the guest a sealed env.
+    sealed_env: bool
+    # The sealed env's digest, "sha256:<hex>" of the box: what the guest
+    # measures. The server keeps the digest, never the env.
+    env_digest: str
 
 
-class ConfidentialInfo(TypedDict):
-    """The result of :meth:`MicroVM.confidential_info`."""
+class ConfidentialEnvKey(TypedDict):
+    """The env key a sealed env is sealed to, as GET /v1/confidential names it."""
 
+    # The KMS key's ARN.
+    key_arn: str
+    # Its public key: a P-256 SubjectPublicKeyInfo in DER, base64 as on the wire.
+    public_key: str
+    # The box format, "aerolvm-envbox/1".
+    alg: str
+
+
+class _ConfidentialInfoFields(TypedDict):
     # True when a create with ``confidential`` can be placed now.
     available: bool
     # The profiles a create can ask for now, sorted. Empty when none.
     profiles: List[str]
+    # The caller's owner as a confidential guest measures it; a sealed env
+    # is sealed for it. "" for an operator.
+    owner: str
+
+
+class ConfidentialInfo(_ConfidentialInfoFields, total=False):
+    """The result of :meth:`MicroVM.confidential_info`."""
+
+    # The env key, when a node that takes creates opens sealed env.
+    env_key: ConfidentialEnvKey
 
 
 class IdentityOptions(TypedDict, total=False):

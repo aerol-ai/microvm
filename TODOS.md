@@ -1009,47 +1009,6 @@ the skip.
   (`--external-ca`); `internal/cluster/join_cert.go`;
   `internal/cluster/tls.go` (cert checks and reload).
 
-## A sealed-env sandbox's moves and creates do not check the env key (cluster, confidential, release-blocking)
-
-- **What:** a decommission moves a KMS sandbox's disk only to a worker
-  whose KMS key and issuer fingerprint match the source's
-  (`Snapshot.ConfidentialKMS`, checked in `snapshotTargetFits` in
-  `internal/cluster/snapshot_move.go`, #1604). The env key
-  (`SB_CONFIDENTIAL_ENV_KEY_ARN`) is not part of that check, nor of the
-  create placement. A sandbox with a sealed env can be sent to a worker
-  with the same disk key but another env key. A worker that opens no
-  sealed env is never a target: the move's scan keeps `NeedsSealedEnv`,
-  and so does #1608's "only workers with another KMS key" check
-  (`TestSealedEnvMoveTargetsOpenASealedEnv`).
-- **What goes wrong:** that worker refuses the sandbox (`checkSealedEnv`
-  in `internal/runtime/firecracker/nitro_guest.go`, through
-  `moveManifestRefusal`, 409 `confidential_unavailable`) when the
-  manifest arrives, before the disk comes over. Nothing is opened. But
-  the same worker is picked again on every pass: a refused move leaves
-  no reservation on it, so if it is the emptiest worker by
-  reservations, it stays the best pick. Each try stops the sandbox,
-  the target refuses it, and the source boots it again from cold; the
-  next try waits out the 5-minute move fence (`MoveFenceTTL`). That is
-  about 6 tries in a 45-minute drain, each said as "failed (retrying)",
-  and then the sandbox is stopped at the deadline, even though a worker
-  with its env key has room. A create can land on a worker with another
-  env key the same way, and get the 409. It happens only while the env
-  key changes, or when workers that share a disk key are set by hand
-  with different env keys.
-- **Release-blocking:** fix it before the next release.
-- **Fix:** report an env-key fingerprint in capacity next to
-  `ConfidentialKMS` (only on a node where `confidential.OpensSealedEnv`
-  holds), and make the move picks (`snapshotTargetFits`, the
-  decommission's scans) and the create placement take only workers
-  whose fingerprint matches the sandbox's sealed env. A sealed-env
-  sandbox with no such worker is said as not moved, not as failed
-  retries. Its own PR after #1600.
-- **Where to start:** `pkg/capacity/capacity.go`
-  (`ConfidentialKMSFingerprint`, `Snapshot.SealedEnv`),
-  `internal/cluster/snapshot_move.go` (`snapshotTargetFits`,
-  `placementMovesDisk`), `pkg/daemon/daemon.go` (`sealedEnvHost`), and
-  #1604's tests in `internal/cluster/snapshot_move_test.go`.
-
 ## sandboxd accepts one guest build, so confidential boots fail while a node's sandboxd and guest differ (confidential, upgrades)
 
 - **What:** each sandboxd checks a confidential guest's document against
@@ -1073,6 +1032,53 @@ the skip.
   (`PublishedPCRs`), `internal/runtime/firecracker/nitro_guest.go`
   (`guestAttestWant`, and the guest protocol version check), and
   `RELEASE-VERIFICATION.md` (the Nitro measured guest section).
+
+---
+
+## No alert for sandboxes a decommission keeps not moving (cluster, alerts)
+
+- **What:** a decommission counts a confidential sandbox that waits for a
+  worker with its key as `not_moved`, not `failed`: a KMS sandbox only
+  workers with another KMS key could take (#1608), and a sealed-env
+  sandbox no worker's env key opens (#1620). So
+  `AerolVMDecommissionMovesFailing`, which reads `failed` only, stays
+  quiet, and those sandboxes still stop at the deadline. Today an
+  operator has to watch
+  `aerolvm_cluster_decommission_moves_total{key="not_moved"}` by hand
+  (`setup/runbooks/kubernetes.md`, AerolVMDecommissionMovesFailing).
+- **Why it waits:** `not_moved` is right for one pass (a key may be on its
+  way to the workers), and the deadline still stops the sandbox, so
+  nothing runs on the wrong worker. The gap is a warning before the stop.
+- **Fix ideas:** a warning alert when `not_moved` grows on every pass for
+  as long as the decommission's deadline leaves room for a fix (for
+  example 30 minutes); or one series per reason (`not_moved` split by the
+  KMS key and the env key) so the alert can name what is missing.
+- **Where to start:** `decommissionMoves` in
+  `internal/cluster/decommission.go`; the `aerolvm.kubernetes.decommission`
+  group in `charts/aerolvm/monitoring/rules.yaml`; the alert list in
+  `setup/prometheus/k8s_chart_test.go`.
+
+---
+
+## The 409 for a sealed env no worker opens can send a client in a loop (confidential, docs)
+
+- **What:** a create sealed to an env key no worker has gets 409
+  `confidential_unavailable: no node opens env sealed to the env key this
+  sealed env names: seal it to the key GET /v1/confidential names`. But
+  `GET /v1/confidential` answers from the node that gets the call, so
+  while the env key changes it may name the new key before any worker has
+  it. A client that follows the advice seals to that key again and gets
+  the same 409. The docs row now says what to do then (seal to the old
+  key, or wait until every worker has the new key).
+- **Why it waits:** it fails closed and ends when the key change ends; the
+  docs cover the window.
+- **Fix ideas:** have `GET /v1/confidential` name only an env key some
+  worker that takes sandboxes reports (by fingerprint), or list each key
+  the workers have; or name the keys the fleet has in the 409 itself (by
+  fingerprint, never the ARN).
+- **Where to start:** `models.SealedEnvKeyUnavailableError` in
+  `pkg/models/confidential.go`; the `/v1/confidential` handler in
+  `pkg/api/v1/`; `capacity.Snapshot.ConfidentialEnvKey`.
 
 ---
 

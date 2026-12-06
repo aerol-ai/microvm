@@ -141,6 +141,12 @@ type SelectPlacementResponse struct {
 	// Request.NeedsSealedEnv; an agent that asked and does not get it back
 	// fails closed, as for ConfidentialChecked.
 	SealedEnvChecked bool `json:"sealed_env_checked,omitempty"`
+	// SealedEnvKeyChecked says this control plane filtered on
+	// Request.SealedEnvKey too. A build that checks only NeedsSealedEnv
+	// may pick a node with another env key, which refuses the box: an
+	// agent that named a key and does not get this back fails closed, as
+	// for SealedEnvChecked.
+	SealedEnvKeyChecked bool `json:"sealed_env_key_checked,omitempty"`
 }
 
 // SelectPlacementErrorResponse renders a placement failure for an agent.
@@ -164,6 +170,7 @@ func SelectPlacementAnswer(req capacity.Request, resp SelectPlacementResponse) S
 	resp.LabelsChecked = len(req.Labels) > 0
 	resp.ConfidentialChecked = req.NeedsConfidential
 	resp.SealedEnvChecked = req.NeedsSealedEnv
+	resp.SealedEnvKeyChecked = req.NeedsSealedEnv && req.SealedEnvKey != ""
 	return resp
 }
 
@@ -597,7 +604,8 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 	if len(body.Request.Labels) > 0 && !resp.LabelsChecked {
 		return PlacementTarget{}, nil, nil, ErrPlacementRulesUnsupported
 	}
-	if (body.Request.NeedsConfidential && !resp.ConfidentialChecked) || (body.Request.NeedsSealedEnv && !resp.SealedEnvChecked) {
+	if (body.Request.NeedsConfidential && !resp.ConfidentialChecked) || (body.Request.NeedsSealedEnv && !resp.SealedEnvChecked) ||
+		(body.Request.NeedsSealedEnv && body.Request.SealedEnvKey != "" && !resp.SealedEnvKeyChecked) {
 		return PlacementTarget{}, nil, nil, ErrConfidentialPlacementUnsupported
 	}
 	if resp.Target.NodeID == a.nodeID {
