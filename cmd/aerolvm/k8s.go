@@ -1340,9 +1340,11 @@ the worker egress policy it checks:
   - in cluster mode, each worker has its own gateway policy, and no policy
     lets sandbox pods reach another worker's gateway;
   - in cluster mode, a probe sandbox reaches its own worker's gateway, and
-    no other worker's gateway answers it on any port (only a timed-out
-    connection passes). It is "not proven" (a skip) unless another worker
-    runs a sandbox pod, before and after the probe;
+    no other worker's gateway answers it on any port. A connection or a
+    DNS reply fails; only a timed-out try passes. A try refused at once is
+    "not proven" (a skip), as the network may reject rather than drop. So
+    is the rule unless another worker runs a sandbox pod, before and after
+    the probe;
   - each RuntimeClass the workers name exists, and an admission policy
     refuses a sandbox pod that names none.
 The probe then uses the runtimes the install offers, unless

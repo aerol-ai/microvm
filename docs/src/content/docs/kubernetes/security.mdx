@@ -278,7 +278,7 @@ It also prints the runtimes each pool's workers will offer, and whether Firecrac
 - the worker's account may only create, delete, get, list and watch pods in the sandbox namespace, and read the cluster's OIDC keys. Your kubectl context also needs to read RoleBindings, ClusterRoleBindings, Roles, ClusterRoles, RuntimeClasses and ValidatingAdmissionPolicies;
 - a NetworkPolicy limits every sandbox pod both ways, none lets one sandbox pod reach another, and the workers count on it (`podMode.networkPolicyEnforced`);
 - in cluster mode, each worker has its own gateway policy, and no policy lets sandbox pods reach another worker's gateway;
-- in cluster mode, a test sandbox reaches its own worker's gateway, and no other worker's gateway answers it on any port. Only a connection that times out counts as closed. The line says "not proven" (and does not fail the run) unless another worker runs a sandbox before and after the test;
+- in cluster mode, a test sandbox reaches its own worker's gateway, and no other worker's gateway answers it on any port. A connection or a DNS reply fails the line. Only a try that times out counts as closed. A port that refuses at once gives "not proven", because some networks refuse blocked traffic instead of dropping it. The line also says "not proven" (and does not fail the run) unless another worker runs a sandbox before and after the test;
 - each RuntimeClass in `podMode.runtimeClasses` exists, and an admission policy refuses a sandbox pod that names none.
 
 Its test sandboxes then use the runtimes the install offers, unless you pass `--probe-runtimes`. If your network plugin ignores NetworkPolicy, they reach the Kubernetes API, and the run fails.

@@ -111,12 +111,15 @@ type fakeK8s struct {
 	admissionPolicies   string
 	admissionBindings   string
 	// The cross-worker gateway probe (k8s_crossgateway_test.go): the
-	// sandbox pods each read returns, in order (the last one repeats), and
-	// what the probe sandbox prints for the command that carries its marker.
-	sandboxPods []string
-	podReads    int
-	crossOut    string
-	crossErr    error
+	// AerolNodes, the sandbox pods each read returns, in order (the last one
+	// repeats), what the probe sandbox prints for the command that carries
+	// its marker, and every kubectl call made.
+	aerolNodes   string
+	kubectlCalls []string
+	sandboxPods  []string
+	podReads     int
+	crossOut     string
+	crossErr     error
 }
 
 // goodK8s is a clean single-mode install: every check passes.
@@ -135,7 +138,10 @@ func (f *fakeK8s) env() k8sEnv {
 	}
 	return k8sEnv{
 		kubectl: func(_ context.Context, args ...string) ([]byte, error) {
+			f.kubectlCalls = append(f.kubectlCalls, strings.Join(args, " "))
 			switch {
+			case args[0] == "get" && args[1] == "aerolnodes":
+				return answer(f.aerolNodes)
 			case args[0] == "get" && args[1] == "pods" && args[3] == "kube-system":
 				return answer(f.dnsPods)
 			case args[0] == "get" && args[1] == "pods" && args[3] == k8sSandboxNS:
