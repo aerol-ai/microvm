@@ -44,8 +44,10 @@ Flags:
   --read-only           offer only tools that change nothing
   --ephemeral           destroy the pinned sandbox when the server exits
   --keep                don't stop/destroy created sandboxes when idle
-  --stop-if-idle D      idle stop for created sandboxes (default 30m)
-  --destroy-if-idle D   idle destroy for created sandboxes (default 24h)
+  --stop-if-idle D      idle stop for created sandboxes (default 30m, 0 = off).
+                        The default is left out of a confidential sandbox
+                        with no AWS role: no node that takes it can stop it
+  --destroy-if-idle D   idle destroy for created sandboxes (default 24h, 0 = off)
   --max-creates N       creates allowed per session when not pinned
                         (default 5, 0 = unlimited)
   --max-output-bytes N  exec output kept per stream (default 16384)
@@ -53,6 +55,12 @@ Flags:
                         $AEROLVM_ENV_KEY_FILE): sandbox_create seals the env
                         of a confidential sandbox to it on this machine. It
                         is read once at start; the model cannot set it
+  --role-tag T          with --aws-role-arn, the cloud identity of the
+  --aws-role-arn A      confidential sandboxes sandbox_create makes (default
+                        $AEROLVM_ROLE_TAG and $AEROLVM_AWS_ROLE_ARN). A
+                        node with your KMS key needs it, and it is the only
+                        kind that opens a sealed env. Read once at start;
+                        the model cannot set it. Ordinary sandboxes get none
   --debug               log API requests to stderr (the token is redacted)
 
 Examples:
@@ -92,6 +100,19 @@ func runMCP(ctx context.Context, a *app, args []string) int {
 			return a.fail(c, err, exitError)
 		}
 		a.note("aerolvm mcp: warning: %s; running without an env key, so a confidential create with env is refused", agenttools.Classify(err).Message)
+	}
+	// The AWS role, too, comes only from the user's settings: the flags,
+	// or else both variables. Half a pair only warns, for the same reason
+	// as AEROLVM_ENV_KEY_FILE; bad flags were refused by parse.
+	if opts.RoleTag == "" && opts.AWSRoleARN == "" {
+		tag, arn := strings.TrimSpace(a.getenv(agenttools.RoleTagVar)), strings.TrimSpace(a.getenv(agenttools.AWSRoleARNVar))
+		switch {
+		case tag != "" && arn != "":
+			opts.RoleTag, opts.AWSRoleARN = tag, arn
+		case tag != "" || arn != "":
+			a.note("aerolvm mcp: warning: %s and %s go together, and only one is set; running without an AWS role, so a confidential create on a node with KMS is refused",
+				agenttools.RoleTagVar, agenttools.AWSRoleARNVar)
+		}
 	}
 	conn, err := a.resolve(ctx, c)
 	if err != nil {

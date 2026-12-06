@@ -80,6 +80,9 @@ func runMCPInProcess(t *testing.T, h *harness, args ...string) (*rpcSession, <-c
 	go func() {
 		code := h.app.run(context.Background(), append([]string{"mcp"}, args...))
 		_ = outW.Close()
+		// Nobody reads stdin once the run is over, so a send would block
+		// for good: closed, it fails at once, and the test with it.
+		_ = inR.Close()
 		done <- code
 	}()
 	t.Cleanup(func() { _ = inW.Close() })

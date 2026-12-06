@@ -323,31 +323,6 @@ func TestConfidentialKMSCreateRefuses(t *testing.T) {
 	}
 }
 
-// The create-time rules with KMS and without, side by side.
-func TestRefuseConfidentialCreateWithKMS(t *testing.T) {
-	aws := &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: releaseRole}
-	stop := &models.Lifecycle{StopIfIdleFor: time.Minute, Serverless: true, RestartOnFailure: true}
-	for _, tc := range []struct {
-		name       string
-		req        models.CreateSandboxRequest
-		kms, plain string // "" is no refusal
-	}{
-		{"an AWS identity", models.CreateSandboxRequest{Identity: aws}, "", "cloud identity needs"},
-		{"no identity", models.CreateSandboxRequest{}, "aws_role_arn", ""},
-		{"an identity with no role", models.CreateSandboxRequest{Identity: &models.IdentityRequest{RoleTag: "deploy"}}, "aws_role_arn", "cloud identity needs"},
-		{"stop, serverless, restart", models.CreateSandboxRequest{Identity: aws, Lifecycle: stop}, "", "stop timers"},
-		{"env", models.CreateSandboxRequest{Identity: aws, Env: map[string]string{"K": "v"}}, "pass it as a sealed env", "cloud identity needs"},
-	} {
-		for kms, want := range map[bool]string{true: tc.kms, false: tc.plain} {
-			req := tc.req
-			err := refuseConfidentialCreate(&req, kms)
-			if want == "" && err != nil || want != "" && (!errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), want)) {
-				t.Errorf("%s (kms %v): %v, want %q", tc.name, kms, err, want)
-			}
-		}
-	}
-}
-
 // On a KMS node a confidential sandbox stops and starts, by every path
 // that stops or starts any sandbox; only a pause is refused, since it
 // promises the memory back.

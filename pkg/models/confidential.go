@@ -219,6 +219,95 @@ func NormalizeConfidentialCreate(req *CreateSandboxRequest) error {
 var ErrConfidentialPlainEnv = fmt.Errorf("%w: env would reach the guest through the host in the clear; pass it as a sealed env (confidential.sealed_env), which the SDK seals and only the guest opens",
 	ErrConfidentialRefused)
 
+// RefuseConfidentialCreate is the create-time check for a confidential
+// node (kms: one with SB_CONFIDENTIAL_KMS_KEY_ARN): it names the first path
+// that would carry a secret in the clear. It reads the request only.
+// Identity and inject go before env: inject needs env keys of its own
+// (the service's requireInjectKeys), and its reason is the useful one
+// then.
+//
+// It lives here, not in the service, so a client and a test fake ask the
+// same rule the node does: a confidential create that carries an AWS role
+// can only land on a KMS node, and one without can only land on a node
+// without KMS (refuseConfidentialIdentity).
+func RefuseConfidentialCreate(req *CreateSandboxRequest, kms bool) error {
+	if !kms {
+		if err := RefuseConfidentialLifecycle(req.Lifecycle); err != nil {
+			return err
+		}
+	}
+	if err := refuseConfidentialIdentity(req.Identity, kms); err != nil {
+		return err
+	}
+	if err := RefuseConfidentialEgress(req.NetworkEgressRules); err != nil {
+		return err
+	}
+	if len(req.Env) > 0 {
+		return ErrConfidentialPlainEnv
+	}
+	return nil
+}
+
+// ConfidentialNeedsAWSRole ends a KMS node's refusal of a confidential
+// create with no AWS role (refuseConfidentialIdentity). A client looks
+// for it to say where its own role setting is: the node cannot name the
+// client's flags.
+const ConfidentialNeedsAWSRole = "the create needs identity with aws_role_arn"
+
+// refuseConfidentialIdentity is the identity part of the create check.
+// Without KMS the token would reach the guest through the host in the
+// clear. With KMS the guest assumes the AWS role itself, for its disk key,
+// so the create needs one, and only AWS: nothing in the guest turns the
+// token into Azure credentials.
+func refuseConfidentialIdentity(idr *IdentityRequest, kms bool) error {
+	switch {
+	case !kms && idr != nil:
+		return fmt.Errorf("%w: cloud identity needs a node that releases tokens only to attested guests (SB_CONFIDENTIAL_KMS_KEY_ARN); here its token would reach the guest through the host in the clear", ErrConfidentialRefused)
+	case !kms:
+		return nil
+	case idr == nil || strings.TrimSpace(idr.AWSRoleARN) == "":
+		return fmt.Errorf("%w: this node keeps a confidential sandbox's disk key with the customer's KMS key, which the guest reaches as the sandbox's own AWS role: %s", ErrConfidentialRefused, ConfidentialNeedsAWSRole)
+	case strings.TrimSpace(idr.AzureClientID) != "" || strings.TrimSpace(idr.AzureTenantID) != "":
+		return fmt.Errorf("%w: a confidential sandbox's identity is AWS only (aws_role_arn): its guest assumes that role itself", ErrConfidentialRefused)
+	}
+	return nil
+}
+
+// RefuseConfidentialEgress refuses egress rules that decrypt the sandbox's
+// traffic on the host: inspect, and inject (which inspects). Shared by the
+// create and by a live policy change (the service's checkFirecrackerEgress).
+func RefuseConfidentialEgress(rules []EgressRule) error {
+	if slices.ContainsFunc(rules, func(r EgressRule) bool { return r.Inject != nil }) {
+		return fmt.Errorf("%w: credential injection puts a secret into the sandbox's traffic on the host", ErrConfidentialRefused)
+	}
+	if slices.ContainsFunc(rules, func(r EgressRule) bool { return r.Inspect }) {
+		return fmt.Errorf("%w: TLS inspection decrypts the sandbox's traffic on the host", ErrConfidentialRefused)
+	}
+	return nil
+}
+
+// RefuseConfidentialLifecycle refuses the lifecycle options that stop or
+// start a sandbox: stop timers, serverless (a stop, then a wake) and a
+// restart on failure (a start). A node without KMS asks it of every
+// confidential create and lifecycle update.
+func RefuseConfidentialLifecycle(l *Lifecycle) error {
+	if l == nil {
+		return nil
+	}
+	var what string
+	switch {
+	case l.StopIfIdleFor > 0 || l.StopAtAge > 0:
+		what = "stop timers (stop_if_idle_for, stop_at_age)"
+	case l.Serverless:
+		what = "serverless (a stop, then a wake)"
+	case l.RestartOnFailure:
+		what = "restart_on_failure (a start)"
+	default:
+		return nil
+	}
+	return fmt.Errorf("%w: %s: it cannot stop or start yet, since its disk's key lives only in the guest; destroy timers work", ErrConfidentialRefused, what)
+}
+
 // errSealedEnvNeedsSealed is a sealed env for an open guest.
 var errSealedEnvNeedsSealed = fmt.Errorf("%w: a sealed env needs the %q profile: with %q the host can run commands in the guest and read the program's env",
 	ErrConfidentialRefused, confidential.ProfileSealed, confidential.ProfileOpen)

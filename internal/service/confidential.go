@@ -119,82 +119,6 @@ func (s *Service) confidentialStopsOff(sb *models.Sandbox) bool {
 	return !s.confidentialKMS() || sb.Identity == nil || strings.TrimSpace(sb.Identity.AWSRoleARN) == ""
 }
 
-// refuseConfidentialCreate is the create-time check for a confidential
-// node (kms: one with SB_CONFIDENTIAL_KMS_KEY_ARN): it names the first path
-// that would carry a secret in the clear. It reads the request only.
-// Identity and inject go before env: inject needs env keys of its own
-// (requireInjectKeys), and its reason is the useful one then.
-func refuseConfidentialCreate(req *models.CreateSandboxRequest, kms bool) error {
-	if !kms {
-		if err := refuseConfidentialLifecycle(req.Lifecycle); err != nil {
-			return err
-		}
-	}
-	if err := refuseConfidentialIdentity(req.Identity, kms); err != nil {
-		return err
-	}
-	if err := refuseConfidentialEgress(req.NetworkEgressRules); err != nil {
-		return err
-	}
-	if len(req.Env) > 0 {
-		return models.ErrConfidentialPlainEnv
-	}
-	return nil
-}
-
-// refuseConfidentialIdentity is the identity part of the create check.
-// Without KMS the token would reach the guest through the host in the
-// clear. With KMS the guest assumes the AWS role itself, for its disk key,
-// so the create needs one, and only AWS: nothing in the guest turns the
-// token into Azure credentials.
-func refuseConfidentialIdentity(idr *models.IdentityRequest, kms bool) error {
-	switch {
-	case !kms && idr != nil:
-		return fmt.Errorf("%w: cloud identity needs a node that releases tokens only to attested guests (SB_CONFIDENTIAL_KMS_KEY_ARN); here its token would reach the guest through the host in the clear", ErrConfidentialRefused)
-	case !kms:
-		return nil
-	case idr == nil || strings.TrimSpace(idr.AWSRoleARN) == "":
-		return fmt.Errorf("%w: this node keeps a confidential sandbox's disk key with the customer's KMS key, which the guest reaches as the sandbox's own AWS role: the create needs identity with aws_role_arn", ErrConfidentialRefused)
-	case strings.TrimSpace(idr.AzureClientID) != "" || strings.TrimSpace(idr.AzureTenantID) != "":
-		return fmt.Errorf("%w: a confidential sandbox's identity is AWS only (aws_role_arn): its guest assumes that role itself", ErrConfidentialRefused)
-	}
-	return nil
-}
-
-// refuseConfidentialEgress refuses egress rules that decrypt the sandbox's
-// traffic on the host: inspect, and inject (which inspects). Shared by the
-// create and by a live policy change (checkFirecrackerEgress).
-func refuseConfidentialEgress(rules []models.EgressRule) error {
-	if slices.ContainsFunc(rules, func(r models.EgressRule) bool { return r.Inject != nil }) {
-		return fmt.Errorf("%w: credential injection puts a secret into the sandbox's traffic on the host", ErrConfidentialRefused)
-	}
-	if hasInspectRule(rules) {
-		return fmt.Errorf("%w: TLS inspection decrypts the sandbox's traffic on the host", ErrConfidentialRefused)
-	}
-	return nil
-}
-
-// refuseConfidentialLifecycle refuses the lifecycle options that stop or
-// start a sandbox: stop timers, serverless (a stop, then a wake) and a
-// restart on failure (a start).
-func refuseConfidentialLifecycle(l *models.Lifecycle) error {
-	if l == nil {
-		return nil
-	}
-	var what string
-	switch {
-	case l.StopIfIdleFor > 0 || l.StopAtAge > 0:
-		what = "stop timers (stop_if_idle_for, stop_at_age)"
-	case l.Serverless:
-		what = "serverless (a stop, then a wake)"
-	case l.RestartOnFailure:
-		what = "restart_on_failure (a start)"
-	default:
-		return nil
-	}
-	return fmt.Errorf("%w: %s: it cannot stop or start yet, since its disk's key lives only in the guest; destroy timers work", ErrConfidentialRefused, what)
-}
-
 // errConfidentialNotMovable answers a decommission's move or stop of a
 // confidential sandbox whose disk key lives only in its guest: a refusal
 // for good (runtime.ErrNotMovable), so the leader stops asking at once
@@ -325,13 +249,13 @@ func (s *Service) refuseConfidentialPause(sb *models.Sandbox) error {
 
 // refuseConfidentialLifecycleUpdate refuses a lifecycle update that would
 // stop or start sb, a confidential sandbox on a node without KMS: the
-// create-time rule (refuseConfidentialLifecycle) for a sandbox that
+// create-time rule (models.RefuseConfidentialLifecycle) for a sandbox that
 // already exists.
 func (s *Service) refuseConfidentialLifecycleUpdate(sb *models.Sandbox, l models.Lifecycle) error {
 	if !s.confidentialStopsOff(sb) {
 		return nil
 	}
-	return refuseConfidentialLifecycle(&l)
+	return models.RefuseConfidentialLifecycle(&l)
 }
 
 // sweepDecision is lifecycleDecision on this node: a stop due for a
@@ -440,7 +364,7 @@ func (s *Service) RefuseConfidentialCreate(req models.CreateSandboxRequest) erro
 		return nil
 	}
 	kms := s.confidentialKMS()
-	if err := refuseConfidentialCreate(&req, kms); err != nil || !kms {
+	if err := models.RefuseConfidentialCreate(&req, kms); err != nil || !kms {
 		return err
 	}
 	if err := s.refuseConfidentialKMSCeiling(); err != nil {

@@ -102,6 +102,12 @@ Flags:
                        --query PublicKey --output text" prints (default
                        $AEROLVM_ENV_KEY_FILE). The create stops if the
                        server names another key
+  --role-tag T         give the sandbox a cloud identity: a role tag on your
+                       team's identity allow list
+  --aws-role-arn A     with --role-tag, the AWS role the sandbox assumes.
+                       --sealed-env needs both: only a node with your KMS
+                       key opens a sealed env, and there the sandbox reaches
+                       its disk key as this role
   --json               print the sandbox as JSON, plus "created": true|false
 
 A name that is also a kind (nodes, sb, ...) works, with a warning: "aerolvm
@@ -112,7 +118,8 @@ Examples:
   id=$(aerolvm create --image node:22 --json | jq -r .id)
   aerolvm create --image python:3.12 --allow-host pypi.org --allow-host '*.pythonhosted.org'
   aerolvm create --name vault --image registry.example.com/app@sha256:<digest> \
-    --confidential=sealed --sealed-env API_TOKEN --env-key-file env-key.txt
+    --confidential=sealed --sealed-env API_TOKEN --env-key-file env-key.txt \
+    --role-tag confidential --aws-role-arn arn:aws:iam::<account>:role/<name>
 `
 
 const listHelp = `List sandboxes, one page at a time.

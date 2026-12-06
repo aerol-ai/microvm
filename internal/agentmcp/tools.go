@@ -221,18 +221,21 @@ func (s *Server) sandboxCreate(ctx context.Context, in createIn) (createOut, str
 		return createOut{}, "", &agenttools.Error{Code: agenttools.CodeInvalidArgument, Message: "destroy_if_idle_minutes must be positive"}
 	}
 	spec := agenttools.CreateSpec{
-		Name:      in.Name,
-		Image:     in.Image,
-		Runtime:   in.Runtime,
-		CPU:       in.CPU,
-		MemoryMB:  in.MemoryMB,
-		Env:       in.Env,
-		Lifecycle: s.opts.lifecycle(minutes(in.DestroyIfIdleMinutes)),
-		AllowOut:  in.AllowHosts,
+		Name:     in.Name,
+		Image:    in.Image,
+		Runtime:  in.Runtime,
+		CPU:      in.CPU,
+		MemoryMB: in.MemoryMB,
+		Env:      in.Env,
+		AllowOut: in.AllowHosts,
 	}
 	if in.Confidential != "" {
+		// The identity is the user's, from the server's own settings: no
+		// argument of this tool names a role.
 		spec.Confidential = &agenttools.Confidential{Profile: in.Confidential}
+		spec.Identity = s.opts.identity()
 	}
+	spec.Lifecycle = s.opts.lifecycle(minutes(in.DestroyIfIdleMinutes), spec.StopTimersAllowed())
 	// The cap (CEO review C4) counts creates that happened. A name that
 	// already exists isn't a create, so it is answered even at the cap,
 	// with the same confidential check GetOrCreate makes on reuse.

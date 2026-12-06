@@ -76,10 +76,23 @@ type Options struct {
 	Ephemeral bool
 	// Keep turns off the idle stop/destroy defaults on created sandboxes.
 	Keep bool
-	// StopIfIdle and DestroyIfIdle override the defaults. Zero means the
-	// default; Keep turns both off.
-	StopIfIdle    time.Duration
-	DestroyIfIdle time.Duration
+	// StopIfIdle and DestroyIfIdle, when set, replace the defaults, and
+	// zero turns that timer off (`--stop-if-idle 0`). Nil keeps the
+	// default, which Keep turns off. A value set here is always sent as
+	// set: only a default is ever left out (lifecycle).
+	StopIfIdle    *time.Duration
+	DestroyIfIdle *time.Duration
+	// RoleTag and AWSRoleARN are the cloud identity of the confidential
+	// sandboxes sandbox_create makes: a role tag on the team's identity
+	// allow list, and the AWS role the guest assumes. A confidential
+	// sandbox on a node with the customer's KMS key needs both. They come
+	// from the user's settings when the server starts (stdio flags, or
+	// agenttools.RoleTagVar and AWSRoleARNVar), never from a tool call:
+	// which role a sandbox runs as is the user's choice, not the model's.
+	// Ordinary sandboxes get no identity: none needs one. The remote
+	// endpoint takes neither.
+	RoleTag    string
+	AWSRoleARN string
 	// MaxCreates caps successful creates per process in unpinned mode (CEO
 	// review C4). Zero means unlimited; parsers default it to
 	// DefaultMaxCreates.
@@ -113,6 +126,8 @@ func (o *Options) Validate() error {
 	o.Sandbox = strings.TrimSpace(o.Sandbox)
 	o.Image = strings.TrimSpace(o.Image)
 	o.Runtime = strings.TrimSpace(o.Runtime)
+	o.RoleTag = strings.TrimSpace(o.RoleTag)
+	o.AWSRoleARN = strings.TrimSpace(o.AWSRoleARN)
 	toolsets, err := normaliseToolsets(o.Toolsets)
 	if err != nil {
 		return err
@@ -156,11 +171,25 @@ func (o *Options) Validate() error {
 	if o.MaxOutputBytes < 0 {
 		return optErr("max_output_bytes", "must be positive")
 	}
-	if o.StopIfIdle < 0 || o.DestroyIfIdle < 0 {
-		return optErr("stop_if_idle", "durations must be positive")
+	for _, timer := range []struct {
+		param string
+		d     *time.Duration
+	}{{"stop_if_idle", o.StopIfIdle}, {"destroy_if_idle", o.DestroyIfIdle}} {
+		switch {
+		case timer.d == nil:
+		case *timer.d < 0:
+			return optErr(timer.param, "must be 0 (off) or more")
+		case *timer.d > models.MaxLifecycleDuration:
+			return optErr(timer.param, "at most %s", models.MaxLifecycleDuration)
+		}
 	}
-	if o.StopIfIdle > models.MaxLifecycleDuration || o.DestroyIfIdle > models.MaxLifecycleDuration {
-		return optErr("destroy_if_idle", "at most %s", models.MaxLifecycleDuration)
+	switch {
+	case o.Remote && (o.RoleTag != "" || o.AWSRoleARN != ""):
+		return optErr("role_tag", "is not available on the remote endpoint")
+	case o.RoleTag == "" && o.AWSRoleARN != "":
+		return optErr("aws_role_arn", "needs role_tag too: the server takes an AWS role only with a role tag on your team's identity allow list")
+	case o.RoleTag != "" && o.AWSRoleARN == "":
+		return optErr("role_tag", "needs aws_role_arn too: a confidential sandbox's identity is an AWS role")
 	}
 	return nil
 }
@@ -187,13 +216,25 @@ func BindFlags(fs *flag.FlagSet) func() (Options, error) {
 	fs.BoolVar(&opts.ReadOnly, "read-only", false, "")
 	fs.BoolVar(&opts.Ephemeral, "ephemeral", false, "")
 	fs.BoolVar(&opts.Keep, "keep", false, "")
-	fs.DurationVar(&opts.StopIfIdle, "stop-if-idle", DefaultStopIfIdle, "")
-	fs.DurationVar(&opts.DestroyIfIdle, "destroy-if-idle", DefaultDestroyIfIdle, "")
+	stopIdle := fs.Duration("stop-if-idle", DefaultStopIfIdle, "")
+	destroyIdle := fs.Duration("destroy-if-idle", DefaultDestroyIfIdle, "")
+	fs.StringVar(&opts.RoleTag, "role-tag", "", "")
+	fs.StringVar(&opts.AWSRoleARN, "aws-role-arn", "", "")
 	fs.IntVar(&opts.MaxCreates, "max-creates", DefaultMaxCreates, "")
 	fs.IntVar(&opts.MaxOutputBytes, "max-output-bytes", 0, "")
 	return func() (Options, error) {
 		o := opts
 		o.Toolsets = ParseToolsets(toolsets)
+		// Only a timer given on the command line is set, so
+		// `--stop-if-idle 0` means off, not the default.
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "stop-if-idle":
+				o.StopIfIdle = new(*stopIdle)
+			case "destroy-if-idle":
+				o.DestroyIfIdle = new(*destroyIdle)
+			}
+		})
 		return o, o.Validate()
 	}
 }
@@ -283,25 +324,45 @@ func (o *Options) hasToolset(name string) bool { return contains(o.Toolsets, nam
 
 func (o *Options) pinned() bool { return o.Sandbox != "" }
 
-// lifecycle is the idle policy for sandboxes this server creates.
-func (o *Options) lifecycle(destroyOverride time.Duration) *models.Lifecycle {
-	if o.Keep && destroyOverride <= 0 {
-		return nil
-	}
-	lc := &models.Lifecycle{StopIfIdleFor: DefaultStopIfIdle, DestroyIfIdleFor: DefaultDestroyIfIdle}
+// lifecycle is the idle policy for one sandbox this server creates: the
+// defaults (stop after 30 minutes idle, destroy after 24 hours), off with
+// Keep, and any timer the user set (StopIfIdle, DestroyIfIdle), zero
+// included, as set. destroyOverride is the tool call's
+// destroy_if_idle_minutes. With stopAllowed false
+// (agenttools.CreateSpec.StopTimersAllowed: a confidential create no node
+// with stop timers would take) the default idle stop is left out, and
+// only the default: a stop the user set is sent, and the server says why
+// it refuses it.
+func (o *Options) lifecycle(destroyOverride time.Duration, stopAllowed bool) *models.Lifecycle {
+	stop, destroy := DefaultStopIfIdle, DefaultDestroyIfIdle
 	if o.Keep {
-		lc.StopIfIdleFor = 0
+		stop, destroy = 0, 0
 	}
-	if o.StopIfIdle > 0 {
-		lc.StopIfIdleFor = o.StopIfIdle
+	if !stopAllowed {
+		stop = 0
 	}
-	if o.DestroyIfIdle > 0 {
-		lc.DestroyIfIdleFor = o.DestroyIfIdle
+	if o.StopIfIdle != nil {
+		stop = *o.StopIfIdle
+	}
+	if o.DestroyIfIdle != nil {
+		destroy = *o.DestroyIfIdle
 	}
 	if destroyOverride > 0 {
-		lc.DestroyIfIdleFor = destroyOverride
+		destroy = destroyOverride
 	}
-	return lc
+	if stop == 0 && destroy == 0 {
+		return nil
+	}
+	return &models.Lifecycle{StopIfIdleFor: stop, DestroyIfIdleFor: destroy}
+}
+
+// identity is the cloud identity this server gives a confidential
+// create, or nil.
+func (o *Options) identity() *models.IdentityRequest {
+	if o.RoleTag == "" && o.AWSRoleARN == "" {
+		return nil
+	}
+	return &models.IdentityRequest{RoleTag: o.RoleTag, AWSRoleARN: o.AWSRoleARN}
 }
 
 func contains(list []string, s string) bool { return slices.Contains(list, s) }
