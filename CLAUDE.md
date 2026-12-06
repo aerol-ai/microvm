@@ -83,6 +83,9 @@ tests.
 4. **Match the existing table-driven style** of the package you're testing;
    don't invent a new harness when `store_test.go` / `layer4_bootstrap_test.go`
    already show the pattern.
+5. **Benchmarks run only in `temp-benchmark/`** (gitignored), never in a
+   package folder, a scratchpad or `/tmp`. See "Benchmarks" under
+   "Build, test, format".
 
 ## Repository map
 
@@ -224,6 +227,8 @@ pr-review.md     The canonical PR review rules. Read before reviewing.
 .claude/skills/  Project-local Claude Code skills — invocable via /<name>.
                  See "Project skills" below.
 Makefile         fmt, test, build, build-sandboxd, build-toolboxd, docs-*.
+temp-benchmark/  Gitignored. Throwaway benchmarks and their results; see
+                 "Benchmarks" below.
 ```
 
 ## Build, test, format
@@ -272,6 +277,34 @@ To put a file on a test node (a hot-patched `sandboxd`, a test binary), use
 `integration-tests/lib/stage.sh`: it goes through S3. Never `scp` a build from
 this machine to a node; one scp stream over a laptop uplink takes 20+ minutes
 per node, and `safety/stage_test.go` fails on it.
+
+### Benchmarks
+
+Any benchmark you write or run to answer a question ("is X faster than Y?",
+"what does Z cost?") lives in `temp-benchmark/` in the main clone, not in a
+worktree. The folder is gitignored, so nothing in it gets committed. Keep
+all of it there: the benchmark code, the worktree it runs in, the tools it
+installs, test binaries, profiles and results.
+
+```
+# The main clone's temp-benchmark/, from the main clone or any worktree:
+TB="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/temp-benchmark"
+# First time only: the go.mod makes the folder its own Go module, so
+# `make test`, `go vet ./...` and `make fmt` skip the .go files in it.
+mkdir -p "$TB" && [ -f "$TB/go.mod" ] || echo 'module github.com/aerol-ai/microvm/temp-benchmark' > "$TB/go.mod"
+```
+
+- One folder per question: `$TB/<name>/` holds a `README.md` (what it
+  measures and why), a `run.sh`, and `results/` with one file per run,
+  named by date and commit.
+- A benchmark that needs a package's unexported code keeps its files in
+  `$TB/<name>/overlay/`, laid out like the repo. `run.sh` adds a detached
+  worktree of `origin/main` at `$TB/.worktrees/<name>`, copies the overlay
+  in, runs `go test -bench`, and removes the worktree when it ends.
+- Committed benchmarks stay where they are: `func Benchmark…` next to the
+  code it guards, `cmd/aerolvm-bench`, and the bench scripts in
+  `integration-tests/k8s/`. When you run one, write its output and profiles
+  to `$TB`.
 
 ## Project skills
 
