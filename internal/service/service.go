@@ -7082,6 +7082,14 @@ func (s *Service) Capacity() capacity.Snapshot {
 	// Network-slot pools: a peer with CPU and memory to spare can still be
 	// full for a runtime, and placement can only skip it if we say so.
 	snap.SlotPools = s.LocalSlotPools(context.Background())
+	// The free part of a Nitro node's VM memory pool, for fleet admins'
+	// GET /v1/runtimes on any node (models.RuntimeFree). Not a placement
+	// attribute; a mutex and one sysfs read, at the gossip cadence.
+	if nm, ok := s.firecracker.(nitroMemoryReporter); ok {
+		if free, ok := nm.NitroMemoryFree(); ok {
+			snap.NitroMemoryFreeMB = &free
+		}
+	}
 	// Observability-only engine tag (not a placement attribute).
 	if s.cfg.ContainerEngine != "" {
 		snap.ContainerEngine = s.cfg.ContainerEngine

@@ -34,6 +34,7 @@ from .types import (
     CreateAPITokenOptions,
     CreatedAPIToken,
     RevokeSandboxTokensResult,
+    RuntimeFree,
     RuntimeInfo,
     SandboxToken,
     WhoAmI,
@@ -4244,7 +4245,26 @@ def _from_api_runtime(payload: Dict[str, Any]) -> RuntimeInfo:
     # A count of 0 is still sent to fleet admins, so test for presence.
     if payload.get("nodes") is not None:
         result["nodes"] = int(payload["nodes"])
+    # Free room is a fleet admin's too: left out, it stays out.
+    if isinstance(payload.get("free"), list):
+        result["free"] = [_from_api_runtime_free(f) for f in payload["free"] if isinstance(f, dict)]
     return result
+
+
+def _from_api_runtime_free(payload: Dict[str, Any]) -> RuntimeFree:
+    free: RuntimeFree = {
+        "nodes": int(payload.get("nodes") or 0),
+        "cpu": float(payload.get("cpu") or 0),
+        "memoryMB": int(payload.get("memory_mb") or 0),
+    }
+    if payload.get("pool"):
+        free["pool"] = str(payload["pool"])
+    # 0 is a real answer (a full Nitro budget), so test for presence.
+    if payload.get("nitro_vcpus") is not None:
+        free["nitroVcpus"] = int(payload["nitro_vcpus"])
+    if payload.get("nitro_memory_mb") is not None:
+        free["nitroMemoryMB"] = int(payload["nitro_memory_mb"])
+    return free
 
 
 def _from_api_api_token(payload: Dict[str, Any]) -> APIToken:

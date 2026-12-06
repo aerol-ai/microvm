@@ -489,6 +489,51 @@ func TestNitroSlotPool(t *testing.T) {
 	}
 }
 
+// The free pool memory the capacity report carries: the pool, less running
+// VMs and the memory the grown PCIe slots took; parked VMs count as free.
+func TestNitroMemoryFree(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pool    int
+		slots   int // the device's current slot count (0: not reported)
+		running []int
+		parked  []int
+		want    int
+		ok      bool
+	}{
+		{name: "no pool reported", pool: 0, ok: false},
+		{name: "empty", pool: 6144, want: 6144, ok: true},
+		{name: "running VMs", pool: 6144, running: []int{1026, 514}, want: 6144 - 1540, ok: true},
+		{name: "parked count as free", pool: 6144, running: []int{514}, parked: []int{514, 514}, want: 6144 - 514, ok: true},
+		{name: "grown slots take a step", pool: 6144, slots: 12, running: []int{514}, want: 6144 - 514 - nitroSlotStepMiB, ok: true},
+		{name: "never below zero", pool: 512, slots: 20, running: []int{258}, want: 0, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := budgetFor(64, tc.pool, 0)
+			b.readSlots = func() int { return tc.slots }
+			for i, mem := range tc.running {
+				b.held[fmt.Sprintf("run-%d", i)] = nitroHold{vcpus: 1, memMiB: mem}
+			}
+			for i, mem := range tc.parked {
+				b.held[fmt.Sprintf("park-%d", i)] = nitroHold{vcpus: 1, memMiB: mem, parked: true}
+			}
+			got, ok := b.memoryFree()
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("memoryFree() = %d, %v; want %d, %v", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+	if _, ok := newDriverFixture(t).driver.NitroMemoryFree(); ok {
+		t.Fatal("a KVM node reported Nitro pool memory")
+	}
+	d := New(Config{Backend: "nitro"}, nil)
+	d.budget.readLimits = func() (int, int) { return 2048, 0 }
+	d.budget.readSlots = func() int { return 0 }
+	if free, ok := d.NitroMemoryFree(); !ok || free != 2048 {
+		t.Fatalf("NitroMemoryFree() = %d, %v; want 2048, true", free, ok)
+	}
+}
+
 // The Nitro System can refuse a VM for want of resources the budget cannot
 // see (live run m2-nitro-adm-1126: the 5th VM after ten deleted ones). The
 // refusal reaches the caller as a capacity refusal naming no internals,

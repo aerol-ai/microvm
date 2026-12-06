@@ -380,6 +380,14 @@ type RuntimeFeatures = models.RuntimeFeatures
 // can restore. Zero means no such limit.
 type RuntimeLimits = models.RuntimeLimits
 
+// RuntimeFree is RuntimeInfo.Free: the free room, now, on the nodes that
+// offer a runtime and share one node pool (Pool, their aerolvm.io/pool
+// label; empty without one). CPU and MemoryMB are what their admitters
+// would still admit; NitroVCPUs and NitroMemoryMB are set on
+// firecracker-nitro when the nodes report them. The server sends Free to
+// fleet admins only, like Nodes.
+type RuntimeFree = models.RuntimeFree
+
 // CreateSandboxTokenOptions is the body of Sandbox.CreateToken: a signed
 // token for one sandbox that can be handed to a browser or an end user.
 // ExpiresIn is required ("15m", "2h", "1d") and capped by the server (24h

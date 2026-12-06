@@ -34,7 +34,8 @@ func (c *runtimesCluster) IsNodeDrained(string) bool {
 
 func runtimesWorker(id string, runtimes ...string) cluster.Member {
 	return cluster.Member{NodeID: id, NodeName: "name-" + id, Role: "worker", Alive: true,
-		Capacity: capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, SupportedRuntimes: runtimes}}
+		Capacity: capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, SupportedRuntimes: runtimes,
+			AvailableCPU: 6, AvailableMemoryMB: 12288, Labels: map[string]string{models.NodePoolLabel: "general"}}}
 }
 
 // newRuntimesMux mounts the v1 routes on a service: single-node with the
@@ -130,10 +131,26 @@ func TestListRuntimes(t *testing.T) {
 				case tc.withNodes && (entry.Nodes == nil || *entry.Nodes != nodes):
 					t.Errorf("%s nodes = %v, want %d", entry.Name, entry.Nodes, nodes)
 				}
+				// Free room: fleet admins only, and only for a runtime some
+				// node offers.
+				switch {
+				case !tc.withNodes && entry.Free != nil:
+					t.Errorf("%s: %s sees free room", entry.Name, tc.name)
+				case tc.withNodes && offered && (len(entry.Free) == 0 || entry.Free[0].Nodes == 0):
+					t.Errorf("%s free = %+v, want the free room of the nodes that offer it", entry.Name, entry.Free)
+				case !offered && entry.Free != nil:
+					t.Errorf("%s is not offered but has free room %+v", entry.Name, entry.Free)
+				}
 			}
-			for _, leak := range []string{"w-1", "name-w-1", "srv-1", "w-drained"} {
+			leaks := []string{"w-1", "name-w-1", "srv-1", "w-drained"}
+			if !tc.withNodes {
+				// A tenant, or a fleet viewer, sees no free room and no
+				// pool name.
+				leaks = append(leaks, `"free"`, `"general"`, `"memory_mb"`)
+			}
+			for _, leak := range leaks {
 				if strings.Contains(body, leak) {
-					t.Errorf("the body names a node (%q): %s", leak, body)
+					t.Errorf("the body leaks %q: %s", leak, body)
 				}
 			}
 		})
@@ -207,4 +224,53 @@ func newRefusalMux(t *testing.T, hostRuntimes []string, access controlplane.Acce
 		})
 	}})
 	return mux
+}
+
+// TestListRuntimesPodModeOverHTTP: on a fleet whose docker and gVisor
+// nodes all run pod mode, every caller sees those runtimes without
+// snapshots, pause or moves (a snapshot there gets 501); the fleet admin
+// also gets the pods' free room, and a tenant still gets none.
+func TestListRuntimesPodModeOverHTTP(t *testing.T) {
+	pod := func(id string) cluster.Member {
+		m := runtimesWorker(id, models.RuntimeDocker, models.RuntimeGvisor)
+		m.Capacity.PrivilegeMode = models.PrivilegeModePod
+		return m
+	}
+	members := []cluster.Member{pod("p-1"), pod("p-2"), runtimesWorker("w-wasm", models.RuntimeWasm)}
+	tenant := controlplane.Access{
+		Identity:  controlplane.Identity{OwnerRef: controlplane.TeamOwnerRef("payments")},
+		Role:      controlplane.RoleViewer,
+		Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_team"},
+	}
+	for _, tc := range []struct {
+		name   string
+		access controlplane.Access
+		admin  bool
+	}{
+		{"tenant", tenant, false},
+		{"fleet admin", fleetToken(controlplane.RoleAdmin), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			access := tc.access
+			got, body := getRuntimes(t, newRuntimesMux(t, nil, members, &access))
+			for _, e := range got.Runtimes {
+				switch e.Name {
+				case models.RuntimeDocker, models.RuntimeGvisor:
+					if e.Features.Snapshots || e.Features.Pause || e.Features.Moves != models.MovesNone || e.Features.WarmPool != models.WarmPoolKindParked {
+						t.Errorf("%s on pod-mode nodes = %+v", e.Name, e.Features)
+					}
+					if tc.admin && (len(e.Free) != 1 || e.Free[0].Nodes != 2) {
+						t.Errorf("%s free = %+v, want the two pod-mode nodes", e.Name, e.Free)
+					}
+				case models.RuntimeWasm:
+					if e.Features.Moves != models.MovesMemory {
+						t.Errorf("wasm lost its moves on a fleet whose wasm node is not in pod mode: %+v", e.Features)
+					}
+				}
+			}
+			if !tc.admin && strings.Contains(body, `"free"`) {
+				t.Errorf("a tenant sees free room: %s", body)
+			}
+		})
+	}
 }

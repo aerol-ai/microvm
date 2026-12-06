@@ -385,6 +385,10 @@ type RuntimeListEntry struct {
 	// Nodes is how many such nodes offer it. Fleet admins only: for anyone
 	// else it is left out, as GET /v1/capacity leaves out pool details.
 	Nodes *int `json:"nodes,omitempty"`
+	// Free is the free room on those nodes, one entry per node pool
+	// (RuntimeFree, SetFree). Fleet admins only, like Nodes; left out when
+	// no node offers the runtime.
+	Free []RuntimeFree `json:"free,omitempty"`
 }
 
 // ListRuntimesResponse is the body of GET /v1/runtimes.

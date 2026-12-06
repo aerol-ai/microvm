@@ -2266,7 +2266,9 @@ class MicroVMClientTest {
             + "\"limits\":{\"max_checkpoint_memory_mb\":1024},\"available\":false,\"future_field\":\"ignored\"},"
             + "{\"name\":\"firecracker-nitro\",\"isolation\":\"hardware-vm\",\"backend\":\"nitro\","
             + "\"features\":{\"snapshots\":false,\"pause\":false,\"moves\":\"none\",\"warm_pool\":\"parked\",\"confidential\":false},"
-            + "\"limits\":{\"min_memory_mb\":256},\"available\":true}"
+            + "\"limits\":{\"min_memory_mb\":256},\"available\":true,"
+            + "\"free\":[{\"pool\":\"nitro\",\"nodes\":2,\"cpu\":6.5,\"memory_mb\":8192,\"nitro_vcpus\":0,\"nitro_memory_mb\":4096},"
+            + "{\"nodes\":1,\"cpu\":1,\"memory_mb\":512}]}"
             + "]}";
         HttpServer server = startServer(exchange -> {
             requests.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().getRawPath()
@@ -2311,6 +2313,16 @@ class MicroVMClientTest {
             assertEquals("parked", nitro.features.warmPool);
             assertEquals(Integer.valueOf(256), nitro.limits.minMemoryMb);
             assertNull(nitro.limits.maxCheckpointMemoryMb);
+            assertEquals(2, nitro.free.size());
+            assertEquals("nitro", nitro.free.get(0).pool);
+            assertEquals(2, nitro.free.get(0).nodes);
+            assertEquals(6.5, nitro.free.get(0).cpu, 0.0);
+            assertEquals(8192L, nitro.free.get(0).memoryMb);
+            assertEquals(Integer.valueOf(0), nitro.free.get(0).nitroVcpus);
+            assertEquals(Long.valueOf(4096), nitro.free.get(0).nitroMemoryMb);
+            assertNull(nitro.free.get(1).pool);
+            assertNull(nitro.free.get(1).nitroVcpus);
+            assertNull(wasm.free);
         } finally {
             server.stop(0);
         }

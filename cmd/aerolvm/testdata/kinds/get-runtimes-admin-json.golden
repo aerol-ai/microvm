@@ -1,0 +1,30 @@
+exit 0
+--- stdout
+{
+  "name": "firecracker-nitro",
+  "isolation": "hardware-vm",
+  "backend": "nitro",
+  "features": {
+    "snapshots": false,
+    "pause": false,
+    "moves": "none",
+    "warm_pool": "parked",
+    "confidential": false
+  },
+  "limits": {
+    "min_memory_mb": 256
+  },
+  "available": true,
+  "nodes": 2,
+  "free": [
+    {
+      "pool": "nitro",
+      "nodes": 2,
+      "cpu": 6,
+      "memory_mb": 8192,
+      "nitro_vcpus": 15,
+      "nitro_memory_mb": 4096
+    }
+  ]
+}
+--- stderr

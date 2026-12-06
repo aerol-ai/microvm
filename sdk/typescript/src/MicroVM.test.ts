@@ -762,6 +762,7 @@ test("MicroVM.runtimes.list reads GET /v1/runtimes and maps every field", async 
         features: { snapshots: true, pause: false, moves: "none", warm_pool: "parked", confidential: false },
         available: true,
         nodes: 2,
+        free: [{ pool: "general", nodes: 2, cpu: 12.5, memory_mb: 24576 }],
       },
       {
         name: "firecracker",
@@ -787,6 +788,7 @@ test("MicroVM.runtimes.list reads GET /v1/runtimes and maps every field", async 
         limits: { min_memory_mb: 256 },
         available: true,
         nodes: 3,
+        free: [{ pool: "nitro", nodes: 3, cpu: 6, memory_mb: 8192, nitro_vcpus: 0, nitro_memory_mb: 4096 }, { nodes: 1, cpu: 1, memory_mb: 512 }],
       },
     ],
   };
@@ -804,6 +806,7 @@ test("MicroVM.runtimes.list reads GET /v1/runtimes and maps every field", async 
       features: { snapshots: true, pause: false, moves: "none", warmPool: "parked", confidential: false },
       available: true,
       nodes: 2,
+      free: [{ pool: "general", nodes: 2, cpu: 12.5, memoryMB: 24576 }],
     },
     {
       name: "firecracker",
@@ -829,6 +832,7 @@ test("MicroVM.runtimes.list reads GET /v1/runtimes and maps every field", async 
       limits: { minMemoryMB: 256 },
       available: true,
       nodes: 3,
+      free: [{ pool: "nitro", nodes: 3, cpu: 6, memoryMB: 8192, nitroVcpus: 0, nitroMemoryMB: 4096 }, { nodes: 1, cpu: 1, memoryMB: 512 }],
     },
   ]);
   assert.deepEqual(
@@ -862,6 +866,7 @@ test("MicroVM.runtimes.list leaves out what a tenant is not sent", async () => {
   assert.equal("nodes" in gvisor, false);
   assert.equal("backend" in gvisor, false);
   assert.equal("limits" in gvisor, false);
+  assert.equal("free" in gvisor, false);
   assert.equal(gvisor.available, true);
   assert.equal(gvisor.features.warmPool, "parked");
 });

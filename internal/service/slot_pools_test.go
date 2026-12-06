@@ -30,9 +30,13 @@ type nitroPoolRuntime struct {
 	noContainerRuntime
 	pool capacity.SlotPool
 	ok   bool
+	// memFree and memOK are its free Nitro pool memory (NitroMemoryFree).
+	memFree int
+	memOK   bool
 }
 
 func (r nitroPoolRuntime) NitroSlotPool() (capacity.SlotPool, bool) { return r.pool, r.ok }
+func (r nitroPoolRuntime) NitroMemoryFree() (int, bool)             { return r.memFree, r.memOK }
 
 func newSlotPoolService(t *testing.T, cfg config.Config) (*Service, *store.Store) {
 	t.Helper()

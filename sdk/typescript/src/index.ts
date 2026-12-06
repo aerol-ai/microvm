@@ -28,6 +28,7 @@ export type {
   CreateSandboxTokenOptions,
   RevokeSandboxTokensResult,
   RuntimeFeatures,
+  RuntimeFree,
   RuntimeInfo,
   RuntimeLimits,
   SandboxToken,
