@@ -1,0 +1,1025 @@
+#!/usr/bin/env bash
+# m2-eks.sh: the live proof for M2 on EKS (plans/security-gaps-m1-m4.md §4):
+# Firecracker VMs in AerolVM worker pods on ordinary EKS machines, with
+# KVM on nested virtualization (M2 (a)), through Nitro (M2 (b)), and Nitro
+# confidential mode with the customer's KMS keys (M3).
+#
+#   m2-eks.sh <name> estimate [kvm|nitro|confidential|all ...]
+#   m2-eks.sh <name> kvm|nitro|confidential|all [more phases]
+#                                   # those phases' steps in order, then down
+#   m2-eks.sh <name> <step> [step...]
+#   DRY_RUN=1 m2-eks.sh <name> all  # the plan, the cost and every AWS,
+#                                   # kubectl and Helm call; calls none
+#
+# It spends real AWS money (README.md beside it): the owner says yes first.
+#
+# The phases, each separable (README.md has the scenario matrix):
+#   kvm           M2 (a): a Karpenter pool of m8i machines with nested
+#                 virtualization; the chart with a firecracker-kvm pool
+#   nitro         M2 (b): a Karpenter pool of m7i machines with Nitro
+#                 Enclaves and the memory pool; a firecracker-nitro pool
+#   confidential  M3: the Nitro pool in confidential mode, with the run's
+#                 KMS keys (made at kms-up, scheduled for deletion at
+#                 kms-down and again at down)
+# Steps (cost.py --list-steps is the one list): up build base, then each
+# phase's, then final down. A phase run (or `all`) tears itself down
+# whatever stops it, unless M2E_KEEP=1.
+#
+# Run it from a checkout of the commit under test. cluster.sh and its
+# Terraform state (integration-tests/k8s/.state/<name>/) are this
+# checkout's; the chart, `aerolvm k8s verify` and the images come from the
+# commit AEROL_BUILD_REF names (default HEAD), never from the working tree.
+# The images are built inside the cluster from that commit's source (about
+# 12 MB to S3); the Nitro guest files (M2E_GUEST_DIR) go to S3 too. Nothing
+# goes to a machine any other way.
+#
+# One cluster (us-east-1, EKS 1.36, two zones, cluster.sh up --karpenter):
+# two system machines (a managed node group) and Karpenter 1.15.1, which
+# makes the worker machines from the run's EC2NodeClass and NodePool, one
+# pool at a time (nodes-kvm.yaml, nodes-nitro.yaml). EKS Auto Mode cannot
+# do this: its NodeClass has no nested virtualization or enclave field and
+# takes no user data (README.md, "Node setup").
+#
+# Core steps (up, build, base, *-nodes, *-install, kvm-off, nitro-off,
+# kms-up, conf-install, conf-off) are what the rest needs: one that fails
+# ends the run. The others are checks: a failure is a FAIL line in
+# .state/<name>/m2.txt, its diagnostics are saved, and the run goes on.
+#
+# Exit codes: 0 no FAIL; 2 refused (a bad setting, the gate, guest files
+# that are not the commit's, an AWS CLI too old for the leak check); 3 the
+# estimate passed M2E_CEILING; 5 stopped (the cost limit, or a core step),
+# torn down; 6 down found something of the run left, could not check, or a
+# spend past the limit; 7 a check FAILed; 129, 130, 143 a hangup, Ctrl-C or
+# TERM. A run with both 6 and 7 exits 6.
+#
+# Cost guards (as the M4 kit's): up refuses when cost.py's worst case
+# passes M2E_CEILING. After every step the spend so far and its projection
+# go to .state/<name>/cost.log; a projection past the stop (M2E_COST_LIMIT,
+# by default 1.15 times the planned cost with margin) stops the run and
+# tears it down. The cluster carries aerol:ttl, and AWS's own teardown timer
+# (cluster.sh up --teardown) ends Karpenter's machines and the node groups
+# at the TTL and deletes the cluster after. Every Karpenter machine carries
+# the run's tags. down tears down by name (cluster.sh down <name>: the
+# NodePools and EC2NodeClasses first), schedules the KMS keys' deletion if
+# kms-down did not, then the leak checks: ../m1/leak-check.sh by tag and by
+# each machine, volume and network interface ID the run recorded, and
+# ../m2/leak-check.sh for the KMS pieces (a key pending deletion is
+# expected). Every line that goes to a log is masked (12-digit numbers).
+#
+# Settings: DRY_RUN (0|1), AEROL_BUILD_REF (HEAD), M2E_SCOPE (all|must),
+# M2E_CEILING (12), M2E_COST_LIMIT (0: from the plan), M2E_TTL_HOURS (0:
+# from the plan), M2E_KEEP (0|1), M2E_TEARDOWN_ON_EXIT (0|1), HELM (a Helm
+# 3.8+), M2E_WORKERS (3), M2E_SYSTEM (2), M2E_SYSTEM_TYPE (m7i.xlarge),
+# M2E_KVM_TYPE (m8i.xlarge), M2E_NITRO_TYPE (m7i.xlarge), M2E_KVM_MEM_GIB and
+# M2E_NITRO_MEM_GIB (the machine memory the chart is told: 4 GiB a vCPU, for
+# Nitro less the pool and 1 GiB: pool_mem_gib), M2E_NITRO_POOL
+# (by type: 6G@0 on an xlarge), M2E_DISK_GIB (60), M2E_GUEST_DIR (the Nitro
+# guest files: gh run download <run> -n dist-nitro-guest-kernel -n
+# dist-nitro-guest-image -D <dir>), M2E_N1_COLD (20), M2E_N1_WARM (20),
+# M2E_N1_BURST (10), M2E_N1_EXEC (20), M2E_SPA_CYCLES (40),
+# M2E_SPA_IDLE (20), M2E_CAP_TRIES (24), M2E_GW_PORT (21430), M2E_PRICE_<NAME>.
+set -euo pipefail
+[[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m2-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
+# ME: this file's folder (the checkout's m2-eks/, or .state/<name>/ for the
+# copy on_exit runs); HERE: the kit's folder (M2E_KIT_DIR for that copy).
+ME="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="${M2E_KIT_DIR:-$ME}"
+K8S="$(cd "$HERE/.." && pwd)"
+REPO="$(cd "$K8S/../.." && pwd)"
+usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+name="${1:-}"; [[ -n "$name" ]] || usage
+shift
+[[ $# -gt 0 ]] || usage
+bad() { echo "m2-eks.sh: $*; nothing ran" >&2; exit 2; }
+case "${DRY_RUN:-0}" in
+  0|1) dry="${DRY_RUN:-0}" ;;
+  *) bad "DRY_RUN must be 0 or 1, not \"$DRY_RUN\"" ;;
+esac
+# cluster.sh's rule, and spb_kms_aws.py's (it names a bucket): no trailing -.
+[[ "$name" =~ ^[a-z][a-z0-9-]{1,29}[a-z0-9]$ ]] || bad "\"$name\" is not a run name (3-31 of a-z, 0-9 and -, a letter first)"
+
+# --- settings, checked before anything runs ------------------------------------
+scope="${M2E_SCOPE:-all}"
+nworkers="${M2E_WORKERS:-3}"
+nsystem="${M2E_SYSTEM:-2}"
+system_type="${M2E_SYSTEM_TYPE:-m7i.xlarge}"
+kvm_type="${M2E_KVM_TYPE:-m8i.xlarge}"
+nitro_type="${M2E_NITRO_TYPE:-m7i.xlarge}"
+disk="${M2E_DISK_GIB:-60}"
+[[ "$scope" == all || "$scope" == must ]] || bad "M2E_SCOPE is all or must"
+for v in M2E_WORKERS M2E_SYSTEM M2E_DISK_GIB M2E_KVM_MEM_GIB M2E_NITRO_MEM_GIB M2E_TTL_HOURS M2E_N1_COLD M2E_N1_WARM M2E_N1_BURST M2E_N1_EXEC \
+         M2E_SPA_CYCLES M2E_SPA_IDLE M2E_CAP_TRIES M2E_GW_PORT; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+$ ]] || bad "$v is a whole number"
+done
+(( nworkers >= 2 && nworkers <= 6 )) || bad "M2E_WORKERS is 2 to 6 (moves and failover need a second worker)"
+(( nsystem >= 1 && nsystem <= 3 )) || bad "M2E_SYSTEM is 1 to 3"
+[[ -z "${M2E_TTL_HOURS:-}" || "${M2E_TTL_HOURS}" -le 12 ]] || bad "M2E_TTL_HOURS is at most 12"
+for v in M2E_CEILING M2E_COST_LIMIT; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad "$v is a number"
+done
+for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT; do
+  case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
+done
+for t in "$system_type" "$kvm_type" "$nitro_type"; do
+  [[ "$t" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large$ ]] || bad "\"$t\" is not a machine type"
+done
+# The KVM type must have nested virtualization (AWS: M7i, C7i, R7i, M8i,
+# C8i, R8i and their kin; never flex here), the Nitro type Nitro Sandboxes
+# (no flex, no metal, nothing of size large: whole cores per VM).
+[[ "$kvm_type" =~ ^(m|c|r)(7i|8i)\. && "$kvm_type" != *flex* ]] || bad "M2E_KVM_TYPE $kvm_type has no nested virtualization (m7i, c7i, r7i, m8i, c8i or r8i)"
+[[ "$nitro_type" != *flex* && "$nitro_type" != *metal* && "$nitro_type" != *.large ]] || bad "M2E_NITRO_TYPE $nitro_type cannot run Nitro Sandboxes (no flex, metal or .large)"
+# cpus_of <type>: its vCPUs (the sizes these runs use).
+cpus_of() { case "${1#*.}" in xlarge) echo 4 ;; 2xlarge) echo 8 ;; 4xlarge) echo 16 ;; *) echo 0 ;; esac; }
+for t in "$kvm_type" "$nitro_type"; do [[ "$(cpus_of "$t")" != 0 ]] || bad "$t: use an xlarge, 2xlarge or 4xlarge"; done
+# The Nitro memory pool: room for the most Nitro VMs a machine may run, as
+# the one-click stack's map has it (aerolvm-eks.yaml NitroPool).
+case "${nitro_type#*.}" in xlarge) dpool=6G@0 ;; 2xlarge) dpool=11G@0 ;; *) dpool=22G@0 ;; esac
+nitro_pool="${M2E_NITRO_POOL:-$dpool}"
+[[ "$nitro_pool" =~ ^[0-9]+G@0$ ]] || bad "M2E_NITRO_POOL is <size>G@0"
+
+# --- phases and steps ---------------------------------------------------------
+COST=(python3 -I "$HERE/cost.py" --scope "$scope" --workers "$nworkers" --system "$nsystem"
+      --system-type "$system_type" --kvm-type "$kvm_type" --nitro-type "$nitro_type")
+is_phase() { [[ "$1" == kvm || "$1" == nitro || "$1" == confidential || "$1" == all ]]; }
+sd="$K8S/.state/$name"
+phases=""
+run_all=0
+add_phase() { case ",$phases," in *",$1,"*) ;; *) phases="${phases:+$phases,}$1" ;; esac; }
+# want_phases <args...>: the phases named (all is the three).
+want_phases() {
+  local a
+  for a in "$@"; do
+    is_phase "$a" || bad "unknown phase $a (kvm, nitro, confidential or all)"
+    if [[ "$a" == all ]]; then add_phase kvm; add_phase nitro; add_phase confidential; else add_phase "$a"; fi
+  done
+}
+# phases_of_steps <steps...>: the phases a hand-picked list of steps belongs
+# to; a run with only core steps takes the phases its plan recorded.
+phases_of_steps() {
+  local s
+  for s in "$@"; do
+    case "$s" in
+      kvm-*) add_phase kvm ;;
+      nitro-*) add_phase nitro ;;
+      kms-*|conf-*) add_phase confidential ;;
+    esac
+  done
+  if [[ -z "$phases" ]]; then
+    phases="$(cat "$sd/phases" 2>/dev/null || echo kvm,nitro,confidential)"
+    [[ "$phases" =~ ^(kvm|nitro|confidential)(,(kvm|nitro|confidential))*$ ]] || phases=kvm,nitro,confidential
+  fi
+  return 0
+}
+steps=()
+if [[ "$1" == estimate ]]; then
+  shift
+  if [[ $# -gt 0 ]]; then want_phases "$@"; else want_phases all; fi
+  steps=(estimate)
+elif is_phase "$1"; then
+  want_phases "$@"
+  run_all=1
+  mapfile -t steps < <("${COST[@]}" --phases "$phases" --list-steps)
+  [[ "${#steps[@]}" -gt 3 ]] || bad "cost.py gave no steps"
+else
+  steps=("$@")
+  phases_of_steps "$@"
+  mapfile -t known < <("${COST[@]}" --phases kvm,nitro,confidential --list-steps)
+  for s in "${steps[@]}"; do
+    case " ${known[*]} teardown " in *" $s "*) ;; *) bad "unknown step $s" ;; esac
+  done
+fi
+has() { case ",$phases," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+# The guest files: the Nitro phases boot AerolVM's own guest kernel, and
+# confidential mode its measured guest. Checked before anything is made.
+guest="${M2E_GUEST_DIR:-}"
+needs_guest=0
+for s in "${steps[@]}"; do
+  case "$s" in build|kms-up) if has nitro || has confidential; then needs_guest=1; fi ;; esac
+done
+if [[ "$needs_guest" == 1 && -z "$guest" && "$dry" != 1 ]]; then
+  bad "the nitro and confidential phases boot AerolVM's guest files: set M2E_GUEST_DIR (README.md, \"How to run it\")"
+fi
+
+mkdir -p "$sd/evidence"
+# Owner only: the folder holds the kubeconfig, the admin token, the
+# Terraform state, kms.env (two bearer links) and build-job.yaml (presigned
+# links with a session token).
+chmod 700 "$sd"
+# keep_copy: this script, proof.sh and m1-lib.sh copied into $sd, which
+# on_exit's teardown runs: a branch switched in the checkout while the run
+# goes on must not change what tears it down. Each copy is a new file moved
+# into place (a teardown still reading the old one keeps it).
+keep_copy() {
+  SELF="$sd/$(basename "${BASH_SOURCE[0]}")"
+  [[ "$ME" != "$sd" ]] || return 0
+  local f
+  for f in "${BASH_SOURCE[0]}" "$HERE/proof.sh" "$K8S/m1/m1-lib.sh"; do
+    cp "$f" "$sd/$(basename "$f").new.$$"
+    mv -f "$sd/$(basename "$f").new.$$" "$sd/$(basename "$f")"
+  done
+}
+keep_copy
+lib="$K8S/m1/m1-lib.sh"; proof="$HERE/proof.sh"
+[[ "$ME" != "$sd" ]] || { lib="$sd/m1-lib.sh"; proof="$sd/proof.sh"; }
+sha="$(git -C "$REPO" rev-parse "${AEROL_BUILD_REF:-HEAD}^{commit}")"
+T1=v0.0.0-m2eks.1
+M1LIB_KIT="m2"
+M1LIB_GW_PORT="${M2E_GW_PORT:-21430}"
+# shellcheck source=../m1/m1-lib.sh
+source "$lib"
+# shellcheck source=proof.sh
+source "$proof"
+# say and result as m1-lib.sh's, with every line masked as it is written:
+# a detail can quote an image in the run's ECR or an ARN, both of which
+# start with or hold the account ID.
+say() { echo "$(date -u +%H:%M:%S) $*" | masked | tee -a "$sd/m2.log" >&2; }
+result() {
+  if [[ "$dry" == 1 ]]; then echo "dry-run: (a result line for $2; no verdict in a dry run)" >&2; return 0; fi
+  echo "$1 $2 $3" | masked | tee -a "$sd/m2.txt" "$sd/m2.log"
+}
+# diag: m1-lib.sh's, then its files masked in place (it copies pod logs).
+eval "m1lib_$(declare -f diag)"
+diag() { m1lib_diag "$@"; mask_tree "$sd/evidence"; }
+made_here=0
+CERT_MANAGER_VERSION=v1.21.3
+CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
+REGION=us-east-1
+
+chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tree)/charts/aerolvm"; }
+ttl_hours() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ttl_hours"])' "$sd/estimate.json"; }
+plan() {
+  echo "PLAN m2 run $name: phases $phases, scope $scope; steps ${steps[*]}"
+  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator)${guest:+; Nitro guest files from $guest}"
+  echo "PLAN machines: system $nsystem x $system_type; Karpenter pools of $nworkers: kvm $kvm_type (nested virtualization), nitro $nitro_type (Nitro Enclaves, pool $nitro_pool); one pool at a time"
+  echo "PLAN guards: refuse past \$${M2E_CEILING:-12} worst case; stop and tear down past the stop; AWS's timer at the TTL;" \
+    "KMS keys scheduled for deletion at kms-down and at down; leak checks after down (by tag, by ID, KMS)"
+}
+
+# --- estimate and up ---------------------------------------------------------------
+step_estimate() {
+  local rc=0
+  "${COST[@]}" --phases "$phases" --ceiling "${M2E_CEILING:-12}" --ttl-hours "${M2E_TTL_HOURS:-0}" \
+    ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --json "$sd/estimate.json" > "$sd/estimate.txt" || rc=$?
+  cat "$sd/estimate.txt"
+  return "$rc"
+}
+step_up() {
+  step_estimate
+  # From here this process makes the cluster, so on_exit may tear it down;
+  # never before (a refused estimate must not take down an older cluster
+  # of the same name).
+  made_here=1
+  echo "$phases" > "$sd/phases"
+  [[ "$dry" == 1 ]] || date +%s > "$sd/cost-start"
+  local zt="$nitro_type"
+  has kvm && zt="$kvm_type"
+  # --type: the zones are two that offer it. --workers 0: every worker
+  # machine is Karpenter's. --karpenter: its IAM in Terraform, its chart once
+  # up (cluster.sh pins 1.15.1).
+  x "$K8S/cluster.sh" up "$name" --karpenter --workers 0 --system "$nsystem" --system-type "$system_type" \
+    --type "$zt" --zones 2 --ttl "$(ttl_hours)h" --ebs-csi --network-policy \
+    --ecr aerolvm,aerolvm-runtime,aerolvm-operator --teardown
+}
+
+# --- build ------------------------------------------------------------------------
+# guest_check: the guest files in M2E_GUEST_DIR are the ones this commit
+# pins (its own packaging/guest-*/build.sh --verify), before anything is
+# paid for. Sets guest_k and guest_i. As the M2 kit's m2_guest_check.
+guest_k=""; guest_i=""
+guest_check() {
+  [[ -n "$guest" ]] || return 0
+  local recipe="$sd/guest-recipe"
+  guest_k="$guest/dist-nitro-guest-kernel"; guest_i="$guest/dist-nitro-guest-image"
+  [[ -d "$guest_k" ]] || guest_k="$guest"
+  [[ -d "$guest_i" ]] || guest_i="$guest"
+  mkdir -p "$recipe"
+  git -C "$REPO" archive "$sha" packaging/guest-kernel packaging/guest-initrd | tar -x -C "$recipe"
+  if ! { bash "$recipe/packaging/guest-kernel/build.sh" --verify "$guest_k" &&
+    bash "$recipe/packaging/guest-initrd/build.sh" --verify "$guest_i"; } > "$sd/guest-verify.txt" 2>&1; then
+    cat "$sd/guest-verify.txt" >&2
+    echo "m2-eks.sh: the guest files in $guest are not the ones commit ${sha:0:12} pins (above); nothing was started" >&2
+    exit 2
+  fi
+}
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+bucket_name() {
+  if [[ "$dry" == 1 ]]; then echo aerol-itest-artifacts-111122223333
+  else echo "aerol-itest-artifacts-$(aws sts get-caller-identity --query Account --output text)"; fi
+}
+step_build() {
+  gate
+  local region reg bucket key url pass st="" src="$sd/src.tgz" ssum gurl=none gsum=none
+  region="$(tfout region)"; reg="$(tfout ecr_registry)"; bucket="$(bucket_name)"
+  git -C "$REPO" archive --format=tar.gz -o "$src" "$sha"
+  ssum="$(sha256_of "$src")"
+  key="k8s-m2e/$sha.tar.gz"
+  x aws s3 cp --only-show-errors --region "$REGION" "$src" "s3://$bucket/$key"
+  if [[ "$dry" == 1 ]]; then url="https://$bucket.s3.amazonaws.com/$key?X-Amz-Signature=dry&X-Amz-Expires=21600"; pass=dry
+  else url="$(aws s3 presign "s3://$bucket/$key" --expires-in 21600 --region "$REGION")"; pass="$(aws ecr get-login-password --region "$region")"; fi
+  # The guest files, laid out as the image build wants them; this run's
+  # only (deleted at down).
+  if has nitro || has confidential; then
+    if [[ -n "$guest" ]]; then
+      local gs="$sd/guest-stage"
+      mkdir -p "$gs/nitro-guest-kernel" "$gs/nitro-guest-image"
+      cp "$guest_k/nitro-guest-kernel_x86_64.bzImage" "$gs/nitro-guest-kernel/bzImage"
+      cp "$guest_k/nitro-guest-kernel_x86_64.config" "$gs/nitro-guest-kernel/bzImage.config"
+      cp "$guest_i/nitro-guest_x86_64.eif" "$gs/nitro-guest-image/nitro-guest.eif"
+      tar -czf "$sd/guest.tgz" -C "$gs" nitro-guest-kernel nitro-guest-image
+      gsum="$(sha256_of "$sd/guest.tgz")"
+      x aws s3 cp --only-show-errors --region "$REGION" "$sd/guest.tgz" "s3://$bucket/k8s-m2e/$name/guest.tgz"
+      if [[ "$dry" == 1 ]]; then gurl="https://$bucket.s3.amazonaws.com/k8s-m2e/$name/guest.tgz?X-Amz-Signature=dry"
+      else gurl="$(aws s3 presign "s3://$bucket/k8s-m2e/$name/guest.tgz" --expires-in 21600 --region "$REGION")"; fi
+    else
+      echo "dry-run: (no M2E_GUEST_DIR: the image has no Nitro guest files; a live run refuses)" >&2
+    fi
+  fi
+  say "build: $sha as $T1; source${guest:+ and guest files} in the run's artifact bucket"
+  k create namespace aerolvm-build --dry-run=client -o yaml | k apply -f - >/dev/null
+  printf '%s' "$pass" | ecr_secret "${reg%%/*}" | k apply -f - >/dev/null
+  ( umask 077
+    rm -f "$sd/build-job.yaml"
+    sed -e "s|@@SOURCE_URL@@|${url//&/\\&}|" -e "s|@@SOURCE_SHA@@|$ssum|" -e "s|@@GUEST_URL@@|${gurl//&/\\&}|" \
+      -e "s|@@GUEST_SHA@@|$gsum|" -e "s|@@REGISTRY@@|$reg|g" -e "s|@@SHA@@|$sha|g" \
+      -e "s|@@SHORT@@|${sha:0:8}|g" -e "s|@@T1@@|$T1|g" "$HERE/build-job.yaml" > "$sd/build-job.yaml" )
+  k apply -f - < "$sd/build-job.yaml" >/dev/null
+  if [[ "$dry" == 1 ]]; then echo "dry-run: (wait up to 45 min for job/images-${sha:0:8})" >&2; return 0; fi
+  for _ in $(seq 1 180); do
+    st="$(kr -n aerolvm-build get "job/images-${sha:0:8}" -o jsonpath='{.status.succeeded}/{.status.failed}')"
+    [[ "$st" == 1/* || "$st" == */1 ]] && break
+    sleep 15
+  done
+  kr -n aerolvm-build logs "job/images-${sha:0:8}" --all-containers --tail=-1 2>&1 | masked > "$sd/build.log" || true
+  if [[ "$st" != 1/* ]] || ! grep -q 'images: done' "$sd/build.log"; then
+    say "build: FAILED ($st); last lines:"; tail -30 "$sd/build.log" >&2
+    return 1
+  fi
+  say "build: images pushed to the run's ECR"
+}
+# ecr_secret <registry host>: the ecr-push Secret for BuildKit, the ECR
+# password read from stdin (never on a command line, never printed).
+ecr_secret() {
+  python3 -I -c '
+import base64, json, sys
+host, pw = sys.argv[1], sys.stdin.read().strip()
+b64 = lambda x: base64.b64encode(x.encode()).decode()
+conf = json.dumps({"auths": {host: {"username": "AWS", "password": pw, "auth": b64("AWS:" + pw)}}})
+print(json.dumps({"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/dockerconfigjson",
+                  "metadata": {"name": "ecr-push", "namespace": "aerolvm-build"},
+                  "data": {".dockerconfigjson": b64(conf)}}))' "$1"
+}
+
+step_base() {
+  gate
+  local ttl
+  x curl -fsSL -o "$sd/cert-manager.yaml" "https://github.com/cert-manager/cert-manager/releases/download/$CERT_MANAGER_VERSION/cert-manager.yaml"
+  [[ "$dry" == 1 ]] || echo "$CERT_MANAGER_SHA256  $sd/cert-manager.yaml" | shasum -a 256 -c - >/dev/null
+  k apply -f "$sd/cert-manager.yaml" >/dev/null
+  k -n cert-manager wait --for=condition=Available deployment --all --timeout=10m >/dev/null
+  ttl="$(jq -r .ttl "$sd/run.tfvars.json" 2>/dev/null || echo dry-ttl)"
+  # The servers' volumes carry the run's tags (cluster.sh down and reap.sh
+  # find any a run leaves).
+  k apply -f - >/dev/null <<YAML
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: { name: gp3 }
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  tagSpecification_1: "aerol:purpose=m2-eks"
+  tagSpecification_2: "aerol:run=$name"
+  tagSpecification_3: "aerol:ttl=$ttl"
+YAML
+  say "base: cert-manager $CERT_MANAGER_VERSION, gp3 class with the run's tags"
+}
+
+# --- worker pools -------------------------------------------------------------------
+pool_label() { [[ "$1" == kvm ]] && echo firecracker-kvm || echo firecracker-nitro; }
+pool_type() { [[ "$1" == kvm ]] && echo "$kvm_type" || echo "$nitro_type"; }
+# pool_mem_gib <kvm|nitro>: the pool's machine memory as the chart is told
+# it (cluster.workerPools[].machine.memoryGiB), which sizes the worker pod
+# (x 0.92 less 1 GiB, Guaranteed): M2E_KVM_MEM_GIB or M2E_NITRO_MEM_GIB.
+# KVM: 4 GiB per vCPU (an m-family xlarge: 16). Nitro: the same less the
+# memory pool and 1 GiB more (an xlarge with 6G@0: 9). Why: the pool is
+# set aside at boot, so a Nitro machine reports about 9 GiB allocatable,
+# and a worker pod sized for 16 would never be scheduled. The one-click
+# stack still sizes it for 16; nitro-nodes writes whether that would fit
+# (nitro-node-room-stack).
+pool_mem_gib() {
+  local v
+  v="M2E_$(tr a-z A-Z <<<"$1")_MEM_GIB"
+  if [[ -n "${!v:-}" ]]; then echo "${!v}"; return 0; fi
+  if [[ "$1" == nitro ]]; then echo $(( $(cpus_of "$nitro_type") * 4 - ${nitro_pool%%G@*} - 1 ))
+  else echo $(( $(cpus_of "$kvm_type") * 4 )); fi
+}
+# mib_of <quantity>: a Kubernetes memory quantity (Ki, Mi, Gi) in MiB.
+mib_of() {
+  case "$1" in
+    *Ki) echo $(( ${1%Ki} / 1024 )) ;;
+    *Mi) echo "${1%Mi}" ;;
+    *Gi) echo $(( ${1%Gi} * 1024 )) ;;
+    *[0-9]) echo $(( $1 / 1048576 )) ;;
+    *) echo 0 ;;
+  esac
+}
+# pool_machine_ready <label>: a Ready node of the pool whose EC2 instance
+# carries aerol:run=<name> (the teardown Lambda, reap.sh and the leak check
+# find machines by it). Why a try fails goes to stderr (wait_until keeps it).
+pool_machine_ready() {
+  local ids id t
+  ids="$(kr get nodes -l "aerolvm.io/pool=$1" -o json | ready_instance_ids)" || return 1
+  for id in $ids; do
+    t="$(aws ec2 describe-instances --region "$REGION" --instance-ids "$id" \
+      --query 'Reservations[].Instances[].Tags[?Key==`aerol:run`].Value' --output text)"
+    [[ "$t" == "$name" ]] && return 0
+    echo "instance $id has aerol:run=${t:-none}, not $name" >&2
+  done
+  return 1
+}
+no_pool_nodes() { [[ -z "$(kr get nodes -l "aerolvm.io/pool=$1" -o name 2>/dev/null)" ]]; }
+# pool_nodes <kvm|nitro>: the run's EC2NodeClass and NodePool for the pool,
+# one machine Ready and tagged, and its device there.
+pool_nodes() {
+  gate
+  local p="$1" label type ttl zones out="$sd/nodes-$1.yaml" chk ud
+  label="$(pool_label "$p")"; type="$(pool_type "$p")"
+  # A machine cannot have nested virtualization and Nitro Enclaves at once,
+  # and the cost assumes one pool at a time: the KVM pool must be gone.
+  if [[ "$p" == nitro ]] && ! { [[ "$dry" == 1 ]] || no_pool_nodes firecracker-kvm; }; then
+    say "nitro-nodes: machines of the KVM pool are still there (kvm-off did not finish)"
+    return 1
+  fi
+  ttl="$(jq -r .ttl "$sd/run.tfvars.json" 2>/dev/null || echo dry-ttl)"
+  zones="$(tfout zones | jq -r 'join(", ")')"
+  sed -e "s|@@NODE_ROLE@@|$(tfout node_role_name)|" -e "s|@@CLUSTER_SG@@|$(tfout cluster_security_group_id)|" \
+    -e "s|@@DISK_GIB@@|$disk|" -e "s|@@TTL@@|$ttl|g" -e "s|@@NAME@@|$name|g" -e "s|@@TYPE@@|$type|" \
+    -e "s|@@ZONES@@|$zones|" -e "s|@@MAX_CPU@@|$(( nworkers * $(cpus_of "$type") ))|" "$HERE/nodes-$p.yaml" > "$out"
+  if [[ "$p" == nitro ]]; then
+    # The stack's own first-boot script, with this pool's size, indented
+    # into the user data.
+    ud="$(sed -e "s/__AEROLVM_NITRO_MEMPOOL__/$nitro_pool/" "$REPO/packaging/eks/nitro-node.sh" | sed -e '/./s/^/    /')"
+    UD="$ud" awk '$0 == "@@USERDATA@@" {print ENVIRON["UD"]; next} {print}' "$out" > "$out.new"
+    mv -f "$out.new" "$out"
+  fi
+  k apply -f - < "$out" >/dev/null
+  k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: { name: m2e-first-$p, namespace: default }
+spec:
+  nodeSelector: { aerolvm.io/pool: $label }
+  tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+  containers:
+    - name: wait
+      image: $ALPINE
+      command: [sleep, "3600"]
+      resources: { requests: { cpu: 100m, memory: 64Mi } }
+YAML
+  # A Nitro machine reboots once at first boot (the memory pool).
+  local up=0
+  wait_until 900 "a machine of the $label pool Ready, tagged aerol:run=$name" pool_machine_ready "$label" && up=1
+  k -n default delete pod "m2e-first-$p" --ignore-not-found --wait=false >/dev/null || true
+  if [[ "$up" != 1 ]]; then say "$p-nodes: no machine of the $label pool came up tagged with the run in 15 minutes"; return 1; fi
+  local m
+  m="dry-machine-1"
+  [[ "$dry" == 1 ]] || m="$(kr get nodes -l "aerolvm.io/pool=$label" -o jsonpath='{.items[0].metadata.name}')"
+  if [[ "$p" == kvm ]]; then
+    chk="$(node_sh "$m" 'echo "KVM=$(test -c /dev/kvm && echo yes || echo no) VMX=$(grep -c -w vmx /proc/cpuinfo) NE=$(test -e /dev/nitro_enclaves && echo yes || echo no) KERNEL=$(uname -r)"')"
+    echo "$chk" | ev "$sd/evidence/kvm-nodes.txt"
+    if [[ "$dry" == 1 ]] || [[ "$chk" == *KVM=yes* && "$chk" == *NE=no* && "$chk" != *VMX=0* ]]; then
+      result PASS kvm-node-setup "$type with nested virtualization: $chk"
+    else say "kvm-nodes: the machine has no /dev/kvm: $chk"; result FAIL kvm-node-setup "$chk"; return 1; fi
+  else
+    chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r)"')"
+    echo "$chk" | ev "$sd/evidence/nitro-nodes.txt"
+    if [[ "$dry" == 1 ]] || [[ "$chk" == *NE=yes* && "$chk" == *"POOL=nitro_enclaves.mempool=$nitro_pool"* ]]; then
+      result PASS nitro-node-setup "$type with Nitro Enclaves and the pool: $chk"
+    else say "nitro-nodes: the machine has no Nitro device or pool: $chk"; result FAIL nitro-node-setup "$chk"; return 1; fi
+  fi
+  # Room for the worker pod before the chart asks for it: the operator
+  # sizes it from the pool's machine (memory x 0.92 less 1 GiB, Guaranteed).
+  # On a Nitro machine the memory pool is set aside at boot; if the machine
+  # reports less allocatable memory than that, every worker pod would wait
+  # unscheduled, so the run stops here, early and cheap.
+  local need have stack
+  need=$(( $(pool_mem_gib "$p") * 943 - 1024 ))
+  if [[ "$dry" != 1 ]]; then
+    have="$(mib_of "$(kr get node "$m" -o jsonpath='{.status.allocatable.memory}')")"
+    if [[ "$p" == nitro ]]; then
+      # Evidence for the one-click stack, which sizes a Nitro worker for the
+      # whole machine (4 GiB per vCPU): would its worker pod fit here?
+      stack=$(( $(cpus_of "$type") * 4 * 943 - 1024 ))
+      result INFO nitro-node-room-stack "the one-click stack's worker pod ($(( $(cpus_of "$type") * 4 )) GiB machine) needs about $stack MiB; allocatable $have MiB: $( (( have >= stack )) && echo fits || echo "does not fit")"
+    fi
+    if (( have < need )); then
+      say "$p-nodes: the worker pod needs about $need MiB; the machine has $have MiB allocatable (set M2E_$(tr a-z A-Z <<<"$p")_MEM_GIB lower)"
+      result FAIL "$p-node-room" "worker pod about $need MiB, allocatable $have MiB"
+      return 1
+    fi
+    result PASS "$p-node-room" "allocatable $have MiB; the worker pod needs about $need MiB"
+  fi
+  say "$p-nodes: EC2NodeClass and NodePool m2e-$p ($type, at most $nworkers machines); a tagged machine Ready"
+}
+step_kvm_nodes() { pool_nodes kvm; }
+step_nitro_nodes() { pool_nodes nitro; }
+
+# --- install --------------------------------------------------------------------------
+cluster_ready() {
+  [[ "$(kr -n "$ns" get aerolcluster "$cname" -o jsonpath='{.status.phase}' 2>/dev/null)" == Ready ]] || return 1
+  local n=0 p
+  for p in $(worker_pods); do serving "$p" && n=$((n + 1)); done
+  [[ "$n" -ge "$nworkers" ]]
+}
+# kms_env <name>: a value of kms.env (spb_kms_aws.py up wrote it, 0600).
+kms_env() { sed -n "s/^$1=//p" "$sd/kms/kms.env" 2>/dev/null | head -1; }
+# install <kvm|nitro|confidential>: the chart with that phase's values.
+install() {
+  gate
+  local p="$1" zones files=() be
+  be="$p"; [[ "$p" == confidential ]] && be=nitro
+  zones="$(tfout zones | jq -r 'join(", ")')"
+  k create namespace "$ns" --dry-run=client -o yaml | k apply -f - >/dev/null
+  k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null
+  sed -e "s|@@REGISTRY@@|$(tfout ecr_registry)|" -e "s|@@TAG@@|$T1|g" -e "s|@@ZONES@@|$zones|" \
+    "$HERE/values.yaml" > "$sd/values.yaml"
+  sed -e "s|@@CPU@@|$(cpus_of "$(pool_type "$be")")|" -e "s|@@MEM_GIB@@|$(pool_mem_gib "$be")|" \
+    -e "s|@@WORKERS@@|$nworkers|g" -e "s|@@PARKED_IMAGE@@|$ALPINE|" "$HERE/values-$be.yaml" > "$sd/values-$be.yaml"
+  files=(-f "$sd/values.yaml" -f "$sd/values-$be.yaml")
+  if [[ "$p" == confidential ]]; then
+    ( umask 077
+      sed -e "s|@@ISSUER@@|$(kms_env ISSUER)|" -e "s|@@KEY_ARN@@|$(kms_env KEY_ARN)|" \
+        -e "s|@@ENV_KEY_ARN@@|$(kms_env ENV_KEY_ARN)|" -e "s|@@ENV_PUBLIC_KEY@@|$(kms_env ENV_PUBLIC_KEY)|" \
+        "$HERE/values-confidential.yaml" > "$sd/values-confidential.yaml" )
+    files+=(-f "$sd/values-confidential.yaml")
+  fi
+  hm upgrade --install "$release" "$(chart_dir)" -n "$ns" "${files[@]}" >/dev/null
+  if ! wait_until 1800 "the AerolCluster Ready and $nworkers workers Serving" cluster_ready; then diag "$p-install"; return 1; fi
+  say "install: chart $T1, $p; workers: $(worker_pods | tr '\n' ' ')"
+}
+step_kvm_install() { install kvm; }
+step_nitro_install() { install nitro; }
+step_conf_install() {
+  install confidential
+  publish_issuer
+}
+# publish_issuer: the cluster's two issuer documents (served by its
+# gateways) put where AWS STS reads them: the run's bucket, through
+# kms.env's presigned links, which are never printed. The first
+# confidential create waits for this (up's JWKS has no key).
+publish_issuer() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: (PUT the cluster's /.well-known/openid-configuration and jwks.json to kms.env's presigned links, then read them back from the issuer)" >&2; return 0; }
+  gw_keeper_start
+  gw_up || { say "conf-install: no port-forward to the API"; return 1; }
+  local doc put iss tmp ok=1
+  iss="$(kms_env ISSUER)"
+  tmp="$(mktemp "$sd/.issuer.XXXXXX")"
+  for doc in openid-configuration:PUT_DISCOVERY jwks.json:PUT_JWKS; do
+    put="$(kms_env "${doc#*:}")"
+    if curl -fsS -m 30 -o "$tmp" "http://127.0.0.1:$gw_lport/.well-known/${doc%%:*}" &&
+       curl -fsS -m 30 -o /dev/null -X PUT -H 'Content-Type: application/json' --data-binary "@$tmp" "$put" &&
+       curl -fsS -m 30 "$iss/.well-known/${doc%%:*}" | cmp -s - "$tmp"; then :; else ok=0; fi
+  done
+  rm -f "$tmp"
+  if [[ "$ok" == 1 ]]; then say "conf-install: the cluster's issuer documents are public at the run's issuer"
+  else say "conf-install: the issuer documents did not publish"; return 1; fi
+}
+
+# chart_off: the chart, its volumes and the worker namespace (the chart
+# keeps it on an uninstall, and its pods would hold their machines). The
+# admin token goes with the chart: the next install makes a new one.
+chart_off() {
+  gate
+  gw_keeper_stop
+  hm uninstall "$release" -n "$ns" --wait --timeout 10m >/dev/null || true
+  k -n "$ns" delete pvc --all --wait=true --timeout=5m >/dev/null || true
+  k delete namespace "$workers" m2e-bench aerolvm-spa --ignore-not-found --wait=true --timeout=10m >/dev/null
+  rm -f "$sd/admin-token" "$sd/admin-auth-header"
+}
+step_kvm_off() {
+  chart_off
+  # The KVM pool goes, and its machines with it, before any Nitro machine.
+  k delete nodepools.karpenter.sh m2e-kvm --ignore-not-found --wait=true --timeout=15m >/dev/null
+  k delete ec2nodeclasses.karpenter.k8s.aws m2e-kvm --ignore-not-found --wait=true --timeout=10m >/dev/null
+  if ! wait_until 900 "no machine of the KVM pool left" no_pool_nodes firecracker-kvm; then return 1; fi
+  record_ids || true
+  say "kvm-off: the chart and the KVM pool are gone"
+}
+step_nitro_off() { chart_off; say "nitro-off: the chart is gone; the Nitro pool stays for the next phase or down"; }
+step_conf_off() { chart_off; say "conf-off: the chart is gone"; }
+
+# --- KMS (M3) ---------------------------------------------------------------------------
+# kms_pcrs: the measured guest's pcrs.json from M2E_GUEST_DIR; in a dry run
+# without it, one from the commit's own pins (packaging/guest-initrd/nitro.env).
+kms_pcrs() {
+  if [[ -n "$guest_i" ]]; then echo "$guest_i/nitro-guest_x86_64.pcrs.json"; return 0; fi
+  local f="$sd/dry-pcrs.json" pcr0
+  pcr0="$(git -C "$REPO" show "$sha:packaging/guest-initrd/nitro.env" | sed -n 's/^NITRO_GUEST_PCR0_X86_64=//p')"
+  printf '{"HashAlgorithm":"SHA384","PCR0":"%s"}\n' "$pcr0" > "$f"
+  echo "$f"
+}
+kms_aws() { # kms_aws <up|down> [args]: spb_kms_aws.py, masked, into the log
+  local d=() rc=0
+  [[ "$dry" == 1 ]] && d=(--dry-run)
+  python3 -I "$K8S/m2/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$name" --region "$REGION" --keys disk-env "${@:2}" 2>&1 |
+    masked | tee -a "$sd/kms.log" >&2 || rc=$?
+  return "$rc"
+}
+step_kms_up() {
+  gate
+  mkdir -p "$sd/kms"
+  chmod 700 "$sd/kms"
+  # Written first: down removes the pieces even if up stops half way.
+  [[ "$dry" == 1 ]] || : > "$sd/kms-made"
+  kms_aws up --pcrs "$(kms_pcrs)" --out "$sd/kms/kms.env"
+  say "kms-up: the run's issuer bucket, OIDC provider, role, disk key and env key (alias/aerol-itest-*-$name)"
+}
+step_kms_down() {
+  same_account
+  [[ "$dry" == 1 || -f "$sd/kms-made" ]] || return 0
+  if kms_aws down; then
+    [[ "$dry" == 1 ]] || : > "$sd/kms-done"
+    say "kms-down: the KMS pieces removed; both keys scheduled for deletion (AWS waits 7 days and charges nothing meanwhile)"
+  else
+    result FAIL kms-down "spb_kms_aws.py down failed; down tries again"
+    return 0
+  fi
+}
+
+# --- checks ---------------------------------------------------------------------------
+# verify_pool <phase> <VM runtime> <backend words>: aerolvm k8s verify,
+# probing from a VM too; its line for each pool's runtimes (T13-B); and the
+# workers' preflight: "offers:" names the VM runtime, and the device checks
+# are ok.
+verify_pool() {
+  local p="$1" rt="$2" want="$3" vf="$sd/evidence/verify-$1.txt" pf="$sd/evidence/$1-preflight.txt" w
+  M1LIB_PROBE_RUNTIMES="gvisor,$rt" verify "$p"
+  if [[ "$dry" == 1 ]] || grep -q "$(pool_label "${p/conf/nitro}").*$rt.*Firecracker on $want" "$vf"; then
+    result PASS "$p-runtimes-line" "$(grep -m1 -o "$(pool_label "${p/conf/nitro}") ([0-9]*): [^;]*" "$vf" 2>/dev/null)"
+  else result FAIL "$p-runtimes-line" "verify does not report the pool's runtimes as $rt on $want: $(grep -i -m1 'runtimes' "$vf" | masked | cut -c1-200)"; fi
+  : > "$pf"
+  for w in $(worker_pods); do
+    { echo "== $w"; kr -n "$workers" logs "$w" -c preflight 2>&1 | masked; } >> "$pf" || true
+  done
+  local checks="kvm.*ok|nested virt.*ok"
+  [[ "$rt" == firecracker-nitro ]] && checks="nitro enclaves.*ok|nitro memory pool.*ok|nitro kernel.*ok"
+  if [[ "$dry" == 1 ]] || { grep -q "^offers:.*$rt" "$pf" && ! grep -qE "^(nitro enclaves|nitro memory pool|nitro kernel|kvm|nested virt)[[:space:]]+(warn|fail)" "$pf" &&
+       [[ "$(grep -cE "^($checks)" "$pf")" -ge "$(grep -c '^== ' "$pf")" ]]; }; then
+    result PASS "$p-preflight" "every worker: $(grep -m1 '^offers:' "$pf" 2>/dev/null); $(grep -m1 -E "^(nested virt|nitro memory pool)" "$pf" 2>/dev/null | tr -s ' \t' ' ')"
+  else result FAIL "$p-preflight" "$(grep -E '^(offers|not offered|nested virt|kvm|nitro)' "$pf" | head -6 | tr -s ' \t' ' ' | tr '\n' ';')"; fi
+}
+step_kvm_verify() { gate; verify_pool kvm firecracker kvm; }
+step_nitro_verify() { gate; verify_pool nitro firecracker-nitro nitro; }
+step_conf_verify() {
+  gate
+  verify_pool conf firecracker-nitro "nitro, confidential"
+  conf_info
+  f_runtimes conf firecracker-nitro false false none parked true
+}
+
+# bench_up <runtime>: the N1 bench pod (Amazon Linux 2023: bash, curl), in
+# a namespace of its own, with vm-bench.sh and the admin token (a Secret).
+bench_up() {
+  [[ "$dry" != 1 ]] && kr -n m2e-bench get pod m2e-bench >/dev/null 2>&1 && return 0
+  k create namespace m2e-bench --dry-run=client -o yaml | k apply -f - >/dev/null
+  if [[ "$dry" == 1 ]]; then echo "dry-run: secret m2e-bench/bench-token from the admin token (never printed)" >&2
+  else kubectl --kubeconfig "$sd/kubeconfig" -n m2e-bench create secret generic bench-token --from-file=TOKEN="$(token_file)" \
+    --dry-run=client -o yaml | kubectl --kubeconfig "$sd/kubeconfig" apply -f - >/dev/null; fi
+  k -n m2e-bench create configmap bench --from-file=vm-bench.sh="$HERE/vm-bench.sh" --dry-run=client -o yaml | k apply -f - >/dev/null
+  k apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: { name: m2e-bench, namespace: m2e-bench }
+spec:
+  containers:
+    - name: bench
+      image: $DEBUG_IMAGE
+      command: [sleep, infinity]
+      env:
+        - { name: AV_URL, value: "http://aerolvm-gateway.$ns.svc:21212" }
+        - name: AV_TOKEN
+          valueFrom: { secretKeyRef: { name: bench-token, key: TOKEN } }
+        - { name: VM_RUNTIME, value: "$1" }
+        - { name: VM_IMAGE, value: "$ALPINE" }
+        - { name: VM_WARM_IMAGE, value: "$ALPINE" }
+        - { name: VM_COLD_MEM, value: "768" }
+        - { name: VM_WARM_MEM, value: "512" }
+      volumeMounts: [{ name: bench, mountPath: /bench }]
+      resources: { requests: { cpu: 500m, memory: 256Mi } }
+  volumes: [{ name: bench, configMap: { name: bench } }]
+YAML
+  k -n m2e-bench wait --for=condition=Ready pod/m2e-bench --timeout=10m >/dev/null
+}
+# bench <phase> <n> <log>: one vm-bench.sh phase, at most 30 minutes.
+bench() {
+  if [[ "$dry" == 1 ]]; then k -n m2e-bench exec m2e-bench -- bash /bench/vm-bench.sh "$1" "$2"; return 0; fi
+  bounded 1800 kubectl --kubeconfig "$sd/kubeconfig" -n m2e-bench exec m2e-bench -- bash /bench/vm-bench.sh "$1" "$2" 2>&1 | masked >> "$3" || true
+}
+# n1_stats <phase> <log> <need>: ../m4/n1-stats.py's table; every label must
+# keep half its count.
+n1_stats() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I ../m4/n1-stats.py $2 --need $3" >&2; return 0; }
+  if python3 -I "$K8S/m4/n1-stats.py" "$2" --need "$3" > "${2%.log}-stats.txt" 2>&1; then
+    result PASS "$1-n1" "$(grep -E '^(firecracker|firecracker-nitro)-' "${2%.log}-stats.txt" | tr '\n' ';')"
+  else result FAIL "$1-n1" "$(grep -E '^firecracker|VERDICT|NO DATA' "${2%.log}-stats.txt" | tr '\n' ';')"; fi
+}
+step_kvm_n1() {
+  gate
+  local out="$sd/evidence/kvm-n1" rc=0 ncyc="${M2E_SPA_CYCLES:-40}" nidle="${M2E_SPA_IDLE:-20}"
+  [[ "$scope" == must ]] && { ncyc=20; nidle=10; }
+  mkdir -p "$out"
+  # SP-A's bench from a Job in the cluster (../m2/spa-pod.sh): cold, a
+  # template, creates from it, the warm VM pool, pause and resume (busy and
+  # idle). Its two verdicts: warm create p50 under 100 ms, every cycle intact.
+  if [[ "$dry" == 1 ]]; then
+    x env "KUBECTL=kubectl --kubeconfig $sd/kubeconfig" bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
+      --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90
+  else
+    KUBECTL="kubectl --kubeconfig $sd/kubeconfig" bounded 6000 bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
+      --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90 \
+      2>&1 | masked > "$out/spa.txt" || rc=$?
+    if [[ "$rc" == 0 ]]; then result PASS kvm-n1-spa "$(grep -E '^SPA (VERDICT|.*p50)' "$out/spa.txt" | head -8 | tr '\n' ';')"
+    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | head -4 | tr '\n' ';')"; fi
+  fi
+  bench_up firecracker
+  : > "$out/bench.log"
+  bench cold "${M2E_N1_COLD:-20}" "$out/bench.log"
+  bench burst "${M2E_N1_BURST:-10}" "$out/bench.log"
+  bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
+  n1_stats kvm "$out/bench.log" "firecracker-cold=${M2E_N1_COLD:-20},firecracker-burst=${M2E_N1_BURST:-10},firecracker-exec=${M2E_N1_EXEC:-20}"
+}
+step_nitro_n1() {
+  gate
+  local out="$sd/evidence/nitro-n1" p50
+  mkdir -p "$out"
+  bench_up firecracker-nitro
+  : > "$out/bench.log"
+  bench cold "${M2E_N1_COLD:-20}" "$out/bench.log"
+  bench warm "${M2E_N1_WARM:-20}" "$out/bench.log"
+  bench burst "${M2E_N1_BURST:-10}" "$out/bench.log"
+  bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
+  n1_stats nitro "$out/bench.log" "firecracker-nitro-cold=${M2E_N1_COLD:-20},firecracker-nitro-burst=${M2E_N1_BURST:-10},firecracker-nitro-exec=${M2E_N1_EXEC:-20}"
+  [[ "$dry" == 1 ]] && return 0
+  # SP-B's go bar: a cold create under 2 s, here end to end through the
+  # cluster's API.
+  p50="$(grep -E '^firecracker-nitro-cold:' "$out/bench-stats.txt" | grep -oE 'p50 [0-9]+' | grep -oE '[0-9]+' || true)"
+  if [[ -n "$p50" && "$p50" -lt 2000 ]]; then result PASS nitro-n1-cold-bar "cold create p50 $p50 ms (SP-B's bar: under 2000 ms)"
+  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms (SP-B's bar: under 2000 ms)"; fi
+  if grep -q '^N1 firecracker-nitro-warm ' "$out/bench.log"; then
+    result INFO nitro-n1-parked "$(grep -E '^firecracker-nitro-warm(-miss)?:' "$out/bench-stats.txt" | tr '\n' ';')"
+  else result FAIL nitro-n1-parked "no create came from the parked pool: $(grep -E '^firecracker-nitro-warm' "$out/bench-stats.txt" | tr '\n' ';')"; fi
+}
+
+step_kvm_features() {
+  gate
+  f_runtimes kvm firecracker true true memory snapshot
+  f_kvm_snapshot
+  f_stop_start kvm firecracker kept
+}
+step_nitro_features() {
+  gate
+  f_runtimes nitro firecracker-nitro false false none parked false
+  f_nitro_refusals
+  f_stop_start nitro firecracker-nitro lost
+}
+# cluster_checks <phase> <runtime>: the must scenarios, then (scope all)
+# the should ones.
+cluster_checks() {
+  local p="$1" rt="$2"
+  c_zones "$p" "$rt"
+  c_failover "$p" "$rt"
+  c_drain "$p" "$rt"
+  c_egress "$p" "$rt"
+  c_default_runtime "$p"
+  if [[ "$scope" == all ]]; then
+    c_lost_worker "$p" "$rt"
+    c_lease "$p" "$rt"
+  else
+    result SKIP "$p-lost-worker" "scope must"
+    result SKIP "$p-lease" "scope must"
+  fi
+}
+step_kvm_cluster() { gate; cluster_checks kvm firecracker; }
+step_nitro_cluster() { gate; cluster_checks nitro firecracker-nitro; }
+step_conf_proof() { gate; conf_proof; }
+
+step_final() {
+  gate
+  kr -n "$ns" get aerolcluster,aerolnodes -o wide 2>&1 | ev "$sd/evidence/final-nodes.txt" || true
+  kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone,aerolvm.io/pool 2>&1 | ev "$sd/evidence/final-machines.txt" || true
+  [[ "$dry" == 1 ]] || { echo "--- results"; cat "$sd/m2.txt" 2>/dev/null; } | masked | tee "$sd/evidence/summary.txt"
+}
+
+step_down() {
+  same_account
+  gw_keeper_stop
+  record_ids || true
+  if [[ "$dry" == 1 ]] || ctx_ok; then
+    hm uninstall "$release" -n "$ns" --wait --timeout 10m >/dev/null || true
+    k -n "$ns" delete pvc --all --wait=true --timeout=5m >/dev/null || true
+    k delete namespace "$workers" m2e-bench aerolvm-spa aerolvm-build --ignore-not-found --wait=true --timeout=10m >/dev/null || true
+  fi
+  record_ids || true
+  # The KMS pieces, if kms-up made some and kms-down did not remove them (a
+  # stop part way). Whatever the phases: kms-made says what was made.
+  if [[ "$dry" == 1 ]]; then
+    ! has confidential || echo "dry-run: (spb_kms_aws.py down again here if kms-up made pieces and kms-down did not remove them)" >&2
+  elif [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]]; then
+    step_kms_down
+  fi
+  # This run's guest files; the source tarball stays (a cache by commit).
+  if has nitro || has confidential; then
+    x aws s3 rm --only-show-errors --region "$REGION" "s3://$(bucket_name)/k8s-m2e/$name/guest.tgz" || true
+  fi
+  # cluster.sh down: the NodePools and EC2NodeClasses first (Karpenter ends
+  # their machines), then the Terraform state.
+  x "$K8S/cluster.sh" down "$name"
+  [[ "$dry" == 1 ]] || date +%s > "$sd/cost-end"
+  local leak_rc=0
+  run_leak_check "$K8S/m1/leak-check.sh" --ids "$sd/aws-ids.txt" "$name" || leak_rc=$?
+  if [[ "$leak_rc" == 2 ]]; then
+    result FAIL leak-check "$(leak_not_run)"; down_failed=1
+  elif [[ "$leak_rc" != 0 ]]; then
+    result FAIL leak-check "something of $name is left in AWS: $(grep -Ev ': none$|^artifact bucket|^leak-check:' "$sd/leaks.txt" | head -5 | tr '\n' ';')"
+    down_failed=1
+  fi
+  if has confidential || [[ -f "$sd/kms-made" ]]; then
+    local krc=0
+    if [[ "$dry" == 1 ]]; then x env M2_STATE="$sd" "$K8S/m2/leak-check.sh" "$name"
+    else M2_STATE="$sd" "$K8S/m2/leak-check.sh" "$name" > "$sd/kms-leaks.txt" 2>&1 || krc=$?; fi
+    if [[ "$krc" != 0 ]]; then
+      result FAIL leak-check-kms "$(masked < "$sd/kms-leaks.txt" | grep -E 'LEFT|could not' | head -3 | tr '\n' ';')"; down_failed=1
+    fi
+  fi
+  if ! cost_check down; then
+    result FAIL cost "the run's spend passed the stop; see $sd/cost.log"; down_failed=1
+  fi
+}
+
+# --- cost --------------------------------------------------------------------------------
+# cost_check <step>: the spend so far and its projection (cost.py --running,
+# each step priced at its own machines from $sd/step-times). Past the stop
+# it returns 4: the run stops and tears down.
+cost_check() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: (cost check after $1)" >&2; return 0; }
+  local out rc=0
+  out="$("${COST[@]}" --phases "$phases" --running ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --ttl-hours "${M2E_TTL_HOURS:-0}" \
+    --cell-start "$(cat "$sd/cost-start" 2>/dev/null || echo 0)" --cell-end "$(cat "$sd/cost-end" 2>/dev/null || echo 0)" \
+    --times "$sd/step-times")" || rc=$?
+  say "after $1: $out"
+  echo "$(date -u +%FT%TZ) after $1: $out" >> "$sd/cost.log"
+  return "$rc"
+}
+stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit 5; }
+
+# --- running steps -------------------------------------------------------------------
+is_check() {
+  case "$1" in
+    kvm-verify|kvm-n1|kvm-features|kvm-cluster|nitro-verify|nitro-n1|nitro-features|nitro-cluster|conf-verify|conf-proof|final) return 0 ;;
+  esac
+  return 1
+}
+check_pid=""
+# run_check <step>: a check in a subshell with errexit on, in the background
+# with a wait (a signal here is handled at once), in a process group of its
+# own that stop_check ends whole (as the M1 and M4 kits run theirs).
+run_check() {
+  local s="$1" rc=0 fn
+  fn="step_${s//-/_}"
+  set +e
+  set -m
+  (
+    set +m
+    set -e
+    trap check_exit EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    "$fn"
+  ) < /dev/null &
+  check_pid=$!
+  set +m
+  wait "$check_pid"
+  rc=$?
+  check_pid=""
+  set -e
+  if [[ "$rc" == 2 ]]; then result FAIL "$s" "refused by the gate (see above)"
+  elif [[ "$rc" != 0 ]]; then result FAIL "$s" "the step exited $rc"; diag "$s"; fi
+  return 0
+}
+# check_exit: a check's EXIT trap: the AerolVM cordons it placed, a stopped
+# sandboxd, and its sandboxes, unless on_exit tears the run down next.
+check_exit() {
+  local rc=$?
+  trap : INT TERM
+  if [[ ! -f "$sd/.teardown-next" ]]; then
+    lift_cordons || true
+    continue_agent || true
+    drop_made || true
+  fi
+  exit "$rc"
+}
+kill_tree() {
+  local kid
+  for kid in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$kid"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+stop_check() {
+  [[ -n "$check_pid" ]] || return 0
+  local _
+  if kill -0 "$check_pid" 2>/dev/null; then
+    kill -TERM -- "-$check_pid" 2>/dev/null || kill -TERM "$check_pid" 2>/dev/null || true
+    kill -CONT -- "-$check_pid" 2>/dev/null || kill -CONT "$check_pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$check_pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$check_pid" 2>/dev/null; then kill_tree "$check_pid"; kill -CONT -- "-$check_pid" 2>/dev/null || true; fi
+    wait "$check_pid" 2>/dev/null || true
+  fi
+  check_pid=""
+}
+
+# The leak check after down needs an AWS CLI new enough to see EC2's
+# managed resources; a run that makes a cluster checks that first.
+if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
+  "$K8S/m1/leak-check.sh" --cli-check || bad "the leak check after down needs a newer AWS CLI (above)"
+fi
+# The guest files are the commit's, before anything is paid for.
+[[ "$needs_guest" == 1 || " ${steps[*]} " == *" kms-up "* ]] && guest_check
+[[ "$dry" != 1 ]] || plan
+torn=0
+stop_teardown=0
+down_failed=0
+results_from=0
+if [[ -f "$sd/m2.txt" ]]; then results_from="$(wc -l < "$sd/m2.txt" | tr -d ' ')"; fi
+verdict=0
+# core_step: the core step running now; a failure in it ends the run.
+core_step=""
+# on_exit: whatever ends the script tears the run down for a phase run (and
+# after stop_run, or with M2E_TEARDOWN_ON_EXIT=1), unless M2E_KEEP=1 or it is
+# the verdict exit (7); only a cluster this process made or passed the gate
+# for. The teardown runs detached from the terminal, from the copy of the
+# kit made when the run started (keep_copy), as the M4 kit's does.
+on_exit() {
+  local rc=$? teardown=0
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [[ "$rc" == 129 ]]; then exec > /dev/null 2>&1 < /dev/null || true; fi
+  if [[ "$rc" != 0 && -n "$core_step" && "$dry" != 1 ]]; then result FAIL "$core_step" "the step exited $rc; the run stops" || true; fi
+  if [[ "$rc" != 0 && "$verdict" == 0 && ( "$run_all" == 1 || "$stop_teardown" == 1 || "${M2E_TEARDOWN_ON_EXIT:-0}" == 1 ) &&
+        "${M2E_KEEP:-0}" != 1 && "$torn" == 0 && "$dry" != 1 && -f "$sd/terraform.tfstate" ]] &&
+     [[ "$made_here" == 1 || ( "$refused" == 0 && "$gated" == 1 ) ]]; then
+    teardown=1
+    : > "$sd/.teardown-next"
+  fi
+  stop_check
+  mask_tree "$sd/evidence" || true
+  continue_agent 2>/dev/null || true
+  gw_keeper_stop
+  if [[ "$teardown" == 1 ]]; then
+    say "the run stopped (exit $rc): tearing $name down (M2E_KEEP=1 keeps it)" || true
+    [[ "$rc" == 129 ]] || refresh_credentials || true
+    if ! teardown_detached env M2E_TEARDOWN_ON_EXIT=0 M2E_KIT_DIR="$HERE" "$BASH" "$SELF" "$name" teardown; then
+      say "down did not finish: run ./m2-eks.sh $name down again, or ../reap.sh after the TTL" || true
+    fi
+  fi
+  rm -f "$sd/.teardown-next"
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+for s in "${steps[@]}"; do
+  t0="$(date +%s)"
+  case "$s" in
+    estimate) step_estimate || exit 3 ;;
+    down) step_down; torn=1 ;;
+    teardown) diag exit || true; step_down; torn=1 ;;
+    *)
+      if is_check "$s"; then
+        if ( gate ) 2>/dev/null; then gated=1; gw_keeper_start; fi
+        run_check "$s"
+      else
+        # A core step runs in this shell with errexit on: any command in it
+        # that fails ends the run, and on_exit writes the FAIL line and (for
+        # a phase run) tears down. Never "step || ...": that turns errexit
+        # off inside the whole function.
+        core_step="$s"
+        "step_${s//-/_}"
+        core_step=""
+      fi ;;
+  esac
+  [[ "$dry" == 1 ]] || echo "$s $t0 $(date +%s)" >> "$sd/step-times"
+  # What m1-lib.sh's helpers wrote (verify, creates.log, diag), masked.
+  mask_tree "$sd/evidence"
+  if [[ "$s" != down && "$s" != teardown && "$s" != estimate ]]; then
+    cost_check "$s" || [[ "$dry" == 1 ]] || stop_run "the projected cost passed the stop after $s"
+    record_ids || true
+  fi
+done
+[[ "$down_failed" == 0 ]] || { say "the run is down, but down found a problem (FAIL lines in $sd/m2.txt)"; exit 6; }
+fails="$(tail -n "+$((results_from + 1))" "$sd/m2.txt" 2>/dev/null | grep -c '^FAIL ' || true)"
+if [[ "${fails:-0}" != 0 ]]; then
+  verdict=1
+  say "$fails FAIL line(s) in $sd/m2.txt: the run fails (exit 7)"
+  exit 7
+fi

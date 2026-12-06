@@ -1,0 +1,26 @@
+# values-nitro.yaml: M2 (b), over values.yaml (m2-eks.sh nitro-install). As
+# the one-click stack's NitroSandboxes option sets it: Firecracker on with
+# the Nitro backend in direct mode, one worker pool on the Nitro Enclaves
+# machines (nodes-nitro.yaml) that runs gVisor and firecracker-nitro, and
+# the parked pool: VMs booted ahead for one image and shape (SP-B: claim
+# p50 3.2 ms). A create of exactly that image, vCPUs, memory and disk takes
+# one. Placeholders in @@...@@ are filled by m2-eks.sh.
+worker:
+  firecracker:
+    enabled: true
+    backend: nitro
+    nitroMode: direct
+    nitroParkedPool:
+      - { image: "@@PARKED_IMAGE@@", vcpus: 1, memoryMB: 512, count: 2 }
+cluster:
+  workerPools:
+    - name: firecracker-nitro
+      runtimes: [gvisor, firecracker-nitro]
+      nodeSelector: { aerolvm.io/pool: firecracker-nitro }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: @@CPU@@, memoryGiB: @@MEM_GIB@@ }
+      minWorkers: @@WORKERS@@
+      maxWorkers: @@WORKERS@@
+      headroomPercent: 15
+      provisioner: karpenter
+      decommission: { drainWindow: 1m, deadline: 10m }

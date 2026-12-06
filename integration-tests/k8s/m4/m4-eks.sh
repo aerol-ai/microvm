@@ -315,33 +315,6 @@ tagged_machine_ready() {
   done
   return 1
 }
-# ready_instance_ids: a node list (kubectl get nodes -o json) on stdin; out,
-# the EC2 instance ID of each Ready node, from its spec.providerID
-# (aws:///<zone>/i-...). With none, it says why on stderr and fails.
-ready_instance_ids() {
-  python3 -I -c '
-import json, re, sys
-raw = sys.stdin.read().strip()
-if not raw:
-    sys.exit("kubectl gave no node list")
-ids, why = [], []
-for n in json.loads(raw).get("items") or []:
-    node = (n.get("metadata") or {}).get("name", "?")
-    conds = (n.get("status") or {}).get("conditions") or []
-    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
-        why.append("node %s is not Ready" % node)
-        continue
-    pid = (n.get("spec") or {}).get("providerID") or ""
-    m = re.fullmatch(r"aws:///[^/]+/(i-[0-9a-f]+)", pid)
-    if not m:
-        why.append("node %s has no EC2 instance in spec.providerID (%r)" % (node, pid))
-        continue
-    ids.append(m.group(1))
-if not ids:
-    sys.exit("no Ready node of the NodePool with an EC2 instance: " + ("; ".join(why) or "no node yet"))
-print("\n".join(ids))
-'
-}
 # machine_tagged <instance id> <run name>: a describe-instances answer
 # (JSON) on stdin. It passes when that instance is running and its tags
 # aerol:run and eks:eks-cluster-name both name the run; else it says which
@@ -723,42 +696,6 @@ step_final() {
   kr -n "$ns" get aerolcluster,aerolnodes -o wide > "$sd/evidence/final-nodes.txt" 2>&1 || true
   kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone > "$sd/evidence/final-machines.txt" 2>&1 || true
   [[ "$dry" == 1 ]] || { echo "--- results"; cat "$sd/m4.txt"; } | tee "$sd/evidence/summary.txt"
-}
-
-# --- the run's IDs, for the leak check ---------------------------------------------
-# record_ids: adds to $sd/aws-ids.txt the ID of each machine the cluster
-# names (its nodes' and NodeClaims' providerID), of each volume behind its
-# PersistentVolumes (spec.csi.volumeHandle), and of each such machine's own
-# volumes and network interfaces, read from EC2 while the machine runs (EC2
-# no longer lists them for a terminated one). down's leak check asks EC2
-# for each by ID (leak-check.sh --ids). EC2 answers an ask by ID whatever
-# its managed-resource visibility; Auto Mode's machines are managed
-# instances, which a filtered list leaves out by default. Called after
-# every step and twice in down. Best effort: what one call cannot read, a
-# later one adds.
-record_ids() {
-  [[ "$dry" == 1 ]] && { echo "dry-run: (record the run's machine, volume and network interface IDs in $sd/aws-ids.txt)" >&2; return 0; }
-  local f="$sd/aws-ids.txt" kube aws_ids="" id before after
-  touch "$f"
-  ctx_ok || return 0
-  # A cluster that does not answer must not hold up a step or down: the
-  # read gives up after 60 s, and a later call adds what this one missed.
-  if ! kube="$(kr get nodes,nodeclaims.karpenter.sh,pv --request-timeout=60s -o json 2>/dev/null |
-      jq -r '.items[]? | (.spec.providerID?, .status.providerID?, .spec.csi.volumeHandle?) | strings' |
-      sed -nE 's#^(aws:///[^/]+/)?((i|vol)-[0-9a-f]{8,17})$#\2#p')"; then
-    say "ids: could not read all of the cluster's nodes, NodeClaims and volumes; the leak check has what was recorded before"
-  fi
-  while read -r id; do
-    aws_ids+=" $(aws ec2 describe-instances --region us-east-1 --instance-ids "$id" \
-      --query 'Reservations[].Instances[].[NetworkInterfaces[].NetworkInterfaceId, BlockDeviceMappings[].Ebs.VolumeId]' \
-      --output text 2>/dev/null || true)"
-  done < <(grep -E '^i-' <<<"$kube" | sort -u)
-  before="$(($(wc -l < "$f")))"
-  { cat "$f"; printf '%s\n' "$kube"; grep -oE '(eni|vol)-[0-9a-f]{8,17}' <<<"$aws_ids"; } |
-    { grep -E '^(i|vol|eni)-[0-9a-f]{8,17}$' || true; } | sort -u > "$f.new"
-  mv -f "$f.new" "$f"
-  after="$(($(wc -l < "$f")))"
-  [[ "$after" == "$before" ]] || say "ids: $((after - before)) more machine, volume or network interface IDs recorded for the leak check ($after in all)"
 }
 
 step_down() {

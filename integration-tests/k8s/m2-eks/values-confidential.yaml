@@ -1,0 +1,21 @@
+# values-confidential.yaml: M3 on the Nitro pool, over values.yaml and
+# values-nitro.yaml (m2-eks.sh conf-install). Every VM boots the measured
+# guest the image carries; the sealed profile (no host exec, no host
+# files); the run's customer KMS keys (spb_kms_aws.py --keys disk-env made
+# them, kms-up). The chart passes every SB_CONFIDENTIAL_* setting in
+# worker.extraEnv to the servers and gateways too, and refuses a KMS key
+# without cloudIdentity.issuerURL (docs: confidential-sandboxes.mdx). The
+# issuer is the run's S3 bucket, where kms-up's presigned links put the
+# cluster's two issuer documents. No parked pool: confidential mode has
+# none. Placeholders in @@...@@ are filled from kms.env by m2-eks.sh.
+cloudIdentity:
+  issuerURL: "@@ISSUER@@"
+worker:
+  firecracker:
+    nitroMode: confidential
+    nitroParkedPool: []
+  extraEnv:
+    SB_FIRECRACKER_NITRO_PROFILE: sealed
+    SB_CONFIDENTIAL_KMS_KEY_ARN: "@@KEY_ARN@@"
+    SB_CONFIDENTIAL_ENV_KEY_ARN: "@@ENV_KEY_ARN@@"
+    SB_CONFIDENTIAL_ENV_PUBLIC_KEY: "@@ENV_PUBLIC_KEY@@"

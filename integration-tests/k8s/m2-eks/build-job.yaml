@@ -1,0 +1,136 @@
+# build-job.yaml: the M2-on-EKS run's images, built inside the cluster
+# (m2-eks.sh build), as the cell and M4 kits build theirs
+# (cell/build-job.yaml, m4/build-job.yaml). Default mode needs the runtime
+# container's image too:
+#   aerolvm:@@T1@@            sandboxd and toolboxd @@T1@@, Firecracker v1.15.1
+#                             (KVM) and v1.18.0 (Nitro), and, when the run
+#                             stages them, AerolVM's Nitro guest kernel and
+#                             measured guest (the image build checks each
+#                             against the SHA-256 the commit pins)
+#   aerolvm-runtime:@@T1@@    containerd, runc, gVisor and the supervisor
+#   aerolvm-operator:@@T1@@
+# (all linux/amd64, pushed to the run's ECR repositories). privilegeMode is
+# single, so the root helper the aerolvm image carries is never started and
+# needs no signature.
+#
+# Nothing large leaves the operator's machine: the source (about 12 MB) and
+# the guest files come from S3 through presigned links, each checked
+# against the SHA-256 m2-eks.sh computed before it uploaded them.
+#
+# BuildKit runs privileged, in this namespace only; the namespace goes when
+# the run is torn down. It is the only privileged pod of the run that is
+# not AerolVM's worker. Placeholders in @@...@@ are filled by m2-eks.sh.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerolvm-build
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: images-@@SHORT@@
+  namespace: aerolvm-build
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      volumes:
+        - { name: work, emptyDir: {} }
+        - { name: gocache, emptyDir: {} }
+        - name: ecr
+          secret:
+            secretName: ecr-push
+            items: [{ key: .dockerconfigjson, path: config.json }]
+      initContainers:
+        - name: source
+          image: public.ecr.aws/docker/library/alpine:3.20
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p /work/src /work/ctx/amd64
+              wget -q -O /work/src.tgz "$SOURCE_URL"
+              echo "$SOURCE_SHA  /work/src.tgz" | sha256sum -c -s
+              tar -xzf /work/src.tgz -C /work/src
+              echo "source: $(du -sh /work/src | cut -f1)"
+              # The Nitro guest files (kernel, measured guest), when the
+              # run staged them: laid out as scripts/build-images.sh does.
+              if [ "$GUEST_URL" != none ]; then
+                wget -q -O /work/guest.tgz "$GUEST_URL"
+                echo "$GUEST_SHA  /work/guest.tgz" | sha256sum -c -s
+                tar -xzf /work/guest.tgz -C /work/ctx/amd64
+                ls -la /work/ctx/amd64/nitro-guest-kernel /work/ctx/amd64/nitro-guest-image
+              fi
+          env:
+            - { name: SOURCE_URL, value: "@@SOURCE_URL@@" }
+            - { name: SOURCE_SHA, value: "@@SOURCE_SHA@@" }
+            - { name: GUEST_URL, value: "@@GUEST_URL@@" }
+            - { name: GUEST_SHA, value: "@@GUEST_SHA@@" }
+          volumeMounts: [{ name: work, mountPath: /work }]
+        - name: compile
+          image: public.ecr.aws/docker/library/golang:1.26
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              cd /work/src
+              export GOFLAGS=-buildvcs=false GOCACHE=/gocache
+              ld="-X github.com/aerol-ai/microvm/internal/version.Version=@@T1@@"
+              d=/work/ctx/amd64
+              mkdir -p "$d/rootd"
+              CGO_ENABLED=1 go build -trimpath -ldflags "$ld" -o "$d/sandboxd" ./cmd/sandboxd
+              CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/toolboxd" ./cmd/toolboxd
+              CGO_ENABLED=0 go build -trimpath -o "$d/aerolvm-supervisor" ./cmd/aerolvm-supervisor
+              CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/rootd/aerolvm-rootd" ./cmd/aerolvm-rootd
+              (cd operator && CGO_ENABLED=0 go build -trimpath -o "$d/aerolvm-operator" ./cmd/aerolvm-operator)
+              ls -la "$d" "$d/rootd"
+              echo "compile: done"
+          resources:
+            requests: { cpu: "3", memory: 6Gi }
+          volumeMounts:
+            - { name: work, mountPath: /work }
+            - { name: gocache, mountPath: /gocache }
+      containers:
+        - name: images
+          image: docker.io/moby/buildkit:v0.22.0
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cd /work/src
+              base="--opt build-arg:REVISION=@@SHA@@"
+              while IFS='=' read -r k v; do
+                case "$k" in ''|\#*) continue ;; esac
+                base="$base --opt build-arg:$k=$v"
+              done < packaging/images/versions.env
+              # The guest files' three pins, as scripts/build-images.sh
+              # passes them (the Dockerfile checks the files against them).
+              pins="$(grep -hE '^NITRO_KERNEL_(CONFIG_)?SHA256_X86_64=|^NITRO_GUEST_EIF_SHA256_X86_64=' \
+                packaging/guest-kernel/nitro.env packaging/guest-initrd/nitro.env)"
+              for p in $pins; do base="$base --opt build-arg:$p"; done
+              # img <image> <dockerfile>
+              img() {
+                echo "images: @@REGISTRY@@/$1:@@T1@@"
+                # shellcheck disable=SC2086
+                buildctl-daemonless.sh build --frontend dockerfile.v0 \
+                  --local context=/work/ctx --local dockerfile=packaging/images \
+                  --opt filename="$2" --opt platform=linux/amd64 $base --opt "build-arg:VERSION=@@T1@@" \
+                  --output "type=image,name=@@REGISTRY@@/$1:@@T1@@,push=true"
+              }
+              img aerolvm          aerolvm.Dockerfile
+              img aerolvm-runtime  runtime.Dockerfile
+              img aerolvm-operator operator.Dockerfile
+              echo "images: done"
+          env:
+            - { name: DOCKER_CONFIG, value: /ecr }
+          securityContext:
+            privileged: true
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+          volumeMounts:
+            - { name: work, mountPath: /work }
+            - { name: ecr, mountPath: /ecr, readOnly: true }

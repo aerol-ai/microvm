@@ -1,0 +1,1108 @@
+package safety
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The M2-on-EKS kit (k8s/m2-eks: m2-eks.sh, proof.sh, cost.py,
+// vm-bench.sh, the NodeClass and values files). It spends real AWS money
+// when it runs, so these run it offline, around fake aws, terraform,
+// kubectl and Helm that fail and record every call: a dry run of each phase
+// prints the plan, the cost and every call and makes none; the phases are
+// separable; up refuses past the ceiling; a bad setting runs nothing; the
+// KMS keys are scheduled for deletion before the cluster goes and the leak
+// checks run after it; and the proof's verdicts pass only on what they
+// check. No AWS, no network.
+
+// m2eEnviron is os.Environ() without the kit's own settings.
+func m2eEnviron() []string {
+	var env []string
+	for _, e := range os.Environ() {
+		skip := false
+		for _, p := range []string{"M2E_", "M1_", "M1LIB_", "M2_", "DRY_RUN=", "AEROL_", "HELM=", "KUBECONFIG="} {
+			if strings.HasPrefix(e, p) {
+				skip = true
+			}
+		}
+		if !skip {
+			env = append(env, e)
+		}
+	}
+	return env
+}
+
+// m2eKit is a git repository of the test's own holding the kit and what it
+// reads from the checkout, so a run's state folder and the commit it builds
+// are the test's. It returns the repository's root.
+func m2eKit(t *testing.T) string {
+	t.Helper()
+	needTools(t, "git", "python3", "jq", "awk", "perl")
+	root := t.TempDir()
+	put := func(src, rel string) {
+		raw, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ents, err := os.ReadDir(k8sFile(t, "m2-eks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if e.Type().IsRegular() {
+			put(k8sFile(t, "m2-eks", e.Name()), filepath.Join("integration-tests", "k8s", "m2-eks", e.Name()))
+		}
+	}
+	for _, rel := range []string{"m1/m1-lib.sh", "m1/leak-check.sh", "m2/spb_kms_aws.py", "m2/leak-check.sh", "m2/lib.sh",
+		"m2/spa-pod.sh", "m4/n1-stats.py", "cluster.sh", "lib.sh"} {
+		put(k8sFile(t, rel), filepath.Join("integration-tests", "k8s", rel))
+	}
+	for _, rel := range []string{"packaging/eks/nitro-node.sh", "packaging/guest-initrd/nitro.env", "packaging/guest-kernel/nitro.env",
+		"packaging/guest-initrd/build.sh", "packaging/guest-kernel/build.sh"} {
+		put(filepath.Join(repoRoot(t), rel), rel)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com",
+			"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-q", "-m", "kit")
+	return root
+}
+
+// m2eRun runs the kit's m2-eks.sh in root with fake tools first on PATH
+// (each records its call and exits 99, unless tools gives a script). It
+// returns the combined output, the exit code and every recorded call.
+func m2eRun(t *testing.T, root string, tools map[string]string, env []string, args ...string) (string, int, string) {
+	t.Helper()
+	bash := bash4(t)
+	bin, calls := fakeTools(t)
+	for n, body := range tools {
+		if err := os.WriteFile(filepath.Join(bin, n), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, append([]string{filepath.Join(root, "integration-tests", "k8s", "m2-eks", "m2-eks.sh")}, args...)...)
+	cmd.Env = append(m2eEnviron(), append([]string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "CALLS=" + calls}, env...)...)
+	cmd.WaitDelay = 5 * time.Second
+	out, err := cmd.CombinedOutput()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatalf("m2-eks.sh %v: %v\n%s", args, err, out)
+	}
+	return string(out), code, readLog(t, calls)
+}
+
+// inOrder fails unless each string is in out after the one before it.
+func inOrder(t *testing.T, out string, want ...string) {
+	t.Helper()
+	at := 0
+	for _, w := range want {
+		i := strings.Index(out[at:], w)
+		if i < 0 {
+			t.Errorf("%q is not in the output after %d (or not at all)", w, at)
+			return
+		}
+		at += i + len(w)
+	}
+}
+
+var twelveDigits = regexp.MustCompile(`(^|[^0-9])[0-9]{12}([^0-9]|$)`)
+
+func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
+	root := m2eKit(t)
+	out, code, calls := m2eRun(t, root, nil, []string{"DRY_RUN=1"}, "m2t-1", "all")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if calls != "" {
+		t.Fatalf("a dry run called a tool:\n%s", calls)
+	}
+	for _, w := range []string{
+		"PLAN m2 run m2t-1: phases kvm,nitro,confidential, scope all; steps up build base kvm-nodes kvm-install kvm-verify kvm-n1 kvm-features kvm-cluster kvm-off nitro-nodes nitro-install nitro-verify nitro-n1 nitro-features nitro-cluster nitro-off kms-up conf-install conf-verify conf-proof conf-off kms-down final down",
+		"TOTAL 361 min", "worst $11.83", "stop $10.00", "ceiling $12.00",
+		"cluster.sh up m2t-1 --karpenter --workers 0 --system 2 --system-type m7i.xlarge --type m8i.xlarge --zones 2 --ttl 9h --ebs-csi --network-policy --ecr aerolvm\\,aerolvm-runtime\\,aerolvm-operator --teardown",
+		// The pools: nested virtualization, then Nitro Enclaves with the pool.
+		"cpuOptions: { nestedVirtualization: enabled }", "enclaveOptions: { enabled: true }", "pool='6G@0'",
+		`"aerol:run": "m2t-1"`, `cpu: "12"`, "values: [us-east-1a, us-east-1b]",
+		"(wait up to 900s) a machine of the firecracker-kvm pool Ready, tagged aerol:run=m2t-1",
+		// verify probes from a VM of each runtime.
+		"aerolvm k8s verify (kvm), --skip-signatures (dev images), --probe-runtimes gvisor,firecracker",
+		"aerolvm k8s verify (nitro), --skip-signatures (dev images), --probe-runtimes gvisor,firecracker-nitro",
+		"aerolvm k8s verify (conf), --skip-signatures (dev images), --probe-runtimes gvisor,firecracker-nitro",
+		"m2/spa-pod.sh --api http://aerolvm-gateway.aerolvm-system:21212 --token aerolvm-system/aerolvm-admin/token",
+		"bash /bench/vm-bench.sh warm 20",
+		// The failover and the drain go through the worker's delete guard
+		// and the machine's cordon.
+		"annotate pod aerolvm-worker-a aerolvm.io/force-delete=true --overwrite",
+		"\"failover\":{\"policy\":\"recreate\"}", "\"network_block_all\":true",
+		// The KMS pieces, the role tag the role trusts, the sealed creates.
+		"kms.create_key", "API PUT /v1/identity/roles/kms", "--confidential=sealed --sealed-env M2E_CANARY_A",
+		"--role-tag kms", "kms.schedule_key_deletion", `"PendingWindowInDays": 7`,
+		"m1/leak-check.sh --ids ", "m2/leak-check.sh m2t-1",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("the dry run lacks %q", w)
+		}
+	}
+	// The order that keeps the run cheap and safe: the cost first; the KVM
+	// pool gone before any Nitro machine; the KMS pieces before the
+	// confidential install; their deletion and every chart off before the
+	// cluster goes; the leak checks after.
+	inOrder(t, out, "TOTAL 361 min", "cluster.sh up m2t-1", "cpuOptions: { nestedVirtualization: enabled }",
+		"upgrade --install aerolvm", "delete nodepools.karpenter.sh m2e-kvm", "no machine of the KVM pool left",
+		"enclaveOptions: { enabled: true }", "upgrade --install aerolvm", "kms.create_key", "values-confidential.yaml",
+		"kms.schedule_key_deletion", "cluster.sh down m2t-1", "m1/leak-check.sh --ids", "m2/leak-check.sh m2t-1")
+	if strings.Contains(out, "get-login-password") {
+		t.Error("the dry run asked for the ECR password")
+	}
+	sd := filepath.Join(root, "integration-tests", "k8s", ".state", "m2t-1")
+	for f, wants := range map[string][]string{
+		"nodes-kvm.yaml":           {`role: "dry-node_role_name"`, `values: ["m8i.xlarge"]`, `volumeSize: "60Gi"`, "taints: [{ key: aerolvm.io/pool, value: firecracker-kvm"},
+		"nodes-nitro.yaml":         {`values: ["m7i.xlarge"]`, "pool='6G@0'", "    #!/bin/bash", "taints: [{ key: aerolvm.io/pool, value: firecracker-nitro"},
+		"values.yaml":              {"mode: cluster", `tag: "v0.0.0-m2eks.1"`, "zones: [us-east-1a, us-east-1b]", "defaultRuntime: gvisor"},
+		"values-kvm.yaml":          {"backend: kvm", "warmPool: { depth: 4 }", "machine: { cpu: 4, memoryGiB: 16 }", "minWorkers: 3"},
+		"values-nitro.yaml":        {"backend: nitro", "nitroMode: direct", `image: "public.ecr.aws/docker/library/alpine:3.20", vcpus: 1, memoryMB: 512`, "machine: { cpu: 4, memoryGiB: 9 }"},
+		"values-confidential.yaml": {"nitroMode: confidential", "SB_FIRECRACKER_NITRO_PROFILE: sealed", `issuerURL: "https://aerol-itest-issuer-m2t-1.s3.us-east-1.amazonaws.com"`},
+		"build-job.yaml":           {"aerolvm-runtime:v0.0.0-m2eks.1", "X-Amz-Signature=dry&X-Amz-Expires=21600", `GUEST_URL, value: "none"`},
+	} {
+		raw, err := os.ReadFile(filepath.Join(sd, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := regexp.MustCompile(`(?m)^#.*$`).ReplaceAllString(string(raw), "")
+		if regexp.MustCompile(`@@[A-Z0-9_]+@@`).MatchString(body) {
+			t.Errorf("%s keeps a placeholder:\n%s", f, raw)
+		}
+		for _, w := range wants {
+			if !strings.Contains(string(raw), w) {
+				t.Errorf("%s lacks %q", f, w)
+			}
+		}
+	}
+	// Owner only: the folder (kubeconfig, token, Terraform state), the
+	// presigned links (build-job.yaml, kms.env) and the KMS values.
+	for f, want := range map[string]os.FileMode{sd: 0o700, filepath.Join(sd, "build-job.yaml"): 0o600,
+		filepath.Join(sd, "kms", "kms.env"): 0o600, filepath.Join(sd, "values-confidential.yaml"): 0o600, filepath.Join(sd, "kms"): 0o700} {
+		st, err := os.Stat(f)
+		if err != nil {
+			t.Errorf("%s: %v", f, err)
+		} else if st.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v", f, st.Mode().Perm(), want)
+		}
+	}
+	// The copy that a teardown on exit runs.
+	for _, f := range []string{"m2-eks.sh", "proof.sh", "m1-lib.sh"} {
+		if _, err := os.Stat(filepath.Join(sd, f)); err != nil {
+			t.Errorf("no copy of %s in the state folder: %v", f, err)
+		}
+	}
+	// The run's own log and the KMS log keep no account ID.
+	for _, f := range []string{"m2.log", "kms.log"} {
+		raw, _ := os.ReadFile(filepath.Join(sd, f))
+		if twelveDigits.Match(raw) {
+			t.Errorf("%s has a 12-digit number:\n%s", f, raw)
+		}
+	}
+}
+
+// Each phase runs alone, with its own steps only, its own cluster.sh up
+// type and TTL, and its own cost.
+func TestM2EKSPhasesAreSeparable(t *testing.T) {
+	root := m2eKit(t)
+	for _, tc := range []struct {
+		phase, steps, up string
+		has, hasNot      []string
+	}{
+		{"kvm", "up build base kvm-nodes kvm-install kvm-verify kvm-n1 kvm-features kvm-cluster kvm-off final down",
+			"--type m8i.xlarge --zones 2 --ttl 5h", []string{"nestedVirtualization: enabled", "TOTAL 199 min", "LOST mounts=", "frozen=", "--cycles 40 --idle-cycles 20"},
+			[]string{"enclaveOptions", "kms.create_key", "m2/leak-check.sh", "k8s-m2e/m2t-kvm/guest.tgz"}},
+		{"nitro", "up build base nitro-nodes nitro-install nitro-verify nitro-n1 nitro-features nitro-cluster nitro-off final down",
+			"--type m7i.xlarge --zones 2 --ttl 5h", []string{"enclaveOptions: { enabled: true }", "TOTAL 189 min", "k8s-m2e/m2t-nitro/guest.tgz"},
+			[]string{"nestedVirtualization", "kms.create_key", "m2/leak-check.sh"}},
+		{"confidential", "up build base nitro-nodes kms-up conf-install conf-verify conf-proof conf-off kms-down final down",
+			"--type m7i.xlarge --zones 2 --ttl 4h", []string{"enclaveOptions: { enabled: true }", "kms.create_key", "kms.schedule_key_deletion", "m2/leak-check.sh m2t-confidential", "TOTAL 160 min"},
+			[]string{"nestedVirtualization", "vm-bench.sh"}},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			name := "m2t-" + tc.phase
+			out, code, calls := m2eRun(t, root, nil, []string{"DRY_RUN=1"}, name, tc.phase)
+			if code != 0 || calls != "" {
+				t.Fatalf("exit %d, calls %q\n%s", code, calls, out)
+			}
+			if !strings.Contains(out, "; steps "+tc.steps+"\n") {
+				t.Errorf("steps are not %q:\n%s", tc.steps, firstLines(out, 3))
+			}
+			if !strings.Contains(out, "cluster.sh up "+name+" --karpenter --workers 0 --system 2 --system-type m7i.xlarge "+tc.up) {
+				t.Errorf("cluster.sh up is not with %q", tc.up)
+			}
+			for _, w := range tc.has {
+				if !strings.Contains(out, w) {
+					t.Errorf("lacks %q", w)
+				}
+			}
+			for _, w := range tc.hasNot {
+				if strings.Contains(out, w) {
+					t.Errorf("has %q, which is another phase's", w)
+				}
+			}
+		})
+	}
+	// Two phases given out of order still run kvm, then nitro, then
+	// confidential, with the Nitro pool made once.
+	out, code, _ := m2eRun(t, root, nil, []string{"DRY_RUN=1"}, "m2t-two", "confidential", "nitro")
+	if code != 0 || !strings.Contains(out, "steps up build base nitro-nodes nitro-install nitro-verify nitro-n1 nitro-features nitro-cluster nitro-off kms-up conf-install") {
+		t.Errorf("exit %d; nitro then confidential not in order:\n%s", code, firstLines(out, 3))
+	}
+	if n := strings.Count(out, "enclaveOptions: { enabled: true }"); n != 1 {
+		t.Errorf("the Nitro pool is applied %d times, want once", n)
+	}
+	// scope must: the should scenarios are skipped, the run is shorter.
+	out, code, _ = m2eRun(t, root, nil, []string{"DRY_RUN=1", "M2E_SCOPE=must"}, "m2t-must", "kvm")
+	if code != 0 || !strings.Contains(out, "TOTAL 168 min") {
+		t.Errorf("exit %d; scope must is not 168 min", code)
+	}
+	if strings.Contains(out, "LOST mounts=") || strings.Contains(out, "frozen=") || !strings.Contains(out, "--cycles 20 --idle-cycles 10") {
+		t.Error("scope must still runs the lost-worker or lease checks, or the full SP-A cycles")
+	}
+}
+
+func firstLines(s string, n int) string {
+	l := strings.SplitN(s, "\n", n+1)
+	if len(l) > n {
+		l = l[:n]
+	}
+	return strings.Join(l, "\n")
+}
+
+// estimate makes nothing; past the ceiling it refuses (exit 3), and a live
+// up refuses before cluster.sh up is ever called.
+func TestM2EKSCeiling(t *testing.T) {
+	root := m2eKit(t)
+	out, code, calls := m2eRun(t, root, nil, nil, "m2t-est", "estimate", "kvm")
+	if code != 0 || calls != "" || !strings.Contains(out, "TOTAL 199 min") {
+		t.Fatalf("estimate kvm: exit %d, calls %q\n%s", code, calls, out)
+	}
+	out, code, calls = m2eRun(t, root, nil, []string{"M2E_CEILING=5"}, "m2t-est", "estimate", "kvm")
+	if code != 3 || calls != "" || !strings.Contains(out, "REFUSED: the stop $5.50 passes the ceiling $5.00") {
+		t.Fatalf("estimate past the ceiling: exit %d, calls %q\n%s", code, calls, out)
+	}
+	// A live run: the AWS CLI is new enough for the leak check, every other
+	// call fails and is recorded. up runs the estimate first and stops.
+	aws := m2eNewAWS
+	out, code, calls = m2eRun(t, root, map[string]string{"aws": aws}, []string{"M2E_CEILING=6"}, "m2t-live", "kvm")
+	if code != 3 || !strings.Contains(out, "REFUSED: the worst case $6.55 passes the ceiling $6.00") {
+		t.Fatalf("a live kvm run past the ceiling: exit %d\n%s", code, out)
+	}
+	if calls != "" {
+		t.Fatalf("a refused run called a tool:\n%s", calls)
+	}
+	if _, err := os.Stat(filepath.Join(root, "integration-tests", "k8s", ".state", "m2t-live", "cost-start")); err == nil {
+		t.Error("a refused run started its cost clock")
+	}
+}
+
+// A bad setting, phase or step, or a Nitro run without the guest files,
+// runs nothing: exit 2, before any tool.
+func TestM2EKSRejectsBadInput(t *testing.T) {
+	root := m2eKit(t)
+	for _, tc := range []struct {
+		env  []string
+		args []string
+		says string
+	}{
+		{[]string{"DRY_RUN=2"}, []string{"m2t-bad", "kvm"}, "DRY_RUN must be 0 or 1"},
+		{nil, []string{"M2T-bad", "kvm"}, "is not a run name"},
+		{nil, []string{"m2t-bad-", "kvm"}, "is not a run name"},
+		{nil, []string{"m2t-bad", "kvm", "gpu"}, "unknown phase gpu"},
+		{nil, []string{"m2t-bad", "kvm-n2"}, "unknown step kvm-n2"},
+		{[]string{"M2E_WORKERS=1"}, []string{"m2t-bad", "kvm"}, "M2E_WORKERS is 2 to 6"},
+		{[]string{"M2E_SCOPE=some"}, []string{"m2t-bad", "kvm"}, "M2E_SCOPE is all or must"},
+		{[]string{"M2E_KVM_TYPE=m6i.xlarge"}, []string{"m2t-bad", "kvm"}, "has no nested virtualization"},
+		{[]string{"M2E_KVM_TYPE=m8i-flex.xlarge"}, []string{"m2t-bad", "kvm"}, "has no nested virtualization"},
+		{[]string{"M2E_NITRO_TYPE=m7i-flex.xlarge"}, []string{"m2t-bad", "nitro"}, "cannot run Nitro Sandboxes"},
+		{[]string{"M2E_NITRO_TYPE=m7i.large"}, []string{"m2t-bad", "nitro"}, "cannot run Nitro Sandboxes"},
+		{[]string{"M2E_NITRO_POOL=6GB"}, []string{"m2t-bad", "nitro"}, "M2E_NITRO_POOL is <size>G@0"},
+		{[]string{"M2E_CEILING=lots"}, []string{"m2t-bad", "kvm"}, "M2E_CEILING is a number"},
+		{[]string{"M2E_TTL_HOURS=24"}, []string{"m2t-bad", "kvm"}, "M2E_TTL_HOURS is at most 12"},
+		{nil, []string{"m2t-bad", "nitro"}, "set M2E_GUEST_DIR"},
+		{nil, []string{"m2t-bad", "confidential"}, "set M2E_GUEST_DIR"},
+	} {
+		t.Run(strings.Join(append(tc.env, tc.args...), " "), func(t *testing.T) {
+			out, code, calls := m2eRun(t, root, nil, tc.env, tc.args...)
+			if code != 2 || !strings.Contains(out, tc.says) || !strings.Contains(out, "nothing ran") {
+				t.Errorf("exit %d, want 2 and %q:\n%s", code, tc.says, out)
+			}
+			if calls != "" {
+				t.Errorf("it called tools:\n%s", calls)
+			}
+		})
+	}
+	// Guest files that are not the commit's are refused before any AWS call.
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "nitro-guest-kernel_x86_64.bzImage"), "not a kernel")
+	out, code, calls := m2eRun(t, root, map[string]string{"aws": m2eNewAWS}, []string{"M2E_GUEST_DIR=" + dir}, "m2t-guest", "nitro")
+	if code != 2 || !strings.Contains(out, "are not the ones commit") || calls != "" {
+		t.Errorf("bad guest files: exit %d, calls %q\n%s", code, calls, out)
+	}
+}
+
+// The kit's shell is valid bash (bash 5 and macOS's 3.2 parse it; the pod
+// script runs on bash 5) and shellcheck-clean at warning level when
+// shellcheck is installed.
+func TestM2EKSScriptsAreValid(t *testing.T) {
+	scripts := []string{k8sFile(t, "m2-eks", "m2-eks.sh"), k8sFile(t, "m2-eks", "proof.sh"), k8sFile(t, "m2-eks", "vm-bench.sh")}
+	bashes := []string{bash4(t)}
+	if v := bashMajor("/bin/bash"); v > 0 && v < 4 {
+		bashes = append(bashes, "/bin/bash")
+	}
+	for _, b := range bashes {
+		for _, s := range scripts {
+			if out, err := exec.Command(b, "-n", s).CombinedOutput(); err != nil {
+				t.Errorf("%s -n %s: %v\n%s", b, s, err, out)
+			}
+		}
+	}
+	if _, err := exec.LookPath("shellcheck"); err != nil {
+		t.Log("shellcheck is not installed; only bash -n ran")
+		return
+	}
+	cmd := exec.Command("shellcheck", append([]string{"-S", "warning", "-x", "-P", "SCRIPTDIR"}, scripts...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("shellcheck: %v\n%s", err, out)
+	}
+}
+
+// The NodeClasses use only the fields Karpenter 1.15.1's EC2NodeClass has
+// for each pool, and never both on one machine.
+func TestM2EKSNodeClasses(t *testing.T) {
+	kvm, err := os.ReadFile(k8sFile(t, "m2-eks", "nodes-kvm.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nitro, err := os.ReadFile(k8sFile(t, "m2-eks", "nodes-nitro.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	strip := func(b []byte) string { return regexp.MustCompile(`(?m)^#.*\n`).ReplaceAllString(string(b), "") }
+	k, n := strip(kvm), strip(nitro)
+	for _, tc := range []struct {
+		doc, want string
+	}{
+		{k, "  cpuOptions: { nestedVirtualization: enabled }\n"},
+		{n, "  enclaveOptions: { enabled: true }\n"},
+		{n, "\n@@USERDATA@@\n"},
+	} {
+		if !strings.Contains(tc.doc, tc.want) {
+			t.Errorf("lacks %q", tc.want)
+		}
+	}
+	if strings.Contains(k, "enclaveOptions") || strings.Contains(n, "cpuOptions") {
+		t.Error("a pool asks for both nested virtualization and Nitro Enclaves (AWS allows one per machine)")
+	}
+	for name, doc := range map[string]string{"kvm": k, "nitro": n} {
+		for _, w := range []string{
+			"apiVersion: karpenter.k8s.aws/v1\nkind: EC2NodeClass", "apiVersion: karpenter.sh/v1\nkind: NodePool",
+			"httpTokens: required, httpPutResponseHopLimit: 1", `"aerol:run": "@@NAME@@"`, `"aerol:ttl": "@@TTL@@"`,
+			"values: [on-demand]", `cpu: "@@MAX_CPU@@"`, "consolidationPolicy: WhenEmpty", "terminationGracePeriod: 10m",
+			"encrypted: true", "values: [@@ZONES@@]",
+		} {
+			if !strings.Contains(doc, w) {
+				t.Errorf("nodes-%s.yaml lacks %q", name, w)
+			}
+		}
+	}
+}
+
+// The chart renders with each phase's values (helm template, offline), and
+// the workers run the preflight and settings the phase needs.
+func TestM2EKSValuesRenderTheChart(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm is not installed")
+	}
+	root := m2eKit(t)
+	if out, code, _ := m2eRun(t, root, nil, []string{"DRY_RUN=1"}, "m2t-chart", "all"); code != 0 {
+		t.Fatalf("dry run: exit %d\n%s", code, out)
+	}
+	sd := filepath.Join(root, "integration-tests", "k8s", ".state", "m2t-chart")
+	chart := filepath.Join(repoRoot(t), "charts", "aerolvm")
+	for _, tc := range []struct {
+		files []string
+		want  []string
+	}{
+		{[]string{"values.yaml", "values-kvm.yaml"}, []string{`"preflight", "--pod", "--kvm"`, `SB_HOST_RUNTIMES, value: "docker,gvisor,firecracker"`, "SB_FIRECRACKER_VMM_POOL_ENABLED", "name: firecracker-kvm"}},
+		{[]string{"values.yaml", "values-nitro.yaml"}, []string{`"preflight", "--pod", "--nitro"`, `SB_HOST_RUNTIMES, value: "docker,gvisor,firecracker-nitro"`, "SB_FIRECRACKER_NITRO_PARKED_POOL", "name: firecracker-nitro"}},
+		{[]string{"values.yaml", "values-nitro.yaml", "values-confidential.yaml"}, []string{`SB_FIRECRACKER_NITRO_MODE, value: "confidential"`, `SB_FIRECRACKER_NITRO_PROFILE, value: "sealed"`, "SB_CONFIDENTIAL_KMS_KEY_ARN", "SB_IDENTITY_ISSUER_URL"}},
+	} {
+		args := []string{"template", "aerolvm", chart, "-n", "aerolvm-system"}
+		for _, f := range tc.files {
+			args = append(args, "-f", filepath.Join(sd, f))
+		}
+		out, err := exec.Command(helm, args...).CombinedOutput()
+		if err != nil {
+			t.Errorf("helm template with %v: %v\n%s", tc.files, err, firstLines(string(out), 20))
+			continue
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(string(out), w) {
+				t.Errorf("the chart with %v lacks %q", tc.files, w)
+			}
+		}
+	}
+}
+
+// --- cost.py ---------------------------------------------------------------
+
+func m2eCost(t *testing.T, env []string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command("python3", append([]string{"-I", k8sFile(t, "m2-eks", "cost.py")}, args...)...)
+	cmd.Env = append(m2eEnviron(), env...)
+	out, err := cmd.CombinedOutput()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), code
+}
+
+func TestM2EKSCostModel(t *testing.T) {
+	needTools(t, "python3")
+	// The one list of steps: kvm, nitro, confidential, whatever the order
+	// given; confidential alone brings the Nitro pool.
+	out, _ := m2eCost(t, nil, "--phases", "confidential,kvm", "--list-steps")
+	if got := strings.Join(strings.Fields(out), " "); got != "up build base kvm-nodes kvm-install kvm-verify kvm-n1 kvm-features kvm-cluster kvm-off nitro-nodes kms-up conf-install conf-verify conf-proof conf-off kms-down final down" {
+		t.Errorf("steps: %s", got)
+	}
+	// Each run's planned, margin, worst, TTL and stop.
+	for _, tc := range []struct {
+		phases, scope string
+		want          map[string]float64
+		ttl           int
+	}{
+		{"kvm", "all", map[string]float64{"planned": 3.80, "margin": 4.63, "worst": 6.55, "limit": 5.50}, 5},
+		{"nitro", "all", map[string]float64{"planned": 3.54, "margin": 4.30, "worst": 6.40, "limit": 5.00}, 5},
+		{"confidential", "all", map[string]float64{"planned": 3.03, "margin": 3.65, "worst": 5.76, "limit": 4.50}, 4},
+		{"kvm,nitro,confidential", "all", map[string]float64{"planned": 6.99, "margin": 8.60, "worst": 11.83, "limit": 10.00}, 9},
+		{"kvm,nitro,confidential", "must", map[string]float64{"planned": 5.73, "margin": 7.03, "worst": 9.45, "limit": 8.50}, 7},
+	} {
+		js := filepath.Join(t.TempDir(), "e.json")
+		if out, code := m2eCost(t, nil, "--phases", tc.phases, "--scope", tc.scope, "--json", js); code != 0 {
+			t.Fatalf("%s: exit %d\n%s", tc.phases, code, out)
+		}
+		var got map[string]any
+		raw, _ := os.ReadFile(js)
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range tc.want {
+			if g, _ := got[k].(float64); fmt.Sprintf("%.2f", g) != fmt.Sprintf("%.2f", v) {
+				t.Errorf("%s %s: %s %.2f, want %.2f", tc.phases, tc.scope, k, g, v)
+			}
+		}
+		if g, _ := got["ttl_hours"].(float64); int(g) != tc.ttl {
+			t.Errorf("%s: TTL %v h, want %d", tc.phases, got["ttl_hours"], tc.ttl)
+		}
+	}
+	// The worst case counts the KMS keys' 7-day wait; the planned cost only
+	// their hours.
+	out, _ = m2eCost(t, nil, "--phases", "confidential")
+	if !strings.Contains(out, "worst counts 7 days each: $0.47") {
+		t.Errorf("no KMS wait in the worst case:\n%s", out)
+	}
+	// A price can be set; a type with none is refused (3); bad input is 2.
+	if out, code := m2eCost(t, []string{"M2E_PRICE_M8I_XLARGE=0.5"}, "--phases", "kvm"); code != 0 || !strings.Contains(out, "with the kvm pool 2.056") {
+		t.Errorf("M2E_PRICE_ not used: exit %d\n%s", code, out)
+	}
+	if out, code := m2eCost(t, nil, "--phases", "kvm", "--kvm-type", "m8i.8xlarge"); code != 3 || !strings.Contains(out, "REFUSED: no price for m8i.8xlarge") {
+		t.Errorf("no price: exit %d\n%s", code, out)
+	}
+	for _, args := range [][]string{{"--phases", "gpu"}, {"--phases", "kvm", "--workers", "1"}, {"--phases", "kvm", "--kvm-type", "m8i"}} {
+		if out, code := m2eCost(t, nil, args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2\n%s", args, code, out)
+		}
+	}
+	// --running: each finished step at its own machines, the rest planned;
+	// past the stop, exit 4.
+	now := time.Now().Unix()
+	times := filepath.Join(t.TempDir(), "times")
+	mustWrite(t, times, fmt.Sprintf("up %d %d\nbuild %d %d\nbogus 1 2\n", now-3600, now-2400, now-2400, now-1200))
+	out, code := m2eCost(t, nil, "--phases", "kvm", "--running", "--cell-start", fmt.Sprint(now-3600), "--times", times, "--limit", "5.5")
+	if code != 0 || !strings.Contains(out, "with 10 steps left") {
+		t.Errorf("running: exit %d\n%s", code, out)
+	}
+	out, code = m2eCost(t, nil, "--phases", "kvm", "--running", "--cell-start", fmt.Sprint(now-3600), "--times", times, "--limit", "3")
+	if code != 4 || !strings.Contains(out, "COST STOP") {
+		t.Errorf("past the stop: exit %d, want 4\n%s", code, out)
+	}
+	// The gap after the last step is priced at the biggest pool.
+	m := regexp.MustCompile(`COST spent \$([0-9.]+)`).FindStringSubmatch(out)
+	if v, err := strconv.ParseFloat(m1(m), 64); err != nil || v < 0.60 {
+		t.Errorf("an hour with 20 minutes not in a step should cost at least $0.60 here:\n%s", out)
+	}
+}
+
+// --- the proof's verdicts ---------------------------------------------------
+
+// m2eProof runs body with m1-lib.sh and proof.sh sourced, the API and
+// kubectl replaced by the case's functions, and result writing to a file.
+// It returns the result lines and the output.
+func m2eProof(t *testing.T, body string) (string, string) {
+	t.Helper()
+	bash := bash4(t)
+	needTools(t, "jq")
+	dir := t.TempDir()
+	sd := filepath.Join(dir, "sd")
+	if err := os.MkdirAll(filepath.Join(sd, "evidence"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	script := "set -euo pipefail\nsd=" + q(sd) + "\ndry=0\nname=m2t\nsha=0\nK8S=" + q(k8sFile(t)) + "\nM1LIB_KIT=m2\n" +
+		"source " + q(k8sFile(t, "m1", "m1-lib.sh")) + "\nsource " + q(k8sFile(t, "m2-eks", "proof.sh")) + "\n" +
+		"result() { echo \"$1 $2 $3\" >> \"$sd/results\"; }\nsay() { :; }\nsleep() { :; }\n" + body
+	p := filepath.Join(dir, "case.sh")
+	mustWrite(t, p, script)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, p)
+	cmd.Env = m2eEnviron()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("case: %v\n%s", err, out)
+	}
+	return readLog(t, filepath.Join(sd, "results")), string(out)
+}
+
+func TestM2EKSProofVerdicts(t *testing.T) {
+	runtimes := `{"runtimes":[{"name":"firecracker","available":true,"features":{"snapshots":true,"pause":true,"moves":"memory","warm_pool":"snapshot","confidential":false}},
+{"name":"firecracker-nitro","available":true,"features":{"snapshots":false,"pause":false,"moves":"none","warm_pool":"parked","confidential":true}}]}`
+	audit := func(att, rel int, otherReason bool) string {
+		var ev []string
+		for i := 0; i < att; i++ {
+			ev = append(ev, `{"kind":"guest_attestation","reason":"verified","result":"success"}`)
+		}
+		for i := 0; i < rel; i++ {
+			r := "release=attested profile=sealed"
+			if otherReason {
+				r = "release=plain"
+			}
+			ev = append(ev, `{"kind":"identity.token_issued","reason":"`+r+`","result":"success"}`)
+		}
+		ev = append(ev, `{"kind":"guest_attestation","reason":"guest_failed","result":"failure"}`)
+		return `{"events":[` + strings.Join(ev, ",") + `]}`
+	}
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"wants passes on the value", `wants x REACHED REACHED d`, "PASS x d"},
+		{"wants fails on another", `wants x REACHED BLOCKED d`, "FAIL x d: got REACHED, want BLOCKED"},
+		{"wants says not proven on no answer", `wants x "" BLOCKED d`, "NOT-PROVEN x the check could not run"},
+		{"refused: a listed code with an error", `api() { echo 409; echo '{"error":"pause_unsupported"}'; }; refused r "400 409" POST /x`, "PASS r refused with 409: pause_unsupported"},
+		{"refused: a 200 is no refusal", `api() { echo 200; echo '{"id":"x"}'; }; refused r "400 409" POST /x`, "FAIL r want one of 400 409"},
+		{"refused: a code with no error body", `api() { echo 409; echo '{}'; }; refused r "400 409" POST /x`, "FAIL r want one of 400 409"},
+		{"runtimes table: KVM", `api() { echo 200; echo ` + "'" + runtimes + "'" + `; }; f_runtimes kvm firecracker true true memory snapshot`, "PASS kvm-runtimes-table"},
+		{"runtimes table: Nitro says no pause", `api() { echo 200; echo ` + "'" + runtimes + "'" + `; }; f_runtimes nitro firecracker-nitro false false none parked`, "PASS nitro-runtimes-table"},
+		{"runtimes table: a wrong feature", `api() { echo 200; echo ` + "'" + runtimes + "'" + `; }; f_runtimes nitro firecracker-nitro false true none parked`, "FAIL nitro-runtimes-table"},
+		{"runtimes table: confidential", `api() { echo 200; echo ` + "'" + runtimes + "'" + `; }; f_runtimes conf firecracker-nitro false false none parked true`, "PASS conf-runtimes-table"},
+		{"audited: enough of both", `api() { echo 200; echo '` + audit(2, 2, false) + `'; }; audited a sb 2`, "PASS a sb: 2 verified attestations, 2 tokens"},
+		{"audited: one release short", `api() { echo 200; echo '` + audit(2, 1, false) + `'; }; audited a sb 2`, "FAIL a sb: 2 verified attestations, 1 tokens"},
+		{"audited: a release not after an attestation", `api() { echo 200; echo '` + audit(1, 1, true) + `'; }; audited a sb 1`, "FAIL a sb: 1 verified attestations, 0 tokens"},
+		{"kept counting", `t0=$(( $(date +%s) - 20 )); kept_counting 30 10 "$t0" && result PASS k ok || result FAIL k no`, "PASS k ok"},
+		{"stopped counting", `t0=$(( $(date +%s) - 20 )); kept_counting 12 10 "$t0" && result PASS k ok || result FAIL k no`, "FAIL k no"},
+		{"canary: the right SHA and a new boot", `aws() { echo "abc boot-2"; }; b="$(canary_put bkt key abc boot-1)"; result INFO c "$b"`, "INFO c boot-2"},
+		{"canary: the same boot is not a new run", `aws() { echo "abc boot-1"; }; b="$(canary_put bkt key abc boot-1)"; result INFO c "[$b]"`, "INFO c []"},
+		{"canary: another SHA is not the sealed value", `aws() { echo "zzz boot-2"; }; b="$(canary_put bkt key abc "")"; result INFO c "[$b]"`, "INFO c []"},
+		{"idpat does not match itself", `result INFO idp "$(idpat sb-1)"`, "INFO idp [s]b-1"},
+		{"default runtime gvisor", `api() { case "$1 $2" in "POST /v1/sandboxes") echo 200; echo '{"id":"sb1"}';; "GET /v1/sandboxes/sb1") echo 200; echo '{"runtime":"gvisor"}';; *) echo 200; echo '{}';; esac; }; c_default_runtime kvm`, "PASS kvm-default-runtime"},
+		{"default runtime a VM", `api() { case "$1 $2" in "POST /v1/sandboxes") echo 200; echo '{"id":"sb1"}';; "GET /v1/sandboxes/sb1") echo 200; echo '{"runtime":"firecracker"}';; *) echo 200; echo '{}';; esac; }; c_default_runtime kvm`, "FAIL kvm-default-runtime"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, out := m2eProof(t, tc.body)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want a line with %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// The egress check: a failed control makes the blocks NOT-PROVEN, never a
+// PASS; with the control up, a VM that reaches the metadata service fails.
+func TestM2EKSEgressNeedsItsControl(t *testing.T) {
+	stub := `worker_pods() { echo w1 w2; }; serving() { return 0; }; kr() { echo 10.0.0.9; }; api_cordon() { :; }; api_uncordon() { :; }
+create() { echo "sb$RANDOM"; }
+api() { case "$1" in DELETE) echo 200; echo '{}';; *) echo 200; echo '{}';; esac; }
+`
+	got, _ := m2eProof(t, stub+`sh_in() { case "$2" in *example.com*) echo BLOCKED;; *) echo BLOCKED;; esac; }; c_egress kvm firecracker`)
+	if !strings.Contains(got, "NOT-PROVEN kvm-egress the control failed") || strings.Contains(got, "PASS") {
+		t.Errorf("a failed control: %q", got)
+	}
+	// IMDSv2 answers a token-less GET with 401: wget fails, but the VM reached
+	// it. The probe is a TCP connection, so that is a FAIL.
+	got, _ = m2eProof(t, stub+`sh_in() { case "$2" in "wget"*169.254.169.254*) echo BLOCKED;; *"nc -w 5 169.254.169.254 80"*) echo REACHED;; *127.0.0.1*) echo REACHED;; *"ip -4"*) echo 172.16.0.3;; *example.com*) echo REACHED;; *) echo BLOCKED;; esac; }; c_egress kvm firecracker`)
+	for _, w := range []string{"PASS kvm-egress-control", "FAIL kvm-egress-imds", "PASS kvm-egress-kubeapi", "PASS kvm-egress-other-worker", "PASS kvm-isolation-vm-to-vm"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("lacks %q in %q", w, got)
+		}
+	}
+	// No TCP connection to the metadata service: a PASS.
+	got, _ = m2eProof(t, stub+`sh_in() { case "$2" in *169.254.169.254*) echo BLOCKED;; *example.com*) echo REACHED;; *) echo BLOCKED;; esac; }; c_egress kvm firecracker`)
+	if !strings.Contains(got, "PASS kvm-egress-imds") {
+		t.Errorf("a blocked metadata service is not a PASS: %q", got)
+	}
+}
+
+// m1 is a regexp match's first group, or "" when there is no match.
+func m1(m []string) string {
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+// m2eNewAWS is a fake aws new enough for the leak check (its --version),
+// that records every other call and fails it.
+const m2eNewAWS = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'aws-cli/2.35.0 Python/3.13'; exit 0; fi\necho \"aws $*\" >> \"$CALLS\"\nexit 99\n"
+
+// m2eFuncs runs body after the named functions of m2-eks.sh, with the
+// stubs in pre, under errexit; it returns the output and the exit code.
+func m2eFuncs(t *testing.T, pre string, fns []string, body string) (string, int) {
+	t.Helper()
+	bash := bash4(t)
+	var b strings.Builder
+	b.WriteString("set -euo pipefail\n" + pre + "\n")
+	for _, fn := range fns {
+		b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", fn))
+	}
+	b.WriteString(body + "\n")
+	p := filepath.Join(t.TempDir(), "case.sh")
+	mustWrite(t, p, b.String())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bash, p)
+	cmd.Env = m2eEnviron()
+	out, err := cmd.CombinedOutput()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), code
+}
+
+// nitro-nodes makes no Nitro machine while a machine of the KVM pool is
+// left (AWS allows nested virtualization or Nitro Enclaves on a machine,
+// never both, and the cost counts one pool at a time).
+func TestM2EKSNitroWaitsForKVM(t *testing.T) {
+	sd := t.TempDir()
+	pre := "sd=" + sd + "\ndry=0\nname=m2t\nnworkers=3\nkvm_type=m8i.xlarge\nnitro_type=m7i.xlarge\nnitro_pool=6G@0\ndisk=60\n" +
+		"HERE=" + k8sFile(t, "m2-eks") + "\nREPO=" + repoRoot(t) + "\nALPINE=alpine\n" +
+		`gate() { :; }
+say() { echo "SAY $*"; }
+result() { echo "RESULT $*"; }
+kr() { case "$*" in *firecracker-kvm*) echo node/ip-10-0-0-9 ;; esac; }
+k() { echo "K $*"; cat > /dev/null 2>&1 || true; }
+tfout() { echo '["us-east-1a","us-east-1b"]'; }
+wait_until() { return 1; }
+node_sh() { :; }`
+	// The one-line helpers come from the script by their line.
+	for _, fn := range []string{"pool_label", "pool_type", "cpus_of", "no_pool_nodes"} {
+		pre += "\n" + m2eLine(t, fn)
+	}
+	out, code := m2eFuncs(t, pre, []string{"pool_nodes"}, `pool_nodes nitro`)
+	if code == 0 || !strings.Contains(out, "SAY nitro-nodes: machines of the KVM pool are still there") {
+		t.Errorf("exit %d, want a refusal:\n%s", code, out)
+	}
+	if strings.Contains(out, "K apply") {
+		t.Errorf("it applied a Nitro NodePool while a KVM machine was left:\n%s", out)
+	}
+}
+
+// The KMS pieces are never left behind by a stop: kms-up writes kms-made
+// before it makes anything, and down runs kms-down whenever kms-made is
+// there and kms-done is not, whatever phases the run names; then the KMS
+// leak check runs after cluster.sh down.
+func TestM2EKSDownCleansKMS(t *testing.T) {
+	sd := t.TempDir()
+	k8s := t.TempDir()
+	calls := filepath.Join(t.TempDir(), "calls")
+	if err := os.MkdirAll(filepath.Join(k8s, "m2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(k8s, "m2", "leak-check.sh"), "#!/bin/sh\necho \"m2-leak-check $* M2_STATE=$M2_STATE\" >> "+calls+"\n")
+	if err := os.Chmod(filepath.Join(k8s, "m2", "leak-check.sh"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pre := "sd=" + sd + "\ndry=0\nname=m2t\nphases=kvm\nK8S=" + k8s + "\nREGION=us-east-1\nrelease=aerolvm\nns=aerolvm-system\nworkers=aerolvm-workers\ndown_failed=0\nCALLS=" + calls + `
+same_account() { :; }; gw_keeper_stop() { :; }; record_ids() { :; }; ctx_ok() { return 1; }
+say() { :; }; result() { echo "RESULT $*" >> "$CALLS"; }; masked() { cat; }
+x() { echo "x $*" >> "$CALLS"; }
+kms_aws() { [ -f "$sd/kms-made" ] && echo "kms_aws $1 (kms-made there)" >> "$CALLS" || echo "kms_aws $1 (no kms-made)" >> "$CALLS"; }
+run_leak_check() { echo "m1-leak-check $*" >> "$CALLS"; }
+cost_check() { return 0; }; bucket_name() { echo bucket; }; gate() { :; }; kms_pcrs() { echo /dev/null; }`
+	pre += "\n" + m2eLine(t, "has")
+	fns := []string{"step_kms_up", "step_kms_down", "step_down"}
+	// kms-up: the marker first.
+	if out, code := m2eFuncs(t, pre, fns, `step_kms_up`); code != 0 {
+		t.Fatalf("kms-up: exit %d\n%s", code, out)
+	}
+	if got := readLog(t, calls); !strings.Contains(got, "kms_aws up (kms-made there)") {
+		t.Fatalf("kms-up called AWS before it wrote kms-made:\n%s", got)
+	}
+	// down after a stop between kms-up and kms-down, in a run whose phases
+	// say kvm (a run resumed by hand): kms-down runs, before cluster.sh down;
+	// the KMS leak check after it.
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := m2eFuncs(t, pre, fns, `step_down`); code != 0 {
+		t.Fatalf("down: exit %d\n%s", code, out)
+	}
+	got := readLog(t, calls)
+	inOrder(t, got, "kms_aws down", "x "+k8s+"/cluster.sh down m2t", "m1-leak-check", "m2-leak-check m2t M2_STATE="+sd)
+	if _, err := os.Stat(filepath.Join(sd, "kms-done")); err != nil {
+		t.Errorf("kms-done not written after kms-down: %v", err)
+	}
+	// A second down does not ask KMS again.
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := m2eFuncs(t, pre, fns, `step_down`); code != 0 {
+		t.Fatalf("second down: exit %d\n%s", code, out)
+	}
+	if got := readLog(t, calls); strings.Contains(got, "kms_aws") || !strings.Contains(got, "m2-leak-check") {
+		t.Errorf("second down:\n%s", got)
+	}
+}
+
+// m2eLine is a one-line function of m2-eks.sh ("name() { ...; }"), which
+// shellFunc cannot cut out.
+func m2eLine(t *testing.T, name string) string {
+	t.Helper()
+	src, err := os.ReadFile(k8sFile(t, "m2-eks", "m2-eks.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + `\(\) \{ .*\}$`).Find(src)
+	if m == nil {
+		t.Fatalf("no one-line %s() in m2-eks.sh", name)
+	}
+	return string(m)
+}
+
+// Before the chart: a pool machine must have room for the worker pod the
+// operator will ask for (the machine's memory x 0.92 less 1 GiB). A Nitro
+// machine sets its memory pool aside at boot; if that leaves too little,
+// nodes stops the run there, before any install.
+func TestM2EKSNodeRoom(t *testing.T) {
+	for _, tc := range []struct {
+		alloc, mem string
+		pass       bool
+	}{
+		{"15500000Ki", "16", true}, // about 15136 MiB; a 16 GiB machine needs 14064
+		{"9800000Ki", "16", false}, // about 9570 MiB: a 6 GiB pool's machine, sized as the stack does
+		{"9800000Ki", "", true},    // the default: 16 - 6 - 1 = 9 GiB needs 7463
+		{"15Gi", "", true},
+		{"7000Mi", "", false},
+	} {
+		t.Run(tc.alloc+"/"+tc.mem, func(t *testing.T) {
+			sd := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(sd, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pre := "sd=" + sd + "\ndry=0\nname=m2t\nnworkers=3\nkvm_type=m8i.xlarge\nnitro_type=m7i.xlarge\nnitro_pool=6G@0\ndisk=60\n" +
+				"M2E_NITRO_MEM_GIB=" + tc.mem + "\n[ -n \"$M2E_NITRO_MEM_GIB\" ] || unset M2E_NITRO_MEM_GIB\n" +
+				"HERE=" + k8sFile(t, "m2-eks") + "\nREPO=" + repoRoot(t) + "\nALPINE=alpine\n" +
+				`gate() { :; }
+say() { echo "SAY $*"; }
+result() { echo "RESULT $*"; }
+kr() { case "$*" in *allocatable*) echo "` + tc.alloc + `" ;; *"-o name"*) ;; *) echo ip-10-0-0-9 ;; esac; }
+k() { cat > /dev/null 2>&1 || true; }
+tfout() { echo '["us-east-1a","us-east-1b"]'; }
+wait_until() { return 0; }
+node_sh() { echo "NE=yes KVM=no POOL=nitro_enclaves.mempool=6G@0 SLOTS=4 KERNEL=6.18"; }
+ev() { cat > "$1"; }`
+			for _, fn := range []string{"pool_label", "pool_type", "cpus_of", "no_pool_nodes"} {
+				pre += "\n" + m2eLine(t, fn)
+			}
+			out, code := m2eFuncs(t, pre, []string{"pool_mem_gib", "mib_of", "pool_nodes"}, `pool_nodes nitro`)
+			if tc.pass && (code != 0 || !strings.Contains(out, "RESULT PASS nitro-node-room")) {
+				t.Errorf("want room: exit %d\n%s", code, out)
+			}
+			if !tc.pass && (code == 0 || !strings.Contains(out, "RESULT FAIL nitro-node-room") || !strings.Contains(out, "set M2E_NITRO_MEM_GIB lower")) {
+				t.Errorf("want a stop: exit %d\n%s", code, out)
+			}
+			// The stack's own sizing (16 GiB on an xlarge), as evidence: it fits
+			// only on a machine with the 16 GiB worker's room.
+			fits := tc.alloc == "15500000Ki" || tc.alloc == "15Gi"
+			if want := map[bool]string{true: "fits", false: "does not fit"}[fits]; !strings.Contains(out, "RESULT INFO nitro-node-room-stack") || !strings.Contains(out, "MiB: "+want) {
+				t.Errorf("the stack's sizing line, want %q:\n%s", want, out)
+			}
+		})
+	}
+}
+
+// The nc checks need nc: with no TCP connection to a public site, the
+// Kubernetes API and other-worker checks say NOT-PROVEN, never PASS.
+func TestM2EKSEgressNeedsWorkingNC(t *testing.T) {
+	stub := `worker_pods() { echo w1 w2; }; serving() { return 0; }; kr() { echo 10.0.0.9; }; api_cordon() { :; }; api_uncordon() { :; }
+create() { echo "sb$RANDOM"; }
+api() { echo 200; echo '{}'; }
+sh_in() { case "$2" in "wget"*example.com*) echo REACHED;; *) echo BLOCKED;; esac; }
+`
+	got, _ := m2eProof(t, stub+`c_egress kvm firecracker`)
+	for _, w := range []string{"PASS kvm-egress-control", "NOT-PROVEN kvm-egress-imds", "NOT-PROVEN kvm-egress-kubeapi", "NOT-PROVEN kvm-egress-other-worker"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("lacks %q in %q", w, got)
+		}
+	}
+	if strings.Contains(got, "PASS kvm-egress-imds") || strings.Contains(got, "PASS kvm-egress-kubeapi") || strings.Contains(got, "PASS kvm-egress-other-worker") {
+		t.Errorf("an nc check passed with no working nc: %q", got)
+	}
+}
+
+// m2eStopStub is a stand-in sandbox for f_stop_start: the stop answers
+// STOP_CODE and, unless NOOP is set, makes the status "stopped"; the start
+// answers START_CODE and makes it "started"; the boot ID is BOOT_AFTER
+// after the start; the counter answers each read from $sd/counts in turn;
+// now and sleep run a clock in $sd/clock.
+const m2eStopStub = `echo 1000 > "$sd/clock"; echo started > "$sd/status"; printf '%s\n' $COUNTS > "$sd/counts"
+now() { cat "$sd/clock"; }
+sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
+create() { echo sb1; }
+api() {
+  case "$1 $2" in
+    "POST /v1/sandboxes/sb1/stop") echo "$STOP_CODE"; echo '{}'; [[ "$STOP_CODE" =~ ^2 && -z "${NOOP:-}" ]] && echo stopped > "$sd/status"; true ;;
+    "POST /v1/sandboxes/sb1/start") echo "${START_CODE:-200}"; echo '{}'; echo started > "$sd/status"; : > "$sd/started" ;;
+    "GET /v1/sandboxes/sb1") echo 200; echo "{\"status\":\"$(cat "$sd/status")\"}" ;;
+    *) echo 200; echo '{}' ;;
+  esac
+}
+sh_in() {
+  case "$2" in
+    "echo ok") echo ok ;;
+    *setsid*) echo started ;;
+    *boot_id*) if [[ -f "$sd/started" ]]; then echo "${BOOT_AFTER:-b1}"; else echo b1; fi ;;
+    *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
+    *"cat /root/marker"*) echo m2e-disk ;;
+    *) echo ;;
+  esac
+}
+`
+
+// A stop and a start pass only when both answer 2xx, the sandbox is
+// stopped between them, and (KVM) the memory came back: the same boot ID,
+// a counter that went on but missed the pause; (Nitro) a new boot from the
+// kept disk. A stop that is refused or does nothing never passes.
+func TestM2EKSStopStartMustPause(t *testing.T) {
+	for _, tc := range []struct {
+		name, vars, mode, want string
+	}{
+		{"KVM: paused and resumed", "STOP_CODE=200 COUNTS='10 13'", "kept", "PASS kvm-pause-resume"},
+		{"KVM: the stop does nothing", "STOP_CODE=200 NOOP=1 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the stop is refused", "STOP_CODE=409 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the start is refused", "STOP_CODE=200 START_CODE=503 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: a new boot ID", "STOP_CODE=200 BOOT_AFTER=b2 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the counter never stopped", "STOP_CODE=200 COUNTS='10 31'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the counter started over", "STOP_CODE=200 COUNTS='10 2'", "kept", "FAIL kvm-pause-resume"},
+		{"Nitro: a new boot from the kept disk", "STOP_CODE=200 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "PASS nitro-stop-start-disk"},
+		{"Nitro: the stop does nothing", "STOP_CODE=200 NOOP=1 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
+		{"Nitro: the same boot", "STOP_CODE=200 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := map[string]string{"kept": "kvm firecracker kept", "lost": "nitro firecracker-nitro lost"}[tc.mode]
+			got, out := m2eProof(t, tc.vars+"\n"+m2eStopStub+"f_stop_start "+p)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// A KVM VM moved by a drain must keep its boot ID (its memory came with
+// it), not only answer on another worker with a counter that went on.
+func TestM2EKSMoveMemoryNeedsTheSameBoot(t *testing.T) {
+	stub := `echo 1000 > "$sd/clock"; printf '%s\n' 10 40 > "$sd/counts"
+now() { cat "$sd/clock"; }
+sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
+first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1 w2; }
+create() { echo sb1; }; api() { echo 200; echo '{}'; }
+switch_machine() { : > "$sd/moved"; echo $(( $(cat "$sd/clock") + 30 )) > "$sd/clock"; }
+owner() { if [[ -f "$sd/moved" ]]; then echo w2; else echo w1; fi; }
+sh_in() {
+  case "$2" in
+    *setsid*) echo started ;;
+    *boot_id*) if [[ -f "$sd/moved" ]]; then echo "$BOOT_AFTER"; else echo b1; fi ;;
+    *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
+  esac
+}
+`
+	if got, out := m2eProof(t, "BOOT_AFTER=b1\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "PASS kvm-move-memory") {
+		t.Errorf("a move with its memory: %q\n%s", got, out)
+	}
+	if got, out := m2eProof(t, "BOOT_AFTER=b2\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "FAIL kvm-move-memory") {
+		t.Errorf("a move that booted again passed: %q\n%s", got, out)
+	}
+}
+
+// The confidential start and move must show the first boot's disk: the
+// program sends the marker it wrote at first boot. A recreate on a fresh
+// disk sends its own boot ID and fails; so does a run that did not
+// happen, and a move that kept its owner.
+func TestM2EKSConfidentialKeepsItsDisk(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"start on the old disk", `aws() { echo "abc b2 b1"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "PASS conf-stop-start"},
+		{"recreated on a fresh disk", `aws() { echo "abc b2 b2"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "FAIL conf-stop-start E: boot b1 -> b2, disk marker b2"},
+		{"did not run again", `aws() { echo "abc b1 b1"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "FAIL conf-stop-start E: the program did not run again"},
+		{"another program's SHA", `aws() { echo "zzz b2 b1"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "FAIL conf-stop-start E: the program did not run again"},
+		{"moved with its disk", `aws() { echo "abc b3 b1"; }; disk_kept conf-move-disk "$(canary_put bkt key abc b2)" b1 E 1`, "PASS conf-move-disk"},
+		{"moved to a fresh disk", `aws() { echo "abc b3 b3"; }; disk_kept conf-move-disk "$(canary_put bkt key abc b2)" b1 E 1`, "FAIL conf-move-disk"},
+		{"not moved", `aws() { echo "abc b3 b1"; }; disk_kept conf-move-disk "$(canary_put bkt key abc b2)" b1 E 0`, "FAIL conf-move-disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, out := m2eProof(t, tc.body); !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+	// The program: valid Python, it writes and syncs the marker on first
+	// boot only, sends three fields, and fits the 768-byte command.
+	got, out := m2eProof(t, `p="$(conf_program)"; cmd="$(jq -cn --arg p "$p" '["python3","-c",$p]')"
+result INFO len "${#cmd}"
+printf '%s' "$p" | python3 -I -c 'import sys; compile(sys.stdin.read(), "conf_program", "exec")' && result INFO compiles yes
+[[ "$p" == *"if not os.path.exists(f):"* && "$p" == *"os.sync()"* && "$p" == *"+' '+b+' '+open(f).read().strip()"* ]] && result INFO marker yes`)
+	if !strings.Contains(got, "INFO compiles yes") || !strings.Contains(got, "INFO marker yes") {
+		t.Errorf("the program: %q\n%s", got, out)
+	}
+	if n, _ := strconv.Atoi(strings.TrimSpace(m1(regexp.MustCompile(`INFO len (\d+)`).FindStringSubmatch(got)))); n == 0 || n > 700 {
+		t.Errorf("the program's command is %d bytes of JSON; the limit is 768 (models.MaxFirecrackerCommandJSONBytes), the kit keeps 68 spare", n)
+	}
+}
+
+// An exec into a sealed sandbox must be refused with the sealed profile's
+// own message: a 409 can also mean "not running".
+func TestM2EKSNoExecNeedsTheSealedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, want string
+	}{
+		{"the sealed refusal", `echo 403; echo '{"error":"refused: this confidential sandbox'"'"'s profile is sealed; the host cannot run commands in it or read its files"}'`, "PASS conf-no-exec"},
+		{"not running", `echo 409; echo '{"error":"sandbox is not running"}'`, "FAIL conf-no-exec"},
+		{"an exec that ran", `echo 200; echo '{"stdout":""}'`, "FAIL conf-no-exec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "api() { " + tc.answer + "; }; refused conf-no-exec \"403 409\" POST /v1/sandboxes/a/toolbox/process/execute '{}' \"profile is sealed\""
+			if got, out := m2eProof(t, body); !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// Every evidence file the kit writes goes through the mask, and a cut
+// always comes after it (an account ID cut in two would show half). The
+// shared helpers' files are masked in place (mask_tree).
+func TestM2EKSEvidenceIsMasked(t *testing.T) {
+	writers := 0
+	for _, f := range []string{"m2-eks.sh", "proof.sh"} {
+		raw, err := os.ReadFile(k8sFile(t, "m2-eks", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Names that hold an evidence path, per function (a name like out
+		// holds an evidence path in one function and a manifest in another).
+		vars := map[string]bool{}
+		fnStart := regexp.MustCompile(`^[a-z_0-9]+\(\) \{`)
+		assign := regexp.MustCompile(`(\w+)="\$sd/evidence/`)
+		target := regexp.MustCompile(`(>>?|tee( -a)?)\s*"\$(\{?)(\w+)`)
+		for i, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if fnStart.MatchString(line) {
+				vars = map[string]bool{}
+			}
+			for _, m := range assign.FindAllStringSubmatch(line, -1) {
+				vars[m[1]] = true
+			}
+			for _, m := range target.FindAllStringSubmatch(line, -1) {
+				evid := vars[m[4]] || (m[4] == "sd" && strings.Contains(line, `"$sd/evidence/`))
+				if !evid || strings.Contains(line, `: > "$`+m[4]) {
+					continue
+				}
+				writers++
+				if !strings.Contains(line, "masked") {
+					t.Errorf("%s:%d writes evidence unmasked: %s", f, i+1, strings.TrimSpace(line))
+				}
+			}
+			if strings.Contains(line, "| ev ") || strings.Contains(line, "| ev_add ") {
+				writers++
+			}
+			for _, cut := range []string{"head -c", "cut -c"} {
+				j := strings.Index(line, cut)
+				if j < 0 || strings.Contains(line, "/dev/urandom") {
+					continue
+				}
+				if k := strings.Index(line, "masked"); k < 0 || k > j {
+					t.Errorf("%s:%d cuts before it masks: %s", f, i+1, strings.TrimSpace(line))
+				}
+			}
+			// A long substring cut (of text, not a commit SHA or one character).
+			if regexp.MustCompile(`\$\{\w+:0:([2-9]\d|\d{3,})\}`).MatchString(line) {
+				t.Errorf("%s:%d cuts a value with ${x:0:n}, before any mask: %s", f, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+	if writers < 15 {
+		t.Errorf("found %d evidence writers; the scan is not seeing them", writers)
+	}
+	// mask_tree: every file under the folder, in place.
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "a.txt"), "arn:aws:iam::123456789012:role/x and 1234567890123\n")
+	if err := os.MkdirAll(filepath.Join(dir, "diag-x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "diag-x", "b.log"), "image 123456789012.dkr.ecr.us-east-1.amazonaws.com/x\n")
+	if _, out := m2eProof(t, `mask_tree "`+dir+`"`); out != "" {
+		t.Logf("%s", out)
+	}
+	if a := readLog(t, filepath.Join(dir, "a.txt")); a != "arn:aws:iam::<account>:role/x and 1234567890123\n" {
+		t.Errorf("a.txt: %q", a)
+	}
+	if b := readLog(t, filepath.Join(dir, "diag-x", "b.log")); strings.Contains(b, "123456789012") {
+		t.Errorf("b.log: %q", b)
+	}
+}

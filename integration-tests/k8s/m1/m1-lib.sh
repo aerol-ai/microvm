@@ -1,7 +1,10 @@
 # m1-lib.sh: helpers for m1-eks.sh (the M1 EKS drill). Source it; it needs
 # name, sd, dry, sha and K8S (integration-tests/k8s) set first. The M4 kit
 # (m4/m4-eks.sh) sources it too, with M1LIB_KIT=m4 (its log and result
-# files, its script's name in the keeper check) and M1LIB_GW_PORT set.
+# files, its script's name in the keeper check) and M1LIB_GW_PORT set, and
+# so does the M2-on-EKS kit (m2-eks/m2-eks.sh, M1LIB_KIT=m2), which also
+# sets M1LIB_PROBE_RUNTIMES: verify's probe runtimes (gvisor by default).
+# ready_instance_ids and record_ids, at the end, are the M4 and M2 kits'.
 # shellcheck shell=bash
 #
 # Every call that reaches AWS or the cluster goes through x (or k, hm), so a
@@ -393,7 +396,7 @@ body_of() { sed 1d <<<"$1"; }
 create() {
   local out id
   out="$(api POST /v1/sandboxes "$1")"
-  echo "$(date -u +%T) create $1 -> $(code_of "$out") $(body_of "$out" | head -c 300)" >> "$sd/evidence/creates.log"
+  echo "$(date -u +%T) create $1 -> $(code_of "$out") $(body_of "$out" | masked | head -c 300)" | masked >> "$sd/evidence/creates.log"
   [[ "$dry" == 1 ]] && { echo "dry-sb-$RANDOM"; return 0; }
   id="$(body_of "$out" | jq -r '.id // ""' 2>/dev/null || true)"
   echo "$id"
@@ -514,12 +517,12 @@ node_sh() {
 # verify <label>: aerolvm k8s verify, built from the build commit's tree.
 verify() {
   local out="$sd/evidence/verify-$1.txt" rc=0
-  [[ "$dry" == 1 ]] && { echo "dry-run: aerolvm k8s verify ($1), --skip-signatures (dev images)" >&2; return 0; }
+  [[ "$dry" == 1 ]] && { echo "dry-run: aerolvm k8s verify ($1), --skip-signatures (dev images), --probe-runtimes ${M1LIB_PROBE_RUNTIMES:-gvisor}" >&2; return 0; }
   [[ -x "$sd/aerolvm" ]] || (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm)
   gw_up || true
   KUBECONFIG="$sd/kubeconfig" SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" k8s verify \
     --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \
-    --skip-signatures --probe-runtimes gvisor --probe-image "$ALPINE" > "$out" 2>&1 || rc=$?
+    --skip-signatures --probe-runtimes "${M1LIB_PROBE_RUNTIMES:-gvisor}" --probe-image "$ALPINE" 2>&1 | masked > "$out" || rc=$?
   local modes; modes="$(grep -i 'privilege mode' "$out" | sed -n 1,3p | tr '\n' ' ')"
   if [[ "$rc" == 0 ]]; then result PASS "verify-$1" "aerolvm k8s verify passed; $modes"
   else result FAIL "verify-$1" "aerolvm k8s verify exited $rc: $(grep -iE 'fail|error' "$out" | sed -n 1,4p | tr '\n' ' ')"; fi
@@ -544,4 +547,68 @@ diag() {
     kr -n "$ns" logs "$p" --all-containers --tail=400 > "$d/$p.txt" 2>&1 || true
   done
   say "diagnostics in $d"
+}
+
+# --- shared by the M4 and M2-on-EKS kits (m4/m4-eks.sh, m2-eks/m2-eks.sh) ----------
+# ready_instance_ids: a node list (kubectl get nodes -o json) on stdin; out,
+# the EC2 instance ID of each Ready node, from its spec.providerID
+# (aws:///<zone>/i-...). With none, it says why on stderr and fails.
+ready_instance_ids() {
+  python3 -I -c '
+import json, re, sys
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit("kubectl gave no node list")
+ids, why = [], []
+for n in json.loads(raw).get("items") or []:
+    node = (n.get("metadata") or {}).get("name", "?")
+    conds = (n.get("status") or {}).get("conditions") or []
+    if not any(c.get("type") == "Ready" and c.get("status") == "True" for c in conds):
+        why.append("node %s is not Ready" % node)
+        continue
+    pid = (n.get("spec") or {}).get("providerID") or ""
+    m = re.fullmatch(r"aws:///[^/]+/(i-[0-9a-f]+)", pid)
+    if not m:
+        why.append("node %s has no EC2 instance in spec.providerID (%r)" % (node, pid))
+        continue
+    ids.append(m.group(1))
+if not ids:
+    sys.exit("no Ready node of the NodePool with an EC2 instance: " + ("; ".join(why) or "no node yet"))
+print("\n".join(ids))
+'
+}
+# The run's IDs, for the leak check.
+# record_ids: adds to $sd/aws-ids.txt the ID of each machine the cluster
+# names (its nodes' and NodeClaims' providerID), of each volume behind its
+# PersistentVolumes (spec.csi.volumeHandle), and of each such machine's own
+# volumes and network interfaces, read from EC2 while the machine runs (EC2
+# no longer lists them for a terminated one). down's leak check asks EC2
+# for each by ID (leak-check.sh --ids). EC2 answers an ask by ID whatever
+# its managed-resource visibility; Auto Mode's machines are managed
+# instances, which a filtered list leaves out by default. Called after
+# every step and twice in down. Best effort: what one call cannot read, a
+# later one adds.
+record_ids() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: (record the run's machine, volume and network interface IDs in $sd/aws-ids.txt)" >&2; return 0; }
+  local f="$sd/aws-ids.txt" kube aws_ids="" id before after
+  touch "$f"
+  ctx_ok || return 0
+  # A cluster that does not answer must not hold up a step or down: the
+  # read gives up after 60 s, and a later call adds what this one missed.
+  if ! kube="$(kr get nodes,nodeclaims.karpenter.sh,pv --request-timeout=60s -o json 2>/dev/null |
+      jq -r '.items[]? | (.spec.providerID?, .status.providerID?, .spec.csi.volumeHandle?) | strings' |
+      sed -nE 's#^(aws:///[^/]+/)?((i|vol)-[0-9a-f]{8,17})$#\2#p')"; then
+    say "ids: could not read all of the cluster's nodes, NodeClaims and volumes; the leak check has what was recorded before"
+  fi
+  while read -r id; do
+    aws_ids+=" $(aws ec2 describe-instances --region us-east-1 --instance-ids "$id" \
+      --query 'Reservations[].Instances[].[NetworkInterfaces[].NetworkInterfaceId, BlockDeviceMappings[].Ebs.VolumeId]' \
+      --output text 2>/dev/null || true)"
+  done < <(grep -E '^i-' <<<"$kube" | sort -u)
+  before="$(($(wc -l < "$f")))"
+  { cat "$f"; printf '%s\n' "$kube"; grep -oE '(eni|vol)-[0-9a-f]{8,17}' <<<"$aws_ids"; } |
+    { grep -E '^(i|vol|eni)-[0-9a-f]{8,17}$' || true; } | sort -u > "$f.new"
+  mv -f "$f.new" "$f"
+  after="$(($(wc -l < "$f")))"
+  [[ "$after" == "$before" ]] || say "ids: $((after - before)) more machine, volume or network interface IDs recorded for the leak check ($after in all)"
 }

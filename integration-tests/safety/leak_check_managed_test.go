@@ -599,8 +599,9 @@ func TestLeakCheckDryRunShowsTheManagedAsks(t *testing.T) {
 	}
 }
 
-// record_ids, from m4-eks.sh, with the cluster and EC2 faked: it records
-// each machine the nodes and NodeClaims name, each EBS volume behind a
+// record_ids, from m1-lib.sh (the M4 and M2-on-EKS kits use it), with the
+// cluster and EC2 faked: it records each machine the nodes and NodeClaims
+// name, each EBS volume behind a
 // PersistentVolume, and each machine's own disks and network interfaces;
 // it keeps what an earlier call recorded, skips anything that is not an
 // ID, and says how many are new. With no kubeconfig of the run it reads
@@ -608,7 +609,7 @@ func TestLeakCheckDryRunShowsTheManagedAsks(t *testing.T) {
 func TestM4RecordIDs(t *testing.T) {
 	bash := bash4(t)
 	needTools(t, "jq")
-	fn := shellFunc(t, filepath.Join("m4", "m4-eks.sh"), "record_ids")
+	fn := shellFunc(t, filepath.Join("m1", "m1-lib.sh"), "record_ids")
 	dir := t.TempDir()
 	kube := `{"kind": "List", "items": [
   {"kind": "Node", "spec": {"providerID": "aws:///us-east-1a/i-0aaaaaaaaaaaaaaa1"}},

@@ -1,0 +1,71 @@
+# nodes-kvm.yaml: the KVM worker pool of the M2-on-EKS run (m2-eks.sh
+# kvm-nodes), M2 (a): Karpenter machines launched with nested
+# virtualization on, so each has /dev/kvm and runs Firecracker as on metal.
+#
+# The same shape as the one-click stack's NestedVirtSandboxes option
+# (packaging/eks/aerolvm-eks.yaml nested_workers), so the run proves the
+# shipped path: Karpenter 1.15.1's EC2NodeClass field
+# spec.cpuOptions.nestedVirtualization (enabled or disabled; with enabled,
+# Karpenter keeps to types whose ProcessorInfo.SupportedFeatures lists
+# nested-virtualization). EKS Auto Mode's NodeClass has no such field, so
+# this run uses self-managed Karpenter (cluster.sh up --karpenter).
+#
+# Tags: the run's own (aerol:*), which the teardown Lambda, reap.sh and
+# the leak check find machines by. The NodePool's CPU limit caps how many
+# machines Karpenter may make, whatever the pods ask for.
+# Placeholders in @@...@@ are filled by m2-eks.sh.
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: m2e-kvm
+spec:
+  amiSelectorTerms: [{ alias: al2023@latest }]
+  role: "@@NODE_ROLE@@"
+  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "@@NAME@@" } }]
+  securityGroupSelectorTerms: [{ id: "@@CLUSTER_SG@@" }]
+  metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+  cpuOptions: { nestedVirtualization: enabled }
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs: { volumeSize: "@@DISK_GIB@@Gi", volumeType: gp3, encrypted: true }
+  tags:
+    "aerol:purpose": "m2-eks"
+    "aerol:owner": "itest"
+    "aerol:ttl": "@@TTL@@"
+    "aerol:run": "@@NAME@@"
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="//"
+
+    --//
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    printf 'br_netfilter\nkvm_intel\n' > /etc/modules-load.d/aerolvm.conf
+    modprobe br_netfilter
+    modprobe kvm_intel
+
+    --//--
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: m2e-kvm
+spec:
+  template:
+    metadata:
+      labels: { aerolvm.io/pool: firecracker-kvm }
+    spec:
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: m2e-kvm }
+      taints: [{ key: aerolvm.io/pool, value: firecracker-kvm, effect: NoSchedule }]
+      expireAfter: Never
+      terminationGracePeriod: 10m
+      requirements:
+        - { key: node.kubernetes.io/instance-type, operator: In, values: ["@@TYPE@@"] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+        - { key: topology.kubernetes.io/zone, operator: In, values: [@@ZONES@@] }
+  limits:
+    cpu: "@@MAX_CPU@@"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m

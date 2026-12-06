@@ -1,0 +1,288 @@
+# The M2-on-EKS run
+
+This run proves, on real AWS machines, that AerolVM's Firecracker VMs work
+in EKS worker pods on ordinary machines (plans/security-gaps-m1-m4.md §4):
+
+- **M2 (a), `kvm`:** KVM Firecracker on machines with nested
+  virtualization (m8i). Snapshots, pause, moves with memory, the warm pool.
+- **M2 (b), `nitro`:** Firecracker through AWS Nitro (`firecracker-nitro`)
+  on machines with Nitro Enclaves and a memory pool. No snapshots or pause.
+- **M3, `confidential`:** the Nitro pool in confidential mode with the
+  customer's KMS keys: a sealed profile, attestation, KMS release, a sealed
+  env, and a move by disk.
+
+**It spends real AWS money. The owner must say yes before each run.** The
+kit has only been built, unit-tested and dry-run so far.
+
+Each phase can run alone (`kvm`, `nitro`, `confidential`), or several in
+one run (`all`). Every result line is `PASS`, `FAIL`, `NOT-PROVEN`, `INFO`
+or `SKIP`, in `integration-tests/k8s/.state/<name>/m2.txt`, with evidence
+in `.state/<name>/evidence/`.
+
+## Node setup: what EKS can do
+
+Read from AWS's and Karpenter's own pages on 2026-12-06 (sources below).
+
+| | Nested virtualization (M2 a) | Nitro Enclaves (M2 b, M3) |
+|---|---|---|
+| EKS Auto Mode NodeClass (`eks.amazonaws.com/v1`) | **No.** No CPU options field. | **No** for our Firecracker. No enclave field, no user data, no AMI choice, so no memory pool on the kernel line. Auto Mode runs AWS's own `isolated-sandbox` and `confidential-sandbox` RuntimeClasses with no setup, but that is pod mode (M4, done), not AerolVM's Firecracker. |
+| Karpenter 1.15.1 `EC2NodeClass` (`karpenter.k8s.aws/v1`) | **Yes:** `spec.cpuOptions.nestedVirtualization: enabled`. Karpenter then keeps to types whose `ProcessorInfo.SupportedFeatures` lists `nested-virtualization`. The field is in the v1.15.1 CRD; Karpenter's docs page does not describe it yet. | **Yes:** `spec.enclaveOptions.enabled: true`. Karpenter keeps to types with Nitro Enclaves support. It does not reserve the memory pool or install anything: our user data (`packaging/eks/nitro-node.sh`) does that, with one reboot. Changing the field replaces the machines (drift). Not in Local Zones, Wavelength or Outposts. |
+| EKS managed node group (launch template) | Not relied on. A roadmap issue said the launch template's CPU option was ignored (March 2026); a user said it worked later; AWS's docs say nothing. | **Yes:** `EnclaveOptions.Enabled=true` in the launch template (EKS's own Nitro Sandbox guide), plus our user data. The harness has this as `cluster.sh up --nitro N` (terraform/nitro.tf). Not used by this run. |
+
+So this run uses **self-managed Karpenter 1.15.1** (`cluster.sh up
+--karpenter`), the same path the one-click stack's `NestedVirtSandboxes`
+and `NitroSandboxes` options use. Two more AWS facts shape the run:
+
+- A machine cannot have nested virtualization and Nitro Enclaves at once.
+  So the KVM and Nitro pools are separate, and the run makes the Nitro pool
+  only after the KVM pool's machines are gone.
+- The chart's `worker.firecracker` is one setting for the whole install
+  (plan §4.4). So the KVM and Nitro phases are two installs, one after the
+  other, on the same cluster. One install cannot have both kinds of pool.
+- In `all`, KVM runs first, then Nitro, then confidential (which shares the
+  Nitro pool). Why not Nitro first: if a Nitro step stops the run, the KVM
+  phase has already given its full results; with Nitro first, that stop
+  would end the run before KVM ran at all. The Nitro sizing that was the
+  likeliest stop is fixed (below, "Nitro worker size"), and `nitro-node-room`
+  stops a bad pool before any Nitro install.
+
+## Scenario matrix
+
+`must` is needed for a go. `should` is run with `M2E_SCOPE=all` (the
+default) and skipped with `M2E_SCOPE=must`. `later` is not in this kit, and
+says why.
+
+### Node setup
+
+| Item (result line) | Scenario | Tag |
+|---|---|---|
+| `kvm-node-setup` | Karpenter makes an m8i machine with nested virtualization, tagged with the run; it has `/dev/kvm` and the `vmx` flag, and no Nitro device | must |
+| `nitro-node-setup` | Karpenter makes an m7i machine with Nitro Enclaves; after its one reboot it has `/dev/nitro_enclaves` and `nitro_enclaves.mempool=6G@0` on its kernel line | must |
+| `kvm-node-room`, `nitro-node-room` | the machine has room for the worker pod the operator will ask for (its memory x 0.92 less 1 GiB); if not, the run stops at the nodes step, before any install | must |
+| `nitro-node-room-stack` | `INFO`: would the one-click stack's worker pod (sized for the whole 16 GiB machine) fit on a Nitro machine? | should |
+| (core step `nitro-nodes`) | the Nitro pool is made only once no KVM machine is left | must |
+| - | the one-click stack's `NestedVirtSandboxes` and `NitroSandboxes` options end to end (CloudFormation) | later: needs a published release with the chart; the kit applies the same NodeClass shapes from the commit |
+| - | the managed node group path for Nitro (`cluster.sh --nitro`) | later: Karpenter is the shipped path |
+| - | EKS Auto Mode for M2 | not possible (table above) |
+
+### Install
+
+| Item | Scenario | Tag |
+|---|---|---|
+| (core `*-install`) | the chart in cluster mode with one Firecracker pool, 3 workers Serving in 2 zones | must |
+| `verify-kvm`, `verify-nitro`, `verify-conf` | `aerolvm k8s verify` passes, with probe sandboxes from a VM (`--probe-runtimes gvisor,<vm runtime>`) | must |
+| `*-runtimes-line` | verify's per-pool runtimes line (T13-B) names the pool, its VM runtime and its backend: `Firecracker on kvm`, `on nitro`, `on nitro, confidential` | must |
+| `*-preflight` | every worker's preflight prints `offers:` with the VM runtime, and its device checks are ok (`kvm`, `nested virt`; or `nitro enclaves`, `nitro memory pool`, `nitro kernel`) | must |
+| `*-runtimes-table` | `GET /v1/runtimes` says what the runtime table says (snapshots, pause, moves, warm pool; confidential only on the confidential install) | must |
+
+### Speed (N1)
+
+| Item | Scenario | Tag |
+|---|---|---|
+| `kvm-n1-spa` | SP-A's bench from a pod (`../m2/spa-pod.sh`): cold, template, warm pool, pause/resume. Its verdicts: warm create p50 under 100 ms, every pause/resume cycle intact | must (fewer cycles with scope must) |
+| `kvm-n1` | cold, burst of 10 and exec round trips (`vm-bench.sh`), p50/p90/p99 by `../m4/n1-stats.py` | must |
+| `nitro-n1`, `nitro-n1-cold-bar` | cold, burst, exec; cold p50 under 2 s (SP-B's bar) | must |
+| `nitro-n1-parked` | creates of the parked pool's image and shape come from the pool | should |
+| - | confidential cold create time | should: in `conf-proof`'s evidence (creates.log), not graded |
+
+### Features
+
+| Item | Scenario | Tag |
+|---|---|---|
+| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter in `/dev/shm` that went on from where it was but missed the pause | must |
+| `kvm-snapshot` | a snapshot of a VM with a file; a new VM from it has the file | must |
+| `nitro-stop-start-disk` | both calls 2xx, `stopped` in between; the start boots again from the kept disk: the file is there, a new boot ID | must |
+| `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB | must |
+| `nitro-cap` | past one worker's Nitro budget (5 VMs per vCPU, or the memory pool), a capacity refusal; every VM before it still answers | should |
+| - | Nitro memory snapshots, pause or live moves | not possible (AWS limit); covered by the refusals |
+
+### Cluster, across nodes
+
+Each runs for both VM runtimes (`kvm-*` and `nitro-*`).
+
+| Item | Scenario | Tag |
+|---|---|---|
+| `*-zones` | a VM on a worker in each of the two zones, each answering | must |
+| `*-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
+| `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on) | must |
+| `nitro-drain-recreate`, `nitro-drain-no-policy` | the same drain on Nitro: the recreate VM is made again elsewhere; what happens to one with no policy is written down (`INFO`) | must, info |
+| `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing | must |
+| `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
+| `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process | should |
+| `*-lease-fence`, `*-lease-cleanup` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. On Nitro the freeze stops the VM's Firecracker process (its devices), not its vCPUs, which run outside the machine's cgroups | should |
+| - | a cut-off worker by network policy (M4's ClusterNetworkPolicy cut) | later: that cut is an Auto Mode feature in M4's proof; this run stops the agent instead |
+
+### M3 confidential on the Nitro pool
+
+Needs the run's own KMS keys (`kms-up`, `../m2/spb_kms_aws.py --keys
+disk-env`: an issuer bucket, an OIDC provider, a role, a disk key and an env
+key, with the policies the M3 docs give). `kms-down` schedules both keys'
+deletion, and `down` does it again if a stop skipped `kms-down`.
+
+| Item | Scenario | Tag |
+|---|---|---|
+| (core `conf-install`) | the chart in confidential mode, the KMS settings, and the cluster's issuer documents published where AWS STS reads them | must |
+| `conf-info` | `GET /v1/confidential`: available, with the sealed profile | must |
+| `conf-create-cli` | `aerolvm create --confidential=sealed --sealed-env ... --env-key-file ... --role-tag kms --aws-role-arn ...` makes a sandbox | must |
+| `conf-attest-release` | its audit log: a verified attestation and a token released after it | must |
+| `conf-no-exec` | an exec into the sealed sandbox is refused with the sealed profile's own message (a 409 alone could be "not running") | must |
+| `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256, its boot ID and a marker it wrote on its new disk at first boot, to a presigned S3 link that is itself in the sealed env | must |
+| `conf-stop-start`, `conf-stop-start-release` | a stop and a start: KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
+| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again | must |
+| - | the host-tamper legs (another box, no box, an unknown agent, the open profile, the PCR20 hand-off) | later: each needs a sandboxd restart with other settings or a host file edit; all passed on EC2 (run #3) |
+| - | NitroTPM worker attestation (M3c) | later: the EKS AMI is not an attestable AMI |
+
+### Leak check and teardown
+
+| Item | Scenario | Tag |
+|---|---|---|
+| `leak-check` | after down, nothing of the run left in AWS: by its tags, by EKS's and Kubernetes' tags, and by each machine, volume and network interface ID the run recorded (`../m1/leak-check.sh --ids`) | must |
+| `leak-check-kms` | the KMS pieces gone; both keys pending deletion, as expected (`../m2/leak-check.sh`) | must (confidential) |
+| `cost` | the spend stayed under the stop | must |
+
+### What cannot be tested on EKS, and why
+
+- **Auto Mode for M2:** its NodeClass has no CPU option, no enclave option,
+  no user data and no AMI choice.
+- **KVM and Nitro pools in one install:** AWS forbids both on one machine,
+  and the chart's Firecracker setting is install-wide. They are tested one
+  after the other.
+- **Nitro memory snapshots, pause, live moves:** AWS's limit. Only the
+  refusals are tested.
+- **Graviton or AMD Nitro machines:** the images are amd64 only and the
+  Nitro guest kernel is x86_64 only.
+- **Spot machines:** the pools are on-demand only.
+
+## What it costs
+
+From `cost.py` (on-demand, us-east-1, read on 2026-12-06: m8i.xlarge
+$0.21168, m7i.xlarge $0.2016 an hour; EKS $0.10; public IPv4 $0.005; gp3
+$0.08 per GB-month; KMS $1 a key-month, nothing while a key waits for
+deletion). Two system m7i.xlarge machines run the whole time; one pool of 3
+workers at a time. Planned is the run as expected; margin is every step
+1.25 times as long; worst is nothing torn down by hand (AWS's timer ends the
+machines at the TTL and deletes the cluster up to an hour later; the KMS keys
+counted for their full 7-day wait); the stop is 1.15 times the margin,
+rounded up; the ceiling is fixed.
+
+| Run | Time | Planned | Margin | Worst (TTL) | Stop | Ceiling |
+|---|---|---|---|---|---|---|
+| `kvm` | 3.3 h | $3.80 | $4.63 | $6.55 (5 h) | $5.50 | $12 |
+| `nitro` | 3.2 h | $3.54 | $4.30 | $6.40 (5 h) | $5.00 | $12 |
+| `confidential` | 2.7 h | $3.03 | $3.65 | $5.76 (4 h) | $4.50 | $12 |
+| `nitro confidential` | 4.1 h | $4.73 | $5.78 | $8.08 (6 h) | $7.00 | $12 |
+| `all` | 6.0 h | $6.99 | $8.60 | $11.83 (9 h) | $10.00 | $12 |
+| `all`, `M2E_SCOPE=must` | 5.0 h | $5.73 | $7.03 | $9.45 (7 h) | $8.50 | $12 |
+
+By phase, inside `all`: core $0.50, kvm $2.24, nitro $1.99, confidential
+$1.14, end $0.56, plus $0.50 for ECR, S3, Lambda and logs, and $0.05 for KMS.
+
+The guards, as the M4 kit's:
+
+- **A ceiling.** `up` refuses when the worst case passes `M2E_CEILING` ($12).
+- **A stop.** After every step the spend so far and the rest of the plan go
+  to `.state/<name>/cost.log`, each step priced at the machines that ran
+  during it. Past the stop, the run stops and tears itself down.
+- **A cap on machines.** Each NodePool may hold at most 3 machines' CPUs.
+- **A teardown on any stop.** A phase run tears itself down whatever stops
+  it, from a copy of the kit made when it started, detached from the
+  terminal.
+- **A timer in AWS.** `cluster.sh up --teardown`: at the TTL, AWS's own
+  Lambda ends Karpenter's machines and the node groups, then deletes the
+  cluster. It does not touch the KMS keys: if a teardown is lost, they
+  stay until a person removes them. The KMS leak check names them, and the
+  worst case already counts each key for its 7-day deletion wait.
+- **Tags.** Every machine (the EC2NodeClass tags), volume (the gp3 class)
+  and the cluster carry `aerol:run` and `aerol:ttl`; the KMS pieces carry
+  `owner=aerolvm-spike` and `aerol:run`.
+- **Leak checks** after down (above). Anything left fails the run.
+- **Masking.** Every line the run writes to its log, its results and its
+  evidence files has each 12-digit number written as `<account>`, masked
+  before any cut. What the shared helpers write (verify, creates.log,
+  diagnostics) is masked in place after every step and on exit.
+
+## How to run it
+
+You need: AWS credentials for the test account, the artifact bucket
+(`make itest-artifacts-init`), AWS CLI 2.34.35 or newer, `kubectl`, Helm 3.8
+or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3` (with boto3
+for the confidential phase, `AEROL_PYTHON=`), `dig`, `nc`, `curl`, `perl`
+and bash 4 or newer. The Nitro phases need AerolVM's guest files, checked
+against the commit's pins before anything is paid for:
+
+```bash
+gh run download <Nitro guest run> -n dist-nitro-guest-kernel -n dist-nitro-guest-image -D /tmp/guest
+```
+
+Then, from a checkout of the commit under test:
+
+```bash
+cd integration-tests/k8s/m2-eks
+
+# Free: the cost table, and every call printed without making anything.
+./m2-eks.sh m2e-1 estimate all
+DRY_RUN=1 ./m2-eks.sh m2e-1 all
+
+# A run (after the owner says yes). It tears down at the end.
+HELM=<helm 3.8+> ./m2-eks.sh m2e-1 kvm
+M2E_GUEST_DIR=/tmp/guest HELM=<helm 3.8+> ./m2-eks.sh m2e-2 nitro confidential
+
+# If a run was kept (M2E_KEEP=1) or a teardown did not finish:
+./m2-eks.sh m2e-1 down
+```
+
+Exit codes: 0 no `FAIL`; 2 refused (a bad setting, the gate, guest files
+that are not the commit's, an old AWS CLI); 3 past the ceiling; 5 stopped by
+the stop; 6 something left, the leak check could not run, or a spend past
+the stop; 7 a check failed; any other code is a core step that failed (the
+run is torn down); 129, 130, 143 a hangup, Ctrl-C or TERM.
+
+Settings (each is checked before anything runs):
+
+| Setting | Default | What |
+|---|---|---|
+| `M2E_SCOPE` | `all` | `must` skips the `should` scenarios and runs fewer cycles |
+| `M2E_CEILING` | 12 | the worst case `up` allows, in USD |
+| `M2E_COST_LIMIT` | from the plan | the projected spend that stops the run |
+| `M2E_TTL_HOURS` | from the plan | when AWS's timer tears the run down |
+| `M2E_WORKERS` | 3 | workers (and machines) per pool |
+| `M2E_KVM_TYPE`, `M2E_NITRO_TYPE`, `M2E_SYSTEM_TYPE` | m8i.xlarge, m7i.xlarge, m7i.xlarge | machine types |
+| `M2E_NITRO_POOL` | 6G@0 on an xlarge | the Nitro memory pool |
+| `M2E_KVM_MEM_GIB`, `M2E_NITRO_MEM_GIB` | KVM 4 per vCPU (16 on an xlarge); Nitro that less the pool and 1 (9) | the machine memory the chart is told; it sizes the worker pod |
+| `M2E_GUEST_DIR` | none | the Nitro guest files (needed by `nitro` and `confidential`) |
+| `M2E_N1_COLD`, `M2E_N1_WARM`, `M2E_N1_BURST`, `M2E_N1_EXEC` | 20, 20, 10, 20 | N1's counts |
+| `M2E_SPA_CYCLES`, `M2E_SPA_IDLE` | 40, 20 | SP-A's pause/resume cycles |
+| `M2E_KEEP` | 0 | 1 keeps the cluster when the run stops |
+
+## Known risks for the first live run
+
+- **Nitro worker size.** A Nitro machine sets its memory pool (6 GiB on an
+  m7i.xlarge) aside at boot, so it reports about 9 GiB allocatable. A
+  worker pod sized for the whole 16 GiB machine (about 13.7 GiB, as the
+  one-click stack sizes it) would never be scheduled. So the kit tells the
+  chart the Nitro machine has 4 GiB per vCPU less the pool and 1 GiB (9 GiB
+  on an xlarge; `M2E_NITRO_MEM_GIB` overrides it). `nitro-node-room` checks
+  the room before any install, and `nitro-node-room-stack` (`INFO`) says
+  whether the stack's 16 GiB sizing would have fit: the evidence for fixing
+  the stack (`packaging/eks/aerolvm-eks.yaml`, `WorkerMachine` MemoryGiB
+  with `NitroPool`) after this run.
+- The parked pool skips a create that carries an egress policy. If the
+  private-range deny list (`worker.blockPrivateByDefault`) reaches the
+  create as one, `nitro-n1-parked` fails; the worker's
+  `aerolvm_nitro_pool_skips_total` counter says why.
+- The sealed env carries a presigned link (about 1.5 KB). If a box that
+  size is refused, `conf-sealed-env` fails with the server's message.
+- The preflight and verify lines are read by pattern; a changed wording
+  shows as a `FAIL` with the line quoted, not a silent pass.
+
+## Sources
+
+- EKS Auto Mode NodeClass: https://docs.aws.amazon.com/eks/latest/userguide/create-node-class.html
+- Karpenter NodeClasses (v1.15): https://karpenter.sh/docs/concepts/nodeclasses/
+- Karpenter v1.15.1 EC2NodeClass CRD: https://github.com/aws/karpenter-provider-aws/blob/v1.15.1/pkg/apis/crds/karpenter.k8s.aws_ec2nodeclasses.yaml
+- EKS Nitro Sandboxes setup: https://docs.aws.amazon.com/eks/latest/userguide/sandboxing-isolated-setup.html
+- EC2 nested virtualization: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html
+- EC2 Nitro Sandboxes: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nitro-sandboxes.html
+- Managed node groups and nested virtualization: https://github.com/aws/containers-roadmap/issues/2784
+- KMS pricing: https://aws.amazon.com/kms/pricing/
+- Instance prices: https://instances.vantage.sh/aws/ec2/m8i.xlarge, https://instances.vantage.sh/aws/ec2/m7i.2xlarge

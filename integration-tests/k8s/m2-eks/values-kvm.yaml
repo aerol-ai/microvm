@@ -1,0 +1,24 @@
+# values-kvm.yaml: M2 (a), over values.yaml (m2-eks.sh kvm-install). As the
+# one-click stack's NestedVirtSandboxes option sets it (nested_values):
+# Firecracker on with the KVM backend and its warm VM pool (4 per template;
+# SP-A: warm create p50 75 ms on an m8i.xlarge), and one worker pool on the
+# nested-virtualization machines (nodes-kvm.yaml) that runs both gVisor and
+# Firecracker. Placeholders in @@...@@ are filled by m2-eks.sh.
+worker:
+  firecracker:
+    enabled: true
+    backend: kvm
+    warmPool: { depth: 4 }
+cluster:
+  workerPools:
+    - name: firecracker-kvm
+      runtimes: [gvisor, firecracker]
+      nodeSelector: { aerolvm.io/pool: firecracker-kvm }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: @@CPU@@, memoryGiB: @@MEM_GIB@@ }
+      minWorkers: @@WORKERS@@
+      maxWorkers: @@WORKERS@@
+      headroomPercent: 15
+      provisioner: karpenter
+      # Short, so a drain or a decommission does not wait out the defaults.
+      decommission: { drainWindow: 1m, deadline: 10m }

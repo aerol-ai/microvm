@@ -1,0 +1,44 @@
+# values.yaml: the chart values every phase of the M2-on-EKS run shares
+# (m2-eks.sh *-install): cluster mode, privilegeMode single (the chart's
+# default), two zones, images built by the run. Each phase adds its own
+# file on top (values-kvm.yaml, values-nitro.yaml, values-confidential.yaml):
+# Helm takes the later file's workerPools list in place of this one's.
+# worker.firecracker is one setting for the whole install (every pool's
+# workers run the same preflight), so the KVM and Nitro phases are two
+# installs, one after the other, never one install with two pools.
+# Placeholders in @@...@@ are filled by m2-eks.sh.
+#
+# Smaller than the cell (cell/values.yaml), as in the M1 drill: two system
+# machines run the servers, gateways, operator and the image build.
+mode: cluster
+privilegeMode: single
+image:
+  registry: "@@REGISTRY@@"
+  tag: "@@TAG@@"
+  pullPolicy: IfNotPresent
+worker:
+  # A create that names no runtime gets gVisor on every pool (#1635): the
+  # cluster places it only on a worker whose own default is gvisor.
+  defaultRuntime: gvisor
+  blockPrivateByDefault: true
+  diskFloorRatio: "0.30"
+networkPolicy:
+  enabled: true
+cluster:
+  name: aerolvm
+  version: "@@TAG@@"
+  cell: 1
+  zones: [@@ZONES@@]
+  servers:
+    count: 3
+    storage: { size: 10Gi, storageClassName: gp3 }
+    resources:
+      requests: { cpu: 250m, memory: 768Mi }
+      limits: { cpu: "1", memory: 2Gi }
+  gateways:
+    # One per zone, the least the operator allows.
+    minReplicas: 2
+    service: { type: ClusterIP }
+    resources:
+      requests: { cpu: 250m, memory: 256Mi }
+      limits: { cpu: "1", memory: 1Gi }
