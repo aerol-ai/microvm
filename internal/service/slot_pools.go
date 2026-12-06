@@ -38,6 +38,12 @@ type nitroSlotPooler interface {
 	NitroSlotPool() (capacity.SlotPool, bool)
 }
 
+// nitroMemoryReporter is the Firecracker driver's free Nitro pool memory,
+// reported only on a Nitro node whose device reports a pool.
+type nitroMemoryReporter interface {
+	NitroMemoryFree() (int, bool)
+}
+
 // LocalSlotPools reports this node's bounded per-sandbox slot pools and how
 // many slots each has free. Service.Capacity and the cluster's own lease
 // overlay it on the capacity snapshot, which is how placement learns that a

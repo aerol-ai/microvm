@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/envbox"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"golang.org/x/sync/singleflight"
@@ -44,12 +46,30 @@ type fleetOffers struct {
 	// that offers docker keeps placement's old guess and counts under "",
 	// which takes such a create under any floor.
 	defaults map[string]int
+	// podNodes counts, per runtime name, the nodes that offer it in pod
+	// mode (Snapshot.PrivilegeMode "pod"): GET /v1/runtimes clears what pod
+	// mode cannot do from a runtime only pod-mode nodes offer.
+	podNodes map[string]int
+	// free is the free room per runtime name and node pool, read in the
+	// same pass from the same members, for fleet admins. Nil on a single
+	// node, where ListRuntimes reads its own capacity, and only for an
+	// admin.
+	free map[string][]models.RuntimeFree
 }
 
 // clone is a copy no caller can change the cache through.
 func (o fleetOffers) clone() fleetOffers {
-	return fleetOffers{runtimes: maps.Clone(o.runtimes), confidentialNodes: o.confidentialNodes, profiles: slices.Clone(o.profiles),
-		sealedEnvNodes: o.sealedEnvNodes, defaults: maps.Clone(o.defaults)}
+	out := fleetOffers{runtimes: maps.Clone(o.runtimes), confidentialNodes: o.confidentialNodes, profiles: slices.Clone(o.profiles),
+		sealedEnvNodes: o.sealedEnvNodes, defaults: maps.Clone(o.defaults), podNodes: maps.Clone(o.podNodes)}
+	if o.free != nil {
+		// The entries' Nitro pointers are never written once built (AddNitro*
+		// replaces them), so cloning the slices is enough.
+		out.free = make(map[string][]models.RuntimeFree, len(o.free))
+		for name, pools := range o.free {
+			out.free[name] = slices.Clone(pools)
+		}
+	}
+	return out
 }
 
 // defaultMeets reports whether some node would take a create that names no
@@ -125,10 +145,102 @@ func (s *Service) RuntimeOffers() map[string]int {
 // with RuntimeOffers, and firecracker-nitro marked confidential while some
 // node runs confidential guests. withNodes adds the node counts (fleet
 // admins). Reads what RuntimeOffers reads, once.
+//
+// Two more marks come from the same read. A runtime that only pod-mode
+// nodes offer loses snapshots, pause and moves (MarkPodMode), for every
+// caller. withNodes also adds each runtime's free room per node pool
+// (SetFree): on a cluster node from the members it already holds, cached
+// with the rest; on a single node from its own capacity, read only for
+// such a caller.
 func (s *Service) ListRuntimes(withNodes bool) models.ListRuntimesResponse {
 	offers := s.offers()
 	out := models.ListRuntimes(offers.runtimes, withNodes)
 	out.MarkConfidential(offers.confidentialNodes > 0)
+	out.MarkPodMode(offers.podOnly())
+	if withNodes {
+		free := offers.free
+		if free == nil {
+			free = s.localFree(offers.runtimes)
+		}
+		out.SetFree(free)
+	}
+	return out
+}
+
+// podOnly is the runtimes that some node offers and every node that offers
+// them serves in pod mode. While a pool switches, a runtime some non-pod
+// node still offers keeps its features: a create may land there.
+func (o fleetOffers) podOnly() map[string]bool {
+	var out map[string]bool
+	for name, n := range o.podNodes {
+		if n > 0 && n >= o.runtimes[name] {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// localFree is a single node's free room under each runtime it offers,
+// from its own capacity (Service.Capacity, what /v1/capacity serves).
+func (s *Service) localFree(runtimes map[string]int) map[string][]models.RuntimeFree {
+	snap := s.Capacity()
+	free := freeByRuntime{}
+	for name, n := range runtimes {
+		if n > 0 {
+			free.add(name, snap)
+		}
+	}
+	return free.list()
+}
+
+// freeByRuntime adds up free room per runtime name and node pool.
+type freeByRuntime map[string]map[string]*models.RuntimeFree
+
+// add counts one node that offers runtime: its admitter's free CPU and
+// memory and, for firecracker-nitro, its free Nitro vCPUs and pool memory
+// when it reports them. The pool is the node's NodePoolLabel.
+func (f freeByRuntime) add(runtime string, snap capacity.Snapshot) {
+	pool := snap.Labels[models.NodePoolLabel]
+	byPool := f[runtime]
+	if byPool == nil {
+		byPool = map[string]*models.RuntimeFree{}
+		f[runtime] = byPool
+	}
+	e := byPool[pool]
+	if e == nil {
+		e = &models.RuntimeFree{Pool: pool}
+		byPool[pool] = e
+	}
+	e.Nodes++
+	e.CPU += max(snap.AvailableCPU, 0)
+	e.MemoryMB += max(snap.AvailableMemoryMB, 0)
+	if runtime != models.RuntimeFirecrackerNitro {
+		return
+	}
+	for _, p := range snap.SlotPools {
+		if p.Name == capacity.SlotPoolNitroVcpus {
+			e.AddNitroVCPUs(p.Free)
+		}
+	}
+	if snap.NitroMemoryFreeMB != nil {
+		e.AddNitroMemoryMB(*snap.NitroMemoryFreeMB)
+	}
+}
+
+// list is the entries per runtime, CPU rounded to hundredths so sums of
+// fractions read cleanly. Never nil: a cluster with no member has no free
+// room, which is not the same as not having read it.
+func (f freeByRuntime) list() map[string][]models.RuntimeFree {
+	out := make(map[string][]models.RuntimeFree, len(f))
+	for name, byPool := range f {
+		for _, e := range byPool {
+			e.CPU = math.Round(e.CPU*100) / 100
+			out[name] = append(out[name], *e)
+		}
+	}
 	return out
 }
 
@@ -246,6 +358,11 @@ func (s *Service) localOffers() fleetOffers {
 			offers.runtimes[name] = 1
 		}
 	}
+	// A pod-mode node offers each of its runtimes in pod mode (the daemon
+	// reports the same in its capacity, hostPrivilegeMode).
+	if s.cfg.ContainerEngine == models.ContainerEngineKubepod {
+		offers.podNodes = maps.Clone(offers.runtimes)
+	}
 	if profile, ok := s.confidentialProfile(); ok {
 		offers.confidentialNodes = 1
 		offers.profiles = []string{profile}
@@ -275,7 +392,8 @@ func clusterOffers(c cluster.Client) fleetOffers {
 		drained = reader.DrainedNodes()
 	}
 	denied, _ := c.(cluster.DeniedNodeChecker)
-	offers := fleetOffers{runtimes: map[string]int{}, defaults: map[string]int{}}
+	offers := fleetOffers{runtimes: map[string]int{}, defaults: map[string]int{}, podNodes: map[string]int{}}
+	free := freeByRuntime{}
 	for _, m := range c.Members() {
 		if !memberTakesSandboxes(m) || drained[m.NodeID] || (denied != nil && denied.IsNodeDenied(m.NodeID)) {
 			continue
@@ -287,6 +405,10 @@ func clusterOffers(c cluster.Client) fleetOffers {
 			}
 			seen[name] = true
 			offers.runtimes[name]++
+			if m.Capacity.PrivilegeMode == models.PrivilegeModePod {
+				offers.podNodes[name]++
+			}
+			free.add(name, m.Capacity)
 		}
 		// The default it would fill in, as placement judges it, when it
 		// offers it (placement refuses it otherwise). An older build still
@@ -309,6 +431,7 @@ func clusterOffers(c cluster.Client) fleetOffers {
 			}
 		}
 	}
+	offers.free = free.list()
 	// A sealed env needs cluster version ConfidentialEnvFSMOpsVersion on
 	// every server: below it a server refuses the create (Cluster
 	// confidentialRecord). So a cluster below it, or one whose version
