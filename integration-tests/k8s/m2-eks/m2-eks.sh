@@ -71,7 +71,8 @@
 # from the plan), M2E_KEEP (0|1), M2E_TEARDOWN_ON_EXIT (0|1), HELM (a Helm
 # 3.8+), M2E_WORKERS (3), M2E_SYSTEM (2), M2E_SYSTEM_TYPE (m7i.xlarge),
 # M2E_KVM_TYPE (m8i.xlarge), M2E_NITRO_TYPE (m7i.xlarge), M2E_KVM_MEM_GIB and
-# M2E_NITRO_MEM_GIB (the machine memory the chart is told; 4 per vCPU), M2E_NITRO_POOL
+# M2E_NITRO_MEM_GIB (the machine memory the chart is told: 4 GiB a vCPU, for
+# Nitro less the pool and 1 GiB: pool_mem_gib), M2E_NITRO_POOL
 # (by type: 6G@0 on an xlarge), M2E_DISK_GIB (60), M2E_GUEST_DIR (the Nitro
 # guest files: gh run download <run> -n dist-nitro-guest-kernel -n
 # dist-nitro-guest-image -D <dir>), M2E_N1_COLD (20), M2E_N1_WARM (20),
@@ -236,6 +237,9 @@ result() {
   if [[ "$dry" == 1 ]]; then echo "dry-run: (a result line for $2; no verdict in a dry run)" >&2; return 0; fi
   echo "$1 $2 $3" | masked | tee -a "$sd/m2.txt" "$sd/m2.log"
 }
+# diag: m1-lib.sh's, then its files masked in place (it copies pod logs).
+eval "m1lib_$(declare -f diag)"
+diag() { m1lib_diag "$@"; mask_tree "$sd/evidence"; }
 made_here=0
 CERT_MANAGER_VERSION=v1.21.3
 CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
@@ -395,12 +399,20 @@ YAML
 pool_label() { [[ "$1" == kvm ]] && echo firecracker-kvm || echo firecracker-nitro; }
 pool_type() { [[ "$1" == kvm ]] && echo "$kvm_type" || echo "$nitro_type"; }
 # pool_mem_gib <kvm|nitro>: the pool's machine memory as the chart is told
-# it (cluster.workerPools[].machine.memoryGiB): M2E_KVM_MEM_GIB or
-# M2E_NITRO_MEM_GIB, else 4 GiB per vCPU (an m-family xlarge: 16 GiB).
+# it (cluster.workerPools[].machine.memoryGiB), which sizes the worker pod
+# (x 0.92 less 1 GiB, Guaranteed): M2E_KVM_MEM_GIB or M2E_NITRO_MEM_GIB.
+# KVM: 4 GiB per vCPU (an m-family xlarge: 16). Nitro: the same less the
+# memory pool and 1 GiB more (an xlarge with 6G@0: 9). Why: the pool is
+# set aside at boot, so a Nitro machine reports about 9 GiB allocatable,
+# and a worker pod sized for 16 would never be scheduled. The one-click
+# stack still sizes it for 16; nitro-nodes writes whether that would fit
+# (nitro-node-room-stack).
 pool_mem_gib() {
   local v
   v="M2E_$(tr a-z A-Z <<<"$1")_MEM_GIB"
-  echo "${!v:-$(( $(cpus_of "$(pool_type "$1")") * 4 ))}"
+  if [[ -n "${!v:-}" ]]; then echo "${!v}"; return 0; fi
+  if [[ "$1" == nitro ]]; then echo $(( $(cpus_of "$nitro_type") * 4 - ${nitro_pool%%G@*} - 1 ))
+  else echo $(( $(cpus_of "$kvm_type") * 4 )); fi
 }
 # mib_of <quantity>: a Kubernetes memory quantity (Ki, Mi, Gi) in MiB.
 mib_of() {
@@ -475,13 +487,13 @@ YAML
   [[ "$dry" == 1 ]] || m="$(kr get nodes -l "aerolvm.io/pool=$label" -o jsonpath='{.items[0].metadata.name}')"
   if [[ "$p" == kvm ]]; then
     chk="$(node_sh "$m" 'echo "KVM=$(test -c /dev/kvm && echo yes || echo no) VMX=$(grep -c -w vmx /proc/cpuinfo) NE=$(test -e /dev/nitro_enclaves && echo yes || echo no) KERNEL=$(uname -r)"')"
-    echo "$chk" > "$sd/evidence/kvm-nodes.txt"
+    echo "$chk" | ev "$sd/evidence/kvm-nodes.txt"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *KVM=yes* && "$chk" == *NE=no* && "$chk" != *VMX=0* ]]; then
       result PASS kvm-node-setup "$type with nested virtualization: $chk"
     else say "kvm-nodes: the machine has no /dev/kvm: $chk"; result FAIL kvm-node-setup "$chk"; return 1; fi
   else
     chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r)"')"
-    echo "$chk" > "$sd/evidence/nitro-nodes.txt"
+    echo "$chk" | ev "$sd/evidence/nitro-nodes.txt"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *NE=yes* && "$chk" == *"POOL=nitro_enclaves.mempool=$nitro_pool"* ]]; then
       result PASS nitro-node-setup "$type with Nitro Enclaves and the pool: $chk"
     else say "nitro-nodes: the machine has no Nitro device or pool: $chk"; result FAIL nitro-node-setup "$chk"; return 1; fi
@@ -491,10 +503,16 @@ YAML
   # On a Nitro machine the memory pool is set aside at boot; if the machine
   # reports less allocatable memory than that, every worker pod would wait
   # unscheduled, so the run stops here, early and cheap.
-  local need have
+  local need have stack
   need=$(( $(pool_mem_gib "$p") * 943 - 1024 ))
   if [[ "$dry" != 1 ]]; then
     have="$(mib_of "$(kr get node "$m" -o jsonpath='{.status.allocatable.memory}')")"
+    if [[ "$p" == nitro ]]; then
+      # Evidence for the one-click stack, which sizes a Nitro worker for the
+      # whole machine (4 GiB per vCPU): would its worker pod fit here?
+      stack=$(( $(cpus_of "$type") * 4 * 943 - 1024 ))
+      result INFO nitro-node-room-stack "the one-click stack's worker pod ($(( $(cpus_of "$type") * 4 )) GiB machine) needs about $stack MiB; allocatable $have MiB: $( (( have >= stack )) && echo fits || echo "does not fit")"
+    fi
     if (( have < need )); then
       say "$p-nodes: the worker pod needs about $need MiB; the machine has $have MiB allocatable (set M2E_$(tr a-z A-Z <<<"$p")_MEM_GIB lower)"
       result FAIL "$p-node-room" "worker pod about $need MiB, allocatable $have MiB"
@@ -639,7 +657,7 @@ verify_pool() {
   M1LIB_PROBE_RUNTIMES="gvisor,$rt" verify "$p"
   if [[ "$dry" == 1 ]] || grep -q "$(pool_label "${p/conf/nitro}").*$rt.*Firecracker on $want" "$vf"; then
     result PASS "$p-runtimes-line" "$(grep -m1 -o "$(pool_label "${p/conf/nitro}") ([0-9]*): [^;]*" "$vf" 2>/dev/null)"
-  else result FAIL "$p-runtimes-line" "verify does not report the pool's runtimes as $rt on $want: $(grep -i -m1 'runtimes' "$vf" | cut -c1-200)"; fi
+  else result FAIL "$p-runtimes-line" "verify does not report the pool's runtimes as $rt on $want: $(grep -i -m1 'runtimes' "$vf" | masked | cut -c1-200)"; fi
   : > "$pf"
   for w in $(worker_pods); do
     { echo "== $w"; kr -n "$workers" logs "$w" -c preflight 2>&1 | masked; } >> "$pf" || true
@@ -788,9 +806,9 @@ step_conf_proof() { gate; conf_proof; }
 
 step_final() {
   gate
-  kr -n "$ns" get aerolcluster,aerolnodes -o wide > "$sd/evidence/final-nodes.txt" 2>&1 || true
-  kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone,aerolvm.io/pool > "$sd/evidence/final-machines.txt" 2>&1 || true
-  [[ "$dry" == 1 ]] || { echo "--- results"; cat "$sd/m2.txt" 2>/dev/null; } | tee "$sd/evidence/summary.txt"
+  kr -n "$ns" get aerolcluster,aerolnodes -o wide 2>&1 | ev "$sd/evidence/final-nodes.txt" || true
+  kr get nodes -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone,aerolvm.io/pool 2>&1 | ev "$sd/evidence/final-machines.txt" || true
+  [[ "$dry" == 1 ]] || { echo "--- results"; cat "$sd/m2.txt" 2>/dev/null; } | masked | tee "$sd/evidence/summary.txt"
 }
 
 step_down() {
@@ -953,6 +971,7 @@ on_exit() {
     : > "$sd/.teardown-next"
   fi
   stop_check
+  mask_tree "$sd/evidence" || true
   continue_agent 2>/dev/null || true
   gw_keeper_stop
   if [[ "$teardown" == 1 ]]; then
@@ -990,6 +1009,8 @@ for s in "${steps[@]}"; do
       fi ;;
   esac
   [[ "$dry" == 1 ]] || echo "$s $t0 $(date +%s)" >> "$sd/step-times"
+  # What m1-lib.sh's helpers wrote (verify, creates.log, diag), masked.
+  mask_tree "$sd/evidence"
   if [[ "$s" != down && "$s" != teardown && "$s" != estimate ]]; then
     cost_check "$s" || [[ "$dry" == 1 ]] || stop_run "the projected cost passed the stop after $s"
     record_ids || true

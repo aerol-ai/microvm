@@ -39,6 +39,12 @@ and `NitroSandboxes` options use. Two more AWS facts shape the run:
 - The chart's `worker.firecracker` is one setting for the whole install
   (plan §4.4). So the KVM and Nitro phases are two installs, one after the
   other, on the same cluster. One install cannot have both kinds of pool.
+- In `all`, KVM runs first, then Nitro, then confidential (which shares the
+  Nitro pool). Why not Nitro first: if a Nitro step stops the run, the KVM
+  phase has already given its full results; with Nitro first, that stop
+  would end the run before KVM ran at all. The Nitro sizing that was the
+  likeliest stop is fixed (below, "Nitro worker size"), and `nitro-node-room`
+  stops a bad pool before any Nitro install.
 
 ## Scenario matrix
 
@@ -53,6 +59,7 @@ says why.
 | `kvm-node-setup` | Karpenter makes an m8i machine with nested virtualization, tagged with the run; it has `/dev/kvm` and the `vmx` flag, and no Nitro device | must |
 | `nitro-node-setup` | Karpenter makes an m7i machine with Nitro Enclaves; after its one reboot it has `/dev/nitro_enclaves` and `nitro_enclaves.mempool=6G@0` on its kernel line | must |
 | `kvm-node-room`, `nitro-node-room` | the machine has room for the worker pod the operator will ask for (its memory x 0.92 less 1 GiB); if not, the run stops at the nodes step, before any install | must |
+| `nitro-node-room-stack` | `INFO`: would the one-click stack's worker pod (sized for the whole 16 GiB machine) fit on a Nitro machine? | should |
 | (core step `nitro-nodes`) | the Nitro pool is made only once no KVM machine is left | must |
 | - | the one-click stack's `NestedVirtSandboxes` and `NitroSandboxes` options end to end (CloudFormation) | later: needs a published release with the chart; the kit applies the same NodeClass shapes from the commit |
 | - | the managed node group path for Nitro (`cluster.sh --nitro`) | later: Karpenter is the shipped path |
@@ -82,9 +89,9 @@ says why.
 
 | Item | Scenario | Tag |
 |---|---|---|
-| `kvm-pause-resume` | a stop and a start keep memory: a counter in `/dev/shm` counts on, the same boot ID | must |
+| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter in `/dev/shm` that went on from where it was but missed the pause | must |
 | `kvm-snapshot` | a snapshot of a VM with a file; a new VM from it has the file | must |
-| `nitro-stop-start-disk` | a stop and a start boot again from the kept disk: the file is there, a new boot ID | must |
+| `nitro-stop-start-disk` | both calls 2xx, `stopped` in between; the start boots again from the kept disk: the file is there, a new boot ID | must |
 | `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB | must |
 | `nitro-cap` | past one worker's Nitro budget (5 VMs per vCPU, or the memory pool), a capacity refusal; every VM before it still answers | should |
 | - | Nitro memory snapshots, pause or live moves | not possible (AWS limit); covered by the refusals |
@@ -99,7 +106,7 @@ Each runs for both VM runtimes (`kvm-*` and `nitro-*`).
 | `*-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
 | `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on) | must |
 | `nitro-drain-recreate`, `nitro-drain-no-policy` | the same drain on Nitro: the recreate VM is made again elsewhere; what happens to one with no policy is written down (`INFO`) | must, info |
-| `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service, the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing | must |
+| `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing | must |
 | `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
 | `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process | should |
 | `*-lease-fence`, `*-lease-cleanup` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. On Nitro the freeze stops the VM's Firecracker process (its devices), not its vCPUs, which run outside the machine's cgroups | should |
@@ -118,10 +125,10 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 | `conf-info` | `GET /v1/confidential`: available, with the sealed profile | must |
 | `conf-create-cli` | `aerolvm create --confidential=sealed --sealed-env ... --env-key-file ... --role-tag kms --aws-role-arn ...` makes a sandbox | must |
 | `conf-attest-release` | its audit log: a verified attestation and a token released after it | must |
-| `conf-no-exec` | an exec into the sealed sandbox is refused | must |
-| `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256 (with its boot ID) to a presigned S3 link that is itself in the sealed env | must |
-| `conf-stop-start`, `conf-stop-start-release` | a stop and a start: KMS unwraps the disk key again, the program runs again on the old disk | must |
-| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves by its disk to another Nitro worker, is attested and released there, and runs again | must |
+| `conf-no-exec` | an exec into the sealed sandbox is refused with the sealed profile's own message (a 409 alone could be "not running") | must |
+| `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256, its boot ID and a marker it wrote on its new disk at first boot, to a presigned S3 link that is itself in the sealed env | must |
+| `conf-stop-start`, `conf-stop-start-release` | a stop and a start: KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
+| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again | must |
 | - | the host-tamper legs (another box, no box, an unknown agent, the open profile, the PCR20 hand-off) | later: each needs a sandboxd restart with other settings or a host file edit; all passed on EC2 (run #3) |
 | - | NitroTPM worker attestation (M3c) | later: the EKS AMI is not an attestable AMI |
 
@@ -182,13 +189,17 @@ The guards, as the M4 kit's:
   terminal.
 - **A timer in AWS.** `cluster.sh up --teardown`: at the TTL, AWS's own
   Lambda ends Karpenter's machines and the node groups, then deletes the
-  cluster.
+  cluster. It does not touch the KMS keys: if a teardown is lost, they
+  stay until a person removes them. The KMS leak check names them, and the
+  worst case already counts each key for its 7-day deletion wait.
 - **Tags.** Every machine (the EC2NodeClass tags), volume (the gp3 class)
   and the cluster carry `aerol:run` and `aerol:ttl`; the KMS pieces carry
   `owner=aerolvm-spike` and `aerol:run`.
 - **Leak checks** after down (above). Anything left fails the run.
-- **Masking.** Every line the run writes to its log and results has each
-  12-digit number written as `<account>`.
+- **Masking.** Every line the run writes to its log, its results and its
+  evidence files has each 12-digit number written as `<account>`, masked
+  before any cut. What the shared helpers write (verify, creates.log,
+  diagnostics) is masked in place after every step and on exit.
 
 ## How to run it
 
@@ -237,7 +248,7 @@ Settings (each is checked before anything runs):
 | `M2E_WORKERS` | 3 | workers (and machines) per pool |
 | `M2E_KVM_TYPE`, `M2E_NITRO_TYPE`, `M2E_SYSTEM_TYPE` | m8i.xlarge, m7i.xlarge, m7i.xlarge | machine types |
 | `M2E_NITRO_POOL` | 6G@0 on an xlarge | the Nitro memory pool |
-| `M2E_KVM_MEM_GIB`, `M2E_NITRO_MEM_GIB` | 4 per vCPU (16 on an xlarge) | the machine memory the chart is told; it sizes the worker pod |
+| `M2E_KVM_MEM_GIB`, `M2E_NITRO_MEM_GIB` | KVM 4 per vCPU (16 on an xlarge); Nitro that less the pool and 1 (9) | the machine memory the chart is told; it sizes the worker pod |
 | `M2E_GUEST_DIR` | none | the Nitro guest files (needed by `nitro` and `confidential`) |
 | `M2E_N1_COLD`, `M2E_N1_WARM`, `M2E_N1_BURST`, `M2E_N1_EXEC` | 20, 20, 10, 20 | N1's counts |
 | `M2E_SPA_CYCLES`, `M2E_SPA_IDLE` | 40, 20 | SP-A's pause/resume cycles |
@@ -245,13 +256,16 @@ Settings (each is checked before anything runs):
 
 ## Known risks for the first live run
 
-- A Nitro machine sets its memory pool (6 GiB on an m7i.xlarge) aside at
-  boot, and the worker pod asks for about 13.7 GiB of a 16 GiB machine (the
-  one-click stack sizes it the same way). Whether the kernel still counts
-  the pool as the machine's memory is not proven on EKS. `nitro-node-room`
-  reads the machine's allocatable memory before any install: if it is too
-  small the run stops there (about $1.20 spent), and `M2E_NITRO_MEM_GIB=10`
-  is the fix to try next. The same would then be a bug in the stack.
+- **Nitro worker size.** A Nitro machine sets its memory pool (6 GiB on an
+  m7i.xlarge) aside at boot, so it reports about 9 GiB allocatable. A
+  worker pod sized for the whole 16 GiB machine (about 13.7 GiB, as the
+  one-click stack sizes it) would never be scheduled. So the kit tells the
+  chart the Nitro machine has 4 GiB per vCPU less the pool and 1 GiB (9 GiB
+  on an xlarge; `M2E_NITRO_MEM_GIB` overrides it). `nitro-node-room` checks
+  the room before any install, and `nitro-node-room-stack` (`INFO`) says
+  whether the stack's 16 GiB sizing would have fit: the evidence for fixing
+  the stack (`packaging/eks/aerolvm-eks.yaml`, `WorkerMachine` MemoryGiB
+  with `NitroPool`) after this run.
 - The parked pool skips a create that carries an egress policy. If the
   private-range deny list (`worker.blockPrivateByDefault`) reaches the
   create as one, `nitro-n1-parked` fails; the worker's

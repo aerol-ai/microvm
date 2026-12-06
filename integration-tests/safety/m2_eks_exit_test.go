@@ -1,0 +1,242 @@
+package safety
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// The M2-on-EKS kit's exit path (k8s/m2-eks/m2-eks.sh), run for real
+// around stubs, as m1_eks_exit_test.go runs M1's: a phase run (`kvm`,
+// `nitro`, `confidential`, `all`) tears itself down whatever stops it, a
+// run of hand-picked steps does not, and a check that fails lets the run
+// go on to its end. The cluster is never made: every step is a stub.
+
+// m2Harness is m2-eks.sh's real step_up, stop_run and its whole "running
+// steps" section (is_check, run_check, check_exit, stop_check, on_exit, the
+// traps and the step loop) around stubs that log to $OUT/log. The step
+// list comes from the real cost.py. Each stubbed step logs "start <step>";
+// the one FAIL_STEP names fails as FAIL_HOW says: cmd (a command that
+// fails), return (return 1) or sleep (sleeps, for a signal). x (what runs
+// cluster.sh up) fails for FAIL_STEP=up FAIL_HOW=cmd. cost_check returns 4
+// after the step COST_STOP names; REFUSE=1 makes the estimate refuse.
+func m2Harness(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile(k8sFile(t, "m2-eks", "m2-eks.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := strings.Index(string(src), "\n# --- running steps")
+	if i < 0 {
+		t.Fatal(`m2-eks.sh has no "# --- running steps" section`)
+	}
+	var b strings.Builder
+	b.WriteString(`set -euo pipefail
+SELF="$0"
+sd="$OUT"; dry=0; name=m2t-1; HERE="$KIT_DIR"; K8S="$OUT/k8s"; refused=0; gated=0; made_here=0
+ns=aerolvm-system; workers=aerolvm-workers; release=aerolvm
+scope=all; needs_guest=0; nsystem=2; system_type=m7i.xlarge; kvm_type=m8i.xlarge; nitro_type=m7i.xlarge
+# on_exit's teardown runs this file again as m2-eks.sh does: <name> <step>.
+if [[ "${1:-}" == "$name" ]]; then shift; fi
+run_all=0
+case "${1:-}" in
+  all) run_all=1; phases=kvm,nitro,confidential ;;
+  kvm|nitro|confidential) run_all=1; phases="$1" ;;
+  *) phases=kvm,nitro,confidential ;;
+esac
+if [[ "$run_all" == 1 ]]; then mapfile -t steps < <(python3 -I "$KIT_DIR/cost.py" --phases "$phases" --list-steps); else steps=("$@"); fi
+log() { echo "$*" >> "$OUT/log"; }
+say() { log "say $*"; }
+result() { log "result $1 $2"; echo "$1 $2 ${3:-}" >> "$sd/m2.txt"; }
+bad() { log "bad $*"; exit 2; }
+diag() { log "diag $1"; }
+masked() { cat; }
+mask_tree() { :; }
+gw_keeper_start() { :; }
+gw_keeper_stop() { log keeper-stop; }
+gate() { gated=1; }
+cost_check() { [[ "${COST_STOP:-}" != "$1" ]] || return 4; }
+record_ids() { :; }
+continue_agent() { :; }
+drop_made() { :; }
+lift_cordons() { :; }
+guest_check() { :; }
+plan() { :; }
+has() { case ",$phases," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+ttl_hours() { echo 9; }
+x() { log "x $*"; [[ "${FAIL_STEP:-}:${FAIL_HOW:-}" != up:cmd ]]; }
+step_estimate() { log "start estimate"; [[ -z "${REFUSE:-}" ]] || return 3; }
+step_down() { log down-start; command sleep 1; log down-done; }
+behave() {
+  log "start $1"
+  if [[ "${FAIL_STEP:-}" == "$1" ]]; then
+    case "${FAIL_HOW:-}" in
+      cmd) false; log "after-false $1" ;;
+      return) return 1 ;;
+      sleep) command sleep 20 ;;
+    esac
+  fi
+  log "end $1"
+}
+`)
+	out, err := exec.Command("python3", "-I", k8sFile(t, "m2-eks", "cost.py"), "--phases", "kvm,nitro,confidential", "--list-steps").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range strings.Fields(string(out)) {
+		if s == "up" || s == "down" {
+			continue
+		}
+		b.WriteString("step_" + strings.ReplaceAll(s, "-", "_") + "() { behave " + s + "; }\n")
+	}
+	b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", "step_up"))
+	b.WriteString(m2eLine(t, "stop_run") + "\n")
+	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached"} {
+		b.WriteString(shellFunc(t, "m1/m1-lib.sh", fn))
+	}
+	b.WriteString(string(src[i:]))
+	return b.String()
+}
+
+// startM2 runs the harness in a process group of its own, with a Terraform
+// state in $OUT as cluster.sh up leaves one, a fake aws first on PATH (the
+// real one never runs) and a leak check whose --cli-check passes.
+func startM2(t *testing.T, args []string, env ...string) m1Run {
+	t.Helper()
+	needTools(t, "python3", "perl")
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "terraform.tfstate"), `{"resources": [{"type": "aws_eks_cluster"}]}`+"\n")
+	for f, body := range map[string]string{
+		filepath.Join(dir, "k8s", "m1", "leak-check.sh"): "#!/bin/sh\nexit 0\n",
+		filepath.Join(dir, "bin", "aws"):                 "#!/bin/sh\necho \"aws $*\" >> \"$OUT/log\"\necho 111122223333\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := os.Create(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() })
+	harness := writeHarness(t, dir, "m2-eks.sh", m2Harness(t))
+	cmd := exec.Command(bash4(t), append([]string{harness}, args...)...)
+	var env0 []string
+	for _, e := range m2eEnviron() {
+		if !strings.HasPrefix(e, "PATH=") {
+			env0 = append(env0, e)
+		}
+	}
+	cmd.Env = append(append(env0, "PATH="+filepath.Join(dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"OUT="+dir, "KIT_DIR="+k8sFile(t, "m2-eks")), env...)
+	cmd.Stdout, cmd.Stderr = out, out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	return m1Run{dir: dir, cmd: cmd}
+}
+
+// A phase run that stops part way tears the cluster down, whatever stopped
+// it, and only a run this process made; a run of hand-picked steps, a kept
+// run, or a refused estimate is not torn down.
+func TestM2ExitTearsDownWhatAPhaseRunMade(t *testing.T) {
+	for _, tc := range []struct {
+		desc     string
+		args     []string
+		env      []string
+		code     int
+		teardown bool
+		has, not []string
+	}{
+		{desc: "cluster.sh up fails inside step_up", args: []string{"all"}, env: []string{"FAIL_STEP=up", "FAIL_HOW=cmd"},
+			teardown: true, has: []string{"x " + "$OUT/k8s/cluster.sh up m2t-1 --karpenter"}, not: []string{"start build"}},
+		{desc: "a command fails inside a core step", args: []string{"kvm"}, env: []string{"FAIL_STEP=kvm-install", "FAIL_HOW=cmd"},
+			teardown: true, has: []string{"result FAIL kvm-install"}, not: []string{"after-false kvm-install", "start kvm-verify"}},
+		{desc: "between kvm-off and nitro-nodes", args: []string{"all"}, env: []string{"FAIL_STEP=nitro-nodes", "FAIL_HOW=return"},
+			teardown: true, has: []string{"end kvm-off", "start nitro-nodes", "result FAIL nitro-nodes"}, not: []string{"start nitro-install"}},
+		{desc: "kms-up fails in a confidential run", args: []string{"confidential"}, env: []string{"FAIL_STEP=kms-up", "FAIL_HOW=cmd"},
+			teardown: true, not: []string{"start conf-install"}},
+		{desc: "the stop passed after a check", args: []string{"kvm"}, env: []string{"COST_STOP=kvm-n1"}, code: 5,
+			teardown: true, has: []string{"result FAIL run-stopped"}, not: []string{"start kvm-features"}},
+		{desc: "hand-picked steps that fail", args: []string{"kvm-install"}, env: []string{"FAIL_STEP=kvm-install", "FAIL_HOW=cmd"},
+			teardown: false},
+		{desc: "M2E_KEEP=1 keeps it", args: []string{"all"}, env: []string{"FAIL_STEP=build", "FAIL_HOW=return", "M2E_KEEP=1"},
+			teardown: false},
+		{desc: "a refused estimate", args: []string{"all"}, env: []string{"REFUSE=1"}, code: 3,
+			teardown: false, not: []string{"cluster.sh up"}},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			r := startM2(t, tc.args, tc.env...)
+			code := r.end(t)
+			if code == 0 || (tc.code != 0 && code != tc.code) {
+				t.Errorf("exit %d, want %d (any non-zero when 0):\n%s", code, tc.code, r.log(t))
+			}
+			log := strings.ReplaceAll(r.log(t), r.dir, "$OUT")
+			if got := strings.Contains(log, "down-done"); got != tc.teardown {
+				t.Errorf("torn down: %v, want %v:\n%s\n%s", got, tc.teardown, log, readLog(t, filepath.Join(r.dir, "out")))
+			}
+			for _, s := range tc.has {
+				if !strings.Contains(log, s) {
+					t.Errorf("no %q:\n%s", s, log)
+				}
+			}
+			for _, s := range tc.not {
+				if strings.Contains(log, s) {
+					t.Errorf("%q, which must not run:\n%s", s, log)
+				}
+			}
+		})
+	}
+}
+
+// A check that fails is a FAIL line and the run goes on: every later step
+// runs, down runs once (as a step, never again on exit), and the run exits 7.
+func TestM2FailedCheckRunsToTheEnd(t *testing.T) {
+	r := startM2(t, []string{"kvm"}, "FAIL_STEP=kvm-verify", "FAIL_HOW=cmd")
+	if code := r.end(t); code != 7 {
+		t.Errorf("exit %d, want 7:\n%s", code, r.log(t))
+	}
+	log := r.log(t)
+	for _, s := range []string{"result FAIL kvm-verify", "start kvm-n1", "end kvm-off", "start final"} {
+		if !strings.Contains(log, s) {
+			t.Errorf("no %q:\n%s", s, log)
+		}
+	}
+	if n := strings.Count(log, "down-done"); n != 1 {
+		t.Errorf("down ran %d times, want once:\n%s", n, log)
+	}
+}
+
+// A Ctrl-C (SIGINT to the whole group) during a core step and during a
+// check tears a phase run down; a second Ctrl-C and a TERM while down runs
+// do not stop it (it runs in a session of its own).
+func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
+	for _, step := range []string{"nitro-nodes", "kvm-cluster"} {
+		t.Run(step, func(t *testing.T) {
+			r := startM2(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")
+			r.waitLog(t, "start "+step)
+			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
+			r.waitLog(t, "down-start")
+			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
+			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+			if code := r.end(t); code != 130 {
+				t.Errorf("exit %d, want 130", code)
+			}
+			log := r.log(t)
+			if !strings.Contains(log, "down-done") {
+				t.Errorf("a second Ctrl-C stopped the teardown:\n%s", log)
+			}
+			if strings.Contains(log, "end "+step) {
+				t.Errorf("the step went on after the Ctrl-C:\n%s", log)
+			}
+		})
+	}
+}

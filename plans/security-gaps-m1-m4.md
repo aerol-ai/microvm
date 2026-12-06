@@ -1308,6 +1308,12 @@ when to pick (a) or (b).
   should, later) and the cost: `kvm` about $3.80 planned ($6.55 worst),
   `nitro` $3.54 ($6.40), `confidential` $3.03 ($5.76), `all` $6.99
   ($11.83 worst, a $12 ceiling). Not run yet: it waits for the owner.
+  Found offline: a Nitro machine sets its memory pool aside at boot (6 GiB
+  on an m7i.xlarge), so it has about 9 GiB allocatable, but the one-click
+  stack sizes its Nitro worker pod for the whole 16 GiB machine (about
+  13.7 GiB), which would never be scheduled. The kit sizes it for 9 GiB and
+  writes whether the stack's 16 would have fit (`nitro-node-room-stack`);
+  the stack is fixed after the live run shows it.
 
 ---
 

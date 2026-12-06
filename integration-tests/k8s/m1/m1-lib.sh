@@ -396,7 +396,7 @@ body_of() { sed 1d <<<"$1"; }
 create() {
   local out id
   out="$(api POST /v1/sandboxes "$1")"
-  echo "$(date -u +%T) create $1 -> $(code_of "$out") $(body_of "$out" | head -c 300)" >> "$sd/evidence/creates.log"
+  echo "$(date -u +%T) create $1 -> $(code_of "$out") $(body_of "$out" | masked | head -c 300)" | masked >> "$sd/evidence/creates.log"
   [[ "$dry" == 1 ]] && { echo "dry-sb-$RANDOM"; return 0; }
   id="$(body_of "$out" | jq -r '.id // ""' 2>/dev/null || true)"
   echo "$id"
@@ -522,7 +522,7 @@ verify() {
   gw_up || true
   KUBECONFIG="$sd/kubeconfig" SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" k8s verify \
     --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \
-    --skip-signatures --probe-runtimes "${M1LIB_PROBE_RUNTIMES:-gvisor}" --probe-image "$ALPINE" > "$out" 2>&1 || rc=$?
+    --skip-signatures --probe-runtimes "${M1LIB_PROBE_RUNTIMES:-gvisor}" --probe-image "$ALPINE" 2>&1 | masked > "$out" || rc=$?
   local modes; modes="$(grep -i 'privilege mode' "$out" | sed -n 1,3p | tr '\n' ' ')"
   if [[ "$rc" == 0 ]]; then result PASS "verify-$1" "aerolvm k8s verify passed; $modes"
   else result FAIL "verify-$1" "aerolvm k8s verify exited $rc: $(grep -iE 'fail|error' "$out" | sed -n 1,4p | tr '\n' ' ')"; fi

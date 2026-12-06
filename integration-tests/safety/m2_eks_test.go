@@ -190,7 +190,7 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		"nodes-nitro.yaml":         {`values: ["m7i.xlarge"]`, "pool='6G@0'", "    #!/bin/bash", "taints: [{ key: aerolvm.io/pool, value: firecracker-nitro"},
 		"values.yaml":              {"mode: cluster", `tag: "v0.0.0-m2eks.1"`, "zones: [us-east-1a, us-east-1b]", "defaultRuntime: gvisor"},
 		"values-kvm.yaml":          {"backend: kvm", "warmPool: { depth: 4 }", "machine: { cpu: 4, memoryGiB: 16 }", "minWorkers: 3"},
-		"values-nitro.yaml":        {"backend: nitro", "nitroMode: direct", `image: "public.ecr.aws/docker/library/alpine:3.20", vcpus: 1, memoryMB: 512`},
+		"values-nitro.yaml":        {"backend: nitro", "nitroMode: direct", `image: "public.ecr.aws/docker/library/alpine:3.20", vcpus: 1, memoryMB: 512`, "machine: { cpu: 4, memoryGiB: 9 }"},
 		"values-confidential.yaml": {"nitroMode: confidential", "SB_FIRECRACKER_NITRO_PROFILE: sealed", `issuerURL: "https://aerol-itest-issuer-m2t-1.s3.us-east-1.amazonaws.com"`},
 		"build-job.yaml":           {"aerolvm-runtime:v0.0.0-m2eks.1", "X-Amz-Signature=dry&X-Amz-Expires=21600", `GUEST_URL, value: "none"`},
 	} {
@@ -667,11 +667,18 @@ api() { case "$1" in DELETE) echo 200; echo '{}';; *) echo 200; echo '{}';; esac
 	if !strings.Contains(got, "NOT-PROVEN kvm-egress the control failed") || strings.Contains(got, "PASS") {
 		t.Errorf("a failed control: %q", got)
 	}
-	got, _ = m2eProof(t, stub+`sh_in() { case "$2" in *169.254.169.254*) echo REACHED;; *127.0.0.1*) echo REACHED;; *"ip -4"*) echo 172.16.0.3;; *example.com*) [[ "$1" == "${C:-}" ]] && echo BLOCKED || echo REACHED;; *) echo BLOCKED;; esac; }; c_egress kvm firecracker`)
+	// IMDSv2 answers a token-less GET with 401: wget fails, but the VM reached
+	// it. The probe is a TCP connection, so that is a FAIL.
+	got, _ = m2eProof(t, stub+`sh_in() { case "$2" in "wget"*169.254.169.254*) echo BLOCKED;; *"nc -w 5 169.254.169.254 80"*) echo REACHED;; *127.0.0.1*) echo REACHED;; *"ip -4"*) echo 172.16.0.3;; *example.com*) echo REACHED;; *) echo BLOCKED;; esac; }; c_egress kvm firecracker`)
 	for _, w := range []string{"PASS kvm-egress-control", "FAIL kvm-egress-imds", "PASS kvm-egress-kubeapi", "PASS kvm-egress-other-worker", "PASS kvm-isolation-vm-to-vm"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("lacks %q in %q", w, got)
 		}
+	}
+	// No TCP connection to the metadata service: a PASS.
+	got, _ = m2eProof(t, stub+`sh_in() { case "$2" in *169.254.169.254*) echo BLOCKED;; *example.com*) echo REACHED;; *) echo BLOCKED;; esac; }; c_egress kvm firecracker`)
+	if !strings.Contains(got, "PASS kvm-egress-imds") {
+		t.Errorf("a blocked metadata service is not a PASS: %q", got)
 	}
 }
 
@@ -824,11 +831,11 @@ func TestM2EKSNodeRoom(t *testing.T) {
 		alloc, mem string
 		pass       bool
 	}{
-		{"15500000Ki", "", true},  // about 15136 MiB; 16 GiB machine needs 14064
-		{"9800000Ki", "", false},  // about 9570 MiB: a 6 GiB pool's machine
-		{"9800000Ki", "10", true}, // M2E_NITRO_MEM_GIB=10 needs 8406
+		{"15500000Ki", "16", true}, // about 15136 MiB; a 16 GiB machine needs 14064
+		{"9800000Ki", "16", false}, // about 9570 MiB: a 6 GiB pool's machine, sized as the stack does
+		{"9800000Ki", "", true},    // the default: 16 - 6 - 1 = 9 GiB needs 7463
 		{"15Gi", "", true},
-		{"13000Mi", "", false},
+		{"7000Mi", "", false},
 	} {
 		t.Run(tc.alloc+"/"+tc.mem, func(t *testing.T) {
 			sd := t.TempDir()
@@ -845,7 +852,8 @@ kr() { case "$*" in *allocatable*) echo "` + tc.alloc + `" ;; *"-o name"*) ;; *)
 k() { cat > /dev/null 2>&1 || true; }
 tfout() { echo '["us-east-1a","us-east-1b"]'; }
 wait_until() { return 0; }
-node_sh() { echo "NE=yes KVM=no POOL=nitro_enclaves.mempool=6G@0 SLOTS=4 KERNEL=6.18"; }`
+node_sh() { echo "NE=yes KVM=no POOL=nitro_enclaves.mempool=6G@0 SLOTS=4 KERNEL=6.18"; }
+ev() { cat > "$1"; }`
 			for _, fn := range []string{"pool_label", "pool_type", "cpus_of", "no_pool_nodes"} {
 				pre += "\n" + m2eLine(t, fn)
 			}
@@ -855,6 +863,12 @@ node_sh() { echo "NE=yes KVM=no POOL=nitro_enclaves.mempool=6G@0 SLOTS=4 KERNEL=
 			}
 			if !tc.pass && (code == 0 || !strings.Contains(out, "RESULT FAIL nitro-node-room") || !strings.Contains(out, "set M2E_NITRO_MEM_GIB lower")) {
 				t.Errorf("want a stop: exit %d\n%s", code, out)
+			}
+			// The stack's own sizing (16 GiB on an xlarge), as evidence: it fits
+			// only on a machine with the 16 GiB worker's room.
+			fits := tc.alloc == "15500000Ki" || tc.alloc == "15Gi"
+			if want := map[bool]string{true: "fits", false: "does not fit"}[fits]; !strings.Contains(out, "RESULT INFO nitro-node-room-stack") || !strings.Contains(out, "MiB: "+want) {
+				t.Errorf("the stack's sizing line, want %q:\n%s", want, out)
 			}
 		})
 	}
@@ -869,12 +883,226 @@ api() { echo 200; echo '{}'; }
 sh_in() { case "$2" in "wget"*example.com*) echo REACHED;; *) echo BLOCKED;; esac; }
 `
 	got, _ := m2eProof(t, stub+`c_egress kvm firecracker`)
-	for _, w := range []string{"PASS kvm-egress-control", "NOT-PROVEN kvm-egress-kubeapi", "NOT-PROVEN kvm-egress-other-worker"} {
+	for _, w := range []string{"PASS kvm-egress-control", "NOT-PROVEN kvm-egress-imds", "NOT-PROVEN kvm-egress-kubeapi", "NOT-PROVEN kvm-egress-other-worker"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("lacks %q in %q", w, got)
 		}
 	}
-	if strings.Contains(got, "PASS kvm-egress-kubeapi") || strings.Contains(got, "PASS kvm-egress-other-worker") {
+	if strings.Contains(got, "PASS kvm-egress-imds") || strings.Contains(got, "PASS kvm-egress-kubeapi") || strings.Contains(got, "PASS kvm-egress-other-worker") {
 		t.Errorf("an nc check passed with no working nc: %q", got)
+	}
+}
+
+// m2eStopStub is a stand-in sandbox for f_stop_start: the stop answers
+// STOP_CODE and, unless NOOP is set, makes the status "stopped"; the start
+// answers START_CODE and makes it "started"; the boot ID is BOOT_AFTER
+// after the start; the counter answers each read from $sd/counts in turn;
+// now and sleep run a clock in $sd/clock.
+const m2eStopStub = `echo 1000 > "$sd/clock"; echo started > "$sd/status"; printf '%s\n' $COUNTS > "$sd/counts"
+now() { cat "$sd/clock"; }
+sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
+create() { echo sb1; }
+api() {
+  case "$1 $2" in
+    "POST /v1/sandboxes/sb1/stop") echo "$STOP_CODE"; echo '{}'; [[ "$STOP_CODE" =~ ^2 && -z "${NOOP:-}" ]] && echo stopped > "$sd/status"; true ;;
+    "POST /v1/sandboxes/sb1/start") echo "${START_CODE:-200}"; echo '{}'; echo started > "$sd/status"; : > "$sd/started" ;;
+    "GET /v1/sandboxes/sb1") echo 200; echo "{\"status\":\"$(cat "$sd/status")\"}" ;;
+    *) echo 200; echo '{}' ;;
+  esac
+}
+sh_in() {
+  case "$2" in
+    "echo ok") echo ok ;;
+    *setsid*) echo started ;;
+    *boot_id*) if [[ -f "$sd/started" ]]; then echo "${BOOT_AFTER:-b1}"; else echo b1; fi ;;
+    *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
+    *"cat /root/marker"*) echo m2e-disk ;;
+    *) echo ;;
+  esac
+}
+`
+
+// A stop and a start pass only when both answer 2xx, the sandbox is
+// stopped between them, and (KVM) the memory came back: the same boot ID,
+// a counter that went on but missed the pause; (Nitro) a new boot from the
+// kept disk. A stop that is refused or does nothing never passes.
+func TestM2EKSStopStartMustPause(t *testing.T) {
+	for _, tc := range []struct {
+		name, vars, mode, want string
+	}{
+		{"KVM: paused and resumed", "STOP_CODE=200 COUNTS='10 13'", "kept", "PASS kvm-pause-resume"},
+		{"KVM: the stop does nothing", "STOP_CODE=200 NOOP=1 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the stop is refused", "STOP_CODE=409 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the start is refused", "STOP_CODE=200 START_CODE=503 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: a new boot ID", "STOP_CODE=200 BOOT_AFTER=b2 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the counter never stopped", "STOP_CODE=200 COUNTS='10 31'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the counter started over", "STOP_CODE=200 COUNTS='10 2'", "kept", "FAIL kvm-pause-resume"},
+		{"Nitro: a new boot from the kept disk", "STOP_CODE=200 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "PASS nitro-stop-start-disk"},
+		{"Nitro: the stop does nothing", "STOP_CODE=200 NOOP=1 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
+		{"Nitro: the same boot", "STOP_CODE=200 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := map[string]string{"kept": "kvm firecracker kept", "lost": "nitro firecracker-nitro lost"}[tc.mode]
+			got, out := m2eProof(t, tc.vars+"\n"+m2eStopStub+"f_stop_start "+p)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// A KVM VM moved by a drain must keep its boot ID (its memory came with
+// it), not only answer on another worker with a counter that went on.
+func TestM2EKSMoveMemoryNeedsTheSameBoot(t *testing.T) {
+	stub := `echo 1000 > "$sd/clock"; printf '%s\n' 10 40 > "$sd/counts"
+now() { cat "$sd/clock"; }
+sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
+first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1 w2; }
+create() { echo sb1; }; api() { echo 200; echo '{}'; }
+switch_machine() { : > "$sd/moved"; echo $(( $(cat "$sd/clock") + 30 )) > "$sd/clock"; }
+owner() { if [[ -f "$sd/moved" ]]; then echo w2; else echo w1; fi; }
+sh_in() {
+  case "$2" in
+    *setsid*) echo started ;;
+    *boot_id*) if [[ -f "$sd/moved" ]]; then echo "$BOOT_AFTER"; else echo b1; fi ;;
+    *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
+  esac
+}
+`
+	if got, out := m2eProof(t, "BOOT_AFTER=b1\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "PASS kvm-move-memory") {
+		t.Errorf("a move with its memory: %q\n%s", got, out)
+	}
+	if got, out := m2eProof(t, "BOOT_AFTER=b2\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "FAIL kvm-move-memory") {
+		t.Errorf("a move that booted again passed: %q\n%s", got, out)
+	}
+}
+
+// The confidential start and move must show the first boot's disk: the
+// program sends the marker it wrote at first boot. A recreate on a fresh
+// disk sends its own boot ID and fails; so does a run that did not
+// happen, and a move that kept its owner.
+func TestM2EKSConfidentialKeepsItsDisk(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"start on the old disk", `aws() { echo "abc b2 b1"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "PASS conf-stop-start"},
+		{"recreated on a fresh disk", `aws() { echo "abc b2 b2"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "FAIL conf-stop-start E: boot b1 -> b2, disk marker b2"},
+		{"did not run again", `aws() { echo "abc b1 b1"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "FAIL conf-stop-start E: the program did not run again"},
+		{"another program's SHA", `aws() { echo "zzz b2 b1"; }; disk_kept conf-stop-start "$(canary_put bkt key abc b1)" b1 E`, "FAIL conf-stop-start E: the program did not run again"},
+		{"moved with its disk", `aws() { echo "abc b3 b1"; }; disk_kept conf-move-disk "$(canary_put bkt key abc b2)" b1 E 1`, "PASS conf-move-disk"},
+		{"moved to a fresh disk", `aws() { echo "abc b3 b3"; }; disk_kept conf-move-disk "$(canary_put bkt key abc b2)" b1 E 1`, "FAIL conf-move-disk"},
+		{"not moved", `aws() { echo "abc b3 b1"; }; disk_kept conf-move-disk "$(canary_put bkt key abc b2)" b1 E 0`, "FAIL conf-move-disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, out := m2eProof(t, tc.body); !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+	// The program: valid Python, it writes and syncs the marker on first
+	// boot only, sends three fields, and fits the 768-byte command.
+	got, out := m2eProof(t, `p="$(conf_program)"; cmd="$(jq -cn --arg p "$p" '["python3","-c",$p]')"
+result INFO len "${#cmd}"
+printf '%s' "$p" | python3 -I -c 'import sys; compile(sys.stdin.read(), "conf_program", "exec")' && result INFO compiles yes
+[[ "$p" == *"if not os.path.exists(f):"* && "$p" == *"os.sync()"* && "$p" == *"+' '+b+' '+open(f).read().strip()"* ]] && result INFO marker yes`)
+	if !strings.Contains(got, "INFO compiles yes") || !strings.Contains(got, "INFO marker yes") {
+		t.Errorf("the program: %q\n%s", got, out)
+	}
+	if n, _ := strconv.Atoi(strings.TrimSpace(m1(regexp.MustCompile(`INFO len (\d+)`).FindStringSubmatch(got)))); n == 0 || n > 700 {
+		t.Errorf("the program's command is %d bytes of JSON; the limit is 768 (models.MaxFirecrackerCommandJSONBytes), the kit keeps 68 spare", n)
+	}
+}
+
+// An exec into a sealed sandbox must be refused with the sealed profile's
+// own message: a 409 can also mean "not running".
+func TestM2EKSNoExecNeedsTheSealedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, want string
+	}{
+		{"the sealed refusal", `echo 403; echo '{"error":"refused: this confidential sandbox'"'"'s profile is sealed; the host cannot run commands in it or read its files"}'`, "PASS conf-no-exec"},
+		{"not running", `echo 409; echo '{"error":"sandbox is not running"}'`, "FAIL conf-no-exec"},
+		{"an exec that ran", `echo 200; echo '{"stdout":""}'`, "FAIL conf-no-exec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "api() { " + tc.answer + "; }; refused conf-no-exec \"403 409\" POST /v1/sandboxes/a/toolbox/process/execute '{}' \"profile is sealed\""
+			if got, out := m2eProof(t, body); !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// Every evidence file the kit writes goes through the mask, and a cut
+// always comes after it (an account ID cut in two would show half). The
+// shared helpers' files are masked in place (mask_tree).
+func TestM2EKSEvidenceIsMasked(t *testing.T) {
+	writers := 0
+	for _, f := range []string{"m2-eks.sh", "proof.sh"} {
+		raw, err := os.ReadFile(k8sFile(t, "m2-eks", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Names that hold an evidence path, per function (a name like out
+		// holds an evidence path in one function and a manifest in another).
+		vars := map[string]bool{}
+		fnStart := regexp.MustCompile(`^[a-z_0-9]+\(\) \{`)
+		assign := regexp.MustCompile(`(\w+)="\$sd/evidence/`)
+		target := regexp.MustCompile(`(>>?|tee( -a)?)\s*"\$(\{?)(\w+)`)
+		for i, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			if fnStart.MatchString(line) {
+				vars = map[string]bool{}
+			}
+			for _, m := range assign.FindAllStringSubmatch(line, -1) {
+				vars[m[1]] = true
+			}
+			for _, m := range target.FindAllStringSubmatch(line, -1) {
+				evid := vars[m[4]] || (m[4] == "sd" && strings.Contains(line, `"$sd/evidence/`))
+				if !evid || strings.Contains(line, `: > "$`+m[4]) {
+					continue
+				}
+				writers++
+				if !strings.Contains(line, "masked") {
+					t.Errorf("%s:%d writes evidence unmasked: %s", f, i+1, strings.TrimSpace(line))
+				}
+			}
+			if strings.Contains(line, "| ev ") || strings.Contains(line, "| ev_add ") {
+				writers++
+			}
+			for _, cut := range []string{"head -c", "cut -c"} {
+				j := strings.Index(line, cut)
+				if j < 0 || strings.Contains(line, "/dev/urandom") {
+					continue
+				}
+				if k := strings.Index(line, "masked"); k < 0 || k > j {
+					t.Errorf("%s:%d cuts before it masks: %s", f, i+1, strings.TrimSpace(line))
+				}
+			}
+			// A long substring cut (of text, not a commit SHA or one character).
+			if regexp.MustCompile(`\$\{\w+:0:([2-9]\d|\d{3,})\}`).MatchString(line) {
+				t.Errorf("%s:%d cuts a value with ${x:0:n}, before any mask: %s", f, i+1, strings.TrimSpace(line))
+			}
+		}
+	}
+	if writers < 15 {
+		t.Errorf("found %d evidence writers; the scan is not seeing them", writers)
+	}
+	// mask_tree: every file under the folder, in place.
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "a.txt"), "arn:aws:iam::123456789012:role/x and 1234567890123\n")
+	if err := os.MkdirAll(filepath.Join(dir, "diag-x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "diag-x", "b.log"), "image 123456789012.dkr.ecr.us-east-1.amazonaws.com/x\n")
+	if _, out := m2eProof(t, `mask_tree "`+dir+`"`); out != "" {
+		t.Logf("%s", out)
+	}
+	if a := readLog(t, filepath.Join(dir, "a.txt")); a != "arn:aws:iam::<account>:role/x and 1234567890123\n" {
+		t.Errorf("a.txt: %q", a)
+	}
+	if b := readLog(t, filepath.Join(dir, "diag-x", "b.log")); strings.Contains(b, "123456789012") {
+		t.Errorf("b.log: %q", b)
 	}
 }

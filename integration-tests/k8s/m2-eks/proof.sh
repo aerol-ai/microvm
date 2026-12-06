@@ -24,6 +24,19 @@ VM_IMAGE="$ALPINE"
 # (Nitro's floor is 256 MiB, in 2 MiB steps).
 vm() { echo "{\"runtime\":\"$1\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":512${2:+,$2}}"; }
 
+# ev <file> / ev_add <file>: stdin, masked (each 12-digit number, the form
+# of an account ID, written as <account>), into an evidence file. Every
+# evidence write of the kit goes through these or through masked itself
+# (TestM2EKSEvidenceIsMasked); a cut comes after the mask, so an ID cut in
+# two never shows half. mask_tree masks what m1-lib.sh's helpers wrote
+# (verify, creates.log, diag) in place.
+ev() { masked > "$1"; }
+ev_add() { masked >> "$1"; }
+mask_tree() {
+  [[ -d "$1" ]] || return 0
+  find "$1" -type f -exec perl -pi -e 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g' {} + 2>/dev/null || true
+}
+
 # made <id>: a sandbox this check made, deleted by drop_made.
 made() { [[ -z "${1:-}" ]] || echo "$1" >> "$sd/check-sandboxes"; }
 drop_made() {
@@ -130,11 +143,11 @@ c_zones() {
   : > "$out"
   for z in $(tfout zones | jq -r '.[]'); do
     want=$((want + 1))
-    if ! w="$(worker_in_zone "$z")"; then echo "$z: no worker" >> "$out"; continue; fi
+    if ! w="$(worker_in_zone "$z")"; then echo "$z: no worker" | ev_add "$out"; continue; fi
     sid="$(pin_to "$w" create "$(vm "$rt")")"; made "$sid"
     if [[ -n "$sid" ]] && { [[ "$dry" == 1 ]] || { [[ "$(owner "$sid")" == "$w" ]] && answers "$sid"; }; }; then
-      got=$((got + 1)); echo "$z: $sid on $w, answering" >> "$out"
-    else echo "$z: ${sid:-no sandbox} not on $w or not answering" >> "$out"; fi
+      got=$((got + 1)); echo "$z: $sid on $w, answering" | ev_add "$out"
+    else echo "$z: ${sid:-no sandbox} not on $w or not answering" | ev_add "$out"; fi
   done
   if [[ "$got" == "$want" && "$want" -ge 2 ]]; then result PASS "$p-zones" "$(tr '\n' ';' < "$out")"
   else result FAIL "$p-zones" "$got of $want zones: $(tr '\n' ';' < "$out")"; fi
@@ -153,10 +166,11 @@ c_default_runtime() {
   drop_made
 }
 
-# c_egress <phase> <runtime>: what a VM may reach. A control first (the
-# public internet over plain HTTP): without it every "blocked" below proves
-# nothing. Then: the instance metadata service (AWS: a Nitro VM routed by
-# its parent reaches the parent's IMDS unless the parent drops it), the
+# c_egress <phase> <runtime>: what a VM may reach. Two controls first (the
+# public internet over plain HTTP, and a TCP connection with nc): without
+# them every "blocked" below proves nothing. Then: the instance metadata
+# service (AWS: a Nitro VM routed by its parent reaches the parent's IMDS
+# unless the parent drops it), the
 # Kubernetes API's Service address, another worker's pod address, another
 # VM on the same worker, and a block-all VM reaching the internet.
 c_egress() {
@@ -173,16 +187,20 @@ c_egress() {
     return 0
   fi
   [[ "$dry" == 1 ]] || result PASS "$p-egress-control" "a VM on $w1 reaches a public site"
-  wants "$p-egress-imds" "$(sh_in "$a" 'wget -q -T 5 -O /dev/null http://169.254.169.254/latest/meta-data/ && echo REACHED || echo BLOCKED' | tr -d '\n')" BLOCKED \
-    "a VM and the instance metadata service"
   # The nc checks need nc to work: a TCP connect to a public site first.
   # Without it, a missing nc would read as BLOCKED everywhere.
   if [[ "$dry" == 1 || "$(reach "$a" example.com 80)" == REACHED ]]; then
+    # The metadata service by a TCP connection, not an HTTP GET: the
+    # machines require IMDSv2 tokens (httpTokens: required), so a VM that
+    # does reach it gets 401 to a token-less GET, and wget would call that
+    # blocked. Any connection made is a reach.
+    wants "$p-egress-imds" "$(reach "$a" 169.254.169.254 80)" BLOCKED "a VM and the instance metadata service (a TCP connection to 169.254.169.254:80)"
     kip=""; [[ "$dry" == 1 ]] || kip="$(kr -n default get svc kubernetes -o jsonpath='{.spec.clusterIP}')"
     wants "$p-egress-kubeapi" "$(reach "$a" "${kip:-10.100.0.1}" 443)" BLOCKED "a VM and the Kubernetes API (${kip:-dry}:443)"
     wip=""; [[ "$dry" == 1 ]] || wip="$(kr -n "$workers" get pod "$w2" -o jsonpath='{.status.podIP}')"
     wants "$p-egress-other-worker" "$(reach "$a" "${wip:-10.80.0.2}" 21212)" BLOCKED "a VM on $w1 and worker $w2's pod (${wip:-dry}:21212)"
   else
+    result NOT-PROVEN "$p-egress-imds" "nc in the VM made no TCP connection to a public site; the nc checks would prove nothing"
     result NOT-PROVEN "$p-egress-kubeapi" "nc in the VM made no TCP connection to a public site; the nc checks would prove nothing"
     result NOT-PROVEN "$p-egress-other-worker" "nc in the VM made no TCP connection to a public site"
   fi
@@ -271,7 +289,7 @@ c=\$(find /sys/fs/cgroup -name '*$u*' 2>/dev/null | wc -l);
 p=\$(grep -l '$u' /proc/[0-9]*/cgroup 2>/dev/null | wc -l);
 f=\$(grep -la -e '$(idpat "$s1")' -e '$(idpat "$s2")' /proc/[0-9]*/cmdline 2>/dev/null | wc -l);
 echo \"LOST mounts=\$m poddir=\$d cgroups=\$c procs=\$p vms=\$f\""
-  node_sh "$m" "$check" > "$out"
+  node_sh "$m" "$check" | ev "$out"
   if [[ "$dry" == 1 ]] || grep -q 'LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0' "$out"; then
     result PASS "$p-lost-worker" "worker $w force-deleted with 2 VMs running left nothing on its machine ($(tr '\n' ' ' < "$out" 2>/dev/null))"
   else result FAIL "$p-lost-worker" "left on the machine: $(tr '\n' ' ' < "$out")"; fi
@@ -299,7 +317,7 @@ c_lease() {
   t0=$(now)
   if wait_until 600 "$sid made again on another worker" moved_and_answers "$sid" "$w"; then
     frz="$(node_sh "$m" "for f in \$(grep -la -- '$(idpat "$sid")' /proc/[0-9]*/cmdline 2>/dev/null); do d=\${f%/cmdline}; g=\$(sed -n 's/^0:://p' \$d/cgroup); echo \"VM pid \${d#/proc/} frozen=\$(sed -n 's/^frozen //p' /sys/fs/cgroup\$g/cgroup.events)\"; done")"
-    echo "$frz" > "$sd/evidence/$p-lease.txt"
+    echo "$frz" | ev "$sd/evidence/$p-lease.txt"
     if [[ "$dry" == 1 ]] || grep -q 'frozen=1' <<<"$frz"; then
       result PASS "$p-lease-fence" "$sid made again on $(owner "$sid") $(( $(now) - t0 ))s after $w's sandboxd stopped; the old copy is frozen ($(tr '\n' ' ' <<<"$frz"))"
     elif [[ -z "$frz" ]]; then result NOT-PROVEN "$p-lease-fence" "no process of the old copy left to read on $m"
@@ -351,51 +369,69 @@ f_kvm_snapshot() {
   sh_in "$s" 'echo m2e-snapshot > /root/marker && sync' >/dev/null || true
   out="$(api POST "/v1/sandboxes/$s/snapshot" '{"name":"m2e-snap"}')"
   img="$(body_of "$out" | jq -r '.image // .snapshot.image // ""' 2>/dev/null || true)"
-  echo "$(code_of "$out") $(body_of "$out" | head -c 300)" > "$sd/evidence/kvm-snapshot.txt"
+  echo "$(code_of "$out") $(body_of "$out" | masked | head -c 300)" | ev "$sd/evidence/kvm-snapshot.txt"
   if [[ "$dry" != 1 && -z "$img" ]]; then result FAIL kvm-snapshot "the snapshot gave no image: $(tr '\n' ' ' < "$sd/evidence/kvm-snapshot.txt")"; drop_made; return 0; fi
   t="$(create "{\"runtime\":\"firecracker\",\"image\":\"${img:-dry-snapshot}\",\"cpu\":1,\"memory_mb\":512}")"; made "$t"
   wants kvm-snapshot "$(sh_in "$t" 'cat /root/marker' | tr -d '\n')" m2e-snapshot "a VM from snapshot ${img:-dry} has the file"
   drop_made
 }
 
-# f_stop_start <phase> <runtime> <memory: kept|lost>: a stop and a start.
-# KVM keeps memory (a counter in /dev/shm counts on: the pause the runtime
-# table promises); Nitro boots again from the kept disk (the file is there,
-# the counter starts over).
+# is_stopped <id>: the sandbox's status is stopped (or paused).
+is_stopped() { [[ "$(status_of "$1")" =~ ^(stopped|paused)$ ]]; }
+
+# f_stop_start <phase> <runtime> <memory: kept|lost>: a stop, a pause of
+# M2E_PAUSE_S seconds (20), and a start. Both calls must answer 2xx and the
+# sandbox must be stopped between them: a stop that is refused or does
+# nothing never passes. KVM keeps memory (the pause the runtime table
+# promises): the same boot ID, and a counter in /dev/shm that went on from
+# where it was but missed the pause (it grew by less than the time that
+# passed). Nitro boots again from the kept disk: the file is there, a new
+# boot ID.
 f_stop_start() {
-  local p="$1" rt="$2" s c0 c1 b0 b1 f
+  local p="$1" rt="$2" s c0 c1 b0 b1 f t0 t1 sc stc st pause="${M2E_PAUSE_S:-20}" evf="$sd/evidence/$1-stop-start.txt" ok=1
   s="$(create "$(vm "$rt")")"; made "$s"
   sh_in "$s" 'echo m2e-disk > /root/marker && sync' >/dev/null || true
   start_counter "$s" || true
   [[ "$dry" == 1 ]] || sleep 10
-  c0="$(count_of "$s" || true)"; b0="$(boot_id "$s")"
-  api POST "/v1/sandboxes/$s/stop" >/dev/null
-  api POST "/v1/sandboxes/$s/start" >/dev/null
+  c0="$(count_of "$s" || true)"; b0="$(boot_id "$s")"; t0=$(now)
+  sc="$(code_of "$(api POST "/v1/sandboxes/$s/stop")")"
+  [[ "$dry" == 1 ]] || wait_until 120 "$s stopped" is_stopped "$s" || true
+  st="$(status_of "$s")"
+  [[ "$dry" == 1 ]] || sleep "$pause"
+  stc="$(code_of "$(api POST "/v1/sandboxes/$s/start")")"
   [[ "$dry" == 1 ]] || wait_until 120 "$s answers after its start" answers "$s" || true
-  c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"
-  echo "counter $c0 -> $c1; boot $b0 -> $b1; file $f" > "$sd/evidence/$p-stop-start.txt"
+  c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"; t1=$(now)
+  echo "stop $sc; status after it ${st:-none}; start $stc; counter $c0 -> $c1 over $((t1 - t0))s (pause ${pause}s); boot $b0 -> $b1; file $f" | ev "$evf"
+  [[ "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ ]] || ok=0
   if [[ "$3" == kept ]]; then
-    if [[ "$dry" == 1 ]] || [[ -n "$b0" && "$b0" == "$b1" && "${c1:-0}" =~ ^[0-9]+$ && "${c0:-x}" =~ ^[0-9]+$ && "$c1" -ge "$c0" ]]; then
-      result PASS "$p-pause-resume" "stop/start kept the memory: counter $c0 -> $c1, same boot ID"
-    else result FAIL "$p-pause-resume" "$(cat "$sd/evidence/$p-stop-start.txt")"; fi
+    [[ -n "$b0" && "$b0" == "$b1" && "${c0:-x}" =~ ^[0-9]+$ && "${c1:-x}" =~ ^[0-9]+$ ]] || ok=0
+    # On from where it was (not reset), and short of the time that passed
+    # by at least half the pause (it did not count while stopped).
+    [[ "$ok" == 1 ]] && (( c1 >= c0 && c1 - c0 <= t1 - t0 - pause / 2 )) || ok=0
+    if [[ "$dry" == 1 || "$ok" == 1 ]]; then
+      result PASS "$p-pause-resume" "stop/start kept the memory: counter $c0 -> $c1 over $((t1 - t0))s with a ${pause}s pause, same boot ID"
+    else result FAIL "$p-pause-resume" "$(cat "$evf")"; fi
   else
-    if [[ "$dry" == 1 ]] || [[ "$f" == m2e-disk && -n "$b1" && "$b1" != "$b0" ]]; then
+    [[ "$f" == m2e-disk && -n "$b1" && "$b1" != "$b0" ]] || ok=0
+    if [[ "$dry" == 1 || "$ok" == 1 ]]; then
       result PASS "$p-stop-start-disk" "stop/start booted again from the kept disk: the file is there, a new boot ID"
-    else result FAIL "$p-stop-start-disk" "$(cat "$sd/evidence/$p-stop-start.txt")"; fi
+    else result FAIL "$p-stop-start-disk" "$(cat "$evf")"; fi
   fi
   drop_made
 }
 
-# refused <item> <want codes> <method> <path> [body]: the call is refused
-# cleanly: an HTTP code in <want codes> (space-separated) and a JSON error.
+# refused <item> <want codes> <method> <path> [body] [message part]: the
+# call is refused cleanly: an HTTP code in <want codes> (space-separated)
+# and a JSON error, which must hold <message part> when one is given (a
+# 409 is also "sandbox not running": the code alone does not say why).
 refused() {
-  local item="$1" codes="$2" out code msg
+  local item="$1" codes="$2" want="${6:-}" out code msg
   out="$(api "$3" "$4" "${5:-}")"
   code="$(code_of "$out")"
-  msg="$(body_of "$out" | jq -r '.error // .message // .code // empty' 2>/dev/null | head -c 200)"
-  if [[ "$dry" == 1 ]] || { [[ " $codes " == *" $code "* ]] && [[ -n "$msg" ]]; }; then
+  msg="$(body_of "$out" | jq -r '.error // .message // .code // empty' 2>/dev/null | masked | head -c 200)"
+  if [[ "$dry" == 1 ]] || { [[ " $codes " == *" $code "* ]] && [[ -n "$msg" ]] && [[ -z "$want" || "$msg" == *"$want"* ]]; }; then
     result PASS "$item" "refused with $code: $msg"
-  else result FAIL "$item" "want one of $codes with an error, got $code: $(body_of "$out" | head -c 200)"; fi
+  else result FAIL "$item" "want one of $codes with an error${want:+ saying \"$want\"}, got $code: $(body_of "$out" | masked | head -c 200)"; fi
 }
 
 # f_nitro_refusals: what a Nitro VM cannot do is refused cleanly, before any
@@ -421,7 +457,7 @@ f_nitro_refusals() {
     sid="$(body_of "$out" | jq -r '.id // ""' 2>/dev/null || true)"
     if [[ -n "$sid" ]]; then made "$sid"; ids+=("$sid"); fi
     if [[ "$dry" == 1 ]]; then got="dry"; break; fi
-    if [[ ! "$code" =~ ^2 ]]; then got="$code $(body_of "$out" | jq -r '.error // empty' 2>/dev/null | head -c 160)"; break; fi
+    if [[ ! "$code" =~ ^2 ]]; then got="$code $(body_of "$out" | jq -r '.error // empty' 2>/dev/null | masked | head -c 160)"; break; fi
   done
   for p2 in $(worker_pods); do [[ "$p2" == "$w" ]] || api_uncordon "$p2"; done
   local alive=0
@@ -439,11 +475,11 @@ f_nitro_refusals() {
 conf_info() {
   local body
   body="$(body_of "$(api GET /v1/confidential)")"
-  echo "$body" > "$sd/evidence/conf-info.json"
+  echo "$body" | ev "$sd/evidence/conf-info.json"
   if [[ "$dry" == 1 ]] || [[ "$(jq -r '.available' <<<"$body" 2>/dev/null)" == true ]] &&
      jq -e '.profiles | index("sealed")' <<<"$body" >/dev/null 2>&1; then
     result PASS conf-info "GET /v1/confidential: available, profiles $(jq -c '.profiles' <<<"$body" 2>/dev/null)"
-  else result FAIL conf-info "GET /v1/confidential: $(head -c 300 <<<"$body")"; fi
+  else result FAIL conf-info "GET /v1/confidential: $(masked <<<"$body" | head -c 300)"; fi
 }
 
 # conf_proof: M3 on the EKS Nitro pool: the sealed profile with the run's
@@ -457,16 +493,18 @@ conf_info() {
 #     is refused (sealed: the host runs nothing in it);
 #   E, made through the API with a box sealed as the SDKs seal it
 #     (../m2/envbox-seal.go, pkg/envbox) and a program (python3, by digest)
-#     that PUTs the SHA-256 of its sealed M2E_CANARY, with its boot ID, to a
+#     that PUTs the SHA-256 of its sealed M2E_CANARY, its boot ID and a
+#     first-boot marker from its disk (conf_program), to a
 #     presigned link that is itself in the sealed env (a link is too long
 #     for the 768-byte command): the env reached the program and nothing
 #     else; the canary never leaves this machine but sealed.
 # E then stops and starts (its disk key wrapped by the run's KMS key and
 # unwrapped again: a cold start mounts the old disk, and the program PUTs a
+# new boot ID with the first boot's marker; a fresh disk would send its own
 # new boot ID), and E's worker is drained: E moves by its disk to another
 # Nitro worker, is attested and released there, and PUTs again.
 conf_proof() {
-  local role envk pub owner img dig canary put box aid eid out w m dst b0 b1 b2 want key bucket
+  local role envk pub owner img dig canary put box aid eid out w m dst want key bucket
   role="$(kms_env ROLE_ARN)"; envk="$(kms_env ENV_KEY_ARN)"; pub="$(kms_env ENV_PUBLIC_KEY)"
   bucket="aerol-itest-issuer-$name"; key="m2e/canary-$(date +%s)"
   out="$(api PUT /v1/identity/roles/kms '{"min_role":"admin"}')"
@@ -487,21 +525,13 @@ conf_proof() {
   if [[ "$dry" == 1 || -n "$aid" ]]; then
     result PASS conf-create-cli "aerolvm create --confidential=sealed --sealed-env: $aid ($(jq -c '.confidential // {}' <<<"$out" 2>/dev/null))"
     audited conf-attest-release "$aid" 1
-    refused conf-no-exec "403 409" POST "/v1/sandboxes/$aid/toolbox/process/execute" '{"command":"true"}'
-  else result FAIL conf-create-cli "${out:0:200} $(tail -2 "$sd/evidence/cli.err" 2>/dev/null | tr '\n' ' ')"; fi
+    refused conf-no-exec "403 409" POST "/v1/sandboxes/$aid/toolbox/process/execute" '{"command":"true"}' "profile is sealed"
+  else result FAIL conf-create-cli "$(masked <<<"$out" | head -c 200) $(tail -2 "$sd/evidence/cli.err" 2>/dev/null | tr '\n' ' ')"; fi
 
   # E: the API, a box sealed as the SDKs seal it, and a program.
   put="$(presign_put "$bucket" "$key")"
-  local cmd prog
-  prog="import hashlib,os,time,urllib.request as u
-e=os.environ
-d=(hashlib.sha256(e['M2E_CANARY'].encode()).hexdigest()+' '+open('/proc/sys/kernel/random/boot_id').read().strip()).encode()
-for i in range(60):
- try:
-  u.urlopen(u.Request(e['M2E_PUT'],data=d,method='PUT'),timeout=20);break
- except Exception:time.sleep(5)
-time.sleep(1e9)"
-  cmd="$(jq -cn --arg p "$prog" '["python3","-c",$p]')"
+  local cmd r0 r1 r2 boot0 boot1
+  cmd="$(jq -cn --arg p "$(conf_program)" '["python3","-c",$p]')"
   box="$(jq -cn --arg c "$canary" --arg u "$put" '{M2E_CANARY: $c, M2E_PUT: $u}' |
     seal_env -public-key "$pub" -key-arn "$envk" -image "$dig" -profile sealed -owner "$owner" -command "$cmd")" ||
     { result FAIL conf-sealed-env "envbox-seal failed"; drop_made; return 0; }
@@ -511,28 +541,74 @@ time.sleep(1e9)"
       confidential: {profile: "sealed", sealed_env: $b}, identity: {role_tag: "kms", aws_role_arn: $r}}')")"
   made "$eid"
   [[ "$dry" == 1 || -n "$eid" ]] || { result FAIL conf-sealed-env "the create gave no sandbox (see evidence/creates.log)"; drop_made; return 0; }
-  b0="$(canary_put "$bucket" "$key" "$want" "")"
-  wants conf-sealed-env "${b0:+yes}" yes "the program in $eid read its sealed env and sent its SHA-256 (boot ${b0:-none})"
+  # The first boot: the right SHA-256, and the marker it wrote is its own
+  # boot ID (a fresh disk).
+  r0="$(canary_put "$bucket" "$key" "$want" "")"
+  boot0="${r0%% *}"
+  wants conf-sealed-env "$([[ -n "$r0" && "${r0#* }" == "$boot0" ]] && echo yes || echo "${r0:+no}")" yes \
+    "the program in $eid read its sealed env, sent its SHA-256 and marked its new disk (boot ${boot0:-none})"
   audited conf-sealed-env-release "$eid" 1
 
-  # Stop and start: KMS unwraps the disk key again.
+  # Stop and start: KMS unwraps the disk key again, and the program runs
+  # again on the same disk: a new boot ID, the first boot's marker.
   api POST "/v1/sandboxes/$eid/stop" >/dev/null
   api POST "/v1/sandboxes/$eid/start" >/dev/null
-  b1="$(canary_put "$bucket" "$key" "$want" "$b0")"
-  wants conf-stop-start "${b1:+yes}" yes "after a stop and a start, $eid's program ran again on its old disk (boot ${b0:-?} -> ${b1:-none})"
+  r1="$(canary_put "$bucket" "$key" "$want" "$boot0")"
+  boot1="${r1%% *}"
+  disk_kept conf-stop-start "$r1" "$boot0" "after a stop and a start, $eid"
   audited conf-stop-start-release "$eid" 2
 
-  # The move: E's worker drained; E moves by its disk (plan D19).
+  # The move: E's worker drained; E moves by its disk (plan D19): another
+  # worker, a new boot, the first boot's marker.
   m="$(machine_of "$w")"
   switch_machine "$m" conf-move || say "conf-move: the machine did not come back as asked; the move is still judged"
   dst="$(owner "$eid")"
-  b2="$(canary_put "$bucket" "$key" "$want" "${b1:-$b0}")"
-  if [[ "$dry" == 1 ]] || [[ -n "$dst" && "$dst" != "$w" && -n "$b2" ]]; then
-    result PASS conf-move-disk "$eid moved $w -> $dst by its disk; attested and released there; its program ran again (boot $b2)"
-  else result FAIL conf-move-disk "$eid: owner $w -> ${dst:-none}, program ${b2:-did not run again}"; fi
+  r2="$(canary_put "$bucket" "$key" "$want" "${boot1:-$boot0}")"
+  disk_kept conf-move-disk "$r2" "$boot0" "$eid moved $w -> ${dst:-none}" "$([[ -n "$dst" && "$dst" != "$w" ]] && echo 1 || echo 0)"
   audited conf-move-release "$eid" 3
   rm -f "$sd/kms/canary"
   drop_made
+}
+
+# conf_program: the confidential program E runs (python3 -c). On its first
+# boot it writes its boot ID to a marker file on its disk and syncs; on
+# every boot it PUTs "<SHA-256 of M2E_CANARY> <boot ID> <marker>" to the
+# link in M2E_PUT. A start or a move on the old disk sends the first
+# boot's marker; a fresh disk sends its own boot ID. It must fit the
+# 768-byte command (models.MaxFirecrackerCommandJSONBytes) as JSON.
+conf_program() {
+  cat <<'PY'
+import hashlib,os,time,urllib.request as u
+e=os.environ
+b=open('/proc/sys/kernel/random/boot_id').read().strip()
+f='/root/.m2e-first-boot'
+if not os.path.exists(f):
+ open(f,'w').write(b);os.sync()
+d=(hashlib.sha256(e['M2E_CANARY'].encode()).hexdigest()+' '+b+' '+open(f).read().strip()).encode()
+for i in range(60):
+ try:
+  u.urlopen(u.Request(e['M2E_PUT'],data=d,method='PUT'),timeout=20);break
+ except Exception:time.sleep(5)
+time.sleep(1e9)
+PY
+}
+
+# disk_kept <item> <"boot marker"> <first boot> <detail> [other ok 0|1]:
+# the program ran again (a boot ID other than the first) on the first
+# boot's disk (its marker is the first boot ID), and the caller's own
+# condition holds (a new owner, for a move). A fresh disk, a run that did
+# not happen, or the same boot fails.
+disk_kept() {
+  local got="$2" first="$3" boot mk
+  boot="${got%% *}"; mk=""
+  [[ "$got" == *" "* ]] && mk="${got#* }"
+  if [[ "$dry" == 1 ]] || [[ -n "$got" && -n "$first" && "$boot" != "$first" && "$mk" == "$first" && "${5:-1}" == 1 ]]; then
+    result PASS "$1" "$4: boot $first -> $boot on the first boot's disk (its marker)"
+  elif [[ -z "$got" ]]; then
+    result FAIL "$1" "$4: the program did not run again (no new boot sent with the right SHA-256)"
+  else
+    result FAIL "$1" "$4: boot $first -> $boot, disk marker ${mk:-none} (the first boot's disk has ${first:-none})${5:+; owner condition ${5}}"
+  fi
 }
 
 # cli <args>: the aerolvm CLI built from the build commit, through the
@@ -571,15 +647,16 @@ presign_put() {
   "${AEROL_PYTHON:-python3}" -I -c 'import boto3, sys
 print(boto3.client("s3", region_name="us-east-1").generate_presigned_url("put_object", Params={"Bucket": sys.argv[1], "Key": sys.argv[2]}, ExpiresIn=7200))' "$1" "$2"
 }
-# canary_put <bucket> <key> <want sha> <old boot>: the boot ID the program
-# sent with the right SHA-256, once it differs from <old boot> (up to 6
-# minutes); "" if none did.
+# canary_put <bucket> <key> <want sha> <old boot>: "<boot ID> <disk marker>"
+# as the program sent them with the right SHA-256, once its boot ID is not
+# <old boot> (up to 6 minutes); "" if none came.
 canary_put() {
-  [[ "$dry" == 1 ]] && { echo "dry-boot"; return 0; }
-  local got
+  [[ "$dry" == 1 ]] && { echo "dry-boot dry-boot"; return 0; }
+  local got rest
   for _ in $(seq 1 72); do
     got="$(aws s3 cp --only-show-errors --region us-east-1 "s3://$1/$2" - 2>/dev/null || true)"
-    if [[ "${got%% *}" == "$3" && -n "${got#* }" && "${got#* }" != "$4" ]]; then echo "${got#* }"; return 0; fi
+    rest="${got#* }"
+    if [[ "${got%% *}" == "$3" && "$got" == *" "* && -n "$rest" && "${rest%% *}" != "$4" ]]; then echo "$rest"; return 0; fi
     sleep 5
   done
   echo ""
