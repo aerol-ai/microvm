@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -244,6 +245,12 @@ func refuseSpec(c *v1.AerolCluster) string {
 		seen[p.Name] = true
 		if p.MaxWorkers > 0 && p.MinWorkers > p.MaxWorkers {
 			return "worker pool " + p.Name + ": minWorkers is above maxWorkers"
+		}
+		// sandboxd refuses a default runtime a create must ask for by name
+		// (firecracker, wasm, isolate), so such a pool's workers would never
+		// start; say so here instead of in crash-looping pods.
+		if _, _, err := runtimeoffer.PoolRuntimes(p.Runtimes, ""); err != nil {
+			return "worker pool " + p.Name + ": " + err.Error()
 		}
 	}
 	if f := c.Spec.Federation; f != nil {

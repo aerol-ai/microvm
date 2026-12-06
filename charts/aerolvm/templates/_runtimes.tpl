@@ -58,52 +58,76 @@ it makes (mirrorOfferEnv). Settings only: no secret, no right. */ -}}
 {{- end -}}
 
 {{- /* aerolvm.poolOffers is what one worker pool's workers offer, as JSON:
-{"runtimes": [...], "default": "..."}. It follows sandboxd's own rule: the
-pool's runtimes (runc is docker) or else the chart's list, less any name
-whose switch is off; docker when nothing is left; gvisor when it is the
-default; then each runtime switched on. The default is worker.defaultRuntime
-(pod mode: its own), or the pool's first runtime when the pool leaves the
-default out, as the operator sets it. A switch is chart wide, so a pool
-whose runtimes leave out a switched-on runtime still offers it. Takes a
-dict: root, and pool (nil in single mode). */ -}}
+{"runtimes": [...], "default": "...", "firecracker": "", "kvm" or "nitro"}.
+It follows sandboxd's own rule (pkg/runtimeoffer) over the settings a
+worker starts with: the chart's, then worker.extraEnv's, which come last in
+the agent's env and win. A pool's runtimes then replace the list (runc is
+docker), and a default the pool leaves out becomes its first runtime that
+can be one, docker or gvisor, as the operator sets it (setPoolRuntimes); a
+pool with none is refused here, as sandboxd would refuse the default and the
+pool would never start. Then: the list less any name whose switch is off;
+docker when nothing is left; gvisor when it is the default; then each
+runtime switched on. A switch is chart wide, so a pool whose runtimes leave
+out a switched-on runtime still offers it. Takes a dict: root, and pool
+(nil in single mode). */ -}}
 {{- define "aerolvm.poolOffers" -}}
 {{- $root := .root -}}
 {{- $w := $root.Values.worker -}}
-{{- $pod := eq (include "aerolvm.installMode" $root) "pod" -}}
+{{- $x := $w.extraEnv | default dict -}}
+{{- $on := list "1" "t" "T" "TRUE" "true" "True" -}}
 {{- $listed := list -}}
 {{- $def := "" -}}
-{{- if $pod -}}
+{{- if eq (include "aerolvm.installMode" $root) "pod" -}}
 {{- $listed = keys ($root.Values.podMode.runtimeClasses | default dict) | sortAlpha -}}
 {{- $def = include "aerolvm.podDefaultRuntime" $root -}}
 {{- else -}}
 {{- $listed = splitList "," (include "aerolvm.workerRuntimes" $root) -}}
 {{- $def = $w.defaultRuntime | default "docker" -}}
 {{- end -}}
+{{- if hasKey $x "SB_HOST_RUNTIMES" -}}
+{{- $listed = list -}}
+{{- range splitList "," (toString (index $x "SB_HOST_RUNTIMES")) }}{{ if trim . }}{{ $listed = append $listed (trim .) }}{{ end }}{{ end -}}
+{{- end -}}
+{{- if hasKey $x "SB_CONTAINER_RUNTIME" }}{{ $def = trim (toString (index $x "SB_CONTAINER_RUNTIME")) | default "docker" }}{{ end -}}
+{{- $fc := $w.firecracker.enabled -}}
+{{- if hasKey $x "SB_ENABLE_FIRECRACKER" }}{{ $fc = has (trim (toString (index $x "SB_ENABLE_FIRECRACKER"))) $on }}{{ end -}}
+{{- $wasm := $w.wasm.enabled -}}
+{{- if hasKey $x "SB_ENABLE_WASM" }}{{ $wasm = has (trim (toString (index $x "SB_ENABLE_WASM"))) $on }}{{ end -}}
+{{- $isolate := $w.isolate.enabled -}}
+{{- if hasKey $x "SB_ENABLE_ISOLATE" }}{{ $isolate = has (trim (toString (index $x "SB_ENABLE_ISOLATE"))) $on }}{{ end -}}
+{{- $backend := toString ($w.firecracker.backend | default "kvm") -}}
+{{- if hasKey $x "SB_FIRECRACKER_BACKEND" }}{{ $backend = lower (trim (toString (index $x "SB_FIRECRACKER_BACKEND"))) | default "kvm" }}{{ end -}}
+{{- $fcName := ternary "firecracker-nitro" "firecracker" (eq $backend "nitro") -}}
 {{- $poolList := list -}}
 {{- range ((.pool | default dict).runtimes | default list) -}}
-{{- $r := toString . -}}
+{{- $r := trim (toString .) -}}
 {{- if eq $r "runc" }}{{ $r = "docker" }}{{ end -}}
 {{- if and $r (not (has $r $poolList)) }}{{ $poolList = append $poolList $r }}{{ end -}}
 {{- end -}}
 {{- if $poolList -}}
 {{- $listed = $poolList -}}
-{{- if not (has $def $poolList) }}{{ $def = first $poolList }}{{ end -}}
+{{- if not (has $def $poolList) -}}
+{{- $def = "" -}}
+{{- range $poolList }}{{ if and (not $def) (has . (list "docker" "gvisor")) }}{{ $def = . }}{{ end }}{{ end -}}
+{{- if not $def -}}
+{{- fail (printf "cluster.workerPools %s: runtimes %v has none a create can get by default: add runc or gvisor (firecracker, wasm and isolate run only when a create asks for them)" .pool.name .pool.runtimes) -}}
 {{- end -}}
-{{- $fcName := include "aerolvm.firecrackerRuntime" $root -}}
+{{- end -}}
+{{- end -}}
 {{- $offers := list -}}
 {{- range $listed -}}
 {{- $off := false -}}
-{{- if has . (list "firecracker" "firecracker-nitro") }}{{ $off = or (not $w.firecracker.enabled) (ne . $fcName) }}{{ end -}}
-{{- if eq . "wasm" }}{{ $off = not $w.wasm.enabled }}{{ end -}}
-{{- if eq . "isolate" }}{{ $off = not $w.isolate.enabled }}{{ end -}}
+{{- if has . (list "firecracker" "firecracker-nitro") }}{{ $off = or (not $fc) (ne . $fcName) }}{{ end -}}
+{{- if eq . "wasm" }}{{ $off = not $wasm }}{{ end -}}
+{{- if eq . "isolate" }}{{ $off = not $isolate }}{{ end -}}
 {{- if not $off }}{{ $offers = append $offers . }}{{ end -}}
 {{- end -}}
 {{- if not $offers }}{{ $offers = list "docker" }}{{ end -}}
 {{- if and (eq $def "gvisor") (not (has "gvisor" $offers)) }}{{ $offers = append $offers "gvisor" }}{{ end -}}
-{{- if and $w.firecracker.enabled (not (has $fcName $offers)) }}{{ $offers = append $offers $fcName }}{{ end -}}
-{{- if and $w.wasm.enabled (not (has "wasm" $offers)) }}{{ $offers = append $offers "wasm" }}{{ end -}}
-{{- if and $w.isolate.enabled (not (has "isolate" $offers)) }}{{ $offers = append $offers "isolate" }}{{ end -}}
-{{- toJson (dict "runtimes" $offers "default" $def) -}}
+{{- if and $fc (not (has $fcName $offers)) }}{{ $offers = append $offers $fcName }}{{ end -}}
+{{- if and $wasm (not (has "wasm" $offers)) }}{{ $offers = append $offers "wasm" }}{{ end -}}
+{{- if and $isolate (not (has "isolate" $offers)) }}{{ $offers = append $offers "isolate" }}{{ end -}}
+{{- toJson (dict "runtimes" $offers "default" $def "firecracker" (ternary $backend "" $fc)) -}}
 {{- end -}}
 
 {{- /* aerolvm.runtimeNotes is NOTES.txt's part: what the worker, or each
@@ -111,7 +135,7 @@ worker pool, offers, and what the Firecracker backend needs of a machine.
 The same lists `aerolvm get nodes -o wide` and `aerolvm k8s verify` show
 once the workers run. */ -}}
 {{- define "aerolvm.runtimeNotes" -}}
-{{- $fc := .Values.worker.firecracker -}}
+{{- $base := include "aerolvm.poolOffers" (dict "root" .) | fromJson -}}
 {{- if eq .Values.mode "cluster" }}
 
 Runtimes each worker pool offers, and the one a create that names none gets:
@@ -120,23 +144,20 @@ Runtimes each worker pool offers, and the one a create that names none gets:
   {{ .name }}: {{ join ", " $o.runtimes }} (default {{ $o.default }})
 {{- end }}
 {{- else }}
-{{- $o := include "aerolvm.poolOffers" (dict "root" .) | fromJson }}
 
 Runtimes the worker offers, and the one a create that names none gets:
-  {{ join ", " $o.runtimes }} (default {{ $o.default }})
+  {{ join ", " $base.runtimes }} (default {{ $base.default }})
 {{- end }}
-{{- if $fc.enabled }}
-{{- if eq (include "aerolvm.firecrackerRuntime" .) "firecracker-nitro" }}
+{{- if eq $base.firecracker "nitro" }}
 
-Firecracker runs on nitro ({{ $fc.nitroMode | default "direct" }} mode): each worker machine needs Nitro
+Firecracker runs on nitro ({{ .Values.worker.firecracker.nitroMode | default "direct" }} mode): each worker machine needs Nitro
 Enclaves on, its memory pool and the Amazon Linux 2023 kernel-6.18 image. The
 worker's preflight checks all three.
-{{- else }}
+{{- else if $base.firecracker }}
 
 Firecracker runs on kvm: each worker machine needs /dev/kvm, from a metal
 machine or nested virtualization. The worker's preflight checks it and says
 which one the machine has.
-{{- end }}
 {{- end }}
 
 Once the workers run, `aerolvm get nodes -o wide` shows what each one offers,

@@ -17,7 +17,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
-	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // aerolvm k8s verify (plans/kubernetes-v2-architecture.md P8, CEO review
@@ -635,11 +635,11 @@ func k8sPoolRuntimes(pods []k8sPod) k8sCheck {
 // settings its pod spec gives the agent, and the Firecracker backend, with
 // Nitro's confidential mode.
 func (p k8sPod) k8sOffers() string {
-	runtimes, _ := config.RuntimeOfferFromEnv(p.k8sAgentSetting).AdvertisedRuntimes()
+	runtimes, _ := runtimeoffer.FromEnv(p.k8sAgentSetting).Runtimes()
 	out := strings.Join(runtimes, ",")
 	if b := runtimeBackend(runtimes); b != "" {
 		out += ", Firecracker on " + b
-		if strings.EqualFold(strings.TrimSpace(p.k8sAgentSetting("SB_FIRECRACKER_NITRO_MODE")), config.FirecrackerNitroModeConfidential) {
+		if strings.EqualFold(strings.TrimSpace(p.k8sAgentSetting(runtimeoffer.EnvNitroMode)), runtimeoffer.NitroModeConfidential) {
 			out += ", confidential"
 		}
 	}

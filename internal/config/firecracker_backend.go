@@ -16,7 +16,7 @@ const (
 	FirecrackerBackendNitro = runtimeoffer.BackendNitro
 
 	FirecrackerNitroModeDirect       = "direct"
-	FirecrackerNitroModeConfidential = "confidential"
+	FirecrackerNitroModeConfidential = runtimeoffer.NitroModeConfidential
 )
 
 // FirecrackerRuntime is the runtime this node's Firecracker VMs are created
