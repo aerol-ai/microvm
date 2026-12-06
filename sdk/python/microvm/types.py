@@ -1343,6 +1343,9 @@ class RuntimeLimits(TypedDict, total=False):
     """Fixed limits a runtime has whatever the operator sets. A limit the
     runtime does not have is left out."""
 
+    # The least memory a create of this runtime may ask for, such as 256 for
+    # "firecracker-nitro". A smaller memory_mb is refused.
+    minMemoryMB: int
     # The most memory a checkpoint can restore. A bigger sandbox still runs,
     # but cannot come back from a passivation or a move.
     maxCheckpointMemoryMB: int

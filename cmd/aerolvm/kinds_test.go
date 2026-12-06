@@ -537,6 +537,9 @@ func TestRuntimeKindEdges(t *testing.T) {
 	if got := checkpointLimit(&models.RuntimeLimits{}); got != "-" {
 		t.Fatalf("zero limit = %q", got)
 	}
+	if got := minMemoryLimit(&models.RuntimeLimits{MaxCheckpointMemoryMB: 1}); got != "-" {
+		t.Fatalf("no floor = %q", got)
+	}
 }
 
 func TestAPIResources(t *testing.T) {

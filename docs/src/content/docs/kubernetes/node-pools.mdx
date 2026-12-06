@@ -1,0 +1,260 @@
+---
+title: Node pools for each option
+description: The machines, Helm values and worker pools each AerolVM isolation option needs on Kubernetes, and how to split options across node pools.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+On Kubernetes, AerolVM's workers run on your node pools, such as a Karpenter NodePool or an EKS managed node group. What a worker can offer depends on two things: the Helm values, and the machine under it. This page shows both for each option, and how to lay options out across node pools.
+
+To compare the options themselves (their walls, speed and features), see [Choose a runtime](/choose-isolation/).
+
+## What each option needs
+
+| Option | `runtime` value | Helm values | Machine it needs | Not with |
+|---|---|---|---|---|
+| Container (runc) | `docker` | On by default. | Any Linux node. | |
+| gVisor | `gvisor` | On by default. `worker.defaultRuntime: gvisor` makes it each worker's default (in cluster mode, see below). | Any Linux node. | |
+| Firecracker (KVM) | `firecracker` | `worker.firecracker.enabled: true` | `/dev/kvm`: a metal machine, or an m7i, c7i, r7i, m8i, c8i or r8i machine with nested virtualization on. | `privilegeMode: split`, pod mode |
+| Nitro Firecracker | `firecracker-nitro` | `worker.firecracker.enabled: true` and `worker.firecracker.backend: nitro` | An x86 M5 to M9, C5 to C9 or R5 to R9 machine, `xlarge` or bigger, launched with Nitro Enclaves on, with the Amazon Linux 2023 kernel 6.18 image and a memory pool for the VMs. Such a machine cannot also have nested virtualization, so it cannot run KVM Firecracker. | `privilegeMode: split`, pod mode |
+| Confidential | `firecracker-nitro` | The Nitro values, plus `worker.firecracker.nitroMode: confidential` | A Nitro machine, as above. | `privilegeMode: split`, pod mode, `worker.firecracker.nitroParkedPool` |
+| WebAssembly | `wasm` | `worker.wasm.enabled: true` | Any Linux node. | Pod mode |
+| V8 isolate | `isolate` | `worker.isolate.enabled: true` | Any Linux node. | Pod mode |
+| Pod mode | `docker`, `gvisor` or both, each mapped to a RuntimeClass | `install.mode: pod` and `podMode.runtimeClasses` | Nodes that run your RuntimeClass, such as gVisor, Kata, or `isolated-sandbox` on EKS. Kubernetes 1.30 or later. | `privilegeMode: split`, Firecracker, WASM, V8 isolates |
+
+If you turn on an option together with anything in its **Not with** cell, `helm install` stops and says why. Each worker also checks its machine before it starts: `/dev/kvm` for Firecracker, and Nitro Enclaves, the kernel and the memory pool for Nitro. A worker on a machine that fails a check never takes a sandbox.
+
+The WASM and V8 isolate warm pools are on by default once those runtimes are on. The other warm pools are off by default, each with its own setting: `worker.firecracker.warmPool.depth` (KVM, per template), `worker.firecracker.nitroParkedPool` (Nitro, per image and size) and `podMode.warmPool.enabled` (pod mode). See [Helm values](/kubernetes/values/).
+
+## How the values reach each node pool
+
+In single mode (`mode: single`), one worker pod runs everything the values turn on.
+
+In cluster mode (`mode: cluster`), each entry in `cluster.workerPools` is one kind of worker machine, matched to a node pool by its `nodeSelector` and `tolerations`. The `worker` values apply to every pool. So:
+
+- **Firecracker, WASM and V8 isolates are on in every pool or in none.** With `worker.firecracker.enabled`, every worker checks for `/dev/kvm` (or for Nitro), so every pool needs such machines. One cluster runs `firecracker` or `firecracker-nitro`, never both.
+- **A pool's `runtimes` picks between `docker` and `gvisor`.** `runc` and `docker` mean the same thing here. A pool with `runtimes: [gvisor]` never runs a sandbox on runc. After those names you may list `firecracker`, `firecracker-nitro`, `wasm` or `isolate`, as the examples below do, to show what the pool runs. Listing them does not turn them on or off: the `worker` values do that.
+- **List `docker`, `runc` or `gvisor` first.** If `worker.defaultRuntime` is not in the list, the AerolVM operator (the controller that manages worker pools) makes the first name the pool's default. A worker refuses to start with a VM, WASM or V8 default, so `runtimes: [firecracker-nitro]` alone leaves the pool's workers failing at start.
+- **A pool with `runtimes` set labels its workers** `aerolvm.io/pool=<pool name>`. A create can ask for that label in `placement.labels`, to run on that pool only.
+
+A create never names a node pool. It names a runtime, and AerolVM sends it to a worker that offers that runtime. If no worker offers it, the create fails and lists the runtimes that are offered.
+
+**In cluster mode, always set `runtime`.** Today a create with no runtime goes to a worker that runs `docker`. In a cluster where no pool runs `docker`, it finds no worker. `worker.defaultRuntime` sets each worker's own default and its warm pool; it does not change which worker a create with no runtime goes to.
+
+## Example layouts
+
+### gVisor only, on ordinary machines
+
+The simplest layout for untrusted code. Every sandbox runs on gVisor, and no sandbox runs on runc. Set `runtime: "gvisor"` on each create (see above): no worker here runs `docker`.
+
+```yaml title="values.yaml (part)"
+mode: cluster
+worker:
+  defaultRuntime: gvisor
+cluster:
+  workerPools:
+    - name: gvisor-general
+      runtimes: [gvisor]
+      nodeSelector: { aerolvm.io/pool: gvisor-general }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 32, memoryGiB: 128 }
+      minWorkers: 3
+      maxWorkers: 300
+      headroomPercent: 15
+      provisioner: karpenter
+```
+
+### runc for trusted code, gVisor for the rest
+
+Two pools on ordinary machines. A create with `runtime: "docker"` goes to the `trusted` pool, and one with `runtime: "gvisor"` goes to `untrusted`. Set `runtime` on each create (see above).
+
+```yaml title="values.yaml (part)"
+mode: cluster
+worker:
+  defaultRuntime: gvisor
+cluster:
+  workerPools:
+    - name: trusted
+      runtimes: [runc]
+      nodeSelector: { aerolvm.io/pool: trusted }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 16, memoryGiB: 64 }
+      minWorkers: 3
+      maxWorkers: 30
+    - name: untrusted
+      runtimes: [gvisor]
+      nodeSelector: { aerolvm.io/pool: untrusted }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 32, memoryGiB: 128 }
+      minWorkers: 3
+      maxWorkers: 300
+```
+
+### VMs with KVM, and gVisor next to them
+
+Firecracker is on for every pool, so every pool runs on machines with `/dev/kvm`. On EKS, launch them with nested virtualization on (`cpuOptions: { nestedVirtualization: enabled }` in the Karpenter `EC2NodeClass`). This example also runs gVisor in the same pool.
+
+```yaml title="values.yaml (part)"
+mode: cluster
+worker:
+  firecracker:
+    enabled: true
+    warmPool: { depth: 4 }
+cluster:
+  workerPools:
+    - name: firecracker-kvm
+      runtimes: [gvisor, firecracker]
+      nodeSelector: { aerolvm.io/pool: firecracker-kvm }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 4, memoryGiB: 16 }
+      minWorkers: 3
+      maxWorkers: 6
+      provisioner: karpenter
+```
+
+Use one machine type per pool: a VM's saved memory moves only between machines with the same CPU. [Hardware isolation on EKS](/hardware-isolation-on-eks/#turn-on-kvm-with-nested-virtualization-in-your-own-eks-cluster) has the full setup.
+
+### VMs on Nitro, and gVisor next to them
+
+The same layout on Nitro machines. To make every VM confidential, add `worker.firecracker.nitroMode: confidential` and remove `nitroParkedPool`: a confidential pool cannot use it.
+
+```yaml title="values.yaml (part)"
+mode: cluster
+worker:
+  firecracker:
+    enabled: true
+    backend: nitro
+    nitroParkedPool:
+      - { image: "python:3.12-slim", vcpus: 1, memoryMB: 512, count: 2 }
+cluster:
+  workerPools:
+    - name: firecracker-nitro
+      runtimes: [gvisor, firecracker-nitro]
+      nodeSelector: { aerolvm.io/pool: firecracker-nitro }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 4, memoryGiB: 16 }
+      minWorkers: 3
+      maxWorkers: 6
+      provisioner: karpenter
+```
+
+The Nitro machines need Nitro Enclaves on at launch, a memory pool, and one reboot. [Hardware isolation on EKS](/hardware-isolation-on-eks/#turn-it-on-in-your-own-eks-cluster) has the Karpenter node pool and the node script.
+
+### Pod mode
+
+In pod mode, each sandbox is a pod of its own, and the worker pod is small. `podMode.sandboxPods` puts the sandbox pods on a node pool of their own. In cluster mode, each worker pool's `quota` caps the total CPU and memory of the sandbox pods one worker may start. `mode` picks single or cluster mode; `install.mode` picks how sandboxes run.
+
+```yaml title="values.yaml (part)"
+mode: cluster
+install:
+  mode: pod
+podMode:
+  runtimeClasses:
+    gvisor: gvisor
+  sandboxPods:
+    nodeSelector: { aerolvm.io/pool: sandboxes }
+    tolerations: [{ key: aerolvm.io/sandboxes, operator: Exists, effect: NoSchedule }]
+cluster:
+  workerPools:
+    - name: general
+      runtimes: [gvisor]
+      machine: { cpu: 4, memoryGiB: 16 }
+      quota: { cpu: 24, memoryGiB: 96 }
+      minWorkers: 3
+      maxWorkers: 30
+```
+
+[Pod mode](/kubernetes/pod-mode/) covers the RuntimeClasses, capacity and zones.
+
+## Check what each pool offers
+
+- **`aerolvm get runtimes -o wide`** lists every runtime and whether the cluster offers it now. Fleet admins also see `NODES`: how many workers offer each one. A new pool counts once its workers join the cluster.
+- **A worker that fails its machine check** has the state `Failed`. Its `AerolNode` says which check failed: `kubectl -n aerolvm-system get aerolnode <name> -o jsonpath='{.status.reason}'`.
+- **`aerolvm k8s verify`** makes test sandboxes on the runtimes the install offers and checks that they cannot reach what they must not. It also prints each pool's privilege mode. See [Check a live install](/kubernetes/security/#check-a-live-install).
+
+## Same thing from the SDK
+
+`runtimes.list()` returns what `aerolvm get runtimes` prints. Run it with a fleet admin's token to see how many workers offer each runtime. Other callers get no counts.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { MicroVM } from "@aerol-ai/aerolvm-sdk";
+
+    const client = new MicroVM(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    for (const runtime of await client.runtimes.list()) {
+      console.log(runtime.name, runtime.backend ?? "-", runtime.available, runtime.nodes ?? "-");
+    }
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    from microvm import MicroVM
+
+    client = MicroVM()  # reads SB_API_URL and SB_PAT_TOKEN
+
+    for runtime in client.runtimes.list():
+        print(runtime["name"], runtime.get("backend", "-"), runtime["available"], runtime.get("nodes", "-"))
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    client, err := microvm.NewClient() // reads SB_API_URL and SB_PAT_TOKEN
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    runtimes, err := client.Runtimes().List(ctx)
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, runtime := range runtimes {
+        backend, nodes := "-", "-"
+        if runtime.Backend != "" {
+            backend = runtime.Backend
+        }
+        if runtime.Nodes != nil {
+            nodes = strconv.Itoa(*runtime.Nodes)
+        }
+        fmt.Println(runtime.Name, backend, runtime.Available, nodes)
+    }
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::Client;
+
+    let client = Client::new(None, None)?; // reads SB_API_URL and SB_PAT_TOKEN
+
+    for runtime in client.runtimes().list()? {
+        println!(
+            "{} {} {} {}",
+            runtime.name,
+            runtime.backend.as_deref().unwrap_or("-"),
+            runtime.available,
+            runtime.nodes.map_or("-".to_string(), |n| n.to_string()),
+        );
+    }
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    MicroVMClient client = new MicroVMClient(); // reads SB_API_URL and SB_PAT_TOKEN
+
+    for (RuntimeInfo runtime : client.runtimes().list()) {
+        String backend = runtime.backend == null ? "-" : runtime.backend;
+        String nodes = runtime.nodes == null ? "-" : runtime.nodes.toString();
+        System.out.println(runtime.name + " " + backend + " " + runtime.available + " " + nodes);
+    }
+    ```
+  </TabItem>
+</Tabs>
+
+## Next steps
+
+- [Choose a runtime](/choose-isolation/): compare every option and pick one per sandbox.
+- [Helm values](/kubernetes/values/#worker-pools): every worker pool field.
+- [Hardware isolation on EKS](/hardware-isolation-on-eks/): Firecracker with KVM or Nitro on EKS.
+- [Pod mode](/kubernetes/pod-mode/): no privileged pod.
+- [Run the server without root](/enterprise/privilege-mode/): the privilege mode. On Kubernetes, Firecracker needs `privilegeMode: single`, the default, for now.

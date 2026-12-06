@@ -17,7 +17,7 @@ That matters on Amazon EKS. KVM needs a bare-metal machine, or one with nested v
 | EKS machines it needs | Any | Metal, or an m7i, c7i, r7i, m8i, c8i or r8i node with nested virtualization on | An x86 M5 to M9, C5 to C9 or R5 to R9 machine, `xlarge` or bigger, launched with Nitro Enclaves on. No metal. |
 | Stop and start | A stop ends its programs | A stop saves the whole VM, memory too | A stop keeps the disk; a start boots the VM again |
 | Snapshots, templates, warm pool | No snapshots. Warm pool. | Yes | No snapshots or templates. An optional pool of VMs booted ahead (off by default) |
-| Moves to another node | With its memory | With its memory | No |
+| Moves to another node | With its memory | With its memory | No. A confidential sandbox whose disk key is in your KMS key moves its disk only |
 
 - **Choose gVisor** for most untrusted code. It starts in about 0.3 seconds and runs on any node.
 - **Choose `firecracker`** when you need a VM wall and fast starts from [templates](/firecracker-templates/), and you can run metal or nested-virtualization nodes.
@@ -40,7 +40,7 @@ On EKS there are two ways to get a VM wall without metal machines. Both run Fire
 | Create from an image | About 1.6 s | About 1.1 s |
 | Create from a template | About 90 ms, or about 75 ms from the warm pool | No templates. With the optional [parked pool](/cluster-glossary/#parked-pool-for-nitro), a create of a listed image and size takes a booted VM in a few milliseconds |
 | Stop | Saves the whole VM, memory too | Keeps the disk; a start boots again |
-| Moves to another node | With its memory | No |
+| Moves to another node | With its memory | No. A confidential sandbox whose disk key is in your KMS key moves its disk only |
 | How many VMs | As many as the memory holds | At most 5 per vCPU, at least 256 MiB each |
 | Extra cost | An m8i costs about 5% more than an m7i | None, but the memory pool is set aside for VMs |
 | Hides VM memory from the machine | No | Yes, with `nitroMode: confidential` |
@@ -332,7 +332,7 @@ Most of these come from AWS Nitro. AerolVM checks the size limits before it star
 - **Memory comes from a pool.** Each Nitro machine sets aside a memory pool for its VMs when it boots. Every VM takes its memory, plus a little more, from that pool. A 6 GiB pool holds about 5 VMs of 1 GiB, or 11 of 512 MiB. A stopped VM gives its memory back.
 - **No snapshots and no templates.** A snapshot of a `firecracker-nitro` sandbox fails with HTTP `501` ("not implemented"). A create boots from the image, unless the optional [parked pool](/cluster-glossary/#parked-pool-for-nitro) has a VM of the same image and size ready.
 - **No pause.** A stop does not keep memory. See [Stop and start](#stop-and-start).
-- **No moves.** The cluster cannot move a Nitro VM to another node, with or without its memory.
+- **No moves, with one exception.** The cluster cannot move a Nitro VM to another node with its memory. A confidential sandbox whose disk key is in your KMS key moves its disk only ([Moves](/confidential-sandboxes/#moves)). Any other Nitro sandbox does not move.
 - **No resizing and no GPU,** as with `firecracker`.
 
 ## When a node is full

@@ -96,7 +96,7 @@ func getRuntimes(ctx context.Context, a *app, c *commonFlags, call kindCall) int
 	}
 	header := "NAME\tISOLATION\tBACKEND\tAVAILABLE\tSNAPSHOTS\tPAUSE\tMOVES\tWARM POOL"
 	if format == "wide" {
-		header += "\tCONFIDENTIAL\tCHECKPOINT MEMORY\tNODES"
+		header += "\tCONFIDENTIAL\tMIN MEMORY\tCHECKPOINT MEMORY\tNODES"
 	}
 	rows := make([][]string, 0, len(runtimes))
 	for _, rt := range runtimes {
@@ -105,12 +105,21 @@ func getRuntimes(ctx context.Context, a *app, c *commonFlags, call kindCall) int
 		row := []string{r.Name, dash(r.Isolation), dash(r.Backend), yesNo(r.Available),
 			yesNo(f.Snapshots), yesNo(f.Pause), dash(f.Moves), dash(f.WarmPool)}
 		if format == "wide" {
-			row = append(row, yesNo(f.Confidential), checkpointLimit(r.Limits), nodeCount(r.Nodes))
+			row = append(row, yesNo(f.Confidential), minMemoryLimit(r.Limits), checkpointLimit(r.Limits), nodeCount(r.Nodes))
 		}
 		rows = append(rows, row)
 	}
 	table(a.stdout, header, rows)
 	return exitOK
+}
+
+// minMemoryLimit is the least memory a create may ask for, or "-" when the
+// runtime has no floor.
+func minMemoryLimit(l *models.RuntimeLimits) string {
+	if l == nil || l.MinMemoryMB <= 0 {
+		return "-"
+	}
+	return strconv.Itoa(l.MinMemoryMB) + "Mi"
 }
 
 // checkpointLimit is the most memory a checkpoint restores, or "-" when the

@@ -295,7 +295,7 @@ interface ApiRuntimeInfo {
     warm_pool?: string;
     confidential?: boolean;
   } | null;
-  limits?: { max_checkpoint_memory_mb?: number } | null;
+  limits?: { min_memory_mb?: number; max_checkpoint_memory_mb?: number } | null;
   available?: boolean;
   nodes?: number | null;
 }
@@ -317,6 +317,9 @@ function fromApiRuntimeInfo(r: ApiRuntimeInfo): RuntimeInfo {
   if (r.backend) out.backend = r.backend;
   if (r.limits) {
     const limits: RuntimeLimits = {};
+    if (typeof r.limits.min_memory_mb === "number") {
+      limits.minMemoryMB = r.limits.min_memory_mb;
+    }
     if (typeof r.limits.max_checkpoint_memory_mb === "number") {
       limits.maxCheckpointMemoryMB = r.limits.max_checkpoint_memory_mb;
     }
