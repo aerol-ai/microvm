@@ -25,6 +25,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
@@ -2592,9 +2593,9 @@ func LoadForKeyTool() (Config, error) {
 func load(keyTool bool) (Config, error) {
 	exe, _ := os.Executable()
 	defaultToolboxPath := filepath.Join(filepath.Dir(exe), "toolboxd")
-	// The settings that decide which runtimes this node advertises, read the
-	// one way the preflight reads them too (AdvertisedRuntimes).
-	offer := RuntimeOfferFromEnv(os.Getenv)
+	// The settings that decide which runtimes this node offers, read the one
+	// way the preflight and aerolvm k8s verify read them too (runtimeoffer).
+	offer := runtimeoffer.FromEnv(os.Getenv)
 
 	cfg := Config{
 		EnterpriseMode:                    getEnvBool("SB_ENTERPRISE_MODE", false),
@@ -2622,7 +2623,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
-		Runtime:                           offer.Runtime,
+		Runtime:                           offer.DefaultRuntime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),
 		RootdSocket:                       getEnv("SB_ROOTD_SOCKET", DefaultRootdSocket),
 		RootdWasmSocketDir:                getEnv("SB_ROOTD_WASM_SOCKET_DIR", "/run/aerolvm-rootd/wasm"),
@@ -2777,7 +2778,7 @@ func load(keyTool bool) (Config, error) {
 		DiskFloorPath:             strings.TrimSpace(os.Getenv("SB_DISK_FLOOR_PATH")),
 		HostGPUCount:              getEnvInt("SB_HOST_GPU_COUNT", 0),
 		HostGPUVendor:             strings.ToLower(strings.TrimSpace(os.Getenv("SB_HOST_GPU_VENDOR"))),
-		HostSupportedRuntimes:     offer.HostSupportedRuntimes,
+		HostSupportedRuntimes:     offer.Listed,
 
 		L4PortRangeStart: getEnvInt("SB_L4_PORT_RANGE_START", 22000),
 		L4PortRangeEnd:   getEnvInt("SB_L4_PORT_RANGE_END", 23000),
@@ -2942,8 +2943,8 @@ func load(keyTool bool) (Config, error) {
 		FleetControlPlaneContractRefresh: getEnvDuration("SB_FLEET_CONTRACT_REFRESH", 5*time.Minute),
 		FleetLiveSampleInterval:          getEnvDuration("SB_FLEET_LIVE_SAMPLE_INTERVAL", 0),
 
-		EnableFirecracker:         offer.EnableFirecracker,
-		EnableWasm:                offer.EnableWasm,
+		EnableFirecracker:         offer.Firecracker,
+		EnableWasm:                offer.Wasm,
 		WasmRunDir:                getEnv("SB_WASM_RUN_DIR", "/run/sandboxd/wasm"),
 		WasmModulesDir:            getEnv("SB_WASM_MODULES_DIR", "/var/lib/sandboxd/wasm/modules"),
 		WasmCacheDir:              getEnv("SB_WASM_CACHE_DIR", ""),
@@ -2991,7 +2992,7 @@ func load(keyTool bool) (Config, error) {
 		WasmResidentHostEnabled:      getEnvBool("SB_WASM_RESIDENT_HOST_ENABLED", true),
 		WasmResidentHostMaxInstances: getEnvInt("SB_WASM_RESIDENT_HOST_MAX_INSTANCES", 32),
 		WasmResidentHostIdleTTL:      getEnvDuration("SB_WASM_RESIDENT_HOST_IDLE_TTL", 5*time.Minute),
-		EnableIsolate:                offer.EnableIsolate,
+		EnableIsolate:                offer.Isolate,
 		IsolateWorkerdPath:           getEnv("SB_ISOLATE_WORKERD_PATH", "/usr/local/bin/workerd"),
 		IsolateRunDir:                getEnv("SB_ISOLATE_RUN_DIR", "/run/sandboxd/isolate"),
 		IsolateGroupGranularity:      strings.ToLower(strings.TrimSpace(getEnv("SB_ISOLATE_GROUP_GRANULARITY", IsolateGroupPerTenant))),
@@ -4313,13 +4314,8 @@ func (c Config) DockerReadySocketDir() string {
 // checks in Load are unreachable dead code.
 const envClearSentinel = "__CLEAR__"
 
-func getEnv(key, fallback string) string { return envString(os.Getenv, key, fallback) }
-
-// envString is getEnv over any source of settings: the preflight reads env
-// files with it (RuntimeOfferFromEnv), so a value means there what it means
-// to Load.
-func envString(get func(string) string, key, fallback string) string {
-	value := strings.TrimSpace(get(key))
+func getEnv(key, fallback string) string {
+	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
 		return fallback
 	}
@@ -4469,11 +4465,8 @@ func getEnvInt64(key string, fallback int64) int64 {
 	return parsed
 }
 
-func getEnvBool(key string, fallback bool) bool { return envBool(os.Getenv, key, fallback) }
-
-// envBool is getEnvBool over any source of settings, as envString is.
-func envBool(get func(string) string, key string, fallback bool) bool {
-	value := strings.TrimSpace(get(key))
+func getEnvBool(key string, fallback bool) bool {
+	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
 		return fallback
 	}

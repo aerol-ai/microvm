@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
-	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // One table-driven test per §4.3 check, each over a fake file system or
@@ -336,7 +336,7 @@ func TestReportPrint(t *testing.T) {
 
 	// With the node's settings read: what it will offer, last, and what its
 	// settings list but switch off, with why.
-	r.offer(config.Config{HostSupportedRuntimes: []string{"docker", "wasm"}, EnableFirecracker: true})
+	r.offer(runtimeoffer.Settings{Listed: []string{"docker", "wasm"}, Firecracker: true})
 	b.Reset()
 	r.Print(&b)
 	out = b.String()
@@ -354,11 +354,50 @@ func TestReportPrint(t *testing.T) {
 		t.Fatalf("json = %s %v", b.String(), err)
 	}
 	ok := Report{Checks: []Check{{Name: "disk", Status: StatusOK}}}
-	ok.offer(config.Config{})
+	ok.offer(runtimeoffer.Settings{})
 	b.Reset()
 	ok.Print(&b)
 	if !strings.HasSuffix(b.String(), "\noffers: docker\n") || strings.Contains(b.String(), "not offered") {
 		t.Fatalf("printed:\n%s", b.String())
+	}
+}
+
+// A node whose role owns no sandboxes offers none, whatever its runtimes
+// say: placement never sends it a create. A join decides the role it will
+// have (`sandboxd join` writes it as SB_NODE_ROLE); a server token's join
+// may still run sandboxes with its own --role, and the line says so.
+func TestReportOffersByRole(t *testing.T) {
+	fc := runtimeoffer.Settings{Firecracker: true, Wasm: true}
+	for _, tc := range []struct {
+		name     string
+		s        runtimeoffer.Settings
+		joinRole string
+		want     string // the offers line
+	}{
+		{"a mixed node", fc, "", "offers: docker, firecracker, wasm"},
+		{"a server node by its env files", runtimeoffer.Settings{NodeRole: "server", Firecracker: true}, "",
+			"offers: none (its role, server, runs no sandboxes; only worker and mixed nodes do)"},
+		{"an ingress join", fc, cluster.JoinRoleIngress, "offers: none (its role, ingress, runs no sandboxes; only worker and mixed nodes do)"},
+		{"a server join", fc, cluster.JoinRoleServer,
+			"offers: none (its role, server, runs no sandboxes; only worker and mixed nodes do, and a join with --role mixed or server,worker makes it one)"},
+		{"a worker join on a node set to server", runtimeoffer.Settings{NodeRole: "server", Wasm: true}, cluster.JoinRoleWorker, "offers: docker, wasm"},
+	} {
+		var r Report
+		r.offerAs(tc.s, tc.joinRole)
+		var b bytes.Buffer
+		r.Print(&b)
+		lines := strings.Split(strings.TrimSpace(b.String()), "\n")
+		if last := lines[len(lines)-1]; last != tc.want {
+			t.Errorf("%s: last line %q, want %q", tc.name, last, tc.want)
+		}
+		if tc.joinRole != "" && tc.joinRole != cluster.JoinRoleWorker && (r.Offers != nil || r.NotOffered != nil) {
+			t.Errorf("%s: offers %v alongside none", tc.name, r.Offers)
+		}
+		b.Reset()
+		r.PrintJSON(&b)
+		if strings.Contains(tc.want, "none") != strings.Contains(b.String(), `"no_offers"`) {
+			t.Errorf("%s: json = %s", tc.name, b.String())
+		}
 	}
 }
 
@@ -474,6 +513,14 @@ func TestPreflighterRun(t *testing.T) {
 	}
 	if !strings.Contains(r.Checks[3].Detail, "7001") || strings.Contains(r.Checks[3].Detail, "7000") {
 		t.Fatalf("a worker's local ports: %+v", r.Checks[3])
+	}
+	// The token's role decides what it offers: a worker runs sandboxes.
+	if strings.Join(r.Offers, ",") != "docker" || r.NoOffers != "" {
+		t.Fatalf("a worker join offers %v (%q)", r.Offers, r.NoOffers)
+	}
+	// --role ingress alone, no join: the role it is for runs none.
+	if r, err = pf.Run(ctx, PreflightOptions{Role: "ingress"}); err != nil || r.Offers != nil || !strings.Contains(r.NoOffers, "ingress") {
+		t.Fatalf("an ingress machine offers %v (%q), %v", r.Offers, r.NoOffers, err)
 	}
 	// A node key on disk is sent, so the server can call a re-run a re-run.
 	mustWrite(t, filepath.Join(p.TLSDir, "node.key"), string(mustKeyPEM(t)))
