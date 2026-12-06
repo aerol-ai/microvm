@@ -515,7 +515,7 @@ The hardware hides a confidential VM's memory from the machine it runs on. But s
 
 Without KMS, a confidential sandbox also does not move to another node when its node is taken out of service: its disk stays on its node. Delete it, or let its destroy timers end it. With KMS, it [moves with its disk only](/confidential-sandboxes/#moves).
 
-The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. Plain `env`, TLS inspection and credential injection stay refused on every worker. With KMS, a sandbox gets its secrets two ways: its programs assume your role and read what they need from your cloud, and, on a worker with an env key, it can get a sealed env.
+The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. Plain `env`, TLS inspection and credential injection stay refused on every worker. With KMS, a sandbox can get secrets in two ways. Its programs can assume your role and read secrets from your cloud. Or, on a worker with an env key, it can get a sealed env.
 
 Some data still passes through the machine in the clear, because the host's agent channel carries it. The `open` profile (the default on a worker without KMS) allows it, and the [`sealed` profile](/confidential-sandboxes/#the-sealed-profile) refuses all of it but `container_command`:
 

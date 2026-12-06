@@ -154,7 +154,7 @@ Everything else is refused. An entry can be a site name, a `*.` wildcard, `host:
 
 ```bash
 read -rs DB_PASSWORD && export DB_PASSWORD   # type the value: it is not shown or kept in history
-aerolvm create --name vault --image registry.example.com/payments/api@sha256:<64 hex digits> \
+aerolvm create --name vault --image "registry.example.com/payments/api@sha256:<64 hex digits>" \
   --confidential=sealed --sealed-env DB_PASSWORD --env-key-file env-key.txt \
   --role-tag confidential --aws-role-arn arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential
 ```
@@ -166,7 +166,7 @@ This makes a [confidential sandbox](/confidential-sandboxes/): a `firecracker-ni
 | Flag | What it does |
 |---|---|
 | `--confidential` | Make a confidential sandbox, with the profile of the node it lands on. |
-| `--confidential=sealed` | The server also cannot run commands or read files in it, so `exec`, `cp`, `ls` and `shell` do not work on it. A sealed env needs this profile, or a bare `--confidential`. |
+| `--confidential=sealed` | The server also cannot run commands or read files in it, so `exec`, `cp`, `ls` and `shell` do not work on it. A sealed env needs this profile. With a bare `--confidential`, the CLI asks for it for you. |
 | `--confidential=open` | `exec` and files work. `--sealed-env` is refused. |
 | `--sealed-env K` | Seal the variable `K`, with the value it has in your shell, like `docker run -e K`. Repeat the flag for more variables. |
 | `--sealed-env K=V` | Seal `K` with the value `V`. |
@@ -178,7 +178,7 @@ This makes a [confidential sandbox](/confidential-sandboxes/): a `firecracker-ni
 - **Write the profile with `=`.** `--confidential sealed`, with a space, is refused, because a bare `--confidential` is already a whole flag.
 - **Instead of `--env-key-file`,** you can set `AEROLVM_ENV_KEY_FILE` to the file's path. The CLI reads the file only when it seals an env.
 
-The CLI refuses these before it sends anything, and its messages never show a value or a role's ARN:
+The CLI refuses these before it sends the create, and before it seals anything. Its messages never show a value or a role's ARN:
 
 - `--env` with `--confidential`: plain env would reach the server in the clear. Use `--sealed-env`.
 - `--sealed-env` without `--confidential`.
@@ -195,7 +195,16 @@ A bare `--confidential`, with no env, is sent with or without a role, because on
 aerolvm: warning: --sealed-env was not applied: sandbox vault already existed and keeps the env it was made with (destroy it and create it again to change its env)
 ```
 
-With `--json`, the output also has `"sealed_env_applied": false`. An existing sandbox that is not confidential, runs the other profile, runs as another AWS role, or has no sealed env is refused with `conflict` instead, so you never get an ordinary sandbox back when you asked for a confidential one. The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning.
+With `--json`, the output also has `"sealed_env_applied": false`.
+
+The CLI refuses an existing sandbox with `conflict` when:
+
+- the sandbox is not confidential;
+- it runs the other profile;
+- it runs as another AWS role;
+- it has no sealed env, and you passed `--sealed-env`.
+
+So you never get an ordinary sandbox back when you asked for a confidential one. The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning.
 
 ### Same thing from the SDK
 

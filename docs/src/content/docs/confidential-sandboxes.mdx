@@ -380,7 +380,12 @@ The sandbox can then stop and start like any Nitro sandbox, by API call, stop ti
 
 The create above works on a node that runs confidential guests. In a cluster, add `confidential` to the create to make sure it lands on one. The server then sends the create only to such a node. If no node can take it now, the create fails with `409 confidential_unavailable`. It never makes an ordinary sandbox instead.
 
-Placement looks at the profile, and for a [sealed env](#sealed-env) at the env key. It does not look at whether a node has a KMS key. A node with KMS needs an AWS role on every confidential create, and a node without KMS refuses any identity. So in a cluster with both kinds of node, a create without a sealed env can be sent to the wrong kind for its identity. It then fails there with `409 confidential_refused`, and no sandbox is made. A create with a sealed env goes only to nodes with KMS, because only they open one. To avoid the refusal, give every node that runs confidential guests the same KMS setting.
+Placement picks a node by its profile, and for a [sealed env](#sealed-env) also by its env key. It never picks by KMS. But the two kinds of node take different creates:
+
+- A node **with** KMS refuses a confidential create that has no AWS role.
+- A node **without** KMS refuses a confidential create that has any identity.
+
+So in a cluster with both kinds, a create without a sealed env can land on a node that refuses it. It fails with `409 confidential_refused`, and no sandbox is made. A create with a sealed env always lands on a node with KMS, because only those open a sealed env. To avoid the refusal, give every node that runs confidential guests the same KMS setting.
 
 `profile` is optional:
 
@@ -481,7 +486,7 @@ A create with `confidential` must also follow these rules, or it is refused befo
 
     let created = client.create(CreateOptions {
         image: "python@sha256:<64 hex digits>".into(),
-        confidential: Some(ConfidentialOptions { profile: Some("sealed".into()) }),
+        confidential: Some(ConfidentialOptions { profile: Some("sealed".into()), ..Default::default() }),
         identity: Some(IdentityOptions {
             role_tag: "confidential".into(),
             aws_role_arn: "arn:aws:iam::111122223333:role/aerolvm-payments-confidential".into(),
@@ -490,7 +495,7 @@ A create with `confidential` must also follow these rules, or it is refused befo
         ..Default::default()
     });
     match created {
-        Ok(sandbox) => println!("{:?}", sandbox.data.confidential), // Some(SandboxConfidential { profile: "sealed" })
+        Ok(sandbox) => println!("{:?}", sandbox.data.confidential), // Some(SandboxConfidential { profile: "sealed", sealed_env: false, env_digest: "" })
         Err(err) if err.is_confidential_unavailable() => println!("no confidential node can take it now: {}", err),
         Err(err) => return Err(err.into()),
     }
@@ -546,7 +551,7 @@ The SDK seals the env on your own machine, before the create leaves it. It seals
 What you get:
 
 - **The values never reach AerolVM.** They are not in the API call, the server's database, its logs or the worker's files. The server keeps only a digest of the sealed env, and `get` shows only that digest.
-- **It opens only where you meant it to.** A sealed env names your image, your program (`containerCommand`), the `sealed` profile and your owner. Copied to another sandbox, it does not open.
+- **It opens only where you meant it to.** A sealed env names your image, your program (`containerCommand`), the `sealed` profile and your owner: the owner name your sandboxes get (empty for the operator token). Copied to another sandbox, it does not open.
 - **The program sees ordinary environment variables.** So do the programs it starts.
 - **It comes back after a stop.** Every start opens it again. A move goes only to a worker with the same env key.
 - **You can see each use.** Each time a guest opens a sealed env, CloudTrail logs a `DeriveSharedSecret` call on your env key, made by your confidential role.
@@ -690,6 +695,7 @@ Put the env in `confidential.env` and the env key's public key in `confidential.
     import java.nio.file.Path;
     import java.util.Map;
     import ai.aerol.microvm.model.ConfidentialOptions;
+    import ai.aerol.microvm.model.IdentityOptions;
 
     String envKey = Files.readString(Path.of("env-key.txt")); // what aws kms get-public-key printed
     Sandbox sandbox = client.create(new CreateOptions()

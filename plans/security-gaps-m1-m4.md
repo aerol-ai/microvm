@@ -1352,33 +1352,39 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
    with its root hash in PCR16, so the host can cache images again.
 4. **Secrets are opened only inside the guest.**
    - **With AWS KMS custody: a sealed env** (owner's M3 decision A,
-     2026-12-02; built in PRs 4-6 below). The env is sealed on the
-     caller's machine, never by a server: no server wraps it, so no server
-     ever holds it in the clear. The customer makes a second KMS key, the
-     env key (`ECC_NIST_P256`, `KEY_AGREEMENT`, same region as the disk
-     key), and gives its public half to the callers and to every node
-     (`SB_CONFIDENTIAL_ENV_KEY_ARN`, `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`). The
-     SDK, the CLI or the local MCP server seals the env to that public key
-     (`pkg/envbox`, `aerolvm-envbox/1`: a one-time P-256 key, ECDH,
-     HKDF-SHA256, AES-256-GCM). The caller passes the public key itself
-     and refuses a server that names another, so a server cannot pick the
-     key. The box's header names the env key, the image digest, the
-     profile (`sealed` only), the owner and the command. The server checks
-     the header against the create, keeps only the box and its digest, and
-     places the sandbox only on a worker with the same env key. The guest
-     measures the digest into PCR16 (`env=`), so a server releases the
-     token (D12) only to a guest that carries the env the server recorded.
-     Before the hand-off (PCR20) the guest calls `kms:DeriveSharedSecret`
-     as the team role, with a Recipient. The env key's policy allows that
-     only with the disk key's attestation conditions (PCR0, PCR17, PCR19,
-     PCR20 not yet extended) and carries the same Denies; KMS answers
-     encrypted to the guest's key. The guest opens the box, checks the
-     header against its own image, profile, owner and command, and gives
-     the env to toolboxd in memory (a memfd), never on disk. KMS takes no
-     encryption context on `DeriveSharedSecret`, so the binding to one
-     sandbox comes from the server's PCR16 record and the guest's header
-     check, not from `kms:EncryptionContext`. The worker carries only
-     ciphertext. **No AerolVM server or worker can read that env.**
+     2026-12-02; built in PRs 4–6b and #1620 below).
+     - *Who seals:* the caller, on its own machine: the SDK, the CLI or
+       the local MCP server. No server wraps the env, so no server ever
+       holds it in the clear.
+     - *The key:* a second customer KMS key, the env key
+       (`ECC_NIST_P256`, `KEY_AGREEMENT`, same region as the disk key).
+       Its public half goes to the callers and to every node
+       (`SB_CONFIDENTIAL_ENV_KEY_ARN`, `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`).
+       The caller passes the public key itself and refuses a server that
+       names another, so a server cannot pick the key.
+     - *The box:* `pkg/envbox`, format `aerolvm-envbox/1`: a one-time
+       P-256 key, ECDH, HKDF-SHA256, AES-256-GCM. Its header names the
+       env key, the image digest, the profile (`sealed` only), the owner
+       and the command.
+     - *The server:* checks the header against the create, keeps only the
+       box and its digest, and places the sandbox only on a worker with
+       the same env key. The guest measures the digest into PCR16
+       (`env=`), so a server releases the token (D12) only to a guest that
+       carries the env the server recorded.
+     - *The guest:* before the hand-off (PCR20) it calls
+       `kms:DeriveSharedSecret` as the team role, with a Recipient. The
+       env key's policy allows that only with the disk key's attestation
+       conditions (PCR0, PCR17, PCR19, PCR20 not yet extended) and carries
+       the same Denies; KMS answers encrypted to the guest's key. The
+       guest opens the box, checks the header against its own image,
+       profile, owner and command, and gives the env to toolboxd in memory
+       (a memfd), never on disk.
+     - *Why no encryption context:* KMS takes none on
+       `DeriveSharedSecret`, so the binding to one sandbox comes from the
+       server's PCR16 record and the guest's header check, not from
+       `kms:EncryptionContext`.
+     - *Result:* the worker carries only ciphertext. **No AerolVM server
+       or worker can read that env.**
    - **Whose identity signs the KMS call** (eng review D7): the sandbox's
      own. The server mints the sandbox's OIDC token
      (`internal/cloudidentity`) and encrypts it to the guest's attested key;
@@ -1655,7 +1661,7 @@ M3c: on request.
   | 7 | M3 PR 5, #1622 | sealing in all five SDKs: the caller's env key pinned, a missing env digest refused, the delete rule for a wrong sandbox | `007f75642106b88e24029e8b47704a7d8788348b` |
   | 8 | M3 PR 6, #1624 | the CLI (`--confidential`, `--sealed-env`, `--env-key-file`) and the MCP `confidential` input; facade refusal tests | `2ba744735aebb823f4809598358f4ce6ad6f3bf1` |
   | 9 | M3 PR 6b, #1627 | an AWS role for confidential creates in the CLI (`--role-tag`, `--aws-role-arn`) and the local MCP server (flags or `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN`, never a tool argument); the MCP default idle stop left out of a confidential create with no role; MCP timers of `0` mean off | `c341dc5700c9718627b055f0ba2bddb6aaee16f3` |
-  | 10 | M3 PR 7 (this change) | docs (`confidential-sandboxes.mdx`, `cli.mdx`, `mcp.mdx`, `firecracker-architecture.mdx`), this plan, TODOS.md | this PR |
+  | 10 | M3 PR 7, #1625 | docs (`confidential-sandboxes.mdx`, `cli.mdx`, `mcp.mdx`, `firecracker-architecture.mdx`, `hardware-isolation-on-eks.mdx`), this plan, TODOS.md | merge SHA added after merge |
 
   Open after PR 7 (TODOS.md): option B for Vault, OpenBao and HSM
   custody; the 409 for a sealed env no worker opens while the env key

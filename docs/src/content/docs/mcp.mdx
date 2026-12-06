@@ -159,7 +159,7 @@ Change these with `--stop-if-idle`, `--destroy-if-idle` and `--max-creates`:
 - **`0` turns a limit off.** `--stop-if-idle 0` means no idle stop, and `--destroy-if-idle 0` means no idle delete. With both, an idle sandbox is never stopped or deleted, unless the agent sets `destroy_if_idle_minutes` on its create. `--max-creates 0` means no limit on creates.
 - **`--keep` turns both idle timers off.** A timer you also set with `--stop-if-idle` or `--destroy-if-idle` is still used.
 
-Older CLI builds read `0` as "use the default", and `--keep` also dropped a timer you set. Check your settings if you relied on either.
+Up to v0.7.7, the CLI read `0` as "use the default", and `--keep` also dropped a timer you set. Check your settings if you relied on either.
 
 ## Confidential sandboxes
 
@@ -177,18 +177,27 @@ Older CLI builds read `0` as "use the default", and `--keep` also dropped a time
 
 On a confidential create, `env` becomes a [sealed env](/confidential-sandboxes/#sealed-env). The MCP server seals it on your machine, to your env key, before it leaves. Only the sandbox can open it. Your AerolVM server never sees the values.
 
-A sealed env also needs an AWS role: only a node with your KMS key opens a sealed env, and that node takes a confidential sandbox only with an AWS role. The env key and the role come from your settings, never from the agent:
+A sealed env also needs an AWS role: only a node with your KMS key opens a sealed env, and that node takes a confidential sandbox only with an AWS role. Use the role you set up in [Step 1](/confidential-sandboxes/#step-1-let-the-sandbox-assume-your-role) of the confidential guide. Its role tag must be on your team's [identity allow list](/sandbox-cloud-identity/#step-1-allow-a-role-tag-for-a-team).
 
 | Setting | Flag | Or this variable (both, for the role) |
 |---|---|---|
 | The env key | `--env-key-file F` | `AEROLVM_ENV_KEY_FILE` |
 | The AWS role | `--role-tag T` and `--aws-role-arn A` | `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN` |
 
-- **The MCP server reads them once, when it starts.** No tool argument names a key or a role, so the agent cannot choose the key its env is sealed to or the role its sandbox runs as.
-- **The role goes only on confidential creates.** The agent's ordinary sandboxes get no cloud identity, so they get no AWS access. Use the role you set up in [Step 1](/confidential-sandboxes/#step-1-let-the-sandbox-assume-your-role) of the confidential guide. The role tag must be on your team's [identity allow list](/sandbox-cloud-identity/#step-1-allow-a-role-tag-for-a-team).
-- **Flags win over variables.** The role variables are used only when neither role flag is set.
-- **A bad flag stops the server,** because you asked for it: a missing, empty or too large `--env-key-file`, or one role flag without the other. A bad variable only prints a warning, and the server runs without that setting: a bad `AEROLVM_ENV_KEY_FILE`, or only one of the two role variables. A shell can pass those variables to every program it starts, and most sessions never make a confidential sandbox.
-- **Without a key or a role, the server still runs.** A confidential create with `env` is then refused before anything is sent: with `invalid_argument` and no key, or `confidential_refused` and no role. The hint says what to set. A confidential create without `env` is sent with or without a role. If a node with KMS refuses it for having no role, the result has the same hint.
+- **You choose the key and the role, not the agent.** The MCP server reads them once, when it starts. No tool argument can set a key or a role.
+- **Only confidential sandboxes get the role.** The agent's ordinary sandboxes get no cloud identity.
+- **Flags win over variables.** The server reads the role variables only when you set neither role flag.
+- **A bad flag stops the server.** For example: the `--env-key-file` file is missing, empty or too big, or you set only one of `--role-tag` and `--aws-role-arn`.
+- **A bad variable only prints a warning.** The server then starts without that setting. Your shell passes variables to every program it starts, and most sessions never make a confidential sandbox, so a stale variable should not stop them.
+
+If a setting is missing, the server still starts. Here is what then happens to a confidential create:
+
+| Missing setting | Create with `env` | Create without `env` |
+|---|---|---|
+| Env key | Refused before anything is sent, with `invalid_argument`. | Sent. |
+| AWS role | Refused before anything is sent, with `confidential_refused`. | Sent. A node with KMS refuses it. |
+
+Each refusal has a hint that says which setting to add.
 
 The key file is the text `aws kms get-public-key --query PublicKey --output text` prints, or PEM, or DER. Your operator gives it to you. Add the flags to the server's command, with the file's full path:
 
@@ -203,7 +212,7 @@ The key file is the text `aws kms get-public-key --query PublicKey --output text
     ```
   </TabItem>
   <TabItem label="Claude Desktop">
-    In `claude_desktop_config.json`, add the flag to `args`:
+    In `claude_desktop_config.json`, add the three flags to `args`:
 
     ```json
     {
@@ -226,7 +235,7 @@ The key file is the text `aws kms get-public-key --query PublicKey --output text
     ```
   </TabItem>
   <TabItem label="Cursor">
-    In `.cursor/mcp.json`, add the flag to `args`:
+    In `.cursor/mcp.json`, add the three flags to `args`:
 
     ```json
     {
@@ -249,7 +258,7 @@ The key file is the text `aws kms get-public-key --query PublicKey --output text
     ```
   </TabItem>
   <TabItem label="VS Code">
-    In `.vscode/mcp.json`, add the flag to the server's `args`:
+    In `.vscode/mcp.json`, add the three flags to the server's `args`:
 
     ```json
     {
@@ -287,13 +296,20 @@ The key file is the text `aws kms get-public-key --query PublicKey --output text
 this sandbox already existed, so the env in this call was not applied: it keeps the env it was made with. To change it, destroy the sandbox and create it again
 ```
 
-An existing sandbox that is not confidential, runs the other profile, runs as another AWS role, or has no sealed env is refused with `conflict` instead. The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning to the MCP server's log (stderr).
+`sandbox_create` refuses an existing sandbox with `conflict` when:
 
-**Idle timers on confidential sandboxes.** A node without KMS cannot stop and start a confidential sandbox, so it refuses stop timers. A confidential create with no AWS role can only succeed on such a node. So for that create, and only that one, the MCP server leaves out its default 30-minute idle stop. The 24-hour idle delete stays. A stop timer you set yourself with `--stop-if-idle` is always sent, and a node without KMS refuses it.
+- the sandbox is not confidential;
+- it runs the other profile;
+- it runs as another AWS role;
+- it has no sealed env, and the call has `env`.
+
+The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning to the MCP server's log (stderr).
+
+**Idle timers.** If you give the MCP server no AWS role, its confidential sandboxes can only run on nodes without KMS. Those nodes cannot stop a confidential sandbox, so they refuse stop timers. So on those creates the MCP server leaves out its default 30-minute idle stop. It still sends the 24-hour idle delete. A `--stop-if-idle` you set yourself is always sent, so those creates fail. If you make confidential sandboxes without an AWS role, leave `--stop-if-idle` unset, or set it to `0`.
 
 ### The web endpoint never seals
 
-The [web endpoint](#connect-over-the-web) runs on your server, not on your machine. Env sent to it has already reached the server in the clear, so sealing it there would come too late. So the web endpoint keeps no env key and takes no role settings: its address has no `confidential` parameter, and it refuses `role_tag` or `aws_role_arn` as unknown parameters. Its tools refuse env for a confidential sandbox with `confidential_refused`, and the hint points to an SDK or the CLI on your machine.
+The [web endpoint](#connect-over-the-web) runs on your server, not on your machine. Any env sent to it has already reached the server in the clear, so it is too late to seal it. So the web endpoint never makes a confidential sandbox. It is always pinned, its address has no `confidential` parameter, and it refuses `role_tag` and `aws_role_arn` as unknown parameters. To give a confidential sandbox secrets, use an SDK, the CLI, or the local MCP server.
 
 ### Same thing from the SDK
 
