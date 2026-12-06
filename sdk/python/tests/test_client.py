@@ -3126,6 +3126,14 @@ class IdentityTests(unittest.TestCase):
                         "nodes": 0,
                         "future_field": "ignored",
                     },
+                    {
+                        "name": "firecracker-nitro",
+                        "isolation": "hardware-vm",
+                        "backend": "nitro",
+                        "features": {"snapshots": False, "pause": False, "moves": "none", "warm_pool": "parked", "confidential": True},
+                        "limits": {"min_memory_mb": 256},
+                        "available": True,
+                    },
                     # A tenant's view: no backend, limits or node count.
                     {"name": "docker", "isolation": "container", "available": True},
                 ]
@@ -3154,6 +3162,14 @@ class IdentityTests(unittest.TestCase):
                     "nodes": 0,
                 },
                 {
+                    "name": "firecracker-nitro",
+                    "isolation": "hardware-vm",
+                    "backend": "nitro",
+                    "features": {"snapshots": False, "pause": False, "moves": "none", "warmPool": "parked", "confidential": True},
+                    "limits": {"minMemoryMB": 256},
+                    "available": True,
+                },
+                {
                     "name": "docker",
                     "isolation": "container",
                     # No features object: safe defaults, never a KeyError.
@@ -3163,7 +3179,7 @@ class IdentityTests(unittest.TestCase):
             ],
         )
         for key in ("backend", "limits", "nodes"):
-            self.assertIsNone(listed[2].get(key), key)
+            self.assertIsNone(listed[3].get(key), key)
         self.assertEqual([(r["method"], r["path"], r["team"]) for r in self.server.requests], [("GET", "/v1/runtimes", ["ops"])])
 
     def test_runtimes_list_normalizes_null(self):

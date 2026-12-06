@@ -61,16 +61,19 @@ A restart of the helper stops no sandbox. Neither does a restart of `sandboxd`.
 
 ## What each option protects against
 
-Two settings decide how sandboxes are walled off. They guard different things, so you pick one of each.
+Two settings decide how sandboxes are walled off. They guard different things, so you pick one of each. Two more options change how some runtimes run: confidential mode, for Nitro Firecracker, and pod mode, which takes the place of the privilege mode on Kubernetes.
 
 - The **runtime** is the wall around each sandbox. It keeps code inside a sandbox away from the machine. You pick it for each sandbox: see [Choose a runtime](/choose-isolation/).
 - The **privilege mode** is the wall around AerolVM's own server. It decides how far a bug in the server's own code could reach. You pick it for each server.
 
-| Option | Picked for | The wall | What it does not cover |
+| Option | Set per | The wall | What it does not cover |
 |---|---|---|---|
 | Container (`docker`) | Each sandbox | Linux namespaces, cgroups, a system call filter (seccomp) and a short list of rights | A bug in the machine's kernel: the sandbox shares it |
 | gVisor (`gvisor`) | Each sandbox | A container, plus gVisor's own kernel in user space, so few system calls reach the machine's kernel | A bug in gVisor, or in the few calls it passes on |
 | Firecracker (`firecracker`) | Each sandbox | A virtual machine with its own kernel, kept apart by the CPU (KVM). Firecracker runs under the jailer, a launcher that locks it in its own folder as an ordinary user. | A bug in KVM or Firecracker. A breakout lands in the jailed Firecracker process. |
+| Nitro Firecracker (`firecracker-nitro`) | Each sandbox | The same virtual machine, kept apart by AWS Nitro instead of KVM. Firecracker runs under the jailer, as with KVM. | A bug in Nitro or Firecracker. In the default `direct` mode (not confidential), the machine can still read the VM's memory. |
+| Confidential (`firecracker-nitro` on a confidential node) | Each node, and each create that asks for it | A Nitro VM whose memory the machine cannot read. It boots the small guest system AerolVM ships, whose PCR values each release publishes. | A bug in Nitro or in that guest system. With the `open` profile, the machine can still run commands in the sandbox. `open` is the default on a node without a KMS key; `sealed` is the default with one. |
+| Pod mode | The whole install | Each sandbox is a pod with the RuntimeClass you choose: gVisor, Kata, or `isolated-sandbox` on EKS. No AerolVM pod is privileged, and the worker has no rights on its machine. | A bug in that RuntimeClass's runtime, or in the machine's own container runtime, which starts the pod. |
 | WebAssembly (`wasm`) | Each sandbox | The WebAssembly runtime: the module makes no system calls of its own. Its worker runs as its own user, with a system call filter. | A bug in the runtime. There is no virtual machine or container around the worker. |
 | V8 isolate (`isolate`) | Each sandbox | A V8 isolate in a jailed `workerd` process, one process per tenant | A bug in V8 or `workerd`. The jail is what is left around them. |
 | Privilege mode `single` | Each server | None. `sandboxd` runs as root. | A bug in `sandboxd` is a bug with root rights. |

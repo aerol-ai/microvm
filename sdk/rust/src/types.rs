@@ -2090,6 +2090,9 @@ where
 /// every caller sees the same values.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
+// A response type: non_exhaustive, so a field a later server adds is not a
+// breaking change for code that matches on it.
+#[non_exhaustive]
 pub struct RuntimeFeatures {
     /// A sandbox can be saved as a named snapshot that new sandboxes start
     /// from.
@@ -2112,7 +2115,14 @@ pub struct RuntimeFeatures {
 /// Fixed limits a runtime has, whatever the operator sets.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
+// A response type: non_exhaustive, so a field a later server adds is not a
+// breaking change for code that matches on it.
+#[non_exhaustive]
 pub struct RuntimeLimits {
+    /// The least memory (MiB) a create of this runtime may ask for, such as
+    /// 256 for `firecracker-nitro`. A smaller `memory_mb` is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_memory_mb: Option<u32>,
     /// The most memory (MiB) a checkpoint can restore. A bigger sandbox
     /// still runs, but cannot come back from a passivation or a move.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2122,6 +2132,9 @@ pub struct RuntimeLimits {
 /// One runtime as `client.runtimes().list()` returns it.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
+// A response type: non_exhaustive, so a field a later server adds is not a
+// breaking change for code that matches on it.
+#[non_exhaustive]
 pub struct RuntimeInfo {
     /// The name to pass as `runtime` on create, such as `"firecracker"`.
     pub name: String,

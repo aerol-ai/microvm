@@ -437,6 +437,11 @@ func TestCreate_NitroMemoryShape(t *testing.T) {
 			t.Fatalf("memory %d refused: %v", mem, err)
 		}
 	}
+	// GET /v1/runtimes tells callers the floor this check enforces.
+	row, _ := models.LookupRuntime(models.RuntimeFirecrackerNitro)
+	if row.Limits == nil || checkNitroShape(row.Limits.MinMemoryMB) != nil || checkNitroShape(row.Limits.MinMemoryMB-2) == nil {
+		t.Fatalf("the runtime table's floor %+v is not the one the driver checks (%d)", row.Limits, nitroMinMemoryMiB)
+	}
 }
 
 // The VM's record carries its share, and a restarted sandboxd takes it

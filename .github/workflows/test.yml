@@ -133,6 +133,10 @@ jobs:
               # cmd/aerolvm's tests check the evidence pack lists exactly the
               # rules `aerolvm k8s verify` checks (P7).
               - 'charts/aerolvm/EVIDENCE.md'
+              # pkg/models' tests check the runtime table on the Choose a
+              # runtime page against the code's table (plan §11), so a
+              # docs-only change to that page still runs them.
+              - 'docs/src/content/docs/choose-isolation.mdx'
               # go-tests (rest) runs setup/'s alert rule and dashboard tests,
               # which compare the chart's copies of setup alerts.
               - 'setup/**'
