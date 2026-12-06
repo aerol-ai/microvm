@@ -449,7 +449,7 @@ cluster:
       maxMachineAge: 720h
 ```
 
-`allocatableMemoryMiB` is the memory one machine offers to pods, less its Nitro memory pool. The machine still counts the pool as its own memory, but the VMs need it, so the worker pod must leave it free. 8018 is for an `m7i.xlarge` with a 6 GiB pool and Karpenter's default settings: 14162 less 6144. [How big each worker is](/kubernetes/node-pools/#how-big-each-worker-is) has the figure for each machine type. `helm install` stops if it is empty.
+`allocatableMemoryMiB` is the memory one machine offers to pods, less its Nitro memory pool. The machine still counts the pool as its own memory, but the VMs need it, so the worker pod must leave it free. If the node lists the pool as hugepages (`hugepages-2Mi` or `hugepages-1Gi` in its capacity), its allocatable memory already leaves the pool out: do not take it off again. 8018 is for an `m7i.xlarge` with a 6 GiB pool and Karpenter's default settings: 14162 less 6144. [How big each worker is](/kubernetes/node-pools/#how-big-each-worker-is) has the figure for each machine type. `helm install` stops if it is empty.
 
 In cluster mode, the `worker.firecracker` settings are one for every worker pool. So with the Nitro backend on, every pool must run on Nitro machines. Put gVisor in the same pool, as above, instead of in a pool of its own. See [Helm values](/kubernetes/values/) for every setting.
 

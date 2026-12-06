@@ -823,26 +823,32 @@ func m2eLine(t *testing.T, name string) string {
 }
 
 // m2eNodeJSON is a pool machine as `kubectl get node -o json` gives it:
-// Karpenter's instance-memory label, the kubelet's pod capacity and the
-// memory it offers to pods.
-func m2eNodeJSON(memMiB, pods, alloc string) string {
+// Karpenter's instance-memory label, the kubelet's pod capacity, the
+// memory it offers to pods, and any hugepages it has (which the kubelet
+// leaves out of what it offers).
+func m2eNodeJSON(memMiB, pods, alloc string, hugepages ...string) string {
 	labels := `{}`
 	if memMiB != "" {
 		labels = `{"karpenter.k8s.aws/instance-memory": "` + memMiB + `"}`
 	}
-	return `{"metadata": {"labels": ` + labels + `}, "status": {"capacity": {"pods": "` + pods + `"}, "allocatable": {"memory": "` + alloc + `"}}}`
+	capacity := `"pods": "` + pods + `"`
+	for _, h := range hugepages {
+		capacity += `, ` + h
+	}
+	return `{"metadata": {"labels": ` + labels + `}, "status": {"capacity": {` + capacity + `}, "allocatable": {"memory": "` + alloc + `"}}}`
 }
 
 // m2eDaemonPods are the pods on a pool machine: DaemonSet pods asking for
 // the memory given (aws-node's init container asks for more than its
-// containers), and pods that are not the DaemonSets' (the probe pod, a
-// finished debug pod), which do not count.
+// containers), and pods that do not count: one that is not a DaemonSet's
+// (the probe pod), a finished debug pod, and an evicted DaemonSet pod.
 func m2eDaemonPods(mem string) string {
 	ds := `"ownerReferences": [{"kind": "DaemonSet"}]`
 	return `{"items": [
   {"metadata": {"name": "aws-node-a", ` + ds + `}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {"requests": {"cpu": "25m"}}}, {"resources": {"requests": {"memory": "64Mi"}}}], "initContainers": [{"resources": {"requests": {"memory": "100M"}}}]}},
   {"metadata": {"name": "ebs-csi-node-a", ` + ds + `}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {"requests": {"memory": "` + mem + `"}}}, {"resources": {"requests": {"memory": "40Mi"}}}]}},
   {"metadata": {"name": "kube-proxy-a", ` + ds + `}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {}}]}},
+  {"metadata": {"name": "ebs-csi-node-evicted", ` + ds + `}, "status": {"phase": "Failed", "reason": "Evicted"}, "spec": {"containers": [{"resources": {"requests": {"memory": "4Gi"}}}]}},
   {"metadata": {"name": "m2e-first-kvm"}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {"requests": {"memory": "64Mi"}}}]}},
   {"metadata": {"name": "node-debugger-a", "ownerReferences": []}, "status": {"phase": "Succeeded"}, "spec": {"containers": [{"resources": {"requests": {"memory": "8Gi"}}}]}}
 ]}`
@@ -853,33 +859,50 @@ func m2eDaemonPods(mem string) string {
 // (14389248Ki) with 118 pods; the worker pod then asked for 14049 MiB and
 // left 3 MiB for the DaemonSets. Now allocatableMemoryMiB is the smaller
 // of what the machine offers and what Karpenter plans a new one to offer
-// (13502 MiB there), less a Nitro machine's pool, and the worker pod asks
-// for that less 1 GiB: it must fit with the DaemonSets, or the run stops
-// before any install.
+// (13502 MiB there), less a Nitro machine's pool unless the kubelet
+// already left it out (hugepages), and the worker pod asks for that less
+// 1 GiB: at least a quarter of the machine, and it must fit with the
+// DaemonSets, or the run stops before any install.
 func TestM2EKSNodeRoom(t *testing.T) {
 	for _, tc := range []struct {
-		name, pool, typ, node, dsMem string
-		pass                         bool
-		machine, want, stack         string
+		name, pool, typ, node, dsMem, nitroPool string
+		pass                                    bool
+		machine, want, stack                    string
 	}{
 		{name: "m2e-1206a's m8i.xlarge", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "40Mi", pass: true,
-			machine: "4 16 13502", want: "allocatable 14052 MiB (Karpenter plans 13502; pool 0), DaemonSets 176 MiB; the worker pod asks for 12478 MiB (allocatableMemoryMiB 13502)",
+			machine: "4 16 13502", want: "allocatable 14052 MiB (Karpenter plans 13502; pool 0 off, hugepages 0 MiB), DaemonSets 176 MiB; the worker pod asks for 12478 MiB (allocatableMemoryMiB 13502)",
 			stack: "asks for 13051 MiB (allocatableMemoryMiB 14075); with the DaemonSets' 176 MiB and 14052 MiB here: fits"},
 		{name: "DaemonSets past the 1 GiB", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "1500Mi", pass: false,
-			machine: "4 16 13502", want: "worker pod 12478 MiB and DaemonSets 1636 MiB; allocatable 14052 MiB less the pool's 0",
+			machine: "4 16 13502", want: "worker pod 12478 MiB (floor 4096) and DaemonSets 1636 MiB; allocatable 14052 MiB less the pool's 0 (hugepages 0 MiB)",
 			stack: "with the DaemonSets' 1636 MiB and 14052 MiB here: does not fit"},
 		{name: "a machine offering less than Karpenter plans", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "13000Mi"), dsMem: "40Mi", pass: true,
-			machine: "4 16 13000", want: "allocatable 13000 MiB (Karpenter plans 13502; pool 0), DaemonSets 176 MiB; the worker pod asks for 11976 MiB (allocatableMemoryMiB 13000)",
+			machine: "4 16 13000", want: "allocatable 13000 MiB (Karpenter plans 13502; pool 0 off, hugepages 0 MiB), DaemonSets 176 MiB; the worker pod asks for 11976 MiB (allocatableMemoryMiB 13000)",
 			stack: "and 13000 MiB here: does not fit"},
 		{name: "a type the stack does not offer", pool: "kvm", typ: "c8i.2xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "40Mi", pass: true,
 			machine: "8 16 13502", stack: "the one-click stack does not offer c8i.2xlarge"},
-		// The 6 GiB pool stays inside the 14712 MiB an m7i.xlarge offers.
+		// 64 GiB: memoryGiB is the MiB label over 1024. An m8i.4xlarge (394
+		// pods) that offers about 58553 MiB; Karpenter plans 55931.
+		{name: "an m8i.4xlarge", pool: "kvm", typ: "m8i.4xlarge", node: m2eNodeJSON("65536", "394", "59958272Ki"), dsMem: "40Mi", pass: true,
+			machine: "16 64 55931", want: "allocatable 58553 MiB (Karpenter plans 55931; pool 0 off, hugepages 0 MiB), DaemonSets 176 MiB; the worker pod asks for 54907 MiB (allocatableMemoryMiB 55931)",
+			stack: "asks for 57201 MiB (allocatableMemoryMiB 58225); with the DaemonSets' 176 MiB and 58553 MiB here: fits"},
+		// The 6 GiB pool counted by the kernel, offered by the kubelet: it
+		// comes off the 14712 MiB an m7i.xlarge offers.
 		{name: "an m7i.xlarge with a 6 GiB Nitro pool", pool: "nitro", typ: "m7i.xlarge", node: m2eNodeJSON("16384", "58", "15065088Ki"), dsMem: "40Mi", pass: true,
-			machine: "4 16 8018", want: "allocatable 14712 MiB (Karpenter plans 14162; pool 6144), DaemonSets 176 MiB; the worker pod asks for 6994 MiB (allocatableMemoryMiB 8018)",
+			machine: "4 16 8018", want: "allocatable 14712 MiB (Karpenter plans 14162; pool 6144 off, hugepages 0 MiB), DaemonSets 176 MiB; the worker pod asks for 6994 MiB (allocatableMemoryMiB 8018)",
 			stack: "asks for 7567 MiB (allocatableMemoryMiB 8591); with the DaemonSets' 176 MiB and 8568 MiB here: fits"},
+		// The same pool as hugepages: the kubelet already left it out of the
+		// 8568 MiB it offers, so it does not come off again (which would
+		// leave a worker pod of 1400 MiB).
+		{name: "a 6 GiB Nitro pool in hugepages", pool: "nitro", typ: "m7i.xlarge", node: m2eNodeJSON("16384", "58", "8773632Ki", `"hugepages-2Mi": "6Gi"`, `"hugepages-1Gi": "0"`), dsMem: "40Mi", pass: true,
+			machine: "4 16 8568", want: "allocatable 8568 MiB (Karpenter plans 14162; pool 0 off, hugepages 6144 MiB), DaemonSets 176 MiB; the worker pod asks for 7544 MiB (allocatableMemoryMiB 8568)",
+			stack: "asks for 7567 MiB (allocatableMemoryMiB 8591); with the DaemonSets' 176 MiB and 8568 MiB here: fits"},
+		// A 12 GiB pool on 16 GiB: a worker pod of 850 MiB, under a quarter
+		// of the machine. It would fit, but hold next to nothing.
+		{name: "a Nitro pool that leaves a tiny worker", pool: "nitro", nitroPool: "12G@0", typ: "m7i.xlarge", node: m2eNodeJSON("16384", "58", "15065088Ki"), dsMem: "40Mi", pass: false,
+			machine: "4 16 1874", want: "worker pod 850 MiB (floor 4096) and DaemonSets 176 MiB; allocatable 14712 MiB less the pool's 12288 (hugepages 0 MiB)"},
 		// A pool bigger than what the machine offers leaves no worker pod.
 		{name: "a Nitro pool past what the machine offers", pool: "nitro", typ: "m7i.xlarge", node: m2eNodeJSON("16384", "58", "5000Mi"), dsMem: "40Mi", pass: false,
-			machine: "4 16 -1144", want: "worker pod -2168 MiB and DaemonSets 176 MiB; allocatable 5000 MiB less the pool's 6144",
+			machine: "4 16 -1144", want: "worker pod -2168 MiB (floor 4096) and DaemonSets 176 MiB; allocatable 5000 MiB less the pool's 6144 (hugepages 0 MiB)",
 			stack: "and -1144 MiB here: does not fit"},
 		{name: "no instance-memory label", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("", "118", "14389248Ki"), dsMem: "40Mi", pass: false,
 			want: `machine ip-10-0-0-9: memory "", pods "118", allocatable 14052 MiB`},
@@ -891,7 +914,11 @@ func TestM2EKSNodeRoom(t *testing.T) {
 			nodeF, podsF := filepath.Join(sd, "node.json"), filepath.Join(sd, "pods.json")
 			mustWrite(t, nodeF, tc.node)
 			mustWrite(t, podsF, m2eDaemonPods(tc.dsMem))
-			pre := "sd=" + sd + "\ndry=0\nkvm_type=" + tc.typ + "\nnitro_type=" + tc.typ + "\nnitro_pool=6G@0\nREPO=" + repoRoot(t) + "\n" +
+			pool := tc.nitroPool
+			if pool == "" {
+				pool = "6G@0"
+			}
+			pre := "sd=" + sd + "\ndry=0\nkvm_type=" + tc.typ + "\nnitro_type=" + tc.typ + "\nnitro_pool=" + pool + "\nREPO=" + repoRoot(t) + "\n" +
 				`say() { echo "SAY $*"; }
 result() { echo "RESULT $*"; }
 kr() { case "$*" in "get node ip-10-0-0-9 -o json") cat ` + nodeF + ` ;; "get pods -A --field-selector spec.nodeName=ip-10-0-0-9 -o json") cat ` + podsF + ` ;; *) echo "kr $*" >&2; return 1 ;; esac; }`

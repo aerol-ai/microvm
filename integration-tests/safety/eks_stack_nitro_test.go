@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -285,5 +287,45 @@ func TestEKSStackNitroSettings(t *testing.T) {
 		if gib := (mib + 1023) / 1024; gib*4 > mem*3 {
 			t.Errorf("%s: a %d GiB pool is past three quarters of %d GiB; the node script would refuse it", name, gib, mem)
 		}
+	}
+}
+
+// TestEKSStackOldCRDGetsNoAllocatable: a release whose AerolCluster CRD has
+// no allocatableMemoryMiB (0.7.7, the template's default today) gets values
+// without it: a server-side apply (Helm 4, kubectl apply --server-side)
+// refuses a field the CRD does not have. NitroSandboxes needs the field
+// (the Nitro pool must come off the worker), so such a release stops it
+// before any Nitro machine is bought.
+func TestEKSStackOldCRDGetsNoAllocatable(t *testing.T) {
+	script := eksInstallerScript(t, eksStack(t))
+	crd := readRepoFile(t, "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml")
+	old := regexp.MustCompile(`(?s)\n {24}allocatableMemoryMiB:\n.*?\n {24}cpu:\n`).ReplaceAllString(crd, "\n                        cpu:\n")
+	if old == crd || strings.Contains(old, "allocatableMemoryMiB") {
+		t.Fatal("could not take allocatableMemoryMiB out of the CRD")
+	}
+	oldPath := filepath.Join(t.TempDir(), "old-crds.yaml")
+	if err := os.WriteFile(oldPath, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := runEKSInstaller(t, script, eksInstallerEnv(), eksChartValues(t), map[string]string{"STUB_CHART_CRDS": oldPath})
+	if status, reason, _ := eksRunAnswer(run); run.err != nil || status != "SUCCESS" {
+		t.Fatalf("the installer answered %s (%s), err %v\n%s", status, reason, run.err, run.output)
+	}
+	if !strings.Contains(run.log, "helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7") {
+		t.Errorf("the release's CRDs were not read:\n%s", run.log)
+	}
+	pools, _ := digAny(eksHelmValues(t, run.log, "/tmp/values.yaml"), "cluster", "workerPools").([]any)
+	if len(pools) != 1 || fmt.Sprint(digAny(pools[0], "machine")) != "map[cpu:4 memoryGiB:16]" {
+		t.Errorf("an old release's worker pools are %v, want the machine with no allocatableMemoryMiB", pools)
+	}
+
+	nitro := map[string]string{"NITRO_SANDBOXES": "Enabled", "STUB_CHART_CRDS": oldPath}
+	run = runEKSInstaller(t, script, eksInstallerEnv(), eksChartValues(t), nitro)
+	status, reason, _ := eksRunAnswer(run)
+	if run.err == nil || status != "FAILED" || !strings.Contains(reason, "checking that AerolVM 0.7.7 has Nitro worker pools (NitroSandboxes needs a newer release)") {
+		t.Fatalf("the installer answered %s (%s), err %v", status, reason, run.err)
+	}
+	if strings.Contains(run.log, "EC2NodeClass") {
+		t.Errorf("a Nitro NodePool was applied for a release without the field:\n%s", run.log)
 	}
 }

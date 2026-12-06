@@ -26,14 +26,17 @@ less the kubelet's reserve on the EKS AL2023 image (11 MiB per pod plus
 255 MiB, and 100 MiB for evictions), with the pods from nodeadm's
 `instance-info.jsonl`. The worker pod asks for that less 1 GiB, which is
 left for the DaemonSets. On Nitro machines the installer takes the memory
-pool off too: the machine still counts the pool as its own memory.
+pool off too: the kernel still counts it, and the kubelet offers it to pods
+unless it is hugepages; either way the pods can have about the 4% plan less
+the pool.
 `TestEKSStackWorkerAllocatable` checks every figure against that rule
 and against the docs' table (`kubernetes/node-pools.mdx`).
-A release whose CRD has no `allocatableMemoryMiB` (0.7.7 and older) gets
-it too: helm sends the field without strict field validation, so the API
-server drops it with a warning, and that operator sizes the worker pod the
-old way, which fits an m7i. The Nitro and nested options already need a
-newer release.
+The installer passes the field only when `helm show crds` for the chosen
+release lists it (from 0.7.8): a server-side apply (Helm 4, `kubectl apply
+--server-side`) refuses a field the CRD does not have. Without it (0.7.7 and
+older), the operator sizes the worker pod the old way, which fits an m7i.
+The Nitro and nested options need the field, so such a release stops them
+before any machine is bought.
 
 Live run m2e-1206a found the old sizing (92% of the machine less 1 GiB)
 too big for an m8i.xlarge: it offered 14052 MiB, and the worker pod asked

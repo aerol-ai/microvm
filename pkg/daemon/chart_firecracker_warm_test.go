@@ -204,9 +204,10 @@ func nestedVirtStackValues(t *testing.T) (base, nested string) {
 	script := spec.Phases.Build.Commands[0]
 	vars := strings.NewReplacer("${z1}", "us-east-1a", "${z2}", "us-east-1b", "${z3}", "us-east-1c",
 		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6",
-		// An m7i.xlarge stack (WorkerMachine: AllocMiB, NestedAllocMiB; the
-		// Nitro pool is AllocMiB less the 6 GiB pool).
-		"${WORKER_ALLOC_MIB}", "14735", "${NESTED_ALLOC_MIB}", "14075", "${nitro_alloc}", "8591")
+		// An m7i.xlarge stack with a release whose CRD has the field
+		// (WorkerMachine: AllocMiB, NestedAllocMiB; the Nitro pool is AllocMiB
+		// less the 6 GiB pool).
+		"${gv_alloc}", ", allocatableMemoryMiB: 14735", "${NESTED_ALLOC_MIB}", "14075", "${nitro_alloc}", "8591")
 	b := regexp.MustCompile(`(?s)cat > /tmp/values\.yaml <<EOF\n(.*?\n)EOF\n`).FindStringSubmatch(script)
 	n := regexp.MustCompile(`(?s)\nnested_values\(\) \{\n  cat <<EOF\n(.*?\n)EOF\n\}\n`).FindStringSubmatch(script)
 	if b == nil || n == nil {

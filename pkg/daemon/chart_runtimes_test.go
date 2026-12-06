@@ -256,6 +256,16 @@ func TestChartPoolAllocatableMemory(t *testing.T) {
 				t.Errorf("%s %s: render = %v, want %q", how, mib, err, want)
 			}
 		}
+		// GiB where MiB belongs: under the CRD's minimum, said plainly.
+		if _, err := renderChart(helm, alloc(how, "14")...); err == nil || !strings.Contains(err.Error(), "cluster.workerPools general: machine.allocatableMemoryMiB (14) is under 1025; give MiB, not GiB") {
+			t.Errorf("%s 14: render = %v", how, err)
+		}
+		if _, err := renderChart(helm, alloc(how, "1024")...); err == nil || !strings.Contains(err.Error(), "machine.allocatableMemoryMiB (1024) is under 1025") {
+			t.Errorf("%s 1024: render = %v", how, err)
+		}
+		if _, err := renderChart(helm, alloc(how, "1025")...); err != nil {
+			t.Errorf("%s 1025: %v", how, err)
+		}
 	}
 	// A Nitro pool must say it: the memory pool stays inside what the
 	// machine counts, and only the pool's owner knows its size. A KVM pool

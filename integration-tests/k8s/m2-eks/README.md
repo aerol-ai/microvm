@@ -58,7 +58,7 @@ says why.
 |---|---|---|
 | `kvm-node-setup` | Karpenter makes an m8i machine with nested virtualization, tagged with the run; it has `/dev/kvm` and the `vmx` flag, and no Nitro device | must |
 | `nitro-node-setup` | Karpenter makes an m7i machine with Nitro Enclaves; after its one reboot it has `/dev/nitro_enclaves` and `nitro_enclaves.mempool=6G@0` on its kernel line | must |
-| `kvm-node-room`, `nitro-node-room` | the worker pod the chart will ask for (the pool's first machine's allocatable memory, or Karpenter's plan if lower, less the Nitro pool and 1 GiB) and the DaemonSets fit what that machine offers; if not, the run stops at the nodes step, before any install | must |
+| `kvm-node-room`, `nitro-node-room` | the worker pod the chart will ask for (the pool's first machine's allocatable memory, or Karpenter's plan if lower, less the Nitro pool unless it is in hugepages, and 1 GiB) is at least a quarter of the machine, and with the DaemonSets fits what that machine offers; if not, the run stops at the nodes step, before any install | must |
 | `kvm-node-room-stack`, `nitro-node-room-stack` | `INFO`: would the one-click stack's worker pod for that type fit on that machine? | should |
 | (core step `nitro-nodes`) | the Nitro pool is made only once no KVM machine is left | must |
 | - | the one-click stack's `NestedVirtSandboxes` and `NitroSandboxes` options end to end (CloudFormation) | later: needs a published release with the chart; the kit applies the same NodeClass shapes from the commit |
@@ -263,10 +263,14 @@ Settings (each is checked before anything runs):
   from the pool's first machine at the nodes step: the smaller of what
   that machine offers and what Karpenter plans a new one to offer (it buys
   the other two by its plan), less the Nitro memory pool on a Nitro
-  machine. The pool stays inside the memory the kubelet counts (spike
-  SP-B: with a 6 GiB pool an m7i.xlarge still counted 15705 MiB), so it
-  must come off. `*-node-room` checks that the worker pod and the
-  DaemonSets fit what the machine offers, before any install, and
+  machine. The kernel still counts the pool (spike SP-B: with a 6 GiB pool
+  an m7i.xlarge still counted 15705 MiB), and the kubelet offers it to
+  pods unless it is hugepages, so it comes off, except when the node's
+  hugepages capacity already holds it. Which of the two it is has not been
+  recorded yet: the node evidence now has MemTotal, HugePages_Total and
+  CmaTotal. `*-node-room` checks that the worker pod is at least a
+  quarter of the machine and that it and the DaemonSets fit what the
+  machine offers, before any install, and
   `*-node-room-stack` (`INFO`) says whether the one-click stack's figure
   for that type (`packaging/eks/aerolvm-eks.yaml`, `WorkerMachine`) would
   fit there too.

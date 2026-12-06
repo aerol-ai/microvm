@@ -37,6 +37,8 @@ func nestedStackEnv(t *testing.T, workerType string) map[string]string {
 		"CLUSTER_NAME": "aerolvm", "NODE_ROLE": "aerolvm-NodeRole-1", "CLUSTER_SECURITY_GROUP": "sg-0123456789abcdef0",
 		"WORKER_INSTANCE_TYPE": workerType, "WORKER_CPU": col("Cpu"), "WORKER_MEMORY_GIB": col("MemoryGiB"),
 		"WORKER_ALLOC_MIB": col("AllocMiB"), "NESTED_ALLOC_MIB": col("NestedAllocMiB"),
+		// What the installer sets when the release's CRD has the field.
+		"gv_alloc":        ", allocatableMemoryMiB: " + col("AllocMiB"),
 		"WORKER_DISK_GIB": "100", "MAX_WORKERS": "6", "AEROLVM_VERSION": "0.7.8", "ZONES": "us-east-1a,us-east-1b,us-east-1c",
 	}
 }
@@ -358,12 +360,15 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 		name, setting, chart string
 		ok                   bool
 		args, probe          string
-		applied              bool
+		applied, noAlloc     bool
 	}{
-		{"off", "Disabled", chartValues, true, "", "gvisor", false},
-		{"unset by an Install made before the option", "", chartValues, true, "", "gvisor", false},
-		{"on", "Enabled", chartValues, true, "-f WORK/values-nested.yaml", "gvisor,firecracker", true},
-		{"on, with a release before it", "Enabled", old, false, "", "", false},
+		{"off", "Disabled", chartValues, true, "", "gvisor", false, false},
+		{"unset by an Install made before the option", "", chartValues, true, "", "gvisor", false, false},
+		{"on", "Enabled", chartValues, true, "-f WORK/values-nested.yaml", "gvisor,firecracker", true, false},
+		{"on, with a release before it", "Enabled", old, false, "", "", false, false},
+		// A release with the warm pool but whose CRD has no allocatableMemoryMiB:
+		// its workers would be sized the old way, too big for an m8i.
+		{"on, with a release whose CRD has no allocatableMemoryMiB", "Enabled", chartValues, false, "", "", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -390,6 +395,9 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 			env["CALLS"], env["CHART"], env["WORK"] = calls, chartPath, work
 			if tc.setting != "" {
 				env["NESTED_VIRT_SANDBOXES"] = tc.setting
+			}
+			if tc.noAlloc {
+				env["gv_alloc"] = ""
 			}
 			body := strings.ReplaceAll(funcs, "/tmp", work) + "\nSTEP=start\ntrap 'echo \"STEP=$STEP\"' EXIT\nrun() {\n" +
 				strings.ReplaceAll(step, "/tmp", work) + "\n  echo \"ARGS=${nested_args[*]-}\"\n  echo \"PROBE=$probe_runtimes\"\n}\nrun"

@@ -1340,6 +1340,16 @@ Resources:
                       STEP="checking the options (NitroSandboxes and NestedVirtSandboxes cannot both be Enabled; turn one off)"
                       exit 1
                     fi
+                    # The worker pod's size (WorkerMachine AllocMiB) goes to the chart as
+                    # allocatableMemoryMiB only if the release's CRD has the field (from
+                    # 0.7.8). Helm 3 lets the API server drop a field it does not know, but a
+                    # server-side apply (Helm 4, kubectl apply --server-side) refuses it.
+                    STEP="reading the CRDs of AerolVM ${AEROLVM_VERSION}"
+                    helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-crds.yaml
+                    gv_alloc=""
+                    if grep -q 'allocatableMemoryMiB:' /tmp/chart-crds.yaml; then
+                      gv_alloc=", allocatableMemoryMiB: ${WORKER_ALLOC_MIB}"
+                    fi
                     if [ "$NITRO_SANDBOXES" = Enabled ]; then
                       # Before any Nitro machine is bought: a release whose chart has no
                       # Nitro worker pools would start KVM workers there, and each would
@@ -1348,9 +1358,14 @@ Resources:
                       [[ "$NITRO_MEMPOOL" =~ ^[0-9]+G@0$ ]]
                       helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values.yaml
                       grep -Eq '^ +nitroMode:' /tmp/chart-values.yaml
-                      # The pool stays inside the memory the kubelet counts (spike SP-B: with
-                      # a 6 GiB pool an m7i.xlarge still counted 15705 MiB), so the
-                      # worker pod is sized from the machine's allocatable less the pool.
+                      [ -n "${gv_alloc:-}" ]
+                      # The kernel still counts the pool (spike SP-B: with a 6 GiB pool an
+                      # m7i.xlarge still counted 15705 MiB). Unless the pool is hugepages,
+                      # the kubelet offers it to pods too; if it is, the kubelet leaves it
+                      # out. Either way the pods can have the machine's memory less the
+                      # kubelet's reserve and the pool (8568 MiB on an m7i.xlarge, 23 MiB
+                      # under this figure, which the 1 GiB for DaemonSets covers), so the
+                      # pool comes off here.
                       nitro_alloc=$(( WORKER_ALLOC_MIB - ${NITRO_MEMPOOL%%G@*} * 1024 ))
                       STEP="adding the Nitro worker NodePool"
                       nitro_workers | kubectl apply -f -
@@ -1429,7 +1444,7 @@ Resources:
                         runtimes: [gvisor]
                         nodeSelector: { aerolvm.io/pool: gvisor-general }
                         tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}, allocatableMemoryMiB: ${WORKER_ALLOC_MIB} }
+                        machine: { cpu: ${WORKER_CPU}, memoryGiB: ${WORKER_MEMORY_GIB}${gv_alloc} }
                         minWorkers: 3
                         maxWorkers: ${MAX_WORKERS}
                         headroomPercent: 15
@@ -1475,6 +1490,7 @@ Resources:
                       STEP="checking that AerolVM ${AEROLVM_VERSION} has Firecracker with nested virtualization (NestedVirtSandboxes needs a newer release)"
                       helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version "$AEROLVM_VERSION" >/tmp/chart-values-nested.yaml
                       grep -Eq '^    warmPool:' /tmp/chart-values-nested.yaml
+                      [ -n "${gv_alloc:-}" ]
                       STEP="adding the nested-virtualization worker NodePool"
                       nested_workers | kubectl apply -f -
                       nested_values >/tmp/values-nested.yaml

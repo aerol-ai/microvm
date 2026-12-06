@@ -447,14 +447,16 @@ daemonset_mib() {
 # <memoryGiB> <allocatableMemoryMiB>" for the chart. allocatableMemoryMiB is
 # the smaller of what the machine offers and what Karpenter plans a new one
 # to offer (it buys the other workers' machines by its plan), less a Nitro
-# machine's memory pool: the pool stays inside the memory the kubelet
-# counts (spike SP-B). The worker pod asks for that less 1 GiB. With the
-# DaemonSets' requests it must fit what the machine offers; if not, the run
-# stops here, before the chart, early and cheap.
+# machine's memory pool when the machine still offers it to pods: the
+# kernel counts the pool (spike SP-B), and the kubelet leaves it out only
+# when it is hugepages (the node's hugepages-* capacity holds it). The
+# worker pod asks for that less 1 GiB. It must be at least a quarter of
+# the machine, and fit what the machine offers with the DaemonSets'
+# requests; if not, the run stops here, before the chart, early and cheap.
 pool_room() {
-  local p="$1" m="$2" cpu mem pods have ds pool=0 plan alloc need stack node
+  local p="$1" m="$2" cpu mem pods have ds hp=0 poolsize=0 pool=0 plan alloc need floor stack node
   cpu="$(cpus_of "$(pool_type "$p")")"
-  [[ "$p" == nitro ]] && pool=$(( ${nitro_pool%%G@*} * 1024 ))
+  [[ "$p" == nitro ]] && poolsize=$(( ${nitro_pool%%G@*} * 1024 ))
   if [[ "$dry" == 1 ]]; then
     # No machine: an m machine (4 GiB a vCPU), the kubelet's default of 110
     # pods, offering what Karpenter plans.
@@ -476,10 +478,15 @@ pool_room() {
       result FAIL "$p-node-room" "machine $m: the DaemonSets' memory requests unread"
       return 1
     fi
+    local q
+    for q in $(jq -r '.status.capacity // {} | to_entries[] | select(.key | startswith("hugepages-")) | .value' <<<"$node"); do
+      hp=$(( hp + $(mib_of "$q") ))
+    done
   fi
+  (( hp >= poolsize )) || pool=$poolsize
   plan="$(karpenter_plan_mib "$mem" "$pods")"
   alloc=$(( (have < plan ? have : plan) - pool ))
-  need=$(( alloc - 1024 ))
+  need=$(( alloc - 1024 )); floor=$(( mem / 4 ))
   echo "$cpu $(( mem / 1024 )) $alloc" > "$sd/machine-$p"
   [[ "$dry" != 1 ]] || return 0
   # Evidence for the one-click stack, which gives the chart a fixed figure
@@ -490,12 +497,12 @@ pool_room() {
   else
     result INFO "$p-node-room-stack" "the one-click stack does not offer $(pool_type "$p")"
   fi
-  if (( need <= 0 || need + ds > have - pool )); then
-    say "$p-nodes: the worker pod asks for $need MiB and the DaemonSets $ds MiB; machine $m offers $have MiB, less the pool's $pool"
-    result FAIL "$p-node-room" "worker pod $need MiB and DaemonSets $ds MiB; allocatable $have MiB less the pool's $pool"
+  if (( need < floor || need + ds > have - pool )); then
+    say "$p-nodes: the worker pod asks for $need MiB (at least $floor, a quarter of the machine) and the DaemonSets $ds MiB; machine $m offers $have MiB, less $pool MiB of the pool (hugepages $hp MiB)"
+    result FAIL "$p-node-room" "worker pod $need MiB (floor $floor) and DaemonSets $ds MiB; allocatable $have MiB less the pool's $pool (hugepages $hp MiB)"
     return 1
   fi
-  result PASS "$p-node-room" "allocatable $have MiB (Karpenter plans $plan; pool $pool), DaemonSets $ds MiB; the worker pod asks for $need MiB (allocatableMemoryMiB $alloc)"
+  result PASS "$p-node-room" "allocatable $have MiB (Karpenter plans $plan; pool $pool off, hugepages $hp MiB), DaemonSets $ds MiB; the worker pod asks for $need MiB (allocatableMemoryMiB $alloc)"
 }
 # pool_machine_ready <label>: a Ready node of the pool whose EC2 instance
 # carries aerol:run=<name> (the teardown Lambda, reap.sh and the leak check
@@ -559,21 +566,21 @@ YAML
   m="dry-machine-1"
   [[ "$dry" == 1 ]] || m="$(kr get nodes -l "aerolvm.io/pool=$label" -o jsonpath='{.items[0].metadata.name}')"
   if [[ "$p" == kvm ]]; then
-    chk="$(node_sh "$m" 'echo "KVM=$(test -c /dev/kvm && echo yes || echo no) VMX=$(grep -c -w vmx /proc/cpuinfo) NE=$(test -e /dev/nitro_enclaves && echo yes || echo no) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ")"')"
+    chk="$(node_sh "$m" 'echo "KVM=$(test -c /dev/kvm && echo yes || echo no) VMX=$(grep -c -w vmx /proc/cpuinfo) NE=$(test -e /dev/nitro_enclaves && echo yes || echo no) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ") HUGEPAGES=$(sed -n "s/^HugePages_Total: *//p" /proc/meminfo)x$(sed -n "s/^Hugepagesize: *//p" /proc/meminfo | tr -d " ") CMA=$(sed -n "s/^CmaTotal: *//p" /proc/meminfo | tr -d " ")"')"
     echo "$chk" | ev "$sd/evidence/kvm-nodes.txt"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *KVM=yes* && "$chk" == *NE=no* && "$chk" != *VMX=0* ]]; then
       result PASS kvm-node-setup "$type with nested virtualization: $chk"
     else say "kvm-nodes: the machine has no /dev/kvm: $chk"; result FAIL kvm-node-setup "$chk"; return 1; fi
   else
-    chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ")"')"
+    chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ") HUGEPAGES=$(sed -n "s/^HugePages_Total: *//p" /proc/meminfo)x$(sed -n "s/^Hugepagesize: *//p" /proc/meminfo | tr -d " ") CMA=$(sed -n "s/^CmaTotal: *//p" /proc/meminfo | tr -d " ")"')"
     echo "$chk" | ev "$sd/evidence/nitro-nodes.txt"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *NE=yes* && "$chk" == *"POOL=nitro_enclaves.mempool=$nitro_pool"* ]]; then
       result PASS nitro-node-setup "$type with Nitro Enclaves and the pool: $chk"
     else say "nitro-nodes: the machine has no Nitro device or pool: $chk"; result FAIL nitro-node-setup "$chk"; return 1; fi
   fi
   # Room for the worker pod before the chart asks for it (pool_room). The
-  # machine's MemTotal goes with the checks above: on a Nitro machine it
-  # shows whether the pool stays inside the memory the kubelet counts.
+  # machine's MemTotal, HugePages_Total (count x size) and CmaTotal go with
+  # the checks above: on a Nitro machine they show where the pool is.
   pool_room "$p" "$m" || return 1
   say "$p-nodes: EC2NodeClass and NodePool m2e-$p ($type, at most $nworkers machines); a tagged machine Ready"
 }

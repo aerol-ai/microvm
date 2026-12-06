@@ -16,12 +16,17 @@ is most likely the Ki kubectl shows. The operator refuses it too. */}}
 {{- if gt $alloc $total }}
 {{- fail (printf "cluster.workerPools %s: machine.allocatableMemoryMiB (%d) is more than memoryGiB (%d MiB); give MiB, a node's allocatable Ki divided by 1024" .name $alloc $total) }}
 {{- end }}
-{{- /* A Nitro machine's memory pool stays inside the memory the kubelet
-counts (spike SP-B: an m7i.xlarge with a 6 GiB pool still reported
-MemTotal 15705 MiB), so a worker pod sized from the machine alone would
-take memory the VMs need. Only the pool's owner knows its size. */}}
+{{- /* A figure under the CRD's 1025 is most likely GiB. */}}
+{{- if and $alloc (lt $alloc 1025) }}
+{{- fail (printf "cluster.workerPools %s: machine.allocatableMemoryMiB (%d) is under 1025; give MiB, not GiB (a node's allocatable Ki divided by 1024)" .name $alloc) }}
+{{- end }}
+{{- /* The kernel still counts a Nitro machine's memory pool (spike SP-B:
+an m7i.xlarge with a 6 GiB pool still reported MemTotal 15705 MiB), and
+unless the pool is hugepages the kubelet offers it to pods, so a worker
+pod sized from the machine alone would take memory the VMs need. Only the
+pool's owner knows its size. */}}
 {{- if and (eq $offers.firecracker "nitro") (not $alloc) }}
-{{- fail (printf "cluster.workerPools %s: Firecracker on Nitro needs machine.allocatableMemoryMiB, the machine's allocatable memory in MiB less its Nitro memory pool, such as 8018 for an m7i.xlarge with a 6 GiB pool (docs: kubernetes/node-pools)" .name) }}
+{{- fail (printf "cluster.workerPools %s: Firecracker on Nitro needs machine.allocatableMemoryMiB, the machine's allocatable memory in MiB less its Nitro memory pool (unless the node lists the pool as hugepages), such as 8018 for an m7i.xlarge with a 6 GiB pool (docs: kubernetes/node-pools)" .name) }}
 {{- end }}
 {{- end }}
 {{- $name := include "aerolvm.name" . }}

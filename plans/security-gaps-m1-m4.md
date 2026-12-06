@@ -1314,11 +1314,14 @@ when to pick (a) or (b).
   and the worker pod, then 92% of the machine less 1 GiB, asked for 14049.
   The operator now sizes it from `machine.allocatableMemoryMiB` less 1 GiB,
   or, empty, from an estimate that fits every EKS m, c and r machine on
-  stock Karpenter (13502 MiB on 4 CPUs and 16 GiB). A Nitro memory pool
-  stays inside the memory the kubelet counts (spike SP-B: still 15705 MiB
-  with a 6 GiB pool), so a Nitro pool must give the figure less the pool.
-  The one-click stack passes a figure per type; the kit reads it from each
-  pool's first machine (`*-node-room`, `*-node-room-stack`).
+  stock Karpenter (13443 MiB on 4 CPUs and 16 GiB). The kernel still
+  counts a Nitro memory pool (spike SP-B: still 15705 MiB with a 6 GiB
+  pool), and the kubelet offers it to pods unless it is hugepages, so a
+  Nitro pool must give the figure less the pool (not again for hugepages;
+  which of the two it is was not recorded yet). The one-click stack passes a
+  figure per type; the kit reads it from each pool's first machine
+  (`*-node-room`, `*-node-room-stack`) and records MemTotal, HugePages and
+  CmaTotal.
 
 ---
 
