@@ -506,16 +506,16 @@ The hardware hides a confidential VM's memory from the machine it runs on. But s
 
 | Feature | Why it is refused |
 |---|---|
-| `env` | The values would go from the machine into the guest in the clear. |
+| `env` | The values would go from the machine into the guest in the clear. Pass a [sealed env](/confidential-sandboxes/#sealed-env) instead, on a worker with KMS and an env key: the SDK seals it to your KMS env key, and only the guest opens it. |
 | Cloud identity, on a worker without KMS | The machine would write the sandbox's token into it. With [KMS](/confidential-sandboxes/) it is taken, and needed: the token arrives sealed to a key only the guest holds. |
 | TLS inspection | The egress gateway on the machine would decrypt the sandbox's traffic. |
 | Credential injection | The gateway would hold the secret and add it to the sandbox's requests. |
 | Stop, pause, start and resume, on a worker without KMS | The disk's key lives only in the running guest, so a stopped disk could never be opened again. With KMS they work, except pause: its callers expect the memory back, and a confidential VM's memory cannot be saved. |
 | `stop_if_idle_for`, `stop_at_age`, `serverless`, `restart_on_failure`, on a worker without KMS | Each stops or starts the sandbox. They are refused at create and in a later lifecycle update, including the Daytona auto-stop and the E2B pause-on-timeout timers. Destroy timers work as usual, and the server's default idle stop never stops such a sandbox. With KMS they all work. |
 
-A confidential sandbox also does not move to another node when its node is taken out of service: its disk stays on its node. Delete it, or let its destroy timers end it.
+Without KMS, a confidential sandbox also does not move to another node when its node is taken out of service: its disk stays on its node. Delete it, or let its destroy timers end it. With KMS, it [moves with its disk only](/confidential-sandboxes/#moves).
 
-The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. `env`, TLS inspection and credential injection stay refused on every worker. With KMS, the cloud identity is how a sandbox gets its secrets: its programs assume your role and read what they need from your cloud.
+The refusal comes before anything starts, so a refused create leaves nothing behind, and the error never repeats a secret's value. A sandbox created without these features works as before; to end one, delete it. Registry credentials are still used on the machine, because the machine pulls the image. Plain `env`, TLS inspection and credential injection stay refused on every worker. With KMS, a sandbox gets its secrets two ways: its programs assume your role and read what they need from your cloud, and, on a worker with an env key, it can get a sealed env.
 
 Some data still passes through the machine in the clear, because the host's agent channel carries it. The `open` profile (the default on a worker without KMS) allows it, and the [`sealed` profile](/confidential-sandboxes/#the-sealed-profile) refuses all of it but `container_command`:
 

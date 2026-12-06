@@ -150,6 +150,152 @@ aerolvm create --name build-box --image python:3.12 --allow-host pypi.org --allo
 
 Everything else is refused. An entry can be a site name, a `*.` wildcard, `host:port`, or a range of IP addresses such as `10.0.0.0/8`. To turn the internet off completely, use `--block-network` instead. To change the list later, use an SDK. [Allow only some websites](/network-access/#allow-only-some-websites) has the details.
 
+## Make a confidential sandbox
+
+```bash
+read -rs DB_PASSWORD && export DB_PASSWORD   # type the value: it is not shown or kept in history
+aerolvm create --name vault --image registry.example.com/payments/api@sha256:<64 hex digits> \
+  --confidential=sealed --sealed-env DB_PASSWORD --env-key-file env-key.txt
+```
+
+This makes a [confidential sandbox](/confidential-sandboxes/): a `firecracker-nitro` VM whose memory the server cannot read. Its image must be named by its digest. `--sealed-env` gives its program a secret as an environment variable. The CLI seals the value on your machine, so it never reaches the server: only the sandbox can open it. See [Sealed env](/confidential-sandboxes/#sealed-env).
+
+| Flag | What it does |
+|---|---|
+| `--confidential` | Make a confidential sandbox, with the profile of the node it lands on. |
+| `--confidential=sealed` | The server also cannot run commands or read files in it, so `exec`, `cp`, `ls` and `shell` do not work on it. A sealed env needs this profile, or a bare `--confidential`. |
+| `--confidential=open` | `exec` and files work. `--sealed-env` is refused. |
+| `--sealed-env K` | Seal the variable `K`, with the value it has in your shell, like `docker run -e K`. Repeat the flag for more variables. |
+| `--sealed-env K=V` | Seal `K` with the value `V`. |
+| `--env-key-file F` | A file with your env key's public key: the text `aws kms get-public-key --query PublicKey --output text` prints, or PEM, or DER. Your operator gives you this file. |
+
+- **Prefer `--sealed-env K` to `K=V`.** A value typed on the command line stays in your shell history, and other users of the machine can see it in the process list while the command runs. With `K`, the value never appears in the command.
+- **Write the profile with `=`.** `--confidential sealed`, with a space, is refused, because a bare `--confidential` is already a whole flag.
+- **Instead of `--env-key-file`,** you can set `AEROLVM_ENV_KEY_FILE` to the file's path. The CLI reads the file only when it seals an env.
+
+The CLI refuses these before it sends anything, and its messages never show a value:
+
+- `--env` with `--confidential`: plain env would reach the server in the clear. Use `--sealed-env`.
+- `--sealed-env` without `--confidential`.
+- `--sealed-env` with no env key file.
+- `--sealed-env K` when `K` is empty or not set in your shell.
+
+**If the name already exists,** `create` returns that sandbox. It looks the name up before it seals, so it does not seal or send your env, and the sandbox keeps the env it was made with. The CLI says so on stderr, in both normal and `--json` output:
+
+```text
+aerolvm: warning: --sealed-env was not applied: sandbox vault already existed and keeps the env it was made with (destroy it and create it again to change its env)
+```
+
+With `--json`, the output also has `"sealed_env_applied": false`. An existing sandbox that is not confidential, runs the other profile, or has no sealed env is refused with `conflict` instead, so you never get an ordinary sandbox back when you asked for a confidential one.
+
+<Aside type="caution" title="--sealed-env needs an SDK for now">
+The CLI sends no AWS role. Only a node that keeps disk keys in your KMS key opens a sealed env, and such a node needs an AWS role on every confidential create. So today a create with `--sealed-env` is refused with `409 confidential_refused` (`the create needs identity with aws_role_arn`). Use an SDK for a sealed env until the CLI can set a role. A bare `--confidential` with no env works on a node without KMS.
+</Aside>
+
+### Same thing from the SDK
+
+The SDKs seal the env the same way, and can also set the AWS role:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { readFileSync } from "node:fs";
+
+    const sandbox = await client.create({
+      name: "vault",
+      image: "registry.example.com/payments/api@sha256:<64 hex digits>",
+      identity: { roleTag: "confidential", awsRoleArn: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential" },
+      confidential: {
+        profile: "sealed",
+        env: { DB_PASSWORD: process.env.DB_PASSWORD! },
+        envKey: readFileSync("env-key.txt", "utf8"),
+      },
+    });
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    import os
+
+    with open("env-key.txt") as f:
+        env_key = f.read()
+
+    sandbox = client.create(
+        name="vault",
+        image="registry.example.com/payments/api@sha256:<64 hex digits>",
+        identity={"roleTag": "confidential", "awsRoleArn": "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"},
+        confidential={"profile": "sealed", "env": {"DB_PASSWORD": os.environ["DB_PASSWORD"]}, "env_key": env_key},
+    )
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    envKey, err := os.ReadFile("env-key.txt")
+    if err != nil {
+        log.Fatal(err)
+    }
+    opts := sdktypes.CreateSandboxOptions{
+        Name:         "vault",
+        Image:        "registry.example.com/payments/api@sha256:<64 hex digits>",
+        Identity:     &sdktypes.IdentityOptions{RoleTag: "confidential", AWSRoleARN: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"},
+        Confidential: &sdktypes.ConfidentialOptions{Profile: "sealed"},
+    }
+    if err := client.SealEnv(ctx, &opts, envKey, map[string]string{"DB_PASSWORD": os.Getenv("DB_PASSWORD")}); err != nil {
+        log.Fatal(err)
+    }
+    sandbox, err := client.Create(ctx, opts)
+    if err != nil {
+        log.Fatal(err)
+    }
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use std::collections::HashMap;
+    use aerolvm_sdk::{ConfidentialOptions, CreateOptions, IdentityOptions};
+
+    let sandbox = client.create(CreateOptions {
+        name: Some("vault".into()),
+        image: "registry.example.com/payments/api@sha256:<64 hex digits>".into(),
+        identity: Some(IdentityOptions {
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential".into(),
+            ..Default::default()
+        }),
+        confidential: Some(ConfidentialOptions {
+            profile: Some("sealed".into()),
+            env: Some(HashMap::from([("DB_PASSWORD".to_string(), std::env::var("DB_PASSWORD")?)])),
+            env_key: Some(std::fs::read("env-key.txt")?),
+        }),
+        ..Default::default()
+    })?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    import java.nio.file.Files;
+    import java.nio.file.Path;
+    import java.util.Map;
+    import ai.aerol.microvm.model.ConfidentialOptions;
+    import ai.aerol.microvm.model.IdentityOptions;
+
+    CreateOptions options = new CreateOptions()
+        .setImage("registry.example.com/payments/api@sha256:<64 hex digits>")
+        .setIdentity(new IdentityOptions()
+            .setRoleTag("confidential")
+            .setAwsRoleArn("arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"))
+        .setConfidential(new ConfidentialOptions()
+            .setProfile("sealed")
+            .setEnv(Map.of("DB_PASSWORD", System.getenv("DB_PASSWORD")))
+            .setEnvKey(Files.readString(Path.of("env-key.txt"))));
+    options.name = "vault"; // name is a public field; there is no setter
+    Sandbox sandbox = client.create(options);
+    ```
+  </TabItem>
+</Tabs>
+
+An SDK `create` with a name that already exists fails with a conflict. `getOrCreate` returns the existing sandbox, like the CLI, and does not apply the env either.
+
 ## Run a cluster
 
 These commands manage the machines of a [cluster](/cluster/), not sandboxes. They need an admin login, such as the cluster's admin token. They run from your own computer, over the API, with no SSH and no copy of the repository.

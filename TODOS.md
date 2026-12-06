@@ -1068,8 +1068,11 @@ the skip.
   `GET /v1/confidential` answers from the node that gets the call, so
   while the env key changes it may name the new key before any worker has
   it. A client that follows the advice seals to that key again and gets
-  the same 409. The docs row now says what to do then (seal to the old
-  key, or wait until every worker has the new key).
+  the same 409. Since #1622 the SDKs seal only to the key the caller
+  passes and stop when the server names another, so a caller cannot
+  "seal to the old key" while the server names the new one. The docs row
+  (`confidential-sandboxes.mdx` Errors) now says to finish the change on
+  every worker, server and ingress node, then create again.
 - **Why it waits:** it fails closed and ends when the key change ends; the
   docs cover the window.
 - **Fix ideas:** have `GET /v1/confidential` name only an env key some
@@ -1079,6 +1082,57 @@ the skip.
 - **Where to start:** `models.SealedEnvKeyUnavailableError` in
   `pkg/models/confidential.go`; the `/v1/confidential` handler in
   `pkg/api/v1/`; `capacity.Snapshot.ConfidentialEnvKey`.
+
+---
+
+## The CLI and MCP cannot make a sandbox with a sealed env on the nodes that open one (confidential, CLI, MCP)
+
+- **What:** `aerolvm create --confidential --sealed-env` and the local
+  MCP server's `sandbox_create` with `confidential` and `env` seal the env
+  correctly, but send no AWS role: `agenttools.CreateSpec` has no
+  identity field. Only a KMS node opens a sealed env, and a KMS node
+  refuses every confidential create without `identity.aws_role_arn`
+  (`409 confidential_refused: ... the create needs identity with
+  aws_role_arn`). So today these creates are always refused. Also, the
+  MCP server's default 30-minute idle stop is refused on a confidential
+  node without KMS (it cannot stop and start one), so a confidential
+  create there needs `aerolvm mcp --keep`. The refusal hints still point
+  to the CLI and the local MCP server. `cli.mdx` and `mcp.mdx` say all of
+  this in a caution box and send people to an SDK.
+- **Why it waits:** it fails closed: nothing is created and no value
+  leaks. The SDKs work.
+- **Fix ideas:** a role flag on `aerolvm create` and in the MCP server's
+  settings (never a tool argument, like the env key), with the role tag;
+  send no stop timer on a confidential create to a node without KMS, or
+  read `GET /v1/confidential` first. Then drop the caution boxes and
+  point the confidential page's facade line at the CLI too.
+- **Where to start:** `internal/agenttools/create.go` (`CreateSpec`,
+  `createOptions`), `cmd/aerolvm/confidential.go`,
+  `internal/agentmcp/options.go` (`lifecycle`),
+  `refuseConfidentialIdentity` and `refuseConfidentialLifecycle` in
+  `internal/service/`.
+
+---
+
+## A sealed env for Vault, OpenBao and HSM custody: a server key ring (confidential, key custody)
+
+- **What:** in v1 a sealed env needs a KMS node: the guest opens it with
+  KMS `DeriveSharedSecret`, gated on its attestation by the customer's
+  env key policy. A customer who keeps keys in Vault, OpenBao or a
+  PKCS#11 HSM gets no sealed env. Option B: a key ring on the servers
+  (backed by that custody provider) that the SDK seals to, released to
+  the guest only after the server checks its attestation document
+  (`pkg/nitroattest`, the same PCR checks as the token release: D12).
+- **Why it waits:** build it when a buyer asks. Option A (the customer's
+  own KMS key) keeps every server out of the env, and no buyer has asked
+  for another custody provider for env yet. Option B makes the servers
+  part of the trust for env, so it needs its own design review.
+- **Fix ideas:** see plan `security-gaps-m1-m4.md` §5.2 point 4 (the
+  Vault, OpenBao and HSM bullet): the server's document check, then the
+  env sealed to the key in the document.
+- **Where to start:** `pkg/envbox` (the box format already names its
+  key), `internal/service/confidential_release.go`, `pkg/secrets/`
+  (custody providers), `GET /v1/confidential` (which key to seal to).
 
 ---
 

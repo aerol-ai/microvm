@@ -34,6 +34,7 @@ The operator sets these on every worker that runs confidential sandboxes:
 | `SB_FIRECRACKER_NITRO_PROFILE` | `sealed`, the default on a node with `SB_CONFIDENTIAL_KMS_KEY_ARN` (see [the sealed profile](#the-sealed-profile)). A node without a KMS key defaults to `open`, as before. |
 | `SB_CONFIDENTIAL_KMS_KEY_ARN` | your key's full ARN, `arn:aws:kms:<region>:<account>:key/<id>`. An alias is not taken, and neither is a key outside the `aws` partition (such as `aws-cn` or `aws-us-gov`). |
 | `SB_IDENTITY_ISSUER_URL` | the [cloud identity](/sandbox-cloud-identity/) issuer, on every node |
+| `SB_CONFIDENTIAL_ENV_KEY_ARN`, `SB_CONFIDENTIAL_ENV_PUBLIC_KEY` | optional: your env key, so sandboxes can get a [sealed env](#sealed-env) |
 
 In a cluster, set every `SB_CONFIDENTIAL_*` setting you use on each server and ingress node too (the server and gateway pods on Kubernetes), with the same values as on the workers. A server checks each guest against them before it releases the guest's token. A server without `SB_CONFIDENTIAL_KMS_KEY_ARN` refuses every release, so no KMS sandbox can start. Ingress nodes and gateway pods answer the API, so give them the same values.
 
@@ -269,7 +270,7 @@ A release does not change PCR17, PCR19 or the PCR20 conditions. PCR19 changes on
 
 ### The env key's policy
 
-A sandbox can get its environment as a sealed env, sealed to a second KMS key of yours: the env key, an `ECC_NIST_P256` key for `KEY_AGREEMENT`, which workers name in `SB_CONFIDENTIAL_ENV_KEY_ARN`. Only the guest's first program opens it, with `kms:DeriveSharedSecret`, before the hand-off. Give the env key the same checks as the disk key: this statement, and the same five `Deny` statements as above, with the same values.
+A sandbox can get its environment as a [sealed env](#sealed-env), sealed to a second KMS key of yours: the env key, an `ECC_NIST_P256` key for `KEY_AGREEMENT`, which workers name in `SB_CONFIDENTIAL_ENV_KEY_ARN`. Only the guest's first program opens it, with `kms:DeriveSharedSecret`, before the hand-off. Give the env key the same checks as the disk key: this statement, and the same five `Deny` statements as above, with the same values.
 
 ```json
 {
@@ -294,7 +295,7 @@ PCR19 is the disk key's value: it names the disk key, the role, the region and y
 
 Give the workers the env key in two settings: `SB_CONFIDENTIAL_ENV_KEY_ARN`, its full ARN, and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, its public key in base64 (the DER that KMS `GetPublicKey` returns). Set both on every server and ingress node too, with the same values. `GET /v1/confidential` tells a client which key to seal to, and the node that gets the call answers it from its own settings: the call is never forwarded. With the Helm chart, put both in `worker.extraEnv`: like every `SB_CONFIDENTIAL_*` setting there, they reach the servers and gateways as well.
 
-Give every worker that uses the same disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`) the same env key. Each worker reports a fingerprint of its env key, never the key's ARN. A sandbox with a sealed env is created on, or moved to, only a worker whose env key is the one its sealed env was sealed to. A worker on an older AerolVM release reports no fingerprint, so it never gets such a sandbox. While you change the env key, a create sealed to a key no worker has yet is refused with `409 confidential_unavailable`, and a move waits until a worker has the key. A sandbox whose env is sealed to the old key runs only on a worker that still has that key: its moves wait for one, and a start on a worker with the new key is refused. So recreate those sandboxes (a new sandbox, with an empty disk) with their env sealed to the new key, or keep a worker on the old key until they are gone.
+Give every worker that uses the same disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`) the same env key. Each worker reports a fingerprint of its env key, never the key's ARN. A sandbox with a sealed env is created on, or moved to, only a worker whose env key is the one its sealed env was sealed to. A worker on an older AerolVM release reports no fingerprint, so it never gets such a sandbox. While you change the env key, a create sealed to a key no worker has yet is refused with `409 confidential_unavailable`, and a move waits until a worker has the key. A sandbox whose env is sealed to the old key runs only on a worker that still has that key: its moves wait for one, and a start on a worker with the new key is refused. So recreate those sandboxes (a new sandbox, with an empty disk) with their env sealed to the new key, or keep a worker on the old key until they are gone. The SDKs seal only to the public key the caller passes, and stop when the server names another. So give your apps the new public key when you switch the servers and ingress nodes.
 
 ## Step 3: create the sandbox
 
@@ -391,7 +392,7 @@ A create with `confidential` must also follow these rules, or it is refused befo
 
 - The runtime is `firecracker-nitro`. If you leave `runtime` out, the SDK sends `firecracker-nitro` for you.
 - The image is named by its digest (`repo@sha256:...`).
-- It has no plain `env`, because `env` would pass through the host in the clear.
+- It has no plain `env`, because `env` would pass through the host in the clear. Use a [sealed env](#sealed-env) instead.
 - It has no template.
 
 `confidentialInfo()` tells you if a create with `confidential` can be placed now, and which profiles it can ask for. It never names a node. Any caller that can read sandboxes may call it.
@@ -521,15 +522,213 @@ A sandbox made with `confidential` shows its profile in `sandbox.confidential`. 
 
 `getOrCreate` returns a sandbox that already has the name without comparing its settings, so an ordinary sandbox with that name comes back with `created` false and no `confidential`.
 
-Before the first create with `confidential`, the SDK calls `confidentialInfo()` once, to check that the server knows the option. An older server would skip the option and make an ordinary sandbox. So on an older server the SDK sends nothing and fails with an error that says to upgrade `sandboxd`:
+Before the first create with `confidential`, the SDK calls `confidentialInfo()` once, to check that the server knows the option. (A create with a [sealed env](#sealed-env) calls it every time.) An older server would skip the option and make an ordinary sandbox. So on an older server the SDK sends nothing and fails with an error that says to upgrade `sandboxd`:
 
 | TypeScript | Python | Go | Rust | Java |
 |---|---|---|---|---|
 | `MicroVMConfidentialUnsupportedError` | `MicroVMConfidentialUnsupportedError` | `microvm.ErrConfidentialUnsupported` | `Error::ConfidentialUnsupported(_)` | `MicroVMConfidentialUnsupportedException` |
 
-The SDK also checks the sandbox the create returns. If it has no `confidential`, or a different profile than you asked for, an older server on the way made it (for example, behind a load balancer during an upgrade). The SDK then deletes that sandbox and fails with the same error, which names the sandbox. If the delete fails, the error says so, and you should delete the sandbox yourself.
+The SDK also checks the sandbox the create returns. If it has no `confidential`, or a different profile than you asked for, an older server on the way made it (for example, behind a load balancer during an upgrade). The create then fails with the same error, which names the sandbox. What happens to that sandbox depends on who made the create's idempotency key:
 
-The Daytona, E2B, Runloop and agent-sandbox APIs cannot ask for a confidential sandbox. Use an AerolVM SDK for that.
+- **You passed no idempotency key.** The SDK made a new random key for this call, so the sandbox is this call's. The SDK deletes it. If the delete fails, the error says so, and you should delete the sandbox yourself.
+- **You passed your own idempotency key.** An earlier call with the same key may have made the sandbox, so the SDK does not delete it. The error names it and says it was not deleted. Check it, and delete it if it should not run.
+
+The Daytona, E2B, Runloop and agent-sandbox APIs cannot ask for a confidential sandbox. On a confidential node, plain `env` sent through them gets `409 confidential_refused`, and they cannot send a sealed env. Use an AerolVM SDK for both.
+
+## Sealed env
+
+A confidential sandbox refuses plain `env`, because the values would pass through the host in the clear. A sealed env is how you give its program secrets, such as an API token or a database password.
+
+The SDK seals the env on your own machine, before the create leaves it. It seals it to a second KMS key of yours, the **env key**. Only the sandbox's measured guest can open it: the guest asks KMS, and your key policy answers only that guest. No AerolVM server or worker can open it. They carry and keep only the sealed bytes.
+
+What you get:
+
+- **The values never reach AerolVM.** They are not in the API call, the server's database, its logs or the worker's files. The server keeps only a digest of the sealed env, and `get` shows only that digest.
+- **It opens only where you meant it to.** A sealed env names your image, your program (`containerCommand`), the `sealed` profile and your owner. Copied to another sandbox, it does not open.
+- **The program sees ordinary environment variables.** So do the programs it starts.
+- **It comes back after a stop.** Every start opens it again. A move goes only to a worker with the same env key.
+- **You can see each use.** Each time a guest opens a sealed env, CloudTrail logs a `DeriveSharedSecret` call on your env key, made by your confidential role.
+
+### How it works
+
+1. The SDK asks the server (`confidentialInfo()`) for the env key's ARN and your owner. It checks that the server names the same public key you passed, so it never seals to a key the server picked.
+2. The SDK makes a one-time key and seals the env to the env key's public key (ECDH on P-256, then AES-256-GCM). The sealed env's header names the env key, the image's digest, the profile, your owner and the program. The server checks the header against the create.
+3. The server records the sealed env's digest with the sandbox and sends the create to a worker that has your env key.
+4. The guest measures that digest into PCR16 (`env=`). A server releases the sandbox's token only to a guest whose PCR16 shows the digest it recorded. So a host that swaps, drops or adds a sealed env gets no token, and the sandbox does not boot.
+5. Before the hand-off, the guest asks KMS for the shared secret (`DeriveSharedSecret`) with its attestation document. KMS checks the document against the env key's policy and answers encrypted to the guest's own key. The guest opens the env, checks that the header names its own image, profile, owner and program, and hands the env to the program in memory. It never writes it to disk.
+
+The server's checks of PCR16 guard the sealed env the same way they guard the disk key, so the same limit holds on a single node. See [What each side checks](#what-each-side-checks).
+
+### Set up the env key
+
+This part is for the operator. A worker opens a sealed env only when it has your disk key (`SB_CONFIDENTIAL_KMS_KEY_ARN`), your env key, and the `sealed` profile.
+
+1. Make the env key: a KMS key with key spec `ECC_NIST_P256` and key usage `KEY_AGREEMENT`, in the same region as the disk key. Use it for nothing else.
+
+   ```bash
+   aws kms create-key --key-spec ECC_NIST_P256 --key-usage KEY_AGREEMENT --description "AerolVM sealed env"
+   ```
+
+2. Give it the key policy in [The env key's policy](#the-env-keys-policy): the `AerolVMConfidentialEnvKey` statement and the same five `Deny` statements as the disk key.
+3. Get its public key. It is not a secret:
+
+   ```bash
+   aws kms get-public-key --key-id arn:aws:kms:eu-west-1:ACCOUNT_ID:key/<env key ID> \
+     --query PublicKey --output text > env-key.txt
+   ```
+
+4. Set two settings on every worker, server and ingress node, with the same values everywhere. With the Helm chart, put them in `worker.extraEnv`, which passes them to the servers and gateways too.
+
+   | Setting | Value |
+   |---|---|
+   | `SB_CONFIDENTIAL_ENV_KEY_ARN` | the env key's full ARN |
+   | `SB_CONFIDENTIAL_ENV_PUBLIC_KEY` | the text in `env-key.txt`: the key's public key in base64 |
+
+   `sandboxd` will not start if only one of the two is set, if `SB_CONFIDENTIAL_KMS_KEY_ARN` is not set, if the env key is the disk key, if the two keys are in different regions, or if the public key is not a P-256 key. It does not call AWS to check the key's usage or policy. A wrong one shows up when a guest boots: see [Errors](#errors).
+
+5. Give `env-key.txt` to the people and programs that create sandboxes. The SDK needs it.
+
+To change the env key later, see the last paragraph of [The env key's policy](#the-env-keys-policy).
+
+### Create a sandbox with a sealed env
+
+Put the env in `confidential.env` and the env key's public key in `confidential.envKey`. In Go, call `SealEnv` before `Create`. The create still needs an AWS role, as in [Step 3](#step-3-create-the-sandbox).
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { readFileSync } from "node:fs";
+
+    const sandbox = await client.create({
+      image: "python@sha256:<64 hex digits>",
+      identity: {
+        roleTag: "confidential",
+        awsRoleArn: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential",
+      },
+      confidential: {
+        env: { DB_PASSWORD: process.env.DB_PASSWORD! },
+        envKey: readFileSync("env-key.txt", "utf8"), // what aws kms get-public-key printed
+      },
+    });
+    console.log(sandbox.confidential?.envDigest); // sha256:...
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    import os
+
+    with open("env-key.txt") as f:
+        env_key = f.read()  # what aws kms get-public-key printed
+
+    sandbox = client.create(
+        image="python@sha256:<64 hex digits>",
+        identity={
+            "roleTag": "confidential",
+            "awsRoleArn": "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential",
+        },
+        confidential={"env": {"DB_PASSWORD": os.environ["DB_PASSWORD"]}, "env_key": env_key},
+    )
+    print(sandbox.confidential["env_digest"])  # sha256:...
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    envKey, err := os.ReadFile("env-key.txt") // what aws kms get-public-key printed
+    if err != nil {
+        log.Fatal(err)
+    }
+    opts := sdktypes.CreateSandboxOptions{
+        Image:        "python@sha256:<64 hex digits>",
+        Confidential: &sdktypes.ConfidentialOptions{},
+        Identity: &sdktypes.IdentityOptions{
+            RoleTag:    "confidential",
+            AWSRoleARN: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential",
+        },
+    }
+    // Seal after opts names the image and the command, and before Create.
+    env := map[string]string{"DB_PASSWORD": os.Getenv("DB_PASSWORD")}
+    if err := client.SealEnv(ctx, &opts, envKey, env); err != nil {
+        log.Fatal(err)
+    }
+    sandbox, err := client.Create(ctx, opts)
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(sandbox.Confidential.EnvDigest) // sha256:...
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use std::collections::HashMap;
+    use aerolvm_sdk::{ConfidentialOptions, CreateOptions, IdentityOptions};
+
+    let env_key = std::fs::read("env-key.txt")?; // what aws kms get-public-key printed
+    let sandbox = client.create(CreateOptions {
+        image: "python@sha256:<64 hex digits>".into(),
+        identity: Some(IdentityOptions {
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential".into(),
+            ..Default::default()
+        }),
+        confidential: Some(ConfidentialOptions {
+            env: Some(HashMap::from([("DB_PASSWORD".to_string(), std::env::var("DB_PASSWORD")?)])),
+            env_key: Some(env_key),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    if let Some(c) = &sandbox.data.confidential {
+        println!("{}", c.env_digest); // sha256:...
+    }
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    import java.nio.file.Files;
+    import java.nio.file.Path;
+    import java.util.Map;
+    import ai.aerol.microvm.model.ConfidentialOptions;
+
+    String envKey = Files.readString(Path.of("env-key.txt")); // what aws kms get-public-key printed
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage("python@sha256:<64 hex digits>")
+        .setIdentity(new IdentityOptions()
+            .setRoleTag("confidential")
+            .setAwsRoleArn("arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"))
+        .setConfidential(new ConfidentialOptions()
+            .setEnv(Map.of("DB_PASSWORD", System.getenv("DB_PASSWORD")))
+            .setEnvKey(envKey)));
+    System.out.println(sandbox.confidential.envDigest); // sha256:...
+    ```
+  </TabItem>
+</Tabs>
+
+The sandbox's `confidential` shows `sealedEnv: true` (`sealed_env` in Python) and the sealed env's digest. It never shows the values.
+
+**What you need:**
+
+- **The env key's public key.** Pass the text `aws kms get-public-key` prints, a PEM `PUBLIC KEY` block, or the DER bytes. It is required: the SDK seals only to this key. If the server names another key, the SDK stops and sends no create.
+- **Python only:** `pip install "aerolvm-sdk[confidential]"`. It adds the `cryptography` package, which Python needs for the sealing. The other four SDKs need nothing extra.
+- **An image named by its digest** (`repo@sha256:...`). A tag can move, so a sealed env cannot be made for one. An image the SDK builds for you cannot be used either, because a build always answers with a tag.
+- **The `sealed` profile.** Leave `profile` out, and the SDK asks for `sealed`. `open` is refused: the host could run commands in an `open` guest and read the program's env.
+- **No plain `env`** on the same create.
+- **An env the guest takes:** 1 to 1024 names. A name cannot be empty or hold `=` or a NUL byte, and a value cannot hold a NUL byte. Names that start with `SB_` or `AEROLVM_`, in any case, are AerolVM's own and are refused. The whole sealed env is at most 64 KiB.
+
+The sealed env is made for one create: its image, its `containerCommand`, and your owner, which comes from the credential you call with. In Go, set the image and the command in `opts` before `SealEnv`, and do not change them after.
+
+If a check fails, the SDK sends no create. It fails with a sealed env error, whose message starts with `sealed env:` and never shows a name or a value from the env:
+
+| TypeScript | Python | Go | Rust | Java |
+|---|---|---|---|---|
+| `MicroVMSealedEnvError` | `MicroVMSealedEnvError` (also a `ValueError`) | `microvm.ErrSealedEnv` | `Error::SealedEnv(_)` | `MicroVMSealedEnvException` |
+
+### Retries and existing sandboxes
+
+Each create call seals the env again, with a new one-time key, so its bytes are new each time. The SDK's own retries inside one call send the same bytes, under the same idempotency key, so a retry after a timeout gets back the sandbox the first try made. But if you pass your own idempotency key and call `create` a second time, the second call's body is different. The server then answers `422 idempotency_key_reused`. Get the sandbox by its ID or name instead.
+
+`getOrCreate` with a name that already exists returns that sandbox, and does not apply the env you passed: the sandbox keeps the env it was made with. A sandbox's env cannot change. To change it, delete the sandbox and create it again.
+
+After the create, the SDK checks that the sandbox says it has a sealed env and names the digest of the one it sent. If it does not, a server or node on the way dropped it, and the create fails with the "does not support confidential sandboxes" error, under the same delete rule as in [Ask for a confidential node](#ask-for-a-confidential-node).
 
 ## The sealed profile
 
@@ -539,7 +738,7 @@ With `SB_FIRECRACKER_NITRO_PROFILE=sealed`, the host can run nothing in the sand
 - files (read, write, list, upload, download, watch) and git;
 - the code interpreters.
 
-The sandbox's own program runs as it would under Docker: the create's `containerCommand` if it names one, or else the image's `Entrypoint` and `Cmd`, with the image's `Env`, `WorkingDir` and `User`. The guest measures which program it runs into PCR16 (`cmd=`), and a server releases the token only to a guest that runs the program the create named. So a host that swaps the command gets no token. On a server with a domain, you reach its ports through each port's own [public URL](/public-urls/), which connects to the sandbox's network address. A program that listens only on `127.0.0.1` stays out of the host's reach, so listen on `0.0.0.0` for a port you want to reach. The toolbox port proxy (the `/proxy/<port>/` path) does not reach ports on Firecracker sandboxes yet, so it does not reach a confidential sandbox's ports either. A server without a domain has no port URL of its own: its port URLs use that proxy path, so they answer `403` on a confidential sandbox for now. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
+The sandbox's own program runs as it would under Docker: the create's `containerCommand` if it names one, or else the image's `Entrypoint` and `Cmd`, with the image's `Env`, `WorkingDir` and `User`, and the create's [sealed env](#sealed-env) if it has one. The guest measures which program it runs into PCR16 (`cmd=`), and a server releases the token only to a guest that runs the program the create named. So a host that swaps the command gets no token. On a server with a domain, you reach its ports through each port's own [public URL](/public-urls/), which connects to the sandbox's network address. A program that listens only on `127.0.0.1` stays out of the host's reach, so listen on `0.0.0.0` for a port you want to reach. The toolbox port proxy (the `/proxy/<port>/` path) does not reach ports on Firecracker sandboxes yet, so it does not reach a confidential sandbox's ports either. A server without a domain has no port URL of its own: its port URLs use that proxy path, so they answer `403` on a confidential sandbox for now. So a sealed sandbox is a service: it does its work, and you reach it over the network, as you would reach a server you do not log in to.
 
 <Aside type="caution">
 In a sealed sandbox, ask every caller for a password or key. Do not trust a caller because of where it comes from. A public URL's calls come from the host. Once the toolbox port proxy reaches Firecracker ports, it will pass calls on from inside the sandbox, from and to the sandbox's own address, over its loopback interface (`lo`). A program that trusts callers on the same machine would trust those calls too: for example a PostgreSQL `pg_hba.conf` line with `samehost`, or a firewall rule that accepts everything on `lo`.
@@ -552,7 +751,8 @@ The `open` profile allows everything, as on any sandbox. By default a server rel
 | Check | Where | What it stops |
 |---|---|---|
 | The release's PCR0, PCR1, PCR2, PCR6 | the server, and your key policy (PCR0) | a guest that is not this release's |
-| PCR16: the create's image, its program and a known agent | the server | a guest built from another image, or one that runs another program than the create named |
+| PCR16: the create's image, its program, its sealed env and a known agent | the server | a guest built from another image, one that runs another program than the create named, or one whose sealed env was swapped, dropped or added |
+| the sealed env's header: image, profile, owner, program | the guest, before it opens the sealed env | a sealed env made for another sandbox opening in this one |
 | PCR17: the profile | the server (`SB_CONFIDENTIAL_PROFILES`, `sealed` by default), and your key policy | an `open` guest getting your key |
 | PCR18: the sandbox and its owner | the server | one sandbox's guest asking for another's token |
 | PCR19: key, role, region, issuer | the server, and your key policy | a guest set up for another key |
@@ -565,9 +765,11 @@ The server's checks run on a server, not on the worker, once your cluster's serv
 
 ### In a cluster
 
-Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, its image and its program (the `cmd=` text of PCR16). A worker cannot change that record. Servers check a guest's image and program against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
+Once servers sign, the server that takes a create records on the sandbox's placement that the sandbox is confidential, its image, its program (the `cmd=` text of PCR16) and the digest of its sealed env, if it has one (the `env=` text). A worker cannot change that record. Servers check a guest's image and program against it before they release a token, and they never sign a token for a confidential sandbox in any other way: a worker that asks for one the ordinary way is refused.
 
 This needs cluster version 24 on every server: run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). A KMS sandbox placed before that has no record, or a record with no program, so its guest gets no token and cannot start again. Delete it and create it again. A guest booted from an older release's image does not run or measure the sandbox's program, and a server of this release refuses it anyway, because its PCR0 is not this release's.
+
+A sealed env needs cluster version 25 on every server. Below that, `confidentialInfo()` names no env key, so the SDK has nothing to seal to, and a create with a sealed env is refused with `409 confidential_unavailable`.
 
 The same goes for a confidential sandbox created before your servers started to [sign tokens](/sandbox-tokens/): a worker placed it, so it has no record. Once servers sign, its guest gets no token, and the ordinary sign route signs its token as for any ordinary sandbox (that token has no `sandbox` session tag, so your role's trust policy refuses it). After you turn on server signing, delete such sandboxes and create them again.
 
@@ -623,7 +825,15 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 | A create or start fails with `KMS` and `AccessDeniedException` | Your key policy refused the guest: check PCR0 (after an upgrade), PCR17 and PCR19. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes` | The create has `confidential`, but no node that takes sandboxes runs confidential guests now. `confidentialInfo()` shows `available: false`. If no node offers `firecracker-nitro` at all, the message starts with `runtime "firecracker-nitro" is not offered here` and lists the runtimes that are. |
 | 409 `... confidential_unavailable: no node runs confidential sandboxes with the "open" profile` | No node runs the profile you asked for. `confidentialInfo()` lists the profiles you can ask for. |
-| 409 `... confidential_unavailable: no node opens env sealed to the env key this sealed env names` | Some workers open a sealed env, but none with the env key your sealed env was sealed to: the env key is changing, or the workers have different ones. Seal it again to the key `GET /v1/confidential` names. While the env key changes, that call may name the new key before any worker has it: then seal to the old key, which the workers still have, or wait until every worker has the new key. |
+| 409 `... confidential_unavailable: no node opens a sealed env: ...` | The create has a sealed env, but no worker that takes sandboxes has your disk key, your env key and the `sealed` profile. See [Set up the env key](#set-up-the-env-key). |
+| 409 `... confidential_unavailable: no node opens env sealed to the env key this sealed env names` | No worker has the env key your sealed env was sealed to. The SDK seals only to the key that both you and the server you called name, so this happens while the env key changes: that server has the new key and no worker has it yet, or the other way round. Finish the change on every worker, server and ingress node, then create again. |
+| 409 `... confidential_unavailable: a sealed env needs cluster version 25 on every server` | Run `aerolvm upgrade finalize` after the [upgrade](/cluster/upgrade/). See [In a cluster](#in-a-cluster). |
+| The SDK's `confidential_unavailable` error says `no node opens a sealed env now` | The server you called names no env key, so the SDK sent no create. Either that server has no `SB_CONFIDENTIAL_ENV_KEY_ARN` and `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`, no worker opens a sealed env now, or the cluster is below version 25. |
 | 400 `invalid confidential create: ...` | The create has `confidential` with another runtime, a template, an image not named by its digest, or a profile other than `sealed` or `open`. |
-| 409 `confidential_refused: ... env would reach the guest through the host in the clear` | The create has `confidential` and plain `env`. Leave `env` out. |
-| The SDK fails with `this server does not support confidential sandboxes` | The server is too old to know `confidential`, so the SDK sent nothing. If the message names a sandbox, the create reached an older server and came back as an ordinary sandbox; the message says whether the SDK deleted it. Upgrade `sandboxd`. See [Ask for a confidential node](#ask-for-a-confidential-node). |
+| 400 `invalid confidential create: confidential.sealed_env was sealed for ...` | The sealed env was made for another image, `containerCommand` or owner than this create has. The SDKs seal for the create they send, so you see this only if you changed the create after sealing. In Go, set the image and the command before `SealEnv`, and call it again. |
+| 409 `confidential_refused: ... env would reach the guest through the host in the clear` | The create has `confidential` and plain `env`. Put the env in a [sealed env](#sealed-env) instead. |
+| 409 `confidential_refused: a sealed env needs the "sealed" profile ...` | The create asked for `open`. The host can run commands in an `open` guest and read its env. The SDKs refuse this before they send anything. |
+| 422 `idempotency_key_reused` | You called `create` a second time with your own idempotency key, and the env was sealed again, so the body changed. Get the sandbox instead. See [Retries and existing sandboxes](#retries-and-existing-sandboxes). |
+| The SDK fails with `sealed env: ...` | The SDK would not seal, so it sent no create. The message says why: no env key, a server that names another env key than yours (the message names the server's key ARN), an image not named by its digest, plain `env` too, the `open` profile, a name the guest would refuse, or, in Python, no `cryptography` package. |
+| A create or start fails with `the sealed env` | The guest could not open the sealed env, and the sandbox's program never started. With `AccessDeniedException`, the env key's policy refused the guest: check its PCR0, PCR17 and PCR19, and that the key is `ECC_NIST_P256` for `KEY_AGREEMENT`. Otherwise the message says which check failed. |
+| The SDK fails with `this server does not support confidential sandboxes` | The server is too old to know `confidential`, so the SDK sent nothing. If the message names a sandbox, the create reached an older server and came back as an ordinary sandbox, or without the sealed env it sent. The message says whether the SDK deleted it. Upgrade `sandboxd`. See [Ask for a confidential node](#ask-for-a-confidential-node). |
