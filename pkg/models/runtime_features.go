@@ -263,6 +263,52 @@ func WarmStartKind(runtime string, warm bool) string {
 	return WarmPoolKindParked
 }
 
+// DefaultRuntimeMeetsFloor reports whether a node whose own default runtime
+// is def may take a create that names no runtime, when the node that placed
+// it has floor as its default (SB_CONTAINER_RUNTIME). The node fills in def,
+// so def must never be weaker than floor: it must be floor itself, unless
+// floor is docker (runc, which shares the server's kernel: no default is
+// weaker). An empty floor is docker. An empty def is unknown and never meets
+// a floor; callers decide what an older node that reports none gets.
+func DefaultRuntimeMeetsFloor(def, floor string) bool {
+	if def == "" {
+		return false
+	}
+	return def == floor || floor == "" || floor == RuntimeDocker
+}
+
+// DefaultRuntimeNotOfferedError is a refused create that named no runtime,
+// on a cluster where no node that takes sandboxes runs a default that meets
+// this deployment's default (DefaultRuntimeMeetsFloor). Like
+// RuntimeNotOfferedError it names the runtimes offered, so the caller can
+// name one, and unwraps to the refusal it explains: the HTTP status and
+// every errors.Is check stay what they were.
+type DefaultRuntimeNotOfferedError struct {
+	// Default is the default of the node that answered (SB_CONTAINER_RUNTIME).
+	Default string
+	// Offered is every available runtime, in the table's order.
+	Offered []string
+	Err     error
+}
+
+// Error puts the offered runtimes first, as RuntimeNotOfferedError does.
+func (e *DefaultRuntimeNotOfferedError) Error() string {
+	offered := "none"
+	if len(e.Offered) > 0 {
+		offered = strings.Join(e.Offered, ", ")
+	}
+	msg := fmt.Sprintf("no runtime named, and no node runs the default runtime %q (offered: %s; name one in runtime)", e.Default, offered)
+	if e.Default == "" || e.Default == RuntimeDocker {
+		msg = fmt.Sprintf("no runtime named, and no node runs a default runtime it offers (offered: %s; name one in runtime)", offered)
+	}
+	if e.Err == nil {
+		return msg
+	}
+	return msg + ": " + e.Err.Error()
+}
+
+func (e *DefaultRuntimeNotOfferedError) Unwrap() error { return e.Err }
+
 // RuntimeNotOfferedError is a refused create that asked for a runtime this
 // deployment does not offer now (plans/security-gaps-m1-m4.md §11, R18).
 // It names the runtimes that are offered, so the caller can pick one;

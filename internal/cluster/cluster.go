@@ -219,6 +219,15 @@ var ErrConfidentialUnavailable = models.ErrConfidentialUnavailable
 // retryable 503 that succeeds once the server tier is upgraded.
 var ErrConfidentialPlacementUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot place confidential sandboxes yet", ErrNoPlacementTarget)
 
+// ErrDefaultRuntimePlacementUnsupported is a create that names no runtime,
+// from a node whose own default is not runc, that reached a control plane
+// too old to hold it to that default (it answered without saying it
+// checked): that build places such a create on any node, which might fill
+// in a weaker default. The agent fails closed, as for
+// ErrPlacementRulesUnsupported: a retryable 503 that succeeds once the
+// server tier is upgraded. A create that names a runtime is not affected.
+var ErrDefaultRuntimePlacementUnsupported = fmt.Errorf("%w: the control plane runs a build that cannot hold a create with no runtime to this deployment's default yet; name a runtime or upgrade the servers", ErrNoPlacementTarget)
+
 // ErrInvalidTopology is returned when the live cluster shape violates a
 // production topology invariant. API layers translate this to 503 so clients
 // retry after the operator fixes membership instead of treating it as a

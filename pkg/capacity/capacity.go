@@ -100,13 +100,25 @@ type Limits struct {
 // prefer (and gate on) peers that already have the template's artifacts
 // cached locally — empty means "any host," matching pre-Phase-6 behaviour.
 type Request struct {
-	CPU        float64
-	MemoryMB   int
-	DiskGB     int
-	GPUs       int
-	GPUVendor  string
-	Runtime    string
-	TemplateID string
+	CPU       float64
+	MemoryMB  int
+	DiskGB    int
+	GPUs      int
+	GPUVendor string
+	// Runtime is the runtime the create named. Empty means it named none:
+	// each node is judged by the default it fills in itself
+	// (Snapshot.DefaultRuntime), never as docker.
+	Runtime string
+	// DefaultRuntimeFloor is, for a create that names no runtime, the
+	// default of the node that placed it (SB_CONTAINER_RUNTIME, the one a
+	// single node would use). Placement keeps only nodes whose own default
+	// meets it (models.DefaultRuntimeMeetsFloor), so the create never gets
+	// a weaker runtime than the operator's default. Empty is docker: no
+	// floor. Like Labels it crosses the agent's select-placement RPC; a
+	// control plane on an older build drops it, and the agent then fails
+	// closed (cluster SelectPlacementResponse.DefaultRuntimeChecked).
+	DefaultRuntimeFloor string `json:"DefaultRuntimeFloor,omitempty"`
+	TemplateID          string
 	// ModuleRef, when set alongside Runtime="wasm", lets cluster placement
 	// prefer peers that already have the module cached locally.
 	ModuleRef string
@@ -242,6 +254,13 @@ type Snapshot struct {
 	// doesn't have, say, runsc installed. Empty = legacy node, treated as
 	// supporting any runtime so rolling upgrades don't strand pre-D peers.
 	SupportedRuntimes []string `json:"supported_runtimes,omitempty"`
+	// DefaultRuntime is the runtime this node gives a create that names
+	// none (SB_CONTAINER_RUNTIME, as the operator or chart set it). The
+	// node fills it in itself, so placement sends such a create only to a
+	// node whose default it offers and that is never weaker than the
+	// placing node's default (models.DefaultRuntimeMeetsFloor). A peer
+	// that omits it (an older build) is judged as before: as docker.
+	DefaultRuntime string `json:"default_runtime,omitempty"`
 	// EgressGatewayReady is true while this node's egress gateway is
 	// connected and synced, so hostname-filtered creates can be attached.
 	// Unlike SupportedRuntimes there is no unknown-allow rule: a peer that
@@ -420,6 +439,9 @@ type HostInfo struct {
 	// Empty defaults to []{"docker"} at Admitter construction so a node
 	// that doesn't set the field still admits the common case.
 	SupportedRuntimes []string
+	// DefaultRuntime is the runtime a create that names none gets here
+	// (SB_CONTAINER_RUNTIME). Static; reported in Snapshot.
+	DefaultRuntime string
 	// Labels are the node's placement labels (SB_NODE_LABELS + SB_NODE_ZONE),
 	// validated at boot. Static like GPUCount: the admitter only reports them.
 	Labels map[string]string
@@ -1103,6 +1125,7 @@ func (a *Admitter) Snapshot() Snapshot {
 		GPUCount:                  a.host.GPUCount,
 		GPUVendor:                 a.host.GPUVendor,
 		SupportedRuntimes:         a.host.SupportedRuntimes,
+		DefaultRuntime:            a.host.DefaultRuntime,
 		Labels:                    cloneLabels(a.host.Labels),
 		ConfidentialGuests:        a.host.ConfidentialGuests,
 		ConfidentialProfile:       a.confidentialProfile(),

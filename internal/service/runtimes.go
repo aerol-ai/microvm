@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -38,12 +39,32 @@ type fleetOffers struct {
 	// sealedEnvNodes counts those that open a create's sealed env
 	// (Snapshot.SealedEnv).
 	sealedEnvNodes int
+	// defaults counts, per default runtime (Snapshot.DefaultRuntime), the
+	// nodes that would run a create that names none on it: their default
+	// is one they offer. A node that reports none (an older build) and
+	// offers docker counts under "", as placement judges it as docker.
+	defaults map[string]int
 }
 
 // clone is a copy no caller can change the cache through.
 func (o fleetOffers) clone() fleetOffers {
 	return fleetOffers{runtimes: maps.Clone(o.runtimes), confidentialNodes: o.confidentialNodes, profiles: slices.Clone(o.profiles),
-		sealedEnvNodes: o.sealedEnvNodes}
+		sealedEnvNodes: o.sealedEnvNodes, defaults: maps.Clone(o.defaults)}
+}
+
+// defaultMeets reports whether some node would take a create that names no
+// runtime under floor, as placement judges it (cluster runtimeFor): its own
+// default meets floor, or it reports none and floor is runc.
+func (o fleetOffers) defaultMeets(floor string) bool {
+	for def, n := range o.defaults {
+		if def == "" {
+			def = models.RuntimeDocker
+		}
+		if n > 0 && models.DefaultRuntimeMeetsFloor(def, floor) {
+			return true
+		}
+	}
+	return false
 }
 
 // runtimeOffersCache holds the last cluster answer and makes concurrent
@@ -152,6 +173,17 @@ func (s *Service) offers() fleetOffers {
 	return s.runtimeOffers.get(func() fleetOffers { return clusterOffers(c) })
 }
 
+// DefaultRuntime is the runtime this node gives a create that names none
+// (SB_CONTAINER_RUNTIME), the same one CreateSandbox fills in. On a cluster
+// node that places a create it is the floor: placement sends a create that
+// names no runtime only to a node whose own default meets it.
+func (s *Service) DefaultRuntime() string {
+	if s == nil {
+		return ""
+	}
+	return s.cfg.Runtime
+}
+
 // ExplainRuntimeRefusal names the runtimes this deployment offers on a
 // refused create that asked for one it does not offer
 // (plans/security-gaps-m1-m4.md §11, R18). The create still fails as it
@@ -166,8 +198,11 @@ func (s *Service) offers() fleetOffers {
 // cached Members() read at most every runtimeOffersTTL.
 func (s *Service) ExplainRuntimeRefusal(runtime string, err error) error {
 	runtime = strings.TrimSpace(runtime)
-	if err == nil || runtime == "" {
+	if err == nil {
 		return err
+	}
+	if runtime == "" {
+		return s.explainDefaultRuntimeRefusal(err)
 	}
 	var explained *models.RuntimeNotOfferedError
 	if errors.As(err, &explained) {
@@ -178,6 +213,30 @@ func (s *Service) ExplainRuntimeRefusal(runtime string, err error) error {
 		return err
 	}
 	return &models.RuntimeNotOfferedError{Runtime: runtime, Offered: offered, Err: err}
+}
+
+// explainDefaultRuntimeRefusal is ExplainRuntimeRefusal for a create that
+// named no runtime: a cluster placement refusal, on a cluster where no node
+// that takes sandboxes runs a default that meets this node's
+// (DefaultRuntime), names this node's default and the runtimes offered, so
+// the caller can name one. Without it the refusal read like a full cluster.
+// Every other refusal, and every refusal on a single node (which fills in
+// its own default and places nothing), is returned as it is. Refusal path
+// only; it reads what RuntimeOffers reads.
+func (s *Service) explainDefaultRuntimeRefusal(err error) error {
+	if !s.ClusterEnabled() || s.Cluster() == nil || !errors.Is(err, cluster.ErrNoPlacementTarget) {
+		return err
+	}
+	var explained *models.DefaultRuntimeNotOfferedError
+	if errors.As(err, &explained) {
+		return err
+	}
+	offers := s.offers()
+	floor := s.DefaultRuntime()
+	if offers.defaultMeets(floor) {
+		return err
+	}
+	return &models.DefaultRuntimeNotOfferedError{Default: floor, Offered: models.OfferedRuntimes(offers.runtimes), Err: err}
 }
 
 // localOffers is a single node's offers: what its admitter admits, and its
@@ -219,7 +278,7 @@ func clusterOffers(c cluster.Client) fleetOffers {
 		drained = reader.DrainedNodes()
 	}
 	denied, _ := c.(cluster.DeniedNodeChecker)
-	offers := fleetOffers{runtimes: map[string]int{}}
+	offers := fleetOffers{runtimes: map[string]int{}, defaults: map[string]int{}}
 	for _, m := range c.Members() {
 		if !memberTakesSandboxes(m) || drained[m.NodeID] || (denied != nil && denied.IsNodeDenied(m.NodeID)) {
 			continue
@@ -231,6 +290,12 @@ func clusterOffers(c cluster.Client) fleetOffers {
 			}
 			seen[name] = true
 			offers.runtimes[name]++
+		}
+		// The default it would fill in, when it offers it (placement
+		// refuses it otherwise); an older build's counts as docker.
+		def := m.Capacity.DefaultRuntime
+		if probe := cmp.Or(def, models.RuntimeDocker); len(seen) == 0 || seen[probe] {
+			offers.defaults[def]++
 		}
 		if m.Capacity.ConfidentialGuests {
 			offers.confidentialNodes++

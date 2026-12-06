@@ -80,7 +80,11 @@ func mergeSandboxPatch(cur Sandbox, spec *SpecSummary, patch map[string]any, cre
 	if !slices.Equal(req.ContainerCommand, spec.Command) {
 		changed = append(changed, "command and args")
 	}
-	if req.Runtime != spec.Runtime {
+	// No runtimeClassName is the default, which is what a sandbox created
+	// without one got: its owner writes the runtime it ran into the spec
+	// (clustercreate SetRanRuntime), and docker is shown as no class
+	// (runtimeClass). Only a class that names another runtime is a change.
+	if req.Runtime != "" && req.Runtime != spec.Runtime {
 		changed = append(changed, "runtimeClassName")
 	}
 	if math.Abs(req.CPU-spec.CPU) > 1e-9 {

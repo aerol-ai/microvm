@@ -7,6 +7,20 @@ no Kubernetes API rights. The operator stamps each pod: its name, zone,
 volume (a server's disk), settings and the setup container that writes its
 cluster files (init or join --files-only, F14).
 */ -}}
+{{- /* The install's default runtime, the SB_CONTAINER_RUNTIME its workers
+get: pod mode's (worker.defaultRuntime, else gvisor when mapped, else the
+one runtime), or worker.defaultRuntime, which worker.extraEnv overrides as
+it does on the worker. Empty: sandboxd's own default, docker, on every
+node alike. */ -}}
+{{- define "aerolvm.installDefaultRuntime" -}}
+{{- if eq (include "aerolvm.installMode" .) "pod" -}}
+{{- include "aerolvm.podDefaultRuntime" . -}}
+{{- else -}}
+{{- $extra := .Values.worker.extraEnv | default dict -}}
+{{- toString (index $extra "SB_CONTAINER_RUNTIME" | default .Values.worker.defaultRuntime | default "") | trim -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "aerolvm.controlPodSpec" -}}
 {{- $root := .root -}}
 {{- $role := .role -}}
@@ -93,6 +107,13 @@ containers:
       - { name: SB_CONTAINER_ENGINE, value: containerd }
       - { name: SB_DOCKER_ENABLED, value: "false" }
       - { name: SB_ENABLE_NETWORK_RULES, value: "false" }
+      {{- with include "aerolvm.installDefaultRuntime" $root }}
+      # The runtime a create that names none gets, as the workers have it.
+      # A gateway or server places such a create only on a worker whose own
+      # default is never weaker than this one, so runc never stands in for
+      # gVisor (internal/cluster runtimeFor); it runs no sandbox itself.
+      - { name: SB_CONTAINER_RUNTIME, value: {{ . | quote }} }
+      {{- end }}
       # Asking a server for the owner on every routed request costs the
       # servers by traffic; the cache costs them by sandbox (E3).
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }

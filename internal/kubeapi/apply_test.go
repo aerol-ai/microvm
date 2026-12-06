@@ -126,3 +126,40 @@ func TestMergePatchRefusalsAndWarnings(t *testing.T) {
 		t.Fatal("a claim label that is a number passed")
 	}
 }
+
+// A sandbox created with no runtimeClassName has the runtime its owner
+// filled in written into its spec (docker shows as no class, gVisor as
+// gvisor). A patch that names no class, or the class it has, is not a
+// change; a class that names another runtime is.
+func TestMergeSandboxPatchDefaultRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		name, specRuntime, class string
+		want                     bool
+	}{
+		{"docker default, mode only", "docker", "", true},
+		{"gvisor default, mode only", "gvisor", "", true},
+		{"gvisor default, same class", "gvisor", "gvisor", true},
+		{"gvisor default, runc asked", "gvisor", "runc", false},
+		{"docker default, gvisor asked", "docker", "gvisor", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &SpecSummary{Image: "python:3.12", Runtime: tc.specRuntime, CPU: 0.5, MemoryMB: 1024}
+			cur := SandboxFrom(kubeview.Item{Placement: p("sb-1", "web", "team:a", 3), RV: 3}, "a", spec)
+			podSpec := map[string]any{"runtimeClassName": tc.class}
+			if tc.class == "" {
+				podSpec = map[string]any{"runtimeClassName": nil}
+			}
+			patch := map[string]any{"spec": map[string]any{"operatingMode": "Suspended", "podTemplate": map[string]any{"spec": podSpec}}}
+			m, err := mergeSandboxPatch(cur, spec, patch, time.Unix(1700000000, 0))
+			if got := err == nil; got != tc.want {
+				t.Fatalf("accepted = %v (%v), want %v", got, err, tc.want)
+			}
+			if !tc.want && !strings.Contains(err.Error(), "runtimeClassName") {
+				t.Fatalf("refusal = %v, want runtimeClassName named", err)
+			}
+			if tc.want && m.mode != OperatingModeSuspended {
+				t.Fatalf("mode = %q, want Suspended", m.mode)
+			}
+		})
+	}
+}

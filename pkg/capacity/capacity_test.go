@@ -1292,3 +1292,45 @@ func TestSnapshotCanAdmitGaugeZeroWhenNodeOwnsNoSandboxes(t *testing.T) {
 		t.Fatalf("back to a worker: gauge=%d, want 1", hostPressureCanAdmit.Value())
 	}
 }
+
+// TestSnapshotReportsDefaultRuntime: the heartbeat carries the default a
+// create that names no runtime gets here, so cluster placement judges the
+// node by what it will fill in. A host that sets none reports none (an
+// older build's heartbeat reads the same), and the field survives the JSON
+// the capacity lease fetches.
+func TestSnapshotReportsDefaultRuntime(t *testing.T) {
+	for _, def := range []string{"gvisor", "docker", ""} {
+		a := New(HostInfo{CPUCores: 1, MemoryTotalMB: 100, SupportedRuntimes: []string{"docker", "gvisor"}, DefaultRuntime: def}, Limits{}, nil)
+		raw, err := json.Marshal(a.Snapshot())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var snap Snapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.DefaultRuntime != def {
+			t.Errorf("DefaultRuntime = %q, want %q", snap.DefaultRuntime, def)
+		}
+		if def == "" && strings.Contains(string(raw), "default_runtime") {
+			t.Errorf("an unset default is left out of the heartbeat: %s", raw)
+		}
+	}
+}
+
+// TestRequestDefaultRuntimeFloorJSON: the floor crosses the agent's
+// select-placement RPC by name, and a request without one (a create that
+// named a runtime) does not carry the key.
+func TestRequestDefaultRuntimeFloorJSON(t *testing.T) {
+	raw, err := json.Marshal(Request{DefaultRuntimeFloor: "gvisor"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Request
+	if err := json.Unmarshal(raw, &back); err != nil || back.DefaultRuntimeFloor != "gvisor" {
+		t.Fatalf("round trip = %+v, %v (%s)", back, err, raw)
+	}
+	if raw, _ := json.Marshal(Request{Runtime: "docker"}); strings.Contains(string(raw), "DefaultRuntimeFloor") {
+		t.Fatalf("no floor, no key: %s", raw)
+	}
+}

@@ -310,3 +310,54 @@ func TestRuntimeNotOfferedError(t *testing.T) {
 		t.Fatalf("OfferedRuntimes(nil) = %v, want none", got)
 	}
 }
+
+// TestDefaultRuntimeMeetsFloor: a node's own default may serve a create
+// that names no runtime only when it is never weaker than the placing
+// node's default. Runc is the floor no default goes below; any other floor
+// is met only by itself, and an unknown default meets none.
+func TestDefaultRuntimeMeetsFloor(t *testing.T) {
+	for _, tc := range []struct {
+		def, floor string
+		want       bool
+	}{
+		{RuntimeDocker, RuntimeDocker, true},
+		{RuntimeGvisor, RuntimeDocker, true},
+		{RuntimeGvisor, "", true},
+		{RuntimeDocker, "", true},
+		{RuntimeGvisor, RuntimeGvisor, true},
+		{RuntimeDocker, RuntimeGvisor, false},
+		{RuntimeKata, RuntimeGvisor, false},
+		{"", RuntimeDocker, false},
+		{"", "", false},
+	} {
+		if got := DefaultRuntimeMeetsFloor(tc.def, tc.floor); got != tc.want {
+			t.Errorf("DefaultRuntimeMeetsFloor(%q, %q) = %v, want %v", tc.def, tc.floor, got, tc.want)
+		}
+	}
+}
+
+// TestDefaultRuntimeNotOfferedError: the offered list leads the message,
+// the default it could not place is named unless it is runc, the cause
+// follows, and the error unwraps to the cause.
+func TestDefaultRuntimeNotOfferedError(t *testing.T) {
+	cause := ErrRuntimeNotImplemented
+	offered := OfferedRuntimes(map[string]int{RuntimeDocker: 2})
+	for _, tc := range []struct {
+		err  *DefaultRuntimeNotOfferedError
+		want string
+	}{
+		{&DefaultRuntimeNotOfferedError{Default: RuntimeGvisor, Offered: offered, Err: cause},
+			`no runtime named, and no node runs the default runtime "gvisor" (offered: docker; name one in runtime): ` + cause.Error()},
+		{&DefaultRuntimeNotOfferedError{Default: RuntimeDocker, Offered: offered},
+			`no runtime named, and no node runs a default runtime it offers (offered: docker; name one in runtime)`},
+		{&DefaultRuntimeNotOfferedError{},
+			`no runtime named, and no node runs a default runtime it offers (offered: none; name one in runtime)`},
+	} {
+		if got := tc.err.Error(); got != tc.want {
+			t.Errorf("Error() = %q, want %q", got, tc.want)
+		}
+		if tc.err.Unwrap() != tc.err.Err {
+			t.Errorf("Unwrap() = %v, want %v", tc.err.Unwrap(), tc.err.Err)
+		}
+	}
+}

@@ -22,6 +22,14 @@ import (
 // placement path (cluster_handler.go capacityRequestFromCreate) cannot drift —
 // a recreated sandbox that requests fewer resources than the original would
 // silently lose its disk/GPU/runtime gating.
+//
+// A spec that names no runtime keeps Runtime empty: the node that runs it
+// fills in its own default, so placement judges each node by that default
+// (runtimeFor), never as docker. A docker guess sent such a create only to
+// runc nodes, which on a cluster of gVisor-only pools is none at all and on
+// a cluster with a runc pool is a weaker wall than the operator's default.
+// Every derived field below reads the same for an empty runtime as for any
+// container runtime, the only kind a node's default can be.
 func capacityRequestFromSpec(spec *models.CreateSandboxRequest) capacity.Request {
 	if spec == nil {
 		return capacity.Request{CPU: models.DefaultCPU, MemoryMB: models.DefaultMemoryMB, DiskGB: models.DefaultDiskGB}
@@ -42,9 +50,6 @@ func capacityRequestFromSpec(spec *models.CreateSandboxRequest) capacity.Request
 	templateID := strings.TrimSpace(spec.TemplateID)
 	if templateID != "" && runtimeName == "" {
 		runtimeName = models.RuntimeFirecracker
-	}
-	if runtimeName == "" {
-		runtimeName = models.RuntimeDocker
 	}
 	out := capacity.Request{
 		CPU:        cpu,
@@ -624,10 +629,17 @@ func nodeFitVerdict(m Member, req capacity.Request, extraReserved capacity.Reque
 	if !models.LabelsSatisfy(cap.Labels, req.Labels) {
 		return fitIncompatible
 	}
-	if req.Runtime != "" && len(cap.SupportedRuntimes) > 0 {
+	// A create that names no runtime runs the peer's own default; it must
+	// meet the placing node's default and be one the peer offers, like a
+	// named runtime.
+	runtimeName, ok := runtimeFor(req, cap)
+	if !ok {
+		return fitIncompatible
+	}
+	if runtimeName != "" && len(cap.SupportedRuntimes) > 0 {
 		supported := false
 		for _, r := range cap.SupportedRuntimes {
-			if r == req.Runtime {
+			if r == runtimeName {
 				supported = true
 				break
 			}
@@ -690,19 +702,45 @@ func nodeFitVerdict(m Member, req capacity.Request, extraReserved capacity.Reque
 	return fitOK
 }
 
-// freeSlotsAfterPending returns how many slots m's pool for req.Runtime has
-// left once the reservations in flight to m are counted, and the pool's size.
-// Every runtime the pool serves counts: on a containerd node a pending gVisor
-// create takes a netns a docker create could have had. ok=false when m reports
-// no pool for the runtime.
+// runtimeFor is the runtime req runs as on a peer that reports cap, and
+// whether the peer may take req at all. A named runtime is itself. A create
+// that names none runs the peer's own default (Snapshot.DefaultRuntime),
+// which must meet req.DefaultRuntimeFloor (models.DefaultRuntimeMeetsFloor),
+// so it never gets a weaker wall than the placing node's default. A peer
+// that reports no default (an older build) is judged as it was before, as
+// docker, and only under a runc floor: under any other its unknown default
+// might be the weaker one. Whether the peer offers the runtime is the
+// caller's check (nodeFitVerdict), the same as for a named one.
+func runtimeFor(req capacity.Request, cap capacity.Snapshot) (string, bool) {
+	if req.Runtime != "" {
+		return req.Runtime, true
+	}
+	def := cap.DefaultRuntime
+	if def == "" {
+		def = models.RuntimeDocker
+	}
+	return def, models.DefaultRuntimeMeetsFloor(def, req.DefaultRuntimeFloor)
+}
+
+// freeSlotsAfterPending returns how many slots m's pool for the runtime req
+// runs as there (runtimeFor) has left once the reservations in flight to m
+// are counted, and the pool's size. Every runtime the pool serves counts: on
+// a containerd node a pending gVisor create takes a netns a docker create
+// could have had. A reservation in flight that named no runtime (counted
+// under "") runs m's default, so it counts against the pool that serves
+// that. ok=false when m reports no pool for the runtime.
 func freeSlotsAfterPending(m Member, req capacity.Request, pendingByRuntime map[string]int) (free, total int, ok bool) {
-	pool, ok := m.Capacity.SlotPoolFor(req.Runtime)
+	runtimeName, _ := runtimeFor(req, m.Capacity)
+	pool, ok := m.Capacity.SlotPoolFor(runtimeName)
 	if !ok {
 		return 0, 0, false
 	}
 	free = pool.Free
 	for _, rt := range pool.Runtimes {
 		free -= pendingByRuntime[rt]
+	}
+	if def, _ := runtimeFor(capacity.Request{}, m.Capacity); pool.Serves(def) {
+		free -= pendingByRuntime[""]
 	}
 	return free, pool.Total, true
 }
