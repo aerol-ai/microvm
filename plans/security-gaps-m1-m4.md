@@ -1351,15 +1351,40 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
    measures by how much. v2: `dm-verity` over a reproducible `erofs` image,
    with its root hash in PCR16, so the host can cache images again.
 4. **Secrets are opened only inside the guest.**
-   - **With AWS KMS custody** (`pkg/secrets/awskms.go`): the env's data key
-     is wrapped by the customer's KMS key. The key policy lets AerolVM's
-     servers wrap (`GenerateDataKey`, `Encrypt`) but allows `Decrypt` only
-     with `kms:RecipientAttestation:ImageSha384` (PCR0) and the PCR17
-     values of the profiles the customer allows. The KMS encryption context
-     carries the sandbox ID, so one sandbox's env cannot open in another.
-     The guest asks KMS itself, over TLS, through the worker's network. The
-     worker carries only ciphertext. **After sealing, not even our servers
-     can read that env.**
+   - **With AWS KMS custody: a sealed env** (owner's M3 decision A,
+     2026-12-02; built in PRs 4–6b and #1620 below).
+     - *Who seals:* the caller, on its own machine: the SDK, the CLI or
+       the local MCP server. No server wraps the env, so no server ever
+       holds it in the clear.
+     - *The key:* a second customer KMS key, the env key
+       (`ECC_NIST_P256`, `KEY_AGREEMENT`, same region as the disk key).
+       Its public half goes to the callers and to every node
+       (`SB_CONFIDENTIAL_ENV_KEY_ARN`, `SB_CONFIDENTIAL_ENV_PUBLIC_KEY`).
+       The caller passes the public key itself and refuses a server that
+       names another, so a server cannot pick the key.
+     - *The box:* `pkg/envbox`, format `aerolvm-envbox/1`: a one-time
+       P-256 key, ECDH, HKDF-SHA256, AES-256-GCM. Its header names the
+       env key, the image digest, the profile (`sealed` only), the owner
+       and the command.
+     - *The server:* checks the header against the create, keeps only the
+       box and its digest, and places the sandbox only on a worker with
+       the same env key. The guest measures the digest into PCR16
+       (`env=`), so a server releases the token (D12) only to a guest that
+       carries the env the server recorded.
+     - *The guest:* before the hand-off (PCR20) it calls
+       `kms:DeriveSharedSecret` as the team role, with a Recipient. The
+       env key's policy allows that only with the disk key's attestation
+       conditions (PCR0, PCR17, PCR19, PCR20 not yet extended) and carries
+       the same Denies; KMS answers encrypted to the guest's key. The
+       guest opens the box, checks the header against its own image,
+       profile, owner and command, and gives the env to toolboxd in memory
+       (a memfd), never on disk.
+     - *Why no encryption context:* KMS takes none on
+       `DeriveSharedSecret`, so the binding to one sandbox comes from the
+       server's PCR16 record and the guest's header check, not from
+       `kms:EncryptionContext`.
+     - *Result:* the worker carries only ciphertext. **No AerolVM server
+       or worker can read that env.**
    - **Whose identity signs the KMS call** (eng review D7): the sandbox's
      own. The server mints the sandbox's OIDC token
      (`internal/cloudidentity`) and encrypts it to the guest's attested key;
@@ -1384,7 +1409,10 @@ secrets and EBS visible to the host. We can cover 1, 2 and 3 in v1, and 4 in v2.
      review D12), PCR17 an allowed profile, PCR18 the right sandbox,
      PCR19 the KMS settings it expects, a fresh nonce a server made (PCR4,
      the instance, is not checked in v1: owner change to D12, 2026-12-03).
-     Then it sends the env encrypted to the key in the document.
+     Then it sends the env encrypted to the key in the document. **Not
+     built in v1:** a sealed env needs a KMS node. A server key ring for
+     Vault, OpenBao or HSM custody (option B) waits until a buyer asks
+     (TODOS.md).
    - **Cloud tokens** (`internal/cloudidentity`): the server mints the
      token and encrypts it to the guest's attested key, only after the same
      check, PCR16 included. Because the guest can reach KMS only with this
@@ -1439,10 +1467,12 @@ v1: the guest kernel and initrd build with published PCRs; `aerolvm-guest-init`
 and the PCR16–18 measurements; toolboxd profiles; layers checked and
 unpacked in the guest, with an encrypted disk; KMS release with
 `CiphertextForRecipient`; the server-side document checker for the other
-custody providers; cloud tokens encrypted to the guest; refusing inspection
-and injection; attestation in the audit log; a `confidential` create field
-in the API and all five SDKs (`/add-v1-endpoint`, `/add-sdk-method`); docs
-page `confidential-sandboxes.mdx`.
+custody providers (their env release is option B, on a buyer's ask); cloud
+tokens encrypted to the guest; refusing inspection and injection;
+attestation in the audit log; a `confidential` create field in the API and
+all five SDKs (`/add-v1-endpoint`, `/add-sdk-method`); a sealed env, sealed
+by the caller and opened in the guest with `DeriveSharedSecret` (point 4);
+docs page `confidential-sandboxes.mdx`.
 
 v2: the in-guest TLS channel and its checks in all five SDKs; `dm-verity`
 images.
@@ -1616,6 +1646,26 @@ M3c: on request.
   sandboxes. On a single node root holds the signing key, so the key
   policy alone cannot stop it booting a guest with its own agent: the
   docs say so.
+- **Built: the `confidential` create field and the sealed env (owner's
+  M3 decisions of 2026-12-02, option A).** Merged in this order (merge
+  commits from `git rev-parse`):
+
+  | Order | PR | What | Merge commit |
+  |---|---|---|---|
+  | 1 | M3 PR 0, #1578 | live kit step `kms-ecdh-spike`: KMS `DeriveSharedSecret` with a Recipient works from our guest | `e414e07589046e7d39b5502fa5903e2368cbd447` |
+  | 2 | M3 PR 2, #1577 | the `confidential` create field, server side: the field and its checks, the stored profile, placement only on a node that takes it, `GET /v1/confidential` | `ebb335cff28a2dd2ee3c215cb9a1592e6e9a2a2b` |
+  | 3 | M3 PR 3, #1580 | the `confidential` create option in all five SDKs | `f28f69e2e20bafc5cf8b2d3ab64c6743955f04dc` |
+  | 4 | M3 PR 1, #1585 | guests run and measure their program (PCR16 `cmd=`) | `a72d69cc6e71097c526cc25cbfe85b699930786a` |
+  | 5 | M3 PR 4, #1600 | sealed env, server and guest: `pkg/envbox`, PCR16 `env=`, the guest's `DeriveSharedSecret`, cluster ops version 25 | `c92b181b3617d4651e21cde7da6f0ae67596333e` |
+  | 6 | #1620 | placement sends a sealed-env sandbox only to a worker with its env key | `1eb656935e5098c97174dfb8e35836e1e093b2d3` |
+  | 7 | M3 PR 5, #1622 | sealing in all five SDKs: the caller's env key pinned, a missing env digest refused, the delete rule for a wrong sandbox | `007f75642106b88e24029e8b47704a7d8788348b` |
+  | 8 | M3 PR 6, #1624 | the CLI (`--confidential`, `--sealed-env`, `--env-key-file`) and the MCP `confidential` input; facade refusal tests | `2ba744735aebb823f4809598358f4ce6ad6f3bf1` |
+  | 9 | M3 PR 6b, #1627 | an AWS role for confidential creates in the CLI (`--role-tag`, `--aws-role-arn`) and the local MCP server (flags or `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN`, never a tool argument); the MCP default idle stop left out of a confidential create with no role; MCP timers of `0` mean off | `c341dc5700c9718627b055f0ba2bddb6aaee16f3` |
+  | 10 | M3 PR 7, #1625 | docs (`confidential-sandboxes.mdx`, `cli.mdx`, `mcp.mdx`, `firecracker-architecture.mdx`, `hardware-isolation-on-eks.mdx`), this plan, TODOS.md | merge SHA added after merge |
+
+  Open after PR 7 (TODOS.md): option B for Vault, OpenBao and HSM
+  custody; the 409 for a sealed env no worker opens while the env key
+  changes.
 
 **The live check for the first PR** (owner-approved, about $0.05: one
 m7i.xlarge with Nitro Enclaves for under 30 minutes, the `spb.sh` kit's

@@ -154,7 +154,260 @@ Agents forget to clean up, so sandboxes made through MCP clean up after themselv
 - They are **deleted after 24 hours idle**.
 - An agent can create **at most 5 sandboxes per session**, so an agent stuck in a loop cannot fill your server. Pinned mode has no such limit, because it uses one sandbox.
 
-Change these with `--stop-if-idle`, `--destroy-if-idle` and `--max-creates` (`0` means no limit). `--keep` turns the idle timers off.
+Change these with `--stop-if-idle`, `--destroy-if-idle` and `--max-creates`:
+
+- **`0` turns a limit off.** `--stop-if-idle 0` means no idle stop, and `--destroy-if-idle 0` means no idle delete. With both, an idle sandbox is never stopped or deleted, unless the agent sets `destroy_if_idle_minutes` on its create. `--max-creates 0` means no limit on creates.
+- **`--keep` turns both idle timers off.** A timer you also set with `--stop-if-idle` or `--destroy-if-idle` is still used.
+
+Up to v0.7.7, the CLI read `0` as "use the default", and `--keep` also dropped a timer you set. Check your settings if you relied on either.
+
+## Confidential sandboxes
+
+`sandbox_create` takes a `confidential` argument, so the agent can make a [confidential sandbox](/confidential-sandboxes/): a `firecracker-nitro` VM whose memory the server cannot read. Its image must be named by its digest (`repo@sha256:...`).
+
+| `confidential` | What the agent gets |
+|---|---|
+| `sealed` | The server also cannot run commands or read files in it, so `exec` and the file tools do not work on it. The sandbox runs its image's own program, and you reach it over the network. |
+| `open` | `exec` and the file tools work. `env` is refused. |
+| left out | An ordinary sandbox. |
+
+`sandbox_create` and `sandbox_list` show a confidential sandbox's profile in their `confidential` field, so the agent knows why `exec` is refused on a sealed one. Pinned mode and the [web endpoint](#connect-over-the-web) cannot create a confidential sandbox.
+
+### Give it secrets
+
+On a confidential create, `env` becomes a [sealed env](/confidential-sandboxes/#sealed-env). The MCP server seals it on your machine, to your env key, before it leaves. Only the sandbox can open it. Your AerolVM server never sees the values.
+
+A sealed env also needs an AWS role: only a node with your KMS key opens a sealed env, and that node takes a confidential sandbox only with an AWS role. Use the role you set up in [Step 1](/confidential-sandboxes/#step-1-let-the-sandbox-assume-your-role) of the confidential guide. Its role tag must be on your team's [identity allow list](/sandbox-cloud-identity/#step-1-allow-a-role-tag-for-a-team).
+
+| Setting | Flag | Or this variable (both, for the role) |
+|---|---|---|
+| The env key | `--env-key-file F` | `AEROLVM_ENV_KEY_FILE` |
+| The AWS role | `--role-tag T` and `--aws-role-arn A` | `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN` |
+
+- **You choose the key and the role, not the agent.** The MCP server reads them once, when it starts. No tool argument can set a key or a role.
+- **Only confidential sandboxes get the role.** The agent's ordinary sandboxes get no cloud identity.
+- **Flags win over variables.** The server reads the role variables only when you set neither role flag.
+- **A bad flag stops the server.** For example: the `--env-key-file` file is missing, empty or too big, or you set only one of `--role-tag` and `--aws-role-arn`.
+- **A bad variable only prints a warning.** The server then starts without that setting. Your shell passes variables to every program it starts, and most sessions never make a confidential sandbox, so a stale variable should not stop them.
+
+If a setting is missing, the server still starts. Here is what then happens to a confidential create:
+
+| Missing setting | Create with `env` | Create without `env` |
+|---|---|---|
+| Env key | Refused before anything is sent, with `invalid_argument`. | Sent. |
+| AWS role | Refused before anything is sent, with `confidential_refused`. | Sent. A node with KMS refuses it. |
+
+Each refusal has a hint that says which setting to add.
+
+The key file is the text `aws kms get-public-key --query PublicKey --output text` prints, or PEM, or DER. Your operator gives it to you. Add the flags to the server's command, with the file's full path:
+
+<Tabs syncKey="mcp-client">
+  <TabItem label="Claude Code">
+    The plugin has no setting for the env key or the role yet. Add the MCP server by hand instead, in a terminal where `SB_PAT_TOKEN` is set:
+
+    ```bash
+    claude mcp add aerolvm -e SB_API_URL=http://localhost:21212 -e SB_PAT_TOKEN="$SB_PAT_TOKEN" -- \
+      aerolvm mcp --env-key-file /path/to/env-key.txt \
+      --role-tag confidential --aws-role-arn arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential
+    ```
+  </TabItem>
+  <TabItem label="Claude Desktop">
+    In `claude_desktop_config.json`, add the three flags to `args`:
+
+    ```json
+    {
+      "mcpServers": {
+        "aerolvm": {
+          "command": "aerolvm",
+          "args": [
+            "mcp",
+            "--env-key-file", "/path/to/env-key.txt",
+            "--role-tag", "confidential",
+            "--aws-role-arn", "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"
+          ],
+          "env": {
+            "SB_API_URL": "http://localhost:21212",
+            "SB_PAT_TOKEN": "<paste your AerolVM token>"
+          }
+        }
+      }
+    }
+    ```
+  </TabItem>
+  <TabItem label="Cursor">
+    In `.cursor/mcp.json`, add the three flags to `args`:
+
+    ```json
+    {
+      "mcpServers": {
+        "aerolvm": {
+          "command": "aerolvm",
+          "args": [
+            "mcp",
+            "--env-key-file", "/path/to/env-key.txt",
+            "--role-tag", "confidential",
+            "--aws-role-arn", "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"
+          ],
+          "env": {
+            "SB_API_URL": "http://localhost:21212",
+            "SB_PAT_TOKEN": "${env:SB_PAT_TOKEN}"
+          }
+        }
+      }
+    }
+    ```
+  </TabItem>
+  <TabItem label="VS Code">
+    In `.vscode/mcp.json`, add the three flags to the server's `args`:
+
+    ```json
+    {
+      "servers": {
+        "aerolvm": {
+          "type": "stdio",
+          "command": "aerolvm",
+          "args": [
+            "mcp",
+            "--env-key-file", "/path/to/env-key.txt",
+            "--role-tag", "confidential",
+            "--aws-role-arn", "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"
+          ],
+          "env": {
+            "SB_API_URL": "http://localhost:21212",
+            "SB_PAT_TOKEN": "${input:aerolvm-token}"
+          }
+        }
+      }
+    }
+    ```
+
+    Keep the `inputs` block from [Set up your AI tool](#set-up-your-ai-tool).
+  </TabItem>
+  <TabItem label="Other clients">
+    Add the arguments `--env-key-file /path/to/env-key.txt --role-tag confidential --aws-role-arn <your role's ARN>` after `mcp`. Or set `AEROLVM_ENV_KEY_FILE`, `AEROLVM_ROLE_TAG` and `AEROLVM_AWS_ROLE_ARN`, next to `SB_API_URL` and `SB_PAT_TOKEN`.
+  </TabItem>
+</Tabs>
+
+`aerolvm mcp config <client>` with the same three flags prints the setup with them in it. The key file holds only the public half of the key, so its path is safe to put in a config file.
+
+**If the name already exists,** `sandbox_create` returns that sandbox, as it does for any name. It looks the name up before it seals, so it does not seal or send the env, and the sandbox keeps the env it was made with. The result says so to the agent, in `env_not_applied`:
+
+```text
+this sandbox already existed, so the env in this call was not applied: it keeps the env it was made with. To change it, destroy the sandbox and create it again
+```
+
+`sandbox_create` refuses an existing sandbox with `conflict` when:
+
+- the sandbox is not confidential;
+- it runs the other profile;
+- it runs as another AWS role;
+- it has no sealed env, and the call has `env`.
+
+The AWS role must match because the guest measures it (PCR19), and your key policy pins that measurement. A different role tag only prints a warning to the MCP server's log (stderr).
+
+**Idle timers.** If you give the MCP server no AWS role, its confidential sandboxes can only run on nodes without KMS. Those nodes cannot stop a confidential sandbox, so they refuse stop timers. So on those creates the MCP server leaves out its default 30-minute idle stop. It still sends the 24-hour idle delete. A `--stop-if-idle` you set yourself is always sent, so those creates fail. If you make confidential sandboxes without an AWS role, leave `--stop-if-idle` unset, or set it to `0`.
+
+### The web endpoint never seals
+
+The [web endpoint](#connect-over-the-web) runs on your server, not on your machine. Any env sent to it has already reached the server in the clear, so it is too late to seal it. So the web endpoint never makes a confidential sandbox. It is always pinned, its address has no `confidential` parameter, and it refuses `role_tag` and `aws_role_arn` as unknown parameters. To give a confidential sandbox secrets, use an SDK, the CLI, or the local MCP server.
+
+### Same thing from the SDK
+
+This is a confidential create with a sealed env and an AWS role, in code:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { readFileSync } from "node:fs";
+
+    const sandbox = await client.create({
+      image: "registry.example.com/payments/api@sha256:<64 hex digits>",
+      identity: { roleTag: "confidential", awsRoleArn: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential" },
+      confidential: {
+        profile: "sealed",
+        env: { DB_PASSWORD: process.env.DB_PASSWORD! },
+        envKey: readFileSync("/path/to/env-key.txt", "utf8"),
+      },
+    });
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    import os
+
+    with open("/path/to/env-key.txt") as f:
+        env_key = f.read()
+
+    sandbox = client.create(
+        image="registry.example.com/payments/api@sha256:<64 hex digits>",
+        identity={"roleTag": "confidential", "awsRoleArn": "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"},
+        confidential={"profile": "sealed", "env": {"DB_PASSWORD": os.environ["DB_PASSWORD"]}, "env_key": env_key},
+    )
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    envKey, err := os.ReadFile("/path/to/env-key.txt")
+    if err != nil {
+        log.Fatal(err)
+    }
+    opts := sdktypes.CreateSandboxOptions{
+        Image:        "registry.example.com/payments/api@sha256:<64 hex digits>",
+        Identity:     &sdktypes.IdentityOptions{RoleTag: "confidential", AWSRoleARN: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"},
+        Confidential: &sdktypes.ConfidentialOptions{Profile: "sealed"},
+    }
+    if err := client.SealEnv(ctx, &opts, envKey, map[string]string{"DB_PASSWORD": os.Getenv("DB_PASSWORD")}); err != nil {
+        log.Fatal(err)
+    }
+    sandbox, err := client.Create(ctx, opts)
+    if err != nil {
+        log.Fatal(err)
+    }
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use std::collections::HashMap;
+    use aerolvm_sdk::{ConfidentialOptions, CreateOptions, IdentityOptions};
+
+    let sandbox = client.create(CreateOptions {
+        image: "registry.example.com/payments/api@sha256:<64 hex digits>".into(),
+        identity: Some(IdentityOptions {
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential".into(),
+            ..Default::default()
+        }),
+        confidential: Some(ConfidentialOptions {
+            profile: Some("sealed".into()),
+            env: Some(HashMap::from([("DB_PASSWORD".to_string(), std::env::var("DB_PASSWORD")?)])),
+            env_key: Some(std::fs::read("/path/to/env-key.txt")?),
+        }),
+        ..Default::default()
+    })?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    import java.nio.file.Files;
+    import java.nio.file.Path;
+    import java.util.Map;
+    import ai.aerol.microvm.model.ConfidentialOptions;
+    import ai.aerol.microvm.model.IdentityOptions;
+
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage("registry.example.com/payments/api@sha256:<64 hex digits>")
+        .setIdentity(new IdentityOptions()
+            .setRoleTag("confidential")
+            .setAwsRoleArn("arn:aws:iam::ACCOUNT_ID:role/aerolvm-payments-confidential"))
+        .setConfidential(new ConfidentialOptions()
+            .setProfile("sealed")
+            .setEnv(Map.of("DB_PASSWORD", System.getenv("DB_PASSWORD")))
+            .setEnvKey(Files.readString(Path.of("/path/to/env-key.txt")))));
+    ```
+  </TabItem>
+</Tabs>
+
+See [Sealed env](/confidential-sandboxes/#sealed-env) for what the SDK checks and the errors it can return.
 
 ## Reference
 
