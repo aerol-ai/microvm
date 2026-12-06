@@ -3,12 +3,14 @@ package safety
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -427,6 +429,82 @@ func TestEKSStackWorkerTypesHaveSizes(t *testing.T) {
 	}
 	if d := node(stack, "Parameters", "WorkerInstanceType", "Default"); d == nil || !slices.Contains(sizes, d.Value) {
 		t.Errorf("the default worker type has no size")
+	}
+}
+
+// TestEKSStackWorkerAllocatable: each worker type's AllocMiB, and
+// NestedAllocMiB for the m8i of its size, is what Karpenter, as the
+// installer sets it up, plans a new machine of that type to offer: its
+// memory, less the installer's vmMemoryOverheadPercent, less the EKS
+// AL2023 kubelet's reserve (11 MiB a pod plus 255 MiB, and 100 MiB for
+// the eviction threshold). The pods are nodeadm's max pods
+// (awslabs/amazon-eks-ami, nodeadm/internal/kubelet/instance-info.jsonl:
+// ENIs x (IPv4 addresses per ENI - 1) + 2). The worker pod asks for it
+// less 1 GiB, so Karpenter buys the machine and the pod fits there.
+func TestEKSStackWorkerAllocatable(t *testing.T) {
+	stack := eksStack(t)
+	pods := map[string]int{
+		"m7i.xlarge": 58, "m7i.2xlarge": 58, "m7i.4xlarge": 234, "m7i.8xlarge": 234,
+		"m8i.xlarge": 118, "m8i.2xlarge": 118, "m8i.4xlarge": 394, "m8i.8xlarge": 492,
+	}
+	m := regexp.MustCompile(`--set settings\.vmMemoryOverheadPercent=([0-9.]+) `).FindStringSubmatch(eksInstallerScript(t, stack))
+	if m == nil {
+		t.Fatal("the installer does not set Karpenter's vmMemoryOverheadPercent")
+	}
+	overhead, _ := strconv.ParseFloat(m[1], 64)
+	types := node(stack, "Mappings", "WorkerMachine")
+	for _, name := range mappingKeys(types) {
+		gib, _ := strconv.Atoi(node(types, name, "MemoryGiB").Value)
+		total := gib * 1024
+		for col, typ := range map[string]string{"AllocMiB": name, "NestedAllocMiB": "m8i." + strings.SplitN(name, ".", 2)[1]} {
+			if _, ok := pods[typ]; !ok {
+				t.Errorf("%s: no max pods for %s; add them from nodeadm's instance-info.jsonl", name, typ)
+				continue
+			}
+			want := total - int(math.Ceil(float64(total)*overhead)) - (11*pods[typ] + 255) - 100
+			if got := node(types, name, col); got == nil || got.Value != strconv.Itoa(want) {
+				t.Errorf("%s: %s is %v, want %d (Karpenter's plan for a new %s)", name, col, got, want, typ)
+			}
+		}
+	}
+	// The docs' table (kubernetes/node-pools.mdx, "How big each worker is")
+	// says the same: Karpenter's default plan (7.5%) and the stack's.
+	docs := readRepoFile(t, "docs", "src", "content", "docs", "kubernetes", "node-pools.mdx")
+	rows := regexp.MustCompile("(?m)^\\| `(m[78]i\\.[0-9]*xlarge)` \\| ([0-9]+) \\| ([0-9]+) \\|$").FindAllStringSubmatch(docs, -1)
+	if len(rows) != 8 {
+		t.Fatalf("node-pools.mdx has %d machine rows in its worker size table, want 8", len(rows))
+	}
+	for _, r := range rows {
+		gib, _ := strconv.Atoi(node(types, "m7i."+strings.SplitN(r[1], ".", 2)[1], "MemoryGiB").Value)
+		total := gib * 1024
+		col := map[bool]string{true: "AllocMiB", false: "NestedAllocMiB"}[strings.HasPrefix(r[1], "m7i.")]
+		if def := total - (total*75+999)/1000 - (11*pods[r[1]] + 255) - 100; r[2] != strconv.Itoa(def) {
+			t.Errorf("node-pools.mdx: %s with Karpenter's default settings is %s, want %d", r[1], r[2], def)
+		}
+		if stack := node(types, "m7i."+strings.SplitN(r[1], ".", 2)[1], col).Value; r[3] != stack {
+			t.Errorf("node-pools.mdx: %s at 4%% is %s; the stack has %s", r[1], r[3], stack)
+		}
+	}
+	// Live run m2e-1206a: a new m8i.xlarge offered 14052 MiB, and the
+	// worker pod, sized at 92% of the machine less 1 GiB (14049 MiB), left
+	// 3 MiB for the DaemonSets, too little. Now it leaves nearly all of
+	// the 1 GiB kept for them.
+	nested, _ := strconv.Atoi(node(types, "m7i.xlarge", "NestedAllocMiB").Value)
+	if room := 14052 - (nested - 1024); room < 900 {
+		t.Errorf("on m2e-1206a's m8i.xlarge (14052 MiB) the nested worker pod leaves %d MiB for the DaemonSets, want 900 or more", room)
+	}
+	props := node(stack, "Resources", "Install", "Properties")
+	for env, col := range map[string]string{"WORKER_ALLOC_MIB": "AllocMiB", "NESTED_ALLOC_MIB": "NestedAllocMiB"} {
+		p := node(props, env)
+		if p == nil || p.Tag != "!FindInMap" || len(p.Content) != 3 || p.Content[0].Value != "WorkerMachine" ||
+			p.Content[1].Value != "WorkerInstanceType" || p.Content[2].Value != col {
+			t.Errorf("the Install resource does not pass the worker type's %s as %s", col, env)
+		}
+	}
+	// The installer tests run as a stack of the default type.
+	env := eksInstallerEnv()
+	if env["WORKER_ALLOC_MIB"] != node(types, "m7i.xlarge", "AllocMiB").Value || env["NESTED_ALLOC_MIB"] != node(types, "m7i.xlarge", "NestedAllocMiB").Value {
+		t.Errorf("eksInstallerEnv's WORKER_ALLOC_MIB %s and NESTED_ALLOC_MIB %s are not the m7i.xlarge row's", env["WORKER_ALLOC_MIB"], env["NESTED_ALLOC_MIB"])
 	}
 }
 

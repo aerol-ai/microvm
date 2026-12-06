@@ -189,8 +189,8 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		"nodes-kvm.yaml":           {`role: "dry-node_role_name"`, `values: ["m8i.xlarge"]`, `volumeSize: "60Gi"`, "taints: [{ key: aerolvm.io/pool, value: firecracker-kvm"},
 		"nodes-nitro.yaml":         {`values: ["m7i.xlarge"]`, "pool='6G@0'", "    #!/bin/bash", "taints: [{ key: aerolvm.io/pool, value: firecracker-nitro"},
 		"values.yaml":              {"mode: cluster", `tag: "v0.0.0-m2eks.1"`, "zones: [us-east-1a, us-east-1b]", "defaultRuntime: gvisor"},
-		"values-kvm.yaml":          {"backend: kvm", "warmPool: { depth: 4 }", "machine: { cpu: 4, memoryGiB: 16 }", "minWorkers: 3"},
-		"values-nitro.yaml":        {"backend: nitro", "nitroMode: direct", `image: "public.ecr.aws/docker/library/alpine:3.20", vcpus: 1, memoryMB: 512`, "machine: { cpu: 4, memoryGiB: 9 }"},
+		"values-kvm.yaml":          {"backend: kvm", "warmPool: { depth: 4 }", "machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 13590 }", "minWorkers: 3"},
+		"values-nitro.yaml":        {"backend: nitro", "nitroMode: direct", `image: "public.ecr.aws/docker/library/alpine:3.20", vcpus: 1, memoryMB: 512`, "machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 7446 }"},
 		"values-confidential.yaml": {"nitroMode: confidential", "SB_FIRECRACKER_NITRO_PROFILE: sealed", `issuerURL: "https://aerol-itest-issuer-m2t-1.s3.us-east-1.amazonaws.com"`},
 		"build-job.yaml":           {"aerolvm-runtime:v0.0.0-m2eks.1", "X-Amz-Signature=dry&X-Amz-Expires=21600", `GUEST_URL, value: "none"`},
 	} {
@@ -822,55 +822,130 @@ func m2eLine(t *testing.T, name string) string {
 	return string(m)
 }
 
-// Before the chart: a pool machine must have room for the worker pod the
-// operator will ask for (the machine's memory x 0.92 less 1 GiB). A Nitro
-// machine sets its memory pool aside at boot; if that leaves too little,
-// nodes stops the run there, before any install.
+// m2eNodeJSON is a pool machine as `kubectl get node -o json` gives it:
+// Karpenter's instance-memory label, the kubelet's pod capacity and the
+// memory it offers to pods.
+func m2eNodeJSON(memMiB, pods, alloc string) string {
+	labels := `{}`
+	if memMiB != "" {
+		labels = `{"karpenter.k8s.aws/instance-memory": "` + memMiB + `"}`
+	}
+	return `{"metadata": {"labels": ` + labels + `}, "status": {"capacity": {"pods": "` + pods + `"}, "allocatable": {"memory": "` + alloc + `"}}}`
+}
+
+// m2eDaemonPods are the pods on a pool machine: DaemonSet pods asking for
+// the memory given (aws-node's init container asks for more than its
+// containers), and pods that are not the DaemonSets' (the probe pod, a
+// finished debug pod), which do not count.
+func m2eDaemonPods(mem string) string {
+	ds := `"ownerReferences": [{"kind": "DaemonSet"}]`
+	return `{"items": [
+  {"metadata": {"name": "aws-node-a", ` + ds + `}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {"requests": {"cpu": "25m"}}}, {"resources": {"requests": {"memory": "64Mi"}}}], "initContainers": [{"resources": {"requests": {"memory": "100M"}}}]}},
+  {"metadata": {"name": "ebs-csi-node-a", ` + ds + `}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {"requests": {"memory": "` + mem + `"}}}, {"resources": {"requests": {"memory": "40Mi"}}}]}},
+  {"metadata": {"name": "kube-proxy-a", ` + ds + `}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {}}]}},
+  {"metadata": {"name": "m2e-first-kvm"}, "status": {"phase": "Running"}, "spec": {"containers": [{"resources": {"requests": {"memory": "64Mi"}}}]}},
+  {"metadata": {"name": "node-debugger-a", "ownerReferences": []}, "status": {"phase": "Succeeded"}, "spec": {"containers": [{"resources": {"requests": {"memory": "8Gi"}}}]}}
+]}`
+}
+
+// The worker pod's size and room, from the pool's first machine
+// (pool_room). Live run m2e-1206a's m8i.xlarge offered 14052 MiB
+// (14389248Ki) with 118 pods; the worker pod then asked for 14049 MiB and
+// left 3 MiB for the DaemonSets. Now allocatableMemoryMiB is the smaller
+// of what the machine offers and what Karpenter plans a new one to offer
+// (13502 MiB there), less a Nitro machine's pool, and the worker pod asks
+// for that less 1 GiB: it must fit with the DaemonSets, or the run stops
+// before any install.
 func TestM2EKSNodeRoom(t *testing.T) {
 	for _, tc := range []struct {
-		alloc, mem string
-		pass       bool
+		name, pool, typ, node, dsMem string
+		pass                         bool
+		machine, want, stack         string
 	}{
-		{"15500000Ki", "16", true}, // about 15136 MiB; a 16 GiB machine needs 14064
-		{"9800000Ki", "16", false}, // about 9570 MiB: a 6 GiB pool's machine, sized as the stack does
-		{"9800000Ki", "", true},    // the default: 16 - 6 - 1 = 9 GiB needs 7463
-		{"15Gi", "", true},
-		{"7000Mi", "", false},
+		{name: "m2e-1206a's m8i.xlarge", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "40Mi", pass: true,
+			machine: "4 16 13502", want: "allocatable 14052 MiB (Karpenter plans 13502; pool 0), DaemonSets 176 MiB; the worker pod asks for 12478 MiB (allocatableMemoryMiB 13502)",
+			stack: "asks for 13051 MiB (allocatableMemoryMiB 14075); with the DaemonSets' 176 MiB and 14052 MiB here: fits"},
+		{name: "DaemonSets past the 1 GiB", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "1500Mi", pass: false,
+			machine: "4 16 13502", want: "worker pod 12478 MiB and DaemonSets 1636 MiB; allocatable 14052 MiB less the pool's 0",
+			stack: "with the DaemonSets' 1636 MiB and 14052 MiB here: does not fit"},
+		{name: "a machine offering less than Karpenter plans", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "13000Mi"), dsMem: "40Mi", pass: true,
+			machine: "4 16 13000", want: "allocatable 13000 MiB (Karpenter plans 13502; pool 0), DaemonSets 176 MiB; the worker pod asks for 11976 MiB (allocatableMemoryMiB 13000)",
+			stack: "and 13000 MiB here: does not fit"},
+		{name: "a type the stack does not offer", pool: "kvm", typ: "c8i.2xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "40Mi", pass: true,
+			machine: "8 16 13502", stack: "the one-click stack does not offer c8i.2xlarge"},
+		// The 6 GiB pool stays inside the 14712 MiB an m7i.xlarge offers.
+		{name: "an m7i.xlarge with a 6 GiB Nitro pool", pool: "nitro", typ: "m7i.xlarge", node: m2eNodeJSON("16384", "58", "15065088Ki"), dsMem: "40Mi", pass: true,
+			machine: "4 16 8018", want: "allocatable 14712 MiB (Karpenter plans 14162; pool 6144), DaemonSets 176 MiB; the worker pod asks for 6994 MiB (allocatableMemoryMiB 8018)",
+			stack: "asks for 7567 MiB (allocatableMemoryMiB 8591); with the DaemonSets' 176 MiB and 8568 MiB here: fits"},
+		// A pool bigger than what the machine offers leaves no worker pod.
+		{name: "a Nitro pool past what the machine offers", pool: "nitro", typ: "m7i.xlarge", node: m2eNodeJSON("16384", "58", "5000Mi"), dsMem: "40Mi", pass: false,
+			machine: "4 16 -1144", want: "worker pod -2168 MiB and DaemonSets 176 MiB; allocatable 5000 MiB less the pool's 6144",
+			stack: "and -1144 MiB here: does not fit"},
+		{name: "no instance-memory label", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("", "118", "14389248Ki"), dsMem: "40Mi", pass: false,
+			want: `machine ip-10-0-0-9: memory "", pods "118", allocatable 14052 MiB`},
+		{name: "a request in units the kit cannot read", pool: "kvm", typ: "m8i.xlarge", node: m2eNodeJSON("16384", "118", "14389248Ki"), dsMem: "1Ti", pass: false,
+			want: "machine ip-10-0-0-9: the DaemonSets' memory requests unread"},
 	} {
-		t.Run(tc.alloc+"/"+tc.mem, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			sd := t.TempDir()
-			if err := os.MkdirAll(filepath.Join(sd, "evidence"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			pre := "sd=" + sd + "\ndry=0\nname=m2t\nnworkers=3\nkvm_type=m8i.xlarge\nnitro_type=m7i.xlarge\nnitro_pool=6G@0\ndisk=60\n" +
-				"M2E_NITRO_MEM_GIB=" + tc.mem + "\n[ -n \"$M2E_NITRO_MEM_GIB\" ] || unset M2E_NITRO_MEM_GIB\n" +
-				"HERE=" + k8sFile(t, "m2-eks") + "\nREPO=" + repoRoot(t) + "\nALPINE=alpine\n" +
-				`gate() { :; }
-say() { echo "SAY $*"; }
+			nodeF, podsF := filepath.Join(sd, "node.json"), filepath.Join(sd, "pods.json")
+			mustWrite(t, nodeF, tc.node)
+			mustWrite(t, podsF, m2eDaemonPods(tc.dsMem))
+			pre := "sd=" + sd + "\ndry=0\nkvm_type=" + tc.typ + "\nnitro_type=" + tc.typ + "\nnitro_pool=6G@0\nREPO=" + repoRoot(t) + "\n" +
+				`say() { echo "SAY $*"; }
 result() { echo "RESULT $*"; }
-kr() { case "$*" in *allocatable*) echo "` + tc.alloc + `" ;; *"-o name"*) ;; *) echo ip-10-0-0-9 ;; esac; }
-k() { cat > /dev/null 2>&1 || true; }
-tfout() { echo '["us-east-1a","us-east-1b"]'; }
-wait_until() { return 0; }
-node_sh() { echo "NE=yes KVM=no POOL=nitro_enclaves.mempool=6G@0 SLOTS=4 KERNEL=6.18"; }
-ev() { cat > "$1"; }`
-			for _, fn := range []string{"pool_label", "pool_type", "cpus_of", "no_pool_nodes"} {
+kr() { case "$*" in "get node ip-10-0-0-9 -o json") cat ` + nodeF + ` ;; "get pods -A --field-selector spec.nodeName=ip-10-0-0-9 -o json") cat ` + podsF + ` ;; *) echo "kr $*" >&2; return 1 ;; esac; }`
+			for _, fn := range []string{"pool_type", "cpus_of", "karpenter_plan_mib"} {
 				pre += "\n" + m2eLine(t, fn)
 			}
-			out, code := m2eFuncs(t, pre, []string{"pool_mem_gib", "mib_of", "pool_nodes"}, `pool_nodes nitro`)
-			if tc.pass && (code != 0 || !strings.Contains(out, "RESULT PASS nitro-node-room")) {
-				t.Errorf("want room: exit %d\n%s", code, out)
+			out, code := m2eFuncs(t, pre, []string{"mib_of", "stack_alloc_mib", "daemonset_mib", "pool_room"}, `pool_room `+tc.pool+` ip-10-0-0-9`)
+			verdict := map[bool]string{true: "RESULT PASS " + tc.pool + "-node-room ", false: "RESULT FAIL " + tc.pool + "-node-room "}[tc.pass]
+			if (code == 0) != tc.pass || !strings.Contains(out, verdict+tc.want) {
+				t.Errorf("exit %d, want %q:\n%s", code, verdict+tc.want, out)
 			}
-			if !tc.pass && (code == 0 || !strings.Contains(out, "RESULT FAIL nitro-node-room") || !strings.Contains(out, "set M2E_NITRO_MEM_GIB lower")) {
-				t.Errorf("want a stop: exit %d\n%s", code, out)
+			got, _ := os.ReadFile(filepath.Join(sd, "machine-"+tc.pool))
+			if strings.TrimSpace(string(got)) != tc.machine {
+				t.Errorf("machine-%s is %q, want %q", tc.pool, got, tc.machine)
 			}
-			// The stack's own sizing (16 GiB on an xlarge), as evidence: it fits
-			// only on a machine with the 16 GiB worker's room.
-			fits := tc.alloc == "15500000Ki" || tc.alloc == "15Gi"
-			if want := map[bool]string{true: "fits", false: "does not fit"}[fits]; !strings.Contains(out, "RESULT INFO nitro-node-room-stack") || !strings.Contains(out, "MiB: "+want) {
-				t.Errorf("the stack's sizing line, want %q:\n%s", want, out)
+			if tc.stack != "" && (!strings.Contains(out, "RESULT INFO "+tc.pool+"-node-room-stack ") || !strings.Contains(out, tc.stack)) {
+				t.Errorf("the stack's line, want %q:\n%s", tc.stack, out)
 			}
 		})
+	}
+}
+
+// The one-click stack's figure for a pool, read from its WorkerMachine
+// map: the m8i's for KVM, the m7i's less this run's pool for Nitro (the
+// pool the machine has; 6 GiB here), and nothing for a type the stack does
+// not offer that way.
+func TestM2EKSStackAllocMiB(t *testing.T) {
+	pre := "nitro_pool=6G@0\nREPO=" + repoRoot(t)
+	for call, want := range map[string]string{
+		"kvm m8i.xlarge": "14075", "kvm m8i.4xlarge": "58225", "nitro m7i.xlarge": "8591", "nitro m7i.8xlarge": "116756",
+		"kvm m7i.xlarge": "", "nitro m8i.xlarge": "", "kvm m8i.large": "",
+	} {
+		out, code := m2eFuncs(t, pre, []string{"stack_alloc_mib"}, `echo "[$(stack_alloc_mib `+call+`)]"`)
+		if code != 0 || strings.TrimSpace(out) != "["+want+"]" {
+			t.Errorf("stack_alloc_mib %s = exit %d %q, want [%s]", call, code, out, want)
+		}
+	}
+}
+
+// install takes the worker pod's size from the nodes step; without it,
+// it says so before anything is installed.
+func TestM2EKSInstallNeedsTheNodesStep(t *testing.T) {
+	sd := t.TempDir()
+	pre := "sd=" + sd + "\n" + `gate() { :; }
+say() { echo "SAY $*"; }
+tfout() { echo "tfout $*" >&2; exit 9; }`
+	for _, body := range []string{"", "4 16\n", "4 16 x\n"} {
+		if body != "" {
+			mustWrite(t, filepath.Join(sd, "machine-nitro"), body)
+		}
+		out, code := m2eFuncs(t, pre, []string{"install"}, `install confidential`)
+		if code != 1 || !strings.Contains(out, "SAY install: no worker size in "+sd+"/machine-nitro; run nitro-nodes first") {
+			t.Errorf("machine-nitro %q: exit %d\n%s", body, code, out)
+		}
 	}
 }
 
@@ -894,17 +969,19 @@ sh_in() { case "$2" in "wget"*example.com*) echo REACHED;; *) echo BLOCKED;; esa
 }
 
 // m2eStopStub is a stand-in sandbox for f_stop_start: the stop answers
-// STOP_CODE and, unless NOOP is set, makes the status "stopped"; the start
-// answers START_CODE and makes it "started"; the boot ID is BOOT_AFTER
-// after the start; the counter answers each read from $sd/counts in turn;
-// now and sleep run a clock in $sd/clock.
+// STOP_CODE and, unless NOOP is set, makes the status "stopped" (on a 2xx,
+// or on any code with STOPPED_ANYWAY set: a stop that timed out but
+// happened); the start answers START_CODE and makes it "started"; the boot
+// ID is BOOT_AFTER after the start, and the file on its disk FILE_AFTER
+// (m2e-disk); the counter answers each read from $sd/counts in turn; now
+// and sleep run a clock in $sd/clock.
 const m2eStopStub = `echo 1000 > "$sd/clock"; echo started > "$sd/status"; printf '%s\n' $COUNTS > "$sd/counts"
 now() { cat "$sd/clock"; }
 sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
 create() { echo sb1; }
 api() {
   case "$1 $2" in
-    "POST /v1/sandboxes/sb1/stop") echo "$STOP_CODE"; echo '{}'; [[ "$STOP_CODE" =~ ^2 && -z "${NOOP:-}" ]] && echo stopped > "$sd/status"; true ;;
+    "POST /v1/sandboxes/sb1/stop") echo "$STOP_CODE"; echo '{}'; [[ ( "$STOP_CODE" =~ ^2 || -n "${STOPPED_ANYWAY:-}" ) && -z "${NOOP:-}" ]] && echo stopped > "$sd/status"; true ;;
     "POST /v1/sandboxes/sb1/start") echo "${START_CODE:-200}"; echo '{}'; echo started > "$sd/status"; : > "$sd/started" ;;
     "GET /v1/sandboxes/sb1") echo 200; echo "{\"status\":\"$(cat "$sd/status")\"}" ;;
     *) echo 200; echo '{}' ;;
@@ -916,7 +993,7 @@ sh_in() {
     *setsid*) echo started ;;
     *boot_id*) if [[ -f "$sd/started" ]]; then echo "${BOOT_AFTER:-b1}"; else echo b1; fi ;;
     *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
-    *"cat /root/marker"*) echo m2e-disk ;;
+    *"cat /root/marker"*) echo "${FILE_AFTER-m2e-disk}" ;;
     *) echo ;;
   esac
 }
@@ -933,6 +1010,7 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 		{"KVM: paused and resumed", "STOP_CODE=200 COUNTS='10 13'", "kept", "PASS kvm-pause-resume"},
 		{"KVM: the stop does nothing", "STOP_CODE=200 NOOP=1 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: the stop is refused", "STOP_CODE=409 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: the stop answered 504 but stopped", "STOP_CODE=504 STOPPED_ANYWAY=1 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: the start is refused", "STOP_CODE=200 START_CODE=503 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: a new boot ID", "STOP_CODE=200 BOOT_AFTER=b2 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: the counter never stopped", "STOP_CODE=200 COUNTS='10 31'", "kept", "FAIL kvm-pause-resume"},
@@ -940,6 +1018,8 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 		{"Nitro: a new boot from the kept disk", "STOP_CODE=200 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "PASS nitro-stop-start-disk"},
 		{"Nitro: the stop does nothing", "STOP_CODE=200 NOOP=1 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
 		{"Nitro: the same boot", "STOP_CODE=200 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
+		{"Nitro: a new boot without the file", "STOP_CODE=200 BOOT_AFTER=b2 FILE_AFTER= COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
+		{"Nitro: the stop answered 504 but stopped", "STOP_CODE=504 STOPPED_ANYWAY=1 BOOT_AFTER=b2 COUNTS='10 1'", "lost", "FAIL nitro-stop-start-disk"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := map[string]string{"kept": "kvm firecracker kept", "lost": "nitro firecracker-nitro lost"}[tc.mode]
@@ -1010,6 +1090,63 @@ printf '%s' "$p" | python3 -I -c 'import sys; compile(sys.stdin.read(), "conf_pr
 	}
 	if n, _ := strconv.Atoi(strings.TrimSpace(m1(regexp.MustCompile(`INFO len (\d+)`).FindStringSubmatch(got)))); n == 0 || n > 700 {
 		t.Errorf("the program's command is %d bytes of JSON; the limit is 768 (models.MaxFirecrackerCommandJSONBytes), the kit keeps 68 spare", n)
+	}
+}
+
+// m2eConfStub is the world conf_proof runs in: the run's KMS settings, the
+// CLI's create, a Serving worker that moves E to w2, an audit log with
+// three attestations and releases, the exec answer EXEC_CODE / EXEC_BODY,
+// and the program's PUTs: "<boot> <marker>" after each boot (B0, then B1
+// and B2 on the first boot's disk), the first one's marker MARK0 (B0, its
+// own boot ID on a fresh disk).
+const m2eConfStub = `mkdir -p "$sd/kms"
+kms_env() { echo "kms-$1"; }
+pinned_image() { echo "public.ecr.aws/docker/library/python@sha256:$(printf '%064d' 0)"; }
+cli() { echo '{"id":"sb-a","confidential":{"profile":"sealed"}}'; }
+presign_put() { echo "https://bkt.s3.amazonaws.com/k?X-Amz-Signature=t"; }
+seal_env() { cat > /dev/null; echo Ym94; }
+first_worker() { echo w1; }
+pin_to() { echo sb-e; }
+machine_of() { echo m1; }
+switch_machine() { :; }
+owner() { echo w2; }
+canary_put() { case "$4" in "") echo "B0 ${MARK0:-B0}" ;; B0) echo "B1 B0" ;; B1) echo "B2 B0" ;; esac; }
+api() {
+  local a='{"kind":"guest_attestation","reason":"verified","result":"success"}' r='{"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success"}'
+  case "$1 $2" in
+    "POST /v1/sandboxes/sb-a/toolbox/process/execute") echo "$EXEC_CODE"; echo "$EXEC_BODY" ;;
+    "GET /v1/confidential") echo 200; echo '{"owner":"o1"}' ;;
+    *"/audit") echo 200; echo "{\"events\":[$a,$a,$a,$r,$r,$r]}" ;;
+    *) echo 200; echo '{}' ;;
+  esac
+}
+`
+
+// conf_proof end to end against a stand-in cluster: every item passes in
+// a good run; an exec refused for another reason than the sealed profile
+// fails conf-no-exec (a 409 is also "not running"); a first boot whose
+// disk marker is not its own boot ID (not a fresh disk) fails
+// conf-sealed-env.
+func TestM2EKSConfProof(t *testing.T) {
+	sealed := `EXEC_CODE=403 EXEC_BODY='{"error":"refused: this confidential sandbox'"'"'s profile is sealed; the host cannot run commands in it or read its files"}'`
+	good := []string{"PASS conf-create-cli", "PASS conf-attest-release", "PASS conf-no-exec", "PASS conf-sealed-env", "PASS conf-sealed-env-release",
+		"PASS conf-stop-start ", "PASS conf-stop-start-release", "PASS conf-move-disk", "PASS conf-move-release"}
+	for _, tc := range []struct {
+		name, vars string
+		want       []string
+	}{
+		{"a good run", sealed, good},
+		{"the exec refused as not running", `EXEC_CODE=409 EXEC_BODY='{"error":"sandbox is not running"}'`, []string{"FAIL conf-no-exec want one of 403 409 with an error saying \"profile is sealed\""}},
+		{"a first boot on a disk it did not mark", sealed + " MARK0=B9", []string{"FAIL conf-sealed-env", "PASS conf-stop-start "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, out := m2eProof(t, tc.vars+"\n"+m2eConfStub+"conf_proof")
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+				}
+			}
+		})
 	}
 }
 
@@ -1104,5 +1241,32 @@ func TestM2EKSEvidenceIsMasked(t *testing.T) {
 	}
 	if b := readLog(t, filepath.Join(dir, "diag-x", "b.log")); strings.Contains(b, "123456789012") {
 		t.Errorf("b.log: %q", b)
+	}
+}
+
+// What the mask does, not only where it is called: ev and ev_add mask
+// what they write; the kit's diag masks what m1-lib.sh's diag left in the
+// evidence folder; and creates.log masks before it cuts, so an account ID
+// across the 300-byte cut never shows its first digits.
+func TestM2EKSMaskingWorks(t *testing.T) {
+	pad := strings.Repeat("x", 285)
+	body := `printf 'a 123456789012 b\n' | ev "$sd/evidence/e.txt"
+printf 'c 123456789012\n' | ev_add "$sd/evidence/e.txt"
+result INFO ev "$(tr '\n' '|' < "$sd/evidence/e.txt")"
+` + m2eLine(t, "diag") + `
+m1lib_diag() { mkdir -p "$sd/evidence/diag-$1"; echo "image 123456789012.dkr.ecr.us-east-1.amazonaws.com/x" > "$sd/evidence/diag-$1/pods.txt"; }
+diag t1
+result INFO diag "$(cat "$sd/evidence/diag-t1/pods.txt")"
+api() { echo 400; echo '{"error":"` + pad + `123456789012"}'; }
+create '{}' >/dev/null
+result INFO creates "$(cat "$sd/evidence/creates.log")"`
+	got, out := m2eProof(t, body)
+	for _, w := range []string{"INFO ev a <account> b|c <account>|", "INFO diag image <account>.dkr.ecr.us-east-1.amazonaws.com/x", pad + "<acco"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+		}
+	}
+	if strings.Contains(got, "12345") {
+		t.Errorf("part of an account ID shows:\n%s", got)
 	}
 }

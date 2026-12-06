@@ -152,7 +152,7 @@ spec:
 kubectl apply -f karpenter-aerolvm.yaml
 ```
 
-Then lower Karpenter's memory guess. Before it starts a machine, Karpenter guesses how much memory the machine will have, and by default it takes 7.5% off for the system. On EKS the real loss is 3.5 to 4.1%. The worker pod asks for nearly the whole machine, so with the default, Karpenter thinks it fits no machine on `m7i.4xlarge` and larger, and never starts one. Set the guess to 4%. This setting belongs to the Karpenter install, not the NodePool:
+You can also lower Karpenter's memory guess. Before it starts a machine, Karpenter guesses how much memory the machine will have, and by default it takes 7.5% off for the system. On EKS the real loss is 3.5 to 4.1%. The worker pod's default size fits Karpenter's default guess. To give each worker more memory, set the pool's `machine.allocatableMemoryMiB` ([How big each worker is](/kubernetes/node-pools/#how-big-each-worker-is)) and set the guess to 4%, or Karpenter may never start a machine for the bigger worker pod. This setting belongs to the Karpenter install, not the NodePool:
 
 ```bash title="Your machine"
 # Keep the namespace and version of your Karpenter install.
@@ -370,7 +370,8 @@ Start with `kubectl -n aerolvm-system get aerolcluster,aerolnodes`. Most problem
 | What you see | Why, and what to do |
 |---|---|
 | A server or gateway stays `Pending` | No machine has room. `kubectl -n aerolvm-system get aerolnodes` shows the scheduler's reason, such as `Insufficient cpu`. Use machines with 4 or more CPUs for AerolVM's own pods. |
-| A worker pod stays `Pending` and Karpenter starts no machine | `kubectl -n aerolvm-workers describe pod <name>` shows `no instance type has enough resources`. Karpenter's memory guess is too high for the worker pod: set `settings.vmMemoryOverheadPercent` to `0.04` ([Karpenter](#karpenter)). |
+| A worker pod stays `Pending` and Karpenter starts no machine | `kubectl -n aerolvm-workers describe pod <name>` shows `no instance type has enough resources`. The pool's `machine.allocatableMemoryMiB` is above what Karpenter expects a new machine to offer. Lower it, or set Karpenter's `settings.vmMemoryOverheadPercent` to `0.04` ([Karpenter](#karpenter)). See [How big each worker is](/kubernetes/node-pools/#how-big-each-worker-is). |
+| A worker pod stays `Pending` on a machine that is up | `kubectl -n aerolvm-workers describe pod <name>` shows `Insufficient memory`. The machine offers less than `machine.allocatableMemoryMiB`, or its DaemonSets ask for more than 1 GiB. Set `allocatableMemoryMiB` to what a machine of the pool offers: `kubectl get node <name> -o jsonpath='{.status.allocatable.memory}'`, divided by 1024. |
 | A server's PVC stays `Pending` | The StorageClass is missing, or binds `Immediate` instead of `WaitForFirstConsumer`. |
 | A worker's state is `Failed` | Its machine failed a check. `kubectl -n aerolvm-system get aerolnode <name> -o jsonpath='{.status.reason}'` names it, for example `preflight failed: br_netfilter: ...`. The operator starts a worker on another machine, and the bad pod stays on its machine so nothing else lands there. Fix the machine, or delete it. |
 | A node has the condition `IdentityDenied` | The operator refused the pod's identity. `kubectl -n aerolvm-system describe aerolnode <name>` says why. Check the cluster runs Kubernetes 1.30 or later. |

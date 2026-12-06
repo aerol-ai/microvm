@@ -15,6 +15,30 @@ and installs AerolVM in cluster mode on it. The customer docs are
 | A first gVisor sandbox, then `aerolvm k8s verify` | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
 | With `NitroSandboxes` Enabled: Nitro worker machines and a first Firecracker VM on Nitro | The installer | See "Firecracker on AWS Nitro" below. |
 
+## Worker size
+
+Each worker pod asks for nearly its whole machine. The chart is told each
+pool's `machine.allocatableMemoryMiB`: `AllocMiB` in the template's
+`WorkerMachine` map for the m7i, `NestedAllocMiB` for the m8i of the same
+size. Each is what the stack's Karpenter (`vmMemoryOverheadPercent` 0.04)
+expects a new machine of that type to offer to pods: its memory less 4%,
+less the kubelet's reserve on the EKS AL2023 image (11 MiB per pod plus
+255 MiB, and 100 MiB for evictions), with the pods from nodeadm's
+`instance-info.jsonl`. The worker pod asks for that less 1 GiB, which is
+left for the DaemonSets. On Nitro machines the installer takes the memory
+pool off too: the machine still counts the pool as its own memory.
+`TestEKSStackWorkerAllocatable` checks every figure against that rule
+and against the docs' table (`kubernetes/node-pools.mdx`).
+A release whose CRD has no `allocatableMemoryMiB` (0.7.7 and older) gets
+it too: helm sends the field without strict field validation, so the API
+server drops it with a warning, and that operator sizes the worker pod the
+old way, which fits an m7i. The Nitro and nested options already need a
+newer release.
+
+Live run m2e-1206a found the old sizing (92% of the machine less 1 GiB)
+too big for an m8i.xlarge: it offered 14052 MiB, and the worker pod asked
+for 14049 MiB, which left 3 MiB for the DaemonSets.
+
 ## Firecracker on AWS Nitro (`NitroSandboxes`)
 
 Off by default. When it is `Enabled`, every worker machine is launched with

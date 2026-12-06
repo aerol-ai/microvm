@@ -32,6 +32,7 @@ func TestChartConfidentialSettingsMakeNoControlPodAHost(t *testing.T) {
 	out, err := renderChart(helm, append(slices.Clone(chartClusterFlags),
 		"--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro",
 		"--set", "worker.firecracker.nitroMode=confidential", "--set", "cloudIdentity.issuerURL="+issuer,
+		"--set", "cluster.workerPools[0].machine.allocatableMemoryMiB=20000",
 		"--set", "worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN="+key,
 		"--set", `worker.extraEnv.SB_CONFIDENTIAL_PROFILES=sealed\,open`,
 		"--set", "worker.extraEnv.SB_CONFIDENTIAL_AGENT_SHA256="+agent)...)

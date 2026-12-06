@@ -169,8 +169,11 @@ func TestEKSStackNitroPool(t *testing.T) {
 	if len(tol) != 1 || digAny(tol[0], "key") != "aerolvm.io/pool" || digAny(tol[0], "operator") != "Exists" || digAny(tol[0], "effect") != "NoSchedule" {
 		t.Errorf("the pool does not tolerate the Nitro machines' taint: %v", tol)
 	}
-	if digAny(wp, "machine", "cpu") != 4 || digAny(wp, "machine", "memoryGiB") != 16 {
-		t.Errorf("the pool's machine is %v, want the worker type's 4 CPUs and 16 GiB", digAny(wp, "machine"))
+	// The pool stays inside the memory the kubelet counts, so the worker
+	// pod is told the machine's allocatable less the 6 GiB pool:
+	// 14735 - 6144.
+	if fmt.Sprint(digAny(wp, "machine")) != "map[allocatableMemoryMiB:8591 cpu:4 memoryGiB:16]" {
+		t.Errorf("the pool's machine is %v, want the worker type's 4 CPUs and 16 GiB, and 8591 MiB allocatable (14735 less the 6 GiB pool)", digAny(wp, "machine"))
 	}
 	if !strings.Contains(run.log, "aerolvm create --name launch-check-nitro-N --image public.ecr.aws/docker/library/alpine:3.20 --runtime firecracker-nitro") ||
 		!strings.Contains(run.log, "aerolvm destroy launch-check-nitro-N") {
@@ -191,6 +194,27 @@ func TestEKSStackNitroNeedsAChartWithNitro(t *testing.T) {
 	}
 	if strings.Contains(run.log, "EC2NodeClass") || strings.Contains(run.log, "helm upgrade --install aerolvm") {
 		t.Errorf("the installer went on after the chart check failed:\n%s", run.log)
+	}
+}
+
+// TestEKSStackNitroPoolSizesTheWorker: a pool set by hand
+// (NitroMemoryPoolGiB) comes off the worker pod's memory too, on each type.
+func TestEKSStackNitroPoolSizesTheWorker(t *testing.T) {
+	script := eksInstallerScript(t, eksStack(t))
+	for _, tc := range []struct{ typ, alloc, pool, want string }{
+		{"m7i.xlarge", "14735", "8G@0", "6543"},
+		{"m7i.4xlarge", "59985", "22G@0", "37457"},
+	} {
+		env := eksInstallerEnv()
+		env["WORKER_INSTANCE_TYPE"], env["WORKER_ALLOC_MIB"], env["NITRO_MEMPOOL"] = tc.typ, tc.alloc, tc.pool
+		run := runEKSInstaller(t, script, env, eksChartValues(t), nitroOn)
+		if run.err != nil {
+			t.Fatalf("%s: the installer failed: %v\n%s", tc.typ, run.err, run.output)
+		}
+		pools, _ := digAny(eksHelmValues(t, run.log, "/tmp/values-nitro.yaml"), "cluster", "workerPools").([]any)
+		if len(pools) != 1 || fmt.Sprint(digAny(pools[0], "machine", "allocatableMemoryMiB")) != tc.want {
+			t.Errorf("%s with a %s pool: the Nitro pools are %v, want allocatableMemoryMiB %s", tc.typ, tc.pool, pools, tc.want)
+		}
 	}
 }
 

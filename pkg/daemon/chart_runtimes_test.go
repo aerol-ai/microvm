@@ -224,6 +224,54 @@ func chartPoolFlags(i int, name string, runtimes []string) []string {
 	return flags
 }
 
+// TestChartPoolAllocatableMemory: a pool's machine.allocatableMemoryMiB
+// reaches the AerolCluster, where the operator sizes the worker pod from
+// it, and a figure above the machine's memory (the Ki kubectl shows) is
+// refused at install, as the operator refuses it. 14052 MiB is what an
+// m8i.xlarge offered in live run m2e-1206a. --set gives the chart an
+// integer and --set-json a float, as a values file does: both are read.
+func TestChartPoolAllocatableMemory(t *testing.T) {
+	helm := chartHelm(t)
+	alloc := func(how, mib string) []string {
+		return append(slices.Clone(chartClusterFlags), "--set", "cluster.workerPools[0].machine.cpu=4",
+			"--set", "cluster.workerPools[0].machine.memoryGiB=16", how, "cluster.workerPools[0].machine.allocatableMemoryMiB="+mib)
+	}
+	for _, how := range []string{"--set", "--set-json"} {
+		out, err := renderChart(helm, alloc(how, "14052")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ac := chartObject(chartDocs(t, out), "AerolCluster", "aerolvm")
+		if pools := fmt.Sprint(dig(ac, "spec")["workerPools"]); !strings.Contains(pools, "machine:map[allocatableMemoryMiB:14052 cpu:4 memoryGiB:16]") {
+			t.Errorf("%s: worker pools %s: no allocatableMemoryMiB", how, pools)
+		}
+		// Equal to the machine is allowed (the operator allows it too).
+		if _, err := renderChart(helm, alloc(how, "16384")...); err != nil {
+			t.Errorf("%s: allocatableMemoryMiB equal to memoryGiB: %v", how, err)
+		}
+		for _, mib := range []string{"16385", "14389248"} {
+			_, err := renderChart(helm, alloc(how, mib)...)
+			want := "cluster.workerPools general: machine.allocatableMemoryMiB (" + mib + ") is more than memoryGiB (16384 MiB)"
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s %s: render = %v, want %q", how, mib, err, want)
+			}
+		}
+	}
+	// A Nitro pool must say it: the memory pool stays inside what the
+	// machine counts, and only the pool's owner knows its size. A KVM pool
+	// may leave it empty.
+	nitro := append(slices.Clone(chartClusterFlags), "--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro")
+	if _, err := renderChart(helm, nitro...); err == nil || !strings.Contains(err.Error(), "cluster.workerPools general: Firecracker on Nitro needs machine.allocatableMemoryMiB") {
+		t.Errorf("a Nitro pool with no allocatableMemoryMiB: render = %v", err)
+	}
+	if _, err := renderChart(helm, append(nitro, "--set", "cluster.workerPools[0].machine.allocatableMemoryMiB=20000")...); err != nil {
+		t.Errorf("a Nitro pool with allocatableMemoryMiB: %v", err)
+	}
+	if _, err := renderChart(helm, append(slices.Clone(chartClusterFlags), "--set", "worker.firecracker.enabled=true")...); err != nil {
+		t.Errorf("a KVM pool with no allocatableMemoryMiB: %v", err)
+	}
+}
+
 // TestChartRefusesAPoolWithNoDefault: a pool whose runtimes hold no default
 // sandboxd starts with (runc or gvisor) is refused at install, as the
 // operator refuses it, instead of crash-looping its workers.

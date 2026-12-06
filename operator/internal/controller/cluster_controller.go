@@ -246,6 +246,13 @@ func refuseSpec(c *v1.AerolCluster) string {
 		if p.MaxWorkers > 0 && p.MinWorkers > p.MaxWorkers {
 			return "worker pool " + p.Name + ": minWorkers is above maxWorkers"
 		}
+		// A machine cannot offer more than it has. kubectl shows a node's
+		// allocatable memory in Ki, so a figure above memoryGiB is most
+		// likely Ki, and a worker pod that big would never be scheduled.
+		if m := p.Machine; int64(m.AllocatableMemoryMiB) > int64(m.MemoryGiB)*1024 {
+			return fmt.Sprintf("worker pool %s: machine.allocatableMemoryMiB (%d) is more than memoryGiB (%d GiB, %d MiB); give MiB, a node's allocatable Ki divided by 1024",
+				p.Name, m.AllocatableMemoryMiB, m.MemoryGiB, int64(m.MemoryGiB)*1024)
+		}
 		// sandboxd refuses a default runtime a create must ask for by name
 		// (firecracker, wasm, isolate), so such a pool's workers would never
 		// start; say so here instead of in crash-looping pods.

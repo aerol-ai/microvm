@@ -91,7 +91,7 @@ cluster:
       runtimes: [gvisor]
       nodeSelector: { aerolvm.io/pool: gvisor-general }
       tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
-      machine: { cpu: 4, memoryGiB: 16 }
+      machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 14735 }
       minWorkers: 3
       maxWorkers: 6
       headroomPercent: 15

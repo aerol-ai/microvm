@@ -146,6 +146,11 @@ func TestChartNestedVirtEKSStackValues(t *testing.T) {
 	if sel := fmt.Sprint(pools[0]["nodeSelector"]); sel != "map[aerolvm.io/pool:firecracker-kvm]" {
 		t.Errorf("the firecracker-kvm pool selects %s", sel)
 	}
+	// Sized from an m8i.xlarge's allocatable memory: it holds more pods than
+	// the m7i, so the kubelet keeps more of it.
+	if m := fmt.Sprint(pools[0]["machine"]); m != "map[allocatableMemoryMiB:14075 cpu:4 memoryGiB:16]" {
+		t.Errorf("the firecracker-kvm pool's machine is %s", m)
+	}
 	if rt := fmt.Sprint(pools[0]["runtimes"]); rt != "["+models.RuntimeGvisor+" "+models.RuntimeFirecracker+"]" {
 		t.Errorf("the firecracker-kvm pool runs %s", rt)
 	}
@@ -198,7 +203,10 @@ func nestedVirtStackValues(t *testing.T) (base, nested string) {
 	}
 	script := spec.Phases.Build.Commands[0]
 	vars := strings.NewReplacer("${z1}", "us-east-1a", "${z2}", "us-east-1b", "${z3}", "us-east-1c",
-		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6")
+		"${WORKER_CPU}", "4", "${WORKER_MEMORY_GIB}", "16", "${MAX_WORKERS}", "6",
+		// An m7i.xlarge stack (WorkerMachine: AllocMiB, NestedAllocMiB; the
+		// Nitro pool is AllocMiB less the 6 GiB pool).
+		"${WORKER_ALLOC_MIB}", "14735", "${NESTED_ALLOC_MIB}", "14075", "${nitro_alloc}", "8591")
 	b := regexp.MustCompile(`(?s)cat > /tmp/values\.yaml <<EOF\n(.*?\n)EOF\n`).FindStringSubmatch(script)
 	n := regexp.MustCompile(`(?s)\nnested_values\(\) \{\n  cat <<EOF\n(.*?\n)EOF\n\}\n`).FindStringSubmatch(script)
 	if b == nil || n == nil {

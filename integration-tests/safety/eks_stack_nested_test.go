@@ -22,14 +22,21 @@ import (
 // helm and kubectl. No AWS, no network.
 
 // nestedStackEnv is what a live stack gives the installer, for one worker
-// type.
-func nestedStackEnv(workerType string) map[string]string {
-	sizes := map[string][2]string{
-		"m7i.xlarge": {"4", "16"}, "m7i.2xlarge": {"8", "32"}, "m7i.4xlarge": {"16", "64"}, "m7i.8xlarge": {"32", "128"},
+// type: its row of the stack's WorkerMachine map.
+func nestedStackEnv(t *testing.T, workerType string) map[string]string {
+	t.Helper()
+	row := node(eksStack(t), "Mappings", "WorkerMachine", workerType)
+	col := func(k string) string {
+		if v := node(row, k); v != nil {
+			return v.Value
+		}
+		t.Fatalf("WorkerMachine %s has no %s", workerType, k)
+		return ""
 	}
 	return map[string]string{
 		"CLUSTER_NAME": "aerolvm", "NODE_ROLE": "aerolvm-NodeRole-1", "CLUSTER_SECURITY_GROUP": "sg-0123456789abcdef0",
-		"WORKER_INSTANCE_TYPE": workerType, "WORKER_CPU": sizes[workerType][0], "WORKER_MEMORY_GIB": sizes[workerType][1],
+		"WORKER_INSTANCE_TYPE": workerType, "WORKER_CPU": col("Cpu"), "WORKER_MEMORY_GIB": col("MemoryGiB"),
+		"WORKER_ALLOC_MIB": col("AllocMiB"), "NESTED_ALLOC_MIB": col("NestedAllocMiB"),
 		"WORKER_DISK_GIB": "100", "MAX_WORKERS": "6", "AEROLVM_VERSION": "0.7.8", "ZONES": "us-east-1a,us-east-1b,us-east-1c",
 	}
 }
@@ -146,7 +153,7 @@ func TestEKSStackNestedWorkers(t *testing.T) {
 	}
 	for _, ty := range types {
 		t.Run(ty.Value, func(t *testing.T) {
-			env := nestedStackEnv(ty.Value)
+			env := nestedStackEnv(t, ty.Value)
 			out, err := runNestedBash(t, fn+"\nnested_workers", env, "")
 			if err != nil {
 				t.Fatalf("nested_workers: %v\n%s", err, out)
@@ -218,7 +225,7 @@ func TestEKSStackNestedValues(t *testing.T) {
 	stack := eksStack(t)
 	script := eksInstallerScript(t, stack)
 	fn := nestedStackPart(t, script, "nested_values function", nestedValuesFunc)
-	env := nestedStackEnv("m7i.2xlarge")
+	env := nestedStackEnv(t, "m7i.2xlarge")
 	out, err := runNestedBash(t, fn+"\nnested_values", env, "")
 	if err != nil {
 		t.Fatalf("nested_values: %v\n%s", err, out)
@@ -292,6 +299,13 @@ func TestEKSStackNestedValues(t *testing.T) {
 	for k, v := range gv {
 		switch k {
 		case "name", "runtimes", "nodeSelector":
+		case "machine":
+			// The same size; what a machine offers is the m8i's.
+			for _, f := range []string{"cpu", "memoryGiB"} {
+				if at(pool, k, f) != at(gv, k, f) {
+					t.Errorf("the firecracker-kvm pool's machine.%s is %v; the gVisor pool's is %v", f, at(pool, k, f), at(gv, k, f))
+				}
+			}
 		default:
 			if !reflect.DeepEqual(pool[k], v) {
 				t.Errorf("the firecracker-kvm pool's %s is %v; the gVisor pool's is %v", k, pool[k], v)
@@ -302,8 +316,11 @@ func TestEKSStackNestedValues(t *testing.T) {
 		fmt.Sprint(pool["nodeSelector"]) != "map[aerolvm.io/pool:firecracker-kvm]" {
 		t.Errorf("the pool is %v, want firecracker-kvm running gvisor and firecracker on aerolvm.io/pool=firecracker-kvm", pool)
 	}
-	if fmt.Sprint(pool["machine"]) != "map[cpu:8 memoryGiB:32]" {
-		t.Errorf("an m7i.2xlarge stack's pool machine is %v, want the size of an m8i.2xlarge (8 CPUs, 32 GiB)", pool["machine"])
+	// An m8i.2xlarge holds 118 pods to an m7i.2xlarge's 58, so the kubelet
+	// keeps 660 MiB more of it.
+	if fmt.Sprint(pool["machine"]) != "map[allocatableMemoryMiB:29804 cpu:8 memoryGiB:32]" ||
+		fmt.Sprint(gv["machine"]) != "map[allocatableMemoryMiB:30464 cpu:8 memoryGiB:32]" {
+		t.Errorf("an m7i.2xlarge stack's pool machines are %v (firecracker-kvm) and %v (gVisor), want an m8i.2xlarge's 8 CPUs, 32 GiB and 29804 MiB, and the m7i's 30464 MiB", pool["machine"], gv["machine"])
 	}
 }
 
@@ -369,7 +386,7 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			env := nestedStackEnv("m7i.xlarge")
+			env := nestedStackEnv(t, "m7i.xlarge")
 			env["CALLS"], env["CHART"], env["WORK"] = calls, chartPath, work
 			if tc.setting != "" {
 				env["NESTED_VIRT_SANDBOXES"] = tc.setting

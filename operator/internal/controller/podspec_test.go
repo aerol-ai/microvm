@@ -184,17 +184,61 @@ func TestStampWorkerAndGateway(t *testing.T) {
 }
 
 func TestWorkerPodSize(t *testing.T) {
-	cpu, mem := workerPodSize(v1.MachineSpec{CPU: 32, MemoryGiB: 128})
-	if cpu.String() != "30500m" {
-		t.Fatalf("cpu %s", cpu.String())
+	for _, tc := range []struct {
+		name     string
+		m        v1.MachineSpec
+		cpu      string
+		mib      int64
+		fitsMiB  int64 // a node's allocatable memory the pod (and 1 GiB of add-ons) must fit
+		fitsNote string
+	}{
+		// Live run m2e-1206a: an m8i.xlarge from Karpenter on the EKS AL2023
+		// AMI offered 14052 MiB (15705 MiB of memory less 11 x 118 pods + 255
+		// and 100). The old 92% asked for 14049 MiB before any DaemonSet.
+		{name: "m8i.xlarge, nothing set", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16}, cpu: "3300m", mib: 12478,
+			fitsMiB: 13502, fitsNote: "Karpenter's figure for a new m8i.xlarge (and below the 14052 the node offered)"},
+		{name: "m8i.xlarge, the live allocatable", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14052}, cpu: "3300m", mib: 13028,
+			fitsMiB: 14052, fitsNote: "the node the live run had"},
+		{name: "m7i.xlarge, Karpenter's figure", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14162}, cpu: "3300m", mib: 13138,
+			fitsMiB: 14162, fitsNote: "Karpenter's figure for a new m7i.xlarge (58 pods)"},
+		{name: "m7i.xlarge Nitro, 6 GiB pool taken off", m: v1.MachineSpec{CPU: 4, MemoryGiB: 16, AllocatableMemoryMiB: 14162 - 6144}, cpu: "3300m", mib: 6994,
+			fitsMiB: 15705 - 6144 - 893 - 100, fitsNote: "the node if the pool comes off its memory"},
+		{name: "32 CPU, 128 GiB, nothing set", m: v1.MachineSpec{CPU: 32, MemoryGiB: 128}, cpu: "30500m", mib: 114450,
+			fitsMiB: 131072 - 9831 - (11*492 + 255) - 100, fitsNote: "Karpenter's figure for an m8i.8xlarge (492 pods)"},
+		{name: "8 CPU, 32 GiB, nothing set", m: v1.MachineSpec{CPU: 8, MemoryGiB: 32}, cpu: "7200m", mib: 32768 - 2458 - (11*158 + 255) - 100 - 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cpu, mem := workerPodSize(tc.m)
+			if cpu.String() != tc.cpu {
+				t.Errorf("cpu %s, want %s", cpu.String(), tc.cpu)
+			}
+			if got := mem.Value() / (1 << 20); got != tc.mib {
+				t.Errorf("memory %d MiB, want %d", got, tc.mib)
+			}
+			if tc.fitsMiB > 0 && mem.Value()/(1<<20)+addOnMemoryMiB > tc.fitsMiB {
+				t.Errorf("%d MiB and 1 GiB of add-ons do not fit %d MiB, %s", mem.Value()/(1<<20), tc.fitsMiB, tc.fitsNote)
+			}
+		})
 	}
-	gib := float64(mem.Value()) / (1 << 30)
-	if gib < 116 || gib > 117.5 {
-		t.Fatalf("memory %.2f GiB", gib)
-	}
-	cpu, mem = workerPodSize(v1.MachineSpec{CPU: 0, MemoryGiB: 0})
+	cpu, mem := workerPodSize(v1.MachineSpec{CPU: 0, MemoryGiB: 0})
 	if cpu.Sign() != 0 || mem.Sign() != 0 {
 		t.Fatal("negative size")
+	}
+}
+
+// The pods an EKS node may hold, by its vCPUs: the largest of the m, c and
+// r families of generations 5 to 9 in nodeadm's instance-info.jsonl, so
+// every type of a size is covered (m8i.xlarge 118, m8i.8xlarge 492,
+// m7i.4xlarge 234 below 394, m9g.24xlarge 1514 at 96 vCPUs).
+func TestEKSMaxPods(t *testing.T) {
+	for cpu, want := range map[int32]int64{1: 78, 2: 78, 3: 118, 4: 118, 8: 158, 12: 394, 16: 394, 24: 492, 32: 492, 48: 1010, 64: 1010, 72: 1514, 96: 1514, 128: 1514, 192: 1514} {
+		if got := eksMaxPods(cpu); got != want {
+			t.Errorf("eksMaxPods(%d) = %d, want %d", cpu, got, want)
+		}
+	}
+	// The live node: 4 vCPUs, 118 pods, 1553 MiB of kubelet reserve.
+	if got := 11*eksMaxPods(4) + 255; got != 1553 {
+		t.Errorf("the reserve for 4 vCPUs is %d MiB, want 1553 (live run m2e-1206a)", got)
 	}
 }
 
