@@ -1,10 +1,11 @@
 package models
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -64,21 +65,34 @@ func docsYesNo(b bool) string {
 
 // docsLimits names each limit by its API field, so a reader can match the
 // cell to what runtimes.list() returns.
+// It walks the struct by reflection, so a limit added to RuntimeLimits and
+// set on a row shows up here, and the docs must list it, with no edit to
+// this test.
 func docsLimits(l *RuntimeLimits) string {
 	if l == nil {
 		return "-"
 	}
 	var parts []string
-	if l.MinMemoryMB > 0 {
-		parts = append(parts, "`min_memory_mb`: "+strconv.Itoa(l.MinMemoryMB))
-	}
-	if l.MaxCheckpointMemoryMB > 0 {
-		parts = append(parts, "`max_checkpoint_memory_mb`: "+strconv.Itoa(l.MaxCheckpointMemoryMB))
+	v := reflect.ValueOf(*l)
+	for i := range v.NumField() {
+		name, _, _ := strings.Cut(v.Type().Field(i).Tag.Get("json"), ",")
+		if !v.Field(i).IsZero() {
+			parts = append(parts, fmt.Sprintf("`%s`: %v", name, v.Field(i).Interface()))
+		}
 	}
 	if len(parts) == 0 {
 		return "-"
 	}
 	return strings.Join(parts, ", ")
+}
+
+// runtimeDocsFields is how many fields RuntimeInfo and RuntimeFeatures have
+// now; each one is a column above (Reserved is the name cell's mark). A new
+// field fails TestChooseIsolationTableMatchesRuntimeTable until it gets a
+// column here and on the page.
+var runtimeDocsFields = map[reflect.Type]int{
+	reflect.TypeFor[RuntimeInfo]():     6,
+	reflect.TypeFor[RuntimeFeatures](): 5,
 }
 
 // wantRuntimeDocsRows is the table the docs must show: every row, in the
@@ -129,6 +143,11 @@ func docsRowLine(cells []string) string {
 }
 
 func TestChooseIsolationTableMatchesRuntimeTable(t *testing.T) {
+	for typ, want := range runtimeDocsFields {
+		if got := typ.NumField(); got != want {
+			t.Fatalf("%s has %d fields, the docs table covers %d: add a column for the new one (runtimeDocsRow, runtimeDocsColumns and %s)", typ.Name(), got, want, chooseIsolationPage)
+		}
+	}
 	path := filepath.Join("..", "..", "docs", "src", "content", "docs", chooseIsolationPage)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -172,8 +191,10 @@ func TestChooseIsolationPageTriggersGoTests(t *testing.T) {
 	if next := regexp.MustCompile(`\n            [a-z_]+:\n`).FindStringIndex(block[1:]); next != nil {
 		block = block[:next[0]+1]
 	}
-	if want := "- 'docs/src/content/docs/" + chooseIsolationPage + "'"; !strings.Contains(block, want) {
-		t.Fatalf("test.yml's go_main filter lacks %s: an edit to the page's runtime table would skip this check", want)
+	// A whole line, so a commented-out entry does not count.
+	line := regexp.MustCompile(`(?m)^\s+- 'docs/src/content/docs/` + regexp.QuoteMeta(chooseIsolationPage) + `'\s*$`)
+	if !line.MatchString(block) {
+		t.Fatalf("test.yml's go_main filter lacks - 'docs/src/content/docs/%s': an edit to the page's runtime table would skip this check", chooseIsolationPage)
 	}
 }
 
