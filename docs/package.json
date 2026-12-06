@@ -19,7 +19,7 @@
     "@fontsource/inter": "^5.1.1",
     "@fontsource/space-mono": "^5.3.0",
     "astro": "7.4.13",
-    "astro-mermaid": "^2.2.0",
+    "astro-mermaid": "^2.2.1",
     "http-cache-semantics": "file:../third_party/http-cache-semantics",
     "mermaid": "^11.17.2",
     "sass": "^1.108.2",
