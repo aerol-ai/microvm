@@ -77,7 +77,7 @@ jobs:
           cache: true
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           cache: npm
@@ -898,7 +898,7 @@ jobs:
         run: cp "$BUNDLE_PATH" "dist/${VERSION}.intoto.jsonl"
 
       - name: Publish GitHub release assets
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ env.VERSION }}
           generate_release_notes: true
@@ -974,7 +974,7 @@ jobs:
           fi
 
       - name: Get AWS credentials for the mirror (GitHub OIDC, no stored keys)
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AEROLVM_MIRROR_ROLE_ARN }}
           role-session-name: release-mirror-${{ github.run_id }}
@@ -1079,7 +1079,7 @@ jobs:
           grep -E '^[0-9a-f]{64}  aerolvm-eks\.yaml$' checksums.txt | sha256sum --check --strict
 
       - name: Get AWS credentials for the mirror (GitHub OIDC, no stored keys)
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AEROLVM_MIRROR_ROLE_ARN }}
           role-session-name: release-eks-stack-${{ github.run_id }}
@@ -1133,7 +1133,7 @@ jobs:
       # (actions/setup-node#1551). Node 24.23.0 ships npm 11.21.3, which can
       # publish with OIDC; the exact Node version pins that npm.
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24.23.0
 
