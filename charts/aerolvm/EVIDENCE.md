@@ -506,21 +506,33 @@ with network policy turned on, or Calico or Cilium).
 
 ### What each option protects against
 
-Two settings decide how sandboxes are walled off, and they guard different
+Four settings decide how sandboxes are walled off, and they guard different
 things. The runtime is the wall around each sandbox; a create picks it, and
-the create policy can limit the choice. The privilege mode is the wall
-around AerolVM's own code on the worker; the chart value `privilegeMode`
-picks it.
+the create policy can limit the choice. On Nitro workers,
+`worker.firecracker.nitroMode: confidential` also hides each VM's memory
+from the machine. The privilege mode is the wall around AerolVM's own code
+on the worker; the chart value `privilegeMode` picks it. Pod mode
+(`install.mode: pod`) replaces the privileged worker: each sandbox is a pod
+of its own, with a RuntimeClass (section 12).
 
-| Option | Picked for | The wall | What it does not cover |
-|---|---|---|---|
-| Container (`docker`, runc) | Each sandbox | Linux namespaces, cgroups, containerd's default seccomp profile and a trimmed list of capabilities | A bug in the machine's kernel: the sandbox shares it |
-| gVisor (`gvisor`) | Each sandbox | A container, plus gVisor's own kernel in user space, so few system calls reach the machine's kernel | A bug in gVisor, or in the few calls it passes on |
-| Firecracker (`firecracker`) | Each sandbox | A virtual machine with its own kernel, kept apart by the CPU (KVM); Firecracker runs under the jailer as an ordinary user. Not in a split worker pod yet | A bug in KVM or Firecracker; a breakout lands in the jailed Firecracker process |
-| WebAssembly (`wasm`) | Each sandbox | The WebAssembly runtime: the module makes no system calls of its own; its worker runs as its own user (61000) with a system call filter | A bug in the runtime; there is no virtual machine or container around the worker |
-| V8 isolate (`isolate`) | Each sandbox | A V8 isolate in a jailed `workerd` process, one process per tenant | A bug in V8 or `workerd`; the jail is what is left around them |
-| `privilegeMode: single` | Each worker | None: the `agent` is privileged | A bug in `sandboxd` has the `agent`'s rights |
-| `privilegeMode: split` | Each worker | The `agent` has no rights; the root helper checks each request; containerd only through the gate | A bug in the helper, containerd, runc, `runsc` or the jailer; the `agent`'s own reach ([above](#what-split-does-not-cover)) |
+"Cost" is what an option takes away compared with the default install.
+"Where it runs" is the machine and the chart values it needs; the docs page
+"Node pools for each option" has the full list. The docs page "Choose a
+runtime" compares the options' speed and features, and a test keeps its
+feature table equal to the one the server reports.
+
+| Option | Set per | The wall | What it does not cover | Cost | Where it runs |
+|---|---|---|---|---|---|
+| Container (`docker`, runc) | Each sandbox | Linux namespaces, cgroups, containerd's default seccomp profile and a trimmed list of capabilities | A bug in the machine's kernel: the sandbox shares it | None | Any worker; on by default |
+| gVisor (`gvisor`) | Each sandbox | A container, plus gVisor's own kernel in user space, so few system calls reach the machine's kernel | A bug in gVisor, or in the few calls it passes on | Slower starts than a container (about 284 ms against 189 ms in our tests). A few Linux features are missing. No snapshots | Any worker; on by default |
+| Firecracker (`firecracker`) | Each sandbox | A virtual machine with its own kernel, kept apart by the CPU (KVM); Firecracker runs under the jailer as an ordinary user. Not in a split worker pod yet | A bug in KVM or Firecracker; a breakout lands in the jailed Firecracker process | Each VM holds its full memory. Needs machines with `/dev/kvm` | Metal, or an m7i, c7i, r7i, m8i, c8i or r8i machine with nested virtualization on; `worker.firecracker.enabled` |
+| Nitro Firecracker (`firecracker-nitro`) | Each sandbox | The same virtual machine, kept apart by AWS Nitro instead of KVM; Firecracker runs under the jailer. Not in a split worker pod yet | A bug in Nitro or Firecracker. In the default `direct` mode (not confidential), the machine can still read the VM's memory | No snapshots, pause or moves. A memory pool is set aside at boot; at most 5 VM vCPUs per machine vCPU, at least 256 MiB each | x86 M5 to M9, C5 to C9 or R5 to R9 machines, `xlarge` or bigger, with Nitro Enclaves on; `worker.firecracker.backend: nitro` |
+| Confidential (`firecracker-nitro`, `nitroMode: confidential`) | Each node (on Kubernetes, every Nitro worker: `worker.firecracker.nitroMode`); a create can require it (`confidential`) | A Nitro VM whose memory the machine cannot read. It boots the small guest system AerolVM ships, whose PCR values each release publishes. With KMS, a server checks the guest's attestation before it hands over the sandbox's token, and the disk key is protected by the customer's KMS key | A bug in Nitro or in that guest system. With the `open` profile (`sealed` is the default; `open` is for trusted machines only), the machine can still run commands in the sandbox | As Nitro, plus: the image is named by its digest, no plain `env` (a sealed env instead), no parked pool, slower creates. Stop and start need KMS. With KMS it can move, but only its disk | Nitro machines, as above |
+| WebAssembly (`wasm`) | Each sandbox | The WebAssembly runtime: the module makes no system calls of its own; its worker runs as its own user (61000) with a system call filter | A bug in the runtime; there is no virtual machine or container around the worker | Runs one WASI module, not a container image | Any worker; `worker.wasm.enabled` |
+| V8 isolate (`isolate`) | Each sandbox | A V8 isolate in a jailed `workerd` process, one process per tenant | A bug in V8 or `workerd`; the jail is what is left around them | Runs one JavaScript or TypeScript `fetch` handler, not a container image | Any worker; `worker.isolate.enabled` |
+| Pod mode (`install.mode: pod`) | The whole install | Each sandbox is a pod with the RuntimeClass the operator maps (gVisor, Kata, or `isolated-sandbox` on EKS). No AerolVM pod is privileged; the worker has no rights on its machine | A bug in the RuntimeClass's runtime, or in the machine's own container runtime, which starts the pod | Slower creates (about 2 s cold on kind). No snapshots, moves, sandbox links, SSH, attached storage, Firecracker, WASM or V8 isolates. Each create writes twice to the Kubernetes API server | Any Kubernetes 1.30 or later cluster with the RuntimeClass; `podMode.runtimeClasses` |
+| `privilegeMode: single` | Each worker | None: the `agent` is privileged | A bug in `sandboxd` has the `agent`'s rights | None | Every worker; the chart's default |
+| `privilegeMode: split` | Each worker | The `agent` has no rights; the root helper checks each request; containerd only through the gate | A bug in the helper, containerd, runc, `runsc` or the jailer; the `agent`'s own reach ([above](#what-split-does-not-cover)) | No Firecracker in the chart yet. Warm creates were 1.3 ms slower at the median in one EKS run ([above](#create-speed-in-split)) | Every worker; `privilegeMode: split` |
 
 ## 7. Verify the images yourself
 
