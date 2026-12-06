@@ -277,8 +277,12 @@ What is still open, and what the kit now does about it:
   of the worker being seen cut off (a deadline on the clock; each
   kubectl read bounded at 10 s), it must be on another worker, never
   beside its old pod. The failover's own lease check reads the pod's end
-  by the same rule, in the same function, so a takeover's delete of a
-  pod that still ran is a FAIL there too.
+  with the same function, but there a takeover's delete is NOT PROVEN (or
+  a PASS if the lease ended the pod), never a FAIL: once the worker's pod
+  is deleted, the operator deletes the node, and the cluster moves its
+  sandboxes at once, with no grace to wait out. So the operator's sweep
+  and the new owner race to delete the old pod while its lease still
+  runs, and nothing is broken.
 - **A sandbox in the second zone.** Not tried in m4p-1205c: with one
   worker Serving, the gateway step made a sandbox in us-east-1a only. The
   wait for two Serving workers (above) should give it its second worker.

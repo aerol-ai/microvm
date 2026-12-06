@@ -123,16 +123,17 @@ k() { echo "k $*" >> "$OUT/calls"; echo "from the API: arn:aws:eks:us-east-1:111
 	}
 }
 
-// How the fenced sandbox's old pod ended after the failover, by the rule
-// the cut-off check uses too (lease_end): a worker taking the sandbox over
-// that asked to delete it while it still ran, or deleted or removed it
-// with no lease end, is a FAIL, even when its lease ended it next (review
-// of #1623: that was a false PASS here); exit 75 with an "aerolvm:"
-// message is otherwise its lease, a PASS that names who asked for a
-// delete, if one was seen; a delete or a removal by anyone else before
-// that is NOT PROVEN, with who asked; any other end, or none, is a FAIL;
-// and an owner (garbage collection could remove it) is a FAIL of its own.
-// NOT PROVEN never sets failed.
+// How the fenced sandbox's old pod ended after the failover, read by the
+// function the cut-off check uses too (lease_end): exit 75 with an
+// "aerolvm:" message is its lease, a PASS that names who asked for a
+// delete, if one was seen; a delete or a removal before that is NOT
+// PROVEN, with who asked; any other end, or none, is a FAIL; and an owner
+// (garbage collection could remove it) is a FAIL of its own. A worker
+// taking the sandbox over is never a FAIL here, even when it asked to
+// delete the pod while it still ran: the operator's node delete moves the
+// sandbox at once, so its new owner's retire may well win the race with
+// the operator's sweep (review of #1623: a FAIL there was false). Only the
+// cut-off check FAILs a takeover. NOT PROVEN never sets failed.
 func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 	script := podmodeHarness(t, "", []string{"lease_end", "lease_verdict"},
 		`lease_verdict "$@"; echo "failed=$failed"`)
@@ -148,9 +149,10 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 	}{
 		{"its lease", []string{"18", "75 aerolvm: the lease ran out", "16", "", "", "0", "0", ""},
 			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: the lease ran out; last seen running at 16, delete asked at none seen, gone at not seen, 0 failed reads, 0 owners)\n", "failed=0"}},
-		// Asked to delete it at 12 s, it still ran at 14 s.
+		// Asked to delete it at 12 s, it still ran at 14 s, then its lease
+		// ended it.
 		{"its lease, after a takeover's delete", []string{"18", "75 aerolvm: x", "14", "12", "", "0", "0", takeover},
-			[]string{"FAIL " + name + ", 18 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at 12, then exit 75 aerolvm: x): its lease should have ended it first; last seen running at 14, delete asked at 12,", "failed=1"}},
+			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: x; last seen running at 14, delete asked at 12, gone at not seen, 0 failed reads, 0 owners; the delete asked by " + takeover + ")\n", "failed=0"}},
 		// The delete first seen in the read that found the lease's end.
 		{"its lease, a takeover's delete seen with it", []string{"18", "75 aerolvm: x", "14", "18", "", "0", "0", takeover},
 			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: x; last seen running at 14, delete asked at 18, gone at not seen, 0 failed reads, 0 owners; the delete asked by " + takeover + ")\n", "failed=0"}},
@@ -160,7 +162,13 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 			[]string{"PASS " + name + ", 18 s after its worker went (exit 75 aerolvm: x; last seen running at 14, delete asked at 12, gone at not seen, 0 failed reads, 0 owners; the delete asked by no log line names it)\n", "failed=0"}},
 		// No lease end at all: the takeover stopped it.
 		{"deleted first, by a takeover", []string{"30", "", "10", "12", "30", "2", "0", takeover},
-			[]string{"FAIL " + name + ", 30 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at 12, then gone): its lease should have ended it first;", "2 failed reads, 0 owners", "failed=1"}},
+			[]string{"NOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + takeover + "), then gone;", "2 failed reads, 0 owners", "failed=0"}},
+		// The retire's delete of a pod still running, as the sweep's would be.
+		{"deleted while it ran, by a takeover", []string{"14", "", "12", "12", "14", "0", "0", takeover},
+			[]string{"NOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + takeover + "), then gone; last seen running at 12,", "failed=0"}},
+		// Another end after a takeover's delete: as after anyone's delete.
+		{"deleted by a takeover, then ended", []string{"20", "143 -", "12", "12", "", "0", "0", takeover},
+			[]string{"NOT PROVEN", "(asked by " + takeover + "), then exit 143 -;", "failed=0"}},
 		{"deleted first, by the operator", []string{"30", "", "10", "12", "30", "2", "0", sweep},
 			[]string{"NOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + sweep + "), then gone;", "2 failed reads, 0 owners", "failed=0"}},
 		{"deleted, then ended", []string{"20", "143 -", "10", "12", "", "0", "0", ""},
@@ -168,7 +176,7 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 		{"removed at once", []string{"20", "", "18", "", "20", "0", "0", ""},
 			[]string{"NOT PROVEN " + name + ": it was removed at once, gone 20 s after its worker went", "failed=0"}},
 		{"removed at once, by a takeover", []string{"20", "", "18", "", "20", "0", "0", takeover},
-			[]string{"FAIL " + name + ", 20 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at none seen, then gone)", "failed=1"}},
+			[]string{"NOT PROVEN " + name + ": it was removed at once, gone 20 s after its worker went, never seen being deleted or ending (asked by " + takeover + ")", "failed=0"}},
 		{"another end", []string{"20", "1 -", "18", "", "", "0", "0", ""},
 			[]string{"FAIL " + name + ", 20 s after its worker went: it ended another way: exit 1 -", "failed=1"}},
 		{"no end", []string{"120", "", "120", "", "", "3", "0", ""},
@@ -196,9 +204,11 @@ func TestPodmodeClusterLeaseVerdict(t *testing.T) {
 // watch_old_pod and the verdict as they are: who asked is read whenever a
 // delete or a removal was seen, a lease end after it too, and the time
 // the pod was last seen running reaches the verdict (review of #1623). A
-// takeover's delete of a running pod, then its lease's end, is a FAIL; the
-// operator's delete, or one no log line names, then its lease's end, is a
-// PASS that names who asked. The clock moves 2 s at each read of it.
+// delete of a running pod, then its lease's end, is a PASS that names who
+// asked: a takeover, the operator, or no log line. A takeover's delete
+// with no lease end after it (its retire won the race with the operator's
+// sweep) is NOT PROVEN, never a FAIL. The clock moves 2 s at each read of
+// it.
 func TestPodmodeClusterFailoverLeaseStep(t *testing.T) {
 	script := podmodeHarness(t, `fpod=sb-f fuid=u-f wa=w1 sns=aerolvm-sandboxes
 now_ms() { local n; n="$(cat "$OUT/clock" 2>/dev/null || echo 0)"; n=$((n + 1)); echo "$n" > "$OUT/clock"; echo $((n * 2000)); }
@@ -221,7 +231,11 @@ k() { printf '%s' "$STUB_PHASE"; }
 	const rec = "last seen running at 12, delete asked at 12, gone at not seen, 0 failed reads, 0 owners"
 	for _, c := range []struct{ name, answers, who, phase, want, calls string }{
 		{"a takeover's delete, then its lease", deletedThenLease, takeover, "Failed",
-			"   the old pod: then Failed\nFAIL " + name + ", 16 s after its worker went: " + takeover + " asked to delete it while it still ran (delete asked at 12, then exit 75 aerolvm: the lease ran out): its lease should have ended it first; " + rec + "\nfailed=1\n", asked},
+			"   the old pod: then Failed\nPASS " + name + ", 16 s after its worker went (exit 75 aerolvm: the lease ran out; " + rec + "; the delete asked by " + takeover + ")\nfailed=0\n", asked},
+		// The new owner's retire deletes it at 12 s while its lease still
+		// runs; it is gone at 14 s.
+		{"a takeover's delete, then gone", strings.Repeat(running, 5) + deleting + "gone", takeover, "",
+			"   the old pod: then gone\nNOT PROVEN " + name + ": it was deleted first, 12 s after its worker went (asked by " + takeover + "), then gone; last seen running at 12, delete asked at 12, gone at 14, 0 failed reads, 0 owners\nfailed=0\n", asked},
 		{"the operator's delete, then its lease", deletedThenLease, sweep, "Failed",
 			"   the old pod: then Failed\nPASS " + name + ", 16 s after its worker went (exit 75 aerolvm: the lease ran out; " + rec + "; the delete asked by " + sweep + ")\nfailed=0\n", asked},
 		{"a delete no log line names, then its lease", deletedThenLease, "", "Failed",
@@ -243,6 +257,44 @@ k() { printf '%s' "$STUB_PHASE"; }
 				t.Errorf("calls:\n%s\nwant:\n%s", calls, c.calls)
 			}
 		})
+	}
+}
+
+// The failover's own steps, as the script runs them. They are top-level
+// code, not a function, so the test cuts them out of the script, from the
+// "losing worker" line up to t_new. t_lost is read before the worker's pod
+// is deleted; then failover_lease_step reads the old pod's end from
+// t_lost; then watch_recreate waits for the new pod with no deadline,
+// only its 240 reads (only the cut-off check, which waits in a window
+// after the worker was seen cut off, takes one). Review of #1623: the
+// lease step left out, or a deadline on this watch, passed every test.
+func TestPodmodeClusterFailoverFlow(t *testing.T) {
+	src, err := os.ReadFile(k8sFile(t, "podmode-cluster.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	from := strings.Index(text, `  echo "   losing worker $wa`)
+	to := strings.Index(text, "  t_new=$(now_ms)\n")
+	if from < 0 || to < from {
+		t.Fatalf("the failover's steps moved: from %d, to %d", from, to)
+	}
+	script := podmodeHarness(t, `wns=aerolvm-workers wa=w1 fid=sb-f fuid=u-f
+now_ms() { echo now_ms >> "$OUT/calls"; echo 5000; }
+k() { echo "k $*" >> "$OUT/calls"; }
+failover_lease_step() { echo "failover_lease_step $*" >> "$OUT/calls"; }
+watch_recreate() { echo "watch_recreate $*" >> "$OUT/calls"; }`, nil, text[from:to])
+	out := t.TempDir()
+	if got := runPodmodeHarness(t, script, "OUT="+out); got != "   losing worker w1 (its pod deleted past the delete guard)\n" {
+		t.Errorf("got:\n%s", got)
+	}
+	const want = "k -n aerolvm-workers annotate pod w1 aerolvm.io/force-delete=true --overwrite\n" +
+		"now_ms\n" +
+		"k -n aerolvm-workers delete pod w1 --wait=false\n" +
+		"failover_lease_step 5000\n" +
+		"watch_recreate sb-f u-f 240\n"
+	if calls := readLog(t, filepath.Join(out, "calls")); calls != want {
+		t.Errorf("calls:\n%s\nwant:\n%s", calls, want)
 	}
 }
 

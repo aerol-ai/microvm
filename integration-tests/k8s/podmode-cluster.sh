@@ -64,8 +64,8 @@
 #     it (the line says when, and which worker or the operator asked for
 #     the delete, from their logs). After the failover's delete that is
 #     the usual end on EKS (run m4p-1205c: the operator swept it 4 s on),
-#     which is why the cut-off worker's step checks the lease too. There,
-#     a worker taking the sandbox over that had to stop a pod still
+#     which is why the cut-off worker's step checks the lease too. There
+#     only, a worker taking the sandbox over that had to stop a pod still
 #     running is a FAIL: the leader waits out the lease first;
 #   - on an EKS cluster without ClusterNetworkPolicy, the cut-off worker
 #     step, when the worker never looked cut off (below), and the checks
@@ -641,24 +641,20 @@ who_deleted() {
   echo "${by#, }"
 }
 # lease_end <ended> <alive at> <deleted at> <gone at> <who>: how a fenced
-# sandbox's old pod ended, as one word, by the one rule both lease checks
-# use: the failover's (lease_verdict) and the cut-off worker's
-# (cut_lease_verdict). One function, so the two cannot drift apart again
-# (review of #1623: the failover kept a false PASS the cut-off check had
-# lost). The arguments are watch_old_pod's (ended "<exit> <message>"; the
-# "at"s are seconds, or empty) and who_deleted's answer, asked whenever a
-# delete or a removal was seen (watch_lease).
+# sandbox's old pod ended, as one word. Both lease checks read the end
+# with this one function, so they read it the same way: the failover's
+# (lease_verdict) and the cut-off worker's (cut_lease_verdict). They judge
+# a takeover differently (see each). The arguments are watch_old_pod's
+# (ended "<exit> <message>"; the "at"s are seconds, or empty) and
+# who_deleted's answer, asked whenever a delete or a removal was seen
+# (watch_lease).
 #   takeover  a worker taking the sandbox over asked for the delete while
 #             the pod was still seen running (alive at >= deleted at), or
 #             it was deleted or removed with no lease end, and a takeover
-#             is named. Even when the lease ended it after the delete, that
-#             is a FAIL: the leader hands a sandbox on only once it has
-#             seen its worker dead for SB_DEAD_OWNER_GRACE (30 s), twice
-#             the ownership lease, and a pod's lease never runs past that
-#             (Service.PodLeaseEnd), so the lease should have ended it
-#             first. kubepod's retire logs its line only when it asks for
-#             the first delete (a pod with no deletionTimestamp yet), so a
-#             takeover named beside a delete seen is the one that asked;
+#             is named. kubepod's retire logs its line only when it asks
+#             for the first delete (a pod with no deletionTimestamp yet),
+#             so a takeover named beside a delete seen is the one that
+#             asked;
 #   lease     exit 75 with an "aerolvm:" message (toolboxd's, when the
 #             lease runs out), with no such takeover: the lease ended it,
 #             whoever else asked for a delete;
@@ -689,15 +685,16 @@ lease_end() {
 # lease_verdict <s> <ended> <alive at> <deleted at> <gone at> <errors>
 # <owners> <who>: how the fenced sandbox's old pod ended, s seconds after
 # its worker went (the "at"s count from then too; errors counts the reads
-# that failed and proved nothing), by lease_end's rule: takeover is a FAIL;
-# lease a PASS, naming who asked for a delete, if one was seen; deleted
-# and removed are NOT PROVEN, with who asked (the lease never got its
-# turn); any other end, or none, is a FAIL. A sandbox pod has no
-# ownerReferences (the driver sets none, and its worker is in another
-# namespace), so garbage collection never removes it: owners other than 0
-# is a FAIL of its own.
+# that failed and proved nothing), read by lease_end: lease is a PASS,
+# naming who asked for a delete, if one was seen; deleted and removed are
+# NOT PROVEN, with who asked (the lease never got its turn); a takeover is
+# never a FAIL here (see below), so it counts as lease if the lease ended
+# the pod, else as deleted or removed; any other end, or none, is a FAIL.
+# A sandbox pod has no ownerReferences (the driver sets none, and its
+# worker is in another namespace), so garbage collection never removes it:
+# owners other than 0 is a FAIL of its own.
 lease_verdict() {
-  local s="$1" ended="$2" alive="$3" del="$4" gone="$5" errs="$6" owners="$7" who="$8" seen name after="still there"
+  local s="$1" ended="$2" alive="$3" del="$4" gone="$5" errs="$6" owners="$7" who="$8" seen name end after="still there"
   seen="last seen running at ${alive:-none}, delete asked at ${del:-none seen}, gone at ${gone:-not seen}, ${errs} failed reads, ${owners:-?} owners"
   name="the fenced sandbox's old pod ends by its lease"
   [[ -n "$gone" ]] && after="gone"
@@ -705,8 +702,31 @@ lease_verdict() {
   if [[ -n "$owners" && "$owners" != 0 ]]; then
     step 1 "the fenced sandbox's old pod has no owner, so no garbage collector removes it" "$owners ownerReferences"
   fi
-  case "$(lease_end "$ended" "$alive" "$del" "$gone" "$who")" in
-    takeover) step 1 "$name, $s s after its worker went" "${who} asked to delete it while it still ran (delete asked at ${del:-none seen}, then $after): its lease should have ended it first; $seen" ;;
+  end="$(lease_end "$ended" "$alive" "$del" "$gone" "$who")"
+  # Why a takeover is no FAIL here, but is in cut_lease_verdict: do not
+  # make the two the same. Here the proof deletes the worker's pod. The
+  # operator's lost() (operator/internal/controller/node_controller.go)
+  # then deletes the node from the cluster, and Cluster.deleteNodeLocal
+  # (internal/cluster/node_lifecycle.go) moves its sandboxes to new owners
+  # at once (evictOwnerPlacements), with no SB_DEAD_OWNER_GRACE wait: pod
+  # mode has no ownership lease file (internal/config/kubepod.go refuses
+  # SB_OWNERSHIP_LEASE_FILE). So the operator's sweep and the new owner's
+  # retire (internal/runtime/kubepod/lease.go) race to delete the old pod,
+  # often while its lease still runs (run m4p-1205c: the sweep won, 4 s
+  # after). Either way nothing is broken, and the lease never got its
+  # turn: NOT PROVEN, or a PASS if the lease still ended it. On a cut-off
+  # worker its pod stays, so only the 30 s grace hands the sandbox on, and
+  # a takeover's delete while the pod still ran is a FAIL there.
+  if [[ "$end" == takeover ]]; then
+    if [[ "$ended" == "75 aerolvm:"* ]]; then
+      end=lease
+    elif [[ -n "$del" ]]; then
+      end=deleted
+    else
+      end=removed
+    fi
+  fi
+  case "$end" in
     lease) step 0 "$name, $s s after its worker went (exit $ended; $seen${del:+; the delete asked by ${who:-no log line names it}})" ;;
     deleted) not_proven "$name" "it was deleted first, $del s after its worker went (asked by ${who:-no log line names it}), then $after; $seen" ;;
     removed) not_proven "$name" "it was removed at once, gone $gone s after its worker went, never seen being deleted or ending (asked by ${who:-no log line names it}); $seen" ;;
@@ -753,9 +773,9 @@ watch_old_pod() {
 # watch_lease <pod> <uid> <its worker> <t0> [<bound s>]: watch_old_pod,
 # then who_deleted whenever a delete or a removal was seen, a lease end
 # after it too (sets who; else empty). Both lease checks read the old
-# pod's end this way, then judge it by lease_end's rule (review of #1623:
-# asked only with no lease end, a takeover's delete before the lease's end
-# went unseen).
+# pod's end this way, then name it with lease_end (review of #1623: asked
+# only with no lease end, a takeover's delete before the lease's end went
+# unseen).
 watch_lease() {
   who=""
   watch_old_pod "$1" "$2" "$4" "${5:-}"
@@ -1164,13 +1184,18 @@ cut_lease_name() { echo "the fenced sandbox's pod on cut-off worker $pw ends by 
 # seen at, seconds after the cut). So the lease must end the pod within
 # bound seconds (the lease and a margin) of that time, not of the cut:
 # counted from the cut, a cut seen late was a false FAIL. The line gives
-# both times. The end is read by lease_end's rule, as the failover's
-# lease_verdict reads it: takeover is a FAIL; lease a PASS, naming who
-# asked for a delete, if one was seen, unless the pod was seen running
-# past the bound (a FAIL); deleted and removed are NOT PROVEN, with who
-# asked (the operator sweeping it, which the "not swept" check then
-# FAILs, or no log line); another end, still running past the bound, or
-# no read that worked is a FAIL.
+# both times. The end is read by lease_end, as the failover's
+# lease_verdict reads it. A takeover is a FAIL, here only: the worker's
+# pod stays, so the leader hands the sandbox on only once it has seen the
+# worker dead for SB_DEAD_OWNER_GRACE (30 s), twice the ownership lease,
+# and a pod's lease never runs past that (Service.PodLeaseEnd), so the
+# lease should have ended the pod first (the failover differs: see
+# lease_verdict). lease is a PASS, naming who asked for a delete, if one
+# was seen, unless the pod was seen running past the bound (a FAIL);
+# deleted and removed are NOT PROVEN, with who asked (the operator
+# sweeping it, which the "not swept" check then FAILs, or no log line);
+# another end, still running past the bound, or no read that worked is a
+# FAIL.
 cut_lease_verdict() {
   local ended="$1" at="$2" alive="$3" del="$4" gone="$5" errs="$6" who="$7" cs="$8" bound="$9" name rec last when after="still there"
   name="$(cut_lease_name)"
@@ -1203,8 +1228,8 @@ cut_lease_verdict() {
 # can end this one. watch_lease reads it until it ends, is gone, or was
 # read past the lease and 30 s more after the worker was seen cut off
 # (t_seen), and asks who_deleted whenever a delete or a removal was seen;
-# cut_lease_verdict judges, by the failover's rule (lease_end). Then, until 90 s after t_seen (a deadline on
-# the clock), it waits for the sandbox to be made again
+# cut_lease_verdict judges the end. Then, until 90 s after t_seen (a
+# deadline on the clock), it waits for the sandbox to be made again
 # (failover.policy=recreate): if it is, that is on another worker, never
 # beside its old pod.
 cut_lease_step() {
