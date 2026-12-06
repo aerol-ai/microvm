@@ -27,7 +27,7 @@ run. Nor does an `INFO` line: a note from the proof.
 |---|---|
 | `verify-pod`, `verify-final` | `aerolvm k8s verify` passes after the install and at the end |
 | `n1` | each phase (cold, warm pool, burst, exec) has at least half the creates or exec round trips asked for. The numbers go to `evidence/n1/stats.txt` (see below) |
-| `proof` | no step of `podmode-cluster.sh` fails on this cluster: a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, and each `NOTE` (another pod the cut-off worker's cut reached) an `INFO` line, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
+| `proof` | no step of `podmode-cluster.sh` fails on this cluster: two or more workers Serving in two zones (waited for, up to 5 minutes), a gateway per worker, failover behind the fence, a lost worker's sandboxes swept, drain, and a cut-off worker kept, with the fenced sandbox beside it ended by its lease. Each `FAIL` and each `NOT PROVEN` step gets a line of its own, and each `NOTE` (another pod the cut-off worker's cut reached) an `INFO` line, then one line with the counts of `PASS`, `FAIL`, `SKIP` and `NOT PROVEN`. A create that gives no sandbox is one `FAIL` with the HTTP status, curl's exit, the time and the answer (masked, cut); the steps that needed that sandbox are `SKIP` lines in `evidence/proof.txt`. A `SKIP` is only ever behind a `FAIL`: one with no `FAIL` before it is a `FAIL`. `evidence/proof.txt` is masked as it is written, line by line, so a stopped run keeps what it printed. A proof with no output after the mask, or with no `PASS` at all, is a `FAIL` |
 | `leak-check`, `cost` | written only when they fail: `down` found something of the run still in AWS, could not check (the leak check did not run), or the spend passed `M4_COST_LIMIT`. Any one makes the run exit 6, after it is torn down |
 
 N1 (`n1/bench.sh`, from a pod inside the cluster, with one worker open so
@@ -75,6 +75,10 @@ m7i.xlarge; check them before a run):
 
 Both planned and worst case count five machines for the whole run, so the
 real bill is lower. Run m4p-1205b, with the limit at 16 CPUs, cost $1.11.
+Run m4p-1205c cost $1.31. Its proof took about 5.5 of the 25 minutes
+planned for it. The proof's newer steps add at most about 12 minutes: 5
+for two workers to be Serving, 6 for one more create (its 360 s limit)
+and 1 for the lease check, so the plan and the costs above stand.
 
 The cost guards:
 
@@ -188,17 +192,40 @@ Settings (each is checked before anything runs):
 
 ## Not proven yet
 
-The kit ran end to end once: m4p-1205b, on 2026-12-05, from main
-`f7a102abf`. It cost $1.11, and the leak check found nothing left. It
-showed these parts work on EKS Auto Mode: the Auto Mode Terraform and the
-run's tags on its machines and volumes, machines for the `isolated-sandbox`
-RuntimeClass from the run's own NodePool (m6i.xlarge), BuildKit on an Auto
-Mode machine, 512 MB sandboxes, `aerolvm k8s verify`, N1, and in the proof
-a gateway per worker (in us-east-1a), failover behind the fence (the new
-pod only once the old one was gone), a lost worker's sandboxes swept, and
-drain. Still open:
+The kit has run end to end twice, and each time the leak check found
+nothing left.
 
-- **A cut-off worker is kept.** NOT PROVEN on EKS in m4p-1205b. After a
+- m4p-1205b, on 2026-12-05, from main `f7a102abf`, cost $1.11. It showed
+  these parts work on EKS Auto Mode: the Auto Mode Terraform and the run's
+  tags on its machines and volumes, machines for the `isolated-sandbox`
+  RuntimeClass from the run's own NodePool (m6i.xlarge), BuildKit on an
+  Auto Mode machine, 512 MB sandboxes, `aerolvm k8s verify`, N1, and in
+  the proof a gateway per worker (in us-east-1a), failover behind the
+  fence (the new pod only once the old one was gone), a lost worker's
+  sandboxes swept, and drain.
+- m4p-1205c, the same day, from main `e73788370`, cost $1.31. The proof
+  gave 27 PASS, 1 FAIL, 1 SKIP and 1 NOT PROVEN. The ClusterNetworkPolicy
+  cut worked: the cut-off worker was seen Joining 4 s after the cut, and
+  its sandbox pod was kept 90 s on. Failover (the new pod 19 s after the
+  worker went) and drain (37 s) passed again.
+
+What is still open, and what the kit now does about it:
+
+- **Two workers Serving when the proof starts.** The FAIL of m4p-1205c.
+  Both workers were Serving at the install. The proof read them once,
+  right after N1, and only aerolvm-general-f72im, in us-east-1a, was
+  Serving. The other, aerolvm-general-kert6 in us-east-1b, was Serving
+  again by the cut-off step. The run kept nothing of its state at that
+  read, so why it was not Serving is not known, and the check that a
+  sandbox reaches no other worker's proxy was a SKIP. The proof now waits
+  for two Serving workers in two zones, up to 5 minutes, reading every
+  5 s, each kubectl call bounded at 10 s. Either way it prints every
+  worker: its zone, state and reason, how long ago its status was
+  written (the status has no time for the state itself), its true
+  conditions, and its pod's phase, ready containers, restarts, waiting
+  reasons and machine.
+- **A cut-off worker is kept.** No longer open: proven in m4p-1205c. It
+  was NOT PROVEN on EKS in m4p-1205b. After a
   deny-all NetworkPolicy the worker stayed Serving for 196 s, then 90 s
   more, for two reasons. EKS's network policy agent keeps an open flow's
   verdict until the pod's policy state changes. The chart's worker-ingress
@@ -214,8 +241,8 @@ drain. Still open:
   each open flow again at its next packet in the direction that opened
   it, and the Deny ends it. Gossip sends both ways, so that takes about
   one round trip. Nothing on EKS's machines changes, and it costs
-  nothing. The next run shows whether it works; a worker still Serving
-  after it is now a FAIL, which also says what EKS's controller made of
+  nothing. In m4p-1205c it worked. A worker still Serving
+  after it is a FAIL, which also says what EKS's controller made of
   the policy (its ClusterPolicyEndpoints). On a cluster without
   ClusterNetworkPolicy the proof falls back to the NetworkPolicy and says
   NOT PROVEN, as before; a failed read of whether the cluster has it is a
@@ -228,10 +255,38 @@ drain. Still open:
   `kubectl get` was read as "the pod is gone", while the pod was still
   Running. So the run did not see how the pod ended. The step now counts
   only NotFound as gone, and says whether the lease ended the pod or a
-  delete came first (then NOT PROVEN, with who asked for the delete). The
-  fence held either way: the new pod was made only after the old one was
-  gone.
-- **A sandbox in the second zone.** The create in us-east-1b gave no
+  delete came first (then NOT PROVEN, with who asked for the delete). In
+  m4p-1205c it was NOT PROVEN: the failover deletes the worker's pod, and
+  the operator then removed the old sandbox pod 4 s later, as it should
+  for a worker gone for good, before its lease could end it. After a
+  delete that will most often be so. The fence held both times: the new
+  pod was made only after the old one was gone. So the proof now checks
+  the lease on the cut-off worker, whose pods the operator keeps. Beside
+  the unfenced sandbox there is a fenced one (failover.policy=recreate,
+  a 15 s lease). Its pod must end by its lease (exit 75, with toolboxd's
+  "aerolvm:" message) within the lease and 30 s of the time the worker
+  is seen cut off. A cut can start to work some time after it is made,
+  and it works at the latest by then; the line gives both times. Who
+  asked for a delete is read each time one is seen. If a worker taking
+  the sandbox over asked to delete the pod while it still ran, or
+  stopped it before any lease end, that is a FAIL, even if its lease
+  ended it after that: the leader hands a sandbox on only after its
+  lease has run out. A lease end after anyone else's delete is a PASS
+  that names who asked. A delete by anyone else, with no lease end, is
+  NOT PROVEN, with who asked. If the sandbox is made again within 90 s
+  of the worker being seen cut off (a deadline on the clock; each
+  kubectl read bounded at 10 s), it must be on another worker, never
+  beside its old pod. The failover's own lease check reads the pod's end
+  with the same function, but there a takeover's delete is NOT PROVEN (or
+  a PASS if the lease ended the pod), never a FAIL: once the worker's pod
+  is deleted, the operator deletes the node, and the cluster moves its
+  sandboxes at once, with no grace to wait out. So the operator's sweep
+  and the new owner race to delete the old pod while its lease still
+  runs, and nothing is broken.
+- **A sandbox in the second zone.** Not tried in m4p-1205c: with one
+  worker Serving, the gateway step made a sandbox in us-east-1a only. The
+  wait for two Serving workers (above) should give it its second worker.
+  In m4p-1205b the create in us-east-1b gave no
   answer before curl gave up at 240 s. The likely cause: no room for its
   pod. The NodePool was at its 16-CPU limit (four 4-CPU machines, one of
   them made for N1's burst and still up), and the only us-east-1b machine
@@ -247,7 +302,7 @@ drain. Still open:
   for a new machine (the run made one during N1), but the evidence has no
   machine or pod times. The run now keeps them (see N1 above).
 - **The leak check finding a real leak.** It ran against AWS in m4p-1205b
-  and found nothing. That it names something left is shown only against a
+  and m4p-1205c and found nothing. That it names something left is shown only against a
   fake `aws`.
 - **The smallest sandbox on `isolated-sandbox`.** 512 MB worked. Smaller
   sizes were not tried.
