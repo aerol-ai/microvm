@@ -5,7 +5,7 @@ description: Compare every way AerolVM can wall off a sandbox, and pick the righ
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-A runtime is the technology that keeps a sandbox apart from the server and from other sandboxes. AerolVM offers five of them today. They trade start time and density (how many sandboxes fit on one server) against how strong the wall is.
+A runtime is the technology that keeps a sandbox apart from the server and from other sandboxes. AerolVM has six runtimes you can ask for (a seventh name, `kata`, is reserved). Two more options change how some of them run: confidential mode (for Nitro Firecracker) and pod mode (on Kubernetes). All of them trade start time and density (how many sandboxes fit on one server) against how strong the wall is.
 
 You pick the runtime for each sandbox when you create it. One server, or one cluster, can run several runtimes side by side. Your server operator decides which ones are turned on.
 
@@ -14,6 +14,9 @@ You pick the runtime for each sandbox when you create it. One server, or one clu
 - **Most work: a container** (`docker`). It runs any container image and is on by default. Use it for code you mostly trust.
 - **Untrusted code, same images: gVisor** (`gvisor`). It adds its own kernel layer, so code never talks to the server's kernel directly. It runs on any Linux server.
 - **The strongest wall: Firecracker** (`firecracker`). Each sandbox is a small virtual machine with its own kernel. It needs a server with hardware virtualization (`/dev/kvm`).
+- **A VM wall on ordinary EC2 machines: Nitro Firecracker** (`firecracker-nitro`). The same Firecracker VM, kept apart by AWS Nitro instead of KVM. No snapshots and no pause.
+- **Memory the server cannot read: confidential** (`firecracker-nitro` on a confidential node). A Nitro VM that proves what it runs before it gets its secrets. The image must be named by its digest.
+- **Kubernetes without privileged pods: pod mode.** Each `gvisor` or `docker` sandbox is a Kubernetes pod of its own, with a RuntimeClass. Slower to start, and many features are missing.
 - **Many tiny, fast sandboxes: WebAssembly** (`wasm`). It runs one compiled program, with no Linux inside.
 - **JavaScript web handlers: V8 isolate** (`isolate`). It runs a small `fetch` handler and starts in a few milliseconds.
 
@@ -26,10 +29,13 @@ You pick the runtime for each sandbox when you create it. One server, or one clu
 | [Container](/container-sandbox/) | `docker` | Linux namespaces and cgroups. The sandbox **shares** the server's kernel. | About 189 ms. About 31 ms from a warm pool. | Uses memory only as it needs it. A waiting warm-pool sandbox on containerd uses about 13 MB. |
 | [gVisor](/gvisor-sandbox/) | `gvisor` | A container, plus gVisor's own kernel in user space. Only a few filtered calls reach the server's kernel. | About 284 ms. About 34 ms from a warm pool. | Like a container, plus gVisor's kernel inside each sandbox. |
 | [Firecracker](/firecracker-sandbox/) | `firecracker` | A microVM with its own Linux kernel. The CPU's hardware virtualization (KVM) enforces the wall. | About 34 ms from a [template](/firecracker-templates/). 10 to 60 seconds from a plain image. | Each VM takes its full `memoryMB` when it starts. Clones of one template share the memory pages they have not changed. |
+| [Nitro Firecracker](/hardware-isolation-on-eks/) | `firecracker-nitro` | The same microVM, with its own Linux kernel. AWS Nitro enforces the wall instead of KVM. | About 1.1 s from an image. A few milliseconds from the [parked pool](/cluster-glossary/#parked-pool-for-nitro), for a listed image and size. | A machine can give its VMs, all together, at most 5 times its own number of vCPUs. Each VM needs at least 256 MiB, from a memory pool the machine sets aside at boot. |
+| [Confidential](/confidential-sandboxes/) | `firecracker-nitro`, on a confidential node | A Nitro microVM whose memory the machine cannot read. Every confidential VM boots the same small guest system that ships with AerolVM. Each release publishes its fingerprints (PCR values), so you can check it. | Slower than a plain Nitro create: the guest checks and unpacks the image itself. No parked pool. We have not published a measured time yet. | Like Nitro Firecracker, plus a 16 MiB buffer for each of the VM's devices. |
+| [Pod mode](/kubernetes/pod-mode/) | `gvisor` or `docker`, mapped to a RuntimeClass | A Kubernetes pod with the RuntimeClass you choose: gVisor, Kata, or `isolated-sandbox` on EKS. No AerolVM pod is privileged. | About 2 s cold, on kind. About 77 ms from the warm pool, through the API, on kind. | One pod per sandbox. Its requests equal its limits, so it holds the CPU and memory the create asked for. |
 | [WebAssembly](/wasm-sandbox/) | `wasm` | The WebAssembly engine. The module makes no system calls of its own; the server opens its network connections. | About 22 ms. | No operating system inside. Most sandboxes of one owner and module share one host process. |
 | [V8 isolate](/isolate-sandbox/) | `isolate` | A V8 isolate with its own memory, inside a jailed `workerd` process. Each tenant gets its own process. | About 4 ms, once the tenant's `workerd` process is running. | Many sandboxes of one tenant share one `workerd` process. |
 
-The start times come from our AWS test servers. Each runtime was measured on a different server type, so treat them as a rough guide. They do not include network travel time from your app. See [Performance benchmark](/performance-benchmark/) for how we measure.
+The start times come from our AWS test servers, except pod mode, which was measured on kind (a local Kubernetes cluster). Each runtime was measured on a different server type, so treat them as a rough guide. They do not include network travel time from your app. See [Performance benchmark](/performance-benchmark/) for how we measure.
 
 ### What each one can do
 
@@ -53,10 +59,15 @@ What each column means:
 
 - **Snapshots**: you can save the sandbox as an image and start new sandboxes from it. A container saves its files as a [snapshot](/images-and-snapshots/#snapshots). Firecracker saves its disk, and a [template](/firecracker-templates/) saves a booted VM. gVisor has none yet: it keeps a sandbox's file changes in its own layer, and saving them to an image is not proven. A V8 isolate has none: its code bundle is the whole sandbox.
 - **Pause**: a stop keeps memory and running programs, and the next start picks up where it left off. Only Firecracker on KVM does this. A `firecracker-nitro` stop keeps the files and ends the programs.
-- **Moves**: what a sandbox keeps when the cluster moves it to another server, such as when a machine is replaced. `memory` means running programs move too. gVisor moves this way only between workers that have checkpoint moves on (`worker.gvisor.checkpointMoves` on Kubernetes). WebAssembly moves sandboxes made with `durability: "passivatable"`. (`durable` ones would move too, but a create cannot ask for `durable` yet.) A confidential `firecracker-nitro` sandbox whose disk key is in your KMS key moves its disk, not its memory. Other Nitro sandboxes do not move, so the row says `none`.
+- **Moves**: what a sandbox keeps when the cluster moves it to another server, such as when a machine is replaced. `memory` means its running programs move too. Some runtimes move only in some cases:
+  - gVisor moves only between workers that have checkpoint moves on (`worker.gvisor.checkpointMoves` on Kubernetes).
+  - WebAssembly moves sandboxes made with `durability: "passivatable"`. (`durable` ones would move too, but a create cannot ask for `durable` yet.)
+  - Most `firecracker-nitro` sandboxes do not move, so its row says `none`. The exception is a confidential sandbox on a node that protects disk keys with your KMS key: it moves its disk, but not its memory.
 - **Warm pool**: how a create can start warm when the operator runs a pool. `snapshot` restores a VM from a saved memory image. `parked` hands over a sandbox, VM or worker that was started ahead of time. The WebAssembly and V8 isolate pools are on by default. The others are off until the operator turns them on (see [Warm pools](/warm-pools/)). The gVisor pool works when gVisor is the server's default runtime.
 - **Confidential**: the machine the sandbox runs on cannot read its memory. Only `firecracker-nitro` can be confidential, and only on nodes where the operator turned that on. `runtimes.list()` says `true` only while such a node exists. See [Confidential sandboxes](/confidential-sandboxes/).
-- **Limits**: fixed limits, whatever the operator sets. `min_memory_mb` is the least memory a create may ask for: a `firecracker-nitro` sandbox needs at least 256 MiB, in an even number of MiB. `max_checkpoint_memory_mb` is the most memory a checkpoint can bring back: a bigger WebAssembly sandbox still runs, but cannot come back from a passivation or a move.
+- **Limits**: limits the operator cannot change. `min_memory_mb` is the least memory a create may ask for: a `firecracker-nitro` sandbox needs at least 256 MiB, in an even number of MiB. `max_checkpoint_memory_mb` is the most memory a checkpoint can bring back: a bigger WebAssembly sandbox still runs, but cannot be saved and brought back after a clean shutdown or a move.
+
+Confidential and pod mode are not runtime names, so they have no row here. A confidential sandbox is a `firecracker-nitro` sandbox on a confidential node. In pod mode, `docker` and `gvisor` sandboxes have no snapshots, pause or moves. `runtimes.list()` does not show this: it still shows the normal rows.
 
 ### What each one runs
 
@@ -65,6 +76,9 @@ What each column means:
 | Container | Any container image. | Yes. See [GPU](/gpu-sandboxes/). |
 | gVisor | Most container images. A few Linux features are missing. | No |
 | Firecracker | Any container image, turned into a VM disk. | No |
+| Nitro Firecracker | Any container image, turned into a VM disk. | No |
+| Confidential | A container image named by its digest (`repo@sha256:...`). The guest checks it and unpacks it onto a disk it encrypts itself. No plain `env`: use a [sealed env](/confidential-sandboxes/#sealed-env). | No |
+| Pod mode | Any container image your RuntimeClass can run. No sandbox links, SSH or attached storage. | No |
 | WebAssembly | One WASI module (`moduleRef`), such as a standard `python` module. No shell. | No |
 | V8 isolate | One JavaScript or TypeScript `fetch` handler (`moduleRef`). No shell, no files. | No |
 
@@ -75,10 +89,13 @@ What each column means:
 | Container | Any Linux server. Also Docker on a Mac for local work. | Yes, on by default (runc). | On by default. |
 | gVisor | Any Linux server with cgroup v2 and systemd. | Yes, on by default. | Installer: `--with-gvisor`. Terraform: `with_gvisor = true` on a worker. |
 | Firecracker | A server with `/dev/kvm`: bare metal (such as AWS `c5.metal`) or a VM with nested virtualization. | Yes, with `worker.firecracker.enabled`. On EKS, use metal or an m7i, c7i, r7i, m8i, c8i or r8i node with nested virtualization on. | Installer: `--with-firecracker`. Terraform: `with_firecracker = true` and a bare-metal `instance_type`. |
+| Nitro Firecracker | An x86 EC2 machine (M5 to M9, C5 to C9 or R5 to R9, `xlarge` or bigger) launched with Nitro Enclaves on, with a memory pool set aside for VMs. Not metal. | Yes, with `worker.firecracker.enabled` and `worker.firecracker.backend: nitro`. In cluster mode, every worker pool then runs on Nitro machines. | Helm values, or **Firecracker VMs on AWS Nitro** in the [one-click EKS stack](/kubernetes/eks/). The installer and Terraform do not set it up. See [Hardware isolation on EKS](/hardware-isolation-on-eks/). |
+| Confidential | A Nitro machine, as above. | Yes, with `worker.firecracker.nitroMode: confidential` on a Nitro install. | `SB_FIRECRACKER_NITRO_MODE=confidential`. Stop, start and cloud identity also need your KMS key. See [Confidential sandboxes](/confidential-sandboxes/#before-you-start). |
+| Pod mode | Any Kubernetes cluster, 1.30 or later, with a RuntimeClass for sandboxes. | Kubernetes only. | `install.mode: pod` and `podMode.runtimeClasses` in the Helm chart. See [Pod mode](/kubernetes/pod-mode/#install). |
 | WebAssembly | Any server. | Yes, with `worker.wasm.enabled`. | `SB_ENABLE_WASM=true`. On a cluster, `wasm.enabled: true` in `config/cluster.yml`. |
 | V8 isolate | Any server. | Yes, with `worker.isolate.enabled`. | Installer: `--with-isolate`. Terraform: `with_isolate = true` on a worker. |
 
-More options are planned. This page lists only what you can use today.
+On Kubernetes, [Node pools for each option](/kubernetes/node-pools/) shows which machines and Helm values each option needs, and how to split them across node pools.
 
 ## See which runtimes your server offers
 
@@ -168,9 +185,9 @@ From a terminal, `aerolvm get runtimes` prints the same list as a table (see [CL
 
 ## Pick a runtime for one sandbox
 
-Set `runtime` when you create the sandbox. Leave it out to get the server's default, which is `docker` unless your operator changed it.
+Set `runtime` when you create the sandbox. On a single server, leave it out to get the server's default, which is `docker` unless your operator changed it. In cluster mode, always set `runtime`: today a create with none goes to a worker that runs `docker`.
 
-This example creates a gVisor sandbox. Change `"gvisor"` to `"docker"` or `"firecracker"` for those runtimes. The rest of the code stays the same.
+This example creates a gVisor sandbox. Change `"gvisor"` to `"docker"` or `"firecracker"` for those runtimes. The rest of the code stays the same. In pod mode this same code makes a pod with the RuntimeClass your operator mapped to `gvisor`.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
@@ -267,8 +284,8 @@ This example creates a gVisor sandbox. Change `"gvisor"` to `"docker"` or `"fire
 The sandbox you get back says how it runs:
 
 - **`runtime`**: the runtime you asked for. The server never swaps in another one.
-- **`backend`**: the hardware a VM runs on, `kvm` for Firecracker today. Empty for runtimes that are not VMs.
-- **`warm`**: how the create started. `snapshot` means a Firecracker VM the warm pool had already started from a saved memory image. `parked` means a container, WebAssembly worker or V8 host that was started ahead of time. `none` means nothing was waiting, so everything started for this create.
+- **`backend`**: the hardware a VM runs on: `kvm` for `firecracker`, `nitro` for `firecracker-nitro`. Empty for runtimes that are not VMs.
+- **`warm`**: how the create started. `snapshot` means a Firecracker VM the warm pool had already started from a saved memory image. `parked` means a container, Nitro VM, WebAssembly worker or V8 host that was started ahead of time. `none` means nothing was waiting, so everything started for this create.
 
 The server saves `warm` with the sandbox, so a later get, or a retried create with the same key, gives the same answer. It is empty for sandboxes made before the server recorded it.
 
@@ -379,6 +396,153 @@ These two do not start from a container image. They run a module, so you also pa
   </TabItem>
 </Tabs>
 
+### Nitro Firecracker and confidential sandboxes
+
+Ask for `runtime: "firecracker-nitro"` to get a Nitro VM. Give it at least 256 MiB of memory, as an even number. Without a size it gets 1 GiB.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    const sandbox = await client.create({
+      image: "alpine:3.20",
+      runtime: "firecracker-nitro",
+      memoryMB: 512, // at least 256, an even number
+    });
+    console.log(sandbox.backend); // nitro
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    sandbox = client.create(
+        image="alpine:3.20",
+        runtime="firecracker-nitro",
+        memory_mb=512,  # at least 256, an even number
+    )
+    print(sandbox.backend)  # nitro
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:    "alpine:3.20",
+        Runtime:  sdktypes.RuntimeFirecrackerNitro,
+        MemoryMB: 512, // at least 256, an even number
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(sandbox.Backend) // nitro
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    let sandbox = client.create(CreateOptions {
+        image: "alpine:3.20".into(),
+        runtime: Some("firecracker-nitro".into()),
+        memory_mb: Some(512), // at least 256, an even number
+        ..Default::default()
+    })?;
+    println!("{}", sandbox.data.backend.as_deref().unwrap_or("-")); // nitro
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    Sandbox sandbox = client.create(
+        new CreateOptions()
+            .setImage("alpine:3.20")
+            .setRuntime("firecracker-nitro")
+            .setMemoryMb(512) // at least 256, an even number
+    );
+    System.out.println(sandbox.backend); // nitro
+    ```
+  </TabItem>
+</Tabs>
+
+For a confidential sandbox, add `confidential` to the create. The server then sends it only to a node that runs confidential sandboxes. A few rules apply:
+
+- If no such node can take it now, the create fails with `409 confidential_unavailable`. It never makes an ordinary sandbox instead.
+- The image must be named by its digest (`repo@sha256:...`).
+- If the node protects disk keys with your KMS key, the create also needs `identity` with an AWS role.
+- You can leave `runtime` out: the SDK sends `firecracker-nitro` for you.
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    const sandbox = await client.create({
+      image: "python@sha256:<64 hex digits>",
+      confidential: { profile: "sealed" },
+      // Only on a node with your KMS key. A node without one refuses identity (409).
+      identity: { roleTag: "confidential", awsRoleArn: "arn:aws:iam::<account-id>:role/<role-name>" },
+    });
+    console.log(sandbox.confidential?.profile); // sealed
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    sandbox = client.create(
+        image="python@sha256:<64 hex digits>",
+        confidential={"profile": "sealed"},
+        # Only on a node with your KMS key. A node without one refuses identity (409).
+        identity={"roleTag": "confidential", "awsRoleArn": "arn:aws:iam::<account-id>:role/<role-name>"},
+    )
+    print(sandbox.confidential)  # {'profile': 'sealed'}
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:        "python@sha256:<64 hex digits>",
+        Confidential: &sdktypes.ConfidentialOptions{Profile: "sealed"},
+        // Only on a node with your KMS key. A node without one refuses identity (409).
+        Identity: &sdktypes.IdentityOptions{
+            RoleTag:    "confidential",
+            AWSRoleARN: "arn:aws:iam::<account-id>:role/<role-name>",
+        },
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    fmt.Println(sandbox.Confidential.Profile) // sealed
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{ConfidentialOptions, IdentityOptions};
+
+    let sandbox = client.create(CreateOptions {
+        image: "python@sha256:<64 hex digits>".into(),
+        confidential: Some(ConfidentialOptions { profile: Some("sealed".into()), ..Default::default() }),
+        // Only on a node with your KMS key. A node without one refuses identity (409).
+        identity: Some(IdentityOptions {
+            role_tag: "confidential".into(),
+            aws_role_arn: "arn:aws:iam::<account-id>:role/<role-name>".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    println!("{:?}", sandbox.data.confidential.as_ref().map(|c| c.profile.as_str())); // Some("sealed")
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage("python@sha256:<64 hex digits>")
+        .setConfidential(new ConfidentialOptions().setProfile("sealed"))
+        // Only on a node with your KMS key. A node without one refuses identity (409).
+        .setIdentity(new IdentityOptions()
+            .setRoleTag("confidential")
+            .setAwsRoleArn("arn:aws:iam::<account-id>:role/<role-name>")));
+    System.out.println(sandbox.confidential.profile); // sealed
+    ```
+  </TabItem>
+</Tabs>
+
+[Confidential sandboxes](/confidential-sandboxes/) covers the key setup, the sealed env and every error.
+
+### Pod mode
+
+Pod mode needs no change to your code. A create with `runtime: "gvisor"` or `"docker"` makes a pod with the RuntimeClass your operator mapped to that name, as in the [gVisor example](#pick-a-runtime-for-one-sandbox) above. A create for a runtime with no RuntimeClass mapped is refused. `runtimes.list()` shows only the mapped names as available. See [Pod mode](/kubernetes/pod-mode/#create-a-sandbox).
+
 ## When the runtime is not available
 
 A server runs only the runtimes its operator turned on. Call `runtimes.list()` first to see them. If you ask for one it does not run, the create fails and nothing is started. AerolVM never gives you a different runtime instead.
@@ -399,8 +563,9 @@ The HTTP status code is the same as it was before the list was added. The list h
 
 ## For server operators
 
-- **The default runtime.** `SB_CONTAINER_RUNTIME` sets what a create gets when it names none (`docker` unless you change it). On Kubernetes, use `worker.defaultRuntime`: `docker` (runc) or `gvisor`. The container warm pool keeps sandboxes ready in this runtime.
-- **One kind of runtime per node pool.** On Kubernetes cluster mode, set `runtimes` on a worker pool, such as `[gvisor]`, to limit what its workers run. See [Helm values](/kubernetes/values/#worker-pools).
+- **The default runtime.** `SB_CONTAINER_RUNTIME` sets what a create gets when it names none (`docker` unless you change it). On Kubernetes, use `worker.defaultRuntime`: `docker` (runc) or `gvisor`. The container warm pool keeps sandboxes ready in this runtime. In cluster mode it sets each worker's own default, but a create that names no runtime still goes to a worker that runs `docker` today, so ask users to set `runtime` there.
+- **One kind of runtime per node pool.** On Kubernetes cluster mode, set `runtimes` on a worker pool, such as `[gvisor]`, to choose between `docker` and `gvisor` for its workers. WASM, V8 isolates and Firecracker are one switch for the whole cluster. [Node pools for each option](/kubernetes/node-pools/) shows how to lay out pools, and [Helm values](/kubernetes/values/#worker-pools) has every field.
+- **Nitro Firecracker, confidential and pod mode are add-ons.** Each is off until you turn it on, and none changes the KVM `firecracker` runtime. A node runs `firecracker` or `firecracker-nitro`, never both.
 - **Install flags and settings.** See [Installer options](/getting-started/installer-options/#add-more-kinds-of-sandbox) for one server, and [Cluster setup](/cluster/aws/#step-5-turn-on-more-kinds-of-sandbox-optional) for Terraform.
 - **The wall around the server itself.** The runtime walls off each sandbox. A second setting, the privilege mode, decides whether AerolVM's own server code runs as root. [Run the server without root](/enterprise/privilege-mode/#what-each-option-protects-against) compares both kinds of wall.
 
@@ -410,3 +575,4 @@ The HTTP status code is the same as it was before the list was added. The list h
 - [Runtime layers](/engineering-runtime-layers/): why AerolVM drives Firecracker itself, and how the runtimes relate.
 - [Warm pools](/warm-pools/): keep container sandboxes ready for your images.
 - [Firecracker templates](/firecracker-templates/): start microVMs in milliseconds.
+- [Node pools for each option](/kubernetes/node-pools/): the machines and Helm values each option needs on Kubernetes.
