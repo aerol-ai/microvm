@@ -33,13 +33,30 @@ The start times come from our AWS test servers. Each runtime was measured on a d
 
 ### What each one can do
 
-| Runtime | Save and restore | Warm pool |
-|---|---|---|
-| Container | Save its files as a [snapshot](/images-and-snapshots/#snapshots). | Yes, off by default. See [Warm pools](/warm-pools/). |
-| gVisor | No snapshots yet: gVisor keeps a sandbox's file changes in its own layer, and saving them to an image is not proven. Use a container or Firecracker sandbox when you need one. On Kubernetes, it moves to a new machine with its memory when a machine is replaced. | Yes, when gVisor is the server's default runtime. Off by default. |
-| Firecracker | Save its disk as a snapshot. Stop saves the whole VM, memory too. A template saves a booted VM. On Kubernetes, it moves with its memory. | Templates give fast starts. A pool of paused VMs exists, but is off by default. |
-| WebAssembly | With `durability: "passivatable"`, a clean server shutdown saves its memory and state to disk. | Yes, on by default: warm workers for each module. |
-| V8 isolate | None. The code bundle is the whole sandbox. | Yes, on by default: blank `workerd` processes wait for a tenant's first create. |
+This table shows what [`runtimes.list()`](#see-which-runtimes-your-server-offers) returns for each runtime name. A test in the AerolVM code compares it with the server's own table, so the two always match.
+
+{/* runtime-table:start */}
+
+| `runtime` | Isolation | Backend | Snapshots | Pause | Moves | Warm pool | Confidential | Limits |
+|---|---|---|---|---|---|---|---|---|
+| `docker` | `container` | - | yes | no | `none` | `parked` | no | - |
+| `gvisor` | `user-space-kernel` | - | no | no | `memory` | `parked` | no | - |
+| `kata` (reserved) | `hardware-vm` | - | no | no | `none` | `none` | no | - |
+| `firecracker` | `hardware-vm` | `kvm` | yes | yes | `memory` | `snapshot` | no | - |
+| `firecracker-nitro` | `hardware-vm` | `nitro` | no | no | `none` | `parked` | yes, on confidential nodes | `min_memory_mb`: 256 |
+| `wasm` | `wasm` | - | no | no | `memory` | `parked` | no | `max_checkpoint_memory_mb`: 1024 |
+| `isolate` | `v8-isolate` | - | no | no | `none` | `parked` | no | - |
+
+{/* runtime-table:end */}
+
+What each column means:
+
+- **Snapshots**: you can save the sandbox as an image and start new sandboxes from it. A container saves its files as a [snapshot](/images-and-snapshots/#snapshots). Firecracker saves its disk, and a [template](/firecracker-templates/) saves a booted VM. gVisor has none yet: it keeps a sandbox's file changes in its own layer, and saving them to an image is not proven. A V8 isolate has none: its code bundle is the whole sandbox.
+- **Pause**: a stop keeps memory and running programs, and the next start picks up where it left off. Only Firecracker on KVM does this. A `firecracker-nitro` stop keeps the files and ends the programs.
+- **Moves**: what a sandbox keeps when the cluster moves it to another server, such as when a machine is replaced. `memory` means running programs move too. gVisor moves this way only between workers that have checkpoint moves on (`worker.gvisor.checkpointMoves` on Kubernetes). WebAssembly moves `passivatable` sandboxes. A confidential `firecracker-nitro` sandbox whose disk key is in your KMS key moves its disk, not its memory. Other Nitro sandboxes do not move, so the row says `none`.
+- **Warm pool**: how a create can start warm when the operator runs a pool. `snapshot` restores a VM from a saved memory image. `parked` hands over a sandbox, VM or worker that was started ahead of time. The WebAssembly and V8 isolate pools are on by default. The others are off until the operator turns them on (see [Warm pools](/warm-pools/)). The gVisor pool works when gVisor is the server's default runtime.
+- **Confidential**: the machine the sandbox runs on cannot read its memory. Only `firecracker-nitro` can be confidential, and only on nodes where the operator turned that on. `runtimes.list()` says `true` only while such a node exists. See [Confidential sandboxes](/confidential-sandboxes/).
+- **Limits**: fixed limits, whatever the operator sets. `min_memory_mb` is the least memory a create may ask for: a `firecracker-nitro` sandbox needs at least 256 MiB, in an even number of MiB. `max_checkpoint_memory_mb` is the most memory a checkpoint can bring back: a bigger WebAssembly sandbox still runs, but cannot come back from a passivation or a move.
 
 ### What each one runs
 
@@ -143,7 +160,7 @@ Each runtime in the list has:
 - **`backend`**: the hardware a VM runtime runs on, such as `kvm` for Firecracker. Empty for runtimes that are not VMs.
 - **`available`**: true when at least one server can run it now. Pick one of these.
 - **`features`**: what it can do. `snapshots` (save it as an image), `pause` (a stop keeps memory), `moves` (what it keeps when the cluster moves it to another server: `memory`, `disk` or `none`), `warm_pool` (how a create can start warm: `snapshot`, `parked` or `none`) and `confidential`.
-- **`limits`**: fixed limits, when it has any. WebAssembly, for example, can restore at most 1,024 MiB of memory from a checkpoint.
+- **`limits`**: fixed limits, when it has any: `min_memory_mb` (the least memory a create may ask for) and `max_checkpoint_memory_mb` (the most memory a checkpoint can bring back).
 
 Each SDK spells the names its own way, such as `warmPool` in TypeScript and `warm_pool` in Rust. Anyone who can read sandboxes can ask. The list never names a server. Only fleet admins also get `nodes`, the number of servers that offer each runtime.
 

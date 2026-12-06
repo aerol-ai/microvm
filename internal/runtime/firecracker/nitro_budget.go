@@ -48,8 +48,10 @@ const (
 	nitroSlotStepMiB      = 128
 	// nitroMinMemoryMiB is AWS's floor for a Nitro Sandbox ("Give each
 	// Nitro Sandbox at least 256 MiB of memory"); memory comes in 2 MiB
-	// steps. Checked here so a create learns before any work.
-	nitroMinMemoryMiB = 256
+	// steps. Checked here so a create learns before any work. The value
+	// lives in pkg/models, so GET /v1/runtimes reports the floor this
+	// check enforces.
+	nitroMinMemoryMiB = models.FirecrackerNitroMinMemoryMB
 )
 
 // The refusals name the limit, not the node's numbers: a tenant learns
