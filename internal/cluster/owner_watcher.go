@@ -489,12 +489,23 @@ func (c *Cluster) selectRecreationTargetIn(v *evacuateView, p Placement, avoidZo
 	}
 	var best Member
 	bestScore := -1.0
+	bestTier := 0
 	found := false
 	// The best outside avoidZone, which wins over best when there is one
 	// (C10: never back into the zone that just failed if another has room).
 	var bestAway Member
 	bestAwayScore := -1.0
+	bestAwayTier := 0
 	foundAway := false
+	// An older spec that names no runtime, under a runc floor, prefers a
+	// worker that gives runc by default, as a create does
+	// (wantsRuncDefault): tier 0 beats tier 1 whatever the score. A
+	// recreate takes a stronger default when no runc worker fits rather
+	// than wait, since its sandbox is down meanwhile.
+	preferRunc := wantsRuncDefault(req)
+	better := func(tier int, s float64, haveTier int, haveScore float64) bool {
+		return tier < haveTier || (tier == haveTier && s > haveScore)
+	}
 	labelMatched := false
 	for _, m := range all {
 		// A node going down to restart (C8) is no failover target: the
@@ -552,14 +563,18 @@ func (c *Cluster) selectRecreationTargetIn(v *evacuateView, p Placement, avoidZo
 			continue
 		}
 		s := placementScore(m, req, extra, extraByRuntime)
-		if !found || s > bestScore {
+		tier := 0
+		if preferRunc && !runcDefaultWorker(m.Capacity) {
+			tier = 1
+		}
+		if !found || better(tier, s, bestTier, bestScore) {
 			best = m
-			bestScore = s
+			bestScore, bestTier = s, tier
 			found = true
 		}
-		if avoidZone != "" && memberZone(m) != avoidZone && (!foundAway || s > bestAwayScore) {
+		if avoidZone != "" && memberZone(m) != avoidZone && (!foundAway || better(tier, s, bestAwayTier, bestAwayScore)) {
 			bestAway = m
-			bestAwayScore = s
+			bestAwayScore, bestAwayTier = s, tier
 			foundAway = true
 		}
 	}

@@ -184,12 +184,15 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 	f.pending = c.pendingLoadByNode(time.Now().Unix())
 	r := f.scan(all)
 	if len(r.candidates) == 0 && f.runcDefaultOnly && !r.runcDefaultSeen {
-		// No worker that could run it gives runc by default: a stronger
-		// default may take it, and the next creates skip the narrow pass
-		// for a while (runcDefaultMemo).
-		c.runcDefaults.markNone(time.Now())
-		f.runcDefaultOnly = false
-		r = f.scan(all)
+		// No worker that could run it gives runc by default: one with a
+		// stronger default takes it, from the same scan. Only when the
+		// fleet itself has no runc worker do the next creates skip the
+		// narrow pass for a while (runcDefaultMemo); when this create's own
+		// rules excluded them, the fallback is this create's alone.
+		if !r.runcDefaultInFleet {
+			c.runcDefaults.markNone(time.Now())
+		}
+		r.candidates = r.stronger
 	}
 	if len(r.candidates) == 0 {
 		recordSchedulerDecision("no_target", 0, r.rejects)
@@ -261,12 +264,31 @@ func wantsRuncDefault(req capacity.Request) bool {
 	return req.Runtime == "" && req.RequiredNodeID == "" && (floor == "" || floor == models.RuntimeDocker)
 }
 
-// runcDefaultMemoTTL is how long a placement remembers that no worker gave
-// runc by default. Within it, a create skips the pass that looks for one,
-// which on a cluster of gVisor pools would cost a full fleet scan per
-// create; a runc worker that joins meanwhile waits at most this long to be
-// preferred, and a create meanwhile gets a stronger default, never a
-// weaker one.
+// runcDefaultWorker reports whether a worker that reports cap gives runc to
+// a create that names no runtime (its default, or an older build's docker
+// guess, WorkerDefaultRuntime) and offers it.
+func runcDefaultWorker(cap capacity.Snapshot) bool {
+	rt, _ := runtimeFor(capacity.Request{}, cap)
+	return rt == models.RuntimeDocker && offersRuntime(cap, rt)
+}
+
+// takesCreates reports whether m passes the placement checks that do not
+// depend on the request, beyond the alive, role and heartbeat ones scan
+// makes first: not deleted, not drained, not below the active cluster
+// version. No side effects (scan counts a deleted node's hits itself).
+func (f placementFilter) takesCreates(m Member) bool {
+	return !f.denied[m.NodeID] && !f.drained[m.NodeID] &&
+		!(f.activeFV > 0 && m.FSMOpsVersion > 0 && m.FSMOpsVersion < f.activeFV)
+}
+
+// runcDefaultMemoTTL is how long a placement remembers that the fleet has
+// no worker that gives runc by default (candidateScan.runcDefaultInFleet:
+// judged on the checks every create shares, never on one create's labels
+// or egress, so one create cannot turn the preference off for the rest).
+// Within it, a create skips the pass that looks for one, which on a
+// cluster of gVisor pools would cost a full fleet scan per create; a runc
+// worker that joins meanwhile waits at most this long to be preferred, and
+// a create meanwhile gets a stronger default, never a weaker one.
 const runcDefaultMemoTTL = 10 * time.Second
 
 // runcDefaultMemo is when that answer goes stale, in Unix nanoseconds; the
@@ -317,10 +339,22 @@ type candidateScan struct {
 	// whatever its env key, so a create sealed to a key none of them opens
 	// names the key as missing.
 	sealedEnvMatched bool
-	// runcDefaultSeen: some worker that could run a create that names no
-	// runtime, if it had room, gives runc by default. Without one, a create
-	// under a runc floor may take a stronger default (wantsRuncDefault).
+	// runcDefaultSeen: some worker that could run this create (every rule
+	// of the request passed), if it had room, gives runc by default.
+	// Without one, a create under a runc floor takes a stronger default
+	// (wantsRuncDefault): one of stronger.
 	runcDefaultSeen bool
+	// runcDefaultInFleet: some worker gives runc by default and passed the
+	// checks that do not depend on the request (alive, role, heartbeat,
+	// deny, drain, version). Only without one does the fleet have none,
+	// which every create may remember (runcDefaultMemo); a create whose own
+	// rules (labels, confidential, gateway, mediated egress) excluded the
+	// runc workers falls back alone.
+	runcDefaultInFleet bool
+	// stronger are the workers that could run a create under a runc floor
+	// but give a stronger default, kept aside while runcDefaultOnly: they
+	// take it when no runc worker could, with no second scan.
+	stronger []Member
 	// requiredDefault is the default of the node a create that names no
 	// runtime is bound to (RequiredNodeID), when that default is weaker
 	// than the floor: the create is refused for good (409), never a wait.
@@ -402,6 +436,12 @@ func (f placementFilter) scan(members []Member) candidateScan {
 		if f.req.RequiredNodeID != "" && m.NodeID == f.req.RequiredNodeID {
 			r.requiredReachable = true
 		}
+		// Before this request's own rules, so whether the fleet has a runc
+		// worker never depends on one create's labels or egress
+		// (runcDefaultMemo).
+		if f.runcDefaultOnly && !r.runcDefaultInFleet && f.takesCreates(m) && runcDefaultWorker(m.Capacity) {
+			r.runcDefaultInFleet = true
+		}
 		// Placement rules filter BEFORE power-of-two-choices (P1.4), and
 		// before drain and capacity so an empty set can tell "no node has
 		// these labels" from "the nodes that have them are busy".
@@ -449,7 +489,9 @@ func (f placementFilter) scan(members []Member) candidateScan {
 		// one it offers, never weaker than the floor. Kept out of nodeFits
 		// so a refusal for the default is counted as one, not as a full
 		// cluster, and so an empty set can say which (requiredDefault,
-		// runcDefaultSeen).
+		// runcDefaultSeen). Under runcDefaultOnly a worker with a stronger
+		// default is judged for room too, and kept aside (stronger).
+		stronger := false
 		if f.req.Runtime == "" {
 			rt, meets := runtimeFor(f.req, m.Capacity)
 			offered := offersRuntime(m.Capacity, rt)
@@ -463,8 +505,7 @@ func (f placementFilter) scan(members []Member) candidateScan {
 			case rt == models.RuntimeDocker:
 				r.runcDefaultSeen = true
 			case f.runcDefaultOnly:
-				r.rejects["default_runtime"]++
-				continue
+				stronger = true
 			}
 		}
 		extra, extraByRuntime := f.pending.of(m.NodeID)
@@ -483,6 +524,10 @@ func (f placementFilter) scan(members []Member) candidateScan {
 		if !slotsFit(m, f.req, extraByRuntime) {
 			r.rejects["network_slots"]++
 			r.full = true
+			continue
+		}
+		if stronger {
+			r.stronger = append(r.stronger, m)
 			continue
 		}
 		r.candidates = append(r.candidates, m)

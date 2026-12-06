@@ -259,7 +259,10 @@ type Snapshot struct {
 	// node fills it in itself, so placement sends such a create only to a
 	// node whose default it offers and that is never weaker than the
 	// placing node's default (models.DefaultRuntimeMeetsFloor). A peer
-	// that omits it (an older build) is judged as before: as docker.
+	// that omits it (an older build) is judged by what it offers
+	// (cluster.WorkerDefaultRuntime): its one runtime that can be a
+	// default, or, when it offers both docker and gvisor, the docker guess
+	// placement made before this field, under any floor.
 	DefaultRuntime string `json:"default_runtime,omitempty"`
 	// EgressGatewayReady is true while this node's egress gateway is
 	// connected and synced, so hostname-filtered creates can be attached.

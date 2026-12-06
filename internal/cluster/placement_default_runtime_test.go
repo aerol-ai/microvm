@@ -563,3 +563,89 @@ func TestEvacuationFollowsTheRuntimeThePromoteRecorded(t *testing.T) {
 		})
 	}
 }
+
+// One create's own rules (a placement label, an egress gateway) can exclude
+// every runc worker. That create takes a stronger default, alone: the
+// fleet still has runc workers, so the next creates stay on them and the
+// server-wide "no runc worker" memo is not set. Only a fleet with no runc
+// worker that passes the checks every create shares (here: their
+// heartbeats are stale) sets it.
+func TestOneCreatesRulesDoNotTurnOffTheRuncPreference(t *testing.T) {
+	pool := func(id string, offered []string, def, name string, gateway bool) Member {
+		m := defaultWorker(id, offered, def)
+		m.Capacity.Labels = map[string]string{"aerolvm.io/pool": name}
+		m.Capacity.EgressGatewayReady = gateway
+		return m
+	}
+	plain := capacityRequestFromSpec(&models.CreateSandboxRequest{CPU: 1, MemoryMB: 100})
+	plain.DefaultRuntimeFloor = models.RuntimeDocker
+	labelled := plain
+	labelled.Labels = map[string]string{"aerolvm.io/pool": "gvisor"}
+	gatewayed := capacityRequestFromSpec(&models.CreateSandboxRequest{CPU: 1, MemoryMB: 100, NetworkAllowOut: []string{"pypi.org"}})
+	gatewayed.DefaultRuntimeFloor = models.RuntimeDocker
+	if !gatewayed.NeedsEgressGateway {
+		t.Fatal("a hostname rule needs the gateway")
+	}
+	for _, own := range []struct {
+		name string
+		req  capacity.Request
+	}{{"placement label", labelled}, {"egress gateway", gatewayed}} {
+		t.Run(own.name, func(t *testing.T) {
+			c := defaultRuntimeCluster(models.RuntimeDocker,
+				pool("runc-a", runcPool, models.RuntimeDocker, "runc", false), pool("runc-b", runcPool, models.RuntimeDocker, "runc", false),
+				pool("gvisor-a", gvisorPool, models.RuntimeGvisor, "gvisor", true))
+			if target, err := c.SelectPlacement(own.req); err != nil || target.NodeID != "gvisor-a" {
+				t.Fatalf("the create its own rule sends to gVisor: target=%+v err=%v", target, err)
+			}
+			if c.runcDefaults.noneRecently(time.Now()) {
+				t.Fatal("one create's own rule set the server-wide memo")
+			}
+			onlyOn(t, placeMany(t, c, plain, 200), "runc-a", "runc-b")
+		})
+	}
+	stale := func(id string) Member {
+		m := pool(id, runcPool, models.RuntimeDocker, "runc", false)
+		m.CapacityStale = true
+		return m
+	}
+	c := defaultRuntimeCluster(models.RuntimeDocker, stale("runc-a"), pool("gvisor-a", gvisorPool, models.RuntimeGvisor, "gvisor", true))
+	if target, err := c.SelectPlacement(plain); err != nil || target.NodeID != "gvisor-a" {
+		t.Fatalf("no runc worker the fleet can use: target=%+v err=%v", target, err)
+	}
+	if !c.runcDefaults.noneRecently(time.Now()) {
+		t.Fatal("a fleet with no usable runc worker sets the memo")
+	}
+	// A drained or deleted runc worker does not count either.
+	f := placementFilter{drained: map[string]bool{"runc-a": true}, denied: map[string]bool{"runc-b": true}}
+	if f.takesCreates(Member{NodeID: "runc-a"}) || f.takesCreates(Member{NodeID: "runc-b"}) || !f.takesCreates(Member{NodeID: "runc-c"}) {
+		t.Fatal("takesCreates must refuse drained and deleted nodes only")
+	}
+	if f.activeFV = 5; f.takesCreates(Member{NodeID: "old", FSMOpsVersion: 4}) {
+		t.Fatal("takesCreates must refuse a node below the active version")
+	}
+}
+
+// The scored failover path (a sandbox with sealed secrets, or exclusions)
+// prefers a runc-default worker for an older spec with no runtime under a
+// runc floor, as a create does, over an emptier gVisor worker; it takes the
+// gVisor one when no runc worker fits rather than wait. Under a gVisor
+// floor the runc worker is never chosen.
+func TestScoredRecreatePrefersRuncDefaults(t *testing.T) {
+	busyRunc := defaultWorker("runc-a", runcPool, models.RuntimeDocker)
+	busyRunc.Capacity.ReservedCPU = 12
+	sealed := Placement{SandboxID: "sb-1", Spec: &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128},
+		SecretRef: "present", SecretRecipients: []string{"dead", "runc-a", "gvisor-a"}}
+	c := defaultRuntimeCluster("", busyRunc, defaultWorker("gvisor-a", gvisorPool, models.RuntimeGvisor))
+	for range 20 {
+		if target, err := c.selectRecreationTargetFor(sealed); err != nil || target.NodeID != "runc-a" {
+			t.Fatalf("runc floor: target=%+v err=%v, want runc-a over the emptier gVisor worker", target, err)
+		}
+	}
+	if target, err := c.selectRecreationTargetFor(sealed, "runc-a"); err != nil || target.NodeID != "gvisor-a" {
+		t.Fatalf("runc worker excluded: target=%+v err=%v, want gvisor-a", target, err)
+	}
+	c.cfg.Runtime = models.RuntimeGvisor
+	if target, err := c.selectRecreationTargetFor(sealed); err != nil || target.NodeID != "gvisor-a" {
+		t.Fatalf("gVisor floor: target=%+v err=%v, want gvisor-a", target, err)
+	}
+}
