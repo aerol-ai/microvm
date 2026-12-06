@@ -133,3 +133,7 @@ integration-tests/fixtures/wasm/*.wasm
 integration-tests/k8s/.state/
 integration-tests/k8s/terraform/.terraform.lock.hcl
 review-artifacts/*
+
+# Throwaway benchmarks: code, worktrees, tools and results. Never committed;
+# see "Benchmarks" in CLAUDE.md.
+/temp-benchmark/
