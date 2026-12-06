@@ -124,6 +124,8 @@ planned. The 25 still holds: that needs every bound hit in one run
 above covers it (31 minutes), and the spend limit is checked against
 the real time after each step, not the plan. So the plan and the costs
 above stand.
+Run m4p-1205f cost $1.35. Its proof took 7.3 minutes, its wait for room
+included.
 
 The cost guards:
 
@@ -240,7 +242,7 @@ Settings (each is checked before anything runs):
 
 ## Not proven yet
 
-The kit has run end to end four times, and each time the leak check
+The kit has run end to end five times, and each time the leak check
 found nothing left.
 
 - m4p-1205b, on 2026-12-05, from main `f7a102abf`, cost $1.11. It showed
@@ -266,15 +268,39 @@ found nothing left.
   passed. Failover (its lease ended the old pod 17 s after the worker
   went; the new pod 25 s after), drain (37 s) and the cut-off worker's
   lease passed. The 2 FAILs were real (below).
+- m4p-1205f, on 2026-12-06, from main `2efae4350`, cost $1.35. The first
+  fully green run: no FAIL, 38 PASS, 0 SKIP and 8 NOT PROVEN. It had
+  AerolVM's fix for the reach between workers (#1634). Every one of the
+  8 gateway checks timed out, from the first sandbox and after the
+  failover: the other worker's gateway did not answer at all. Failover
+  (the old pod ended by its lease 16 s after the worker went; the new
+  pod 24 s after), drain (35 s) and the cut-off worker's lease passed.
+  The 8 NOT PROVEN lines were the kit's own bug: each read of the other
+  worker's sandboxes failed (below), so the check could not count them.
+  The evidence file (`evidence/policyendpoints.txt`) shows the other
+  worker ran a sandbox at both checks, so the 8 timeouts did prove the
+  fix; the next run should show them as PASS.
 
 What is still open, and what the kit now does about it:
 
+- **The read of the other worker's sandboxes (m4p-1205f).** Fixed. In
+  the proof's script, the check kept its own text in a variable with
+  the same name as the one that holds the kubectl context. Bash looks a
+  name up through the calling functions, so each kubectl call inside the
+  check saw the check's empty variable, not the context, and the
+  script's safety option for unset names stopped the call. The tests had
+  replaced kubectl's helper with a stand-in, so they never saw it. The
+  variable has a name of its own now, a test runs the real helper
+  against a stand-in kubectl from the real call sites, and another test
+  stops any local variable from taking the helper's names again. An
+  error kept in a result line now drops a leading file path first, so a
+  cut no longer leaves only the path.
 - **Sandboxes on different workers stay apart.** The 2 FAILs of
   m4p-1205e. A sandbox on one worker reached another worker's gateway:
   that gateway's proxy answered it (with a refusal, 403), and its DNS
-  port took a TCP connection. Both should have timed out. It is an
-  AerolVM bug in how its per-worker network policies work on EKS, and it
-  is being fixed in its own change. The gateway still refused the
+  port took a TCP connection. Both should have timed out. It was an
+  AerolVM bug in how its per-worker network policies work on EKS. Its
+  fix (#1634) was in m4p-1205f, where every check timed out. The gateway still refused the
   sandbox, but the network should never have let it get there. Earlier
   runs passed this check only by luck: in m4p-1205b and m4p-1205d the
   other worker had no sandbox running when it ran, so its policy had
@@ -298,7 +324,11 @@ What is still open, and what the kit now does about it:
   next to serving ones. On EKS the workers of one pool share a name up
   to the last "-" (`aerolvm-general-...`), so the cut most likely reaches
   every worker in the pool, and this `NOT PROVEN` may show in every run.
-  That is expected, not a regression.
+  That is expected, not a regression. In m4p-1205f it was a `PASS`, but
+  from one read only: with a fenced sandbox on the cut worker, its lease
+  check waits out the 90 s, so the other workers are read once, about
+  20 s after the cut. Reading them during that wait too is left for
+  later.
 
 - **Two workers Serving when the proof starts.** The FAIL of m4p-1205c.
   Both workers were Serving at the install. The proof read them once,

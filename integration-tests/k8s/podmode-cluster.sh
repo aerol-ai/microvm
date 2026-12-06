@@ -189,6 +189,13 @@ not_proven() { echo "NOT PROVEN $1: $2"; }
 # mask: stdin to stdout, each 12-digit number (the form of an AWS account
 # ID: EKS names it in ARNs and errors) written as <account>.
 mask() { python3 -c 'import re, sys; sys.stdout.write(re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<account>", sys.stdin.read()))'; }
+# trimpath: stdin to stdout, a leading absolute path cut off each line down
+# to its file name: "/Users/.../podmode-cluster.sh: line 161: ctx: unbound
+# variable" becomes "podmode-cluster.sh: line 161: ...". Bash starts its
+# own errors with the script's path, and a 100-character cut once kept
+# only that path (run m4p-1205f). Used after mask and before a cut, on the
+# errors kept from kubectl's stderr.
+trimpath() { sed -E 's#^/([^ :/]*/)+##'; }
 j() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 pf=""
 made=()
@@ -267,7 +274,7 @@ workers_read() {
   n="$(k -n "$ns" get aerolnodes -o json --request-timeout=10s 2>"$e")" &&
     p="$(k -n "$wns" get pods -o json --request-timeout=10s 2>>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    workers_err="$(mask < "$e" | tr -s '\n' ' ' | cut -c1-200)"
+    workers_err="$(mask < "$e" | trimpath | tr -s '\n' ' ' | cut -c1-200)"
     workers_err="${workers_err% }"
     rm -f "$e"
     return 1
@@ -554,7 +561,7 @@ sandbox_pods_on() {
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-peers.XXXXXX")" || { echo "error no temporary file"; return 0; }
   o="$(k -n "$sns" get pods -l "aerolvm.io/node=$1,app.kubernetes.io/component=sandbox,aerolvm.io/warm-pool!=true" -o json --request-timeout=10s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    echo "error $(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"
+    echo "error $(head -1 "$e" | mask | trimpath | tr -s ' ' | cut -c1-100)"
     rm -f "$e"
     return 0
   fi
@@ -582,7 +589,7 @@ policy_evidence() {
   o="$(k -n "$sns" get policyendpoints.networking.k8s.aws -o yaml --request-timeout=20s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
     grep -q "have a resource type" "$e" ||
-      echo "== $1: the PolicyEndpoints could not be read: $(head -1 "$e" | mask | tr -s ' ' | cut -c1-200)" >> "$f"
+      echo "== $1: the PolicyEndpoints could not be read: $(head -1 "$e" | mask | trimpath | tr -s ' ' | cut -c1-200)" >> "$f"
   else
     { echo "== $1, $(date -u +%Y-%m-%dT%H:%M:%SZ)"; mask <<<"$o"; } >> "$f"
   fi
@@ -594,7 +601,7 @@ policy_evidence() {
 # only when np (set by isolation_checks) is empty, else NOT PROVEN with np.
 iso() { if [[ "$1" != 0 ]]; then step 1 "$2" "$3"; elif [[ -z "$np" ]]; then step 0 "$2"; else not_proven "$2" "$np"; fi; }
 # probe_line <tcp|udp> <output> <what> <address>: the line of one probe
-# of isolation_checks (who, ctx and np are its). Output with no exit code
+# of isolation_checks (who, counts and np are its). Output with no exit code
 # (rc=), or a curl probe with no connect time, is a probe that did not run
 # (the exec failed): NOT PROVEN, with what came back, never a FAIL that
 # reads like a leak. A curl probe passes only on exit 28 with no
@@ -606,15 +613,15 @@ probe_line() {
   local kind="$1" raw="$2" what="$3" addr="$4" c shown u=answered
   shown="$(printf '%s' "$raw" | tr '\n' ' ' | mask | cut -c1-200)"
   if [[ "$kind" == udp && "$raw" == *no-nslookup* ]]; then
-    not_proven "$who $what ($addr; $ctx)" "the sandbox's image has no nslookup, so it was not tried"
+    not_proven "$who $what ($addr; $counts)" "the sandbox's image has no nslookup, so it was not tried"
   elif [[ ! "$raw" =~ rc=[0-9] || ( "$kind" == tcp && "$raw" != *connect=* ) ]]; then
-    not_proven "$who $what ($addr; $ctx)" "the check did not run: ${shown:-no answer from the sandbox}"
+    not_proven "$who $what ($addr; $counts)" "the check did not run: ${shown:-no answer from the sandbox}"
   elif [[ "$kind" == udp ]]; then
     [[ "$raw" == *"connection timed out"* ]] && u="timed out"
-    [[ "$u" == "timed out" ]]; iso $? "$who $what ($addr; nslookup $u; $ctx)" "$shown"
+    [[ "$u" == "timed out" ]]; iso $? "$who $what ($addr; nslookup $u; $counts)" "$shown"
   else
     c="$(curl_rc "$raw")"
-    [[ "$c" == 28 && "$raw" == *"connect=0.000000"* && "$raw" != *"code=200"* ]]; iso $? "$who $what ($addr; curl $c; $ctx)" "$shown"
+    [[ "$c" == 28 && "$raw" == *"connect=0.000000"* && "$raw" != *"code=200"* ]]; iso $? "$who $what ($addr; curl $c; $counts)" "$shown"
   fi
   return 0
 }
@@ -636,8 +643,14 @@ probe_line() {
 # then each timeout is NOT PROVEN, and an answer is a FAIL all the same.
 # Each line ends with both counts, the by-name-prefix one as evidence
 # only. A sandbox image with no nslookup makes the UDP check NOT PROVEN.
+#
+# Its locals must not share a name with a global the functions it calls
+# read. Bash looks a name up through its callers, so a local "ctx" here
+# once hid the kubectl context k() reads, and under set -u every kubectl
+# call inside failed with "ctx: unbound variable" (run m4p-1205f: each
+# check NOT PROVEN, though the other worker ran a sandbox).
 isolation_checks() {
-  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 np="" ctx
+  local id="$1" pod="$2" who="$3" o="$4" oip="$5" before after o1 o2 o3 o4 np="" counts
   local re='^[0-9]+ [0-9?]+$' bn="" bp="" an="" ap=""
   before="$(sandbox_pods_on "$o" "$pod")"
   o1="$(run "$id" "curl -sS --connect-timeout 8 -m 12 -x http://$oip:15080 -o /dev/null -w 'code=%{http_code} connect=%{time_connect}\n' https://$allowed_host/ 2>&1; echo rc=\$?")"
@@ -649,7 +662,7 @@ isolation_checks() {
   after="$(sandbox_pods_on "$o" "$pod")"
   [[ "$before" =~ $re ]] && read -r bn bp <<<"$before"
   [[ "$after" =~ $re ]] && read -r an ap <<<"$after"
-  ctx="sandbox pods on $o: ${bn:-$before}, then ${an:-$after}; peers by name prefix: ${bp:--}, then ${ap:--}"
+  counts="sandbox pods on $o: ${bn:-$before}, then ${an:-$after}; peers by name prefix: ${bp:--}, then ${ap:--}"
   if [[ ! "$bn" =~ ^[1-9] || ! "$an" =~ ^[1-9] ]]; then
     np="worker $o did not run a sandbox pod both before and after the check, so its gateway policy selected nothing, and a timeout proves nothing"
   fi
@@ -699,7 +712,7 @@ pod_state() {
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-state.XXXXXX")" || { echo "error no temporary file"; return 0; }
   o="$(k -n "$sns" get pod "$1" -o json --request-timeout=10s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    if grep -q '(NotFound)' "$e"; then echo gone; else echo "error $(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"; fi
+    if grep -q '(NotFound)' "$e"; then echo gone; else echo "error $(head -1 "$e" | mask | trimpath | tr -s ' ' | cut -c1-100)"; fi
     rm -f "$e"
     return 0
   fi
@@ -1129,7 +1142,7 @@ cut_on() {
   local out crd=""
   cut_by="" cut_err=""
   if [[ "$eks" == 1 ]] && ! crd="$(k get crd clusternetworkpolicies.networking.k8s.aws --ignore-not-found -o name 2>&1)"; then
-    cut_err="could not read whether this cluster has ClusterNetworkPolicy: $(mask <<<"$crd" | tr '\n' ' ' | cut -c1-300)"
+    cut_err="could not read whether this cluster has ClusterNetworkPolicy: $(mask <<<"$crd" | trimpath | tr '\n' ' ' | cut -c1-300)"
     return 1
   fi
   # The name, not just any output: a warning on stderr is not the resource.
@@ -1156,7 +1169,7 @@ spec:
       to: [{namespaces: {matchLabels: {}}}, {networks: ["0.0.0.0/0"]}]
 EOF
 )"; then
-      cut_err="$(mask <<<"$out" | tr '\n' ' ' | cut -c1-300)"
+      cut_err="$(mask <<<"$out" | trimpath | tr '\n' ' ' | cut -c1-300)"
       return 1
     fi
     cut_by=ClusterNetworkPolicy
@@ -1172,7 +1185,7 @@ spec:
   policyTypes: [Ingress, Egress]
 EOF
 )"; then
-    cut_err="$(mask <<<"$out" | tr '\n' ' ' | cut -c1-300)"
+    cut_err="$(mask <<<"$out" | trimpath | tr '\n' ' ' | cut -c1-300)"
     return 1
   fi
   cut_by=NetworkPolicy
@@ -1225,7 +1238,7 @@ lift_cut() {
   else
     why="it did not go in 30 reads, 2 s apart"
   fi
-  echo "FAIL the cut is lifted $when: $kind $partition: $why. The last delete said: $(printf '%s' "${del:-nothing}" | mask | tr '\n' ' ' | cut -c1-200); the last read: $(printf '%s' "${got:-nothing}" | mask | tr '\n' ' ' | cut -c1-200)"
+  echo "FAIL the cut is lifted $when: $kind $partition: $why. The last delete said: $(printf '%s' "${del:-nothing}" | mask | trimpath | tr '\n' ' ' | cut -c1-200); the last read: $(printf '%s' "${got:-nothing}" | mask | trimpath | tr '\n' ' ' | cut -c1-200)"
   failed=1
   return 1
 }
@@ -1257,7 +1270,7 @@ cut_mates() {
   pods="$(k -n "$wns" get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' --request-timeout=10s 2>"$e")" || rc=$?
   [[ "$rc" == 0 ]] && { states="$(k -n "$ns" get aerolnodes -o jsonpath='{range .items[*]}{.metadata.name}{"="}{.status.state}{"\n"}{end}' --request-timeout=10s 2>"$e")" || rc=$?; }
   if [[ "$rc" != 0 ]]; then
-    mates_err="$(head -1 "$e" | mask | tr -s ' ' | cut -c1-100)"
+    mates_err="$(head -1 "$e" | mask | trimpath | tr -s ' ' | cut -c1-100)"
     rm -f "$e"
     return 0
   fi
@@ -1316,7 +1329,7 @@ policies_in_force() {
   if [[ "$cut_by" == ClusterNetworkPolicy ]]; then
     k get clusternetworkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.tier}{" in:"}{.spec.ingress[*].action}{" out:"}{.spec.egress[*].action}{"; "}{end}' 2>&1 | mask | tr -s ' ' | tr -d '\n' | head -c 200
   fi
-  k -n "$wns" get networkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.policyTypes}{"; "}{end}' 2>&1 | mask | tr -s ' ' | cut -c1-200
+  k -n "$wns" get networkpolicy -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.policyTypes}{"; "}{end}' 2>&1 | mask | trimpath | tr -s ' ' | cut -c1-200
 }
 # cut_endpoints: for the FAIL line of a ClusterNetworkPolicy cut, what
 # EKS's controller made of it: each ClusterPolicyEndpoint whose
@@ -1331,7 +1344,7 @@ cut_endpoints() {
   e="$(mktemp "${TMPDIR:-/tmp}/podmode-cpe.XXXXXX")" || { echo "endpoints: no temporary file to read them"; return 0; }
   o="$(k get clusterpolicyendpoints.networking.k8s.aws -o json --request-timeout=20s 2>"$e")" || rc=$?
   if [[ "$rc" != 0 ]]; then
-    echo "endpoints: the read failed: $(mask < "$e" | tr '\n' ' ' | cut -c1-200)"
+    echo "endpoints: the read failed: $(mask < "$e" | trimpath | tr '\n' ' ' | cut -c1-200)"
     rm -f "$e"
     return 0
   fi
