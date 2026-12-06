@@ -237,22 +237,25 @@ c_failover() {
 
 # c_drain <phase> <runtime>: a worker's machine cordoned (the operator
 # decommissions the worker). KVM: the VM moves with its memory: the same
-# boot ID, and a counter in /dev/shm that kept counting. Nitro (direct): no
+# boot ID, and a counter (start_counter) that kept counting; with no counter
+# running, NOT-PROVEN and why. Nitro (direct): no
 # memory moves (AWS); a failover.policy=recreate VM is made again on
 # another worker, and what happens to one with no policy is written down.
 c_drain() {
-  local p="$1" rt="$2" w m s r n c0 c1 b0 b1 t0 dst
+  local p="$1" rt="$2" w m s r n c0 c1 b0 b1 t0 dst nocount=""
   w="$(first_worker)" || { result FAIL "$p-drain" "no Serving worker"; return 0; }
   m="$(machine_of "$w")"
   if [[ "$rt" == firecracker ]]; then
     s="$(pin_to "$w" create "$(vm "$rt")")"; made "$s"
-    start_counter "$s" || true
+    start_counter "$s" || nocount="$counter_why"
     [[ "$dry" == 1 ]] || sleep 15
     b0="$(boot_id "$s")"; c0="$(count_of "$s" || true)"; t0=$(now)
     switch_machine "$m" "$p-drain" || say "$p-drain: the machine did not come back as asked; the move is still judged"
     dst="$(owner "$s")"; c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"
     if [[ "$dry" == 1 ]] || [[ -n "$dst" && "$dst" != "$w" && -n "$b0" && "$b0" == "$b1" ]] && kept_counting "$c1" "$c0" "$t0"; then
       result PASS "$p-move-memory" "$s moved $w -> $dst with its memory: boot ID kept, counter $c0 -> $c1 over $(( $(now) - t0 ))s"
+    elif [[ -n "$nocount" && -n "$dst" && "$dst" != "$w" && -n "$b0" && "$b0" == "$b1" ]]; then
+      result NOT-PROVEN "$p-move-memory" "$s moved $w -> $dst and kept its boot ID, but no counter ran, so the memory is not proven: $nocount"
     else result FAIL "$p-move-memory" "$s: owner $w -> ${dst:-none}, boot ID ${b0:-?} -> ${b1:-?}, counter ${c0:-?} -> ${c1:-?}"; fi
   else
     r="$(pin_to "$w" create "$(vm "$rt" '"failover":{"policy":"recreate"}')")"; made "$r"
@@ -383,15 +386,15 @@ is_stopped() { [[ "$(status_of "$1")" =~ ^(stopped|paused)$ ]]; }
 # M2E_PAUSE_S seconds (20), and a start. Both calls must answer 2xx and the
 # sandbox must be stopped between them: a stop that is refused or does
 # nothing never passes. KVM keeps memory (the pause the runtime table
-# promises): the same boot ID, and a counter in /dev/shm that went on from
-# where it was but missed the pause (it grew by less than the time that
-# passed). Nitro boots again from the kept disk: the file is there, a new
-# boot ID.
+# promises): the same boot ID, and a counter (start_counter) that went on
+# from where it was but missed the pause (it grew by less than the time that
+# passed); with no counter running, NOT-PROVEN and why. Nitro boots again
+# from the kept disk: the file is there, a new boot ID.
 f_stop_start() {
-  local p="$1" rt="$2" s c0 c1 b0 b1 f t0 t1 sc stc st pause="${M2E_PAUSE_S:-20}" evf="$sd/evidence/$1-stop-start.txt" ok=1
+  local p="$1" rt="$2" s c0 c1 b0 b1 f t0 t1 sc stc st pause="${M2E_PAUSE_S:-20}" evf="$sd/evidence/$1-stop-start.txt" ok=1 nocount=""
   s="$(create "$(vm "$rt")")"; made "$s"
   sh_in "$s" 'echo m2e-disk > /root/marker && sync' >/dev/null || true
-  start_counter "$s" || true
+  if [[ "$3" == kept ]]; then start_counter "$s" || nocount="$counter_why"; fi
   [[ "$dry" == 1 ]] || sleep 10
   c0="$(count_of "$s" || true)"; b0="$(boot_id "$s")"; t0=$(now)
   sc="$(code_of "$(api POST "/v1/sandboxes/$s/stop")")"
@@ -401,7 +404,7 @@ f_stop_start() {
   stc="$(code_of "$(api POST "/v1/sandboxes/$s/start")")"
   [[ "$dry" == 1 ]] || wait_until 120 "$s answers after its start" answers "$s" || true
   c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"; t1=$(now)
-  echo "stop $sc; status after it ${st:-none}; start $stc; counter $c0 -> $c1 over $((t1 - t0))s (pause ${pause}s); boot $b0 -> $b1; file $f" | ev "$evf"
+  echo "stop $sc; status after it ${st:-none}; start $stc; counter $c0 -> $c1 over $((t1 - t0))s (pause ${pause}s)${nocount:+, none started: $nocount}; boot $b0 -> $b1; file $f" | ev "$evf"
   [[ "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ ]] || ok=0
   if [[ "$3" == kept ]]; then
     [[ -n "$b0" && "$b0" == "$b1" && "${c0:-x}" =~ ^[0-9]+$ && "${c1:-x}" =~ ^[0-9]+$ ]] || ok=0
@@ -410,6 +413,8 @@ f_stop_start() {
     [[ "$ok" == 1 ]] && (( c1 >= c0 && c1 - c0 <= t1 - t0 - pause / 2 )) || ok=0
     if [[ "$dry" == 1 || "$ok" == 1 ]]; then
       result PASS "$p-pause-resume" "stop/start kept the memory: counter $c0 -> $c1 over $((t1 - t0))s with a ${pause}s pause, same boot ID"
+    elif [[ -n "$nocount" && "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ && -n "$b0" && "$b0" == "$b1" ]]; then
+      result NOT-PROVEN "$p-pause-resume" "stop/start answered 2xx and kept the boot ID, but no counter ran, so the memory is not proven: $(cat "$evf")"
     else result FAIL "$p-pause-resume" "$(cat "$evf")"; fi
   else
     [[ "$f" == m2e-disk && -n "$b1" && "$b1" != "$b0" ]] || ok=0

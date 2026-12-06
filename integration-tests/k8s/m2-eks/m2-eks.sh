@@ -504,6 +504,30 @@ pool_room() {
   fi
   result PASS "$p-node-room" "allocatable $have MiB (Karpenter plans $plan; pool $pool off, hugepages $hp MiB), DaemonSets $ds MiB; the worker pod asks for $need MiB (allocatableMemoryMiB $alloc)"
 }
+# nitro_boot_evidence <node>: what the Nitro machine's boots did with its
+# user data, into evidence/nitro-boot.txt, masked: the kernel line, the boot
+# entries, the boots, the user scripts cloud-init wrote (a MIME part it
+# cannot write is dropped and never runs), its handler errors and output,
+# cloud-final and the nodeadm units on this boot and the one before, the
+# setup script's aerolvm-nitro lines, and the instance's console output.
+nitro_boot_evidence() {
+  local m="$1" out="$sd/evidence/nitro-boot.txt" pid
+  node_sh "$m" 'echo "== /proc/cmdline"; cat /proc/cmdline; echo "== boots"; journalctl --list-boots --no-pager 2>&1 | tail -n 5; echo "== grubby --info=ALL"; grubby --info=ALL 2>&1 | grep -E "^(index|kernel|args)="; echo "== boot entries"; grep -H "^options" /boot/loader/entries/*.conf 2>&1; echo "== user scripts"; ls -l /var/lib/cloud/instance/scripts/ /var/lib/cloud/scripts/per-boot/ /var/lib/aerolvm/ 2>&1; echo "== cloud-init.log, the parts and their errors"; grep -n -i -E "error|fail|warn|traceback|surrogate|handler|part-0" /var/log/cloud-init.log 2>&1 | tail -n 80; echo "== cloud-init-output.log"; tail -n 150 /var/log/cloud-init-output.log 2>&1; for b in -1 0; do echo "== journal, boot $b: cloud-final, nodeadm-config, nodeadm-run"; journalctl -b "$b" -u cloud-final -u nodeadm-config -u nodeadm-run --no-pager 2>&1 | tail -n 80; echo "== journal, boot $b: aerolvm-nitro"; journalctl -b "$b" --no-pager 2>&1 | grep "aerolvm-nitro:" | tail -n 40; done' | ev "$out"
+  [[ "$dry" == 1 ]] && return 0
+  pid="$(kr get node "$m" -o jsonpath='{.spec.providerID}' 2>/dev/null || true)"
+  if [[ "$pid" =~ ^aws:///[^/]+/(i-[0-9a-f]+)$ ]]; then
+    { echo "== EC2 console output, ${BASH_REMATCH[1]}"
+      aws ec2 get-console-output --region "$REGION" --instance-id "${BASH_REMATCH[1]}" --latest --query Output --output text 2>&1 | tail -n 300 || true
+    } | ev_add "$out"
+  else echo "== EC2 console output: no instance ID in the node's providerID (${pid:-none})" | ev_add "$out"; fi
+}
+# nitro_boot_why: the lines of evidence/nitro-boot.txt that say why a Nitro
+# machine has no pool, for the FAIL line: the setup script's own lines and
+# cloud-init's handler errors.
+nitro_boot_why() {
+  grep -E "aerolvm-nitro:|Failed calling handler|UnicodeEncodeError|surrogates not allowed" "$sd/evidence/nitro-boot.txt" 2>/dev/null |
+    sort -u | head -n 6 | tr '\n' ';' | masked | cut -c1-600
+}
 # pool_machine_ready <label>: a Ready node of the pool whose EC2 instance
 # carries aerol:run=<name> (the teardown Lambda, reap.sh and the leak check
 # find machines by it). Why a try fails goes to stderr (wait_until keeps it).
@@ -574,9 +598,16 @@ YAML
   else
     chk="$(node_sh "$m" 'echo "NE=$(test -c /dev/nitro_enclaves && echo yes || echo no) KVM=$(test -e /dev/kvm && echo yes || echo no) POOL=$(grep -o "nitro_enclaves.mempool=[^ ]*" /proc/cmdline) SLOTS=$(cat /sys/class/misc/nitro_enclaves/pcie_slots 2>/dev/null) KERNEL=$(uname -r) MEMTOTAL=$(sed -n "s/^MemTotal: *//p" /proc/meminfo | tr -d " ") HUGEPAGES=$(sed -n "s/^HugePages_Total: *//p" /proc/meminfo)x$(sed -n "s/^Hugepagesize: *//p" /proc/meminfo | tr -d " ") CMA=$(sed -n "s/^CmaTotal: *//p" /proc/meminfo | tr -d " ")"')"
     echo "$chk" | ev "$sd/evidence/nitro-nodes.txt"
+    # Always, as evidence: how its boots went (live run m2e-1207a's machine
+    # joined with no pool and no reboot, and nothing said why).
+    nitro_boot_evidence "$m"
     if [[ "$dry" == 1 ]] || [[ "$chk" == *NE=yes* && "$chk" == *"POOL=nitro_enclaves.mempool=$nitro_pool"* ]]; then
       result PASS nitro-node-setup "$type with Nitro Enclaves and the pool: $chk"
-    else say "nitro-nodes: the machine has no Nitro device or pool: $chk"; result FAIL nitro-node-setup "$chk"; return 1; fi
+    else
+      say "nitro-nodes: the machine has no Nitro device or pool: $chk (evidence/nitro-boot.txt has its boots)"
+      result FAIL nitro-node-setup "$chk; why: $(nitro_boot_why)"
+      return 1
+    fi
   fi
   # Room for the worker pod before the chart asks for it (pool_room). The
   # machine's MemTotal, HugePages_Total (count x size) and CmaTotal go with

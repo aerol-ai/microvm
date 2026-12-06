@@ -168,6 +168,8 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		"kms.create_key", "API PUT /v1/identity/roles/kms", "--confidential=sealed --sealed-env M2E_CANARY_A",
 		"--role-tag kms", "kms.schedule_key_deletion", `"PendingWindowInDays": 7`,
 		"m1/leak-check.sh --ids ", "m2/leak-check.sh m2t-1",
+		// The Nitro machine's boots, read for the evidence.
+		"grubby --info=ALL", "journalctl -b \"$b\" -u cloud-final -u nodeadm-config -u nodeadm-run",
 	} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the dry run lacks %q", w)
@@ -1017,7 +1019,7 @@ api() {
 sh_in() {
   case "$2" in
     "echo ok") echo ok ;;
-    *setsid*) echo started ;;
+    *setsid*) echo "${COUNTER_START-started /tmp 1}" ;;
     *boot_id*) if [[ -f "$sd/started" ]]; then echo "${BOOT_AFTER:-b1}"; else echo b1; fi ;;
     *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
     *"cat /root/marker"*) echo "${FILE_AFTER-m2e-disk}" ;;
@@ -1035,6 +1037,14 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 		name, vars, mode, want string
 	}{
 		{"KVM: paused and resumed", "STOP_CODE=200 COUNTS='10 13'", "kept", "PASS kvm-pause-resume"},
+		// No counter could run (run m2e-1207a: no /dev/shm in the VM): the memory
+		// is not proven either way, and the line says why.
+		{"KVM: no counter ran", "STOP_CODE=200 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "NOT-PROVEN kvm-pause-resume stop/start answered 2xx and kept the boot ID, but no counter ran"},
+		{"KVM: no counter ran, and the stop was refused", "STOP_CODE=409 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: no counter ran, and the stop answered 504 but stopped", "STOP_CODE=504 STOPPED_ANYWAY=1 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: no counter ran, and the start was refused", "STOP_CODE=200 START_CODE=503 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: no counter ran, and the stop did nothing", "STOP_CODE=200 NOOP=1 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "FAIL kvm-pause-resume"},
+		{"KVM: no counter ran, and a new boot", "STOP_CODE=200 BOOT_AFTER=b2 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: the stop does nothing", "STOP_CODE=200 NOOP=1 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: the stop is refused", "STOP_CODE=409 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
 		{"KVM: the stop answered 504 but stopped", "STOP_CODE=504 STOPPED_ANYWAY=1 COUNTS='10 13'", "kept", "FAIL kvm-pause-resume"},
@@ -1061,7 +1071,7 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 // A KVM VM moved by a drain must keep its boot ID (its memory came with
 // it), not only answer on another worker with a counter that went on.
 func TestM2EKSMoveMemoryNeedsTheSameBoot(t *testing.T) {
-	stub := `echo 1000 > "$sd/clock"; printf '%s\n' 10 40 > "$sd/counts"
+	stub := `echo 1000 > "$sd/clock"; printf '%s\n' ${COUNTS-10 40} > "$sd/counts"
 now() { cat "$sd/clock"; }
 sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
 first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1 w2; }
@@ -1070,7 +1080,7 @@ switch_machine() { : > "$sd/moved"; echo $(( $(cat "$sd/clock") + 30 )) > "$sd/c
 owner() { if [[ -f "$sd/moved" ]]; then echo w2; else echo w1; fi; }
 sh_in() {
   case "$2" in
-    *setsid*) echo started ;;
+    *setsid*) echo "${COUNTER_START-started /tmp 1}" ;;
     *boot_id*) if [[ -f "$sd/moved" ]]; then echo "$BOOT_AFTER"; else echo b1; fi ;;
     *"/dev/shm/count"*) head -1 "$sd/counts"; tail -n +2 "$sd/counts" > "$sd/counts.new"; mv -f "$sd/counts.new" "$sd/counts" ;;
   esac
@@ -1081,6 +1091,14 @@ sh_in() {
 	}
 	if got, out := m2eProof(t, "BOOT_AFTER=b2\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "FAIL kvm-move-memory") {
 		t.Errorf("a move that booted again passed: %q\n%s", got, out)
+	}
+	// No counter could run: not proven, and why; with a new boot as well, a FAIL.
+	none := "COUNTER_START='no tmpfs on /dev/shm or /tmp: tmp /tmp ext4 rw 0 0;' COUNTS=''\n"
+	if got, out := m2eProof(t, none+"BOOT_AFTER=b1\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "NOT-PROVEN kvm-move-memory sb1 moved w1 -> w2 and kept its boot ID, but no counter ran, so the memory is not proven: no tmpfs on /dev/shm or /tmp: tmp /tmp ext4") {
+		t.Errorf("a move with no counter: %q\n%s", got, out)
+	}
+	if got, out := m2eProof(t, none+"BOOT_AFTER=b2\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "FAIL kvm-move-memory") {
+		t.Errorf("a move with no counter that booted again: %q\n%s", got, out)
 	}
 }
 
@@ -1295,5 +1313,172 @@ result INFO creates "$(cat "$sd/evidence/creates.log")"`
 	}
 	if strings.Contains(got, "12345") {
 		t.Errorf("part of an account ID shows:\n%s", got)
+	}
+}
+
+// start_counter's command, run for real in a shell against a fake machine:
+// the counter goes to /dev/shm when that is a tmpfs (a container, gVisor),
+// else to /tmp when that is (a Firecracker guest, which mounts no
+// /dev/shm: run m2e-1207a), and with neither it starts nothing and says
+// why. count_of reads it back. Paths are moved under a temporary folder
+// (the reason's too); setsid is a stub that records the counter's PID, so
+// the test ends it.
+func TestM1LibCounterNeedsAMemoryFilesystem(t *testing.T) {
+	for _, tc := range []struct {
+		name, mounts, want string
+		ok                 bool
+	}{
+		{"a container: /dev/shm", "shm R/shm tmpfs rw 0 0\ntmp R/tmp tmpfs rw 0 0\n", "started R/shm ", true},
+		{"a Firecracker guest: /tmp", "dev R/dev devtmpfs rw 0 0\ntmp R/tmp tmpfs rw 0 0\n", "started R/tmp ", true},
+		{"neither on a tmpfs", "/dev/vda R/tmp ext4 rw 0 0\n", "no tmpfs on R/shm or R/tmp: /dev/vda R/tmp ext4 rw 0 0;", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := t.TempDir()
+			for _, d := range []string{"shm", "tmp", "bin"} {
+				if err := os.MkdirAll(filepath.Join(r, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustWrite(t, filepath.Join(r, "mounts"), strings.ReplaceAll(tc.mounts, "R/", r+"/"))
+			if err := os.WriteFile(filepath.Join(r, "bin", "setsid"), []byte("#!/bin/sh\n\"$@\" &\necho $! > \""+r+"/pid\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			body := `R='` + r + `'
+sh_in() { local c="$2"; c="${c//\/tmp/$R/tmp}"; c="${c//\/dev\/shm/$R/shm}"; c="${c//\/proc\/mounts/$R/mounts}"; PATH="$R/bin:$PATH" sh -c "$c"; }
+if start_counter sb; then result INFO started yes; else result INFO started "no: $counter_why"; fi
+c1="$(count_of sb || true)"; command sleep 2; c2="$(count_of sb || true)"
+result INFO counts "[$c1] [$c2]"
+[ -f "$R/pid" ] && kill "$(cat "$R/pid")" 2>/dev/null; command sleep 1.2`
+			got, out := m2eProof(t, body)
+			if tc.ok {
+				if !strings.Contains(got, "INFO started yes") {
+					t.Fatalf("no counter: %q\n%s", got, out)
+				}
+				m := regexp.MustCompile(`INFO counts \[(\d+)\] \[(\d+)\]`).FindStringSubmatch(got)
+				if m == nil {
+					t.Fatalf("count_of read nothing: %q", got)
+				}
+				if a, b := m1(m), m[2]; a >= b && len(a) >= len(b) {
+					t.Errorf("the counter did not go on: %s then %s", a, b)
+				}
+				dir := strings.TrimSuffix(strings.TrimPrefix(tc.want, "started R/"), " ")
+				if _, err := os.Stat(filepath.Join(r, dir, "count")); err != nil {
+					t.Errorf("the counter is not in %s: %v", dir, err)
+				}
+			} else if want := "INFO started no: " + strings.ReplaceAll(tc.want, "R/", r+"/"); !strings.Contains(got, want) {
+				t.Errorf("results %q, want %q\n%s", got, want, out)
+			}
+		})
+	}
+}
+
+// What a Nitro machine's boots did, as evidence: the node's logs and the
+// instance's console output, masked, and the lines that say why for the
+// FAIL line. Run m2e-1207a's machine joined with no pool and nothing said
+// why; cloud-init had dropped the script part.
+func TestM2EKSNitroBootEvidence(t *testing.T) {
+	fns := shellFunc(t, "m2-eks/m2-eks.sh", "nitro_boot_evidence") + shellFunc(t, "m2-eks/m2-eks.sh", "nitro_boot_why")
+	stubs := `REGION=us-east-1
+node_sh() { printf '%s\n' "== /proc/cmdline" "BOOT_IMAGE=(hd0) ro console=ttyS0" "== cloud-init.log" \
+  "cloud-init[1]: Failed calling handler ShellScriptPartHandler: [['text/x-shellscript', 'part-001']] (text/x-shellscript, part-001, 3) with frequency once-per-instance" \
+  "UnicodeEncodeError: 'utf-8' codec can't encode character '\udca7' in position 312: surrogates not allowed" "role arn:aws:iam::123456789012:role/node"; }
+kr() { [[ "$*" == "get node ip-1 -o jsonpath={.spec.providerID}" ]] && echo "$PROVIDER"; }
+aws() { echo "aws $*" >> "$sd/aws.log"; echo "[ 9.1] aerolvm-nitro: started on kernel 6.18.62, pool 6G@0 (account 123456789012)"; }
+`
+	for _, tc := range []struct {
+		name, vars string
+		console    string // the console section's first line, "" for none
+	}{
+		{"a machine", "PROVIDER=aws:///us-east-1a/i-0abc123\n", "== EC2 console output, i-0abc123"},
+		{"no instance ID", "PROVIDER=\n", "== EC2 console output: no instance ID in the node's providerID (none)"},
+		{"a dry run", "dry=1\nPROVIDER=aws:///us-east-1a/i-0abc123\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.vars + stubs + fns + `nitro_boot_evidence ip-1
+result INFO ev "$(tr '\n' '|' < "$sd/evidence/nitro-boot.txt")"
+result INFO why "$(nitro_boot_why)"
+result INFO aws "$(cat "$sd/aws.log" 2>/dev/null)"`
+			got, out := m2eProof(t, body)
+			if strings.Contains(got, "123456789012") || !strings.Contains(got, "arn:aws:iam::<account>:role/node") {
+				t.Errorf("not masked: %q\n%s", got, out)
+			}
+			if !strings.Contains(got, "INFO why ") || !strings.Contains(got, "Failed calling handler ShellScriptPartHandler") || !strings.Contains(got, "surrogates not allowed") {
+				t.Errorf("the why line lacks cloud-init's error: %q", got)
+			}
+			if tc.console == "" {
+				if strings.Contains(got, "aws ec2") || strings.Contains(got, "EC2 console output") {
+					t.Errorf("a dry run read the console: %q", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.console) {
+				t.Errorf("no %q: %q", tc.console, got)
+			}
+			if strings.HasPrefix(tc.console, "== EC2 console output, ") {
+				if !strings.Contains(got, "INFO aws aws ec2 get-console-output --region us-east-1 --instance-id i-0abc123 --latest --query Output --output text") ||
+					!strings.Contains(got, "aerolvm-nitro: started on kernel 6.18.62, pool 6G@0 (account <account>)") {
+					t.Errorf("the console output was not read or not kept: %q", got)
+				}
+				if !strings.Contains(got, "INFO why ") || !strings.Contains(got, "aerolvm-nitro: started on kernel") {
+					t.Errorf("the why line lacks the script's own line: %q", got)
+				}
+			}
+		})
+	}
+}
+
+// A Nitro machine without its pool stops nitro-nodes, and the FAIL line
+// says why from the machine's own boot evidence (run m2e-1207a's said
+// nothing): here cloud-init's dropped script part. The evidence is kept,
+// masked, whether the setup passes or not.
+func TestM2EKSNitroSetupFailSaysWhy(t *testing.T) {
+	for _, tc := range []struct {
+		name, chk string
+		pass      bool
+	}{
+		{"no pool", "NE=yes KVM=no POOL= SLOTS=0 KERNEL=6.18.62", false},
+		{"the pool", "NE=yes KVM=no POOL=nitro_enclaves.mempool=6G@0 SLOTS=4 KERNEL=6.18.62", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(sd, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pre := "sd=" + sd + "\ndry=0\nname=m2t\nnworkers=3\nkvm_type=m8i.xlarge\nnitro_type=m7i.xlarge\nnitro_pool=6G@0\ndisk=60\nREGION=us-east-1\n" +
+				"HERE=" + k8sFile(t, "m2-eks") + "\nREPO=" + repoRoot(t) + "\nALPINE=alpine\nCHK='" + tc.chk + "'\n" +
+				`gate() { :; }
+say() { echo "SAY $*"; }
+result() { echo "RESULT $*"; }
+masked() { sed -E 's/[0-9]{12}/<account>/g'; }
+ev() { masked > "$1"; }
+ev_add() { masked >> "$1"; }
+kr() { case "$*" in *firecracker-kvm*) ;; *"-o jsonpath={.items[0].metadata.name}"*) echo ip-1 ;; *providerID*) echo aws:///us-east-1a/i-0abc ;; esac; }
+k() { cat > /dev/null 2>&1 || true; }
+tfout() { echo '["us-east-1a","us-east-1b"]'; }
+wait_until() { return 0; }
+aws() { echo "[ 9.1] cloud-init[1]: Failed calling handler ShellScriptPartHandler (account 123456789012)"; }
+pool_room() { echo "ROOM $*"; }
+node_sh() { case "$2" in *'NE=$('*) echo "$CHK" ;; *) echo "UnicodeEncodeError: surrogates not allowed" ;; esac; }`
+			for _, fn := range []string{"pool_label", "pool_type", "cpus_of", "no_pool_nodes"} {
+				pre += "\n" + m2eLine(t, fn)
+			}
+			out, code := m2eFuncs(t, pre, []string{"nitro_boot_evidence", "nitro_boot_why", "pool_nodes"}, `pool_nodes nitro`)
+			ev, _ := os.ReadFile(filepath.Join(sd, "evidence", "nitro-boot.txt"))
+			if !strings.Contains(string(ev), "UnicodeEncodeError") || !strings.Contains(string(ev), "== EC2 console output, i-0abc") ||
+				strings.Contains(string(ev), "123456789012") {
+				t.Errorf("the boot evidence: %q", ev)
+			}
+			if tc.pass {
+				if code != 0 || !strings.Contains(out, "RESULT PASS nitro-node-setup") || !strings.Contains(out, "ROOM nitro ip-1") {
+					t.Errorf("exit %d:\n%s", code, out)
+				}
+				return
+			}
+			if code == 0 || !strings.Contains(out, "RESULT FAIL nitro-node-setup "+tc.chk+"; why: ") ||
+				!strings.Contains(out, "Failed calling handler ShellScriptPartHandler (account <account>)") || !strings.Contains(out, "UnicodeEncodeError") ||
+				!strings.Contains(out, "evidence/nitro-boot.txt has its boots") || strings.Contains(out, "ROOM") {
+				t.Errorf("exit %d, want a FAIL that says why:\n%s", code, out)
+			}
+		})
 	}
 }

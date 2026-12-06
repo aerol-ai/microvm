@@ -387,7 +387,7 @@ step_switch1() {
   verify mixed1
 }
 
-# kept_counting <now> <at seed> <seed time>: the /dev/shm counter (one a
+# kept_counting <now> <at seed> <seed time>: the counter (start_counter, one a
 # second) went on through the move, by at least half the seconds since: a
 # sandbox started again (recreated, or restored without its memory) counts
 # from 1.
