@@ -197,7 +197,7 @@ kr() { kubectl --kubeconfig "$sd/kubeconfig" "$@"; }
 now() { cat "$sd/clock"; }
 sleep() { echo $(( $(cat "$sd/clock") + $1 )) > "$sd/clock"; }
 ` + shellFunc(t, "m1/m1-lib.sh", "masked") + shellFunc(t, "m1/m1-lib.sh", "wait_until") +
-				shellFunc(t, "m4/m4-eks.sh", "tagged_machine_ready") + shellFunc(t, "m4/m4-eks.sh", "ready_instance_ids") +
+				shellFunc(t, "m4/m4-eks.sh", "tagged_machine_ready") + shellFunc(t, "m1/m1-lib.sh", "ready_instance_ids") +
 				shellFunc(t, "m4/m4-eks.sh", "machine_tagged") + `
 if wait_until 15 "a machine of NodePool aerolvm Ready, tagged aerol:run=$name" tagged_machine_ready us-east-1; then
   echo PASSED
