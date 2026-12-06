@@ -290,6 +290,12 @@ func TestClassify(t *testing.T) {
 		{&microvm.APIError{StatusCode: 500}, CodeInternal, false},
 		{fmt.Errorf("wrap: %w", microvm.ErrNameLookupUnsupported), CodeServerUnsupported, false},
 		{fmt.Errorf("x: %w", microvm.ErrNotFound), CodeNotFound, false},
+		// A confidential create that came back ordinary, whose clean-up
+		// delete failed too: the delete's 500 is not what failed.
+		{fmt.Errorf("%w: came back without confidential. Deleting it failed (%w)", microvm.ErrConfidentialUnsupported, &microvm.APIError{StatusCode: 500}), CodeServerUnsupported, false},
+		{fmt.Errorf("%w: the env key: not a SubjectPublicKeyInfo", microvm.ErrSealedEnv), CodeInvalidArgument, false},
+		{fmt.Errorf("%w: no node opens a sealed env now", microvm.ErrConfidentialUnavailable), CodeConfidentialUnavailable, false},
+		{&microvm.APIError{StatusCode: 409, Code: CodeConfidentialRefused}, CodeConfidentialRefused, false},
 		{context.DeadlineExceeded, CodeTimeout, false},
 		{context.Canceled, CodeCanceled, false},
 		{&url.Error{Op: "Get", URL: "http://x", Err: errors.New("refused")}, CodeUnreachable, true},

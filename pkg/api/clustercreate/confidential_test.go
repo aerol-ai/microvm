@@ -12,16 +12,10 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
-	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/internal/runtime/runtimetest"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
-
-// confidentialFirecracker is a Firecracker driver on a confidential Nitro
-// node; the refusal comes before any of its other methods.
-type confidentialFirecracker struct{ runtime.Runtime }
-
-func (confidentialFirecracker) Confidential() bool { return true }
 
 // TestCreateOnSelectedNodeRefusesConfidentialSecrets: on a confidential
 // node, the facades' shared create refuses a create with env, or one that
@@ -31,7 +25,7 @@ func TestCreateOnSelectedNodeRefusesConfidentialSecrets(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	stub := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
 	svc, _ := newCreateService(t, stub, false)
-	svc.SetFirecrackerRuntime(confidentialFirecracker{})
+	svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
 	for _, tc := range []struct {
 		name string
 		req  models.CreateSandboxRequest

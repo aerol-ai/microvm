@@ -141,6 +141,10 @@ type Server struct {
 	FailCreates int
 	// CreateDelay holds each create this long, to widen races in tests.
 	CreateDelay time.Duration
+	// CreateGate, when set, holds each create, once counted in
+	// CreatePosts, until the test closes it: a test can then change the
+	// fake between a client's lookups and its POST (a racing create).
+	CreateGate chan struct{}
 	// RuntimeOffers is how many nodes offer each runtime name, which GET
 	// /v1/runtimes reports through models.ListRuntimes as the real server
 	// does. Nil offers docker on one node, like a plain single-node install.
@@ -149,6 +153,13 @@ type Server struct {
 	RuntimeNodes bool
 	// FailRuntimes makes GET /v1/runtimes fail with 500.
 	FailRuntimes bool
+	// Confidential is GET /v1/confidential's answer (EnvKey.Info makes
+	// one). Nil answers 404, like a server that predates confidential
+	// creates, so the SDK refuses to send one. Set, it is also what the
+	// fake's nodes run: a confidential create for a profile none runs, or
+	// with a sealed env none opens, gets 409 confidential_unavailable
+	// (models.NewConfidentialInfo(nil) refuses every one).
+	Confidential *models.ConfidentialInfo
 
 	// Observations.
 
@@ -281,6 +292,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.create(w, r)
 	case path == "/runtimes" && r.Method == http.MethodGet:
 		s.runtimes(w)
+	case path == "/confidential" && r.Method == http.MethodGet:
+		s.confidentialInfo(w)
 	case strings.HasPrefix(path, "/sandboxes/"):
 		rest := strings.TrimPrefix(path, "/sandboxes/")
 		id, sub, _ := strings.Cut(rest, "/")
@@ -389,6 +402,11 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(d)
 		s.mu.Lock()
 	}
+	if g := s.CreateGate; g != nil {
+		s.mu.Unlock()
+		<-g
+		s.mu.Lock()
+	}
 	if req.Name != "" {
 		for _, sb := range s.sandboxes {
 			if sb.Name == req.Name {
@@ -397,6 +415,12 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if err := s.checkConfidentialLocked(&req); err != nil {
+		s.mu.Unlock()
+		status, body := confidentialRefusal(err)
+		writeJSON(w, status, body)
+		return
 	}
 	id := s.newIDLocked()
 	runtime := req.Runtime
@@ -414,6 +438,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	if req.Lifecycle != nil {
 		sb.Lifecycle = *req.Lifecycle
 	}
+	sb.Confidential = s.confidentialRowLocked(req.Confidential)
 	s.sandboxes[id] = sb
 	s.CreatedIDs = append(s.CreatedIDs, id)
 	drop := s.DropAfterCreate > 0

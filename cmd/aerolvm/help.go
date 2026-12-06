@@ -78,13 +78,30 @@ Flags:
   --runtime R          docker, gvisor, firecracker or wasm
   --cpu C              CPU cores (fractions allowed)
   --memory-mb M        memory in MiB
-  --env K=V            environment variable (repeatable)
+  --env K=V            environment variable (repeatable); not with
+                       --confidential, which takes --sealed-env instead
   --tag K=V            label (repeatable); aerolvm.created_by=cli is added
   --stop-if-idle D     stop after this long idle, e.g. 30m (files are kept)
   --destroy-if-idle D  destroy after this long idle, e.g. 24h
   --block-network      no outbound network
   --allow-host H       allow outbound to only these destinations (repeatable
                        or comma list): a host, *.domain, host:port or CIDR
+  --confidential[=P]   make a confidential sandbox: a firecracker-nitro VM
+                       whose memory the server cannot read. P is sealed (the
+                       server also gets no exec or files in it) or open;
+                       without P, the profile of the node it lands on. The
+                       image must be named by its digest (repo@sha256:...).
+                       Write P with "=": --confidential=sealed
+  --sealed-env K       env for a confidential sandbox (repeatable), sealed on
+  --sealed-env K=V     this machine so only the sandbox can read it. K alone
+                       reads the value from this shell, like docker run -e K.
+                       Prefer it: K=V puts the secret in your shell history
+                       and the process list. Needs the sealed profile
+  --env-key-file F     file with your env key's public half, for --sealed-env:
+                       PEM, DER, or the text that "aws kms get-public-key
+                       --query PublicKey --output text" prints (default
+                       $AEROLVM_ENV_KEY_FILE). The create stops if the
+                       server names another key
   --json               print the sandbox as JSON, plus "created": true|false
 
 A name that is also a kind (nodes, sb, ...) works, with a warning: "aerolvm
@@ -94,6 +111,8 @@ Examples:
   aerolvm create --name build-box --image python:3.12 --destroy-if-idle 2h
   id=$(aerolvm create --image node:22 --json | jq -r .id)
   aerolvm create --image python:3.12 --allow-host pypi.org --allow-host '*.pythonhosted.org'
+  aerolvm create --name vault --image registry.example.com/app@sha256:<digest> \
+    --confidential=sealed --sealed-env API_TOKEN --env-key-file env-key.txt
 `
 
 const listHelp = `List sandboxes, one page at a time.

@@ -772,3 +772,38 @@ func TestFakeLiveAttach(t *testing.T) {
 		t.Fatalf("FailAttach handshake = %v", err)
 	}
 }
+
+// TestFakeCreateGate: a create waits at the gate once it is counted, so a
+// test can add a sandbox of the same name first: the create then meets a
+// taken name (409), as when another caller won a race.
+func TestFakeCreateGate(t *testing.T) {
+	s := New(t)
+	gate := make(chan struct{})
+	s.Observe(func(sv *Server) { sv.CreateGate = gate })
+	done := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, s.URL+"/v1/sandboxes", bytes.NewReader([]byte(`{"name":"box","image":"img"}`)))
+		req.Header.Set("Authorization", "Bearer "+Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for posts := 0; posts == 0; {
+		if time.Now().After(deadline) {
+			close(gate)
+			t.Fatal("the create never reached the gate")
+		}
+		time.Sleep(time.Millisecond)
+		s.Observe(func(sv *Server) { posts = sv.CreatePosts })
+	}
+	s.AddSandbox(models.Sandbox{Name: "box"})
+	close(gate)
+	if code := <-done; code != http.StatusConflict || s.Count() != 1 {
+		t.Fatalf("gated create = %d, count %d, want 409 and the one added", code, s.Count())
+	}
+}

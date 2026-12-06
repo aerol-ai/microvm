@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -26,6 +27,11 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	)
 	env, tags := kvList{}, kvList{}
 	var allowHosts agenttools.HostList
+	var conf confidentialFlag
+	sealed := &sealedEnv{getenv: a.getenv}
+	fs.Var(&conf, "confidential", "")
+	fs.Var(sealed, "sealed-env", "")
+	envKeyFile := bindEnvKeyFile(fs)
 	fs.StringVar(&name, "name", "", "")
 	fs.StringVar(&image, "image", "", "")
 	fs.StringVar(&runtime, "runtime", "", "")
@@ -42,10 +48,23 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 		return a.flagError(c, "create", err)
 	}
 	if len(pos) > 0 {
+		switch {
+		case conf.on && slices.Contains(agenttools.ConfidentialProfiles, pos[0]):
+			// --confidential is a bool flag, so a space ends it.
+			return a.usageError(c, "create", "unexpected argument %q (write --confidential=%s)", pos[0], pos[0])
+		case conf.on || sealed.count > 0 || strings.Contains(pos[0], "="):
+			// It may be a secret: a value meant for --sealed-env
+			// ("--sealed-env K v"), or K=V typed without its flag.
+			// Pointed to by position only.
+			return a.usageError(c, "create", "unexpected argument (the first one that is not a flag; not shown, since it may hold a secret): use --name for the name, and --sealed-env K or K=V for env")
+		}
 		return a.usageError(c, "create", "unexpected argument %q (use --name)", pos[0])
 	}
 	if blockNetwork && len(allowHosts) > 0 {
 		return a.usageError(c, "create", "--block-network and --allow-host can't be combined")
+	}
+	if code, refused := a.checkConfidentialFlags(c, conf, sealed, env); refused {
+		return code
 	}
 	if k, ok := findKind(name); ok {
 		// Still created: the name is valid. But `get <name>` now lists a kind.
@@ -59,7 +78,27 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	if stopIdle > 0 || destroy > 0 {
 		spec.Lifecycle = &models.Lifecycle{StopIfIdleFor: stopIdle, DestroyIfIdleFor: destroy}
 	}
-	tools, err := a.tools(ctx, c)
+	if spec.Confidential = conf.spec(); spec.Confidential != nil {
+		spec.Env = sealed.orNil()
+	}
+	// The key is read only for a sealed env, so a stale
+	// AEROLVM_ENV_KEY_FILE breaks no other create.
+	var envKey []byte
+	if len(spec.Env) > 0 && spec.Confidential != nil {
+		if envKey, err = a.envKey(*envKeyFile); err != nil {
+			return a.fail(c, err, exitError)
+		}
+		if envKey == nil {
+			return a.usageError(c, "create", "--sealed-env needs your env key's public half: pass --env-key-file or set %s", agenttools.EnvKeyFileVar)
+		}
+	}
+	conn, err := a.resolve(ctx, c)
+	if err != nil {
+		return a.fail(c, err, exitError)
+	}
+	cfg := a.toolsConfig(c, conn)
+	cfg.EnvKey = envKey
+	tools, err := a.newTools(cfg)
 	if err != nil {
 		return a.fail(c, err, exitError)
 	}
@@ -67,17 +106,51 @@ func runCreate(ctx context.Context, a *app, args []string) int {
 	if err != nil {
 		return a.fail(c, err, exitError)
 	}
+	if res.SealedEnvNotApplied {
+		// Said in both output modes: created=false alone is easy to read
+		// as "the env took".
+		a.note("aerolvm: warning: --sealed-env was not applied: sandbox %s already existed and keeps the env it was made with (destroy it and create it again to change its env)", res.Sandbox.Name)
+	}
 	if c.json {
-		a.printJSON(withFields(res.Sandbox.Sandbox, map[string]any{"created": res.Created}))
+		fields := map[string]any{"created": res.Created}
+		if spec.SealsEnv() {
+			fields["sealed_env_applied"] = !res.SealedEnvNotApplied
+		}
+		a.printJSON(withFields(res.Sandbox.Sandbox, fields))
 		return exitOK
 	}
+	what, detail := "sandbox", ""
+	if cs := res.Sandbox.Confidential; cs != nil {
+		what, detail = "confidential sandbox", ": profile "+cs.Profile
+		if cs.SealedEnv {
+			detail += ", sealed env"
+		}
+	}
 	if res.Created {
-		a.note("created sandbox %s (%s)", res.Sandbox.Name, res.Sandbox.ID)
+		a.note("created %s %s (%s)%s", what, res.Sandbox.Name, res.Sandbox.ID, detail)
 	} else {
-		a.note("using existing sandbox %s (%s)", res.Sandbox.Name, res.Sandbox.ID)
+		a.note("using existing %s %s (%s)%s", what, res.Sandbox.Name, res.Sandbox.ID, detail)
 	}
 	fmt.Fprintln(a.stdout, res.Sandbox.ID)
 	return exitOK
+}
+
+// checkConfidentialFlags refuses flag mixes that would send a secret in the
+// clear or seal it for nothing, before any request. Plain --env with
+// --confidential would reach the server in the clear (and get 409
+// confidential_refused there); sealing needs the confidential field.
+func (a *app) checkConfidentialFlags(c *commonFlags, conf confidentialFlag, sealed *sealedEnv, env kvList) (int, bool) {
+	switch {
+	case conf.problem != "":
+		return a.usageError(c, "create", "%s", conf.problem), true
+	case sealed.problem != "":
+		return a.usageError(c, "create", "%s", sealed.problem), true
+	case len(sealed.vars) > 0 && !conf.on:
+		return a.usageError(c, "create", "--sealed-env needs --confidential: only a confidential sandbox opens a sealed env"), true
+	case conf.on && len(env) > 0:
+		return a.usageError(c, "create", "--env sends its values to the server in the clear, which a confidential sandbox refuses: use --sealed-env, which seals them on this machine"), true
+	}
+	return exitOK, false
 }
 
 // withFields renders v's JSON object with extra CLI fields added (§5.2

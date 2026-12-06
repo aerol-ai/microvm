@@ -49,6 +49,10 @@ Flags:
   --max-creates N       creates allowed per session when not pinned
                         (default 5, 0 = unlimited)
   --max-output-bytes N  exec output kept per stream (default 16384)
+  --env-key-file F      file with your env key's public half (default
+                        $AEROLVM_ENV_KEY_FILE): sandbox_create seals the env
+                        of a confidential sandbox to it on this machine. It
+                        is read once at start; the model cannot set it
   --debug               log API requests to stderr (the token is redacted)
 
 Examples:
@@ -63,6 +67,7 @@ func runMCP(ctx context.Context, a *app, args []string) int {
 	}
 	fs, c := a.newFlagSet("mcp")
 	parse := agentmcp.BindFlags(fs)
+	envKeyFile := bindEnvKeyFile(fs)
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, "mcp", err)
@@ -73,6 +78,20 @@ func runMCP(ctx context.Context, a *app, args []string) int {
 	opts, err := parse()
 	if err != nil {
 		return a.optionError(c, err)
+	}
+	// Read once, at start, from the user's settings: no tool call can name
+	// or swap the key a confidential env is sealed to. Without one the
+	// server still runs; a confidential create with env says how to set it.
+	// A bad --env-key-file stops the server: the user asked for that file.
+	// A bad AEROLVM_ENV_KEY_FILE only warns: a shell can carry it into
+	// every agent host's config, and most sessions never seal anything
+	// (create does the same: it reads the key only for a sealed env).
+	envKey, err := a.envKey(*envKeyFile)
+	if err != nil {
+		if strings.TrimSpace(*envKeyFile) != "" {
+			return a.fail(c, err, exitError)
+		}
+		a.note("aerolvm mcp: warning: %s; running without an env key, so a confidential create with env is refused", agenttools.Classify(err).Message)
 	}
 	conn, err := a.resolve(ctx, c)
 	if err != nil {
@@ -88,7 +107,8 @@ func runMCP(ctx context.Context, a *app, args []string) int {
 		// a WebSocket dial carries the token the server started with).
 		HTTPClient: a.apiHTTPClient(c, conn),
 		// stdout is the JSON-RPC channel: every notice goes to stderr.
-		Warn: func(s string) { a.note("aerolvm mcp: %s", s) },
+		Warn:   func(s string) { a.note("aerolvm mcp: %s", s) },
+		EnvKey: envKey,
 	}
 	tools, err := a.newTools(cfg)
 	if err != nil {
@@ -139,6 +159,9 @@ var mcpClients = []string{"claude-code", "claude-desktop", "cursor", "vscode"}
 func runMCPConfig(a *app, args []string) int {
 	fs, c := a.newFlagSet("mcp config")
 	parse := agentmcp.BindFlags(fs)
+	// Taken so the printed config carries it (explicitFlags): a public
+	// key's path, nothing secret.
+	bindEnvKeyFile(fs)
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, "mcp", err)
