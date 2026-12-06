@@ -40,7 +40,7 @@ func TestViewNotLiveUntilTheWatchAnswers(t *testing.T) {
 	for f.watchCount() <= before {
 		time.Sleep(time.Millisecond) // a watch is now open and unanswered
 	}
-	f.forceRemove(testNS, testID)
+	f.forceRemove(testNS, testPod)
 
 	st, err := d.Inspect(context.Background(), testID)
 	if !sbruntime.InstanceGone(st, err) {
@@ -281,7 +281,7 @@ func TestLostExitOfAnOlderRun(t *testing.T) {
 		// Meanwhile the pod is removed and the sandbox started again (as
 		// the service does through Stop and Start): a new pod of the same
 		// name. The API server forgets the history, so the watch lists.
-		f.forceRemove(testNS, testID)
+		f.forceRemove(testNS, testPod)
 		f.put(podOf("worker-0", testID))
 		f.compact()
 		f.setFailWatch(0)
@@ -328,7 +328,7 @@ func TestLostExitIsStampedWhenTheDeleteWasAsked(t *testing.T) {
 			t.Fatalf("event = %+v, want start", ev)
 		}
 		asked := time.Now()
-		if err := d.Stop(context.Background(), testID); err != nil {
+		if err := d.Stop(context.Background(), testPod); err != nil {
 			t.Fatalf("Stop: %v", err)
 		}
 		ev := nextEvent(t, events)

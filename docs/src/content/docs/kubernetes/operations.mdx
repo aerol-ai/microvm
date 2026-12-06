@@ -88,7 +88,11 @@ Once a worker is upgraded, it reports its default and is judged by that. The ser
 
 Watch it: `kubectl -n aerolvm-system get aerolcluster` shows `VERSION` (wanted) and `RUNNING`. `aerolvm upgrade status` shows each node.
 
+**Pod mode:** a sandbox pod keeps the name it was made with. So after the upgrade to pod names of the form `<sandbox-id>-0`, pods made before keep their old names until the sandbox is deleted, and on EKS they share one network policy group. Finish the upgrade on every worker, then make those sandboxes again. See [Pod mode upgrades](/kubernetes/pod-mode/#upgrades).
+
 **To roll back**, run `helm upgrade` again with the old `--version`, or set `cluster.version` back. A `helm rollback` works too, and keeps the newer CRDs: their new fields do no harm to an older operator.
+
+In pod mode, an older release can still inspect, stop and delete sandbox pods named `<sandbox-id>-0`, but it cannot start a sandbox that the newer release made and that was then stopped. That start fails with an error and nothing is deleted; it works again once you upgrade again.
 
 **Not after the servers sign.** From cluster version 22 on, only the servers sign [sandbox tokens](/sandbox-tokens/) and cloud identity tokens, two minutes after the upgrade finalizes. An older release cannot check those tokens or open the servers' cloud identity key, so a rollback after that breaks them. Fix forward instead. `aerolvm upgrade signing` shows whether the servers sign yet.
 

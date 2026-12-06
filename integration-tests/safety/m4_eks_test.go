@@ -196,6 +196,8 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		"(wait up to 600s) room for a proof sandbox in every zone",
 		"AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER=m4t-1", "AEROL_PODCLUSTER_RUNTIME=gvisor",
 		"AEROL_PODCLUSTER_CPU=0.25 AEROL_PODCLUSTER_MEMORY_MB=512",
+		// The proof keeps the PolicyEndpoints at each gateway check.
+		"AEROL_PODCLUSTER_MEMORY_MB=512 AEROL_PODCLUSTER_POLICY_FILE=", "/.state/m4t-1/evidence/policyendpoints.txt AEROL_PODCLUSTER_PORT=21421",
 		"uninstall aerolvm",
 		// The kept worker namespace goes before the NodePool does.
 		"delete namespace aerolvm-workers aerolvm-sandboxes m4-bench aerolvm-build --ignore-not-found --wait=true --timeout=10m",

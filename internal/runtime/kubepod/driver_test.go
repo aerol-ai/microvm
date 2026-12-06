@@ -21,8 +21,11 @@ import (
 const (
 	testNS = "aerolvm-sandboxes"
 	testID = "sb-0011223344556677"
+	// testPod is testID's pod name (podName), spelled out so a change of
+	// the scheme fails here: the sandbox's container_id.
+	testPod = "sb-0011223344556677-0"
 	// podURL is the path of testID's pod, for failure rules.
-	podURL = "GET /api/v1/namespaces/" + testNS + "/pods/" + testID
+	podURL = "GET /api/v1/namespaces/" + testNS + "/pods/" + testPod
 )
 
 var testReq = models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 256}
@@ -79,14 +82,14 @@ func TestCreateRunsPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if st.SandboxID != testID || st.ContainerID != testID || st.Status != models.SandboxStatusStarted || st.ContainerIP == "" || st.StartedAt.IsZero() {
+	if st.SandboxID != testID || st.ContainerID != testPod || st.Status != models.SandboxStatusStarted || st.ContainerIP == "" || st.StartedAt.IsZero() {
 		t.Fatalf("state = %+v", st)
 	}
 	if n := f.count("POST "); n != 1 {
 		t.Errorf("creates = %d, want 1", n)
 	}
-	stored, _ := json.Marshal(f.get(testNS, testID))
-	kept, err := os.ReadFile(d.specs.path(testID))
+	stored, _ := json.Marshal(f.get(testNS, testPod))
+	kept, err := os.ReadFile(d.specs.path(testPod))
 	if err != nil {
 		t.Fatalf("spec not kept: %v", err)
 	}
@@ -161,7 +164,7 @@ func TestCreateNameTaken(t *testing.T) {
 			f.setGoneAfter(-1) // a stopping pod stays until someone removes it
 			d := newTestDriver(t, f, nil)
 			p := *tc.existing
-			p.Metadata.Name = testID
+			p.Metadata.Name = testPod
 			f.put(&p)
 			if tc.failGet != 0 {
 				f.setFail(podURL, tc.failGet, false)
@@ -282,8 +285,10 @@ func TestCreateAPIErrors(t *testing.T) {
 		if _, err := d.Create(context.Background(), testReq, testID, "tok", nil); err == nil || !strings.Contains(err.Error(), "keep spec") {
 			t.Fatalf("Create = %v, want a keep spec error", err)
 		}
-		if n := f.count(""); n != 0 {
-			t.Errorf("calls = %d, want none", n)
+		// One read only: the fence's check of the earlier name, which
+		// comes before the spec is kept. No pod is made.
+		if n, reads := f.count(""), f.count("GET /api/v1/namespaces/"+testNS+"/pods/"+testID+"$"); n != 1 || reads != 1 {
+			t.Errorf("calls = %d (reads of the earlier name %d), want that one read only", n, reads)
 		}
 	})
 }
@@ -360,7 +365,7 @@ func TestCreateGetsNoAnswer(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		f.onStored(cancel)
-		if _, err := d.Start(ctx, testID); !errors.Is(err, context.Canceled) {
+		if _, err := d.Start(ctx, testPod); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Start = %v, want the caller's context", err)
 		}
 		if dc := f.deleteCalls(); len(dc) != 1 {
@@ -387,17 +392,17 @@ func TestCreateGetsNoAnswer(t *testing.T) {
 		f.put(podOf("worker-0", "sb-ffffffffffffffff"))
 		// Rename it to testID's pod name, as a pod made by someone else.
 		f.mu.Lock()
-		p := f.pods[testNS+"/sb-ffffffffffffffff"]
-		delete(f.pods, testNS+"/sb-ffffffffffffffff")
-		p.Metadata.Name = testID
-		f.pods[testNS+"/"+testID] = p
+		p := f.pods[testNS+"/"+podName("sb-ffffffffffffffff")]
+		delete(f.pods, testNS+"/"+podName("sb-ffffffffffffffff"))
+		p.Metadata.Name = testPod
+		f.pods[testNS+"/"+testPod] = p
 		f.mu.Unlock()
-		d.undoUnanswered(context.Background(), errors.New("no answer"), testID, testID)
+		d.undoUnanswered(context.Background(), errors.New("no answer"), testPod, testID)
 		if dc := f.deleteCalls(); len(dc) != 0 {
 			t.Errorf("deleted a pod that is not this sandbox's: %+v", dc)
 		}
 		f.setFail("GET ", 500, false)
-		d.undoUnanswered(context.Background(), errors.New("no answer"), testID, testID)
+		d.undoUnanswered(context.Background(), errors.New("no answer"), testPod, testID)
 		if dc := f.deleteCalls(); len(dc) != 0 {
 			t.Errorf("deleted with no read: %+v", dc)
 		}
@@ -411,10 +416,10 @@ func TestStop(t *testing.T) {
 		f.setGoneAfter(3)
 		d := newTestDriver(t, f, nil)
 		mustCreate(t, d)
-		if err := d.Stop(context.Background(), testID); err != nil {
+		if err := d.Stop(context.Background(), testPod); err != nil {
 			t.Fatalf("Stop: %v", err)
 		}
-		if f.get(testNS, testID) != nil {
+		if f.get(testNS, testPod) != nil {
 			t.Error("Stop returned before the pod was gone")
 		}
 		if dc := f.deleteCalls(); len(dc) != 1 || dc[0].grace != 10 || dc[0].uid != "uid-1" {
@@ -423,7 +428,7 @@ func TestStop(t *testing.T) {
 		if !hasSpec(d, testID) {
 			t.Error("Stop forgot the spec Start needs")
 		}
-		if err := d.Stop(context.Background(), testID); err != nil {
+		if err := d.Stop(context.Background(), testPod); err != nil {
 			t.Errorf("second Stop = %v, want nil", err)
 		}
 	})
@@ -432,7 +437,7 @@ func TestStop(t *testing.T) {
 		f.setGoneAfter(-1)
 		d := newTestDriver(t, f, func(c *Config) { c.StopTimeout = 30 * time.Millisecond })
 		f.put(podOf("worker-0", testID))
-		if err := d.Stop(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "still stopping") {
+		if err := d.Stop(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "still stopping") {
 			t.Fatalf("Stop = %v, want still stopping", err)
 		}
 	})
@@ -440,7 +445,7 @@ func TestStop(t *testing.T) {
 		f := newFakeAPI(t)
 		d := newTestDriver(t, f, nil)
 		f.put(podOf("worker-7", testID))
-		if err := d.Stop(context.Background(), testID); err != nil || len(f.deleteCalls()) != 0 {
+		if err := d.Stop(context.Background(), testPod); err != nil || len(f.deleteCalls()) != 0 {
 			t.Fatalf("Stop = %v, deletes %v", err, f.deleteCalls())
 		}
 	})
@@ -449,7 +454,7 @@ func TestStop(t *testing.T) {
 		d := newTestDriver(t, f, nil)
 		f.put(podOf("worker-0", testID))
 		f.setFail("DELETE ", 500, false)
-		if err := d.Stop(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "500") {
+		if err := d.Stop(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "500") {
 			t.Errorf("Stop = %v, want the delete's 500", err)
 		}
 	})
@@ -457,7 +462,7 @@ func TestStop(t *testing.T) {
 		f := newFakeAPI(t)
 		d := newTestDriver(t, f, nil)
 		f.setFail("GET ", 500, false)
-		if err := d.Stop(context.Background(), testID); err == nil {
+		if err := d.Stop(context.Background(), testPod); err == nil {
 			t.Error("Stop with a failed read: want an error")
 		}
 	})
@@ -466,11 +471,11 @@ func TestStop(t *testing.T) {
 		f.setGoneAfter(-1)
 		d := newTestDriver(t, f, nil)
 		f.put(podOf("worker-0", testID)) // uid-1
-		stale := &Pod{Metadata: ObjectMeta{Name: testID, UID: "uid-stale"}}
+		stale := &Pod{Metadata: ObjectMeta{Name: testPod, UID: "uid-stale"}}
 		if err := d.deleteAndWait(context.Background(), stale, time.Second); err != nil {
 			t.Fatalf("delete of a replaced pod = %v, want nil", err)
 		}
-		if f.get(testNS, testID).Metadata.DeletionTimestamp != nil {
+		if f.get(testNS, testPod).Metadata.DeletionTimestamp != nil {
 			t.Error("the newer pod was deleted")
 		}
 	})
@@ -481,11 +486,11 @@ func TestWaitGone(t *testing.T) {
 	f.setGoneAfter(-1)
 	d := newTestDriver(t, f, nil)
 	f.put(podOf("worker-0", testID)) // uid-1
-	if err := d.waitGone(context.Background(), testID, "uid-old", time.Second); err != nil {
+	if err := d.waitGone(context.Background(), testPod, "uid-old", time.Second); err != nil {
 		t.Fatalf("waitGone for a replaced pod = %v, want nil", err)
 	}
 	f.setFail("GET ", 500, false)
-	if err := d.waitGone(context.Background(), testID, "uid-1", 20*time.Millisecond); err == nil || !strings.Contains(err.Error(), "500") {
+	if err := d.waitGone(context.Background(), testPod, "uid-1", 20*time.Millisecond); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Fatalf("waitGone with failing reads = %v, want the read error named", err)
 	}
 }
@@ -496,18 +501,18 @@ func TestStart(t *testing.T) {
 		f.setKubelet(runningKubelet)
 		d := newTestDriver(t, f, nil)
 		mustCreate(t, d)
-		if err := d.Stop(context.Background(), testID); err != nil {
+		if err := d.Stop(context.Background(), testPod); err != nil {
 			t.Fatal(err)
 		}
-		st, err := d.Start(context.Background(), testID)
+		st, err := d.Start(context.Background(), testPod)
 		if err != nil || st.Status != models.SandboxStatusStarted || st.ContainerIP == "" {
 			t.Fatalf("Start = %+v, %v", st, err)
 		}
-		if p := f.get(testNS, testID); p == nil || p.Metadata.UID != "uid-2" {
+		if p := f.get(testNS, testPod); p == nil || p.Metadata.UID != "uid-2" {
 			t.Fatalf("pod after start = %+v, want a new one", p)
 		}
 		// Start again: the pod runs, so nothing is made.
-		if _, err := d.Start(context.Background(), testID); err != nil || f.count("POST ") != 2 {
+		if _, err := d.Start(context.Background(), testPod); err != nil || f.count("POST ") != 2 {
 			t.Fatalf("second Start = %v with %d creates, want no new create", err, f.count("POST "))
 		}
 	})
@@ -516,7 +521,7 @@ func TestStart(t *testing.T) {
 		f.setKubelet(runningKubelet)
 		old := newTestDriver(t, f, nil)
 		mustCreate(t, old)
-		if err := old.Stop(context.Background(), testID); err != nil {
+		if err := old.Stop(context.Background(), testPod); err != nil {
 			t.Fatal(err)
 		}
 		// The upgraded worker: same spec folder, new toolbox image.
@@ -525,14 +530,14 @@ func TestStart(t *testing.T) {
 			c.ToolboxImage = "ghcr.io/aerol-ai/aerolvm:next"
 			c.ToolboxPath = "/toolboxd"
 		})
-		if _, err := upgraded.Start(context.Background(), testID); err != nil {
+		if _, err := upgraded.Start(context.Background(), testPod); err != nil {
 			t.Fatal(err)
 		}
-		ic := f.get(testNS, testID).Spec.InitContainers[0]
+		ic := f.get(testNS, testPod).Spec.InitContainers[0]
 		if ic.Image != "ghcr.io/aerol-ai/aerolvm:next" || ic.Command[0] != "/toolboxd" {
 			t.Fatalf("init container = %s %v, want the upgraded worker's toolbox", ic.Image, ic.Command)
 		}
-		if c := f.get(testNS, testID).Spec.Containers[0]; c.Image != testReq.Image {
+		if c := f.get(testNS, testPod).Spec.Containers[0]; c.Image != testReq.Image {
 			t.Fatalf("sandbox image = %s: the sandbox's own image must not change", c.Image)
 		}
 	})
@@ -547,7 +552,7 @@ func TestStart(t *testing.T) {
 				runningKubelet(p)
 			}
 		})
-		st, err := d.Start(context.Background(), testID)
+		st, err := d.Start(context.Background(), testPod)
 		if err != nil || st.ContainerIP == "" {
 			t.Fatalf("Start = %+v, %v", st, err)
 		}
@@ -561,10 +566,10 @@ func TestStart(t *testing.T) {
 		f.setGoneAfter(3)
 		d := newTestDriver(t, f, nil)
 		mustCreate(t, d)
-		if err := d.client.DeletePod(context.Background(), testNS, testID, "", 0); err != nil {
+		if err := d.client.DeletePod(context.Background(), testNS, testPod, "", 0); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.Start(context.Background(), testID); err != nil {
+		if _, err := d.Start(context.Background(), testPod); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
 		dc := f.deleteCalls()
@@ -575,15 +580,15 @@ func TestStart(t *testing.T) {
 	t.Run("refusals", func(t *testing.T) {
 		f := newFakeAPI(t)
 		d := newTestDriver(t, f, nil)
-		if _, err := d.Start(context.Background(), testID); !errors.Is(err, sbruntime.ErrInstanceNotFound) {
+		if _, err := d.Start(context.Background(), testPod); !errors.Is(err, sbruntime.ErrInstanceNotFound) {
 			t.Errorf("Start with no pod and no spec = %v, want ErrInstanceNotFound", err)
 		}
 		f.put(podOf("worker-7", testID))
-		if _, err := d.Start(context.Background(), testID); !errors.Is(err, ErrOldPodPresent) {
+		if _, err := d.Start(context.Background(), testPod); !errors.Is(err, ErrOldPodPresent) {
 			t.Errorf("Start over another worker's pod = %v, want ErrOldPodPresent", err)
 		}
 		f.setFail("GET ", 500, false)
-		if _, err := d.Start(context.Background(), testID); err == nil || errors.Is(err, sbruntime.ErrInstanceNotFound) {
+		if _, err := d.Start(context.Background(), testPod); err == nil || errors.Is(err, sbruntime.ErrInstanceNotFound) {
 			t.Errorf("Start with a failed read = %v, want that error", err)
 		}
 	})
@@ -592,7 +597,7 @@ func TestStart(t *testing.T) {
 		f.setKubelet(func(p *Pod) { p.Status = &PodStatus{Phase: PhaseFailed} })
 		d := newTestDriver(t, f, nil)
 		keepSpec(t, d, testID)
-		if _, err := d.Start(context.Background(), testID); err == nil {
+		if _, err := d.Start(context.Background(), testPod); err == nil {
 			t.Fatal("Start of a pod that fails: want an error")
 		}
 		if !hasSpec(d, testID) {
@@ -607,7 +612,7 @@ func TestStart(t *testing.T) {
 		d := newTestDriver(t, f, nil)
 		keepSpec(t, d, testID)
 		f.setFail("POST ", 500, false)
-		if _, err := d.Start(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "500") {
+		if _, err := d.Start(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "500") {
 			t.Fatalf("Start = %v, want the 500", err)
 		}
 	})
@@ -618,7 +623,7 @@ func TestStart(t *testing.T) {
 		// The first read finds nothing; then the create meets a pod.
 		f.put(podOf("worker-0", testID))
 		f.setFail("GET ", 404, true)
-		if _, err := d.Start(context.Background(), testID); !errors.Is(err, ErrOldPodPresent) {
+		if _, err := d.Start(context.Background(), testPod); !errors.Is(err, ErrOldPodPresent) {
 			t.Fatalf("Start = %v, want ErrOldPodPresent", err)
 		}
 	})
@@ -627,7 +632,7 @@ func TestStart(t *testing.T) {
 		d := newTestDriver(t, f, nil)
 		f.put(withPhase(podOf("worker-0", testID), PhaseFailed))
 		f.setFail("DELETE ", 500, false)
-		if _, err := d.Start(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "500") {
+		if _, err := d.Start(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "500") {
 			t.Fatalf("Start = %v, want the delete's 500", err)
 		}
 	})
@@ -636,17 +641,17 @@ func TestStart(t *testing.T) {
 		f.setGoneAfter(-1)
 		d := newTestDriver(t, f, func(c *Config) { c.StopTimeout = 20 * time.Millisecond })
 		f.put(withPhase(podOf("worker-0", testID), PhaseFailed))
-		if _, err := d.Start(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "still stopping") {
+		if _, err := d.Start(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "still stopping") {
 			t.Fatalf("Start = %v, want still stopping", err)
 		}
 	})
 	t.Run("kept spec unreadable", func(t *testing.T) {
 		f := newFakeAPI(t)
 		d := newTestDriver(t, f, nil)
-		if err := os.WriteFile(d.specs.path(testID), []byte("{not json"), 0o600); err != nil {
+		if err := os.WriteFile(d.specs.path(testPod), []byte("{not json"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d.Start(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "kept spec") {
+		if _, err := d.Start(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "kept spec") {
 			t.Fatalf("Start = %v, want the spec error", err)
 		}
 	})
@@ -665,7 +670,7 @@ func TestDestroy(t *testing.T) {
 		if err := d.Destroy(context.Background(), &models.Sandbox{ID: testID, ContainerID: st.ContainerID}); err != nil {
 			t.Fatalf("Destroy: %v", err)
 		}
-		if f.get(testNS, testID) != nil {
+		if f.get(testNS, testPod) != nil {
 			t.Error("pod still there")
 		}
 		if hasSpec(d, testID) {
@@ -687,7 +692,7 @@ func TestDestroy(t *testing.T) {
 		if err := d.Destroy(context.Background(), &models.Sandbox{ID: testID}); err != nil {
 			t.Fatal(err)
 		}
-		if f.get(testNS, testID) == nil || len(f.deleteCalls()) != 0 {
+		if f.get(testNS, testPod) == nil || len(f.deleteCalls()) != 0 {
 			t.Error("Destroy deleted another worker's pod")
 		}
 		if hasSpec(d, testID) {
@@ -761,7 +766,7 @@ func TestInspect(t *testing.T) {
 			if tc.gone {
 				return
 			}
-			if err != nil || st.Status != tc.status || (st.ContainerIP != "") != tc.ip || st.SandboxID != testID || st.ContainerID != testID {
+			if err != nil || st.Status != tc.status || (st.ContainerIP != "") != tc.ip || st.SandboxID != testID || st.ContainerID != testPod {
 				t.Fatalf("Inspect = %+v, %v; want %s, ip %v", st, err, tc.status, tc.ip)
 			}
 		})
@@ -778,7 +783,7 @@ func TestInspect(t *testing.T) {
 	t.Run("kept spec unreadable is unknown, not gone", func(t *testing.T) {
 		f := newFakeAPI(t)
 		d := newTestDriver(t, f, nil)
-		if err := os.WriteFile(d.specs.path(testID), []byte("nope"), 0o600); err != nil {
+		if err := os.WriteFile(d.specs.path(testPod), []byte("nope"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if st, err := d.Inspect(context.Background(), testID); err == nil || sbruntime.InstanceGone(st, err) {

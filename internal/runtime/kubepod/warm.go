@@ -39,20 +39,29 @@ import (
 // in toolboxd, which binds the first adopt's sandbox ID), and before the
 // gateway holds its address for that sandbox. The pool serves no create
 // that needs the lease fence (a failover.policy=recreate sandbox in
-// cluster mode): its second fence is the pod's name, the sandbox ID, which
-// a parked pod cannot take without a write.
+// cluster mode): its second fence is the pod's name, made from the sandbox
+// ID (podName), which a parked pod cannot take without a write.
 //
 // A parked pod's address is never unknown to the gateway while it waits:
 // attached shut at park time, in every full Sync (ParkedAddresses), and
 // let go only when the pod is torn down or a claim takes it over.
 
 // parkNamePrefix starts every pool pod's name. rootpolicy.ValidateID
-// refuses sandbox IDs that start with "aerolvm-", and podName gives any
-// other ID its own name or "sb-h-...", so no sandbox's pod ever has a
-// pool pod's name.
+// refuses sandbox IDs that start with "aerolvm-", and podName and
+// legacyPodName give any other ID a name that starts with the ID or with
+// "sb-h-", so no sandbox's pod ever has a pool pod's name.
 const parkNamePrefix = "aerolvm-park-"
 
 func isParkName(name string) bool { return strings.HasPrefix(name, parkNamePrefix) }
+
+// parkName is the pod name of pool slot slotID ("park-" and 16 hex): the
+// prefix, the slot's hex and podNameSuffix, so the part before the last
+// "-" is the slot's own. A parked pod of an earlier release has no suffix
+// ("aerolvm-park-" and hex); the prefix still finds it (isParkName), and
+// the sweep removes it once no process holds it.
+func parkName(slotID string) string {
+	return parkNamePrefix + strings.TrimPrefix(slotID, "park-") + podNameSuffix
+}
 
 // WarmPool is the queue the driver claims parked pods from
 // (kubepodpool.Pool).
@@ -166,16 +175,27 @@ func (d *Driver) sandboxOf(p *Pod) (string, bool) {
 }
 
 // podFor is the pod of a sandbox's container ref: the pool pod a claim
-// gave it when the ref is the sandbox's own ID, else the ref's own pod.
-// The service names a sandbox by its container_id, the pod's name, so this
-// matters only to a caller that has the ID alone (a leftover's stub).
+// gave it when the ref is the sandbox's own ID, else the pod the ref
+// names. The service names a sandbox by its container_id, the pod's name
+// (podName, a pool pod's, or the legacyPodName of a sandbox an earlier
+// release made), so a ref that can be a pod name is taken as one, as it
+// is. A ref that cannot is an ID: the name its pod gets now. A caller that
+// has the ID alone (a leftover's stub, a row with no container_id) also
+// looks under the ID's other names: Inspect and Destroy do, and accept
+// there only a pod of that sandbox. Start, Stop and the toolbox never do:
+// they are given the container_id, and an ID read as a name could reach
+// another sandbox's pod ("a-0" is sandbox "a"'s pod now, and was sandbox
+// "a-0"'s before the suffix).
 func (d *Driver) podFor(ref string) string {
 	ref = strings.TrimSpace(ref)
 	d.warmMu.Lock()
 	name, ok := d.claimed[ref]
 	d.warmMu.Unlock()
-	if ok {
+	switch {
+	case ok:
 		return name
+	case isPodName(ref):
+		return ref
 	}
 	return podName(ref)
 }
@@ -426,6 +446,8 @@ func (d *Driver) parkedGone(name, uid string) {
 func claimedSpec(want *Pod, name string) *Pod {
 	kept := clonePod(want)
 	kept.Metadata.Name = name
+	// The pool pod's hostname, which a claim does not change.
+	kept.Spec.Hostname = podHostname("", name)
 	return kept
 }
 
@@ -456,13 +478,14 @@ func clonePod(p *Pod) *Pod {
 
 // sameSandboxPod reports whether parked, as the pool rendered it, is the
 // pod want (a create's own render) once the sandbox's name and ID are set
-// aside: everything else a claim cannot change, from the image and
-// RuntimeClass to the size, the non-root rule, the lease and the egress
-// gateway's address, must be the same.
+// aside (the hostname comes from the name): everything else a claim cannot
+// change, from the image and RuntimeClass to the size, the non-root rule,
+// the lease and the egress gateway's address, must be the same.
 func sameSandboxPod(parked, want *Pod) bool {
 	a, b := clonePod(parked), clonePod(want)
 	for _, p := range []*Pod{a, b} {
 		p.Metadata.Name = ""
+		p.Spec.Hostname = ""
 		delete(p.Metadata.Labels, LabelWarmPool)
 		delete(p.Metadata.Annotations, AnnotationSandboxID)
 		for i := range p.Spec.Containers {
@@ -630,8 +653,8 @@ func (s poolSpawner) Park(ctx context.Context, slotID string, key kubepodpool.Ke
 		Image: key.Image, ImageDigest: key.ImageDigest, Runtime: key.Runtime,
 		CPU: float64(v.CPUMilli) / 1000, MemoryMB: v.MemoryMB, DiskGB: v.DiskGB, RequireNonRootUser: v.NonRoot,
 	}
-	name := parkNamePrefix + strings.TrimPrefix(slotID, "park-")
-	if len(name) > 63 || !dnsLabel.MatchString(name) {
+	name := parkName(slotID)
+	if !isPodName(name) {
 		return nil, fmt.Errorf("kubepod: slot %q makes no pod name", slotID)
 	}
 	p, err := d.render(req, "", name)

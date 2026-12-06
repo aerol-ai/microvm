@@ -76,7 +76,7 @@ func TestCreatePointsThePodAtTheGateway(t *testing.T) {
 	f.setKubelet(runningKubelet)
 	d := newTestDriver(t, f, func(c *Config) { c.Egress = gatewayAt("10.96.0.40", nil) })
 	mustCreate(t, d)
-	p := f.get(testNS, testID)
+	p := f.get(testNS, testPod)
 	if v, ok := envOf(p, sandboxContainer, podtrust.EgressProxyEnv); !ok || v != "http://10.96.0.40:3128" {
 		t.Fatalf("%s = %q (%v)", podtrust.EgressProxyEnv, v, ok)
 	}
@@ -86,7 +86,7 @@ func TestCreatePointsThePodAtTheGateway(t *testing.T) {
 	if p.Spec.DNSPolicy != "None" || p.Spec.DNSConfig == nil || !slices.Equal(p.Spec.DNSConfig.Nameservers, []string{"10.96.0.40"}) {
 		t.Fatalf("dns = %q %+v", p.Spec.DNSPolicy, p.Spec.DNSConfig)
 	}
-	kept, err := os.ReadFile(d.specs.path(testID))
+	kept, err := os.ReadFile(d.specs.path(testPod))
 	if err != nil || !strings.Contains(string(kept), "http://10.96.0.40:3128") {
 		t.Fatalf("the kept spec lacks the gateway: %v", err)
 	}
@@ -99,7 +99,7 @@ func TestCreateWithoutGatewayLeavesThePodAlone(t *testing.T) {
 	f.setKubelet(runningKubelet)
 	d := newTestDriver(t, f, nil)
 	mustCreate(t, d)
-	p := f.get(testNS, testID)
+	p := f.get(testNS, testPod)
 	if _, ok := envOf(p, sandboxContainer, podtrust.EgressProxyEnv); ok || p.Spec.DNSPolicy != "" || p.Spec.DNSConfig != nil {
 		t.Fatalf("a pod with no gateway got egress settings: %+v", p.Spec)
 	}
@@ -182,7 +182,7 @@ func TestStartStopDestroyAndTheGateway(t *testing.T) {
 	st := mustCreate(t, d)
 	g := &recGate{}
 	ctx := sbruntime.WithAddressObserver(context.Background(), g)
-	if err := d.Stop(ctx, testID); err != nil {
+	if err := d.Stop(ctx, testPod); err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"releasing " + st.ContainerIP}; !slices.Equal(g.got(), want) {
@@ -194,14 +194,14 @@ func TestStartStopDestroyAndTheGateway(t *testing.T) {
 	mu.Unlock()
 	g2 := &recGate{}
 	d.handOverFn = g2.handOver()
-	st2, err := d.StartWithIdentityEnv(sbruntime.WithAddressObserver(context.Background(), g2), testID, testID, "tok", nil)
+	st2, err := d.StartWithIdentityEnv(sbruntime.WithAddressObserver(context.Background(), g2), testPod, testID, "tok", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := []string{"known " + st2.ContainerIP, "ready", "adopt"}; !slices.Equal(g2.got(), want) {
 		t.Fatalf("start events = %v, want %v", g2.got(), want)
 	}
-	p := f.get(testNS, testID)
+	p := f.get(testNS, testPod)
 	if v, _ := envOf(p, sandboxContainer, podtrust.EgressProxyEnv); v != "http://10.96.7.7:8128" || p.Spec.DNSConfig.Nameservers[0] != "10.96.7.7" {
 		t.Fatalf("the started pod points at %q / %v, want the gateway's new address", v, p.Spec.DNSConfig.Nameservers)
 	}
@@ -241,12 +241,12 @@ func TestStartRefusedWhenTheGatewayCannotBeFound(t *testing.T) {
 		}}
 	})
 	mustCreate(t, d)
-	if err := d.Stop(context.Background(), testID); err != nil {
+	if err := d.Stop(context.Background(), testPod); err != nil {
 		t.Fatal(err)
 	}
 	fail = true
 	before := f.count("POST ")
-	if _, err := d.Start(context.Background(), testID); err == nil || !strings.Contains(err.Error(), "egress gateway") {
+	if _, err := d.Start(context.Background(), testPod); err == nil || !strings.Contains(err.Error(), "egress gateway") {
 		t.Fatalf("Start = %v, want the gateway named", err)
 	}
 	if f.count("POST ") != before {
@@ -349,12 +349,12 @@ func TestNoAdoptWhenTheAttachFails(t *testing.T) {
 	f2.setKubelet(runningKubelet)
 	d2 := newTestDriver(t, f2, func(c *Config) { c.Egress = gatewayAt("10.96.0.40", nil) })
 	mustCreate(t, d2)
-	if err := d2.Stop(context.Background(), testID); err != nil {
+	if err := d2.Stop(context.Background(), testPod); err != nil {
 		t.Fatal(err)
 	}
 	g2 := &recGate{readyErr: errors.New("gateway down")}
 	d2.handOverFn = g2.handOver()
-	if _, err := d2.StartWithIdentityEnv(sbruntime.WithAddressObserver(context.Background(), g2), testID, testID, "tok", nil); !errors.Is(err, g2.readyErr) {
+	if _, err := d2.StartWithIdentityEnv(sbruntime.WithAddressObserver(context.Background(), g2), testPod, testID, "tok", nil); !errors.Is(err, g2.readyErr) {
 		t.Fatalf("Start = %v, want the attach's error", err)
 	}
 	if slices.Contains(g2.got(), "adopt") {

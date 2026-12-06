@@ -26,8 +26,9 @@ const (
 	LabelComponent = "app.kubernetes.io/component"
 	LabelManagedBy = "app.kubernetes.io/managed-by"
 	LabelWorker    = "aerolvm.io/node"
-	// AnnotationSandboxID is the sandbox's own ID. The pod name is the ID
-	// too, except for an ID that is not a DNS label (podName).
+	// AnnotationSandboxID is the sandbox's own ID. The pod's name is made
+	// from it (podName, or legacyPodName for a pod an earlier release
+	// made) but is not it, so this is how a pod names its sandbox.
 	AnnotationSandboxID = "aerolvm.io/sandbox-id"
 	// AnnotationRuntime is the AerolVM runtime name the create asked for;
 	// spec.runtimeClassName holds the RuntimeClass it maps to.
@@ -97,17 +98,80 @@ var dnsLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 // label. Generated IDs ("sb-" and 16 hex digits) never take this form.
 const hashedNamePrefix = "sb-h-"
 
-// podName is the pod's name for a sandbox ID or container ref. A pod name
-// is a DNS label here (63 characters, lowercase letters, digits and
-// hyphens), so a pod's hostname is its name. The service's generated IDs
-// already are one and are used as they are, which is what makes a retried
-// create find its pod. Any other ID gets a fixed name from its hash.
+// podNameSuffix ends the name of every pod this driver makes: a sandbox's
+// and a parked one's. The AWS VPC CNI's network policy agent keys a pod's
+// policy state by its name without the last "-" part, plus its namespace
+// (GetPodIdentifier in aws-network-policy-agent), and gives every pod of
+// one key each policy that selects any of them. Without the suffix every
+// sandbox pod ("sb-" and hex) shared the key "sb", so each one got every
+// worker's gateway allow rule. With it, the part before the last "-" is
+// the sandbox's own (or the pool slot's), and so is the key. AWS documents
+// the rule and asks for exactly this
+// (docs.aws.amazon.com/eks/latest/userguide/cni-network-policy.html).
+const podNameSuffix = "-0"
+
+// podName is the name of sandbox id's pod: the ID and podNameSuffix
+// ("sb-0011223344556677-0"), or, for an ID that would not make a DNS label
+// that way, its hashed name and the suffix. A name is a DNS label (63
+// characters, lowercase letters, digits and hyphens). It is a pure
+// function of the ID: a retried create, and another worker's create of the
+// same sandbox, ask for the same name, and the API server keeps one pod per
+// name (plan D17). A pod made by a release before the suffix has
+// legacyPodName instead, for its life.
 func podName(id string) string {
-	if len(id) <= 63 && dnsLabel.MatchString(id) {
+	if len(id)+len(podNameSuffix) <= 63 && dnsLabel.MatchString(id) {
+		return id + podNameSuffix
+	}
+	return hashedName(id) + podNameSuffix
+}
+
+// legacyPodName is the name a release before podNameSuffix gave sandbox
+// id's pod: the ID itself when it is a DNS label, else its hashed name. A
+// sandbox made then keeps that name (its container_id) through stops and
+// starts, so every lookup, the fence above all, also checks it. It is also
+// the hostname of the pod podName names (podHostname), so the hostname a
+// sandbox sees has not changed.
+func legacyPodName(id string) string {
+	if isPodName(id) {
 		return id
 	}
+	return hashedName(id)
+}
+
+func hashedName(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return hashedNamePrefix + hex.EncodeToString(sum[:16])
+}
+
+// reservedPodID reports a sandbox ID whose pod would share its policy key
+// (podNameSuffix) with pods of other sandboxes: "sb", the key of every pod
+// an earlier release named after a generated ID; "sb-h", the key of every
+// hashed name; and any ID that starts with "sb-h-", the hashed names' own
+// form. No public path mints one (generated and keyed IDs are "sb-" and 16
+// hex); refusing them keeps every key a sandbox's own. Pod mode only: the
+// rule is about pod names, so rootpolicy.ValidateID, which the root
+// helper shares, is left as it is.
+func reservedPodID(id string) bool {
+	return id == "sb" || id == strings.TrimSuffix(hashedNamePrefix, "-") || strings.HasPrefix(id, hashedNamePrefix)
+}
+
+// isPodName reports whether ref can be a pod's name here (a DNS label).
+// The service names a sandbox's pod by its container_id, which always is.
+func isPodName(ref string) bool { return len(ref) <= 63 && dnsLabel.MatchString(ref) }
+
+// podHostname is the hostname of sandboxID's pod named name (spec.hostname;
+// the kubelet would take the name). A name with podNameSuffix gives the
+// name without it, which is the hostname the pod had before the suffix:
+// the sandbox's ID (legacyPodName), or a parked pod's pool name. Any other
+// name, one an earlier release gave, is its own hostname, as it was.
+func podHostname(sandboxID, name string) string {
+	switch {
+	case sandboxID != "" && name == podName(sandboxID):
+		return legacyPodName(sandboxID)
+	case isParkName(name) && strings.HasSuffix(name, podNameSuffix):
+		return strings.TrimSuffix(name, podNameSuffix)
+	}
+	return name
 }
 
 // Refusals: what a pod-mode create cannot do (yet). Each is an error, never
@@ -125,6 +189,9 @@ var (
 	ErrNetworkRulesNotSupported = errors.New("kubepod: the pod-mode driver takes no network rules (the egress gateway holds them)")
 	ErrMountsNotSupported       = errors.New("kubepod: pod mode has no external storage or platform volumes yet")
 	ErrImageDigestMismatch      = errors.New("kubepod: the image names another digest than the one the create pins")
+	// ErrReservedPodID: an ID whose pod name would share its network
+	// policy key with other sandboxes' pods (reservedPodID).
+	ErrReservedPodID = errors.New(`kubepod: pod mode keeps the sandbox IDs "sb" and "sb-h", and IDs that start with "sb-h-", for its pod names`)
 )
 
 // networkRuleFields names the network settings of req, by their wire
@@ -280,6 +347,7 @@ func (d *Driver) render(req models.CreateSandboxRequest, sandboxID, name string)
 			Annotations: annotations,
 		},
 		Spec: PodSpec{
+			Hostname:         podHostname(sandboxID, name),
 			RuntimeClassName: class,
 			Affinity:         affinity,
 			// toolboxd is PID 1. When it exits the sandbox has ended, and

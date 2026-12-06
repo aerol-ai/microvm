@@ -101,7 +101,7 @@ func TestFencedCreateGrantsBeforeTheAdopt(t *testing.T) {
 			if end.Sub(ends) > time.Second {
 				t.Fatalf("the pod's lease ends %s before the worker's own: too little given", end.Sub(ends))
 			}
-			p := h.f.get(testNS, testID)
+			p := h.f.get(testNS, testPod)
 			if v, ok := envValue(p, podtrust.LeaseEnv); !ok || v != "15000" || p.Metadata.Annotations[AnnotationFailover] != models.FailoverPolicyRecreate {
 				t.Fatalf("pod: lease env %q (%v), failover annotation %q", v, ok, p.Metadata.Annotations[AnnotationFailover])
 			}
@@ -131,7 +131,7 @@ func TestFencedCreateWithNoLeaseToGive(t *testing.T) {
 			if _, frames, _ := h.tb.snapshot(); len(frames) != 0 {
 				t.Fatal("a pod with no lease got the adopt")
 			}
-			if h.f.get(testNS, testID) != nil || hasSpec(h.d, testID) {
+			if h.f.get(testNS, testPod) != nil || hasSpec(h.d, testID) {
 				t.Fatal("the failed create left its pod or spec")
 			}
 		})
@@ -167,7 +167,7 @@ func TestUnfencedPodsHaveNoLease(t *testing.T) {
 			if calls, _, _ := h.tb.snapshot(); countOf(calls, podtrust.LeasePath) != 0 {
 				t.Fatalf("calls = %v: an unfenced pod was leased", calls)
 			}
-			if _, ok := envValue(h.f.get(testNS, testID), podtrust.LeaseEnv); ok {
+			if _, ok := envValue(h.f.get(testNS, testPod), podtrust.LeaseEnv); ok {
 				t.Fatal("an unfenced pod has the lease setting")
 			}
 			ctx, cancel := context.WithCancel(context.Background())
@@ -208,7 +208,7 @@ func TestLateAndRepeatedGrantsNeverExtend(t *testing.T) {
 	h.tb.leaseHold = make(chan struct{})
 	hold := h.tb.leaseHold
 	h.tb.mu.Unlock()
-	l, err := h.d.link(context.Background(), testID, h.currentUID(), "127.0.0.1")
+	l, err := h.d.link(context.Background(), testPod, h.currentUID(), "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestRenewRefusals(t *testing.T) {
 			if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
 				t.Fatal(err)
 			}
-			l, err := h.d.link(context.Background(), testID, h.currentUID(), "127.0.0.1")
+			l, err := h.d.link(context.Background(), testPod, h.currentUID(), "127.0.0.1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -361,7 +361,7 @@ func TestRenewAfterAWorkerRestartProvesThePodAgain(t *testing.T) {
 	if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
 		t.Fatal(err)
 	}
-	h.d.forgetLink(testID) // as after a restart
+	h.d.forgetLink(testPod) // as after a restart
 	h.d.renewAll(context.Background(), 5*time.Second)()
 	calls, _, _ := h.tb.snapshot()
 	if countOf(calls, podtrust.IdentityPath) != 2 || calls[len(calls)-1] != podtrust.LeasePath {
@@ -406,10 +406,10 @@ func TestRenewAllFoldsAPassIntoARenewalInFlight(t *testing.T) {
 	if got, asks := leaseCalls()-sent, wl.asks.Load()-before; got != 2 || asks != 2 {
 		t.Fatalf("after the held renewal: %d renewals, %d asks; want the folded pass run once more (2, 2)", got, asks)
 	}
-	h.f.forceRemove(testNS, testID)
+	h.f.forceRemove(testNS, testPod)
 	h.d.renewAll(context.Background(), 5*time.Second)()
 	h.d.renewMu.Lock()
-	_, kept := h.d.renewals[testID]
+	_, kept := h.d.renewals[testPod]
 	h.d.renewMu.Unlock()
 	if kept {
 		t.Fatal("a gone pod's renewal state is kept")
@@ -532,7 +532,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 			d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
 			f.put(tc.old)
 			if tc.seenAgo > 0 {
-				d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-tc.seenAgo), touched: time.Now()}
+				d.takeovers[testPod] = takeover{uid: f.get(testNS, testPod).Metadata.UID, seen: time.Now().Add(-tc.seenAgo), touched: time.Now()}
 			}
 			_, err := d.Create(context.Background(), tc.req, testID, "tok", nil)
 			if !errors.Is(err, ErrOldPodPresent) || !errors.Is(err, models.ErrEarlierCopyPresent) || !strings.Contains(err.Error(), tc.text) {
@@ -548,7 +548,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 			if fmt.Sprint(graces) != fmt.Sprint(tc.deletes) {
 				t.Fatalf("deletes with graces %v, want %v", graces, tc.deletes)
 			}
-			if gone := f.get(testNS, testID) == nil; gone != tc.wantGone {
+			if gone := f.get(testNS, testPod) == nil; gone != tc.wantGone {
 				t.Fatalf("old pod gone = %v, want %v", gone, tc.wantGone)
 			}
 			if hasSpec(d, testID) {
@@ -563,7 +563,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 		wl := &workerLease{}
 		wl.set(time.Now().Add(lease), true)
 		d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
-		d.takeovers[testID] = takeover{uid: "uid-of-an-older-pod", seen: time.Now().Add(-time.Hour), touched: time.Now()}
+		d.takeovers[testPod] = takeover{uid: "uid-of-an-older-pod", seen: time.Now().Add(-time.Hour), touched: time.Now()}
 		f.put(fencedOld(true))
 		if _, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil); !errors.Is(err, ErrOldPodPresent) {
 			t.Fatal(err)
@@ -580,7 +580,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 		wl.set(time.Now().Add(lease), true)
 		d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
 		f.put(fencedOld(true))
-		d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-time.Hour), touched: time.Now()}
+		d.takeovers[testPod] = takeover{uid: f.get(testNS, testPod).Metadata.UID, seen: time.Now().Add(-time.Hour), touched: time.Now()}
 		if _, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil); !errors.Is(err, ErrOldPodPresent) {
 			t.Fatalf("the force delete's try = %v", err)
 		}
@@ -588,10 +588,10 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 		if err != nil || st.ContainerIP == "" {
 			t.Fatalf("the next try = %+v, %v", st, err)
 		}
-		if _, ok := d.takeovers[testID]; ok {
+		if _, ok := d.takeovers[testPod]; ok {
 			t.Fatal("the takeover is still remembered")
 		}
-		if p := f.get(testNS, testID); p.Metadata.Labels[LabelWorker] != "worker-0" {
+		if p := f.get(testNS, testPod); p.Metadata.Labels[LabelWorker] != "worker-0" {
 			t.Fatalf("pod now belongs to %q", p.Metadata.Labels[LabelWorker])
 		}
 	})
@@ -603,7 +603,7 @@ func TestTakeoverRetiresTheEarlierPod(t *testing.T) {
 			wl.set(time.Now().Add(lease), true)
 			d := newTestDriver(t, f, func(c *Config) { c.Lease = lease; c.LeaseEnd = wl.get })
 			f.put(fencedOld(stopping))
-			d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-time.Hour), touched: time.Now()}
+			d.takeovers[testPod] = takeover{uid: f.get(testNS, testPod).Metadata.UID, seen: time.Now().Add(-time.Hour), touched: time.Now()}
 			f.setFail("DELETE ", 500, false)
 			if _, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil); err == nil || errors.Is(err, ErrOldPodPresent) {
 				t.Fatalf("stopping=%v: Create = %v, want a plain error", stopping, err)
@@ -621,16 +621,16 @@ func TestFencedStartLeasesTheNewPod(t *testing.T) {
 	if _, err := h.d.Create(context.Background(), fencedReq(), testID, secretToken, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.d.Stop(context.Background(), testID); err != nil {
+	if err := h.d.Stop(context.Background(), testPod); err != nil {
 		t.Fatal(err)
 	}
 	h.tb.mu.Lock()
 	h.tb.leaseUntil = 0 // the new pod's toolboxd starts with no lease
 	h.tb.mu.Unlock()
-	if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, nil); err != nil {
+	if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, nil); err != nil {
 		t.Fatal(err)
 	}
-	if v, ok := envValue(h.f.get(testNS, testID), podtrust.LeaseEnv); !ok || v != "15000" {
+	if v, ok := envValue(h.f.get(testNS, testPod), podtrust.LeaseEnv); !ok || v != "15000" {
 		t.Fatal("the started pod lost its fence")
 	}
 	if calls, _, _ := h.tb.snapshot(); calls[len(calls)-1] != podtrust.AdoptPath || calls[len(calls)-2] != podtrust.LeasePath {
@@ -638,13 +638,13 @@ func TestFencedStartLeasesTheNewPod(t *testing.T) {
 	}
 	// No lease to give: the start fails and the pod is stopped again.
 	wl.set(time.Time{}, false)
-	if err := h.d.Stop(context.Background(), testID); err != nil {
+	if err := h.d.Stop(context.Background(), testPod); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.d.StartWithIdentityEnv(context.Background(), testID, testID, secretToken, nil); !errors.Is(err, ErrNoLease) {
+	if _, err := h.d.StartWithIdentityEnv(context.Background(), testPod, testID, secretToken, nil); !errors.Is(err, ErrNoLease) {
 		t.Fatalf("start with no lease = %v", err)
 	}
-	if h.f.get(testNS, testID) != nil {
+	if h.f.get(testNS, testPod) != nil {
 		t.Fatal("an unleased pod was left running")
 	}
 }
@@ -759,7 +759,7 @@ func TestTakeoverOfThisWorkersOwnStoppingPod(t *testing.T) {
 			})
 			f.put(tc.old)
 			if tc.seenAgo > 0 {
-				d.takeovers[testID] = takeover{uid: f.get(testNS, testID).Metadata.UID, seen: time.Now().Add(-tc.seenAgo), touched: time.Now()}
+				d.takeovers[testPod] = takeover{uid: f.get(testNS, testPod).Metadata.UID, seen: time.Now().Add(-tc.seenAgo), touched: time.Now()}
 			}
 			_, err := d.Create(context.Background(), fencedReq(), testID, "tok", nil)
 			if !errors.Is(err, models.ErrEarlierCopyPresent) || !strings.Contains(err.Error(), tc.text) {
@@ -786,7 +786,7 @@ func TestAbandonedTakeoversAreForgotten(t *testing.T) {
 	h.d.renewMu.Lock()
 	h.d.takeovers["sb-old"] = takeover{uid: "u1", seen: time.Now().Add(-time.Hour), touched: time.Now().Add(-takeoverForget - time.Second)}
 	h.d.takeovers["sb-recent"] = takeover{uid: "u2", seen: time.Now().Add(-time.Hour), touched: time.Now()}
-	h.d.takeovers[testID] = takeover{uid: "u3", seen: time.Now(), touched: time.Now()}
+	h.d.takeovers[testPod] = takeover{uid: "u3", seen: time.Now(), touched: time.Now()}
 	h.d.renewMu.Unlock()
 	h.d.renewAll(context.Background(), time.Second)()
 	h.d.renewMu.Lock()
@@ -800,7 +800,7 @@ func TestAbandonedTakeoversAreForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.d.renewMu.Lock()
-	_, kept := h.d.takeovers[testID]
+	_, kept := h.d.takeovers[testPod]
 	h.d.renewMu.Unlock()
 	if kept {
 		t.Fatal("a destroyed sandbox's takeover is kept")
