@@ -39,7 +39,7 @@ In cluster mode (`mode: cluster`), each entry in `cluster.workerPools` is one ki
 
 A create never names a node pool. It names a runtime, and AerolVM sends it to a worker that offers that runtime. If no worker offers it, the create fails and lists the runtimes that are offered.
 
-**A create with no runtime gets the install's default.** The install's default is `worker.defaultRuntime`. In pod mode it is `gvisor` when `podMode.runtimeClasses` maps it, even with no `worker.defaultRuntime`. In cluster mode, a create that names no runtime goes only to a worker whose own default is the install's default, and gets that worker's default:
+**A create with no runtime gets the install's default.** The install's default is `worker.defaultRuntime`, or `SB_CONTAINER_RUNTIME` in `worker.extraEnv`, which wins when both are set. In pod mode it is `gvisor` when `podMode.runtimeClasses` maps it, even with no `worker.defaultRuntime`. A pool with `runtimes` gets its own default from the rule above: its values beat `worker.extraEnv` for the runtimes it offers and its default. In cluster mode, a create that names no runtime goes only to a worker whose own default is the install's default, and gets that worker's default:
 
 - **gVisor default:** the create never runs on runc. A pool whose default is weaker than the install's default gets no creates that name no runtime. For example, a `[runc]` pool in a gVisor install takes only creates that name `docker`.
 - **runc default, or none set:** the create goes to a pool whose default is runc. It gets gVisor only when no runc pool could run it, such as in a cluster of gVisor pools.
