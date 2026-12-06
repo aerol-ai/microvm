@@ -143,6 +143,18 @@ func hashedName(id string) string {
 	return hashedNamePrefix + hex.EncodeToString(sum[:16])
 }
 
+// reservedPodID reports a sandbox ID whose pod would share its policy key
+// (podNameSuffix) with pods of other sandboxes: "sb", the key of every pod
+// an earlier release named after a generated ID; "sb-h", the key of every
+// hashed name; and any ID that starts with "sb-h-", the hashed names' own
+// form. No public path mints one (generated and keyed IDs are "sb-" and 16
+// hex); refusing them keeps every key a sandbox's own. Pod mode only: the
+// rule is about pod names, so rootpolicy.ValidateID, which the root
+// helper shares, is left as it is.
+func reservedPodID(id string) bool {
+	return id == "sb" || id == strings.TrimSuffix(hashedNamePrefix, "-") || strings.HasPrefix(id, hashedNamePrefix)
+}
+
 // isPodName reports whether ref can be a pod's name here (a DNS label).
 // The service names a sandbox's pod by its container_id, which always is.
 func isPodName(ref string) bool { return len(ref) <= 63 && dnsLabel.MatchString(ref) }
@@ -177,6 +189,9 @@ var (
 	ErrNetworkRulesNotSupported = errors.New("kubepod: the pod-mode driver takes no network rules (the egress gateway holds them)")
 	ErrMountsNotSupported       = errors.New("kubepod: pod mode has no external storage or platform volumes yet")
 	ErrImageDigestMismatch      = errors.New("kubepod: the image names another digest than the one the create pins")
+	// ErrReservedPodID: an ID whose pod name would share its network
+	// policy key with other sandboxes' pods (reservedPodID).
+	ErrReservedPodID = errors.New(`kubepod: pod mode keeps the sandbox IDs "sb" and "sb-h", and IDs that start with "sb-h-", for its pod names`)
 )
 
 // networkRuleFields names the network settings of req, by their wire

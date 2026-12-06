@@ -440,6 +440,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := rootpolicy.ValidateID(sandboxID); err != nil {
 		return nil, err
 	}
+	if reservedPodID(sandboxID) {
+		return nil, fmt.Errorf("%w: %q", ErrReservedPodID, sandboxID)
+	}
 	if strings.TrimSpace(toolboxToken) == "" {
 		return nil, errors.New("kubepod: a toolbox token is required")
 	}

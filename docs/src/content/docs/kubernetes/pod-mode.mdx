@@ -52,7 +52,7 @@ Pod mode has been proven on kind, not yet on EKS. The numbers on this page are f
 ## How it works
 
 - **The worker** is a small pod with two containers. `agent` runs `sandboxd` as user 65531. `egress` runs the egress gateway as user 65532. Neither has any capability. The pod passes Pod Security `restricted`. Its Kubernetes rights stop at pods in the sandbox namespace: create, delete, get, list and watch.
-- **Each sandbox** is a pod in the sandbox namespace (`aerolvm-sandboxes` by default). The pod's name is the sandbox's ID with `-0` at the end, such as `sb-0011223344556677-0`. Its hostname is the ID alone. Its first container copies the AerolVM agent (`toolboxd`) into the pod. Then `toolboxd` runs as the pod's main process and starts your image's program. The pod's requests equal its limits, so it gets exactly the CPU and memory the create asked for.
+- **Each sandbox** is a pod in the sandbox namespace (`aerolvm-sandboxes` by default). The pod's name is the sandbox's ID with `-0` at the end, such as `sb-0011223344556677-0`. Its hostname is the sandbox's ID, as before. (An ID that cannot be a pod name, one with capital letters or `_` for example, gets a hashed name instead: `sb-h-`, 32 hex characters and `-0`. Its hostname is that name without the `-0`, as before, unless the ID itself can be a hostname. IDs that AerolVM makes never need this.) Its first container copies the AerolVM agent (`toolboxd`) into the pod. Then `toolboxd` runs as the pod's main process and starts your image's program. The pod's requests equal its limits, so it gets exactly the CPU and memory the create asked for.
 - **No secret goes in a pod spec.** Kubernetes stores pod specs in etcd in the clear. So the agent in a new pod starts parked. It trusts only its worker's certificate. The worker then sends the sandbox's token and environment variables over that mutual TLS link.
 - **The sandbox namespace** enforces Pod Security `baseline`: no privileged pod, no host folder, no host network. Images that run as root still work. An admission policy there refuses any pod without one of the RuntimeClasses you allow.
 
@@ -297,10 +297,11 @@ A change reaches both within about a minute, with no restart. A file that does n
 
 On EKS, the VPC CNI's network policy agent groups pods by name. Pods in one namespace whose names are the same up to the last `-` count as one group. Every pod in a group gets every policy that any pod in the group gets. AWS asks you to make the part of each pod name before the last `-` unique in its namespace ([network policy considerations](https://docs.aws.amazon.com/eks/latest/userguide/cni-network-policy.html), [troubleshooting](https://docs.aws.amazon.com/eks/latest/userguide/network-policies-troubleshooting.html)).
 
-AerolVM does this for you. A sandbox pod is named `<sandbox-id>-0`, and a parked pod `aerolvm-park-<slot>-0`. The part before the last `-` belongs to that one pod. So each sandbox pod gets its own worker's `<worker>-gateway` rule, and no other worker's.
+AerolVM does this for you. A sandbox pod is named `<sandbox-id>-0` (or `sb-h-<hash>-0`, see [How it works](#how-it-works)), and a parked pod `aerolvm-park-<slot>-0`. The part before the last `-` belongs to that one pod. So each sandbox pod gets its own worker's `<worker>-gateway` rule, and no other worker's.
 
-- **Pods made by an earlier release** are named after the sandbox's ID alone (`sb-0011223344556677`). They keep that name until the sandbox is deleted. A stop and a start keep it too. On EKS, all of those older pods are still one group. To move a sandbox to the new name, delete it and create it again.
+- **Pods made by an earlier release** are named after the sandbox's ID alone (`sb-0011223344556677`). They keep that name until the sandbox is deleted. A stop and a start keep it too. On EKS, all of those older pods are still one group. See [Upgrades](#upgrades) for how to move them.
 - **Parked pods from an earlier release** are removed after the upgrade, and the pool parks new ones with the new names.
+- To keep every group one sandbox's own, pod mode refuses the sandbox IDs `sb` and `sb-h`, and IDs that start with `sb-h-`. AerolVM never makes such IDs itself.
 - Each pod now has policy state of its own on EKS. So a create that makes a new pod may take a little longer there. A create from the warm pool makes no pod and is not slower.
 
 **An extra wall on EKS Auto Mode.** You can also put sandbox pods on machines whose NodeClass sets `networkPolicy: DefaultDeny`. On those machines, any traffic that no NetworkPolicy allows is blocked, in both directions. The chart's policies still let each sandbox pod reach its gateway, and let its worker reach it. Make a NodeClass and a NodePool for sandbox machines only:
@@ -484,6 +485,18 @@ As in cluster mode, new sandbox pods then get the new `toolboxd`.
 
 Deleting the worker pod loses its database on the default `emptyDir` state volume, and the next worker removes every sandbox pod. Put `worker.stateVolume` on a PersistentVolume to keep them.
 
+**Pod names after the upgrade to `<sandbox-id>-0` names.** An upgrade does not rename a running pod, and a stop and a start keep a pod's name. So sandboxes made before the upgrade keep their old pod names until they are deleted:
+
+- A sandbox pod made before is named after its ID alone (`sb-0011223344556677`). On EKS, all of these pods share one network policy group, `sb`.
+- A sandbox taken from the warm pool before is named `aerolvm-park-<hex>`. On EKS, all of these share one group, `aerolvm-park`.
+
+In such a group, each pod gets the gateway rule of every worker that has a pod in the group ([On EKS](#on-eks)). To give every sandbox its own policy on EKS:
+
+1. Finish the upgrade first: every worker runs the new release.
+2. Then make the older sandboxes again. Delete them and create them again, or [decommission](/kubernetes/operations/#replace-a-machine) the workers they run on. A decommission makes each `failover.policy: recreate` sandbox again on another worker, under its new name. A sandbox without that policy stops at the decommission's deadline.
+
+**Rolling back.** An older release can still inspect, stop and delete sandbox pods with the new names. It cannot start a sandbox that this release made and that was then stopped: the start fails with an error, and the sandbox shows `error`. Nothing of it is deleted. Upgrade again, and the start works.
+
 ## Uninstall
 
 Follow the [cluster mode](/kubernetes/production/#uninstall) or [single mode](/kubernetes/single-node/#uninstall) steps. In pod mode, `helm uninstall` also deletes the sandbox namespace the chart made, and every sandbox pod in it. If you made that namespace yourself (`podMode.createSandboxNamespace: false`), delete the sandbox pods in it:
@@ -501,7 +514,7 @@ kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/component=sandbox,aer
 kubectl -n aerolvm-sandboxes describe pod <container_id>
 ```
 
-The pod's name is the sandbox's ID with `-0` at the end, and every sandbox pod has the annotation `aerolvm.io/sandbox-id` with the ID. A sandbox from the warm pool keeps its parked pod's name (`aerolvm-park-...-0`). A sandbox made by an earlier release keeps a pod named after its ID alone ([On EKS](#on-eks)).
+The pod's name is the sandbox's ID with `-0` at the end (or `sb-h-<hash>-0` for an ID that cannot be a pod name), and every sandbox pod has the annotation `aerolvm.io/sandbox-id` with the ID. A sandbox from the warm pool keeps its parked pod's name (`aerolvm-park-...-0`). A sandbox made by an earlier release keeps a pod named after its ID alone ([On EKS](#on-eks)).
 
 | What you see | Why | What to do |
 |---|---|---|

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -142,6 +143,45 @@ func TestPodNamesKeyApart(t *testing.T) {
 	}
 	if p, err := d.render(testReq, "", parkNamePrefix+"0011223344556677"); err != nil || p.Spec.Hostname != parkNamePrefix+"0011223344556677" {
 		t.Fatalf("an earlier pool pod's hostname = %v, %v", p, err)
+	}
+}
+
+// Pod mode refuses the IDs whose pod name would share a policy key with
+// other sandboxes' pods: "sb" (every generated ID's earlier pod), "sb-h"
+// (every hashed name) and the hashed names' own form. Before any call.
+// Near misses, and every ID a public path mints, are not refused.
+func TestReservedPodIDs(t *testing.T) {
+	reserved := []string{"sb", "sb-h", "sb-h-", "sb-h-0", "sb-h-00112233445566778899aabbccddeeff"}
+	allowed := []string{testID, "sb-8899aabbccddeeff", "sb-0", "sb-hx", "sb-h0", "sbh", "SB", "SB-H-1", "a-sb-h-1", "sb-"}
+	for _, id := range reserved {
+		if !reservedPodID(id) {
+			t.Errorf("reservedPodID(%q) = false", id)
+		}
+		// Its key is one other sandboxes' pods have, or its name a hashed one.
+		if k := policyKey(podName(id)); k != "sb" && k != "sb-h" && !strings.HasPrefix(podName(id), hashedNamePrefix) {
+			t.Errorf("%q: key %q; this test's reason is gone", id, k)
+		}
+		f := newFakeAPI(t)
+		d := newTestDriver(t, f, nil)
+		if _, err := d.Create(context.Background(), testReq, id, "tok", nil); !errors.Is(err, ErrReservedPodID) || !strings.Contains(err.Error(), id) {
+			t.Errorf("Create(%q) = %v, want ErrReservedPodID", id, err)
+		}
+		if n := f.count(""); n != 0 {
+			t.Errorf("Create(%q) made %d calls", id, n)
+		}
+	}
+	for _, id := range allowed {
+		if reservedPodID(id) {
+			t.Errorf("reservedPodID(%q) = true", id)
+		}
+	}
+	// Every generated and keyed ID ("sb-" and 16 hex: "h" is no hex digit).
+	for i := 0; i < 256; i++ {
+		var b [8]byte
+		b[0], b[7] = byte(i), byte(255-i)
+		if id := "sb-" + hex.EncodeToString(b[:]); !models.IsGeneratedSandboxID(id) || reservedPodID(id) {
+			t.Fatalf("generated-shape ID %q is reserved (or not generated-shape)", id)
+		}
 	}
 }
 
@@ -532,21 +572,64 @@ func TestEarlierReleasesPodIsFoundOnEveryPath(t *testing.T) {
 		}
 	})
 	t.Run("destroy by ID alone removes the pod under either name", func(t *testing.T) {
+		// A hashed ID too: neither of its names is the ID, so each must be
+		// looked up by itself.
+		for _, id := range []string{testID, "SB-Upper"} {
+			f, d := setup(t, nil)
+			f.put(podOf("worker-0", id))
+			f.put(legacyPodOf("worker-0", id))
+			keepSpec(t, d, id)
+			keepLegacySpec(t, d, testReq, id)
+			if err := d.Destroy(ctx, &models.Sandbox{ID: id}); err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range []string{legacyPodName(id), podName(id)} {
+				if f.get(testNS, n) != nil {
+					t.Fatalf("%s: pod %s is still there", id, n)
+				}
+				if kept, _ := d.specs.has(n); kept {
+					t.Fatalf("%s: spec %s is still kept", id, n)
+				}
+			}
+		}
+	})
+	t.Run("destroy of an ID ending in -0 leaves the sandbox that holds its earlier name", func(t *testing.T) {
 		f, d := setup(t, nil)
-		f.put(podOf("worker-0", testID))
-		f.put(legacyPodOf("worker-0", testID))
-		keepSpec(t, d, testID)
-		keepLegacySpec(t, d, testReq, testID)
-		if err := d.Destroy(ctx, &models.Sandbox{ID: testID}); err != nil {
+		// Sandbox "a": pod and spec "a-0". Sandbox "a-0": pod "a-0-0", its
+		// container_id. "a-0" is sandbox "a-0"'s earlier name.
+		for _, id := range []string{"a", "a-0"} {
+			if _, err := d.Create(ctx, testReq, id, "tok", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d.links["a-0"] = &podLink{uid: f.get(testNS, "a-0").Metadata.UID, client: &http.Client{}}
+		if err := d.Destroy(ctx, &models.Sandbox{ID: "a-0", ContainerID: "a-0-0"}); err != nil {
 			t.Fatal(err)
 		}
-		for _, n := range []string{testID, testPod} {
-			if f.get(testNS, n) != nil {
-				t.Fatalf("pod %s is still there", n)
-			}
-			if kept, _ := d.specs.has(n); kept {
-				t.Fatalf("spec %s is still kept", n)
-			}
+		if f.get(testNS, "a-0-0") != nil {
+			t.Fatal("sandbox a-0's pod is still there")
+		}
+		if kept, _ := d.specs.has("a-0-0"); kept {
+			t.Fatal("sandbox a-0's spec is still kept")
+		}
+		if p := f.get(testNS, "a-0"); p == nil || p.Metadata.Annotations[AnnotationSandboxID] != "a" {
+			t.Fatal("sandbox a's pod was removed")
+		}
+		if kept, _ := d.specs.has("a-0"); !kept {
+			t.Fatal("sandbox a's spec was forgotten")
+		}
+		if _, ok := d.links["a-0"]; !ok {
+			t.Fatal("sandbox a's link was dropped")
+		}
+		// Stopped, sandbox "a" has its spec alone: still left.
+		if err := d.Stop(ctx, "a-0"); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Destroy(ctx, &models.Sandbox{ID: "a-0", ContainerID: "a-0-0"}); err != nil {
+			t.Fatal(err)
+		}
+		if kept, _ := d.specs.has("a-0"); !kept {
+			t.Fatal("stopped sandbox a's spec was forgotten")
 		}
 	})
 	t.Run("a leftover's stub leaves the sandbox whose name its ID is", func(t *testing.T) {
@@ -556,7 +639,7 @@ func TestEarlierReleasesPodIsFoundOnEveryPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.put(podOf("worker-0", "a-0"))
-		d.links["a-0"] = &podLink{uid: f.get(testNS, "a-0").Metadata.UID}
+		d.links["a-0"] = &podLink{uid: f.get(testNS, "a-0").Metadata.UID, client: &http.Client{}}
 		stub := &models.Sandbox{ID: "a-0", ContainerID: "a-0"}
 		if err := d.Destroy(ctx, stub); err != nil {
 			t.Fatal(err)
