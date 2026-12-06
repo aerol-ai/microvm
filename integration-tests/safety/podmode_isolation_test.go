@@ -60,6 +60,9 @@ k() {
 		{"none", "sb-624d2bf6e4310c62", list(), "", "0 0\n"},
 		{"no pod to compare", "", list(pod("sb-1", "Running", false)), "", "1 ?\n"},
 		{"the read fails", "sb-1", "", long, "error " + strings.Repeat("x", 95) + "<acco\n"},
+		// Run m4p-1205f: bash's own error starts with the script's path, and the
+		// cut kept only the path. The path goes, down to the file name.
+		{"a bash error", "sb-1", "", "/Users/x/.claude/worktrees/m4-eks-run/integration-tests/k8s/podmode-cluster.sh: line 161: ctx: unbound variable", "error podmode-cluster.sh: line 161: ctx: unbound variable\n"},
 		{"not JSON", "sb-1", "<html>", "", "error the answer was not the pods' JSON\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -22,7 +22,7 @@ import (
 // lifted and read back.
 
 // podmodeHarness writes a script holding podmode-cluster.sh's functions
-// fns and its one-line helpers (step, skip, not_proven), after pre, and
+// fns and its one-line helpers (step, skip, not_proven, mask, trimpath), after pre, and
 // then body. It returns the script's path.
 func podmodeHarness(t *testing.T, pre string, fns []string, body string) string {
 	t.Helper()
@@ -33,7 +33,7 @@ func podmodeHarness(t *testing.T, pre string, fns []string, body string) string 
 		t.Fatal(err)
 	}
 	for _, l := range strings.Split(string(src), "\n") {
-		for _, one := range []string{"step() {", "skip() {", "not_proven() {", "mask() {"} {
+		for _, one := range []string{"step() {", "skip() {", "not_proven() {", "mask() {", "trimpath() {"} {
 			if strings.HasPrefix(l, one) {
 				b.WriteString(l + "\n")
 			}
@@ -907,6 +907,7 @@ k() {
 		{"two mates, on any node", "", "", "mates=[aerolvm-general-qafyx,aerolvm-general-b7k2x] err=[]\n"},
 		{"the pods cannot be read", long, "", "mates=[] err=[" + strings.Repeat("x", 95) + "<acco]\n"},
 		{"the states cannot be read", "", "Unable to connect to the server", "mates=[] err=[Unable to connect to the server]\n"},
+		{"a bash error", "", "/Users/x/.claude/worktrees/m4-eks-run/integration-tests/k8s/podmode-cluster.sh: line 174: ctx: unbound variable", "mates=[] err=[podmode-cluster.sh: line 174: ctx: unbound variable]\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			out := t.TempDir()
@@ -1005,6 +1006,8 @@ k() { [ -n "$STUB_ERR" ] && { echo "$STUB_ERR" >&2; return 1; }; [ -z "$STUB_WAR
 		{"a new pod of the name", strings.Replace(running, "u1", "u2", 1), "", "", "gone\n"},
 		{"NotFound", "", `Error from server (NotFound): pods "sb-1" not found`, "", "gone\n"},
 		{"another error", "", "Unable to connect to the server: net/http: TLS handshake timeout", "", "error Unable to connect to the server: net/http: TLS handshake timeout\n"},
+		// Run m4p-1205f: bash's own error starts with the script's path; it goes.
+		{"a bash error", "", "/Users/x/.claude/worktrees/m4-eks-run/integration-tests/k8s/podmode-cluster.sh: line 174: ctx: unbound variable", "", "error podmode-cluster.sh: line 174: ctx: unbound variable\n"},
 		// Review of #1612: stderr was merged into the JSON, so a warning
 		// made every good read an error.
 		{"a warning on stderr, a good read", running, "", "W1205 an exec plugin's warning", "there Running - 0 - -\n"},
