@@ -118,7 +118,7 @@ func TestRuntimeTableValues(t *testing.T) {
 		{RuntimeGvisor, IsolationUserSpaceKernel, "", RuntimeFeatures{Moves: MovesMemory, WarmPool: WarmPoolKindParked}, nil, false},
 		{RuntimeKata, IsolationHardwareVM, "", RuntimeFeatures{Moves: MovesNone, WarmPool: WarmPoolKindNone}, nil, true},
 		{RuntimeFirecracker, IsolationHardwareVM, "kvm", RuntimeFeatures{Snapshots: true, Pause: true, Moves: MovesMemory, WarmPool: WarmPoolKindSnapshot}, nil, false},
-		{RuntimeFirecrackerNitro, IsolationHardwareVM, "nitro", RuntimeFeatures{Moves: MovesNone, WarmPool: WarmPoolKindNone}, nil, false},
+		{RuntimeFirecrackerNitro, IsolationHardwareVM, "nitro", RuntimeFeatures{Moves: MovesNone, WarmPool: WarmPoolKindParked}, &RuntimeLimits{MinMemoryMB: 256}, false},
 		{RuntimeWasm, IsolationWasm, "", RuntimeFeatures{Moves: MovesMemory, WarmPool: WarmPoolKindParked}, &RuntimeLimits{MaxCheckpointMemoryMB: 1024}, false},
 		{RuntimeIsolate, IsolationV8Isolate, "", RuntimeFeatures{Moves: MovesNone, WarmPool: WarmPoolKindParked}, nil, false},
 	} {
@@ -252,6 +252,9 @@ func TestListRuntimesJSON(t *testing.T) {
 		}
 		if want := `"limits":{"max_checkpoint_memory_mb":1024}`; !strings.Contains(byName[RuntimeWasm], want) {
 			t.Errorf("wasm = %s, want %s", byName[RuntimeWasm], want)
+		}
+		if want := `"warm_pool":"parked","confidential":false},"limits":{"min_memory_mb":256}`; !strings.Contains(byName[RuntimeFirecrackerNitro], want) {
+			t.Errorf("firecracker-nitro = %s, want %s", byName[RuntimeFirecrackerNitro], want)
 		}
 		if strings.Contains(byName[RuntimeDocker], `"limits"`) || strings.Contains(byName[RuntimeDocker], `"backend"`) {
 			t.Errorf("docker carries a field it has no value for: %s", byName[RuntimeDocker])

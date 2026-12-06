@@ -79,3 +79,24 @@ func TestRuntimeOfferIsWorkerMatchesConfig(t *testing.T) {
 		}
 	}
 }
+
+// TestPoolDefaultsLoad: a pool's default runtime is one Load starts with.
+// The operator picks it with runtimeoffer.CanBeDefault, which cannot import
+// this package; every name it accepts Load accepts as SB_CONTAINER_RUNTIME,
+// and it accepts every one Load does but kata.
+func TestPoolDefaultsLoad(t *testing.T) {
+	for _, name := range []string{models.RuntimeDocker, models.RuntimeGvisor, models.RuntimeKata, models.RuntimeFirecracker,
+		models.RuntimeFirecrackerNitro, models.RuntimeWasm, models.RuntimeIsolate} {
+		t.Setenv("SB_PAT_TOKEN", "x")
+		t.Setenv("SB_CONTAINER_RUNTIME", name)
+		_, err := Load()
+		switch picks := runtimeoffer.CanBeDefault(name); {
+		case picks && err != nil:
+			t.Errorf("%s: the pool rule picks it, and Load refuses it: %v", name, err)
+		// kata: Load takes it only to refuse every create of it, so the
+		// pool rule never picks it.
+		case !picks && err == nil && name != models.RuntimeKata:
+			t.Errorf("%s: Load takes it as a default, and the pool rule never picks it", name)
+		}
+	}
+}

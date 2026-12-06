@@ -12,16 +12,21 @@
 package runtimeoffer
 
 import (
+	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
-// Firecracker backends (SB_FIRECRACKER_BACKEND).
+// Firecracker backends (SB_FIRECRACKER_BACKEND), and the Nitro mode whose
+// VMs are confidential guests (SB_FIRECRACKER_NITRO_MODE).
 const (
 	BackendKVM   = "kvm"
 	BackendNitro = "nitro"
+
+	NitroModeConfidential = "confidential"
 )
 
 // The settings, by the names sandboxd reads them.
@@ -33,6 +38,7 @@ const (
 	EnvEnableWasm         = "SB_ENABLE_WASM"
 	EnvEnableIsolate      = "SB_ENABLE_ISOLATE"
 	EnvFirecrackerBackend = "SB_FIRECRACKER_BACKEND"
+	EnvNitroMode          = "SB_FIRECRACKER_NITRO_MODE"
 )
 
 // RuntimeEnv is the settings, besides the node's role, that decide which
@@ -234,4 +240,45 @@ func IsWorker(role string) bool {
 		return true
 	}
 	return worker || mixed
+}
+
+// CanBeDefault reports whether a node may run name as its default runtime,
+// the one a create that names none gets (SB_CONTAINER_RUNTIME): docker
+// (runc) or gvisor. sandboxd refuses firecracker, WASM and isolate there at
+// start, and accepts kata only to refuse every create of it.
+func CanBeDefault(name string) bool {
+	return name == models.RuntimeDocker || name == models.RuntimeGvisor
+}
+
+// PoolRuntimes is what a Kubernetes worker pool's runtimes make of a
+// worker's settings (the operator's setPoolRuntimes; the chart's notes
+// follow the same rule): the list, with runc read as docker and each name
+// once, becomes SB_HOST_RUNTIMES, and def, the default the worker would
+// have ("" is docker), stays when the list holds it. Otherwise the default
+// becomes the list's first runtime that can be one (CanBeDefault): its
+// first runtime alone could be firecracker, which sandboxd refuses as a
+// default at start, and the whole pool would never start. A list with no
+// such runtime is refused; an empty list changes nothing.
+func PoolRuntimes(runtimes []string, def string) (list []string, newDef string, err error) {
+	for _, r := range runtimes {
+		r = strings.TrimSpace(r)
+		if r == "runc" {
+			r = models.RuntimeDocker
+		}
+		if r != "" && !slices.Contains(list, r) {
+			list = append(list, r)
+		}
+	}
+	if def == "" {
+		def = models.RuntimeDocker
+	}
+	if len(list) == 0 || slices.Contains(list, def) {
+		return list, def, nil
+	}
+	for _, r := range list {
+		if CanBeDefault(r) {
+			return list, r, nil
+		}
+	}
+	return nil, "", fmt.Errorf("runtimes %v has none a create can get by default: add runc or gvisor (firecracker, wasm and isolate run only when a create asks for them)", runtimes)
 }

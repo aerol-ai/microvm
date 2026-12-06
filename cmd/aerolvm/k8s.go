@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
+	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
 )
 
 // aerolvm k8s verify (plans/kubernetes-v2-architecture.md P8, CEO review
@@ -69,6 +70,7 @@ const (
 	k8sRuleNoDNSToken    = "no DNS provider token in the pods"
 	k8sRulePrivileged    = "privileged containers only in the worker pods' runtime and agent"
 	k8sRulePrivilegeMode = "each worker pool's privilege mode"
+	k8sRuleRuntimes      = "each worker pool's runtimes and Firecracker backend"
 	k8sRuleWorkerNS      = "the worker namespace's Pod Security label is privileged"
 	k8sRuleReleaseNS     = "the release namespace enforces restricted Pod Security"
 	k8sRuleEgress        = "a NetworkPolicy limits the worker pods' egress"
@@ -84,7 +86,7 @@ const (
 // pod-mode rules (k8s_podmode.go) take the place of the worker namespace's
 // privileged label and the worker egress policy in a pod-mode install.
 var k8sVerifyRules = []string{
-	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode,
+	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
 	k8sLinksPassthrough, k8sRuleProbe,
@@ -460,7 +462,7 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 	}
 	checks = append(checks, k8sImagesSigned(ctx, env, pods, o.skipSignatures))
 	checks = append(checks, k8sNoHostMounts(pods), k8sNoAPIRights(pods, o.namespace), k8sNoDNSToken(pods))
-	checks = append(checks, k8sPrivileged(pods, o.workerNamespace), k8sPrivilegeModes(pods))
+	checks = append(checks, k8sPrivileged(pods, o.workerNamespace), k8sPrivilegeModes(pods), k8sPoolRuntimes(pods))
 	checks = append(checks, k8sPodSecurity(ctx, env, o, pm)...)
 	if pm == nil {
 		checks = append(checks, k8sEgressPolicy(ctx, env, pods))
@@ -595,6 +597,71 @@ func k8sPrivilegeModes(pods []k8sPod) k8sCheck {
 		parts = append(parts, pool+": "+strings.Join(modes, ", "))
 	}
 	return k8sCheck{Name: name, Result: k8sPass, Detail: strings.Join(parts, "; ")}
+}
+
+// k8sPoolRuntimes reports what each worker pool's workers are set to offer
+// (plan §11, eng review D23): the runtimes their sandboxd will advertise,
+// worked out from its settings by sandboxd's own function
+// (config.AdvertisedRuntimes), and the Firecracker backend that follows.
+// Workers of one pool that differ (a change rolling through it) are listed
+// apart, each with its count. It never fails: what a pool offers is the
+// operator's choice, and this says what it is.
+func k8sPoolRuntimes(pods []k8sPod) k8sCheck {
+	const name = k8sRuleRuntimes
+	counts := map[string]map[string]int{}
+	for _, p := range pods {
+		if p.Metadata.Labels[k8sComponent] != "worker" {
+			continue
+		}
+		pool := cmp.Or(p.Metadata.Labels["aerolvm.io/pool"], "(single mode)")
+		if counts[pool] == nil {
+			counts[pool] = map[string]int{}
+		}
+		counts[pool][p.k8sOffers()]++
+	}
+	if len(counts) == 0 {
+		return k8sCheck{Name: name, Result: k8sSkip, Detail: "no worker pods"}
+	}
+	var parts []string
+	for _, pool := range slices.Sorted(maps.Keys(counts)) {
+		for _, offer := range slices.Sorted(maps.Keys(counts[pool])) {
+			parts = append(parts, fmt.Sprintf("%s (%d): %s", pool, counts[pool][offer], offer))
+		}
+	}
+	return k8sCheck{Name: name, Result: k8sPass, Detail: strings.Join(parts, "; ")}
+}
+
+// k8sOffers is what the worker pod's sandboxd will advertise, from the
+// settings its pod spec gives the agent, and the Firecracker backend, with
+// Nitro's confidential mode.
+func (p k8sPod) k8sOffers() string {
+	runtimes, _ := runtimeoffer.FromEnv(p.k8sAgentSetting).Runtimes()
+	out := strings.Join(runtimes, ",")
+	if b := runtimeBackend(runtimes); b != "" {
+		out += ", Firecracker on " + b
+		if strings.EqualFold(strings.TrimSpace(p.k8sAgentSetting(runtimeoffer.EnvNitroMode)), runtimeoffer.NitroModeConfidential) {
+			out += ", confidential"
+		}
+	}
+	return out
+}
+
+// k8sAgentSetting is name as the agent's sandboxd reads it: the last value
+// its container sets, as Kubernetes takes a name set twice (the chart's
+// worker.extraEnv after its own), or "".
+func (p k8sPod) k8sAgentSetting(name string) string {
+	v := ""
+	for _, c := range p.Spec.Containers {
+		if c.Name != "agent" {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == name {
+				v = e.Value
+			}
+		}
+	}
+	return v
 }
 
 // k8sNoAPIRights checks no pod holds a Kubernetes API credential, except
@@ -1251,6 +1318,10 @@ Checks, and exits 1 if any fails:
   - a sandbox of each probe runtime cannot reach the AerolVM pods' own
     ports, a cluster DNS pod's address, or the Kubernetes API at its
     Service address and its own addresses.
+
+It also reports, and never fails on, each worker pool's privilege mode,
+and the runtimes its workers will offer with their Firecracker backend
+(kvm or nitro), worked out from the workers' own settings.
 
 In pod mode (install.mode: pod, found from the worker pods' settings) no
 pod may be privileged, and in place of the privileged worker namespace and

@@ -5,6 +5,11 @@
 {{- if not .Values.cluster.workerPools }}
 {{- fail "mode: cluster needs at least one entry in cluster.workerPools" }}
 {{- end }}
+{{- /* Each pool's runtimes need a default sandboxd starts with: the rule
+refuses a pool with none, here at install, as the operator does. */}}
+{{- range .Values.cluster.workerPools }}
+{{- $_ := include "aerolvm.poolOffers" (dict "root" $ "pool" .) }}
+{{- end }}
 {{- $name := include "aerolvm.name" . }}
 {{- $workerNS := .Values.cluster.workerNamespace }}
 {{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}

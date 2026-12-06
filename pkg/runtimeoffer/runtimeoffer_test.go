@@ -2,6 +2,7 @@ package runtimeoffer
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -210,5 +211,44 @@ func TestRuntimesDropsSwitchedOffRuntimes(t *testing.T) {
 				t.Fatalf("the caller's list changed to %v", tt.s.Listed)
 			}
 		})
+	}
+}
+
+// TestPoolRuntimes: a worker pool's runtimes become the worker's list,
+// runc read as docker; a default the list leaves out becomes the list's
+// first runtime that can be a default. The first runtime alone could be
+// firecracker, which sandboxd refuses as a default at start, and the pool's
+// workers would never start; a list with no possible default is refused.
+func TestPoolRuntimes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runtimes []string
+		def      string
+		wantList []string
+		wantDef  string
+		wantErr  bool
+	}{
+		{name: "no list changes nothing", def: models.RuntimeGvisor, wantDef: models.RuntimeGvisor},
+		{name: "gVisor only", runtimes: []string{"gvisor"}, wantList: []string{"gvisor"}, wantDef: "gvisor"},
+		{name: "runc is docker, each once", runtimes: []string{"runc", " gvisor ", "runc", ""}, wantList: []string{"docker", "gvisor"}, wantDef: "docker"},
+		{name: "a default in the list stays", runtimes: []string{"runc", "gvisor"}, def: "gvisor", wantList: []string{"docker", "gvisor"}, wantDef: "gvisor"},
+		{name: "Firecracker first: gVisor becomes the default", runtimes: []string{"firecracker", "gvisor"}, def: "docker",
+			wantList: []string{"firecracker", "gvisor"}, wantDef: "gvisor"},
+		{name: "WASM and runc", runtimes: []string{"wasm", "runc"}, def: "gvisor", wantList: []string{"wasm", "docker"}, wantDef: "docker"},
+		{name: "no possible default", runtimes: []string{"firecracker", "wasm"}, wantErr: true},
+		{name: "kata cannot be a default here", runtimes: []string{"kata"}, wantErr: true},
+	} {
+		list, def, err := PoolRuntimes(tc.runtimes, tc.def)
+		if (err != nil) != tc.wantErr || !slices.Equal(list, tc.wantList) || def != tc.wantDef {
+			t.Errorf("%s: PoolRuntimes(%v, %q) = %v, %q, %v", tc.name, tc.runtimes, tc.def, list, def, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "add runc or gvisor") {
+			t.Errorf("%s: the refusal does not say what to add: %v", tc.name, err)
+		}
+	}
+	for name, want := range map[string]bool{"docker": true, "gvisor": true, "kata": false, "firecracker": false, "firecracker-nitro": false, "wasm": false, "isolate": false, "": false} {
+		if CanBeDefault(name) != want {
+			t.Errorf("CanBeDefault(%q) = %v", name, !want)
+		}
 	}
 }
