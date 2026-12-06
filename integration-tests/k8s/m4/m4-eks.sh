@@ -661,12 +661,15 @@ proof_room() {
 # create in us-east-1b gave curl's 240 s limit and an empty answer. Before
 # it, proof_room, with the proof's own sandbox size (podmode-cluster.sh
 # sends no disk size: the API's default, 10 GB): with no room, the proof
-# does not run, and a SKIP line says so after the room FAIL.
+# does not run, and a SKIP line says so after the room FAIL. The proof
+# adds the sandbox namespace's PolicyEndpoints to
+# evidence/policyendpoints.txt, masked, at each gateway check.
 step_proof() {
   gate
   local out="$sd/evidence/proof.txt" rc=0 l passes fails skips np ps cpu=0.25 mem="${M4_PROOF_MEMORY_MB:-512}"
   local run=(env KUBECONFIG="$sd/kubeconfig" AEROL_PODCLUSTER_EKS=1 AEROL_PODCLUSTER_EKS_CLUSTER="$name" AEROL_NAMESPACE="$ns"
     AEROL_PODCLUSTER_RUNTIME=gvisor AEROL_PODCLUSTER_CPU="$cpu" AEROL_PODCLUSTER_MEMORY_MB="$mem"
+    AEROL_PODCLUSTER_POLICY_FILE="$sd/evidence/policyendpoints.txt"
     AEROL_PODCLUSTER_PORT="${M4_PROOF_PORT:-21421}" AEROL_PODCLUSTER_CREATE_TIMEOUT=360
     AEROL_PODCLUSTER_QUOTA="quota=true cpu_cores=4 memory_mb=8192 memory_floor=off disk_floor=off"
     bash "$K8S/podmode-cluster.sh")

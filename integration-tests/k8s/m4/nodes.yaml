@@ -21,7 +21,9 @@ spec:
     - id: "@@CLUSTER_SG@@"
   # Pod-to-pod traffic is open until a NetworkPolicy says otherwise, as on
   # any cluster; the chart's policies (the sandbox namespace's above all)
-  # are enforced once the ConfigMap below turns the controller on.
+  # are enforced once the ConfigMap below turns the controller on. Keep
+  # DefaultAllow: it is Auto Mode's default, and AerolVM's own policies
+  # must keep sandboxes apart on it, with no cluster-wide deny to lean on.
   networkPolicy: DefaultAllow
   networkPolicyEventLogs: Disabled
   ephemeralStorage:
