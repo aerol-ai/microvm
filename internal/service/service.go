@@ -9100,6 +9100,29 @@ func NormalizeCreateFailover(req *models.CreateSandboxRequest) error {
 	return nil
 }
 
+// NormalizeOwnerCreate is what a cluster create's owner does to the request
+// before its local create and before it promotes the spec
+// (clustercreate.CreateOnSelectedNode), in this order: the image
+// distribution metadata, the failover policy, destroy_at made an age from
+// now (L6), the operator's and the private-range egress defaults, and bare
+// built-in profiles pinned to this node's version (CEO D11). One function,
+// so a test of what the Firecracker driver gets on the cluster path
+// (TestClusterNitroCreateMatchesParkedVM) runs the steps the owner runs.
+func (s *Service) NormalizeOwnerCreate(ctx context.Context, req *models.CreateSandboxRequest, now time.Time) error {
+	if err := s.NormalizeCreateImageDistribution(ctx, req); err != nil {
+		return err
+	}
+	if err := NormalizeCreateFailover(req); err != nil {
+		return err
+	}
+	if err := NormalizeCreateLifecycle(req, now); err != nil {
+		return err
+	}
+	s.NormalizeCreateEgressDefault(req)
+	NormalizeCreateEgressProfiles(req)
+	return nil
+}
+
 func sandboxContainerRef(sandbox *models.Sandbox) string {
 	if sandbox == nil {
 		return ""

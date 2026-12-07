@@ -204,6 +204,10 @@ type Driver struct {
 	// and while SB_FIRECRACKER_NITRO_PARKED_POOL is empty. Set once at boot
 	// (StartNitroParkedPool), before any create.
 	parked *nitroParkPool
+	// parkNetReady reports whether the node-wide rules every guest relies
+	// on (the egress deny floor, the node guard) are installed; the parked
+	// pool boots no VM until they are (SetNitroParkGate).
+	parkNetReady func() error
 }
 
 // TapPool is the interface Driver depends on for network allocation.
@@ -709,7 +713,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	}
 	if d.nitro() {
 		// A parked VM of this image and shape skips the boot (nitro_park.go).
-		if state, hit := d.claimParked(ctx, req, allocID, toolboxToken); hit {
+		if state, hit, err := d.claimParked(ctx, req, allocID, toolboxToken); err != nil {
+			return nil, err
+		} else if hit {
 			return state, nil
 		}
 		// Past the budget, parked VMs give way to this create.
