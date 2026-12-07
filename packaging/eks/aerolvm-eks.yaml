@@ -1130,11 +1130,13 @@ Resources:
                   # worker and says what is missing and how to fix it. The script reboots at
                   # most once, and does nothing on a machine that is already set up.
                   #
-                  # Keep this file ASCII. It goes in a MIME part, and cloud-init turns a part
-                  # into text and back before it writes it out to run: a byte outside ASCII
-                  # becomes one it cannot write, so the part is dropped and never runs (live
-                  # run m2e-1207a: a section sign in a comment did that, and the machine
-                  # joined with no pool and no reboot). integration-tests/safety checks it.
+                  # Keep this file ASCII. It goes in a MIME part, and cloud-init 22.2.2 (the
+                  # EKS AL2023 image's) cannot write a part's other characters back out as
+                  # they came. One from U+0080 to U+00FF drops the whole part, so it never
+                  # runs (live run m2e-1207a: a section sign in a comment did that, and the
+                  # machine joined with no pool and no reboot). One from U+0100 up is
+                  # written, but as escape text in its place. integration-tests/safety
+                  # checks it.
                   #
                   # The stack or Terraform writes the pool size in place of the marker below.
                   set -u

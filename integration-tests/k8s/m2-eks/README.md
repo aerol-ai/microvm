@@ -89,7 +89,8 @@ says why.
 
 | Item | Scenario | Tag |
 |---|---|---|
-| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter that went on from where it was but missed the pause. The counter is a process writing to `/dev/shm`, or to `/tmp` where the VM mounts no `/dev/shm` (both memory); with none running, `NOT-PROVEN` and why | must |
+| `kvm-devshm`, `nitro-devshm` | a VM's `/proc/mounts` has one `/dev/shm`: a tmpfs with `nosuid`, `nodev`, `noexec` and `size=65536k` (the 64 MiB a container gets); a write there reads back; and `/dev/mqueue` is mounted (#1661). Python's multiprocessing, Chromium and PostgreSQL need it. A VM that gives no answer is `NOT-PROVEN`; `evidence/devshm.txt` has every answer | must |
+| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter that went on from where it was but missed the pause. The counter is a process writing to `/dev/shm`, or to `/tmp` on an older guest that mounts no `/dev/shm` (both memory); with none running, `NOT-PROVEN` and why | must |
 | `kvm-snapshot` | a snapshot of a VM with a file; a new VM from it has the file | must |
 | `nitro-stop-start-disk` | both calls 2xx, `stopped` in between; the start boots again from the kept disk: the file is there, a new boot ID | must |
 | `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB | must |
@@ -127,6 +128,7 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 | `conf-attest-release` | its audit log: a verified attestation and a token released after it | must |
 | `conf-no-exec` | an exec into the sealed sandbox is refused with the sealed profile's own message (a 409 alone could be "not running") | must |
 | `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256, its boot ID and a marker it wrote on its new disk at first boot, to a presigned S3 link that is itself in the sealed env | must |
+| `conf-devshm` | the same `/dev/shm` and `/dev/mqueue` check in the sealed guest (#1664). No exec runs there, so the program sends what it finds with its first PUT | must |
 | `conf-stop-start`, `conf-stop-start-release` | a stop and a start: KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
 | `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again | must |
 | - | the host-tamper legs (another box, no box, an unknown agent, the open profile, the PCR20 hand-off) | later: each needs a sandboxd restart with other settings or a host file edit; all passed on EC2 (run #3) |
@@ -235,7 +237,10 @@ Exit codes: 0 no `FAIL`; 2 refused (a bad setting, the gate, guest files
 that are not the commit's, an old AWS CLI); 3 past the ceiling; 5 stopped by
 the stop; 6 something left, the leak check could not run, or a spend past
 the stop; 7 a check failed; any other code is a core step that failed (the
-run is torn down); 129, 130, 143 a hangup, Ctrl-C or TERM.
+run is torn down); 129, 130, 143 a hangup, Ctrl-C or TERM. A `NOT-PROVEN`
+line changes no exit code. But a `must` item that is not proven is not a
+go, so the run ends by naming them: an `INFO not-proven-must` line in
+`m2.txt`, and the same on screen.
 
 Settings (each is checked before anything runs):
 
@@ -257,15 +262,20 @@ Settings (each is checked before anything runs):
 
 - **The counter and `/dev/shm` (run m2e-1207a).** `kvm-pause-resume` and
   `kvm-move-memory` failed with the same boot ID before and after, but an
-  empty counter: it wrote to `/dev/shm`, and a Firecracker guest mounts
-  none (the KVM guest's init mounts `/proc`, `/sys`, `/dev`, `/tmp` and
-  `/dev/pts`; so does the Nitro guest's). The counter now goes to the first
-  of `/dev/shm` and `/tmp` that is a tmpfs, and says why when none starts.
+  empty counter: it wrote to `/dev/shm`, and the Firecracker guests of that
+  run mounted none. Since #1661 (KVM and Nitro direct) and #1664
+  (confidential), every Firecracker guest mounts `/dev/shm` and
+  `/dev/mqueue` as a container has them, and `kvm-devshm`, `nitro-devshm`
+  and `conf-devshm` check it. The counter goes to the first of `/dev/shm`
+  and `/tmp` that is a tmpfs, so it still runs on a guest from an older
+  template, which has only `/tmp`. It waits up to 10 s for its first
+  count, and says why when none starts.
 - **The Nitro machine's first boot (run m2e-1207a).** `nitro-node-setup`
   failed: the machine joined about 80 s after its NodePool, with no pool on
   its kernel line and no reboot. cloud-init dropped the user-data part:
-  `nitro-node.sh` had one character outside ASCII in a comment, and
-  cloud-init cannot write such a part out to run it. The script is fixed
+  `nitro-node.sh` had a section sign (U+00A7) in a comment, and
+  cloud-init 22.2.2 drops a part with a character from U+0080 to U+00FF
+  (one from U+0100 up is written, but as escape text). The script is fixed
   in #1663; `evidence/nitro-boot.txt` now shows how the boots went either
   way.
 

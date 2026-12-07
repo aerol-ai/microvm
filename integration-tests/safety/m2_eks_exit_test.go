@@ -20,9 +20,12 @@ import (
 // traps and the step loop) around stubs that log to $OUT/log. The step
 // list comes from the real cost.py. Each stubbed step logs "start <step>";
 // the one FAIL_STEP names fails as FAIL_HOW says: cmd (a command that
-// fails), return (return 1) or sleep (sleeps, for a signal). x (what runs
-// cluster.sh up) fails for FAIL_STEP=up FAIL_HOW=cmd. cost_check returns 4
-// after the step COST_STOP names; REFUSE=1 makes the estimate refuse.
+// fails), return (return 1), sleep (sleeps, for a signal), or notproven
+// (writes NOT-PROVEN lines for two must items, one of them twice, and a
+// should item; notproven-fail adds a FAIL). x (what runs cluster.sh up)
+// fails for FAIL_STEP=up FAIL_HOW=cmd. cost_check returns 4 after the step
+// COST_STOP names; REFUSE=1 makes the estimate refuse. PRE_RESULTS is an
+// older run's lines, in m2.txt before this run starts.
 func m2Harness(t *testing.T) string {
 	t.Helper()
 	src, err := os.ReadFile(k8sFile(t, "m2-eks", "m2-eks.sh"))
@@ -41,6 +44,7 @@ ns=aerolvm-system; workers=aerolvm-workers; release=aerolvm
 scope=all; needs_guest=0; nsystem=2; system_type=m7i.xlarge; kvm_type=m8i.xlarge; nitro_type=m7i.xlarge
 # on_exit's teardown runs this file again as m2-eks.sh does: <name> <step>.
 if [[ "${1:-}" == "$name" ]]; then shift; fi
+[[ -z "${PRE_RESULTS:-}" || -f "$sd/.pre" ]] || { printf '%s\n' "$PRE_RESULTS" >> "$sd/m2.txt"; : > "$sd/.pre"; }
 run_all=0
 case "${1:-}" in
   all) run_all=1; phases=kvm,nitro,confidential ;;
@@ -77,6 +81,12 @@ behave() {
       cmd) false; log "after-false $1" ;;
       return) return 1 ;;
       sleep) command sleep 20 ;;
+      notproven|notproven-fail)
+        result NOT-PROVEN kvm-pause-resume "no counter ran"
+        result NOT-PROVEN kvm-egress-imds "the control did not reach out"
+        result NOT-PROVEN nitro-cap "no refusal"
+        result NOT-PROVEN kvm-pause-resume "again"
+        [[ "$FAIL_HOW" != notproven-fail ]] || result FAIL kvm-snapshot "no image" ;;
     esac
   fi
   log "end $1"
@@ -212,6 +222,64 @@ func TestM2FailedCheckRunsToTheEnd(t *testing.T) {
 	}
 	if n := strings.Count(log, "down-done"); n != 1 {
 		t.Errorf("down ran %d times, want once:\n%s", n, log)
+	}
+}
+
+// NOT-PROVEN lines change no exit code (0 is no FAIL, 7 a FAIL), but the
+// end names this run's must items among them, once each, in m2.txt and on
+// screen: not a should item (nitro-cap), and not an older run's line.
+func TestM2NotProvenMustItemsAreNamed(t *testing.T) {
+	for _, tc := range []struct {
+		how  string
+		code int
+	}{
+		{"notproven", 0},
+		{"notproven-fail", 7},
+	} {
+		t.Run(tc.how, func(t *testing.T) {
+			r := startM2(t, []string{"kvm"}, "FAIL_STEP=kvm-features", "FAIL_HOW="+tc.how, "PRE_RESULTS=NOT-PROVEN kvm-zones an older run")
+			if code := r.end(t); code != tc.code {
+				t.Errorf("exit %d, want %d:\n%s", code, tc.code, r.log(t))
+			}
+			want := "2 must item(s) NOT-PROVEN: kvm-pause-resume kvm-egress-imds"
+			results, _ := os.ReadFile(filepath.Join(r.dir, "m2.txt"))
+			if !strings.Contains(string(results), "INFO not-proven-must "+want+"\n") {
+				t.Errorf("m2.txt lacks %q:\n%s", want, results)
+			}
+			if log := r.log(t); !strings.Contains(log, "say "+want+". That changes no exit code") {
+				t.Errorf("the end does not name them:\n%s", log)
+			}
+		})
+	}
+	// A run with none says nothing about them.
+	r := startM2(t, []string{"kvm"})
+	if code := r.end(t); code != 0 {
+		t.Errorf("exit %d, want 0", code)
+	}
+	if strings.Contains(r.log(t), "not-proven-must") {
+		t.Errorf("a run with no NOT-PROVEN line named some:\n%s", r.log(t))
+	}
+}
+
+// must_items reads the matrix's tags: a row tagged must, or "must (...)" or
+// "must, info", gives each item it names (some are patterns); should rows
+// and the settings and cost tables give none.
+func TestM2MustItemsComeFromTheMatrix(t *testing.T) {
+	out, code := m2eFuncs(t, "HERE="+shellQuote(k8sFile(t, "m2-eks")), []string{"must_items"}, `must_items | tr '\n' ' '`)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	items := " " + out + " "
+	for _, w := range []string{"kvm-node-setup", "nitro-node-setup", "*-zones", "*-egress-imds", "kvm-pause-resume", "kvm-move-memory",
+		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-recreate", "leak-check-kms", "cost"} {
+		if !strings.Contains(items, " "+w+" ") {
+			t.Errorf("must_items lacks %s: %s", w, out)
+		}
+	}
+	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "nitro-n1-parked", "kvm", "all", "M2E_SCOPE", "must"} {
+		if strings.Contains(items, " "+w+" ") {
+			t.Errorf("must_items has %s: %s", w, out)
+		}
 	}
 }
 

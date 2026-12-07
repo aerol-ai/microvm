@@ -50,7 +50,8 @@
 # estimate passed M2E_CEILING; 5 stopped (the cost limit, or a core step),
 # torn down; 6 down found something of the run left, could not check, or a
 # spend past the limit; 7 a check FAILed; 129, 130, 143 a hangup, Ctrl-C or
-# TERM. A run with both 6 and 7 exits 6.
+# TERM. A run with both 6 and 7 exits 6. NOT-PROVEN lines change no code;
+# the end names the must items among them (INFO not-proven-must).
 #
 # Cost guards (as the M4 kit's): up refuses when cost.py's worst case
 # passes M2E_CEILING. After every step the spend so far and its projection
@@ -521,6 +522,24 @@ nitro_boot_evidence() {
     } | ev_add "$out"
   else echo "== EC2 console output: no instance ID in the node's providerID (${pid:-none})" | ev_add "$out"; fi
 }
+# nitro_console_by_tag: no Nitro machine became Ready, so no node names
+# one. The instances Karpenter made for the run's Nitro pool, found by
+# their tags (aerol:run, and karpenter.sh/nodepool m2e-nitro), and the EC2
+# console output of up to three of them, into evidence/nitro-boot.txt,
+# masked: a machine that never joined still shows how its boots went.
+nitro_console_by_tag() {
+  local out="$sd/evidence/nitro-boot.txt" list id
+  [[ "$dry" == 1 ]] && return 0
+  list="$(aws ec2 describe-instances --region "$REGION" \
+    --filters "Name=tag:aerol:run,Values=$name" "Name=tag:karpenter.sh/nodepool,Values=m2e-nitro" \
+    --query 'Reservations[].Instances[].[InstanceId,State.Name,LaunchTime]' --output text 2>&1 || true)"
+  { echo "== no Nitro machine Ready in 15 minutes; the run's Nitro instances, by tag"; echo "${list:-none}"; } | ev "$out"
+  for id in $(grep -oE 'i-[0-9a-f]{8,17}' <<<"$list" | sort -u | head -n 3); do
+    { echo "== EC2 console output, $id"
+      aws ec2 get-console-output --region "$REGION" --instance-id "$id" --latest --query Output --output text 2>&1 | tail -n 300 || true
+    } | ev_add "$out"
+  done
+}
 # nitro_boot_why: the lines of evidence/nitro-boot.txt that say why a Nitro
 # machine has no pool, for the FAIL line: the setup script's own lines and
 # cloud-init's handler errors.
@@ -585,7 +604,14 @@ YAML
   local up=0
   wait_until 900 "a machine of the $label pool Ready, tagged aerol:run=$name" pool_machine_ready "$label" && up=1
   k -n default delete pod "m2e-first-$p" --ignore-not-found --wait=false >/dev/null || true
-  if [[ "$up" != 1 ]]; then say "$p-nodes: no machine of the $label pool came up tagged with the run in 15 minutes"; return 1; fi
+  if [[ "$up" != 1 ]]; then
+    say "$p-nodes: no machine of the $label pool came up tagged with the run in 15 minutes"
+    if [[ "$p" == nitro ]]; then
+      nitro_console_by_tag
+      result FAIL nitro-node-setup "no machine Ready in 15 minutes (evidence/nitro-boot.txt has the console of each one Karpenter made); why: $(nitro_boot_why)"
+    fi
+    return 1
+  fi
   local m
   m="dry-machine-1"
   [[ "$dry" == 1 ]] || m="$(kr get nodes -l "aerolvm.io/pool=$label" -o jsonpath='{.items[0].metadata.name}')"
@@ -872,12 +898,14 @@ step_nitro_n1() {
 step_kvm_features() {
   gate
   f_runtimes kvm firecracker true true memory snapshot
+  f_devshm kvm firecracker
   f_kvm_snapshot
   f_stop_start kvm firecracker kept
 }
 step_nitro_features() {
   gate
   f_runtimes nitro firecracker-nitro false false none parked false
+  f_devshm nitro firecracker-nitro
   f_nitro_refusals
   f_stop_start nitro firecracker-nitro lost
 }
@@ -972,6 +1000,35 @@ cost_check() {
 stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit 5; }
 
 # --- running steps -------------------------------------------------------------------
+# must_items: the items README.md's matrix tags must (its rows whose tag
+# starts with "must"), one per line; some are patterns (*-zones).
+must_items() {
+  local row tag cell
+  [[ -f "$HERE/README.md" ]] || return 0
+  while IFS= read -r row; do
+    [[ "$row" == '| `'* ]] || continue
+    tag="${row%|}"; tag="${tag%"${tag##*[! ]}"}"; tag="${tag##*|}"; tag="${tag# }"
+    [[ "$tag" == must* ]] || continue
+    cell="${row#| }"; cell="${cell%%|*}"
+    grep -oE '`[^`]+`' <<<"$cell" | tr -d '`' || true
+  done < "$HERE/README.md"
+}
+# not_proven_must: this run's NOT-PROVEN lines whose item is a must item,
+# as " <item> <item> ...", each once.
+not_proven_must() {
+  local pats item p out=""
+  pats="$(must_items)"
+  while read -r _ item _; do
+    while IFS= read -r p; do
+      # shellcheck disable=SC2053 # a matrix item can be a pattern
+      if [[ -n "$p" && "$item" == $p ]]; then
+        [[ " $out " == *" $item "* ]] || out+=" $item"
+        break
+      fi
+    done <<<"$pats"
+  done < <(tail -n "+$((results_from + 1))" "$sd/m2.txt" 2>/dev/null | grep '^NOT-PROVEN ' || true)
+  echo "$out"
+}
 is_check() {
   case "$1" in
     kvm-verify|kvm-n1|kvm-features|kvm-cluster|nitro-verify|nitro-n1|nitro-features|nitro-cluster|conf-verify|conf-proof|final) return 0 ;;
@@ -1114,6 +1171,15 @@ for s in "${steps[@]}"; do
     record_ids || true
   fi
 done
+# A NOT-PROVEN line fails nothing, so the exit codes stay as documented (0
+# is no FAIL; the owner's run notes and the exit tests read them). But a
+# must item that is not proven is not a go: the end names them, in m2.txt
+# too.
+np="$(not_proven_must)"
+if [[ -n "$np" ]]; then
+  result INFO not-proven-must "$(wc -w <<<"$np" | tr -d ' ') must item(s) NOT-PROVEN:$np"
+  say "$(wc -w <<<"$np" | tr -d ' ') must item(s) NOT-PROVEN:$np. That changes no exit code, but it is not a go: each line in $sd/m2.txt says why"
+fi
 [[ "$down_failed" == 0 ]] || { say "the run is down, but down found a problem (FAIL lines in $sd/m2.txt)"; exit 6; }
 fails="$(tail -n "+$((results_from + 1))" "$sd/m2.txt" 2>/dev/null | grep -c '^FAIL ' || true)"
 if [[ "${fails:-0}" != 0 ]]; then
