@@ -947,10 +947,98 @@ nitro_parked_bar() {
       echo "$i fc_parked=$(grep -oE 'fc_parked;dur=[0-9.]+' <<<"$line" | cut -d= -f2) fc_egress=$(grep -oE 'fc_egress;dur=[0-9.]+' <<<"$line" | cut -d= -f2)"
     done | ev "$dir/parked-stages.txt"
   claim="$(stage_p50 fc_parked "$dir/parked-stages.txt")"; egress="$(stage_p50 fc_egress "$dir/parked-stages.txt")"
-  local detail="$hits of $n warm creates from the parked pool (want at least $need); hit p50 ${hp50:-none} ms, miss p50 ${mp50:-none} ms; on the hits, fc_parked p50 ${claim:-none} ms, fc_egress p50 ${egress:-none} ms"
+  local detail="$hits of $n warm creates from the parked pool (want at least $need); hit p50 ${hp50:-none} ms, miss p50 ${mp50:-none} ms; on the hits, fc_parked p50 ${claim:-none} ms, fc_egress p50 ${egress:-none} ms" why
+  why="$(parked_pool_evidence "$dir")"
   if [[ "${hits:-0}" -ge "$need" ]]; then result PASS nitro-n1-parked "$detail"
-  elif [[ "${hits:-0}" == 0 ]]; then result FAIL nitro-n1-parked "no warm create came from the parked pool: $detail"
-  else result FAIL nitro-n1-parked "$detail"; fi
+  elif [[ "${hits:-0}" == 0 ]]; then result FAIL nitro-n1-parked "no warm create came from the parked pool: $detail; why: $why"
+  else result FAIL nitro-n1-parked "$detail; why: $why"; fi
+}
+# parked_pool_evidence <dir>: for each worker (in the nitro phase every
+# worker is a Nitro worker), its aerolvm_nitro_pool_* counters and its
+# parked-pool log lines (sandboxd's, in the agent and runtime containers'
+# logs), masked, into <dir>/parked-pool-<worker>.txt; how often each event
+# of the pool happened, counted from those lines, into
+# <dir>/parked-pool-counts.txt. It prints a short reason for a FAIL line:
+# what the logs name, or that they name nothing. The counts come from the
+# log lines because each counter goes up with one of them
+# (internal/runtime/firecracker/nitro_park.go) and the logs say which
+# create and why; the counters are there to check them, and a counter read
+# can fail. Run always: cheap, and a must check that fails with no reason
+# costs a paid run. A step that exits 0 runs no diag, and down then takes
+# the workers' logs with it.
+parked_pool_evidence() {
+  local dir="$1" p all="$1/parked-pool-all.txt" skips why=""
+  : > "$all"
+  for p in $(worker_pods); do
+    {
+      echo "== $p: aerolvm_nitro_pool_* on its /v1/metrics"
+      nitro_pool_counters "$p"
+      echo "== $p: parked-pool log lines (agent and runtime containers)"
+      { kr -n "$workers" logs "$p" -c agent 2>&1; kr -n "$workers" logs "$p" -c runtime 2>&1; } |
+        grep -E 'parked pool|parked VM|parked boot' || true
+    } | ev "$dir/parked-pool-$p.txt"
+    grep -v -e '^== ' -e '^aerolvm_nitro_pool_' "$dir/parked-pool-$p.txt" >> "$all" 2>/dev/null || true
+  done
+  skips="$(grep -F 'parked pool skipped' "$all" | grep -oE 'reason["]?[=:]["]?[A-Za-z_-]+' | sed -E 's/.*[=:]"?//' | sort | uniq -c | awk '{printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1}' || true)"
+  {
+    echo "hits (served by a parked VM): $(grep -cF 'served by a parked VM' "$all")"
+    echo "misses (none ready): $(grep -cF 'parked pool miss: none ready' "$all")"
+    echo "skipped by reason: ${skips:-none}"
+    echo "claims failed: $(grep -cF 'parked VM claim failed' "$all")"
+    echo "boots failed: $(grep -cF 'a parked boot failed' "$all")"
+    echo "waiting for the egress floor and node guard: $(grep -cF "waiting for the node's egress floor and node guard" "$all")"
+    echo "filling (floor and guard in): $(grep -cF "the node's egress floor and node guard are in" "$all")"
+    echo "refill stopped at the Nitro limits: $(grep -cF 'refill stopped at the node' "$all")"
+    echo "ended or cancelled for a create: $(grep -cE 'ended to make room|cancelled to make room' "$all")"
+  } | ev "$dir/parked-pool-counts.txt"
+  if grep -qF "waiting for the node's egress floor and node guard" "$all" && ! grep -qF "the node's egress floor and node guard are in" "$all"; then
+    why+="gated: waiting for the egress floor and node guard; "
+  fi
+  [[ -z "$skips" ]] || why+="skipped: $skips; "
+  grep -qF 'parked VM claim failed' "$all" && why+="claims failed: $(grep -cF 'parked VM claim failed' "$all"); "
+  grep -qF 'a parked boot failed' "$all" && why+="boots failed: $(grep -cF 'a parked boot failed' "$all"); "
+  grep -qF 'refill stopped at the node' "$all" && why+="refill stopped at the Nitro limits; "
+  grep -qF 'parked pool miss: none ready' "$all" && why+="none ready: $(grep -cF 'parked pool miss: none ready' "$all"); "
+  echo "${why:-no parked-pool log line names a reason}" | sed 's/; $//' | masked | cut -c1-300
+}
+# nitro_pool_counters <worker pod>: the worker's aerolvm_nitro_pool_*
+# series, from its /v1/metrics with the admin token (its header file:
+# never on a command line). Through a port-forward: the chart's network
+# policy lets only the servers, the gateways and Prometheus reach a
+# worker's API port, and the worker's image has no curl; a forward enters
+# the pod through its kubelet, on the port after the gateway forward's
+# (M2E_GW_PORT + 1). A port that answers before the forward starts is
+# someone else's, and is not read. The forward is kubectl
+# itself ($! is its pid, as in gw_keeper_start), ended once the read is
+# done. Not under bounded: ending bounded's perl leaves its kubectl
+# running. A watchdog ends the forward after 45 s instead (forward_secs,
+# for the tests), for a run stopped here (a background job ignores
+# Ctrl-C, and an exit leaves it running); it ends itself once the forward
+# is gone. With no answer it says so, and the log lines still count the
+# events.
+nitro_pool_counters() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: no counters read from $1"; return 0; }
+  local p="$1" port="$(( gw_lport + 1 ))" pf wd body up="" _
+  if curl -s -o /dev/null -m 2 "http://127.0.0.1:$port/health"; then
+    echo "127.0.0.1:$port answered before the forward to $p began: not read"; return 0
+  fi
+  command kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" port-forward "pod/$p" "$port:21212" >/dev/null 2>&1 &
+  pf=$!
+  # shellcheck disable=SC2016 # perl's own variables
+  perl -e 'my ($pid, $secs) = @ARGV; for (1 .. $secs * 10) { exit 0 unless kill 0, $pid; select(undef, undef, undef, 0.1) } kill "TERM", $pid' "$pf" "${forward_secs:-45}" >/dev/null 2>&1 &
+  wd=$!
+  for _ in $(seq 1 15); do
+    kill -0 "$pf" 2>/dev/null || break
+    curl -s -o /dev/null -m 2 "http://127.0.0.1:$port/health" && { up=1; break; }
+    sleep 1
+  done
+  if [[ -n "$up" ]]; then
+    body="$(curl -sS -m 20 -w '\nHTTP %{http_code}' -H "@$(auth_header)" "http://127.0.0.1:$port/v1/metrics" 2>&1 || true)"
+    grep -E '^aerolvm_nitro_pool_' <<<"$body" || echo "no aerolvm_nitro_pool_ series on $p's /v1/metrics ($(tail -n 1 <<<"$body"))"
+  else echo "no answer from $p's API through a port-forward on 127.0.0.1:$port"; fi
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  wait "$wd" 2>/dev/null || true
 }
 # stage_p50 <stage> <stages file>: the median of the stage's durations, in
 # ms, or nothing.

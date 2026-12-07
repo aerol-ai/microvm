@@ -82,7 +82,7 @@ says why.
 | `kvm-n1-spa` | SP-A's bench from a pod (`../m2/spa-pod.sh`): cold, template, warm pool, pause/resume. Its verdicts: warm create p50 under 100 ms, every pause/resume cycle intact | must (fewer cycles with scope must) |
 | `kvm-n1` | cold, burst of 10 and exec round trips (`vm-bench.sh`), p50/p90/p99 by `../m4/n1-stats.py` | must |
 | `nitro-n1`, `nitro-n1-cold-bar` | cold, burst, exec; cold p50 under 2 s (SP-B's bar), with no cold create failed (a p50 is of the creates that worked) | must |
-| `nitro-n1-parked` | the bench's warm creates (the parked pool's image and shape, one every 5 s or so) come from the pool: at least the warm count less 2 (18 of 20), since the pool holds 2 VMs and refills one after each claim, so a refill has 10 s or more before the pool runs dry and every create should hit; none is a `FAIL`. The detail gives the hit and miss p50s apart, and, for the hits, the p50 of the claim (`fc_parked`) and of the claim-time egress install (`fc_egress`); `evidence/nitro-n1/parked-stages.txt` has each hit's | must |
+| `nitro-n1-parked` | the bench's warm creates (the parked pool's image and shape, one every 5 s or so) come from the pool: at least the warm count less 2 (18 of 20), since the pool holds 2 VMs and refills one after each claim, so a refill has 10 s or more before the pool runs dry and every create should hit; none is a `FAIL`. The detail gives the hit and miss p50s apart, and, for the hits, the p50 of the claim (`fc_parked`) and of the claim-time egress install (`fc_egress`); `evidence/nitro-n1/parked-stages.txt` has each hit's two stages. Each worker's `aerolvm_nitro_pool_*` counters and parked-pool log lines go to `evidence/nitro-n1/parked-pool-<worker>.txt`, and the pool's events, counted from those lines, to `parked-pool-counts.txt`. A `FAIL` line ends with `why:` and what the lines name, such as `gated: waiting for the egress floor and node guard` or `skipped: egress x20` | must |
 | - | confidential cold create time | should: in `conf-proof`'s evidence (creates.log), not graded |
 
 ### Features
@@ -111,7 +111,7 @@ Each runs for both VM runtimes (`kvm-*` and `nitro-*`), except where a row says 
 | `nitro-drain-no-policy` | the same drain on Nitro, with a VM that has no failover policy (Nitro refuses recreate VMs): the product does not move it (decommission tells its owner and stops it at the deadline), so its placement still names the drained worker, or, once the operator deletes the node, is orphaned from it (no owner, `orphaned`, `orphaned_owner_node_id` the drained worker). Moved elsewhere is a `FAIL`; a placement that cannot be read is `NOT-PROVEN`; its status is written down | must |
 | `*-egress`, `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing. `*-egress` is the check as a whole: no two Serving workers (`FAIL`), or a control that reached nothing (`NOT-PROVEN`) | must |
 | `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
-| `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process, and on Nitro none of its parked VMs (claimed or not). The two VMs are 768 MiB, a shape no pool holds, so their processes carry their sandbox IDs; the parked VMs are found by the `nitropark-` IDs the machine ran before the delete | should |
+| `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process, and on Nitro none of its parked VMs (claimed or not). The two VMs are 768 MiB, a shape no pool holds, so their processes carry their sandbox IDs; the parked VMs are found by the `nitropark-` IDs the machine ran before the delete, read twice (after the creates and just before the delete, so a refill between them counts too) and written to the evidence file. On Nitro, a read that did not run, or two reads that found none (the pool holds 2), make it `NOT-PROVEN` unless something else was left. KVM has no parked pool and reads none | should |
 | `*-lease`, `*-lease-fence`, `*-lease-cleanup`, `*-lease-agent` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. `*-lease` is the check as a whole (no worker or no sandbox: `FAIL`; skipped with scope must); `*-lease-agent` is `INFO`: the worker's containers while its sandboxd was stopped. KVM only: on Nitro, `nitro-lease` is `INFO` and nothing more, since the lease fences only recreate VMs and Nitro refuses those (`nitro-recreate-refused`) | should |
 | - | a cut-off worker by network policy (M4's ClusterNetworkPolicy cut) | later: that cut is an Auto Mode feature in M4's proof; this run stops the agent instead |
 
@@ -321,9 +321,11 @@ Settings (each is checked before anything runs):
   the private-range deny list (`worker.blockPrivateByDefault`) included:
   the claim puts the rules on the VM's address before the env (run
   m2e-1207b skipped all 20 as `egress` before that fix). A block-all or
-  hostname policy still boots cold. If `nitro-n1-parked` fails, the
-  worker's `aerolvm_nitro_pool_skips_total` counter and its
-  `parked pool skipped` log lines say why.
+  hostname policy still boots cold. If `nitro-n1-parked` fails, its line
+  ends with `why:` and what the workers' parked-pool log lines name (a
+  skip and its reason, for one), and
+  `evidence/nitro-n1/parked-pool-<worker>.txt` holds each worker's
+  `aerolvm_nitro_pool_*` counters and those lines.
 - The sealed env carries a presigned link (about 1.5 KB). If a box that
   size is refused, `conf-sealed-env` fails with the server's message.
 - The preflight and verify lines are read by pattern; a changed wording

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The M2-on-EKS kit's exit path (k8s/m2-eks/m2-eks.sh), run for real
@@ -533,14 +534,18 @@ say() { echo "SAY $*"; }`
 
 // A Ctrl-C (SIGINT to the whole group) during a core step and during a
 // check tears a phase run down; a second Ctrl-C and a TERM while down runs
-// do not stop it (it runs in a session of its own).
+// do not stop it (it runs in a session of its own). The teardown starts in
+// a new bash that reads the whole kit again, after the exit handler's
+// credential refresh and evidence mask: about 2 s alone, and past
+// waitLog's 20 s once under the whole safety suite with bash 3.2 (review
+// of #1670), so down-start has 60 s.
 func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 	for _, step := range []string{"nitro-nodes", "kvm-cluster"} {
 		t.Run(step, func(t *testing.T) {
 			r := startM2(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")
 			r.waitLog(t, "start "+step)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
-			r.waitLog(t, "down-start")
+			waitLogWithin(t, r, "down-start", time.Minute)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
 			if code := r.end(t); code != 130 {
@@ -554,5 +559,17 @@ func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 				t.Errorf("the step went on after the Ctrl-C:\n%s", log)
 			}
 		})
+	}
+}
+
+// waitLogWithin is m1Run.waitLog with a deadline of its own.
+func waitLogWithin(t *testing.T, r m1Run, line string, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !strings.Contains(r.log(t), line) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q in the log after %s:\n%s\n%s", line, d, r.log(t), readLog(t, filepath.Join(r.dir, "out")))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1803,9 +1804,13 @@ result INFO creates "[$(cat "$sd/creates" 2>/dev/null)]"`)
 // (nitropark-<hex>; #1668), so the lost-worker check cannot find it by its
 // sandbox ID. Its two VMs are now cold_vm's 768 MiB (a shape no pool holds,
 // so their processes carry their IDs), and the old worker's parked VMs are
-// found by the nitropark IDs the machine ran before the delete. The node
-// check runs for real here, against fake /proc trees before and after the
-// delete; a new worker's parked VM (a new ID) does not count.
+// found by the nitropark IDs the machine ran before the delete, read twice:
+// after the creates and again just before the delete, so a refill between
+// the two counts too. The IDs go into the evidence file. A read that did not
+// run, or two that found none (the pool holds 2), is NOT-PROVEN unless
+// something else was left; KVM reads none. The node check runs for real
+// here, against fake /proc trees before and after the delete; a new
+// worker's parked VM (a new ID) does not count.
 func TestM2EKSLostWorkerFindsParkedVMs(t *testing.T) {
 	procs := func(t *testing.T, root string, cmdlines map[string]string) {
 		t.Helper()
@@ -1824,47 +1829,101 @@ func TestM2EKSLostWorkerFindsParkedVMs(t *testing.T) {
 			mustWrite(t, filepath.Join(root, "proc", pid, "cgroup"), "0::/kubepods/other\n")
 		}
 	}
+	vms := map[string]string{"101": "firecracker --id sb-one", "102": "firecracker --id sb-two"}
 	before := map[string]string{
-		"101": "firecracker --id sb-one", "102": "firecracker --id sb-two",
+		"101": vms["101"], "102": vms["102"],
 		"201": "firecracker --id nitropark-aaa111", "202": "firecracker --id nitropark-bbb222",
 	}
+	newWorker := map[string]string{"301": "firecracker --id nitropark-ccc333"}
+	const (
+		ids    = "nitropark-aaa111 nitropark-bbb222"
+		passed = "PASS nitro-lost-worker worker w1 force-deleted with 2 VMs running left nothing on its machine (LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0"
+		unsure = "NOT-PROVEN nitro-lost-worker worker w1 force-deleted with 2 VMs running left no mount, pod folder, cgroup, process or VM, but its parked VMs are not proven gone: "
+	)
 	for _, tc := range []struct {
-		name  string
-		after map[string]string
-		want  string
+		name          string
+		phase, rt     string
+		before, after map[string]string
+		vars          string // REFILL=1: a parked VM boots at the annotate; FAILREAD=<n>: parked-ID read n does not run
+		want          string
+		ev            []string // lines the evidence file must hold
 	}{
-		{"clean, a new worker's parked VM", map[string]string{"301": "firecracker --id nitropark-ccc333"},
-			"PASS nitro-lost-worker worker w1 force-deleted with 2 VMs running left nothing on its machine (LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0"},
-		{"a claimed parked VM left", map[string]string{"202": "firecracker --id nitropark-bbb222", "301": "firecracker --id nitropark-ccc333"},
-			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=1"},
-		{"a VM left", map[string]string{"101": "firecracker --id sb-one"},
-			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=1 parked=0"},
+		{"clean, a new worker's parked VM", "nitro", "firecracker-nitro", before, newWorker, "", passed,
+			[]string{"parked IDs read after the creates: " + ids, "parked IDs read just before the delete: " + ids}},
+		{"a claimed parked VM left", "nitro", "firecracker-nitro", before,
+			map[string]string{"202": "firecracker --id nitropark-bbb222", "301": "firecracker --id nitropark-ccc333"}, "",
+			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=1", nil},
+		{"a VM left", "nitro", "firecracker-nitro", before, map[string]string{"101": "firecracker --id sb-one"}, "",
+			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=1 parked=0", nil},
+		// The refill window: a VM the first read missed is still the old
+		// worker's, and the second read finds it.
+		{"a refill between the reads, left", "nitro", "firecracker-nitro", before,
+			map[string]string{"203": "firecracker --id nitropark-ddd444", "301": "firecracker --id nitropark-ccc333"}, "REFILL=1\n",
+			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=1",
+			[]string{"parked IDs read after the creates: " + ids, "parked IDs read just before the delete: " + ids + " nitropark-ddd444"}},
+		{"the first read did not run", "nitro", "firecracker-nitro", before, newWorker, "FAILREAD=1\n",
+			unsure + "the parked-ID read after the creates did not run (LOST", []string{"parked IDs read after the creates: none"}},
+		{"the second read did not run", "nitro", "firecracker-nitro", before, newWorker, "FAILREAD=2\n",
+			unsure + "the parked-ID read just before the delete did not run (LOST", []string{"parked IDs read just before the delete: none"}},
+		{"no parked VM in either read", "nitro", "firecracker-nitro", vms, newWorker, "",
+			unsure + "no parked VM on the machine in either read (the pool holds 2) (LOST", nil},
+		{"a read did not run and a VM left", "nitro", "firecracker-nitro", before, map[string]string{"102": "firecracker --id sb-two"}, "FAILREAD=1\n",
+			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=1 parked=0", nil},
+		// KVM has no parked pool: no parked read, and no VM of a
+		// nitropark ID counts.
+		{"KVM", "kvm", "firecracker", vms, newWorker, "",
+			"PASS kvm-lost-worker worker w1 force-deleted with 2 VMs running left nothing on its machine (LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := t.TempDir()
-			procs(t, filepath.Join(r, "before"), before)
+			procs(t, filepath.Join(r, "before"), tc.before)
 			procs(t, filepath.Join(r, "after"), tc.after)
-			body := "R=" + shellQuote(r) + `
+			body := "R=" + shellQuote(r) + "\n" + tc.vars + `
 first_worker() { echo w1; }; machine_of() { echo m1; }; uid_of() { echo 1111-2222; }; worker_pods() { echo w1; }
 api_cordon() { :; }; api_uncordon() { :; }; wait_until() { return 0; }; new_on() { return 0; }
 create() { echo "$1" >> "$sd/creates"; local n; n="$(wc -l < "$sd/creates" | tr -d ' ')"; [[ "$n" == 1 ]] && echo sb-one || echo sb-two; }
 api() { echo 200; echo '{}'; }
-k() { [[ "$*" == *" delete pod w1 "* ]] && : > "$sd/deleted"; return 0; }
+k() {
+  [[ "$*" == *" delete pod w1 "* ]] && : > "$sd/deleted"
+  if [[ "$*" == *" annotate pod w1 "* && -n "${REFILL:-}" ]]; then
+    mkdir -p "$R/before/proc/203"; printf 'firecracker\0--id\0nitropark-ddd444\0' > "$R/before/proc/203/cmdline"; echo 0::/kubepods/other > "$R/before/proc/203/cgroup"
+  fi
+  return 0
+}
 kr() { :; }
 node_sh() {
-  local c="$2" P="$R/before"
+  local c="$2" P="$R/before" n
+  printf '%s\n' "$c" >> "$sd/node-sh-calls"
+  if [[ "$c" == *PARKED-READ-DONE* ]]; then
+    echo x >> "$sd/parked-reads"; n="$(wc -l < "$sd/parked-reads" | tr -d ' ')"
+    [[ "${FAILREAD:-}" == "$n" ]] && { echo "(the debug pod did not finish)"; return 0; }
+  fi
   [[ -f "$sd/deleted" ]] && P="$R/after"
   c="${c//\/proc\//$P/proc/}"; c="${c//\/var\/lib\/kubelet\/pods/$P/pods}"; c="${c//\/sys\/fs\/cgroup/$P/cg}"
   sh -c "$c"
 }
-c_lost_worker nitro firecracker-nitro
-result INFO creates "$(tr '\n' '|' < "$sd/creates")"`
+c_lost_worker ` + tc.phase + " " + tc.rt + `
+result INFO creates "$(tr '\n' '|' < "$sd/creates")"
+result INFO reads "$(cat "$sd/parked-reads" 2>/dev/null | wc -l | tr -d ' ')"
+result INFO ev "$(tr '\n' '|' < "$sd/evidence/` + tc.phase + `-lost-worker.txt")"`
 			got, out := m2eProof(t, body)
 			if !strings.Contains(got, tc.want) {
 				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
 			}
 			if strings.Count(got, `"memory_mb":768}`) != 2 {
 				t.Errorf("the two VMs are not the cold shape (768 MiB): %q", got)
+			}
+			for _, w := range tc.ev {
+				if !strings.Contains(got, w+"|") {
+					t.Errorf("the evidence file lacks %q: %q", w, got)
+				}
+			}
+			if tc.phase == "kvm" {
+				if !strings.Contains(got, "INFO reads 0\n") || strings.Contains(got, "parked IDs") {
+					t.Errorf("KVM read parked IDs: %q", got)
+				}
+			} else if !strings.Contains(got, "INFO reads 2\n") {
+				t.Errorf("Nitro did not read the parked IDs twice: %q", got)
 			}
 		})
 	}
@@ -1895,6 +1954,8 @@ func TestM2EKSNitroParkedBar(t *testing.T) {
 		}
 		return log.String(), stats
 	}
+	// The pool's evidence: one worker, whose logs name nothing.
+	parkedStubs := "\nworkers=w; worker_pods() { echo w1; }; kr() { :; }; nitro_pool_counters() { echo 'aerolvm_nitro_pool_hits_total 20'; }"
 	for _, tc := range []struct {
 		name         string
 		hits, misses int
@@ -1910,10 +1971,20 @@ func TestM2EKSNitroParkedBar(t *testing.T) {
 			log, stats := bench(tc.hits, tc.misses)
 			mustWrite(t, filepath.Join(dir, "bench.log"), log)
 			mustWrite(t, filepath.Join(dir, "bench-stats.txt"), stats)
-			pre := `result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }`
-			out, code := m2eFuncs(t, pre, []string{"stage_p50", "nitro_parked_bar"}, "nitro_parked_bar "+shellQuote(dir)+" 20")
+			pre := `result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }` + parkedStubs
+			out, code := m2eFuncs(t, pre, []string{"stage_p50", "nitro_parked_bar", "parked_pool_evidence"}, "nitro_parked_bar "+shellQuote(dir)+" 20")
 			if code != 0 || !strings.Contains(out, tc.want) {
 				t.Errorf("exit %d, %q, want %q", code, out, tc.want)
+			}
+			// A FAIL says why, here that no log line names a reason; the
+			// pool's evidence is written either way.
+			if strings.Contains(tc.want, "FAIL") != strings.Contains(out, "; why: no parked-pool log line names a reason\n") {
+				t.Errorf("the why part is wrong for %s: %q", tc.name, out)
+			}
+			for _, f := range []string{"parked-pool-w1.txt", "parked-pool-counts.txt"} {
+				if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+					t.Errorf("no %s: %v", f, err)
+				}
 			}
 			stages, _ := os.ReadFile(filepath.Join(dir, "parked-stages.txt"))
 			if got := strings.Count(string(stages), "fc_parked="); got != tc.hits {
@@ -1928,10 +1999,238 @@ func TestM2EKSNitroParkedBar(t *testing.T) {
 gate() { :; }; bench_up() { :; }
 bench() { [[ "$1" == warm ]] && printf '%s' "$LOG" >> "$3"; return 0; }
 n1_stats() { printf '%s' "$STATS" > "${2%.log}-stats.txt"; }
-result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }`
-	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "stage_p50", "nitro_parked_bar", "step_nitro_n1"}, "step_nitro_n1"); code != 0 ||
+result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }` + parkedStubs
+	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "stage_p50", "nitro_parked_bar", "parked_pool_evidence", "step_nitro_n1"}, "step_nitro_n1"); code != 0 ||
 		!strings.Contains(out, "RESULT PASS nitro-n1-cold-bar") || !strings.Contains(out, "RESULT PASS nitro-n1-parked 20 of 20") {
 		t.Errorf("step_nitro_n1: exit %d:\n%s", code, out)
+	}
+}
+
+// A failing nitro-n1-parked says why (review of #1670): each worker's
+// aerolvm_nitro_pool_* counters and parked-pool log lines go to
+// evidence/nitro-n1/parked-pool-<worker>.txt, masked; the pool's events,
+// counted from those lines, to parked-pool-counts.txt; and the FAIL line
+// ends with what the lines name. sandboxd's logs may be text or JSON.
+func TestM2EKSNitroParkedBarSaysWhy(t *testing.T) {
+	const acct = "123456789012"
+	bench := ""
+	for i := 1; i <= 20; i++ {
+		bench += fmt.Sprintf("N1 firecracker-nitro-warm-miss %d: %d ms\n", i, 900+i)
+	}
+	for _, tc := range []struct {
+		name   string
+		logs   map[string]string // <pod>-<container> -> its log
+		why    string
+		counts []string
+	}{
+		{"gated, skipped and none ready", map[string]string{
+			"w1-agent": `time=2026-12-07T10:00:00Z level=INFO msg="firecracker nitro parked pool: waiting for the node's egress floor and node guard before booting any VM" reason="egress floor not in"
+time=2026-12-07T10:00:01Z level=INFO msg="an unrelated line" account=` + acct + `
+time=2026-12-07T10:00:02Z level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-1 reason=egress image=` + acct + `.dkr.ecr.us-east-1.amazonaws.com/alpine vcpus=1 memory_mib=512 disk_gb=0
+time=2026-12-07T10:00:03Z level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-2 reason=egress image=alpine vcpus=1 memory_mib=512 disk_gb=0`,
+			"w2-agent": `{"time":"2026-12-07T10:00:04Z","level":"INFO","msg":"firecracker create: parked pool skipped","sandbox_id":"sb-3","reason":"egress","image":"alpine"}
+{"time":"2026-12-07T10:00:05Z","level":"INFO","msg":"firecracker create: parked pool miss: none ready","sandbox_id":"sb-4","image":"alpine"}`,
+		}, "gated: waiting for the egress floor and node guard; skipped: egress x3; none ready: 1",
+			[]string{"skipped by reason: egress x3", "misses (none ready): 1", "waiting for the egress floor and node guard: 1", "filling (floor and guard in): 0"}},
+		{"filling, then claims and boots failed", map[string]string{
+			"w1-agent": `level=INFO msg="firecracker nitro parked pool: waiting for the node's egress floor and node guard before booting any VM"
+level=INFO msg="firecracker nitro parked pool: the node's egress floor and node guard are in; filling"
+level=WARN msg="firecracker nitro parked pool: a parked boot failed" image=alpine vcpus=1
+level=INFO msg="firecracker nitro parked pool: refill stopped at the node's Nitro limits" image=alpine`,
+			"w2-runtime": `level=WARN msg="firecracker create: parked VM claim failed; its VM is ended and the create boots cold" sandbox_id=sb-9 vm=nitropark-aa`,
+		}, "claims failed: 1; boots failed: 1; refill stopped at the Nitro limits",
+			[]string{"claims failed: 1", "boots failed: 1", "filling (floor and guard in): 1", "refill stopped at the Nitro limits: 1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, logs := t.TempDir(), t.TempDir()
+			mustWrite(t, filepath.Join(dir, "bench.log"), bench)
+			mustWrite(t, filepath.Join(dir, "bench-stats.txt"), "firecracker-nitro-warm-miss: n=20 failed=0 p50=910 p90=1 p99=1\n")
+			for f, l := range tc.logs {
+				mustWrite(t, filepath.Join(logs, f+".txt"), l+"\n")
+			}
+			pre := shellFunc(t, "m1/m1-lib.sh", "masked") + `ev() { masked > "$1"; }
+result() { echo "RESULT $*"; }
+L=` + shellQuote(logs) + `; workers=w
+worker_pods() { echo w1 w2; }
+kr() { [[ "$1 $2 $3 $5" == "-n w logs -c" ]] && cat "$L/$4-$6.txt" 2>/dev/null; return 0; }
+nitro_pool_counters() { echo "aerolvm_nitro_pool_skips_total{key=\"egress\"} 2"; }`
+			out, code := m2eFuncs(t, pre, []string{"stage_p50", "nitro_parked_bar", "parked_pool_evidence"}, "nitro_parked_bar "+shellQuote(dir)+" 20")
+			want := "RESULT FAIL nitro-n1-parked no warm create came from the parked pool: 0 of 20 warm creates from the parked pool (want at least 18); hit p50 none ms, miss p50 910 ms; on the hits, fc_parked p50 none ms, fc_egress p50 none ms; why: " + tc.why + "\n"
+			if code != 0 || !strings.Contains(out, want) {
+				t.Errorf("exit %d:\n%s\nwant %q", code, out, want)
+			}
+			w1, _ := os.ReadFile(filepath.Join(dir, "parked-pool-w1.txt"))
+			for _, w := range []string{"== w1: aerolvm_nitro_pool_* on its /v1/metrics\naerolvm_nitro_pool_skips_total{key=\"egress\"} 2\n== w1: parked-pool log lines", "nitro parked pool: "} {
+				if !strings.Contains(string(w1), w) {
+					t.Errorf("parked-pool-w1.txt lacks %q:\n%s", w, w1)
+				}
+			}
+			if strings.Contains(string(w1), "an unrelated line") {
+				t.Errorf("parked-pool-w1.txt holds a line that is not the pool's:\n%s", w1)
+			}
+			w2, _ := os.ReadFile(filepath.Join(dir, "parked-pool-w2.txt"))
+			if !strings.Contains(string(w2), "== w2: parked-pool log lines") || !strings.Contains(string(w2), "parked") {
+				t.Errorf("parked-pool-w2.txt lacks w2's lines:\n%s", w2)
+			}
+			counts, _ := os.ReadFile(filepath.Join(dir, "parked-pool-counts.txt"))
+			for _, w := range tc.counts {
+				if !strings.Contains(string(counts), w+"\n") {
+					t.Errorf("parked-pool-counts.txt lacks %q:\n%s", w, counts)
+				}
+			}
+			files, _ := filepath.Glob(filepath.Join(dir, "*"))
+			for _, f := range append(files, "output") {
+				b := []byte(out)
+				if f != "output" {
+					b, _ = os.ReadFile(f)
+				}
+				if strings.Contains(string(b), acct) {
+					t.Errorf("%s holds an account ID:\n%s", filepath.Base(f), b)
+				}
+			}
+		})
+	}
+}
+
+// The counters come from each worker's /v1/metrics through a port-forward
+// of its own (only servers, gateways and Prometheus may reach a worker's
+// API port, and its image has no curl). Only the aerolvm_nitro_pool_*
+// series are kept; the token is a header file; the forward is kubectl
+// itself, on the port after the gateway forward's, and it ends once the
+// read is done; a port that answers before the forward starts is someone
+// else's and is not read; and no answer, or no series, is said. If the
+// reader itself is stopped, the watchdog ends the forward.
+func TestM2EKSNitroPoolCounters(t *testing.T) {
+	bin := t.TempDir()
+	// kubectl port-forward, here a process that only waits; it writes its
+	// pid and arguments down.
+	kubectl := filepath.Join(bin, "kubectl")
+	mustWrite(t, kubectl, "#!/usr/bin/perl\nopen(my $f, '>>', $ENV{KLOG}) or die; print $f \"$$ @ARGV\\n\"; close $f; exit 1 if $ENV{KQUIT}; sleep 60;\n")
+	if err := os.Chmod(kubectl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// bounded and pid_runs are there as in the kit, so a forward put back
+	// under bounded is judged by what it leaves running.
+	lib := shellFunc(t, "m1/m1-lib.sh", "bounded") + shellFunc(t, "m1/m1-lib.sh", "pid_runs")
+	pre := func(sd, vars, curl string) string {
+		return "sd=" + shellQuote(sd) + "\ndry=0\n" + vars + "workers=w\ngw_lport=21410\nexport KLOG=" + shellQuote(filepath.Join(sd, "kubectl.log")) +
+			"\nPATH=" + shellQuote(bin) + ":$PATH\n" + lib + `
+auth_header() { echo "$sd/auth-header"; }
+sleep() { command sleep 0.05; }
+curl() { echo "$*" >> "$sd/curl.log"; case "$*" in ` + curl + ` esac; }`
+	}
+	// forwardPid is the forward's pid, from the fake kubectl's note, after
+	// checking what it was asked.
+	forwardPid := func(t *testing.T, sd string) int {
+		t.Helper()
+		kl, _ := os.ReadFile(filepath.Join(sd, "kubectl.log"))
+		f := strings.Fields(string(kl))
+		if len(f) < 2 || !strings.Contains(string(kl), " --kubeconfig "+sd+"/kubeconfig -n w port-forward pod/w1 21411:21212\n") {
+			t.Fatalf("the forward is not kubectl port-forward pod/w1 21411:21212 with the run's kubeconfig: %q", kl)
+		}
+		pid, err := strconv.Atoi(f[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pid
+	}
+	metrics := `printf 'aerolvm_auth_requests_total{key="x"} 1\naerolvm_nitro_pool_hits_total 3\naerolvm_nitro_pool_skips_total{key="egress"} 2\n\nHTTP 200'`
+	for _, tc := range []struct {
+		name, vars, curl, want string
+		forward                bool
+	}{
+		{"read", "", `*/health) [[ -s "$KLOG" ]] ;; */v1/metrics) ` + metrics + ` ;;`,
+			"OUT aerolvm_nitro_pool_hits_total 3|aerolvm_nitro_pool_skips_total{key=\"egress\"} 2|", true},
+		{"no series", "", `*/health) [[ -s "$KLOG" ]] ;; */v1/metrics) printf '{"error":"forbidden"}\n\nHTTP 403' ;;`,
+			"OUT no aerolvm_nitro_pool_ series on w1's /v1/metrics (HTTP 403)|", true},
+		{"no answer", "", `*/health) return 7 ;;`, "OUT no answer from w1's API through a port-forward on 127.0.0.1:21411|", true},
+		// A forward that cannot start (its port taken in between, say) is
+		// not waited for: the reader stops asking once it has ended.
+		{"the forward ends at once", "export KQUIT=1\n", `*/health) return 7 ;;`, "OUT no answer from w1's API through a port-forward on 127.0.0.1:21411|", true},
+		{"the port is taken", "", `*/health) return 0 ;;`, "OUT 127.0.0.1:21411 answered before the forward to w1 began: not read|", false},
+		{"a dry run", "dry=1\n", `*) return 0 ;;`, "OUT dry-run: no counters read from w1|", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			start := time.Now()
+			out, code := m2eFuncs(t, pre(sd, tc.vars, tc.curl), []string{"nitro_pool_counters"}, `echo "OUT $(nitro_pool_counters w1 | tr '\n' '|')"`)
+			if took := time.Since(start); took > 20*time.Second {
+				t.Errorf("took %s: the forward was not ended when the read was done", took)
+			}
+			if code != 0 || !strings.Contains(out, tc.want+"\n") || strings.Contains(out, "aerolvm_auth_requests_total") {
+				t.Errorf("exit %d: %q, want %q", code, out, tc.want)
+			}
+			if !tc.forward {
+				if kl, _ := os.ReadFile(filepath.Join(sd, "kubectl.log")); len(kl) != 0 {
+					t.Errorf("a forward was started: %s", kl)
+				}
+				return
+			}
+			if pid := forwardPid(t, sd); syscall.Kill(pid, 0) == nil {
+				t.Errorf("the forward (pid %d) still runs", pid)
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+			cl, _ := os.ReadFile(filepath.Join(sd, "curl.log"))
+			if n := strings.Count(string(cl), "/health\n"); tc.vars == "export KQUIT=1\n" && n > 8 {
+				t.Errorf("asked %d times after the forward had ended:\n%s", n, cl)
+			}
+			if strings.Contains(tc.want, "series") && !strings.Contains(string(cl), "-H @"+sd+"/auth-header http://127.0.0.1:21411/v1/metrics") {
+				t.Errorf("/v1/metrics not read with the header file:\n%s", cl)
+			}
+		})
+	}
+	// The reader killed while it waits for an answer: the watchdog (here
+	// after 1 s, forward_secs) ends the forward it left.
+	t.Run("the reader stopped", func(t *testing.T) {
+		sd := t.TempDir()
+		out, code := m2eFuncs(t, pre(sd, "forward_secs=1\n", `*/health) return 7 ;;`), []string{"nitro_pool_counters"}, `
+nitro_pool_counters w1 >/dev/null & fn=$!
+for _ in $(seq 1 100); do [[ -s "$KLOG" ]] && break; command sleep 0.05; done
+kill -9 "$fn"; wait "$fn" 2>/dev/null || true
+echo stopped`)
+		if code != 0 || !strings.Contains(out, "stopped") {
+			t.Fatalf("exit %d: %s", code, out)
+		}
+		pid := forwardPid(t, sd)
+		deadline := time.Now().Add(10 * time.Second)
+		for syscall.Kill(pid, 0) == nil {
+			if time.Now().After(deadline) {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+				t.Fatalf("the forward (pid %d) still runs 10 s after its reader was stopped", pid)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	})
+}
+
+// vm-bench.sh keeps the whole Server-Timing header: a claim's fc_parked
+// comes late in it, after the cluster's own stages, and a header cut at 400
+// characters (as it was) turned a parked hit into a "-miss".
+func TestM2EKSVMBenchReadsALongServerTiming(t *testing.T) {
+	needTools(t, "jq")
+	var st strings.Builder
+	st.WriteString("Server-Timing: ")
+	for i := 0; st.Len() < 600; i++ {
+		fmt.Fprintf(&st, "cluster_stage_%d;dur=1.%d, ", i, i)
+	}
+	hit := st.String() + "fc_egress;dur=12.5, fc_parked;dur=30.0;desc=hit, total;dur=40.0"
+	if i := strings.Index(hit, "fc_parked"); i < 400 || len(hit) > 2000 {
+		t.Fatalf("fc_parked at %d of %d: not past 400, or the header is past 2000", i, len(hit))
+	}
+	for _, tc := range []struct{ name, header, want string }{
+		{"a hit late in a long header", hit, "N1 firecracker-nitro-warm 1: 0 ms\nN1T firecracker-nitro-warm 1 code=201 id=sb-1 t0=1000 t1=1000 " + hit + "\n"},
+		{"a miss in a long header", st.String() + "fc_boot;dur=850.0", "N1 firecracker-nitro-warm-miss 1: 0 ms\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pre := "HDR=" + shellQuote(tc.header) + "\nrt=firecracker-nitro\n" + shellFunc(t, "m2-eks/vm-bench.sh", "one") + `
+now() { echo 1000; }
+post() { printf 'HTTP/1.1 201 Created\r\n%s\r\nContent-Type: application/json\r\n\r\n' "$HDR" > "$2"; printf '{"id":"sb-1"}\n201'; }
+del() { echo "DEL $1"; }`
+			out, code := m2eFuncs(t, pre, nil, `one firecracker-nitro-warm 1 '{}'`)
+			if code != 0 || !strings.Contains(out, tc.want) || !strings.Contains(out, "DEL sb-1") {
+				t.Errorf("exit %d:\n%s\nwant %q", code, out, tc.want)
+			}
+		})
 	}
 }
 

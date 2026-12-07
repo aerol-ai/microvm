@@ -33,10 +33,16 @@ vm() { echo "{\"runtime\":\"$1\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\"
 # ID would find nothing and prove nothing.
 cold_vm() { echo "{\"runtime\":\"$1\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":768}"; }
 # parked_ids <machine>: the nitropark-<hex> IDs in the machine's process
-# command lines now: its worker's parked VMs, claimed or not.
+# command lines now (its worker's parked VMs, claimed or not), on one
+# line. It fails when the read did not run: node_sh prints a note instead
+# of failing, so the machine's shell ends with a marker line, which tells
+# a read that found none from one that never ran.
 parked_ids() {
   [[ "$dry" == 1 ]] && return 0
-  node_sh "$1" "grep -aoh '[n]itropark-[0-9a-f]*' /proc/[0-9]*/cmdline 2>/dev/null | sort -u" | grep -E '^nitropark-[0-9a-f]+$' | tr '\n' ' ' || true
+  local o
+  o="$(node_sh "$1" "grep -aoh '[n]itropark-[0-9a-f]*' /proc/[0-9]*/cmdline 2>/dev/null | sort -u; echo PARKED-READ-DONE")"
+  grep -qx 'PARKED-READ-DONE' <<<"$o" || return 1
+  { grep -E '^nitropark-[0-9a-f]+$' <<<"$o" || true; } | tr '\n' ' ' | sed 's/ *$//'
 }
 
 # ev <file> / ev_add <file>: stdin, masked (each 12-digit number, the form
@@ -355,15 +361,26 @@ c_drain() {
 # VMs are cold_vm's shape, so no pool answers them and their processes
 # carry their sandbox IDs. The parked VMs are found by the nitropark IDs
 # the machine ran before the delete: a new worker's parked VMs get new
-# IDs, so they do not count.
+# IDs, so they do not count. The IDs are read twice, after the creates and
+# again just before the delete, and both count: a refill that boots a VM
+# between the two is caught. On Nitro the pool holds 2, so a read that
+# did not run, or two that found none, proves nothing about the parked
+# VMs: NOT-PROVEN, unless something else was left (FAIL). KVM has no
+# parked pool and reads none.
 c_lost_worker() {
   local p="$1" rt="$2" w m uid u s1 s2 newuid check pk="" i out="$sd/evidence/$1-lost-worker.txt"
+  local nitro="" ids1="" ids2="" ids="" why=""
+  [[ "$rt" == firecracker-nitro ]] && nitro=1
   w="$(first_worker)" || { result FAIL "$p-lost-worker" "no Serving worker"; return 0; }
   m="$(machine_of "$w")"; uid="$(uid_of "$w")"; u="${uid//-/_}"
   s1="$(pin_to "$w" create "$(cold_vm "$rt")")"; made "$s1"
   s2="$(pin_to "$w" create "$(cold_vm "$rt")")"; made "$s2"
-  for i in $(parked_ids "$m"); do pk+=" -e '$(idpat "$i")'"; done
+  if [[ -n "$nitro" ]]; then ids1="$(parked_ids "$m")" || why+="the parked-ID read after the creates did not run; "; fi
   k -n "$workers" annotate pod "$w" aerolvm.io/force-delete=true --overwrite >/dev/null
+  if [[ -n "$nitro" ]]; then ids2="$(parked_ids "$m")" || why+="the parked-ID read just before the delete did not run; "; fi
+  ids="$(tr ' ' '\n' <<<"$ids1 $ids2" | grep -E '^nitropark-' | sort -u | tr '\n' ' ' | sed 's/ *$//' || true)"
+  [[ -n "$nitro" && -z "$why" && -z "$ids" && "$dry" != 1 ]] && why="no parked VM on the machine in either read (the pool holds 2); "
+  for i in $ids; do pk+=" -e '$(idpat "$i")'"; done
   if ! k -n "$workers" delete pod "$w" --grace-period=0 --force --wait=true --timeout=180s >/dev/null; then
     result FAIL "$p-lost-worker" "the pod did not go within 180 s"; drop_made; return 0
   fi
@@ -376,10 +393,22 @@ p=\$(grep -l '$u' /proc/[0-9]*/cgroup 2>/dev/null | wc -l | tr -d ' ');
 f=\$(grep -la -e '$(idpat "$s1")' -e '$(idpat "$s2")' /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ');
 k=\$(grep -la -e '[n]o-such-parked-vm'$pk /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ');
 echo \"LOST mounts=\$m poddir=\$d cgroups=\$c procs=\$p vms=\$f parked=\$k\""
-  node_sh "$m" "$check" | ev "$out"
-  if [[ "$dry" == 1 ]] || grep -q 'LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0' "$out"; then
-    result PASS "$p-lost-worker" "worker $w force-deleted with 2 VMs running left nothing on its machine ($(tr '\n' ' ' < "$out" 2>/dev/null))"
-  else result FAIL "$p-lost-worker" "left on the machine: $(tr '\n' ' ' < "$out")"; fi
+  {
+    node_sh "$m" "$check"
+    if [[ -n "$nitro" ]]; then
+      echo "parked IDs read after the creates: ${ids1:-none}"
+      echo "parked IDs read just before the delete: ${ids2:-none}"
+    fi
+  } | ev "$out"
+  if [[ "$dry" == 1 ]]; then
+    result PASS "$p-lost-worker" "worker $w force-deleted with 2 VMs running left nothing on its machine (dry run)"
+  elif ! grep -q 'LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0' "$out"; then
+    result FAIL "$p-lost-worker" "left on the machine: $(tr '\n' ' ' < "$out")"
+  elif [[ -n "$why" ]]; then
+    result NOT-PROVEN "$p-lost-worker" "worker $w force-deleted with 2 VMs running left no mount, pod folder, cgroup, process or VM, but its parked VMs are not proven gone: ${why%; } ($(tr '\n' ' ' < "$out"))"
+  else
+    result PASS "$p-lost-worker" "worker $w force-deleted with 2 VMs running left nothing on its machine ($(tr '\n' ' ' < "$out"))"
+  fi
   wait_until 900 "a new worker on $m Serving" new_on "$m" "$w" || say "lost-worker: no new worker on $m yet"
   drop_made
 }
