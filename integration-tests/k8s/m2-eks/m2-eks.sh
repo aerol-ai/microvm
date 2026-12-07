@@ -511,6 +511,8 @@ pool_room() {
 # cannot write is dropped and never runs), its handler errors and output,
 # cloud-final and the nodeadm units on this boot and the one before, the
 # setup script's aerolvm-nitro lines, and the instance's console output.
+# Each AWS call here has a connect and a read timeout (10 s, 30 s), so a
+# slow or unreachable endpoint cannot hold the step: it is evidence only.
 nitro_boot_evidence() {
   local m="$1" out="$sd/evidence/nitro-boot.txt" pid
   node_sh "$m" 'echo "== /proc/cmdline"; cat /proc/cmdline; echo "== boots"; journalctl --list-boots --no-pager 2>&1 | tail -n 5; echo "== grubby --info=ALL"; grubby --info=ALL 2>&1 | grep -E "^(index|kernel|args)="; echo "== boot entries"; grep -H "^options" /boot/loader/entries/*.conf 2>&1; echo "== user scripts"; ls -l /var/lib/cloud/instance/scripts/ /var/lib/cloud/scripts/per-boot/ /var/lib/aerolvm/ 2>&1; echo "== cloud-init.log, the parts and their errors"; grep -n -i -E "error|fail|warn|traceback|surrogate|handler|part-0" /var/log/cloud-init.log 2>&1 | tail -n 80; echo "== cloud-init-output.log"; tail -n 150 /var/log/cloud-init-output.log 2>&1; for b in -1 0; do echo "== journal, boot $b: cloud-final, nodeadm-config, nodeadm-run"; journalctl -b "$b" -u cloud-final -u nodeadm-config -u nodeadm-run --no-pager 2>&1 | tail -n 80; echo "== journal, boot $b: aerolvm-nitro"; journalctl -b "$b" --no-pager 2>&1 | grep "aerolvm-nitro:" | tail -n 40; done' | ev "$out"
@@ -518,25 +520,28 @@ nitro_boot_evidence() {
   pid="$(kr get node "$m" -o jsonpath='{.spec.providerID}' 2>/dev/null || true)"
   if [[ "$pid" =~ ^aws:///[^/]+/(i-[0-9a-f]+)$ ]]; then
     { echo "== EC2 console output, ${BASH_REMATCH[1]}"
-      aws ec2 get-console-output --region "$REGION" --instance-id "${BASH_REMATCH[1]}" --latest --query Output --output text 2>&1 | tail -n 300 || true
+      aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region "$REGION" --instance-id "${BASH_REMATCH[1]}" --latest --query Output --output text 2>&1 | tail -n 300 || true
     } | ev_add "$out"
   else echo "== EC2 console output: no instance ID in the node's providerID (${pid:-none})" | ev_add "$out"; fi
 }
 # nitro_console_by_tag: no Nitro machine became Ready, so no node names
 # one. The instances Karpenter made for the run's Nitro pool, found by
 # their tags (aerol:run, and karpenter.sh/nodepool m2e-nitro), and the EC2
-# console output of up to three of them, into evidence/nitro-boot.txt,
-# masked: a machine that never joined still shows how its boots went.
+# console output of the three launched last, into evidence/nitro-boot.txt,
+# masked: a machine that never joined still shows how its boots went. The
+# list comes newest first (one describe-instances call, sorted by its
+# --query), so when Karpenter tried many machines the latest tries are
+# read. The calls have timeouts, as in nitro_boot_evidence.
 nitro_console_by_tag() {
   local out="$sd/evidence/nitro-boot.txt" list id
   [[ "$dry" == 1 ]] && return 0
-  list="$(aws ec2 describe-instances --region "$REGION" \
+  list="$(aws ec2 describe-instances --cli-connect-timeout 10 --cli-read-timeout 30 --region "$REGION" \
     --filters "Name=tag:aerol:run,Values=$name" "Name=tag:karpenter.sh/nodepool,Values=m2e-nitro" \
-    --query 'Reservations[].Instances[].[InstanceId,State.Name,LaunchTime]' --output text 2>&1 || true)"
+    --query 'reverse(sort_by(Reservations[].Instances[], &LaunchTime))[].[InstanceId,State.Name,LaunchTime]' --output text 2>&1 || true)"
   { echo "== no Nitro machine Ready in 15 minutes; the run's Nitro instances, by tag"; echo "${list:-none}"; } | ev "$out"
-  for id in $(grep -oE 'i-[0-9a-f]{8,17}' <<<"$list" | sort -u | head -n 3); do
+  for id in $(grep -oE 'i-[0-9a-f]{8,17}' <<<"$list" | awk '!seen[$0]++' | head -n 3); do
     { echo "== EC2 console output, $id"
-      aws ec2 get-console-output --region "$REGION" --instance-id "$id" --latest --query Output --output text 2>&1 | tail -n 300 || true
+      aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region "$REGION" --instance-id "$id" --latest --query Output --output text 2>&1 | tail -n 300 || true
     } | ev_add "$out"
   done
 }
@@ -873,9 +878,19 @@ step_kvm_n1() {
   bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
   n1_stats kvm "$out/bench.log" "firecracker-cold=${M2E_N1_COLD:-20},firecracker-burst=${M2E_N1_BURST:-10},firecracker-exec=${M2E_N1_EXEC:-20}"
 }
+# nitro_cold_bar <stats file>: SP-B's go bar, a cold create under 2 s, here
+# end to end through the cluster's API. ../m4/n1-stats.py writes
+# "firecracker-nitro-cold: n=20 failed=0 p50=1240 p90=1277 p99=1305":
+# p50=, not "p50 " (run m2e-1207b read none and failed a p50 of 1240 ms).
+nitro_cold_bar() {
+  local p50
+  p50="$(sed -nE '/^firecracker-nitro-cold:/s/.* p50=([0-9]+).*/\1/p' "$1" 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$p50" && "$p50" -lt 2000 ]]; then result PASS nitro-n1-cold-bar "cold create p50 $p50 ms (SP-B's bar: under 2000 ms)"
+  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms (SP-B's bar: under 2000 ms)"; fi
+}
 step_nitro_n1() {
   gate
-  local out="$sd/evidence/nitro-n1" p50
+  local out="$sd/evidence/nitro-n1"
   mkdir -p "$out"
   bench_up firecracker-nitro
   : > "$out/bench.log"
@@ -885,11 +900,7 @@ step_nitro_n1() {
   bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
   n1_stats nitro "$out/bench.log" "firecracker-nitro-cold=${M2E_N1_COLD:-20},firecracker-nitro-burst=${M2E_N1_BURST:-10},firecracker-nitro-exec=${M2E_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && return 0
-  # SP-B's go bar: a cold create under 2 s, here end to end through the
-  # cluster's API.
-  p50="$(grep -E '^firecracker-nitro-cold:' "$out/bench-stats.txt" | grep -oE 'p50 [0-9]+' | grep -oE '[0-9]+' || true)"
-  if [[ -n "$p50" && "$p50" -lt 2000 ]]; then result PASS nitro-n1-cold-bar "cold create p50 $p50 ms (SP-B's bar: under 2000 ms)"
-  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms (SP-B's bar: under 2000 ms)"; fi
+  nitro_cold_bar "$out/bench-stats.txt"
   if grep -q '^N1 firecracker-nitro-warm ' "$out/bench.log"; then
     result INFO nitro-n1-parked "$(grep -E '^firecracker-nitro-warm(-miss)?:' "$out/bench-stats.txt" | tr '\n' ';')"
   else result FAIL nitro-n1-parked "no create came from the parked pool: $(grep -E '^firecracker-nitro-warm' "$out/bench-stats.txt" | tr '\n' ';')"; fi
@@ -1000,32 +1011,44 @@ cost_check() {
 stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit 5; }
 
 # --- running steps -------------------------------------------------------------------
-# must_items: the items README.md's matrix tags must (its rows whose tag
-# starts with "must"), one per line; some are patterns (*-zones).
-must_items() {
-  local row tag cell
+# matrix_items [tag]: the items README.md's scenario matrix names, one per
+# line (some are patterns: *-zones): its rows under "## Scenario matrix"
+# whose tag starts with <tag>, or every row with no <tag>.
+matrix_items() {
+  local row tag cell in=0
   [[ -f "$HERE/README.md" ]] || return 0
   while IFS= read -r row; do
-    [[ "$row" == '| `'* ]] || continue
+    case "$row" in "## Scenario matrix"*) in=1; continue ;; "## "*) in=0; continue ;; esac
+    [[ "$in" == 1 && "$row" == '| `'* ]] || continue
     tag="${row%|}"; tag="${tag%"${tag##*[! ]}"}"; tag="${tag##*|}"; tag="${tag# }"
-    [[ "$tag" == must* ]] || continue
+    [[ "$tag" == "${1:-}"* ]] || continue
     cell="${row#| }"; cell="${cell%%|*}"
     grep -oE '`[^`]+`' <<<"$cell" | tr -d '`' || true
   done < "$HERE/README.md"
 }
+# must_items: the items the matrix tags must (a tag that starts "must").
+must_items() { matrix_items must; }
+# matched <item> <patterns>: the item is one of the patterns (one a line).
+matched() {
+  local p
+  while IFS= read -r p; do
+    # shellcheck disable=SC2053 # a matrix item can be a pattern
+    [[ -n "$p" && "$1" == $p ]] && return 0
+  done <<<"$2"
+  return 1
+}
 # not_proven_must: this run's NOT-PROVEN lines whose item is a must item,
-# as " <item> <item> ...", each once.
+# or has no row in the matrix at all (nobody said it may be skipped, so it
+# is not a go either; it is written <item>(no-row)), as " <item> ...",
+# each once.
 not_proven_must() {
-  local pats item p out=""
-  pats="$(must_items)"
+  local must all item out=""
+  must="$(must_items)"; all="$(matrix_items)"
   while read -r _ item _; do
-    while IFS= read -r p; do
-      # shellcheck disable=SC2053 # a matrix item can be a pattern
-      if [[ -n "$p" && "$item" == $p ]]; then
-        [[ " $out " == *" $item "* ]] || out+=" $item"
-        break
-      fi
-    done <<<"$pats"
+    if matched "$item" "$must"; then :
+    elif ! matched "$item" "$all"; then item="$item(no-row)"
+    else continue; fi
+    [[ " $out " == *" $item "* ]] || out+=" $item"
   done < <(tail -n "+$((results_from + 1))" "$sd/m2.txt" 2>/dev/null | grep '^NOT-PROVEN ' || true)
   echo "$out"
 }
@@ -1174,7 +1197,7 @@ done
 # A NOT-PROVEN line fails nothing, so the exit codes stay as documented (0
 # is no FAIL; the owner's run notes and the exit tests read them). But a
 # must item that is not proven is not a go: the end names them, in m2.txt
-# too.
+# too, with any item the matrix has no row for.
 np="$(not_proven_must)"
 if [[ -n "$np" ]]; then
   result INFO not-proven-must "$(wc -w <<<"$np" | tr -d ' ') must item(s) NOT-PROVEN:$np"

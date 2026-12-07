@@ -179,10 +179,13 @@ server_logs() {
 
 # switch_machine <machine> <label>: cordon the machine (the operator
 # decommissions its worker), wait until that worker is gone, uncordon, wait
-# for the worker the template now makes. Prints the new worker's name.
+# (900 s at most) for the worker the template now makes: on that machine,
+# or, if the empty machine is removed (switch_back), on another one with
+# the pool back to size. Prints the new worker's name.
 switch_machine() {
-  local m="$1" label="$2" hook="${3:-}" old new t0
+  local m="$1" label="$2" hook="${3:-}" old new t0 before need to
   old="$(worker_on "$m")"
+  before="$(worker_pods | tr '\n' ' ')"; need="$(serving_workers)"
   t0=$(now)
   say "$label: cordon $m (worker $old)"
   node_cordon "$m"
@@ -192,10 +195,10 @@ switch_machine() {
     diag "$label"; node_uncordon "$m" || true; return 1
   fi
   say "$label: $old gone after $(( $(now) - t0 ))s; uncordon $m"
-  node_uncordon "$m"
-  if ! wait_until 900 "a new worker on $m Serving" new_on "$m" "$old"; then diag "$label"; return 1; fi
-  new="$(worker_on "$m")"
-  say "$label: $new serving on $m in $(mode_of "$new") mode, $(( $(now) - t0 ))s after the cordon"
+  node_uncordon "$m" || true
+  if ! wait_until 900 "a new worker Serving on $m, or elsewhere if $m is removed" switch_back "$m" "$old" "$before" "$need"; then diag "$label"; return 1; fi
+  to="$(switched_to "$m" "$old" "$before")"; new="${to% *}"
+  say "$label: $new serving on ${to#* } in $(mode_of "$new") mode, $(( $(now) - t0 ))s after the cordon"
   echo "$new"
 }
 

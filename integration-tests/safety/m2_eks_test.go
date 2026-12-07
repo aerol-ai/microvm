@@ -1058,6 +1058,14 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 		name, vars, mode, want string
 	}{
 		{"KVM: paused and resumed", "STOP_CODE=200 COUNTS='10 13'", "kept", "PASS kvm-pause-resume"},
+		{"KVM: the counter went on by one", "STOP_CODE=200 COUNTS='10 11'", "kept", "PASS kvm-pause-resume stop/start kept the memory: counter 10 -> 11 over 20s"},
+		// A counter that ran before the stop and does not count after the
+		// start, with the same boot ID, is a FAIL, not NOT-PROVEN: the
+		// counter did run, so what the check is for (the VM's processes go
+		// on after a resume) is shown not to hold. A count that has not
+		// moved is read again 2 s later (22 s in the slow case, not 20).
+		{"KVM: the counter died in the stop", "STOP_CODE=200 COUNTS='10 10 10'", "kept", "FAIL kvm-pause-resume stop 200; status after it stopped; start 200; counter 10 -> 10"},
+		{"KVM: the counter was slow to run again", "STOP_CODE=200 COUNTS='10 10 11'", "kept", "PASS kvm-pause-resume stop/start kept the memory: counter 10 -> 11 over 22s"},
 		// No counter could run (run m2e-1207a: no /dev/shm in the VM): the memory
 		// is not proven either way, and the line says why.
 		{"KVM: no counter ran", "STOP_CODE=200 COUNTER_START='no tmpfs on /dev/shm or /tmp: ' COUNTS=''", "kept", "NOT-PROVEN kvm-pause-resume stop/start answered 2xx and kept the boot ID, but no counter ran"},
@@ -1086,6 +1094,95 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
 			}
 		})
+	}
+}
+
+// switch_machine (the M2-on-EKS kit's, and M1's that it copies) waits for
+// the worker that replaces the decommissioned one. Run m2e-1207b's KVM
+// drain: after the uncordon, Karpenter removed the empty machine and the
+// new worker came up on a new one, so a wait for a worker on the old
+// machine ran its whole 900 s. Now, once the machine's Node is gone or
+// being deleted (or its NodeClaim is), a new Serving worker anywhere, with
+// the pool back to size, ends the wait, and the line names its machine. A
+// fake clock (sleep moves it) shows how long each waited: never past the
+// cap, and minutes, not 900 s, when the worker comes back elsewhere.
+func TestSwitchMachineFollowsARemovedMachine(t *testing.T) {
+	// Worker w-old on m1, w-b and w-c Serving elsewhere. After the cordon,
+	// w-old goes. After the uncordon, NODE says what happens to m1 (kept,
+	// gone, deleting, claim-deleting) and NEW where the new worker w-new
+	// comes up (m1, m9 or none), Serving 60 s after the uncordon. DOWN is a
+	// worker that stops Serving at the uncordon; OLD_DOWN=1 has w-old not
+	// Serving from the start.
+	stub := `echo 1000 > "$sd/clock"
+now() { cat "$sd/clock"; }
+sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
+up() { [[ -f "$sd/uncordoned" ]]; }
+late() { up && (( $(now) >= $(cat "$sd/uncordoned") + 60 )); }
+node_cordon() { : > "$sd/cordoned"; }
+node_uncordon() { now > "$sd/uncordoned"; [[ "$NODE" != gone ]]; }
+pod_gone() { [[ -f "$sd/cordoned" ]]; }
+worker_on() { if ! up; then echo w-old; elif [[ "$NEW" == m1 ]] && late; then echo w-new; fi; }
+worker_pods() { if ! up; then echo w-old w-b w-c; elif [[ "$NEW" != none ]] && late; then echo w-b w-c w-new; else echo w-b w-c; fi; }
+serving() { case "$1" in w-old) [[ -z "${OLD_DOWN:-}" ]] ;; "${DOWN:-none}") ! up ;; w-new) late ;; *) true ;; esac; }
+machine_of() { case "$1" in w-new) echo "$NEW" ;; *) echo m2 ;; esac; }
+mode_of() { echo single; }
+diag() { :; }
+say() { echo "SAY $*" >> "$sd/said"; }
+kr() {
+  case "$*" in
+    "get node m1 -o jsonpath={.metadata.deletionTimestamp}")
+      up || return 0
+      case "$NODE" in gone) echo 'Error from server (NotFound): nodes "m1" not found' >&2; return 1 ;; deleting) echo 2026-12-07T05:16:00Z ;; esac ;;
+    get\ nodeclaims.karpenter.sh*) up && [[ "$NODE" == claim-deleting ]] && echo 2026-12-07T05:16:00Z; return 0 ;;
+  esac
+}
+`
+	for _, kit := range []string{"m2-eks/proof.sh", "m1/m1-eks.sh"} {
+		for _, tc := range []struct {
+			name, node, new, env string
+			ok                   bool
+			say                  string
+			maxWait              int
+		}{
+			{"kept, worker back on it", "kept", "m1", "", true, "w-new Serving on m1", 120},
+			{"removed, worker on a new machine", "gone", "m9", "", true, "w-new Serving on m9", 120},
+			{"being deleted, worker on a new machine", "deleting", "m9", "", true, "w-new Serving on m9", 120},
+			{"its NodeClaim deleting, worker on a new machine", "claim-deleting", "m9", "", true, "w-new Serving on m9", 120},
+			{"kept, but the worker went elsewhere", "kept", "m9", "", false, "", 905},
+			{"removed, and no new worker", "gone", "none", "", false, "", 905},
+			{"removed, the new worker up but another one down", "gone", "m9", "DOWN=w-c", false, "", 905},
+			{"removed, no new worker, the old one was not Serving", "gone", "none", "OLD_DOWN=1", false, "", 905},
+		} {
+			t.Run(kit+": "+tc.name, func(t *testing.T) {
+				fn := ""
+				if kit == "m1/m1-eks.sh" {
+					fn = shellFunc(t, kit, "switch_machine")
+				}
+				body := "NODE=" + tc.node + " NEW=" + tc.new + " " + tc.env + "\n" + stub + fn + `
+if out="$(switch_machine m1 t1)"; then rc=0; else rc=$?; fi
+result INFO switch "rc=$rc out=[$out] waited=$(( $(now) - $(cat "$sd/uncordoned") ))"
+result INFO said "$(tr '\n' '|' < "$sd/said")"`
+				got, out := m2eProof(t, body)
+				m := regexp.MustCompile(`INFO switch rc=(\d+) out=\[([^\]]*)\] waited=(\d+)`).FindStringSubmatch(got)
+				if m == nil {
+					t.Fatalf("no result: %q\n%s", got, out)
+				}
+				if ok := m[1] == "0"; ok != tc.ok {
+					t.Errorf("switch_machine returned %s, want ok=%v\n%s", m[1], tc.ok, got)
+				}
+				if w, _ := strconv.Atoi(m[3]); w > tc.maxWait {
+					t.Errorf("it waited %d s after the uncordon, want at most %d", w, tc.maxWait)
+				}
+				if tc.ok {
+					if !strings.Contains(got, tc.say) && !strings.Contains(got, strings.Replace(tc.say, " Serving on ", " serving on ", 1)) {
+						t.Errorf("no line naming the new worker and its machine (%q):\n%s", tc.say, got)
+					}
+					if kit == "m1/m1-eks.sh" && m[2] != "w-new" {
+						t.Errorf("m1's switch_machine printed %q, want w-new", m[2])
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -1231,7 +1328,7 @@ func TestM2EKSConfProof(t *testing.T) {
 		{"a good run", sealed, good},
 		{"the exec refused as not running", `EXEC_CODE=409 EXEC_BODY='{"error":"sandbox is not running"}'`, []string{"FAIL conf-no-exec want one of 403 409 with an error saying \"profile is sealed\""}},
 		{"a first boot on a disk it did not mark", sealed + " MARK0=B9", []string{"FAIL conf-sealed-env", "PASS conf-stop-start "}},
-		{"no /dev/shm in the sealed guest", sealed + " SHM=shm:0:none:none:0:0", []string{"FAIL conf-devshm the sealed program in sb-e: no /dev/shm in /proc/mounts; a write to /dev/shm did not read back; no /dev/mqueue (shm:0:none:none:0:0)", "PASS conf-sealed-env "}},
+		{"no /dev/shm in the sealed guest", sealed + " SHM=shm:0:none:none:0:0", []string{"FAIL conf-devshm the sealed program in sb-e: no /dev/shm in /proc/mounts; a write to /dev/shm did not read back; no mqueue mount on /dev/mqueue (shm:0:none:none:0:0)", "PASS conf-sealed-env "}},
 		{"no /dev/shm answer", sealed + " SHM=", []string{"NOT-PROVEN conf-devshm the sealed program in sb-e: the guest gave no answer", "PASS conf-sealed-env "}},
 		{"an older run's answer is not read", sealed + " SHM_NONE=1\nprintf '%s\\n' shm:1:tmpfs:rw,nosuid,nodev,noexec,size=65536k:1:1 > \"$sd/conf-shm.txt\"", []string{"NOT-PROVEN conf-devshm the sealed program in sb-e: the guest gave no answer"}},
 	} {
@@ -1434,7 +1531,8 @@ else result INFO started "no: $counter_why"; fi
 // count_of reads once more when the first read is empty: a check takes an
 // empty count after a stop as memory lost, so one slow exec must not look
 // like a lost counter. A count read the first time is not read again, and
-// a dry run never waits.
+// a dry run never waits. The second read is the same command as the first
+// (both places the counter may write), in the same sandbox.
 func TestM1LibCountOfReadsAnEmptyCountTwice(t *testing.T) {
 	for _, tc := range []struct {
 		name, answers, want string
@@ -1448,16 +1546,76 @@ func TestM1LibCountOfReadsAnEmptyCountTwice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// count_of runs sh_in in a subshell, so the calls file, not a
-			// variable, says which answer comes next.
+			// variable, says which answer comes next. Each line is one
+			// call: the sandbox and the command.
 			body := `answers=(` + tc.answers + `); : > "$sd/calls"
-sh_in() { local i a; i="$(wc -l < "$sd/calls" | tr -d ' ')"; echo x >> "$sd/calls"; a="${answers[$i]}"; [ "$a" = - ] || echo "$a"; }
+sh_in() { local i a; i="$(wc -l < "$sd/calls" | tr -d ' ')"; printf '%s|%s\n' "$1" "$2" >> "$sd/calls"; a="${answers[$i]}"; [ "$a" = - ] || echo "$a"; }
 ` + map[bool]string{true: "dry=1\n", false: ""}[tc.dry] + `c="$(count_of sb)"; n="$(wc -l < "$sd/calls" | tr -d ' ')"
-result INFO count "[$c] $n"`
+result INFO count "[$c] $n"
+result INFO cmds "$(sort -u "$sd/calls" | tr '\n' '#')"`
 			got, out := m2eProof(t, body)
 			if want := "INFO count [" + tc.want + "] " + strconv.Itoa(tc.calls); !strings.Contains(got, want) {
 				t.Errorf("results %q, want %q\n%s", got, want, out)
 			}
+			if want := "INFO cmds sb|cat /dev/shm/count 2>/dev/null || cat /tmp/count 2>/dev/null#\n"; !strings.Contains(got+"\n", want) {
+				t.Errorf("the reads were not all %q:\n%s", strings.TrimSuffix(strings.TrimPrefix(want, "INFO cmds "), "#\n"), got)
+			}
 		})
+	}
+}
+
+// nitro-n1-cold-bar reads the cold p50 from ../m4/n1-stats.py's line, which
+// writes "p50=1240", not "p50 1240": run m2e-1207b read none and failed a
+// p50 of 1240 ms as "unknown". The real line passes at 1240; 2100 fails; a
+// missing or all-failed line fails as "unknown". The last case runs the
+// real n1-stats.py on a bench log, so a change of its format fails here.
+func TestM2EKSNitroColdBarReadsN1Stats(t *testing.T) {
+	real := "firecracker-nitro-exec: n=20 failed=0 p50=48 p90=61 p99=70\nfirecracker-nitro-cold: n=20 failed=0 p50=1240 p90=1277 p99=1305\nfirecracker-nitro-burst: n=10 failed=0 p50=1900 p90=2400 p99=2500\n"
+	var log strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&log, "N1 firecracker-nitro-cold %d: %d ms\n", i+1, 1200+i*5)
+	}
+	for _, tc := range []struct {
+		name, stats, want string
+		n1                bool
+	}{
+		{"the real line", real, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms (SP-B's bar: under 2000 ms)", false},
+		{"over the bar", strings.Replace(real, "p50=1240", "p50=2100", 1), "RESULT FAIL nitro-n1-cold-bar cold create p50 2100 ms", false},
+		{"no cold line", "firecracker-nitro-exec: n=20 failed=0 p50=48 p90=61 p99=70\n", "RESULT FAIL nitro-n1-cold-bar cold create p50 unknown ms", false},
+		{"every cold create failed", "firecracker-nitro-cold: n=20 all failed\n", "RESULT FAIL nitro-n1-cold-bar cold create p50 unknown ms", false},
+		{"n1-stats.py's own output", log.String(), "RESULT PASS nitro-n1-cold-bar cold create p50 1250 ms", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stats := filepath.Join(dir, "bench-stats.txt")
+			if tc.n1 {
+				mustWrite(t, filepath.Join(dir, "bench.log"), tc.stats)
+				out, err := exec.Command("python3", "-I", k8sFile(t, "m4", "n1-stats.py"), filepath.Join(dir, "bench.log")).Output()
+				if err != nil {
+					t.Fatalf("n1-stats.py: %v\n%s", err, out)
+				}
+				mustWrite(t, stats, string(out))
+			} else {
+				mustWrite(t, stats, tc.stats)
+			}
+			out, code := m2eFuncs(t, `result() { echo "RESULT $*"; }`, []string{"nitro_cold_bar"}, "nitro_cold_bar "+shellQuote(stats))
+			if code != 0 || !strings.Contains(out, tc.want) {
+				t.Errorf("exit %d, %q, want %q", code, out, tc.want)
+			}
+		})
+	}
+	// No stats file at all.
+	if out, _ := m2eFuncs(t, `result() { echo "RESULT $*"; }`, []string{"nitro_cold_bar"}, "nitro_cold_bar /nonexistent/bench-stats.txt"); !strings.Contains(out, "p50 unknown ms") {
+		t.Errorf("no stats file: %q", out)
+	}
+	// The step itself judges the bar from the stats n1_stats wrote.
+	sd := t.TempDir()
+	pre := "sd=" + shellQuote(sd) + "\ndry=0\nREAL=" + shellQuote(real) + `
+gate() { :; }; bench_up() { :; }; bench() { :; }
+n1_stats() { printf '%s' "$REAL" > "${2%.log}-stats.txt"; }
+result() { echo "RESULT $*"; }`
+	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "step_nitro_n1"}, "step_nitro_n1"); code != 0 || !strings.Contains(out, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms") {
+		t.Errorf("step_nitro_n1: exit %d, %q", code, out)
 	}
 }
 
@@ -1504,7 +1662,7 @@ result INFO aws "$(cat "$sd/aws.log" 2>/dev/null)"`
 				t.Errorf("no %q: %q", tc.console, got)
 			}
 			if strings.HasPrefix(tc.console, "== EC2 console output, ") {
-				if !strings.Contains(got, "INFO aws aws ec2 get-console-output --region us-east-1 --instance-id i-0abc123 --latest --query Output --output text") ||
+				if !strings.Contains(got, "INFO aws aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region us-east-1 --instance-id i-0abc123 --latest --query Output --output text") ||
 					!strings.Contains(got, "aerolvm-nitro: started on kernel 6.18.62, pool 6G@0 (account <account>)") {
 					t.Errorf("the console output was not read or not kept: %q", got)
 				}
@@ -1632,9 +1790,9 @@ node_sh() { echo "NODE_SH $*"; }`
 				return
 			}
 			for _, want := range []string{
-				"aws ec2 describe-instances --region us-east-1 --filters Name=tag:aerol:run,Values=m2t Name=tag:karpenter.sh/nodepool,Values=m2e-nitro",
-				"aws ec2 get-console-output --region us-east-1 --instance-id i-0aaa1111bbbb2222c --latest",
-				"aws ec2 get-console-output --region us-east-1 --instance-id i-0ddd3333eeee4444f --latest",
+				"aws ec2 describe-instances --cli-connect-timeout 10 --cli-read-timeout 30 --region us-east-1 --filters Name=tag:aerol:run,Values=m2t Name=tag:karpenter.sh/nodepool,Values=m2e-nitro",
+				"aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region us-east-1 --instance-id i-0aaa1111bbbb2222c --latest",
+				"aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region us-east-1 --instance-id i-0ddd3333eeee4444f --latest",
 			} {
 				if !strings.Contains(string(calls), want) {
 					t.Errorf("no call %q in:\n%s", want, calls)
@@ -1660,14 +1818,49 @@ node_sh() { echo "NODE_SH $*"; }`
 	}
 }
 
-// At most three consoles: a pool that made many machines does not make
-// the evidence (or the run) long.
+// At most three consoles, and the three launched last: a pool that made
+// many machines does not make the evidence (or the run) long, and the
+// latest tries are the ones read. The list comes newest first from EC2
+// (the --query sorts it); the kit keeps that order, not the IDs' order.
 func TestM2EKSNitroConsoleByTagReadsThree(t *testing.T) {
-	body := "REGION=us-east-1\n" + shellFunc(t, "m2-eks/m2-eks.sh", "nitro_console_by_tag") + `
-aws() { echo "aws $*" >> "$sd/aws.log"; case "$2" in describe-instances) for i in 1 2 3 4 5; do printf 'i-0000000000000000%s\trunning\tT\n' "$i"; done ;; esac; }
+	body := "REGION=us-east-1\nname=m2t\n" + shellFunc(t, "m2-eks/m2-eks.sh", "nitro_console_by_tag") + `
+aws() {
+  echo "aws $*" >> "$sd/aws.log"
+  case "$2" in
+    describe-instances)
+      [[ "$*" == *"--query reverse(sort_by(Reservations[].Instances[], &LaunchTime))[].[InstanceId,State.Name,LaunchTime] "* ]] || { echo "not sorted newest first"; return 0; }
+      printf 'i-05\trunning\t2026-12-07T01:50:00Z\ni-02\trunning\t2026-12-07T01:40:00Z\ni-09\tterminated\t2026-12-07T01:30:00Z\ni-01\tterminated\t2026-12-07T01:20:00Z\ni-07\tterminated\t2026-12-07T01:10:00Z\n' | sed 's/i-0\([0-9]\)/i-000000000000000\1/' ;;
+    get-console-output) for a in "$@"; do [[ "$a" == i-* ]] && echo "read $a" >> "$sd/reads"; done ;;
+  esac
+}
 nitro_console_by_tag
-result INFO reads "$(grep -c get-console-output "$sd/aws.log")"`
-	if got, out := m2eProof(t, body); !strings.Contains(got, "INFO reads 3") {
-		t.Errorf("results %q, want 3 console reads\n%s", got, out)
+result INFO reads "$(tr '\n' ' ' < "$sd/reads")"`
+	want := "INFO reads read i-0000000000000005 read i-0000000000000002 read i-0000000000000009 "
+	if got, out := m2eProof(t, body); !strings.Contains(got, want) {
+		t.Errorf("results %q, want %q\n%s", got, want, out)
+	}
+}
+
+// Each AWS call of the Nitro evidence has a connect and a read timeout:
+// the evidence must never hold the step on a slow or unreachable
+// endpoint. Every aws line of nitro_boot_evidence and nitro_console_by_tag
+// has both flags.
+func TestM2EKSNitroEvidenceAWSCallsAreBounded(t *testing.T) {
+	calls := 0
+	for _, fn := range []string{"nitro_boot_evidence", "nitro_console_by_tag"} {
+		for _, line := range strings.Split(shellFunc(t, "m2-eks/m2-eks.sh", fn), "\n") {
+			if !strings.Contains(line, "aws ec2 ") || strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			calls++
+			for _, flag := range []string{"--cli-connect-timeout 10 ", "--cli-read-timeout 30 "} {
+				if !strings.Contains(line, flag) {
+					t.Errorf("%s: an AWS call without %q: %s", fn, strings.TrimSpace(flag), strings.TrimSpace(line))
+				}
+			}
+		}
+	}
+	if calls != 3 {
+		t.Errorf("%d AWS calls in the Nitro evidence, want 3 (the console by node, the list by tag, the console by tag)", calls)
 	}
 }

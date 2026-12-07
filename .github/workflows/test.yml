@@ -224,6 +224,11 @@ jobs:
               # helm_chart_release_test checks the guide names the chart
               # reference release.yml publishes.
               - 'docs/src/content/docs/kubernetes/index.mdx'
+              # eks_nitro_node_test.go checks the user-data examples on
+              # these pages stay ASCII (cloud-init drops or rewrites other
+              # characters in a MIME part).
+              - 'docs/src/content/docs/**/hardware-isolation-on-eks.mdx'
+              - 'docs/src/content/docs/kubernetes/production.mdx'
             # The Helm chart, the images and the runtime supervisor: the
             # kubernetes job lints the chart and runs it on kind.
             kubernetes:

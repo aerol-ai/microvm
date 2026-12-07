@@ -118,11 +118,14 @@ wants() {
 
 # switch_machine <machine> <label>: cordon the machine; the operator
 # decommissions its worker, which moves (or recreates) its sandboxes; once
-# the worker's pod is gone, uncordon, and wait for a new worker there. As
+# the worker's pod is gone, uncordon, and wait (900 s at most) for the
+# new worker Serving: on that machine, or, if Karpenter removes the empty
+# machine (switch_back), on another one, with the pool back to size. As
 # m1-eks.sh does it.
 switch_machine() {
-  local m="$1" label="$2" old t0
+  local m="$1" label="$2" old t0 before need to
   old="$(worker_on "$m")"
+  before="$(worker_pods | tr '\n' ' ')"; need="$(serving_workers)"
   t0=$(now)
   say "$label: cordon $m (worker $old)"
   node_cordon "$m"
@@ -131,8 +134,10 @@ switch_machine() {
     return 1
   fi
   say "$label: $old gone after $(( $(now) - t0 ))s; uncordon $m"
-  node_uncordon "$m"
-  wait_until 900 "a new worker on $m Serving" new_on "$m" "$old" || return 1
+  node_uncordon "$m" || true
+  wait_until 900 "a new worker Serving on $m, or elsewhere if $m is removed" switch_back "$m" "$old" "$before" "$need" || return 1
+  to="$(switched_to "$m" "$old" "$before")"
+  say "$label: ${to% *} Serving on ${to#* } $(( $(now) - t0 ))s after the cordon"
 }
 
 # --- cluster scenarios (both VM runtimes) ----------------------------------
@@ -403,14 +408,22 @@ f_stop_start() {
   [[ "$dry" == 1 ]] || sleep "$pause"
   stc="$(code_of "$(api POST "/v1/sandboxes/$s/start")")"
   [[ "$dry" == 1 ]] || wait_until 120 "$s answers after its start" answers "$s" || true
-  c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"; t1=$(now)
+  c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"
+  # A count that has not moved since the stop is a counter slow to run
+  # again, or one that died: read it once more 2 s later before judging.
+  if [[ "$3" == kept && "$dry" != 1 && "${c0:-x}" =~ ^[0-9]+$ && "$c1" == "$c0" ]]; then
+    sleep 2
+    c1="$(count_of "$s" || true)"
+  fi
+  t1=$(now)
   echo "stop $sc; status after it ${st:-none}; start $stc; counter $c0 -> $c1 over $((t1 - t0))s (pause ${pause}s)${nocount:+, none started: $nocount}; boot $b0 -> $b1; file $f" | ev "$evf"
   [[ "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ ]] || ok=0
   if [[ "$3" == kept ]]; then
     [[ -n "$b0" && "$b0" == "$b1" && "${c0:-x}" =~ ^[0-9]+$ && "${c1:-x}" =~ ^[0-9]+$ ]] || ok=0
-    # On from where it was (not reset), and short of the time that passed
-    # by at least half the pause (it did not count while stopped).
-    [[ "$ok" == 1 ]] && (( c1 >= c0 && c1 - c0 <= t1 - t0 - pause / 2 )) || ok=0
+    # On from where it was (not reset) and still counting (a counter that
+    # died in the stop stays where it was), and short of the time that
+    # passed by at least half the pause (it did not count while stopped).
+    [[ "$ok" == 1 ]] && (( c1 > c0 && c1 - c0 <= t1 - t0 - pause / 2 )) || ok=0
     if [[ "$dry" == 1 || "$ok" == 1 ]]; then
       result PASS "$p-pause-resume" "stop/start kept the memory: counter $c0 -> $c1 over $((t1 - t0))s with a ${pause}s pause, same boot ID"
     elif [[ -n "$nocount" && "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ && -n "$b0" && "$b0" == "$b1" ]]; then
@@ -432,11 +445,12 @@ f_stop_start() {
 # multiprocessing, Chromium and PostgreSQL fail without /dev/shm. A guest
 # answers one line, "shm:<lines>:<type>:<options>:<write>:<mqueue>": how
 # many /dev/shm lines /proc/mounts has, the first one's type and options,
-# 1 when a write to /dev/shm reads back, and 1 when /dev/mqueue is
-# mounted. devshm_probe asks it in a VM the host can exec into;
-# conf_program asks it in a sealed one, where no exec runs.
+# 1 when a write to /dev/shm reads back, and 1 when /dev/mqueue is an
+# mqueue mount (POSIX message queues). devshm_probe asks it in a VM the
+# host can exec into; conf_program asks it in a sealed one, where no exec
+# runs.
 # shellcheck disable=SC2016 # the guest's shell expands it, not this one
-devshm_probe='l=$(grep "^[^ ]* /dev/shm " /proc/mounts); n=$(printf "%s" "$l" | grep -c .); w=0; echo m2e > /dev/shm/m2e-probe 2>/dev/null && [ "$(cat /dev/shm/m2e-probe 2>/dev/null)" = m2e ] && w=1; rm -f /dev/shm/m2e-probe; q=0; grep -qs "^[^ ]* /dev/mqueue " /proc/mounts && q=1; set -- $l; echo "shm:$n:${3:-none}:${4:-none}:$w:$q"'
+devshm_probe='l=$(grep "^[^ ]* /dev/shm " /proc/mounts); n=$(printf "%s" "$l" | grep -c .); w=0; echo m2e > /dev/shm/m2e-probe 2>/dev/null && [ "$(cat /dev/shm/m2e-probe 2>/dev/null)" = m2e ] && w=1; rm -f /dev/shm/m2e-probe; q=0; grep -qs "^[^ ]* /dev/mqueue mqueue " /proc/mounts && q=1; set -- $l; echo "shm:$n:${3:-none}:${4:-none}:$w:$q"'
 
 # devshm_why <answer>: what is wrong with a guest's answer, against what
 # both inits mount (one tmpfs with nosuid, nodev, noexec and the 64 MiB
@@ -453,7 +467,7 @@ devshm_why() {
     [[ -z "$miss" ]] || why+="options $op lack $miss; "
   fi
   [[ "$w" == 1 ]] || why+="a write to /dev/shm did not read back; "
-  [[ "$q" == 1 ]] || why+="no /dev/mqueue; "
+  [[ "$q" == 1 ]] || why+="no mqueue mount on /dev/mqueue; "
   echo "${why%; }"
 }
 
@@ -463,12 +477,12 @@ devshm_result() {
   local why
   echo "$1 $3: ${2:-no answer}" | ev_add "$sd/evidence/devshm.txt"
   if [[ "$dry" == 1 ]]; then
-    result PASS "$1" "$3: dry run (want one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k, a write that reads back, and /dev/mqueue)"
+    result PASS "$1" "$3: dry run (want one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k, a write that reads back, and an mqueue mount on /dev/mqueue)"
     return 0
   fi
   if [[ "$2" != shm:* ]]; then result NOT-PROVEN "$1" "$3: the guest gave no answer${2:+ ($2)}"; return 0; fi
   why="$(devshm_why "$2")"
-  if [[ -z "$why" ]]; then result PASS "$1" "$3: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; /dev/mqueue mounted ($2)"
+  if [[ -z "$why" ]]; then result PASS "$1" "$3: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; mqueue on /dev/mqueue ($2)"
   else result FAIL "$1" "$3: $why ($2)"; fi
 }
 
@@ -653,7 +667,7 @@ s=[l[2]+':'+l[3]for l in m if l[1]=='/dev/shm']
 p='/dev/shm/m'
 try:open(p,'w').write(b);w=open(p).read()==b
 except OSError:w=0
-h='shm:%d:%s:%d:%d'%(len(s),(s+['none:none'])[0],w,'/dev/mqueue'in[l[1]for l in m])
+h='shm:%d:%s:%d:%d'%(len(s),(s+['none:none'])[0],w,['/dev/mqueue','mqueue']in[l[1:3]for l in m])
 d=(hashlib.sha256(e['M2E_CANARY'].encode()).hexdigest()+' '+b+' '+open(f).read()+' '+h).encode()
 for i in range(60):
  try:u.urlopen(u.Request(e['M2E_PUT'],d,method='PUT'),timeout=20);break

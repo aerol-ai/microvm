@@ -3,7 +3,9 @@ package safety
 import (
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -21,11 +23,12 @@ import (
 // list comes from the real cost.py. Each stubbed step logs "start <step>";
 // the one FAIL_STEP names fails as FAIL_HOW says: cmd (a command that
 // fails), return (return 1), sleep (sleeps, for a signal), or notproven
-// (writes NOT-PROVEN lines for two must items, one of them twice, and a
-// should item; notproven-fail adds a FAIL). x (what runs cluster.sh up)
-// fails for FAIL_STEP=up FAIL_HOW=cmd. cost_check returns 4 after the step
-// COST_STOP names; REFUSE=1 makes the estimate refuse. PRE_RESULTS is an
-// older run's lines, in m2.txt before this run starts.
+// (writes NOT-PROVEN lines for two must items, one of them twice, a
+// should item and one with no matrix row; notproven-fail adds a FAIL).
+// x (what runs cluster.sh up) fails for FAIL_STEP=up FAIL_HOW=cmd.
+// cost_check returns 4 after the step COST_STOP names; REFUSE=1 makes the
+// estimate refuse. PRE_RESULTS is an older run's lines, in m2.txt before
+// this run starts.
 func m2Harness(t *testing.T) string {
 	t.Helper()
 	src, err := os.ReadFile(k8sFile(t, "m2-eks", "m2-eks.sh"))
@@ -86,6 +89,7 @@ behave() {
         result NOT-PROVEN kvm-egress-imds "the control did not reach out"
         result NOT-PROVEN nitro-cap "no refusal"
         result NOT-PROVEN kvm-pause-resume "again"
+        result NOT-PROVEN kvm-brand-new-check "a check with no matrix row"
         [[ "$FAIL_HOW" != notproven-fail ]] || result FAIL kvm-snapshot "no image" ;;
     esac
   fi
@@ -227,7 +231,8 @@ func TestM2FailedCheckRunsToTheEnd(t *testing.T) {
 
 // NOT-PROVEN lines change no exit code (0 is no FAIL, 7 a FAIL), but the
 // end names this run's must items among them, once each, in m2.txt and on
-// screen: not a should item (nitro-cap), and not an older run's line.
+// screen, and any item the matrix has no row for: not a should item
+// (nitro-cap), and not an older run's line.
 func TestM2NotProvenMustItemsAreNamed(t *testing.T) {
 	for _, tc := range []struct {
 		how  string
@@ -241,7 +246,7 @@ func TestM2NotProvenMustItemsAreNamed(t *testing.T) {
 			if code := r.end(t); code != tc.code {
 				t.Errorf("exit %d, want %d:\n%s", code, tc.code, r.log(t))
 			}
-			want := "2 must item(s) NOT-PROVEN: kvm-pause-resume kvm-egress-imds"
+			want := "3 must item(s) NOT-PROVEN: kvm-pause-resume kvm-egress-imds kvm-brand-new-check(no-row)"
 			results, _ := os.ReadFile(filepath.Join(r.dir, "m2.txt"))
 			if !strings.Contains(string(results), "INFO not-proven-must "+want+"\n") {
 				t.Errorf("m2.txt lacks %q:\n%s", want, results)
@@ -265,20 +270,112 @@ func TestM2NotProvenMustItemsAreNamed(t *testing.T) {
 // "must, info", gives each item it names (some are patterns); should rows
 // and the settings and cost tables give none.
 func TestM2MustItemsComeFromTheMatrix(t *testing.T) {
-	out, code := m2eFuncs(t, "HERE="+shellQuote(k8sFile(t, "m2-eks")), []string{"must_items"}, `must_items | tr '\n' ' '`)
+	out, code := m2eFuncs(t, "HERE="+shellQuote(k8sFile(t, "m2-eks")), []string{"matrix_items", "must_items"}, `must_items | tr '\n' ' '`)
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	items := " " + out + " "
 	for _, w := range []string{"kvm-node-setup", "nitro-node-setup", "*-zones", "*-egress-imds", "kvm-pause-resume", "kvm-move-memory",
-		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-recreate", "leak-check-kms", "cost"} {
+		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-recreate", "leak-check-kms", "cost",
+		"*-drain", "*-egress", "conf-role-tag", "conf-image", "kms-down", "run-stopped", "*-features"} {
 		if !strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items lacks %s: %s", w, out)
 		}
 	}
-	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "nitro-n1-parked", "kvm", "all", "M2E_SCOPE", "must"} {
+	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "*-lease", "*-lease-agent", "nitro-n1-parked", "not-proven-must", "kvm", "all", "M2E_SCOPE", "must"} {
 		if strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items has %s: %s", w, out)
+		}
+	}
+	// With no tag: every row of the scenario matrix, and nothing from the
+	// cost and settings tables after it (an item named like a setting
+	// would count as having a row).
+	out, code = m2eFuncs(t, "HERE="+shellQuote(k8sFile(t, "m2-eks")), []string{"matrix_items"}, `matrix_items | tr '\n' ' '`)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	all := " " + out + " "
+	for _, w := range []string{"nitro-cap", "*-lease-agent", "not-proven-must", "kvm-node-setup", "run-stopped"} {
+		if !strings.Contains(all, " "+w+" ") {
+			t.Errorf("matrix_items lacks %s: %s", w, out)
+		}
+	}
+	for _, w := range []string{"kvm", "all", "M2E_SCOPE", "M2E_CEILING"} {
+		if strings.Contains(all, " "+w+" ") {
+			t.Errorf("matrix_items has %s, from outside the scenario matrix: %s", w, out)
+		}
+	}
+}
+
+// Every result line the M2-on-EKS kit can write has a row in README.md's
+// scenario matrix, so its tag is known: the end names a NOT-PROVEN must
+// item, and the owner reads what each line is for. The items come from
+// the code: each result, wants, refused, audited, disk_kept and
+// devshm_result call in m2-eks.sh, proof.sh and m1-lib.sh (a phase
+// variable, $p or $1, is any of kvm, nitro and conf), and each step name
+// (a step that fails writes a line with its own name).
+func TestM2EveryResultItemHasARow(t *testing.T) {
+	out, code := m2eFuncs(t, "HERE="+shellQuote(k8sFile(t, "m2-eks")), []string{"matrix_items"}, `matrix_items`)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	rows := strings.Fields(out)
+	hasRow := func(item string) bool {
+		for _, p := range rows {
+			if ok, _ := path.Match(p, item); ok {
+				return true
+			}
+		}
+		return false
+	}
+	call := regexp.MustCompile(`(?:^|[;{]|&&|\|\||\bthen|\belse|\bdo)\s*(?:result (?:PASS|FAIL|NOT-PROVEN|INFO|SKIP)|wants|refused|audited|disk_kept|devshm_result)\s+"?([a-z0-9${}_-]+)"?(?:\s|$)`)
+	literal := 0
+	for _, f := range [][]string{{"m2-eks", "m2-eks.sh"}, {"m2-eks", "proof.sh"}, {"m1", "m1-lib.sh"}} {
+		raw, err := os.ReadFile(k8sFile(t, f...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			for _, m := range call.FindAllStringSubmatch(line, -1) {
+				item := m[1]
+				switch {
+				case item == "$1" || item == "$item" || item == "$s" || item == "$core_step":
+					continue // a name passed through (a helper's item, a step's name)
+				case !strings.Contains(item, "$"):
+					literal++
+					if !hasRow(item) {
+						t.Errorf("%s:%d: %s has no row in README.md's scenario matrix", f[1], i+1, item)
+					}
+				default:
+					found := false
+					for _, phase := range []string{"kvm", "nitro", "conf"} {
+						concrete := strings.NewReplacer("${p}", phase, "$p", phase, "$1", phase).Replace(item)
+						if strings.Contains(concrete, "$") {
+							t.Errorf("%s:%d: an item of a form this test does not know: %s", f[1], i+1, item)
+							break
+						}
+						found = found || hasRow(concrete)
+					}
+					if !found {
+						t.Errorf("%s:%d: %s has no row in README.md's scenario matrix for kvm, nitro or conf", f[1], i+1, item)
+					}
+				}
+			}
+		}
+	}
+	if literal < 20 {
+		t.Errorf("found %d items by name; the pattern no longer matches how the kit writes its lines", literal)
+	}
+	steps, err := exec.Command("python3", "-I", k8sFile(t, "m2-eks", "cost.py"), "--phases", "kvm,nitro,confidential", "--list-steps").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range strings.Fields(string(steps)) {
+		if !hasRow(s) {
+			t.Errorf("step %s has no row in README.md's scenario matrix (a step that fails writes a FAIL line with its name)", s)
 		}
 	}
 }

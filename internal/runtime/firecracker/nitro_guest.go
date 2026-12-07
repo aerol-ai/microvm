@@ -55,10 +55,10 @@ import (
 // says DONE. The init then makes the disk the root, mounts what the agent
 // needs there itself, and runs toolboxd directly (no toolboxd-init, so no
 // file of the image runs first), and the create goes on as on any Nitro
-// VM. A document that fails a check
-// fails the boot, and the create or start unwinds as any failed one does.
-// Every measured boot, good or not, writes one guest_attestation record to
-// the audit log (GuestAttestationRecorder).
+// VM. A document that fails a check fails the boot, and the create or
+// start unwinds as any failed one does. Every measured boot, good or not,
+// writes one guest_attestation record to the audit log
+// (GuestAttestationRecorder).
 //
 // The direct mode and KVM do none of this (R18): every place below is
 // behind d.confidential().

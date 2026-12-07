@@ -243,8 +243,15 @@ func TestToolboxdInitMountsDevShm(t *testing.T) {
 	if s, q := at(shm), at(mqueue); !(dev < mkdir && mkdir < s && s < q && q < agent) {
 		t.Fatalf("toolboxd-init.sh order: devtmpfs@%d mkdir@%d shm@%d mqueue@%d exec@%d", dev, mkdir, s, q, agent)
 	}
-	if strings.Count(script, "mkdir -p ") != 1 {
-		t.Fatal("toolboxd-init.sh: one mkdir makes every folder under /dev; each command is a process on the boot path")
+	// Commands only: a comment may name mkdir -p without running it.
+	mkdirCalls := 0
+	for _, line := range strings.Split(script, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, "mkdir -p ") {
+			mkdirCalls++
+		}
+	}
+	if mkdirCalls != 1 {
+		t.Fatalf("toolboxd-init.sh runs mkdir -p on %d lines, want 1: one mkdir makes every folder under /dev; each command is a process on the boot path", mkdirCalls)
 	}
 
 	const kernel = "console=ttyS0 reboot=k panic=1 pci=off nomodules quiet init=/usr/local/bin/toolboxd-init"

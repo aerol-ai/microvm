@@ -89,8 +89,8 @@ says why.
 
 | Item | Scenario | Tag |
 |---|---|---|
-| `kvm-devshm`, `nitro-devshm` | a VM's `/proc/mounts` has one `/dev/shm`: a tmpfs with `nosuid`, `nodev`, `noexec` and `size=65536k` (the 64 MiB a container gets); a write there reads back; and `/dev/mqueue` is mounted (#1661). Python's multiprocessing, Chromium and PostgreSQL need it. A VM that gives no answer is `NOT-PROVEN`; `evidence/devshm.txt` has every answer | must |
-| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter that went on from where it was but missed the pause. The counter is a process writing to `/dev/shm`, or to `/tmp` on an older guest that mounts no `/dev/shm` (both memory); with none running, `NOT-PROVEN` and why | must |
+| `kvm-devshm`, `nitro-devshm` | a VM's `/proc/mounts` has one `/dev/shm`: a tmpfs with `nosuid`, `nodev`, `noexec` and `size=65536k` (the 64 MiB a container gets); a write there reads back; and `/dev/mqueue` is an `mqueue` mount (#1661). Python's multiprocessing, Chromium and PostgreSQL need it. A VM that gives no answer is `NOT-PROVEN`; `evidence/devshm.txt` has every answer | must |
+| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter that went on from where it was (it must have grown: a count that has not moved is read again 2 s later, and a counter that died in the stop fails) but missed the pause. The counter is a process writing to `/dev/shm`, or to `/tmp` on an older guest that mounts no `/dev/shm` (both memory); with none running, `NOT-PROVEN` and why | must |
 | `kvm-snapshot` | a snapshot of a VM with a file; a new VM from it has the file | must |
 | `nitro-stop-start-disk` | both calls 2xx, `stopped` in between; the start boots again from the kept disk: the file is there, a new boot ID | must |
 | `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB | must |
@@ -105,12 +105,13 @@ Each runs for both VM runtimes (`kvm-*` and `nitro-*`).
 |---|---|---|
 | `*-zones` | a VM on a worker in each of the two zones, each answering | must |
 | `*-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
+| `*-drain` | the drain can start: a Serving worker to drain (a `FAIL` when there is none). After the uncordon the kit waits (15 minutes at most) for the new worker on that machine, or, if Karpenter removes the empty machine (run m2e-1207b), on another one with the pool back to size | must |
 | `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on; with no counter running, `NOT-PROVEN` and why) | must |
 | `nitro-drain-recreate`, `nitro-drain-no-policy` | the same drain on Nitro: the recreate VM is made again elsewhere; what happens to one with no policy is written down (`INFO`) | must, info |
-| `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing | must |
+| `*-egress`, `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing. `*-egress` is the check as a whole: no two Serving workers (`FAIL`), or a control that reached nothing (`NOT-PROVEN`) | must |
 | `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
 | `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process | should |
-| `*-lease-fence`, `*-lease-cleanup` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. On Nitro the freeze stops the VM's Firecracker process (its devices), not its vCPUs, which run outside the machine's cgroups | should |
+| `*-lease`, `*-lease-fence`, `*-lease-cleanup`, `*-lease-agent` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. On Nitro the freeze stops the VM's Firecracker process (its devices), not its vCPUs, which run outside the machine's cgroups. `*-lease` is the check as a whole (no worker or no sandbox: `FAIL`; skipped with scope must); `*-lease-agent` is `INFO`: the worker's containers while its sandboxd was stopped | should |
 | - | a cut-off worker by network policy (M4's ClusterNetworkPolicy cut) | later: that cut is an Auto Mode feature in M4's proof; this run stops the agent instead |
 
 ### M3 confidential on the Nitro pool
@@ -124,6 +125,8 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 |---|---|---|
 | (core `conf-install`) | the chart in confidential mode, the KMS settings, and the cluster's issuer documents published where AWS STS reads them | must |
 | `conf-info` | `GET /v1/confidential`: available, with the sealed profile | must |
+| `conf-role-tag` | `PUT /v1/identity/roles/kms` allow-lists the role tag the run's role trusts | must |
+| `conf-image` | `python:3.12-alpine`'s digest read from ECR Public (a confidential create takes only an image named by digest) | must |
 | `conf-create-cli` | `aerolvm create --confidential=sealed --sealed-env ... --env-key-file ... --role-tag kms --aws-role-arn ...` makes a sandbox | must |
 | `conf-attest-release` | its audit log: a verified attestation and a token released after it | must |
 | `conf-no-exec` | an exec into the sealed sandbox is refused with the sealed profile's own message (a 409 alone could be "not running") | must |
@@ -131,6 +134,7 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 | `conf-devshm` | the same `/dev/shm` and `/dev/mqueue` check in the sealed guest (#1664). No exec runs there, so the program sends what it finds with its first PUT | must |
 | `conf-stop-start`, `conf-stop-start-release` | a stop and a start: KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
 | `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again | must |
+| `kms-down` | the run's KMS pieces removed, both keys scheduled for deletion (`down` tries again if this fails) | must |
 | - | the host-tamper legs (another box, no box, an unknown agent, the open profile, the PCR20 hand-off) | later: each needs a sandboxd restart with other settings or a host file edit; all passed on EC2 (run #3) |
 | - | NitroTPM worker attestation (M3c) | later: the EKS AMI is not an attestable AMI |
 
@@ -141,6 +145,14 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 | `leak-check` | after down, nothing of the run left in AWS: by its tags, by EKS's and Kubernetes' tags, and by each machine, volume and network interface ID the run recorded (`../m1/leak-check.sh --ids`) | must |
 | `leak-check-kms` | the KMS pieces gone; both keys pending deletion, as expected (`../m2/leak-check.sh`) | must (confidential) |
 | `cost` | the spend stayed under the stop | must |
+
+### The run itself
+
+| Item | Scenario | Tag |
+|---|---|---|
+| `up`, `build`, `base`, `*-nodes`, `*-install`, `*-verify`, `*-n1`, `*-features`, `*-cluster`, `*-off`, `kms-up`, `conf-proof`, `final`, `down` | every step ends without an error. A step that does not writes a `FAIL` line with its own name and exit code; a core step stops the run (a phase run then tears down), a check step's run goes on | must |
+| `run-stopped` | the projected spend stayed under the stop; if not, the run stops, tears down, and writes this `FAIL` line | must |
+| `not-proven-must` | `INFO`, at the end: the must items that are `NOT-PROVEN`, and any item with no row here | info |
 
 ### What cannot be tested on EKS, and why
 
@@ -240,7 +252,8 @@ the stop; 7 a check failed; any other code is a core step that failed (the
 run is torn down); 129, 130, 143 a hangup, Ctrl-C or TERM. A `NOT-PROVEN`
 line changes no exit code. But a `must` item that is not proven is not a
 go, so the run ends by naming them: an `INFO not-proven-must` line in
-`m2.txt`, and the same on screen.
+`m2.txt`, and the same on screen. An item the matrix has no row for is
+named too, as `<item>(no-row)`: nobody said it may be skipped.
 
 Settings (each is checked before anything runs):
 

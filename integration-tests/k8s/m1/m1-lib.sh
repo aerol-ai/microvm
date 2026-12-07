@@ -473,6 +473,53 @@ mode_of() { # split or single, from the agent's SB_PRIVILEGE_MODE
 }
 workers_in() { local p; for p in $(worker_pods); do [[ "$(mode_of "$p")" == "$1" ]] && echo "$p"; done; true; }
 serving() { [[ "$(kr -n "$ns" get aerolnode "$1" -o jsonpath='{.status.state}' 2>/dev/null)" == Serving ]]; }
+serving_workers() { local p n=0; for p in $(worker_pods); do serving "$p" && n=$((n + 1)); done; echo "$n"; }
+
+# --- a machine switch: cordon, the worker decommissioned, uncordon ----------------
+# After a switch the new worker usually comes up on the same machine. But
+# Karpenter may remove the machine once it is empty (run m2e-1207b's KVM
+# drain: the node was shut down and removed after the uncordon, and the
+# new worker came up on a new machine), and then waiting for a worker on
+# it waits the whole limit for nothing.
+# machine_leaving <machine>: its Node is gone or being deleted, or its
+# Karpenter NodeClaim is being deleted. A failed read counts as gone: then
+# a new worker anywhere, with the pool back to size, ends the wait, which
+# is right whether the machine is there or not.
+machine_leaving() {
+  local ts
+  ts="$(kr get node "$1" -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null)" || return 0
+  [[ -n "$ts" ]] && return 0
+  [[ -n "$(kr get nodeclaims.karpenter.sh -o jsonpath="{.items[?(@.status.nodeName==\"$1\")].metadata.deletionTimestamp}" 2>/dev/null || true)" ]]
+}
+# switch_back <machine> <old worker> <workers before> <Serving before>: the
+# worker that replaced <old> is Serving: on <machine>; or, when <machine>
+# is leaving, on any machine (a worker not among <workers before>), with
+# the pool back to as many Serving workers as before the switch.
+switch_back() {
+  local m="$1" old="$2" before="$3" need="$4" p n=0 new=""
+  p="$(worker_on "$m")"
+  [[ -n "$p" && "$p" != "$old" ]] && serving "$p" && return 0
+  machine_leaving "$m" || return 1
+  for p in $(worker_pods); do
+    serving "$p" || continue
+    n=$((n + 1))
+    [[ " $before " == *" $p "* ]] || new="$p"
+  done
+  [[ -n "$new" && "$n" -ge "$need" ]]
+}
+# switched_to <machine> <old worker> <workers before>: "<worker> <machine>"
+# of the worker that replaced <old>, once switch_back says it is there.
+switched_to() {
+  [[ "$dry" == 1 ]] && { echo "dry-worker $1"; return 0; }
+  local p
+  p="$(worker_on "$1")"
+  if [[ -n "$p" && "$p" != "$2" ]]; then echo "$p $1"; return 0; fi
+  for p in $(worker_pods); do
+    [[ " $3 " == *" $p "* ]] && continue
+    serving "$p" && { echo "$p $(machine_of "$p")"; return 0; }
+  done
+  echo "none none"
+}
 restarts() { kr -n "$workers" get pod "$1" -o jsonpath='{range .status.containerStatuses[*]}{.name}={.restartCount} {end}'; }
 uid_of() { [[ "$dry" == 1 ]] && { echo 00000000-0000-0000-0000-00000000d0d0; return 0; }; kr -n "$workers" get pod "$1" -o jsonpath='{.metadata.uid}'; }
 rt() { k -n "$workers" exec "$1" -c runtime -- "${@:2}"; }

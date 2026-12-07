@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -281,7 +282,11 @@ func TestNitroNodePerBootCheck(t *testing.T) {
 // only, in every file the repository has that holds a shell-script part
 // (Content-Type: text/x-shellscript: the stack, the kits' EC2NodeClasses,
 // the harness's Terraform and drills, the docs' examples), and in
-// nitro-node.sh, which the stack and Terraform put in one.
+// nitro-node.sh, which the stack and Terraform put in one. A docs page is
+// prose that may hold any character, so only its MIME parts are checked
+// (mdxMIMEPartLines). Each file the scan finds is in test.yml's
+// installer_harness filter, so a change to it alone (a docs-only PR) runs
+// this test.
 func TestNodeUserDataIsASCII(t *testing.T) {
 	root := repoRoot(t)
 	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
@@ -308,11 +313,120 @@ func TestNodeUserDataIsASCII(t *testing.T) {
 			t.Errorf("the scan did not find %s (it holds a shell-script part)", want)
 		}
 	}
+	filter := installerHarnessFilter(t)
 	for _, f := range files {
-		for i, line := range strings.Split(readRepoFile(t, strings.Split(f, "/")...), "\n") {
-			if r, bad := notUserDataASCII(line); bad {
-				t.Errorf("%s:%d has %q, which cloud-init 22.2.2 drops or rewrites in a MIME part: %s", f, i+1, r, line)
+		text := readRepoFile(t, strings.Split(f, "/")...)
+		lines := mdxMIMEPartLines(text)
+		if !strings.HasSuffix(f, ".mdx") {
+			lines = nil
+			for i, l := range strings.Split(text, "\n") {
+				lines = append(lines, numberedLine{i + 1, l})
 			}
+		} else if len(lines) == 0 {
+			t.Errorf("%s holds a shell-script part, but none was found to check", f)
+		}
+		for _, l := range lines {
+			if r, bad := notUserDataASCII(l.text); bad {
+				t.Errorf("%s:%d has %q, which cloud-init 22.2.2 drops or rewrites in a MIME part: %s", f, l.n, r, l.text)
+			}
+		}
+		if !slices.ContainsFunc(filter, func(p string) bool { return pathFilterMatch(p, f) }) {
+			t.Errorf("%s is not in test.yml's installer_harness filter: a change to it alone would not run this test", f)
+		}
+	}
+}
+
+type numberedLine struct {
+	n    int
+	text string
+}
+
+// mdxMIMEPartLines is each text/x-shellscript MIME part in a docs page:
+// from its Content-Type line to the line before the boundary (from the
+// multipart header's boundary="...") or the code fence that ends it.
+func mdxMIMEPartLines(page string) []numberedLine {
+	var out []numberedLine
+	boundary, in := "", false
+	for i, line := range strings.Split(page, "\n") {
+		trim := strings.TrimSpace(line)
+		if m := mimeBoundary.FindStringSubmatch(trim); m != nil {
+			boundary = m[1]
+		}
+		switch {
+		case !in && strings.HasPrefix(strings.ToLower(trim), "content-type: text/x-shellscript"):
+			in = true
+		case in && (strings.HasPrefix(trim, "```") || (boundary != "" && (trim == "--"+boundary || trim == "--"+boundary+"--"))):
+			in = false
+		}
+		if in {
+			out = append(out, numberedLine{i + 1, line})
+		}
+	}
+	return out
+}
+
+var mimeBoundary = regexp.MustCompile(`(?i)boundary="([^"]+)"`)
+
+// installerHarnessFilter is test.yml's installer_harness path filter: the
+// changes that run integration-tests/safety.
+func installerHarnessFilter(t *testing.T) []string {
+	t.Helper()
+	raw := readRepoFile(t, ".github", "workflows", "test.yml")
+	m := regexp.MustCompile(`(?s)\n            installer_harness:\n(.*?)\n            [a-z_]+:\n`).FindStringSubmatch(raw)
+	if m == nil {
+		t.Fatal("test.yml has no installer_harness filter")
+	}
+	var out []string
+	for _, l := range strings.Split(m[1], "\n") {
+		if p, ok := strings.CutPrefix(strings.TrimSpace(l), "- "); ok {
+			out = append(out, strings.Trim(p, `'"`))
+		}
+	}
+	return out
+}
+
+// pathFilterMatch is the glob subset test.yml's filters use: a whole
+// path, a folder with /** after it, or a/**/b (any folders between,
+// none included).
+func pathFilterMatch(pattern, path string) bool {
+	if before, after, ok := strings.Cut(pattern, "/**/"); ok {
+		return strings.HasPrefix(path, before+"/") && (strings.TrimPrefix(path, before+"/") == after || strings.HasSuffix(path, "/"+after))
+	}
+	if folder, ok := strings.CutSuffix(pattern, "/**"); ok {
+		return strings.HasPrefix(path, folder+"/")
+	}
+	return pattern == path
+}
+
+// Only the MIME part of a docs page is user data: prose around it (an em
+// dash in a sentence) is not checked, the part is, and it ends at its
+// boundary or its code fence. The filter matcher reads test.yml's globs.
+func TestMDXMIMEPartLines(t *testing.T) {
+	page := "Prose \u2014 with a dash.\n\n```yaml\n  userData: |\n    MIME-Version: 1.0\n    Content-Type: multipart/mixed; boundary=\"//\"\n\n    --//\n" +
+		"    Content-Type: text/x-shellscript; charset=\"us-ascii\"\n\n    #!/bin/bash\n    echo a \u00a7 b\n\n    --//--\n    after \u2014 the part\n```\n\n```text\nContent-Type: text/x-shellscript\necho \u2014 no boundary\n```\nMore \u00a7 prose.\n"
+	var got []string
+	for _, l := range mdxMIMEPartLines(page) {
+		if _, bad := notUserDataASCII(l.text); bad {
+			got = append(got, strconv.Itoa(l.n))
+		}
+	}
+	if want := []string{"12", "20"}; !slices.Equal(got, want) {
+		t.Errorf("non-ASCII part lines %v, want %v (the two parts, not the prose or the line after the boundary)", got, want)
+	}
+	for _, tc := range []struct {
+		pattern, path string
+		want          bool
+	}{
+		{"packaging/eks/**", "packaging/eks/nitro-node.sh", true},
+		{"packaging/eks/**", "packaging/eksx/a", false},
+		{"docs/src/content/docs/**/hardware-isolation-on-eks.mdx", "docs/src/content/docs/hardware-isolation-on-eks.mdx", true},
+		{"docs/src/content/docs/**/hardware-isolation-on-eks.mdx", "docs/src/content/docs/a/b/hardware-isolation-on-eks.mdx", true},
+		{"docs/src/content/docs/**/hardware-isolation-on-eks.mdx", "docs/src/content/docs/a/other.mdx", false},
+		{"docs/src/content/docs/kubernetes/production.mdx", "docs/src/content/docs/kubernetes/production.mdx", true},
+		{"docs/src/content/docs/kubernetes/production.mdx", "docs/src/content/docs/kubernetes/values.mdx", false},
+	} {
+		if got := pathFilterMatch(tc.pattern, tc.path); got != tc.want {
+			t.Errorf("pathFilterMatch(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)
 		}
 	}
 }
