@@ -21,8 +21,23 @@
 VM_IMAGE="$ALPINE"
 
 # vm <runtime> [extra json]: a create body for one VM of 1 vCPU and 512 MiB
-# (Nitro's floor is 256 MiB, in 2 MiB steps).
+# (Nitro's floor is 256 MiB, in 2 MiB steps). That is the Nitro parked
+# pool's shape (values-nitro.yaml), so on Nitro most such creates take a
+# parked VM (#1668).
 vm() { echo "{\"runtime\":\"$1\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":512${2:+,$2}}"; }
+# cold_vm <runtime>: the same at 768 MiB, a shape no parked or warm pool
+# holds (the bench's cold creates use it too), for a check that finds a
+# VM's process on the machine by its sandbox ID. A claimed parked VM keeps
+# running under the parked ID it booted with (its Firecracker command line
+# says nitropark-<hex>, never the sandbox ID), so a grep for the sandbox
+# ID would find nothing and prove nothing.
+cold_vm() { echo "{\"runtime\":\"$1\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":768}"; }
+# parked_ids <machine>: the nitropark-<hex> IDs in the machine's process
+# command lines now: its worker's parked VMs, claimed or not.
+parked_ids() {
+  [[ "$dry" == 1 ]] && return 0
+  node_sh "$1" "grep -aoh '[n]itropark-[0-9a-f]*' /proc/[0-9]*/cmdline 2>/dev/null | sort -u" | grep -E '^nitropark-[0-9a-f]+$' | tr '\n' ' ' || true
+}
 
 # ev <file> / ev_add <file>: stdin, masked (each 12-digit number, the form
 # of an account ID, written as <account>), into an evidence file. Every
@@ -335,28 +350,34 @@ c_drain() {
 
 # c_lost_worker <phase> <runtime>: a worker pod force-deleted with two VMs
 # running leaves nothing of the old pod on its machine: no mount, network
-# namespace, pod folder, cgroup or process of it, and no Firecracker
-# process of either VM.
+# namespace, pod folder, cgroup or process of it, no Firecracker process
+# of either VM, and (Nitro) none of the old worker's parked VMs. The two
+# VMs are cold_vm's shape, so no pool answers them and their processes
+# carry their sandbox IDs. The parked VMs are found by the nitropark IDs
+# the machine ran before the delete: a new worker's parked VMs get new
+# IDs, so they do not count.
 c_lost_worker() {
-  local p="$1" rt="$2" w m uid u s1 s2 newuid check out="$sd/evidence/$1-lost-worker.txt"
+  local p="$1" rt="$2" w m uid u s1 s2 newuid check pk="" i out="$sd/evidence/$1-lost-worker.txt"
   w="$(first_worker)" || { result FAIL "$p-lost-worker" "no Serving worker"; return 0; }
   m="$(machine_of "$w")"; uid="$(uid_of "$w")"; u="${uid//-/_}"
-  s1="$(pin_to "$w" create "$(vm "$rt")")"; made "$s1"
-  s2="$(pin_to "$w" create "$(vm "$rt")")"; made "$s2"
+  s1="$(pin_to "$w" create "$(cold_vm "$rt")")"; made "$s1"
+  s2="$(pin_to "$w" create "$(cold_vm "$rt")")"; made "$s2"
+  for i in $(parked_ids "$m"); do pk+=" -e '$(idpat "$i")'"; done
   k -n "$workers" annotate pod "$w" aerolvm.io/force-delete=true --overwrite >/dev/null
   if ! k -n "$workers" delete pod "$w" --grace-period=0 --force --wait=true --timeout=180s >/dev/null; then
     result FAIL "$p-lost-worker" "the pod did not go within 180 s"; drop_made; return 0
   fi
   [[ "$dry" == 1 ]] || sleep 30
   newuid="$(kr -n "$workers" get pods -l app.kubernetes.io/component=worker --field-selector "spec.nodeName=$m" -o jsonpath='{.items[0].metadata.uid}' 2>/dev/null || true)"
-  check="m=\$(grep -e '$uid' /proc/1/mountinfo | grep -v '${newuid:-none}' | wc -l);
-d=\$(ls -d /var/lib/kubelet/pods/$uid 2>/dev/null | wc -l);
-c=\$(find /sys/fs/cgroup -name '*$u*' 2>/dev/null | wc -l);
-p=\$(grep -l '$u' /proc/[0-9]*/cgroup 2>/dev/null | wc -l);
-f=\$(grep -la -e '$(idpat "$s1")' -e '$(idpat "$s2")' /proc/[0-9]*/cmdline 2>/dev/null | wc -l);
-echo \"LOST mounts=\$m poddir=\$d cgroups=\$c procs=\$p vms=\$f\""
+  check="m=\$(grep -e '$uid' /proc/1/mountinfo | grep -v '${newuid:-none}' | wc -l | tr -d ' ');
+d=\$(ls -d /var/lib/kubelet/pods/$uid 2>/dev/null | wc -l | tr -d ' ');
+c=\$(find /sys/fs/cgroup -name '*$u*' 2>/dev/null | wc -l | tr -d ' ');
+p=\$(grep -l '$u' /proc/[0-9]*/cgroup 2>/dev/null | wc -l | tr -d ' ');
+f=\$(grep -la -e '$(idpat "$s1")' -e '$(idpat "$s2")' /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ');
+k=\$(grep -la -e '[n]o-such-parked-vm'$pk /proc/[0-9]*/cmdline 2>/dev/null | wc -l | tr -d ' ');
+echo \"LOST mounts=\$m poddir=\$d cgroups=\$c procs=\$p vms=\$f parked=\$k\""
   node_sh "$m" "$check" | ev "$out"
-  if [[ "$dry" == 1 ]] || grep -q 'LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0' "$out"; then
+  if [[ "$dry" == 1 ]] || grep -q 'LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0' "$out"; then
     result PASS "$p-lost-worker" "worker $w force-deleted with 2 VMs running left nothing on its machine ($(tr '\n' ' ' < "$out" 2>/dev/null))"
   else result FAIL "$p-lost-worker" "left on the machine: $(tr '\n' ' ' < "$out")"; fi
   wait_until 900 "a new worker on $m Serving" new_on "$m" "$w" || say "lost-worker: no new worker on $m yet"

@@ -47,7 +47,9 @@ one() {
   t1=$(now)
   code="$(tail -1 <<<"$out")"
   id="$(sed '$d' <<<"$out" | jq -r '.id // empty' 2>/dev/null)"
-  timing="$(grep -i '^server-timing:' "$hdr" | tr -d '\r' | cut -c1-400)"
+  # The whole header: a claim's fc_parked and fc_egress stages come late
+  # in it, and the parked bar reads them (m2-eks.sh nitro_parked_bar).
+  timing="$(grep -i '^server-timing:' "$hdr" | tr -d '\r' | cut -c1-2000)"
   rm -f "$hdr"
   if [[ "$label" == *-warm ]] && [[ "$timing" != *fc_parked* && "$timing" != *fc_warm_acquire* ]]; then
     label="$label-miss"

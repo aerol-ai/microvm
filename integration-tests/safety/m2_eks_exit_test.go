@@ -296,12 +296,12 @@ func TestM2MustItemsComeFromTheMatrix(t *testing.T) {
 	items := " " + out + " "
 	for _, w := range []string{"kvm-node-setup", "nitro-node-setup", "*-zones", "*-egress-imds", "kvm-pause-resume", "kvm-move-memory",
 		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-no-policy", "nitro-recreate-refused", "kvm-failover", "leak-check-kms", "cost",
-		"*-drain", "*-egress", "conf-role-tag", "conf-image", "kms-down", "run-stopped", "*-features"} {
+		"nitro-n1-parked", "*-drain", "*-egress", "conf-role-tag", "conf-image", "kms-down", "run-stopped", "*-features"} {
 		if !strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items lacks %s: %s", w, out)
 		}
 	}
-	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "*-lease", "*-lease-agent", "nitro-n1-parked", "not-proven-must", "kvm", "all", "M2E_SCOPE", "must"} {
+	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "*-lease", "*-lease-agent", "not-proven-must", "kvm", "all", "M2E_SCOPE", "must"} {
 		if strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items has %s: %s", w, out)
 		}
@@ -477,6 +477,12 @@ func TestM2RefusesAPythonWithoutBoto3(t *testing.T) {
 		if strings.Contains("\n"+log, not) {
 			t.Errorf("%q after the refusal (nothing may run, no AWS call):\n%s", not, log)
 		}
+	}
+	// A run of conf-proof alone (no kms-up in its steps) uses the presigned
+	// link, so it needs boto3 too.
+	r = startM2(t, []string{"conf-proof"}, "KIT_PY_STUB="+py)
+	if code := r.end(t); code != 2 || !strings.Contains(r.log(t), "bad the confidential phase's KMS helpers run on "+py+", which has no boto3") {
+		t.Errorf("a conf-proof run without boto3: exit %d, want 2 (refused):\n%s", code, r.log(t))
 	}
 	r = startM2(t, []string{"kvm"}, "KIT_PY_STUB="+py)
 	if code := r.end(t); code != 0 || strings.Contains(r.log(t), "boto3") {

@@ -922,6 +922,42 @@ nitro_cold_bar() {
     result PASS nitro-n1-cold-bar "cold create p50 $p50 ms, failed=0 of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"
   else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms, failed=${failed:-unknown} of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"; fi
 }
+# nitro_parked_bar <bench dir> <warm creates>: the parked pool answers the
+# bench's warm creates (vm-bench.sh warm: the pool's image and shape, one
+# create every 5 s or so after a 20 s refill; a hit says fc_parked in its
+# Server-Timing). The pool holds 2 VMs (values-nitro.yaml) and refills one
+# after each claim, so a refill has two gaps, 10 s or more, before the pool
+# runs dry; SP-B booted a parked VM in about 0.7 s. So every warm create
+# should hit. The bar allows as many misses as the pool holds (a refill
+# held off, a boot that fails once): at least <warm creates> - 2 hits, and
+# none is a FAIL. The detail gives the hit and miss p50s apart (n1-stats'
+# firecracker-nitro-warm and -warm-miss lines), and, for the hits, the p50
+# of the claim (fc_parked) and of the claim-time egress install
+# (fc_egress, #1668), from the N1T lines; each hit's stages go to
+# evidence/nitro-n1/parked-stages.txt.
+nitro_parked_bar() {
+  local dir="$1" n="$2" hits need hp50 mp50 claim egress
+  hits="$(grep -cE '^N1 firecracker-nitro-warm [0-9]+: [0-9]+ ms$' "$dir/bench.log" 2>/dev/null || true)"
+  need=$(( n > 2 ? n - 2 : 1 ))
+  hp50="$(sed -nE 's/^firecracker-nitro-warm: .* p50=([0-9.]+).*/\1/p' "$dir/bench-stats.txt" 2>/dev/null | head -n 1)"
+  mp50="$(sed -nE 's/^firecracker-nitro-warm-miss: .* p50=([0-9.]+).*/\1/p' "$dir/bench-stats.txt" 2>/dev/null | head -n 1)"
+  { grep -E '^N1T firecracker-nitro-warm [0-9]+ ' "$dir/bench.log" 2>/dev/null || true; } |
+    sed -nE 's/^N1T firecracker-nitro-warm ([0-9]+) .*/\1 &/p' |
+    while read -r i line; do
+      echo "$i fc_parked=$(grep -oE 'fc_parked;dur=[0-9.]+' <<<"$line" | cut -d= -f2) fc_egress=$(grep -oE 'fc_egress;dur=[0-9.]+' <<<"$line" | cut -d= -f2)"
+    done | ev "$dir/parked-stages.txt"
+  claim="$(stage_p50 fc_parked "$dir/parked-stages.txt")"; egress="$(stage_p50 fc_egress "$dir/parked-stages.txt")"
+  local detail="$hits of $n warm creates from the parked pool (want at least $need); hit p50 ${hp50:-none} ms, miss p50 ${mp50:-none} ms; on the hits, fc_parked p50 ${claim:-none} ms, fc_egress p50 ${egress:-none} ms"
+  if [[ "${hits:-0}" -ge "$need" ]]; then result PASS nitro-n1-parked "$detail"
+  elif [[ "${hits:-0}" == 0 ]]; then result FAIL nitro-n1-parked "no warm create came from the parked pool: $detail"
+  else result FAIL nitro-n1-parked "$detail"; fi
+}
+# stage_p50 <stage> <stages file>: the median of the stage's durations, in
+# ms, or nothing.
+stage_p50() {
+  sed -nE "s/.* $1=([0-9.]+)( .*)?\$/\\1/p" "$2" 2>/dev/null | sort -n |
+    awk '{a[NR]=$1} END {if (NR) print a[int((NR+1)/2)]}'
+}
 step_nitro_n1() {
   gate
   local out="$sd/evidence/nitro-n1"
@@ -935,9 +971,7 @@ step_nitro_n1() {
   n1_stats nitro "$out/bench.log" "firecracker-nitro-cold=${M2E_N1_COLD:-20},firecracker-nitro-burst=${M2E_N1_BURST:-10},firecracker-nitro-exec=${M2E_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && return 0
   nitro_cold_bar "$out/bench-stats.txt"
-  if grep -q '^N1 firecracker-nitro-warm ' "$out/bench.log"; then
-    result INFO nitro-n1-parked "$(grep -E '^firecracker-nitro-warm(-miss)?:' "$out/bench-stats.txt" | tr '\n' ';')"
-  else result FAIL nitro-n1-parked "no create came from the parked pool: $(grep -E '^firecracker-nitro-warm' "$out/bench-stats.txt" | tr '\n' ';')"; fi
+  nitro_parked_bar "$out" "${M2E_N1_WARM:-20}"
 }
 
 step_kvm_features() {

@@ -1648,7 +1648,8 @@ func TestM2EKSNitroColdBarReadsN1Stats(t *testing.T) {
 	pre := "sd=" + shellQuote(sd) + "\ndry=0\nREAL=" + shellQuote(real) + `
 gate() { :; }; bench_up() { :; }; bench() { :; }
 n1_stats() { printf '%s' "$REAL" > "${2%.log}-stats.txt"; }
-result() { echo "RESULT $*"; }`
+result() { echo "RESULT $*"; }
+nitro_parked_bar() { :; } # TestM2EKSNitroParkedBar grades it`
 	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "step_nitro_n1"}, "step_nitro_n1"); code != 0 || !strings.Contains(out, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms") {
 		t.Errorf("step_nitro_n1: exit %d, %q", code, out)
 	}
@@ -1795,6 +1796,165 @@ c_lease kvm firecracker
 result INFO creates "[$(cat "$sd/creates" 2>/dev/null)]"`)
 	if !strings.Contains(got, `"failover":{"policy":"recreate"}`) || !strings.Contains(got, "FAIL kvm-lease no sandbox") {
 		t.Errorf("KVM's lease check changed: %q\n%s", got, out)
+	}
+}
+
+// A claimed Nitro parked VM keeps running under the parked ID it booted with
+// (nitropark-<hex>; #1668), so the lost-worker check cannot find it by its
+// sandbox ID. Its two VMs are now cold_vm's 768 MiB (a shape no pool holds,
+// so their processes carry their IDs), and the old worker's parked VMs are
+// found by the nitropark IDs the machine ran before the delete. The node
+// check runs for real here, against fake /proc trees before and after the
+// delete; a new worker's parked VM (a new ID) does not count.
+func TestM2EKSLostWorkerFindsParkedVMs(t *testing.T) {
+	procs := func(t *testing.T, root string, cmdlines map[string]string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, "proc", "1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(root, "proc", "1", "mountinfo"), "1 0 0:1 / / rw - overlay overlay rw\n")
+		if err := os.MkdirAll(filepath.Join(root, "cg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for pid, cl := range cmdlines {
+			if err := os.MkdirAll(filepath.Join(root, "proc", pid), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(root, "proc", pid, "cmdline"), strings.ReplaceAll(cl, " ", "\x00")+"\x00")
+			mustWrite(t, filepath.Join(root, "proc", pid, "cgroup"), "0::/kubepods/other\n")
+		}
+	}
+	before := map[string]string{
+		"101": "firecracker --id sb-one", "102": "firecracker --id sb-two",
+		"201": "firecracker --id nitropark-aaa111", "202": "firecracker --id nitropark-bbb222",
+	}
+	for _, tc := range []struct {
+		name  string
+		after map[string]string
+		want  string
+	}{
+		{"clean, a new worker's parked VM", map[string]string{"301": "firecracker --id nitropark-ccc333"},
+			"PASS nitro-lost-worker worker w1 force-deleted with 2 VMs running left nothing on its machine (LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=0"},
+		{"a claimed parked VM left", map[string]string{"202": "firecracker --id nitropark-bbb222", "301": "firecracker --id nitropark-ccc333"},
+			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=0 parked=1"},
+		{"a VM left", map[string]string{"101": "firecracker --id sb-one"},
+			"FAIL nitro-lost-worker left on the machine: LOST mounts=0 poddir=0 cgroups=0 procs=0 vms=1 parked=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := t.TempDir()
+			procs(t, filepath.Join(r, "before"), before)
+			procs(t, filepath.Join(r, "after"), tc.after)
+			body := "R=" + shellQuote(r) + `
+first_worker() { echo w1; }; machine_of() { echo m1; }; uid_of() { echo 1111-2222; }; worker_pods() { echo w1; }
+api_cordon() { :; }; api_uncordon() { :; }; wait_until() { return 0; }; new_on() { return 0; }
+create() { echo "$1" >> "$sd/creates"; local n; n="$(wc -l < "$sd/creates" | tr -d ' ')"; [[ "$n" == 1 ]] && echo sb-one || echo sb-two; }
+api() { echo 200; echo '{}'; }
+k() { [[ "$*" == *" delete pod w1 "* ]] && : > "$sd/deleted"; return 0; }
+kr() { :; }
+node_sh() {
+  local c="$2" P="$R/before"
+  [[ -f "$sd/deleted" ]] && P="$R/after"
+  c="${c//\/proc\//$P/proc/}"; c="${c//\/var\/lib\/kubelet\/pods/$P/pods}"; c="${c//\/sys\/fs\/cgroup/$P/cg}"
+  sh -c "$c"
+}
+c_lost_worker nitro firecracker-nitro
+result INFO creates "$(tr '\n' '|' < "$sd/creates")"`
+			got, out := m2eProof(t, body)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+			if strings.Count(got, `"memory_mb":768}`) != 2 {
+				t.Errorf("the two VMs are not the cold shape (768 MiB): %q", got)
+			}
+		})
+	}
+}
+
+// nitro-n1-parked grades the bench's warm creates (#1668 made the parked
+// pool serve them): at least the warm count less 2 (the pool holds 2 and
+// refills one after each claim, with 5 s between creates), and none is a
+// FAIL. The detail has the hit and miss p50s apart, and the hits' claim
+// (fc_parked) and claim-time egress (fc_egress) p50s from Server-Timing.
+func TestM2EKSNitroParkedBar(t *testing.T) {
+	bench := func(hits, misses int) (string, string) {
+		var log strings.Builder
+		for i := 1; i <= hits; i++ {
+			fmt.Fprintf(&log, "N1 firecracker-nitro-warm %d: %d ms\n", i, 40+i)
+			fmt.Fprintf(&log, "N1T firecracker-nitro-warm %d code=201 id=sb-%d t0=1 t1=2 Server-Timing: cluster_reserve;dur=1.0, fc_egress;dur=%d.5, fc_parked;dur=%d.0;desc=hit, total;dur=40.0\n", i, i, 10+i, 20+i)
+		}
+		for i := hits + 1; i <= hits+misses; i++ {
+			fmt.Fprintf(&log, "N1 firecracker-nitro-warm-miss %d: %d ms\n", i, 900+i)
+			fmt.Fprintf(&log, "N1T firecracker-nitro-warm-miss %d code=201 id=sb-%d t0=1 t1=2 Server-Timing: fc_boot;dur=850.0\n", i, i)
+		}
+		stats := ""
+		if hits > 0 {
+			stats += fmt.Sprintf("firecracker-nitro-warm: n=%d failed=0 p50=%d p90=1 p99=1\n", hits, 40+(hits+1)/2)
+		}
+		if misses > 0 {
+			stats += fmt.Sprintf("firecracker-nitro-warm-miss: n=%d failed=0 p50=905 p90=1 p99=1\n", misses)
+		}
+		return log.String(), stats
+	}
+	for _, tc := range []struct {
+		name         string
+		hits, misses int
+		want         string
+	}{
+		{"every create hit", 20, 0, "RESULT PASS nitro-n1-parked 20 of 20 warm creates from the parked pool (want at least 18); hit p50 50 ms, miss p50 none ms; on the hits, fc_parked p50 30.0 ms, fc_egress p50 20.5 ms"},
+		{"two misses", 18, 2, "RESULT PASS nitro-n1-parked 18 of 20 warm creates from the parked pool (want at least 18); hit p50 49 ms, miss p50 905 ms"},
+		{"three misses", 17, 3, "RESULT FAIL nitro-n1-parked 17 of 20 warm creates from the parked pool (want at least 18)"},
+		{"no hit", 0, 20, "RESULT FAIL nitro-n1-parked no warm create came from the parked pool: 0 of 20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			log, stats := bench(tc.hits, tc.misses)
+			mustWrite(t, filepath.Join(dir, "bench.log"), log)
+			mustWrite(t, filepath.Join(dir, "bench-stats.txt"), stats)
+			pre := `result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }`
+			out, code := m2eFuncs(t, pre, []string{"stage_p50", "nitro_parked_bar"}, "nitro_parked_bar "+shellQuote(dir)+" 20")
+			if code != 0 || !strings.Contains(out, tc.want) {
+				t.Errorf("exit %d, %q, want %q", code, out, tc.want)
+			}
+			stages, _ := os.ReadFile(filepath.Join(dir, "parked-stages.txt"))
+			if got := strings.Count(string(stages), "fc_parked="); got != tc.hits {
+				t.Errorf("%d hits' stages written, want %d:\n%s", got, tc.hits, stages)
+			}
+		})
+	}
+	// The step itself grades it, after the cold bar.
+	sd := t.TempDir()
+	log, stats := bench(20, 0)
+	pre := "sd=" + shellQuote(sd) + "\ndry=0\nLOG=" + shellQuote(log) + "\nSTATS=" + shellQuote("firecracker-nitro-cold: n=20 failed=0 p50=1240 p90=1 p99=1\n"+stats) + `
+gate() { :; }; bench_up() { :; }
+bench() { [[ "$1" == warm ]] && printf '%s' "$LOG" >> "$3"; return 0; }
+n1_stats() { printf '%s' "$STATS" > "${2%.log}-stats.txt"; }
+result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }`
+	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "stage_p50", "nitro_parked_bar", "step_nitro_n1"}, "step_nitro_n1"); code != 0 ||
+		!strings.Contains(out, "RESULT PASS nitro-n1-cold-bar") || !strings.Contains(out, "RESULT PASS nitro-n1-parked 20 of 20") {
+		t.Errorf("step_nitro_n1: exit %d:\n%s", code, out)
+	}
+}
+
+// The bench keeps the parked pool's shape for its warm creates (they must
+// hit the pool) and another for its cold, burst and exec creates (they
+// must not), and the parked pool's shape in values-nitro.yaml is the one
+// vm() makes and not the one cold_vm() makes.
+func TestM2EKSBenchShapesMatchTheParkedPool(t *testing.T) {
+	values := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "values-nitro.yaml")
+	if !strings.Contains(values, "nitroParkedPool:\n      - { image: \"@@PARKED_IMAGE@@\", vcpus: 1, memoryMB: 512, count: 2 }") {
+		t.Fatalf("values-nitro.yaml's parked pool is not alpine, 1 vCPU, 512 MiB, count 2; this test and nitro_parked_bar assume it:\n%s", values)
+	}
+	bench := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "vm-bench.sh")
+	for _, want := range []string{`cold_mem="${VM_COLD_MEM:-768}"`, `warm_mem="${VM_WARM_MEM:-512}"`,
+		`one "$rt-warm" "$i" "$(shape "$warm_image" "$warm_mem")"`, `one "$rt-cold" "$i" "$(shape "$image" "$cold_mem")"`,
+		`one "$rt-burst" "$i" "$(shape "$image" "$cold_mem")"`, `post "$(shape "$image" "$cold_mem")"`} {
+		if !strings.Contains(bench, want) {
+			t.Errorf("vm-bench.sh lacks %s", want)
+		}
+	}
+	got, _ := m2eProof(t, `result INFO shapes "$(vm firecracker-nitro) $(cold_vm firecracker-nitro)"`)
+	if !strings.Contains(got, `"cpu":1,"memory_mb":512} {`) || !strings.Contains(got, `"cpu":1,"memory_mb":768}`) {
+		t.Errorf("vm() is not the parked shape or cold_vm() not 768 MiB: %q", got)
 	}
 }
 
