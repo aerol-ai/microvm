@@ -154,7 +154,8 @@ type machine interface {
 	// init's AWS calls resolve names with.
 	resolver(conf string) error
 	// switchRoot makes newRoot the root: /dev moves with it, and /proc,
-	// /sys, /tmp and /dev/pts are mounted there for the agent.
+	// /sys, /tmp, /dev/pts, /dev/shm and /dev/mqueue are mounted there for
+	// the agent and the sandbox's programs.
 	switchRoot() error
 	// envFile puts env in a sealed memfd the agent inherits across exec
 	// (not close-on-exec) and returns its number. It is in memory only:

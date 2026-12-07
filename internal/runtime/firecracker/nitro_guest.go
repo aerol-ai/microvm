@@ -52,8 +52,10 @@ import (
 // attestation document, checks it (pkg/nitroattest: AWS's root, the
 // signature, the nonce, the time, the published PCR0-2 and PCR6 and the
 // sandbox's PCR16-18), keeps it next to the VM (guestAttestationName), and
-// says DONE. The init then makes the disk the root and runs toolboxd-init,
-// and the create goes on as on any Nitro VM. A document that fails a check
+// says DONE. The init then makes the disk the root, mounts what the agent
+// needs there itself, and runs toolboxd directly (no toolboxd-init, so no
+// file of the image runs first), and the create goes on as on any Nitro
+// VM. A document that fails a check
 // fails the boot, and the create or start unwinds as any failed one does.
 // Every measured boot, good or not, writes one guest_attestation record to
 // the audit log (GuestAttestationRecorder).

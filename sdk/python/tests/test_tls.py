@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -47,17 +48,24 @@ class TLSOptionTests(unittest.TestCase):
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
         d = cls.dir
-        # Key usage on every certificate: Python 3.13+ verifies strictly.
-        _openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test-ca",
-                 "-addext", "basicConstraints=critical,CA:TRUE",
-                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                 "-keyout", "ca.key", "-out", "ca.pem", cwd=d)
+        # Python 3.13+ verifies strictly (RFC 5280): the CA needs key usage
+        # and a subject key identifier, and each certificate it signs an
+        # authority key identifier naming the CA's key. The CA's extensions
+        # come from this config alone: with -addext, an openssl whose default
+        # config adds its own (1.1.1) gives the CA duplicates.
+        with open(os.path.join(d, "ca.cnf"), "w") as f:
+            f.write("[req]\ndistinguished_name=dn\nx509_extensions=ca_ext\n[dn]\n[ca_ext]\n"
+                    "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+                    "subjectKeyIdentifier=hash\n")
+        _openssl("req", "-x509", "-config", "ca.cnf", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                 "-subj", "/CN=test-ca", "-keyout", "ca.key", "-out", "ca.pem", cwd=d)
         for name, extra in (("server", ["-addext", "subjectAltName=IP:127.0.0.1"]), ("client", [])):
             _openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}", "-keyout", f"{name}.key",
                      "-out", f"{name}.csr", *extra, cwd=d)
             ext = os.path.join(d, f"{name}.ext")
             with open(ext, "w") as f:
                 f.write("keyUsage=critical,digitalSignature,keyEncipherment\n")
+                f.write("subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n")
                 f.write("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n" if name == "server" else "extendedKeyUsage=clientAuth\n")
             _openssl("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
                      "-days", "2", "-out", f"{name}.pem", "-extfile", ext, cwd=d)
@@ -81,6 +89,9 @@ class TLSOptionTests(unittest.TestCase):
         context.load_cert_chain(self.path("server.pem"), self.path("server.key"))
         if require_client_cert:
             context.verify_mode = ssl.CERT_REQUIRED
+            # As strict as a Python 3.13+ client, so the client certificate
+            # is held to the same bar as the server's.
+            context.verify_flags |= ssl.VERIFY_X509_STRICT
             context.load_verify_locations(self.path("ca.pem"))
         server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -107,6 +118,23 @@ class TLSOptionTests(unittest.TestCase):
             with self.subTest(cert=cert):
                 client = self.client(url, ca_file=self.path("ca.pem"), client_cert=cert)
                 self.assertEqual(client.get("sb-1").id, "sb-1")
+
+    def test_the_certificates_pass_the_strict_checks_of_python_3_13(self):
+        # Python 3.13+ turns VERIFY_X509_STRICT on by default and older ones
+        # don't, so CI on Python 3.12 passed with certificates that 3.13+
+        # refuse. Turn it on here so any Python catches that.
+        url = self.serve(require_client_cert=True)
+        context = ssl.create_default_context(cafile=self.path("ca.pem"))
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.verify_flags |= ssl.VERIFY_X509_STRICT
+        context.load_cert_chain(self.path("client.pem"), self.path("client.key"))
+        port = int(url.rsplit(":", 1)[1])
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                # With TLS 1.3 the server checks the client certificate after
+                # the handshake, so read the reply to see that it said yes.
+                tls.sendall(b"GET /sandboxes/sb-1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                self.assertIn(b" 200 ", tls.recv(64))
 
     def test_the_options_also_come_from_config(self):
         url = self.serve(require_client_cert=True)

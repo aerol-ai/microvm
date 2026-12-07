@@ -1100,6 +1100,50 @@ func TestDriverPinsTheGuestPCRs(t *testing.T) {
 	}
 }
 
+// TestGuestShmMountsMatchToolboxdInit: every Firecracker guest gets the
+// same /dev/shm and /dev/mqueue a container gets. Two programs mount them:
+// toolboxd-init.sh on KVM and Nitro direct-mode guests, and the measured
+// init's switchRoot on confidential guests. They build separately (the
+// init from the standard library only, the script as text), so this is
+// what keeps their source, type and options in step.
+func TestGuestShmMountsMatchToolboxdInit(t *testing.T) {
+	root := repoRoot(t)
+	script := string(mustRead(t, filepath.Join(root, "internal", "runtime", "firecracker", "assets", "toolboxd-init.sh")))
+	init := string(mustRead(t, filepath.Join(root, "cmd", "aerolvm-guest-init", "sys_linux.go")))
+	flagNames := map[string]string{"syscall.MS_NOSUID": "nosuid", "syscall.MS_NODEV": "nodev", "syscall.MS_NOEXEC": "noexec"}
+	for _, target := range []string{"/dev/shm", "/dev/mqueue"} {
+		sh := regexp.MustCompile(`(?m)^\s*mount -t (\S+) -o (\S+) (\S+) ` + regexp.QuoteMeta(target) + ` `).FindStringSubmatch(script)
+		if sh == nil {
+			t.Errorf("toolboxd-init.sh mounts nothing with options on %s", target)
+			continue
+		}
+		goEntry := regexp.MustCompile(`\{"([^"]+)", "` + regexp.QuoteMeta(target) + `", "([^"]+)", ([^,]+), "([^"]*)"\}`).FindStringSubmatch(init)
+		if goEntry == nil {
+			t.Errorf("cmd/aerolvm-guest-init's switchRootMounts has no %s entry", target)
+			continue
+		}
+		var goOpts []string
+		for _, f := range strings.Split(goEntry[3], "|") {
+			f = strings.TrimSpace(f)
+			name, ok := flagNames[f]
+			if !ok {
+				t.Fatalf("switchRootMounts %s: flag %q has no mount option name here; add it", target, f)
+			}
+			goOpts = append(goOpts, name)
+		}
+		if goEntry[4] != "" {
+			goOpts = append(goOpts, strings.Split(goEntry[4], ",")...)
+		}
+		shOpts := strings.Split(sh[2], ",")
+		slices.Sort(goOpts)
+		slices.Sort(shOpts)
+		if sh[1] != goEntry[2] || sh[3] != goEntry[1] || !slices.Equal(shOpts, goOpts) {
+			t.Errorf("%s differs: toolboxd-init.sh mounts %s %q with %v; the measured init mounts %s %q with %v",
+				target, sh[1], sh[3], shOpts, goEntry[2], goEntry[1], goOpts)
+		}
+	}
+}
+
 // TestAgentImageTakesThePinnedMeasuredGuest: the aerolvm image carries the
 // EIF confidential VMs boot, the one the release built and checked
 // (guest-kernel.yml), and only through the SHA-256 that
