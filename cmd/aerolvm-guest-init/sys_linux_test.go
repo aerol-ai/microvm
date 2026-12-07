@@ -570,7 +570,7 @@ func TestSwitchRoot(t *testing.T) {
 			calls = append(calls, "move "+source+" "+target)
 			return fail["move "+source]
 		}
-		calls = append(calls, "mount "+fstype+" "+target+" "+data)
+		calls = append(calls, fmt.Sprintf("mount %s %s %s %#x", fstype, target, data, flags))
 		return syscall.EBUSY // best effort: ignored
 	})
 	swap(t, &sysUnmount, func(target string, flags int) error {
@@ -590,14 +590,15 @@ func TestSwitchRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "move /dev " + dir + "/dev,umount /proc,umount /sys,cd " + dir + ",move . /,chroot .,cd /," +
-		"mount proc /proc ,mount sysfs /sys ,mount tmpfs /tmp ,mount devpts /dev/pts newinstance,ptmxmode=0666,mode=0620,gid=5"
+		"mount proc /proc  0x0,mount sysfs /sys  0x0,mount tmpfs /tmp  0x0,mount devpts /dev/pts newinstance,ptmxmode=0666,mode=0620,gid=5 0x0," +
+		"mount tmpfs /dev/shm mode=1777,size=65536k 0xe,mount mqueue /dev/mqueue  0xe"
 	if got := strings.Join(calls, ","); got != want {
 		t.Errorf("calls\n got %s\nwant %s", got, want)
 	}
 	if removed != len(initrdFiles) || initrdFiles[0] != "/init" {
 		t.Errorf("removed %d of the initramfs's %d files", removed, len(initrdFiles))
 	}
-	if strings.Join(made, " ") != "/proc /sys /tmp /dev/pts" {
+	if strings.Join(made, " ") != "/proc /sys /tmp /dev/pts /dev/shm /dev/mqueue" {
 		t.Errorf("made %v", made)
 	}
 	for _, step := range []string{"move /dev", "cd " + dir, "move .", "chroot", "cd /"} {
