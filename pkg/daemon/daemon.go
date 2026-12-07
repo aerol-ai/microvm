@@ -2280,6 +2280,12 @@ func (a *firecrackerPoolAdapter) ListOwnerPrefix(ctx context.Context, prefix str
 	return out, nil
 }
 
+// ReleaseIfOwned is the sweep's free: only while owner still holds that
+// TAP (tap.Pool ReleaseIfOwned).
+func (a *firecrackerPoolAdapter) ReleaseIfOwned(ctx context.Context, owner, tapName string) (bool, error) {
+	return a.inner.ReleaseIfOwned(ctx, owner, tapName)
+}
+
 func (a *firecrackerPoolAdapter) Get(ctx context.Context, sandboxID string) (*fcruntime.TapSlot, error) {
 	s, err := a.inner.Get(ctx, sandboxID)
 	if err != nil || s == nil {

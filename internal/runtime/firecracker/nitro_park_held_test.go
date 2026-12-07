@@ -4,15 +4,36 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
+	"github.com/aerol-ai/microvm/pkg/capacity"
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
+
+// heldClock moves retryDue's clock on: each round runs an hour after the
+// last, past any held VM's backoff (nitroParkedHeldMaxBackoff) and past
+// any the refill set on the real clock.
+var heldClock atomic.Int64
+
+// retryDue runs one round of retryHeld at a time when every held VM is
+// due a try.
+func retryDue(d *Driver) {
+	d.retryHeld(context.Background(), time.Now().Add(time.Duration(heldClock.Add(1))*time.Hour))
+}
 
 // The address of a parked VM whose block cannot be forgotten is not handed
 // to the next create: its slot is held out of the pool (and the pool, here,
@@ -88,12 +109,12 @@ func TestNitroParkedFailedForgetKeepsTheSlot(t *testing.T) {
 			}
 			// While the block still will not come off, the retry keeps the
 			// slot; once it can, the refill frees the slot.
-			pf.d.retryHeld(context.Background())
+			retryDue(pf.d)
 			if len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 1 || counter(metricNitroParkStuck)-stuck != 1 {
 				t.Fatal("a retry whose clear failed freed the slot")
 			}
 			pf.rules.forgetErr = nil
-			pf.d.retryHeld(context.Background())
+			retryDue(pf.d)
 			if got := pf.rules.effective(ip); got != "open" || len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 || counter(metricNitroParkStuck) != stuck {
 				t.Fatalf("after the retry the address holds %q, parked owners %v, stuck %d (want %d)",
 					got, pf.tap.ownersWith(nitroParkedTapPrefix), counter(metricNitroParkStuck), stuck)
@@ -140,7 +161,7 @@ func TestNitroParkedHeldVMIsRetried(t *testing.T) {
 		}
 		kills := vm.kills
 		for range 5 {
-			pf.d.retryHeld(context.Background())
+			retryDue(pf.d)
 		}
 		if vm.kills-kills != 3 || strings.Count(logs.String(), "giving up on a held VM") != 1 {
 			t.Fatalf("killed %d more times, want 3; logs %s", vm.kills-kills, logs.String())
@@ -159,7 +180,7 @@ func TestNitroParkedHeldVMIsRetried(t *testing.T) {
 	t.Run("a later kill works: everything goes back", func(t *testing.T) {
 		stuck := counter(metricNitroParkStuck)
 		pf, vm, ip, logs := stuckVM(t)
-		pf.d.retryHeld(context.Background()) // still fails
+		retryDue(pf.d) // still fails
 		vm.fakeVMM.killErr = nil
 		pf.host.mu.Lock()
 		removes := pf.host.removeCalls
@@ -171,7 +192,7 @@ func TestNitroParkedHeldVMIsRetried(t *testing.T) {
 		pf.tap.mu.Lock()
 		pf.tap.relErr = errors.New("store busy (fake)")
 		pf.tap.mu.Unlock()
-		pf.d.retryHeld(context.Background())
+		retryDue(pf.d)
 		pf.host.mu.Lock()
 		removed := pf.host.removeCalls - removes
 		pf.host.mu.Unlock()
@@ -186,7 +207,7 @@ func TestNitroParkedHeldVMIsRetried(t *testing.T) {
 		pf.tap.mu.Lock()
 		pf.tap.relErr = nil
 		pf.tap.mu.Unlock()
-		pf.d.retryHeld(context.Background())
+		retryDue(pf.d)
 		if pf.rules.effective(ip) != "open" || len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 {
 			t.Fatalf("address %q, parked owners %v", pf.rules.effective(ip), pf.tap.ownersWith(nitroParkedTapPrefix))
 		}
@@ -254,12 +275,12 @@ func TestSweepNitroParkedKeepsALiveVM(t *testing.T) {
 			if counter(metricNitroParkStuck)-stuck != 1 || !strings.Contains(logs.String(), "still runs") {
 				t.Fatalf("stuck +%d; logs %s", counter(metricNitroParkStuck)-stuck, logs.String())
 			}
-			pf.d.retryHeld(context.Background())
+			retryDue(pf.d)
 			if kills != 1 || pf.rules.effective(s.GuestIP) != "blocked" {
 				t.Fatalf("kills %d, address %q", kills, pf.rules.effective(s.GuestIP))
 			}
 			killErr = nil
-			pf.d.retryHeld(context.Background())
+			retryDue(pf.d)
 			if pf.rules.effective(s.GuestIP) != "open" || len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 || counter(metricNitroParkStuck) != stuck {
 				t.Fatalf("after the kill: address %q, owners %v", pf.rules.effective(s.GuestIP), pf.tap.ownersWith(nitroParkedTapPrefix))
 			}
@@ -268,7 +289,11 @@ func TestSweepNitroParkedKeepsALiveVM(t *testing.T) {
 }
 
 // AdoptRunningVMs notes a parked VM it could not kill, with a way to try
-// again; one it killed, and a VM of another kind, are not noted.
+// again; one it killed, and a VM of another kind, are not noted. The later
+// try ends that very VM, found by its pid and start time, and never a bare
+// pid: while the VM runs it gets the kill, and once it has exited and a
+// sandbox's VM has taken its pid over, the try counts the parked VM as
+// ended and leaves the new process alone.
 func TestAdoptRunningVMsNotesAParkedVMItCannotKill(t *testing.T) {
 	host := stubVMMHost(t)
 	d, _, _ := adoptDriver(t)
@@ -286,15 +311,128 @@ func TestAdoptRunningVMsNotesAParkedVMItCannotKill(t *testing.T) {
 		t.Fatalf("noted %v, want %s alone", d.parkedAlive, stuckID)
 	}
 	host.mu.Lock()
-	before := len(host.killed)
+	killed := len(host.killed)
 	host.mu.Unlock()
-	if err := d.parkedAlive[stuckID](); err == nil {
-		t.Fatal("the noted kill does not try the VM again")
+
+	// It still runs, and ignores the kill: the try fails, and the pool
+	// tries again.
+	saved := nitroLeftoverKillWait
+	nitroLeftoverKillWait = 20 * time.Millisecond
+	t.Cleanup(func() { nitroLeftoverKillWait = saved })
+	vm := newFakeProcess()
+	host.mu.Lock()
+	host.procs[300] = vm
+	host.mu.Unlock()
+	if err := d.parkedAlive[stuckID](); err == nil || !strings.Contains(err.Error(), "still runs") {
+		t.Fatalf("a VM that ignored the kill: %v", err)
+	}
+	if got := vm.sent(); !slices.Equal(got, []syscall.Signal{syscall.SIGKILL}) {
+		t.Fatalf("the VM got %v, want one SIGKILL", got)
+	}
+
+	// It exits, and a sandbox's VM takes pid 300 over (another start
+	// time): the try is done, and the new process gets nothing.
+	tenant := newFakeProcess(syscall.SIGKILL)
+	host.mu.Lock()
+	delete(host.procs, 300)
+	host.cmdlines[300] = []string{"/firecracker", "--id", "sb-live-tenant"}
+	host.mu.Unlock()
+	openProcess = func(pid int, ticks uint64) (liveProcess, error) {
+		if pid == 300 && ticks == 300*10+1 {
+			return tenant, nil
+		}
+		return nil, fmt.Errorf("pid %d is no longer the process that started at tick %d: %w", pid, ticks, errProcessGone)
+	}
+	if err := d.parkedAlive[stuckID](); err != nil {
+		t.Fatalf("a VM whose pid is another process's now: %v, want it counted as ended", err)
 	}
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	if len(host.killed) != before+1 || host.killed[len(host.killed)-1] != 300 {
-		t.Fatalf("killed %v", host.killed)
+	if len(tenant.sent()) != 0 || len(host.killed) != killed {
+		t.Fatalf("the tenant's VM got %v; bare-pid kills %v", tenant.sent(), host.killed[killed:])
+	}
+}
+
+// One try to end a parked VM an earlier sandboxd left: the VM is found
+// again by pid and start time (by the root helper in split mode) and only
+// then killed. A VM that exited, or whose pid names another process now,
+// counts as ended and gets no signal; a VM that does not exit, or a host
+// that cannot say, is an error, and the pool tries again.
+func TestLeftoverParkedKill(t *testing.T) {
+	saved, savedOpen := nitroLeftoverKillWait, openProcess
+	nitroLeftoverKillWait = 20 * time.Millisecond
+	t.Cleanup(func() { nitroLeftoverKillWait, openProcess = saved, savedOpen })
+	id, _ := newNitroParkedID()
+	rec := vmmRecord{SandboxID: id, PID: 300, StartTicks: 3000}
+	for _, tc := range []struct {
+		name string
+		// proc is the process the host opens for pid 300 at tick 3000; nil
+		// when the host answers openErr.
+		proc    *fakeProcess
+		openErr error
+		split   bool
+		wantErr string
+		wantSig bool
+	}{
+		{name: "the same VM still runs", proc: newFakeProcess(syscall.SIGKILL), wantSig: true},
+		{name: "it ignores the kill", proc: newFakeProcess(), wantErr: "still runs", wantSig: true},
+		{name: "the kill is refused", proc: func() *fakeProcess {
+			p := newFakeProcess()
+			p.sigErr = errors.New("operation not permitted (fake)")
+			return p
+		}(), wantErr: "operation not permitted", wantSig: true},
+		{name: "the pid is another process's", openErr: fmt.Errorf("pid 300: %w", errProcessGone)},
+		{name: "no such process", openErr: fmt.Errorf("pidfd_open 300: %w", syscall.ESRCH)},
+		{name: "the host cannot say", openErr: errors.New("pidfd_open 300: too many open files (fake)"), wantErr: "too many open files"},
+		{name: "split: the VM exited", split: true, openErr: fmt.Errorf("firecracker host %s pid 300: %w", id, hostproc.ErrGone)},
+		{name: "split: the helper cannot say", split: true, openErr: errors.New("root helper: connection refused (fake)"), wantErr: "connection refused"},
+		{name: "split: it still runs", split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := New(Config{RunDir: t.TempDir()}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			var helper *fakeSplit
+			if tc.split {
+				helper = newFakeSplit(t)
+				helper.openErr = tc.openErr
+				d.SetSplit(helper)
+				openProcess = func(int, uint64) (liveProcess, error) {
+					t.Fatal("split mode opened the process on the host")
+					return nil, nil
+				}
+			} else {
+				openProcess = func(pid int, ticks uint64) (liveProcess, error) {
+					if pid != 300 || ticks != 3000 {
+						t.Fatalf("opened pid %d at tick %d, want the record's 300 at 3000", pid, ticks)
+					}
+					if tc.proc == nil {
+						return nil, tc.openErr
+					}
+					return tc.proc, nil
+				}
+			}
+			err := d.leftoverParkedKill(rec)()
+			if (err != nil) != (tc.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if tc.proc != nil {
+				if got := tc.proc.sent(); tc.wantSig != slices.Equal(got, []syscall.Signal{syscall.SIGKILL}) {
+					t.Fatalf("signals %v, want a SIGKILL: %v", got, tc.wantSig)
+				}
+				tc.proc.mu.Lock()
+				closes := tc.proc.closes
+				tc.proc.mu.Unlock()
+				if closes != 1 {
+					t.Fatalf("closed %d times", closes)
+				}
+			}
+			if helper != nil {
+				// The helper is asked about the VM's own jail, and a VM it
+				// reports gone is not stopped.
+				if calls := helper.seen(); len(calls) != 1 || calls[0] != "open "+id {
+					t.Fatalf("helper calls %v, want one open of %s", calls, id)
+				}
+			}
+		})
 	}
 }
 
@@ -323,6 +461,21 @@ func TestNitroCreateRefusesAnIDAHeldVMHolds(t *testing.T) {
 		t.Fatalf("first create: %v, want errParkedVMStuck", err)
 	}
 	pf.rules.seen = nil
+	// The pool parks a new VM in the stuck one's place. A same-ID retry of
+	// the parked shape is refused before it claims: the new VM stays
+	// parked, untouched (no claim op reached it, and it was not ended).
+	p.refill(context.Background())
+	ready := p.readyIDs()
+	if len(ready) != 1 || ready[0] == vmID {
+		t.Fatalf("parked after the refill: %v", ready)
+	}
+	fresh := pf.vm(ready[0])
+	if _, err := pf.create(t, context.Background(), id, parkedShape(nil)); !errors.Is(err, errParkedVMStuck) {
+		t.Fatalf("same-ID retry of the parked shape: %v, want errParkedVMStuck", err)
+	}
+	if got, ops := p.readyIDs(), pf.dial.opsOf(pf.socketOf(fresh.id)); !slices.Equal(got, ready) || !slices.Equal(ops, []string{"ping"}) || fresh.shutdown {
+		t.Fatalf("the refused retry touched the pool: parked %v (was %v), new VM ops %v, ended %v", got, ready, ops, fresh.shutdown)
+	}
 	spawns := pf.spawns()
 	// The same-ID retry, for another image so it would boot cold.
 	if _, err := pf.create(t, context.Background(), id, parkedShapeOf("alpine:3.20")); !errors.Is(err, errParkedVMStuck) {
@@ -338,14 +491,14 @@ func TestNitroCreateRefusesAnIDAHeldVMHolds(t *testing.T) {
 	// The VM stops; while its slot still cannot move off the ID, the ID
 	// stays refused. Once it moves, it is freed and the ID creates again.
 	vm.fakeVMM.killErr = nil
-	pf.d.retryHeld(context.Background())
+	retryDue(pf.d)
 	if !pf.d.heldSlotOwner(id) {
 		t.Fatal("a slot that could not move off the ID was let go")
 	}
 	pf.tap.mu.Lock()
 	pf.tap.transferErr = nil
 	pf.tap.mu.Unlock()
-	pf.d.retryHeld(context.Background())
+	retryDue(pf.d)
 	if _, err := pf.create(t, context.Background(), id, parkedShapeOf("alpine:3.20")); err != nil {
 		t.Fatalf("after the VM is gone: %v", err)
 	}
@@ -393,5 +546,267 @@ func TestSweepNitroParkedLogsItsFailures(t *testing.T) {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("no %q in %s", want, logs.String())
 		}
+	}
+}
+
+// A held VM's tries are spaced out: after each failed one the next waits
+// nitroParkedHeldBackoff, doubled per failure up to
+// nitroParkedHeldMaxBackoff, on the pool's clock, so a burst of refills
+// (every claim kicks one) spends one try, not all of them. The cap still
+// holds.
+func TestNitroParkedHeldRetryWaitsOutItsBackoff(t *testing.T) {
+	savedTries := nitroParkedHeldTries
+	nitroParkedHeldTries = 6
+	t.Cleanup(func() { nitroParkedHeldTries = savedTries })
+	pf := newParkFixture(t, 4)
+	p := pf.park(t, entry(1))
+	vmID := p.readyIDs()[0]
+	vm := pf.vm(vmID)
+	vm.fakeVMM.shutdownErr, vm.fakeVMM.killErr = errors.New("shutdown (fake)"), errors.New("kill (fake)")
+	pf.dial.refuse[pf.socketOf(vmID)] = "set_env"
+	stuck := counter(metricNitroParkStuck)
+	if _, err := pf.create(t, context.Background(), "sb-held", parkedShape(map[string]string{"K": "v"})); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	t.Cleanup(func() {
+		pf.d.held.mu.Lock()
+		delete(pf.d.held.m, vmID)
+		pf.d.held.mu.Unlock()
+		metricNitroParkStuck.Add(-1)
+	})
+	if counter(metricNitroParkStuck)-stuck != 1 {
+		t.Fatal("the VM was not held")
+	}
+	kills := vm.kills
+	at := time.Unix(1_000_000, 0)
+	refillAt := func(when time.Time) {
+		p.now = func() time.Time { return when }
+		p.refill(context.Background())
+	}
+	// The first try is due at once; a burst at the same instant spends it.
+	for range 20 {
+		refillAt(at)
+	}
+	if vm.kills-kills != 1 {
+		t.Fatalf("a burst of refills killed %d times, want 1", vm.kills-kills)
+	}
+	// Each wait: 5 s, 10 s, 20 s, 40 s, then the 60 s cap.
+	for i, wait := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, time.Minute} {
+		refillAt(at.Add(wait - time.Millisecond))
+		if vm.kills-kills != i+1 {
+			t.Fatalf("try %d ran before its %s wait was over", i+2, wait)
+		}
+		at = at.Add(wait)
+		refillAt(at)
+		if vm.kills-kills != i+2 {
+			t.Fatalf("try %d did not run once its %s wait was over", i+2, wait)
+		}
+	}
+	// Six tries spent: none after, however late.
+	refillAt(at.Add(time.Hour))
+	if vm.kills-kills != 6 {
+		t.Fatalf("killed %d times, want the cap of 6", vm.kills-kills)
+	}
+}
+
+// A VM is held once: a second hold of it (the same entry, or a new one for
+// the same VM) neither counts it twice nor resets its tries and backoff.
+func TestNitroParkedHoldIsOncePerVM(t *testing.T) {
+	pf := newParkFixture(t, 4)
+	id, _ := newNitroParkedID()
+	s, err := pf.tap.Allocate(context.Background(), nitroParkedTapOwner(id), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck := counter(metricNitroParkStuck)
+	first := &heldVM{id: id, slot: s, tapOwner: nitroParkedTapOwner(id)}
+	if !pf.d.hold(first) {
+		t.Fatal("a slot on its parked owner was reported still the sandbox's")
+	}
+	t.Cleanup(func() {
+		pf.d.held.mu.Lock()
+		delete(pf.d.held.m, id)
+		pf.d.held.mu.Unlock()
+		metricNitroParkStuck.Add(-1)
+	})
+	next := time.Unix(2_000_000, 0)
+	pf.d.held.mu.Lock()
+	first.tries, first.nextTry = 3, next
+	pf.d.held.mu.Unlock()
+	pf.d.hold(first)
+	pf.d.hold(&heldVM{id: id, slot: s, tapOwner: nitroParkedTapOwner(id)})
+	pf.d.held.mu.Lock()
+	got := pf.d.held.m[id]
+	pf.d.held.mu.Unlock()
+	if got != first || got.tries != 3 || !got.nextTry.Equal(next) {
+		t.Fatalf("held %+v, want the first entry with its 3 tries", got)
+	}
+	if n := counter(metricNitroParkStuck) - stuck; n != 1 {
+		t.Fatalf("stuck +%d after three holds of one VM, want +1", n)
+	}
+}
+
+// A create refused because a held VM still holds its TAP slot is a
+// capacity answer: 503 with Retry-After, which clients and the cluster's
+// recreate retry, not the 400 of an unclassified error.
+func TestErrParkedVMStuckIsRetryable(t *testing.T) {
+	err := fmt.Errorf("firecracker runtime: sandbox sb-x: %w; the parked pool keeps trying to end it", errParkedVMStuck)
+	c := apihttp.Classify(err)
+	if c.Status != http.StatusServiceUnavailable || c.RetryAfter <= 0 {
+		t.Fatalf("classified %d (Retry-After %d), want 503 with Retry-After", c.Status, c.RetryAfter)
+	}
+	if !errors.Is(err, capacity.ErrCapacityExceeded) {
+		t.Fatal("not a capacity error")
+	}
+}
+
+// The sweep's list is a plain read, older than any change made after it.
+// A listed slot that changed hands before a step keeps its TAP device, its
+// address and its rules, and is never counted freed: moved to a sandbox
+// (before the sweep, after the TAP removal, or even during the clear, where
+// only the free can still tell), given back and taken by a sandbox, or
+// given back while its owner took another TAP.
+func TestSweepNitroParkedLeavesASlotThatChangedHands(t *testing.T) {
+	toSandbox := func(t *testing.T, pf *parkFixture, owner string) {
+		if _, err := pf.tap.Transfer(context.Background(), owner, "sb-x", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		move func(t *testing.T, pf *parkFixture, owner string)
+		// at is when the move runs: "act" before the sweep reaches the
+		// slot, "clear" after the TAP removal, "release" during the clear.
+		at          string
+		wantRemoves int
+	}{
+		{name: "moved to a sandbox before the sweep", at: "act", move: toSandbox},
+		{name: "moved to a sandbox after the TAP removal", at: "clear", move: toSandbox, wantRemoves: 1},
+		{name: "moved to a sandbox during the clear", at: "release", move: toSandbox, wantRemoves: 1},
+		{name: "freed and taken by a sandbox", at: "act", move: func(t *testing.T, pf *parkFixture, owner string) {
+			if err := pf.tap.Release(context.Background(), owner); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pf.tap.Allocate(context.Background(), "sb-x", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "the owner holds another TAP now", at: "act", move: func(t *testing.T, pf *parkFixture, owner string) {
+			if err := pf.tap.Release(context.Background(), owner); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"sb-x", owner} { // sb-x gets the listed slot again
+				if _, err := pf.tap.Allocate(context.Background(), id, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pf := newParkFixture(t, 4)
+			pf.tap.reuse = true
+			id, _ := newNitroParkedID()
+			owner := nitroParkedTapOwner(id)
+			s, err := pf.tap.Allocate(context.Background(), owner, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			listed := *s
+			_ = pf.rules.BlockAllEgress(s.GuestIP) // the new owner's own rule
+			pf.host.mu.Lock()
+			removes := pf.host.removeCalls
+			pf.host.mu.Unlock()
+			switch tc.at {
+			case "act":
+				tc.move(t, pf, owner)
+			case "clear":
+				pf.host.mu.Lock()
+				pf.host.onRemove = func(string) { tc.move(t, pf, owner) }
+				pf.host.mu.Unlock()
+			case "release":
+				var once sync.Once
+				pf.rules.seen = func(op, _ string) {
+					if op == "clear-egress" {
+						once.Do(func() { tc.move(t, pf, owner) })
+					}
+				}
+			}
+			if pf.d.sweepParkedSlot(context.Background(), owner, &listed) {
+				t.Fatal("reported freed a slot that changed hands")
+			}
+			got, _ := pf.tap.Get(context.Background(), "sb-x")
+			if got == nil || got.TapName != listed.TapName {
+				t.Fatalf("sb-x holds %+v, want %s", got, listed.TapName)
+			}
+			// During the clear only the free can still tell: the address
+			// was cleared before the move was seen.
+			if tc.at != "release" && pf.rules.effective(listed.GuestIP) != "blocked" {
+				t.Fatalf("sb-x's address was cleared: %q", pf.rules.effective(listed.GuestIP))
+			}
+			pf.host.mu.Lock()
+			removed := pf.host.removeCalls - removes
+			pf.host.mu.Unlock()
+			if removed != tc.wantRemoves {
+				t.Fatalf("TAP removes %d, want %d", removed, tc.wantRemoves)
+			}
+		})
+	}
+}
+
+// With no guest firewall on this start, the sweep cannot take an earlier
+// start's park block off a parked address (the kernel may still hold it),
+// so it frees no parked slot: each is held, counted in
+// aerolvm_nitro_pool_stuck, and no create is handed its address. A slot it
+// cannot read again is left as it is.
+func TestSweepNitroParkedHoldsSlotsWithoutAFirewall(t *testing.T) {
+	pf := newParkFixture(t, 4)
+	var logs bytes.Buffer
+	pf.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	pf.d.netRules = nil
+	id, _ := newNitroParkedID()
+	owner := nitroParkedTapOwner(id)
+	if _, err := pf.tap.Allocate(context.Background(), owner, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	stuck := counter(metricNitroParkStuck)
+	if n := pf.d.SweepNitroParked(context.Background()); n != 0 {
+		t.Fatalf("swept %d with no firewall", n)
+	}
+	t.Cleanup(func() {
+		pf.d.held.mu.Lock()
+		delete(pf.d.held.m, id)
+		pf.d.held.mu.Unlock()
+		metricNitroParkStuck.Add(-1)
+	})
+	if len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 1 || counter(metricNitroParkStuck)-stuck != 1 ||
+		!strings.Contains(logs.String(), "no guest firewall on this start") {
+		t.Fatalf("parked owners %v, stuck +%d; logs %s", pf.tap.ownersWith(nitroParkedTapPrefix), counter(metricNitroParkStuck)-stuck, logs.String())
+	}
+	// A held slot is not freed by a retry with no firewall either.
+	retryDue(pf.d)
+	if len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 1 {
+		t.Fatal("a retry with no firewall freed the slot")
+	}
+
+	pf.tap.mu.Lock()
+	pf.tap.getErr = errors.New("store busy (fake)")
+	pf.tap.mu.Unlock()
+	other, _ := newNitroParkedID()
+	pf.tap.mu.Lock()
+	pf.tap.owners[nitroParkedTapOwner(other)] = &TapSlot{TapName: "fctap-other", GuestIP: "172.16.99.2"}
+	pf.tap.mu.Unlock()
+	pf.host.mu.Lock()
+	removes := pf.host.removeCalls
+	pf.host.mu.Unlock()
+	stuck = counter(metricNitroParkStuck)
+	if pf.d.sweepParkedSlot(context.Background(), nitroParkedTapOwner(other), &TapSlot{TapName: "fctap-other", GuestIP: "172.16.99.2"}) ||
+		!strings.Contains(logs.String(), "not read again") {
+		t.Fatalf("a slot it could not read again: logs %s", logs.String())
+	}
+	pf.host.mu.Lock()
+	removed := pf.host.removeCalls - removes
+	pf.host.mu.Unlock()
+	if removed != 0 || counter(metricNitroParkStuck) != stuck {
+		t.Fatalf("a slot it could not read again was acted on: TAP removes %d, stuck +%d", removed, counter(metricNitroParkStuck)-stuck)
 	}
 }

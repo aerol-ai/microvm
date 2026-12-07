@@ -36,7 +36,9 @@ const nitroParkedDrainWait = 15 * time.Second
 // wireNitroParkedPool runs on a Nitro node only: a KVM node has no parked
 // pool and none of this runs there. It first frees what an earlier
 // sandboxd's parked VMs left (their TAP slots, their addresses' park block
-// and their run dirs; nothing when none were parked), then starts the pool
+// and their run dirs; nothing when none were parked; and, with no guest
+// firewall on this start, no slot: it cannot clear their addresses, so it
+// holds them, in aerolvm_nitro_pool_stuck), then starts the pool
 // when SB_FIRECRACKER_NITRO_PARKED_POOL lists shapes. stop ends the parked
 // VMs at shutdown; it is never nil.
 //

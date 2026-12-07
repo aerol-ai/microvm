@@ -85,3 +85,108 @@ func TestListFirecrackerTapSlotsByOwnerPrefix(t *testing.T) {
 		})
 	}
 }
+
+// The boot sweep frees a listed slot only while its owner still holds it
+// under the TAP it was listed with: a slot that moved to a sandbox, or an
+// owner that now holds another TAP, is left alone and reported as not
+// freed. A second free of the same slot changes nothing.
+func TestReleaseFirecrackerTapSlotIfOwned(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(300, 0).UTC()
+	const parked = "nitro-parked:nitropark-a"
+	for _, tc := range []struct {
+		name      string
+		move      func(t *testing.T, st *Store) // runs between the list and the free
+		owner     string
+		tap       string
+		wantFreed bool
+		wantOwner map[string]string // tap -> owner after the free ("" = free)
+		wantErr   bool
+	}{
+		{name: "still owned", owner: parked, tap: "tap0", wantFreed: true,
+			wantOwner: map[string]string{"tap0": "", "tap1": "sb-1"}},
+		{name: "moved to a sandbox", owner: parked, tap: "tap0",
+			move: func(t *testing.T, st *Store) {
+				if _, err := st.TransferFirecrackerTapSlot(ctx, parked, "sb-x", now); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantOwner: map[string]string{"tap0": "sb-x", "tap1": "sb-1"}},
+		{name: "owner holds another TAP", owner: parked, tap: "tap1",
+			wantOwner: map[string]string{"tap0": parked, "tap1": "sb-1"}},
+		{name: "already free", owner: parked, tap: "tap0",
+			move: func(t *testing.T, st *Store) {
+				if err := st.ReleaseFirecrackerTapSlot(ctx, parked); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantOwner: map[string]string{"tap0": "", "tap1": "sb-1"}},
+		{name: "no owner", owner: "", tap: "tap0", wantErr: true,
+			wantOwner: map[string]string{"tap0": parked, "tap1": "sb-1"}},
+		{name: "no TAP", owner: parked, tap: "", wantErr: true,
+			wantOwner: map[string]string{"tap0": parked, "tap1": "sb-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestStore(t)
+			for i := range 3 {
+				if err := st.SeedFirecrackerTapSlot(ctx, FirecrackerTapSlot{
+					TapName: fmt.Sprintf("tap%d", i), CIDR: fmt.Sprintf("10.201.0.%d/30", i*4),
+					HostIP: fmt.Sprintf("10.201.0.%d", i*4+1), GuestIP: fmt.Sprintf("10.201.0.%d", i*4+2), VsockCID: uint32(3 + i),
+				}, now); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+			}
+			for _, owner := range []string{parked, "sb-1"} { // tap0, tap1
+				if _, err := st.AllocateFirecrackerTapSlot(ctx, owner, now); err != nil {
+					t.Fatalf("allocate %s: %v", owner, err)
+				}
+			}
+			if tc.move != nil {
+				tc.move(t, st)
+			}
+			freed, err := st.ReleaseFirecrackerTapSlotIfOwned(ctx, tc.owner, tc.tap)
+			if (err != nil) != tc.wantErr || freed != tc.wantFreed {
+				t.Fatalf("freed=%v err=%v, want freed=%v error=%v", freed, err, tc.wantFreed, tc.wantErr)
+			}
+			for _, owner := range []string{parked, "sb-x", "sb-1"} {
+				slot, err := st.GetFirecrackerTapSlotBySandbox(ctx, owner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := ""
+				for tap, o := range tc.wantOwner {
+					if o == owner {
+						want = tap
+					}
+				}
+				got := ""
+				if slot != nil {
+					got = slot.TapName
+				}
+				if got != want {
+					t.Fatalf("%s holds %q, want %q", owner, got, want)
+				}
+			}
+			if again, err := st.ReleaseFirecrackerTapSlotIfOwned(ctx, parked, "tap0"); tc.wantFreed && (again || err != nil) {
+				t.Fatalf("a second free reported freed=%v err=%v; it must change nothing", again, err)
+			}
+		})
+	}
+}
+
+// A store that cannot answer fails the sweep's list and free with an error,
+// never with an empty list or a "not freed": the sweep then keeps every
+// slot as it is.
+func TestTapOwnerPrefixCallsOnAClosedStore(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ListFirecrackerTapSlotsByOwnerPrefix(ctx, "nitro-parked:"); err == nil {
+		t.Fatal("list on a closed store: no error")
+	}
+	if freed, err := st.ReleaseFirecrackerTapSlotIfOwned(ctx, "nitro-parked:nitropark-a", "tap0"); err == nil || freed {
+		t.Fatalf("free on a closed store: freed=%v err=%v, want an error", freed, err)
+	}
+}

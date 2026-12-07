@@ -173,6 +173,8 @@ type fakeTapHost struct {
 	removeErr   error
 	lastTap     string
 	lastSlot    TapSlot
+	// onRemove runs after each Remove is counted, outside the lock.
+	onRemove func(tapName string)
 }
 
 func (h *fakeTapHost) Ensure(_ context.Context, slot TapSlot) error {
@@ -191,15 +193,14 @@ func (h *fakeTapHost) Ensure(_ context.Context, slot TapSlot) error {
 
 func (h *fakeTapHost) Remove(_ context.Context, tapName string) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.removeCalls++
-	if h.removeErr != nil {
-		err := h.removeErr
-		h.removeErr = nil
-		return err
+	err, hook := h.removeErr, h.onRemove
+	h.removeErr = nil
+	h.mu.Unlock()
+	if hook != nil {
+		hook(tapName)
 	}
-	_ = tapName
-	return nil
+	return err
 }
 
 // fakeVsockDialer returns an in-memory io.ReadWriteCloser pair seeded

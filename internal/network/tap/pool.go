@@ -176,10 +176,19 @@ func (p *Pool) Release(ctx context.Context, sandboxID string) error {
 	return p.st.ReleaseFirecrackerTapSlot(ctx, sandboxID)
 }
 
+// ReleaseIfOwned returns a slot to the pool only while sandboxID still
+// holds it under tapName, and reports whether it did. The Nitro parked
+// pool's boot sweep frees what it listed (ListOwnerPrefix) this way, so a
+// slot that changed hands after the list stays with its new owner
+// (store.ReleaseFirecrackerTapSlotIfOwned).
+func (p *Pool) ReleaseIfOwned(ctx context.Context, sandboxID, tapName string) (bool, error) {
+	return p.st.ReleaseFirecrackerTapSlotIfOwned(ctx, sandboxID, tapName)
+}
+
 // ListOwnerPrefix reports every slot whose owner starts with prefix, by
 // owner, and changes none. The Nitro parked pool finds its slots
 // ("nitro-parked:<vm>") this way at boot and frees them one by one
-// (Release). The prefix must hold a ':'
+// (ReleaseIfOwned). The prefix must hold a ':'
 // (store.ListFirecrackerTapSlotsByOwnerPrefix).
 func (p *Pool) ListOwnerPrefix(ctx context.Context, prefix string) (map[string]*Slot, error) {
 	raw, err := p.st.ListFirecrackerTapSlotsByOwnerPrefix(ctx, prefix)

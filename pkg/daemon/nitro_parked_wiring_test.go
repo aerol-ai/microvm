@@ -145,8 +145,9 @@ func TestRunGatesTheParkedPoolOnTheNodesFloor(t *testing.T) {
 	}
 }
 
-// The TAP pool adapter frees the parked pool's slots by owner prefix and
-// hands back their names, so the driver can remove the TAP devices.
+// The TAP pool adapter lists the parked pool's slots by owner prefix, with
+// their names, so the driver can remove the TAP devices, and frees one
+// only while its owner holds it under the listed TAP.
 func TestFirecrackerPoolAdapter_ListOwnerPrefix(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
@@ -169,5 +170,15 @@ func TestFirecrackerPoolAdapter_ListOwnerPrefix(t *testing.T) {
 	}
 	if _, err := adapter.ListOwnerPrefix(ctx, "sb-"); err == nil {
 		t.Fatal("a prefix a sandbox ID can start with was taken")
+	}
+	// The sweep's free: not under another TAP name, then under its own.
+	if freed, err := adapter.ReleaseIfOwned(ctx, owner, parked.TapName+"x"); err != nil || freed {
+		t.Fatalf("freed=%v err=%v under the wrong TAP", freed, err)
+	}
+	if freed, err := adapter.ReleaseIfOwned(ctx, owner, parked.TapName); err != nil || !freed {
+		t.Fatalf("freed=%v err=%v, want the slot freed", freed, err)
+	}
+	if s, _ := adapter.Get(ctx, owner); s != nil {
+		t.Fatal("the slot is still held")
 	}
 }

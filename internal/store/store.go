@@ -8828,16 +8828,43 @@ func (s *Store) ReleaseFirecrackerTapSlot(ctx context.Context, sandboxID string)
 	return nil
 }
 
+// ReleaseFirecrackerTapSlotIfOwned returns one slot to the pool only while
+// sandboxID still owns it under tapName, in one UPDATE on the writer, and
+// reports whether it freed it. The Nitro parked pool's boot sweep frees
+// what it listed this way: a slot that moved to another owner, or an owner
+// that holds another TAP by now, is left alone, and the sweep does not
+// count a free that changed no row.
+func (s *Store) ReleaseFirecrackerTapSlotIfOwned(ctx context.Context, sandboxID, tapName string) (bool, error) {
+	if sandboxID == "" || tapName == "" {
+		return false, errors.New("release firecracker tap slot if owned: sandbox_id and tap_name are required")
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE firecracker_tap_pool
+		SET sandbox_id = NULL, allocated_at = NULL
+		WHERE sandbox_id = ? AND tap_name = ?
+	`, sandboxID, tapName)
+	if err != nil {
+		return false, fmt.Errorf("release firecracker tap slot if owned: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("release firecracker tap slot if owned: %w", err)
+	}
+	return n > 0, nil
+}
+
 // ListFirecrackerTapSlotsByOwnerPrefix reports every slot whose owner starts
 // with prefix, owner (SandboxID) included, and changes none. The Nitro
 // parked pool keys its slots "nitro-parked:<vm>" and, at boot, decides slot
-// by slot which to free (ReleaseFirecrackerTapSlot): one whose VM still
-// runs, or whose address the firewall could not clear, stays. The prefix
-// must hold a ':', which no sandbox ID can (models.ValidateSandboxID), so a
-// sandbox's slot can never match. A plain read, on the read-only pool: it is
-// no claim path, as each free that follows is keyed by its owner
-// (ReleaseFirecrackerTapSlot, on the writer), so a list older than a
-// concurrent change frees nothing but that owner's slot.
+// by slot which to free: one whose VM still runs, or whose address the
+// firewall could not clear, stays. The prefix must hold a ':', which no
+// sandbox ID can (models.ValidateSandboxID), so a sandbox's slot can never
+// match. A plain read, on the read-only pool, and no claim path: the list
+// may be older than a change made after it, so the sweep acts on no entry
+// as listed. Before each step it reads the slot again by owner
+// (GetFirecrackerTapSlotBySandbox) and skips a slot whose owner or TAP
+// changed, and it frees with ReleaseFirecrackerTapSlotIfOwned, one UPDATE
+// on the writer that checks both.
 func (s *Store) ListFirecrackerTapSlotsByOwnerPrefix(ctx context.Context, prefix string) ([]FirecrackerTapSlot, error) {
 	if !strings.Contains(prefix, ":") {
 		return nil, fmt.Errorf("list firecracker tap slots by owner prefix: %q could match a sandbox ID; the prefix must hold a ':'", prefix)
