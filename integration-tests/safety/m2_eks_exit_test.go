@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // The M2-on-EKS kit's exit path (k8s/m2-eks/m2-eks.sh), run for real
@@ -296,12 +297,12 @@ func TestM2MustItemsComeFromTheMatrix(t *testing.T) {
 	items := " " + out + " "
 	for _, w := range []string{"kvm-node-setup", "nitro-node-setup", "*-zones", "*-egress-imds", "kvm-pause-resume", "kvm-move-memory",
 		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-no-policy", "nitro-recreate-refused", "kvm-failover", "leak-check-kms", "cost",
-		"*-drain", "*-egress", "conf-role-tag", "conf-image", "kms-down", "run-stopped", "*-features"} {
+		"nitro-n1-parked", "*-drain", "*-egress", "conf-role-tag", "conf-image", "kms-down", "run-stopped", "*-features"} {
 		if !strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items lacks %s: %s", w, out)
 		}
 	}
-	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "*-lease", "*-lease-agent", "nitro-n1-parked", "not-proven-must", "kvm", "all", "M2E_SCOPE", "must"} {
+	for _, w := range []string{"nitro-cap", "kvm-node-room-stack", "*-lost-worker", "*-lease-fence", "*-lease", "*-lease-agent", "not-proven-must", "kvm", "all", "M2E_SCOPE", "must"} {
 		if strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items has %s: %s", w, out)
 		}
@@ -478,6 +479,12 @@ func TestM2RefusesAPythonWithoutBoto3(t *testing.T) {
 			t.Errorf("%q after the refusal (nothing may run, no AWS call):\n%s", not, log)
 		}
 	}
+	// A run of conf-proof alone (no kms-up in its steps) uses the presigned
+	// link, so it needs boto3 too.
+	r = startM2(t, []string{"conf-proof"}, "KIT_PY_STUB="+py)
+	if code := r.end(t); code != 2 || !strings.Contains(r.log(t), "bad the confidential phase's KMS helpers run on "+py+", which has no boto3") {
+		t.Errorf("a conf-proof run without boto3: exit %d, want 2 (refused):\n%s", code, r.log(t))
+	}
 	r = startM2(t, []string{"kvm"}, "KIT_PY_STUB="+py)
 	if code := r.end(t); code != 0 || strings.Contains(r.log(t), "boto3") {
 		t.Errorf("a KVM-only run: exit %d, want 0 with no boto3 check:\n%s", code, r.log(t))
@@ -527,14 +534,18 @@ say() { echo "SAY $*"; }`
 
 // A Ctrl-C (SIGINT to the whole group) during a core step and during a
 // check tears a phase run down; a second Ctrl-C and a TERM while down runs
-// do not stop it (it runs in a session of its own).
+// do not stop it (it runs in a session of its own). The teardown starts in
+// a new bash that reads the whole kit again, after the exit handler's
+// credential refresh and evidence mask: about 2 s alone, and past
+// waitLog's 20 s once under the whole safety suite with bash 3.2 (review
+// of #1670), so down-start has 60 s.
 func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 	for _, step := range []string{"nitro-nodes", "kvm-cluster"} {
 		t.Run(step, func(t *testing.T) {
 			r := startM2(t, []string{"all"}, "FAIL_STEP="+step, "FAIL_HOW=sleep")
 			r.waitLog(t, "start "+step)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
-			r.waitLog(t, "down-start")
+			waitLogWithin(t, r, "down-start", time.Minute)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGINT)
 			_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
 			if code := r.end(t); code != 130 {
@@ -548,5 +559,17 @@ func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 				t.Errorf("the step went on after the Ctrl-C:\n%s", log)
 			}
 		})
+	}
+}
+
+// waitLogWithin is m1Run.waitLog with a deadline of its own.
+func waitLogWithin(t *testing.T, r m1Run, line string, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !strings.Contains(r.log(t), line) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q in the log after %s:\n%s\n%s", line, d, r.log(t), readLog(t, filepath.Join(r.dir, "out")))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

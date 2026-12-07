@@ -46,7 +46,9 @@
 # resources too (--include-managed-resources, as the lists do): an empty
 # answer then never means only "hidden", for an Auto Mode machine, volume
 # or interface that still runs (EC2's model documents the flag for all
-# three calls; the CLI this check requires has it).
+# three calls; the CLI this check requires has it). The wait for a machine
+# to end asks for managed resources too: its waiter polls DescribeInstances
+# (the CLI's waiters-2.json), which takes the flag.
 #
 # To delete what it finds:
 # integration-tests/k8s/cluster.sh down <name> again, then
@@ -184,7 +186,7 @@ still_there() {
   # Asked by ID, EC2 answered with nothing: it no longer knows it.
   [[ -n "$out" ]] || { echo "GONE $id"; return 0; }
   if [[ "$id" == i-* && "$out" == shutting-down ]] &&
-     aws ec2 wait instance-terminated --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --instance-ids "$id" >/dev/null 2>&1; then
+     aws ec2 wait instance-terminated --cli-connect-timeout 10 --cli-read-timeout 30 --include-managed-resources --region "$region" --instance-ids "$id" >/dev/null 2>&1; then
     out=terminated
   fi
   [[ "$id" == i-* && "$out" == terminated ]] || echo "$id ($out)"
