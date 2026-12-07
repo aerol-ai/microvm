@@ -407,32 +407,97 @@ func iToS(i int) string {
 	return string(d)
 }
 
-// ReleaseOwnerPrefix frees the Nitro parked pool's slots at boot and hands
-// back their TAP names; a sandbox's slot stays, and a prefix a sandbox ID
-// could start with is refused.
-func TestReleaseOwnerPrefix(t *testing.T) {
+// ListOwnerPrefix lists the Nitro parked pool's slots at boot, by owner, and
+// frees none: the sweep frees them one by one (Release), and keeps a slot
+// whose VM still runs or whose address will not clear. A sandbox's slot is
+// never listed, a slot the sweep keeps is listed again at the next boot,
+// and a prefix a sandbox ID could start with is refused.
+func TestListOwnerPrefix(t *testing.T) {
 	st := newTestStore(t)
 	p := New(st)
 	ctx := context.Background()
 	now := time.Now().UTC()
-	if err := p.Seed(ctx, SeedConfig{BaseCIDR: "172.16.0.0/24", PoolSize: 3}, now); err != nil {
+	if err := p.Seed(ctx, SeedConfig{BaseCIDR: "172.16.0.0/24", PoolSize: 4}, now); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	parked, err := p.Allocate(ctx, "nitro-parked:nitropark-1", now)
+	freed, err := p.Allocate(ctx, "nitro-parked:nitropark-1", now)
+	if err != nil {
+		t.Fatalf("allocate parked: %v", err)
+	}
+	kept, err := p.Allocate(ctx, "nitro-parked:nitropark-2", now)
 	if err != nil {
 		t.Fatalf("allocate parked: %v", err)
 	}
 	if _, err := p.Allocate(ctx, "sb-real", now); err != nil {
 		t.Fatalf("allocate sandbox: %v", err)
 	}
-	freed, err := p.ReleaseOwnerPrefix(ctx, "nitro-parked:")
-	if err != nil || len(freed) != 1 || freed[0].TapName != parked.TapName || freed[0].GuestIP != parked.GuestIP {
-		t.Fatalf("freed = %+v err=%v, want only %s", freed, err, parked.TapName)
+	before, _ := p.Stats(ctx)
+	listed, err := p.ListOwnerPrefix(ctx, "nitro-parked:")
+	if err != nil || len(listed) != 2 || listed["nitro-parked:nitropark-1"].TapName != freed.TapName ||
+		listed["nitro-parked:nitropark-2"].GuestIP != kept.GuestIP {
+		t.Fatalf("listed = %+v err=%v, want the two parked slots by owner", listed, err)
+	}
+	if after, _ := p.Stats(ctx); after != before {
+		t.Fatalf("pool %+v -> %+v; listing must free nothing", before, after)
+	}
+	// The sweep frees one and keeps the other.
+	if err := p.Release(ctx, "nitro-parked:nitropark-1"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := p.ListOwnerPrefix(ctx, "nitro-parked:")
+	if err != nil || len(again) != 1 || again["nitro-parked:nitropark-2"] == nil {
+		t.Fatalf("after one release, listed %+v err=%v; want the kept slot alone", again, err)
+	}
+	// The freed slot goes to the next owner; the kept one never does.
+	next, err := p.Allocate(ctx, "sb-next", now)
+	if err != nil || next.TapName == kept.TapName {
+		t.Fatalf("next allocation %+v err=%v; it must not get the kept slot", next, err)
 	}
 	if got, err := p.Get(ctx, "sb-real"); err != nil || got == nil {
 		t.Fatalf("the sandbox lost its slot: %+v err=%v", got, err)
 	}
-	if _, err := p.ReleaseOwnerPrefix(ctx, "sb-"); err == nil {
+	if _, err := p.ListOwnerPrefix(ctx, "sb-"); err == nil {
 		t.Fatal("a prefix a sandbox ID can start with was taken")
+	}
+}
+
+// The sweep frees a listed parked slot only while its owner still holds it
+// under the listed TAP: a slot moved to a sandbox after the list stays the
+// sandbox's, and the free reports false.
+func TestReleaseIfOwned(t *testing.T) {
+	st := newTestStore(t)
+	p := New(st)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := p.Seed(ctx, SeedConfig{BaseCIDR: "172.16.0.0/24", PoolSize: 4}, now); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	a, err := p.Allocate(ctx, "nitro-parked:nitropark-1", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := p.Allocate(ctx, "nitro-parked:nitropark-2", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := p.ListOwnerPrefix(ctx, "nitro-parked:")
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("listed %+v err=%v", listed, err)
+	}
+	// After the list, nitropark-2's slot goes to a sandbox.
+	if _, err := p.Transfer(ctx, "nitro-parked:nitropark-2", "sb-x", now); err != nil {
+		t.Fatal(err)
+	}
+	if freed, err := p.ReleaseIfOwned(ctx, "nitro-parked:nitropark-1", listed["nitro-parked:nitropark-1"].TapName); err != nil || !freed {
+		t.Fatalf("still-owned slot: freed=%v err=%v, want freed", freed, err)
+	}
+	if freed, err := p.ReleaseIfOwned(ctx, "nitro-parked:nitropark-2", listed["nitro-parked:nitropark-2"].TapName); err != nil || freed {
+		t.Fatalf("moved slot: freed=%v err=%v, want left alone", freed, err)
+	}
+	if got, err := p.Get(ctx, "sb-x"); err != nil || got == nil || got.TapName != b.TapName {
+		t.Fatalf("the sandbox lost the moved slot: %+v err=%v", got, err)
+	}
+	if got, _ := p.Get(ctx, "nitro-parked:nitropark-1"); got != nil {
+		t.Fatalf("freed slot %s still owned", a.TapName)
 	}
 }

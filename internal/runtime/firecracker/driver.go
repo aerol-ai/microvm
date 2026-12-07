@@ -208,6 +208,12 @@ type Driver struct {
 	// on (the egress deny floor, the node guard) are installed; the parked
 	// pool boots no VM until they are (SetNitroParkGate).
 	parkNetReady func() error
+	// held is the parked VMs, or their TAP slots, that could not be given
+	// back (heldVM); parkedAlive, by parked ID, the VMs an earlier
+	// sandboxd left that AdoptRunningVMs could not kill, with a way to
+	// try again. Nitro only; empty elsewhere.
+	held        nitroHeldSet
+	parkedAlive map[string]func() error
 }
 
 // TapPool is the interface Driver depends on for network allocation.
@@ -712,6 +718,13 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return nil, fmt.Errorf("firecracker runtime: %w", errGuestTokenMissing)
 	}
 	if d.nitro() {
+		// A retry under the ID of a create whose parked VM did not stop, and
+		// whose TAP slot could not move off that ID, would be handed that
+		// slot: refused while the VM is held (nitro_park.go heldSlotOwner).
+		if d.heldSlotOwner(allocID) {
+			return nil, fmt.Errorf("firecracker runtime: sandbox %s: %w; the parked pool keeps trying to end it, and the next sandboxd start frees the slot for good",
+				allocID, errParkedVMStuck)
+		}
 		// A parked VM of this image and shape skips the boot (nitro_park.go).
 		if state, hit, err := d.claimParked(ctx, req, allocID, toolboxToken); err != nil {
 			return nil, err

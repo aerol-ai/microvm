@@ -28,6 +28,8 @@ type fakeProcess struct {
 	done    chan struct{}
 	once    sync.Once
 	closes  int
+	// sigErr is what Signal returns, after the signal is recorded.
+	sigErr error
 }
 
 func newFakeProcess(exitOn ...syscall.Signal) *fakeProcess {
@@ -41,12 +43,12 @@ func newFakeProcess(exitOn ...syscall.Signal) *fakeProcess {
 func (p *fakeProcess) Signal(sig syscall.Signal) error {
 	p.mu.Lock()
 	p.signals = append(p.signals, sig)
-	exit := p.exitOn[sig]
+	exit, err := p.exitOn[sig], p.sigErr
 	p.mu.Unlock()
 	if exit {
 		p.exit()
 	}
-	return nil
+	return err
 }
 
 func (p *fakeProcess) exit()                 { p.once.Do(func() { close(p.done) }) }

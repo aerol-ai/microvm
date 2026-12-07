@@ -173,6 +173,8 @@ type fakeTapHost struct {
 	removeErr   error
 	lastTap     string
 	lastSlot    TapSlot
+	// onRemove runs after each Remove is counted, outside the lock.
+	onRemove func(tapName string)
 }
 
 func (h *fakeTapHost) Ensure(_ context.Context, slot TapSlot) error {
@@ -191,15 +193,14 @@ func (h *fakeTapHost) Ensure(_ context.Context, slot TapSlot) error {
 
 func (h *fakeTapHost) Remove(_ context.Context, tapName string) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	h.removeCalls++
-	if h.removeErr != nil {
-		err := h.removeErr
-		h.removeErr = nil
-		return err
+	err, hook := h.removeErr, h.onRemove
+	h.removeErr = nil
+	h.mu.Unlock()
+	if hook != nil {
+		hook(tapName)
 	}
-	_ = tapName
-	return nil
+	return err
 }
 
 // fakeVsockDialer returns an in-memory io.ReadWriteCloser pair seeded
@@ -353,9 +354,11 @@ type fakeVMM struct {
 	killed   bool
 	cleaned  bool
 	stderrTl string
-	// onStart runs as Start is called; killErr is what Kill returns.
+	// onStart runs as Start is called; killErr is what Kill returns; kills
+	// counts the calls.
 	onStart func()
 	killErr error
+	kills   int
 }
 
 func (v *fakeVMM) APISocket() string  { return v.apiSocket }
@@ -377,7 +380,7 @@ func (v *fakeVMM) Shutdown(_ context.Context, _ time.Duration) error {
 	v.shutdown, v.graceful = true, true
 	return v.shutdownErr
 }
-func (v *fakeVMM) Kill() error { v.shutdown, v.killed = true, true; return v.killErr }
+func (v *fakeVMM) Kill() error { v.shutdown, v.killed = true, true; v.kills++; return v.killErr }
 func (v *fakeVMM) Cleanup() error {
 	v.cleaned = true
 	return v.cleanupErr

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"time"
@@ -14,9 +15,14 @@ import (
 type nitroParkedPool interface {
 	SweepNitroParked(ctx context.Context) int
 	SetNitroParkGate(ready func() error)
+	NetRulesEnabled() bool
 	StartNitroParkedPool(ctx context.Context, entries []config.NitroParkedPoolEntry, interval time.Duration) error
 	StopNitroParkedPool(ctx context.Context) int
 }
+
+// metricNitroParkOff is 1 while SB_FIRECRACKER_NITRO_PARKED_POOL is set but
+// the pool is off because the guest firewall did not come up at start.
+var metricNitroParkOff = expvar.NewInt("aerolvm_nitro_pool_off")
 
 // nitroParkNetwork answers whether the node's egress deny floor and node
 // guard are installed for Firecracker guests (*service.Service).
@@ -30,7 +36,9 @@ const nitroParkedDrainWait = 15 * time.Second
 // wireNitroParkedPool runs on a Nitro node only: a KVM node has no parked
 // pool and none of this runs there. It first frees what an earlier
 // sandboxd's parked VMs left (their TAP slots, their addresses' park block
-// and their run dirs; nothing when none were parked), then starts the pool
+// and their run dirs; nothing when none were parked; and, with no guest
+// firewall on this start, no slot: it cannot clear their addresses, so it
+// holds them, in aerolvm_nitro_pool_stuck), then starts the pool
 // when SB_FIRECRACKER_NITRO_PARKED_POOL lists shapes. stop ends the parked
 // VMs at shutdown; it is never nil.
 //
@@ -50,6 +58,19 @@ func wireNitroParkedPool(ctx context.Context, cfg config.Config, logger *slog.Lo
 	if len(cfg.FirecrackerNitroParkedPool) == 0 {
 		return stop, nil
 	}
+	// The config refuses the pool with SB_ENABLE_NETWORK_RULES=false. A
+	// firewall that failed to come up at start (wireFirecrackerEgress, not
+	// fatal) leaves the node without one too: it then runs without the
+	// pool, as nothing could hold a parked VM shut, rather than not at all.
+	// Its creates boot cold, and those with an egress policy are refused
+	// (501) as on any node without the firewall.
+	if !pool.NetRulesEnabled() {
+		metricNitroParkOff.Set(1)
+		logger.Error("firecracker nitro parked pool: OFF; the guest firewall did not come up at start, so no VM can be parked shut; creates boot cold (aerolvm_nitro_pool_off=1)",
+			"shapes", len(cfg.FirecrackerNitroParkedPool))
+		return stop, nil
+	}
+	metricNitroParkOff.Set(0)
 	pool.SetNitroParkGate(net.NitroParkNetworkReady)
 	if err := pool.StartNitroParkedPool(ctx, cfg.FirecrackerNitroParkedPool, cfg.FirecrackerNitroParkedPoolRefillInterval); err != nil {
 		return nil, fmt.Errorf("firecracker nitro parked pool: %w", err)

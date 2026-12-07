@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -122,6 +123,26 @@ var (
 	// With a log line each, so a pool that fills and serves nothing says
 	// why (M2 run m2-nitro-1201a: 0 of 3 claims, and no line).
 	metricNitroParkSkips = expvar.NewMap("aerolvm_nitro_pool_skips_total")
+	// stuck: parked VMs, or their TAP slots, held out of the pool (heldVM):
+	// a VM neither Shutdown nor Kill ended, or one whose address could not
+	// be cleared. Above 0 for long means a VM or a firewall needs a look.
+	metricNitroParkStuck = expvar.NewInt("aerolvm_nitro_pool_stuck")
+)
+
+// The refill's retries of one held VM (retryHeld): at most
+// nitroParkedHeldTries, and after each failed one the next waits
+// nitroParkedHeldBackoff, doubled per failure up to
+// nitroParkedHeldMaxBackoff: about nine minutes for all twelve. Every
+// claim kicks a refill, so without the wait a busy node would spend them
+// in seconds. What is still held then waits for the next sandboxd start.
+// Variables for tests.
+var (
+	nitroParkedHeldTries      = 12
+	nitroParkedHeldBackoff    = 5 * time.Second
+	nitroParkedHeldMaxBackoff = time.Minute
+	// nitroLeftoverKillWait bounds one try to end a parked VM an earlier
+	// sandboxd left (leftoverParkedKill).
+	nitroLeftoverKillWait = nitroParkedShutdown
 )
 
 // nitroParkedClaimPing bounds the claim's first ping. A parked agent
@@ -167,10 +188,17 @@ var (
 	// its egress floor or node guard is not installed (parkNetReady). The
 	// refill stops quietly and tries again on its next round.
 	errNitroParkWaiting = errors.New("the node's egress floor and node guard are not installed yet")
-	// errParkedVMStuck is a failed claim whose VM did not stop and whose
+	// errParkedVMStuck is a failed claim whose VM was held (heldVM) and whose
 	// TAP slot the sandbox still holds: its create fails instead of booting
-	// cold, which would take that same slot.
-	errParkedVMStuck = errors.New("a parked VM claimed for this sandbox did not stop and still holds its TAP slot")
+	// cold, which would take that same slot, and so does a retry under that
+	// ID until the slot is free. A state of this node that clears in
+	// minutes, as capacity does: so a capacity error (503 with Retry-After),
+	// which the cluster's recreate also retries, as the containerd warm
+	// pool's leftover-claim error does.
+	errParkedVMStuck = fmt.Errorf("a parked VM claimed for this sandbox could not be given back and still holds its TAP slot; retry shortly (%w)", capacity.ErrCapacityExceeded)
+	// errNoGuestFirewall: the sweep cannot clear a leftover address, as
+	// this start has no guest firewall.
+	errNoGuestFirewall = errors.New("no guest firewall on this start to clear a leftover park block")
 )
 
 // SetNitroParkGate wires the check the parked pool makes before every boot:
@@ -357,11 +385,47 @@ type nitroParkPool struct {
 	waiting bool
 }
 
-// nitroParkedTapReleaser is the TAP pool's boot-time sweep by owner prefix
-// (tap.Pool ReleaseOwnerPrefix through the daemon's adapter). Optional: a
-// pool without it leaves the slots to the operator.
-type nitroParkedTapReleaser interface {
-	ReleaseOwnerPrefix(ctx context.Context, prefix string) ([]*TapSlot, error)
+// nitroParkedTapSweeper is what the boot-time sweep needs of the TAP pool
+// (tap.Pool through the daemon's adapter): the slots held by owners with a
+// prefix, by owner, listed without a change, and a release that frees a
+// slot only while owner still holds that TAP, and says whether it did. The
+// sweep decides slot by slot which to free. Optional: a pool without it
+// leaves the slots to the operator.
+type nitroParkedTapSweeper interface {
+	ListOwnerPrefix(ctx context.Context, prefix string) (map[string]*TapSlot, error)
+	ReleaseIfOwned(ctx context.Context, owner, tapName string) (bool, error)
+}
+
+// heldVM is what a parked VM could not give back when it ended: a VM that
+// neither Shutdown nor Kill ended (kill is set: its address is blocked,
+// and its TAP device, run dir and share stay), or a VM that ended but
+// whose address could not be cleared (kill is nil). Either way its TAP
+// slot stays out of the pool, so no create is handed an address that
+// still carries a block or a sandbox's lists, or that a running VM still
+// uses. The refill retries each one (retryHeld) at most
+// nitroParkedHeldTries times; what is left then waits for the next
+// sandboxd start (AdoptRunningVMs, SweepNitroParked).
+type heldVM struct {
+	id          string
+	slot        *TapSlot
+	allow, deny []string
+	// kill ends the VM, cleanup removes its run dir; both nil once it is
+	// down (cleanup is nil, too, for a VM an earlier sandboxd left).
+	kill, cleanup func() error
+	// tapOwner holds the slot: the parked owner, or the sandbox the VM was
+	// claimed for when the slot could not move back. budgetOwner holds its
+	// share, "" when none is held.
+	tapOwner, budgetOwner string
+	// tries counts the failed retries; nextTry is the earliest time for
+	// the next. Both change under the set's lock.
+	tries   int
+	nextTry time.Time
+}
+
+// nitroHeldSet is the driver's held VMs, by parked ID.
+type nitroHeldSet struct {
+	mu sync.Mutex
+	m  map[string]*heldVM
 }
 
 // StartNitroParkedPool starts the parked pool for entries
@@ -506,9 +570,11 @@ func (p *nitroParkPool) kickRefill() {
 	}
 }
 
-// refill replaces parked VMs that died, then boots one VM at a time until
-// every shape has its count, or a boot fails, or the node is full.
+// refill tries again to give back what held VMs kept, replaces parked VMs
+// that died, then boots one VM at a time until every shape has its count,
+// or a boot fails, or the node is full.
 func (p *nitroParkPool) refill(ctx context.Context) {
+	p.d.retryHeld(ctx, p.now())
 	p.reapExited()
 	for ctx.Err() == nil {
 		b := p.nextBoot(ctx)
@@ -739,8 +805,9 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 	)
 	// One unwind, in the order Destroy uses: the VM down, then its TAP
 	// device (busy while the VM runs), its rules, its slot, its run dir and
-	// its share. A VM that will not stop keeps all of them (its address
-	// blocked) until the next boot's sweep.
+	// its share. A VM that will not stop keeps all of them, its address
+	// blocked, and an address whose block will not come off keeps its slot
+	// (holdStuckVM, holdUncleared); the refill tries again.
 	defer func() {
 		if committed {
 			return
@@ -748,7 +815,8 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 		if started {
 			if err := handle.Shutdown(context.Background(), nitroParkedShutdown); err != nil {
 				if kErr := handle.Kill(); kErr != nil {
-					d.keepStuckParkedVM(&parkedVM{id: id, handle: handle, slot: slot}, id, owner, err, kErr)
+					d.holdStuckVM(&heldVM{id: id, slot: slot, kill: handle.Kill, cleanup: handle.Cleanup,
+						tapOwner: owner, budgetOwner: id}, errors.Join(err, kErr))
 					return
 				}
 			}
@@ -759,14 +827,16 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 				d.logger.Warn("firecracker nitro parked pool: tap remove after a failed boot", "vm", id, "error", err)
 			}
 		}
-		if blocked {
-			if err := d.clearGuestRules(slot.GuestIP, nil, nil); err != nil {
-				d.logger.Warn("firecracker nitro parked pool: park block not cleared after a failed boot", "vm", id, "guest_ip", slot.GuestIP, "error", err)
-			}
-		}
 		if handle != nil {
 			if err := handle.Cleanup(); err != nil {
 				d.logger.Warn("firecracker nitro parked pool: cleanup after a failed boot", "vm", id, "error", err)
+			}
+		}
+		if blocked {
+			if err := d.clearGuestRules(slot.GuestIP, nil, nil); err != nil {
+				d.budget.release(id)
+				d.holdUncleared(&heldVM{id: id, slot: slot, tapOwner: owner}, err)
+				return
 			}
 		}
 		if slotTaken {
@@ -859,75 +929,221 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 // slot at that point (the parked ID and its TAP owner, or the sandbox after
 // a claim moved them). The order is the cold path's: the VM down, its TAP
 // device, every rule keyed by its guest IP (the park block, and the lists
-// a claim put on), then its slot. Best effort: every step runs, and each
-// failure is logged. A VM neither Shutdown nor Kill ends gives back nothing
-// (keepStuckParkedVM). It reports false only when such a VM's TAP slot is
-// still the sandbox's, which then must not boot cold.
+// a claim put on), then its slot. A VM neither Shutdown nor Kill ends gives
+// back nothing (holdStuckVM); an address that cannot be cleared keeps its
+// slot (holdUncleared), so the slot's next owner never starts behind a
+// stale block or stale lists. Every other failure is logged. It reports
+// false only when a held VM's TAP slot is still the sandbox's, whose
+// create then must not boot cold (and is refused until the slot is free).
 func (d *Driver) endParkedVM(vm *parkedVM, budgetOwner, tapOwner string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*nitroParkedShutdown)
 	defer cancel()
+	h := &heldVM{id: vm.id, slot: vm.slot, tapOwner: tapOwner, budgetOwner: budgetOwner}
+	if e := vm.egress; e != nil {
+		h.allow, h.deny = e.allow, e.deny
+	}
 	if err := vm.handle.Shutdown(ctx, nitroParkedShutdown); err != nil {
 		if kErr := vm.handle.Kill(); kErr != nil {
-			return d.keepStuckParkedVM(vm, budgetOwner, tapOwner, err, kErr)
+			h.kill, h.cleanup = vm.handle.Kill, vm.handle.Cleanup
+			return d.holdStuckVM(h, errors.Join(err, kErr))
 		}
 	}
 	removeVMMGroup(vm.id)
 	if err := d.tapHost.Remove(ctx, vm.slot.TapName); err != nil {
 		d.logger.Warn("firecracker nitro parked pool: tap remove failed", "vm", vm.id, "tap", vm.slot.TapName, "error", err)
 	}
-	var allow, deny []string
-	if e := vm.egress; e != nil {
-		allow, deny = e.allow, e.deny
-	}
-	if err := d.clearGuestRules(vm.slot.GuestIP, allow, deny); err != nil {
-		d.logger.Warn("firecracker nitro parked pool: egress rules not cleared", "vm", vm.id, "guest_ip", vm.slot.GuestIP, "error", err)
-	}
-	if err := d.pool.Release(ctx, tapOwner); err != nil {
-		d.logger.Warn("firecracker nitro parked pool: tap release failed", "vm", vm.id, "owner", tapOwner, "error", err)
+	cleared := d.clearGuestRules(vm.slot.GuestIP, h.allow, h.deny)
+	if cleared == nil {
+		if err := d.pool.Release(ctx, tapOwner); err != nil {
+			d.logger.Warn("firecracker nitro parked pool: tap release failed", "vm", vm.id, "owner", tapOwner, "error", err)
+		}
 	}
 	d.budget.release(budgetOwner)
 	if err := vm.handle.Cleanup(); err != nil {
 		d.logger.Warn("firecracker nitro parked pool: run dir not removed", "vm", vm.id, "error", err)
 	}
+	if cleared != nil {
+		h.budgetOwner = ""
+		return d.holdUncleared(h, cleared)
+	}
 	return true
 }
 
-// keepStuckParkedVM is the end of a VM that neither Shutdown nor Kill
-// ended: it may still run, so it gives back nothing it uses. Its address is
-// blocked again (a claim may have lifted the block) and the create's own
-// lists come off once the block is in, so the address holds the park block
-// alone, which the next boot's sweep clears; its TAP device and run dir
-// stay. Its TAP slot goes back to its parked owner, which the sweep frees
-// by prefix, and its share to nitroStuckOwner, so the sandbox it was
-// claimed for holds nothing of it. sandboxd's next start ends the VM
-// (AdoptRunningVMs) and frees the rest (SweepNitroParked). It reports
+// holdStuckVM holds a VM that neither Shutdown nor Kill ended: it may still
+// run, so it gives back nothing it uses. Its address is blocked again (a
+// claim may have lifted the block) and the create's own lists come off once
+// the block is in, so the address holds the park block alone; its TAP
+// device and run dir stay. Its TAP slot goes back to its parked owner and
+// its share to nitroStuckOwner, so the sandbox it was claimed for holds
+// nothing of it. The refill keeps trying to end it (retryHeld). It reports
 // false when the slot could not move and is still the sandbox's.
-func (d *Driver) keepStuckParkedVM(vm *parkedVM, budgetOwner, tapOwner string, err, kErr error) bool {
-	d.logger.Error("firecracker nitro parked pool: a VM did not stop; its address stays blocked and it keeps its TAP slot and share until sandboxd restarts",
-		"vm", vm.id, "guest_ip", vm.slot.GuestIP, "error", err, "kill_error", kErr)
+func (d *Driver) holdStuckVM(h *heldVM, err error) bool {
+	d.logger.Error("firecracker nitro parked pool: a VM did not stop; its address stays blocked and it keeps its TAP slot and share while the pool tries again",
+		"vm", h.id, "guest_ip", h.slot.GuestIP, "error", err)
 	if r, rErr := d.rules("park block"); rErr == nil {
-		if bErr := r.BlockAllEgress(vm.slot.GuestIP); bErr != nil {
-			d.logger.Error("firecracker nitro parked pool: a VM that did not stop could not be blocked again", "vm", vm.id, "guest_ip", vm.slot.GuestIP, "error", bErr)
-		} else if e := vm.egress; e != nil && firewallLists(e.allow, e.deny) {
-			if cErr := r.ClearEgressPolicy(vm.slot.GuestIP, e.allow, e.deny); cErr != nil {
-				d.logger.Warn("firecracker nitro parked pool: a stuck VM's egress lists not cleared", "vm", vm.id, "error", cErr)
+		if bErr := r.BlockAllEgress(h.slot.GuestIP); bErr != nil {
+			d.logger.Error("firecracker nitro parked pool: a VM that did not stop could not be blocked again", "vm", h.id, "guest_ip", h.slot.GuestIP, "error", bErr)
+		} else if firewallLists(h.allow, h.deny) && len(h.allow)+len(h.deny) > 0 {
+			if cErr := r.ClearEgressPolicy(h.slot.GuestIP, h.allow, h.deny); cErr != nil {
+				d.logger.Warn("firecracker nitro parked pool: a stuck VM's egress lists not cleared", "vm", h.id, "error", cErr)
+			} else {
+				h.allow, h.deny = nil, nil
 			}
 		}
 	}
-	free := true
-	if parked := nitroParkedTapOwner(vm.id); tapOwner != parked {
-		ctx, cancel := context.WithTimeout(context.Background(), nitroParkedShutdown)
-		_, tErr := d.pool.Transfer(ctx, tapOwner, parked, time.Now())
-		cancel()
-		if tErr != nil {
-			free = false
-			d.logger.Error("firecracker nitro parked pool: a stuck VM's TAP slot could not go back to its parked owner", "vm", vm.id, "owner", tapOwner, "error", tErr)
+	if h.budgetOwner != "" {
+		if bErr := d.budget.transfer(h.budgetOwner, nitroStuckOwner(h.id)); bErr != nil {
+			d.logger.Warn("firecracker nitro parked pool: a stuck VM's share not moved", "vm", h.id, "owner", h.budgetOwner, "error", bErr)
+		} else {
+			h.budgetOwner = nitroStuckOwner(h.id)
 		}
 	}
-	if bErr := d.budget.transfer(budgetOwner, nitroStuckOwner(vm.id)); bErr != nil {
-		d.logger.Warn("firecracker nitro parked pool: a stuck VM's share not moved", "vm", vm.id, "owner", budgetOwner, "error", bErr)
+	return d.hold(h)
+}
+
+// holdUncleared holds the TAP slot of a VM that is down but whose address
+// could not be cleared: a create given that address would start behind a
+// stale park block (no network) or a sandbox's stale lists. The slot goes
+// back to its parked owner when a claim had moved it, and stays out of the
+// pool while the refill tries the clear again (retryHeld). It reports false
+// when the slot could not move and is still the sandbox's.
+func (d *Driver) holdUncleared(h *heldVM, err error) bool {
+	d.logger.Error("firecracker nitro parked pool: a parked VM's address could not be cleared; its TAP slot stays out of the pool while the pool tries again",
+		"vm", h.id, "guest_ip", h.slot.GuestIP, "error", err)
+	return d.hold(h)
+}
+
+// hold moves a held VM's slot to its parked owner when a sandbox holds it,
+// and records it (aerolvm_nitro_pool_stuck). Once per VM: a VM already
+// held keeps its entry, so a second hold neither counts it twice nor
+// resets its tries and backoff. It reports whether the slot is off the
+// sandbox.
+func (d *Driver) hold(h *heldVM) bool {
+	free := d.moveHeldSlot(h)
+	d.held.mu.Lock()
+	defer d.held.mu.Unlock()
+	if d.held.m == nil {
+		d.held.m = map[string]*heldVM{}
 	}
+	if _, again := d.held.m[h.id]; again {
+		return free
+	}
+	metricNitroParkStuck.Add(1)
+	d.held.m[h.id] = h
 	return free
+}
+
+// moveHeldSlot gives a held VM's TAP slot back to its parked owner when a
+// claim had moved it to a sandbox: the sandbox's ID is then free again, and
+// the next start's sweep finds the slot by prefix.
+func (d *Driver) moveHeldSlot(h *heldVM) bool {
+	parked := nitroParkedTapOwner(h.id)
+	d.held.mu.Lock()
+	owner := h.tapOwner
+	d.held.mu.Unlock()
+	if owner == parked {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), nitroParkedShutdown)
+	defer cancel()
+	if _, err := d.pool.Transfer(ctx, owner, parked, time.Now()); err != nil {
+		d.logger.Error("firecracker nitro parked pool: a held VM's TAP slot could not go back to its parked owner; its sandbox ID is refused until it does",
+			"vm", h.id, "owner", owner, "error", err)
+		return false
+	}
+	// Under the set's lock: heldSlotOwner reads it for every create.
+	d.held.mu.Lock()
+	h.tapOwner = parked
+	d.held.mu.Unlock()
+	return true
+}
+
+// heldSlotOwner reports whether a held VM's TAP slot is still id's: a
+// create of that ID (a retry under the same ID) would be handed the slot
+// a VM that may still run uses, and, were its boot to fail, its unwind
+// would lift that VM's block. Driver.Create refuses such a create.
+func (d *Driver) heldSlotOwner(id string) bool {
+	d.held.mu.Lock()
+	defer d.held.mu.Unlock()
+	for _, h := range d.held.m {
+		if h.tapOwner == id {
+			return true
+		}
+	}
+	return false
+}
+
+// retryHeld tries again, on every refill, to give back what held VMs kept:
+// it ends a VM that did not stop (its TAP device, run dir and share go
+// back once it is down), moves a slot a sandbox still holds back to its
+// parked owner, clears the address, and then frees the slot. Each VM gets
+// nitroParkedHeldTries tries, spaced by a backoff that doubles per failure
+// (nitroParkedHeldBackoff up to nitroParkedHeldMaxBackoff): a refill
+// before a VM's next try skips it. After the last try it is logged once
+// and left for the next sandboxd start. now is the pool's clock.
+func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
+	d.held.mu.Lock()
+	held := make([]*heldVM, 0, len(d.held.m))
+	for _, h := range d.held.m {
+		if h.tries < nitroParkedHeldTries && !now.Before(h.nextTry) {
+			held = append(held, h)
+		}
+	}
+	d.held.mu.Unlock()
+	for _, h := range held {
+		if d.retryHeldVM(ctx, h) {
+			d.held.mu.Lock()
+			delete(d.held.m, h.id)
+			d.held.mu.Unlock()
+			metricNitroParkStuck.Add(-1)
+			d.logger.Info("firecracker nitro parked pool: a held VM is gone and its TAP slot is back in the pool", "vm", h.id)
+			continue
+		}
+		d.held.mu.Lock()
+		h.tries++
+		tries := h.tries
+		h.nextTry = now.Add(min(nitroParkedHeldBackoff<<min(tries-1, 10), nitroParkedHeldMaxBackoff))
+		d.held.mu.Unlock()
+		if tries == nitroParkedHeldTries {
+			d.logger.Error("firecracker nitro parked pool: giving up on a held VM; its TAP slot stays out of the pool (and its address blocked) until sandboxd restarts",
+				"vm", h.id, "guest_ip", h.slot.GuestIP, "tries", tries, "still_running", h.kill != nil)
+		}
+	}
+}
+
+// retryHeldVM is one try for h; it reports whether h is fully given back.
+func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
+	if h.kill != nil {
+		if err := h.kill(); err != nil {
+			return false
+		}
+		h.kill = nil
+		removeVMMGroup(h.id)
+		if err := d.tapHost.Remove(ctx, h.slot.TapName); err != nil {
+			d.logger.Warn("firecracker nitro parked pool: a held VM's TAP device not removed", "vm", h.id, "tap", h.slot.TapName, "error", err)
+		}
+		if h.cleanup != nil {
+			if err := h.cleanup(); err != nil {
+				d.logger.Warn("firecracker nitro parked pool: a held VM's run dir not removed", "vm", h.id, "error", err)
+			}
+			h.cleanup = nil
+		}
+		if h.budgetOwner != "" {
+			d.budget.release(h.budgetOwner)
+			h.budgetOwner = ""
+		}
+	}
+	if !d.moveHeldSlot(h) {
+		return false
+	}
+	if err := d.clearParkedAddress(h.slot.GuestIP, h.allow, h.deny); err != nil {
+		return false
+	}
+	h.allow, h.deny = nil, nil
+	if err := d.pool.Release(ctx, h.tapOwner); err != nil {
+		return false
+	}
+	return true
 }
 
 // claimParked serves a create from a parked VM of the request's image and
@@ -1108,35 +1324,36 @@ func (d *Driver) allocateTapPastParked(ctx context.Context, id string, err error
 
 // SweepNitroParked frees what parked VMs of an earlier sandboxd left: their
 // TAP slots (in the store, which outlives a reboot), the slots' host TAP
-// devices, and their run dirs. Their VMs are gone by then (AdoptRunningVMs
-// kills them). Run it at boot after AdoptRunningVMs and before the pool or
-// any create starts; with nothing parked before, it changes nothing. A run
-// dir a registered VM uses (a claimed VM keeps its parked run dir) stays.
-// It reports how many parked VMs were left behind.
+// devices, the rules on their addresses (the park block) and their run
+// dirs. Their VMs are gone by then (AdoptRunningVMs kills them), except
+// one it could not kill: that VM keeps its slot, blocked, and its run dir,
+// and is held (heldVM) for the refill to try again. So is a slot whose
+// address will not clear, and every slot when this start has no guest
+// firewall: the park block an earlier start put may still be in the
+// kernel, and nothing here could take it off. Run it at boot after
+// AdoptRunningVMs and before the pool or any create starts, so no one
+// takes a freed slot first; with nothing parked before, it changes
+// nothing. A run dir a registered VM uses (a claimed VM keeps its parked
+// run dir) stays. It reports how many slots it freed.
 func (d *Driver) SweepNitroParked(ctx context.Context) int {
 	freed := 0
-	if r, ok := d.pool.(nitroParkedTapReleaser); ok {
-		slots, err := r.ReleaseOwnerPrefix(ctx, nitroParkedTapPrefix)
+	if l, ok := d.pool.(nitroParkedTapSweeper); ok {
+		slots, err := l.ListOwnerPrefix(ctx, nitroParkedTapPrefix)
 		if err != nil {
-			d.logger.Warn("firecracker nitro parked pool: leftover TAP slots not freed", "error", err)
+			d.logger.Warn("firecracker nitro parked pool: leftover TAP slots not listed", "error", err)
 		}
-		// The sweep runs before any create or refill, so no one takes a freed
-		// slot before its TAP device and its rules are gone: the park block
-		// (a parked VM's, or a stuck VM's, which holds the block alone).
-		for _, s := range slots {
-			if s == nil {
-				continue
-			}
-			if d.tapHost != nil {
-				if err := d.tapHost.Remove(ctx, s.TapName); err != nil {
-					d.logger.Warn("firecracker nitro parked pool: leftover TAP device not removed", "tap", s.TapName, "error", err)
-				}
-			}
-			if err := d.clearGuestRules(s.GuestIP, nil, nil); err != nil {
-				d.logger.Warn("firecracker nitro parked pool: leftover park block not cleared", "guest_ip", s.GuestIP, "error", err)
+		owners := make([]string, 0, len(slots))
+		for owner, s := range slots {
+			if s != nil {
+				owners = append(owners, owner)
 			}
 		}
-		freed = len(slots)
+		slices.Sort(owners)
+		for _, owner := range owners {
+			if d.sweepParkedSlot(ctx, owner, slots[owner]) {
+				freed++
+			}
+		}
 	}
 	pattern := filepath.Join(d.cfg.RunDir, nitroParkedIDPrefix+"*")
 	if d.cfg.UseJailer {
@@ -1151,7 +1368,8 @@ func (d *Driver) SweepNitroParked(ctx context.Context) int {
 		d.mu.Unlock()
 		matches, _ := filepath.Glob(pattern)
 		for _, dir := range matches {
-			if !isNitroParkedID(filepath.Base(dir)) || runDirInUse(dir, live) {
+			_, alive := d.parkedAlive[filepath.Base(dir)]
+			if !isNitroParkedID(filepath.Base(dir)) || alive || runDirInUse(dir, live) {
 				continue
 			}
 			if err := os.RemoveAll(dir); err != nil {
@@ -1164,6 +1382,97 @@ func (d *Driver) SweepNitroParked(ctx context.Context) int {
 		d.logger.Info("firecracker nitro parked pool: freed what an earlier sandboxd's parked VMs left", "vms", freed)
 	}
 	return freed
+}
+
+// sweepParkedSlot frees one leftover parked slot, listed as owner's, and
+// reports whether it did. A slot whose VM still runs keeps its block (put
+// again, in case something removed it) and is held for the refill; so is
+// one whose address will not clear, or cannot (no guest firewall). Neither
+// goes back to the pool. The list may be older than a change made after
+// it, so no step acts on the entry as listed: each first reads the slot
+// again by owner (parkedSlotStill) and leaves a slot that changed hands
+// alone, and the free itself checks owner and TAP in one write.
+func (d *Driver) sweepParkedSlot(ctx context.Context, owner string, s *TapSlot) bool {
+	sw, ok := d.pool.(nitroParkedTapSweeper)
+	if !ok || !d.parkedSlotStill(ctx, owner, s) {
+		return false
+	}
+	id := strings.TrimPrefix(owner, nitroParkedTapPrefix)
+	if kill, alive := d.parkedAlive[id]; alive {
+		h := &heldVM{id: id, slot: s, kill: kill, tapOwner: owner}
+		if r, err := d.rules("park block"); err == nil {
+			if err := r.BlockAllEgress(s.GuestIP); err != nil {
+				d.logger.Error("firecracker nitro parked pool: a leftover VM that still runs could not be blocked again", "vm", id, "guest_ip", s.GuestIP, "error", err)
+			}
+		}
+		d.logger.Error("firecracker nitro parked pool: a parked VM an earlier sandboxd left still runs; its TAP slot stays out of the pool, blocked, while the pool tries to end it",
+			"vm", id, "guest_ip", s.GuestIP, "tap", s.TapName)
+		d.hold(h)
+		return false
+	}
+	if d.tapHost != nil {
+		if err := d.tapHost.Remove(ctx, s.TapName); err != nil {
+			d.logger.Warn("firecracker nitro parked pool: leftover TAP device not removed", "tap", s.TapName, "error", err)
+		}
+	}
+	if !d.parkedSlotStill(ctx, owner, s) {
+		return false
+	}
+	if err := d.clearParkedAddress(s.GuestIP, nil, nil); errors.Is(err, errNoGuestFirewall) {
+		d.logger.Error("firecracker nitro parked pool: no guest firewall on this start, so a leftover parked address may still carry its park block; its TAP slot stays out of the pool until a start with the firewall frees it",
+			"vm", id, "guest_ip", s.GuestIP, "tap", s.TapName)
+		d.hold(&heldVM{id: id, slot: s, tapOwner: owner})
+		return false
+	} else if err != nil {
+		d.holdUncleared(&heldVM{id: id, slot: s, tapOwner: owner}, err)
+		return false
+	}
+	freed, err := sw.ReleaseIfOwned(ctx, owner, s.TapName)
+	if err != nil {
+		d.logger.Warn("firecracker nitro parked pool: leftover TAP slot not freed", "owner", owner, "error", err)
+		return false
+	}
+	return freed
+}
+
+// parkedSlotStill reports whether owner still holds the TAP slot the sweep
+// listed for it. A slot that moved, or an owner that holds another TAP by
+// now, is left alone: its TAP device, its address and its rules are
+// another owner's.
+func (d *Driver) parkedSlotStill(ctx context.Context, owner string, s *TapSlot) bool {
+	cur, err := d.pool.Get(ctx, owner)
+	if err != nil {
+		d.logger.Warn("firecracker nitro parked pool: leftover TAP slot not read again; left as it is", "owner", owner, "tap", s.TapName, "error", err)
+		return false
+	}
+	if cur == nil || cur.TapName != s.TapName {
+		d.logger.Info("firecracker nitro parked pool: a leftover TAP slot changed hands after the sweep listed it; left to its new owner", "owner", owner, "tap", s.TapName)
+		return false
+	}
+	return true
+}
+
+// clearParkedAddress clears a parked slot's address before the slot is
+// freed. With no guest firewall on this start it cannot (clearGuestRules
+// would do nothing and report success): a park block an earlier start put
+// may still be in the kernel, and a slot freed with it would give the next
+// create an address with no network.
+func (d *Driver) clearParkedAddress(guestIP string, allow, deny []string) error {
+	if d.netRules == nil {
+		return errNoGuestFirewall
+	}
+	return d.clearGuestRules(guestIP, allow, deny)
+}
+
+// noteParkedAlive records a parked VM an earlier sandboxd left that
+// AdoptRunningVMs could not kill, with a way to try again: the sweep then
+// keeps its slot and run dir, and the refill retries the kill. Boot only,
+// before the sweep and the pool, so it needs no lock.
+func (d *Driver) noteParkedAlive(id string, kill func() error) {
+	if d.parkedAlive == nil {
+		d.parkedAlive = map[string]func() error{}
+	}
+	d.parkedAlive[id] = kill
 }
 
 func runDirInUse(dir string, live []string) bool {

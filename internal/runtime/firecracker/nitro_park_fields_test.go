@@ -1,10 +1,17 @@
 package firecracker
 
 import (
+	"fmt"
+	"go/ast"
+	"go/build"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -84,8 +91,10 @@ var nitroParkFields = map[string]string{
 }
 
 // Every field of a create is classified, and the driver's code agrees: a
-// field said to be the service's alone is never read as req.<Field> in this
-// package, and each keyed or claimed one is.
+// field said to be the service's alone is never selected on a
+// models.CreateSandboxRequest anywhere in this package, and each keyed or
+// claimed one is. "Selected" is by type, whatever the value is called
+// (createRequestFieldUses).
 func TestNitroParkClassifiesEveryCreateField(t *testing.T) {
 	typ := reflect.TypeOf(models.CreateSandboxRequest{})
 	seen := map[string]bool{}
@@ -101,34 +110,106 @@ func TestNitroParkClassifiesEveryCreateField(t *testing.T) {
 			t.Errorf("nitroParkFields lists %s, which CreateSandboxRequest no longer has", name)
 		}
 	}
+	uses := createRequestFieldUses(t)
+	for name, class := range nitroParkFields {
+		switch class {
+		case fieldService:
+			if uses[name] {
+				t.Errorf("the driver uses CreateSandboxRequest.%s, classified as the service's alone: classify it again", name)
+			}
+		case fieldKeyed, fieldClaim:
+			if !uses[name] {
+				t.Errorf("CreateSandboxRequest.%s is classified %s, but the driver never uses it", name, class)
+			}
+		}
+	}
+}
 
-	var src strings.Builder
-	files, err := filepath.Glob("*.go")
+// firecrackerPkg is this package's import path.
+const firecrackerPkg = "github.com/aerol-ai/microvm/internal/runtime/firecracker"
+
+// createRequestFieldUses type-checks this package's own files (no tests)
+// for the platform the test runs on, from the export data `go list
+// -export` hands out, and reports each field of models.CreateSandboxRequest
+// the code selects: x.F on a value or pointer of that type, or promoted
+// through a struct that embeds it, whatever x is called. A file a build
+// constraint leaves out here is not type-checked, so it must not name the
+// type at all; the other platform's run (CI is Linux) checks it.
+func createRequestFieldUses(t *testing.T) map[string]bool {
+	t.Helper()
+	pkg, err := build.ImportDir(".", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
+	for _, name := range pkg.IgnoredGoFiles {
+		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		b, err := os.ReadFile(f)
+		src, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		src.Write(b)
+		if strings.Contains(string(src), "CreateSandboxRequest") {
+			t.Fatalf("%s names CreateSandboxRequest but is left out on this platform, so its uses are not type-checked here", name)
+		}
 	}
-	code := src.String()
-	for name, class := range nitroParkFields {
-		read := regexp.MustCompile(`\breq\.` + name + `\b`).MatchString(code)
-		switch class {
-		case fieldService:
-			if read {
-				t.Errorf("the driver reads req.%s, classified as the service's alone: classify it again", name)
-			}
-		case fieldKeyed, fieldClaim:
-			if !read {
-				t.Errorf("req.%s is classified %s, but the driver never reads it", name, class)
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("the go command is needed to read export data: %v", err)
+	}
+	out, err := exec.Command(gobin, "list", "-export", "-deps", "-f", "{{.ImportPath}}\t{{.Export}}", ".").Output()
+	if err != nil {
+		t.Fatalf("go list -export: %v", err)
+	}
+	exports := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if path, file, ok := strings.Cut(line, "\t"); ok && file != "" {
+			exports[path] = file
+		}
+	}
+	fset := token.NewFileSet()
+	files := make([]*ast.File, 0, len(pkg.GoFiles))
+	for _, name := range pkg.GoFiles {
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	conf := types.Config{Importer: importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		file, ok := exports[path]
+		if !ok {
+			return nil, fmt.Errorf("no export data for %s", path)
+		}
+		return os.Open(file)
+	})}
+	info := &types.Info{Selections: map[*ast.SelectorExpr]*types.Selection{}}
+	checked, err := conf.Check(firecrackerPkg, fset, files, info)
+	if err != nil {
+		t.Fatalf("type-check: %v", err)
+	}
+	// The fields' own objects, from the models package this check imported:
+	// a selection names one of them however it reached it.
+	fields := map[*types.Var]string{}
+	for _, imp := range checked.Imports() {
+		if imp.Path() != "github.com/aerol-ai/microvm/pkg/models" {
+			continue
+		}
+		st := imp.Scope().Lookup("CreateSandboxRequest").Type().Underlying().(*types.Struct)
+		for i := range st.NumFields() {
+			fields[st.Field(i)] = st.Field(i).Name()
+		}
+	}
+	if len(fields) == 0 {
+		t.Fatal("this package does not import models.CreateSandboxRequest")
+	}
+	uses := map[string]bool{}
+	for _, sel := range info.Selections {
+		if v, ok := sel.Obj().(*types.Var); ok && sel.Kind() == types.FieldVal {
+			if name, ok := fields[v]; ok {
+				uses[name] = true
 			}
 		}
 	}
+	return uses
 }

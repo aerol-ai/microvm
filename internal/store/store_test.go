@@ -3034,7 +3034,7 @@ func TestApplyNetCounterDeltas(t *testing.T) {
 func TestClaimPathsReadOnWriter(t *testing.T) {
 	claimLoops := map[string][]string{
 		"netns_slots.go": {"ReserveContainerNetnsSlot", "BeginPrewarmContainerNetnsSlot", "ClaimPooledContainerNetnsSlot", "claimContainerNetnsSlotForSandbox", "claimContainerNetnsSlot"},
-		"store.go":       {"AddCustomDomain", "AllocateFirecrackerTapSlot", "AllocateFirecrackerVMMSlot", "EnsureWasmCheckpointCleanupRef", "getPort"},
+		"store.go":       {"AddCustomDomain", "AllocateFirecrackerTapSlot", "AllocateFirecrackerVMMSlot", "EnsureWasmCheckpointCleanupRef", "ReleaseFirecrackerTapSlotIfOwned", "getPort"},
 	}
 	fset := token.NewFileSet()
 	for file, names := range claimLoops {

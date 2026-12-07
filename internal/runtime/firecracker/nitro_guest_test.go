@@ -429,6 +429,10 @@ func TestCreate_NitroConfidentialBootsTheMeasuredGuest(t *testing.T) {
 	f := confidentialFixture(t, init)
 	var logs bytes.Buffer
 	f.driver.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	// The create's TCP probe runs on after Create returns and logs into the
+	// same buffer the test reads: a data race under -race (1 run in 8 on
+	// main at da075be86). The probe is not under test here.
+	f.driver.toolboxTCPProbe = func(context.Context, string, string, *TapSlot, bool) {}
 	timed, timing := createtiming.With(context.Background())
 	ctx := sbruntime.WithCreateOwner(timed, "team:acme")
 	state, err := f.driver.Create(ctx, models.CreateSandboxRequest{
