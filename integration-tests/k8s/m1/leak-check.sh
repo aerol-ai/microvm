@@ -34,7 +34,15 @@
 # EC2 answers whatever the visibility setting. A machine counts as left
 # unless it is terminated; one shutting down gets the CLI's own wait (up
 # to 10 minutes) first. A volume or network interface counts as left until
-# EC2 no longer knows it.
+# EC2 no longer knows it. EC2 no longer knows an ID when it answers with
+# that kind's NotFound code (InvalidInstanceID.NotFound,
+# InvalidVolume.NotFound, InvalidNetworkInterfaceID.NotFound; a deleted
+# volume or interface answers so), or with an empty answer: a terminated
+# machine drops out of EC2's answers about an hour after it ends (run
+# m2e-1207b's KVM machines, ended at kvm-off, answered
+# {"Reservations": []} at down). Those are listed as gone, not left. Any
+# other error (throttling, a timeout, access) counts as left. Each ask by
+# ID has a 10 s connect and a 30 s read timeout.
 #
 # To delete what it finds:
 # integration-tests/k8s/cluster.sh down <name> again, then
@@ -143,17 +151,23 @@ r="--region $region"
 m="--include-managed-resources"
 acct="$( [[ "$dry" == 1 ]] && echo 111122223333 || aws sts get-caller-identity --query Account --output text 2>/dev/null)"
 
-# still_there <id>: "<id> (<state>)" while EC2 still has it; nothing once
-# it is gone. Another answer, or none, is reported and counts as left.
+# still_there <id>: "<id> (<state>)" while EC2 still has it; nothing for a
+# machine that is terminated; "GONE <id>" once EC2 no longer knows it (its
+# kind's NotFound code, or an empty answer). Another answer, or an error,
+# is reported and counts as left.
 still_there() {
-  local id="$1" out rc=0
+  local id="$1" out rc=0 notfound
   case "$id" in
-    i-*) out="$(aws ec2 describe-instances --region "$region" --instance-ids "$id" --query 'Reservations[].Instances[].State.Name' --output text 2>&1)" || rc=$? ;;
-    vol-*) out="$(aws ec2 describe-volumes --region "$region" --volume-ids "$id" --query 'Volumes[].State' --output text 2>&1)" || rc=$? ;;
-    *) out="$(aws ec2 describe-network-interfaces --region "$region" --network-interface-ids "$id" --query 'NetworkInterfaces[].Status' --output text 2>&1)" || rc=$? ;;
+    i-*) notfound=InvalidInstanceID.NotFound
+      out="$(aws ec2 describe-instances --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --instance-ids "$id" --query 'Reservations[].Instances[].State.Name' --output text 2>&1)" || rc=$? ;;
+    vol-*) notfound=InvalidVolume.NotFound
+      out="$(aws ec2 describe-volumes --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --volume-ids "$id" --query 'Volumes[].State' --output text 2>&1)" || rc=$? ;;
+    *) notfound=InvalidNetworkInterfaceID.NotFound
+      out="$(aws ec2 describe-network-interfaces --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --network-interface-ids "$id" --query 'NetworkInterfaces[].Status' --output text 2>&1)" || rc=$? ;;
   esac
   if [[ "$rc" != 0 ]]; then
-    [[ "$out" == *.NotFound* ]] && return 0
+    # The error code itself, not any text that holds NotFound.
+    [[ "$out" == *"An error occurred ($notfound)"* ]] && { echo "GONE $id"; return 0; }
     if [[ -z "$out" ]]; then
       out="(it gave no error text)"
     elif ! out="$(masked <<<"$out" 2>/dev/null)" || [[ -z "$out" ]]; then
@@ -163,11 +177,13 @@ still_there() {
     return 0
   fi
   out="$(tr -s '\t\n ' ' ' <<<"$out" | sed -e 's/^ //' -e 's/ $//' -e 's/^None$//')"
+  # Asked by ID, EC2 answered with nothing: it no longer knows it.
+  [[ -n "$out" ]] || { echo "GONE $id"; return 0; }
   if [[ "$id" == i-* && "$out" == shutting-down ]] &&
-     aws ec2 wait instance-terminated --region "$region" --instance-ids "$id" >/dev/null 2>&1; then
+     aws ec2 wait instance-terminated --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --instance-ids "$id" >/dev/null 2>&1; then
     out=terminated
   fi
-  [[ "$id" == i-* && "$out" == terminated ]] || echo "$id (${out:-no answer})"
+  [[ "$id" == i-* && "$out" == terminated ]] || echo "$id ($out)"
 }
 
 [[ "$dry" == 1 ]] && echo "dry-run: (AWS CLI $need_cli or newer, checked first: every EC2 list asks for managed resources too)"
@@ -178,11 +194,15 @@ check "volumes (Kubernetes cluster tag)" "aws ec2 describe-volumes $r $m --filte
 check "network interfaces (VPC CNI, Auto Mode)" "aws ec2 describe-network-interfaces $r $m --filters Name=tag:cluster.k8s.amazonaws.com/name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text; aws ec2 describe-network-interfaces $r $m --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text"
 if [[ -n "$ids" ]]; then
   if [[ "$dry" == 1 ]]; then
-    echo "dry-run: recorded IDs (by ID, from $ids): aws ec2 describe-instances $r --instance-ids <id> (left unless terminated); aws ec2 describe-volumes $r --volume-ids <id>, aws ec2 describe-network-interfaces $r --network-interface-ids <id> (left until EC2 no longer knows it)"
+    echo "dry-run: recorded IDs (by ID, from $ids): aws ec2 describe-instances $r --instance-ids <id> (left unless terminated); aws ec2 describe-volumes $r --volume-ids <id>, aws ec2 describe-network-interfaces $r --network-interface-ids <id> (left until EC2 no longer knows it: its NotFound code, or an empty answer); each with --cli-connect-timeout 10 --cli-read-timeout 30"
   else
-    found=""
-    for id in $recorded; do found+=" $(still_there "$id")"; done
+    found="" gone=""
+    for id in $recorded; do
+      s="$(still_there "$id")"
+      case "$s" in "GONE "*) gone+=" ${s#GONE }" ;; *) found+=" $s" ;; esac
+    done
     report "recorded IDs (by ID, $(wc -w <<<"$recorded" | tr -d ' ') in $ids)" "$found"
+    [[ -z "${gone// /}" ]] || echo "leak-check: recorded IDs EC2 no longer knows (NotFound, or no longer in its answers: ended or deleted, then purged), not left:$gone"
   fi
 fi
 check "security groups" "aws ec2 describe-security-groups $r --filters Name=tag:aws:eks:cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'SecurityGroups[].GroupId' --output text; aws ec2 describe-security-groups $r --filters Name=tag:aerol:run,Values=$name,$vm --query 'SecurityGroups[].GroupId' --output text"

@@ -421,6 +421,7 @@ answers() { [[ "$(sh_in "$1" 'echo ok' 2>/dev/null | tr -d '\n')" == ok ]]; }
 # Kubernetes a node's id is its worker pod's name).
 owner() {
   [[ "$dry" == 1 ]] && { echo dry-worker; return 0; }
+  [[ -n "${1:-}" ]] || return 0
   body_of "$(api GET "/v1/cluster/placements/$1")" | jq -r '.owner.node_id // ""'
 }
 # A live counter, one a second, written by a process in the sandbox's memory
@@ -481,24 +482,30 @@ serving_workers() { local p n=0; for p in $(worker_pods); do serving "$p" && n=$
 # drain: the node was shut down and removed after the uncordon, and the
 # new worker came up on a new machine), and then waiting for a worker on
 # it waits the whole limit for nothing.
-# machine_leaving <machine>: its Node is gone or being deleted, or its
-# Karpenter NodeClaim is being deleted. A failed read counts as gone: then
-# a new worker anywhere, with the pool back to size, ends the wait, which
-# is right whether the machine is there or not.
+# machine_leaving <machine>: its Node is gone (the API says NotFound) or
+# being deleted, or its Karpenter NodeClaim is being deleted. Any other
+# failed read is not known yet: the wait goes on (a passing API error must
+# not end it early).
 machine_leaving() {
-  local ts
-  ts="$(kr get node "$1" -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null)" || return 0
+  local ts err="$sd/.machine-leaving.err"
+  if ! ts="$(kr get node "$1" -o jsonpath='{.metadata.deletionTimestamp}' 2>"$err")"; then
+    grep -qE 'NotFound|not found' "$err" 2>/dev/null
+    return
+  fi
   [[ -n "$ts" ]] && return 0
   [[ -n "$(kr get nodeclaims.karpenter.sh -o jsonpath="{.items[?(@.status.nodeName==\"$1\")].metadata.deletionTimestamp}" 2>/dev/null || true)" ]]
 }
 # switch_back <machine> <old worker> <workers before> <Serving before>: the
 # worker that replaced <old> is Serving: on <machine>; or, when <machine>
 # is leaving, on any machine (a worker not among <workers before>), with
-# the pool back to as many Serving workers as before the switch.
+# the pool back to as many Serving workers as before the switch. With no
+# <workers before> or no <Serving before> (their reads failed), only the
+# first: a new worker elsewhere cannot be told from an old one.
 switch_back() {
   local m="$1" old="$2" before="$3" need="$4" p n=0 new=""
   p="$(worker_on "$m")"
   [[ -n "$p" && "$p" != "$old" ]] && serving "$p" && return 0
+  [[ -n "${before// /}" && "${need:-0}" -gt 0 ]] || return 1
   machine_leaving "$m" || return 1
   for p in $(worker_pods); do
     serving "$p" || continue

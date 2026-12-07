@@ -81,7 +81,7 @@ says why.
 |---|---|---|
 | `kvm-n1-spa` | SP-A's bench from a pod (`../m2/spa-pod.sh`): cold, template, warm pool, pause/resume. Its verdicts: warm create p50 under 100 ms, every pause/resume cycle intact | must (fewer cycles with scope must) |
 | `kvm-n1` | cold, burst of 10 and exec round trips (`vm-bench.sh`), p50/p90/p99 by `../m4/n1-stats.py` | must |
-| `nitro-n1`, `nitro-n1-cold-bar` | cold, burst, exec; cold p50 under 2 s (SP-B's bar) | must |
+| `nitro-n1`, `nitro-n1-cold-bar` | cold, burst, exec; cold p50 under 2 s (SP-B's bar), with no cold create failed (a p50 is of the creates that worked) | must |
 | `nitro-n1-parked` | creates of the parked pool's image and shape come from the pool | should |
 | - | confidential cold create time | should: in `conf-proof`'s evidence (creates.log), not graded |
 
@@ -99,19 +99,20 @@ says why.
 
 ### Cluster, across nodes
 
-Each runs for both VM runtimes (`kvm-*` and `nitro-*`).
+Each runs for both VM runtimes (`kvm-*` and `nitro-*`), except where a row says one.
 
 | Item | Scenario | Tag |
 |---|---|---|
 | `*-zones` | a VM on a worker in each of the two zones, each answering | must |
-| `*-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
+| `kvm-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
+| `nitro-recreate-refused` | a `failover.policy=recreate` create on Nitro is refused with 400 and the product's reason: a Nitro VM's CPUs are in no cgroup of the node, so its runtime supervisor could not stop it if the node lost the cluster, and a recreated copy could run beside it (`Service.refuseUnfencedRecreate`, on every node that writes the lease file, as Kubernetes workers do). A VM made is a `FAIL`, as is any other answer | must |
 | `*-drain` | the drain can start: a Serving worker to drain (a `FAIL` when there is none). After the uncordon the kit waits (15 minutes at most) for the new worker on that machine, or, if Karpenter removes the empty machine (run m2e-1207b), on another one with the pool back to size | must |
 | `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on; with no counter running, `NOT-PROVEN` and why) | must |
-| `nitro-drain-recreate`, `nitro-drain-no-policy` | the same drain on Nitro: the recreate VM is made again elsewhere; what happens to one with no policy is written down (`INFO`) | must, info |
+| `nitro-drain-no-policy` | the same drain on Nitro, with a VM that has no failover policy (Nitro refuses recreate VMs): the product does not move it (decommission tells its owner and stops it at the deadline), so its placement still names the drained worker. Moved elsewhere is a `FAIL`; a placement that cannot be read is `NOT-PROVEN`; its status is written down | must |
 | `*-egress`, `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing. `*-egress` is the check as a whole: no two Serving workers (`FAIL`), or a control that reached nothing (`NOT-PROVEN`) | must |
 | `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
 | `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process | should |
-| `*-lease`, `*-lease-fence`, `*-lease-cleanup`, `*-lease-agent` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. On Nitro the freeze stops the VM's Firecracker process (its devices), not its vCPUs, which run outside the machine's cgroups. `*-lease` is the check as a whole (no worker or no sandbox: `FAIL`; skipped with scope must); `*-lease-agent` is `INFO`: the worker's containers while its sandboxd was stopped | should |
+| `*-lease`, `*-lease-fence`, `*-lease-cleanup`, `*-lease-agent` | the worker's sandboxd stopped (SIGSTOP): its recreate VM is frozen by the runtime supervisor once its lease runs out, while the cluster makes it again elsewhere; once sandboxd runs again, the old copy goes. `*-lease` is the check as a whole (no worker or no sandbox: `FAIL`; skipped with scope must); `*-lease-agent` is `INFO`: the worker's containers while its sandboxd was stopped. KVM only: on Nitro, `nitro-lease` is `INFO` and nothing more, since the lease fences only recreate VMs and Nitro refuses those (`nitro-recreate-refused`) | should |
 | - | a cut-off worker by network policy (M4's ClusterNetworkPolicy cut) | later: that cut is an Auto Mode feature in M4's proof; this run stops the agent instead |
 
 ### M3 confidential on the Nitro pool
@@ -219,10 +220,12 @@ The guards, as the M4 kit's:
 
 You need: AWS credentials for the test account, the artifact bucket
 (`make itest-artifacts-init`), AWS CLI 2.34.35 or newer, `kubectl`, Helm 3.8
-or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3` (with boto3
-for the confidential phase, `AEROL_PYTHON=`), `dig`, `nc`, `curl`, `perl`
-and bash 4 or newer. The Nitro phases need AerolVM's guest files, checked
-against the commit's pins before anything is paid for:
+or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3`, `dig`, `nc`, `curl`, `perl`
+and bash 4 or newer. The confidential phase's KMS helpers need boto3: they all
+run on `AEROL_PYTHON` when it is set, else on `python3`, and the run refuses
+to start, before anything is paid for, when that python has no boto3. The
+Nitro phases need AerolVM's guest files, checked against the commit's pins
+before anything is paid for:
 
 ```bash
 gh run download <Nitro guest run> -n dist-nitro-guest-kernel -n dist-nitro-guest-image -D /tmp/guest

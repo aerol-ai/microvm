@@ -194,6 +194,9 @@ func oidcARN(id string) string {
 // filter: each one must ask for managed resources too.
 var listCall = regexp.MustCompile(`(?m)^aws ec2 describe-(instances|volumes|network-interfaces) .*--filters.*$`)
 
+// byIDCall is an ask by ID, or the wait for a machine to end.
+var byIDCall = regexp.MustCompile(`(?m)^aws ec2 (describe-instances|describe-volumes|describe-network-interfaces|wait instance-terminated) .*--(instance|volume|network-interface)-ids .*$`)
+
 func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 	all := []string{idMachine, idVolume, idENI}
 	for _, c := range []struct {
@@ -241,12 +244,37 @@ func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 		ids:   all, code: 1,
 		want: []string{idMachine + " (could not ask: An error occurred (UnauthorizedOperation)"},
 	}, {
-		// EC2 answers the ask by ID with nothing: not "gone", which only
-		// its NotFound code says.
-		name:  "an empty answer by ID counts as left",
+		// EC2 answers the ask by ID with nothing (rc 0, {"Reservations": []}):
+		// it no longer knows the machine. A terminated machine drops out of
+		// its answers about an hour after it ends (run m2e-1207b's KVM
+		// machines at down). Gone, said so, and not left.
+		name:  "an empty answer by ID is gone, not left",
 		world: ec2World{Instances: []ec2Thing{{ID: idMachine, State: "", Managed: true}}},
+		ids:   []string{idMachine}, code: 0,
+		want: []string{"recorded IDs (by ID, 1 in ", "): none", "leak-check: recorded IDs EC2 no longer knows (NotFound, or no longer in its answers: ended or deleted, then purged), not left: " + idMachine,
+			"leak-check: nothing of m4t-1 or m4t-1-vm is left"},
+	}, {
+		name:  "a NotFound volume and network interface are gone, not left",
+		world: ec2World{},
+		ids:   []string{idVolume, idENI}, code: 0,
+		want: []string{"): none", "not left: " + idVolume + " " + idENI, "leak-check: nothing of m4t-1"},
+	}, {
+		// Errors stay left: throttling, a timeout, and a NotFound code of
+		// another kind of ID (only the ID's own code says gone).
+		name:  "throttled asks by ID stay left",
+		world: ec2World{Errors: map[string]string{idMachine: "An error occurred (RequestLimitExceeded) when calling the DescribeInstances operation: Request limit exceeded."}},
 		ids:   []string{idMachine}, code: 1,
-		want: []string{idMachine + " (no answer)", "leak-check: something of m4t-1 or m4t-1-vm is left"},
+		want: []string{idMachine + " (could not ask: An error occurred (RequestLimitExceeded)", "leak-check: something of m4t-1"},
+	}, {
+		name:  "an ask by ID that timed out stays left",
+		world: ec2World{Errors: map[string]string{idVolume: "Read timeout on endpoint URL: \"https://ec2.us-east-1.amazonaws.com/\""}},
+		ids:   []string{idVolume}, code: 1,
+		want: []string{idVolume + " (could not ask: Read timeout on endpoint URL", "leak-check: something of m4t-1"},
+	}, {
+		name:  "another kind's NotFound code stays left",
+		world: ec2World{Errors: map[string]string{idMachine: "An error occurred (InvalidVolume.NotFound) when calling the DescribeInstances operation: x"}},
+		ids:   []string{idMachine}, code: 1,
+		want: []string{idMachine + " (could not ask: An error occurred (InvalidVolume.NotFound)", "leak-check: something of m4t-1"},
 	}, {
 		// A list that fails says so and counts as left: it is never taken
 		// for an empty one.
@@ -318,6 +346,12 @@ func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 			for _, l := range lists {
 				if !strings.Contains(l, " --include-managed-resources ") {
 					t.Errorf("a list that does not ask for managed resources: %s", l)
+				}
+			}
+			// Every ask by ID (and the wait) has a connect and a read timeout.
+			for _, l := range byIDCall.FindAllString(calls, -1) {
+				if !strings.Contains(l, " --cli-connect-timeout 10 ") || !strings.Contains(l, " --cli-read-timeout 30 ") {
+					t.Errorf("an ask by ID without its timeouts: %s", l)
 				}
 			}
 			if !strings.HasPrefix(calls, "aws --version\n") {

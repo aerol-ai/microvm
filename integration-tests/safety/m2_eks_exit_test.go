@@ -45,6 +45,8 @@ SELF="$0"
 sd="$OUT"; dry=0; name=m2t-1; HERE="$KIT_DIR"; K8S="$OUT/k8s"; refused=0; gated=0; made_here=0
 ns=aerolvm-system; workers=aerolvm-workers; release=aerolvm
 scope=all; needs_guest=0; nsystem=2; system_type=m7i.xlarge; kvm_type=m8i.xlarge; nitro_type=m7i.xlarge
+# The KMS helpers' python: one with boto3 unless KIT_PY_STUB names another.
+KIT_PY="${KIT_PY_STUB:-true}"
 # on_exit's teardown runs this file again as m2-eks.sh does: <name> <step>.
 if [[ "${1:-}" == "$name" ]]; then shift; fi
 [[ -z "${PRE_RESULTS:-}" || -f "$sd/.pre" ]] || { printf '%s\n' "$PRE_RESULTS" >> "$sd/m2.txt"; : > "$sd/.pre"; }
@@ -276,7 +278,7 @@ func TestM2MustItemsComeFromTheMatrix(t *testing.T) {
 	}
 	items := " " + out + " "
 	for _, w := range []string{"kvm-node-setup", "nitro-node-setup", "*-zones", "*-egress-imds", "kvm-pause-resume", "kvm-move-memory",
-		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-recreate", "leak-check-kms", "cost",
+		"kvm-devshm", "nitro-devshm", "conf-devshm", "kvm-n1-spa", "nitro-drain-no-policy", "nitro-recreate-refused", "kvm-failover", "leak-check-kms", "cost",
 		"*-drain", "*-egress", "conf-role-tag", "conf-image", "kms-down", "run-stopped", "*-features"} {
 		if !strings.Contains(items, " "+w+" ") {
 			t.Errorf("must_items lacks %s: %s", w, out)
@@ -328,7 +330,8 @@ func TestM2EveryResultItemHasARow(t *testing.T) {
 		}
 		return false
 	}
-	call := regexp.MustCompile(`(?:^|[;{]|&&|\|\||\bthen|\belse|\bdo)\s*(?:result (?:PASS|FAIL|NOT-PROVEN|INFO|SKIP)|wants|refused|audited|disk_kept|devshm_result)\s+"?([a-z0-9${}_-]+)"?(?:\s|$)`)
+	// A call after the start of a line, ; { ( ! && || $( then else do.
+	call := regexp.MustCompile(`(?:^|[;{(!]|&&|\|\||\bthen|\belse|\bdo)\s*(?:result (?:PASS|FAIL|NOT-PROVEN|INFO|SKIP)|wants|refused|audited|disk_kept|devshm_result)\s+"?([a-z0-9${}_-]+)"?(?:\s|$)`)
 	literal := 0
 	for _, f := range [][]string{{"m2-eks", "m2-eks.sh"}, {"m2-eks", "proof.sh"}, {"m1", "m1-lib.sh"}} {
 		raw, err := os.ReadFile(k8sFile(t, f...))
@@ -377,6 +380,75 @@ func TestM2EveryResultItemHasARow(t *testing.T) {
 		if !hasRow(s) {
 			t.Errorf("step %s has no row in README.md's scenario matrix (a step that fails writes a FAIL line with its name)", s)
 		}
+	}
+}
+
+// A run whose phases need the KMS helpers refuses to start, before up and
+// before any AWS call, when their python (KIT_PY: AEROL_PYTHON, else
+// python3) has no boto3 (run m2e-1207b: kms-up failed after 2.1 h of
+// spend). A KVM-only run does not need it.
+func TestM2RefusesAPythonWithoutBoto3(t *testing.T) {
+	py := filepath.Join(t.TempDir(), "python-without-boto3")
+	if err := os.WriteFile(py, []byte("#!/bin/sh\necho \"ModuleNotFoundError: No module named 'boto3'\" >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := startM2(t, []string{"all"}, "KIT_PY_STUB="+py)
+	if code := r.end(t); code != 2 {
+		t.Errorf("exit %d, want 2 (refused):\n%s", code, r.log(t))
+	}
+	log := r.log(t)
+	if !strings.Contains(log, "bad the confidential phase's KMS helpers run on "+py+", which has no boto3: install it for that python ("+py+" -m pip install boto3), or set AEROL_PYTHON") {
+		t.Errorf("no refusal naming the python and the fix:\n%s", log)
+	}
+	for _, not := range []string{"start up", "cluster.sh up", "\naws ", "start estimate"} {
+		if strings.Contains("\n"+log, not) {
+			t.Errorf("%q after the refusal (nothing may run, no AWS call):\n%s", not, log)
+		}
+	}
+	r = startM2(t, []string{"kvm"}, "KIT_PY_STUB="+py)
+	if code := r.end(t); code != 0 || strings.Contains(r.log(t), "boto3") {
+		t.Errorf("a KVM-only run: exit %d, want 0 with no boto3 check:\n%s", code, r.log(t))
+	}
+}
+
+// kms-down on a python without boto3 runs nothing and says loudly that the
+// KMS pieces may be left (a FAIL line), never a silent pass.
+func TestM2KMSDownSaysBoto3IsMissing(t *testing.T) {
+	dir := t.TempDir()
+	py := filepath.Join(dir, "python-without-boto3")
+	if err := os.WriteFile(py, []byte("#!/bin/sh\necho \"$*\" >> \""+dir+"/py.log\"\ncase \"$*\" in *'import boto3'*) exit 1 ;; esac\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sd := t.TempDir()
+	mustWrite(t, filepath.Join(sd, "kms-made"), "")
+	pre := "sd=" + shellQuote(sd) + "\ndry=0\nname=m2t\nREGION=us-east-1\nK8S=/k8s\nKIT_PY=" + shellQuote(py) + `
+same_account() { :; }
+masked() { cat; }
+result() { echo "RESULT $*"; }
+say() { echo "SAY $*"; }`
+	out, code := m2eFuncs(t, pre, []string{"kit_py_fix", "kms_aws", "step_kms_down"}, "step_kms_down")
+	if code != 0 || !strings.Contains(out, "RESULT FAIL kms-down spb_kms_aws.py down did NOT run: "+py+" has no boto3, so the run's KMS pieces may be LEFT") {
+		t.Errorf("exit %d:\n%s", code, out)
+	}
+	calls, _ := os.ReadFile(filepath.Join(dir, "py.log"))
+	if strings.Contains(string(calls), "spb_kms_aws.py") {
+		t.Errorf("spb_kms_aws.py ran on a python without boto3:\n%s", calls)
+	}
+	if _, err := os.Stat(filepath.Join(sd, "kms-done")); err == nil {
+		t.Error("kms-done written though nothing was removed")
+	}
+	// With boto3, spb_kms_aws.py runs on that same python, never on
+	// another python3.
+	good := filepath.Join(dir, "python-with-boto3")
+	if err := os.WriteFile(good, []byte("#!/bin/sh\necho \"$*\" >> \""+dir+"/good.log\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pre = strings.Replace(pre, "KIT_PY="+shellQuote(py), "KIT_PY="+shellQuote(good), 1)
+	if out, code := m2eFuncs(t, pre, []string{"kit_py_fix", "kms_aws", "step_kms_down"}, "step_kms_down"); code != 0 || strings.Contains(out, "RESULT FAIL") {
+		t.Errorf("kms-down with boto3: exit %d:\n%s", code, out)
+	}
+	if ran, _ := os.ReadFile(filepath.Join(dir, "good.log")); !strings.Contains(string(ran), "-I /k8s/m2/spb_kms_aws.py down --run m2t") {
+		t.Errorf("spb_kms_aws.py did not run on KIT_PY:\n%s", ran)
 	}
 }
 

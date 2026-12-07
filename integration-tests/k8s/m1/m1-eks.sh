@@ -186,6 +186,7 @@ switch_machine() {
   local m="$1" label="$2" hook="${3:-}" old new t0 before need to
   old="$(worker_on "$m")"
   before="$(worker_pods | tr '\n' ' ')"; need="$(serving_workers)"
+  [[ -n "${before// /}" && "$need" -gt 0 ]] || say "$label: the workers before the switch could not be read; only a new worker on $m ends the wait"
   t0=$(now)
   say "$label: cordon $m (worker $old)"
   node_cordon "$m"

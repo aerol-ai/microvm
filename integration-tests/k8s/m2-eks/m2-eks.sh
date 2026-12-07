@@ -244,6 +244,12 @@ made_here=0
 CERT_MANAGER_VERSION=v1.21.3
 CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
 REGION=us-east-1
+# KIT_PY: the one python of the kit's helpers that need boto3
+# (../m2/spb_kms_aws.py at kms-up and kms-down, presign_put in proof.sh):
+# AEROL_PYTHON when set, else python3, never a mix. Run m2e-1207b's python3
+# became a new Homebrew python without boto3, and kms-up failed after 2.1 h
+# of spend; boto3_check now refuses such a run before anything is paid for.
+KIT_PY="${AEROL_PYTHON:-python3}"
 
 chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tree)/charts/aerolvm"; }
 ttl_hours() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ttl_hours"])' "$sd/estimate.json"; }
@@ -748,10 +754,14 @@ kms_pcrs() {
   printf '{"HashAlgorithm":"SHA384","PCR0":"%s"}\n' "$pcr0" > "$f"
   echo "$f"
 }
-kms_aws() { # kms_aws <up|down> [args]: spb_kms_aws.py, masked, into the log
+kms_aws() { # kms_aws <up|down> [args]: spb_kms_aws.py on KIT_PY, masked, into the log
   local d=() rc=0
   [[ "$dry" == 1 ]] && d=(--dry-run)
-  python3 -I "$K8S/m2/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$name" --region "$REGION" --keys disk-env "${@:2}" 2>&1 |
+  if [[ "$dry" != 1 ]] && ! "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1; then
+    echo "kms-aws: spb_kms_aws.py $1 did NOT run: $KIT_PY has no boto3; $(kit_py_fix)" | tee -a "$sd/kms.log" >&2
+    return 1
+  fi
+  "$KIT_PY" -I "$K8S/m2/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$name" --region "$REGION" --keys disk-env "${@:2}" 2>&1 |
     masked | tee -a "$sd/kms.log" >&2 || rc=$?
   return "$rc"
 }
@@ -770,6 +780,9 @@ step_kms_down() {
   if kms_aws down; then
     [[ "$dry" == 1 ]] || : > "$sd/kms-done"
     say "kms-down: the KMS pieces removed; both keys scheduled for deletion (AWS waits 7 days and charges nothing meanwhile)"
+  elif ! "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1; then
+    result FAIL kms-down "spb_kms_aws.py down did NOT run: $KIT_PY has no boto3, so the run's KMS pieces may be LEFT; $(kit_py_fix), then run down again"
+    return 0
   else
     result FAIL kms-down "spb_kms_aws.py down failed; down tries again"
     return 0
@@ -879,14 +892,20 @@ step_kvm_n1() {
   n1_stats kvm "$out/bench.log" "firecracker-cold=${M2E_N1_COLD:-20},firecracker-burst=${M2E_N1_BURST:-10},firecracker-exec=${M2E_N1_EXEC:-20}"
 }
 # nitro_cold_bar <stats file>: SP-B's go bar, a cold create under 2 s, here
-# end to end through the cluster's API. ../m4/n1-stats.py writes
-# "firecracker-nitro-cold: n=20 failed=0 p50=1240 p90=1277 p99=1305":
-# p50=, not "p50 " (run m2e-1207b read none and failed a p50 of 1240 ms).
+# end to end through the cluster's API, and no cold create failed (the p50
+# is of the creates that worked, and n1-stats' --need passes with half of
+# them). ../m4/n1-stats.py writes "firecracker-nitro-cold: n=20 failed=0
+# p50=1240 p90=1277 p99=1305": p50=, not "p50 " (run m2e-1207b read none
+# and failed a p50 of 1240 ms). A field it cannot read fails the bar.
 nitro_cold_bar() {
-  local p50
-  p50="$(sed -nE '/^firecracker-nitro-cold:/s/.* p50=([0-9]+).*/\1/p' "$1" 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$p50" && "$p50" -lt 2000 ]]; then result PASS nitro-n1-cold-bar "cold create p50 $p50 ms (SP-B's bar: under 2000 ms)"
-  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms (SP-B's bar: under 2000 ms)"; fi
+  local line n="" failed="" p50="" re
+  line="$(grep -m1 '^firecracker-nitro-cold:' "$1" 2>/dev/null || true)"
+  re=' n=([0-9]+)'; [[ "$line" =~ $re ]] && n="${BASH_REMATCH[1]}"
+  re=' failed=([0-9]+)'; [[ "$line" =~ $re ]] && failed="${BASH_REMATCH[1]}"
+  re=' p50=([0-9]+)'; [[ "$line" =~ $re ]] && p50="${BASH_REMATCH[1]}"
+  if [[ -n "$p50" && "$failed" == 0 && "$p50" -lt 2000 ]]; then
+    result PASS nitro-n1-cold-bar "cold create p50 $p50 ms, failed=0 of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"
+  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms, failed=${failed:-unknown} of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"; fi
 }
 step_nitro_n1() {
   gate
@@ -925,7 +944,7 @@ step_nitro_features() {
 cluster_checks() {
   local p="$1" rt="$2"
   c_zones "$p" "$rt"
-  c_failover "$p" "$rt"
+  if [[ "$rt" == firecracker-nitro ]]; then c_recreate_refused "$p" "$rt"; else c_failover "$p" "$rt"; fi
   c_drain "$p" "$rt"
   c_egress "$p" "$rt"
   c_default_runtime "$p"
@@ -964,6 +983,10 @@ step_down() {
     ! has confidential || echo "dry-run: (spb_kms_aws.py down again here if kms-up made pieces and kms-down did not remove them)" >&2
   elif [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]]; then
     step_kms_down
+    # Pieces kms-down could not remove make down's result a problem (exit
+    # 6), never a silent pass. (The KMS leak check below reads with the
+    # AWS CLI, not python, so it still runs and lists what is left.)
+    [[ -f "$sd/kms-done" ]] || down_failed=1
   fi
   # This run's guest files; the source tarball stays (a cache by commit).
   if has nitro || has confidential; then
@@ -1115,6 +1138,18 @@ stop_check() {
   check_pid=""
 }
 
+# boto3_check: the confidential phase's KMS helpers, and a down that still
+# has KMS pieces to remove, need boto3 in KIT_PY: checked before anything
+# is paid for (run m2e-1207b: kms-up failed after 2.1 h of spend). A dry
+# run makes no AWS call, so it only says what a real run would do.
+kit_py_fix() { echo "install it for that python ($KIT_PY -m pip install boto3), or set AEROL_PYTHON to a python that has it"; }
+boto3_check() {
+  has confidential || [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]] || return 0
+  "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1 && return 0
+  if [[ "$dry" == 1 ]]; then echo "dry-run: ($KIT_PY has no boto3: a real run would refuse here; $(kit_py_fix))" >&2; return 0; fi
+  bad "the confidential phase's KMS helpers run on $KIT_PY, which has no boto3: $(kit_py_fix). Nothing was started"
+}
+boto3_check
 # The leak check after down needs an AWS CLI new enough to see EC2's
 # managed resources; a run that makes a cluster checks that first.
 if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then

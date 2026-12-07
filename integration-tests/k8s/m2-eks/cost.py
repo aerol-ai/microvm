@@ -100,7 +100,7 @@ NITRO = [
     ("nitro-verify", "nitro", 6, 6, "aerolvm k8s verify (probe from a Nitro VM); the pool's runtimes line; preflight offers and Nitro checks"),
     ("nitro-n1", "nitro", 20, 10, "cold creates, parked-pool claims, burst and exec, from a pod"),
     ("nitro-features", "nitro", 12, 8, "/dev/shm in a VM; clean refusals (snapshot, small or odd memory, the 5-per-vCPU cap); stop/start boots from disk"),
-    ("nitro-cluster", "nitro", 30, 18, "both zones, failover, drain (recreate), a lost worker's leftovers, the lease, egress, default runtime"),
+    ("nitro-cluster", "nitro", 30, 18, "both zones, recreate refused, drain (no policy), a lost worker's leftovers, egress, default runtime"),
     ("nitro-off", "nitro", 5, 5, "the chart off; the Nitro pool stays for the next phase or for down"),
 ]
 CONF = [

@@ -1109,10 +1109,12 @@ func TestM2EKSStopStartMustPause(t *testing.T) {
 func TestSwitchMachineFollowsARemovedMachine(t *testing.T) {
 	// Worker w-old on m1, w-b and w-c Serving elsewhere. After the cordon,
 	// w-old goes. After the uncordon, NODE says what happens to m1 (kept,
-	// gone, deleting, claim-deleting) and NEW where the new worker w-new
-	// comes up (m1, m9 or none), Serving 60 s after the uncordon. DOWN is a
+	// gone, deleting, claim-deleting, error: a read that fails without
+	// NotFound) and NEW where the new worker w-new comes up (m1, m9 or
+	// none): its pod is there at the uncordon, Serving 60 s later. DOWN is a
 	// worker that stops Serving at the uncordon; OLD_DOWN=1 has w-old not
-	// Serving from the start.
+	// Serving from the start; BEFORE_FAIL=1 makes the worker list read
+	// before the switch come back empty.
 	stub := `echo 1000 > "$sd/clock"
 now() { cat "$sd/clock"; }
 sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
@@ -1121,8 +1123,8 @@ late() { up && (( $(now) >= $(cat "$sd/uncordoned") + 60 )); }
 node_cordon() { : > "$sd/cordoned"; }
 node_uncordon() { now > "$sd/uncordoned"; [[ "$NODE" != gone ]]; }
 pod_gone() { [[ -f "$sd/cordoned" ]]; }
-worker_on() { if ! up; then echo w-old; elif [[ "$NEW" == m1 ]] && late; then echo w-new; fi; }
-worker_pods() { if ! up; then echo w-old w-b w-c; elif [[ "$NEW" != none ]] && late; then echo w-b w-c w-new; else echo w-b w-c; fi; }
+worker_on() { if ! up; then echo w-old; elif [[ "$NEW" == m1 ]]; then echo w-new; fi; }
+worker_pods() { if ! up; then [[ -n "${BEFORE_FAIL:-}" ]] || echo w-old w-b w-c; elif [[ "$NEW" != none ]]; then echo w-b w-c w-new; else echo w-b w-c; fi; }
 serving() { case "$1" in w-old) [[ -z "${OLD_DOWN:-}" ]] ;; "${DOWN:-none}") ! up ;; w-new) late ;; *) true ;; esac; }
 machine_of() { case "$1" in w-new) echo "$NEW" ;; *) echo m2 ;; esac; }
 mode_of() { echo single; }
@@ -1132,7 +1134,11 @@ kr() {
   case "$*" in
     "get node m1 -o jsonpath={.metadata.deletionTimestamp}")
       up || return 0
-      case "$NODE" in gone) echo 'Error from server (NotFound): nodes "m1" not found' >&2; return 1 ;; deleting) echo 2026-12-07T05:16:00Z ;; esac ;;
+      case "$NODE" in
+        gone) echo 'Error from server (NotFound): nodes "m1" not found' >&2; return 1 ;;
+        error) echo 'Unable to connect to the server: dial tcp 10.0.0.1:443: i/o timeout' >&2; return 1 ;;
+        deleting) echo 2026-12-07T05:16:00Z ;;
+      esac ;;
     get\ nodeclaims.karpenter.sh*) up && [[ "$NODE" == claim-deleting ]] && echo 2026-12-07T05:16:00Z; return 0 ;;
   esac
 }
@@ -1152,6 +1158,12 @@ kr() {
 			{"removed, and no new worker", "gone", "none", "", false, "", 905},
 			{"removed, the new worker up but another one down", "gone", "m9", "DOWN=w-c", false, "", 905},
 			{"removed, no new worker, the old one was not Serving", "gone", "none", "OLD_DOWN=1", false, "", 905},
+			// The reads before the switch failed: no new worker elsewhere can
+			// be told from an old one, so only one on m1 ends the wait.
+			{"removed, the workers before unread, worker on a new machine", "gone", "m9", "BEFORE_FAIL=1", false, "", 905},
+			{"kept, the workers before unread, worker back on it", "kept", "m1", "BEFORE_FAIL=1", true, "w-new Serving on m1", 120},
+			// A Node read that fails without NotFound is not "gone".
+			{"a Node read error, worker on a new machine", "error", "m9", "", false, "", 905},
 		} {
 			t.Run(kit+": "+tc.name, func(t *testing.T) {
 				fn := ""
@@ -1170,8 +1182,14 @@ result INFO said "$(tr '\n' '|' < "$sd/said")"`
 				if ok := m[1] == "0"; ok != tc.ok {
 					t.Errorf("switch_machine returned %s, want ok=%v\n%s", m[1], tc.ok, got)
 				}
-				if w, _ := strconv.Atoi(m[3]); w > tc.maxWait {
+				w, _ := strconv.Atoi(m[3])
+				if w > tc.maxWait {
 					t.Errorf("it waited %d s after the uncordon, want at most %d", w, tc.maxWait)
+				}
+				// The new pod is there from the uncordon, Serving 60 s later:
+				// the wait ends only once it is Serving.
+				if tc.ok && w < 60 {
+					t.Errorf("it ended %d s after the uncordon, before the new worker was Serving (60 s)", w)
 				}
 				if tc.ok {
 					if !strings.Contains(got, tc.say) && !strings.Contains(got, strings.Replace(tc.say, " Serving on ", " serving on ", 1)) {
@@ -1566,24 +1584,37 @@ result INFO cmds "$(sort -u "$sd/calls" | tr '\n' '#')"`
 
 // nitro-n1-cold-bar reads the cold p50 from ../m4/n1-stats.py's line, which
 // writes "p50=1240", not "p50 1240": run m2e-1207b read none and failed a
-// p50 of 1240 ms as "unknown". The real line passes at 1240; 2100 fails; a
-// missing or all-failed line fails as "unknown". The last case runs the
-// real n1-stats.py on a bench log, so a change of its format fails here.
+// p50 of 1240 ms as "unknown". The real line passes at 1240; 2000 (the bar
+// is under 2000) and 2100 fail; a missing or all-failed line fails as
+// "unknown". A cold create that failed fails the bar too, whatever the p50
+// of the rest (n1-stats' --need passes with half of them): failed=9 fails,
+// and a line without failed= fails as unknown. Two cases run the real
+// n1-stats.py on a bench log, so a change of its format fails here.
 func TestM2EKSNitroColdBarReadsN1Stats(t *testing.T) {
 	real := "firecracker-nitro-exec: n=20 failed=0 p50=48 p90=61 p99=70\nfirecracker-nitro-cold: n=20 failed=0 p50=1240 p90=1277 p99=1305\nfirecracker-nitro-burst: n=10 failed=0 p50=1900 p90=2400 p99=2500\n"
-	var log strings.Builder
+	var log, log9 strings.Builder
 	for i := 0; i < 20; i++ {
 		fmt.Fprintf(&log, "N1 firecracker-nitro-cold %d: %d ms\n", i+1, 1200+i*5)
+		ms := 1200 + i*5
+		if i%2 == 1 && i < 18 {
+			ms = -1 // 9 of 20 failed
+		}
+		fmt.Fprintf(&log9, "N1 firecracker-nitro-cold %d: %d ms\n", i+1, ms)
 	}
 	for _, tc := range []struct {
 		name, stats, want string
 		n1                bool
 	}{
-		{"the real line", real, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms (SP-B's bar: under 2000 ms)", false},
+		{"the real line", real, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms, failed=0 of 20 (SP-B's bar: under 2000 ms, none failed)", false},
+		{"at the bar", strings.Replace(real, "p50=1240", "p50=2000", 1), "RESULT FAIL nitro-n1-cold-bar cold create p50 2000 ms, failed=0 of 20", false},
+		{"just under the bar", strings.Replace(real, "p50=1240", "p50=1999", 1), "RESULT PASS nitro-n1-cold-bar cold create p50 1999 ms", false},
+		{"9 of 20 failed", strings.Replace(real, "failed=0 p50=1240", "failed=9 p50=1240", 1), "RESULT FAIL nitro-n1-cold-bar cold create p50 1240 ms, failed=9 of 20", false},
+		{"no failed= field", strings.Replace(real, "failed=0 p50=1240", "p50=1240", 1), "RESULT FAIL nitro-n1-cold-bar cold create p50 1240 ms, failed=unknown of 20", false},
 		{"over the bar", strings.Replace(real, "p50=1240", "p50=2100", 1), "RESULT FAIL nitro-n1-cold-bar cold create p50 2100 ms", false},
 		{"no cold line", "firecracker-nitro-exec: n=20 failed=0 p50=48 p90=61 p99=70\n", "RESULT FAIL nitro-n1-cold-bar cold create p50 unknown ms", false},
 		{"every cold create failed", "firecracker-nitro-cold: n=20 all failed\n", "RESULT FAIL nitro-n1-cold-bar cold create p50 unknown ms", false},
-		{"n1-stats.py's own output", log.String(), "RESULT PASS nitro-n1-cold-bar cold create p50 1250 ms", true},
+		{"n1-stats.py's own output", log.String(), "RESULT PASS nitro-n1-cold-bar cold create p50 1250 ms, failed=0 of 20", true},
+		{"n1-stats.py's own output, 9 failed", log9.String(), "RESULT FAIL nitro-n1-cold-bar cold create p50 ", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1616,6 +1647,114 @@ n1_stats() { printf '%s' "$REAL" > "${2%.log}-stats.txt"; }
 result() { echo "RESULT $*"; }`
 	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "step_nitro_n1"}, "step_nitro_n1"); code != 0 || !strings.Contains(out, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms") {
 		t.Errorf("step_nitro_n1: exit %d, %q", code, out)
+	}
+}
+
+// The product refuses failover.policy=recreate on Nitro where the lease
+// file is on (Service.refuseUnfencedRecreate): run m2e-1207b's
+// nitro-failover, nitro-drain-recreate and nitro-lease all failed on that
+// 400. Now that refusal, with its reason, is the PASS; a VM made, another
+// reason, or another code fails, and a VM made is deleted.
+func TestM2EKSNitroRecreateRefused(t *testing.T) {
+	const reason = `failover.policy=recreate is not available for runtime \"firecracker-nitro\" on this node: if the node lost touch with the cluster, its runtime supervisor could not stop such a sandbox alone (a Nitro VM's CPUs are not in any cgroup of this node), so it could run on here after being recreated elsewhere; use failover.policy=none, or a container or Firecracker runtime`
+	for _, tc := range []struct{ name, answer, want string }{
+		{"refused with the reason", `echo 400; cat "$sd/reason.json"`, "PASS nitro-recreate-refused a failover.policy=recreate create refused with 400: failover.policy=recreate is not available"},
+		{"a VM made", `echo 201; echo '{"id":"sb-r"}'`, "FAIL nitro-recreate-refused a failover.policy=recreate VM was made (sb-r, 201)"},
+		{"refused for another reason", `echo 400; echo '{"error":"memory_mb must be at least 256"}'`, "FAIL nitro-recreate-refused want 400 saying a Nitro VM's CPUs are not in any cgroup of this node, got 400: memory_mb must be at least 256"},
+		{"another code", `echo 503; echo '{"error":"no capacity"}'`, "FAIL nitro-recreate-refused want 400"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `printf '%s\n' ` + shellQuote(`{"error":"`+reason+`"}`) + ` > "$sd/reason.json"
+api() {
+  echo "API $1 $2 ${3:-}" >> "$sd/api.log"
+  case "$1 $2" in "POST /v1/sandboxes") ` + tc.answer + ` ;; *) echo 200; echo '{}' ;; esac
+}
+c_recreate_refused nitro firecracker-nitro
+result INFO api "$(tr '\n' '|' < "$sd/api.log")"`
+			got, out := m2eProof(t, body)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+			if !strings.Contains(got, `"failover":{"policy":"recreate"}`) {
+				t.Errorf("the create did not ask for recreate: %q", got)
+			}
+			if tc.name == "a VM made" && !strings.Contains(got, "API DELETE /v1/sandboxes/sb-r") {
+				t.Errorf("the VM made was not deleted: %q", got)
+			}
+		})
+	}
+	// cluster_checks: KVM keeps its failover check; Nitro gets the refusal.
+	for rt, want := range map[string]string{"firecracker": "c_failover kvm", "firecracker-nitro": "c_recreate_refused nitro"} {
+		p := map[string]string{"firecracker": "kvm", "firecracker-nitro": "nitro"}[rt]
+		pre := "scope=must\n" + `result() { :; }
+c_zones() { :; }; c_drain() { :; }; c_egress() { :; }; c_default_runtime() { :; }
+c_failover() { echo "c_failover $*"; }; c_recreate_refused() { echo "c_recreate_refused $*"; }`
+		if out, _ := m2eFuncs(t, pre, []string{"cluster_checks"}, "cluster_checks "+p+" "+rt); !strings.Contains(out, want+" "+rt) || strings.Count(out, "c_") != 1 {
+			t.Errorf("cluster_checks %s %s: %q, want only %q", p, rt, out, want)
+		}
+	}
+}
+
+// A drain on Nitro has a VM with no failover policy only. The product does
+// not move such a VM (decommission stops it at the deadline), so the check
+// is that its placement still names the drained worker: moved elsewhere
+// fails, unreadable is NOT-PROVEN, and a create that gave nothing fails.
+// No lookup runs with an empty sandbox ID (GET /v1/sandboxes/ answers a
+// 404 page that jq cannot read).
+func TestM2EKSNitroDrainNoPolicy(t *testing.T) {
+	stub := `first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1 w2; }
+create() { [[ "${CREATE_FAILS:-}" ]] || echo sb-n; }
+switch_machine() { : > "$sd/drained"; }
+owner() { if [[ -f "$sd/drained" ]]; then echo "${OWNER_AFTER-w1}"; else echo w1; fi; }
+api() { echo "API $1 $2" >> "$sd/api.log"; echo 200; echo '{"status":"stopped"}'; }
+`
+	for _, tc := range []struct{ name, vars, want string }{
+		{"not moved", "", "PASS nitro-drain-no-policy sb-n (no failover policy) was not moved when w1 was drained, as decommission does for such a VM: its placement still names w1 (status stopped"},
+		{"moved", "OWNER_AFTER=w2", "FAIL nitro-drain-no-policy sb-n (no failover policy) moved w1 -> w2"},
+		{"placement unreadable", "OWNER_AFTER=", "NOT-PROVEN nitro-drain-no-policy sb-n: owner before the drain w1, after unknown"},
+		{"no sandbox", "CREATE_FAILS=1", "FAIL nitro-drain-no-policy the create on w1 gave no sandbox"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, out := m2eProof(t, tc.vars+"\n"+stub+`c_drain nitro firecracker-nitro
+result INFO api "$(tr '\n' '|' < "$sd/api.log" 2>/dev/null)"`)
+			if !strings.Contains(got, tc.want) {
+				t.Errorf("results %q, want %q\n%s", got, tc.want, out)
+			}
+			if strings.Contains(got, "recreate") {
+				t.Errorf("a recreate VM on Nitro: %q", got)
+			}
+			if strings.Contains(got, "API GET /v1/sandboxes/|") || strings.Contains(got, "API GET /v1/sandboxes/\n") {
+				t.Errorf("a lookup with an empty sandbox ID: %q", got)
+			}
+		})
+	}
+	// status_of, runtime_of and owner ask nothing for no ID.
+	got, _ := m2eProof(t, `dry=0; api() { echo "API $*" >> "$sd/api.log"; echo 200; echo '{}'; }
+status_of ""; runtime_of ""; owner ""
+result INFO api "[$(cat "$sd/api.log" 2>/dev/null)]"`)
+	if !strings.Contains(got, "INFO api []") {
+		t.Errorf("a lookup with an empty ID: %q", got)
+	}
+}
+
+// The lease fences only recreate sandboxes, and Nitro refuses those, so the
+// Nitro lease check is an INFO line that says why: no sandbox made, no
+// "no sandbox" FAIL. KVM's lease check is unchanged (it still makes its
+// recreate VM).
+func TestM2EKSNitroLeaseIsInfo(t *testing.T) {
+	got, out := m2eProof(t, `first_worker() { echo w1; }; create() { echo "CREATE $*" >> "$sd/creates"; }
+c_lease nitro firecracker-nitro
+result INFO creates "[$(cat "$sd/creates" 2>/dev/null)]"`)
+	if !strings.Contains(got, "INFO nitro-lease does not apply: the ownership lease fences only failover.policy=recreate sandboxes, and Nitro refuses those (nitro-recreate-refused)") ||
+		!strings.Contains(got, "INFO creates []") || strings.Contains(got, "FAIL") {
+		t.Errorf("results %q\n%s", got, out)
+	}
+	got, out = m2eProof(t, `first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1; }
+create() { echo "CREATE $*" >> "$sd/creates"; }
+c_lease kvm firecracker
+result INFO creates "[$(cat "$sd/creates" 2>/dev/null)]"`)
+	if !strings.Contains(got, `"failover":{"policy":"recreate"}`) || !strings.Contains(got, "FAIL kvm-lease no sandbox") {
+		t.Errorf("KVM's lease check changed: %q\n%s", got, out)
 	}
 }
 
@@ -1843,13 +1982,14 @@ result INFO reads "$(tr '\n' ' ' < "$sd/reads")"`
 
 // Each AWS call of the Nitro evidence has a connect and a read timeout:
 // the evidence must never hold the step on a slow or unreachable
-// endpoint. Every aws line of nitro_boot_evidence and nitro_console_by_tag
-// has both flags.
+// endpoint. Every aws command in nitro_boot_evidence and
+// nitro_console_by_tag (any service: ec2, sts, s3) has both flags.
 func TestM2EKSNitroEvidenceAWSCallsAreBounded(t *testing.T) {
 	calls := 0
+	awsCmd := regexp.MustCompile(`(?:^|[;&|({!]|\$\(|\bthen|\bdo|\belse)\s*aws\s`)
 	for _, fn := range []string{"nitro_boot_evidence", "nitro_console_by_tag"} {
 		for _, line := range strings.Split(shellFunc(t, "m2-eks/m2-eks.sh", fn), "\n") {
-			if !strings.Contains(line, "aws ec2 ") || strings.HasPrefix(strings.TrimSpace(line), "#") {
+			if !awsCmd.MatchString(line) || strings.HasPrefix(strings.TrimSpace(line), "#") {
 				continue
 			}
 			calls++
