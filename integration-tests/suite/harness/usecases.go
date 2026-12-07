@@ -1252,6 +1252,7 @@ var Registry = []UseCase{
 	{ID: "UC-726", Title: "Daytona sessions on a WASM python sandbox with the Daytona Go SDK: commands in one session share /work, a sync command returns its exit code and stdout, an async command's logs carry its output (#178, plan step W4)", Requires: []Capability{CapWasm}, Implemented: true},
 	{ID: "UC-727", Title: "Code interpreter on a WASM python sandbox with the Go SDK: state between runs, main result, exception, contexts create/list/delete, a timeout is ErrCodeRunTimeout and the context answers after it (#178, plan step W5)", Requires: []Capability{CapWasm}, Implemented: true},
 	{ID: "UC-728", Title: "Two exposed ports on one WASM guest answer with distinct bodies: a wasip1 guest built from the suite's testdata and pushed through the module API serves each pre-opened listener (AEROL_WASM_LISTEN_FDS) and each preview URL reaches its own (#177, plan step W6)", Requires: []Capability{CapWasm, CapDomain}, Implemented: true},
+	{ID: "UC-729", Title: "/dev/shm works on every runtime the scenario runs (docker, gVisor, Firecracker): a file written there reads back and Python's multiprocessing.Queue works; a Firecracker VM's is a 64 MiB nosuid,nodev,noexec tmpfs as in a container, on a cold boot and on a template clone, and one clone never sees another clone's files", Requires: []Capability{CapDocker}, Implemented: true},
 }
 
 // byID is a lookup built once for the report generator.
