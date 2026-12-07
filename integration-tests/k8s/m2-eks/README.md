@@ -298,10 +298,13 @@ Settings (each is checked before anything runs):
   `*-node-room-stack` (`INFO`) says whether the one-click stack's figure
   for that type (`packaging/eks/aerolvm-eks.yaml`, `WorkerMachine`) would
   fit there too.
-- The parked pool skips a create that carries an egress policy. If the
-  private-range deny list (`worker.blockPrivateByDefault`) reaches the
-  create as one, `nitro-n1-parked` fails; the worker's
-  `aerolvm_nitro_pool_skips_total` counter says why.
+- The parked pool takes a create whose egress policy is only addresses,
+  the private-range deny list (`worker.blockPrivateByDefault`) included:
+  the claim puts the rules on the VM's address before the env (run
+  m2e-1207b skipped all 20 as `egress` before that fix). A block-all or
+  hostname policy still boots cold. If `nitro-n1-parked` fails, the
+  worker's `aerolvm_nitro_pool_skips_total` counter and its
+  `parked pool skipped` log lines say why.
 - The sealed env carries a presigned link (about 1.5 KB). If a box that
   size is refused, `conf-sealed-env` fails with the server's message.
 - The preflight and verify lines are read by pattern; a changed wording

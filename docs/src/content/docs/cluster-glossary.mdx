@@ -200,7 +200,7 @@ A node with `SB_FIRECRACKER_BACKEND=nitro` cannot use the warm pool above: Nitro
 
 | Setting | What it does | Default |
 |---|---|---|
-| `SB_FIRECRACKER_NITRO_PARKED_POOL` | Which microVMs to keep booted, as a JSON list, for example `[{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}]`. `disk_gb` is optional: without it, the microVMs get the disk a create that names no `disk_gb` gets (10 GB), so such a create matches. A create with a registry login, an overlay disk or egress rules always boots its own. Parked microVMs count toward the node's Nitro limits; a create that needs the room ends them first. | empty (off) |
+| `SB_FIRECRACKER_NITRO_PARKED_POOL` | Which microVMs to keep booted, as a JSON list, for example `[{"image":"python:3.12-slim","vcpus":1,"memory_mb":512,"count":2}]`. `disk_gb` is optional: without it, the microVMs get the disk a create that names no `disk_gb` gets (10 GB), so such a create matches. A create with a registry login or an overlay disk always boots its own. So does a create that blocks all egress or names a host in its egress rules. Egress rules made only of addresses, such as the private-range default (`SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT`), do not stop a match: they are put on the microVM's address when the create takes it, before the microVM gets the sandbox's env and token. If that fails, the microVM is ended and the create boots its own. Parked microVMs count toward the node's Nitro limits; a create that needs the room ends them first. | empty (off) |
 | `SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL` | How often the pool checks itself and boots replacements. A create that takes one also starts a refill. | `5s` |
 
 ### Template and snapshot settings
