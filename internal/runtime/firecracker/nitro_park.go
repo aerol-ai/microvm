@@ -46,7 +46,17 @@ import (
 //     only the first token it is given.
 //   - A failed claim ends the VM (it may hold part of an identity by then)
 //     and gives back its budget share and TAP slot under whichever owner
-//     holds them at that step. The create then boots cold.
+//     holds them at that step. The create then boots cold. A VM that
+//     neither Shutdown nor Kill ends may still run: it gives back nothing
+//     and keeps its address shut (keepStuckParkedVM).
+//   - Shut until claimed. No VM boots before the node-wide rules every
+//     guest relies on are installed: the egress deny floor and the node
+//     guard (parkNetReady, which the service answers). The pool starts
+//     earlier in the daemon's boot than they do, and a refill waits, quietly,
+//     until they are in. A parked VM's address is also blocked, in and out,
+//     from before the VM starts until a claim has put the create's own rules
+//     on it; the claim then lifts the block. Nothing the parked VM runs
+//     reaches the network before it is a sandbox with its rules.
 //   - Real creates come first. A parked VM holds its Nitro share like any
 //     VM (nitro_budget.go). A refill that does not fit stops there, and
 //     nobody sees it. A real create that does not fit ends parked VMs, a
@@ -57,7 +67,16 @@ import (
 //     and run dirs, and the pool boots new ones.
 //   - Exact matches only. A parked VM serves a create of the same image
 //     reference, vCPUs, memory and disk, with no registry credential,
-//     snapshot image, overlay or egress policy. Anything else boots cold.
+//     snapshot image or overlay. Anything else boots cold.
+//   - Egress before identity. A create's address (CIDR) egress policy, the
+//     private-range default a Kubernetes worker gives every create
+//     included, goes on the guest IP at the claim, after the TAP slot is
+//     the sandbox's and before the park block lifts, its env and its
+//     identity, as on the cold path, which puts it on before the boot. A
+//     failed install or lift ends the VM (and clears its rules and the
+//     block) and the create boots cold. Block-all and hostname policies
+//     (the driver gets those as block-all, which the egress gateway attach
+//     lifts) boot cold, as the KVM warm pool does.
 //
 // A KVM node never starts this pool (d.parked stays nil), so its create path
 // is the one it always was.
@@ -137,6 +156,29 @@ func isNitroParkedID(id string) bool {
 
 func nitroParkedTapOwner(id string) string { return nitroParkedTapPrefix + id }
 
+// nitroStuckOwner holds the budget share of a VM that would not stop
+// (keepStuckParkedVM): not parked, so no create counts on ending it, and
+// not the sandbox's, so its create can take a share of its own. Like the
+// TAP owner, it holds a ':', which no sandbox ID can.
+func nitroStuckOwner(id string) string { return "nitro-stuck:" + id }
+
+var (
+	// errNitroParkWaiting is a parked boot the node is not ready for yet:
+	// its egress floor or node guard is not installed (parkNetReady). The
+	// refill stops quietly and tries again on its next round.
+	errNitroParkWaiting = errors.New("the node's egress floor and node guard are not installed yet")
+	// errParkedVMStuck is a failed claim whose VM did not stop and whose
+	// TAP slot the sandbox still holds: its create fails instead of booting
+	// cold, which would take that same slot.
+	errParkedVMStuck = errors.New("a parked VM claimed for this sandbox did not stop and still holds its TAP slot")
+)
+
+// SetNitroParkGate wires the check the parked pool makes before every boot:
+// nil when the node's egress deny floor and node guard are installed for
+// Firecracker guests. The service answers it (NitroParkNetworkReady). The
+// pool refuses to start without one.
+func (d *Driver) SetNitroParkGate(ready func() error) { d.parkNetReady = ready }
+
 // nitroParkKey is what a parked VM can serve: the image (in the form the
 // cold path pulls, so "alpine:3.20" and "docker://alpine:3.20" match) and
 // the VM's shape.
@@ -157,7 +199,13 @@ func nitroParkKeyFor(req models.CreateSandboxRequest) (nitroParkKey, bool) {
 // nitroParkKeyOrReason is the key a create would be served under, or why a
 // parked VM cannot serve it: each excluded field is one the cold path acts
 // on before or during the boot, which a parked VM has already done without
-// it.
+// it. The request is the one the driver gets, after every step of the
+// service that fills fields in (normalizeCreateRequest, the image
+// distribution metadata, the egress defaults); a field the service sets
+// on a plain create must not exclude it. Three runs found one each: the
+// disk default (m2-nitro-1201a), the image's own registry ref
+// (m2-nitro-1202) and the private-range egress default (m2e-1207b).
+// NitroParkedServes is the same answer for the service's tests.
 //
 // A disk of 0 is the create default, models.DefaultDiskGB: the service
 // gives every create that names no disk_gb that size before the driver
@@ -166,6 +214,15 @@ func nitroParkKeyFor(req models.CreateSandboxRequest) (nitroParkKey, bool) {
 // create with no disk_gb matches them. Keyed as written, the entry's 0
 // never met the create's 10, and the pool served none (M2 run
 // m2-nitro-1201a).
+//
+// An address egress policy is not a reason: it is host rules on the guest
+// IP, which the claim installs before the VM is the sandbox's (adoptParked).
+// SB_EGRESS_BLOCK_PRIVATE_BY_DEFAULT, which the chart turns on, gives every
+// create such a policy, and refusing it skipped every claim on Kubernetes
+// (run m2e-1207b). Block-all is one: the service hands every hostname
+// policy to the driver as block-all, which the egress gateway attach lifts
+// once the cold path has reported the address before the boot. So are
+// lists that are not an address policy, which the cold path refuses.
 func nitroParkKeyOrReason(req models.CreateSandboxRequest) (nitroParkKey, string) {
 	image := strings.TrimSpace(req.Image)
 	switch {
@@ -179,8 +236,10 @@ func nitroParkKeyOrReason(req models.CreateSandboxRequest) (nitroParkKey, string
 		return nitroParkKey{}, "snapshot_image"
 	case req.OverlaySizeGB != 0:
 		return nitroParkKey{}, "overlay"
-	case req.NetworkBlockAll, len(req.NetworkAllowOut) > 0, len(req.NetworkDenyOut) > 0:
-		return nitroParkKey{}, "egress"
+	case req.NetworkBlockAll:
+		return nitroParkKey{}, "egress_block_all"
+	case !firewallLists(req.NetworkAllowOut, req.NetworkDenyOut):
+		return nitroParkKey{}, "egress_not_cidr"
 	}
 	disk := req.DiskGB
 	if disk <= 0 {
@@ -205,6 +264,33 @@ func nitroRegistryCopy(req models.CreateSandboxRequest, image string) bool {
 	return (mode != "" && mode != models.ImageDistributionExternalRegistry) || ref != image
 }
 
+// nitroParkEntryKey is the key the VMs parked for e serve, or false when no
+// create could ever match them.
+func nitroParkEntryKey(e config.NitroParkedPoolEntry) (nitroParkKey, bool) {
+	return nitroParkKeyFor(models.CreateSandboxRequest{Image: strings.TrimSpace(e.Image), CPU: float64(e.VCPUs), MemoryMB: e.MemoryMB, DiskGB: e.DiskGB})
+}
+
+// NitroParkedServes reports whether a VM parked for e can serve req, a
+// create as the driver gets it: "" when it can, or the reason it boots
+// cold (the reasons aerolvm_nitro_pool_skips_total counts, and "shape" for
+// an image or shape e does not park). The service's tests hold its create
+// normalization to it, so a field it starts to fill in on a plain create
+// fails a test there, not a live run.
+func NitroParkedServes(e config.NitroParkedPoolEntry, req models.CreateSandboxRequest) string {
+	want, ok := nitroParkEntryKey(e)
+	if !ok {
+		return "entry"
+	}
+	key, reason := nitroParkKeyOrReason(req)
+	switch {
+	case reason != "":
+		return reason
+	case key != want:
+		return "shape"
+	}
+	return ""
+}
+
 // nitroParkTarget is one configured shape: its key, the image as the
 // operator wrote it (what the disk is built from) and how many to keep.
 type nitroParkTarget struct {
@@ -220,6 +306,18 @@ type parkedVM struct {
 	handle VMMHandle
 	client VMMClient
 	slot   *TapSlot
+	// egress is set by a claim as it starts to put a create's egress lists
+	// on the guest IP, so endParkedVM clears those lists too.
+	egress *parkedEgress
+}
+
+// parkedEgress is the egress lists a claim put on the slot's guest IP. A
+// VM that ends clears every rule keyed by that IP (the park block, and
+// these lists when set) with the VM down and before the slot goes back, as
+// a failed cold create clears its own: the next sandbox on the slot starts
+// clean.
+type parkedEgress struct {
+	allow, deny []string
 }
 
 // parkedBoot is a parked VM being booted. evicted marks one a real create
@@ -253,6 +351,10 @@ type nitroParkPool struct {
 	fails   map[nitroParkKey]int
 	retryAt map[nitroParkKey]time.Time
 	closed  bool
+	// waiting: the last boot found the node's floor or guard not installed
+	// (errNitroParkWaiting). Logged once when it starts and once when it
+	// ends, not on every refill.
+	waiting bool
 }
 
 // nitroParkedTapReleaser is the TAP pool's boot-time sweep by owner prefix
@@ -298,6 +400,12 @@ func (d *Driver) newNitroParkPool(entries []config.NitroParkedPoolEntry, interva
 		return nil, errors.New("firecracker nitro parked pool: needs SB_TOOLBOX_BINARY_PATH; a claim talks to the agent it puts in each parked VM")
 	case d.pool == nil || d.rootfs == nil || d.tapHost == nil || d.vsockDial == nil:
 		return nil, fmt.Errorf("firecracker nitro parked pool: the TAP pool, rootfs builder, TAP host and vsock dialer must be set first: %w", models.ErrRuntimeNotImplemented)
+	case d.netRules == nil:
+		// Fail closed: a parked VM's address is held shut on the guest
+		// firewall until a claim puts the create's rules on it.
+		return nil, fmt.Errorf("firecracker nitro parked pool: needs the guest firewall (SB_ENABLE_NETWORK_RULES); a parked VM's address stays blocked until a create takes it: %w", models.ErrRuntimeNotImplemented)
+	case d.parkNetReady == nil:
+		return nil, errors.New("firecracker nitro parked pool: no check of the node's egress floor and node guard was wired (SetNitroParkGate); no VM may boot before they are installed")
 	}
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -306,7 +414,7 @@ func (d *Driver) newNitroParkPool(entries []config.NitroParkedPoolEntry, interva
 	seen := map[nitroParkKey]bool{}
 	for _, e := range entries {
 		image := strings.TrimSpace(e.Image)
-		key, ok := nitroParkKeyFor(models.CreateSandboxRequest{Image: image, CPU: float64(e.VCPUs), MemoryMB: e.MemoryMB, DiskGB: e.DiskGB})
+		key, ok := nitroParkEntryKey(e)
 		switch {
 		case !ok:
 			return nil, fmt.Errorf("firecracker nitro parked pool: %q is not an image a parked VM can serve (empty, or a snapshot image, which belongs to one owner)", image)
@@ -486,22 +594,35 @@ func (p *nitroParkPool) boot(b *parkedBoot) bool {
 		delete(p.retryAt, b.target.key)
 	}
 	_, full := capacity.SlotPoolExhausted(err)
-	if err != nil && !full && !b.evicted && !p.closed {
+	// Waiting for the node's floor is no failed boot: no backoff, so the
+	// pool fills at the first refill after the floor is in.
+	waiting := errors.Is(err, errNitroParkWaiting)
+	if err != nil && !full && !waiting && !b.evicted && !p.closed {
 		p.fails[b.target.key]++
 		p.retryAt[b.target.key] = p.now().Add(min(p.interval<<min(p.fails[b.target.key], 10), nitroParkedMaxBackoff))
 	}
+	wasWaiting := p.waiting
+	p.waiting = waiting
 	evicted, closed := b.evicted, p.closed
 	p.mu.Unlock()
 	if err == nil && !keep {
 		p.d.endParkedVM(vm, vm.id, nitroParkedTapOwner(vm.id))
 	}
 	close(b.done)
+	if wasWaiting && !waiting {
+		p.d.logger.Info("firecracker nitro parked pool: the node's egress floor and node guard are in; filling")
+	}
 	switch {
 	case keep:
 		metricNitroParkRefills.Add(1)
 		metricNitroParked.Add(1)
 		return true
 	case evicted || closed:
+		return false
+	case waiting:
+		if !wasWaiting {
+			p.d.logger.Info("firecracker nitro parked pool: waiting for the node's egress floor and node guard before booting any VM", "reason", err)
+		}
 		return false
 	case full:
 		p.d.logger.Info("firecracker nitro parked pool: refill stopped at the node's Nitro limits", "image", b.target.image, "error", err)
@@ -595,34 +716,52 @@ func (p *nitroParkPool) evict(ctx context.Context) bool {
 }
 
 // bootParked boots a parked VM for t: the cold path of Create, with no
-// sandbox. Its disk carries the agent with no token and no env, its TAP
-// slot is owned by nitro-parked:<id>, and nothing is applied to its guest
-// IP (a create with an egress policy is never served from the pool). On
-// any failure everything it took is given back.
+// sandbox. It boots nothing while the node's egress floor or node guard is
+// not installed (errNitroParkWaiting). Its disk carries the agent with no
+// token and no env, its TAP slot is owned by nitro-parked:<id>, and its
+// guest IP is blocked, in and out, before the VM starts: the claim puts the
+// create's rules on and only then lifts the block (adoptParked). On any
+// failure everything it took is given back.
 func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (*parkedVM, error) {
+	if err := d.parkNetReady(); err != nil {
+		return nil, fmt.Errorf("%w: %w", errNitroParkWaiting, err)
+	}
 	if _, err := d.budget.reserveParked(id, t.key.vcpus, d.nitroNeed(t.key.memMiB, false)); err != nil {
 		return nil, err
 	}
 	owner := nitroParkedTapOwner(id)
 	var (
 		handle                    VMMHandle
+		slot                      *TapSlot
 		tapName                   string
 		slotTaken, tapUp, started bool
-		committed                 bool
+		blocked, committed        bool
 	)
 	// One unwind, in the order Destroy uses: the VM down, then its TAP
-	// device (busy while the VM runs), its slot, its run dir and its share.
+	// device (busy while the VM runs), its rules, its slot, its run dir and
+	// its share. A VM that will not stop keeps all of them (its address
+	// blocked) until the next boot's sweep.
 	defer func() {
 		if committed {
 			return
 		}
 		if started {
-			_ = handle.Shutdown(context.Background(), nitroParkedShutdown)
+			if err := handle.Shutdown(context.Background(), nitroParkedShutdown); err != nil {
+				if kErr := handle.Kill(); kErr != nil {
+					d.keepStuckParkedVM(&parkedVM{id: id, handle: handle, slot: slot}, id, owner, err, kErr)
+					return
+				}
+			}
 			removeVMMGroup(id)
 		}
 		if tapUp {
 			if err := d.tapHost.Remove(context.Background(), tapName); err != nil {
 				d.logger.Warn("firecracker nitro parked pool: tap remove after a failed boot", "vm", id, "error", err)
+			}
+		}
+		if blocked {
+			if err := d.clearGuestRules(slot.GuestIP, nil, nil); err != nil {
+				d.logger.Warn("firecracker nitro parked pool: park block not cleared after a failed boot", "vm", id, "guest_ip", slot.GuestIP, "error", err)
 			}
 		}
 		if handle != nil {
@@ -672,6 +811,21 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 		return nil, fmt.Errorf("parked %s: tap host ensure %s: %w", id, slot.TapName, err)
 	}
 	tapUp = true
+	// The park block, before the VM starts: a parked VM runs the image's
+	// own shell and tools as well as the agent, and it must not reach the
+	// network, the node or its neighbours before it is a sandbox with its
+	// own rules. Block-all drops the address's forwarded and node-bound
+	// traffic. It is in before the VM's first packet, so no flow of the
+	// VM's own can be established when the block lifts. Marked first, so
+	// a partial install is cleared too.
+	blocked = true
+	r, err := d.rules("park block")
+	if err == nil {
+		err = r.BlockAllEgress(slot.GuestIP)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("parked %s: park block on %s: %w", id, slot.GuestIP, err)
+	}
 	if err := handle.Start(ctx); err != nil {
 		return nil, fmt.Errorf("parked %s: vmm start: %w", id, err)
 	}
@@ -703,19 +857,30 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 // endParkedVM ends a VM that is no sandbox's: a parked one, or one whose
 // claim failed. budgetOwner and tapOwner name who holds its share and TAP
 // slot at that point (the parked ID and its TAP owner, or the sandbox after
-// a claim moved them). Best effort: every step runs, and each failure is
-// logged.
-func (d *Driver) endParkedVM(vm *parkedVM, budgetOwner, tapOwner string) {
+// a claim moved them). The order is the cold path's: the VM down, its TAP
+// device, every rule keyed by its guest IP (the park block, and the lists
+// a claim put on), then its slot. Best effort: every step runs, and each
+// failure is logged. A VM neither Shutdown nor Kill ends gives back nothing
+// (keepStuckParkedVM). It reports false only when such a VM's TAP slot is
+// still the sandbox's, which then must not boot cold.
+func (d *Driver) endParkedVM(vm *parkedVM, budgetOwner, tapOwner string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*nitroParkedShutdown)
 	defer cancel()
 	if err := vm.handle.Shutdown(ctx, nitroParkedShutdown); err != nil {
 		if kErr := vm.handle.Kill(); kErr != nil {
-			d.logger.Warn("firecracker nitro parked pool: VM not stopped", "vm", vm.id, "error", err, "kill_error", kErr)
+			return d.keepStuckParkedVM(vm, budgetOwner, tapOwner, err, kErr)
 		}
 	}
 	removeVMMGroup(vm.id)
 	if err := d.tapHost.Remove(ctx, vm.slot.TapName); err != nil {
 		d.logger.Warn("firecracker nitro parked pool: tap remove failed", "vm", vm.id, "tap", vm.slot.TapName, "error", err)
+	}
+	var allow, deny []string
+	if e := vm.egress; e != nil {
+		allow, deny = e.allow, e.deny
+	}
+	if err := d.clearGuestRules(vm.slot.GuestIP, allow, deny); err != nil {
+		d.logger.Warn("firecracker nitro parked pool: egress rules not cleared", "vm", vm.id, "guest_ip", vm.slot.GuestIP, "error", err)
 	}
 	if err := d.pool.Release(ctx, tapOwner); err != nil {
 		d.logger.Warn("firecracker nitro parked pool: tap release failed", "vm", vm.id, "owner", tapOwner, "error", err)
@@ -724,15 +889,56 @@ func (d *Driver) endParkedVM(vm *parkedVM, budgetOwner, tapOwner string) {
 	if err := vm.handle.Cleanup(); err != nil {
 		d.logger.Warn("firecracker nitro parked pool: run dir not removed", "vm", vm.id, "error", err)
 	}
+	return true
+}
+
+// keepStuckParkedVM is the end of a VM that neither Shutdown nor Kill
+// ended: it may still run, so it gives back nothing it uses. Its address is
+// blocked again (a claim may have lifted the block) and the create's own
+// lists come off once the block is in, so the address holds the park block
+// alone, which the next boot's sweep clears; its TAP device and run dir
+// stay. Its TAP slot goes back to its parked owner, which the sweep frees
+// by prefix, and its share to nitroStuckOwner, so the sandbox it was
+// claimed for holds nothing of it. sandboxd's next start ends the VM
+// (AdoptRunningVMs) and frees the rest (SweepNitroParked). It reports
+// false when the slot could not move and is still the sandbox's.
+func (d *Driver) keepStuckParkedVM(vm *parkedVM, budgetOwner, tapOwner string, err, kErr error) bool {
+	d.logger.Error("firecracker nitro parked pool: a VM did not stop; its address stays blocked and it keeps its TAP slot and share until sandboxd restarts",
+		"vm", vm.id, "guest_ip", vm.slot.GuestIP, "error", err, "kill_error", kErr)
+	if r, rErr := d.rules("park block"); rErr == nil {
+		if bErr := r.BlockAllEgress(vm.slot.GuestIP); bErr != nil {
+			d.logger.Error("firecracker nitro parked pool: a VM that did not stop could not be blocked again", "vm", vm.id, "guest_ip", vm.slot.GuestIP, "error", bErr)
+		} else if e := vm.egress; e != nil && firewallLists(e.allow, e.deny) {
+			if cErr := r.ClearEgressPolicy(vm.slot.GuestIP, e.allow, e.deny); cErr != nil {
+				d.logger.Warn("firecracker nitro parked pool: a stuck VM's egress lists not cleared", "vm", vm.id, "error", cErr)
+			}
+		}
+	}
+	free := true
+	if parked := nitroParkedTapOwner(vm.id); tapOwner != parked {
+		ctx, cancel := context.WithTimeout(context.Background(), nitroParkedShutdown)
+		_, tErr := d.pool.Transfer(ctx, tapOwner, parked, time.Now())
+		cancel()
+		if tErr != nil {
+			free = false
+			d.logger.Error("firecracker nitro parked pool: a stuck VM's TAP slot could not go back to its parked owner", "vm", vm.id, "owner", tapOwner, "error", tErr)
+		}
+	}
+	if bErr := d.budget.transfer(budgetOwner, nitroStuckOwner(vm.id)); bErr != nil {
+		d.logger.Warn("firecracker nitro parked pool: a stuck VM's share not moved", "vm", vm.id, "owner", budgetOwner, "error", bErr)
+	}
+	return free
 }
 
 // claimParked serves a create from a parked VM of the request's image and
 // shape. On a miss, or a claim that failed (its VM is ended), it returns
-// false and the create boots cold.
-func (d *Driver) claimParked(ctx context.Context, req models.CreateSandboxRequest, sandboxID, token string) (*models.SandboxRuntimeState, bool) {
+// false and the create boots cold. The error is a claim whose VM did not
+// stop and whose TAP slot the sandbox still holds (errParkedVMStuck): the
+// create fails, as a cold boot would take that slot.
+func (d *Driver) claimParked(ctx context.Context, req models.CreateSandboxRequest, sandboxID, token string) (*models.SandboxRuntimeState, bool, error) {
 	p := d.parked
 	if p == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	key, reason := nitroParkKeyOrReason(req)
 	if reason == "" && !p.parks(key) {
@@ -743,7 +949,7 @@ func (d *Driver) claimParked(ctx context.Context, req models.CreateSandboxReques
 		d.logger.Info("firecracker create: parked pool skipped",
 			"sandbox_id", sandboxID, "reason", reason, "image", key.image,
 			"vcpus", key.vcpus, "memory_mib", key.memMiB, "disk_gb", key.diskGB)
-		return nil, false
+		return nil, false, nil
 	}
 	start := time.Now()
 	vm := p.take(key)
@@ -751,41 +957,46 @@ func (d *Driver) claimParked(ctx context.Context, req models.CreateSandboxReques
 		metricNitroParkMisses.Add(1)
 		d.logger.Info("firecracker create: parked pool miss: none ready",
 			"sandbox_id", sandboxID, "image", key.image, "vcpus", key.vcpus, "memory_mib", key.memMiB, "disk_gb", key.diskGB)
-		return nil, false
+		return nil, false, nil
 	}
 	metricNitroParked.Add(-1)
 	p.kickRefill()
-	state, err := d.adoptParked(ctx, vm, req.Env, sandboxID, token)
+	state, err := d.adoptParked(ctx, vm, req, sandboxID, token)
 	if err != nil {
 		metricNitroParkClaimFails.Add(1)
+		if errors.Is(err, errParkedVMStuck) {
+			return nil, false, fmt.Errorf("firecracker runtime: %w", err)
+		}
 		d.logger.Warn("firecracker create: parked VM claim failed; its VM is ended and the create boots cold",
 			"sandbox_id", sandboxID, "vm", vm.id, "error", err)
-		return nil, false
+		return nil, false, nil
 	}
 	metricNitroParkHits.Add(1)
 	createtiming.From(ctx).RecordStageDesc("fc_parked", time.Since(start), "hit")
 	scaleobs.MarkWarmStart(ctx)
-	return state, true
+	return state, true, nil
 }
 
 // adoptParked hands a parked VM to sandboxID: a ping (a VM that died is
 // found here, before any other step), its budget share and TAP slot moved
-// to the sandbox, the clock and address re-sent (post_resume), the env,
+// to the sandbox, the create's egress policy on its guest IP and then the
+// park block lifted, the clock and address re-sent (post_resume), the env,
 // and last the identity, so the agent serves only once everything is in
 // place. Then the VM is registered as the sandbox's, like any create's. On
 // a failure the VM is ended, and what it holds is given back under
-// whichever owner holds it by then.
-func (d *Driver) adoptParked(ctx context.Context, vm *parkedVM, env map[string]string, sandboxID, token string) (*models.SandboxRuntimeState, error) {
+// whichever owner holds it by then (endParkedVM); when that VM did not stop
+// and the sandbox still holds its slot, the error wraps errParkedVMStuck.
+func (d *Driver) adoptParked(ctx context.Context, vm *parkedVM, req models.CreateSandboxRequest, sandboxID, token string) (_ *models.SandboxRuntimeState, err error) {
 	budgetOwner, tapOwner := vm.id, nitroParkedTapOwner(vm.id)
 	committed := false
 	defer func() {
-		if !committed {
-			d.endParkedVM(vm, budgetOwner, tapOwner)
+		if !committed && !d.endParkedVM(vm, budgetOwner, tapOwner) {
+			err = fmt.Errorf("%w: %w", errParkedVMStuck, err)
 		}
 	}()
 	vsockPath := filepath.Join(vm.handle.RunDir(), hostVsockUDSName)
 	pingCtx, cancel := context.WithTimeout(ctx, nitroParkedClaimPing)
-	err := d.vsockHandshake(pingCtx, vsockPath, vm.slot.VsockCID)
+	err = d.vsockHandshake(pingCtx, vsockPath, vm.slot.VsockCID)
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("parked VM %s: vsock handshake: %w", vm.id, err)
@@ -804,12 +1015,43 @@ func (d *Driver) adoptParked(ctx context.Context, vm *parkedVM, env map[string]s
 		return nil, fmt.Errorf("parked VM %s: tap transfer: %w", vm.id, err)
 	}
 	tapOwner = sandboxID
+	// The create's egress policy goes on the guest IP while the park block
+	// still holds it shut, and only then does the block lift: the address
+	// is never open without the sandbox's own rules, and nothing of the
+	// sandbox's (its env, its identity, and so any program of its: the
+	// agent serves nothing until adopted) reaches the VM before them, as on
+	// the cold path, which puts them on before the boot. The lists are
+	// marked first, so a partial install is cleared too (endParkedVM).
+	//
+	// The lift is the block sets' create-path unblock (LiftBlockAllEgress),
+	// the one a hostname-filtered create and a containerd warm adopt end
+	// with: the address then drops nothing, as a cold create with no policy
+	// has nothing on it, and Destroy forgets it. Clearing it here instead
+	// would wait out a kernel grace period on every claim. A create with no
+	// policy installs nothing and only lifts.
+	egressStart := time.Now()
+	if req.NetworkBlockAll || len(req.NetworkAllowOut) > 0 || len(req.NetworkDenyOut) > 0 {
+		vm.egress = &parkedEgress{allow: req.NetworkAllowOut, deny: req.NetworkDenyOut}
+		if err := d.applyCreateEgress(slot.GuestIP, req); err != nil {
+			return nil, fmt.Errorf("parked VM %s: egress policy: %w", vm.id, err)
+		}
+	}
+	if !req.NetworkBlockAll {
+		r, err := d.rules("lift the park block")
+		if err == nil {
+			err = r.LiftBlockAllEgress(slot.GuestIP)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parked VM %s: lift the park block: %w", vm.id, err)
+		}
+	}
+	createtiming.From(ctx).RecordStage("fc_egress", time.Since(egressStart))
 	postCtx, cancel := context.WithTimeout(ctx, d.cfg.PostResumeTimeout)
 	if err := d.sendVsockOp(postCtx, vsockPath, slot.VsockCID, "post_resume", postResumeData(slot)); err != nil {
 		d.logger.Warn("firecracker create: parked post_resume send failed (continuing)", "sandbox_id", sandboxID, "error", err)
 	}
 	cancel()
-	if err := d.deliverGuestEnv(ctx, vsockPath, slot.VsockCID, sandboxID, env); err != nil {
+	if err := d.deliverGuestEnv(ctx, vsockPath, slot.VsockCID, sandboxID, req.Env); err != nil {
 		return nil, err
 	}
 	if err := d.adoptGuest(ctx, vsockPath, slot.VsockCID, sandboxID, token, adoptRemedyParked); err != nil {
@@ -878,12 +1120,20 @@ func (d *Driver) SweepNitroParked(ctx context.Context) int {
 		if err != nil {
 			d.logger.Warn("firecracker nitro parked pool: leftover TAP slots not freed", "error", err)
 		}
+		// The sweep runs before any create or refill, so no one takes a freed
+		// slot before its TAP device and its rules are gone: the park block
+		// (a parked VM's, or a stuck VM's, which holds the block alone).
 		for _, s := range slots {
-			if s == nil || d.tapHost == nil {
+			if s == nil {
 				continue
 			}
-			if err := d.tapHost.Remove(ctx, s.TapName); err != nil {
-				d.logger.Warn("firecracker nitro parked pool: leftover TAP device not removed", "tap", s.TapName, "error", err)
+			if d.tapHost != nil {
+				if err := d.tapHost.Remove(ctx, s.TapName); err != nil {
+					d.logger.Warn("firecracker nitro parked pool: leftover TAP device not removed", "tap", s.TapName, "error", err)
+				}
+			}
+			if err := d.clearGuestRules(s.GuestIP, nil, nil); err != nil {
+				d.logger.Warn("firecracker nitro parked pool: leftover park block not cleared", "guest_ip", s.GuestIP, "error", err)
 			}
 		}
 		freed = len(slots)
