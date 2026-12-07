@@ -89,7 +89,7 @@ KVM = [
     ("kvm-install", "kvm", 15, 15, "the chart: one firecracker-kvm pool (gvisor, firecracker), warm pool 4; 3 workers Serving"),
     ("kvm-verify", "kvm", 6, 6, "aerolvm k8s verify (probe from a VM); the pool's runtimes line; preflight offers and nested virt"),
     ("kvm-n1", "kvm", 30, 15, "SP-A's bench from a pod: cold, template, warm pool, pause/resume; burst and exec"),
-    ("kvm-features", "kvm", 12, 8, "snapshot and a create from it; GET /v1/runtimes; stop/start keeps memory"),
+    ("kvm-features", "kvm", 12, 8, "/dev/shm in a VM; snapshot and a create from it; GET /v1/runtimes; stop/start keeps memory"),
     ("kvm-cluster", "kvm", 30, 18, "both zones, failover, a move by drain, a lost worker's leftovers, the lease, egress, default runtime"),
     ("kvm-off", "kvm", 10, 10, "the chart off; the KVM pool removed and its machines gone"),
 ]
@@ -99,7 +99,7 @@ NITRO = [
     ("nitro-install", "nitro", 15, 15, "the chart: one firecracker-nitro pool (gvisor, firecracker-nitro), parked pool; 3 workers Serving"),
     ("nitro-verify", "nitro", 6, 6, "aerolvm k8s verify (probe from a Nitro VM); the pool's runtimes line; preflight offers and Nitro checks"),
     ("nitro-n1", "nitro", 20, 10, "cold creates, parked-pool claims, burst and exec, from a pod"),
-    ("nitro-features", "nitro", 12, 8, "clean refusals (snapshot, small or odd memory, the 5-per-vCPU cap); stop/start boots from disk"),
+    ("nitro-features", "nitro", 12, 8, "/dev/shm in a VM; clean refusals (snapshot, small or odd memory, the 5-per-vCPU cap); stop/start boots from disk"),
     ("nitro-cluster", "nitro", 30, 18, "both zones, failover, drain (recreate), a lost worker's leftovers, the lease, egress, default runtime"),
     ("nitro-off", "nitro", 5, 5, "the chart off; the Nitro pool stays for the next phase or for down"),
 ]
@@ -107,7 +107,7 @@ CONF = [
     ("kms-up", "nitro", 5, 5, "the run's KMS pieces: issuer bucket, OIDC provider, role, disk key, env key (spb_kms_aws.py)"),
     ("conf-install", "nitro", 15, 15, "the chart: nitroMode confidential, the KMS settings, the issuer; 3 workers Serving"),
     ("conf-verify", "nitro", 6, 6, "aerolvm k8s verify; GET /v1/confidential; runtimes say confidential"),
-    ("conf-proof", "nitro", 25, 18, "a sealed sandbox with a sealed env (SDK), attestation and KMS release, stop/start, a disk move"),
+    ("conf-proof", "nitro", 25, 18, "a sealed sandbox with a sealed env (SDK) and /dev/shm, attestation and KMS release, stop/start, a disk move"),
     ("conf-off", "nitro", 5, 5, "the chart off"),
     ("kms-down", "nitro", 3, 3, "the KMS pieces removed; both keys scheduled for deletion (7 days)"),
 ]

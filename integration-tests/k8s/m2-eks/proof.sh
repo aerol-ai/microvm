@@ -425,6 +425,61 @@ f_stop_start() {
   drop_made
 }
 
+# --- /dev/shm in the guest --------------------------------------------------
+# Every Firecracker guest has POSIX shared memory as a container has it:
+# toolboxd-init.sh mounts it in a KVM and a Nitro direct guest (#1661),
+# aerolvm-guest-init in a confidential one (#1664). Python's
+# multiprocessing, Chromium and PostgreSQL fail without /dev/shm. A guest
+# answers one line, "shm:<lines>:<type>:<options>:<write>:<mqueue>": how
+# many /dev/shm lines /proc/mounts has, the first one's type and options,
+# 1 when a write to /dev/shm reads back, and 1 when /dev/mqueue is
+# mounted. devshm_probe asks it in a VM the host can exec into;
+# conf_program asks it in a sealed one, where no exec runs.
+# shellcheck disable=SC2016 # the guest's shell expands it, not this one
+devshm_probe='l=$(grep "^[^ ]* /dev/shm " /proc/mounts); n=$(printf "%s" "$l" | grep -c .); w=0; echo m2e > /dev/shm/m2e-probe 2>/dev/null && [ "$(cat /dev/shm/m2e-probe 2>/dev/null)" = m2e ] && w=1; rm -f /dev/shm/m2e-probe; q=0; grep -qs "^[^ ]* /dev/mqueue " /proc/mounts && q=1; set -- $l; echo "shm:$n:${3:-none}:${4:-none}:$w:$q"'
+
+# devshm_why <answer>: what is wrong with a guest's answer, against what
+# both inits mount (one tmpfs with nosuid, nodev, noexec and the 64 MiB
+# cap, size=65536k, as containerd's default spec and Docker give a
+# container); empty when nothing is.
+devshm_why() {
+  local n ty op w q o miss="" why=""
+  IFS=: read -r _ n ty op w q <<<"$1"
+  if [[ "$n" == 0 ]]; then why="no /dev/shm in /proc/mounts; "
+  else
+    [[ "$n" == 1 ]] || why+="$n /dev/shm lines in /proc/mounts, want 1; "
+    [[ "$ty" == tmpfs ]] || why+="type $ty, want tmpfs; "
+    for o in nosuid nodev noexec size=65536k; do [[ ",$op," == *",$o,"* ]] || miss+="${miss:+,}$o"; done
+    [[ -z "$miss" ]] || why+="options $op lack $miss; "
+  fi
+  [[ "$w" == 1 ]] || why+="a write to /dev/shm did not read back; "
+  [[ "$q" == 1 ]] || why+="no /dev/mqueue; "
+  echo "${why%; }"
+}
+
+# devshm_result <item> <answer> <what>: PASS when the answer is what the
+# init mounts; FAIL when it is not; NOT-PROVEN when the guest gave none.
+devshm_result() {
+  local why
+  echo "$1 $3: ${2:-no answer}" | ev_add "$sd/evidence/devshm.txt"
+  if [[ "$dry" == 1 ]]; then
+    result PASS "$1" "$3: dry run (want one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k, a write that reads back, and /dev/mqueue)"
+    return 0
+  fi
+  if [[ "$2" != shm:* ]]; then result NOT-PROVEN "$1" "$3: the guest gave no answer${2:+ ($2)}"; return 0; fi
+  why="$(devshm_why "$2")"
+  if [[ -z "$why" ]]; then result PASS "$1" "$3: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; /dev/mqueue mounted ($2)"
+  else result FAIL "$1" "$3: $why ($2)"; fi
+}
+
+# f_devshm <phase> <runtime>: a VM of the runtime answers devshm_probe.
+f_devshm() {
+  local s
+  s="$(create "$(vm "$2")")"; made "$s"
+  devshm_result "$1-devshm" "$(sh_in "$s" "$devshm_probe" | tr -d '\n')" "a $2 VM ${s:-(none made)}"
+  drop_made
+}
+
 # refused <item> <want codes> <method> <path> [body] [message part]: the
 # call is refused cleanly: an HTTP code in <want codes> (space-separated)
 # and a JSON error, which must hold <message part> when one is given (a
@@ -498,8 +553,8 @@ conf_info() {
 #     is refused (sealed: the host runs nothing in it);
 #   E, made through the API with a box sealed as the SDKs seal it
 #     (../m2/envbox-seal.go, pkg/envbox) and a program (python3, by digest)
-#     that PUTs the SHA-256 of its sealed M2E_CANARY, its boot ID and a
-#     first-boot marker from its disk (conf_program), to a
+#     that PUTs the SHA-256 of its sealed M2E_CANARY, its boot ID, a
+#     first-boot marker from its disk and its /dev/shm (conf_program), to a
 #     presigned link that is itself in the sealed env (a link is too long
 #     for the 768-byte command): the env reached the program and nothing
 #     else; the canary never leaves this machine but sealed.
@@ -547,11 +602,13 @@ conf_proof() {
   made "$eid"
   [[ "$dry" == 1 || -n "$eid" ]] || { result FAIL conf-sealed-env "the create gave no sandbox (see evidence/creates.log)"; drop_made; return 0; }
   # The first boot: the right SHA-256, and the marker it wrote is its own
-  # boot ID (a fresh disk).
+  # boot ID (a fresh disk). It also sent what its /dev/shm is.
+  rm -f "$sd/conf-shm.txt"
   r0="$(canary_put "$bucket" "$key" "$want" "")"
   boot0="${r0%% *}"
   wants conf-sealed-env "$([[ -n "$r0" && "${r0#* }" == "$boot0" ]] && echo yes || echo "${r0:+no}")" yes \
     "the program in $eid read its sealed env, sent its SHA-256 and marked its new disk (boot ${boot0:-none})"
+  devshm_result conf-devshm "$(cat "$sd/conf-shm.txt" 2>/dev/null || true)" "the sealed program in ${eid:-(none made)}"
   audited conf-sealed-env-release "$eid" 1
 
   # Stop and start: KMS unwraps the disk key again, and the program runs
@@ -577,10 +634,12 @@ conf_proof() {
 
 # conf_program: the confidential program E runs (python3 -c). On its first
 # boot it writes its boot ID to a marker file on its disk and syncs; on
-# every boot it PUTs "<SHA-256 of M2E_CANARY> <boot ID> <marker>" to the
-# link in M2E_PUT. A start or a move on the old disk sends the first
-# boot's marker; a fresh disk sends its own boot ID. It must fit the
-# 768-byte command (models.MaxFirecrackerCommandJSONBytes) as JSON.
+# every boot it PUTs "<SHA-256 of M2E_CANARY> <boot ID> <marker> <shm>" to
+# the link in M2E_PUT. A start or a move on the old disk sends the first
+# boot's marker; a fresh disk sends its own boot ID. <shm> is the guest's
+# /dev/shm answer (devshm_probe's form; no exec runs in a sealed guest). It
+# must fit the 768-byte command (models.MaxFirecrackerCommandJSONBytes) as
+# JSON, so it is terse.
 conf_program() {
   cat <<'PY'
 import hashlib,os,time,urllib.request as u
@@ -589,10 +648,15 @@ b=open('/proc/sys/kernel/random/boot_id').read().strip()
 f='/root/.m2e-first-boot'
 if not os.path.exists(f):
  open(f,'w').write(b);os.sync()
-d=(hashlib.sha256(e['M2E_CANARY'].encode()).hexdigest()+' '+b+' '+open(f).read().strip()).encode()
+m=[l.split()for l in open('/proc/mounts')]
+s=[l[2]+':'+l[3]for l in m if l[1]=='/dev/shm']
+p='/dev/shm/m'
+try:open(p,'w').write(b);w=open(p).read()==b
+except OSError:w=0
+h='shm:%d:%s:%d:%d'%(len(s),(s+['none:none'])[0],w,'/dev/mqueue'in[l[1]for l in m])
+d=(hashlib.sha256(e['M2E_CANARY'].encode()).hexdigest()+' '+b+' '+open(f).read()+' '+h).encode()
 for i in range(60):
- try:
-  u.urlopen(u.Request(e['M2E_PUT'],data=d,method='PUT'),timeout=20);break
+ try:u.urlopen(u.Request(e['M2E_PUT'],d,method='PUT'),timeout=20);break
  except Exception:time.sleep(5)
 time.sleep(1e9)
 PY
@@ -656,14 +720,18 @@ print(boto3.client("s3", region_name="us-east-1").generate_presigned_url("put_ob
 }
 # canary_put <bucket> <key> <want sha> <old boot>: "<boot ID> <disk marker>"
 # as the program sent them with the right SHA-256, once its boot ID is not
-# <old boot> (up to 6 minutes); "" if none came.
+# <old boot> (up to 6 minutes); "" if none came. The /dev/shm answer it
+# sent with them goes to $sd/conf-shm.txt.
 canary_put() {
   [[ "$dry" == 1 ]] && { echo "dry-boot dry-boot"; return 0; }
-  local got rest
+  local got sha boot mk shm
   for _ in $(seq 1 72); do
     got="$(aws s3 cp --only-show-errors --region us-east-1 "s3://$1/$2" - 2>/dev/null || true)"
-    rest="${got#* }"
-    if [[ "${got%% *}" == "$3" && "$got" == *" "* && -n "$rest" && "${rest%% *}" != "$4" ]]; then echo "$rest"; return 0; fi
+    read -r sha boot mk shm <<<"$got"
+    if [[ "$sha" == "$3" && -n "$boot" && "$boot" != "$4" ]]; then
+      printf '%s\n' "$shm" > "$sd/conf-shm.txt"
+      echo "$boot${mk:+ $mk}"; return 0
+    fi
     sleep 5
   done
   echo ""

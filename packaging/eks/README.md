@@ -70,9 +70,10 @@ call to `integration-tests/safety/testdata/eks_stack/default_install.golden`.
   script in the installer (`nitro_node_script`), and
   `TestEKSStackNitroNodeScriptIsTheShippedOne` keeps the two the same: edit
   the file, then paste it into the heredoc. Keep it ASCII
-  (`TestNodeUserDataIsASCII`): cloud-init drops a MIME script part with any
-  other character, which is how live run m2e-1207a's Nitro machine joined
-  with no pool. On the boot after its reboot, its per-boot check writes
+  (`TestNodeUserDataIsASCII`): cloud-init 22.2.2 drops a MIME script part
+  with a character from U+0080 to U+00FF, which is how live run m2e-1207a's
+  Nitro machine joined with no pool (a section sign), and writes one from
+  U+0100 up as escape text (`\u2014` for an em dash). On the boot after its reboot, its per-boot check writes
   `aerolvm-nitro: boot check:` to the console: whether the kernel came up
   with the pool.
 - **The pool size.** `NitroMemoryPoolGiB`, or, at 0, the `NitroPool` of the

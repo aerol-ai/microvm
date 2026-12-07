@@ -1,9 +1,11 @@
 package safety
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -219,16 +221,27 @@ func TestNitroNodeScriptIsValidBash(t *testing.T) {
 
 // After the reboot, cloud-init runs the per-boot check the first boot left:
 // it says whether the kernel came up with the pool, on the console and in
-// the journal, so a machine that joined without it shows why.
+// the journal, so a machine that joined without it shows why. cloud-init
+// runs only the per-boot scripts it can execute (util.runparts skips the
+// rest), so the check must be installed 0755: the copy below keeps the
+// installed mode and runs as a program, not through bash.
 func TestNitroNodePerBootCheck(t *testing.T) {
 	_, _, root := runNitroNode(t, nitroNodeCase{name: "first boot", kernel: eks136Kernel})
-	raw, err := os.ReadFile(filepath.Join(root, "var", "lib", "cloud", "scripts", "per-boot", "aerolvm-nitro-check.sh"))
+	installed := filepath.Join(root, "var", "lib", "cloud", "scripts", "per-boot", "aerolvm-nitro-check.sh")
+	raw, err := os.ReadFile(installed)
 	if err != nil {
 		t.Fatal(err)
 	}
+	info, err := os.Stat(installed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o755 {
+		t.Errorf("the per-boot check is installed %v, want -rwxr-xr-x: cloud-init skips a script it cannot execute", mode)
+	}
 	check := strings.NewReplacer("/proc/cmdline", root+"/proc/cmdline", "/dev/console", root+"/dev/console").Replace(string(raw))
 	path := filepath.Join(t.TempDir(), "check.sh")
-	if err := os.WriteFile(path, []byte(check), 0o755); err != nil {
+	if err := os.WriteFile(path, []byte(check), info.Mode().Perm()); err != nil {
 		t.Fatal(err)
 	}
 	bin := t.TempDir()
@@ -242,7 +255,7 @@ func TestNitroNodePerBootCheck(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "proc", "cmdline"), []byte(cmdline+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("bash", path)
+		cmd := exec.Command(path)
 		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 		out, err := cmd.CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != want {
@@ -254,30 +267,80 @@ func TestNitroNodePerBootCheck(t *testing.T) {
 	}
 }
 
-// Every node user data the repository ships is ASCII. cloud-init (22.2.2 on
-// the EKS AL2023 image) turns each MIME part into text with surrogate
-// escapes (util.fully_decoded_payload) and writes it out as UTF-8
-// (util.write_file, encode_text): a byte outside ASCII cannot be written,
-// the shell script handler fails, and the part never runs. Live run
-// m2e-1207a: the section sign in nitro-node.sh's comment left the Nitro
-// machine with no memory pool and no reboot, while the KVM machines' ASCII
-// part ran. The stack's own template, the kit's EC2NodeClasses and the
-// harness's Terraform carry or embed these parts.
+// Every node user data the repository holds is ASCII. cloud-init 22.2.2
+// (the EKS AL2023 image's) cannot write a MIME part's non-ASCII text back
+// out as it came. Python's email package turns the part into bytes with
+// raw-unicode-escape, so a character from U+0080 to U+00FF (the section
+// sign, U+00A7) becomes one byte that is not UTF-8:
+// util.fully_decoded_payload makes it a surrogate escape, util.write_file
+// cannot encode that, and the whole part is dropped and never runs. A
+// character from U+0100 up (an em dash, U+2014) is written, but as the
+// six characters \u2014. Live run m2e-1207a: the section sign in
+// nitro-node.sh's comment left the Nitro machine with no memory pool and
+// no reboot, while the KVM machines' ASCII part ran. So the rule is ASCII
+// only, in every file the repository has that holds a shell-script part
+// (Content-Type: text/x-shellscript: the stack, the kits' EC2NodeClasses,
+// the harness's Terraform and drills, the docs' examples), and in
+// nitro-node.sh, which the stack and Terraform put in one.
 func TestNodeUserDataIsASCII(t *testing.T) {
-	for _, f := range [][]string{
-		{"packaging", "eks", "nitro-node.sh"},
-		{"packaging", "eks", "aerolvm-eks.yaml"},
-		{"integration-tests", "k8s", "m2-eks", "nodes-kvm.yaml"},
-		{"integration-tests", "k8s", "m2-eks", "nodes-nitro.yaml"},
-		{"integration-tests", "k8s", "terraform", "nitro.tf"},
-	} {
-		for i, line := range strings.Split(readRepoFile(t, f...), "\n") {
-			for _, r := range line {
-				if r > 0x7e || (r < 0x20 && r != '\t') {
-					t.Errorf("%s:%d has %q, which cloud-init cannot run in a MIME part: %s", filepath.Join(f...), i+1, r, line)
-					break
-				}
+	root := repoRoot(t)
+	out, err := exec.Command("git", "-C", root, "ls-files", "-z").Output()
+	if err != nil {
+		t.Fatalf("git ls-files: %v", err)
+	}
+	marker := []byte("content-type: text/x-shellscript")
+	files := []string{"packaging/eks/nitro-node.sh"}
+	for _, f := range strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
+		if err != nil {
+			continue // a link or a file the checkout does not have
+		}
+		if bytes.Contains(bytes.ToLower(raw), marker) {
+			files = append(files, f)
+		}
+	}
+	// The scan must find what it is for: the parts the live runs and the
+	// stack send, and the two #1663 missed.
+	for _, want := range []string{"packaging/eks/aerolvm-eks.yaml", "integration-tests/k8s/m2-eks/nodes-kvm.yaml",
+		"integration-tests/k8s/m2-eks/nodes-nitro.yaml", "integration-tests/k8s/terraform/nitro.tf",
+		"integration-tests/k8s/s5.sh", "integration-tests/k8s/drills-eks/karpenter.yaml"} {
+		if !slices.Contains(files, want) {
+			t.Errorf("the scan did not find %s (it holds a shell-script part)", want)
+		}
+	}
+	for _, f := range files {
+		for i, line := range strings.Split(readRepoFile(t, strings.Split(f, "/")...), "\n") {
+			if r, bad := notUserDataASCII(line); bad {
+				t.Errorf("%s:%d has %q, which cloud-init 22.2.2 drops or rewrites in a MIME part: %s", f, i+1, r, line)
 			}
+		}
+	}
+}
+
+// notUserDataASCII is a line's first character that user data must not
+// have: one outside printable ASCII other than a tab (a carriage return
+// too: a CRLF file is not what the shell runs).
+func notUserDataASCII(line string) (rune, bool) {
+	for _, r := range line {
+		if r > 0x7e || (r < 0x20 && r != '\t') {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+// The rule catches what cloud-init drops (U+00A7) and what it rewrites
+// (U+2014), and passes plain ASCII with tabs.
+func TestNotUserDataASCII(t *testing.T) {
+	for line, want := range map[string]bool{
+		"# plans section 4.3\tok": false,
+		"# plans \u00a7 4.3":      true,
+		"# a \u2014 b":            true,
+		"# a\r":                   true,
+		"echo \x7f":               true,
+	} {
+		if _, bad := notUserDataASCII(line); bad != want {
+			t.Errorf("notUserDataASCII(%q) = %v, want %v", line, bad, want)
 		}
 	}
 }

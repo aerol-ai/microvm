@@ -424,23 +424,36 @@ owner() {
   body_of "$(api GET "/v1/cluster/placements/$1")" | jq -r '.owner.node_id // ""'
 }
 # A live counter, one a second, written by a process in the sandbox's memory
-# to a file on a memory filesystem: /dev/shm where the runtime mounts one (a
-# container, gVisor), else /tmp (a Firecracker guest mounts no /dev/shm, and
-# its init puts a tmpfs on /tmp). A move that keeps memory keeps counting; a
-# recreate or a cold boot loses the file and starts again. When no counter
-# starts, start_counter fails and says why in counter_why, so a check can
-# say NOT-PROVEN instead of judging an empty count.
+# to a file on a memory filesystem: /dev/shm where the sandbox has one (a
+# container, gVisor, and a Firecracker guest from #1661 and #1664 on), else
+# /tmp (an older Firecracker guest has no /dev/shm, and its init puts a
+# tmpfs on /tmp). A move that keeps memory keeps counting; a recreate or a
+# cold boot loses the file and starts again. Each count goes to a new file
+# that is then renamed over the last, so a read never catches it half
+# written. start_counter waits up to 10 s for the first count. When no
+# counter starts, it fails and says why in counter_why, so a check can say
+# NOT-PROVEN instead of judging an empty count.
 counter_why=""
 # shellcheck disable=SC2034 # counter_why is read by the checks that call it
 start_counter() {
   local out
   counter_why=""
-  out="$(sh_in "$1" 'for d in /dev/shm /tmp; do if grep -qs "^[^ ]* $d tmpfs " /proc/mounts && [ -w "$d" ]; then setsid nohup sh -c "i=0; while :; do i=\$((i+1)); echo \$i > $d/count; sleep 1; done" </dev/null >/dev/null 2>&1 & sleep 2; c=$(cat "$d/count" 2>/dev/null); if [ -n "$c" ]; then echo "started $d $c"; else echo "the counter in $d wrote nothing"; fi; exit 0; fi; done; echo "no tmpfs on /dev/shm or /tmp: $(grep -s -e " /dev/shm " -e " /tmp " /proc/mounts | tr "\n" ";")"')" || { counter_why="the exec into $1 failed"; return 1; }
+  out="$(sh_in "$1" 'for d in /dev/shm /tmp; do if grep -qs "^[^ ]* $d tmpfs " /proc/mounts && [ -w "$d" ]; then setsid nohup sh -c "i=0; while :; do i=\$((i+1)); echo \$i > $d/count.new && mv -f $d/count.new $d/count; sleep 1; done" </dev/null >/dev/null 2>&1 & n=0; c=""; while [ "$n" -lt 10 ]; do sleep 1; c=$(cat "$d/count" 2>/dev/null); [ -n "$c" ] && break; n=$((n+1)); done; if [ -n "$c" ]; then echo "started $d $c"; else echo "the counter in $d wrote nothing in 10 s"; fi; exit 0; fi; done; echo "no tmpfs on /dev/shm or /tmp: $(grep -s -e " /dev/shm " -e " /tmp " /proc/mounts | tr "\n" ";")"')" || { counter_why="the exec into $1 failed"; return 1; }
   [[ "$dry" == 1 || "$out" =~ ^started\ /[^\ ]+\ [0-9]+ ]] && return 0
   counter_why="${out:-the exec into $1 printed nothing}"
   return 1
 }
-count_of() { sh_in "$1" 'cat /dev/shm/count 2>/dev/null || cat /tmp/count 2>/dev/null' | tr -d '\n'; }
+# count_of <id>: the count now. An empty read is read once more a second
+# later: a check takes an empty count after a stop as memory lost.
+count_of() {
+  local c
+  c="$(sh_in "$1" 'cat /dev/shm/count 2>/dev/null || cat /tmp/count 2>/dev/null' | tr -d '\n' || true)"
+  if [[ -z "$c" && "$dry" != 1 ]]; then
+    sleep 1
+    c="$(sh_in "$1" 'cat /dev/shm/count 2>/dev/null || cat /tmp/count 2>/dev/null' | tr -d '\n' || true)"
+  fi
+  echo "$c"
+}
 
 # --- workers ----------------------------------------------------------------------
 worker_pods() {

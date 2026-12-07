@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // The M2-on-EKS kit (k8s/m2-eks: m2-eks.sh, proof.sh, cost.py,
@@ -220,6 +222,24 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		} else if st.Mode().Perm() != want {
 			t.Errorf("%s: mode %v, want %v", f, st.Mode().Perm(), want)
 		}
+	}
+	// Each phase that makes a Firecracker VM checks its /dev/shm: KVM and
+	// Nitro direct by an exec (the probe goes through the API), the sealed
+	// guest by its program. (A dry run writes no verdict, only where one
+	// would be.)
+	for _, item := range []string{"kvm-devshm", "nitro-devshm", "conf-devshm"} {
+		if w := "dry-run: (a result line for " + item + "; no verdict in a dry run)"; !strings.Contains(out, w) {
+			t.Errorf("the dry run lacks %q", w)
+		}
+	}
+	probes := 0
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "toolbox/process/execute") && strings.Contains(l, "/dev/shm/m2e-probe") {
+			probes++
+		}
+	}
+	if probes != 2 {
+		t.Errorf("the /dev/shm probe went through the API %d times, want 2 (kvm, nitro)", probes)
 	}
 	// The copy that a teardown on exit runs.
 	for _, f := range []string{"m2-eks.sh", "proof.sh", "m1-lib.sh"} {
@@ -645,6 +665,7 @@ func TestM2EKSProofVerdicts(t *testing.T) {
 		{"canary: the right SHA and a new boot", `aws() { echo "abc boot-2"; }; b="$(canary_put bkt key abc boot-1)"; result INFO c "$b"`, "INFO c boot-2"},
 		{"canary: the same boot is not a new run", `aws() { echo "abc boot-1"; }; b="$(canary_put bkt key abc boot-1)"; result INFO c "[$b]"`, "INFO c []"},
 		{"canary: another SHA is not the sealed value", `aws() { echo "zzz boot-2"; }; b="$(canary_put bkt key abc "")"; result INFO c "[$b]"`, "INFO c []"},
+		{"canary: the /dev/shm answer is kept apart", `aws() { echo "abc boot-2 boot-1 shm:1:tmpfs:rw:1:1"; }; b="$(canary_put bkt key abc boot-1)"; result INFO c "[$b] [$(cat "$sd/conf-shm.txt")]"`, "INFO c [boot-2 boot-1] [shm:1:tmpfs:rw:1:1]"},
 		{"idpat does not match itself", `result INFO idp "$(idpat sb-1)"`, "INFO idp [s]b-1"},
 		{"default runtime gvisor", `api() { case "$1 $2" in "POST /v1/sandboxes") echo 200; echo '{"id":"sb1"}';; "GET /v1/sandboxes/sb1") echo 200; echo '{"runtime":"gvisor"}';; *) echo 200; echo '{}';; esac; }; c_default_runtime kvm`, "PASS kvm-default-runtime"},
 		{"default runtime a VM", `api() { case "$1 $2" in "POST /v1/sandboxes") echo 200; echo '{"id":"sb1"}';; "GET /v1/sandboxes/sb1") echo 200; echo '{"runtime":"firecracker"}';; *) echo 200; echo '{}';; esac; }; c_default_runtime kvm`, "FAIL kvm-default-runtime"},
@@ -1077,7 +1098,7 @@ sleep() { echo $(( $(cat "$sd/clock") + ${1%.*} )) > "$sd/clock"; }
 first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1 w2; }
 create() { echo sb1; }; api() { echo 200; echo '{}'; }
 switch_machine() { : > "$sd/moved"; echo $(( $(cat "$sd/clock") + 30 )) > "$sd/clock"; }
-owner() { if [[ -f "$sd/moved" ]]; then echo w2; else echo w1; fi; }
+owner() { if [[ -f "$sd/moved" ]]; then echo "${OWNER_AFTER-w2}"; else echo w1; fi; }
 sh_in() {
   case "$2" in
     *setsid*) echo "${COUNTER_START-started /tmp 1}" ;;
@@ -1099,6 +1120,18 @@ sh_in() {
 	}
 	if got, out := m2eProof(t, none+"BOOT_AFTER=b2\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "FAIL kvm-move-memory") {
 		t.Errorf("a move with no counter that booted again: %q\n%s", got, out)
+	}
+	// It must really have moved: the same boot ID on the same worker (the
+	// drain moved nothing), or on no known worker, is a FAIL, counter or
+	// not.
+	for _, tc := range []struct{ name, vars string }{
+		{"no counter, the same worker", none + "OWNER_AFTER=w1\n"},
+		{"no counter, no owner", none + "OWNER_AFTER=\n"},
+		{"a counter, the same worker", "OWNER_AFTER=w1\n"},
+	} {
+		if got, out := m2eProof(t, tc.vars+"BOOT_AFTER=b1\n"+stub+"c_drain kvm firecracker"); !strings.Contains(got, "FAIL kvm-move-memory sb1: owner w1 -> ") {
+			t.Errorf("%s: %q\n%s", tc.name, got, out)
+		}
 	}
 }
 
@@ -1125,16 +1158,25 @@ func TestM2EKSConfidentialKeepsItsDisk(t *testing.T) {
 		})
 	}
 	// The program: valid Python, it writes and syncs the marker on first
-	// boot only, sends three fields, and fits the 768-byte command.
+	// boot only, sends four fields (the last its /dev/shm answer), and its
+	// command passes the create's own check, models.FirecrackerCommandJSON
+	// (at most 768 bytes of JSON: it rides the guest's boot line).
 	got, out := m2eProof(t, `p="$(conf_program)"; cmd="$(jq -cn --arg p "$p" '["python3","-c",$p]')"
-result INFO len "${#cmd}"
+result INFO cmd "$cmd"
 printf '%s' "$p" | python3 -I -c 'import sys; compile(sys.stdin.read(), "conf_program", "exec")' && result INFO compiles yes
-[[ "$p" == *"if not os.path.exists(f):"* && "$p" == *"os.sync()"* && "$p" == *"+' '+b+' '+open(f).read().strip()"* ]] && result INFO marker yes`)
+if [[ "$p" == *"if not os.path.exists(f):"* && "$p" == *"os.sync()"* && "$p" == *"+' '+b+' '+open(f).read()+' '+h)"* ]]; then result INFO marker yes; else result INFO marker no; fi`)
 	if !strings.Contains(got, "INFO compiles yes") || !strings.Contains(got, "INFO marker yes") {
 		t.Errorf("the program: %q\n%s", got, out)
 	}
-	if n, _ := strconv.Atoi(strings.TrimSpace(m1(regexp.MustCompile(`INFO len (\d+)`).FindStringSubmatch(got)))); n == 0 || n > 700 {
-		t.Errorf("the program's command is %d bytes of JSON; the limit is 768 (models.MaxFirecrackerCommandJSONBytes), the kit keeps 68 spare", n)
+	var argv []string
+	if m := regexp.MustCompile(`(?m)^INFO cmd (.*)$`).FindStringSubmatch(got); m == nil {
+		t.Errorf("no command: %q", got)
+	} else if err := json.Unmarshal([]byte(m[1]), &argv); err != nil {
+		t.Errorf("the command is not a JSON list: %v: %s", err, m[1])
+	} else if raw, err := models.FirecrackerCommandJSON(argv); err != nil {
+		t.Errorf("a create refuses the program's command: %v", err)
+	} else {
+		t.Logf("the program's command is %d bytes of JSON (at most %d)", len(raw), models.MaxFirecrackerCommandJSONBytes)
 	}
 }
 
@@ -1143,7 +1185,8 @@ printf '%s' "$p" | python3 -I -c 'import sys; compile(sys.stdin.read(), "conf_pr
 // three attestations and releases, the exec answer EXEC_CODE / EXEC_BODY,
 // and the program's PUTs: "<boot> <marker>" after each boot (B0, then B1
 // and B2 on the first boot's disk), the first one's marker MARK0 (B0, its
-// own boot ID on a fresh disk).
+// own boot ID on a fresh disk), and the /dev/shm answer SHM it sent at
+// first boot (a good one; none kept with SHM_NONE).
 const m2eConfStub = `mkdir -p "$sd/kms"
 kms_env() { echo "kms-$1"; }
 pinned_image() { echo "public.ecr.aws/docker/library/python@sha256:$(printf '%064d' 0)"; }
@@ -1155,7 +1198,10 @@ pin_to() { echo sb-e; }
 machine_of() { echo m1; }
 switch_machine() { :; }
 owner() { echo w2; }
-canary_put() { case "$4" in "") echo "B0 ${MARK0:-B0}" ;; B0) echo "B1 B0" ;; B1) echo "B2 B0" ;; esac; }
+canary_put() {
+  [[ -n "$4" || -n "${SHM_NONE:-}" ]] || printf '%s\n' "${SHM-shm:1:tmpfs:rw,nosuid,nodev,noexec,relatime,size=65536k,mode=1777:1:1}" > "$sd/conf-shm.txt"
+  case "$4" in "") echo "B0 ${MARK0:-B0}" ;; B0) echo "B1 B0" ;; B1) echo "B2 B0" ;; esac
+}
 api() {
   local a='{"kind":"guest_attestation","reason":"verified","result":"success"}' r='{"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success"}'
   case "$1 $2" in
@@ -1171,11 +1217,13 @@ api() {
 // a good run; an exec refused for another reason than the sealed profile
 // fails conf-no-exec (a 409 is also "not running"); a first boot whose
 // disk marker is not its own boot ID (not a fresh disk) fails
-// conf-sealed-env.
+// conf-sealed-env; a sealed guest without its /dev/shm fails
+// conf-devshm, and one that sent none is NOT-PROVEN, even with an older
+// run's answer left in the state folder.
 func TestM2EKSConfProof(t *testing.T) {
 	sealed := `EXEC_CODE=403 EXEC_BODY='{"error":"refused: this confidential sandbox'"'"'s profile is sealed; the host cannot run commands in it or read its files"}'`
 	good := []string{"PASS conf-create-cli", "PASS conf-attest-release", "PASS conf-no-exec", "PASS conf-sealed-env", "PASS conf-sealed-env-release",
-		"PASS conf-stop-start ", "PASS conf-stop-start-release", "PASS conf-move-disk", "PASS conf-move-release"}
+		"PASS conf-stop-start ", "PASS conf-stop-start-release", "PASS conf-move-disk", "PASS conf-move-release", "PASS conf-devshm the sealed program in sb-e: one /dev/shm"}
 	for _, tc := range []struct {
 		name, vars string
 		want       []string
@@ -1183,6 +1231,9 @@ func TestM2EKSConfProof(t *testing.T) {
 		{"a good run", sealed, good},
 		{"the exec refused as not running", `EXEC_CODE=409 EXEC_BODY='{"error":"sandbox is not running"}'`, []string{"FAIL conf-no-exec want one of 403 409 with an error saying \"profile is sealed\""}},
 		{"a first boot on a disk it did not mark", sealed + " MARK0=B9", []string{"FAIL conf-sealed-env", "PASS conf-stop-start "}},
+		{"no /dev/shm in the sealed guest", sealed + " SHM=shm:0:none:none:0:0", []string{"FAIL conf-devshm the sealed program in sb-e: no /dev/shm in /proc/mounts; a write to /dev/shm did not read back; no /dev/mqueue (shm:0:none:none:0:0)", "PASS conf-sealed-env "}},
+		{"no /dev/shm answer", sealed + " SHM=", []string{"NOT-PROVEN conf-devshm the sealed program in sb-e: the guest gave no answer", "PASS conf-sealed-env "}},
+		{"an older run's answer is not read", sealed + " SHM_NONE=1\nprintf '%s\\n' shm:1:tmpfs:rw,nosuid,nodev,noexec,size=65536k:1:1 > \"$sd/conf-shm.txt\"", []string{"NOT-PROVEN conf-devshm the sealed program in sb-e: the guest gave no answer"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, out := m2eProof(t, tc.vars+"\n"+m2eConfStub+"conf_proof")
@@ -1317,12 +1368,15 @@ result INFO creates "$(cat "$sd/evidence/creates.log")"`
 }
 
 // start_counter's command, run for real in a shell against a fake machine:
-// the counter goes to /dev/shm when that is a tmpfs (a container, gVisor),
-// else to /tmp when that is (a Firecracker guest, which mounts no
-// /dev/shm: run m2e-1207a), and with neither it starts nothing and says
-// why. count_of reads it back. Paths are moved under a temporary folder
-// (the reason's too); setsid is a stub that records the counter's PID, so
-// the test ends it.
+// the counter goes to /dev/shm when that is a tmpfs (a container, gVisor,
+// a Firecracker guest from #1661 and #1664 on), else to /tmp when that is
+// (an older Firecracker guest, which mounts no /dev/shm: run m2e-1207a),
+// and with neither it starts nothing and says why. count_of reads it back
+// until the count grows, for up to 10 s: a busy test machine can be slow
+// to run the counter's next step (this test failed twice under load when
+// it read once after 2 s). Paths are moved under a temporary folder (the
+// reason's too); setsid is a stub that records the counter's PID, so the
+// test ends it.
 func TestM1LibCounterNeedsAMemoryFilesystem(t *testing.T) {
 	for _, tc := range []struct {
 		name, mounts, want string
@@ -1345,9 +1399,12 @@ func TestM1LibCounterNeedsAMemoryFilesystem(t *testing.T) {
 			}
 			body := `R='` + r + `'
 sh_in() { local c="$2"; c="${c//\/tmp/$R/tmp}"; c="${c//\/dev\/shm/$R/shm}"; c="${c//\/proc\/mounts/$R/mounts}"; PATH="$R/bin:$PATH" sh -c "$c"; }
-if start_counter sb; then result INFO started yes; else result INFO started "no: $counter_why"; fi
-c1="$(count_of sb || true)"; command sleep 2; c2="$(count_of sb || true)"
-result INFO counts "[$c1] [$c2]"
+if start_counter sb; then
+  result INFO started yes
+  c1="$(count_of sb || true)"; c2="$c1"; n=0
+  while [ "$n" -lt 50 ] && [ "${c2:-0}" -le "${c1:-0}" ]; do command sleep 0.2; c2="$(count_of sb || true)"; n=$((n+1)); done
+  result INFO counts "[$c1] [$c2]"
+else result INFO started "no: $counter_why"; fi
 [ -f "$R/pid" ] && kill "$(cat "$R/pid")" 2>/dev/null; command sleep 1.2`
 			got, out := m2eProof(t, body)
 			if tc.ok {
@@ -1358,14 +1415,46 @@ result INFO counts "[$c1] [$c2]"
 				if m == nil {
 					t.Fatalf("count_of read nothing: %q", got)
 				}
-				if a, b := m1(m), m[2]; a >= b && len(a) >= len(b) {
-					t.Errorf("the counter did not go on: %s then %s", a, b)
+				if a, _ := strconv.Atoi(m[1]); a < 1 {
+					t.Errorf("the first count is %s, want 1 or more", m[1])
+				} else if b, _ := strconv.Atoi(m[2]); b <= a {
+					t.Errorf("the counter did not go on in 10 s: %d then %d", a, b)
 				}
 				dir := strings.TrimSuffix(strings.TrimPrefix(tc.want, "started R/"), " ")
 				if _, err := os.Stat(filepath.Join(r, dir, "count")); err != nil {
 					t.Errorf("the counter is not in %s: %v", dir, err)
 				}
 			} else if want := "INFO started no: " + strings.ReplaceAll(tc.want, "R/", r+"/"); !strings.Contains(got, want) {
+				t.Errorf("results %q, want %q\n%s", got, want, out)
+			}
+		})
+	}
+}
+
+// count_of reads once more when the first read is empty: a check takes an
+// empty count after a stop as memory lost, so one slow exec must not look
+// like a lost counter. A count read the first time is not read again, and
+// a dry run never waits.
+func TestM1LibCountOfReadsAnEmptyCountTwice(t *testing.T) {
+	for _, tc := range []struct {
+		name, answers, want string
+		calls               int
+		dry                 bool
+	}{
+		{"read the first time", "7 9", "7", 1, false},
+		{"empty, then a count", "- 8", "8", 2, false},
+		{"empty twice", "- -", "", 2, false},
+		{"a dry run reads once", "- 8", "", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// count_of runs sh_in in a subshell, so the calls file, not a
+			// variable, says which answer comes next.
+			body := `answers=(` + tc.answers + `); : > "$sd/calls"
+sh_in() { local i a; i="$(wc -l < "$sd/calls" | tr -d ' ')"; echo x >> "$sd/calls"; a="${answers[$i]}"; [ "$a" = - ] || echo "$a"; }
+` + map[bool]string{true: "dry=1\n", false: ""}[tc.dry] + `c="$(count_of sb)"; n="$(wc -l < "$sd/calls" | tr -d ' ')"
+result INFO count "[$c] $n"`
+			got, out := m2eProof(t, body)
+			if want := "INFO count [" + tc.want + "] " + strconv.Itoa(tc.calls); !strings.Contains(got, want) {
 				t.Errorf("results %q, want %q\n%s", got, want, out)
 			}
 		})
@@ -1480,5 +1569,105 @@ node_sh() { case "$2" in *'NE=$('*) echo "$CHK" ;; *) echo "UnicodeEncodeError: 
 				t.Errorf("exit %d, want a FAIL that says why:\n%s", code, out)
 			}
 		})
+	}
+}
+
+// No Nitro machine Ready in 15 minutes: no node names one, so the kit finds
+// the instances Karpenter made for the run's Nitro pool by their tags, keeps
+// the console output of each (at most three), masked, and the FAIL line
+// says why from it. A KVM pool that never comes up keeps its old exit and
+// reads no console; a dry run reads nothing.
+func TestM2EKSNitroNoMachineReadyKeepsTheConsole(t *testing.T) {
+	for _, tc := range []struct {
+		name, pool string
+		dry        bool
+	}{
+		{"nitro", "nitro", false},
+		{"kvm", "kvm", false},
+		{"a dry run", "nitro", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(sd, "evidence"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pre := "sd=" + sd + "\ndry=0\nname=m2t\nnworkers=3\nkvm_type=m8i.xlarge\nnitro_type=m7i.xlarge\nnitro_pool=6G@0\ndisk=60\nREGION=us-east-1\n" +
+				"HERE=" + k8sFile(t, "m2-eks") + "\nREPO=" + repoRoot(t) + "\nALPINE=alpine\n" +
+				`gate() { :; }
+say() { echo "SAY $*"; }
+result() { echo "RESULT $*"; }
+masked() { sed -E 's/[0-9]{12}/<account>/g'; }
+ev() { masked > "$1"; }
+ev_add() { masked >> "$1"; }
+kr() { :; }
+k() { cat > /dev/null 2>&1 || true; }
+tfout() { echo '["us-east-1a","us-east-1b"]'; }
+wait_until() { return 1; }
+aws() {
+  echo "aws $*" >> "$sd/aws.log"
+  case "$2" in
+    describe-instances) printf 'i-0aaa1111bbbb2222c\tterminated\t2026-12-07T01:00:00Z\ni-0ddd3333eeee4444f\trunning\t2026-12-07T01:16:00Z\ni-0aaa1111bbbb2222c\tterminated\t2026-12-07T01:00:00Z\n' ;;
+    get-console-output) echo "[ 9.1] cloud-init[1]: Failed calling handler ShellScriptPartHandler (account 123456789012)"; echo "[ 9.2] aerolvm-nitro: started on kernel 6.18.62, pool 6G@0" ;;
+  esac
+}
+node_sh() { echo "NODE_SH $*"; }`
+			if tc.dry {
+				pre += "\ndry=1"
+			}
+			for _, fn := range []string{"pool_label", "pool_type", "cpus_of", "no_pool_nodes"} {
+				pre += "\n" + m2eLine(t, fn)
+			}
+			out, code := m2eFuncs(t, pre, []string{"nitro_console_by_tag", "nitro_boot_why", "pool_nodes"}, `pool_nodes `+tc.pool)
+			ev, _ := os.ReadFile(filepath.Join(sd, "evidence", "nitro-boot.txt"))
+			calls, _ := os.ReadFile(filepath.Join(sd, "aws.log"))
+			if code == 0 || !strings.Contains(out, "came up tagged with the run in 15 minutes") || strings.Contains(out, "NODE_SH") {
+				t.Errorf("exit %d, want the step to stop before any node check:\n%s", code, out)
+			}
+			if tc.pool == "kvm" || tc.dry {
+				// (A dry run's wait never fails; were it to, it still
+				// calls nothing.)
+				if len(calls) != 0 || len(ev) != 0 || (tc.pool == "kvm" && strings.Contains(out, "RESULT")) {
+					t.Errorf("aws calls %q, evidence %q, out:\n%s", calls, ev, out)
+				}
+				return
+			}
+			for _, want := range []string{
+				"aws ec2 describe-instances --region us-east-1 --filters Name=tag:aerol:run,Values=m2t Name=tag:karpenter.sh/nodepool,Values=m2e-nitro",
+				"aws ec2 get-console-output --region us-east-1 --instance-id i-0aaa1111bbbb2222c --latest",
+				"aws ec2 get-console-output --region us-east-1 --instance-id i-0ddd3333eeee4444f --latest",
+			} {
+				if !strings.Contains(string(calls), want) {
+					t.Errorf("no call %q in:\n%s", want, calls)
+				}
+			}
+			if n := strings.Count(string(calls), "get-console-output"); n != 2 {
+				t.Errorf("%d console reads, want one per instance (2):\n%s", n, calls)
+			}
+			for _, want := range []string{"i-0ddd3333eeee4444f\trunning", "== EC2 console output, i-0aaa1111bbbb2222c", "== EC2 console output, i-0ddd3333eeee4444f",
+				"Failed calling handler ShellScriptPartHandler (account <account>)"} {
+				if !strings.Contains(string(ev), want) {
+					t.Errorf("the evidence lacks %q: %q", want, ev)
+				}
+			}
+			if strings.Contains(string(ev)+out, "123456789012") {
+				t.Errorf("not masked:\n%s\n%s", ev, out)
+			}
+			if !strings.Contains(out, "RESULT FAIL nitro-node-setup no machine Ready in 15 minutes") ||
+				!strings.Contains(out, "why: ") || !strings.Contains(out, "aerolvm-nitro: started on kernel 6.18.62") {
+				t.Errorf("the FAIL line does not say why:\n%s", out)
+			}
+		})
+	}
+}
+
+// At most three consoles: a pool that made many machines does not make
+// the evidence (or the run) long.
+func TestM2EKSNitroConsoleByTagReadsThree(t *testing.T) {
+	body := "REGION=us-east-1\n" + shellFunc(t, "m2-eks/m2-eks.sh", "nitro_console_by_tag") + `
+aws() { echo "aws $*" >> "$sd/aws.log"; case "$2" in describe-instances) for i in 1 2 3 4 5; do printf 'i-0000000000000000%s\trunning\tT\n' "$i"; done ;; esac; }
+nitro_console_by_tag
+result INFO reads "$(grep -c get-console-output "$sd/aws.log")"`
+	if got, out := m2eProof(t, body); !strings.Contains(got, "INFO reads 3") {
+		t.Errorf("results %q, want 3 console reads\n%s", got, out)
 	}
 }
