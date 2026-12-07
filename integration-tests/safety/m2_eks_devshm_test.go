@@ -19,8 +19,8 @@ import (
 // The m2-eks kit checks each Firecracker guest's /dev/shm (kvm-devshm,
 // nitro-devshm, conf-devshm): one /dev/shm line in /proc/mounts, a tmpfs
 // with nosuid, nodev, noexec and size=65536k, a write there that reads
-// back, and /dev/mqueue mounted, as toolboxd-init.sh (#1661) and
-// aerolvm-guest-init (#1664) mount them. These run the kit's real probe
+// back, and an mqueue mount on /dev/mqueue, as toolboxd-init.sh (#1661)
+// and aerolvm-guest-init (#1664) mount them. These run the kit's real probe
 // (an exec, for KVM and Nitro direct) and its real sealed program (python3,
 // for confidential) against fake guests, and judge what they send.
 
@@ -36,9 +36,9 @@ var devshmCases = []struct {
 	want         string
 }{
 	{"as the inits mount it", "proc /proc proc rw 0 0\n" + devshmGood + devshmMqueue, true,
-		"PASS %s %s: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; /dev/mqueue mounted (shm:1:tmpfs:rw,nosuid,nodev,noexec,relatime,size=65536k,mode=1777:1:1)"},
+		"PASS %s %s: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; mqueue on /dev/mqueue (shm:1:tmpfs:rw,nosuid,nodev,noexec,relatime,size=65536k,mode=1777:1:1)"},
 	{"an older guest: no /dev/shm", "devtmpfs /dev devtmpfs rw,relatime 0 0\ntmp /tmp tmpfs rw,relatime 0 0\n", false,
-		"FAIL %s %s: no /dev/shm in /proc/mounts; a write to /dev/shm did not read back; no /dev/mqueue (shm:0:none:none:0:0)"},
+		"FAIL %s %s: no /dev/shm in /proc/mounts; a write to /dev/shm did not read back; no mqueue mount on /dev/mqueue (shm:0:none:none:0:0)"},
 	{"without noexec", "shm /dev/shm tmpfs rw,nosuid,nodev,relatime,size=65536k,mode=1777 0 0\n" + devshmMqueue, true,
 		"FAIL %s %s: options rw,nosuid,nodev,relatime,size=65536k,mode=1777 lack noexec ("},
 	{"without nosuid and nodev", "shm /dev/shm tmpfs rw,noexec,relatime,size=65536k 0 0\n" + devshmMqueue, true,
@@ -52,7 +52,9 @@ var devshmCases = []struct {
 	{"a write does not read back", devshmGood + devshmMqueue, false,
 		"FAIL %s %s: a write to /dev/shm did not read back ("},
 	{"no /dev/mqueue", devshmGood, true,
-		"FAIL %s %s: no /dev/mqueue ("},
+		"FAIL %s %s: no mqueue mount on /dev/mqueue ("},
+	{"/dev/mqueue not an mqueue mount", devshmGood + "none /dev/mqueue tmpfs rw,relatime 0 0\n", true,
+		"FAIL %s %s: no mqueue mount on /dev/mqueue ("},
 }
 
 // devshmGuest is a fake guest's folder: its /proc/mounts as R/mounts, and
