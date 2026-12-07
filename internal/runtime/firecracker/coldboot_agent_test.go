@@ -217,6 +217,57 @@ func TestToolboxdInitMountsDevpts(t *testing.T) {
 	}
 }
 
+// TestToolboxdInitMountsDevShm guards POSIX shared memory in Firecracker
+// guests. devtmpfs on /dev has no shm folder, so without this mount
+// shm_open and sem_open fail (Python's multiprocessing.Queue, Chromium,
+// PostgreSQL) and a file written to /dev/shm is never there (the M2-on-EKS
+// run's counter read back empty). The mounts, their options and the 64 MiB
+// cap are containerd's default spec, which every container sandbox gets;
+// they follow /dev, which would hide them, and precede the agent.
+func TestToolboxdInitMountsDevShm(t *testing.T) {
+	const (
+		shm    = "mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=65536k shm /dev/shm"
+		mqueue = "mount -t mqueue -o nosuid,nodev,noexec mqueue /dev/mqueue"
+		mkdirs = "mkdir -p /dev/pts /dev/shm /dev/mqueue"
+	)
+	script := string(toolboxdInitScript)
+	at := func(needle string) int {
+		t.Helper()
+		i := strings.Index(script, needle)
+		if i < 0 {
+			t.Fatalf("toolboxd-init.sh has no %q", needle)
+		}
+		return i
+	}
+	dev, mkdir, agent := at("mount -t devtmpfs dev  /dev"), at(mkdirs), at("exec /usr/local/bin/toolboxd")
+	if s, q := at(shm), at(mqueue); !(dev < mkdir && mkdir < s && s < q && q < agent) {
+		t.Fatalf("toolboxd-init.sh order: devtmpfs@%d mkdir@%d shm@%d mqueue@%d exec@%d", dev, mkdir, s, q, agent)
+	}
+	if strings.Count(script, "mkdir -p ") != 1 {
+		t.Fatal("toolboxd-init.sh: one mkdir makes every folder under /dev; each command is a process on the boot path")
+	}
+
+	const kernel = "console=ttyS0 reboot=k panic=1 pci=off nomodules quiet init=/usr/local/bin/toolboxd-init"
+	for name, cmdline := range map[string]string{"cold boot": kernel, "template with a root overlay": kernel + " " + rootOverlayBootArg} {
+		t.Run(name, func(t *testing.T) {
+			calls, _ := runInitScript(t, cmdline, 0)
+			// The root overlay mounts everything again on the new root.
+			want := 1
+			if strings.Contains(cmdline, rootOverlayBootArg) {
+				want = 2
+			}
+			for _, c := range []string{mkdirs, shm, mqueue} {
+				if got := count(calls, c); got != want {
+					t.Errorf("%q ran %d times, want %d: %q", c, got, want, calls)
+				}
+			}
+			if last := calls[len(calls)-1]; last != "toolboxd" {
+				t.Fatalf("the agent was not started last: %q", calls)
+			}
+		})
+	}
+}
+
 // TestColdBootInjectsTheHostResolvers is the UC-204 regression guard. A guest
 // built from a stock image has no resolv.conf (alpine ships none), so musl
 // asked 127.0.0.1 and no lookup reached the egress gateway's DNS redirect on

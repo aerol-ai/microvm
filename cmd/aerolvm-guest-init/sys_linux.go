@@ -406,10 +406,10 @@ func (s *linuxSystem) mountRoot(device string) error {
 // switchRoot is what switch_root does from an initramfs: /dev moves to the
 // sandbox's root, /proc and /sys go, the initramfs's own files are removed
 // to give their memory back, and the new root moves over /. Then it mounts
-// what the agent needs there, as toolboxd-init does on any other
-// Firecracker guest: /proc, /sys, a /tmp and /dev/pts for terminals (the
-// options runc uses; gid 5 is "tty"). Those mounts are best effort, as
-// there.
+// what the agent and the sandbox's programs need there, as toolboxd-init
+// does on any other Firecracker guest: /proc, /sys, a /tmp, /dev/pts for
+// terminals (the options runc uses; gid 5 is "tty"), /dev/shm and
+// /dev/mqueue (switchRootMounts). Those mounts are best effort, as there.
 func (s *linuxSystem) switchRoot() error {
 	// prepare made dev a real folder (mountPoints): a symbolic link the
 	// image put there would move /dev wherever it points.
@@ -442,16 +442,32 @@ func (s *linuxSystem) switchRoot() error {
 	if err := sysChdir("/"); err != nil {
 		return err
 	}
-	for _, m := range []struct{ source, target, fstype, data string }{
-		{"proc", "/proc", "proc", ""},
-		{"sys", "/sys", "sysfs", ""},
-		{"tmp", "/tmp", "tmpfs", ""},
-		{"devpts", "/dev/pts", "devpts", "newinstance,ptmxmode=0666,mode=0620,gid=5"},
-	} {
+	for _, m := range switchRootMounts {
 		_ = sysMkdirAll(m.target, 0o755)
-		_ = sysMount(m.source, m.target, m.fstype, 0, m.data)
+		_ = sysMount(m.source, m.target, m.fstype, m.flags, m.data)
 	}
 	return nil
+}
+
+// switchRootMounts are the mounts switchRoot makes on the sandbox's root,
+// in order. /dev/shm is POSIX shared memory (shm_open, sem_open: Python's
+// multiprocessing, Chromium, PostgreSQL), which the moved devtmpfs has no
+// folder for, and /dev/mqueue is POSIX message queues. Both have the
+// options and the 64 MiB cap a container gets (containerd's default spec,
+// Docker's default --shm-size), as toolboxd-init gives every other
+// Firecracker guest. The cap is a limit, not a reservation: tmpfs takes
+// memory only as files are written.
+var switchRootMounts = []struct {
+	source, target, fstype string
+	flags                  uintptr
+	data                   string
+}{
+	{"proc", "/proc", "proc", 0, ""},
+	{"sys", "/sys", "sysfs", 0, ""},
+	{"tmp", "/tmp", "tmpfs", 0, ""},
+	{"devpts", "/dev/pts", "devpts", 0, "newinstance,ptmxmode=0666,mode=0620,gid=5"},
+	{"shm", "/dev/shm", "tmpfs", syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, "mode=1777,size=65536k"},
+	{"mqueue", "/dev/mqueue", "mqueue", syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, ""},
 }
 
 // initrdResolvConf is the initramfs's resolv.conf: the init's AWS calls

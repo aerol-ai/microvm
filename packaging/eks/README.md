@@ -69,7 +69,12 @@ call to `integration-tests/safety/testdata/eks_stack/default_install.golden`.
   `sandboxd` grows them as VMs need them. The template holds a copy of the
   script in the installer (`nitro_node_script`), and
   `TestEKSStackNitroNodeScriptIsTheShippedOne` keeps the two the same: edit
-  the file, then paste it into the heredoc.
+  the file, then paste it into the heredoc. Keep it ASCII
+  (`TestNodeUserDataIsASCII`): cloud-init drops a MIME script part with any
+  other character, which is how live run m2e-1207a's Nitro machine joined
+  with no pool. On the boot after its reboot, its per-boot check writes
+  `aerolvm-nitro: boot check:` to the console: whether the kernel came up
+  with the pool.
 - **The pool size.** `NitroMemoryPoolGiB`, or, at 0, the `NitroPool` of the
   worker type in `Mappings`: room for the most Nitro VMs the type may run
   (5 per vCPU) at AWS's smallest size (256 MiB), with each VM's 2 MiB
