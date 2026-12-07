@@ -922,7 +922,8 @@ nitro_cold_bar() {
     result PASS nitro-n1-cold-bar "cold create p50 $p50 ms, failed=0 of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"
   else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms, failed=${failed:-unknown} of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"; fi
 }
-# nitro_parked_bar <bench dir> <warm creates>: the parked pool answers the
+# nitro_parked_bar <bench dir> <warm creates> [<from> <to>]: the parked
+# pool answers the
 # bench's warm creates (vm-bench.sh warm: the pool's image and shape, one
 # create every 5 s or so after a 20 s refill; a hit says fc_parked in its
 # Server-Timing). The pool holds 2 VMs (values-nitro.yaml) and refills one
@@ -934,9 +935,10 @@ nitro_cold_bar() {
 # firecracker-nitro-warm and -warm-miss lines), and, for the hits, the p50
 # of the claim (fc_parked) and of the claim-time egress install
 # (fc_egress, #1668), from the N1T lines; each hit's stages go to
-# evidence/nitro-n1/parked-stages.txt.
+# evidence/nitro-n1/parked-stages.txt. <from> and <to> are the warm
+# phase (utc_at), for parked_pool_evidence.
 nitro_parked_bar() {
-  local dir="$1" n="$2" hits need hp50 mp50 claim egress
+  local dir="$1" n="$2" from="${3:-}" to="${4:-}" hits need hp50 mp50 claim egress
   hits="$(grep -cE '^N1 firecracker-nitro-warm [0-9]+: [0-9]+ ms$' "$dir/bench.log" 2>/dev/null || true)"
   need=$(( n > 2 ? n - 2 : 1 ))
   hp50="$(sed -nE 's/^firecracker-nitro-warm: .* p50=([0-9.]+).*/\1/p' "$dir/bench-stats.txt" 2>/dev/null | head -n 1)"
@@ -948,59 +950,86 @@ nitro_parked_bar() {
     done | ev "$dir/parked-stages.txt"
   claim="$(stage_p50 fc_parked "$dir/parked-stages.txt")"; egress="$(stage_p50 fc_egress "$dir/parked-stages.txt")"
   local detail="$hits of $n warm creates from the parked pool (want at least $need); hit p50 ${hp50:-none} ms, miss p50 ${mp50:-none} ms; on the hits, fc_parked p50 ${claim:-none} ms, fc_egress p50 ${egress:-none} ms" why
-  why="$(parked_pool_evidence "$dir")"
+  why="$(parked_pool_evidence "$dir" "$from" "$to")"
   if [[ "${hits:-0}" -ge "$need" ]]; then result PASS nitro-n1-parked "$detail"
   elif [[ "${hits:-0}" == 0 ]]; then result FAIL nitro-n1-parked "no warm create came from the parked pool: $detail; why: $why"
   else result FAIL nitro-n1-parked "$detail; why: $why"; fi
 }
-# parked_pool_evidence <dir>: for each worker (in the nitro phase every
-# worker is a Nitro worker), its aerolvm_nitro_pool_* counters and its
-# parked-pool log lines (sandboxd's, in the agent and runtime containers'
-# logs), masked, into <dir>/parked-pool-<worker>.txt; how often each event
-# of the pool happened, counted from those lines, into
-# <dir>/parked-pool-counts.txt. It prints a short reason for a FAIL line:
-# what the logs name, or that they name nothing. The counts come from the
-# log lines because each counter goes up with one of them
-# (internal/runtime/firecracker/nitro_park.go) and the logs say which
-# create and why; the counters are there to check them, and a counter read
-# can fail. Run always: cheap, and a must check that fails with no reason
-# costs a paid run. A step that exits 0 runs no diag, and down then takes
-# the workers' logs with it.
+# parked_pool_evidence <dir> [<from> <to>]: for each worker (in the nitro
+# phase every worker is a Nitro worker), its aerolvm_nitro_pool_* counters
+# and its parked-pool log lines (sandboxd's, in the agent and runtime
+# containers' logs, each with its time), masked, into
+# <dir>/parked-pool-<worker>.txt, and the pool's events, counted from
+# those lines, into <dir>/parked-pool-counts.txt. It prints a short reason
+# for a FAIL line: what the lines name, or that they name nothing.
+# What a create met (a hit, a miss, a skip, a failed claim, a parked VM
+# ended for it) counts only from <from> to <to> (UTC, to the second): the
+# warm phase, the creates the bar grades, not the bench's cold, burst and
+# exec creates or the checks before them. What the pool itself did is read
+# from each worker's whole log: it says once, when it starts to wait, that
+# it waits for the node's egress floor and node guard, and a boot that
+# failed or the Nitro limits may come before the warm phase too. A worker
+# is gated when its last word on the floor is that it waits. A "shape"
+# skip is a create of a shape the pool holds no VM of (the product's "not
+# pool traffic"): counted, never a reason. The counts come from the log
+# lines because each counter goes up with one of them
+# (internal/runtime/firecracker/nitro_park.go) and the line also says
+# which create and why; the counters are there to check them, and a
+# counter read can fail. Run always: cheap, and a must check that fails
+# with no reason costs a paid run. A step that exits 0 runs no diag, and
+# down then takes the workers' logs with it.
 parked_pool_evidence() {
-  local dir="$1" p all="$1/parked-pool-all.txt" skips why=""
+  local dir="$1" from="${2:-}" to="${3:-}" p lines tally skips reasons gated="" why=""
+  local all="$1/parked-pool-all.txt" win="$1/parked-pool-warm.txt"
   : > "$all"
   for p in $(worker_pods); do
     {
       echo "== $p: aerolvm_nitro_pool_* on its /v1/metrics"
       nitro_pool_counters "$p"
       echo "== $p: parked-pool log lines (agent and runtime containers)"
-      { kr -n "$workers" logs "$p" -c agent 2>&1; kr -n "$workers" logs "$p" -c runtime 2>&1; } |
+      { kr -n "$workers" logs "$p" -c agent --timestamps 2>&1; kr -n "$workers" logs "$p" -c runtime --timestamps 2>&1; } |
         grep -E 'parked pool|parked VM|parked boot' || true
     } | ev "$dir/parked-pool-$p.txt"
-    grep -v -e '^== ' -e '^aerolvm_nitro_pool_' "$dir/parked-pool-$p.txt" >> "$all" 2>/dev/null || true
+    lines="$(grep -v -e '^== ' -e '^aerolvm_nitro_pool_' "$dir/parked-pool-$p.txt" 2>/dev/null | sort -s -k1,1 || true)"
+    [[ -z "$lines" ]] || printf '%s\n' "$lines" >> "$all"
+    if grep -E "waiting for the node's egress floor and node guard|the node's egress floor and node guard are in" <<<"$lines" |
+       tail -n 1 | grep -qF 'waiting for'; then
+      gated+="$p "
+    fi
   done
-  skips="$(grep -F 'parked pool skipped' "$all" | grep -oE 'reason["]?[=:]["]?[A-Za-z_-]+' | sed -E 's/.*[=:]"?//' | sort | uniq -c | awk '{printf "%s%s x%s", (NR > 1 ? ", " : ""), $2, $1}' || true)"
+  gated="${gated% }"
+  if [[ -n "$from" && -n "$to" ]]; then
+    awk -v a="$from" -v b="$to" '{ t = substr($1, 1, 19) } t >= a && t <= b' "$all" > "$win"
+  else cp "$all" "$win"; fi
+  tally="$(grep -F 'parked pool skipped' "$win" | grep -oE 'reason["]?[=:]["]?[A-Za-z_-]+' | sed -E 's/.*[=:]"?//' | sort | uniq -c || true)"
+  skips="$(awk 'NF == 2 { printf "%s%s x%s", (n++ ? ", " : ""), $2, $1 }' <<<"$tally")"
+  reasons="$(awk 'NF == 2 && $2 != "shape" { printf "%s%s x%s", (n++ ? ", " : ""), $2, $1 }' <<<"$tally")"
   {
-    echo "hits (served by a parked VM): $(grep -cF 'served by a parked VM' "$all")"
-    echo "misses (none ready): $(grep -cF 'parked pool miss: none ready' "$all")"
+    if [[ -n "$from" && -n "$to" ]]; then echo "the warm phase, $from to $to (UTC):"
+    else echo "the whole log (no warm phase given):"; fi
+    echo "hits (served by a parked VM): $(grep -cF 'served by a parked VM' "$win")"
+    echo "misses (none ready): $(grep -cF 'parked pool miss: none ready' "$win")"
     echo "skipped by reason: ${skips:-none}"
-    echo "claims failed: $(grep -cF 'parked VM claim failed' "$all")"
+    echo "claims failed: $(grep -cF 'parked VM claim failed' "$win")"
+    echo "ended or cancelled for a create: $(grep -cE 'ended to make room|cancelled to make room' "$win")"
+    echo "each worker's whole log:"
     echo "boots failed: $(grep -cF 'a parked boot failed' "$all")"
     echo "waiting for the egress floor and node guard: $(grep -cF "waiting for the node's egress floor and node guard" "$all")"
     echo "filling (floor and guard in): $(grep -cF "the node's egress floor and node guard are in" "$all")"
+    echo "still waiting at the end: ${gated:-none}"
     echo "refill stopped at the Nitro limits: $(grep -cF 'refill stopped at the node' "$all")"
-    echo "ended or cancelled for a create: $(grep -cE 'ended to make room|cancelled to make room' "$all")"
   } | ev "$dir/parked-pool-counts.txt"
-  if grep -qF "waiting for the node's egress floor and node guard" "$all" && ! grep -qF "the node's egress floor and node guard are in" "$all"; then
-    why+="gated: waiting for the egress floor and node guard; "
-  fi
-  [[ -z "$skips" ]] || why+="skipped: $skips; "
-  grep -qF 'parked VM claim failed' "$all" && why+="claims failed: $(grep -cF 'parked VM claim failed' "$all"); "
+  [[ -z "$gated" ]] || why+="gated: waiting for the egress floor and node guard ($gated); "
+  [[ -z "$reasons" ]] || why+="skipped: $reasons; "
+  grep -qF 'parked VM claim failed' "$win" && why+="claims failed: $(grep -cF 'parked VM claim failed' "$win"); "
   grep -qF 'a parked boot failed' "$all" && why+="boots failed: $(grep -cF 'a parked boot failed' "$all"); "
   grep -qF 'refill stopped at the node' "$all" && why+="refill stopped at the Nitro limits; "
-  grep -qF 'parked pool miss: none ready' "$all" && why+="none ready: $(grep -cF 'parked pool miss: none ready' "$all"); "
+  grep -qF 'parked pool miss: none ready' "$win" && why+="none ready: $(grep -cF 'parked pool miss: none ready' "$win"); "
   echo "${why:-no parked-pool log line names a reason}" | sed 's/; $//' | masked | cut -c1-300
 }
+# utc_at [<seconds from now>]: the time in UTC, to the second, as the
+# first 19 characters of a kubectl logs --timestamps line.
+utc_at() { perl -MPOSIX=strftime -e 'print strftime("%Y-%m-%dT%H:%M:%S", gmtime(time + ($ARGV[0] || 0)))' "${1:-0}"; }
 # nitro_pool_counters <worker pod>: the worker's aerolvm_nitro_pool_*
 # series, from its /v1/metrics with the admin token (its header file:
 # never on a command line). Through a port-forward: the chart's network
@@ -1011,11 +1040,13 @@ parked_pool_evidence() {
 # someone else's, and is not read. The forward is kubectl
 # itself ($! is its pid, as in gw_keeper_start), ended once the read is
 # done. Not under bounded: ending bounded's perl leaves its kubectl
-# running. A watchdog ends the forward after 45 s instead (forward_secs,
-# for the tests), for a run stopped here (a background job ignores
-# Ctrl-C, and an exit leaves it running); it ends itself once the forward
-# is gone. With no answer it says so, and the log lines still count the
-# events.
+# running. A watchdog ends the forward instead, for a run stopped here (a
+# background job ignores Ctrl-C, and an exit leaves it running), after 70
+# s (forward_secs, for the tests): the wait for an answer (up to 15 tries
+# of 2 s and a 1 s pause), the read (up to 20 s) and 5 s more, so it never
+# cuts a read short. It ends itself once the forward is gone. So a worker
+# costs at most about 70 s here, and its two log reads. With no answer it
+# says so, and the log lines still count the events.
 nitro_pool_counters() {
   [[ "$dry" == 1 ]] && { echo "dry-run: no counters read from $1"; return 0; }
   local p="$1" port="$(( gw_lport + 1 ))" pf wd body up="" _
@@ -1025,7 +1056,7 @@ nitro_pool_counters() {
   command kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" port-forward "pod/$p" "$port:21212" >/dev/null 2>&1 &
   pf=$!
   # shellcheck disable=SC2016 # perl's own variables
-  perl -e 'my ($pid, $secs) = @ARGV; for (1 .. $secs * 10) { exit 0 unless kill 0, $pid; select(undef, undef, undef, 0.1) } kill "TERM", $pid' "$pf" "${forward_secs:-45}" >/dev/null 2>&1 &
+  perl -e 'my ($pid, $secs) = @ARGV; for (1 .. $secs * 10) { exit 0 unless kill 0, $pid; select(undef, undef, undef, 0.1) } kill "TERM", $pid' "$pf" "${forward_secs:-70}" >/dev/null 2>&1 &
   wd=$!
   for _ in $(seq 1 15); do
     kill -0 "$pf" 2>/dev/null || break
@@ -1048,18 +1079,24 @@ stage_p50() {
 }
 step_nitro_n1() {
   gate
-  local out="$sd/evidence/nitro-n1"
+  local out="$sd/evidence/nitro-n1" w0 w1
   mkdir -p "$out"
   bench_up firecracker-nitro
   : > "$out/bench.log"
   bench cold "${M2E_N1_COLD:-20}" "$out/bench.log"
+  # The warm phase, for the parked pool's log lines: from its start (its
+  # untimed first create and 20 s wait come before any graded create, room
+  # for a node clock behind this machine's) to 10 s after its end (for a
+  # node clock ahead).
+  w0="$(utc_at)"
   bench warm "${M2E_N1_WARM:-20}" "$out/bench.log"
+  w1="$(utc_at 10)"
   bench burst "${M2E_N1_BURST:-10}" "$out/bench.log"
   bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
   n1_stats nitro "$out/bench.log" "firecracker-nitro-cold=${M2E_N1_COLD:-20},firecracker-nitro-burst=${M2E_N1_BURST:-10},firecracker-nitro-exec=${M2E_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && return 0
   nitro_cold_bar "$out/bench-stats.txt"
-  nitro_parked_bar "$out" "${M2E_N1_WARM:-20}"
+  nitro_parked_bar "$out" "${M2E_N1_WARM:-20}" "$w0" "$w1"
 }
 
 step_kvm_features() {

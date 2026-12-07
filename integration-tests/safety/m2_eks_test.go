@@ -1651,7 +1651,7 @@ gate() { :; }; bench_up() { :; }; bench() { :; }
 n1_stats() { printf '%s' "$REAL" > "${2%.log}-stats.txt"; }
 result() { echo "RESULT $*"; }
 nitro_parked_bar() { :; } # TestM2EKSNitroParkedBar grades it`
-	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "step_nitro_n1"}, "step_nitro_n1"); code != 0 || !strings.Contains(out, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms") {
+	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "utc_at", "step_nitro_n1"}, "step_nitro_n1"); code != 0 || !strings.Contains(out, "RESULT PASS nitro-n1-cold-bar cold create p50 1240 ms") {
 		t.Errorf("step_nitro_n1: exit %d, %q", code, out)
 	}
 }
@@ -1992,17 +1992,34 @@ func TestM2EKSNitroParkedBar(t *testing.T) {
 			}
 		})
 	}
-	// The step itself grades it, after the cold bar.
+	// The step itself grades it, after the cold bar, and gives it the warm
+	// phase: from its start to 10 s after its end.
 	sd := t.TempDir()
 	log, stats := bench(20, 0)
 	pre := "sd=" + shellQuote(sd) + "\ndry=0\nLOG=" + shellQuote(log) + "\nSTATS=" + shellQuote("firecracker-nitro-cold: n=20 failed=0 p50=1240 p90=1 p99=1\n"+stats) + `
 gate() { :; }; bench_up() { :; }
-bench() { [[ "$1" == warm ]] && printf '%s' "$LOG" >> "$3"; return 0; }
+bench() { [[ "$1" == warm ]] && { date -u +%Y-%m-%dT%H:%M:%S > "$sd/warm-at"; printf '%s' "$LOG" >> "$3"; }; return 0; }
 n1_stats() { printf '%s' "$STATS" > "${2%.log}-stats.txt"; }
 result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }` + parkedStubs
-	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "stage_p50", "nitro_parked_bar", "parked_pool_evidence", "step_nitro_n1"}, "step_nitro_n1"); code != 0 ||
+	if out, code := m2eFuncs(t, pre, []string{"nitro_cold_bar", "stage_p50", "nitro_parked_bar", "parked_pool_evidence", "utc_at", "step_nitro_n1"}, "step_nitro_n1"); code != 0 ||
 		!strings.Contains(out, "RESULT PASS nitro-n1-cold-bar") || !strings.Contains(out, "RESULT PASS nitro-n1-parked 20 of 20") {
 		t.Errorf("step_nitro_n1: exit %d:\n%s", code, out)
+	}
+	counts, _ := os.ReadFile(filepath.Join(sd, "evidence", "nitro-n1", "parked-pool-counts.txt"))
+	warmAt, _ := os.ReadFile(filepath.Join(sd, "warm-at"))
+	m := regexp.MustCompile(`(?m)^the warm phase, (\S+) to (\S+) \(UTC\):$`).FindStringSubmatch(string(counts))
+	if m == nil {
+		t.Fatalf("no warm phase in parked-pool-counts.txt:\n%s", counts)
+	}
+	const layout = "2006-01-02T15:04:05"
+	from, err1 := time.Parse(layout, m[1])
+	to, err2 := time.Parse(layout, m[2])
+	warm, err3 := time.Parse(layout, strings.TrimSpace(string(warmAt)))
+	if err := errors.Join(err1, err2, err3); err != nil {
+		t.Fatal(err)
+	}
+	if warm.Before(from) || to.Sub(warm) < 10*time.Second || to.Sub(from) > time.Minute {
+		t.Errorf("warm phase %s to %s, the warm bench at %s: want from its start to 10 s after its end", m[1], m[2], warmAt)
 	}
 }
 
@@ -2010,57 +2027,114 @@ result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }` + pa
 // aerolvm_nitro_pool_* counters and parked-pool log lines go to
 // evidence/nitro-n1/parked-pool-<worker>.txt, masked; the pool's events,
 // counted from those lines, to parked-pool-counts.txt; and the FAIL line
-// ends with what the lines name. sandboxd's logs may be text or JSON.
+// ends with what the lines name. sandboxd's logs may be text or JSON, and
+// kubectl puts each line's time first (--timestamps). What a create met
+// counts only in the warm phase when the step gives it; what the pool did
+// comes from each worker's whole log, and a worker is gated when its last
+// word on the floor is that it waits. A "shape" skip (a create the pool
+// holds no VM of: the bench makes 31) is counted but never a reason.
 func TestM2EKSNitroParkedBarSaysWhy(t *testing.T) {
 	const acct = "123456789012"
 	bench := ""
 	for i := 1; i <= 20; i++ {
 		bench += fmt.Sprintf("N1 firecracker-nitro-warm-miss %d: %d ms\n", i, 900+i)
 	}
+	const (
+		waits  = `level=INFO msg="firecracker nitro parked pool: waiting for the node's egress floor and node guard before booting any VM" reason="egress floor not in"`
+		fills  = `level=INFO msg="firecracker nitro parked pool: the node's egress floor and node guard are in; filling"`
+		shape  = `level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-c reason=shape image=alpine vcpus=1 memory_mib=768 disk_gb=0`
+		egress = `level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-e reason=egress image=alpine vcpus=1 memory_mib=512 disk_gb=0`
+		none   = `level=INFO msg="firecracker create: parked pool miss: none ready" sandbox_id=sb-n image=alpine vcpus=1 memory_mib=512 disk_gb=0`
+	)
+	// at gives n log lines, as kubectl logs --timestamps prints them, from
+	// the given second on.
+	at := func(hhmmss string, n int, line string) string {
+		s := ""
+		for i := 0; i < n; i++ {
+			s += fmt.Sprintf("2026-12-07T%s.%09dZ %s\n", hhmmss, i+1, line)
+		}
+		return s
+	}
 	for _, tc := range []struct {
-		name   string
-		logs   map[string]string // <pod>-<container> -> its log
-		why    string
-		counts []string
+		name     string
+		window   string // the bar's <from> <to>, or ""
+		logs     map[string]string
+		why      string
+		counts   []string
+		unwanted string // never in the FAIL line
 	}{
-		{"gated, skipped and none ready", map[string]string{
-			"w1-agent": `time=2026-12-07T10:00:00Z level=INFO msg="firecracker nitro parked pool: waiting for the node's egress floor and node guard before booting any VM" reason="egress floor not in"
-time=2026-12-07T10:00:01Z level=INFO msg="an unrelated line" account=` + acct + `
-time=2026-12-07T10:00:02Z level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-1 reason=egress image=` + acct + `.dkr.ecr.us-east-1.amazonaws.com/alpine vcpus=1 memory_mib=512 disk_gb=0
-time=2026-12-07T10:00:03Z level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-2 reason=egress image=alpine vcpus=1 memory_mib=512 disk_gb=0`,
-			"w2-agent": `{"time":"2026-12-07T10:00:04Z","level":"INFO","msg":"firecracker create: parked pool skipped","sandbox_id":"sb-3","reason":"egress","image":"alpine"}
-{"time":"2026-12-07T10:00:05Z","level":"INFO","msg":"firecracker create: parked pool miss: none ready","sandbox_id":"sb-4","image":"alpine"}`,
-		}, "gated: waiting for the egress floor and node guard; skipped: egress x3; none ready: 1",
-			[]string{"skipped by reason: egress x3", "misses (none ready): 1", "waiting for the egress floor and node guard: 1", "filling (floor and guard in): 0"}},
-		{"filling, then claims and boots failed", map[string]string{
-			"w1-agent": `level=INFO msg="firecracker nitro parked pool: waiting for the node's egress floor and node guard before booting any VM"
-level=INFO msg="firecracker nitro parked pool: the node's egress floor and node guard are in; filling"
-level=WARN msg="firecracker nitro parked pool: a parked boot failed" image=alpine vcpus=1
-level=INFO msg="firecracker nitro parked pool: refill stopped at the node's Nitro limits" image=alpine`,
-			"w2-runtime": `level=WARN msg="firecracker create: parked VM claim failed; its VM is ended and the create boots cold" sandbox_id=sb-9 vm=nitropark-aa`,
+		{"gated, skipped and none ready", "", map[string]string{
+			"w1-agent": at("10:00:00", 1, waits) + at("10:00:01", 1, `level=INFO msg="an unrelated line" account=`+acct) +
+				at("10:00:02", 1, `level=INFO msg="firecracker create: parked pool skipped" sandbox_id=sb-1 reason=egress image=`+acct+`.dkr.ecr.us-east-1.amazonaws.com/alpine vcpus=1 memory_mib=512 disk_gb=0`) +
+				at("10:00:03", 1, egress),
+			"w2-agent": `2026-12-07T10:00:04.1Z {"time":"2026-12-07T10:00:04Z","level":"INFO","msg":"firecracker create: parked pool skipped","sandbox_id":"sb-3","reason":"egress","image":"alpine"}
+2026-12-07T10:00:05.1Z {"time":"2026-12-07T10:00:05Z","level":"INFO","msg":"firecracker create: parked pool miss: none ready","sandbox_id":"sb-4","image":"alpine"}` + "\n",
+		}, "gated: waiting for the egress floor and node guard (w1); skipped: egress x3; none ready: 1",
+			[]string{"the whole log (no warm phase given):", "skipped by reason: egress x3", "misses (none ready): 1", "waiting for the egress floor and node guard: 1",
+				"filling (floor and guard in): 0", "still waiting at the end: w1"}, ""},
+		{"filling, then claims and boots failed", "", map[string]string{
+			"w1-agent": at("09:00:00", 1, waits) + at("09:00:05", 1, fills) +
+				at("09:00:06", 1, `level=WARN msg="firecracker nitro parked pool: a parked boot failed" image=alpine vcpus=1`) +
+				at("09:00:07", 1, `level=INFO msg="firecracker nitro parked pool: refill stopped at the node's Nitro limits" image=alpine`),
+			"w2-runtime": at("10:00:00", 1, `level=WARN msg="firecracker create: parked VM claim failed; its VM is ended and the create boots cold" sandbox_id=sb-9 vm=nitropark-aa`),
 		}, "claims failed: 1; boots failed: 1; refill stopped at the Nitro limits",
-			[]string{"claims failed: 1", "boots failed: 1", "filling (floor and guard in): 1", "refill stopped at the Nitro limits: 1"}},
+			[]string{"claims failed: 1", "boots failed: 1", "filling (floor and guard in): 1", "still waiting at the end: none", "refill stopped at the Nitro limits: 1"}, "gated"},
+		// The bench's cold, burst and exec creates are not the pool's
+		// shape: 31 "shape" skips, which must not hide the one miss.
+		{"shape skips are no reason", "", map[string]string{
+			"w1-agent": at("10:00:00", 31, shape) + at("10:01:00", 1, none),
+		}, "none ready: 1",
+			[]string{"skipped by reason: shape x31", "misses (none ready): 1"}, "shape"},
+		// The warm phase only, 10:00:00 to 10:02:10: the misses, skips and
+		// failed claims of the checks and creates before it and after it do
+		// not count; the wait for the floor, said once before it, and a
+		// boot that failed before it still do.
+		{"the warm phase only", "2026-12-07T10:00:00 2026-12-07T10:02:10", map[string]string{
+			"w1-agent": at("09:58:00", 1, `level=WARN msg="firecracker nitro parked pool: a parked boot failed" image=alpine vcpus=1`) +
+				at("09:59:00", 1, waits) + at("09:59:30", 3, none) + at("09:59:40", 20, shape) +
+				at("09:59:50", 1, `level=WARN msg="firecracker create: parked VM claim failed; its VM is ended and the create boots cold" sandbox_id=sb-v vm=nitropark-bb`) +
+				at("10:00:30", 1, none) + at("10:01:00", 1, egress) + at("10:02:05", 1, shape) +
+				at("10:02:30", 10, shape) + at("10:03:00", 2, none),
+		}, "gated: waiting for the egress floor and node guard (w1); skipped: egress x1; boots failed: 1; none ready: 1",
+			[]string{"the warm phase, 2026-12-07T10:00:00 to 2026-12-07T10:02:10 (UTC):", "misses (none ready): 1", "skipped by reason: egress x1, shape x1",
+				"claims failed: 0", "each worker's whole log:", "boots failed: 1", "still waiting at the end: w1"}, "shape"},
+		// A worker's last word on the floor, in time order across its two
+		// containers: w1 filled (its runtime log has the earlier wait), w2
+		// still waits.
+		{"the last word on the floor, per worker", "", map[string]string{
+			"w1-agent":   at("09:00:05", 1, fills),
+			"w1-runtime": at("09:00:01", 1, waits),
+			"w2-agent":   at("09:00:02", 1, waits) + at("10:00:00", 1, none),
+		}, "gated: waiting for the egress floor and node guard (w2); none ready: 1",
+			[]string{"waiting for the egress floor and node guard: 2", "filling (floor and guard in): 1", "still waiting at the end: w2"}, "(w1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, logs := t.TempDir(), t.TempDir()
 			mustWrite(t, filepath.Join(dir, "bench.log"), bench)
 			mustWrite(t, filepath.Join(dir, "bench-stats.txt"), "firecracker-nitro-warm-miss: n=20 failed=0 p50=910 p90=1 p99=1\n")
 			for f, l := range tc.logs {
-				mustWrite(t, filepath.Join(logs, f+".txt"), l+"\n")
+				mustWrite(t, filepath.Join(logs, f+".txt"), l)
 			}
 			pre := shellFunc(t, "m1/m1-lib.sh", "masked") + `ev() { masked > "$1"; }
 result() { echo "RESULT $*"; }
 L=` + shellQuote(logs) + `; workers=w
 worker_pods() { echo w1 w2; }
-kr() { [[ "$1 $2 $3 $5" == "-n w logs -c" ]] && cat "$L/$4-$6.txt" 2>/dev/null; return 0; }
+kr() { echo "$*" >> "$L/kr.log"; [[ "$1 $2 $3 $5" == "-n w logs -c" ]] && cat "$L/$4-$6.txt" 2>/dev/null; return 0; }
 nitro_pool_counters() { echo "aerolvm_nitro_pool_skips_total{key=\"egress\"} 2"; }`
-			out, code := m2eFuncs(t, pre, []string{"stage_p50", "nitro_parked_bar", "parked_pool_evidence"}, "nitro_parked_bar "+shellQuote(dir)+" 20")
+			out, code := m2eFuncs(t, pre, []string{"stage_p50", "nitro_parked_bar", "parked_pool_evidence"}, "nitro_parked_bar "+shellQuote(dir)+" 20 "+tc.window)
 			want := "RESULT FAIL nitro-n1-parked no warm create came from the parked pool: 0 of 20 warm creates from the parked pool (want at least 18); hit p50 none ms, miss p50 910 ms; on the hits, fc_parked p50 none ms, fc_egress p50 none ms; why: " + tc.why + "\n"
 			if code != 0 || !strings.Contains(out, want) {
 				t.Errorf("exit %d:\n%s\nwant %q", code, out, want)
 			}
+			if tc.unwanted != "" && strings.Contains(out, "why: ") && strings.Contains(out[strings.Index(out, "why: "):], tc.unwanted) {
+				t.Errorf("the why names %q:\n%s", tc.unwanted, out)
+			}
+			calls, _ := os.ReadFile(filepath.Join(logs, "kr.log"))
+			if n := strings.Count(string(calls), " logs "); n != 4 || strings.Count(string(calls), " --timestamps") != n {
+				t.Errorf("%d log reads, want 4, each with --timestamps:\n%s", n, calls)
+			}
 			w1, _ := os.ReadFile(filepath.Join(dir, "parked-pool-w1.txt"))
-			for _, w := range []string{"== w1: aerolvm_nitro_pool_* on its /v1/metrics\naerolvm_nitro_pool_skips_total{key=\"egress\"} 2\n== w1: parked-pool log lines", "nitro parked pool: "} {
+			for _, w := range []string{"== w1: aerolvm_nitro_pool_* on its /v1/metrics\naerolvm_nitro_pool_skips_total{key=\"egress\"} 2\n== w1: parked-pool log lines", "parked pool"} {
 				if !strings.Contains(string(w1), w) {
 					t.Errorf("parked-pool-w1.txt lacks %q:\n%s", w, w1)
 				}
@@ -2069,8 +2143,8 @@ nitro_pool_counters() { echo "aerolvm_nitro_pool_skips_total{key=\"egress\"} 2";
 				t.Errorf("parked-pool-w1.txt holds a line that is not the pool's:\n%s", w1)
 			}
 			w2, _ := os.ReadFile(filepath.Join(dir, "parked-pool-w2.txt"))
-			if !strings.Contains(string(w2), "== w2: parked-pool log lines") || !strings.Contains(string(w2), "parked") {
-				t.Errorf("parked-pool-w2.txt lacks w2's lines:\n%s", w2)
+			if !strings.Contains(string(w2), "== w2: parked-pool log lines") {
+				t.Errorf("parked-pool-w2.txt lacks w2's section:\n%s", w2)
 			}
 			counts, _ := os.ReadFile(filepath.Join(dir, "parked-pool-counts.txt"))
 			for _, w := range tc.counts {
@@ -2179,6 +2253,24 @@ curl() { echo "$*" >> "$sd/curl.log"; case "$*" in ` + curl + ` esac; }`
 			}
 		})
 	}
+	// The watchdog's own time outlasts the longest wait for an answer (15
+	// tries of curl -m 2 and a 1 s pause) and the read (curl -m 20), so it
+	// never cuts a late read short (review of #1670).
+	t.Run("the watchdog outlasts the wait and the read", func(t *testing.T) {
+		fn := shellFunc(t, "m2-eks/m2-eks.sh", "nitro_pool_counters")
+		for _, w := range []string{"  for _ in $(seq 1 15); do\n", `    curl -s -o /dev/null -m 2 "http://127.0.0.1:$port/health" && { up=1; break; }` + "\n    sleep 1\n", "curl -sS -m 20 "} {
+			if !strings.Contains(fn, w) {
+				t.Fatalf("nitro_pool_counters lacks %q; this test's sum is out of date:\n%s", w, fn)
+			}
+		}
+		m := regexp.MustCompile(`"\$\{forward_secs:-([0-9]+)\}"`).FindStringSubmatch(fn)
+		if m == nil {
+			t.Fatalf("no watchdog time in nitro_pool_counters:\n%s", fn)
+		}
+		if secs, _ := strconv.Atoi(m[1]); secs < 15*(2+1)+20 {
+			t.Errorf("the watchdog ends the forward after %d s, before the wait and the read can end (%d s)", secs, 15*(2+1)+20)
+		}
+	})
 	// The reader killed while it waits for an answer: the watchdog (here
 	// after 1 s, forward_secs) ends the forward it left.
 	t.Run("the reader stopped", func(t *testing.T) {
