@@ -72,6 +72,12 @@ func validateNitroParkedPool(c Config) error {
 		return fmt.Errorf("SB_FIRECRACKER_NITRO_PARKED_POOL cannot work with SB_FIRECRACKER_NITRO_MODE=%s: a confidential VM measures its sandbox as it boots, and a parked VM has none yet",
 			FirecrackerNitroModeConfidential)
 	}
+	// A parked VM's address is held shut on the guest firewall from before
+	// it starts until a create takes it; with the firewall off nothing
+	// could hold it (internal/runtime/firecracker nitro_park.go).
+	if !c.EnableNetworkRules {
+		return fmt.Errorf("SB_FIRECRACKER_NITRO_PARKED_POOL needs SB_ENABLE_NETWORK_RULES=true: a parked VM's address is held shut on the guest firewall until a create takes it")
+	}
 	if c.FirecrackerNitroParkedPoolRefillInterval <= 0 {
 		return fmt.Errorf("SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL must be > 0")
 	}

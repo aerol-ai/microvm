@@ -22,14 +22,16 @@ import (
 // sets and the policy rules would (blocked, released, the lists), so a test
 // compares where a claim leaves an address with where a cold create leaves
 // one. It fails the first failApply policy installs, every lift with
-// failLift, every block with failBlock and every policy clear with
-// clearErr, and calls seen first on each block, lift, clear and install, so
-// a test reads what the claim had done by then.
+// failLift, every block with failBlock, every forget of a block with
+// forgetErr (the block stays) and every policy clear with clearErr, and
+// calls seen first on each block, lift, clear and install, so a test reads
+// what the claim had done by then.
 type parkRules struct {
 	fakeNetRules
 	failApply int
 	failLift  error
 	failBlock error
+	forgetErr error
 	clearErr  error
 	seen      func(op, ip string)
 	state     map[string]*ipRules
@@ -95,6 +97,9 @@ func (r *parkRules) ClearBlockAllEgress(ip string) error {
 	_ = r.rec("clear-egress", ip)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.forgetErr != nil {
+		return r.forgetErr
+	}
 	st := r.at(ip)
 	st.blocked, st.released = false, false
 	return nil
@@ -378,7 +383,7 @@ func TestNitroParkedClaimEgressFailures(t *testing.T) {
 			}
 			req := parkedShape(map[string]string{"SECRET": "s3"})
 			req.NetworkAllowOut, req.NetworkDenyOut = k8sResolverAllow, k8sPrivateDeny
-			hits, fails := counter(metricNitroParkHits), counter(metricNitroParkClaimFails)
+			hits, fails, stuck := counter(metricNitroParkHits), counter(metricNitroParkClaimFails), counter(metricNitroParkStuck)
 
 			state, err := pf.create(t, context.Background(), id, req)
 
@@ -406,11 +411,21 @@ func TestNitroParkedClaimEgressFailures(t *testing.T) {
 				if got := pf.rules.effective(parkedIP); got != "open" {
 					t.Fatalf("the parked IP still holds %q", got)
 				}
-			} else if !strings.Contains(logs.String(), "egress rules not cleared") {
-				t.Fatalf("a failed clear was not logged: %s", logs.String())
+				if len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 {
+					t.Fatal("the failed VM's slot was not given back")
+				}
+			} else {
+				// An address that will not clear keeps its slot, back under
+				// its parked owner, out of the pool: no create gets it.
+				if !strings.Contains(logs.String(), "could not be cleared") || counter(metricNitroParkStuck)-stuck != 1 {
+					t.Fatalf("a failed clear was not held (stuck +%d): %s", counter(metricNitroParkStuck)-stuck, logs.String())
+				}
+				if owners := pf.tap.ownersWith(nitroParkedTapPrefix); !slices.Equal(owners, []string{nitroParkedTapOwner(vmID)}) {
+					t.Fatalf("the uncleared slot is held by %v, want its parked owner", owners)
+				}
 			}
-			if len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 || len(p.readyIDs()) != 0 {
-				t.Fatal("the failed VM's slot or the VM itself went back to the pool")
+			if len(p.readyIDs()) != 0 {
+				t.Fatal("the failed VM went back to the pool")
 			}
 			if _, ok := pf.d.budget.holding(vmID); ok {
 				t.Fatal("the failed VM's share was kept")
@@ -657,15 +672,17 @@ func TestSweepNitroParkedClearsTheParkBlock(t *testing.T) {
 	if got := pf.rules.effective(s.GuestIP); got != "open" || len(pf.rules.callsWith("clear-egress "+s.GuestIP)) != 1 {
 		t.Fatalf("the leftover address holds %q", got)
 	}
-	// A clear that fails is logged and the sweep goes on.
+	// A slot whose address will not clear is not freed: it is held, out of
+	// the pool, and logged (TestNitroParkedFailedForgetKeepsTheSlot).
 	var logs bytes.Buffer
 	pf.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	if _, err := pf.tap.Allocate(context.Background(), nitroParkedTapOwner(id), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	pf.rules.clearErr = errors.New("nft: gone (fake)")
-	if n := pf.d.SweepNitroParked(context.Background()); n != 1 || !strings.Contains(logs.String(), "leftover park block not cleared") {
-		t.Fatalf("swept %d; logs %s", n, logs.String())
+	if n := pf.d.SweepNitroParked(context.Background()); n != 0 || !strings.Contains(logs.String(), "could not be cleared") ||
+		len(pf.tap.ownersWith(nitroParkedTapOwner(id))) != 1 {
+		t.Fatalf("swept %d; owners %v; logs %s", n, pf.tap.ownersWith(nitroParkedTapPrefix), logs.String())
 	}
 }
 
@@ -705,7 +722,8 @@ func TestNitroParkedBootFailsWithoutTheBlock(t *testing.T) {
 	if len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 || held != 0 || len(pf.rules.callsWith("clear-egress ")) != 1 {
 		t.Fatalf("slots %v, shares %d, clears %v", pf.tap.ownersWith(nitroParkedTapPrefix), held, pf.rules.callsWith("clear-egress "))
 	}
-	// A clear that fails in that unwind is logged; the slot still goes back.
+	// A clear that fails in that unwind keeps the slot out of the pool,
+	// held, and gives the share back.
 	var logs bytes.Buffer
 	pf.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	pf.rules.clearErr = errors.New("nft: gone (fake)")
@@ -713,8 +731,11 @@ func TestNitroParkedBootFailsWithoutTheBlock(t *testing.T) {
 	p.retryAt = map[nitroParkKey]time.Time{}
 	p.mu.Unlock()
 	p.refill(context.Background())
-	if !strings.Contains(logs.String(), "park block not cleared after a failed boot") || len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 0 {
-		t.Fatalf("slots %v; logs %s", pf.tap.ownersWith(nitroParkedTapPrefix), logs.String())
+	pf.d.budget.mu.Lock()
+	held = len(pf.d.budget.held)
+	pf.d.budget.mu.Unlock()
+	if !strings.Contains(logs.String(), "could not be cleared") || len(pf.tap.ownersWith(nitroParkedTapPrefix)) != 1 || held != 0 {
+		t.Fatalf("slots %v, shares %d; logs %s", pf.tap.ownersWith(nitroParkedTapPrefix), held, logs.String())
 	}
 }
 

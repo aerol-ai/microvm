@@ -18,6 +18,7 @@ import (
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 )
 
 // A running VM outlives the sandboxd that started it, as a Docker container
@@ -511,7 +512,8 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 		// A parked VM (nitro_park.go) never has a record and is never
 		// kept, whatever the store says: it is killed as a stray below,
 		// and SweepNitroParked frees its TAP slot and run dir.
-		if rec, ok := d.discoverVM(ctx, pid, boot); ok && !recorded[rec.SandboxID] && !isNitroParkedID(rec.SandboxID) {
+		rec, found := d.discoverVM(ctx, pid, boot)
+		if found && !recorded[rec.SandboxID] && !isNitroParkedID(rec.SandboxID) {
 			recorded[rec.SandboxID] = true
 			if d.adoptVM(ctx, rec, keep) {
 				adopted[pid] = true
@@ -533,6 +535,11 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 		}
 		if err := kill(pid); err != nil {
 			d.logger.Warn("firecracker adopt: leftover VM not killed", "pid", pid, "error", err)
+			if found && isNitroParkedID(rec.SandboxID) {
+				// SweepNitroParked keeps its TAP slot, blocked, and the
+				// parked pool tries the kill again, on this very process.
+				d.noteParkedAlive(rec.SandboxID, d.leftoverParkedKill(rec))
+			}
 			continue
 		}
 		d.logger.Info("firecracker adopt: killed a VM no sandbox owns", "pid", pid)
@@ -541,6 +548,52 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 	// into its own group already).
 	sweepVMMGroups()
 	return len(adopted)
+}
+
+// leftoverParkedKill is the parked pool's later try to end a parked VM an
+// earlier sandboxd left and AdoptRunningVMs could not kill (retryHeld).
+// The tries run long after the cgroup was listed, so each first finds that
+// very process again by the pid and start time discoverVM read: a VM that
+// exited counts as ended, and so does a pid that now names another
+// process (a sandbox's VM may have taken it over), which is never
+// signalled. In split mode the helper answers by the VM's jail, which is
+// the parked VM's own. A kill that does not end the VM within
+// nitroLeftoverKillWait is an error, and the pool tries again.
+func (d *Driver) leftoverParkedKill(rec vmmRecord) func() error {
+	return func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), nitroLeftoverKillWait)
+		defer cancel()
+		var proc liveProcess
+		var err error
+		if d.split != nil {
+			proc, err = d.splitOpenProcess(ctx, d.splitRecordJail(rec), rec.PID, rec.StartTicks)
+		} else {
+			proc, err = openProcess(rec.PID, rec.StartTicks)
+		}
+		if processEnded(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer proc.Close()
+		if err := proc.Signal(syscall.SIGKILL); err != nil && !processEnded(err) {
+			return err
+		}
+		select {
+		case <-proc.Done():
+			return nil
+		case <-ctx.Done():
+			return fmt.Errorf("parked VM %s (pid %d) still runs after SIGKILL", rec.SandboxID, rec.PID)
+		}
+	}
+}
+
+// processEnded reports whether err says a process exited, or that its pid
+// now names another one: the host's pidfd (no such process, or another
+// start time) or the root helper's list (hostproc.ErrGone).
+func processEnded(err error) bool {
+	return errors.Is(err, errProcessGone) || errors.Is(err, hostproc.ErrGone) || errors.Is(err, syscall.ESRCH)
 }
 
 // adoptVM registers the VM rec describes if its sandbox should run, and

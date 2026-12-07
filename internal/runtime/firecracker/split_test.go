@@ -31,7 +31,10 @@ type fakeSplit struct {
 	mkfsErr  error
 	shareErr error
 	outErr   error
-	procs    map[string]*fakeSplitProc
+	// openErr fails OpenFirecracker: hostproc.ErrGone for a VM that
+	// exited.
+	openErr error
+	procs   map[string]*fakeSplitProc
 }
 
 func newFakeSplit(t *testing.T) *fakeSplit {
@@ -113,6 +116,9 @@ func (f *fakeSplit) SpawnFirecracker(_ context.Context, id string) (SplitProcess
 
 func (f *fakeSplit) OpenFirecracker(_ context.Context, id string, pid int, _ uint64) (SplitProcess, error) {
 	f.note("open " + id)
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
 	return &fakeSplitProc{pid: pid, done: make(chan struct{})}, nil
 }
 
