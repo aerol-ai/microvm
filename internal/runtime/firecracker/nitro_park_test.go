@@ -404,8 +404,9 @@ func counter(v *expvar.Int) int64 { return v.Value() }
 
 // Which creates a parked VM may serve: the same image (in any spelling the
 // cold path pulls the same way) and shape, and nothing the cold path does
-// before or during the boot (a credential, a snapshot, an overlay, an
-// egress policy).
+// before or during the boot (a credential, a snapshot, an overlay, a
+// block-all or hostname egress policy). An address egress policy is served:
+// the claim installs it.
 func TestNitroParkKeyFor(t *testing.T) {
 	base := models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1.5, MemoryMB: 512, DiskGB: 2}
 	want := nitroParkKey{image: "docker://alpine:3.20", vcpus: 2, memMiB: 512, diskGB: 2}
@@ -424,8 +425,9 @@ func TestNitroParkKeyFor(t *testing.T) {
 		{"snapshot image", func(r *models.CreateSandboxRequest) { r.Image = "aerolvm-snapshot/abc:latest" }, false},
 		{"overlay", func(r *models.CreateSandboxRequest) { r.OverlaySizeGB = 1 }, false},
 		{"block all", func(r *models.CreateSandboxRequest) { r.NetworkBlockAll = true }, false},
-		{"allow list", func(r *models.CreateSandboxRequest) { r.NetworkAllowOut = []string{"1.1.1.1/32"} }, false},
-		{"deny list", func(r *models.CreateSandboxRequest) { r.NetworkDenyOut = []string{"10.0.0.0/8"} }, false},
+		{"address allow list", func(r *models.CreateSandboxRequest) { r.NetworkAllowOut = []string{"1.1.1.1/32"} }, true},
+		{"address deny list", func(r *models.CreateSandboxRequest) { r.NetworkDenyOut = []string{"10.0.0.0/8"} }, true},
+		{"hostname allow list", func(r *models.CreateSandboxRequest) { r.NetworkAllowOut = []string{"example.com"} }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := base

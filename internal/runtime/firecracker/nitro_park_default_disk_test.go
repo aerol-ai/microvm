@@ -72,26 +72,28 @@ func TestNitroParkedClaimOfTheLiveCheck(t *testing.T) {
 }
 
 // A create a parked VM cannot serve says why, in the log and in
-// aerolvm_nitro_pool_skips_total: the shape the pool does not park, and
-// the private-range egress default a Kubernetes worker gives every create
-// (worker.blockPrivateByDefault).
+// aerolvm_nitro_pool_skips_total: the shape the pool does not park, an
+// overlay, block-all (every hostname policy reaches the driver so) and
+// lists that are not an address policy. The private-range default a
+// Kubernetes worker gives every create is served (nitro_park_egress_test.go).
 func TestNitroParkedSkipsSayWhy(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
 		req          models.CreateSandboxRequest
 	}{
 		{"another disk", "shape", models.CreateSandboxRequest{Image: parkImage, CPU: 1, MemoryMB: 512, DiskGB: 4}},
-		{"private-range default", "egress", models.CreateSandboxRequest{Image: parkImage, CPU: 1, MemoryMB: 512,
-			NetworkDenyOut: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}}},
+		{"block all", "egress_block_all", models.CreateSandboxRequest{Image: parkImage, CPU: 1, MemoryMB: 512, NetworkBlockAll: true}},
+		{"a hostname in the list", "egress_not_cidr", models.CreateSandboxRequest{Image: parkImage, CPU: 1, MemoryMB: 512,
+			NetworkAllowOut: []string{"pypi.org"}}},
 		{"overlay", "overlay", models.CreateSandboxRequest{Image: parkImage, CPU: 1, MemoryMB: 512, OverlaySizeGB: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pf := newParkFixture(t, 4)
 			pf.park(t, entry(1))
 			before := parkSkips(tc.reason)
-			// The fixture has no host firewall, so the egress case's cold
+			// The fixture has no host firewall, so an egress case's cold
 			// boot then fails; the skip comes first either way.
-			if _, err := pf.create(t, context.Background(), "sb-skip", tc.req); err != nil && tc.reason != "egress" {
+			if _, err := pf.create(t, context.Background(), "sb-skip", tc.req); err != nil && !strings.HasPrefix(tc.reason, "egress") {
 				t.Fatalf("Create: %v", err)
 			}
 			if got := parkSkips(tc.reason) - before; got != 1 {
@@ -130,7 +132,20 @@ func TestNitroParkKeyOrReason(t *testing.T) {
 		}},
 		{"snapshot image", "snapshot_image", func(r *models.CreateSandboxRequest) { r.Image = "aerolvm-snapshot/abc:latest" }},
 		{"overlay", "overlay", func(r *models.CreateSandboxRequest) { r.OverlaySizeGB = 1 }},
-		{"egress", "egress", func(r *models.CreateSandboxRequest) { r.NetworkBlockAll = true }},
+		{"block all", "egress_block_all", func(r *models.CreateSandboxRequest) { r.NetworkBlockAll = true }},
+		{"block all with lists", "egress_block_all", func(r *models.CreateSandboxRequest) {
+			r.NetworkBlockAll, r.NetworkDenyOut = true, []string{"10.0.0.0/8"}
+		}},
+		{"the private-range default", "", func(r *models.CreateSandboxRequest) {
+			r.NetworkDenyOut = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}
+			r.NetworkAllowOut = []string{"10.100.0.10/32"}
+		}},
+		{"an address allow list", "", func(r *models.CreateSandboxRequest) {
+			r.NetworkAllowOut, r.NetworkDenyOut = []string{"1.1.1.0/24"}, []string{"0.0.0.0/0"}
+		}},
+		{"a hostname", "egress_not_cidr", func(r *models.CreateSandboxRequest) { r.NetworkAllowOut = []string{"pypi.org"} }},
+		{"a wildcard", "egress_not_cidr", func(r *models.CreateSandboxRequest) { r.NetworkAllowOut = []string{"*.example.com"} }},
+		{"an entry that does not parse", "egress_not_cidr", func(r *models.CreateSandboxRequest) { r.NetworkDenyOut = []string{"bad entry"} }},
 	} {
 		req := base
 		tc.edit(&req)
