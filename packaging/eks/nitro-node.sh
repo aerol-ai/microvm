@@ -1,7 +1,7 @@
 #!/bin/bash
 # nitro-node.sh: the first-boot setup of an AerolVM worker machine that runs
 # Firecracker VMs on AWS Nitro (worker.firecracker.backend: nitro,
-# plans/security-gaps-m1-m4.md §4.3). It is the user data of the one-click
+# plans/security-gaps-m1-m4.md section 4.3). It is the user data of the one-click
 # EKS stack's Nitro machines (aerolvm-eks.yaml holds a copy, and
 # integration-tests/safety keeps the two the same) and of the live
 # harness's Nitro node group (integration-tests/k8s/terraform/nitro.tf). It
@@ -27,6 +27,12 @@
 # The worker's preflight (sandboxd preflight --pod --nitro) then stops the
 # worker and says what is missing and how to fix it. The script reboots at
 # most once, and does nothing on a machine that is already set up.
+#
+# Keep this file ASCII. It goes in a MIME part, and cloud-init turns a part
+# into text and back before it writes it out to run: a byte outside ASCII
+# becomes one it cannot write, so the part is dropped and never runs (live
+# run m2e-1207a: a section sign in a comment did that, and the machine
+# joined with no pool and no reboot). integration-tests/safety checks it.
 #
 # The stack or Terraform writes the pool size in place of the marker below.
 set -u
@@ -59,6 +65,8 @@ pool_mib() {
   done
   echo "$total"
 }
+
+log "started on kernel $(uname -r), pool $pool"
 
 # 1. br_netfilter, now and on every boot.
 mkdir -p "$root/etc/modules-load.d"
@@ -107,11 +115,36 @@ if ! kernel_ok "$running"; then
   fi
 fi
 
-# 3. The pool, on every boot entry, so whichever kernel boots has it.
+# 3. The pool, on every boot entry, so whichever kernel boots has it, and
+# read back from the entry that boots next, for the log (the per-boot check
+# below says on the next boot whether it took).
 if ! grubby --update-kernel=ALL --args="$arg"; then
   log "grubby could not add $arg; this machine joins without a Nitro memory pool"
   exit 0
 fi
+next="$(grubby --info=DEFAULT 2>&1)"
+if [[ " $(sed -n 's/^args=//p' <<<"$next" | tr -d '"') " != *" $arg "* ]]; then
+  log "grubby added $arg, but the next boot's entry does not show it (grubby --info=DEFAULT: $(tr '\n' ' ' <<<"$next")); rebooting anyway"
+else
+  log "the next boot's entry has $arg"
+fi
+
+# On every later boot, whether the pool made it onto the kernel line: a
+# cloud-init per-boot script, since this one runs only on the first.
+check="$root/var/lib/cloud/scripts/per-boot/aerolvm-nitro-check.sh"
+mkdir -p "${check%/*}"
+cat >"$check" <<CHECK
+#!/bin/bash
+# Written by nitro-node.sh: is the Nitro memory pool on this boot's kernel line?
+if [[ " \$(cat /proc/cmdline) " == *" $arg "* ]]; then
+  m="kernel \$(uname -r) booted with $arg"
+else
+  m="kernel \$(uname -r) booted WITHOUT $arg: no Nitro memory pool (cmdline: \$(cat /proc/cmdline))"
+fi
+echo "aerolvm-nitro: boot check: \$m"
+echo "aerolvm-nitro: boot check: \$m" >/dev/console 2>/dev/null || true
+CHECK
+chmod 755 "$check"
 
 # 4. One reboot. cloud-init waits here, so the kubelet cannot start first.
 mkdir -p "${marker%/*}" && : >"$marker"

@@ -1,4 +1,4 @@
-# M2 (b), Firecracker on AWS Nitro (plans/security-gaps-m1-m4.md §4.3): an
+# M2 (b), Firecracker on AWS Nitro (plans/security-gaps-m1-m4.md section 4.3): an
 # opt-in managed node group whose machines launch with Nitro Enclaves on.
 # Off by default (nitro_count = 0): then nothing here is made and the
 # cluster is what it was. cluster.sh up --nitro <count> turns it on.

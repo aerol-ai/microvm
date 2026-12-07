@@ -22,8 +22,14 @@ var nitroNodeStubs = map[string]string{
 	"dnf": `echo "dnf $*" >>"$STUB_LOG"
 [ -z "${FAKE_DNF_FAIL:-}" ] || exit 1
 : >"$AEROLVM_NITRO_ROOT/boot/vmlinuz-$FAKE_NEW_KERNEL"`,
+	// grubby keeps the entries' added arguments in a file, and shows them
+	// back with --info (unless FAKE_GRUBBY_NOOP: it says yes and does nothing).
 	"grubby": `echo "grubby $*" >>"$STUB_LOG"
-[ -z "${FAKE_GRUBBY_FAIL:-}" ] || exit 1`,
+[ -z "${FAKE_GRUBBY_FAIL:-}" ] || exit 1
+case "$1" in
+  --update-kernel=ALL) [ -n "${FAKE_GRUBBY_NOOP:-}" ] || echo "${2#--args=}" >>"$AEROLVM_NITRO_ROOT/grubby-args" ;;
+  --info=DEFAULT) printf 'index=0\nkernel="/boot/vmlinuz"\nargs="ro console=ttyS0 %s"\n' "$(tr '\n' ' ' <"$AEROLVM_NITRO_ROOT/grubby-args" 2>/dev/null)" ;;
+esac`,
 	"systemctl": `echo "systemctl $*" >>"$STUB_LOG"
 [ -z "${FAKE_REBOOT_FAIL:-}" ] || exit 1`,
 	"sleep": `echo "sleep $*" >>"$STUB_LOG"`,
@@ -52,20 +58,21 @@ const (
 func TestNitroNodeScript(t *testing.T) {
 	reboot := []string{"systemctl reboot", "sleep 600"}
 	setPool := "grubby --update-kernel=ALL " + poolArg
+	readBack := "grubby --info=DEFAULT" // the entry that boots next, read back
 	for _, tc := range []nitroNodeCase{
 		{name: "first boot on the EKS 1.36 image: pool, then one reboot", kernel: eks136Kernel,
-			calls: append([]string{"modprobe br_netfilter", setPool}, reboot...),
+			calls: append([]string{"modprobe br_netfilter", setPool, readBack}, reboot...),
 			say:   "rebooting once to reserve the Nitro memory pool (6G@0)"},
 		{name: "after the reboot: nothing to do", kernel: eks136Kernel, cmdline: firstCmdline + " nitro_enclaves.mempool=6G@0", rebooted: true,
 			calls: []string{"modprobe br_netfilter"}, say: "ready: kernel " + eks136Kernel + ", Nitro memory pool 6G@0"},
 		{name: "an older image: kernel6.18, made the default, then the pool", kernel: oldKernel,
 			env: map[string]string{"FAKE_NEW_KERNEL": "6.18.62-127.179.amzn2023.x86_64"},
 			calls: append([]string{"modprobe br_netfilter", "dnf -y -q install kernel6.18",
-				"grubby --set-default /boot/vmlinuz-6.18.62-127.179.amzn2023.x86_64", setPool}, reboot...),
+				"grubby --set-default /boot/vmlinuz-6.18.62-127.179.amzn2023.x86_64", setPool, readBack}, reboot...),
 			say: "kernel 6.18.62-127.179.amzn2023.x86_64"},
 		{name: "a kernel that is not Amazon Linux's has no Nitro Sandboxes driver", kernel: "6.18.60-mainline",
 			env:   map[string]string{"FAKE_NEW_KERNEL": "6.18.62-127.179.amzn2023.x86_64"},
-			calls: append([]string{"modprobe br_netfilter", "dnf -y -q install kernel6.18", "grubby --set-default /boot/vmlinuz-6.18.62-127.179.amzn2023.x86_64", setPool}, reboot...)},
+			calls: append([]string{"modprobe br_netfilter", "dnf -y -q install kernel6.18", "grubby --set-default /boot/vmlinuz-6.18.62-127.179.amzn2023.x86_64", setPool, readBack}, reboot...)},
 		{name: "dnf cannot install the kernel: joins without Nitro, no reboot", kernel: oldKernel,
 			env:   map[string]string{"FAKE_DNF_FAIL": "1", "FAKE_NEW_KERNEL": "x"},
 			calls: []string{"modprobe br_netfilter", "dnf -y -q install kernel6.18"}, say: "dnf could not install kernel6.18"},
@@ -79,14 +86,22 @@ func TestNitroNodeScript(t *testing.T) {
 		{name: "a pool past three quarters of the machine: no pool, no reboot", kernel: eks136Kernel, pool: "13G@0",
 			calls: []string{"modprobe br_netfilter"}, say: "a 13G@0 pool is more than three quarters"},
 		{name: "a pool in MiB on two NUMA nodes", kernel: eks136Kernel, pool: "2048M@0,2048M@1",
-			calls: append([]string{"modprobe br_netfilter", "grubby --update-kernel=ALL --args=nitro_enclaves.mempool=2048M@0,2048M@1"}, reboot...)},
+			calls: append([]string{"modprobe br_netfilter", "grubby --update-kernel=ALL --args=nitro_enclaves.mempool=2048M@0,2048M@1", readBack}, reboot...)},
 		{name: "grubby fails: no reboot", kernel: eks136Kernel, env: map[string]string{"FAKE_GRUBBY_FAIL": "1"},
 			calls: []string{"modprobe br_netfilter", setPool}, say: "grubby could not add"},
+		{name: "first boot: the pool read back from the next boot's entry", kernel: eks136Kernel,
+			calls: append([]string{"modprobe br_netfilter", setPool, readBack}, reboot...),
+			say:   "the next boot's entry has nitro_enclaves.mempool=6G@0"},
+		// grubby says yes but the entry does not show it: the per-boot check
+		// will tell, so it still reboots, and says why it may not take.
+		{name: "the entry does not show the pool: reboots anyway, and says so", kernel: eks136Kernel, env: map[string]string{"FAKE_GRUBBY_NOOP": "1"},
+			calls: append([]string{"modprobe br_netfilter", setPool, readBack}, reboot...),
+			say:   "grubby added nitro_enclaves.mempool=6G@0, but the next boot's entry does not show it"},
 		{name: "the reboot is refused: no wait", kernel: eks136Kernel, env: map[string]string{"FAKE_REBOOT_FAIL": "1"},
-			calls: []string{"modprobe br_netfilter", setPool, "systemctl reboot"}, say: "systemctl reboot failed"},
+			calls: []string{"modprobe br_netfilter", setPool, readBack, "systemctl reboot"}, say: "systemctl reboot failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log, out := runNitroNode(t, tc)
+			log, out, _ := runNitroNode(t, tc)
 			if got := strings.Join(log, "\n"); got != strings.Join(tc.calls, "\n") {
 				t.Errorf("the script did:\n%s\nwant:\n%s\nits log:\n%s", got, strings.Join(tc.calls, "\n"), out)
 			}
@@ -103,7 +118,7 @@ func TestNitroNodeScript(t *testing.T) {
 // runNitroNode runs the script once on a fresh fake machine and returns the
 // calls it made and what it printed. Every run must load br_netfilter for
 // later boots too, and end with status 0 (cloud-init goes on either way).
-func runNitroNode(t *testing.T, tc nitroNodeCase) ([]string, string) {
+func runNitroNode(t *testing.T, tc nitroNodeCase) ([]string, string, string) {
 	t.Helper()
 	dir := t.TempDir()
 	root, bin := filepath.Join(dir, "root"), filepath.Join(dir, "bin")
@@ -158,6 +173,10 @@ func runNitroNode(t *testing.T, tc nitroNodeCase) ([]string, string) {
 	if err != nil {
 		t.Fatalf("the script ended with %v (cloud-init would mark the boot failed):\n%s", err, out)
 	}
+	// Its first line says it ran: a part cloud-init dropped leaves no such line.
+	if !strings.Contains(string(out), "aerolvm-nitro: started on kernel "+tc.kernel+", pool "+pool) {
+		t.Errorf("no started line:\n%s", out)
+	}
 	if b, _ := os.ReadFile(filepath.Join(root, "etc", "modules-load.d", "br_netfilter.conf")); string(b) != "br_netfilter\n" {
 		t.Errorf("br_netfilter is not loaded on later boots: %q", b)
 	}
@@ -175,7 +194,11 @@ func runNitroNode(t *testing.T, tc nitroNodeCase) ([]string, string) {
 	if _, err := os.Stat(filepath.Join(root, "var", "lib", "aerolvm", "nitro-rebooted")); (err == nil) != (rebooted || tc.rebooted) {
 		t.Errorf("the reboot marker is there: %v; the script rebooted: %v", err == nil, rebooted)
 	}
-	return calls, string(out)
+	// The per-boot check is written exactly when the script reboots.
+	if _, err := os.Stat(filepath.Join(root, "var", "lib", "cloud", "scripts", "per-boot", "aerolvm-nitro-check.sh")); (err == nil) != rebooted {
+		t.Errorf("the per-boot check is there: %v; the script rebooted: %v", err == nil, rebooted)
+	}
+	return calls, string(out), root
 }
 
 // The node script is valid bash, and shellcheck-clean when shellcheck is
@@ -191,5 +214,70 @@ func TestNitroNodeScriptIsValidBash(t *testing.T) {
 	}
 	if out, err := exec.Command("shellcheck", "-s", "bash", path).CombinedOutput(); err != nil {
 		t.Fatalf("shellcheck: %v\n%s", err, out)
+	}
+}
+
+// After the reboot, cloud-init runs the per-boot check the first boot left:
+// it says whether the kernel came up with the pool, on the console and in
+// the journal, so a machine that joined without it shows why.
+func TestNitroNodePerBootCheck(t *testing.T) {
+	_, _, root := runNitroNode(t, nitroNodeCase{name: "first boot", kernel: eks136Kernel})
+	raw, err := os.ReadFile(filepath.Join(root, "var", "lib", "cloud", "scripts", "per-boot", "aerolvm-nitro-check.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := strings.NewReplacer("/proc/cmdline", root+"/proc/cmdline", "/dev/console", root+"/dev/console").Replace(string(raw))
+	path := filepath.Join(t.TempDir(), "check.sh")
+	if err := os.WriteFile(path, []byte(check), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "uname"), []byte("#!/usr/bin/env bash\necho "+eks136Kernel+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for cmdline, want := range map[string]string{
+		firstCmdline + " nitro_enclaves.mempool=6G@0": "aerolvm-nitro: boot check: kernel " + eks136Kernel + " booted with nitro_enclaves.mempool=6G@0",
+		firstCmdline: "aerolvm-nitro: boot check: kernel " + eks136Kernel + " booted WITHOUT nitro_enclaves.mempool=6G@0: no Nitro memory pool (cmdline: " + firstCmdline + ")",
+	} {
+		if err := os.WriteFile(filepath.Join(root, "proc", "cmdline"), []byte(cmdline+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", path)
+		cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != want {
+			t.Errorf("cmdline %q: %v\n%s\nwant %s", cmdline, err, out, want)
+		}
+		if console, _ := os.ReadFile(filepath.Join(root, "dev", "console")); !strings.Contains(string(console), want) {
+			t.Errorf("the check's line did not reach the console: %q", console)
+		}
+	}
+}
+
+// Every node user data the repository ships is ASCII. cloud-init (22.2.2 on
+// the EKS AL2023 image) turns each MIME part into text with surrogate
+// escapes (util.fully_decoded_payload) and writes it out as UTF-8
+// (util.write_file, encode_text): a byte outside ASCII cannot be written,
+// the shell script handler fails, and the part never runs. Live run
+// m2e-1207a: the section sign in nitro-node.sh's comment left the Nitro
+// machine with no memory pool and no reboot, while the KVM machines' ASCII
+// part ran. The stack's own template, the kit's EC2NodeClasses and the
+// harness's Terraform carry or embed these parts.
+func TestNodeUserDataIsASCII(t *testing.T) {
+	for _, f := range [][]string{
+		{"packaging", "eks", "nitro-node.sh"},
+		{"packaging", "eks", "aerolvm-eks.yaml"},
+		{"integration-tests", "k8s", "m2-eks", "nodes-kvm.yaml"},
+		{"integration-tests", "k8s", "m2-eks", "nodes-nitro.yaml"},
+		{"integration-tests", "k8s", "terraform", "nitro.tf"},
+	} {
+		for i, line := range strings.Split(readRepoFile(t, f...), "\n") {
+			for _, r := range line {
+				if r > 0x7e || (r < 0x20 && r != '\t') {
+					t.Errorf("%s:%d has %q, which cloud-init cannot run in a MIME part: %s", filepath.Join(f...), i+1, r, line)
+					break
+				}
+			}
+		}
 	}
 }
