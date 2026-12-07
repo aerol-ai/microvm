@@ -482,14 +482,15 @@ serving_workers() { local p n=0; for p in $(worker_pods); do serving "$p" && n=$
 # drain: the node was shut down and removed after the uncordon, and the
 # new worker came up on a new machine), and then waiting for a worker on
 # it waits the whole limit for nothing.
-# machine_leaving <machine>: its Node is gone (the API says NotFound) or
-# being deleted, or its Karpenter NodeClaim is being deleted. Any other
-# failed read is not known yet: the wait goes on (a passing API error must
-# not end it early).
+# machine_leaving <machine>: its Node is gone (the API server answers
+# "Error from server (NotFound)") or being deleted, or its Karpenter
+# NodeClaim is being deleted. Any other failed read is not known yet, and
+# the wait goes on: a passing API error, or kubectl's own "not found"
+# (a kubeconfig whose context is missing), must not end it early.
 machine_leaving() {
   local ts err="$sd/.machine-leaving.err"
   if ! ts="$(kr get node "$1" -o jsonpath='{.metadata.deletionTimestamp}' 2>"$err")"; then
-    grep -qE 'NotFound|not found' "$err" 2>/dev/null
+    grep -qF '(NotFound)' "$err" 2>/dev/null
     return
   fi
   [[ -n "$ts" ]] && return 0

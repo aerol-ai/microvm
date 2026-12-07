@@ -42,7 +42,11 @@
 # m2e-1207b's KVM machines, ended at kvm-off, answered
 # {"Reservations": []} at down). Those are listed as gone, not left. Any
 # other error (throttling, a timeout, access) counts as left. Each ask by
-# ID has a 10 s connect and a 30 s read timeout.
+# ID has a 10 s connect and a 30 s read timeout, and asks for managed
+# resources too (--include-managed-resources, as the lists do): an empty
+# answer then never means only "hidden", for an Auto Mode machine, volume
+# or interface that still runs (EC2's model documents the flag for all
+# three calls; the CLI this check requires has it).
 #
 # To delete what it finds:
 # integration-tests/k8s/cluster.sh down <name> again, then
@@ -159,11 +163,11 @@ still_there() {
   local id="$1" out rc=0 notfound
   case "$id" in
     i-*) notfound=InvalidInstanceID.NotFound
-      out="$(aws ec2 describe-instances --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --instance-ids "$id" --query 'Reservations[].Instances[].State.Name' --output text 2>&1)" || rc=$? ;;
+      out="$(aws ec2 describe-instances --cli-connect-timeout 10 --cli-read-timeout 30 --include-managed-resources --region "$region" --instance-ids "$id" --query 'Reservations[].Instances[].State.Name' --output text 2>&1)" || rc=$? ;;
     vol-*) notfound=InvalidVolume.NotFound
-      out="$(aws ec2 describe-volumes --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --volume-ids "$id" --query 'Volumes[].State' --output text 2>&1)" || rc=$? ;;
+      out="$(aws ec2 describe-volumes --cli-connect-timeout 10 --cli-read-timeout 30 --include-managed-resources --region "$region" --volume-ids "$id" --query 'Volumes[].State' --output text 2>&1)" || rc=$? ;;
     *) notfound=InvalidNetworkInterfaceID.NotFound
-      out="$(aws ec2 describe-network-interfaces --cli-connect-timeout 10 --cli-read-timeout 30 --region "$region" --network-interface-ids "$id" --query 'NetworkInterfaces[].Status' --output text 2>&1)" || rc=$? ;;
+      out="$(aws ec2 describe-network-interfaces --cli-connect-timeout 10 --cli-read-timeout 30 --include-managed-resources --region "$region" --network-interface-ids "$id" --query 'NetworkInterfaces[].Status' --output text 2>&1)" || rc=$? ;;
   esac
   if [[ "$rc" != 0 ]]; then
     # The error code itself, not any text that holds NotFound.
@@ -194,7 +198,7 @@ check "volumes (Kubernetes cluster tag)" "aws ec2 describe-volumes $r $m --filte
 check "network interfaces (VPC CNI, Auto Mode)" "aws ec2 describe-network-interfaces $r $m --filters Name=tag:cluster.k8s.amazonaws.com/name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text; aws ec2 describe-network-interfaces $r $m --filters Name=tag:eks:eks-cluster-name,Values=$name --query 'NetworkInterfaces[].NetworkInterfaceId' --output text"
 if [[ -n "$ids" ]]; then
   if [[ "$dry" == 1 ]]; then
-    echo "dry-run: recorded IDs (by ID, from $ids): aws ec2 describe-instances $r --instance-ids <id> (left unless terminated); aws ec2 describe-volumes $r --volume-ids <id>, aws ec2 describe-network-interfaces $r --network-interface-ids <id> (left until EC2 no longer knows it: its NotFound code, or an empty answer); each with --cli-connect-timeout 10 --cli-read-timeout 30"
+    echo "dry-run: recorded IDs (by ID, from $ids): aws ec2 describe-instances $r --instance-ids <id> (left unless terminated); aws ec2 describe-volumes $r --volume-ids <id>, aws ec2 describe-network-interfaces $r --network-interface-ids <id> (left until EC2 no longer knows it: its NotFound code, or an empty answer); each with $m --cli-connect-timeout 10 --cli-read-timeout 30"
   else
     found="" gone=""
     for id in $recorded; do

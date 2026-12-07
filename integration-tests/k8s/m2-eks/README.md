@@ -108,7 +108,7 @@ Each runs for both VM runtimes (`kvm-*` and `nitro-*`), except where a row says 
 | `nitro-recreate-refused` | a `failover.policy=recreate` create on Nitro is refused with 400 and the product's reason: a Nitro VM's CPUs are in no cgroup of the node, so its runtime supervisor could not stop it if the node lost the cluster, and a recreated copy could run beside it (`Service.refuseUnfencedRecreate`, on every node that writes the lease file, as Kubernetes workers do). A VM made is a `FAIL`, as is any other answer | must |
 | `*-drain` | the drain can start: a Serving worker to drain (a `FAIL` when there is none). After the uncordon the kit waits (15 minutes at most) for the new worker on that machine, or, if Karpenter removes the empty machine (run m2e-1207b), on another one with the pool back to size | must |
 | `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on; with no counter running, `NOT-PROVEN` and why) | must |
-| `nitro-drain-no-policy` | the same drain on Nitro, with a VM that has no failover policy (Nitro refuses recreate VMs): the product does not move it (decommission tells its owner and stops it at the deadline), so its placement still names the drained worker. Moved elsewhere is a `FAIL`; a placement that cannot be read is `NOT-PROVEN`; its status is written down | must |
+| `nitro-drain-no-policy` | the same drain on Nitro, with a VM that has no failover policy (Nitro refuses recreate VMs): the product does not move it (decommission tells its owner and stops it at the deadline), so its placement still names the drained worker, or, once the operator deletes the node, is orphaned from it (no owner, `orphaned`, `orphaned_owner_node_id` the drained worker). Moved elsewhere is a `FAIL`; a placement that cannot be read is `NOT-PROVEN`; its status is written down | must |
 | `*-egress`, `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing. `*-egress` is the check as a whole: no two Serving workers (`FAIL`), or a control that reached nothing (`NOT-PROVEN`) | must |
 | `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
 | `*-lost-worker` | a worker pod force-deleted with two VMs running leaves nothing of the old pod on its machine: no mount, pod folder, cgroup, process or Firecracker process | should |
@@ -222,8 +222,11 @@ You need: AWS credentials for the test account, the artifact bucket
 (`make itest-artifacts-init`), AWS CLI 2.34.35 or newer, `kubectl`, Helm 3.8
 or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3`, `dig`, `nc`, `curl`, `perl`
 and bash 4 or newer. The confidential phase's KMS helpers need boto3: they all
-run on `AEROL_PYTHON` when it is set, else on `python3`, and the run refuses
-to start, before anything is paid for, when that python has no boto3. The
+run on `AEROL_PYTHON` when it is set, else on `python3`, and a run that makes
+KMS pieces (kms-up) or uses the presigned link (conf-proof) refuses to start,
+before anything is paid for, when that python has no boto3. `down` and
+`teardown` always run: without boto3 they write a loud `FAIL kms-down` and
+exit 6, and the KMS leak check (AWS CLI) still lists what is left. The
 Nitro phases need AerolVM's guest files, checked against the commit's pins
 before anything is paid for:
 

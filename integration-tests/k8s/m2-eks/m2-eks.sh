@@ -774,6 +774,21 @@ step_kms_up() {
   kms_aws up --pcrs "$(kms_pcrs)" --out "$sd/kms/kms.env"
   say "kms-up: the run's issuer bucket, OIDC provider, role, disk key and env key (alias/aerol-itest-*-$name)"
 }
+# down_kms: in down, the KMS pieces kms-up made and kms-down did not remove
+# (a stop part way; kms-made says what was made, whatever the phases).
+# Pieces it cannot remove (no boto3, an AWS error) make down's result a
+# problem (exit 6), never a silent pass; down goes on either way, and the
+# KMS leak check after it reads with the AWS CLI, not python, so it still
+# runs and lists what is left.
+down_kms() {
+  if [[ "$dry" == 1 ]]; then
+    ! has confidential || echo "dry-run: (spb_kms_aws.py down again here if kms-up made pieces and kms-down did not remove them)" >&2
+  elif [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]]; then
+    step_kms_down
+    [[ -f "$sd/kms-done" ]] || down_failed=1
+  fi
+  return 0
+}
 step_kms_down() {
   same_account
   [[ "$dry" == 1 || -f "$sd/kms-made" ]] || return 0
@@ -781,7 +796,7 @@ step_kms_down() {
     [[ "$dry" == 1 ]] || : > "$sd/kms-done"
     say "kms-down: the KMS pieces removed; both keys scheduled for deletion (AWS waits 7 days and charges nothing meanwhile)"
   elif ! "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1; then
-    result FAIL kms-down "spb_kms_aws.py down did NOT run: $KIT_PY has no boto3, so the run's KMS pieces may be LEFT; $(kit_py_fix), then run down again"
+    result FAIL kms-down "spb_kms_aws.py down did NOT run: $KIT_PY has no boto3, so the run's KMS pieces may be LEFT; $(kit_py_fix), then run: AEROL_PYTHON=<a python with boto3> ./m2-eks.sh $name down"
     return 0
   else
     result FAIL kms-down "spb_kms_aws.py down failed; down tries again"
@@ -977,17 +992,7 @@ step_down() {
     k delete namespace "$workers" m2e-bench aerolvm-spa aerolvm-build --ignore-not-found --wait=true --timeout=10m >/dev/null || true
   fi
   record_ids || true
-  # The KMS pieces, if kms-up made some and kms-down did not remove them (a
-  # stop part way). Whatever the phases: kms-made says what was made.
-  if [[ "$dry" == 1 ]]; then
-    ! has confidential || echo "dry-run: (spb_kms_aws.py down again here if kms-up made pieces and kms-down did not remove them)" >&2
-  elif [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]]; then
-    step_kms_down
-    # Pieces kms-down could not remove make down's result a problem (exit
-    # 6), never a silent pass. (The KMS leak check below reads with the
-    # AWS CLI, not python, so it still runs and lists what is left.)
-    [[ -f "$sd/kms-done" ]] || down_failed=1
-  fi
+  down_kms
   # This run's guest files; the source tarball stays (a cache by commit).
   if has nitro || has confidential; then
     x aws s3 rm --only-show-errors --region "$REGION" "s3://$(bucket_name)/k8s-m2e/$name/guest.tgz" || true
@@ -1138,13 +1143,17 @@ stop_check() {
   check_pid=""
 }
 
-# boto3_check: the confidential phase's KMS helpers, and a down that still
-# has KMS pieces to remove, need boto3 in KIT_PY: checked before anything
-# is paid for (run m2e-1207b: kms-up failed after 2.1 h of spend). A dry
-# run makes no AWS call, so it only says what a real run would do.
+# boto3_check: an invocation that will make KMS pieces (kms-up) or use the
+# presigned link (conf-proof's presign_put) needs boto3 in KIT_PY: checked
+# before anything is paid for (run m2e-1207b: kms-up failed after 2.1 h of
+# spend). Never down or teardown: they must always run and tear the
+# cluster down (a missing boto3 there is down_kms's loud FAIL and exit 6),
+# and the teardown on exit runs this script again with teardown. Not an
+# estimate either (no AWS call). A dry run makes no AWS call, so it only
+# says what a real run would do.
 kit_py_fix() { echo "install it for that python ($KIT_PY -m pip install boto3), or set AEROL_PYTHON to a python that has it"; }
 boto3_check() {
-  has confidential || [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]] || return 0
+  [[ " ${steps[*]} " == *" kms-up "* || " ${steps[*]} " == *" conf-proof "* ]] || return 0
   "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1 && return 0
   if [[ "$dry" == 1 ]]; then echo "dry-run: ($KIT_PY has no boto3: a real run would refuse here; $(kit_py_fix))" >&2; return 0; fi
   bad "the confidential phase's KMS helpers run on $KIT_PY, which has no boto3: $(kit_py_fix). Nothing was started"

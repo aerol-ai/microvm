@@ -796,7 +796,7 @@ kms_aws() { [ -f "$sd/kms-made" ] && echo "kms_aws $1 (kms-made there)" >> "$CAL
 run_leak_check() { echo "m1-leak-check $*" >> "$CALLS"; }
 cost_check() { return 0; }; bucket_name() { echo bucket; }; gate() { :; }; kms_pcrs() { echo /dev/null; }`
 	pre += "\n" + m2eLine(t, "has")
-	fns := []string{"step_kms_up", "step_kms_down", "step_down"}
+	fns := []string{"step_kms_up", "step_kms_down", "down_kms", "step_down"}
 	// kms-up: the marker first.
 	if out, code := m2eFuncs(t, pre, fns, `step_kms_up`); code != 0 {
 		t.Fatalf("kms-up: exit %d\n%s", code, out)
@@ -1137,6 +1137,7 @@ kr() {
       case "$NODE" in
         gone) echo 'Error from server (NotFound): nodes "m1" not found' >&2; return 1 ;;
         error) echo 'Unable to connect to the server: dial tcp 10.0.0.1:443: i/o timeout' >&2; return 1 ;;
+        ctx) echo 'error: context "m2t" not found' >&2; return 1 ;;
         deleting) echo 2026-12-07T05:16:00Z ;;
       esac ;;
     get\ nodeclaims.karpenter.sh*) up && [[ "$NODE" == claim-deleting ]] && echo 2026-12-07T05:16:00Z; return 0 ;;
@@ -1164,6 +1165,9 @@ kr() {
 			{"kept, the workers before unread, worker back on it", "kept", "m1", "BEFORE_FAIL=1", true, "w-new Serving on m1", 120},
 			// A Node read that fails without NotFound is not "gone".
 			{"a Node read error, worker on a new machine", "error", "m9", "", false, "", 905},
+			// kubectl's own "not found" (a kubeconfig whose context is
+			// missing) is not the API's NotFound.
+			{"a kubeconfig error says not found, worker on a new machine", "ctx", "m9", "", false, "", 905},
 		} {
 			t.Run(kit+": "+tc.name, func(t *testing.T) {
 				fn := ""
@@ -1696,22 +1700,39 @@ c_failover() { echo "c_failover $*"; }; c_recreate_refused() { echo "c_recreate_
 }
 
 // A drain on Nitro has a VM with no failover policy only. The product does
-// not move such a VM (decommission stops it at the deadline), so the check
-// is that its placement still names the drained worker: moved elsewhere
-// fails, unreadable is NOT-PROVEN, and a create that gave nothing fails.
+// not move such a VM: it stops it at the decommission's deadline, and the
+// operator's DeleteNode then orphans its placement (no owner, orphaned,
+// orphaned_owner_node_id the old worker). The stub answers as the product
+// does: the placement JSON of GET /v1/cluster/placements/<id>
+// (placementResponse), owned by w1 before the drain, orphaned from w1 after
+// it. Both PASS shapes (still owned by the drained worker; orphaned from
+// it), moved to another worker (owned, or orphaned from it) fails, an
+// unreadable placement is NOT-PROVEN, and a create that gave nothing fails.
 // No lookup runs with an empty sandbox ID (GET /v1/sandboxes/ answers a
 // 404 page that jq cannot read).
 func TestM2EKSNitroDrainNoPolicy(t *testing.T) {
 	stub := `first_worker() { echo w1; }; machine_of() { echo m1; }; api_cordon() { :; }; api_uncordon() { :; }; worker_pods() { echo w1 w2; }
 create() { [[ "${CREATE_FAILS:-}" ]] || echo sb-n; }
 switch_machine() { : > "$sd/drained"; }
-owner() { if [[ -f "$sd/drained" ]]; then echo "${OWNER_AFTER-w1}"; else echo w1; fi; }
-api() { echo "API $1 $2" >> "$sd/api.log"; echo 200; echo '{"status":"stopped"}'; }
+PL_W1='{"owner":{"node_id":"w1","api_url":"https://w1","is_self":false},"orphaned":false,"placement_version":3,"node_installed_version":3,"converged":true}'
+PL_ORPHANED='{"owner":{"node_id":"","api_url":"","is_self":false},"orphaned":true,"owner_state":"orphaned","orphaned_owner_node_id":"w1","orphaned_unix":1796620000,"placement_version":4,"node_installed_version":4,"converged":true}'
+api() {
+  echo "API $1 $2" >> "$sd/api.log"
+  case "$1 $2" in
+    "GET /v1/cluster/placements/sb-n")
+      if [[ ! -f "$sd/drained" ]]; then echo 200; echo "$PL_W1"; return 0; fi
+      echo "${PL_CODE:-200}"
+      case "${PLACEMENT:-}" in W1) echo "$PL_W1" ;; "") echo "$PL_ORPHANED" ;; *) echo "$PLACEMENT" ;; esac ;;
+    *) echo 200; echo '{"status":"stopped"}' ;;
+  esac
+}
 `
 	for _, tc := range []struct{ name, vars, want string }{
-		{"not moved", "", "PASS nitro-drain-no-policy sb-n (no failover policy) was not moved when w1 was drained, as decommission does for such a VM: its placement still names w1 (status stopped"},
-		{"moved", "OWNER_AFTER=w2", "FAIL nitro-drain-no-policy sb-n (no failover policy) moved w1 -> w2"},
-		{"placement unreadable", "OWNER_AFTER=", "NOT-PROVEN nitro-drain-no-policy sb-n: owner before the drain w1, after unknown"},
+		{"orphaned from the drained worker (the product's shape)", "", "PASS nitro-drain-no-policy sb-n (no failover policy) was not moved when w1 was drained: its placement was orphaned from w1 when the node was deleted"},
+		{"still owned by the drained worker", "PLACEMENT=W1", "PASS nitro-drain-no-policy sb-n (no failover policy) was not moved when w1 was drained, as decommission does for such a VM: its placement still names w1 (status stopped"},
+		{"owned by another worker", `PLACEMENT='{"owner":{"node_id":"w2"},"orphaned":false}'`, "FAIL nitro-drain-no-policy sb-n (no failover policy) moved w1 -> w2"},
+		{"orphaned from another worker", `PLACEMENT='{"owner":{"node_id":""},"orphaned":true,"orphaned_owner_node_id":"w2"}'`, "FAIL nitro-drain-no-policy sb-n (no failover policy) moved w1 -> w2 when w1 was drained, and was then orphaned from w2"},
+		{"placement unreadable", "PL_CODE=503 PLACEMENT='{\"error\":\"no leader\"}'", "NOT-PROVEN nitro-drain-no-policy sb-n: owner before the drain w1, after unknown"},
 		{"no sandbox", "CREATE_FAILS=1", "FAIL nitro-drain-no-policy the create on w1 gave no sandbox"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1728,12 +1749,31 @@ result INFO api "$(tr '\n' '|' < "$sd/api.log" 2>/dev/null)"`)
 			}
 		})
 	}
-	// status_of, runtime_of and owner ask nothing for no ID.
+	// status_of, runtime_of, owner and placement_of ask nothing for no ID.
 	got, _ := m2eProof(t, `dry=0; api() { echo "API $*" >> "$sd/api.log"; echo 200; echo '{}'; }
-status_of ""; runtime_of ""; owner ""
+status_of ""; runtime_of ""; owner ""; placement_of ""
 result INFO api "[$(cat "$sd/api.log" 2>/dev/null)]"`)
 	if !strings.Contains(got, "INFO api []") {
 		t.Errorf("a lookup with an empty ID: %q", got)
+	}
+}
+
+// presign_put makes the sealed program's PUT link with boto3, on KIT_PY,
+// the python the run checked for boto3, never on another python3 (review
+// mutant K6).
+func TestM2EKSPresignPutRunsOnKitPython(t *testing.T) {
+	dir := t.TempDir()
+	py := filepath.Join(dir, "kit-python")
+	if err := os.WriteFile(py, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \""+dir+"/args\"\necho https://bkt.s3.amazonaws.com/k?X-Amz-Signature=t\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, out := m2eProof(t, "KIT_PY="+shellQuote(py)+"\nresult INFO link \"$(presign_put bkt m2e/canary-1)\"")
+	if !strings.Contains(got, "INFO link https://bkt.s3.amazonaws.com/k?X-Amz-Signature=t") {
+		t.Errorf("results %q\n%s", got, out)
+	}
+	args, _ := os.ReadFile(filepath.Join(dir, "args"))
+	if !strings.Contains(string(args), "import boto3") || !strings.Contains(string(args), "bkt\nm2e/canary-1\n") {
+		t.Errorf("presign_put did not run on KIT_PY with the bucket and key:\n%s", args)
 	}
 }
 

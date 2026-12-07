@@ -78,7 +78,11 @@ has() { case ",$phases," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 ttl_hours() { echo 9; }
 x() { log "x $*"; [[ "${FAIL_STEP:-}:${FAIL_HOW:-}" != up:cmd ]]; }
 step_estimate() { log "start estimate"; [[ -z "${REFUSE:-}" ]] || return 3; }
-step_down() { log down-start; command sleep 1; log down-done; }
+# step_down runs the real down_kms (with the real step_kms_down and
+# kms_aws on KIT_PY), so its exit 6 for KMS pieces left is the kit's own.
+step_down() { log down-start; down_kms; command sleep 1; log down-done; }
+same_account() { :; }
+REGION=us-east-1
 behave() {
   log "start $1"
   if [[ "${FAIL_STEP:-}" == "$1" ]]; then
@@ -109,6 +113,9 @@ behave() {
 		b.WriteString("step_" + strings.ReplaceAll(s, "-", "_") + "() { behave " + s + "; }\n")
 	}
 	b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", "step_up"))
+	for _, fn := range []string{"down_kms", "step_kms_down", "kms_aws"} {
+		b.WriteString(shellFunc(t, "m2-eks/m2-eks.sh", fn))
+	}
 	b.WriteString(m2eLine(t, "stop_run") + "\n")
 	for _, fn := range []string{"bounded", "refresh_credentials", "detach", "teardown_detached"} {
 		b.WriteString(shellFunc(t, "m1/m1-lib.sh", fn))
@@ -122,9 +129,19 @@ behave() {
 // real one never runs) and a leak check whose --cli-check passes.
 func startM2(t *testing.T, args []string, env ...string) m1Run {
 	t.Helper()
+	return startM2WithState(t, args, nil, env...)
+}
+
+// startM2WithState is startM2 with files already in the run's state folder
+// (name to content), as an earlier run left them: kms-made, for example.
+func startM2WithState(t *testing.T, args []string, state map[string]string, env ...string) m1Run {
+	t.Helper()
 	needTools(t, "python3", "perl")
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, "terraform.tfstate"), `{"resources": [{"type": "aws_eks_cluster"}]}`+"\n")
+	for f, body := range state {
+		mustWrite(t, filepath.Join(dir, f), body)
+	}
 	for f, body := range map[string]string{
 		filepath.Join(dir, "k8s", "m1", "leak-check.sh"): "#!/bin/sh\nexit 0\n",
 		filepath.Join(dir, "bin", "aws"):                 "#!/bin/sh\necho \"aws $*\" >> \"$OUT/log\"\necho 111122223333\n",
@@ -381,6 +398,62 @@ func TestM2EveryResultItemHasARow(t *testing.T) {
 			t.Errorf("step %s has no row in README.md's scenario matrix (a step that fails writes a FAIL line with its name)", s)
 		}
 	}
+}
+
+// down and teardown always run, boto3 or not: they tear the cluster down.
+// With KMS pieces made and not removed, and a python without boto3, they
+// reach step_down, write kms-down's loud FAIL, and exit 6 (review of
+// #1667: boto3_check refused them, and the teardown on exit would have
+// refused too, leaving the cluster to bill until its TTL). An estimate
+// makes no AWS call and never needs boto3. And a run whose boto3 goes
+// missing after its start (as m2e-1207b's did) still tears down on exit.
+func TestM2DownRunsWithoutBoto3(t *testing.T) {
+	dir := t.TempDir()
+	nob := filepath.Join(dir, "python-without-boto3")
+	if err := os.WriteFile(nob, []byte("#!/bin/sh\necho \"$*\" >> \"$OUT/py.log\"\ncase \"$*\" in *'import boto3'*) exit 1 ;; esac\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []string{"down", "teardown"} {
+		t.Run(step, func(t *testing.T) {
+			r := startM2WithState(t, []string{step}, map[string]string{"kms-made": ""}, "KIT_PY_STUB="+nob)
+			if code := r.end(t); code != 6 {
+				t.Errorf("exit %d, want 6 (KMS pieces may be left):\n%s", code, r.log(t))
+			}
+			log := r.log(t)
+			for _, want := range []string{"down-start", "down-done", "result FAIL kms-down"} {
+				if !strings.Contains(log, want) {
+					t.Errorf("no %q:\n%s", want, log)
+				}
+			}
+			if strings.Contains(log, "bad ") {
+				t.Errorf("%s was refused:\n%s", step, log)
+			}
+			results, _ := os.ReadFile(filepath.Join(r.dir, "m2.txt"))
+			if !strings.Contains(string(results), "did NOT run: "+nob+" has no boto3, so the run's KMS pieces may be LEFT") ||
+				!strings.Contains(string(results), "./m2-eks.sh m2t-1 down") {
+				t.Errorf("no loud kms-down FAIL naming the fix:\n%s", results)
+			}
+		})
+	}
+	t.Run("estimate", func(t *testing.T) {
+		r := startM2(t, []string{"estimate"}, "KIT_PY_STUB="+nob)
+		if code := r.end(t); code != 0 || strings.Contains(r.log(t), "bad ") {
+			t.Errorf("an estimate without boto3: exit %d:\n%s", code, r.log(t))
+		}
+	})
+	t.Run("boto3 lost after the start, teardown on exit", func(t *testing.T) {
+		// The first boto3 check passes; every later one fails.
+		lost := filepath.Join(dir, "python-loses-boto3")
+		if err := os.WriteFile(lost, []byte("#!/bin/sh\ncase \"$*\" in *'import boto3'*) [ -e \"$OUT/had-boto3\" ] && exit 1; : > \"$OUT/had-boto3\" ;; esac\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r := startM2(t, []string{"confidential"}, "FAIL_STEP=kms-up", "FAIL_HOW=cmd", "KIT_PY_STUB="+lost)
+		r.end(t)
+		log := r.log(t)
+		if !strings.Contains(log, "down-done") || strings.Contains(log, "bad ") {
+			t.Errorf("the teardown on exit did not run, or was refused:\n%s", log)
+		}
+	})
 }
 
 // A run whose phases need the KMS helpers refuses to start, before up and

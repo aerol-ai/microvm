@@ -92,6 +92,16 @@ boot_id() { sh_in "$1" 'cat /proc/sys/kernel/random/boot_id' | tr -d '\n'; }
 # ("[a]bc" finds "abc"), so a machine-side grep over /proc/*/cmdline does
 # not find the shell that runs it.
 idpat() { [[ -n "${1:-}" ]] || { echo '[n]o-such-sandbox'; return 0; }; echo "[${1:0:1}]${1:1}"; }
+# placement_of <id>: GET /v1/cluster/placements/<id>'s JSON (owner.node_id,
+# orphaned, orphaned_owner_node_id: pkg/api/v1 placementResponse), or
+# nothing for no id or no answer.
+placement_of() {
+  [[ -n "${1:-}" && "$dry" != 1 ]] || return 0
+  local out
+  out="$(api GET "/v1/cluster/placements/$1")"
+  [[ "$(code_of "$out")" == 200 ]] && body_of "$out"
+  return 0
+}
 # status_of / runtime_of <id>: nothing for no id (GET /v1/sandboxes/ would
 # answer a 404 page, which jq cannot read).
 status_of() { [[ -n "${1:-}" ]] || return 0; body_of "$(api GET "/v1/sandboxes/$1")" | jq -r '.status // ""' 2>/dev/null || true; }
@@ -272,12 +282,17 @@ c_failover() {
 # boot ID, and a counter (start_counter) that kept counting; with no counter
 # running, NOT-PROVEN and why. Nitro (direct): no memory moves (AWS), and
 # no recreate VM (c_recreate_refused), so only a VM with no failover policy.
-# The product does not move such a VM: decommission tells its owner at the
-# start and stops it at the deadline, then it is orphaned with the node
-# (internal/service/decommission.go). So the check is that it was not
-# moved: its placement still names the drained worker. Moved to another
-# worker fails; a placement that cannot be read is NOT-PROVEN. Its status
-# is written down, not judged.
+# The product does not move such a VM. The leader keeps it "remaining"
+# until the pool's decommission deadline (10 minutes, values-nitro.yaml),
+# then stops it; the operator deletes the node (DeleteNode, force) before
+# its pod, and that orphans the placement: no owner, orphaned true, and
+# orphaned_owner_node_id the old worker (internal/cluster/dead_owner.go).
+# The kit reads the placement once the old pod is gone, so it passes when
+# the drained worker still owns it, or the placement is orphaned from that
+# worker; another owner (now, or the one it was orphaned from) fails; a
+# placement it cannot read is NOT-PROVEN.
+# The status is written down, not judged: with the worker gone, the
+# sandbox's row went with it.
 c_drain() {
   local p="$1" rt="$2" w m s n c0 c1 b0 b1 t0 dst nocount=""
   w="$(first_worker)" || { result FAIL "$p-drain" "no Serving worker"; return 0; }
@@ -295,17 +310,25 @@ c_drain() {
       result NOT-PROVEN "$p-move-memory" "$s moved $w -> $dst and kept its boot ID, but no counter ran, so the memory is not proven: $nocount"
     else result FAIL "$p-move-memory" "$s: owner $w -> ${dst:-none}, boot ID ${b0:-?} -> ${b1:-?}, counter ${c0:-?} -> ${c1:-?}"; fi
   else
-    local own0 own st
+    local own0 own st pl orph oown
     n="$(pin_to "$w" create "$(vm "$rt")")"; made "$n"
     [[ "$dry" == 1 || -n "$n" ]] || { result FAIL "$p-drain-no-policy" "the create on $w gave no sandbox (see evidence/creates.log)"; drop_made; return 0; }
     own0="$(owner "$n")"; t0=$(now)
     switch_machine "$m" "$p-drain" || say "$p-drain: the machine did not come back as asked; the drain is still judged"
-    own="$(owner "$n")"; st="$(status_of "$n")"
+    pl="$(placement_of "$n")"; st="$(status_of "$n")"
+    own="$(jq -r '.owner.node_id // ""' <<<"$pl" 2>/dev/null || true)"
+    orph="$(jq -r '.orphaned // false' <<<"$pl" 2>/dev/null || true)"
+    oown="$(jq -r '.orphaned_owner_node_id // ""' <<<"$pl" 2>/dev/null || true)"
+    echo "placement after the drain: ${pl:-none}; status ${st:-unknown}" | ev "$sd/evidence/$p-drain-no-policy.txt"
     if [[ "$dry" == 1 ]] || [[ "$own0" == "$w" && "$own" == "$w" ]]; then
       result PASS "$p-drain-no-policy" "$n (no failover policy) was not moved when $w was drained, as decommission does for such a VM: its placement still names $w (status ${st:-unknown}, $(( $(now) - t0 ))s)"
+    elif [[ "$own0" == "$w" && -z "$own" && "$orph" == true && "$oown" == "$w" ]]; then
+      result PASS "$p-drain-no-policy" "$n (no failover policy) was not moved when $w was drained: its placement was orphaned from $w when the node was deleted, as decommission does for such a VM (status ${st:-unknown}, $(( $(now) - t0 ))s)"
     elif [[ -n "$own" && "$own" != "$w" ]]; then
       result FAIL "$p-drain-no-policy" "$n (no failover policy) moved $w -> $own when $w was drained (status ${st:-unknown})"
-    else result NOT-PROVEN "$p-drain-no-policy" "$n: owner before the drain ${own0:-unknown}, after ${own:-unknown} (status ${st:-unknown}): the placement could not show it was not moved"; fi
+    elif [[ "$orph" == true && -n "$oown" && "$oown" != "$w" ]]; then
+      result FAIL "$p-drain-no-policy" "$n (no failover policy) moved $w -> $oown when $w was drained, and was then orphaned from $oown (status ${st:-unknown})"
+    else result NOT-PROVEN "$p-drain-no-policy" "$n: owner before the drain ${own0:-unknown}, after ${own:-unknown}, orphaned ${orph:-unknown} from ${oown:-unknown} (status ${st:-unknown}): the placement could not show it was not moved"; fi
   fi
   drop_made
 }

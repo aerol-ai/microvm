@@ -348,10 +348,15 @@ func TestLeakCheckFindsManagedMachinesByID(t *testing.T) {
 					t.Errorf("a list that does not ask for managed resources: %s", l)
 				}
 			}
-			// Every ask by ID (and the wait) has a connect and a read timeout.
+			// Every ask by ID (and the wait) has a connect and a read timeout;
+			// every ask by ID asks for managed resources too, so an empty
+			// answer never means only "hidden" (an Auto Mode machine).
 			for _, l := range byIDCall.FindAllString(calls, -1) {
 				if !strings.Contains(l, " --cli-connect-timeout 10 ") || !strings.Contains(l, " --cli-read-timeout 30 ") {
 					t.Errorf("an ask by ID without its timeouts: %s", l)
+				}
+				if !strings.Contains(l, " wait ") && !strings.Contains(l, " --include-managed-resources ") {
+					t.Errorf("an ask by ID that does not ask for managed resources: %s", l)
 				}
 			}
 			if !strings.HasPrefix(calls, "aws --version\n") {
