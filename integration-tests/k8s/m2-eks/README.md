@@ -57,7 +57,7 @@ says why.
 | Item (result line) | Scenario | Tag |
 |---|---|---|
 | `kvm-node-setup` | Karpenter makes an m8i machine with nested virtualization, tagged with the run; it has `/dev/kvm` and the `vmx` flag, and no Nitro device | must |
-| `nitro-node-setup` | Karpenter makes an m7i machine with Nitro Enclaves; after its one reboot it has `/dev/nitro_enclaves` and `nitro_enclaves.mempool=6G@0` on its kernel line | must |
+| `nitro-node-setup` | Karpenter makes an m7i machine with Nitro Enclaves; after its one reboot it has `/dev/nitro_enclaves` and `nitro_enclaves.mempool=6G@0` on its kernel line. Pass or fail, `evidence/nitro-boot.txt` holds how its boots went (kernel line, boot entries, cloud-init's scripts and errors, cloud-final and nodeadm on both boots, the setup script's `aerolvm-nitro:` lines, the EC2 console output), and a FAIL line quotes the lines that say why | must |
 | `kvm-node-room`, `nitro-node-room` | the worker pod the chart will ask for (the pool's first machine's allocatable memory, or Karpenter's plan if lower, less the Nitro pool unless it is in hugepages, and 1 GiB) is at least a quarter of the machine, and with the DaemonSets fits what that machine offers; if not, the run stops at the nodes step, before any install | must |
 | `kvm-node-room-stack`, `nitro-node-room-stack` | `INFO`: would the one-click stack's worker pod for that type fit on that machine? | should |
 | (core step `nitro-nodes`) | the Nitro pool is made only once no KVM machine is left | must |
@@ -89,7 +89,7 @@ says why.
 
 | Item | Scenario | Tag |
 |---|---|---|
-| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter in `/dev/shm` that went on from where it was but missed the pause | must |
+| `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter that went on from where it was but missed the pause. The counter is a process writing to `/dev/shm`, or to `/tmp` where the VM mounts no `/dev/shm` (both memory); with none running, `NOT-PROVEN` and why | must |
 | `kvm-snapshot` | a snapshot of a VM with a file; a new VM from it has the file | must |
 | `nitro-stop-start-disk` | both calls 2xx, `stopped` in between; the start boots again from the kept disk: the file is there, a new boot ID | must |
 | `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB | must |
@@ -104,7 +104,7 @@ Each runs for both VM runtimes (`kvm-*` and `nitro-*`).
 |---|---|---|
 | `*-zones` | a VM on a worker in each of the two zones, each answering | must |
 | `*-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
-| `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on) | must |
+| `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on; with no counter running, `NOT-PROVEN` and why) | must |
 | `nitro-drain-recreate`, `nitro-drain-no-policy` | the same drain on Nitro: the recreate VM is made again elsewhere; what happens to one with no policy is written down (`INFO`) | must, info |
 | `*-egress-control`, `*-egress-imds`, `*-egress-kubeapi`, `*-egress-other-worker`, `*-isolation-vm-to-vm`, `*-egress-block-all` | a VM reaches a public site over HTTP and over TCP (the controls: without them a block proves nothing, and the TCP checks say `NOT-PROVEN`), but not the instance metadata service (by a TCP connection: the machines require IMDSv2 tokens, so an HTTP GET gets 401 even when it reaches it), the Kubernetes API, another worker's pod, another VM on its worker, and a `network_block_all` VM reaches nothing | must |
 | `*-default-runtime` | a create with no runtime gets `gvisor` (the install's default), never the VM runtime (#1635) | must |
@@ -254,6 +254,20 @@ Settings (each is checked before anything runs):
 | `M2E_KEEP` | 0 | 1 keeps the cluster when the run stops |
 
 ## Known risks for the first live run
+
+- **The counter and `/dev/shm` (run m2e-1207a).** `kvm-pause-resume` and
+  `kvm-move-memory` failed with the same boot ID before and after, but an
+  empty counter: it wrote to `/dev/shm`, and a Firecracker guest mounts
+  none (the KVM guest's init mounts `/proc`, `/sys`, `/dev`, `/tmp` and
+  `/dev/pts`; so does the Nitro guest's). The counter now goes to the first
+  of `/dev/shm` and `/tmp` that is a tmpfs, and says why when none starts.
+- **The Nitro machine's first boot (run m2e-1207a).** `nitro-node-setup`
+  failed: the machine joined about 80 s after its NodePool, with no pool on
+  its kernel line and no reboot. cloud-init dropped the user-data part:
+  `nitro-node.sh` had one character outside ASCII in a comment, and
+  cloud-init cannot write such a part out to run it. The script is fixed
+  in #1663; `evidence/nitro-boot.txt` now shows how the boots went either
+  way.
 
 - **Worker size.** Live run m2e-1206a stopped at `kvm-node-room`: its
   m8i.xlarge offered 14052 MiB to pods, and the worker pod, then sized at
