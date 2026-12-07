@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -85,20 +88,12 @@ func TestClusterNitroCreateMatchesParkedVM(t *testing.T) {
 	ctx := context.Background()
 	svc, rt := newNitroContractService(t, true)
 
-	// The owner's steps, in CreateOnSelectedNode's order, then the local
-	// create under the reservation's ID.
+	// The owner's steps (the one function CreateOnSelectedNode runs), then
+	// the local create under the reservation's ID.
 	req := models.CreateSandboxRequest{Image: image, Runtime: models.RuntimeFirecrackerNitro, CPU: 1, MemoryMB: 512}
-	if err := svc.NormalizeCreateImageDistribution(ctx, &req); err != nil {
+	if err := svc.NormalizeOwnerCreate(ctx, &req, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if err := NormalizeCreateFailover(&req); err != nil {
-		t.Fatal(err)
-	}
-	if err := NormalizeCreateLifecycle(&req, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	svc.NormalizeCreateEgressDefault(&req)
-	NormalizeCreateEgressProfiles(&req)
 	stored := cloneCreate(req) // what the placement's spec carries
 	if _, err := svc.CreateSandboxWithID(ctx, req, "sb-cluster-create"); err != nil {
 		t.Fatalf("CreateSandboxWithID: %v", err)
@@ -138,4 +133,69 @@ func newNitroContractService(t *testing.T, k8s bool) (*Service, *policyRuntime) 
 		svc.EnableBlockPrivateByDefault()
 	}
 	return svc, rt
+}
+
+// The parked pool's gate opens only once the egress deny floor and the node
+// guard are both recorded as installed on the Firecracker runtime: not
+// before anything is recorded (the pool starts before the daemon installs
+// them), not on a failed install, not on another runtime's record.
+func TestNitroParkNetworkReady(t *testing.T) {
+	ok := map[string]error{models.RuntimeFirecracker: nil}
+	failed := map[string]error{models.RuntimeFirecracker: errors.New("iptables: chain missing")}
+	otherOnly := map[string]error{models.ContainerEngineContainerd: nil}
+	for _, tc := range []struct {
+		name         string
+		floor, guard map[string]error
+		want         string
+	}{
+		{name: "nothing installed yet", want: "egress deny floor for Firecracker guests: not installed yet"},
+		{name: "the floor alone", floor: ok, want: "node guard for Firecracker guests: not installed yet"},
+		{name: "the guard alone", guard: ok, want: "egress deny floor for Firecracker guests: not installed yet"},
+		{name: "another runtime's floor", floor: otherOnly, guard: ok, want: "egress deny floor for Firecracker guests: not installed yet"},
+		{name: "the floor install failed", floor: failed, guard: ok, want: "egress deny floor for Firecracker guests: iptables: chain missing"},
+		{name: "the guard install failed", floor: ok, guard: failed, want: "node guard for Firecracker guests: iptables: chain missing"},
+		{name: "no guest firewall", floor: map[string]error{models.RuntimeFirecracker: runtime.ErrEgressFloorUnavailable}, guard: ok, want: "egress deny floor"},
+		{name: "both installed", floor: ok, guard: ok},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newNitroContractService(t, false)
+			if tc.floor != nil {
+				svc.egressFloor.status.Store(&tc.floor)
+			}
+			if tc.guard != nil {
+				svc.nodeGuard.status.Store(&tc.guard)
+			}
+			err := svc.NitroParkNetworkReady()
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("not ready: %v", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// NormalizeOwnerCreate stops at the first step that refuses the create, as
+// CreateOnSelectedNode did when it made the calls itself.
+func TestNormalizeOwnerCreateRefusals(t *testing.T) {
+	now := time.Now().UTC()
+	past := now.Add(-time.Hour)
+	for _, tc := range []struct {
+		name string
+		req  models.CreateSandboxRequest
+		want string
+	}{
+		{"an unknown distribution mode", models.CreateSandboxRequest{Image: "alpine:3.20", ImageDistributionMode: "carrier-pigeon"}, "carrier-pigeon"},
+		{"an unknown failover policy", models.CreateSandboxRequest{Image: "alpine:3.20", Failover: &models.Failover{Policy: "sometimes"}}, "invalid failover"},
+		{"destroy_at in the past", models.CreateSandboxRequest{Image: "alpine:3.20", Lifecycle: &models.Lifecycle{DestroyAt: &past}}, "invalid lifecycle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newNitroContractService(t, false)
+			req := tc.req
+			if err := svc.NormalizeOwnerCreate(context.Background(), &req, now); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
 }

@@ -353,13 +353,22 @@ type fakeVMM struct {
 	killed   bool
 	cleaned  bool
 	stderrTl string
+	// onStart runs as Start is called; killErr is what Kill returns.
+	onStart func()
+	killErr error
 }
 
-func (v *fakeVMM) APISocket() string             { return v.apiSocket }
-func (v *fakeVMM) RunDir() string                { return v.runDir }
-func (v *fakeVMM) Pid() int                      { return v.pid }
-func (v *fakeVMM) StderrTail() string            { return v.stderrTl }
-func (v *fakeVMM) Start(_ context.Context) error { v.started = true; return v.startErr }
+func (v *fakeVMM) APISocket() string  { return v.apiSocket }
+func (v *fakeVMM) RunDir() string     { return v.runDir }
+func (v *fakeVMM) Pid() int           { return v.pid }
+func (v *fakeVMM) StderrTail() string { return v.stderrTl }
+func (v *fakeVMM) Start(_ context.Context) error {
+	if v.onStart != nil {
+		v.onStart()
+	}
+	v.started = true
+	return v.startErr
+}
 func (v *fakeVMM) WaitSocket(_ context.Context, _ time.Duration) error {
 	v.waited = true
 	return v.waitErr
@@ -368,7 +377,7 @@ func (v *fakeVMM) Shutdown(_ context.Context, _ time.Duration) error {
 	v.shutdown, v.graceful = true, true
 	return v.shutdownErr
 }
-func (v *fakeVMM) Kill() error { v.shutdown, v.killed = true, true; return nil }
+func (v *fakeVMM) Kill() error { v.shutdown, v.killed = true, true; return v.killErr }
 func (v *fakeVMM) Cleanup() error {
 	v.cleaned = true
 	return v.cleanupErr

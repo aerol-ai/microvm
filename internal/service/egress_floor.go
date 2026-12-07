@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/runtime"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // The egress deny floor on the host firewall: the cloud metadata endpoints
@@ -189,6 +190,40 @@ func (s *Service) requireEgressFloor(chosenRuntime string) error {
 		return nil
 	}
 	return fmt.Errorf("%w (runtime %s: %v)", ErrEgressFloorNotReady, name, err)
+}
+
+// errNotInstalledYet is a floor or guard the daemon has not installed on a
+// runtime yet.
+var errNotInstalledYet = errors.New("not installed yet")
+
+// NitroParkNetworkReady is the Nitro parked pool's gate (firecracker
+// SetNitroParkGate): nil only once the egress deny floor and the node
+// guard are both recorded as installed on the Firecracker runtime. It
+// reads the same records requireEgressFloor and requireNodeGuard read, but
+// stricter: those let a create through before anything is recorded, since
+// no create arrives before the daemon installs both, while the pool starts
+// earlier in the daemon's boot and must wait. A failed install, or no
+// guest firewall at all, is not ready either. Two map reads.
+func (s *Service) NitroParkNetworkReady() error {
+	for _, c := range []struct {
+		what string
+		st   *map[string]error
+	}{
+		{"egress deny floor", s.egressFloor.status.Load()},
+		{"node guard", s.nodeGuard.status.Load()},
+	} {
+		err, seen := errNotInstalledYet, false
+		if c.st != nil {
+			err, seen = (*c.st)[models.RuntimeFirecracker]
+		}
+		if !seen {
+			err = errNotInstalledYet
+		}
+		if err != nil {
+			return fmt.Errorf("%s for Firecracker guests: %w", c.what, err)
+		}
+	}
+	return nil
 }
 
 // prefixesKey names a floor independently of its order, so a reordered

@@ -634,7 +634,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		fcDriver.SweepSnapshotExports()
 		// Nitro nodes: the parked pool (eng review D21). Also after the
 		// adoption, which kills the parked VMs an earlier sandboxd left.
-		stopParked, err := wireNitroParkedPool(ctx, cfg, logger, fcDriver)
+		// It boots no VM before svc reports the egress floor and node
+		// guard installed, which happens further down (wireNitroParkedPool).
+		stopParked, err := wireNitroParkedPool(ctx, cfg, logger, fcDriver, svc)
 		if err != nil {
 			return err
 		}

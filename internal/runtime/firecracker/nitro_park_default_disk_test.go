@@ -91,9 +91,7 @@ func TestNitroParkedSkipsSayWhy(t *testing.T) {
 			pf := newParkFixture(t, 4)
 			pf.park(t, entry(1))
 			before := parkSkips(tc.reason)
-			// The fixture has no host firewall, so an egress case's cold
-			// boot then fails; the skip comes first either way.
-			if _, err := pf.create(t, context.Background(), "sb-skip", tc.req); err != nil && !strings.HasPrefix(tc.reason, "egress") {
+			if _, err := pf.create(t, context.Background(), "sb-skip", tc.req); err != nil {
 				t.Fatalf("Create: %v", err)
 			}
 			if got := parkSkips(tc.reason) - before; got != 1 {

@@ -263,6 +263,11 @@ type parkFixture struct {
 	host   *fakeTapHost
 	dial   *parkDialer
 	rootfs *parkRootfs
+	// rules is the guest firewall; netErr is what the floor gate answers
+	// (nil: the node's floor and guard are in).
+	rules  *parkRules
+	netMu  sync.Mutex
+	netErr error
 
 	mu      sync.Mutex
 	vms     map[string]*parkVMM
@@ -302,11 +307,14 @@ func newParkFixture(tb testing.TB, hostVcpus int) *parkFixture {
 	d.budget = budgetFor(hostVcpus, 0, 0)
 	d.toolboxTCPProbe = func(context.Context, string, string, *TapSlot, bool) {}
 	pf := &parkFixture{d: d, tap: newParkTapPool(), host: &fakeTapHost{}, dial: newParkDialer(),
-		rootfs: &parkRootfs{fakeRootfs: &fakeRootfs{}}, vms: map[string]*parkVMM{}, clients: map[string]*fakeClient{}}
+		rootfs: &parkRootfs{fakeRootfs: &fakeRootfs{}}, vms: map[string]*parkVMM{}, clients: map[string]*fakeClient{},
+		rules: newParkRules()}
 	d.SetPool(pf.tap)
 	d.SetTapHost(pf.host)
 	d.SetVsockDialer(pf.dial)
 	d.SetRootfsBuilder(pf.rootfs)
+	d.SetNetRules(pf.rules)
+	d.SetNitroParkGate(pf.netReady)
 	d.SetSpawner(func(cfg Config, id string) (VMMHandle, error) {
 		run := filepath.Join(cfg.RunDir, id)
 		if err := os.MkdirAll(run, 0o755); err != nil {
@@ -334,6 +342,19 @@ func newParkFixture(tb testing.TB, hostVcpus int) *parkFixture {
 		return c
 	})
 	return pf
+}
+
+// netReady is the fixture's floor gate (SetNitroParkGate); setNet flips it.
+func (pf *parkFixture) netReady() error {
+	pf.netMu.Lock()
+	defer pf.netMu.Unlock()
+	return pf.netErr
+}
+
+func (pf *parkFixture) setNet(err error) {
+	pf.netMu.Lock()
+	pf.netErr = err
+	pf.netMu.Unlock()
 }
 
 // park builds the pool for entries and fills it synchronously.
@@ -467,6 +488,8 @@ func TestStartNitroParkedPoolRefusals(t *testing.T) {
 		{name: "kvm node", edit: func(pf *parkFixture) { pf.d.cfg.Backend = config.FirecrackerBackendKVM }, entries: []config.NitroParkedPoolEntry{entry(1)}, want: "only a Nitro node"},
 		{name: "no agent binary", edit: func(pf *parkFixture) { pf.d.cfg.ToolboxBinaryPath = "" }, entries: []config.NitroParkedPoolEntry{entry(1)}, want: "SB_TOOLBOX_BINARY_PATH"},
 		{name: "no TAP pool", edit: func(pf *parkFixture) { pf.d.pool = nil }, entries: []config.NitroParkedPoolEntry{entry(1)}, want: "must be set first"},
+		{name: "no guest firewall", edit: func(pf *parkFixture) { pf.d.netRules = nil }, entries: []config.NitroParkedPoolEntry{entry(1)}, want: "needs the guest firewall"},
+		{name: "no floor gate", edit: func(pf *parkFixture) { pf.d.parkNetReady = nil }, entries: []config.NitroParkedPoolEntry{entry(1)}, want: "SetNitroParkGate"},
 		{name: "a snapshot image", entries: []config.NitroParkedPoolEntry{{Image: "aerolvm-snapshot/abc:latest", VCPUs: 1, MemoryMB: 512, Count: 1}}, want: "belongs to one owner"},
 		{name: "no vCPUs", entries: []config.NitroParkedPoolEntry{{Image: parkImage, MemoryMB: 512, Count: 1}}, want: "at least 1 vCPU"},
 		{name: "memory under the floor", entries: []config.NitroParkedPoolEntry{{Image: parkImage, VCPUs: 1, MemoryMB: 128, Count: 1}}, want: "at least 256"},
@@ -1409,11 +1432,6 @@ func BenchmarkNitroCreate(b *testing.B) {
 	}
 }
 
-// stubbornVMM will not stop: Shutdown and Kill both fail.
-type stubbornVMM struct{ *fakeVMM }
-
-func (v *stubbornVMM) Kill() error { return errors.New("kill: permission denied") }
-
 // Edges of the pool, each a step that must not stop it or leak.
 func TestNitroParkedEdges(t *testing.T) {
 	t.Run("a refill stops at the TAP pool", func(t *testing.T) {
@@ -1489,17 +1507,21 @@ func TestNitroParkedEdges(t *testing.T) {
 			t.Fatal("the share was kept")
 		}
 	})
-	t.Run("ending a VM that will not stop goes on", func(t *testing.T) {
+	t.Run("ending a VM whose every cleanup step fails goes on", func(t *testing.T) {
 		pf := newParkFixture(t, 4)
 		var logs bytes.Buffer
 		pf.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
 		p := pf.park(t, entry(1))
 		vm := p.take(p.targets[0].key)
-		vm.handle = &stubbornVMM{fakeVMM: &fakeVMM{id: vm.id, shutdownErr: errors.New("timeout"), cleanupErr: errors.New("busy")}}
+		// It stops on the Kill after a failed Shutdown; every step after
+		// that fails and is logged. (A VM that will not stop at all:
+		// TestNitroParkedVMThatWillNotStop.)
+		vm.handle = &fakeVMM{id: vm.id, shutdownErr: errors.New("timeout"), cleanupErr: errors.New("busy")}
 		pf.host.removeErr = errors.New("EBUSY")
 		pf.tap.relErr = errors.New("store busy")
+		pf.rules.clearErr = errors.New("nft: gone")
 		pf.d.endParkedVM(vm, vm.id, nitroParkedTapOwner(vm.id))
-		for _, want := range []string{"VM not stopped", "tap remove failed", "tap release failed", "run dir not removed"} {
+		for _, want := range []string{"tap remove failed", "egress rules not cleared", "tap release failed", "run dir not removed"} {
 			if !strings.Contains(logs.String(), want) {
 				t.Errorf("no %q in %s", want, logs.String())
 			}

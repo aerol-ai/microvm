@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/network/tap"
+	"github.com/aerol-ai/microvm/internal/service"
 )
 
 type fakeParkedPool struct {
@@ -20,12 +22,23 @@ type fakeParkedPool struct {
 	entries  []config.NitroParkedPoolEntry
 	interval time.Duration
 	drained  int
+	gate     func() error
 }
 
 func (f *fakeParkedPool) SweepNitroParked(context.Context) int {
 	f.calls = append(f.calls, "sweep")
 	return 0
 }
+
+func (f *fakeParkedPool) SetNitroParkGate(ready func() error) {
+	f.calls = append(f.calls, "gate")
+	f.gate = ready
+}
+
+// fakeParkNetwork is the service's answer to the pool's gate.
+type fakeParkNetwork struct{ err error }
+
+func (n fakeParkNetwork) NitroParkNetworkReady() error { return n.err }
 
 func (f *fakeParkedPool) StartNitroParkedPool(_ context.Context, entries []config.NitroParkedPoolEntry, interval time.Duration) error {
 	f.calls = append(f.calls, "start")
@@ -40,8 +53,9 @@ func (f *fakeParkedPool) StopNitroParkedPool(context.Context) int {
 
 // The parked pool's boot wiring (eng review D21): a KVM node runs none of
 // it; a Nitro node always frees what an earlier sandboxd's parked VMs left,
-// and starts the pool only when shapes are configured; a pool that cannot
-// start stops the daemon; shutdown drains the parked VMs.
+// and starts the pool only when shapes are configured, with the service's
+// floor gate set first; a pool that cannot start stops the daemon;
+// shutdown drains the parked VMs.
 func TestWireNitroParkedPool(t *testing.T) {
 	entries := []config.NitroParkedPoolEntry{{Image: "python:3.12-slim", VCPUs: 1, MemoryMB: 512, Count: 2}}
 	for _, tc := range []struct {
@@ -56,16 +70,20 @@ func TestWireNitroParkedPool(t *testing.T) {
 		{name: "kvm node: nothing", backend: config.FirecrackerBackendKVM, entries: entries},
 		{name: "nitro, pool off: the sweep only", backend: config.FirecrackerBackendNitro, wantCalls: []string{"sweep"}},
 		{name: "nitro, pool on", backend: config.FirecrackerBackendNitro, entries: entries,
-			wantCalls: []string{"sweep", "start", "stop"}, wantLog: "drained on shutdown"},
+			wantCalls: []string{"sweep", "gate", "start", "stop"}, wantLog: "drained on shutdown"},
 		{name: "nitro, the pool cannot start", backend: config.FirecrackerBackendNitro, entries: entries,
-			startErr: errors.New("needs SB_TOOLBOX_BINARY_PATH"), wantCalls: []string{"sweep", "start"}, wantErr: "needs SB_TOOLBOX_BINARY_PATH"},
+			startErr: errors.New("needs SB_TOOLBOX_BINARY_PATH"), wantCalls: []string{"sweep", "gate", "start"}, wantErr: "needs SB_TOOLBOX_BINARY_PATH"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			pool := &fakeParkedPool{startErr: tc.startErr, drained: 2}
 			cfg := config.Config{FirecrackerBackend: tc.backend, FirecrackerNitroParkedPool: tc.entries,
 				FirecrackerNitroParkedPoolRefillInterval: 7 * time.Second}
-			stop, err := wireNitroParkedPool(context.Background(), cfg, slog.New(slog.NewTextHandler(&logs, nil)), pool)
+			floorErr := errors.New("egress deny floor for Firecracker guests: not installed yet")
+			stop, err := wireNitroParkedPool(context.Background(), cfg, slog.New(slog.NewTextHandler(&logs, nil)), pool, fakeParkNetwork{err: floorErr})
+			if slices.Contains(pool.calls, "gate") && (pool.gate == nil || !errors.Is(pool.gate(), floorErr)) {
+				t.Fatal("the pool's gate is not the service's answer")
+			}
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -86,6 +104,31 @@ func TestWireNitroParkedPool(t *testing.T) {
 				t.Fatalf("logs %q lack %q", logs.String(), tc.wantLog)
 			}
 		})
+	}
+}
+
+// The service answers the parked pool's gate.
+var _ nitroParkNetwork = (*service.Service)(nil)
+
+// Run starts the parked pool before it installs the egress deny floor and
+// the node guard, so the pool must wait on the service's own record of
+// both: Run hands it the service, not some other answer, and still
+// installs both later on. Wherever the pool's wiring moves to, the gate
+// holds (the driver refuses to start a pool without one).
+func TestRunGatesTheParkedPoolOnTheNodesFloor(t *testing.T) {
+	src, err := os.ReadFile("daemon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	for _, want := range []string{
+		"wireNitroParkedPool(ctx, cfg, logger, fcDriver, svc)",
+		"wireEgressOperator(ctx, cfg, svc, logger)",
+		"wireNodeGuard(ctx, cfg, svc)",
+	} {
+		if strings.Count(text, want) != 1 {
+			t.Errorf("daemon.go has %d of %q, want 1", strings.Count(text, want), want)
+		}
 	}
 }
 
