@@ -92,8 +92,20 @@ boot_id() { sh_in "$1" 'cat /proc/sys/kernel/random/boot_id' | tr -d '\n'; }
 # ("[a]bc" finds "abc"), so a machine-side grep over /proc/*/cmdline does
 # not find the shell that runs it.
 idpat() { [[ -n "${1:-}" ]] || { echo '[n]o-such-sandbox'; return 0; }; echo "[${1:0:1}]${1:1}"; }
-status_of() { body_of "$(api GET "/v1/sandboxes/$1")" | jq -r '.status // ""' 2>/dev/null || true; }
-runtime_of() { body_of "$(api GET "/v1/sandboxes/$1")" | jq -r '.runtime // ""' 2>/dev/null || true; }
+# placement_of <id>: GET /v1/cluster/placements/<id>'s JSON (owner.node_id,
+# orphaned, orphaned_owner_node_id: pkg/api/v1 placementResponse), or
+# nothing for no id or no answer.
+placement_of() {
+  [[ -n "${1:-}" && "$dry" != 1 ]] || return 0
+  local out
+  out="$(api GET "/v1/cluster/placements/$1")"
+  [[ "$(code_of "$out")" == 200 ]] && body_of "$out"
+  return 0
+}
+# status_of / runtime_of <id>: nothing for no id (GET /v1/sandboxes/ would
+# answer a 404 page, which jq cannot read).
+status_of() { [[ -n "${1:-}" ]] || return 0; body_of "$(api GET "/v1/sandboxes/$1")" | jq -r '.status // ""' 2>/dev/null || true; }
+runtime_of() { [[ -n "${1:-}" ]] || return 0; body_of "$(api GET "/v1/sandboxes/$1")" | jq -r '.runtime // ""' 2>/dev/null || true; }
 pod_gone() { [[ "$dry" == 1 ]] && return 0; ! kr -n "$workers" get pod "$1" >/dev/null 2>&1; }
 new_on() { local p; p="$(worker_on "$1")"; [[ -n "$p" && "$p" != "$2" ]] && serving "$p"; }
 moved_and_answers() { local o; o="$(owner "$1")"; [[ -n "$o" && "$o" != "$2" ]] && answers "$1"; }
@@ -118,11 +130,15 @@ wants() {
 
 # switch_machine <machine> <label>: cordon the machine; the operator
 # decommissions its worker, which moves (or recreates) its sandboxes; once
-# the worker's pod is gone, uncordon, and wait for a new worker there. As
+# the worker's pod is gone, uncordon, and wait (900 s at most) for the
+# new worker Serving: on that machine, or, if Karpenter removes the empty
+# machine (switch_back), on another one, with the pool back to size. As
 # m1-eks.sh does it.
 switch_machine() {
-  local m="$1" label="$2" old t0
+  local m="$1" label="$2" old t0 before need to
   old="$(worker_on "$m")"
+  before="$(worker_pods | tr '\n' ' ')"; need="$(serving_workers)"
+  [[ -n "${before// /}" && "$need" -gt 0 ]] || say "$label: the workers before the switch could not be read; only a new worker on $m ends the wait"
   t0=$(now)
   say "$label: cordon $m (worker $old)"
   node_cordon "$m"
@@ -131,8 +147,10 @@ switch_machine() {
     return 1
   fi
   say "$label: $old gone after $(( $(now) - t0 ))s; uncordon $m"
-  node_uncordon "$m"
-  wait_until 900 "a new worker on $m Serving" new_on "$m" "$old" || return 1
+  node_uncordon "$m" || true
+  wait_until 900 "a new worker Serving on $m, or elsewhere if $m is removed" switch_back "$m" "$old" "$before" "$need" || return 1
+  to="$(switched_to "$m" "$old" "$before")"
+  say "$label: ${to% *} Serving on ${to#* } $(( $(now) - t0 ))s after the cordon"
 }
 
 # --- cluster scenarios (both VM runtimes) ----------------------------------
@@ -216,8 +234,32 @@ c_egress() {
   drop_made
 }
 
+# c_recreate_refused <phase> <runtime>: on Nitro the product refuses a
+# failover.policy=recreate create on a node that writes the ownership lease
+# file, as every Kubernetes worker does (Service.refuseUnfencedRecreate): a
+# Nitro VM's CPUs are in no cgroup of the node, so its runtime supervisor
+# could not stop the VM if the node lost the cluster, and a recreated copy
+# could run beside it. Run m2e-1207b's nitro-failover, nitro-drain-recreate
+# and nitro-lease all failed on that 400. A 400 with that reason passes, as
+# nitro-no-snapshot does; a VM made (2xx) or any other answer fails.
+c_recreate_refused() {
+  local p="$1" rt="$2" out code msg sid
+  out="$(api POST /v1/sandboxes "$(vm "$rt" '"failover":{"policy":"recreate"}')")"
+  code="$(code_of "$out")"
+  sid="$(body_of "$out" | jq -r '.id // ""' 2>/dev/null || true)"; made "$sid"
+  msg="$(body_of "$out" | jq -r '.error // .message // empty' 2>/dev/null | masked | head -c 400)"
+  if [[ "$dry" == 1 ]] || [[ "$code" == 400 && "$msg" == *"failover.policy=recreate is not available for runtime \"$rt\""* &&
+    "$msg" == *"a Nitro VM's CPUs are not in any cgroup of this node"* ]]; then
+    result PASS "$p-recreate-refused" "a failover.policy=recreate create refused with $code: $msg"
+  elif [[ "$code" =~ ^2 ]]; then
+    result FAIL "$p-recreate-refused" "a failover.policy=recreate VM was made (${sid:-no id}, $code) on a node whose runtime supervisor cannot stop it alone"
+  else result FAIL "$p-recreate-refused" "want 400 saying a Nitro VM's CPUs are not in any cgroup of this node, got $code: ${msg:-$(body_of "$out" | masked | head -c 200)}"; fi
+  drop_made
+}
+
 # c_failover <phase> <runtime>: a failover.policy=recreate VM, its worker's
 # pod deleted: the cluster makes it again on another worker, and it answers.
+# KVM only: Nitro refuses such a VM (c_recreate_refused).
 c_failover() {
   local p="$1" rt="$2" w m sid t0
   w="$(first_worker)" || { result FAIL "$p-failover" "no Serving worker"; return 0; }
@@ -238,11 +280,21 @@ c_failover() {
 # c_drain <phase> <runtime>: a worker's machine cordoned (the operator
 # decommissions the worker). KVM: the VM moves with its memory: the same
 # boot ID, and a counter (start_counter) that kept counting; with no counter
-# running, NOT-PROVEN and why. Nitro (direct): no
-# memory moves (AWS); a failover.policy=recreate VM is made again on
-# another worker, and what happens to one with no policy is written down.
+# running, NOT-PROVEN and why. Nitro (direct): no memory moves (AWS), and
+# no recreate VM (c_recreate_refused), so only a VM with no failover policy.
+# The product does not move such a VM. The leader keeps it "remaining"
+# until the pool's decommission deadline (10 minutes, values-nitro.yaml),
+# then stops it; the operator deletes the node (DeleteNode, force) before
+# its pod, and that orphans the placement: no owner, orphaned true, and
+# orphaned_owner_node_id the old worker (internal/cluster/dead_owner.go).
+# The kit reads the placement once the old pod is gone, so it passes when
+# the drained worker still owns it, or the placement is orphaned from that
+# worker; another owner (now, or the one it was orphaned from) fails; a
+# placement it cannot read is NOT-PROVEN.
+# The status is written down, not judged: with the worker gone, the
+# sandbox's row went with it.
 c_drain() {
-  local p="$1" rt="$2" w m s r n c0 c1 b0 b1 t0 dst nocount=""
+  local p="$1" rt="$2" w m s n c0 c1 b0 b1 t0 dst nocount=""
   w="$(first_worker)" || { result FAIL "$p-drain" "no Serving worker"; return 0; }
   m="$(machine_of "$w")"
   if [[ "$rt" == firecracker ]]; then
@@ -258,14 +310,25 @@ c_drain() {
       result NOT-PROVEN "$p-move-memory" "$s moved $w -> $dst and kept its boot ID, but no counter ran, so the memory is not proven: $nocount"
     else result FAIL "$p-move-memory" "$s: owner $w -> ${dst:-none}, boot ID ${b0:-?} -> ${b1:-?}, counter ${c0:-?} -> ${c1:-?}"; fi
   else
-    r="$(pin_to "$w" create "$(vm "$rt" '"failover":{"policy":"recreate"}')")"; made "$r"
+    local own0 own st pl orph oown
     n="$(pin_to "$w" create "$(vm "$rt")")"; made "$n"
-    t0=$(now)
+    [[ "$dry" == 1 || -n "$n" ]] || { result FAIL "$p-drain-no-policy" "the create on $w gave no sandbox (see evidence/creates.log)"; drop_made; return 0; }
+    own0="$(owner "$n")"; t0=$(now)
     switch_machine "$m" "$p-drain" || say "$p-drain: the machine did not come back as asked; the drain is still judged"
-    if [[ "$dry" == 1 ]] || moved_and_answers "$r" "$w"; then
-      result PASS "$p-drain-recreate" "$r (failover recreate) made again on $(owner "$r") after $w was drained ($(( $(now) - t0 ))s)"
-    else result FAIL "$p-drain-recreate" "$r: owner $(owner "$r"), status $(status_of "$r")"; fi
-    result INFO "$p-drain-no-policy" "$n (no failover policy, no memory moves on Nitro): owner $(owner "$n"), status $(status_of "$n")"
+    pl="$(placement_of "$n")"; st="$(status_of "$n")"
+    own="$(jq -r '.owner.node_id // ""' <<<"$pl" 2>/dev/null || true)"
+    orph="$(jq -r '.orphaned // false' <<<"$pl" 2>/dev/null || true)"
+    oown="$(jq -r '.orphaned_owner_node_id // ""' <<<"$pl" 2>/dev/null || true)"
+    echo "placement after the drain: ${pl:-none}; status ${st:-unknown}" | ev "$sd/evidence/$p-drain-no-policy.txt"
+    if [[ "$dry" == 1 ]] || [[ "$own0" == "$w" && "$own" == "$w" ]]; then
+      result PASS "$p-drain-no-policy" "$n (no failover policy) was not moved when $w was drained, as decommission does for such a VM: its placement still names $w (status ${st:-unknown}, $(( $(now) - t0 ))s)"
+    elif [[ "$own0" == "$w" && -z "$own" && "$orph" == true && "$oown" == "$w" ]]; then
+      result PASS "$p-drain-no-policy" "$n (no failover policy) was not moved when $w was drained: its placement was orphaned from $w when the node was deleted, as decommission does for such a VM (status ${st:-unknown}, $(( $(now) - t0 ))s)"
+    elif [[ -n "$own" && "$own" != "$w" ]]; then
+      result FAIL "$p-drain-no-policy" "$n (no failover policy) moved $w -> $own when $w was drained (status ${st:-unknown})"
+    elif [[ "$orph" == true && -n "$oown" && "$oown" != "$w" ]]; then
+      result FAIL "$p-drain-no-policy" "$n (no failover policy) moved $w -> $oown when $w was drained, and was then orphaned from $oown (status ${st:-unknown})"
+    else result NOT-PROVEN "$p-drain-no-policy" "$n: owner before the drain ${own0:-unknown}, after ${own:-unknown}, orphaned ${orph:-unknown} from ${oown:-unknown} (status ${st:-unknown}): the placement could not show it was not moved"; fi
   fi
   drop_made
 }
@@ -305,10 +368,15 @@ echo \"LOST mounts=\$m poddir=\$d cgroups=\$c procs=\$p vms=\$f\""
 # confirmed; the runtime supervisor must freeze its failover.policy=recreate
 # VM (cgroup.events frozen 1) by the time the cluster has made it again on
 # another worker; once sandboxd runs again (SIGCONT), the old copy must go.
-# On Nitro, a VM's vCPUs are not in the parent's cgroup: the freeze stops
-# its Firecracker process (its devices: network, disk, vsock), not its CPU.
+# Not on Nitro: the lease fences only failover.policy=recreate sandboxes,
+# and Nitro refuses those (c_recreate_refused), so nothing there to test;
+# an INFO line says why.
 c_lease() {
   local p="$1" rt="$2" w m sid frz t0 gone
+  if [[ "$rt" == firecracker-nitro ]]; then
+    result INFO "$p-lease" "does not apply: the ownership lease fences only failover.policy=recreate sandboxes, and Nitro refuses those ($p-recreate-refused), because the runtime supervisor cannot stop a Nitro VM's CPUs"
+    return 0
+  fi
   w="$(first_worker)" || { result FAIL "$p-lease" "no Serving worker"; return 0; }
   m="$(machine_of "$w")"
   sid="$(pin_to "$w" create "$(vm "$rt" '"failover":{"policy":"recreate"}')")"; made "$sid"
@@ -403,14 +471,22 @@ f_stop_start() {
   [[ "$dry" == 1 ]] || sleep "$pause"
   stc="$(code_of "$(api POST "/v1/sandboxes/$s/start")")"
   [[ "$dry" == 1 ]] || wait_until 120 "$s answers after its start" answers "$s" || true
-  c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"; t1=$(now)
+  c1="$(count_of "$s" || true)"; b1="$(boot_id "$s")"; f="$(sh_in "$s" 'cat /root/marker' | tr -d '\n')"
+  # A count that has not moved since the stop is a counter slow to run
+  # again, or one that died: read it once more 2 s later before judging.
+  if [[ "$3" == kept && "$dry" != 1 && "${c0:-x}" =~ ^[0-9]+$ && "$c1" == "$c0" ]]; then
+    sleep 2
+    c1="$(count_of "$s" || true)"
+  fi
+  t1=$(now)
   echo "stop $sc; status after it ${st:-none}; start $stc; counter $c0 -> $c1 over $((t1 - t0))s (pause ${pause}s)${nocount:+, none started: $nocount}; boot $b0 -> $b1; file $f" | ev "$evf"
   [[ "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ ]] || ok=0
   if [[ "$3" == kept ]]; then
     [[ -n "$b0" && "$b0" == "$b1" && "${c0:-x}" =~ ^[0-9]+$ && "${c1:-x}" =~ ^[0-9]+$ ]] || ok=0
-    # On from where it was (not reset), and short of the time that passed
-    # by at least half the pause (it did not count while stopped).
-    [[ "$ok" == 1 ]] && (( c1 >= c0 && c1 - c0 <= t1 - t0 - pause / 2 )) || ok=0
+    # On from where it was (not reset) and still counting (a counter that
+    # died in the stop stays where it was), and short of the time that
+    # passed by at least half the pause (it did not count while stopped).
+    [[ "$ok" == 1 ]] && (( c1 > c0 && c1 - c0 <= t1 - t0 - pause / 2 )) || ok=0
     if [[ "$dry" == 1 || "$ok" == 1 ]]; then
       result PASS "$p-pause-resume" "stop/start kept the memory: counter $c0 -> $c1 over $((t1 - t0))s with a ${pause}s pause, same boot ID"
     elif [[ -n "$nocount" && "$sc" =~ ^2 && "$stc" =~ ^2 && "$st" =~ ^(stopped|paused)$ && -n "$b0" && "$b0" == "$b1" ]]; then
@@ -432,11 +508,12 @@ f_stop_start() {
 # multiprocessing, Chromium and PostgreSQL fail without /dev/shm. A guest
 # answers one line, "shm:<lines>:<type>:<options>:<write>:<mqueue>": how
 # many /dev/shm lines /proc/mounts has, the first one's type and options,
-# 1 when a write to /dev/shm reads back, and 1 when /dev/mqueue is
-# mounted. devshm_probe asks it in a VM the host can exec into;
-# conf_program asks it in a sealed one, where no exec runs.
+# 1 when a write to /dev/shm reads back, and 1 when /dev/mqueue is an
+# mqueue mount (POSIX message queues). devshm_probe asks it in a VM the
+# host can exec into; conf_program asks it in a sealed one, where no exec
+# runs.
 # shellcheck disable=SC2016 # the guest's shell expands it, not this one
-devshm_probe='l=$(grep "^[^ ]* /dev/shm " /proc/mounts); n=$(printf "%s" "$l" | grep -c .); w=0; echo m2e > /dev/shm/m2e-probe 2>/dev/null && [ "$(cat /dev/shm/m2e-probe 2>/dev/null)" = m2e ] && w=1; rm -f /dev/shm/m2e-probe; q=0; grep -qs "^[^ ]* /dev/mqueue " /proc/mounts && q=1; set -- $l; echo "shm:$n:${3:-none}:${4:-none}:$w:$q"'
+devshm_probe='l=$(grep "^[^ ]* /dev/shm " /proc/mounts); n=$(printf "%s" "$l" | grep -c .); w=0; echo m2e > /dev/shm/m2e-probe 2>/dev/null && [ "$(cat /dev/shm/m2e-probe 2>/dev/null)" = m2e ] && w=1; rm -f /dev/shm/m2e-probe; q=0; grep -qs "^[^ ]* /dev/mqueue mqueue " /proc/mounts && q=1; set -- $l; echo "shm:$n:${3:-none}:${4:-none}:$w:$q"'
 
 # devshm_why <answer>: what is wrong with a guest's answer, against what
 # both inits mount (one tmpfs with nosuid, nodev, noexec and the 64 MiB
@@ -453,7 +530,7 @@ devshm_why() {
     [[ -z "$miss" ]] || why+="options $op lack $miss; "
   fi
   [[ "$w" == 1 ]] || why+="a write to /dev/shm did not read back; "
-  [[ "$q" == 1 ]] || why+="no /dev/mqueue; "
+  [[ "$q" == 1 ]] || why+="no mqueue mount on /dev/mqueue; "
   echo "${why%; }"
 }
 
@@ -463,12 +540,12 @@ devshm_result() {
   local why
   echo "$1 $3: ${2:-no answer}" | ev_add "$sd/evidence/devshm.txt"
   if [[ "$dry" == 1 ]]; then
-    result PASS "$1" "$3: dry run (want one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k, a write that reads back, and /dev/mqueue)"
+    result PASS "$1" "$3: dry run (want one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k, a write that reads back, and an mqueue mount on /dev/mqueue)"
     return 0
   fi
   if [[ "$2" != shm:* ]]; then result NOT-PROVEN "$1" "$3: the guest gave no answer${2:+ ($2)}"; return 0; fi
   why="$(devshm_why "$2")"
-  if [[ -z "$why" ]]; then result PASS "$1" "$3: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; /dev/mqueue mounted ($2)"
+  if [[ -z "$why" ]]; then result PASS "$1" "$3: one /dev/shm, a tmpfs with nosuid,nodev,noexec,size=65536k; a write read back; mqueue on /dev/mqueue ($2)"
   else result FAIL "$1" "$3: $why ($2)"; fi
 }
 
@@ -653,7 +730,7 @@ s=[l[2]+':'+l[3]for l in m if l[1]=='/dev/shm']
 p='/dev/shm/m'
 try:open(p,'w').write(b);w=open(p).read()==b
 except OSError:w=0
-h='shm:%d:%s:%d:%d'%(len(s),(s+['none:none'])[0],w,'/dev/mqueue'in[l[1]for l in m])
+h='shm:%d:%s:%d:%d'%(len(s),(s+['none:none'])[0],w,['/dev/mqueue','mqueue']in[l[1:3]for l in m])
 d=(hashlib.sha256(e['M2E_CANARY'].encode()).hexdigest()+' '+b+' '+open(f).read()+' '+h).encode()
 for i in range(60):
  try:u.urlopen(u.Request(e['M2E_PUT'],d,method='PUT'),timeout=20);break
@@ -715,7 +792,7 @@ pinned_image() {
 # only, never into a log.
 presign_put() {
   [[ "$dry" == 1 ]] && { echo "https://$1.s3.amazonaws.com/$2?X-Amz-Signature=dry"; return 0; }
-  "${AEROL_PYTHON:-python3}" -I -c 'import boto3, sys
+  "${KIT_PY:-${AEROL_PYTHON:-python3}}" -I -c 'import boto3, sys
 print(boto3.client("s3", region_name="us-east-1").generate_presigned_url("put_object", Params={"Bucket": sys.argv[1], "Key": sys.argv[2]}, ExpiresIn=7200))' "$1" "$2"
 }
 # canary_put <bucket> <key> <want sha> <old boot>: "<boot ID> <disk marker>"

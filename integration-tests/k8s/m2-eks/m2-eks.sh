@@ -244,6 +244,12 @@ made_here=0
 CERT_MANAGER_VERSION=v1.21.3
 CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
 REGION=us-east-1
+# KIT_PY: the one python of the kit's helpers that need boto3
+# (../m2/spb_kms_aws.py at kms-up and kms-down, presign_put in proof.sh):
+# AEROL_PYTHON when set, else python3, never a mix. Run m2e-1207b's python3
+# became a new Homebrew python without boto3, and kms-up failed after 2.1 h
+# of spend; boto3_check now refuses such a run before anything is paid for.
+KIT_PY="${AEROL_PYTHON:-python3}"
 
 chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tree)/charts/aerolvm"; }
 ttl_hours() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ttl_hours"])' "$sd/estimate.json"; }
@@ -511,6 +517,8 @@ pool_room() {
 # cannot write is dropped and never runs), its handler errors and output,
 # cloud-final and the nodeadm units on this boot and the one before, the
 # setup script's aerolvm-nitro lines, and the instance's console output.
+# Each AWS call here has a connect and a read timeout (10 s, 30 s), so a
+# slow or unreachable endpoint cannot hold the step: it is evidence only.
 nitro_boot_evidence() {
   local m="$1" out="$sd/evidence/nitro-boot.txt" pid
   node_sh "$m" 'echo "== /proc/cmdline"; cat /proc/cmdline; echo "== boots"; journalctl --list-boots --no-pager 2>&1 | tail -n 5; echo "== grubby --info=ALL"; grubby --info=ALL 2>&1 | grep -E "^(index|kernel|args)="; echo "== boot entries"; grep -H "^options" /boot/loader/entries/*.conf 2>&1; echo "== user scripts"; ls -l /var/lib/cloud/instance/scripts/ /var/lib/cloud/scripts/per-boot/ /var/lib/aerolvm/ 2>&1; echo "== cloud-init.log, the parts and their errors"; grep -n -i -E "error|fail|warn|traceback|surrogate|handler|part-0" /var/log/cloud-init.log 2>&1 | tail -n 80; echo "== cloud-init-output.log"; tail -n 150 /var/log/cloud-init-output.log 2>&1; for b in -1 0; do echo "== journal, boot $b: cloud-final, nodeadm-config, nodeadm-run"; journalctl -b "$b" -u cloud-final -u nodeadm-config -u nodeadm-run --no-pager 2>&1 | tail -n 80; echo "== journal, boot $b: aerolvm-nitro"; journalctl -b "$b" --no-pager 2>&1 | grep "aerolvm-nitro:" | tail -n 40; done' | ev "$out"
@@ -518,25 +526,28 @@ nitro_boot_evidence() {
   pid="$(kr get node "$m" -o jsonpath='{.spec.providerID}' 2>/dev/null || true)"
   if [[ "$pid" =~ ^aws:///[^/]+/(i-[0-9a-f]+)$ ]]; then
     { echo "== EC2 console output, ${BASH_REMATCH[1]}"
-      aws ec2 get-console-output --region "$REGION" --instance-id "${BASH_REMATCH[1]}" --latest --query Output --output text 2>&1 | tail -n 300 || true
+      aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region "$REGION" --instance-id "${BASH_REMATCH[1]}" --latest --query Output --output text 2>&1 | tail -n 300 || true
     } | ev_add "$out"
   else echo "== EC2 console output: no instance ID in the node's providerID (${pid:-none})" | ev_add "$out"; fi
 }
 # nitro_console_by_tag: no Nitro machine became Ready, so no node names
 # one. The instances Karpenter made for the run's Nitro pool, found by
 # their tags (aerol:run, and karpenter.sh/nodepool m2e-nitro), and the EC2
-# console output of up to three of them, into evidence/nitro-boot.txt,
-# masked: a machine that never joined still shows how its boots went.
+# console output of the three launched last, into evidence/nitro-boot.txt,
+# masked: a machine that never joined still shows how its boots went. The
+# list comes newest first (one describe-instances call, sorted by its
+# --query), so when Karpenter tried many machines the latest tries are
+# read. The calls have timeouts, as in nitro_boot_evidence.
 nitro_console_by_tag() {
   local out="$sd/evidence/nitro-boot.txt" list id
   [[ "$dry" == 1 ]] && return 0
-  list="$(aws ec2 describe-instances --region "$REGION" \
+  list="$(aws ec2 describe-instances --cli-connect-timeout 10 --cli-read-timeout 30 --region "$REGION" \
     --filters "Name=tag:aerol:run,Values=$name" "Name=tag:karpenter.sh/nodepool,Values=m2e-nitro" \
-    --query 'Reservations[].Instances[].[InstanceId,State.Name,LaunchTime]' --output text 2>&1 || true)"
+    --query 'reverse(sort_by(Reservations[].Instances[], &LaunchTime))[].[InstanceId,State.Name,LaunchTime]' --output text 2>&1 || true)"
   { echo "== no Nitro machine Ready in 15 minutes; the run's Nitro instances, by tag"; echo "${list:-none}"; } | ev "$out"
-  for id in $(grep -oE 'i-[0-9a-f]{8,17}' <<<"$list" | sort -u | head -n 3); do
+  for id in $(grep -oE 'i-[0-9a-f]{8,17}' <<<"$list" | awk '!seen[$0]++' | head -n 3); do
     { echo "== EC2 console output, $id"
-      aws ec2 get-console-output --region "$REGION" --instance-id "$id" --latest --query Output --output text 2>&1 | tail -n 300 || true
+      aws ec2 get-console-output --cli-connect-timeout 10 --cli-read-timeout 30 --region "$REGION" --instance-id "$id" --latest --query Output --output text 2>&1 | tail -n 300 || true
     } | ev_add "$out"
   done
 }
@@ -743,10 +754,14 @@ kms_pcrs() {
   printf '{"HashAlgorithm":"SHA384","PCR0":"%s"}\n' "$pcr0" > "$f"
   echo "$f"
 }
-kms_aws() { # kms_aws <up|down> [args]: spb_kms_aws.py, masked, into the log
+kms_aws() { # kms_aws <up|down> [args]: spb_kms_aws.py on KIT_PY, masked, into the log
   local d=() rc=0
   [[ "$dry" == 1 ]] && d=(--dry-run)
-  python3 -I "$K8S/m2/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$name" --region "$REGION" --keys disk-env "${@:2}" 2>&1 |
+  if [[ "$dry" != 1 ]] && ! "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1; then
+    echo "kms-aws: spb_kms_aws.py $1 did NOT run: $KIT_PY has no boto3; $(kit_py_fix)" | tee -a "$sd/kms.log" >&2
+    return 1
+  fi
+  "$KIT_PY" -I "$K8S/m2/spb_kms_aws.py" ${d[@]+"${d[@]}"} "$1" --run "$name" --region "$REGION" --keys disk-env "${@:2}" 2>&1 |
     masked | tee -a "$sd/kms.log" >&2 || rc=$?
   return "$rc"
 }
@@ -759,12 +774,30 @@ step_kms_up() {
   kms_aws up --pcrs "$(kms_pcrs)" --out "$sd/kms/kms.env"
   say "kms-up: the run's issuer bucket, OIDC provider, role, disk key and env key (alias/aerol-itest-*-$name)"
 }
+# down_kms: in down, the KMS pieces kms-up made and kms-down did not remove
+# (a stop part way; kms-made says what was made, whatever the phases).
+# Pieces it cannot remove (no boto3, an AWS error) make down's result a
+# problem (exit 6), never a silent pass; down goes on either way, and the
+# KMS leak check after it reads with the AWS CLI, not python, so it still
+# runs and lists what is left.
+down_kms() {
+  if [[ "$dry" == 1 ]]; then
+    ! has confidential || echo "dry-run: (spb_kms_aws.py down again here if kms-up made pieces and kms-down did not remove them)" >&2
+  elif [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]]; then
+    step_kms_down
+    [[ -f "$sd/kms-done" ]] || down_failed=1
+  fi
+  return 0
+}
 step_kms_down() {
   same_account
   [[ "$dry" == 1 || -f "$sd/kms-made" ]] || return 0
   if kms_aws down; then
     [[ "$dry" == 1 ]] || : > "$sd/kms-done"
     say "kms-down: the KMS pieces removed; both keys scheduled for deletion (AWS waits 7 days and charges nothing meanwhile)"
+  elif ! "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1; then
+    result FAIL kms-down "spb_kms_aws.py down did NOT run: $KIT_PY has no boto3, so the run's KMS pieces may be LEFT; $(kit_py_fix), then run: AEROL_PYTHON=<a python with boto3> ./m2-eks.sh $name down"
+    return 0
   else
     result FAIL kms-down "spb_kms_aws.py down failed; down tries again"
     return 0
@@ -873,9 +906,25 @@ step_kvm_n1() {
   bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
   n1_stats kvm "$out/bench.log" "firecracker-cold=${M2E_N1_COLD:-20},firecracker-burst=${M2E_N1_BURST:-10},firecracker-exec=${M2E_N1_EXEC:-20}"
 }
+# nitro_cold_bar <stats file>: SP-B's go bar, a cold create under 2 s, here
+# end to end through the cluster's API, and no cold create failed (the p50
+# is of the creates that worked, and n1-stats' --need passes with half of
+# them). ../m4/n1-stats.py writes "firecracker-nitro-cold: n=20 failed=0
+# p50=1240 p90=1277 p99=1305": p50=, not "p50 " (run m2e-1207b read none
+# and failed a p50 of 1240 ms). A field it cannot read fails the bar.
+nitro_cold_bar() {
+  local line n="" failed="" p50="" re
+  line="$(grep -m1 '^firecracker-nitro-cold:' "$1" 2>/dev/null || true)"
+  re=' n=([0-9]+)'; [[ "$line" =~ $re ]] && n="${BASH_REMATCH[1]}"
+  re=' failed=([0-9]+)'; [[ "$line" =~ $re ]] && failed="${BASH_REMATCH[1]}"
+  re=' p50=([0-9]+)'; [[ "$line" =~ $re ]] && p50="${BASH_REMATCH[1]}"
+  if [[ -n "$p50" && "$failed" == 0 && "$p50" -lt 2000 ]]; then
+    result PASS nitro-n1-cold-bar "cold create p50 $p50 ms, failed=0 of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"
+  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms, failed=${failed:-unknown} of ${n:-unknown} (SP-B's bar: under 2000 ms, none failed)"; fi
+}
 step_nitro_n1() {
   gate
-  local out="$sd/evidence/nitro-n1" p50
+  local out="$sd/evidence/nitro-n1"
   mkdir -p "$out"
   bench_up firecracker-nitro
   : > "$out/bench.log"
@@ -885,11 +934,7 @@ step_nitro_n1() {
   bench exec "${M2E_N1_EXEC:-20}" "$out/bench.log"
   n1_stats nitro "$out/bench.log" "firecracker-nitro-cold=${M2E_N1_COLD:-20},firecracker-nitro-burst=${M2E_N1_BURST:-10},firecracker-nitro-exec=${M2E_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && return 0
-  # SP-B's go bar: a cold create under 2 s, here end to end through the
-  # cluster's API.
-  p50="$(grep -E '^firecracker-nitro-cold:' "$out/bench-stats.txt" | grep -oE 'p50 [0-9]+' | grep -oE '[0-9]+' || true)"
-  if [[ -n "$p50" && "$p50" -lt 2000 ]]; then result PASS nitro-n1-cold-bar "cold create p50 $p50 ms (SP-B's bar: under 2000 ms)"
-  else result FAIL nitro-n1-cold-bar "cold create p50 ${p50:-unknown} ms (SP-B's bar: under 2000 ms)"; fi
+  nitro_cold_bar "$out/bench-stats.txt"
   if grep -q '^N1 firecracker-nitro-warm ' "$out/bench.log"; then
     result INFO nitro-n1-parked "$(grep -E '^firecracker-nitro-warm(-miss)?:' "$out/bench-stats.txt" | tr '\n' ';')"
   else result FAIL nitro-n1-parked "no create came from the parked pool: $(grep -E '^firecracker-nitro-warm' "$out/bench-stats.txt" | tr '\n' ';')"; fi
@@ -914,7 +959,7 @@ step_nitro_features() {
 cluster_checks() {
   local p="$1" rt="$2"
   c_zones "$p" "$rt"
-  c_failover "$p" "$rt"
+  if [[ "$rt" == firecracker-nitro ]]; then c_recreate_refused "$p" "$rt"; else c_failover "$p" "$rt"; fi
   c_drain "$p" "$rt"
   c_egress "$p" "$rt"
   c_default_runtime "$p"
@@ -947,13 +992,7 @@ step_down() {
     k delete namespace "$workers" m2e-bench aerolvm-spa aerolvm-build --ignore-not-found --wait=true --timeout=10m >/dev/null || true
   fi
   record_ids || true
-  # The KMS pieces, if kms-up made some and kms-down did not remove them (a
-  # stop part way). Whatever the phases: kms-made says what was made.
-  if [[ "$dry" == 1 ]]; then
-    ! has confidential || echo "dry-run: (spb_kms_aws.py down again here if kms-up made pieces and kms-down did not remove them)" >&2
-  elif [[ -f "$sd/kms-made" && ! -f "$sd/kms-done" ]]; then
-    step_kms_down
-  fi
+  down_kms
   # This run's guest files; the source tarball stays (a cache by commit).
   if has nitro || has confidential; then
     x aws s3 rm --only-show-errors --region "$REGION" "s3://$(bucket_name)/k8s-m2e/$name/guest.tgz" || true
@@ -1000,32 +1039,44 @@ cost_check() {
 stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit 5; }
 
 # --- running steps -------------------------------------------------------------------
-# must_items: the items README.md's matrix tags must (its rows whose tag
-# starts with "must"), one per line; some are patterns (*-zones).
-must_items() {
-  local row tag cell
+# matrix_items [tag]: the items README.md's scenario matrix names, one per
+# line (some are patterns: *-zones): its rows under "## Scenario matrix"
+# whose tag starts with <tag>, or every row with no <tag>.
+matrix_items() {
+  local row tag cell in=0
   [[ -f "$HERE/README.md" ]] || return 0
   while IFS= read -r row; do
-    [[ "$row" == '| `'* ]] || continue
+    case "$row" in "## Scenario matrix"*) in=1; continue ;; "## "*) in=0; continue ;; esac
+    [[ "$in" == 1 && "$row" == '| `'* ]] || continue
     tag="${row%|}"; tag="${tag%"${tag##*[! ]}"}"; tag="${tag##*|}"; tag="${tag# }"
-    [[ "$tag" == must* ]] || continue
+    [[ "$tag" == "${1:-}"* ]] || continue
     cell="${row#| }"; cell="${cell%%|*}"
     grep -oE '`[^`]+`' <<<"$cell" | tr -d '`' || true
   done < "$HERE/README.md"
 }
+# must_items: the items the matrix tags must (a tag that starts "must").
+must_items() { matrix_items must; }
+# matched <item> <patterns>: the item is one of the patterns (one a line).
+matched() {
+  local p
+  while IFS= read -r p; do
+    # shellcheck disable=SC2053 # a matrix item can be a pattern
+    [[ -n "$p" && "$1" == $p ]] && return 0
+  done <<<"$2"
+  return 1
+}
 # not_proven_must: this run's NOT-PROVEN lines whose item is a must item,
-# as " <item> <item> ...", each once.
+# or has no row in the matrix at all (nobody said it may be skipped, so it
+# is not a go either; it is written <item>(no-row)), as " <item> ...",
+# each once.
 not_proven_must() {
-  local pats item p out=""
-  pats="$(must_items)"
+  local must all item out=""
+  must="$(must_items)"; all="$(matrix_items)"
   while read -r _ item _; do
-    while IFS= read -r p; do
-      # shellcheck disable=SC2053 # a matrix item can be a pattern
-      if [[ -n "$p" && "$item" == $p ]]; then
-        [[ " $out " == *" $item "* ]] || out+=" $item"
-        break
-      fi
-    done <<<"$pats"
+    if matched "$item" "$must"; then :
+    elif ! matched "$item" "$all"; then item="$item(no-row)"
+    else continue; fi
+    [[ " $out " == *" $item "* ]] || out+=" $item"
   done < <(tail -n "+$((results_from + 1))" "$sd/m2.txt" 2>/dev/null | grep '^NOT-PROVEN ' || true)
   echo "$out"
 }
@@ -1092,6 +1143,22 @@ stop_check() {
   check_pid=""
 }
 
+# boto3_check: an invocation that will make KMS pieces (kms-up) or use the
+# presigned link (conf-proof's presign_put) needs boto3 in KIT_PY: checked
+# before anything is paid for (run m2e-1207b: kms-up failed after 2.1 h of
+# spend). Never down or teardown: they must always run and tear the
+# cluster down (a missing boto3 there is down_kms's loud FAIL and exit 6),
+# and the teardown on exit runs this script again with teardown. Not an
+# estimate either (no AWS call). A dry run makes no AWS call, so it only
+# says what a real run would do.
+kit_py_fix() { echo "install it for that python ($KIT_PY -m pip install boto3), or set AEROL_PYTHON to a python that has it"; }
+boto3_check() {
+  [[ " ${steps[*]} " == *" kms-up "* || " ${steps[*]} " == *" conf-proof "* ]] || return 0
+  "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1 && return 0
+  if [[ "$dry" == 1 ]]; then echo "dry-run: ($KIT_PY has no boto3: a real run would refuse here; $(kit_py_fix))" >&2; return 0; fi
+  bad "the confidential phase's KMS helpers run on $KIT_PY, which has no boto3: $(kit_py_fix). Nothing was started"
+}
+boto3_check
 # The leak check after down needs an AWS CLI new enough to see EC2's
 # managed resources; a run that makes a cluster checks that first.
 if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
@@ -1174,7 +1241,7 @@ done
 # A NOT-PROVEN line fails nothing, so the exit codes stay as documented (0
 # is no FAIL; the owner's run notes and the exit tests read them). But a
 # must item that is not proven is not a go: the end names them, in m2.txt
-# too.
+# too, with any item the matrix has no row for.
 np="$(not_proven_must)"
 if [[ -n "$np" ]]; then
   result INFO not-proven-must "$(wc -w <<<"$np" | tr -d ' ') must item(s) NOT-PROVEN:$np"
