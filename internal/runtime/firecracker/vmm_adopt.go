@@ -511,7 +511,8 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 		// A parked VM (nitro_park.go) never has a record and is never
 		// kept, whatever the store says: it is killed as a stray below,
 		// and SweepNitroParked frees its TAP slot and run dir.
-		if rec, ok := d.discoverVM(ctx, pid, boot); ok && !recorded[rec.SandboxID] && !isNitroParkedID(rec.SandboxID) {
+		rec, found := d.discoverVM(ctx, pid, boot)
+		if found && !recorded[rec.SandboxID] && !isNitroParkedID(rec.SandboxID) {
 			recorded[rec.SandboxID] = true
 			if d.adoptVM(ctx, rec, keep) {
 				adopted[pid] = true
@@ -533,6 +534,11 @@ func (d *Driver) AdoptRunningVMs(ctx context.Context, keep VMMKeeper) int {
 		}
 		if err := kill(pid); err != nil {
 			d.logger.Warn("firecracker adopt: leftover VM not killed", "pid", pid, "error", err)
+			if found && isNitroParkedID(rec.SandboxID) {
+				// SweepNitroParked keeps its TAP slot, blocked, and the
+				// parked pool tries the kill again.
+				d.noteParkedAlive(rec.SandboxID, func() error { return kill(pid) })
+			}
 			continue
 		}
 		d.logger.Info("firecracker adopt: killed a VM no sandbox owns", "pid", pid)

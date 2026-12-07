@@ -23,7 +23,11 @@ type fakeParkedPool struct {
 	interval time.Duration
 	drained  int
 	gate     func() error
+	// noFirewall: the guest firewall did not come up.
+	noFirewall bool
 }
+
+func (f *fakeParkedPool) NetRulesEnabled() bool { return !f.noFirewall }
 
 func (f *fakeParkedPool) SweepNitroParked(context.Context) int {
 	f.calls = append(f.calls, "sweep")
@@ -59,13 +63,16 @@ func (f *fakeParkedPool) StopNitroParkedPool(context.Context) int {
 func TestWireNitroParkedPool(t *testing.T) {
 	entries := []config.NitroParkedPoolEntry{{Image: "python:3.12-slim", VCPUs: 1, MemoryMB: 512, Count: 2}}
 	for _, tc := range []struct {
-		name      string
-		backend   string
-		entries   []config.NitroParkedPoolEntry
-		startErr  error
-		wantCalls []string // after stop() runs
-		wantErr   string
-		wantLog   string
+		name     string
+		backend  string
+		entries  []config.NitroParkedPoolEntry
+		startErr error
+		// noFirewall: the guest firewall did not come up at start.
+		noFirewall bool
+		wantOff    int64
+		wantCalls  []string // after stop() runs
+		wantErr    string
+		wantLog    string
 	}{
 		{name: "kvm node: nothing", backend: config.FirecrackerBackendKVM, entries: entries},
 		{name: "nitro, pool off: the sweep only", backend: config.FirecrackerBackendNitro, wantCalls: []string{"sweep"}},
@@ -73,10 +80,13 @@ func TestWireNitroParkedPool(t *testing.T) {
 			wantCalls: []string{"sweep", "gate", "start", "stop"}, wantLog: "drained on shutdown"},
 		{name: "nitro, the pool cannot start", backend: config.FirecrackerBackendNitro, entries: entries,
 			startErr: errors.New("needs SB_TOOLBOX_BINARY_PATH"), wantCalls: []string{"sweep", "gate", "start"}, wantErr: "needs SB_TOOLBOX_BINARY_PATH"},
+		{name: "nitro, the firewall did not come up: sandboxd runs without the pool", backend: config.FirecrackerBackendNitro, entries: entries,
+			noFirewall: true, wantCalls: []string{"sweep"}, wantLog: "OFF; the guest firewall did not come up", wantOff: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
-			pool := &fakeParkedPool{startErr: tc.startErr, drained: 2}
+			pool := &fakeParkedPool{startErr: tc.startErr, drained: 2, noFirewall: tc.noFirewall}
+			metricNitroParkOff.Set(-1)
 			cfg := config.Config{FirecrackerBackend: tc.backend, FirecrackerNitroParkedPool: tc.entries,
 				FirecrackerNitroParkedPoolRefillInterval: 7 * time.Second}
 			floorErr := errors.New("egress deny floor for Firecracker guests: not installed yet")
@@ -93,6 +103,9 @@ func TestWireNitroParkedPool(t *testing.T) {
 					t.Fatalf("err = %v", err)
 				}
 				stop()
+			}
+			if tc.backend == config.FirecrackerBackendNitro && len(tc.entries) > 0 && metricNitroParkOff.Value() != tc.wantOff {
+				t.Fatalf("aerolvm_nitro_pool_off = %d, want %d", metricNitroParkOff.Value(), tc.wantOff)
 			}
 			if !slices.Equal(pool.calls, tc.wantCalls) {
 				t.Fatalf("calls %v, want %v", pool.calls, tc.wantCalls)
@@ -134,7 +147,7 @@ func TestRunGatesTheParkedPoolOnTheNodesFloor(t *testing.T) {
 
 // The TAP pool adapter frees the parked pool's slots by owner prefix and
 // hands back their names, so the driver can remove the TAP devices.
-func TestFirecrackerPoolAdapter_ReleaseOwnerPrefix(t *testing.T) {
+func TestFirecrackerPoolAdapter_ListOwnerPrefix(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	pool := tap.New(st)
@@ -142,15 +155,19 @@ func TestFirecrackerPoolAdapter_ReleaseOwnerPrefix(t *testing.T) {
 		t.Fatalf("Seed: %v", err)
 	}
 	adapter := &firecrackerPoolAdapter{inner: pool}
-	parked, err := adapter.Allocate(ctx, "nitro-parked:nitropark-0123456789abcdef", time.Now())
+	const owner = "nitro-parked:nitropark-0123456789abcdef"
+	parked, err := adapter.Allocate(ctx, owner, time.Now())
 	if err != nil {
 		t.Fatalf("Allocate: %v", err)
 	}
-	freed, err := adapter.ReleaseOwnerPrefix(ctx, "nitro-parked:")
-	if err != nil || len(freed) != 1 || freed[0].TapName != parked.TapName {
-		t.Fatalf("freed %+v err=%v, want %s", freed, err, parked.TapName)
+	listed, err := adapter.ListOwnerPrefix(ctx, "nitro-parked:")
+	if err != nil || len(listed) != 1 || listed[owner] == nil || listed[owner].TapName != parked.TapName {
+		t.Fatalf("listed %+v err=%v, want %s under %s", listed, err, parked.TapName, owner)
 	}
-	if _, err := adapter.ReleaseOwnerPrefix(ctx, "sb-"); err == nil {
+	if s, _ := adapter.Get(ctx, owner); s == nil {
+		t.Fatal("listing freed the slot")
+	}
+	if _, err := adapter.ListOwnerPrefix(ctx, "sb-"); err == nil {
 		t.Fatal("a prefix a sandbox ID can start with was taken")
 	}
 }

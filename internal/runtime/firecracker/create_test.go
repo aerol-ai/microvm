@@ -353,9 +353,11 @@ type fakeVMM struct {
 	killed   bool
 	cleaned  bool
 	stderrTl string
-	// onStart runs as Start is called; killErr is what Kill returns.
+	// onStart runs as Start is called; killErr is what Kill returns; kills
+	// counts the calls.
 	onStart func()
 	killErr error
+	kills   int
 }
 
 func (v *fakeVMM) APISocket() string  { return v.apiSocket }
@@ -377,7 +379,7 @@ func (v *fakeVMM) Shutdown(_ context.Context, _ time.Duration) error {
 	v.shutdown, v.graceful = true, true
 	return v.shutdownErr
 }
-func (v *fakeVMM) Kill() error { v.shutdown, v.killed = true, true; return v.killErr }
+func (v *fakeVMM) Kill() error { v.shutdown, v.killed = true, true; v.kills++; return v.killErr }
 func (v *fakeVMM) Cleanup() error {
 	v.cleaned = true
 	return v.cleanupErr

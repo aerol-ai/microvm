@@ -8828,38 +8828,40 @@ func (s *Store) ReleaseFirecrackerTapSlot(ctx context.Context, sandboxID string)
 	return nil
 }
 
-// ReleaseFirecrackerTapSlotsByOwnerPrefix returns to the pool every slot
-// whose owner starts with prefix, and reports them so the caller can remove
-// their host TAP devices. The Nitro parked pool keys its slots
-// "nitro-parked:<vm>" and frees them all at boot: its VMs never outlive a
-// sandboxd, and after a reboot nothing else names them. The prefix must
-// hold a ':', which no sandbox ID can (models.ValidateSandboxID), so a
-// sandbox's slot can never match. One statement: idempotent, and a second
-// call finds nothing.
-func (s *Store) ReleaseFirecrackerTapSlotsByOwnerPrefix(ctx context.Context, prefix string) ([]FirecrackerTapSlot, error) {
+// ListFirecrackerTapSlotsByOwnerPrefix reports every slot whose owner starts
+// with prefix, owner (SandboxID) included, and changes none. The Nitro
+// parked pool keys its slots "nitro-parked:<vm>" and, at boot, decides slot
+// by slot which to free (ReleaseFirecrackerTapSlot): one whose VM still
+// runs, or whose address the firewall could not clear, stays. The prefix
+// must hold a ':', which no sandbox ID can (models.ValidateSandboxID), so a
+// sandbox's slot can never match. A plain read, on the read-only pool: it is
+// no claim path, as each free that follows is keyed by its owner
+// (ReleaseFirecrackerTapSlot, on the writer), so a list older than a
+// concurrent change frees nothing but that owner's slot.
+func (s *Store) ListFirecrackerTapSlotsByOwnerPrefix(ctx context.Context, prefix string) ([]FirecrackerTapSlot, error) {
 	if !strings.Contains(prefix, ":") {
-		return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %q could match a sandbox ID; the prefix must hold a ':'", prefix)
+		return nil, fmt.Errorf("list firecracker tap slots by owner prefix: %q could match a sandbox ID; the prefix must hold a ':'", prefix)
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		UPDATE firecracker_tap_pool
-		SET sandbox_id = NULL, allocated_at = NULL
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT tap_name, cidr, host_ip, guest_ip, vsock_cid, sandbox_id, created_at
+		FROM firecracker_tap_pool
 		WHERE substr(sandbox_id, 1, ?) = ?
-		RETURNING tap_name, cidr, host_ip, guest_ip, vsock_cid, created_at
+		ORDER BY tap_name
 	`, len(prefix), prefix)
 	if err != nil {
-		return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %w", err)
+		return nil, fmt.Errorf("list firecracker tap slots by owner prefix: %w", err)
 	}
 	defer rows.Close()
 	var out []FirecrackerTapSlot
 	for rows.Next() {
 		var slot FirecrackerTapSlot
-		if err := rows.Scan(&slot.TapName, &slot.CIDR, &slot.HostIP, &slot.GuestIP, &slot.VsockCID, &slot.CreatedAt); err != nil {
-			return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %w", err)
+		if err := rows.Scan(&slot.TapName, &slot.CIDR, &slot.HostIP, &slot.GuestIP, &slot.VsockCID, &slot.SandboxID, &slot.CreatedAt); err != nil {
+			return nil, fmt.Errorf("list firecracker tap slots by owner prefix: %w", err)
 		}
 		out = append(out, slot)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("release firecracker tap slots by owner prefix: %w", err)
+		return nil, fmt.Errorf("list firecracker tap slots by owner prefix: %w", err)
 	}
 	return out, nil
 }

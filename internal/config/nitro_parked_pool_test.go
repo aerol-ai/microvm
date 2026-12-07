@@ -49,10 +49,13 @@ func TestLoadNitroParkedPool(t *testing.T) {
 			"SB_FIRECRACKER_NITRO_PARKED_POOL": `[{"image":"a","vcpus":1,"memory_mb":512,"count":5}]`}, wantErr: "at most half of SB_FIRECRACKER_TAP_POOL_SIZE (4)"},
 		{name: "a refill interval of 0", env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro", "SB_FIRECRACKER_NITRO_PARKED_POOL": one,
 			"SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL": "0s"}, wantErr: "REFILL_INTERVAL must be > 0"},
+		{name: "the guest firewall off refuses it: nothing could hold a parked VM shut", env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro",
+			"SB_FIRECRACKER_NITRO_PARKED_POOL": one, "SB_ENABLE_NETWORK_RULES": "false"}, wantErr: "needs SB_ENABLE_NETWORK_RULES=true"},
+		{name: "the guest firewall off with no pool is fine", env: map[string]string{"SB_FIRECRACKER_BACKEND": "nitro", "SB_ENABLE_NETWORK_RULES": "false"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SB_PAT_TOKEN", "operator-pat")
-			for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_MODE", "SB_FIRECRACKER_NITRO_PARKED_POOL", "SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", "SB_FIRECRACKER_TAP_POOL_SIZE"} {
+			for _, k := range []string{"SB_FIRECRACKER_BACKEND", "SB_FIRECRACKER_NITRO_MODE", "SB_FIRECRACKER_NITRO_PARKED_POOL", "SB_FIRECRACKER_NITRO_PARKED_POOL_REFILL_INTERVAL", "SB_FIRECRACKER_TAP_POOL_SIZE", "SB_ENABLE_NETWORK_RULES"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {

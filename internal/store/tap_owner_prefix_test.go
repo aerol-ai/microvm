@@ -8,30 +8,29 @@ import (
 	"time"
 )
 
-// The Nitro parked pool frees its TAP slots at boot by owner prefix
-// ("nitro-parked:<vm>"). Only owners with that exact prefix lose their slot:
-// a sandbox's slot (even one whose ID starts with the same letters), a
-// template's CID reservation and a free slot are left as they were. A
-// prefix a sandbox ID could start with is refused before any write.
-func TestReleaseFirecrackerTapSlotsByOwnerPrefix(t *testing.T) {
+// The Nitro parked pool lists its TAP slots at boot by owner prefix
+// ("nitro-parked:<vm>") and frees them one by one. Only owners with that
+// exact prefix are listed, each with its owner: a sandbox's slot (even one
+// whose ID starts with the same letters), a template's CID reservation and
+// a free slot are not. The list changes nothing. A prefix a sandbox ID
+// could start with is refused.
+func TestListFirecrackerTapSlotsByOwnerPrefix(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(300, 0).UTC()
 	for _, tc := range []struct {
-		name      string
-		owners    []string // one slot each, in seed order
-		prefix    string
-		wantFreed []string // tap names freed
-		wantKept  []string // owners that still hold a slot
-		wantErr   bool
+		name       string
+		owners     []string // one slot each, in seed order
+		prefix     string
+		wantListed []string // owners listed, sorted
+		wantErr    bool
 	}{
-		{name: "parked slots freed, every other owner kept",
-			owners:    []string{"nitro-parked:nitropark-a", "sb-1", "nitro-parked:nitropark-b", "template:t1", "nitropark-c"},
-			prefix:    "nitro-parked:",
-			wantFreed: []string{"tap0", "tap2"},
-			wantKept:  []string{"sb-1", "template:t1", "nitropark-c"}},
-		{name: "nothing parked", owners: []string{"sb-1"}, prefix: "nitro-parked:", wantKept: []string{"sb-1"}},
-		{name: "a prefix a sandbox ID could have", owners: []string{"sb-1"}, prefix: "sb-", wantKept: []string{"sb-1"}, wantErr: true},
-		{name: "the empty prefix", owners: []string{"sb-1"}, prefix: "", wantKept: []string{"sb-1"}, wantErr: true},
+		{name: "parked slots listed, no other owner",
+			owners:     []string{"nitro-parked:nitropark-a", "sb-1", "nitro-parked:nitropark-b", "template:t1", "nitropark-c"},
+			prefix:     "nitro-parked:",
+			wantListed: []string{"nitro-parked:nitropark-a", "nitro-parked:nitropark-b"}},
+		{name: "nothing parked", owners: []string{"sb-1"}, prefix: "nitro-parked:"},
+		{name: "a prefix a sandbox ID could have", owners: []string{"sb-1"}, prefix: "sb-", wantErr: true},
+		{name: "the empty prefix", owners: []string{"sb-1"}, prefix: "", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newTestStore(t)
@@ -49,35 +48,38 @@ func TestReleaseFirecrackerTapSlotsByOwnerPrefix(t *testing.T) {
 				}
 			}
 			before, _ := st.GetFirecrackerTapPoolStats(ctx)
-			freed, err := st.ReleaseFirecrackerTapSlotsByOwnerPrefix(ctx, tc.prefix)
+			listed, err := st.ListFirecrackerTapSlotsByOwnerPrefix(ctx, tc.prefix)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
 			}
-			var names []string
-			for _, s := range freed {
-				names = append(names, s.TapName)
-				if s.GuestIP == "" || s.VsockCID < 3 {
-					t.Fatalf("freed slot %+v lacks its address or CID", s)
+			var owners []string
+			for _, s := range listed {
+				owners = append(owners, s.SandboxID)
+				if s.GuestIP == "" || s.VsockCID < 3 || s.TapName == "" {
+					t.Fatalf("listed slot %+v lacks its address, CID or TAP", s)
 				}
 			}
-			slices.Sort(names)
-			if !slices.Equal(names, tc.wantFreed) {
-				t.Fatalf("freed %v, want %v", names, tc.wantFreed)
+			slices.Sort(owners)
+			if !slices.Equal(owners, tc.wantListed) {
+				t.Fatalf("listed %v, want %v", owners, tc.wantListed)
 			}
-			for _, owner := range tc.wantKept {
+			for _, owner := range tc.owners {
 				if slot, err := st.GetFirecrackerTapSlotBySandbox(ctx, owner); err != nil || slot == nil {
 					t.Fatalf("%s lost its slot (%v, %v)", owner, slot, err)
 				}
 			}
-			after, _ := st.GetFirecrackerTapPoolStats(ctx)
-			if after.Free != before.Free+len(tc.wantFreed) {
-				t.Fatalf("free slots %d -> %d, want +%d", before.Free, after.Free, len(tc.wantFreed))
+			if after, _ := st.GetFirecrackerTapPoolStats(ctx); after != before {
+				t.Fatalf("pool %+v -> %+v; a list must change nothing", before, after)
 			}
-			// A second sweep finds nothing: it is safe to run at every boot.
-			if !tc.wantErr {
-				again, err := st.ReleaseFirecrackerTapSlotsByOwnerPrefix(ctx, tc.prefix)
-				if err != nil || len(again) != 0 {
-					t.Fatalf("second sweep freed %v (err %v), want nothing", again, err)
+			// The sweep frees listed slots one by one, by owner, on the
+			// writer; the next list (read pool) sees each free at once.
+			for i, owner := range tc.wantListed {
+				if err := st.ReleaseFirecrackerTapSlot(ctx, owner); err != nil {
+					t.Fatal(err)
+				}
+				left, err := st.ListFirecrackerTapSlotsByOwnerPrefix(ctx, tc.prefix)
+				if err != nil || len(left) != len(tc.wantListed)-i-1 {
+					t.Fatalf("after freeing %s, listed %d (%v), want %d", owner, len(left), err, len(tc.wantListed)-i-1)
 				}
 			}
 		})

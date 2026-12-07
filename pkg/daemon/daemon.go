@@ -2265,16 +2265,17 @@ func (a *firecrackerPoolAdapter) Release(ctx context.Context, sandboxID string) 
 	return a.inner.Release(ctx, sandboxID)
 }
 
-// ReleaseOwnerPrefix frees the Nitro parked pool's leftover slots at boot
-// (fcruntime.Driver SweepNitroParked).
-func (a *firecrackerPoolAdapter) ReleaseOwnerPrefix(ctx context.Context, prefix string) ([]*fcruntime.TapSlot, error) {
-	slots, err := a.inner.ReleaseOwnerPrefix(ctx, prefix)
+// ListOwnerPrefix lists the Nitro parked pool's leftover slots at boot, by
+// owner, for the sweep to free one by one (fcruntime.Driver
+// SweepNitroParked).
+func (a *firecrackerPoolAdapter) ListOwnerPrefix(ctx context.Context, prefix string) (map[string]*fcruntime.TapSlot, error) {
+	slots, err := a.inner.ListOwnerPrefix(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*fcruntime.TapSlot, 0, len(slots))
-	for _, s := range slots {
-		out = append(out, adaptTapSlot(s))
+	out := make(map[string]*fcruntime.TapSlot, len(slots))
+	for owner, s := range slots {
+		out[owner] = adaptTapSlot(s)
 	}
 	return out, nil
 }

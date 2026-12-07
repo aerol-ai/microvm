@@ -56,6 +56,10 @@ type parkTapPool struct {
 	nilAlloc    bool
 	nilTransfer bool
 	relErr      error
+	// reuse hands a released slot out again before a new one, as the
+	// store does; free holds them.
+	reuse bool
+	free  []*TapSlot
 }
 
 func newParkTapPool() *parkTapPool { return &parkTapPool{owners: map[string]*TapSlot{}} }
@@ -76,6 +80,12 @@ func (p *parkTapPool) Allocate(_ context.Context, id string, _ time.Time) (*TapS
 	if p.cap > 0 && len(p.owners) >= p.cap {
 		return nil, capacity.NewSlotPoolExhausted("firecracker tap pool")
 	}
+	if p.reuse && len(p.free) > 0 {
+		s := p.free[0]
+		p.free = p.free[1:]
+		p.owners[id] = s
+		return s, nil
+	}
 	p.next++
 	n := p.next
 	s := &TapSlot{TapName: fmt.Sprintf("fctap%d", n), CIDR: fmt.Sprintf("172.16.%d.0/30", n),
@@ -89,6 +99,9 @@ func (p *parkTapPool) Release(_ context.Context, id string) error {
 	defer p.mu.Unlock()
 	if p.relErr != nil {
 		return p.relErr
+	}
+	if s, ok := p.owners[id]; ok && p.reuse {
+		p.free = append(p.free, s)
 	}
 	delete(p.owners, id)
 	return nil
@@ -124,17 +137,16 @@ func (p *parkTapPool) Transfer(_ context.Context, from, to string, _ time.Time) 
 	return s, nil
 }
 
-func (p *parkTapPool) ReleaseOwnerPrefix(_ context.Context, prefix string) ([]*TapSlot, error) {
+func (p *parkTapPool) ListOwnerPrefix(_ context.Context, prefix string) (map[string]*TapSlot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.prefixErr != nil {
 		return nil, p.prefixErr
 	}
-	var out []*TapSlot
+	out := map[string]*TapSlot{}
 	for owner, s := range p.owners {
 		if strings.HasPrefix(owner, prefix) {
-			out = append(out, s)
-			delete(p.owners, owner)
+			out[owner] = s
 		}
 	}
 	return out, nil
@@ -1519,9 +1531,8 @@ func TestNitroParkedEdges(t *testing.T) {
 		vm.handle = &fakeVMM{id: vm.id, shutdownErr: errors.New("timeout"), cleanupErr: errors.New("busy")}
 		pf.host.removeErr = errors.New("EBUSY")
 		pf.tap.relErr = errors.New("store busy")
-		pf.rules.clearErr = errors.New("nft: gone")
 		pf.d.endParkedVM(vm, vm.id, nitroParkedTapOwner(vm.id))
-		for _, want := range []string{"tap remove failed", "egress rules not cleared", "tap release failed", "run dir not removed"} {
+		for _, want := range []string{"tap remove failed", "tap release failed", "run dir not removed"} {
 			if !strings.Contains(logs.String(), want) {
 				t.Errorf("no %q in %s", want, logs.String())
 			}
