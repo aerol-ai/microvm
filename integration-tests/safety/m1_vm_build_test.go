@@ -171,7 +171,8 @@ func TestM1VMDryRunPrintsTheBuildAndEgressSteps(t *testing.T) {
 					"dry-run: on the VM: [build-user] ps -C buildkitd -o uid=; ps -C rootlesskit -o uid=; id -u aerolvm-build",
 					"dry-run: on the VM: [build-containerd-sock] as root: connect to /run/containerd/containerd.sock",
 					"as aerolvm-build (setpriv --reuid --regid --init-groups): id -u, test -w /run/containerd/containerd.sock, connect to it",
-					"dry-run: on the VM: [build-sandboxd-sock] ps -C sandboxd -o uid=; id -u sandboxd; as sandboxd (setpriv): id -u, test -w /run/containerd/containerd.sock",
+					"dry-run: on the VM: [build-sandboxd-sock] systemctl show -p MainPID --value sandboxd.service; its Uid, Gid and Groups from /proc/<pid>/status",
+					"with that uid, gid and those groups (setpriv --reuid --regid --groups): id -u, test -w /run/containerd/containerd.sock",
 					`dry-run: on the VM: [build-import] POST /v1/images/build {"dockerfile_content": "FROM public.ecr.aws/docker/library/alpine:3.20\nRUN echo avm-build-preflight > /avm-build.txt\n"}`,
 					`POST /v1/sandboxes/<id>/toolbox/process/execute {"command": "cat /avm-build.txt"} (want avm-build-preflight)`,
 					"dry-run: on the VM: [build-egress-metadata] the VM itself: PUT http://169.254.169.254/latest/api/token",
@@ -341,7 +342,7 @@ var m1VMGoodLines = []string{
 	"VMB build-units build_net=active buildkit=active buildkit_sock=yes waited_s=6",
 	"VMB build-user build_uid=998 buildkitd_uids=998 rootlesskit_uids=998,998",
 	"VMB build-containerd-sock socket=yes root_connect=connected as_user=yes write=no connect=denied",
-	"VMB build-sandboxd-sock user_uid=65531 sandboxd_uids=65531 socket=yes root_connect=connected as_user=yes write=no connect=denied",
+	"VMB build-sandboxd-sock user_uid=65531 main_pid=4242 main_uids=65531,65531,65531,65531 main_groups=61001,61000 socket=yes root_connect=connected as_user=yes write=no connect=denied",
 	"VMB build-import build=200 create=201 exec=200 read=ok image=aerolvm-build/ab12:latest",
 	"VMB build-egress-metadata host=reached build=502 step=blocked err=AVM_PROBE_BLOCKED n1 wget: download timed out",
 	"VMB build-egress-node host=reached build=502 step=blocked addr=172.31.5.9 err=AVM_PROBE_BLOCKED n1 wget: download timed out",
@@ -376,11 +377,11 @@ func TestM1VMGradeBuild(t *testing.T) {
 		{desc: "root cannot connect", check: "build-containerd-sock", line: "VMB build-containerd-sock socket=yes root_connect=error-ECONNREFUSED as_user=yes write=no connect=denied", want: "NOT-PROVEN", says: "even as root"},
 		{desc: "not as the build user", check: "build-containerd-sock", line: "VMB build-containerd-sock socket=yes root_connect=connected as_user=no write=unknown connect=unknown", want: "NOT-PROVEN", says: "could not run as aerolvm-build"},
 		{desc: "no socket", check: "build-containerd-sock", line: "VMB build-containerd-sock socket=no root_connect=error-ENOENT as_user=yes write=no connect=error-ENOENT", want: "NOT-PROVEN", says: "no containerd socket"},
-		{desc: "sandboxd user can write", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 sandboxd_uids=65531 socket=yes root_connect=connected as_user=yes write=yes connect=connected", want: "FAIL", says: "the sandboxd user can use containerd's socket"},
-		{desc: "sandboxd as root", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 sandboxd_uids=0 socket=yes root_connect=connected as_user=yes write=no connect=denied", want: "FAIL", says: "sandboxd runs as uid 0"},
-		{desc: "no sandboxd user", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=none sandboxd_uids=0 socket=yes root_connect=connected as_user=no write=unknown connect=unknown", want: "FAIL", says: "no sandboxd user"},
-		{desc: "no sandboxd process", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 sandboxd_uids=none socket=yes root_connect=connected as_user=yes write=no connect=denied", want: "NOT-PROVEN"},
-		{desc: "sandboxd user: connect failed another way", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 sandboxd_uids=65531 socket=yes root_connect=connected as_user=yes write=no connect=error-EIO", want: "NOT-PROVEN"},
+		{desc: "sandboxd's main process can write", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 main_pid=4242 main_uids=65531,65531,65531,65531 main_groups=61001,61000 socket=yes root_connect=connected as_user=yes write=yes connect=connected", want: "FAIL", says: "sandboxd's main process can use containerd's socket"},
+		{desc: "sandboxd's main process as root", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 main_pid=4242 main_uids=0,0,0,0 main_groups=0 socket=yes root_connect=connected as_user=yes write=no connect=denied", want: "FAIL", says: "main process (pid 4242) runs as uid 0"},
+		{desc: "no sandboxd user", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=none main_pid=4242 main_uids=0,0,0,0 main_groups=none socket=yes root_connect=connected as_user=no write=unknown connect=unknown", want: "FAIL", says: "no sandboxd user"},
+		{desc: "sandboxd.service has no main process", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 main_pid=0 main_uids=none main_groups=none socket=yes root_connect=connected as_user=yes write=no connect=denied", want: "NOT-PROVEN", says: "sandboxd.service has no main process to read (MainPID 0)"},
+		{desc: "sandboxd's main process: connect failed another way", check: "build-sandboxd-sock", line: "VMB build-sandboxd-sock user_uid=65531 main_pid=4242 main_uids=65531,65531,65531,65531 main_groups=61001,61000 socket=yes root_connect=connected as_user=yes write=no connect=error-EIO", want: "NOT-PROVEN"},
 		{desc: "build failed", check: "build-import", line: "VMB build-import build=502 create=skip exec=skip read=none image=none err=pull access denied for 123456789012.dkr.ecr.us-east-1.amazonaws.com/x", want: "FAIL", says: "the build failed (HTTP 502): pull access denied for <account>.dkr.ecr"},
 		{desc: "no answer", check: "build-import", line: "VMB build-import build=000 create=skip exec=skip read=none image=none err=connection refused", want: "NOT-PROVEN", says: "the API did not answer the build"},
 		{desc: "create failed", check: "build-import", line: "VMB build-import build=200 create=500 exec=skip read=none image=aerolvm-build/x:latest err=boom", want: "FAIL", says: "a sandbox from it failed (HTTP 500)"},
@@ -585,6 +586,9 @@ type m1VMWorld struct {
 	twoA, twoB   string            // build A's and build B's outcome
 	twoSerial    bool              // B scanned before A listened
 	twoAOutside  bool              // A's address is not in the /24 B scanned
+	sdPID        string            // sandboxd.service's MainPID ("" = 4242; "0" = no main process)
+	sdUid        string            // its uid in /proc ("" = 65531, the sandboxd user)
+	sdGroups     string            // its Groups in /proc ("" = "61001 61000", the unit's SupplementaryGroups)
 	want         map[string]string
 }
 
@@ -601,7 +605,13 @@ var m1VMWorlds = []m1VMWorld{
 	{name: "sock-connect-error", env: map[string]string{"W_SOCK_CONNECT": "error-EIO"}, want: map[string]string{"build-containerd-sock": "NOT-PROVEN"}},
 	{name: "setpriv-keeps-root", env: map[string]string{"W_SETPRIV_KEEPS_ROOT": "1"}, want: map[string]string{"build-containerd-sock": "NOT-PROVEN", "build-sandboxd-sock": "NOT-PROVEN"}},
 	{name: "no-containerd-sock", noSock: true, want: map[string]string{"build-containerd-sock": "NOT-PROVEN", "build-sandboxd-sock": "NOT-PROVEN"}},
-	{name: "sandboxd-root", env: map[string]string{"W_PS_SANDBOXD": "0"}, want: map[string]string{"build-sandboxd-sock": "FAIL"}},
+	// Every world's ps lists three processes named sandboxd, as a real
+	// split install has: sandboxd (65531), the egress gateway (997) and a
+	// WASM worker (61000). Only sandboxd.service's main process counts.
+	{name: "sandboxd-root", sdUid: "0", want: map[string]string{"build-sandboxd-sock": "FAIL"}},
+	{name: "sandboxd-wrong-user", sdUid: "997", want: map[string]string{"build-sandboxd-sock": "FAIL"}},
+	{name: "sandboxd-not-running", sdPID: "0", want: map[string]string{"build-sandboxd-sock": "NOT-PROVEN"}},
+	{name: "sandboxd-unit-sock-group", sdGroups: "61001 61000 990", env: map[string]string{"W_SOCK_GID": "990"}, want: map[string]string{"build-sandboxd-sock": "FAIL"}},
 	{name: "sandboxd-sock-writable", env: map[string]string{"W_SD_SOCK_WRITE": "yes"}, want: map[string]string{"build-sandboxd-sock": "FAIL"}},
 	{name: "import-stale", importFile: "avm-build-stale", want: map[string]string{"build-import": "FAIL"}},
 	{name: "import-build-fails", importErr: "pull access denied for 123456789012.dkr.ecr.us-east-1.amazonaws.com/base", want: map[string]string{"build-import": "FAIL"}},
@@ -650,15 +660,21 @@ func m1VMWorldByName(t *testing.T, name string) m1VMWorld {
 
 // m1VMStubs are the VM's commands vm-build.py calls, as sh scripts that
 // read the world's W_* settings. setpriv sets W_AS to the uid it switches
-// to (unless W_SETPRIV_KEEPS_ROOT=1), and id, test and the socket connect
-// answer for that user (998 aerolvm-build, 65531 sandboxd). wget is the
-// build steps' (the fake sandboxd runs each egress step's RUN line with
-// it): W_WGET_PUBLIC is the public file in every step, W_WGET_PUBLIC_ONLY
-// in the public check's own step only.
+// to (unless W_SETPRIV_KEEPS_ROOT=1) and W_GROUPS to the groups it is
+// given (--groups; --init-groups gives the user's /etc/group groups, none
+// here), and id, test and the socket connect answer for that user: root
+// (0) and a member of the socket's group (W_SOCK_GID) may use it, and
+// otherwise the knobs say (998 aerolvm-build, 65531 sandboxd). wget is
+// the build steps' (the fake sandboxd runs each egress step's RUN line
+// with it): W_WGET_PUBLIC is the public file in every step,
+// W_WGET_PUBLIC_ONLY in the public check's own step only.
 var m1VMStubs = map[string]string{
 	"systemctl": `case "$1 $2" in
   "is-active aerolvm-build-net.service") s="${W_UNIT_NET:-active}" ;;
   "is-active buildkit.service") s="${W_UNIT_BK:-active}" ;;
+  "show -p")
+    [ "$*" = "show -p MainPID --value sandboxd.service" ] && { echo "${W_SD_MAINPID:-4242}"; exit 0; }
+    echo "systemctl stub: $*" >&2; exit 1 ;;
   *) s=unknown ;;
 esac
 echo "$s"
@@ -667,7 +683,7 @@ echo "$s"
 	"ps": `case "$2" in
   buildkitd) l="${W_PS_BUILDKITD-998}" ;;
   rootlesskit) l="${W_PS_ROOTLESSKIT-998 998}" ;;
-  sandboxd) l="${W_PS_SANDBOXD-65531}" ;;
+  sandboxd) l="65531 997 61000" ;;
   *) l="" ;;
 esac
 for u in $l; do echo "  $u"; done
@@ -679,20 +695,32 @@ for u in $l; do echo "  $u"; done
   *) echo "id stub: $*" >&2; exit 1 ;;
 esac
 `,
-	"setpriv": `uid=""
+	"setpriv": `uid="" groups=""
 while [ $# -gt 0 ] && [ "$1" != -- ]; do
-  case "$1" in --reuid=*) uid="${1#--reuid=}" ;; esac
+  case "$1" in
+    --reuid=*) uid="${1#--reuid=}" ;;
+    --groups=*) groups="${1#--groups=}" ;;
+  esac
   shift
 done
 shift
-[ "${W_SETPRIV_KEEPS_ROOT:-0}" = 1 ] || export W_AS="$uid"
+[ "${W_SETPRIV_KEEPS_ROOT:-0}" = 1 ] || export W_AS="$uid" W_GROUPS="$groups"
+sock_ok() {
+  [ "${W_AS:-}" = 0 ] && return 0
+  [ -n "${W_SOCK_GID:-}" ] && case ",${W_GROUPS:-}," in *",$W_SOCK_GID,"*) return 0 ;; esac
+  return 1
+}
 if [ -n "${W_AS:-}" ] && [ "$2" = -I ] && [ "$3" = -c ]; then
-  if [ "$W_AS" = 65531 ]; then echo "${W_SD_SOCK_CONNECT:-denied}"; else echo "${W_SOCK_CONNECT:-denied}"; fi
+  if sock_ok; then echo connected
+  elif [ "$W_AS" = 65531 ]; then echo "${W_SD_SOCK_CONNECT:-denied}"
+  else echo "${W_SOCK_CONNECT:-denied}"; fi
   exit 0
 fi
 exec "$@"
 `,
 	"test": `if [ "$1" = -w ] && [ -n "${W_AS:-}" ]; then
+  [ "$W_AS" = 0 ] && exit 0
+  [ -n "${W_SOCK_GID:-}" ] && case ",${W_GROUPS:-}," in *",$W_SOCK_GID,"*) exit 0 ;; esac
   if [ "$W_AS" = 65531 ]; then w="${W_SD_SOCK_WRITE:-no}"; else w="${W_SOCK_WRITE:-no}"; fi
   [ "$w" = yes ]; exit $?
 fi
@@ -969,6 +997,25 @@ func m1VMWorldRun(t *testing.T, m1 string, w m1VMWorld) (map[string]string, stri
 	mustWrite(t, bk, "")
 	pat := filepath.Join(dir, "pat")
 	mustWrite(t, pat, "t6-pat\n")
+	// sandboxd.service's main process, as /proc shows it.
+	proc := filepath.Join(dir, "proc")
+	pid, uid, groups := "4242", "65531", "61001 61000"
+	if w.sdPID != "" {
+		pid = w.sdPID
+	}
+	if w.sdUid != "" {
+		uid = w.sdUid
+	}
+	if w.sdGroups != "" {
+		groups = w.sdGroups
+	}
+	if pid != "0" {
+		if err := os.MkdirAll(filepath.Join(proc, pid), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(proc, pid, "status"), "Name:\tsandboxd\nUid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+
+			"\nGid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+"\nGroups:\t"+groups+"\n")
+	}
 	fake := &m1VMFake{w: w, bin: bin, pat: "t6-pat", files: map[string]map[string]string{}, boxes: map[string]string{}}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
@@ -986,8 +1033,8 @@ func m1VMWorldRun(t *testing.T, m1 string, w m1VMWorld) (map[string]string, stri
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", filepath.Join(m1, "vm-build.py"), "--pat-file", pat, "--url", srv.URL,
 		"--nonce", "t6w", "--wait", "0", "--containerd-sock", sock, "--buildkit-sock", bk, "--metadata", md,
-		"--public-url", srv.URL+"/public/APKINDEX.tar.gz", "--node-addr", "127.0.0.1", "--toolbox-port", fmt.Sprint(tbPort))
-	cmd.Env = append(m4Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		"--public-url", srv.URL+"/public/APKINDEX.tar.gz", "--node-addr", "127.0.0.1", "--toolbox-port", fmt.Sprint(tbPort), "--proc", proc)
+	cmd.Env = append(m4Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "W_SD_MAINPID="+pid)
 	for k, v := range w.env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
@@ -1348,12 +1395,18 @@ func TestM1VMMutantsAreCaught(t *testing.T) {
 			m1VMMutation{"vm-n1.sh", `if [[ "$w" == yes || "$c" == connected ]]`, `if [[ "$c" == connected ]]`}},
 		{"build-containerd-sock", "world:sock-connect-error", "review m17: the grade passes a connect that failed another way",
 			m1VMMutation{"vm-n1.sh", `elif [[ "$w" == no && "$c" == denied ]]`, `elif [[ "$w" == no ]]`}},
-		{"build-sandboxd-sock", "world:sandboxd-root", "vm-build.py reads another program's uids as sandboxd's",
-			m1VMMutation{"vm-build.py", `sandboxd_uids=uids("sandboxd")`, `sandboxd_uids=uids("aerolvm-rootd")`}},
-		{"build-sandboxd-sock", "world:sandboxd-root", "the grade does not check the user sandboxd runs as",
-			m1VMMutation{"vm-n1.sh", `if [[ "$s" != "$a" ]]; then echo "FAIL sandboxd runs as uid`, `if [[ "$s" == x ]]; then echo "FAIL sandboxd runs as uid`}},
+		{"build-sandboxd-sock", "world:good", "review: drop the MainPID filter; every process named sandboxd counts (the gateway is 997)",
+			m1VMMutation{"vm-build.py", `main_uids=",".join(main_uids) or "none"`, `main_uids=uids("sandboxd")`}},
+		{"build-sandboxd-sock", "world:sandboxd-not-running", "review: treat MainPID 0 as PASS (assume the unit's user)",
+			m1VMMutation{"vm-build.py", `main_uids=",".join(main_uids) or "none"`, `main_uids=",".join(main_uids) or uid`}},
+		{"build-sandboxd-sock", "world:sandboxd-not-running", "the grade does not stop when there is no main process",
+			m1VMMutation{"vm-n1.sh", `if [[ -z "$b" || "$b" == none ]]; then echo "NOT-PROVEN sandboxd.service has no main process`, `if false; then echo "NOT-PROVEN sandboxd.service has no main process`}},
+		{"build-sandboxd-sock", "world:sandboxd-wrong-user", "the grade does not check the user sandboxd's main process runs as",
+			m1VMMutation{"vm-n1.sh", `if [[ "$s" != "$a" ]]; then echo "FAIL sandboxd.service's main process`, `if [[ "$s" == x ]]; then echo "FAIL sandboxd.service's main process`}},
+		{"build-sandboxd-sock", "world:sandboxd-unit-sock-group", "review P3: the probe takes /etc/group's groups, not the main process's",
+			m1VMMutation{"vm-build.py", `ids = (main_uids[0], gids[0], groups) if main_uids and gids else None`, `ids = None`}},
 		{"build-sandboxd-sock", "world:sandboxd-sock-writable", "vm-build.py probes the build user instead of sandboxd's",
-			m1VMMutation{"vm-build.py", `**sock_facts(a, SANDBOXD_USER))`, `**sock_facts(a, BUILD_USER))`}},
+			m1VMMutation{"vm-build.py", `**sock_facts(a, SANDBOXD_USER, ids))`, `**sock_facts(a, BUILD_USER))`}},
 		{"build-import", "world:import-stale", "vm-build.py takes any built file as the RUN step's",
 			m1VMMutation{"vm-build.py", `read = "ok" if got == want else`, `read = "ok" if got.startswith("avm-build-") else`}},
 		{"build-import", "world:import-stale", "the grade passes a wrong file",

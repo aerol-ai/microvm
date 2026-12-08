@@ -17,9 +17,10 @@ It decides nothing. It prints one fact line per check,
   build-units            aerolvm-build-net.service and buildkit.service active
   build-user             the uid of every buildkitd, and aerolvm-build's uid
   build-containerd-sock  can aerolvm-build write (connect to) containerd's socket
-  build-sandboxd-sock    the uid of every sandboxd, and can the sandboxd user
-                         write (connect to) containerd's socket: if not, an
-                         import can only go through the root helper
+  build-sandboxd-sock    the uids of sandboxd.service's main process, and can
+                         it, with its own groups, write (connect to)
+                         containerd's socket: if not, an import can only go
+                         through the root helper
   build-import           POST /v1/images/build (FROM alpine, one RUN writes a
                          file), a sandbox from the built image, the file read
   build-egress-metadata  a build step calls 169.254.169.254; the VM itself
@@ -284,10 +285,12 @@ def check_user(a):
          buildkitd_uids=uids("buildkitd"), rootlesskit_uids=uids("rootlesskit"))
 
 
-def sock_facts(a, user):
-    """What user can do with containerd's socket, as facts: is it a socket,
-    can root connect (the control), does setpriv run as the user (the
-    control), and the user's test -w and connect."""
+def sock_facts(a, user, ids=None):
+    """What a user can do with containerd's socket, as facts: is it a
+    socket, can root connect (the control), does setpriv run as the user
+    (the control), and the user's test -w and connect. ids is (uid, gid,
+    groups) to run with, exactly as a process runs (read from /proc);
+    without it, the user's own uid, gid and /etc/group groups."""
     py = sys.executable or "python3"
     try:
         is_sock = stat.S_ISSOCK(os.stat(a.containerd_sock).st_mode)
@@ -296,16 +299,21 @@ def sock_facts(a, user):
     f = {"socket": "yes" if is_sock else "no",
          "root_connect": run([py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none",
          "as_user": "no", "write": "unknown", "connect": "unknown"}
-    rc_u, uid = run(["id", "-u", user])
-    rc_g, gid = run(["id", "-g", user])
-    if rc_u == 0 and rc_g == 0 and uid.isdigit() and gid.isdigit():
+    if ids:
+        uid, gid, groups = ids
+        su = ["setpriv", "--reuid=" + uid, "--regid=" + gid] + (["--groups=" + ",".join(groups)] if groups else ["--clear-groups"]) + ["--"]
+    else:
+        rc_u, uid = run(["id", "-u", user])
+        rc_g, gid = run(["id", "-g", user])
+        if not (rc_u == 0 and rc_g == 0 and uid.isdigit() and gid.isdigit()):
+            return f
         su = ["setpriv", "--reuid=" + uid, "--regid=" + gid, "--init-groups", "--"]
-        # The control: setpriv works, and what runs under it is the user.
-        # Without it, a "not writable" could be setpriv failing.
-        if run(su + ["id", "-u"])[1] == uid:
-            f["as_user"] = "yes"
-            f["write"] = "yes" if run(su + ["test", "-w", a.containerd_sock])[0] == 0 else "no"
-            f["connect"] = run(su + [py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none"
+    # The control: setpriv works, and what runs under it is the user.
+    # Without it, a "not writable" could be setpriv failing.
+    if run(su + ["id", "-u"])[1] == uid:
+        f["as_user"] = "yes"
+        f["write"] = "yes" if run(su + ["test", "-w", a.containerd_sock])[0] == 0 else "no"
+        f["connect"] = run(su + [py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none"
     return f
 
 
@@ -317,14 +325,43 @@ def check_sock(a):
     fact("build-containerd-sock", **sock_facts(a, BUILD_USER))
 
 
+def main_process(a, unit):
+    """unit's main process: (its pid, the fields of /proc/<pid>/status).
+    The pid is "0" when the unit has none (stopped, or between restarts)."""
+    _, pid = run(["systemctl", "show", "-p", "MainPID", "--value", unit])
+    pid = pid if pid.isdigit() else "0"
+    st = {}
+    if pid != "0":
+        try:
+            with open(os.path.join(a.proc, pid, "status")) as fh:
+                for line in fh:
+                    k, _, v = line.partition(":")
+                    st[k] = v.split()
+        except OSError:
+            pass
+    return pid, st
+
+
 def check_sandboxd_sock(a):
+    """sandboxd.service's main process, not every process named sandboxd:
+    the egress gateway and the WASM workers are the same binary, run as
+    users of their own. Its uids and groups come from /proc, so the probe
+    runs with exactly the groups the unit gives it (SupplementaryGroups)."""
     if a.dry:
-        plan("build-sandboxd-sock", "ps -C sandboxd -o uid=; id -u %s; as %s (setpriv): id -u, test -w %s, connect to it "
-             "(sandboxd cannot import by itself; the root helper does)" % (SANDBOXD_USER, SANDBOXD_USER, a.containerd_sock))
+        plan("build-sandboxd-sock", "systemctl show -p MainPID --value sandboxd.service; its Uid, Gid and Groups from "
+             "/proc/<pid>/status; id -u %s; with that uid, gid and those groups (setpriv --reuid --regid --groups): "
+             "id -u, test -w %s, connect to it (sandboxd cannot import by itself; the root helper does)"
+             % (SANDBOXD_USER, a.containerd_sock))
         return
+    pid, st = main_process(a, "sandboxd.service")
     rc, uid = run(["id", "-u", SANDBOXD_USER])
-    fact("build-sandboxd-sock", user_uid=uid if rc == 0 and uid.isdigit() else "none",
-         sandboxd_uids=uids("sandboxd"), **sock_facts(a, SANDBOXD_USER))
+    main_uids = [x for x in st.get("Uid", []) if x.isdigit()]
+    gids = [x for x in st.get("Gid", []) if x.isdigit()]
+    groups = [x for x in st.get("Groups", []) if x.isdigit()]
+    ids = (main_uids[0], gids[0], groups) if main_uids and gids else None
+    fact("build-sandboxd-sock", user_uid=uid if rc == 0 and uid.isdigit() else "none", main_pid=pid,
+         main_uids=",".join(main_uids) or "none", main_groups=",".join(groups) or "none",
+         **sock_facts(a, SANDBOXD_USER, ids))
 
 
 def read_back(api, image, cmd):
@@ -532,6 +569,7 @@ def main():
     ap.add_argument("--public-url", default=PUBLIC_URL)
     ap.add_argument("--node-addr", help="the VM's private address (default: its default route's source address)")
     ap.add_argument("--toolbox-port", type=int, default=TOOLBOX_PORT)
+    ap.add_argument("--proc", default="/proc")
     a = ap.parse_args()
     nonce = a.nonce or "n" + secrets.token_hex(4)
     a.nonce_shown = nonce

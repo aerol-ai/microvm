@@ -146,7 +146,7 @@ never `PASS`.
 | `build-units` | `aerolvm-build-net.service` and `buildkit.service` are active |
 | `build-user` | every `buildkitd` runs as the `aerolvm-build` user, none as root |
 | `build-containerd-sock` | `aerolvm-build` cannot write or connect to `/run/containerd/containerd.sock` (a connect that fails any other way proves nothing); root can connect (the control) |
-| `build-sandboxd-sock` | every `sandboxd` runs as the `sandboxd` user, and that user cannot write or connect to the socket either. So sandboxd cannot import a build by itself: the root helper does |
+| `build-sandboxd-sock` | the main process of `sandboxd.service` (its `MainPID`) runs as the `sandboxd` user, and with the groups it runs with (read from `/proc`) it cannot write or connect to the socket either. So sandboxd cannot import a build by itself: the root helper does. Other processes of the same binary, such as the egress gateway and the WASM workers, run as their own users and are not this check's. No main process is `NOT-PROVEN` |
 | `build-import` | `POST /v1/images/build` with `FROM alpine` and one `RUN` that writes a file; a sandbox from the built image reads the file back. With `build-sandboxd-sock`, this shows the import went through the root helper |
 | `build-egress-metadata` | a build step that calls 169.254.169.254 fails; the VM itself reaches it (the control) |
 | `build-egress-node` | a build step that calls a listener on the VM's own private address fails; the VM itself reaches it |

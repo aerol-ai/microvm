@@ -120,7 +120,7 @@ grade_sock() {
 # FAIL: the VM answered, and the answer is wrong. NOT-PROVEN: no answer, or
 # a control failed, so the result proves nothing either way.
 grade_one() {
-  local c="$1" l="$2" a b s h e t
+  local c="$1" l="$2" a b s h e t p
   if [[ -z "$l" ]]; then echo "NOT-PROVEN no $c line from the VM: it never got that far (see vm-report.txt)"; return 0; fi
   e="$(fact_of "$l" err)"
   case "$c" in
@@ -141,18 +141,21 @@ grade_one() {
     build-containerd-sock)
       grade_sock "$l" aerolvm-build ;;
     build-sandboxd-sock)
-      # sandboxd's own user may not use containerd's socket, and sandboxd
-      # runs as that user: then a build reaches containerd only through
-      # the root helper (the gate) that build-import goes through.
-      h="$(grade_sock "$l" "the sandboxd user")"
-      a="$(fact_of "$l" user_uid)" b="$(fact_of "$l" sandboxd_uids)"
+      # sandboxd.service's main process (not every process named sandboxd:
+      # the egress gateway and the WASM workers are the same binary, run
+      # as users of their own) must run as the sandboxd user, and with the
+      # groups it runs with may not use containerd's socket: then a build
+      # reaches containerd only through the root helper (the gate) that
+      # build-import goes through.
+      h="$(grade_sock "$l" "sandboxd's main process")"
+      a="$(fact_of "$l" user_uid)" p="$(fact_of "$l" main_pid)" b="$(fact_of "$l" main_uids)"
       if [[ "$h" == FAIL* ]]; then echo "$h"; return 0; fi
       if ! num "$a" || [[ "$a" == 0 ]]; then echo "FAIL no sandboxd user (not root) on the VM: $a"; return 0; fi
-      if [[ -z "$b" || "$b" == none ]]; then echo "NOT-PROVEN no sandboxd process to check"; return 0; fi
+      if [[ -z "$b" || "$b" == none ]]; then echo "NOT-PROVEN sandboxd.service has no main process to read (MainPID ${p:-none}): $e"; return 0; fi
       for s in ${b//,/ }; do
-        if [[ "$s" != "$a" ]]; then echo "FAIL sandboxd runs as uid $s, not the sandboxd user ($a), so it could import past the gate; uids $b"; return 0; fi
+        if [[ "$s" != "$a" ]]; then echo "FAIL sandboxd.service's main process (pid $p) runs as uid $s, not the sandboxd user ($a), so it could import past the gate; uids $b"; return 0; fi
       done
-      if [[ "$h" == PASS* ]]; then echo "PASS sandboxd runs as the sandboxd user (uid $a), which cannot write containerd's socket (test -w: no; connect: denied): imports go through the root helper"
+      if [[ "$h" == PASS* ]]; then echo "PASS sandboxd.service's main process (pid $p) runs as the sandboxd user (uid $a) and, with its own groups ($(fact_of "$l" main_groups)), cannot write containerd's socket (test -w: no; connect: denied): imports go through the root helper"
       else echo "$h"; fi ;;
     build-import)
       a="$(fact_of "$l" build)" b="$(fact_of "$l" create)" s="$(fact_of "$l" read)" t="$(fact_of "$l" image)"
