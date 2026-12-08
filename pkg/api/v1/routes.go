@@ -339,6 +339,11 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// Any role. DELETE /cluster/members/{id} keeps its servers-only answers.
 	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}", op(h.viaServers(nil, http.HandlerFunc(h.clusterDeleteNode))))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/uncordon", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterUncordonNode))))
+	// How far a node's audit export trails its disk: the operator waits for
+	// it before it deletes a decommissioned worker's pod. A server asks the
+	// node (the internal route below); a worker sends it to a server.
+	mux.Handle("GET "+PathPrefix+"/cluster/nodes/{id}/audit-export", op(h.viaServers(h.otherNode, http.HandlerFunc(h.clusterNodeAuditExport))))
+	mux.Handle("GET "+cluster.PublicInternalAuditExportPath, internalOp(http.HandlerFunc(h.clusterInternalAuditExport)))
 	// The operator's "this node's machine is gone" (C19): the leader may
 	// fail it over at its ownership lease limit instead of after the grace.
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/gone", op(http.HandlerFunc(h.clusterNodeGone)))
