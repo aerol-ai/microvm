@@ -64,11 +64,21 @@ type SecretAuditQuery struct {
 }
 
 // SecretAuditCoverage reports which members answered a fan-out read.
-// Partial is true when Missing is non-empty — never silently truncate history.
+// Partial is true when Missing or Removed is non-empty — never silently
+// truncate history.
 type SecretAuditCoverage struct {
 	Answered []string `json:"answered"`
-	Missing  []string `json:"missing"`
-	Partial  bool     `json:"partial"`
+	// Missing are nodes that hold records for the sandbox and did not answer
+	// this time: down, slow, or unreachable. Asking again may fill the page.
+	Missing []string `json:"missing"`
+	// Removed are nodes that hold records for the sandbox and were deleted
+	// from the cluster (a decommission, or `aerolvm delete node`). They will
+	// never answer again, so asking again cannot fill the page: their
+	// records are only in the audit export. Hint says how to read them.
+	// Absent when empty, so a page without one reads as before.
+	Removed []string `json:"removed,omitempty"`
+	Hint    string   `json:"hint,omitempty"`
+	Partial bool     `json:"partial"`
 }
 
 // SecretAuditPage is the GET /v1/sandboxes/{id}/audit response body.
@@ -829,8 +839,17 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		delete(deadPrefer, m.NodeID)
 		jobs = append(jobs, peerJob{nodeID: m.NodeID})
 	}
+	// A node that holds records and is no member now is either down or was
+	// deleted. A deleted one never answers again (a moved sandbox keeps its
+	// old worker in AuditNodeIDs for good), so it is listed apart: its
+	// records are in the audit export only, and a retry cannot help.
+	denied, _ := s.Cluster().(cluster.DeniedNodeChecker)
 	for id := range deadPrefer {
 		if id == selfID {
+			continue
+		}
+		if denied != nil && denied.IsNodeDenied(id) {
+			coverage.Removed = append(coverage.Removed, id)
 			continue
 		}
 		coverage.Missing = append(coverage.Missing, id)
@@ -910,7 +929,11 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		}
 	}
 
-	coverage.Partial = len(coverage.Missing) > 0
+	coverage.Partial = len(coverage.Missing) > 0 || len(coverage.Removed) > 0
+	if len(coverage.Removed) > 0 {
+		sort.Strings(coverage.Removed)
+		coverage.Hint = secretAuditRemovedHint(sandboxID)
+	}
 	merged = dedupeSecretAuditEvents(merged)
 	sort.SliceStable(merged, func(i, j int) bool {
 		if merged[i].Time.Equal(merged[j].Time) {
@@ -926,6 +949,12 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		nextCursor = formatSecretAuditCursor(merged[len(merged)-1])
 	}
 	return SecretAuditPage{Events: merged, Coverage: coverage, NextCursor: nextCursor}, nil
+}
+
+// secretAuditRemovedHint tells a reader where a removed node's records are.
+func secretAuditRemovedHint(sandboxID string) string {
+	return "the removed nodes left the cluster; their records for this sandbox are only in the audit export: " +
+		"aerolvm audit search --export <your export> --since <start> --sandbox " + sandboxID
 }
 
 func addPreferredAuditNode(prefer map[string]struct{}, nodeID string) {
