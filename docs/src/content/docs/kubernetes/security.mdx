@@ -268,6 +268,13 @@ It exits 1 if any rule fails:
 - with `gatewayRef`, your Gateway accepted every AerolVM route, and the sandbox-link listener passes TLS through;
 - a runc and a gVisor sandbox cannot reach the worker, another pod, or the Kubernetes API.
 
+The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
+
+- your [create policy](/enterprise/create-policy/) does not allow that runtime;
+- the runtime's pool runs only sealed [confidential sandboxes](/confidential-sandboxes/). The server cannot run a command in a sealed sandbox, so no test can run there. Verify reads this from the workers' settings and makes no test sandbox in that pool. A confidential Nitro pool with your KMS key works this way.
+
+A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
+
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
 
 It also prints the runtimes each pool's workers will offer, and whether Firecracker runs on `kvm` or `nitro`. It reads them from the workers' own settings, the same way AerolVM does. This line never fails either.

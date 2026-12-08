@@ -61,14 +61,10 @@ var agentDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 // loadConfidential reads and checks the settings.
 func loadConfidential(cfg *Config) error {
-	cfg.ConfidentialKMSKeyARN = strings.TrimSpace(os.Getenv("SB_CONFIDENTIAL_KMS_KEY_ARN"))
+	cfg.ConfidentialKMSKeyARN = strings.TrimSpace(os.Getenv(confidential.EnvKMSKeyARN))
 	cfg.ConfidentialAgentSHA256 = splitConfidentialList(os.Getenv("SB_CONFIDENTIAL_AGENT_SHA256"))
 	cfg.ConfidentialProfiles = splitConfidentialList(getEnv("SB_CONFIDENTIAL_PROFILES", confidential.ProfileSealed))
-	nodeProfile := confidential.ProfileOpen
-	if cfg.ConfidentialKMSKeyARN != "" {
-		nodeProfile = confidential.ProfileSealed
-	}
-	cfg.FirecrackerNitroProfile = strings.ToLower(strings.TrimSpace(getEnv("SB_FIRECRACKER_NITRO_PROFILE", nodeProfile)))
+	cfg.FirecrackerNitroProfile = strings.ToLower(strings.TrimSpace(getEnv(confidential.EnvNitroProfile, confidential.DefaultNodeProfile(cfg.ConfidentialKMSKeyARN))))
 	cfg.ConfidentialEnvKeyARN = strings.TrimSpace(os.Getenv("SB_CONFIDENTIAL_ENV_KEY_ARN"))
 	if raw := strings.TrimSpace(os.Getenv("SB_CONFIDENTIAL_ENV_PUBLIC_KEY")); raw != "" {
 		der, err := base64.StdEncoding.DecodeString(raw)

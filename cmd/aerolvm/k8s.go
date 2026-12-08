@@ -17,7 +17,10 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
+	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/runtimeoffer"
+	"github.com/aerol-ai/microvm/sdk/go/pkg/microvm"
 )
 
 // aerolvm k8s verify (plans/kubernetes-v2-architecture.md P8, CEO review
@@ -1137,13 +1140,16 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 	probed := false
 	for _, rt := range o.probeRuntimes {
 		name := strings.Replace(k8sRuleProbe, "<runtime>", rt, 1)
-		out, err := env.probe(ctx, o.probeImage, rt, command)
-		switch {
-		case err != nil && strings.Contains(err.Error(), `policy rule "runtimes"`):
-			// The install's create policy runs no such sandbox (the bank
-			// preset allows gVisor only): its walls are moot, not broken.
-			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: "the create policy allows no " + rt + " sandbox: " + err.Error()})
+		if pools := k8sSealedPools(pods, rt); len(pools) > 0 {
+			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: k8sSealedPoolsSkip(pools, rt)})
 			continue
+		}
+		out, err := env.probe(ctx, o.probeImage, rt, command)
+		if why := k8sProbeMoot(rt, err); why != "" {
+			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: why})
+			continue
+		}
+		switch {
 		case err != nil:
 			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: "probe: " + err.Error()})
 		case strings.TrimSpace(out) != "":
@@ -1154,11 +1160,126 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 		probed = true
 	}
 	if !probed && len(o.probeRuntimes) > 0 {
-		// Every runtime refused: nothing was probed, and that is no pass.
+		// Every runtime was skipped: nothing was probed, and that is no
+		// pass, even when each skip has a good reason.
 		checks = append(checks, k8sCheck{Name: strings.Replace(k8sRuleProbe, "<runtime>", strings.Join(o.probeRuntimes, " or "), 1),
-			Result: k8sFail, Detail: "no probe sandbox could be made: set --probe-runtimes to a runtime this install allows"})
+			Result: k8sFail, Detail: k8sNothingProbed})
 	}
 	return checks
+}
+
+// k8sNothingProbed is the probe rules' answer when every runtime was
+// skipped.
+const k8sNothingProbed = "no runtime could be probed: set --probe-runtimes to a runtime this install allows and can run a probe in, such as gvisor"
+
+// errK8sProbeSealed is a probe that cannot run in its sandbox by design. A
+// sealed confidential guest refuses every command from the host
+// (confidential.ProfileSealed), and the probe is a command, so no probe
+// can run in one, whatever verify sends. It is the fallback for a sealed
+// pool that k8sSealedPools did not see in the workers' settings (a
+// setting set from a Secret, say): the create's answer, or the sandbox's
+// own profile, says so instead.
+var errK8sProbeSealed = errors.New("the pool that took the probe runs only sealed confidential sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test that pool's walls")
+
+// k8sSealedPools names the worker pools where runtime rt runs only as
+// sealed confidential sandboxes, sorted, when every worker that offers rt
+// is in one; nil when some worker offers rt in a way a probe can run in,
+// or none offers it. Then verify skips rt before it makes any sandbox. A
+// create of rt that some other worker could take is still probed: it may
+// land there.
+func k8sSealedPools(pods []k8sPod, rt string) []string {
+	pools := map[string]bool{}
+	for _, p := range pods {
+		if p.Metadata.Labels[k8sComponent] != "worker" {
+			continue
+		}
+		runtimes, _ := runtimeoffer.FromEnv(p.k8sAgentSetting).Runtimes()
+		if !slices.Contains(runtimes, rt) {
+			continue
+		}
+		if rt != models.RuntimeFirecrackerNitro || !p.k8sSealedConfidential() {
+			return nil
+		}
+		pools[cmp.Or(p.Metadata.Labels["aerolvm.io/pool"], "(single mode)")] = true
+	}
+	return slices.Sorted(maps.Keys(pools))
+}
+
+// k8sSealedPoolsSkip is the probe rule's detail for a runtime that
+// k8sSealedPools skips.
+func k8sSealedPoolsSkip(pools []string, rt string) string {
+	which, whose := "worker pool "+pools[0]+" runs", "this pool's"
+	if len(pools) > 1 {
+		which, whose = "worker pools "+strings.Join(pools, ", ")+" run", "these pools'"
+	}
+	return fmt.Sprintf("%s only sealed confidential %s sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test %s walls from one (read from the workers' settings; no probe sandbox was made)",
+		which, rt, whose)
+}
+
+// k8sSealedConfidential reports a worker whose Firecracker VMs are all
+// sealed confidential guests, by sandboxd's own rules: the Nitro backend
+// in confidential mode (config Config.FirecrackerConfidential), whose
+// guests run SB_FIRECRACKER_NITRO_PROFILE, or without it sealed on a node
+// with the customer's KMS key (confidential.DefaultNodeProfile).
+func (p k8sPod) k8sSealedConfidential() bool {
+	if runtimeoffer.FromEnv(p.k8sAgentSetting).FirecrackerBackend != runtimeoffer.BackendNitro ||
+		!strings.EqualFold(strings.TrimSpace(p.k8sAgentSetting(runtimeoffer.EnvNitroMode)), runtimeoffer.NitroModeConfidential) {
+		return false
+	}
+	profile := strings.ToLower(strings.TrimSpace(p.k8sAgentSetting(confidential.EnvNitroProfile)))
+	if profile == "" {
+		profile = confidential.DefaultNodeProfile(p.k8sAgentSetting(confidential.EnvKMSKeyARN))
+	}
+	return profile == confidential.ProfileSealed
+}
+
+// k8sProbeMoot says why a probe of runtime rt that failed with err proves
+// nothing about the walls, or "" when err is a real failure (or none). The
+// probe rules skip such a runtime and go on to the next one:
+//   - the install's create policy runs no such sandbox (the bank preset
+//     allows gVisor only), so its walls are moot, not broken. The refusal
+//     has the code create_policy_denied, which every rule shares, so its
+//     rule is read from the text;
+//   - the pool that took it runs only sealed confidential sandboxes
+//     (errK8sProbeSealed), so no probe can run there.
+func k8sProbeMoot(rt string, err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case strings.Contains(err.Error(), `policy rule "runtimes"`):
+		return "the create policy allows no " + rt + " sandbox: " + err.Error()
+	case errors.Is(err, errK8sProbeSealed):
+		return err.Error()
+	}
+	return ""
+}
+
+// k8sSealedRefusal is the probe's create error as the probe rules read it.
+// A node whose confidential guests get their disk key from the customer's
+// KMS key makes every Firecracker sandbox confidential, and refuses one
+// without the sandbox's own AWS role (409 confidential_refused). verify has
+// no role to give. A role would not help when every confidential node runs
+// the sealed profile (GET /v1/confidential): the sandbox would be sealed
+// and take no command. Then the error is errK8sProbeSealed. Anything else,
+// a failed read of the profiles included, is err as it came, and fails the
+// rule.
+func k8sSealedRefusal(ctx context.Context, client *microvm.Client, err error) error {
+	if agenttools.Classify(err).Code != agenttools.CodeConfidentialRefused {
+		return err
+	}
+	info, infoErr := client.ConfidentialInfo(ctx)
+	if infoErr != nil || !slices.Equal(info.Profiles, []string{confidential.ProfileSealed}) {
+		return err
+	}
+	return fmt.Errorf("%w (the server refused the create: %s)", errK8sProbeSealed, agenttools.CodeConfidentialRefused)
+}
+
+// k8sSealed reports a sandbox whose guest runs the sealed profile, which
+// refuses exec (403). A node without KMS makes one when its
+// SB_FIRECRACKER_NITRO_PROFILE is sealed; a node with KMS refuses the
+// probe's create before that (k8sSealedRefusal).
+func k8sSealed(sb *microvm.Sandbox) bool {
+	return sb.Confidential != nil && sb.Confidential.Profile == confidential.ProfileSealed
 }
 
 // cosignFailure is a failed `cosign verify`: its last line, and a hint when
@@ -1204,9 +1325,12 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 			}
 			res, err := tools.GetOrCreate(ctx, agenttools.CreateSpec{Image: image, Runtime: runtime})
 			if err != nil {
-				return "", err
+				return "", k8sSealedRefusal(ctx, tools.Client(), err)
 			}
 			defer func() { _ = tools.Client().Destroy(context.WithoutCancel(ctx), res.Sandbox.ID) }()
+			if k8sSealed(res.Sandbox) {
+				return "", errK8sProbeSealed
+			}
 			out, err := tools.Exec(ctx, res.Sandbox, agenttools.ExecRequest{Command: command})
 			if err != nil {
 				return "", err
@@ -1366,4 +1490,10 @@ A check that cannot run is reported as SKIP, with a warning, and does not
 fail the run: the IMDS check when there is no aws CLI, no AWS credentials,
 or the machines are not on AWS. --skip-signatures reports the image check
 as skipped, for images you built yourself.
+
+A probe runtime is skipped the same way when the create policy does not
+allow it, or when its pool runs only sealed confidential sandboxes: the
+host cannot run a command in a sealed sandbox, so no probe can run there.
+The other runtimes are still probed. If no runtime could be probed, the
+run fails.
 `

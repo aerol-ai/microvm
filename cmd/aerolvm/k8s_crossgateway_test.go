@@ -161,9 +161,12 @@ func TestK8sCrossWorkerGateways(t *testing.T) {
 		{"the first runtime is refused by the create policy", func(f *fakeK8s) {
 			f.probeErrs = map[string]error{"docker": errors.New(`create refused: policy rule "runtimes" allows gvisor`)}
 		}, k8sPass, "no answer from prod-worker-b"},
-		{"every runtime is refused", func(f *fakeK8s) {
-			f.probeErrs = map[string]error{"docker": errors.New(`policy rule "runtimes"`), "gvisor": errors.New(`policy rule "runtimes"`)}
-		}, k8sSkip, "not proven: no probe sandbox could be made"},
+		{"the first runtime's pool is sealed", func(f *fakeK8s) {
+			f.probeErrs = map[string]error{"docker": errK8sProbeSealed}
+		}, k8sPass, "no answer from prod-worker-b"},
+		{"every runtime is refused or sealed", func(f *fakeK8s) {
+			f.probeErrs = map[string]error{"docker": errors.New(`policy rule "runtimes"`), "gvisor": errK8sProbeSealed}
+		}, k8sSkip, "not proven: no runtime could be probed"},
 		{"the sandbox pods cannot be read", func(f *fakeK8s) { f.sandboxPods = nil }, k8sSkip, "not proven: the sandbox pods could not be read: forbidden"},
 		{"nor after the probe", func(f *fakeK8s) { f.sandboxPods = []string{f.sandboxPods[0], "{"} }, k8sSkip,
 			"not proven: the sandbox pods could not be read after the probe: kubectl output"},
