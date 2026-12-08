@@ -893,29 +893,6 @@ the skip.
 
 ---
 
-## Design a pod mode for banks that refuse privileged pods (Kubernetes, P2)
-
-- **What:** a worker mode where each sandbox is its own Kubernetes pod, made
-  through the Kubernetes API or through agent-sandbox underneath, with
-  AerolVM's API, SDKs, sessions and audit on top.
-- **Why:** `plans/kubernetes-v2-architecture.md` §20 says a bank that refuses
-  privileged pods gets "No worker at all". Spike S9 (§8.7, the worker pod in a
-  Kubernetes user namespace) may remove the privileged pod. If it fails, pod
-  mode is the only way such a bank can run AerolVM.
-- **Pros:** no privileged pod; every Kubernetes tool sees each sandbox.
-- **Cons:** loses the speed and density the plan exists for (option A in §5:
-  seconds to start cold, etcd writes per sandbox, 110 pods per machine); rule
-  K5 does not hold in that mode; egress control needs a new home, because
-  there is no worker firewall.
-- **Effort:** the design is now item M4 in `plans/security-gaps-m1-m4.md` §6
-  (eng-reviewed 2026-11-19: toolboxd trusts its worker over mTLS with no
-  secret in the pod spec, D8; a lease fence before any recreate, D17);
-  build human M / CC S. **Priority:** P2.
-- **Depends on:** spike S9's result (it failed on EKS 1.36, §8.7). Trigger:
-  a bank refuses privileged pods.
-
----
-
 ## Worker machines prove what they booted: NitroTPM node attestation (Kubernetes, P3)
 
 - **What:** build an attestable EKS worker AMI (Amazon Linux 2023 with KIWI
@@ -1150,7 +1127,176 @@ the skip.
 
 ---
 
+## KVM Firecracker warm create on EKS sits at the 100 ms bar (Firecracker, EKS)
+
+- **What:** the go bar for KVM Firecracker on EKS machines with nested
+  virtualization is a warm create under 100 ms at p50 (plan
+  `security-gaps-m1-m4.md` §4.2, SP-A). Timed from a pod in the cluster
+  (`integration-tests/k8s/m2/spa-pod.sh`, m8i.xlarge, warm pool depth 4,
+  20 pool hits of 20), it was 98.4 ms in run m2e-1207a and 101.9 ms in run
+  m2e-1207b. The worker's own time in m2e-1207a was 87.7 ms. On plain EC2
+  the same machine size gave 75 to 81 ms (§4.2). Where the extra time
+  goes on EKS is not measured yet.
+- **Why:** the result passes or fails by run, so M2 (a) on EKS has no
+  clear go. Every other KVM check in m2e-1207b passed (23 of 24).
+- **Fix ideas:** read each warm claim's steps from the `fc_*` stages in
+  the create's Server-Timing (#1548 times every step); check the worker
+  pod's CPU throttling, which only the kind check prints today
+  (`spa_cpu` in `integration-tests/k8s/fckind/spa.sh`; `spa-pod.sh` on
+  EKS does not); compare the client's time with the worker's for the
+  same creates.
+- **Where to start:** `tryAcquireWarm` in
+  `internal/runtime/firecracker/warmacquire.go`; `spa-pod.sh`; the `kvm`
+  phase of `integration-tests/k8s/m2-eks/` (about $4, owner-approved).
+- **Effort:** human S / CC S, plus one live run. **Priority:** P2.
+
+---
+
+## `aerolvm k8s verify` cannot probe a sealed confidential pool's own network wall (CLI, confidential)
+
+- **What:** verify's network probe runs a command in a test sandbox, and a
+  sealed confidential sandbox refuses exec. Since #1671 verify skips the
+  probe on a pool that runs only sealed `firecracker-nitro` sandboxes
+  (`k8sSealedPoolsSkip` in `cmd/aerolvm/k8s.go`), and checks that pool's
+  setup and the gVisor wall only. So nothing on a live install shows that
+  a sealed guest cannot reach the worker, another pod or the Kubernetes
+  API. The M2-on-EKS kit's `verify-conf` has the same gap
+  (`integration-tests/k8s/m2-eks/README.md`).
+- **Why:** it is a missing proof, not a known hole: the guest sits behind
+  the same TAP firewall as a direct-mode Nitro guest, which verify does
+  probe (`verify-nitro` passed in run m2e-1208a).
+- **Fix ideas:** a measured probe program in the guest that serves its
+  result on a port, read through the toolbox port proxy, which a sealed
+  sandbox still serves (with a few other routes: `sealedRoute` in
+  `cmd/toolboxd/confidential.go`); it needs the sandbox's own AWS role. Or
+  an out-of-band probe program the operator runs.
+- **Where to start:** `k8sSealedPoolsSkip` and `k8sSealedLanding` in
+  `cmd/aerolvm/k8s.go`; `conf_proof` in
+  `integration-tests/k8s/m2-eks/proof.sh`.
+- **Effort:** human M / CC M. **Priority:** P3.
+
+---
+
+## A plain `firecracker-nitro` create can land on a node that will not run its command (Nitro, placement)
+
+- **What:** a `firecracker-nitro` create with no `confidential` field can
+  go to any Nitro node. On a direct-mode node the guest runs no command,
+  so a create with `container_command` gets 201 and the command never
+  runs (`runsGuestCommand` is false on Nitro). On a confidential node the
+  driver checks the command as a confidential guest's and refuses one it
+  cannot take, such as a long one, with 400. The caller cannot tell ahead
+  of time which it gets. Found in review of #1673.
+- **Why:** the direct-mode case fails silently: the caller thinks its
+  program runs. It is older than #1673.
+- **Fix ideas:** refuse `container_command` on a direct-mode Nitro create
+  with 400 on the router and the node, or run it; and decide whether a
+  create with no `confidential` field may land on a confidential node at
+  all.
+- **Where to start:** `runsGuestCommand` in
+  `internal/runtime/firecracker/guest_command.go`;
+  `ValidateFirecrackerCommand` in `pkg/models/container_command.go`;
+  `confidentialFits` in `internal/cluster/placement.go`.
+- **Effort:** human S / CC S. **Priority:** P2.
+
+---
+
+## A quota refusal on the leader keeps the `cluster: fsm apply:` prefix (API, cluster)
+
+- **What:** a create past a team's quota gets 429 `team_quota_exceeded`.
+  Through a hop to the leader the text starts with the reason (#1675). A
+  create the leader takes itself still reads `cluster: fsm apply:
+  team_quota_exceeded: team ...`, because `applyAnswerOf` in
+  `internal/cluster/client.go` wraps every FSM error with that prefix. So
+  the same refusal reads two ways, by which node took the call.
+- **Why:** only the text differs; the status and the error code are the
+  same. A fix needs a case in the Raft apply path, not a text change.
+- **Fix ideas:** let `applyAnswerOf` pass a product refusal (an error
+  `apihttp.Classify` knows) without the prefix, or have `Classify` drop it
+  for known errors.
+- **Where to start:** `applyAnswerOf` in `internal/cluster/client.go`;
+  `Classify` in `pkg/api/apihttp/classify.go`; `ErrTeamQuotaExceeded` in
+  `pkg/models/team_quota.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
+## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
+
+- **What:** each worker keeps its own audit records, and a move carries
+  none. So a confidential sandbox's `guest_attestation` and release
+  records from before a move stay on the old worker. Once that worker is
+  deleted from the cluster, the sandbox's audit read lists it under
+  `coverage.removed` with a hint (#1677), and its records can be read only
+  from the audit export (`aerolvm audit search --export`). With no
+  off-node export they are gone with the worker; the chart's install notes
+  warn about that (#1677).
+- **Why:** a customer who must prove what ran with their secrets needs
+  every attestation record. Today that proof depends on the operator
+  having set up an off-node export.
+- **Fix ideas:** copy a moved sandbox's records to the target as part of
+  the move, signed and in their original order; or keep attestation
+  records in a central store as well.
+- **Where to start:** `ListSecretAudit` in
+  `internal/service/secret_audit_query.go`; the disk move in
+  `internal/service/snapshot_move.go`; `aerolvm.auditExportNotes` in
+  `charts/aerolvm/templates/_helpers.tpl`.
+- **Effort:** human M / CC M. **Priority:** P2.
+
+---
+
+## A cold Firecracker create or a Destroy gives up a VM's slot when the VM may still run (Firecracker)
+
+- **What:** the cold create's failure cleanup and `Driver.Destroy` release
+  a VM's TAP slot and its rules even when the VM is not confirmed down.
+  In `Destroy`, a failed `Shutdown` alone is enough: the slot is still
+  released after it. `Kill` runs first only for a frozen VM. And a
+  cancelled context makes the VM's `Shutdown` return without the forced
+  kill that would follow its grace period. #1669 fixed this for the Nitro parked pool only:
+  there a stuck VM's slot is held, counted in `aerolvm_nitro_pool_stuck`,
+  and killed again later.
+- **Why:** a correctness follow-up from the review of #1669, not seen
+  live: a slot should go back to the pool only once its VM is gone.
+- **Fix ideas:** do what the parked pool does: keep the slot and its rules
+  in place, count it, retry the stop, and free the slot only once the
+  process is gone.
+- **Where to start:** `Destroy` in `internal/runtime/firecracker/driver.go`;
+  `holdStuckVM` in `internal/runtime/firecracker/nitro_park.go`.
+- **Effort:** human S / CC S. **Priority:** P2.
+
+---
+
+## `TestClusterTwoNodeReplication` can fail with "not raft leader" (cluster, tests)
+
+- **What:** the test waits until the follower is a voter (`waitForVoter`),
+  then writes at once (`leader.RecordPlacement`). On a slow runner that
+  write can fail with `cluster: not raft leader`. Seen in three local Linux
+  `-race` runs on busy machines in early December.
+- **Why:** a test-only flake that can turn a PR's CI red. Other two-node
+  tests call `waitForLeader(t, follower, 10*time.Second)` after
+  `waitForVoter` (`fsm_coverage_test.go`, `coverage_boost_test.go`).
+- **Fix:** do the same here: `waitForLeader(t, follower, …)` after
+  `waitForVoter`, then write. On the leader it would return at once.
+- **Where to start:** `TestClusterTwoNodeReplication` in
+  `internal/cluster/cluster_test.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## Done
+
+## Design a pod mode for banks that refuse privileged pods (Kubernetes, P2)
+
+- **What:** a worker mode where each sandbox is its own Kubernetes pod, with
+  AerolVM's API, SDKs, sessions and audit on top.
+- **Done (M4, #1482 to #1637):** built as pod mode, `install.mode: pod`
+  (plan `security-gaps-m1-m4.md` §6, task T12): the `kubepod` driver,
+  toolboxd trusting only its own worker over mTLS (D8), the lease fence
+  (D17), egress through the egress gateway, a warm pool, cluster mode and
+  `aerolvm k8s verify` checks. Live on EKS Auto Mode with
+  `isolated-sandbox`: run m4p-1205f (2026-12-06) passed 38 steps. Not in
+  a release yet.
+
+---
 
 ## The CLI and MCP could not make a sandbox with a sealed env on the nodes that open one (confidential, CLI, MCP)
 
