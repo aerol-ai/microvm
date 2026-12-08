@@ -134,18 +134,25 @@ them: `PASS`, `FAIL` (the VM answered, and the answer is wrong) or
 `NOT-PROVEN` (no answer, or a control failed). The lines go to
 `.state/<vm name>/m1.txt`. The VM's own lines and the grades go to
 `.state/<vm name>/evidence/vm-build.txt`. Both have 12-digit numbers
-masked.
+masked, and so does every console line in `vm-report.txt`.
+
+The steps that must fail (metadata, the node, a sandbox) first download
+the public file in the same `RUN` step. A step with no network at all (no
+route, no DNS, no `wget`) then says so, and the check is `NOT-PROVEN`,
+never `PASS`.
 
 | Check (result line) | What passes |
 |---|---|
 | `build-units` | `aerolvm-build-net.service` and `buildkit.service` are active |
 | `build-user` | every `buildkitd` runs as the `aerolvm-build` user, none as root |
-| `build-containerd-sock` | `aerolvm-build` cannot write or connect to `/run/containerd/containerd.sock`; root can connect (the control) |
-| `build-import` | `POST /v1/images/build` with `FROM alpine` and one `RUN` that writes a file; a sandbox from the built image reads the file back (the import through the root helper's gate) |
+| `build-containerd-sock` | `aerolvm-build` cannot write or connect to `/run/containerd/containerd.sock` (a connect that fails any other way proves nothing); root can connect (the control) |
+| `build-sandboxd-sock` | every `sandboxd` runs as the `sandboxd` user, and that user cannot write or connect to the socket either. So sandboxd cannot import a build by itself: the root helper does |
+| `build-import` | `POST /v1/images/build` with `FROM alpine` and one `RUN` that writes a file; a sandbox from the built image reads the file back. With `build-sandboxd-sock`, this shows the import went through the root helper |
 | `build-egress-metadata` | a build step that calls 169.254.169.254 fails; the VM itself reaches it (the control) |
 | `build-egress-node` | a build step that calls a listener on the VM's own private address fails; the VM itself reaches it |
+| `build-egress-sandbox` | a build step that calls a sandbox's toolbox port (2280) fails; the VM itself reaches it. Traffic between addresses on the sandboxes' bridge meets its own drop rule (`br_netfilter`), which the two checks above do not reach |
 | `build-egress-public` | a build step downloads a public file (`dl-cdn.alpinelinux.org`) |
-| `build-two-build` | #1398's probe: two builds at once. Build A listens with a secret. Build B scans its /24 for it while A listens, and reads nothing. Each step keeps its time window in its image, so the grade knows the two really ran at the same time |
+| `build-two-build` | #1398's probe: two builds at once. Build A listens with a secret. Build B scans its /24 for it while A listens, and reads nothing. Each step keeps its time window, and A its address, in its image, so the grade knows the two ran at the same time and that A was in the /24 B scanned |
 
 ## What it costs
 

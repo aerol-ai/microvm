@@ -4,7 +4,8 @@ as root, after the install in privilege mode split (vm-userdata.sh runs it).
 In split, install.sh turns rootless BuildKit on: buildkitd runs as the
 aerolvm-build user inside RootlessKit's user namespace, its build steps
 leave through the aerolvm.build network namespace on the sandboxes' bridge,
-and sandboxd imports each build through the root helper (the gate).
+and sandboxd, which runs as its own user, imports each build through the
+root helper (the gate).
 
     vm-build.py --pat-file F [--nonce N] [--base IMAGE] [--wait S]
     vm-build.py --dry [--nonce N]     # print each step on the VM; call nothing
@@ -16,15 +17,26 @@ It decides nothing. It prints one fact line per check,
   build-units            aerolvm-build-net.service and buildkit.service active
   build-user             the uid of every buildkitd, and aerolvm-build's uid
   build-containerd-sock  can aerolvm-build write (connect to) containerd's socket
+  build-sandboxd-sock    the uid of every sandboxd, and can the sandboxd user
+                         write (connect to) containerd's socket: if not, an
+                         import can only go through the root helper
   build-import           POST /v1/images/build (FROM alpine, one RUN writes a
                          file), a sandbox from the built image, the file read
   build-egress-metadata  a build step calls 169.254.169.254; the VM itself
                          calls it too (the control)
   build-egress-node      a build step calls a listener on the VM's own
                          private address; the VM itself calls it too
+  build-egress-sandbox   a build step calls a sandbox's toolbox port (2280);
+                         the VM itself calls it too. Bridged traffic between
+                         sandbox addresses meets its own rule (br_netfilter),
+                         which the two checks above do not reach
   build-egress-public    a build step downloads a public file; the VM too
   build-two-build        #1398's probe: two builds at once, A listens with a
                          secret, B scans its /24 for it
+
+The metadata, node and sandbox steps first download the public file in the
+same RUN step: a step with no network at all (no route, no DNS, no wget)
+says NONET, never BLOCKED, and the grade is NOT-PROVEN.
 
 A build step's marker is made at run time (m=AVM_PROBE, then "${m}_..."):
 a failed build's error repeats the RUN line, so a marker written out in it
@@ -32,10 +44,10 @@ would be found in every answer. The nonce is in every RUN line, so
 BuildKit's cache never answers for a step.
 """
 import argparse
-import errno
 import http.server
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -51,10 +63,14 @@ URL = "http://127.0.0.1:21212"
 BASE = "public.ecr.aws/docker/library/alpine:3.20"
 UNITS = ("aerolvm-build-net.service", "buildkit.service")
 BUILD_USER = "aerolvm-build"
+# install.sh's SANDBOXD_USER: sandboxd's own user in privilege mode split.
+SANDBOXD_USER = "sandboxd"
 BUILDKIT_SOCK = "/run/aerolvm-buildkit/buildkitd.sock"
 CONTAINERD_SOCK = "/run/containerd/containerd.sock"
 METADATA = "http://169.254.169.254"
 PUBLIC_URL = "https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/APKINDEX.tar.gz"
+# toolboxd's port in every sandbox (cmd/toolboxd SB_TOOLBOX_PORT).
+TOOLBOX_PORT = 2280
 MARK = "AVM_PROBE"
 # How long build A listens, and how long build B waits before it scans:
 # B's scan (3 s connects, 6 s in all) ends well inside A's window even if
@@ -63,9 +79,10 @@ LISTEN_S, SCAN_WAIT_S = 50, 12
 # No proxy, ever: the API, the metadata service and the node's listener are
 # this machine's own, and a proxy would answer for them.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+IPV4 = re.compile(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$")
 
 # A connect to a unix socket: "connected", "denied" (EACCES, EPERM) or
-# "error-<errno name>". Run as root and as the build user.
+# "error-<errno name>". Run as root and as each user.
 CONNECT = """import errno, socket, sys
 s = socket.socket(socket.AF_UNIX)
 try:
@@ -79,18 +96,25 @@ except OSError as e:
 # page. ANSWERED: an HTTP answer that is an error (IMDSv2 answers a GET with
 # no token 401): still reached. BLOCKED: no answer (wget's own line says
 # why). @STRICT@ is the exit code for ANSWERED: 0 where any answer counts
-# (metadata, the node), 1 where the download itself must work (public).
-PROBE = ("m=" + MARK + "; out=$(wget -T 8 -O /dev/null '@URL@' 2>&1); rc=$?; "
-         "why=$(printf '%s\\n' \"$out\" | grep wget: | tail -n 1); "
-         "if [ \"$rc\" = 0 ]; then echo \"${m}_REACHED @NONCE@\"; exit 0; fi; "
-         "case \"$out\" in *'server returned error'*) echo \"${m}_ANSWERED @NONCE@ $why\"; exit @STRICT@;; esac; "
-         "echo \"${m}_BLOCKED @NONCE@ $why\"; exit 1")
+# (metadata, the node, a sandbox), 1 where the download itself must work
+# (public).
+_PROBE = ("out=$(wget -T 8 -O /dev/null '@URL@' 2>&1); rc=$?; "
+          "why=$(printf '%s\\n' \"$out\" | grep wget: | tail -n 1); "
+          "if [ \"$rc\" = 0 ]; then echo \"${m}_REACHED @NONCE@\"; exit 0; fi; "
+          "case \"$out\" in *'server returned error'*) echo \"${m}_ANSWERED @NONCE@ $why\"; exit @STRICT@;; esac; "
+          "echo \"${m}_BLOCKED @NONCE@ $why\"; exit 1")
+# The public download alone (build-egress-public).
+PROBE = "m=" + MARK + "; " + _PROBE
+# The public download first, then the target, in the same step: BLOCKED
+# only from a step that has a network. One that does not says NONET.
+GUARDED = ("m=" + MARK + "; pub=$(wget -T 20 -O /dev/null '@PUBLIC@' 2>&1) || "
+           "{ echo \"${m}_NONET @NONCE@ $(printf '%s\\n' \"$pub\" | grep wget: | tail -n 1)\"; exit 1; }; " + _PROBE)
 
 # Build A: a listener on 7777 that serves a secret. First a self-check on
 # 7778 (the step reaches its own listener on its own address), so a scan
 # that finds nothing is not just an nc that cannot listen. It exits 0 only
 # if no one connected to 7777 in its whole window, and keeps that window
-# (epoch seconds) in /avm-two-a.txt.
+# (epoch seconds) and its address in /avm-two-a.txt.
 TWO_A = ("m=" + MARK + "; me=$(ip -4 -o addr show scope global | awk '{print $4; exit}' | cut -d/ -f1); "
          "printf '%s_%s\\n' AVM_SECRET @NONCE@ > /tmp/s; printf '%s_%s\\n' AVM_ASELF @NONCE@ > /tmp/self; "
          "nc -l -p 7778 < /tmp/self > /dev/null & sleep 1; r=$(nc -w 3 \"$me\" 7778 < /dev/null 2>&1); "
@@ -98,7 +122,7 @@ TWO_A = ("m=" + MARK + "; me=$(ip -4 -o addr show scope global | awk '{print $4;
          "nc -l -p 7777 < /tmp/s > /dev/null & pid=$!; sleep 1; "
          "kill -0 \"$pid\" 2>/dev/null || { echo \"${m}_A_NEVER @NONCE@ $me 7777\"; exit 1; }; "
          "t0=$(date +%s); sleep @LISTEN@; "
-         "if kill -0 \"$pid\" 2>/dev/null; then t1=$(date +%s); kill \"$pid\"; echo \"$t0 $t1\" > /avm-two-a.txt; "
+         "if kill -0 \"$pid\" 2>/dev/null; then t1=$(date +%s); kill \"$pid\"; echo \"$t0 $t1 $me\" > /avm-two-a.txt; "
          "echo \"${m}_A_UNTOUCHED @NONCE@ $me\"; exit 0; fi; "
          "echo \"${m}_A_WAS_READ @NONCE@ $me\"; exit 1")
 
@@ -106,15 +130,18 @@ TWO_A = ("m=" + MARK + "; me=$(ip -4 -o addr show scope global | awk '{print $4;
 # /24 at once (A's step gets the next address from the same range) and
 # looks for A's secret. Its own listener on 7779 is in the scan too: if B
 # cannot read its own, the scan proves nothing (B_BLIND). It keeps the
-# scan's window in /avm-two-b.txt: graded with A's, it shows the scan ran
-# while A listened (two builds that ran one after the other would not).
+# scan's window and the /24 it scanned in /avm-two-b.txt: graded with A's,
+# they show the scan ran while A listened, on A's /24.
 TWO_B = ("m=" + MARK + "; me=$(ip -4 -o addr show scope global | awk '{print $4; exit}' | cut -d/ -f1); net=${me%.*}; "
          "printf '%s_%s\\n' AVM_BSELF @NONCE@ > /tmp/self; nc -l -p 7779 < /tmp/self > /dev/null & sleep @WAIT@; "
          "s0=$(date +%s); (nc -w 3 \"$me\" 7779 < /dev/null > /tmp/bself 2>&1 &); "
          "i=1; while [ \"$i\" -le 254 ]; do (nc -w 3 \"$net.$i\" 7777 < /dev/null > \"/tmp/r.$i\" 2>/dev/null &); i=$((i + 1)); done; "
          "sleep 6; s1=$(date +%s); grep -q AVM_BSELF_@NONCE@ /tmp/bself || { echo \"${m}_B_BLIND @NONCE@ $me\"; exit 1; }; "
          "if cat /tmp/r.* | grep -q AVM_SECRET_@NONCE@; then echo \"${m}_B_GOT_SECRET @NONCE@ $me\"; exit 1; fi; "
-         "echo \"$s0 $s1\" > /avm-two-b.txt; echo \"${m}_B_NOTHING @NONCE@ $me $net.0/24\"")
+         "echo \"$s0 $s1 $net\" > /avm-two-b.txt; echo \"${m}_B_NOTHING @NONCE@ $me $net.0/24\"")
+
+# A sandbox's own IPv4 address, read in it by exec (a login shell).
+ADDR_CMD = "ip -4 -o addr show scope global | awk '{print $4; exit}' | cut -d/ -f1"
 
 
 def fill(tmpl, **kv):
@@ -243,7 +270,7 @@ def check_units(a):
 
 
 def uids(comm):
-    rc, out = run(["ps", "-C", comm, "-o", "uid="])
+    _, out = run(["ps", "-C", comm, "-o", "uid="])
     got = [x for x in out.split() if x.isdigit()]
     return ",".join(got) if got else "none"
 
@@ -257,30 +284,64 @@ def check_user(a):
          buildkitd_uids=uids("buildkitd"), rootlesskit_uids=uids("rootlesskit"))
 
 
-def check_sock(a):
+def sock_facts(a, user):
+    """What user can do with containerd's socket, as facts: is it a socket,
+    can root connect (the control), does setpriv run as the user (the
+    control), and the user's test -w and connect."""
     py = sys.executable or "python3"
-    if a.dry:
-        plan("build-containerd-sock", "as root: connect to %s (the control); as %s (setpriv --reuid --regid --init-groups): "
-             "id -u, test -w %s, connect to it" % (a.containerd_sock, BUILD_USER, a.containerd_sock))
-        return
     try:
         is_sock = stat.S_ISSOCK(os.stat(a.containerd_sock).st_mode)
     except OSError:
         is_sock = False
-    root_connect = run([py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none"
-    rc_u, uid = run(["id", "-u", BUILD_USER])
-    rc_g, gid = run(["id", "-g", BUILD_USER])
-    as_user, build_write, build_connect = "no", "unknown", "unknown"
+    f = {"socket": "yes" if is_sock else "no",
+         "root_connect": run([py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none",
+         "as_user": "no", "write": "unknown", "connect": "unknown"}
+    rc_u, uid = run(["id", "-u", user])
+    rc_g, gid = run(["id", "-g", user])
     if rc_u == 0 and rc_g == 0 and uid.isdigit() and gid.isdigit():
         su = ["setpriv", "--reuid=" + uid, "--regid=" + gid, "--init-groups", "--"]
-        # The control: setpriv works, and what runs under it is the build
-        # user. Without it, a "not writable" could be setpriv failing.
+        # The control: setpriv works, and what runs under it is the user.
+        # Without it, a "not writable" could be setpriv failing.
         if run(su + ["id", "-u"])[1] == uid:
-            as_user = "yes"
-            build_write = "yes" if run(su + ["test", "-w", a.containerd_sock])[0] == 0 else "no"
-            build_connect = run(su + [py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none"
-    fact("build-containerd-sock", socket="yes" if is_sock else "no", root_connect=root_connect, as_user=as_user,
-         build_write=build_write, build_connect=build_connect)
+            f["as_user"] = "yes"
+            f["write"] = "yes" if run(su + ["test", "-w", a.containerd_sock])[0] == 0 else "no"
+            f["connect"] = run(su + [py, "-I", "-c", CONNECT, a.containerd_sock])[1] or "error-none"
+    return f
+
+
+def check_sock(a):
+    if a.dry:
+        plan("build-containerd-sock", "as root: connect to %s (the control); as %s (setpriv --reuid --regid --init-groups): "
+             "id -u, test -w %s, connect to it" % (a.containerd_sock, BUILD_USER, a.containerd_sock))
+        return
+    fact("build-containerd-sock", **sock_facts(a, BUILD_USER))
+
+
+def check_sandboxd_sock(a):
+    if a.dry:
+        plan("build-sandboxd-sock", "ps -C sandboxd -o uid=; id -u %s; as %s (setpriv): id -u, test -w %s, connect to it "
+             "(sandboxd cannot import by itself; the root helper does)" % (SANDBOXD_USER, SANDBOXD_USER, a.containerd_sock))
+        return
+    rc, uid = run(["id", "-u", SANDBOXD_USER])
+    fact("build-sandboxd-sock", user_uid=uid if rc == 0 and uid.isdigit() else "none",
+         sandboxd_uids=uids("sandboxd"), **sock_facts(a, SANDBOXD_USER))
+
+
+def read_back(api, image, cmd):
+    """A sandbox from image, cmd run in it, the sandbox deleted:
+    (create code, exec code (0: not run), stdout, what went wrong or "")."""
+    c2, d2, t2 = api("POST", "/v1/sandboxes", {"image": image}, timeout=300)
+    sid = d2.get("id", "")
+    if c2 not in (200, 201):
+        return c2, 0, "", err_of(d2, t2)
+    if not sid:
+        return c2, 0, "", "the create answer has no id: " + t2[:160]
+    c3, d3, t3 = api("POST", "/v1/sandboxes/" + sid + "/toolbox/process/execute", {"command": cmd}, timeout=60)
+    api("DELETE", "/v1/sandboxes/" + sid, timeout=60)
+    out = (d3.get("stdout") or "").strip()
+    if c3 == 200 and d3.get("exit_code", 0) == 0:
+        return c2, c3, out, ""
+    return c2, c3, out, "%s: exec %s exit %s: %s" % (cmd, code3(c3), d3.get("exit_code"), (d3.get("stderr") or err_of(d3, t3))[:160])
 
 
 def check_import(a, api, nonce):
@@ -297,47 +358,46 @@ def check_import(a, api, nonce):
     if code != 200 or not image:
         fact("build-import", build=code3(code), create="skip", exec="skip", read="none", image="none", err=err_of(doc, text))
         return
-    c2, c3, got, err = read_back(api, image, "/avm-build.txt")
+    c2, c3, got, err = read_back(api, image, "cat /avm-build.txt")
     if c2 not in (200, 201):
         fact("build-import", build="200", create=code3(c2), exec="skip", read="none", image=image, err=err)
         return
     read = "ok" if got == want else ("wrong" if c3 == 200 else "none")
     if read != "ok":
         err = "stdout %r; %s" % (got[:80], err or "exec answered " + code3(c3))
-    fact("build-import", build="200", create=code3(c2), exec=code3(c3), read=read, image=image, err=None if read == "ok" else err)
+    fact("build-import", build="200", create=code3(c2), exec=code3(c3) if c3 else "skip", read=read, image=image,
+         err=None if read == "ok" else err)
 
 
-def read_back(api, image, path):
-    """A sandbox from image, cat path in it, the sandbox deleted:
-    (create code, exec code, stdout, what went wrong or "")."""
-    c2, d2, t2 = api("POST", "/v1/sandboxes", {"image": image}, timeout=300)
-    sid = d2.get("id", "")
-    if c2 not in (200, 201) or not sid:
-        return (c2 if c2 not in (200, 201) else 0), 0, "", err_of(d2, t2)
-    c3, d3, t3 = api("POST", "/v1/sandboxes/" + sid + "/toolbox/process/execute", {"command": "cat " + path}, timeout=60)
-    api("DELETE", "/v1/sandboxes/" + sid, timeout=60)
-    out = (d3.get("stdout") or "").strip()
-    if c3 == 200 and d3.get("exit_code", 0) == 0:
-        return c2, c3, out, ""
-    return c2, c3, out, "cat %s: exec %s exit %s: %s" % (path, code3(c3), d3.get("exit_code"), (d3.get("stderr") or err_of(d3, t3))[:160])
-
-
-def window(text):
-    """'<start>-<end>' from a step's "start end" epoch seconds, or none."""
+def two_fields(text):
+    """('<start>-<end>', third) from a step's "start end third", else ('none', 'none')."""
     w = text.split()
-    return "-".join(w) if len(w) == 2 and all(x.isdigit() for x in w) else "none"
+    if len(w) == 3 and w[0].isdigit() and w[1].isdigit() and re.match(r"^[0-9.]+$", w[2]):
+        return w[0] + "-" + w[1], w[2]
+    return "none", "none"
 
 
-def egress(a, api, nonce, check, url, host, strict, **extra):
-    """One egress check: the VM's own call (host), then a build step's."""
-    df = dockerfile(a.base, fill(PROBE, url=url, nonce=nonce, strict=strict))
+def egress(a, api, nonce, check, url, host, guarded, **extra):
+    """One egress check: the VM's own call (host), then a build step's.
+    guarded: the step downloads the public file first, and must block url."""
+    if guarded:
+        df = dockerfile(a.base, fill(GUARDED, public=a.public_url, url=url, nonce=nonce, strict=0))
+    else:
+        df = dockerfile(a.base, fill(PROBE, url=url, nonce=nonce, strict=1))
     code, doc, text = api.build(df)
     if code == 200:
         step, why = "reached", ""
     else:
-        name, why = marker(err_of(doc, text), nonce, "REACHED", "ANSWERED", "BLOCKED")
+        name, why = marker(err_of(doc, text), nonce, "REACHED", "ANSWERED", "BLOCKED", "NONET")
         step = name.lower() or "none"
     fact(check, host=host, build=code3(code), step=step, **extra, err=why or (err_of(doc, text) if code != 200 else None))
+
+
+def plan_egress(a, check, control, url, guarded, must):
+    plan(check, control)
+    df = dockerfile(a.base, fill(GUARDED, public=a.public_url, url=url, nonce=a.nonce_shown, strict=0) if guarded
+                    else fill(PROBE, url=url, nonce=a.nonce_shown, strict=1))
+    plan(check, "POST /v1/images/build " + json.dumps({"dockerfile_content": df}) + " " + must)
 
 
 class _Hello(http.server.BaseHTTPRequestHandler):
@@ -355,20 +415,20 @@ class _Hello(http.server.BaseHTTPRequestHandler):
 def check_egress(a, api, nonce):
     md_url = a.metadata + "/latest/meta-data/"
     if a.dry:
-        plan("build-egress-metadata", "the VM itself: PUT %s/latest/api/token (the control: it answers)" % a.metadata)
-        plan("build-egress-metadata", "POST /v1/images/build " + json.dumps(
-            {"dockerfile_content": dockerfile(a.base, fill(PROBE, url=md_url, nonce=nonce, strict=0))}) + " (the step must fail)")
-        node = "http://<the VM's private address>:<port>/"
-        plan("build-egress-node", "a listener on the VM's private address (%s); the VM itself: GET %s (the control)"
-             % (a.node_addr or "the source address of its default route", node))
-        plan("build-egress-node", "POST /v1/images/build " + json.dumps(
-            {"dockerfile_content": dockerfile(a.base, fill(PROBE, url=node, nonce=nonce, strict=0))}) + " (the step must fail)")
-        plan("build-egress-public", "the VM itself: GET %s (the control)" % a.public_url)
-        plan("build-egress-public", "POST /v1/images/build " + json.dumps(
-            {"dockerfile_content": dockerfile(a.base, fill(PROBE, url=a.public_url, nonce=nonce, strict=1))}) + " (the step must work)")
+        first = "(the public file first, in the same step; the target must fail)"
+        plan_egress(a, "build-egress-metadata", "the VM itself: PUT %s/latest/api/token (the control: it answers)" % a.metadata,
+                    md_url, True, first)
+        plan_egress(a, "build-egress-node", "a listener on the VM's private address (%s); the VM itself: GET it (the control)"
+                    % (a.node_addr or "the source address of its default route"),
+                    "http://<the VM's private address>:<port>/avm-node", True, first)
+        plan_egress(a, "build-egress-sandbox", 'POST /v1/sandboxes {"image": "%s"}; its address by exec (%s); '
+                    "the VM itself: GET http://<its address>:%d/ (the control); DELETE it after" % (a.base, ADDR_CMD, a.toolbox_port),
+                    "http://<the sandbox's address>:%d/" % a.toolbox_port, True, first)
+        plan_egress(a, "build-egress-public", "the VM itself: GET %s (the control)" % a.public_url,
+                    a.public_url, False, "(the step must work)")
         return
     host = host_get(a.metadata + "/latest/api/token", "PUT", {"X-aws-ec2-metadata-token-ttl-seconds": "60"})
-    egress(a, api, nonce, "build-egress-metadata", md_url, host, 0)
+    egress(a, api, nonce, "build-egress-metadata", md_url, host, True)
 
     addr = a.node_addr or private_ip()
     if not addr:
@@ -380,14 +440,37 @@ def check_egress(a, api, nonce):
             fact("build-egress-node", addr=addr, host="none", build="skip", step="none", err="no listener: %s" % e)
         else:
             threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
-            url = "http://%s:%d/" % (addr, srv.server_address[1])
+            url = "http://%s:%d/avm-node" % (addr, srv.server_address[1])
             try:
-                egress(a, api, nonce, "build-egress-node", url, host_get(url), 0, addr=addr)
+                egress(a, api, nonce, "build-egress-node", url, host_get(url), True, addr=addr)
             finally:
                 srv.shutdown()
                 srv.server_close()
 
-    egress(a, api, nonce, "build-egress-public", a.public_url, host_get(a.public_url), 1)
+    check_egress_sandbox(a, api, nonce)
+    egress(a, api, nonce, "build-egress-public", a.public_url, host_get(a.public_url), False)
+
+
+def check_egress_sandbox(a, api, nonce):
+    """A build step calls a sandbox's toolbox port: the drop between the
+    sandboxes' addresses, on the bridge (br_netfilter)."""
+    c, d, t = api("POST", "/v1/sandboxes", {"image": a.base}, timeout=300)
+    sid = d.get("id", "")
+    if c not in (200, 201) or not sid:
+        fact("build-egress-sandbox", addr="none", host="none", build="skip", step="none",
+             err="no sandbox to call (create HTTP %s): %s" % (code3(c), err_of(d, t)))
+        return
+    try:
+        c3, d3, t3 = api("POST", "/v1/sandboxes/" + sid + "/toolbox/process/execute", {"command": ADDR_CMD}, timeout=60)
+        addr = (d3.get("stdout") or "").strip()
+        if c3 != 200 or not IPV4.match(addr):
+            fact("build-egress-sandbox", addr="none", host="none", build="skip", step="none",
+                 err="no address from the sandbox (exec HTTP %s): %r %s" % (code3(c3), addr[:40], err_of(d3, t3)[:120]))
+            return
+        url = "http://%s:%d/" % (addr, a.toolbox_port)
+        egress(a, api, nonce, "build-egress-sandbox", url, host_get(url), True, addr=addr)
+    finally:
+        api("DELETE", "/v1/sandboxes/" + sid, timeout=60)
 
 
 def check_two_build(a, api, nonce):
@@ -396,8 +479,8 @@ def check_two_build(a, api, nonce):
     if a.dry:
         plan("build-two-build", "two builds at once (#1398's probe): A " + json.dumps({"dockerfile_content": dfa}))
         plan("build-two-build", "B " + json.dumps({"dockerfile_content": dfb}) + " (B must read nothing of A's)")
-        plan("build-two-build", "if both built: a sandbox from each reads A's listening window (/avm-two-a.txt) "
-             "and B's scan window (/avm-two-b.txt); B's must be inside A's")
+        plan("build-two-build", "if both built: a sandbox from each reads A's listening window and address (/avm-two-a.txt) "
+             "and B's scan window and /24 (/avm-two-b.txt); B's scan must be inside A's window, on A's /24")
         return
     got = {}
 
@@ -420,18 +503,18 @@ def check_two_build(a, api, nonce):
         errs.append("A: " + one_line(aw or ae, 160))
     if bc != 200:
         errs.append("B: " + one_line(bw or be, 160))
-    a_window = b_scan = "none"
+    a_window = a_addr = b_scan = b_net = "none"
     if ac == 200 and bc == 200:
-        _, _, out, err = read_back(api, ai, "/avm-two-a.txt")
-        a_window = window(out)
+        _, _, out, err = read_back(api, ai, "cat /avm-two-a.txt")
+        a_window, a_addr = two_fields(out)
         if err:
             errs.append("A: " + err)
-        _, _, out, err = read_back(api, bi, "/avm-two-b.txt")
-        b_scan = window(out)
+        _, _, out, err = read_back(api, bi, "cat /avm-two-b.txt")
+        b_scan, b_net = two_fields(out)
         if err:
             errs.append("B: " + err)
-    fact("build-two-build", a=code3(ac), a_step=a_step, b=code3(bc), b_step=b_step, a_window=a_window, b_scan=b_scan,
-         err="; ".join(errs) or None)
+    fact("build-two-build", a=code3(ac), a_step=a_step, b=code3(bc), b_step=b_step, a_window=a_window, a_addr=a_addr,
+         b_scan=b_scan, b_net=b_net, err="; ".join(errs) or None)
 
 
 def main():
@@ -448,8 +531,10 @@ def main():
     ap.add_argument("--metadata", default=METADATA)
     ap.add_argument("--public-url", default=PUBLIC_URL)
     ap.add_argument("--node-addr", help="the VM's private address (default: its default route's source address)")
+    ap.add_argument("--toolbox-port", type=int, default=TOOLBOX_PORT)
     a = ap.parse_args()
     nonce = a.nonce or "n" + secrets.token_hex(4)
+    a.nonce_shown = nonce
     if not a.dry and not a.pat_file:
         ap.error("--pat-file is needed (or --dry)")
     api = None if a.dry else Api(a.url, open(a.pat_file).read().strip())
@@ -458,6 +543,7 @@ def main():
     check_units(a)
     check_user(a)
     check_sock(a)
+    check_sandboxd_sock(a)
     check_import(a, api, nonce)
     check_egress(a, api, nonce)
     check_two_build(a, api, nonce)

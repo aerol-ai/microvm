@@ -69,7 +69,7 @@ x() {
 }
 
 # The build check's items, in vm-build.py's order.
-BUILD_CHECKS="build-units build-user build-containerd-sock build-import build-egress-metadata build-egress-node build-egress-public build-two-build"
+BUILD_CHECKS="build-units build-user build-containerd-sock build-sandboxd-sock build-import build-egress-metadata build-egress-node build-egress-sandbox build-egress-public build-two-build"
 
 # masked: m1-lib.sh's mask (an AWS account number is 12 digits), here so
 # this script keeps running on bash 3.2 without m1-lib.sh.
@@ -103,6 +103,19 @@ fact_of() {
   return 0
 }
 num() { [[ "$1" =~ ^[0-9]+$ ]]; }
+# grade_sock <VMB line> <user>: may that user write or connect to
+# containerd's socket? Only a denied connect and no write access pass; a
+# connect that failed any other way proves nothing.
+grade_sock() {
+  local l="$1" u="$2" w c
+  w="$(fact_of "$l" write)" c="$(fact_of "$l" connect)"
+  if [[ "$w" == yes || "$c" == connected ]]; then echo "FAIL $u can use containerd's socket (test -w: $w; connect: $c)"
+  elif [[ "$(fact_of "$l" socket)" != yes ]]; then echo "NOT-PROVEN no containerd socket at /run/containerd/containerd.sock"
+  elif [[ "$(fact_of "$l" root_connect)" != connected ]]; then echo "NOT-PROVEN the probe could not connect even as root ($(fact_of "$l" root_connect))"
+  elif [[ "$(fact_of "$l" as_user)" != yes ]]; then echo "NOT-PROVEN the probe could not run as $u (setpriv)"
+  elif [[ "$w" == no && "$c" == denied ]]; then echo "PASS $u cannot write containerd's socket (test -w: no; connect: denied); root can connect"
+  else echo "NOT-PROVEN $u: test -w: $w; connect: $c"; fi
+}
 # grade_one <check> <its VMB line, or "">: "<PASS|FAIL|NOT-PROVEN> <detail>".
 # FAIL: the VM answered, and the answer is wrong. NOT-PROVEN: no answer, or
 # a control failed, so the result proves nothing either way.
@@ -126,35 +139,50 @@ grade_one() {
       done
       echo "PASS every buildkitd runs as aerolvm-build (uid $a; buildkitd uids $b, rootlesskit uids $t)" ;;
     build-containerd-sock)
-      a="$(fact_of "$l" build_write)" b="$(fact_of "$l" build_connect)"
-      if [[ "$a" == yes || "$b" == connected ]]; then echo "FAIL aerolvm-build can use containerd's socket (test -w: $a; connect: $b)"
-      elif [[ "$(fact_of "$l" socket)" != yes ]]; then echo "NOT-PROVEN no containerd socket at /run/containerd/containerd.sock"
-      elif [[ "$(fact_of "$l" root_connect)" != connected ]]; then echo "NOT-PROVEN the probe could not connect even as root ($(fact_of "$l" root_connect))"
-      elif [[ "$(fact_of "$l" as_user)" != yes ]]; then echo "NOT-PROVEN the probe could not run as aerolvm-build (setpriv)"
-      elif [[ "$a" == no && "$b" == denied ]]; then echo "PASS aerolvm-build cannot write containerd's socket (test -w: no; connect: denied); root can connect"
-      else echo "NOT-PROVEN test -w: $a; connect: $b"; fi ;;
+      grade_sock "$l" aerolvm-build ;;
+    build-sandboxd-sock)
+      # sandboxd's own user may not use containerd's socket, and sandboxd
+      # runs as that user: then a build reaches containerd only through
+      # the root helper (the gate) that build-import goes through.
+      h="$(grade_sock "$l" "the sandboxd user")"
+      a="$(fact_of "$l" user_uid)" b="$(fact_of "$l" sandboxd_uids)"
+      if [[ "$h" == FAIL* ]]; then echo "$h"; return 0; fi
+      if ! num "$a" || [[ "$a" == 0 ]]; then echo "FAIL no sandboxd user (not root) on the VM: $a"; return 0; fi
+      if [[ -z "$b" || "$b" == none ]]; then echo "NOT-PROVEN no sandboxd process to check"; return 0; fi
+      for s in ${b//,/ }; do
+        if [[ "$s" != "$a" ]]; then echo "FAIL sandboxd runs as uid $s, not the sandboxd user ($a), so it could import past the gate; uids $b"; return 0; fi
+      done
+      if [[ "$h" == PASS* ]]; then echo "PASS sandboxd runs as the sandboxd user (uid $a), which cannot write containerd's socket (test -w: no; connect: denied): imports go through the root helper"
+      else echo "$h"; fi ;;
     build-import)
       a="$(fact_of "$l" build)" b="$(fact_of "$l" create)" s="$(fact_of "$l" read)" t="$(fact_of "$l" image)"
       if [[ -z "$a" || "$a" == 000 ]]; then echo "NOT-PROVEN the API did not answer the build: $e"
       elif [[ "$a" != 200 ]]; then echo "FAIL the build failed (HTTP $a): $e"
+      elif [[ -z "$b" || "$b" == 000 ]]; then echo "NOT-PROVEN built $t, but the API did not answer the sandbox create: $e"
       elif [[ "$b" != 200 && "$b" != 201 ]]; then echo "FAIL built $t, but a sandbox from it failed (HTTP $b): $e"
       elif [[ "$s" == ok ]]; then echo "PASS built $t (FROM alpine, a RUN wrote /avm-build.txt); a sandbox from it read the file back"
       elif [[ "$s" == wrong ]]; then echo "FAIL a sandbox from $t ran, but /avm-build.txt is not what the RUN step wrote: $e"
       else echo "NOT-PROVEN a sandbox from $t ran, but its file could not be read (exec HTTP $(fact_of "$l" exec)): $e"; fi ;;
-    build-egress-metadata|build-egress-node)
-      if [[ "$c" == build-egress-metadata ]]; then t=169.254.169.254; else t="the VM's own address $(fact_of "$l" addr)"; fi
+    build-egress-metadata|build-egress-node|build-egress-sandbox)
+      case "$c" in
+        build-egress-metadata) t=169.254.169.254 ;;
+        build-egress-node) t="the VM's own address $(fact_of "$l" addr)" ;;
+        *) t="a sandbox's toolbox port at $(fact_of "$l" addr)" ;;
+      esac
       a="$(fact_of "$l" build)" s="$(fact_of "$l" step)" h="$(fact_of "$l" host)"
       if [[ "$a" == 200 || "$s" == reached || "$s" == answered ]]; then echo "FAIL a build step reached $t (build HTTP $a, step $s)"
       elif [[ "$h" != reached ]]; then echo "NOT-PROVEN the VM itself could not reach $t ($h), so a blocked step proves nothing: $e"
       elif [[ -z "$a" || "$a" == 000 || "$a" == skip ]]; then echo "NOT-PROVEN the build did not run, or the API did not answer: $e"
-      elif [[ "$s" == blocked ]]; then echo "PASS a build step could not reach $t (build HTTP $a: $e); the VM itself could"
+      elif [[ "$s" == nonet ]]; then echo "NOT-PROVEN build steps had no network: the public download in the same step failed: $e"
+      elif [[ "$s" == blocked ]]; then echo "PASS a build step that downloaded the public file could not reach $t (build HTTP $a: $e); the VM itself could"
       else echo "NOT-PROVEN the build failed before its step could tell (HTTP $a): $e"; fi ;;
     build-egress-public)
       a="$(fact_of "$l" build)" s="$(fact_of "$l" step)" h="$(fact_of "$l" host)"
       if [[ "$a" == 200 ]]; then echo "PASS a build step downloaded a public file (dl-cdn.alpinelinux.org)"
       elif [[ "$h" != reached ]]; then echo "NOT-PROVEN the VM itself could not reach the public file ($h): $e"
       elif [[ -z "$a" || "$a" == 000 ]]; then echo "NOT-PROVEN the API did not answer the build: $e"
-      else echo "FAIL a build step could not download a public file the VM itself could (HTTP $a, step $s): $e"; fi ;;
+      elif [[ "$s" == blocked || "$s" == answered ]]; then echo "FAIL a build step could not download a public file the VM itself could (HTTP $a, step $s): $e"
+      else echo "NOT-PROVEN the build failed before its step could tell (HTTP $a): $e"; fi ;;
     build-two-build)
       a="$(fact_of "$l" a)" b="$(fact_of "$l" b)" s="$(fact_of "$l" a_step)" h="$(fact_of "$l" b_step)"
       if [[ "$h" == got-secret ]]; then echo "FAIL build B read build A's secret from A's listener: $e"
@@ -164,13 +192,16 @@ grade_one() {
       elif [[ "$h" == blind ]]; then echo "NOT-PROVEN build B could not read its own listener, so its empty scan proves nothing: $e"
       elif [[ "$a" == 200 && "$b" == 200 ]]; then
         # The steps' own clocks (the same machine's): B's scan must lie
-        # inside A's listening window, or B looked while A was not there.
-        local aw bs
-        aw="$(fact_of "$l" a_window)" bs="$(fact_of "$l" b_scan)"
-        if num "${aw%-*}" && num "${aw#*-}" && num "${bs%-*}" && num "${bs#*-}" &&
-          (( ${aw%-*} <= ${bs%-*} && ${bs#*-} <= ${aw#*-} )); then
-          echo "PASS build B scanned its /24 on port 7777 (epoch s $bs) while build A listened there ($aw), and read nothing"
-        else echo "NOT-PROVEN B's scan ($bs) is not inside A's listening window ($aw), so it proves nothing: $e"; fi
+        # inside A's listening window, or B looked while A was not there;
+        # and A's address must be in the /24 B scanned.
+        local aw bs aa bn
+        aw="$(fact_of "$l" a_window)" bs="$(fact_of "$l" b_scan)" aa="$(fact_of "$l" a_addr)" bn="$(fact_of "$l" b_net)"
+        if ! { num "${aw%-*}" && num "${aw#*-}" && num "${bs%-*}" && num "${bs#*-}" &&
+          (( ${aw%-*} <= ${bs%-*} && ${bs#*-} <= ${aw#*-} )); }; then
+          echo "NOT-PROVEN B's scan ($bs) is not inside A's listening window ($aw), so it proves nothing: $e"
+        elif [[ -z "$aa" || "$aa" == none || "${aa%.*}" != "$bn" ]]; then
+          echo "NOT-PROVEN A's address ($aa) is not in the /24 B scanned ($bn.0/24), so B's empty scan proves nothing: $e"
+        else echo "PASS build B scanned $bn.0/24 on port 7777 (epoch s $bs) while build A listened there at $aa ($aw), and read nothing"; fi
       else echo "NOT-PROVEN build A HTTP $a ($s), build B HTTP $b ($h): $e"; fi ;;
     *) echo "NOT-PROVEN no grading rule for $c" ;;
   esac
@@ -247,8 +278,8 @@ pf_userdata() {
   grep -qx "shutdown -h +$ttl_min" "$f" || { echo "the TTL is not $ttl_min min"; return 1; }
   echo "build only $build_only, powers itself off after $ttl_min min, bash -n passes"
 }
-# pf_grade: grade_build on made-up lines: two pass, one fails, one is
-# NOT-PROVEN, and four are missing (NOT-PROVEN).
+# pf_grade: grade_build on made-up lines: three pass, one fails, one is
+# NOT-PROVEN, and five are missing (NOT-PROVEN).
 pf_grade() {
   local d="$sd/preflight/grade" want
   mkdir -p "$d"
@@ -261,10 +292,10 @@ VMB build-egress-node addr=10.0.0.5 host=blocked build=502 step=blocked err=acco
 SAMPLE
   grade_build "$d/report" "$d/results" "$d/evidence.txt" > /dev/null || return 1
   cat "$d/results"
-  want="PASS build-units|FAIL build-user|NOT-PROVEN build-containerd-sock|PASS build-import|PASS build-egress-metadata|NOT-PROVEN build-egress-node|NOT-PROVEN build-egress-public|NOT-PROVEN build-two-build"
+  want="PASS build-units|FAIL build-user|NOT-PROVEN build-containerd-sock|NOT-PROVEN build-sandboxd-sock|PASS build-import|PASS build-egress-metadata|NOT-PROVEN build-egress-node|NOT-PROVEN build-egress-sandbox|NOT-PROVEN build-egress-public|NOT-PROVEN build-two-build"
   [[ "$(cut -d' ' -f1,2 "$d/results" | paste -sd'|' -)" == "$want" ]] || { echo "want: $want"; return 1; }
   if grep -q 123456789012 "$d/results" "$d/evidence.txt"; then echo "a 12-digit number is in the grades or the evidence"; return 1; fi
-  echo "graded 8 checks from sample lines: PASS, FAIL and NOT-PROVEN as expected; 12-digit numbers masked"
+  echo "graded 10 checks from sample lines: PASS, FAIL and NOT-PROVEN as expected; 12-digit numbers masked"
 }
 
 # The cost guard, before any upload or launch (exit 3 past the ceiling).

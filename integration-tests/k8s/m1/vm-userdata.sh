@@ -16,16 +16,18 @@
 # everything else to /var/log/m1vm.log. The machine powers off (and so
 # terminates) when done, or after @TTL_MIN@ minutes whatever happens.
 BUILD_ONLY=@BUILD_ONLY@
+# The serial console, which vm-n1.sh reads (a file in the kit's tests).
+CONSOLE=/dev/console
 exec >>/var/log/m1vm.log 2>&1
 shutdown -h +@TTL_MIN@
-say() { echo "VMN1 $*"; echo "VMN1 $*" >/dev/console; }
+say() { echo "VMN1 $*"; echo "VMN1 $*" >>"$CONSOLE"; }
 finish() { say "DONE"; sync; sleep 120; poweroff; }
 # to_console: each line to the log, and the kit's lines to the console too.
 to_console() {
   local l
   while IFS= read -r l; do
     echo "$l"
-    case "$l" in N1*|VMN1*|VMB*) echo "$l" >/dev/console ;; esac
+    case "$l" in N1*|VMN1*|VMB*) echo "$l" >>"$CONSOLE" ;; esac
   done
 }
 export HOME=/root DEBIAN_FRONTEND=noninteractive
@@ -70,7 +72,7 @@ install_mode() {
   [[ "$BUILD_ONLY" == 1 ]] || extra=(--with-isolate)
   if ! (cd src && ./scripts/install.sh --with-containerd-engine "${extra[@]}" --privilege-mode "$1" \
       --public-host 127.0.0.1 --pat-token "$(cat /root/pat)" --build-from-source); then
-    say "install $1 FAILED; last lines:"; tail -20 /var/log/m1vm.log | sed 's/^/VMN1   /' >/dev/console
+    say "install $1 FAILED; last lines:"; tail -20 /var/log/m1vm.log | sed 's/^/VMN1   /' >>"$CONSOLE"
     return 1
   fi
   if [[ "$BUILD_ONLY" != 1 ]]; then
@@ -105,10 +107,19 @@ bench() {
 }
 
 # build_check: vm-build.py's facts about rootless BuildKit on this split
-# install, one VMB line each; vm-n1.sh grades them.
+# install, one VMB line each; vm-n1.sh grades them. The VM has no SSH: if
+# vm-build.py ends with an error, its last stderr lines go to the console
+# too, as install_mode's do.
 build_check() {
+  local rc
   say "build check: rootless BuildKit (vm-build.py)"
-  python3 -I kit/vm-build.py --pat-file /root/pat 2>&1 | to_console
+  python3 -I kit/vm-build.py --pat-file /root/pat 2>vm-build.err | to_console
+  rc=${PIPESTATUS[0]}
+  cat vm-build.err
+  if [[ "$rc" != 0 ]]; then
+    say "vm-build.py exited $rc; last lines:"
+    tail -8 vm-build.err | cut -c1-300 | sed 's/^/VMN1   /' >>"$CONSOLE"
+  fi
   # The two units' own last lines, as evidence (not graded).
   journalctl -u buildkit -u aerolvm-build-net --no-pager -n 4 2>/dev/null | cut -c1-300 | sed 's/^/VMB info buildkit-log: /' | to_console
 }
@@ -128,5 +139,5 @@ run_blocks() {
 }
 
 run_blocks || { finish; exit 0; }
-journalctl -u sandboxd -u aerolvm-rootd --no-pager 2>/dev/null | grep -E 'level=(WARN|ERROR)' | tail -6 | cut -c1-300 | sed 's/^/VMN1   log: /' >/dev/console
+journalctl -u sandboxd -u aerolvm-rootd --no-pager 2>/dev/null | grep -E 'level=(WARN|ERROR)' | tail -6 | cut -c1-300 | sed 's/^/VMN1   log: /' >>"$CONSOLE"
 finish
