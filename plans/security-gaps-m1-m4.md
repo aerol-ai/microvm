@@ -3434,7 +3434,7 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Files: `pkg/daemon/`, `charts/aerolvm/templates/_workerpod.tpl`, operator rollout
   - Verify: kind proof with a mixed fleet; in-place agent swap onto an old pod
   - Built: `privilegeMode: single | split | auto` in the chart and `SB_PRIVILEGE_MODE` (#1388, #1424); `install.sh --privilege-mode`, Terraform's `privilege_mode` and the Ansible checks (#1421, #1440). A pod made before the setting runs `single` (D5). The mixed fleet ran on EKS, not kind (kind cannot hold the cluster): drill m1d-2 switched three workers from single to split one at a time, and `aerolvm k8s verify` passed at each stage; S2 swapped every agent in place.
-  - Left: "split for new installs" is not true yet. The chart, `install.sh` and Terraform all default to `single`; the chart's `auto` (split for a new install) is opt-in. The owner already chose split for new installs (D22), so no new decision is needed, only the timing: the flip waits on the next release, the first to ship a release-signed helper, and on one live N1 run inside both budgets (T7). Also left: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
+  - Left: "split for new installs" is not true yet. The chart, `install.sh` and Terraform all default to `single`; the chart's `auto` (split for a new install) is opt-in. The owner already chose split for new installs (D22), so no new decision is needed, only the timing: the flip waits on the next release, the first to ship a release-signed helper. The speed gate is already met (T7, run m1d-5). Also left: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
 - [x] **T5 (P1, human: ~1 day / CC: ~1 hour)** — M1 refusals — audit event, `aerolvm_rootd_refusals_total`, alert rule and its test
   - Surfaced by: Code quality — R6 (D9)
   - Files: `internal/supervisor/`, `internal/service/` audit, `setup/prometheus/sandboxd-alerts.yml`, `setup/prometheus/alerts_test.go`
@@ -3446,12 +3446,11 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Verify: build API test on a VM install; build steps get the sandboxes' egress rules
   - Built: build steps on the sandboxes' network, behind the egress floor and the node guard (#1371); rootless BuildKit as a setting, on in split, with the built image imported through the gate (#1397); the installer's rootless BuildKit with its own network, a guard between steps, and Terraform (#1398). Proven in a privileged Linux container (kernel 5.10, the real units and CNI, the reviewer's two-build probe).
   - Left: the build has not run on a real VM install; #1371 and #1397 both list it as owed. It needs one short owner-approved VM run, not a release. Rootless BuildKit also cannot read images only the node has, so every `FROM` comes from a registry (§3.5 10b names the follow-up).
-- [ ] **T7 (P1, human: ~1 day / CC: ~2 hours plus run time)** — M1 proof — regression contract: fake-helper tests, kind proofs, TCP pool regression test, one EKS drill
+- [x] **T7 (P1, human: ~1 day / CC: ~2 hours plus run time)** — M1 proof — regression contract: fake-helper tests, kind proofs, TCP pool regression test, one EKS drill
   - Surfaced by: Tests — R8 (D10)
   - Files: `internal/store/store_test.go`, `internal/service/layer4_bootstrap_test.go`, `integration-tests/k8s/`
   - Verify: `make test`; kind proofs; EKS drill S2, OV-E2, F8, F10, N1 (about $10)
-  - Built: tests against a fake helper; split on kind in CI (`integration-tests/k8s/split.sh`, #1424); the raw TCP port regression test `TestHostPortForwarderKeepsTheForwardersContract` (#1393; the store's pool is unchanged); the drill kit `integration-tests/k8s/m1/` (#1434). EKS drill m1d-2 (24 Nov) passed S2, OV-E2, F8 and F10, and N1 cold (-8.7 ms).
-  - Left: N1 has not met both budgets in one run. m1d-2: warm +1.3 ms (budget +1 ms). m1d-3, after #1437: warm -3.2 ms, but cold +25.3 ms, traced to the sandbox's own 0.1 CPU limit; the kit now times cold creates at 1 CPU (#1537). m1d-4: cold about +9 ms (budget +3 ms). #1549 cut a split create's gated calls from 25 to 11; no live run since. Needs one owner-approved N1 run (about $2 to $3.50), before the chart default flips.
+  - Done: tests against a fake helper; split on kind in CI (`integration-tests/k8s/split.sh`, #1424); the raw TCP port regression test `TestHostPortForwarderKeepsTheForwardersContract` (#1393; the store's pool is unchanged); the drill kit `integration-tests/k8s/m1/` (#1434). EKS drill m1d-2 (24 Nov) passed S2, OV-E2, F8 and F10. N1, split against single, took four runs. m1d-2: cold -8.7 ms, warm +1.3 ms (over). m1d-3, after #1437: warm -3.2 ms, cold +25.3 ms (over), mostly the test sandboxes' 0.1 CPU limit; the kit then timed cold creates at 1 CPU (#1537). m1d-4 (1 Dec): warm -1.8 ms, cold +9.5 ms (over); #1549 then cut a split cold create's gated calls from 25 to 11. **m1d-5 (2 Dec, about 06:21 UTC, `main` at `d75fe6fb32be7d0e837bc386e570e6ad317df81c`, which has #1549): both budgets met.** Cold: paired median difference +2.00 ms (95% range +0.9 to +3.0; budget +3). Warm: -0.2 ms (budget +1). Its switch, move and verify checks all passed; it cost $1.24 and the leak check was clean. Two honest notes: the cold range reached +3.0 ms, the edge of the budget, and `main` has moved on since that commit. So a re-run before the default flips at release is sensible, though the plan does not require it.
 - [x] **T8 (P2, human: ~2 days / CC: ~3 hours)** — M1 quick wins — Q1 WASM uid/seccomp drop, Q2 mount option allowlists, Q3, Q4
   - Surfaced by: §3.4, inventory (WASM workers run as root)
   - Files: `pkg/wasm/worker/supervisor.go`, `pkg/models/mounts.go`, `internal/runtime/containerd/buildkit.go`, `pkg/api/daytona/toolbox.go`, `pkg/api/runloop/files.go`
@@ -3516,14 +3515,17 @@ None of it is in a release yet: the last release, v0.7.7 (19 Nov), came
 before the first M1 PR. Every new option is still off by default (R18).
 Some security fixes made along the way are ready for the next release.
 
-**M1, the root split.** T1, T2, T3, T5 and T8 are done. In
+**M1, the root split.** T1, T2, T3, T5, T7 and T8 are done. In
 `privilegeMode: split` the agent runs with no rights, on Kubernetes and on
 VMs, and a signed root helper does the root work. The EKS drill m1d-2
-passed the regression list (S2, OV-E2, F8, F10). Three things are left:
+passed the regression list (S2, OV-E2, F8, F10). Run m1d-5 (2 Dec) met
+both speed budgets: a cold create +2.0 ms (budget +3), a warm one
+-0.2 ms (budget +1). Its cold range touched +3.0 ms, and `main` has moved
+on since, so a re-run before the default flips is sensible. Three things
+are left:
 
-- The default is still `single` everywhere (T4). The switch waits on the
-  next release, which ships the first signed helper, and on one live N1
-  run inside both speed budgets (T7).
+- The default is still `single` everywhere (T4). The switch waits only on
+  the next release, which ships the first signed helper.
 - An image build on a real VM has not run (T6).
 - The chart does not run Firecracker in a split worker pod yet.
 
