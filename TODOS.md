@@ -1141,8 +1141,10 @@ the skip.
   clear go. Every other KVM check in m2e-1207b passed (23 of 24).
 - **Fix ideas:** read each warm claim's steps from the `fc_*` stages in
   the create's Server-Timing (#1548 times every step); check the worker
-  pod's CPU throttling, which the pod check prints (#1548); compare the
-  client's time with the worker's for the same creates.
+  pod's CPU throttling, which only the kind check prints today
+  (`spa_cpu` in `integration-tests/k8s/fckind/spa.sh`; `spa-pod.sh` on
+  EKS does not); compare the client's time with the worker's for the
+  same creates.
 - **Where to start:** `tryAcquireWarm` in
   `internal/runtime/firecracker/warmacquire.go`; `spa-pod.sh`; the `kvm`
   phase of `integration-tests/k8s/m2-eks/` (about $4, owner-approved).
@@ -1164,9 +1166,10 @@ the skip.
   the same TAP firewall as a direct-mode Nitro guest, which verify does
   probe (`verify-nitro` passed in run m2e-1208a).
 - **Fix ideas:** a measured probe program in the guest that serves its
-  result on a port, read through the toolbox port proxy (the one route a
-  sealed sandbox still serves); it needs the sandbox's own AWS role. Or an
-  out-of-band probe program the operator runs.
+  result on a port, read through the toolbox port proxy, which a sealed
+  sandbox still serves (with a few other routes: `sealedRoute` in
+  `cmd/toolboxd/confidential.go`); it needs the sandbox's own AWS role. Or
+  an out-of-band probe program the operator runs.
 - **Where to start:** `k8sSealedPoolsSkip` and `k8sSealedLanding` in
   `cmd/aerolvm/k8s.go`; `conf_proof` in
   `integration-tests/k8s/m2-eks/proof.sh`.
@@ -1243,17 +1246,19 @@ the skip.
 
 ## A cold Firecracker create or a Destroy gives up a VM's slot when the VM may still run (Firecracker)
 
-- **What:** when both `Shutdown` and `Kill` fail, a VM is not confirmed
-  down. The cold create's failure cleanup and `Driver.Destroy` still clear
-  its firewall rules and release its TAP slot, so a later create can get
-  that address while the old VM may still run. #1669 fixed this for the
-  Nitro parked pool only: there a stuck VM's slot is held, counted in
-  `aerolvm_nitro_pool_stuck`, and killed again later.
-- **Why:** found in review of #1669, not seen live. Both calls failing at
-  once is rare, but then two VMs can hold one address.
-- **Fix ideas:** do what the parked pool does: keep the slot and the
-  address blocked, count it, retry the kill, and free the slot only once
-  the process is gone.
+- **What:** the cold create's failure cleanup and `Driver.Destroy` release
+  a VM's TAP slot and its rules even when the VM is not confirmed down.
+  In `Destroy`, a failed `Shutdown` alone is enough: the slot is still
+  released after it. `Kill` runs first only for a frozen VM. And a
+  cancelled context makes the VM's `Shutdown` return without the forced
+  kill that would follow its grace period. #1669 fixed this for the Nitro parked pool only:
+  there a stuck VM's slot is held, counted in `aerolvm_nitro_pool_stuck`,
+  and killed again later.
+- **Why:** a correctness follow-up from the review of #1669, not seen
+  live: a slot should go back to the pool only once its VM is gone.
+- **Fix ideas:** do what the parked pool does: keep the slot and its rules
+  in place, count it, retry the stop, and free the slot only once the
+  process is gone.
 - **Where to start:** `Destroy` in `internal/runtime/firecracker/driver.go`;
   `holdStuckVM` in `internal/runtime/firecracker/nitro_park.go`.
 - **Effort:** human S / CC S. **Priority:** P2.
@@ -1267,9 +1272,10 @@ the skip.
   write can fail with `cluster: not raft leader`. Seen in three local Linux
   `-race` runs on busy machines in early December.
 - **Why:** a test-only flake that can turn a PR's CI red. Other two-node
-  tests already wait for a leader after `waitForVoter`
-  (`fsm_coverage_test.go`, `coverage_boost_test.go`).
-- **Fix:** call `waitForLeader` after `waitForVoter`, then write.
+  tests call `waitForLeader(t, follower, 10*time.Second)` after
+  `waitForVoter` (`fsm_coverage_test.go`, `coverage_boost_test.go`).
+- **Fix:** do the same here: `waitForLeader(t, follower, …)` after
+  `waitForVoter`, then write. On the leader it would return at once.
 - **Where to start:** `TestClusterTwoNodeReplication` in
   `internal/cluster/cluster_test.go`.
 - **Effort:** human S / CC S. **Priority:** P3.

@@ -254,30 +254,33 @@ privilegeMode: split
 
 ### Speed
 
-We time creates in both modes on EKS, with the same test each time. The cluster has three `m7i.xlarge` workers running Amazon Linux 2023 (Linux 6.18) and the containerd engine. Each number is the time the worker reported for a create. Our budget for split, at the median: at most 3 ms more than single for a cold create, and at most 1 ms more for a warm one.
+We time creates in both modes on EKS. The cluster has three `m7i.xlarge` workers running Amazon Linux 2023 (Linux 6.18) and the containerd engine. Each number is the time the worker reported for a create. The test changed after the 26 November run: since then, cold creates never use the warm pool, and each test sandbox gets 1 CPU instead of 0.1.
 
-**The latest run, on 2 December 2026, met both budgets.**
+The test gives two numbers for each kind of create:
 
-- **Cold creates** (no warm pool, 1 CPU per sandbox): split took 2.0 ms longer than single, at the median of the paired creates. The 95% range was +0.9 to +3.0 ms.
-- **Warm creates** (from the container warm pool): split was 0.2 ms faster than single.
+- **p50 gap:** split's median create time minus single's. Our budget is on this number: at most +3 ms for a cold create and +1 ms for a warm one.
+- **Paired median:** creates are timed in pairs, one in each mode. This is the median of the pair differences, with a 95% range.
 
-The cold range reached +3.0 ms, the edge of the budget, and the code has changed since that run. A new run before split becomes the default would confirm the result.
+A run passes only when both numbers are inside the budget.
 
-How we got there:
-
-| Run | Cold gap (split − single) | Warm gap (split − single) | What changed next |
+| Run | Create | p50 gap | Paired median (95% range) |
 |---|---|---|---|
-| 24 November | -8.7 ms | **+1.3 ms** | A warm claim's two trips through the helper now run at the same time |
-| 26 November | **+25.3 ms** | -3.2 ms | The test now gives each sandbox 1 CPU |
-| 1 December | **+9.5 ms** | -1.8 ms | A cold create makes 11 calls to containerd instead of 25 |
-| 2 December | +2.0 ms | -0.2 ms | |
+| 24 November | Cold | -8.7 ms | -0.15 ms (-36.00 to +20.70) |
+| 24 November | Warm | **+1.3 ms** | +0.80 ms (+0.40 to +1.60) |
+| 26 November | Cold | **+25.3 ms** | **+19.05 ms** (-9.60 to +37.75) |
+| 26 November | Warm | -3.2 ms | -3.15 ms (-3.60 to -2.80) |
+| 1 December | Cold | not kept | **+9.5 ms** |
+| 1 December | Warm | not kept | -1.8 ms |
+| 2 December | Cold | not kept | +2.00 ms (+0.9 to +3.0) |
+| 2 December | Warm | not kept | -0.2 ms |
 
-Each gap is a median. Bold numbers are over the budget.
+Bold numbers are over the budget. "Not kept" means our records have that run's paired medians but not its p50 gaps.
 
-- **24 November.** Warm creates came in 0.3 ms over the budget. A waiting warm sandbox has no network until a create claims it. In split, the claim makes two trips through the helper. One goes through the containerd gate, to label the container with its new sandbox. The other puts the sandbox's network rules in place. The fix makes both trips at the same time.
-- **26 November.** Warm creates were inside the budget: all 150 in each mode came from the pool. Cold creates looked 25.3 ms slower, mostly because of the test. Each test sandbox had only 0.1 CPU. Some boots ran out of CPU and waited about 100 ms for more, and they waited more often on one of the two machines, whatever its mode. Creates that did not wait took about the same time in both modes: 97.5 ms in split, 98.5 ms in single.
-- **1 December.** With 1 CPU per sandbox, cold creates were still 9.5 ms slower. In split, every call from `sandboxd` to containerd goes through the helper, and a cold create made 25 of them. The fix reads each image once and makes 11.
-- **2 December.** Both budgets met, as above.
+- **24 November.** The warm p50 gap was 0.3 ms over the budget. A waiting warm sandbox has no network until a create claims it. In split, the claim makes two trips through the helper. One goes through the containerd gate, to label the container with its new sandbox. The other puts the sandbox's network rules in place. The fix makes both trips at the same time.
+- **26 November.** Warm creates were inside the budget on both numbers; all 150 in each mode came from the pool. Cold creates looked slower, mostly because of the test. Each test sandbox had only 0.1 CPU. Some boots ran out of CPU and waited about 100 ms for more, and they waited more often on one of the two machines, whatever its mode. Creates that did not wait took about the same time in both modes: 97.5 ms in split, 98.5 ms in single. So the test moved to 1 CPU per sandbox.
+- **1 December.** With 1 CPU per sandbox, the cold paired median was still +9.5 ms. In split, every call from `sandboxd` to containerd goes through the helper, and a cold create made 25 of them. The fix reads each image once and makes 11.
+- **2 December.** After that fix, both paired medians were inside the budget. The cold range reached +3.0 ms, the edge of the budget.
+- **Where it stands.** We cannot yet say split passed on the budget's own terms: the 2 December p50 gaps were not kept, and the code has changed since. One more run on current code, graded on both numbers, will settle it.
 - **WebAssembly and V8 isolates** were timed on one VM (`m7i.xlarge`, Ubuntu 24.04). Each pair of runs timed single and split back to back. Split added a median of 0.05 ms to a warm WebAssembly create and 0.15 ms to a busy mix. A warm V8 isolate was 0.10 ms faster. All three are inside a +1 ms budget.
 
 ### Other differences
@@ -291,7 +294,7 @@ Each gap is a median. Bold numbers are over the budget.
 
 ## Limits
 
-- **The default stays `single`.** The speed check passed on 2 December (see [Speed](#speed)). The chart's default will change to `auto` once a release ships a signed helper.
+- **The default stays `single`.** The chart's default will change to `auto` once a release ships a signed helper and one more speed run passes on both numbers (see [Speed](#speed)).
 - **Split needs a signed helper.** A release built without AerolVM's release key ships its helper unsigned, and split will not start with it. The installer stops. An install with `--build-from-source` is the exception: you trust the checkout you build, so the installer runs its unsigned helper, as it runs its `sandboxd`. On Kubernetes, the `agent` container stops and says `privilege mode split needs a signed root helper`.
 - **Some parts still run as root.** The helper, containerd, runc, gVisor (`runsc`) and the Firecracker jailer still run as root. On Kubernetes, the `runtime` container stays privileged in both modes.
 - **`sandboxd` still holds its sandboxes' secrets.** On its machine, it holds three things:
