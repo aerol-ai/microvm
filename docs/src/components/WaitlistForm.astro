@@ -128,6 +128,8 @@ const action = 'waitlist-aerolvm'
         status.textContent = 'Could not reach the waitlist. Check your connection and try again.'
       } finally {
         sending = false
+        // The reply replaced any failure text, so the next pass keeps it.
+        checkFailed = false
         // A token works once, so the next try needs a new check.
         dropToken()
         turnstile()?.reset(widget)

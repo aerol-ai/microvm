@@ -42,30 +42,34 @@ const base = import.meta.env.BASE_URL
     </li>
     <li>
       <strong>Memory the machine can't read.</strong> A confidential sandbox runs in an AWS Nitro virtual machine whose
-      memory the machine itself can't read. Its disk key stays in your own AWS KMS key, and KMS gives it only to a sandbox
-      that proves what it runs. See <a href={`${base}confidential-sandboxes/`}>Confidential sandboxes</a>.
+      memory the machine itself can't read. Its disk key can stay in your own AWS KMS key, and KMS gives it only to a
+      sandbox that proves what it runs. See <a href={`${base}confidential-sandboxes/`}>Confidential sandboxes</a>.
     </li>
     <li>
-      <strong>Private until you share it.</strong> A new sandbox has no public address. Nobody can reach it until you
-      share a port. See <a href={`${base}public-urls/`}>Public URLs</a>.
+      <strong>Private until you share it.</strong> A sandbox made through the AerolVM API has no public address. Nobody
+      on the internet can reach it until you share a port, or create it public on purpose. See <a
+        href={`${base}public-urls/`}>Public URLs</a>.
     </li>
     <li>
-      <strong>Outbound rules for each sandbox.</strong> Let a sandbox reach only the sites it needs. With an allow list,
-      private addresses and the cloud metadata service stay blocked unless you add them. A sandbox can even call an API
-      with a key it never sees. See <a href={`${base}advanced-network-rules/`}>Advanced network rules</a>.
+      <strong>Outbound rules for each sandbox.</strong> A sandbox can never reach the cloud metadata service or the
+      server itself. Let it reach only the sites it needs: with an allow list, private addresses stay blocked unless you
+      add them. A sandbox can even call an API with a key it never sees. See <a
+        href={`${base}engineering-network-defenses/`}>Fencing the network</a> and <a
+        href={`${base}advanced-network-rules/`}>Advanced network rules</a>.
     </li>
     <li>
       <strong>Secrets stay sealed.</strong> Secrets are encrypted with AES-256-GCM before they touch the disk. A
-      sandbox's environment variables can be opened only for that sandbox.
+      sandbox's environment variables can be opened only for that sandbox. See <a
+        href={`${base}engineering-security-overview/#the-safe-secrets-and-environments`}>how secrets are sealed</a>.
     </li>
     <li>
       <strong>A logbook that shows any edit.</strong> Every change, and every time a secret is opened, goes into a
       hash-chained audit log that names who did it. The server checks the whole chain each time it starts. See <a
-        href={`${base}engineering-audit-witness/`}>the audit log</a>.
+        href={`${base}engineering-security-overview/#the-logbook-audit`}>the audit log</a>.
     </li>
     <li>
-      <strong>Open source.</strong> AerolVM is MIT-licensed, so you can read every line. Each release ships with
-      checksums, a bill of materials and a signed build record.
+      <strong>Open source.</strong> AerolVM is MIT-licensed, so you can <a href="https://github.com/aerol-ai/microvm"
+        >read every line</a>. Each release ships with checksums, a bill of materials and a signed build record.
     </li>
   </ul>
   <p>
