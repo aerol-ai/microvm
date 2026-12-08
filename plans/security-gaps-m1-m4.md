@@ -1,6 +1,7 @@
 # Closing the four security gaps (M1–M4)
 
 Status: **draft for review**, 2026-11-19. Code base: `main` at `eb1149db`.
+Where each item stands now: "Status at close (8 Dec 2026)", at the end.
 
 Where the gaps come from: the capability matrix of 18 November 2026
 (AerolVM `main 5c656e2e` against AWS Nitro Sandboxes and agent-sandbox
@@ -3413,54 +3414,69 @@ Conflict flags: `internal/runtime/firecracker` (A PR 9 and B); `cmd/toolboxd` (M
 Synthesized from this review's findings. Each task derives from a specific
 finding above. Run with Claude Code or Codex; checkbox as you ship.
 
-- [ ] **T1 (P1, human: ~1 week / CC: ~1 day)** — M1 gate — write `internal/rootpolicy` and the containerd allowlist with field checks and the field-pin test
+- [x] **T1 (P1, human: ~1 week / CC: ~1 day)** — M1 gate — write `internal/rootpolicy` and the containerd allowlist with field checks and the field-pin test
   - Surfaced by: Architecture — R3 (D6), outside review prior art (Kata CVE-2026-77176)
   - Files: `internal/rootpolicy/`, `internal/supervisor/`, `internal/runtime/containerd/security.go`
   - Verify: `go test ./internal/rootpolicy/... ./internal/supervisor/...` incl. the broken-agent suite
-- [ ] **T2 (P1, human: ~1 week / CC: ~1 day)** — M1 helper — one gRPC server on `root.sock` with `egress.UnixPeerCheck`, parallel calls with per-sandbox order, 100-create benchmark
+  - Done: the shared rules in `internal/rootpolicy` and the gate in `internal/rootd/gate`: 41 allowed containerd methods, every write field checked, an unknown field refused, the field pins (`TestFieldPins`) and the broken-agent tests (`TestBrokenAgentWrites`; the full list is in `charts/aerolvm/EVIDENCE.md`) (#1378; #1390, #1395). Every container shape the agent builds passes the gate (`TestBuilderOutputPassesRootPolicy`). Live: split on kind, in CI (#1424), and the EKS drill m1d-2 (24 Nov). The Verify command passes on `main` (8 Dec, macOS; Linux-only kernel tests skip there).
+- [x] **T2 (P1, human: ~1 week / CC: ~1 day)** — M1 helper — one gRPC server on `root.sock` with `egress.UnixPeerCheck`, parallel calls with per-sandbox order, 100-create benchmark
   - Surfaced by: Scope D3; Performance — R7 (D11)
   - Files: `internal/supervisor/`, `internal/network/netns/`, `pkg/docker/netrules/`, `pkg/mounts/`
   - Verify: `go test ./internal/supervisor/... -bench Create100`
-- [ ] **T3 (P1, human: ~1 week / CC: ~1 day)** — M1 hot swap — signed helper, root-owned copy, exclusive handover
+  - Done: the helper `aerolvm-rootd` (`internal/rootd`): one gRPC server, the `egress.UnixPeerCheck` peer check, and sandboxd's client with the latch (#1380, #1381). A slot's calls run in order under its own lock; other calls run in parallel (D11). The root work moved over step by step: network (#1388), firewall (#1391, #1392), raw TCP ports (#1393), out-of-memory marks (#1394), image user and disk quota (#1399, #1400), mounts (#1401, #1402), WASM and V8 (#1420), Firecracker (#1423, #1425, #1426, #1432), the containerd warm pool and gVisor moves (#1428, #1430). The 100-create benchmark lives in `internal/rootclient` (`BenchmarkCreate100`) and `internal/rootd/gate` (`BenchmarkGateCreate100`), not in `internal/supervisor`; both run. Live: EKS drill m1d-2.
+- [x] **T3 (P1, human: ~1 week / CC: ~1 day)** — M1 hot swap — signed helper, root-owned copy, exclusive handover
   - Surfaced by: Architecture — R1 (D4); outside review O3, O6
   - Files: `internal/supervisor/`, `cmd/aerolvm-supervisor/`, release workflow signing step
   - Verify: tests for unsigned, older, swapped-after-check binaries and a Remove/Realize straddling a swap
+  - Done: the supervisor copies the staged helper to a root-only folder, checks that copy's signature and version, runs those bytes, and hands the socket over only after the old helper drains (#1385); release key 1 (#1396); the release job signs the helper (`sign-rootd`, #1421); the version floor survives a runtime restart (#1465, #1468). Tests: `TestVerifyRefuses`, `TestCheckNewer`, `TestInstallRefuses`, `TestStagedFileReplacedAfterTheCheck`, `TestRemoveThenMakeStraddlingASwap`. Live (m1d-2): a rollout swapped every helper in place with every sandbox kept; a helper signed by another key, and an older one, were refused. No release has run the signing job yet: v0.7.7 (19 Nov) came before M1.
 - [ ] **T4 (P1, human: ~1 week / CC: ~1 day)** — M1 setting — lasting `privilegeMode: split | single`; split for new installs, existing installs keep their mode; node-by-node switch
   - Surfaced by: Architecture — R2 (D5); owner requirement R18 → R20 (D22)
   - Files: `pkg/daemon/`, `charts/aerolvm/templates/_workerpod.tpl`, operator rollout
   - Verify: kind proof with a mixed fleet; in-place agent swap onto an old pod
-- [ ] **T5 (P1, human: ~1 day / CC: ~1 hour)** — M1 refusals — audit event, `aerolvm_rootd_refusals_total`, alert rule and its test
+  - Built: `privilegeMode: single | split | auto` in the chart and `SB_PRIVILEGE_MODE` (#1388, #1424); `install.sh --privilege-mode`, Terraform's `privilege_mode` and the Ansible checks (#1421, #1440). A pod made before the setting runs `single` (D5). The mixed fleet ran on EKS, not kind (kind cannot hold the cluster): drill m1d-2 switched three workers from single to split one at a time, and `aerolvm k8s verify` passed at each stage; S2 swapped every agent in place.
+  - Left: "split for new installs" is not true yet. The chart, `install.sh` and Terraform all default to `single`; the chart's `auto` (split for a new install) is opt-in. The owner already chose split for new installs (D22), so no new decision is needed, only the timing: the flip waits on the next release, the first to ship a release-signed helper, and on one live N1 run inside both budgets (T7). Also left: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
+- [x] **T5 (P1, human: ~1 day / CC: ~1 hour)** — M1 refusals — audit event, `aerolvm_rootd_refusals_total`, alert rule and its test
   - Surfaced by: Code quality — R6 (D9)
   - Files: `internal/supervisor/`, `internal/service/` audit, `setup/prometheus/sandboxd-alerts.yml`, `setup/prometheus/alerts_test.go`
   - Verify: `go test ./setup/prometheus/...`
+  - Done: each refusal writes a `rootd_refusal` audit record, counts in `aerolvm_rootd_refusals_total{key,key2}`, and fires `SandboxdRootHelperRefusal`, with its promtool test (#1383); the chart ships the alert and CI runs the promtool tests (#1455). The Verify command passes (8 Dec). No live run raised a refusal on purpose.
 - [ ] **T6 (P1, human: ~1 week / CC: ~1 day)** — M1 builds — rootless BuildKit with its own network and import through the gate
   - Surfaced by: Outside review O4 → R13 (D14)
   - Files: `internal/runtime/containerd/buildkit.go`, `scripts/install.sh`, `Terraform/`, `Ansible/`
   - Verify: build API test on a VM install; build steps get the sandboxes' egress rules
+  - Built: build steps on the sandboxes' network, behind the egress floor and the node guard (#1371); rootless BuildKit as a setting, on in split, with the built image imported through the gate (#1397); the installer's rootless BuildKit with its own network, a guard between steps, and Terraform (#1398). Proven in a privileged Linux container (kernel 5.10, the real units and CNI, the reviewer's two-build probe).
+  - Left: the build has not run on a real VM install; #1371 and #1397 both list it as owed. It needs one short owner-approved VM run, not a release. Rootless BuildKit also cannot read images only the node has, so every `FROM` comes from a registry (§3.5 10b names the follow-up).
 - [ ] **T7 (P1, human: ~1 day / CC: ~2 hours plus run time)** — M1 proof — regression contract: fake-helper tests, kind proofs, TCP pool regression test, one EKS drill
   - Surfaced by: Tests — R8 (D10)
   - Files: `internal/store/store_test.go`, `internal/service/layer4_bootstrap_test.go`, `integration-tests/k8s/`
   - Verify: `make test`; kind proofs; EKS drill S2, OV-E2, F8, F10, N1 (about $10)
-- [ ] **T8 (P2, human: ~2 days / CC: ~3 hours)** — M1 quick wins — Q1 WASM uid/seccomp drop, Q2 mount option allowlists, Q3, Q4
+  - Built: tests against a fake helper; split on kind in CI (`integration-tests/k8s/split.sh`, #1424); the raw TCP port regression test `TestHostPortForwarderKeepsTheForwardersContract` (#1393; the store's pool is unchanged); the drill kit `integration-tests/k8s/m1/` (#1434). EKS drill m1d-2 (24 Nov) passed S2, OV-E2, F8 and F10, and N1 cold (-8.7 ms).
+  - Left: N1 has not met both budgets in one run. m1d-2: warm +1.3 ms (budget +1 ms). m1d-3, after #1437: warm -3.2 ms, but cold +25.3 ms, traced to the sandbox's own 0.1 CPU limit; the kit now times cold creates at 1 CPU (#1537). m1d-4: cold about +9 ms (budget +3 ms). #1549 cut a split create's gated calls from 25 to 11; no live run since. Needs one owner-approved N1 run (about $2 to $3.50), before the chart default flips.
+- [x] **T8 (P2, human: ~2 days / CC: ~3 hours)** — M1 quick wins — Q1 WASM uid/seccomp drop, Q2 mount option allowlists, Q3, Q4
   - Surfaced by: §3.4, inventory (WASM workers run as root)
   - Files: `pkg/wasm/worker/supervisor.go`, `pkg/models/mounts.go`, `internal/runtime/containerd/buildkit.go`, `pkg/api/daytona/toolbox.go`, `pkg/api/runloop/files.go`
   - Verify: `go test ./pkg/wasm/... ./pkg/models/...`
-- [ ] **T9 (P2, human: ~2 days / CC: ~4 hours plus run time)** — M2 spikes — SP-A and SP-B (incl. timing a Nitro parked claim, D21)
+  - Done: Q1, WASM workers drop root, with no-new-privs, seccomp and a firewall table for their user (#1389, #1403); Q2, allowlists for NFS options, each mount tool's arguments and rclone backends, platform volumes checked at start, stored specs checked again at start and restart (#1376, with #1375); Q3, build contexts unpacked by a child process with no rights (#1377); Q4, multipart uploads in a private folder per request (#1372). Split mode later moved the same work behind the helper (T2). The Verify command passes (8 Dec).
+- [x] **T9 (P2, human: ~2 days / CC: ~4 hours plus run time)** — M2 spikes — SP-A and SP-B (incl. timing a Nitro parked claim, D21)
   - Surfaced by: §4.2; R19 (D21)
   - Files: `integration-tests/k8s/`
   - Verify: numbers written into §4.2 (about $10)
-- [ ] **T10 (P2, human: ~3 weeks / CC: ~4 days)** — M2 (b) — Nitro backend as an add-on: `firecracker-nitro` runtime, v1.18 only on Nitro pools (KVM stays v1.15.1), guest kernel CI build, parked warm pool off by default
+  - Done: the kit (#1483); runs m2-spa-1126 and m2-spb-1126 (26 Nov), and m2-spa-fix-1126 with the redial (#1491) and the agent's log fix (#1493); numbers in §4.2 (#1492; verdict script fix #1494). SP-A: every pause and resume intact with both fixes, warm create p50 75 ms nested, a move kept memory. SP-B: toolboxd answers p50 674 ms after start, an attestation chain to AWS's root, the 5-per-vCPU cap, a parked claim p50 3.2 ms. Both got a go. SP-A ran on plain EC2; its bench later ran from a pod on EKS (M2 status, at the end).
+- [x] **T10 (P2, human: ~3 weeks / CC: ~4 days)** — M2 (b) — Nitro backend as an add-on: `firecracker-nitro` runtime, v1.18 only on Nitro pools (KVM stays v1.15.1), guest kernel CI build, parked warm pool off by default
   - Surfaced by: Scope C1; outside review O7 → R16; owner requirement R18; R19 (D21)
   - Files: `internal/runtime/firecracker/`, `pkg/firecracker/client.go`, `pkg/capacity/`, `internal/nodejoin/`, CI, `packaging/images/versions.env`
   - Verify: `go test ./internal/runtime/firecracker/... ./pkg/capacity/...`; SP-B on a live node
-- [ ] **T11 (P2, human: ~3 weeks / CC: ~4 days)** — M3 v1 — attestation checker with PCR16, OIDC role with sandbox session tag, wrapped disk key
+  - Done: the `firecracker-nitro` runtime and its settings (#1495, #1496), stop and start from the kept disk (#1497), admission (#1518), Nitro worker pools in the chart (#1519), SDKs, MCP and the Kubernetes API (#1520), the EKS stack (#1524), the parked pool, off by default (#1525), docs (#1526), the guest kernel and the measured guest built in CI (#1532, #1534). Firecracker v1.18.0 ships only for Nitro (`FIRECRACKER_NITRO_VERSION`); KVM stays on v1.15.1. Fixes from live runs: #1542, #1547, #1661, #1663, #1668, #1669. Live: EKS run m2e-1208a (8 Dec) passed every Nitro check: cold create p50 1,265 ms (bar: 2 s), the parked pool 20 of 20 at p50 86 ms, the VM cap, the network walls, a lost worker leaving nothing behind. The kit first graded one right answer FAIL, as the API cut its text at 200 bytes (#1672, #1675 fixed that). The Verify command passes (8 Dec).
+- [x] **T11 (P2, human: ~3 weeks / CC: ~4 days)** — M3 v1 — attestation checker with PCR16, OIDC role with sandbox session tag, wrapped disk key
   - Surfaced by: Architecture — R4 (D7); outside review O1, O2, O5 → R10 (D12), R11 (D13), R14/T2 (D19)
   - Files: `cmd/toolboxd/`, `internal/cloudidentity/`, `internal/service/`, `sdk/*`, `docs/`
   - Verify: checker tests (bad chain, wrong PCR0/16/17/18/4, stale nonce); live KMS cross-sandbox Decrypt refused
-- [ ] **T12 (P3, human: ~1.5 weeks / CC: ~2 days)** — M4 — `kubepod` driver with mTLS trust and lease fence
+  - Done: the measured guest and the document checker `pkg/nitroattest` (#1552, #1555); refusing secrets the host would pass in the clear (#1556); the image checked in the guest and an encrypted disk (#1558, #1559, #1560); the KMS release: a server checks the document, PCR16 included, before it signs the token with the sandbox as a session tag (#1567), the disk key from KMS (#1568), stop and start (#1569), the `sealed` profile (#1570), docs and the live step (#1571); moves by disk (#1574, #1586, #1604); the `confidential` field and the sealed env, with SDKs, CLI and MCP (#1577, #1580, #1585, #1600, #1620, #1622, #1624, #1625, #1627). PCR4 is not checked in v1 (owner change to D12, 3 Dec). Live: the `sandboxd-kms` step, run m3pr4-env5 (5 Dec, #1600): GO; KMS refused a start that used another sandbox's wrapped disk key, and refused one sandbox's program that asked for another's env key. EKS run m2e-1208b (8 Dec): 18 of 18.
+- [x] **T12 (P3, human: ~1.5 weeks / CC: ~2 days)** — M4 — `kubepod` driver with mTLS trust and lease fence
   - Surfaced by: Architecture — R5 (D8); outside review O8 → R17 (D17)
   - Files: `internal/runtime/kubepod/`, `cmd/toolboxd/`, `charts/aerolvm/`
   - Verify: client-go fake tests; kind with a gVisor RuntimeClass; partitioned-worker fence test
+  - Done: the `kubepod` driver (#1482, #1487, #1488), toolboxd trusting only its own worker over mTLS (#1489, #1522), the lease fence (#1530), the engine setting and `install.mode: pod` (#1531, #1533), egress through the gateway (#1553), the warm pool (#1557), cluster mode (#1562 to #1566), docs (#1573), the gaps PR (#1579), the EKS kit (#1581), per-sandbox network policies on EKS (#1634). The fake-client tests pass (8 Dec). Kind runs pod mode with `runc`, as kind has no gVisor (`integration-tests/k8s/podmode.sh`; two workers in #1566); no run used a gVisor RuntimeClass, and EKS used AWS's `isolated-sandbox`. Live on EKS Auto Mode: m4p-1205b (5 Dec), the numbers in §6.4; m4p-1205f (6 Dec), the first fully green run, 38 steps: a fenced pod ended by its own lease 16 s after its worker went; on a worker cut off from the cluster, the fenced sandbox's pod ended by its lease and the unfenced one kept running; failover; drain; a sandbox in each zone. Its 8 "not proven" checks of other workers' gateways came from a kit bug (#1636): every probe timed out, as it should. `aerolvm k8s verify` now checks that wall on the network (#1637).
 - [x] **T13 (P2, human: ~2 weeks / CC: ~2 days)** — Discoverability — feature table, `GET /v1/runtimes`, SDK/CLI/MCP, create feedback, operator report, comparison docs
   - Surfaced by: owner request R21 (D23)
   - Files: `pkg/models/types.go`, `pkg/api/v1/routes.go`, `sdk/*`, `cmd/aerolvm/`, `internal/agentmcp/`, `internal/nodejoin/pod_preflight.go`, `charts/aerolvm/templates/NOTES.txt`, `docs/src/content/docs/choose-isolation.mdx`, `docs/src/content.config.ts`, `charts/aerolvm/EVIDENCE.md`
@@ -3492,6 +3508,71 @@ None.
 
 ### Suppressed findings
 None (no finding scored below 5).
+
+## Status at close (8 Dec 2026)
+
+All of this is on `main` at `0e9c58b0280cf53819ca85f9be26417d8f74b595`.
+None of it is in a release yet: the last release, v0.7.7 (19 Nov), came
+before the first M1 PR. Every new option is still off by default (R18).
+Some security fixes made along the way are ready for the next release.
+
+**M1, the root split.** T1, T2, T3, T5 and T8 are done. In
+`privilegeMode: split` the agent runs with no rights, on Kubernetes and on
+VMs, and a signed root helper does the root work. The EKS drill m1d-2
+passed the regression list (S2, OV-E2, F8, F10). Three things are left:
+
+- The default is still `single` everywhere (T4). The switch waits on the
+  next release, which ships the first signed helper, and on one live N1
+  run inside both speed budgets (T7).
+- An image build on a real VM has not run (T6).
+- The chart does not run Firecracker in a split worker pod yet.
+
+**M2, a hardware wall on EKS.** T9 and T10 are done. Both ways run on EKS.
+
+- KVM on machines with nested virtualization (run m2e-1207b, 7 Dec):
+  23 of 24 checks passed. Snapshots, pause and resume, a move with its
+  memory, failover, the lease fence and the network walls all held. The
+  one miss: warm create p50 was 101.9 ms, and the bar is 100 ms. The run
+  before (m2e-1207a) measured 98.4 ms. So warm create sits right at the
+  bar.
+- Nitro (run m2e-1208a, 8 Dec): every check passed. Cold create p50 was
+  1,265 ms, and the parked pool served 20 of 20 creates at p50 86 ms.
+
+**M3, confidential sandboxes.** T11 is done. The guest checks its own
+image, encrypts its own disk, and gets its keys from the customer's KMS
+only after it proves what it runs. The caller seals the env, so no AerolVM
+server or worker can read it. On EKS (run m2e-1208b, 8 Dec), 18 of 18
+checks passed: the sealed env, a stop and start on the same disk, and a
+move by disk. Not built: v2's channel from the SDKs into the guest, and a
+sealed env for Vault, OpenBao and HSM custody (waits for a buyer).
+
+**M4, pod mode.** T12 is done. On EKS Auto Mode, run m4p-1205f (6 Dec)
+passed 38 steps, including the lease fence, a worker cut off from the
+cluster, failover and drain. A cold create takes about 5.5 s at p50; a
+warm one, 34 ms.
+
+**T13, how people find and pick each option.** Done (see its line).
+
+**Follow-ups.** These went into `TODOS.md` with this close:
+
+- KVM Firecracker warm create on EKS sits at the 100 ms bar.
+- `aerolvm k8s verify` cannot probe a sealed confidential pool's own
+  network wall.
+- A plain `firecracker-nitro` create can land on a node that will not run
+  its command.
+- A quota refusal on the leader keeps the `cluster: fsm apply:` prefix.
+- A moved confidential sandbox's attestation records stay on its old
+  worker.
+- A cold Firecracker create or a Destroy gives up a VM's slot when the VM
+  may still run.
+- `TestClusterTwoNodeReplication` can fail with "not raft leader".
+
+Already in `TODOS.md` from this work: split-mode sandboxes after a restart,
+one guest build per sandboxd, the 409 loop for a sealed env, a sealed env
+for Vault, OpenBao and HSM custody, publishing the next identity key before
+it signs, no alert for sandboxes a decommission keeps not moving, two
+pod-mode verify checks that read text, and NitroTPM node attestation. The
+pod mode design entry moved to Done.
 
 ## GSTACK REVIEW REPORT
 
