@@ -314,6 +314,23 @@ func (c *Client) DeleteNode(ctx context.Context, id string, force bool) error {
 	return err
 }
 
+// AuditExport is a node's audit export as it stands now: whether one is set
+// up, and how many bytes of its local audit file have not shipped.
+type AuditExport struct {
+	Configured bool   `json:"configured"`
+	Backend    string `json:"backend"`
+	LagBytes   int64  `json:"lag_bytes"`
+	CaughtUp   bool   `json:"caught_up"`
+}
+
+// AuditExport reads node id's audit export. A 404 is a node that is not
+// running or a server from before this route: nothing to wait for.
+func (c *Client) AuditExport(ctx context.Context, id string) (AuditExport, error) {
+	var out AuditExport
+	err := c.do(ctx, http.MethodGet, "/v1/cluster/nodes/"+url.PathEscape(id)+"/audit-export", nil, &out)
+	return out, err
+}
+
 // Rollout reads AerolVM's own upgrade record; nil when there never was one.
 func (c *Client) Rollout(ctx context.Context) (*upgradewire.Rollout, error) {
 	var out upgradewire.Rollout

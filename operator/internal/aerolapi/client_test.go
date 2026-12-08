@@ -44,6 +44,11 @@ func fakeServer(t *testing.T) (*Client, *[]string) {
 			_, _ = w.Write([]byte(`{"error":"cluster: unknown node"}`))
 		case r.URL.Path == "/v1/cluster/members":
 			_, _ = w.Write([]byte(`{"members":[{"node_id":"w1"}]}`))
+		case r.URL.Path == "/v1/cluster/nodes/w1/audit-export":
+			_, _ = w.Write([]byte(`{"configured":true,"backend":"s3","lag_bytes":42,"caught_up":false}`))
+		case r.URL.Path == "/v1/cluster/nodes/old/audit-export":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`404 page not found`))
 		case r.URL.Path == "/v1/cluster/nodes/w1/evacuate":
 			_, _ = w.Write([]byte(`{"moved":["sb-1"],"remaining_movable":0,"done":true}`))
 		case r.URL.Path == upgradewire.ClusterUpgradePath && r.Method == http.MethodGet:
@@ -100,6 +105,12 @@ func TestClient(t *testing.T) {
 	}
 	if res, err := c.Evacuate(ctx, "w1", EvacuateRequest{StopRemaining: true}); err != nil || !res.Done || res.Moved[0] != "sb-1" {
 		t.Fatalf("evacuate = %+v %v", res, err)
+	}
+	if st, err := c.AuditExport(ctx, "w1"); err != nil || !st.Configured || st.Backend != "s3" || st.LagBytes != 42 || st.CaughtUp {
+		t.Fatalf("audit export = %+v %v", st, err)
+	}
+	if _, err := c.AuditExport(ctx, "old"); !IsStatus(err, http.StatusNotFound) {
+		t.Fatalf("a server from before the route = %v, want a 404", err)
 	}
 	if err := c.DeleteNode(ctx, "w1", true); err != nil {
 		t.Fatal(err)

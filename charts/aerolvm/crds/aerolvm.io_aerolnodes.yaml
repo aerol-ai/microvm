@@ -158,6 +158,13 @@ spec:
                 description: DecommissionStatus is a worker's decommission so far
                   (C9).
                 properties:
+                  auditExportWaitUntil:
+                    description: |-
+                      AuditExportWaitUntil is set once the moves are done: until then the
+                      operator waits for the worker's audit export to ship what its disk
+                      still holds alone, before the node leaves and its pod goes.
+                    format: date-time
+                    type: string
                   deadline:
                     description: Deadline is when what could not move is stopped.
                     format: date-time

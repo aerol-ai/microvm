@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
@@ -182,15 +183,17 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		r.setState(n, v1.StateRemoved, "decommissioned before it started")
 		return ctrl.Result{Requeue: true}, nil
 	}
+	// The moves are done; only the wait for the audit export is left.
+	moved := !d.AuditExportWaitUntil.IsZero()
 	// A pass started earlier is still running or has an answer: the
 	// cordon and the drain window are behind it.
 	run := r.evacuations().get(evacKey(n))
-	if !d.NodeDeleted && run == nil {
+	if !d.NodeDeleted && run == nil && !moved {
 		if err := api.Cordon(ctx, n.Name); err != nil && !aerolapi.IsStatus(err, http.StatusNotFound) {
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 	}
-	if run == nil && now.Before(d.DrainUntil.Time) && !d.NodeDeleted {
+	if run == nil && now.Before(d.DrainUntil.Time) && !d.NodeDeleted && !moved {
 		if node, err := api.GetNode(ctx, n.Name); (err == nil && node.SandboxesOwned == 0) || aerolapi.IsStatus(err, http.StatusNotFound) {
 			// Nothing to wait for: it owns nothing, or it never joined
 			// (a worker whose pod never got a machine) and so owns
@@ -201,7 +204,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			return ctrl.Result{RequeueAfter: min(time.Until(d.DrainUntil.Time)+time.Second, time.Minute)}, nil
 		}
 	}
-	if !d.NodeDeleted {
+	if !d.NodeDeleted && !moved {
 		r.setState(n, v1.StateDecommissioning, "")
 		if run == nil {
 			req := aerolapi.EvacuateRequest{DeadlineUnix: d.Deadline.Unix(), StopRemaining: !now.Before(d.Deadline.Time)}
@@ -239,7 +242,17 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		}
 		// Done, or the deadline passed with every movable sandbox moved
 		// and the rest stopped: the node leaves the cluster (what is left
-		// is orphaned, its owners were told), then its pod goes.
+		// is orphaned, its owners were told), then its pod goes. First its
+		// audit export catches up: the pod's disk goes with the pod.
+		d.AuditExportWaitUntil = metav1.NewTime(auditExportWaitEnd(pool, d, now))
+	}
+	if !d.NodeDeleted {
+		// No pod, no sandboxd left to ship anything: nothing to wait for.
+		if pod != nil {
+			if res, wait := r.awaitAuditExport(ctx, n, d, api); wait {
+				return res, nil
+			}
+		}
 		if err := api.DeleteNode(ctx, n.Name, true); err != nil {
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
@@ -256,6 +269,73 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 	decommissionSeconds.Observe(now.Sub(d.StartedAt.Time).Seconds())
 	r.setState(n, v1.StateRemoved, fmt.Sprintf("decommissioned: %d moved", d.Moved))
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// A worker writes the audit records of what runs on it to its own disk, and
+// the pod's disk goes with the pod. The audit export ships them every
+// second; while the export backend fails, it falls behind. Before the pod
+// goes, the operator waits up to auditExportWait for the export to catch
+// up. A broken backend must not hold a decommission: past that, or past
+// the EKS eviction window on an eks-managed pool, the pod goes anyway with
+// a Warning Event, and the worker's own shutdown makes one last bounded try
+// (SB_AUDIT_EXPORT_SHUTDOWN_DRAIN).
+const (
+	// auditExportWait covers one full retry of a backend that failed and
+	// came back: the export's backoff tops out at 5 minutes.
+	auditExportWait = 5 * time.Minute
+	// auditExportPoll spaces the reads; the export ships every second.
+	auditExportPoll = 5 * time.Second
+)
+
+// auditExportWaitEnd is when the wait for the audit export gives up: after
+// auditExportWait, and on an eks-managed pool no later than the whole
+// decommission's cap.
+func auditExportWaitEnd(pool *v1.WorkerPoolSpec, d *v1.DecommissionStatus, now time.Time) time.Time {
+	end := now.Add(auditExportWait)
+	if eksManaged(pool) {
+		if limit := d.StartedAt.Add(eksManagedDecomCap); limit.Before(end) {
+			end = limit
+		}
+	}
+	return end
+}
+
+// awaitAuditExport reports whether the worker's audit export still has to
+// catch up, and when to look again. It does not wait when no export is set
+// up (the disk is the only copy either way), when the node does not answer
+// with a status (a 404: not running, or a build from before the route), or
+// once AuditExportWaitUntil has passed.
+func (r *NodeReconciler) awaitAuditExport(ctx context.Context, n *v1.AerolNode, d *v1.DecommissionStatus, api AerolAPI) (ctrl.Result, bool) {
+	st, err := api.AuditExport(ctx, n.Name)
+	switch {
+	case aerolapi.IsStatus(err, http.StatusNotFound):
+		return ctrl.Result{}, false
+	case err == nil && (!st.Configured || st.CaughtUp):
+		return ctrl.Result{}, false
+	}
+	now := r.now()
+	if !now.Before(d.AuditExportWaitUntil.Time) {
+		why := "its audit export could not be read: " + errText(err)
+		if err == nil {
+			why = fmt.Sprintf("its audit export is still %d bytes behind", st.LagBytes)
+		}
+		log.FromContext(ctx).Info("gave up waiting for a worker's audit export; deleting its pod", "node", n.Name, "reason", why)
+		if r.Recorder != nil {
+			r.Recorder.Event(n, corev1.EventTypeWarning, "AuditExportBehind",
+				"stopped waiting for the audit export before deleting the pod: "+why+
+					"; records it has not shipped are lost with the pod unless its shutdown ships them")
+		}
+		return ctrl.Result{}, false
+	}
+	r.setState(n, v1.StateDecommissioning, "waiting for its audit export to catch up, until "+d.AuditExportWaitUntil.UTC().Format(time.RFC3339))
+	return ctrl.Result{RequeueAfter: min(auditExportPoll, d.AuditExportWaitUntil.Sub(now)+time.Second)}, true
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // progressEvent writes at most one Event per 10% of the node's sandboxes

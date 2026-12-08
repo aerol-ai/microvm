@@ -20,6 +20,7 @@ type AerolAPI interface {
 	Evacuate(ctx context.Context, id string, req aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error)
 	Gone(ctx context.Context, id string) error
 	DeleteNode(ctx context.Context, id string, force bool) error
+	AuditExport(ctx context.Context, id string) (aerolapi.AuditExport, error)
 	Rollout(ctx context.Context) (*upgradewire.Rollout, error)
 	ApplyImages(ctx context.Context, version string, req upgradewire.ApplyRequest) (*upgradewire.Rollout, error)
 	Rollback(ctx context.Context) error
