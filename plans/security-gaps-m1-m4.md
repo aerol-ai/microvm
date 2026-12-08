@@ -3535,8 +3535,9 @@ passed the regression list (S2, OV-E2, F8, F10). Three things are left:
   one miss: warm create p50 was 101.9 ms, and the bar is 100 ms. The run
   before (m2e-1207a) measured 98.4 ms. So warm create sits right at the
   bar.
-- Nitro (run m2e-1208a, 8 Dec): every check passed. Cold create p50 was
-  1,265 ms, and the parked pool served 20 of 20 creates at p50 86 ms.
+- Nitro (run m2e-1208a, 8 Dec): every check passed. (The kit first marked
+  one right answer as a fail; see T10.) Cold create p50 was 1,265 ms, and
+  the parked pool served 20 of 20 creates at p50 86 ms.
 
 **M3, confidential sandboxes.** T11 is done. The guest checks its own
 image, encrypts its own disk, and gets its keys from the customer's KMS
