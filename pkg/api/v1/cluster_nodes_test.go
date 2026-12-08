@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -418,5 +420,33 @@ func TestNodeAuditExportRoute(t *testing.T) {
 	(&handlers{}).clusterNodeAuditExport(rr, httptest.NewRequest(http.MethodGet, "/v1/cluster/nodes/x/audit-export", nil))
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("no service = %d", rr.Code)
+	}
+}
+
+type okAuditExporter struct{}
+
+func (okAuditExporter) ExportEvents(_ context.Context, b controlplane.AuditEventBatch) (string, error) {
+	return b.Offset, nil
+}
+
+// A node whose audit file cannot be read answers 500, never "caught up":
+// the operator then keeps waiting until its bound instead of deleting the
+// pod on a guess.
+func TestNodeAuditExportRouteUnreadableFile(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	dir := t.TempDir()
+	svc := service.New(config.Config{DBPath: filepath.Join(dir, "state.db")}, logger, nil, nil, nil, nil, nil, nil, nil)
+	svc.SetAuditExporter(okAuditExporter{})
+	svc.CloseSecretAuditSink()
+	auditFile := filepath.Join(dir, "audit", "secrets.jsonl")
+	_ = os.Rename(auditFile, auditFile+".moved")
+	if err := os.Mkdir(auditFile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
+	rr := httptest.NewRecorder()
+	h.clusterInternalAuditExport(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditExportPath, nil))
+	if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "audit export status") {
+		t.Fatalf("unreadable audit file = %d %s", rr.Code, rr.Body.String())
 	}
 }

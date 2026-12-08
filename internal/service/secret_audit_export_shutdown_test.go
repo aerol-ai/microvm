@@ -256,3 +256,36 @@ func TestAuditExportStatus(t *testing.T) {
 		t.Fatal("an unreadable audit file reported a status")
 	}
 }
+
+// The guards around the drain: no exporter, or no logger, or a context
+// that already ended.
+func TestSecretAuditShutdownDrainGuards(t *testing.T) {
+	t.Run("no exporter: nothing to drain, nothing logged", func(t *testing.T) {
+		s, logs := shutdownDrainService(t, config.Config{AuditExportShutdownDrain: time.Second}, nil, 1)
+		s.CloseSecretAuditSink()
+		if strings.Contains(logs.String(), "at shutdown") {
+			t.Fatalf("drained with no exporter:\n%s", logs.String())
+		}
+	})
+	t.Run("no logger: still ships", func(t *testing.T) {
+		ex := &scriptedExporter{}
+		s, _ := shutdownDrainService(t, config.Config{AuditExportShutdownDrain: time.Second}, ex, 2)
+		s.logger = nil
+		s.CloseSecretAuditSink()
+		if got := ex.events.Load(); got != 2 {
+			t.Fatalf("shipped %d records, want 2", got)
+		}
+	})
+	t.Run("a context that already ended ships nothing", func(t *testing.T) {
+		ex := &scriptedExporter{}
+		s, _ := shutdownDrainService(t, config.Config{}, ex, 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := s.drainSecretAuditExportUntil(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if ex.calls.Load() != 0 {
+			t.Fatal("exported after the context ended")
+		}
+	})
+}

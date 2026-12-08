@@ -30,6 +30,7 @@ func TestFetchAuditExportStatusFromPeer(t *testing.T) {
 	index := newGossipMemberIndex()
 	index.upsert(Member{NodeID: "peer", APIURL: srv.URL, InternalURL: srv.URL, Alive: true})
 	index.upsert(Member{NodeID: "dead", APIURL: srv.URL, InternalURL: srv.URL, Alive: false})
+	index.upsert(Member{NodeID: "no-url", APIURL: srv.URL, Alive: true})
 	c := &Cluster{nodeID: "caller", internalClient: internalClient, patToken: "pat", gossip: &gossipNode{memberIndex: index}}
 
 	got, err := c.FetchAuditExportStatusFromPeer(context.Background(), " peer ")
@@ -40,6 +41,10 @@ func TestFetchAuditExportStatusFromPeer(t *testing.T) {
 		if _, err := c.FetchAuditExportStatusFromPeer(context.Background(), id); !errors.Is(err, ErrUnknownMember) {
 			t.Fatalf("%s: err = %v, want ErrUnknownMember", id, err)
 		}
+	}
+	// A live member with no mTLS address is never asked over the public one.
+	if _, err := c.FetchAuditExportStatusFromPeer(context.Background(), "no-url"); !errors.Is(err, ErrPeerInternalURLRequired) {
+		t.Fatalf("no internal URL: err = %v, want ErrPeerInternalURLRequired", err)
 	}
 	if _, err := (&Cluster{}).FetchAuditExportStatusFromPeer(context.Background(), "peer"); err == nil {
 		t.Fatal("a cluster with no internal client asked a peer")
