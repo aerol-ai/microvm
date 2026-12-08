@@ -74,7 +74,9 @@ type SecretAuditCoverage struct {
 	// Removed are nodes that hold records for the sandbox and were deleted
 	// from the cluster (a decommission, or `aerolvm delete node`). They will
 	// never answer again, so asking again cannot fill the page: their
-	// records are only in the audit export. Hint says how to read them.
+	// records are only in the audit export, if one is set up. Hint says
+	// which. The deny set forgets a deleted node once its certificates
+	// have all expired (about 90 days), and it is then listed as missing.
 	// Absent when empty, so a page without one reads as before.
 	Removed []string `json:"removed,omitempty"`
 	Hint    string   `json:"hint,omitempty"`
@@ -932,7 +934,7 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 	coverage.Partial = len(coverage.Missing) > 0 || len(coverage.Removed) > 0
 	if len(coverage.Removed) > 0 {
 		sort.Strings(coverage.Removed)
-		coverage.Hint = secretAuditRemovedHint(sandboxID)
+		coverage.Hint = s.secretAuditRemovedHint(sandboxID)
 	}
 	merged = dedupeSecretAuditEvents(merged)
 	sort.SliceStable(merged, func(i, j int) bool {
@@ -952,9 +954,15 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 }
 
 // secretAuditRemovedHint tells a reader where a removed node's records are.
-func secretAuditRemovedHint(sandboxID string) string {
-	return "the removed nodes left the cluster; their records for this sandbox are only in the audit export: " +
-		"aerolvm audit search --export <your export> --since <start> --sandbox " + sandboxID
+// With an audit export set up on this node, they are only there. Without
+// one they were on the removed nodes' disks alone, and went with them.
+func (s *Service) secretAuditRemovedHint(sandboxID string) string {
+	if ex := s.getAuditExporter(); ex != nil && (controlplane.Provider{AuditExporter: ex}).HasAuditExporter() {
+		return "the removed nodes left the cluster; their records for this sandbox are only in the audit export: " +
+			"aerolvm audit search --export <your export> --since <start> --sandbox " + sandboxID
+	}
+	return "the removed nodes left the cluster, and no audit export is set up here, so their records for this " +
+		"sandbox were lost with them; set SB_AUDIT_EXPORT_BACKEND to keep a copy of every node's records"
 }
 
 func addPreferredAuditNode(prefer map[string]struct{}, nodeID string) {

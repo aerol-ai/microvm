@@ -342,10 +342,10 @@ In a cluster, a sandbox's records can sit on more than one node. Each node that 
 | `answered` | The nodes whose records are on this page. |
 | `missing` | Nodes that hold records for this sandbox but did not answer this time. They may be down or slow. Ask again later. |
 | `removed` | Nodes that held records for this sandbox and left the cluster for good: a [decommission](/kubernetes/operations/#replace-a-machine) or `aerolvm delete node` removed them. They never answer again, so asking again does not help. Their records are only in your audit export (`SB_AUDIT_EXPORT_BACKEND`, or `audit.export` on Kubernetes). Without an export, they are gone. |
-| `hint` | Set when `removed` is not empty. It names the command that searches the export for this sandbox. |
+| `hint` | Set when `removed` is not empty. If an audit export is set up, it names the command that searches it for this sandbox. If not, it says the records were lost with the node. |
 | `partial` | True when `missing` or `removed` is not empty: the page may lack records. |
 
-A sandbox that moved keeps its old worker on this list for good. Once that worker is removed, every page for the sandbox is partial, with the old worker under `removed`. That will not change, so read those records from the export instead:
+A sandbox that moved keeps its old worker on this list. Once that worker is removed, every page for the sandbox is partial, with the old worker under `removed`, and asking again does not help. The cluster remembers a removed node for about 90 days: until every certificate it could hold has expired, and then the next node that joins makes it forget. After that, the page lists the old worker under `missing` instead. Either way, its records are only in the export (if you have one), so read them from there:
 
 ```bash title="Your machine"
 aerolvm audit search --export s3://my-audit-export --since 30d --sandbox <sandbox-id>

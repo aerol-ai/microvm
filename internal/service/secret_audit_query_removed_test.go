@@ -76,6 +76,8 @@ func TestListSecretAuditMarksRemovedNodes(t *testing.T) {
 				}},
 			}
 			t.Cleanup(s.CloseSecretAuditSink)
+			// An export is set up: the hint points at it.
+			setAuditExporter(s, &maliciousOffsetExporter{})
 
 			page, err := s.ListSecretAudit(context.Background(), "sb-moved", SecretAuditQuery{Limit: 10})
 			if err != nil {
@@ -100,5 +102,20 @@ func TestListSecretAuditMarksRemovedNodes(t *testing.T) {
 				t.Fatalf("coverage JSON %s grew fields with nothing removed", raw)
 			}
 		})
+	}
+}
+
+// With no audit export set up, a removed node's records went with it: the
+// hint says so instead of pointing at an export that does not exist.
+func TestSecretAuditRemovedHintWithoutAnExport(t *testing.T) {
+	s := &Service{}
+	if hint := s.secretAuditRemovedHint("sb-1"); !strings.Contains(hint, "no audit export is set up") ||
+		!strings.Contains(hint, "lost") || strings.Contains(hint, "aerolvm audit search") {
+		t.Fatalf("hint without an export = %q", hint)
+	}
+	setAuditExporter(s, &maliciousOffsetExporter{})
+	if hint := s.secretAuditRemovedHint("sb-1"); !strings.Contains(hint, "only in the audit export") ||
+		!strings.Contains(hint, "--sandbox sb-1") {
+		t.Fatalf("hint with an export = %q", hint)
 	}
 }
