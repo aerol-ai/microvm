@@ -1,0 +1,85 @@
+---
+// The waitlist page, linked from the header's "Join waitlist" button. It
+// introduces AerolVM SaaS, says why AerolVM is secure (each reason links to
+// the page that shows it), and offers help setting AerolVM up in a
+// Kubernetes cluster. It is a full-width page (no docs sidebar), and the
+// only page that loads Cloudflare Turnstile, so other docs pages make no
+// call to Cloudflare.
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import BookCall from '../components/BookCall.astro'
+import WaitlistForm from '../components/WaitlistForm.astro'
+import { BOOKING_URL as bookingUrl } from '../utils/links'
+
+const base = import.meta.env.BASE_URL
+---
+
+<StarlightPage
+  frontmatter={{
+    title: 'Join the AerolVM SaaS waitlist',
+    description:
+      'AerolVM SaaS runs secure sandboxes for you. Join the waitlist, or get AerolVM set up in your own Kubernetes cluster.',
+    template: 'splash',
+  }}
+>
+  <p>
+    AerolVM SaaS is AerolVM, run for you. You get the same sandboxes and the same SDKs, and you don't run any servers.
+    It is coming soon. Leave your email, and we will tell you when it opens.
+  </p>
+
+  <WaitlistForm />
+
+  <h2 id="why-secure">Why AerolVM is the most secure sandbox</h2>
+  <p>
+    AI agents and user code are code you don't trust. AerolVM keeps that code inside its sandbox, away from your secrets,
+    and writes down everything that changes.
+  </p>
+  <ul>
+    <li>
+      <strong>You choose how strong the wall is.</strong> Run a sandbox as a container, in gVisor (its own kernel in user
+      space), or as a Firecracker virtual machine with its own kernel. WASM and V8 isolates cover small, fast jobs. Other
+      sandbox services offer one or two of these. See <a href={`${base}choose-isolation/`}>Choose a runtime</a> and <a
+        href={`${base}aerolvm-vs-daytona-vs-e2b/`}>AerolVM vs Daytona vs E2B</a>.
+    </li>
+    <li>
+      <strong>Memory the machine can't read.</strong> A confidential sandbox runs in an AWS Nitro virtual machine whose
+      memory the machine itself can't read. Its disk key can stay in your own AWS KMS key, and KMS gives it only to a
+      sandbox that proves what it runs. See <a href={`${base}confidential-sandboxes/`}>Confidential sandboxes</a>.
+    </li>
+    <li>
+      <strong>Private until you share it.</strong> A sandbox made through the AerolVM API has no public address. Nobody
+      on the internet can reach it until you share a port, or create it public on purpose. See <a
+        href={`${base}public-urls/`}>Public URLs</a>.
+    </li>
+    <li>
+      <strong>Outbound rules for each sandbox.</strong> A sandbox can never reach the cloud metadata service or the
+      server itself. Let it reach only the sites it needs: with an allow list, private addresses stay blocked unless you
+      add them. A sandbox can even call an API with a key it never sees. See <a
+        href={`${base}engineering-network-defenses/`}>Fencing the network</a> and <a
+        href={`${base}advanced-network-rules/`}>Advanced network rules</a>.
+    </li>
+    <li>
+      <strong>Secrets stay sealed.</strong> Secrets are encrypted with AES-256-GCM before they touch the disk. A
+      sandbox's environment variables can be opened only for that sandbox. See <a
+        href={`${base}engineering-security-overview/#the-safe-secrets-and-environments`}>how secrets are sealed</a>.
+    </li>
+    <li>
+      <strong>A logbook that shows any edit.</strong> Every change, and every time a secret is opened, goes into a
+      hash-chained audit log that names who did it. The server checks the whole chain each time it starts. See <a
+        href={`${base}engineering-security-overview/#the-logbook-audit`}>the audit log</a>.
+    </li>
+    <li>
+      <strong>Open source.</strong> AerolVM is MIT-licensed, so you can <a href="https://github.com/aerol-ai/microvm"
+        >read every line</a>. Each release ships with checksums, a bill of materials and a signed build record.
+    </li>
+  </ul>
+  <p>
+    For the whole tour, read <a href={`${base}engineering-security-overview/`}>How AerolVM keeps everything safe</a>.
+  </p>
+
+  <h2 id="kubernetes">Want AerolVM in your own Kubernetes cluster?</h2>
+  <BookCall href={bookingUrl} title="Get AerolVM set up in your Kubernetes cluster" label="Book a call">
+    Suman, who builds AerolVM, can set it up in your cluster for you: the install, the hardening and your first
+    sandboxes. Your sandboxes and data stay on your servers.
+  </BookCall>
+  <p>Prefer to do it yourself? Follow the <a href={`${base}kubernetes/`}>Kubernetes guide</a>.</p>
+</StarlightPage>

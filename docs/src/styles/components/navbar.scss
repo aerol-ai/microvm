@@ -133,6 +133,15 @@
     border-color: rgba(58, 161, 255, 0.25);
   }
 
+  // Under ~1120px the bar is too narrow for every pill and would scroll
+  // sideways. The version pill goes first: the Changelog tab links to the
+  // same page.
+  @media screen and (max-width: 1119px) {
+    .version-pill {
+      display: none;
+    }
+  }
+
   .github-link,
   .sponsor-link {
     gap: 6px;
@@ -141,6 +150,38 @@
       color: var(--hover-color);
       border-color: var(--hover-color);
     }
+  }
+
+  // The one call to action in the bar, so it is filled where the other pills
+  // are outlined.
+  .waitlist-link {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    border-radius: 999px;
+    padding: 6px 14px;
+    background: var(--primary-text-color);
+    color: var(--bg-color);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    white-space: nowrap;
+    text-decoration: none;
+    transition: background-color 0.2s ease;
+
+    &:hover,
+    &.active {
+      background: var(--hover-color);
+      color: var(--bg-color);
+    }
+  }
+
+  // On phones it sits on the logo's row, left of the space kept for the menu
+  // button; the tabs wrap onto the row below.
+  .waitlist-link-mobile {
+    order: 1;
+    margin-left: auto;
+    padding: 5px 12px;
+    font-size: 0.75rem;
   }
 
   // On small screens the tabs get their own row under the logo, so three of
