@@ -55,3 +55,70 @@ func TestPrepareRefusesACommandAFirecrackerVMCannotCarry(t *testing.T) {
 		})
 	}
 }
+
+// TestPrepareRefusesAConfidentialCommandBeforeTheReservation pins that a
+// confidential create whose container_command its Nitro guest cannot take
+// is a 400 from the router, with no placement and no Raft reservation. It
+// used to pass the router (firecracker-nitro is not the KVM runtime) and
+// be refused only by the worker's driver, after the reservation. The same
+// create with a command that fits still reaches both, so the refusal is
+// the command's alone. With plain env as well, the command is named first
+// (400, not the 409 for env). A firecracker-nitro create without the
+// confidential field is not checked here: it may land on a direct-mode
+// node, whose guest runs no command, so only a confidential node's driver
+// can refuse it.
+func TestPrepareRefusesAConfidentialCommandBeforeTheReservation(t *testing.T) {
+	image := "alpine@sha256:" + strings.Repeat("a", 64)
+	tooLong := []string{"sh", "-c", strings.Repeat("echo hi; ", 100)}
+	for _, tc := range []struct {
+		name     string
+		argv     []string
+		env      map[string]string
+		plain    bool
+		refused  string
+		reserves int
+	}{
+		{name: "over the limit", argv: tooLong, refused: "at most 768"},
+		{name: "a NUL byte", argv: []string{"sh", "-c", "a\x00b"}, refused: "NUL byte"},
+		{name: "a command that fits", argv: []string{"sleep", "60"}, reserves: 1},
+		{name: "plain env too: the command first", argv: tooLong, env: map[string]string{"TOKEN": "secret-value"}, refused: "at most 768"},
+		{name: "firecracker-nitro without the field", argv: tooLong, plain: true, reserves: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &clusterStub{
+				Noop:         cluster.NewNoop("node-a", "", ""),
+				selectTarget: cluster.PlacementTarget{NodeID: "worker-b", APIURL: "http://worker-b"},
+			}
+			var status int
+			var msg string
+			writer := func(_ http.ResponseWriter, s int, _, m string) { status, msg = s, m }
+			req := models.CreateSandboxRequest{Image: image, ContainerCommand: tc.argv, Env: tc.env, Confidential: &models.ConfidentialRequest{Profile: "sealed"}}
+			if tc.plain {
+				req.Runtime, req.Confidential = models.RuntimeFirecrackerNitro, nil
+			}
+			_, ok := Prepare(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil),
+				testServiceWithCluster(stub), req, writer, PrepareOptions{SyncBody: true})
+			if ok {
+				t.Fatal("a create for a remote worker must forward, not run here")
+			}
+			if len(stub.reserveCalls) != tc.reserves {
+				t.Fatalf("ReserveOnTarget calls = %d, want %d", len(stub.reserveCalls), tc.reserves)
+			}
+			if tc.refused == "" {
+				if status != 0 {
+					t.Fatalf("refused: %d %s", status, msg)
+				}
+				return
+			}
+			if status != http.StatusBadRequest || !strings.Contains(msg, tc.refused) || !strings.Contains(msg, models.ErrInvalidConfidential.Error()) {
+				t.Fatalf("answer = %d %q, want a 400 naming %q", status, msg, tc.refused)
+			}
+			if strings.Contains(msg, "secret-value") {
+				t.Fatalf("the refusal names the env: %s", msg)
+			}
+			if len(stub.selectReqs) != 0 {
+				t.Fatalf("SelectPlacement calls = %d, want 0", len(stub.selectReqs))
+			}
+		})
+	}
+}
