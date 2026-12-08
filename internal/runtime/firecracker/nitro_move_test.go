@@ -368,12 +368,12 @@ func TestNitroDiskMoveRefuses(t *testing.T) {
 			f := kms(t)
 			f.driver.cfg.ConfidentialKMSKeyARN = "arn:aws:kms:eu-west-1:111122223333:key/another"
 			return f
-		}, whole, "this node now uses key"},
+		}, whole, "this node uses another KMS key or issuer"},
 		{"a target with another issuer", func(t *testing.T) *driverFixture {
 			f := kms(t)
 			f.driver.cfg.IdentityIssuerURL = "https://other.example.com"
 			return f
-		}, whole, "this node now uses key"},
+		}, whole, "this node uses another KMS key or issuer"},
 		{"a target that releases nothing", func(t *testing.T) *driverFixture {
 			f := kms(t)
 			f.driver.SetGuestReleaser(nil)
@@ -411,7 +411,7 @@ func TestNitroDiskMoveRefuses(t *testing.T) {
 	t.Run("the source", func(t *testing.T) {
 		var out countWriter
 		a.driver.cfg.ConfidentialKMSKeyARN = "arn:aws:kms:eu-west-1:111122223333:key/another"
-		if err := a.driver.ExportSandboxSnapshot(ctx, "sb-kms", &out); err == nil || !strings.Contains(err.Error(), "this node now uses key") {
+		if err := a.driver.ExportSandboxSnapshot(ctx, "sb-kms", &out); err == nil || !strings.Contains(err.Error(), "this node uses another KMS key or issuer") {
 			t.Fatalf("export with another key = %v", err)
 		}
 		a.driver.cfg.ConfidentialKMSKeyARN = testKMSKey

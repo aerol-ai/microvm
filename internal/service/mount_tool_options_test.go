@@ -127,9 +127,17 @@ func TestPlatformVolumeMountsSkipTheCallerAllowList(t *testing.T) {
 	if err := svc.checkCallerMountTools(ctx, "sb-v", []models.MountSpec{moved}, nil); err == nil {
 		t.Fatal("a mount no attachment names passed")
 	}
+	// The read's own error goes to this node's log, not to the caller: a
+	// refusal it wraps can reach the caller whole.
+	var logs bytes.Buffer
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	svc.testVolumeMeta = &scriptedVolumeMeta{forSandboxErr: errors.New("control plane unreachable")}
-	if err := svc.checkCallerMountTools(ctx, "sb-v", req.Mounts, nil); err == nil || !strings.Contains(err.Error(), "platform volume records could not be read") {
-		t.Fatalf("unreadable records = %v, want refused", err)
+	if err := svc.checkCallerMountTools(ctx, "sb-v", req.Mounts, nil); err == nil || !strings.Contains(err.Error(), "platform volume records could not be read") ||
+		strings.Contains(err.Error(), "control plane unreachable") {
+		t.Fatalf("unreadable records = %v, want refused, without the read's error", err)
+	}
+	if !strings.Contains(logs.String(), "control plane unreachable") || !strings.Contains(logs.String(), "sandbox_id=sb-v") {
+		t.Fatalf("the read's error was not logged:\n%s", logs.String())
 	}
 	clean := []models.MountSpec{{Type: models.MountTypeS3, Source: "b", Target: "/d"}}
 	if err := svc.checkCallerMountTools(ctx, "sb-v", clean, nil); err != nil {

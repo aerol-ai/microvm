@@ -658,7 +658,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.checkConfidential(); err != nil {
 		return nil, err
 	}
-	if err := d.checkConfidentialCreate(req); err != nil {
+	if err := d.checkConfidentialCreate(sandboxID, req); err != nil {
 		return nil, err
 	}
 	nitroHeld := false

@@ -2338,7 +2338,7 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// confidential with the profile asked for (confidential.go). After the
 	// image normalization, which pins image_digest into the image. Field
 	// reads only, so no boot-path cost.
-	if err := s.checkConfidentialCreate(&req); err != nil {
+	if err := s.checkConfidentialCreate(&req, idOverride); err != nil {
 		return nil, err
 	}
 	clock.Mark("svc_validate")

@@ -82,10 +82,17 @@ func rcloneNodeCredential(name, value string, hasValue bool) bool {
 	return false
 }
 
-// rcloneNodeCredentialError refuses one, naming where and the setting.
+// ErrMountNodeCredentials is a mount whose rclone settings would make rclone
+// use this node's own cloud credentials, which the operator has not allowed
+// (MountToolPolicy.NodeCredentials). The API answers 400 with the whole
+// message, which ends with the fix.
+var ErrMountNodeCredentials = errors.New("rclone may not use this node's own cloud credentials")
+
+// rcloneNodeCredentialError refuses one, naming where and the setting. The
+// reason and the fix come first, before the caller's own names.
 func rcloneNodeCredentialError(where, name string) error {
-	return fmt.Errorf("%s %q makes rclone use this node's own cloud credentials (its environment, instance metadata or managed identity); "+
-		"give the mount its own credentials, or have the operator allow node credentials (SB_MOUNTS_ALLOW_NODE_CREDENTIALS)", where, name)
+	return fmt.Errorf("%w (its environment, instance metadata or managed identity): give the mount its own credentials, "+
+		"or have the operator allow node credentials (SB_MOUNTS_ALLOW_NODE_CREDENTIALS); %s %q asks for them", ErrMountNodeCredentials, where, name)
 }
 
 // rcloneRemote is the remote part of rclone's remote:path as rclone reads

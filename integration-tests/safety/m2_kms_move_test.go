@@ -732,8 +732,8 @@ func (s *moveStandIn) evacuate(node string) (int, map[string]any) {
 		s.stop() // the source's release
 	}
 	if have := s.env(target)["SB_CONFIDENTIAL_KMS_KEY_ARN"]; have != s.keyARN && s.fault != "accepts-other-key" {
-		why := fmt.Sprintf("firecracker runtime: start %s: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: "+
-			"start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's", g.id, s.keyARN, s.issuer, have, s.issuer)
+		why := fmt.Sprintf("firecracker runtime: start %s: confidential_unavailable: its disk key is wrapped by KMS key %s for issuer %s, and this node uses another KMS key or issuer: "+
+			"start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's", g.id, s.keyARN, s.issuer)
 		// The target's own line for a failed import (service ImportMove).
 		s.appendTo(filepath.Join(s.dir(target), "sandboxd.log"), []byte(`level=WARN msg="cluster: a sandbox moving here was not imported" sandbox_id=`+
 			g.id+` lifetime=inc-standin source=`+node+` err="`+why+`"`))
@@ -1214,7 +1214,7 @@ func TestM2SPBMoveProofStandIn(t *testing.T) {
 			}
 			if c.fault == "" {
 				for _, w := range []string{"15 of 15 claims hold", "disk 12 of 12 parts identical",
-					"refusal: import on move-b: firecracker runtime: start sb-move-1: its disk key is wrapped by KMS key arn:aws:kms:"} {
+					"refusal: import on move-b: firecracker runtime: start sb-move-1: confidential_unavailable: its disk key is wrapped by KMS key arn:aws:kms:"} {
 					if !strings.Contains(sides["move-a"].out, w) {
 						t.Errorf("A's verdict lacks %q\n%s", w, sides["move-a"].out)
 					}

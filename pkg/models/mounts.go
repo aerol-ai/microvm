@@ -393,8 +393,11 @@ func mountCredentialValue(v string) (string, bool) {
 	return "", false
 }
 
+// mountCredentialValueInClearError says where the credential is, the fix and
+// why, short enough that the API's 200-byte cut of an error like this one
+// (apihttp.Classify's catch-all) keeps all three.
 func mountCredentialValueInClearError(where, what string) error {
-	return fmt.Errorf("%s holds %s: put it in credentials, which is sealed; source and options are stored and replicated in the clear, and a mount tool's arguments can be read by other processes", where, what)
+	return fmt.Errorf("%s holds %s: put it in credentials, which is sealed; source and options are not, and other processes can read them", where, what)
 }
 
 // ValidateSecretsPlacement refuses credential-shaped names in the fields that

@@ -2,8 +2,10 @@ package runloop
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/service"
@@ -56,5 +58,23 @@ func TestRunloopErrorsFollowTheSharedTable(t *testing.T) {
 		if body.Message != want {
 			t.Errorf("%v message = %q, want %q", err, body.Message, want)
 		}
+	}
+}
+
+// A refusal the server wrote whole (the recreate one, 364 bytes on a Nitro
+// node) reaches a Runloop client whole, as it reaches a v1 client. A
+// snapshot's own failure text keeps the 200-byte cut, on a character
+// boundary.
+func TestRunloopSendsLongRefusalsWhole(t *testing.T) {
+	msg := strings.Repeat("r", 300) + "; use failover.policy=none"
+	rr := httptest.NewRecorder()
+	writeStoreAwareError(nil, rr, fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, msg))
+	var body errorResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &body)
+	if rr.Code != http.StatusBadRequest || !strings.HasSuffix(body.Message, msg) {
+		t.Fatalf("%d %q; want 400 and the whole text", rr.Code, body.Message)
+	}
+	if got := truncateMessage(strings.Repeat("a", 199) + "é tail"); got != strings.Repeat("a", 199) {
+		t.Fatalf("snapshot failure cut = %q, want the 199 bytes before the é", got)
 	}
 }

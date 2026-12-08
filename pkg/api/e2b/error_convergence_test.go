@@ -2,8 +2,10 @@ package e2b
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/service"
@@ -74,5 +76,19 @@ func TestE2BWriteErrorCodeDropsCode(t *testing.T) {
 	_ = json.Unmarshal(rr.Body.Bytes(), &body)
 	if rr.Code != http.StatusServiceUnavailable || body.Code != http.StatusServiceUnavailable || body.Message != "busy" {
 		t.Fatalf("writeErrorCode → %d %+v", rr.Code, body)
+	}
+}
+
+// A refusal the server wrote whole (the recreate one, 364 bytes on a Nitro
+// node) reaches an E2B client whole, as it reaches a v1 client; the E2B
+// envelope has no code field, so only the text and the status carry it.
+func TestE2BSendsLongRefusalsWhole(t *testing.T) {
+	msg := strings.Repeat("r", 300) + "; use failover.policy=none"
+	rr := httptest.NewRecorder()
+	writeStoreAwareError(nil, rr, fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, msg))
+	var body errorResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &body)
+	if rr.Code != http.StatusBadRequest || !strings.HasSuffix(body.Message, msg) {
+		t.Fatalf("%d %q; want 400 and the whole text", rr.Code, body.Message)
 	}
 }
