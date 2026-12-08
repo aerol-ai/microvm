@@ -869,6 +869,10 @@ type Service struct {
 	// create paths. Tests close the DB here so PutMounts / custom-domain
 	// persist failure arms run without a store wrapper. Nil in production.
 	testAfterStoreCreate func()
+	// testDuringSealEnv runs at the start of sealEnv, so a test can make the
+	// seal slow and see which create stage holds its time (the store write's
+	// svc_persist_insert must not). Nil in production.
+	testDuringSealEnv func()
 	// testAttachStage, when set, sees each gateway-attach sub-stage's
 	// duration (egress_attach_stages.go); the attach benchmark reads the
 	// split from it. Nil in production.
@@ -3765,10 +3769,13 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	if err != nil {
 		return err
 	}
-	// The store write alone, svc_persist_insert, inside svc_persist_row: it
-	// says whether the row's time is SQLite's (the one writer) or the work
-	// around it. Every create path writes its row here, so each timed
-	// create has the stage. Boot path: as the Clock's in createSandbox.
+	// The store write alone, svc_persist_insert: it says whether the row's
+	// time is SQLite's (the one writer) or the work around it. Every create
+	// path writes its row here, so each timed create has the stage, inside
+	// a different parent: svc_persist_row on the Firecracker path,
+	// svc_persist on the container path, and none on the WASM and isolate
+	// paths, which time no persist stage of their own. Boot path: as the
+	// Clock's in createSandbox.
 	insert := createtiming.StartClock(ctx)
 	if err := s.store.CreateWithSealedEnv(ctx, sandbox, sealed); err != nil {
 		return err
@@ -3808,6 +3815,9 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 // sealEnv marshals env and encrypts it for at-rest storage. Returns nil when
 // env is empty (no sandbox_env row).
 func (s *Service) sealEnv(sandboxID, incarnationID string, env map[string]string) ([]byte, error) {
+	if s.testDuringSealEnv != nil {
+		s.testDuringSealEnv()
+	}
 	if len(env) == 0 {
 		return nil, nil
 	}

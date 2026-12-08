@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"expvar"
 	"io"
 	"log/slog"
 	"strings"
@@ -142,16 +143,142 @@ func TestCreateSandboxRecordsPersistInsertStage(t *testing.T) {
 	}
 }
 
-// A create nobody times records nothing and still succeeds: the clocks are
-// nil, and their marks read no time.
+// persistStageNames are svc_persist and its parts.
+var persistStageNames = []string{"svc_persist_insert", "svc_persist_row", "svc_persist_domains", "svc_persist_egress", "svc_persist_log", "svc_persist_read", "svc_persist"}
+
+// stageObservations is how many times the create-stage metric
+// (aerolvm_create_stage_latency_seconds_bucket) has seen name, over all
+// its buckets. Every recorded stage is counted there.
+func stageObservations(t *testing.T, name string) int64 {
+	t.Helper()
+	root, ok := expvar.Get("aerolvm_create_stage_latency_seconds_bucket").(*expvar.Map)
+	if !ok {
+		t.Fatal("no aerolvm_create_stage_latency_seconds_bucket in expvar")
+	}
+	sub, _ := root.Get(name).(*expvar.Map)
+	if sub == nil {
+		return 0
+	}
+	var n int64
+	sub.Do(func(kv expvar.KeyValue) {
+		if v, ok := kv.Value.(*expvar.Int); ok {
+			n += v.Value()
+		}
+	})
+	return n
+}
+
+// A create nobody times (no recorder on its context) records no persist
+// stage: its clocks are nil and their marks read no time, so the stage
+// metric, which counts every recorded stage, does not move. The package's
+// tests run one at a time, so no other create records in between.
 func TestFirecrackerCreateUntimedRecordsNoStage(t *testing.T) {
 	svc, _, rt := newPolicyHarness(t)
 	svc.cfg.EnableFirecracker = true
 	svc.admitter = nil
 	svc.SetFirecrackerRuntime(rt)
+	// One timed create first, so each name's counter exists and the check
+	// below reads a real count, not a missing one.
+	ctx, _ := createtiming.With(context.Background())
+	if _, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}); err != nil {
+		t.Fatalf("timed CreateSandbox: %v", err)
+	}
+	before := map[string]int64{}
+	for _, name := range persistStageNames {
+		if before[name] = stageObservations(t, name); before[name] == 0 {
+			t.Fatalf("%s was never counted, even for the timed create", name)
+		}
+	}
 	resp, err := svc.CreateSandbox(context.Background(), models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"})
 	if err != nil || resp == nil || resp.Sandbox.ID == "" {
 		t.Fatalf("CreateSandbox: %v, %+v", err, resp)
+	}
+	for _, name := range persistStageNames {
+		if after := stageObservations(t, name); after != before[name] {
+			t.Errorf("%s counted %d times before the untimed create, %d after", name, before[name], after)
+		}
+	}
+}
+
+// The seal of the sandbox's env is made slow here (the testDuringSealEnv
+// hook): its time must land in svc_persist_row on the Firecracker path
+// and in svc_persist on the container path, never in svc_persist_insert,
+// the store write alone. An insert clock started before the seal would
+// take it in.
+func TestPersistInsertLeavesOutTheSeal(t *testing.T) {
+	const slow = 100 * time.Millisecond
+	slowMS := float64(slow.Milliseconds())
+	for _, tc := range []struct {
+		name, parent string
+		create       func(t *testing.T) *createtiming.CreateTiming
+	}{
+		{"firecracker", "svc_persist_row", func(t *testing.T) *createtiming.CreateTiming {
+			svc, _, rt := newPolicyHarness(t)
+			svc.cfg.EnableFirecracker = true
+			svc.admitter = nil
+			svc.SetFirecrackerRuntime(rt)
+			svc.testDuringSealEnv = func() { time.Sleep(slow) }
+			ctx, timing := createtiming.With(context.Background())
+			if _, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}); err != nil {
+				t.Fatalf("CreateSandbox: %v", err)
+			}
+			return timing
+		}},
+		{"container", "svc_persist", func(t *testing.T) *createtiming.CreateTiming {
+			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			svc.caddy = caddy.New(config.Config{EnableCaddy: false, HTTPClientTimeout: time.Second})
+			svc.testDuringSealEnv = func() { time.Sleep(slow) }
+			ctx, timing := createtiming.With(context.Background())
+			if _, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", CPU: 1, MemoryMB: 256, DiskGB: 5}); err != nil {
+				t.Fatalf("CreateSandbox: %v", err)
+			}
+			return timing
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timing := tc.create(t)
+			durs := map[string]float64{}
+			for _, st := range timing.Stages() {
+				durs[st.Name] = st.DurMS
+			}
+			if durs[tc.parent] < slowMS {
+				t.Errorf("%s %.3f ms, want the slow seal's %v in it: %v", tc.parent, durs[tc.parent], slow, durs)
+			}
+			if _, ok := durs["svc_persist_insert"]; !ok || durs["svc_persist_insert"] >= slowMS {
+				t.Errorf("svc_persist_insert %.3f ms (recorded %v) holds the seal's time: %v", durs["svc_persist_insert"], ok, durs)
+			}
+		})
+	}
+}
+
+// The gateway's attach is slow here (the early-attach harness), and the
+// Firecracker create waits for it at the join: that wait must land in
+// svc_persist_egress, with svc_egress_join inside it, and in no other
+// part. A mark moved above the join would hand the wait to
+// svc_persist_log.
+func TestFirecrackerPersistEgressHoldsTheGatewayWait(t *testing.T) {
+	h := newEarlyHarness(t, shapeFirecracker)
+	h.gw.attachDelay = 200 * time.Millisecond
+	ctx, timing := createtiming.With(context.Background())
+	if _, err := h.svc.CreateSandbox(ctx, h.request()); err != nil {
+		t.Fatal(err)
+	}
+	join, ok := stageMS(timing, "svc_egress_join")
+	if !ok || join < 50*time.Millisecond {
+		t.Fatalf("svc_egress_join %v (recorded %v): the create did not wait at the join, so this test proves nothing", join, ok)
+	}
+	durs := map[string]float64{}
+	for _, st := range timing.Stages() {
+		durs[st.Name] = st.DurMS
+	}
+	joinMS := float64(join.Microseconds()) / 1000
+	if durs["svc_persist_egress"]+0.001 < joinMS {
+		t.Errorf("svc_persist_egress %.3f ms is under svc_egress_join's %.3f ms: the wait is not in it: %v", durs["svc_persist_egress"], joinMS, durs)
+	}
+	for _, name := range []string{"svc_persist_row", "svc_persist_domains", "svc_persist_log", "svc_persist_read"} {
+		if durs[name] >= joinMS/2 {
+			t.Errorf("%s %.3f ms holds the gateway wait (%.3f ms): %v", name, durs[name], joinMS, durs)
+		}
 	}
 }
 
