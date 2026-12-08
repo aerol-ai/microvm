@@ -271,13 +271,12 @@ What is proven so far, and how:
 - **Not yet proven:**
   - Firecracker in a split worker pod. The chart refuses it.
 
-  That run could not move a gVisor sandbox between two single workers:
-  its test sandbox came from the warm pool, which moves only by recreate.
-  A later EKS run (8 December) did, and the sandbox kept its memory.
-
   The chart's default stays `single` until the release workflow signs the
   helper. The speed run it also waited on passed on both numbers on
   8 December (below).
+- **Proven later:** a gVisor move between two single workers, with its
+  memory (EKS, 8 December). The 24 November run could not show it: its
+  test sandbox came from the warm pool, which moves only by recreate.
 
 #### Create speed in split
 
@@ -338,9 +337,10 @@ instead of 0.1.
   both budgets, so the run passed. Cold p50: split 73.5 ms, single 83.5 ms
   (80 creates a side). Warm p50: split 15.5 ms, single 16.4 ms (150 a
   side, none a pool miss). 20 creates at once, with no budget: split p50
-  749 ms, single 2,641 ms. One caveat: the split worker was new, while
-  the single workers also held the sandboxes moved off the switched
-  worker. So this shows split is not slower; it does not show split is
+  749 ms, single 2,641 ms. One caveat: the two modes ran on different
+  machines, and the split worker had just been made by the switch, with
+  an empty containerd volume. The single worker had run since the
+  install. So this shows split is not slower; it does not show split is
   faster.
 
 #### Requests the helper and the gate refuse

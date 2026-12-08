@@ -130,7 +130,7 @@ the p50 gaps +0.15, -0.50 and -0.10 ms. All three meet it.
 
 Part B's build check (plan task T6). Its first VM run, t6-build-1-vm
 (2026-12-08, Ubuntu 24.04, `m7i.xlarge`), passed all ten checks below in
-5 minutes. On the VM,
+5.5 minutes. On the VM,
 `vm-build.py` prints facts, one `VMB` line per check. `vm-n1.sh` grades
 them: `PASS`, `FAIL` (the VM answered, and the answer is wrong) or
 `NOT-PROVEN` (no answer, or a control failed). The lines go to
@@ -162,7 +162,7 @@ never `PASS`.
 |---|---|---|
 | A, the EKS cluster (about 3 h) | about $2 to $3.50 | $2.11 in m1d-2 by the running meter (2.20 cluster hours at $0.959 an hour); $2.61 with the kit's fixed allowance for ECR, S3 and logs |
 | B, the VM (under 1.5 h) | well under $1 | about $0.07 in m1d-1-vm (0.35 h). That whole first day, with a cluster stopped early, cost $0.77 |
-| B, build only (`M1_VM_BUILD_ONLY=1`, about 15 min) | $0.25 planned and worst (`cost.py --vm-only --vm-ttl-min 60`) | about $0.02 in t6-build-1-vm (about 6 min at $0.211 an hour) |
+| B, build only (`M1_VM_BUILD_ONLY=1`, about 15 min) | $0.25 planned and worst (`cost.py --vm-only --vm-ttl-min 60`) | about $0.02 in t6-build-1-vm (5.5 min at $0.211 an hour) |
 
 The cost guards:
 
