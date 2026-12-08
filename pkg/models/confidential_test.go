@@ -136,6 +136,31 @@ func TestNormalizeConfidentialCreateChecksTheCommand(t *testing.T) {
 			}
 		})
 	}
+
+	// The command is checked before env: a create with both gets the 400
+	// for the command, not the 409 for env, so the caller fixes the one
+	// thing no node could ever take.
+	t.Run("plain env too: the command first", func(t *testing.T) {
+		req := CreateSandboxRequest{Image: testDigestImage, ContainerCommand: overLimit, Env: map[string]string{"TOKEN": "x"},
+			Confidential: &ConfidentialRequest{Profile: "sealed"}}
+		err := NormalizeConfidentialCreate(&req)
+		if !errors.Is(err, ErrInvalidConfidential) || errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), "at most 768") {
+			t.Fatalf("err = %v, want %v for the command, not %v", err, ErrInvalidConfidential, ErrConfidentialRefused)
+		}
+	})
+
+	// A firecracker-nitro create without the field is left alone: it may
+	// land on a direct-mode node, whose guest runs no command, so only a
+	// confidential node's driver refuses it.
+	t.Run("firecracker-nitro without the field", func(t *testing.T) {
+		req := CreateSandboxRequest{Image: testDigestImage, Runtime: RuntimeFirecrackerNitro, ContainerCommand: overLimit}
+		if err := NormalizeConfidentialCreate(&req); err != nil {
+			t.Fatalf("err = %v, want none", err)
+		}
+		if req.Runtime != RuntimeFirecrackerNitro || req.Confidential != nil {
+			t.Fatalf("request changed: runtime %q, confidential %+v", req.Runtime, req.Confidential)
+		}
+	})
 }
 
 func TestImageNamedByDigest(t *testing.T) {
