@@ -802,8 +802,17 @@ func TestM2EKSCredsKind(t *testing.T) {
 			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken("refreshToken")}, "login-no-refresh"},
 		{"an aws login session with no DPoP key", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n",
 			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken("dpopKey")}, "login-no-refresh"},
+		{"an aws login session with no client ID", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n",
+			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken("clientId")}, "login-no-refresh"},
+		{"an aws login session with no access token", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n",
+			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken("accessToken")}, "login-no-refresh"},
 		{"an aws login session, nothing cached", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n"}, "login-no-refresh"},
 		{"an aws login session, another cache folder", []string{"AWS_PROFILE=l", "AWS_LOGIN_CACHE_DIRECTORY=$HOME/logins"}, map[string]string{".aws/config": "[profile l]\nlogin_session = s\n",
+			m2eLoginCache("logins", "s"): m2eLoginToken(), m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken("refreshToken")}, "login"},
+		// botocore expands variables in the folder's name itself
+		// (get_login_token_cache_directory): ${HOME} reaches the script as
+		// written (the harness swaps only $HOME), so the script must expand it.
+		{"an aws login session, a cache folder named with ${HOME}", []string{"AWS_PROFILE=l", "AWS_LOGIN_CACHE_DIRECTORY=${HOME}/logins"}, map[string]string{".aws/config": "[profile l]\nlogin_session = s\n",
 			m2eLoginCache("logins", "s"): m2eLoginToken(), m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken("refreshToken")}, "login"},
 		{"the default profile's aws login session", nil, map[string]string{".aws/config": "[default]\nlogin_session = s\n", m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken()}, "login"},
 		{"keys in the credentials file before a login", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = s\n",

@@ -1379,7 +1379,8 @@ pf_presign() {
 # session that ends part way leaves the proof unproven and the cleanup to
 # the timer. Credentials the CLI renews by itself report only their current
 # expiry, so a short one is judged by their kind (creds_kind.py, which
-# reads the AWS config and the SSO token cache, never a secret). A role is
+# reads the AWS config and the SSO and login token caches, and prints no
+# secret). A role is
 # judged by its source, as the CLI renews it only while the source works:
 # creds_kind.py prints assume-role/<the source's kind>, and the source's
 # kind decides. An SSO login lasts until its session ends (the cached

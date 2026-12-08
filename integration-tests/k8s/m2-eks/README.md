@@ -263,7 +263,7 @@ and AWS credentials that outlast the run (kms-up, conf-proof: the planned
 minutes x 1.25, and 30 more). Credentials the CLI renews by itself report
 only their current expiry, so a short one is judged by the profile's kind
 (`creds_kind.py`, which reads the AWS config and the SSO and login token
-caches, never a secret, and makes no network call): SSO lasts until its
+caches, prints no secret, and makes no network call): SSO lasts until its
 session ends (its cached token's `expiresAt`); with a refresh token the CLI
 renews it until the session ends, which the cache does not say, so it
 passes with an INFO line. A profile set up by `aws login`
