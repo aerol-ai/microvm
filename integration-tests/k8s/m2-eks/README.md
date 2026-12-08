@@ -195,7 +195,8 @@ $1.14, end $0.56, plus $0.50 for ECR, S3, Lambda and logs, and $0.05 for KMS.
 
 The guards, as the M4 kit's:
 
-- **A ceiling.** `up` refuses when the worst case passes `M2E_CEILING` ($12).
+- **A ceiling.** `up` refuses when the worst case passes `M2E_CEILING` ($12),
+  and a run with `up` checks that before the local preflight builds anything.
 - **A stop.** After every step the spend so far and the rest of the plan go
   to `.state/<name>/cost.log`, each step priced at the machines that ran
   during it. Past the stop, the run stops and tears itself down.
@@ -259,15 +260,24 @@ it, `../m4/n1-stats.py` (the `*-n1` steps), the aerolvm CLI (verify,
 conf-proof), envbox-seal (conf-proof: a test env sealed to a throwaway
 P-256 key and opened again), a SigV4 presigned link made offline (conf-proof),
 and AWS credentials that outlast the run (kms-up, conf-proof: the planned
-minutes x 1.25, and 30 more). It builds the two binaries once, into the
-run's folder; the steps never build mid-run. A dry run runs it for real
-(only the cluster and AWS calls are stubbed, and it reads no credentials),
-so `DRY_RUN=1 ... all` fails where a paid run would. `down`, `teardown`,
-`estimate` and `final` alone run none of it: cleanup always runs. Runs
-m2e-1207b (no boto3) and m2e-1208a (an envbox-seal build that could not
-work) each died hours in on a local tool. `M2E_PREBUILT=<dir>` takes
-envbox-seal and aerolvm from `<dir>` instead of building them; the kit's
-own tests use it, and the tools are tried all the same.
+minutes x 1.25, and 30 more). Credentials the CLI renews by itself report
+only their current expiry, so a short one is judged by the profile's kind
+(`creds_kind.py`, which reads the AWS config and the SSO token cache, never
+a secret): SSO lasts until its session ends (its cached token's
+`expiresAt`), or renews with a refresh token; an assume-role profile
+without MFA, `credential_process` and web identity renew; static session
+credentials (a session token in the environment or the credentials file,
+an assume-role with MFA), and a kind it cannot tell, are refused.
+`M2E_CREDS_RENEW=1` says they renew. It builds the two binaries once, into
+the run's folder; the steps (and verify) never build mid-run. A dry run
+runs it for real (only the cluster and AWS calls are stubbed, and it reads
+no credentials), so `DRY_RUN=1 ... all` fails where a paid run would.
+Cleanup and bookkeeping alone (`down`, `teardown`, `kms-down`, a `*-off`,
+`estimate`, `final`) run none of it: cleanup always runs. Runs m2e-1207b
+(no boto3) and m2e-1208a (an envbox-seal build that could not work) each
+died hours in on a local tool. `M2E_PREBUILT=<dir>` takes envbox-seal and
+aerolvm from `<dir>` instead of building them, for the kit's tests and dry
+runs only (a paid run refuses it); they are tried all the same.
 
 Exit codes: 0 no `FAIL`; 2 refused (a bad setting, the gate, guest files
 that are not the commit's, an old AWS CLI, the local preflight); 3 past the ceiling; 5 stopped by
@@ -294,6 +304,7 @@ Settings (each is checked before anything runs):
 | `M2E_N1_COLD`, `M2E_N1_WARM`, `M2E_N1_BURST`, `M2E_N1_EXEC` | 20, 20, 10, 20 | N1's counts |
 | `M2E_SPA_CYCLES`, `M2E_SPA_IDLE` | 40, 20 | SP-A's pause/resume cycles |
 | `M2E_KEEP` | 0 | 1 keeps the cluster when the run stops |
+| `M2E_CREDS_RENEW` | 0 | 1 says the AWS credentials renew themselves: the preflight does not judge their expiry |
 
 ## Known risks for the first live run
 

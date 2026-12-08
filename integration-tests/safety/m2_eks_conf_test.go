@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -139,17 +138,73 @@ c_recreate_refused nitro firecracker-nitro`)
 	}
 }
 
+// m2eShellFuncs is each function in a kit script, by name: a one-line
+// function's line, or a function's lines up to its closing "}".
+func m2eShellFuncs(t *testing.T, rel string) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(k8sFile(t, rel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	def := regexp.MustCompile(`^([a-z_0-9]+)\(\) *\{(.*)$`)
+	out := map[string]string{}
+	for i := 0; i < len(lines); i++ {
+		m := def.FindStringSubmatch(lines[i])
+		if m == nil {
+			continue
+		}
+		if rest := strings.TrimSpace(m[2]); rest != "" && !strings.HasPrefix(rest, "#") {
+			out[m[1]] = lines[i]
+			continue
+		}
+		var b strings.Builder
+		for j := i; j < len(lines); j++ {
+			b.WriteString(lines[j] + "\n")
+			if lines[j] == "}" {
+				i = j
+				break
+			}
+		}
+		out[m[1]] = b.String()
+	}
+	return out
+}
+
+// m2eRemote is what a dry run stands in for, by command: a kind of the
+// form remote:<command> needs the function to call it.
+var m2eRemote = map[string]*regexp.Regexp{
+	"aws":       regexp.MustCompile(`\baws\b`),
+	"kubectl":   regexp.MustCompile(`\bkr\b|\bkubectl\b|(^|[\s(;])k -`),
+	"helm":      regexp.MustCompile(`\bhm\b`),
+	"curl":      regexp.MustCompile(`\bcurl\b`),
+	"api":       regexp.MustCompile(`\bapi (GET|POST|PUT|DELETE)\b`),
+	"node_sh":   regexp.MustCompile(`\bnode_sh\b`),
+	"terraform": regexp.MustCompile(`\bterraform\b`),
+}
+
+// m2eNone is why a dry branch skips no command at all.
+var m2eNone = map[string]string{
+	"verdict":     "a dry run judges nothing",
+	"wait":        "a dry run does not wait",
+	"placeholder": "a stand-in value for a remote answer",
+	"state":       "a dry run writes no run state",
+}
+
 // Every command a dry run skips is remote, or a local tool the preflight
 // builds and tries, or local work a test runs for real offline: the x
-// calls (dry runs print them), and every function whose dry branch returns
-// early. A new one fails here until it says which; a remote reason is
-// only for aws, kubectl, helm and a fetch from the web.
+// calls (dry runs print them), and every function with a dry branch in
+// m2-eks.sh, proof.sh and m1-lib.sh (which m2-eks.sh sources), one line or
+// many. A new one fails here until it says which. "remote" is a fixed
+// list of commands the function must call (aws, kubectl, helm, curl, the
+// API, a node shell, terraform), and a remote reason for an x call is only
+// for aws, kubectl, helm and curl; "none" is a fixed list of reasons.
 func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 	xCalls := map[string]string{
-		"kubectl":          "remote: the cluster",
-		"helm":             "remote: the cluster",
-		"aws":              "remote: AWS",
-		"curl":             "remote: cert-manager's release manifest from GitHub (its SHA-256 is checked after)",
+		"kubectl":          "remote:kubectl",
+		"helm":             "remote:helm",
+		"aws":              "remote:aws",
+		"curl":             "remote:curl",
 		"cluster.sh":       "test:TestClusterUpWaitsForEveryAPIAddress",
 		"spa-pod.sh":       "test:TestSPAPodRunsTheBenchInAJob",
 		"m2/leak-check.sh": "test:TestM2LeakCheckIsReadOnly",
@@ -157,34 +212,91 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"aerolvm":          "preflight:pf_aerolvm",
 		"envbox-seal":      "preflight:pf_envbox_seal",
 	}
-	dryReturns := map[string]string{
-		"m2-eks.sh:bench":                "remote: the bench pod; test:TestM2EKSVMBenchReadsALongServerTiming",
-		"m2-eks.sh:cost_check":           "preflight:pf_cost",
-		"m2-eks.sh:n1_stats":             "preflight:pf_n1_stats",
-		"m2-eks.sh:nitro_boot_evidence":  "remote: a node shell and the EC2 console; test:TestM2EKSNitroBootEvidence",
-		"m2-eks.sh:nitro_console_by_tag": "remote: the EC2 console",
-		"m2-eks.sh:nitro_pool_counters":  "remote: a port-forward to a worker; test:TestM2EKSNitroPoolCounters",
-		"m2-eks.sh:pf_credentials":       "remote: the AWS credentials, which a dry run has none of; test:TestM2EKSPreflightRefuses",
-		"m2-eks.sh:publish_issuer":       "remote: the cluster's API and S3; test:TestM2EKSIssuerReady",
-		"m2-eks.sh:result":               "remote: a dry run gives no verdicts",
-		"m2-eks.sh:step_build":           "remote: the image build Job",
-		"m2-eks.sh:step_kms_down":        "remote: AWS",
-		"m2-eks.sh:step_nitro_n1":        "test:TestM2EKSNitroParkedBar",
-		"proof.sh:c_drain":               "remote: the cluster",
-		"proof.sh:canary_put":            "remote: S3; test:TestM2EKSConfProof",
-		"proof.sh:cli":                   "preflight:pf_aerolvm",
-		"proof.sh:conf_proof_steps":      "remote: the cluster and S3; test:TestM2EKSConfProof; test:TestM2EKSConfProofSealsARealBox",
-		"proof.sh:first_worker":          "remote: the cluster",
-		"proof.sh:kept_counting":         "remote: the cluster",
-		"proof.sh:link_works":            "remote: S3; test:TestM2EKSLinkWorks",
-		"proof.sh:other_worker":          "remote: the cluster",
-		"proof.sh:parked_ids":            "remote: a node shell",
-		"proof.sh:pinned_image":          "remote: ECR Public",
-		"proof.sh:pod_gone":              "remote: the cluster",
-		"proof.sh:presign_put":           "preflight:pf_presign; test:TestM2EKSPresignIsSigV4",
-		"proof.sh:seal_env":              "preflight:pf_envbox_seal; test:TestM2EKSConfProofSealsARealBox",
-		"proof.sh:worker_in_zone":        "remote: the cluster",
-		"proof.sh:zone_of":               "remote: the cluster",
+	dryFns := map[string]string{
+		"m2-eks/m2-eks.sh:result":               "none:verdict",
+		"m2-eks/m2-eks.sh:chart_dir":            "preflight:pf_envbox_seal",
+		"m2-eks/m2-eks.sh:step_up":              "none:state",
+		"m2-eks/m2-eks.sh:bucket_name":          "remote:aws",
+		"m2-eks/m2-eks.sh:step_build":           "remote:aws; remote:kubectl",
+		"m2-eks/m2-eks.sh:step_base":            "remote:curl",
+		"m2-eks/m2-eks.sh:pool_room":            "remote:kubectl",
+		"m2-eks/m2-eks.sh:nitro_boot_evidence":  "remote:node_sh; test:TestM2EKSNitroBootEvidence",
+		"m2-eks/m2-eks.sh:nitro_console_by_tag": "remote:aws",
+		"m2-eks/m2-eks.sh:pool_nodes":           "remote:kubectl; remote:node_sh",
+		"m2-eks/m2-eks.sh:publish_issuer":       "remote:curl; test:TestM2EKSIssuerReady",
+		"m2-eks/m2-eks.sh:kms_aws":              "test:TestM2RefusesAPythonWithoutBoto3",
+		"m2-eks/m2-eks.sh:step_kms_up":          "none:state",
+		"m2-eks/m2-eks.sh:down_kms":             "test:TestM2EKSDownCleansKMS",
+		"m2-eks/m2-eks.sh:step_kms_down":        "none:state; test:TestM2EKSDownCleansKMS",
+		"m2-eks/m2-eks.sh:verify_pool":          "none:verdict",
+		"m2-eks/m2-eks.sh:bench_up":             "remote:kubectl",
+		"m2-eks/m2-eks.sh:bench":                "remote:kubectl; test:TestM2EKSVMBenchReadsALongServerTiming",
+		"m2-eks/m2-eks.sh:n1_stats":             "preflight:pf_n1_stats",
+		"m2-eks/m2-eks.sh:step_kvm_n1":          "test:TestSPAPodRunsTheBenchInAJob",
+		"m2-eks/m2-eks.sh:nitro_pool_counters":  "remote:kubectl; remote:curl; test:TestM2EKSNitroPoolCounters",
+		"m2-eks/m2-eks.sh:step_nitro_n1":        "test:TestM2EKSNitroParkedBar",
+		"m2-eks/m2-eks.sh:step_final":           "none:verdict",
+		"m2-eks/m2-eks.sh:step_down":            "remote:aws",
+		"m2-eks/m2-eks.sh:cost_check":           "preflight:pf_cost",
+		"m2-eks/m2-eks.sh:pf_credentials":       "remote:aws; test:TestM2EKSPreflightCredentials",
+		"m2-eks/m2-eks.sh:on_exit":              "none:state",
+		"m2-eks/proof.sh:parked_ids":            "remote:node_sh",
+		"m2-eks/proof.sh:zone_of":               "remote:kubectl",
+		"m2-eks/proof.sh:worker_in_zone":        "none:verdict",
+		"m2-eks/proof.sh:other_worker":          "none:verdict",
+		"m2-eks/proof.sh:first_worker":          "none:verdict",
+		"m2-eks/proof.sh:placement_of":          "remote:api",
+		"m2-eks/proof.sh:pod_gone":              "remote:kubectl",
+		"m2-eks/proof.sh:kept_counting":         "none:verdict",
+		"m2-eks/proof.sh:c_zones":               "none:verdict",
+		"m2-eks/proof.sh:c_egress":              "none:verdict; remote:kubectl",
+		"m2-eks/proof.sh:c_recreate_refused":    "none:verdict; test:TestM2EKSNitroRecreateRefused",
+		"m2-eks/proof.sh:c_drain":               "none:wait; none:verdict",
+		"m2-eks/proof.sh:c_lost_worker":         "none:wait; none:verdict; test:TestM2EKSLostWorkerFindsParkedVMs",
+		"m2-eks/proof.sh:c_lease":               "none:verdict; remote:node_sh",
+		"m2-eks/proof.sh:f_kvm_snapshot":        "none:verdict",
+		"m2-eks/proof.sh:f_stop_start":          "none:wait; none:verdict",
+		"m2-eks/proof.sh:devshm_result":         "none:verdict; test:TestM2EKSConfProof",
+		"m2-eks/proof.sh:refused":               "none:verdict; test:TestM2EKSNoExecNeedsTheSealedMessage",
+		"m2-eks/proof.sh:f_nitro_refusals":      "none:verdict; remote:api",
+		"m2-eks/proof.sh:conf_info":             "none:verdict; remote:api",
+		"m2-eks/proof.sh:conf_proof_steps":      "none:verdict; none:wait; test:TestM2EKSConfProof; test:TestM2EKSConfProofSealsARealBox",
+		"m2-eks/proof.sh:disk_kept":             "none:verdict; test:TestM2EKSConfProof",
+		"m2-eks/proof.sh:cli":                   "preflight:pf_aerolvm",
+		"m2-eks/proof.sh:seal_env":              "preflight:pf_envbox_seal; test:TestM2EKSConfProofSealsARealBox",
+		"m2-eks/proof.sh:pinned_image":          "remote:curl",
+		"m2-eks/proof.sh:presign_put":           "preflight:pf_presign; test:TestM2EKSPresignIsSigV4",
+		"m2-eks/proof.sh:link_works":            "remote:aws; test:TestM2EKSLinkWorks",
+		"m2-eks/proof.sh:canary_put":            "remote:aws",
+		"m2-eks/proof.sh:audited":               "none:verdict; test:TestM2EKSAuditReadsEveryPage",
+		"m2-eks/proof.sh:audited_on":            "none:verdict; test:TestM2EKSAuditReadsEveryPage",
+		"m1/m1-lib.sh:result":                   "none:verdict",
+		"m1/m1-lib.sh:x":                        "none:placeholder",
+		"m1/m1-lib.sh:kr":                       "remote:kubectl",
+		"m1/m1-lib.sh:tfout":                    "remote:terraform",
+		"m1/m1-lib.sh:refresh_credentials":      "remote:aws",
+		"m1/m1-lib.sh:gate":                     "remote:kubectl",
+		"m1/m1-lib.sh:same_account":             "none:verdict",
+		"m1/m1-lib.sh:wait_until":               "none:wait",
+		"m1/m1-lib.sh:gw_keeper_start":          "remote:kubectl",
+		"m1/m1-lib.sh:gw_up":                    "remote:curl",
+		"m1/m1-lib.sh:token_file":               "remote:kubectl",
+		"m1/m1-lib.sh:api":                      "remote:curl",
+		"m1/m1-lib.sh:create":                   "remote:api",
+		"m1/m1-lib.sh:owner":                    "remote:api",
+		"m1/m1-lib.sh:start_counter":            "none:verdict",
+		"m1/m1-lib.sh:count_of":                 "none:verdict",
+		"m1/m1-lib.sh:worker_pods":              "remote:kubectl",
+		"m1/m1-lib.sh:machine_of":               "remote:kubectl",
+		"m1/m1-lib.sh:worker_on":                "remote:kubectl",
+		"m1/m1-lib.sh:mode_of":                  "remote:kubectl",
+		"m1/m1-lib.sh:switched_to":              "none:placeholder",
+		"m1/m1-lib.sh:uid_of":                   "remote:kubectl",
+		"m1/m1-lib.sh:helper":                   "remote:kubectl",
+		"m1/m1-lib.sh:node_sh":                  "remote:kubectl",
+		"m1/m1-lib.sh:verify":                   "preflight:pf_aerolvm",
+		"m1/m1-lib.sh:diag":                     "remote:kubectl",
+		"m1/m1-lib.sh:record_ids":               "remote:aws",
 	}
 	tests := map[string]bool{}
 	files, _ := filepath.Glob("*_test.go")
@@ -195,12 +307,19 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		}
 	}
 	preflight := shellFunc(t, "m2-eks/m2-eks.sh", "local_preflight")
-	check := func(what, cover string, remoteOK bool) {
+	check := func(what, cover, body string, xRemoteOnly bool) {
 		for _, c := range strings.Split(cover, "; ") {
-			switch kind, name, _ := strings.Cut(c, ":"); kind {
+			kind, name, _ := strings.Cut(c, ":")
+			switch kind {
 			case "remote":
-				if !remoteOK {
-					t.Errorf("%s: a local command; give a preflight check or a test, not %q", what, c)
+				re, ok := m2eRemote[name]
+				switch {
+				case !ok:
+					t.Errorf("%s: remote:%s is not one of the remote commands", what, name)
+				case xRemoteOnly && name != "aws" && name != "kubectl" && name != "helm" && name != "curl":
+					t.Errorf("%s: an x call is remote only for aws, kubectl, helm and curl, not %s", what, name)
+				case body != "" && !re.MatchString(body):
+					t.Errorf("%s: says remote:%s, but calls no %s", what, name, name)
 				}
 			case "preflight":
 				if !regexp.MustCompile(`pf_try "[^"]+" ` + name + ` `).MatchString(preflight) {
@@ -210,8 +329,12 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 				if !tests[name] {
 					t.Errorf("%s: no test %s in this package", what, name)
 				}
+			case "none":
+				if _, ok := m2eNone[name]; !ok || xRemoteOnly {
+					t.Errorf("%s: none:%s is not a reason a dry branch may skip nothing", what, name)
+				}
 			default:
-				t.Errorf("%s: %q is not remote:, preflight: or test:", what, c)
+				t.Errorf("%s: %q is not remote:, preflight:, test: or none:", what, c)
 			}
 		}
 	}
@@ -253,7 +376,7 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 					t.Errorf("%s: x %s is skipped by a dry run and listed nowhere: say how it is covered (%s)", f, cmd, strings.TrimSpace(line))
 					continue
 				}
-				check("x "+cmd, cover, cmd == "aws" || cmd == "kubectl" || cmd == "helm" || cmd == "curl")
+				check("x "+cmd, cover, "", true)
 			}
 		}
 	}
@@ -262,44 +385,32 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 			t.Errorf("x %s is listed but no longer called: drop it", c)
 		}
 	}
-	var found []string
-	for _, f := range []string{"m2-eks.sh", "proof.sh"} {
-		raw, err := os.ReadFile(k8sFile(t, "m2-eks", f))
-		if err != nil {
-			t.Fatal(err)
-		}
-		fn := ""
-		for _, line := range strings.Split(string(raw), "\n") {
-			if m := regexp.MustCompile(`^([a-z_0-9]+)\(\) *\{`).FindStringSubmatch(line); m != nil {
-				fn = m[1]
-			}
-			if strings.Contains(line, `"$dry" == 1`) && strings.Contains(line, "return") && !strings.HasPrefix(strings.TrimSpace(line), "#") {
-				found = append(found, f+":"+fn)
-			}
-		}
-	}
-	sort.Strings(found)
+	dry := regexp.MustCompile(`"\$dry" [!=]= 1`)
 	seen := map[string]bool{}
-	for _, k := range found {
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		cover, ok := dryReturns[k]
-		if !ok {
-			t.Errorf("%s returns early in a dry run and is listed nowhere: say how its local work is covered", k)
-			continue
-		}
-		check(k, cover, true)
-		if strings.HasPrefix(cover, "remote") && !strings.Contains(cover, "test:") && !strings.Contains(cover, "the cluster") &&
-			!strings.Contains(cover, "AWS") && !strings.Contains(cover, "a node shell") && !strings.Contains(cover, "EC2") &&
-			!strings.Contains(cover, "ECR") && !strings.Contains(cover, "Job") && !strings.Contains(cover, "verdicts") {
-			t.Errorf("%s: %q names nothing remote", k, cover)
+	for _, f := range []string{"m2-eks/m2-eks.sh", "m2-eks/proof.sh", "m1/m1-lib.sh"} {
+		for fn, body := range m2eShellFuncs(t, f) {
+			var code []string
+			for _, l := range strings.Split(body, "\n") {
+				if !strings.HasPrefix(strings.TrimSpace(l), "#") {
+					code = append(code, l)
+				}
+			}
+			if !dry.MatchString(strings.Join(code, "\n")) {
+				continue
+			}
+			k := f + ":" + fn
+			seen[k] = true
+			cover, ok := dryFns[k]
+			if !ok {
+				t.Errorf("%s has a dry branch and is listed nowhere: say how what it skips is covered", k)
+				continue
+			}
+			check(k, cover, strings.Join(code, "\n"), false)
 		}
 	}
-	for k := range dryReturns {
+	for k := range dryFns {
 		if !seen[k] {
-			t.Errorf("%s is listed but no longer returns early in a dry run: drop it", k)
+			t.Errorf("%s is listed but has no dry branch: drop it", k)
 		}
 	}
 }
@@ -400,6 +511,8 @@ func TestM2EKSIssuerReady(t *testing.T) {
 		{"signing turns on later", "{\"on\":false,\"active_fsm_ops_version\":22}\n{\"on\":true,\"active_fsm_ops_version\":24}\n{\"on\":true,\"active_fsm_ops_version\":25}", "A\nA", true, "SAY issuer: servers sign at cluster version 25"},
 		{"the key changes once", `{"on":true,"active_fsm_ops_version":26}`, "A\nB\nB", true, "SAY issuer: servers sign at cluster version 26"},
 		{"servers never sign", `{"on":false,"active_fsm_ops_version":22}`, "A", false, "SAY issuer: servers do not sign at cluster version 25+ after 15 min (on=false, version 22): not published"},
+		// The version alone is not enough: servers must say they sign.
+		{"signing off at version 25", `{"on":false,"active_fsm_ops_version":25}`, "A", false, "SAY issuer: servers do not sign at cluster version 25+ after 15 min (on=false, version 25): not published"},
 		{"the JWKS never holds still", `{"on":true,"active_fsm_ops_version":25}`, "A\nB\nC\nD\nE\nF\nG\nH\nI\nJ\nK\nL\nM\nN\nO\nP\nQ\nR\nS\nT\nU\nV\nW\nX\nY\nZ\n1\n2\n3\n4", false, "SAY issuer: the JWKS did not read the same 35 s apart within 15 min: not published"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,6 +1,9 @@
 package safety
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -83,23 +86,29 @@ exec python3 "$@"
 	return p
 }
 
-// m2ePreflightEnv is the seam m2eRun gives every dry run: the prebuilt
-// tools and the python above.
-func m2ePreflightEnv(t *testing.T) []string {
+// m2ePreflightEnv is the seam m2eRun gives a run: the python above, and
+// for a dry run the prebuilt tools (a paid run refuses M2E_PREBUILT).
+func m2ePreflightEnv(t *testing.T, env []string) []string {
 	t.Helper()
-	return []string{"M2E_PREBUILT=" + m2ePrebuilt(t), "AEROL_PYTHON=" + m2eStubPython(t)}
+	out := []string{"AEROL_PYTHON=" + m2eStubPython(t)}
+	for _, e := range env {
+		if e == "DRY_RUN=1" {
+			out = append(out, "M2E_PREBUILT="+m2ePrebuilt(t))
+		}
+	}
+	return out
 }
 
 // m2ePreflightFns are local_preflight and its checks, from m2-eks.sh.
 var m2ePreflightFns = []string{"local_preflight", "pf_planned", "pf_try", "pf_commands", "pf_cost", "pf_n1_stats", "pf_get",
-	"pf_aerolvm", "pf_envbox_seal", "pf_presign", "pf_credentials"}
+	"pf_aerolvm", "pf_envbox_seal", "pf_presign", "pf_credentials", "mins_until"}
 
 // m2ePreflightPre is the world local_preflight runs in: the run's settings,
 // the planned steps and phases, cost.py as m2-eks.sh runs it, the real
 // mask, and proof.sh's build, seal and presign helpers.
 func m2ePreflightPre(t *testing.T, sd, dry, steps, phases string) string {
 	t.Helper()
-	pre := "sd=" + shellQuote(sd) + "\ndry=" + dry + "\nsteps=(" + steps + ")\nphases=" + phases + "\nREGION=us-east-1\n" +
+	pre := "sd=" + shellQuote(sd) + "\ndry=" + dry + "\nsteps=(" + steps + ")\nphases=" + phases + "\nREGION=us-east-1\nHERE=" + shellQuote(k8sFile(t, "m2-eks")) + "\n" +
 		"K8S=" + shellQuote(k8sFile(t)) + "\nCOST=(python3 -I " + shellQuote(k8sFile(t, "m2-eks", "cost.py")) +
 		" --scope all --workers 3 --system 2 --system-type m7i.xlarge --kvm-type m8i.xlarge --nitro-type m7i.xlarge)\n" +
 		shellFunc(t, "m1/m1-lib.sh", "masked") + `say() { echo "SAY $*"; }
@@ -217,19 +226,24 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 			want: []string{n1 + "FAILED", "n1-stats.py read the sample wrong", bad}},
 		{name: "cost.py fails", steps: "kvm-features", dry: "1", code: 2, extra: "COST=(false)\n", want: []string{cost + "FAILED", bad}},
 		{name: "credentials that end before the run", steps: "kms-up", dry: "0", code: 2,
-			extra: "aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo " + shellQuote(expiry(10*time.Minute)) + "; }\n",
+			extra: m2eNoAWSEnv + "aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo " + shellQuote(expiry(10*time.Minute)) + "; }\n",
 			want:  []string{creds + "FAILED", "the AWS credentials expire in ", "start a longer session", bad}},
 		{name: "credentials that outlast the run", steps: "kms-up", dry: "0", code: 0,
-			extra: "aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo " + shellQuote(expiry(10*time.Hour)) + "; }\n",
+			extra: m2eNoAWSEnv + "aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo " + shellQuote(expiry(10*time.Hour)) + "; }\n",
 			want:  []string{creds + "ok (the AWS credentials last "}},
 		{name: "keys that do not expire", steps: "conf-proof", dry: "0", code: 0,
-			extra: "aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo '{\"AccessKeyId\": \"AKIAEXAMPLEKEYID0000\", \"SecretAccessKey\": \"SECRET-NEVER-PRINTED\"}'; }\n",
+			extra: m2eNoAWSEnv + "aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo '{\"AccessKeyId\": \"AKIAEXAMPLEKEYID0000\", \"SecretAccessKey\": \"SECRET-NEVER-PRINTED\"}'; }\n",
 			want:  []string{creds + "ok (keys that do not expire"}},
-		{name: "no credentials", steps: "kms-up", dry: "0", code: 2, extra: "aws() { return 255; }\n",
+		{name: "no credentials", steps: "kms-up", dry: "0", code: 2, extra: m2eNoAWSEnv + "aws() { return 255; }\n",
 			want: []string{creds + "FAILED", "read no credentials", bad}},
-		// Cleanup and the plan alone: nothing is tried, so nothing can stop them.
+		// Cleanup and the plan alone: nothing is tried, so nothing can stop
+		// them, a broken cost.py or a missing tool included.
 		{name: "down alone", steps: "down", dry: "1", code: 0, tools: map[string]string{}, not: []string{"SAY preflight"}},
 		{name: "teardown, the estimate and final", steps: "estimate final teardown", dry: "0", code: 0, tools: map[string]string{}, extra: "COST=(false)\n",
+			not: []string{"SAY preflight"}},
+		{name: "kms-down alone", steps: "kms-down", dry: "0", code: 0, tools: map[string]string{}, extra: "COST=(false)\n", not: []string{"SAY preflight"}},
+		{name: "a pool off alone", steps: "nitro-off", dry: "0", code: 0, tools: map[string]string{}, extra: "COST=(false)\n", not: []string{"SAY preflight"}},
+		{name: "every cleanup step", steps: "kvm-off nitro-off conf-off kms-down final down", dry: "0", code: 0, tools: map[string]string{}, extra: "COST=(false)\n",
 			not: []string{"SAY preflight"}},
 		// A step that uses none of the kit's own tools.
 		{name: "a step with no tool of its own", steps: "kvm-features", dry: "1", code: 0, tools: map[string]string{},
@@ -362,5 +376,265 @@ if out="$(cli version 2>&1)"; then result INFO cli "$out"; else result INFO cli-
 		if !strings.Contains(shellFunc(t, "m2-eks/proof.sh", fn), "go build -o \"$sd/") {
 			t.Errorf("%s does not build into the run's folder", fn)
 		}
+	}
+	// m1-lib.sh's verify builds the CLI for the M1 and M4 kits, never for
+	// M2 (M1LIB_PREBUILT_ONLY=1): it fails, saying so, and builds nothing.
+	lib := readRepoFile(t, "integration-tests", "k8s", "m1", "m1-lib.sh")
+	verify := shellFunc(t, "m1/m1-lib.sh", "verify")
+	if strings.Count(lib, "go build") != 1 || !strings.Contains(verify, "go build") ||
+		strings.Index(verify, `"${M1LIB_PREBUILT_ONLY:-0}" == 1`) > strings.Index(verify, "go build") {
+		t.Errorf("m1-lib.sh builds outside verify, or verify builds before its M1LIB_PREBUILT_ONLY check:\n%s", verify)
+	}
+	if !regexp.MustCompile(`(?m)^M1LIB_PREBUILT_ONLY=1$`).MatchString(readRepoFile(t, "integration-tests", "k8s", "m2-eks", "m2-eks.sh")) {
+		t.Error("m2-eks.sh does not set M1LIB_PREBUILT_ONLY=1")
+	}
+	got, out = m2eProof(t, "export GO_CALLS="+shellQuote(calls)+"\nPATH="+shellQuote(bin)+":$PATH\nM1LIB_PREBUILT_ONLY=1\n"+
+		`src_tree() { echo "$sd"; }; gw_up() { :; }; token_file() { echo /dev/null; }
+verify conf`)
+	if !strings.Contains(got, "FAIL verify-conf no aerolvm CLI in the run's folder: the preflight builds it before anything is paid for") {
+		t.Errorf("verify with no CLI: %q\n%s", got, out)
+	}
+	if b, _ := os.ReadFile(calls); len(b) != 0 {
+		t.Errorf("verify built the CLI mid-run: %s", b)
+	}
+}
+
+// A step in conf_proof that fails ends the check (errexit stays on: the
+// steps are called plainly, never "f || ..."), and check_exit then removes
+// the canary, as it does for any check that ends.
+func TestM2EKSConfProofKeepsErrexit(t *testing.T) {
+	sealed := `EXEC_CODE=403 EXEC_BODY='{"error":"refused: this confidential sandbox'"'"'s profile is sealed"}'`
+	got, out := m2eProof(t, sealed+"\n"+m2eConfStub+shellFunc(t, "m2-eks/m2-eks.sh", "check_exit")+`lift_cordons() { :; }
+owner() { false; }
+set +e
+( set -e; trap check_exit EXIT; conf_proof )
+rc=$?
+set -e
+result INFO rc "$rc"
+result INFO canary "$([[ -e "$sd/kms/canary" ]] && echo left || echo gone)"`)
+	if !strings.Contains(got, "INFO canary gone") || strings.Contains(got, "INFO rc 0") || strings.Contains(got, "conf-move-disk") {
+		t.Errorf("a failing step did not end the check, or left the canary: %q\n%s", got, out)
+	}
+	if !strings.Contains(got, "PASS conf-stop-start ") {
+		t.Errorf("the steps before the failing one did not run: %q", got)
+	}
+	if strings.Contains(shellFunc(t, "m2-eks/proof.sh", "conf_proof"), "||") {
+		t.Error("conf_proof calls its steps with ||, which turns errexit off inside them")
+	}
+}
+
+// The audit is read whole: a page holds 100 by default, oldest first, so a
+// moved sandbox's new records can be on a later page. audit_read asks for
+// 1000 a page and follows next_cursor, URL-encoded.
+func TestM2EKSAuditReadsEveryPage(t *testing.T) {
+	got, out := m2eProof(t, `api() {
+  echo "API $1 $2" >> "$sd/api.log"
+  local a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}' r='{"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"}'
+  case "$2" in
+    *"/audit?limit=1000&cursor=c%2F1%2B%3D") echo 200; echo '{"events":[{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w2"},{"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w2"}]}' ;;
+    *"/audit?limit=1000") echo 200; echo "{\"events\":[$a,$a,$r,$r],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true},\"next_cursor\":\"c/1+=\"}" ;;
+    *) echo 404; echo '{}' ;;
+  esac
+}
+audited_on conf-move-release sb-e w2
+audited conf-x sb-e 3
+result INFO api "$(tr '\n' '|' < "$sd/api.log")"`)
+	for _, w := range []string{"PASS conf-move-release sb-e on the target w2: 1 verified attestations, 1 tokens released after one there",
+		"PASS conf-x sb-e: 3 verified attestations, 3 tokens released after one", "API GET /v1/sandboxes/sb-e/audit?limit=1000&cursor=c%2F1%2B%3D"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+		}
+	}
+}
+
+// m2eNoAWSEnv gives a credentials case its own empty home and none of this
+// machine's AWS settings, so what it sees is the case's own.
+const m2eNoAWSEnv = `export HOME="$sd/home"; mkdir -p "$HOME/.aws/sso/cache"
+unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN M2E_CREDS_RENEW
+`
+
+// m2ePlannedMinutes is cost.py's planned minutes for the three phases, as
+// m2ePreflightPre's COST runs it.
+func m2ePlannedMinutes(t *testing.T) int {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "estimate.json")
+	cmd := exec.Command("python3", "-I", k8sFile(t, "m2-eks", "cost.py"), "--phases", "kvm,nitro,confidential", "--scope", "all", "--workers", "3",
+		"--system", "2", "--system-type", "m7i.xlarge", "--kvm-type", "m8i.xlarge", "--nitro-type", "m7i.xlarge", "--ceiling", "12", "--json", f)
+	_ = cmd.Run()
+	var est struct {
+		Minutes int `json:"minutes"`
+	}
+	b, err := os.ReadFile(f)
+	if err != nil || json.Unmarshal(b, &est) != nil || est.Minutes == 0 {
+		t.Fatalf("cost.py gave no planned minutes: %v %s", err, b)
+	}
+	return est.Minutes
+}
+
+// m2eSSOCache is the SSO token cache file the CLI keeps for a session name
+// or start URL (~/.aws/sso/cache/<sha1>.json).
+func m2eSSOCache(key string) string {
+	sum := sha1.Sum([]byte(key))
+	return filepath.Join(".aws", "sso", "cache", hex.EncodeToString(sum[:])+".json")
+}
+
+// A short expiry is judged by the credentials' kind: the CLI renews SSO
+// (until its session ends, or with its refresh token), assume-role without
+// MFA and credential_process, so those pass with an INFO line; static
+// session credentials (a token in the environment or the credentials file,
+// an assume-role with MFA) cannot renew, and a kind the preflight cannot
+// tell is refused too. M2E_CREDS_RENEW=1 overrides. The margin is the
+// planned minutes x 1.25, and 30 more.
+func TestM2EKSPreflightCredentials(t *testing.T) {
+	needTools(t, "python3", "jq", "perl")
+	mins := m2ePlannedMinutes(t)
+	at := func(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
+	creds := func(d time.Duration) string {
+		return `{"Version": 1, "AccessKeyId": "AKIAEXAMPLEKEYID0000", "SecretAccessKey": "SECRET-NEVER-PRINTED", "SessionToken": "TOKEN-NEVER-PRINTED", "Expiration": "` + at(d) + `"}`
+	}
+	const (
+		short    = 10 * time.Minute
+		startURL = "https://example.awsapps.com/start"
+		ok       = "SAY preflight: AWS credentials that outlast the run: ok ("
+		failed   = "SAY preflight: AWS credentials that outlast the run: FAILED"
+	)
+	envSession := "export AWS_ACCESS_KEY_ID=AKIAEXAMPLEKEYID0000 AWS_SECRET_ACCESS_KEY=SECRET-NEVER-PRINTED AWS_SESSION_TOKEN=TOKEN-NEVER-PRINTED\n"
+	fileSession := map[string]string{".aws/credentials": "[default]\naws_access_key_id = AKIAEXAMPLEKEYID0000\naws_secret_access_key = SECRET-NEVER-PRINTED\naws_session_token = TOKEN-NEVER-PRINTED\n"}
+	ssoProfile := map[string]string{".aws/config": "[profile corp]\nsso_start_url = " + startURL + "\nsso_region = us-east-1\nsso_account_id = ACCOUNT\nsso_role_name = Dev\n"}
+	withCache := func(files map[string]string, key, body string) map[string]string {
+		out := map[string]string{m2eSSOCache(key): body}
+		for k, v := range files {
+			out[k] = v
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name   string
+		expiry time.Duration
+		env    string
+		files  map[string]string // under HOME
+		code   int
+		want   string
+	}{
+		{"static session credentials in the environment", short, envSession, nil, 2, "they cannot renew themselves (env-session): start a longer session"},
+		{"a session token in the credentials file", short, "", fileSession, 2, "they cannot renew themselves (file-session)"},
+		{"an assume-role profile without MFA", short, "export AWS_PROFILE=dev\n",
+			map[string]string{".aws/config": "[profile dev]\nrole_arn = arn:aws:iam::ACCOUNT:role/dev\nsource_profile = base\n"}, 0,
+			ok + "INFO: these credentials end in "},
+		{"an assume-role profile with MFA", short, "export AWS_PROFILE=dev\n",
+			map[string]string{".aws/config": "[profile dev]\nrole_arn = arn:aws:iam::ACCOUNT:role/dev\nsource_profile = base\nmfa_serial = arn:aws:iam::ACCOUNT:mfa/me\n"}, 2,
+			"they cannot renew themselves (assume-role-mfa)"},
+		{"credential_process", short, "export AWS_PROFILE=p\n", map[string]string{".aws/config": "[profile p]\ncredential_process = /bin/true\n"}, 0,
+			"but the CLI renews them (process)"},
+		{"an SSO session that outlasts the run", short, "export AWS_PROFILE=corp\n",
+			withCache(ssoProfile, startURL, `{"startUrl": "`+startURL+`", "expiresAt": "`+at(20*time.Hour)+`", "accessToken": "TOKEN-NEVER-PRINTED"}`), 0,
+			ok + "INFO: SSO credentials, renewed by the CLI until the SSO session ends in "},
+		{"an SSO session that ends first", short, "export AWS_PROFILE=corp\n",
+			withCache(ssoProfile, startURL, `{"startUrl": "`+startURL+`", "expiresAt": "`+at(40*time.Minute)+`", "accessToken": "TOKEN-NEVER-PRINTED"}`), 2,
+			"the SSO session ends in "},
+		{"an SSO session with a refresh token", short, "export AWS_PROFILE=corp\n",
+			withCache(map[string]string{".aws/config": "[profile corp]\nsso_session = corp-sso\nsso_account_id = ACCOUNT\nsso_role_name = Dev\n[sso-session corp-sso]\nsso_start_url = " + startURL + "\nsso_region = us-east-1\n"},
+				"corp-sso", `{"startUrl": "`+startURL+`", "expiresAt": "`+at(30*time.Minute)+`", "refreshToken": "REFRESH-NEVER-PRINTED", "accessToken": "TOKEN-NEVER-PRINTED"}`), 0,
+			"but the CLI renews them (sso-refresh)"},
+		{"an SSO profile with no cached token", short, "export AWS_PROFILE=corp\n", ssoProfile, 0, "its session's end was not found in the SSO cache"},
+		{"a kind the preflight cannot tell", short, "", nil, 2, "they cannot renew themselves (unknown)"},
+		{"M2E_CREDS_RENEW=1", short, envSession + "export M2E_CREDS_RENEW=1\n", nil, 0, ok + "M2E_CREDS_RENEW=1: the credentials renew themselves"},
+		// The margin: the planned minutes are not enough; x 1.25, and 30 more.
+		{"more than the planned minutes, less than the margin", time.Duration(mins+20) * time.Minute, "", fileSession, 2,
+			fmt.Sprintf("and the run needs about %d (%d planned x 1.25, and 30 more)", mins*5/4+30, mins)},
+		{"past the margin", time.Duration(mins*5/4+45) * time.Minute, "", fileSession, 0, ok + "the AWS credentials last "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			for rel, body := range tc.files {
+				p := filepath.Join(sd, "home", rel)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(t, p, body)
+			}
+			pre := m2ePreflightPre(t, sd, "0", "kms-up", "kvm,nitro,confidential") + m2eNoAWSEnv + tc.env +
+				"aws() { [[ \"$*\" == 'configure export-credentials --format process' ]] && echo " + shellQuote(creds(tc.expiry)) + "; }\n"
+			out, code := m2eFuncs(t, pre, m2ePreflightFns, "local_preflight\necho DONE")
+			if code != tc.code || !strings.Contains(out, tc.want) {
+				t.Fatalf("exit %d (want %d), want %q:\n%s", code, tc.code, tc.want, out)
+			}
+			if tc.code != 0 && !strings.Contains(out, failed) {
+				t.Errorf("no FAILED line:\n%s", out)
+			}
+			for _, s := range []string{"SECRET-NEVER-PRINTED", "TOKEN-NEVER-PRINTED", "REFRESH-NEVER-PRINTED"} {
+				if strings.Contains(out, s) {
+					t.Errorf("a secret was printed (%s):\n%s", s, out)
+				}
+			}
+		})
+	}
+}
+
+// creds_kind.py reads the environment, the AWS config and credentials
+// files and the SSO cache, in the CLI's order, and names the kind.
+func TestM2EKSCredsKind(t *testing.T) {
+	needTools(t, "python3")
+	const url = "https://example.awsapps.com/start"
+	for _, tc := range []struct {
+		name  string
+		env   []string
+		files map[string]string
+		want  string
+	}{
+		{"keys in the environment", []string{"AWS_ACCESS_KEY_ID=A", "AWS_SECRET_ACCESS_KEY=S"}, nil, "env"},
+		{"a session in the environment", []string{"AWS_ACCESS_KEY_ID=A", "AWS_SECRET_ACCESS_KEY=S", "AWS_SESSION_TOKEN=T"}, nil, "env-session"},
+		{"web identity in the environment", []string{"AWS_WEB_IDENTITY_TOKEN_FILE=/t", "AWS_ROLE_ARN=r"}, nil, "web-identity"},
+		{"web identity in the profile", []string{"AWS_PROFILE=w"}, map[string]string{".aws/config": "[profile w]\nrole_arn = r\nweb_identity_token_file = /t\n"}, "web-identity"},
+		{"assume-role", []string{"AWS_PROFILE=d"}, map[string]string{".aws/config": "[profile d]\nrole_arn = r\ncredential_source = Environment\n"}, "assume-role"},
+		{"assume-role with MFA", []string{"AWS_PROFILE=d"}, map[string]string{".aws/config": "[profile d]\nrole_arn = r\nsource_profile = b\nmfa_serial = m\n"}, "assume-role-mfa"},
+		{"SSO by start URL, cached", []string{"AWS_PROFILE=s"}, map[string]string{".aws/config": "[profile s]\nsso_start_url = " + url + "\n",
+			m2eSSOCache(url): `{"expiresAt": "2030-01-02T03:04:05Z"}`}, "sso 2030-01-02T03:04:05Z"},
+		{"SSO by session, refresh token", []string{"AWS_PROFILE=s"}, map[string]string{".aws/config": "[profile s]\nsso_session = x\n[sso-session x]\nsso_start_url = " + url + "\n",
+			m2eSSOCache("x"): `{"expiresAt": "2030-01-02T03:04:05Z", "refreshToken": "r"}`}, "sso-refresh"},
+		{"SSO, nothing cached", []string{"AWS_PROFILE=s"}, map[string]string{".aws/config": "[profile s]\nsso_start_url = " + url + "\n"}, "sso"},
+		{"the default profile's keys", nil, map[string]string{".aws/credentials": "[default]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "file"},
+		{"a session in the credentials file", nil, map[string]string{".aws/credentials": "[default]\naws_access_key_id = A\naws_secret_access_key = S\naws_session_token = T\n"}, "file-session"},
+		{"keys in the config file", []string{"AWS_PROFILE=k"}, map[string]string{".aws/config": "[profile k]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "file"},
+		{"credential_process", []string{"AWS_PROFILE=p"}, map[string]string{".aws/config": "[profile p]\ncredential_process = x\n"}, "process"},
+		{"nothing", nil, nil, "unknown"},
+		{"another config file", []string{"AWS_PROFILE=d", "AWS_CONFIG_FILE=$HOME/elsewhere"}, map[string]string{"elsewhere": "[profile d]\nrole_arn = r\nsource_profile = b\n"}, "assume-role"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			for rel, body := range tc.files {
+				p := filepath.Join(home, rel)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(t, p, body)
+			}
+			cmd := exec.Command("python3", "-I", k8sFile(t, "m2-eks", "creds_kind.py"))
+			cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")}
+			for _, e := range tc.env {
+				cmd.Env = append(cmd.Env, strings.ReplaceAll(e, "$HOME", home))
+			}
+			out, err := cmd.Output()
+			if err != nil || strings.TrimSpace(string(out)) != tc.want {
+				t.Errorf("creds_kind.py = %q, %v; want %q", out, err, tc.want)
+			}
+		})
+	}
+}
+
+// M2E_PREBUILT is for the kit's tests and dry runs: a paid run builds its
+// own tools, as an older envbox-seal or aerolvm passes the tries too.
+func TestM2EKSPrebuiltIsForTestsAndDryRuns(t *testing.T) {
+	root := m2eKit(t)
+	dir := m2ePrebuilt(t)
+	out, code, calls := m2eRun(t, root, nil, []string{"M2E_PREBUILT=" + dir}, "m2t-pre", "estimate", "all")
+	if code != 2 || !strings.Contains(out, "M2E_PREBUILT is for the kit's tests and dry runs; a paid run builds its own tools") || calls != "" {
+		t.Fatalf("a paid run took M2E_PREBUILT: exit %d, calls %q\n%s", code, calls, out)
+	}
+	if out, code, _ := m2eRun(t, root, nil, []string{"DRY_RUN=1", "M2E_PREBUILT=" + dir}, "m2t-pre2", "confidential"); code != 0 {
+		t.Fatalf("a dry run refused M2E_PREBUILT: exit %d\n%s", code, out)
+	}
+	if out, code, _ := m2eRun(t, root, nil, []string{"M2E_CREDS_RENEW=2"}, "m2t-pre3", "estimate", "all"); code != 2 || !strings.Contains(out, "M2E_CREDS_RENEW must be 0 or 1") {
+		t.Fatalf("M2E_CREDS_RENEW=2 was taken: exit %d\n%s", code, out)
 	}
 }

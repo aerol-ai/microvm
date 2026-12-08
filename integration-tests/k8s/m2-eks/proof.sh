@@ -708,12 +708,12 @@ conf_info() {
 # new boot ID with the first boot's marker; a fresh disk would send its own
 # new boot ID), and E's worker is drained: E moves by its disk to another
 # Nitro worker, is attested and released there, and PUTs again. The canary
-# file goes on every way out.
+# file goes on every way out: here after a return, and in check_exit
+# (m2-eks.sh) after an error, since the steps run with errexit on, called
+# plainly ("f || ..." would turn errexit off inside f).
 conf_proof() {
-  local rc=0
-  conf_proof_steps || rc=$?
+  conf_proof_steps
   rm -f "$sd/kms/canary"
-  return "$rc"
 }
 conf_proof_steps() {
   local role envk pub owner img dig canary put box aid eid out w m dst want key bucket
@@ -952,13 +952,32 @@ canary_put() {
   done
   echo ""
 }
+# audit_read <id>: the sandbox's whole audit log as one JSON object,
+# {"events": [...], "coverage": {...}}: every page of GET .../audit
+# (limit=1000, the most a page holds, then next_cursor), at most 20. A page
+# holds 100 by default, oldest first, so a later node's records (a moved
+# sandbox's) may not be on the first. The coverage is the first page's.
+audit_read() {
+  local cur="" body n=0 pages
+  pages="$(mktemp "$sd/.audit.XXXXXX")"
+  while (( n < 20 )); do
+    body="$(body_of "$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")")"
+    [[ -n "$body" ]] || body='{}'
+    printf '%s\n' "$body" >> "$pages"
+    cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null || true)"
+    n=$((n + 1))
+    [[ -n "$cur" ]] || break
+  done
+  jq -sc '{events: [.[].events[]?], coverage: (.[0].coverage // {})}' "$pages" 2>/dev/null || echo '{}'
+  rm -f "$pages"
+}
 # audited <item> <id> <n>: the sandbox's audit log (GET .../audit) has at
 # least n verified guest_attestation records and at least n tokens released
 # after an attestation (identity.token_issued, release=attested). More is
 # normal: the guest's token is refreshed, each time after an attestation.
 audited() {
   local body att rel
-  body="$(body_of "$(api GET "/v1/sandboxes/$2/audit")")"
+  body="$(audit_read "$2")"
   att="$(jq '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success")] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq '[.events[]? | select(.kind == "identity.token_issued" and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
   if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then
@@ -974,7 +993,7 @@ audited() {
 # earlier ones cannot be counted. The read's coverage goes to evidence.
 audited_on() {
   local body att rel cov
-  body="$(body_of "$(api GET "/v1/sandboxes/$2/audit")")"
+  body="$(audit_read "$2")"
   cov="$(jq -c '.coverage // {}' <<<"$body" 2>/dev/null || echo '{}')"
   echo "$cov" | ev "$sd/evidence/$1-coverage.json"
   att="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success" and .node_id == $n)] | length' <<<"$body" 2>/dev/null || echo 0)"

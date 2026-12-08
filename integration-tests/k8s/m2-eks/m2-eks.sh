@@ -78,8 +78,10 @@
 # dist-nitro-guest-image -D <dir>), M2E_N1_COLD (20), M2E_N1_WARM (20),
 # M2E_N1_BURST (10), M2E_N1_EXEC (20), M2E_SPA_CYCLES (40),
 # M2E_SPA_IDLE (20), M2E_CAP_TRIES (24), M2E_GW_PORT (21430), M2E_PRICE_<NAME>,
-# M2E_PREBUILT (the kit's tests: a folder with envbox-seal and aerolvm
-# for the local preflight to try instead of building them).
+# M2E_PREBUILT (the kit's tests and dry runs only: a folder with
+# envbox-seal and aerolvm for the local preflight to try instead of
+# building them), M2E_CREDS_RENEW (0|1: 1 says the AWS credentials renew
+# themselves, and the preflight does not judge their expiry).
 set -euo pipefail
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m2-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
 # ME: this file's folder (the checkout's m2-eks/, or .state/<name>/ for the
@@ -97,6 +99,10 @@ case "${DRY_RUN:-0}" in
   0|1) dry="${DRY_RUN:-0}" ;;
   *) bad "DRY_RUN must be 0 or 1, not \"$DRY_RUN\"" ;;
 esac
+# M2E_PREBUILT hands the local preflight tools it did not build: only for the
+# kit's tests and dry runs. A paid run builds its own, from the build commit
+# (an older envbox-seal or aerolvm would pass the preflight's tries too).
+[[ -z "${M2E_PREBUILT:-}" || "$dry" == 1 ]] || bad "M2E_PREBUILT is for the kit's tests and dry runs; a paid run builds its own tools"
 # cluster.sh's rule, and spb_kms_aws.py's (it names a bucket): no trailing -.
 [[ "$name" =~ ^[a-z][a-z0-9-]{1,29}[a-z0-9]$ ]] || bad "\"$name\" is not a run name (3-31 of a-z, 0-9 and -, a letter first)"
 
@@ -119,7 +125,7 @@ done
 for v in M2E_CEILING M2E_COST_LIMIT; do
   [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad "$v is a number"
 done
-for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT; do
+for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW; do
   case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
 done
 for t in "$system_type" "$kvm_type" "$nitro_type"; do
@@ -226,6 +232,9 @@ lib="$K8S/m1/m1-lib.sh"; proof="$HERE/proof.sh"
 sha="$(git -C "$REPO" rev-parse "${AEROL_BUILD_REF:-HEAD}^{commit}")"
 T1=v0.0.0-m2eks.1
 M1LIB_KIT="m2"
+# verify never builds the aerolvm CLI mid-run: the local preflight built it.
+# shellcheck disable=SC2034 # m1-lib.sh reads it
+M1LIB_PREBUILT_ONLY=1
 M1LIB_GW_PORT="${M2E_GW_PORT:-21430}"
 # shellcheck source=../m1/m1-lib.sh
 source "$lib"
@@ -1253,13 +1262,14 @@ stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit
 # AWS calls are stubbed there, so a dry run fails where a paid run would.
 # A tool that fails refuses the run (exit 2) before anything starts, and
 # says which and why. A tool is tried only when a planned step uses it.
-# Never for an invocation of only down, teardown, estimate or final:
-# cleanup must always run (#1667). M2E_PREBUILT=<dir> takes envbox-seal and
+# Never for an invocation of only cleanup or bookkeeping (down,
+# teardown, kms-down, a *-off, estimate, final): cleanup must always run
+# (#1667). M2E_PREBUILT=<dir> takes envbox-seal and
 # aerolvm from <dir> instead of building them, for the kit's own tests (a
 # build in each would cost minutes); they are tried all the same.
 local_preflight() {
   local s spend=0 failed=0
-  for s in "${steps[@]}"; do case "$s" in down|teardown|estimate|final) ;; *) spend=1 ;; esac; done
+  for s in "${steps[@]}"; do case "$s" in down|teardown|kms-down|*-off|estimate|final) ;; *) spend=1 ;; esac; done
   [[ "$spend" == 1 ]] || return 0
   mkdir -p "$sd/preflight"
   pf_try "local commands" pf_commands || failed=1
@@ -1269,7 +1279,7 @@ local_preflight() {
   if pf_planned conf-proof; then pf_try "envbox-seal (conf-proof's sealed env)" pf_envbox_seal || failed=1; fi
   if pf_planned conf-proof; then pf_try "a SigV4 PUT link (conf-proof's presign)" pf_presign || failed=1; fi
   if pf_planned kms-up conf-proof; then pf_try "AWS credentials that outlast the run" pf_credentials || failed=1; fi
-  [[ "$failed" == 0 ]] || bad "the local preflight failed (above): a tool a planned step uses does not work on this machine; nothing was started (down alone never runs it)"
+  [[ "$failed" == 0 ]] || bad "the local preflight failed (above): a tool a planned step uses does not work on this machine; nothing was started (cleanup steps alone never run it)"
 }
 # pf_planned <pattern>...: a planned step matches one of the patterns.
 pf_planned() {
@@ -1358,16 +1368,25 @@ pf_presign() {
   fi
   echo "a SigV4 link to the bucket's own host, made offline with throwaway keys"
 }
-# pf_credentials: the AWS credentials outlast the run: the planned minutes
+# pf_credentials: the AWS credentials last the run: the planned minutes
 # (cost.py) x 1.25, and 30 more. E's PUT link is signed with them and used
 # until after its move, and kms-down and down need them at the end; a
 # session that ends part way leaves the proof unproven and the cleanup to
-# the timer. Keys that do not expire pass, saying so. A dry run reads no
-# credentials. The credentials pass through a pipe and a shell variable
-# only; only their expiry is read.
+# the timer. Credentials the CLI renews by itself report only their current
+# expiry, so a short one is judged by the profile's kind (creds_kind.py,
+# which reads the AWS config and the SSO token cache, never a secret): an
+# SSO profile lasts until its session ends (the cached token's expiresAt),
+# or renews with its refresh token; an assume-role profile without MFA,
+# credential_process and web identity renew; static session credentials (a
+# session token in the environment or the credentials file, an assume-role
+# with MFA) cannot, and a short expiry refuses the run, as does a kind it
+# cannot tell. M2E_CREDS_RENEW=1 says they renew, and the expiry is not
+# judged. A dry run reads no credentials. The credentials pass through a
+# pipe and a shell variable only; only their expiry is read.
 pf_credentials() {
   [[ "$dry" == 1 ]] && { echo "dry-run: a real run reads the credentials' expiry (aws configure export-credentials)"; return 0; }
-  local mins need creds exp left
+  [[ "${M2E_CREDS_RENEW:-0}" != 1 ]] || { echo "M2E_CREDS_RENEW=1: the credentials renew themselves; their expiry is not judged"; return 0; }
+  local mins need creds exp left kind end
   "${COST[@]}" --phases "$phases" --ceiling "${M2E_CEILING:-12}" --ttl-hours "${M2E_TTL_HOURS:-0}" \
     ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --json "$sd/preflight/estimate.json" > /dev/null || true
   mins="$(jq -r '.minutes // empty' "$sd/preflight/estimate.json" 2>/dev/null || true)"
@@ -1378,14 +1397,36 @@ pf_credentials() {
   exp="$(jq -r '.Expiration // ""' <<<"$creds" 2>/dev/null || true)"
   creds=""
   if [[ -z "$exp" ]]; then echo "keys that do not expire: nothing to check (the run needs about $need minutes)"; return 0; fi
-  left="$(python3 -I -c 'import datetime, sys
-e = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
-print(int((e - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 60))' "$exp")" || { echo "an expiry not read: $exp"; return 1; }
-  if (( left < need )); then
-    echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more): start a longer session, then run again"
-    return 1
-  fi
-  echo "the AWS credentials last $left more minutes; the run needs about $need"
+  left="$(mins_until "$exp")" || { echo "an expiry not read: $exp"; return 1; }
+  if (( left >= need )); then echo "the AWS credentials last $left more minutes; the run needs about $need"; return 0; fi
+  read -r kind end < <(python3 -I "$HERE/creds_kind.py" 2>/dev/null || echo unknown)
+  case "$kind" in
+    sso)
+      if [[ -z "$end" ]]; then
+        echo "INFO: these credentials end in $left minutes, but they are an SSO profile's, which the CLI renews; its session's end was not found in the SSO cache, so it is taken to last (the run needs about $need)"
+        return 0
+      fi
+      left="$(mins_until "$end")" || { echo "the SSO session's end not read: $end"; return 1; }
+      if (( left < need )); then
+        echo "the SSO session ends in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more): sign in again (aws sso login), then run again"
+        return 1
+      fi
+      echo "INFO: SSO credentials, renewed by the CLI until the SSO session ends in $left minutes; the run needs about $need" ;;
+    sso-refresh|assume-role|process|web-identity)
+      echo "INFO: these credentials end in $left minutes, but the CLI renews them ($kind); the run needs about $need" ;;
+    *)
+      echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more); they cannot renew themselves ($kind): start a longer session, then run again (if they do renew, set M2E_CREDS_RENEW=1)"
+      return 1 ;;
+  esac
+}
+# mins_until <ISO 8601 time>: whole minutes from now until then.
+mins_until() {
+  python3 -I -c 'import datetime, sys
+t = sys.argv[1].strip().replace("Z", "+00:00").replace("UTC", "+00:00")
+e = datetime.datetime.fromisoformat(t)
+if e.tzinfo is None:
+    e = e.replace(tzinfo=datetime.timezone.utc)
+print(int((e - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 60))' "$1"
 }
 
 # --- running steps -------------------------------------------------------------------
@@ -1468,6 +1509,8 @@ run_check() {
 check_exit() {
   local rc=$?
   trap : INT TERM
+  # conf_proof's canary, however the check ended (errexit included).
+  rm -f "$sd/kms/canary"
   if [[ ! -f "$sd/.teardown-next" ]]; then
     lift_cordons || true
     continue_agent || true
@@ -1515,6 +1558,14 @@ if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
 fi
 # The guest files are the commit's, before anything is paid for.
 [[ "$needs_guest" == 1 || " ${steps[*]} " == *" kms-up "* ]] && guest_check
+# A run past the ceiling refuses before the preflight builds anything: the
+# estimate costs nothing, the builds take minutes. up runs it again and
+# prints it.
+if pf_planned up; then
+  est_rc=0
+  step_estimate > /dev/null || est_rc=$?
+  if [[ "$est_rc" != 0 ]]; then cat "$sd/estimate.txt"; exit "$est_rc"; fi
+fi
 local_preflight
 [[ "$dry" != 1 ]] || plan
 torn=0

@@ -114,7 +114,7 @@ func m2eRun(t *testing.T, root string, tools map[string]string, env []string, ar
 	// The local preflight's seam (m2ePreflightEnv), before env: a test's own
 	// settings win.
 	cmd.Env = append(m2eEnviron(), append(append([]string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "CALLS=" + calls},
-		m2ePreflightEnv(t)...), env...)...)
+		m2ePreflightEnv(t, env)...), env...)...)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	code := 0
@@ -1351,7 +1351,7 @@ api() {
     # Before the move, w1's records: three of each. After it, the drained
     # worker (w1) is gone, so its records are coverage.missing and only
     # the target's come back.
-    *"/audit") echo 200
+    *"/audit"*) echo 200
       if [[ ! -e "$sd/moved" ]]; then echo "{\"events\":[$a,$a,$a,$r,$r,$r],\"coverage\":{\"answered\":[\"w1\",\"w2\"],\"missing\":[],\"partial\":false}}"
       else echo "{\"events\":[{\"kind\":\"guest_attestation\",\"reason\":\"verified\",\"result\":\"success\",\"node_id\":\"$n\"},{\"kind\":\"identity.token_issued\",\"reason\":\"release=attested profile=sealed\",\"result\":\"success\",\"node_id\":\"$n\"}],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true}}"; fi ;;
     *) echo 200; echo '{}' ;;
