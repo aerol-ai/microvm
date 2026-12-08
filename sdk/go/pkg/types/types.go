@@ -421,10 +421,15 @@ type AuditEvent struct {
 	Dropped int64 `json:"dropped,omitempty"`
 }
 
-// AuditCoverage reports which nodes answered an audit read.
+// AuditCoverage reports which nodes answered an audit read. Partial is
+// true when the page may lack records: Missing nodes did not answer this
+// time (ask again), and Removed nodes left the cluster for good, so their
+// records are only in the audit export (Hint says how to search it).
 type AuditCoverage struct {
 	Answered []string `json:"answered"`
 	Missing  []string `json:"missing"`
+	Removed  []string `json:"removed,omitempty"`
+	Hint     string   `json:"hint,omitempty"`
 	Partial  bool     `json:"partial"`
 }
 

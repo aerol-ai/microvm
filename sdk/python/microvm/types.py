@@ -931,10 +931,19 @@ class AuditEvent(TypedDict, total=False):
     dropped: int
 
 
-class AuditCoverage(TypedDict):
+class _AuditCoverageRequired(TypedDict):
     answered: List[str]
     missing: List[str]
     partial: bool
+
+
+class AuditCoverage(_AuditCoverageRequired, total=False):
+    # ``partial`` is true when the page may lack records. ``missing`` nodes
+    # did not answer this time: ask again. ``removed`` nodes left the cluster
+    # for good, so their records are only in the audit export, and ``hint``
+    # says how to search it.
+    removed: List[str]
+    hint: str
 
 
 class AuditPage(TypedDict, total=False):

@@ -1113,8 +1113,35 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(page["events"][0]["reason"], "host_not_allowed")
         self.assertEqual(page["events"][0]["eventID"], "ae-1")
         self.assertEqual(page["events"][1]["dropped"], 3)
-        self.assertEqual(page["coverage"], {"answered": ["node-a"], "missing": [], "partial": False})
+        self.assertEqual(page["coverage"], {"answered": ["node-a"], "missing": [], "removed": [], "partial": False})
         self.assertEqual(page["nextCursor"], "c2")
+
+    def test_audit_page_keeps_removed_nodes_apart_with_the_hint(self):
+        from microvm.client import _from_api_audit_page
+
+        page = _from_api_audit_page(
+            {
+                "events": None,
+                "coverage": {
+                    "answered": ["node-new"],
+                    "missing": ["node-down"],
+                    "removed": ["node-old"],
+                    "hint": "their records for this sandbox are only in the audit export",
+                    "partial": True,
+                },
+            }
+        )
+        self.assertEqual(
+            page["coverage"],
+            {
+                "answered": ["node-new"],
+                "missing": ["node-down"],
+                "removed": ["node-old"],
+                "hint": "their records for this sandbox are only in the audit export",
+                "partial": True,
+            },
+        )
+        self.assertEqual(page["events"], [])
 
     def test_sandbox_audit_without_options(self):
         client = RecordingMicroVM()

@@ -2102,7 +2102,7 @@ test("internal client getAudit sends filters and maps the page", async () => {
   assert.equal(url.searchParams.get("incarnation_id"), "inc-1");
   assert.equal(page.events[0].reason, "host_not_allowed");
   assert.equal(page.events[0].eventID, "ae-1");
-  assert.deepEqual(page.coverage, { answered: ["node-a"], missing: [], partial: false });
+  assert.deepEqual(page.coverage, { answered: ["node-a"], missing: [], removed: [], partial: false });
   assert.equal(page.nextCursor, "c2");
 });
 
@@ -2118,7 +2118,33 @@ test("internal client getAudit without options sends no query and tolerates null
   });
   const page = await client.getAudit("sb-x");
   assert.ok(seenURL.endsWith("/v1/sandboxes/sb-x/audit"));
-  assert.deepEqual(page, { events: [], coverage: { answered: [], missing: [], partial: false } });
+  assert.deepEqual(page, { events: [], coverage: { answered: [], missing: [], removed: [], partial: false } });
+});
+
+test("internal client getAudit keeps removed nodes apart from missing ones, with the hint", async () => {
+  const client = new APIClient({
+    baseURL: "https://api.example.com",
+    patToken: "pat-token",
+    fetch: async () =>
+      jsonResponse({
+        events: [],
+        coverage: {
+          answered: ["node-new"],
+          missing: ["node-down"],
+          removed: ["node-old"],
+          hint: "their records for this sandbox are only in the audit export",
+          partial: true,
+        },
+      }),
+  });
+  const page = await client.getAudit("sb-moved");
+  assert.deepEqual(page.coverage, {
+    answered: ["node-new"],
+    missing: ["node-down"],
+    removed: ["node-old"],
+    hint: "their records for this sandbox are only in the audit export",
+    partial: true,
+  });
 });
 
 test("sandbox.audit reads its own sandbox's log", async () => {

@@ -740,7 +740,13 @@ interface ApiAuditEvent {
 
 interface ApiAuditPage {
   events: ApiAuditEvent[] | null;
-  coverage?: { answered?: string[] | null; missing?: string[] | null; partial?: boolean };
+  coverage?: {
+    answered?: string[] | null;
+    missing?: string[] | null;
+    removed?: string[] | null;
+    hint?: string;
+    partial?: boolean;
+  };
   next_cursor?: string;
 }
 
@@ -3642,9 +3648,11 @@ function fromApiAuditPage(page: ApiAuditPage): AuditPage {
     coverage: {
       answered: page.coverage?.answered ?? [],
       missing: page.coverage?.missing ?? [],
+      removed: page.coverage?.removed ?? [],
       partial: page.coverage?.partial ?? false,
     },
   };
+  if (page.coverage?.hint) out.coverage.hint = page.coverage.hint;
   if (page.next_cursor) out.nextCursor = page.next_cursor;
   return out;
 }
