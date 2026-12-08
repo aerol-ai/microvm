@@ -71,6 +71,11 @@ type DecommissionStatus struct {
 	// NodeDeleted is set once the node left the AerolVM cluster.
 	// +optional
 	NodeDeleted bool `json:"nodeDeleted,omitempty"`
+	// AuditExportWaitUntil is set once the moves are done: until then the
+	// operator waits for the worker's audit export to ship what its disk
+	// still holds alone, before the node leaves and its pod goes.
+	// +optional
+	AuditExportWaitUntil metav1.Time `json:"auditExportWaitUntil,omitempty"`
 }
 
 // AerolNodeStatus is what the operator saw last. Counters are written at

@@ -2575,6 +2575,9 @@ func (s *Service) CloseSecretAuditSink() {
 	if f := s.secretAuditFile; f != nil {
 		f.Close()
 	}
+	// After the writer, which has flushed its queue and spill: nothing can
+	// append behind this last bounded export.
+	s.drainSecretAuditExportAtShutdown()
 	// After the writer: its final drain may still hand batches to the index.
 	s.secretAuditIndex.Close()
 	s.secretAuditBootVerify.Wait()

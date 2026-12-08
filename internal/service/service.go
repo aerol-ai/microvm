@@ -232,6 +232,9 @@ type Service struct {
 	secretAuditWitnessOnce sync.Once
 	secretAuditWitnessStop chan struct{}
 	secretAuditWitnessDone sync.WaitGroup
+	// secretAuditWitnessCancel cancels the witness loop's pass in flight
+	// when the loop stops.
+	secretAuditWitnessCancel context.CancelFunc
 	// witnessBootPending is armed by SetWitness and cleared only when
 	// ValidateSecretAuditWitness passes; until then nothing ships to the
 	// external witness. witnessValidated is closed at that moment so the
@@ -279,6 +282,14 @@ type Service struct {
 	secretAuditExportOnce sync.Once
 	secretAuditExportStop chan struct{}
 	secretAuditExportDone sync.WaitGroup
+	// secretAuditExportCancel cancels the export loop's pass in flight when
+	// the loop stops.
+	secretAuditExportCancel context.CancelFunc
+	// secretAuditFinalDrainOnce: CloseSecretAuditSink runs twice on a
+	// graceful stop (the explicit call and the deferred one); the bounded
+	// shutdown export runs at the first.
+	secretAuditFinalDrainOnce sync.Once
+
 	secretRefanoutMu      sync.Mutex
 	secretRefanoutRunning bool
 	// secretHolderCursor resumes the holder-refresh page. One tick captures at
