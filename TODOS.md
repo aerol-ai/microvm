@@ -1107,6 +1107,49 @@ the skip.
 
 ---
 
+## Publish the next identity key before it signs (cloud identity, cluster)
+
+- **What:** every change of the cloud identity signing key makes a key
+  that signs at once: a rotation (`POST /v1/identity/keys/rotate`,
+  `Service.RotateIdentityKey`), the switch to server signing at cluster
+  version 22 (`Service.UpkeepServerIdentityKeys`), and a lost server
+  seed. All three go through `cloudidentity.KeySet.Rotate`. The issuer
+  documents are served with `max-age=300` (`pkg/api/cloud_identity.go`),
+  and every node but the one that rotated serves the JWKS from the key
+  set it read last, re-read every 30 s (`identitySignerTTL` in
+  `internal/service/identity.go`). So a cloud or proxy can hold a JWKS
+  without the new key for up to about 330 s (30 s + 300 s) after the
+  change. A copy of the documents the operator hosts (S3, a CDN) lacks
+  it until someone copies it again. Tokens the new key signs in that gap
+  fail at the cloud (AWS STS: HTTP 400), and a confidential KMS guest
+  cannot boot.
+- **Why it waits:** for a live issuer the gap is about six minutes at
+  most.
+  The docs (`sandbox-cloud-identity.mdx`, "If you host the issuer
+  documents yourself") list every event that changes the key and tell
+  self-hosters to copy the JWKS after each one and on a schedule.
+- **Fix sketch:** add the next key to the set as published but not yet
+  signing, and let it take over only after a lead time: at least the
+  re-read plus the cache (about 330 s), or longer to give scheduled
+  copies time. The JWKS lists it from the start, so caches and copies
+  have it before any token names it. A rotation then makes the pending
+  key active and adds the next pending one.
+- **Caveat:** in a cluster the key set lives in the Raft FSM
+  (`opPutIdentityKeys`, `internal/cluster/fsm_identity.go`), and its apply
+  runs `KeySet.Validate`, which wants exactly one active key, where
+  active means `RetiredUnixNano == 0`. An older member would read a
+  pending key as a second active key and refuse the write, or sign with
+  it. So the new state needs an FSM change behind a new cluster version
+  gate, like `serverSigningFSMOpsVersion`, and the leader must not write a
+  pending key until every member runs a build that knows it.
+- **Where to start:** `internal/cloudidentity/keys.go` (`KeyRecord`,
+  `KeySet.Rotate`, `Validate`, `Published`), `internal/service/identity.go`
+  (`RotateIdentityKey`), `internal/service/identity_server_signing.go`
+  (`UpkeepServerIdentityKeys`), `internal/cluster/fsm_identity.go`.
+- **Effort:** human M / CC M. **Priority:** P3.
+
+---
+
 ## Done
 
 ## The CLI and MCP could not make a sandbox with a sealed env on the nodes that open one (confidential, CLI, MCP)
