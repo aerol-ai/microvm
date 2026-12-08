@@ -334,7 +334,7 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 	for _, rt := range o.probeRuntimes {
 		got, err := env.probe(ctx, o.probeImage, rt, command)
 		if err != nil {
-			if strings.Contains(err.Error(), `policy rule "runtimes"`) {
+			if k8sProbeMoot(rt, err) != "" {
 				continue
 			}
 			return notProven("the probe sandbox did not run: " + err.Error())
@@ -343,7 +343,7 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 		break
 	}
 	if !ran {
-		return notProven("no probe sandbox could be made: set --probe-runtimes to a runtime this install allows")
+		return notProven(k8sNothingProbed)
 	}
 	after, err := k8sSandboxPodsByWorker(ctx, env, pm.sandboxNS, selectors, counted)
 	if err != nil {

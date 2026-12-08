@@ -705,6 +705,26 @@ mode only; the
 Gateway rules run when the chart made Gateway API routes
 (`cluster.gateways.gatewayRef`); the probe runs once per runtime.
 
+The probe skips a runtime, and never passes it, in two cases: the create
+policy does not allow it, or its pool runs only sealed confidential
+sandboxes. The host cannot run a command in a sealed sandbox, so no probe
+can run there. verify finds a sealed pool in the workers' settings, by
+sandboxd's own rules (the Nitro backend in confidential mode, with the
+sealed profile named, or by default with the customer's KMS key), and then
+makes no probe sandbox. It skips there only when every worker that offers
+the runtime is sealed. A setting the pod spec does not show (set from a
+Secret or a ConfigMap, through `valueFrom` or `envFrom`) is not guessed:
+verify makes the probe sandbox, and the API's answer decides instead. That
+is the create's error code (`confidential_refused`) with the fixed phrase
+a node gives for a missing AWS role, while every confidential node runs
+the sealed profile (`GET /v1/confidential`), or the sandbox's own profile.
+Any other refusal fails the rule. So does a probe that lands on a sealed
+node while the workers' settings show another pool a probe can run in:
+that pool's walls went untested. When it lands on a sealed node and some
+pools' settings are hidden, the skip names those pools, as one may be a
+plain pool left untested. The other runtimes are still probed. If no
+runtime was probed, the rule fails.
+
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the
 ones the workers will offer, worked out from their own settings by the same

@@ -91,6 +91,25 @@ const (
 // KnownProfile reports whether p is a profile the agent keeps.
 func KnownProfile(p string) bool { return p == ProfileOpen || p == ProfileSealed }
 
+// The node settings that pick the profile its confidential guests run, by
+// the names sandboxd reads them.
+const (
+	EnvKMSKeyARN    = "SB_CONFIDENTIAL_KMS_KEY_ARN"
+	EnvNitroProfile = "SB_FIRECRACKER_NITRO_PROFILE"
+)
+
+// DefaultNodeProfile is the profile a node's confidential guests run when
+// its SB_FIRECRACKER_NITRO_PROFILE names none: sealed on a node with the
+// customer's KMS key (kmsKeyARN), open on any other. sandboxd's config
+// and `aerolvm k8s verify`, which reads a worker pod's settings, both ask
+// it, so verify's view of a worker cannot drift from the worker's own.
+func DefaultNodeProfile(kmsKeyARN string) string {
+	if strings.TrimSpace(kmsKeyARN) != "" {
+		return ProfileSealed
+	}
+	return ProfileOpen
+}
+
 // OpensSealedEnv reports whether a node's confidential guests open a
 // create's sealed env: they get their disk key from the customer's KMS key
 // (kmsKeyARN), the node has the customer's env key (envKeyARN), and they

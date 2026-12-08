@@ -56,6 +56,16 @@ func TestOpensSealedEnv(t *testing.T) {
 	}
 }
 
+// Without a profile setting, a node with the KMS key runs sealed guests,
+// and any other open ones.
+func TestDefaultNodeProfile(t *testing.T) {
+	for kms, want := range map[string]string{testKey: ProfileSealed, "": ProfileOpen, "  ": ProfileOpen} {
+		if got := DefaultNodeProfile(kms); got != want {
+			t.Errorf("DefaultNodeProfile(%q) = %q, want %q", kms, got, want)
+		}
+	}
+}
+
 func TestKMS(t *testing.T) {
 	k, err := NewKMS(testRole, testKey, testIss)
 	if err != nil {
