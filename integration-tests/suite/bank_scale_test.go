@@ -360,10 +360,18 @@ type bankNodeVitals struct {
 	MemAvail int64 `json:"mem_avail_kb"`
 }
 
+// bankSampleVitals reads sandboxd.service's main process (its MainPID), as
+// harness.ParseSoakNode does. pidof can list the egress gateway, a WASM
+// worker or the V8 jail shim first: they run the same binary. With no main
+// process (stopped, or between restarts) the sample is an error, never a
+// read of /proc/0: the baseline then stops the soak, and a sample during it
+// is skipped instead of counting as zero memory.
 func bankSampleVitals(t *testing.T, node harness.IntegrationNode) (bankNodeVitals, error) {
 	t.Helper()
 	target, _ := harness.SSHTarget(node)
-	out, err := harness.SSHRun(t, target, `sudo sh -c 'p=$(pidof sandboxd | cut -d" " -f1)
+	out, err := harness.SSHRun(t, target, `sudo sh -c 'p=$(systemctl show -p MainPID --value sandboxd)
+echo pid=${p:-0}
+case "$p" in ""|0|*[!0-9]*) exit 0 ;; esac
 echo rss=$(awk "/VmRSS/ {print \$2}" /proc/$p/status)
 echo fds=$(ls /proc/$p/fd | wc -l)
 echo threads=$(awk "/Threads/ {print \$2}" /proc/$p/status)
@@ -375,6 +383,7 @@ echo avail=$(awk "/MemAvailable/ {print \$2}" /proc/meminfo)'`)
 		return bankNodeVitals{}, fmt.Errorf("%v: %s", err, out)
 	}
 	var v bankNodeVitals
+	var pid int64
 	for _, l := range strings.Split(out, "\n") {
 		k, val, ok := strings.Cut(strings.TrimSpace(l), "=")
 		if !ok {
@@ -382,6 +391,8 @@ echo avail=$(awk "/MemAvailable/ {print \$2}" /proc/meminfo)'`)
 		}
 		n, _ := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
 		switch k {
+		case "pid":
+			pid = n
 		case "rss":
 			v.RSSKB = n
 		case "fds":
@@ -397,6 +408,9 @@ echo avail=$(awk "/MemAvailable/ {print \$2}" /proc/meminfo)'`)
 		case "avail":
 			v.MemAvail = n
 		}
+	}
+	if pid <= 0 {
+		return bankNodeVitals{}, fmt.Errorf("sandboxd.service has no main process to sample: %s", strings.TrimSpace(out))
 	}
 	return v, nil
 }
