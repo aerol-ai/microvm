@@ -38,7 +38,7 @@ func TestClientAndSandboxWrappers(t *testing.T) {
 				http.Error(w, "bad query "+r.URL.RawQuery, http.StatusBadRequest)
 				return
 			}
-			_, _ = w.Write([]byte(`{"events":[{"time":"2026-10-06T10:00:00Z","kind":"egress","result":"failure","reason":"host_not_allowed","destination":"evil.example:443","event_id":"ae-1"}],"coverage":{"answered":["n1"],"missing":[],"partial":false},"next_cursor":"c2"}`))
+			_, _ = w.Write([]byte(`{"events":[{"time":"2026-10-06T10:00:00Z","kind":"egress","result":"failure","reason":"host_not_allowed","destination":"evil.example:443","event_id":"ae-1"}],"coverage":{"answered":["n1"],"missing":[],"removed":["n0"],"hint":"only in the audit export","partial":true},"next_cursor":"c2"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sb1/network/usage":
 			_ = json.NewEncoder(w).Encode(models.NetworkUsage{SandboxID: "sb1", BytesIn: 10, BytesOut: 20})
 		case r.Method == http.MethodPut && r.URL.Path == "/v1/sandboxes/sb1/network/policy":
@@ -216,7 +216,8 @@ func TestClientAndSandboxWrappers(t *testing.T) {
 	}
 	page, err := sb.Audit(ctx, sdktypes.AuditOptions{Kind: "egress", Limit: 50, Cursor: "c1", IncarnationID: "inc-1", Caller: "system:*"})
 	if err != nil || len(page.Events) != 1 || page.Events[0].Reason != "host_not_allowed" || page.Events[0].EventID != "ae-1" ||
-		page.NextCursor != "c2" || page.Coverage.Answered[0] != "n1" {
+		page.NextCursor != "c2" || page.Coverage.Answered[0] != "n1" ||
+		len(page.Coverage.Removed) != 1 || page.Coverage.Removed[0] != "n0" || page.Coverage.Hint != "only in the audit export" || !page.Coverage.Partial {
 		t.Fatalf("Sandbox.Audit() = %+v, %v", page, err)
 	}
 	if _, err := sb.SetNetworkLimits(ctx, sdktypes.SetNetworkLimitsOptions{NetworkBytesInLimit: &limit}); err != nil {
