@@ -261,9 +261,21 @@ We timed creates in both modes on EKS, on 24 November 2026. The cluster had thre
 | Cold, no warm pool | 152.0 ms | 143.3 ms | -8.7 ms | +3 ms |
 | Warm, from the container warm pool | 16.7 ms | 18.0 ms | **+1.3 ms** | +1 ms |
 
-- **Cold creates** show no cost. The gap is smaller than the run's own noise.
-- **Warm creates** came in 0.3 ms over our budget. A waiting warm sandbox has no network until a create claims it. In split, the claim makes two trips through the helper. One goes through the containerd gate, to label the container with its new sandbox. The other puts the sandbox's network rules in place. A change merged after this run makes both trips at the same time. On test machines it closed part of the gap in one run and none in another. A new EKS run will settle it.
+- **Cold creates** showed no cost in this run. The gap was smaller than the run's own noise. Later runs did find a cost (below).
+- **Warm creates** came in 0.3 ms over our budget in this run. A waiting warm sandbox has no network until a create claims it. In split, the claim makes two trips through the helper. One goes through the containerd gate, to label the container with its new sandbox. The other puts the sandbox's network rules in place. A change merged after this run makes both trips at the same time.
 - **WebAssembly and V8 isolates** were timed on one VM (`m7i.xlarge`, Ubuntu 24.04). Each pair of runs timed single and split back to back. Split added a median of 0.05 ms to a warm WebAssembly create and 0.15 ms to a busy mix. A warm V8 isolate was 0.10 ms faster. All three are inside a +1 ms budget.
+
+We ran the same test on EKS again on 26 November, after that change:
+
+| Create | `single` p50 | `split` p50 | Gap | Our budget |
+|---|---|---|---|---|
+| Warm, from the container warm pool | 18.4 ms | 15.2 ms | -3.2 ms | +1 ms |
+| Cold, no warm pool | 139.0 ms | 164.3 ms | **+25.3 ms** | +3 ms |
+
+- **Warm creates are now inside the budget.** All 150 warm creates in each mode came from the pool, and split was 3.2 ms faster than single.
+- **Cold creates are the open part.** In this run each test sandbox had only 0.1 CPU. Some boots ran out of CPU and waited about 100 ms for more, and they waited more often on one of the two machines, whatever its mode. Creates that did not wait took about the same time in both modes: 97.5 ms in split, 98.5 ms in single.
+- **A third run, in early December,** gave each test sandbox 1 CPU. Split cold creates were still about 9 ms slower than single, and the budget is 3 ms.
+- **What we changed, and what is left.** In split, every call from `sandboxd` to containerd goes through the helper, and a cold create made 25 of them. A change since then cuts that to 11. A new EKS run must still confirm that cold creates are inside the budget.
 
 ### Other differences
 
