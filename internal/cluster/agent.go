@@ -1957,13 +1957,13 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 		if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(message, ErrTeamQuotaExceeded.Error()) {
 			// A team at its quota is a verdict, not backpressure: the create
 			// path answers it as team_quota_exceeded.
-			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, message)
+			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, afterSentinel(message, ErrTeamQuotaExceeded))
 		}
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrPlacementUnsatisfiable.Error()) {
 			// The leader refused a reservation outside the sandbox's
 			// placement rule (admitReservationCommands): a 409 the create
 			// path answers as placement_unsatisfiable, not a reserve failure.
-			return fmt.Errorf("%w: %s", ErrPlacementUnsatisfiable, message)
+			return fmt.Errorf("%w: %s", ErrPlacementUnsatisfiable, afterSentinel(message, ErrPlacementUnsatisfiable))
 		}
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrMemberStillAlive.Error()) {
 			return ErrMemberStillAlive

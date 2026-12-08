@@ -3,7 +3,9 @@
 # (m4/m4-eks.sh) sources it too, with M1LIB_KIT=m4 (its log and result
 # files, its script's name in the keeper check) and M1LIB_GW_PORT set, and
 # so does the M2-on-EKS kit (m2-eks/m2-eks.sh, M1LIB_KIT=m2), which also
-# sets M1LIB_PROBE_RUNTIMES: verify's probe runtimes (gvisor by default).
+# sets M1LIB_PROBE_RUNTIMES: verify's probe runtimes (gvisor by default),
+# and M1LIB_PREBUILT_ONLY=1: verify then never builds the aerolvm CLI (its
+# preflight did); the M1 and M4 kits leave it unset, and verify builds it.
 # ready_instance_ids and record_ids, at the end, are the M4 and M2 kits'.
 # shellcheck shell=bash
 #
@@ -600,7 +602,15 @@ node_sh() {
 verify() {
   local out="$sd/evidence/verify-$1.txt" rc=0
   [[ "$dry" == 1 ]] && { echo "dry-run: aerolvm k8s verify ($1), --skip-signatures (dev images), --probe-runtimes ${M1LIB_PROBE_RUNTIMES:-gvisor}" >&2; return 0; }
-  [[ -x "$sd/aerolvm" ]] || (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm)
+  if [[ ! -x "$sd/aerolvm" ]]; then
+    # M1LIB_PREBUILT_ONLY=1 (the M2-on-EKS kit): its local preflight built
+    # the CLI before anything was paid for, and nothing builds mid-run.
+    if [[ "${M1LIB_PREBUILT_ONLY:-0}" == 1 ]]; then
+      result FAIL "verify-$1" "no aerolvm CLI in the run's folder: the preflight builds it before anything is paid for"
+      return 0
+    fi
+    (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm)
+  fi
   gw_up || true
   KUBECONFIG="$sd/kubeconfig" SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" k8s verify \
     --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \

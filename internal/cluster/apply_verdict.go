@@ -103,6 +103,18 @@ func ApplyErrorRetryAfterSeconds(err error) int {
 	}
 }
 
+// afterSentinel is the leader's refusal text after the sentinel's own words,
+// so the error rebuilt on this side of a hop names the sentinel once: the
+// API sends a team quota or placement refusal whole, and the leader's text
+// ("cluster: fsm apply: team_quota_exceeded: team ...") already names it.
+// A text without the sentinel comes back whole.
+func afterSentinel(message string, sentinel error) string {
+	if _, after, ok := strings.Cut(message, sentinel.Error()+": "); ok {
+		return after
+	}
+	return message
+}
+
 // forwardApplyStatus inverts ApplyErrorStatus on the client side, restoring
 // the sentinel so errors.Is works on the far side of the hop.
 func forwardApplyStatus(status int, message string) error {
@@ -111,7 +123,7 @@ func forwardApplyStatus(status int, message string) error {
 		return nil
 	case http.StatusTooManyRequests:
 		if strings.Contains(message, ErrTeamQuotaExceeded.Error()) {
-			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, message)
+			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, afterSentinel(message, ErrTeamQuotaExceeded))
 		}
 		return fmt.Errorf("%w: %s", ErrCreateBackpressure, message)
 	case http.StatusConflict:
@@ -128,7 +140,7 @@ func forwardApplyStatus(status int, message string) error {
 		case strings.Contains(message, ErrIncarnationConflict.Error()):
 			return fmt.Errorf("%w: %s", ErrIncarnationConflict, message)
 		case strings.Contains(message, ErrPlacementUnsatisfiable.Error()):
-			return fmt.Errorf("%w: %s", ErrPlacementUnsatisfiable, message)
+			return fmt.Errorf("%w: %s", ErrPlacementUnsatisfiable, afterSentinel(message, ErrPlacementUnsatisfiable))
 		case strings.Contains(message, ErrPlacementDeleted.Error()):
 			return fmt.Errorf("%w: %s", ErrPlacementDeleted, message)
 		case strings.Contains(message, ErrSpecVersionConflict.Error()):

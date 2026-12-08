@@ -262,19 +262,27 @@ c_egress() {
 # could not stop the VM if the node lost the cluster, and a recreated copy
 # could run beside it. Run m2e-1207b's nitro-failover, nitro-drain-recreate
 # and nitro-lease all failed on that 400. A 400 with that reason passes, as
-# nitro-no-snapshot does; a VM made (2xx) or any other answer fails.
+# nitro-no-snapshot does; a VM made (2xx) or any other answer fails. The
+# API's error writer cuts a message to its first 200 bytes
+# (pkg/api/apihttp/classify.go truncate), and the reason in parentheses
+# ("a Nitro VM's CPUs are not in any cgroup of this node") comes after
+# that: run m2e-1208a's right answer failed on it. So the check matches
+# the two phrases inside the cut that name this refusal, on the whole
+# message the API returns; only what the line shows is cut by the kit
+# (TestM2EKSKitPhrasesAreTheProducts builds the message from the product's
+# own source and cuts it as the API does).
 c_recreate_refused() {
   local p="$1" rt="$2" out code msg sid
   out="$(api POST /v1/sandboxes "$(vm "$rt" '"failover":{"policy":"recreate"}')")"
   code="$(code_of "$out")"
   sid="$(body_of "$out" | jq -r '.id // ""' 2>/dev/null || true)"; made "$sid"
-  msg="$(body_of "$out" | jq -r '.error // .message // empty' 2>/dev/null | masked | head -c 400)"
-  if [[ "$dry" == 1 ]] || [[ "$code" == 400 && "$msg" == *"failover.policy=recreate is not available for runtime \"$rt\""* &&
-    "$msg" == *"a Nitro VM's CPUs are not in any cgroup of this node"* ]]; then
-    result PASS "$p-recreate-refused" "a failover.policy=recreate create refused with $code: $msg"
+  msg="$(body_of "$out" | jq -r '.error // .message // empty' 2>/dev/null || true)"
+  if [[ "$dry" == 1 ]] || [[ "$code" == 400 && "$msg" == *"failover.policy=recreate is not available for runtime \"$rt\" on this node"* &&
+    "$msg" == *"its runtime supervisor could not stop such a sandbox alone"* ]]; then
+    result PASS "$p-recreate-refused" "a failover.policy=recreate create refused with $code: $(masked <<<"$msg" | head -c 400)"
   elif [[ "$code" =~ ^2 ]]; then
     result FAIL "$p-recreate-refused" "a failover.policy=recreate VM was made (${sid:-no id}, $code) on a node whose runtime supervisor cannot stop it alone"
-  else result FAIL "$p-recreate-refused" "want 400 saying a Nitro VM's CPUs are not in any cgroup of this node, got $code: ${msg:-$(body_of "$out" | masked | head -c 200)}"; fi
+  else result FAIL "$p-recreate-refused" "want 400 saying recreate is not available for runtime \"$rt\" on this node, as its runtime supervisor could not stop such a sandbox alone; got $code: $(if [[ -n "$msg" ]]; then masked <<<"$msg"; else body_of "$out" | masked; fi | head -c 400)"; fi
   drop_made
 }
 
@@ -615,9 +623,13 @@ refused() {
   local item="$1" codes="$2" want="${6:-}" out code msg
   out="$(api "$3" "$4" "${5:-}")"
   code="$(code_of "$out")"
-  msg="$(body_of "$out" | jq -r '.error // .message // .code // empty' 2>/dev/null | masked | head -c 200)"
+  # The whole message is matched; only what the line shows is cut. A cut
+  # first hid the product's reason past it (run m2e-1208a's
+  # nitro-recreate-refused). The phrases are the product's own words
+  # (TestM2EKSKitPhrasesAreTheProducts).
+  msg="$(body_of "$out" | jq -r '.error // .message // .code // empty' 2>/dev/null || true)"
   if [[ "$dry" == 1 ]] || { [[ " $codes " == *" $code "* ]] && [[ -n "$msg" ]] && [[ -z "$want" || "$msg" == *"$want"* ]]; }; then
-    result PASS "$item" "refused with $code: $msg"
+    result PASS "$item" "refused with $code: $(masked <<<"$msg" | head -c 200)"
   else result FAIL "$item" "want one of $codes with an error${want:+ saying \"$want\"}, got $code: $(body_of "$out" | masked | head -c 200)"; fi
 }
 
@@ -628,9 +640,9 @@ refused() {
 f_nitro_refusals() {
   local s w ids=() sid got code out p2
   s="$(create "$(vm firecracker-nitro)")"; made "$s"
-  refused nitro-no-snapshot "400 409 422 501" POST "/v1/sandboxes/$s/snapshot" '{"name":"m2e-nitro-snap"}'
-  refused nitro-min-memory "400 422" POST /v1/sandboxes "{\"runtime\":\"firecracker-nitro\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":128}"
-  refused nitro-odd-memory "400 422" POST /v1/sandboxes "{\"runtime\":\"firecracker-nitro\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":513}"
+  refused nitro-no-snapshot "400 409 422 501" POST "/v1/sandboxes/$s/snapshot" '{"name":"m2e-nitro-snap"}' "runtime not yet implemented on this build"
+  refused nitro-min-memory "400 422" POST /v1/sandboxes "{\"runtime\":\"firecracker-nitro\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":128}" "needs memory_mb to be an even number, at least"
+  refused nitro-odd-memory "400 422" POST /v1/sandboxes "{\"runtime\":\"firecracker-nitro\",\"image\":\"$VM_IMAGE\",\"cpu\":1,\"memory_mb\":513}" "needs memory_mb to be an even number, at least"
   drop_made
   # The cap: one worker open; 1-vCPU VMs of 256 MiB until a refusal. The
   # budget is 5 VMs per vCPU of the machine (20 on 4 vCPUs); the memory
@@ -672,7 +684,10 @@ conf_info() {
 # conf_proof: M3 on the EKS Nitro pool: the sealed profile with the run's
 # KMS keys (kms.env, spb_kms_aws.py --keys disk-env). The role tag kms (the
 # one the run's role trusts: sub operator:role:kms) is allow-listed
-# first. Then two sandboxes:
+# first, and the cluster's issuer documents are published again
+# (publish_issuer: once servers sign at cluster version 25 or later and
+# the JWKS has held still), so STS can check the guests' tokens. Then two
+# sandboxes:
 #   A, made with the aerolvm CLI as a customer would (--confidential=sealed,
 #     --sealed-env, --env-key-file, --role-tag, --aws-role-arn): it runs,
 #     its audit log has a verified guest_attestation and a token released
@@ -684,18 +699,31 @@ conf_info() {
 #     first-boot marker from its disk and its /dev/shm (conf_program), to a
 #     presigned link that is itself in the sealed env (a link is too long
 #     for the 768-byte command): the env reached the program and nothing
-#     else; the canary never leaves this machine but sealed.
+#     else; the canary never leaves this machine but sealed. The link is
+#     tried from this machine first, as the program sends its PUT
+#     (link_works): a link S3 refuses fails in seconds, not after the
+#     program's six minutes of tries.
 # E then stops and starts (its disk key wrapped by the run's KMS key and
 # unwrapped again: a cold start mounts the old disk, and the program PUTs a
 # new boot ID with the first boot's marker; a fresh disk would send its own
 # new boot ID), and E's worker is drained: E moves by its disk to another
-# Nitro worker, is attested and released there, and PUTs again.
+# Nitro worker, is attested and released there, and PUTs again. The canary
+# file goes on every way out: here after a return, and in check_exit
+# (m2-eks.sh) after an error, since the steps run with errexit on, called
+# plainly ("f || ..." would turn errexit off inside f).
 conf_proof() {
+  conf_proof_steps
+  rm -f "$sd/kms/canary"
+}
+conf_proof_steps() {
   local role envk pub owner img dig canary put box aid eid out w m dst want key bucket
   role="$(kms_env ROLE_ARN)"; envk="$(kms_env ENV_KEY_ARN)"; pub="$(kms_env ENV_PUBLIC_KEY)"
   bucket="aerol-itest-issuer-$name"; key="m2e/canary-$(date +%s)"
   out="$(api PUT /v1/identity/roles/kms '{"min_role":"admin"}')"
   [[ "$dry" == 1 || "$(code_of "$out")" == 200 ]] || { result FAIL conf-role-tag "PUT /v1/identity/roles/kms: $(code_of "$out")"; return 0; }
+  if publish_issuer; then
+    result PASS conf-issuer "the issuer documents published again: servers sign at cluster version 25+ (evidence/issuer-signing.json) and the JWKS held still for 35 s"
+  else result FAIL conf-issuer "the issuer documents did not publish again (above): STS could not check a guest's token"; return 0; fi
   owner="$(body_of "$(api GET /v1/confidential)" | jq -r '.owner // ""' 2>/dev/null || true)"
   img="$(pinned_image)" || { result FAIL conf-image "could not read python:3.12-alpine's digest on ECR Public"; return 0; }
   dig="${img##*@}"
@@ -715,12 +743,17 @@ conf_proof() {
     refused conf-no-exec "403 409" POST "/v1/sandboxes/$aid/toolbox/process/execute" '{"command":"true"}' "profile is sealed"
   else result FAIL conf-create-cli "$(masked <<<"$out" | head -c 200) $(tail -2 "$sd/evidence/cli.err" 2>/dev/null | tr '\n' ' ')"; fi
 
-  # E: the API, a box sealed as the SDKs seal it, and a program.
-  put="$(presign_put "$bucket" "$key")"
-  local cmd r0 r1 r2 boot0 boot1
+  # E: the API, a box sealed as the SDKs seal it, and a program. The canary
+  # and the link reach jq through its environment, never its command line.
+  put="$(presign_put "$bucket" "$key")" || { result FAIL conf-sealed-env "no presigned PUT link (above)"; drop_made; return 0; }
+  if ! link_works "$put" "$bucket" "$key"; then
+    result FAIL conf-sealed-env "the presigned PUT link takes no PUT as the program sends it: $(tail -n 1 "$sd/evidence/conf-link.txt" 2>/dev/null)"
+    drop_made; return 0
+  fi
+  local cmd r0 r1 r2 boot0 boot1 sc stc st
   cmd="$(jq -cn --arg p "$(conf_program)" '["python3","-c",$p]')"
-  box="$(jq -cn --arg c "$canary" --arg u "$put" '{M2E_CANARY: $c, M2E_PUT: $u}' |
-    seal_env -public-key "$pub" -key-arn "$envk" -image "$dig" -profile sealed -owner "$owner" -command "$cmd")" ||
+  box="$(M2E_C="$canary" M2E_U="$put" jq -cn '{M2E_CANARY: env.M2E_C, M2E_PUT: env.M2E_U}' |
+    seal_env "$pub" "$envk" "$dig" "$owner" "$cmd")" ||
     { result FAIL conf-sealed-env "envbox-seal failed"; drop_made; return 0; }
   w="$(first_worker)" || { result FAIL conf-sealed-env "no Serving worker"; drop_made; return 0; }
   eid="$(pin_to "$w" create "$(jq -cn --arg i "$img" --arg b "$box" --arg r "$role" --argjson c "$cmd" \
@@ -738,24 +771,33 @@ conf_proof() {
   devshm_result conf-devshm "$(cat "$sd/conf-shm.txt" 2>/dev/null || true)" "the sealed program in ${eid:-(none made)}"
   audited conf-sealed-env-release "$eid" 1
 
-  # Stop and start: KMS unwraps the disk key again, and the program runs
-  # again on the same disk: a new boot ID, the first boot's marker.
-  api POST "/v1/sandboxes/$eid/stop" >/dev/null
-  api POST "/v1/sandboxes/$eid/start" >/dev/null
-  r1="$(canary_put "$bucket" "$key" "$want" "$boot0")"
-  boot1="${r1%% *}"
-  disk_kept conf-stop-start "$r1" "$boot0" "after a stop and a start, $eid"
-  audited conf-stop-start-release "$eid" 2
+  # Stop and start, as f_stop_start does them: both 2xx, and stopped in
+  # between. KMS unwraps the disk key again, and the program runs again on
+  # the same disk: a new boot ID, the first boot's marker.
+  sc="$(code_of "$(api POST "/v1/sandboxes/$eid/stop")")"
+  [[ "$dry" == 1 ]] || wait_until 300 "$eid stopped" is_stopped "$eid" || true
+  st="$(status_of "$eid")"
+  stc="$(code_of "$(api POST "/v1/sandboxes/$eid/start")")"
+  echo "stop $sc; status after it ${st:-none}; start $stc" | ev "$sd/evidence/conf-stop-start.txt"
+  if [[ "$dry" == 1 ]] || [[ "$sc" =~ ^2 && "$st" =~ ^(stopped|paused)$ && "$stc" =~ ^2 ]]; then
+    r1="$(canary_put "$bucket" "$key" "$want" "$boot0")"
+    boot1="${r1%% *}"
+    disk_kept conf-stop-start "$r1" "$boot0" "after a stop and a start, $eid"
+    audited conf-stop-start-release "$eid" 2
+  else
+    result FAIL conf-stop-start "$eid: the stop answered ${sc:-nothing}, its status then ${st:-none}, the start answered ${stc:-nothing} (want 2xx, stopped, 2xx)"
+    result FAIL conf-stop-start-release "$eid: not read, the stop or the start failed"
+  fi
 
   # The move: E's worker drained; E moves by its disk (plan D19): another
-  # worker, a new boot, the first boot's marker.
+  # worker, a new boot, the first boot's marker, and an attestation and a
+  # release there.
   m="$(machine_of "$w")"
   switch_machine "$m" conf-move || say "conf-move: the machine did not come back as asked; the move is still judged"
   dst="$(owner "$eid")"
   r2="$(canary_put "$bucket" "$key" "$want" "${boot1:-$boot0}")"
   disk_kept conf-move-disk "$r2" "$boot0" "$eid moved $w -> ${dst:-none}" "$([[ -n "$dst" && "$dst" != "$w" ]] && echo 1 || echo 0)"
-  audited conf-move-release "$eid" 3
-  rm -f "$sd/kms/canary"
+  audited_on conf-move-release "$eid" "$dst"
   drop_made
 }
 
@@ -809,21 +851,38 @@ disk_kept() {
   fi
 }
 
-# cli <args>: the aerolvm CLI built from the build commit, through the
-# run's port-forward, with the admin token (never on a command line).
+# cli <args>: the aerolvm CLI the preflight built from the build commit
+# (local_preflight; nothing is built mid-run), through the run's
+# port-forward, with the admin token (never on a command line).
 cli() {
   if [[ "$dry" == 1 ]]; then x aerolvm "$@"; echo '{}'; return 0; fi
-  [[ -x "$sd/aerolvm" ]] || (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm)
+  [[ -x "$sd/aerolvm" ]] || { echo "cli: no $sd/aerolvm: the preflight builds it before anything is paid for" >&2; return 1; }
   gw_up || true
   SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(masked >> "$sd/evidence/cli.err")
 }
-# seal_env <envbox-seal flags>: the env on stdin sealed as the SDKs seal it
-# (pkg/envbox): ../m2/envbox-seal.go, built from the build commit.
+# seal_env <public key> <key ARN> <image digest> <owner> <command JSON>:
+# the env on stdin sealed as the SDKs seal it (pkg/envbox), for the sealed
+# profile, by the envbox-seal the preflight built and tried (seal_with,
+# the same flags). Nothing is built mid-run.
 seal_env() {
   if [[ "$dry" == 1 ]]; then cat > /dev/null; x envbox-seal "$@" < /dev/null; echo "ZHJ5LWJveA=="; return 0; fi
-  [[ -x "$sd/envbox-seal" ]] || (cd "$(src_tree)" && go build -tags ignore -o "$sd/envbox-seal" ./integration-tests/k8s/m2/envbox-seal.go)
-  "$sd/envbox-seal" "$@"
+  [[ -x "$sd/envbox-seal" ]] || { echo "seal_env: no $sd/envbox-seal: the preflight builds it before anything is paid for" >&2; return 1; }
+  seal_with "$sd/envbox-seal" "$@"
 }
+# seal_with <envbox-seal> <public key> <key ARN> <image digest> <owner>
+# <command JSON>: envbox-seal run with conf_proof's flags; the preflight
+# seals its test box through it too.
+seal_with() { "$1" -public-key "$2" -key-arn "$3" -image "$4" -profile sealed -owner "$5" -command "$6"; }
+# envbox_seal_build: ../m2/envbox-seal.go built from the build commit into
+# $sd, as the M3 kit and its test build it: the file named, no build tag.
+# -tags ignore also turns on the standard library's own //go:build ignore
+# generators (make_tables.go and the rest), and the build fails with
+# "import cycle not allowed" (run m2e-1208a lost its whole confidential
+# proof to it). Only the preflight builds it (local_preflight).
+envbox_seal_build() { (cd "$(src_tree)" && go build -o "$sd/envbox-seal" ./integration-tests/k8s/m2/envbox-seal.go); }
+# aerolvm_build: the aerolvm CLI from the build commit into $sd, for verify
+# and cli. Only the preflight builds it.
+aerolvm_build() { (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm); }
 sha256_hex() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
 # pinned_image: python:3.12-alpine on ECR Public, named by its index digest
 # (a confidential create takes only an image named by digest).
@@ -838,12 +897,42 @@ pinned_image() {
   echo "public.ecr.aws/docker/library/python@$dg"
 }
 # presign_put <bucket> <key>: a PUT link for 2 hours (boto3; the AWS CLI
-# presigns GETs only). It is a bearer link: it goes into the sealed env
-# only, never into a log.
+# presigns GETs only), for the run's region. It is a bearer link: it goes
+# into the sealed env only, never into a log or a command line.
 presign_put() {
-  [[ "$dry" == 1 ]] && { echo "https://$1.s3.amazonaws.com/$2?X-Amz-Signature=dry"; return 0; }
-  "${KIT_PY:-${AEROL_PYTHON:-python3}}" -I -c 'import boto3, sys
-print(boto3.client("s3", region_name="us-east-1").generate_presigned_url("put_object", Params={"Bucket": sys.argv[1], "Key": sys.argv[2]}, ExpiresIn=7200))' "$1" "$2"
+  [[ "$dry" == 1 ]] && { echo "https://$1.s3.amazonaws.com/$2?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=dry"; return 0; }
+  presign_link "$1" "$2"
+}
+# presign_link <bucket> <key>: presign_put's link, signed with SigV4 as
+# ../m2/launch.py signs (s3v4, virtual-host addressing). boto3's default
+# for S3 in us-east-1 is still SigV2, whose signature always covers the
+# request's Content-Type: a link made without one refuses the PUT Python's
+# urllib sends, which has one (application/x-www-form-urlencoded with any
+# body), and new buckets may refuse SigV2 outright. boto3 signs offline,
+# so the preflight makes one with throwaway keys and checks it is SigV4.
+presign_link() {
+  "${KIT_PY:-${AEROL_PYTHON:-python3}}" -I -c 'import sys, boto3, botocore.config
+s3 = boto3.client("s3", region_name=sys.argv[3], config=botocore.config.Config(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+print(s3.generate_presigned_url("put_object", Params={"Bucket": sys.argv[1], "Key": sys.argv[2]}, ExpiresIn=7200))' "$1" "$2" "$REGION"
+}
+# link_works <link> <bucket> <key>: the presigned PUT link takes a PUT as
+# conf_program sends it (Python's urllib, a body and so a Content-Type),
+# and what it put reads back from the bucket. Run m2e-1208a's link was
+# SigV2: every PUT of the program would have been refused, and the proof
+# would have waited out its tries. The link goes on the environment only.
+link_works() {
+  [[ "$dry" == 1 ]] && return 0
+  local probe out got
+  probe="m2e-link-check-$(date +%s)"
+  out="$(M2E_LINK="$1" M2E_BODY="$probe" python3 -I -c 'import os, urllib.request as u
+u.urlopen(u.Request(os.environ["M2E_LINK"], os.environ["M2E_BODY"].encode(), method="PUT"), timeout=30)
+print("PUT ok")' 2>&1)" || { printf 'PUT refused: %s\n' "$(tail -n 1 <<<"$out")" | ev "$sd/evidence/conf-link.txt"; return 1; }
+  got="$(aws s3 cp --only-show-errors --region "$REGION" "s3://$2/$3" - 2>&1 || true)"
+  if [[ "$got" != "$probe" ]]; then
+    printf 'PUT ok, but the object read back as: %s\n' "$(masked <<<"$got" | head -c 200)" | ev "$sd/evidence/conf-link.txt"
+    return 1
+  fi
+  echo "PUT ok and read back" | ev "$sd/evidence/conf-link.txt"
 }
 # canary_put <bucket> <key> <want sha> <old boot>: "<boot ID> <disk marker>"
 # as the program sent them with the right SHA-256, once its boot ID is not
@@ -853,7 +942,7 @@ canary_put() {
   [[ "$dry" == 1 ]] && { echo "dry-boot dry-boot"; return 0; }
   local got sha boot mk shm
   for _ in $(seq 1 72); do
-    got="$(aws s3 cp --only-show-errors --region us-east-1 "s3://$1/$2" - 2>/dev/null || true)"
+    got="$(aws s3 cp --only-show-errors --region "$REGION" "s3://$1/$2" - 2>/dev/null || true)"
     read -r sha boot mk shm <<<"$got"
     if [[ "$sha" == "$3" && -n "$boot" && "$boot" != "$4" ]]; then
       printf '%s\n' "$shm" > "$sd/conf-shm.txt"
@@ -863,15 +952,74 @@ canary_put() {
   done
   echo ""
 }
+# audit_read <id>: the sandbox's whole audit log as one JSON object,
+# {"events": [...], "coverage": {...}, "capped": true|false}: every page of
+# GET .../audit (limit=1000, the most a page holds, then next_cursor), at
+# most 20. A page holds 100 by default, oldest first, so a later node's
+# records (a moved sandbox's) may not be on the first. The coverage is the
+# first page's. capped is true when the 20th page still named a next page:
+# records were left unread, so a check that did not find what it needs
+# cannot say they are not there (audit_capped).
+audit_read() {
+  local cur="" body n=0 pages capped=false
+  pages="$(mktemp "$sd/.audit.XXXXXX")"
+  while (( n < 20 )); do
+    body="$(body_of "$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")")"
+    [[ -n "$body" ]] || body='{}'
+    printf '%s\n' "$body" >> "$pages"
+    cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null || true)"
+    n=$((n + 1))
+    [[ -n "$cur" ]] || break
+  done
+  [[ -z "$cur" ]] || capped=true
+  jq -sc --argjson capped "$capped" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), capped: $capped}' "$pages" 2>/dev/null || echo '{}'
+  rm -f "$pages"
+}
+# audit_capped <item>: reads audit_read's object; prints true, and says a
+# NOTE, when the read stopped at its cap with records left; else false.
+audit_capped() {
+  if [[ "$(jq -r '.capped // false' 2>/dev/null || true)" == true ]]; then
+    say "NOTE: $1: the audit read stopped at 20 pages of 1000 records; later records were not read"
+    echo true
+  else
+    echo false
+  fi
+}
 # audited <item> <id> <n>: the sandbox's audit log (GET .../audit) has at
-# least n verified guest_attestation records and n tokens released after an
-# attestation (identity.token_issued, release=attested).
+# least n verified guest_attestation records and at least n tokens released
+# after an attestation (identity.token_issued, release=attested). More is
+# normal: the guest's token is refreshed, each time after an attestation.
+# Fewer, when the read stopped at its cap, is NOT-PROVEN: the rest may be
+# in the records left unread.
 audited() {
-  local body att rel
-  body="$(body_of "$(api GET "/v1/sandboxes/$2/audit")")"
+  local body att rel capped what
+  body="$(audit_read "$2")"
+  capped="$(audit_capped "$1" <<<"$body")"
   att="$(jq '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success")] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq '[.events[]? | select(.kind == "identity.token_issued" and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
-  if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then
-    result PASS "$1" "$2: $att verified attestations, $rel tokens released after one (want $3 of each)"
-  else result FAIL "$1" "$2: $att verified attestations, $rel tokens released after one (want $3 of each)"; fi
+  what="$2: $att verified attestations, $rel tokens released after one (want at least $3 of each)"
+  if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then result PASS "$1" "$what"
+  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  else result FAIL "$1" "$what"; fi
+}
+# audited_on <item> <id> <node>: after a move, the sandbox's audit log has
+# at least one verified guest_attestation and at least one token released
+# after an attestation that <node>, its new worker, wrote (node_id). A
+# node keeps the records it writes, the read asks only live nodes
+# (internal/service/secret_audit_query.go), and a move carries none: once
+# the drained worker is gone its records are coverage.missing, so the
+# earlier ones cannot be counted. The read's coverage goes to evidence.
+# None found, when the read stopped at its cap, is NOT-PROVEN.
+audited_on() {
+  local body att rel cov capped what
+  body="$(audit_read "$2")"
+  capped="$(audit_capped "$1" <<<"$body")"
+  cov="$(jq -c '.coverage // {}' <<<"$body" 2>/dev/null || echo '{}')"
+  echo "$cov" | ev "$sd/evidence/$1-coverage.json"
+  att="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success" and .node_id == $n)] | length' <<<"$body" 2>/dev/null || echo 0)"
+  rel="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "identity.token_issued" and .node_id == $n and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
+  what="$att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"
+  if [[ "$dry" == 1 ]] || [[ -n "${3:-}" && "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
+  elif [[ -n "${3:-}" && "$capped" == true ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  else result FAIL "$1" "$2 on the target ${3:-none}: $what"; fi
 }
