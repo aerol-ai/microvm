@@ -46,12 +46,12 @@ func TestCheckConfidentialCreate(t *testing.T) {
 	}
 	// A builder with no image drives.
 	f.driver.rootfs = rootfsOnly{}
-	if err := f.driver.checkConfidentialCreate(models.CreateSandboxRequest{Image: "alpine@" + testDigest}); !errors.Is(err, models.ErrRuntimeNotImplemented) {
+	if err := f.driver.checkConfidentialCreate("sb-1", models.CreateSandboxRequest{Image: "alpine@" + testDigest}); !errors.Is(err, models.ErrRuntimeNotImplemented) {
 		t.Fatalf("checkConfidentialCreate with no image drives = %v", err)
 	}
 	// Nothing on any other node.
 	f.driver.cfg.NitroMode = "direct"
-	if err := f.driver.checkConfidentialCreate(models.CreateSandboxRequest{Image: "alpine:3.20", OverlaySizeGB: 4}); err != nil {
+	if err := f.driver.checkConfidentialCreate("sb-1", models.CreateSandboxRequest{Image: "alpine:3.20", OverlaySizeGB: 4}); err != nil {
 		t.Fatalf("direct mode: %v", err)
 	}
 }

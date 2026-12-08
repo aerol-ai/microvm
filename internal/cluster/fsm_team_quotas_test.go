@@ -525,6 +525,10 @@ func TestAgentControlPlaneCarriesTeamQuotaRefusal(t *testing.T) {
 	if !errors.Is(err, ErrTeamQuotaExceeded) {
 		t.Fatalf("ReserveOnTarget over control plane = %v, want ErrTeamQuotaExceeded", err)
 	}
+	// The client gets it whole, so it names the sentinel once.
+	if n := strings.Count(err.Error(), ErrTeamQuotaExceeded.Error()); n != 1 || !strings.Contains(err.Error(), `team "risk" holds 2 of its 2 sandboxes`) {
+		t.Fatalf("ReserveOnTarget over control plane = %q: the sentinel %d times", err, n)
+	}
 }
 
 func TestTeamQuotaCacheExpires(t *testing.T) {

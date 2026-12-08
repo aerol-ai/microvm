@@ -121,11 +121,12 @@ func runloopMessage(c apihttp.Classification) string {
 	}
 }
 
+// truncateMessage cuts a snapshot's failure for its status view to 200
+// bytes, as the shared error writer cuts any error that can carry an
+// engine's text or a file path (apihttp.TruncateMessage). The cut never
+// splits a UTF-8 character.
 func truncateMessage(message string) string {
-	if len(message) > 200 {
-		return message[:200]
-	}
-	return message
+	return apihttp.TruncateMessage(message)
 }
 
 // writeJSON always sets the JSON content type: the TS SDK only parses a

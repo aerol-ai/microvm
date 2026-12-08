@@ -57,7 +57,7 @@ func m2eProductRefusals(t *testing.T) map[string]string {
 		}
 		return s
 	}
-	recreate := fmt.Sprintf(goLiteral(t, "internal/service/ownership_lease_runtimes.go", `return fmt\.Errorf\(("failover\.policy=recreate is not available[^"]*"), chosenRuntime, why\)`),
+	recreate := fmt.Sprintf(goLiteral(t, "internal/service/ownership_lease_runtimes.go", `(?:return fmt\.Errorf|fmt\.Sprintf)\(("failover\.policy=recreate is not available[^"]*"), chosenRuntime, why\)`),
 		"firecracker-nitro", goLiteral(t, "internal/service/ownership_lease_runtimes.go", `case models\.RuntimeFirecrackerNitro:\s*why = ("[^"]*")`))
 	notYet := goLiteral(t, "internal/runtime/firecracker/nitro.go", `fmt\.Errorf\(("runtime %q cannot %s yet on this build: %w")`)
 	snapshot := fmt.Sprintf(strings.Replace(notYet, "%w", "%s", 1), "firecracker-nitro",
@@ -65,7 +65,7 @@ func m2eProductRefusals(t *testing.T) map[string]string {
 		goLiteral(t, "pkg/models/types.go", `ErrRuntimeNotImplemented = errors\.New\(("[^"]*")\)`))
 	memory := goLiteral(t, "internal/runtime/firecracker/nitro_budget.go", `fmt\.Errorf\(("runtime %q needs memory_mb to be an even number, at least %d; got %d")`)
 	return map[string]string{
-		"nitro-recreate-refused": clip(recreate),
+		"nitro-recreate-refused": recreate,
 		"nitro-no-snapshot":      clip(snapshot),
 		"nitro-min-memory":       clip(fmt.Sprintf(memory, "firecracker-nitro", 256, 128)),
 		"nitro-odd-memory":       clip(fmt.Sprintf(memory, "firecracker-nitro", 256, 513)),
@@ -119,13 +119,13 @@ func TestM2EKSKitPhrasesAreTheProducts(t *testing.T) {
 	}
 }
 
-// The recreate refusal as the API returns it, cut, and whole, passes; the
-// kit cuts only what it shows.
+// The recreate refusal as the API returns it (whole, since #1675) and as
+// the product builds it passes; the kit cuts only what it shows.
 func TestM2EKSRecreateRefusedAsTheAPIReturnsIt(t *testing.T) {
-	cutMsg := m2eProductRefusals(t)["nitro-recreate-refused"]
-	full := fmt.Sprintf(goLiteral(t, "internal/service/ownership_lease_runtimes.go", `return fmt\.Errorf\(("failover\.policy=recreate is not available[^"]*"), chosenRuntime, why\)`),
+	apiMsg := m2eProductRefusals(t)["nitro-recreate-refused"]
+	full := fmt.Sprintf(goLiteral(t, "internal/service/ownership_lease_runtimes.go", `(?:return fmt\.Errorf|fmt\.Sprintf)\(("failover\.policy=recreate is not available[^"]*"), chosenRuntime, why\)`),
 		"firecracker-nitro", goLiteral(t, "internal/service/ownership_lease_runtimes.go", `case models\.RuntimeFirecrackerNitro:\s*why = ("[^"]*")`))
-	for name, msg := range map[string]string{"cut by the API": cutMsg, "whole": full} {
+	for name, msg := range map[string]string{"as the API returns it": apiMsg, "whole": full} {
 		t.Run(name, func(t *testing.T) {
 			body, _ := json.Marshal(map[string]string{"error": msg})
 			got, out := m2eProof(t, "printf '%s\\n' "+shellQuote(string(body))+` > "$sd/reason.json"

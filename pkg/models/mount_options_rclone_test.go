@@ -1,6 +1,7 @@
 package models
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -219,6 +220,10 @@ func TestRcloneNodeCredentials(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "SB_MOUNTS_ALLOW_NODE_CREDENTIALS") {
 				t.Fatalf("the refusal does not name the setting: %v", err)
+			}
+			// The API sends it whole by this sentinel; the reason leads.
+			if !errors.Is(err, ErrMountNodeCredentials) || !strings.HasPrefix(err.Error(), ErrMountNodeCredentials.Error()) {
+				t.Fatalf("the refusal is not ErrMountNodeCredentials, reason first: %v", err)
 			}
 			// A running mount is torn down too: the running tool keeps
 			// acting as the node.

@@ -377,7 +377,7 @@ func TestUnfenceableRecreateIsRefusedBeforeAnyRead(t *testing.T) {
 				t.Fatalf("leader reads = %d (err %v), want %d", got, err, tc.wantReads)
 			}
 			if tc.wantV4 {
-				if err == nil || !strings.Contains(err.Error(), "failover.policy=recreate is not available for runtime \""+tc.runtime+"\"") {
+				if err == nil || !strings.Contains(err.Error(), "failover.policy=recreate is not available for runtime \""+tc.runtime+"\"") || !errors.Is(err, ErrRecreateUnfenceable) {
 					t.Fatalf("create = %v, want V4's refusal", err)
 				}
 				if rt.creates.Load() != 0 {

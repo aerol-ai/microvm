@@ -65,7 +65,7 @@ func TestCheckConfidentialCreate(t *testing.T) {
 			svc, _ := newConfidentialFieldHarness(t, tc.node)
 			req := tc.req
 			runtimeBefore := req.Runtime
-			err := svc.checkConfidentialCreate(&req)
+			err := svc.checkConfidentialCreate(&req, "")
 			if tc.wantErr != nil {
 				if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), tc.wantText) {
 					t.Fatalf("err = %v, want %v containing %q", err, tc.wantErr, tc.wantText)

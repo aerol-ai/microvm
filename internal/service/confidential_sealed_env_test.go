@@ -137,7 +137,9 @@ func TestConfidentialSealedEnvCreate(t *testing.T) {
 // What a node refuses of a sealed env, before the driver and with no row:
 // a node that does not open one (no env key, no KMS, open guests), a box
 // sealed to another env key or for another owner, image or command, and
-// plain env next to it. Each refusal names no value of the env.
+// plain env next to it. Each refusal names no value of the env, and the
+// key refusal names the box's env key, never this node's (a worker's key
+// can be another customer's; it goes to the node's log).
 func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 	_, spki := envKeyPair(t)
 	for _, tc := range []struct {
@@ -147,6 +149,11 @@ func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 		req     func(req *models.CreateSandboxRequest)
 		wantErr error
 		want    string
+		// notWant must not be in the refusal: this node's own env key.
+		// It must be in this node's log line for the refusal instead, with
+		// the sandbox's id: the row creates with one (CreateSandboxWithID),
+		// as a cluster create reaches the worker that runs this check.
+		notWant string
 	}{
 		{name: "a node without the env key", edit: func(svc *Service) { svc.cfg.ConfidentialEnvKeyARN = "" },
 			wantErr: models.ErrConfidentialUnavailable, want: "no node opens a sealed env"},
@@ -154,7 +161,7 @@ func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 			wantErr: models.ErrConfidentialUnavailable, want: `with the "sealed" profile`},
 		{name: "another env key", box: func(t *testing.T, f *releaseFixture, owner string) []byte {
 			return sealFor(t, spki, strings.Replace(sealedEnvKey, "0987dcba", "aaaaaaaa", 1), f.image, owner, nil)
-		}, wantErr: models.ErrConfidentialUnavailable, want: "is sealed to env key"},
+		}, wantErr: models.ErrConfidentialUnavailable, want: "is sealed to env key", notWant: sealedEnvKey},
 		{name: "another owner", box: func(t *testing.T, f *releaseFixture, _ string) []byte {
 			return sealFor(t, spki, sealedEnvKey, f.image, "team:other", nil)
 		}, wantErr: models.ErrInvalidConfidential, want: "another owner"},
@@ -174,6 +181,8 @@ func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, fc, rt := newKMSHarness(t)
 			sealedEnvNode(svc, spki)
+			var logs bytes.Buffer
+			svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
 			if tc.edit != nil {
 				tc.edit(svc)
 			}
@@ -189,12 +198,26 @@ func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 			if tc.req != nil {
 				tc.req(&req)
 			}
-			_, err := svc.CreateSandbox(ctx, req)
+			var err error
+			if tc.notWant != "" {
+				_, err = svc.CreateSandboxWithID(ctx, req, "sb-sealed-key")
+			} else {
+				_, err = svc.CreateSandbox(ctx, req)
+			}
 			if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("create = %v, want %v containing %q", err, tc.wantErr, tc.want)
 			}
 			if strings.Contains(err.Error(), sealedEnvCanary) {
 				t.Fatalf("the refusal shows the env: %v", err)
+			}
+			if tc.notWant != "" && strings.Contains(err.Error(), tc.notWant) {
+				t.Fatalf("the refusal names this node's env key: %v", err)
+			}
+			if tc.notWant != "" {
+				line := logLineWith(logs.String(), "its sealed env is sealed to another env key than this node's")
+				if !strings.Contains(line, tc.notWant) || !strings.Contains(line, "sandbox_id=sb-sealed-key") {
+					t.Fatalf("the refusal's log line = %q, want this node's env key and sandbox_id=sb-sealed-key\n%s", line, logs.String())
+				}
 			}
 			if rt.createCalls != 0 {
 				t.Fatalf("the driver ran %d times", rt.createCalls)
@@ -209,14 +232,14 @@ func TestConfidentialSealedEnvCreateRefuses(t *testing.T) {
 	// does not match.
 	kmsSvc, _, _ := newKMSHarness(t)
 	sealedEnvNode(kmsSvc, spki)
-	if err := kmsSvc.checkSealedEnvKey([]byte("not a box")); !errors.Is(err, models.ErrInvalidConfidential) || !strings.Contains(err.Error(), "confidential.sealed_env: ") {
+	if err := kmsSvc.checkSealedEnvKey([]byte("not a box"), ""); !errors.Is(err, models.ErrInvalidConfidential) || !strings.Contains(err.Error(), "confidential.sealed_env: ") {
 		t.Fatalf("an unreadable box = %v", err)
 	}
 	// No KMS: such a node opens no sealed env, whatever its env key.
 	svc, _ := newConfidentialFieldHarness(t, confidential.ProfileSealed)
 	sealedEnvNode(svc, spki)
 	req := models.CreateSandboxRequest{Image: fieldImage, Confidential: &models.ConfidentialRequest{SealedEnv: sealFor(t, spki, sealedEnvKey, fieldImage, "", nil)}}
-	if err := svc.checkConfidentialCreate(&req); !errors.Is(err, models.ErrConfidentialUnavailable) {
+	if err := svc.checkConfidentialCreate(&req, ""); !errors.Is(err, models.ErrConfidentialUnavailable) {
 		t.Fatalf("a node without KMS = %v", err)
 	}
 }
@@ -432,4 +455,15 @@ func TestConfidentialInfoSealedEnvOnACluster(t *testing.T) {
 			}
 		})
 	}
+}
+
+// logLineWith is the first line of logs that holds msg, or "": a check of
+// one log line's fields that other lines cannot satisfy for it.
+func logLineWith(logs, msg string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, msg) {
+			return line
+		}
+	}
+	return ""
 }

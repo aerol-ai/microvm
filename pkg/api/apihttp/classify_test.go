@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/containerd/errdefs"
 	"google.golang.org/grpc/codes"
@@ -117,6 +118,10 @@ func TestClassify(t *testing.T) {
 		// A confidential sandbox refuses what would reach its guest through
 		// the host in the clear: 409 with its code, and the reason kept.
 		{"confidential refused", fmt.Errorf("%w: env is not supported yet", service.ErrConfidentialRefused), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
+		// The real refusal of a KMS node for a create with no AWS role,
+		// past 200 bytes; its text is checked whole in
+		// TestClassifyConfidentialRefusalKeepsTheRolePhrase.
+		{"confidential refused: no AWS role on a KMS node", models.RefuseConfidentialCreate(&models.CreateSandboxRequest{}, true), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
 		// A confidential create no node can take: 409 with its code and no
 		// Retry-After, as a placement rule; a malformed one is a 400 it
 		// names, not an unclassified one.
@@ -124,7 +129,7 @@ func TestClassify(t *testing.T) {
 		// A start on a node whose env key is not the box's (the driver's
 		// checkSealedEnv, under the service's start): the same 409.
 		{"a start on a node with another env key", fmt.Errorf("firecracker runtime: start sb-1: %w",
-			fmt.Errorf("%w: the sealed env is sealed to env key a, and this node's is b", models.ErrConfidentialUnavailable)),
+			fmt.Errorf("%w: the sealed env is sealed to env key a, and this node uses another env key", models.ErrConfidentialUnavailable)),
 			http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
 		{"confidential invalid", fmt.Errorf("%w: bad", models.ErrInvalidConfidential), http.StatusBadRequest, 0, "", ErrKindOther},
 		{"control plane without confidential placement", cluster.ErrConfidentialPlacementUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
@@ -153,6 +158,16 @@ func TestClassify(t *testing.T) {
 		{"leader does not see this node yet", fmt.Errorf("%w: leader-forward apply: %s", cluster.ErrMembershipPending, cluster.PeerNotInMembershipMessage), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
 		{"placement view catching up", fmt.Errorf("destroy: %w", cluster.ErrNotCaughtUp), http.StatusServiceUnavailable, cluster.CatchUpRetryAfterSeconds, "", ErrKindOther},
 		{"ownership fenced", fmt.Errorf("start: %w", service.ErrOwnershipFenced), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
+		// A recreate-policy create of a runtime the node cannot stop alone:
+		// still the 400 every create check is, now with its own code.
+		{"recreate unfenceable", fmt.Errorf("%w: runtime \"wasm\"", service.ErrRecreateUnfenceable), http.StatusBadRequest, 0, models.ErrorCodeFailoverRecreateUnavailable, ErrKindOther},
+		// A mount that would use the node's own cloud credentials: still a
+		// 400, no longer the unclassified one.
+		{"mount uses the node's credentials", fmt.Errorf("mount 0: %w", models.ErrMountNodeCredentials), http.StatusBadRequest, 0, "", ErrKindOther},
+		// A start on a node whose KMS key or issuer is not the create's: the
+		// sealed env key's 409, no longer the unclassified 400.
+		{"a start on a node with another KMS key", fmt.Errorf("firecracker runtime: start sb-1: %w: its disk key is wrapped by KMS key a for issuer i, and this node uses another KMS key or issuer",
+			models.ErrConfidentialUnavailable), http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
 		{"snapshot name conflict", store.ErrSnapshotNameConflict, http.StatusConflict, 0, "", ErrKindSnapshotNameConflict},
 		{"sandbox exists", models.ErrSandboxExists, http.StatusConflict, 0, "", ErrKindSandboxExists},
 		{"idempotency key reused", models.ErrIdempotencyKeyReused, http.StatusUnprocessableEntity, 0, models.ErrorCodeIdempotencyKeyReused, ErrKindOther},
@@ -355,5 +370,239 @@ func TestClassifyForwardedRefusal(t *testing.T) {
 	}
 	if c := Classify(fwdErr{0}); c.Status != http.StatusBadRequest || c.Kind != ErrKindUnclassified {
 		t.Fatalf("a forwarded error with no request status = %+v", c)
+	}
+}
+
+// longReason is a refusal whose fix sits at its end, n bytes long, as the
+// product's own refusals put the reason and the fix last.
+func longReason(n int) string {
+	const fix = " use failover.policy=none"
+	return strings.Repeat("r", n-len(fix)) + fix
+}
+
+// A refusal this server wrote whole reaches the caller whole, up to 1 KiB,
+// fix included; past 1 KiB it is cut there, on a character boundary. Before,
+// each was cut at 200 bytes, which lost the fix.
+func TestClassifySendsProductRefusalsWhole(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wrap func(msg string) error
+	}{
+		{"create policy", func(m string) error { return &models.CreatePolicyError{Rule: "images", Detail: m} }},
+		{"confidential unavailable", func(m string) error { return fmt.Errorf("%w: %s", models.ErrConfidentialUnavailable, m) }},
+		{"confidential invalid", func(m string) error { return fmt.Errorf("%w: %s", models.ErrInvalidConfidential, m) }},
+		{"warm pool invalid", func(m string) error { return fmt.Errorf("%w: %s", models.ErrWarmPoolInvalid, m) }},
+		{"identity role denied", func(m string) error { return fmt.Errorf("%w: %s", service.ErrIdentityRoleDenied, m) }},
+		{"team quota exceeded", func(m string) error { return fmt.Errorf("%w: %s", models.ErrTeamQuotaExceeded, m) }},
+		{"placement unsatisfiable", func(m string) error { return fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, m) }},
+		{"default runtime too weak", func(m string) error { return fmt.Errorf("%w: %s", models.ErrDefaultRuntimeTooWeak, m) }},
+		{"recreate unfenceable", func(m string) error { return fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, m) }},
+		{"mount uses the node's credentials", func(m string) error { return fmt.Errorf("mount 0: %w: %s", models.ErrMountNodeCredentials, m) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			whole := tc.wrap(longReason(600))
+			if got := Classify(fmt.Errorf("create: %w", whole)).Message; got != "create: "+whole.Error() {
+				t.Fatalf("a %d-byte refusal came back as %d bytes: %q", len(whole.Error())+8, len(got), got)
+			}
+			// 2 KiB, with a 2-byte character across the 1 KiB mark.
+			big := tc.wrap(strings.Repeat("é", 1<<10))
+			got := Classify(big).Message
+			if len(got) > 1<<10 || len(got) < 1<<10-1 || !utf8.ValidString(got) || !strings.HasPrefix(big.Error(), got) {
+				t.Fatalf("a %d-byte refusal came back as %d bytes (valid UTF-8 %v)", len(big.Error()), len(got), utf8.ValidString(got))
+			}
+		})
+	}
+}
+
+// Errors that can carry text this server did not write (a registry's
+// answer, a lower layer's or another node's error) keep the 200-byte cut,
+// the catch-all first among them.
+func TestClassifyKeepsTheCutOnWrappedErrors(t *testing.T) {
+	long := strings.Repeat("x", 300)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"unclassified", errors.New(long)},
+		{"image pull", fmt.Errorf("%w: %s", models.ErrImagePullUnavailable, long)},
+		{"image digest", fmt.Errorf("%w: %s", service.ErrImageDigest, long)},
+		{"identity invalid", fmt.Errorf("%w: %s", service.ErrIdentityInvalid, long)},
+		{"identity unavailable", fmt.Errorf("%w: %s", service.ErrIdentityUnavailable, long)},
+		{"team quota unavailable", fmt.Errorf("%w: %s", service.ErrTeamQuotaUnavailable, long)},
+		{"capacity", fmt.Errorf("%w: %s", cluster.ErrCapacityExceeded, long)},
+		{"root helper lacks a call", fmt.Errorf("%w: %s", rootclient.ErrUnsupported, long)},
+		{"forwarded refusal", fmt.Errorf("%s: %w", long, fwdErr{412})},
+	} {
+		if got := Classify(tc.err).Message; len(got) != 200 {
+			t.Errorf("%s: %d bytes, want the 200-byte cut", tc.name, len(got))
+		}
+	}
+}
+
+// The cut never splits a UTF-8 character: a split one reaches a JSON client
+// as U+FFFD. It looks back at most 3 bytes, so text that is not UTF-8 there
+// still gets cut.
+func TestCutKeepsUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		message string
+		max     int
+		want    int
+	}{
+		{"2-byte character across the cut", strings.Repeat("a", 199) + "é" + strings.Repeat("a", 50), 200, 199},
+		{"3-byte character across the cut", strings.Repeat("a", 198) + "€" + strings.Repeat("a", 50), 200, 198},
+		{"4-byte character across the cut", strings.Repeat("a", 197) + "😀" + strings.Repeat("a", 50), 200, 197},
+		{"a character that ends at the cut", strings.Repeat("a", 198) + "é" + strings.Repeat("a", 50), 200, 200},
+		{"4-byte character across 1 KiB", strings.Repeat("a", 1<<10-2) + "😀" + "tail", 1 << 10, 1<<10 - 2},
+		{"not UTF-8 at the cut", strings.Repeat("a", 190) + strings.Repeat("\x80", 60), 200, 196},
+	} {
+		got := cutAtRune(tc.message, tc.max)
+		if len(got) != tc.want || !strings.HasPrefix(tc.message, got) {
+			t.Errorf("%s: kept %d bytes, want %d", tc.name, len(got), tc.want)
+		}
+		if utf8.ValidString(tc.message[:tc.want]) && !utf8.ValidString(got) {
+			t.Errorf("%s: the cut is not valid UTF-8", tc.name)
+		}
+	}
+	msg := strings.Repeat("a", 199) + "é" + strings.Repeat("a", 50)
+	for name, got := range map[string]string{
+		"truncate":           truncate(msg),
+		"TruncateMessage":    TruncateMessage(msg),
+		"unclassified error": Classify(errors.New(msg)).Message,
+	} {
+		if !utf8.ValidString(got) || len(got) != 199 {
+			t.Errorf("%s = %d bytes, valid UTF-8 %v; want the 199 before the é", name, len(got), utf8.ValidString(got))
+		}
+	}
+	if got := refusalMessage("short"); got != "short" {
+		t.Errorf("refusalMessage cut a short message: %q", got)
+	}
+}
+
+// The refusals still on the catch-all lead with their reason and fix, so
+// the 200 bytes it keeps hold them, behind the service's own prefix.
+func TestCatchAllRefusalsKeepTheirFix(t *testing.T) {
+	floor := models.Lifecycle{Serverless: true, StopIfIdleFor: 59*time.Second + 999*time.Millisecond}.ValidateWithBypassFloor(30*time.Second, 30*time.Second)
+	inClear := (&models.MountSpec{Type: models.MountTypeS3, Source: "b", Target: "/d",
+		Options: map[string]string{"extra_args": "a b c d e f g h i j k https://u:p@host/x"}}).ValidateSecretsPlacement()
+	for _, tc := range []struct {
+		name  string
+		err   error
+		wants []string
+	}{
+		{"stop_if_idle_for below the bypass floor", fmt.Errorf("invalid lifecycle: %w", floor),
+			[]string{"below the 1m30s floor", "raise it", "SB_HTTP_WAKE_DIRECT_BYPASS_ENABLED", "SB_L4_WAKE_DIRECT_BYPASS_ENABLED"}},
+		{"a credential in the clear", fmt.Errorf("mount 0: %w", inClear),
+			[]string{`options "extra_args" word 12 holds a URL`, "put it in credentials", "other processes can read them"}},
+	} {
+		c := Classify(tc.err)
+		if c.Kind != ErrKindUnclassified {
+			t.Fatalf("%s: %+v, want the catch-all", tc.name, c)
+		}
+		for _, w := range tc.wants {
+			if !strings.Contains(c.Message, w) {
+				t.Errorf("%s: %q lacks %q", tc.name, c.Message, w)
+			}
+		}
+	}
+}
+
+// The real refusals reach the client whole through every writer: the
+// recreate refusal with its code, the rclone one, and the start on a node
+// with another KMS key, with the sealed env key's code.
+func TestWriteStoreAwareErrorSendsRefusalsWhole(t *testing.T) {
+	recreate := fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, longReason(364))
+	rclone := (&models.MountSpec{Type: models.MountTypeRclone, Source: "r:b", Target: "/d",
+		Credentials: map[string]string{"rclone_conf": "[r]\ntype = s3\nenv_auth = true\n"}}).ValidateToolOptions()
+	// As the Firecracker driver words it: the sandbox's own key and issuer,
+	// never the node's (internal/runtime/firecracker
+	// TestConfidentialRefusalsNameNoNodeKey).
+	kms := fmt.Errorf("firecracker runtime: start sb-1: %w: its disk key is wrapped by KMS key %s for issuer %s, and this node uses another KMS key or issuer: "+
+		"start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's", models.ErrConfidentialUnavailable,
+		"arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", "https://issuer.example.com/aerolvm")
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+		fix    string
+	}{
+		{"recreate", recreate, http.StatusBadRequest, models.ErrorCodeFailoverRecreateUnavailable, "use failover.policy=none"},
+		{"rclone node credentials", fmt.Errorf("mount 0: %w", rclone), http.StatusBadRequest, "", "SB_MOUNTS_ALLOW_NODE_CREDENTIALS"},
+		{"kms key at start", kms, http.StatusConflict, models.ErrorCodeConfidentialUnavailable, "SB_IDENTITY_ISSUER_URL are the create's"},
+	} {
+		if !strings.Contains(tc.err.Error(), tc.fix) || len(tc.err.Error()) <= 200 {
+			t.Fatalf("%s: the case is not a long refusal with its fix: %v", tc.name, tc.err)
+		}
+		rec := httptest.NewRecorder()
+		WriteStoreAwareError(nil, rec, tc.err)
+		var body models.ErrorResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != tc.status || body.Code != tc.code || body.Error != tc.err.Error() {
+			t.Errorf("%s: %d %q %q; want %d %q and the whole text", tc.name, rec.Code, body.Code, body.Error, tc.status, tc.code)
+		}
+	}
+}
+
+// A KMS node's refusal of a confidential create with no AWS role ends with
+// models.ConfidentialNeedsAWSRole, past byte 200. `aerolvm k8s verify` and
+// the agent tools' role hint (internal/agenttools) look for that phrase, so
+// the refusal goes out whole: a 200-byte cut would drop it.
+func TestClassifyConfidentialRefusalKeepsTheRolePhrase(t *testing.T) {
+	refusal := models.RefuseConfidentialCreate(&models.CreateSandboxRequest{}, true)
+	if refusal == nil || len(refusal.Error()) <= 200 || !strings.HasSuffix(refusal.Error(), models.ConfidentialNeedsAWSRole) {
+		t.Fatalf("not the long refusal that ends with the role phrase: %v", refusal)
+	}
+	err := fmt.Errorf("create sandbox: %w", refusal)
+	c := Classify(err)
+	if c.Status != http.StatusConflict || c.Code != models.ErrorCodeConfidentialRefused {
+		t.Fatalf("status %d code %q, want 409 %q", c.Status, c.Code, models.ErrorCodeConfidentialRefused)
+	}
+	if c.Message != err.Error() || !strings.HasSuffix(c.Message, models.ConfidentialNeedsAWSRole) {
+		t.Fatalf("message (%d of %d bytes) = %q, want it whole, ending with %q", len(c.Message), len(err.Error()), c.Message, models.ConfidentialNeedsAWSRole)
+	}
+	t.Logf("the refusal is %d bytes; the phrase starts at byte %d", len(refusal.Error()), len(refusal.Error())-len(models.ConfidentialNeedsAWSRole))
+}
+
+// The exact edges of both caps: a message of the cap or less comes back
+// as it is (cutAtRune never reads past its end), one byte more is cut to
+// the cap. Before cutAtRune checked the length itself, a `>=` in truncate
+// or refusalMessage would have read message[200] of a 200-byte message.
+func TestCutEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cut  func(string) string
+		n    int
+		want int
+	}{
+		{"truncate 199", truncate, 199, 199},
+		{"truncate 200", truncate, 200, 200},
+		{"truncate 201", truncate, 201, 200},
+		{"refusalMessage 1023", refusalMessage, 1023, 1023},
+		{"refusalMessage 1024", refusalMessage, 1024, 1024},
+		{"refusalMessage 1025", refusalMessage, 1025, 1024},
+		{"cutAtRune at its max", func(s string) string { return cutAtRune(s, 200) }, 200, 200},
+		{"cutAtRune under its max", func(s string) string { return cutAtRune(s, 200) }, 7, 7},
+	} {
+		msg := strings.Repeat("m", tc.n)
+		if got := tc.cut(msg); got != msg[:tc.want] {
+			t.Errorf("%s: %d bytes, want %d", tc.name, len(got), tc.want)
+		}
+	}
+	// Through Classify: the catch-all at 200 and 201, a product refusal at
+	// 1024 and 1025 bytes.
+	for n, want := range map[int]int{200: 200, 201: 200} {
+		if got := Classify(errors.New(strings.Repeat("u", n))).Message; len(got) != want {
+			t.Errorf("unclassified %d bytes: sent %d, want %d", n, len(got), want)
+		}
+	}
+	prefix := models.ErrPlacementUnsatisfiable.Error() + ": "
+	for n, want := range map[int]int{1024: 1024, 1025: 1024} {
+		err := fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, strings.Repeat("p", n-len(prefix)))
+		if got := Classify(err).Message; len(err.Error()) != n || len(got) != want {
+			t.Errorf("placement refusal of %d bytes: sent %d, want %d", len(err.Error()), len(got), want)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -241,7 +242,7 @@ func TestCreate_NitroConfidentialSealedEnvRefused(t *testing.T) {
 	// either way before a VM.
 	f, _ := sealedEnvFixture(t, &fakeInit{})
 	f.driver.cfg.ConfidentialKMSKeyARN = ""
-	if err := f.driver.checkSealedEnv(sealTestEnv(t, testEnvKey)); !errors.Is(err, errNoSealedEnv) || !errors.Is(err, models.ErrRuntimeNotImplemented) {
+	if err := f.driver.checkSealedEnv("sb-1", sealTestEnv(t, testEnvKey)); !errors.Is(err, errNoSealedEnv) || !errors.Is(err, models.ErrRuntimeNotImplemented) {
 		t.Fatalf("checkSealedEnv without KMS = %v", err)
 	}
 }
@@ -305,4 +306,80 @@ func TestGuestMeasureSealedEnvJSON(t *testing.T) {
 	if (guestMeasure{}).awsCalls() != 0 || (guestMeasure{KMS: &confidential.KMS{}}).awsCalls() != 2 {
 		t.Fatal("awsCalls")
 	}
+}
+
+// A start or create this node refuses for its KMS key, its issuer or its
+// env key names the sandbox's own key (the caller's) and never this
+// node's: the API sends these refusals whole, and a worker's key can be
+// another customer's (a node shares only a fingerprint of it). This node's
+// values go to its log, with the sandbox's id.
+func TestConfidentialRefusalsNameNoNodeKey(t *testing.T) {
+	const (
+		nodeKMS    = "arn:aws:kms:eu-west-1:999988887777:key/node-kms-secret"
+		nodeIssuer = "https://issuer.node-only.example/x"
+		nodeEnv    = "arn:aws:kms:eu-west-1:999988887777:key/node-env-secret"
+		kmsLine    = "refused a confidential sandbox whose disk key this node's KMS key or issuer cannot open"
+		envLine    = "refused a sealed env sealed to another env key than this node's"
+	)
+	for _, tc := range []struct {
+		name   string
+		edit   func(f *driverFixture)
+		create bool // refused at create, not at start
+		own    string
+		leaks  []string
+		// logMsg names the refusal's own log line: its fields are checked
+		// on that line alone, as other lines of a start name the sandbox too.
+		logMsg string
+	}{
+		{"start: another KMS key", func(f *driverFixture) { f.driver.cfg.ConfidentialKMSKeyARN = nodeKMS }, false, testKMSKey, []string{nodeKMS, "999988887777"}, kmsLine},
+		{"start: another issuer", func(f *driverFixture) { f.driver.cfg.IdentityIssuerURL = nodeIssuer }, false, testKMSKey, []string{nodeIssuer, "node-only"}, kmsLine},
+		{"start: another env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = nodeEnv }, false, testEnvKey, []string{nodeEnv, "999988887777"}, envLine},
+		{"create: another env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = nodeEnv }, true, testEnvKey, []string{nodeEnv, "999988887777"}, envLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := sealedEnvFixture(t, &fakeInit{})
+			var logs bytes.Buffer
+			f.driver.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			var err error
+			if tc.create {
+				tc.edit(f)
+				_, err = sealedEnvCreate(f, "sb-env", sealTestEnv(t, testEnvKey))
+			} else {
+				if _, err := sealedEnvCreate(f, "sb-env", sealTestEnv(t, testEnvKey)); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.driver.Stop(context.Background(), "sb-env"); err != nil {
+					t.Fatal(err)
+				}
+				tc.edit(f)
+				_, err = f.driver.StartWithIdentityEnv(context.Background(), "sb-env", "sb-env", "tok", func(context.Context) (map[string]string, error) { return nil, nil })
+			}
+			if !errors.Is(err, models.ErrConfidentialUnavailable) || !strings.Contains(err.Error(), tc.own) || !strings.Contains(err.Error(), "this node uses another") {
+				t.Fatalf("refusal = %v, want confidential_unavailable naming the sandbox's own key %s", err, tc.own)
+			}
+			line := logLineWith(logs.String(), tc.logMsg)
+			for _, leak := range tc.leaks {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("the refusal names this node's %q: %v", leak, err)
+				}
+				if !strings.Contains(line, leak) {
+					t.Errorf("the refusal's log line lacks %q: %q\n%s", leak, line, logs.String())
+				}
+			}
+			if !strings.Contains(line, "sandbox_id=sb-env") {
+				t.Errorf("the refusal's log line does not name the sandbox: %q\n%s", line, logs.String())
+			}
+		})
+	}
+}
+
+// logLineWith is the first line of logs that holds msg, or "": a check of
+// one log line's fields that other lines cannot satisfy for it.
+func logLineWith(logs, msg string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, msg) {
+			return line
+		}
+	}
+	return ""
 }
