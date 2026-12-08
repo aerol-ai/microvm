@@ -70,7 +70,7 @@ says why.
 | Item | Scenario | Tag |
 |---|---|---|
 | (core `*-install`) | the chart in cluster mode with one Firecracker pool, 3 workers Serving in 2 zones | must |
-| `verify-kvm`, `verify-nitro`, `verify-conf` | `aerolvm k8s verify` passes, with probe sandboxes from a VM (`--probe-runtimes gvisor,<vm runtime>`) | must |
+| `verify-kvm`, `verify-nitro`, `verify-conf` | `aerolvm k8s verify` passes, with probe sandboxes from a VM (`--probe-runtimes gvisor,<vm runtime>`). The confidential pool probes from gVisor only: the probe runs a command in its sandbox, and the host can run no command in a sealed one (run m2e-1208a's `verify-conf` failed on it). The sealed guest's own network walls are a follow-up for `conf-proof` | must |
 | `*-runtimes-line` | verify's per-pool runtimes line (T13-B) names the pool, its VM runtime and its backend: `Firecracker on kvm`, `on nitro`, `on nitro, confidential` | must |
 | `*-preflight` | every worker's preflight prints `offers:` with the VM runtime, and its device checks are ok (`kvm`, `nested virt`; or `nitro enclaves`, `nitro memory pool`, `nitro kernel`) | must |
 | `*-runtimes-table` | `GET /v1/runtimes` says what the runtime table says (snapshots, pause, moves, warm pool; confidential only on the confidential install) | must |
@@ -93,7 +93,7 @@ says why.
 | `kvm-pause-resume` | both calls answer 2xx and the sandbox is `stopped` in between (a refused or empty stop never passes); after a 20 s pause and the start, the same boot ID, and a counter that went on from where it was (it must have grown: a count that has not moved is read again 2 s later, and a counter that died in the stop fails) but missed the pause. The counter is a process writing to `/dev/shm`, or to `/tmp` on an older guest that mounts no `/dev/shm` (both memory); with none running, `NOT-PROVEN` and why | must |
 | `kvm-snapshot` | a snapshot of a VM with a file; a new VM from it has the file | must |
 | `nitro-stop-start-disk` | both calls 2xx, `stopped` in between; the start boots again from the kept disk: the file is there, a new boot ID | must |
-| `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB | must |
+| `nitro-no-snapshot`, `nitro-min-memory`, `nitro-odd-memory` | clean refusals: a snapshot, 128 MiB, 513 MiB, each with the product's own words for it (`runtime not yet implemented on this build`, `needs memory_mb to be an even number, at least`) | must |
 | `nitro-cap` | past one worker's Nitro budget (5 VMs per vCPU, or the memory pool), a capacity refusal; every VM before it still answers | should |
 | - | Nitro memory snapshots, pause or live moves | not possible (AWS limit); covered by the refusals |
 
@@ -105,7 +105,7 @@ Each runs for both VM runtimes (`kvm-*` and `nitro-*`), except where a row says 
 |---|---|---|
 | `*-zones` | a VM on a worker in each of the two zones, each answering | must |
 | `kvm-failover` | a `failover.policy=recreate` VM; its worker pod deleted; made again on another worker | must |
-| `nitro-recreate-refused` | a `failover.policy=recreate` create on Nitro is refused with 400 and the product's reason: a Nitro VM's CPUs are in no cgroup of the node, so its runtime supervisor could not stop it if the node lost the cluster, and a recreated copy could run beside it (`Service.refuseUnfencedRecreate`, on every node that writes the lease file, as Kubernetes workers do). A VM made is a `FAIL`, as is any other answer | must |
+| `nitro-recreate-refused` | a `failover.policy=recreate` create on Nitro is refused with 400 and the product's reason: its runtime supervisor could not stop a Nitro VM alone if the node lost the cluster (a Nitro VM's CPUs are in no cgroup of the node), and a recreated copy could run beside it (`Service.refuseUnfencedRecreate`, on every node that writes the lease file, as Kubernetes workers do). The API returns the first 200 bytes of a message (`pkg/api/apihttp/classify.go`), which end before the words in parentheses, so the check matches `failover.policy=recreate is not available for runtime "firecracker-nitro" on this node` and `its runtime supervisor could not stop such a sandbox alone` (run m2e-1208a failed the right answer on the cut-off words). A VM made is a `FAIL`, as is any other answer | must |
 | `*-drain` | the drain can start: a Serving worker to drain (a `FAIL` when there is none). After the uncordon the kit waits (15 minutes at most) for the new worker on that machine, or, if Karpenter removes the empty machine (run m2e-1207b), on another one with the pool back to size | must |
 | `kvm-move-memory` | a worker's machine cordoned (decommission): the VM moves with its memory (same boot ID, the counter went on; with no counter running, `NOT-PROVEN` and why) | must |
 | `nitro-drain-no-policy` | the same drain on Nitro, with a VM that has no failover policy (Nitro refuses recreate VMs): the product does not move it (decommission tells its owner and stops it at the deadline), so its placement still names the drained worker, or, once the operator deletes the node, is orphaned from it (no owner, `orphaned`, `orphaned_owner_node_id` the drained worker). Moved elsewhere is a `FAIL`; a placement that cannot be read is `NOT-PROVEN`; its status is written down | must |
@@ -127,14 +127,15 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 | (core `conf-install`) | the chart in confidential mode, the KMS settings, and the cluster's issuer documents published where AWS STS reads them | must |
 | `conf-info` | `GET /v1/confidential`: available, with the sealed profile | must |
 | `conf-role-tag` | `PUT /v1/identity/roles/kms` allow-lists the role tag the run's role trusts | must |
+| `conf-issuer` | the cluster's issuer documents are published again before any sandbox: once servers sign at cluster version 25 or later (`GET /v1/cluster/upgrade/signing`, saved to `evidence/issuer-signing.json`) and the JWKS reads the same twice, 35 s apart. When signing turns on, the leader replaces the first identity key: a JWKS copied before that leaves STS unable to check a guest's token, and the guest gets no disk key | must |
 | `conf-image` | `python:3.12-alpine`'s digest read from ECR Public (a confidential create takes only an image named by digest) | must |
 | `conf-create-cli` | `aerolvm create --confidential=sealed --sealed-env ... --env-key-file ... --role-tag kms --aws-role-arn ...` makes a sandbox | must |
-| `conf-attest-release` | its audit log: a verified attestation and a token released after it | must |
+| `conf-attest-release` | its audit log: at least one verified attestation and at least one token released after it (a refreshed token makes more) | must |
 | `conf-no-exec` | an exec into the sealed sandbox is refused with the sealed profile's own message (a 409 alone could be "not running") | must |
-| `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256, its boot ID and a marker it wrote on its new disk at first boot, to a presigned S3 link that is itself in the sealed env | must |
+| `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256, its boot ID and a marker it wrote on its new disk at first boot, to a presigned S3 link that is itself in the sealed env. The link is SigV4, for the run's region, and is tried from this machine first, as the program sends its PUT (with a Content-Type), and read back: run m2e-1208a's was SigV2, which S3 refuses for such a PUT | must |
 | `conf-devshm` | the same `/dev/shm` and `/dev/mqueue` check in the sealed guest (#1664). No exec runs there, so the program sends what it finds with its first PUT | must |
-| `conf-stop-start`, `conf-stop-start-release` | a stop and a start: KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
-| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again | must |
+| `conf-stop-start`, `conf-stop-start-release` | a stop and a start, both answering 2xx and stopped in between (as `*-stop-start-disk` judges them): KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
+| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again. `conf-move-release` counts the target's own records (`node_id`): a node keeps the records it writes and the audit read asks only live nodes, so the drained worker's are `coverage.missing` (saved to `evidence/conf-move-release-coverage.json`) | must |
 | `kms-down` | the run's KMS pieces removed, both keys scheduled for deletion (`down` tries again if this fails) | must |
 | - | the host-tamper legs (another box, no box, an unknown agent, the open profile, the PCR20 hand-off) | later: each needs a sandboxd restart with other settings or a host file edit; all passed on EC2 (run #3) |
 | - | NitroTPM worker attestation (M3c) | later: the EKS AMI is not an attestable AMI |
@@ -224,8 +225,8 @@ or newer (`HELM=`), `terraform`, `jq`, `go`, `git`, `python3`, `dig`, `nc`, `cur
 and bash 4 or newer. The confidential phase's KMS helpers need boto3: they all
 run on `AEROL_PYTHON` when it is set, else on `python3`, and a run that makes
 KMS pieces (kms-up) or uses the presigned link (conf-proof) refuses to start,
-before anything is paid for, when that python has no boto3. `down` and
-`teardown` always run: without boto3 they write a loud `FAIL kms-down` and
+before anything is paid for, when that python has no boto3. A dry run refuses
+the same way. `down` and `teardown` always run: without boto3 they write a loud `FAIL kms-down` and
 exit 6, and the KMS leak check (AWS CLI) still lists what is left. The
 Nitro phases need AerolVM's guest files, checked against the commit's pins
 before anything is paid for:
@@ -251,8 +252,25 @@ M2E_GUEST_DIR=/tmp/guest HELM=<helm 3.8+> ./m2-eks.sh m2e-2 nitro confidential
 ./m2-eks.sh m2e-1 down
 ```
 
+Before anything is paid for, the local preflight builds and tries every
+local tool the planned steps use, and refuses the run (exit 2) if one
+fails, saying which: the local commands, `cost.py` as the cost check runs
+it, `../m4/n1-stats.py` (the `*-n1` steps), the aerolvm CLI (verify,
+conf-proof), envbox-seal (conf-proof: a test env sealed to a throwaway
+P-256 key and opened again), a SigV4 presigned link made offline (conf-proof),
+and AWS credentials that outlast the run (kms-up, conf-proof: the planned
+minutes x 1.25, and 30 more). It builds the two binaries once, into the
+run's folder; the steps never build mid-run. A dry run runs it for real
+(only the cluster and AWS calls are stubbed, and it reads no credentials),
+so `DRY_RUN=1 ... all` fails where a paid run would. `down`, `teardown`,
+`estimate` and `final` alone run none of it: cleanup always runs. Runs
+m2e-1207b (no boto3) and m2e-1208a (an envbox-seal build that could not
+work) each died hours in on a local tool. `M2E_PREBUILT=<dir>` takes
+envbox-seal and aerolvm from `<dir>` instead of building them; the kit's
+own tests use it, and the tools are tried all the same.
+
 Exit codes: 0 no `FAIL`; 2 refused (a bad setting, the gate, guest files
-that are not the commit's, an old AWS CLI); 3 past the ceiling; 5 stopped by
+that are not the commit's, an old AWS CLI, the local preflight); 3 past the ceiling; 5 stopped by
 the stop; 6 something left, the leak check could not run, or a spend past
 the stop; 7 a check failed; any other code is a core step that failed (the
 run is torn down); 129, 130, 143 a hangup, Ctrl-C or TERM. A `NOT-PROVEN`

@@ -77,7 +77,9 @@
 # guest files: gh run download <run> -n dist-nitro-guest-kernel -n
 # dist-nitro-guest-image -D <dir>), M2E_N1_COLD (20), M2E_N1_WARM (20),
 # M2E_N1_BURST (10), M2E_N1_EXEC (20), M2E_SPA_CYCLES (40),
-# M2E_SPA_IDLE (20), M2E_CAP_TRIES (24), M2E_GW_PORT (21430), M2E_PRICE_<NAME>.
+# M2E_SPA_IDLE (20), M2E_CAP_TRIES (24), M2E_GW_PORT (21430), M2E_PRICE_<NAME>,
+# M2E_PREBUILT (the kit's tests: a folder with envbox-seal and aerolvm
+# for the local preflight to try instead of building them).
 set -euo pipefail
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m2-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
 # ME: this file's folder (the checkout's m2-eks/, or .state/<name>/ for the
@@ -702,11 +704,14 @@ step_conf_install() {
 # publish_issuer: the cluster's two issuer documents (served by its
 # gateways) put where AWS STS reads them: the run's bucket, through
 # kms.env's presigned links, which are never printed. The first
-# confidential create waits for this (up's JWKS has no key).
+# confidential create waits for this (up's JWKS has no key). Only once the
+# keys have settled (issuer_ready). conf_install publishes, and conf_proof
+# again at its start.
 publish_issuer() {
-  [[ "$dry" == 1 ]] && { echo "dry-run: (PUT the cluster's /.well-known/openid-configuration and jwks.json to kms.env's presigned links, then read them back from the issuer)" >&2; return 0; }
+  [[ "$dry" == 1 ]] && { echo "dry-run: (wait until servers sign at cluster version 25+ and the JWKS reads the same 35 s apart; then PUT the cluster's /.well-known/openid-configuration and jwks.json to kms.env's presigned links, and read them back from the issuer)" >&2; return 0; }
   gw_keeper_start
   gw_up || { say "conf-install: no port-forward to the API"; return 1; }
+  issuer_ready || return 1
   local doc put iss tmp ok=1
   iss="$(kms_env ISSUER)"
   tmp="$(mktemp "$sd/.issuer.XXXXXX")"
@@ -719,6 +724,40 @@ publish_issuer() {
   rm -f "$tmp"
   if [[ "$ok" == 1 ]]; then say "conf-install: the cluster's issuer documents are public at the run's issuer"
   else say "conf-install: the issuer documents did not publish"; return 1; fi
+}
+# issuer_ready: servers sign tokens at cluster version 25 or later
+# (GET /v1/cluster/upgrade/signing, as ../m2/spb_move.py waits: a sealed
+# env's server record needs 25, and a confidential move needs servers
+# signing), then the JWKS the gateways serve reads the same twice, 35 s
+# apart. When signing turns on, the leader replaces the first identity key
+# (identity_server_signing.go): a JWKS copied before that leaves STS unable
+# to check the guests' new tokens, and they get no disk key. At most 15
+# minutes in all. The signing answer goes to evidence/issuer-signing.json.
+issuer_ready() {
+  local t0 body on fv j1 j2
+  t0="$(date +%s)"
+  while :; do
+    body="$(body_of "$(api GET /v1/cluster/upgrade/signing)")"
+    on="$(jq -r '.on // false' <<<"$body" 2>/dev/null || echo false)"
+    fv="$(jq -r '.active_fsm_ops_version // 0' <<<"$body" 2>/dev/null || echo 0)"
+    [[ "$on" == true && "$fv" =~ ^[0-9]+$ && "$fv" -ge 25 ]] && break
+    if (( $(date +%s) - t0 >= 900 )); then
+      echo "$body" | ev "$sd/evidence/issuer-signing.json"
+      say "issuer: servers do not sign at cluster version 25+ after 15 min (on=$on, version ${fv:-none}): not published"
+      return 1
+    fi
+    sleep 10
+  done
+  echo "$body" | ev "$sd/evidence/issuer-signing.json"
+  j1="$(curl -fsS -m 30 "http://127.0.0.1:$gw_lport/.well-known/jwks.json" 2>/dev/null || true)"
+  while :; do
+    sleep 35
+    j2="$(curl -fsS -m 30 "http://127.0.0.1:$gw_lport/.well-known/jwks.json" 2>/dev/null || true)"
+    [[ -n "$j2" && "$j1" == "$j2" ]] && break
+    if (( $(date +%s) - t0 >= 900 )); then say "issuer: the JWKS did not read the same 35 s apart within 15 min: not published"; return 1; fi
+    j1="$j2"
+  done
+  say "issuer: servers sign at cluster version $fv; the JWKS read the same 35 s apart"
 }
 
 # chart_off: the chart, its volumes and the worker namespace (the chart
@@ -811,7 +850,14 @@ step_kms_down() {
 # are ok.
 verify_pool() {
   local p="$1" rt="$2" want="$3" vf="$sd/evidence/verify-$1.txt" pf="$sd/evidence/$1-preflight.txt" w
-  M1LIB_PROBE_RUNTIMES="gvisor,$rt" verify "$p"
+  # The confidential pool probes from gVisor only: the probe runs a
+  # command in its sandbox, and the host can run no command in a sealed
+  # confidential one (run m2e-1208a's verify-conf failed on it). gVisor's
+  # walls on that pool are still probed; the sealed guest's own network
+  # walls are a follow-up for conf_proof.
+  local probes="gvisor,$rt"
+  [[ "$p" != conf ]] || probes=gvisor
+  M1LIB_PROBE_RUNTIMES="$probes" verify "$p"
   if [[ "$dry" == 1 ]] || grep -q "$(pool_label "${p/conf/nitro}").*$rt.*Firecracker on $want" "$vf"; then
     result PASS "$p-runtimes-line" "$(grep -m1 -o "$(pool_label "${p/conf/nitro}") ([0-9]*): [^;]*" "$vf" 2>/dev/null)"
   else result FAIL "$p-runtimes-line" "verify does not report the pool's runtimes as $rt on $want: $(grep -i -m1 'runtimes' "$vf" | masked | cut -c1-200)"; fi
@@ -1197,6 +1243,151 @@ cost_check() {
 }
 stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit 5; }
 
+# --- the local preflight ------------------------------------------------------------
+# local_preflight: every local tool the planned steps use, built and tried
+# before anything is paid for. Runs m2e-1207b (a python with no boto3,
+# boto3_check) and m2e-1208a (an envbox-seal build that could never work)
+# each died hours in, on a local tool. It builds the kit's two binaries
+# once, into $sd, from the build commit; the steps run what it built and
+# never build mid-run. A dry run runs it for real too: only cluster and
+# AWS calls are stubbed there, so a dry run fails where a paid run would.
+# A tool that fails refuses the run (exit 2) before anything starts, and
+# says which and why. A tool is tried only when a planned step uses it.
+# Never for an invocation of only down, teardown, estimate or final:
+# cleanup must always run (#1667). M2E_PREBUILT=<dir> takes envbox-seal and
+# aerolvm from <dir> instead of building them, for the kit's own tests (a
+# build in each would cost minutes); they are tried all the same.
+local_preflight() {
+  local s spend=0 failed=0
+  for s in "${steps[@]}"; do case "$s" in down|teardown|estimate|final) ;; *) spend=1 ;; esac; done
+  [[ "$spend" == 1 ]] || return 0
+  mkdir -p "$sd/preflight"
+  pf_try "local commands" pf_commands || failed=1
+  pf_try "cost.py, as the cost check after each step runs it" pf_cost || failed=1
+  if pf_planned '*-n1'; then pf_try "n1-stats.py" pf_n1_stats || failed=1; fi
+  if pf_planned '*-verify' conf-proof; then pf_try "the aerolvm CLI (verify, conf-proof)" pf_aerolvm || failed=1; fi
+  if pf_planned conf-proof; then pf_try "envbox-seal (conf-proof's sealed env)" pf_envbox_seal || failed=1; fi
+  if pf_planned conf-proof; then pf_try "a SigV4 PUT link (conf-proof's presign)" pf_presign || failed=1; fi
+  if pf_planned kms-up conf-proof; then pf_try "AWS credentials that outlast the run" pf_credentials || failed=1; fi
+  [[ "$failed" == 0 ]] || bad "the local preflight failed (above): a tool a planned step uses does not work on this machine; nothing was started (down alone never runs it)"
+}
+# pf_planned <pattern>...: a planned step matches one of the patterns.
+pf_planned() {
+  local s p
+  for s in "${steps[@]}"; do
+    for p in "$@"; do
+      # shellcheck disable=SC2053 # a pattern on purpose
+      [[ "$s" == $p ]] && return 0
+    done
+  done
+  return 1
+}
+# pf_try <what> <check>: one check, its output in $sd/preflight/<check>.txt.
+pf_try() {
+  local out="$sd/preflight/$2.txt"
+  if "$2" > "$out" 2>&1; then say "preflight: $1: ok ($(tail -n 1 "$out" | masked | cut -c1-160))"; return 0; fi
+  say "preflight: $1: FAILED (all of it in $out):"
+  tail -n 15 "$out" | masked >&2
+  return 1
+}
+pf_commands() {
+  local c miss=""
+  for c in jq perl python3 git tar curl base64 od awk sed; do command -v "$c" >/dev/null 2>&1 || miss+=" $c"; done
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || miss+=" sha256sum-or-shasum"
+  [[ -z "$miss" ]] || { echo "not on PATH:$miss"; return 1; }
+  [[ "$(jq -n '{a: 1} | .a')" == 1 ]] || { echo "jq does not run a filter"; return 1; }
+  echo "jq perl python3 git tar curl base64 od awk sed and a SHA-256 tool"
+}
+# pf_cost: cost.py as cost_check runs it, with nothing spent yet.
+pf_cost() {
+  : > "$sd/preflight/no-times"
+  "${COST[@]}" --phases "$phases" --running ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --ttl-hours "${M2E_TTL_HOURS:-0}" \
+    --cell-start 0 --cell-end 0 --times "$sd/preflight/no-times"
+}
+# pf_n1_stats: ../m4/n1-stats.py as n1_stats runs it, on three made-up
+# creates.
+pf_n1_stats() {
+  local out
+  printf 'N1 preflight-cold %s: %s ms\n' 1 1200 2 1300 3 1250 > "$sd/preflight/n1-sample.log"
+  out="$(python3 -I "$K8S/m4/n1-stats.py" "$sd/preflight/n1-sample.log" --need preflight-cold=3)" || { echo "$out"; return 1; }
+  echo "$out"
+  grep -q '^preflight-cold: n=3 failed=0 p50=1250 ' <<<"$out" || { echo "n1-stats.py read the sample wrong"; return 1; }
+  echo "read three creates: p50 1250 ms"
+}
+# pf_get <tool> <build>: the tool into $sd, built fresh from the build
+# commit (never an older invocation's), or copied from M2E_PREBUILT.
+pf_get() {
+  rm -f "$sd/$1"
+  if [[ -n "${M2E_PREBUILT:-}" ]]; then
+    [[ -x "$M2E_PREBUILT/$1" ]] || { echo "M2E_PREBUILT ($M2E_PREBUILT) has no $1"; return 1; }
+    cp "$M2E_PREBUILT/$1" "$sd/$1"
+  else "$2" || return 1; fi
+  [[ -x "$sd/$1" ]] || { echo "no $sd/$1 after the build"; return 1; }
+}
+pf_aerolvm() {
+  pf_get aerolvm aerolvm_build || return 1
+  "$sd/aerolvm" version
+}
+# pf_envbox_seal: a test env sealed by the binary conf_proof will use, with
+# its flags (seal_with), to a throwaway P-256 key, then opened with that
+# key: the env, the profile, the owner, the image and a command come back.
+pf_envbox_seal() {
+  local pd="$sd/preflight" pub box got
+  pf_get envbox-seal envbox_seal_build || return 1
+  pub="$("$sd/envbox-seal" -new-key "$pd/seal-test.key")" || return 1
+  box="$(printf '{"M2E_PREFLIGHT":"sealed-and-opened"}' |
+    seal_with "$sd/envbox-seal" "$pub" m2e-preflight-env-key "sha256:$(printf '%064d' 0)" m2e-preflight '["python3","-c","print(1)"]')" || return 1
+  got="$(printf '%s\n' "$box" | "$sd/envbox-seal" -open "$pd/seal-test.key")" || return 1
+  rm -f "$pd/seal-test.key"
+  jq -e '.env.M2E_PREFLIGHT == "sealed-and-opened" and .key_arn == "m2e-preflight-env-key" and .profile == "sealed"
+    and .owner == "m2e-preflight" and (.image | test("^sha256:0{64}$")) and (.command | test("^sha256:[0-9a-f]{64}$"))' <<<"$got" >/dev/null ||
+    { echo "the box opened to something else: $got"; return 1; }
+  echo "sealed a test env to a throwaway P-256 key and opened it again"
+}
+# pf_presign: presign_link, offline, with throwaway keys and no profile:
+# the link must be SigV4 (run m2e-1208a's was SigV2, and no PUT of the
+# program would have landed) and name the bucket as a virtual host.
+pf_presign() {
+  local url
+  url="$(unset AWS_PROFILE AWS_SESSION_TOKEN AWS_SECURITY_TOKEN
+    export AWS_ACCESS_KEY_ID=AKIAM2EPREFLIGHT0000 AWS_SECRET_ACCESS_KEY=m2e-preflight-throwaway AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
+    presign_link aerol-itest-m2e-preflight m2e/preflight)" || return 1
+  if [[ "$url" != "https://aerol-itest-m2e-preflight.s3."* || "$url" != *"X-Amz-Algorithm=AWS4-HMAC-SHA256"* ]]; then
+    echo "presign_link made no SigV4 virtual-host link: ${url%%\?*}"
+    return 1
+  fi
+  echo "a SigV4 link to the bucket's own host, made offline with throwaway keys"
+}
+# pf_credentials: the AWS credentials outlast the run: the planned minutes
+# (cost.py) x 1.25, and 30 more. E's PUT link is signed with them and used
+# until after its move, and kms-down and down need them at the end; a
+# session that ends part way leaves the proof unproven and the cleanup to
+# the timer. Keys that do not expire pass, saying so. A dry run reads no
+# credentials. The credentials pass through a pipe and a shell variable
+# only; only their expiry is read.
+pf_credentials() {
+  [[ "$dry" == 1 ]] && { echo "dry-run: a real run reads the credentials' expiry (aws configure export-credentials)"; return 0; }
+  local mins need creds exp left
+  "${COST[@]}" --phases "$phases" --ceiling "${M2E_CEILING:-12}" --ttl-hours "${M2E_TTL_HOURS:-0}" \
+    ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --json "$sd/preflight/estimate.json" > /dev/null || true
+  mins="$(jq -r '.minutes // empty' "$sd/preflight/estimate.json" 2>/dev/null || true)"
+  [[ "$mins" =~ ^[0-9]+$ ]] || { echo "cost.py gave no planned minutes"; return 1; }
+  need=$(( mins * 5 / 4 + 30 ))
+  creds="$(aws configure export-credentials --format process 2>/dev/null)" ||
+    { echo "aws configure export-credentials read no credentials: sign in first (this run needs about $need minutes of them)"; return 1; }
+  exp="$(jq -r '.Expiration // ""' <<<"$creds" 2>/dev/null || true)"
+  creds=""
+  if [[ -z "$exp" ]]; then echo "keys that do not expire: nothing to check (the run needs about $need minutes)"; return 0; fi
+  left="$(python3 -I -c 'import datetime, sys
+e = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+print(int((e - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 60))' "$exp")" || { echo "an expiry not read: $exp"; return 1; }
+  if (( left < need )); then
+    echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more): start a longer session, then run again"
+    return 1
+  fi
+  echo "the AWS credentials last $left more minutes; the run needs about $need"
+}
+
 # --- running steps -------------------------------------------------------------------
 # matrix_items [tag]: the items README.md's scenario matrix names, one per
 # line (some are patterns: *-zones): its rows under "## Scenario matrix"
@@ -1308,13 +1499,12 @@ stop_check() {
 # spend). Never down or teardown: they must always run and tear the
 # cluster down (a missing boto3 there is down_kms's loud FAIL and exit 6),
 # and the teardown on exit runs this script again with teardown. Not an
-# estimate either (no AWS call). A dry run makes no AWS call, so it only
-# says what a real run would do.
+# estimate either (no AWS call). A dry run refuses too, as the preflight
+# does: a dry run fails where a paid run would.
 kit_py_fix() { echo "install it for that python ($KIT_PY -m pip install boto3), or set AEROL_PYTHON to a python that has it"; }
 boto3_check() {
   [[ " ${steps[*]} " == *" kms-up "* || " ${steps[*]} " == *" conf-proof "* ]] || return 0
   "$KIT_PY" -I -c 'import boto3' >/dev/null 2>&1 && return 0
-  if [[ "$dry" == 1 ]]; then echo "dry-run: ($KIT_PY has no boto3: a real run would refuse here; $(kit_py_fix))" >&2; return 0; fi
   bad "the confidential phase's KMS helpers run on $KIT_PY, which has no boto3: $(kit_py_fix). Nothing was started"
 }
 boto3_check
@@ -1325,6 +1515,7 @@ if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
 fi
 # The guest files are the commit's, before anything is paid for.
 [[ "$needs_guest" == 1 || " ${steps[*]} " == *" kms-up "* ]] && guest_check
+local_preflight
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0
