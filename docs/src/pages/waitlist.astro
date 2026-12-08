@@ -1,0 +1,18 @@
+---
+// The waitlist page, linked from the header's "Join waitlist" button. It is
+// a full-width page (no docs sidebar), and the only page that loads
+// Cloudflare Turnstile, so other docs pages make no call to Cloudflare.
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import WaitlistForm from '../components/WaitlistForm.astro'
+---
+
+<StarlightPage
+  frontmatter={{
+    title: 'Join the waitlist',
+    description: 'Leave your email to join the AerolVM waitlist.',
+    template: 'splash',
+  }}
+>
+  <p>Leave your email and we will be in touch.</p>
+  <WaitlistForm />
+</StarlightPage>
