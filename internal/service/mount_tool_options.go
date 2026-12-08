@@ -64,8 +64,14 @@ func (s *Service) checkCallerMountTools(ctx context.Context, sandboxID string, s
 		}
 		ok, readErr := isPlatform(specs[i])
 		if readErr != nil {
-			// Not knowing whether it is a platform volume, refuse it.
-			return fmt.Errorf("mount %d: %w (and the sandbox's platform volume records could not be read: %v)", i, err, readErr)
+			// Not knowing whether it is a platform volume, refuse it. The
+			// read's error (the store's or the cluster's) goes to this
+			// node's log, not to the caller: some refusals reach the
+			// caller whole (models.ErrMountNodeCredentials).
+			if s.logger != nil {
+				s.logger.Warn("mount check: could not read the sandbox's platform volume records", "sandbox_id", sandboxID, "mount", i, "error", readErr)
+			}
+			return fmt.Errorf("mount %d: %w (and the sandbox's platform volume records could not be read)", i, err)
 		}
 		if !ok {
 			return fmt.Errorf("mount %d: %w", i, err)

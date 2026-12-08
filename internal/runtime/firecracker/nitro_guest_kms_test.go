@@ -240,23 +240,29 @@ func TestNitroConfidentialKMSStartGuestFails(t *testing.T) {
 
 // What a confidential start refuses before it spends anything: a disk
 // stopped with no wrapped key, a node whose key or issuer changed since,
-// a node that releases nothing.
+// a node that releases nothing. A changed key or issuer is the caller's to
+// act on (start it where they are the create's): confidential_unavailable,
+// which the API sends whole, as for the sealed env's key.
 func TestNitroConfidentialStartRefuses(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		edit func(f *driverFixture, m *sandboxSnapshotManifest)
-		want string
+		name        string
+		edit        func(f *driverFixture, m *sandboxSnapshotManifest)
+		want        string
+		unavailable bool
 	}{
-		{"no wrapped key", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure.WrappedKey = "" }, "cannot stop or start"},
-		{"no measure", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure = nil }, "cannot stop or start"},
+		{"no wrapped key", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure.WrappedKey = "" }, "cannot stop or start", false},
+		{"no measure", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure = nil }, "cannot stop or start", false},
 		{"another key", func(f *driverFixture, _ *sandboxSnapshotManifest) {
 			f.driver.cfg.ConfidentialKMSKeyARN = "arn:aws:kms:eu-west-1:111122223333:key/another"
-		}, "this node now uses key"},
-		{"nothing releases", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.SetGuestReleaser(nil) }, "nothing releases"},
-		{"no agent", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.cfg.ToolboxBinaryPath = "" }, "SB_TOOLBOX_BINARY_PATH"},
+		}, "this node now uses key", true},
+		{"another issuer", func(f *driverFixture, _ *sandboxSnapshotManifest) {
+			f.driver.cfg.IdentityIssuerURL = "https://id2.example.com"
+		}, "SB_IDENTITY_ISSUER_URL are the create's", true},
+		{"nothing releases", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.SetGuestReleaser(nil) }, "nothing releases", false},
+		{"no agent", func(f *driverFixture, _ *sandboxSnapshotManifest) { f.driver.cfg.ToolboxBinaryPath = "" }, "SB_TOOLBOX_BINARY_PATH", false},
 		{"the agent is gone", func(f *driverFixture, _ *sandboxSnapshotManifest) {
 			f.driver.cfg.ToolboxBinaryPath = filepath.Join(f.driver.cfg.ToolboxBinaryPath+".gone", "toolboxd")
-		}, "the agent drive"},
+		}, "the agent drive", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			init := &fakeInit{}
@@ -281,6 +287,9 @@ func TestNitroConfidentialStartRefuses(t *testing.T) {
 			_, err = f.driver.StartWithIdentityEnv(context.Background(), "sb-kms", "sb-kms", "tok", func(context.Context) (map[string]string, error) { return nil, nil })
 			if err == nil || !strings.Contains(err.Error(), tc.want) || len(init.boots) != 1 || len(f.client.restOrder) != 0 {
 				t.Fatalf("Start = %v, want %q, and no VM", err, tc.want)
+			}
+			if errors.Is(err, models.ErrConfidentialUnavailable) != tc.unavailable {
+				t.Fatalf("Start = %v: confidential_unavailable %v, want %v", err, !tc.unavailable, tc.unavailable)
 			}
 		})
 	}

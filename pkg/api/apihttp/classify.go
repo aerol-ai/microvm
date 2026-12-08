@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -88,18 +89,51 @@ const (
 type Classification struct {
 	Status     int
 	Code       string // models.ErrorResponse.Code; "" when none
-	Message    string // canonical message, already truncated
+	Message    string // canonical message, already cut (truncate, refusalMessage)
 	RetryAfter int    // seconds; 0 = no Retry-After header
 	Kind       ErrKind
 	LogLevel   slog.Level
 	Log        bool // emit LogLevel with the error; false = no log line
 }
 
+// truncate cuts a message that can carry text this server did not write
+// (a registry's or the Docker daemon's answer, a file path, a lower
+// layer's error) to 200 bytes. Surface only the top-level error message;
+// underlying causes (Docker daemon strings, file paths) stay in the server
+// log. The catch-all logs the whole error for that reason.
 func truncate(message string) string {
 	if len(message) > 200 {
-		return message[:200]
+		return cutAtRune(message, 200)
 	}
 	return message
+}
+
+// refusalMessage caps a refusal whose whole text this server wrote, such as
+// a create check naming its reason and its fix. Its reason or fix often
+// sits past 200 bytes, and the caller needs both, so it is sent whole. The
+// 1 KiB cap only bounds a long value the caller sent in, such as an image
+// name or a tag, that the text quotes.
+func refusalMessage(message string) string {
+	if len(message) > 1<<10 {
+		return cutAtRune(message, 1<<10)
+	}
+	return message
+}
+
+// TruncateMessage is truncate for a facade's own message that can carry
+// text this server did not write (Runloop's snapshot status).
+func TruncateMessage(message string) string { return truncate(message) }
+
+// cutAtRune keeps the first max bytes of message, less the start of a
+// UTF-8 character the cut would split: a split one reaches a JSON client
+// as U+FFFD. A UTF-8 character is at most 4 bytes, so it looks back at
+// most 3; text that is not UTF-8 there is cut at max-4.
+func cutAtRune(message string, max int) string {
+	cut := max
+	for cut > max-utf8.UTFMax && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut]
 }
 
 // Classify maps a service-layer error to its HTTP rendering. The mapping is
@@ -145,9 +179,11 @@ func Classify(err error) Classification {
 	// The operator's create policy (SB_CREATE_POLICY_FILE): a definite 403
 	// whose message names the rule, so the caller knows which limit it hit
 	// and a retry is pointless; and the fail-closed 503 while a set file has
-	// not loaded, which clears when the operator fixes it.
+	// not loaded, which clears when the operator fixes it. The policy's own
+	// words, sent whole: the images and require_non_root rules put the fix
+	// after the image name.
 	case errors.Is(err, models.ErrCreatePolicyDenied):
-		return Classification{Status: http.StatusForbidden, Code: models.ErrorCodeCreatePolicyDenied, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusForbidden, Code: models.ErrorCodeCreatePolicyDenied, Message: refusalMessage(err.Error())}
 	case errors.Is(err, service.ErrCreatePolicyInvalid):
 		return Classification{Status: http.StatusServiceUnavailable, Code: models.ErrorCodeCreatePolicyInvalid, Message: service.ErrCreatePolicyInvalid.Error(), Log: true, LogLevel: slog.LevelError}
 
@@ -160,6 +196,7 @@ func Classify(err error) Classification {
 	// not name.
 	// Retry-After is the node's own wait when the error carries it (its
 	// SB_IMAGE_PULL_FAILURE_BACKOFF, or what is left of a running backoff).
+	// Cut to 200 bytes: the error wraps the registry's own answer.
 	case errors.Is(err, models.ErrImagePullUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: imagePullRetryAfter(err), Code: models.ErrorCodeImagePullUnavailable, Message: truncate(err.Error()), Log: true, LogLevel: slog.LevelWarn}
 
@@ -256,6 +293,8 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 1, Message: "the node's root helper is at its limit of network calls in flight; retry shortly", Log: true, LogLevel: slog.LevelWarn}
 	case errors.Is(err, rootclient.ErrUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: "the node's root helper is unavailable; retry shortly", Log: true, LogLevel: slog.LevelError}
+	// Cut to 200 bytes, which this short text does not reach: the version
+	// in it is what the helper reports.
 	case errors.Is(err, rootclient.ErrUnsupported):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: truncate(err.Error()), Log: true, LogLevel: slog.LevelWarn}
 
@@ -293,13 +332,15 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, service.ErrConfidentialRefused):
 		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialRefused, Message: err.Error()}
-	// A confidential create no node can take: 409 with a code and no
-	// Retry-After, as for a placement rule; the message says what is
-	// missing.
+	// A confidential create no node can take, or a start this node cannot
+	// do (its env key or KMS key is not the create's): 409 with a code and
+	// no Retry-After, as for a placement rule. The message says what is
+	// missing and where to start it; with two key ARNs in it, that is past
+	// 200 bytes, so it is sent whole, as the invalid create's below.
 	case errors.Is(err, models.ErrConfidentialUnavailable):
-		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialUnavailable, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeConfidentialUnavailable, Message: refusalMessage(err.Error())}
 	case errors.Is(err, models.ErrInvalidConfidential):
-		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusBadRequest, Message: refusalMessage(err.Error())}
 	case errors.Is(err, service.ErrEgressPolicyBusy):
 		return Classification{Status: http.StatusConflict, RetryAfter: 1, Message: err.Error()}
 	case errors.Is(err, service.ErrPublicTrafficDisabled):
@@ -309,7 +350,8 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrWarmPoolNotFound):
 		return Classification{Status: http.StatusNotFound, Message: "warm pool not found"}
 	case errors.Is(err, models.ErrWarmPoolInvalid):
-		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error())}
+		// Its own checks' words, quoting an image name of up to 512 bytes.
+		return Classification{Status: http.StatusBadRequest, Message: refusalMessage(err.Error())}
 	case errors.Is(err, service.ErrWarmPoolLimit):
 		return Classification{Status: http.StatusConflict, Message: service.ErrWarmPoolLimit.Error()}
 	case errors.Is(err, service.ErrWarmPoolsUnavailable):
@@ -320,9 +362,11 @@ func Classify(err error) Classification {
 	// Cloud identity per sandbox (plans/sandbox-cloud-identity.md): a tag
 	// not on the allow list, or a caller below its role, is 403 (D1.5);
 	// too many rotations inside the JWKS window is 409; a bad option, or
-	// identity on a deployment that is no issuer, is 400.
+	// identity on a deployment that is no issuer, is 400. The denial is the
+	// service's own words, sent whole; the invalid and unavailable ones wrap
+	// errors from the cluster and the store, so they keep the 200-byte cut.
 	case errors.Is(err, service.ErrIdentityRoleDenied):
-		return Classification{Status: http.StatusForbidden, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusForbidden, Message: refusalMessage(err.Error())}
 	case errors.Is(err, cloudidentity.ErrTooManyKeys):
 		return Classification{Status: http.StatusConflict, Message: cloudidentity.ErrTooManyKeys.Error()}
 	case errors.Is(err, service.ErrIdentityInvalid), errors.Is(err, service.ErrIdentityDisabled):
@@ -381,6 +425,7 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrBuildInvalid):
 		return Classification{Status: http.StatusBadRequest, Message: err.Error()}
 	case errors.Is(err, service.ErrImageDigest):
+		// Cut to 200 bytes: it wraps the image reference parser's errors.
 		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error())}
 
 	// Firecracker template + wasm module + js bundle sentinels.
@@ -418,6 +463,13 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: customDomainProofRetryAfterSeconds, Message: err.Error()}
 	case errors.Is(err, models.ErrMountOperatorOnly):
 		return Classification{Status: http.StatusForbidden, Message: err.Error()}
+	// A mount whose rclone settings would act as this node's own cloud
+	// identity, which the operator has not allowed: the caller's to fix, so
+	// a 400 like the catch-all it was, but sent whole, as the fix (its own
+	// credentials, or the operator's SB_MOUNTS_ALLOW_NODE_CREDENTIALS) is
+	// past 200 bytes.
+	case errors.Is(err, models.ErrMountNodeCredentials):
+		return Classification{Status: http.StatusBadRequest, Message: refusalMessage(err.Error())}
 
 	// WASM module resolution taxonomy.
 	case errors.Is(err, wasmmod.ErrModuleNotFound):
@@ -436,22 +488,28 @@ func Classify(err error) Classification {
 	// Team quotas (plan item P2): 429 with a code naming the limit, and no
 	// Retry-After: only a delete or a raised quota frees the room.
 	case errors.Is(err, models.ErrTeamQuotaExceeded):
-		return Classification{Status: http.StatusTooManyRequests, Code: models.ErrorCodeTeamQuotaExceeded, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusTooManyRequests, Code: models.ErrorCodeTeamQuotaExceeded, Message: refusalMessage(err.Error())}
 	case errors.Is(err, models.ErrTeamQuotaNotFound):
 		return Classification{Status: http.StatusNotFound, Message: "team quota not found"}
 	case errors.Is(err, service.ErrTeamQuotaUnavailable):
+		// Cut to 200 bytes: it wraps the quota store's and the cluster's
+		// errors.
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Message: truncate(err.Error()), Log: true, LogLevel: slog.LevelWarn}
 
 	// Capacity / placement.
 	// A placement rule no node satisfies: 409 with a code and no
 	// Retry-After, because waiting does not give a node a label
-	// (plans/placement-rules.md P1.4). The message names the rule.
+	// (plans/placement-rules.md P1.4). The message names the rule, sent
+	// whole, as the create forwarder (clustercreate) sends it.
 	case errors.Is(err, models.ErrPlacementUnsatisfiable):
-		return Classification{Status: http.StatusConflict, Code: models.ErrorCodePlacementUnsatisfiable, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodePlacementUnsatisfiable, Message: refusalMessage(err.Error())}
 	// A create that names no runtime, bound to one node whose default is
 	// weaker than this deployment's: 409, no Retry-After, as for a rule.
+	// The runtime to name comes last, so it is sent whole.
 	case errors.Is(err, models.ErrDefaultRuntimeTooWeak):
-		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeDefaultRuntimeTooWeak, Message: truncate(err.Error())}
+		return Classification{Status: http.StatusConflict, Code: models.ErrorCodeDefaultRuntimeTooWeak, Message: refusalMessage(err.Error())}
+	// Cut to 200 bytes: it wraps the admitter's reasons and other nodes'
+	// answers, and the Retry-After is what the caller acts on.
 	case errors.Is(err, capacity.ErrCapacityExceeded), errors.Is(err, cluster.ErrCapacityExceeded):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CapacityRetryAfterSeconds, Message: truncate(err.Error()), LogLevel: slog.LevelInfo, Log: true}
 	case errors.Is(err, cluster.ErrCreateBackpressure):
@@ -479,12 +537,21 @@ func Classify(err error) Classification {
 	// it or learned where it moved.
 	case errors.Is(err, service.ErrOwnershipFenced):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds, Message: "this sandbox's node has lost contact with the cluster, so the sandbox is paused; retry shortly"}
+	// A failover.policy=recreate create of a runtime this node cannot stop
+	// alone if it loses touch with the cluster: a 400 like every create
+	// check, with a code, and sent whole: the reason and the fix (another
+	// policy or runtime) are past 200 bytes.
+	case errors.Is(err, service.ErrRecreateUnfenceable):
+		return Classification{Status: http.StatusBadRequest, Code: models.ErrorCodeFailoverRecreateUnavailable, Message: refusalMessage(err.Error())}
 
 	// A server's refusal of a call this node forwarded, about the request
-	// itself: the caller gets the server's status, not a guess.
+	// itself: the caller gets the server's status, not a guess. Cut to 200
+	// bytes: the text is that server's, and can wrap anything.
 	case cluster.ForwardedStatus(err) != 0:
 		return Classification{Status: cluster.ForwardedStatus(err), Message: truncate(err.Error())}
 
+	// Everything else: 400, cut to 200 bytes (truncate), the whole error in
+	// the log.
 	default:
 		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error()), Kind: ErrKindUnclassified, LogLevel: slog.LevelWarn, Log: true}
 	}
@@ -507,6 +574,8 @@ func (c Classification) SetRetryAfter(w http.ResponseWriter) {
 	}
 }
 
+// idempotencyKeyReusedMessage names the key, cut to 200 bytes: the key is the
+// caller's own, of any length, and the code says what happened.
 func idempotencyKeyReusedMessage(err error) string {
 	var reused *models.IdempotencyKeyReusedError
 	if errors.As(err, &reused) {

@@ -71,6 +71,25 @@ func TestRefuseUnfencedRecreate(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "failover.policy=recreate is not available for runtime \""+tc.runtime+"\"") {
 			t.Errorf("%s: message %q", tc.name, err)
 		}
+		// The API classifies it by the sentinel (400, its own code, the
+		// whole text).
+		if err != nil && !errors.Is(err, ErrRecreateUnfenceable) {
+			t.Errorf("%s: %v is not ErrRecreateUnfenceable", tc.name, err)
+		}
+	}
+}
+
+// The refusal reads as it did before it had a sentinel: a client or a log
+// search that matched its words still does.
+func TestRecreateRefusalTextUnchanged(t *testing.T) {
+	svc, _, _ := newLeaseService(t, newFreezeRuntime())
+	svc.cfg.OwnershipLeaseFile = filepath.Join(t.TempDir(), "ownership-lease")
+	err := svc.refuseUnfencedRecreate(&models.Failover{Policy: models.FailoverPolicyRecreate}, models.RuntimeFirecrackerNitro)
+	const want = `failover.policy=recreate is not available for runtime "firecracker-nitro" on this node: if the node lost touch with the cluster, ` +
+		`its runtime supervisor could not stop such a sandbox alone (a Nitro VM's CPUs are not in any cgroup of this node), ` +
+		`so it could run on here after being recreated elsewhere; use failover.policy=none, or a container or Firecracker runtime`
+	if err == nil || err.Error() != want {
+		t.Fatalf("refusal = %v, want %q", err, want)
 	}
 }
 
@@ -83,7 +102,7 @@ func TestCreateRefusesAnUnfencedRecreate(t *testing.T) {
 		Image: "registry.example/mod:1", Runtime: models.RuntimeWasm,
 		Failover: &models.Failover{Policy: models.FailoverPolicyRecreate},
 	})
-	if err == nil || !strings.Contains(err.Error(), "failover.policy=recreate is not available for runtime \"wasm\"") {
+	if err == nil || !strings.Contains(err.Error(), "failover.policy=recreate is not available for runtime \"wasm\"") || !errors.Is(err, ErrRecreateUnfenceable) {
 		t.Fatalf("create = %v, want the recreate refusal", err)
 	}
 }

@@ -989,9 +989,13 @@ func (d *Driver) confidentialStartMeasure(sandboxID string, manifest *sandboxSna
 	if m == nil || m.KMS == nil || m.WrappedKey == "" || m.SandboxID != sandboxID || manifest.HasOverlay {
 		return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, errConfidentialStop)
 	}
+	// A refusal the caller can act on (start it where the create's key and
+	// issuer are), as for the sealed env's key below: the same 409, which
+	// sends its whole text. As a 400 it was cut to 200 bytes, before the
+	// fix.
 	if m.KMS.KeyARN != d.cfg.ConfidentialKMSKeyARN || m.KMS.Issuer != d.cfg.IdentityIssuerURL {
-		return nil, fmt.Errorf("firecracker runtime: start %s: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's",
-			sandboxID, m.KMS.KeyARN, m.KMS.Issuer, d.cfg.ConfidentialKMSKeyARN, d.cfg.IdentityIssuerURL)
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's",
+			sandboxID, models.ErrConfidentialUnavailable, m.KMS.KeyARN, m.KMS.Issuer, d.cfg.ConfidentialKMSKeyARN, d.cfg.IdentityIssuerURL)
 	}
 	if err := d.checkConfidential(); err != nil {
 		return nil, err
