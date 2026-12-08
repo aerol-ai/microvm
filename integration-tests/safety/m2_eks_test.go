@@ -171,6 +171,11 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		"preflight: the aerolvm CLI (verify, conf-proof): ok", "preflight: envbox-seal (conf-proof's sealed env): ok (sealed a test env to a throwaway P-256 key and opened it again)",
 		"preflight: a SigV4 PUT link (conf-proof's presign): ok", "preflight: AWS credentials that outlast the run: ok (dry-run:",
 		"m2/spa-pod.sh --api http://aerolvm-gateway.aerolvm-system:21212 --token aerolvm-system/aerolvm-admin/token",
+		// Around SP-A's bench, each worker's CPU counters and, after it, its
+		// cgroup setup: said, not read.
+		"dry-run: kubectl exec aerolvm-worker-a -c agent -- sh: its cgroup's cpu.max and cpu.stat",
+		"dry-run: kubectl exec aerolvm-worker-c -c runtime -- sh: its cgroup's cpu.max and cpu.stat",
+		"dry-run: kubectl exec aerolvm-worker-b -c agent -- its cgroup2 mount and the VMs' cgroup",
 		"bash /bench/vm-bench.sh warm 20",
 		// The failover and the drain go through the worker's delete guard
 		// and the machine's cordon.

@@ -22,6 +22,14 @@ Stdlib only. Prints "SPA ..." lines (the user data copies them to the
 serial console) and writes /root/spa-<phase>.json. Times are the API round
 trip on the node and the server's create time from Server-Timing. Every
 sandbox it makes, it deletes.
+
+Each set of creates (cold, template, warm) also gets each Server-Timing
+stage's p50 and p90 over the creates it counts ("SPA warm stage
+svc_persist p50=8.1 p90=9.0 n=20"), and its time split the same way: the
+client round trip, the worker's time (the create stage) and, in cluster
+mode, the cluster's cost (stage_table). The warm verdict's bar stays end to
+end; an INFO line after it gives the worker's and the cluster's p50s, so a
+miss shows where the time went.
 """
 import argparse
 import json
@@ -233,8 +241,11 @@ def vmm_exit_tail(sid, chars=1500):
 def creates(label, body, n, gap=0.0, keep_stage=None, samples=None):
     """n creates one after another, each deleted before the next. samples,
     when given, gets each create's time, Server-Timing stages, the VMs
-    running just before it (live_vms) and its delete's HTTP status."""
-    api, server, failures, hits, notes, all_api = [], [], 0, 0, [], []
+    running just before it (live_vms) and its delete's HTTP status. The
+    last value returned is stage_table's, over the creates in api: every
+    create's stages are kept, not only the first one's (M2 (a): the EKS
+    warm p50 of 98-102 ms, against 86 ms on kind, could not be split)."""
+    api, server, failures, hits, notes, all_api, rows = [], [], 0, 0, [], [], []
 
     def drop(sid):
         code = delete(sid)
@@ -264,6 +275,7 @@ def creates(label, body, n, gap=0.0, keep_stage=None, samples=None):
                 continue
             hits += 1
         api.append(ms)
+        rows.append({"ms": ms, "stages": {k: v[0] for k, v in st.items() if v[0] is not None}})
         if "create" in st and st["create"][0] is not None:
             server.append(st["create"][0])
         if i == 0 or (keep_stage and hits == 1):
@@ -273,7 +285,75 @@ def creates(label, body, n, gap=0.0, keep_stage=None, samples=None):
         drop(sid)
         if gap:
             time.sleep(gap)
-    return api, server, failures, hits, notes, all_api
+    return api, server, failures, hits, notes, all_api, stage_table(label, rows)
+
+
+# The cluster's own stages on a create (pkg/api/clustercreate and
+# pkg/api/v1/cluster_handler.go): the router picks a worker
+# (cluster_place) and writes the reservation, a Raft write
+# (cluster_reserve); the worker promotes it once the sandbox is made, the
+# other Raft write (cluster_promote, inside the worker's create stage). A
+# router that sends the create on to another node times that round trip as
+# cluster_forward, with the worker's create in it.
+CLUSTER_STAGES = ("cluster_place", "cluster_reserve", "cluster_promote")
+
+
+def split(row):
+    """One create's time, split: the client's round trip; the worker's time,
+    the create stage (it starts once a worker is chosen, and holds the VM's
+    create, fc_warm and all after it, and cluster_promote); the hop,
+    cluster_forward less create (router to worker and back), 0 when the
+    router made the sandbox itself; and the cluster's cost, cluster_place +
+    cluster_reserve + cluster_promote + hop. A value with nothing to read it
+    from is None: the worker's with no create stage, the hop and the
+    cluster's on a single node, which has no cluster stage."""
+    st = row["stages"]
+    worker = st.get("create")
+    hop = None
+    if "cluster_forward" in st and worker is not None:
+        hop = max(0.0, st["cluster_forward"] - worker)
+    elif any(k in st for k in CLUSTER_STAGES):
+        hop = 0.0
+    cluster = None
+    if hop is not None:
+        cluster = sum(st.get(k, 0.0) for k in CLUSTER_STAGES) + hop
+    return {"client": row["ms"], "worker": worker, "hop": hop, "cluster": cluster}
+
+
+SPLIT_LINES = (
+    ("client", "client round trip", ""),
+    ("worker", "worker time", " (the create stage)"),
+    ("hop", "hop", " (cluster_forward - create)"),
+    ("cluster", "cluster cost", " (cluster_place + cluster_reserve + cluster_promote + hop)"),
+)
+
+
+def stage_table(label, rows):
+    """Prints, over rows (one a counted create: its round trip and its
+    stages), each Server-Timing stage's p50 and p90, a line a stage in the
+    order the server wrote them, then the split's (split) the same way.
+    Returns them for the results file: {"stages": {name: {...}}, "split":
+    {"client"|"worker"|"hop"|"cluster": {...}}}. A stage only some creates
+    have (svc_egress_join, a miss's fc_load) says how many."""
+    names = []
+    for r in rows:
+        for k in r["stages"]:
+            if k not in names:
+                names.append(k)
+    table = {"stages": {}, "split": {}}
+    for k in names:
+        vals = [r["stages"][k] for r in rows if k in r["stages"]]
+        table["stages"][k] = {"p50_ms": pct(vals, 50), "p90_ms": pct(vals, 90), "n": len(vals)}
+        say("%s stage %s p50=%s p90=%s n=%d" % (label, k, pct(vals, 50), pct(vals, 90), len(vals)))
+    splits = [split(r) for r in rows]
+    for key, name, what in SPLIT_LINES:
+        vals = [s[key] for s in splits if s[key] is not None]
+        table["split"][key] = {"p50_ms": pct(vals, 50), "p90_ms": pct(vals, 90), "n": len(vals)}
+        if vals:
+            say("%s %s p50=%s p90=%s n=%d%s" % (label, name, pct(vals, 50), pct(vals, 90), len(vals), what))
+        elif rows:
+            say("%s %s: none%s" % (label, name, " (no create stage)" if key == "worker" else " (no cluster stage: a single node)"))
+    return table
 
 
 def phase_base(a):
@@ -285,7 +365,8 @@ def phase_base(a):
     say("first cold create (image pull, not counted): %.0f ms err=%s" % (ms, err))
     delete(sid)
 
-    api, server, fails, _, notes, _ = creates("cold", base, n)
+    api, server, fails, _, notes, _, table = creates("cold", base, n)
+    results["stages"] = {"cold": table}
     results["cold"] = summary("cold create (OCI image -> rootfs -> boot)", api,
                               server=summary("cold create, server time", server)["p50_ms"],
                               failures=fails, notes=notes[:3])
@@ -313,7 +394,8 @@ def phase_base(a):
         return results
 
     tbody = dict(base, template_id=tid)
-    api, server, fails, _, notes, _ = creates("template", tbody, n)
+    api, server, fails, _, notes, _, table = creates("template", tbody, n)
+    results["stages"]["template"] = table
     results["template"] = summary("template-snapshot create", api,
                                   server=summary("template-snapshot create, server time", server)["p50_ms"],
                                   failures=fails, notes=notes[:3])
@@ -475,7 +557,7 @@ def phase_warm(a):
     time.sleep(WARM_SETTLE)
     # A gap between samples lets the refiller put each claimed VMM back.
     samples = []
-    api, server, fails, hits, notes, all_api = creates("warm", body, a.samples, gap=WARM_GAP, keep_stage="fc_warm", samples=samples)
+    api, server, fails, hits, notes, all_api, table = creates("warm", body, a.samples, gap=WARM_GAP, keep_stage="fc_warm", samples=samples)
     res = summary("warm-pool create (hits only)", api,
                   server=summary("warm-pool create, server time (hits only)", server)["p50_ms"],
                   hits=hits, misses=notes.count("miss"), failures=fails, depth=a.depth)
@@ -489,6 +571,20 @@ def phase_warm(a):
     ok = p50 is not None and p50 < WARM_GO_MS and hits > 0
     say("VERDICT warm create p50 %s ms over %d hits of %d (go: under %g ms) -> %s"
         % (p50, hits, a.samples, WARM_GO_MS, "PASS" if ok else "FAIL"))
+    # The bar stays end to end (the owner's); this says where its time went,
+    # pass or fail: on the worker, or in the cluster's own steps (on EKS
+    # about 17-19 ms the kind cluster's single node never pays). The two
+    # are not parts of a sum: cluster_promote runs on the worker, so it is
+    # in both.
+    sp = table["split"]
+    if not hits:
+        say("INFO warm create: no warm hits, so no worker time or cluster cost to give")
+    elif sp["cluster"]["n"]:
+        say("INFO warm create p50 %s ms, end to end: worker time p50 %s ms, cluster cost p50 %s ms (the two overlap by cluster_promote)"
+            % (p50, sp["worker"]["p50_ms"], sp["cluster"]["p50_ms"]))
+    else:
+        say("INFO warm create p50 %s ms, end to end: worker time p50 %s ms, cluster cost p50 none (a single node)"
+            % (p50, sp["worker"]["p50_ms"]))
     if not ok:
         # A miss has no fc_warm stage; its stages show the cold path it took
         # (fc_load: a snapshot load), and the vars say whether the pool
@@ -496,7 +592,7 @@ def phase_warm(a):
         for smp in samples[:3]:
             say("warm sample %d: %s ms; %s" % (smp["i"], smp["ms"], json.dumps(smp["stages"], sort_keys=True)[:400]))
         say_vars("warm")
-    return {"leg": a.leg, "warm": res}
+    return {"leg": a.leg, "warm": res, "stages": {"warm": table}}
 
 
 def main():
@@ -517,7 +613,10 @@ def main():
         sys.exit(1)
     res = phase_base(a) if a.phase == "base" else phase_warm(a)
     json.dump(res, open("%s/spa-%s.json" % (HOME, a.phase), "w"), indent=1)
-    say("RESULT %s %s" % (a.phase, json.dumps(res, separators=(",", ":"))[:3000]))
+    # The stage tables go to the file only: their SPA stage lines are out
+    # already, and with them the RESULT line would be cut before the rest.
+    brief = {k: v for k, v in res.items() if k != "stages"}
+    say("RESULT %s %s" % (a.phase, json.dumps(brief, separators=(",", ":"))[:3000]))
 
 
 if __name__ == "__main__":
