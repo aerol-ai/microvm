@@ -12,6 +12,8 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/auditexport"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
 // deniedMembersCluster is stubMembersCluster with a deny set: the node ids
@@ -105,17 +107,46 @@ func TestListSecretAuditMarksRemovedNodes(t *testing.T) {
 	}
 }
 
-// With no audit export set up, a removed node's records went with it: the
-// hint says so instead of pointing at an export that does not exist.
-func TestSecretAuditRemovedHintWithoutAnExport(t *testing.T) {
-	s := &Service{}
-	if hint := s.secretAuditRemovedHint("sb-1"); !strings.Contains(hint, "no audit export is set up") ||
-		!strings.Contains(hint, "lost") || strings.Contains(hint, "aerolvm audit search") {
-		t.Fatalf("hint without an export = %q", hint)
-	}
-	setAuditExporter(s, &maliciousOffsetExporter{})
-	if hint := s.secretAuditRemovedHint("sb-1"); !strings.Contains(hint, "only in the audit export") ||
-		!strings.Contains(hint, "--sandbox sb-1") {
-		t.Fatalf("hint with an export = %q", hint)
+// namedBackend is an export connector that only has a name.
+type namedBackend string
+
+func (b namedBackend) Name() string                                  { return string(b) }
+func (namedBackend) Export(context.Context, auditexport.Batch) error { return nil }
+func (namedBackend) Healthy(context.Context) error                   { return nil }
+
+// The hint speaks for this node only, so each sentence must hold whatever
+// the removed nodes did: it never claims the records are lost, nor that
+// they are in an export, outright. A connector that keeps records on the
+// node (stdout, file) or a noop exporter is no off-node export.
+func TestSecretAuditRemovedHint(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ex      controlplane.AuditExporter
+		backend auditexport.Backend
+		offNode bool
+	}{
+		{name: "no exporter"},
+		{name: "the noop exporter", ex: controlplane.Noop().AuditExporter},
+		{name: "a file connector: on this node", ex: &maliciousOffsetExporter{}, backend: namedBackend(auditexport.BackendFile)},
+		{name: "a stdout connector: on this node", ex: &maliciousOffsetExporter{}, backend: namedBackend(auditexport.BackendStdout)},
+		{name: "an s3 connector", ex: &maliciousOffsetExporter{}, backend: namedBackend(auditexport.BackendS3), offNode: true},
+		{name: "a webhook connector", ex: &maliciousOffsetExporter{}, backend: namedBackend(auditexport.BackendWebhook), offNode: true},
+		{name: "a programmatic exporter (a managed build)", ex: &maliciousOffsetExporter{}, offNode: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Service{auditBackend: tc.backend}
+			setAuditExporter(s, tc.ex)
+			hint := s.secretAuditRemovedHint("sb-1")
+			if !strings.Contains(hint, "aerolvm audit search --export <your export> --since <start> --sandbox sb-1") ||
+				!strings.Contains(hint, "if ") || strings.Contains(hint, "no audit export is set up") {
+				t.Fatalf("hint = %q: it must point at the search and hold either way", hint)
+			}
+			if got := !strings.Contains(hint, "this node has no off-node audit export"); got != tc.offNode {
+				t.Fatalf("hint = %q: off-node export %v, want %v", hint, got, tc.offNode)
+			}
+			if !tc.offNode && !strings.Contains(hint, "if not, they were lost with them") {
+				t.Fatalf("hint = %q: does not say the records may be gone", hint)
+			}
+		})
 	}
 }

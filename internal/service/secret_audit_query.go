@@ -21,6 +21,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
@@ -74,9 +75,10 @@ type SecretAuditCoverage struct {
 	// Removed are nodes that hold records for the sandbox and were deleted
 	// from the cluster (a decommission, or `aerolvm delete node`). They will
 	// never answer again, so asking again cannot fill the page: their
-	// records are only in the audit export, if one is set up. Hint says
-	// which. The deny set forgets a deleted node once its certificates
-	// have all expired (about 90 days), and it is then listed as missing.
+	// records are only in the audit export, if they shipped to one. Hint
+	// says where to search, and that they are lost if there was none.
+	// The deny set forgets a deleted node once its certificates have all
+	// expired (about 90 days), and it is then listed as missing.
 	// Absent when empty, so a page without one reads as before.
 	Removed []string `json:"removed,omitempty"`
 	Hint    string   `json:"hint,omitempty"`
@@ -953,16 +955,35 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 	return SecretAuditPage{Events: merged, Coverage: coverage, NextCursor: nextCursor}, nil
 }
 
-// secretAuditRemovedHint tells a reader where a removed node's records are.
-// With an audit export set up on this node, they are only there. Without
-// one they were on the removed nodes' disks alone, and went with them.
+// secretAuditRemovedHint tells a reader where a removed node's records may
+// be. This node can only speak for itself: the removed nodes may have
+// shipped to an export it does not have, or not to the one it has (an
+// export set only in worker.extraEnv reaches workers alone). So each
+// sentence holds either way, and this node's own off-node export only
+// picks the more likely one first.
 func (s *Service) secretAuditRemovedHint(sandboxID string) string {
-	if ex := s.getAuditExporter(); ex != nil && (controlplane.Provider{AuditExporter: ex}).HasAuditExporter() {
-		return "the removed nodes left the cluster; their records for this sandbox are only in the audit export: " +
-			"aerolvm audit search --export <your export> --since <start> --sandbox " + sandboxID
+	search := "aerolvm audit search --export <your export> --since <start> --sandbox " + sandboxID
+	if s.hasOffNodeAuditExport() {
+		return "the removed nodes left the cluster; if they shipped to an audit export, as this node does, their " +
+			"records for this sandbox are only there: " + search
 	}
-	return "the removed nodes left the cluster, and no audit export is set up here, so their records for this " +
-		"sandbox were lost with them; set SB_AUDIT_EXPORT_BACKEND to keep a copy of every node's records"
+	return "the removed nodes left the cluster, and this node has no off-node audit export; if the removed nodes " +
+		"had one, their records for this sandbox are only there: " + search + "; if not, they were lost with them"
+}
+
+// hasOffNodeAuditExport reports whether this node ships its audit records
+// somewhere its own disk going away cannot take them: a programmatic
+// exporter, or a connector auditexport counts as off the node (stdout and
+// file do not), the same test enterprise mode and the chart's notes use.
+func (s *Service) hasOffNodeAuditExport() bool {
+	ex := s.getAuditExporter()
+	if ex == nil || !(controlplane.Provider{AuditExporter: ex}).HasAuditExporter() {
+		return false
+	}
+	s.auditExportMu.Lock()
+	backend := s.auditBackend
+	s.auditExportMu.Unlock()
+	return backend == nil || auditexport.IsOffNodeBackend(backend.Name())
 }
 
 func addPreferredAuditNode(prefer map[string]struct{}, nodeID string) {
