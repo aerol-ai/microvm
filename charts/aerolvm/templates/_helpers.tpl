@@ -374,6 +374,45 @@ gateways, or one per zone if that is more. */}}
 {{- end }}
 {{- end -}}
 
+{{- /* A warning in the install's notes, never a failure: confidential
+sandboxes are on (a Nitro confidential worker, or any SB_CONFIDENTIAL_*
+setting in worker.extraEnv) and no audit export ships records off the
+nodes. A worker writes each guest's attestation and each token release to
+its own disk, which goes with its pod: on the default emptyDir in single
+mode, and in cluster mode whenever a decommission returns the machine. The
+backends are the ones sandboxd counts as off the node (stdout and file keep
+records on it). */ -}}
+{{- define "aerolvm.auditExportNotes" -}}
+{{- $w := .Values.worker -}}
+{{- $x := $w.extraEnv | default dict -}}
+{{- $fc := $w.firecracker | default dict -}}
+{{- $on := list "1" "t" "T" "TRUE" "true" "True" -}}
+{{- $fcOn := $fc.enabled -}}
+{{- if hasKey $x "SB_ENABLE_FIRECRACKER" }}{{ $fcOn = has (trim (toString (index $x "SB_ENABLE_FIRECRACKER"))) $on }}{{ end -}}
+{{- $backend := lower (toString ($fc.backend | default "kvm")) -}}
+{{- if hasKey $x "SB_FIRECRACKER_BACKEND" }}{{ $backend = lower (trim (toString (index $x "SB_FIRECRACKER_BACKEND"))) }}{{ end -}}
+{{- $mode := lower (toString ($fc.nitroMode | default "direct")) -}}
+{{- if hasKey $x "SB_FIRECRACKER_NITRO_MODE" }}{{ $mode = lower (trim (toString (index $x "SB_FIRECRACKER_NITRO_MODE"))) }}{{ end -}}
+{{- $confidential := and $fcOn (eq $backend "nitro") (eq $mode "confidential") -}}
+{{- range $k, $v := $x }}{{ if and (hasPrefix "SB_CONFIDENTIAL_" $k) (trim (toString $v)) }}{{ $confidential = true }}{{ end }}{{ end -}}
+{{- $offNode := has (lower (trim (toString (((.Values.audit | default dict).export | default dict).backend | default "")))) (list "s3" "webhook") -}}
+{{- $xb := lower (trim (toString (index $x "SB_AUDIT_EXPORT_BACKEND" | default ""))) -}}
+{{- if has $xb (list "s3" "webhook" "bus") }}{{ $offNode = true }}{{ end -}}
+{{- $url := or (trim (toString (index $x "SB_SECRET_AUDIT_EXPORT_URL" | default ""))) (trim (toString (index $x "SB_AUDIT_EXPORT_WEBHOOK_URL" | default ""))) -}}
+{{- if and (eq $xb "") $url }}{{ $offNode = true }}{{ end -}}
+{{- $podGoes := or (eq .Values.mode "cluster") (hasKey ($w.stateVolume | default dict) "emptyDir") -}}
+{{- if and $confidential (not $offNode) $podGoes }}
+
+Warning: confidential sandboxes are on, and no audit export is set
+(audit.export). Each worker keeps its audit records on its own disk: the
+attestation of each guest it boots and each token it releases. That disk
+goes with the worker pod. When a worker pod goes away, for example when its
+machine is replaced, those records are lost. A sandbox that moved to
+another worker loses its old worker's records this way. To keep them, set
+audit.export.backend to s3 or webhook.
+{{- end -}}
+{{- end -}}
+
 {{- /* The public socket's folder (enterprise mode), for sandboxd and the edge. */ -}}
 {{- define "aerolvm.publicSocketMount" -}}
 {{- if (.Values.enterprise | default dict).enabled }}

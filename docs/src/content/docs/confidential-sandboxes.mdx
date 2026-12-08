@@ -793,6 +793,11 @@ When a worker is [decommissioned](/kubernetes/operations/#replace-a-machine), a 
 
 Neither worker ever sees the disk or its key in the clear. The sandbox keeps its ID, its files and its AWS role. Its programs start again from the beginning.
 
+A move does not carry the sandbox's audit records. The old worker wrote its own records for the sandbox, such as each guest attestation and each token release, to its own disk. Once the decommission ends, the old worker leaves the cluster and its pod goes, and that disk goes with it. From then on:
+
+- The old worker's records are only in your audit export (`audit.export`). Set one up before you rely on moves: without it, those records are lost. The chart's install notes warn when confidential sandboxes are on and no export is set.
+- `sandbox.audit()` keeps listing the old worker for this sandbox, under `coverage.removed`, so every page is `partial`. That will not change. Search the export with the command in `coverage.hint` (see [When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete)).
+
 A move needs all of these. Without them, the sandbox stays on its worker and stops at the decommission's deadline:
 
 - Servers [sign tokens](/sandbox-tokens/), and the sandbox has a record (see [In a cluster](#in-a-cluster)).
