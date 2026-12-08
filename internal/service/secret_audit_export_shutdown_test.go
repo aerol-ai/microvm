@@ -1,0 +1,258 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/auditexport"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
+)
+
+// scriptedExporter answers each batch from its script (nil once the
+// script runs out), and can hold a batch until released.
+type scriptedExporter struct {
+	mu      sync.Mutex
+	script  []error
+	calls   atomic.Int32
+	events  atomic.Int32
+	hold    chan struct{} // non-nil: every call blocks until closed, ignoring ctx
+	entered chan struct{}
+}
+
+func (e *scriptedExporter) ExportEvents(_ context.Context, b controlplane.AuditEventBatch) (string, error) {
+	e.calls.Add(1)
+	if e.hold != nil {
+		if e.entered != nil {
+			select {
+			case e.entered <- struct{}{}:
+			default:
+			}
+		}
+		<-e.hold
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.script) > 0 {
+		err := e.script[0]
+		e.script = e.script[1:]
+		if err != nil {
+			return "", err
+		}
+	}
+	e.events.Add(int32(len(b.Events)))
+	return b.Offset, nil
+}
+
+// shutdownDrainService is a node with an exporter installed but its tailer
+// not started, so only the shutdown drain ships anything, and n records
+// written durably.
+func shutdownDrainService(t *testing.T, cfg config.Config, ex controlplane.AuditExporter, n int) (*Service, *npLogBuffer) {
+	t.Helper()
+	cfg.DBPath = filepath.Join(t.TempDir(), "state.db")
+	s := &Service{cfg: cfg}
+	logs := captureServiceLogs(s)
+	t.Cleanup(s.CloseSecretAuditSink)
+	sink := s.secretAuditSink().(*fileAuditSink)
+	for i := range n {
+		sink.Emit(SecretAuditEvent{EventID: "ev-" + strconv.Itoa(i), SandboxID: "sb", Result: secretAuditResultSuccess})
+	}
+	if err := sink.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	setAuditExporter(s, ex)
+	return s, logs
+}
+
+// A node that stops ships what its tailer had not: the drain runs after the
+// writer closed, ignores the failure backoff, tries again inside its
+// deadline, and runs once however often the sink is closed.
+func TestSecretAuditShutdownDrainShipsTheTail(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		drain     time.Duration
+		batchMax  int
+		records   int
+		script    []error
+		backedOff bool
+		// wantEvents shipped, and whether the log says it caught up.
+		wantEvents int32
+		wantCaught bool
+	}{
+		{name: "ships the tail", drain: 2 * time.Second, records: 3, wantEvents: 3, wantCaught: true},
+		{name: "ignores the failure backoff", drain: 2 * time.Second, records: 2, backedOff: true, wantEvents: 2, wantCaught: true},
+		{name: "tries a failed batch again", drain: 2 * time.Second, records: 2, script: []error{errors.New("receiver blip")}, wantEvents: 2, wantCaught: true},
+		{name: "past the drain cap: another pass", drain: 30 * time.Second, batchMax: 1, records: secretAuditExportDrainLimit + 4, wantEvents: secretAuditExportDrainLimit + 4, wantCaught: true},
+		{name: "off when 0", drain: 0, records: 2, wantEvents: 0},
+		{name: "a backend that stays down: gives up at the deadline", drain: 300 * time.Millisecond, records: 1,
+			script: []error{errors.New("down"), errors.New("down"), errors.New("down"), errors.New("down"), errors.New("down")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := &scriptedExporter{script: tc.script}
+			s, logs := shutdownDrainService(t, config.Config{AuditExportShutdownDrain: tc.drain, AuditExportBatchMax: tc.batchMax}, ex, tc.records)
+			if tc.backedOff {
+				s.auditExportNotBefore = time.Now().Add(time.Hour)
+			}
+			started := time.Now()
+			s.CloseSecretAuditSink()
+			if took := time.Since(started); tc.drain > 0 && took > tc.drain+time.Second {
+				t.Fatalf("close took %s, past the %s drain", took, tc.drain)
+			}
+			if got := ex.events.Load(); got != tc.wantEvents {
+				t.Fatalf("shipped %d records, want %d", got, tc.wantEvents)
+			}
+			if tc.drain == 0 {
+				if ex.calls.Load() != 0 {
+					t.Fatal("the drain ran while off")
+				}
+				return
+			}
+			lag, err := s.secretAuditExportLag()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if caught := strings.Contains(logs.String(), "caught up at shutdown"); caught != tc.wantCaught || (lag == 0) != tc.wantCaught {
+				t.Fatalf("caught up: log %v, lag %d, want %v; logs:\n%s", caught, lag, tc.wantCaught, logs.String())
+			}
+			if !tc.wantCaught && !strings.Contains(logs.String(), "did not catch up at shutdown") {
+				t.Fatalf("no warning for the records left behind; logs:\n%s", logs.String())
+			}
+			// The deferred close of a graceful stop does not drain again.
+			calls := ex.calls.Load()
+			s.CloseSecretAuditSink()
+			if ex.calls.Load() != calls {
+				t.Fatal("the shutdown drain ran twice")
+			}
+		})
+	}
+}
+
+// An exporter that ignores its context must not hold the stop: the drain
+// returns at its deadline and leaves the call behind.
+func TestSecretAuditShutdownDrainDoesNotWaitOnAHungExporter(t *testing.T) {
+	ex := &scriptedExporter{hold: make(chan struct{}), entered: make(chan struct{}, 1)}
+	s, logs := shutdownDrainService(t, config.Config{AuditExportShutdownDrain: 200 * time.Millisecond}, ex, 1)
+	started := time.Now()
+	s.CloseSecretAuditSink()
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("close took %s with a hung exporter", took)
+	}
+	select {
+	case <-ex.entered:
+	default:
+		t.Fatal("the drain never called the exporter")
+	}
+	if !strings.Contains(logs.String(), "did not catch up at shutdown") || !strings.Contains(logs.String(), "lag_bytes=") {
+		t.Fatalf("no warning with the bytes left; logs:\n%s", logs.String())
+	}
+	// Let the call it left behind finish before the temp folder goes.
+	close(ex.hold)
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if lag, _ := s.secretAuditExportLag(); lag == 0 {
+			break
+		}
+	}
+}
+
+// Bytes the tailer never ships (blank lines after the last record) end the
+// drain after one pass that moved nothing, instead of spinning to the
+// deadline.
+func TestSecretAuditShutdownDrainStopsWhenAPassMovesNothing(t *testing.T) {
+	ex := &scriptedExporter{}
+	s, _ := shutdownDrainService(t, config.Config{AuditExportShutdownDrain: time.Minute}, ex, 1)
+	if err := s.drainSecretAuditExport(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.secretAuditFile.Close()
+	f, err := os.OpenFile(s.secretAuditFile.path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\n\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	started := time.Now()
+	if err := s.drainSecretAuditExportUntil(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("spun %s on bytes it never ships", took)
+	}
+	if lag, _ := s.secretAuditExportLag(); lag != 2 {
+		t.Fatalf("lag %d, want the 2 blank bytes", lag)
+	}
+}
+
+// AuditExportStatus is what a server reads before the operator deletes a
+// worker's pod: configured or not, and the bytes not shipped, read now.
+func TestAuditExportStatus(t *testing.T) {
+	none := &Service{cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}}
+	t.Cleanup(none.CloseSecretAuditSink)
+	if st, err := none.AuditExportStatus(); err != nil || st.Configured || st.LagBytes != 0 {
+		t.Fatalf("no exporter: %+v %v", st, err)
+	}
+
+	out := filepath.Join(t.TempDir(), "shipped.ndjson")
+	// The backend without its tailer, so nothing ships behind the test.
+	s := newConnectorService(t, config.Config{AuditExportBackend: auditexport.BackendFile, AuditExportFilePath: out})
+	backend, err := auditexport.Open(s.cfg.AuditExportConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.ensureSecretAuditSink()
+	s.auditBackend = backend
+	setAuditExporter(s, backendExporter{backend: backend})
+	if err := s.secretAuditFile.EmitDurable(SecretAuditEvent{EventID: "st-1", SandboxID: "sb", Result: secretAuditResultSuccess}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.AuditExportStatus()
+	if err != nil || !st.Configured || st.Backend != auditexport.BackendFile || st.LagBytes <= 0 || st.CaughtUp {
+		t.Fatalf("behind: %+v %v", st, err)
+	}
+	if err := s.drainSecretAuditExport(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = s.AuditExportStatus(); err != nil || st.LagBytes != 0 || !st.CaughtUp {
+		t.Fatalf("caught up: %+v %v", st, err)
+	}
+
+	// A cursor for an older generation covers none of this file.
+	offsetPath := filepath.Join(filepath.Dir(s.secretAuditFile.path), secretAuditExportOffset)
+	if err := persistAuditExportCursor(offsetPath, auditExportCursor{Generation: "older", Offset: 1, Head: "h"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(s.secretAuditFile.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err = s.AuditExportStatus(); err != nil || st.LagBytes != info.Size() {
+		t.Fatalf("older cursor: lag %d, want the whole file %d (%v)", st.LagBytes, info.Size(), err)
+	}
+
+	// An unreadable audit file is an error, not "caught up".
+	broken := &Service{cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}}
+	broken.ensureSecretAuditSink()
+	if err := broken.secretAuditFile.EmitDurable(SecretAuditEvent{EventID: "st-2", SandboxID: "sb", Result: secretAuditResultSuccess}); err != nil {
+		t.Fatal(err)
+	}
+	setAuditExporter(broken, &scriptedExporter{})
+	broken.CloseSecretAuditSink()
+	if err := os.Rename(broken.secretAuditFile.path, broken.secretAuditFile.path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(broken.secretAuditFile.path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broken.AuditExportStatus(); err == nil {
+		t.Fatal("an unreadable audit file reported a status")
+	}
+}

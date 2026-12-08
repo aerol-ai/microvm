@@ -56,6 +56,62 @@ func (h *handlers) clusterDeleteNode(w http.ResponseWriter, r *http.Request) {
 	apihttp.WriteJSON(w, http.StatusOK, res)
 }
 
+// clusterNodeAuditExport answers GET /v1/cluster/nodes/{id}/audit-export:
+// whether the node's audit export is set up, and how far behind it is now.
+// The operator reads it before it deletes a decommissioned worker's pod,
+// whose disk is the only other copy of what has not shipped. A server asks
+// the node itself over mTLS; a node that is not running, or a build from
+// before this route, is a 404, which the operator reads as nothing to wait
+// for. Single-node mode answers 503 like the other node routes.
+func (h *handlers) clusterNodeAuditExport(w http.ResponseWriter, r *http.Request) {
+	var c cluster.Client
+	if h.deps.Service != nil {
+		c = h.deps.Service.Cluster()
+	}
+	if _, single := c.(*cluster.Noop); c == nil || single {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: not enabled on this node")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	switch {
+	case id == "":
+		apihttp.WriteError(w, http.StatusBadRequest, "node id required")
+		return
+	case id == c.SelfNodeID():
+		h.writeLocalAuditExport(w)
+		return
+	}
+	fetcher, ok := c.(cluster.AuditExportStatusFetcher)
+	if !ok {
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "cluster: only a server asks another node; send this to a server")
+		return
+	}
+	st, err := fetcher.FetchAuditExportStatusFromPeer(r.Context(), id)
+	switch {
+	case errors.Is(err, cluster.ErrUnknownMember), errors.Is(err, cluster.ErrAuditExportStatusUnsupported):
+		apihttp.WriteError(w, http.StatusNotFound, err.Error())
+	case err != nil:
+		apihttp.WriteError(w, http.StatusBadGateway, err.Error())
+	default:
+		apihttp.WriteJSON(w, http.StatusOK, st)
+	}
+}
+
+// clusterInternalAuditExport is a peer's half of clusterNodeAuditExport:
+// this node's own status.
+func (h *handlers) clusterInternalAuditExport(w http.ResponseWriter, _ *http.Request) {
+	h.writeLocalAuditExport(w)
+}
+
+func (h *handlers) writeLocalAuditExport(w http.ResponseWriter) {
+	st, err := h.deps.Service.AuditExportStatus()
+	if err != nil {
+		apihttp.WriteError(w, http.StatusInternalServerError, "audit export status: "+err.Error())
+		return
+	}
+	apihttp.WriteJSON(w, http.StatusOK, st)
+}
+
 // clusterNodeTarget reads {id} and the cluster capability a node route
 // needs. Single-node mode (Noop) has neither, so it answers 503 like the
 // other cluster routes.

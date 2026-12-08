@@ -2115,3 +2115,29 @@ func TestKeyRingPathAndClusterCheck(t *testing.T) {
 		t.Fatalf("env = %v %v", got.KeyRingPath(), err)
 	}
 }
+
+// The last export a stopping node makes is on by default, sized to fit a
+// Kubernetes worker pod's 30s grace; SB_AUDIT_EXPORT_SHUTDOWN_DRAIN changes
+// it, and 0 turns it off.
+func TestAuditExportShutdownDrainSetting(t *testing.T) {
+	t.Setenv("SB_PAT_TOKEN", "pat-token")
+	t.Setenv("SB_ENTERPRISE_MODE", "false")
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 5 * time.Second},
+		{"12s", 12 * time.Second},
+		{"0", 0},
+		{"not-a-duration", 5 * time.Second},
+	} {
+		t.Setenv("SB_AUDIT_EXPORT_SHUTDOWN_DRAIN", tc.env)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.AuditExportShutdownDrain != tc.want {
+			t.Fatalf("SB_AUDIT_EXPORT_SHUTDOWN_DRAIN=%q: %s, want %s", tc.env, cfg.AuditExportShutdownDrain, tc.want)
+		}
+	}
+}

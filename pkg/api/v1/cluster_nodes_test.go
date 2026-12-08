@@ -340,3 +340,83 @@ func TestGetNodeRouteDeletedNode(t *testing.T) {
 		t.Fatalf("GET deleted node = %d %s, want 404 naming the delete", rr.Code, rr.Body.String())
 	}
 }
+
+// auditExportStubCluster is a server that can ask another node for its
+// audit export status.
+type auditExportStubCluster struct {
+	*nodeStubCluster
+	status cluster.AuditExportStatus
+	err    error
+	asked  []string
+}
+
+func (c *auditExportStubCluster) FetchAuditExportStatusFromPeer(_ context.Context, nodeID string) (cluster.AuditExportStatus, error) {
+	c.asked = append(c.asked, nodeID)
+	return c.status, c.err
+}
+
+// GET /v1/cluster/nodes/{id}/audit-export: a server asks the node, this
+// node answers for itself, and a node that cannot be asked (not running, or
+// from before the route) is a 404, which the operator reads as nothing to
+// wait for.
+func TestNodeAuditExportRoute(t *testing.T) {
+	behind := cluster.AuditExportStatus{Configured: true, Backend: "s3", LagBytes: 9}
+	for _, tc := range []struct {
+		name   string
+		c      cluster.Client
+		path   string
+		want   int
+		status cluster.AuditExportStatus
+	}{
+		{name: "another node, behind", c: &auditExportStubCluster{nodeStubCluster: newNodeStub(), status: behind},
+			path: "/v1/cluster/nodes/wkr-1/audit-export", want: http.StatusOK, status: behind},
+		{name: "another node, not running", c: &auditExportStubCluster{nodeStubCluster: newNodeStub(), err: cluster.ErrUnknownMember},
+			path: "/v1/cluster/nodes/wkr-1/audit-export", want: http.StatusNotFound},
+		{name: "another node, an older build", c: &auditExportStubCluster{nodeStubCluster: newNodeStub(), err: cluster.ErrAuditExportStatusUnsupported},
+			path: "/v1/cluster/nodes/wkr-1/audit-export", want: http.StatusNotFound},
+		{name: "another node, unreachable", c: &auditExportStubCluster{nodeStubCluster: newNodeStub(), err: errors.New("dial: refused")},
+			path: "/v1/cluster/nodes/wkr-1/audit-export", want: http.StatusBadGateway},
+		{name: "this node answers for itself: no export set up", c: newNodeStub(),
+			path: "/v1/cluster/nodes/srv-1/audit-export", want: http.StatusOK},
+		{name: "a node that cannot ask another", c: newNodeStub(),
+			path: "/v1/cluster/nodes/wkr-1/audit-export", want: http.StatusServiceUnavailable},
+		{name: "single-node mode", c: cluster.NewNoop("solo", "http://solo", ""),
+			path: "/v1/cluster/nodes/solo/audit-export", want: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := serve(nodeRoutesMux(t, tc.c), http.MethodGet, tc.path)
+			if rr.Code != tc.want {
+				t.Fatalf("GET %s = %d %s, want %d", tc.path, rr.Code, rr.Body.String(), tc.want)
+			}
+			if tc.want != http.StatusOK {
+				return
+			}
+			var got cluster.AuditExportStatus
+			if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil || got != tc.status {
+				t.Fatalf("body = %s (%v), want %+v", rr.Body.String(), err, tc.status)
+			}
+			if stub, ok := tc.c.(*auditExportStubCluster); ok && (len(stub.asked) != 1 || stub.asked[0] != "wkr-1") {
+				t.Fatalf("asked %v", stub.asked)
+			}
+		})
+	}
+
+	// The peer half answers for this node; an {id} that never reached the
+	// handler is a 400, and no service a 503.
+	h := drainTestHandler(t, newNodeStub())
+	rr := httptest.NewRecorder()
+	h.clusterInternalAuditExport(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditExportPath, nil))
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"configured":false`) {
+		t.Fatalf("internal route = %d %s", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.clusterNodeAuditExport(rr, httptest.NewRequest(http.MethodGet, "/v1/cluster/nodes//audit-export", nil))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("empty id = %d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	(&handlers{}).clusterNodeAuditExport(rr, httptest.NewRequest(http.MethodGet, "/v1/cluster/nodes/x/audit-export", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("no service = %d", rr.Code)
+	}
+}

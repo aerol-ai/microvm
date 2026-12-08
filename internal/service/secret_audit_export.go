@@ -27,6 +27,9 @@ const (
 	secretAuditExportBatchMax   = 4096
 	secretAuditExportDrainLimit = 256
 	secretAuditExportOffset     = "export_offset"
+	// secretAuditShutdownRetry spaces the shutdown drain's tries after a
+	// failed batch, inside its deadline.
+	secretAuditShutdownRetry = 250 * time.Millisecond
 )
 
 type auditExportCursor struct {
@@ -321,8 +324,17 @@ func (s *Service) exportSecretAuditBatchOnce(ctx context.Context) (int, error) {
 // cursor covers the complete current generation. Retention must never rotate
 // the file before this is true or the unexported prefix becomes unrecoverable.
 func (s *Service) secretAuditFullyExported() (bool, error) {
+	lag, err := s.secretAuditExportLag()
+	return err == nil && lag == 0, err
+}
+
+// secretAuditExportLag is how many bytes of the current audit file the
+// persisted exporter cursor has not covered: the whole file when the cursor
+// is for an older generation. Unlike aerolvm_audit_export_lag_bytes, which
+// the tailer sets at each tick, it is read now.
+func (s *Service) secretAuditExportLag() (int64, error) {
 	if s == nil || s.secretAuditFile == nil {
-		return true, nil
+		return 0, nil
 	}
 	offsetPath := filepath.Join(filepath.Dir(s.secretAuditFile.path), secretAuditExportOffset)
 	cursor := loadAuditExportCursor(offsetPath)
@@ -349,12 +361,117 @@ func (s *Service) secretAuditFullyExported() (bool, error) {
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	if size == 0 {
-		return true, nil
+	if cursor.Generation != generation {
+		return size, nil
 	}
-	return cursor.Generation == generation && cursor.Offset >= size, nil
+	return max(size-cursor.Offset, 0), nil
+}
+
+// AuditExportStatus is this node's audit export as GET
+// /v1/cluster/nodes/{id}/audit-export reports it: whether an exporter is
+// configured, and how far it trails the local audit file now.
+func (s *Service) AuditExportStatus() (cluster.AuditExportStatus, error) {
+	ex := s.getAuditExporter()
+	if ex == nil || !(controlplane.Provider{AuditExporter: ex}).HasAuditExporter() {
+		return cluster.AuditExportStatus{}, nil
+	}
+	st := cluster.AuditExportStatus{Configured: true}
+	s.auditExportMu.Lock()
+	if s.auditBackend != nil {
+		st.Backend = s.auditBackend.Name()
+	}
+	s.auditExportMu.Unlock()
+	lag, err := s.secretAuditExportLag()
+	if err != nil {
+		return cluster.AuditExportStatus{}, err
+	}
+	st.LagBytes, st.CaughtUp = lag, lag == 0
+	return st, nil
+}
+
+// drainSecretAuditExportAtShutdown is the last export a stopping node makes,
+// after the writer has closed, so nothing can append behind it. The tailer
+// ships once a second, so a stop finds up to a second of records (more
+// while the backend fails) only on this disk; on Kubernetes that disk is a
+// worker pod's emptyDir, gone with the pod. It ignores the failure backoff:
+// this is the last chance. It is bounded by SB_AUDIT_EXPORT_SHUTDOWN_DRAIN
+// (plus secretAuditShutdownRetry for an exporter that honors its context
+// to wind down), and returns then even if the exporter ignores its
+// context, so a dead backend never holds the stop. Runs once per process.
+func (s *Service) drainSecretAuditExportAtShutdown() {
+	if s == nil || s.cfg.AuditExportShutdownDrain <= 0 || s.secretAuditFile == nil {
+		return
+	}
+	ex := s.getAuditExporter()
+	if ex == nil || !(controlplane.Provider{AuditExporter: ex}).HasAuditExporter() {
+		return
+	}
+	s.secretAuditFinalDrainOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.AuditExportShutdownDrain)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- s.drainSecretAuditExportUntil(ctx) }()
+		var err error
+		select {
+		case err = <-done:
+		case <-ctx.Done():
+			// An exporter that honors its context returns at once; give it
+			// that moment, so the drain is not left writing its cursor as
+			// the process tears down. One that ignores it is left behind.
+			select {
+			case err = <-done:
+			case <-time.After(secretAuditShutdownRetry):
+				err = ctx.Err()
+			}
+		}
+		lag, lagErr := s.secretAuditExportLag()
+		if s.logger == nil {
+			return
+		}
+		switch {
+		case err == nil && lagErr == nil && lag == 0:
+			s.logger.Info("secret audit export caught up at shutdown")
+		default:
+			s.logger.Warn("secret audit export did not catch up at shutdown; the rest stays on this node's disk",
+				"err", err, "lag_bytes", lag, "deadline", s.cfg.AuditExportShutdownDrain)
+		}
+	})
+}
+
+// drainSecretAuditExportUntil drains until the file is shipped or ctx ends,
+// trying again after a failed batch instead of waiting out the backoff.
+func (s *Service) drainSecretAuditExportUntil(ctx context.Context) error {
+	last := int64(-1)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.auditExportRunMu.Lock()
+		s.auditExportNotBefore = time.Time{}
+		s.auditExportRunMu.Unlock()
+		err := s.drainSecretAuditExport(ctx)
+		if err == nil {
+			lag, lagErr := s.secretAuditExportLag()
+			if lagErr != nil || lag == 0 || lag == last {
+				// Shipped, unreadable, or a pass that moved nothing (bytes
+				// the tailer never ships, such as blank lines at the end):
+				// another pass would only spin until the deadline.
+				return lagErr
+			}
+			// The drain cap ended the pass with more to ship: go again.
+			last = lag
+			continue
+		}
+		t := time.NewTimer(secretAuditShutdownRetry)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return err
+		case <-t.C:
+		}
+	}
 }
 
 func auditFileGeneration(f *os.File) (string, error) {

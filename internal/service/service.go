@@ -279,6 +279,11 @@ type Service struct {
 	secretAuditExportOnce sync.Once
 	secretAuditExportStop chan struct{}
 	secretAuditExportDone sync.WaitGroup
+	// secretAuditFinalDrainOnce: CloseSecretAuditSink runs twice on a
+	// graceful stop (the explicit call and the deferred one); the bounded
+	// shutdown export runs at the first.
+	secretAuditFinalDrainOnce sync.Once
+
 	secretRefanoutMu      sync.Mutex
 	secretRefanoutRunning bool
 	// secretHolderCursor resumes the holder-refresh page. One tick captures at
