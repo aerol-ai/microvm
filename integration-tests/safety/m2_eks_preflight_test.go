@@ -2,6 +2,7 @@ package safety
 
 import (
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -505,6 +506,7 @@ audited conf-end sb-e 25; reads end`)
 // machine's AWS settings, so what it sees is the case's own.
 const m2eNoAWSEnv = `export HOME="$sd/home"; mkdir -p "$HOME/.aws/sso/cache"
 unset AWS_PROFILE AWS_DEFAULT_PROFILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN M2E_CREDS_RENEW
+unset M2E_CREDS_SOURCE AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_EC2_METADATA_DISABLED AWS_LOGIN_CACHE_DIRECTORY
 `
 
 // m2ePlannedMinutes is cost.py's planned minutes for the three phases, as
@@ -532,13 +534,42 @@ func m2eSSOCache(key string) string {
 	return filepath.Join(".aws", "sso", "cache", hex.EncodeToString(sum[:])+".json")
 }
 
+// m2eLoginCache is the token cache file `aws login` keeps for a
+// login_session, under its cache folder (~/.aws/login/cache, or
+// AWS_LOGIN_CACHE_DIRECTORY): <sha256 of the session>.json.
+func m2eLoginCache(dir, session string) string {
+	sum := sha256.Sum256([]byte(session))
+	return filepath.Join(dir, hex.EncodeToString(sum[:])+".json")
+}
+
+// m2eLoginToken is an `aws login` cached token, as the CLI writes it
+// (customizations/login), without the fields named in drop.
+func m2eLoginToken(drop ...string) string {
+	tok := map[string]any{
+		"accessToken":  map[string]string{"accessKeyId": "AKIAEXAMPLEKEYID0000", "secretAccessKey": "SECRET-NEVER-PRINTED", "sessionToken": "TOKEN-NEVER-PRINTED", "accountId": "ACCOUNT", "expiresAt": "2030-01-02T03:04:05Z"},
+		"tokenType":    "urn:aws:params:oauth:token-type:access_token_sigv4",
+		"clientId":     "arn:aws:signin:::devtools/same-device",
+		"refreshToken": "REFRESH-NEVER-PRINTED",
+		"idToken":      "ID-NEVER-PRINTED",
+		"dpopKey":      "-----BEGIN EC PRIVATE KEY-----\nDPOP-NEVER-PRINTED\n-----END EC PRIVATE KEY-----\n",
+	}
+	for _, k := range drop {
+		delete(tok, k)
+	}
+	b, _ := json.Marshal(tok)
+	return string(b)
+}
+
 // A short expiry is judged by the credentials' kind: the CLI renews SSO
-// (until its session ends, or with its refresh token), assume-role without
-// MFA and credential_process, so those pass with an INFO line; static
-// session credentials (a token in the environment or the credentials file,
-// an assume-role with MFA) cannot renew, and a kind the preflight cannot
-// tell is refused too. M2E_CREDS_RENEW=1 overrides. The margin is the
-// planned minutes x 1.25, and 30 more.
+// (until its session ends, or with its refresh token), an `aws login`
+// session with its refresh token, assume-role without MFA,
+// credential_process and a container's credentials, so those pass with an
+// INFO line; static session credentials (a token in the environment or the
+// credentials file, an assume-role with MFA, a login with no refresh
+// token) cannot renew, and a kind the preflight cannot tell is refused too.
+// The instance's own credentials count only with M2E_CREDS_SOURCE=imds.
+// M2E_CREDS_RENEW=1 overrides. The margin is the planned minutes x 1.25,
+// and 30 more.
 func TestM2EKSPreflightCredentials(t *testing.T) {
 	needTools(t, "python3", "jq", "perl")
 	mins := m2ePlannedMinutes(t)
@@ -603,7 +634,28 @@ func TestM2EKSPreflightCredentials(t *testing.T) {
 			ok + "INFO: SSO credentials (sso-refresh) end in 9 minutes; the CLI renews them until the SSO session ends, which the SSO cache does not say (the run needs "},
 		{"an SSO profile with no cached token", short, "", "export AWS_PROFILE=corp\n", ssoProfile, 0,
 			ok + "INFO: SSO credentials (sso) end in 9 minutes; the CLI renews them until the SSO session ends, which the SSO cache does not have (the run needs "},
-		{"a kind the preflight cannot tell", short, "", "", nil, 2, "they cannot renew themselves (unknown)"},
+		{"a kind the preflight cannot tell", short, "", "export AWS_EC2_METADATA_DISABLED=true\n", nil, 2, "they cannot renew themselves (unknown)"},
+		// With nothing in the profile or the environment, the CLI's last
+		// source is the instance's metadata, which the preflight does not
+		// call: refused, unless M2E_CREDS_SOURCE=imds says they come from it.
+		{"maybe instance credentials", short, "", "", nil, 2,
+			"no profile or environment setting gives them, so they may be this machine's instance credentials (EC2 instance metadata), which the CLI renews, but the preflight makes no network call to see (maybe-imds): if they are, set M2E_CREDS_SOURCE=imds; else start a longer session (if they do renew, set M2E_CREDS_RENEW=1)"},
+		{"instance credentials, M2E_CREDS_SOURCE=imds", short, "", "export M2E_CREDS_SOURCE=imds\n", nil, 0,
+			ok + "INFO: these credentials end in 9 minutes, but the CLI renews them (imds)"},
+		{"M2E_CREDS_SOURCE=imds with a session in the environment", short, "", envSession + "export M2E_CREDS_SOURCE=imds\n", nil, 2, "they cannot renew themselves (env-session)"},
+		{"a container's credentials", short, "", "export AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/v2/credentials/x\n", nil, 0,
+			ok + "INFO: these credentials end in 9 minutes, but the CLI renews them (container)"},
+		// An `aws login` session renews with its refresh token until the
+		// login session ends, which its cache does not say, as SSO does.
+		{"an aws login session", short, "", "export AWS_PROFILE=l\n",
+			map[string]string{".aws/config": "[profile l]\nlogin_session = s\n", m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken()}, 0,
+			ok + "INFO: aws login credentials (login) end in 9 minutes; the CLI renews them with its refresh token until the login session ends (the run needs "},
+		{"an aws login session with no refresh token", short, "", "export AWS_PROFILE=l\n",
+			map[string]string{".aws/config": "[profile l]\nlogin_session = s\n", m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken("refreshToken")}, 2,
+			"the aws login session's cache has no refresh token, so the CLI cannot renew them (login-no-refresh): sign in again (aws login), then run again (if they do renew, set M2E_CREDS_RENEW=1)"},
+		{"a role over an aws login session", short, "", runProfile,
+			map[string]string{".aws/config": "[profile run]\nrole_arn = arn:aws:iam::ACCOUNT:role/run\nsource_profile = l\n[profile l]\nlogin_session = s\n", m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken()}, 0,
+			ok + "INFO: aws login credentials (assume-role/login) end in 9 minutes"},
 		// Long-lived keys report no expiry; if they did, alone they renew nothing.
 		{"long-lived keys that report an expiry", short, "", "", map[string]string{".aws/credentials": "[default]\naws_access_key_id = AKIAEXAMPLEKEYID0000\naws_secret_access_key = SECRET-NEVER-PRINTED\n"}, 2,
 			"they cannot renew themselves (file)"},
@@ -666,7 +718,7 @@ func TestM2EKSPreflightCredentials(t *testing.T) {
 			if tc.code != 0 && !strings.Contains(out, failed) {
 				t.Errorf("no FAILED line:\n%s", out)
 			}
-			for _, s := range []string{"SECRET-NEVER-PRINTED", "TOKEN-NEVER-PRINTED", "REFRESH-NEVER-PRINTED"} {
+			for _, s := range []string{"SECRET-NEVER-PRINTED", "TOKEN-NEVER-PRINTED", "REFRESH-NEVER-PRINTED", "DPOP-NEVER-PRINTED", "ID-NEVER-PRINTED"} {
 				if strings.Contains(out, s) {
 					t.Errorf("a secret was printed (%s):\n%s", s, out)
 				}
@@ -728,8 +780,10 @@ func TestM2EKSCredsKind(t *testing.T) {
 		// profile names one, even with a start URL beside it.
 		{"SSO by session and start URL", []string{"AWS_PROFILE=s"}, map[string]string{".aws/config": "[profile s]\nsso_session = x\nsso_start_url = " + url + "\n[sso-session x]\nsso_start_url = " + url + "\n",
 			m2eSSOCache("x"): `{"expiresAt": "2030-01-02T03:04:05Z"}`}, "sso 2030-01-02T03:04:05Z"},
-		// botocore reads AWS_DEFAULT_PROFILE before AWS_PROFILE.
-		{"AWS_DEFAULT_PROFILE first", []string{"AWS_PROFILE=p", "AWS_DEFAULT_PROFILE=k"}, map[string]string{".aws/config": "[profile p]\ncredential_process = x\n[profile k]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "file"},
+		// The AWS CLI v2 reads AWS_PROFILE before AWS_DEFAULT_PROFILE (boto3
+		// has the other order); the preflight reads the CLI.
+		{"AWS_PROFILE first", []string{"AWS_PROFILE=p", "AWS_DEFAULT_PROFILE=k"}, map[string]string{".aws/config": "[profile p]\ncredential_process = x\n[profile k]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "process"},
+		{"AWS_DEFAULT_PROFILE alone", []string{"AWS_DEFAULT_PROFILE=k"}, map[string]string{".aws/config": "[profile p]\ncredential_process = x\n[profile k]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "file"},
 		{"SSO by start URL, cached", []string{"AWS_PROFILE=s"}, map[string]string{".aws/config": "[profile s]\nsso_start_url = " + url + "\n",
 			m2eSSOCache(url): `{"expiresAt": "2030-01-02T03:04:05Z"}`}, "sso 2030-01-02T03:04:05Z"},
 		{"SSO by session, refresh token", []string{"AWS_PROFILE=s"}, map[string]string{".aws/config": "[profile s]\nsso_session = x\n[sso-session x]\nsso_start_url = " + url + "\n",
@@ -739,7 +793,43 @@ func TestM2EKSCredsKind(t *testing.T) {
 		{"a session in the credentials file", nil, map[string]string{".aws/credentials": "[default]\naws_access_key_id = A\naws_secret_access_key = S\naws_session_token = T\n"}, "file-session"},
 		{"keys in the config file", []string{"AWS_PROFILE=k"}, map[string]string{".aws/config": "[profile k]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "file"},
 		{"credential_process", []string{"AWS_PROFILE=p"}, map[string]string{".aws/config": "[profile p]\ncredential_process = x\n"}, "process"},
-		{"nothing", nil, nil, "unknown"},
+		// An `aws login` profile renews with its cached refresh token, as an
+		// SSO one does; without one it cannot. It comes after the credentials
+		// file's keys and before credential_process.
+		{"an aws login session", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n",
+			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken()}, "login"},
+		{"an aws login session with no refresh token", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n",
+			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken("refreshToken")}, "login-no-refresh"},
+		{"an aws login session with no DPoP key", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n",
+			m2eLoginCache(".aws/login/cache", "arn:aws:iam::ACCOUNT:user/me"): m2eLoginToken("dpopKey")}, "login-no-refresh"},
+		{"an aws login session, nothing cached", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = arn:aws:iam::ACCOUNT:user/me\n"}, "login-no-refresh"},
+		{"an aws login session, another cache folder", []string{"AWS_PROFILE=l", "AWS_LOGIN_CACHE_DIRECTORY=$HOME/logins"}, map[string]string{".aws/config": "[profile l]\nlogin_session = s\n",
+			m2eLoginCache("logins", "s"): m2eLoginToken(), m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken("refreshToken")}, "login"},
+		{"the default profile's aws login session", nil, map[string]string{".aws/config": "[default]\nlogin_session = s\n", m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken()}, "login"},
+		{"keys in the credentials file before a login", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = s\n",
+			".aws/credentials": "[l]\naws_access_key_id = A\naws_secret_access_key = S\naws_session_token = T\n", m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken()}, "file-session"},
+		{"a login before credential_process", []string{"AWS_PROFILE=l"}, map[string]string{".aws/config": "[profile l]\nlogin_session = s\ncredential_process = x\n",
+			m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken("refreshToken")}, "login-no-refresh"},
+		{"a role over an aws login session", []string{"AWS_PROFILE=run"}, map[string]string{".aws/config": "[profile run]\nrole_arn = r\nsource_profile = l\n[profile l]\nlogin_session = s\n",
+			m2eLoginCache(".aws/login/cache", "s"): m2eLoginToken()}, "assume-role/login"},
+		// When the profile gives nothing, the CLI's last sources: a
+		// container's credentials, then the instance's metadata, which only a
+		// network call would show, so imds only with M2E_CREDS_SOURCE=imds.
+		{"nothing", nil, nil, "maybe-imds"},
+		{"nothing, M2E_CREDS_SOURCE=imds", []string{"M2E_CREDS_SOURCE=imds"}, nil, "imds"},
+		{"nothing, another M2E_CREDS_SOURCE", []string{"M2E_CREDS_SOURCE=ec2"}, nil, "maybe-imds"},
+		{"the default profile with only a region, M2E_CREDS_SOURCE=imds", []string{"M2E_CREDS_SOURCE=imds"}, map[string]string{".aws/config": "[default]\nregion = us-east-1\n"}, "imds"},
+		{"a named profile with only a region, M2E_CREDS_SOURCE=imds", []string{"AWS_PROFILE=r", "M2E_CREDS_SOURCE=imds"}, map[string]string{".aws/config": "[profile r]\nregion = us-east-1\n"}, "imds"},
+		{"a named profile that is not there, M2E_CREDS_SOURCE=imds", []string{"AWS_PROFILE=gone", "M2E_CREDS_SOURCE=imds"}, map[string]string{".aws/config": "[default]\nregion = us-east-1\n"}, "unknown"},
+		{"the metadata service turned off", []string{"AWS_EC2_METADATA_DISABLED=TRUE", "M2E_CREDS_SOURCE=imds"}, nil, "unknown"},
+		{"the metadata service not turned off", []string{"AWS_EC2_METADATA_DISABLED=false", "M2E_CREDS_SOURCE=imds"}, nil, "imds"},
+		{"a session in the environment before M2E_CREDS_SOURCE=imds", []string{"AWS_ACCESS_KEY_ID=A", "AWS_SECRET_ACCESS_KEY=S", "AWS_SESSION_TOKEN=T", "M2E_CREDS_SOURCE=imds"}, nil, "env-session"},
+		{"a profile's session before M2E_CREDS_SOURCE=imds", []string{"M2E_CREDS_SOURCE=imds"}, map[string]string{".aws/credentials": "[default]\naws_access_key_id = A\naws_secret_access_key = S\naws_session_token = T\n"}, "file-session"},
+		{"a role over a profile that gives nothing, M2E_CREDS_SOURCE=imds", []string{"AWS_PROFILE=run", "M2E_CREDS_SOURCE=imds"}, map[string]string{".aws/config": "[profile run]\nrole_arn = r\nsource_profile = base\n[profile base]\nregion = us-east-1\n"}, "assume-role/unknown"},
+		{"a container's credentials", []string{"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/v2/credentials/x"}, nil, "container"},
+		{"a container's credentials by full URI, before M2E_CREDS_SOURCE=imds", []string{"AWS_CONTAINER_CREDENTIALS_FULL_URI=http://169.254.170.23/v1/credentials", "M2E_CREDS_SOURCE=imds"}, nil, "container"},
+		{"a container's credentials, the variable empty", []string{"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI="}, nil, "container"},
+		{"a profile's keys before a container's", []string{"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/v2/credentials/x"}, map[string]string{".aws/credentials": "[default]\naws_access_key_id = A\naws_secret_access_key = S\naws_session_token = T\n"}, "file-session"},
 		{"another config file", []string{"AWS_PROFILE=d", "AWS_CONFIG_FILE=$HOME/elsewhere"}, map[string]string{"elsewhere": "[profile d]\nrole_arn = r\nsource_profile = b\n[profile b]\ncredential_process = x\n"}, "assume-role/process"},
 		{"another credentials file", []string{"AWS_PROFILE=run", "AWS_SHARED_CREDENTIALS_FILE=$HOME/keys"}, map[string]string{".aws/config": "[profile run]\nrole_arn = r\nsource_profile = base\n",
 			"keys": "[base]\naws_access_key_id = A\naws_secret_access_key = S\n"}, "assume-role/file"},

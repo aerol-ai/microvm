@@ -81,7 +81,10 @@
 # M2E_PREBUILT (the kit's tests and dry runs only: a folder with
 # envbox-seal and aerolvm for the local preflight to try instead of
 # building them), M2E_CREDS_RENEW (0|1: 1 says the AWS credentials renew
-# themselves, and the preflight does not judge their expiry).
+# themselves, and the preflight does not judge their expiry),
+# M2E_CREDS_SOURCE (unset|imds: imds says the CLI's credentials are this
+# machine's EC2 instance credentials, which renew, when no profile or
+# environment setting gives others).
 set -euo pipefail
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m2-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
 # ME: this file's folder (the checkout's m2-eks/, or .state/<name>/ for the
@@ -124,6 +127,7 @@ done
 for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW; do
   case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
 done
+case "${M2E_CREDS_SOURCE:-}" in ""|imds) ;; *) bad "M2E_CREDS_SOURCE must be imds or unset" ;; esac
 for t in "$system_type" "$kvm_type" "$nitro_type"; do
   [[ "$t" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large$ ]] || bad "\"$t\" is not a machine type"
 done
@@ -1381,14 +1385,18 @@ pf_presign() {
 # kind decides. An SSO login lasts until its session ends (the cached
 # token's expiresAt); with a refresh token the CLI renews it until the
 # session ends, which the cache does not say, so it passes with an INFO
-# line; credential_process, web identity, and a role's instance or
-# container credentials renew; a role's long-lived keys never end. Static
-# session credentials (a session token in the environment or a file, a role
-# with MFA) cannot renew, and a short expiry refuses the run, as does a
-# kind it cannot tell (a loop, a source that is not there). M2E_CREDS_RENEW=1
-# says they renew, and the expiry is not judged. A dry run reads no
-# credentials. The credentials pass through a pipe and a shell variable
-# only; only their expiry is read.
+# line; an `aws login` session renews the same way, with its refresh
+# token, until the login session ends; credential_process, web identity,
+# instance or container credentials (a role's, or the CLI's own) renew; a
+# role's long-lived keys never end. The CLI's own instance credentials come
+# from the metadata service, which only a network call would show, so they
+# count only with M2E_CREDS_SOURCE=imds (maybe-imds, refused, says to set
+# it). Static session credentials (a session token in the environment or a
+# file, a role with MFA, a login with no refresh token) cannot renew, and a
+# short expiry refuses the run, as does a kind it cannot tell (a loop, a
+# source that is not there). M2E_CREDS_RENEW=1 says they renew, and the
+# expiry is not judged. A dry run reads no credentials. The credentials
+# pass through a pipe and a shell variable only; only their expiry is read.
 pf_credentials() {
   [[ "$dry" == 1 ]] && { echo "dry-run: a real run reads the credentials' expiry (aws configure export-credentials)"; return 0; }
   [[ "${M2E_CREDS_RENEW:-0}" != 1 ]] || { echo "M2E_CREDS_RENEW=1: the credentials renew themselves; their expiry is not judged"; return 0; }
@@ -1422,6 +1430,14 @@ pf_credentials() {
       echo "INFO: SSO credentials ($kind), renewed by the CLI until the SSO session ends in $left minutes; the run needs about $need" ;;
     sso-refresh)
       echo "INFO: SSO credentials ($kind) end in $left minutes; the CLI renews them until the SSO session ends, which the SSO cache does not say (the run needs $need)" ;;
+    login)
+      echo "INFO: aws login credentials ($kind) end in $left minutes; the CLI renews them with its refresh token until the login session ends (the run needs $need)" ;;
+    login-no-refresh)
+      echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more); the aws login session's cache has no refresh token, so the CLI cannot renew them ($kind): sign in again (aws login), then run again (if they do renew, set M2E_CREDS_RENEW=1)"
+      return 1 ;;
+    maybe-imds)
+      echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more); no profile or environment setting gives them, so they may be this machine's instance credentials (EC2 instance metadata), which the CLI renews, but the preflight makes no network call to see ($kind): if they are, set M2E_CREDS_SOURCE=imds; else start a longer session (if they do renew, set M2E_CREDS_RENEW=1)"
+      return 1 ;;
     process|web-identity|imds|container)
       echo "INFO: these credentials end in $left minutes, but the CLI renews them ($kind); the run needs about $need" ;;
     env|file)

@@ -262,15 +262,25 @@ P-256 key and opened again), a SigV4 presigned link made offline (conf-proof),
 and AWS credentials that outlast the run (kms-up, conf-proof: the planned
 minutes x 1.25, and 30 more). Credentials the CLI renews by itself report
 only their current expiry, so a short one is judged by the profile's kind
-(`creds_kind.py`, which reads the AWS config and the SSO token cache, never
-a secret): SSO lasts until its session ends (its cached token's
-`expiresAt`); with a refresh token the CLI renews it until the session
-ends, which the cache does not say, so it passes with an INFO line;
-`credential_process` and web identity renew. A role is judged by its
+(`creds_kind.py`, which reads the AWS config and the SSO and login token
+caches, never a secret, and makes no network call): SSO lasts until its
+session ends (its cached token's `expiresAt`); with a refresh token the CLI
+renews it until the session ends, which the cache does not say, so it
+passes with an INFO line. A profile set up by `aws login`
+(`login_session`) renews the same way, with its cached refresh token, so
+it passes with an INFO line too; with no refresh token in its cache it is
+refused. `credential_process`, web identity and container credentials
+renew. A role is judged by its
 source, followed as the CLI follows it (`source_profile`, through a chain,
 or `credential_source`): the CLI assumes the role again only while the
 source works, so a role over SSO lasts until that SSO session ends, and a
-role over long-lived keys or instance credentials renews. Static session
+role over long-lived keys or instance credentials renews. On an EC2
+machine with no profile or environment setting that gives credentials, the
+CLI uses the machine's own instance credentials, which renew; only a call
+to the instance metadata service would show that, so the preflight counts
+them only with `M2E_CREDS_SOURCE=imds`, and otherwise refuses and says to
+set it. With `AWS_EC2_METADATA_DISABLED=true` the CLI does not use them,
+so the setting does not count then. Static session
 credentials (a session token in the environment or a file, a role with
 MFA, or a role over them) and a kind it cannot tell (a loop, a missing
 source) are refused.
@@ -312,6 +322,7 @@ Settings (each is checked before anything runs):
 | `M2E_SPA_CYCLES`, `M2E_SPA_IDLE` | 40, 20 | SP-A's pause/resume cycles |
 | `M2E_KEEP` | 0 | 1 keeps the cluster when the run stops |
 | `M2E_CREDS_RENEW` | 0 | 1 says the AWS credentials renew themselves: the preflight does not judge their expiry |
+| `M2E_CREDS_SOURCE` | unset | `imds` says the CLI's credentials are this EC2 machine's own instance credentials, which renew; a profile or environment setting that gives credentials still comes first |
 
 ## Known risks for the first live run
 

@@ -385,6 +385,7 @@ func TestM2EKSRejectsBadInput(t *testing.T) {
 		{[]string{"M2E_NITRO_POOL=6GB"}, []string{"m2t-bad", "nitro"}, "M2E_NITRO_POOL is <size>G@0"},
 		{[]string{"M2E_CEILING=lots"}, []string{"m2t-bad", "kvm"}, "M2E_CEILING is a number"},
 		{[]string{"M2E_TTL_HOURS=24"}, []string{"m2t-bad", "kvm"}, "M2E_TTL_HOURS is at most 12"},
+		{[]string{"M2E_CREDS_SOURCE=ec2"}, []string{"m2t-bad", "kvm"}, "M2E_CREDS_SOURCE must be imds or unset"},
 		{nil, []string{"m2t-bad", "nitro"}, "set M2E_GUEST_DIR"},
 		{nil, []string{"m2t-bad", "confidential"}, "set M2E_GUEST_DIR"},
 	} {
