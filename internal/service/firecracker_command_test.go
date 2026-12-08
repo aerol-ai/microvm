@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -55,6 +56,46 @@ func TestCreateSandboxRefusesACommandAFirecrackerVMCannotCarry(t *testing.T) {
 			}
 			if rt.createCalls != 1 || !slices.Equal(rt.lastCreateReq.ContainerCommand, req.ContainerCommand) {
 				t.Fatalf("driver calls %d, command %q; want 1 and %q", rt.createCalls, rt.lastCreateReq.ContainerCommand, req.ContainerCommand)
+			}
+		})
+	}
+}
+
+// TestCreateSandboxRefusesAConfidentialCommandItsGuestCannotTake pins the
+// node's half of the router's check: on a confidential node, a create with
+// the confidential field whose command the guest cannot take is a 400
+// (ErrInvalidConfidential) before the driver runs. A failover recreate and
+// a create that reached the node without the router take this path too.
+func TestCreateSandboxRefusesAConfidentialCommandItsGuestCannotTake(t *testing.T) {
+	ctx := context.Background()
+	tooLong := []string{"sh", "-c", strings.Repeat("echo hi; ", 100)}
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{name: "too long", argv: tooLong, want: "at most 768"},
+		{name: "no program", argv: []string{""}, want: "container_command[0] is empty"},
+		{name: "a command that fits", argv: []string{"sleep", "60"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, rt := newConfidentialFieldHarness(t, "sealed")
+			_, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Image: fieldImage, ContainerCommand: tc.argv,
+				Confidential: &models.ConfidentialRequest{Profile: "sealed"}})
+			if tc.want != "" {
+				if !errors.Is(err, models.ErrInvalidConfidential) || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("CreateSandbox = %v, want %v naming %q", err, models.ErrInvalidConfidential, tc.want)
+				}
+				if rt.createCalls != 0 {
+					t.Fatalf("the driver ran %d times for a refused command", rt.createCalls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CreateSandbox: %v", err)
+			}
+			if rt.createCalls != 1 || !slices.Equal(rt.lastCreateReq.ContainerCommand, tc.argv) {
+				t.Fatalf("driver calls %d, command %q; want 1 and %q", rt.createCalls, rt.lastCreateReq.ContainerCommand, tc.argv)
 			}
 		})
 	}

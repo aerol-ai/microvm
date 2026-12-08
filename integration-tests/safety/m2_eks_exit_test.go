@@ -74,6 +74,7 @@ continue_agent() { :; }
 drop_made() { :; }
 lift_cordons() { :; }
 guest_check() { :; }
+local_preflight() { log preflight; }
 plan() { :; }
 has() { case ",$phases," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 ttl_hours() { echo 9; }
