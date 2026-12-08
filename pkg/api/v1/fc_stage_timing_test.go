@@ -1,11 +1,14 @@
 package v1
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/createtiming"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -101,3 +104,35 @@ func TestSetCreateServerTiming_FirecrackerStages(t *testing.T) {
 // Compile-time proof the docker alias and the neutral package share one
 // type: a recorder built by either constructor is usable with both.
 var _ *docker.CreateTiming = (*createtiming.CreateTiming)(nil)
+
+// A Firecracker create through the v1 handler carries svc_persist's parts
+// in its Server-Timing, in order and before svc_persist: the SP-A bench
+// reads each create's stages from the header (M2 (a): a warm KVM create
+// spent ~10 ms in svc_persist with sandboxd at 500m, and no stage said
+// which part).
+func TestCreateSandboxServerTimingSplitsPersist(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	h, _ := newClusterCreateHarnessWithConfig(t, rt, cluster.NewNoop("node-a", "http://node-a", ""), func(c *config.Config) {
+		c.EnableFirecracker = true
+	})
+	h.deps.Service.SetFirecrackerRuntime(rt)
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", strings.NewReader(`{"runtime":"firecracker","image":"docker://alpine"}`))
+	h.createSandbox(rr, req)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201; body=%s", rr.Code, rr.Body.String())
+	}
+	st := rr.Header().Get("Server-Timing")
+	last := -1
+	for _, name := range []string{"svc_persist_insert", "svc_persist_row", "svc_persist_domains", "svc_persist_egress", "svc_persist_log", "svc_persist_read", "svc_persist"} {
+		i := strings.Index(st, ", "+name+";dur=")
+		if i < 0 {
+			t.Fatalf("Server-Timing = %q, missing %s", st, name)
+		}
+		if i <= last {
+			t.Fatalf("Server-Timing = %q, %s out of order", st, name)
+		}
+		last = i
+	}
+}
