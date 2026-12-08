@@ -3539,6 +3539,17 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	// svc_persist as on the container path: the row, its domains and the
 	// read back. Timer reads only.
 	persistStart := time.Now()
+	// svc_persist's parts as back-to-back stages, so a run says which of
+	// them holds its time: svc_persist_row (persistSandboxCreate, the
+	// store write svc_persist_insert inside it), svc_persist_domains,
+	// svc_persist_egress (the gateway join, svc_egress_join inside it, and
+	// the settle), svc_persist_log (the audit line) and svc_persist_read
+	// (the read back). A warm KVM create spent ~10 ms here with sandboxd at
+	// 500m, on kind and on EKS, and none at 2 CPUs (M2 (a)), and no stage
+	// said which part. Boot path (pr-review §2): a time read and a
+	// RecordStage per mark on a timed create; nil, and free, when nothing
+	// times it. No I/O, and no lock but the recorder's own.
+	persist := createtiming.StartClock(ctx)
 	sandbox.OwnerRef = ownerRef
 	if err := s.persistSandboxCreate(ctx, sandbox); err != nil {
 		_ = s.deleteSandboxPublicRoutes(rollback.Context(), sandbox)
@@ -3546,6 +3557,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		releaseAdmission()
 		return nil, err
 	}
+	persist.Mark("svc_persist_row")
 
 	if err := s.persistCustomDomainsOnCreate(ctx, sandbox.ID, req.CustomDomains); err != nil {
 		_ = s.store.RollbackSandboxCreate(rollback.Context(), sandbox.ID, sandbox.AuditIncarnationID)
@@ -3554,6 +3566,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		releaseAdmission()
 		return nil, err
 	}
+	persist.Mark("svc_persist_domains")
 
 	if err := waitEgress(); err != nil {
 		if isStoredSpecReplay(ctx) {
@@ -3575,6 +3588,7 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 	committed = true
 	s.settleEgressAttach(sandbox.ID)
 	s.settleEnforcedEgress(ctx, sandbox, clearGen)
+	persist.Mark("svc_persist_egress")
 
 	s.logger.Info("audit sandbox created",
 		"sandbox_id", sandbox.ID,
@@ -3584,10 +3598,12 @@ func (s *Service) createFirecrackerSandbox(ctx context.Context, req models.Creat
 		"disk_gb", sandbox.DiskGB,
 		"runtime", sandbox.Runtime,
 	)
+	persist.Mark("svc_persist_log")
 	stored, err := s.store.Get(ctx, sandbox.ID)
 	if err != nil {
 		return nil, err
 	}
+	persist.Mark("svc_persist_read")
 	stored.AuditIncarnationID = sandbox.AuditIncarnationID
 	createtiming.From(ctx).RecordStage("svc_persist", time.Since(persistStart))
 	return &models.CreateSandboxResponse{
@@ -3749,9 +3765,15 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	if err != nil {
 		return err
 	}
+	// The store write alone, svc_persist_insert, inside svc_persist_row: it
+	// says whether the row's time is SQLite's (the one writer) or the work
+	// around it. Every create path writes its row here, so each timed
+	// create has the stage. Boot path: as the Clock's in createSandbox.
+	insert := createtiming.StartClock(ctx)
 	if err := s.store.CreateWithSealedEnv(ctx, sandbox, sealed); err != nil {
 		return err
 	}
+	insert.Mark("svc_persist_insert")
 	// A recreate-policy sandbox is in the lease file's fence before its
 	// create is answered (T3, R9): the answer lets the cluster recreate it
 	// elsewhere, so the runtime supervisor must already know to freeze it

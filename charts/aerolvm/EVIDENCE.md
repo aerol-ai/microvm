@@ -270,12 +270,14 @@ What is proven so far, and how:
   not be deleted.
 - **Not yet proven:**
   - Firecracker in a split worker pod. The chart refuses it.
-  - A warm create inside its +1 ms budget on EKS (below).
+  - Create speed inside both budgets, on both of the test's numbers, in
+    one run (below). Warm creates were inside on both numbers on
+    26 November. The cold p50 gap has not been recorded inside its budget.
   - In that run, a gVisor move between two single workers. Its test
     sandbox came from the warm pool, which moves only by recreate.
 
   The chart's default stays `single` until the release workflow signs the
-  helper and the warm create is measured again.
+  helper and one more speed run passes on both numbers.
 
 #### Create speed in split
 
@@ -291,9 +293,7 @@ that EKS run. The budget is on the p50 (the median).
   were pool misses and were left out. A warm claim in split makes two
   trips through the helper: one through the gate to label the
   container with its new sandbox, and one to put the sandbox's network
-  rules in place. A change since makes both at the same time. On two test machines it
-  closed part of the gap in one run and none of it in another. The next
-  EKS run measures it.
+  rules in place. A change since makes both at the same time.
 - **20 creates at once:** split p50 976 ms, single p50 2,210 ms. The run
   set no budget for bursts and did not look into why split was faster.
 - **The first create after a split helper started** took 17.7 ms.
@@ -305,6 +305,34 @@ that EKS run. The budget is on the p50 (the median).
   - a warm V8 create: -0.10 ms (-0.15 to -0.05).
 
   All three meet the budget.
+
+Later runs on EKS, with the same kit on the same machine types. The
+budget is on the p50 gap; the kit passes a run only when the p50 gap and
+the paired median are both inside it. After the 26 November run, the kit
+kept cold creates off the warm pool and gave each test sandbox 1 CPU
+instead of 0.1.
+
+| Run | Create | p50 gap | Paired median difference (95% range) | Budget |
+|---|---|---|---|---|
+| 26 November | Cold | **+25.3 ms** | **+19.05 ms** (-9.60 to +37.75) | +3 ms |
+| 26 November | Warm | -3.2 ms | -3.15 ms (-3.60 to -2.80) | +1 ms |
+| 1 December | Cold | not kept | **+9.5 ms** | +3 ms |
+| 1 December | Warm | not kept | -1.8 ms | +1 ms |
+| 2 December | Cold | not kept | +2.00 ms (+0.9 to +3.0) | +3 ms |
+| 2 December | Warm | not kept | -0.2 ms | +1 ms |
+
+- **26 November:** warm creates were inside on both numbers, with all 150
+  in each mode from the pool. Cold creates looked slower mostly because
+  each test sandbox had 0.1 CPU and some boots waited about 100 ms for
+  more; creates that did not wait took 97.5 ms in split and 98.5 ms in
+  single.
+- **1 December:** at 1 CPU, cold creates were still slower. Each call
+  from `sandboxd` to containerd goes through the helper, and a cold
+  create made 25 of them. A change since makes 11.
+- **2 December,** after that change: both paired medians were inside
+  their budgets; the cold range reached +3.0 ms. The run's p50 gaps were
+  not kept, and the code has changed since, so one more run, graded on
+  both numbers, is still needed.
 
 #### Requests the helper and the gate refuse
 

@@ -242,8 +242,14 @@ func newClusterCreateHarnessWithConfig(t *testing.T, rt *apiRecordingRuntime, st
 		mutate(&cfg)
 	}
 	caddyClient := caddy.New(cfg)
+	// A config with Firecracker on offers it too, as a host whose probe
+	// found it would.
+	host := capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 16384}
+	if cfg.EnableFirecracker {
+		host.SupportedRuntimes = []string{models.RuntimeDocker, models.RuntimeFirecracker}
+	}
 	admitter := capacity.New(
-		capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 16384},
+		host,
 		capacity.Limits{CPUReservationRatio: 1, MemoryReservationRatio: 1},
 		nil,
 	)

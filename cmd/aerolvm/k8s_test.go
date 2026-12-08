@@ -1282,6 +1282,9 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 	// What the probe's create meets when it lands on a sealed KMS node
 	// (k8sSealedRefusal's answer).
 	landedSealed := fmt.Errorf("%w (the server refused the create: %s)", errK8sProbeSealed, agenttools.CodeConfidentialRefused)
+	// What the probe's create meets when the install's create policy runs
+	// no firecracker-nitro sandbox.
+	policyRefused := errors.New(`api 403: create refused by policy rule "runtimes": runtime "firecracker-nitro" is not allowed on this server`)
 	worker := k8sWorkerPod
 	// A hidden-pool note, as a sealed skip ends with it.
 	hidden := func(pools string, plural bool) string {
@@ -1349,6 +1352,11 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
 		{name: "a sealed pool beside one it cannot read", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(conf, k8sEnvFrom, "worker-settings")...)},
 			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("other", false)},
+		// The note is for a sealed skip only. A create policy that runs no
+		// firecracker-nitro sandbox tests no pool, hidden or not: its skip
+		// says so, and names no pool.
+		{name: "the create policy refuses it, beside a pool it cannot read", pods: []k8sPod{worker("x-0", "other", with(conf, k8sEnvFrom, "worker-settings")...)},
+			nitroErr: policyRefused, made: true, want: "skip: the create policy allows no firecracker-nitro sandbox: " + policyRefused.Error(), ends: policyRefused.Error()},
 		// Its settings read as firecracker on KVM, but the backend may be
 		// nitro: it may offer firecracker-nitro.
 		{name: "a sealed pool beside one whose backend is from a Secret", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(kms, "SB_FIRECRACKER_BACKEND", k8sFromSecret)...)},
