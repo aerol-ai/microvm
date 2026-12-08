@@ -1,0 +1,204 @@
+---
+// The waitlist form. Cloudflare Turnstile checks that the visitor is a person
+// before the button works, and the waitlist service checks its token again.
+// The service accepts browser calls from the live docs site only (CORS), and
+// the Turnstile site key must list that host too.
+const endpoint = 'https://central-waitlist.sumansaurabh.workers.dev/v1/waitlist/aerolvm'
+const siteKey = '0x4AAAAAAGmUUUOa0KkjkO4X'
+const action = 'waitlist-aerolvm'
+---
+
+<form class="waitlist not-content" data-endpoint={endpoint} data-sitekey={siteKey} data-action={action}>
+  <label class="waitlist__field">
+    <span class="waitlist__label">Email</span>
+    <input type="email" name="email" required maxlength="254" autocomplete="email" />
+  </label>
+  <label class="waitlist__field">
+    <span class="waitlist__label">Name <span class="waitlist__optional">(optional)</span></span>
+    <input name="name" maxlength="120" autocomplete="name" />
+  </label>
+  <div class="waitlist__challenge"></div>
+  <button type="submit" class="waitlist__button" disabled>Join the waitlist</button>
+  <p class="waitlist__status" role="status"></p>
+</form>
+
+<script>
+  type Turnstile = {
+    render(container: HTMLElement, options: Record<string, unknown>): string
+    reset(widget?: string): void
+  }
+  type Reply = { message?: string; error?: string }
+
+  const turnstile = () => (window as unknown as { turnstile?: Turnstile }).turnstile
+
+  // This component loads Turnstile itself, rather than with a <script> tag and
+  // an onload= callback: a tag can finish before this module defines the
+  // callback, and then the widget never appears.
+  let loading: Promise<Turnstile> | undefined
+  function loadTurnstile(): Promise<Turnstile> {
+    const ready = turnstile()
+    if (ready) return Promise.resolve(ready)
+    loading ??= new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+      script.async = true
+      script.onload = () => {
+        const loaded = turnstile()
+        if (loaded) resolve(loaded)
+        else reject(new Error('Turnstile did not start'))
+      }
+      script.onerror = () => reject(new Error('Turnstile did not load'))
+      document.head.append(script)
+    })
+    return loading
+  }
+
+  function setUp(form: HTMLFormElement) {
+    const button = form.querySelector('button')!
+    const status = form.querySelector<HTMLElement>('.waitlist__status')!
+    const challenge = form.querySelector<HTMLElement>('.waitlist__challenge')!
+    const { endpoint = '', sitekey, action } = form.dataset
+    let token = ''
+    let widget: string | undefined
+
+    const dropToken = () => {
+      token = ''
+      button.disabled = true
+    }
+
+    loadTurnstile()
+      .then(ts => {
+        widget = ts.render(challenge, {
+          sitekey,
+          action,
+          theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+          callback: (value: string) => {
+            token = value
+            button.disabled = false
+          },
+          'expired-callback': dropToken,
+          'error-callback': () => {
+            dropToken()
+            status.textContent = 'The check that you are a person failed. Refresh the page to try again.'
+          },
+        })
+      })
+      .catch(() => {
+        status.textContent = 'The check that you are a person could not load. Refresh the page to try again.'
+      })
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault()
+      if (!token) return
+      button.disabled = true
+      status.textContent = 'Sending…'
+      const data = new FormData(form)
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: data.get('email'),
+            name: data.get('name') || undefined,
+            metadata: {},
+            source: location.pathname.slice(0, 200),
+            turnstile_token: token,
+          }),
+        })
+        // An error page from a proxy is not JSON; fall back to a plain message.
+        const reply: Reply = await response.json().catch(() => ({}))
+        if (response.ok) {
+          status.textContent = reply.message || 'You are on the waitlist.'
+          form.reset()
+        } else {
+          status.textContent = reply.error || 'Something went wrong. Please try again.'
+        }
+      } catch {
+        status.textContent = 'Could not reach the waitlist. Check your connection and try again.'
+      } finally {
+        // A token works once, so the next try needs a new check.
+        dropToken()
+        turnstile()?.reset(widget)
+      }
+    })
+  }
+
+  document.querySelectorAll<HTMLFormElement>('form.waitlist').forEach(setUp)
+</script>
+
+<style>
+  .waitlist {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 420px;
+    margin: 1.75rem 0;
+    padding: 24px;
+    background: var(--block-bg-color);
+    border: var(--border);
+  }
+
+  .waitlist__field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .waitlist__label {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--primary-text-color);
+  }
+
+  .waitlist__optional {
+    font-weight: 400;
+    color: var(--secondary-text-color);
+  }
+
+  .waitlist input {
+    padding: 10px 12px;
+    border: var(--border);
+    border-radius: 6px;
+    background: var(--bg-color);
+    color: var(--primary-text-color);
+    font: inherit;
+  }
+
+  .waitlist input:focus-visible {
+    outline: 2px solid var(--hover-color);
+    outline-offset: 1px;
+  }
+
+  .waitlist__challenge:empty {
+    display: none;
+  }
+
+  .waitlist__button {
+    align-self: flex-start;
+    padding: 10px 18px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--primary-text-color);
+    color: var(--bg-color);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.2s ease;
+  }
+
+  .waitlist__button:hover:not(:disabled) {
+    background: var(--hover-color);
+  }
+
+  .waitlist__button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .waitlist__status {
+    margin: 0;
+    min-height: 1.5em;
+    font-size: 0.95rem;
+    color: var(--secondary-text-color);
+  }
+</style>
