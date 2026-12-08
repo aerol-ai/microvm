@@ -127,8 +127,12 @@ func TruncateMessage(message string) string { return truncate(message) }
 // cutAtRune keeps the first max bytes of message, less the start of a
 // UTF-8 character the cut would split: a split one reaches a JSON client
 // as U+FFFD. A UTF-8 character is at most 4 bytes, so it looks back at
-// most 3; text that is not UTF-8 there is cut at max-4.
+// most 3; text that is not UTF-8 there is cut at max-4. A message of max
+// bytes or fewer comes back as it is: the look-back reads message[max].
 func cutAtRune(message string, max int) string {
+	if len(message) <= max {
+		return message
+	}
 	cut := max
 	for cut > max-utf8.UTFMax && !utf8.RuneStart(message[cut]) {
 		cut--

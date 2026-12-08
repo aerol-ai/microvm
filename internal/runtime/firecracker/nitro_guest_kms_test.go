@@ -254,7 +254,7 @@ func TestNitroConfidentialStartRefuses(t *testing.T) {
 		{"no measure", func(_ *driverFixture, m *sandboxSnapshotManifest) { m.GuestMeasure = nil }, "cannot stop or start", false},
 		{"another key", func(f *driverFixture, _ *sandboxSnapshotManifest) {
 			f.driver.cfg.ConfidentialKMSKeyARN = "arn:aws:kms:eu-west-1:111122223333:key/another"
-		}, "this node now uses key", true},
+		}, "this node uses another KMS key or issuer", true},
 		{"another issuer", func(f *driverFixture, _ *sandboxSnapshotManifest) {
 			f.driver.cfg.IdentityIssuerURL = "https://id2.example.com"
 		}, "SB_IDENTITY_ISSUER_URL are the create's", true},

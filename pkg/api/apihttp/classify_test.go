@@ -129,7 +129,7 @@ func TestClassify(t *testing.T) {
 		// A start on a node whose env key is not the box's (the driver's
 		// checkSealedEnv, under the service's start): the same 409.
 		{"a start on a node with another env key", fmt.Errorf("firecracker runtime: start sb-1: %w",
-			fmt.Errorf("%w: the sealed env is sealed to env key a, and this node's is b", models.ErrConfidentialUnavailable)),
+			fmt.Errorf("%w: the sealed env is sealed to env key a, and this node uses another env key", models.ErrConfidentialUnavailable)),
 			http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
 		{"confidential invalid", fmt.Errorf("%w: bad", models.ErrInvalidConfidential), http.StatusBadRequest, 0, "", ErrKindOther},
 		{"control plane without confidential placement", cluster.ErrConfidentialPlacementUnsupported, http.StatusServiceUnavailable, 0, "", ErrKindOther},
@@ -166,7 +166,7 @@ func TestClassify(t *testing.T) {
 		{"mount uses the node's credentials", fmt.Errorf("mount 0: %w", models.ErrMountNodeCredentials), http.StatusBadRequest, 0, "", ErrKindOther},
 		// A start on a node whose KMS key or issuer is not the create's: the
 		// sealed env key's 409, no longer the unclassified 400.
-		{"a start on a node with another KMS key", fmt.Errorf("firecracker runtime: start sb-1: %w: its disk key is wrapped by KMS key a for issuer i, and this node now uses key \"b\" and issuer \"i\"",
+		{"a start on a node with another KMS key", fmt.Errorf("firecracker runtime: start sb-1: %w: its disk key is wrapped by KMS key a for issuer i, and this node uses another KMS key or issuer",
 			models.ErrConfidentialUnavailable), http.StatusConflict, 0, models.ErrorCodeConfidentialUnavailable, ErrKindOther},
 		{"snapshot name conflict", store.ErrSnapshotNameConflict, http.StatusConflict, 0, "", ErrKindSnapshotNameConflict},
 		{"sandbox exists", models.ErrSandboxExists, http.StatusConflict, 0, "", ErrKindSandboxExists},
@@ -514,10 +514,12 @@ func TestWriteStoreAwareErrorSendsRefusalsWhole(t *testing.T) {
 	recreate := fmt.Errorf("%w: %s", service.ErrRecreateUnfenceable, longReason(364))
 	rclone := (&models.MountSpec{Type: models.MountTypeRclone, Source: "r:b", Target: "/d",
 		Credentials: map[string]string{"rclone_conf": "[r]\ntype = s3\nenv_auth = true\n"}}).ValidateToolOptions()
-	kms := fmt.Errorf("firecracker runtime: start sb-1: %w: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: "+
+	// As the Firecracker driver words it: the sandbox's own key and issuer,
+	// never the node's (internal/runtime/firecracker
+	// TestConfidentialRefusalsNameNoNodeKey).
+	kms := fmt.Errorf("firecracker runtime: start sb-1: %w: its disk key is wrapped by KMS key %s for issuer %s, and this node uses another KMS key or issuer: "+
 		"start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's", models.ErrConfidentialUnavailable,
-		"arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", "https://issuer.example.com/aerolvm",
-		"arn:aws:kms:eu-west-1:111122223333:key/9999abcd-12ab-34cd-56ef-1234567890ab", "https://issuer.example.com/aerolvm")
+		"arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab", "https://issuer.example.com/aerolvm")
 	for _, tc := range []struct {
 		name   string
 		err    error
@@ -562,4 +564,45 @@ func TestClassifyConfidentialRefusalKeepsTheRolePhrase(t *testing.T) {
 		t.Fatalf("message (%d of %d bytes) = %q, want it whole, ending with %q", len(c.Message), len(err.Error()), c.Message, models.ConfidentialNeedsAWSRole)
 	}
 	t.Logf("the refusal is %d bytes; the phrase starts at byte %d", len(refusal.Error()), len(refusal.Error())-len(models.ConfidentialNeedsAWSRole))
+}
+
+// The exact edges of both caps: a message of the cap or less comes back
+// as it is (cutAtRune never reads past its end), one byte more is cut to
+// the cap. Before cutAtRune checked the length itself, a `>=` in truncate
+// or refusalMessage would have read message[200] of a 200-byte message.
+func TestCutEdges(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cut  func(string) string
+		n    int
+		want int
+	}{
+		{"truncate 199", truncate, 199, 199},
+		{"truncate 200", truncate, 200, 200},
+		{"truncate 201", truncate, 201, 200},
+		{"refusalMessage 1023", refusalMessage, 1023, 1023},
+		{"refusalMessage 1024", refusalMessage, 1024, 1024},
+		{"refusalMessage 1025", refusalMessage, 1025, 1024},
+		{"cutAtRune at its max", func(s string) string { return cutAtRune(s, 200) }, 200, 200},
+		{"cutAtRune under its max", func(s string) string { return cutAtRune(s, 200) }, 7, 7},
+	} {
+		msg := strings.Repeat("m", tc.n)
+		if got := tc.cut(msg); got != msg[:tc.want] {
+			t.Errorf("%s: %d bytes, want %d", tc.name, len(got), tc.want)
+		}
+	}
+	// Through Classify: the catch-all at 200 and 201, a product refusal at
+	// 1024 and 1025 bytes.
+	for n, want := range map[int]int{200: 200, 201: 200} {
+		if got := Classify(errors.New(strings.Repeat("u", n))).Message; len(got) != want {
+			t.Errorf("unclassified %d bytes: sent %d, want %d", n, len(got), want)
+		}
+	}
+	prefix := models.ErrPlacementUnsatisfiable.Error() + ": "
+	for n, want := range map[int]int{1024: 1024, 1025: 1024} {
+		err := fmt.Errorf("%w: %s", models.ErrPlacementUnsatisfiable, strings.Repeat("p", n-len(prefix)))
+		if got := Classify(err).Message; len(err.Error()) != n || len(got) != want {
+			t.Errorf("placement refusal of %d bytes: sent %d, want %d", len(err.Error()), len(got), want)
+		}
+	}
 }

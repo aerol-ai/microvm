@@ -381,7 +381,7 @@ func guestBoot(m guestMeasure, slot *TapSlot, toolboxToken string) (guestBootCon
 // the drive against it, and measures it), an overlay (the image drive
 // takes its slot), and a node whose builder cannot write image drives.
 // Nothing on any other node.
-func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error {
+func (d *Driver) checkConfidentialCreate(sandboxID string, req models.CreateSandboxRequest) error {
 	if !d.confidential() {
 		return nil
 	}
@@ -413,7 +413,7 @@ func (d *Driver) checkConfidentialCreate(req models.CreateSandboxRequest) error 
 		}
 	}
 	if req.Confidential != nil && len(req.Confidential.SealedEnv) > 0 {
-		if err := d.checkSealedEnv(req.Confidential.SealedEnv); err != nil {
+		if err := d.checkSealedEnv(sandboxID, req.Confidential.SealedEnv); err != nil {
 			return fmt.Errorf("firecracker runtime: %w", err)
 		}
 	}
@@ -430,7 +430,7 @@ var errNoSealedEnv = errors.New("this node does not open a sealed env: it needs 
 // another env key or for another profile. The guest checks the rest of
 // the header (the image, the owner, the command) against what it
 // measures; the service checks them at the create's edge.
-func (d *Driver) checkSealedEnv(box []byte) error {
+func (d *Driver) checkSealedEnv(sandboxID string, box []byte) error {
 	if !confidential.OpensSealedEnv(d.cfg.ConfidentialKMSKeyARN, d.cfg.ConfidentialEnvKeyARN, d.guestProfile()) {
 		return fmt.Errorf("%w: %w", errNoSealedEnv, models.ErrRuntimeNotImplemented)
 	}
@@ -440,10 +440,15 @@ func (d *Driver) checkSealedEnv(box []byte) error {
 	}
 	// A refusal, not a failure: a 409 the caller can act on (start the
 	// sandbox where the create's env key is), as the service's create
-	// check (checkSealedEnvKey) answers.
+	// check (checkSealedEnvKey) answers. The API sends it whole, so it
+	// names the box's env key (the caller's) and never this node's: a
+	// worker's key can be another customer's, and a node shares only a
+	// fingerprint of it. This node's key goes to its log.
 	if h.KeyARN != d.cfg.ConfidentialEnvKeyARN {
-		return fmt.Errorf("%w: the sealed env is sealed to env key %s, and this node's is %s (SB_CONFIDENTIAL_ENV_KEY_ARN): seal it to the key GET /v1/confidential names, or start it on a node with that key",
-			models.ErrConfidentialUnavailable, h.KeyARN, d.cfg.ConfidentialEnvKeyARN)
+		d.logger.Warn("firecracker runtime: refused a sealed env sealed to another env key than this node's",
+			"sandbox_id", sandboxID, "sealed_env_key_arn", h.KeyARN, "node_env_key_arn", d.cfg.ConfidentialEnvKeyARN)
+		return fmt.Errorf("%w: the sealed env is sealed to env key %s, and this node uses another env key (SB_CONFIDENTIAL_ENV_KEY_ARN): seal it to the key GET /v1/confidential names, or start it on a node with that key",
+			models.ErrConfidentialUnavailable, h.KeyARN)
 	}
 	return nil
 }
@@ -992,10 +997,15 @@ func (d *Driver) confidentialStartMeasure(sandboxID string, manifest *sandboxSna
 	// A refusal the caller can act on (start it where the create's key and
 	// issuer are), as for the sealed env's key below: the same 409, which
 	// sends its whole text. As a 400 it was cut to 200 bytes, before the
-	// fix.
+	// fix. So it names the sandbox's own key and issuer (the caller's) and
+	// never this node's: a worker's key can be another customer's, and a
+	// node shares only a fingerprint of it. This node's go to its log.
 	if m.KMS.KeyARN != d.cfg.ConfidentialKMSKeyARN || m.KMS.Issuer != d.cfg.IdentityIssuerURL {
-		return nil, fmt.Errorf("firecracker runtime: start %s: %w: its disk key is wrapped by KMS key %s for issuer %s, and this node now uses key %q and issuer %q: start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's",
-			sandboxID, models.ErrConfidentialUnavailable, m.KMS.KeyARN, m.KMS.Issuer, d.cfg.ConfidentialKMSKeyARN, d.cfg.IdentityIssuerURL)
+		d.logger.Warn("firecracker runtime: refused a confidential sandbox whose disk key this node's KMS key or issuer cannot open",
+			"sandbox_id", sandboxID, "sandbox_kms_key_arn", m.KMS.KeyARN, "sandbox_issuer", m.KMS.Issuer,
+			"node_kms_key_arn", d.cfg.ConfidentialKMSKeyARN, "node_issuer", d.cfg.IdentityIssuerURL)
+		return nil, fmt.Errorf("firecracker runtime: start %s: %w: its disk key is wrapped by KMS key %s for issuer %s, and this node uses another KMS key or issuer: start it where SB_CONFIDENTIAL_KMS_KEY_ARN and SB_IDENTITY_ISSUER_URL are the create's",
+			sandboxID, models.ErrConfidentialUnavailable, m.KMS.KeyARN, m.KMS.Issuer)
 	}
 	if err := d.checkConfidential(); err != nil {
 		return nil, err
@@ -1007,7 +1017,7 @@ func (d *Driver) confidentialStartMeasure(sandboxID string, manifest *sandboxSna
 	// A sealed env goes with the disk: a node that cannot open it, or
 	// opens another env key's, would boot the program without its env.
 	if len(m.SealedEnv) > 0 {
-		if err := d.checkSealedEnv(m.SealedEnv); err != nil {
+		if err := d.checkSealedEnv(sandboxID, m.SealedEnv); err != nil {
 			return nil, fmt.Errorf("firecracker runtime: start %s: %w", sandboxID, err)
 		}
 	}

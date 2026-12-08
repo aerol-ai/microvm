@@ -419,3 +419,22 @@ func TestAgentSelectPlacementPlacementRules(t *testing.T) {
 		t.Fatal("an old control plane must read as a retryable no-target")
 	}
 }
+
+// A placement refusal answered over the agent's control-plane hop keeps its
+// sentinel and names it once: the API sends it whole, and the leader's text
+// already names it.
+func TestAgentControlPlaneCarriesPlacementRefusalOnce(t *testing.T) {
+	leader := "cluster: fsm apply: " + models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"}).Error()
+	agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && (r.URL.Path == PublicInternalApplyPath || r.URL.Path == InternalAPIPath) {
+			http.Error(w, leader, http.StatusConflict)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	err := agent.ReserveOnTarget(context.Background(), "sb-x", PlacementTarget{NodeID: "node2"}, teamSpec(1, 1),
+		PlacementSecrets{IncarnationID: "inc"}, time.Minute)
+	if !errors.Is(err, ErrPlacementUnsatisfiable) || strings.Count(err.Error(), ErrPlacementUnsatisfiable.Error()) != 1 || !strings.Contains(err.Error(), "no node has the labels") {
+		t.Fatalf("ReserveOnTarget over control plane = %q, want placement_unsatisfiable once, with the rule", err)
+	}
+}
