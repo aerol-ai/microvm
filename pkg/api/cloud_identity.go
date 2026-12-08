@@ -16,8 +16,18 @@ import (
 // issuer looks like one that never heard of OIDC.
 
 // identityDocumentMaxAge lets clouds and proxies cache the documents for
-// five minutes: a rotated key is in the JWKS two hours before its tokens
-// stop verifying, and the new key signs only tokens fetched after it.
+// five minutes. That is safe for the old key: a rotated-out key stays in
+// the JWKS for two hours (cloudidentity.RetiredKeyPublishedFor), past the
+// end of every token it signed. It is not safe for the new key: a key
+// change (KeySet.Rotate: a rotation, the switch to server signing, a lost
+// seed) makes a key that signs at once. Only the node that rotated drops
+// its copy of the key set then; every other node serves the JWKS from the
+// set it read last, which it re-reads every 30 s (the service's
+// identitySignerTTL). So a cache can take a JWKS without the new key up to
+// 30 s after the change and keep it 300 s more: about 330 s in all, in
+// which a cloud that checks a new token against that copy refuses it.
+// Publishing the next key before it signs would close the gap (TODOS.md
+// "Publish the next identity key before it signs").
 const identityDocumentMaxAge = "public, max-age=300"
 
 func (s *Server) handleIdentityDiscovery(w http.ResponseWriter, _ *http.Request) {
