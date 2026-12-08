@@ -18,9 +18,15 @@ const onUseCases = isActiveOrParentPath(useCasesHref, currentPath)
 const onBlog = isBlogPath(`/${currentPath.slice(basePath.length)}`)
 const onEnterprise = isEnterprisePath(`/${currentPath.slice(basePath.length)}`.replace(/\/$/, ''))
 const onChangelog = isChangelogPath(`/${currentPath.slice(basePath.length)}`.replace(/\/$/, ''))
+const waitlistHref = `${basePath}waitlist/`
+const onWaitlist = isActiveOrParentPath(waitlistHref, currentPath)
 
 const navLinks = [
-  { label: 'Docs', href: `${basePath}introduction/`, active: !onUseCases && !onBlog && !onEnterprise && !onChangelog },
+  {
+    label: 'Docs',
+    href: `${basePath}introduction/`,
+    active: !onUseCases && !onBlog && !onEnterprise && !onChangelog && !onWaitlist,
+  },
   { label: 'Use Cases', href: useCasesHref, active: onUseCases },
   { label: 'Blogs', href: `${basePath}blog/`, active: onBlog },
   { label: 'Enterprise', href: `${basePath}enterprise/`, active: onEnterprise },
@@ -45,6 +51,13 @@ const languages = ['TypeScript', 'Python', 'Go', 'Rust', 'Java']
       {navLinks.map(link => <a href={link.href} class:list={{ active: link.active }} aria-current={link.active ? 'page' : undefined}>{link.label}</a>)}
     </div>
     <div class="nav__items_side_menu">
+      <a
+        class:list={['waitlist-link', { active: onWaitlist }]}
+        href={waitlistHref}
+        aria-current={onWaitlist ? 'page' : undefined}
+      >
+        Join waitlist
+      </a>
       <a
         class="version-pill"
         href={`${basePath}changelog/`}
@@ -77,6 +90,13 @@ const languages = ['TypeScript', 'Python', 'Go', 'Rust', 'Java']
         <span class="brand-name">AerolVM</span>
         <span class="brand-subtitle">Sandbox Platform</span>
       </span>
+    </a>
+    <a
+      class:list={['waitlist-link', 'waitlist-link-mobile', { active: onWaitlist }]}
+      href={waitlistHref}
+      aria-current={onWaitlist ? 'page' : undefined}
+    >
+      Waitlist
     </a>
     <div class="navbar-links mobile-navbar-links">
       {navLinks.map(link => <a href={link.href} class:list={{ active: link.active }} aria-current={link.active ? 'page' : undefined}>{link.label}</a>)}
