@@ -1131,10 +1131,9 @@ the skip.
 - **Fix sketch:** add the next key to the set as published but not yet
   signing, and let it take over only after a lead time: at least the
   re-read plus the cache (about 330 s), or longer to give scheduled
-  copies time. The
-  JWKS lists it from the start, so caches and copies have it before any
-  token names it. A rotation then makes the pending key active and adds
-  the next pending one.
+  copies time. The JWKS lists it from the start, so caches and copies
+  have it before any token names it. A rotation then makes the pending
+  key active and adds the next pending one.
 - **Caveat:** in a cluster the key set lives in the Raft FSM
   (`opPutIdentityKeys`, `internal/cluster/fsm_identity.go`), and its apply
   runs `KeySet.Validate`, which wants exactly one active key, where
