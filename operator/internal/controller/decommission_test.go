@@ -148,8 +148,9 @@ func TestAuditExportWaitFitsTheEKSEvictionWindow(t *testing.T) {
 	}{
 		{"no pool: the full bound", nil, d, start.Add(time.Minute), start.Add(time.Minute + auditExportWait)},
 		{"karpenter: the full bound", &v1.WorkerPoolSpec{Provisioner: "karpenter"}, d, start.Add(13 * time.Minute), start.Add(13*time.Minute + auditExportWait)},
-		{"moves ended after the deadline: ends at the deadline plus the wait", nil, d, start.Add(defaultDecomDeadline + 3*time.Minute), start.Add(defaultDecomDeadline + auditExportWait)},
-		{"long past the deadline: no wait", nil, d, start.Add(2 * defaultDecomDeadline), start.Add(defaultDecomDeadline + auditExportWait)},
+		{"moves ended 6 minutes after the deadline: the full wait", nil, d, start.Add(defaultDecomDeadline + 6*time.Minute), start.Add(defaultDecomDeadline + 11*time.Minute)},
+		{"the last pass ran its whole evacuateRunTimeout past the deadline: the full wait", nil, d, start.Add(defaultDecomDeadline + evacuateRunTimeout), start.Add(defaultDecomDeadline + evacuateRunTimeout + auditExportWait)},
+		{"long past the deadline (an old CRD and an operator restart): capped", nil, d, start.Add(2 * defaultDecomDeadline), start.Add(defaultDecomDeadline + evacuateRunTimeout + auditExportWait)},
 		{"eks-managed, room left: the full bound", eks, eksD, start.Add(time.Minute), start.Add(time.Minute + auditExportWait)},
 		{"eks-managed, near the cap: ends at the cap", eks, eksD, start.Add(12 * time.Minute), start.Add(eksManagedDecomCap)},
 		{"eks-managed, past the cap: no wait", eks, eksD, start.Add(15 * time.Minute), start.Add(eksManagedDecomCap)},
@@ -239,7 +240,7 @@ func TestDecommissionAuditExportWaitEndsWhenTheCRDDropsTheField(t *testing.T) {
 			}
 			took := g.now.Sub(start)
 			if tc.restart {
-				if bound := deadline.Add(auditExportWait + time.Minute); g.now.After(bound) {
+				if bound := deadline.Add(evacuateRunTimeout + auditExportWait + time.Minute); g.now.After(bound) {
 					t.Fatalf("node deleted at %s, past the deadline plus the wait (%s)", g.now, bound)
 				}
 				return
@@ -314,16 +315,19 @@ func drained(g *nodeRig) []string {
 // whose AerolNode went away mid-wait is dropped later rather than kept.
 func TestAuditWaitNotes(t *testing.T) {
 	a := (&NodeReconciler{}).auditWaits()
-	until := time.Now().Add(time.Minute)
+	// The operator's clock, as in the tests' rig: far from the wall clock,
+	// so a prune that read the wall clock would keep or drop the wrong notes.
+	now := time.Unix(2_000_000_000, 0)
+	until := now.Add(time.Minute)
 	a.warn("restarted/uid", until)
 	if w, ok := a.get("restarted/uid"); !ok || !w.warned || !w.until.Equal(until) {
 		t.Fatalf("a wait from before a restart: %+v %v", w, ok)
 	}
-	a.set("gone/uid", time.Now().Add(-evacuateKeep-time.Minute))
+	a.set("gone/uid", now.Add(-evacuateKeep-time.Minute), now)
 	if _, ok := a.get("gone/uid"); !ok {
 		t.Fatal("a note was dropped as it was set")
 	}
-	a.set("live/uid", until)
+	a.set("live/uid", until, now)
 	if _, ok := a.get("gone/uid"); ok {
 		t.Fatal("a note long past its end was kept")
 	}
@@ -333,5 +337,27 @@ func TestAuditWaitNotes(t *testing.T) {
 	a.forget("live/uid")
 	if a.warned("live/uid") {
 		t.Fatal("a forgotten note still reads as warned")
+	}
+}
+
+// A last evacuate pass that ends well after the deadline still gets the
+// whole wait: the bound for an old CRD is past one full pass after the
+// deadline.
+func TestALatePassStillGetsTheWholeWait(t *testing.T) {
+	n := node("prod-general-late", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	g.api.mu.Lock()
+	g.api.auditExport = map[string]aerolapi.AuditExport{n.Name: {Configured: true, LagBytes: 3}}
+	g.api.mu.Unlock()
+	deadline := g.node(n.Name).Status.Decommission.Deadline.Time
+	g.now = deadline.Add(6 * time.Minute)
+	g.reconcile(n.Name)
+	d := g.node(n.Name).Status.Decommission
+	if got := d.AuditExportWaitUntil.Sub(g.now); got != auditExportWait {
+		t.Fatalf("a pass that ended 6m after the deadline waits %s, want %s", got, auditExportWait)
+	}
+	if len(g.api.deleted) != 0 || g.pod(testWorkerNS, n.Name) == nil {
+		t.Fatal("did not wait")
 	}
 }

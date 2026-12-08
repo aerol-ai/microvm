@@ -1885,10 +1885,11 @@ type Config struct {
 	// AuditExportShutdownDrain bounds the last export a stopping node makes,
 	// after its audit writer has closed: what the tailer had not shipped yet
 	// goes then, or the node's disk is its only copy. 0 or less skips it.
-	// The 3s default keeps a worst-case stop inside a Kubernetes worker
-	// pod's 30s grace: the cluster step (up to 15s), the listener drain (up
-	// to 10s), stopping the export loop (up to 0.25s), this drain (3s) and
-	// its wind-down (up to 0.25s) add up to 28.5s.
+	// The 3s default keeps the timed steps of a stop inside a Kubernetes
+	// worker pod's 30s grace: the cluster step (up to 15s), the listener drain (up
+	// to 10s), stopping the witness loop and the export loop (up to 0.25s
+	// each: a pass in flight is cancelled), this drain (3s) and its
+	// wind-down (up to 0.25s) add up to 28.75s.
 	// SB_AUDIT_EXPORT_SHUTDOWN_DRAIN.
 	AuditExportShutdownDrain time.Duration
 	// AuditQueueMax is the bounded in-memory emit queue. 0 keeps the built-in

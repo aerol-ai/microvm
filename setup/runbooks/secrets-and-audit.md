@@ -128,10 +128,12 @@ What to expect and check:
    row for `SB_SECRET_AUDIT_RETENTION_DAYS`.
 6. **A node that stops.** After the writer closes, the node ships what the
    tailer had not, for up to `SB_AUDIT_EXPORT_SHUTDOWN_DRAIN` (3s), ignoring
-   the backoff; an export pass still in flight is cancelled first. The log
+   the backoff; a witness or export pass still in flight is cancelled
+   first (each stop waits at most 250 ms; the next start ships the
+   witness head again). The log
    says `caught up at shutdown` or `did not catch up at shutdown` with
    `lag_bytes`. On Kubernetes the operator also waits (up to 5 minutes,
-   never past the decommission deadline plus 5 minutes, and inside the EKS
+   never past the decommission deadline plus 12 minutes, and inside the EKS
    limit on `eks-managed` pools) for a decommissioned worker's export to
    reach zero lag before it deletes the pod, reading
    `GET /v1/cluster/nodes/{id}/audit-export` through a server. An

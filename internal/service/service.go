@@ -232,6 +232,9 @@ type Service struct {
 	secretAuditWitnessOnce sync.Once
 	secretAuditWitnessStop chan struct{}
 	secretAuditWitnessDone sync.WaitGroup
+	// secretAuditWitnessCancel cancels the witness loop's pass in flight
+	// when the loop stops.
+	secretAuditWitnessCancel context.CancelFunc
 	// witnessBootPending is armed by SetWitness and cleared only when
 	// ValidateSecretAuditWitness passes; until then nothing ships to the
 	// external witness. witnessValidated is closed at that moment so the

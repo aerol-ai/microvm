@@ -113,7 +113,14 @@ func (s *Service) startSecretAuditWitnessLoop() {
 
 	s.secretAuditWitnessOnce.Do(func() {
 		stop := make(chan struct{})
+		// A pass stops with the node: a witness read or write in flight
+		// is cancelled, not left to its 10s timeouts inside the pod's
+		// grace. Nothing is lost: the stop path ships no head either way,
+		// and the next start ships the current head as soon as boot
+		// validation passes (the loop's first pass below).
+		ctx, cancel := context.WithCancel(context.Background())
 		s.secretAuditWitnessStop = stop
+		s.secretAuditWitnessCancel = cancel
 		s.secretAuditWitnessDone.Add(1)
 		interval := s.cfg.SecretAuditWitnessInterval
 		if interval <= 0 {
@@ -131,19 +138,24 @@ func (s *Service) startSecretAuditWitnessLoop() {
 			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			_ = s.shipSecretAuditHead(context.Background())
+			_ = s.shipSecretAuditHead(ctx)
 			for {
 				select {
 				case <-stop:
 					return
 				case <-ticker.C:
-					_ = s.shipSecretAuditHead(context.Background())
+					if ctx.Err() != nil {
+						return
+					}
+					_ = s.shipSecretAuditHead(ctx)
 				}
 			}
 		}()
 	})
 }
 
+// stopSecretAuditWitnessLoop stops the loop and cancels a pass in flight,
+// waiting for it at most secretAuditShutdownRetry, like the export loop.
 func (s *Service) stopSecretAuditWitnessLoop() {
 	if s == nil || s.secretAuditWitnessStop == nil {
 		return
@@ -153,7 +165,10 @@ func (s *Service) stopSecretAuditWitnessLoop() {
 	default:
 		close(s.secretAuditWitnessStop)
 	}
-	s.secretAuditWitnessDone.Wait()
+	if cancel := s.secretAuditWitnessCancel; cancel != nil {
+		cancel()
+	}
+	waitBounded(&s.secretAuditWitnessDone, secretAuditShutdownRetry, s.logger, "secret audit witness pass did not stop in time; leaving it")
 	s.secretAuditWitnessStop = nil
 }
 
@@ -219,6 +234,11 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 	checkCtx, cancel := context.WithTimeout(ctx, secretAuditWitnessShipTimeout)
 	remoteHead, remoteOK, verifyErr := w.LastWitnessedHead(checkCtx, nodeID)
 	cancel()
+	if ctx.Err() != nil {
+		// The caller stopped (the node is stopping): no ship, and no
+		// failure counted against the witness.
+		return ctx.Err()
+	}
 	remoteHead = strings.TrimSpace(remoteHead)
 	if verifyErr == nil {
 		switch {
@@ -256,6 +276,9 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 		Observed: time.Now().UTC(),
 	}})
 	if err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
 		secretAuditWitnessHealthy.Set(0)
 		secretAuditWitnessFailures.Add(1)
 		if s.logger != nil {

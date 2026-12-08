@@ -252,7 +252,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		// is orphaned, its owners were told), then its pod goes. First its
 		// audit export catches up: the pod's disk goes with the pod.
 		d.AuditExportWaitUntil = metav1.NewTime(auditExportWaitEnd(pool, d, now))
-		r.auditWaits().set(evacKey(n), d.AuditExportWaitUntil.Time)
+		r.auditWaits().set(evacKey(n), d.AuditExportWaitUntil.Time, now)
 	}
 	if !d.NodeDeleted {
 		// No pod, no sandboxd left to ship anything: nothing to wait for.
@@ -296,15 +296,22 @@ const (
 	auditExportPoll = 5 * time.Second
 )
 
-// auditExportWaitEnd is when the wait for the audit export gives up: after
-// auditExportWait, never past the decommission's deadline plus
-// auditExportWait, and on an eks-managed pool no later than the whole
-// decommission's cap. The deadline bound uses fields every AerolNode CRD
-// keeps, so the wait ends even where auditExportWaitUntil is never stored
-// and an operator restart forgets its own note of it.
+// auditExportWaitEnd is when the wait for the audit export gives up:
+// auditExportWait after the moves end, and on an eks-managed pool no later
+// than the whole decommission's cap.
+//
+// It is also never past deadline + evacuateRunTimeout + auditExportWait.
+// That bound is made of fields every AerolNode CRD keeps, for a CRD that
+// drops auditExportWaitUntil: there an operator restart loses its own note
+// of the wait, starts the moves again, and would start a new 5 minutes each
+// time. It takes nothing from a normal wait: the pass that stops what is
+// left starts as the deadline passes and runs at most evacuateRunTimeout,
+// so a wait that starts when it ends still gets all of auditExportWait.
+// Only a pass already running at the deadline can push that pass later,
+// and its wait is then shorter.
 func auditExportWaitEnd(pool *v1.WorkerPoolSpec, d *v1.DecommissionStatus, now time.Time) time.Time {
 	end := now.Add(auditExportWait)
-	if limit := d.Deadline.Add(auditExportWait); limit.Before(end) {
+	if limit := d.Deadline.Add(evacuateRunTimeout + auditExportWait); limit.Before(end) {
 		end = limit
 	}
 	if eksManaged(pool) {
@@ -388,13 +395,14 @@ func (a *auditWaitNotes) get(key string) (auditWaitNote, bool) {
 	return w, ok
 }
 
-// set records a wait. Notes long past their end go then: their AerolNode
-// went away before its node was deleted.
-func (a *auditWaitNotes) set(key string, until time.Time) {
+// set records a wait at now, the operator's clock, which until comes from
+// too. Notes long past their end go then: their AerolNode went away before
+// its node was deleted.
+func (a *auditWaitNotes) set(key string, until, now time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for k, w := range a.notes {
-		if time.Since(w.until) > evacuateKeep {
+		if now.Sub(w.until) > evacuateKeep {
 			delete(a.notes, k)
 		}
 	}

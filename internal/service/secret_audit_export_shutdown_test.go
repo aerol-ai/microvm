@@ -346,6 +346,19 @@ func TestStopSecretAuditExportLoopCancelsThePassInFlight(t *testing.T) {
 				if backedOff {
 					t.Fatal("a cancelled pass backed off as if the backend failed")
 				}
+				// The cancelled batch did not ship, so the cursor stays put and
+				// the shutdown drain ships it.
+				if lag, err := s.secretAuditExportLag(); err != nil || lag == 0 {
+					t.Fatalf("lag after a cancelled batch = %d, %v: the cursor moved past a record that never shipped", lag, err)
+				}
+				later := &scriptedExporter{}
+				setAuditExporter(s, later)
+				if err := s.drainSecretAuditExport(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if lag, _ := s.secretAuditExportLag(); lag != 0 || later.events.Load() != 1 {
+					t.Fatalf("after the drain: lag %d, %d records shipped, want 0 and 1", lag, later.events.Load())
+				}
 				return
 			}
 			if took < secretAuditShutdownRetry || took > 2*time.Second {
@@ -375,5 +388,119 @@ func TestSecretAuditShutdownDrainShipsWhatTheWriterFlushesAtClose(t *testing.T) 
 	}
 	if lag != 0 || ex.events.Load() < 2 || !strings.Contains(logs.String(), "caught up at shutdown") {
 		t.Fatalf("lag %d after the stop, %d records shipped; logs:\n%s", lag, ex.events.Load(), logs.String())
+	}
+}
+
+// ctxWitness blocks a witness read (or, with blockWrite, a write) until its
+// context ends, and counts the writes that went through.
+type ctxWitness struct {
+	blockWrite bool
+	// ignore, when set, holds a witness read until it is closed, whatever
+	// its context says.
+	ignore  chan struct{}
+	entered chan struct{}
+	ctxErr  atomic.Value
+	writes  atomic.Int32
+}
+
+func (w *ctxWitness) block(ctx context.Context) error {
+	select {
+	case w.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	w.ctxErr.Store(ctx.Err())
+	return ctx.Err()
+}
+
+func (w *ctxWitness) WitnessHeads(ctx context.Context, _ []controlplane.AuditHead) (controlplane.WitnessReceipt, error) {
+	if w.blockWrite {
+		return controlplane.WitnessReceipt{}, w.block(ctx)
+	}
+	w.writes.Add(1)
+	return controlplane.WitnessReceipt{ReceiptID: "r"}, nil
+}
+
+func (w *ctxWitness) LastWitnessedHead(ctx context.Context, _ string) (string, bool, error) {
+	if w.ignore != nil {
+		select {
+		case w.entered <- struct{}{}:
+		default:
+		}
+		<-w.ignore
+		return "", false, nil
+	}
+	if w.blockWrite {
+		return "", false, nil
+	}
+	return "", false, w.block(ctx)
+}
+
+// The witness loop's pass stops with the node, like the export loop's: a
+// read or write in flight is cancelled, not left to its 10s timeouts in
+// the pod's grace, and it ships nothing and counts no failure. The next
+// start ships the head again once boot validation passes.
+func TestStopSecretAuditWitnessLoopCancelsThePassInFlight(t *testing.T) {
+	for _, blockWrite := range []bool{false, true} {
+		t.Run(map[bool]string{false: "a witness read in flight", true: "a witness write in flight"}[blockWrite], func(t *testing.T) {
+			w := &ctxWitness{blockWrite: blockWrite, entered: make(chan struct{}, 1)}
+			s := &Service{cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db"), SecretAuditWitnessInterval: time.Hour}}
+			t.Cleanup(s.CloseSecretAuditSink)
+			s.ensureSecretAuditSink()
+			if err := s.secretAuditFile.EmitDurable(SecretAuditEvent{EventID: "witnessed", SandboxID: "sb", Result: secretAuditResultSuccess}); err != nil {
+				t.Fatal(err)
+			}
+			s.auditWitnessMu.Lock()
+			s.auditWitness = w
+			s.auditWitnessMu.Unlock()
+			failures := secretAuditWitnessFailures.Value()
+			s.startSecretAuditWitnessLoop()
+			select {
+			case <-w.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the witness loop never reached the witness")
+			}
+			started := time.Now()
+			s.stopSecretAuditWitnessLoop()
+			if took := time.Since(started); took > time.Second || w.ctxErr.Load() == nil {
+				t.Fatalf("stop took %s; the pass saw %v", took, w.ctxErr.Load())
+			}
+			if w.writes.Load() != 0 || secretAuditWitnessFailures.Value() != failures {
+				t.Fatalf("a cancelled pass wrote %d heads and counted %d failures", w.writes.Load(), secretAuditWitnessFailures.Value()-failures)
+			}
+		})
+	}
+}
+
+// A witness read that ignores its context does not hold the stop: it waits
+// for the pass at most secretAuditShutdownRetry and leaves it behind.
+func TestStopSecretAuditWitnessLoopIsBounded(t *testing.T) {
+	w := &ctxWitness{ignore: make(chan struct{}), entered: make(chan struct{}, 1)}
+	s := &Service{cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db"), SecretAuditWitnessInterval: time.Hour}}
+	t.Cleanup(s.CloseSecretAuditSink)
+	s.ensureSecretAuditSink()
+	if err := s.secretAuditFile.EmitDurable(SecretAuditEvent{EventID: "witnessed", SandboxID: "sb", Result: secretAuditResultSuccess}); err != nil {
+		t.Fatal(err)
+	}
+	s.auditWitnessMu.Lock()
+	s.auditWitness = w
+	s.auditWitnessMu.Unlock()
+	s.startSecretAuditWitnessLoop()
+	select {
+	case <-w.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the witness loop never reached the witness")
+	}
+	started := time.Now()
+	s.stopSecretAuditWitnessLoop()
+	if took := time.Since(started); took < secretAuditShutdownRetry || took > 2*time.Second {
+		t.Fatalf("stop took %s with a witness that ignores its context, want about %s", took, secretAuditShutdownRetry)
+	}
+	// Let the pass left behind end before the temp folder goes; with its
+	// context cancelled it ships nothing.
+	close(w.ignore)
+	s.secretAuditWitnessDone.Wait()
+	if w.writes.Load() != 0 {
+		t.Fatal("the pass left behind shipped after the stop")
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -160,18 +162,7 @@ func (s *Service) stopSecretAuditExportLoop() {
 	if cancel := s.secretAuditExportCancel; cancel != nil {
 		cancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		s.secretAuditExportDone.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(secretAuditShutdownRetry):
-		if s.logger != nil {
-			s.logger.Warn("secret audit export pass did not stop in time; leaving it")
-		}
-	}
+	waitBounded(&s.secretAuditExportDone, secretAuditShutdownRetry, s.logger, "secret audit export pass did not stop in time; leaving it")
 	s.secretAuditExportStop = nil
 }
 
@@ -637,4 +628,22 @@ func (s *Service) auditExportNodeID() string {
 		return ""
 	}
 	return c.SelfNodeID()
+}
+
+// waitBounded waits for wg at most d, and logs msg if it gave up: a loop
+// whose pass ignores its cancelled context is left behind rather than
+// allowed to hold a stop.
+func waitBounded(wg *sync.WaitGroup, d time.Duration, logger *slog.Logger, msg string) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(d):
+		if logger != nil {
+			logger.Warn(msg)
+		}
+	}
 }
