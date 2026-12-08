@@ -60,6 +60,8 @@ const action = 'waitlist-aerolvm'
     const { endpoint = '', sitekey, action } = form.dataset
     let token = ''
     let widget: string | undefined
+    let sending = false
+    let checkFailed = false
 
     const dropToken = () => {
       token = ''
@@ -74,11 +76,19 @@ const action = 'waitlist-aerolvm'
           theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
           callback: (value: string) => {
             token = value
-            button.disabled = false
+            // Turnstile retries by itself, so a pass can follow a failure:
+            // drop the failure text, but never the reply to a signup.
+            if (checkFailed) {
+              checkFailed = false
+              status.textContent = ''
+            }
+            // A token that arrives during a send waits for the send to end.
+            button.disabled = sending
           },
           'expired-callback': dropToken,
           'error-callback': () => {
             dropToken()
+            checkFailed = true
             status.textContent = 'The check that you are a person failed. Refresh the page to try again.'
           },
         })
@@ -89,7 +99,8 @@ const action = 'waitlist-aerolvm'
 
     form.addEventListener('submit', async event => {
       event.preventDefault()
-      if (!token) return
+      if (!token || sending) return
+      sending = true
       button.disabled = true
       status.textContent = 'Sending…'
       const data = new FormData(form)
@@ -116,6 +127,7 @@ const action = 'waitlist-aerolvm'
       } catch {
         status.textContent = 'Could not reach the waitlist. Check your connection and try again.'
       } finally {
+        sending = false
         // A token works once, so the next try needs a new check.
         dropToken()
         turnstile()?.reset(widget)
