@@ -25,57 +25,81 @@ const (
 	cpuBrief  = "throttled 30 of 600 periods (5.0%), 450 ms throttled, 3000 ms of CPU, limit 50000/100000"
 )
 
-// worker_cpu reads the container's own group: PID 1's cgroup line, under
-// the cgroup mount, less a trailing /supervisor (the runtime's PID 1). It
-// works with a cgroup namespace of the container's own ("0::/") and
-// without one (the full path), and says unknown for a group with no
-// cpu.max (the root, as split mode's agent would see it) and for an exec
-// that fails. The script runs in sh, as in the images.
+// worker_cpu reads the group of the shell kubectl execs in the container
+// (/proc/self/cgroup), never PID 1's: a KVM worker in single mode shares
+// one process namespace across the pod, so its PID 1 is the pause
+// process, whose group has no limit and never throttles (review of
+// #1681). It reads the group only when its path ends in the container's
+// own scope, cri-containerd-<ID from kubectl>.scope, less a trailing
+// /supervisor (the runtime's exec may join its supervisor's group), and
+// says unknown for any other: a cgroup namespace of the container's own
+// ("/"), another container's scope, no ID, no cpu.max, a failed exec. Only
+// the first line of the exec's answer counts. The fake kubectl runs the
+// kit's real script in sh, as in the images, with each path it is given
+// moved into a fake tree: PID 1's file names the pause scope, so a kit
+// that read PID 1 would get the pause group, or unknown.
 func TestM2EKSWorkerCPUReadsTheContainersGroup(t *testing.T) {
 	needTools(t, "sh")
-	const stat = "usage_usec 4000000\nuser_usec 3000000\nsystem_usec 1000000\nnr_periods 700\nnr_throttled 35\nthrottled_usec 470000\nnr_bursts 0\n"
+	const (
+		id    = "0123456789abcdef0123456789abcdef"
+		pods  = "kubepods.slice/kubepods-pod1.slice/"
+		own   = pods + "cri-containerd-" + id + ".scope"
+		pause = pods + "cri-containerd-feedfacefeedfacefeedfacefeedface.scope"
+		read  = "id=0123456789ab max=50000/100000 usage_usec=4000000 nr_periods=700 nr_throttled=35 throttled_usec=470000\n"
+	)
 	for _, tc := range []struct {
-		name, container, cgroupLine, group string
-		cpuMax                             bool
-		fail                               bool
-		want                               string
+		name, container, self, pid1, krID, mode string
+		noMax                                   bool
+		want                                    string
 	}{
-		{"its own namespace", "agent", "0::/", "", true, false, "id=0123456789ab max=50000/100000 usage_usec=4000000 nr_periods=700 nr_throttled=35 throttled_usec=470000"},
-		{"the runtime's supervisor", "runtime", "0::/supervisor", "", true, false, "id=0123456789ab max=50000/100000 usage_usec=4000000"},
-		{"the node's namespace", "agent", "0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-0123.scope",
-			"kubepods.slice/kubepods-pod1.slice/cri-containerd-0123.scope", true, false, "id=0123456789ab max=50000/100000 usage_usec=4000000"},
-		{"the root: no cpu.max", "agent", "0::/", "", false, false, "unknown"},
-		{"the exec fails", "agent", "0::/", "", true, true, "unknown"},
+		{"its own scope", "agent", "0::/" + own, "0::/" + own, id, "", false, read},
+		{"PID 1 is the pod's pause process", "agent", "0::/" + own, "0::/" + pause, id, "", false, read},
+		{"the runtime's supervisor", "runtime", "0::/" + own + "/supervisor", "0::/" + pause, id, "", false, read},
+		{"a cgroup namespace of its own", "agent", "0::/", "0::/", id, "", false, "unknown\n"},
+		{"another container's scope", "agent", "0::/" + pause, "0::/" + pause, id, "", false, "unknown\n"},
+		{"no container ID from kubectl", "agent", "0::/" + own, "0::/" + pause, "", "", false, "unknown\n"},
+		{"no cpu.max", "agent", "0::/" + own, "0::/" + pause, id, "", true, "unknown\n"},
+		{"the exec fails", "agent", "0::/" + own, "0::/" + pause, id, "fail", false, "unknown\n"},
+		{"the exec prints two lines", "agent", "0::/" + own, "0::/" + pause, id, "two", false, "id=0123456789ab max=1/2 usage_usec=3\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			cg := filepath.Join(dir, "cg")
-			grp := filepath.Join(cg, tc.group)
-			if err := os.MkdirAll(grp, 0o755); err != nil {
-				t.Fatal(err)
+			// The container's own scope: 500m, throttled. The pause scope: no
+			// limit, never throttled. The root: a full set too, so only the
+			// scope check keeps "/" from being read.
+			for grp, files := range map[string][2]string{
+				own:   {"50000 100000\n", "usage_usec 4000000\nuser_usec 3000000\nsystem_usec 1000000\nnr_periods 700\nnr_throttled 35\nthrottled_usec 470000\nnr_bursts 0\n"},
+				pause: {"max 100000\n", "usage_usec 10\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n"},
+				"":    {"max 100000\n", "usage_usec 99\nnr_periods 1\nnr_throttled 1\nthrottled_usec 1\n"},
+			} {
+				if err := os.MkdirAll(filepath.Join(cg, grp), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if !(tc.noMax && grp == own) {
+					mustWrite(t, filepath.Join(cg, grp, "cpu.max"), files[0])
+				}
+				mustWrite(t, filepath.Join(cg, grp, "cpu.stat"), files[1])
 			}
-			mustWrite(t, filepath.Join(grp, "cpu.stat"), stat)
-			if tc.cpuMax {
-				mustWrite(t, filepath.Join(grp, "cpu.max"), "50000 100000\n")
-			}
-			mustWrite(t, filepath.Join(dir, "proc-1-cgroup"), tc.cgroupLine+"\n")
-			fail := "0"
-			if tc.fail {
-				fail = "1"
-			}
-			// kubectl's exec runs the script in sh, on the fake tree, once it
-			// has checked the paths the kit asks for.
-			pre := "sd=" + shellQuote(dir) + "\ndry=0\nworkers=aerolvm-workers\nFAKE=" + shellQuote(dir) + "\nFAIL=" + fail + `
-kr() { echo "containerd://0123456789abcdef0123456789abcdef"; }
+			mustWrite(t, filepath.Join(dir, "self"), tc.self+"\n")
+			mustWrite(t, filepath.Join(dir, "pid1"), tc.pid1+"\n")
+			pre := "sd=" + shellQuote(dir) + "\ndry=0\nworkers=aerolvm-workers\nFAKE=" + shellQuote(dir) + "\nKRID=" + tc.krID + "\nMODE=" + tc.mode + `
+kr() { [[ -z "$KRID" ]] || echo "containerd://$KRID"; }
 bounded() { shift; "$@"; }
 kubectl() {
-  [[ "$FAIL" == 1 ]] && return 1
-  [[ "$5 $7 $9 ${10} ${11} ${14} ${15}" == "exec -c -- sh -c /proc/1/cgroup /sys/fs/cgroup" ]] || { echo "kubectl called as: $*" >&2; return 1; }
-  sh -c "${12}" sh "$FAKE/proc-1-cgroup" "$FAKE/cg"
+  case "$MODE" in fail) return 1 ;; two) printf 'max=1/2 usage_usec=3\nmax=9/9 usage_usec=9\n'; return 0 ;; esac
+  [[ "$5 $7 $9 ${10} ${11}" == "exec -c -- sh -c" ]] || { echo "kubectl called as: $*" >&2; return 1; }
+  local script="${12}" a args=()
+  shift 13
+  for a in "$@"; do
+    case "$a" in /proc/self/cgroup) a="$FAKE/self" ;; /proc/1/cgroup) a="$FAKE/pid1" ;; /sys/fs/cgroup) a="$FAKE/cg" ;; esac
+    args+=("$a")
+  done
+  sh -c "$script" sh "${args[@]}"
 }`
 			out, code := m2eFuncs(t, pre, []string{"worker_cpu"}, "worker_cpu aerolvm-worker-a "+tc.container)
-			if code != 0 || !strings.HasPrefix(out, tc.want) || strings.Count(out, "\n") != 1 {
-				t.Errorf("exit %d, %q, want one line starting %q", code, out, tc.want)
+			if code != 0 || out != tc.want {
+				t.Errorf("exit %d:\ngot  %q\nwant %q", code, out, tc.want)
 			}
 		})
 	}
@@ -178,7 +202,14 @@ kubectl() {
 func TestM2EKSKVMSpaSplitAndCPU(t *testing.T) {
 	const verdicts = "SPA VERDICT pause/resume: busy 40 of 40 intact (0 lost); idle 20 of 20 intact (0 lost) (go: every cycle intact) -> PASS\n" +
 		"SPA VERDICT warm create p50 101.9 ms over 20 hits of 20 (go: under 100 ms) -> FAIL\n"
-	const info = "SPA INFO warm create p50 101.9 ms, end to end: worker time p50 84.0 ms, cluster cost p50 18.2 ms\n"
+	const info = "SPA INFO warm create p50 101.9 ms, end to end: worker time p50 84.0 ms, cluster cost p50 18.2 ms (the two overlap by cluster_promote)\n"
+	// The runtime's readings differ from the agent's: the line must give the
+	// agent's.
+	const (
+		rtBefore = "id=fedcba987654 max=200000/100000 usage_usec=0 nr_periods=0 nr_throttled=0 throttled_usec=0"
+		rtAfter  = "id=fedcba987654 max=200000/100000 usage_usec=9000000 nr_periods=900 nr_throttled=90 throttled_usec=900000"
+		rtBrief  = "throttled 90 of 900 periods (10.0%), 900 ms throttled, 9000 ms of CPU, limit 200000/100000"
+	)
 	agents := "agent cpu over the bench: w1 " + cpuBrief + "; w2 " + cpuBrief
 	for _, tc := range []struct {
 		name, spa, rc string
@@ -186,7 +217,7 @@ func TestM2EKSKVMSpaSplitAndCPU(t *testing.T) {
 	}{
 		{"a warm miss", "SPA warm stage create p50=84.0 p90=90.0 n=20\n" + verdicts + info + "SPA-POD FAIL: 2 verdicts, 1 not PASS\n", "1", []string{
 			"RESULT FAIL kvm-n1-spa spa-pod.sh exited 1: " + strings.ReplaceAll(verdicts, "\n", ";") + "SPA-POD FAIL: 2 verdicts, 1 not PASS;" + agents + "\n",
-			"RESULT INFO kvm-n1-spa-split warm create p50 101.9 ms, end to end: worker time p50 84.0 ms, cluster cost p50 18.2 ms\n"}},
+			"RESULT INFO kvm-n1-spa-split warm create p50 101.9 ms, end to end: worker time p50 84.0 ms, cluster cost p50 18.2 ms (the two overlap by cluster_promote)\n"}},
 		{"a pass", strings.ReplaceAll(verdicts, "-> FAIL", "-> PASS") + info, "0", []string{
 			"RESULT PASS kvm-n1-spa " + strings.ReplaceAll(strings.ReplaceAll(verdicts, "-> FAIL", "-> PASS"), "\n", ";") + agents + "\n",
 			"RESULT INFO kvm-n1-spa-split warm create p50 101.9 ms"}},
@@ -202,7 +233,9 @@ result() { echo "RESULT $*"; }; masked() { cat; }; ev() { masked > "$1"; }
 worker_pods() { echo w1 w2; }
 worker_cpu() {
   local f="$sd/read-$1-$2"
-  if [[ -f "$f" ]]; then echo ` + shellQuote(cpuAfter) + `; else : > "$f"; echo ` + shellQuote(cpuBefore) + `; fi
+  if [[ "$2" == agent ]]; then
+    if [[ -f "$f" ]]; then echo ` + shellQuote(cpuAfter) + `; else : > "$f"; echo ` + shellQuote(cpuBefore) + `; fi
+  elif [[ -f "$f" ]]; then echo ` + shellQuote(rtAfter) + `; else : > "$f"; echo ` + shellQuote(rtBefore) + `; fi
 }
 worker_cgroup() { echo "$1: cgroup2 in the agent container: x; favordynmods: on"; }
 bounded() { shift; [[ "$*" == *"/k8s/m2/spa-pod.sh --api http://aerolvm-gateway.aerolvm-system:21212 "* ]] || return 99; printf '%s' "$SPA"; return "$RC"; }`
@@ -215,10 +248,13 @@ bounded() { shift; [[ "$*" == *"/k8s/m2/spa-pod.sh --api http://aerolvm-gateway.
 					t.Errorf("no %q in:\n%s", w, out)
 				}
 			}
+			if strings.Contains(out, rtBrief) {
+				t.Errorf("the kvm-n1-spa line gives the runtime's CPU, not the agent's:\n%s", out)
+			}
 			cpu := readLog(t, filepath.Join(sd, "evidence", "kvm-n1", "cpu.txt"))
-			for _, w := range []string{"== before the bench\nw1 agent " + cpuBefore, "== after the bench\n", "w2 runtime " + cpuAfter,
+			for _, w := range []string{"== before the bench\nw1 agent " + cpuBefore, "== after the bench\n", "w2 runtime " + rtAfter,
 				"== over the bench\nw1 agent max=50000/100000 usage_usec=3000000 nr_periods=600 nr_throttled=30 throttled_usec=450000\n",
-				"w2 runtime max=50000/100000 usage_usec=3000000"} {
+				"w2 runtime max=200000/100000 usage_usec=9000000 nr_periods=900 nr_throttled=90 throttled_usec=900000\n"} {
 				if !strings.Contains(cpu, w) {
 					t.Errorf("cpu.txt lacks %q:\n%s", w, cpu)
 				}

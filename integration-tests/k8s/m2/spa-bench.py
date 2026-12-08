@@ -573,10 +573,18 @@ def phase_warm(a):
         % (p50, hits, a.samples, WARM_GO_MS, "PASS" if ok else "FAIL"))
     # The bar stays end to end (the owner's); this says where its time went,
     # pass or fail: on the worker, or in the cluster's own steps (on EKS
-    # about 17-19 ms the kind cluster's single node never pays).
+    # about 17-19 ms the kind cluster's single node never pays). The two
+    # are not parts of a sum: cluster_promote runs on the worker, so it is
+    # in both.
     sp = table["split"]
-    say("INFO warm create p50 %s ms, end to end: worker time p50 %s ms, cluster cost p50 %s"
-        % (p50, sp["worker"]["p50_ms"], "%s ms" % sp["cluster"]["p50_ms"] if sp["cluster"]["n"] else "none (a single node)"))
+    if not hits:
+        say("INFO warm create: no warm hits, so no worker time or cluster cost to give")
+    elif sp["cluster"]["n"]:
+        say("INFO warm create p50 %s ms, end to end: worker time p50 %s ms, cluster cost p50 %s ms (the two overlap by cluster_promote)"
+            % (p50, sp["worker"]["p50_ms"], sp["cluster"]["p50_ms"]))
+    else:
+        say("INFO warm create p50 %s ms, end to end: worker time p50 %s ms, cluster cost p50 none (a single node)"
+            % (p50, sp["worker"]["p50_ms"]))
     if not ok:
         # A miss has no fc_warm stage; its stages show the cold path it took
         # (fc_load: a snapshot load), and the vars say whether the pool

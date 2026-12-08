@@ -940,12 +940,18 @@ n1_stats() {
 # took ~10 ms at 500m, on kind and on EKS, and none at 2 CPUs (M2 (a)), so
 # the agent's throttling over the bench is the first thing to rule in or
 # out. fckind reads the files on the kind node; EKS has no node to read
-# them on, so they are read in the container, as ../m1/m1-eks.sh's
-# runtime_cpu reads the runtime's: PID 1's cgroup names the container's
-# group with or without a cgroup namespace of its own (the runtime's PID 1,
-# the supervisor, is in <container>/supervisor). A group with no cpu.max is
-# no container's (the root, which split mode's agent would see): unknown.
-# The two paths are arguments for the tests. Plain sh: the images' shell.
+# them on, so they are read in the container. The shell kubectl execs
+# there joins the container's own group, so it reads its own cgroup
+# (/proc/self), never PID 1's: a worker with Firecracker in single mode
+# shares one process namespace across the pod (shareProcessNamespace), so
+# its PID 1 is the pod's pause process, whose group has no limit and is
+# never throttled (review of #1681). The runtime container's exec may join
+# its supervisor's group, so a trailing /supervisor goes. The group is read
+# only when its path ends in the container's own scope,
+# cri-containerd-<its ID from kubectl>.scope: any other (a cgroup namespace
+# of the container's own shows "/", the pause group, the root) gives
+# unknown, never another group's numbers. The paths and the ID are
+# arguments for the tests. Plain sh: the images' shell.
 worker_cpu() {
   if [[ "$dry" == 1 ]]; then echo "dry-run: kubectl exec $1 -c $2 -- sh: its cgroup's cpu.max and cpu.stat" >&2; echo unknown; return 0; fi
   local id r
@@ -956,13 +962,16 @@ worker_cpu() {
   r="$(bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c "$2" -- sh -c '
     g=""
     while IFS= read -r l; do case "$l" in 0::*) g="${l#0::}" ;; esac; done < "$1"
-    g="$2${g%/supervisor}"
-    g="${g%/}"
+    g="${g%/supervisor}"
+    [ -n "$3" ] || { echo unknown; exit 0; }
+    case "$g" in */cri-containerd-"$3".scope) ;; *) echo unknown; exit 0 ;; esac
+    g="$2$g"
     if [ ! -f "$g/cpu.max" ] || [ ! -f "$g/cpu.stat" ]; then echo unknown; exit 0; fi
     read -r q p < "$g/cpu.max"
     printf "max=%s/%s" "$q" "$p"
     while read -r k v; do case "$k" in usage_usec|nr_periods|nr_throttled|throttled_usec) printf " %s=%s" "$k" "$v" ;; esac; done < "$g/cpu.stat"
-    echo' sh /proc/1/cgroup /sys/fs/cgroup 2>/dev/null)" || r=""
+    echo' sh /proc/self/cgroup /sys/fs/cgroup "$id" 2>/dev/null)" || r=""
+  # Only the first line: one reading a line in workers_cpu.
   r="${r%%$'\n'*}"
   case "$r" in max=*) echo "id=${id:0:12} $r" ;; *) echo unknown ;; esac
 }

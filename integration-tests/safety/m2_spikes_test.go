@@ -540,6 +540,7 @@ func TestM2BenchPrintsWhyWarmFailed(t *testing.T) {
 	}
 	for _, want := range []string{
 		"SPA VERDICT warm create p50 None ms over 0 hits of 2 (go: under 100 ms) -> FAIL",
+		"SPA INFO warm create: no warm hits, so no worker time or cluster cost to give",
 		`SPA warm sample 0: `, `{"create": 50.0}`,
 		`SPA warm vars {"aerolvm_firecracker_warm_skips_total":{"egress_block_all":2},"aerolvm_vmm_pool_slots":{"tpl-standin:loaded":4}}`,
 	} {

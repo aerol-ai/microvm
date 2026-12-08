@@ -84,7 +84,7 @@ func TestM2BenchSplitsWarmCreateTime(t *testing.T) {
 		"SPA warm hop p50=3.0 p90=3.0 n=3 (cluster_forward - create)\n",
 		"SPA warm cluster cost p50=17.0 p90=17.0 n=3 (cluster_place + cluster_reserve + cluster_promote + hop)\n",
 		"over 3 hits of 4 (go: under 100 ms) -> PASS\n",
-		", end to end: worker time p50 84.0 ms, cluster cost p50 17.0 ms\n",
+		", end to end: worker time p50 84.0 ms, cluster cost p50 17.0 ms (the two overlap by cluster_promote)\n",
 	} {
 		if !strings.Contains(out, w) {
 			t.Errorf("no %q in the bench's output:\n%s", w, out)
@@ -154,5 +154,36 @@ func TestM2BenchStagesForColdAndTemplateCreates(t *testing.T) {
 	}
 	if strings.Contains(out, `"stages"`) {
 		t.Errorf("the stage tables are on a SPA line:\n%s", out)
+	}
+}
+
+// The hop's two edges. A create the router made itself has cluster stages
+// but no cluster_forward: its hop is 0 and the cluster's cost is the three
+// stages. A cluster_forward a little under create (two clocks on two
+// sides) gives a hop of 0, never less.
+func TestM2BenchHopEdgeCases(t *testing.T) {
+	const stages = "create;dur=80.0, fc_warm;dur=40.0;desc=hit, cluster_promote;dur=7.0, cluster_place;dur=1.0, cluster_reserve;dur=6.0"
+	for _, tc := range []struct {
+		name, timing string
+		want         []string
+	}{
+		{"the router made it itself", stages, []string{
+			"SPA warm hop p50=0.0 p90=0.0 n=2 (cluster_forward - create)\n",
+			"SPA warm cluster cost p50=14.0 p90=14.0 n=2 (",
+			", end to end: worker time p50 80.0 ms, cluster cost p50 14.0 ms (the two overlap by cluster_promote)\n"}},
+		{"cluster_forward under create", stages + ", cluster_forward;dur=79.5", []string{
+			"SPA warm hop p50=0.0 p90=0.0 n=2 (cluster_forward - create)\n",
+			"SPA warm cluster cost p50=14.0 p90=14.0 n=2 ("}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &m2StandIn{broken: func(int) bool { return false }, sb: map[string]*m2Guest{},
+				timing: func(int) []string { return []string{tc.timing} }}
+			out, _ := spaRun(t, s, "warm", "--samples", "2", "--depth", "4", "--leg", "standin")
+			for _, w := range tc.want {
+				if !strings.Contains(out, w) {
+					t.Errorf("no %q in the bench's output:\n%s", w, out)
+				}
+			}
+		})
 	}
 }
