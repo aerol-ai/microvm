@@ -1283,14 +1283,26 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 	// (k8sSealedRefusal's answer).
 	landedSealed := fmt.Errorf("%w (the server refused the create: %s)", errK8sProbeSealed, agenttools.CodeConfidentialRefused)
 	worker := k8sWorkerPod
+	// A hidden-pool note, as a sealed skip ends with it.
+	hidden := func(pools string, plural bool) string {
+		if plural {
+			return "; the settings of worker pools " + pools + " are hidden (from a Secret or a ConfigMap), so they may be untested"
+		}
+		return "; the settings of worker pool " + pools + " are hidden (from a Secret or a ConfigMap), so it may be untested"
+	}
+	plainNitro := []string{"SB_HOST_RUNTIMES", "gvisor", "SB_ENABLE_FIRECRACKER", "true", "SB_FIRECRACKER_BACKEND", "nitro"}
+	// A server pod with a sealed worker's settings: not a worker, so no pool.
+	server := worker("srv-0", "", kms...)
+	server.Metadata.Labels[k8sComponent] = "server"
 	for _, tc := range []struct {
 		name     string
 		pods     []k8sPod
 		nitroErr error  // what the firecracker-nitro probe returns if it is made
 		want     string // the start of the firecracker-nitro line
+		ends     string // its end, when set
 		made     bool   // a firecracker-nitro probe sandbox is asked for
 	}{
-		{name: "KMS, so sealed by default", pods: []k8sPod{worker("c-0", "conf", kms...), worker("c-1", "conf", kms...)},
+		{name: "KMS, so sealed by default; a server's settings are not a pool's", pods: []k8sPod{worker("c-0", "conf", kms...), worker("c-1", "conf", kms...), server},
 			want: "skip: worker pool conf runs only sealed confidential firecracker-nitro sandboxes, and the host cannot run a probe in a sealed sandbox, so verify does not test this pool's walls from one (read from the workers' settings; no probe sandbox was made)"},
 		{name: "sealed by name, without KMS", pods: []k8sPod{worker("c-0", "conf", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", " Sealed ")...)}, want: "skip: worker pool conf runs only"},
 		{name: "the mode in capitals", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_MODE", " Confidential ")...)}, want: "skip: worker pool conf runs only"},
@@ -1301,12 +1313,22 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 			want: "skip: worker pool conf runs only"},
 		{name: "plain values win over envFrom", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "sealed", k8sEnvFrom, "worker-settings")...)},
 			want: "skip: worker pool conf runs only"},
+		// A hidden switch or backend that a shown one already rules out
+		// leaves nothing unknown: the sealed pool is still skipped first.
+		{name: "beside a pool with Firecracker off and its backend hidden", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("g-0", "general", "SB_ENABLE_FIRECRACKER", "false", "SB_FIRECRACKER_BACKEND", k8sFromSecret)}, want: "skip: worker pool conf runs only"},
+		{name: "beside a KVM pool whose switch is hidden", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("k-0", "kvm", "SB_ENABLE_FIRECRACKER", k8sFromSecret, "SB_FIRECRACKER_BACKEND", "kvm")}, want: "skip: worker pool conf runs only"},
 		{name: "the KMS key plain, and envFrom may name the profile", pods: []k8sPod{worker("c-0", "conf", with(kms, k8sEnvFrom, "worker-settings")...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error()},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
 		{name: "KMS with the open profile", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...)}, want: "pass:", made: true},
 		{name: "confidential without KMS is open", pods: []k8sPod{worker("c-0", "conf", conf...)}, want: "pass:", made: true},
 		{name: "Nitro in direct mode", pods: []k8sPod{worker("n-0", "nitro", direct...)}, want: "pass:", made: true},
 		{name: "no worker offers it", pods: []k8sPod{worker("g-0", "general", gvisorOnly...)}, want: "pass:", made: true},
+		// No worker offers it by its settings, yet the create lands on a
+		// sealed node: a skip, with no pool to name.
+		{name: "no worker offers it, and the create lands on a sealed node", pods: []k8sPod{worker("g-0", "general", gvisorOnly...)},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: landedSealed.Error()},
 		{name: "a sealed pool beside a plain one, the create lands on the plain one", pods: []k8sPod{worker("c-0", "conf", kms...), worker("n-0", "nitro", direct...)},
 			want: "pass:", made: true},
 		{name: "a sealed pool beside a plain one, the create lands on the sealed one", pods: []k8sPod{worker("c-0", "conf", kms...), worker("n-0", "nitro", direct...)},
@@ -1315,21 +1337,40 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 		{name: "two plain pools, the create lands on the sealed one", pods: []k8sPod{worker("c-0", "conf", kms...), worker("n-0", "nitro", direct...), worker("m-0", "nitro-2", direct...)},
 			nitroErr: landedSealed, made: true, want: "fail: " + landedSealed.Error() + "; but worker pools nitro, nitro-2 run firecracker-nitro sandboxes"},
 		// The pod spec does not show a deciding setting: no guess, so the
-		// probe is made, and its own answer decides.
+		// probe is made, and its own answer decides. A sealed answer names
+		// the hidden pools, which may be plain Nitro left untested.
 		{name: "the KMS key from a Secret", pods: []k8sPod{worker("c-0", "conf", with(conf, "SB_CONFIDENTIAL_KMS_KEY_ARN", k8sFromSecret)...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error()},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
 		{name: "the profile from a Secret", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error()},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
 		{name: "the mode from a Secret", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)}, want: "pass:", made: true},
 		{name: "the backend from a Secret", pods: []k8sPod{worker("c-0", "conf", with(kms, "SB_FIRECRACKER_BACKEND", k8sFromSecret)...)}, want: "pass:", made: true},
 		{name: "no KMS key or profile in env, and envFrom", pods: []k8sPod{worker("c-0", "conf", with(conf, k8sEnvFrom, "worker-settings")...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error()},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("conf", false)},
 		{name: "a sealed pool beside one it cannot read", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(conf, k8sEnvFrom, "worker-settings")...)},
-			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error()},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("other", false)},
 		// Its settings read as firecracker on KVM, but the backend may be
 		// nitro: it may offer firecracker-nitro.
 		{name: "a sealed pool beside one whose backend is from a Secret", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(kms, "SB_FIRECRACKER_BACKEND", k8sFromSecret)...)},
 			want: "pass:", made: true},
+		// The review's case: a plain Nitro pool whose Firecracker switch
+		// is hidden reads as switched off, so the sealed pool alone was
+		// skipped, and the plain one never tested.
+		{name: "a sealed pool beside a plain one whose switch is from a Secret", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("n-0", "nitro", "SB_HOST_RUNTIMES", "gvisor", "SB_ENABLE_FIRECRACKER", k8sFromSecret, "SB_FIRECRACKER_BACKEND", "nitro")}, want: "pass:", made: true},
+		{name: "a sealed pool beside a plain one whose switch envFrom may set", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("n-0", "nitro", "SB_HOST_RUNTIMES", "gvisor", "SB_FIRECRACKER_BACKEND", "nitro", k8sEnvFrom, "worker-settings")}, want: "pass:", made: true},
+		{name: "a sealed pool beside a plain one whose switch is from a Secret, the create lands on the sealed one", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("n-0", "nitro", "SB_HOST_RUNTIMES", "gvisor", "SB_ENABLE_FIRECRACKER", k8sFromSecret, "SB_FIRECRACKER_BACKEND", "nitro")},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("nitro", false)},
+		// The review's other case: the plain pool's mode is hidden, and the
+		// create lands on the sealed node. A skip by design, which names it.
+		{name: "a sealed pool beside one whose mode is hidden, the create lands on the sealed one", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("n-0", "nitro", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("nitro", false)},
+		{name: "two hidden pools, the create lands on the sealed one", pods: []k8sPod{worker("c-0", "conf", kms...),
+			worker("n-0", "nitro", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...), worker("m-0", "nitro-2", with(plainNitro, k8sEnvFrom, "worker-settings")...)},
+			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("nitro, nitro-2", true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := goodK8s()
@@ -1341,10 +1382,32 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 			switch {
 			case !strings.HasPrefix(got[gvisor], "pass:") || !strings.HasPrefix(f.commands[0], "gvisor "):
 				t.Fatalf("the gvisor probe did not run: %v %v", got, f.commands)
-			case made != tc.made || !strings.HasPrefix(got[nitro], tc.want):
-				t.Fatalf("made a sandbox: %v, want %v; result %q, want it to start %q", made, tc.made, got[nitro], tc.want)
+			case made != tc.made || !strings.HasPrefix(got[nitro], tc.want) || !strings.HasSuffix(got[nitro], tc.ends):
+				t.Fatalf("made a sandbox: %v, want %v; result %q, want it to start %q and end %q", made, tc.made, got[nitro], tc.want, tc.ends)
 			}
 		})
+	}
+
+	// Whether a worker offers firecracker-nitro: the switch and the backend
+	// decide, and SB_HOST_RUNTIMES does not; a hidden one leaves it unknown
+	// unless the other, shown, rules it out.
+	for _, tc := range []struct {
+		name          string
+		env           []string
+		offers, known bool
+	}{
+		{"both shown, on and nitro", plainNitro, true, true},
+		{"the runtime list hidden", with(plainNitro, "SB_HOST_RUNTIMES", k8sFromSecret), true, true},
+		{"the switch hidden", with(plainNitro, "SB_ENABLE_FIRECRACKER", k8sFromSecret), false, false},
+		{"the switch envFrom may set", []string{"SB_FIRECRACKER_BACKEND", "nitro", k8sEnvFrom, "worker-settings"}, false, false},
+		{"the backend envFrom may set", []string{"SB_ENABLE_FIRECRACKER", "true", k8sEnvFrom, "worker-settings"}, false, false},
+		{"the switch hidden, KVM shown", []string{"SB_ENABLE_FIRECRACKER", k8sFromSecret, "SB_FIRECRACKER_BACKEND", "kvm"}, false, true},
+		{"the backend hidden, Firecracker off", []string{"SB_ENABLE_FIRECRACKER", "false", "SB_FIRECRACKER_BACKEND", k8sFromSecret}, false, true},
+		{"both shown, on and KVM", []string{"SB_ENABLE_FIRECRACKER", "true", "SB_FIRECRACKER_BACKEND", "kvm"}, false, true},
+	} {
+		if offers, known := worker("w", "p", tc.env...).k8sOffersNitro(); offers != tc.offers || known != tc.known {
+			t.Errorf("%s: offers %v, known %v; want %v, %v", tc.name, offers, known, tc.offers, tc.known)
+		}
 	}
 
 	// Which settings decide, and which do not: a setting the pod spec does

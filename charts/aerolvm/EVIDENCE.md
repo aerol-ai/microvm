@@ -720,8 +720,10 @@ a node gives for a missing AWS role, while every confidential node runs
 the sealed profile (`GET /v1/confidential`), or the sandbox's own profile.
 Any other refusal fails the rule. So does a probe that lands on a sealed
 node while the workers' settings show another pool a probe can run in:
-that pool's walls went untested. The other runtimes are still probed. If
-no runtime was probed, the rule fails.
+that pool's walls went untested. When it lands on a sealed node and some
+pools' settings are hidden, the skip names those pools, as one may be a
+plain pool left untested. The other runtimes are still probed. If no
+runtime was probed, the rule fails.
 
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the

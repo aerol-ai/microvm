@@ -275,7 +275,9 @@ The network test runs a command inside each test sandbox. It skips a runtime, wi
 
 A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
 
-If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If you also run a plain Nitro pool, the `firecracker-nitro` test sandbox may land on the confidential pool. Then the line fails, because the plain pool went untested. Run verify again.
+If you run a plain Nitro pool beside a sealed one, for example while you roll out a change, the `firecracker-nitro` test sandbox may land on the sealed pool. Then the line fails, because the plain pool went untested. Run verify again.
+
+If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If that sandbox lands on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested.
 
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
 

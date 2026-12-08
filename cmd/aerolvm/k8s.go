@@ -1172,6 +1172,11 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			// could take a probe: skipping would hide their walls.
 			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sSealedLanding(err, pools.open, rt)})
 		case why != "":
+			if errors.Is(err, errK8sProbeSealed) && len(pools.unknown) > 0 {
+				// A sealed skip by design, but a pool verify cannot read
+				// may be plain Nitro, left untested: say which.
+				why += "; " + k8sHiddenPools(pools.unknown)
+			}
 			checks = append(checks, k8sCheck{Name: name, Result: k8sSkip, Detail: why})
 			continue
 		case err != nil:
@@ -1223,24 +1228,24 @@ func (pp k8sProbePools) sealedOnly() bool {
 }
 
 // k8sProbePoolsFor reads pp for runtime rt. Only firecracker-nitro runs
-// as a confidential guest. A worker whose Firecracker backend the pod spec
-// does not show may offer firecracker-nitro where its settings read as
-// firecracker, so it counts as unknown for firecracker-nitro.
+// as a confidential guest, so any other runtime meets no sealed pool, and
+// verify probes it as it always did. A worker verify cannot tell offers
+// firecracker-nitro or not (k8sOffersNitro) counts as unknown.
 func k8sProbePoolsFor(pods []k8sPod, rt string) k8sProbePools {
+	if rt != models.RuntimeFirecrackerNitro {
+		return k8sProbePools{}
+	}
 	sealed, open, unknown := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, p := range pods {
 		if p.Metadata.Labels[k8sComponent] != "worker" {
 			continue
 		}
 		pool := cmp.Or(p.Metadata.Labels["aerolvm.io/pool"], "(single mode)")
-		runtimes, _ := runtimeoffer.FromEnv(p.k8sAgentSetting).Runtimes()
-		_, backendShown := p.k8sAgentSettingRead(runtimeoffer.EnvFirecrackerBackend)
-		maybeNitro := rt == models.RuntimeFirecrackerNitro && !backendShown && slices.Contains(runtimes, models.RuntimeFirecracker)
-		if !slices.Contains(runtimes, rt) && !maybeNitro {
+		switch offers, known := p.k8sOffersNitro(); {
+		case !known:
+			unknown[pool] = true
 			continue
-		}
-		if rt != models.RuntimeFirecrackerNitro {
-			open[pool] = true
+		case !offers:
 			continue
 		}
 		switch isSealed, known := p.k8sSealedConfidential(); {
@@ -1253,6 +1258,36 @@ func k8sProbePoolsFor(pods []k8sPod, rt string) k8sProbePools {
 		}
 	}
 	return k8sProbePools{slices.Sorted(maps.Keys(sealed)), slices.Sorted(maps.Keys(open)), slices.Sorted(maps.Keys(unknown))}
+}
+
+// k8sOffersNitro says whether the worker offers firecracker-nitro, by
+// sandboxd's own list (runtimeoffer.Settings.Runtimes), and whether the pod
+// spec shows enough to tell. Two settings decide it: the Firecracker switch
+// and the Nitro backend. SB_HOST_RUNTIMES cannot: a Firecracker name it
+// lists is dropped unless both are on (Settings.SwitchedOff), and with
+// both on the switch adds it anyway. A hidden one (k8sAgentSettingRead)
+// leaves it unknown, unless the other one, shown, already rules it out.
+func (p k8sPod) k8sOffersNitro() (offers, known bool) {
+	s := runtimeoffer.FromEnv(p.k8sAgentSetting)
+	_, switchShown := p.k8sAgentSettingRead(runtimeoffer.EnvEnableFirecracker)
+	_, backendShown := p.k8sAgentSettingRead(runtimeoffer.EnvFirecrackerBackend)
+	switch {
+	case switchShown && !s.Firecracker, backendShown && s.FirecrackerBackend != runtimeoffer.BackendNitro:
+		return false, true
+	case !switchShown || !backendShown:
+		return false, false
+	}
+	runtimes, _ := s.Runtimes()
+	return slices.Contains(runtimes, models.RuntimeFirecrackerNitro), true
+}
+
+// k8sHiddenPools is the note a sealed skip gets when some pools' settings
+// are hidden: one of them may be a plain Nitro pool the probe missed.
+func k8sHiddenPools(pools []string) string {
+	if len(pools) == 1 {
+		return "the settings of worker pool " + pools[0] + " are hidden (from a Secret or a ConfigMap), so it may be untested"
+	}
+	return "the settings of worker pools " + strings.Join(pools, ", ") + " are hidden (from a Secret or a ConfigMap), so they may be untested"
 }
 
 // k8sPoolNames names pools in a sentence: "worker pool a runs", or
