@@ -127,14 +127,17 @@ What to expect and check:
    The evidence node itself keeps serving from its own `sandbox_audit_acl`
    row for `SB_SECRET_AUDIT_RETENTION_DAYS`.
 6. **A node that stops.** After the writer closes, the node ships what the
-   tailer had not, for up to `SB_AUDIT_EXPORT_SHUTDOWN_DRAIN` (5s), ignoring
-   the backoff; the log says `caught up at shutdown` or `did not catch up at
-   shutdown` with `lag_bytes`. On Kubernetes the operator also waits (up to
-   5 minutes, inside the EKS limit on `eks-managed` pools) for a
-   decommissioned worker's export to reach zero lag before it deletes the
-   pod, reading `GET /v1/cluster/nodes/{id}/audit-export` through a server.
-   An `AuditExportBehind` warning event on the `AerolNode` means it gave up:
-   the bytes it names were on the pod's disk only. Search what did ship with
+   tailer had not, for up to `SB_AUDIT_EXPORT_SHUTDOWN_DRAIN` (3s), ignoring
+   the backoff; an export pass still in flight is cancelled first. The log
+   says `caught up at shutdown` or `did not catch up at shutdown` with
+   `lag_bytes`. On Kubernetes the operator also waits (up to 5 minutes,
+   never past the decommission deadline plus 5 minutes, and inside the EKS
+   limit on `eks-managed` pools) for a decommissioned worker's export to
+   reach zero lag before it deletes the pod, reading
+   `GET /v1/cluster/nodes/{id}/audit-export` through a server. An
+   `AuditExportBehind` warning event on the `AerolNode` (one per
+   decommission) means it gave up: the bytes it names were on the pod's
+   disk only. Search what did ship with
    `aerolvm audit search --export ... --node <id>`.
 
 ## Boot verification and `secrets.verified`

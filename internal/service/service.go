@@ -279,6 +279,9 @@ type Service struct {
 	secretAuditExportOnce sync.Once
 	secretAuditExportStop chan struct{}
 	secretAuditExportDone sync.WaitGroup
+	// secretAuditExportCancel cancels the export loop's pass in flight when
+	// the loop stops.
+	secretAuditExportCancel context.CancelFunc
 	// secretAuditFinalDrainOnce: CloseSecretAuditSink runs twice on a
 	// graceful stop (the explicit call and the deferred one); the bounded
 	// shutdown export runs at the first.

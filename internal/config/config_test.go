@@ -2116,8 +2116,8 @@ func TestKeyRingPathAndClusterCheck(t *testing.T) {
 	}
 }
 
-// The last export a stopping node makes is on by default, sized to fit a
-// Kubernetes worker pod's 30s grace; SB_AUDIT_EXPORT_SHUTDOWN_DRAIN changes
+// The last export a stopping node makes is on by default, 3s, sized so a
+// worst-case stop stays inside a Kubernetes worker pod's 30s grace; SB_AUDIT_EXPORT_SHUTDOWN_DRAIN changes
 // it, and 0 turns it off.
 func TestAuditExportShutdownDrainSetting(t *testing.T) {
 	t.Setenv("SB_PAT_TOKEN", "pat-token")
@@ -2126,10 +2126,10 @@ func TestAuditExportShutdownDrainSetting(t *testing.T) {
 		env  string
 		want time.Duration
 	}{
-		{"", 5 * time.Second},
+		{"", 3 * time.Second},
 		{"12s", 12 * time.Second},
 		{"0", 0},
-		{"not-a-duration", 5 * time.Second},
+		{"not-a-duration", 3 * time.Second},
 	} {
 		t.Setenv("SB_AUDIT_EXPORT_SHUTDOWN_DRAIN", tc.env)
 		cfg, err := Load()

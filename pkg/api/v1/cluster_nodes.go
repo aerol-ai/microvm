@@ -98,8 +98,15 @@ func (h *handlers) clusterNodeAuditExport(w http.ResponseWriter, r *http.Request
 }
 
 // clusterInternalAuditExport is a peer's half of clusterNodeAuditExport:
-// this node's own status.
-func (h *handlers) clusterInternalAuditExport(w http.ResponseWriter, _ *http.Request) {
+// this node's own status. Only a server asks (it answers the operator), so
+// only a server's certificate gets it: a worker or gateway has no use for
+// another node's lag or backend name.
+func (h *handlers) clusterInternalAuditExport(w http.ResponseWriter, r *http.Request) {
+	peerID, leaf := internalPeer(r)
+	if cluster.PeerRole(h.deps.Service.Cluster(), peerID, leaf) != cluster.JoinRoleServer {
+		apihttp.WriteError(w, http.StatusForbidden, "cluster: only a server reads a node's audit export status")
+		return
+	}
 	h.writeLocalAuditExport(w)
 }
 

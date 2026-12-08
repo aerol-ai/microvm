@@ -113,7 +113,12 @@ func (s *Service) startSecretAuditExportLoop() {
 	}
 	s.secretAuditExportOnce.Do(func() {
 		stop := make(chan struct{})
+		// The loop's passes stop with the node: a batch in flight when it
+		// stops is cancelled, not left to its 15s ship timeout, so the
+		// stop and the shutdown drain fit the pod's grace.
+		ctx, cancel := context.WithCancel(context.Background())
 		s.secretAuditExportStop = stop
+		s.secretAuditExportCancel = cancel
 		s.secretAuditExportDone.Add(1)
 		interval := s.cfg.AuditExportFlushInterval
 		if interval <= 0 {
@@ -123,19 +128,26 @@ func (s *Service) startSecretAuditExportLoop() {
 			defer s.secretAuditExportDone.Done()
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			_ = s.drainSecretAuditExport(context.Background())
+			_ = s.drainSecretAuditExport(ctx)
 			for {
 				select {
 				case <-stop:
 					return
 				case <-ticker.C:
-					_ = s.drainSecretAuditExport(context.Background())
+					if ctx.Err() != nil {
+						return
+					}
+					_ = s.drainSecretAuditExport(ctx)
 				}
 			}
 		}()
 	})
 }
 
+// stopSecretAuditExportLoop stops the loop and cancels a pass in flight. It
+// waits for the loop at most secretAuditShutdownRetry: an exporter that
+// ignores its context is left behind, and the shutdown drain, which runs
+// next, is bounded on its own.
 func (s *Service) stopSecretAuditExportLoop() {
 	if s == nil || s.secretAuditExportStop == nil {
 		return
@@ -145,7 +157,21 @@ func (s *Service) stopSecretAuditExportLoop() {
 	default:
 		close(s.secretAuditExportStop)
 	}
-	s.secretAuditExportDone.Wait()
+	if cancel := s.secretAuditExportCancel; cancel != nil {
+		cancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.secretAuditExportDone.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(secretAuditShutdownRetry):
+		if s.logger != nil {
+			s.logger.Warn("secret audit export pass did not stop in time; leaving it")
+		}
+	}
 	s.secretAuditExportStop = nil
 }
 
@@ -292,6 +318,12 @@ func (s *Service) exportSecretAuditBatchOnce(ctx context.Context) (int, error) {
 		ShippedAt: time.Now().UTC(),
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			// The caller stopped (the node is stopping, or the shutdown
+			// drain's deadline passed): the backend did not fail, so
+			// nothing is counted, logged or backed off.
+			return 0, err
+		}
 		secretAuditExportOK.Set(0)
 		secretAuditExportFailures.Add(1)
 		secretAuditExportLagBytes.Set(fileSize - offset)

@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -403,15 +404,28 @@ func TestNodeAuditExportRoute(t *testing.T) {
 		})
 	}
 
-	// The peer half answers for this node; an {id} that never reached the
-	// handler is a 400, and no service a 503.
+	// The peer half answers a server for this node, and refuses any other
+	// node; an {id} that never reached the handler is a 400, and no service
+	// a 503.
 	h := drainTestHandler(t, newNodeStub())
-	rr := httptest.NewRecorder()
-	h.clusterInternalAuditExport(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditExportPath, nil))
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"configured":false`) {
-		t.Fatalf("internal route = %d %s", rr.Code, rr.Body.String())
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+		want int
+	}{
+		{"a server", peerRequest("srv-2", "server"), http.StatusOK},
+		{"a worker", peerRequest("wkr-2", "worker"), http.StatusForbidden},
+		{"a gateway", peerRequest("gw-1", "ingress"), http.StatusForbidden},
+		{"a certificate naming no role", peerRequest("old-1", ""), http.StatusForbidden},
+		{"no peer at all", httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditExportPath, nil), http.StatusForbidden},
+	} {
+		rr := httptest.NewRecorder()
+		h.clusterInternalAuditExport(rr, tc.req)
+		if rr.Code != tc.want || (tc.want == http.StatusOK) != strings.Contains(rr.Body.String(), `"configured":false`) {
+			t.Fatalf("internal route, %s = %d %s, want %d", tc.name, rr.Code, rr.Body.String(), tc.want)
+		}
 	}
-	rr = httptest.NewRecorder()
+	rr := httptest.NewRecorder()
 	h.clusterNodeAuditExport(rr, httptest.NewRequest(http.MethodGet, "/v1/cluster/nodes//audit-export", nil))
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("empty id = %d", rr.Code)
@@ -445,8 +459,20 @@ func TestNodeAuditExportRouteUnreadableFile(t *testing.T) {
 	}
 	h := &handlers{deps: Deps{Service: svc, Logger: logger}}
 	rr := httptest.NewRecorder()
-	h.clusterInternalAuditExport(rr, httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditExportPath, nil))
+	h.clusterInternalAuditExport(rr, peerRequest("srv-2", "server"))
 	if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "audit export status") {
 		t.Fatalf("unreadable audit file = %d %s", rr.Code, rr.Body.String())
 	}
+}
+
+// peerRequest is the internal route's request from a verified peer: its
+// node id, as withInternalMTLS records it, and a certificate naming role.
+func peerRequest(nodeID, role string) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, cluster.PublicInternalAuditExportPath, nil)
+	names := []string{"node:" + nodeID}
+	if role != "" {
+		names = append(names, "role:"+role)
+	}
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{DNSNames: names}}}
+	return r.WithContext(context.WithValue(r.Context(), clusterPeerNodeIDContextKey{}, nodeID))
 }

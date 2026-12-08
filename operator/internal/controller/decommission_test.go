@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,25 +131,30 @@ func TestDecommissionStopsWaitingForABrokenAuditExport(t *testing.T) {
 }
 
 // On an eks-managed pool the managed node group gives up evicting after 15
-// minutes, so the wait ends inside the decommission's own 14-minute cap;
+// minutes, so the wait ends inside the decommission's own 14-minute cap.
+// Everywhere it ends by the deadline plus auditExportWait at the latest;
 // elsewhere it gets its full bound.
 func TestAuditExportWaitFitsTheEKSEvictionWindow(t *testing.T) {
 	start := time.Unix(2_000_000_000, 0)
-	d := &v1.DecommissionStatus{StartedAt: metav1.NewTime(start)}
+	d := &v1.DecommissionStatus{StartedAt: metav1.NewTime(start), Deadline: metav1.NewTime(start.Add(defaultDecomDeadline))}
 	eks := &v1.WorkerPoolSpec{Provisioner: "eks-managed"}
+	eksD := &v1.DecommissionStatus{StartedAt: metav1.NewTime(start), Deadline: metav1.NewTime(start.Add(eksManagedDecomCap))}
 	for _, tc := range []struct {
 		name string
 		pool *v1.WorkerPoolSpec
+		d    *v1.DecommissionStatus
 		now  time.Time
 		want time.Time
 	}{
-		{"no pool: the full bound", nil, start.Add(time.Minute), start.Add(time.Minute + auditExportWait)},
-		{"karpenter: the full bound", &v1.WorkerPoolSpec{Provisioner: "karpenter"}, start.Add(13 * time.Minute), start.Add(13*time.Minute + auditExportWait)},
-		{"eks-managed, room left: the full bound", eks, start.Add(time.Minute), start.Add(time.Minute + auditExportWait)},
-		{"eks-managed, near the cap: ends at the cap", eks, start.Add(12 * time.Minute), start.Add(eksManagedDecomCap)},
-		{"eks-managed, past the cap: no wait", eks, start.Add(15 * time.Minute), start.Add(eksManagedDecomCap)},
+		{"no pool: the full bound", nil, d, start.Add(time.Minute), start.Add(time.Minute + auditExportWait)},
+		{"karpenter: the full bound", &v1.WorkerPoolSpec{Provisioner: "karpenter"}, d, start.Add(13 * time.Minute), start.Add(13*time.Minute + auditExportWait)},
+		{"moves ended after the deadline: ends at the deadline plus the wait", nil, d, start.Add(defaultDecomDeadline + 3*time.Minute), start.Add(defaultDecomDeadline + auditExportWait)},
+		{"long past the deadline: no wait", nil, d, start.Add(2 * defaultDecomDeadline), start.Add(defaultDecomDeadline + auditExportWait)},
+		{"eks-managed, room left: the full bound", eks, eksD, start.Add(time.Minute), start.Add(time.Minute + auditExportWait)},
+		{"eks-managed, near the cap: ends at the cap", eks, eksD, start.Add(12 * time.Minute), start.Add(eksManagedDecomCap)},
+		{"eks-managed, past the cap: no wait", eks, eksD, start.Add(15 * time.Minute), start.Add(eksManagedDecomCap)},
 	} {
-		if got := auditExportWaitEnd(tc.pool, d, tc.now); !got.Equal(tc.want) {
+		if got := auditExportWaitEnd(tc.pool, tc.d, tc.now); !got.Equal(tc.want) {
 			t.Errorf("%s: wait ends %s, want %s", tc.name, got, tc.want)
 		}
 	}
@@ -181,5 +188,150 @@ func recorded(g *nodeRig, prefix, text string) bool {
 		default:
 			return false
 		}
+	}
+}
+
+// An AerolNode CRD from before auditExportWaitUntil (upgradeCRDs off, the
+// CRDs not applied by hand) drops the field on every status write. The wait
+// must still end, and must not start the moves over at each reconcile. Each
+// case clears the field between reconciles, 30 seconds apart, with the
+// export behind for good.
+func TestDecommissionAuditExportWaitEndsWhenTheCRDDropsTheField(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// restart starts each reconcile with a fresh operator process: its
+		// own note of the wait is gone too.
+		restart bool
+	}{
+		{name: "the same operator: its own note keeps the wait"},
+		{name: "an operator restart at every reconcile: the deadline bounds it", restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := node("prod-general-prune", v1.RoleWorker, "general", "z-a")
+			g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
+			decommissioning(t, g, n.Name)
+			g.api.mu.Lock()
+			g.api.auditExport = map[string]aerolapi.AuditExport{n.Name: {Configured: true, LagBytes: 10}}
+			g.api.mu.Unlock()
+			passes := 0
+			g.api.evacuate = func(string, aerolapi.EvacuateRequest) (aerolapi.EvacuateResult, error) {
+				passes++
+				return aerolapi.EvacuateResult{Done: true}, nil
+			}
+			cordons := len(g.api.cordoned)
+			start := g.now
+			deadline := g.node(n.Name).Status.Decommission.Deadline.Time
+			for i := 0; len(g.api.deleted) == 0; i++ {
+				if i == 200 {
+					t.Fatalf("still waiting after %s: %d evacuate passes, %d cordons", g.now.Sub(start), passes, len(g.api.cordoned)-cordons)
+				}
+				if tc.restart {
+					g.r.evacOnce, g.r.evacs = sync.Once{}, nil
+					g.r.auditWaitOnce, g.r.waits = sync.Once{}, nil
+				}
+				g.reconcile(n.Name)
+				cur := g.node(n.Name)
+				cur.Status.Decommission.AuditExportWaitUntil = metav1.Time{}
+				if err := g.cl.Status().Update(context.Background(), cur); err != nil {
+					t.Fatal(err)
+				}
+				g.now = g.now.Add(30 * time.Second)
+			}
+			took := g.now.Sub(start)
+			if tc.restart {
+				if bound := deadline.Add(auditExportWait + time.Minute); g.now.After(bound) {
+					t.Fatalf("node deleted at %s, past the deadline plus the wait (%s)", g.now, bound)
+				}
+				return
+			}
+			if took > auditExportWait+time.Minute || passes != 1 || len(g.api.cordoned) != cordons+1 {
+				t.Fatalf("took %s, %d evacuate passes, %d more cordons: want one pass, one cordon, within %s", took, passes, len(g.api.cordoned)-cordons, auditExportWait)
+			}
+		})
+	}
+}
+
+// Once the wait gave up, a node delete that keeps failing retries every 15
+// seconds: the Warning Event goes out once, not at each retry.
+func TestAuditExportBehindIsWrittenOnce(t *testing.T) {
+	n := node("prod-general-once", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
+	decommissioning(t, g, n.Name)
+	g.api.mu.Lock()
+	g.api.auditExport = map[string]aerolapi.AuditExport{n.Name: {Configured: true, LagBytes: 7}}
+	g.api.deleteErr = errors.New("leader moving")
+	g.api.mu.Unlock()
+	g.reconcile(n.Name) // the moves end; the wait starts
+	g.now = g.now.Add(auditExportWait)
+	for range 4 {
+		g.reconcile(n.Name)
+		g.now = g.now.Add(15 * time.Second)
+	}
+	if len(g.api.deleted) != 4 {
+		t.Fatalf("node delete tried %d times, want 4", len(g.api.deleted))
+	}
+	events, reads := 0, g.api.auditExportReads
+	for _, e := range drained(g) {
+		if strings.Contains(e, "AuditExportBehind") {
+			events++
+		}
+	}
+	if events != 1 {
+		t.Fatalf("%d AuditExportBehind events, want 1", events)
+	}
+	g.reconcile(n.Name)
+	if g.api.auditExportReads != reads {
+		t.Fatal("read the export status again after the wait gave up")
+	}
+	g.api.mu.Lock()
+	g.api.deleteErr = nil
+	g.api.mu.Unlock()
+	g.reconcile(n.Name)
+	if g.pod(testWorkerNS, n.Name) != nil || g.node(n.Name).Status.State != v1.StateRemoved {
+		t.Fatal("the decommission did not end once the delete worked")
+	}
+	if _, ok := g.r.auditWaits().get(evacKey(g.node(n.Name))); ok {
+		t.Fatal("the operator kept its note of a finished wait")
+	}
+}
+
+// drained is every event the rig's recorder holds now.
+func drained(g *nodeRig) []string {
+	var out []string
+	events := g.r.Recorder.(*record.FakeRecorder).Events
+	for {
+		select {
+		case e := <-events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+// The operator's notes of its waits: a wait this process did not start (the
+// status kept it across a restart) still gets its single event, and a note
+// whose AerolNode went away mid-wait is dropped later rather than kept.
+func TestAuditWaitNotes(t *testing.T) {
+	a := (&NodeReconciler{}).auditWaits()
+	until := time.Now().Add(time.Minute)
+	a.warn("restarted/uid", until)
+	if w, ok := a.get("restarted/uid"); !ok || !w.warned || !w.until.Equal(until) {
+		t.Fatalf("a wait from before a restart: %+v %v", w, ok)
+	}
+	a.set("gone/uid", time.Now().Add(-evacuateKeep-time.Minute))
+	if _, ok := a.get("gone/uid"); !ok {
+		t.Fatal("a note was dropped as it was set")
+	}
+	a.set("live/uid", until)
+	if _, ok := a.get("gone/uid"); ok {
+		t.Fatal("a note long past its end was kept")
+	}
+	if _, ok := a.get("live/uid"); !ok {
+		t.Fatal("a live note was dropped")
+	}
+	a.forget("live/uid")
+	if a.warned("live/uid") {
+		t.Fatal("a forgotten note still reads as warned")
 	}
 }

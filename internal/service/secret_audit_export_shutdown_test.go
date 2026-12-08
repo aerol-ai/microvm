@@ -289,3 +289,91 @@ func TestSecretAuditShutdownDrainGuards(t *testing.T) {
 		}
 	})
 }
+
+// ctxExporter blocks each batch until its context ends (honor) or until
+// release is closed (ignore), and reports each call on entered.
+type ctxExporter struct {
+	honor   bool
+	entered chan struct{}
+	release chan struct{}
+	ctxErr  atomic.Value
+}
+
+func (e *ctxExporter) ExportEvents(ctx context.Context, b controlplane.AuditEventBatch) (string, error) {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
+	if e.honor {
+		<-ctx.Done()
+		e.ctxErr.Store(ctx.Err())
+		return "", ctx.Err()
+	}
+	<-e.release
+	return b.Offset, nil
+}
+
+// A stop cancels the export loop's pass in flight, so it is not left to its
+// 15s ship timeout inside the pod's grace; one whose exporter ignores the
+// context is waited for at most secretAuditShutdownRetry. A cancelled pass
+// is the node stopping, not a failing backend: no backoff.
+func TestStopSecretAuditExportLoopCancelsThePassInFlight(t *testing.T) {
+	for _, honor := range []bool{true, false} {
+		t.Run(map[bool]string{true: "the exporter honors its context", false: "the exporter ignores it"}[honor], func(t *testing.T) {
+			ex := &ctxExporter{honor: honor, entered: make(chan struct{}, 1), release: make(chan struct{})}
+			s := &Service{cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db"), AuditExportFlushInterval: 50 * time.Millisecond}}
+			t.Cleanup(s.CloseSecretAuditSink)
+			s.ensureSecretAuditSink()
+			if err := s.secretAuditFile.EmitDurable(SecretAuditEvent{EventID: "in-flight", SandboxID: "sb", Result: secretAuditResultSuccess}); err != nil {
+				t.Fatal(err)
+			}
+			s.SetAuditExporter(ex)
+			select {
+			case <-ex.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the loop never shipped")
+			}
+			started := time.Now()
+			s.stopSecretAuditExportLoop()
+			took := time.Since(started)
+			if honor {
+				if took > time.Second || ex.ctxErr.Load() == nil {
+					t.Fatalf("stop took %s; the pass saw %v", took, ex.ctxErr.Load())
+				}
+				s.auditExportRunMu.Lock()
+				backedOff := !s.auditExportNotBefore.IsZero()
+				s.auditExportRunMu.Unlock()
+				if backedOff {
+					t.Fatal("a cancelled pass backed off as if the backend failed")
+				}
+				return
+			}
+			if took < secretAuditShutdownRetry || took > 2*time.Second {
+				t.Fatalf("stop took %s with an exporter that ignores its context, want about %s", took, secretAuditShutdownRetry)
+			}
+			close(ex.release)
+			s.secretAuditExportDone.Wait()
+		})
+	}
+}
+
+// The shutdown drain runs after the writer's Close, which writes what is
+// still queued: here a record in the spill file, which only the writer's
+// last pass moves into the audit file. A drain before Close would miss it.
+func TestSecretAuditShutdownDrainShipsWhatTheWriterFlushesAtClose(t *testing.T) {
+	ex := &scriptedExporter{}
+	s, logs := shutdownDrainService(t, config.Config{AuditExportShutdownDrain: 2 * time.Second}, ex, 0)
+	sink := s.secretAuditFile
+	sink.Emit(SecretAuditEvent{EventID: "queued", SandboxID: "sb", Result: secretAuditResultSuccess})
+	if err := sink.appendSpill(SecretAuditEvent{EventID: "spilled", SandboxID: "sb", Result: secretAuditResultSuccess, Kind: secretAuditKindSecretOpen}); err != nil {
+		t.Fatal(err)
+	}
+	s.CloseSecretAuditSink()
+	lag, err := s.secretAuditExportLag()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lag != 0 || ex.events.Load() < 2 || !strings.Contains(logs.String(), "caught up at shutdown") {
+		t.Fatalf("lag %d after the stop, %d records shipped; logs:\n%s", lag, ex.events.Load(), logs.String())
+	}
+}

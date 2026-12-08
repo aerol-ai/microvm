@@ -183,7 +183,14 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		r.setState(n, v1.StateRemoved, "decommissioned before it started")
 		return ctrl.Result{Requeue: true}, nil
 	}
-	// The moves are done; only the wait for the audit export is left.
+	// The moves are done; only the wait for the audit export is left. An
+	// AerolNode CRD from before auditExportWaitUntil (upgradeCRDs off, CRDs
+	// not applied) drops the field on every status write: this operator's
+	// own note of it keeps the wait going, instead of a new cordon, a new
+	// evacuate pass and a new 5 minutes at each reconcile.
+	if w, ok := r.auditWaits().get(evacKey(n)); ok && d.AuditExportWaitUntil.IsZero() {
+		d.AuditExportWaitUntil = metav1.NewTime(w.until)
+	}
 	moved := !d.AuditExportWaitUntil.IsZero()
 	// A pass started earlier is still running or has an answer: the
 	// cordon and the drain window are behind it.
@@ -245,6 +252,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		// is orphaned, its owners were told), then its pod goes. First its
 		// audit export catches up: the pod's disk goes with the pod.
 		d.AuditExportWaitUntil = metav1.NewTime(auditExportWaitEnd(pool, d, now))
+		r.auditWaits().set(evacKey(n), d.AuditExportWaitUntil.Time)
 	}
 	if !d.NodeDeleted {
 		// No pod, no sandboxd left to ship anything: nothing to wait for.
@@ -257,6 +265,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 		d.NodeDeleted = true
+		r.auditWaits().forget(evacKey(n))
 	}
 	if pod != nil {
 		if err := r.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
@@ -288,10 +297,16 @@ const (
 )
 
 // auditExportWaitEnd is when the wait for the audit export gives up: after
+// auditExportWait, never past the decommission's deadline plus
 // auditExportWait, and on an eks-managed pool no later than the whole
-// decommission's cap.
+// decommission's cap. The deadline bound uses fields every AerolNode CRD
+// keeps, so the wait ends even where auditExportWaitUntil is never stored
+// and an operator restart forgets its own note of it.
 func auditExportWaitEnd(pool *v1.WorkerPoolSpec, d *v1.DecommissionStatus, now time.Time) time.Time {
 	end := now.Add(auditExportWait)
+	if limit := d.Deadline.Add(auditExportWait); limit.Before(end) {
+		end = limit
+	}
 	if eksManaged(pool) {
 		if limit := d.StartedAt.Add(eksManagedDecomCap); limit.Before(end) {
 			end = limit
@@ -304,8 +319,15 @@ func auditExportWaitEnd(pool *v1.WorkerPoolSpec, d *v1.DecommissionStatus, now t
 // catch up, and when to look again. It does not wait when no export is set
 // up (the disk is the only copy either way), when the node does not answer
 // with a status (a 404: not running, or a build from before the route), or
-// once AuditExportWaitUntil has passed.
+// once AuditExportWaitUntil has passed. The Warning Event for giving up is
+// written once per decommission, not at each retry of a failing node
+// delete that follows.
 func (r *NodeReconciler) awaitAuditExport(ctx context.Context, n *v1.AerolNode, d *v1.DecommissionStatus, api AerolAPI) (ctrl.Result, bool) {
+	now := r.now()
+	over := !now.Before(d.AuditExportWaitUntil.Time)
+	if over && r.auditWaits().warned(evacKey(n)) {
+		return ctrl.Result{}, false
+	}
 	st, err := api.AuditExport(ctx, n.Name)
 	switch {
 	case aerolapi.IsStatus(err, http.StatusNotFound):
@@ -313,12 +335,12 @@ func (r *NodeReconciler) awaitAuditExport(ctx context.Context, n *v1.AerolNode, 
 	case err == nil && (!st.Configured || st.CaughtUp):
 		return ctrl.Result{}, false
 	}
-	now := r.now()
-	if !now.Before(d.AuditExportWaitUntil.Time) {
+	if over {
 		why := "its audit export could not be read: " + errText(err)
 		if err == nil {
 			why = fmt.Sprintf("its audit export is still %d bytes behind", st.LagBytes)
 		}
+		r.auditWaits().warn(evacKey(n), d.AuditExportWaitUntil.Time)
 		log.FromContext(ctx).Info("gave up waiting for a worker's audit export; deleting its pod", "node", n.Name, "reason", why)
 		if r.Recorder != nil {
 			r.Recorder.Event(n, corev1.EventTypeWarning, "AuditExportBehind",
@@ -336,6 +358,71 @@ func errText(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// auditWaitNotes is the operator's own note of each audit export wait: when
+// it ends, and whether its Warning Event went out. The AerolNode status
+// keeps the end too, where the CRD has the field; this note is what keeps
+// the wait, and the single event, where it does not. It is lost with the
+// operator process, which costs one more evacuate pass and one more event
+// at most: auditExportWaitEnd bounds the wait by the deadline anyway.
+type auditWaitNotes struct {
+	mu    sync.Mutex
+	notes map[string]auditWaitNote
+}
+
+type auditWaitNote struct {
+	until  time.Time
+	warned bool
+}
+
+func (r *NodeReconciler) auditWaits() *auditWaitNotes {
+	r.auditWaitOnce.Do(func() { r.waits = &auditWaitNotes{notes: map[string]auditWaitNote{}} })
+	return r.waits
+}
+
+func (a *auditWaitNotes) get(key string) (auditWaitNote, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w, ok := a.notes[key]
+	return w, ok
+}
+
+// set records a wait. Notes long past their end go then: their AerolNode
+// went away before its node was deleted.
+func (a *auditWaitNotes) set(key string, until time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for k, w := range a.notes {
+		if time.Since(w.until) > evacuateKeep {
+			delete(a.notes, k)
+		}
+	}
+	a.notes[key] = auditWaitNote{until: until}
+}
+
+func (a *auditWaitNotes) warned(key string) bool {
+	w, ok := a.get(key)
+	return ok && w.warned
+}
+
+// warn marks the wait's event as written, noting until for a wait this
+// process did not start (the status kept it across a restart).
+func (a *auditWaitNotes) warn(key string, until time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w, ok := a.notes[key]
+	if !ok {
+		w.until = until
+	}
+	w.warned = true
+	a.notes[key] = w
+}
+
+func (a *auditWaitNotes) forget(key string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.notes, key)
 }
 
 // progressEvent writes at most one Event per 10% of the node's sandboxes
