@@ -99,10 +99,6 @@ case "${DRY_RUN:-0}" in
   0|1) dry="${DRY_RUN:-0}" ;;
   *) bad "DRY_RUN must be 0 or 1, not \"$DRY_RUN\"" ;;
 esac
-# M2E_PREBUILT hands the local preflight tools it did not build: only for the
-# kit's tests and dry runs. A paid run builds its own, from the build commit
-# (an older envbox-seal or aerolvm would pass the preflight's tries too).
-[[ -z "${M2E_PREBUILT:-}" || "$dry" == 1 ]] || bad "M2E_PREBUILT is for the kit's tests and dry runs; a paid run builds its own tools"
 # cluster.sh's rule, and spb_kms_aws.py's (it names a bucket): no trailing -.
 [[ "$name" =~ ^[a-z][a-z0-9-]{1,29}[a-z0-9]$ ]] || bad "\"$name\" is not a run name (3-31 of a-z, 0-9 and -, a letter first)"
 
@@ -1271,6 +1267,11 @@ local_preflight() {
   local s spend=0 failed=0
   for s in "${steps[@]}"; do case "$s" in down|teardown|kms-down|*-off|estimate|final) ;; *) spend=1 ;; esac; done
   [[ "$spend" == 1 ]] || return 0
+  # M2E_PREBUILT hands the preflight tools it did not build: only for the
+  # kit's tests and dry runs. A paid run builds its own, from the build
+  # commit (an older envbox-seal or aerolvm would pass the tries too). Here,
+  # past the gate, so cleanup steps alone run with it set.
+  [[ -z "${M2E_PREBUILT:-}" || "$dry" == 1 ]] || bad "M2E_PREBUILT is for the kit's tests and dry runs; a paid run builds its own tools"
   mkdir -p "$sd/preflight"
   pf_try "local commands" pf_commands || failed=1
   pf_try "cost.py, as the cost check after each step runs it" pf_cost || failed=1
@@ -1373,20 +1374,25 @@ pf_presign() {
 # until after its move, and kms-down and down need them at the end; a
 # session that ends part way leaves the proof unproven and the cleanup to
 # the timer. Credentials the CLI renews by itself report only their current
-# expiry, so a short one is judged by the profile's kind (creds_kind.py,
-# which reads the AWS config and the SSO token cache, never a secret): an
-# SSO profile lasts until its session ends (the cached token's expiresAt),
-# or renews with its refresh token; an assume-role profile without MFA,
-# credential_process and web identity renew; static session credentials (a
-# session token in the environment or the credentials file, an assume-role
-# with MFA) cannot, and a short expiry refuses the run, as does a kind it
-# cannot tell. M2E_CREDS_RENEW=1 says they renew, and the expiry is not
-# judged. A dry run reads no credentials. The credentials pass through a
-# pipe and a shell variable only; only their expiry is read.
+# expiry, so a short one is judged by their kind (creds_kind.py, which
+# reads the AWS config and the SSO token cache, never a secret). A role is
+# judged by its source, as the CLI renews it only while the source works:
+# creds_kind.py prints assume-role/<the source's kind>, and the source's
+# kind decides. An SSO login lasts until its session ends (the cached
+# token's expiresAt); with a refresh token the CLI renews it until the
+# session ends, which the cache does not say, so it passes with an INFO
+# line; credential_process, web identity, and a role's instance or
+# container credentials renew; a role's long-lived keys never end. Static
+# session credentials (a session token in the environment or a file, a role
+# with MFA) cannot renew, and a short expiry refuses the run, as does a
+# kind it cannot tell (a loop, a source that is not there). M2E_CREDS_RENEW=1
+# says they renew, and the expiry is not judged. A dry run reads no
+# credentials. The credentials pass through a pipe and a shell variable
+# only; only their expiry is read.
 pf_credentials() {
   [[ "$dry" == 1 ]] && { echo "dry-run: a real run reads the credentials' expiry (aws configure export-credentials)"; return 0; }
   [[ "${M2E_CREDS_RENEW:-0}" != 1 ]] || { echo "M2E_CREDS_RENEW=1: the credentials renew themselves; their expiry is not judged"; return 0; }
-  local mins need creds exp left kind end
+  local mins need creds exp left kind end base
   "${COST[@]}" --phases "$phases" --ceiling "${M2E_CEILING:-12}" --ttl-hours "${M2E_TTL_HOURS:-0}" \
     ${M2E_COST_LIMIT:+--limit "$M2E_COST_LIMIT"} --json "$sd/preflight/estimate.json" > /dev/null || true
   mins="$(jq -r '.minutes // empty' "$sd/preflight/estimate.json" 2>/dev/null || true)"
@@ -1397,35 +1403,53 @@ pf_credentials() {
   exp="$(jq -r '.Expiration // ""' <<<"$creds" 2>/dev/null || true)"
   creds=""
   if [[ -z "$exp" ]]; then echo "keys that do not expire: nothing to check (the run needs about $need minutes)"; return 0; fi
-  left="$(mins_until "$exp")" || { echo "an expiry not read: $exp"; return 1; }
+  left="$(mins_until "$exp")" || { echo "the credentials' expiry was not read ($left): $exp"; return 1; }
   if (( left >= need )); then echo "the AWS credentials last $left more minutes; the run needs about $need"; return 0; fi
   read -r kind end < <(python3 -I "$HERE/creds_kind.py" 2>/dev/null || echo unknown)
-  case "$kind" in
+  # A role's source decides (assume-role/assume-role/sso: the last).
+  base="${kind##*/}"
+  case "$base" in
     sso)
       if [[ -z "$end" ]]; then
-        echo "INFO: these credentials end in $left minutes, but they are an SSO profile's, which the CLI renews; its session's end was not found in the SSO cache, so it is taken to last (the run needs about $need)"
+        echo "INFO: SSO credentials ($kind) end in $left minutes; the CLI renews them until the SSO session ends, which the SSO cache does not have (the run needs $need)"
         return 0
       fi
-      left="$(mins_until "$end")" || { echo "the SSO session's end not read: $end"; return 1; }
+      left="$(mins_until "$end")" || { echo "the SSO session's end was not read ($left): $end"; return 1; }
       if (( left < need )); then
-        echo "the SSO session ends in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more): sign in again (aws sso login), then run again"
+        echo "the SSO session ends in $left minutes ($kind), and the run needs about $need ($mins planned x 1.25, and 30 more): sign in again (aws sso login), then run again"
         return 1
       fi
-      echo "INFO: SSO credentials, renewed by the CLI until the SSO session ends in $left minutes; the run needs about $need" ;;
-    sso-refresh|assume-role|process|web-identity)
+      echo "INFO: SSO credentials ($kind), renewed by the CLI until the SSO session ends in $left minutes; the run needs about $need" ;;
+    sso-refresh)
+      echo "INFO: SSO credentials ($kind) end in $left minutes; the CLI renews them until the SSO session ends, which the SSO cache does not say (the run needs $need)" ;;
+    process|web-identity|imds|container)
       echo "INFO: these credentials end in $left minutes, but the CLI renews them ($kind); the run needs about $need" ;;
+    env|file)
+      # Long-lived keys expire only as a role's source, which they renew.
+      if [[ "$kind" != */* ]]; then
+        echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more); they cannot renew themselves ($kind): start a longer session, then run again (if they do renew, set M2E_CREDS_RENEW=1)"
+        return 1
+      fi
+      echo "INFO: these credentials end in $left minutes, but the CLI assumes the role again with long-lived keys ($kind); the run needs about $need" ;;
     *)
       echo "the AWS credentials expire in $left minutes, and the run needs about $need ($mins planned x 1.25, and 30 more); they cannot renew themselves ($kind): start a longer session, then run again (if they do renew, set M2E_CREDS_RENEW=1)"
       return 1 ;;
   esac
 }
-# mins_until <ISO 8601 time>: whole minutes from now until then.
+# mins_until <ISO 8601 time>: whole minutes from now until then. A time
+# with no time zone could be any zone, so it is not read (the CLI and the
+# SSO cache always give one); on failure it prints why.
 mins_until() {
   python3 -I -c 'import datetime, sys
 t = sys.argv[1].strip().replace("Z", "+00:00").replace("UTC", "+00:00")
-e = datetime.datetime.fromisoformat(t)
+try:
+    e = datetime.datetime.fromisoformat(t)
+except ValueError:
+    print("not an ISO 8601 time")
+    sys.exit(1)
 if e.tzinfo is None:
-    e = e.replace(tzinfo=datetime.timezone.utc)
+    print("a time with no time zone, which could be any zone")
+    sys.exit(1)
 print(int((e - datetime.datetime.now(datetime.timezone.utc)).total_seconds() // 60))' "$1"
 }
 

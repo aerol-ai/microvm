@@ -189,6 +189,7 @@ var m2eNone = map[string]string{
 	"wait":        "a dry run does not wait",
 	"placeholder": "a stand-in value for a remote answer",
 	"state":       "a dry run writes no run state",
+	"guard":       "a dry run may do what a paid run is refused (M2E_PREBUILT), and skips nothing",
 }
 
 // Every command a dry run skips is remote, or a local tool the preflight
@@ -239,6 +240,7 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/m2-eks.sh:step_down":            "remote:aws",
 		"m2-eks/m2-eks.sh:cost_check":           "preflight:pf_cost",
 		"m2-eks/m2-eks.sh:pf_credentials":       "remote:aws; test:TestM2EKSPreflightCredentials",
+		"m2-eks/m2-eks.sh:local_preflight":      "none:guard; test:TestM2EKSPrebuiltIsForTestsAndDryRuns",
 		"m2-eks/m2-eks.sh:on_exit":              "none:state",
 		"m2-eks/proof.sh:parked_ids":            "remote:node_sh",
 		"m2-eks/proof.sh:zone_of":               "remote:kubectl",

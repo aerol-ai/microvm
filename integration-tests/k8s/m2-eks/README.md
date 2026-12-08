@@ -70,7 +70,7 @@ says why.
 | Item | Scenario | Tag |
 |---|---|---|
 | (core `*-install`) | the chart in cluster mode with one Firecracker pool, 3 workers Serving in 2 zones | must |
-| `verify-kvm`, `verify-nitro`, `verify-conf` | `aerolvm k8s verify` passes, with probe sandboxes from a VM (`--probe-runtimes gvisor,<vm runtime>`). The confidential pool probes from gVisor only: the probe runs a command in its sandbox, and the host can run no command in a sealed one (run m2e-1208a's `verify-conf` failed on it). The sealed guest's own network walls are a follow-up for `conf-proof` | must |
+| `verify-kvm`, `verify-nitro`, `verify-conf` | `aerolvm k8s verify` passes. `verify-kvm` and `verify-nitro` probe from gVisor and from a VM in the pool (`--probe-runtimes gvisor,<vm runtime>`). `verify-conf` checks the confidential pool's setup and the gVisor wall only (`--probe-runtimes gvisor`): a probe runs a command in its sandbox, and a sealed sandbox refuses exec (run m2e-1208a's `verify-conf` failed on it). So a `verify-conf` PASS says nothing about the sealed pool's own network wall: verify does not probe it, and it is a follow-up for `conf-proof` | must |
 | `*-runtimes-line` | verify's per-pool runtimes line (T13-B) names the pool, its VM runtime and its backend: `Firecracker on kvm`, `on nitro`, `on nitro, confidential` | must |
 | `*-preflight` | every worker's preflight prints `offers:` with the VM runtime, and its device checks are ok (`kvm`, `nested virt`; or `nitro enclaves`, `nitro memory pool`, `nitro kernel`) | must |
 | `*-runtimes-table` | `GET /v1/runtimes` says what the runtime table says (snapshots, pause, moves, warm pool; confidential only on the confidential install) | must |
@@ -135,7 +135,7 @@ deletion, and `down` does it again if a stop skipped `kms-down`.
 | `conf-sealed-env`, `conf-sealed-env-release` | a sandbox made through the API with a box sealed as the SDKs seal it; its program gets the sealed value and sends its SHA-256, its boot ID and a marker it wrote on its new disk at first boot, to a presigned S3 link that is itself in the sealed env. The link is SigV4, for the run's region, and is tried from this machine first, as the program sends its PUT (with a Content-Type), and read back: run m2e-1208a's was SigV2, which S3 refuses for such a PUT | must |
 | `conf-devshm` | the same `/dev/shm` and `/dev/mqueue` check in the sealed guest (#1664). No exec runs there, so the program sends what it finds with its first PUT | must |
 | `conf-stop-start`, `conf-stop-start-release` | a stop and a start, both answering 2xx and stopped in between (as `*-stop-start-disk` judges them): KMS unwraps the disk key again, and the program runs again on the old disk (a new boot ID, the first boot's marker; a fresh disk fails) | must |
-| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again. `conf-move-release` counts the target's own records (`node_id`): a node keeps the records it writes and the audit read asks only live nodes, so the drained worker's are `coverage.missing` (saved to `evidence/conf-move-release-coverage.json`) | must |
+| `conf-move-disk`, `conf-move-release` | the sandbox's worker drained: it moves to another Nitro worker with its disk (the first boot's marker), is attested and released there, and runs again. `conf-move-release` counts the target's own records (`node_id`): a node keeps the records it writes and the audit read asks only live nodes, so the drained worker's are `coverage.missing` (saved to `evidence/conf-move-release-coverage.json`). The audit is read 1000 records a page, up to 20 pages; a read that stops there with records left says so in a NOTE, and a shortfall is then NOT-PROVEN, not FAIL | must |
 | `kms-down` | the run's KMS pieces removed, both keys scheduled for deletion (`down` tries again if this fails) | must |
 | - | the host-tamper legs (another box, no box, an unknown agent, the open profile, the PCR20 hand-off) | later: each needs a sandboxd restart with other settings or a host file edit; all passed on EC2 (run #3) |
 | - | NitroTPM worker attestation (M3c) | later: the EKS AMI is not an attestable AMI |
@@ -264,10 +264,16 @@ minutes x 1.25, and 30 more). Credentials the CLI renews by itself report
 only their current expiry, so a short one is judged by the profile's kind
 (`creds_kind.py`, which reads the AWS config and the SSO token cache, never
 a secret): SSO lasts until its session ends (its cached token's
-`expiresAt`), or renews with a refresh token; an assume-role profile
-without MFA, `credential_process` and web identity renew; static session
-credentials (a session token in the environment or the credentials file,
-an assume-role with MFA), and a kind it cannot tell, are refused.
+`expiresAt`); with a refresh token the CLI renews it until the session
+ends, which the cache does not say, so it passes with an INFO line;
+`credential_process` and web identity renew. A role is judged by its
+source, followed as the CLI follows it (`source_profile`, through a chain,
+or `credential_source`): the CLI assumes the role again only while the
+source works, so a role over SSO lasts until that SSO session ends, and a
+role over long-lived keys or instance credentials renews. Static session
+credentials (a session token in the environment or a file, a role with
+MFA, or a role over them) and a kind it cannot tell (a loop, a missing
+source) are refused.
 `M2E_CREDS_RENEW=1` says they renew. It builds the two binaries once, into
 the run's folder; the steps (and verify) never build mid-run. A dry run
 runs it for real (only the cluster and AWS calls are stubbed, and it reads
@@ -277,7 +283,8 @@ Cleanup and bookkeeping alone (`down`, `teardown`, `kms-down`, a `*-off`,
 (no boto3) and m2e-1208a (an envbox-seal build that could not work) each
 died hours in on a local tool. `M2E_PREBUILT=<dir>` takes envbox-seal and
 aerolvm from `<dir>` instead of building them, for the kit's tests and dry
-runs only (a paid run refuses it); they are tried all the same.
+runs only (a paid run that spends refuses it; cleanup steps alone run with
+it set); they are tried all the same.
 
 Exit codes: 0 no `FAIL`; 2 refused (a bad setting, the gate, guest files
 that are not the commit's, an old AWS CLI, the local preflight); 3 past the ceiling; 5 stopped by

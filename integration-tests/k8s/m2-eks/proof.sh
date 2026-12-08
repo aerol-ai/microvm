@@ -953,12 +953,15 @@ canary_put() {
   echo ""
 }
 # audit_read <id>: the sandbox's whole audit log as one JSON object,
-# {"events": [...], "coverage": {...}}: every page of GET .../audit
-# (limit=1000, the most a page holds, then next_cursor), at most 20. A page
-# holds 100 by default, oldest first, so a later node's records (a moved
-# sandbox's) may not be on the first. The coverage is the first page's.
+# {"events": [...], "coverage": {...}, "capped": true|false}: every page of
+# GET .../audit (limit=1000, the most a page holds, then next_cursor), at
+# most 20. A page holds 100 by default, oldest first, so a later node's
+# records (a moved sandbox's) may not be on the first. The coverage is the
+# first page's. capped is true when the 20th page still named a next page:
+# records were left unread, so a check that did not find what it needs
+# cannot say they are not there (audit_capped).
 audit_read() {
-  local cur="" body n=0 pages
+  local cur="" body n=0 pages capped=false
   pages="$(mktemp "$sd/.audit.XXXXXX")"
   while (( n < 20 )); do
     body="$(body_of "$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")")"
@@ -968,21 +971,36 @@ audit_read() {
     n=$((n + 1))
     [[ -n "$cur" ]] || break
   done
-  jq -sc '{events: [.[].events[]?], coverage: (.[0].coverage // {})}' "$pages" 2>/dev/null || echo '{}'
+  [[ -z "$cur" ]] || capped=true
+  jq -sc --argjson capped "$capped" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), capped: $capped}' "$pages" 2>/dev/null || echo '{}'
   rm -f "$pages"
+}
+# audit_capped <item>: reads audit_read's object; prints true, and says a
+# NOTE, when the read stopped at its cap with records left; else false.
+audit_capped() {
+  if [[ "$(jq -r '.capped // false' 2>/dev/null || true)" == true ]]; then
+    say "NOTE: $1: the audit read stopped at 20 pages of 1000 records; later records were not read"
+    echo true
+  else
+    echo false
+  fi
 }
 # audited <item> <id> <n>: the sandbox's audit log (GET .../audit) has at
 # least n verified guest_attestation records and at least n tokens released
 # after an attestation (identity.token_issued, release=attested). More is
 # normal: the guest's token is refreshed, each time after an attestation.
+# Fewer, when the read stopped at its cap, is NOT-PROVEN: the rest may be
+# in the records left unread.
 audited() {
-  local body att rel
+  local body att rel capped what
   body="$(audit_read "$2")"
+  capped="$(audit_capped "$1" <<<"$body")"
   att="$(jq '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success")] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq '[.events[]? | select(.kind == "identity.token_issued" and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
-  if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then
-    result PASS "$1" "$2: $att verified attestations, $rel tokens released after one (want at least $3 of each)"
-  else result FAIL "$1" "$2: $att verified attestations, $rel tokens released after one (want at least $3 of each)"; fi
+  what="$2: $att verified attestations, $rel tokens released after one (want at least $3 of each)"
+  if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then result PASS "$1" "$what"
+  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  else result FAIL "$1" "$what"; fi
 }
 # audited_on <item> <id> <node>: after a move, the sandbox's audit log has
 # at least one verified guest_attestation and at least one token released
@@ -991,14 +1009,17 @@ audited() {
 # (internal/service/secret_audit_query.go), and a move carries none: once
 # the drained worker is gone its records are coverage.missing, so the
 # earlier ones cannot be counted. The read's coverage goes to evidence.
+# None found, when the read stopped at its cap, is NOT-PROVEN.
 audited_on() {
-  local body att rel cov
+  local body att rel cov capped what
   body="$(audit_read "$2")"
+  capped="$(audit_capped "$1" <<<"$body")"
   cov="$(jq -c '.coverage // {}' <<<"$body" 2>/dev/null || echo '{}')"
   echo "$cov" | ev "$sd/evidence/$1-coverage.json"
   att="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success" and .node_id == $n)] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "identity.token_issued" and .node_id == $n and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
-  if [[ "$dry" == 1 ]] || [[ -n "${3:-}" && "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then
-    result PASS "$1" "$2 on the target ${3:-}: $att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"
-  else result FAIL "$1" "$2 on the target ${3:-none}: $att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"; fi
+  what="$att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"
+  if [[ "$dry" == 1 ]] || [[ -n "${3:-}" && "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
+  elif [[ -n "${3:-}" && "$capped" == true ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  else result FAIL "$1" "$2 on the target ${3:-none}: $what"; fi
 }
