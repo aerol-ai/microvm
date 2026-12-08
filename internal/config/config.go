@@ -1882,6 +1882,16 @@ type Config struct {
 	// AuditExportMaxBackoff caps retry delay after a failed export.
 	// SB_AUDIT_EXPORT_MAX_BACKOFF.
 	AuditExportMaxBackoff time.Duration
+	// AuditExportShutdownDrain bounds the last export a stopping node makes,
+	// after its audit writer has closed: what the tailer had not shipped yet
+	// goes then, or the node's disk is its only copy. 0 or less skips it.
+	// The 3s default keeps the timed steps of a stop inside a Kubernetes
+	// worker pod's 30s grace: the cluster step (up to 15s), the listener drain (up
+	// to 10s), stopping the witness loop and the export loop (up to 0.25s
+	// each: a pass in flight is cancelled), this drain (3s) and its
+	// wind-down (up to 0.25s) add up to 28.75s.
+	// SB_AUDIT_EXPORT_SHUTDOWN_DRAIN.
+	AuditExportShutdownDrain time.Duration
 	// AuditQueueMax is the bounded in-memory emit queue. 0 keeps the built-in
 	// default (1024, 8192 in enterprise mode). SB_AUDIT_QUEUE_MAX.
 	AuditQueueMax int
@@ -2858,6 +2868,7 @@ func load(keyTool bool) (Config, error) {
 		AuditExportBatchMax:           getEnvInt("SB_AUDIT_EXPORT_BATCH_MAX", 4096),
 		AuditExportFlushInterval:      getEnvDuration("SB_AUDIT_EXPORT_FLUSH_INTERVAL", time.Second),
 		AuditExportMaxBackoff:         getEnvDuration("SB_AUDIT_EXPORT_MAX_BACKOFF", 5*time.Minute),
+		AuditExportShutdownDrain:      getEnvDuration("SB_AUDIT_EXPORT_SHUTDOWN_DRAIN", 3*time.Second),
 		AuditQueueMax:                 getEnvInt("SB_AUDIT_QUEUE_MAX", 0),
 		AuditEgressSandboxRate:        getEnvFloat("SB_AUDIT_EGRESS_SANDBOX_RATE", 25),
 		AuditEgressSandboxBurst:       getEnvInt("SB_AUDIT_EGRESS_SANDBOX_BURST", 250),

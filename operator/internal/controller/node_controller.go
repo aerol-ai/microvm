@@ -95,6 +95,10 @@ type NodeReconciler struct {
 	evacOnce sync.Once
 	evacs    *evacuations
 
+	// auditWaitOnce / waits: the audit export waits (decommission.go).
+	auditWaitOnce sync.Once
+	waits         *auditWaitNotes
+
 	// rejects counts the pull pods each node's kubelet refused
 	// (prepull.go).
 	rejects pullRejects

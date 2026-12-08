@@ -51,6 +51,12 @@ type fakeAPI struct {
 	applied    []string
 	rolledBack int
 
+	// auditExport answers AuditExport by node; auditExportErr answers a
+	// node it lacks (nil: a 404).
+	auditExport      map[string]aerolapi.AuditExport
+	auditExportErr   error
+	auditExportReads int
+
 	// The token routes (operator_token.go): every call with the base URL
 	// and credential its client was made with.
 	tokenCalls []tokenCall
@@ -219,6 +225,21 @@ func (f *fakeAPI) DeleteNode(_ context.Context, id string, _ bool) error {
 	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, id)
 	return f.deleteErr
+}
+
+// AuditExport answers from auditExport, else from auditExportErr; with
+// neither, a 404, as a server from before the route answers.
+func (f *fakeAPI) AuditExport(_ context.Context, id string) (aerolapi.AuditExport, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.auditExportReads++
+	if st, ok := f.auditExport[id]; ok {
+		return st, nil
+	}
+	if f.auditExportErr != nil {
+		return aerolapi.AuditExport{}, f.auditExportErr
+	}
+	return aerolapi.AuditExport{}, &aerolapi.Error{Status: http.StatusNotFound, Reason: "404 page not found"}
 }
 func (f *fakeAPI) Rollout(context.Context) (*upgradewire.Rollout, error) {
 	return f.rollout, f.rolloutErr
