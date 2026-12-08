@@ -119,13 +119,13 @@ func TestM2EKSKitPhrasesAreTheProducts(t *testing.T) {
 	}
 }
 
-// The recreate refusal as the API returns it, cut, and whole, passes; the
-// kit cuts only what it shows.
+// The recreate refusal as the API returns it (whole, since #1675) and as
+// the product builds it passes; the kit cuts only what it shows.
 func TestM2EKSRecreateRefusedAsTheAPIReturnsIt(t *testing.T) {
-	cutMsg := m2eProductRefusals(t)["nitro-recreate-refused"]
+	apiMsg := m2eProductRefusals(t)["nitro-recreate-refused"]
 	full := fmt.Sprintf(goLiteral(t, "internal/service/ownership_lease_runtimes.go", `(?:return fmt\.Errorf|fmt\.Sprintf)\(("failover\.policy=recreate is not available[^"]*"), chosenRuntime, why\)`),
 		"firecracker-nitro", goLiteral(t, "internal/service/ownership_lease_runtimes.go", `case models\.RuntimeFirecrackerNitro:\s*why = ("[^"]*")`))
-	for name, msg := range map[string]string{"cut by the API": cutMsg, "whole": full} {
+	for name, msg := range map[string]string{"as the API returns it": apiMsg, "whole": full} {
 		t.Run(name, func(t *testing.T) {
 			body, _ := json.Marshal(map[string]string{"error": msg})
 			got, out := m2eProof(t, "printf '%s\\n' "+shellQuote(string(body))+` > "$sd/reason.json"

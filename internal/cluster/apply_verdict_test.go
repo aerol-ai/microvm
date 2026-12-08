@@ -223,22 +223,33 @@ func TestLeaderForwardMembershipRefusalIsRetryable(t *testing.T) {
 // team_quota_exceeded: team ...". A text without the sentinel's words keeps
 // them all.
 func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
-	quota := fmt.Errorf("cluster: fsm apply: %w", models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}))
-	placement := fmt.Errorf("cluster: fsm apply: %w", models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"}))
+	// The refusals as the leader's checks write them, then as its apply
+	// wraps them. Rebuilt, each must read exactly as its check wrote it.
+	quotaCheck := models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1})
+	placementCheck := models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"})
+	quota := fmt.Errorf("cluster: fsm apply: %w", quotaCheck)
+	placement := fmt.Errorf("cluster: fsm apply: %w", placementCheck)
 	for _, tc := range []struct {
 		name     string
 		status   int
 		leader   error
 		sentinel error
 		detail   string
+		whole    string
 	}{
-		{"team quota", http.StatusTooManyRequests, quota, ErrTeamQuotaExceeded, `team "risk" holds 1 of its 1 sandboxes`},
-		{"placement rule", http.StatusConflict, placement, ErrPlacementUnsatisfiable, "no node has the labels"},
+		{"team quota", http.StatusTooManyRequests, quota, ErrTeamQuotaExceeded, `team "risk" holds 1 of its 1 sandboxes`, quotaCheck.Error()},
+		{"placement rule", http.StatusConflict, placement, ErrPlacementUnsatisfiable, "no node has the labels", placementCheck.Error()},
 	} {
 		back := forwardApplyStatus(tc.status, tc.leader.Error())
 		if !errors.Is(back, tc.sentinel) || strings.Count(back.Error(), tc.sentinel.Error()) != 1 ||
 			!strings.HasPrefix(back.Error(), tc.sentinel.Error()+": ") || !strings.Contains(back.Error(), tc.detail) {
 			t.Errorf("%s: forwarded = %q, want %v once, then %q", tc.name, back, tc.sentinel, tc.detail)
+		}
+		// The whole text: a cut that kept the ": " after the sentinel's words
+		// would read "team_quota_exceeded: : team ..." and pass the checks
+		// above.
+		if back.Error() != tc.whole {
+			t.Errorf("%s: forwarded = %q, want exactly %q", tc.name, back, tc.whole)
 		}
 	}
 	if got := afterSentinel("worker busy", ErrTeamQuotaExceeded); got != "worker busy" {

@@ -318,6 +318,8 @@ func TestConfidentialRefusalsNameNoNodeKey(t *testing.T) {
 		nodeKMS    = "arn:aws:kms:eu-west-1:999988887777:key/node-kms-secret"
 		nodeIssuer = "https://issuer.node-only.example/x"
 		nodeEnv    = "arn:aws:kms:eu-west-1:999988887777:key/node-env-secret"
+		kmsLine    = "refused a confidential sandbox whose disk key this node's KMS key or issuer cannot open"
+		envLine    = "refused a sealed env sealed to another env key than this node's"
 	)
 	for _, tc := range []struct {
 		name   string
@@ -325,11 +327,14 @@ func TestConfidentialRefusalsNameNoNodeKey(t *testing.T) {
 		create bool // refused at create, not at start
 		own    string
 		leaks  []string
+		// logMsg names the refusal's own log line: its fields are checked
+		// on that line alone, as other lines of a start name the sandbox too.
+		logMsg string
 	}{
-		{"start: another KMS key", func(f *driverFixture) { f.driver.cfg.ConfidentialKMSKeyARN = nodeKMS }, false, testKMSKey, []string{nodeKMS, "999988887777"}},
-		{"start: another issuer", func(f *driverFixture) { f.driver.cfg.IdentityIssuerURL = nodeIssuer }, false, testKMSKey, []string{nodeIssuer, "node-only"}},
-		{"start: another env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = nodeEnv }, false, testEnvKey, []string{nodeEnv, "999988887777"}},
-		{"create: another env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = nodeEnv }, true, testEnvKey, []string{nodeEnv, "999988887777"}},
+		{"start: another KMS key", func(f *driverFixture) { f.driver.cfg.ConfidentialKMSKeyARN = nodeKMS }, false, testKMSKey, []string{nodeKMS, "999988887777"}, kmsLine},
+		{"start: another issuer", func(f *driverFixture) { f.driver.cfg.IdentityIssuerURL = nodeIssuer }, false, testKMSKey, []string{nodeIssuer, "node-only"}, kmsLine},
+		{"start: another env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = nodeEnv }, false, testEnvKey, []string{nodeEnv, "999988887777"}, envLine},
+		{"create: another env key", func(f *driverFixture) { f.driver.cfg.ConfidentialEnvKeyARN = nodeEnv }, true, testEnvKey, []string{nodeEnv, "999988887777"}, envLine},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := sealedEnvFixture(t, &fakeInit{})
@@ -352,17 +357,29 @@ func TestConfidentialRefusalsNameNoNodeKey(t *testing.T) {
 			if !errors.Is(err, models.ErrConfidentialUnavailable) || !strings.Contains(err.Error(), tc.own) || !strings.Contains(err.Error(), "this node uses another") {
 				t.Fatalf("refusal = %v, want confidential_unavailable naming the sandbox's own key %s", err, tc.own)
 			}
+			line := logLineWith(logs.String(), tc.logMsg)
 			for _, leak := range tc.leaks {
 				if strings.Contains(err.Error(), leak) {
 					t.Errorf("the refusal names this node's %q: %v", leak, err)
 				}
-				if !strings.Contains(logs.String(), leak) {
-					t.Errorf("this node's log lacks %q:\n%s", leak, logs.String())
+				if !strings.Contains(line, leak) {
+					t.Errorf("the refusal's log line lacks %q: %q\n%s", leak, line, logs.String())
 				}
 			}
-			if !strings.Contains(logs.String(), "sandbox_id=sb-env") {
-				t.Errorf("the log line does not name the sandbox:\n%s", logs.String())
+			if !strings.Contains(line, "sandbox_id=sb-env") {
+				t.Errorf("the refusal's log line does not name the sandbox: %q\n%s", line, logs.String())
 			}
 		})
 	}
+}
+
+// logLineWith is the first line of logs that holds msg, or "": a check of
+// one log line's fields that other lines cannot satisfy for it.
+func logLineWith(logs, msg string) string {
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, msg) {
+			return line
+		}
+	}
+	return ""
 }
