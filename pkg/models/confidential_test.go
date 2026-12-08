@@ -88,6 +88,81 @@ func TestNormalizeConfidentialCreate(t *testing.T) {
 	}
 }
 
+// TestNormalizeConfidentialCreateChecksTheCommand: a confidential guest
+// takes the KVM backend's command rules, because its command rides the
+// guest init's BOOT line. The router runs this check before placement, so
+// a command the guest cannot take is a 400 before any Raft write, not a
+// refusal from the worker's driver after the reservation. The refusal
+// names the size, never the command.
+func TestNormalizeConfidentialCreateChecksTheCommand(t *testing.T) {
+	atLimit := []string{strings.Repeat("x", MaxFirecrackerCommandJSONBytes-4)} // ["…"] adds 4 bytes
+	overLimit := []string{strings.Repeat("x", MaxFirecrackerCommandJSONBytes-3)}
+	for _, tc := range []struct {
+		name     string
+		argv     []string
+		wantErr  error
+		wantText string
+	}{
+		{name: "no command: the image's own"},
+		{name: "under the limit", argv: []string{"python3", "-m", "http.server", "8080"}},
+		{name: "at the limit", argv: atLimit},
+		{name: "over the limit", argv: overLimit, wantText: "769 bytes as JSON; a Firecracker VM takes at most 768"},
+		{name: "a NUL byte", argv: []string{"sh", "-c", "a\x00b"}, wantErr: ErrContainerCommandNUL},
+		{name: "no program", argv: []string{"", "x"}, wantErr: ErrContainerCommandNoProgram},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := CreateSandboxRequest{Image: testDigestImage, ContainerCommand: tc.argv, Confidential: &ConfidentialRequest{Profile: "sealed"}}
+			err := NormalizeConfidentialCreate(&req)
+			if tc.wantErr == nil && tc.wantText == "" {
+				if err != nil {
+					t.Fatalf("err = %v, want none", err)
+				}
+				if req.Runtime != RuntimeFirecrackerNitro {
+					t.Fatalf("runtime = %q, want %q", req.Runtime, RuntimeFirecrackerNitro)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalidConfidential) {
+				t.Fatalf("err = %v, want %v (a 400)", err, ErrInvalidConfidential)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want it to wrap %v", err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantText)
+			}
+			if strings.Contains(err.Error(), "xxxx") {
+				t.Fatalf("the refusal names the command: %v", err)
+			}
+		})
+	}
+
+	// The command is checked before env: a create with both gets the 400
+	// for the command, not the 409 for env, so the caller fixes the one
+	// thing no node could ever take.
+	t.Run("plain env too: the command first", func(t *testing.T) {
+		req := CreateSandboxRequest{Image: testDigestImage, ContainerCommand: overLimit, Env: map[string]string{"TOKEN": "x"},
+			Confidential: &ConfidentialRequest{Profile: "sealed"}}
+		err := NormalizeConfidentialCreate(&req)
+		if !errors.Is(err, ErrInvalidConfidential) || errors.Is(err, ErrConfidentialRefused) || !strings.Contains(err.Error(), "at most 768") {
+			t.Fatalf("err = %v, want %v for the command, not %v", err, ErrInvalidConfidential, ErrConfidentialRefused)
+		}
+	})
+
+	// A firecracker-nitro create without the field is left alone: it may
+	// land on a direct-mode node, whose guest runs no command, so only a
+	// confidential node's driver refuses it.
+	t.Run("firecracker-nitro without the field", func(t *testing.T) {
+		req := CreateSandboxRequest{Image: testDigestImage, Runtime: RuntimeFirecrackerNitro, ContainerCommand: overLimit}
+		if err := NormalizeConfidentialCreate(&req); err != nil {
+			t.Fatalf("err = %v, want none", err)
+		}
+		if req.Runtime != RuntimeFirecrackerNitro || req.Confidential != nil {
+			t.Fatalf("request changed: runtime %q, confidential %+v", req.Runtime, req.Confidential)
+		}
+	})
+}
+
 func TestImageNamedByDigest(t *testing.T) {
 	for image, want := range map[string]bool{
 		testDigestImage: true,

@@ -13,11 +13,16 @@ import (
 // room for little. These rules are checked where a create arrives (the v1
 // handler's service call, and the cluster router before placement), so a
 // command the VM cannot take is refused before any node does work for it.
-// The driver checks the same rules again before it boots. A Nitro node's
-// confidential guest takes the same rules (internal/runtime/firecracker
-// nitro_guest.go checkConfidentialCreate): its command rides the guest
-// init's BOOT line, and only the node knows it runs confidential guests,
-// so its driver is where they are checked.
+// The driver checks the same rules again before it boots. A confidential
+// guest on the Nitro backend takes the same rules, as its command rides the
+// guest init's BOOT line. A create with the confidential field gets them
+// from NormalizeConfidentialCreate, which the router runs before placement
+// and the reservation, and the node runs again; the driver checks them
+// once more (internal/runtime/firecracker nitro_guest.go
+// checkConfidentialCreate). A firecracker-nitro create without the field
+// gets them only from a confidential node's driver: only the node knows
+// whether its guests are confidential, and a direct-mode Nitro guest runs
+// no command.
 
 // MaxFirecrackerCommandJSONBytes caps container_command on the KVM
 // Firecracker runtime, as JSON. The kernel's command line holds 2048 bytes
@@ -71,7 +76,9 @@ func FirecrackerCommandJSON(argv []string) ([]byte, error) {
 // ValidateFirecrackerCommand applies FirecrackerCommandJSON's rules to a
 // create for runtime. Only the KVM Firecracker runtime has them here. Every
 // other runtime takes the command as it is, except the Nitro backend's
-// confidential guests, whose driver checks the same rules (see above).
+// confidential guests: NormalizeConfidentialCreate applies the same rules
+// to a create with the confidential field, and the driver to the rest
+// (see above).
 // A create that names a template and no runtime runs on KVM Firecracker
 // (the service picks it), so it gets the rules too. An empty runtime
 // without a template is the node's default, which only the node knows:

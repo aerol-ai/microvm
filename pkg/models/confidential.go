@@ -122,7 +122,8 @@ var (
 	ErrConfidentialUnavailable = errors.New(ErrorCodeConfidentialUnavailable)
 	// ErrInvalidConfidential is a confidential create that cannot be valid
 	// on any node (400): a runtime other than firecracker-nitro, an image
-	// not named by its digest, an unknown profile.
+	// not named by its digest, an unknown profile, a container_command the
+	// guest cannot take.
 	ErrInvalidConfidential = errors.New("invalid confidential create")
 )
 
@@ -179,7 +180,8 @@ func ImageNamedByDigest(image string) bool {
 //
 // It refuses, before any work:
 //   - an unknown profile, another runtime, a template, an image not named
-//     by its digest (400, ErrInvalidConfidential);
+//     by its digest, a container_command the guest cannot take (400,
+//     ErrInvalidConfidential);
 //   - plain env (409, ErrConfidentialRefused): it would reach the guest
 //     through the host in the clear.
 func NormalizeConfidentialCreate(req *CreateSandboxRequest) error {
@@ -206,6 +208,14 @@ func NormalizeConfidentialCreate(req *CreateSandboxRequest) error {
 	if !ImageNamedByDigest(req.Image) {
 		return fmt.Errorf("%w: a confidential sandbox's image must be named by its digest (repo@sha256:...) or pinned with image_digest; %q is not",
 			ErrInvalidConfidential, req.Image)
+	}
+	// The guest runs the command it measures, sent on its init's BOOT line,
+	// so it takes the KVM backend's rules (FirecrackerCommandJSON). Here
+	// the router refuses a command the guest cannot take before placement
+	// and the reservation, not the node's driver after them. The driver
+	// checks again before it boots.
+	if _, err := FirecrackerCommandJSON(req.ContainerCommand); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfidential, err)
 	}
 	if len(req.Env) > 0 {
 		return ErrConfidentialPlainEnv
