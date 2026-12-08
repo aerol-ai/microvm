@@ -133,6 +133,15 @@
     border-color: rgba(58, 161, 255, 0.25);
   }
 
+  // Under ~1120px the bar is too narrow for every pill and would scroll
+  // sideways. The version pill goes first: the Changelog tab links to the
+  // same page.
+  @media screen and (max-width: 1119px) {
+    .version-pill {
+      display: none;
+    }
+  }
+
   .github-link,
   .sponsor-link {
     gap: 6px;
