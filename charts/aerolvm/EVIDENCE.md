@@ -712,11 +712,12 @@ can run there. verify finds a sealed pool in the workers' settings, by
 sandboxd's own rules (the Nitro backend in confidential mode, with the
 sealed profile named, or by default with the customer's KMS key), and then
 makes no probe sandbox. When it cannot see a setting there (one set from a
-Secret, say), it finds the pool from the API instead, never from an
-error's text: the create's error code (`confidential_refused`) with every
-confidential node on the sealed profile (`GET /v1/confidential`), or the
-sandbox's own profile. The other runtimes are still probed. If no runtime
-was probed, the rule fails.
+Secret, say), it finds the pool from the API instead: the create's error
+code (`confidential_refused`) with the fixed phrase a node gives for a
+missing AWS role, while every confidential node runs the sealed profile
+(`GET /v1/confidential`), or the sandbox's own profile. Any other refusal
+fails the rule. The other runtimes are still probed. If no runtime was
+probed, the rule fails.
 
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the

@@ -1257,14 +1257,17 @@ func k8sProbeMoot(rt string, err error) string {
 // k8sSealedRefusal is the probe's create error as the probe rules read it.
 // A node whose confidential guests get their disk key from the customer's
 // KMS key makes every Firecracker sandbox confidential, and refuses one
-// without the sandbox's own AWS role (409 confidential_refused). verify has
-// no role to give. A role would not help when every confidential node runs
-// the sealed profile (GET /v1/confidential): the sandbox would be sealed
-// and take no command. Then the error is errK8sProbeSealed. Anything else,
-// a failed read of the profiles included, is err as it came, and fails the
-// rule.
+// without the sandbox's own AWS role: 409 confidential_refused, its
+// message ending in models.ConfidentialNeedsAWSRole, the phrase the node
+// puts there for clients. verify has no role to give. A role would not
+// help when every confidential node runs the sealed profile (GET
+// /v1/confidential): the sandbox would be sealed and take no command. Then
+// the error is errK8sProbeSealed. Anything else is err as it came, and
+// fails the rule: another confidential refusal (an operator's setting may
+// be wrong), a message cut short before the phrase (the API sends this
+// code's message whole today), or a failed read of the profiles.
 func k8sSealedRefusal(ctx context.Context, client *microvm.Client, err error) error {
-	if agenttools.Classify(err).Code != agenttools.CodeConfidentialRefused {
+	if e := agenttools.Classify(err); e.Code != agenttools.CodeConfidentialRefused || !strings.Contains(e.Message, models.ConfidentialNeedsAWSRole) {
 		return err
 	}
 	info, infoErr := client.ConfidentialInfo(ctx)

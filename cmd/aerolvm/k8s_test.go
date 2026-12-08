@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aerol-ai/microvm/internal/agenttools"
 	"github.com/aerol-ai/microvm/internal/agenttools/agenttoolstest"
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -1199,6 +1200,22 @@ func TestK8sVerifySealedConfidentialPool(t *testing.T) {
 	h.fake.Observe(func(s *agenttoolstest.Server) { s.ConflictAlways = true })
 	if code, checks = verify("gvisor"); code != exitError || !strings.HasPrefix(k8sResults(checks)[gvisor], "fail: probe: cluster: reservation conflict") {
 		t.Fatalf("exit %d, results %v", code, k8sResults(checks))
+	}
+
+	// So does a confidential refusal for another reason (an operator's
+	// setting may be wrong), or the role refusal cut short before the
+	// node's phrase (the API cuts some messages at 200 bytes; this one is
+	// longer), even where every node runs sealed guests. Neither asks for
+	// the profiles: the client is never used.
+	full := models.RefuseConfidentialCreate(&models.CreateSandboxRequest{Runtime: models.RuntimeFirecrackerNitro}, true).Error()
+	for _, msg := range []string{models.RefuseConfidentialEgress([]models.EgressRule{{Inspect: true}}).Error(), full[:200]} {
+		refused := &agenttools.Error{Code: agenttools.CodeConfidentialRefused, Message: msg, HTTPStatus: http.StatusConflict}
+		if got := k8sSealedRefusal(context.Background(), nil, refused); got != error(refused) {
+			t.Fatalf("%q: %v, want the refusal as it came", msg, got)
+		}
+	}
+	if !strings.HasSuffix(full, models.ConfidentialNeedsAWSRole) || len(full) <= 200 {
+		t.Fatalf("the node's role refusal is %d bytes: %q", len(full), full)
 	}
 }
 
