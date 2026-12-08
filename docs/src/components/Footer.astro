@@ -12,22 +12,29 @@ const title = route?.entry?.data?.title ?? 'docs page'
 const issueUrl = new URL('https://github.com/aerol-ai/microvm/issues/new')
 issueUrl.searchParams.set('title', `Docs: ${title}`)
 issueUrl.searchParams.set('body', `Page: ${Astro.url.pathname}\n\nWhat was wrong or hard to follow?\n`)
+// A splash page (the 404 page, the waitlist page) is not a docs page, so it
+// gets no comments, no edit or report links, and no previous/next links.
+const docsPage = route?.entry?.data?.template !== 'splash'
 ---
 
-<GiscusComments />
+{docsPage && <GiscusComments />}
 <DiagramZoom />
 
-<div class="docs-footer__page-actions">
-  <EditLink />
-  <a class="report-link" href={issueUrl.toString()} target="_blank" rel="noreferrer">
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 5v5m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"></path>
-    </svg>
-    Report a problem with this page
-  </a>
-</div>
+{
+  docsPage && (
+    <div class="docs-footer__page-actions">
+      <EditLink />
+      <a class="report-link" href={issueUrl.toString()} target="_blank" rel="noreferrer">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 5v5m0 3h.01" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"></path>
+        </svg>
+        Report a problem with this page
+      </a>
+    </div>
+  )
+}
 
-<Pagination />
+{docsPage && <Pagination />}
 
 <footer class="docs-footer__container">
   <div class="docs-footer__container__support-links">

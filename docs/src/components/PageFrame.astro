@@ -2,7 +2,9 @@
 import GitHubRepoCard from './GitHubRepoCard.astro'
 import MobileMenuToggle from './MobileMenuToggle.astro'
 
-const { hasSidebar = true } = Astro.props
+// Starlight passes page data in Astro.locals, not props: a splash page (the
+// 404 page, the waitlist page) has no sidebar column.
+const { hasSidebar } = Astro.locals.starlightRoute
 ---
 
 <div class={`page sl-flex ${!hasSidebar ? 'no-sidebar' : ''}`}>
