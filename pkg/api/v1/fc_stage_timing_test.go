@@ -3,6 +3,7 @@ package v1
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -134,5 +135,54 @@ func TestCreateSandboxServerTimingSplitsPersist(t *testing.T) {
 			t.Fatalf("Server-Timing = %q, %s out of order", st, name)
 		}
 		last = i
+	}
+}
+
+// The cluster create path (createSandboxOnSelectedNode), Firecracker: its
+// Server-Timing carries each svc_persist* name exactly once. On the
+// promote_local path (a reservation came first) they sit beside the
+// worker's cluster_seal and cluster_promote; the self_local path (no
+// reservation: a local-only image) seals and promotes after the create and
+// records no stage for either.
+func TestCreateSandboxOnSelectedNodeServerTimingSplitsPersist(t *testing.T) {
+	names := []string{"svc_persist_insert", "svc_persist_row", "svc_persist_domains", "svc_persist_egress", "svc_persist_log", "svc_persist_read", "svc_persist"}
+	for _, tc := range []struct {
+		name, reservationID string
+		clusterStages       bool
+	}{
+		{"promote_local", "sb-persist-promote", true},
+		{"self_local", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &apiRecordingRuntime{}
+			stub := &promoteStubCluster{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
+			h, _ := newClusterCreateHarnessWithConfig(t, rt, stub, func(c *config.Config) { c.EnableFirecracker = true })
+			h.deps.Service.SetFirecrackerRuntime(rt)
+
+			req := models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}
+			rr := httptest.NewRecorder()
+			h.createSandboxOnSelectedNode(rr, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), req, tc.reservationID)
+			if rr.Code != http.StatusCreated {
+				t.Fatalf("status = %d, want 201; body=%s", rr.Code, rr.Body.String())
+			}
+			st := rr.Header().Get("Server-Timing")
+			last := -1
+			for _, name := range names {
+				entry := regexp.MustCompile(`(^|, )` + name + `;dur=`)
+				if n := len(entry.FindAllStringIndex(st, -1)); n != 1 {
+					t.Fatalf("Server-Timing = %q: %s %d times, want once", st, name, n)
+				}
+				i := entry.FindStringIndex(st)[0]
+				if i <= last {
+					t.Fatalf("Server-Timing = %q: %s out of order", st, name)
+				}
+				last = i
+			}
+			for _, name := range []string{"cluster_seal", "cluster_promote"} {
+				if got := strings.Contains(st, ", "+name+";dur="); got != tc.clusterStages {
+					t.Errorf("Server-Timing = %q: %s present %v, want %v", st, name, got, tc.clusterStages)
+				}
+			}
+		})
 	}
 }
