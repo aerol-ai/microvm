@@ -932,23 +932,152 @@ n1_stats() {
     result PASS "$1-n1" "$(grep -E '^(firecracker|firecracker-nitro)-' "${2%.log}-stats.txt" | tr '\n' ';')"
   else result FAIL "$1-n1" "$(grep -E '^firecracker|VERDICT|NO DATA' "${2%.log}-stats.txt" | tr '\n' ';')"; fi
 }
+# worker_cpu <worker pod> <container>: the container's CPU limit and
+# counters from its own cgroup (../fckind/spa.sh's spa_cpu, on EKS): "id=<12
+# characters of the container's ID> max=<quota>/<period> usage_usec=N
+# nr_periods=N nr_throttled=N throttled_usec=N", or "unknown". The chart
+# caps the agent (sandboxd) at 500m: the warm create's svc_persist stage
+# took ~10 ms at 500m, on kind and on EKS, and none at 2 CPUs (M2 (a)), so
+# the agent's throttling over the bench is the first thing to rule in or
+# out. fckind reads the files on the kind node; EKS has no node to read
+# them on, so they are read in the container, as ../m1/m1-eks.sh's
+# runtime_cpu reads the runtime's: PID 1's cgroup names the container's
+# group with or without a cgroup namespace of its own (the runtime's PID 1,
+# the supervisor, is in <container>/supervisor). A group with no cpu.max is
+# no container's (the root, which split mode's agent would see): unknown.
+# The two paths are arguments for the tests. Plain sh: the images' shell.
+worker_cpu() {
+  if [[ "$dry" == 1 ]]; then echo "dry-run: kubectl exec $1 -c $2 -- sh: its cgroup's cpu.max and cpu.stat" >&2; echo unknown; return 0; fi
+  local id r
+  id="$(kr -n "$workers" get pod "$1" -o jsonpath="{.status.containerStatuses[?(@.name==\"$2\")].containerID}" 2>/dev/null || true)"
+  id="${id#*://}"
+  # The script expands in the container, not here.
+  # shellcheck disable=SC2016
+  r="$(bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c "$2" -- sh -c '
+    g=""
+    while IFS= read -r l; do case "$l" in 0::*) g="${l#0::}" ;; esac; done < "$1"
+    g="$2${g%/supervisor}"
+    g="${g%/}"
+    if [ ! -f "$g/cpu.max" ] || [ ! -f "$g/cpu.stat" ]; then echo unknown; exit 0; fi
+    read -r q p < "$g/cpu.max"
+    printf "max=%s/%s" "$q" "$p"
+    while read -r k v; do case "$k" in usage_usec|nr_periods|nr_throttled|throttled_usec) printf " %s=%s" "$k" "$v" ;; esac; done < "$g/cpu.stat"
+    echo' sh /proc/1/cgroup /sys/fs/cgroup 2>/dev/null)" || r=""
+  r="${r%%$'\n'*}"
+  case "$r" in max=*) echo "id=${id:0:12} $r" ;; *) echo unknown ;; esac
+}
+# workers_cpu: worker_cpu of each worker's agent and runtime, a line each,
+# "<pod> <container> <reading>". The VMs run in the runtime container's
+# group (SB_HOST_PROCESS_CGROUP_PARENT), so its line says what they used.
+workers_cpu() {
+  local p c
+  for p in $(worker_pods); do
+    for c in agent runtime; do echo "$p $c $(worker_cpu "$p" "$c")"; done
+  done
+}
+# cpu_delta <before> <after>: the second worker_cpu reading less the first
+# (../fckind/spa.sh's spa_cpu_delta): the limit, and how much the container
+# ran and was throttled in between. A new container ID between them is a
+# restart, whose counters started again: no delta.
+cpu_delta() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    if (a !~ /usage_usec=/ || b !~ /usage_usec=/) { print "unknown"; exit }
+    n = split(a, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); before[kv[1]] = kv[2] }
+    n = split(b, y, " "); out = ""
+    for (i = 1; i <= n; i++) {
+      split(y[i], kv, "=")
+      if (kv[1] == "id") {
+        if (kv[2] != before["id"]) { print "unknown: a new container since the first reading (a restart)"; exit }
+      } else if (kv[1] == "max") out = out " max=" kv[2]
+      else out = out " " kv[1] "=" sprintf("%.0f", kv[2] - before[kv[1]])
+    }
+    print substr(out, 2)
+  }'
+}
+# cpu_brief <cpu_delta words>: "throttled <n> of <m> periods (<p>%), <t> ms
+# throttled, <u> ms of CPU, limit <quota>/<period>"; words that hold no
+# counters as they are.
+cpu_brief() {
+  awk -v d="$1" 'BEGIN {
+    n = split(d, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); v[kv[1]] = kv[2] }
+    if (!("nr_periods" in v)) { print d; exit }
+    pc = 0; if (v["nr_periods"] + 0 > 0) pc = 100 * v["nr_throttled"] / v["nr_periods"]
+    lim = "unknown"; if ("max" in v) lim = v["max"]
+    printf "throttled %d of %d periods (%.1f%%), %.0f ms throttled, %.0f ms of CPU, limit %s\n", v["nr_throttled"], v["nr_periods"],
+      pc, v["throttled_usec"] / 1000, v["usage_usec"] / 1000, lim
+  }'
+}
+# cpu_over_bench <dir> <before> <after>: workers_cpu's readings from before
+# and after the bench, and each container's use over it (cpu_delta), into
+# <dir>/cpu.txt; it prints, for the result line, each worker's agent in
+# short (cpu_brief). The readings are kept raw until written, so a count
+# the mask would change still subtracts.
+cpu_over_bench() {
+  local p c r0 r1 deltas="" brief=""
+  while read -r p c r1; do
+    [[ -n "$p" ]] || continue
+    r0="$(awk -v p="$p" -v c="$c" '$1 == p && $2 == c { sub(/^[^ ]+ [^ ]+ /, ""); print; exit }' <<<"$2")"
+    deltas+="$p $c $(cpu_delta "${r0:-unknown}" "$r1")"$'\n'
+  done <<<"$3"
+  printf '== before the bench\n%s\n== after the bench\n%s\n== over the bench\n%s' "$2" "$3" "$deltas" | ev "$1/cpu.txt"
+  while read -r p c r1; do
+    if [[ "$c" == agent ]]; then brief+="; $p $(cpu_brief "$r1")"; fi
+  done <<<"$deltas"
+  echo "agent cpu over the bench: ${brief#; }"
+}
+# worker_cgroup <worker pod>: what a warm claim's move of its VM between
+# cgroups costs depends on (../fckind/spa.sh's spa_cgroup, on EKS): the
+# cgroup2 mount as the agent sees it (a cgroup2 mount's options are the
+# hierarchy's, so its favordynmods is the node's; without it, each write to
+# cgroup.procs waits out an RCU grace period), and the VMs' cgroup: its
+# groups, the VM processes in them, and its live and dying groups
+# (cgroup.stat).
+worker_cgroup() {
+  if [[ "$dry" == 1 ]]; then echo "dry-run: kubectl exec $1 -c agent -- its cgroup2 mount and the VMs' cgroup" >&2; return 0; fi
+  local line fdm=unknown
+  line="$(bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c agent -- cat /proc/self/mountinfo 2>/dev/null |
+    awk '$5 == "/sys/fs/cgroup" { print; exit }')" || true
+  if [[ -n "$line" ]]; then fdm=off; [[ "$line" == *favordynmods* ]] && fdm=on; fi
+  echo "$1: cgroup2 in the agent container: ${line:-not found}; favordynmods: $fdm"
+  # The script expands in the container, not here.
+  # shellcheck disable=SC2016
+  { bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c agent -- sh -c '
+      for d in $(find /sys/fs/cgroup -maxdepth 8 -type d -name aerolvm-vmm 2>/dev/null); do
+        n=0; p=0
+        for c in "$d"/*/; do [ -f "${c}cgroup.procs" ] || continue; n=$((n+1)); p=$((p+$(wc -l <"${c}cgroup.procs"))); done
+        echo "$d: $n groups, $p VM processes, $(grep -E "^nr_(dying_)?descendants" "$d/cgroup.stat" | tr "\n" " ")"
+      done' 2>&1 || true; } | head -n 4 | sed "s|^|$1: VMs' cgroup after the bench: |" || true
+}
 step_kvm_n1() {
   gate
-  local out="$sd/evidence/kvm-n1" rc=0 ncyc="${M2E_SPA_CYCLES:-40}" nidle="${M2E_SPA_IDLE:-20}"
+  local out="$sd/evidence/kvm-n1" rc=0 ncyc="${M2E_SPA_CYCLES:-40}" nidle="${M2E_SPA_IDLE:-20}" cpu0 cpu p split
   [[ "$scope" == must ]] && { ncyc=20; nidle=10; }
   mkdir -p "$out"
   # SP-A's bench from a Job in the cluster (../m2/spa-pod.sh): cold, a
   # template, creates from it, the warm VM pool, pause and resume (busy and
-  # idle). Its two verdicts: warm create p50 under 100 ms, every cycle intact.
+  # idle). Its two verdicts: warm create p50 under 100 ms, every cycle
+  # intact. The bar stays end to end; the bench's INFO line, relayed as
+  # kvm-n1-spa-split, says how much of the warm p50 was the worker's and
+  # how much the cluster's. Around it, each worker's CPU counters
+  # (workers_cpu: the agent's throttling goes on the kvm-n1-spa line) and,
+  # after it, its cgroup setup (worker_cgroup), as evidence.
   if [[ "$dry" == 1 ]]; then
+    workers_cpu >/dev/null
     x env "KUBECTL=kubectl --kubeconfig $sd/kubeconfig" bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
       --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90
+    workers_cpu >/dev/null
+    for p in $(worker_pods); do worker_cgroup "$p"; done
   else
+    cpu0="$(workers_cpu)"
     KUBECTL="kubectl --kubeconfig $sd/kubeconfig" bounded 6000 bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
       --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90 \
       2>&1 | masked > "$out/spa.txt" || rc=$?
-    if [[ "$rc" == 0 ]]; then result PASS kvm-n1-spa "$(grep -E '^SPA (VERDICT|.*p50)' "$out/spa.txt" | head -8 | tr '\n' ';')"
-    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | head -4 | tr '\n' ';')"; fi
+    cpu="$(cpu_over_bench "$out" "$cpu0" "$(workers_cpu)")"
+    for p in $(worker_pods); do worker_cgroup "$p"; done | ev "$out/cgroup.txt"
+    if [[ "$rc" == 0 ]]; then result PASS kvm-n1-spa "$(grep -E '^SPA VERDICT ' "$out/spa.txt" | tr '\n' ';')$cpu"
+    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | head -4 | tr '\n' ';')$cpu"; fi
+    split="$(awk '/^SPA INFO / { sub(/^SPA INFO /, ""); print; exit }' "$out/spa.txt")"
+    result INFO kvm-n1-spa-split "${split:-the bench printed no INFO line}"
   fi
   bench_up firecracker
   : > "$out/bench.log"

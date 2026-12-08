@@ -310,6 +310,9 @@ type m2StandIn struct {
 	// deleteCode, when set, is what every DELETE answers, and the sandbox
 	// stays listed.
 	deleteCode int
+	// timing, when set, is each create's Server-Timing, one header value an
+	// element, by its creation number (nil: "create;dur=50.0").
+	timing func(n int) []string
 }
 
 type m2Guest struct {
@@ -344,7 +347,13 @@ func (s *m2StandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.n++
 		id := fmt.Sprintf("sb-standin-%04d", s.n)
 		s.sb[id] = &m2Guest{n: s.n, boot: fmt.Sprintf("%032x", s.n*1000)}
-		w.Header().Set("Server-Timing", "create;dur=50.0")
+		if s.timing == nil {
+			w.Header().Set("Server-Timing", "create;dur=50.0")
+		} else {
+			for _, v := range s.timing(s.n) {
+				w.Header().Add("Server-Timing", v)
+			}
+		}
 		reply(201, map[string]string{"id": id, "status": "started"})
 	case r.Method == "GET" && r.URL.Path == "/v1/sandboxes":
 		list := []map[string]string{}
