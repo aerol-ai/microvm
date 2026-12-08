@@ -401,6 +401,20 @@ func (s *Service) stopUnfenceable(ctx context.Context, sb *models.Sandbox, f *fe
 	return true
 }
 
+// ErrRecreateUnfenceable matches refuseUnfencedRecreate's refusal. The API
+// answers it 400 with the code models.ErrorCodeFailoverRecreateUnavailable
+// and the whole text: the reason and the fix come after the first 200
+// bytes, which is all an unclassified error keeps.
+var ErrRecreateUnfenceable = errors.New("failover.policy=recreate is not available for this runtime on this node")
+
+// unfencedRecreateError is that refusal. Its text is the refusal alone, as
+// before it had a sentinel.
+type unfencedRecreateError struct{ msg string }
+
+func (e *unfencedRecreateError) Error() string { return e.msg }
+
+func (e *unfencedRecreateError) Is(target error) bool { return target == ErrRecreateUnfenceable }
+
 // refuseUnfencedRecreate refuses a failover.policy=recreate create, on a
 // node that writes the lease file, of a runtime whose sandboxes the runtime
 // supervisor cannot freeze alone: such a sandbox could run on here after
@@ -418,5 +432,5 @@ func (s *Service) refuseUnfencedRecreate(failover *models.Failover, chosenRuntim
 	case models.RuntimeFirecrackerNitro:
 		why = "a Nitro VM's CPUs are not in any cgroup of this node"
 	}
-	return fmt.Errorf("failover.policy=recreate is not available for runtime %q on this node: if the node lost touch with the cluster, its runtime supervisor could not stop such a sandbox alone (%s), so it could run on here after being recreated elsewhere; use failover.policy=none, or a container or Firecracker runtime", chosenRuntime, why)
+	return &unfencedRecreateError{msg: fmt.Sprintf("failover.policy=recreate is not available for runtime %q on this node: if the node lost touch with the cluster, its runtime supervisor could not stop such a sandbox alone (%s), so it could run on here after being recreated elsewhere; use failover.policy=none, or a container or Firecracker runtime", chosenRuntime, why)}
 }

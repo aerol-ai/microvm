@@ -607,8 +607,10 @@ func (l Lifecycle) ValidateWithBypassFloor(pollInterval, reconcileInterval time.
 	}
 	floor := 2*pollInterval + reconcileInterval
 	if l.StopIfIdleFor < floor {
+		// The fix comes before the floor's sum: the API cuts an error like
+		// this one to 200 bytes (apihttp.Classify's catch-all).
 		return fmt.Errorf(
-			"stop_if_idle_for (%s) is below the %s floor required by direct-route bypass (2 × netstats poll interval + reconcile interval); raise stop_if_idle_for or disable SB_HTTP_WAKE_DIRECT_BYPASS_ENABLED/SB_L4_WAKE_DIRECT_BYPASS_ENABLED",
+			"stop_if_idle_for %s is below the %s floor of direct-route bypass: raise it, or turn off SB_HTTP_WAKE_DIRECT_BYPASS_ENABLED and SB_L4_WAKE_DIRECT_BYPASS_ENABLED (the floor is 2 × netstats poll interval + reconcile interval)",
 			l.StopIfIdleFor, floor,
 		)
 	}
@@ -1887,6 +1889,16 @@ const ErrorCodeIdempotencyKeyReused = "idempotency_key_reused"
 // same Idempotency-Key) running on the node. Nothing was created; the same
 // request retried later gets that create's sandbox.
 const ErrorCodeCreateInProgress = "create_in_progress"
+
+// ErrorCodeFailoverRecreateUnavailable is returned (400) for a create with
+// failover.policy=recreate of a runtime this node could not stop alone if
+// it lost touch with the cluster, on a node whose runtime supervisor holds
+// the ownership lease (a Kubernetes worker): WASM and V8-isolate sandboxes,
+// Nitro VMs, and Firecracker VMs outside the sandboxes' cgroup. The cluster
+// could then recreate the sandbox elsewhere while it still runs here. The
+// message says why. Retrying won't help: use failover.policy=none, or a
+// container or Firecracker runtime.
+const ErrorCodeFailoverRecreateUnavailable = "failover_recreate_unavailable"
 
 // Key-store error codes, each returned with 503 when the key store that wraps
 // sandbox secrets (SB_SECRET_PROVIDER) answers with one of its five error

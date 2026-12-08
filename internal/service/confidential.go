@@ -284,7 +284,7 @@ func isNotStarted(status models.SandboxStatus) bool { return status != models.Sa
 // catches a node whose settings changed since its last heartbeat. A failover
 // recreate is checked too, for the same reason. A create without the field
 // reads one pointer. In memory only.
-func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) error {
+func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest, sandboxID string) error {
 	if req.Confidential == nil {
 		return nil
 	}
@@ -297,7 +297,7 @@ func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest) erro
 		return models.ConfidentialUnavailableError(profile, nodeProfile != "")
 	}
 	if req.SealedEnvPlacement() {
-		return s.checkSealedEnvKey(req.Confidential.SealedEnv)
+		return s.checkSealedEnvKey(req.Confidential.SealedEnv, sandboxID)
 	}
 	return nil
 }
@@ -313,8 +313,12 @@ func (s *Service) confidentialSealedEnv() bool {
 // checkSealedEnvKey refuses a sealed env this node's guests cannot open:
 // none of them opens one, or it is sealed to another env key than this
 // node's (409, confidential_unavailable). Every node of a deployment uses
-// one env key, the one GET /v1/confidential names.
-func (s *Service) checkSealedEnvKey(box []byte) error {
+// one env key, the one GET /v1/confidential names. The API sends the
+// refusal whole, so it names the box's env key (the caller's) and never
+// this node's: it runs on the worker that would run the sandbox, whose key
+// can be another customer's (a node shares only a fingerprint of it).
+// This node's key goes to its log, with the sandbox's id when it has one.
+func (s *Service) checkSealedEnvKey(box []byte, sandboxID string) error {
 	if !s.confidentialSealedEnv() {
 		return models.SealedEnvUnavailableError()
 	}
@@ -322,9 +326,13 @@ func (s *Service) checkSealedEnvKey(box []byte) error {
 	if err != nil {
 		return fmt.Errorf("%w: confidential.sealed_env: %v", models.ErrInvalidConfidential, err)
 	}
-	if h.KeyARN != strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN) {
-		return fmt.Errorf("%w: confidential.sealed_env is sealed to env key %s, and this node opens env sealed to %s only: seal it to the key GET /v1/confidential names",
-			models.ErrConfidentialUnavailable, h.KeyARN, strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN))
+	if node := strings.TrimSpace(s.cfg.ConfidentialEnvKeyARN); h.KeyARN != node {
+		if s.logger != nil {
+			s.logger.Warn("confidential create refused: its sealed env is sealed to another env key than this node's",
+				"sandbox_id", sandboxID, "sealed_env_key_arn", h.KeyARN, "node_env_key_arn", node)
+		}
+		return fmt.Errorf("%w: confidential.sealed_env is sealed to env key %s, and this node opens env sealed to another env key only: seal it to the key GET /v1/confidential names",
+			models.ErrConfidentialUnavailable, h.KeyARN)
 	}
 	return nil
 }
