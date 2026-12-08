@@ -457,7 +457,9 @@ result INFO api "$(tr '\n' '|' < "$sd/api.log")"`)
 // The audit read stops at 20 pages. When the 20th still names a next page,
 // a NOTE says records were left unread, and a check that found too few is
 // NOT-PROVEN, not FAIL: what it needs may be in the rest. One that found
-// enough passes, and a short read that reached the end fails.
+// enough passes, and a short read that reached the end fails. A move with
+// no target worker fails at the cap too: no unread record can be from a
+// worker that is not there.
 func TestM2EKSAuditReadStopsAtItsCap(t *testing.T) {
 	got, out := m2eProof(t, `say() { echo "SAY $*" >> "$sd/results"; }
 next=yes
@@ -471,9 +473,13 @@ reads() { result INFO "reads-$1" "$(wc -l < "$sd/api.log" | tr -d " ")"; : > "$s
 audited conf-short sb-e 25; reads short
 audited conf-enough sb-e 1; reads enough
 audited_on conf-move-release sb-e w2; reads on
+audited_on conf-move-none sb-e ""; reads none
 next=
 audited conf-end sb-e 25; reads end`)
 	for _, w := range []string{
+		"SAY NOTE: conf-move-none: the audit read stopped at 20 pages of 1000 records; later records were not read",
+		"FAIL conf-move-none sb-e has no target worker (the placement named no owner after the move), so no record can be from one; the read's coverage {}",
+		"INFO reads-none 20",
 		"SAY NOTE: conf-short: the audit read stopped at 20 pages of 1000 records; later records were not read",
 		"NOT-PROVEN conf-short sb-e: 20 verified attestations, 20 tokens released after one (want at least 25 of each); the audit read stopped at 20 pages of 1000 records, and the rest were not read",
 		"INFO reads-short 20",
@@ -489,6 +495,9 @@ audited conf-end sb-e 25; reads end`)
 	}
 	if strings.Contains(got, "NOTE: conf-end") || !strings.Contains(got, "NOTE: conf-enough") {
 		t.Errorf("a NOTE for a read that reached the end, or none for one that stopped at the cap:\n%s", got)
+	}
+	if strings.Contains(got, "NOT-PROVEN conf-move-none") {
+		t.Errorf("a move with no target worker was not proven, not failed:\n%s", got)
 	}
 }
 

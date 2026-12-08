@@ -1009,7 +1009,10 @@ audited() {
 # (internal/service/secret_audit_query.go), and a move carries none: once
 # the drained worker is gone its records are coverage.missing, so the
 # earlier ones cannot be counted. The read's coverage goes to evidence.
-# None found, when the read stopped at its cap, is NOT-PROVEN.
+# None found, when the read stopped at its cap, is NOT-PROVEN. No target
+# (the placement named no owner after the move) is a FAIL, cap or not: no
+# record can be the new worker's when there is none, so the unread pages
+# cannot hold what the check needs.
 audited_on() {
   local body att rel cov capped what
   body="$(audit_read "$2")"
@@ -1020,6 +1023,7 @@ audited_on() {
   rel="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "identity.token_issued" and .node_id == $n and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
   what="$att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"
   if [[ "$dry" == 1 ]] || [[ -n "${3:-}" && "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
-  elif [[ -n "${3:-}" && "$capped" == true ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
-  else result FAIL "$1" "$2 on the target ${3:-none}: $what"; fi
+  elif [[ -z "${3:-}" ]]; then result FAIL "$1" "$2 has no target worker (the placement named no owner after the move), so no record can be from one; the read's coverage $(masked <<<"$cov")"
+  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  else result FAIL "$1" "$2 on the target $3: $what"; fi
 }
