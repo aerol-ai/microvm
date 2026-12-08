@@ -154,7 +154,8 @@ A server with no audit records yet skips the loop's requests. Each stored versio
     ```ts
     const page = await sandbox.audit({ kind: "secret_open" });
     if (page.coverage.partial) {
-      console.warn("Some servers did not answer:", page.coverage.missing);
+      console.warn("Not answering now:", page.coverage.missing);
+      console.warn("Left the cluster, see the export:", page.coverage.removed);
     }
     for (const event of page.events) {
       console.log(event.time, event.ref, event.result);
@@ -165,7 +166,8 @@ A server with no audit records yet skips the loop's requests. Each stored versio
     ```python
     page = sandbox.audit({"kind": "secret_open"})
     if page["coverage"]["partial"]:
-        print("Some servers did not answer:", page["coverage"]["missing"])
+        print("Not answering now:", page["coverage"]["missing"])
+        print("Left the cluster, see the export:", page["coverage"].get("removed"))
     for event in page["events"]:
         print(event["time"], event.get("ref"), event["result"])
     ```
@@ -177,7 +179,8 @@ A server with no audit records yet skips the loop's requests. Each stored versio
         log.Fatal(err)
     }
     if page.Coverage.Partial {
-        log.Println("Some servers did not answer:", page.Coverage.Missing)
+        log.Println("Not answering now:", page.Coverage.Missing)
+        log.Println("Left the cluster, see the export:", page.Coverage.Removed)
     }
     for _, event := range page.Events {
         fmt.Println(event.Time, event.Ref, event.Result)
@@ -191,7 +194,8 @@ A server with no audit records yet skips the loop's requests. Each stored versio
         ..Default::default()
     })?;
     if page.coverage.partial {
-        eprintln!("Some servers did not answer: {:?}", page.coverage.missing);
+        eprintln!("Not answering now: {:?}", page.coverage.missing);
+        eprintln!("Left the cluster, see the export: {:?}", page.coverage.removed);
     }
     for event in &page.events {
         println!("{} {:?} {}", event.time, event.r#ref, event.result);
@@ -202,7 +206,8 @@ A server with no audit records yet skips the loop's requests. Each stored versio
     ```java
     AuditPage page = sandbox.audit(new AuditOptions().setKind("secret_open"));
     if (page.coverage.partial) {
-        System.err.println("Some servers did not answer: " + page.coverage.missing);
+        System.err.println("Not answering now: " + page.coverage.missing);
+        System.err.println("Left the cluster, see the export: " + page.coverage.removed);
     }
     for (AuditEvent event : page.events) {
         System.out.println(event.time + " " + event.ref + " " + event.result);
@@ -211,7 +216,7 @@ A server with no audit records yet skips the loop's requests. Each stored versio
   </TabItem>
 </Tabs>
 
-`coverage.partial` is true when some servers in a cluster did not answer. Treat that page as incomplete.
+`coverage.partial` is true when the page may lack records. A node under `coverage.missing` did not answer this time: ask again later. A node under `coverage.removed` left the cluster for good, so asking again does not help: its records are only in the audit export ([When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete)).
 
 ## Next steps
 

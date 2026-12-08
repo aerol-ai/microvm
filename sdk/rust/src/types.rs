@@ -1259,13 +1259,20 @@ pub struct AuditEvent {
     pub dropped: Option<i64>,
 }
 
-/// Which nodes answered an audit read.
+/// Which nodes answered an audit read. `partial` is true when the page may
+/// lack records: `missing` nodes did not answer this time (ask again), and
+/// `removed` nodes left the cluster for good, so their records are only in
+/// the audit export (`hint` says how to search it).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct AuditCoverage {
     #[serde(default, deserialize_with = "null_as_empty")]
     pub answered: Vec<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub missing: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_empty", skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     #[serde(default)]
     pub partial: bool,
 }

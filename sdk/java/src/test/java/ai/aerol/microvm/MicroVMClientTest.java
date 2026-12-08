@@ -1625,7 +1625,8 @@ class MicroVMClientTest {
                         "destination", "evil.example:443",
                         "event_id", "ae-1"
                     )),
-                    "coverage", mapOf("answered", List.of("n1"), "missing", List.of(), "partial", false),
+                    "coverage", mapOf("answered", List.of("n1"), "missing", List.of(), "removed", List.of("n0"),
+                        "hint", "only in the audit export", "partial", true),
                     "next_cursor", "c2"
                 ));
                 return;
@@ -1639,11 +1640,16 @@ class MicroVMClientTest {
             assertEquals("host_not_allowed", page.events.get(0).reason);
             assertEquals("ae-1", page.events.get(0).eventId);
             assertEquals(List.of("n1"), page.coverage.answered);
+            assertEquals(List.of("n0"), page.coverage.removed);
+            assertEquals("only in the audit export", page.coverage.hint);
+            assertTrue(page.coverage.partial);
             assertEquals("c2", page.nextCursor);
 
             AuditPage empty = client.getAudit("sb-1");
             assertTrue(empty.events.isEmpty());
             assertTrue(!empty.coverage.partial);
+            assertTrue(empty.coverage.removed.isEmpty());
+            assertEquals(null, empty.coverage.hint);
         } finally {
             server.stop(0);
         }

@@ -5346,9 +5346,12 @@ def _from_api_audit_page(payload: Dict[str, Any]) -> AuditPage:
         "coverage": {
             "answered": list(coverage.get("answered") or []),
             "missing": list(coverage.get("missing") or []),
+            "removed": list(coverage.get("removed") or []),
             "partial": bool(coverage.get("partial") or False),
         },
     }
+    if coverage.get("hint"):
+        page["coverage"]["hint"] = str(coverage["hint"])
     if payload.get("next_cursor"):
         page["nextCursor"] = str(payload["next_cursor"])
     return page

@@ -1201,6 +1201,9 @@ public class MicroVMClient {
         if (page.coverage == null) {
             page.coverage = new AuditCoverage();
         }
+        if (page.coverage.removed == null) {
+            page.coverage.removed = new ArrayList<>();
+        }
         return page;
     }
 

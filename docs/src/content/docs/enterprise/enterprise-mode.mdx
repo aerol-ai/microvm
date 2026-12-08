@@ -20,7 +20,8 @@ Enterprise mode does not change the API. Your code reads a sandbox's audit recor
     ```ts
     const page = await sandbox.audit({ kind: "secret_open" });
     if (page.coverage.partial) {
-      console.warn("Some servers did not answer:", page.coverage.missing);
+      console.warn("Not answering now:", page.coverage.missing);
+      console.warn("Left the cluster, see the export:", page.coverage.removed);
     }
     for (const event of page.events) {
       console.log(event.time, event.ref, event.result);
@@ -31,7 +32,8 @@ Enterprise mode does not change the API. Your code reads a sandbox's audit recor
     ```python
     page = sandbox.audit({"kind": "secret_open"})
     if page["coverage"]["partial"]:
-        print("Some servers did not answer:", page["coverage"]["missing"])
+        print("Not answering now:", page["coverage"]["missing"])
+        print("Left the cluster, see the export:", page["coverage"].get("removed"))
     for event in page["events"]:
         print(event["time"], event.get("ref"), event["result"])
     ```
@@ -43,7 +45,8 @@ Enterprise mode does not change the API. Your code reads a sandbox's audit recor
         log.Fatal(err)
     }
     if page.Coverage.Partial {
-        log.Println("Some servers did not answer:", page.Coverage.Missing)
+        log.Println("Not answering now:", page.Coverage.Missing)
+        log.Println("Left the cluster, see the export:", page.Coverage.Removed)
     }
     for _, event := range page.Events {
         fmt.Println(event.Time, event.Ref, event.Result)
@@ -57,7 +60,8 @@ Enterprise mode does not change the API. Your code reads a sandbox's audit recor
         ..Default::default()
     })?;
     if page.coverage.partial {
-        eprintln!("Some servers did not answer: {:?}", page.coverage.missing);
+        eprintln!("Not answering now: {:?}", page.coverage.missing);
+        eprintln!("Left the cluster, see the export: {:?}", page.coverage.removed);
     }
     for event in &page.events {
         println!("{} {:?} {}", event.time, event.r#ref, event.result);
@@ -68,7 +72,8 @@ Enterprise mode does not change the API. Your code reads a sandbox's audit recor
     ```java
     AuditPage page = sandbox.audit(new AuditOptions().setKind("secret_open"));
     if (page.coverage.partial) {
-        System.err.println("Some servers did not answer: " + page.coverage.missing);
+        System.err.println("Not answering now: " + page.coverage.missing);
+        System.err.println("Left the cluster, see the export: " + page.coverage.removed);
     }
     for (AuditEvent event : page.events) {
         System.out.println(event.time + " " + event.ref + " " + event.result);
@@ -78,7 +83,9 @@ Enterprise mode does not change the API. Your code reads a sandbox's audit recor
 </Tabs>
 
 - `kind` picks one kind of record, such as `secret_open` or `egress`. Leave it out to get every kind.
-- `coverage.partial` is true when some servers in a cluster did not answer. Treat that page as incomplete.
+- `coverage.partial` is true when the page may lack records. Treat that page as incomplete.
+- `coverage.missing` lists nodes that did not answer this time, because they are down or slow. Ask again later.
+- `coverage.removed` lists nodes that left the cluster for good, such as the old worker of a sandbox that moved. They never answer again. Their records are only in your audit export, which enterprise mode requires, and `coverage.hint` names the command that searches it. See [When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete).
 - A page holds up to `limit` records. Pass the page's next cursor back as `cursor` to read the next one.
 
 [Audit and compliance](/enterprise/audit-evidence/) lists every record kind and field.
@@ -118,6 +125,8 @@ flowchart LR
 - **Whenever you choose**, an auditor runs `aerolvm audit verify`. It checks every head in a time window against the exported records.
 
 The bucket holds fingerprints only, never audit records. It cannot rebuild a lost log. That is why enterprise mode also needs records copied off the server.
+
+The copy matters most for nodes that go away. On Kubernetes, a worker keeps its records on a disk that goes with its pod. Once a worker is decommissioned, the export is the only place its records still live, and an audit page lists that worker under `coverage.removed`.
 
 ## Turn it on
 

@@ -333,6 +333,94 @@ Every SDK reads one sandbox's records, from whichever server ran it:
   </TabItem>
 </Tabs>
 
+### When a page is not complete
+
+In a cluster, a sandbox's records can sit on more than one node. Each node that ran the sandbox keeps the records it wrote on its own disk, so a sandbox that moved has records on its old worker and on its new one. `sandbox.audit()` asks each of these nodes, and the page's `coverage` says how that went:
+
+| Field | What it means |
+|---|---|
+| `answered` | The nodes whose records are on this page. |
+| `missing` | Nodes that hold records for this sandbox but did not answer this time. They may be down or slow. Ask again later. |
+| `removed` | Nodes that held records for this sandbox and left the cluster for good: a [decommission](/kubernetes/operations/#replace-a-machine) or `aerolvm delete node` removed them. They never answer again, so asking again does not help. Their records are only in your audit export (`SB_AUDIT_EXPORT_BACKEND`, or `audit.export` on Kubernetes). Without an export, they are gone. |
+| `hint` | Set when `removed` is not empty. It names the command that searches your audit export for this sandbox. The node that answers cannot know whether a removed node shipped to an export, so the hint says that if it had none, its records were lost with it. Only `SB_AUDIT_EXPORT_BACKEND` set to `s3`, `webhook` or `bus` counts as an export here: `stdout` and `file` keep records on the node. |
+| `partial` | True when `missing` or `removed` is not empty: the page may lack records. |
+
+A sandbox that moved keeps its old worker on this list. Once that worker is removed, every page for the sandbox is partial, with the old worker under `removed`, and asking again does not help. The cluster remembers a removed node for about 90 days: until every certificate it could hold has expired, and then the next node that joins makes it forget. After that, the page lists the old worker under `missing` instead. Either way, its records are only in the export (if you have one), so read them from there:
+
+```bash title="Your machine"
+aerolvm audit search --export s3://my-audit-export --since 30d --sandbox <sandbox-id>
+```
+
+Your code can tell the two cases apart:
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    const page = await sandbox.audit({ kind: "secret_open" });
+    if (page.coverage.missing.length > 0) {
+      console.warn("Ask again later. These nodes did not answer:", page.coverage.missing);
+    }
+    if (page.coverage.removed?.length) {
+      console.warn("These nodes left the cluster:", page.coverage.removed);
+      console.warn(page.coverage.hint);
+    }
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    page = sandbox.audit({"kind": "secret_open"})
+    coverage = page["coverage"]
+    if coverage["missing"]:
+        print("Ask again later. These nodes did not answer:", coverage["missing"])
+    if coverage.get("removed"):
+        print("These nodes left the cluster:", coverage["removed"])
+        print(coverage.get("hint"))
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    page, err := sandbox.Audit(ctx, sdktypes.AuditOptions{Kind: "secret_open"})
+    if err != nil {
+        log.Fatal(err)
+    }
+    if len(page.Coverage.Missing) > 0 {
+        log.Println("Ask again later. These nodes did not answer:", page.Coverage.Missing)
+    }
+    if len(page.Coverage.Removed) > 0 {
+        log.Println("These nodes left the cluster:", page.Coverage.Removed)
+        log.Println(page.Coverage.Hint)
+    }
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    let page = sandbox.audit(AuditOptions {
+        kind: Some("secret_open".to_string()),
+        ..Default::default()
+    })?;
+    if !page.coverage.missing.is_empty() {
+        eprintln!("Ask again later. These nodes did not answer: {:?}", page.coverage.missing);
+    }
+    if !page.coverage.removed.is_empty() {
+        eprintln!("These nodes left the cluster: {:?}", page.coverage.removed);
+        eprintln!("{}", page.coverage.hint.as_deref().unwrap_or_default());
+    }
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    AuditPage page = sandbox.audit(new AuditOptions().setKind("secret_open"));
+    if (!page.coverage.missing.isEmpty()) {
+        System.err.println("Ask again later. These nodes did not answer: " + page.coverage.missing);
+    }
+    if (!page.coverage.removed.isEmpty()) {
+        System.err.println("These nodes left the cluster: " + page.coverage.removed);
+        System.err.println(page.coverage.hint);
+    }
+    ```
+  </TabItem>
+</Tabs>
+
 ## Next steps
 
 - [Security baseline](/enterprise/security-controls/): every control behind this mapping.

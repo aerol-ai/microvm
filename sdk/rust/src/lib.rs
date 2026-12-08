@@ -5769,7 +5769,38 @@ mod tests {
         assert_eq!(page.events[0].event_id.as_deref(), Some("ae-1"));
         assert_eq!(page.coverage.answered, vec!["n1".to_string()]);
         assert!(page.coverage.missing.is_empty());
+        assert!(page.coverage.removed.is_empty());
+        assert_eq!(page.coverage.hint, None);
         assert_eq!(page.next_cursor.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn audit_coverage_keeps_removed_nodes_apart_with_the_hint() {
+        let page: AuditPage = serde_json::from_value(serde_json::json!({
+            "events": [],
+            "coverage": {
+                "answered": ["node-new"],
+                "missing": ["node-down"],
+                "removed": ["node-old"],
+                "hint": "their records for this sandbox are only in the audit export",
+                "partial": true
+            }
+        }))
+        .expect("page should decode");
+        assert_eq!(page.coverage.missing, vec!["node-down".to_string()]);
+        assert_eq!(page.coverage.removed, vec!["node-old".to_string()]);
+        assert_eq!(
+            page.coverage.hint.as_deref(),
+            Some("their records for this sandbox are only in the audit export")
+        );
+        assert!(page.coverage.partial);
+        // A server from before the field, or a null list, reads as none.
+        let old: AuditCoverage =
+            serde_json::from_value(serde_json::json!({"answered": [], "missing": [], "removed": null, "partial": false}))
+                .expect("coverage should decode");
+        assert!(old.removed.is_empty());
+        let wire = serde_json::to_value(&old).expect("coverage should encode");
+        assert!(wire.get("removed").is_none() && wire.get("hint").is_none());
     }
 
     #[test]

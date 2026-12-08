@@ -3,6 +3,7 @@ package daemon
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -81,5 +82,53 @@ func TestChartNotesMatchTheInstallMode(t *testing.T) {
 		!strings.Contains(single, "set image pod/t-0 agent=<image> egress=<image>") ||
 		!strings.Contains(single, "aerolvm k8s verify --namespace ") {
 		t.Errorf("single-mode pod-mode notes:\n%s", single)
+	}
+}
+
+// With confidential sandboxes on and no audit export that leaves the nodes,
+// the notes warn that a worker's audit records go with its pod. A warning,
+// never a failure: each of these installs still renders.
+func TestChartNotesWarnWhenConfidentialWorkersKeepAuditRecordsAlone(t *testing.T) {
+	helm := chartHelm(t)
+	const warning = "Warning: confidential sandboxes are on, and no audit export is set"
+	const key = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+	nitroConfidential := []string{"--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro",
+		"--set", "worker.firecracker.nitroMode=confidential"}
+	cluster := append(slices.Clone(chartClusterFlags), "--set", "cluster.workerPools[0].machine.allocatableMemoryMiB=20000")
+	with := func(base []string, more ...string) []string { return append(slices.Clone(base), more...) }
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		warn  bool
+	}{
+		{name: "cluster, Nitro confidential, no export", flags: with(cluster, nitroConfidential...), warn: true},
+		{name: "cluster, Nitro confidential, an s3 export",
+			flags: with(with(cluster, nitroConfidential...), "--set", "audit.export.backend=s3", "--set", "audit.export.s3.bucket=audit")},
+		{name: "cluster, Nitro confidential, a webhook export",
+			flags: with(with(cluster, nitroConfidential...), "--set", "audit.export.backend=webhook", "--set", "audit.export.webhook.url=https://audit.example")},
+		{name: "cluster, a KMS key in worker.extraEnv, no export",
+			flags: with(cluster, "--set", "cloudIdentity.issuerURL=https://api.example.test", "--set", "worker.extraEnv.SB_CONFIDENTIAL_KMS_KEY_ARN="+key), warn: true},
+		{name: "cluster, an export through worker.extraEnv",
+			flags: with(with(cluster, nitroConfidential...), "--set", "worker.extraEnv.SB_SECRET_AUDIT_EXPORT_URL=https://audit.example")},
+		{name: "cluster, a stdout export keeps records on the node",
+			flags: with(with(cluster, nitroConfidential...), "--set", "worker.extraEnv.SB_AUDIT_EXPORT_BACKEND=stdout"), warn: true},
+		{name: "cluster, Nitro direct", flags: with(cluster, "--set", "worker.firecracker.enabled=true", "--set", "worker.firecracker.backend=nitro")},
+		{name: "cluster, no confidential settings", flags: cluster},
+		{name: "single, Nitro confidential on the emptyDir state volume", flags: nitroConfidential, warn: true},
+		{name: "single, Nitro confidential on a volume that outlives the pod",
+			flags: with(nitroConfidential, "--set", "worker.stateVolume.emptyDir=null", "--set", "worker.stateVolume.persistentVolumeClaim.claimName=state")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := renderChart(helm, tc.flags...); err != nil {
+				t.Fatalf("the install no longer renders: %v", err)
+			}
+			notes := renderNotes(t, helm, tc.flags...)
+			if got := strings.Contains(notes, warning); got != tc.warn {
+				t.Fatalf("warning shown %v, want %v:\n%s", got, tc.warn, notes)
+			}
+			if tc.warn && !strings.Contains(notes, "set\naudit.export.backend to s3 or webhook.") {
+				t.Fatalf("the warning does not say how to keep the records:\n%s", notes)
+			}
+		})
 	}
 }

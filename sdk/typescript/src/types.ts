@@ -992,8 +992,13 @@ export interface AuditEvent {
 
 export interface AuditPage {
   events: AuditEvent[];
-  /** Which nodes answered; `partial` is true when some could not. */
-  coverage: { answered: string[]; missing: string[]; partial: boolean };
+  /**
+   * Which nodes answered. `partial` is true when the page may lack records:
+   * `missing` nodes did not answer this time (ask again), and `removed` nodes
+   * left the cluster for good, so their records are only in the audit export
+   * (`hint` says how to search it).
+   */
+  coverage: { answered: string[]; missing: string[]; removed?: string[]; hint?: string; partial: boolean };
   /** Pass to `audit({ cursor })` for the next page. */
   nextCursor?: string;
 }
