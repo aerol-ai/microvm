@@ -1,7 +1,8 @@
 # Closing the four security gaps (M1–M4)
 
 Status: **draft for review**, 2026-11-19. Code base: `main` at `eb1149db`.
-Where each item stands now: "Status at close (8 Dec 2026)", at the end.
+Where each item stands now: "Status at close (8 Dec 2026)", at the end,
+and its update of 9 Dec.
 
 Where the gaps come from: the capability matrix of 18 November 2026
 (AerolVM `main 5c656e2e` against AWS Nitro Sandboxes and agent-sandbox
@@ -3434,24 +3435,24 @@ finding above. Run with Claude Code or Codex; checkbox as you ship.
   - Files: `pkg/daemon/`, `charts/aerolvm/templates/_workerpod.tpl`, operator rollout
   - Verify: kind proof with a mixed fleet; in-place agent swap onto an old pod
   - Built: `privilegeMode: single | split | auto` in the chart and `SB_PRIVILEGE_MODE` (#1388, #1424); `install.sh --privilege-mode`, Terraform's `privilege_mode` and the Ansible checks (#1421, #1440). A pod made before the setting runs `single` (D5). The mixed fleet ran on EKS, not kind (kind cannot hold the cluster): drill m1d-2 switched three workers from single to split one at a time, and `aerolvm k8s verify` passed at each stage; S2 swapped every agent in place.
-  - Left: "split for new installs" is not true yet. The chart, `install.sh` and Terraform all default to `single`; the chart's `auto` (split for a new install) is opt-in. The owner already chose split for new installs (D22), so no new decision is needed, only the timing: the flip waits on the next release, the first to ship a release-signed helper, and on the one N1 run T7 still needs. Also left: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
+  - Left: "split for new installs" is not true yet. The chart, `install.sh` and Terraform all default to `single`; the chart's `auto` (split for a new install) is opt-in. The owner already chose split for new installs (D22), so no new decision is needed, only the timing: the flip waits only on the next release, the first to ship a release-signed helper. The N1 run it also waited on is done (T7, run m1d-7, 8 Dec). Also left: the chart refuses Firecracker in a split worker pod, so M2 and M3 pools run `single`.
 - [x] **T5 (P1, human: ~1 day / CC: ~1 hour)** — M1 refusals — audit event, `aerolvm_rootd_refusals_total`, alert rule and its test
   - Surfaced by: Code quality — R6 (D9)
   - Files: `internal/supervisor/`, `internal/service/` audit, `setup/prometheus/sandboxd-alerts.yml`, `setup/prometheus/alerts_test.go`
   - Verify: `go test ./setup/prometheus/...`
   - Done: each refusal writes a `rootd_refusal` audit record, counts in `aerolvm_rootd_refusals_total{key,key2}`, and fires `SandboxdRootHelperRefusal`, with its promtool test (#1383); the chart ships the alert and CI runs the promtool tests (#1455). The Verify command passes (8 Dec). No live run raised a refusal on purpose.
-- [ ] **T6 (P1, human: ~1 week / CC: ~1 day)** — M1 builds — rootless BuildKit with its own network and import through the gate
+- [x] **T6 (P1, human: ~1 week / CC: ~1 day)** — M1 builds — rootless BuildKit with its own network and import through the gate
   - Surfaced by: Outside review O4 → R13 (D14)
   - Files: `internal/runtime/containerd/buildkit.go`, `scripts/install.sh`, `Terraform/`, `Ansible/`
   - Verify: build API test on a VM install; build steps get the sandboxes' egress rules
   - Built: build steps on the sandboxes' network, behind the egress floor and the node guard (#1371); rootless BuildKit as a setting, on in split, with the built image imported through the gate (#1397); the installer's rootless BuildKit with its own network, a guard between steps, and Terraform (#1398). Proven in a privileged Linux container (kernel 5.10, the real units and CNI, the reviewer's two-build probe).
-  - Left: the build has not run on a real VM install; #1371 and #1397 both list it as owed. It needs one short owner-approved VM run, not a release. Rootless BuildKit also cannot read images only the node has, so every `FROM` comes from a registry (§3.5 10b names the follow-up).
-- [ ] **T7 (P1, human: ~1 day / CC: ~2 hours plus run time)** — M1 proof — regression contract: fake-helper tests, kind proofs, TCP pool regression test, one EKS drill
+  - Done: the VM run #1371 and #1397 listed as owed. Run t6-build-1-vm (8 Dec, 19:28 UTC, `main` at `7d770b7b2ac4eff3cfe166e331e11be3424988cf`): `integration-tests/k8s/m1/vm-n1.sh` with `M1_VM_BUILD_ONLY=1`, on Ubuntu 24.04, `m7i.xlarge`, in split. It took 5 minutes, and the leak check was clean. All ten build checks passed. Both build units were active. `buildkitd` and `rootlesskit` ran as `aerolvm-build` (uid 994). Neither the build user nor `sandboxd.service`'s main process (the `sandboxd` user, with its own groups) could write to or connect to containerd's socket, while root could; so imports go through the root helper. A `FROM alpine` build with a `RUN` made an image, and a sandbox from it read the file back. Each build step first downloaded a public file, then could not reach 169.254.169.254, the VM's own private address or another sandbox's toolbox port; the VM itself reached each one. A second build scanning the first build's network at the same time read nothing. One limit stays: rootless BuildKit cannot read images only the node has, so every `FROM` comes from a registry (§3.5 10b names the follow-up).
+- [x] **T7 (P1, human: ~1 day / CC: ~2 hours plus run time)** — M1 proof — regression contract: fake-helper tests, kind proofs, TCP pool regression test, one EKS drill
   - Surfaced by: Tests — R8 (D10)
   - Files: `internal/store/store_test.go`, `internal/service/layer4_bootstrap_test.go`, `integration-tests/k8s/`
   - Verify: `make test`; kind proofs; EKS drill S2, OV-E2, F8, F10, N1 (about $10)
   - Built: tests against a fake helper; split on kind in CI (`integration-tests/k8s/split.sh`, #1424); the raw TCP port regression test `TestHostPortForwarderKeepsTheForwardersContract` (#1393; the store's pool is unchanged); the drill kit `integration-tests/k8s/m1/` (#1434). EKS drill m1d-2 (24 Nov) passed S2, OV-E2, F8 and F10. N1's budget is on the p50 gap (§3.7); `integration-tests/k8s/m1/n1-stats.py` passes a phase only when both the p50 gap and the paired median are inside it. Four N1 runs, split against single, "p50 gap / paired median": m1d-2, cold -8.7 / -0.15 ms, warm **+1.3** / +0.80 ms (over). m1d-3, after #1437: cold **+25.3** / **+19.05** ms, mostly the test sandboxes' 0.1 CPU limit; warm -3.2 / -3.15 ms; the kit then kept cold creates off the pool (#1490) and gave them 1 CPU (#1537). m1d-4 (1 Dec), paired median only: cold **+9.5** ms, warm -1.8 ms; #1549 then cut a split cold create's gated calls from 25 to 11. m1d-5 (2 Dec, about 06:21 UTC, `main` at `d75fe6fb32be7d0e837bc386e570e6ad317df81c`, which has #1549), paired median only: cold +2.00 ms (95% range +0.9 to +3.0; budget +3), warm -0.2 ms (budget +1), both inside; its switch, move and verify checks all passed; $1.24, leak check clean. m1d-5's p50 gaps and the kit's own N1 grade are not on record.
-  - Left: one N1 run on current `main`, graded by `n1-stats.py` on both the p50 gap and the paired median (about $2 to $3.50, owner-approved). m1d-5's paired medians suggest it will pass, but its cold range touched +3.0 ms and `main` has moved on since.
+  - Done: the one N1 run T7 still needed, graded by `n1-stats.py` on both numbers. Run m1d-7 (8 Dec, 18:57 to 20:20 UTC, `main` at `801dcff9d669411404a490b7b68d025c728f345f`), the kit `integration-tests/k8s/m1/m1-eks.sh` in two stages: `up setup build install`, then `kernel switch1 n1 down`. "p50 gap / paired median", split against single: cold (n=80 each side, worker create p50 split 73.50 ms, single 83.50 ms) -10.00 / -10.45 ms (95% -10.90 to -9.60), budget +3, both inside; warm (n=150, split 15.50 ms, single 16.40 ms) -0.90 / -1.00 ms (95% -1.20 to -0.70), budget +1, both inside, 0 pool-miss rounds left out. Burst (n=20, not graded): split p50 749 ms, single 2,641 ms. The kernel (6.18 on every worker), verify-single, switch1, s1-recreate, switch1-gvisor-move and verify-mixed1 checks passed too. Leak check clean; $1.31 for 1.37 cluster hours on the kit's meter. One caveat: the split side was the fresh worker switch1 made, while the single workers also held the sandboxes moved there. So the gaps show split is not slower, inside the budget; they do not show split is faster.
 - [x] **T8 (P2, human: ~2 days / CC: ~3 hours)** — M1 quick wins — Q1 WASM uid/seccomp drop, Q2 mount option allowlists, Q3, Q4
   - Surfaced by: §3.4, inventory (WASM workers run as root)
   - Files: `pkg/wasm/worker/supervisor.go`, `pkg/models/mounts.go`, `internal/runtime/containerd/buildkit.go`, `pkg/api/daytona/toolbox.go`, `pkg/api/runloop/files.go`
@@ -3510,6 +3511,25 @@ None.
 None (no finding scored below 5).
 
 ## Status at close (8 Dec 2026)
+
+**Update, 9 Dec 2026.** T6 and T7 are done; both runs ran on 8 Dec. Now
+12 of the 13 tasks are done (T1 to T3, T5 to T13). Only T4 is left: the
+`split` default waits only on the next release, the first with a signed
+helper. The rest of this section is as written on 8 Dec.
+
+- Done: T6, run t6-build-1-vm (8 Dec, 19:28 UTC, `main` at
+  `7d770b7b2ac4eff3cfe166e331e11be3424988cf`). An image build ran on a
+  real VM in split (Ubuntu 24.04, `m7i.xlarge`), and all ten build checks
+  passed: the builder ran as its own user, neither it nor `sandboxd`
+  could reach containerd's socket, the built image ran in a sandbox, and
+  build steps could not reach the metadata address, the VM or another
+  sandbox.
+- Done: T7, run m1d-7 (8 Dec, `main` at
+  `801dcff9d669411404a490b7b68d025c728f345f`). N1 passed on both numbers.
+  "p50 gap / paired median", split against single: cold -10.00 /
+  -10.45 ms (budget +3), warm -0.90 / -1.00 ms (budget +1). The split
+  side was a fresh worker, so this shows split is not slower, not that
+  it is faster. Every other check in the run passed; $1.31.
 
 All of this is on `main` at `0e9c58b0280cf53819ca85f9be26417d8f74b595`.
 None of it is in a release yet: the last release, v0.7.7 (19 Nov), came

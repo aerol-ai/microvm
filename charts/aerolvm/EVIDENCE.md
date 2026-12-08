@@ -270,14 +270,14 @@ What is proven so far, and how:
   not be deleted.
 - **Not yet proven:**
   - Firecracker in a split worker pod. The chart refuses it.
-  - Create speed inside both budgets, on both of the test's numbers, in
-    one run (below). Warm creates were inside on both numbers on
-    26 November. The cold p50 gap has not been recorded inside its budget.
-  - In that run, a gVisor move between two single workers. Its test
-    sandbox came from the warm pool, which moves only by recreate.
+
+  That run could not move a gVisor sandbox between two single workers:
+  its test sandbox came from the warm pool, which moves only by recreate.
+  A later EKS run (8 December) did, and the sandbox kept its memory.
 
   The chart's default stays `single` until the release workflow signs the
-  helper and one more speed run passes on both numbers.
+  helper. The speed run it also waited on passed on both numbers on
+  8 December (below).
 
 #### Create speed in split
 
@@ -320,6 +320,8 @@ instead of 0.1.
 | 1 December | Warm | not kept | -1.8 ms | +1 ms |
 | 2 December | Cold | not kept | +2.00 ms (+0.9 to +3.0) | +3 ms |
 | 2 December | Warm | not kept | -0.2 ms | +1 ms |
+| 8 December | Cold | -10.00 ms | -10.45 ms (-10.90 to -9.60) | +3 ms |
+| 8 December | Warm | -0.90 ms | -1.00 ms (-1.20 to -0.70) | +1 ms |
 
 - **26 November:** warm creates were inside on both numbers, with all 150
   in each mode from the pool. Cold creates looked slower mostly because
@@ -331,8 +333,15 @@ instead of 0.1.
   create made 25 of them. A change since makes 11.
 - **2 December,** after that change: both paired medians were inside
   their budgets; the cold range reached +3.0 ms. The run's p50 gaps were
-  not kept, and the code has changed since, so one more run, graded on
-  both numbers, is still needed.
+  not kept, and the code changed after it.
+- **8 December,** with all the fixes above: both numbers were inside
+  both budgets, so the run passed. Cold p50: split 73.5 ms, single 83.5 ms
+  (80 creates a side). Warm p50: split 15.5 ms, single 16.4 ms (150 a
+  side, none a pool miss). 20 creates at once, with no budget: split p50
+  749 ms, single 2,641 ms. One caveat: the split worker was new, while
+  the single workers also held the sandboxes moved off the switched
+  worker. So this shows split is not slower; it does not show split is
+  faster.
 
 #### Requests the helper and the gate refuse
 
@@ -560,7 +569,7 @@ same as the server's.
 | V8 isolate (`isolate`) | Each sandbox | A V8 isolate in a jailed `workerd` process, one process per tenant | A bug in V8 or `workerd`; the jail is what is left around them | Runs one JavaScript or TypeScript `fetch` handler, not a container image | Any worker; `worker.isolate.enabled` |
 | Pod mode (`install.mode: pod`) | The whole install | Each sandbox is a pod with the RuntimeClass the operator maps (gVisor, Kata, or `isolated-sandbox` on EKS). No AerolVM pod is privileged; the worker has no rights on its machine | A bug in the RuntimeClass's runtime, or in the machine's own container runtime, which starts the pod | Slower creates (about 2 s cold on kind). No snapshots, moves, sandbox links, SSH, attached storage, Firecracker, WASM or V8 isolates. Each sandbox is one pod create on the Kubernetes API server, and one pod delete when it ends (a create from the warm pool writes nothing itself) | Any Kubernetes 1.30 or later cluster with the RuntimeClass; `podMode.runtimeClasses` |
 | `privilegeMode: single` | Each worker | None: the `agent` is privileged | A bug in `sandboxd` has the `agent`'s rights | None | Every worker; the chart's default |
-| `privilegeMode: split` | Each worker | The `agent` has no rights; the root helper checks each request; containerd only through the gate | A bug in the helper, containerd, runc, `runsc` or the jailer; the `agent`'s own reach ([above](#what-split-does-not-cover)) | No Firecracker in the chart yet. Warm creates were 1.3 ms slower at the median in one EKS run ([above](#create-speed-in-split)) | Every worker; `privilegeMode: split` |
+| `privilegeMode: split` | Each worker | The `agent` has no rights; the root helper checks each request; containerd only through the gate | A bug in the helper, containerd, runc, `runsc` or the jailer; the `agent`'s own reach ([above](#what-split-does-not-cover)) | No Firecracker in the chart yet. In the latest EKS run (8 December), creates were inside the speed budget ([above](#create-speed-in-split)) | Every worker; `privilegeMode: split` |
 
 ## 7. Verify the images yourself
 
