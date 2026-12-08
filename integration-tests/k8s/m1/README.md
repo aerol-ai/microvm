@@ -21,6 +21,10 @@ It has two parts:
   worker pod, so Part A does not time them. The chart runs both in split
   now (`worker.wasm.enabled`, `worker.isolate.enabled`); Part A does not
   turn them on yet.
+  After the last `split` install, Part B also checks rootless BuildKit
+  (plan task T6, `vm-build.py`). In `split`, `install.sh` turns rootless
+  BuildKit on. `M1_VM_BUILD_ONLY=1` runs only that: one `split` install,
+  then the build check, with no WASM or V8 timing.
 
 ## What it proves
 
@@ -124,12 +128,39 @@ Part B, first run (m1d-1-vm), budget +1 ms: the paired median differences
 are WASM warm +0.05 ms, WASM busy mix +0.15 ms and V8 warm -0.10 ms, and
 the p50 gaps +0.15, -0.50 and -0.10 ms. All three meet it.
 
+Part B's build check (plan task T6, not run on a VM yet). On the VM,
+`vm-build.py` prints facts, one `VMB` line per check. `vm-n1.sh` grades
+them: `PASS`, `FAIL` (the VM answered, and the answer is wrong) or
+`NOT-PROVEN` (no answer, or a control failed). The lines go to
+`.state/<vm name>/m1.txt`. The VM's own lines and the grades go to
+`.state/<vm name>/evidence/vm-build.txt`. Both have 12-digit numbers
+masked, and so does every console line in `vm-report.txt`.
+
+The steps that must fail (metadata, the node, a sandbox) first download
+the public file in the same `RUN` step. A step with no network at all (no
+route, no DNS, no `wget`) then says so, and the check is `NOT-PROVEN`,
+never `PASS`.
+
+| Check (result line) | What passes |
+|---|---|
+| `build-units` | `aerolvm-build-net.service` and `buildkit.service` are active |
+| `build-user` | every `buildkitd` runs as the `aerolvm-build` user, none as root |
+| `build-containerd-sock` | `aerolvm-build` cannot write or connect to `/run/containerd/containerd.sock` (a connect that fails any other way proves nothing); root can connect (the control) |
+| `build-sandboxd-sock` | the main process of `sandboxd.service` (its `MainPID`) runs as the `sandboxd` user, and with the groups it runs with (read from `/proc`) it cannot write or connect to the socket either. So sandboxd cannot import a build by itself: the root helper does. Other processes of the same binary, such as the egress gateway and the WASM workers, run as their own users and are not this check's. No main process is `NOT-PROVEN` |
+| `build-import` | `POST /v1/images/build` with `FROM alpine` and one `RUN` that writes a file; a sandbox from the built image reads the file back. With `build-sandboxd-sock`, this shows the import went through the root helper |
+| `build-egress-metadata` | a build step that calls 169.254.169.254 fails; the VM itself reaches it (the control) |
+| `build-egress-node` | a build step that calls a listener on the VM's own private address fails; the VM itself reaches it |
+| `build-egress-sandbox` | a build step that calls a sandbox's toolbox port (2280) fails; the VM itself reaches it. Traffic between addresses on the sandboxes' bridge meets its own drop rule (`br_netfilter`), which the two checks above do not reach |
+| `build-egress-public` | a build step downloads a public file (`dl-cdn.alpinelinux.org`) |
+| `build-two-build` | #1398's probe: two builds at once. Build A listens with a secret. Build B scans its /24 for it while A listens, and reads nothing. Each step keeps its time window, and A its address, in its image, so the grade knows the two ran at the same time and that A was in the /24 B scanned |
+
 ## What it costs
 
 | Part | Usual cost | Seen |
 |---|---|---|
 | A, the EKS cluster (about 3 h) | about $2 to $3.50 | $2.11 in m1d-2 by the running meter (2.20 cluster hours at $0.959 an hour); $2.61 with the kit's fixed allowance for ECR, S3 and logs |
 | B, the VM (under 1.5 h) | well under $1 | about $0.07 in m1d-1-vm (0.35 h). That whole first day, with a cluster stopped early, cost $0.77 |
+| B, build only (`M1_VM_BUILD_ONLY=1`, about 15 min) | $0.25 planned and worst (`cost.py --vm-only --vm-ttl-min 60`) | not run yet |
 
 The cost guards:
 
@@ -141,6 +172,12 @@ The cost guards:
   before it makes anything: its worst case (it runs until it powers itself
   off) must stay under `M1_VM_CEILING` ($2), and a machine type with no
   price in `cost.py` is refused unless `M1_PRICE_VM` gives one.
+- **A local preflight.** Before `vm-n1.sh` uploads or launches anything, it
+  tries every local tool the run uses: the commands, the mask (`perl`),
+  `vm-build.py --dry`, the rendered user data (`bash -n`, nothing left to
+  fill) and the grading on sample lines. A dry run does this for real too.
+  One that fails stops the run (exit 2). Each try's output is in
+  `.state/<vm name>/preflight/`.
 - **A teardown on any stop.** A run started with `all` tears itself down
   whatever stops it: a step that fails, the spend limit, Ctrl-C or a kill.
   The teardown runs detached from the terminal (a session of its own), so a
@@ -159,8 +196,9 @@ The cost guards:
   `cluster.sh down <name>`, which works from the run's own Terraform state.
 - **A timer in AWS.** `cluster.sh up --teardown` has AWS end the machines at
   the TTL (`M1_TTL_HOURS`, 5 h) and the cluster soon after, even if this
-  computer is gone. The VM powers itself off after 170 minutes, and
-  `vm-n1.sh` ends it on any exit.
+  computer is gone. The VM powers itself off after 170 minutes (60 with
+  `M1_VM_BUILD_ONLY=1`; `M1_VM_TTL_MIN` sets it), and `vm-n1.sh` ends it on
+  any exit.
 - **A leak check.** `leak-check.sh` lists anything of the run still in AWS
   (cluster, machines, disks, network parts, load balancers, ECR, IAM, the
   timer). It only reads. `down` runs it at the end. It needs AWS CLI
@@ -203,12 +241,27 @@ HELM=<helm 3.8+> ./m1-eks.sh m1d-3 all      # tears down at the end
 M1_VM_HOURS=0 HELM=<helm 3.8+> ./m1-eks.sh m1d-3 all
 ```
 
+Part B's build check alone (plan task T6), about 15 minutes and $0.25. It
+needs only AWS credentials, the artifact bucket, `git`, `python3`, `perl`
+and any bash (3.2 works):
+
+```bash
+cd integration-tests/k8s/m1
+DRY_RUN=1 M1_VM_BUILD_ONLY=1 ./vm-n1.sh t6-build-1-vm   # free: estimate, preflight, every call
+M1_VM_BUILD_ONLY=1 ./vm-n1.sh t6-build-1-vm             # the run (after the owner says yes)
+./leak-check.sh t6-build-1                              # must find nothing left
+```
+
+It exits 0 when every build check passes, 7 when one fails, and 8 when
+none fails but one is not proven.
+
 Read the results:
 
 ```bash
 cat ../.state/m1d-3/m1.txt               # one line per check
 cat ../.state/m1d-3/cost.log             # spend after each step
-cat ../.state/m1d-3-vm/vm-verdict.txt    # Part B
+cat ../.state/m1d-3-vm/vm-verdict.txt    # Part B: N1, then the build check
+cat ../.state/m1d-3-vm/m1.txt            # Part B's build check, one line each
 ```
 
 Each step can also run alone, for example `./m1-eks.sh m1d-3 s2 f8`. The
@@ -301,6 +354,7 @@ One more the third run met, not fixed yet:
 | `n1-bench.sh` | N1 inside the cluster: paired creates, timed from `Server-Timing` |
 | `n1-stats.py` | the N1 verdict: p50, p90, p99, the p50 gap, and the paired median difference with its 95% range |
 | `vm-n1.sh`, `vm-userdata.sh`, `vm-bench.py` | Part B on the VM |
+| `vm-build.py` | Part B's build check on the VM (facts only; `vm-n1.sh` grades them) |
 | `leak-check.sh` | lists what is left in AWS; read only |
 | `cost.py` | the cost table and the running cost check |
 
