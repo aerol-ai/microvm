@@ -118,6 +118,10 @@ func TestClassify(t *testing.T) {
 		// A confidential sandbox refuses what would reach its guest through
 		// the host in the clear: 409 with its code, and the reason kept.
 		{"confidential refused", fmt.Errorf("%w: env is not supported yet", service.ErrConfidentialRefused), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
+		// The real refusal of a KMS node for a create with no AWS role,
+		// past 200 bytes; its text is checked whole in
+		// TestClassifyConfidentialRefusalKeepsTheRolePhrase.
+		{"confidential refused: no AWS role on a KMS node", models.RefuseConfidentialCreate(&models.CreateSandboxRequest{}, true), http.StatusConflict, 0, models.ErrorCodeConfidentialRefused, ErrKindOther},
 		// A confidential create no node can take: 409 with its code and no
 		// Retry-After, as a placement rule; a malformed one is a 400 it
 		// names, not an unclassified one.
@@ -538,4 +542,24 @@ func TestWriteStoreAwareErrorSendsRefusalsWhole(t *testing.T) {
 			t.Errorf("%s: %d %q %q; want %d %q and the whole text", tc.name, rec.Code, body.Code, body.Error, tc.status, tc.code)
 		}
 	}
+}
+
+// A KMS node's refusal of a confidential create with no AWS role ends with
+// models.ConfidentialNeedsAWSRole, past byte 200. `aerolvm k8s verify` and
+// the agent tools' role hint (internal/agenttools) look for that phrase, so
+// the refusal goes out whole: a 200-byte cut would drop it.
+func TestClassifyConfidentialRefusalKeepsTheRolePhrase(t *testing.T) {
+	refusal := models.RefuseConfidentialCreate(&models.CreateSandboxRequest{}, true)
+	if refusal == nil || len(refusal.Error()) <= 200 || !strings.HasSuffix(refusal.Error(), models.ConfidentialNeedsAWSRole) {
+		t.Fatalf("not the long refusal that ends with the role phrase: %v", refusal)
+	}
+	err := fmt.Errorf("create sandbox: %w", refusal)
+	c := Classify(err)
+	if c.Status != http.StatusConflict || c.Code != models.ErrorCodeConfidentialRefused {
+		t.Fatalf("status %d code %q, want 409 %q", c.Status, c.Code, models.ErrorCodeConfidentialRefused)
+	}
+	if c.Message != err.Error() || !strings.HasSuffix(c.Message, models.ConfidentialNeedsAWSRole) {
+		t.Fatalf("message (%d of %d bytes) = %q, want it whole, ending with %q", len(c.Message), len(err.Error()), c.Message, models.ConfidentialNeedsAWSRole)
+	}
+	t.Logf("the refusal is %d bytes; the phrase starts at byte %d", len(refusal.Error()), len(refusal.Error())-len(models.ConfidentialNeedsAWSRole))
 }
