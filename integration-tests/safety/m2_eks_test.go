@@ -111,7 +111,10 @@ func m2eRun(t *testing.T, root string, tools map[string]string, env []string, ar
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bash, append([]string{filepath.Join(root, "integration-tests", "k8s", "m2-eks", "m2-eks.sh")}, args...)...)
-	cmd.Env = append(m2eEnviron(), append([]string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "CALLS=" + calls}, env...)...)
+	// The local preflight's seam (m2ePreflightEnv), before env: a test's own
+	// settings win.
+	cmd.Env = append(m2eEnviron(), append(append([]string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "CALLS=" + calls},
+		m2ePreflightEnv(t, env)...), env...)...)
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	code := 0
@@ -160,7 +163,13 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		// verify probes from a VM of each runtime.
 		"aerolvm k8s verify (kvm), --skip-signatures (dev images), --probe-runtimes gvisor,firecracker",
 		"aerolvm k8s verify (nitro), --skip-signatures (dev images), --probe-runtimes gvisor,firecracker-nitro",
-		"aerolvm k8s verify (conf), --skip-signatures (dev images), --probe-runtimes gvisor,firecracker-nitro",
+		// The confidential pool probes from gVisor only: the host can run no
+		// probe in a sealed sandbox.
+		"aerolvm k8s verify (conf), --skip-signatures (dev images), --probe-runtimes gvisor\n",
+		// The local preflight, for real (the binaries from M2E_PREBUILT).
+		"preflight: local commands: ok", "preflight: cost.py, as the cost check after each step runs it: ok", "preflight: n1-stats.py: ok",
+		"preflight: the aerolvm CLI (verify, conf-proof): ok", "preflight: envbox-seal (conf-proof's sealed env): ok (sealed a test env to a throwaway P-256 key and opened it again)",
+		"preflight: a SigV4 PUT link (conf-proof's presign): ok", "preflight: AWS credentials that outlast the run: ok (dry-run:",
 		"m2/spa-pod.sh --api http://aerolvm-gateway.aerolvm-system:21212 --token aerolvm-system/aerolvm-admin/token",
 		"bash /bench/vm-bench.sh warm 20",
 		// The failover and the drain go through the worker's delete guard
@@ -182,7 +191,7 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 	// pool gone before any Nitro machine; the KMS pieces before the
 	// confidential install; their deletion and every chart off before the
 	// cluster goes; the leak checks after.
-	inOrder(t, out, "TOTAL 361 min", "cluster.sh up m2t-1", "cpuOptions: { nestedVirtualization: enabled }",
+	inOrder(t, out, "preflight: envbox-seal", "TOTAL 361 min", "cluster.sh up m2t-1", "cpuOptions: { nestedVirtualization: enabled }",
 		"upgrade --install aerolvm", "delete nodepools.karpenter.sh m2e-kvm", "no machine of the KVM pool left",
 		"enclaveOptions: { enabled: true }", "upgrade --install aerolvm", "kms.create_key", "values-confidential.yaml",
 		"kms.schedule_key_deletion", "cluster.sh down m2t-1", "m1/leak-check.sh --ids", "m2/leak-check.sh m2t-1")
@@ -611,7 +620,7 @@ func m2eProof(t *testing.T, body string) (string, string) {
 		t.Fatal(err)
 	}
 	q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-	script := "set -euo pipefail\nsd=" + q(sd) + "\ndry=0\nname=m2t\nsha=0\nK8S=" + q(k8sFile(t)) + "\nM1LIB_KIT=m2\n" +
+	script := "set -euo pipefail\nsd=" + q(sd) + "\ndry=0\nname=m2t\nsha=0\nREGION=us-east-1\nK8S=" + q(k8sFile(t)) + "\nM1LIB_KIT=m2\n" +
 		"source " + q(k8sFile(t, "m1", "m1-lib.sh")) + "\nsource " + q(k8sFile(t, "m2-eks", "proof.sh")) + "\n" +
 		"result() { echo \"$1 $2 $3\" >> \"$sd/results\"; }\nsay() { :; }\nsleep() { :; }\n" + body
 	p := filepath.Join(dir, "case.sh")
@@ -1293,10 +1302,14 @@ if [[ "$p" == *"if not os.path.exists(f):"* && "$p" == *"os.sync()"* && "$p" == 
 		t.Errorf("no command: %q", got)
 	} else if err := json.Unmarshal([]byte(m[1]), &argv); err != nil {
 		t.Errorf("the command is not a JSON list: %v: %s", err, m[1])
-	} else if raw, err := models.FirecrackerCommandJSON(argv); err != nil {
-		t.Errorf("a create refuses the program's command: %v", err)
 	} else {
-		t.Logf("the program's command is %d bytes of JSON (at most %d)", len(raw), models.MaxFirecrackerCommandJSONBytes)
+		size := len(m[1])
+		left := models.MaxFirecrackerCommandJSONBytes - size
+		if _, err := models.FirecrackerCommandJSON(argv); err != nil {
+			t.Errorf("a create refuses the program's command (%d bytes of JSON, %d bytes left of %d): %v", size, left, models.MaxFirecrackerCommandJSONBytes, err)
+		} else {
+			t.Logf("the program's command is %d bytes of JSON: %d bytes left of %d", size, left, models.MaxFirecrackerCommandJSONBytes)
+		}
 	}
 }
 
@@ -1313,21 +1326,34 @@ pinned_image() { echo "public.ecr.aws/docker/library/python@sha256:$(printf '%06
 cli() { echo '{"id":"sb-a","confidential":{"profile":"sealed"}}'; }
 presign_put() { echo "https://bkt.s3.amazonaws.com/k?X-Amz-Signature=t"; }
 seal_env() { cat > /dev/null; echo Ym94; }
+publish_issuer() { [[ -z "${ISSUER_FAILS:-}" ]]; }
+wait_until() { shift 2; "$@"; }
+link_works() { [[ -z "${LINK_FAILS:-}" ]] || { echo "PUT refused: HTTP Error 403: Forbidden" > "$sd/evidence/conf-link.txt"; return 1; }; }
 first_worker() { echo w1; }
 pin_to() { echo sb-e; }
 machine_of() { echo m1; }
-switch_machine() { :; }
+switch_machine() { : > "$sd/moved"; }
 owner() { echo w2; }
 canary_put() {
   [[ -n "$4" || -n "${SHM_NONE:-}" ]] || printf '%s\n' "${SHM-shm:1:tmpfs:rw,nosuid,nodev,noexec,relatime,size=65536k,mode=1777:1:1}" > "$sd/conf-shm.txt"
   case "$4" in "") echo "B0 ${MARK0:-B0}" ;; B0) echo "B1 B0" ;; B1) echo "B2 B0" ;; esac
 }
 api() {
-  local a='{"kind":"guest_attestation","reason":"verified","result":"success"}' r='{"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success"}'
+  local n="${AUDIT_NODE-w2}" a r
+  a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
+  r='{"kind":"identity.token_issued","reason":"release=attested profile=sealed","result":"success","node_id":"w1"}'
   case "$1 $2" in
     "POST /v1/sandboxes/sb-a/toolbox/process/execute") echo "$EXEC_CODE"; echo "$EXEC_BODY" ;;
     "GET /v1/confidential") echo 200; echo '{"owner":"o1"}' ;;
-    *"/audit") echo 200; echo "{\"events\":[$a,$a,$a,$r,$r,$r]}" ;;
+    "POST /v1/sandboxes/sb-e/stop") echo "${STOP_CODE:-200}"; echo '{}' ;;
+    "POST /v1/sandboxes/sb-e/start") echo "${START_CODE:-200}"; echo '{}' ;;
+    "GET /v1/sandboxes/sb-e") echo 200; echo "{\"status\":\"${E_STATUS:-stopped}\"}" ;;
+    # Before the move, w1's records: three of each. After it, the drained
+    # worker (w1) is gone, so its records are coverage.missing and only
+    # the target's come back.
+    *"/audit"*) echo 200
+      if [[ ! -e "$sd/moved" ]]; then echo "{\"events\":[$a,$a,$a,$r,$r,$r],\"coverage\":{\"answered\":[\"w1\",\"w2\"],\"missing\":[],\"partial\":false}}"
+      else echo "{\"events\":[{\"kind\":\"guest_attestation\",\"reason\":\"verified\",\"result\":\"success\",\"node_id\":\"$n\"},{\"kind\":\"identity.token_issued\",\"reason\":\"release=attested profile=sealed\",\"result\":\"success\",\"node_id\":\"$n\"}],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true}}"; fi ;;
     *) echo 200; echo '{}' ;;
   esac
 }
@@ -1339,11 +1365,18 @@ api() {
 // disk marker is not its own boot ID (not a fresh disk) fails
 // conf-sealed-env; a sealed guest without its /dev/shm fails
 // conf-devshm, and one that sent none is NOT-PROVEN, even with an older
-// run's answer left in the state folder.
+// run's answer left in the state folder. The stop and the start are judged
+// as f_stop_start judges them (both 2xx, stopped between); after the move
+// only the target's audit records count (the drained worker's are
+// coverage.missing); the issuer is published again first, and a PUT link
+// S3 refuses stops the proof before E is made. The canary file goes on
+// every way out.
 func TestM2EKSConfProof(t *testing.T) {
 	sealed := `EXEC_CODE=403 EXEC_BODY='{"error":"refused: this confidential sandbox'"'"'s profile is sealed; the host cannot run commands in it or read its files"}'`
-	good := []string{"PASS conf-create-cli", "PASS conf-attest-release", "PASS conf-no-exec", "PASS conf-sealed-env", "PASS conf-sealed-env-release",
-		"PASS conf-stop-start ", "PASS conf-stop-start-release", "PASS conf-move-disk", "PASS conf-move-release", "PASS conf-devshm the sealed program in sb-e: one /dev/shm"}
+	good := []string{"PASS conf-issuer", "PASS conf-create-cli", "PASS conf-attest-release", "PASS conf-no-exec", "PASS conf-sealed-env", "PASS conf-sealed-env-release",
+		"PASS conf-stop-start ", "PASS conf-stop-start-release", "PASS conf-move-disk",
+		`PASS conf-move-release sb-e on the target w2: 1 verified attestations, 1 tokens released after one there (want at least 1 of each; the read's coverage {"answered":["w2"],"missing":["w1"],"partial":true})`,
+		"PASS conf-devshm the sealed program in sb-e: one /dev/shm"}
 	for _, tc := range []struct {
 		name, vars string
 		want       []string
@@ -1354,12 +1387,29 @@ func TestM2EKSConfProof(t *testing.T) {
 		{"no /dev/shm in the sealed guest", sealed + " SHM=shm:0:none:none:0:0", []string{"FAIL conf-devshm the sealed program in sb-e: no /dev/shm in /proc/mounts; a write to /dev/shm did not read back; no mqueue mount on /dev/mqueue (shm:0:none:none:0:0)", "PASS conf-sealed-env "}},
 		{"no /dev/shm answer", sealed + " SHM=", []string{"NOT-PROVEN conf-devshm the sealed program in sb-e: the guest gave no answer", "PASS conf-sealed-env "}},
 		{"an older run's answer is not read", sealed + " SHM_NONE=1\nprintf '%s\\n' shm:1:tmpfs:rw,nosuid,nodev,noexec,size=65536k:1:1 > \"$sd/conf-shm.txt\"", []string{"NOT-PROVEN conf-devshm the sealed program in sb-e: the guest gave no answer"}},
+		{"the stop refused", sealed + " STOP_CODE=409", []string{"FAIL conf-stop-start sb-e: the stop answered 409, its status then stopped, the start answered 200 (want 2xx, stopped, 2xx)",
+			"FAIL conf-stop-start-release sb-e: not read, the stop or the start failed", "PASS conf-move-disk"}},
+		{"never stopped", sealed + " E_STATUS=running", []string{"FAIL conf-stop-start sb-e: the stop answered 200, its status then running, the start answered 200"}},
+		{"the start refused", sealed + " START_CODE=500", []string{"FAIL conf-stop-start sb-e: the stop answered 200, its status then stopped, the start answered 500"}},
+		{"no records on the target", sealed + " AUDIT_NODE=w1", []string{"FAIL conf-move-release sb-e on the target w2: 0 verified attestations, 0 tokens released after one there"}},
+		{"the issuer not published again", sealed + " ISSUER_FAILS=1", []string{"FAIL conf-issuer the issuer documents did not publish again"}},
+		{"a PUT link S3 refuses", sealed + " LINK_FAILS=1", []string{"FAIL conf-sealed-env the presigned PUT link takes no PUT as the program sends it: PUT refused: HTTP Error 403: Forbidden"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, out := m2eProof(t, tc.vars+"\n"+m2eConfStub+"conf_proof")
-			for _, w := range tc.want {
+			got, out := m2eProof(t, tc.vars+"\n"+m2eConfStub+"conf_proof\n"+`result INFO canary "$([[ -e "$sd/kms/canary" ]] && echo left || echo gone)"`)
+			for _, w := range append(tc.want, "INFO canary gone") {
 				if !strings.Contains(got, w) {
 					t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+				}
+			}
+			switch tc.name {
+			case "the issuer not published again":
+				if strings.Contains(got, "conf-create-cli") {
+					t.Errorf("sandboxes were made with the issuer not published:\n%s", got)
+				}
+			case "a PUT link S3 refuses":
+				if strings.Contains(got, "PASS conf-sealed-env") || strings.Contains(got, "conf-stop-start") {
+					t.Errorf("E was made with a link S3 refuses:\n%s", got)
 				}
 			}
 		})
@@ -1666,7 +1716,7 @@ func TestM2EKSNitroRecreateRefused(t *testing.T) {
 	for _, tc := range []struct{ name, answer, want string }{
 		{"refused with the reason", `echo 400; cat "$sd/reason.json"`, "PASS nitro-recreate-refused a failover.policy=recreate create refused with 400: failover.policy=recreate is not available"},
 		{"a VM made", `echo 201; echo '{"id":"sb-r"}'`, "FAIL nitro-recreate-refused a failover.policy=recreate VM was made (sb-r, 201)"},
-		{"refused for another reason", `echo 400; echo '{"error":"memory_mb must be at least 256"}'`, "FAIL nitro-recreate-refused want 400 saying a Nitro VM's CPUs are not in any cgroup of this node, got 400: memory_mb must be at least 256"},
+		{"refused for another reason", `echo 400; echo '{"error":"memory_mb must be at least 256"}'`, "FAIL nitro-recreate-refused want 400 saying recreate is not available for runtime \"firecracker-nitro\" on this node, as its runtime supervisor could not stop such a sandbox alone; got 400: memory_mb must be at least 256"},
 		{"another code", `echo 503; echo '{"error":"no capacity"}'`, "FAIL nitro-recreate-refused want 400"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1774,8 +1824,8 @@ func TestM2EKSPresignPutRunsOnKitPython(t *testing.T) {
 		t.Errorf("results %q\n%s", got, out)
 	}
 	args, _ := os.ReadFile(filepath.Join(dir, "args"))
-	if !strings.Contains(string(args), "import boto3") || !strings.Contains(string(args), "bkt\nm2e/canary-1\n") {
-		t.Errorf("presign_put did not run on KIT_PY with the bucket and key:\n%s", args)
+	if !strings.Contains(string(args), "boto3") || !strings.Contains(string(args), `signature_version="s3v4"`) || !strings.Contains(string(args), "bkt\nm2e/canary-1\nus-east-1\n") {
+		t.Errorf("presign_put did not run on KIT_PY, SigV4, with the bucket, the key and the run's region:\n%s", args)
 	}
 }
 
