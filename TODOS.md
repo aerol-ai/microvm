@@ -1115,18 +1115,23 @@ the skip.
   version 22 (`Service.UpkeepServerIdentityKeys`), and a lost server
   seed. All three go through `cloudidentity.KeySet.Rotate`. The issuer
   documents are served with `max-age=300` (`pkg/api/cloud_identity.go`),
-  so a cloud or proxy that cached the JWKS just before the change lacks
-  the new key for up to five minutes. A copy of the documents the
-  operator hosts (S3, a CDN) lacks it until someone copies it again.
-  Tokens the new key signs in that gap fail at the cloud (AWS STS: HTTP
-  400), and a confidential KMS guest cannot boot.
-- **Why it waits:** for a live issuer the gap is five minutes at most.
+  and every node but the one that rotated serves the JWKS from the key
+  set it read last, re-read every 30 s (`identitySignerTTL` in
+  `internal/service/identity.go`). So a cloud or proxy can hold a JWKS
+  without the new key for up to about 330 s (30 s + 300 s) after the
+  change. A copy of the documents the operator hosts (S3, a CDN) lacks
+  it until someone copies it again. Tokens the new key signs in that gap
+  fail at the cloud (AWS STS: HTTP 400), and a confidential KMS guest
+  cannot boot.
+- **Why it waits:** for a live issuer the gap is about six minutes at
+  most.
   The docs (`sandbox-cloud-identity.mdx`, "If you host the issuer
   documents yourself") list every event that changes the key and tell
   self-hosters to copy the JWKS after each one and on a schedule.
 - **Fix sketch:** add the next key to the set as published but not yet
   signing, and let it take over only after a lead time: at least the
-  cache's five minutes, or longer to give scheduled copies time. The
+  re-read plus the cache (about 330 s), or longer to give scheduled
+  copies time. The
   JWKS lists it from the start, so caches and copies have it before any
   token names it. A rotation then makes the pending key active and adds
   the next pending one.
