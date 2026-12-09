@@ -1264,23 +1264,6 @@ the skip.
 
 ---
 
-## `TestClusterTwoNodeReplication` can fail with "not raft leader" (cluster, tests)
-
-- **What:** the test waits until the follower is a voter (`waitForVoter`),
-  then writes at once (`leader.RecordPlacement`). On a slow runner that
-  write can fail with `cluster: not raft leader`. Seen in three local Linux
-  `-race` runs on busy machines in early December.
-- **Why:** a test-only flake that can turn a PR's CI red. Other two-node
-  tests call `waitForLeader(t, follower, 10*time.Second)` after
-  `waitForVoter` (`fsm_coverage_test.go`, `coverage_boost_test.go`).
-- **Fix:** do the same here: `waitForLeader(t, follower, …)` after
-  `waitForVoter`, then write. On the leader it would return at once.
-- **Where to start:** `TestClusterTwoNodeReplication` in
-  `internal/cluster/cluster_test.go`.
-- **Effort:** human S / CC S. **Priority:** P3.
-
----
-
 ## Done
 
 ## Design a pod mode for banks that refuse privileged pods (Kubernetes, P2)
