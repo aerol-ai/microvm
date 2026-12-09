@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,8 +49,11 @@ func TestPlacementFSMRecordMoveAudit(t *testing.T) {
 	if got := applyDenyLogAt(t, f, 3, recordAudit(good)); got != nil {
 		t.Fatalf("record: %v", got)
 	}
-	// A leader that proposes it again (a retried apply) adds nothing.
-	if got := applyDenyLogAt(t, f, 4, recordAudit(good)); got != nil {
+	// A leader that proposes it again (a retried apply, with its own later
+	// clock) adds nothing.
+	again := good
+	again.At = time.Date(2026, 12, 9, 1, 0, 0, 0, time.UTC)
+	if got := applyDenyLogAt(t, f, 4, recordAudit(again)); got != nil {
 		t.Fatalf("again: %v", got)
 	}
 	list := handoffsOf(t, f)
@@ -204,9 +208,11 @@ func TestClusterMoveAuditGate(t *testing.T) {
 	c.fsm.activeFV.Store(0)
 	h := &AuditHandoff{From: "node-old", To: c.nodeID, Handoff: handoffHash(7), Records: 1}
 	before := moveAuditRecordedTotal.Value()
+	proposed := time.Now()
 	c.recordMoveAudit(ctx, p, h)
-	if got, _ := c.fsm.get(id); len(got.AuditHandoffs) != 1 || got.AuditHandoffs[0].Handoff != h.Handoff || moveAuditRecordedTotal.Value() != before+1 {
-		t.Fatalf("handoffs = %+v", got.AuditHandoffs)
+	if got, _ := c.fsm.get(id); len(got.AuditHandoffs) != 1 || got.AuditHandoffs[0].Handoff != h.Handoff || moveAuditRecordedTotal.Value() != before+1 ||
+		got.AuditHandoffs[0].At.Before(proposed.Add(-time.Second)) || !h.At.IsZero() {
+		t.Fatalf("handoffs = %+v: the summary must carry the leader's time, and leave the caller's alone", got.AuditHandoffs)
 	}
 	c.recordMoveAudit(ctx, p, nil) // nothing carried: nothing proposed
 	if peerMayPropose(JoinRoleWorker, c.nodeID, command{Op: opRecordMoveAudit, SandboxID: id, MoveAudit: h}, fakeProposalState{}) {
@@ -219,10 +225,12 @@ func TestClusterMoveAuditGate(t *testing.T) {
 	if c.moveAuditReplicated() {
 		t.Fatal("a server that does not report the version must keep summaries off")
 	}
-	if got, err := c.checkMoveAudit(ctx, Member{NodeID: "node-old"}, p, h); got != nil || err != nil {
-		t.Fatalf("check during the upgrade = %+v, %v; want nothing", got, err)
-	}
+	// During the upgrade the leader does not even ask the source: an ask
+	// that cannot reach it would count a missing summary.
 	unrecorded := moveAuditUnrecordedTotal.Value()
+	if got, err := c.checkMoveAudit(ctx, Member{NodeID: "node-old"}, c.nodeID, p, h); got != nil || err != nil || moveAuditUnrecordedTotal.Value() != unrecorded {
+		t.Fatalf("check during the upgrade = %+v, %v (unrecorded +%d); want nothing, and no ask", got, err, moveAuditUnrecordedTotal.Value()-unrecorded)
+	}
 	h2 := &AuditHandoff{From: "node-old", To: c.nodeID, Handoff: handoffHash(8)}
 	c.recordMoveAudit(ctx, p, h2)
 	if got, _ := c.fsm.get(id); len(got.AuditHandoffs) != 1 || moveAuditUnrecordedTotal.Value() != unrecorded+1 {
@@ -238,4 +246,40 @@ func TestClusterMoveAuditGate(t *testing.T) {
 	if !strings.Contains(describeAuditHandoff(nil), "none") || !strings.Contains(describeAuditHandoff(h), "node-old->") {
 		t.Fatal("summary descriptions")
 	}
+}
+
+// The apply copies the list before it adds to it: the placement a reader
+// holds keeps its own list, and the two never share storage, even when the
+// stored list has room to grow in place.
+func TestPlacementFSMMoveAuditCopiesTheList(t *testing.T) {
+	f := newPlacementFSM()
+	movedTo(t, f)
+	p := f.placements["sb-m"]
+	p.AuditHandoffs = make([]AuditHandoff, 1, 8)
+	p.AuditHandoffs[0] = AuditHandoff{From: "node-a", To: "node-b", Handoff: handoffHash(1)}
+	f.placements["sb-m"] = p
+	before := p.AuditHandoffs
+	if got := applyDenyLogAt(t, f, 3, recordAudit(AuditHandoff{From: "node-a", To: "node-b", Handoff: handoffHash(2)})); got != nil {
+		t.Fatal(got)
+	}
+	after := handoffsOf(t, f)
+	if len(after) != 2 || &after[0] == &before[0] || before[:2][1].Handoff != "" {
+		t.Fatalf("the apply wrote into the list a reader holds: before %+v, after %+v", before[:2], after)
+	}
+}
+
+// What the package comment says a summary costs: about 250 bytes as JSON,
+// with long node ids and every field set.
+func TestAuditHandoffSize(t *testing.T) {
+	node := func(c string) string { return "node-" + strings.Repeat(c, 27) }
+	h := AuditHandoff{From: node("a"), To: node("b"), Handoff: handoffHash(1), Records: 10_000, Complete: true, Index: 1 << 40,
+		At: time.Date(2026, 12, 9, 10, 11, 12, 123456789, time.UTC)}
+	raw, err := json.Marshal(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > 260 {
+		t.Fatalf("a summary is %d bytes, more than the 250 or so the comment says: %s", len(raw), raw)
+	}
+	t.Logf("a summary is %d bytes; %d of them is %d bytes", len(raw), maxPlacementAuditHandoffs, len(raw)*maxPlacementAuditHandoffs)
 }

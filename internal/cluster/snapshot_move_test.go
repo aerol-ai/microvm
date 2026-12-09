@@ -1564,20 +1564,18 @@ func TestMoveLifetime(t *testing.T) {
 type auditMoves struct {
 	fakeSnapshotMoves
 	handed, imported *AuditHandoff
+	// noWord: the source has no word on the release asked about.
+	noWord      bool
+	askedTarget string
 }
 
-func (a *auditMoves) HandedOffAudit(string) (AuditHandoff, bool) {
-	if a.handed == nil {
-		return AuditHandoff{}, false
-	}
-	return *a.handed, true
+func (a *auditMoves) HandedOffAudit(_, target, _ string) (*AuditHandoff, bool) {
+	a.askedTarget = target
+	return a.handed, !a.noWord
 }
 
-func (a *auditMoves) ImportedAudit(string) (AuditHandoff, bool) {
-	if a.imported == nil {
-		return AuditHandoff{}, false
-	}
-	return *a.imported, true
+func (a *auditMoves) ImportedAudit(string, string) (*AuditHandoff, bool) {
+	return a.imported, true
 }
 
 // The leader compares what the source handed off with what the target
@@ -1643,6 +1641,9 @@ func TestSnapshotMoveRecordsItsAuditSummary(t *testing.T) {
 			if got := len(p.AuditHandoffs) == 1 && p.AuditHandoffs[0].Handoff == sum.Handoff && p.AuditHandoffs[0].To == "wkr-b"; got != tc.wantSummary {
 				t.Fatalf("summary %+v, want one: %v", p.AuditHandoffs, tc.wantSummary)
 			}
+			if source.askedTarget != "wkr-b" {
+				t.Fatalf("the leader asked the source about the release to %q", source.askedTarget)
+			}
 			if !tc.wantMoved {
 				if !strings.Contains(res.Failed["sb-vm"], "does not match the source's audit handoff") || moveAuditMismatchTotal.Value() != mismatches+1 {
 					t.Fatalf("pass = %+v", res)
@@ -1679,6 +1680,12 @@ func TestRunSnapshotMoveActionAuditHandoff(t *testing.T) {
 		if out, err := RunMoveAction(ctx, none, MoveAction{Action: action, IDs: []string{"sb"}, Source: "a"}); err != nil || out.AuditHandoff != nil {
 			t.Fatalf("%s with nothing to report = %+v, %v", action, out, err)
 		}
+	}
+	// A source with no word on the release the leader names (no export to
+	// that target, or a later one replaced it) says so, as an error.
+	noWord := &auditMoves{noWord: true}
+	if _, err := RunMoveAction(ctx, noWord, MoveAction{Action: "audit-handoff", IDs: []string{"sb"}, Target: "b"}); err == nil || !strings.Contains(err.Error(), "no word") || noWord.askedTarget != "b" {
+		t.Fatalf("no word on the release = %v (asked about %q)", err, noWord.askedTarget)
 	}
 	none.importErr = errors.New("no room")
 	if out, _ := RunMoveAction(ctx, &auditMoves{fakeSnapshotMoves: fakeSnapshotMoves{importErr: errors.New("no room")}, imported: &sum},

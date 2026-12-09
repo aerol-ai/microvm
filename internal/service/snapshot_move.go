@@ -345,6 +345,10 @@ func (s *Service) ExportMove(ctx context.Context, id, peer string, w io.Writer) 
 		if audit, err = s.handOffAudit(ctx, sb, inc, target); err != nil {
 			return fmt.Errorf("export %s: hand off its audit records: %w", id, err)
 		}
+	} else {
+		// Nothing carried, and the leader's compare must hear so for this
+		// release, not what an earlier export of the sandbox handed off.
+		s.moveAudits.handed(id, moveAuditEntry{peer: target, incarnation: inc})
 	}
 	sw, err := secrets.NewSealWriter(w, s.cipher, cluster.MoveBundleAAD(id, inc, target))
 	if err != nil {

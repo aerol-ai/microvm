@@ -772,7 +772,7 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 	prefer := map[string]struct{}{}
 	preferKnown := false
 	// recorded are the moves the cluster recorded as carrying this
-	// sandbox'"'"'s records (Placement.AuditHandoffs, fsm_move_audit.go).
+	// sandbox's records (Placement.AuditHandoffs, fsm_move_audit.go).
 	var recorded []cluster.AuditHandoff
 	if c := s.Cluster(); c != nil {
 		selfID = c.SelfNodeID()
@@ -970,10 +970,10 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 		}
 	}
 
-	dropped := droppedAuditHandoffs(recorded, coverage.Removed, held, asked)
+	dropped := droppedAuditHandoffs(recorded, coverage.Removed, held, asked, s.auditRetentionCutoff(time.Now()))
 	for _, d := range dropped {
 		// The cluster recorded the move, and the node it went to no
-		// longer holds what it took in: whatever it claims, the source'"'"'s
+		// longer holds what it took in: whatever it claims, the source's
 		// records are not here.
 		carried[d.From] = false
 	}
@@ -1037,8 +1037,9 @@ func mergeAuditHeld(held map[string]bool, from []cluster.AuditCarriedSource) {
 // records no answering node holds, though the node the move went to was
 // asked: it took them in at the move (the leader checked) and has lost or
 // thrown them away since. A move to a node that did not answer is not
-// judged.
-func droppedAuditHandoffs(recorded []cluster.AuditHandoff, removed []string, held, asked map[string]bool) []cluster.AuditHandoff {
+// judged, and neither is one recorded before cutoff: retention has cut its
+// records (and the import that held them) by then, as it should.
+func droppedAuditHandoffs(recorded []cluster.AuditHandoff, removed []string, held, asked map[string]bool, cutoff time.Time) []cluster.AuditHandoff {
 	if len(recorded) == 0 || len(removed) == 0 {
 		return nil
 	}
@@ -1048,11 +1049,25 @@ func droppedAuditHandoffs(recorded []cluster.AuditHandoff, removed []string, hel
 	}
 	var out []cluster.AuditHandoff
 	for _, r := range recorded {
-		if gone[r.From] && asked[r.To] && !held[r.Handoff] {
+		if gone[r.From] && asked[r.To] && !held[r.Handoff] && !(r.At.Before(cutoff) && !r.At.IsZero()) {
 			out = append(out, r)
 		}
 	}
 	return out
+}
+
+// auditRetentionCutoff is the time before which retention may have cut this
+// node's audit records (secret_audit_query.go's retention pass): zero when
+// retention is off.
+func (s *Service) auditRetentionCutoff(now time.Time) time.Time {
+	switch days := s.cfg.SecretAuditRetentionDays; {
+	case days < 0:
+		return time.Time{}
+	case days == 0:
+		return now.AddDate(0, 0, -secretAuditCrashBufferDays)
+	default:
+		return now.AddDate(0, 0, -days)
+	}
 }
 
 // droppedAuditHint says which recorded moves' records are missing.

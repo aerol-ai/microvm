@@ -226,9 +226,9 @@ type MoveActionResult struct {
 	Results map[string]string `json:"results,omitempty"`
 	Count   int               `json:"count,omitempty"`
 	Error   string            `json:"error,omitempty"`
-	// AuditHandoff answers a snapshot move'"'"'s import (what the target took
+	// AuditHandoff answers a snapshot move's import (what the target took
 	// in) and its audit-handoff action (what the source handed off), for
-	// the leader'"'"'s compare (fsm_move_audit.go). A worker from before it
+	// the leader's compare (fsm_move_audit.go). A worker from before it
 	// sends none.
 	AuditHandoff *AuditHandoff `json:"audit_handoff,omitempty"`
 }

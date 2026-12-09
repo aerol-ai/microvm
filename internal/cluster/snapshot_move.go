@@ -481,10 +481,10 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		// No swap follows a failed import: this pass proposes none.
 		return failed(drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
 	}
-	// The source'"'"'s word on what it handed off, against the target'"'"'s on
+	// The source's word on what it handed off, against the target's on
 	// what it took in: a target that took in other records fails the
 	// import like any other (fsm_move_audit.go).
-	carried, err := c.checkMoveAudit(pre, source, p, out.AuditHandoff)
+	carried, err := c.checkMoveAudit(pre, source, tm.NodeID, p, out.AuditHandoff)
 	if err != nil {
 		return failed(drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
 	}
@@ -717,8 +717,8 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 		err = sh.ImportMove(ctx, id, strings.TrimSpace(a.Source), a.Recreate)
 		if err == nil {
 			if r, ok := h.(MoveAuditReporter); ok {
-				if got, ok := r.ImportedAudit(id); ok {
-					return MoveActionResult{AuditHandoff: &got}, nil
+				if got, known := r.ImportedAudit(id, strings.TrimSpace(a.Source)); known && got != nil {
+					return MoveActionResult{AuditHandoff: got}, nil
 				}
 			}
 		}
@@ -731,10 +731,13 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 		if !ok {
 			return MoveActionResult{}, errors.New("this node cannot report its audit handoffs")
 		}
-		if got, ok := r.HandedOffAudit(id); ok {
-			return MoveActionResult{AuditHandoff: &got}, nil
+		got, known := r.HandedOffAudit(id, strings.TrimSpace(a.Target), strings.TrimSpace(a.Incarnations[id]))
+		if !known {
+			// No word on this release: the leader records no summary, and
+			// the move goes on, rather than compare against another export.
+			return MoveActionResult{}, errors.New("this node has no word on that export")
 		}
-		return MoveActionResult{}, nil
+		return MoveActionResult{AuditHandoff: got}, nil
 	case "resume":
 		r, ok := h.(MoveResumer)
 		if !ok {
