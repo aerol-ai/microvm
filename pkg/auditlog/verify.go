@@ -105,6 +105,9 @@ type NodeInput struct {
 	// record links to the one before it, but no head is checked and the
 	// node is not reported silent for having none.
 	NoWitness bool
+	// Pins looks up the handoff each move onto this node names in its
+	// source's witness (import_check.go); nil checks the frames only.
+	Pins PinLookup
 }
 
 // PendingHead is a head newer than the evidence.
@@ -135,6 +138,8 @@ type NodeReport struct {
 	// UnreachedBatches were never on the walk: re-sends and overlapping
 	// re-exports of records already checked, or forks.
 	UnreachedBatches int `json:"export_batches_unreached"`
+	// Imports are the records moves carried onto this node, frame by frame.
+	Imports []ImportReport `json:"imports,omitempty"`
 
 	problems int
 }
@@ -162,6 +167,9 @@ func walkNode(ctx context.Context, in NodeInput, onRecord func(Event)) (NodeRepo
 		if err := v.walkLocal(in.Local); err != nil {
 			return v.rep, err
 		}
+	}
+	if err := v.imports.finish(ctx, v); err != nil {
+		return v.rep, err
 	}
 	v.finish()
 	return v.rep, nil
@@ -197,6 +205,9 @@ type nodeVerifier struct {
 
 	// onRecord, when set (SearchNode), sees each record that linked.
 	onRecord func(Event)
+
+	// imports checks what moves carried onto the node.
+	imports importChecker
 }
 
 func newNodeVerifier(in NodeInput) *nodeVerifier {
@@ -313,6 +324,7 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 	}
 	v.rep.RecordsChecked++
 	v.match(ev.EventHash)
+	v.imports.add(v, ev, where)
 	if v.onRecord != nil {
 		v.onRecord(ev)
 	}
@@ -451,6 +463,7 @@ func (v *nodeVerifier) walkDay(ctx context.Context, day string) error {
 					v.warn("export for node %s has a gap on %s: nothing links record %s (%s) to the batches after it", v.in.NodeID, day, short(v.tip), v.tipTime.UTC().Format(time.RFC3339))
 					v.gapPending = true
 				}
+				v.imports.reset(v, "the export has a gap there")
 				v.chain = ResumeChainVerifier(r.firstPrev, false)
 				next = r
 			}

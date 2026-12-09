@@ -1,0 +1,453 @@
+package auditlog
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// carryOn builds what one move carries: n of the sandbox's records on the
+// source's chain, another tenant's record before each (as a node's chain
+// interleaves tenants), and the source's handoff after them. It returns the
+// records and the handoff, each with its source links.
+func carryOn(source, target string, prev string, n int, at time.Time, tag string) (carried []Event, handoff Event) {
+	for i := range n {
+		noise := Event{Time: at.Add(time.Duration(2*i) * time.Second), EventID: fmt.Sprintf("%s-noise-%d", tag, i), SandboxID: "other-tenant", Result: "success"}
+		LinkEvent(prev, &noise)
+		prev = noise.EventHash
+		ev := Event{Time: at.Add(time.Duration(2*i+1) * time.Second), EventID: fmt.Sprintf("%s-att-%d", tag, i), SandboxID: "sb", IncarnationID: "inc",
+			NodeID: source, Actor: source, Kind: "guest_attestation", Result: "success", Reason: "verified", Ref: fmt.Sprintf("pcr0=%064x", i)}
+		LinkEvent(prev, &ev)
+		prev = ev.EventHash
+		carried = append(carried, ev)
+	}
+	h := Handoff{Target: target, Records: n, Digest: CarryDigest(CarriedHashes(carried))}
+	handoff = Event{Time: at.Add(time.Hour), EventID: tag + "-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: source, Actor: source,
+		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
+	LinkEvent(prev, &handoff)
+	return carried, handoff
+}
+
+// frameFor is the target's import of one handoff: header, handoff, records,
+// not linked yet.
+func frameFor(importer, source string, handoff Event, carried []Event) []Event {
+	hdr := ImportHeader{Source: source, HandoffID: handoff.EventID, Prev: handoff.PrevHash, Hash: handoff.EventHash,
+		Records: len(carried), Hashes: CarriedHashes(carried)}
+	header := Event{Time: handoff.Time.Add(time.Second), EventID: "import-" + handoff.EventID, SandboxID: "sb", IncarnationID: "inc",
+		NodeID: importer, Actor: importer, Kind: KindAuditImport, Result: "success", Reason: ReasonMove, Ref: hdr.Ref()}
+	return append([]Event{header, handoff}, carried...)
+}
+
+// relink copies evs onto a chain after prev, the way a target's writer
+// does: content kept, links new.
+func relink(prev string, evs []Event) []Event {
+	out := make([]Event, len(evs))
+	for i, ev := range evs {
+		LinkEvent(prev, &ev)
+		prev = ev.EventHash
+		out[i] = ev
+	}
+	return out
+}
+
+type fakePins struct {
+	heads map[string]map[string]time.Time
+	err   error
+	asked []string
+}
+
+func (f *fakePins) Pinned(_ context.Context, nodeID, head string, _ time.Time) (time.Time, bool, error) {
+	f.asked = append(f.asked, nodeID)
+	if f.err != nil {
+		return time.Time{}, false, f.err
+	}
+	at, ok := f.heads[nodeID][head]
+	return at, ok, nil
+}
+
+func verifyLocal(t *testing.T, node string, chain []Event, pins PinLookup) NodeReport {
+	t.Helper()
+	rep, err := VerifyNode(context.Background(), NodeInput{NodeID: node, Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
+		MaxLag: time.Hour, Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins})
+	if err != nil {
+		t.Fatalf("VerifyNode: %v", err)
+	}
+	return rep
+}
+
+func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
+	h := Handoff{Target: "node-b", Records: 2, Digest: CarryDigest([]string{strings.Repeat("a", 64), strings.Repeat("b", 64)}), Gaps: 1, Truncated: 3}
+	if got, err := ParseHandoff(h.Ref()); err != nil || got != h {
+		t.Fatalf("handoff round trip = %+v, %v", got, err)
+	}
+	if h.Complete() || !(Handoff{}).Complete() {
+		t.Fatal("Complete must be false with gaps or records left behind, true without")
+	}
+	hdr := ImportHeader{Source: "node-a", HandoffID: "ae-01", Prev: GenesisPrevHash, Hash: strings.Repeat("c", 64), Records: 1, Hashes: []string{strings.Repeat("d", 64)}}
+	got, err := ParseImportHeader(hdr.Ref())
+	if err != nil || got.Source != hdr.Source || got.Hash != hdr.Hash || len(got.Hashes) != 1 {
+		t.Fatalf("header round trip = %+v, %v", got, err)
+	}
+	empty := ImportHeader{Source: "node-a", HandoffID: "ae-01", Prev: strings.Repeat("e", 64), Hash: strings.Repeat("c", 64)}
+	if got, err := ParseImportHeader(empty.Ref()); err != nil || got.Records != 0 || got.Hashes != nil {
+		t.Fatalf("empty header = %+v, %v", got, err)
+	}
+	hex := strings.Repeat("a", 64)
+	for _, bad := range []string{
+		"",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0",
+		"records=1 target=node-b digest=sha256:" + hex + " gaps=0 truncated=0",
+		"target=node b records=1 digest=sha256:" + hex + " gaps=0 truncated=0",
+		"target=node-b records=01 digest=sha256:" + hex + " gaps=0 truncated=0",
+		"target=node-b records=-1 digest=sha256:" + hex + " gaps=0 truncated=0",
+		"target=node-b records=10001 digest=sha256:" + hex + " gaps=0 truncated=0",
+		"target=node-b records=1 digest=md5:" + hex + " gaps=0 truncated=0",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=x truncated=0",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=x",
+	} {
+		if _, err := ParseHandoff(bad); err == nil {
+			t.Errorf("ParseHandoff(%q) passed", bad)
+		}
+	}
+	for _, bad := range []string{
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=0 hashes=" + hex,
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=xyz",
+		"source=node-a handoff=ae 01 prev=0 hash=" + hex + " records=0 hashes=",
+		"source=node-a handoff=ae-01 prev=00 hash=" + hex + " records=0 hashes=",
+		"source=node-a handoff=ae-01 prev=0 hash=abc records=0 hashes=",
+		"source==a handoff=ae-01 prev=0 hash=" + hex + " records=0 hashes=",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=10001 hashes=",
+		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=x hashes=",
+	} {
+		if _, err := ParseImportHeader(bad); err == nil {
+			t.Errorf("ParseImportHeader(%q) passed", bad)
+		}
+	}
+	if kinds := CarriedKinds(); len(kinds) != 7 || kinds[0] != KindAuditHandoff || !IsCarriedKind("guest_attestation") || IsCarriedKind("egress") || IsCarriedKind("api") {
+		t.Fatalf("carried kinds = %v", kinds)
+	}
+}
+
+// A copy changes only its links, so its content hash is the original's;
+// any change to what it says changes the hash.
+func TestContentHashIgnoresLinksOnly(t *testing.T) {
+	carried, _ := carryOn("node-a", "node-b", GenesisPrevHash, 1, t0, "a")
+	copied := relink(strings.Repeat("f", 64), carried)[0]
+	if copied.EventHash == carried[0].EventHash || ContentHash(copied) != ContentHash(carried[0]) {
+		t.Fatal("a relinked copy must keep the content hash and change the chain hash")
+	}
+	copied.Reason = "measure_mismatch"
+	if ContentHash(copied) == ContentHash(carried[0]) {
+		t.Fatal("a changed record kept its content hash")
+	}
+}
+
+// The target's check of a bundle before it imports.
+func TestCheckCarry(t *testing.T) {
+	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 3, t0, "a")
+	h, hashes, err := CheckCarry(handoff, carried)
+	if err != nil || h.Records != 3 || len(hashes) != 3 || h.Target != "node-b" {
+		t.Fatalf("good carry = %+v %v %v", h, hashes, err)
+	}
+	forged := append([]Event(nil), carried...)
+	forged[1].Reason = "made_up"
+	reordered := []Event{carried[1], carried[0], carried[2]}
+	retargeted := handoff
+	retargeted.Ref = strings.Replace(handoff.Ref, "node-b", "node-c", 1)
+	wrongKind := handoff
+	wrongKind.Kind = KindAuditImport
+	unlinked := handoff
+	unlinked.PrevHash = ""
+	badRef := handoff
+	badRef.Ref = "nonsense"
+	LinkEvent(handoff.PrevHash, &badRef)
+	for _, tc := range []struct {
+		name    string
+		handoff Event
+		carried []Event
+		want    string
+	}{
+		{"a changed record", handoff, forged, "digest"},
+		{"reordered records", handoff, reordered, "digest"},
+		{"a record dropped", handoff, carried[:2], "carries 2"},
+		{"a handoff changed after its hash", retargeted, carried, "own event_hash"},
+		{"not a handoff", wrongKind, carried, "record"},
+		{"no source links", unlinked, carried, "own event_hash"},
+		{"a ref that does not parse", badRef, carried, "fields"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := CheckCarry(tc.handoff, tc.carried); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckHandoffAgainstItsHeader(t *testing.T) {
+	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 2, t0, "a")
+	frame := frameFor("node-b", "node-a", handoff, carried)
+	hdr, err := ParseImportHeader(frame[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckHandoff(hdr, handoff, "node-b"); err != nil {
+		t.Fatalf("good handoff: %v", err)
+	}
+	other := handoff
+	other.EventID = "someone-else"
+	short := hdr
+	short.Records, short.Hashes = 1, hdr.Hashes[:1]
+	swapped := hdr
+	swapped.Hashes = []string{hdr.Hashes[1], hdr.Hashes[0]}
+	wrongPrev := hdr
+	wrongPrev.Prev = strings.Repeat("0", 64)
+	badRef := handoff
+	badRef.Ref = "target=node-b"
+	for _, tc := range []struct {
+		name     string
+		hdr      ImportHeader
+		handoff  Event
+		importer string
+		want     string
+	}{
+		{"another record after the header", hdr, carried[0], "node-b", "not the handoff"},
+		{"another handoff", hdr, other, "node-b", "names handoff"},
+		{"wrong source links", wrongPrev, handoff, "node-b", "does not hash"},
+		{"another count", short, handoff, "node-b", "carried 2"},
+		{"another list", swapped, handoff, "node-b", "digest"},
+		{"another importer", hdr, handoff, "node-c", "went to node-b"},
+		{"a ref that does not parse", hdr, badRef, "node-b", "does not hash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := CheckHandoff(tc.hdr, tc.handoff, tc.importer); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	// A parse failure is caught only when the hash still matches.
+	unparsable := handoff
+	unparsable.Ref = "target=node-b"
+	LinkEvent(handoff.PrevHash, &unparsable)
+	hdr2 := hdr
+	hdr2.Hash = unparsable.EventHash
+	if _, err := CheckHandoff(hdr2, unparsable, "node-b"); err == nil || !strings.Contains(err.Error(), "fields") {
+		t.Fatalf("unparsable handoff: %v", err)
+	}
+}
+
+// A move's frame on the target verifies, and is tied to the source's
+// pinned head; every way of changing it fails.
+func TestVerifyImportFrames(t *testing.T) {
+	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 3, t0, "a")
+	pinnedAt := handoff.Time.Add(2 * time.Second)
+	pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: pinnedAt}}}
+	before := chainFrom(GenesisPrevHash, 2, t0, time.Minute, "b")
+	frame := frameFor("node-b", "node-a", handoff, carried)
+	build := func(mutate func([]Event) []Event) []Event {
+		f := append([]Event(nil), frame...)
+		if mutate != nil {
+			f = mutate(f)
+		}
+		chain := append([]Event(nil), before...)
+		chain = append(chain, relink(before[len(before)-1].EventHash, f)...)
+		after := chainFrom(chain[len(chain)-1].EventHash, 1, t0.Add(3*time.Hour), time.Minute, "after")
+		return append(chain, after...)
+	}
+
+	rep := verifyLocal(t, "node-b", build(nil), pins)
+	wantResult(t, rep, ResultPass, "")
+	if len(rep.Imports) != 1 {
+		t.Fatalf("imports = %+v", rep.Imports)
+	}
+	imp := rep.Imports[0]
+	if !imp.OK || !imp.Pinned || imp.Records != 3 || imp.Source != "node-a" || imp.Importer != "node-b" || !imp.PinnedAt.Equal(pinnedAt) || imp.Depth != 0 {
+		t.Fatalf("import = %+v", imp)
+	}
+	if s := ImportSummary(imp); !strings.Contains(s, "3 records of sandbox sb from node-a") || !strings.Contains(s, "witnessed") {
+		t.Fatalf("summary = %q", s)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func([]Event) []Event
+		want   string
+	}{
+		{"a carried record changed", func(f []Event) []Event { f[3].Reason = "made_up"; return f }, "is not the one"},
+		{"two records swapped", func(f []Event) []Event { f[2], f[3] = f[3], f[2]; return f }, "is not the one"},
+		{"the handoff changed", func(f []Event) []Event { f[1].Ref = strings.Replace(f[1].Ref, "gaps=0", "gaps=1", 1); return f }, "does not hash"},
+		{"a record slipped into the frame", func(f []Event) []Event {
+			extra := Event{Time: t0, EventID: "slipped", SandboxID: "sb", Result: "success"}
+			return append(f[:3:3], append([]Event{extra}, f[3:]...)...)
+		}, "is not the one"},
+		{"a header that does not parse", func(f []Event) []Event { f[0].Ref = "source=node-a"; return f }, "import header"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantResult(t, verifyLocal(t, "node-b", build(tc.mutate), pins), ResultFail, tc.want)
+		})
+	}
+
+	t.Run("not pinned", func(t *testing.T) {
+		rep := verifyLocal(t, "node-b", build(nil), &fakePins{})
+		wantResult(t, rep, ResultPass, "")
+		if rep.Imports[0].Pinned || !strings.Contains(strings.Join(rep.Warnings, "\n"), "not proven") {
+			t.Fatalf("an unpinned handoff passed without a warning: %+v %q", rep.Imports, rep.Warnings)
+		}
+	})
+	t.Run("no witness", func(t *testing.T) {
+		rep := verifyLocal(t, "node-b", build(nil), nil)
+		if rep.Imports[0].Pinned || !strings.Contains(strings.Join(rep.Warnings, "\n"), "no handoff against its source's witness") {
+			t.Fatalf("report = %+v %q", rep.Imports, rep.Warnings)
+		}
+	})
+	t.Run("a witness that cannot be read", func(t *testing.T) {
+		_, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
+			Local: bytes.NewReader(ndjson(build(nil))), NoWitness: true, Pins: &fakePins{err: errors.New("s3 down")}})
+		if err == nil || !strings.Contains(err.Error(), "s3 down") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("a record retention cut", func(t *testing.T) {
+		chain := build(nil)
+		chain[len(before)+3] = RedactForRetention(chain[len(before)+3])
+		rep := verifyLocal(t, "node-b", chain, pins)
+		wantResult(t, rep, ResultPass, "")
+		if rep.Imports[0].Expired != 1 || !rep.Imports[0].Pinned {
+			t.Fatalf("import = %+v", rep.Imports[0])
+		}
+		if s := ImportSummary(rep.Imports[0]); !strings.Contains(s, "1 expired") {
+			t.Fatalf("summary = %q", s)
+		}
+	})
+	t.Run("the handoff retention cut", func(t *testing.T) {
+		chain := build(nil)
+		chain[len(before)+1] = RedactForRetention(chain[len(before)+1])
+		rep := verifyLocal(t, "node-b", chain, pins)
+		wantResult(t, rep, ResultPass, "")
+		if rep.Imports[0].Pinned || !rep.Imports[0].At.IsZero() {
+			t.Fatalf("an expired handoff was still tied to the source: %+v", rep.Imports[0])
+		}
+	})
+	t.Run("the evidence ends inside the frame", func(t *testing.T) {
+		chain := build(nil)
+		chain = chain[:len(before)+3]
+		rep := verifyLocal(t, "node-b", chain, pins)
+		wantResult(t, rep, ResultPass, "")
+		if !strings.Contains(strings.Join(rep.Warnings, "\n"), "evidence ends inside it") {
+			t.Fatalf("warnings %q", rep.Warnings)
+		}
+	})
+}
+
+// A sandbox that moved A→B→C: C's chain holds B's frame, and inside it A's
+// frame, unchanged. Both check, and each is tied to its own source's head.
+func TestVerifyNestedImportFrames(t *testing.T) {
+	carriedA, handoffA := carryOn("node-a", "node-b", GenesisPrevHash, 2, t0, "a")
+	// On B: some of its own records, then A's frame, then a boot on B.
+	bOwn := chainFrom(GenesisPrevHash, 1, t0, time.Minute, "b")
+	bChain := append([]Event(nil), bOwn...)
+	bChain = append(bChain, relink(bOwn[0].EventHash, frameFor("node-b", "node-a", handoffA, carriedA))...)
+	boot := Event{Time: t0.Add(2 * time.Hour), EventID: "b-boot", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b", Actor: "node-b",
+		Kind: "guest_attestation", Result: "success", Reason: "verified"}
+	LinkEvent(bChain[len(bChain)-1].EventHash, &boot)
+	bChain = append(bChain, boot)
+	// B hands off every record of the sandbox it holds, in chain order.
+	var carriedB []Event
+	for _, ev := range bChain {
+		if ev.SandboxID == "sb" {
+			carriedB = append(carriedB, ev)
+		}
+	}
+	h := Handoff{Target: "node-c", Records: len(carriedB), Digest: CarryDigest(CarriedHashes(carriedB))}
+	handoffB := Event{Time: t0.Add(3 * time.Hour), EventID: "b-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b", Actor: "node-b",
+		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
+	LinkEvent(boot.EventHash, &handoffB)
+
+	cOwn := chainFrom(GenesisPrevHash, 1, t0, time.Minute, "c")
+	cChain := append([]Event(nil), cOwn...)
+	cChain = append(cChain, relink(cOwn[0].EventHash, frameFor("node-c", "node-b", handoffB, carriedB))...)
+	pins := &fakePins{heads: map[string]map[string]time.Time{
+		"node-a": {handoffA.EventHash: handoffA.Time},
+		"node-b": {handoffB.EventHash: handoffB.Time},
+	}}
+	rep := verifyLocal(t, "node-c", cChain, pins)
+	wantResult(t, rep, ResultPass, "")
+	if len(rep.Imports) != 2 {
+		t.Fatalf("imports = %+v", rep.Imports)
+	}
+	outer, inner := rep.Imports[0], rep.Imports[1]
+	if outer.Source != "node-b" || outer.Depth != 0 || !outer.Pinned || inner.Source != "node-a" || inner.Importer != "node-b" || inner.Depth != 1 || !inner.Pinned {
+		t.Fatalf("imports = %+v", rep.Imports)
+	}
+	if s := ImportSummary(inner); !strings.Contains(s, "an earlier move, via node-b") {
+		t.Fatalf("summary = %q", s)
+	}
+
+	// An inner frame that claims more records than the frame it sits in.
+	bad := append([]Event(nil), cChain...)
+	innerHdrAt := -1
+	for i, ev := range bad {
+		if ev.EventID == "import-a-handoff" {
+			innerHdrAt = i
+		}
+	}
+	hdr, err := ParseImportHeader(bad[innerHdrAt].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr.Records++
+	hdr.Hashes = append(hdr.Hashes, strings.Repeat("a", 64))
+	bad[innerHdrAt].Ref = hdr.Ref()
+	wantResult(t, verifyLocal(t, "node-c", relink(GenesisPrevHash, bad), pins), ResultFail, "")
+}
+
+// A frame cut in two by an export gap is reported as unchecked, not failed.
+func TestVerifyImportFrameAcrossAnExportGap(t *testing.T) {
+	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 4, t0, "a")
+	chain := chainFrom(GenesisPrevHash, 1, t0, time.Minute, "b")
+	chain = append(chain, relink(chain[0].EventHash, frameFor("node-b", "node-a", handoff, carried))...)
+	chain = append(chain, chainFrom(chain[len(chain)-1].EventHash, 2, t0.Add(4*time.Hour), time.Minute, "after")...)
+	ex := newMemExport()
+	day := t0.Format("2006-01-02")
+	// chain[0] is B's own, then the header, the handoff and four records.
+	// The last three records are missing from the export: a gap inside the
+	// frame, and the walk resumes at the record after it.
+	ex.put(day, "b1.jsonl", chain[:4])
+	ex.put(day, "b2.jsonl", chain[7:])
+	rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
+		MaxLag: time.Hour, Export: ex, NoWitness: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Result == ResultFail && strings.Contains(strings.Join(rep.Problems, "\n"), "is not the one") {
+		t.Fatalf("a frame cut by a gap failed record by record: %q", rep.Problems)
+	}
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "the export has a gap there") {
+		t.Fatalf("warnings %q", rep.Warnings)
+	}
+}
+
+func TestImportReportsAreBounded(t *testing.T) {
+	var c importChecker
+	v := newNodeVerifier(NodeInput{NodeID: "node-b", NoWitness: true})
+	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 0, t0, "a")
+	frame := frameFor("node-b", "node-a", handoff, carried)
+	for range maxImportReports + 2 {
+		for _, ev := range frame {
+			c.add(v, ev, "test")
+		}
+	}
+	if len(c.reports) != maxImportReports || c.extra != 2 {
+		t.Fatalf("reports %d extra %d", len(c.reports), c.extra)
+	}
+	if err := c.finish(context.Background(), v); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(v.rep.Warnings, "\n"), "2 more imports") {
+		t.Fatalf("warnings %q", v.rep.Warnings)
+	}
+}
