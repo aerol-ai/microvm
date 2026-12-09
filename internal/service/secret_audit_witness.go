@@ -231,10 +231,13 @@ const moveAuditPinBudget = 2500 * time.Millisecond
 
 // moveAuditPinLockWait bounds the wait for the ship lock, apart from the
 // budget: a burst of moves queues its pins behind each other on a healthy
-// witness (16 moves at 200 ms a ship is 3.2 s for the last), and the wait
-// says nothing about the witness, so it never counts as a failure. A var
-// only so a test can shorten it.
-var moveAuditPinLockWait = 10 * time.Second
+// witness, and the wait says nothing about the witness, so it never counts
+// as a failure. A pin costs about three S3 calls (the read before the ship,
+// the head, its note): 64 moves at 100 ms a call queue about 19 s for the
+// last. 30 s covers that and leaves a gVisor move, whose whole budget is
+// 60 s, room for the ship (2.5 s) and the rest of its export. A var only
+// so a test can shorten it.
+var moveAuditPinLockWait = 30 * time.Second
 
 var (
 	// errMoveAuditPinSkipped: the witness's last ship failed, so a pin

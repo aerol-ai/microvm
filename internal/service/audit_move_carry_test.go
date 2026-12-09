@@ -1647,7 +1647,11 @@ func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 	for _, tc := range []struct {
 		per time.Duration
 		n   int
-	}{{100 * time.Millisecond, 16}, {150 * time.Millisecond, 8}} {
+		min int // pinned at least
+	}{{100 * time.Millisecond, 16, 16}, {150 * time.Millisecond, 8, 8},
+		// Round 3: 64 moves at once. All 64 pin here in about 23 s; the floor
+		// leaves room for a slower disk, whose fsyncs add to each pin.
+		{100 * time.Millisecond, 64, 60}} {
 		t.Run(fmt.Sprintf("%s-a-call/%d-moves", tc.per, tc.n), func(t *testing.T) {
 			ctx := context.Background()
 			svc := &Service{}
@@ -1656,23 +1660,41 @@ func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 			svc.SetWitness(w)
 			svc.witnessBootPending.Store(false)
 			var pinned atomic.Int32
+			var slowest atomic.Int64
 			var wg sync.WaitGroup
+			var unpinned atomic.Int32
 			for i := range tc.n {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
+					start := time.Now()
+					defer func() {
+						for took := int64(time.Since(start)); ; {
+							if old := slowest.Load(); took <= old || slowest.CompareAndSwap(old, took) {
+								return
+							}
+						}
+					}()
 					note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
 					if pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note); pin.pinned && pin.noted {
 						pinned.Add(1)
-					} else {
+					} else if err != nil || !errors.Is(pin.shipErr, errMoveAuditPinBusy) {
 						t.Errorf("pin %d: ship=%v err=%v", i, pin.shipErr, err)
+					} else {
+						unpinned.Add(1)
 					}
 				}(i)
 			}
 			wg.Wait()
-			if pinned.Load() != int32(tc.n) || svc.witnessShipFailing.Load() {
+			if pinned.Load() < int32(tc.min) || svc.witnessShipFailing.Load() {
 				t.Fatalf("%d of %d pinned; witness marked failing %v", pinned.Load(), tc.n, svc.witnessShipFailing.Load())
 			}
+			// The slowest pin stays inside the lock wait plus one budget, so a
+			// gVisor move (60 s in all) keeps room for the rest of its export.
+			if took := time.Duration(slowest.Load()); took > moveAuditPinLockWait+moveAuditPinBudget {
+				t.Fatalf("the slowest pin took %s", took)
+			}
+			t.Logf("%d of %d pinned with their notes (%d not, behind the lock); the slowest took %s", pinned.Load(), tc.n, unpinned.Load(), time.Duration(slowest.Load()).Round(10*time.Millisecond))
 		})
 	}
 }
