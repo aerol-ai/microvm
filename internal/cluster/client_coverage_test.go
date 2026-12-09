@@ -45,9 +45,13 @@ func TestRemoveMemberLocalLastVoterAndForce(t *testing.T) {
 		t.Fatalf("alive without force=%v", err)
 	}
 
+	// The force remove writes to Raft, so it must wait for the two-voter
+	// quorum to work first (writeAfterVoterJoins).
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := leader.removeMemberLocal(ctx, follower.nodeID, true); err != nil {
+	if err := writeAfterVoterJoins(t, follower, func() error {
+		return leader.removeMemberLocal(ctx, follower.nodeID, true)
+	}); err != nil {
 		t.Fatalf("force remove: %v", err)
 	}
 }
