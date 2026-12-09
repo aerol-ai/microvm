@@ -96,8 +96,10 @@ type Driver struct {
 	// disk in (snapshot_export_vm.go).
 	helperImages exportHelperImages
 	// gate lets Stop and a snapshot of a running VM take turns, so a Stop
-	// never saves a VM whose filesystem a snapshot has frozen.
-	gate vmGate
+	// never saves a VM whose filesystem a snapshot has frozen. destroying
+	// lets Destroys of one sandbox take turns (Destroy).
+	gate       vmGate
+	destroying vmGate
 	// aocrPullAuth is the cluster PAT a cold-boot pull of an in-scope AOCR
 	// `cluster/` ref presents, the same credential the container engines
 	// use (docker.AOCRPullAuth), so a snapshot pushed by another node can
@@ -661,9 +663,11 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.checkConfidentialCreate(sandboxID, req); err != nil {
 		return nil, err
 	}
-	nitroHeld := false
+	// vmHeld: the failure unwind could not stop the VM (vm_hold.go), which
+	// keeps its share and, below, its slot and rules.
+	nitroHeld, vmHeld := false, false
 	defer func() {
-		if nitroHeld {
+		if nitroHeld && !vmHeld {
 			d.budget.release(allocID)
 		}
 	}()
@@ -721,9 +725,8 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		// A retry under the ID of a create whose parked VM did not stop, and
 		// whose TAP slot could not move off that ID, would be handed that
 		// slot: refused while the VM is held (nitro_park.go heldSlotOwner).
-		if d.heldSlotOwner(allocID) {
-			return nil, fmt.Errorf("firecracker runtime: sandbox %s: %w; the parked pool keeps trying to end it, and the next sandboxd start frees the slot for good",
-				allocID, errParkedVMStuck)
+		if err := d.heldIDError(allocID); err != nil {
+			return nil, err
 		}
 		// A parked VM of this image and shape skips the boot (nitro_park.go).
 		if state, hit, err := d.claimParked(ctx, req, allocID, toolboxToken); err != nil {
@@ -790,7 +793,14 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		return state, nil
 	}
 
-	// Step 1b: allocate the network slot for the cold-spawn path.
+	// Step 1b: allocate the network slot for the cold-spawn path. A VM an
+	// earlier Destroy or failed create of this ID could not stop still
+	// holds the ID's slot (vm_hold.go), and Allocate would hand it out
+	// again: refused until that VM is gone. (A warm claim above cannot
+	// take it either: its TAP transfer refuses an ID that holds a slot.)
+	if err := d.heldIDError(allocID); err != nil {
+		return nil, err
+	}
 	tapAllocStart := time.Now()
 	slot, err := d.pool.Allocate(ctx, allocID, time.Now())
 	if err != nil && d.parked != nil {
@@ -808,7 +818,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// (runtime.AddressObserver).
 	var egressApplied, addressReported bool
 	defer func() {
-		if !released {
+		if !released && !vmHeld {
 			// Last of the failure cleanups: the VM is down and its TAP gone,
 			// so nothing sends from the address; the create lets go of what
 			// it keyed by it before the slot can go to another sandbox.
@@ -824,8 +834,9 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	defer func() {
 		// Runs after the VMM cleanup and the TAP removal below (defers
 		// unwind in reverse), so a guest that had booted is down before its
-		// rules lift; the slot is still held, so the rules are still its.
-		if !released && egressApplied {
+		// rules lift; the slot is still held, so the rules are still its. A
+		// guest that would not go down keeps them (vmHeld).
+		if !released && !vmHeld && egressApplied {
 			if cErr := d.clearGuestRules(slot.GuestIP, req.NetworkAllowOut, req.NetworkDenyOut); cErr != nil {
 				d.logger.Warn("firecracker: clear egress rules after error failed",
 					"sandbox_id", allocID, "guest_ip", slot.GuestIP, "error", cErr)
@@ -845,7 +856,24 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	vmmStarted := false
 	cleanupVMM := func() {
 		if vmmStarted {
-			_ = handle.Shutdown(context.Background(), 3*time.Second)
+			if err := stopVM(context.Background(), handle, 3*time.Second); err != nil {
+				// The VM may still run on this slot: it keeps its run dir
+				// here, and the unwind steps after this one (its rules,
+				// its slot, its share) give nothing back (vm_hold.go).
+				vmHeld = true
+				h := &heldVM{id: allocID, slot: slot, kill: handle.Kill, cleanup: handle.Cleanup}
+				if egressApplied {
+					h.allow, h.deny = req.NetworkAllowOut, req.NetworkDenyOut
+				}
+				if addressReported {
+					h.releasing = addressReleaser(ctx)
+				}
+				if nitroHeld {
+					h.budgetOwner = allocID
+				}
+				d.holdSandboxVM(h, "firecracker create", err)
+				return
+			}
 		}
 		if cErr := handle.Cleanup(); cErr != nil {
 			d.logger.Warn("firecracker: vmm cleanup after error failed",
@@ -1971,28 +1999,42 @@ func (d *Driver) Stop(ctx context.Context, sandboxID string) error {
 // back to their pools, removes the per-sandbox overlay file, and
 // removes the host-side TAP device. Idempotent: calling Destroy on an
 // already-destroyed sandbox is a no-op (the maps and the pool will all
-// be empty).
+// be empty). Destroys of one sandbox take turns.
 //
 // Cleanup order — inverse of Create:
-//  1. shutdown the VMM (kills the process supervising the guest).
+//  1. shutdown the VMM (kills the process supervising the guest); a
+//     shutdown that fails, a cancelled one included, is followed by a
+//     Kill (stopVM).
 //  2. remove the host-side TAP device.
 //  3. release the pool slot back to SQLite.
 //  4. drop the per-sandbox runDir.
 //  5. unregister from the in-memory maps.
 //
-// Each step's error is logged and we continue — a partial cleanup is
-// better than aborting halfway and leaking resources on a daemon
-// restart. The first error encountered is returned at the end so the
-// caller can surface it; subsequent errors are logged.
+// A VM that step 1 cannot end may still run: Destroy holds it (vm_hold.go)
+// and returns errVMStuck at once, keeping its TAP slot, the rules on its
+// address, its group, its run dir and its share. The next Destroy, and the
+// driver's retrier, try the kill again and finish the job once it is gone.
+//
+// After step 1 each step's error is logged and we continue — a partial
+// cleanup is better than aborting halfway and leaking resources on a
+// daemon restart. The first error encountered is returned at the end so
+// the caller can surface it; subsequent errors are logged.
 func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	if sandbox == nil {
 		return nil
 	}
 	sandboxID := sandbox.ID
+	// One at a time: a duplicate finds no VM in the maps (the first took
+	// it) and, without waiting, would give the slot back while the first
+	// still waits for the VM to go.
+	unlock, err := d.destroying.lock(ctx, sandboxID)
+	if err != nil {
+		return fmt.Errorf("firecracker runtime: destroy %s: %w", sandboxID, err)
+	}
+	defer unlock()
 	// Before Shutdown, so a slow Shutdown can't leave the sampler reading
 	// a dying pid for one extra tick.
 	handle, hasHandle := d.unregister(sandboxID)
-	defer d.budget.release(sandboxID)
 
 	var firstErr error
 	rememberErr := func(err error) {
@@ -2001,7 +2043,6 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		}
 	}
 
-	vmDown := true
 	if hasHandle {
 		// A VM the ownership lease froze is a copy another node may be
 		// running now (the stale copy a failover leaves): killed where it
@@ -2016,58 +2057,28 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 				rememberErr(err)
 			}
 		}
-		if err := handle.Shutdown(ctx, 3*time.Second); err != nil {
-			d.logger.Warn("firecracker destroy: shutdown failed",
-				"sandbox_id", sandboxID, "error", err)
-			rememberErr(err)
-			vmDown = false
+		if err := stopVM(ctx, handle, 3*time.Second); err != nil {
+			return d.holdDestroyedVM(context.WithoutCancel(ctx), sandbox, handle, err)
 		}
+	} else if err := d.retryHeldForDestroy(ctx, sandbox); err != nil {
+		// An earlier Destroy, or the failed create, of this sandbox held
+		// its VM, and the VM may still run.
+		return err
 	}
-	if vmDown {
-		removeVMMGroup(sandboxID)
-	}
+	// The VM is down, or there never was one. The rest runs to its end
+	// even if the caller gives up now, so a cancel never leaves the slot
+	// half given back.
+	ctx = context.WithoutCancel(ctx)
+	defer d.budget.release(sandboxID)
+	removeVMMGroup(sandboxID)
 
-	// Look up the slot AFTER shutdown so the host-side TAP is removed
-	// only after the firecracker process has released it — `ip link
-	// delete` on a TAP still owned by a running VMM fails with EBUSY.
-	// d.pool may be nil in unit tests that exercise Destroy on a
-	// driver constructed without SetPool; treat it as "no slot to
-	// release" rather than panicking.
-	if d.pool != nil {
-		slot, err := d.pool.Get(ctx, sandboxID)
-		if err != nil {
-			d.logger.Warn("firecracker destroy: pool get failed",
-				"sandbox_id", sandboxID, "error", err)
-			rememberErr(err)
-		}
-		if slot != nil {
-			if err := d.clearGuestRules(slot.GuestIP, sandbox.NetworkAllowOut, sandbox.NetworkDenyOut); err != nil {
-				d.logger.Warn("firecracker destroy: clear egress rules failed",
-					"sandbox_id", sandboxID, "guest_ip", slot.GuestIP, "error", err)
-				rememberErr(err)
-			}
-		}
-		if slot != nil && d.tapHost != nil {
-			if err := d.tapHost.Remove(ctx, slot.TapName); err != nil {
-				d.logger.Warn("firecracker destroy: tap remove failed",
-					"sandbox_id", sandboxID, "tap", slot.TapName, "error", err)
-				rememberErr(err)
-			}
-		}
-		// The VM is down (or there never was one): whatever the destroy
-		// keyed by the guest IP (the egress gateway attach) lets go before
-		// the slot can go to another sandbox. A VM whose shutdown failed may
-		// still send, so it keeps its attach; the error makes the caller
-		// keep its row for the retry.
-		if slot != nil && vmDown {
-			sbruntime.NotifyReleasingAddress(ctx, slot.GuestIP)
-		}
-		if err := d.pool.Release(ctx, sandboxID); err != nil {
-			d.logger.Warn("firecracker destroy: pool release failed",
-				"sandbox_id", sandboxID, "error", err)
-			rememberErr(err)
-		}
-	}
+	// The slot AFTER the VM is down, so the host-side TAP is removed only
+	// after the firecracker process has released it, and whatever the
+	// destroy keyed by the guest IP (the egress gateway attach) lets go
+	// before the slot can go to another sandbox (freeSandboxSlot). d.pool
+	// may be nil in unit tests that exercise Destroy on a driver
+	// constructed without SetPool: no slot to release.
+	rememberErr(d.freeSandboxSlot(ctx, sandboxID, sandbox.NetworkAllowOut, sandbox.NetworkDenyOut, addressReleaser(ctx)))
 
 	// Warm-VMM pool release (Phase 4 PR-B). Idempotent on sandboxes
 	// that never went through the pool — Release with no row to

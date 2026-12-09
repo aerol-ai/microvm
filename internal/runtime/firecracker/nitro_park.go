@@ -405,27 +405,82 @@ type nitroParkedTapSweeper interface {
 // uses. The refill retries each one (retryHeld) at most
 // nitroParkedHeldTries times; what is left then waits for the next
 // sandboxd start (AdoptRunningVMs, SweepNitroParked).
+//
+// A sandbox's own VM that a failed cold create or a Destroy could not stop
+// is held the same way (sandbox is set; vm_hold.go holdSandboxVM), on KVM
+// and Nitro alike.
 type heldVM struct {
-	id          string
+	id string
+	// slot is the VM's TAP slot; for a sandbox's VM it may be nil (the
+	// pool did not answer), and freeSandboxSlot reads it again anyway.
 	slot        *TapSlot
 	allow, deny []string
 	// kill ends the VM, cleanup removes its run dir; both nil once it is
 	// down (cleanup is nil, too, for a VM an earlier sandboxd left).
 	kill, cleanup func() error
 	// tapOwner holds the slot: the parked owner, or the sandbox the VM was
-	// claimed for when the slot could not move back. budgetOwner holds its
-	// share, "" when none is held.
+	// claimed for when the slot could not move back; for a sandbox's VM,
+	// the sandbox, which keeps it. budgetOwner holds its share, "" when
+	// none is held.
 	tapOwner, budgetOwner string
+	// sandbox: the VM is a sandbox's own, held by source (the path, for
+	// the logs) with its slot left under the sandbox's ID. releasing tells
+	// the create's or Destroy's address observer the slot is about to go
+	// back (addressReleaser); nil when nothing was told the address.
+	sandbox   bool
+	source    string
+	releasing func(ip string)
 	// tries counts the failed retries; nextTry is the earliest time for
 	// the next. Both change under the set's lock.
 	tries   int
 	nextTry time.Time
 }
 
-// nitroHeldSet is the driver's held VMs, by parked ID.
+// nitroHeldSet is the driver's held VMs, by parked ID, or by sandbox ID for
+// a sandbox's own VM.
 type nitroHeldSet struct {
 	mu sync.Mutex
 	m  map[string]*heldVM
+	// retryMu lets one try at a time change held VMs: the parked pool's
+	// refill, the driver's retrier and a Destroy of a held sandbox all
+	// try (retryHeld, retryHeldForDestroy). retrying: the driver's
+	// retrier runs (startHeldRetrier), under mu.
+	retryMu  sync.Mutex
+	retrying bool
+}
+
+// slotHome is the owner a held VM's TAP slot stays with: the parked owner
+// for a parked VM, the sandbox itself for a sandbox's own VM.
+func (h *heldVM) slotHome() string {
+	if h.sandbox {
+		return h.id
+	}
+	return nitroParkedTapOwner(h.id)
+}
+
+// logPrefix names who held h, for its log lines.
+func (h *heldVM) logPrefix() string {
+	if h.sandbox {
+		return h.source + ": "
+	}
+	return "firecracker nitro parked pool: "
+}
+
+// gauge counts h while it is held: aerolvm_firecracker_stuck_vms for a
+// sandbox's own VM, aerolvm_nitro_pool_stuck for a parked one.
+func (h *heldVM) gauge() *expvar.Int {
+	if h.sandbox {
+		return metricFirecrackerStuckVMs
+	}
+	return metricNitroParkStuck
+}
+
+// guestIP is h's address, for the logs; "" when its slot is not known.
+func (h *heldVM) guestIP() string {
+	if h.slot == nil {
+		return ""
+	}
+	return h.slot.GuestIP
 }
 
 // StartNitroParkedPool starts the parked pool for entries
@@ -813,12 +868,10 @@ func (d *Driver) bootParked(ctx context.Context, id string, t nitroParkTarget) (
 			return
 		}
 		if started {
-			if err := handle.Shutdown(context.Background(), nitroParkedShutdown); err != nil {
-				if kErr := handle.Kill(); kErr != nil {
-					d.holdStuckVM(&heldVM{id: id, slot: slot, kill: handle.Kill, cleanup: handle.Cleanup,
-						tapOwner: owner, budgetOwner: id}, errors.Join(err, kErr))
-					return
-				}
+			if err := stopVM(context.Background(), handle, nitroParkedShutdown); err != nil {
+				d.holdStuckVM(&heldVM{id: id, slot: slot, kill: handle.Kill, cleanup: handle.Cleanup,
+					tapOwner: owner, budgetOwner: id}, err)
+				return
 			}
 			removeVMMGroup(id)
 		}
@@ -942,11 +995,9 @@ func (d *Driver) endParkedVM(vm *parkedVM, budgetOwner, tapOwner string) bool {
 	if e := vm.egress; e != nil {
 		h.allow, h.deny = e.allow, e.deny
 	}
-	if err := vm.handle.Shutdown(ctx, nitroParkedShutdown); err != nil {
-		if kErr := vm.handle.Kill(); kErr != nil {
-			h.kill, h.cleanup = vm.handle.Kill, vm.handle.Cleanup
-			return d.holdStuckVM(h, errors.Join(err, kErr))
-		}
+	if err := stopVM(ctx, vm.handle, nitroParkedShutdown); err != nil {
+		h.kill, h.cleanup = vm.handle.Kill, vm.handle.Cleanup
+		return d.holdStuckVM(h, err)
 	}
 	removeVMMGroup(vm.id)
 	if err := d.tapHost.Remove(ctx, vm.slot.TapName); err != nil {
@@ -1028,16 +1079,17 @@ func (d *Driver) hold(h *heldVM) bool {
 	if _, again := d.held.m[h.id]; again {
 		return free
 	}
-	metricNitroParkStuck.Add(1)
+	h.gauge().Add(1)
 	d.held.m[h.id] = h
 	return free
 }
 
 // moveHeldSlot gives a held VM's TAP slot back to its parked owner when a
 // claim had moved it to a sandbox: the sandbox's ID is then free again, and
-// the next start's sweep finds the slot by prefix.
+// the next start's sweep finds the slot by prefix. A sandbox's own VM
+// keeps its slot where it is, under the sandbox (slotHome).
 func (d *Driver) moveHeldSlot(h *heldVM) bool {
-	parked := nitroParkedTapOwner(h.id)
+	parked := h.slotHome()
 	d.held.mu.Lock()
 	owner := h.tapOwner
 	d.held.mu.Unlock()
@@ -1061,16 +1113,26 @@ func (d *Driver) moveHeldSlot(h *heldVM) bool {
 // heldSlotOwner reports whether a held VM's TAP slot is still id's: a
 // create of that ID (a retry under the same ID) would be handed the slot
 // a VM that may still run uses, and, were its boot to fail, its unwind
-// would lift that VM's block. Driver.Create refuses such a create.
-func (d *Driver) heldSlotOwner(id string) bool {
+// would lift that VM's block. Driver.Create refuses such a create
+// (heldIDError).
+func (d *Driver) heldSlotOwner(id string) bool { return d.heldIDError(id) != nil }
+
+// heldIDError is the refusal of a create or start under id while a held
+// VM's TAP slot is still id's (heldSlotOwner), or nil.
+func (d *Driver) heldIDError(id string) error {
 	d.held.mu.Lock()
 	defer d.held.mu.Unlock()
 	for _, h := range d.held.m {
-		if h.tapOwner == id {
-			return true
+		switch {
+		case h.tapOwner != id:
+		case h.sandbox:
+			return fmt.Errorf("firecracker runtime: sandbox %s: %w", id, errVMStuck)
+		default:
+			return fmt.Errorf("firecracker runtime: sandbox %s: %w; the parked pool keeps trying to end it, and the next sandboxd start frees the slot for good",
+				id, errParkedVMStuck)
 		}
 	}
-	return false
+	return nil
 }
 
 // retryHeld tries again, on every refill, to give back what held VMs kept:
@@ -1080,8 +1142,11 @@ func (d *Driver) heldSlotOwner(id string) bool {
 // nitroParkedHeldTries tries, spaced by a backoff that doubles per failure
 // (nitroParkedHeldBackoff up to nitroParkedHeldMaxBackoff): a refill
 // before a VM's next try skips it. After the last try it is logged once
-// and left for the next sandboxd start. now is the pool's clock.
+// and left for the next sandboxd start. now is the pool's clock. The
+// driver's retrier runs it too (startHeldRetrier), for a sandbox's own VM.
 func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
+	d.held.retryMu.Lock()
+	defer d.held.retryMu.Unlock()
 	d.held.mu.Lock()
 	held := make([]*heldVM, 0, len(d.held.m))
 	for _, h := range d.held.m {
@@ -1092,11 +1157,7 @@ func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
 	d.held.mu.Unlock()
 	for _, h := range held {
 		if d.retryHeldVM(ctx, h) {
-			d.held.mu.Lock()
-			delete(d.held.m, h.id)
-			d.held.mu.Unlock()
-			metricNitroParkStuck.Add(-1)
-			d.logger.Info("firecracker nitro parked pool: a held VM is gone and its TAP slot is back in the pool", "vm", h.id)
+			d.forgetHeld(h)
 			continue
 		}
 		d.held.mu.Lock()
@@ -1105,13 +1166,27 @@ func (d *Driver) retryHeld(ctx context.Context, now time.Time) {
 		h.nextTry = now.Add(min(nitroParkedHeldBackoff<<min(tries-1, 10), nitroParkedHeldMaxBackoff))
 		d.held.mu.Unlock()
 		if tries == nitroParkedHeldTries {
-			d.logger.Error("firecracker nitro parked pool: giving up on a held VM; its TAP slot stays out of the pool (and its address blocked) until sandboxd restarts",
-				"vm", h.id, "guest_ip", h.slot.GuestIP, "tries", tries, "still_running", h.kill != nil)
+			until := "its TAP slot stays out of the pool (and its address blocked) until sandboxd restarts"
+			if h.sandbox {
+				until = "its TAP slot and the rules on its address stay until a destroy of its sandbox ends it"
+			}
+			d.logger.Error(h.logPrefix()+"giving up on a held VM; "+until,
+				"vm", h.id, "guest_ip", h.guestIP(), "tries", tries, "still_running", h.kill != nil)
 		}
 	}
 }
 
+// forgetHeld drops h, which is gone and gave everything back.
+func (d *Driver) forgetHeld(h *heldVM) {
+	d.held.mu.Lock()
+	delete(d.held.m, h.id)
+	d.held.mu.Unlock()
+	h.gauge().Add(-1)
+	d.logger.Info(h.logPrefix()+"a held VM is gone and its TAP slot is back in the pool", "vm", h.id)
+}
+
 // retryHeldVM is one try for h; it reports whether h is fully given back.
+// The caller holds the set's retryMu.
 func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 	if h.kill != nil {
 		if err := h.kill(); err != nil {
@@ -1119,12 +1194,16 @@ func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 		}
 		h.kill = nil
 		removeVMMGroup(h.id)
-		if err := d.tapHost.Remove(ctx, h.slot.TapName); err != nil {
-			d.logger.Warn("firecracker nitro parked pool: a held VM's TAP device not removed", "vm", h.id, "tap", h.slot.TapName, "error", err)
+		// A sandbox's TAP device goes with its slot, as in Destroy
+		// (freeSandboxSlot, below).
+		if !h.sandbox {
+			if err := d.tapHost.Remove(ctx, h.slot.TapName); err != nil {
+				d.logger.Warn("firecracker nitro parked pool: a held VM's TAP device not removed", "vm", h.id, "tap", h.slot.TapName, "error", err)
+			}
 		}
 		if h.cleanup != nil {
 			if err := h.cleanup(); err != nil {
-				d.logger.Warn("firecracker nitro parked pool: a held VM's run dir not removed", "vm", h.id, "error", err)
+				d.logger.Warn(h.logPrefix()+"a held VM's run dir not removed", "vm", h.id, "error", err)
 			}
 			h.cleanup = nil
 		}
@@ -1132,6 +1211,11 @@ func (d *Driver) retryHeldVM(ctx context.Context, h *heldVM) bool {
 			d.budget.release(h.budgetOwner)
 			h.budgetOwner = ""
 		}
+	}
+	if h.sandbox {
+		// The VM is down: its slot goes back the way Destroy gives it
+		// back, under the sandbox's ID, its rules and its address first.
+		return d.freeSandboxSlot(ctx, h.id, h.allow, h.deny, h.releasing) == nil
 	}
 	if !d.moveHeldSlot(h) {
 		return false
