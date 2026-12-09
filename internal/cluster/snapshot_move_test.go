@@ -1686,3 +1686,36 @@ func TestRunSnapshotMoveActionAuditHandoff(t *testing.T) {
 		t.Fatalf("a failed import answered a summary: %+v", out)
 	}
 }
+
+// A source that cannot say what it handed off (a worker without the
+// reporter) leaves nothing source-backed to record: the move goes on, as
+// without summaries, and the missing summary is counted.
+func TestSnapshotMoveWhoseSourceCannotSayRecordsNothing(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newTestClusterWithCfg(t, "ldr-maud2", true, nil, func(cfg *config.Config) { cfg.NodeRole = config.NodeRoleMixed })
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	imported := AuditHandoff{From: c.nodeID, To: "wkr-b", Handoff: handoffHash(6), Records: 1}
+	c.AttachMoveHandler(&fakeSnapshotMoves{})
+	c.moves.mu.Lock()
+	c.moves.peers = map[string]MoveHandler{"wkr-b": &auditMoves{imported: &imported}}
+	c.moves.mu.Unlock()
+	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true,
+		SupportedRuntimes: []string{models.RuntimeFirecracker}}
+	self, _ := c.gossip.lookupMember(c.nodeID)
+	self.Role = config.NodeRoleMixed
+	seedGossipView(t, c, []Member{self, {NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}})
+	placeFirecracker(t, c, "sb-vm", c.nodeID, models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128})
+	applyDrain(t, c, c.nodeID)
+	unrecorded := moveAuditUnrecordedTotal.Value()
+	if _, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	owner, _ := c.OwnerOf("sb-vm")
+	p, _ := c.fsm.get("sb-vm")
+	if owner.NodeID != "wkr-b" || len(p.AuditHandoffs) != 0 || moveAuditUnrecordedTotal.Value() != unrecorded+1 {
+		t.Fatalf("owner %s, handoffs %+v, unrecorded +%d", owner.NodeID, p.AuditHandoffs, moveAuditUnrecordedTotal.Value()-unrecorded)
+	}
+}
