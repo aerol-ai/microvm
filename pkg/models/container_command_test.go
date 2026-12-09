@@ -93,3 +93,48 @@ func TestValidateFirecrackerCommand(t *testing.T) {
 		})
 	}
 }
+
+// TestRefuseNitroDirectCommand: a firecracker-nitro create without the
+// confidential field runs only in direct mode, whose guest starts no
+// command, so a command on it is a 400 with a code that names both fixes.
+// Every other create is left to its own rules.
+func TestRefuseNitroDirectCommand(t *testing.T) {
+	cmd := []string{"python", "app.py"}
+	for _, tt := range []struct {
+		name    string
+		req     *CreateSandboxRequest
+		refused bool
+	}{
+		{name: "plain Nitro with a command", req: &CreateSandboxRequest{Runtime: RuntimeFirecrackerNitro, ContainerCommand: cmd}, refused: true},
+		{name: "plain Nitro, the runtime with spaces", req: &CreateSandboxRequest{Runtime: " firecracker-nitro ", ContainerCommand: cmd}, refused: true},
+		{name: "plain Nitro, no command", req: &CreateSandboxRequest{Runtime: RuntimeFirecrackerNitro}},
+		{name: "plain Nitro, an empty command", req: &CreateSandboxRequest{Runtime: RuntimeFirecrackerNitro, ContainerCommand: []string{}}},
+		{name: "confidential Nitro runs it", req: &CreateSandboxRequest{Runtime: RuntimeFirecrackerNitro, ContainerCommand: cmd, Confidential: &ConfidentialRequest{}}},
+		{name: "confidential, runtime not settled yet", req: &CreateSandboxRequest{ContainerCommand: cmd, Confidential: &ConfidentialRequest{Profile: "sealed"}}},
+		{name: "KVM Firecracker runs it", req: &CreateSandboxRequest{Runtime: RuntimeFirecracker, ContainerCommand: cmd}},
+		{name: "Docker runs it", req: &CreateSandboxRequest{Runtime: RuntimeDocker, ContainerCommand: cmd}},
+		{name: "the node's default is never Nitro", req: &CreateSandboxRequest{ContainerCommand: cmd}},
+		{name: "no request", req: nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := RefuseNitroDirectCommand(tt.req)
+			if !tt.refused {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrContainerCommandUnsupported) {
+				t.Fatalf("err = %v, want ErrContainerCommandUnsupported", err)
+			}
+			for _, want := range []string{ErrorCodeContainerCommandUnsupported + ": ", "Use a confidential create", `"firecracker" (KVM)`} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("message %q does not name %q", err, want)
+				}
+			}
+			if errors.Is(err, ErrInvalidConfidential) || errors.Is(err, ErrPlacementUnsatisfiable) {
+				t.Fatalf("the command refusal reads as another one: %v", err)
+			}
+		})
+	}
+}

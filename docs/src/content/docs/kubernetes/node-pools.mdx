@@ -122,7 +122,7 @@ Use one machine type per pool: a VM's saved memory moves only between machines w
 
 ### VMs on Nitro, and gVisor next to them
 
-The same layout on Nitro machines. To make every VM confidential, add `worker.firecracker.nitroMode: confidential` and remove `nitroParkedPool`: a confidential pool cannot use it.
+The same layout on Nitro machines. To make every VM confidential, add `worker.firecracker.nitroMode: confidential` and remove `nitroParkedPool`: a confidential pool cannot use it. Creates for a confidential pool must then set [`confidential`](/confidential-sandboxes/#ask-for-a-confidential-node): a confidential pool takes no `firecracker-nitro` create without it, and a create without it, kubectl Sandboxes included, needs a pool in direct mode.
 
 ```yaml title="values.yaml (part)"
 mode: cluster

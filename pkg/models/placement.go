@@ -28,7 +28,9 @@ const (
 )
 
 // ErrorCodePlacementUnsatisfiable is the API code of a create whose placement
-// rule no node satisfies (HTTP 409).
+// rule no node satisfies (HTTP 409), and of a firecracker-nitro create
+// without the confidential field that no node in direct mode can take
+// (NitroDirectUnavailableError).
 const ErrorCodePlacementUnsatisfiable = "placement_unsatisfiable"
 
 var (
