@@ -201,8 +201,9 @@ type WorkerPoolSpec struct {
 	// by default) for this pool only; the agent's memory is unchanged. The
 	// runtime container, which holds the sandboxes, gets that much less of
 	// the machine (sizeWorker). For Firecracker KVM pools, whose agent
-	// can run short of CPU at 500m (docs: kubernetes/node-pools). Empty:
-	// the chart's value.
+	// can run short of CPU at 500m (docs: kubernetes/node-pools). At least
+	// 100m. Ignored in pod mode, which has no sandbox share to give up.
+	// Empty: the chart's value.
 	// +optional
 	AgentCPU *resource.Quantity `json:"agentCPU,omitempty"`
 	// MinWorkers is the floor, spread across the zones.

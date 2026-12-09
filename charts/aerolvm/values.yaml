@@ -752,6 +752,7 @@ cluster:
   #     # both its request and its limit, in place of the CPU in
   #     # worker.agent.resources. The sandboxes get that much less of each
   #     # machine. For Firecracker KVM pools (docs: kubernetes/node-pools).
+  #     # At least "100m"; quote a decimal ("1.5"). Ignored in pod mode.
   #     #   agentCPU: "1"
   #     minWorkers: 3
   #     maxWorkers: 300
