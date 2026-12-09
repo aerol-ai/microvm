@@ -3,9 +3,12 @@ package worker
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,16 +19,24 @@ import (
 // millisecond on an idle machine; the cap is for a loaded CI runner.
 const serveWait = 5 * time.Second
 
-// dialServing dials the Unix socket at path until a server accepts on it,
-// for up to serveWait. A server started in a goroutine creates the socket
-// file at bind, a moment before it listens, and on a loaded machine the
-// goroutine may not have run at all when the test goes on. So neither a
-// fixed sleep nor the file's presence says it serves: only a dial that
-// connects does.
-func dialServing(t *testing.T, path string) net.Conn {
+// dialServing dials the Unix socket at path until a connect succeeds, for
+// up to serveWait, and fails the test as soon as errCh says the server
+// ended (with what it returned) instead of waiting out serveWait. A
+// server started in a goroutine creates the socket file at bind() and
+// takes connections once it calls listen(): from then a connect succeeds,
+// before the server reaches Accept, because the kernel queues it. Until
+// then a connect finds no file, or is refused. On a loaded machine the
+// goroutine may not have run at all when the test goes on, so neither a
+// fixed sleep nor the file's presence says it serves: only a connect does.
+func dialServing(t testing.TB, path string, errCh <-chan error) net.Conn {
 	t.Helper()
 	deadline := time.Now().Add(serveWait)
 	for {
+		select {
+		case err := <-errCh:
+			t.Fatalf("the server on %s ended before it took a connection: %v", path, err)
+		default:
+		}
 		conn, err := net.Dial("unix", path)
 		if err == nil {
 			return conn
@@ -37,11 +48,48 @@ func dialServing(t *testing.T, path string) net.Conn {
 	}
 }
 
+// fatalTB keeps the first Fatalf message and ends its goroutine there, as
+// t.Fatalf does, so a test can check how a helper fails.
+type fatalTB struct {
+	testing.TB
+	msg chan string
+}
+
+func (f *fatalTB) Helper() {}
+
+func (f *fatalTB) Fatalf(format string, args ...any) {
+	f.msg <- fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// A server that ends before it listens fails dialServing at once, with the
+// server's own error, not after serveWait with a dial error.
+func TestDialServingFailsAsSoonAsTheServerEnds(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "missing", "s.sock")
+	errCh := make(chan error, 1)
+	go func() { errCh <- ServeSocketPath(sock) }()
+	tb := &fatalTB{TB: t, msg: make(chan string, 1)}
+	began := time.Now()
+	go func() { _ = dialServing(tb, sock, errCh) }()
+	select {
+	case msg := <-tb.msg:
+		if !strings.Contains(msg, "ended before it took a connection") || !strings.Contains(msg, "bind") {
+			t.Fatalf("dialServing failed with %q, want the server's own bind error", msg)
+		}
+		if took := time.Since(began); took >= serveWait/2 {
+			t.Fatalf("dialServing took %s to see the server end", took)
+		}
+	case <-time.After(2 * serveWait):
+		t.Fatal("dialServing never failed")
+	}
+}
+
 func TestServeSocketPath(t *testing.T) {
 	sock := filepath.Join(shortTempDir(t), "s.sock")
 
-	go func() { _ = ServeSocketPath(sock) }()
-	_ = dialServing(t, sock).Close()
+	errCh := make(chan error, 1)
+	go func() { errCh <- ServeSocketPath(sock) }()
+	_ = dialServing(t, sock, errCh).Close()
 
 	client := NewClient(sock)
 	sb := "sb-test"

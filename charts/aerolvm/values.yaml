@@ -285,7 +285,9 @@ worker:
   # (nitro_enclaves.mempool on the kernel line); the preflight checks all
   # three. amd64 only for now. nitroMode: direct (the host can read a VM's
   # memory) or confidential (it cannot; every VM boots the measured guest
-  # the image carries, whose PCRs each release publishes).
+  # the image carries, whose PCRs each release publishes). A confidential
+  # pool takes only creates with confidential set; a firecracker-nitro
+  # create without it goes only to a direct pool, and runs no command.
   # nitroParkedPool (nitro, direct mode only, off when empty): VMs each worker keeps
   # booted ahead, per image and shape. A create of exactly that image,
   # vcpus, memory and disk (no registry login, overlay or egress policy)

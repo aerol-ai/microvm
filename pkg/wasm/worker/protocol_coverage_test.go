@@ -70,8 +70,9 @@ func TestCoverage95SocketServersAcceptConnections(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(os.TempDir(), "aerol-worker-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".sock")
 			t.Cleanup(func() { _ = os.Remove(path) })
-			go func() { _ = serve(path) }()
-			conn := dialServing(t, path)
+			errCh := make(chan error, 1)
+			go func() { errCh <- serve(path) }()
+			conn := dialServing(t, path, errCh)
 			if err := writeFrame(conn, Envelope{Type: MsgHealthPing, SandboxID: "sb"}); err != nil {
 				t.Fatal(err)
 			}

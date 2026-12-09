@@ -235,7 +235,13 @@ func TestWarmClaimMakesNoKubernetesWrite(t *testing.T) {
 	if adopted["CANARY"] != "1" {
 		t.Fatalf("env = %v", adopted)
 	}
-	if st := timing.Stages(); len(st) != 1 || st[0].Name != "kubepod_pool" || st[0].Desc != "hit" {
+	// The spec's two steps, the pool's claim and the whole create: no
+	// step of a cold create's (create_stages.go). The hand-over here is a
+	// stand-in, so no kubepod_adopt.
+	if got := stageNames(timing); !slices.Equal(got, []string{"kubepod_spec", "kubepod_egress_addr", "kubepod_pool", "kubepod_driver"}) {
+		t.Fatalf("stages = %v", got)
+	}
+	if st := timing.Stages(); st[2].Desc != "hit" {
 		t.Fatalf("stages = %+v", st)
 	}
 	// The pod in Kubernetes is as the pool made it.
@@ -338,6 +344,59 @@ func TestWarmClaimFailureStartsNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The warm pool times its own part (kubepod_pool), and a cold create's
+// stages keep out of it (review of #1694): a claim that fails is in
+// kubepod_pool;desc=claim_failed, not in the kubepod_fence of the cold
+// create after it, and a warm adopt that fails records no kubepod_driver.
+func TestWarmPathStages(t *testing.T) {
+	t.Run("a failed claim, then a cold create", func(t *testing.T) {
+		f := newFakeAPI(t)
+		f.setKubelet(uniqueIPKubelet())
+		d, pool, _ := warmDriver(t, f, nil)
+		park(t, d, pool, defaultKey(d))
+		d.claimCheck = func(context.Context, string, string, string) error {
+			time.Sleep(30 * time.Millisecond)
+			return errors.New("the parked pod does not answer")
+		}
+		ctx, timing := createtiming.With(context.Background())
+		if st, err := d.Create(ctx, warmReq, testID, "tok", nil); err != nil || st.ContainerID != testPod {
+			t.Fatalf("Create = %+v, %v: want a cold create", st, err)
+		}
+		want := []string{"kubepod_spec", "kubepod_egress_addr", "kubepod_pool", "kubepod_fence", "kubepod_keep",
+			"kubepod_api_create", "kubepod_wait_schedule", "kubepod_wait_init", "kubepod_wait_run", "kubepod_wait",
+			"kubepod_address", "kubepod_handover", "kubepod_driver"}
+		if got := stageNames(timing); !slices.Equal(got, want) {
+			t.Fatalf("stages\n got %v\nwant %v", got, want)
+		}
+		st := timing.Stages()[2]
+		if st.Desc != "claim_failed" || st.DurMS < 30 {
+			t.Fatalf("kubepod_pool = %+v, want claim_failed holding the 30 ms claim", st)
+		}
+		if fence := stageMS(timing)["kubepod_fence"]; fence >= 30 {
+			t.Fatalf("kubepod_fence = %.1f ms: it holds the failed claim's 30 ms", fence)
+		}
+	})
+	t.Run("a warm adopt that fails", func(t *testing.T) {
+		f := newFakeAPI(t)
+		f.setKubelet(uniqueIPKubelet())
+		d, pool, _ := warmDriver(t, f, nil)
+		park(t, d, pool, defaultKey(d))
+		d.handOverFn = func(context.Context, *Pod, string, string, string, map[string]string) error {
+			return errors.New("adopt refused")
+		}
+		ctx, timing := createtiming.With(context.Background())
+		if _, err := d.Create(ctx, warmReq, testID, "tok", nil); err == nil {
+			t.Fatal("Create succeeded")
+		}
+		if got := stageNames(timing); !slices.Equal(got, []string{"kubepod_spec", "kubepod_egress_addr", "kubepod_pool"}) {
+			t.Fatalf("stages = %v: a failed warm create records no kubepod_driver", got)
+		}
+		if st := timing.Stages()[2]; st.Desc != "adopt_failed" {
+			t.Fatalf("kubepod_pool = %+v, want adopt_failed", st)
+		}
+	})
 }
 
 // expvarReleases reports, once called, whether pool released a park
