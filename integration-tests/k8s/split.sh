@@ -38,7 +38,9 @@
 #             mounts included)
 #
 # It refuses any kubectl context but a local kind cluster's. No -e: each
-# check records its result and the run goes on to the next.
+# check records its result and the run goes on to the next. When one
+# failed, it prints the root helper's state and the worker's logs once,
+# before f8 deletes the pod (worker_logs).
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -88,6 +90,56 @@ runtime() { k exec "$pod" -c runtime -- "$@"; }
 # hosts run the same program with a flag.
 helper_pid() {
   runtime sh -c 'for d in /proc/[0-9]*; do case "$(readlink "$d/exe" 2>/dev/null)" in /var/lib/aerolvm-supervisor/rootd/aerolvm-rootd-*) [ "$(tr "\0" "\n" < "$d/cmdline" | wc -l)" -eq 1 ] && basename "$d";; esac; done' | head -1
+}
+# The root helper's state, for worker_logs. First its cgroup: the
+# supervisor starts no helper while anything is left in it
+# (internal/supervisor HelperGroup). PID 1 is the supervisor, in the
+# container's group + /supervisor; the helper's group is the container's
+# group + /sandboxes/_runtime/aerolvm-rootd (Layout.HelperDir). Then each
+# process in that group or running the helper's program, and each one
+# stuck in the kernel (D) or not reaped (Z), with where it waits.
+helper_state() {
+  runtime sh -c '
+    self="$(sed -n "s/^0:://p" /proc/1/cgroup)"
+    g="/sys/fs/cgroup${self%/supervisor}/sandboxes/_runtime/aerolvm-rootd"
+    echo "the helper cgroup $g:"
+    for f in cgroup.events cgroup.freeze cgroup.procs; do
+      echo "  $f: $(tr "\n" " " 2>&1 < "$g/$f")"
+    done
+    echo "processes in it, running the helper program, or in state D or Z:"
+    for d in /proc/[0-9]*; do
+      st="$(sed -n "s/^State:[[:space:]]*//p" "$d/status" 2>/dev/null)"
+      cg="$(sed -n "s/^0:://p" "$d/cgroup" 2>/dev/null)"
+      exe="$(readlink "$d/exe" 2>/dev/null)"
+      case "$cg|$exe|$st" in
+        *aerolvm-rootd*|*"|D "*|*"|Z "*)
+          echo "  pid ${d#/proc/} $st wchan=$(cat "$d/wchan" 2>/dev/null) cgroup=$cg exe=${exe:-none} cmd=$(tr "\0" " " < "$d/cmdline" 2>/dev/null | cut -c1-160)" ;;
+      esac
+    done'
+}
+# The worker's logs and the root helper's state, once, when a check failed.
+# f8 deletes the worker pod, and its logs go with it: the workflow's "Worker
+# logs" step runs after this script and finds only the new pod the
+# StatefulSet made. So they are printed here, before f8's delete, or at the
+# end when f8 did not run. CI run 48304197056 failed "restarts: the
+# supervisor started the helper again (60 -> none)" and left nothing that
+# said why. The runtime container's log is mostly containerd's, so the
+# supervisor's and the helper's own lines are picked out of all of it first.
+logged=0
+worker_logs() {
+  [[ "$failed" != 0 && "$logged" == 0 ]] || return 0
+  logged=1
+  local hp
+  hp="$(helper_pid)"
+  echo "== a check failed: the root helper (pid ${hp:-none, so no helper runs}) and the worker's logs"
+  helper_state 2>&1
+  echo "== the supervisor's and the root helper's lines in the runtime container's log (the last 150)"
+  k logs "$pod" -c runtime 2>&1 | grep -E 'supervisor:|root helper' | tail -n 150
+  echo "== the runtime container's log (the last 100 lines)"
+  k logs "$pod" -c runtime --tail=100 2>&1
+  echo "== the agent's log (the last 200 lines)"
+  k logs "$pod" -c agent --tail=200 2>&1
+  echo "== the end of the worker's logs"
 }
 mk() {
   local out
@@ -412,6 +464,8 @@ step_verify() {
 
 step_f8() {
   local start jails
+  # The delete below takes the pod's logs away.
+  worker_logs
   [[ -n "$pf" ]] && kill "$pf" 2>/dev/null
   pf=""
   # With V8 isolates on, the warm V8 hosts' jails are mounted on the
@@ -431,5 +485,7 @@ step_f8() {
 for s in "${steps[@]}"; do
   "step_$s"
 done
+# f8 printed them before its delete; without f8 the pod is still there.
+worker_logs
 [[ "$failed" == 0 ]] && echo "split.sh: every check passed" || echo "split.sh: some checks failed"
 exit "$failed"
