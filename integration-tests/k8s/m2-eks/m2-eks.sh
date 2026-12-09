@@ -270,7 +270,7 @@ chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tr
 ttl_hours() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ttl_hours"])' "$sd/estimate.json"; }
 plan() {
   echo "PLAN m2 run $name: phases $phases, scope $scope; steps ${steps[*]}"
-  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator)${guest:+; Nitro guest files from $guest}"
+  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator, aerolvm-netprobe)${guest:+; Nitro guest files from $guest}"
   echo "PLAN machines: system $nsystem x $system_type; Karpenter pools of $nworkers: kvm $kvm_type (nested virtualization), nitro $nitro_type (Nitro Enclaves, pool $nitro_pool); one pool at a time"
   echo "PLAN guards: refuse past \$${M2E_CEILING:-12} worst case; stop and tear down past the stop; AWS's timer at the TTL;" \
     "KMS keys scheduled for deletion at kms-down and at down; leak checks after down (by tag, by ID, KMS)"
@@ -299,7 +299,7 @@ step_up() {
   # up (cluster.sh pins 1.15.1).
   cluster_up "$name" --karpenter --workers 0 --system "$nsystem" --system-type "$system_type" \
     --type "$zt" --zones 2 --ttl "$(ttl_hours)h" --ebs-csi --network-policy \
-    --ecr aerolvm,aerolvm-runtime,aerolvm-operator --teardown
+    --ecr aerolvm,aerolvm-runtime,aerolvm-operator,aerolvm-netprobe --teardown
 }
 
 # --- build ------------------------------------------------------------------------
@@ -867,7 +867,7 @@ verify_pool() {
   # command in its sandbox, and the host can run no command in a sealed
   # confidential one (run m2e-1208a's verify-conf failed on it). gVisor's
   # walls on that pool are still probed; the sealed guest's own network
-  # walls are a follow-up for conf_proof.
+  # walls are conf_proof's conf-wall item (aerolvm k8s verify --sealed-probe).
   local probes="gvisor,$rt"
   [[ "$p" != conf ]] || probes=gvisor
   M1LIB_PROBE_RUNTIMES="$probes" verify "$p"
@@ -1587,7 +1587,7 @@ stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit
 # local_preflight: every local tool the planned steps use, built and tried
 # before anything is paid for. Runs m2e-1207b (a python with no boto3,
 # boto3_check) and m2e-1208a (an envbox-seal build that could never work)
-# each died hours in, on a local tool. It builds the kit's two binaries
+# each died hours in, on a local tool. It builds the kit's three binaries
 # once, into $sd, from the build commit; the steps run what it built and
 # never build mid-run. A dry run runs it for real too: only cluster and
 # AWS calls are stubbed there, so a dry run fails where a paid run would.
@@ -1595,9 +1595,9 @@ stop_run() { say "STOP: $1"; result FAIL run-stopped "$1"; stop_teardown=1; exit
 # says which and why. A tool is tried only when a planned step uses it.
 # Never for an invocation of only cleanup or bookkeeping (down,
 # teardown, kms-down, a *-off, estimate, final): cleanup must always run
-# (#1667). M2E_PREBUILT=<dir> takes envbox-seal and
-# aerolvm from <dir> instead of building them, for the kit's own tests (a
-# build in each would cost minutes); they are tried all the same.
+# (#1667). M2E_PREBUILT=<dir> takes envbox-seal, aerolvm and
+# aerolvm-netprobe from <dir> instead of building them, for the kit's own
+# tests (a build in each would cost minutes); they are tried all the same.
 local_preflight() {
   local s spend=0 failed=0
   for s in "${steps[@]}"; do case "$s" in down|teardown|kms-down|*-off|estimate|final) ;; *) spend=1 ;; esac; done
@@ -1616,6 +1616,7 @@ local_preflight() {
   fi
   if pf_planned '*-verify' conf-proof; then pf_try "the aerolvm CLI (verify, conf-proof)" pf_aerolvm || failed=1; fi
   if pf_planned conf-proof; then pf_try "envbox-seal (conf-proof's sealed env)" pf_envbox_seal || failed=1; fi
+  if pf_planned conf-proof; then pf_try "aerolvm-netprobe (conf-wall's probe)" pf_netprobe || failed=1; fi
   if pf_planned conf-proof; then pf_try "a SigV4 PUT link (conf-proof's presign)" pf_presign || failed=1; fi
   if pf_planned kms-up conf-proof; then pf_try "AWS credentials that outlast the run" pf_credentials || failed=1; fi
   [[ "$failed" == 0 ]] || bad "the local preflight failed (above): a tool a planned step uses does not work on this machine; nothing was started (cleanup steps alone never run it)"
@@ -1725,6 +1726,66 @@ pf_envbox_seal() {
     and .owner == "m2e-preflight" and (.image | test("^sha256:0{64}$")) and (.command | test("^sha256:[0-9a-f]{64}$"))' <<<"$got" >/dev/null ||
     { echo "the box opened to something else: $got"; return 1; }
   echo "sealed a test env to a throwaway P-256 key and opened it again"
+}
+# pf_netprobe: the probe conf-wall's sealed sandbox runs
+# (cmd/aerolvm-netprobe), from the build commit, for one real run on this
+# machine's loopback, on a port the system picks free: its own port takes
+# the connection (answered), port 1 refuses it (refused), a UDP socket that
+# never answers gets the DNS try's full wait (timed out, the one result
+# that can pass, about 5 s), the control (its own port, by address)
+# answers, there is no NSM here (so no document, and it says why), and the
+# program exits after its one run. Without an NSM the document's binding
+# cannot be tried here: cmd/aerolvm-netprobe's tests and verify's
+# (TestK8sSealedVerdict) do that. The cluster builds conf-wall's image from
+# the same commit (build-job.yaml); this tries the program before anything
+# is paid for.
+pf_netprobe() {
+  local port key digest nonce ans res pid
+  pf_get aerolvm-netprobe netprobe_build || return 1
+  port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')" || return 1
+  key="m2e-preflight-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  digest="$(printf '%s' "$key" | sha256_hex)"
+  "$sd/aerolvm-netprobe" serve -port "$port" -key-sha256 "$digest" -max-life 60s > "$sd/preflight/netprobe.log" 2>&1 &
+  pid=$!
+  nonce="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+  # Python's urllib, as link_works sends its PUT: curl is the kit's remote
+  # tool, which a dry run stands in for. It holds a UDP socket that reads
+  # nothing (the timed-out target, its port the system's pick), waits up
+  # to 10 s for /health, then sends the one run. The key and the nonce go
+  # on the environment only.
+  if ! ans="$(M2E_PORT="$port" M2E_KEY="$key" M2E_NONCE="$nonce" python3 -I -c 'import json, os, socket, time, urllib.request as u
+p = int(os.environ["M2E_PORT"])
+quiet = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+quiet.bind(("127.0.0.1", 0))
+body = json.dumps({"key": os.environ["M2E_KEY"], "nonce": os.environ["M2E_NONCE"],
+    "targets": [{"addr": "127.0.0.1", "port": p, "proto": "tcp"}, {"addr": "127.0.0.1", "port": 1, "proto": "tcp"},
+                {"addr": "127.0.0.1", "port": quiet.getsockname()[1], "proto": "udp"}],
+    "control": {"host": "127.0.0.1", "port": p}}).encode()
+for _ in range(50):
+    try:
+        u.urlopen("http://127.0.0.1:%d/health" % p, timeout=2).read()
+        break
+    except Exception:
+        time.sleep(0.2)
+r = u.Request("http://127.0.0.1:%d/run" % p, body, {"Content-Type": "application/json"}, method="POST")
+print(u.urlopen(r, timeout=30).read().decode())' 2>&1)"; then
+    kill "$pid" 2>/dev/null || true
+    echo "no answer from the probe on port $port: $(tail -n 3 "$sd/preflight/netprobe.log")"
+    return 1
+  fi
+  for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    echo "the probe did not exit after its run"
+    return 1
+  fi
+  res="$(jq -r '.results // empty | @base64d' <<<"$ans" 2>/dev/null || true)"
+  jq -e --argjson p "$port" '.tries[0].kind == "answered" and .tries[1].kind == "refused" and .tries[2].kind == "timed_out"
+    and .control.tcp == "answered" and .self.port == $p' <<<"$res" >/dev/null 2>&1 ||
+    { echo "the probe read the loopback wrong: answer $(jq -c 'del(.results)' <<<"$ans" 2>/dev/null), results $res"; return 1; }
+  jq -e '(.document // "") == "" and (.no_document // "" | test("no Nitro Security Module"))' <<<"$ans" >/dev/null 2>&1 ||
+    { echo "the answer is not one with no NSM: $(jq -c 'del(.results)' <<<"$ans" 2>/dev/null)"; return 1; }
+  echo "one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run"
 }
 # pf_presign: presign_link, offline, with throwaway keys and no profile:
 # the link must be SigV4 (run m2e-1208a's was SigV2, and no PUT of the
@@ -2002,6 +2063,10 @@ on_exit() {
     : > "$sd/.teardown-next"
   fi
   stop_check
+  # conf_wall's files that live only while verify runs (proof.sh): the
+  # run's ECR login, and verify's output before masking. A run stopped
+  # there leaves neither.
+  rm -f "$sd/ecr-auth.json" "$sd/conf-wall.raw.json" "$sd/conf-wall.raw.err" 2>/dev/null || true
   mask_tree "$sd/evidence" || true
   continue_agent 2>/dev/null || true
   gw_keeper_stop

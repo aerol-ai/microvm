@@ -81,7 +81,7 @@ CLUSTER_AFTER_TTL_H = 1.0  # the Lambda deletes the cluster 30 and 60 minutes af
 # largest pool of the run: final and down still have it, or end it).
 CORE = [
     ("up", None, 25, 25, "cluster.sh up --karpenter: EKS, 2 system machines, Karpenter 1.15.1, ECR, teardown timer"),
-    ("build", None, 25, 25, "source (and Nitro guest files) to S3; aerolvm, aerolvm-runtime, aerolvm-operator built in the cluster"),
+    ("build", None, 25, 25, "source (and Nitro guest files) to S3; aerolvm, aerolvm-runtime, aerolvm-operator, aerolvm-netprobe built in the cluster"),
     ("base", None, 8, 8, "cert-manager, a gp3 class with the run's tags"),
 ]
 KVM = [
@@ -107,7 +107,7 @@ CONF = [
     ("kms-up", "nitro", 5, 5, "the run's KMS pieces: issuer bucket, OIDC provider, role, disk key, env key (spb_kms_aws.py)"),
     ("conf-install", "nitro", 15, 15, "the chart: nitroMode confidential, the KMS settings, the issuer; 3 workers Serving"),
     ("conf-verify", "nitro", 6, 6, "aerolvm k8s verify; GET /v1/confidential; runtimes say confidential"),
-    ("conf-proof", "nitro", 25, 18, "a sealed sandbox with a sealed env (SDK) and /dev/shm, attestation and KMS release, stop/start, a disk move"),
+    ("conf-proof", "nitro", 30, 23, "the sealed pool's walls from inside (conf-wall: verify --sealed-probe, a sealed sandbox, about 5 min); a sealed sandbox with a sealed env (SDK) and /dev/shm, attestation and KMS release, stop/start, a disk move"),
     ("conf-off", "nitro", 5, 5, "the chart off"),
     ("kms-down", "nitro", 3, 3, "the KMS pieces removed; both keys scheduled for deletion (7 days)"),
 ]

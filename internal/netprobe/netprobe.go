@@ -201,6 +201,11 @@ type Try struct {
 	Millis int64  `json:"ms"`
 	// Said is the error or the reply, in a few words.
 	Said string `json:"said,omitempty"`
+	// Step is the step past the connection (gateway.go), taken only on a
+	// try that answered at a port where the canary answered too; StepSaid
+	// says what it found.
+	Step     Step   `json:"step,omitempty"`
+	StepSaid string `json:"step_said,omitempty"`
 }
 
 // ControlResult is the control's outcome: its lookup, then its connect.
