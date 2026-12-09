@@ -902,3 +902,70 @@ func m2eRoleChain(n int) string {
 	fmt.Fprintf(&b, "[profile r%d]\naws_access_key_id = A\naws_secret_access_key = S\n", n-1)
 	return b.String()
 }
+
+// kvm-n1's opt-in diagnostics are run by the preflight, as a dry run runs
+// none of their code: with M2E_SPA_DIAG or M2E_SPA_WAL_WARM and kvm-n1
+// planned, IO_SAMPLER for 2 s on a fake tree, io_brief and
+// phase_order_brief on canned lines, warm-wal.sh written and parsed,
+// spa-pod.sh parsed and spa-bench.py compiled and asked for its cycles
+// phase. Off, or without kvm-n1, it is not tried. A kit file that does not
+// work refuses the run.
+func TestM2EKSPreflightRunsTheKVMDiagnostics(t *testing.T) {
+	needTools(t, "python3", "jq", "perl", "awk")
+	const ok = "SAY preflight: kvm-n1's diagnostics (M2E_SPA_DIAG, M2E_SPA_WAL_WARM): ok (IO_SAMPLER, io_brief, phase_order_brief, warm-wal.sh, spa-pod.sh and spa-bench.py ran)"
+	kit := shellQuote(k8sFile(t, "m2-eks", "m2-eks.sh"))
+	vars := "workers=aerolvm-workers\n" +
+		`source <(sed -n "/^IO_SAMPLER=/,/^done.\$/p" ` + kit + ")\n" +
+		`source <(sed -n "/^WAL_LOOK=/,/fi.\$/p" ` + kit + ")\n"
+	fns := append(append([]string{}, m2ePreflightFns...), "pf_kvm_diag", "io_brief", "phase_order_brief", "warm_wal_script")
+	broken := t.TempDir()
+	for _, f := range []string{"m2/spa-pod.sh", "m2/spa-bench.py", "m4/n1-stats.py"} {
+		b, err := os.ReadFile(k8sFile(t, strings.Split(f, "/")...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f == "m2/spa-bench.py" {
+			b = append(b, []byte("\ndef broken(:\n")...)
+		}
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(broken, f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, filepath.Join(broken, f), string(b))
+	}
+	for _, tc := range []struct {
+		name, env, steps, k8s string
+		want                  string
+		code                  int
+	}{
+		{"diag", "export M2E_SPA_DIAG=1\n", "kvm-n1", "", ok, 0},
+		{"WAL warm", "export M2E_SPA_WAL_WARM=1\n", "kvm-n1", "", ok, 0},
+		{"off", "", "kvm-n1", "", "", 0},
+		{"no kvm-n1", "export M2E_SPA_DIAG=1\n", "kvm-verify", "", "", 0},
+		{"a broken spa-bench.py", "export M2E_SPA_DIAG=1\n", "kvm-n1", broken,
+			"SAY preflight: kvm-n1's diagnostics (M2E_SPA_DIAG, M2E_SPA_WAL_WARM): FAILED", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			pre := m2ePreflightPre(t, sd, "1", tc.steps, "kvm") + "KIT_PY=" + shellQuote(m2eStubPython(t)) + "\nM2E_PREBUILT=" + shellQuote(m2ePrebuilt(t)) + "\n" + vars + tc.env
+			if tc.k8s != "" {
+				pre += "K8S=" + shellQuote(tc.k8s) + "\n"
+			}
+			out, code := m2eFuncs(t, pre, fns, "local_preflight")
+			if code != tc.code {
+				t.Fatalf("exit %d, want %d:\n%s", code, tc.code, out)
+			}
+			if tc.want == "" {
+				if strings.Contains(out, "kvm-n1's diagnostics") {
+					t.Errorf("the diagnostics were tried:\n%s", out)
+				}
+				return
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("no %q in:\n%s", tc.want, out)
+			}
+			if tc.code == 2 && strings.Contains(out, "n1-stats.py: FAILED") {
+				t.Errorf("the broken kit failed n1-stats.py too, not only the diagnostics:\n%s", out)
+			}
+		})
+	}
+}
