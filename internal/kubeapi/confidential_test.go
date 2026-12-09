@@ -12,8 +12,11 @@ import (
 // ask for the create's confidential field (owner decision, 2026-12-03). A
 // body that names it, or a sealed env, anywhere is refused for that path,
 // and a create on the firecracker-nitro runtime class is an ordinary
-// create with plain env: on a confidential node it keeps the refusals
-// that node gives env.
+// create with plain env. So it runs only on a node in direct mode (a
+// confidential node takes only creates with the field: 409
+// placement_unsatisfiable where there is none), and a command or args on
+// it is refused with 400 container_command_unsupported, as a direct-mode
+// guest starts no command.
 func TestCreateFromNeverSetsConfidential(t *testing.T) {
 	for _, tc := range []struct {
 		name, body, want string

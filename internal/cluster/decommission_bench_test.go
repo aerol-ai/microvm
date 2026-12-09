@@ -58,7 +58,8 @@ func BenchmarkEvacuatePass(b *testing.B) {
 			id := fmt.Sprintf("sb-%04d", i)
 			out = append(out, evacuee{kind: evacuateSnapshot, p: Placement{SandboxID: id, OwnerNodeID: "worker-src", IncarnationID: "inc-" + id,
 				State: PlacementStatePlaced, Confidential: true, Spec: &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128,
-					Runtime: models.RuntimeFirecrackerNitro, Identity: &models.IdentityRequest{AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}}})
+					Runtime: models.RuntimeFirecrackerNitro, Identity: &models.IdentityRequest{AWSRoleARN: "arn:aws:iam::111122223333:role/r"},
+					Confidential: &models.ConfidentialRequest{}}}})
 		}
 		return out
 	}
@@ -78,7 +79,7 @@ func BenchmarkEvacuatePass(b *testing.B) {
 		{"kms-other-key", evacuateBenchFleet(workers, func(i int) bool { return i%2 == 1 }, func(i int, m *Member) {
 			m.Arch, m.Version = source.Arch, source.Version
 			m.Capacity.SupportedRuntimes = []string{models.RuntimeFirecrackerNitro}
-			m.Capacity.ConfidentialGuests, m.Capacity.EgressGatewayReady = true, true
+			m.Capacity.ConfidentialGuests, m.Capacity.ConfidentialProfile, m.Capacity.EgressGatewayReady = true, "sealed", true
 			// The workers with the source's key are the full ones.
 			m.Capacity.ConfidentialKMS = testKMSA
 			if i%2 == 1 {

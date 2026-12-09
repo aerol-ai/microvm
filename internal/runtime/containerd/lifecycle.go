@@ -31,7 +31,18 @@ import (
 )
 
 // Create provisions and starts a managed task in the aerolvm namespace.
+// Every successful create records what its toolboxd's port list is
+// (allowed_ports.go): one map write under its own lock, no I/O.
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, hostMounts []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
+	state, err := d.create(ctx, req, sandboxID, toolboxToken, hostMounts)
+	if err == nil {
+		d.noteCreated(ctx, state, toolboxToken)
+	}
+	return state, err
+}
+
+// create is Create's work, on every path (cold, warm pool, restore).
+func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, hostMounts []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	sandboxID = strings.TrimSpace(sandboxID)
 	// Validate the ID charset BEFORE it is used to build host filesystem
 	// paths (host files dir, task log). The ID can arrive attacker-controlled
@@ -802,6 +813,15 @@ func (d *Driver) startTask(ctx context.Context, containerRef, sandboxID, toolbox
 	// exists, so before anything it can report. The shims stamp exits on
 	// this same host clock.
 	startedAt := time.Now().UTC()
+	// The old task's toolboxd, and the list it held, are gone: forget it
+	// now, before the new one runs, so a start that fails after this point
+	// leaves the sandbox unknown (the next sync pushes) rather than matched
+	// against a list the new toolboxd never got (allowed_ports.go). The
+	// address may change on a restart, so by the sandbox's token too.
+	d.allowed.ForgetToken(toolboxToken)
+	if ipHint != "" {
+		d.allowed.Forget(ipHint)
+	}
 	task, err = container.NewTask(ctx, logIO)
 	if err != nil {
 		return nil, fmt.Errorf("create task: %w", err)
@@ -842,6 +862,8 @@ func (d *Driver) startTask(ctx context.Context, containerRef, sandboxID, toolbox
 		}
 	}
 	state.StartedAt = startedAt
+	// The new task runs a new toolboxd, which holds no port list.
+	d.allowed.Fresh(state.ContainerIP, toolboxToken)
 	return state, nil
 }
 
@@ -982,6 +1004,8 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		return nil
 	}
 	destroyErr := d.destroyContainer(ctx, sandbox)
+	// Its toolboxd's port list goes with it (allowed_ports.go).
+	d.allowed.Forget(sandbox.ContainerIP)
 	// The address goes back whatever the removal's outcome (giveBack): a
 	// sandbox's own lists are cleared, or, for a failed warm claim's
 	// leftover (claim_leftovers.go), removed by a retried create (service

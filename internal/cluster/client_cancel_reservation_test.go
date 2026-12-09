@@ -120,8 +120,10 @@ func TestCancelReservationLocalMissBranches(t *testing.T) {
 }
 
 // giveFreshCapacity lets placement reserve on c itself: a target needs a
-// fresh capacity heartbeat (same setup as the reservation wrapper test).
-func giveFreshCapacity(c *Cluster) {
+// fresh capacity heartbeat (same setup as the reservation wrapper test). It
+// returns the admitter, for a test that also serves c's /v1/capacity
+// (serveCapacity).
+func giveFreshCapacity(c *Cluster) *capacity.Admitter {
 	c.gossip.delegate.mu.Lock()
 	admitter := capacity.New(
 		capacity.HostInfo{CPUCores: 8, MemoryTotalMB: 8192, DiskTotalGB: 100, DiskFreeGB: 100},
@@ -133,4 +135,5 @@ func giveFreshCapacity(c *Cluster) {
 	c.gossip.refreshMemberIndex()
 	c.capacityLeases.setAdmitter(admitter)
 	c.capacityLeases.set(c.nodeID, admitter.Snapshot(), time.Now())
+	return admitter
 }

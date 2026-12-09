@@ -285,7 +285,9 @@ worker:
   # (nitro_enclaves.mempool on the kernel line); the preflight checks all
   # three. amd64 only for now. nitroMode: direct (the host can read a VM's
   # memory) or confidential (it cannot; every VM boots the measured guest
-  # the image carries, whose PCRs each release publishes).
+  # the image carries, whose PCRs each release publishes). A confidential
+  # pool takes only creates with confidential set; a firecracker-nitro
+  # create without it goes only to a direct pool, and runs no command.
   # nitroParkedPool (nitro, direct mode only, off when empty): VMs each worker keeps
   # booted ahead, per image and shape. A create of exactly that image,
   # vcpus, memory and disk (no registry login, overlay or egress policy)
@@ -746,6 +748,11 @@ cluster:
   #     # offer (118312 on an m7i.8xlarge). Firecracker on Nitro needs it,
   #     # less the Nitro memory pool (docs: kubernetes/node-pools).
   #     #   machine: { cpu: 32, memoryGiB: 128, allocatableMemoryMiB: 118312 }
+  #     # The agent container's CPU (sandboxd) on this pool's workers, as
+  #     # both its request and its limit, in place of the CPU in
+  #     # worker.agent.resources. The sandboxes get that much less of each
+  #     # machine. For Firecracker KVM pools (docs: kubernetes/node-pools).
+  #     #   agentCPU: "1"
   #     minWorkers: 3
   #     maxWorkers: 300
   #     headroomPercent: 15

@@ -403,12 +403,12 @@ func (s *Service) ServerSigningStatus() (cluster.ServerSigning, cluster.ServerSi
 	return rec, c.ServerSigningGate(false), have, nil
 }
 
-// StartServerSigningUpkeep runs UpkeepServerSigning, and the identity
-// key upkeep that follows the record (identity_server_signing.go), while
-// ctx lives, on a server; on a worker or gateway it reads the feed from
-// boot and every signingKeysRefreshEvery, so the copy every token check
-// and every SSH bridge reads is never older than that while a server
-// answers. A no-op outside a cluster.
+// StartServerSigningUpkeep runs UpkeepServerSigning, and the leader's
+// identity key upkeep (identity_server_signing.go: the next key, and the
+// keys once servers sign), while ctx lives, on a server; on a worker or
+// gateway it reads the feed from boot and every signingKeysRefreshEvery, so
+// the copy every token check and every SSH bridge reads is never older than
+// that while a server answers. A no-op outside a cluster.
 func (s *Service) StartServerSigningUpkeep(ctx context.Context) {
 	if !s.ClusterEnabled() {
 		return
@@ -440,7 +440,7 @@ func (s *Service) StartServerSigningUpkeep(ctx context.Context) {
 				s.logger.Warn("cluster: server signing upkeep failed; will retry", "error", err)
 			}
 			if err := s.UpkeepServerIdentityKeys(ctx); err != nil && s.logger != nil {
-				s.logger.Warn("identity: moving the signing keys to the servers failed; will retry", "error", err)
+				s.logger.Warn("identity: the signing key upkeep failed; will retry", "error", err)
 			}
 			select {
 			case <-ctx.Done():

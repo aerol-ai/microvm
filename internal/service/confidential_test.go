@@ -209,7 +209,9 @@ func TestConfidentialSandboxRefusesStopAndStart(t *testing.T) {
 }
 
 // RefuseConfidentialCreate answers for a cluster create on this node as
-// the local create does, and only for its confidential Firecracker.
+// the local create does, and only for its confidential Firecracker. A
+// firecracker-nitro create here carries the field: without it, it is
+// refused for that first (TestRefuseConfidentialCreatePlainNitro).
 func TestRefuseConfidentialCreateForACluster(t *testing.T) {
 	svc, _, rt := newPolicyHarness(t)
 	env := map[string]string{"K": confidentialCanary}
@@ -219,7 +221,7 @@ func TestRefuseConfidentialCreateForACluster(t *testing.T) {
 	svc.SetFirecrackerRuntime(confidentialFC{firewalledFC{rt}})
 	for name, req := range map[string]models.CreateSandboxRequest{
 		"firecracker":       {Runtime: models.RuntimeFirecracker, Env: env},
-		"firecracker-nitro": {Runtime: models.RuntimeFirecrackerNitro, Env: env},
+		"firecracker-nitro": {Runtime: models.RuntimeFirecrackerNitro, Env: env, Confidential: &models.ConfidentialRequest{}},
 		"a template":        {TemplateID: "tpl", Env: env},
 		"stop timers":       {Runtime: models.RuntimeFirecracker, Lifecycle: &models.Lifecycle{StopIfIdleFor: time.Minute}},
 	} {

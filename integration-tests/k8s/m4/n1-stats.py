@@ -13,6 +13,17 @@ warm-pool totals as they are. --need: each named label must have at
 least half its asked number of successful creates, or the exit is 1 (a
 phase whose log was lost, or whose creates mostly failed, then reads as a
 failure). Reads only its file; calls nothing.
+
+Then, per label, the Server-Timing stages of its creates that worked (the
+header on each "N1T" line, code 200 or 201): two lines,
+
+    <label> stages p50 ms (n=<creates>): <stage>=<p50> ...
+    <label> stages mean ms (n=<creates>): <stage>=<mean> ...
+
+in the order the stages first came. A stage some creates lack says in how
+many it was: <stage>=<value>(<k>/<n>). A stage twice in one create counts
+once, as the two added up. The kube_* stages (the pod's own times) are
+whole seconds, so their mean says more than their p50.
 """
 import argparse
 import collections
@@ -22,6 +33,43 @@ import sys
 
 def pct(ok, p):
     return ok[min(len(ok) - 1, int(round(p * (len(ok) - 1))))]
+
+
+N1T = re.compile(r"^N1T (\S+) \d+ code=(\d+) id=\S+ pool=\S+ t0=\d+ t1=\d+ ?(.*)$")
+ENTRY = re.compile(r"^([A-Za-z0-9_.-]+)(?:;.*)?$")
+DUR = re.compile(r"(?:^|;)dur=(-?[0-9]+(?:\.[0-9]+)?)(?:;|$)")
+
+
+def stages_of(header):
+    """The stages of one Server-Timing header: name to ms, in order. An
+    entry with no dur (engine;desc=...) is no stage."""
+    out = collections.OrderedDict()
+    for part in header.split(","):
+        part = part.strip()
+        m = ENTRY.match(part)
+        d = DUR.search(part)
+        if not m or not d:
+            continue
+        out[m.group(1)] = out.get(m.group(1), 0.0) + float(d.group(1))
+    return out
+
+
+def stage_lines(label, creates):
+    """The p50 and mean lines of one label's creates (each a stage dict)."""
+    names = []
+    for c in creates:
+        names += [s for s in c if s not in names]
+    if not names:
+        return []
+    n = len(creates)
+    p50, mean = [], []
+    for s in names:
+        vals = sorted(c[s] for c in creates if s in c)
+        k = f"({len(vals)}/{n})" if len(vals) < n else ""
+        p50.append(f"{s}={pct(vals, .5):.1f}{k}")
+        mean.append(f"{s}={sum(vals) / len(vals):.1f}{k}")
+    return [f"{label} stages p50 ms (n={n}): " + " ".join(p50),
+            f"{label} stages mean ms (n={n}): " + " ".join(mean)]
 
 
 def main():
@@ -34,9 +82,15 @@ def main():
     split = collections.OrderedDict()
     reasons = []
     totals = []
+    timed = collections.OrderedDict()
     with open(a.log, errors="replace") as fh:
         for line in fh:
             line = line.strip()
+            m = N1T.match(line)
+            if m:
+                if m.group(2) in ("200", "201"):
+                    timed.setdefault(m.group(1), []).append(stages_of(m.group(3)))
+                continue
             m = re.match(r"^N1 (\S+) \d+: (-?\d+) ms$", line)
             if m:
                 runs.setdefault(m.group(1), []).append(int(m.group(2)))
@@ -85,6 +139,9 @@ def main():
         print(r)
     for t in totals:
         print(t)
+    for label, creates in timed.items():
+        for line in stage_lines(label, creates):
+            print(line)
     short = []
     for item in [x for x in a.need.split(",") if x]:
         label, _, want = item.partition("=")

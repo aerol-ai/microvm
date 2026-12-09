@@ -282,6 +282,85 @@ func TestChartPoolAllocatableMemory(t *testing.T) {
 	}
 }
 
+// TestChartPoolAgentCPU: a pool's agentCPU (the CPU of its workers'
+// sandboxd, which the operator stamps as the agent's request and limit and
+// takes out of the runtime container's share) reaches the AerolCluster as
+// given, the chart's CRD has the field, and the worker pod template keeps
+// worker.agent.resources (500m): the per-pool value is the operator's to
+// apply. With no agentCPU the AerolCluster has none. A value that is not
+// CPUs more than 0 is refused at install.
+func TestChartPoolAgentCPU(t *testing.T) {
+	helm := chartHelm(t)
+	pool0 := func(c ...string) []string { return append(slices.Clone(chartClusterFlags), c...) }
+	poolOf := func(out string) map[string]any {
+		pools, _ := dig(chartObject(chartDocs(t, out), "AerolCluster", "aerolvm"), "spec")["workerPools"].([]any)
+		if len(pools) != 1 {
+			t.Fatalf("worker pools %v", pools)
+		}
+		p, _ := pools[0].(map[string]any)
+		return p
+	}
+	agentLimit := func(out string) string {
+		cs, _ := workerSpec(t, out)["containers"].([]any)
+		for _, c := range cs {
+			if m, _ := c.(map[string]any); m["name"] == "agent" {
+				return fmt.Sprint(dig(m, "resources", "limits")["cpu"], " ", dig(m, "resources", "requests")["cpu"])
+			}
+		}
+		return "no agent"
+	}
+
+	def, err := renderChart(helm, chartClusterFlags...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := poolOf(def)["agentCPU"]; ok {
+		t.Errorf("default render: agentCPU %v, want none", v)
+	}
+	for _, tc := range []struct {
+		how, value, want string
+	}{
+		{"--set", "1", "1"},
+		{"--set-string", "1500m", "1500m"},
+		{"--set-string", "1.5", "1.5"},
+		{"--set-json", `"2"`, "2"},
+	} {
+		out, err := renderChart(helm, pool0(tc.how, "cluster.workerPools[0].agentCPU="+tc.value)...)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.how, tc.value, err)
+		}
+		if got := fmt.Sprint(poolOf(out)["agentCPU"]); got != tc.want {
+			t.Errorf("%s %s: AerolCluster agentCPU %q, want %q", tc.how, tc.value, got, tc.want)
+		}
+		if got := agentLimit(out); got != "500m 500m" {
+			t.Errorf("%s %s: worker template agent cpu (limit request) %s, want 500m 500m", tc.how, tc.value, got)
+		}
+	}
+	for _, bad := range []string{"0", "0m", "0.0", "-1", "one", "1Gi"} {
+		_, err := renderChart(helm, pool0("--set-string", "cluster.workerPools[0].agentCPU="+bad)...)
+		want := "cluster.workerPools general: agentCPU (" + bad + ") must be CPUs more than 0"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("agentCPU %s: render = %v, want %q", bad, err, want)
+		}
+	}
+	// Helm installs crds/ on the first install; the CRD upgrade Job applies
+	// the same files later. Without the field the API server would drop it.
+	crds, err := renderChart(helm, append(slices.Clone(chartClusterFlags), "--include-crds")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crd := chartObject(chartDocs(t, crds), "CustomResourceDefinition", "aerolclusters.aerolvm.io")
+	versions, _ := dig(crd, "spec")["versions"].([]any)
+	if len(versions) == 0 {
+		t.Fatal("AerolCluster CRD has no versions")
+	}
+	v0, _ := versions[0].(map[string]any)
+	items := dig(v0, "schema", "openAPIV3Schema", "properties", "spec", "properties", "workerPools", "items", "properties")
+	if _, ok := items["agentCPU"]; !ok {
+		t.Error("the chart's AerolCluster CRD has no workerPools[].agentCPU")
+	}
+}
+
 // TestChartRefusesAPoolWithNoDefault: a pool whose runtimes hold no default
 // sandboxd starts with (runc or gvisor) is refused at install, as the
 // operator refuses it, instead of crash-looping its workers.

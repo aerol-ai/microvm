@@ -51,12 +51,16 @@ func TestReview923ExitProbeMustEventuallyReachTail(t *testing.T) {
 }
 
 // probeCounter answers for one address and blocks (or fails) the rest,
-// counting the asks per address.
+// counting the asks per address. A test can arm it to hear when a number of
+// asks hang at once (fullAfter).
 type probeCounter struct {
 	healthy string
 	fast    bool // the others fail at once instead of hanging
 	mu      sync.Mutex
 	asks    map[string]int
+	hanging int
+	want    int
+	full    chan struct{}
 }
 
 func (p *probeCounter) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -70,8 +74,31 @@ func (p *probeCounter) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.fast {
 		return nil, errors.New("connection refused")
 	}
+	p.mu.Lock()
+	p.hanging++
+	if p.full != nil && p.hanging == p.want {
+		close(p.full)
+		p.full = nil
+	}
+	p.mu.Unlock()
 	<-req.Context().Done()
+	p.mu.Lock()
+	p.hanging--
+	p.mu.Unlock()
 	return nil, req.Context().Err()
+}
+
+// fullAfter returns a channel closed once n asks hang at the same time.
+func (p *probeCounter) fullAfter(n int) <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	full := make(chan struct{})
+	p.want, p.full = n, full
+	if p.hanging >= n {
+		close(full)
+		p.full = nil
+	}
+	return full
 }
 
 func (p *probeCounter) count(host string) int {
@@ -93,19 +120,33 @@ func probeRows() []*models.Sandbox {
 }
 
 // TestProgramExitProbesRotatePastAgentsThatNeverAnswer: 40 distinct agents
-// that hang until the pass's deadline, ahead of a healthy one. Each pass has
+// that hang until the pass ends, ahead of a healthy one. Each pass has
 // room for 8 asks; the healthy sandbox is asked by pass 6 (ceil(40/8) + 1).
 // Before, every pass asked the same first 8 and it was never asked. The
-// asks the deadline cut short are not counted against the agents.
+// asks the end of a pass cut short are not counted against the agents.
 func TestProgramExitProbesRotatePastAgentsThatNeverAnswer(t *testing.T) {
 	h := newExitHarness(t)
 	probes := &probeCounter{healthy: "198.51.100.7", asks: map[string]int{}}
 	h.svc.programExitHTTP = &http.Client{Transport: probes}
 	rows := probeRows()
+	// A pass ends once its 8 asks all hang (its budget spent, as a real
+	// pass's is when 8 agents never answer), not after a fixed 60 ms. With
+	// the fixed deadline, a pass held up 60 ms before it sent anything (a
+	// stall under -race and load) sent none, so five passes reached only 32
+	// agents: "dead agent 32 asked 0 times". The 10 s bound only keeps a
+	// broken loop from hanging the test.
 	pass := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		full := probes.fullAfter(programExitProbeConcurrency)
+		go func() {
+			select {
+			case <-full:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
 		h.svc.probeProgramExits(ctx, rows)
-		cancel()
 	}
 	// Passes 1-5 ask the 40 dead agents, 8 a pass, each once.
 	for i := 0; i < 5; i++ {
