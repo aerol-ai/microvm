@@ -175,10 +175,15 @@ func RestartSystemdUnit(t *testing.T, node IntegrationNode, unit string) {
 		if err == nil && strings.TrimSpace(out) == "active" {
 			return
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(restartPollInterval)
 	}
 	t.Fatalf("%s on %s did not become active after restart (last=%q)", unit, target, strings.TrimSpace(out))
 }
+
+// restartPollInterval is how often RestartSystemdUnit asks systemctl
+// is-active. A package var, as unitPollInterval is, so the offline tests
+// need not sleep real seconds (fastPolls); the live suite keeps this value.
+var restartPollInterval = 2 * time.Second
 
 // HostHasAEROLVMUserJump reports whether filter FORWARD jumps to AEROLVM-USER.
 // Works for both iptables-nft and legacy (iptables -S).

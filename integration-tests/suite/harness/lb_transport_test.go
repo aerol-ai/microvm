@@ -446,6 +446,7 @@ func installBootFake(t *testing.T, refuse ...string) *bootFake {
 	for _, target := range refuse {
 		f.refuse[target] = true
 	}
+	fastPolls(t)
 	prev, prevWindow := sshRunner, unitStableWindow
 	unitStableWindow = 10 * time.Millisecond
 	sshRunner = func(_ *testing.T, target, script string) (string, error) {
