@@ -218,7 +218,8 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 		secretAuditWitnessHealthy.Set(1)
 		return nil
 	}
-	return s.shipWitnessHeadLocked(ctx, w, head, eventID)
+	_, err := s.shipWitnessHeadLocked(ctx, w, head, eventID, nil)
+	return err
 }
 
 // moveAuditPinBudget is what a handoff's ship to the witness may take, from
@@ -258,16 +259,16 @@ var (
 // last ship failed (checked again once the lock is held, so pins queued
 // behind one that found the witness hung skip at once), other ships held
 // the lock past the wait, or this ship failed. err is the write's.
-func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAuditEvent) (linked SecretAuditEvent, pinned bool, shipErr, err error) {
+func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAuditEvent, note *controlplane.AuditHandoffNote) (pinnedAuditRecord, error) {
 	if s == nil || s.secretAuditFile == nil {
-		return SecretAuditEvent{}, false, nil, errors.New("this node has no audit log")
+		return pinnedAuditRecord{}, errors.New("this node has no audit log")
 	}
-	unpinned := func(why error) (SecretAuditEvent, bool, error, error) {
+	unpinned := func(why error) (pinnedAuditRecord, error) {
 		out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
 		if err != nil {
-			return SecretAuditEvent{}, false, nil, err
+			return pinnedAuditRecord{}, err
 		}
-		return out[0], false, why, nil
+		return pinnedAuditRecord{linked: out[0], shipErr: why}, nil
 	}
 	w := s.witness()
 	switch {
@@ -293,13 +294,14 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	}
 	out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
 	if err != nil {
-		return SecretAuditEvent{}, false, nil, err
+		return pinnedAuditRecord{}, err
 	}
-	linked = out[0]
+	got := pinnedAuditRecord{linked: out[0]}
 	// The budget starts now, with the lock held: only the ship itself counts.
 	budget, cancel := context.WithTimeout(ctx, moveAuditPinBudget)
 	defer cancel()
-	shipErr = s.shipWitnessHeadLocked(budget, w, linked.EventHash, linked.EventID)
+	receipt, shipErr := s.shipWitnessHeadLocked(budget, w, got.linked.EventHash, got.linked.EventID, note)
+	got.pinned, got.noted, got.shipErr = shipErr == nil, shipErr == nil && receipt.HandoffNoted, shipErr
 	if shipErr != nil && ctx.Err() == nil && budget.Err() != nil {
 		// The ship treats a done context as its caller stopping and counts
 		// nothing; here the ship itself used its whole budget on a witness
@@ -311,7 +313,22 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 			s.logger.Warn("secret audit witness did not answer within a handoff pin's budget", "budget", moveAuditPinBudget)
 		}
 	}
-	return linked, shipErr == nil, shipErr, nil
+	return got, nil
+}
+
+// pinnedAuditRecord is appendPinnedSecretAuditRecord's answer.
+type pinnedAuditRecord struct {
+	// linked is the record as written.
+	linked SecretAuditEvent
+	// pinned: the witness holds its hash. When it is false, shipErr says
+	// why: nil with no witness; else the witness's boot gate has not
+	// passed, its last ship failed, other ships held the lock past the
+	// wait, or this ship failed.
+	pinned  bool
+	shipErr error
+	// noted: the witness also stored the head's handoff note, where a
+	// verifier finds it (controlplane.WitnessReceipt.HandoffNoted).
+	noted bool
 }
 
 // lockWithin takes mu if it frees up before ctx ends. sync.Mutex has no
@@ -350,10 +367,11 @@ func (s *Service) markWitnessShip(ok bool) {
 	s.witnessShipFailing.Store(!ok)
 }
 
-// shipWitnessHeadLocked ships head as this node's newest witnessed head.
-// The caller holds auditWitnessShipMu and has made sure head is on the
-// chain, at or after the last head shipped.
-func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witness, head, eventID string) error {
+// shipWitnessHeadLocked ships head as this node's newest witnessed head,
+// with note when it is a move's pinned handoff. The caller holds
+// auditWitnessShipMu and has made sure head is on the chain, at or after
+// the last head shipped.
+func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witness, head, eventID string, note *controlplane.AuditHandoffNote) (controlplane.WitnessReceipt, error) {
 	nodeID := s.witnessNodeID()
 	last := s.lastWitnessShip()
 	lastLocal := strings.TrimSpace(last.HeadHex)
@@ -374,7 +392,7 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 	if ctx.Err() != nil {
 		// The caller stopped (the node is stopping): no ship, and no
 		// failure counted against the witness.
-		return ctx.Err()
+		return controlplane.WitnessReceipt{}, ctx.Err()
 	}
 	remoteHead = strings.TrimSpace(remoteHead)
 	if verifyErr == nil {
@@ -382,7 +400,7 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 		case lastLocal == head && remoteOK && remoteHead == head:
 			if !shippedBeforeUTCDay(last.ShippedAt, time.Now()) {
 				s.markWitnessShip(true)
-				return nil
+				return controlplane.WitnessReceipt{}, nil
 			}
 			// The head is unchanged, but it was last written on an earlier
 			// UTC day: write it again. A day-keyed witness then has today's
@@ -411,17 +429,18 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 		HeadHex:  head,
 		EventID:  eventID,
 		Observed: time.Now().UTC(),
+		Handoff:  note,
 	}})
 	if err != nil {
 		if ctx.Err() != nil {
-			return err
+			return controlplane.WitnessReceipt{}, err
 		}
 		s.markWitnessShip(false)
 		secretAuditWitnessFailures.Add(1)
 		if s.logger != nil {
 			s.logger.Warn("secret audit witness ship failed", "err", err)
 		}
-		return err
+		return controlplane.WitnessReceipt{}, err
 	}
 	rec := witnessReceiptRecord{
 		HeadHex:    head,
@@ -437,10 +456,10 @@ func (s *Service) shipWitnessHeadLocked(ctx context.Context, w controlplane.Witn
 	if err := persistWitnessReceipt(s.secretAuditWitnessPath(), s.secretAuditWitnessTipPath(), rec); err != nil {
 		s.markWitnessShip(false)
 		secretAuditWitnessFailures.Add(1)
-		return err
+		return controlplane.WitnessReceipt{}, err
 	}
 	s.markWitnessShip(true)
-	return nil
+	return receipt, nil
 }
 
 // lastWitnessShip is this node's newest ship record: the tip sidecar when it
