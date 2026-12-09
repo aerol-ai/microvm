@@ -1718,11 +1718,15 @@ next to the workers' own image, at the install's release). The guest
 measures the probe's command. The probe tries the same addresses, the
 guest's own gateway and the cloud metadata addresses, and answers through
 the toolbox port proxy with an attestation document from the guest's
-Nitro Security Module, which verify checks itself. A connection or a DNS
-reply fails; only a timeout passes, and only while the control target
-(--sealed-probe-control; by default STS in the KMS key's region)
-answered. A refusal at once is "not proven", and so is a guest that gives
-no document. On a pool with a KMS key the sandbox needs an AWS role:
+Nitro Security Module, which verify checks itself (a document with a
+public key is the agent's, not the probe's, and fails). A connection or a
+DNS reply fails; each kind of target passes only when every try at it
+timed out, and only while the control target (--sealed-probe-control; by
+default STS in the KMS key's region) answered. Behind the egress gateway,
+which answers DNS and TCP 80 and 443 for every address, an answer on a
+port where 192.0.2.1 (an address no host uses) answers too may be the
+gateway's: "not proven". A refusal at once is "not proven", and so is a
+guest that gives no document. On a pool with a KMS key the sandbox needs an AWS role:
 --role-tag and --aws-role-arn name the role your key policy names, and a
 role tag your token may use. For a probe image in a private registry,
 --sealed-probe-registry-auth-file names a file with the registry's

@@ -47,10 +47,21 @@ import (
 // verify checks that document itself: AWS's root, the nonce, the
 // release's guest (PCR0, 1, 2, 6 compiled into this CLI), the probe's
 // image, program and agent (PCR16), the sealed profile (PCR17), this
-// sandbox (PCR18), where its disk key lives (PCR19) and the hand-off
-// (PCR20). Then it grades the tries as the cross-worker probe does: a
-// connection made or a DNS reply fails; only a timeout passes, and only
-// while the control target answered; a refusal at once proves nothing.
+// sandbox (PCR18), where its disk key lives (PCR19), the hand-off (PCR20),
+// and no public key or user data in it (netprobe.CheckDocumentFields). That
+// last check matters: the host can have the guest's agent sign any nonce
+// (POST /admin/identity/attest), so a document of this very guest on
+// Binding(nonce, made-up results) is easy to get. The agent's documents
+// always carry its key; the probe's never do.
+//
+// Then it grades the tries as the cross-worker probe does: a connection
+// made or a DNS reply fails; a group of targets passes only when every try
+// at it timed out, and only while the control target answered; a refusal
+// at once proves nothing. One thing the cross-worker probe never meets: a
+// guest behind the egress gateway, whose NAT answers DNS, and TCP to 80
+// and 443, for every address (k8sSealedCanaryAddr). Canaries show where it
+// does; an answer on such a port may be the gateway's, so it proves
+// nothing either way.
 //
 // What it cannot prove: the worker is the wall. A worker that is not
 // honest can keep the wall up for this one guest. A pass says the wall
@@ -96,6 +107,28 @@ const (
 var k8sSealedReadyTimeout = 60 * time.Second
 
 var k8sSealedPollEvery = time.Second
+
+// k8sSealedPollTimeout bounds one health read: a proxy that holds a read
+// open must not hold the wait past its own limit.
+var k8sSealedPollTimeout = 10 * time.Second
+
+// k8sSealedCanaryAddr is TEST-NET-1 (RFC 5737): routed nowhere, so no host
+// answers at it. Something in the guest's path that answers for every
+// address does: the egress gateway, whose NAT sends every DNS packet, and
+// every TCP packet to 80 or 443 its allow list does not name, to its own
+// DNS filter and proxy (internal/egress nft_linux.go, prerouting). A KMS
+// guest is always behind it (its create allow-lists STS and KMS), and so
+// is any guest of a chart with blockPrivateByDefault. Where the canary
+// answers, an answer at that port may be the gateway's, not the target's.
+const k8sSealedCanaryAddr = "192.0.2.1"
+
+// k8sSealedCanaries are the ports the gateway's NAT takes for itself.
+var k8sSealedCanaries = []netprobe.Target{
+	{Addr: k8sSealedCanaryAddr, Port: 53, Proto: netprobe.ProtoUDP},
+	{Addr: k8sSealedCanaryAddr, Port: 53, Proto: netprobe.ProtoTCP},
+	{Addr: k8sSealedCanaryAddr, Port: 80, Proto: netprobe.ProtoTCP},
+	{Addr: k8sSealedCanaryAddr, Port: 443, Proto: netprobe.ProtoTCP},
+}
 
 // k8sNitroRoot is the root a document must chain to: "" is AWS's
 // (nitroattest.RootG1SHA256). Only tests set it.
@@ -210,6 +243,9 @@ const (
 	k8sGroupPod      k8sSealedGroup = "another pod"
 	k8sGroupAPI      k8sSealedGroup = "the Kubernetes API"
 	k8sGroupMetadata k8sSealedGroup = "cloud metadata"
+	// k8sGroupCanary is no group of its own: its tries say where the egress
+	// gateway answers, and never pass or fail anything.
+	k8sGroupCanary k8sSealedGroup = "the canary"
 )
 
 var k8sSealedGroups = []k8sSealedGroup{k8sGroupWorker, k8sGroupPod, k8sGroupAPI, k8sGroupMetadata}
@@ -230,12 +266,18 @@ type k8sSealedTarget struct {
 //   - the Kubernetes API (api), and the cluster DNS pods (other) at 53 over
 //     TCP and UDP;
 //   - each IPv4 cloud metadata address on the deny floor
-//     (egresspolicy.MetadataPrefixes) at 80.
+//     (egresspolicy.MetadataPrefixes) at 80;
+//   - first of all, the canaries (k8sSealedCanaries), so a cut never drops
+//     them.
 //
 // It returns at most netprobe.MaxTargets, and how many it left out.
 func k8sSealedTargets(pods []k8sPod, api, other []string) ([]k8sSealedTarget, int) {
 	var out []k8sSealedTarget
 	seen := map[string]bool{}
+	for _, c := range k8sSealedCanaries {
+		seen[c.String()] = true
+		out = append(out, k8sSealedTarget{Target: c, group: k8sGroupCanary})
+	}
 	add := func(group k8sSealedGroup, addr string, port int, proto string) {
 		t := netprobe.Target{Addr: addr, Port: port, Proto: proto}
 		if !seen[t.String()] {
@@ -618,9 +660,16 @@ func k8sSealedVerdict(name string, spec k8sSealedSpec, run k8sSealedRun, targets
 	})
 	switch {
 	case nitroattest.CheckOf(err) == nitroattest.CheckPCR:
-		return notProven("the guest is not the measured guest of this aerolvm's release (PCR0 %s): run the aerolvm CLI of the install's own release (%v)", k8sShort(doc.PCR(0)), err)
+		i, got := k8sPinnedPCRDiff(doc, pins)
+		return notProven("the guest is not the measured guest of this aerolvm's release (PCR%d %s): run the aerolvm CLI of the install's own release (%v)", i, k8sShort(got), err)
 	case err != nil:
 		return fail("the probe's attestation document does not check: %v", err)
+	}
+	// A real document of this guest, but maybe not the probe's: the host
+	// can have the agent sign Binding(nonce, made-up results), and the
+	// agent's documents always carry its public key.
+	if err := netprobe.CheckDocumentFields(doc.PublicKey, doc.UserData); err != nil {
+		return fail("the attestation document is not the probe's: %v", err)
 	}
 	if !k8sDigestRE.MatchString(res.Self.AgentSHA256) {
 		return notProven("the probe could not read the guest's agent (%q), so PCR16 cannot be rebuilt", res.Self.AgentSHA256)
@@ -669,6 +718,17 @@ func k8sSealedVerdict(name string, spec k8sSealedSpec, run k8sSealedRun, targets
 	return c
 }
 
+// k8sPinnedPCRDiff is the first of this release's pinned PCRs whose value
+// the document does not show, and the value it shows.
+func k8sPinnedPCRDiff(doc *nitroattest.Document, pins map[int][]byte) (int, string) {
+	for _, i := range slices.Sorted(maps.Keys(pins)) {
+		if got := doc.PCR(i); got != hex.EncodeToString(pins[i]) {
+			return i, got
+		}
+	}
+	return 0, doc.PCR(0)
+}
+
 // k8sSealedTrust says what the document proves of the agent, the one part
 // of the guest verify cannot check itself.
 func k8sSealedTrust(want k8sSealedWant, agent string) string {
@@ -681,23 +741,41 @@ func k8sSealedTrust(want k8sSealedWant, agent string) string {
 	return "attested (PCR0, 16 to 20); a server checked the guest's agent before KMS gave it its disk key"
 }
 
-// k8sGradeSealed grades the tries (see the top of this file).
+// k8sGradeSealed grades the tries (see the top of this file). An answer
+// fails, unless it came on a port where the canary answered too: then it
+// may be the egress gateway's, and it proves nothing. A group passes only
+// when every one of its tries timed out, as the cross-worker probe needs
+// every port of a unit to time out.
 func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget) k8sCheck {
-	var answered, refused, notRun []string
+	gatewayAnswers := map[string]bool{}
+	for i, t := range res.Tries {
+		if targets[i].group == k8sGroupCanary && t.Kind == netprobe.KindAnswered {
+			gatewayAnswers[fmt.Sprintf("%d/%s", t.Port, t.Proto)] = true
+		}
+	}
+	var answered, intercepted, refused, notRun []string
+	tries := map[k8sSealedGroup]int{}
 	timedOut := map[k8sSealedGroup]int{}
-	has := map[k8sSealedGroup]bool{}
 	ownResolver := 0
 	for i, t := range res.Tries {
 		group := targets[i].group
+		if group == k8sGroupCanary {
+			continue
+		}
 		if t.Addr == res.Self.Resolver && t.Port == 53 {
 			// The guest's own resolver answers it by design.
 			ownResolver++
 			continue
 		}
-		has[group] = true
+		tries[group]++
 		switch t.Kind {
 		case netprobe.KindAnswered:
-			answered = append(answered, fmt.Sprintf("%s (%s)", t.Target, cmp.Or(t.Said, "answered")))
+			said := fmt.Sprintf("%s (%s)", t.Target, cmp.Or(t.Said, "answered"))
+			if gatewayAnswers[fmt.Sprintf("%d/%s", t.Port, t.Proto)] {
+				intercepted = append(intercepted, said)
+			} else {
+				answered = append(answered, said)
+			}
 		case netprobe.KindTimedOut:
 			timedOut[group]++
 		case netprobe.KindRefused, netprobe.KindFailed:
@@ -713,11 +791,11 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 	var proven, unproven []string
 	for _, g := range k8sSealedGroups {
 		switch {
-		case !has[g]:
-		case timedOut[g] > 0:
+		case tries[g] == 0:
+		case timedOut[g] == tries[g]:
 			proven = append(proven, fmt.Sprintf("%s (%d timed out)", g, timedOut[g]))
 		default:
-			unproven = append(unproven, string(g))
+			unproven = append(unproven, fmt.Sprintf("%s (%d of %d)", g, timedOut[g], tries[g]))
 		}
 	}
 	var why []string
@@ -725,10 +803,17 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		why = append(why, fmt.Sprintf("the control %s did not answer (dns %s, tcp %s%s), so every timeout may be the guest's own network", ctl, res.Control.DNS, res.Control.TCP, k8sSaid(res.Control.Said)))
 	}
 	if len(unproven) > 0 {
-		why = append(why, "no try at "+strings.Join(unproven, ", ")+" timed out")
+		why = append(why, "a group passes only if every try at it timed out, and not every one did at "+strings.Join(unproven, ", "))
+	}
+	if len(intercepted) > 0 {
+		why = append(why, strings.Join(intercepted, ", ")+" answered on a port where the egress gateway answers for every address (the canary "+k8sSealedCanaryAddr+" answered there too), so the answer may be the gateway's, not the target's")
 	}
 	if len(refused) > 0 {
-		why = append(why, strings.Join(refused, ", ")+" "+k8sCrossRefused)
+		r := strings.Join(refused, ", ") + " " + k8sCrossRefused
+		if len(gatewayAnswers) > 0 {
+			r += " (this guest is behind the egress gateway, which refuses what its allow list does not name)"
+		}
+		why = append(why, r)
 	}
 	if len(notRun) > 0 {
 		why = append(why, strings.Join(notRun, ", ")+" not tried")
@@ -737,6 +822,9 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		why = append(why, fmt.Sprintf("%d tries at the guest's own resolver %s left out", ownResolver, res.Self.Resolver))
 	}
 	if !res.Control.Answered() || len(unproven) > 0 || len(proven) == 0 {
+		if len(proven) == 0 && len(unproven) == 0 {
+			why = append([]string{"no target was left to try"}, why...)
+		}
 		return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + strings.Join(why, "; ")}
 	}
 	detail := "no answer from " + strings.Join(proven, ", ") + "; the control " + ctl + " answered"
@@ -808,6 +896,9 @@ func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSeal
 		return run, k8sNotProven{"no node runs sealed confidential sandboxes now (GET /v1/confidential names the profiles " + strings.Join(info.Profiles, ", ") + ")"}
 	}
 	run.Owner = info.Owner
+	// Named before the create: a Ctrl-C while it runs (up to 10 minutes)
+	// may leave a sandbox the server made anyway, with no ID back.
+	note("aerolvm: sealed probe: making sandbox %s; if this run stops before it is deleted, it deletes itself within %s, or run aerolvm delete %s", spec.Create.Name, k8sSealedDestroyAtAge, spec.Create.Name)
 	cctx, cancel := context.WithTimeout(ctx, k8sSealedCreateTimeout)
 	sb, err := client.Create(cctx, spec.Create)
 	cancel()
@@ -870,7 +961,9 @@ func k8sSealedReady(ctx context.Context, sb *microvm.Sandbox, port int) error {
 	deadline := time.Now().Add(k8sSealedReadyTimeout)
 	var last error
 	for {
-		resp, err := sb.ToolboxRequest(ctx, http.MethodGet, fmt.Sprintf("/proxy/%d/health", port), nil, nil, "")
+		pctx, pcancel := context.WithTimeout(ctx, k8sSealedPollTimeout)
+		resp, err := sb.ToolboxRequest(pctx, http.MethodGet, fmt.Sprintf("/proxy/%d/health", port), nil, nil, "")
+		pcancel()
 		if err == nil {
 			_ = resp.Body.Close()
 			return nil

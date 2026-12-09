@@ -775,11 +775,17 @@ the exact results. verify checks the document itself: AWS's root, the
 nonce, the release's PCR0, PCR1, PCR2 and PCR6, the probe's image,
 program and agent (PCR16), the sealed profile (PCR17), the sandbox
 (PCR18), the KMS key, role and issuer (PCR19, when the workers' settings
-show them) and the hand-off (PCR20). A connection or a DNS reply fails
-the rule; only a timeout passes, and only while the control target (STS
-in the KMS key's region by default) answered. A refusal at once, a guest
-that gives no document, or a guest of another release than the CLI's is
-"not proven" (a skip). A pass proves that the wall held for that guest at
+show them), the hand-off (PCR20), and no public key or user data in it:
+the guest's agent signs any nonce for a holder of the toolbox token, the
+worker included, and puts its own key in every such document. A
+connection or a DNS reply fails the rule; each kind of target passes
+only when every try at it timed out, and only while the control target
+(STS in the KMS key's region by default) answered. Behind the egress
+gateway, which answers DNS and TCP 80 and 443 for every address, the
+probe also tries 192.0.2.1 (an address no host uses) on those ports;
+where that answers, a target's answer on the port may be the gateway's
+and is "not proven". A refusal at once, a guest that gives no document,
+or a guest of another release than the CLI's is "not proven" (a skip). A pass proves that the wall held for that guest at
 that time, seen from inside; the worker enforces the wall, so it does
 not prove the worker honest. On a pool without the customer's KMS key no
 server checks the guest's agent, and the detail says so.

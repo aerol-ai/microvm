@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -206,7 +207,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		// A private registry's credential rides in the create.
 		withAuth := spec
 		withAuth.Create.Registry = &models.RegistryAuth{Server: "reg.example.com", Username: "AWS", Password: "tok"}
-		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), withAuth, func(f string, a ...any) { notes = append(notes, f) })
+		run, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), withAuth, func(f string, a ...any) { notes = append(notes, fmt.Sprintf(f, a...)) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,8 +225,56 @@ func TestK8sRunSealedProbe(t *testing.T) {
 			t.Fatalf("the run sent %s (%v)", api.ran, err)
 		}
 		// It waited out one 403 while the expose's push was on its way.
-		if strings.Join(api.exposed, ",") != "8790" || api.healths != 2 || api.destroys != 1 || api.audits != 1 || len(notes) != 1 {
+		if strings.Join(api.exposed, ",") != "8790" || api.healths != 2 || api.destroys != 1 || api.audits != 1 || len(notes) != 2 {
 			t.Fatalf("exposed %v, %d health reads, %d deletes, %d audit reads, notes %q", api.exposed, api.healths, api.destroys, api.audits, notes)
+		}
+		// The sandbox is named before the create, and its ID once made.
+		if !strings.HasPrefix(notes[0], "aerolvm: sealed probe: making sandbox aerolvm-verify-sealed-0a0b0c0d;") || !strings.HasSuffix(notes[0], "or run aerolvm delete aerolvm-verify-sealed-0a0b0c0d") ||
+			!strings.HasPrefix(notes[1], "aerolvm: sealed probe: sandbox sb-probe made;") {
+			t.Fatalf("notes %q", notes)
+		}
+	})
+
+	// A Ctrl-C during the create may leave a sandbox the server made with
+	// no ID back: its name was given first.
+	t.Run("the name before the create", func(t *testing.T) {
+		api := newSealedAPI()
+		api.createStatus, api.createBody = http.StatusGatewayTimeout, `{"error":"upstream timed out"}`
+		var notes []string
+		if _, err := k8sRunSealedProbe(context.Background(), sealedClient(t, api), spec, func(f string, a ...any) { notes = append(notes, fmt.Sprintf(f, a...)) }); err == nil {
+			t.Fatal("a failed create gave no error")
+		}
+		if len(notes) != 1 || !strings.Contains(notes[0], "making sandbox aerolvm-verify-sealed-0a0b0c0d") || api.created == nil {
+			t.Fatalf("notes %q (create sent: %v)", notes, api.created != nil)
+		}
+	})
+
+	// One health read that hangs cannot hold the wait past its own limit.
+	t.Run("a health read that hangs", func(t *testing.T) {
+		poll := k8sSealedPollTimeout
+		k8sSealedPollTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { k8sSealedPollTimeout = poll })
+		api := newSealedAPI()
+		client := sealedClient(t, api)
+		hang := make(chan struct{})
+		t.Cleanup(func() { close(hang) }) // before the server's Close (cleanups run last first)
+		api.onHealth = func() { <-hang }
+		done := make(chan error, 1)
+		go func() {
+			_, err := k8sRunSealedProbe(context.Background(), client, spec, func(string, ...any) {})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			var np k8sNotProven
+			if !errors.As(err, &np) || !strings.Contains(np.Error(), "did not answer through the toolbox port proxy") {
+				t.Fatalf("err %v, want not proven: the port did not answer", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the wait hung on one health read")
+		}
+		if api.destroys != 1 {
+			t.Fatalf("%d deletes, want 1", api.destroys)
 		}
 	})
 

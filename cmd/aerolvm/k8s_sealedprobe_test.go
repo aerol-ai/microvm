@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -81,6 +82,7 @@ func TestK8sSealedTargets(t *testing.T) {
 	pods := []k8sPod{sealedWorker(t, "c-0", "conf", "node-c0", "10.0.1.5"), sealedServer(t, "10.0.2.7")}
 	got, dropped := k8sSealedTargets(pods, []string{"172.20.0.1:443", "10.0.9.9:6443", "bad"}, []string{"10.0.3.3:53"})
 	want := []string{
+		"the canary 192.0.2.1:53/udp", "the canary 192.0.2.1:53/tcp", "the canary 192.0.2.1:80/tcp", "the canary 192.0.2.1:443/tcp",
 		"the worker 10.0.1.5:2220/tcp", "the worker 10.0.1.5:8080/tcp",
 		"the worker 10.0.2.7:2220/tcp", "the worker 10.0.2.7:7946/tcp", "the worker 10.0.2.7:8080/tcp",
 		"the worker @gateway:2220/tcp", "the worker @gateway:8080/tcp",
@@ -105,6 +107,12 @@ func TestK8sSealedTargets(t *testing.T) {
 	got, dropped = k8sSealedTargets(many, nil, nil)
 	if len(got) != netprobe.MaxTargets || dropped == 0 {
 		t.Fatalf("%d targets, %d dropped", len(got), dropped)
+	}
+	// The cut never drops a canary.
+	for i, c := range k8sSealedCanaries {
+		if got[i].group != k8sGroupCanary || got[i].Target != c {
+			t.Fatalf("target %d is %s %s, want the canary %s", i, got[i].group, got[i].Target, c)
+		}
 	}
 }
 
@@ -327,13 +335,16 @@ func newSealedFixture(t *testing.T) *sealedFixture {
 	t.Cleanup(func() { k8sNitroRoot = old })
 	f := &sealedFixture{t: t, ca: ca, now: now}
 	command := netprobe.Command(netprobe.DefaultPort, netprobe.KeyDigest("k"), netprobe.DefaultMaxLife)
-	f.targets = []k8sSealedTarget{
+	for _, c := range k8sSealedCanaries {
+		f.targets = append(f.targets, k8sSealedTarget{c, k8sGroupCanary})
+	}
+	f.targets = append(f.targets, []k8sSealedTarget{
 		{netprobe.Target{Addr: "10.0.1.5", Port: 8080, Proto: "tcp"}, k8sGroupWorker},
 		{netprobe.Target{Addr: netprobe.GatewayPlaceholder, Port: 8080, Proto: "tcp"}, k8sGroupWorker},
 		{netprobe.Target{Addr: "10.0.3.3", Port: 53, Proto: "udp"}, k8sGroupPod},
 		{netprobe.Target{Addr: "172.20.0.1", Port: 443, Proto: "tcp"}, k8sGroupAPI},
 		{netprobe.Target{Addr: "169.254.169.254", Port: 80, Proto: "tcp"}, k8sGroupMetadata},
-	}
+	}...)
 	control := netprobe.Control{Host: "sts.eu-west-1.amazonaws.com", Port: 443}
 	f.spec = k8sSealedSpec{Port: netprobe.DefaultPort, Run: netprobe.Request{Key: "k", Nonce: bytes.Repeat([]byte{3}, netprobe.NonceSize), Control: control}}
 	for _, tg := range f.targets {
@@ -369,15 +380,79 @@ func newSealedFixture(t *testing.T) *sealedFixture {
 // run is the guest's answer to f's request: the results as raw, and a
 // document over them made at stamp.
 func (f *sealedFixture) run(raw []byte, stamp time.Time) k8sSealedRun {
+	return f.sign(raw, nitroattesttest.Doc{Timestamp: stamp})
+}
+
+// sign is run with the document's fields as d gives them; a field d
+// leaves empty is the honest one (now, f's PCRs, the binding of raw).
+func (f *sealedFixture) sign(raw []byte, d nitroattesttest.Doc) k8sSealedRun {
 	if raw == nil {
 		var err error
 		if raw, err = json.Marshal(f.res); err != nil {
 			f.t.Fatal(err)
 		}
 	}
-	doc := f.ca.Sign(f.t, nitroattesttest.Doc{Timestamp: stamp, PCRs: f.pcrs, Nonce: netprobe.Binding(f.spec.Run.Nonce, raw)})
+	if d.Timestamp.IsZero() {
+		d.Timestamp = f.now
+	}
+	if d.PCRs == nil {
+		d.PCRs = f.pcrs
+	}
+	if d.Nonce == nil {
+		d.Nonce = netprobe.Binding(f.spec.Run.Nonce, raw)
+	}
+	doc := f.ca.Sign(f.t, d)
 	return k8sSealedRun{SandboxID: "sb-probe", Profile: confidential.ProfileSealed, Answer: netprobe.Answer{Results: raw, Document: doc},
 		Sent: f.now.Add(-time.Second), Got: f.now.Add(time.Second)}
+}
+
+// The reviewer's forgeries (review of #1709): what a host that runs the
+// worker can hand verify in place of the probe's answer. None passes.
+func TestK8sSealedVerdictRefusesForgeries(t *testing.T) {
+	name := k8sSealedRuleName()
+	cases := []struct {
+		name string
+		edit func(f *sealedFixture) k8sSealedRun
+		says string
+	}{
+		// POST /admin/identity/attest with nonce = Binding(verify's nonce,
+		// made-up results): this very guest, after the hand-off, with the
+		// agent's key in the document.
+		{"the agent's document on made-up results", func(f *sealedFixture) k8sSealedRun {
+			return f.sign(nil, nitroattesttest.Doc{PublicKey: bytes.Repeat([]byte{0x30}, 294)})
+		}, "carries a public key"},
+		{"user data", func(f *sealedFixture) k8sSealedRun { return f.sign(nil, nitroattesttest.Doc{UserData: []byte("x")}) }, "carries user data"},
+		{"verify's nonce, not the binding", func(f *sealedFixture) k8sSealedRun {
+			return f.sign(nil, nitroattesttest.Doc{Nonce: f.spec.Run.Nonce})
+		}, "does not check"},
+		{"an older run's document", func(f *sealedFixture) k8sSealedRun {
+			raw, _ := json.Marshal(f.res)
+			return f.sign(raw, nitroattesttest.Doc{Nonce: netprobe.Binding(bytes.Repeat([]byte{7}, netprobe.NonceSize), raw)})
+		}, "does not check"},
+		{"an expired signing certificate", func(f *sealedFixture) k8sSealedRun {
+			f.ca = nitroattesttest.NewCA(t, f.now.Add(-2*time.Hour), f.now.Add(-time.Minute))
+			k8sNitroRoot = f.ca.RootSHA256()
+			return f.sign(nil, nitroattesttest.Doc{})
+		}, "does not check"},
+		{"PCR1 of another guest", func(f *sealedFixture) k8sSealedRun {
+			f.pcrs[1] = bytes.Repeat([]byte{8}, 48)
+			return f.sign(nil, nitroattesttest.Doc{})
+		}, "(PCR1 "},
+		{"another control in the results", func(f *sealedFixture) k8sSealedRun {
+			f.res.Control.Host = "example.com"
+			return f.sign(nil, nitroattesttest.Doc{})
+		}, "not for this request"},
+		{"no PCR16", func(f *sealedFixture) k8sSealedRun { delete(f.pcrs, 16); return f.sign(nil, nitroattesttest.Doc{}) }, "PCR16"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedFixture(t)
+			c := k8sSealedVerdict(name, f.spec, tc.edit(f), f.targets, f.want)
+			if c.Result == k8sPass || !strings.Contains(c.Detail, tc.says) {
+				t.Fatalf("%s: %s", c.Result, c.Detail)
+			}
+		})
+	}
 }
 
 // verify checks the guest's document itself, and a result that is not the
@@ -432,7 +507,36 @@ func TestK8sSealedVerdict(t *testing.T) {
 			r.Profile = confidential.ProfileOpen
 			return r
 		}, k8sFail, `runs the "open" profile`},
-		{"results for another request", func(f *sealedFixture) k8sSealedRun { f.res.Tries[0].Addr = "10.9.9.9"; return f.run(nil, f.now) }, k8sFail, "is 10.9.9.9:8080/tcp, not the asked 10.0.1.5:8080/tcp"},
+		{"results for another request", func(f *sealedFixture) k8sSealedRun {
+			f.res.Tries[len(k8sSealedCanaries)].Addr = "10.9.9.9"
+			return f.run(nil, f.now)
+		}, k8sFail, "is 10.9.9.9:8080/tcp, not the asked 10.0.1.5:8080/tcp"},
+		{"a canary left out of the results", func(f *sealedFixture) k8sSealedRun { f.res.Tries[0].Addr = "10.9.9.9"; return f.run(nil, f.now) }, k8sFail, "is 10.9.9.9:53/udp, not the asked 192.0.2.1:53/udp"},
+		// The agent signs any nonce the host sends, and its documents
+		// always carry its key: one on Binding(nonce, made-up results) is
+		// a real document of this very guest.
+		{"the agent's document, on the host's results", func(f *sealedFixture) k8sSealedRun {
+			return f.sign(nil, nitroattesttest.Doc{PublicKey: bytes.Repeat([]byte{0x30}, 294)})
+		}, k8sFail, "the attestation document is not the probe's: the document carries a public key"},
+		{"user data in the document", func(f *sealedFixture) k8sSealedRun {
+			return f.sign(nil, nitroattesttest.Doc{UserData: []byte("x")})
+		}, k8sFail, "the attestation document is not the probe's: the document carries user data"},
+		{"another release's guest, by PCR1", func(f *sealedFixture) k8sSealedRun { f.pcrs[1] = bytes.Repeat([]byte{8}, 48); return f.run(nil, f.now) }, k8sSkip, "(PCR1 0808080808080808...)"},
+		// A guest behind the egress gateway, as on a default install with
+		// KMS: the gateway answers DNS and 80/443 for every address, the
+		// canaries with it. The worker's own ports time out.
+		{"a run behind the egress gateway", func(f *sealedFixture) k8sSealedRun {
+			for i := range f.res.Tries {
+				if i < len(k8sSealedCanaries) || f.res.Tries[i].Port == 53 || f.res.Tries[i].Port == 80 || f.res.Tries[i].Port == 443 {
+					f.res.Tries[i].Kind, f.res.Tries[i].Said = netprobe.KindAnswered, "the gateway"
+				}
+			}
+			return f.run(nil, f.now)
+		}, k8sSkip, "10.0.3.3:53/udp (the gateway), 172.20.0.1:443/tcp (the gateway), 169.254.169.254:80/tcp (the gateway) answered on a port where the egress gateway answers for every address"},
+		{"an answer the gateway would not give", func(f *sealedFixture) k8sSealedRun {
+			f.res.Tries[7].Kind = netprobe.KindAnswered
+			return f.run(nil, f.now)
+		}, k8sFail, "reached 172.20.0.1:443/tcp"},
 		{"a try left out", func(f *sealedFixture) k8sSealedRun { f.res.Tries = f.res.Tries[1:]; return f.run(nil, f.now) }, k8sFail, "not for this request"},
 		{"the agent not read", func(f *sealedFixture) k8sSealedRun { f.res.Self.AgentSHA256 = ""; return f.run(nil, f.now) }, k8sSkip, "could not read the guest's agent"},
 		{"PCR19 not known", func(f *sealedFixture) k8sSealedRun {
@@ -460,41 +564,68 @@ func TestK8sSealedVerdict(t *testing.T) {
 }
 
 // The tries are graded as the cross-worker probe grades them: a reply
-// fails; only a timeout passes, and only with the control answered; a
-// refusal at once proves nothing.
+// fails; a group passes only when every try at it timed out, and only with
+// the control answered; a refusal at once proves nothing. Behind the
+// egress gateway, a reply on a port where the canary answered too may be
+// the gateway's: it proves nothing either way.
 func TestK8sGradeSealed(t *testing.T) {
 	name := k8sSealedRuleName()
 	targets := []k8sSealedTarget{
+		{netprobe.Target{Addr: k8sSealedCanaryAddr, Port: 53, Proto: "udp"}, k8sGroupCanary},
+		{netprobe.Target{Addr: k8sSealedCanaryAddr, Port: 443, Proto: "tcp"}, k8sGroupCanary},
 		{netprobe.Target{Addr: "10.0.1.5", Port: 8080, Proto: "tcp"}, k8sGroupWorker},
+		{netprobe.Target{Addr: "10.0.1.5", Port: 2220, Proto: "tcp"}, k8sGroupWorker},
 		{netprobe.Target{Addr: "10.0.3.3", Port: 53, Proto: "udp"}, k8sGroupPod},
 		{netprobe.Target{Addr: "172.16.0.1", Port: 53, Proto: "udp"}, k8sGroupPod},
+		{netprobe.Target{Addr: "172.20.0.1", Port: 443, Proto: "tcp"}, k8sGroupAPI},
 	}
 	answered := netprobe.ControlResult{Control: netprobe.Control{Host: "c", Port: 443}, DNS: netprobe.KindAnswered, TCP: netprobe.KindAnswered}
-	results := func(control netprobe.ControlResult, kinds ...netprobe.Kind) netprobe.Results {
+	// results: every try timed out but those named.
+	results := func(control netprobe.ControlResult, kinds map[int]netprobe.Kind) netprobe.Results {
 		r := netprobe.Results{Self: netprobe.Self{Resolver: "172.16.0.1"}, Control: control}
-		for i, k := range kinds {
-			r.Tries = append(r.Tries, netprobe.Try{Target: targets[i].Target, Kind: k, Said: "x"})
+		for i, tg := range targets {
+			r.Tries = append(r.Tries, netprobe.Try{Target: tg.Target, Kind: cmp.Or(kinds[i], netprobe.KindTimedOut), Said: "x"})
 		}
 		return r
 	}
+	type kinds = map[int]netprobe.Kind
+	A, R, F, N := netprobe.KindAnswered, netprobe.KindRefused, netprobe.KindFailed, netprobe.KindNotRun
 	cases := []struct {
 		name   string
 		res    netprobe.Results
 		result string
 		says   string
 	}{
-		{"all walled, the own resolver left out", results(answered, netprobe.KindTimedOut, netprobe.KindTimedOut, netprobe.KindAnswered), k8sPass, "1 tries at the guest's own resolver 172.16.0.1 left out"},
-		{"a reply", results(answered, netprobe.KindTimedOut, netprobe.KindAnswered, netprobe.KindTimedOut), k8sFail, "reached 10.0.3.3:53/udp (x)"},
-		{"a reply with the control down still fails", results(netprobe.ControlResult{DNS: netprobe.KindTimedOut}, netprobe.KindAnswered, netprobe.KindTimedOut, netprobe.KindTimedOut), k8sFail, "reached"},
-		{"refused at once", results(answered, netprobe.KindTimedOut, netprobe.KindRefused, netprobe.KindTimedOut), k8sSkip, "no try at another pod timed out; 10.0.3.3:53/udp refused at once"},
-		{"the control did not answer", results(netprobe.ControlResult{Control: netprobe.Control{Host: "c", Port: 443}, DNS: netprobe.KindAnswered, TCP: netprobe.KindTimedOut, Said: "no answer"}, netprobe.KindTimedOut, netprobe.KindTimedOut, netprobe.KindTimedOut), k8sSkip, "the control c:443 did not answer (dns answered, tcp timed_out: no answer)"},
-		{"not run", results(answered, netprobe.KindNotRun, netprobe.KindTimedOut, netprobe.KindTimedOut), k8sSkip, "10.0.1.5:8080/tcp not tried"},
-		{"failed before the timeout", results(answered, netprobe.KindFailed, netprobe.KindTimedOut, netprobe.KindTimedOut), k8sSkip, "no try at the worker timed out"},
+		{"all walled, the own resolver left out", results(answered, kinds{5: A}), k8sPass, "no answer from the worker (2 timed out), another pod (1 timed out), the Kubernetes API (1 timed out); the control c:443 answered; 1 tries at the guest's own resolver 172.16.0.1 left out"},
+		{"a reply", results(answered, kinds{4: A}), k8sFail, "reached 10.0.3.3:53/udp (x)"},
+		{"a reply with the control down still fails", results(netprobe.ControlResult{DNS: netprobe.KindTimedOut}, kinds{2: A}), k8sFail, "reached"},
+		{"refused at once", results(answered, kinds{4: R}), k8sSkip, "not every one did at another pod (0 of 1); 10.0.3.3:53/udp refused at once"},
+		{"one of a group's two tries refused", results(answered, kinds{3: R}), k8sSkip, "not every one did at the worker (1 of 2); 10.0.1.5:2220/tcp refused at once"},
+		{"the control did not answer", results(netprobe.ControlResult{Control: netprobe.Control{Host: "c", Port: 443}, DNS: netprobe.KindAnswered, TCP: netprobe.KindTimedOut, Said: "no answer"}, nil), k8sSkip, "the control c:443 did not answer (dns answered, tcp timed_out: no answer)"},
+		{"not run", results(answered, kinds{2: N}), k8sSkip, "10.0.1.5:8080/tcp not tried"},
+		{"failed before the timeout", results(answered, kinds{2: F}), k8sSkip, "not every one did at the worker (1 of 2)"},
+		{"a reply where the canary answered too", results(answered, kinds{0: A, 4: A}), k8sSkip, "10.0.3.3:53/udp (x) answered on a port where the egress gateway answers for every address (the canary 192.0.2.1 answered there too), so the answer may be the gateway's"},
+		{"the canary answered, the try timed out", results(answered, kinds{1: A}), k8sPass, "the Kubernetes API (1 timed out)"},
+		{"a reply on a port whose canary timed out", results(answered, kinds{0: A, 6: A}), k8sFail, "reached 172.20.0.1:443/tcp (x)"},
+		{"a reply where the canary was refused", results(answered, kinds{1: R, 6: A}), k8sFail, "reached 172.20.0.1:443/tcp (x)"},
+		{"a refusal behind the gateway", results(answered, kinds{0: A, 3: R}), k8sSkip, "10.0.1.5:2220/tcp refused at once; the network may reject rather than drop (this guest is behind the egress gateway, which refuses what its allow list does not name)"},
+		{"the canaries' own replies fail nothing", results(answered, kinds{0: A, 1: A}), k8sPass, "no answer from the worker (2 timed out)"},
 	}
 	for _, tc := range cases {
-		if c := k8sGradeSealed(name, tc.res, targets); c.Result != tc.result || !strings.Contains(c.Detail, tc.says) {
+		c := k8sGradeSealed(name, tc.res, targets)
+		if c.Result != tc.result || !strings.Contains(c.Detail, tc.says) {
 			t.Errorf("%s: %s: %s", tc.name, c.Result, c.Detail)
 		}
+		// A canary is never a target: its own try is in no line.
+		if strings.Contains(c.Detail, k8sSealedCanaryAddr+":") {
+			t.Errorf("%s: a canary's try is in the line: %s", tc.name, c.Detail)
+		}
+	}
+	// Only canaries and the own resolver: nothing is proven.
+	only := targets[:2]
+	r := netprobe.Results{Control: answered, Tries: []netprobe.Try{{Target: only[0].Target, Kind: A}, {Target: only[1].Target, Kind: netprobe.KindTimedOut}}}
+	if c := k8sGradeSealed(name, r, only); c.Result != k8sSkip || !strings.HasPrefix(c.Detail, "not proven: no target was left to try") {
+		t.Errorf("only canaries: %s: %s", c.Result, c.Detail)
 	}
 }
 
