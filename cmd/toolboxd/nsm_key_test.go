@@ -15,6 +15,9 @@ import (
 	"github.com/aerol-ai/microvm/internal/netprobe"
 )
 
+// nsmImportPath is the NSM client the agent may reach the device through.
+const nsmImportPath = "github.com/aerol-ai/microvm/pkg/nsm"
+
 // Every document this agent asks the NSM for carries a public key. That
 // is what tells the agent's documents from a sealed probe's
 // (internal/netprobe CheckDocumentFields): the agent signs any nonce the
@@ -23,9 +26,6 @@ import (
 // the one route that asks today puts its key in, and the source has no
 // other way to the NSM, so a new route that asks for a document must be
 // listed here, by someone who has read this.
-// nsmImportPath is the NSM client the agent may reach the device through.
-const nsmImportPath = "github.com/aerol-ai/microvm/pkg/nsm"
-
 func TestAgentDocumentsCarryAKey(t *testing.T) {
 	withProfile(t, profileSealed)
 	f := withFakeNSM(t)
