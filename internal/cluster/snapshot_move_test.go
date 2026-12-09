@@ -1055,14 +1055,14 @@ func TestEvacuateNodeMovesAConfidentialSandboxByItsDisk(t *testing.T) {
 	self, _ := c.gossip.lookupMember(c.nodeID)
 	self.Role = config.NodeRoleMixed
 	self.Capacity = room
-	self.Capacity.ConfidentialGuests = true
+	self.Capacity.ConfidentialGuests, self.Capacity.ConfidentialProfile = true, "sealed"
 	worker := Member{NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}
 	seedGossipView(t, c, []Member{self, worker})
 
 	c.fsm.activeFV.Store(confidentialRecordFSMOpsVersion)
 	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	spec := models.CreateSandboxRequest{Image: image, CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
-		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}, Confidential: &models.ConfidentialRequest{}}
 	for _, cmd := range []command{
 		{Op: opReserve, SandboxID: "sb-conf", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-conf", Spec: &spec,
 			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image},
@@ -1093,7 +1093,7 @@ func TestEvacuateNodeMovesAConfidentialSandboxByItsDisk(t *testing.T) {
 		t.Fatalf("pass with no confidential worker = %+v, source calls %v", res, source.calls)
 	}
 
-	worker.Capacity.ConfidentialGuests = true
+	worker.Capacity.ConfidentialGuests, worker.Capacity.ConfidentialProfile = true, "sealed"
 	seedGossipView(t, c, []Member{self, worker})
 	res, err = c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
 	if err != nil {
@@ -1131,7 +1131,7 @@ func kmsMoveFleet(t *testing.T, name string) (c *Cluster, source *fakeSnapshotMo
 	c.moves.peers = map[string]MoveHandler{"wkr-b": &fakeSnapshotMoves{}}
 	c.moves.mu.Unlock()
 	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true,
-		SupportedRuntimes: []string{models.RuntimeFirecracker, models.RuntimeFirecrackerNitro}, ConfidentialGuests: true}
+		SupportedRuntimes: []string{models.RuntimeFirecracker, models.RuntimeFirecrackerNitro}, ConfidentialGuests: true, ConfidentialProfile: "sealed"}
 	self, _ := c.gossip.lookupMember(c.nodeID)
 	self.Role = config.NodeRoleMixed
 	self.Capacity = room
@@ -1145,7 +1145,7 @@ func kmsMoveFleet(t *testing.T, name string) (c *Cluster, source *fakeSnapshotMo
 	c.fsm.activeFV.Store(confidentialRecordFSMOpsVersion)
 	const image = "registry.example/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 	spec := models.CreateSandboxRequest{Image: image, CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
-		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}}
+		Identity: &models.IdentityRequest{RoleTag: "deploy", AWSRoleARN: "arn:aws:iam::111122223333:role/r"}, Confidential: &models.ConfidentialRequest{}}
 	for _, cmd := range []command{
 		{Op: opReserve, SandboxID: "sb-conf", OwnerNodeID: c.nodeID, OwnerAPIURL: "http://" + c.nodeID, IncarnationID: "inc-sb-conf", Spec: &spec,
 			ExpiresUnix: time.Now().Add(time.Hour).Unix(), Confidential: true, ConfidentialImage: image},

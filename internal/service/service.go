@@ -2039,7 +2039,17 @@ func (s *Service) restoreCompatStateAfterRecreate(ctx context.Context, id string
 	}
 }
 
+// replayClusterExposedPorts exposes again a recreated sandbox's ports: a
+// failover recreate's, whose owner watcher tries a failed one again.
 func (s *Service) replayClusterExposedPorts(ctx context.Context, id string, exposedPorts map[int]cluster.ExposedPortRoute) error {
+	return s.replayExposedPorts(ctx, id, exposedPorts, "cluster: re-expose after recreate failed; owner watcher will retry")
+}
+
+// replayExposedPorts exposes each of exposedPorts again on id, as the
+// placement records it, and returns the first error. failMsg is the log
+// line of a port that failed, which says what, if anything, tries it
+// again: that depends on the caller.
+func (s *Service) replayExposedPorts(ctx context.Context, id string, exposedPorts map[int]cluster.ExposedPortRoute, failMsg string) error {
 	var firstErr error
 	for port, route := range exposedPorts {
 		if _, err := s.exposePort(ctx, id, port, route.Protocol, route.Visibility, route.HostPort); err != nil {
@@ -2051,7 +2061,7 @@ func (s *Service) replayClusterExposedPorts(ctx context.Context, id string, expo
 					"sandbox_id", id, "port", port)
 				continue
 			}
-			s.logger.Warn("cluster: re-expose after recreate failed; owner watcher will retry",
+			s.logger.Warn(failMsg,
 				"sandbox_id", id, "port", port, "protocol", route.Protocol, "host_port", route.HostPort, "err", err)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("replay exposed port %d: %w", port, err)
@@ -2355,6 +2365,16 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	// reads only, so no boot-path cost.
 	if err := s.checkConfidentialCreate(&req, idOverride); err != nil {
 		return nil, err
+	}
+	// A firecracker-nitro create without the field: no command, and not on
+	// a confidential node (confidential.go). Field reads only. A failover
+	// recreate or a move replays a spec whose node placement chose (a
+	// sandbox a server recorded as confidential goes back to a
+	// confidential node): refusing it would only lose the sandbox.
+	if !isStoredSpecReplay(ctx) {
+		if err := s.refuseNitroPlainCreate(&req); err != nil {
+			return nil, err
+		}
 	}
 	clock.Mark("svc_validate")
 
@@ -3774,8 +3794,10 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	// path writes its row here, so each timed create has the stage, inside
 	// a different parent: svc_persist_row on the Firecracker path,
 	// svc_persist on the container path, and none on the WASM and isolate
-	// paths, which time no persist stage of their own. Boot path: as the
-	// Clock's in createSandbox.
+	// paths, which time no persist stage of their own. The store splits it
+	// in three, just before it: store_insert_wait (the wait for the one
+	// writer connection), store_insert_exec and store_insert_commit
+	// (store.Create). Boot path: as the Clock's in createSandbox.
 	insert := createtiming.StartClock(ctx)
 	if err := s.store.CreateWithSealedEnv(ctx, sandbox, sealed); err != nil {
 		return err
@@ -9373,14 +9395,15 @@ func (s *Service) syncAllowedPorts(ctx context.Context, sandbox *models.Sandbox)
 		s.syncIsolateAllowedPorts(ctx, sandbox)
 		return
 	}
-	cr, err := s.containerRuntimeForSandbox(sandbox)
-	if err != nil {
+	push, ok := s.allowedPortsPush(ctx, sandbox)
+	if !ok {
 		return
 	}
 	unlock := s.allowlistLocks.lock(sandbox.ID)
 	defer unlock()
 	exposed := sandbox.ExposedPorts
 	if s.store != nil {
+		var err error
 		if exposed, err = s.store.ListPorts(ctx, sandbox.ID); err != nil {
 			// Push nothing rather than the old copy; the next push fixes it.
 			s.logger.Warn("allowed ports not synced: could not read the exposed ports", "sandbox_id", sandbox.ID, "error", err)
@@ -9388,9 +9411,33 @@ func (s *Service) syncAllowedPorts(ctx context.Context, sandbox *models.Sandbox)
 		}
 	}
 	s.afterRouteGateRead(gateReadAllowlist)
-	if err := cr.PushAllowedPorts(ctx, sandbox.ContainerIP, sandbox.ToolboxToken, toolboxProxyPorts(exposed)); err != nil {
+	if err := push(toolboxProxyPorts(exposed)); err != nil {
 		s.logger.Warn("failed to sync allowed ports", "sandbox_id", sandbox.ID, "error", err)
 	}
+}
+
+// allowedPortsPush is how the sandbox's runtime takes its toolbox's port
+// list: by sandbox for one whose toolbox answers only on a channel of its
+// own (pod mode, runtime.SandboxPortsPusher), else by container address.
+// A runtime with neither takes none.
+func (s *Service) allowedPortsPush(ctx context.Context, sandbox *models.Sandbox) (func([]int) error, bool) {
+	rt, err := s.runtimeForSandbox(sandbox)
+	if err != nil {
+		return nil, false
+	}
+	if p, ok := runtime.AsSandboxPortsPusher(rt); ok {
+		ref := s.runtimeRef(sandbox)
+		return func(ports []int) error {
+			return p.PushSandboxAllowedPorts(ctx, ref, sandbox.ToolboxToken, ports)
+		}, true
+	}
+	cr, ok := runtime.AsContainerRuntime(rt)
+	if !ok {
+		return nil, false
+	}
+	return func(ports []int) error {
+		return cr.PushAllowedPorts(ctx, sandbox.ContainerIP, sandbox.ToolboxToken, ports)
+	}, true
 }
 
 // maxMaskRequestHostLen bounds the stored value at the DNS name maximum so a

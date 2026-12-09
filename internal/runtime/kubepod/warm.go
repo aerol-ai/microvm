@@ -298,7 +298,7 @@ func (d *Driver) tryWarm(ctx context.Context, req models.CreateSandboxRequest, w
 	// command, as at a cold create; a failed attach starts nothing.
 	err = sbruntime.NotifyAddressReady(ctx, c.ip)
 	if err == nil {
-		err = d.handOverFn(ctx, c.pod, c.ip, sandboxID, token, req.Env)
+		err = d.handOverFresh(ctx, c.pod, c.ip, sandboxID, token, req.Env)
 	}
 	if err != nil {
 		sbruntime.NotifyReleasingAddress(ctx, c.ip)

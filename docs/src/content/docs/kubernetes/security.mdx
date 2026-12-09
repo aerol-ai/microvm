@@ -271,13 +271,13 @@ It exits 1 if any rule fails:
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
 
 - your [create policy](/enterprise/create-policy/) does not allow that runtime;
-- the runtime's pool runs only sealed [confidential sandboxes](/confidential-sandboxes/). The server cannot run a command in a sealed sandbox, so no test can run there. Verify reads this from the workers' settings and makes no test sandbox in that pool. A confidential Nitro pool with your KMS key works this way.
+- every pool that offers the runtime runs only [confidential sandboxes](/confidential-sandboxes/) (`nitroMode: confidential`, sealed or open). Such a pool takes only creates with `confidential`, and the test sandbox is a plain create, so the server never puts it there. Verify reads this from the workers' settings and makes no test sandbox.
 
 A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
 
-If you run a plain Nitro pool beside a sealed one, for example while you roll out a change, the `firecracker-nitro` test sandbox may land on the sealed pool. Then the line fails, because the plain pool went untested. Run verify again.
+If you run a plain Nitro pool beside a confidential one, for example while you roll out a change, the `firecracker-nitro` test sandbox always lands on the plain pool, so only the plain pool's walls are tested.
 
-If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If that sandbox lands on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested.
+If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If the server finds no Nitro node in direct mode (`409 placement_unsatisfiable`), or a server on an older build puts the sandbox on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested. If the workers' settings show a pool in direct mode and the server still finds no node in direct mode, the line fails: that pool's workers took no test sandbox, so its walls went untested.
 
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
 
