@@ -386,7 +386,7 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 // can lead in that term, so the "hop" write really was forwarded.
 func onLeaderAndFollower(t *testing.T, a, b *Cluster, write func(c *Cluster, path string) error) (local, hop error) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(writeAfterVoterJoinsWait)
 	for {
 		leader, follower := a, b
 		leading, term := a.leaderTerm()
@@ -402,7 +402,7 @@ func onLeaderAndFollower(t *testing.T, a, b *Cluster, write func(c *Cluster, pat
 			}
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("no node led one term through both writes in 20 s (last: local %v, hop %v)", local, hop)
+			t.Fatalf("no node led one term through both writes in %s (last: local %v, hop %v)", writeAfterVoterJoinsWait, local, hop)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
