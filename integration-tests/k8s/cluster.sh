@@ -254,9 +254,13 @@ apply_retry_wait="${CLUSTER_APPLY_RETRY_WAIT:-30}"
 # only come again, and "Failed to save state" means the state is stale, so
 # a second apply would make again what the first made. A line Terraform
 # wraps so that the mark or the phrase is on the next line does not match
-# either, and stops up as before.
+# either, and stops up as before. Any real HTTP status from AWS on any line
+# ("StatusCode: 4xx/5xx", say in a later line of one error that joins
+# several) means AWS answered something, so it stops up too; and output
+# with no "Error: " line at all (a crash log) is no network error.
 tf_transient() {
   local all net hit
+  ! grep -qE 'StatusCode: [1-9]' "$1" || return 0
   all="$(grep -cE 'Error: ' "$1" || true)"
   net="$(grep -E 'Error: ' "$1" | grep -E "$TF_NO_ANSWER" | grep -cE "$TF_TRANSIENT" || true)"
   (( all > 0 && all == net )) || return 0

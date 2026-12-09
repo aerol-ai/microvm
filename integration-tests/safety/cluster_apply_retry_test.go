@@ -184,6 +184,14 @@ echo '` + accessDenied + `' >&2; exit 1`, 2, "AccessDeniedException"},
 		// second apply would make again what the first made.
 		{"a network error and a state not saved", applyFails(1, m2e1209a+"\nError: Failed to save state: open terraform.tfstate: permission denied"), 1,
 			"Error: Failed to save state"},
+		// One error over two lines (joined errors): a network error first,
+		// then a real answer from AWS. Any real HTTP status stops the retry.
+		{"one error with a network error and a real answer on a later line", applyFails(1, m2e1209a+"\n  operation error EKS: CreateCluster, https response error StatusCode: 403, RequestID: 0f0f, AccessDeniedException: not authorized"), 1,
+			"StatusCode: 403"},
+		// A crash log: no "Error: " line, though a mark and a phrase are
+		// there. Not a network error Terraform reported, so no retry.
+		{"a crash log with no Error line", applyFails(1, `panic: runtime error: request send failed, StatusCode: 0, dial tcp: lookup sts.us-east-1.amazonaws.com: no such host`), 1,
+			"panic: runtime error"},
 		// A state that cannot be read: tainted resources cannot be ruled
 		// out, so no retry.
 		{"a network error and a state that cannot be read", `s=$(echo "$*" | sed -n 's/.*-state=\([^ ]*\).*/\1/p')
