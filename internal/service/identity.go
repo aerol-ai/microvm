@@ -443,16 +443,25 @@ const identityNextKeyClockSkew = 5 * time.Minute
 // whose clock had jumped ahead, which would hold every rotation off until
 // then) is replaced, never made active.
 func (s *Service) identityNextKeyUsable(rec cloudidentity.KeyRecord) bool {
+	_, ok := s.openUsableIdentityNextKey(rec)
+	return ok
+}
+
+// openUsableIdentityNextKey is identityNextKeyUsable, and returns the key
+// it opened. The open (decrypt, parse, check against the record) is most of
+// the check's cost, so a caller that then uses the key (a release nonce
+// under the next key) takes this one rather than opening it again.
+func (s *Service) openUsableIdentityNextKey(rec cloudidentity.KeyRecord) (*rsa.PrivateKey, bool) {
 	if time.Unix(0, rec.NotBeforeUnixNano).Sub(s.identityNow()) > cloudidentity.MaxNextKeyLead+identityNextKeyClockSkew {
-		return false
+		return nil, false
 	}
 	if rec.Seal != cloudidentity.SealServer {
 		if sealer, err := s.identityServerSealer(); err != nil || sealer != nil {
-			return false
+			return nil, false
 		}
 	}
-	_, err := s.openIdentityKey(rec)
-	return err == nil
+	key, err := s.openIdentityKey(rec)
+	return key, err == nil
 }
 
 // ensureIdentityNextKey adds the next key when the set has an active key and

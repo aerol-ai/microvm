@@ -45,26 +45,30 @@ func TestFSMOpsVersionGatesAreUnique(t *testing.T) {
 	}
 }
 
-// The check refuses each way a second feature could take a version
-// unseen: another gate's name, a sum, brackets, a conversion, iota, a var,
-// and a constant with another kind of name used where gates are used.
+// The check refuses each form below that could let a second feature take
+// a version unseen. It does not see every form: checkFSMOpsVersionGates
+// lists the ones it misses.
 func TestFSMOpsVersionGateCheckRefusesHiddenVersions(t *testing.T) {
 	const base = `package cluster
 const fsmOpsVersion = 3
 const (
 	aFSMOpsVersion = 1
-	bFSMOpsVersion = 2
+	tokenPortFSMOpsVersion = 2
 	cFSMOpsVersion = 3
 	CFSMOpsVersion = cFSMOpsVersion
 )
 func (c *Cluster) gated(min int) error { return c.raftServersSupport(min, "x") }
-func (c *Cluster) uses() { c.raftServersSupport(cFSMOpsVersion, "c"); _ = c.fsm.activeFVValue() >= bFSMOpsVersion }
+func (c *Cluster) uses() { c.raftServersSupport(cFSMOpsVersion, "c"); _ = c.fsm.activeFVValue() >= tokenPortFSMOpsVersion }
+func record(active int) bool { if active < aFSMOpsVersion { return false }; return active == 0 || active >= int(cFSMOpsVersion) }
+func (p placementFilter) old(v int) bool { return p.activeFV > 0 && v < p.activeFV }
 `
 	for _, tc := range []struct {
 		name, extra, want string
 	}{
 		{"a clean set", "", ""},
 		{"an alias of another gate", "const fooFSMOpsVersion = cFSMOpsVersion", "shares cFSMOpsVersion's version"},
+		{"the listed alias, on its own gate", "const destroyAtFSMOpsVersion = tokenPortFSMOpsVersion", ""},
+		{"the listed alias, on another gate", "const destroyAtFSMOpsVersion = cFSMOpsVersion", "shares cFSMOpsVersion's version"},
 		{"a sum", "const fooFSMOpsVersion = 2 + 1", "plain number"},
 		{"brackets", "const fooFSMOpsVersion = (3)", "plain number"},
 		{"a conversion", "const fooFSMOpsVersion = int(3)", "plain number"},
@@ -75,9 +79,24 @@ func (c *Cluster) uses() { c.raftServersSupport(cFSMOpsVersion, "c"); _ = c.fsm.
 		{"a name of another kind in a gate call", "const moveAudit = 3\nfunc (c *Cluster) m() error { return c.raftServersSupport(moveAudit, \"m\") }", "moveAudit is used as a feature gate"},
 		{"a name of another kind against the active version", "const moveAudit = 3\nfunc (f *placementFSM) m() bool { return f.activeFVValue() >= moveAudit }", "moveAudit is used as a feature gate"},
 		{"a local copy of the active version", "const moveAudit = 3\nfunc (f *placementFSM) m() bool { active := f.activeFVValue(); return active < moveAudit }", "moveAudit is used as a feature gate"},
+		{"a var copy of the active version", "func (f *placementFSM) m() bool { var active = f.activeFVValue(); return active >= 3 }", "a number where a feature gate belongs"},
 		{"a number in a gate call", "func (c *Cluster) m() bool { return c.gossip.liveMembersAtLeast(3) }", "a number where a feature gate belongs"},
 		{"a number against the active version", "func (f *placementFSM) m() bool { return f.activeFVValue() >= 3 }", "a number where a feature gate belongs"},
 		{"a gate declared in a function", "func m() { const fooFSMOpsVersion = 3; _ = fooFSMOpsVersion }", "at package level"},
+		// A name compared with a gate carries a version in that function.
+		{"a parameter compared with a gate, then with a number", "func check(active int) bool { if active < aFSMOpsVersion { return false }; return active >= 3 }", "a number where a feature gate belongs"},
+		{"a parameter compared with a gate, then with a name of another kind", "const moveAudit = 3\nfunc check(active int) bool { return active >= aFSMOpsVersion && active < moveAudit }", "moveAudit is used as a feature gate"},
+		{"a variable compared with a gate, then with a number", "func (c *Cluster) m() bool { target := c.lowest(); if target < aFSMOpsVersion { return false }; return target <= 3 }", "a number where a feature gate belongs"},
+		{"a field compared with a gate, then with a number", "func m(g gate) bool { return g.Version >= aFSMOpsVersion || g.Version == 3 }", "a number where a feature gate belongs"},
+		{"a converted number in a gate call", "func (c *Cluster) m() error { return c.raftServersSupport(int(3), \"m\") }", "a number where a feature gate belongs"},
+		{"a converted number against the active version", "func (f *placementFSM) m() bool { return f.activeFVValue() >= int64((3)) }", "a number where a feature gate belongs"},
+		{"a converted active version", "func (f *placementFSM) m() bool { return int64(f.activeFVValue()) >= 3 }", "a number where a feature gate belongs"},
+		{"a converted name of another kind", "const moveAudit = 3\nfunc (f *placementFSM) m() bool { return f.activeFVValue() >= uint32(moveAudit) }", "moveAudit is used as a feature gate"},
+		{"an activeFV field in lower case", "func (p placementFilter) m() bool { return p.activeFV >= 3 }", "a number where a feature gate belongs"},
+		{"a package var in a gate call", "var moveAudit = 3\nfunc (c *Cluster) m() error { return c.raftServersSupport(moveAudit, \"m\") }", "moveAudit is a package var used as a feature gate"},
+		{"a package var against the active version", "var moveAudit = 3\nfunc (f *placementFSM) m() bool { return f.activeFVValue() >= moveAudit }", "moveAudit is a package var used as a feature gate"},
+		{"a parameter named like a package var", "var moveAudit = 3\nfunc (c *Cluster) m(moveAudit int) error { return c.raftServersSupport(moveAudit, \"m\") }", ""},
+		{"a local named like a package var", "var moveAudit = 3\nfunc (f *placementFSM) m() bool { moveAudit := f.min(); return f.activeFVValue() >= moveAudit }", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fset := token.NewFileSet()
@@ -101,13 +120,21 @@ func (c *Cluster) uses() { c.raftServersSupport(cFSMOpsVersion, "c"); _ = c.fsm.
 }
 
 // fsmOpsVersionGateAliases are the gates allowed to name another gate,
-// other than an exported copy: they are the same feature under a second
-// name. destroyAtFSMOpsVersion is the token-port record (destroy_at_gate.go).
-var fsmOpsVersionGateAliases = map[string]bool{"destroyAtFSMOpsVersion": true}
+// other than an exported copy, each with the one gate it may name: the same
+// feature under a second name. destroyAtFSMOpsVersion is the token-port
+// record (destroy_at_gate.go).
+var fsmOpsVersionGateAliases = map[string]string{"destroyAtFSMOpsVersion": "tokenPortFSMOpsVersion"}
 
 // fsmOpsVersionGateChecks take a gate's version as their first argument.
 var fsmOpsVersionGateChecks = map[string]bool{
 	"raftServersSupport": true, "raftServersRunAtLeast": true, "liveMembersAtLeast": true, "membersBelow": true,
+}
+
+// fsmOpsVersionConversions are the types a one-argument conversion of a
+// version may name; the check reads through them.
+var fsmOpsVersionConversions = map[string]bool{
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
 }
 
 // checkFSMOpsVersionGates reads the feature gates out of files: constants
@@ -115,15 +142,38 @@ var fsmOpsVersionGateChecks = map[string]bool{
 // is wrong with them:
 //
 //   - each gate is a plain decimal number, or names another gate when it is
-//     that gate's exported copy (only the first letter's case differs) or on
-//     fsmOpsVersionGateAliases. Any other form (a sum, brackets, a
-//     conversion, iota, a var) can hide a second claim on a version.
+//     that gate's exported copy (only the first letter's case differs) or
+//     the one gate fsmOpsVersionGateAliases lists for it. Any other form (a
+//     sum, brackets, a conversion, iota, a var) can hide a second claim on a
+//     version.
 //   - every version from 1 to build has exactly one gate, and none is above
 //     build.
-//   - where a version is checked (the first argument of a gate check, or a
-//     comparison with the active version), the version is a gate, a
-//     parameter or variable, or 0: a constant with another kind of name, or
-//     a number, would be a gate this check does not see.
+//   - where a version is checked, the version is a gate, a parameter or
+//     local variable, a field, a call, or 0. A constant with another kind
+//     of name, a package-level var, or a number would be a gate this check
+//     does not see. A version is checked in the first argument of a gate
+//     check (fsmOpsVersionGateChecks), and in a comparison with a version:
+//     activeFVValue() or ActiveFSMOpsVersion(), a field named
+//     FSMOpsVersion, ActiveFV or activeFV (any case), a local set from one
+//     of these, or any name a function compares with a gate (a parameter
+//     such as checkConfidentialRecord's active, a variable, or a field),
+//     which carries a version in all of that function's comparisons. Both
+//     sides are read through brackets and one-argument integer conversions
+//     (int(27)).
+//
+// Known limits: forms this check does not see, so a review must.
+//
+//   - a switch on a version (switch f.activeFVValue() { case 27: }).
+//   - a constant from another package (f.activeFVValue() >= pkg.V): a
+//     selector reads as a field.
+//   - a helper that wraps a gate check, called with a number (gated(27)
+//     where gated passes its parameter to raftServersSupport).
+//   - a version passed to a function that never compares it with a gate:
+//     a parameter carries a version only where its own function compares
+//     it with one.
+//   - sums on a version (f.activeFVValue()-1 >= 26), a local set to a
+//     number and then checked (v := 27; c.raftServersSupport(v, ...)), and
+//     a gate check taken as a method value (check := c.raftServersSupport).
 func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) (int, []string) {
 	var problems []string
 	add := func(pos token.Pos, format string, args ...any) {
@@ -138,6 +188,7 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 	}
 	gates := map[string]gate{}
 	consts := map[string]bool{}
+	vars := map[string]bool{}
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -149,6 +200,8 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 				for i, id := range vs.Names {
 					if gd.Tok == token.CONST {
 						consts[id.Name] = true
+					} else {
+						vars[id.Name] = true
 					}
 					if !isGateName(id.Name) {
 						continue
@@ -203,7 +256,7 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 			switch {
 			case !ok:
 				add(g.pos, "%s = %s: write the version as a plain number, or name the gate it is a copy of", name, v.Name)
-			case !exportedCopy(name, v.Name) && !fsmOpsVersionGateAliases[name]:
+			case !exportedCopy(name, v.Name) && fsmOpsVersionGateAliases[name] != v.Name:
 				add(g.pos, "%s = %s shares %s's version: give it a number of its own", name, v.Name, v.Name)
 			default:
 				if _, isNumber := target.value.(*ast.BasicLit); !isNumber {
@@ -232,21 +285,43 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 	}
 
 	// Where versions are checked.
-	checkArg := func(e ast.Expr, zeroOK bool) {
-		switch v := e.(type) {
-		case *ast.Ident:
-			if consts[v.Name] && !isGateName(v.Name) && v.Name != "fsmOpsVersion" {
-				add(v.Pos(), "%s is used as a feature gate: name it ...FSMOpsVersion so this check sees it", v.Name)
+	unconvert := func(e ast.Expr) ast.Expr {
+		for {
+			switch v := e.(type) {
+			case *ast.ParenExpr:
+				e = v.X
+			case *ast.CallExpr:
+				fn, ok := v.Fun.(*ast.Ident)
+				if !ok || !fsmOpsVersionConversions[fn.Name] || len(v.Args) != 1 {
+					return e
+				}
+				e = v.Args[0]
+			default:
+				return e
 			}
-		case *ast.BasicLit:
-			if !(zeroOK && v.Value == "0") {
-				add(v.Pos(), "%s: a number where a feature gate belongs", v.Value)
-			}
-		case *ast.SelectorExpr, *ast.CallExpr:
-			// A field, or another reading of a version: checked where it is set.
-		default:
-			add(e.Pos(), "%s: use a feature gate", types.ExprString(e))
 		}
+	}
+	// nameOf keys a name for the version carriers: a local or parameter by
+	// its name, a field by "." and its name (whatever it is a field of).
+	nameOf := func(e ast.Expr) string {
+		switch v := unconvert(e).(type) {
+		case *ast.Ident:
+			return v.Name
+		case *ast.SelectorExpr:
+			return "." + v.Sel.Name
+		}
+		return ""
+	}
+	isGate := func(e ast.Expr) bool {
+		id, ok := unconvert(e).(*ast.Ident)
+		return ok && isGateName(id.Name)
+	}
+	isComparison := func(op token.Token) bool {
+		switch op {
+		case token.LSS, token.LEQ, token.GTR, token.GEQ, token.EQL, token.NEQ:
+			return true
+		}
+		return false
 	}
 	for _, f := range files {
 		for _, decl := range f.Decls {
@@ -254,26 +329,112 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 			if !ok || fd.Body == nil {
 				continue
 			}
-			active := map[string]bool{}
-			isActive := func(e ast.Expr) bool {
-				switch v := e.(type) {
+			// The function's own variables: a package-level name they
+			// shadow is not the package's.
+			locals := map[string]bool{}
+			addFields := func(fl *ast.FieldList) {
+				if fl == nil {
+					return
+				}
+				for _, field := range fl.List {
+					for _, id := range field.Names {
+						locals[id.Name] = true
+					}
+				}
+			}
+			addFields(fd.Recv)
+			addFields(fd.Type.Params)
+			addFields(fd.Type.Results)
+			// carriers are the names that hold a version here: seeded with
+			// every name compared with a gate, so a comparison that comes
+			// first in the source is still read.
+			carriers := map[string]bool{}
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				switch v := n.(type) {
+				case *ast.FuncLit:
+					addFields(v.Type.Params)
+					addFields(v.Type.Results)
+				case *ast.AssignStmt:
+					if v.Tok == token.DEFINE {
+						for _, lhs := range v.Lhs {
+							if id, ok := lhs.(*ast.Ident); ok {
+								locals[id.Name] = true
+							}
+						}
+					}
+				case *ast.RangeStmt:
+					if v.Tok == token.DEFINE {
+						for _, e := range []ast.Expr{v.Key, v.Value} {
+							if id, ok := e.(*ast.Ident); ok {
+								locals[id.Name] = true
+							}
+						}
+					}
+				case *ast.GenDecl:
+					if v.Tok == token.VAR {
+						for _, spec := range v.Specs {
+							for _, id := range spec.(*ast.ValueSpec).Names {
+								locals[id.Name] = true
+							}
+						}
+					}
+				case *ast.BinaryExpr:
+					if !isComparison(v.Op) {
+						break
+					}
+					for _, side := range [][2]ast.Expr{{v.X, v.Y}, {v.Y, v.X}} {
+						if name := nameOf(side[0]); name != "" && !isGateName(strings.TrimPrefix(name, ".")) && isGate(side[1]) {
+							carriers[name] = true
+						}
+					}
+				}
+				return true
+			})
+			isVersion := func(e ast.Expr) bool {
+				switch v := unconvert(e).(type) {
 				case *ast.CallExpr:
 					if sel, ok := v.Fun.(*ast.SelectorExpr); ok {
 						return sel.Sel.Name == "activeFVValue" || sel.Sel.Name == "ActiveFSMOpsVersion"
 					}
 				case *ast.SelectorExpr:
-					return v.Sel.Name == "FSMOpsVersion" || v.Sel.Name == "ActiveFV"
+					return v.Sel.Name == "FSMOpsVersion" || v.Sel.Name == "ActiveFV" || strings.EqualFold(v.Sel.Name, "activeFV") || carriers["."+v.Sel.Name]
 				case *ast.Ident:
-					return active[v.Name]
+					return carriers[v.Name]
 				}
 				return false
+			}
+			checkArg := func(e ast.Expr, zeroOK bool) {
+				switch v := unconvert(e).(type) {
+				case *ast.Ident:
+					switch {
+					case locals[v.Name] || isGateName(v.Name) || v.Name == "fsmOpsVersion":
+					case consts[v.Name]:
+						add(v.Pos(), "%s is used as a feature gate: name it ...FSMOpsVersion so this check sees it", v.Name)
+					case vars[v.Name]:
+						add(v.Pos(), "%s is a package var used as a feature gate: make it a ...FSMOpsVersion constant", v.Name)
+					}
+				case *ast.BasicLit:
+					if !(zeroOK && v.Value == "0") {
+						add(v.Pos(), "%s: a number where a feature gate belongs", v.Value)
+					}
+				case *ast.SelectorExpr, *ast.CallExpr:
+					// A field, or another reading of a version: checked where it is set.
+				default:
+					add(e.Pos(), "%s: use a feature gate", types.ExprString(e))
+				}
 			}
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
 				switch v := n.(type) {
 				case *ast.AssignStmt:
 					for i, lhs := range v.Lhs {
-						if id, ok := lhs.(*ast.Ident); ok && i < len(v.Rhs) && isActive(v.Rhs[i]) {
-							active[id.Name] = true
+						if name := nameOf(lhs); name != "" && len(v.Lhs) == len(v.Rhs) && isVersion(v.Rhs[i]) {
+							carriers[name] = true
+						}
+					}
+				case *ast.ValueSpec:
+					for i, id := range v.Names {
+						if i < len(v.Values) && len(v.Names) == len(v.Values) && isVersion(v.Values[i]) {
+							carriers[id.Name] = true
 						}
 					}
 				case *ast.CallExpr:
@@ -288,15 +449,13 @@ func checkFSMOpsVersionGates(fset *token.FileSet, files []*ast.File, build int) 
 						checkArg(v.Args[0], false)
 					}
 				case *ast.BinaryExpr:
-					switch v.Op {
-					case token.LSS, token.LEQ, token.GTR, token.GEQ, token.EQL, token.NEQ:
-					default:
+					if !isComparison(v.Op) {
 						return true
 					}
 					switch {
-					case isActive(v.X) && !isActive(v.Y):
+					case isVersion(v.X) && !isVersion(v.Y):
 						checkArg(v.Y, true)
-					case isActive(v.Y) && !isActive(v.X):
+					case isVersion(v.Y) && !isVersion(v.X):
 						checkArg(v.X, true)
 					}
 				}

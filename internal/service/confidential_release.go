@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -396,19 +397,23 @@ func (s *Service) checkReleaseNonceAnyKey(signer *identitySigner, nonce []byte, 
 		return issued, err
 	}
 	for _, k := range signer.set.Keys {
+		var key *rsa.PrivateKey
 		switch {
 		case k.Active() || k.ID == signer.signer.KeyID:
 			continue
 		case k.Pending():
-			if !s.identityNextKeyUsable(k) {
+			// The check opens the key: use that one, not a second open.
+			var ok bool
+			if key, ok = s.openUsableIdentityNextKey(k); !ok {
 				continue
 			}
 		case now.Sub(time.Unix(0, k.RetiredUnixNano)) > releaseNonceTTL+identitySignerTTL:
 			continue
-		}
-		key, openErr := s.openIdentityKey(k)
-		if openErr != nil {
-			continue
+		default:
+			var openErr error
+			if key, openErr = s.openIdentityKey(k); openErr != nil {
+				continue
+			}
 		}
 		if issued, err = checkReleaseNonce(cloudidentity.Signer{KeyID: k.ID, Key: key}, nonce, sandboxID, incarnationID, now); !errors.Is(err, errReleaseNonceMAC) {
 			return issued, err
