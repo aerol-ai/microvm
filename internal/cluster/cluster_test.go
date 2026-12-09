@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -179,24 +180,63 @@ func TestFollowerWriteForwardsToLeader(t *testing.T) {
 }
 
 // whileLeaderUnavailable runs write until it returns anything other than
-// "no leader can take this" (IsLeaderUnavailable) or 10 s pass, and returns
-// its last error. That error is a retryable signal in production (the
-// caller refreshes the leader and retries). In a test it comes from a
-// leader that stepped down between two steps: a two-node leader does once
-// it has not heard from its one other voter for 250 ms (TestMain), and
-// leftover clusters gossiping on 127.0.0.1 can perturb leadership too. A
-// write passed here must be safe to run again. 20 s: on a starved runner a
-// two-node pair can take several elections to settle.
+// "no leader can take this" (IsLeaderUnavailable) or
+// whileLeaderUnavailableWait passes, and returns its last error. That error
+// is a retryable signal in production (the caller refreshes the leader and
+// retries). In a test it comes from a leader that stepped down between two
+// steps: a two-node leader does once it has not heard from its one other
+// voter for 250 ms (TestMain), and leftover clusters gossiping on 127.0.0.1
+// can perturb leadership too. A write passed here must be safe to run
+// again. When it took more than one try, the test log says how many, so a
+// run that only passed on a retry shows it.
 func whileLeaderUnavailable(t *testing.T, write func() error) error {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		err := write()
-		if err == nil || !IsLeaderUnavailable(err) || !time.Now().Before(deadline) {
-			return err
-		}
-		time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	tries, err := retryWhileLeaderUnavailable(write, whileLeaderUnavailableWait, 100*time.Millisecond)
+	if tries > 1 {
+		t.Logf("whileLeaderUnavailable: %d tries in %s (last error: %v)", tries, time.Since(start).Round(time.Millisecond), err)
 	}
+	return err
+}
+
+// whileLeaderUnavailableWait bounds whileLeaderUnavailable's retries: on a
+// starved runner a two-node pair can take several elections to settle.
+const whileLeaderUnavailableWait = 20 * time.Second
+
+// retryWhileLeaderUnavailable is whileLeaderUnavailable's loop: write is run
+// until it returns nil or an error other than IsLeaderUnavailable, or wait
+// passes, with gap between tries. It returns how many tries it made.
+func retryWhileLeaderUnavailable(write func() error, wait, gap time.Duration) (tries int, err error) {
+	deadline := time.Now().Add(wait)
+	for {
+		tries++
+		err = write()
+		if err == nil || !IsLeaderUnavailable(err) || !time.Now().Before(deadline) {
+			return tries, err
+		}
+		time.Sleep(gap)
+	}
+}
+
+// removeMemberEventually force-removes a member with remove under
+// whileLeaderUnavailable, each try with its own context, so no try is cut
+// short by a deadline shorter than the retries. ErrUnknownMember on a later
+// try means an earlier try's remove committed but its answer was lost in a
+// leader change: the member is gone, which is what was asked. On the first
+// try it is a real error.
+func removeMemberEventually(t *testing.T, remove func(ctx context.Context) error) error {
+	t.Helper()
+	tries := 0
+	return whileLeaderUnavailable(t, func() error {
+		tries++
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err := remove(ctx)
+		if tries > 1 && errors.Is(err, ErrUnknownMember) {
+			return nil
+		}
+		return err
+	})
 }
 
 // forwardApplyEventually forwards an encoded command to the current leader,

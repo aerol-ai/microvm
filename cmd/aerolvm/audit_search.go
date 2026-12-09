@@ -47,13 +47,16 @@ type auditSearchMatch struct {
 
 // auditSearchReport is the --json output.
 type auditSearchReport struct {
-	Result      auditlog.Result       `json:"result"`
-	WindowStart time.Time             `json:"window_start"`
-	CheckedAt   time.Time             `json:"checked_at"`
-	Witnessed   bool                  `json:"witnessed"`
-	Matched     int                   `json:"matched"`
-	Matches     []auditSearchMatch    `json:"matches"`
-	Nodes       []auditlog.NodeReport `json:"nodes"`
+	Result      auditlog.Result `json:"result"`
+	WindowStart time.Time       `json:"window_start"`
+	CheckedAt   time.Time       `json:"checked_at"`
+	Witnessed   bool            `json:"witnessed"`
+	Matched     int             `json:"matched"`
+	// Copies are matches a move carried onto another node: the same record
+	// (event id and content) is shown once, from the first node that holds it.
+	Copies  int                   `json:"copies,omitempty"`
+	Matches []auditSearchMatch    `json:"matches"`
+	Nodes   []auditlog.NodeReport `json:"nodes"`
 }
 
 func runAuditSearch(ctx context.Context, a *app, args []string) int {
@@ -61,6 +64,7 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	fs, c := a.newFlagSet(verbName)
 	var (
 		witnessURL, exportURL, exportDir, sinceRaw, untilRaw string
+		retentionRaw                                         string
 		region, endpoint                                     string
 		pathStyle                                            bool
 		maxLag                                               = auditVerifyDefaultMaxLag
@@ -74,6 +78,7 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&exportDir, "export-dir", "", "")
 	fs.StringVar(&sinceRaw, "since", "", "")
 	fs.StringVar(&untilRaw, "until", "", "")
+	fs.StringVar(&retentionRaw, "retention", auditDefaultRetention, "")
 	fs.StringVar(&filter.Caller, "caller", "", "")
 	fs.StringVar(&filter.Kind, "kind", "", "")
 	fs.StringVar(&filter.SandboxID, "sandbox", "", "")
@@ -95,6 +100,9 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	}
 	now := time.Now().UTC()
 	opts := auditSearchOptions{auditVerifyOptions: auditVerifyOptions{nodes: nodes, maxLag: maxLag, exportDir: exportDir, fetchConcurrency: fetch}, limit: limit}
+	if opts.retention, err = parseRetention(retentionRaw); err != nil {
+		return a.usageError(c, verbName, "%v", err)
+	}
 	switch {
 	case sinceRaw == "":
 		return a.usageError(c, verbName, "--since is required: the window to search is yours to choose")
@@ -210,12 +218,18 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 			return report, fmt.Errorf("--local names node %q, which is not being searched", id)
 		}
 	}
+	pins := newWitnessPins(reader)
+	var copies carriedCopies
 	for _, id := range nodes {
-		in, done, err := auditNodeInput(ctx, reader, export, opts.auditVerifyOptions, id, now)
+		in, done, err := auditNodeInput(ctx, reader, pins, export, opts.auditVerifyOptions, id, now)
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
 		rep, err := auditlog.SearchNode(ctx, in, opts.filter, func(ev auditlog.Event) {
+			if copies.seen(ev) {
+				report.Copies++
+				return
+			}
 			report.Matched++
 			if opts.limit > 0 && report.Matched > opts.limit {
 				return
@@ -239,12 +253,18 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 // auditNodeInput is what the shared reader needs for one node: its
 // witnessed heads (none without a witness), the export, and a local log
 // copy when one was given. done releases what it opened.
-func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeInput, func(), error) {
-	in := auditlog.NodeInput{NodeID: nodeID, Since: opts.since, Now: now, MaxLag: opts.maxLag, NoWitness: reader == nil}
+func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witnessPins, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeInput, func(), error) {
+	in := auditlog.NodeInput{NodeID: nodeID, Since: opts.since, Now: now, MaxLag: opts.maxLag, NoWitness: reader == nil, Retention: opts.retention}
+	if in.Retention == 0 {
+		in.Retention, _ = parseRetention(auditDefaultRetention)
+	}
 	if reader != nil {
 		hist, err := reader.History(ctx, nodeID, opts.since)
 		if err != nil {
 			return in, func() {}, err
+		}
+		if pins != nil {
+			in.Pins = pins
 		}
 		in.HiddenKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.NewestDay
 		for _, h := range hist.Heads {
@@ -420,6 +440,9 @@ func printAuditSearchSummary(w io.Writer, r auditSearchReport, limit int) {
 		fmt.Fprintf(w, "\n%d records matched; the first %d are shown (raise --limit, or 0 for all)\n", r.Matched, shown)
 	} else {
 		fmt.Fprintf(w, "\n%d records matched\n", r.Matched)
+	}
+	if r.Copies > 0 {
+		fmt.Fprintf(w, "%d more were copies a move carried to another node, shown once\n", r.Copies)
 	}
 	if !r.Witnessed {
 		fmt.Fprintln(w, "no --witness: each record was checked to link to the one before it, but not against witnessed heads")
