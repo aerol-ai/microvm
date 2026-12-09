@@ -82,6 +82,16 @@ func TestClusterTwoNodeReplication(t *testing.T) {
 	// happens either via the NotifyJoin event (fast path) or the periodic
 	// reconcile loop (slow path) once the follower's gossiped RaftAddr arrives.
 	waitForVoter(t, leader, "follower", 10*time.Second)
+	// waitForVoter reads the leader's latest Raft configuration, which
+	// takes the follower in as a voter the moment the leader appends that
+	// entry, before the follower has answered once. From then on the leader
+	// needs the follower for its quorum: it steps down if it has not heard
+	// from it within LeaderLeaseTimeout (500 ms), and a follower that hears
+	// no heartbeat for a HeartbeatTimeout starts an election. On a slow
+	// runner either one made the write below fail with ErrNotLeader. The
+	// follower knowing a leader and catching up through that leader's read
+	// index (which needs the two-voter quorum) means the pair works.
+	waitForLeader(t, follower, 10*time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
