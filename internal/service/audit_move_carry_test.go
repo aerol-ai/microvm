@@ -1084,3 +1084,108 @@ func (f *failAfter) Write(p []byte) (int, error) {
 	f.n--
 	return len(p), nil
 }
+
+// A record changed on disk fails its own hash: the collect stops with an
+// integrity error, by the index and by the scan, rather than carry it; so
+// does a line that is not JSON, and a cancelled context.
+func TestCollectCarriedAuditRefusesATamperedLog(t *testing.T) {
+	for _, index := range []bool{true, false} {
+		t.Run(fmt.Sprintf("index=%v", index), func(t *testing.T) {
+			ctx := context.Background()
+			st, err := storepkg.Open(filepath.Join(t.TempDir(), "index.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			svc := &Service{store: st}
+			sink := withAuditLog(t, svc, index, nil)
+			emitAudit(t, svc, auditRec("att-1", "sb-1", "inc-1", KindGuestAttestation), auditRec("att-2", "sb-1", "inc-1", KindGuestAttestation))
+			if index {
+				waitAuditIndexCaughtUp(t, svc, sink)
+			}
+			if got, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err != nil || len(got) != 2 {
+				t.Fatalf("collect = %v, %v", ids(got), err)
+			}
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, _, _, err := svc.collectCarriedAudit(cancelled, "sb-1", "inc-1"); !errors.Is(err, context.Canceled) {
+				t.Fatalf("a cancelled collect = %v", err)
+			}
+			raw, err := os.ReadFile(sink.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Same length, so the index's offsets still point at the line.
+			tampered := bytes.Replace(raw, []byte(`"reason":"ok"`), []byte(`"reason":"no"`), 1)
+			if err := os.WriteFile(sink.path, tampered, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err == nil || !strings.Contains(err.Error(), "integrity") {
+				t.Fatalf("a tampered record = %v", err)
+			}
+			if !index {
+				broken := bytes.Replace(raw, []byte(`{"time"`), []byte(`{"tim"`), 1)
+				broken = append(broken, []byte("{\"sandbox_id\":\"sb-1\" not json\n")...)
+				if err := os.WriteFile(sink.path, broken, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err == nil {
+					t.Fatal("a line that is not JSON passed")
+				}
+			}
+		})
+	}
+}
+
+// Past the byte backstop the oldest records stay behind; the handoff says
+// how many, and the move logs it.
+func TestHandOffAuditLeavesTheOldestPastTheBackstop(t *testing.T) {
+	ctx := context.Background()
+	src, _, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	var logs bytes.Buffer
+	src.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	big := strings.Repeat("a", 900_000)
+	for i := range 10 {
+		ev := auditRec(fmt.Sprintf("big-%d", i), "sb-kms", "inc-1", KindGuestAttestation)
+		ev.Ref = big
+		emitAudit(t, src, ev)
+	}
+	sb, _ := src.store.Get(ctx, "sb-kms")
+	a, err := src.handOffAudit(ctx, sb, "inc-1", "worker-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _ := auditlog.ParseHandoff(a.Handoff.Ref)
+	if h.Truncated == 0 || h.Complete() || len(a.Records)+h.Truncated != 10 || a.Records[len(a.Records)-1].EventID != "big-9" ||
+		!strings.Contains(logs.String(), "the oldest stay here") {
+		t.Fatalf("carried %d, truncated %d, logs:\n%s", len(a.Records), h.Truncated, logs.String())
+	}
+}
+
+// The carried answer of a node with no log, or for a read that names no
+// lifetime, which takes the sandbox's own.
+func TestAuditCarriedFromEdges(t *testing.T) {
+	ctx := context.Background()
+	if got, err := (*Service)(nil).AuditCarriedFrom(ctx, "sb", "inc"); got != nil || err != nil {
+		t.Fatalf("nil service = %v, %v", got, err)
+	}
+	bare := &Service{}
+	bare.secretAuditOnce.Do(func() { bare.secretAudit = unavailableSecretAuditSink{} })
+	if got, err := bare.AuditCarriedFrom(ctx, "sb", "inc"); got != nil || err != nil {
+		t.Fatalf("no log = %v, %v", got, err)
+	}
+	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+		t.Fatalf("release = %q", got)
+	}
+	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The stub placement's lifetime is inc-1.
+	if got, err := dst.AuditCarriedFrom(ctx, "sb-kms", ""); err != nil || len(got) != 1 {
+		t.Fatalf("no lifetime named = %+v, %v", got, err)
+	}
+}
