@@ -384,12 +384,12 @@ The guest's agent holds your program until this boot's token is in place, so you
 
 This is why. The token comes after the agent is up: once the create or the start answers, the worker asks a server for it, and the server releases it only to a key the agent made. The token usually arrives within a few seconds. So your program, and the ports it opens, come up that much later than on a sandbox without a role. The create's and the start's answers do not wait for it.
 
-The agent waits for at most 60 seconds, as long as the worker keeps trying to deliver the token. If the token has not arrived by then, the agent starts your program anyway. The file that `AWS_WEB_IDENTITY_TOKEN_FILE` names is then missing (on the first start) or still holds the token from before the stop (on later starts), which may have expired, and an AWS call fails with a credentials error until the token arrives. The worker keeps trying every 5 minutes after that.
+The agent waits for at most 65 seconds: the minute the worker keeps trying to deliver the token, and a few seconds more. A request that wakes a stopped sandbox (`serverless`) waits that much longer for the port too, so the wake does not give up while the agent holds the program. If the token has not arrived by then, the agent starts your program anyway. The file that `AWS_WEB_IDENTITY_TOKEN_FILE` names is then missing (on the first start) or still holds the token from before the stop (on later starts), which may have expired, and an AWS call fails with a credentials error until the token arrives. The worker keeps trying every 5 minutes after that.
 
-- **Retry if you must not fail.** A program that has to work even then should retry its first call slowly, for several minutes.
+- **Retry if you must not fail.** A program that has to work even then should retry its first call slowly, for at least 5 minutes.
 - **Do not just wait for the file.** After a start the file is already there, with the old token in it, so a wait for the file ends at once. If you would rather wait than retry, wait until the file's modification time is later than your program's own start time.
 
-The worker writes each token to a new file and then renames it into place, so the file is never half written. After the first token, the worker writes a fresh one before the old one expires.
+The agent (`toolboxd`) writes each token to a new file and then renames it into place, so the file is never half written. After the first token, the worker sends a fresh one before the old one expires.
 
 ## Ask for a confidential node
 
@@ -828,7 +828,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 
 ## Limits
 
-- **The program waits for its token.** On a sandbox with a role, your program and its ports come up only once the token is in place, usually a few seconds after the agent. After 60 seconds with no token the program starts anyway, without one. See [Your program starts once its token is in place](#your-program-starts-once-its-token-is-in-place).
+- **The program waits for its token.** On a sandbox with a role, your program and its ports come up only once the token is in place, usually a few seconds after the agent. After 65 seconds with no token the program starts anyway, without one. See [Your program starts once its token is in place](#your-program-starts-once-its-token-is-in-place).
 - **Moves keep the disk only.** A running confidential sandbox cannot move with its memory. See [Moves](#moves).
 - **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
 - **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.

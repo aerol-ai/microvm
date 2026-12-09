@@ -45,17 +45,29 @@ func goValueExpr(t *testing.T, path, name string) string {
 }
 
 // A confidential guest's agent holds the program for its first token for
-// as long as sandboxd keeps pushing that token (cmd/toolboxd
-// first_token.go). Past sandboxd's first-push window the refresher owns
-// delivery, every five minutes: an agent that waited longer would hold the
-// program for minutes, and one that waited less would start it while the
-// push is still coming. The two are written the same way, so a change to
-// one must change the other.
+// as long as sandboxd keeps pushing that token, plus a small margin
+// (cmd/toolboxd first_token.go), and a wake waits the same sum for the
+// port (internal/service identity_push.go programHoldAfterStart). Past
+// sandboxd's first-push window the refresher owns delivery, every five
+// minutes: an agent that waited much longer would hold the program for
+// minutes, one that waited less would start it while the push is still
+// coming, and a wake that waited less would give up on a port the agent
+// still holds. Each pair is written the same way, so a change to one side
+// must change the other.
 func TestFirstTokenWaitIsTheFirstPushWindow(t *testing.T) {
 	root := repoRoot(t)
-	agent := goValueExpr(t, filepath.Join(root, "cmd", "toolboxd", "first_token.go"), "firstTokenWait")
-	host := goValueExpr(t, filepath.Join(root, "internal", "service", "identity_push.go"), "identityPushWindow")
-	if agent != host {
-		t.Fatalf("toolboxd waits %s for the first token, sandboxd pushes it for %s", agent, host)
+	agentFile := filepath.Join(root, "cmd", "toolboxd", "first_token.go")
+	hostFile := filepath.Join(root, "internal", "service", "identity_push.go")
+	for agentName, hostName := range map[string]string{
+		"firstTokenPushWindow": "identityPushWindow",
+		"firstTokenMargin":     "firstTokenMargin",
+	} {
+		agent, host := goValueExpr(t, agentFile, agentName), goValueExpr(t, hostFile, hostName)
+		if agent != host {
+			t.Errorf("toolboxd's %s is %s, sandboxd's %s is %s", agentName, agent, hostName, host)
+		}
+	}
+	if got := goValueExpr(t, agentFile, "firstTokenWait"); got != "firstTokenPushWindow + firstTokenMargin" {
+		t.Errorf("toolboxd waits %s, want firstTokenPushWindow + firstTokenMargin", got)
 	}
 }

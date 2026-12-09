@@ -24,12 +24,23 @@ import (
 // on the file being there, which after a start it already is. A stop
 // during the wait ends it, and the program is not started.
 
-// firstTokenWait is sandboxd's first-push window (internal/service
-// identity_push.go identityPushWindow; integration-tests/safety keeps the
-// two equal). Past it, sandboxd's refresher owns delivery, every five
-// minutes, so a longer wait would hold the program for minutes. A var so
-// tests can shorten it.
-var firstTokenWait = 60 * time.Second
+// firstTokenPushWindow is sandboxd's first-push window and firstTokenMargin
+// the time this agent waits past it (internal/service identity_push.go
+// identityPushWindow and firstTokenMargin; integration-tests/safety keeps
+// each pair equal). sandboxd uses the same sum for how long a wake waits
+// for a port.
+const (
+	firstTokenPushWindow = 60 * time.Second
+	firstTokenMargin     = 5 * time.Second
+)
+
+// firstTokenWait bounds the wait. This agent's clock starts when it does,
+// sandboxd's window only once the create or the start has answered, a
+// little later; the margin keeps the agent waiting until sandboxd has
+// stopped pushing. Past that, sandboxd's refresher owns delivery, every
+// five minutes, so a longer wait would hold the program for minutes. A var
+// so tests can shorten it.
+var firstTokenWait = firstTokenPushWindow + firstTokenMargin
 
 // tokenLatch is closed once this agent has written a token.
 type tokenLatch struct {
@@ -51,8 +62,11 @@ var firstToken = newTokenLatch()
 // from its image (cmd/aerolvm-guest-init reservedEnv), and the init sets
 // it, with AWS_WEB_IDENTITY_TOKEN_FILE, only for a guest with a KMS key
 // and role. Every other agent (Docker, gVisor, a KVM Firecracker guest, a
-// warm pool's) has no profile and starts its program at once, with an
-// identity or without one.
+// warm pool's) is started with no profile and starts its program at once,
+// with an identity or without one. On Docker and containerd a create's own
+// env reaches the agent's env too, so a tenant could set these names on its
+// own sandbox; that only makes its own program wait, for firstTokenWait at
+// most (TODOS.md: refuse SB_ and AEROLVM_ names in a plain create's env).
 func holdsForFirstToken(profile string, getenv func(string) string) bool {
 	return profile != "" &&
 		strings.TrimSpace(getenv("AEROLVM_IDENTITY_TOKEN_FILE")) != "" &&
