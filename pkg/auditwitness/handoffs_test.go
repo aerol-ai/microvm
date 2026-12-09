@@ -16,7 +16,7 @@ import (
 // notedHead is a move's pinned head with its note.
 func notedHead(head string) controlplane.AuditHead {
 	return controlplane.AuditHead{NodeID: testNode, HeadHex: head, EventID: "ev-h",
-		Handoff: &controlplane.AuditHandoffNote{Target: "node-b", Records: 3, Sandbox: "sha256:" + strings.Repeat("c", 64)}}
+		Handoff: &controlplane.AuditHandoffNote{Target: "node-b", Records: 3, Sandbox: "sha256:" + strings.Repeat("c", 64), RetentionDays: 30}}
 }
 
 // A pinned head with a note: the note rides in the head's body, and a copy
@@ -36,7 +36,8 @@ func TestWitnessStoresAHandoffNote(t *testing.T) {
 	}
 	versions := f.fake.Versions(testBucket, HeadKey("witness/", testNode, f.day))
 	var body HeadRecord
-	if err := json.Unmarshal(versions[len(versions)-1].Body, &body); err != nil || body.Handoff == nil || body.Handoff.Target != "node-b" || body.Handoff.Records != 3 {
+	if err := json.Unmarshal(versions[len(versions)-1].Body, &body); err != nil || body.Handoff == nil || body.Handoff.Target != "node-b" || body.Handoff.Records != 3 ||
+		body.Handoff.RetentionDays == nil || *body.Handoff.RetentionDays != 30 {
 		t.Fatalf("head body = %+v, %v", body, err)
 	}
 	if notes := f.fake.Versions(testBucket, HandoffKey("witness/", testNode, f.day, headB)); len(notes) != 1 {

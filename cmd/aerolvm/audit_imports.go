@@ -104,20 +104,40 @@ func (c *carriedCopies) seen(ev auditlog.Event) bool {
 // handoffsByTarget reads the handoff notes of nodes (one listing each,
 // pkg/auditwitness Handoffs) and files them under the node each move went
 // to. The caller passes every node in the witness, so a move to a verified
-// node is checked even when its source is not verified. bad lists, by
-// source, the keys that held something else.
-func handoffsByTarget(ctx context.Context, reader *auditwitness.Reader, nodes []string, since time.Time) (map[string][]auditlog.ExpectedImport, map[string][]string, error) {
+// node is checked even when its source is not verified; with a large
+// fleet that is many listings, so up to parallel run at once. bad lists,
+// by source, the keys that held something else.
+func handoffsByTarget(ctx context.Context, reader *auditwitness.Reader, nodes []string, since time.Time, parallel int) (map[string][]auditlog.ExpectedImport, map[string][]string, error) {
+	type result struct {
+		src   string
+		recs  []auditwitness.HandoffRecord
+		wrong []string
+		err   error
+	}
+	results := make([]result, len(nodes))
+	sem := make(chan struct{}, max(parallel, 1))
+	var wg sync.WaitGroup
+	for i, src := range nodes {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			recs, wrong, err := reader.Handoffs(ctx, src, since)
+			results[i] = result{src: src, recs: recs, wrong: wrong, err: err}
+		}()
+	}
+	wg.Wait()
 	expected := map[string][]auditlog.ExpectedImport{}
 	bad := map[string][]string{}
-	for _, src := range nodes {
-		recs, wrong, err := reader.Handoffs(ctx, src, since)
-		if err != nil {
-			return nil, nil, fmt.Errorf("node %s: %w", src, err)
+	for _, r := range results {
+		if r.err != nil {
+			return nil, nil, fmt.Errorf("node %s: %w", r.src, r.err)
 		}
-		bad[src] = wrong
-		for _, r := range recs {
-			expected[r.Note.Target] = append(expected[r.Note.Target], auditlog.ExpectedImport{
-				Source: src, Head: r.HeadHex, At: r.At, Records: r.Note.Records, Sandbox: r.Note.Sandbox,
+		bad[r.src] = r.wrong
+		for _, h := range r.recs {
+			expected[h.Note.Target] = append(expected[h.Note.Target], auditlog.ExpectedImport{
+				Source: r.src, Head: h.HeadHex, At: h.At, Records: h.Note.Records, Sandbox: h.Note.Sandbox, RetentionDays: h.Note.RetentionDays,
 			})
 		}
 	}

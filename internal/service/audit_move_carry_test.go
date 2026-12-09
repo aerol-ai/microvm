@@ -1532,7 +1532,8 @@ func TestHandoffPinCarriesItsNote(t *testing.T) {
 			last := w.shipped[len(w.shipped)-1]
 			w.mu.Unlock()
 			n := last.Handoff
-			if n == nil || n.Target != "worker-b" || n.Records != 1 || n.Sandbox != auditlog.HandoffSandboxKey("sb-kms", "inc-1") || strings.Contains(n.Sandbox, "sb-kms") {
+			if n == nil || n.Target != "worker-b" || n.Records != 1 || n.Sandbox != auditlog.HandoffSandboxKey("sb-kms", "inc-1") || strings.Contains(n.Sandbox, "sb-kms") ||
+				n.RetentionDays != 30 {
 				t.Fatalf("note = %+v", n)
 			}
 			if got := auditMoveHandoffUnnotedTotal.Value() - before; got != map[bool]int64{false: 0, true: 1}[noNotes] ||
@@ -1616,6 +1617,12 @@ func (w *slowWitness) WitnessHeads(ctx context.Context, heads []controlplane.Aud
 	if err := w.wait(ctx); err != nil {
 		return controlplane.WitnessReceipt{}, err
 	}
+	if len(heads) > 0 && heads[0].Handoff != nil {
+		// A noted head is one more write: the note under its own key.
+		if err := w.wait(ctx); err != nil {
+			return controlplane.WitnessReceipt{}, err
+		}
+	}
 	return w.recordingWitness.WitnessHeads(ctx, heads)
 }
 
@@ -1648,10 +1655,11 @@ func TestHandoffPinBurstOnASlowHealthyWitness(t *testing.T) {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
-					if _, ok, shipErr, err := pinRecord(ctx, svc, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff)); ok {
+					note := &controlplane.AuditHandoffNote{Target: "worker-b", Records: 1, Sandbox: "sha256:x", RetentionDays: 30}
+					if pin, err := svc.appendPinnedSecretAuditRecord(ctx, auditRec(fmt.Sprintf("h-%d", i), "sb", "inc", auditlog.KindAuditHandoff), note); pin.pinned && pin.noted {
 						pinned.Add(1)
 					} else {
-						t.Errorf("pin %d: ship=%v err=%v", i, shipErr, err)
+						t.Errorf("pin %d: ship=%v err=%v", i, pin.shipErr, err)
 					}
 				}(i)
 			}

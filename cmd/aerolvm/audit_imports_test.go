@@ -319,7 +319,37 @@ func TestAuditVerifyCannotReadTheNotes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := handoffsByTarget(context.Background(), reader, []string{"node-a"}, since); err == nil || !strings.Contains(err.Error(), "node node-a") {
+	if _, _, err := handoffsByTarget(context.Background(), reader, []string{"node-a"}, since, 4); err == nil || !strings.Contains(err.Error(), "node node-a") {
 		t.Fatalf("notes that cannot be read = %v", err)
+	}
+}
+
+// A note's pinned retention reaches the check of the node the move went
+// to; a note without one (an older source) reaches it as none.
+func TestHandoffsByTargetCarriesThePinnedRetention(t *testing.T) {
+	fake := auditFake(t)
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	days := 30
+	for head, note := range map[string]*auditwitness.HandoffNote{
+		strings.Repeat("a", 64): {Target: "node-b", Records: 1, Sandbox: "sha256:x", RetentionDays: &days},
+		strings.Repeat("b", 64): {Target: "node-c", Records: 1, Sandbox: "sha256:y"},
+	} {
+		body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: "node-a", HeadHex: head, Observed: at, Handoff: note})
+		fake.Put("witness", auditwitness.HandoffKey("witness/", "node-a", at, head), body)
+	}
+	reader, err := auditwitness.NewReader(context.Background(), auditexport.S3Config{Bucket: "witness", Prefix: "witness",
+		Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := handoffsByTarget(context.Background(), reader, []string{"node-a", "node-z"}, at.Add(-time.Hour), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := got["node-b"]; len(b) != 1 || b[0].RetentionDays == nil || *b[0].RetentionDays != 30 {
+		t.Fatalf("node-b = %+v", b)
+	}
+	if c := got["node-c"]; len(c) != 1 || c[0].RetentionDays != nil {
+		t.Fatalf("node-c = %+v", c)
 	}
 }

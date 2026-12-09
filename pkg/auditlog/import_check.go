@@ -347,6 +347,9 @@ type ExpectedImport struct {
 	Records int       `json:"records"`
 	// Sandbox is the note's HandoffSandboxKey.
 	Sandbox string `json:"sandbox_key,omitempty"`
+	// RetentionDays is the source's retention as the note pins it (0: it
+	// never cuts records); nil from a source whose notes carry none.
+	RetentionDays *int `json:"retention_days,omitempty"`
 }
 
 // expectedChecker tracks, for the handoffs other nodes say came here, which
@@ -363,9 +366,11 @@ type expectedChecker struct {
 	// checker found them after the handoff checked out: true when retention
 	// has since cut the handoff to a stub. A header alone holds nothing.
 	held map[string]bool
-	// now and retention decide whether a stub may be retention's.
+	// now and retention (--retention) decide, with the pinned retention,
+	// whether a stub may be retention's.
 	now       time.Time
 	retention time.Duration
+	warned    map[string]bool
 }
 
 func newExpectedChecker(in []ExpectedImport, since, now time.Time, retention time.Duration) *expectedChecker {
@@ -413,15 +418,52 @@ func (c *expectedChecker) hold(head string, stub bool) {
 	c.held[head] = stub
 }
 
+// keep is how long retention keeps the records of e's move: the longer of
+// --retention and the retention the source pinned in the note, which the
+// new node cannot change. never is true when the source never cuts
+// records. A note with none (a source from before it) leaves only the
+// flag, with a warning, as does a flag shorter than the pin.
+func (c *expectedChecker) keep(v *nodeVerifier, e ExpectedImport) (keep time.Duration, never bool) {
+	switch {
+	case e.RetentionDays == nil:
+		c.warnOnce(v, e.Source+"/none", "node %s's move notes name no retention (a source from before it): --retention %s is used for them",
+			e.Source, formatDays(c.retention))
+		return c.retention, false
+	case *e.RetentionDays == 0:
+		return 0, true
+	}
+	pinned := time.Duration(*e.RetentionDays) * 24 * time.Hour
+	if c.retention > 0 && c.retention < pinned {
+		c.warnOnce(v, fmt.Sprintf("%s/%d", e.Source, *e.RetentionDays), "node %s's move notes pin a retention of %dd, longer than --retention %s: %dd is used for them",
+			e.Source, *e.RetentionDays, formatDays(c.retention), *e.RetentionDays)
+	}
+	return max(c.retention, pinned), false
+}
+
+func (c *expectedChecker) warnOnce(v *nodeVerifier, key, format string, args ...any) {
+	if c.warned[key] {
+		return
+	}
+	if c.warned == nil {
+		c.warned = map[string]bool{}
+	}
+	c.warned[key] = true
+	v.warn(format, args...)
+}
+
 // holds reports whether this node holds e's import. A handoff retention
 // cut counts only when its pin is older than the retention period: a
 // stub of a newer one is not retention's, so the records were dropped.
-func (c *expectedChecker) holds(e ExpectedImport) bool {
+func (c *expectedChecker) holds(v *nodeVerifier, e ExpectedImport) bool {
 	stub, ok := c.held[e.Head]
 	if !ok {
 		return false
 	}
-	return !stub || (c.retention > 0 && e.At.Before(c.now.Add(-c.retention)))
+	if !stub {
+		return true
+	}
+	keep, never := c.keep(v, e)
+	return !never && keep > 0 && e.At.Before(c.now.Add(-keep))
 }
 
 // finish fails a node that wrote records of a sandbox after a move to it
@@ -434,12 +476,12 @@ func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
 		// node never took in is not a drop once a later one is here.
 		var newestHeld time.Time
 		for _, e := range list {
-			if c.holds(e) && e.At.After(newestHeld) {
+			if c.holds(v, e) && e.At.After(newestHeld) {
 				newestHeld = e.At
 			}
 		}
 		for _, e := range list {
-			if c.holds(e) || e.At.Before(newestHeld) {
+			if c.holds(v, e) || e.At.Before(newestHeld) {
 				continue
 			}
 			stubbed := false
@@ -462,8 +504,13 @@ func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
 					}
 				}
 				if stubbed {
-					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds that import only as a retention stub, though the pin is newer than the retention period (%s): the records were dropped",
-						label, last.UTC().Format(time.RFC3339), c.retention)
+					keep, never := c.keep(v, e)
+					why := "the pin is newer than the retention period (" + formatDays(keep) + ")"
+					if never {
+						why = "the source never cuts audit records"
+					}
+					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds that import only as a retention stub, though %s: the records were dropped",
+						label, last.UTC().Format(time.RFC3339), why)
 				} else {
 					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds no import of that handoff: the records were dropped",
 						label, last.UTC().Format(time.RFC3339))

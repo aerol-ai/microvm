@@ -61,6 +61,10 @@ type HandoffNote struct {
 	Target  string `json:"target"`
 	Records int    `json:"records"`
 	Sandbox string `json:"sandbox,omitempty"`
+	// RetentionDays is the source's audit retention at the move, as its
+	// handoff pins it; 0 means it never cuts records. Nil in a note from a
+	// source before it: a verifier then has only --retention.
+	RetentionDays *int `json:"retention_days,omitempty"`
 }
 
 // HeadKey is where nodeID's heads for day's UTC date live.
@@ -178,7 +182,8 @@ func (w *s3Witness) WitnessHeads(ctx context.Context, heads []controlplane.Audit
 		Observed: observed.UTC(), SandboxdVersion: version.Version,
 	}
 	if n := h.Handoff; n != nil {
-		rec.Handoff = &HandoffNote{Target: n.Target, Records: n.Records, Sandbox: n.Sandbox}
+		days := n.RetentionDays
+		rec.Handoff = &HandoffNote{Target: n.Target, Records: n.Records, Sandbox: n.Sandbox, RetentionDays: &days}
 	}
 	body, err := json.Marshal(rec)
 	if err != nil {

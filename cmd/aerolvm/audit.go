@@ -299,7 +299,7 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 			return report, err
 		}
 	}
-	expected, badNotes, err := handoffsByTarget(ctx, reader, noteNodes, opts.since)
+	expected, badNotes, err := handoffsByTarget(ctx, reader, noteNodes, opts.since, opts.fetchConcurrency)
 	if err != nil {
 		return report, err
 	}

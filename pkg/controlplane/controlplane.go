@@ -201,6 +201,9 @@ type AuditHandoffNote struct {
 	Target  string
 	Records int
 	Sandbox string
+	// RetentionDays is the source's audit retention, as its handoff pins it
+	// (auditlog.Handoff.RetentionDays; 0: never cut).
+	RetentionDays int
 }
 
 // WitnessReceipt is the witness's acknowledgment that a head was recorded.

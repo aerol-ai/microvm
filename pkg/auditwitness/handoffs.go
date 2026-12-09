@@ -7,6 +7,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -25,6 +26,9 @@ import (
 
 // handoffDir is the folder of a node's handoff notes.
 const handoffDir = "handoffs"
+
+// handoffReadParallel bounds the note reads one listing starts at once.
+const handoffReadParallel = 16
 
 // HandoffKey is where nodeID's note for the pinned head written on day
 // lives. Its own folder, and no "day=" in it, so neither a head listing
@@ -70,22 +74,51 @@ func (r *Reader) Handoffs(ctx context.Context, nodeID string, since time.Time) (
 		}
 		in.KeyMarker, in.VersionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker
 	}
-	for _, v := range versions {
-		out, err := w.api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(w.bucket), Key: aws.String(v.key), VersionId: aws.String(v.id)})
-		if err != nil {
-			return nil, nil, fmt.Errorf("audit witness reader: read %s version %s: %w", v.key, v.id, err)
+	// One read per note, handoffReadParallel at once: a node that handed
+	// off a whole fleet's sandboxes has thousands.
+	type read struct {
+		rec HandoffRecord
+		bad bool
+		err error
+	}
+	reads := make([]read, len(versions))
+	sem := make(chan struct{}, handoffReadParallel)
+	var wg sync.WaitGroup
+	for i, v := range versions {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			out, err := w.api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(w.bucket), Key: aws.String(v.key), VersionId: aws.String(v.id)})
+			if err != nil {
+				reads[i].err = fmt.Errorf("audit witness reader: read %s version %s: %w", v.key, v.id, err)
+				return
+			}
+			body, err := io.ReadAll(io.LimitReader(out.Body, maxHeadBody+1))
+			_ = out.Body.Close()
+			if err != nil {
+				reads[i].err = fmt.Errorf("audit witness reader: read %s version %s: %w", v.key, v.id, err)
+				return
+			}
+			rec, perr := ParseHeadRecord(body, nodeID)
+			if len(body) > maxHeadBody || perr != nil || rec.Handoff == nil || !strings.HasSuffix(v.key, "/"+rec.HeadHex+".json") {
+				reads[i].bad = true
+				return
+			}
+			reads[i].rec = HandoffRecord{HeadHex: rec.HeadHex, At: aws.ToTime(out.LastModified).UTC(), Note: *rec.Handoff, Key: v.key}
+		}()
+	}
+	wg.Wait()
+	for i, r := range reads {
+		switch {
+		case r.err != nil:
+			return nil, nil, r.err
+		case r.bad:
+			bad = append(bad, versions[i].key+"@"+versions[i].id)
+		default:
+			recs = append(recs, r.rec)
 		}
-		body, err := io.ReadAll(io.LimitReader(out.Body, maxHeadBody+1))
-		_ = out.Body.Close()
-		if err != nil {
-			return nil, nil, fmt.Errorf("audit witness reader: read %s version %s: %w", v.key, v.id, err)
-		}
-		rec, perr := ParseHeadRecord(body, nodeID)
-		if len(body) > maxHeadBody || perr != nil || rec.Handoff == nil || !strings.HasSuffix(v.key, "/"+rec.HeadHex+".json") {
-			bad = append(bad, v.key+"@"+v.id)
-			continue
-		}
-		recs = append(recs, HandoffRecord{HeadHex: rec.HeadHex, At: aws.ToTime(out.LastModified).UTC(), Note: *rec.Handoff, Key: v.key})
 	}
 	sort.SliceStable(recs, func(i, j int) bool { return recs[i].At.Before(recs[j].At) })
 	return recs, bad, nil
