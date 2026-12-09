@@ -587,6 +587,64 @@ func TestM2BenchCountsTheVMsBesideEachWarmCreate(t *testing.T) {
 	}
 }
 
+// The phase-order control's pieces (spa-pod.sh --phase-control 1): base
+// --defer-cycles makes the template and leaves pause/resume, with no
+// verdict for it; cycles runs them alone, on base's template, and gives the
+// verdict; warm --tag EARLY prints "SPA EARLY ..." lines, so its verdict is
+// no grader's, and writes spa-warm-early.json beside the graded run's.
+func TestM2BenchPhaseOrderControl(t *testing.T) {
+	needTools(t, "python3")
+	srv := httptest.NewServer(&m2StandIn{broken: func(int) bool { return false }, sb: map[string]*m2Guest{}})
+	defer srv.Close()
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "pat"), []byte("standin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("python3", append([]string{"-I", k8sFile(t, "m2", "spa-bench.py")}, args...)...)
+		cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home, "SPA_CYCLE_GAP=0", "SPA_EXEC_WAIT=0.2",
+			"SPA_WARM_FIRST_HIT_WAIT=0", "SPA_WARM_POLL=0", "SPA_WARM_SETTLE=0", "SPA_WARM_GAP=0")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("spa-bench.py %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	base := run("base", "--samples", "1", "--cycles", "2", "--idle-cycles", "1", "--leg", "standin", "--defer-cycles")
+	if strings.Contains(base, "VERDICT") || !strings.Contains(base, "SPA pause/resume deferred to the cycles phase") {
+		t.Errorf("base --defer-cycles ran pause/resume or gave a verdict:\n%s", base)
+	}
+	early := run("warm", "--samples", "2", "--depth", "4", "--leg", "standin", "--tag", "EARLY")
+	for _, l := range strings.Split(strings.TrimSpace(early), "\n") {
+		if strings.HasPrefix(l, "SPA ") && !strings.HasPrefix(l, "SPA EARLY ") {
+			t.Errorf("a tagged run printed an untagged line: %q", l)
+		}
+	}
+	if !strings.Contains(early, "SPA EARLY VERDICT warm create") {
+		t.Errorf("no tagged warm verdict:\n%s", early)
+	}
+	if _, err := os.Stat(filepath.Join(home, "spa-warm-early.json")); err != nil {
+		t.Errorf("no spa-warm-early.json: %v", err)
+	}
+	cycles := run("cycles", "--cycles", "2", "--idle-cycles", "1", "--leg", "standin")
+	if !strings.Contains(cycles, "SPA VERDICT pause/resume: busy 2 of 2 intact (0 lost); idle 1 of 1 intact (0 lost) (go: every cycle intact) -> PASS") {
+		t.Errorf("cycles gave no pause/resume verdict:\n%s", cycles)
+	}
+	late := run("warm", "--samples", "2", "--depth", "4", "--leg", "standin")
+	if !strings.Contains(late, "\nSPA VERDICT warm create") && !strings.HasPrefix(late, "SPA VERDICT warm create") {
+		t.Errorf("the graded warm run's verdict is missing:\n%s", late)
+	}
+	if _, err := os.Stat(filepath.Join(home, "spa-warm.json")); err != nil {
+		t.Errorf("no spa-warm.json: %v", err)
+	}
+	cmd := exec.Command("python3", "-I", k8sFile(t, "m2", "spa-bench.py"), "warm", "--tag", "bad tag")
+	cmd.Env = append(os.Environ(), "SPA_API="+srv.URL, "SPA_HOME="+home)
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "--tag wants letters, digits and -") {
+		t.Errorf("a bad tag: %v\n%s", err, out)
+	}
+}
+
 // spa.sh runs verdict.py with its output redirected into verdict.txt in the
 // same folder, so that file exists (empty) while verdict.py reads the legs.
 // It must not be read as a leg: runs m2-spa-1126 and m2-spa-fix-1126 printed
