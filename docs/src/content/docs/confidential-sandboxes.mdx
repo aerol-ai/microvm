@@ -374,9 +374,21 @@ Create it on the `firecracker-nitro` runtime, with the image named by its digest
   </TabItem>
 </Tabs>
 
-Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role at once. So are `AWS_REGION`, your key's region, and `AWS_STS_REGIONAL_ENDPOINTS=regional`, so the SDKs call the same regional STS endpoint the guest does, which the sandbox's egress policy keeps open. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
+Inside the sandbox, `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE` and `AEROLVM_IDENTITY_TOKEN_FILE` are set as on any sandbox with an identity, so the AWS SDKs use the role. So are `AWS_REGION`, your key's region, and `AWS_STS_REGIONAL_ENDPOINTS=regional`, so the SDKs call the same regional STS endpoint the guest does, which the sandbox's egress policy keeps open. The guest sets them itself, from what it measured: the worker hands the sandbox no `env`.
 
 The sandbox can then stop and start like any Nitro sandbox, by API call, stop timer, `serverless` or the idle timeout. A start boots the guest again, which asks KMS to unwrap the disk key, so it takes a little longer than a start without KMS.
+
+### Your program must wait for its first token
+
+Your program starts before its first token is in the file. So a program that calls AWS as soon as it starts must wait for the token, or retry its first call.
+
+This is why. The guest starts your program as soon as its agent is up. The token comes later: after the create answers, the worker asks a server for it, and the server releases it only to a key the agent made. So for a moment, the file that `AWS_WEB_IDENTITY_TOKEN_FILE` names is missing or empty, and an AWS call fails with a credentials error.
+
+- **Wait for the file.** Before the first AWS call, wait until the file at `AWS_WEB_IDENTITY_TOKEN_FILE` is not empty. Wait for up to 30 seconds. AerolVM's own test program waits that long, then reports an error.
+- **Or retry.** Retry the first AWS call for up to 30 seconds after a credentials error.
+- **After each start too.** A start runs your program again, and its new token also comes after the program starts. Until it does, the file may still hold the token from before the stop, which may have expired.
+
+Nothing in the guest tells your program when the token arrives. After the first one, the worker writes a fresh token to the same file before the old one expires.
 
 ## Ask for a confidential node
 
@@ -815,6 +827,7 @@ A sandbox created with `failover.policy: recreate` is not rebuilt on another wor
 
 ## Limits
 
+- **The program starts before its first token.** A program that calls AWS at once must wait for the token file or retry. See [Your program must wait for its first token](#your-program-must-wait-for-its-first-token).
 - **Moves keep the disk only.** A running confidential sandbox cannot move with its memory. See [Moves](#moves).
 - **No pause.** Pause promises the memory back, and a confidential VM's memory cannot be saved. Stop it instead; its disk is kept.
 - **Changing the key strands stopped sandboxes.** A stopped sandbox's disk key is wrapped by the key it was made with, and its PCR19 names that key. Start it on a worker with the same `SB_CONFIDENTIAL_KMS_KEY_ARN` and `SB_IDENTITY_ISSUER_URL`.
