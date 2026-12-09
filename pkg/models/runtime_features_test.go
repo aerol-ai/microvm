@@ -365,14 +365,15 @@ func TestDefaultRuntimeNotOfferedError(t *testing.T) {
 }
 
 // TestDefaultRuntimeTooWeakError: the refusal of a create bound to one node
-// whose default is weaker names the node, both defaults and the runtime to
-// name, and is ErrDefaultRuntimeTooWeak (a 409), not a capacity wait.
+// whose default is weaker names both defaults and the runtime to name, but
+// not the node (tenants never see node names), and is
+// ErrDefaultRuntimeTooWeak (a 409), not a capacity wait.
 func TestDefaultRuntimeTooWeakError(t *testing.T) {
-	err := DefaultRuntimeTooWeakError("worker-runc-1", RuntimeDocker, RuntimeGvisor)
+	err := DefaultRuntimeTooWeakError(RuntimeDocker, RuntimeGvisor)
 	if !errors.Is(err, ErrDefaultRuntimeTooWeak) {
 		t.Fatalf("%v is not ErrDefaultRuntimeTooWeak", err)
 	}
-	for _, want := range []string{"worker-runc-1", `uses "docker"`, `default is "gvisor"`, `runtime: "docker"`} {
+	for _, want := range []string{`that node uses "docker"`, `default is "gvisor"`, `runtime: "docker"`} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("%q does not name %s", err.Error(), want)
 		}

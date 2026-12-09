@@ -80,10 +80,15 @@ func jsBundleListKey(b *models.JSBundle) string {
 // worker holding a bundle is gone. Bundles are single-copy by design (no
 // fleet replication; see plans/isolate-runtime.md, "Bundle durability"), and
 // the client keeps the source, so the recovery is a re-upload — the code lets
-// an SDK do that without parsing prose.
-func writeJSBundleOwnerUnavailable(w http.ResponseWriter, nodeID string) {
+// an SDK do that without parsing prose. The text names no worker: it reaches
+// tenants, who never see node names. This server logs the worker instead.
+func (h *handlers) writeJSBundleOwnerUnavailable(w http.ResponseWriter, r *http.Request, nodeID string) {
+	if h.deps.Logger != nil {
+		h.deps.Logger.Info("cluster: the worker holding a js-bundle is unavailable",
+			"node", nodeID, "method", r.Method)
+	}
 	apihttp.WriteErrorCode(w, http.StatusServiceUnavailable, models.ErrorCodeArtifactNodeUnavailable,
-		"cluster: the worker holding this js-bundle ("+nodeID+") is unavailable; bundles are single-copy — re-upload to obtain a new module_ref")
+		"cluster: the worker holding this js-bundle is unavailable; bundles are single-copy — re-upload to obtain a new module_ref")
 }
 
 var _ = cluster.ErrArtifactNodeUnavailable

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -138,7 +137,7 @@ func TestPrepareRoutesSnapshotTagCreateToHome(t *testing.T) {
 		{
 			name: "home_gone_is_artifact_node_unavailable", self: "node-a", members: workers,
 			ctx: context.Background(), req: models.CreateSandboxRequest{Image: tag}, homes: homeOnNodeB,
-			selectErr:  fmt.Errorf("%w (node %q)", cluster.ErrArtifactNodeUnavailable, "node-b"),
+			selectErr:  cluster.ErrArtifactNodeUnavailable,
 			wantStatus: http.StatusServiceUnavailable, wantCode: models.ErrorCodeArtifactNodeUnavailable, wantLookups: 1,
 		},
 		{

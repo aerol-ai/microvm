@@ -155,9 +155,10 @@ type SelectPlacementResponse struct {
 	DefaultRuntimeChecked bool `json:"default_runtime_checked,omitempty"`
 	// DefaultRuntimeTooWeak marks a refusal of a create that names no
 	// runtime and is bound to one node whose default is weaker than the
-	// floor (models.ErrDefaultRuntimeTooWeak); Error names the node and both
-	// defaults. Only a current agent sends such a create (an older one
-	// names docker), so only a current one reads the flag.
+	// floor (models.ErrDefaultRuntimeTooWeak); Error names both defaults and
+	// the runtime to name, never the node (tenants never see node names; the
+	// placing server logs it). Only a current agent sends such a create (an
+	// older one names docker), so only a current one reads the flag.
 	DefaultRuntimeTooWeak bool `json:"default_runtime_too_weak,omitempty"`
 }
 
@@ -617,6 +618,15 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 		}
 		if resp.Error == ErrNoEgressGatewayTarget.Error() {
 			return PlacementTarget{}, nil, nil, ErrNoEgressGatewayTarget
+		}
+		// The bound node is gone: the refusal names no node, so its text is
+		// exact, and the API's artifact_node_unavailable answer survives this
+		// hop too. A server on an older build ends the same text with
+		// ` (node "<id>")`: it maps by prefix to the bare sentinel, which
+		// keeps the code and drops the node's name during an upgrade.
+		if resp.Error == ErrArtifactNodeUnavailable.Error() ||
+			strings.HasPrefix(resp.Error, ErrArtifactNodeUnavailable.Error()+" (node ") {
+			return PlacementTarget{}, nil, nil, ErrArtifactNodeUnavailable
 		}
 		if err := invalidTopologyFromMessage(resp.Error); err != nil {
 			return PlacementTarget{}, nil, nil, err
@@ -1917,17 +1927,19 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		message := strings.TrimSpace(string(msg))
+		// Refusals name their sentinel once after this hop too
+		// (afterSentinel): the server's text already starts with it.
 		if resp.StatusCode == http.StatusTooManyRequests && strings.Contains(message, ErrCreateBackpressure.Error()) {
-			return fmt.Errorf("%w: %s", ErrCreateBackpressure, message)
+			return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && (strings.Contains(message, ErrNotLeader.Error()) || strings.Contains(message, "not leader")) {
 			return ErrNotLeader
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrCapacityExceeded.Error()) {
-			return fmt.Errorf("%w: %s", ErrCapacityExceeded, message)
+			return fmt.Errorf("%w: %s", ErrCapacityExceeded, afterSentinel(message, ErrCapacityExceeded))
 		}
 		if resp.StatusCode == http.StatusServiceUnavailable && strings.Contains(message, ErrNoPlacementTarget.Error()) {
-			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, message)
+			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, afterSentinel(message, ErrNoPlacementTarget))
 		}
 		if resp.StatusCode == http.StatusNotFound && strings.Contains(message, ErrUnknownMember.Error()) {
 			return ErrUnknownMember
