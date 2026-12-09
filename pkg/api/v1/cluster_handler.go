@@ -1896,6 +1896,7 @@ func minimizePlacementBatchRecord(p *cluster.Placement) {
 	p.OwnerRef = ""
 	p.AuditNodeIDs = nil
 	p.AuditNodesTruncated = false
+	p.AuditHandoffs = nil
 	p.ExposedPorts = nil
 	p.ExposedPortRoutes = nil
 	p.CustomHostnames = nil
