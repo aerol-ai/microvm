@@ -428,14 +428,22 @@ func (s *Service) newIdentityNextKeyRecord() (cloudidentity.KeyRecord, error) {
 	return rec, nil
 }
 
+// identityNextKeyClockSkew is how far behind the node that added a next key
+// another node's clock may be before that node reads the key's time as
+// further ahead than any lead. Without it, with SB_IDENTITY_KEY_LEAD=24h a
+// leader a few seconds behind the node that added the key would replace a
+// brand-new next key, and keep doing so.
+const identityNextKeyClockSkew = 5 * time.Minute
+
 // identityNextKeyUsable reports whether this node may make rec the signing
 // key: it opens here, once servers sign it is one only servers hold, and
-// its time is no further ahead than the longest lead. A next key that fails
-// any of these (sealed with the ring before servers signed, or with a seed
-// the servers lost, or stamped by a node whose clock had jumped ahead, which
-// would hold every rotation off until then) is replaced, never made active.
+// its time is no further ahead than the longest lead (with room for clock
+// skew). A next key that fails any of these (sealed with the ring before
+// servers signed, or with a seed the servers lost, or stamped by a node
+// whose clock had jumped ahead, which would hold every rotation off until
+// then) is replaced, never made active.
 func (s *Service) identityNextKeyUsable(rec cloudidentity.KeyRecord) bool {
-	if time.Unix(0, rec.NotBeforeUnixNano).Sub(s.identityNow()) > cloudidentity.MaxNextKeyLead {
+	if time.Unix(0, rec.NotBeforeUnixNano).Sub(s.identityNow()) > cloudidentity.MaxNextKeyLead+identityNextKeyClockSkew {
 		return false
 	}
 	if rec.Seal != cloudidentity.SealServer {
@@ -555,8 +563,9 @@ func (s *Service) IdentityJWKS(ctx context.Context) ([]byte, error) {
 // RotateIdentityKey makes the next key the active signing key and publishes
 // the one after it; the old key stays in the JWKS for two hours (section
 // 4). The next key signs only once it has been in the JWKS for the lead
-// time: before then the call changes nothing and answers
-// cloudidentity.ErrNextKeyNotReady (409) with the time to rotate again. A
+// time: before then the active key does not change, and the call answers
+// cloudidentity.ErrNextKeyNotReady (409) with the time to rotate again. If
+// it found no next key it could use, it writes one first. A
 // cluster whose members do not all know next keys yet makes a new key that
 // signs at once, as before. ifActive, when set, makes the call idempotent
 // under retries: it rotates only while that key is still the active one,

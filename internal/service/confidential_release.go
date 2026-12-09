@@ -383,15 +383,27 @@ func checkReleaseNonce(signer cloudidentity.Signer, nonce []byte, sandboxID, inc
 // under a key a rotation retired in the last releaseNonceTTL plus a signer
 // view's age: a nonce made just before a rotation (or by a server that has
 // not read the new key yet) is still good until its own expiry, which is
-// under the MAC, so an older key never stretches it. The retired key is
-// opened only when the signing key does not match.
+// under the MAC, so an older key never stretches it. The other way round,
+// a server that has read a rotation signs with the old next key up to a
+// signer view's age before this server reads it, so the next key counts
+// too, but only one this node could make the signing key
+// (identityNextKeyUsable): it is held exactly where the active key is, so
+// it lets in no nonce the active key would not. Another key is opened only
+// when the signing key does not match.
 func (s *Service) checkReleaseNonceAnyKey(signer *identitySigner, nonce []byte, sandboxID, incarnationID string, now time.Time) (time.Time, error) {
 	issued, err := checkReleaseNonce(signer.signer, nonce, sandboxID, incarnationID, now)
 	if !errors.Is(err, errReleaseNonceMAC) {
 		return issued, err
 	}
 	for _, k := range signer.set.Keys {
-		if k.Active() || k.ID == signer.signer.KeyID || now.Sub(time.Unix(0, k.RetiredUnixNano)) > releaseNonceTTL+identitySignerTTL {
+		switch {
+		case k.Active() || k.ID == signer.signer.KeyID:
+			continue
+		case k.Pending():
+			if !s.identityNextKeyUsable(k) {
+				continue
+			}
+		case now.Sub(time.Unix(0, k.RetiredUnixNano)) > releaseNonceTTL+identitySignerTTL:
 			continue
 		}
 		key, openErr := s.openIdentityKey(k)

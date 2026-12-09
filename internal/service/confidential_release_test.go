@@ -759,6 +759,63 @@ func TestReleaseNonceAcrossAKeyRotation(t *testing.T) {
 	}
 }
 
+// A server that has read a rotation makes nonces with the old next key; a
+// server that has not read it yet still holds that key as its next key and
+// takes the nonce, so the guest's release does not fail for up to a signer
+// view's age after each rotation. A next key this node could not make the
+// signing key (here: one it cannot open, or one stamped further ahead than
+// any lead) is never tried.
+func TestReleaseNonceUnderTheNextKey(t *testing.T) {
+	h, _ := newReleaseHarness(t)
+	ctx := context.Background()
+	stale, err := h.svc.currentIdentitySigner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, ok := stale.set.Pending()
+	if !ok {
+		t.Fatal("the release harness has no next key")
+	}
+	nextKey, err := h.svc.openIdentityKey(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().Add(releaseNonceTTL)
+	rotated := releaseNonce(cloudidentity.Signer{KeyID: next.ID, Key: nextKey}, "sb-conf", "", expiry)
+	if _, err := h.svc.checkReleaseNonceAnyKey(stale, rotated, "sb-conf", "", time.Now()); err != nil {
+		t.Fatalf("a nonce under the next key, on a server that has not read the rotation: %v", err)
+	}
+	if _, err := h.svc.checkReleaseNonceAnyKey(stale, rotated, "sb-other", "", time.Now()); !errors.Is(err, errReleaseNonceMAC) {
+		t.Fatalf("the next key's nonce for another sandbox = %v", err)
+	}
+
+	foreignKey := mustRSAKey(t)
+	foreign, err := cloudidentity.NewKeyRecord(foreignKey, time.Now(), newTestCipher(t).EncryptWithAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign.NotBeforeUnixNano = time.Now().UnixNano()
+	farAhead := next.Clone()
+	farAhead.NotBeforeUnixNano = time.Now().Add(cloudidentity.MaxNextKeyLead + identityNextKeyClockSkew + time.Hour).UnixNano()
+	for name, tc := range map[string]struct {
+		rec cloudidentity.KeyRecord
+		key cloudidentity.Signer
+	}{
+		"a next key this node cannot open":     {foreign, cloudidentity.Signer{KeyID: foreign.ID, Key: foreignKey}},
+		"a next key further ahead than a lead": {farAhead, cloudidentity.Signer{KeyID: next.ID, Key: nextKey}},
+	} {
+		set, err := stale.set.WithPending(tc.rec, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := &identitySigner{set: set, signer: stale.signer, loadedAt: stale.loadedAt}
+		nonce := releaseNonce(tc.key, "sb-conf", "", expiry)
+		if _, err := h.svc.checkReleaseNonceAnyKey(view, nonce, "sb-conf", "", time.Now()); !errors.Is(err, errReleaseNonceMAC) {
+			t.Errorf("%s: nonce = %v, want refused", name, err)
+		}
+	}
+}
+
 // The server's own toolboxd names the agent it releases to when no list is
 // set; neither set, it releases to none.
 func TestReleaseAgents(t *testing.T) {
