@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -966,6 +967,9 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			wantOK         bool
 			wantDecisionID string
 			wantForwards   int
+			// wantNot are words the answer must not carry (an internal address,
+			// a certificate host).
+			wantNot []string
 		}{
 			{
 				name:           "preferred_id_conflict_local_owner_reuses_reservation",
@@ -1046,6 +1050,14 @@ func TestPrepare_ReservePaths(t *testing.T) {
 			{name: "capacity_exceeded", err: cluster.ErrCapacityExceeded, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "no_target_after_reserve", err: cluster.ErrNoPlacementTarget, wantStatus: http.StatusServiceUnavailable, wantRetryAfter: "30"},
 			{name: "generic", err: errors.New("raft commit timed out"), wantStatus: http.StatusServiceUnavailable},
+			// A leader change and a cluster TLS failure get the API table's
+			// answers, as on every other route: before, the generic 503 with no
+			// Retry-After carried the leader's internal address or the
+			// certificate's host names.
+			{name: "leader_change_hides_the_address", err: fmt.Errorf("%w: leader-forward apply: Post \"https://10.0.3.17:7443/internal/apply\": dial tcp 10.0.3.17:7443: connect: connection refused", cluster.ErrNotLeader),
+				wantStatus: http.StatusServiceUnavailable, wantRetryAfter: strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), wantNot: []string{"10.0.3.17", "7443"}},
+			{name: "cluster_tls_is_a_fixed_500", err: fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.0.3.17", cluster.ErrClusterTLS),
+				wantStatus: http.StatusInternalServerError, wantNot: []string{"x509", "node-7", "10.0.3.17"}},
 		}
 
 		for _, tc := range tests {
@@ -1061,9 +1073,15 @@ func TestPrepare_ReservePaths(t *testing.T) {
 				svc := testServiceWithCluster(stub)
 				w := httptest.NewRecorder()
 				var status int
-				decision, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, func(_ http.ResponseWriter, code int, _, _ string) {
-					status = code
+				var message string
+				decision, ok := Prepare(w, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), svc, models.CreateSandboxRequest{Image: "alpine:3.20"}, func(_ http.ResponseWriter, code int, _, msg string) {
+					status, message = code, msg
 				}, tc.opts)
+				for _, word := range tc.wantNot {
+					if strings.Contains(message, word) {
+						t.Fatalf("answer %q carries %q", message, word)
+					}
+				}
 				if ok != tc.wantOK {
 					t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
 				}

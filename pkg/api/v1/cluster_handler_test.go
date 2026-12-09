@@ -20,6 +20,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	storepkg "github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/api/clustercreate"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -1526,5 +1527,52 @@ func TestClusterInternalSelectPlacementTargetOnly(t *testing.T) {
 	}
 	if len(legacyResp.Candidates) != 500 {
 		t.Fatalf("legacy response candidates = %d, want 500", len(legacyResp.Candidates))
+	}
+}
+
+// A create whose placement commit failed: a leader change and a cluster TLS
+// failure get the API table's answers (fixed words, the status, Retry-After
+// for the leader change), not the historical 503 that carried the whole
+// error; any other error keeps that 503. Both callers, the plain promote and
+// the overlap's promote phase, answer through writePromoteError.
+func TestWritePromoteErrorUsesTheAPITable(t *testing.T) {
+	h := &handlers{deps: Deps{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}}
+	for _, tc := range []struct {
+		name       string
+		err        error
+		status     int
+		retryAfter string
+		not        []string
+		want       string
+	}{
+		{"leader change", fmt.Errorf("%w: leader-forward apply: Post \"https://10.0.3.17:7443/internal/apply\": dial tcp 10.0.3.17:7443: connect: connection refused", cluster.ErrNotLeader),
+			http.StatusServiceUnavailable, strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds), []string{"10.0.3.17", "7443"}, ""},
+		{"cluster TLS", fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.0.3.17", cluster.ErrClusterTLS),
+			http.StatusInternalServerError, "", []string{"x509", "node-7", "10.0.3.17"}, ""},
+		{"unknown", errors.New("raft commit timed out"), http.StatusServiceUnavailable, "", nil, "cluster: placement commit failed: raft commit timed out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			h.writePromoteError(rr, tc.err)
+			var body models.ErrorResponse
+			_ = json.Unmarshal(rr.Body.Bytes(), &body)
+			if rr.Code != tc.status || rr.Header().Get("Retry-After") != tc.retryAfter {
+				t.Fatalf("answer = %d (Retry-After %q) %q, want %d (Retry-After %q)", rr.Code, rr.Header().Get("Retry-After"), body.Error, tc.status, tc.retryAfter)
+			}
+			for _, word := range tc.not {
+				if strings.Contains(body.Error, word) {
+					t.Fatalf("answer %q carries %q", body.Error, word)
+				}
+			}
+			if tc.want != "" && body.Error != tc.want {
+				t.Fatalf("answer = %q, want %q", body.Error, tc.want)
+			}
+		})
+	}
+	// The overlap's promote phase answers the same way.
+	rr := httptest.NewRecorder()
+	h.writeOverlapCreateError(rr, &clustercreate.OverlapFailure{Phase: clustercreate.OverlapPhasePromote, Err: fmt.Errorf("%w: x509: certificate signed by unknown authority", cluster.ErrClusterTLS)})
+	if rr.Code != http.StatusInternalServerError || strings.Contains(rr.Body.String(), "x509") {
+		t.Fatalf("overlap promote TLS failure = %d %s, want the fixed 500", rr.Code, rr.Body.String())
 	}
 }

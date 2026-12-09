@@ -543,6 +543,14 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 			writeMsg(w, http.StatusBadRequest, "sandbox spec too large to replicate across the cluster: "+err.Error())
 			return Decision{}, false
 		}
+		// An error the API table knows (a leader change, a cluster TLS
+		// failure, ...) gets that table's answer, as on every other route:
+		// its status, Retry-After and fixed words. Those words matter here:
+		// a leader-forward error names the leader's internal address, and a
+		// TLS one the certificate's host names.
+		if WriteClassifiedError(w, err, writeError, opts.Logger) {
+			return Decision{}, false
+		}
 		writeMsg(w, http.StatusServiceUnavailable, "cluster: reserve placement failed: "+err.Error())
 		return Decision{}, false
 	}
@@ -599,6 +607,21 @@ func sendCreateToServer(w http.ResponseWriter, r *http.Request, c cluster.Client
 		return
 	}
 	fw.ForwardToServerOnce(w, r)
+}
+
+// WriteClassifiedError answers err with apihttp.Classify's answer when the
+// table knows it, and reports whether it did. An error that only reaches
+// Classify's catch-all is left to the caller, which keeps its own answer
+// (a create path's 503, not the catch-all's 400).
+func WriteClassifiedError(w http.ResponseWriter, err error, writeError ErrorWriter, logger *slog.Logger) bool {
+	cl := apihttp.Classify(err)
+	if cl.Kind == apihttp.ErrKindUnclassified {
+		return false
+	}
+	cl.Apply(logger, err)
+	cl.SetRetryAfter(w)
+	writeError(w, cl.Status, cl.Code, cl.Message)
+	return true
 }
 
 // forwardWithVolumeRows runs forward, the create's send to another node,

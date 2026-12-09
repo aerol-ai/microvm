@@ -41,7 +41,9 @@ func isPeerTLSFailure(err error) bool {
 		return true
 	}
 	// An address that answers plain HTTP: net/http turns the TLS record
-	// error into this sentinel.
+	// error into this sentinel. Plain HTTP on a node's internal port is a
+	// TLS failure, not a peer going away: direct mTLS between nodes is the
+	// only supported layout, so no proxy in between may answer in clear.
 	if errors.Is(err, http.ErrSchemeMismatch) {
 		return true
 	}
