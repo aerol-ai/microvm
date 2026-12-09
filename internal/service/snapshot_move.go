@@ -721,7 +721,7 @@ func (s *Service) StartMoved(ctx context.Context, id, lifetime string, rc *clust
 		if rc != nil && !sameIncarnation(local, rc.Secrets.IncarnationID) {
 			return fmt.Errorf("start %s: %w: the import is %s, the recreate inputs %s", id, errMoveOtherLifetime, local, rc.Secrets.IncarnationID)
 		}
-		if err := s.movedStartAllowed(ctx, id, lifetime, local); err != nil {
+		if _, err := s.movedStartAllowed(ctx, id, lifetime, local); err != nil {
 			return err
 		}
 		// The rebuild takes the create lease and its own lifecycle locks,
@@ -742,11 +742,47 @@ func (s *Service) StartMoved(ctx context.Context, id, lifetime string, rc *clust
 	if err != nil {
 		return fmt.Errorf("start %s: %w", id, err)
 	}
-	if err := s.movedStartAllowed(ctx, id, lifetime, sb.AuditIncarnationID); err != nil {
+	p, err := s.movedStartAllowed(ctx, id, lifetime, sb.AuditIncarnationID)
+	if err != nil {
 		return err
 	}
-	_, err = s.startSandboxLocked(ctx, id, startForRestart)
-	return err
+	if _, err = s.startSandboxLocked(ctx, id, startForRestart); err != nil {
+		return err
+	}
+	locked = false
+	unlock()
+	return s.replayMovedPorts(ctx, id, p)
+}
+
+// replayMovedPorts exposes again, on this node, the ports a Firecracker
+// sandbox (KVM or Nitro) had where it moved from. Its import keeps only the
+// sandbox row: the source's port rows, their Caddy routes and the agent's
+// allow list stay behind, so the sandbox came up here with none of its
+// public URLs. The leader's placement keeps every exposed port in cluster
+// mode (recordClusterExposedPort), and a move runs only there, so p's
+// routes are the sandbox's ports, as the gVisor rebuild replays them from
+// the leader's recreate inputs (startCheckpointMoved).
+//
+// After the start, outside the lifecycle lock, as the gVisor rebuild does:
+// each port goes through exposePort, which writes its row and its route and
+// pushes the allow list, with the source's host port as the TCP or TLS
+// port's first choice. Rollback rule: none is needed. Each exposure is its
+// own unit with exposePort's own rollback (a port whose route fails leaves
+// no row), and the sandbox is already started here, as the move decided.
+// A port that fails makes this start return the error, so the leader tries
+// the start again (it does so up to three times); the sandbox is running
+// then, its start is a no-op, and exposePort returns the ports already
+// exposed as they are, so a retry adds only the ones still missing. No
+// ports, nothing to do.
+func (s *Service) replayMovedPorts(ctx context.Context, id string, p cluster.Placement) error {
+	ports := cluster.ExposedPortRoutesForPlacement(p)
+	if len(ports) == 0 {
+		return nil
+	}
+	if err := s.replayClusterExposedPorts(ctx, id, ports); err != nil {
+		return fmt.Errorf("start %s: its exposed ports: %w", id, err)
+	}
+	return nil
 }
 
 // errMoveOtherLifetime: a moved sandbox's start names, or finds, another
@@ -767,35 +803,37 @@ var errMoveStartUnsettled = errors.New("the placement could not be confirmed for
 // view, not reserved or being deleted, with the import's lifetime, and the
 // lifetime the leader named, if it named one. The caller holds id's
 // lifecycle lock. Every refusal wraps errMoveStartUnsettled.
-func (s *Service) movedStartAllowed(ctx context.Context, id, expected, local string) error {
-	if err := s.movedStartRefusal(ctx, id, expected, local); err != nil {
-		return fmt.Errorf("%w: %w", errMoveStartUnsettled, err)
+func (s *Service) movedStartAllowed(ctx context.Context, id, expected, local string) (cluster.Placement, error) {
+	p, err := s.movedStartRefusal(ctx, id, expected, local)
+	if err != nil {
+		return cluster.Placement{}, fmt.Errorf("%w: %w", errMoveStartUnsettled, err)
 	}
-	return nil
+	return p, nil
 }
 
-// movedStartRefusal is movedStartAllowed's check, unwrapped.
-func (s *Service) movedStartRefusal(ctx context.Context, id, expected, local string) error {
+// movedStartRefusal is movedStartAllowed's check, unwrapped. It returns the
+// leader's placement it checked.
+func (s *Service) movedStartRefusal(ctx context.Context, id, expected, local string) (cluster.Placement, error) {
 	c := s.Cluster()
 	if c == nil {
-		return errors.New("snapshot moves need cluster mode")
+		return cluster.Placement{}, errors.New("snapshot moves need cluster mode")
 	}
 	got, err := c.AuthoritativePlacementsByIDs(ctx, []string{id})
 	if err != nil {
-		return fmt.Errorf("%s: read its placement: %w", id, err)
+		return cluster.Placement{}, fmt.Errorf("%s: read its placement: %w", id, err)
 	}
 	p, ok := got[id]
 	switch {
 	case !ok || strings.TrimSpace(p.OwnerNodeID) != c.SelfNodeID():
-		return fmt.Errorf("%s: this node does not own it", id)
+		return cluster.Placement{}, fmt.Errorf("%s: this node does not own it", id)
 	case p.IsDeleting() || p.IsReserved():
-		return fmt.Errorf("%s: its placement is %s", id, p.State)
+		return cluster.Placement{}, fmt.Errorf("%s: its placement is %s", id, p.State)
 	case !sameIncarnation(local, p.IncarnationID):
-		return fmt.Errorf("start %s: %w: the import is %s, the placement %s", id, errMoveOtherLifetime, local, p.IncarnationID)
+		return cluster.Placement{}, fmt.Errorf("start %s: %w: the import is %s, the placement %s", id, errMoveOtherLifetime, local, p.IncarnationID)
 	case strings.TrimSpace(expected) != "" && (!sameIncarnation(expected, local) || !sameIncarnation(expected, p.IncarnationID)):
-		return fmt.Errorf("start %s: %w: the leader moved %s, the import is %s", id, errMoveOtherLifetime, expected, local)
+		return cluster.Placement{}, fmt.Errorf("start %s: %w: the leader moved %s, the import is %s", id, errMoveOtherLifetime, expected, local)
 	}
-	return nil
+	return p, nil
 }
 
 // resumeMovedIn finishes, at an agent's start, the moves it took in before
