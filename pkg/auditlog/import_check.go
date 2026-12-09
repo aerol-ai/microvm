@@ -267,11 +267,11 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 		}
 		if r.HandoffExpired {
 			c.expiredHandoff(v, r)
-			v.warn("the import of %s's handoff %s (sandbox %s, %s) has expired here, and %s's witness holds no head %s either: nothing ties this import to %s",
+			v.warn("the import of %s's handoff %s (sandbox %s, %s) has expired here, and %s's witness has no head %s near that time (the day before or after it) either: nothing ties this import to %s",
 				r.Source, r.HandoffID, r.SandboxID, r.At.Format(time.RFC3339), r.Source, short(r.Handoff), r.Source)
 			continue
 		}
-		v.warn("%d records of sandbox %s carried from %s (handoff %s at %s) are not proven to be %s's: its witness holds no head %s. Its witness ship may have failed at the move, or the records were made up on this node",
+		v.warn("%d records of sandbox %s carried from %s (handoff %s at %s) are not proven to be %s's: its witness has no head %s near that time (the day before or after it). Its witness ship may have failed at the move, the handoff's time may be wrong, or the records were made up on this node",
 			r.Records, r.SandboxID, r.Source, r.HandoffID, r.At.Format(time.RFC3339), r.Source, short(r.Handoff))
 	}
 	if pins == nil && len(c.reports) > 0 {
@@ -421,14 +421,12 @@ func (c *expectedChecker) hold(head string, stub bool) {
 // keep is how long retention keeps the records of e's move: the longer of
 // --retention and the retention the source pinned in the note, which the
 // new node cannot change. never is true when the source never cuts
-// records. A note with none (a source from before it) leaves only the
-// flag, with a warning, as does a flag shorter than the pin.
+// records. A flag shorter than the pin is warned about. The caller has
+// made sure the note names a retention (holds).
 func (c *expectedChecker) keep(v *nodeVerifier, e ExpectedImport) (keep time.Duration, never bool) {
 	switch {
 	case e.RetentionDays == nil:
-		c.warnOnce(v, e.Source+"/none", "node %s's move notes name no retention (a source from before it): --retention %s is used for them",
-			e.Source, formatDays(c.retention))
-		return c.retention, false
+		return 0, false
 	case *e.RetentionDays == 0:
 		return 0, true
 	}
@@ -454,6 +452,9 @@ func (c *expectedChecker) warnOnce(v *nodeVerifier, key, format string, args ...
 // holds reports whether this node holds e's import. A handoff retention
 // cut counts only when its pin is older than the retention period: a
 // stub of a newer one is not retention's, so the records were dropped.
+// A note that names no retention fails closed: nothing this stack writes
+// lacks one, so such a note is not trusted to excuse a stubbed move, and
+// --retention alone could be shorter than the real one.
 func (c *expectedChecker) holds(v *nodeVerifier, e ExpectedImport) bool {
 	stub, ok := c.held[e.Head]
 	if !ok {
@@ -461,6 +462,9 @@ func (c *expectedChecker) holds(v *nodeVerifier, e ExpectedImport) bool {
 	}
 	if !stub {
 		return true
+	}
+	if e.RetentionDays == nil {
+		return false
 	}
 	keep, never := c.keep(v, e)
 	return !never && keep > 0 && e.At.Before(c.now.Add(-keep))
@@ -506,7 +510,10 @@ func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
 				if stubbed {
 					keep, never := c.keep(v, e)
 					why := "the pin is newer than the retention period (" + formatDays(keep) + ")"
-					if never {
+					switch {
+					case e.RetentionDays == nil:
+						why = "the move's note names no retention, so nothing shows that retention could have cut it"
+					case never:
 						why = "the source never cuts audit records"
 					}
 					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds that import only as a retention stub, though %s: the records were dropped",
