@@ -1282,6 +1282,31 @@ the skip.
 
 ---
 
+## A retention change can make honest moves FAIL verify (audit)
+
+- **What:** a worker cuts old records by its own retention
+  (`SB_SECRET_AUDIT_RETENTION_DAYS`), but `aerolvm audit verify` judges a
+  stub in a carried frame, and a move held only as stubs, by the longer of
+  `--retention` and the retention the old worker pinned at the move
+  (`retentionFor` and `expectedChecker.keep` in
+  `pkg/auditlog/import_check.go`). Lowering retention from 90 to 30 days
+  makes earlier moves FAIL from day 30 to day 90; turning retention on
+  after it was off makes moves made while it was off (pinned "never cuts")
+  FAIL for good. `--retention` can only raise the limit.
+- **Why it waits:** it needs a design. Today the docs tell operators what
+  to expect (`audit-evidence.mdx`, "After you change retention").
+- **Fix ideas:** have the witness pin each node's retention changes (a
+  head with a note, like a move's), so verify knows the retention in force
+  on the new worker when a stub was cut, and judges the stub by that, not
+  by the old worker's value at the move. A retention checkpoint could also
+  carry the cutoff it applied, which verify reads from the chain itself.
+  Either way, verify must still refuse a stub cut before any retention
+  the witness shows.
+- **Found:** review of #1745.
+- **Effort:** human M / CC M. **Priority:** P2.
+
+---
+
 ## Recreate moves and dead-owner failover carry no audit records (audit)
 
 - **What:** only a snapshot move (`ExportMove` / `ImportMove` in

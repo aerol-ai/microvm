@@ -356,7 +356,7 @@ func TestVerifyImportFrames(t *testing.T) {
 			t.Fatalf("summary = %q", s)
 		}
 		rep = verifyLocal(t, "node-b", stubbed(1, 2, 3, 4), &fakePins{})
-		if !strings.Contains(strings.Join(rep.Warnings, "\n"), "nothing ties this import to node-a") {
+		if w := strings.Join(rep.Warnings, "\n"); !strings.Contains(w, "nothing ties this import to node-a") || !strings.Contains(w, "near that time") {
 			t.Fatalf("an expired frame whose handoff is not witnessed passed without a warning: %q", rep.Warnings)
 		}
 	})

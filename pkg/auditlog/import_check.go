@@ -348,7 +348,8 @@ type ExpectedImport struct {
 	// Sandbox is the note's HandoffSandboxKey.
 	Sandbox string `json:"sandbox_key,omitempty"`
 	// RetentionDays is the source's retention as the note pins it (0: it
-	// never cuts records); nil from a source whose notes carry none.
+	// never cuts records). Nil only in a note no release wrote: a move held
+	// only as stubs under it is not held (expectedChecker.holds).
 	RetentionDays *int `json:"retention_days,omitempty"`
 }
 
@@ -451,7 +452,8 @@ func (c *expectedChecker) warnOnce(v *nodeVerifier, key, format string, args ...
 
 // holds reports whether this node holds e's import. A handoff retention
 // cut counts only when its pin is older than the retention period: a
-// stub of a newer one is not retention's, so the records were dropped.
+// stub of a newer one is not retention's, so verify cannot show the
+// records were kept.
 // A note that names no retention fails closed: nothing this stack writes
 // lacks one, so such a note is not trusted to excuse a stubbed move, and
 // --retention alone could be shorter than the real one.
@@ -516,7 +518,7 @@ func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
 					case never:
 						why = "the source never cuts audit records"
 					}
-					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds that import only as a retention stub, though %s: the records were dropped",
+					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds that import only as a retention stub, though %s: verify cannot show the records were kept",
 						label, last.UTC().Format(time.RFC3339), why)
 				} else {
 					v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds no import of that handoff: the records were dropped",
