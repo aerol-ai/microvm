@@ -266,7 +266,7 @@ chart_dir() { [[ "$dry" == 1 ]] && echo "$REPO/charts/aerolvm" || echo "$(src_tr
 ttl_hours() { python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ttl_hours"])' "$sd/estimate.json"; }
 plan() {
   echo "PLAN m2 run $name: phases $phases, scope $scope; steps ${steps[*]}"
-  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator)${guest:+; Nitro guest files from $guest}"
+  echo "PLAN build $sha as $T1 (aerolvm, aerolvm-runtime, aerolvm-operator, aerolvm-netprobe)${guest:+; Nitro guest files from $guest}"
   echo "PLAN machines: system $nsystem x $system_type; Karpenter pools of $nworkers: kvm $kvm_type (nested virtualization), nitro $nitro_type (Nitro Enclaves, pool $nitro_pool); one pool at a time"
   echo "PLAN guards: refuse past \$${M2E_CEILING:-12} worst case; stop and tear down past the stop; AWS's timer at the TTL;" \
     "KMS keys scheduled for deletion at kms-down and at down; leak checks after down (by tag, by ID, KMS)"
@@ -1500,36 +1500,45 @@ pf_envbox_seal() {
 }
 # pf_netprobe: the probe conf-wall's sealed sandbox runs
 # (cmd/aerolvm-netprobe), from the build commit, for one real run on this
-# machine's loopback: its own port takes the connection (answered), port 1
-# refuses it (refused), the control (its own port, by address) answers,
-# there is no NSM here (so no document, and it says why), and the program
-# exits after its one run. The cluster builds conf-wall's image from the
-# same commit (build-job.yaml); this tries the program before anything is
-# paid for.
+# machine's loopback, on a port the system picks free: its own port takes
+# the connection (answered), port 1 refuses it (refused), a UDP socket that
+# never answers gets the DNS try's full wait (timed out, the one result
+# that can pass, about 5 s), the control (its own port, by address)
+# answers, there is no NSM here (so no document, and it says why), and the
+# program exits after its one run. Without an NSM the document's binding
+# cannot be tried here: cmd/aerolvm-netprobe's tests and verify's
+# (TestK8sSealedVerdict) do that. The cluster builds conf-wall's image from
+# the same commit (build-job.yaml); this tries the program before anything
+# is paid for.
 pf_netprobe() {
-  local port key digest nonce body ans res pid
+  local port key digest nonce ans res pid
   pf_get aerolvm-netprobe netprobe_build || return 1
-  port=$((20000 + RANDOM % 20000))
+  port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')" || return 1
   key="m2e-preflight-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   digest="$(printf '%s' "$key" | sha256_hex)"
   "$sd/aerolvm-netprobe" serve -port "$port" -key-sha256 "$digest" -max-life 60s > "$sd/preflight/netprobe.log" 2>&1 &
   pid=$!
   nonce="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
-  body="$(jq -cn --arg k "$key" --arg n "$nonce" --argjson p "$port" '{key: $k, nonce: $n,
-    targets: [{addr: "127.0.0.1", port: $p, proto: "tcp"}, {addr: "127.0.0.1", port: 1, proto: "tcp"}],
-    control: {host: "127.0.0.1", port: $p}}')"
   # Python's urllib, as link_works sends its PUT: curl is the kit's remote
-  # tool, which a dry run stands in for. It waits up to 10 s for /health,
-  # then sends the one run; the key goes on the environment only.
-  if ! ans="$(M2E_PORT="$port" M2E_BODY="$body" python3 -I -c 'import os, time, urllib.request as u
-p = os.environ["M2E_PORT"]
+  # tool, which a dry run stands in for. It holds a UDP socket that reads
+  # nothing (the timed-out target, its port the system's pick), waits up
+  # to 10 s for /health, then sends the one run. The key and the nonce go
+  # on the environment only.
+  if ! ans="$(M2E_PORT="$port" M2E_KEY="$key" M2E_NONCE="$nonce" python3 -I -c 'import json, os, socket, time, urllib.request as u
+p = int(os.environ["M2E_PORT"])
+quiet = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+quiet.bind(("127.0.0.1", 0))
+body = json.dumps({"key": os.environ["M2E_KEY"], "nonce": os.environ["M2E_NONCE"],
+    "targets": [{"addr": "127.0.0.1", "port": p, "proto": "tcp"}, {"addr": "127.0.0.1", "port": 1, "proto": "tcp"},
+                {"addr": "127.0.0.1", "port": quiet.getsockname()[1], "proto": "udp"}],
+    "control": {"host": "127.0.0.1", "port": p}}).encode()
 for _ in range(50):
     try:
-        u.urlopen("http://127.0.0.1:%s/health" % p, timeout=2).read()
+        u.urlopen("http://127.0.0.1:%d/health" % p, timeout=2).read()
         break
     except Exception:
         time.sleep(0.2)
-r = u.Request("http://127.0.0.1:%s/run" % p, os.environ["M2E_BODY"].encode(), {"Content-Type": "application/json"}, method="POST")
+r = u.Request("http://127.0.0.1:%d/run" % p, body, {"Content-Type": "application/json"}, method="POST")
 print(u.urlopen(r, timeout=30).read().decode())' 2>&1)"; then
     kill "$pid" 2>/dev/null || true
     echo "no answer from the probe on port $port: $(tail -n 3 "$sd/preflight/netprobe.log")"
@@ -1542,11 +1551,12 @@ print(u.urlopen(r, timeout=30).read().decode())' 2>&1)"; then
     return 1
   fi
   res="$(jq -r '.results // empty | @base64d' <<<"$ans" 2>/dev/null || true)"
-  jq -e --argjson p "$port" '.tries[0].kind == "answered" and .tries[1].kind == "refused" and .control.tcp == "answered" and .self.port == $p' <<<"$res" >/dev/null 2>&1 ||
+  jq -e --argjson p "$port" '.tries[0].kind == "answered" and .tries[1].kind == "refused" and .tries[2].kind == "timed_out"
+    and .control.tcp == "answered" and .self.port == $p' <<<"$res" >/dev/null 2>&1 ||
     { echo "the probe read the loopback wrong: answer $(jq -c 'del(.results)' <<<"$ans" 2>/dev/null), results $res"; return 1; }
   jq -e '(.document // "") == "" and (.no_document // "" | test("no Nitro Security Module"))' <<<"$ans" >/dev/null 2>&1 ||
     { echo "the answer is not one with no NSM: $(jq -c 'del(.results)' <<<"$ans" 2>/dev/null)"; return 1; }
-  echo "one run on loopback: a listener answered, port 1 refused, no NSM here (no document); the program exited after its run"
+  echo "one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run"
 }
 # pf_presign: presign_link, offline, with throwaway keys and no profile:
 # the link must be SigV4 (run m2e-1208a's was SigV2, and no PUT of the

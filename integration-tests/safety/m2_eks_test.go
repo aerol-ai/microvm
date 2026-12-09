@@ -154,7 +154,7 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 	}
 	for _, w := range []string{
 		"PLAN m2 run m2t-1: phases kvm,nitro,confidential, scope all; steps up build base kvm-nodes kvm-install kvm-verify kvm-n1 kvm-features kvm-cluster kvm-off nitro-nodes nitro-install nitro-verify nitro-n1 nitro-features nitro-cluster nitro-off kms-up conf-install conf-verify conf-proof conf-off kms-down final down",
-		"TOTAL 361 min", "worst $11.83", "stop $10.00", "ceiling $12.00",
+		"TOTAL 366 min", "worst $11.83", "stop $10.50", "ceiling $12.00",
 		"cluster.sh up m2t-1 --karpenter --workers 0 --system 2 --system-type m7i.xlarge --type m8i.xlarge --zones 2 --ttl 9h --ebs-csi --network-policy --ecr aerolvm\\,aerolvm-runtime\\,aerolvm-operator\\,aerolvm-netprobe --teardown",
 		// The pools: nested virtualization, then Nitro Enclaves with the pool.
 		"cpuOptions: { nestedVirtualization: enabled }", "enclaveOptions: { enabled: true }", "pool='6G@0'",
@@ -169,10 +169,11 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 		// The local preflight, for real (the binaries from M2E_PREBUILT).
 		"preflight: local commands: ok", "preflight: cost.py, as the cost check after each step runs it: ok", "preflight: n1-stats.py: ok",
 		"preflight: the aerolvm CLI (verify, conf-proof): ok", "preflight: envbox-seal (conf-proof's sealed env): ok (sealed a test env to a throwaway P-256 key and opened it again)",
-		"preflight: aerolvm-netprobe (conf-wall's probe): ok (one run on loopback: a listener answered, port 1 refused, no NSM here (no document); the program exited after its run)",
+		"preflight: aerolvm-netprobe (conf-wall's probe): ok (one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run)",
 		// conf-wall: verify's sealed probe with the run's own probe image, by
 		// its digest, and the run's role tag.
-		"dry-run: aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm --skip-signatures --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20 --sealed-probe --sealed-probe-image 111122223333.dkr.ecr.us-east-1.amazonaws.com/m2t-1/aerolvm-netprobe@sha256:0000000000000000000000000000000000000000000000000000000000000000 --role-tag kms --aws-role-arn ",
+		"dry-run: aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm --skip-signatures --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20 --sealed-probe --sealed-probe-image 111122223333.dkr.ecr.us-east-1.amazonaws.com/m2t-1/aerolvm-netprobe@sha256:0000000000000000000000000000000000000000000000000000000000000000 --sealed-probe-registry-auth-file ",
+		"/ecr-auth.json --role-tag kms --aws-role-arn ",
 		"preflight: a SigV4 PUT link (conf-proof's presign): ok", "preflight: AWS credentials that outlast the run: ok (dry-run:",
 		"m2/spa-pod.sh --api http://aerolvm-gateway.aerolvm-system:21212 --token aerolvm-system/aerolvm-admin/token",
 		// Around SP-A's bench, each worker's CPU counters and, after it, its
@@ -200,7 +201,7 @@ func TestM2EKSDryRunAllPrintsEveryCallAndMakesNone(t *testing.T) {
 	// pool gone before any Nitro machine; the KMS pieces before the
 	// confidential install; their deletion and every chart off before the
 	// cluster goes; the leak checks after.
-	inOrder(t, out, "preflight: envbox-seal", "TOTAL 361 min", "cluster.sh up m2t-1", "cpuOptions: { nestedVirtualization: enabled }",
+	inOrder(t, out, "preflight: envbox-seal", "TOTAL 366 min", "cluster.sh up m2t-1", "cpuOptions: { nestedVirtualization: enabled }",
 		"upgrade --install aerolvm", "delete nodepools.karpenter.sh m2e-kvm", "no machine of the KVM pool left",
 		"enclaveOptions: { enabled: true }", "upgrade --install aerolvm", "kms.create_key", "values-confidential.yaml",
 		"kms.schedule_key_deletion", "cluster.sh down m2t-1", "m1/leak-check.sh --ids", "m2/leak-check.sh m2t-1")
@@ -290,7 +291,7 @@ func TestM2EKSPhasesAreSeparable(t *testing.T) {
 			"--type m7i.xlarge --zones 2 --ttl 5h", []string{"enclaveOptions: { enabled: true }", "TOTAL 189 min", "k8s-m2e/m2t-nitro/guest.tgz"},
 			[]string{"nestedVirtualization", "kms.create_key", "m2/leak-check.sh"}},
 		{"confidential", "up build base nitro-nodes kms-up conf-install conf-verify conf-proof conf-off kms-down final down",
-			"--type m7i.xlarge --zones 2 --ttl 4h", []string{"enclaveOptions: { enabled: true }", "kms.create_key", "kms.schedule_key_deletion", "m2/leak-check.sh m2t-confidential", "TOTAL 160 min"},
+			"--type m7i.xlarge --zones 2 --ttl 4h", []string{"enclaveOptions: { enabled: true }", "kms.create_key", "kms.schedule_key_deletion", "m2/leak-check.sh m2t-confidential", "TOTAL 165 min"},
 			[]string{"nestedVirtualization", "vm-bench.sh"}},
 	} {
 		t.Run(tc.phase, func(t *testing.T) {
@@ -555,9 +556,9 @@ func TestM2EKSCostModel(t *testing.T) {
 	}{
 		{"kvm", "all", map[string]float64{"planned": 3.80, "margin": 4.63, "worst": 6.55, "limit": 5.50}, 5},
 		{"nitro", "all", map[string]float64{"planned": 3.54, "margin": 4.30, "worst": 6.40, "limit": 5.00}, 5},
-		{"confidential", "all", map[string]float64{"planned": 3.03, "margin": 3.65, "worst": 5.76, "limit": 4.50}, 4},
-		{"kvm,nitro,confidential", "all", map[string]float64{"planned": 6.99, "margin": 8.60, "worst": 11.83, "limit": 10.00}, 9},
-		{"kvm,nitro,confidential", "must", map[string]float64{"planned": 5.73, "margin": 7.03, "worst": 9.45, "limit": 8.50}, 7},
+		{"confidential", "all", map[string]float64{"planned": 3.13, "margin": 3.77, "worst": 5.76, "limit": 4.50}, 4},
+		{"kvm,nitro,confidential", "all", map[string]float64{"planned": 7.08, "margin": 8.72, "worst": 11.83, "limit": 10.50}, 9},
+		{"kvm,nitro,confidential", "must", map[string]float64{"planned": 5.83, "margin": 7.15, "worst": 9.45, "limit": 8.50}, 7},
 	} {
 		js := filepath.Join(t.TempDir(), "e.json")
 		if out, code := m2eCost(t, nil, "--phases", tc.phases, "--scope", tc.scope, "--json", js); code != 0 {
@@ -1334,14 +1335,32 @@ const m2eConfStub = `mkdir -p "$sd/kms"
 kms_env() { echo "kms-$1"; }
 pinned_image() { echo "public.ecr.aws/docker/library/python@sha256:$(printf '%064d' 0)"; }
 probe_image() { [[ -z "${NO_PROBE_IMAGE:-}" ]] || return 1; echo "reg.example/m2t/aerolvm-netprobe@sha256:$(printf '%064d' 1)"; }
+ecr_auth_file() {
+  [[ -z "${NO_ECR_LOGIN:-}" ]] || return 1
+  ( umask 077; echo '{"server":"reg.example","username":"AWS","password":"ECR-PASS-NEVER-PRINTED"}' > "$1" )
+}
+# verify as conf_wall runs it: its JSON on stdout, exit 1 on a failed rule
+# (as the CLI does), and its stderr note once it made a sandbox. The lines
+# are verify's own shapes (k8sSealedProbe): every one after a create names
+# the sandbox. WALL=none plays a verify that died after its create: no
+# line, only the note. WALL=dead died before it: no line, no note. WALL=long
+# is a FAIL whose line is longer than a pipe holds.
 cli() {
   if [[ "$1 $2" == "k8s verify" ]]; then
     printf '%s\n' "$*" > "$sd/wall-args"
+    local a prev=""
+    for a in "$@"; do
+      if [[ "$prev" == --sealed-probe-registry-auth-file ]]; then cp "$a" "$sd/wall-auth"; { stat -f %Lp "$a" 2>/dev/null || stat -c %a "$a"; } > "$sd/wall-auth-mode"; fi
+      prev="$a"
+    done
     case "${WALL:-pass}" in
-      none) echo '{"ok":true,"checks":[]}' ;;
-      pass) wall_line pass "no answer from the worker (12 timed out), another pod (2 timed out); the control sts.us-east-1.amazonaws.com:443 answered" ;;
-      skip) wall_line skip "not proven: the toolbox port proxy did not reach the probe port 8790 (403 port not exposed)" ;;
-      fail) wall_line fail "reached 10.0.1.5:8080/tcp (took the connection)" ;;
+      none) echo "aerolvm: sealed probe: sandbox sb-v made; it deletes itself within 20m0s if this run stops" >> "$sd/evidence/cli.err"
+        echo '{"ok":false,"checks":[]}'; return 1 ;;
+      dead) echo '{"ok":false,"checks":[]}'; return 1 ;;
+      long) wall_line fail "reached 10.0.1.5:8080/tcp (took the connection), $(head -c 100000 /dev/zero | tr '\0' x)"; return 1 ;;
+      pass) wall_line pass "no answer from the worker (12 timed out), another pod (2 timed out); the control sts.us-east-1.amazonaws.com:443 answered; attested (PCR0, 16 to 20); a server checked the guest's agent before KMS gave it its disk key" ;;
+      skip) wall_line skip "not proven: this server's toolbox port proxy did not reach the probe's port 8790 (403 port not exposed): it needs a server that pushes a Firecracker sandbox's exposed ports to its agent" ;;
+      fail) wall_line fail "reached 10.0.1.5:8080/tcp (took the connection); attested (PCR0, 16 to 20); a server checked the guest's agent before KMS gave it its disk key"; return 1 ;;
     esac
     return 0
   fi
@@ -1372,7 +1391,7 @@ api() {
   case "$1 $2" in
     "POST /v1/sandboxes/sb-a/toolbox/process/execute") echo "$EXEC_CODE"; echo "$EXEC_BODY" ;;
     "GET /v1/confidential") echo 200; echo '{"owner":"o1"}' ;;
-    "DELETE /v1/sandboxes/sb-w") echo sb-w >> "$sd/deleted"; echo 404; echo '{"error":"not found"}' ;;
+    "DELETE /v1/sandboxes/"*) echo "${2##*/}" >> "$sd/deleted"; echo 404; echo '{"error":"not found"}' ;;
     "POST /v1/sandboxes/sb-e/stop") echo "${STOP_CODE:-200}"; echo '{}' ;;
     "POST /v1/sandboxes/sb-e/start") echo "${START_CODE:-200}"; echo '{}' ;;
     "GET /v1/sandboxes/sb-e") echo 200; echo "{\"status\":\"${E_STATUS:-stopped}\"}" ;;
@@ -1425,7 +1444,8 @@ func TestM2EKSConfProof(t *testing.T) {
 		{"a PUT link S3 refuses", sealed + " LINK_FAILS=1", []string{"FAIL conf-sealed-env the presigned PUT link takes no PUT as the program sends it: PUT refused: HTTP Error 403: Forbidden"}},
 		// conf-wall reads verify's sealed line only, and the proof goes on
 		// whatever it says.
-		{"the sealed probe not proven", sealed + " WALL=skip", []string{"NOT-PROVEN conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): not proven: the toolbox port proxy did not reach the probe port 8790 (403 port not exposed)", "PASS conf-create-cli"}},
+		{"the sealed probe not proven", sealed + " WALL=skip", []string{"NOT-PROVEN conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): not proven: this server's toolbox port proxy did not reach the probe's port 8790 (403 port not exposed): it needs a server that pushes a Firecracker sandbox's exposed ports to its agent", "PASS conf-create-cli"}},
+		{"no ECR login for the probe image", sealed + " NO_ECR_LOGIN=1", []string{"FAIL conf-wall no ECR login for the probe image (aws ecr get-login-password failed)", "PASS conf-create-cli"}},
 		{"the sealed probe reached the worker", sealed + " WALL=fail", []string{"FAIL conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): reached 10.0.1.5:8080/tcp (took the connection)", "PASS conf-sealed-env "}},
 		{"no sealed line from verify", sealed + " WALL=none", []string{"FAIL conf-wall verify printed no line for the sealed probe (evidence/conf-wall.json; its errors in evidence/cli.err)", "PASS conf-create-cli"}},
 		{"no probe image in ECR", sealed + " NO_PROBE_IMAGE=1", []string{"FAIL conf-wall no aerolvm-netprobe image tagged  in the run's ECR (build-job.yaml builds it)", "PASS conf-create-cli"}},
@@ -1439,8 +1459,8 @@ func TestM2EKSConfProof(t *testing.T) {
 			}
 			switch tc.name {
 			case "the issuer not published again":
-				if strings.Contains(got, "conf-create-cli") {
-					t.Errorf("sandboxes were made with the issuer not published:\n%s", got)
+				if strings.Contains(got, "conf-create-cli") || strings.Contains(got, "conf-wall") {
+					t.Errorf("sandboxes were made, or the sealed probe ran, with the issuer not published:\n%s", got)
 				}
 			case "a PUT link S3 refuses":
 				if strings.Contains(got, "PASS conf-sealed-env") || strings.Contains(got, "conf-stop-start") {

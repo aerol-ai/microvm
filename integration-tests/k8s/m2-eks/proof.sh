@@ -730,28 +730,45 @@ conf_wall_rule="a sealed firecracker-nitro sandbox cannot reach the worker, anot
 # gVisor only, as the host runs no command in a sealed sandbox; here the
 # sandbox's own program is the probe: the run's aerolvm-netprobe image
 # (build-job.yaml), by its digest, with the run's KMS role (the role tag kms
-# is allow-listed and the issuer published first, by conf_proof). It tries
-# the worker, another pod, the Kubernetes API and cloud metadata, and
-# answers through the toolbox port proxy with an attestation document
-# verify checks itself. Only verify's sealed line is read: PASS is a pass,
-# a skip ("not proven") is NOT-PROVEN, a FAIL is a FAIL. verify deletes its
-# sandbox; the kit deletes it again (drop_made) in case. A PASS needs a
+# is allow-listed and the issuer published first, by conf_proof). The
+# worker pulls the image from the run's private ECR with the run's ECR
+# login, which verify puts in the create (--sealed-probe-registry-auth-file,
+# a 0600 file, gone once verify is done). The probe tries the worker,
+# another pod, the Kubernetes API and cloud metadata, and answers through
+# the toolbox port proxy with an attestation document verify checks itself.
+# Only verify's sealed line is read: PASS is a pass, a skip ("not proven")
+# is NOT-PROVEN, a FAIL is a FAIL; verify exits 1 on any failed rule, which
+# ends nothing here. verify deletes its sandbox; the kit deletes it again
+# (drop_made) by the ID verify's line names, or, when verify printed no
+# line, by the ID of its stderr note (evidence/cli.err). A PASS needs a
 # server that pushes a Firecracker sandbox's exposed ports to its agent
 # (#1704); without it the line is "not proven: ... (403 port not exposed)".
 conf_wall() {
-  local img out line res detail sid
+  local img out auth line res detail sid
   out="$sd/evidence/conf-wall.json"
   if ! img="$(probe_image)"; then
     result FAIL conf-wall "no aerolvm-netprobe image tagged ${T1:-} in the run's ECR (build-job.yaml builds it)"
     return 0
   fi
+  auth="$sd/ecr-auth.json"
+  if ! ecr_auth_file "$auth"; then
+    rm -f "$auth"
+    result FAIL conf-wall "no ECR login for the probe image (aws ecr get-login-password failed)"
+    return 0
+  fi
   KUBECONFIG="$sd/kubeconfig" cli k8s verify --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \
     --skip-signatures --probe-runtimes gvisor --probe-image "$ALPINE" \
-    --sealed-probe --sealed-probe-image "$img" --role-tag kms --aws-role-arn "$1" --json > "$out" || true
+    --sealed-probe --sealed-probe-image "$img" --sealed-probe-registry-auth-file "$auth" \
+    --role-tag kms --aws-role-arn "$1" --json | masked > "$out" || true
+  rm -f "$auth"
   line="$(jq -c --arg n "$conf_wall_rule" '[.checks[]? | select(.name == $n)] | first // empty' "$out" 2>/dev/null || true)"
   res="$(jq -r '.result // empty' <<<"$line" 2>/dev/null || true)"
-  detail="$(jq -r '.detail // empty' <<<"$line" 2>/dev/null | masked | head -c 600)"
+  # Each pipe ends in || true: pipefail is on, and head closing the pipe on
+  # a long line, or no cli.err (verify wrote nothing to stderr), would
+  # otherwise end the whole proof here.
+  detail="$(jq -r '.detail // empty' <<<"$line" 2>/dev/null | masked | head -c 600 || true)"
   sid="$(sed -n 's/^the probe sandbox \([^ ,]*\),.*/\1/p' <<<"$detail")"
+  [[ -n "$sid" ]] || sid="$(sed -n 's/.*aerolvm: sealed probe: sandbox \([^ ]*\) made.*/\1/p' "$sd/evidence/cli.err" 2>/dev/null | tail -n 1 || true)"
   made "$sid"
   case "$res" in
     pass) result PASS conf-wall "$detail" ;;
@@ -761,7 +778,6 @@ conf_wall() {
   esac
   drop_made
 }
-
 # probe_image: the run's aerolvm-netprobe image, named by its digest (a
 # confidential create takes only that), from the run's ECR.
 probe_image() {
@@ -769,9 +785,28 @@ probe_image() {
   reg="$(tfout ecr_registry)"
   if [[ "$dry" == 1 ]]; then echo "$reg/aerolvm-netprobe@sha256:$(printf '%064d' 0)"; return 0; fi
   dg="$(aws ecr describe-images --region "$(tfout region)" --repository-name "$name/aerolvm-netprobe" \
-    --image-ids imageTag="$T1" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)"
+    --image-ids imageTag="${T1:-}" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)"
   [[ "$dg" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
   echo "$reg/aerolvm-netprobe@$dg"
+}
+# ecr_auth_file <file>: the run's ECR login as verify's
+# --sealed-probe-registry-auth-file takes it ({"server", "username",
+# "password"}), readable by this user only. The password reaches jq through
+# its environment, never a command line, and is never printed.
+ecr_auth_file() {
+  local reg
+  reg="$(tfout ecr_registry)"
+  (
+    umask 077
+    if [[ "$dry" == 1 ]]; then
+      jq -n --arg s "${reg%%/*}" '{server: $s, username: "AWS", password: "dry-run"}' > "$1"
+      exit 0
+    fi
+    M2E_ECR_PASS="$(aws ecr get-login-password --region "$(tfout region)" 2>/dev/null)" || exit 1
+    [[ -n "$M2E_ECR_PASS" ]] || exit 1
+    export M2E_ECR_PASS
+    jq -n --arg s "${reg%%/*}" '{server: $s, username: "AWS", password: env.M2E_ECR_PASS}' > "$1"
+  )
 }
 conf_proof_steps() {
   local role envk pub owner img dig canary put box aid eid out w m dst want key bucket

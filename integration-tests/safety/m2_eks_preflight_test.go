@@ -167,7 +167,7 @@ echo "AEROLVM $("$sd/aerolvm" version)"`)
 	for _, w := range []string{"SAY preflight: local commands: ok", "SAY preflight: cost.py, as the cost check after each step runs it: ok",
 		"SAY preflight: n1-stats.py: ok (read three creates: p50 1250 ms)", "SAY preflight: the aerolvm CLI (verify, conf-proof): ok",
 		"SAY preflight: envbox-seal (conf-proof's sealed env): ok (sealed a test env to a throwaway P-256 key and opened it again)",
-		"SAY preflight: aerolvm-netprobe (conf-wall's probe): ok (one run on loopback: a listener answered, port 1 refused, no NSM here (no document); the program exited after its run)",
+		"SAY preflight: aerolvm-netprobe (conf-wall's probe): ok (one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run)",
 		"SAY preflight: a SigV4 PUT link (conf-proof's presign): ok", "SAY preflight: AWS credentials that outlast the run: ok (dry-run:"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the preflight lacks %q:\n%s", w, out)
@@ -221,7 +221,7 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 		want, not               []string
 	}{
 		{name: "every tool works", steps: "kvm-n1 conf-verify conf-proof", dry: "1", code: 0,
-			want: []string{cmds + "ok", cost + "ok", n1 + "ok", cli + "ok", seal + "ok", probe + "ok (one run on loopback: a listener answered, port 1 refused, no NSM here (no document); the program exited after its run)", link + "ok", creds + "ok"}},
+			want: []string{cmds + "ok", cost + "ok", n1 + "ok", cli + "ok", seal + "ok", probe + "ok (one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run)", link + "ok", creds + "ok"}},
 		{name: "a probe that does not run", steps: "conf-proof", dry: "1", code: 2,
 			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": "#!/bin/sh\necho 'aerolvm-netprobe: exec format error' >&2\nexit 1\n"},
 			want:  []string{seal + "ok", probe + "FAILED", "no answer from the probe on port", bad}},
@@ -388,13 +388,13 @@ if out="$(cli version 2>&1)"; then result INFO cli "$out"; else result INFO cli-
 		t.Errorf("a step built something mid-run: %s", b)
 	}
 	src := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "proof.sh")
-	if n := strings.Count(src, "go build"); n != 2 {
-		t.Errorf("proof.sh has %d go builds, want the preflight's two (envbox_seal_build, aerolvm_build)", n)
+	if n := strings.Count(src, "go build"); n != 3 {
+		t.Errorf("proof.sh has %d go builds, want the preflight's three (envbox_seal_build, aerolvm_build, netprobe_build)", n)
 	}
 	if regexp.MustCompile(`go build[^\n]*-tags`).MatchString(src) {
 		t.Error("proof.sh builds with a build tag: -tags ignore also builds the standard library's ignored generators")
 	}
-	for _, fn := range []string{"envbox_seal_build", "aerolvm_build"} {
+	for _, fn := range []string{"envbox_seal_build", "aerolvm_build", "netprobe_build"} {
 		if !strings.Contains(shellFunc(t, "m2-eks/proof.sh", fn), "go build -o \"$sd/") {
 			t.Errorf("%s does not build into the run's folder", fn)
 		}
