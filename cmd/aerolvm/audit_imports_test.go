@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
+	"github.com/aerol-ai/microvm/pkg/auditwitness"
 )
 
 // nodeFromEvents lays a chain out in export batches, as newAuditNode does.
@@ -142,4 +144,40 @@ func movedSandbox(start time.Time) (a, b *auditNode, handoff auditlog.Event) {
 	}
 	b = nodeFromEvents("node-b", bEvs)
 	return a, b, handoff
+}
+
+// A lookup reads each day key once, and a witness that cannot be read
+// stops the check rather than passing a handoff as not pinned.
+func TestWitnessPinsReadEachDayOnce(t *testing.T) {
+	ctx := context.Background()
+	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
+	fake := auditFake(t)
+	a, _, handoff := movedSandbox(start)
+	a.publish(fake, 0)
+	a.witness(fake, handoff.EventHash, handoff.Time.Add(time.Second))
+	reader, err := auditwitness.NewReader(ctx, auditexport.S3Config{Bucket: "witness", Prefix: "witness/", Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newWitnessPins(nil) != nil {
+		t.Fatal("pins without a witness")
+	}
+	p := newWitnessPins(reader)
+	if _, ok, err := p.Pinned(ctx, "node-a", handoff.EventHash, handoff.Time); err != nil || !ok {
+		t.Fatalf("pinned = %v, %v", ok, err)
+	}
+	if _, ok, err := p.Pinned(ctx, "node-a", strings.Repeat("e", 64), handoff.Time); err != nil || ok {
+		t.Fatalf("an unknown head = %v, %v", ok, err)
+	}
+	lists := fake.Ops()["ListObjectVersions"]
+	if _, ok, err := p.Pinned(ctx, "node-a", strings.Repeat("d", 64), handoff.Time); err != nil || ok {
+		t.Fatalf("an unknown head = %v, %v", ok, err)
+	}
+	if fake.Ops()["ListObjectVersions"] != lists {
+		t.Fatal("a second lookup on the same days read the witness again")
+	}
+	fake.Close()
+	if _, _, err := p.Pinned(ctx, "node-a", handoff.EventHash, handoff.Time.AddDate(0, 0, 10)); err == nil {
+		t.Fatal("a witness that cannot be read answered")
+	}
 }
