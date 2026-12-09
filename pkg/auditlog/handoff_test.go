@@ -107,6 +107,7 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 		"target=node-b records=10001 digest=sha256:" + hex + " gaps=0 truncated=0",
 		"target=node-b records=1 digest=md5:" + hex + " gaps=0 truncated=0",
 		"target=node-b records=1 digest=sha256:" + hex + " gaps=x truncated=0",
+		"target=node=b records=1 digest=sha256:" + hex + " gaps=0 truncated=0",
 		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=x",
 	} {
 		if _, err := ParseHandoff(bad); err == nil {
@@ -118,6 +119,7 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=0 hashes=" + hex,
 		"source=node-a handoff=ae-01 prev=0 hash=" + hex + " records=1 hashes=xyz",
 		"source=node-a handoff=ae 01 prev=0 hash=" + hex + " records=0 hashes=",
+		"source=node-a handoff=ae=01 prev=0 hash=" + hex + " records=0 hashes=",
 		"source=node-a handoff=ae-01 prev=00 hash=" + hex + " records=0 hashes=",
 		"source=node-a handoff=ae-01 prev=0 hash=abc records=0 hashes=",
 		"source==a handoff=ae-01 prev=0 hash=" + hex + " records=0 hashes=",
@@ -449,5 +451,46 @@ func TestImportReportsAreBounded(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(v.rep.Warnings, "\n"), "2 more imports") {
 		t.Fatalf("warnings %q", v.rep.Warnings)
+	}
+}
+
+// An earlier move's frame that claims more records than the later frame
+// around it holds was not written as one batch: a FAIL.
+func TestVerifyInnerFrameRunningPastItsOuterFrame(t *testing.T) {
+	carriedA, handoffA := carryOn("node-a", "node-b", GenesisPrevHash, 2, t0, "a")
+	inner := frameFor("node-b", "node-a", handoffA, carriedA)
+	hdr, err := ParseImportHeader(inner[0].Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr.Records++
+	hdr.Hashes = append(hdr.Hashes, strings.Repeat("a", 64))
+	inner[0].Ref = hdr.Ref()
+	// B hands off exactly A's frame, so B's frame ends where A's should not.
+	carriedB := relink(GenesisPrevHash, inner)
+	h := Handoff{Target: "node-c", Records: len(carriedB), Digest: CarryDigest(CarriedHashes(carriedB))}
+	handoffB := Event{Time: t0.Add(3 * time.Hour), EventID: "b-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b",
+		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
+	LinkEvent(carriedB[len(carriedB)-1].EventHash, &handoffB)
+	chain := relink(GenesisPrevHash, frameFor("node-c", "node-b", handoffB, carriedB))
+	chain = append(chain, chainFrom(chain[len(chain)-1].EventHash, 1, t0.Add(4*time.Hour), time.Minute, "after")...)
+	wantResult(t, verifyLocal(t, "node-c", chain, nil), ResultFail, "runs past the end of the frame it sits in")
+}
+
+func TestImportSummaryWording(t *testing.T) {
+	at := t0
+	for _, tc := range []struct {
+		r    ImportReport
+		want string
+	}{
+		{ImportReport{Records: 2, SandboxID: "sb", Source: "a", OK: true, Handoff: strings.Repeat("f", 64)}, "which is not witnessed"},
+		{ImportReport{Records: 2, SandboxID: "sb", Source: "a", OK: true, Pinned: true, PinnedAt: &at, Gaps: 1, Truncated: 3}, "1 gap markers and left 3 records behind"},
+	} {
+		if got := ImportSummary(tc.r); !strings.Contains(got, tc.want) {
+			t.Errorf("summary %q lacks %q", got, tc.want)
+		}
+	}
+	if got := ImportSummary(ImportReport{Records: 1, Source: "a"}); !strings.HasSuffix(got, ": FAIL") {
+		t.Fatalf("a failed frame reads %q", got)
 	}
 }
