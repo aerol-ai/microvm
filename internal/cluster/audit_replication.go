@@ -37,6 +37,10 @@ type AuditPeerPage struct {
 type AuditCarriedSource struct {
 	NodeID   string `json:"node_id"`
 	Complete bool   `json:"complete"`
+	// Handoffs are the hashes of the source's handoffs the peer holds an
+	// import of: the read checks the moves the cluster recorded against
+	// them (Placement.AuditHandoffs).
+	Handoffs []string `json:"handoffs,omitempty"`
 }
 
 // AuditCarriedFetcher asks a peer which nodes' records of a sandbox a move

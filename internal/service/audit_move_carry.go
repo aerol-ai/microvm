@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -135,6 +136,10 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 	if !auditlog.ValidRefToken(self) || !auditlog.ValidRefToken(target) {
 		return moveAudit{}, fmt.Errorf("node ids %q and %q cannot be named in a handoff", self, target)
 	}
+	// This export answers for its release from here on: nothing, until the
+	// handoff below is written. Every early return then says "nothing" for
+	// this release, never what an earlier export handed off.
+	s.moveAudits.handed(sb.ID, moveAuditEntry{peer: target, incarnation: incarnationID})
 	s.ensureSecretAuditSink()
 	sink := s.secretAuditFile
 	if sink == nil {
@@ -203,6 +208,8 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 		s.logger.Warn("cluster: a moving sandbox has more audit records than a move carries; the oldest stay here",
 			"sandbox_id", sb.ID, "carried", len(carried), "left", left)
 	}
+	s.moveAudits.handed(sb.ID, moveAuditEntry{peer: target, incarnation: incarnationID,
+		summary: &cluster.AuditHandoff{From: self, To: target, Handoff: linked.EventHash, Records: len(carried), Complete: h.Complete()}})
 	return moveAudit{Handoff: &linked, Records: carried}, nil
 }
 
@@ -486,6 +493,8 @@ func (s *Service) importMoveAudit(id, incarnationID, ownerRef, source string, a 
 			auditMoveImportRefusedTotal.Add(1)
 		}
 	}()
+	// This import answers for itself: nothing, until the frame is written.
+	s.moveAudits.imported(id, moveAuditEntry{peer: source, incarnation: incarnationID})
 	if a.Handoff == nil {
 		if len(a.Records) > 0 {
 			return errors.New("the bundle carries audit records without a handoff")
@@ -544,6 +553,8 @@ func (s *Service) importMoveAudit(id, incarnationID, ownerRef, source string, a 
 		return fmt.Errorf("write the carried audit records: %w", err)
 	}
 	auditMoveImportsTotal.Add(1)
+	s.moveAudits.imported(id, moveAuditEntry{peer: source, incarnation: incarnationID,
+		summary: &cluster.AuditHandoff{From: source, To: self, Handoff: handoff.EventHash, Records: len(a.Records), Complete: h.Complete()}})
 	return nil
 }
 
@@ -586,7 +597,7 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 			switch ev.Kind {
 			case auditlog.KindAuditImport:
 				if hdr, err := auditlog.ParseImportHeader(ev.Ref); err == nil {
-					imports = append(imports, carriedImport{source: hdr.Source, handoff: hdr.HandoffID})
+					imports = append(imports, carriedImport{source: hdr.Source, handoff: hdr.HandoffID, hash: hdr.Hash})
 				}
 			case auditlog.KindAuditHandoff:
 				if h, err := auditlog.ParseHandoff(ev.Ref); err == nil {
@@ -609,6 +620,7 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 	// The newest carry from a source speaks for it: a later move from the
 	// same node carries everything the earlier one did.
 	latest := map[string]bool{}
+	held := map[string][]string{}
 	var order []string
 	for _, c := range imports {
 		h, ok := handoffs[c.handoff]
@@ -616,17 +628,18 @@ func (s *Service) AuditCarriedFrom(ctx context.Context, sandboxID, incarnationID
 			order = append(order, c.source)
 		}
 		latest[c.source] = ok && h.Complete()
+		held[c.source] = append(held[c.source], c.hash)
 	}
 	out := make([]cluster.AuditCarriedSource, 0, len(order))
 	for _, src := range order {
-		out = append(out, cluster.AuditCarriedSource{NodeID: src, Complete: latest[src]})
+		out = append(out, cluster.AuditCarriedSource{NodeID: src, Complete: latest[src], Handoffs: held[src]})
 	}
 	return out, nil
 }
 
 // carriedImport is one audit_import header AuditCarriedFrom read.
 type carriedImport struct {
-	source, handoff string
+	source, handoff, hash string
 }
 
 // carriedFromState is what AuditCarriedFrom read of one sandbox lifetime,
@@ -679,3 +692,77 @@ func (s *Service) auditRetentionDays() int {
 		return min(days, auditlog.MaxRetentionDays)
 	}
 }
+
+// moveAuditMemo is, per sandbox, what this node handed off at its last
+// export (as a move's source) and took in at its last import (as its
+// target), for the leader's compare (cluster.MoveAuditReporter,
+// fsm_move_audit.go). Every export and every import sets its entry, a
+// carry or nothing, keyed by its release, so the leader never compares
+// this release against an earlier one. In memory only, since the leader
+// asks within the move; bounded, since nothing else removes an entry.
+type moveAuditMemo struct {
+	mu       sync.Mutex
+	handOffs map[string]moveAuditEntry
+	imports  map[string]moveAuditEntry
+}
+
+// moveAuditEntry is one export or import: its peer (the target, or the
+// source), the lifetime, and what it carried (nil: nothing).
+type moveAuditEntry struct {
+	peer, incarnation string
+	summary           *cluster.AuditHandoff
+}
+
+// maxMoveAuditEntries bounds each side's entries; past it an arbitrary one
+// goes, and the leader then records no summary for that move.
+const maxMoveAuditEntries = 4096
+
+func (m *moveAuditMemo) set(side *map[string]moveAuditEntry, id string, e moveAuditEntry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if *side == nil {
+		*side = map[string]moveAuditEntry{}
+	}
+	if _, ok := (*side)[id]; !ok && len(*side) >= maxMoveAuditEntries {
+		for k := range *side {
+			delete(*side, k)
+			break
+		}
+	}
+	(*side)[id] = e
+}
+
+func (m *moveAuditMemo) handed(id string, e moveAuditEntry)   { m.set(&m.handOffs, id, e) }
+func (m *moveAuditMemo) imported(id string, e moveAuditEntry) { m.set(&m.imports, id, e) }
+
+func (m *moveAuditMemo) get(handOff bool, id, peer, incarnationID string) (*cluster.AuditHandoff, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	side := m.imports
+	if handOff {
+		side = m.handOffs
+	}
+	e, ok := side[id]
+	if !ok || e.peer != peer || (incarnationID != "" && e.incarnation != incarnationID) {
+		return nil, false
+	}
+	if e.summary == nil {
+		return nil, true
+	}
+	h := *e.summary
+	return &h, true
+}
+
+// HandedOffAudit is what this node handed off at its export of id to
+// target for the lifetime incarnationID (any lifetime when empty).
+func (s *Service) HandedOffAudit(id, target, incarnationID string) (*cluster.AuditHandoff, bool) {
+	return s.moveAudits.get(true, id, target, incarnationID)
+}
+
+// ImportedAudit is what this node took in at its last import of id from
+// source.
+func (s *Service) ImportedAudit(id, source string) (*cluster.AuditHandoff, bool) {
+	return s.moveAudits.get(false, id, source, "")
+}
+
+var _ cluster.MoveAuditReporter = (*Service)(nil)

@@ -122,7 +122,7 @@ func TestFetchSandboxAuditCarriedFromPeer(t *testing.T) {
 	a := &Agent{nodeID: "caller", internalClient: internalClient, patToken: "pat", gossip: &gossipNode{memberIndex: index}}
 	for name, f := range map[string]AuditCarriedFetcher{"cluster": c, "agent": a} {
 		from, err := f.FetchSandboxAuditCarriedFromPeer(context.Background(), "peer", "sb-1", "inc-1")
-		if err != nil || len(from) != 1 || from[0] != (AuditCarriedSource{NodeID: "old", Complete: true}) {
+		if err != nil || len(from) != 1 || from[0].NodeID != "old" || !from[0].Complete {
 			t.Fatalf("%s: carried from = %+v, %v", name, from, err)
 		}
 		for _, want := range []string{"carried=1", "limit=1", "incarnation_id=inc-1"} {
