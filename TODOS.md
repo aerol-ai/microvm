@@ -592,6 +592,47 @@ the skip.
 - **Start:** any FC bench host, or `make integration-single-fc` with UC-204.
   Operator-run (metal).
 
+## The FUSE test can leave a test process that never exits (tests, WASM, CI)
+
+- **What:** `TestFuseFileFromWorkerHoldsNoSandboxdThread`
+  (`pkg/wasm/worker/fence_r4_e2e_linux_test.go`, with `stalledFuse`) makes
+  the test process its own FUSE server, which never answers FLUSH. From
+  the reaper's close of the FUSE file until `abort()`, one thread waits on
+  that FLUSH. The kernel sends FLUSH as a forced request and waits for its
+  answer uninterruptibly. If the process has to die in that window (any
+  panic, the `-timeout` alarm, an OOM kill), the waiting thread keeps the
+  process's open files, so the `/dev/fuse` descriptor is never closed and
+  the FLUSH is never ended. The process stays in D state for good, and
+  SIGKILL does not end it. Proven on a 5.10 kernel: after the alarm's
+  panic and a SIGKILL the process was still in D state in
+  `request_wait_answer`. Only writing 1 to its connection's
+  `/sys/fs/fuse/connections/<n>/abort` freed it.
+- **Why:** go test's own timeout and kill can't end such a process, so the
+  root CI step "Confined WASM worker as root (advisory)" would hang until a
+  timeout from outside ends it. One run of that step hung for over 40
+  minutes (`go-tests (rest)` in run 48297217204, on #1718). Its log was not
+  available when this was written, so it is not known that this was the
+  cause, or what would have made the process die in a window that normally
+  lasts milliseconds. The step now has `timeout-minutes: 5` and
+  `-timeout 2m`, which bound the hang. They do not remove it.
+- **Fix sketch:** make the connection end when the test process dies. Run
+  the stalled server in a helper process (the test binary started again
+  in a helper mode) that holds `/dev/fuse` and dies with the test
+  (`Pdeathsig`, set from a goroutine locked to a thread that never waits
+  on the mount). Its descriptor then closes and aborts the connection. Or
+  have that helper write the connection's fusectl `abort` file when it gets
+  its parent-death signal.
+- **Start:** reproduce as root in a privileged Linux box. In a test, mount
+  with `stalledFuse`, close a file on the mount from a goroutine, wait for
+  the FLUSH count, then sleep past `-test.timeout`. The process stays in D
+  state (`/proc/<pid>/stat`). Mount fusectl, find the connection by the
+  mount's minor device number in `/proc/<pid>/mountinfo`, and write 1 to
+  its `abort` file to free it. Abort only that connection: a host can have
+  others (Docker Desktop does). Then read the next hung log of that step:
+  with `-timeout 2m` it names the running test.
+- **Effort:** human S / CC S. **Priority:** P3 (advisory CI step; the step
+  timeout bounds it).
+
 ## Shard the WASM resident net-host mutex (performance, P3)
 
 - **What:** shard `multiNetHost`'s single mutex
