@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/capacity"
@@ -140,7 +141,7 @@ func TestSelectPlacementNoDirectNitroNode(t *testing.T) {
 	if !errors.Is(err, ErrPlacementUnsatisfiable) || errors.Is(err, ErrNoPlacementTarget) || errors.Is(err, ErrConfidentialUnavailable) {
 		t.Fatalf("only confidential nodes = %v, want ErrPlacementUnsatisfiable only", err)
 	}
-	if !strings.Contains(err.Error(), "no node runs firecracker-nitro sandboxes in direct mode") || !strings.Contains(err.Error(), models.NitroConfidentialOnly) {
+	if !strings.Contains(err.Error(), "no node in direct mode can take this firecracker-nitro create") || !strings.Contains(err.Error(), models.NitroConfidentialOnly) {
 		t.Fatalf("message %q", err)
 	}
 	if after := expvarCount(schedulerCandidateRejects.Get("confidential_only")); after != before+2 {
@@ -149,6 +150,16 @@ func TestSelectPlacementNoDirectNitroNode(t *testing.T) {
 	// It crosses the agent's select-placement RPC as the same 409.
 	if resp := SelectPlacementErrorResponse(err); !resp.PlacementUnsatisfiable || !strings.Contains(resp.Error, models.NitroConfidentialOnly) {
 		t.Fatalf("agent answer = %+v", resp)
+	}
+	// A direct node exists, but the create's placement rule leaves only a
+	// confidential one: the same 409, whose text is still true.
+	labelled := confidentialWorker("worker-sealed-a", "sealed", true)
+	labelled.Capacity.Labels = zoneLabels("zone-a")
+	inZone := directRequest()
+	inZone.Labels = zoneLabels("zone-a")
+	_, err = slotCluster(labelled, confidentialWorker("worker-direct", "", false)).SelectPlacement(inZone)
+	if !errors.Is(err, ErrPlacementUnsatisfiable) || !strings.Contains(err.Error(), "no node in direct mode can take this firecracker-nitro create") {
+		t.Fatalf("a rule that leaves only a confidential node = %v", err)
 	}
 	// No Nitro node at all is the old answer: no target, which the router
 	// explains as a runtime nobody offers.
@@ -179,9 +190,8 @@ func TestSelectPlacementNoDirectNitroNode(t *testing.T) {
 
 // TestSelectRecreationTargetKeepsPlainNitroDirect: a failover recreate of a
 // plain Nitro sandbox goes only to a node in direct mode, on the recipient
-// scan and the fast path alike. One a server recorded as confidential
-// (placed before this rule, its spec without the field) keeps the nodes it
-// had, so its disk move can still reach a confidential node.
+// scan and the fast path alike, even when a server recorded it as
+// confidential: its spec decides, as for a create.
 func TestSelectRecreationTargetKeepsPlainNitroDirect(t *testing.T) {
 	index := newGossipMemberIndex()
 	index.upsert(confidentialWorker("worker-direct", "", false))
@@ -205,25 +215,37 @@ func TestSelectRecreationTargetKeepsPlainNitroDirect(t *testing.T) {
 	}
 	recorded := withRecipients
 	recorded.Confidential = true
-	if target, err := c.selectRecreationTargetFor(recorded, "worker-direct"); err != nil || target.NodeID != "worker-sealed" {
-		t.Fatalf("recorded confidential, direct node excluded: target=%+v err=%v, want worker-sealed", target, err)
+	if _, err := c.selectRecreationTargetFor(recorded, "worker-direct"); err == nil {
+		t.Fatal("a plain spec a server recorded as confidential found a confidential target")
+	}
+	// The same sandbox with the field, as every confidential create has it,
+	// goes to the confidential node.
+	withField := recorded
+	withField.Spec = &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro,
+		Confidential: &models.ConfidentialRequest{}}
+	if target, err := c.selectRecreationTargetFor(withField, "worker-direct"); err != nil || target.NodeID != "worker-sealed" {
+		t.Fatalf("confidential spec: target=%+v err=%v, want worker-sealed", target, err)
 	}
 }
 
 // TestAdmitReservationRefusesPlainNitroOnAConfidentialNode: a router on an
-// older build may still reserve a plain Nitro create on a confidential
-// node. The leader's re-check refuses it with the same 409, and still
-// takes a confidential create there and a plain one on a direct node.
+// older build of main may still reserve a plain Nitro create on a
+// confidential node. The leader's re-check refuses it, and still takes a
+// confidential create there and a plain one on a direct node. With a node
+// in direct mode in the fleet the refusal is a retryable no-target, so the
+// router places the create again; with none it is placement's 409.
 func TestAdmitReservationRefusesPlainNitroOnAConfidentialNode(t *testing.T) {
-	members := []Member{confidentialWorker("worker-sealed", "sealed", true), confidentialWorker("worker-direct", "", false)}
+	sealed, direct := confidentialWorker("worker-sealed", "sealed", true), confidentialWorker("worker-direct", "", false)
+	members := []Member{sealed, direct}
 	reserve := func(owner string, spec *models.CreateSandboxRequest) error {
 		return admitReservationCommands(members, map[string]capacity.Request{}, map[string]map[string]int{}, map[string]int{}, 0,
 			[]reservationCommand{{SandboxID: "sb-1", OwnerNodeID: owner, Spec: spec}})
 	}
 	plain := &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128, Runtime: models.RuntimeFirecrackerNitro}
 	err := reserve("worker-sealed", plain)
-	if !errors.Is(err, ErrPlacementUnsatisfiable) || !strings.Contains(err.Error(), models.NitroConfidentialOnly) {
-		t.Fatalf("plain create on the confidential node = %v, want ErrPlacementUnsatisfiable", err)
+	var onConfidential *plainNitroOwnerError
+	if !errors.As(err, &onConfidential) || onConfidential.worker != "worker-sealed" {
+		t.Fatalf("plain create on the confidential node = %v, want a plainNitroOwnerError", err)
 	}
 	if err := reserve("worker-direct", plain); err != nil {
 		t.Fatalf("plain create on the direct node: %v", err)
@@ -232,6 +254,48 @@ func TestAdmitReservationRefusesPlainNitroOnAConfidentialNode(t *testing.T) {
 	confidential.Confidential = &models.ConfidentialRequest{Profile: "sealed"}
 	if err := reserve("worker-sealed", &confidential); err != nil {
 		t.Fatalf("confidential create on the confidential node: %v", err)
+	}
+
+	// End to end, through the leader's admission of the reserve command.
+	reserveCmd := command{Op: opReserve, SandboxID: "sb-old-router", OwnerNodeID: "worker-sealed", Spec: plain,
+		IncarnationID: "inc-1", ExpiresUnix: time.Now().Add(time.Minute).Unix()}
+	if err := slotCluster(sealed, direct).admitReservationCommand(reserveCmd); !errors.Is(err, ErrNoPlacementTarget) {
+		t.Fatalf("leader, a direct node up = %v, want a retryable ErrNoPlacementTarget", err)
+	}
+	if err := slotCluster(sealed).admitReservationCommand(reserveCmd); !errors.Is(err, ErrPlacementUnsatisfiable) {
+		t.Fatalf("leader, only a confidential node = %v, want ErrPlacementUnsatisfiable", err)
+	}
+
+	stale := direct
+	stale.CapacityStale = true
+	for _, tc := range []struct {
+		name  string
+		fleet []Member
+		retry bool
+	}{
+		{"a direct node in the fleet", []Member{sealed, direct}, true},
+		{"only confidential nodes", []Member{sealed, confidentialWorker("worker-old", "", true)}, false},
+		// As in placement: a stale heartbeat is a wait, not a refusal.
+		{"the direct node's heartbeat is stale", []Member{sealed, stale}, true},
+		{"a direct node that runs no Nitro", []Member{sealed, slotWorker("worker-docker", 16, []string{models.RuntimeDocker})}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := slotCluster(tc.fleet...).plainNitroOwnerRefusal(onConfidential)
+			switch {
+			case tc.retry && (!errors.Is(err, ErrNoPlacementTarget) || errors.Is(err, ErrPlacementUnsatisfiable)):
+				t.Fatalf("err = %v, want a retryable ErrNoPlacementTarget", err)
+			case !tc.retry && (!errors.Is(err, ErrPlacementUnsatisfiable) || errors.Is(err, ErrNoPlacementTarget) || !strings.Contains(err.Error(), models.NitroConfidentialOnly)):
+				t.Fatalf("err = %v, want the 409", err)
+			}
+			// Either way the answer crosses the leader hop as its status.
+			want := http.StatusConflict
+			if tc.retry {
+				want = http.StatusServiceUnavailable
+			}
+			if got := ApplyErrorStatus(err); got != want {
+				t.Fatalf("leader hop status = %d, want %d", got, want)
+			}
+		})
 	}
 }
 

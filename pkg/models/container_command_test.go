@@ -127,7 +127,7 @@ func TestRefuseNitroDirectCommand(t *testing.T) {
 			if !errors.Is(err, ErrContainerCommandUnsupported) {
 				t.Fatalf("err = %v, want ErrContainerCommandUnsupported", err)
 			}
-			for _, want := range []string{ErrorCodeContainerCommandUnsupported + ": ", "Set confidential", `"firecracker" (KVM)`} {
+			for _, want := range []string{ErrorCodeContainerCommandUnsupported + ": ", "Use a confidential create", `"firecracker" (KVM)`} {
 				if !strings.Contains(err.Error(), want) {
 					t.Fatalf("message %q does not name %q", err, want)
 				}

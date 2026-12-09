@@ -273,7 +273,7 @@ func TestCreateSandboxPlainNitro(t *testing.T) {
 		{name: "direct node, Docker with a command", req: models.CreateSandboxRequest{Runtime: models.RuntimeDocker, Image: "docker://alpine", ContainerCommand: cmd}},
 		{name: "confidential node, no field", node: "sealed", req: nitro(nil), wantErr: models.ErrPlacementUnsatisfiable, text: models.NitroConfidentialOnly},
 		{name: "confidential node, no field and a command: the command first", node: "sealed", req: nitro(withCmd),
-			wantErr: models.ErrContainerCommandUnsupported, text: "Set confidential"},
+			wantErr: models.ErrContainerCommandUnsupported, text: "Use a confidential create"},
 		{name: "confidential node, the field and a command", node: "sealed",
 			req: nitro(func(r *models.CreateSandboxRequest) { withCmd(r); r.Confidential = &models.ConfidentialRequest{} })},
 		{name: "confidential node, a replayed spec", node: "sealed", req: nitro(nil), replay: true},

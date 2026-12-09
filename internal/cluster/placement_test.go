@@ -1008,7 +1008,7 @@ func TestPlacementKMSCreateNeedsTheGatewayOnConfidentialNodes(t *testing.T) {
 		t.Fatalf("a node that is not confidential: %+v %v", target, err)
 	}
 	// A recreate's or a move's full scan holds to the same rule.
-	p := Placement{SandboxID: "sb", Spec: nitro(nil), Confidential: true}
+	p := Placement{SandboxID: "sb", Spec: nitro(func(s *models.CreateSandboxRequest) { s.Confidential = &models.ConfidentialRequest{} }), Confidential: true}
 	any := func(Member) bool { return true }
 	for i := 0; i < 20; i++ {
 		target, err := c.selectRecreationTargetWhere(p, "", any)

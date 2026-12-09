@@ -163,19 +163,21 @@ func ConfidentialUnavailableError(profile string, anyNode bool) error {
 const NitroConfidentialOnly = "a node that runs confidential guests takes only creates with confidential set"
 
 // NitroDirectUnavailableError is the refusal of a firecracker-nitro create
-// without the confidential field where no node may take it: no node runs
-// the runtime in direct mode (thisNode false, placement's answer), or the
-// node it reached runs confidential guests (thisNode true: a single node,
-// or one that a router or leader on an older build chose). It is a 409
-// placement_unsatisfiable, as for a placement rule no node meets: waiting
-// does not change a node's mode, and the create is never made as a
-// confidential sandbox it did not ask for.
+// without the confidential field where no node may take it: no node in
+// direct mode can take it (thisNode false, placement's answer: none runs
+// the runtime in direct mode, or the create's placement rule or a node it
+// is bound to leaves none), or the node it reached runs confidential
+// guests (thisNode true: a single node, or one that a router or a leader
+// on an older build of main chose). It is a 409 placement_unsatisfiable,
+// as for a placement rule no node meets: waiting does not change a node's
+// mode, and the create is never made as a confidential sandbox it did not
+// ask for.
 func NitroDirectUnavailableError(thisNode bool) error {
-	where := "no node runs " + RuntimeFirecrackerNitro + " sandboxes in direct mode"
+	where := "no node in direct mode can take this " + RuntimeFirecrackerNitro + " create"
 	if thisNode {
 		where = "the node it reached runs " + RuntimeFirecrackerNitro + " sandboxes only as confidential guests"
 	}
-	return fmt.Errorf("%w: %s, and %s. Set confidential on the create, or run it on a node with SB_FIRECRACKER_NITRO_MODE=direct",
+	return fmt.Errorf("%w: %s, and %s. Use a confidential create, or run it on a node with SB_FIRECRACKER_NITRO_MODE=direct",
 		ErrPlacementUnsatisfiable, where, NitroConfidentialOnly)
 }
 

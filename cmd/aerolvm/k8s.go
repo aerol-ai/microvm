@@ -1172,6 +1172,10 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			// while other workers could take a probe: skipping would hide
 			// their walls.
 			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sSealedLanding(err, pools.direct, rt)})
+		case why != "" && errors.Is(err, errK8sProbeConfidentialOnly) && len(pools.direct) > 0:
+			// The server found no node in direct mode, yet the settings
+			// show a direct pool: its walls must not go untested quietly.
+			checks = append(checks, k8sCheck{Name: name, Result: k8sFail, Detail: k8sDirectUntested(err, pools.direct, rt)})
 		case why != "":
 			if (errors.Is(err, errK8sProbeSealed) || errors.Is(err, errK8sProbeConfidentialOnly)) && len(pools.unknown) > 0 {
 				// A skip by design, but a pool verify cannot read may be
@@ -1329,6 +1333,20 @@ func k8sConfidentialPoolsSkip(pools []string, rt string) string {
 func k8sSealedLanding(err error, direct []string, rt string) string {
 	return fmt.Sprintf("%s; but %s %s sandboxes a probe can run in, and their walls went untested: run verify again, as each create may land on another worker",
 		err.Error(), k8sPoolNames(direct, "runs"), rt)
+}
+
+// k8sDirectUntested is the probe rule's detail when the server found no
+// node in direct mode (errK8sProbeConfidentialOnly) while the workers'
+// settings show pools in direct mode: those pools took no sandbox, so
+// their walls went untested. A failure: their workers may be down,
+// drained or full, which a skip would hide.
+func k8sDirectUntested(err error, direct []string, rt string) string {
+	whose := "its"
+	if len(direct) > 1 {
+		whose = "their"
+	}
+	return fmt.Sprintf("%s; but by the workers' settings %s %s in direct mode, and %s walls went untested: check that those workers are up and take sandboxes",
+		err.Error(), k8sPoolNames(direct, "runs"), rt, whose)
 }
 
 // k8sConfidentialNitro reports a worker whose Firecracker VMs are all

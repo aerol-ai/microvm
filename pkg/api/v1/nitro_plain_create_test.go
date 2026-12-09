@@ -35,7 +35,7 @@ func TestCreateSandbox_PlainNitro(t *testing.T) {
 		{name: "router: a command", router: true, body: withCmd,
 			status: http.StatusBadRequest, code: models.ErrorCodeContainerCommandUnsupported, text: "runs no container_command"},
 		{name: "node: a command", body: withCmd,
-			status: http.StatusBadRequest, code: models.ErrorCodeContainerCommandUnsupported, text: "Set confidential"},
+			status: http.StatusBadRequest, code: models.ErrorCodeContainerCommandUnsupported, text: "Use a confidential create"},
 		{name: "node: a command on a confidential node, the command first", confidential: true, body: withCmd,
 			status: http.StatusBadRequest, code: models.ErrorCodeContainerCommandUnsupported, text: "runs no container_command"},
 		{name: "node: no command on a confidential node", confidential: true, body: noCmd,

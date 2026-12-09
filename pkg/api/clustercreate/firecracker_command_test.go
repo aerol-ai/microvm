@@ -160,7 +160,7 @@ func TestPrepareRefusesACommandOnPlainNitro(t *testing.T) {
 				return
 			}
 			if status != http.StatusBadRequest || code != models.ErrorCodeContainerCommandUnsupported ||
-				!strings.Contains(msg, "runs no container_command") || !strings.Contains(msg, "Set confidential") {
+				!strings.Contains(msg, "runs no container_command") || !strings.Contains(msg, "Use a confidential create") {
 				t.Fatalf("answer = %d %q %q, want 400 %s naming the fix", status, code, msg, models.ErrorCodeContainerCommandUnsupported)
 			}
 			if strings.Contains(msg, "secret-value") {

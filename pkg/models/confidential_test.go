@@ -396,7 +396,7 @@ func TestNitroDirectUnavailableError(t *testing.T) {
 		thisNode bool
 		where    string
 	}{
-		{false, "no node runs firecracker-nitro sandboxes in direct mode"},
+		{false, "no node in direct mode can take this firecracker-nitro create"},
 		{true, "the node it reached runs firecracker-nitro sandboxes only as confidential guests"},
 	} {
 		err := NitroDirectUnavailableError(tt.thisNode)
@@ -404,7 +404,7 @@ func TestNitroDirectUnavailableError(t *testing.T) {
 			t.Fatalf("thisNode=%v: %v, want ErrPlacementUnsatisfiable only", tt.thisNode, err)
 		}
 		msg := err.Error()
-		for _, want := range []string{ErrorCodePlacementUnsatisfiable + ": " + tt.where, NitroConfidentialOnly, "Set confidential on the create", "SB_FIRECRACKER_NITRO_MODE=direct"} {
+		for _, want := range []string{ErrorCodePlacementUnsatisfiable + ": " + tt.where, NitroConfidentialOnly, "Use a confidential create", "SB_FIRECRACKER_NITRO_MODE=direct"} {
 			if !strings.Contains(msg, want) {
 				t.Fatalf("thisNode=%v: message %q does not name %q", tt.thisNode, msg, want)
 			}

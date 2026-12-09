@@ -392,9 +392,9 @@ func confidentialFits(req capacity.Request, m Member) bool {
 // confidential sandbox, which refuses plain env and a tagged image, and on
 // a direct-mode one its guest ran no command, and the caller could not
 // tell ahead of time which it got. Such a create names its runtime: a
-// node's default is never firecracker-nitro. A recreate or move of a
-// sandbox a server recorded as confidential (Request.ConfidentialRecorded)
-// keeps the nodes it had.
+// node's default is never firecracker-nitro. A recreate or a move follows
+// its spec the same way: no released build made a confidential sandbox
+// without the field, so none needs another rule.
 func plainNitroOnConfidential(req capacity.Request, m Member) bool {
 	return plainNitroRequest(req) && m.Capacity.ConfidentialGuests
 }
@@ -402,7 +402,7 @@ func plainNitroOnConfidential(req capacity.Request, m Member) bool {
 // plainNitroRequest reports a firecracker-nitro request that must run on a
 // node in direct mode (plainNitroOnConfidential).
 func plainNitroRequest(req capacity.Request) bool {
-	return !req.NeedsConfidential && !req.ConfidentialRecorded && req.Runtime == models.RuntimeFirecrackerNitro
+	return !req.NeedsConfidential && req.Runtime == models.RuntimeFirecrackerNitro
 }
 
 // noteDirectNitro records a node in direct mode for a plain
@@ -1182,7 +1182,36 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 			pending[r.OwnerNodeID], pendingRuntimes[r.OwnerNodeID] = load.of(r.OwnerNodeID)
 		}
 	}
-	return admitReservationCommands(members, pending, pendingRuntimes, pendingCounts, c.cfg.ClusterCreateMaxPendingPerWorker, reservations)
+	err := admitReservationCommands(members, pending, pendingRuntimes, pendingCounts, c.cfg.ClusterCreateMaxPendingPerWorker, reservations)
+	var onConfidential *plainNitroOwnerError
+	if errors.As(err, &onConfidential) {
+		return c.plainNitroOwnerRefusal(onConfidential)
+	}
+	return err
+}
+
+// plainNitroOwnerError is admitReservationCommands' refusal of a plain
+// firecracker-nitro create reserved on a worker whose Nitro guests are
+// confidential: a router on an older build of main picked it.
+type plainNitroOwnerError struct{ worker string }
+
+func (e *plainNitroOwnerError) Error() string {
+	return "worker " + e.worker + " runs firecracker-nitro only as confidential guests"
+}
+
+// plainNitroOwnerRefusal is the leader's answer to a plainNitroOwnerError.
+// With a node in direct mode in the fleet, the create could run there, so
+// it is a retryable no-target (503): the router places it again. With none
+// it is the 409 placement gives, since waiting does not change a node's
+// mode. One fleet read, on this refusal only.
+func (c *Cluster) plainNitroOwnerRefusal(e *plainNitroOwnerError) error {
+	for _, m := range c.membersWithCapacity() {
+		if m.Alive && CanOwnSandboxRole(m.Role) && hasCapacitySnapshot(m.Capacity) && !m.Capacity.ConfidentialGuests &&
+			offersRuntime(m.Capacity, models.RuntimeFirecrackerNitro) {
+			return fmt.Errorf("%w: %v; a node in direct mode can take the create: retry", ErrNoPlacementTarget, e)
+		}
+	}
+	return models.NitroDirectUnavailableError(false)
 }
 
 // withCatalogueTemplateHolders adds each templateID to the ready-template
@@ -1281,9 +1310,10 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 			return fmt.Errorf("worker %s: %w", r.OwnerNodeID, models.PlacementUnsatisfiableError(req.Labels))
 		}
 		// The same for a plain Nitro create on a node whose guests are
-		// confidential, which a router on an older build may still pick.
+		// confidential, which a router on an older build of main may still
+		// pick. The leader decides 503 or 409 (plainNitroOwnerRefusal).
 		if plainNitroOnConfidential(req, m) {
-			return fmt.Errorf("worker %s: %w", r.OwnerNodeID, models.NitroDirectUnavailableError(true))
+			return &plainNitroOwnerError{worker: r.OwnerNodeID}
 		}
 		extra := pending[r.OwnerNodeID]
 		batchExtra := batchPending[r.OwnerNodeID]

@@ -1369,6 +1369,14 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 			nitroErr: confidentialOnly, made: true, want: "skip: " + confidentialOnly.Error(), ends: hidden("other", false)},
 		{name: "no worker offers it by its settings, and no node in direct mode", pods: []k8sPod{worker("g-0", "general", gvisorOnly...)},
 			nitroErr: confidentialOnly, made: true, want: "skip: " + confidentialOnly.Error(), ends: confidentialOnly.Error()},
+		// The settings show a direct pool, yet the server found no node in
+		// direct mode: its workers took no probe, so the rule fails.
+		{name: "a direct pool, and the server finds no node in direct mode", pods: []k8sPod{worker("c-0", "conf", kms...), worker("n-0", "nitro", direct...)},
+			nitroErr: confidentialOnly, made: true,
+			want: "fail: " + confidentialOnly.Error() + "; but by the workers' settings worker pool nitro runs firecracker-nitro in direct mode, and its walls went untested"},
+		{name: "two direct pools, and the server finds no node in direct mode", pods: []k8sPod{worker("n-0", "nitro", direct...), worker("m-0", "nitro-2", direct...)},
+			nitroErr: confidentialOnly, made: true,
+			want: "fail: " + confidentialOnly.Error() + "; but by the workers' settings worker pools nitro, nitro-2 run firecracker-nitro in direct mode, and their walls"},
 		{name: "a sealed pool beside one it cannot read", pods: []k8sPod{worker("c-0", "conf", kms...), worker("x-0", "other", with(plainNitro, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)},
 			nitroErr: landedSealed, made: true, want: "skip: " + landedSealed.Error(), ends: hidden("other", false)},
 		// The note is for a confidential skip only. A create policy that

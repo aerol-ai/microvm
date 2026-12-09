@@ -101,8 +101,10 @@ const ErrorCodeContainerCommandUnsupported = "container_command_unsupported"
 var ErrContainerCommandUnsupported = errors.New(ErrorCodeContainerCommandUnsupported)
 
 // errNitroDirectCommand is RefuseNitroDirectCommand's refusal. It names
-// the two ways to run the command.
-var errNitroDirectCommand = fmt.Errorf("%w: a %s sandbox without confidential runs no container_command, because its guest in direct mode starts none. Set confidential on the create, whose measured guest runs the command, or use runtime %q (KVM)",
+// the two ways to run the command, in words that fit every surface: the
+// agent-sandbox API (kubectl) cannot set confidential, and only its KVM
+// way applies there.
+var errNitroDirectCommand = fmt.Errorf("%w: a %s sandbox without confidential runs no container_command, because its guest in direct mode starts none. Use a confidential create, whose measured guest runs the command, or runtime %q (KVM)",
 	ErrContainerCommandUnsupported, RuntimeFirecrackerNitro, RuntimeFirecracker)
 
 // RefuseNitroDirectCommand refuses a firecracker-nitro create without the
