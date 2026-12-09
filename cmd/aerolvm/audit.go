@@ -262,8 +262,9 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 			return report, fmt.Errorf("--local names node %q, which is not being verified", id)
 		}
 	}
+	pins := newWitnessPins(reader)
 	for _, id := range nodes {
-		rep, err := verifyAuditNode(ctx, reader, export, opts, id, now)
+		rep, err := verifyAuditNode(ctx, reader, pins, export, opts, id, now)
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
@@ -275,8 +276,8 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 
 type exportFactory func() (auditlog.ExportSource, func(), error)
 
-func verifyAuditNode(ctx context.Context, reader *auditwitness.Reader, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeReport, error) {
-	in, done, err := auditNodeInput(ctx, reader, export, opts, nodeID, now)
+func verifyAuditNode(ctx context.Context, reader *auditwitness.Reader, pins *witnessPins, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeReport, error) {
+	in, done, err := auditNodeInput(ctx, reader, pins, export, opts, nodeID, now)
 	if err != nil {
 		return auditlog.NodeReport{}, err
 	}
@@ -322,6 +323,9 @@ func printAuditReport(w io.Writer, r auditReport) {
 				state = "waiting longer than --max-lag"
 			}
 			fmt.Fprintf(w, "  pending: head %.16s witnessed %s, %s\n", p.HeadHex, p.At.Format(time.RFC3339), state)
+		}
+		for _, imp := range n.Imports {
+			fmt.Fprintf(w, "  import: %s\n", auditlog.ImportSummary(imp))
 		}
 		for _, p := range n.Problems {
 			fmt.Fprintf(w, "  FAIL: %s\n", p)

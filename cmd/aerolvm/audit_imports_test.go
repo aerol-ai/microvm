@@ -1,0 +1,145 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/auditexport"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
+)
+
+// nodeFromEvents lays a chain out in export batches, as newAuditNode does.
+func nodeFromEvents(id string, evs []auditlog.Event) *auditNode {
+	node := &auditNode{id: id, evs: evs}
+	for start := 0; start < len(evs); start += 6 {
+		end := min(start+6, len(evs))
+		last := maxTime(evs[start:end]).Add(time.Second)
+		batchID := fmt.Sprintf("%s:%d:%x", id, start*512, start)
+		node.batches = append(node.batches, auditBatch{key: auditexport.ObjectKey("audit", id, batchID, last), evs: evs[start:end], last: last})
+	}
+	return node
+}
+
+func maxTime(evs []auditlog.Event) time.Time {
+	var t time.Time
+	for _, ev := range evs {
+		if ev.Time.After(t) {
+			t = ev.Time
+		}
+	}
+	return t
+}
+
+// audit verify checks what a move carried onto a node against the handoff
+// its source pinned, even when only the target is verified, and prints it;
+// a handoff the source's witness never locked is reported as not proven.
+func TestAuditVerifyChecksCarriedRecords(t *testing.T) {
+	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
+	since := start.Add(time.Hour)
+	for _, tc := range []struct {
+		name   string
+		pin    bool
+		extra  []string
+		want   string
+		wantJS bool
+	}{
+		{name: "both nodes", pin: true, want: "import: 2 records of sandbox sb from node-a: match the handoff"},
+		{name: "the target only", pin: true, extra: []string{"--node", "node-b"}, want: "witnessed"},
+		{name: "not pinned", extra: []string{"--node", "node-b"}, want: "are not proven to be node-a's"},
+		{name: "json", pin: true, extra: []string{"--json"}, wantJS: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := auditFake(t)
+			a, b, handoff := movedSandbox(start)
+			a.publish(fake, 0)
+			b.publish(fake, 0)
+			if tc.pin {
+				a.witness(fake, handoff.EventHash, handoff.Time.Add(time.Second))
+			}
+			h := newHarness(t)
+			args := verifyArgs(fake, since, append([]string{"--export", "s3://audit/audit"}, tc.extra...)...)
+			if code := h.run(args...); code != exitOK && code != exitIncomplete {
+				t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, h.stdout.String(), h.stderr.String())
+			}
+			if tc.wantJS {
+				var rep auditReport
+				h.jsonOut(&rep)
+				for _, n := range rep.Nodes {
+					if n.NodeID == "node-b" && (len(n.Imports) != 1 || !n.Imports[0].Pinned || !n.Imports[0].OK) {
+						t.Fatalf("node-b imports = %+v", n.Imports)
+					}
+				}
+				return
+			}
+			if !strings.Contains(h.stdout.String(), tc.want) {
+				t.Fatalf("report lacks %q:\n%s", tc.want, h.stdout.String())
+			}
+		})
+	}
+}
+
+// audit search shows a carried record once, though the source's export
+// and the target's both hold it.
+func TestAuditSearchShowsACarriedRecordOnce(t *testing.T) {
+	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
+	fake := auditFake(t)
+	a, b, _ := movedSandbox(start)
+	a.publish(fake, 0)
+	b.publish(fake, 0)
+	h := newHarness(t)
+	args := []string{"audit", "search", "--export", "s3://audit/audit", "--since", start.Add(-time.Hour).Format(time.RFC3339),
+		"--endpoint", fake.URL, "--region", "us-east-1", "--path-style", "--kind", "guest_attestation", "--json"}
+	if code := h.run(args...); code != exitOK && code != exitIncomplete {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, h.stdout.String(), h.stderr.String())
+	}
+	var rep auditSearchReport
+	h.jsonOut(&rep)
+	if rep.Matched != 2 || rep.Copies != 2 {
+		t.Fatalf("matched %d copies %d: %s", rep.Matched, rep.Copies, h.stdout.String())
+	}
+	h2 := newHarness(t)
+	if code := h2.run(args[:len(args)-1]...); code != exitOK && code != exitIncomplete {
+		t.Fatalf("exit %d: %s", code, h2.stderr.String())
+	}
+	if !strings.Contains(h2.stdout.String(), "2 more were copies a move carried to another node, shown once") {
+		t.Fatalf("summary lacks the copies line:\n%s", h2.stdout.String())
+	}
+}
+
+// movedSandbox is node-a handing two of sandbox sb's attestation records to
+// node-b: node-a's chain ends in the handoff, whose hash its witness can
+// lock, and node-b's chain ends in the import frame.
+func movedSandbox(start time.Time) (a, b *auditNode, handoff auditlog.Event) {
+	aEvs := newAuditNode("node-a", start, 40).evs
+	prev := aEvs[34].EventHash
+	for i := 35; i < 40; i++ {
+		ev := aEvs[i]
+		if i == 35 || i == 36 {
+			ev.Kind = "guest_attestation"
+		}
+		auditlog.LinkEvent(prev, &ev)
+		prev = ev.EventHash
+		aEvs[i] = ev
+	}
+	carried := []auditlog.Event{aEvs[35], aEvs[36]}
+	h := auditlog.Handoff{Target: "node-b", Records: 2, Digest: auditlog.CarryDigest(auditlog.CarriedHashes(carried))}
+	handoff = auditlog.Event{Time: aEvs[39].Time.Add(time.Minute), EventID: "node-a-handoff", NodeID: "node-a", SandboxID: "sb",
+		Kind: auditlog.KindAuditHandoff, Result: "success", Reason: auditlog.ReasonMove, Ref: h.Ref()}
+	auditlog.LinkEvent(aEvs[39].EventHash, &handoff)
+	a = nodeFromEvents("node-a", append(aEvs, handoff))
+	bEvs := newAuditNode("node-b", start, 40).evs
+	hdr := auditlog.ImportHeader{Source: "node-a", HandoffID: handoff.EventID, Prev: handoff.PrevHash, Hash: handoff.EventHash,
+		Records: 2, Hashes: auditlog.CarriedHashes(carried)}
+	header := auditlog.Event{Time: handoff.Time.Add(time.Second), EventID: "node-b-import", NodeID: "node-b", SandboxID: "sb",
+		Kind: auditlog.KindAuditImport, Result: "success", Reason: auditlog.ReasonMove, Ref: hdr.Ref()}
+	prev = bEvs[len(bEvs)-1].EventHash
+	for _, ev := range []auditlog.Event{header, handoff, carried[0], carried[1]} {
+		auditlog.LinkEvent(prev, &ev)
+		prev = ev.EventHash
+		bEvs = append(bEvs, ev)
+	}
+	b = nodeFromEvents("node-b", bEvs)
+	return a, b, handoff
+}
