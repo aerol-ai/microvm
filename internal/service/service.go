@@ -254,6 +254,16 @@ type Service struct {
 	// (markWitnessShip): a move's handoff pin skips the witness then, rather
 	// than wait out its budget on one that does not answer.
 	witnessShipFailing atomic.Bool
+	// witnessLatchMu guards witnessTripped, closed when witnessShipFailing
+	// goes true so that pins waiting for the ship lock skip at once
+	// (markWitnessShip).
+	witnessLatchMu sync.Mutex
+	witnessTripped chan struct{}
+	// moveAuditPinsWaiting counts the handoff pins waiting for the ship lock,
+	// and witnessShipLastHold is how long the last holder kept it (ns): a
+	// pin gives up at once when the ones ahead would take past its wait.
+	moveAuditPinsWaiting atomic.Int64
+	witnessShipLastHold  atomic.Int64
 	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
 	// lifetime (audit_move_carry.go).
 	carriedFromMu        sync.Mutex
