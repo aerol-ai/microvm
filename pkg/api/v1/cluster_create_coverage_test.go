@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -893,5 +895,31 @@ func TestCreateSandboxOnSelectedNode_FirstUsePlatformVolume(t *testing.T) {
 	spec := stub.recordSpecs[0]
 	if len(spec.PlatformVolumes) != 0 || len(spec.Mounts) != 1 || spec.Mounts[0].Source != vol.Source {
 		t.Fatalf("promoted spec volumes=%+v mounts=%+v, want one concrete mount of %q", spec.PlatformVolumes, spec.Mounts, vol.Source)
+	}
+}
+
+// The plain promote of a local-only create (no reservation): a leader
+// change during RecordPlacement answers the API table's 503 with
+// Retry-After and fixed words, not the leader's internal address, and the
+// create is still rolled back.
+func TestCreateSandboxOnSelectedNode_RecordPlacementNotLeaderHidesTheAddress(t *testing.T) {
+	rt := &apiRecordingRuntime{}
+	stub := &promoteStubCluster{
+		Noop:      cluster.NewNoop("node-a", "http://node-a", ""),
+		recordErr: fmt.Errorf("%w: leader-forward apply: Post \"https://10.0.3.17:7443/internal/apply\": dial tcp 10.0.3.17:7443: connect: connection refused", cluster.ErrNotLeader),
+	}
+	h, _ := newClusterCreateHarness(t, rt, stub)
+
+	rr := httptest.NewRecorder()
+	h.createSandboxOnSelectedNode(rr, httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil), models.CreateSandboxRequest{Image: "alpine:3.20"}, "")
+
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != strconv.Itoa(cluster.LeaderChangeRetryAfterSeconds) {
+		t.Fatalf("answer = %d (Retry-After %q) %s, want 503 with Retry-After", rr.Code, rr.Header().Get("Retry-After"), rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "10.0.3.17") || strings.Contains(rr.Body.String(), "7443") {
+		t.Fatalf("answer %s names the leader's address", rr.Body.String())
+	}
+	if len(rt.destroyIDs) != 1 {
+		t.Fatalf("destroy ids = %+v, want the create rolled back", rt.destroyIDs)
 	}
 }
