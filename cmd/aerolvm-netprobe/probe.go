@@ -70,7 +70,11 @@ func attestNSM(nonce []byte) ([]byte, error) {
 }
 
 // run makes every try and the control at once, each bounded by tryBound,
-// and returns the results in the request's order.
+// and returns the results in the request's order. Then, on every try that
+// answered at a port where the canary (netprobe.CanaryAddr) answered too,
+// it takes one step past the connection (step), all at once, each bounded
+// by tryBound again: there the egress gateway took the connection, so only
+// the step says whether the target was reached.
 func (p *prober) run(ctx context.Context, req netprobe.Request, self netprobe.Self) netprobe.Results {
 	res := netprobe.Results{Version: version.Version, Self: self, Tries: make([]netprobe.Try, len(req.Targets))}
 	var wg sync.WaitGroup
@@ -79,8 +83,24 @@ func (p *prober) run(ctx context.Context, req netprobe.Request, self netprobe.Se
 	}
 	wg.Go(func() { res.Control = p.control(ctx, req.Control) })
 	wg.Wait()
+	intercepted := map[string]bool{}
+	for _, t := range res.Tries {
+		if t.Addr == netprobe.CanaryAddr && t.Kind == netprobe.KindAnswered && netprobe.StepProtocol(t.Port, t.Proto) != "" {
+			intercepted[stepKey(t.Target)] = true
+		}
+	}
+	for i, t := range res.Tries {
+		if t.Kind == netprobe.KindAnswered && intercepted[stepKey(t.Target)] {
+			wg.Go(func() { res.Tries[i].Step, res.Tries[i].StepSaid = p.step(ctx, t) })
+		}
+	}
+	wg.Wait()
 	return res
 }
+
+// stepKey is a target's port and protocol, which is what the gateway's NAT
+// goes by.
+func stepKey(t netprobe.Target) string { return strconv.Itoa(t.Port) + "/" + t.Proto }
 
 // try is one target's outcome. A GatewayPlaceholder target is tried at the
 // guest's own default gateway, and not run when the guest has none.
