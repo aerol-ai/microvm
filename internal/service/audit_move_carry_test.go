@@ -2088,3 +2088,58 @@ func TestHandOffAuditWaitsByTheKindOfMove(t *testing.T) {
 		t.Fatalf("a gVisor handoff behind a held lock: %v after %s", err, took)
 	}
 }
+
+// A pin that gets the lock and only then finds the latch tripped lets go
+// of the lock before it writes, and a latch already tripped hands a new
+// waiter a closed channel.
+func TestHandoffPinFindsTheLatchTrippedWithTheLock(t *testing.T) {
+	ctx := context.Background()
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, &recordingWitness{})
+	svc.auditWitnessShipMu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, _, shipErr, err := pinRecord(ctx, svc, auditRec("late", "sb", "inc", auditlog.KindAuditHandoff))
+		if err != nil {
+			shipErr = err
+		}
+		result <- shipErr
+	}()
+	for svc.moveAuditPinsWaiting.Load() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	// Tripped behind the waiter's back: no wake, so it takes the lock.
+	// Its record's write is held, and the lock must be free meanwhile.
+	gate, writing := make(chan struct{}), make(chan struct{}, 1)
+	sink.writeHook = func() {
+		writing <- struct{}{}
+		<-gate
+	}
+	svc.witnessShipFailing.Store(true)
+	svc.auditWitnessShipMu.Unlock()
+	select {
+	case <-writing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the skipped pin never wrote its record")
+	}
+	free := svc.auditWitnessShipMu.TryLock()
+	if free {
+		svc.auditWitnessShipMu.Unlock()
+	}
+	close(gate)
+	if err := <-result; !errors.Is(err, errMoveAuditPinSkipped) {
+		t.Fatalf("pin = %v, want skipped", err)
+	}
+	if !free {
+		t.Fatal("a skipped pin held the ship lock while it wrote its record")
+	}
+	if !slices.ContainsFunc(readAuditChain(t, sink), func(ev SecretAuditEvent) bool { return ev.EventID == "late" }) {
+		t.Fatal("the skipped pin's record was not written")
+	}
+	svc.witnessTripped = nil
+	select {
+	case <-svc.witnessTrippedChan():
+	default:
+		t.Fatal("a latch already tripped handed out an open channel")
+	}
+}
