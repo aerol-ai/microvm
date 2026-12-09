@@ -111,9 +111,9 @@ m7i.xlarge; check them before a run):
 
 | | |
 |---|---|
-| Per hour | $1.290: EKS $0.10, plus 5 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 330 GB of gp3 |
-| Planned (151 min) | $3.75; $4.56 if every step takes 1.25 times as long |
-| Worst case | $6.31: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
+| Per hour | $1.367: EKS $0.10, plus 5 machines priced as m7i.xlarge ($0.2016) with Auto Mode's 12% fee and a public IPv4 address, plus 1030 GB of gp3 (200 GB per machine, 30 GB for the servers) |
+| Planned (151 min) | $3.94; $4.80 if every step takes 1.25 times as long |
+| Worst case | $6.65: nothing torn down by hand, so AWS's timer deletes the cluster at the 4 h TTL, plus half an hour to end, plus $0.50 for ECR, S3, Lambda and logs |
 | Ceiling | $8: `up` refuses when the worst case passes it |
 
 Both planned and worst case count five machines for the whole run, so the
@@ -248,7 +248,7 @@ Settings (each is checked before anything runs):
 | `M4_RUNTIME_CLASS` | `isolated-sandbox` | the RuntimeClass every sandbox runs on |
 | `M4_TYPES` | `m7i.xlarge,m6i.xlarge,m5.xlarge` | the NodePool's machine types |
 | `M4_MAX_CPU` | 20 | the NodePool's CPU limit |
-| `M4_DISK_GIB` | 60 | each machine's disk |
+| `M4_DISK_GIB` | 200 | each machine's disk. Every sandbox pod and every parked warm-pool pod asks for its whole disk (10 GiB by default), so at 60 GiB about 5 fit on a machine and a burst waited for a new machine with CPU to spare (run m4p-1205f). At 200 the CPU fills first. `cost.py` prices the disk given |
 | `M4_N1_COLD`, `M4_N1_WARM`, `M4_N1_BURST`, `M4_N1_EXEC` | 30, 30, 10, 20 | N1's counts |
 | `M4_ROOM_WAIT` | 600 | how long the run waits for room for the proof's sandboxes, in seconds |
 | `M4_KEEP` | 0 | 1 keeps the cluster when the run stops |
