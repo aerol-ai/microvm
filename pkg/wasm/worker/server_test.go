@@ -12,16 +12,36 @@ import (
 	wasmengine "github.com/aerol-ai/microvm/pkg/wasm"
 )
 
+// serveWait bounds dialServing. A server goroutine is serving within a
+// millisecond on an idle machine; the cap is for a loaded CI runner.
+const serveWait = 5 * time.Second
+
+// dialServing dials the Unix socket at path until a server accepts on it,
+// for up to serveWait. A server started in a goroutine creates the socket
+// file at bind, a moment before it listens, and on a loaded machine the
+// goroutine may not have run at all when the test goes on. So neither a
+// fixed sleep nor the file's presence says it serves: only a dial that
+// connects does.
+func dialServing(t *testing.T, path string) net.Conn {
+	t.Helper()
+	deadline := time.Now().Add(serveWait)
+	for {
+		conn, err := net.Dial("unix", path)
+		if err == nil {
+			return conn
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("nothing accepted on %s within %s: %v", path, serveWait, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestServeSocketPath(t *testing.T) {
-	sock := "/tmp/test-server.sock"
-	defer os.Remove(sock)
+	sock := filepath.Join(shortTempDir(t), "s.sock")
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- ServeSocketPath(sock)
-	}()
-
-	time.Sleep(100 * time.Millisecond)
+	go func() { _ = ServeSocketPath(sock) }()
+	_ = dialServing(t, sock).Close()
 
 	client := NewClient(sock)
 	sb := "sb-test"

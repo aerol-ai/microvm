@@ -62,6 +62,19 @@ run no longer shows the machine a burst waited for.
 `n1-stats.py` prints p50, p90 and p99 per phase. The plan's targets
 (§6.4) are read against these numbers by hand; the run does not grade them.
 
+It also prints where each phase's creates spent their time: the p50 and
+the mean of every Server-Timing stage over the creates that worked
+(`<phase> stages p50 ms (n=...)` and `<phase> stages mean ms`), read from
+the header on each `N1T` line. The `n1` line in `m4.txt` carries the cold
+creates' p50 and mean lines. In pod mode the driver's stages are `kubepod_*`, on the
+worker's clock, and `kube_*`, from the pod's own timestamps: scheduling,
+the pod sandbox, the init container, the sandbox container, Ready
+(`internal/runtime/kubepod/create_stages.go` lists them). Kubernetes
+writes those timestamps in whole seconds, so read the `kube_*` means, not
+their p50s. Before anything is made, even in a dry run, the run tries
+`n1-stats.py` on a sample of the bench's lines (`.state/<name>/n1-preflight.log`)
+and refuses to start (exit 2) if it cannot read them.
+
 Sandboxes on different workers must stay apart. Each worker has its own
 egress gateway, and a sandbox may talk only to its own worker's gateway.
 The proof checks that from the first sandbox it makes, and again from the
