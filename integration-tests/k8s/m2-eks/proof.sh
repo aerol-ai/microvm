@@ -58,8 +58,12 @@ mask_tree() {
   find "$1" -type f -exec perl -pi -e 's/(?<![0-9])[0-9]{12}(?![0-9])/<account>/g' {} + 2>/dev/null || true
 }
 
-# made <id>: a sandbox this check made, deleted by drop_made.
-made() { [[ -z "${1:-}" ]] || echo "$1" >> "$sd/check-sandboxes"; }
+# made <id>: a sandbox this check made, deleted by drop_made. Only an ID of the
+# shape AerolVM gives (letters, digits, - and _, at most 64) is kept:
+# drop_made reads the list unquoted, and an ID taken from a line of text
+# (conf_wall reads it from verify's output) must never carry a space, a *
+# or anything else the shell would act on.
+made() { [[ ! "${1:-}" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || echo "$1" >> "$sd/check-sandboxes"; }
 drop_made() {
   [[ -s "$sd/check-sandboxes" ]] || return 0
   local sid

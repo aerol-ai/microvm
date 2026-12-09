@@ -4,9 +4,16 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,13 +125,24 @@ func TestNetprobeReadsTheProxysRefusals(t *testing.T) {
 	// Only a refusal by policy writes the bytes the probe counts as
 	// blocked. A connection the policy let through and the proxy could not
 	// carry writes the failure alert, which the probe reads as unclear.
-	for _, reason := range []string{ReasonNoSNI, ReasonSNINotAllowed, ReasonHostNotAllowed, ReasonBlockedIP, ReasonBlocked,
-		ReasonBinaryNotAllowed, ReasonBinaryUnknown, ReasonRuleDenied, ReasonPathNotCanonical, ReasonUnknownSource, ReasonBadRequest} {
+	// Every reason this package declares is in one of the two lists, so a
+	// new reason cannot fall to access_denied (the bytes the probe counts as
+	// blocked) without someone deciding it is a refusal by policy.
+	refusals := []string{ReasonNoSNI, ReasonSNINotAllowed, ReasonHostNotAllowed, ReasonBlockedIP, ReasonBlocked,
+		ReasonBinaryNotAllowed, ReasonBinaryUnknown, ReasonRuleDenied, ReasonPathNotCanonical, ReasonUnknownSource, ReasonBadRequest,
+		ReasonHostMismatch, ReasonBodyTooLarge, ReasonSecretMissing}
+	failures := []string{ReasonDialFailed, ReasonUpstreamProxy, ReasonConnCap, ReasonInspectUnavailable}
+	for name, value := range proxyReasons(t) {
+		if slices.Contains(refusals, value) == slices.Contains(failures, value) {
+			t.Errorf("%s (%q) must be in exactly one list: a refusal by policy, or a connection the proxy could not carry", name, value)
+		}
+	}
+	for _, reason := range refusals {
 		if !bytes.Equal(tlsAlertFor(reason), tlsAccessDenied) {
 			t.Errorf("a refusal by policy (%s) writes %x, want access_denied", reason, tlsAlertFor(reason))
 		}
 	}
-	for _, reason := range []string{ReasonDialFailed, ReasonUpstreamProxy, ReasonConnCap, ReasonInspectUnavailable} {
+	for _, reason := range failures {
 		if got := tlsAlertFor(reason); !bytes.Equal(got, tlsInternalError) {
 			t.Errorf("a connection the proxy could not carry (%s) writes %x, want internal_error", reason, got)
 		}
@@ -166,4 +184,49 @@ func TestNetprobeReadsTheProxysRefusals(t *testing.T) {
 			t.Errorf("the proxy wrote %q, the probe expects %q", got, netprobe.GatewayHTTPRefusal(body))
 		}
 	}
+}
+
+// proxyReasons is every Reason constant this package's code declares, by
+// name, with its value: read from the source, so a new one is in it.
+func proxyReasons(t *testing.T) map[string]string {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	fset := token.NewFileSet()
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs := spec.(*ast.ValueSpec)
+				for i, n := range vs.Names {
+					if !strings.HasPrefix(n.Name, "Reason") || i >= len(vs.Values) {
+						continue
+					}
+					lit, ok := vs.Values[i].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						t.Fatalf("%s is not a string literal: list it by hand", n.Name)
+					}
+					v, _ := strconv.Unquote(lit.Value)
+					out[n.Name] = v
+				}
+			}
+		}
+	}
+	if len(out) < 10 {
+		t.Fatalf("found %d Reason constants: the parse missed them", len(out))
+	}
+	return out
 }
