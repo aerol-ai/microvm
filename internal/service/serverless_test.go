@@ -356,6 +356,35 @@ func TestEnsureSandboxAwakeForHTTPFastPathStarted(t *testing.T) {
 	}
 }
 
+// ensureSandboxAwake says whether the sandbox was already running: true
+// only on the fast path, false for a call that woke it. The TCP wake
+// proxy adds the first-token hold only on false (l4WakeHold).
+func TestEnsureSandboxAwakeReportsAnAlreadyRunningSandbox(t *testing.T) {
+	ctx := context.Background()
+	runtime := &fakeCapacityRuntime{
+		startResult: &models.SandboxRuntimeState{
+			ContainerID: "ctr-cold",
+			ContainerIP: "10.0.0.21",
+			Status:      models.SandboxStatusStarted,
+		},
+	}
+	svc, st := newServerlessHarness(t, runtime)
+	seedServerlessSandbox(t, st, "sb-hot", true) // status=started
+	seedSleepingSandbox(t, st, "sb-cold")
+	for _, tc := range []struct {
+		id         string
+		wasRunning bool
+	}{{"sb-hot", true}, {"sb-cold", false}} {
+		got, wasRunning, err := svc.ensureSandboxAwake(ctx, tc.id)
+		if err != nil || got.Status != models.SandboxStatusStarted || wasRunning != tc.wasRunning {
+			t.Fatalf("%s: status %v, wasRunning %v, %v; want started, %v", tc.id, got, wasRunning, err, tc.wasRunning)
+		}
+	}
+	if runtime.startCount != 1 {
+		t.Fatalf("Start called %d times; want 1 (sb-cold only)", runtime.startCount)
+	}
+}
+
 // TestEnsureSandboxAwakeForHTTPManualStop: a sandbox that the operator
 // stopped (wake_armed=false) must return ErrSandboxManuallyStopped so
 // the caller surfaces 409 instead of silently resurrecting.

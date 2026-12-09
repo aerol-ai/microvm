@@ -119,10 +119,9 @@ func (s *Service) WakeAwareL4PortTarget(ctx context.Context, id string, port int
 }
 
 // wakeL4Target is WakeAwareL4PortTarget, with how much longer than
-// l4WakeUpstreamReadyTimeout the dial may need: the time the sandbox's
-// agent may hold the program that listens (programHoldAfterStart).
+// l4WakeUpstreamReadyTimeout the dial may need (l4WakeHold).
 func (s *Service) wakeL4Target(ctx context.Context, id string, port int) (string, time.Duration, error) {
-	sandbox, err := s.EnsureSandboxAwakeForHTTP(ctx, id)
+	sandbox, wasRunning, err := s.ensureSandboxAwake(ctx, id)
 	if err != nil {
 		return "", 0, err
 	}
@@ -140,7 +139,22 @@ func (s *Service) wakeL4Target(ctx context.Context, id string, port int) (string
 	if exposure == nil || exposure.Protocol == "" || exposure.Protocol == models.ExposedPortProtocolHTTP {
 		return "", 0, fmt.Errorf("sandbox %s does not expose L4 port %d", id, port)
 	}
-	return net.JoinHostPort(sandbox.ContainerIP, strconv.Itoa(port)), s.programHoldAfterStart(sandbox), nil
+	return net.JoinHostPort(sandbox.ContainerIP, strconv.Itoa(port)), s.l4WakeHold(sandbox, wasRunning), nil
+}
+
+// l4WakeHold is how much longer than l4WakeUpstreamReadyTimeout a TCP wake
+// dials sb: the time its agent may hold the program that listens
+// (programHoldAfterStart), but only when this connection found the
+// sandbox not running, as the HTTP wake waits only then (ingressproxy
+// handlers.go, !started). A connection to a sandbox that was already
+// running gets the usual budget: its program has long started, or will
+// within the hold the wake that started it is waiting out, and a closed
+// port there must not hold the client and an active slot 65 s longer.
+func (s *Service) l4WakeHold(sb *models.Sandbox, wasRunning bool) time.Duration {
+	if wasRunning {
+		return 0
+	}
+	return s.programHoldAfterStart(sb)
 }
 
 // dialL4Upstream connects to addr with retry on any transient dial
