@@ -20,5 +20,9 @@ cluster:
       maxWorkers: @@WORKERS@@
       headroomPercent: 15
       provisioner: karpenter
+      # Off, as the one-click stack ships it: the agent keeps the chart's
+      # 500m. Uncomment to give sandboxd 1 CPU on these machines (2.2 CPUs
+      # left for the sandboxes on an m8i.xlarge, from 2.7).
+      # agentCPU: "1"
       # Short, so a drain or a decommission does not wait out the defaults.
       decommission: { drainWindow: 1m, deadline: 10m }

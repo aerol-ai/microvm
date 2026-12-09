@@ -355,6 +355,22 @@ func AsToolboxChannel(rt Runtime) (ToolboxChannel, bool) {
 	return c, ok
 }
 
+// SandboxPortsPusher is a runtime that sets its toolbox's allow list of
+// ports (the list toolboxd's /proxy/<port>/ serves) by sandbox, not by
+// container address: a pod-mode sandbox, whose toolbox API answers only on
+// the worker's pinned link to the pod (ToolboxChannel). It has no
+// ContainerRuntime, so without this the list was never sent.
+type SandboxPortsPusher interface {
+	PushSandboxAllowedPorts(ctx context.Context, containerRef, toolboxToken string, ports []int) error
+}
+
+// AsSandboxPortsPusher returns the surface when rt implements it. Callers
+// fall back to ContainerRuntime.PushAllowedPorts.
+func AsSandboxPortsPusher(rt Runtime) (SandboxPortsPusher, bool) {
+	p, ok := rt.(SandboxPortsPusher)
+	return p, ok
+}
+
 // IdentityStarter is a Runtime whose start must hand the container its
 // sandbox identity again. A Docker or containerd container adopted from the
 // warm pool keeps the pool's parked env for life (Docker can't change a

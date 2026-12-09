@@ -205,6 +205,9 @@ func (h *handlers) serveSandboxPort(w http.ResponseWriter, r *http.Request, id s
 		if readyTimeout <= 0 {
 			readyTimeout = defaultUpstreamReadyTimeout
 		}
+		// A confidential sandbox's agent holds the program, and so its
+		// port, until its first token is in (endpoint.ReadyGrace).
+		readyTimeout += endpoint.ReadyGrace
 		probeErr := h.state.probeOnce(r.Context(), id, port, readyTimeout,
 			func(probeCtx context.Context, budget time.Duration) error {
 				return waitForUpstreamReady(probeCtx, target.Host, budget)

@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -260,6 +262,14 @@ func TestUnknownSourceAndBlocked(t *testing.T) {
 	h.src.mu.Unlock()
 	if resp := query(t, h.addr, "pypi.org", dns.TypeA, false); resp.Rcode != dns.RcodeRefused {
 		t.Fatalf("unknown source rcode = %d, want REFUSED", resp.Rcode)
+	}
+	// The refusal is observed, so the gateway counts it, naming no sandbox
+	// and no name: the caller is no sandbox of this gateway.
+	h.mu.Lock()
+	got := slices.Clone(h.decisions)
+	h.mu.Unlock()
+	if want := []Decision{{Reason: ReasonUnknownSrc}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("decisions = %+v, want %+v", got, want)
 	}
 	src.Blocked = egress.BlockQuota
 	h.src.mu.Lock()
