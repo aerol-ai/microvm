@@ -113,6 +113,24 @@ func (v *cancelledVMM) Shutdown(ctx context.Context, _ time.Duration) error {
 	return ctx.Err()
 }
 
+// The service's policy retry counts a Firecracker "started" with no address
+// as running at the row's address (runningAt) because the driver says its
+// Inspect never reports one. That answer must stay false, and true to what
+// Inspect does: a running VM comes back started, with no address.
+func TestDriverInspectReportsNoAddress(t *testing.T) {
+	d := New(Config{}, nil)
+	if r, ok := sbruntime.Runtime(d).(sbruntime.InspectAddressReporter); !ok || r.InspectReportsAddress() {
+		t.Fatal("the driver must say its Inspect reports no address")
+	}
+	d.mu.Lock()
+	d.clients["sb-run"] = &runningClient{}
+	d.mu.Unlock()
+	st, err := d.Inspect(context.Background(), "sb-run")
+	if err != nil || st == nil || st.Status != models.SandboxStatusStarted || st.ContainerIP != "" {
+		t.Fatalf("Inspect of a running VM: %+v, %v; want started with no address", st, err)
+	}
+}
+
 // assertHeld checks that id's VM is held with everything it uses: its slot
 // still id's, holdDeny still on its address, its run dir, its share (moved
 // off the sandbox on Nitro), and that a create and a start under id are
@@ -132,11 +150,6 @@ func assertHeld(t *testing.T, pf *parkFixture, id string, slot *TapSlot, vm *fak
 	// (nil, nil) or a not-found.
 	if st, err := pf.d.Inspect(context.Background(), id); !errors.Is(err, errVMStuck) || sbruntime.InstanceGone(st, err) {
 		t.Fatalf("Inspect of a held VM: %+v, %v; want errVMStuck, not gone", st, err)
-	}
-	// Its Inspect never reports an address, which the service's policy
-	// retry relies on (runningAt); started is the VM under this ID.
-	if r, ok := sbruntime.Runtime(pf.d).(sbruntime.InspectAddressReporter); !ok || r.InspectReportsAddress() {
-		t.Fatal("the driver must say its Inspect reports no address")
 	}
 	if pf.d.budget != nil {
 		if _, ok := pf.d.budget.holding(nitroStuckOwner(id)); !ok {
