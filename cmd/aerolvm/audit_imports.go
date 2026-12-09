@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -98,4 +99,27 @@ func (c *carriedCopies) seen(ev auditlog.Event) bool {
 	}
 	c.shown[key] = true
 	return false
+}
+
+// handoffsByTarget reads every verified node's handoff notes (one listing
+// each, pkg/auditwitness Handoffs) and files them under the node each move
+// went to. A note from a node this run does not verify is not read, so to
+// check that B kept what A handed it, verify both. bad lists, by source,
+// the keys that held something else.
+func handoffsByTarget(ctx context.Context, reader *auditwitness.Reader, nodes []string, since time.Time) (map[string][]auditlog.ExpectedImport, map[string][]string, error) {
+	expected := map[string][]auditlog.ExpectedImport{}
+	bad := map[string][]string{}
+	for _, src := range nodes {
+		recs, wrong, err := reader.Handoffs(ctx, src, since)
+		if err != nil {
+			return nil, nil, fmt.Errorf("node %s: %w", src, err)
+		}
+		bad[src] = wrong
+		for _, r := range recs {
+			expected[r.Note.Target] = append(expected[r.Note.Target], auditlog.ExpectedImport{
+				Source: src, Head: r.HeadHex, At: r.At, Records: r.Note.Records, Sandbox: r.Note.Sandbox,
+			})
+		}
+	}
+	return expected, bad, nil
 }

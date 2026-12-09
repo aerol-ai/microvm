@@ -115,6 +115,10 @@ type NodeInput struct {
 	// and a stubbed handoff, which took its pinned retention with it,
 	// cannot be judged, so it fails.
 	Retention time.Duration
+	// Expected are the handoffs other nodes' witnesses say went to this node
+	// (pinned heads with a note). One this node took no import of, though it
+	// wrote records of the sandbox afterwards, is a FAIL.
+	Expected []ExpectedImport
 }
 
 // PendingHead is a head newer than the evidence.
@@ -147,6 +151,8 @@ type NodeReport struct {
 	UnreachedBatches int `json:"export_batches_unreached"`
 	// Imports are the records moves carried onto this node, frame by frame.
 	Imports []ImportReport `json:"imports,omitempty"`
+	// MissingImports are the Expected handoffs this node dropped.
+	MissingImports []ExpectedImport `json:"missing_imports,omitempty"`
 
 	problems int
 }
@@ -176,6 +182,9 @@ func walkNode(ctx context.Context, in NodeInput, onRecord func(Event)) (NodeRepo
 		}
 	}
 	if err := v.imports.finish(ctx, v); err != nil {
+		return v.rep, err
+	}
+	if err := v.expected.finish(ctx, v); err != nil {
 		return v.rep, err
 	}
 	v.finish()
@@ -215,6 +224,8 @@ type nodeVerifier struct {
 
 	// imports checks what moves carried onto the node.
 	imports importChecker
+	// expected checks the handoffs other nodes say went to this node.
+	expected *expectedChecker
 }
 
 func newNodeVerifier(in NodeInput) *nodeVerifier {
@@ -225,6 +236,7 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		lastReached: -1,
 		rep:         NodeReport{NodeID: in.NodeID, WindowStart: in.Since.UTC()},
 	}
+	v.expected = newExpectedChecker(in.Expected, in.Since)
 	prev := ""
 	if in.Prior != nil {
 		prev = in.Prior.HeadHex
@@ -332,6 +344,7 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 	v.rep.RecordsChecked++
 	v.match(ev.EventHash)
 	v.imports.add(v, ev, where)
+	v.expected.see(ev)
 	if v.onRecord != nil {
 		v.onRecord(ev)
 	}

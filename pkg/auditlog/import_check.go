@@ -333,3 +333,108 @@ func ImportSummary(r ImportReport) string {
 	}
 	return b.String()
 }
+
+// ExpectedImport is a handoff another node's witness says went to the node
+// being verified: a pinned head with a note (pkg/auditwitness HandoffNote).
+type ExpectedImport struct {
+	// Source is the node whose witness holds the head.
+	Source string `json:"source"`
+	// Head is the handoff record's hash; At is when the witness locked it.
+	Head    string    `json:"handoff_hash"`
+	At      time.Time `json:"pinned_at"`
+	Records int       `json:"records"`
+	// Sandbox is the note's HandoffSandboxKey.
+	Sandbox string `json:"sandbox_key,omitempty"`
+}
+
+// expectedChecker tracks, for the handoffs other nodes say came here, which
+// ones this node imported and whether it wrote anything of their sandbox
+// afterwards: the sign that the move finished.
+type expectedChecker struct {
+	want map[string][]ExpectedImport // by sandbox key
+	// keys caches a record's sandbox key by sandbox and lifetime, so each
+	// pair is hashed once.
+	keys map[[2]string]string
+	// last is the newest record time of each wanted sandbox on this node.
+	last map[string]time.Time
+	// held are the handoff hashes this node's import headers name.
+	held map[string]bool
+}
+
+func newExpectedChecker(in []ExpectedImport, since time.Time) *expectedChecker {
+	c := &expectedChecker{want: map[string][]ExpectedImport{}, keys: map[[2]string]string{}, last: map[string]time.Time{}, held: map[string]bool{}}
+	for _, e := range in {
+		// A handoff before the window is not this audit's to check: the
+		// target's records of it may have expired already.
+		if e.At.Before(since) || e.Head == "" {
+			continue
+		}
+		c.want[e.Sandbox] = append(c.want[e.Sandbox], e)
+	}
+	return c
+}
+
+// see takes one record that linked into the chain.
+func (c *expectedChecker) see(ev Event) {
+	if len(c.want) == 0 || ev.SandboxID == "" || ev.Kind == KindRetentionRedacted {
+		return
+	}
+	if ev.Kind == KindAuditImport {
+		if hdr, err := ParseImportHeader(ev.Ref); err == nil {
+			c.held[hdr.Hash] = true
+		}
+	}
+	pair := [2]string{ev.SandboxID, ev.IncarnationID}
+	key, ok := c.keys[pair]
+	if !ok {
+		key = HandoffSandboxKey(ev.SandboxID, ev.IncarnationID)
+		c.keys[pair] = key
+	}
+	if _, wanted := c.want[key]; wanted && ev.Time.After(c.last[key]) {
+		c.last[key] = ev.Time
+	}
+}
+
+// finish fails a node that wrote records of a sandbox after a move to it
+// finished but holds no import of that move's handoff. A handoff with no
+// such records is a warning: the move may have failed after the source
+// pinned it (the next try pins another), or the export is behind.
+func (c *expectedChecker) finish(ctx context.Context, v *nodeVerifier) error {
+	for key, list := range c.want {
+		// A move tried again pins a new handoff. An earlier try that this
+		// node never took in is not a drop once a later one is here.
+		var newestHeld time.Time
+		for _, e := range list {
+			if c.held[e.Head] && e.At.After(newestHeld) {
+				newestHeld = e.At
+			}
+		}
+		for _, e := range list {
+			if c.held[e.Head] || e.At.Before(newestHeld) {
+				continue
+			}
+			label := fmt.Sprintf("node %s's witness lists a handoff of %d records to this node, pinned %s (head %s)",
+				e.Source, e.Records, e.At.UTC().Format(time.RFC3339), short(e.Head))
+			if last := c.last[key]; last.After(e.At.Add(pendingSkew)) {
+				// The note is trusted only with its head: one the source
+				// never pinned is a write by someone else.
+				if v.in.Pins != nil {
+					_, ok, err := v.in.Pins.Pinned(ctx, e.Source, e.Head, e.At)
+					if err != nil {
+						return fmt.Errorf("look up node %s's witnessed heads: %w", e.Source, err)
+					}
+					if !ok {
+						v.warn("%s, but that head is not among node %s's witnessed heads: the note was not written by its source, so it is not checked", label, e.Source)
+						continue
+					}
+				}
+				v.fail("%s, and this node wrote records of that sandbox after it (until %s), but its evidence holds no import of that handoff: the records were dropped",
+					label, last.UTC().Format(time.RFC3339))
+				v.rep.MissingImports = append(v.rep.MissingImports, e)
+				continue
+			}
+			v.warn("%s that its evidence does not hold, and it wrote nothing of that sandbox after it: the move did not finish, or the evidence is behind", label)
+		}
+	}
+	return nil
+}

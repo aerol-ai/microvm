@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
+	"github.com/aerol-ai/microvm/pkg/auditwitness/s3fake"
 )
 
 // nodeFromEvents lays a chain out in export batches, as newAuditNode does.
@@ -213,5 +215,80 @@ func TestAuditVerifyRetentionFlag(t *testing.T) {
 	done()
 	if in.Retention != 30*24*time.Hour {
 		t.Fatalf("no flag: retention %v, want the default 30d", in.Retention)
+	}
+}
+
+// pinWithNote stores a move's pinned head the way the witness does: the
+// head with its note, and the note under the head's own handoff key.
+func pinWithNote(fake *s3fake.Server, node *auditNode, head string, at time.Time, target string, records int) {
+	fake.SetClock(func() time.Time { return at })
+	body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: node.id, HeadHex: head, Observed: at,
+		Handoff: &auditwitness.HandoffNote{Target: target, Records: records, Sandbox: auditlog.HandoffSandboxKey("sb", "")}})
+	fake.Put("witness", auditwitness.HeadKey("witness/", node.id, at), body)
+	fake.Put("witness", auditwitness.HandoffKey("witness/", node.id, at, head), body)
+	fake.SetClock(nil)
+}
+
+// audit verify reads every verified node's handoff notes first, then fails
+// a target that holds no import of a move to it though it ran the sandbox
+// afterwards; one that holds it passes.
+func TestAuditVerifyFailsATargetThatDroppedAHandoff(t *testing.T) {
+	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
+	since := start.Add(time.Hour)
+	for _, kept := range []bool{true, false} {
+		t.Run(fmt.Sprintf("kept=%v", kept), func(t *testing.T) {
+			fake := auditFake(t)
+			a, b, handoff := movedSandbox(start)
+			pinAt := handoff.Time.Add(time.Second)
+			if !kept {
+				// node-b's own records, then one of the sandbox after the
+				// move, but no import frame.
+				evs := newAuditNode("node-b", start, 40).evs
+				ev := auditlog.Event{Time: pinAt.Add(time.Hour), EventID: "node-b-boot", NodeID: "node-b", SandboxID: "sb", Kind: "guest_attestation", Result: "success"}
+				auditlog.LinkEvent(evs[len(evs)-1].EventHash, &ev)
+				b = nodeFromEvents("node-b", append(evs, ev))
+			}
+			a.publish(fake, 0)
+			b.publish(fake, 0)
+			pinWithNote(fake, a, handoff.EventHash, pinAt, "node-b", 2)
+			h := newHarness(t)
+			code := h.run(verifyArgs(fake, since, "--export", "s3://audit/audit", "--json")...)
+			var rep auditReport
+			h.jsonOut(&rep)
+			var nodeB auditlog.NodeReport
+			for _, n := range rep.Nodes {
+				if n.NodeID == "node-b" {
+					nodeB = n
+				}
+			}
+			if kept {
+				if nodeB.Result == auditlog.ResultFail || len(nodeB.MissingImports) != 0 {
+					t.Fatalf("exit %d, node-b %s %q", code, nodeB.Result, nodeB.Problems)
+				}
+				return
+			}
+			if code != exitError || nodeB.Result != auditlog.ResultFail || len(nodeB.MissingImports) != 1 ||
+				!strings.Contains(strings.Join(nodeB.Problems, "\n"), "the records were dropped") {
+				t.Fatalf("exit %d, node-b %s %q %+v", code, nodeB.Result, nodeB.Problems, nodeB.MissingImports)
+			}
+		})
+	}
+}
+
+// A note that is not its head's is reported on its node, and not trusted.
+func TestAuditVerifyReportsAForeignNote(t *testing.T) {
+	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
+	fake := auditFake(t)
+	a, b, handoff := movedSandbox(start)
+	a.publish(fake, 0)
+	b.publish(fake, 0)
+	at := handoff.Time.Add(time.Second)
+	fake.SetClock(func() time.Time { return at })
+	fake.Put("witness", auditwitness.HandoffKey("witness/", "node-a", at, strings.Repeat("f", 64)), []byte(`{"node_id":"node-a","head_hex":"`+handoff.EventHash+`"}`))
+	fake.SetClock(nil)
+	h := newHarness(t)
+	h.run(verifyArgs(fake, start.Add(time.Hour), "--export", "s3://audit/audit")...)
+	if !strings.Contains(h.stdout.String(), "is not the handoff note of its head") {
+		t.Fatalf("report:\n%s", h.stdout.String())
 	}
 }

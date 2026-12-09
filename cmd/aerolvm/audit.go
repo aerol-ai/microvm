@@ -289,10 +289,19 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 		}
 	}
 	pins := newWitnessPins(reader)
+	// Every move's note first: a target is walked once, and the notes that
+	// name it may sit with any source.
+	expected, badNotes, err := handoffsByTarget(ctx, reader, nodes, opts.since)
+	if err != nil {
+		return report, err
+	}
 	for _, id := range nodes {
-		rep, err := verifyAuditNode(ctx, reader, pins, export, opts, id, now)
+		rep, err := verifyAuditNode(ctx, reader, pins, export, opts, id, now, expected[id])
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
+		}
+		for _, key := range badNotes[id] {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s is not the handoff note of its head; this node never writes one, so another writer did, and it is not trusted", key))
 		}
 		report.Nodes = append(report.Nodes, rep)
 		report.Result = worse(report.Result, rep.Result)
@@ -302,12 +311,13 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 
 type exportFactory func() (auditlog.ExportSource, func(), error)
 
-func verifyAuditNode(ctx context.Context, reader *auditwitness.Reader, pins *witnessPins, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeReport, error) {
+func verifyAuditNode(ctx context.Context, reader *auditwitness.Reader, pins *witnessPins, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time, expected []auditlog.ExpectedImport) (auditlog.NodeReport, error) {
 	in, done, err := auditNodeInput(ctx, reader, pins, export, opts, nodeID, now)
 	if err != nil {
 		return auditlog.NodeReport{}, err
 	}
 	defer done()
+	in.Expected = expected
 	return auditlog.VerifyNode(ctx, in)
 }
 

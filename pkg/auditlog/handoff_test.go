@@ -725,3 +725,82 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 		})
 	}
 }
+
+// A source's witness lists each move's handoff with its target. A target
+// that holds no import of one, though it wrote records of the sandbox after
+// the move, dropped them: a FAIL. Every other case is at most a warning.
+func TestVerifyExpectedImports(t *testing.T) {
+	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 2, t0, "a")
+	pinnedAt := handoff.Time.Add(time.Second)
+	key := HandoffSandboxKey("sb", "inc")
+	expect := ExpectedImport{Source: "node-a", Head: handoff.EventHash, At: pinnedAt, Records: 2, Sandbox: key}
+	pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: pinnedAt}}}
+	own := chainFrom(GenesisPrevHash, 1, t0, time.Minute, "b")
+	// later is a record node-b wrote of the sandbox after the move.
+	later := func(prev string, at time.Time) Event {
+		ev := Event{Time: at, EventID: "b-boot", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b", Kind: "guest_attestation", Result: "success"}
+		LinkEvent(prev, &ev)
+		return ev
+	}
+	withFrame := append(append([]Event(nil), own...), relink(own[0].EventHash, frameFor("node-b", "node-a", handoff, carried))...)
+	withFrame = append(withFrame, later(withFrame[len(withFrame)-1].EventHash, pinnedAt.Add(time.Hour)))
+	dropped := append(append([]Event(nil), own...), later(own[0].EventHash, pinnedAt.Add(time.Hour)))
+	notFinished := append([]Event(nil), own...)
+	verifyWith := func(chain []Event, pins PinLookup, expected ...ExpectedImport) NodeReport {
+		t.Helper()
+		rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
+			MaxLag: time.Hour, Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Expected: expected})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	warned := func(rep NodeReport, want string) bool {
+		return strings.Contains(strings.Join(rep.Warnings, "\n"), want)
+	}
+
+	if rep := verifyWith(withFrame, pins, expect); rep.Result != ResultPass || len(rep.MissingImports) != 0 {
+		t.Fatalf("held: %s %q", rep.Result, rep.Problems)
+	}
+	rep := verifyWith(dropped, pins, expect)
+	wantResult(t, rep, ResultFail, "the records were dropped")
+	if len(rep.MissingImports) != 1 || rep.MissingImports[0].Head != handoff.EventHash {
+		t.Fatalf("missing imports = %+v", rep.MissingImports)
+	}
+	if rep := verifyWith(dropped, nil, expect); rep.Result != ResultFail {
+		t.Fatalf("no witness to confirm the note: %s", rep.Result)
+	}
+	if rep := verifyWith(dropped, &fakePins{}, expect); rep.Result != ResultPass || !warned(rep, "not written by its source") {
+		t.Fatalf("a note whose head was never pinned: %s %q", rep.Result, rep.Warnings)
+	}
+	if rep := verifyWith(notFinished, pins, expect); rep.Result != ResultPass || !warned(rep, "the move did not finish") {
+		t.Fatalf("a move that did not finish: %s %q", rep.Result, rep.Warnings)
+	}
+	// A move tried again: the first try never reached node-b, the second did.
+	firstTry := expect
+	firstTry.Head, firstTry.At = strings.Repeat("9", 64), pinnedAt.Add(-time.Minute)
+	bothPinned := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: pinnedAt, firstTry.Head: firstTry.At}}}
+	if rep := verifyWith(withFrame, bothPinned, firstTry, expect); rep.Result != ResultPass {
+		t.Fatalf("a retried move: %s %q", rep.Result, rep.Problems)
+	}
+	// Before the window: not this audit's to check.
+	early := expect
+	early.At = t0.Add(-48 * time.Hour)
+	if rep := verifyWith(dropped, pins, early); rep.Result != ResultPass || len(rep.Warnings) > 1 {
+		t.Fatalf("a handoff before the window: %s %q", rep.Result, rep.Warnings)
+	}
+	// Another sandbox's records do not count as this one running here.
+	other := expect
+	other.Sandbox = HandoffSandboxKey("sb-other", "inc")
+	if rep := verifyWith(dropped, pins, other); rep.Result != ResultPass {
+		t.Fatalf("another sandbox: %s %q", rep.Result, rep.Problems)
+	}
+	_, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
+		Local: bytes.NewReader(ndjson(dropped)), NoWitness: true, Pins: &fakePins{err: errors.New("s3 down")}, Expected: []ExpectedImport{expect}})
+	if err == nil {
+		t.Fatal("a witness that cannot be read passed")
+	}
+	if HandoffSandboxKey("sb", "inc") == HandoffSandboxKey("sb", "inc-2") || !strings.HasPrefix(key, "sha256:") {
+		t.Fatal("the sandbox key does not tell lifetimes apart")
+	}
+}
