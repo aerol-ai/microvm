@@ -105,12 +105,14 @@ func ApplyErrorRetryAfterSeconds(err error) int {
 
 // afterSentinel is the leader's refusal text after the sentinel's own words,
 // so the error rebuilt on this side of a hop names the sentinel once: the
-// API sends a team quota or placement refusal whole, and the leader's text
-// already names it. The leader decides both before it proposes the entry
-// (admitHold), so its text is the check's own, never wrapped by the FSM
-// apply: "team_quota_exceeded: team ...", or "worker w1:
-// placement_unsatisfiable: ..." for a placement rule, whose "worker w1: "
-// the cut drops. A text without the sentinel comes back whole.
+// API sends the refusal to the caller, and the leader's text already names
+// it. The leader decides quota, placement, capacity and backpressure before
+// it proposes the entry (admitHold), so its text is the check's own, never
+// wrapped by the FSM apply: "team_quota_exceeded: team ...", "cluster:
+// target capacity exceeded after pending reservations: the chosen worker
+// cannot fit sandbox ...". Before, the capacity, no-target and backpressure
+// branches below kept the whole text, and the caller read the sentinel
+// twice. A text without the sentinel comes back whole.
 func afterSentinel(message string, sentinel error) string {
 	if _, after, ok := strings.Cut(message, sentinel.Error()+": "); ok {
 		return after
@@ -128,7 +130,7 @@ func forwardApplyStatus(status int, message string) error {
 		if strings.Contains(message, ErrTeamQuotaExceeded.Error()) {
 			return fmt.Errorf("%w: %s", ErrTeamQuotaExceeded, afterSentinel(message, ErrTeamQuotaExceeded))
 		}
-		return fmt.Errorf("%w: %s", ErrCreateBackpressure, message)
+		return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
 	case http.StatusConflict:
 		// Restore whichever conflict sentinel the leader answered 409 with.
 		// The messages are disjoint prefixes (each is the sentinel's own
@@ -170,11 +172,11 @@ func forwardApplyStatus(status int, message string) error {
 	case http.StatusServiceUnavailable:
 		switch {
 		case strings.Contains(message, ErrCapacityExceeded.Error()):
-			return fmt.Errorf("%w: %s", ErrCapacityExceeded, message)
+			return fmt.Errorf("%w: %s", ErrCapacityExceeded, afterSentinel(message, ErrCapacityExceeded))
 		case strings.Contains(message, ErrNoPlacementTarget.Error()):
-			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, message)
+			return fmt.Errorf("%w: %s", ErrNoPlacementTarget, afterSentinel(message, ErrNoPlacementTarget))
 		case strings.Contains(message, ErrCreateBackpressure.Error()):
-			return fmt.Errorf("%w: %s", ErrCreateBackpressure, message)
+			return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
 		}
 		return ErrNotLeader
 	}
