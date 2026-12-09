@@ -138,7 +138,7 @@ func (c *Cluster) AuthoritativeNodeStorageRetirements(ctx context.Context) ([]No
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := c.ClientForPeer(leader).Do(req)
+	resp, err := doPeer(c.ClientForPeer(leader), req)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: authoritative retirement read: %w", err)
 	}

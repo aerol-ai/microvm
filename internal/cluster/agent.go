@@ -357,7 +357,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 			Timeout:   commitTimeout + 2*time.Second,
 			Transport: newInternalTransport(clusterTLS.clientConfig()),
 		}
-		a.mtlsProxies = newProxyCache()
+		a.mtlsProxies = newProxyCache(logger)
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, a.ApplyEncoded, logger)
 		if err != nil {
 			return nil, fmt.Errorf("cluster.NewAgent: internal server: %w", err)
@@ -1909,17 +1909,18 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	if a.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+a.patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
-		// A TLS failure is ErrClusterTLS here too, so a create entering on
-		// a worker or an ingress node gets the API's fixed 500, as on a
-		// server, instead of the raw error with the server's address and
-		// the certificate's details. Any other transport error is
-		// returned as it was: the control-plane loop reads it (a dial that
-		// never left this node tries the next server).
-		if isPeerTLSFailure(err) {
+		// doPeer named the failure without the server's URL: ErrClusterTLS
+		// (logged here with the endpoint, so a create entering on a worker
+		// or an ingress node gets the API's fixed 500, as on a server),
+		// ErrPeerUnavailable (never reached the server: a retryable 503) or
+		// ErrPeerReplyLost (the server may have run it: a 502 or a 504).
+		// The transport error stays inside it, so the control-plane loops
+		// read it as before: a dial that never left this node tries the
+		// next server, and any other failure ends the loop.
+		if errors.Is(err, ErrClusterTLS) {
 			a.logControlPlaneTLSFailure(endpoint, err)
-			return peerTLSError("control-plane call", err)
 		}
 		return err
 	}

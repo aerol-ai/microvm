@@ -572,6 +572,27 @@ func Classify(err error) Classification {
 	case cluster.ForwardedStatus(err) != 0:
 		return Classification{Status: cluster.ForwardedStatus(err), Message: truncate(err.Error())}
 
+	// A call to another cluster node failed in transport. These used to
+	// fall to the 400 below, which tells an SDK to give up and sent the
+	// error, with the peer's internal address, to the caller. Now fixed
+	// words, and a status by whether the peer may have run the call (the
+	// SDKs send any call again after a 503, but only a call safe to repeat
+	// after a 502 or a 504):
+	//   - it never reached the peer (no connection was up: the dial or
+	//     the handshake failed): 503 with Retry-After, since that node may
+	//     be back in a moment;
+	//   - it may have run there and its answer was lost: 502, or 504 when
+	//     it ran out of time. Never a 503, or an SDK would make a create
+	//     with no name twice.
+	// Last on purpose: a sentinel above that wraps such an error keeps its
+	// own answer, so only what was the catch-all changes.
+	case errors.Is(err, cluster.ErrPeerUnavailable):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds, Message: "a call between cluster nodes did not reach the other node; retry shortly", LogLevel: slog.LevelWarn, Log: true}
+	case cluster.PeerCallTimedOut(err):
+		return Classification{Status: http.StatusGatewayTimeout, Message: "a call between cluster nodes timed out; it may have run", LogLevel: slog.LevelWarn, Log: true}
+	case errors.Is(err, cluster.ErrPeerReplyLost):
+		return Classification{Status: http.StatusBadGateway, Message: "a call between cluster nodes failed; it may have run", LogLevel: slog.LevelWarn, Log: true}
+
 	// Everything else: 400, cut to 200 bytes (truncate), the whole error in
 	// the log.
 	default:

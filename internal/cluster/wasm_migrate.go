@@ -65,7 +65,7 @@ func wasmMigrateHTTP(ctx context.Context, c Client, nodeID, internalURL, method,
 	if pat := wasmMigratePAT(c); pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return err
 	}

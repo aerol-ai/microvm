@@ -963,7 +963,7 @@ func fetchCapacitySnapshot(ctx context.Context, client *http.Client, endpoint, p
 	if patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return snap, err
 	}

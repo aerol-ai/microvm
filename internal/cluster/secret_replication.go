@@ -519,7 +519,7 @@ func headSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return false, err
 	}
@@ -571,7 +571,7 @@ func postSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, sel
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return err
 	}
@@ -592,7 +592,7 @@ func deleteSecretBlob(ctx context.Context, client *http.Client, endpoint, pat, s
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return err
 	}

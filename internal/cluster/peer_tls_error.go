@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -76,21 +75,16 @@ func withoutURL(err error) error {
 	return err
 }
 
-// peerTLSError is ErrClusterTLS for a call (what) that failed in TLS: the
-// TLS reason is kept, also for errors.As, and the URL is dropped.
-func peerTLSError(what string, err error) error {
-	return fmt.Errorf("%w: %s: %w", ErrClusterTLS, what, withoutURL(err))
-}
-
 // peerTLSLogEverySeconds spaces out a node's log lines for TLS failures to
 // its peers: every call fails the same way until an operator fixes the
 // certificates, and one line per call would bury the rest of the log.
 const peerTLSLogEverySeconds = 15
 
-// logPeerTLSFailure logs a call that failed in TLS, at most once per
+// logPeerFailure logs a call to a peer that failed (in TLS, or a forward
+// that failed in transport), at most once per
 // peerTLSLogEverySeconds per last. The endpoint is logged here, never put
 // in the caller's error text: it is an internal address.
-func logPeerTLSFailure(logger *slog.Logger, last *atomic.Int64, msg, endpoint string, err error) {
+func logPeerFailure(logger *slog.Logger, last *atomic.Int64, msg, endpoint string, err error) {
 	if logger == nil || last == nil {
 		return
 	}
@@ -110,7 +104,7 @@ func (c *Cluster) logLeaderTLSFailure(endpoint string, err error) {
 	if c == nil {
 		return
 	}
-	logPeerTLSFailure(c.logger, &c.lastLeaderTLSLogUnix, "cluster: TLS to the leader failed; check the cluster CA and node certificates", endpoint, err)
+	logPeerFailure(c.logger, &c.lastLeaderTLSLogUnix, "cluster: TLS to the leader failed; check the cluster CA and node certificates", endpoint, err)
 }
 
 // logControlPlaneTLSFailure logs an agent's control-plane call that failed
@@ -119,5 +113,5 @@ func (a *Agent) logControlPlaneTLSFailure(endpoint string, err error) {
 	if a == nil {
 		return
 	}
-	logPeerTLSFailure(a.logger, &a.lastControlPlaneTLSLogUnix, "cluster agent: TLS to a server failed; check the cluster CA and node certificates", endpoint, err)
+	logPeerFailure(a.logger, &a.lastControlPlaneTLSLogUnix, "cluster agent: TLS to a server failed; check the cluster CA and node certificates", endpoint, err)
 }

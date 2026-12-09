@@ -333,7 +333,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter) (*
 			Timeout:   commitTimeout + 2*time.Second,
 			Transport: newInternalTransport(clusterTLS.clientConfig()),
 		}
-		c.mtlsProxies = newProxyCache()
+		c.mtlsProxies = newProxyCache(logger)
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, c.ApplyEncoded, logger)
 		if err != nil {
 			_ = rn.Close()
@@ -1466,7 +1466,7 @@ func (c *Cluster) doLeaderLifecycle(ctx context.Context, client *http.Client, en
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return fmt.Errorf("cluster: lifecycle request: %w", err)
 	}
@@ -2035,16 +2035,16 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		// A TLS failure (the leader's certificate does not verify, or it
 		// refused this node's) is not a leader change: every retry fails
 		// the same way until an operator fixes the certificates. It is
-		// ErrClusterTLS, answered at once, and logged here with the
-		// endpoint; the error carries the TLS reason, not the address.
-		if isPeerTLSFailure(err) {
+		// ErrClusterTLS (doPeer), answered at once, and logged here with
+		// the endpoint; the error carries the TLS reason, not the address.
+		if errors.Is(err, ErrClusterTLS) {
 			c.logLeaderTLSFailure(endpoint, err)
-			return peerTLSError("leader-forward apply", err)
+			return fmt.Errorf("cluster: leader-forward apply: %w", err)
 		}
 		// The node this one took for the leader did not answer: it stopped,
 		// or lost the leadership along with its listener. That is a leader
@@ -2056,9 +2056,11 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 			return fmt.Errorf("%w: leader-forward apply: %v", ErrNotLeader, err)
 		}
 		// The caller's deadline ended during the forward (a slow leader):
-		// its context error, without the URL, which names the leader's
-		// internal address and reached the create's answer.
-		return fmt.Errorf("cluster: leader-forward apply: %w", withoutURL(err))
+		// doPeer's error around the context error, without the URL, which
+		// names the leader's internal address. Before a connection it is
+		// ErrPeerUnavailable (a 503: nothing was sent); after one it is
+		// ErrPeerReplyLost (a 504: the leader may have applied it).
+		return fmt.Errorf("cluster: leader-forward apply: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
@@ -2330,7 +2332,7 @@ func (c *Cluster) AuthoritativePlacementsByIDs(ctx context.Context, ids []string
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := c.ClientForPeer(leader).Do(req)
+	resp, err := doPeer(c.ClientForPeer(leader), req)
 	if err != nil {
 		return nil, fmt.Errorf("cluster: authoritative placement read: %w", err)
 	}

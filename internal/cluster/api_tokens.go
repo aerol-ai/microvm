@@ -294,7 +294,7 @@ func (c *Cluster) forwardToLeaderJSON(ctx context.Context, what, path string, in
 	if c.patToken != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := c.ClientForPeer(leader).Do(httpReq)
+	resp, err := doPeer(c.ClientForPeer(leader), httpReq)
 	if err != nil {
 		return fmt.Errorf("cluster: %s: %w", what, err)
 	}

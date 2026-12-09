@@ -181,7 +181,7 @@ func fetchSandboxAuditFromPeer(ctx context.Context, client *http.Client, pat, se
 	if pat != "" {
 		req.Header.Set("Authorization", "Bearer "+pat)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return AuditPeerPage{}, err
 	}

@@ -157,15 +157,20 @@ func TestLogLeaderTLSFailureSpacing(t *testing.T) {
 // logger, do not panic; failures that land at once (every create fails
 // the same way while the certificates are wrong) log one line, whichever
 // of them wins the compare-and-swap.
-func TestLogPeerTLSFailureNilAndConcurrent(t *testing.T) {
+func TestLogPeerFailureNilAndConcurrent(t *testing.T) {
 	var last atomic.Int64
-	logPeerTLSFailure(nil, &last, "msg", "https://x", errors.New("boom"))
+	logPeerFailure(nil, &last, "msg", "https://x", errors.New("boom"))
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	logPeerTLSFailure(logger, nil, "msg", "https://x", errors.New("boom"))
+	logPeerFailure(logger, nil, "msg", "https://x", errors.New("boom"))
 	var nilAgent *Agent
 	nilAgent.logControlPlaneTLSFailure("https://x", errors.New("boom"))
 	(&Agent{}).logControlPlaneTLSFailure("https://x", errors.New("boom"))
+	// The server forward builds its proxy with no cache (it logs for
+	// itself), so a nil cache must not log or panic.
+	var nilCache *proxyCache
+	nilCache.logForwardFailure("https://x", errors.New("boom"))
+	newProxyCache(nil).logForwardFailure("https://x", errors.New("boom"))
 	if logs.Len() != 0 || last.Load() != 0 {
 		t.Fatalf("logged %q (last %d) with no logger or no clock", logs.String(), last.Load())
 	}

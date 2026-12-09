@@ -245,7 +245,7 @@ func (c *Cluster) requestReadIndex(ctx context.Context, client *http.Client, end
 	if c.patToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.patToken)
 	}
-	resp, err := client.Do(req)
+	resp, err := doPeer(client, req)
 	if err != nil {
 		return 0, fmt.Errorf("cluster: read index from leader %s: %w", leader, err)
 	}
