@@ -1099,12 +1099,18 @@ func TestCollectCarriedAuditRefusesATamperedLog(t *testing.T) {
 			t.Cleanup(func() { _ = st.Close() })
 			svc := &Service{store: st}
 			sink := withAuditLog(t, svc, index, nil)
+			svc.AttachCluster(cluster.NewNoop("node-a", "", ""))
 			emitAudit(t, svc, auditRec("att-1", "sb-1", "inc-1", KindGuestAttestation), auditRec("att-2", "sb-1", "inc-1", KindGuestAttestation))
 			if index {
 				waitAuditIndexCaughtUp(t, svc, sink)
 			}
 			if got, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err != nil || len(got) != 2 {
 				t.Fatalf("collect = %v, %v", ids(got), err)
+			}
+			// A lifetime the records do not have: nothing, though the index
+			// hands over the other lifetime'"'"'s lists.
+			if got, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", ""); err != nil || len(got) != 0 {
+				t.Fatalf("another lifetime = %v, %v", ids(got), err)
 			}
 			cancelled, cancel := context.WithCancel(ctx)
 			cancel()
@@ -1115,22 +1121,37 @@ func TestCollectCarriedAuditRefusesATamperedLog(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Same length, so the index's offsets still point at the line.
-			tampered := bytes.Replace(raw, []byte(`"reason":"ok"`), []byte(`"reason":"no"`), 1)
+			// The last record, same length: the file'"'"'s first line, which names
+			// its generation, and the index'"'"'s offsets stay as they were.
+			at := bytes.LastIndex(raw, []byte(`"reason":"ok"`))
+			tampered := append(append(append([]byte(nil), raw[:at]...), []byte(`"reason":"no"`)...), raw[at+len(`"reason":"ok"`):]...)
 			if err := os.WriteFile(sink.path, tampered, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err == nil || !strings.Contains(err.Error(), "integrity") {
 				t.Fatalf("a tampered record = %v", err)
 			}
+			// The move'"'"'s export stops on it too, rather than carry it.
+			if _, err := svc.handOffAudit(ctx, &models.Sandbox{ID: "sb-1"}, "inc-1", "node-b"); err == nil {
+				t.Fatal("a handoff over a tampered record passed")
+			}
 			if !index {
-				broken := bytes.Replace(raw, []byte(`{"time"`), []byte(`{"tim"`), 1)
-				broken = append(broken, []byte("{\"sandbox_id\":\"sb-1\" not json\n")...)
-				if err := os.WriteFile(sink.path, broken, 0o600); err != nil {
+				garbage := []byte("{\"sandbox_id\":\"sb-1\",\"kind\":\"audit_import\" not json\n")
+				if err := os.WriteFile(sink.path, append(garbage, raw...), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				if _, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err == nil {
 					t.Fatal("a line that is not JSON passed")
+				}
+				if _, err := svc.AuditCarriedFrom(ctx, "sb-1", "inc-1"); err == nil {
+					t.Fatal("the carried answer read past a line that is not JSON")
+				}
+				long := append([]byte(`{"sandbox_id":"sb-1","ref":"`), bytes.Repeat([]byte("x"), auditlog.MaxLineBytes)...)
+				if err := os.WriteFile(sink.path, append(append(append([]byte(nil), raw...), long...), []byte("\"}\n")...), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err := svc.collectCarriedAudit(ctx, "sb-1", "inc-1"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+					t.Fatalf("a line past the bound = %v", err)
 				}
 			}
 		})
