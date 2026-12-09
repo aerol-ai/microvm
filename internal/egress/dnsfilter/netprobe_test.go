@@ -76,6 +76,24 @@ func TestNetprobeReadsTheFiltersRefusal(t *testing.T) {
 				t.Fatal("a refused name reached the upstream")
 			}
 		})
+		// The rate limit's REFUSED (with its own EDE) is the filter's, but
+		// not a refusal of the name by policy: only that counts.
+		t.Run("the rate limit is not the policy's refusal, "+proto, func(t *testing.T) {
+			h := startFilter(t, allowlist(t, "pypi.org"), Config{QPS: 1, Burst: 1})
+			for i := 0; ; i++ {
+				got := exchange(t, h, tcp)
+				if bytes.Equal(got, netprobe.GatewayDNSRefusal(id, name)) {
+					if i > 5 {
+						t.Fatal("the rate limit never answered")
+					}
+					continue
+				}
+				if step, said := netprobe.DNSStep(got, id, name); step != netprobe.StepUnclear || got[3]&0x0f != 5 {
+					t.Fatalf("%s: %s (rcode %d)", step, said, got[3]&0x0f)
+				}
+				return
+			}
+		})
 		// Deny-list mode forwards the name: the reply is the gateway's
 		// upstream's, which proves nothing either way.
 		t.Run("deny-list mode forwards, "+proto, func(t *testing.T) {

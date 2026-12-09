@@ -83,6 +83,22 @@ func TestNetprobeReadsTheProxysRefusals(t *testing.T) {
 			t.Fatalf("%s: %s (the proxy wrote %x)", step, said, got)
 		}
 	})
+	// Deny-list mode lets a hello with no name through, and the proxy dials
+	// the original address itself. A dial that fails is not a refusal: it
+	// may be the target's own reset.
+	t.Run("tls: a dial that failed proves nothing", func(t *testing.T) {
+		r := newRig(t, 443, egress.Spec{ID: "sb", DenyOut: []string{"203.0.113.0/24"}}, Config{HelloTimeout: 500 * time.Millisecond})
+		got, eof := exchange(t, r.addr, netprobe.StepTLSHello(random))
+		if !bytes.Equal(got, netprobe.GatewayTLSFailure) {
+			t.Fatalf("the proxy wrote %x, the probe expects its failure alert %x", got, netprobe.GatewayTLSFailure)
+		}
+		if step, said := netprobe.TLSStep(got, eof); step != netprobe.StepUnclear {
+			t.Fatalf("%s: %s", step, said)
+		}
+		if d := r.last(); d.Reason != ReasonDialFailed {
+			t.Fatalf("decision %+v, want a failed dial", d)
+		}
+	})
 	t.Run("tls: an answer the proxy carries is the target's", func(t *testing.T) {
 		r := newRig(t, 443, egress.Spec{ID: "sb", DenyOut: []string{"203.0.113.0/24"}}, Config{HelloTimeout: 500 * time.Millisecond})
 		r.dialer.backend["93.184.216.34"] = tlsBackend(t)
@@ -95,6 +111,43 @@ func TestNetprobeReadsTheProxysRefusals(t *testing.T) {
 	// Each body the probe knows, as this proxy writes it.
 	if !bytes.Equal(tlsAccessDenied, netprobe.GatewayTLSAlert) {
 		t.Errorf("the proxy's TLS refusal is %x, the probe expects %x", tlsAccessDenied, netprobe.GatewayTLSAlert)
+	}
+	if !bytes.Equal(tlsInternalError, netprobe.GatewayTLSFailure) {
+		t.Errorf("the proxy's TLS failure is %x, the probe expects %x", tlsInternalError, netprobe.GatewayTLSFailure)
+	}
+	// Only a refusal by policy writes the bytes the probe counts as
+	// blocked. A connection the policy let through and the proxy could not
+	// carry writes the failure alert, which the probe reads as unclear.
+	for _, reason := range []string{ReasonNoSNI, ReasonSNINotAllowed, ReasonHostNotAllowed, ReasonBlockedIP, ReasonBlocked,
+		ReasonBinaryNotAllowed, ReasonBinaryUnknown, ReasonRuleDenied, ReasonPathNotCanonical, ReasonUnknownSource, ReasonBadRequest} {
+		if !bytes.Equal(tlsAlertFor(reason), tlsAccessDenied) {
+			t.Errorf("a refusal by policy (%s) writes %x, want access_denied", reason, tlsAlertFor(reason))
+		}
+	}
+	for _, reason := range []string{ReasonDialFailed, ReasonUpstreamProxy, ReasonConnCap, ReasonInspectUnavailable} {
+		if got := tlsAlertFor(reason); !bytes.Equal(got, tlsInternalError) {
+			t.Errorf("a connection the proxy could not carry (%s) writes %x, want internal_error", reason, got)
+		}
+		if step, _ := netprobe.TLSStep(tlsAlertFor(reason), true); step == netprobe.StepGatewayRefused {
+			t.Errorf("the probe reads a failure (%s) as a refusal", reason)
+		}
+	}
+	// HTTP's answers for a connection the policy let through and the proxy
+	// could not carry are its own, but never a refusal the probe counts.
+	for _, a := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusBadGateway, fmt.Sprintf("aerolvm egress policy: %s: %s", host, ReasonDialFailed)},
+		{http.StatusBadGateway, fmt.Sprintf("aerolvm egress policy: %s: %s", host, ReasonUpstreamProxy)},
+		{http.StatusTooManyRequests, "aerolvm egress policy: connection cap reached for this sandbox"},
+	} {
+		a1, b1 := net.Pipe()
+		go func() { writeHTTPError(a1, a.status, a.body); _ = a1.Close() }()
+		got, _ := io.ReadAll(b1)
+		if step, said := netprobe.HTTPStep(got, true, host); step != netprobe.StepUnclear {
+			t.Errorf("%d %q: %s: %s", a.status, a.body, step, said)
+		}
 	}
 	want := []string{
 		egresspolicy.DenyMessage(host, ""),

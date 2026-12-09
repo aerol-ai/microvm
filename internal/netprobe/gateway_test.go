@@ -137,6 +137,9 @@ func TestTLSStep(t *testing.T) {
 	}{
 		{"the gateway's alert, then the end", alert, true, StepGatewayRefused, "alert access_denied, then the end"},
 		{"the alert, no end", alert, false, StepUnclear, "no end of the connection"},
+		{"the gateway's failure alert, then the end", GatewayTLSFailure, true, StepUnclear, "could not carry it (alert internal_error, then the end)"},
+		{"the failure alert, no end", GatewayTLSFailure, false, StepUnclear, "no end of the connection"},
+		{"the failure alert, then more", append(bytes.Clone(GatewayTLSFailure), 0x16), true, StepAnswered, "an alert (80)"},
 		{"the alert, then more", append(bytes.Clone(alert), 0x16, 0x03, 0x03), true, StepAnswered, "an alert (49)"},
 		{"another alert", []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28}, true, StepAnswered, "an alert (40)"},
 		{"a server hello", []byte{0x16, 0x03, 0x03, 0x00, 0x40, 0x02}, false, StepAnswered, "a handshake"},

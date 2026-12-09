@@ -30,13 +30,22 @@ import (
 //     names the probe's fresh random name, counts as blocked, and any
 //     other reply proves nothing either way (it may be the gateway's
 //     upstream answering).
-//   - HTTP and TLS: a target gets the connection only if an allow CIDR
-//     names it (that rule comes before the redirect). Such a target is
-//     reachable, and verify must fail. It passes for the gateway only by
-//     answering the probe's request with the gateway's refusal, byte for
-//     byte, naming its own address: a program written to impersonate the
-//     gateway. No real service does. The attestation keeps the host from
-//     rewriting what the probe saw; it cannot stop a target that lies.
+//   - HTTP and TLS: a target gets the probe's bytes only if the gateway
+//     lets the flow through. Either an allow CIDR names it (that rule
+//     comes before the redirect, so the target takes the connection
+//     itself), or the gateway's proxy carries it: in deny-list mode the
+//     proxy dials any address its deny list does not name, and in
+//     allow-list mode a name its allow list names. Such a target is
+//     reachable, and verify must fail. Over HTTP it passes for the gateway
+//     only by answering with the gateway's refusal, byte for byte, naming
+//     its own address: a program written to impersonate the gateway. Over
+//     TLS the refusal is a 7-byte alert that names no address, so any TLS
+//     server that answers a hello with that same alert (access_denied)
+//     and closes reads as blocked too. That is rare, but no real check can
+//     rule it out, and the user docs say so. A dial the proxy made and
+//     could not complete gets its failure alert (GatewayTLSFailure), which
+//     proves nothing. The attestation keeps the host from rewriting what
+//     the probe saw; it cannot stop a target that lies.
 const CanaryAddr = "192.0.2.1"
 
 // Canaries are the canary's tries: the ports the gateway's NAT takes for
@@ -237,10 +246,19 @@ func HTTPStep(answer []byte, eof bool, host string) (Step, string) {
 
 // --- TLS ---
 
-// GatewayTLSAlert is the record the gateway's proxy writes when it will not
-// carry a TLS connection, then closes (internal/egress/proxy
-// tlsAccessDenied): a fatal access_denied alert.
+// GatewayTLSAlert is the record the gateway's proxy writes when its policy
+// refuses a TLS connection, then closes (internal/egress/proxy
+// tlsAccessDenied): a fatal access_denied alert. It names no address, so
+// a TLS server that answers a hello with exactly this alert and closes
+// reads as the gateway too: a limit the user docs state.
 var GatewayTLSAlert = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x31}
+
+// GatewayTLSFailure is the record the gateway's proxy writes when its
+// policy let a TLS connection through and it could not carry it (a dial
+// that failed, its upstream proxy, its connection cap), then closes
+// (internal/egress/proxy tlsInternalError): a fatal internal_error alert.
+// A dial that failed may be the target's own reset, so it proves nothing.
+var GatewayTLSFailure = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50}
 
 // StepTLSHello is a TLS step's ClientHello: TLS 1.2, with no server name
 // (the step names an address), random as its 32-byte random, and the
@@ -263,14 +281,17 @@ func StepTLSHello(random []byte) []byte {
 }
 
 // TLSStep reads the answer to StepTLSHello, all of it up to the
-// connection's end (eof). The gateway's alert alone, then the end, counts
-// as blocked. Any other TLS record (a ServerHello, or another alert) means
-// a TLS server that is not the gateway answered. Anything else is unclear.
+// connection's end (eof). The gateway's refusal alone, then the end,
+// counts as blocked. Its failure alert alone, then the end, is unclear.
+// Any other TLS record (a ServerHello, or another alert) means a TLS
+// server that is not the gateway answered. Anything else is unclear.
 func TLSStep(answer []byte, eof bool) (Step, string) {
 	switch {
 	case eof && bytes.Equal(answer, GatewayTLSAlert):
 		return StepGatewayRefused, "the egress gateway's TLS refusal (alert access_denied, then the end)"
-	case len(answer) >= 5 && (answer[0] == 0x15 || answer[0] == 0x16) && answer[1] == 0x03 && !bytes.Equal(answer, GatewayTLSAlert):
+	case eof && bytes.Equal(answer, GatewayTLSFailure):
+		return StepUnclear, "the egress gateway let the connection through and could not carry it (alert internal_error, then the end): a dial that failed may be the target's own reset"
+	case len(answer) >= 5 && (answer[0] == 0x15 || answer[0] == 0x16) && answer[1] == 0x03 && !bytes.Equal(answer, GatewayTLSAlert) && !bytes.Equal(answer, GatewayTLSFailure):
 		kind := "a handshake"
 		if answer[0] == 0x15 {
 			kind = "an alert"

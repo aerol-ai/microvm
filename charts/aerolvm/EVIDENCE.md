@@ -787,7 +787,12 @@ Where that answers, it takes one more step at each target on the port (a
 DNS query, an HTTP request, a TLS ClientHello): the gateway's own
 refusal, byte for byte as the gateway writes it, counts as closed; an
 HTTP or TLS answer the gateway never gives itself fails the rule;
-anything else is "not proven". A refusal at once, a guest that gives no document,
+anything else is "not proven", a connection the gateway let through and
+could not complete included (its proxy then sends an internal_error
+alert, not access_denied). The gateway's TLS refusal is a 7-byte
+access_denied alert that names no address, so a TLS server that answers
+the probe's ClientHello with that same alert and closes also counts as
+closed; few servers do. A refusal at once, a guest that gives no document,
 or a guest of another release than the CLI's is "not proven" (a skip). A pass proves that the wall held for that guest at
 that time, seen from inside; the worker enforces the wall, so it does
 not prove the worker honest. On a pool without the customer's KMS key no
