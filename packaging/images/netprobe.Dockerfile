@@ -13,6 +13,8 @@
 # asks the guest's Nitro Security Module for its attestation document, and
 # /dev/nsm is root's. It runs alone in its own VM, behind the same walls as
 # any sandbox's program.
+# WORKDIR is / for the same reason: the base works in /home/nonroot, the
+# home of a user the probe does not run as.
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 ARG TARGETARCH
 ARG VERSION=dev
@@ -25,4 +27,5 @@ LABEL org.opencontainers.image.title="aerolvm-netprobe" \
       org.opencontainers.image.revision="${REVISION}"
 COPY ${TARGETARCH}/aerolvm-netprobe /aerolvm-netprobe
 USER 0:0
+WORKDIR /
 ENTRYPOINT ["/aerolvm-netprobe"]

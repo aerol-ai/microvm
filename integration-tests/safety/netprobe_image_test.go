@@ -40,6 +40,11 @@ func TestNetprobeImageShipsTheProbe(t *testing.T) {
 	if len(users) == 0 || users[len(users)-1][1] != "0:0" {
 		t.Errorf("netprobe.Dockerfile's last USER is %v, want 0:0: /dev/nsm is root's", users)
 	}
+	// The base works in its nonroot user's home; the probe runs as root.
+	workdirs := regexp.MustCompile(`(?m)^WORKDIR (\S+)$`).FindAllStringSubmatch(dockerfile, -1)
+	if len(workdirs) == 0 || workdirs[len(workdirs)-1][1] != "/" {
+		t.Errorf("netprobe.Dockerfile's last WORKDIR is %v, want /: the base's is the nonroot user's home", workdirs)
+	}
 	// One base, one pin: the operator image's, so one bump moves both.
 	fromRE := regexp.MustCompile(`(?m)^FROM (\S+)`)
 	probeFrom := fromRE.FindStringSubmatch(dockerfile)
@@ -64,10 +69,31 @@ func TestNetprobeImageShipsTheProbe(t *testing.T) {
 
 	wf := read(".github", "workflows", "release.yml")
 	build := job(wf, "build")
-	step := `- name: Build aerolvm-netprobe (Linux amd64 and arm64)
-        if: matrix.goos == 'linux' && (matrix.goarch == 'amd64' || matrix.goarch == 'arm64')`
-	if !strings.Contains(build, step) || !strings.Contains(build, `CGO_ENABLED: "0"`) {
-		t.Errorf("release.yml's build job does not build a static aerolvm-netprobe for linux amd64 and arm64")
+	// The probe's own step, from its name to the next step: other steps of
+	// the job set CGO_ENABLED too, so the job as a whole proves nothing.
+	head := `      - name: Build aerolvm-netprobe (Linux amd64 and arm64)
+        if: matrix.goos == 'linux' && (matrix.goarch == 'amd64' || matrix.goarch == 'arm64')
+`
+	step := ""
+	if i := strings.Index(build, head); i >= 0 {
+		step = build[i:]
+		if j := strings.Index(step[len(head):], "\n      - name: "); j >= 0 {
+			step = step[:len(head)+j+1]
+		}
+	}
+	if step == "" {
+		t.Fatal("release.yml's build job has no aerolvm-netprobe step for linux amd64 and arm64")
+	}
+	for _, want := range []string{
+		"        env:\n          CGO_ENABLED: \"0\"\n",
+		"go build -trimpath -ldflags \"$LDFLAGS\" -o dist/aerolvm-netprobe_${{ matrix.suffix }} ./cmd/aerolvm-netprobe\n",
+	} {
+		if !strings.Contains(step, want) {
+			t.Errorf("the aerolvm-netprobe build step lacks %q: the probe would not be static (its image has no libraries)\n%s", want, step)
+		}
+	}
+	if n := strings.Count(step, "CGO_ENABLED"); n != 1 {
+		t.Errorf("the aerolvm-netprobe build step sets CGO_ENABLED %d times, want once (to 0):\n%s", n, step)
 	}
 	images := job(wf, "images")
 	for _, want := range []string{
