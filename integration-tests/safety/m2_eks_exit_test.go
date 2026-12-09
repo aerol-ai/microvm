@@ -563,6 +563,28 @@ func TestM2CtrlCInAPhaseRunTearsDownWhole(t *testing.T) {
 	}
 }
 
+// A run stopped while conf-wall's verify runs leaves neither the run's ECR
+// login nor verify's output before the mask behind: on_exit removes both
+// (proof.sh conf_wall removes them itself when verify ends).
+func TestM2StoppedRunLeavesNoECRLogin(t *testing.T) {
+	files := []string{"ecr-auth.json", "conf-wall.raw.json", "conf-wall.raw.err"}
+	state := map[string]string{}
+	for _, f := range files {
+		state[f] = `{"server":"reg.example","username":"AWS","password":"ECR-PASS-NEVER-LEFT"}` + "\n"
+	}
+	r := startM2WithState(t, []string{"conf-proof"}, state, "FAIL_STEP=conf-proof", "FAIL_HOW=sleep")
+	r.waitLog(t, "start conf-proof")
+	_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+	if code := r.end(t); code != 143 {
+		t.Errorf("exit %d, want 143", code)
+	}
+	for _, f := range files {
+		if _, err := os.Stat(filepath.Join(r.dir, f)); !os.IsNotExist(err) {
+			t.Errorf("%s is still there after the run stopped (%v)", f, err)
+		}
+	}
+}
+
 // waitLogWithin is m1Run.waitLog with a deadline of its own.
 func waitLogWithin(t *testing.T, r m1Run, line string, d time.Duration) {
 	t.Helper()

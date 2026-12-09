@@ -415,6 +415,10 @@ func (l kvList) orNil() map[string]string {
 }
 
 // notifyInterrupts cancels ctx on SIGINT or SIGTERM and reports which one.
+// Only the first is caught: the command then cleans up (a delete, say),
+// and a second Ctrl-C ends the process at once, as it would have without
+// this. Caught for good, the second would be swallowed while that clean-up
+// hangs.
 func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan os.Signal, 1)
@@ -424,6 +428,7 @@ func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, f
 	go func() {
 		select {
 		case got = <-ch:
+			signal.Stop(ch)
 			cancel()
 		case <-done:
 		}
