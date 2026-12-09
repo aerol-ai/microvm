@@ -23,9 +23,10 @@ import (
 // on a local tool.
 
 // m2ePrebuiltOnce holds the tools the kit's tests hand the preflight
-// (M2E_PREBUILT): the real envbox-seal, built once for the whole package,
-// and an aerolvm stand-in that only answers version (a build of the CLI in
-// each test would cost minutes). TestMain removes the folder.
+// (M2E_PREBUILT): the real envbox-seal and aerolvm-netprobe, built once for
+// the whole package, and an aerolvm stand-in that only answers version (a
+// build of the CLI in each test would cost minutes). TestMain removes the
+// folder.
 var m2ePrebuiltOnce struct {
 	sync.Once
 	dir string
@@ -56,6 +57,14 @@ func m2ePrebuilt(t *testing.T) string {
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			m2ePrebuiltOnce.err = fmt.Errorf("go build envbox-seal.go: %v\n%s", err, out)
+			return
+		}
+		// The real probe too: pf_netprobe runs it on loopback.
+		cmd = exec.Command("go", "build", "-o", filepath.Join(dir, "aerolvm-netprobe"), "./cmd/aerolvm-netprobe")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			m2ePrebuiltOnce.err = fmt.Errorf("go build ./cmd/aerolvm-netprobe: %v\n%s", err, out)
 			return
 		}
 		m2ePrebuiltOnce.err = os.WriteFile(filepath.Join(dir, "aerolvm"),
@@ -102,7 +111,7 @@ func m2ePreflightEnv(t *testing.T, env []string) []string {
 
 // m2ePreflightFns are local_preflight and its checks, from m2-eks.sh.
 var m2ePreflightFns = []string{"local_preflight", "pf_planned", "pf_try", "pf_commands", "pf_cost", "pf_n1_stats", "pf_get",
-	"pf_aerolvm", "pf_envbox_seal", "pf_presign", "pf_credentials", "mins_until"}
+	"pf_aerolvm", "pf_envbox_seal", "pf_netprobe", "pf_presign", "pf_credentials", "mins_until"}
 
 // m2ePreflightPre is the world local_preflight runs in: the run's settings,
 // the planned steps and phases, cost.py as m2-eks.sh runs it, the real
@@ -115,7 +124,7 @@ func m2ePreflightPre(t *testing.T, sd, dry, steps, phases string) string {
 		shellFunc(t, "m1/m1-lib.sh", "masked") + `say() { echo "SAY $*"; }
 bad() { echo "BAD $*"; exit 2; }
 `
-	for _, fn := range []string{"seal_with", "envbox_seal_build", "aerolvm_build", "presign_link"} {
+	for _, fn := range []string{"seal_with", "envbox_seal_build", "aerolvm_build", "netprobe_build", "sha256_hex", "presign_link"} {
 		pre += shellFunc(t, "m2-eks/proof.sh", fn)
 	}
 	return pre
@@ -158,12 +167,13 @@ echo "AEROLVM $("$sd/aerolvm" version)"`)
 	for _, w := range []string{"SAY preflight: local commands: ok", "SAY preflight: cost.py, as the cost check after each step runs it: ok",
 		"SAY preflight: n1-stats.py: ok (read three creates: p50 1250 ms)", "SAY preflight: the aerolvm CLI (verify, conf-proof): ok",
 		"SAY preflight: envbox-seal (conf-proof's sealed env): ok (sealed a test env to a throwaway P-256 key and opened it again)",
+		"SAY preflight: aerolvm-netprobe (conf-wall's probe): ok (one run on loopback: a listener answered, port 1 refused, no NSM here (no document); the program exited after its run)",
 		"SAY preflight: a SigV4 PUT link (conf-proof's presign): ok", "SAY preflight: AWS credentials that outlast the run: ok (dry-run:"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the preflight lacks %q:\n%s", w, out)
 		}
 	}
-	for _, f := range []string{"envbox-seal", "aerolvm"} {
+	for _, f := range []string{"envbox-seal", "aerolvm", "aerolvm-netprobe"} {
 		st, err := os.Stat(filepath.Join(sd, f))
 		if err != nil || st.Mode()&0o111 == 0 || st.Size() < 1<<20 {
 			t.Errorf("%s was not built into the run's folder: %v", f, err)
@@ -194,6 +204,7 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 	}
 	const (
 		seal  = "SAY preflight: envbox-seal (conf-proof's sealed env): "
+		probe = "SAY preflight: aerolvm-netprobe (conf-wall's probe): "
 		cli   = "SAY preflight: the aerolvm CLI (verify, conf-proof): "
 		link  = "SAY preflight: a SigV4 PUT link (conf-proof's presign): "
 		n1    = "SAY preflight: n1-stats.py: "
@@ -210,7 +221,10 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 		want, not               []string
 	}{
 		{name: "every tool works", steps: "kvm-n1 conf-verify conf-proof", dry: "1", code: 0,
-			want: []string{cmds + "ok", cost + "ok", n1 + "ok", cli + "ok", seal + "ok", link + "ok", creds + "ok"}},
+			want: []string{cmds + "ok", cost + "ok", n1 + "ok", cli + "ok", seal + "ok", probe + "ok (one run on loopback: a listener answered, port 1 refused, no NSM here (no document); the program exited after its run)", link + "ok", creds + "ok"}},
+		{name: "a probe that does not run", steps: "conf-proof", dry: "1", code: 2,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": "#!/bin/sh\necho 'aerolvm-netprobe: exec format error' >&2\nexit 1\n"},
+			want:  []string{seal + "ok", probe + "FAILED", "no answer from the probe on port", bad}},
 		{name: "a box that does not open", steps: "conf-proof", dry: "1", code: 2,
 			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": "#!/bin/sh\ncase \"$1\" in -new-key) echo cHVi ;; -open) exit 1 ;; *) cat > /dev/null; echo Ym94 ;; esac\n"},
 			want:  []string{seal + "FAILED", bad}},

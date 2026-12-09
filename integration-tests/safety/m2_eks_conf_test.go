@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/confidential"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // goLiteral is the Go string literal re's first group matches in the
@@ -269,6 +270,7 @@ func TestM2EKSDrySkippedLocalCommands(t *testing.T) {
 		"m2-eks/proof.sh:cli":                   "preflight:pf_aerolvm",
 		"m2-eks/proof.sh:seal_env":              "preflight:pf_envbox_seal; test:TestM2EKSConfProofSealsARealBox",
 		"m2-eks/proof.sh:pinned_image":          "remote:curl",
+		"m2-eks/proof.sh:probe_image":           "remote:aws; test:TestM2EKSConfWall",
 		"m2-eks/proof.sh:presign_put":           "preflight:pf_presign; test:TestM2EKSPresignIsSigV4",
 		"m2-eks/proof.sh:link_works":            "remote:aws; test:TestM2EKSLinkWorks",
 		"m2-eks/proof.sh:canary_put":            "remote:aws",
@@ -652,5 +654,68 @@ func TestM2EKSConfProofKeepsSecretsOffCommandLines(t *testing.T) {
 	}
 	if !strings.Contains(fn, "env.M2E_C") || !strings.Contains(fn, "env.M2E_U") {
 		t.Error("jq does not read the canary and the link from its environment")
+	}
+}
+
+// conf-wall asks verify for the sealed probe with the run's probe image by
+// its digest, the role tag the run's role trusts and that role, reads only
+// verify's sealed line, and deletes the probe's sandbox again (verify
+// deletes it; the kit's own delete is the backstop, so a 404 is fine).
+func TestM2EKSConfWall(t *testing.T) {
+	got, out := m2eProof(t, m2eConfStub+`conf_wall the-run-role
+result INFO args "$(cat "$sd/wall-args")"
+result INFO deleted "$(cat "$sd/deleted" 2>/dev/null)"
+result INFO evidence "$(jq -c '.checks | length' "$sd/evidence/conf-wall.json")"`)
+	for _, w := range []string{
+		"PASS conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): no answer from",
+		"INFO args k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm --skip-signatures" +
+			" --probe-runtimes gvisor --probe-image public.ecr.aws/docker/library/alpine:3.20 --sealed-probe" +
+			" --sealed-probe-image reg.example/m2t/aerolvm-netprobe@sha256:0000000000000000000000000000000000000000000000000000000000000001" +
+			" --role-tag kms --aws-role-arn the-run-role --json",
+		"INFO deleted sb-w", "INFO evidence 2",
+	} {
+		if !strings.Contains(got, w) {
+			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
+		}
+	}
+	if strings.Count(got, "conf-wall") != 1 {
+		t.Errorf("one conf-wall line, want exactly one:\n%s", got)
+	}
+}
+
+// The line conf-wall reads is verify's sealed probe line: the probe rule
+// (cmd/aerolvm k8sRuleProbe) with the sealed runtime (k8sSealedRuntime) in
+// it. A rename in either would leave conf-wall reading no line.
+func TestM2EKSConfWallReadsVerifysLine(t *testing.T) {
+	proof := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "proof.sh")
+	kit := regexp.MustCompile(`(?m)^conf_wall_rule="([^"]+)"$`).FindStringSubmatch(proof)
+	rule := regexp.MustCompile(`(?m)^\s*k8sRuleProbe\s*= "([^"]+)"$`).FindStringSubmatch(readRepoFile(t, "cmd", "aerolvm", "k8s.go"))
+	runtime := regexp.MustCompile(`(?m)^\s*k8sSealedRuntime = "([^"]+)" \+ models\.RuntimeFirecrackerNitro$`).FindStringSubmatch(readRepoFile(t, "cmd", "aerolvm", "k8s_sealedprobe.go"))
+	if kit == nil || rule == nil || runtime == nil {
+		t.Fatalf("not found: the kit's %v, verify's rule %v, its sealed runtime %v", kit, rule, runtime)
+	}
+	if want := strings.Replace(rule[1], "<runtime>", runtime[1]+models.RuntimeFirecrackerNitro, 1); kit[1] != want {
+		t.Fatalf("conf-wall reads %q, verify writes %q", kit[1], want)
+	}
+}
+
+// conf-wall's image is built and pushed by the run itself: the build job
+// compiles the probe from the run's source and builds it from the release's
+// own Dockerfile, and the run makes its ECR repository.
+func TestM2EKSBuildsTheProbeImage(t *testing.T) {
+	job := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "build-job.yaml")
+	for _, want := range []string{
+		`CGO_ENABLED=0 go build -trimpath -ldflags "$ld" -o "$d/aerolvm-netprobe" ./cmd/aerolvm-netprobe`,
+		"img aerolvm-netprobe netprobe.Dockerfile",
+	} {
+		if !strings.Contains(job, want) {
+			t.Errorf("build-job.yaml lacks %q", want)
+		}
+	}
+	if !strings.Contains(readRepoFile(t, "integration-tests", "k8s", "m2-eks", "m2-eks.sh"), "--ecr aerolvm,aerolvm-runtime,aerolvm-operator,aerolvm-netprobe ") {
+		t.Error("m2-eks.sh makes no aerolvm-netprobe ECR repository")
+	}
+	if _, err := os.Stat(filepath.Join(repoRoot(t), "packaging", "images", "netprobe.Dockerfile")); err != nil {
+		t.Errorf("the image's Dockerfile: %v", err)
 	}
 }

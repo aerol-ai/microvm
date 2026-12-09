@@ -689,8 +689,9 @@ conf_info() {
 # one the run's role trusts: sub operator:role:kms) is allow-listed
 # first, and the cluster's issuer documents are published again
 # (publish_issuer: once servers sign at cluster version 25 or later and
-# the JWKS has held still), so STS can check the guests' tokens. Then two
-# sandboxes:
+# the JWKS has held still), so STS can check the guests' tokens. Then the
+# sealed pool's own walls from inside a sealed sandbox (conf_wall: aerolvm
+# k8s verify --sealed-probe), and two sandboxes:
 #   A, made with the aerolvm CLI as a customer would (--confidential=sealed,
 #     --sealed-env, --env-key-file, --role-tag, --aws-role-arn): it runs,
 #     its audit log has a verified guest_attestation and a token released
@@ -718,6 +719,60 @@ conf_proof() {
   conf_proof_steps
   rm -f "$sd/kms/canary"
 }
+
+# conf_wall_rule is verify's line for the sealed probe (cmd/aerolvm
+# k8sSealedRuleName; TestM2EKSConfWallReadsVerifysLine keeps the two the
+# same).
+conf_wall_rule="a sealed firecracker-nitro sandbox cannot reach the worker, another pod or the Kubernetes API"
+
+# conf_wall <role ARN>: the sealed pool's own walls, from inside a sealed
+# sandbox (aerolvm k8s verify --sealed-probe). verify-conf probes from
+# gVisor only, as the host runs no command in a sealed sandbox; here the
+# sandbox's own program is the probe: the run's aerolvm-netprobe image
+# (build-job.yaml), by its digest, with the run's KMS role (the role tag kms
+# is allow-listed and the issuer published first, by conf_proof). It tries
+# the worker, another pod, the Kubernetes API and cloud metadata, and
+# answers through the toolbox port proxy with an attestation document
+# verify checks itself. Only verify's sealed line is read: PASS is a pass,
+# a skip ("not proven") is NOT-PROVEN, a FAIL is a FAIL. verify deletes its
+# sandbox; the kit deletes it again (drop_made) in case. A PASS needs a
+# server that pushes a Firecracker sandbox's exposed ports to its agent
+# (#1704); without it the line is "not proven: ... (403 port not exposed)".
+conf_wall() {
+  local img out line res detail sid
+  out="$sd/evidence/conf-wall.json"
+  if ! img="$(probe_image)"; then
+    result FAIL conf-wall "no aerolvm-netprobe image tagged ${T1:-} in the run's ECR (build-job.yaml builds it)"
+    return 0
+  fi
+  KUBECONFIG="$sd/kubeconfig" cli k8s verify --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \
+    --skip-signatures --probe-runtimes gvisor --probe-image "$ALPINE" \
+    --sealed-probe --sealed-probe-image "$img" --role-tag kms --aws-role-arn "$1" --json > "$out" || true
+  line="$(jq -c --arg n "$conf_wall_rule" '[.checks[]? | select(.name == $n)] | first // empty' "$out" 2>/dev/null || true)"
+  res="$(jq -r '.result // empty' <<<"$line" 2>/dev/null || true)"
+  detail="$(jq -r '.detail // empty' <<<"$line" 2>/dev/null | masked | head -c 600)"
+  sid="$(sed -n 's/^the probe sandbox \([^ ,]*\),.*/\1/p' <<<"$detail")"
+  made "$sid"
+  case "$res" in
+    pass) result PASS conf-wall "$detail" ;;
+    skip) result NOT-PROVEN conf-wall "$detail" ;;
+    fail) result FAIL conf-wall "$detail" ;;
+    *) result FAIL conf-wall "verify printed no line for the sealed probe (evidence/conf-wall.json; its errors in evidence/cli.err)" ;;
+  esac
+  drop_made
+}
+
+# probe_image: the run's aerolvm-netprobe image, named by its digest (a
+# confidential create takes only that), from the run's ECR.
+probe_image() {
+  local reg dg
+  reg="$(tfout ecr_registry)"
+  if [[ "$dry" == 1 ]]; then echo "$reg/aerolvm-netprobe@sha256:$(printf '%064d' 0)"; return 0; fi
+  dg="$(aws ecr describe-images --region "$(tfout region)" --repository-name "$name/aerolvm-netprobe" \
+    --image-ids imageTag="$T1" --query 'imageDetails[0].imageDigest' --output text 2>/dev/null || true)"
+  [[ "$dg" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  echo "$reg/aerolvm-netprobe@$dg"
+}
 conf_proof_steps() {
   local role envk pub owner img dig canary put box aid eid out w m dst want key bucket
   role="$(kms_env ROLE_ARN)"; envk="$(kms_env ENV_KEY_ARN)"; pub="$(kms_env ENV_PUBLIC_KEY)"
@@ -727,6 +782,10 @@ conf_proof_steps() {
   if publish_issuer; then
     result PASS conf-issuer "the issuer documents published again: servers sign at cluster version 25+ (evidence/issuer-signing.json) and the JWKS held still for 35 s"
   else result FAIL conf-issuer "the issuer documents did not publish again (above): STS could not check a guest's token"; return 0; fi
+  # The sealed pool's own walls, from inside (verify --sealed-probe): its
+  # guest gets its token as A's and E's do, so after the role tag and the
+  # issuer.
+  conf_wall "$role"
   owner="$(body_of "$(api GET /v1/confidential)" | jq -r '.owner // ""' 2>/dev/null || true)"
   img="$(pinned_image)" || { result FAIL conf-image "could not read python:3.12-alpine's digest on ECR Public"; return 0; }
   dig="${img##*@}"
@@ -886,6 +945,10 @@ envbox_seal_build() { (cd "$(src_tree)" && go build -o "$sd/envbox-seal" ./integ
 # aerolvm_build: the aerolvm CLI from the build commit into $sd, for verify
 # and cli. Only the preflight builds it.
 aerolvm_build() { (cd "$(src_tree)" && go build -o "$sd/aerolvm" ./cmd/aerolvm); }
+# netprobe_build: the probe program conf-wall's image runs
+# (cmd/aerolvm-netprobe), from the build commit into $sd, for the
+# preflight's run on loopback (pf_netprobe). Only the preflight builds it.
+netprobe_build() { (cd "$(src_tree)" && CGO_ENABLED=0 go build -o "$sd/aerolvm-netprobe" ./cmd/aerolvm-netprobe); }
 sha256_hex() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
 # pinned_image: python:3.12-alpine on ECR Public, named by its index digest
 # (a confidential create takes only an image named by digest).
