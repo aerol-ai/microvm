@@ -114,7 +114,7 @@ func (p *Proxy) serveInspect(c net.Conn, br *bufio.Reader, src egress.Source, ds
 	box := p.inspector.Load()
 	if box == nil {
 		p.observe(Decision{SandboxID: id, Host: name, Port: 443, Reason: ReasonInspectUnavailable, Mode: src.Mode})
-		writeTLSAlert(c)
+		writeTLSAlert(c, ReasonInspectUnavailable)
 		_ = c.Close()
 		return
 	}
@@ -131,7 +131,7 @@ func (p *Proxy) serveInspect(c net.Conn, br *bufio.Reader, src egress.Source, ds
 	// client reconnects to the new one.
 	if p.inspector.Load() != box {
 		p.observe(Decision{SandboxID: id, Host: name, Port: 443, Reason: ReasonInspectUnavailable, Mode: src.Mode})
-		writeTLSAlert(c)
+		writeTLSAlert(c, ReasonInspectUnavailable)
 		return
 	}
 	tlsConn := tls.Server(&replayConn{Conn: c, r: br}, &tls.Config{
