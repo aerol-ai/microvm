@@ -1200,33 +1200,6 @@ the skip.
 
 ---
 
-## A placement refusal on the leader names the worker; after a hop it does not (API, cluster)
-
-- **What:** a create onto a worker its placement rule excludes gets 409
-  `placement_unsatisfiable`. When the leader takes the reservation itself,
-  the text reads `worker <node>: placement_unsatisfiable: no node has the
-  labels ...`: `admitReservationCommand` wraps the check's error with the
-  worker. Through a hop to the leader, `afterSentinel` drops what comes
-  before the sentinel, so the text starts with the reason. The same
-  refusal reads two ways, by which node took the call, and only one names
-  a worker. Seen with a two-node test cluster on main at
-  5dc9da05f8b8fa1b14a9b7782ccd1a4437f68ffe. It fires only when a router
-  picked a worker the rule excludes (a router on an older build, or a
-  stale view). A team quota refusal reads the same on both paths: the
-  leader decides it before Raft, so `applyAnswerOf`'s `cluster: fsm
-  apply:` prefix never reaches it (`TestQuotaRefusalReadsTheSameOnEveryPath`).
-- **Why:** only the text differs; the status and the error code are the
-  same.
-- **Fix ideas:** drop the worker from the leader's text and log it there
-  instead, or keep it after the reason on both paths. Which one a tenant
-  should see is a product call.
-- **Where to start:** `admitReservationCommand` in
-  `internal/cluster/placement.go`; `afterSentinel` in
-  `internal/cluster/apply_verdict.go`.
-- **Effort:** human S / CC S. **Priority:** P3.
-
----
-
 ## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
 
 - **What:** each worker keeps its own audit records, and a move carries

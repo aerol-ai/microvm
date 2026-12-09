@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,7 +12,6 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
-	"github.com/hashicorp/raft"
 )
 
 // A reservation/name conflict that fails an apply on the leader must survive
@@ -222,13 +222,14 @@ func TestLeaderForwardMembershipRefusalIsRetryable(t *testing.T) {
 // already names it. Before, the client read the sentinel twice. A text
 // without the sentinel's words keeps them all.
 func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
-	// The refusals as the leader's checks write them, then with words in
-	// front of the sentinel, as a placement refusal has ("worker w1: ").
-	// Rebuilt, each must read exactly as its check wrote it.
+	// The refusals as the leader's admission writes them: the quota check's
+	// own text, and the placement check's with the worker in front
+	// (admitReservationCommands). Rebuilt, each must read exactly as its
+	// check wrote it.
 	quotaCheck := models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1})
 	placementCheck := models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"})
-	quota := fmt.Errorf("cluster: fsm apply: %w", quotaCheck)
-	placement := fmt.Errorf("cluster: fsm apply: %w", placementCheck)
+	quota := quotaCheck
+	placement := fmt.Errorf("worker w1: %w", placementCheck)
 	for _, tc := range []struct {
 		name     string
 		status   int
@@ -268,38 +269,73 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts two raft nodes")
 	}
-	leader, cleanupLeader := newTestCluster(t, "same-text-ldr", true, nil)
-	defer cleanupLeader()
-	waitForLeader(t, leader, 10*time.Second)
-	follower, cleanupFollower := newTestCluster(t, "same-text-fol", false, []string{leader.gossip.ml.LocalNode().Address()})
-	defer cleanupFollower()
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
-	waitForFollowerToReachLeader(t, follower, leader.nodeID, 20*time.Second)
-	giveFreshCapacity(leader)
-	giveFreshCapacity(follower)
+	first, cleanupFirst := newTestCluster(t, "same-text-a", true, nil)
+	defer cleanupFirst()
+	waitForLeader(t, first, 10*time.Second)
+	second, cleanupSecond := newTestCluster(t, "same-text-b", false, []string{first.gossip.ml.LocalNode().Address()})
+	defer cleanupSecond()
+	waitForVoter(t, first, second.nodeID, 20*time.Second)
+	giveFreshCapacity(first)
+	giveFreshCapacity(second)
+	// The v1 internal route a quota write is forwarded to, answering as the
+	// daemon's does (pkg/api/v1/team_quotas.go), on both nodes: either one
+	// may lead when the write goes.
+	for _, c := range []*Cluster{first, second} {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST "+PublicInternalTeamQuotaWritePath, func(w http.ResponseWriter, r *http.Request) {
+			var req TeamQuotaWriteRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resp, err := c.WriteTeamQuota(r.Context(), req)
+			if err != nil {
+				if out := TeamQuotaWriteOutcome(err); out.Code != "" {
+					_ = json.NewEncoder(w).Encode(out)
+					return
+				}
+				http.Error(w, "cluster: team quota write failed: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		})
+		c.AttachInternalHandler(mux)
+	}
 	ctx := context.Background()
 	limits := models.TeamQuotaRequest{MaxSandboxes: 1, MaxCPU: 0.5}
-	if err := leader.WriteTeamQuotaLimits(ctx, "risk", limits.MaxSandboxes, limits.MaxCPU); err != nil {
+	if err := writeAfterVoterJoins(t, second, func() error {
+		return first.WriteTeamQuotaLimits(ctx, "risk", limits.MaxSandboxes, limits.MaxCPU)
+	}); err != nil {
+		t.Fatalf("WriteTeamQuota: %v", err)
+	}
+	target := PlacementTarget{NodeID: first.nodeID, APIURL: first.apiURL}
+	owner := PlacementSecrets{OwnerRef: "team:risk"}
+	// One incarnation for every try, so a retry after a lost answer is the
+	// same reservation (recordPlacementAfterVoterJoins says why).
+	incarnationID, err := MintIncarnationID()
+	if err != nil {
 		t.Fatal(err)
 	}
-	target := PlacementTarget{NodeID: leader.nodeID, APIURL: leader.apiURL}
-	owner := PlacementSecrets{OwnerRef: "team:risk"}
-	if err := leader.ReserveOnTarget(ctx, "sb-same-held", target, teamSpec(0.25, 128), owner, time.Minute); err != nil {
+	held := owner
+	held.IncarnationID = incarnationID
+	if err := whileLeaderUnavailable(t, func() error {
+		return first.ReserveOnTarget(ctx, "sb-same-held", target, teamSpec(0.25, 128), held, time.Minute)
+	}); err != nil {
 		t.Fatalf("the team's one reservation: %v", err)
 	}
-	// A spec write reads its row on the node it enters first, so the
-	// follower must have applied the reservation before it can forward one.
-	deadline := time.Now().Add(10 * time.Second)
-	for usageOf(follower.fsm, "risk").Sandboxes != 1 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if u := usageOf(follower.fsm, "risk"); u.Sandboxes != 1 {
-		t.Fatalf("follower's usage = %+v, want the one reservation", u)
+	// A spec write reads its row on the node it enters first, and either
+	// node may be the one that forwards, so both must have applied the
+	// reservation.
+	for _, c := range []*Cluster{first, second} {
+		deadline := time.Now().Add(10 * time.Second)
+		for usageOf(c.fsm, "risk").Sandboxes != 1 && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if u := usageOf(c.fsm, "risk"); u.Sandboxes != 1 {
+			t.Fatalf("%s's usage = %+v, want the one reservation", c.nodeID, u)
+		}
 	}
 	// What the quota check itself writes for each case.
-	held := models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}
-	oneMore := models.CheckTeamQuota("risk", limits, held, models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}).Error()
-	moreCPU := models.CheckTeamQuota("risk", limits, held, models.TeamQuotaUsage{CPU: 3.75}).Error()
+	usage := models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}
+	oneMore := models.CheckTeamQuota("risk", limits, usage, models.TeamQuotaUsage{Sandboxes: 1, CPU: 0.25, MemoryMB: 128}).Error()
+	moreCPU := models.CheckTeamQuota("risk", limits, usage, models.TeamQuotaUsage{CPU: 3.75}).Error()
 	admit := WithTeamQuotaAdmission(ctx)
 	for i, tc := range []struct {
 		name  string
@@ -317,11 +353,9 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if follower.raft.raft.State() == raft.Leader {
-				t.Fatal("the follower leads now, so its write would not be forwarded")
-			}
-			local := tc.write(leader, fmt.Sprintf("sb-same-%d-local", i))
-			hop := tc.write(follower, fmt.Sprintf("sb-same-%d-hop", i))
+			local, hop := onLeaderAndFollower(t, first, second, func(c *Cluster, path string) error {
+				return tc.write(c, fmt.Sprintf("sb-same-%d-%s", i, path))
+			})
 			for _, got := range []struct {
 				path string
 				err  error
@@ -340,6 +374,37 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// onLeaderAndFollower runs write once on whichever of a and b leads now
+// ("local") and once on the other one, which forwards it ("hop"), and
+// returns both errors. A two-node leader can step down between any two
+// steps on a slow runner (TestMain's 250 ms lease), so the pair runs again,
+// on whichever node leads then, until one node led the same term through
+// both writes and neither met "no leader". With two voters no other node
+// can lead in that term, so the "hop" write really was forwarded.
+func onLeaderAndFollower(t *testing.T, a, b *Cluster, write func(c *Cluster, path string) error) (local, hop error) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		leader, follower := a, b
+		leading, term := a.leaderTerm()
+		if !leading {
+			leader, follower = b, a
+			leading, term = b.leaderTerm()
+		}
+		if leading {
+			local = write(leader, "local")
+			hop = write(follower, "hop")
+			if still, now := leader.leaderTerm(); still && now == term && !IsLeaderUnavailable(local) && !IsLeaderUnavailable(hop) {
+				return local, hop
+			}
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("no node led one term through both writes in 20 s (last: local %v, hop %v)", local, hop)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
