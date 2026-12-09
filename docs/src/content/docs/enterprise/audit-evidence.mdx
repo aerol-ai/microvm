@@ -345,6 +345,8 @@ In a cluster, a sandbox's records can sit on more than one node. Each node that 
 | `hint` | Set when `removed` is not empty. It names the command that searches your audit export for this sandbox. The node that answers cannot know whether a removed node shipped to an export, so the hint says that if it had none, its records were lost with it. Only `SB_AUDIT_EXPORT_BACKEND` set to `s3`, `webhook` or `bus` counts as an export here: `stdout` and `file` keep records on the node. |
 | `partial` | True when `missing` or `removed` is not empty: the page may lack records. |
 
+Only the operator and a fleet admin see real node names in `answered`, `missing`, `removed` and `hint`. Anyone else who reads the audit (a team admin, viewer, runner or auditor) sees a label such as `hidden-node-2` in place of each name. A label means the same node everywhere on one page. On the next page, the same node can get another label.
+
 A sandbox that moved keeps its old worker on this list. Once that worker is removed, every page for the sandbox is partial, with the old worker under `removed`, and asking again does not help. The one exception is a read of a kind a move carries, such as `guest_attestation`: see [What a move carries](#what-a-move-carries). The cluster remembers a removed node for about 90 days: until every certificate it could hold has expired, and then the next node that joins makes it forget. After that, the page lists the old worker under `missing` instead. Either way, its records are only in the export (if you have one), so read them from there:
 
 ```bash title="Your machine"

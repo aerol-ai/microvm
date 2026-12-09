@@ -282,6 +282,18 @@ func TestWriteCoverageHeadersMarksPartial(t *testing.T) {
 	if rec.Header().Get(HeaderNextPageToken) != "tok" {
 		t.Fatalf("next token = %q", rec.Header().Get(HeaderNextPageToken))
 	}
+	// The list routes answer tenants, and tenants never see node names: no
+	// header says which nodes answered or are missing.
+	for name, values := range rec.Header() {
+		for _, v := range values {
+			if strings.Contains(v, "w-1") || strings.Contains(v, "local") {
+				t.Fatalf("header %s = %q names a node", name, v)
+			}
+		}
+	}
+	if len(rec.Header()) != 3 {
+		t.Fatalf("headers = %v, want only partial, placement-ready and next-page-token", rec.Header())
+	}
 }
 
 type transportListCluster struct{ *stubListCluster }

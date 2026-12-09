@@ -1285,35 +1285,20 @@ the skip.
 - **What:** the owner's rule is that tenants never see node names.
   #1723 hid them from the leader's refusals, from the two refusals of a
   node-bound create and from the js-bundle "worker is unavailable" answer.
-  These still show one, all on tenant-facing routes:
-  - **Refusal texts:**
-    - a v1 create whose placement commit fails answers 503 with
-      `FormatPromoteError` (`pkg/api/v1/cluster_handler.go`), which sends
-      the whole error. A reservation conflict there reads
-      `... <sandbox> already placed by <node>` (the opPlace check in
-      `placementFSM.Apply`, `internal/cluster/fsm.go`);
-    - Runloop's snapshot routing (`pkg/api/runloop/cluster_forward.go`):
-      "the node holding this snapshot (<id>) has left the cluster" (the
-      Runloop twin of the artifact refusal) and "cluster: node <id> is
-      unavailable";
-    - a cluster image build that fails (`pkg/api/v1/build.go`): "cluster
-      image build failed on <node>: ..." (two places);
-    - a create with `custom_domains` whose image is held by one node
-      (`pkg/api/clustercreate/clustercreate.go`): "custom_domains: this
-      create's image is held by node <id> ...", a 400 on all four create
-      surfaces;
-    - an isolate create on the wrong worker
-      (`internal/service/isolate.go`): "isolate bundle is bound to worker
-      \"<id>\"", through Classify's default 400.
-  - **List and audit coverage:**
-    - the `X-Cluster-List-Answered` and `X-Cluster-List-Missing` headers
-      on `GET /v1/sandboxes`, the Runloop devbox list and the Daytona list
-      (`pkg/api/clusterlist/list.go`, `pkg/api/v1/cluster_handler.go`):
-      every tenant list call in cluster mode shows node ids;
-    - `coverage.answered`, `missing` and `removed` on
-      `GET /v1/sandboxes/{id}/audit` (`internal/service/secret_audit_query.go`,
-      `pkg/api/v1/audit_handler.go`), which viewer and runner roles can
-      read.
+  A later change hid them from the reservation conflict, the Runloop and
+  snapshot-route refusals, the cluster image build, the `custom_domains`
+  and isolate refusals, the Nitro leader refusal, the list coverage
+  headers and the audit page's `coverage`. These still show one, all on
+  tenant-facing routes:
+  - **The seal fan-out error:** a v1 create whose secret seal fails
+    answers 500 with `FormatSealError`
+    (`pkg/api/clustercreate/overlap.go`), which sends the whole error,
+    and the fan-out error reads `fanout secret to <node>: ...`
+    (`internal/cluster/secret_replication.go`).
+  - **Audit events:** every event on `GET /v1/sandboxes/{id}/audit`
+    carries `node_id`. The field is inside the event's hash
+    (`event_hash`), so blanking it in the answer breaks a check of the
+    hash; a fix has to keep the chain verifiable.
   - **Ids a tenant holds** carry the node id in plain base32
     (`EncodeNodeAffinity` in `pkg/models/types.go`), which anyone can
     decode: node-bound build tags (`aerolvm-build/node-<encoded>/...`),
@@ -1321,26 +1306,19 @@ the skip.
     and Runloop snapshot ids (`snapshotNodeSegment` in
     `pkg/api/runloop/snapshots.go`).
 - **Why:** a tenant can learn the operator's node names from any of them.
-- **Fix ideas:** refusal texts: a reason with no node, and a log line on
-  the server with it. List and audit coverage: callers with host or
-  operator capability keep the real ids; every other caller gets a stable
-  masked id in the same field and header, using the C16 cell-id obscuring
-  approach (Phase 6), with counts unchanged; check first that no SDK, CLI
-  or facade parses these as real node ids. Ids: one masked encoding the
+- **Fix ideas:** the seal error: fixed words at the source, and a log line
+  with the node. Audit events: give a tenant the event without the node,
+  and a way to check it that does not need the node (or move the node out
+  of the hashed part in a new event version). Ids: one masked encoding the
   cluster can map back to the node, shared by all three, accepting old ids
-  during an upgrade.
-- **Where to start:** `FormatPromoteError` in
-  `pkg/api/clustercreate/overlap.go`; `pkg/api/runloop/cluster_forward.go`;
-  `pkg/api/v1/build.go`; `pkg/api/clustercreate/clustercreate.go` (search
-  `custom_domains: this create's image is held by node`);
-  `internal/service/isolate.go` (search `isolate bundle is bound to
-  worker`); `pkg/api/clusterlist/list.go` (`HeaderAnswered`,
-  `HeaderMissing`); `SecretAuditCoverage` in
-  `internal/service/secret_audit_query.go`; `EncodeNodeAffinity`,
-  `DecodeNodeAffinity` and `JSBundleRefForNode` in `pkg/models/types.go`;
+  during an upgrade. No new or optional key for any of them.
+- **Where to start:** `postSecretBlob`'s caller in
+  `internal/cluster/secret_replication.go`; `Event` in
+  `pkg/auditlog/event.go` and `HashEvent` in `pkg/auditlog/hash.go`; `EncodeNodeAffinity`, `DecodeNodeAffinity`
+  and `JSBundleRefForNode` in `pkg/models/types.go`;
   `BuiltImagePlacementNode` in `pkg/docker`; `snapshotNodeSegment` and
   `splitSnapshotID` in `pkg/api/runloop/snapshots.go`.
-- **Effort:** human M (texts and coverage) + M (ids) / CC M + M.
+- **Effort:** human S (seal) + M (events) + M (ids) / CC S + M + M.
   **Priority:** P2.
 
 ---

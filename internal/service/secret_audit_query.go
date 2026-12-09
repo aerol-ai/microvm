@@ -979,10 +979,12 @@ func (s *Service) ListSecretAudit(ctx context.Context, sandboxID string, opts Se
 	}
 	coverage.Removed = removedAfterCarry(coverage.Removed, carried, opts.Kind)
 	coverage.Partial = len(coverage.Missing) > 0 || len(coverage.Removed) > 0
+	sort.Strings(coverage.Removed)
+	names := newAuditNodeNames(ctx, coverage)
 	if len(coverage.Removed) > 0 {
-		sort.Strings(coverage.Removed)
-		coverage.Hint = s.secretAuditRemovedHint(sandboxID) + carriedAuditHint(coverage.Removed, carried) + droppedAuditHint(dropped)
+		coverage.Hint = s.secretAuditRemovedHint(sandboxID) + carriedAuditHint(coverage.Removed, carried, names.name) + droppedAuditHint(dropped, names.name)
 	}
+	coverage.Answered, coverage.Missing, coverage.Removed = names.list(coverage.Answered), names.list(coverage.Missing), names.list(coverage.Removed)
 	merged = dedupeSecretAuditEvents(merged)
 	sort.SliceStable(merged, func(i, j int) bool {
 		if merged[i].Time.Equal(merged[j].Time) {
@@ -1067,14 +1069,15 @@ func (s *Service) auditRetentionCutoff(now time.Time) time.Time {
 	return now.AddDate(0, 0, -days)
 }
 
-// droppedAuditHint says which recorded moves' records are missing.
-func droppedAuditHint(dropped []cluster.AuditHandoff) string {
+// droppedAuditHint says which recorded moves' records are missing. name
+// writes a node id for this page's reader (auditNodeNames).
+func droppedAuditHint(dropped []cluster.AuditHandoff, name func(string) string) string {
 	if len(dropped) == 0 {
 		return ""
 	}
 	parts := make([]string, len(dropped))
 	for i, d := range dropped {
-		parts[i] = fmt.Sprintf("%d records moved from %s to %s (handoff %.16s)", d.Records, d.From, d.To, d.Handoff)
+		parts[i] = fmt.Sprintf("%d records moved from %s to %s (handoff %.16s)", d.Records, name(d.From), name(d.To), d.Handoff)
 	}
 	return ". The cluster recorded moves whose records the node they went to no longer holds: " + strings.Join(parts, "; ")
 }
@@ -1098,17 +1101,18 @@ func removedAfterCarry(removed []string, carried map[string]bool, kind string) [
 }
 
 // carriedAuditHint adds to the removed hint what a move carried from the
-// removed nodes, when it carried anything.
-func carriedAuditHint(removed []string, carried map[string]bool) string {
+// removed nodes, when it carried anything. name writes a node id for this
+// page's reader (auditNodeNames).
+func carriedAuditHint(removed []string, carried map[string]bool, name func(string) string) string {
 	var from, partial []string
 	for _, id := range removed {
 		complete, ok := carried[id]
 		if !ok {
 			continue
 		}
-		from = append(from, id)
+		from = append(from, name(id))
 		if !complete {
-			partial = append(partial, id)
+			partial = append(partial, name(id))
 		}
 	}
 	if len(from) == 0 {
@@ -1315,6 +1319,56 @@ func dedupeSecretAuditEvents(events []SecretAuditEvent) []SecretAuditEvent {
 		}
 		seen[k] = struct{}{}
 		out = append(out, ev)
+	}
+	return out
+}
+
+// auditNodeNames writes node ids into one audit page for its reader. A
+// caller with host powers (controlplane.HostCapable: the operator, a fleet
+// admin, a peer node) knows the cluster's layout and reads the real ids.
+// Anyone else who can read a sandbox's audit (a team admin, viewer, runner
+// or auditor) is a tenant, and tenants never see node names: each id becomes "hidden-node-N", numbered in the order
+// the page first names it (answered, then missing, then removed), so the
+// lists and the hint agree on one page and say nothing across pages.
+type auditNodeNames struct {
+	hide   bool
+	labels map[string]string
+}
+
+func newAuditNodeNames(ctx context.Context, coverage SecretAuditCoverage) *auditNodeNames {
+	n := &auditNodeNames{hide: !controlplane.HostCapable(ctx)}
+	if n.hide {
+		n.labels = make(map[string]string)
+		for _, ids := range [][]string{coverage.Answered, coverage.Missing, coverage.Removed} {
+			for _, id := range ids {
+				n.name(id)
+			}
+		}
+	}
+	return n
+}
+
+func (n *auditNodeNames) name(id string) string {
+	if !n.hide {
+		return id
+	}
+	label, ok := n.labels[id]
+	if !ok {
+		label = fmt.Sprintf("hidden-node-%d", len(n.labels)+1)
+		n.labels[id] = label
+	}
+	return label
+}
+
+// list writes ids for the reader, keeping a nil list nil so the page's JSON
+// reads as before (missing as null, removed absent).
+func (n *auditNodeNames) list(ids []string) []string {
+	if !n.hide || ids == nil {
+		return ids
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = n.name(id)
 	}
 	return out
 }

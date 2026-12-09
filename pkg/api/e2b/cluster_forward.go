@@ -29,5 +29,5 @@ func (h *handlers) snapshotForwardWrap(local http.Handler) http.Handler {
 			return name
 		}
 		return ""
-	}, WriteError, local)
+	}, WriteError, local, h.deps.Logger)
 }

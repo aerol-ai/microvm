@@ -1,9 +1,12 @@
 package runloop
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,9 +157,12 @@ func watcherAlive(tr *execTracker, key string) bool {
 }
 
 // forwardToNode answers locally for this node, transiently for a member
-// that is down, and permanently for one that left.
+// that is down, and permanently for one that left. Its refusals name no
+// node (tenants never see node names); the log gets it.
 func TestForwardToNodeCases(t *testing.T) {
 	env := newTestEnv(t)
+	var logs bytes.Buffer
+	env.h.deps.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	c := newNodeCluster("self")
 	c.peers["down"] = http.NotFoundHandler()
 	env.svc.AttachCluster(&downCluster{nodeCluster: c})
@@ -175,6 +181,15 @@ func TestForwardToNodeCases(t *testing.T) {
 		env.h.forwardToNode(rr, httptest.NewRequest(http.MethodGet, "/", nil), tc.node, local)
 		if rr.Code != tc.want || (rr.Header().Get("x-should-retry") == "false") == tc.retryable {
 			t.Errorf("%s: status %d retry header %q", tc.node, rr.Code, rr.Header().Get("x-should-retry"))
+		}
+		if tc.node == "self" {
+			continue
+		}
+		if strings.Contains(rr.Body.String(), tc.node) {
+			t.Errorf("%s: answer %q names the node", tc.node, rr.Body.String())
+		}
+		if !strings.Contains(logs.String(), "node="+tc.node) {
+			t.Errorf("%s: log %q lacks the node", tc.node, logs.String())
 		}
 	}
 }

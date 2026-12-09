@@ -381,8 +381,14 @@ func Prepare(w http.ResponseWriter, r *http.Request, svc *service.Service, req m
 				"image", req.Image, "target", target.NodeID)
 		}
 		if opts.AfterReserve != nil && len(req.CustomDomains) > 0 {
-			writeMsg(w, http.StatusBadRequest, "custom_domains: this create's image is held by node "+target.NodeID+
-				", which creates it without a reservation to bind the domains to: create the sandbox, then add each domain")
+			// The answer names no node (tenants never see node names); the
+			// log does.
+			if opts.Logger != nil {
+				opts.Logger.Info("cluster create: custom_domains refused: the image is held by one node",
+					"image", req.Image, "target", target.NodeID)
+			}
+			writeMsg(w, http.StatusBadRequest, "custom_domains: this create's image is held by one node, which creates it "+
+				"without a reservation to bind the domains to: create the sandbox, then add each domain")
 			return Decision{}, false
 		}
 		r.Header.Set(HeaderTarget, target.NodeID)

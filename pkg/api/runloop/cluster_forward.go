@@ -37,7 +37,8 @@ func isShutdown(r *http.Request, segs []string) bool {
 // a node rather than to a devbox's current owner — a snapshot stays where
 // it was taken. A node that is not a member any more took that state with
 // it, which is a permanent 503 the SDK should not retry; an unreachable
-// member is a transient one.
+// member is a transient one. The answers name no node (tenants never see
+// node names); the log does.
 func (h *handlers) forwardToNode(w http.ResponseWriter, r *http.Request, nodeID string, local http.HandlerFunc) {
 	c := h.clusterClient()
 	if c == nil || nodeID == c.SelfNodeID() {
@@ -55,12 +56,18 @@ func (h *handlers) forwardToNode(w http.ResponseWriter, r *http.Request, nodeID 
 		}
 		if !m.Alive || (m.APIURL == "" && m.InternalURL == "") {
 			service.RecordRouteMiss()
-			WriteError(w, http.StatusServiceUnavailable, "cluster: node "+nodeID+" is unavailable")
+			if h.deps.Logger != nil {
+				h.deps.Logger.Warn("runloop: the node holding a snapshot is unavailable", "node", nodeID)
+			}
+			WriteError(w, http.StatusServiceUnavailable, "cluster: the node holding this snapshot is unavailable")
 			return
 		}
 		c.ForwardHTTP(cluster.Endpoint{NodeID: m.NodeID, InternalURL: m.InternalURL, APIURL: m.APIURL}, w, r)
 		return
 	}
+	if h.deps.Logger != nil {
+		h.deps.Logger.Warn("runloop: the node holding a snapshot left the cluster", "node", nodeID)
+	}
 	w.Header().Set("x-should-retry", "false")
-	WriteError(w, http.StatusServiceUnavailable, "the node holding this snapshot ("+nodeID+") has left the cluster; the snapshot went with it")
+	WriteError(w, http.StatusServiceUnavailable, "the node holding this snapshot has left the cluster; the snapshot went with it")
 }
