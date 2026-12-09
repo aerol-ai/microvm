@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,6 +55,13 @@ type sealedAPI struct {
 	healths  int
 	destroys int
 	audits   int
+	// egress serves GET .../audit?kind=egress: the page for each cursor ("" is
+	// the first), or, in egressStatus, a status that refuses it. paths is
+	// every request's path, egressReads the egress reads.
+	egress       map[string]sdktypes.AuditPage
+	egressStatus map[string]int
+	egressReads  int
+	paths        []string
 }
 
 type sealedHealth struct {
@@ -140,6 +148,19 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		_ = json.NewEncoder(w).Encode(s.runAnswer)
 	})
 	mux.HandleFunc("GET /v1/sandboxes/sb-probe/audit", func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Get("kind") == k8sRejectKind {
+			s.mu.Lock()
+			s.egressReads++
+			page, ok := s.egress[q.Get("cursor")]
+			status := s.egressStatus[q.Get("cursor")]
+			s.mu.Unlock()
+			if status != 0 || !ok {
+				writeErr(w, cmp.Or(status, http.StatusNotFound), "no such audit page", "")
+				return
+			}
+			_ = json.NewEncoder(w).Encode(page)
+			return
+		}
 		s.mu.Lock()
 		s.audits++
 		s.mu.Unlock()
@@ -165,7 +186,12 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.paths = append(s.paths, r.Method+" "+r.URL.Path)
+		s.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func sealedClient(t *testing.T, api *sealedAPI) *microvm.Client {

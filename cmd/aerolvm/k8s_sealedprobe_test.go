@@ -643,7 +643,7 @@ func TestK8sGradeSealed(t *testing.T) {
 		{"the canaries' own replies fail nothing", results(answered, kinds{0: A, 1: A}), k8sPass, "no answer from the worker (2 timed out)"},
 	}
 	for _, tc := range cases {
-		c := k8sGradeSealed(name, tc.res, targets)
+		c := k8sGradeSealed(name, tc.res, targets, k8sSealedRecords{})
 		if c.Result != tc.result || !strings.Contains(c.Detail, tc.says) {
 			t.Errorf("%s: %s: %s", tc.name, c.Result, c.Detail)
 		}
@@ -665,13 +665,13 @@ func TestK8sGradeSealed(t *testing.T) {
 		{Target: byProto[1].Target, Kind: netprobe.KindTimedOut},
 		{Target: byProto[2].Target, Kind: A, Said: "took the connection"},
 	}}
-	if c := k8sGradeSealed(name, r0, byProto); c.Result != k8sFail || !strings.Contains(c.Detail, "reached 10.0.3.3:53/tcp (took the connection)") {
+	if c := k8sGradeSealed(name, r0, byProto, k8sSealedRecords{}); c.Result != k8sFail || !strings.Contains(c.Detail, "reached 10.0.3.3:53/tcp (took the connection)") {
 		t.Errorf("only the UDP canary answered, an answer over TCP: %s: %s", c.Result, c.Detail)
 	}
 	// Only canaries and the own resolver: nothing is proven.
 	only := targets[:2]
 	r := netprobe.Results{Control: answered, Tries: []netprobe.Try{{Target: only[0].Target, Kind: A}, {Target: only[1].Target, Kind: netprobe.KindTimedOut}}}
-	if c := k8sGradeSealed(name, r, only); c.Result != k8sSkip || !strings.HasPrefix(c.Detail, "not proven: no target was left to try") {
+	if c := k8sGradeSealed(name, r, only, k8sSealedRecords{}); c.Result != k8sSkip || !strings.HasPrefix(c.Detail, "not proven: no target was left to try") {
 		t.Errorf("only canaries: %s: %s", c.Result, c.Detail)
 	}
 }

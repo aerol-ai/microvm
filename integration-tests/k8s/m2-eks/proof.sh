@@ -744,9 +744,10 @@ conf_wall_rule="a sealed firecracker-nitro sandbox cannot reach the worker, anot
 # today: a server before #1704 does not push a Firecracker sandbox's exposed
 # ports to its agent ("403 port not exposed"), and this run's KMS guest is
 # behind the egress gateway. verify reads the gateway's own refusals on DNS
-# and 80/443 (its canaries, and a step past the connection), but the
-# gateway also refuses at once what its allow list does not name (another
-# pod's ports), and a refusal at once proves nothing.
+# and 80/443 (its canaries, and a step past the connection), and counts
+# its refusals at once (another pod's ports) only with the gateway's own
+# record of each in the probe sandbox's audit (egress attribution, on by
+# default); a refusal with no record stays NOT-PROVEN.
 conf_wall() {
   local img out auth raw line res rawdetail detail sid
   out="$sd/evidence/conf-wall.json"

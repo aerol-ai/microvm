@@ -231,6 +231,9 @@ type k8sSealedSpec struct {
 	Create models.CreateSandboxRequest
 	Port   int
 	Run    netprobe.Request
+	// Attribution is the sealed pools' egress attribution: "on", "off", or
+	// "" when a worker hides it (k8sSealedAttribution).
+	Attribution string
 }
 
 // k8sSealedRun is what came back.
@@ -248,7 +251,10 @@ type k8sSealedRun struct {
 	Answer netprobe.Answer
 	// Sent and Got bound the run's request: the document's time must fall
 	// between them.
-	Sent, Got  time.Time
+	Sent, Got time.Time
+	// Rejects is what the probe sandbox's egress audit says of the gateway's
+	// refusals (k8s_sealedrejects.go).
+	Rejects    k8sSealedRejects
 	DestroyErr error
 }
 
@@ -624,6 +630,8 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 		Create: k8sSealedCreate(image, command, o, k8sRandomHex(4)),
 		Port:   netprobe.DefaultPort,
 		Run:    netprobe.Request{Key: runKey, Nonce: nonce, Control: control},
+		// Whether the workers record the gateway's refusals (k8s_sealedrejects.go).
+		Attribution: k8sSealedAttribution(pods, sealed),
 	}
 	// The worker pulls the probe image itself, with this credential when
 	// the image is in a private registry (a confidential create takes
@@ -797,7 +805,7 @@ func k8sSealedVerdict(name string, spec k8sSealedSpec, run k8sSealedRun, targets
 		return notProven("the guest's agent (%s) is not this aerolvm release's toolboxd (%s): run the aerolvm CLI of the install's own release",
 			k8sShort(res.Self.AgentSHA256), k8sShort(k8sReleaseAgentSHA256))
 	}
-	c := k8sGradeSealed(name, res, targets)
+	c := k8sGradeSealed(name, res, targets, k8sSealedRecordsOf(run))
 	c.Detail += "; " + k8sSealedTrust(want, res.Self.AgentSHA256, pinned)
 	return c
 }
@@ -839,7 +847,9 @@ func k8sSealedTrust(want k8sSealedWant, agent string, pinned bool) string {
 // nothing. A group passes only when every one of its tries timed out or
 // was refused by the gateway, as the cross-worker probe needs every port of
 // a unit to time out.
-func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget) k8sCheck {
+// A try refused or failed at once counts as refused by the gateway only with
+// the gateway's own record of it (recs, k8s_sealedrejects.go).
+func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget, recs k8sSealedRecords) k8sCheck {
 	gatewayAnswers := map[string]bool{}
 	for i, t := range res.Tries {
 		if targets[i].group == k8sGroupCanary && t.Kind == netprobe.KindAnswered {
@@ -850,7 +860,7 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 	tries := map[k8sSealedGroup]int{}
 	timedOut := map[k8sSealedGroup]int{}
 	blocked := map[k8sSealedGroup]int{}
-	ownResolver := 0
+	ownResolver, recorded := 0, 0
 	for i, t := range res.Tries {
 		group := targets[i].group
 		if group == k8sGroupCanary {
@@ -879,6 +889,11 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		case netprobe.KindTimedOut:
 			timedOut[group]++
 		case netprobe.KindRefused, netprobe.KindFailed:
+			if recs.refused[k8sRejectKey(t.Target)] {
+				blocked[group]++
+				recorded++
+				break
+			}
 			refused = append(refused, t.Target.String())
 		default:
 			notRun = append(notRun, t.Target.String())
@@ -916,7 +931,7 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		if len(gatewayAnswers) > 0 {
 			r += " (this guest is behind the egress gateway, which refuses what its allow list does not name)"
 		}
-		why = append(why, r)
+		why = append(why, r+recs.unrecorded())
 	}
 	if len(notRun) > 0 {
 		why = append(why, strings.Join(notRun, ", ")+" not tried")
@@ -931,6 +946,9 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + strings.Join(why, "; ")}
 	}
 	detail := "no answer from " + strings.Join(proven, ", ") + "; the control " + ctl + " answered"
+	if recorded > 0 {
+		detail += fmt.Sprintf("; %d refused at once, each with the egress gateway's own record of it in the probe sandbox's audit (this trusts the worker, which is the wall already)", recorded)
+	}
 	if len(why) > 0 {
 		detail += "; " + strings.Join(why, "; ")
 	}
@@ -1051,6 +1069,20 @@ func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSeal
 		return run, fmt.Errorf("the probe's answer is not JSON: %w", err)
 	}
 	run.Node = k8sSealedAttestedNode(ctx, sb)
+	// The egress gateway's records of its refusals at once
+	// (k8s_sealedrejects.go): read only when a try was refused or failed at
+	// once, after the gateway has had time to record it.
+	switch {
+	case spec.Attribution == "off":
+		run.Rejects = k8sSealedRejects{Why: k8sSealedRejectsOff}
+	case k8sInstantRefusals(run.Answer.Results):
+		select {
+		case <-ctx.Done():
+			return run, ctx.Err()
+		case <-time.After(k8sSealedRejectWait):
+		}
+		run.Rejects = k8sSealedReadRejects(ctx, sb)
+	}
 	return run, nil
 }
 

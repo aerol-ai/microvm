@@ -792,8 +792,14 @@ could not complete included (its proxy then sends an internal_error
 alert, not access_denied). The gateway's TLS refusal is a 7-byte
 access_denied alert that names no address, so a TLS server that answers
 the probe's ClientHello with that same alert and closes also counts as
-closed; few servers do. A refusal at once, a guest that gives no document,
-or a guest of another release than the CLI's is "not proven" (a skip). A pass proves that the wall held for that guest at
+closed; few servers do. A refusal at once counts as closed only when the
+probe sandbox's own audit log (read in full, every page) holds the egress
+gateway's firewall_reject record of it for that address and port in the
+probe's window; this needs egress attribution (SB_EGRESS_ATTRIBUTION_ENABLED,
+on by default) and trusts the worker's record, as the worker is the wall
+already. A refusal at once with no such record, a guest that gives no
+document, or a guest of another release than the CLI's is "not proven"
+(a skip). A pass proves that the wall held for that guest at
 that time, seen from inside; the worker enforces the wall, so it does
 not prove the worker honest. On a pool without the customer's KMS key no
 server checks the guest's agent, and the detail says so, unless the CLI
