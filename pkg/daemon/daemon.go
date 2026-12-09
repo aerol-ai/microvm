@@ -684,7 +684,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// ready_no_snapshot (cold-boot only).
 		svc.SetTemplateSnapshotter(&firecrackerTemplateSnapshotterAdapter{driver: fcDriver})
 		svc.SetTemplateCIDAllocator(&firecrackerCIDAllocatorAdapter{pool: pool})
-		svc.SetFirecrackerRuntime(fcDriver)
+		registerFirecrackerRuntime(svc, fcDriver)
 		logger.Info("firecracker runtime enabled",
 			"tap_base_cidr", cfg.FirecrackerTapBaseCIDR,
 			"tap_pool_size", cfg.FirecrackerTapPoolSize,

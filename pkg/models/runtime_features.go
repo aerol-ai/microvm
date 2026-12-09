@@ -324,12 +324,13 @@ const ErrorCodeDefaultRuntimeTooWeak = "default_runtime_too_weak"
 // never a fallback to the weaker runtime: the caller names the runtime.
 var ErrDefaultRuntimeTooWeak = errors.New("no runtime named, and the only node that can run this create uses a weaker default runtime than this deployment's")
 
-// DefaultRuntimeTooWeakError is ErrDefaultRuntimeTooWeak naming the node,
-// its default and this deployment's default, and the runtime to name to
-// run there anyway.
-func DefaultRuntimeTooWeakError(nodeID, nodeDefault, floor string) error {
-	return fmt.Errorf("%w: node %s uses %q, this deployment's default is %q; to run it there, name the runtime: runtime: %q",
-		ErrDefaultRuntimeTooWeak, nodeID, nodeDefault, floor, nodeDefault)
+// DefaultRuntimeTooWeakError is ErrDefaultRuntimeTooWeak naming the node's
+// default, this deployment's default, and the runtime to name to run there
+// anyway. It names no node: the text reaches tenants, who never see node
+// names; the placing node logs which node it was.
+func DefaultRuntimeTooWeakError(nodeDefault, floor string) error {
+	return fmt.Errorf("%w: that node uses %q, this deployment's default is %q; to run it there, name the runtime: runtime: %q",
+		ErrDefaultRuntimeTooWeak, nodeDefault, floor, nodeDefault)
 }
 
 // RuntimeNotOfferedError is a refused create that asked for a runtime this

@@ -39,9 +39,14 @@ env:
   PROMETHEUS_VERSION: "3.5.0"
   PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
 
+# Every job has a timeout-minutes, about 3 times its longest green run,
+# rounded up to 5 minutes. Without one a hung job holds its runner for
+# GitHub's 6 hours. python-integrations-tests has none yet: it has no green
+# run to measure (integration-tests/safety TestTestJobsHaveATimeout).
 jobs:
   paths:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     # A stacked layer (base is another branch) reports every suite as
     # unselected, so it runs only DCO, baseline-tests and the gate. The
     # suites are advisory, and they run on the stack's root pull request
@@ -293,6 +298,7 @@ jobs:
     if: needs.paths.outputs.go_main == 'true'
     name: go-tests (${{ matrix.group }})
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
@@ -302,6 +308,7 @@ jobs:
             split: ./internal/cluster=3 ./internal/service=2
             skip: ""
             netns: "1"
+            timeout: 20 # longest green run 5.5 min
           # The live suite's harness is here for its offline tests:
           # TestSoakScriptSQLMatchesTheStoreSchema reads internal/store's
           # schema, so a store change alone must run it. A few seconds.
@@ -310,6 +317,7 @@ jobs:
             split: ""
             skip: ./internal/cluster ./internal/service
             netns: ""
+            timeout: 45 # longest green run 14.5 min
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -388,8 +396,10 @@ jobs:
       # own timeout and kill, which a process that cannot exit outlives
       # (TODOS.md: "The FUSE test can leave a test process that never
       # exits"). The job itself may run 6 hours, so the step timeout is
-      # what ends such a hang. -timeout 2m makes a stuck test print its
-      # goroutines first, so the log names it.
+      # what ends such a hang. With -timeout 2m a stuck test's goroutines
+      # are in the log by 3 minutes, so it names the test: from the test's
+      # own alarm, or from go test's SIGQUIT a minute later when a GC
+      # stop-the-world keeps the alarm from running.
       - name: Confined WASM worker as root (advisory)
         if: matrix.group == 'rest'
         continue-on-error: true
@@ -524,6 +534,7 @@ jobs:
     if: github.event_name == 'push' && needs.paths.outputs.go_main == 'true'
     name: sandboxd cgo build - ${{ matrix.suffix }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -575,6 +586,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -600,6 +612,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -629,6 +642,7 @@ jobs:
     if: needs.paths.outputs.go_main == 'true'
     name: wasmtime-engine (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -665,6 +679,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_main == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -735,6 +750,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.go_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -771,6 +787,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.caddy_plugin == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: caddymod
@@ -794,6 +811,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.java_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/java
@@ -834,6 +852,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.python_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/python
@@ -932,6 +951,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.typescript_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/typescript
@@ -978,6 +998,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.rust_sdk == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: sdk/rust
@@ -1020,6 +1041,7 @@ jobs:
   # never accepted without at least one test suite having run.
   baseline-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1045,6 +1067,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.installer_harness == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1109,6 +1132,7 @@ jobs:
     needs: paths
     if: needs.paths.outputs.operator == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1413,6 +1437,7 @@ jobs:
       - baseline-tests
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Fail unless the DCO check and baseline suite passed
         env:

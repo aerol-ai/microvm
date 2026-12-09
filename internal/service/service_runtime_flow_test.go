@@ -170,12 +170,17 @@ func (r *recordingRuntime) Inspect(_ context.Context, ref string) (*models.Sandb
 // setRunning makes Inspect of ref answer that sandbox id runs at ip, as a
 // driver does for a container it runs.
 func (r *recordingRuntime) setRunning(ref, id, ip string) {
+	r.setInspect(ref, &models.SandboxRuntimeState{SandboxID: id, ContainerID: ref, ContainerIP: ip, Status: models.SandboxStatusStarted})
+}
+
+// setInspect makes Inspect of ref answer st.
+func (r *recordingRuntime) setInspect(ref string, st *models.SandboxRuntimeState) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.inspect == nil {
 		r.inspect = map[string]*models.SandboxRuntimeState{}
 	}
-	r.inspect[ref] = &models.SandboxRuntimeState{SandboxID: id, ContainerID: ref, ContainerIP: ip, Status: models.SandboxStatusStarted}
+	r.inspect[ref] = st
 }
 
 func (r *recordingRuntime) ListManaged(_ context.Context) (map[string]*models.SandboxRuntimeState, error) {
