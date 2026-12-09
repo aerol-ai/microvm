@@ -143,6 +143,37 @@ func TestCreateSandboxRecordsPersistInsertStage(t *testing.T) {
 	}
 }
 
+// The store's three parts of the row write (store_insert_wait, _exec,
+// _commit) come on a timed Firecracker create, in that order, just before
+// svc_persist_insert, and together are no more than it: they are its
+// parts, so a live run can say whether the insert's time is the wait for
+// the one writer connection, the statements or the commit.
+func TestFirecrackerCreateSplitsTheInsert(t *testing.T) {
+	svc, _, rt := newPolicyHarness(t)
+	svc.cfg.EnableFirecracker = true
+	svc.admitter = nil
+	svc.SetFirecrackerRuntime(rt)
+	ctx, timing := createtiming.With(context.Background())
+	if _, err := svc.CreateSandbox(ctx, models.CreateSandboxRequest{Runtime: models.RuntimeFirecracker, Image: "docker://alpine"}); err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	var order []string
+	durs := map[string]float64{}
+	for _, st := range timing.Stages() {
+		if strings.HasPrefix(st.Name, "store_insert_") || st.Name == "svc_persist_insert" {
+			order = append(order, st.Name)
+			durs[st.Name] = st.DurMS
+		}
+	}
+	if got := strings.Join(order, " "); got != "store_insert_wait store_insert_exec store_insert_commit svc_persist_insert" {
+		t.Fatalf("stages %q, want the store's three parts then svc_persist_insert", got)
+	}
+	// Each is cut to the microsecond: the parts may be a few past the whole.
+	if parts := durs["store_insert_wait"] + durs["store_insert_exec"] + durs["store_insert_commit"]; parts > durs["svc_persist_insert"]+0.003 {
+		t.Errorf("the parts sum to %.3f ms, past svc_persist_insert's %.3f ms", parts, durs["svc_persist_insert"])
+	}
+}
+
 // persistStageNames are svc_persist and its parts.
 var persistStageNames = []string{"svc_persist_insert", "svc_persist_row", "svc_persist_domains", "svc_persist_egress", "svc_persist_log", "svc_persist_read", "svc_persist"}
 
