@@ -1,407 +1,866 @@
 # Plan: Firecracker v1.18.0 on the KVM backend
 
-Status: **DRAFT — awaiting review**
+Status: **DRAFT, revision 2, awaiting the owner's acceptance**
 Owner: firecracker runtime + service
-Date: 2026-12-09
-Replaces: owner requirement **R18** in `plans/security-gaps-m1-m4.md`
-("the KVM backend keeps v1.15.1"; lines 1260, 3030, 3184, 3390).
+Dates: first draft 2026-12-09. Revision 2 on 2026-12-10, after review and
+the owner's answers to Q5–Q10.
+Checked against: `main` at b14a6f6aefb9cbad0a2299d75c61d2ad5a9000ae. Line
+numbers are from that commit. Function names are the stable anchor.
+Replaces: owner requirement **R18** ("the KVM backend keeps v1.15.1") and
+**D16's two-binary rule** ("restore runs the binary the snapshot was made
+with, until no v1.15 snapshots remain"), both in
+`plans/security-gaps-m1-m4.md` (R18: lines 1260, 3180-3184 and 3390; D16:
+lines 2992-3031, superseded by R18 at 3029-3031).
 
 ---
 
 ## 1. Why
 
-The KVM backend runs Firecracker **v1.15.1**. The Nitro backend already
-runs **v1.18.0**, the newest release (2026-11-09).
+The KVM backend runs Firecracker **v1.15.1**. The Nitro backend already runs
+**v1.18.0**, the newest release (2026-11-09).
 
 - **v1.15 is out of support.** Firecracker stopped patching it on
-  2026-09-10, when v1.17 shipped (`docs/RELEASE_POLICY.md` in the
-  Firecracker repo). We get no more security fixes for the backend most
-  users run.
+  2026-09-10, when v1.17 shipped (*docs/RELEASE_POLICY.md* in the
+  Firecracker repo). The backend most users run gets no more security
+  fixes.
 - **Some fixes we lack touch code we depend on** (v1.16.0 to v1.17.0
   release notes):
-  - vsock: host-to-guest connections hung forever after a plain
-    pause/resume (#6100); vsock connections broke or timed out after a
-    snapshot restore (#5882, #5958). Every create and start talks to the
-    guest over vsock.
-  - The logger could deadlock the VMM and its API socket on `SIGPIPE`
-    (#6086).
-  - On Linux 6.18 hosts, CPU templates could hide features like eIBRS
-    from the guest (#6120).
-  - A TOCTOU race in the aarch64 jailer (#5956).
-- **One version for both backends** means one binary to track and patch.
+  - vsock: host-to-guest connections hung after a plain pause and resume
+    (#6100); connections broke or timed out after a snapshot restore
+    (#5882, #5958). Every create and start talks to the guest over vsock.
+  - The logger could deadlock the VMM and its API socket (#6086).
+  - On Linux 6.18 hosts, CPU templates could hide features like eIBRS from
+    the guest (#6120).
+  - A race in the aarch64 jailer (#5956).
+- **One supported version for both backends on x86_64** means one release
+  line to track and patch.
 
-## 2. Decisions (owner, 2026-12-09)
+## 2. Decisions
 
-| # | Decision |
-|---|---|
-| D1 | The KVM backend moves to Firecracker **v1.18.0**. This reverses R18. |
-| D2 | A KVM sandbox whose snapshot the new binary can't load **boots fresh from its kept disks**. Its files survive. Its running processes do not, as after a host reboot. Nodes ship one Firecracker binary. |
-| D3 | The KVM guest kernel moves from 5.10.245 to **6.18.65**. |
+| # | Date | Decision |
+|---|---|---|
+| D1 | 12-09 | The KVM backend on **x86_64** moves to Firecracker **v1.18.0**. This reverses R18. |
+| D2 | 12-09 | A KVM sandbox whose stop snapshot the node's binary can't load **boots fresh from its kept disks**. Its files survive. Its running programs do not, as after a host reboot. A node ships one Firecracker binary per backend. This drops D16's two-binary rule. |
+| D3 | 12-09 | The x86_64 KVM guest kernel moves from 5.10.245 to **6.18.65**. |
+| D4 (Q5) | 12-10 | **How existing nodes get it.** `aerolvm upgrade` (`sandboxd upgrade node`) also replaces firecracker, jailer and the guest kernel, each checked against a pinned SHA-256. `install.sh` and Ansible replace a kernel whose SHA-256 is the old pin, and keep an operator's own kernel. Kubernetes workers get them with the image swap (§4.6). |
+| D5 (Q6) | 12-10 | **Disks that were not flushed.** Before every pause of a guest that can't freeze its disk (`guest_flush` = `root_overlay` or `unsupported`), Stop runs `sync` in the guest over the agent's exec API. Stop gets a little slower for those guests; create is untouched. An upgrade pre-step also starts and stops each stopped, unflushed sandbox once, while v1.15.1 is still installed (§4.3). |
+| D6 (Q7) | 12-10 | **A move whose target can't load the snapshot** is refused at import. The target never boots it fresh. Placement prefers a target with the same snapshot format. A drain can wait; the operator's options are documented (§4.5). |
+| D7 (Q8) | 12-10 | **Two releases.** Release A stays on v1.15.1 and ships the format recording and checks, the fresh boot, the sync before pause, the pre-step and the upgrade-path changes. So every node knows the format before any node runs v1.18. Release B switches to v1.18.0 and kernel 6.18.65 (§7). |
+| D8 (Q9) | 12-10 | **arm64 stays on v1.15.1 and kernel 5.10.245** for now, because no arm64 live run is possible. Its pins do not change. |
+| D9 (Q10) | 12-10 | After a template is saved again for a new format, its **push state goes to `pending`**, so the registry serves the new copy. |
 
-The other options were considered and dropped:
-- **Two binaries** (keep v1.15.1 next to v1.18.0 until old snapshots are
-  gone): exact restores, but nodes keep an unsupported binary, and
-  packaging gets more complex.
-- **Pin bump only**: every KVM sandbox stopped under v1.15.1 would fail to
-  start.
+Options considered and dropped:
+
+- **Two binaries** (D16's rule: keep v1.15.1 next to v1.18.0 and pick per
+  snapshot). Exact restores, but nodes keep an unsupported binary, and
+  every package and installer carries two.
+- **Pin bump only.** Every KVM sandbox stopped under v1.15.1 would fail to
+  start, and so would every create from a template saved under it.
 
 ## 3. Facts this plan rests on
 
-Each was checked on 2026-12-09.
+### 3.1 Firecracker (checked 2026-12-09 and 2026-12-10)
 
-1. **v1.18.0 can't load a v1.15.1 snapshot.** The snapshot format version
-   (`SNAPSHOT_VERSION`, `src/vmm/src/persist.rs`) is 9.0.0 in v1.15.1,
-   10.0.0 in v1.16.0, 11.0.0 in v1.16.2 and 12.0.0 in v1.17.0 and v1.18.0.
-   A load fails when the major version differs, or when the snapshot's
-   minor version is newer (`src/vmm/src/snapshot/mod.rs:169`).
-   **A patch release can change the format too** (v1.16.2 did).
-2. **Firecracker can tell us whether it can read a snapshot.**
-   `firecracker --snapshot-version` prints the format it writes, for
-   example `v12.0.0`. `firecracker --describe-snapshot <state file>`
-   prints a snapshot's format. It reads the whole state using the
-   binary's own types, so for an older snapshot it fails instead of
-   printing the old version. "It failed" and "it printed an incompatible
-   version" both mean "this binary can't load it."
-3. **KVM Stop and Pause save a memory snapshot. Start restores it, with
-   no fallback.** See `restoreSandboxSnapshot`
-   (`internal/runtime/firecracker/sandbox_snapshot.go:500`) and
-   `LoadSnapshot` (`:696`). The stop folder also keeps copies of the root
-   disk and the overlay (`writeStopDir`, `:338`).
-4. **Nitro already boots fresh from kept disks.** `startNitro`
-   (`internal/runtime/firecracker/nitro.go:329`) copies the kept disks,
-   cold-boots, sends `post_resume`, hands over the env and adopts the
-   guest. The service always calls `StartWithIdentityEnv` with an env
-   loader (`internal/service/service.go:4371`), so KVM can get the env
-   the same way.
-5. **Template snapshots are saved to disk and kept for days** (GC TTL
-   168h, `internal/config/config.go:3045`). In cluster mode they are also
-   pushed to the cluster registry and pulled by other nodes
-   (`internal/service/template_push.go:66`).
-6. **There is already a pattern for templates that must be saved
-   again.** `ResaveTemplateSnapshotsForNestedVirtAtStart`
-   (`internal/service/template_health.go:171`) saves them one at a time in
-   the background at daemon start.
-7. **User-facing snapshots are not affected.** `CreateSnapshot` exports
-   the disk only (`sandbox_snapshot.go:38`), so it doesn't depend on the
-   Firecracker version.
-8. **Firecracker's CI kernels moved to dated folders.** There are no
-   `firecracker-ci/v1.16`, `v1.17` or `v1.18` folders. The v1.18
-   getting-started guide uses the newest `firecracker-ci/<YYYYMMDD>-<sha>-0/`
-   folder. The newest on 2026-12-09 is `20261209-90f750c9a2cf-0`, with
-   `vmlinux-6.18.65` for x86_64 and aarch64. Dated folders go back to
-   2026-01-07; Firecracker doesn't say how long it keeps them. The URL
-   shape our tools build, `firecracker-ci/<ci>/<arch>/vmlinux-<ver>`,
-   works with a dated folder name unchanged.
-9. **The 6.18.65 config keeps every option 5.10.245 had** on both arches:
-   VMGENID, IPV6, VSOCKETS, VIRTIO_VSOCKETS, VIRTIO_BLK/NET/MMIO/PCI,
-   OVERLAY_FS, EXT4, DEVTMPFS(_MOUNT), IP_PNP, CGROUPS, MEMCG and the
-   rest. It adds FUSE_FS and TUN. Firecracker supports 6.18 guests until
-   2028-06-01; 5.10 and 6.1 guests are past their minimum support dates.
-10. **6.18 already runs on Nitro.** The Nitro guest kernel is our own
-    6.18.62 build (`packaging/guest-kernel/nitro.env`), x86_64 only.
-11. **Our boot args need no change for 6.18.** They are
-    `console=ttyS0 reboot=k panic=1 pci=off nomodules quiet` on x86_64 and
-    `console=ttyAMA0 reboot=k panic=1 nomodules quiet` on arm64
-    (`internal/runtime/firecracker/driver.go:1830`).
-12. **The v1.16 clock change needs no code.** Since v1.16 the guest's
-    kvm-clock no longer jumps forward on restore unless `clock_realtime`
-    is set (#5809). toolboxd already sets the wall clock from the host on
-    `post_resume` (`cmd/toolboxd/quiesce_linux.go:112`).
-13. **The PATCH API is unchanged.** `PATCH /network-interfaces` in v1.18
-    still takes only rate limiters, so `network_overrides` on load stays
-    (`driver.go:1500`).
-14. **The release hashes are known.** The v1.18.0 tarballs' SHA-256 match
-    Firecracker's published `.sha256.txt` files and our existing
-    `FIRECRACKER_NITRO_SHA256_*` pins:
-    - `firecracker-v1.18.0-x86_64.tgz`: `1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd`
-    - `firecracker-v1.18.0-aarch64.tgz`: `2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2`
-    - `vmlinux-6.18.65` x86_64: `1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942`
-    - `vmlinux-6.18.65` aarch64: `3046c9a8fb739bbb56dda5321d63ab0fc293610c444a6268e28a193abc4f7541`
-    - `vmlinux-6.18.65.config` x86_64: `014085af24ebb9b284e54acc76ce1750c46b72c3987b67765487bb9c940acc07`
-    - `vmlinux-6.18.65.config` aarch64: `d313ba80382f7fb8a3de55473e024274c75579de27f2583396d818f05496d9b0`
+1. **v1.18.0 can't load a v1.15.1 snapshot.** The snapshot format
+   (`SNAPSHOT_VERSION`, *src/vmm/src/persist.rs*) is 9.0.0 in v1.15.1,
+   10.0.0 in v1.16.0, 11.0.0 in v1.16.2, and 12.0.0 in v1.17.0 and v1.18.0.
+   A load needs the same major version and a snapshot minor version no
+   newer than the binary's (*src/vmm/src/snapshot/mod.rs:169-170* at
+   v1.18.0). A patch release can change the format (v1.16.2 did).
+2. **Firecracker reports formats.** `firecracker --snapshot-version` prints
+   the format the binary writes, such as `v12.0.0`.
+   `firecracker --describe-snapshot <state file>` prints a file's format,
+   but it reads the whole state with the binary's own types
+   (`get_format_version`), so for an older format it fails instead of
+   printing it. Both flags exist in v1.15.1 and v1.18.0
+   (*src/firecracker/src/main.rs*).
+3. **`enable_diff_snapshots` is deprecated.** It has been marked
+   "(Deprecated)" since v1.13.0 and is still accepted by v1.15.1 and
+   v1.18.0. Its replacement, `track_dirty_pages`, is accepted on
+   `PUT /snapshot/load` by both (each tag's `firecracker.yaml`, schema
+   `SnapshotLoadParams`). We send the deprecated one today
+   (`pkg/firecracker/types.go:228`).
+4. **The API calls we use did not change** between v1.15.1 and v1.18.0:
+   `PATCH /drives/{id}` (post-boot only), `PUT /cpu-config` with the same
+   `CpuConfig` schema, and `PATCH /network-interfaces`, which still takes
+   only rate limiters, so the TAP is still rebound with `network_overrides`
+   on load (`internal/runtime/firecracker/driver.go:1590`). v1.18 adds
+   optional load fields we don't set: `vsock_override`, `clock_realtime`,
+   `huge_pages`.
+5. **The clock change needs no code.** Since v1.16 the guest's kvm-clock no
+   longer jumps forward on restore unless `clock_realtime` is set (#5809).
+   toolboxd sets the wall clock from the host on `post_resume`
+   (`cmd/toolboxd/quiesce_linux.go:117`).
+6. **Kernel 6.18.** v1.17.0 added official 6.18 guest support (#6013,
+   #6017, #6021). Firecracker's CI kernels moved to dated folders: there
+   are no firecracker-ci/v1.16, v1.17 or v1.18 folders. The newest on
+   2026-12-09 is `20261209-90f750c9a2cf-0`, with `vmlinux-6.18.65` for
+   x86_64 and aarch64. Dated folders go back to 2026-01-07; Firecracker
+   doesn't say how long it keeps them. The 6.18.65 config keeps every
+   option 5.10.245 had that we need (VMGENID, IPV6, VSOCKETS,
+   VIRTIO_VSOCKETS, VIRTIO_BLK/NET/MMIO/PCI, OVERLAY_FS, EXT4,
+   DEVTMPFS(_MOUNT), IP_PNP, CGROUPS, MEMCG and the rest) and adds FUSE_FS
+   and TUN. 6.18 already runs on Nitro (our own 6.18.62 build,
+   `packaging/guest-kernel/nitro.env`).
+7. **Hashes** (computed from the downloads; the tarball hashes equal
+   Firecracker's `.sha256.txt` files and our `FIRECRACKER_NITRO_SHA256_*`
+   pins at `packaging/images/versions.env:54-55`; the binary hashes equal
+   the tarballs' own `SHA256SUMS`):
+
+   | File | SHA-256 |
+   |---|---|
+   | `firecracker-v1.18.0-x86_64.tgz` | `1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd` |
+   | `firecracker-v1.18.0-aarch64.tgz` (recorded, not used: D8) | `2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2` |
+   | `firecracker-v1.18.0-x86_64` (binary in the tarball) | `b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba` |
+   | `jailer-v1.18.0-x86_64` (binary in the tarball) | `ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460` |
+   | `firecracker-v1.18.0-x86_64.tgz.sha256.txt` | `742bd137d135e55498fb11b21d0b3cf625c5e9e6cb3a4f86f7a3bba5df6e6758` |
+   | `vmlinux-6.18.65` x86_64 | `1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942` |
+   | `vmlinux-6.18.65.config` x86_64 | `014085af24ebb9b284e54acc76ce1750c46b72c3987b67765487bb9c940acc07` |
+
+### 3.2 This repo (main b14a6f6aefb9cbad0a2299d75c61d2ad5a9000ae)
+
+8. **KVM Stop and Pause save a memory snapshot; Start restores it with no
+   fallback.** `PauseSandbox` calls `stopSandboxLocked`
+   (`internal/service/lifecycle.go:32`). In the driver,
+   `stopToSandboxSnapshot` (`internal/runtime/firecracker/sandbox_snapshot.go:161`)
+   sends `pre_snapshot` (:203), runs `freezeForStop` (:207), pauses the VM
+   (:211) and writes the stop folder (`writeSandboxSnapshot` :244 →
+   `writeStopDir` :353), which also keeps copies of the root disk and the
+   overlay. Start runs `restoreSandboxSnapshot` (:520) →
+   `configureSandboxSnapshotRestore` (:703) → `LoadSnapshot` (:732). Its
+   unwind only shuts the VMM down (:556); it has no `vm_hold.go` step.
+9. **Some guests can't freeze their disk.** toolboxd refuses `freeze_fs` on
+   an overlay root and returns before its `sync` (`cmd/toolboxd/vsock.go:436`
+   returns before :443). The driver records `guest_flush=root_overlay`;
+   an agent from before `freeze_fs` gives `unsupported`
+   (`freezeForStop`, `sandbox_snapshot.go:285`). Stop goes on: the restore
+   brings the memory back, and the memory holds the writes the disk lacks.
+   A fresh boot has no memory to bring back.
+10. **Nitro already boots fresh from kept disks.** `stopNitro`
+    (`internal/runtime/firecracker/nitro.go:184`) reads the VM's shape with
+    `GET /machine-config` (:235). `startNitro` (:329) copies the kept
+    disks, boots, adopts the guest (:477) and hands over the env from
+    `loadEnv`. After it, the driver starts the guest's port list afresh
+    with `d.allowed.Fresh` (`driver.go:2020-2024`). The service passes
+    `s.adoptEnvLoader(sandbox)` (`internal/service/egress_inspect.go:299`)
+    to every `StartWithIdentityEnv` (`internal/service/service.go:4469`).
+11. **The sandbox record's size is not always the VM's size.** Snapshot
+    clones, warm-pool VMs and `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT`
+    creates run with the template's CPU and memory
+    (`internal/runtime/firecracker/guest_command.go:29-30`). A template is
+    saved with the node's template size (`internal/service/template.go:368-369`).
+12. **A template boot already exists.** A create with a command from a
+    template with a snapshot boots the template's disks as its snapshot VM
+    had them: `templateBoot{sharedRoot: true, rootOverlay: …}`
+    (`driver.go:1029`, type at `guest_command.go:133`). A template with no
+    snapshot instead gets a private copy of the whole rootfs
+    (`copyRootfsPrivate`, `driver.go:999`).
+13. **Templates.** The re-save sweep runs at daemon start
+    (`pkg/daemon/daemon.go:1179-1184` → `ResaveTemplateSnapshotsForNestedVirtAtStart`,
+    `internal/service/template_health.go:171`). Its scan is synchronous and
+    finishes before the API serves (`daemon.go:1340`); the re-saves run in
+    the background, one at a time. `SwapTemplateSnapshot`
+    (`internal/store/store.go:5032`) does not touch `push_state`.
+    `MarkTemplatePushPending` (`store.go:5144`) moves only `active` rows.
+    On the create path, `templateResolverAdapter.Resolve`
+    (`daemon.go:2467`) calls `EnsureTemplateLocal` (`daemon.go:2498`),
+    which pulls a template another node pushed. The warm pool lists
+    templates through `ListWarmableTemplates` (`daemon.go:2594`), which
+    already skips a nested-virt mismatch (:2609) and a template without an
+    overlay (:2615).
+14. **Moves.** A move stops the sandbox on the source (which writes its
+    snapshot), carries the stop folder, and the target starts it
+    (`internal/service/snapshot_move.go`, header). `snapshotTargetFits`
+    (`internal/cluster/snapshot_move.go:286`) already refuses a target of
+    another CPU type (:301) or another sandboxd build (:303).
+    `moveManifestRefusal` (`internal/runtime/firecracker/nitro_move.go:30`)
+    runs at export (`sandbox_move.go:72`) and at import as soon as the
+    manifest arrives (`sandbox_move.go:259`); the manifest comes first, the
+    memory file after the state file (`sandboxMoveFiles`, :42).
+15. **Upgrades.** The running sandboxd runs the upgrade: single-node
+    `Local.Start` launches `os.Executable()` (`internal/nodeupgrade/local.go:29`,
+    :190); the cluster's apply step launches the installed sandboxd
+    (`internal/cluster/upgrade_node.go:535`). Roles today are sandboxd,
+    toolboxd, caddy and the root helper (`internal/nodeupgrade/request.go:21-30`),
+    with sandboxd swapped last. The upgrader has a `BeforeStop` hook that
+    runs after staging and before sandboxd stops
+    (`internal/nodeupgrade/upgrade.go:57-62`, :238); today it keeps Raft
+    quorum (`cmd/sandboxd/upgrade.go:183`). `install.sh` hands its files to
+    the installed `sandboxd upgrade node` when it has the command
+    (`prepare_upgrader_handoff`, `scripts/install.sh:3278`). `release.json`'s
+    `upgrade_from_min` is enforced by the upgrader (`upgrade.go:622`) and
+    the cluster rollout (`checkSkew`, `internal/cluster/rollout.go:648`);
+    its value lives in `cmd/releasemeta/policy.go:12`.
+16. **Installers today.** `install.sh` replaces firecracker and jailer when
+    their `--version` differs (`install_firecracker_release`, :3897) and
+    keeps any kernel already there (`install_firecracker_kernel`, :3925).
+    Ansible and Terraform check the tarball only against upstream's own
+    `.sha256.txt`, which comes from the same place as the tarball
+    (`Ansible/playbooks/configure-ops.yml:613-621`,
+    `Terraform/templates/bootstrap.sh.tftpl:896`). Ansible downloads the
+    kernel with `force: no` and no checksum (`configure-ops.yml:683-706`).
+    Terraform downloads it with no check (`bootstrap.sh.tftpl:915-918`),
+    and its mirror has no kernel case (`mirror_path_for`, :117-134). The
+    S3 mirror holds no kernels today (`download_pins`, `install.sh:389`,
+    lists none). Any change to a node's rendered
+    bootstrap replaces the node at the next `terraform apply`
+    (`user_data_replace_on_change`, `Terraform/nodes.tf:62`, :327).
+17. **Kubernetes.** The operator swaps the agent container's image in place
+    (`swapAgent`, `operator/internal/controller/node_controller.go:687`,
+    called at :227 after `prePull`). That image holds the KVM firecracker
+    and jailer in `/usr/local/bin` and the kernel in /opt/aerolvm/firecracker
+    (`packaging/images/aerolvm.Dockerfile:193`, :196; chart
+    `charts/aerolvm/templates/_workerpod.tpl:664`). Sandboxes keep running
+    through the swap (`docs/src/content/docs/kubernetes/operations.mdx:83`).
+18. **Jail and seccomp.** The jailer gets `--id`, `--exec-file`, `--uid`,
+    `--gid`, `--chroot-base-dir`, then `--api-sock`
+    (`jailerArgv`, `internal/runtime/firecracker/jailer.go:94`). No
+    `--no-seccomp` or `--seccomp-filter` is passed anywhere, so
+    Firecracker's built-in seccomp filter is on. Every boot hides nested
+    virtualization with `PUT /cpu-config` (`configureGuestCPU`,
+    `internal/runtime/firecracker/nested_virt.go:64-68`).
+19. **User-facing snapshots are not affected.** `CreateSnapshot` exports
+    the disk only, so it doesn't depend on the Firecracker version.
 
 ## 4. Design
 
-### 4.1 "Can this binary load this snapshot?"
+### 4.1 Record and check the snapshot format (Release A)
 
-One driver helper answers it, used by sandbox restores (§4.2) and
-templates (§4.3).
+**The binary's format.** The driver asks the binary once per sandboxd
+process: `firecracker --version` and `firecracker --snapshot-version`. It
+uses the lazy-bootstrap pattern (`atomic.Bool` latch plus a `sync.Mutex`
+single-flight, as in `Service.EnsureLayer4Ready`); a failed probe is not
+latched. `requireFirecrackerVersion` (`driver.go:2382`) reads the latched
+version instead of running its own `--version`, so the startup health check
+(`validateVMGenIDCapability`, `driver.go:2370`) and `nitroHealth` share the
+one probe. The probe runs at daemon start on a Firecracker node, next to
+the template sweep (`pkg/daemon/daemon.go:1179`) and before the API serves.
+The create path never runs it: with no answer latched it behaves as today
+and starts a background probe.
 
-- **The binary's format.** The driver runs `firecracker --snapshot-version`
-  once and caches the answer. It uses the repo's lazy-bootstrap pattern:
-  an `atomic.Bool` latch plus a `sync.Mutex` single-flight, as in
-  `Service.EnsureLayer4Ready`. A failed run is not cached, so the next call
-  tries again.
-- **A snapshot's format.** At Stop, after the state file is written, the
-  driver runs `firecracker --describe-snapshot <state>` and records the
-  answer in the stop manifest as `snapshot_format`, for example
-  `"v12.0.0"`. If the binary can't read the file, the field is left
-  empty. That happens with a VMM adopted from before an upgrade, which is
-  still the old process.
-- **The rule** is Firecracker's own: the major versions are equal, and
-  the snapshot's minor version is not newer than the binary's.
-- **A manifest without the field** (every stop written before this
-  change) is checked once at Start, with `--describe-snapshot`.
+**A VM's format.** When a VM is recorded (`register`,
+`internal/runtime/firecracker/vmm_adopt.go:134`), the latched format goes
+into `vmmRecord` as `snapshot_format`, next to `nested_virt` (:106). Stop
+copies it into the manifest. A VM adopted after an upgrade is still the old
+process, and its record still names the old format, so its stop records the
+right one. A record written before Release A has no format, so its stop
+records none. sandboxd never parses the state file the VMM wrote.
 
-Stop pays for one extra exec. Start pays nothing when the manifest has
-the field: it compares two strings.
+If the binary file on disk changes while sandboxd runs (an installer that
+replaces it before the restart), a new VM would run the new binary under the
+old latch. So at spawn the driver compares the binary's file identity
+(inode, size, modification time; one `stat`, no exec) with what it probed.
+On a change it records the VM's format as unknown and probes again in the
+background.
 
-### 4.2 KVM Start: fresh boot from kept disks
+**Shape and layout at Stop.** After the pause, Stop reads
+`GET /machine-config`, as `stopNitro` does, and records `vcpu_count` and
+`mem_size_mib` (existing manifest fields, `sandbox_snapshot.go:50-51`). The
+disk layout comes from the VM's record, filled when the VM was made:
+`root_read_only` and `root_overlay`. Stop also records `guest_sync` (§4.3).
+Older releases ignore the new fields (the manifest is read without
+`DisallowUnknownFields`).
 
-`restoreSandboxSnapshot` runs the check before `LoadSnapshot`.
+**The rule** is Firecracker's: same major version, and the snapshot's minor
+version not newer than the binary's. One small function, tested by table.
 
-- **The binary can load it**: restore as today. No change.
-- **It can't**: boot the VM fresh from the kept disks.
+**A manifest with no format** (every stop before Release A) is checked once
+at Start with `firecracker --describe-snapshot <state>`:
 
-The fresh boot reuses `startNitro`'s steps. Both become one function,
-`bootFromKeptDisks`, with the Nitro-only parts behind `d.nitro()`: the
-enclave budget, measured boot and the out-of-resources mapping. The kept
-disks are copied, never booted in place. A failed boot leaves them as
-they were, and the sandbox stays stopped.
+- with a 10-second timeout;
+- as the jailer's user and group when sandboxd runs as root (in privilege
+  mode split, sandboxd is already an unprivileged user and runs it as
+  itself);
+- it prints a format this binary can load → restore as today;
+- it prints another format, or exits with an error → fresh boot (§4.2);
+- it times out or can't run → Start fails with a retryable error, and
+  nothing is changed.
 
-A fresh boot needs things a restore gets from the snapshot. Here is where
-each one comes from:
+**Also in Release A:** the three loads send `track_dirty_pages` instead of
+the deprecated `enable_diff_snapshots` (`pkg/firecracker/types.go:228`;
+callers `driver.go:1659`, `sandbox_snapshot.go:738`,
+`internal/runtime/firecracker/warmspawn.go:302`). Same meaning, accepted by
+both versions (fact 3).
+
+### 4.2 Fresh boot from kept disks (Release A)
+
+`restoreSandboxSnapshot` runs the §4.1 check before it spawns anything.
+
+- **The binary can load it:** restore as today. No change.
+- **It can't:** boot the VM fresh from the kept disks.
+
+The fresh boot is `startNitro`'s steps made common, as one function,
+`bootFromKeptDisks`. The Nitro-only parts stay behind `d.nitro()`: the
+enclave budget (`reserveNitro`), measured boot, the out-of-resources
+mapping and the `Cold` manifest. The kept disks are copied to the stage,
+never booted in place.
+
+Where each input comes from:
 
 | Input | A restore gets it from | A fresh boot gets it from |
 |---|---|---|
-| vCPU, memory | the snapshot | the sandbox record (`CPU`, `MemoryMB`) |
-| env | the snapshot's memory | `loadEnv`, already passed to `StartWithIdentityEnv` |
-| toolbox token | adopt | the same adopt (`adoptRemedyColdStart`) |
-| network | `post_resume` | kernel `ip=` arg plus `post_resume`, as `startNitro` does |
-| `container_command` | the running process | the sandbox record; boot arg plus `start_command` (`guest_command.go`) |
-| disk layout | the snapshot | the manifest (new fields, below); for older manifests, the template row |
+| vCPU, memory | the snapshot | the manifest's `vcpu_count` and `mem_size_mib` (Release A on). For an older manifest, the sandbox record's `CPU` and `MemoryMB` (Q1). |
+| env | the snapshot's memory | `loadEnv` only, the service's `adoptEnvLoader`, so egress secrets that are withheld stay placeholders (hardening). Nothing else is read for env. A start with no loader (`Start`, `StartWithIdentity`) refuses a fresh boot with a clear error. |
+| toolbox token | adopt | the same adopt, as `startNitro` does |
+| network | `post_resume` | the kernel `ip=` arg plus `post_resume`, as `startNitro` does |
+| allowed ports | the manifest's list (`d.allowed.Set`, `sandbox_snapshot.go:640`), because the restored agent still holds it | `d.allowed.Fresh` after the boot, as the Nitro start does. Never the manifest's list: a freshly booted agent holds none, and the service pushes the current one. |
+| `container_command` | the running process | the record's `ContainerCommand`, on the boot line plus `start_command`, as a template boot does |
+| disk layout | the snapshot | the manifest's `root_read_only` and `root_overlay`. For an older manifest, the template row (Q1). |
+| nested virtualization | the snapshot's CPU | `configureGuestCPU`, as on any boot: the node's current setting |
 
-The service hands the record's fields to the driver in a new context
-value, `runtime.WithStartSpec`, next to the existing
-`WithAddressObserver` and `WithCreateOwner`. It carries `CPU`,
-`MemoryMB`, `TemplateID` and `ContainerCommand`. Only the Firecracker
-driver reads it, and only on a fresh boot. The runtime interfaces don't
-change.
+The service hands the record's fields to the driver in a new context value,
+`runtime.WithStartSpec`, next to `WithAddressObserver` (`internal/runtime/address.go:40`)
+and `WithCreateOwner` (`internal/runtime/owner.go:13`). It carries `CPU`,
+`MemoryMB`, `TemplateID` and `ContainerCommand`. It is set once, in
+`startSandboxLocked` (`service.go:4315`, next to `startCtx` at :4450), so
+every start gets it: a user start (`service.go:4299`, `lifecycle.go:85`),
+restart on failure (`restart_on_failure.go:301`), serverless wake
+(`serverless.go:775`, :783), decommission (`decommission.go:556`) and a
+moved-in start (`snapshot_move.go:782`). Only the Firecracker driver reads
+it, and only on a fresh boot. No runtime interface changes.
 
-**Disk layout.** KVM creates come in four shapes. A fresh boot must
-attach the disks the way the create did:
+**Disk layout.** A fresh boot attaches the disks the way the create did:
 
 | Create shape | Root disk | Overlay disk | Fresh boot |
 |---|---|---|---|
-| Image cold boot | own copy, read-write | data disk, if `overlay_size_gb` | as `startNitro` does |
-| Template without a snapshot | own copy, read-write | data disk, if any | same as above |
-| Template snapshot load, or warm-pool clone | template rootfs, read-only | the root's write layer, if the template has an overlay image | `templateBoot{sharedRoot, rootOverlay}` |
-| Template boot with `container_command` | template rootfs, read-only | the root's write layer | same as above, plus the command |
+| Image cold boot | own copy, read-write | data disk, if `overlay_size_gb` | plain boot |
+| Template without a snapshot | own copy, read-write | data disk, if any | plain boot |
+| Template snapshot load, or warm-pool clone | template rootfs, read-only | the root's write layer, when the template has an overlay image | `templateBoot{sharedRoot, rootOverlay}` |
+| Template boot with `container_command` (`CommandFromSnapshot` off) | template rootfs, read-only | the root's write layer | same, plus the command on the boot line |
+| `CommandFromSnapshot` create (snapshot load, command over vsock) | template rootfs, read-only | the root's write layer | same, plus the command on the boot line; size from the manifest (the template's) |
 
-The last two rows matter most. A template sandbox keeps the user's file
-changes on its overlay disk. Booted without `aerolvm.root_overlay`, those
-changes would seem to be gone. So:
+A template sandbox keeps the user's changes on its overlay disk. Booted
+without `aerolvm.root_overlay`, those changes would seem gone. The layout
+fields make that explicit from Release A on.
 
-- **From PR 1 on, Stop records the layout** in the manifest:
-  `root_read_only` and `root_overlay`. The driver knows both when it
-  creates the VM, and keeps them in the VM's record, which survives a
-  sandboxd restart (`vmmRecord`, `vmm_adopt.go:90`; it already keeps
-  `nested_virt` the same way).
-- **Manifests from before PR 1** don't have them. The driver works out
-  the layout from the sandbox's `TemplateID` and the template row: a
-  template with a snapshot and an overlay image means a read-only root
-  with an overlay. See open question Q1 for the cases where this guess
-  can be wrong.
+**Failure path.** The fresh boot uses the create path's unwind
+(`cleanupVMM`, `driver.go:891-921`): `stopVM`, and for a VM that won't stop,
+`holdSandboxVM` (`internal/runtime/firecracker/vm_hold.go`, #1697), which
+keeps the slot, the rules and an address block until the VM is gone, and
+refuses a retry meanwhile (`heldIDError`). Not `startNitro`'s plain defers.
+A start never writes to the kept folder, so a failed fresh boot leaves it
+byte for byte as it was, and the sandbox stays stopped. Nitro starts get
+the same unwind through the shared function. The Nitro tests guard that
+refactor (§8).
 
-**Disks that were not flushed.** Stop goes ahead even when the guest
-could not flush and freeze its disk: the restore brings back the
-memory, which holds the missing writes (`GuestFlush`,
-`sandbox_snapshot.go:41`). A fresh boot can't do that. Writes made just
-before such a stop are lost, and ext4 replays its journal. The fresh boot
-still goes ahead, and logs an `audit` line naming the sandbox. See Q2.
+**What users see.** Start succeeds. The sandbox's files are there and
+`container_command` runs again. Programs that were running at the stop are
+gone. The start logs `firecracker start: booted fresh from its kept disks`
+with the reason (`snapshot format v9.0.0, binary v12.0.0`) and counts it in
+`aerolvm_firecracker_fresh_boot_starts_total` (expvar, like
+`aerolvm_firecracker_nested_virt_kept_starts_total` at `nested_virt.go:49`).
+The next Stop writes a snapshot in the binary's format, and the old folder
+is replaced by the existing rename swap.
 
-**What users see.** Start succeeds, the sandbox's files are there, and
-`container_command` runs again. Processes that were running at the stop
-are gone. The start logs `firecracker start: booted fresh from its kept
-disks` with the reason (`snapshot format v9.0.0, binary v12.0.0`) and
-counts it in a new expvar counter, `firecracker_fresh_boot_starts`.
+**Why it ships in Release A.** On Release A it never fires in normal use:
+the formats match. It fires after a rollback from B to A (A then meets v12
+snapshots) and on a node where an operator put in another binary. That is
+what makes a rollback safe.
 
-**After the fresh boot**, the next Stop writes a v12 snapshot as usual.
-The old folder is replaced by the existing rename swap.
+### 4.3 Sync before pause, and the pre-step (Release A, D5)
 
-### 4.3 Template snapshots
+**Sync before pause.** When `freezeForStop` returns `root_overlay` or
+`unsupported`, Stop runs `sync` in the guest before the pause, through the
+agent's exec API (`POST /process/execute`, `cmd/toolboxd/main.go:631`),
+which old template agents also have. It goes to the guest's address with
+the sandbox's token (`guestToolboxAddr`,
+`internal/runtime/firecracker/allowed_ports.go:60`), bounded by
+`guestSyncTimeout` (1 minute, `sandbox_snapshot.go:273`). The manifest
+records `guest_sync`: `done`, `failed` or `skipped`.
+
+- **How the driver gets the token.** `stopSandboxLocked`
+  (`internal/service/serverless.go:204`) puts the sandbox's guest address
+  and token in the stop's context (a new runtime context value) before
+  `rt.Stop` (:242). The token stays in memory for that call; it is never
+  written to disk. Every user, lifecycle, ownership-lease, decommission and
+  move stop goes through `stopSandboxLocked` (`decommission.go:491`,
+  `lifecycle.go:57`, `ownership_lease_runtimes.go:381`, `service.go:4685`,
+  :8383). The rollback stops right after a failed start
+  (`service.go:4537-4578`, `events.go:537`) don't pass it; they record
+  `skipped`.
+- **What's still lost.** Writes made between the sync and the pause (a few
+  milliseconds) are lost on a fresh boot. ext4 replays its journal.
+- **A failed freeze** (`guest_flush=failed`) gets no extra step: toolboxd already ran its
+  sync before it tried to freeze (`vsock.go:443`), unless it timed out.
+- **Cost.** Only for those guests, at Stop: a few milliseconds when little
+  is dirty, up to the 1-minute bound. Create is untouched.
+
+**The pre-step.** Stops made before Release A are not synced. So Release A
+adds one service operation: find the stopped KVM sandboxes whose manifest
+has neither `guest_flush=done` nor `guest_sync=done`, and start and stop
+each one once, so the stop syncs it.
+
+- One at a time, under the sandbox's lifecycle lock, through the service's
+  own start and stop. It keeps the stop's reason and wake setting, and
+  marks the events with the reason `upgrade-flush`.
+- Bounded: a total time budget (10 minutes by default, a setting). What is
+  left falls back to Q2's rule.
+- It runs before anything is swapped. On the A→B upgrade that means
+  v1.15.1 is still installed, so the old snapshots restore normally first.
+- Side effect: each such sandbox runs for a few seconds. Its programs do
+  whatever they do in that time (Q11).
+
+The operation is one admin route on the node's API, for operators and the
+CLI only, like the node upgrade routes (`pkg/api/v1/routes.go:357-363`);
+the `/add-v1-endpoint` skill applies. Who runs it, before anything is
+replaced:
+
+| Path | How |
+|---|---|
+| `aerolvm upgrade`, single node and cluster rollout, and a by-hand `sandboxd upgrade node` | the upgrader's `BeforeStop` hook asks the local sandboxd to run it and waits, as the quorum guard asks it today (`cmd/sandboxd/upgrade_quorum.go:115`). The upgrader runs in its own unit, so no leader request is held open. |
+| `install.sh` re-run | it hands its files to the installed `sandboxd upgrade node` (fact 15), so the same hook runs |
+| Ansible | B's playbook runs the installed sandboxd's new `sandboxd upgrade prepare` command on each Firecracker node first, when the binary has it |
+| Kubernetes | the operator asks the worker's sandboxd to run it after `prePull` and before `swapAgent` (§4.6) |
+
+A node upgraded another way (binaries copied by hand) skips it, and Q2's
+rule applies.
+
+### 4.4 Templates (Release A, D9)
 
 A template snapshot the binary can't load would make every create from
 that template fail at `LoadSnapshot`.
 
-- **At daemon start**, the existing resave sweep also runs the §4.1 check
-  on each ready template's state file. `templateNeedsResave` gets one
-  more reason: "this binary can't load it." The sweep already runs
-  before the API serves, saves one template at a time in the background,
-  and keeps the template in service.
-- **Until a template is saved again**, the service's template resolver
-  returns `HasSnapshot=false` for it. Creates then cold-boot from the
-  template's rootfs, slower but working, as for a `ready_no_snapshot`
-  template. The warm pool skips it, as it already does for a nested-virt
-  mismatch. The resolver reads an in-memory set that the sweep filled, so
-  the create path does no exec and no I/O.
-- **A template pulled from the cluster registry** is checked once when
-  it is pulled. A node can get a template saved by a different
-  Firecracker version during a rolling upgrade.
+- **Record the format.** A new column, `snapshot_format`, on
+  `firecracker_templates` (idempotent `ALTER`, the `/add-store-column`
+  skill), and the same field in the template's own manifest
+  (`templateManifest`, `internal/service/template.go:440`) and in the
+  registry artifact's manifest (`TemplateArtifactManifest`,
+  `internal/service/template_push.go:118`, `omitempty`, so
+  `TemplateArtifactSchemaVersion` stays 1 and older nodes ignore it). It is
+  written from the latched format whenever a template snapshot is saved.
+- **Rows from before Release A** have none. The start sweep's synchronous
+  scan runs `--describe-snapshot` once for each such ready template (10 s
+  timeout) and stores the answer. Once per template, ever. A pulled
+  artifact with no format is described once in `PullOnce`
+  (`internal/service/template_pull.go:86`), after extraction and before
+  the rename into place: that path already waits on a registry pull.
+- **On create** the resolver passes the format in `TemplateResolution`, and
+  the driver compares it with the latched format: a string compare. On a
+  mismatch the create uses the existing template boot,
+  `templateBoot{sharedRoot: true, rootOverlay: <has overlay image>}`, with
+  the request's CPU and memory, and skips the warm pool. Not
+  `HasSnapshot=false`: that path copies the whole rootfs
+  (`copyRootfsPrivate`) and boots a different disk layout than the
+  template's clones have.
+- **One background re-save per template.** A per-template single-flight
+  (an atomic flag plus `withTemplateSnapshotLock`) runs
+  `resaveTemplateSnapshotLocked` (`template_health.go:248`). The start
+  sweep starts it (`templateNeedsResave`, :227, gets a "format" reason),
+  and so does the first create that meets a mismatch (a pulled template).
+- **The warm pool** skips a mismatched template in `ListWarmableTemplates`,
+  next to the nested-virt filter (`daemon.go:2609`).
+- **Push the new copy (D9).** Only for a template this node built: its
+  row's `registry_ref` is blank, while a pulled row names the registry
+  copy it came from (`daemon.go:2491`). For such a row,
+  `SwapTemplateSnapshot`'s `UPDATE` also moves `push_state` from `active`
+  to `pending`, in the same statement, so a crash can't leave a re-saved
+  template unpushed. The re-save then wakes the push worker
+  (`kickTemplateArtifactPushReconciler`, `service.go:5401`), as the build
+  path does after `markTemplateForPush` (`service.go:5382`,
+  `template.go:416`). A push already running when the swap lands must
+  push again: when it finishes, the pusher sets the row `active` only if
+  the row's checksum is still the one it pushed, and `pending` otherwise.
+  A node that pulled the template saves its own copy again and pushes
+  nothing, so two nodes on different formats during a rollout don't
+  fight over the registry copy. The nested-virt re-save gets the same
+  push, which it lacks today.
+- **Metric:** `aerolvm_firecracker_template_format_boots_total`, the
+  creates that booted because of a format mismatch.
 
-### 4.4 Moves and rolling upgrades
+### 4.5 Moves (Release A, D6)
 
-No change to Raft, the FSM, placement or gossip. Moves carry stopped
-sandboxes only (`sandbox_move.go`). The target restores at the next
-Start, so §4.2's check covers moves with no extra code.
+The mixed case is not "another sandboxd build": `snapshotTargetFits`
+already refuses that. It is the same build with a different Firecracker
+on the target, for example an operator's own binary, or a node whose
+binary changed outside the upgrader.
 
-| Situation | What happens |
+- **Gossip.** `capacity.Snapshot` (`pkg/capacity/capacity.go`) gets the
+  node's latched format (`omitempty`, KVM nodes only). No Raft or FSM
+  change.
+- **Placement.** `snapshotTargetFits` refuses a target whose format can't
+  load the source's. A target that reports none is refused when the
+  source reports one ("unknown is refused", as for KMS fingerprints).
+  `pickSnapshotTarget` (`internal/cluster/snapshot_move.go:390`) first
+  tries targets with the same format, then any that can load it. The
+  second pass runs only when the first finds none, as `otherKMSKeyTakes`
+  does.
+- **Import.** For a KVM memory snapshot, `moveManifestRefusal` refuses a
+  manifest whose format this binary can't load. It runs at export and at
+  import, before the memory file arrives. A manifest with no format (a stop
+  from before Release A) gets one at export: the source describes its
+  state file once. The target refuses an empty format. The target never
+  boots a moved sandbox fresh.
+- **After a refusal** the existing rule holds: the sandbox starts again
+  where it was. On the source it restores, or boots fresh by §4.2.
+- **A drain can wait (D6).** Such a sandbox counts as "cannot move yet"
+  (`operations.mdx`, "Replace a machine"). The operator's options, in the
+  docs:
+  1. Bring the targets to the same release and pins (the normal case).
+  2. Start and stop the sandbox once on its own node. Its snapshot then
+     has the node's format.
+  3. Let the decommission deadline stop it in place. As with any sandbox
+     that can't move today, it is lost with the machine.
+  4. Destroy it.
+- **Cluster correctness.** No FSM change, so no replay or split-brain
+  risk. The new gossip field is ignored by older nodes. A leader change
+  only re-reads gossip. Single-node mode (`EnableCluster=false`) never
+  moves. Regression tests go next to `internal/cluster/snapshot_move.go`,
+  in the style of `TestSnapshotTargetFitsKMSFingerprint`.
+
+### 4.6 Upgrade paths (D4)
+
+**`aerolvm upgrade` (Release A code; it runs the A→B upgrade).**
+
+- New roles: `firecracker`, `jailer`, `kernel`, `kernel_config`. Their paths
+  come from the env file: `SB_FIRECRACKER_BINARY`, `SB_JAILER_BINARY`,
+  `SB_FIRECRACKER_KERNEL` and that path plus `.config`
+  (`ResolvePaths`, `internal/nodeupgrade/paths.go:127`).
+- Where the files come from: each release ships the four files per CPU
+  type as release assets, listed in `checksums.txt`. The upgrader checks
+  each against its `--sha256`, as for sandboxd. The asset pattern
+  (`request.go:74`) and the rollout's file list accept them, and servers
+  can copy them to other nodes, so an offline rollout still works.
+- The replace rule: a file is replaced when it is missing, or when its
+  SHA-256 is one of AerolVM's known pins (a list embedded in sandboxd, kept
+  equal to `versions.env` and `install.sh` by a test). Any other hash is the
+  operator's own file: it is kept, logged, and named in the upgrade status.
+  The kernel and its config go together: both or neither.
+- Order: before sandboxd in `swapOrder` (`request.go:30`), so "a new
+  sandboxd on disk means every other file is new" still holds for
+  recovery. The `.prev` copies (`internal/nodeupgrade/files.go:205`) make
+  a rollback restore them.
+- Running VMs keep running: the jailer copied the binary into each VM's
+  chroot, and sandboxd's restart keeps VMs (`internal/nodeupgrade/vmm.go`).
+- Release B sets `upgrade_from_min` to Release A
+  (`cmd/releasemeta/policy.go:12`), so `aerolvm upgrade plan`, the
+  upgrader and the cluster rollout refuse a jump from an older release.
+
+**`install.sh` (Release B's script).**
+
+- A node whose installed sandboxd has the new roles gets the Firecracker
+  files through the upgrader hand-off, like the other binaries, so the
+  pre-step and the replace rule run there.
+- A direct install (a first install, or an older node):
+  - firecracker and jailer: replaced when their version differs, as today;
+  - kernel (`install_firecracker_kernel`, :3925): installed when missing;
+    replaced when its SHA-256 equals the previous pin (5.10.245's, kept in
+    a list of previous pins); kept otherwise, with a message. The config
+    goes first, as today.
+
+**Ansible (Release B's playbook).** The kernel task reads the kernel's
+SHA-256 (`stat` with `checksum_algorithm: sha256`). Missing or equal to the
+old pin: download with `checksum: sha256:<pin>`. Anything else: keep it and
+say so. Same for the config. The tarball is checked against a pinned
+SHA-256 too (hardening; today only against upstream's own `.sha256.txt`,
+fact 16).
+
+**Terraform (Release B).** Per-CPU-type defaults, pinned SHA-256s for the
+tarball, the kernel and its config (hardening), and a kernel case in the
+mirror (§4.7). A version an operator sets needs its SHA-256s set too; a
+`validation` rule says so. The bootstrap runs only when a node is made,
+and any change to its text replaces the node at the next `terraform apply`
+(fact 16). All of B's Terraform changes go in one PR, so a node is
+replaced once. The upgrade notes say: upgrade nodes in place with
+`aerolvm upgrade` first; then, when you apply, decommission Firecracker
+nodes one at a time (Q12).
+
+**Kubernetes.** The worker image carries the KVM firecracker, jailer and
+kernel. `swapAgent`'s in-place image swap brings v1.18.0 and 6.18.65:
+new VMs use them; running VMs keep their process. Pods are not replaced.
+`operations.mdx:83` says the operator "swaps the AerolVM server in place";
+Release B's docs add that this swap also moves Firecracker and the guest
+kernel, and what that means for stopped sandboxes. The operator rolls
+first, so B's operator runs the pre-step on each worker before its swap.
+arm64 images keep v1.15.1 (the build takes per-arch pins, §4.7).
+
+### 4.7 Pins and kernel (Release B, D8)
+
+Today one value covers both CPU types:
+
+| Pin | Where |
 |---|---|
-| Sandbox stopped under v1.15.1, started after the upgrade | fresh boot (§4.2) |
-| A VMM still running across the upgrade | keeps running on the old process; adopted after the sandboxd restart. Its next Stop writes a v9 snapshot, so its next Start is a fresh boot. |
-| Moved from an old node to an upgraded node | fresh boot on the target |
-| Moved from an upgraded node to a not-yet-upgraded node | the old node runs old code, so Start fails with a `LoadSnapshot` error **until that node is upgraded**. Then it loads normally (same format). Runbook: during a rolling upgrade, drain only to upgraded nodes. |
-| Template pulled across versions | checked on pull; cold boot until saved again (§4.3) |
-| Operator pins v1.15.1 on purpose (Terraform `firecracker.version`, Ansible `firecracker_version`) | everything matches the binary, so restores work as today |
+| `FIRECRACKER_VERSION`, `FIRECRACKER_KERNEL_CI_VERSION`, `FIRECRACKER_KERNEL_VERSION` | `packaging/images/versions.env:35-43`, `scripts/install.sh:347-359`, `packaging/images/aerolvm.Dockerfile:33-41`, fetch at :79-94 |
+| `version`, `kernel_ci_version`, `kernel_version` | `Terraform/variables.tf:511-513`, `Terraform/root/variables.tf:511-513` |
+| `firecracker_version`, `firecracker_kernel_ci_version`, `firecracker_kernel_version` | `Ansible/inventory/group_vars/all/defaults.yml:131-133`, `Ansible/README.md:558-560` |
 
-### 4.5 Pins and kernel
+Release B splits each into an x86_64 and an aarch64 value:
+
+| | x86_64 | aarch64 (unchanged) |
+|---|---|---|
+| Firecracker | v1.18.0 | v1.15.1 |
+| CI kernel folder | `20261209-90f750c9a2cf-0` | `v1.15` |
+| Kernel | 6.18.65 | 5.10.245 |
+| Hashes | §3 fact 7 | today's |
+
+Other changes:
 
 | File | Change |
 |---|---|
-| `packaging/images/versions.env:35-43` | `FIRECRACKER_VERSION=v1.18.0`, its two SHA-256, `FIRECRACKER_KERNEL_CI_VERSION=20261209-90f750c9a2cf-0`, `FIRECRACKER_KERNEL_VERSION=6.18.65`, kernel and config SHA-256 (§3 fact 14). Update the comment that cites R18. |
-| `scripts/install.sh:347-355` | the same values (`install_script_test.go` and `k8s_images_test.go` keep them equal) |
-| `Terraform/variables.tf:511-513`, `Terraform/root/variables.tf:511-513` | `version`, `kernel_ci_version`, `kernel_version` defaults |
-| `Ansible/inventory/group_vars/all/defaults.yml:131-133`, `Ansible/README.md:558-560` | the same three |
-| `packaging/images/aerolvm.Dockerfile:92`, `Terraform/templates/bootstrap.sh.tftpl:914`, `Ansible/playbooks/configure-ops.yml:538` | no change: the URL shape works with a dated folder |
-| `integration-tests/safety/*_test.go` (mirror sync, bootstrap mirror, k8s images, guest kernel) | test data that names v1.15.1 or v1.15 |
-| `internal/runtime/firecracker/install_script_test.go`, `guest_ipv6_kernel_test.go` | test data and the comment URL |
-| `driver.go:1500`, `warmspawn.go:8` | comments say "v1.15"; make them "v1.15 to v1.18" |
-| S3 dependency mirror | add the v1.18.0 tarballs and the 6.18.65 kernel and configs (the bootstrap mirror fallback) |
-| `plans/security-gaps-m1-m4.md` | mark R18 as replaced by this plan, at lines 1260, 3030, 3184 and 3390 |
-| `CHANGELOG.md` | the version bump, the fresh-boot behavior, the rolling-upgrade note |
+| `scripts/install.sh` | the x86_64 `FIRECRACKER_SHA256_*`, `FIRECRACKER_BIN_SHA256_*`, `JAILER_BIN_SHA256_*` (:347-359); `download_pins` (:389) per arch, with the x86_64 `.sha256.txt` hash (:428) and new kernel and config lines (none today); the previous-pins list for the kernel rule |
+| `packaging/images/versions.env` | the same values; the comment that cites R18 (:47) |
+| `Terraform/templates/bootstrap.sh.tftpl` | per-arch defaults; pinned checks for the tarball (:896) and kernel (:915-918); a kernel case in `mirror_path_for` (:117-134) |
+| `Ansible/playbooks/configure-ops.yml` | per-arch defaults and the checksums (:531-540, :595-644, :683-706) |
+| S3 dependency mirror | add the v1.18.0 x86_64 tarball, binaries and `.sha256.txt`, and the 6.18.65 kernel and config; keep v1.15.1 (arm64 and rollbacks). Uploaded with `scripts/mirror-sync.sh` before the release. |
+| `internal/runtime/firecracker/driver.go:1590`, `warmspawn.go:8` | comments say "v1.15"; make them "v1.15 to v1.18" |
+| test data that names the old pins | `integration-tests/safety/bootstrap_download_mirror_test.go:171-173`, `mirror_sync_test.go:449-451`, `m2_spikes_test.go:396` (`5.10.245`), `internal/runtime/firecracker/install_script_test.go:179`, `guest_ipv6_kernel_test.go:12` |
+| `integration-tests/k8s/m2-eks/build-job.yaml:5` | the comment naming "v1.15.1 (KVM) and v1.18.0 (Nitro)" |
+| `plans/security-gaps-m1-m4.md` | mark R18 (1260, 3180-3184, 3390) and D16's two-binary rule (2992-3031) as replaced by this plan |
 
-`FIRECRACKER_NITRO_VERSION` stays as it is (v1.18.0 already). See Q4 on
-merging the two pins.
+`FIRECRACKER_NITRO_VERSION` stays as it is (v1.18.0). See Q4.
+`internal/runtime/firecracker/nitro_test.go:180` keeps "v1.15.1" on
+purpose: it is the "too old for Nitro" example.
 
-## 5. Non-negotiables (CLAUDE.md, `pr-review.md`)
+### 4.8 Jail, seccomp and nested virtualization
 
-**Boot-path latency.**
-- `CreateSandbox`: the template resolver adds one in-memory set lookup.
-  No exec, no I/O. Templates cold-boot only while they wait to be saved
-  again (§4.3).
-- Start, restore path: no new exec when the manifest has
-  `snapshot_format` (all stops after PR 1). One `--describe-snapshot`
-  exec for older manifests, once per sandbox. **To measure**: its cost,
-  in `temp-benchmark/`.
-- Start, fresh-boot path: costs about what a cold-boot create does, and
-  happens once per old snapshot.
-- First call: one `--snapshot-version` exec, latched. It runs during
-  daemon start (the template sweep), before the API serves.
-- Stop: one more exec (`--describe-snapshot`). Stop already writes the
-  whole memory file.
+- **The jailer's arguments don't change** (fact 18). The VMM still runs as
+  the jailer's user, in its chroot, with Firecracker's built-in seccomp
+  filter on. v1.18.0 ships its own filter for its own system calls.
+- **Nested-virtualization hardening holds on every new path.** A fresh
+  boot and a template boot call `configureGuestCPU`, like any boot. A load
+  keeps the snapshot's CPU, as today; a template saved again takes the
+  current setting.
+- **Checked live** (§9): the VMM's user and chroot, `Seccomp: 2` in its
+  /proc/<pid>/status, and no VMX or SVM flag in the 6.18 guest's
+  /proc/cpuinfo with nested virtualization off.
 
-**Idempotency.** A retried Start after a successful fresh boot finds the
-running VMM (`startChecks`) and returns its state. A retried Start after
-a failed fresh boot finds the kept disks untouched and tries again.
-Concurrent Starts are serialized by the service's per-sandbox lifecycle
-lock, which `StartSandbox` takes first (`lifecycleLocks`,
-`internal/service/service.go:4193`).
+## 5. How the KVM fast path stays fast
 
-**Failure-path consistency.** The fresh boot writes nothing to the store
-and nothing to the kept folder. On failure it shuts the VMM down, removes
-the TAP and the staged copies (the same defers `startNitro` has), and
-returns the error. The template sweep swaps the row only when it is
-unchanged (`SwapTemplateSnapshot`), as today.
+| Path | Added work | When |
+|---|---|---|
+| Create: snapshot clone or warm claim | one string compare (the template's format against the latched one) and one `stat` of the binary at spawn | every create; no exec, no store read |
+| Create from a template whose format doesn't match | a template boot, at cold-boot speed | only after a binary change, until its one background re-save ends; counted |
+| Start: restore | one string compare | every start |
+| Start: a stop from before Release A | one `--describe-snapshot` exec | once per such sandbox |
+| Start: fresh boot | about a cold boot | once per old snapshot |
+| Stop | one `GET /machine-config` over the API socket | every stop |
+| Stop of a guest that can't freeze | one `sync` in the guest, bounded at 1 minute | those guests only |
+| `LoadSnapshot` | `track_dirty_pages` in place of `enable_diff_snapshots` | same behavior |
+| Daemon start | the probe (two execs); one describe per old template row | the probe every start; the describes once ever |
+| v1.18.0 and kernel 6.18 | whatever they cost | measured, and gated (§9) |
 
-**Cluster.** No FSM, placement, recovery or gossip change.
-Single-node mode is unaffected. §4.4 covers the mixed-version window.
+The first create after a daemon start finds the latch already filled. If
+the probe failed, creates behave as today (try the load) and a background
+probe runs; nothing new runs on the create path.
 
-**Lazy bootstrap.** The `--snapshot-version` cache uses the
-`atomic.Bool` + `sync.Mutex` pattern.
+## 6. Non-negotiables (CLAUDE.md, `pr-review.md`)
 
-## 6. PR stack
+- **Boot-path latency.** §5. Each PR that touches the create path says so
+  in its description, first call included.
+- **Idempotency.** A retried Start after a fresh boot finds the running VM
+  (`startChecks`, `sandbox_snapshot.go:471`) and returns its state. A
+  retried Start after a failed fresh boot finds the kept folder untouched
+  and tries again. Concurrent Starts are serialized by the lifecycle lock
+  `StartSandbox` takes (`service.go:4290`). A repeated pre-step finds
+  nothing left to do. A repeated template re-save is single-flighted and
+  swaps only if the row is unchanged (`SwapTemplateSnapshot`). A repeated
+  upgrade with the Firecracker roles is a no-op when the files already
+  match.
+- **Failure-path consistency.** The fresh boot writes nothing to the store
+  or the kept folder; it unwinds as a failed create does (§4.2). The sync
+  never fails a Stop: it records `failed` and goes on. The re-save swaps
+  the row only when it is unchanged, and the swap and the push mark are
+  one `UPDATE`, so no crash leaves a re-saved template unpushed. The
+  upgrader's swap keeps its existing all-or-nothing rule with `.prev`
+  copies.
+- **Cluster.** Only a gossip field and the move target choice (§4.5). No
+  FSM, Raft, recovery or owner-watcher change. No-op with
+  `EnableCluster=false`.
+- **Lazy bootstrap.** The probe uses the `atomic.Bool` + `sync.Mutex`
+  pattern; a failure is not latched.
+- **Store.** One new column through `/add-store-column`.
 
-Merge nothing until the whole stack is green and the live run (§8) has
-passed.
+## 7. Two releases, ten PRs
 
-1. **`feat(firecracker): boot fresh from kept disks when the binary can't load a stop snapshot`**
-   §4.1, §4.2: the check, the manifest fields (`snapshot_format`,
-   `root_read_only`, `root_overlay`), `runtime.WithStartSpec`,
-   `bootFromKeptDisks` shared with Nitro, the log line and counter. On
-   v1.15.1 it never fires, because the formats match.
-2. **`feat(firecracker): cold-boot and re-save template snapshots the binary can't load`**
-   §4.3.
-3. **`chore(firecracker): KVM backend to v1.18.0, guest kernel 6.18.65`**
-   §4.5.
+Order: Release A's seven PRs, then Release B's three. Nothing merges until
+all ten are green offline and the live run (§9) has passed. Then Release A
+merges and ships. Release B merges and ships after it; its
+`upgrade_from_min` makes every node run A first.
 
-## 7. Tests (offline, `make test`)
+### Release A (Firecracker stays v1.15.1)
 
-The driver's tests already use fake shell-script binaries for
-`firecracker --version` (`driver_coverage_test.go:156`). The new tests
-follow the same pattern.
+| PR | Title | Holds | Tests (offline) |
+|---|---|---|---|
+| A1 | `feat(firecracker): record the snapshot format, VM shape and disk layout` | §4.1: the probe latch shared with `requireFirecrackerVersion`; `snapshot_format` in `vmmRecord` and the manifest; the binary-identity `stat`; `vcpu_count`, `mem_size_mib`, `root_read_only`, `root_overlay`; the rule; the describe fallback; `track_dirty_pages` | the rule by table (same, older minor, newer minor, other major, unknown); the latch (one exec for many callers, a failure not latched) with fake binaries, as `driver_coverage_test.go` does; Stop records each field; a changed binary file gives unknown; the describe fallback's three outcomes and its timeout; the load body has `track_dirty_pages` and no `enable_diff_snapshots`; a tag-gated test (§8) |
+| A2 | `feat(firecracker): boot fresh from kept disks when the binary can't load a stop snapshot` | §4.2: `bootFromKeptDisks` shared with `startNitro`; `runtime.WithStartSpec` set in `startSandboxLocked`; `d.allowed.Fresh`; the create path's unwind; the log line and metric | table-driven over the five create shapes × {new manifest, old manifest}: disks, `aerolvm.root_overlay`, boot line, size, `start_command` only with a command, env only from the loader, `allowed.Fresh` and never the manifest's list, adopt; a failure at each step leaves the kept folder byte for byte unchanged; a VM that won't stop is held; a retry after success returns the running state; a start with no loader refuses; the service test that every `startSandboxLocked` caller passes the spec; the Nitro tests unchanged and green |
+| A3 | `feat(firecracker): sync a guest's disks before pausing it when it can't freeze` | §4.3, first half: the stop context value from `stopSandboxLocked`; `sync` over the exec API; `guest_sync` | `root_overlay` and `unsupported` get the sync before the pause; `done` and `failed` don't; a sync error or timeout records `failed` and the stop goes on; no address or token records `skipped`; the token never reaches the manifest; extends `TestStopFreezesTheGuestBeforeThePause` |
+| A4 | `feat(templates): record each template's snapshot format; boot and save again on a mismatch` | §4.4: the column, both manifests, the sweep's describe for old rows, `PullOnce`'s describe, the resolver field, the template boot on a mismatch, the warm-pool filter, the single-flight re-save, the push mark | store test for the column (idempotent `ALTER`); the sweep describes old rows once and starts re-saves for mismatches (extends `TestResaveTemplateSnapshotsForNestedVirtAtStart`); a mismatched create takes `templateBoot{sharedRoot, rootOverlay}` and not a rootfs copy; the warm pool skips it; one re-save for many creates; `SwapTemplateSnapshot` moves an `active` row of a template this node built to `pending` in the same `UPDATE`; a push in flight when the swap lands pushes again; a pulled template's re-save pushes nothing |
+| A5 | `feat(cluster): move a sandbox only to a node that can load its snapshot` | §4.5: the gossip field, `snapshotTargetFits`, the same-format pass in `pickSnapshotTarget`, `moveManifestRefusal`, the format filled at export | next to `internal/cluster/snapshot_move.go`: fits and refusals by table (same, loadable older minor, newer, unknown target, no source format); the same-format target wins; old gossip (no field) still fits between same-build nodes that both report none; driver: import refuses an unloadable or empty format before the memory file; export fills an empty format |
+| A6 | `feat(upgrade): aerolvm upgrade carries firecracker, jailer and the guest kernel` | §4.6: the four roles, their paths, the replace rule with the embedded pin list, `swapOrder`, the release assets, `release.yml` shipping them | `internal/nodeupgrade` tests: each role swapped and kept as `.prev`; an operator's own file kept and reported; kernel and config both or neither; a rollback restores them; the pin list equals `versions.env` and `install.sh`; the asset pattern takes the new names |
+| A7 | `feat(upgrade): start and stop unflushed sandboxes before the Firecracker swap` | §4.3, second half: the service operation and its budget; the `BeforeStop` step; `sandboxd upgrade prepare`; the operator's call before `swapAgent` | which sandboxes are picked (by manifest); one at a time under the lock; reason and wake kept; the budget stops it cleanly; a second run does nothing; the `BeforeStop` step runs before the stop and a failure ends the op with nothing changed; the operator calls it before the swap and goes on when the worker is too old to have it |
 
-- §4.1: format parsing; the compatibility rule (same, older minor, newer
-  minor, other major, unreadable); the latch (one exec for many callers;
-  a failure is not cached).
-- §4.2, table-driven over the four create shapes × {new manifest, old
-  manifest}: the disks attached, `aerolvm.root_overlay`, the boot args,
-  `start_command` sent only with a command, the env handed over, adopt;
-  a failure at each step leaves the kept folder byte-for-byte unchanged;
-  a retry after success returns the running state; an unflushed disk
-  logs the audit line; a missing `WithStartSpec` is a clear error.
-- Stop records `snapshot_format` and the layout. An unreadable state file
-  leaves `snapshot_format` empty.
-- §4.3: the sweep marks and re-saves an unloadable template; the resolver
-  returns `HasSnapshot=false` for it; the warm pool skips it; a pulled
-  template is checked.
-- Service: `StartSandbox` passes `WithStartSpec` with the record's fields.
-- Pins: the existing equality tests (`install_script_test.go`,
-  `k8s_images_test.go`) cover §4.5.
-- Coverage: the firecracker and service packages stay at or above 85%
-  (`/maintain-coverage`).
+### Release B (the switch)
 
-## 8. Live verification (paid AWS run; needs owner OK and a cost estimate first)
+| PR | Title | Holds | Tests (offline) |
+|---|---|---|---|
+| B1 | `chore(firecracker): x86_64 KVM backend to v1.18.0 and guest kernel 6.18.65` | §4.7 for `versions.env`, `install.sh` (pins, `download_pins`, the kernel rule, the hand-off of the Firecracker files), the Dockerfile, the comments and test data; `upgrade_from_min` | the existing equality tests (`TestFirecrackerPinsMatchInstallScript`, `TestInstallShFirecrackerPinsMatchTerraformAndAnsible`); `install.sh` kernel cases: none, old pin (replaced), new pin (kept, no download), custom (kept), in the style of `TestInstallShInstallsFirecracker` and `TestInstallSwitchBackReplacesTheGuestKernel`; arm64 still gets v1.15.1 and 5.10.245; the mirror layout (`TestMirrorSyncDepsPlanCoversTheMirrorLayout`) |
+| B2 | `chore(firecracker): Terraform and Ansible on per-arch pins with pinned SHA-256s` | §4.6 and §4.7 for Terraform (defaults, checks, mirror kernel case, `validation`) and Ansible (defaults, checksums, the kernel rule) | Terraform render tests and `TestBootstrapDownloadMirrorPinsMatchInstallSh`, `TestBootstrapDownloadMirrorFallsBack` with the kernel; Ansible: old-pinned kernel replaced, custom kernel kept, a wrong checksum fails, run with `ansible-playbook` as `integration-tests/safety/ansible_privilege_mode_test.go` does (skips when it isn't installed) |
+| B3 | `docs: Firecracker v1.18 on KVM` | §10: the docs pages, the R18 and D16 marks in `plans/security-gaps-m1-m4.md`, the release notes draft | the docs build |
 
-One x86_64 KVM node through the integration harness (`make
-integration-single`), with the kit's estimate run alone first.
+Coverage: every changed Go package stays at or above 85%
+(`/maintain-coverage` before each PR).
 
-1. Install the current release (v1.15.1, kernel 5.10.245). Create one
-   sandbox of each create shape, write a file in each, start a long-running
-   process, then stop half of them and pause the other half.
-2. Upgrade the node to the stack's build (v1.18.0, kernel 6.18.65).
-3. Start each one. Check: the file is there; `container_command` runs
-   again; the env is there; exec and files work with the token; the
-   network works; the audit line and counter show a fresh boot.
-4. New sandboxes on v1.18.0: create, stop, start. The memory restore
-   works and the process survives. Check pause and resume too.
-5. Templates: the sweep re-saves them; creates load the new snapshot; the
-   warm pool refills.
-6. Latency: create and start p50/p99 before and after, written to
-   `temp-benchmark/`. A slower 6.18 cold boot is a finding to report, not
-   a blocker by itself.
+## 8. What is proven offline, and what needs the live run
 
-arm64 stays unverified live (no metal quota; see the arm64 plan). Its
-pins change in the same PR, backed by the offline tests and Firecracker's
-own CI.
+| Claim | Offline | Live (§9) |
+|---|---|---|
+| The format rule, the latch, the fields Stop records | unit tests (A1) | step 2 |
+| v1.18.0 can't describe a v9 state file, and prints `v12.0.0` for a v12 one | a tag-gated test that runs the real v1.18.0 binary on checked-in state files (no KVM needed: describe only reads the file) | steps 4-5 |
+| The fresh boot for each create shape | unit tests with a fake VMM client (A2) | step 5 |
+| `startNitro` still works after the refactor | the Nitro tests: `TestNitroStopKeepsTheDiskAndStartBootsItAgain`, `TestNitroStartFailureUnwindsAndKeepsTheDisk`, `TestNitroStartReportsARunningVM`, `TestNitroStopStartBudget`, `TestNitroConfidentialKMSStopAndStart`, `TestStartRefusesTheOtherBackendsStop` | none (no Nitro run planned) |
+| Sync before pause | unit tests (A3) | step 2 |
+| The pre-step | unit tests (A7) | step 2 |
+| Templates: describe, template boot, one re-save, warm pool | unit tests (A4) | step 6 |
+| Push after a re-save | store and service tests (A4) | none: a single node has no registry |
+| Moves | cluster and driver tests (A5) | none: a single node can't move; no two-node run is planned |
+| Upgrader roles and the replace rule | `internal/nodeupgrade` tests (A6) | step 4 |
+| `install.sh`, Ansible and Terraform rules | safety tests (B1, B2) | none: the run upgrades through the upgrader |
+| The 6.18 kernel takes our boot line and IPv6 setting | the `kerneltest` QEMU harness (`guest_ipv6_kernel_test.go`, arm64 hosts) run with the 6.18.65 aarch64 kernel. It proves the 6.18 config, not the x86_64 build. | step 5, x86_64 |
+| v1.18.0's load path: `PATCH /drives` after load, `track_dirty_pages`, `PUT /cpu-config` | none: needs KVM | steps 5-6 |
+| The VMM's user, chroot and seccomp; VMX hidden in the 6.18 guest | none | step 7 |
+| Latency | none | steps 3 and 8, the merge gate |
+| Rollback B → A | unit tests (A2, A4) | step 9 |
 
-## 9. Open questions
+The tag-gated test's two state files come from throwaway sandboxes in the
+live run (a v9 one in step 1, a v12 one in step 6) that hold no secrets. It
+reads the binary from an environment variable and skips without it. A1
+adds the files before it merges; merges wait for the live run anyway.
 
-- **Q1. Layout for old manifests when the template changed or was
-  deleted.** If the template was rebuilt, or got its snapshot after the
-  sandbox was created, the guess in §4.2 can pick the wrong layout. If it
-  was deleted, there is nothing to guess from. Proposal: if the template
-  row is gone or was rebuilt after the sandbox's `CreatedAt`, refuse the
-  fresh boot with a clear error telling the user to destroy the sandbox
-  and create it again. Files are still on the node for an operator.
-- **Q2. Unflushed disks.** Proposal: boot anyway and log an audit line.
-  The other choice is to refuse, which leaves the sandbox unusable,
-  because no binary on the node can load it. The upgrade notes can add a
-  step: before upgrading, start and stop sandboxes whose stop was not
-  flushed. The release can ship a CLI check that counts them.
-- **Q3. Dated CI folders.** Firecracker doesn't promise to keep them.
-  The image bakes the kernel in, and the S3 mirror keeps a copy, but
-  `install.sh` downloads from Firecracker's bucket. Proposal: ship as
-  planned, then extend `packaging/guest-kernel/` (already a reproducible
-  6.18 build for Nitro) to build the KVM kernels and attach them to our
-  releases.
-- **Q4. Two Firecracker pins.** KVM and Nitro will both be v1.18.0, and
-  the image carries the binary twice. Proposal: keep both pins this time
-  (the backends may diverge again), and merge them in a follow-up.
+## 9. Live run (paid; needs the owner's OK first)
 
-## 10. Not in scope
+**Cost.** `make integration-single-fc` runs one `c5.metal`, on-demand only
+(about $4.1 an hour). The run takes 2-4 hours with provisioning; with one
+retry, **about $10-20**. Staging through S3 costs cents. Nothing starts
+before the owner says yes to this estimate.
 
-- The Nitro backend and its kernel.
+**Builds.** Release A and Release B from their branches, built and tested
+locally first (`make test`, the safety tests, a local smoke test of the
+upgrader roles), so no paid time goes on a broken build.
+
+1. **Old release.** `make integration-single-fc released keep`: the latest
+   release, v1.15.1 and kernel 5.10.245. Create one sandbox of each create
+   shape (§4.2), the warm-pool one with `SB_FIRECRACKER_VMM_POOL_ENABLED`
+   on. In each, write a file and start a long-running process. Stop half
+   and pause half. In a template sandbox with a writable root, write a
+   file right before its stop. Keep one throwaway sandbox's state file
+   for the tag-gated test.
+2. **Release A.** Stage the A build through S3 with `stage_to_node`
+   (`integration-tests/lib/stage.sh`), never `scp`, and upgrade with
+   `sandboxd upgrade node`. Check: the sweep recorded each template's
+   format; loads with `track_dirty_pages` work on v1.15.1; a new stop
+   records format, shape and layout, and a new stop of a writable-root
+   template sandbox records `guest_sync=done`. Leave step 1's stopped
+   sandboxes as they are.
+3. **Baseline.** With the warm pool on (`SB_FIRECRACKER_VMM_POOL_ENABLED`),
+   `make integration-benchmark-fc-single FLAGS=--bench-only
+   FC_SINGLE_BENCH_SAMPLES=50`. On a box that is already up, `--bench-only`
+   runs only the benchmark (UC-94, Firecracker only) and provisions
+   nothing. It gives warm-pool and snapshot-clone create latency on
+   v1.15.1, plus Start.
+4. **Release B.** Stage the B build, the v1.18.0 x86_64 firecracker and
+   jailer, and the 6.18.65 kernel and config through S3. Swap them
+   explicitly with Release A's `sandboxd upgrade node` and its new roles.
+   Its pre-step must first start and stop exactly step 1's unflushed
+   sandboxes, one at a time, while v1.15.1 is still installed; their
+   manifests then say `guest_sync=done`. Then check each file's SHA-256 on
+   the node against §3 fact 7, and `firecracker --version` and
+   `--snapshot-version`.
+5. **Start everything.** Each stopped sandbox boots fresh. Check: the file
+   is there, including the last write in the writable-root template
+   sandbox; `container_command` runs again; the env is there; exec and
+   files work with the token; the port list works; the network works; the
+   log line and `aerolvm_firecracker_fresh_boot_starts_total` show each
+   fresh boot; nothing was fresh-booted that could load.
+6. **New work on v1.18.0.** Create, stop and start: the memory restore
+   works and the process survives. Pause and resume. Templates: the sweep
+   saves them again; creates in between take the template boot (the
+   metric counts them); then creates load the new snapshot and the warm
+   pool fills again. Keep one v12 state file.
+7. **Jail and hardening.** The VMM runs as the jailer's user, in its chroot,
+   with `Seccomp: 2`. With nested virtualization off, the 6.18 guest's
+   /proc/cpuinfo has no `vmx` flag.
+8. **Merge gate.** Step 3's command again, on the same box, same settings.
+   Release B merges only if **warm-pool and snapshot-clone create p50 are
+   each under 100 ms AND within about 10% of step 3's baseline** (about
+   34 ms today). Start and cold-boot numbers, including 6.18's cold boot,
+   are reported as findings, not gates. A miss blocks the merge; the
+   profile goes to `temp-benchmark/`.
+9. **Rollback.** `aerolvm upgrade rollback` to A. Sandboxes stopped under B
+   boot fresh on A; templates take the template boot until saved again.
+10. **Teardown** with `--destroy-only`.
+
+arm64 is not run live (D8): its pins don't change.
+
+## 10. Docs and release notes
+
+- **Release notes, not `CHANGELOG.md`.** `CHANGELOG.md` is generated from
+  the GitHub release notes (`npm run releases:sync` in `docs/`), so the
+  text goes into each release's notes.
+- `docs/src/content/docs/firecracker-sandbox.mdx`, "Good to know":
+  a new line next to "Stop saves the whole VM" (:236). After an upgrade
+  that changes Firecracker's snapshot format, a sandbox stopped before the
+  upgrade boots fresh at its next start: its files stay, its running
+  programs don't, and its command runs again. The line at :243 ("stopped
+  by an older release may not start") is updated to match.
+- `docs/src/content/docs/firecracker-templates.mdx`: a template saved
+  under another Firecracker boots its sandboxes the slow way until the
+  server saves it again, in the background.
+- `docs/src/content/docs/cluster/upgrade.mdx`: the Firecracker files in
+  `aerolvm upgrade`, the pre-step and what it does to stopped sandboxes,
+  Release A before B, the operator's options for a move that waits
+  (§4.5), and the Terraform replacement (§4.6).
+- `docs/src/content/docs/kubernetes/operations.mdx` (:83): the image
+  swap also moves Firecracker and the guest kernel.
+- `docs/src/content/docs/getting-started/installer-options.mdx`:
+  `install.sh` now replaces a kernel it installed itself and keeps your
+  own.
+
+## 11. Open questions
+
+Q5–Q10 are decided (§2). Six remain; each has a proposal.
+
+- **Q1. Size and layout for a stop from before Release A.** The pre-step
+  handles unflushed ones, but a flushed old stop has no recorded size or
+  layout. Proposal: take the layout from the template row and the size
+  from the sandbox record. If the template row is gone, or was rebuilt
+  after the sandbox's `CreatedAt`, refuse the fresh boot with a clear
+  error telling the user to destroy the sandbox and create it again; the
+  files stay on the node for an operator.
+- **Q2. A stop still unflushed after the pre-step** (it was skipped, or its
+  budget ran out). Proposal: boot it anyway, log an `audit` line naming
+  the sandbox, and count it. Writes made just before that stop are lost;
+  ext4 replays its journal. Refusing would leave the sandbox unusable,
+  since no binary on the node can load it.
+- **Q3. Dated CI kernel folders.** Firecracker doesn't promise to keep
+  them. The image bakes the kernel in, and the mirror keeps a copy.
+  Proposal: ship as planned, then extend `packaging/guest-kernel/` (already
+  a reproducible 6.18 build for Nitro) to build the KVM kernel and attach
+  it to our releases.
+- **Q4. Two Firecracker pins.** On x86_64, KVM and Nitro will both be
+  v1.18.0, and the image carries the binary twice. Proposal: keep both
+  pins (arm64 KVM stays on v1.15.1, and the backends may diverge again),
+  and merge them in a follow-up once arm64 moves.
+- **Q11. The pre-step's trigger and its side effect.** Proposal: run it on
+  every upgrade through the paths in §4.3. It does nothing when no
+  stopped sandbox is unflushed, so after Release A's own stops it is
+  almost always free. The other choice is to run it only when the target
+  release changes the snapshot format, which needs a new `release.json`
+  field. Either way, each picked sandbox runs for a few seconds; the docs
+  say so. Also confirm: the route it uses is for operators and the CLI
+  only, like the node upgrade routes, with no SDK method.
+- **Q12. Terraform replaces Firecracker nodes once.** Release B's Terraform
+  change alters every Firecracker node's bootstrap, so the next
+  `terraform apply` replaces each such node. Proposal: accept it, ship all
+  Terraform changes in one PR, and document "upgrade in place first, then
+  decommission and apply one node at a time." The other choice is to
+  leave Terraform's defaults on v1.15.1 and let `aerolvm upgrade` move
+  nodes, which keeps two answers to "what does a new node get".
+
+## 12. Not in scope
+
+- The Nitro backend and its kernel, beyond sharing `bootFromKeptDisks`.
+- arm64 on v1.18.0 (D8), and an arm64 live run.
 - Docker, containerd, gVisor, WASM and isolate runtimes.
-- New Firecracker features (virtio-mem, PCI hotplug, `huge_pages` on
-  load, `sync_snapshot_files`, virtio-blk discard).
-- An arm64 live run.
+- New Firecracker features: virtio-mem, PCI hotplug, `huge_pages` on load,
+  `sync_snapshot_files`, virtio-blk discard.
+- Giving `restoreSandboxSnapshot`'s own unwind the `vm_hold.go` step
+  (fact 8). The fresh boot gets it; the restore path is a follow-up.
