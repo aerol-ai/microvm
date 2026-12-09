@@ -289,6 +289,14 @@ type Service struct {
 	// graceful stop (the explicit call and the deferred one); the bounded
 	// shutdown export runs at the first.
 	secretAuditFinalDrainOnce sync.Once
+	// secretAuditFinalDrainExited is closed when the shutdown drain's
+	// goroutine returns. That can be after CloseSecretAuditSink: the drain
+	// leaves an exporter that ignores its context behind, and once that call
+	// returns the goroutine still writes the export cursor and reads the lag
+	// (which opens the lock file, creating it if it is gone). In sandboxd the
+	// process exits next; a test that removes the audit folder waits here
+	// first. Nil when no drain ran.
+	secretAuditFinalDrainExited chan struct{}
 
 	secretRefanoutMu      sync.Mutex
 	secretRefanoutRunning bool
