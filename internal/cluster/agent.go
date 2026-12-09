@@ -155,9 +155,10 @@ type SelectPlacementResponse struct {
 	DefaultRuntimeChecked bool `json:"default_runtime_checked,omitempty"`
 	// DefaultRuntimeTooWeak marks a refusal of a create that names no
 	// runtime and is bound to one node whose default is weaker than the
-	// floor (models.ErrDefaultRuntimeTooWeak); Error names the node and both
-	// defaults. Only a current agent sends such a create (an older one
-	// names docker), so only a current one reads the flag.
+	// floor (models.ErrDefaultRuntimeTooWeak); Error names both defaults and
+	// the runtime to name, never the node (tenants never see node names; the
+	// placing server logs it). Only a current agent sends such a create (an
+	// older one names docker), so only a current one reads the flag.
 	DefaultRuntimeTooWeak bool `json:"default_runtime_too_weak,omitempty"`
 }
 
@@ -614,6 +615,13 @@ func (a *Agent) selectPlacement(body SelectPlacementRequest) (PlacementTarget, [
 		}
 		if resp.Error == ErrNoEgressGatewayTarget.Error() {
 			return PlacementTarget{}, nil, nil, ErrNoEgressGatewayTarget
+		}
+		// The bound node is gone: since the refusal names no node its text
+		// is exact, so the API's artifact_node_unavailable answer survives
+		// this hop too. An older server's text, with the node at the end,
+		// still falls through to the plain error below.
+		if resp.Error == ErrArtifactNodeUnavailable.Error() {
+			return PlacementTarget{}, nil, nil, ErrArtifactNodeUnavailable
 		}
 		if err := invalidTopologyFromMessage(resp.Error); err != nil {
 			return PlacementTarget{}, nil, nil, err

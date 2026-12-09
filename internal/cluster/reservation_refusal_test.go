@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -358,5 +359,37 @@ func TestPendingCapRefusalLogIsSpacedOut(t *testing.T) {
 	c.reportReservationRefusal(capRefusal)
 	if n := strings.Count(logs.String(), "reason=capacity"); n != 2 {
 		t.Fatalf("capacity lines = %d, want 2", n)
+	}
+}
+
+// A server's "the bound node is gone" refusal names no node, so its text is
+// exact and the agent turns it back into ErrArtifactNodeUnavailable: the API
+// answers artifact_node_unavailable through this hop too. An older server's
+// text, with the node at the end, is still a plain error, as before.
+func TestAgentSelectPlacementCarriesArtifactNodeUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		server error
+		want   bool
+	}{
+		{"current server", ErrArtifactNodeUnavailable, true},
+		{"older server", fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, "wkr-secret-holder"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newAgentControlPlaneHarness(t, (&agentControlPlaneCapture{}).handler(t, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != PublicInternalSelectPlacementPath {
+					return false
+				}
+				_ = json.NewEncoder(w).Encode(SelectPlacementErrorResponse(tc.server))
+				return true
+			}), Member{NodeID: "gw", Alive: true, Role: config.NodeRoleIngress})
+			_, err := agent.SelectPlacement(capacity.Request{CPU: 1, RequiredNodeID: "wkr-secret-holder"})
+			if got := errors.Is(err, ErrArtifactNodeUnavailable); got != tc.want {
+				t.Fatalf("agent err = %v: ErrArtifactNodeUnavailable %v, want %v", err, got, tc.want)
+			}
+			if tc.want && (!errors.Is(err, ErrNoPlacementTarget) || err.Error() != ErrArtifactNodeUnavailable.Error()) {
+				t.Fatalf("agent err = %q, want exactly %q", err, ErrArtifactNodeUnavailable)
+			}
+		})
 	}
 }
