@@ -164,6 +164,20 @@ type k8sHeld struct {
 type k8sProbeSet struct {
 	mu           sync.Mutex
 	names, later map[string]bool
+	// settled returns once the "stopping" note is out when a signal came,
+	// and at once when none did. runK8s sets it before the run starts, so
+	// it is read without mu; nil (tests that call hold alone) waits for
+	// nothing.
+	settled func()
+}
+
+// warn prints a warning about a probe sandbox. After Ctrl-C it waits for
+// the "stopping" note first, so the notes keep their order.
+func (s *k8sProbeSet) warn(a *app, format string, args ...any) {
+	if s.settled != nil {
+		s.settled()
+	}
+	a.note(format, args...)
 }
 
 func (s *k8sProbeSet) add(name string) {
@@ -1575,16 +1589,22 @@ const k8sProbeIdleLimit = 30 * time.Minute
 // the create may still be under way, so after Ctrl-C a name not found yet
 // may still appear. A lookup is one read, so any doubt counts as made.
 //
-// Only a 4xx says nothing was made, with two exceptions. Our handler and
+// Only a 4xx says nothing was made, with three exceptions. Our handler and
 // any proxy answer a 4xx before the create runs. The SDK re-sends a create
 // after a 503 or 429, and a re-send that meets a sandbox an earlier try
-// made gets a name clash (409, which GetOrCreate resolves itself) or a
-// full team quota (429). The two exceptions:
+// made gets a name clash (409) or a full team quota (429). The three
+// exceptions:
 //   - 429: the answer is given before any work (admission, a team quota, a
 //     proxy's rate limit), so nothing is still running from it. But it can
 //     be the last answer after an earlier try made the sandbox, as above.
 //   - 408: a proxy's request timeout (Envoy's, for one) answers it when no
 //     reply came, while the request may already be upstream.
+//   - 409 with no machine code: a name clash ("sandbox name already in
+//     use"). Verify's names are fresh and random, so only an earlier try of
+//     this same create can hold one. GetOrCreate looks the name up after a
+//     409 and returns the 409 when that lookup misses or fails, so the
+//     sandbox may exist, or still be on its way. A 409 that carries a code
+//     (a placement rule, a confidential refusal) is a refusal.
 //
 // Every 5xx counts as made and running, 503 included: an ingress, a
 // Service with no endpoints or Caddy can answer it, and a create forwarded
@@ -1599,6 +1619,8 @@ func k8sCreateLeft(err error) (made, running bool) {
 	case code == http.StatusTooManyRequests:
 		return true, false
 	case code == http.StatusRequestTimeout:
+		return true, true
+	case code == http.StatusConflict && apiErr.Code == "":
 		return true, true
 	case code >= 400 && code < 500:
 		return false, false
@@ -1629,10 +1651,10 @@ func k8sDropByName(ctx context.Context, a *app, client *microvm.Client, probes *
 			return
 		}
 		probes.mayAppear(name)
-		a.note("aerolvm: warning: the probe sandbox %s was not made before verify stopped, but its create may still finish; if it shows up, delete it with: aerolvm destroy %s", name, name)
+		probes.warn(a, "aerolvm: warning: the probe sandbox %s was not made before verify stopped, but its create may still finish; if it shows up, delete it with: aerolvm destroy %s", name, name)
 		return
 	}
-	a.note("aerolvm: warning: the probe sandbox %s may be left (%v); delete it with: aerolvm destroy %s", name, err, name)
+	probes.warn(a, "aerolvm: warning: the probe sandbox %s may be left (%v); delete it with: aerolvm destroy %s", name, err, name)
 }
 
 // k8sHoldFor is the real k8sEnv.hold: a create through the API the CLI is
@@ -1686,7 +1708,7 @@ func k8sHoldFor(a *app, c *commonFlags, probes *k8sProbeSet) func(ctx context.Co
 				dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k8sCleanupBound)
 				defer cancel()
 				if err := tools.Client().Destroy(dctx, sb.ID); err != nil {
-					a.note("aerolvm: warning: the probe sandbox %s (%s) was not deleted: %v; delete it with: aerolvm destroy %s", name, sb.ID, err, name)
+					probes.warn(a, "aerolvm: warning: the probe sandbox %s (%s) was not deleted: %v; delete it with: aerolvm destroy %s", name, sb.ID, err, name)
 					return
 				}
 				probes.drop(name)
@@ -1809,8 +1831,10 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	// with the sandboxes still there. A second Ctrl-C stops at once, and
 	// names the probe sandboxes that may be left.
 	env := k8sEnvFor(a, c, kubeContext)
-	// The "stopping" note prints as Ctrl-C comes, from ctx's AfterFunc;
-	// every later note waits for it (noted), so the notes keep their order.
+	// The "stopping" note prints as Ctrl-C comes, from ctx's AfterFunc.
+	// Every later note waits for it (noted): each probe sandbox warning
+	// (k8sProbeSet.warn), the final note and the second Ctrl-C's note. So
+	// the notes keep their order.
 	noted := make(chan struct{})
 	ctx = withSecondInterrupt(ctx, func(sig os.Signal) {
 		<-noted
@@ -1819,6 +1843,16 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	})
 	ctx, received, stop := a.notifySignals(ctx)
 	defer stop()
+	if env.probes != nil {
+		// A signal cancels ctx right after received() reports it, so the
+		// AfterFunc below runs and noted closes. With no signal, a warning
+		// waits for nothing.
+		env.probes.settled = func() {
+			if received() != nil {
+				<-noted
+			}
+		}
+	}
 	stopping := context.AfterFunc(ctx, func() {
 		defer close(noted)
 		sig := received()

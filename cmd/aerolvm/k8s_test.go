@@ -1045,14 +1045,39 @@ func TestK8sHold(t *testing.T) {
 
 // k8sCreateProxy stands between the CLI and the fake server. Each create
 // (POST /v1/sandboxes) reaches the fake only when forward is set, and the
-// CLI gets status back in place of the fake's answer, once gate opens if
-// there is one: a gateway that gave up waiting (504), or a refusal. All
-// else passes through. posted, when set, hears of each create as it comes.
+// CLI gets status back (with code, if set) in place of the fake's answer,
+// once gate opens if there is one: a gateway that gave up waiting (504),
+// or a refusal. With hangup the connection breaks instead, with no answer.
+// The first hide lookups by name after a create reach the fake, but the
+// CLI is told no such sandbox exists, as when GetOrCreate's own lookup
+// after a 409 misses. All else passes through. posted, when set, hears of
+// each create as it comes.
 type k8sCreateProxy struct {
 	forward bool
 	status  int
+	code    string
+	hangup  bool
+	hide    int
 	gate    chan struct{}
 	posted  chan struct{}
+
+	mu              sync.Mutex
+	creates, hidden int
+}
+
+// hideLookup reports whether to tell the CLI that a lookup by name found
+// nothing.
+func (p *k8sCreateProxy) hideLookup(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.URL.Path != "/v1/sandboxes" || r.URL.Query().Get("name") == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.creates == 0 || p.hidden >= p.hide {
+		return false
+	}
+	p.hidden++
+	return true
 }
 
 func (p *k8sCreateProxy) start(t *testing.T, fakeURL string) string {
@@ -1078,6 +1103,9 @@ func (p *k8sCreateProxy) start(t *testing.T, fakeURL string) string {
 			defer resp.Body.Close()
 		}
 		if create {
+			p.mu.Lock()
+			p.creates++
+			p.mu.Unlock()
 			if p.posted != nil {
 				select {
 				case p.posted <- struct{}{}:
@@ -1091,9 +1119,20 @@ func (p *k8sCreateProxy) start(t *testing.T, fakeURL string) string {
 					return
 				}
 			}
+			if p.hangup {
+				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(p.status)
-			_ = json.NewEncoder(w).Encode(models.ErrorResponse{Error: http.StatusText(p.status)})
+			_ = json.NewEncoder(w).Encode(models.ErrorResponse{Error: http.StatusText(p.status), Code: p.code})
+			return
+		}
+		if p.hideLookup(r) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, "[]")
 			return
 		}
 		for k, v := range resp.Header {
@@ -1107,16 +1146,23 @@ func (p *k8sCreateProxy) start(t *testing.T, fakeURL string) string {
 }
 
 // A create whose answer says nothing of the work (any 5xx, a 408, a broken
-// connection) may come after the server made the sandbox: verify looks it
-// up by name and deletes it, with no Ctrl-C needed. A 429 is looked up too
-// but never warned about as still running, and any other 4xx is a refusal:
-// not looked up, nor warned about, Ctrl-C or not (k8sCreateLeft).
+// connection, a 409 with no code) may come after the server made the
+// sandbox: verify looks it up by name and deletes it, with no Ctrl-C
+// needed. A 429 is looked up too but never warned about as still running,
+// and any other 4xx, a 409 with a code included, is a refusal: not looked
+// up, nor warned about, Ctrl-C or not (k8sCreateLeft).
 func TestK8sHoldFailedCreate(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		// forward: the server makes the sandbox before the error answer.
 		forward bool
 		status  int
+		// code: the error answer's machine code.
+		code string
+		// hangup: the connection breaks in place of the answer.
+		hangup bool
+		// hide: how many lookups by name after the create find nothing.
+		hide int
 		// interrupt: Ctrl-C while the create is under way.
 		interrupt   bool
 		wantLookups int
@@ -1129,6 +1175,16 @@ func TestK8sHoldFailedCreate(t *testing.T) {
 		// An ingress or Caddy can send a 503, and a forwarded create whose
 		// peer reply was lost gets one though the peer made the sandbox.
 		{name: "503 after the server made it", forward: true, status: http.StatusServiceUnavailable, wantLookups: 2},
+		// A plain 500 says nothing of the work either.
+		{name: "500 after the server made it", forward: true, status: http.StatusInternalServerError, wantLookups: 2},
+		// The connection breaks once the create reached the server.
+		{name: "a broken connection after the server made it", forward: true, hangup: true, wantLookups: 2},
+		// A name clash: only an earlier try of this create can hold a
+		// fresh name. GetOrCreate's own lookup after the 409 missed it
+		// (hide), so verify looks again, finds it and deletes it.
+		{name: "a 409 with no code after the server made it", forward: true, status: http.StatusConflict, hide: 1, wantLookups: 3},
+		{name: "a 409 with no code after Ctrl-C, nothing made yet", status: http.StatusConflict, interrupt: true, wantLookups: 3,
+			wantStderr: "was not made before verify stopped, but its create may still finish", wantAppear: true},
 		// Made after verify looked: no warning with no Ctrl-C (the run
 		// goes on; the idle timer deletes one that shows up later).
 		{name: "504, nothing made yet", status: http.StatusGatewayTimeout, wantLookups: 2},
@@ -1146,10 +1202,13 @@ func TestK8sHoldFailedCreate(t *testing.T) {
 		{name: "a quota refusal after Ctrl-C", status: http.StatusTooManyRequests, interrupt: true, wantLookups: 2},
 		{name: "a 403 refusal", status: http.StatusForbidden, wantLookups: 1},
 		{name: "a 403 refusal after Ctrl-C", status: http.StatusForbidden, interrupt: true, wantLookups: 1},
+		// A placement rule no node meets: a 409 with a code. Only
+		// GetOrCreate's own two lookups, none by verify.
+		{name: "a placement refusal (a 409 with a code)", status: http.StatusConflict, code: models.ErrorCodePlacementUnsatisfiable, wantLookups: 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			p := &k8sCreateProxy{forward: c.forward, status: c.status, posted: make(chan struct{}, 1)}
+			p := &k8sCreateProxy{forward: c.forward, status: c.status, code: c.code, hangup: c.hangup, hide: c.hide, posted: make(chan struct{}, 1)}
 			if c.interrupt {
 				p.gate = make(chan struct{})
 			}
@@ -1269,11 +1328,24 @@ func k8sRealProbes(t *testing.T, kubectl func(ctx context.Context, next func(con
 	}
 }
 
+// k8sSlowStopping writes to w, but holds the "stopping" note back for a
+// while first, so a note that does not wait for it gets written before it.
+type k8sSlowStopping struct{ w io.Writer }
+
+func (s k8sSlowStopping) Write(p []byte) (int, error) {
+	if bytes.HasPrefix(p, []byte("aerolvm: stopping")) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return s.w.Write(p)
+}
+
 // Ctrl-C during the run: the probe in flight is stopped, its sandbox is
 // deleted, no other sandbox is made, and the run exits 128+SIGINT with a
 // note instead of a table of half-run checks. The "stopping" note comes
 // first, with how many probe sandboxes it deletes (none: no count), and the
-// final note names any that may be left.
+// final note names any that may be left. The "stopping" note is written
+// slowly (k8sSlowStopping), and still comes before every other note: the
+// final note and a probe sandbox's warning wait for it.
 func TestK8sVerifyInterrupted(t *testing.T) {
 	const left = "; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"
 	for _, c := range []struct {
@@ -1299,6 +1371,7 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
+			h.app.stderr = k8sSlowStopping{h.stderr}
 			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
 			if c.beforeProbes {
 				var once sync.Once
@@ -1336,7 +1409,7 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 			stderr := h.stderr.String()
 			final := strings.ReplaceAll(c.wantFinal, "NAME", name)
 			stopping, ended := strings.Index(stderr, c.wantStopping), strings.Index(stderr, final)
-			if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") || stopping < 0 || ended < stopping ||
+			if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") || stopping != 0 || ended < stopping ||
 				(c.beforeProbes && strings.Contains(stderr, "deleting")) {
 				t.Fatalf("exit %d\nstdout %q\nstderr %q\nwant %q, then %q", code, h.stdout.String(), stderr, c.wantStopping, final)
 			}
