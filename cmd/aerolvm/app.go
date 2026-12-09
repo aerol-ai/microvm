@@ -420,10 +420,9 @@ func (l kvList) orNil() map[string]string {
 type secondInterruptKey struct{}
 
 // withSecondInterrupt asks notifySignals to call fn on a second signal,
-// after the first has cancelled the context: `k8s verify` then stops at
-// once and names the probe sandboxes it leaves. Without it a second signal
-// is ignored, as before: a verb that is cleaning up after the first
-// finishes doing so.
+// after the first has cancelled the context: `k8s verify` then names the
+// probe sandboxes it leaves before it stops at once. Without it a second
+// signal ends the process at once (notifyInterrupts).
 func withSecondInterrupt(ctx context.Context, fn func(os.Signal)) context.Context {
 	return context.WithValue(ctx, secondInterruptKey{}, fn)
 }
@@ -436,6 +435,10 @@ func secondInterrupt(ctx context.Context) func(os.Signal) {
 
 // notifyInterrupts cancels ctx on SIGINT or SIGTERM and reports which one.
 // A second signal goes to ctx's withSecondInterrupt handler, if it has one.
+// Without one, only the first is caught: the command then cleans up (a
+// delete, say), and a second Ctrl-C ends the process at once, as it would
+// have without this. Caught for good, the second would be swallowed while
+// that clean-up hangs.
 func notifyInterrupts(ctx context.Context) (context.Context, func() os.Signal, func()) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
@@ -457,6 +460,9 @@ func interruptsFrom(ctx context.Context, ch <-chan os.Signal, unhook func()) (co
 			mu.Lock()
 			got = sig
 			mu.Unlock()
+			if again == nil {
+				unhook()
+			}
 			cancel()
 		case <-done:
 			return

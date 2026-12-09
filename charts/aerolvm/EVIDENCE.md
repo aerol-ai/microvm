@@ -762,6 +762,45 @@ pools' settings are hidden, the skip names those pools, as one may be a
 plain pool left untested. The other runtimes are still probed. If no
 runtime was probed, the rule fails.
 
+With `--sealed-probe`, verify also tests a sealed pool from inside one,
+reported under the same rule as `a sealed firecracker-nitro sandbox`. The
+probe is the sandbox's own program: the release's `aerolvm-netprobe`
+image, named by the digest its cosign signature names, with a command the
+guest measures into PCR16. It tries the same addresses, the guest's own
+gateway (never the egress gateway's ports, which every sandbox may reach
+on its node by design) and the cloud metadata addresses, and answers
+through the toolbox port proxy with an attestation document from the
+guest's Nitro Security Module, whose nonce binds verify's fresh nonce to
+the exact results. verify checks the document itself: AWS's root, the
+nonce, the release's PCR0, PCR1, PCR2 and PCR6, the probe's image,
+program and agent (PCR16), the sealed profile (PCR17), the sandbox
+(PCR18), the KMS key, role and issuer (PCR19, when the workers' settings
+show them), the hand-off (PCR20), and no public key or user data in it:
+the guest's agent signs any nonce for a holder of the toolbox token, the
+worker included, and puts its own key in every such document. A
+connection or a DNS reply fails the rule; each kind of target passes
+only when every try at it timed out, and only while the control target
+(STS in the KMS key's region by default) answered. Behind the egress
+gateway, which answers DNS and TCP 80 and 443 for every address, the
+probe also tries 192.0.2.1 (an address no host uses) on those ports.
+Where that answers, it takes one more step at each target on the port (a
+DNS query, an HTTP request, a TLS ClientHello): the gateway's own
+refusal, byte for byte as the gateway writes it, counts as closed; an
+HTTP or TLS answer the gateway never gives itself fails the rule;
+anything else is "not proven", a connection the gateway let through and
+could not complete included (its proxy then sends an internal_error
+alert, not access_denied). The gateway's TLS refusal is a 7-byte
+access_denied alert that names no address, so a TLS server that answers
+the probe's ClientHello with that same alert and closes also counts as
+closed; few servers do. A refusal at once, a guest that gives no document,
+or a guest of another release than the CLI's is "not proven" (a skip). A pass proves that the wall held for that guest at
+that time, seen from inside; the worker enforces the wall, so it does
+not prove the worker honest. On a pool without the customer's KMS key no
+server checks the guest's agent, and the detail says so, unless the CLI
+is a release build: it pins its release's toolboxd (linux/amd64) and
+checks the agent PCR16 names against it, and another agent is "not
+proven".
+
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the
 ones the workers will offer, worked out from their own settings by the same

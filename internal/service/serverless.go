@@ -637,6 +637,16 @@ func (s *Service) forgetWakeFlight(id string) {
 // the wave of HTTP requests waking the same sandbox collapses to one
 // StartSandbox; waves to different sandboxes proceed concurrently.
 func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*models.Sandbox, error) {
+	sb, _, err := s.ensureSandboxAwake(ctx, id)
+	return sb, err
+}
+
+// ensureSandboxAwake is EnsureSandboxAwakeForHTTP, and also reports whether
+// the sandbox was already running when this call first read it (the
+// fast path): a call that found it stopped, woke it, or waited on another
+// call's wake reports false. The TCP wake proxy uses it to decide whether
+// to wait for the first-token hold (l4WakeHold).
+func (s *Service) ensureSandboxAwake(ctx context.Context, id string) (*models.Sandbox, bool, error) {
 	// Traffic to a sandbox route wakes it with no API caller behind it; the
 	// toolbox proxy also lands here, and its request's Access wins.
 	ctx = withAuditSubsystem(ctx, auditSubsystemWake)
@@ -644,11 +654,11 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 	sandbox, err := s.scopedGet(ctx, id)
 	if err != nil {
 		finish(false, err)
-		return nil, err
+		return nil, false, err
 	}
 	if sandbox.Status == models.SandboxStatusStarted {
 		finish(false, nil)
-		return sandbox, nil
+		return sandbox, true, nil
 	}
 
 	// Gate / opt-in checks. The wake helper is wired into every
@@ -660,21 +670,21 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 	// the rollout-gate contract.
 	if sandbox.Status != models.SandboxStatusStopped {
 		finish(false, nil)
-		return sandbox, nil
+		return sandbox, false, nil
 	}
 	// An isolate an older build marked stopped only because it was not
 	// loaded wakes like an armed serverless sandbox (isolate_legacy_wake.go).
 	if !s.legacyIsolateWakes(sandbox) {
 		if !s.cfg.EnableServerless || !sandbox.Lifecycle.Serverless {
 			finish(false, nil)
-			return sandbox, nil
+			return sandbox, false, nil
 		}
 		// Stopped serverless sandbox: WakeArmed=false means the operator
 		// (or a non-armed involuntary classifier) explicitly disarmed
 		// wake. Refuse to auto-resume; the caller surfaces 409.
 		if !sandbox.WakeArmed {
 			finish(false, ErrSandboxManuallyStopped)
-			return nil, ErrSandboxManuallyStopped
+			return nil, false, ErrSandboxManuallyStopped
 		}
 	}
 
@@ -684,7 +694,7 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 
 	if !flight.allowAttempt(time.Now()) {
 		finish(false, ErrWakeCircuitOpen)
-		return nil, ErrWakeCircuitOpen
+		return nil, false, ErrWakeCircuitOpen
 	}
 
 	// Re-read under the lock: a concurrent wake may have just finished
@@ -693,11 +703,11 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 	sandbox, err = s.store.Get(ctx, id)
 	if err != nil {
 		finish(false, err)
-		return nil, err
+		return nil, false, err
 	}
 	if sandbox.Status == models.SandboxStatusStarted {
 		finish(false, nil)
-		return sandbox, nil
+		return sandbox, false, nil
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, wakeStartTimeout)
@@ -719,24 +729,24 @@ func (s *Service) EnsureSandboxAwakeForHTTP(ctx context.Context, id string) (*mo
 		// repeated sem starvation eventually trips the circuit.
 		flight.recordFailure(time.Now())
 		finish(true, semErr)
-		return nil, semErr
+		return nil, false, semErr
 	}
 	started, startErr := s.wakeSandbox(startCtx, id)
 	releaseSem()
 	if errors.Is(startErr, ErrSandboxManuallyStopped) {
 		// A manual stop won the lifecycle boundary first: not a failed wake.
 		finish(false, startErr)
-		return nil, startErr
+		return nil, false, startErr
 	}
 	if startErr != nil {
 		flight.recordFailure(time.Now())
 		finish(true, startErr)
-		return nil, startErr
+		return nil, false, startErr
 	}
 	flight.recordSuccess()
 	s.forgetWakeFlight(id)
 	finish(true, nil)
-	return started, nil
+	return started, false, nil
 }
 
 // wakeSandbox is the wake's start, inside the lifecycle boundary

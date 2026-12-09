@@ -73,7 +73,7 @@ func (h *handlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	fingerprint := fingerprints.current
 	deterministicID := sandboxIDFromFingerprint(fingerprint)
-	decision, ok := clustercreate.Prepare(w, r, h.deps.Service, serviceReq, writeErrorCode, clustercreate.PrepareOptions{PreferredSandboxID: deterministicID})
+	decision, ok := clustercreate.Prepare(w, r, h.deps.Service, serviceReq, writeErrorCode, clustercreate.PrepareOptions{PreferredSandboxID: deterministicID, Logger: h.deps.Logger})
 	if !ok {
 		return
 	}
