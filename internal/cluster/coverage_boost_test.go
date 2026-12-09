@@ -42,6 +42,7 @@ func TestFollowerForwardApplyInternalChannel(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-int-fwd", false, []string{leader.gossip.ml.LocalNode().Address()})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForLeader(t, follower, 30*time.Second)
 
 	// The stand-in records the sending peer, as both apply listeners do
 	// after their peer checks. Without it the leader refuses the apply (a
@@ -69,14 +70,24 @@ func TestFollowerForwardApplyInternalChannel(t *testing.T) {
 	}))
 	defer internalSrv.Close()
 
-	follower.setInternalClient(internalSrv.Client())
-	follower.gossip.memberIndex.upsert(Member{
+	// The forward goes out of a probe: the follower's own Raft (so the
+	// leader is the real one), with its own member index pointing at the
+	// stand-in. Writing that URL into the follower's gossip index raced the
+	// gossip, which puts the leader's real https:// internal URL back at any
+	// time: the stand-in's plain client then failed TLS on it (about 2 runs
+	// in 10 at --cpus=2), and the write either failed or reached the real
+	// listener instead of the one under test. Nothing gossips into the
+	// probe's index.
+	index := newGossipMemberIndex()
+	index.upsert(Member{
 		NodeID:      leader.nodeID,
 		InternalURL: internalSrv.URL,
 		APIURL:      leader.apiURL,
 		Alive:       true,
 		Role:        config.NodeRoleServer,
 	})
+	probe := &Cluster{nodeID: follower.nodeID, fsm: follower.fsm, raft: follower.raft, gossip: &gossipNode{memberIndex: index}}
+	probe.setInternalClient(internalSrv.Client())
 
 	payload, err := encodeCommand(command{
 		Op:            opPlace,
@@ -87,7 +98,7 @@ func TestFollowerForwardApplyInternalChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	forwardApplyEventually(t, follower, payload)
+	forwardApplyEventually(t, probe, payload)
 	if _, err := leader.OwnerOf("sb-int-fwd"); err != nil {
 		t.Fatalf("leader OwnerOf after internal forward: %v", err)
 	}

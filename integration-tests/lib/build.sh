@@ -476,8 +476,11 @@ prune_build_cache() {
 
 # file_mtime echoes a file's modification time as a unix timestamp. BSD stat
 # (macOS, where the harness runs) and GNU stat (Linux CI) disagree on flags.
+# GNU goes first: BSD stat rejects -c and prints nothing, but GNU stat reads
+# -f as "file system" and prints that file system's details to stdout
+# before it fails on the format, so a BSD-first chain emits junk on Linux.
 file_mtime() {
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
 # build_matches_request guards the cache: the id covers the SOURCE, not the

@@ -338,7 +338,7 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 | The leader, the members and the cluster version | `aerolvm cluster-info` |
 | Check a [Kubernetes](/kubernetes/security/#check-a-live-install) install against its security rules | `aerolvm k8s verify` |
 
-`aerolvm k8s verify` tests the network walls by running a command inside test sandboxes. On a pool that runs only sealed [confidential sandboxes](/confidential-sandboxes/), the server cannot run a command in one. So verify prints `SKIP` for that runtime, with the reason, and still tests the other runtimes, such as gVisor. If it could test no runtime at all, it exits 1.
+`aerolvm k8s verify` tests the network walls by running a command inside test sandboxes. On a pool that runs only sealed [confidential sandboxes](/confidential-sandboxes/), the server cannot run a command in one. So verify prints `SKIP` for that runtime, with the reason, and still tests the other runtimes, such as gVisor. If it could test no runtime at all, it exits 1. Add `--sealed-probe` to test that pool from inside a sealed sandbox instead (see [Test a sealed pool from inside](/kubernetes/security/#test-a-sealed-pool-from-inside)).
 
 ### Take a node out of service
 

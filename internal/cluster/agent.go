@@ -221,6 +221,9 @@ type Agent struct {
 	// certRenewStop ends the node cert renewal loop (cert_renew.go).
 	certRenewStop context.CancelFunc
 	denyHits      *denyHitRecorder
+	// lastControlPlaneTLSLogUnix is when this agent last logged a
+	// control-plane call that failed in TLS (peer_tls_error.go).
+	lastControlPlaneTLSLogUnix atomic.Int64
 	// upgrade is the node side of a rollout step (upgrade_node.go);
 	// upgradePruneStop ends its file-store prune.
 	upgrade          *upgradeNode
@@ -1908,6 +1911,16 @@ func (a *Agent) doHTTPRequest(ctx context.Context, client *http.Client, endpoint
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// A TLS failure is ErrClusterTLS here too, so a create entering on
+		// a worker or an ingress node gets the API's fixed 500, as on a
+		// server, instead of the raw error with the server's address and
+		// the certificate's details. Any other transport error is
+		// returned as it was: the control-plane loop reads it (a dial that
+		// never left this node tries the next server).
+		if isPeerTLSFailure(err) {
+			a.logControlPlaneTLSFailure(endpoint, err)
+			return peerTLSError("control-plane call", err)
+		}
 		return err
 	}
 	defer resp.Body.Close()
