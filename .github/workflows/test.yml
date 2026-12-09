@@ -382,12 +382,21 @@ jobs:
       # node or metadata; only root connects to guest listeners) need root,
       # which the run above does not have: run those tests under sudo, so
       # the x86-64 filter and the fence run somewhere. Advisory, not a gate.
+      #
+      # It takes about 50 s (30 s to build with an empty cache, 20 s of
+      # tests). A run once hung here for over 40 minutes, past go test's
+      # own timeout and kill, which a process that cannot exit outlives
+      # (TODOS.md: "The FUSE test can leave a test process that never
+      # exits"). The job itself may run 6 hours, so the step timeout is
+      # what ends such a hang. -timeout 2m makes a stuck test print its
+      # goroutines first, so the log names it.
       - name: Confined WASM worker as root (advisory)
         if: matrix.group == 'rest'
         continue-on-error: true
+        timeout-minutes: 5
         run: |
           sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
-            go test -count=1 -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady)$' -v ./pkg/wasm/worker
+            go test -count=1 -timeout 2m -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady)$' -v ./pkg/wasm/worker
 
       # A confidential guest's agent runs as root and starts the sandbox's
       # program as the image's user (cmd/toolboxd main_user.go). The start

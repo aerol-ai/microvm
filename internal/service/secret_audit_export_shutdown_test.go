@@ -153,12 +153,20 @@ func TestSecretAuditShutdownDrainDoesNotWaitOnAHungExporter(t *testing.T) {
 	if !strings.Contains(logs.String(), "did not catch up at shutdown") || !strings.Contains(logs.String(), "lag_bytes=") {
 		t.Fatalf("no warning with the bytes left; logs:\n%s", logs.String())
 	}
-	// Let the call it left behind finish before the temp folder goes.
+	// Let the call it left behind finish, and its goroutine with it, before
+	// the temp folder goes. Waiting for the lag to reach 0 is not enough:
+	// the goroutine reads the lag once more after it writes the cursor, and
+	// that read opens the lock file with O_CREATE. When it lands inside the
+	// folder's RemoveAll, it puts the lock file back and the removal fails
+	// with "directory not empty" (about 3 runs in 100).
 	close(ex.hold)
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
-		if lag, _ := s.secretAuditExportLag(); lag == 0 {
-			break
-		}
+	select {
+	case <-s.secretAuditFinalDrainExited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain left behind never returned once its call did")
+	}
+	if lag, err := s.secretAuditExportLag(); err != nil || lag != 0 {
+		t.Fatalf("the call left behind did not ship: lag %d, %v", lag, err)
 	}
 }
 
