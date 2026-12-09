@@ -4,6 +4,7 @@ case.
 
     python3 -I cost.py [--ceiling 8] [--ttl-hours 4] [--json out.json]
                        [--types m7i.xlarge,m6i.xlarge,m5.xlarge] [--max-cpu 20]
+                       [--disk-gib 200]
     python3 -I cost.py --running --cell-start <epoch> [--cell-end <epoch>]
                        --done up,nodes --plan up,nodes,build --limit 5.5
 
@@ -39,7 +40,9 @@ PRICES = {
     "C5_XLARGE": 0.17,
 }
 AUTO_MODE_FEE = 0.12      # of each machine's on-demand price
-DISK_GB = 60              # each machine's disk (nodes.yaml ephemeralStorage)
+# Each machine's disk (nodes.yaml ephemeralStorage), m4-eks.sh's
+# M4_DISK_GIB: --disk-gib, this when not given.
+DISK_GB = 200
 SERVER_DISKS_GB = 3 * 10  # the three servers' volumes (values.yaml)
 
 # Each step's planned minutes, in run order (m4-eks.sh).
@@ -75,9 +78,10 @@ def cpus(t):
 
 
 class Plan:
-    def __init__(self, types, max_cpu):
+    def __init__(self, types, max_cpu, disk_gb=DISK_GB):
         self.types = types
         self.max_cpu = max_cpu
+        self.disk_gb = disk_gb
         self.missing = [t for t in types if price(t) is None or cpus(t) is None]
         if self.missing:
             return
@@ -85,7 +89,7 @@ class Plan:
         self.machine_h = max(price(t) for t in types) * (1 + AUTO_MODE_FEE)
         gp3_h = price("GP3_GB_MONTH") / 730
         self.per_h = (price("EKS") + self.machines * (self.machine_h + price("IPV4"))
-                      + (self.machines * DISK_GB + SERVER_DISKS_GB) * gp3_h)
+                      + (self.machines * self.disk_gb + SERVER_DISKS_GB) * gp3_h)
 
 
 def main():
@@ -94,6 +98,7 @@ def main():
     ap.add_argument("--ttl-hours", type=float, default=4.0)
     ap.add_argument("--types", default="m7i.xlarge,m6i.xlarge,m5.xlarge")
     ap.add_argument("--max-cpu", type=float, default=20)
+    ap.add_argument("--disk-gib", type=int, default=DISK_GB, help="each machine's disk, GiB (M4_DISK_GIB)")
     ap.add_argument("--json")
     ap.add_argument("--running", action="store_true", help="the run's spend so far and its projection")
     ap.add_argument("--cell-start", type=float, default=0, help="epoch the cluster's up began (0: not up)")
@@ -103,7 +108,7 @@ def main():
     ap.add_argument("--limit", type=float, default=5.5)
     a = ap.parse_args()
     types = [t for t in a.types.split(",") if t]
-    plan = Plan(types, a.max_cpu)
+    plan = Plan(types, a.max_cpu, a.disk_gib)
     if not types or plan.missing:
         print(f"REFUSED: no price for {', '.join(plan.missing) or 'any machine type'};"
               " set M4_PRICE_<TYPE> to its on-demand price per hour")
@@ -113,7 +118,7 @@ def main():
 
     print(f"Cluster: ${plan.per_h:.3f}/h = EKS {price('EKS'):.2f} + {plan.machines} machines x"
           f" ({max(types, key=price)} {plan.machine_h / (1 + AUTO_MODE_FEE):.4f} + Auto Mode fee"
-          f" {AUTO_MODE_FEE:.0%} + IPv4 {price('IPV4'):.3f}) + {plan.machines * DISK_GB + SERVER_DISKS_GB} GB gp3"
+          f" {AUTO_MODE_FEE:.0%} + IPv4 {price('IPV4'):.3f}) + {plan.machines * plan.disk_gb + SERVER_DISKS_GB} GB gp3"
           f"  (types {','.join(types)}; at most {a.max_cpu:g} CPUs)")
     print(f"{'step':<10}{'min':>5}{'USD':>8}  what")
     tot_min = 0

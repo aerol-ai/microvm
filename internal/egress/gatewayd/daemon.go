@@ -532,8 +532,12 @@ func (d *Daemon) onDNS(dec dnsfilter.Decision) {
 	}
 	d.logDecision("dns", dec.SandboxID, false, dec.Name, dec.Reason, dec.Rule, dec.Mode)
 	d.countDenied(dec.Reason)
-	d.hub.Publish(egress.Event{Kind: "audit", SandboxID: dec.SandboxID, Result: "denied", Reason: dec.Reason,
-		Destination: dec.Name, Rule: dec.Rule, Mode: string(dec.Mode), Time: time.Now().UTC()})
+	// A caller that is no sandbox (unknown_source) is counted, but has no
+	// sandbox to audit under, as on the proxy.
+	if dec.SandboxID != "" {
+		d.hub.Publish(egress.Event{Kind: "audit", SandboxID: dec.SandboxID, Result: "denied", Reason: dec.Reason,
+			Destination: dec.Name, Rule: dec.Rule, Mode: string(dec.Mode), Time: time.Now().UTC()})
+	}
 }
 
 func (d *Daemon) onProxy(dec proxy.Decision) {
