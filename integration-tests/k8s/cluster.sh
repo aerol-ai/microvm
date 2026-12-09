@@ -41,6 +41,14 @@
 # that never happens: CLUSTER_API_WAIT seconds (600), a round every
 # CLUSTER_API_ROUND (15, at least 1). It fails at once when the API no
 # longer allows this machine's address.
+#
+# A terraform apply that fails because an AWS request got no answer, for a
+# network error that may not come again (tf_apply: no such host, i/o
+# timeout, connection reset, TLS handshake timeout), runs once more,
+# CLUSTER_APPLY_RETRY_WAIT seconds (30) later, and says so. Terraform keeps
+# its state, so the second apply makes only what the first did not. Any
+# other failure, a second one, a state with a tainted resource, or Ctrl-C
+# stops up as before.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -228,6 +236,113 @@ tf() {
   TF_DATA_DIR="$sd/.terraform" terraform -chdir="$TF_DIR" "$@"
 }
 
+# The errors of a terraform apply that a second try may not meet: the AWS
+# SDK sent a request and got no answer at all (TF_NO_ANSWER), for one of
+# TF_TRANSIENT's reasons. This machine's network failed; AWS refused
+# nothing. Run m2e-1209a lost its whole run to one: its first apply's
+# CloudWatch Logs log group failed with "StatusCode: 0, ..., request send
+# failed, ...: dial tcp: lookup logs.us-east-1.amazonaws.com: no such
+# host", and the kit tore everything down.
+TF_NO_ANSWER='request send failed|StatusCode: 0'
+TF_TRANSIENT='no such host|i/o timeout|connection reset|TLS handshake timeout'
+apply_retry_wait="${CLUSTER_APPLY_RETRY_WAIT:-30}"
+
+# tf_transient <errors file>: the TF_TRANSIENT phrase a failed apply's
+# errors name when every one of them ("Error: " lines) is such a network
+# error, with a TF_NO_ANSWER mark and a phrase; else nothing. One real
+# error beside a network error stops up, as before: an AccessDenied would
+# only come again, and "Failed to save state" means the state is stale, so
+# a second apply would make again what the first made. A line Terraform
+# wraps so that the mark or the phrase is on the next line does not match
+# either, and stops up as before. Any real HTTP status from AWS on any line
+# ("StatusCode: 4xx/5xx", say in a later line of one error that joins
+# several) means AWS answered something, so it stops up too; and output
+# with no "Error: " line at all (a crash log) is no network error.
+tf_transient() {
+  local all net hit
+  ! grep -qE 'StatusCode: [1-9]' "$1" || return 0
+  all="$(grep -cE 'Error: ' "$1" || true)"
+  net="$(grep -E 'Error: ' "$1" | grep -E "$TF_NO_ANSWER" | grep -cE "$TF_TRANSIENT" || true)"
+  (( all > 0 && all == net )) || return 0
+  hit="$(grep -oE "$TF_TRANSIENT" "$1" || true)"
+  echo "${hit%%$'\n'*}"
+}
+
+# tf_tainted <state file>: how many resources the state holds tainted: made,
+# then failed while Terraform waited for them. A second apply would delete
+# and make each again (an EKS cluster: a quarter of an hour, and its
+# addresses change), so up does not retry over one. "?" when the state
+# cannot be read: then up does not retry either.
+tf_tainted() {
+  [[ -s "$1" ]] || { echo 0; return 0; }
+  jq '[.resources[]?.instances[]? | select(.status == "tainted")] | length' "$1" 2>/dev/null || echo "?"
+}
+
+# tf_apply <name> <apply args>: tf apply of the run's state
+# ($sd/terraform.tfstate, which it names itself, so the state it applies is
+# the one it reads for tainted resources), run once more,
+# apply_retry_wait seconds later, when it failed with a transient network
+# error (tf_transient) and left nothing tainted. Terraform keeps its state,
+# so the second apply makes only what the first did not; an error a
+# resource meets again stops it, as any failure did before.
+#
+# What a retry can still leave: a create sent before an "i/o timeout" or a
+# "connection reset" may have been made by AWS with no answer back, so it
+# is not in the state. A resource with a fixed name (the cluster, a role, a
+# log group) is then "already there" on the second apply: a real error, and
+# up stops as before. One with no unique name (the VPC, a subnet, the
+# internet gateway, a route table) is made again, and the first is left
+# outside the state. That is not new (any failed apply could leave one):
+# it carries the run's aerol:* tags, so reap.sh and the leak check find it.
+# "no such host" and a TLS handshake timeout fail before the request leaves,
+# so they leave nothing.
+#
+# Its stderr goes to a file under the run's state folder, shown when the
+# apply ends (Terraform prints its errors at the end), never through a
+# pipe: Ctrl-C would end the pipe's reader too, and Terraform's next write
+# would then end it (SIGPIPE), perhaps before it saved its state. Ctrl-C
+# reaches Terraform, which stops in its own time and saves its state; the
+# INT trap keeps up here until then, and up stops: it never applies again
+# after Ctrl-C, nor after one during the wait.
+tf_apply() {
+  local name="$1"; shift
+  local sd state errs try rc hit tainted stopped=0
+  sd="$(state_dir "$name")"
+  mkdir -p "$sd"
+  state="$sd/terraform.tfstate"
+  errs="$(mktemp "$sd/.apply-errors.XXXXXX")"
+  trap 'stopped=1' INT
+  for try in 1 2; do
+    rc=0
+    tf "$name" apply -state="$state" "$@" 2>"$errs" || rc=$?
+    cat "$errs" >&2
+    (( ! stopped )) || break
+    if (( rc == 0 )); then trap - INT; rm -f "$errs"; return 0; fi
+    hit="$(tf_transient "$errs")"
+    tainted="$(tf_tainted "$state")"
+    if (( try == 1 )) && [[ -n "$hit" && "$tainted" == 0 ]]; then
+      echo "up: terraform apply failed with a network error that may not come again ($hit); Terraform keeps its state, so it applies once more in ${apply_retry_wait}s" >&2
+      sleep "$apply_retry_wait" || true
+      (( ! stopped )) || break
+      continue
+    fi
+    if [[ -n "$hit" && "$tainted" == "?" ]]; then
+      echo "up: terraform apply failed with a network error ($hit), but its state could not be read, so a second apply might make again what the first made; stopping" >&2
+    elif [[ -n "$hit" && "$tainted" != 0 ]]; then
+      echo "up: terraform apply failed with a network error ($hit), but its state holds $tainted tainted resource(s), which a second apply would delete and make again; stopping" >&2
+    elif [[ -n "$hit" ]]; then
+      echo "up: terraform apply failed again ($hit) after one more try; stopping" >&2
+    fi
+    trap - INT
+    rm -f "$errs"
+    return "$rc"
+  done
+  trap - INT
+  rm -f "$errs"
+  echo "up: stopped by Ctrl-C during terraform apply; it is not applied again" >&2
+  return 130
+}
+
 cmd_up() {
   local name="${1:-}"; [[ -n "$name" ]] || usage; shift
   local ttl="3h" ami="AL2023_x86_64_STANDARD" type="m7i.xlarge" workers=1 version="1.36"
@@ -288,6 +403,7 @@ cmd_up() {
   local tool
   for tool in dig nc kubectl; do command -v "$tool" >/dev/null || die "up needs $tool (the cluster API probe)"; done
   check_api_settings
+  [[ "$apply_retry_wait" =~ ^(0|[1-9][0-9]*)$ ]] || die "CLUSTER_APPLY_RETRY_WAIT=$apply_retry_wait: want whole seconds"
   # The account this run is made in, kept with its inputs: Terraform
   # refuses any other (allowed_account_ids), and down checks it first.
   local account; account="$(aws sts get-caller-identity --query Account --output text)"
@@ -318,7 +434,7 @@ cmd_up() {
       ecr_repos: ($ecr | split(",") | map(select(length > 0)))}' \
     > "$sd/run.tfvars.json"
   tf "$name" init -input=false -backend=false >/dev/null
-  tf "$name" apply -input=false -auto-approve -state="$sd/terraform.tfstate" -var-file="$sd/run.tfvars.json"
+  tf_apply "$name" -input=false -auto-approve -var-file="$sd/run.tfvars.json"
   local region; region="$(tf "$name" output -state="$sd/terraform.tfstate" -raw region)"
   aws eks update-kubeconfig --name "$name" --region "$region" --kubeconfig "$sd/kubeconfig" >/dev/null
   # Before the first kubectl or Helm call: every API address answers.

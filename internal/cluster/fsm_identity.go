@@ -32,6 +32,21 @@ const (
 	opDeleteIdentityRole opCode = 37 // remove one (idempotent)
 )
 
+// identityPendingKeyFSMOpsVersion: a key set may hold the next signing key
+// (cloudidentity.KeyRecord.NotBeforeUnixNano): in the JWKS before it signs,
+// so caches and copies of the JWKS hold it before any token names it.
+//
+// A build before it decodes the next key as a second active key (its
+// "active" is only "not retired"). Its apply would refuse the set while
+// newer replicas take it, so the replicas would part ways, and a worker on
+// it that still signs (before the servers do) could sign with the next
+// key. So the leader proposes a set with a next key only once the active
+// cluster version reaches this (Cluster.WriteIdentity), and apply takes one
+// only from then. The active version is replicated state that only moves
+// forward, so every replica applies an entry alike, and a replay of an
+// older log, which holds no next key, applies as it always did.
+const identityPendingKeyFSMOpsVersion = 26
+
 var (
 	// ErrIdentityKeysConflict is a key-set write whose expected generation
 	// is stale: another node wrote first. Re-read and decide again.
@@ -101,6 +116,9 @@ func (f *placementFSM) applyPutIdentityKeysLocked(cmd command) (any, error) {
 	next := cloudidentity.KeySet{Generation: in.ExpectedGeneration + 1, Keys: in.Keys}.Clone()
 	if err := next.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrIdentityInvalid, err)
+	}
+	if active := f.activeFVValue(); next.HasPending() && active < identityPendingKeyFSMOpsVersion {
+		return nil, fmt.Errorf("%w: a next signing key needs cluster version %d, the active one is %d", ErrClusterVersion, identityPendingKeyFSMOpsVersion, active)
 	}
 	st.keys = next
 	return identityKeysApplyResult{Keys: next.Clone()}, nil

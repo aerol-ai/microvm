@@ -173,6 +173,8 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		"PLAN m4 run m4t-1: steps up nodes build install verify n1 proof final down",
 		"PLAN machines: EKS Auto Mode, NodePool of m7i.xlarge,m6i.xlarge,m5.xlarge, at most 20 CPUs at once",
 		"Auto Mode fee 12%", "TOTAL 151 min", "ceiling $8.00",
+		// up says it applies once more on a network error (cluster_up).
+		"dry-run: (cluster.sh up runs terraform apply once more, 30s later, if an AWS request got no answer for a network error",
 		// Every step's calls.
 		"cluster.sh up m4t-1 --auto-mode --ttl 4h --zones 2 --type m7i.xlarge --ecr aerolvm\\,aerolvm-operator --teardown",
 		"kind: NodeClass", "kind: NodePool", `- id: "subnet-dry-a"`, `cpu: "20"`, `"aerol:run": "m4t-1"`,

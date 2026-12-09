@@ -33,6 +33,11 @@ type identityV1Env struct {
 
 func newIdentityV1Env(t *testing.T, issuer string) *identityV1Env {
 	t.Helper()
+	return newIdentityV1EnvWith(t, config.Config{IdentityIssuerURL: issuer})
+}
+
+func newIdentityV1EnvWith(t *testing.T, cfg config.Config) *identityV1Env {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +48,7 @@ func newIdentityV1Env(t *testing.T, issuer string) *identityV1Env {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.New(config.Config{IdentityIssuerURL: issuer}, logger, st, &noopRuntime{}, nil,
+	svc := service.New(cfg, logger, st, &noopRuntime{}, nil,
 		caddy.New(config.Config{EnableCaddy: false, HTTPClientTimeout: time.Second}), cipher, nil, nil)
 	env := &identityV1Env{mux: http.NewServeMux(), svc: svc, access: controlplane.OperatorAccess()}
 	RegisterRoutes(env.mux, Deps{
@@ -126,11 +131,21 @@ func TestV1IdentityRoles(t *testing.T) {
 }
 
 func TestV1IdentityRotateAndCreateErrors(t *testing.T) {
-	env := newIdentityV1Env(t, "https://api.example.com")
-	rr := do(t, env.mux, http.MethodPost, "/v1/identity/keys/rotate", nil)
+	// With the default lead, the next key the start published is too new
+	// to sign: 409, and the text says when to rotate again.
+	early := newIdentityV1Env(t, "https://api.example.com")
+	rr := do(t, early.mux, http.MethodPost, "/v1/identity/keys/rotate", nil)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "may sign from") || !strings.Contains(rr.Body.String(), "rotate again") {
+		t.Fatalf("early rotate = %d %s", rr.Code, rr.Body.String())
+	}
+
+	env := newIdentityV1EnvWith(t, config.Config{IdentityIssuerURL: "https://api.example.com", IdentityKeyLead: time.Nanosecond})
+	rr = do(t, env.mux, http.MethodPost, "/v1/identity/keys/rotate", nil)
 	var rot models.IdentityKeyRotation
 	_ = json.Unmarshal(rr.Body.Bytes(), &rot)
-	if rr.Code != http.StatusOK || rot.ActiveKeyID == "" || len(rot.PublishedKeyID) != 2 {
+	// The next key is active; the JWKS lists it, the one after it, and the
+	// old key.
+	if rr.Code != http.StatusOK || rot.ActiveKeyID == "" || len(rot.PublishedKeyID) != 3 || rot.NextKeyID != rot.PublishedKeyID[1] || rot.NextKeyFrom == nil {
 		t.Fatalf("rotate = %d %s", rr.Code, rr.Body.String())
 	}
 	// Never key material in the answer.
@@ -138,7 +153,7 @@ func TestV1IdentityRotateAndCreateErrors(t *testing.T) {
 		t.Fatalf("rotate answered key material: %s", rr.Body.String())
 	}
 	// A retry naming the old key is a no-op.
-	rr = do(t, env.mux, http.MethodPost, "/v1/identity/keys/rotate", map[string]string{"if_active_key_id": rot.PublishedKeyID[1]})
+	rr = do(t, env.mux, http.MethodPost, "/v1/identity/keys/rotate", map[string]string{"if_active_key_id": rot.PublishedKeyID[2]})
 	var again models.IdentityKeyRotation
 	_ = json.Unmarshal(rr.Body.Bytes(), &again)
 	if rr.Code != http.StatusOK || again.ActiveKeyID != rot.ActiveKeyID {

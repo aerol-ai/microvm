@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
 	dockerpkg "github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
 )
@@ -168,6 +169,13 @@ type Driver struct {
 	// filesystem enforces project quotas; diskQuotaMu single-flights it.
 	diskQuotaReady atomic.Bool
 	diskQuotaMu    sync.Mutex
+
+	// allowed is the port list each container's toolboxd holds, so a push
+	// that changes nothing is skipped (allowed_ports.go). toolboxAddr is
+	// where a container's toolboxd answers; nil is ContainerIP:ToolboxPort,
+	// and tests point it at a fake toolboxd.
+	allowed     allowedports.Known
+	toolboxAddr func(containerIP string) string
 }
 
 type startLock struct {

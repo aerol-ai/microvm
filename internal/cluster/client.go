@@ -1963,7 +1963,11 @@ func (c *Cluster) applyWaitBounds() (grace, interval time.Duration) {
 }
 
 // applyAnswerOf blocks until raft answers f and maps the answer to the
-// cluster's errors.
+// cluster's errors. Every error the FSM returns gets the "cluster: fsm
+// apply:" prefix. The leader's product refusals (team quota, placement
+// rule, capacity) never come here: the leader decides them before it
+// proposes the entry (admitHold), so they carry the check's own text, on
+// the leader and after a hop (TestQuotaRefusalReadsTheSameOnEveryPath).
 func applyAnswerOf(f raft.ApplyFuture) applyAnswer {
 	if applyErr := f.Error(); applyErr != nil {
 		outcome := raftApplyOutcome(applyErr)

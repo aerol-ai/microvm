@@ -258,7 +258,7 @@ step_up() {
   # The running cost (cost_check) counts the cluster from here.
   [[ "$dry" == 1 ]] || date +%s > "$sd/cost-start"
   # --type: the zones are those that offer the first machine type.
-  x "$K8S/cluster.sh" up "$name" --auto-mode --ttl "${ttl_h}h" --zones 2 --type "${types%%,*}" \
+  cluster_up "$name" --auto-mode --ttl "${ttl_h}h" --zones 2 --type "${types%%,*}" \
     --ecr aerolvm,aerolvm-operator --teardown
 }
 

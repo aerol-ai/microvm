@@ -338,6 +338,10 @@ func TestConfidentialRefusalsNameNoNodeKey(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, _ := sealedEnvFixture(t, &fakeInit{})
+			// The create's toolbox probe runs in a goroutine of its own and
+			// logs: into logs, while the test reads them (-race, 1 run in 30
+			// to 40). It is log-only, and nothing here checks it.
+			f.driver.toolboxTCPProbe = func(context.Context, string, string, *TapSlot, bool) {}
 			var logs bytes.Buffer
 			f.driver.logger = slog.New(slog.NewTextHandler(&logs, nil))
 			var err error

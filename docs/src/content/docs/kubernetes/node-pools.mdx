@@ -126,7 +126,7 @@ Each worker pod runs the AerolVM server (sandboxd) in its `agent` container, wit
 
 In a test on three `m8i.xlarge` workers with nested virtualization (20 cold creates, 20 creates from a template, 60 pauses and resumes, then 20 creates from the warm pool), the busy worker's server hit its CPU limit in 798 of its 4,020 CPU periods (one in five). It waited 39.4 seconds in all, and used 54.5 seconds of CPU. The other two workers hit the limit in less than 1% of their periods.
 
-To give the server more CPU on one pool, set the pool's `agentCPU` (from this release). It sets the `agent` container's CPU request and limit. Its memory stays as `worker.agent.resources` sets it. Other pools keep `worker.agent.resources`.
+To give the server more CPU on one pool, set the pool's `agentCPU` (from this release). It sets the `agent` container's CPU request and limit. Its memory stays as `worker.agent.resources` sets it. Other pools keep `worker.agent.resources`. Quote a decimal, such as `"1.5"`: in a values file an unquoted `1.5` is a number, which the cluster refuses. Pod mode ignores `agentCPU`: there the sandboxes are pods of their own, so there is no sandbox share to trade, and the server keeps `worker.agent.resources`.
 
 ```yaml title="values.yaml (part)"
 cluster:
@@ -145,7 +145,7 @@ The CPU comes out of what the sandboxes get. The worker pod still asks for the s
 | `"1"` | 1 | 0.1 | 2.2 (0.5 less, about 19%) |
 | `"1500m"` | 1.5 | 0.1 | 1.7 |
 
-With `edge.enabled`, the edge container's 0.25 CPU comes out of the sandboxes' share too. A value that leaves the sandboxes no CPU, or a value of 0, is refused: the worker's `AerolNode` says why. To see whether a worker's server hits its limit, read its CPU counters. `nr_throttled` counts the 100 ms periods in which it hit the limit, out of `nr_periods`:
+With `edge.enabled`, the edge container's 0.25 CPU comes out of the sandboxes' share too. A value under `"100m"` is refused at `helm install`, and a value that leaves the sandboxes no CPU is refused when the operator makes the worker: its `AerolNode` says why. To see whether a worker's server hits its limit, read its CPU counters. `nr_throttled` counts the 100 ms periods in which it hit the limit, out of `nr_periods`:
 
 ```bash
 kubectl -n aerolvm-workers exec <worker pod> -c agent -- \
