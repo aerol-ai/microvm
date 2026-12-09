@@ -2672,8 +2672,13 @@ func TestReconcileFirecrackerGoneWave19(t *testing.T) {
 		Status: models.SandboxStatusStarted, ContainerID: "vm-1",
 		CreatedAt: now, UpdatedAt: now, LastActiveAt: now,
 	})
-	if err := svc.Reconcile(ctx); err == nil {
-		t.Fatal("expected destroy failure")
+	// A failed teardown keeps that row for the next pass and ends nothing
+	// else (TestReconcileGoesOnPastAVMThatWillNotStop).
+	if err := svc.Reconcile(ctx); err != nil {
+		t.Fatalf("a failed teardown of one gone sandbox ended the pass: %v", err)
+	}
+	if _, err := st.Get(ctx, "sb-fc-gone"); err != nil {
+		t.Fatalf("the row of a sandbox whose teardown failed was not kept: %v", err)
 	}
 }
 

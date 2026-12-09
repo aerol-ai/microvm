@@ -106,8 +106,11 @@ func ApplyErrorRetryAfterSeconds(err error) int {
 // afterSentinel is the leader's refusal text after the sentinel's own words,
 // so the error rebuilt on this side of a hop names the sentinel once: the
 // API sends a team quota or placement refusal whole, and the leader's text
-// ("cluster: fsm apply: team_quota_exceeded: team ...") already names it.
-// A text without the sentinel comes back whole.
+// already names it. The leader decides both before it proposes the entry
+// (admitHold), so its text is the check's own, never wrapped by the FSM
+// apply: "team_quota_exceeded: team ...", or "worker w1:
+// placement_unsatisfiable: ..." for a placement rule, whose "worker w1: "
+// the cut drops. A text without the sentinel comes back whole.
 func afterSentinel(message string, sentinel error) string {
 	if _, after, ok := strings.Cut(message, sentinel.Error()+": "); ok {
 		return after

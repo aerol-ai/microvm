@@ -302,8 +302,11 @@ jobs:
             split: ./internal/cluster=3 ./internal/service=2
             skip: ""
             netns: "1"
+          # The live suite's harness is here for its offline tests:
+          # TestSoakScriptSQLMatchesTheStoreSchema reads internal/store's
+          # schema, so a store change alone must run it. A few seconds.
           - group: rest
-            packages: ./cmd/... ./internal/... ./pkg/... ./images/...
+            packages: ./cmd/... ./internal/... ./pkg/... ./images/... ./integration-tests/suite/harness/
             split: ""
             skip: ./internal/cluster ./internal/service
             netns: ""
@@ -448,7 +451,7 @@ jobs:
           # Under -race, internal/runtime/wasm is the slowest of the rest
           # (~300 s): a handful of tests compile wasm guests, CPU-bound.
           - group: rest
-            packages: ./cmd/... ./internal/... ./pkg/...
+            packages: ./cmd/... ./internal/... ./pkg/... ./integration-tests/suite/harness/
             split: ./internal/runtime/wasm=2
             skip: ./internal/cluster ./internal/service
             netns: ""
@@ -1063,11 +1066,10 @@ jobs:
       # adds more. Go's default 10-minute limit would soon fail it at random,
       # so it gets the same headroom as the other long suites.
       # The live suite's harness (integration-tests/suite/harness) has
-      # offline tests of its own (the soak samples, the SSH and unit waits)
-      # that no other pull request job ran. About 128 s, nearly all of it
-      # waiting on real timers; in this one go test call it runs beside the
-      # safety package, and the store and SQLite code it needs is built for
-      # the safety package already.
+      # offline tests of its own (the soak samples, the SSH and unit waits).
+      # A few seconds: its tests shorten the real-time polls (fastPolls).
+      # go-tests runs them too, for a change to the daemon's code; this job
+      # covers a change under integration-tests alone.
       - name: Run the harness safety tests, the suite harness tests and Terraform's validate tests
         run: go test -count=1 -timeout 25m ./integration-tests/safety/ ./integration-tests/suite/harness/ ./Terraform/validate/
 
