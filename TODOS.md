@@ -624,28 +624,46 @@ the skip.
 
 - **What:** `TestFuseFileFromWorkerHoldsNoSandboxdThread`
   (`pkg/wasm/worker/fence_r4_e2e_linux_test.go`, with `stalledFuse`) makes
-  the test process its own FUSE server, which never answers FLUSH. From
-  the reaper's close of the FUSE file until `abort()`, one thread waits on
-  that FLUSH. The kernel sends FLUSH as a forced request and waits for its
-  answer uninterruptibly. If the process has to die in that window (any
-  panic, the `-timeout` alarm, an OOM kill), the waiting thread keeps the
-  process's open files, so the `/dev/fuse` descriptor is never closed and
-  the FLUSH is never ended. The process stays in D state for good, and
-  SIGKILL does not end it. Proven on a 5.10 kernel: after the alarm's
-  panic and a SIGKILL the process was still in D state in
-  `request_wait_answer`. Only writing 1 to its connection's
-  `/sys/fs/fuse/connections/<n>/abort` freed it.
+  the test process its own FUSE server. A thread that waits on that server
+  in the kernel keeps the process's open files, `/dev/fuse` among them,
+  so if the process has to die then, the request is never ended. The
+  process stays in D state for good, and SIGKILL does not end it. Only
+  writing 1 to its connection's `/sys/fs/fuse/connections/<n>/abort` frees
+  it. Two ways in:
+  1. **Found and fixed (the CI hang).** The test opened the FUSE file with
+     `os.Open`, which adds a file to the netpoller. On a FUSE file,
+     epoll_ctl asks the server (FUSE_POLL) and waits, and the Go runtime
+     makes that call as a thread it still counts as running. A GC
+     stop-the-world that starts in that moment waits for the opener, while
+     the server needs the world to restart to answer. Nothing runs again,
+     the `-timeout` alarm included. The log of the hung run (`go-tests
+     (rest)` in run 48297217204, on #1718) shows exactly that:
+     - this test was the last one started (12:17:26) and never ended;
+     - no `-timeout` panic printed;
+     - go test's SIGQUIT at 11 minutes dumped a GC worker "stopping the
+       world, 10 minutes", the test goroutine `[running]` with no stack,
+       and the server goroutine runnable at the return of its read;
+     - there were no listener or proxy goroutines, so the test was still
+       opening the file;
+     - the process did not exit after the SIGQUIT, and the step ran until
+       it was cancelled at 13:50.
+
+     The same dump, and the same D state through SIGKILL, reproduce on a
+     5.10 kernel. The test now opens the file with `unix.Open` and
+     `os.NewFile`, which adds nothing to the netpoller. It fails if any
+     POLL reaches the server.
+  2. **Still open.** From the reaper's close of the FUSE file until
+     `abort()`, a thread waits on a FLUSH the server never answers, by
+     design. If the process has to die in that window (a panic elsewhere,
+     an OOM kill), it stays in D state the same way. Shown on a 5.10
+     kernel. Not seen in CI.
 - **Why:** go test's own timeout and kill can't end such a process, so the
   root CI step "Confined WASM worker as root (advisory)" would hang until a
-  timeout from outside ends it. One run of that step hung for over 40
-  minutes (`go-tests (rest)` in run 48297217204, on #1718). Its log was not
-  available when this was written, so it is not known that this was the
-  cause, or what would have made the process die in a window that normally
-  lasts milliseconds. The step now has `timeout-minutes: 5` and
-  `-timeout 2m`, which bound the hang. They do not remove it.
-- **Fix sketch:** make the connection end when the test process dies. Run
-  the stalled server in a helper process (the test binary started again
-  in a helper mode) that holds `/dev/fuse` and dies with the test
+  timeout from outside ends it. The step now has `timeout-minutes: 5` and
+  `-timeout 2m`, which bound such a hang. They do not remove it.
+- **Fix sketch (for 2):** make the connection end when the test process
+  dies. Run the stalled server in a helper process (the test binary started
+  again in a helper mode) that holds `/dev/fuse` and dies with the test
   (`Pdeathsig`, set from a goroutine locked to a thread that never waits
   on the mount). Its descriptor then closes and aborts the connection. Or
   have that helper write the connection's fusectl `abort` file when it gets
@@ -656,8 +674,10 @@ the skip.
   state (`/proc/<pid>/stat`). Mount fusectl, find the connection by the
   mount's minor device number in `/proc/<pid>/mountinfo`, and write 1 to
   its `abort` file to free it. Abort only that connection: a host can have
-  others (Docker Desktop does). Then read the next hung log of that step:
-  with `-timeout 2m` it names the running test.
+  others (Docker Desktop does). If that step hangs again, read its log:
+  go test's SIGQUIT dump (at 3 minutes with `-timeout 2m`) names the
+  running test, even when a stop-the-world keeps the `-timeout` panic
+  from printing.
 - **Effort:** human S / CC S. **Priority:** P3 (advisory CI step; the step
   timeout bounds it).
 
