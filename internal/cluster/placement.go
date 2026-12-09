@@ -196,7 +196,9 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 	}
 	if len(r.candidates) == 0 {
 		recordSchedulerDecision("no_target", 0, r.rejects)
-		return PlacementTarget{}, nil, noPlacementTargetError(req, r)
+		err := noPlacementTargetError(req, r)
+		c.logBoundNodeRefusal(req, r, err)
+		return PlacementTarget{}, nil, err
 	}
 	return c.choosePlacement(f, opts, r)
 }
@@ -1150,7 +1152,10 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 		for _, r := range reservations {
 			if denied[r.OwnerNodeID] {
 				c.denyHits.hit(denyHitPlacement, r.OwnerNodeID)
-				return fmt.Errorf("%w: worker %s was deleted from the cluster", ErrNoPlacementTarget, r.OwnerNodeID)
+				err := refuseOnWorker(reservationRefusedNodeDeleted, r, capacityRequestFromSpec(r.Spec).Labels,
+					fmt.Errorf("%w: the chosen worker was deleted from the cluster", ErrNoPlacementTarget))
+				c.reportReservationRefusal(err)
+				return err
 			}
 		}
 	}
@@ -1187,6 +1192,7 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 	if errors.As(err, &onConfidential) {
 		return c.plainNitroOwnerRefusal(onConfidential)
 	}
+	c.reportReservationRefusal(err)
 	return err
 }
 
@@ -1291,23 +1297,29 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		if r.SandboxID == "" || r.OwnerNodeID == "" {
 			return fmt.Errorf("%w: reservation missing sandbox_id or owner_node_id", ErrReservationConflict)
 		}
+		// Every refusal below names "the chosen worker", never its name: the
+		// text reaches tenants, and the leader logs the worker instead
+		// (reservation_refusal.go).
+		req := capacityRequestFromSpec(r.Spec)
 		m, ok := byID[r.OwnerNodeID]
 		if !ok || !m.Alive || !CanOwnSandboxRole(m.Role) {
-			return fmt.Errorf("%w: worker %s is not an alive placement target", ErrNoPlacementTarget, r.OwnerNodeID)
+			return refuseOnWorker(reservationRefusedNotAlive, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker is not an alive placement target", ErrNoPlacementTarget))
 		}
 		if m.CapacityStale || !hasCapacitySnapshot(m.Capacity) {
-			return fmt.Errorf("%w: worker %s has no fresh capacity heartbeat", ErrNoPlacementTarget, r.OwnerNodeID)
+			return refuseOnWorker(reservationRefusedNoHeartbeat, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker has no fresh capacity heartbeat", ErrNoPlacementTarget))
 		}
 		if maxPendingPerWorker > 0 && pendingCounts[r.OwnerNodeID]+batchCounts[r.OwnerNodeID] >= maxPendingPerWorker {
-			return fmt.Errorf("%w: worker %s has %d pending creates (cap %d)",
-				ErrCreateBackpressure, r.OwnerNodeID, pendingCounts[r.OwnerNodeID]+batchCounts[r.OwnerNodeID], maxPendingPerWorker)
+			return refuseOnWorker(reservationRefusedPendingCap, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker has %d pending creates (cap %d)",
+					ErrCreateBackpressure, pendingCounts[r.OwnerNodeID]+batchCounts[r.OwnerNodeID], maxPendingPerWorker))
 		}
-		req := capacityRequestFromSpec(r.Spec)
 		// The router filtered on labels, but a router on an older build did
 		// not: the leader refuses a reservation onto a node the rule
 		// excludes, so a mixed-version cluster fails closed.
 		if !models.LabelsSatisfy(m.Capacity.Labels, req.Labels) {
-			return fmt.Errorf("worker %s: %w", r.OwnerNodeID, models.PlacementUnsatisfiableError(req.Labels))
+			return refuseOnWorker(reservationRefusedPlacementRule, r, req.Labels, models.PlacementUnsatisfiableError(req.Labels))
 		}
 		// The same for a plain Nitro create on a node whose guests are
 		// confidential, which a router on an older build of main may still
@@ -1322,7 +1334,8 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		extra.DiskGB += batchExtra.DiskGB
 		extra.GPUs += batchExtra.GPUs
 		if !nodeFits(m, req, extra) {
-			return fmt.Errorf("%w: worker %s cannot fit sandbox %s", ErrCapacityExceeded, r.OwnerNodeID, r.SandboxID)
+			return refuseOnWorker(reservationRefusedCapacity, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker cannot fit sandbox %s", ErrCapacityExceeded, r.SandboxID))
 		}
 		byRuntime := batchRuntimes[r.OwnerNodeID]
 		if byRuntime == nil {
@@ -1335,7 +1348,8 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		if !slotsFit(m, req, byRuntime) {
 			// A create that named no runtime runs the worker's default.
 			rt, _ := runtimeFor(req, m.Capacity)
-			return fmt.Errorf("%w: worker %s has no free network slot for %s sandbox %s", ErrCapacityExceeded, r.OwnerNodeID, rt, r.SandboxID)
+			return refuseOnWorker(reservationRefusedNetworkSlots, r, req.Labels,
+				fmt.Errorf("%w: the chosen worker has no free network slot for %s sandbox %s", ErrCapacityExceeded, rt, r.SandboxID))
 		}
 		byRuntime[req.Runtime]++
 		batchExtra.CPU += req.CPU
@@ -1451,13 +1465,16 @@ func gatewayMissing(req capacity.Request, m Member) bool {
 // Otherwise, when a worker that could run the request was turned away only
 // for room (full), the cluster is at capacity: ErrClusterAtCapacity says so,
 // and stays an ErrNoPlacementTarget for every existing 503 mapping.
+//
+// Neither refusal for a node-bound create names the node: the text reaches
+// tenants. SelectPlacement logs the node (logBoundNodeRefusal).
 func noPlacementTargetError(req capacity.Request, r candidateScan) error {
 	if req.RequiredNodeID != "" && !r.requiredReachable {
-		return fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, req.RequiredNodeID)
+		return ErrArtifactNodeUnavailable
 	}
 	// Set only under a floor a default can fall below, never runc or none.
 	if r.requiredDefault != "" {
-		return models.DefaultRuntimeTooWeakError(req.RequiredNodeID, r.requiredDefault, req.DefaultRuntimeFloor)
+		return models.DefaultRuntimeTooWeakError(r.requiredDefault, req.DefaultRuntimeFloor)
 	}
 	if len(req.Labels) > 0 && !r.labelMatched {
 		return models.PlacementUnsatisfiableError(req.Labels)

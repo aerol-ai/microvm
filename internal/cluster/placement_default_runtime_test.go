@@ -475,10 +475,13 @@ func TestBoundCreateOnAWeakerDefaultIsRefusedForGood(t *testing.T) {
 	if !errors.Is(err, models.ErrDefaultRuntimeTooWeak) || errors.Is(err, ErrNoPlacementTarget) {
 		t.Fatalf("bound to runc-a under a gVisor floor = %v, want ErrDefaultRuntimeTooWeak and no retryable no-target", err)
 	}
-	for _, want := range []string{"runc-a", `uses "docker"`, `default is "gvisor"`, `runtime: "docker"`} {
+	for _, want := range []string{`that node uses "docker"`, `default is "gvisor"`, `runtime: "docker"`} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("%q does not name %s", err.Error(), want)
 		}
+	}
+	if strings.Contains(err.Error(), "runc-a") {
+		t.Fatalf("%q names the node; tenants never see node names", err.Error())
 	}
 	for _, tc := range []struct{ floor, node string }{
 		{models.RuntimeDocker, "runc-a"}, {"", "runc-a"}, {models.RuntimeGvisor, "gvisor-a"}, {models.RuntimeGvisor, "old-both"},
@@ -497,7 +500,7 @@ func TestBoundCreateOnAWeakerDefaultIsRefusedForGood(t *testing.T) {
 // The agent turns a server's too-weak refusal back into the sentinel the
 // API answers 409 to, with the server's words.
 func TestAgentSelectPlacementDefaultRuntimeTooWeak(t *testing.T) {
-	refusal := models.DefaultRuntimeTooWeakError("runc-a", models.RuntimeDocker, models.RuntimeGvisor)
+	refusal := models.DefaultRuntimeTooWeakError(models.RuntimeDocker, models.RuntimeGvisor)
 	agent := newAgentControlPlaneHarness(t, (&agentControlPlaneCapture{}).handler(t, func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != PublicInternalSelectPlacementPath {
 			return false
@@ -506,8 +509,8 @@ func TestAgentSelectPlacementDefaultRuntimeTooWeak(t *testing.T) {
 		return true
 	}), Member{NodeID: "gw", Alive: true, Role: config.NodeRoleIngress})
 	_, err := agent.SelectPlacement(capacity.Request{CPU: 1, DefaultRuntimeFloor: models.RuntimeGvisor, RequiredNodeID: "runc-a"})
-	if !errors.Is(err, models.ErrDefaultRuntimeTooWeak) || !strings.Contains(err.Error(), "runc-a") || strings.Count(err.Error(), models.ErrDefaultRuntimeTooWeak.Error()) != 1 {
-		t.Fatalf("agent err = %v, want the too-weak refusal once, naming runc-a", err)
+	if !errors.Is(err, models.ErrDefaultRuntimeTooWeak) || err.Error() != refusal.Error() || strings.Count(err.Error(), models.ErrDefaultRuntimeTooWeak.Error()) != 1 {
+		t.Fatalf("agent err = %v, want the server's too-weak refusal, once", err)
 	}
 }
 
