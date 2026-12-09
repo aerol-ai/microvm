@@ -537,6 +537,7 @@ Metrics to watch:
 - `aerolvm_kubepod_lease_renew_failures_total`: lease renewals a worker could not send.
 - `aerolvm_cluster_failover_recreate_waits_total`: recreates waiting for an old pod to go.
 - `aerolvm_kubepod_pool_hits_total`, `_misses_total` and `aerolvm_kubepod_warm_skips_total`: how the warm pool serves creates.
+- `aerolvm_create_stage_latency_seconds_bucket`, and the `Server-Timing` header of each create answer: where a create spent its time. The `kubepod_*` stages are the worker's own steps, such as the pod create call, the wait for the pod and the hand-over to `toolboxd`. The `kube_*` stages come from the pod's own Kubernetes times: scheduling, the pod sandbox, the init container, the sandbox container and Ready. Kubernetes keeps those times in whole seconds, so compare their averages over many creates.
 - `aerolvm_kubepod_toolbox_version_mismatch_total`: sandboxes whose `toolboxd` is from another release than their worker, such as pods made before an upgrade. The worker logs each new version once, with the sandbox's ID.
 - `aerolvm_operator_sandbox_pods_swept_total`: sandbox pods the operator removed after their worker left.
 - `aerolvm_operator_worker_ca_restored_total` and `aerolvm_operator_gateway_policies_restored_total`: the cell's CA and the gateway policies, put back after someone removed them.
