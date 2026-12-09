@@ -371,10 +371,17 @@ var mimeBoundary = regexp.MustCompile(`(?i)boundary="([^"]+)"`)
 // changes that run integration-tests/safety.
 func installerHarnessFilter(t *testing.T) []string {
 	t.Helper()
+	return testYMLFilter(t, "installer_harness")
+}
+
+// testYMLFilter is one of test.yml's path filters (dorny/paths-filter):
+// its patterns, in order.
+func testYMLFilter(t *testing.T, name string) []string {
+	t.Helper()
 	raw := readRepoFile(t, ".github", "workflows", "test.yml")
-	m := regexp.MustCompile(`(?s)\n            installer_harness:\n(.*?)\n            [a-z_]+:\n`).FindStringSubmatch(raw)
+	m := regexp.MustCompile(`(?s)\n            ` + regexp.QuoteMeta(name) + `:\n(.*?)\n            [a-z_]+:\n`).FindStringSubmatch(raw)
 	if m == nil {
-		t.Fatal("test.yml has no installer_harness filter")
+		t.Fatalf("test.yml has no %s filter", name)
 	}
 	var out []string
 	for _, l := range strings.Split(m[1], "\n") {
