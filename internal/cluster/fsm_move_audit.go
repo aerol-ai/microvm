@@ -40,7 +40,7 @@ import (
 const opRecordMoveAudit opCode = 56
 
 // moveAuditFSMOpsVersion is the build that applies opRecordMoveAudit.
-const moveAuditFSMOpsVersion = 26
+const moveAuditFSMOpsVersion = 27
 
 // maxPlacementAuditHandoffs bounds one placement's summaries.
 const maxPlacementAuditHandoffs = 16

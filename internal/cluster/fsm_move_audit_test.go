@@ -191,6 +191,17 @@ func TestClusterMoveAuditGate(t *testing.T) {
 	if !c.moveAuditReplicated() {
 		t.Fatal("a cluster of this build must record move audits")
 	}
+	// A finalized cluster version one below the gate (26, the identity next
+	// key) keeps summaries off; the gate's own version turns them on.
+	c.fsm.activeFV.Store(moveAuditFSMOpsVersion - 1)
+	if c.moveAuditReplicated() {
+		t.Fatalf("cluster version %d recorded move audits", moveAuditFSMOpsVersion-1)
+	}
+	c.fsm.activeFV.Store(moveAuditFSMOpsVersion)
+	if !c.moveAuditReplicated() {
+		t.Fatalf("cluster version %d did not record move audits", moveAuditFSMOpsVersion)
+	}
+	c.fsm.activeFV.Store(0)
 	h := &AuditHandoff{From: "node-old", To: c.nodeID, Handoff: handoffHash(7), Records: 1}
 	before := moveAuditRecordedTotal.Value()
 	c.recordMoveAudit(ctx, p, h)

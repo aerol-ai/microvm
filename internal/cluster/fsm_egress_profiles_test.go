@@ -337,6 +337,7 @@ func TestFSMOpsVersionCoversEveryFeatureGate(t *testing.T) {
 		"teamQuota":             teamQuotaFSMOpsVersion,
 		"volumeReclaim":         volumeReclaimFSMOpsVersion,
 		"destroyAt":             destroyAtFSMOpsVersion,
+		"moveAudit":             moveAuditFSMOpsVersion,
 	} {
 		if gate > FSMOpsVersion() {
 			t.Errorf("%sFSMOpsVersion = %d is above the build's FSMOpsVersion() %d", name, gate, FSMOpsVersion())
