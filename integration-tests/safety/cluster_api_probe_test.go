@@ -30,9 +30,11 @@ type apiProbe struct {
 	ip, later, cidr string
 	wait, round     string
 	// helm replaces the stub Helm's body (after its version answer);
-	// env adds to cluster.sh's environment.
-	helm string
-	env  []string
+	// apply runs in the stub terraform on each apply (its exit fails the
+	// apply); env adds to cluster.sh's environment.
+	helm  string
+	apply string
+	env   []string
 	// args adds to `cluster.sh up bank-1 --karpenter --workers 0`; base,
 	// when set, takes the place of `--karpenter --workers 0`.
 	args, base []string
@@ -99,7 +101,9 @@ case "$*" in
   *) exit 1 ;;
 esac`,
 		"terraform": `echo "terraform $*" >> "$STUB_LOG"
-case "$*" in *output*region*) echo us-east-1 ;; esac`,
+case "$*" in *output*region*) echo us-east-1 ;; *" apply "*)
+` + p.apply + `
+;; esac`,
 		"curl": `echo "curl $*" >> "$STUB_LOG"
 n=$(( $(cat "$STUB_DIR/curls" 2>/dev/null || echo 0) + 1 )); echo $n > "$STUB_DIR/curls"
 [ "$n" = 1 ] && echo "$STUB_IP" || echo "$STUB_IP_LATER"`,

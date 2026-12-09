@@ -293,7 +293,7 @@ step_up() {
   # --type: the zones are two that offer it. --workers 0: every worker
   # machine is Karpenter's. --karpenter: its IAM in Terraform, its chart once
   # up (cluster.sh pins 1.15.1).
-  x "$K8S/cluster.sh" up "$name" --karpenter --workers 0 --system "$nsystem" --system-type "$system_type" \
+  cluster_up "$name" --karpenter --workers 0 --system "$nsystem" --system-type "$system_type" \
     --type "$zt" --zones 2 --ttl "$(ttl_hours)h" --ebs-csi --network-policy \
     --ecr aerolvm,aerolvm-runtime,aerolvm-operator --teardown
 }

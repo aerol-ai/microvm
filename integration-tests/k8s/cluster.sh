@@ -41,6 +41,12 @@
 # that never happens: CLUSTER_API_WAIT seconds (600), a round every
 # CLUSTER_API_ROUND (15, at least 1). It fails at once when the API no
 # longer allows this machine's address.
+#
+# A terraform apply that fails with a network error that may not come again
+# (tf_apply: no such host, i/o timeout, connection reset, TLS handshake
+# timeout) runs once more, CLUSTER_APPLY_RETRY_WAIT seconds (30) later, and
+# says so. Terraform keeps its state, so the second apply makes only what
+# the first did not. Any other failure, or a second one, stops up as before.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -228,6 +234,39 @@ tf() {
   TF_DATA_DIR="$sd/.terraform" terraform -chdir="$TF_DIR" "$@"
 }
 
+# The errors of a terraform apply that a second try may not meet: this
+# machine's network failed, not AWS's answer. Run m2e-1209a lost its whole
+# run to one: its first apply's CloudWatch Logs log group failed with
+# "dial tcp: lookup logs.us-east-1.amazonaws.com: no such host", and the
+# kit tore everything down.
+TF_TRANSIENT='no such host|i/o timeout|connection reset|TLS handshake timeout'
+apply_retry_wait="${CLUSTER_APPLY_RETRY_WAIT:-30}"
+
+# tf_apply <name> <apply args>: tf apply, run once more, apply_retry_wait
+# seconds later, when it failed with a TF_TRANSIENT error. Terraform keeps
+# its state, so the second apply makes only what the first did not; an
+# error a resource meets again stops it, as any failure did before. Its
+# errors still reach stderr as they come; a copy is read for the match.
+tf_apply() {
+  local name="$1"; shift
+  local errs try rc hit
+  errs="$(mktemp "${TMPDIR:-/tmp}/cluster-apply.XXXXXX")"
+  for try in 1 2; do
+    rc=0
+    { tf "$name" apply "$@" 2>&1 1>&3 3>&- | tee "$errs" >&2; } 3>&1 || rc=$?
+    (( rc != 0 )) || { rm -f "$errs"; return 0; }
+    hit="$(grep -oE "$TF_TRANSIENT" "$errs" | head -1 || true)"
+    if (( try == 1 )) && [[ -n "$hit" ]]; then
+      echo "up: terraform apply failed with a network error that may not come again ($hit); Terraform keeps its state, so it applies once more in ${apply_retry_wait}s" >&2
+      sleep "$apply_retry_wait"
+      continue
+    fi
+    [[ -z "$hit" ]] || echo "up: terraform apply failed again ($hit) after one more try; stopping" >&2
+    rm -f "$errs"
+    return "$rc"
+  done
+}
+
 cmd_up() {
   local name="${1:-}"; [[ -n "$name" ]] || usage; shift
   local ttl="3h" ami="AL2023_x86_64_STANDARD" type="m7i.xlarge" workers=1 version="1.36"
@@ -288,6 +327,7 @@ cmd_up() {
   local tool
   for tool in dig nc kubectl; do command -v "$tool" >/dev/null || die "up needs $tool (the cluster API probe)"; done
   check_api_settings
+  [[ "$apply_retry_wait" =~ ^(0|[1-9][0-9]*)$ ]] || die "CLUSTER_APPLY_RETRY_WAIT=$apply_retry_wait: want whole seconds"
   # The account this run is made in, kept with its inputs: Terraform
   # refuses any other (allowed_account_ids), and down checks it first.
   local account; account="$(aws sts get-caller-identity --query Account --output text)"
@@ -318,7 +358,7 @@ cmd_up() {
       ecr_repos: ($ecr | split(",") | map(select(length > 0)))}' \
     > "$sd/run.tfvars.json"
   tf "$name" init -input=false -backend=false >/dev/null
-  tf "$name" apply -input=false -auto-approve -state="$sd/terraform.tfstate" -var-file="$sd/run.tfvars.json"
+  tf_apply "$name" -input=false -auto-approve -state="$sd/terraform.tfstate" -var-file="$sd/run.tfvars.json"
   local region; region="$(tf "$name" output -state="$sd/terraform.tfstate" -raw region)"
   aws eks update-kubeconfig --name "$name" --region "$region" --kubeconfig "$sd/kubeconfig" >/dev/null
   # Before the first kubectl or Helm call: every API address answers.
