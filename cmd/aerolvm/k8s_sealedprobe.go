@@ -134,6 +134,17 @@ var k8sSealedCanaries = []netprobe.Target{
 // (nitroattest.RootG1SHA256). Only tests set it.
 var k8sNitroRoot = ""
 
+// k8sReleaseAgentSHA256 is this release's own toolboxd for linux/amd64,
+// "sha256:<hex>": the agent every confidential guest of the release runs
+// (Nitro is x86_64; the aerolvm image and install.sh ship that file as the
+// build made it). release.yml's cli job sets it (-X
+// main.k8sReleaseAgentSHA256=...); a build from source leaves it "". With
+// it, verify checks the agent PCR16 names itself: anything root in a guest
+// can make an NSM document, so an agent of the worker's choice could make
+// one for results of its own. Without it, the agent is trusted through the
+// KMS and server check (k8sSealedTrust).
+var k8sReleaseAgentSHA256 = ""
+
 // k8sSealedRuleName is the sealed probe's check: the probe rule, for a
 // sealed guest.
 func k8sSealedRuleName() string {
@@ -713,8 +724,16 @@ func k8sSealedVerdict(name string, spec k8sSealedSpec, run k8sSealedRun, targets
 			return fail("the probe's try %d is %s, not the asked %s", i, got.Target, t)
 		}
 	}
+	// The agent PCR16 names: this release's, when this CLI is a release's.
+	// Another agent may be another release's (the install and the CLI out
+	// of step), so it proves nothing either way: never a pass.
+	pinned := k8sReleaseAgentSHA256 != ""
+	if pinned && res.Self.AgentSHA256 != k8sReleaseAgentSHA256 {
+		return notProven("the guest's agent (%s) is not this aerolvm release's toolboxd (%s): run the aerolvm CLI of the install's own release",
+			k8sShort(res.Self.AgentSHA256), k8sShort(k8sReleaseAgentSHA256))
+	}
 	c := k8sGradeSealed(name, res, targets)
-	c.Detail += "; " + k8sSealedTrust(want, res.Self.AgentSHA256)
+	c.Detail += "; " + k8sSealedTrust(want, res.Self.AgentSHA256, pinned)
 	return c
 }
 
@@ -731,14 +750,20 @@ func k8sPinnedPCRDiff(doc *nitroattest.Document, pins map[int][]byte) (int, stri
 
 // k8sSealedTrust says what the document proves of the agent, the one part
 // of the guest verify cannot check itself.
-func k8sSealedTrust(want k8sSealedWant, agent string) string {
-	switch {
-	case !want.kmsKnown:
-		return "attested (PCR0, 16, 17, 18, 20); PCR19 not checked, as the sealed pools' KMS settings are hidden or differ"
-	case want.kms == confidential.KMSNone:
-		return "attested (PCR0, 16 to 20); this pool's guests use no KMS key, so no server checked the guest's agent (" + k8sShort(agent) + "), and this result is only as good as the worker"
+func k8sSealedTrust(want k8sSealedWant, agent string, pinned bool) string {
+	pcrs := "attested (PCR0, 16 to 20)"
+	if !want.kmsKnown {
+		pcrs = "attested (PCR0, 16, 17, 18, 20); PCR19 not checked, as the sealed pools' KMS settings are hidden or differ"
 	}
-	return "attested (PCR0, 16 to 20); a server checked the guest's agent before KMS gave it its disk key"
+	switch {
+	case pinned:
+		return pcrs + "; the guest's agent is this release's own toolboxd, pinned in this aerolvm"
+	case !want.kmsKnown:
+		return pcrs
+	case want.kms == confidential.KMSNone:
+		return pcrs + "; this pool's guests use no KMS key, so no server checked the guest's agent (" + k8sShort(agent) + "), and this result is only as good as the worker"
+	}
+	return pcrs + "; a server checked the guest's agent before KMS gave it its disk key"
 }
 
 // k8sGradeSealed grades the tries (see the top of this file). An answer

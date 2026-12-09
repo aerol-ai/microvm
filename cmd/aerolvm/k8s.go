@@ -1736,7 +1736,9 @@ is deleted afterwards, and on Ctrl-C; it also deletes itself within 20
 minutes. The probe is published
 from the same release as the CLI, and verify checks the guest against the
 measured guest of its own release, so use the aerolvm CLI of the
-install's own release: another release's guest is "not proven". A pass
-says the wall held for that guest at that time, seen from inside; the
-worker enforces the wall, so a pass does not prove the worker honest.
+install's own release: another release's guest is "not proven". A
+release build of the CLI also checks the guest's agent against its own
+release's toolboxd, and another agent is "not proven" too. A pass says
+the wall held for that guest at that time, seen from inside; the worker
+enforces the wall, so a pass does not prove the worker honest.
 `

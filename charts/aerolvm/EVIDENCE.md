@@ -788,7 +788,10 @@ and is "not proven". A refusal at once, a guest that gives no document,
 or a guest of another release than the CLI's is "not proven" (a skip). A pass proves that the wall held for that guest at
 that time, seen from inside; the worker enforces the wall, so it does
 not prove the worker honest. On a pool without the customer's KMS key no
-server checks the guest's agent, and the detail says so.
+server checks the guest's agent, and the detail says so, unless the CLI
+is a release build: it pins its release's toolboxd (linux/amd64) and
+checks the agent PCR16 names against it, and another agent is "not
+proven".
 
 Two rules only report and never fail: each worker pool's privilege mode,
 and each pool's runtimes with its Firecracker backend. The runtimes are the
