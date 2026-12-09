@@ -3784,8 +3784,10 @@ func (s *Service) persistSandboxCreate(ctx context.Context, sandbox *models.Sand
 	// path writes its row here, so each timed create has the stage, inside
 	// a different parent: svc_persist_row on the Firecracker path,
 	// svc_persist on the container path, and none on the WASM and isolate
-	// paths, which time no persist stage of their own. Boot path: as the
-	// Clock's in createSandbox.
+	// paths, which time no persist stage of their own. The store splits it
+	// in three, just before it: store_insert_wait (the wait for the one
+	// writer connection), store_insert_exec and store_insert_commit
+	// (store.Create). Boot path: as the Clock's in createSandbox.
 	insert := createtiming.StartClock(ctx)
 	if err := s.store.CreateWithSealedEnv(ctx, sandbox, sealed); err != nil {
 		return err
