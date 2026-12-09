@@ -277,7 +277,7 @@ A skip does not fail the run, and the other runtimes are still tested. So on a c
 
 If you run a plain Nitro pool beside a confidential one, for example while you roll out a change, the `firecracker-nitro` test sandbox always lands on the plain pool, so only the plain pool's walls are tested.
 
-If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If the server finds no Nitro node in direct mode (`409 placement_unsatisfiable`), or a server on an older release puts the sandbox on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested.
+If a worker's settings come from a Secret or a ConfigMap, verify cannot read them. It then makes the test sandbox and goes by the server's answer. If the server finds no Nitro node in direct mode (`409 placement_unsatisfiable`), or a server on an older build puts the sandbox on a sealed pool, the line is a `SKIP` that names the pools verify could not read, because one of them may be a plain pool that went untested. If the workers' settings show a pool in direct mode and the server still finds no node in direct mode, the line fails: that pool's workers took no test sandbox, so its walls went untested.
 
 It also prints each worker pool's [privilege mode](#privilege-mode): how many workers run `split` and how many `single`. Both in one pool is normal while you switch, so this line never fails.
 
