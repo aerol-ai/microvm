@@ -2155,6 +2155,11 @@ func (d *Driver) Resize(_ context.Context, _ string, _ models.ResizeSandboxReque
 	return methodNotImplemented("Resize")
 }
 
+// InspectReportsAddress implements runtime.InspectAddressReporter: Inspect
+// never reports the guest IP (the TAP slot holds it, in the store). Its
+// "started" is the VM registered under that sandbox ID.
+func (d *Driver) InspectReportsAddress() bool { return false }
+
 // Inspect returns the runtime state of a single VMM. Cheap: one GET /
 // against the API socket. Returns nil/nil when the sandbox isn't in
 // the driver's registry — mirrors the Docker driver's behavior for a

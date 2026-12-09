@@ -550,19 +550,28 @@ func (s *Service) rebuildEgress(ctx context.Context, id string, live *models.San
 }
 
 // runningAt reports whether the runtime has sb's container running on
-// sb.ContainerIP now. A runtime that reports no address for an instance it
-// runs (the Firecracker driver's Inspect) counts as running there: it
-// answers "started" only for the instance it runs under sb's ID, which has
-// the address the row records, and an instance that is gone, or held after
-// a stop that failed, answers nil or an error, which do not count.
+// sb.ContainerIP now: started, at that address. A runtime whose Inspect
+// never reports an address (runtime.InspectAddressReporter: the Firecracker
+// driver) counts as running there when it answers started: it answers so
+// only for the instance it runs under sb's ID, which has the address the
+// row records, and an instance that is gone, or held after a stop that
+// failed, answers nil or an error, which do not count. Any other runtime
+// must report the row's address; reporting none is not enough, as a stopped
+// Docker container reports none.
 func (s *Service) runningAt(ctx context.Context, sb *models.Sandbox) bool {
 	rt, err := s.runtimeForSandbox(sb)
 	if err != nil {
 		return false
 	}
 	state, err := rt.Inspect(ctx, s.runtimeRef(sb))
-	return err == nil && state != nil && state.Status == models.SandboxStatusStarted &&
-		(state.ContainerIP == "" || state.ContainerIP == sb.ContainerIP)
+	if err != nil || state == nil || state.Status != models.SandboxStatusStarted {
+		return false
+	}
+	if state.ContainerIP == sb.ContainerIP {
+		return true
+	}
+	r, ok := rt.(runtime.InspectAddressReporter)
+	return state.ContainerIP == "" && ok && !r.InspectReportsAddress()
 }
 
 // adoptStoredPolicy gives sb the stored policy of cur (the columns a policy

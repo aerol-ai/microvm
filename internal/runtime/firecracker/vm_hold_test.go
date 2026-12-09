@@ -133,6 +133,11 @@ func assertHeld(t *testing.T, pf *parkFixture, id string, slot *TapSlot, vm *fak
 	if st, err := pf.d.Inspect(context.Background(), id); !errors.Is(err, errVMStuck) || sbruntime.InstanceGone(st, err) {
 		t.Fatalf("Inspect of a held VM: %+v, %v; want errVMStuck, not gone", st, err)
 	}
+	// Its Inspect never reports an address, which the service's policy
+	// retry relies on (runningAt); started is the VM under this ID.
+	if r, ok := sbruntime.Runtime(pf.d).(sbruntime.InspectAddressReporter); !ok || r.InspectReportsAddress() {
+		t.Fatal("the driver must say its Inspect reports no address")
+	}
 	if pf.d.budget != nil {
 		if _, ok := pf.d.budget.holding(nitroStuckOwner(id)); !ok {
 			t.Fatal("the held VM's share was given back")

@@ -1239,7 +1239,10 @@ the skip.
      mode split, a VM's jail or empty group the root helper could not
      remove after a confirmed kill is also left (the helper logs "host
      stopped, but its jail was not removed" and still lists it in
-     `ListHosts`), and nothing sweeps it.
+     `ListHosts`), and nothing sweeps it. And when `AdoptRunningVMs`
+     adopts a stuck VM again (its row says it should run), the empty held
+     set lets that sandbox's own policy retry, or a quota's end, lift its
+     hold block on its own address (same tenant; older than #1718).
 - **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
   the warm path unchanged, and 2 needs a new boot step. Found by reading
   the code, not seen live.
