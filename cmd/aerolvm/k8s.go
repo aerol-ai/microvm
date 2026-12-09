@@ -1570,28 +1570,50 @@ func k8sLetFinish(ctx context.Context) (context.Context, context.CancelFunc) {
 // (agenttools.DefaultMCPLifecycle).
 const k8sProbeIdleLimit = 30 * time.Minute
 
-// k8sCreateRefused reports a create error that says the server did no work:
-// a 4xx refusal, or a 503, which the server answers before any work (the
-// Go SDK's replyMayBeLost says the same). Anything else may come after the
-// server made the sandbox: a 502 or 504 from a gateway that stopped
-// waiting, another 5xx, a broken connection, a create cut short.
-func k8sCreateRefused(err error) bool {
+// k8sCreateLeft sorts a failed probe create by what the server may hold.
+// made: it may have made the sandbox, so verify looks the name up. running:
+// the create may still be under way, so after Ctrl-C a name not found yet
+// may still appear. A lookup is one read, so any doubt counts as made.
+//
+// Only a 4xx says nothing was made, with two exceptions. Our handler and
+// any proxy answer a 4xx before the create runs. The SDK re-sends a create
+// after a 503 or 429, and a re-send that meets a sandbox an earlier try
+// made gets a name clash (409, which GetOrCreate resolves itself) or a
+// full team quota (429). The two exceptions:
+//   - 429: the answer is given before any work (admission, a team quota, a
+//     proxy's rate limit), so nothing is still running from it. But it can
+//     be the last answer after an earlier try made the sandbox, as above.
+//   - 408: a proxy's request timeout (Envoy's, for one) answers it when no
+//     reply came, while the request may already be upstream.
+//
+// Every 5xx counts as made and running, 503 included: an ingress, a
+// Service with no endpoints or Caddy can answer it, and a create forwarded
+// to a peer whose reply was lost is answered 503 though the peer made the
+// sandbox. So does a broken connection, or a create cut short.
+func k8sCreateLeft(err error) (made, running bool) {
 	var apiErr *microvm.APIError
 	if !errors.As(err, &apiErr) {
-		return false
+		return true, true
 	}
-	code := apiErr.StatusCode
-	return (code >= 400 && code < 500) || code == http.StatusServiceUnavailable
+	switch code := apiErr.StatusCode; {
+	case code == http.StatusTooManyRequests:
+		return true, false
+	case code == http.StatusRequestTimeout:
+		return true, true
+	case code >= 400 && code < 500:
+		return false, false
+	}
+	return true, true
 }
 
 // k8sDropByName deletes the probe sandbox called name whose create failed
 // in a way that may have made it, if the server did, and says so when it
-// cannot. When the server has not made it: after Ctrl-C (stopped) its
-// create may still finish once verify is gone, so it is kept as one that
-// may still appear and a warning names it; with no Ctrl-C the run goes
-// on, and the idle timer (k8sProbeIdleLimit) deletes one that shows up
-// later.
-func k8sDropByName(ctx context.Context, a *app, client *microvm.Client, probes *k8sProbeSet, name string, stopped bool) {
+// cannot. When the server has not made it: if verify stopped (Ctrl-C) while
+// the create may still be under way (mayFinish), it may finish once verify
+// is gone, so it is kept as one that may still appear and a warning names
+// it; otherwise it is dropped with no word, and the idle timer
+// (k8sProbeIdleLimit) deletes one that shows up later.
+func k8sDropByName(ctx context.Context, a *app, client *microvm.Client, probes *k8sProbeSet, name string, mayFinish bool) {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), k8sCleanupBound)
 	defer cancel()
 	sb, err := client.GetByName(dctx, name)
@@ -1602,7 +1624,7 @@ func k8sDropByName(ctx context.Context, a *app, client *microvm.Client, probes *
 			return
 		}
 	case errors.Is(err, microvm.ErrNotFound):
-		if !stopped {
+		if !mayFinish {
 			probes.drop(name)
 			return
 		}
@@ -1643,13 +1665,13 @@ func k8sHoldFor(a *app, c *commonFlags, probes *k8sProbeSet) func(ctx context.Co
 		res, err := tools.GetOrCreate(createCtx, spec)
 		done()
 		if err != nil {
-			if k8sCreateRefused(err) {
-				probes.drop(name)
+			// The server may have made it before the error: a lost answer,
+			// or a create that outlasted k8sCleanupBound after Ctrl-C (and
+			// may still be under way).
+			if made, running := k8sCreateLeft(err); made {
+				k8sDropByName(ctx, a, tools.Client(), probes, name, running && ctx.Err() != nil)
 			} else {
-				// The server may have made it before the error: a lost
-				// answer, or a create that outlasted k8sCleanupBound after
-				// Ctrl-C (and may still be under way).
-				k8sDropByName(ctx, a, tools.Client(), probes, name, ctx.Err() != nil)
+				probes.drop(name)
 			}
 			if moot := k8sConfidentialOnlyRefusal(err); moot != nil {
 				return nil, moot

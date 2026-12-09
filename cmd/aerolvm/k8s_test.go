@@ -1106,11 +1106,11 @@ func (p *k8sCreateProxy) start(t *testing.T, fakeURL string) string {
 	return srv.URL
 }
 
-// A create whose answer says nothing of the work (a gateway's 502 or 504,
-// a broken connection) may come after the server made the sandbox:
-// verify looks it up by name and deletes it, with no Ctrl-C needed. One
-// the server refused (a 4xx, a 503) is not looked up, nor warned about,
-// Ctrl-C or not.
+// A create whose answer says nothing of the work (any 5xx, a 408, a broken
+// connection) may come after the server made the sandbox: verify looks it
+// up by name and deletes it, with no Ctrl-C needed. A 429 is looked up too
+// but never warned about as still running, and any other 4xx is a refusal:
+// not looked up, nor warned about, Ctrl-C or not (k8sCreateLeft).
 func TestK8sHoldFailedCreate(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -1126,14 +1126,26 @@ func TestK8sHoldFailedCreate(t *testing.T) {
 		// The review's case: every create answered 504, the sandbox made.
 		{name: "504 after the server made it", forward: true, status: http.StatusGatewayTimeout, wantLookups: 2},
 		{name: "502 after the server made it", forward: true, status: http.StatusBadGateway, wantLookups: 2},
+		// An ingress or Caddy can send a 503, and a forwarded create whose
+		// peer reply was lost gets one though the peer made the sandbox.
+		{name: "503 after the server made it", forward: true, status: http.StatusServiceUnavailable, wantLookups: 2},
 		// Made after verify looked: no warning with no Ctrl-C (the run
 		// goes on; the idle timer deletes one that shows up later).
 		{name: "504, nothing made yet", status: http.StatusGatewayTimeout, wantLookups: 2},
 		{name: "504 after Ctrl-C, nothing made yet", status: http.StatusGatewayTimeout, interrupt: true, wantLookups: 2,
 			wantStderr: "was not made before verify stopped, but its create may still finish", wantAppear: true},
-		{name: "a quota refusal after Ctrl-C", status: http.StatusTooManyRequests, interrupt: true, wantLookups: 1},
+		{name: "503 after Ctrl-C, nothing made yet", status: http.StatusServiceUnavailable, interrupt: true, wantLookups: 2,
+			wantStderr: "was not made before verify stopped, but its create may still finish", wantAppear: true},
+		// A proxy's request timeout: the request may be upstream still.
+		{name: "408 after Ctrl-C, nothing made yet", status: http.StatusRequestTimeout, interrupt: true, wantLookups: 2,
+			wantStderr: "was not made before verify stopped, but its create may still finish", wantAppear: true},
+		// A 429 is answered before any work, but can be the last answer
+		// after a try that made the sandbox (a team quota counts it):
+		// looked up, never warned about as still running.
+		{name: "a 429 after a try that made it", forward: true, status: http.StatusTooManyRequests, wantLookups: 2},
+		{name: "a quota refusal after Ctrl-C", status: http.StatusTooManyRequests, interrupt: true, wantLookups: 2},
 		{name: "a 403 refusal", status: http.StatusForbidden, wantLookups: 1},
-		{name: "a 503 refusal after Ctrl-C", status: http.StatusServiceUnavailable, interrupt: true, wantLookups: 1},
+		{name: "a 403 refusal after Ctrl-C", status: http.StatusForbidden, interrupt: true, wantLookups: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
