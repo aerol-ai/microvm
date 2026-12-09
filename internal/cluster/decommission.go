@@ -193,8 +193,8 @@ var (
 // MoveAction is the body of the worker's internal move route.
 type MoveAction struct {
 	// Action is release, stop, notice or prepare; for a snapshot move
-	// (snapshot_move.go) release-snapshot, import, drop, start-moved or
-	// resume.
+	// (snapshot_move.go) release-snapshot, import, drop, start-moved,
+	// resume or audit-handoff (fsm_move_audit.go).
 	Action string   `json:"action"`
 	IDs    []string `json:"ids,omitempty"`
 	// Incarnations names, per id, the lifetime the leader read when it
@@ -226,6 +226,11 @@ type MoveActionResult struct {
 	Results map[string]string `json:"results,omitempty"`
 	Count   int               `json:"count,omitempty"`
 	Error   string            `json:"error,omitempty"`
+	// AuditHandoff answers a snapshot move'"'"'s import (what the target took
+	// in) and its audit-handoff action (what the source handed off), for
+	// the leader'"'"'s compare (fsm_move_audit.go). A worker from before it
+	// sends none.
+	AuditHandoff *AuditHandoff `json:"audit_handoff,omitempty"`
 }
 
 // RunMoveAction runs a on h: the worker side of the internal route.
@@ -248,7 +253,7 @@ func RunMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (MoveAction
 			return MoveActionResult{Error: err.Error()}, nil
 		}
 		return MoveActionResult{}, nil
-	case "release-snapshot", "import", "drop", "start-moved", "resume":
+	case "release-snapshot", "import", "drop", "start-moved", "resume", "audit-handoff":
 		return runSnapshotMoveAction(ctx, h, a)
 	default:
 		return MoveActionResult{}, errors.New("unknown move action " + a.Action)

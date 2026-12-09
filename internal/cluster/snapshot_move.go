@@ -481,6 +481,13 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		// No swap follows a failed import: this pass proposes none.
 		return failed(drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
 	}
+	// The source'"'"'s word on what it handed off, against the target'"'"'s on
+	// what it took in: a target that took in other records fails the
+	// import like any other (fsm_move_audit.go).
+	carried, err := c.checkMoveAudit(pre, source, p, out.AuditHandoff)
+	if err != nil {
+		return failed(drop(fmt.Errorf("import on %s: %w", tm.NodeID, err)))
+	}
 	if err := c.applyCommand(ctx, command{
 		Op:                     opReassign,
 		SandboxID:              p.SandboxID,
@@ -502,6 +509,8 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		}
 		return err
 	}
+	// The move happened: record what it carried, as the source said.
+	c.recordMoveAudit(ctx, p, carried)
 	// After the swap: not cut short by a gVisor move's budget. The target
 	// holds the sandbox durably from its import on (a stopped row, or a
 	// stored checkpoint row), so a start that fails, the target's agent
@@ -706,10 +715,26 @@ func runSnapshotMoveAction(ctx context.Context, h MoveHandler, a MoveAction) (Mo
 			return MoveActionResult{}, errors.New("import needs the source")
 		}
 		err = sh.ImportMove(ctx, id, strings.TrimSpace(a.Source), a.Recreate)
+		if err == nil {
+			if r, ok := h.(MoveAuditReporter); ok {
+				if got, ok := r.ImportedAudit(id); ok {
+					return MoveActionResult{AuditHandoff: &got}, nil
+				}
+			}
+		}
 	case "drop":
 		err = sh.DropMove(ctx, id, strings.TrimSpace(a.Incarnations[id]))
 	case "start-moved":
 		err = sh.StartMoved(ctx, id, strings.TrimSpace(a.Incarnations[id]), a.Recreate)
+	case "audit-handoff":
+		r, ok := h.(MoveAuditReporter)
+		if !ok {
+			return MoveActionResult{}, errors.New("this node cannot report its audit handoffs")
+		}
+		if got, ok := r.HandedOffAudit(id); ok {
+			return MoveActionResult{AuditHandoff: &got}, nil
+		}
+		return MoveActionResult{}, nil
 	case "resume":
 		r, ok := h.(MoveResumer)
 		if !ok {

@@ -1558,3 +1558,131 @@ func TestMoveLifetime(t *testing.T) {
 		t.Fatalf("moveLifetime with no incarnation = %v, want nil", got)
 	}
 }
+
+// auditMoves is fakeSnapshotMoves that also says what it handed off and
+// took in (MoveAuditReporter).
+type auditMoves struct {
+	fakeSnapshotMoves
+	handed, imported *AuditHandoff
+}
+
+func (a *auditMoves) HandedOffAudit(string) (AuditHandoff, bool) {
+	if a.handed == nil {
+		return AuditHandoff{}, false
+	}
+	return *a.handed, true
+}
+
+func (a *auditMoves) ImportedAudit(string) (AuditHandoff, bool) {
+	if a.imported == nil {
+		return AuditHandoff{}, false
+	}
+	return *a.imported, true
+}
+
+// The leader compares what the source handed off with what the target
+// took in: equal, the move goes on and its summary lands on the placement
+// after the swap; different, the import fails, the target's copy is
+// dropped and the placement stays. A move that carried nothing records
+// nothing.
+func TestSnapshotMoveRecordsItsAuditSummary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	for _, tc := range []struct {
+		name             string
+		handed, imported bool
+		otherRecords     bool
+		wantMoved        bool
+		wantSummary      bool
+	}{
+		{name: "they agree", handed: true, imported: true, wantMoved: true, wantSummary: true},
+		{name: "nothing carried", wantMoved: true},
+		{name: "the target took in other records", handed: true, imported: true, otherRecords: true},
+		{name: "the target took in nothing", handed: true},
+		{name: "the target took in what the source never handed off", imported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cleanup := newTestClusterWithCfg(t, "ldr-maud", true, nil, func(cfg *config.Config) { cfg.NodeRole = config.NodeRoleMixed })
+			defer cleanup()
+			waitForLeader(t, c, 10*time.Second)
+			sum := AuditHandoff{From: c.nodeID, To: "wkr-b", Handoff: handoffHash(5), Records: 4, Complete: true}
+			source, target := &auditMoves{}, &auditMoves{}
+			if tc.handed {
+				h := sum
+				source.handed = &h
+			}
+			if tc.imported {
+				h := sum
+				if tc.otherRecords {
+					h.Records = 3
+				}
+				target.imported = &h
+			}
+			c.AttachMoveHandler(source)
+			c.moves.mu.Lock()
+			c.moves.peers = map[string]MoveHandler{"wkr-b": target}
+			c.moves.mu.Unlock()
+			room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true,
+				SupportedRuntimes: []string{models.RuntimeFirecracker}}
+			self, _ := c.gossip.lookupMember(c.nodeID)
+			self.Role = config.NodeRoleMixed
+			seedGossipView(t, c, []Member{self, {NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room, Arch: self.Arch, Version: self.Version}})
+			placeFirecracker(t, c, "sb-vm", c.nodeID, models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 128})
+			applyDrain(t, c, c.nodeID)
+			mismatches := moveAuditMismatchTotal.Value()
+			res, err := c.EvacuateNode(context.Background(), c.nodeID, EvacuateRequest{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, _ := c.OwnerOf("sb-vm")
+			if moved := owner.NodeID == "wkr-b"; moved != tc.wantMoved {
+				t.Fatalf("moved %v, want %v: %+v", moved, tc.wantMoved, res)
+			}
+			p, _ := c.fsm.get("sb-vm")
+			if got := len(p.AuditHandoffs) == 1 && p.AuditHandoffs[0].Handoff == sum.Handoff && p.AuditHandoffs[0].To == "wkr-b"; got != tc.wantSummary {
+				t.Fatalf("summary %+v, want one: %v", p.AuditHandoffs, tc.wantSummary)
+			}
+			if !tc.wantMoved {
+				if !strings.Contains(res.Failed["sb-vm"], "does not match the source's audit handoff") || moveAuditMismatchTotal.Value() != mismatches+1 {
+					t.Fatalf("pass = %+v", res)
+				}
+				if target.countCalls("drop sb-vm") != 1 {
+					t.Fatalf("target calls: %v", target.calls)
+				}
+			}
+		})
+	}
+}
+
+// The audit-handoff action answers what a worker handed off, and an import
+// answers what it took in; a worker without the reporter refuses the one
+// and answers the other without it, as an older build does.
+func TestRunSnapshotMoveActionAuditHandoff(t *testing.T) {
+	ctx := context.Background()
+	sum := AuditHandoff{From: "a", To: "b", Handoff: handoffHash(1), Records: 2}
+	if _, err := RunMoveAction(ctx, &fakeSnapshotMoves{}, MoveAction{Action: "audit-handoff", IDs: []string{"sb"}}); err == nil || !strings.Contains(err.Error(), "cannot report") {
+		t.Fatalf("audit-handoff without the reporter = %v", err)
+	}
+	if out, err := RunMoveAction(ctx, &fakeSnapshotMoves{}, MoveAction{Action: "import", IDs: []string{"sb"}, Source: "a"}); err != nil || out.AuditHandoff != nil {
+		t.Fatalf("an import without the reporter = %+v, %v", out, err)
+	}
+	r := &auditMoves{handed: &sum, imported: &sum}
+	for _, action := range []string{"audit-handoff", "import"} {
+		out, err := RunMoveAction(ctx, r, MoveAction{Action: action, IDs: []string{"sb"}, Source: "a"})
+		if err != nil || out.AuditHandoff == nil || *out.AuditHandoff != sum {
+			t.Fatalf("%s = %+v, %v", action, out, err)
+		}
+	}
+	none := &auditMoves{}
+	for _, action := range []string{"audit-handoff", "import"} {
+		if out, err := RunMoveAction(ctx, none, MoveAction{Action: action, IDs: []string{"sb"}, Source: "a"}); err != nil || out.AuditHandoff != nil {
+			t.Fatalf("%s with nothing to report = %+v, %v", action, out, err)
+		}
+	}
+	none.importErr = errors.New("no room")
+	if out, _ := RunMoveAction(ctx, &auditMoves{fakeSnapshotMoves: fakeSnapshotMoves{importErr: errors.New("no room")}, imported: &sum},
+		MoveAction{Action: "import", IDs: []string{"sb"}, Source: "a"}); out.AuditHandoff != nil || out.Error != "no room" {
+		t.Fatalf("a failed import answered a summary: %+v", out)
+	}
+}
