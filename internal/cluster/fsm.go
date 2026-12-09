@@ -127,6 +127,8 @@ type command struct {
 	// empty, so commands from before them replay byte for byte.
 	MoveToken         string `json:"move_token,omitempty"`
 	ExpectedMoveToken string `json:"expected_move_token,omitempty"`
+	// MoveAudit is opRecordMoveAudit's summary (fsm_move_audit.go).
+	MoveAudit *AuditHandoff `json:"move_audit,omitempty"`
 	// OwnerRef is the control-plane tenant account.
 	OwnerRef  string `json:"owner_ref,omitempty"`
 	Port      int    `json:"port,omitempty"`
@@ -1259,6 +1261,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		var secretSealGeneration int64
 		var auditNodeIDs []string
 		var auditNodesTruncated bool
+		var auditHandoffs []AuditHandoff
 		ownerRef := strings.TrimSpace(cmd.OwnerRef)
 		if exists {
 			// Same preservation rule as Spec: opPlace is the "owner + spec"
@@ -1277,6 +1280,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			secretSealGeneration = existing.SecretSealGeneration
 			auditNodeIDs = append([]string(nil), existing.AuditNodeIDs...)
 			auditNodesTruncated = existing.AuditNodesTruncated
+			auditHandoffs = append([]AuditHandoff(nil), existing.AuditHandoffs...)
 			if ownerRef == "" {
 				ownerRef = existing.OwnerRef
 			}
@@ -1326,6 +1330,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 			OwnerRef:             ownerRef,
 			AuditNodeIDs:         auditNodeIDs,
 			AuditNodesTruncated:  auditNodesTruncated,
+			AuditHandoffs:        auditHandoffs,
 			ExposedPorts:         ports,
 			ExposedPortRoutes:    portRoutes,
 			CustomHostnames:      customHostnames,
@@ -1483,6 +1488,7 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 					OwnerRef:            strings.TrimSpace(existing.OwnerRef),
 					AuditNodeIDs:        append([]string(nil), existing.AuditNodeIDs...),
 					AuditNodesTruncated: existing.AuditNodesTruncated,
+					AuditHandoffs:       append([]AuditHandoff(nil), existing.AuditHandoffs...),
 					ExpiresUnix:         cmd.ExpiresUnix,
 					RetainedVersion:     log.Index,
 				}, cmd.AuditIndexMax)
@@ -2164,6 +2170,8 @@ func (f *placementFSM) apply(log *raft.Log) interface{} {
 		return nil
 	case opMoveHandoff:
 		return f.applyMoveHandoffLocked(cmd)
+	case opRecordMoveAudit:
+		return f.applyRecordMoveAuditLocked(cmd, log.Index)
 	case opPutServerSigning:
 		result, err := f.applyPutServerSigningLocked(cmd)
 		if err != nil {
@@ -4790,6 +4798,9 @@ func cloneHotPlacement(p Placement) Placement {
 	if len(p.AuditNodeIDs) > 0 {
 		p.AuditNodeIDs = append([]string(nil), p.AuditNodeIDs...)
 	}
+	if len(p.AuditHandoffs) > 0 {
+		p.AuditHandoffs = append([]AuditHandoff(nil), p.AuditHandoffs...)
+	}
 	if len(p.ExposedPorts) > 0 {
 		ports := make(map[int]string, len(p.ExposedPorts))
 		for k, v := range p.ExposedPorts {
@@ -4823,6 +4834,9 @@ func clonePlacement(p Placement) Placement {
 	if len(p.AuditNodeIDs) > 0 {
 		p.AuditNodeIDs = append([]string(nil), p.AuditNodeIDs...)
 	}
+	if len(p.AuditHandoffs) > 0 {
+		p.AuditHandoffs = append([]AuditHandoff(nil), p.AuditHandoffs...)
+	}
 	if len(p.ExposedPorts) > 0 {
 		ports := make(map[int]string, len(p.ExposedPorts))
 		for k, v := range p.ExposedPorts {
@@ -4846,6 +4860,9 @@ func clonePlacement(p Placement) Placement {
 func cloneAuditACL(acl AuditACL) AuditACL {
 	if len(acl.AuditNodeIDs) > 0 {
 		acl.AuditNodeIDs = append([]string(nil), acl.AuditNodeIDs...)
+	}
+	if len(acl.AuditHandoffs) > 0 {
+		acl.AuditHandoffs = append([]AuditHandoff(nil), acl.AuditHandoffs...)
 	}
 	return acl
 }

@@ -295,7 +295,7 @@ func TestMoveCarriesTheSandboxsEvidence(t *testing.T) {
 				t.Fatalf("the target's read = %v", got)
 			}
 			from, err := dst.AuditCarriedFrom(ctx, "sb-kms", "inc-1")
-			if err != nil || len(from) != 1 || from[0] != (cluster.AuditCarriedSource{NodeID: "worker-a", Complete: true}) {
+			if err != nil || len(from) != 1 || from[0].NodeID != "worker-a" || !from[0].Complete || len(from[0].Handoffs) != 1 {
 				t.Fatalf("carried from = %+v, %v", from, err)
 			}
 
@@ -396,6 +396,12 @@ func TestMoveCarriesAuditRecordsSetting(t *testing.T) {
 			raw, _ := os.ReadFile(dstSink.path)
 			if on != (len(handoffs) == 1) || on != bytes.Contains(raw, []byte(`"event_id":"open-1"`)) {
 				t.Fatalf("setting %v: %d handoffs, target holds the record: %v", on, len(handoffs), bytes.Contains(raw, []byte("open-1")))
+			}
+			// Either way the source answers for this release: a carry, or
+			// nothing, never "no word".
+			handed, known := src.HandedOffAudit("sb-vm", "worker-b", "")
+			if !known || on != (handed != nil) {
+				t.Fatalf("setting %v: handed %+v, known %v", on, handed, known)
 			}
 		})
 	}
@@ -1720,4 +1726,164 @@ func TestAuditCarriedFromRereadsANewGeneration(t *testing.T) {
 func pinRecord(ctx context.Context, svc *Service, ev SecretAuditEvent) (SecretAuditEvent, bool, error, error) {
 	pin, err := svc.appendPinnedSecretAuditRecord(ctx, ev, nil)
 	return pin.linked, pin.pinned, pin.shipErr, err
+}
+
+// Each side remembers its half of the move for the leader's compare: the
+// source what it handed off, the target what it took in, and the two are
+// the same summary.
+func TestMoveRemembersItsAuditSummary(t *testing.T) {
+	ctx := context.Background()
+	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+	if _, known := src.HandedOffAudit("sb-kms", "worker-b", "inc-1"); known {
+		t.Fatal("a summary before any move")
+	}
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-kms", "worker-b", "inc-1", ""); got != MoveReleased {
+		t.Fatalf("release = %q", got)
+	}
+	if err := dst.ImportMove(ctx, "sb-kms", "worker-a", nil); err != nil {
+		t.Fatal(err)
+	}
+	handed, ok1 := src.HandedOffAudit("sb-kms", "worker-b", "inc-1")
+	imported, ok2 := dst.ImportedAudit("sb-kms", "worker-a")
+	if !ok1 || !ok2 || handed == nil || imported == nil || *handed != *imported || handed.From != "worker-a" || handed.To != "worker-b" ||
+		handed.Records != 1 || !handed.Complete || len(handed.Handoff) != 64 {
+		t.Fatalf("handed %+v (%v), imported %+v (%v)", handed, ok1, imported, ok2)
+	}
+	// Another release, another source, another sandbox: no word.
+	for name, known := range map[string]bool{
+		"another target":   second(src.HandedOffAudit("sb-kms", "worker-c", "inc-1")),
+		"another lifetime": second(src.HandedOffAudit("sb-kms", "worker-b", "inc-0")),
+		"another source":   second(dst.ImportedAudit("sb-kms", "worker-z")),
+		"another sandbox":  second(dst.ImportedAudit("sb-other", "worker-a")),
+	} {
+		if known {
+			t.Fatalf("%s: the memory answered for a release it does not hold", name)
+		}
+	}
+}
+
+func second[A, B any](_ A, b B) B { return b }
+
+// The reviewer's probe: an export that carries nothing (here, a chain
+// that failed verification) used to leave the last carry's summary in
+// place, and the leader's compare then failed every try of the move.
+// Every export now answers for its own release.
+func TestAnExportThatCarriesNothingReplacesTheLastSummary(t *testing.T) {
+	ctx := context.Background()
+	src, dst, _, _, _, done := kmsAuditPair(t, false, nil)
+	defer done()
+	emitAudit(t, src, auditRec("att-1", "sb-kms", "inc-1", KindGuestAttestation))
+	sb, err := src.store.Get(ctx, "sb-kms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := src.handOffAudit(ctx, sb, "inc-1", "worker-b"); err != nil || a.Handoff == nil {
+		t.Fatalf("first export: %+v %v", a, err)
+	}
+	src.secretAuditChainBroken.Store(true)
+	if a, err := src.handOffAudit(ctx, sb, "inc-1", "worker-c"); err != nil || a.Handoff != nil {
+		t.Fatalf("second export: %+v %v", a, err)
+	}
+	if h, known := src.HandedOffAudit("sb-kms", "worker-c", "inc-1"); !known || h != nil {
+		t.Fatalf("the export that carried nothing: %+v, known %v", h, known)
+	}
+	if _, known := src.HandedOffAudit("sb-kms", "worker-b", "inc-1"); known {
+		t.Fatal("the earlier export still answers")
+	}
+	// The same on the target side: an import that takes nothing in
+	// replaces what the last one took in.
+	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}); err != nil {
+		t.Fatal(err)
+	}
+	if h, known := dst.ImportedAudit("sb-kms", "worker-a"); !known || h != nil {
+		t.Fatalf("an import of nothing: %+v, known %v", h, known)
+	}
+}
+
+// Each side keeps at most maxMoveAuditEntries sandboxes.
+func TestMoveAuditMemoIsBounded(t *testing.T) {
+	var m moveAuditMemo
+	for i := range maxMoveAuditEntries + 5 {
+		m.handed(fmt.Sprintf("sb-%d", i), moveAuditEntry{peer: "t"})
+	}
+	if n := len(m.handOffs); n != maxMoveAuditEntries {
+		t.Fatalf("%d entries", n)
+	}
+	m.handed(fmt.Sprintf("sb-%d", maxMoveAuditEntries+4), moveAuditEntry{peer: "t2"})
+	if n := len(m.handOffs); n != maxMoveAuditEntries {
+		t.Fatalf("an update made room it did not need: %d", n)
+	}
+}
+
+// The cluster recorded a move from a deleted node: the read checks that a
+// node that answered still holds that handoff. One that took it in at the
+// move but no longer holds it keeps the deleted node in removed, even for a
+// carried kind, and the hint names the move.
+func TestRemovedRuleCatchesADroppedHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		at          time.Time
+		holds       []string
+		err         error
+		wantRemoved []string
+		wantHint    bool
+	}{
+		{name: "the holder still holds it", holds: []string{strings.Repeat("a", 64)}},
+		{name: "the holder dropped it", holds: []string{strings.Repeat("b", 64)}, wantRemoved: []string{"node-old"}, wantHint: true},
+		{name: "the holder cannot say", err: errors.New("old peer"), wantRemoved: []string{"node-old"}},
+		// The reviewer's probe: retention on the holder has since cut the
+		// move's records, as it should. Not a drop.
+		{name: "retention passed the move", at: time.Now().AddDate(0, 0, -40), holds: []string{strings.Repeat("b", 64)}},
+		{name: "a move inside retention", at: time.Now().AddDate(0, 0, -20), holds: []string{strings.Repeat("b", 64)}, wantRemoved: []string{"node-old"}, wantHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := []cluster.AuditHandoff{{From: "node-old", To: "node-new", Handoff: strings.Repeat("a", 64), Records: 4, Complete: true, Index: 9, At: tc.at}}
+			s := &Service{
+				cluster: &deniedMembersCluster{
+					stubMembersCluster: &stubMembersCluster{
+						Noop:    cluster.NewNoop("node-self", "http://self", ""),
+						members: []cluster.Member{{NodeID: "node-self", Alive: true}, {NodeID: "node-new", InternalURL: "https://new", Alive: true}},
+						placement: cluster.Placement{SandboxID: "sb-moved", OwnerNodeID: "node-new", AuditNodeIDs: []string{"node-old", "node-new"},
+							AuditHandoffs: recorded},
+					},
+					denied: map[string]bool{"node-old": true},
+				},
+				testAuditFetcher: &fakeCarriedFetcher{
+					fakeAuditFetcher: fakeAuditFetcher{pages: map[string]cluster.AuditPeerPage{"node-new": {}}},
+					carried:          map[string][]cluster.AuditCarriedSource{"node-new": {{NodeID: "node-old", Complete: true, Handoffs: tc.holds}}},
+					err:              tc.err,
+				},
+			}
+			s.cfg.SecretAuditRetentionDays = 30
+			t.Cleanup(s.CloseSecretAuditSink)
+			page, err := s.ListSecretAudit(context.Background(), "sb-moved", SecretAuditQuery{Limit: 10, Kind: KindGuestAttestation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(page.Coverage.Removed, tc.wantRemoved) {
+				t.Fatalf("coverage %+v, want removed %v", page.Coverage, tc.wantRemoved)
+			}
+			if got := strings.Contains(page.Coverage.Hint, "no longer holds: 4 records moved from node-old to node-new"); got != tc.wantHint {
+				t.Fatalf("hint %q, want the dropped move named: %v", page.Coverage.Hint, tc.wantHint)
+			}
+		})
+	}
+	if droppedAuditHandoffs(nil, []string{"x"}, nil, nil, time.Time{}) != nil || droppedAuditHint(nil) != "" {
+		t.Fatal("nothing recorded, nothing dropped")
+	}
+}
+
+// The cutoff follows the audit log's retention setting: off (negative)
+// judges every move, zero keeps the crash buffer, a number of days that.
+func TestAuditRetentionCutoff(t *testing.T) {
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	s := &Service{}
+	for days, want := range map[int]time.Time{-1: {}, 0: now.AddDate(0, 0, -secretAuditCrashBufferDays), 30: now.AddDate(0, 0, -30)} {
+		s.cfg.SecretAuditRetentionDays = days
+		if got := s.auditRetentionCutoff(now); !got.Equal(want) {
+			t.Fatalf("days %d: cutoff %v, want %v", days, got, want)
+		}
+	}
 }
