@@ -129,6 +129,20 @@ type Handoff struct {
 	Gaps int64
 	// Truncated counts records of carried kinds the backstop left behind.
 	Truncated int
+	// RetentionDays is how long the source kept audit records before
+	// retention could cut them, as it was set at the handoff. It is part of
+	// the pinned record, so the node that took the records in cannot change
+	// it: a verifier takes no stub of a carried record younger than this.
+	// 0: the source never cut records, so no stub is retention's.
+	RetentionDays int
+}
+
+// MaxRetentionDays bounds a retention a ref names (100 years).
+const MaxRetentionDays = 36500
+
+// Retention is RetentionDays as a duration; 0 when records are never cut.
+func (h Handoff) Retention() time.Duration {
+	return time.Duration(h.RetentionDays) * 24 * time.Hour
 }
 
 // Complete reports whether nothing of the carried kinds stayed behind.
@@ -136,7 +150,8 @@ func (h Handoff) Complete() bool { return h.Gaps == 0 && h.Truncated == 0 }
 
 // Ref is the fixed-format text the record carries.
 func (h Handoff) Ref() string {
-	return fmt.Sprintf("target=%s records=%d digest=%s gaps=%d truncated=%d", h.Target, h.Records, h.Digest, h.Gaps, h.Truncated)
+	return fmt.Sprintf("target=%s records=%d digest=%s gaps=%d truncated=%d retention=%dd",
+		h.Target, h.Records, h.Digest, h.Gaps, h.Truncated, h.RetentionDays)
 }
 
 // ImportHeader is an audit_import record's ref.
@@ -198,7 +213,7 @@ func parseCount(field, v string) (int64, error) {
 
 // ParseHandoff reads an audit_handoff ref.
 func ParseHandoff(ref string) (Handoff, error) {
-	f, err := parseRef(ref, "target", "records", "digest", "gaps", "truncated")
+	f, err := parseRef(ref, "target", "records", "digest", "gaps", "truncated", "retention")
 	if err != nil {
 		return Handoff{}, err
 	}
@@ -230,6 +245,12 @@ func ParseHandoff(ref string) (Handoff, error) {
 		return Handoff{}, fmt.Errorf("truncated=%d is not a count of records", t)
 	}
 	h.Truncated = int(t)
+	days, ok := strings.CutSuffix(f["retention"], "d")
+	r, err := parseCount("retention", days)
+	if !ok || err != nil || r > MaxRetentionDays {
+		return Handoff{}, fmt.Errorf("retention=%q is not a number of days", f["retention"])
+	}
+	h.RetentionDays = int(r)
 	return h, nil
 }
 

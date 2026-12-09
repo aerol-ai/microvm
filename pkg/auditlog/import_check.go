@@ -37,9 +37,13 @@ type ImportReport struct {
 	// HandoffExpired is true when retention cut the handoff itself: then
 	// every listed record must be a stub too, and nothing of the frame can
 	// be checked against the source.
-	HandoffExpired bool  `json:"handoff_expired,omitempty"`
-	Gaps           int64 `json:"gaps,omitempty"`
-	Truncated      int   `json:"truncated,omitempty"`
+	HandoffExpired bool `json:"handoff_expired,omitempty"`
+	// Retention is what the frame's stubs were judged by: the longer of the
+	// source's pinned retention and --retention ("30d"), "never" when the
+	// source never cuts records, empty when no retention is known.
+	Retention string `json:"retention,omitempty"`
+	Gaps      int64  `json:"gaps,omitempty"`
+	Truncated int    `json:"truncated,omitempty"`
 	// Depth is 0 for a move onto this node, 1 for the move before it, ...
 	Depth int `json:"depth,omitempty"`
 	// OK is false when the frame contradicts its handoff (a FAIL).
@@ -60,12 +64,73 @@ type importFrame struct {
 	// cuts by time, oldest first, so a stub newer than a whole member of the
 	// same frame was not cut by retention.
 	oldestLive, newestStub time.Time
+	// keep is how long retention keeps a record (retentionFor); known is
+	// false when nothing says, never true when records are never cut.
+	keep         time.Duration
+	known, never bool
 }
 
 type importChecker struct {
 	open    []*importFrame
 	reports []*ImportReport
 	extra   int
+	// warned keeps one warning per source and pinned retention.
+	warned map[string]bool
+}
+
+// retentionFor sets the retention f's stubs are judged by: the longer of
+// the source's pinned one (pinned, when the handoff is whole) and
+// --retention. A pinned 0 means the source never cuts records. A flag
+// shorter than the pinned retention is warned about once per source: the
+// pinned one is used, so a short flag cannot pass a stub.
+func (c *importChecker) retentionFor(v *nodeVerifier, f *importFrame, pinned *Handoff) {
+	flag := v.in.Retention
+	switch {
+	case pinned != nil && pinned.RetentionDays == 0:
+		f.known, f.never, f.report.Retention = true, true, "never"
+		return
+	case pinned != nil:
+		f.known, f.keep = true, max(flag, pinned.Retention())
+		if flag > 0 && flag < pinned.Retention() {
+			key := fmt.Sprintf("%s/%d", f.hdr.Source, pinned.RetentionDays)
+			if !c.warned[key] {
+				if c.warned == nil {
+					c.warned = map[string]bool{}
+				}
+				c.warned[key] = true
+				v.warn("node %s's handoffs pin a retention of %dd, longer than --retention %s: stubs of the records it handed off are judged by %dd",
+					f.hdr.Source, pinned.RetentionDays, formatDays(flag), pinned.RetentionDays)
+			}
+		}
+	case flag > 0:
+		f.known, f.keep = true, flag
+	}
+	if f.known {
+		f.report.Retention = formatDays(f.keep)
+	}
+}
+
+// formatDays prints a retention as whole days, or hours under a day.
+func formatDays(d time.Duration) string {
+	if d%(24*time.Hour) == 0 {
+		return fmt.Sprintf("%dd", d/(24*time.Hour))
+	}
+	return d.String()
+}
+
+// retentionCut reports why retention could not have cut a record of f
+// listed at at, or "" when it could have: the record is older than the
+// retention period at the verification time.
+func (f *importFrame) retentionCut(at, now time.Time) string {
+	switch {
+	case !f.known:
+		return "no retention is known for it (give --retention)"
+	case f.never:
+		return "its source never cuts audit records (its handoff pins no retention)"
+	case !at.Before(now.Add(-f.keep)):
+		return fmt.Sprintf("it is %s old, inside the retention of %s", now.Sub(at).Round(time.Minute), formatDays(f.keep))
+	}
+	return ""
 }
 
 // add takes one record that linked into the chain, in chain order.
@@ -120,6 +185,7 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 		f.report.At = ev.Time.UTC()
 		if stub {
 			f.report.HandoffExpired = true
+			c.retentionFor(v, f, nil)
 			return
 		}
 		h, err := CheckHandoff(f.hdr, ev, f.report.Importer)
@@ -127,6 +193,7 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 			fail("%v", err)
 			return
 		}
+		c.retentionFor(v, f, &h)
 		f.report.Gaps, f.report.Truncated = h.Gaps, h.Truncated
 		return
 	}
@@ -139,6 +206,9 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 	case stub && !f.oldestLive.IsZero() && f.oldestLive.Before(at):
 		fail("the stub at position %d of the import of %s's handoff %s is newer than a record of the same import that is still whole: retention cuts the oldest first",
 			f.pos, f.hdr.Source, f.hdr.HandoffID)
+	case stub && f.retentionCut(at, v.in.Now) != "":
+		fail("the stub at position %d of the import of %s's handoff %s cannot be retention's: %s",
+			f.pos, f.hdr.Source, f.hdr.HandoffID, f.retentionCut(at, v.in.Now))
 	case stub:
 		if at.After(f.newestStub) {
 			f.newestStub = at
@@ -180,6 +250,7 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 			continue
 		}
 		if pins == nil {
+			c.expiredHandoff(v, r)
 			continue
 		}
 		at, ok, err := pins.Pinned(ctx, r.Source, r.Handoff, r.At)
@@ -189,9 +260,11 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 		if ok {
 			t := at.UTC()
 			r.Pinned, r.PinnedAt = true, &t
+			c.expiredHandoff(v, r)
 			continue
 		}
 		if r.HandoffExpired {
+			c.expiredHandoff(v, r)
 			v.warn("the import of %s's handoff %s (sandbox %s, %s) has expired here, and %s's witness holds no head %s either: nothing ties this import to %s",
 				r.Source, r.HandoffID, r.SandboxID, r.At.Format(time.RFC3339), r.Source, short(r.Handoff), r.Source)
 			continue
@@ -211,6 +284,26 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 	return nil
 }
 
+// expiredHandoff fails a frame whose handoff is a stub though retention
+// could not have cut it yet: judged by when the source's witness locked
+// it when it did, else by the stub's own time, and by --retention, since
+// the pinned retention went with the handoff.
+func (c *importChecker) expiredHandoff(v *nodeVerifier, r *ImportReport) {
+	if !r.HandoffExpired || !r.OK {
+		return
+	}
+	at := r.At
+	if r.PinnedAt != nil {
+		at = *r.PinnedAt
+	}
+	f := importFrame{report: &ImportReport{}}
+	c.retentionFor(v, &f, nil)
+	if why := f.retentionCut(at, v.in.Now); why != "" {
+		v.fail("the handoff %s of the import from %s (sandbox %s) is a stub, but it cannot be retention's: %s", r.HandoffID, r.Source, r.SandboxID, why)
+		r.OK = false
+	}
+}
+
 // ImportSummary is one line for a human report.
 func ImportSummary(r ImportReport) string {
 	var b strings.Builder
@@ -222,7 +315,7 @@ func ImportSummary(r ImportReport) string {
 	case !r.OK:
 		b.WriteString(": FAIL")
 	case r.HandoffExpired:
-		b.WriteString(": expired, not checked")
+		fmt.Fprintf(&b, ": expired, not checked (retention %s)", r.Retention)
 		if r.Pinned {
 			fmt.Fprintf(&b, " (the handoff %s was witnessed %s)", short(r.Handoff), r.PinnedAt.Format(time.RFC3339))
 		}
@@ -233,7 +326,7 @@ func ImportSummary(r ImportReport) string {
 		fmt.Fprintf(&b, ": match the handoff %s, which is not witnessed", short(r.Handoff))
 	}
 	if r.Expired > 0 {
-		fmt.Fprintf(&b, "; %d expired", r.Expired)
+		fmt.Fprintf(&b, "; %d expired (retention %s)", r.Expired, r.Retention)
 	}
 	if r.Gaps > 0 || r.Truncated > 0 {
 		fmt.Fprintf(&b, "; the source wrote %d gap markers and left %d records behind", r.Gaps, r.Truncated)

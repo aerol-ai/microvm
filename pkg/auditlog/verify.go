@@ -108,6 +108,13 @@ type NodeInput struct {
 	// Pins looks up the handoff each move onto this node names in its
 	// source's witness (import_check.go); nil checks the frames only.
 	Pins PinLookup
+	// Retention is the audit log's retention on the nodes
+	// (SB_SECRET_AUDIT_RETENTION_DAYS). A carried record cut to a stub must
+	// be older than the longer of this and the retention its source pinned
+	// on the handoff (import_check.go). Zero: only the pinned one counts,
+	// and a stubbed handoff, which took its pinned retention with it,
+	// cannot be judged, so it fails.
+	Retention time.Duration
 }
 
 // PendingHead is a head newer than the evidence.

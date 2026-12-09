@@ -353,7 +353,7 @@ func TestMoveCarriesARecordStillQueued(t *testing.T) {
 		t.Fatalf("the queued attestation was not carried: %v", ids(frame))
 	}
 	h, err := auditlog.ParseHandoff(frame[0].Ref)
-	if err != nil || h.Gaps != 1 || h.Complete() {
+	if err != nil || h.Gaps != 1 || h.Complete() || h.RetentionDays != 30 {
 		t.Fatalf("handoff = %+v, %v: the gap marker is not counted", h, err)
 	}
 	from, err := dst.AuditCarriedFrom(ctx, "sb-kms", "inc-1")
@@ -1539,5 +1539,17 @@ func TestCarriedFromMemoIsBounded(t *testing.T) {
 	svc.rememberCarriedFrom(last, "inc", carriedFromState{mark: auditWalkMark{generation: "g", through: 1}})
 	if n := len(svc.carriedFrom); n != maxCarriedFromMemos {
 		t.Fatalf("an update made room it did not need: %d", n)
+	}
+}
+
+// A handoff pins the retention this node runs with: off pins "never cut",
+// 0 the crash buffer, a number of days that number.
+func TestAuditRetentionDaysPinned(t *testing.T) {
+	s := &Service{}
+	for days, want := range map[int]int{-1: 0, 0: secretAuditCrashBufferDays, 30: 30, 90000: auditlog.MaxRetentionDays} {
+		s.cfg.SecretAuditRetentionDays = days
+		if got := s.auditRetentionDays(); got != want {
+			t.Fatalf("days %d: pinned %d, want %d", days, got, want)
+		}
 	}
 }

@@ -25,7 +25,7 @@ func carryOn(source, target string, prev string, n int, at time.Time, tag string
 		prev = ev.EventHash
 		carried = append(carried, ev)
 	}
-	h := Handoff{Target: target, Records: n, Digest: CarryDigest(CarriedHashes(carried))}
+	h := Handoff{Target: target, Records: n, Digest: CarryDigest(CarriedHashes(carried)), RetentionDays: 1}
 	handoff = Event{Time: at.Add(time.Hour), EventID: tag + "-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: source, Actor: source,
 		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
 	LinkEvent(prev, &handoff)
@@ -72,7 +72,7 @@ func (f *fakePins) Pinned(_ context.Context, nodeID, head string, _ time.Time) (
 func verifyLocal(t *testing.T, node string, chain []Event, pins PinLookup) NodeReport {
 	t.Helper()
 	rep, err := VerifyNode(context.Background(), NodeInput{NodeID: node, Since: t0.Add(-24 * time.Hour), Now: t0.Add(48 * time.Hour),
-		MaxLag: time.Hour, Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins})
+		MaxLag: time.Hour, Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Retention: 24 * time.Hour})
 	if err != nil {
 		t.Fatalf("VerifyNode: %v", err)
 	}
@@ -100,16 +100,21 @@ func TestHandoffRefsRoundTripAndRefusals(t *testing.T) {
 	for _, bad := range []string{
 		"",
 		"target=node-b records=1 digest=sha256:" + hex + " gaps=0",
-		"records=1 target=node-b digest=sha256:" + hex + " gaps=0 truncated=0",
-		"target=node b records=1 digest=sha256:" + hex + " gaps=0 truncated=0",
-		"target=node-b records=01 digest=sha256:" + hex + " gaps=0 truncated=0",
-		"target=node-b records=-1 digest=sha256:" + hex + " gaps=0 truncated=0",
-		"target=node-b records=10001 digest=sha256:" + hex + " gaps=0 truncated=0",
-		"target=node-b records=1 digest=md5:" + hex + " gaps=0 truncated=0",
-		"target=node-b records=1 digest=sha256:" + hex + " gaps=x truncated=0",
-		"target=node=b records=1 digest=sha256:" + hex + " gaps=0 truncated=0",
-		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=x",
-		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=2147483648",
+		"records=1 target=node-b digest=sha256:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node b records=1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node-b records=01 digest=sha256:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node-b records=-1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node-b records=10001 digest=sha256:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node-b records=1 digest=md5:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=x truncated=0 retention=30d",
+		"target=node=b records=1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=30d",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=x retention=30d",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=2147483648 retention=30d",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=0",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=30",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=-1d",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=36501d",
+		"target=node-b records=1 digest=sha256:" + hex + " gaps=0 truncated=0 retention=xd",
 	} {
 		if _, err := ParseHandoff(bad); err == nil {
 			t.Errorf("ParseHandoff(%q) passed", bad)
@@ -573,7 +578,7 @@ func TestVerifyImportStubAheadOfAnOlderRecord(t *testing.T) {
 		{Time: at(5), EventID: "spilled", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-a", Kind: "secret_open", Result: "success"},
 	}
 	carried = relink(GenesisPrevHash, carried)
-	h := Handoff{Target: "node-b", Records: 2, Digest: CarryDigest(CarriedHashes(carried))}
+	h := Handoff{Target: "node-b", Records: 2, Digest: CarryDigest(CarriedHashes(carried)), RetentionDays: 1}
 	handoff := Event{Time: at(60), EventID: "a-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-a",
 		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
 	LinkEvent(carried[1].EventHash, &handoff)
@@ -585,5 +590,138 @@ func TestVerifyImportStubAheadOfAnOlderRecord(t *testing.T) {
 	wantResult(t, rep, ResultPass, "")
 	if rep.Imports[0].Expired != 2 {
 		t.Fatalf("import = %+v", rep.Imports[0])
+	}
+}
+
+// carryAt is carryOn with chosen record times (chain order need not be
+// time order) and a pinned retention of days.
+func carryAt(source, target, prev string, times []time.Time, tag string, handoffAt time.Time, days int) (carried []Event, handoff Event) {
+	for i, at := range times {
+		ev := Event{Time: at, EventID: fmt.Sprintf("%s-att-%d", tag, i), SandboxID: "sb", IncarnationID: "inc",
+			NodeID: source, Actor: source, Kind: "guest_attestation", Result: "success", Reason: "verified", Ref: fmt.Sprintf("pcr0=%064x", i)}
+		LinkEvent(prev, &ev)
+		prev = ev.EventHash
+		carried = append(carried, ev)
+	}
+	h := Handoff{Target: target, Records: len(carried), Digest: CarryDigest(CarriedHashes(carried)), RetentionDays: days}
+	handoff = Event{Time: handoffAt, EventID: tag + "-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: source, Actor: source,
+		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
+	LinkEvent(prev, &handoff)
+	return carried, handoff
+}
+
+func stubAt(ev Event, at time.Time) Event { s := RedactForRetention(ev); s.Time = at; return s }
+
+// The reviewer's round-2 probes: a stub at its right listed time, with no
+// whole record of the move older than it, still hid the oldest records of
+// a move, because its age was never checked against retention. Now a stub
+// is retention's only if it is older than the longer of --retention and the
+// retention the source pinned on its handoff.
+func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
+	now := t0.Add(48 * time.Hour)
+	verify := func(chain []Event, pins PinLookup, flag time.Duration) NodeReport {
+		t.Helper()
+		rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
+			Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Retention: flag})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
+	}
+	secs := func(base time.Time, s ...int) []time.Time {
+		out := make([]time.Time, len(s))
+		for i, x := range s {
+			out[i] = base.Add(time.Duration(x) * time.Second)
+		}
+		return out
+	}
+	month := 30 * 24 * time.Hour
+	young, old := t0, now.Add(-40*24*time.Hour) // two days old; forty days old
+	for _, tc := range []struct {
+		name   string
+		times  []time.Time
+		days   int
+		flag   time.Duration
+		mutate func(f []Event) // f = header, handoff, records...
+		want   string          // "" for PASS
+	}{
+		{"honest", secs(young, 1, 2, 3, 4), 30, month, nil, ""},
+		{"the oldest record, two days old", secs(young, 1, 2, 3, 4), 30, month, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "inside the retention of 30d"},
+		{"the oldest two", secs(young, 1, 2, 3, 4), 30, month, func(f []Event) { f[2], f[3] = stubAt(f[2], f[2].Time), stubAt(f[3], f[3].Time) }, "inside the retention of 30d"},
+		{"the oldest, times out of chain order", secs(young, 30, 10, 20, 40), 30, month, func(f []Event) { f[3] = stubAt(f[3], f[3].Time) }, "inside the retention of 30d"},
+		{"a flag shorter than the pin does not pass it", secs(young, 1, 2, 3, 4), 30, 24 * time.Hour, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "inside the retention of 30d"},
+		{"a flag longer than the pin wins", secs(old, 1, 2, 3, 4), 30, 60 * 24 * time.Hour, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "inside the retention of 60d"},
+		{"a source that never cuts", secs(old, 1, 2, 3, 4), 0, month, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "never cuts"},
+		{"the oldest, forty days old: retention's", secs(old, 1, 2, 3, 4), 30, month, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, ""},
+		{"no flag: the pin alone decides", secs(old, 1, 2, 3, 4), 30, 0, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, tc.times, "a", tc.times[0].Add(time.Hour), tc.days)
+			pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}
+			f := frameFor("node-b", "node-a", handoff, carried)
+			if tc.mutate != nil {
+				tc.mutate(f)
+			}
+			rep := verify(relink(GenesisPrevHash, f), pins, tc.flag)
+			if tc.want == "" {
+				wantResult(t, rep, ResultPass, "")
+				if s := ImportSummary(rep.Imports[0]); tc.mutate != nil && !strings.Contains(s, "1 expired (retention 30d)") {
+					t.Fatalf("summary = %q", s)
+				}
+				return
+			}
+			wantResult(t, rep, ResultFail, tc.want)
+		})
+	}
+	// The flag shorter than the pin is warned about.
+	carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, secs(young, 1, 2), "a", young.Add(time.Hour), 30)
+	rep := verify(relink(GenesisPrevHash, frameFor("node-b", "node-a", handoff, carried)), nil, 24*time.Hour)
+	if !strings.Contains(strings.Join(rep.Warnings, "\n"), "pin a retention of 30d, longer than --retention 1d") || rep.Imports[0].Retention != "30d" {
+		t.Fatalf("warnings %q, retention %q", rep.Warnings, rep.Imports[0].Retention)
+	}
+
+	// Two moves of the sandbox onto this node (a retried move): stubs of
+	// the two oldest records in both frames, two days old, still fail.
+	c1, h1 := carryAt("node-a", "node-b", GenesisPrevHash, secs(young, 1, 2), "a1", young.Add(time.Hour), 30)
+	c2, h2 := carryAt("node-a", "node-b", h1.EventHash, secs(young, 1, 2, 3), "a2", young.Add(2*time.Hour), 30)
+	f1, f2 := frameFor("node-b", "node-a", h1, c1), frameFor("node-b", "node-a", h2, c2)
+	for _, f := range [][]Event{f1, f2} {
+		f[2], f[3] = stubAt(f[2], f[2].Time), stubAt(f[3], f[3].Time)
+	}
+	wantResult(t, verify(relink(GenesisPrevHash, append(f1, f2...)), nil, month), ResultFail, "inside the retention of 30d")
+
+	// A stubbed handoff: judged by its pin (or, unpinned, its own time)
+	// against the flag; with no flag, nothing can judge it.
+	for _, tc := range []struct {
+		name      string
+		base      time.Time
+		handoffAt time.Time
+		flag      time.Duration
+		want      string
+	}{
+		{"young, flag 30d", young, young.Add(time.Hour), month, "inside the retention of 30d"},
+		{"old, flag 30d", old, old.Add(time.Hour), month, ""},
+		{"old, no flag", old, old.Add(time.Hour), 0, "no retention is known"},
+		// Old records moved two days ago: the records may be cut, the
+		// handoff not yet.
+		{"old records, a young handoff", old, young.Add(time.Hour), month, "is a stub, but it cannot be retention's"},
+	} {
+		t.Run("stubbed handoff/"+tc.name, func(t *testing.T) {
+			carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, secs(tc.base, 1, 2), "a", tc.handoffAt, 30)
+			pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}
+			f := frameFor("node-b", "node-a", handoff, carried)
+			for i := 1; i < len(f); i++ {
+				f[i] = stubAt(f[i], f[i].Time)
+			}
+			rep := verify(relink(GenesisPrevHash, f), pins, tc.flag)
+			if tc.want == "" {
+				wantResult(t, rep, ResultPass, "")
+				if !rep.Imports[0].HandoffExpired || !strings.Contains(ImportSummary(rep.Imports[0]), "expired, not checked (retention 30d)") {
+					t.Fatalf("import %+v", rep.Imports[0])
+				}
+				return
+			}
+			wantResult(t, rep, ResultFail, tc.want)
+		})
 	}
 }

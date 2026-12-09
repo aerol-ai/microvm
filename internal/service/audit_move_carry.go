@@ -152,7 +152,7 @@ func (s *Service) handOffAudit(ctx context.Context, sb *models.Sandbox, incarnat
 		return moveAudit{}, err
 	}
 	h := auditlog.Handoff{Target: target, Records: len(carried), Digest: auditlog.CarryDigest(auditlog.CarriedHashes(carried)),
-		Gaps: gaps, Truncated: left}
+		Gaps: gaps, Truncated: left, RetentionDays: s.auditRetentionDays()}
 	ev := SecretAuditEvent{
 		Time:          time.Now().UTC(),
 		Actor:         self,
@@ -645,4 +645,19 @@ func (s *Service) rememberCarriedFrom(sandboxID, incarnationID string, st carrie
 		}
 	}
 	s.carriedFrom[key] = st
+}
+
+// auditRetentionDays is how long this node keeps audit records before
+// retention may cut them, as a handoff pins it (auditlog.Handoff): the
+// setting's days, the crash buffer when it is 0, and 0 (never cut) when
+// retention is off.
+func (s *Service) auditRetentionDays() int {
+	switch days := s.cfg.SecretAuditRetentionDays; {
+	case days < 0:
+		return 0
+	case days == 0:
+		return secretAuditCrashBufferDays
+	default:
+		return min(days, auditlog.MaxRetentionDays)
+	}
 }

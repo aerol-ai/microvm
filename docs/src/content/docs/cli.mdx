@@ -645,6 +645,7 @@ This is for servers in [enterprise mode](/enterprise/enterprise-mode/). Each ser
 |---|---|
 | `--witness s3://<bucket>[/<prefix>]` | The witness bucket. Required. The prefix defaults to `witness/`. |
 | `--since <when>` | Where the window starts. Required. Give a time such as `2026-10-01T00:00:00Z`, a duration such as `720h`, or days such as `30d`. |
+| `--retention <when>` | The servers' audit log retention (`SB_SECRET_AUDIT_RETENTION_DAYS`), as days such as `30d` or a duration. Default `30d`. A record a move carried and retention later cut to a stub must be older than this, or than the retention the old server pinned on the move, whichever is longer. The report names the value it used, and warns when this flag is the shorter. |
 | `--export s3://<bucket>[/<prefix>]` | The S3 audit export. Give this or `--export-dir`, not both. |
 | `--export-dir <dir>` | Batches saved from a webhook or bus receiver, laid out as `<dir>/node=<id>/YYYY/MM/DD/<batch>.jsonl`. |
 | `--local <id>=<path>` | A copy of one server's `secrets.jsonl`, for records not exported yet. Repeat it for more servers. A bare path works with exactly one `--node`. |

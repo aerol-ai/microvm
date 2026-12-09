@@ -64,6 +64,7 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	fs, c := a.newFlagSet(verbName)
 	var (
 		witnessURL, exportURL, exportDir, sinceRaw, untilRaw string
+		retentionRaw                                         string
 		region, endpoint                                     string
 		pathStyle                                            bool
 		maxLag                                               = auditVerifyDefaultMaxLag
@@ -77,6 +78,7 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&exportDir, "export-dir", "", "")
 	fs.StringVar(&sinceRaw, "since", "", "")
 	fs.StringVar(&untilRaw, "until", "", "")
+	fs.StringVar(&retentionRaw, "retention", auditDefaultRetention, "")
 	fs.StringVar(&filter.Caller, "caller", "", "")
 	fs.StringVar(&filter.Kind, "kind", "", "")
 	fs.StringVar(&filter.SandboxID, "sandbox", "", "")
@@ -98,6 +100,9 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	}
 	now := time.Now().UTC()
 	opts := auditSearchOptions{auditVerifyOptions: auditVerifyOptions{nodes: nodes, maxLag: maxLag, exportDir: exportDir, fetchConcurrency: fetch}, limit: limit}
+	if opts.retention, err = parseRetention(retentionRaw); err != nil {
+		return a.usageError(c, verbName, "%v", err)
+	}
 	switch {
 	case sinceRaw == "":
 		return a.usageError(c, verbName, "--since is required: the window to search is yours to choose")
@@ -249,7 +254,10 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 // witnessed heads (none without a witness), the export, and a local log
 // copy when one was given. done releases what it opened.
 func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witnessPins, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeInput, func(), error) {
-	in := auditlog.NodeInput{NodeID: nodeID, Since: opts.since, Now: now, MaxLag: opts.maxLag, NoWitness: reader == nil}
+	in := auditlog.NodeInput{NodeID: nodeID, Since: opts.since, Now: now, MaxLag: opts.maxLag, NoWitness: reader == nil, Retention: opts.retention}
+	if in.Retention == 0 {
+		in.Retention, _ = parseRetention(auditDefaultRetention)
+	}
 	if reader != nil {
 		hist, err := reader.History(ctx, nodeID, opts.since)
 		if err != nil {

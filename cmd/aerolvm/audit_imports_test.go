@@ -181,3 +181,37 @@ func TestWitnessPinsReadEachDayOnce(t *testing.T) {
 		t.Fatal("a witness that cannot be read answered")
 	}
 }
+
+// --retention takes days or a duration, and refuses anything else, on
+// verify and on search; a value reaches the frame checker.
+func TestAuditVerifyRetentionFlag(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"30d": 30 * 24 * time.Hour, "720h": 720 * time.Hour, " 7d ": 7 * 24 * time.Hour} {
+		if got, err := parseRetention(raw); err != nil || got != want {
+			t.Fatalf("parseRetention(%q) = %v, %v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{"", "0d", "-1h", "x", "40000d"} {
+		if _, err := parseRetention(raw); err == nil {
+			t.Fatalf("parseRetention(%q) passed", raw)
+		}
+	}
+	fake := auditFake(t)
+	since := time.Now().Add(-time.Hour)
+	h := newHarness(t)
+	if code := h.run(verifyArgs(fake, since, "--export", "s3://audit/audit", "--retention", "soon")...); code != exitUsage {
+		t.Fatalf("a bad --retention on verify: exit %d", code)
+	}
+	if code := h.run("audit", "search", "--since", since.Format(time.RFC3339), "--export", "s3://audit/audit", "--endpoint", fake.URL,
+		"--region", "us-east-1", "--path-style", "--retention", "soon"); code != exitUsage {
+		t.Fatalf("a bad --retention on search: exit %d", code)
+	}
+	in, done, err := auditNodeInput(context.Background(), nil, nil, func() (auditlog.ExportSource, func(), error) { return nil, func() {}, nil },
+		auditVerifyOptions{}, "node-a", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if in.Retention != 30*24*time.Hour {
+		t.Fatalf("no flag: retention %v, want the default 30d", in.Retention)
+	}
+}
