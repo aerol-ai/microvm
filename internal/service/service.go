@@ -6806,6 +6806,10 @@ type PortEndpoint struct {
 	// enforces the same value via caddy.HTTPRouteOptions. Both read the one
 	// sandbox row, so they can't disagree.
 	MaskRequestHost string
+	// ReadyGrace is how much longer than its usual budget the ingress waits
+	// for the port after a wake: the time the sandbox's agent may hold the
+	// program (programHoldAfterStart). 0 for most sandboxes.
+	ReadyGrace time.Duration
 }
 
 // WakeAwarePortTarget resolves a sandbox's exposed-port upstream URL,
@@ -6848,7 +6852,8 @@ func (s *Service) WakeAwarePortTarget(ctx context.Context, id string, port int) 
 	if sandbox.ContainerIP == "" {
 		return PortEndpoint{}, errors.New("sandbox container IP is not available")
 	}
-	return PortEndpoint{URL: fmt.Sprintf("http://%s:%d", sandbox.ContainerIP, port), MaskRequestHost: mask}, nil
+	return PortEndpoint{URL: fmt.Sprintf("http://%s:%d", sandbox.ContainerIP, port), MaskRequestHost: mask,
+		ReadyGrace: s.programHoldAfterStart(sandbox)}, nil
 }
 
 // TouchSandbox bumps last_active_at for id with per-sandbox debounce.

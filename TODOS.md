@@ -12,6 +12,33 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
+## A plain create's env can set toolboxd's own SB_ and AEROLVM_ names (Docker, containerd)
+
+- **What:** on Docker and containerd, the create's `env` is added to the
+  container's env after the driver's own names (`pkg/docker/client.go`
+  `Create`, the `req.Env` loop; `internal/runtime/containerd/lifecycle.go`
+  `buildEnv`, the same loop). toolboxd is the container's first process, so it reads
+  them as its own settings. The driver's names come first and win, but a
+  name the driver does not set gets through: `SB_TOOLBOX_PROFILE` (the
+  confidential profile), `AEROLVM_IDENTITY_TOKEN_FILE`, and any other `SB_`
+  or `AEROLVM_` setting toolboxd reads.
+- **Why it is safe today:** each name only changes the tenant's own
+  sandbox. With `SB_TOOLBOX_PROFILE=sealed` and both identity token file
+  names set, toolboxd holds the program for a first token that never comes
+  and starts it after `firstTokenWait` (cmd/toolboxd `first_token.go`,
+  `holdsForFirstToken`); a sealed profile also refuses the host's own
+  commands to that sandbox. A confidential guest is not affected: its
+  measured init drops every image `SB_` and `AEROLVM_` name
+  (cmd/aerolvm-guest-init `reservedEnv`), and the host sends it no `env`.
+- **Where to start:** refuse `SB_` and `AEROLVM_` names in a plain create's
+  `env` with a 400 in create validation (`pkg/models`
+  `CreateSandboxRequest` validation), as the confidential init already
+  does, and check which names an existing caller (an SDK, a facade) sends
+  on purpose before turning it on.
+- **Found:** review of #1712 (the first-token wait).
+
+---
+
 ## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
 
 - **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds
