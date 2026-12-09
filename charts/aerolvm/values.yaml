@@ -746,6 +746,11 @@ cluster:
   #     # offer (118312 on an m7i.8xlarge). Firecracker on Nitro needs it,
   #     # less the Nitro memory pool (docs: kubernetes/node-pools).
   #     #   machine: { cpu: 32, memoryGiB: 128, allocatableMemoryMiB: 118312 }
+  #     # The agent container's CPU (sandboxd) on this pool's workers, as
+  #     # both its request and its limit, in place of the CPU in
+  #     # worker.agent.resources. The sandboxes get that much less of each
+  #     # machine. For Firecracker KVM pools (docs: kubernetes/node-pools).
+  #     #   agentCPU: "1"
   #     minWorkers: 3
   #     maxWorkers: 300
   #     headroomPercent: 15

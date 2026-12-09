@@ -96,6 +96,8 @@ cluster:
 
 Use one machine type per pool. A VM's saved memory moves only between machines with the same CPU. Each worker checks for `/dev/kvm` before it starts. On a machine without it, the worker's state is `Failed`, and its `AerolNode` says why.
 
+The AerolVM server on each worker has 0.5 CPU by default, and on a busy KVM worker it can run out. To give it 1 CPU, add `agentCPU: "1"` to the pool. On an `m8i.xlarge` the sandboxes then get 2.2 CPUs instead of 2.7. [Give the AerolVM server more CPU on a KVM pool](/kubernetes/node-pools/#give-the-aerolvm-server-more-cpu-on-a-kvm-pool) says when it helps.
+
 ## Create a sandbox
 
 Ask for `runtime: "firecracker-nitro"`. Give it at least 256 MiB of memory, as an even number. Without a size it gets 1 GiB.

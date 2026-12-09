@@ -642,6 +642,11 @@ func (in *WorkerPoolSpec) DeepCopyInto(out *WorkerPoolSpec) {
 		*out = new(QuotaSpec)
 		**out = **in
 	}
+	if in.AgentCPU != nil {
+		in, out := &in.AgentCPU, &out.AgentCPU
+		x := (*in).DeepCopy()
+		*out = &x
+	}
 	if in.Images != nil {
 		in, out := &in.Images, &out.Images
 		*out = make([]string, len(*in))
