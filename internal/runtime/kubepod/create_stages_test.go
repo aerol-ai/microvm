@@ -340,6 +340,9 @@ func TestPodSeenParts(t *testing.T) {
 	}{
 		{"each step seen", []*Pod{pending, scheduled, initialized}, nil},
 		{"seen initialized at once", []*Pod{initialized}, []string{"kubepod_wait_init"}},
+		// The parts still add up when the read says nothing of a machine.
+		{"initialized, no machine named", []*Pod{pending, {Status: &PodStatus{Phase: PhasePending,
+			Conditions: []PodCondition{{Type: "Initialized", Status: "True"}}}}}, []string{"kubepod_wait_init"}},
 		{"never seen scheduled", []*Pod{{}, pending, pending}, []string{"kubepod_wait_init", "kubepod_wait_run"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
