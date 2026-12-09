@@ -196,7 +196,9 @@ func (c *Cluster) selectPlacement(req capacity.Request, opts placementOpts) (Pla
 	}
 	if len(r.candidates) == 0 {
 		recordSchedulerDecision("no_target", 0, r.rejects)
-		return PlacementTarget{}, nil, noPlacementTargetError(req, r)
+		err := noPlacementTargetError(req, r)
+		c.logBoundNodeRefusal(req, r, err)
+		return PlacementTarget{}, nil, err
 	}
 	return c.choosePlacement(f, opts, r)
 }
@@ -1369,13 +1371,16 @@ func gatewayMissing(req capacity.Request, m Member) bool {
 // Otherwise, when a worker that could run the request was turned away only
 // for room (full), the cluster is at capacity: ErrClusterAtCapacity says so,
 // and stays an ErrNoPlacementTarget for every existing 503 mapping.
+//
+// Neither refusal for a node-bound create names the node: the text reaches
+// tenants. SelectPlacement logs the node (logBoundNodeRefusal).
 func noPlacementTargetError(req capacity.Request, r candidateScan) error {
 	if req.RequiredNodeID != "" && !r.requiredReachable {
-		return fmt.Errorf("%w (node %q)", ErrArtifactNodeUnavailable, req.RequiredNodeID)
+		return ErrArtifactNodeUnavailable
 	}
 	// Set only under a floor a default can fall below, never runc or none.
 	if r.requiredDefault != "" {
-		return models.DefaultRuntimeTooWeakError(req.RequiredNodeID, r.requiredDefault, req.DefaultRuntimeFloor)
+		return models.DefaultRuntimeTooWeakError(r.requiredDefault, req.DefaultRuntimeFloor)
 	}
 	if len(req.Labels) > 0 && !r.labelMatched {
 		return models.PlacementUnsatisfiableError(req.Labels)

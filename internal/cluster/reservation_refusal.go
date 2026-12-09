@@ -3,7 +3,9 @@ package cluster
 import (
 	"errors"
 	"expvar"
+	"time"
 
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -56,10 +58,16 @@ func refuseOnWorker(reason string, r reservationCommand, labels map[string]strin
 	return &workerRefusal{err: err, reason: reason, worker: r.OwnerNodeID, sandboxID: r.SandboxID, labels: labels}
 }
 
+// pendingCapLogEverySeconds spaces out the leader's pending-cap log lines.
+const pendingCapLogEverySeconds = 15
+
 // reportReservationRefusal counts a refusal admitReservationCommand returns
-// and logs the worker it was about. One Info line per refused create, like
-// the API's own "capacity rejected" line for the same refusal. Any other
-// error, or none, is left alone.
+// and logs the worker it was about: one Info line per refused create, like
+// the API's own "capacity rejected" line for the same refusal, except the
+// pending cap. That one is create backpressure, which a storm hits many
+// times a second, so its lines are at most one per
+// pendingCapLogEverySeconds (as the agent's logNoControlPlaneMembers is);
+// the counter still counts each. Any other error, or none, is left alone.
 func (c *Cluster) reportReservationRefusal(err error) {
 	var r *workerRefusal
 	if !errors.As(err, &r) {
@@ -69,10 +77,40 @@ func (c *Cluster) reportReservationRefusal(err error) {
 	if c.logger == nil {
 		return
 	}
+	if r.reason == reservationRefusedPendingCap {
+		now := time.Now().Unix()
+		last := c.lastPendingCapLogUnix.Load()
+		if last > 0 && now-last < pendingCapLogEverySeconds {
+			return
+		}
+		if !c.lastPendingCapLogUnix.CompareAndSwap(last, now) {
+			return
+		}
+	}
 	c.logger.Info("cluster: leader refused a reservation",
 		"reason", r.reason,
 		"worker", r.worker,
 		"sandbox_id", r.sandboxID,
 		"labels", models.FormatLabels(r.labels),
 		"error", r.err)
+}
+
+// logBoundNodeRefusal logs the node a node-bound create could not be placed
+// on, for the two refusals whose text no longer names it: the node holding
+// the artifact is gone (ErrArtifactNodeUnavailable), or its default runtime
+// is weaker than this deployment's (ErrDefaultRuntimeTooWeak). It runs on
+// the node that placed the create, only when placement found no target.
+func (c *Cluster) logBoundNodeRefusal(req capacity.Request, r candidateScan, err error) {
+	if c == nil || c.logger == nil || req.RequiredNodeID == "" {
+		return
+	}
+	if !errors.Is(err, ErrArtifactNodeUnavailable) && !errors.Is(err, models.ErrDefaultRuntimeTooWeak) {
+		return
+	}
+	c.logger.Info("cluster: no placement for a create bound to one node",
+		"node", req.RequiredNodeID,
+		"node_default_runtime", r.requiredDefault,
+		"floor", req.DefaultRuntimeFloor,
+		"labels", models.FormatLabels(req.Labels),
+		"error", err)
 }

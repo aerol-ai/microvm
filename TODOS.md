@@ -1200,6 +1200,33 @@ the skip.
 
 ---
 
+## Two more places still show a tenant a node's name (API, cluster)
+
+- **What:** the owner's rule is that tenants never see node names.
+  #1723 hid them from the leader's refusals and from the two refusals of a
+  node-bound create. Two places still show one:
+  - a v1 create whose placement commit fails answers 503 with
+    `FormatPromoteError` (`pkg/api/v1/cluster_handler.go`), which sends
+    the whole error. A reservation conflict there reads
+    `... <sandbox> already placed by <node>` (the opPlace check in
+    `placementFSM.Apply`, `internal/cluster/fsm.go`);
+  - a node-bound build tag (`aerolvm-build/node-<encoded>/...`) carries
+    the node id in plain base32 (`EncodeNodeAffinity` in
+    `pkg/models/types.go`), which anyone can decode.
+- **Why:** a tenant can learn the operator's node names from either one.
+- **Fix ideas:** for the promote failure, send a fixed text (the reason,
+  no node) and log the whole error on the node. For the tag, use a masked
+  encoding the cluster can map back to the node, like the decision for
+  cell ids (obscured ids, Phase 6 C16), and accept old tags during an
+  upgrade.
+- **Where to start:** `FormatPromoteError` in
+  `pkg/api/clustercreate/overlap.go`; `EncodeNodeAffinity` and
+  `DecodeNodeAffinity` in `pkg/models/types.go`; `BuiltImagePlacementNode`
+  in `pkg/docker`.
+- **Effort:** human S (promote) + M (tag) / CC S + M. **Priority:** P2.
+
+---
+
 ## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
 
 - **What:** each worker keeps its own audit records, and a move carries

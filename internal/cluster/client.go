@@ -213,6 +213,10 @@ type Cluster struct {
 	evacuateViewReadHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
+	// lastPendingCapLogUnix is when this leader last logged a pending-cap
+	// refusal (reservation_refusal.go): a create storm refuses many in a
+	// row, so those lines are spaced out; the counter still counts each.
+	lastPendingCapLogUnix atomic.Int64
 	// runcDefaults remembers, briefly, that no worker gives runc by default
 	// (placement.go runcDefaultMemo), so a create that names no runtime
 	// under a runc floor does not pay a full scan to find none each time.

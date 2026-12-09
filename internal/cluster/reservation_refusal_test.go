@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -203,8 +205,12 @@ func TestLeaderRefusalsReadTheSameOnEveryPath(t *testing.T) {
 	waitForLeader(t, first, 10*time.Second)
 	second := newNode("wkr-secret-b", false, []string{first.gossip.ml.LocalNode().Address()})
 	waitForVoter(t, first, second.nodeID, 20*time.Second)
-	// Only first has a capacity heartbeat: second is a target with none.
-	giveFreshCapacity(first)
+	// Only first has capacity: second is a target with none. first serves
+	// its /v1/capacity, which second, when it leads, fetches before it
+	// admits a reservation onto first (serveCapacity).
+	mux := http.NewServeMux()
+	serveCapacity(mux, giveFreshCapacity(first))
+	first.AttachInternalHandler(mux)
 	waitForLeader(t, second, writeAfterVoterJoinsWait)
 
 	ctx := context.Background()
@@ -227,15 +233,20 @@ func TestLeaderRefusalsReadTheSameOnEveryPath(t *testing.T) {
 		{"placement rule", ErrPlacementUnsatisfiable, reserveOn(onFirst, spec(1, &models.PlacementRule{Zone: "zone-b"}))},
 		{"capacity", ErrCapacityExceeded, reserveOn(onFirst, spec(64, nil))},
 	}
-	for i, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			local, hop := onLeaderAndFollower(t, first, second, func(c *Cluster, path string) error {
-				return tc.write(c, "sb-refuse-"+string(rune('a'+i))+"-"+path)
+	// Each case runs once with first leading and once with second leading.
+	for _, phase := range []struct{ leader, other *Cluster }{{first, second}, {second, first}} {
+		moveLeadership(t, phase.other, phase.leader)
+		for i, tc := range cases {
+			t.Run(phase.leader.nodeID+" leads/"+tc.name, func(t *testing.T) {
+				local, hop := onLeaderAndFollower(t, first, second, func(c *Cluster, path string) error {
+					return tc.write(c, "sb-refuse-"+string(rune('a'+i))+"-"+path)
+				})
+				checkSamePaths(t, local, hop, tc.sentinel)
 			})
-			checkSamePaths(t, local, hop, tc.sentinel)
-		})
+		}
 	}
-	// Last, as it fills first's one pending slot: a create past the cap.
+	// Last, as it fills first's one pending slot: a create past the cap,
+	// with second still leading.
 	incarnationID, err := MintIncarnationID()
 	if err != nil {
 		t.Fatal(err)
@@ -271,4 +282,81 @@ func checkSamePaths(t *testing.T, local, hop error, sentinel error) {
 	t.Logf("forwarded:    %q", hop)
 	assertTenantText(t, "leader-local", local.Error(), sentinel)
 	assertTenantText(t, "forwarded", hop.Error(), sentinel)
+}
+
+// The two refusals of a create bound to one node (a built image, a snapshot
+// only it holds) name no node either: the node holding the artifact is gone,
+// or its default runtime is weaker than this deployment's. The node that
+// placed the create logs which node it was.
+func TestBoundNodeRefusalsNameNoNode(t *testing.T) {
+	full := capacity.Snapshot{HostCPUCores: 4, HostMemoryTotalMB: 4096, CPUBudget: 4, MemoryBudgetMB: 4096}
+	artifactGone := &Cluster{nodeID: "srv", apiURL: "http://srv", fsm: newPlacementFSM(), gossip: &gossipNode{memberIndex: newGossipMemberIndex()}}
+	artifactGone.gossip.memberIndex.replace([]Member{{NodeID: "wkr-secret-other", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://o", Capacity: full}})
+	weaker := defaultRuntimeCluster(models.RuntimeGvisor, defaultWorker("wkr-secret-runc", runcPool, models.RuntimeDocker))
+	for _, tc := range []struct {
+		name     string
+		c        *Cluster
+		req      capacity.Request
+		sentinel error
+		want     string
+	}{
+		{"artifact node gone", artifactGone, capacity.Request{CPU: 1, MemoryMB: 128, RequiredNodeID: "wkr-secret-holder"},
+			ErrArtifactNodeUnavailable, ErrArtifactNodeUnavailable.Error()},
+		{"weaker default", weaker, capacity.Request{CPU: 1, MemoryMB: 128, RequiredNodeID: "wkr-secret-runc", DefaultRuntimeFloor: models.RuntimeGvisor},
+			models.ErrDefaultRuntimeTooWeak, models.DefaultRuntimeTooWeakError(models.RuntimeDocker, models.RuntimeGvisor).Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			tc.c.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			_, err := tc.c.SelectPlacement(tc.req)
+			if !errors.Is(err, tc.sentinel) || err.Error() != tc.want {
+				t.Fatalf("refusal = %q, want %q matching %v", err, tc.want, tc.sentinel)
+			}
+			if strings.Contains(err.Error(), "wkr-secret") {
+				t.Fatalf("%q names a node", err)
+			}
+			if line := logs.String(); !strings.Contains(line, "node="+tc.req.RequiredNodeID) {
+				t.Fatalf("placing node's log %q lacks the node", line)
+			}
+		})
+	}
+	// Any other refusal is not logged here: nothing was hidden from it.
+	var logs bytes.Buffer
+	artifactGone.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	artifactGone.logBoundNodeRefusal(capacity.Request{RequiredNodeID: "wkr-secret-holder"}, candidateScan{}, ErrNoPlacementTarget)
+	artifactGone.logBoundNodeRefusal(capacity.Request{}, candidateScan{}, ErrArtifactNodeUnavailable)
+	if logs.Len() != 0 {
+		t.Fatalf("logged %q", logs.String())
+	}
+}
+
+// A create storm hits the pending cap many times a second: the leader logs
+// it at most once per pendingCapLogEverySeconds, and counts every one.
+func TestPendingCapRefusalLogIsSpacedOut(t *testing.T) {
+	var logs bytes.Buffer
+	c := &Cluster{logger: slog.New(slog.NewTextHandler(&logs, nil))}
+	before := expvarMapValue(reservationRefused, reservationRefusedPendingCap)
+	refusal := refuseOnWorker(reservationRefusedPendingCap, reservationCommand{SandboxID: "sb", OwnerNodeID: "w"}, nil, ErrCreateBackpressure)
+	for range 5 {
+		c.reportReservationRefusal(refusal)
+	}
+	if n := strings.Count(logs.String(), "reason=pending_cap"); n != 1 {
+		t.Fatalf("logged %d pending-cap lines for a burst of 5, want 1", n)
+	}
+	if got := expvarMapValue(reservationRefused, reservationRefusedPendingCap) - before; got != 5 {
+		t.Fatalf("counted %d, want 5", got)
+	}
+	// Once the gap has passed, the next one is logged again.
+	c.lastPendingCapLogUnix.Store(time.Now().Unix() - pendingCapLogEverySeconds)
+	c.reportReservationRefusal(refusal)
+	if n := strings.Count(logs.String(), "reason=pending_cap"); n != 2 {
+		t.Fatalf("after the gap: %d lines, want 2", n)
+	}
+	// Other reasons are not spaced out.
+	capRefusal := refuseOnWorker(reservationRefusedCapacity, reservationCommand{SandboxID: "sb", OwnerNodeID: "w"}, nil, ErrCapacityExceeded)
+	c.reportReservationRefusal(capRefusal)
+	c.reportReservationRefusal(capRefusal)
+	if n := strings.Count(logs.String(), "reason=capacity"); n != 2 {
+		t.Fatalf("capacity lines = %d, want 2", n)
+	}
 }
