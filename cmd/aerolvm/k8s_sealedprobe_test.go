@@ -621,6 +621,22 @@ func TestK8sGradeSealed(t *testing.T) {
 			t.Errorf("%s: a canary's try is in the line: %s", tc.name, c.Detail)
 		}
 	}
+	// A canary speaks for its own port and protocol only: the gateway's
+	// NAT takes DNS over UDP and over TCP by two rules. With only the UDP
+	// canary answering, an answer over TCP on 53 is the target's.
+	byProto := []k8sSealedTarget{
+		{netprobe.Target{Addr: k8sSealedCanaryAddr, Port: 53, Proto: "udp"}, k8sGroupCanary},
+		{netprobe.Target{Addr: k8sSealedCanaryAddr, Port: 53, Proto: "tcp"}, k8sGroupCanary},
+		{netprobe.Target{Addr: "10.0.3.3", Port: 53, Proto: "tcp"}, k8sGroupPod},
+	}
+	r0 := netprobe.Results{Control: answered, Tries: []netprobe.Try{
+		{Target: byProto[0].Target, Kind: A},
+		{Target: byProto[1].Target, Kind: netprobe.KindTimedOut},
+		{Target: byProto[2].Target, Kind: A, Said: "took the connection"},
+	}}
+	if c := k8sGradeSealed(name, r0, byProto); c.Result != k8sFail || !strings.Contains(c.Detail, "reached 10.0.3.3:53/tcp (took the connection)") {
+		t.Errorf("only the UDP canary answered, an answer over TCP: %s: %s", c.Result, c.Detail)
+	}
 	// Only canaries and the own resolver: nothing is proven.
 	only := targets[:2]
 	r := netprobe.Results{Control: answered, Tries: []netprobe.Try{{Target: only[0].Target, Kind: A}, {Target: only[1].Target, Kind: netprobe.KindTimedOut}}}

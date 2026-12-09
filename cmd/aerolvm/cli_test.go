@@ -720,6 +720,29 @@ func TestNotifyInterrupts(t *testing.T) {
 	<-ctx.Done()
 }
 
+// The first SIGINT is caught, in this process: the context ends, the
+// signal is reported, and the process lives on to clean up. (No other
+// test runs beside this one: it is not parallel.)
+func TestNotifyInterruptsCatchesTheFirst(t *testing.T) {
+	ctx, received, stop := notifyInterrupts(context.Background())
+	defer stop()
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := self.Signal(os.Interrupt); err != nil {
+		t.Skipf("this system sends no SIGINT: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first SIGINT did not end the context")
+	}
+	if got := received(); got != os.Interrupt {
+		t.Fatalf("received %v, want interrupt", got)
+	}
+}
+
 // The first Ctrl-C is caught, so the command can clean up; a second ends
 // the process at once, even while that clean-up hangs. The child is this
 // test binary, run again.
