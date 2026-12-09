@@ -23,9 +23,10 @@ import (
 // on a local tool.
 
 // m2ePrebuiltOnce holds the tools the kit's tests hand the preflight
-// (M2E_PREBUILT): the real envbox-seal, built once for the whole package,
-// and an aerolvm stand-in that only answers version (a build of the CLI in
-// each test would cost minutes). TestMain removes the folder.
+// (M2E_PREBUILT): the real envbox-seal and aerolvm-netprobe, built once for
+// the whole package, and an aerolvm stand-in that only answers version (a
+// build of the CLI in each test would cost minutes). TestMain removes the
+// folder.
 var m2ePrebuiltOnce struct {
 	sync.Once
 	dir string
@@ -56,6 +57,14 @@ func m2ePrebuilt(t *testing.T) string {
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			m2ePrebuiltOnce.err = fmt.Errorf("go build envbox-seal.go: %v\n%s", err, out)
+			return
+		}
+		// The real probe too: pf_netprobe runs it on loopback.
+		cmd = exec.Command("go", "build", "-o", filepath.Join(dir, "aerolvm-netprobe"), "./cmd/aerolvm-netprobe")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			m2ePrebuiltOnce.err = fmt.Errorf("go build ./cmd/aerolvm-netprobe: %v\n%s", err, out)
 			return
 		}
 		m2ePrebuiltOnce.err = os.WriteFile(filepath.Join(dir, "aerolvm"),
@@ -102,7 +111,7 @@ func m2ePreflightEnv(t *testing.T, env []string) []string {
 
 // m2ePreflightFns are local_preflight and its checks, from m2-eks.sh.
 var m2ePreflightFns = []string{"local_preflight", "pf_planned", "pf_try", "pf_commands", "pf_cost", "pf_n1_stats", "pf_get",
-	"pf_aerolvm", "pf_envbox_seal", "pf_presign", "pf_credentials", "mins_until"}
+	"pf_aerolvm", "pf_envbox_seal", "pf_netprobe", "pf_presign", "pf_credentials", "mins_until"}
 
 // m2ePreflightPre is the world local_preflight runs in: the run's settings,
 // the planned steps and phases, cost.py as m2-eks.sh runs it, the real
@@ -115,7 +124,7 @@ func m2ePreflightPre(t *testing.T, sd, dry, steps, phases string) string {
 		shellFunc(t, "m1/m1-lib.sh", "masked") + `say() { echo "SAY $*"; }
 bad() { echo "BAD $*"; exit 2; }
 `
-	for _, fn := range []string{"seal_with", "envbox_seal_build", "aerolvm_build", "presign_link"} {
+	for _, fn := range []string{"seal_with", "envbox_seal_build", "aerolvm_build", "netprobe_build", "sha256_hex", "presign_link"} {
 		pre += shellFunc(t, "m2-eks/proof.sh", fn)
 	}
 	return pre
@@ -158,12 +167,13 @@ echo "AEROLVM $("$sd/aerolvm" version)"`)
 	for _, w := range []string{"SAY preflight: local commands: ok", "SAY preflight: cost.py, as the cost check after each step runs it: ok",
 		"SAY preflight: n1-stats.py: ok (read three creates: p50 1250 ms)", "SAY preflight: the aerolvm CLI (verify, conf-proof): ok",
 		"SAY preflight: envbox-seal (conf-proof's sealed env): ok (sealed a test env to a throwaway P-256 key and opened it again)",
+		"SAY preflight: aerolvm-netprobe (conf-wall's probe): ok (one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run)",
 		"SAY preflight: a SigV4 PUT link (conf-proof's presign): ok", "SAY preflight: AWS credentials that outlast the run: ok (dry-run:"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("the preflight lacks %q:\n%s", w, out)
 		}
 	}
-	for _, f := range []string{"envbox-seal", "aerolvm"} {
+	for _, f := range []string{"envbox-seal", "aerolvm", "aerolvm-netprobe"} {
 		st, err := os.Stat(filepath.Join(sd, f))
 		if err != nil || st.Mode()&0o111 == 0 || st.Size() < 1<<20 {
 			t.Errorf("%s was not built into the run's folder: %v", f, err)
@@ -194,6 +204,7 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 	}
 	const (
 		seal  = "SAY preflight: envbox-seal (conf-proof's sealed env): "
+		probe = "SAY preflight: aerolvm-netprobe (conf-wall's probe): "
 		cli   = "SAY preflight: the aerolvm CLI (verify, conf-proof): "
 		link  = "SAY preflight: a SigV4 PUT link (conf-proof's presign): "
 		n1    = "SAY preflight: n1-stats.py: "
@@ -210,7 +221,22 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 		want, not               []string
 	}{
 		{name: "every tool works", steps: "kvm-n1 conf-verify conf-proof", dry: "1", code: 0,
-			want: []string{cmds + "ok", cost + "ok", n1 + "ok", cli + "ok", seal + "ok", link + "ok", creds + "ok"}},
+			want: []string{cmds + "ok", cost + "ok", n1 + "ok", cli + "ok", seal + "ok", probe + "ok (one run on loopback: a listener answered, port 1 refused, a silent UDP port timed out, no NSM here (no document); the program exited after its run)", link + "ok", creds + "ok"}},
+		{name: "a probe that does not run", steps: "conf-proof", dry: "1", code: 2,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": "#!/bin/sh\necho 'aerolvm-netprobe: exec format error' >&2\nexit 1\n"},
+			want:  []string{seal + "ok", probe + "FAILED", "no answer from the probe on port", bad}},
+		// A probe that runs, but reads the loopback wrong, or answers with
+		// a document where there is no NSM: the preflight must refuse both.
+		// The honest fake is the control: it is what the checks accept.
+		{name: "a fake probe that reads right", steps: "conf-proof", dry: "1", code: 0,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": fakeNetprobe("honest")},
+			want:  []string{probe + "ok (one run on loopback"}},
+		{name: "a probe that reads the silent port as an answer", steps: "conf-proof", dry: "1", code: 2,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": fakeNetprobe("misread")},
+			want:  []string{probe + "FAILED", "the probe read the loopback wrong", bad}},
+		{name: "a probe that gives a document with no NSM", steps: "conf-proof", dry: "1", code: 2,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": fakeNetprobe("document")},
+			want:  []string{probe + "FAILED", "the answer is not one with no NSM", bad}},
 		{name: "a box that does not open", steps: "conf-proof", dry: "1", code: 2,
 			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": "#!/bin/sh\ncase \"$1\" in -new-key) echo cHVi ;; -open) exit 1 ;; *) cat > /dev/null; echo Ym94 ;; esac\n"},
 			want:  []string{seal + "FAILED", bad}},
@@ -374,13 +400,13 @@ if out="$(cli version 2>&1)"; then result INFO cli "$out"; else result INFO cli-
 		t.Errorf("a step built something mid-run: %s", b)
 	}
 	src := readRepoFile(t, "integration-tests", "k8s", "m2-eks", "proof.sh")
-	if n := strings.Count(src, "go build"); n != 2 {
-		t.Errorf("proof.sh has %d go builds, want the preflight's two (envbox_seal_build, aerolvm_build)", n)
+	if n := strings.Count(src, "go build"); n != 3 {
+		t.Errorf("proof.sh has %d go builds, want the preflight's three (envbox_seal_build, aerolvm_build, netprobe_build)", n)
 	}
 	if regexp.MustCompile(`go build[^\n]*-tags`).MatchString(src) {
 		t.Error("proof.sh builds with a build tag: -tags ignore also builds the standard library's ignored generators")
 	}
-	for _, fn := range []string{"envbox_seal_build", "aerolvm_build"} {
+	for _, fn := range []string{"envbox_seal_build", "aerolvm_build", "netprobe_build"} {
 		if !strings.Contains(shellFunc(t, "m2-eks/proof.sh", fn), "go build -o \"$sd/") {
 			t.Errorf("%s does not build into the run's folder", fn)
 		}
@@ -986,6 +1012,47 @@ func m2eRoleChain(n int) string {
 	}
 	fmt.Fprintf(&b, "[profile r%d]\naws_access_key_id = A\naws_secret_access_key = S\n", n-1)
 	return b.String()
+}
+
+// fakeNetprobe is an aerolvm-netprobe for the preflight's one run on
+// loopback, in python3: it serves /health and one POST /run, and answers
+// the way mode says. "honest" answers as the real probe does on a machine
+// with no NSM; "misread" reads the silent UDP port (the third try) as an
+// answer; "document" answers with a document, which no NSM here could
+// have made.
+func fakeNetprobe(mode string) string {
+	return `#!/usr/bin/env python3
+import base64, http.server, json, sys
+port = int(sys.argv[sys.argv.index("-port") + 1])
+MODE = "` + mode + `"
+done = []
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self.answer(b'{"ready":true}')
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        kinds = ["answered", "refused", "answered" if MODE == "misread" else "timed_out"]
+        tries = [dict(t, kind=k, ms=1) for t, k in zip(req["targets"], kinds)]
+        res = {"version": "fake", "self": {"port": port}, "tries": tries,
+               "control": dict(req["control"], dns="skipped", tcp="answered")}
+        ans = {"results": base64.b64encode(json.dumps(res).encode()).decode()}
+        if MODE == "document":
+            ans["document"] = base64.b64encode(b"a document").decode()
+        else:
+            ans["no_document"] = "no Nitro Security Module answered in this guest"
+        self.answer(json.dumps(ans).encode())
+        done.append(1)
+s = http.server.HTTPServer(("0.0.0.0", port), H)
+while not done:
+    s.handle_request()
+`
 }
 
 // kvm-n1's opt-in diagnostics are run by the preflight, as a dry run runs

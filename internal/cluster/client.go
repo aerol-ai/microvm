@@ -213,6 +213,9 @@ type Cluster struct {
 	evacuateViewReadHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
+	// lastLeaderTLSLogUnix is when this node last logged a leader forward
+	// that failed in TLS (peer_tls_error.go): those lines are spaced out.
+	lastLeaderTLSLogUnix atomic.Int64
 	// lastPendingCapLogUnix is when this leader last logged a pending-cap
 	// refusal (reservation_refusal.go): a create storm refuses many in a
 	// row, so those lines are spaced out; the counter still counts each.
@@ -2034,6 +2037,15 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// A TLS failure (the leader's certificate does not verify, or it
+		// refused this node's) is not a leader change: every retry fails
+		// the same way until an operator fixes the certificates. It is
+		// ErrClusterTLS, answered at once, and logged here with the
+		// endpoint; the error carries the TLS reason, not the address.
+		if isPeerTLSFailure(err) {
+			c.logLeaderTLSFailure(endpoint, err)
+			return peerTLSError("leader-forward apply", err)
+		}
 		// The node this one took for the leader did not answer: it stopped,
 		// or lost the leadership along with its listener. That is a leader
 		// change in progress, which callers retry (IsLeaderUnavailable). It
@@ -2043,7 +2055,10 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 		if ctx.Err() == nil {
 			return fmt.Errorf("%w: leader-forward apply: %v", ErrNotLeader, err)
 		}
-		return fmt.Errorf("cluster: leader-forward apply: %w", err)
+		// The caller's deadline ended during the forward (a slow leader):
+		// its context error, without the URL, which names the leader's
+		// internal address and reached the create's answer.
+		return fmt.Errorf("cluster: leader-forward apply: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
