@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -18,7 +19,9 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/runtime"
+	storepkg "github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -977,4 +980,107 @@ func TestCarriedKindsAreTheServiceKinds(t *testing.T) {
 	if got := auditlog.CarriedKinds(); !slices.Equal(got, want) {
 		t.Fatalf("carried kinds %v, want %v", got, want)
 	}
+}
+
+// The index and the scan collect the same records, in file order, with
+// the same gap count; an index that lies (a blob that does not decode, a
+// list that names another sandbox's records) leaves the whole file to the
+// scan, and no record is collected twice.
+func TestCollectCarriedAuditIndexAndScanAgree(t *testing.T) {
+	f := newIndexedAuditFixture(t)
+	f.waitReady(t)
+	base := time.Unix(1_800_000_000, 0).UTC()
+	f.emitMixedWorkload(t, base, 12)
+	f.waitReady(t)
+	ctx := context.Background()
+	scanned, _, scanGaps, err := f.scan.collectCarriedAudit(ctx, "sb-c", "inc-1")
+	if err != nil || len(scanned) != 8 {
+		t.Fatalf("scan collected %d, %v", len(scanned), err)
+	}
+	indexed, _, indexGaps, err := f.svc.collectCarriedAudit(ctx, "sb-c", "inc-1")
+	if err != nil || !slices.Equal(ids(indexed), ids(scanned)) || indexGaps != scanGaps {
+		t.Fatalf("index collected %v (gaps %d), scan %v (gaps %d), %v", ids(indexed), indexGaps, ids(scanned), scanGaps, err)
+	}
+	key := storepkg.SecretAuditIndexKey{SandboxID: "sb-c", IncarnationID: "inc-1"}
+	_, chunks, _, err := f.st.ReadSecretAuditIndex(ctx, key, -1<<62)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var own storepkg.SecretAuditIndexChunk
+	for _, c := range chunks {
+		if c.SecretAuditIndexKey == key {
+			own = c
+		}
+	}
+	_, other, _, _ := f.st.ReadSecretAuditIndex(ctx, storepkg.SecretAuditIndexKey{SandboxID: "sb-b", IncarnationID: "inc-1"}, -1<<62)
+	var theirs storepkg.SecretAuditIndexChunk
+	for _, c := range other {
+		if c.SandboxID == "sb-b" {
+			theirs = c
+		}
+	}
+	garbage := own
+	garbage.Entries = []byte{0xff, 0xff}
+	stolen := theirs
+	stolen.SecretAuditIndexKey, stolen.Seq = key, own.Seq
+	for name, bad := range map[string]storepkg.SecretAuditIndexChunk{"undecodable blob": garbage, "mislabeled list": stolen} {
+		f.waitReady(t)
+		meta, _, _ := f.st.GetSecretAuditIndexMeta(ctx)
+		if err := f.st.WriteSecretAuditIndex(ctx, meta, meta, []storepkg.SecretAuditIndexChunk{bad}); err != nil {
+			t.Fatal(err)
+		}
+		f.idx.mu.Lock()
+		f.idx.meta = meta
+		f.idx.mu.Unlock()
+		got, _, _, err := f.svc.collectCarriedAudit(ctx, "sb-c", "inc-1")
+		if err != nil || !slices.Equal(ids(got), ids(scanned)) {
+			t.Fatalf("%s: collected %v, want %v (%v)", name, ids(got), ids(scanned), err)
+		}
+	}
+	// No audit log at all: nothing to collect.
+	if got, _, _, err := (&Service{}).collectCarriedAudit(ctx, "sb-c", "inc-1"); err != nil || len(got) != 0 {
+		t.Fatalf("no log: %v, %v", got, err)
+	}
+	empty := &Service{cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db")}, secretAudit: unavailableSecretAuditSink{}}
+	if got, _, _, err := empty.collectCarriedAudit(ctx, "sb-c", "inc-1"); err != nil || len(got) != 0 {
+		t.Fatalf("no file: %v, %v", got, err)
+	}
+}
+
+// EmitDurableBatch refuses what it cannot write, and a section too big for
+// a bundle, or a writer that fails, stops the export.
+func TestAuditBatchAndSectionEdges(t *testing.T) {
+	var nilSink *fileAuditSink
+	if _, err := nilSink.EmitDurableBatch([]SecretAuditEvent{{}}); err == nil {
+		t.Fatal("a nil sink took a batch")
+	}
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, nil)
+	if _, err := sink.EmitDurableBatch(nil); err == nil {
+		t.Fatal("an empty batch passed")
+	}
+	sink.Close()
+	if _, err := sink.EmitDurableBatch([]SecretAuditEvent{{}}); err == nil {
+		t.Fatal("a closed sink took a batch")
+	}
+	big := moveAudit{Records: []SecretAuditEvent{{Ref: strings.Repeat("x", maxMoveAudit)}}}
+	if err := writeMoveAudit(io.Discard, big); err == nil || !strings.Contains(err.Error(), "above") {
+		t.Fatalf("a section past the bound: %v", err)
+	}
+	for n := range 2 {
+		if err := writeMoveAudit(&failAfter{n: n}, moveAudit{}); err == nil {
+			t.Fatalf("a writer failing after %d writes passed", n)
+		}
+	}
+}
+
+// failAfter fails every write after the first n.
+type failAfter struct{ n int }
+
+func (f *failAfter) Write(p []byte) (int, error) {
+	if f.n == 0 {
+		return 0, errors.New("pipe closed")
+	}
+	f.n--
+	return len(p), nil
 }
