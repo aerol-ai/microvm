@@ -341,11 +341,11 @@ In a cluster, a sandbox's records can sit on more than one node. Each node that 
 |---|---|
 | `answered` | The nodes whose records are on this page. |
 | `missing` | Nodes that hold records for this sandbox but did not answer this time. They may be down or slow. Ask again later. |
-| `removed` | Nodes that held records for this sandbox and left the cluster for good: a [decommission](/kubernetes/operations/#replace-a-machine) or `aerolvm delete node` removed them. They never answer again, so asking again does not help. Their records are only in your audit export (`SB_AUDIT_EXPORT_BACKEND`, or `audit.export` on Kubernetes). Without an export, they are gone. |
+| `removed` | Nodes that held records for this sandbox and left the cluster for good: a [decommission](/kubernetes/operations/#replace-a-machine) or `aerolvm delete node` removed them. They never answer again, so asking again does not help. Their records are only in your audit export (`SB_AUDIT_EXPORT_BACKEND`, or `audit.export` on Kubernetes), except what a move carried to the next node ([What a move carries](#what-a-move-carries)). Without an export, the rest is gone. A read of one carried kind leaves out a node whose records a move carried in full. |
 | `hint` | Set when `removed` is not empty. It names the command that searches your audit export for this sandbox. The node that answers cannot know whether a removed node shipped to an export, so the hint says that if it had none, its records were lost with it. Only `SB_AUDIT_EXPORT_BACKEND` set to `s3`, `webhook` or `bus` counts as an export here: `stdout` and `file` keep records on the node. |
 | `partial` | True when `missing` or `removed` is not empty: the page may lack records. |
 
-A sandbox that moved keeps its old worker on this list. Once that worker is removed, every page for the sandbox is partial, with the old worker under `removed`, and asking again does not help. The cluster remembers a removed node for about 90 days: until every certificate it could hold has expired, and then the next node that joins makes it forget. After that, the page lists the old worker under `missing` instead. Either way, its records are only in the export (if you have one), so read them from there:
+A sandbox that moved keeps its old worker on this list. Once that worker is removed, every page for the sandbox is partial, with the old worker under `removed`, and asking again does not help. The one exception is a read of a kind a move carries, such as `guest_attestation`: see [What a move carries](#what-a-move-carries). The cluster remembers a removed node for about 90 days: until every certificate it could hold has expired, and then the next node that joins makes it forget. After that, the page lists the old worker under `missing` instead. Either way, its records are only in the export (if you have one), so read them from there:
 
 ```bash title="Your machine"
 aerolvm audit search --export s3://my-audit-export --since 30d --sandbox <sandbox-id>
@@ -420,6 +420,26 @@ Your code can tell the two cases apart:
     ```
   </TabItem>
 </Tabs>
+
+### What a move carries
+
+A move takes the sandbox's evidence records with it. When a sandbox moves with its disk or its memory, as a [decommission](/kubernetes/operations/#replace-a-machine) moves it, the old worker sends these records to the new worker, inside the move's encrypted bundle:
+
+| Kind | What it records |
+|---|---|
+| `guest_attestation` | Each check of a confidential guest's attestation. |
+| `identity.token_issued` | Each cloud token the sandbox got, a confidential guest's release included. |
+| `secret_open` | Each time the host opened one of the sandbox's secrets. |
+| `failover_refused`, `node.decommission_notice` | A failover the cluster refused, and the notice that the sandbox will stop at a decommission. |
+| `audit_handoff`, `audit_import` | The move itself, and what earlier moves carried. |
+
+The new worker keeps them in its own audit log, and its export ships them. They outlive the old worker without an audit export. Each keeps what it says: its kind, its time, its event id and the `node_id` of the worker that wrote it. Only its two chain hashes change.
+
+- **What stays behind.** Other records, such as `egress` and `api`, stay on the old worker. So do records from an earlier life of the sandbox's ID. A move carries at most 10,000 records or 8 MiB; past that, the oldest stay behind. The move's `audit_handoff` record says how many stayed behind, and how many records the old worker lost to an overflow while it held the sandbox.
+- **Which moves.** A confidential sandbox's move always carries its records. For other sandboxes, set `SB_MOVE_CARRIES_AUDIT_RECORDS=true` on the workers, or `audit.moveCarriesRecords: true` on Kubernetes. It adds a few hundred milliseconds to a move: one write and one witness write on the old worker. Creating a sandbox does no extra work.
+- **What a read sees.** Once the old worker is removed, a read of one carried kind, such as `{ kind: "guest_attestation" }` in the example above, gets the old worker's records from the new worker. The old worker is not listed under `removed`, so the page is complete, unless the move left records behind. Any other read still lists the old worker under `removed`, and the `hint` says which kinds the move carried and where.
+- **How they are proven.** The old worker writes an `audit_handoff` record that lists the carried records by fingerprint. At once, it stores that record's own fingerprint in its [audit witness](/engineering-audit-witness/#records-a-move-carries). The new worker writes an `audit_import` record, the handoff, and then the records, in one write, before it answers the move. `aerolvm audit verify` checks each move it finds and prints it as an `import:` line: the records must match the list, and the list's fingerprint must be in the old worker's witness. That check works after the old worker is gone, because the witness keeps its fingerprints locked.
+- **When a write fails.** If the new worker cannot write the records, the move fails and is tried again. If the old worker cannot store the fingerprint in its witness, the move goes on, the records still move, and `aerolvm_audit_move_handoff_unpinned_total` counts it. `aerolvm audit verify` then reports those records as not proven to be the old worker's.
 
 ## Next steps
 

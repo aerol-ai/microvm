@@ -793,10 +793,12 @@ When a worker is [decommissioned](/kubernetes/operations/#replace-a-machine), a 
 
 Neither worker ever sees the disk or its key in the clear. The sandbox keeps its ID, its files and its AWS role. Its programs start again from the beginning.
 
-A move does not carry the sandbox's audit records. The old worker wrote its own records for the sandbox, such as each guest attestation and each token release, to its own disk. Once the decommission ends, the old worker leaves the cluster and its pod goes, and that disk goes with it. From then on:
+A move carries the sandbox's evidence records to the new worker: each guest attestation, each token release and each secret open, and the rest of the list in [What a move carries](/enterprise/audit-evidence/#what-a-move-carries). The new worker keeps them in its own audit log, so they outlive the old worker without an audit export. The old worker also stores a fingerprint of what it handed over in its [audit witness](/engineering-audit-witness/#records-a-move-carries), so `aerolvm audit verify` can prove the records are the old worker's after it is gone.
 
-- The old worker's records are only in your audit export (`audit.export`). Set one up before you rely on moves: without it, those records are lost. The chart's install notes warn when confidential sandboxes are on and no export is set.
-- `sandbox.audit()` keeps listing the old worker for this sandbox, under `coverage.removed`, so every page is `partial`. Asking again does not help. After about 90 days, when the cluster forgets the removed worker, it moves to `coverage.missing` instead. Search the export with the command in `coverage.hint` (see [When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete)).
+The old worker's other records for the sandbox, such as its `egress` and `api` records, stay on its own disk. Once the decommission ends, the old worker leaves the cluster and its pod goes, and that disk goes with it. From then on:
+
+- Those other records are only in your audit export (`audit.export`). Set one up before you rely on moves: without it, those records are lost. The chart's install notes warn when confidential sandboxes are on and no export is set.
+- A read of one carried kind, such as `sandbox.audit({ kind: "guest_attestation" })`, is complete: the new worker answers with the old worker's records too. Any other read keeps listing the old worker under `coverage.removed`, so it is `partial`, and asking again does not help. After about 90 days, when the cluster forgets the removed worker, it moves to `coverage.missing` instead. Search the export with the command in `coverage.hint` (see [When a page is not complete](/enterprise/audit-evidence/#when-a-page-is-not-complete)).
 
 A move needs all of these. Without them, the sandbox stays on its worker and stops at the decommission's deadline:
 

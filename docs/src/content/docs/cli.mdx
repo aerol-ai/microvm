@@ -664,6 +664,8 @@ Each server writes up to one export batch a second, so a busy day can hold tens 
 
 Keep exported records at least as long as your `--since` window, or the result is FAIL. [Check the whole history](/enterprise/enterprise-mode/#check-the-whole-history) explains how to pick the window.
 
+A server can hold records that a move carried to it from another server ([What a move carries](/enterprise/audit-evidence/#what-a-move-carries)). The check prints one `import:` line for each move it finds. The line says the records match the list the old server wrote, and whether the old server's witness holds that list's fingerprint. The check reads the old server's fingerprints from the same witness bucket, also when `--node` leaves that server out or it no longer exists. Records that do not match their list are a FAIL. A list whose fingerprint is not in the witness is a warning: the records are not proven to be the old server's. `audit search` shows a carried record once, though both servers' exports hold it.
+
 ### Debugging
 
 `--debug` prints every API request and response status to stderr. The token is hidden.
