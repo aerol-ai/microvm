@@ -190,3 +190,32 @@ func newAuditTestHandler(t *testing.T, mut func(*models.Sandbox)) (*handlers, st
 	}
 	return &handlers{deps: Deps{Service: svc, Logger: logger}}, sb.ID
 }
+
+// A peer asked with carried=1 answers the carried list next to the page,
+// in the internal shape only; a plain page read and the public page never
+// carry it.
+func TestClusterInternalSandboxAuditCarried(t *testing.T) {
+	h, sbID := newAuditTestHandler(t, nil)
+	for _, carried := range []bool{false, true} {
+		target := cluster.PublicInternalSandboxAuditPath + sbID + "/audit?incarnation_id=inc-audit-1"
+		if carried {
+			target += "&carried=1"
+		}
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.SetPathValue("id", sbID)
+		h.clusterInternalSandboxAudit(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("carried=%v: status %d body %s", carried, rr.Code, rr.Body.String())
+		}
+		var page cluster.AuditPeerPage
+		if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil {
+			t.Fatalf("carried=%v: %v", carried, err)
+		}
+		var raw map[string]json.RawMessage
+		_ = json.Unmarshal(rr.Body.Bytes(), &raw)
+		if _, ok := raw["coverage"]; !ok || page.CarriedFrom != nil {
+			t.Fatalf("carried=%v: body %s", carried, rr.Body.String())
+		}
+	}
+}

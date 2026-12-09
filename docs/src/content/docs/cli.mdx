@@ -645,6 +645,7 @@ This is for servers in [enterprise mode](/enterprise/enterprise-mode/). Each ser
 |---|---|
 | `--witness s3://<bucket>[/<prefix>]` | The witness bucket. Required. The prefix defaults to `witness/`. |
 | `--since <when>` | Where the window starts. Required. Give a time such as `2026-10-01T00:00:00Z`, a duration such as `720h`, or days such as `30d`. |
+| `--retention <when>` | The servers' audit log retention (`SB_SECRET_AUDIT_RETENTION_DAYS`), as days such as `30d` or a duration. Default `30d`. A record a move carried and retention later cut to a stub must be older than this, or than the retention the old server pinned on the move, whichever is longer. The report names the value it used, and warns when this flag is the shorter. |
 | `--export s3://<bucket>[/<prefix>]` | The S3 audit export. Give this or `--export-dir`, not both. |
 | `--export-dir <dir>` | Batches saved from a webhook or bus receiver, laid out as `<dir>/node=<id>/YYYY/MM/DD/<batch>.jsonl`. |
 | `--local <id>=<path>` | A copy of one server's `secrets.jsonl`, for records not exported yet. Repeat it for more servers. A bare path works with exactly one `--node`. |
@@ -663,6 +664,8 @@ This is for servers in [enterprise mode](/enterprise/enterprise-mode/). Each ser
 Each server writes up to one export batch a second, so a busy day can hold tens of thousands of them. The check reads every batch of every day it covers, starting the day before `--since`, so a short window still reads one or two full days. Downloads overlap (`--fetch-concurrency`), wait in a temporary folder, and the folder is removed when the check ends, also when you press Ctrl-C. Ctrl-C exits with `130`.
 
 Keep exported records at least as long as your `--since` window, or the result is FAIL. [Check the whole history](/enterprise/enterprise-mode/#check-the-whole-history) explains how to pick the window.
+
+A server can hold records that a move carried to it from another server ([What a move carries](/enterprise/audit-evidence/#what-a-move-carries)). The check prints one `import:` line for each move it finds. The line says the records match the list the old server wrote, and whether the old server's witness holds that list's fingerprint. The check reads the old server's fingerprints from the same witness bucket, also when `--node` leaves that server out or it no longer exists. Records that do not match their list are a FAIL. A list whose fingerprint is not in the witness is a warning: the records are not proven to be the old server's. `audit search` shows a carried record once, though both servers' exports hold it.
 
 ### Debugging
 

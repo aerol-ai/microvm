@@ -1232,27 +1232,43 @@ the skip.
 ---
 
 
-## A moved confidential sandbox's attestation records stay on its old worker (confidential, audit)
+## A sandbox that never moves loses its audit records with its node (audit)
 
-- **What:** each worker keeps its own audit records, and a move carries
-  none. So a confidential sandbox's `guest_attestation` and release
-  records from before a move stay on the old worker. Once that worker is
-  deleted from the cluster, the sandbox's audit read lists it under
-  `coverage.removed` with a hint (#1677), and its records can be read only
-  from the audit export (`aerolvm audit search --export`). With no
-  off-node export they are gone with the worker; the chart's install notes
-  warn about that (#1677).
-- **Why:** a customer who must prove what ran with their secrets needs
-  every attestation record. Today that proof depends on the operator
-  having set up an off-node export.
-- **Fix ideas:** copy a moved sandbox's records to the target as part of
-  the move, signed and in their original order; or keep attestation
-  records in a central store as well.
-- **Where to start:** `ListSecretAudit` in
-  `internal/service/secret_audit_query.go`; the disk move in
-  `internal/service/snapshot_move.go`; `aerolvm.auditExportNotes` in
-  `charts/aerolvm/templates/_helpers.tpl`.
-- **Effort:** human M / CC M. **Priority:** P2.
+- **What:** a move now carries a sandbox's evidence records (attestation,
+  token release, secret opens; `IsCarriedKind` in
+  `pkg/auditlog/handoff.go`) to its next worker. A sandbox that does not
+  move keeps them only on its node. That covers a sandbox a decommission
+  stops and orphans at its deadline (a confidential one without KMS, or
+  any that cannot move), and a sandbox deleted before its node goes, whose
+  post-delete history the read still serves until retention. When the
+  cluster deletes that node and no audit export shipped its records, they
+  are gone.
+- **Why:** the same proof gap the move closed: a tenant who must show what
+  ran with its secrets depends on the operator having an off-node export.
+- **Fix ideas:** at a decommission, hand those sandboxes' records to a
+  keeper node with the same `audit_handoff` / `audit_import` frame a move
+  uses (`handOffAudit`, `importMoveAudit` in
+  `internal/service/audit_move_carry.go`), and add the keeper to the
+  sandbox's `AuditNodeIDs` or post-delete `AuditACL`.
+- **Effort:** human M / CC M. **Priority:** P3.
+
+---
+
+## Recreate moves and dead-owner failover carry no audit records (audit)
+
+- **What:** only a snapshot move (`ExportMove` / `ImportMove` in
+  `internal/service/snapshot_move.go`) carries a sandbox's evidence
+  records. A recreate move (`failover.policy=recreate`) has no bundle, so
+  the source's records stay behind. A failover after a dead owner has no
+  live source to hand anything off. Both leave the old node in the read's
+  `coverage.removed` once it is deleted.
+- **Why:** confidential sandboxes never take either path (a recreate would
+  give them an empty disk), so this only touches sandboxes that are not
+  confidential and turned `SB_MOVE_CARRIES_AUDIT_RECORDS` on.
+- **Fix ideas:** for a recreate move, have the target pull a records-only
+  bundle from the source before the swap (the source is still alive then);
+  for a dead owner there is nothing to pull, and only an audit export helps.
+- **Effort:** human S / CC S. **Priority:** P3.
 
 ---
 
