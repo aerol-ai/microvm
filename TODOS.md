@@ -1385,19 +1385,43 @@ the skip.
 
 ---
 
+## The agent acks a post_resume whose reseed or clock set failed (Firecracker) — fix before `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` defaults on
+
+- **What:** toolboxd answers `post_resume` with an ok ack even when its
+  RNG reseed or its clock set failed inside the guest: it only logs them
+  (`cmd/toolboxd/vsock.go`, `OnPostResume`). It bumps the clone
+  generation either way.
+- **Why:** a command create from a snapshot (the warm claim or a snapshot
+  load, with `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` on) now fails when
+  `post_resume` is not delivered or its ack is missing, late or an error
+  (`sendPostResume`), so the sandbox's program never starts on the
+  template's clock and RNG state. A reseed that failed inside the guest
+  still acks ok, so that program can start on a clone the reseed did not
+  reach. The setting is off by default; this must be fixed before it
+  defaults on.
+- **Fix ideas:** have `OnPostResume` return the reseed's error (and the
+  clock's, when a wallclock was sent) after it bumps the clone
+  generation, so the ack carries it; the host already fails a command
+  create on an error ack. Check first that a create without a command
+  still treats it as best effort (`sendVsockOp` ignores the ack), and that
+  an agent from before the change, which acks ok, is no worse.
+- **Where to start:** `OnPostResume` in `cmd/toolboxd/vsock.go`;
+  `sendPostResume` in `internal/runtime/firecracker/guest_command.go`.
+
 ## More Firecracker teardowns can free a TAP slot too early, or never (Firecracker)
 
-- **What:** a failed cold create and `Driver.Destroy` now keep a VM's TAP
-  slot and its rules until the VM is gone (`vm_hold.go`), and a cold
-  create cut short by its caller frees its slot. Two cases are left:
-  1. **Two more teardowns free a slot after a failed Shutdown.** The
-     rollback of a failed warm claim (`tryAcquireWarm`) ignores its
-     `Shutdown` error and frees the slot. The end of a template snapshot
-     build (`SnapshotTemplate`, the "Step 12" teardown) runs both
-     `Shutdown` and `pool.Release` on the caller's context: a cancelled
-     build skips the SIGKILL and then fails to free the slot. Either
-     `Shutdown` can also fail in privilege mode split (the root helper
-     does not answer).
+- **What:** a failed cold create, a failed warm claim and `Driver.Destroy`
+  now keep a VM's TAP slot and its rules until the VM is gone
+  (`vm_hold.go`; the warm claim's rollback since the
+  `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` PR, where a failed claim may
+  already run the sandbox's program), and a cold create cut short by its
+  caller frees its slot. Two cases are left:
+  1. **One more teardown frees a slot after a failed Shutdown.** The end
+     of a template snapshot build (`SnapshotTemplate`, the "Step 12"
+     teardown) runs both `Shutdown` and `pool.Release` on the caller's
+     context: a cancelled build skips the SIGKILL and then fails to free
+     the slot. Its `Shutdown` can also fail in privilege mode split (the
+     root helper does not answer).
   2. **No boot sweep frees a sandbox's slot.** The held set lives in
      memory. After a sandboxd restart a held VM's slot stays under its
      sandbox's ID, and only a Destroy of that ID frees it; a failed
@@ -1405,20 +1429,24 @@ the skip.
      orphan sweep have no row to bring one. Worse, when
      `AdoptRunningVMs` cannot kill such a VM ("leftover VM not killed"),
      a later create under the same ID gets the same slot back, because
-     `Allocate` is idempotent per ID: two VMs on one address. In privilege
-     mode split, a VM's jail or empty group the root helper could not
-     remove after a confirmed kill is also left (the helper logs "host
-     stopped, but its jail was not removed" and still lists it in
-     `ListHosts`), and nothing sweeps it. And when `AdoptRunningVMs`
-     adopts a stuck VM again (its row says it should run), the empty held
-     set lets that sandbox's own policy retry, or a quota's end, lift its
-     hold block on its own address (same tenant; older than #1718).
-- **Why:** follow-ups left out of the held-VM fix on purpose: its brief kept
-  the warm path unchanged, and 2 needs a new boot step. Found by reading
-  the code, not seen live.
-- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` in both paths (the
-  warm one needs its own boot-latency check), and free the template build's
-  slot on `context.WithoutCancel(ctx)`. 2: at boot, after
+     `Allocate` is idempotent per ID: two VMs on one address. A failed
+     warm claim's held VM also keeps its warm-pool row 'allocated'
+     (the retrier releases that row, `ReleaseSlot`, only once a kill
+     works): after a restart nothing releases it, and the pool counts it
+     toward its depth for good. In privilege mode split, a VM's jail or
+     empty group the root helper could not remove after a confirmed kill
+     is also left (the helper logs "host stopped, but its jail was not
+     removed" and still lists it in `ListHosts`), and nothing sweeps it.
+     And when `AdoptRunningVMs` adopts a stuck VM again (its row says it
+     should run), the empty held set lets that sandbox's own policy retry,
+     or a quota's end, lift its hold block on its own address (same
+     tenant; older than #1718).
+- **Why:** follow-ups left out of the held-VM fix on purpose: 1 was found
+  with the warm path, which a later PR fixed, and 2 needs a new boot step.
+  Found by reading the code, not seen live.
+- **Fix ideas:** 1: use `stopVM` and `holdSandboxVM` there too, as the cold
+  unwind and the warm claim do, and free the template build's slot on
+  `context.WithoutCancel(ctx)`. 2: at boot, after
   `AdoptRunningVMs`, free TAP slots whose owner has no sandbox row and no
   adopted VM; keep (and hold, blocked) any slot whose VM it could not kill,
   so no create under that ID gets it. Before it frees a slot, the sweep
@@ -1429,7 +1457,7 @@ the skip.
   `clearParkedAddress`). In split mode, also stop the helper hosts
   `ListHosts` reports that no VM record or sandbox owns, which removes
   their leftover jails and groups.
-- **Where to start:** `tryAcquireWarm` in
+- **Where to start:** `tryAcquireWarm` (the pattern to copy) in
   `internal/runtime/firecracker/warmacquire.go`; `SnapshotTemplate` in
   `internal/runtime/firecracker/snapshot.go`; `AdoptRunningVMs` in
   `internal/runtime/firecracker/vmm_adopt.go`; `holdSandboxVM` in
