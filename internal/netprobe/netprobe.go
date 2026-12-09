@@ -11,8 +11,20 @@
 // proxy, and it asks the guest's Nitro Security Module for a document whose
 // nonce is Binding(verify's nonce, the results). The answer comes back
 // through the host, but the host cannot change a byte of it without
-// breaking that nonce, and it cannot make the document: AWS's hardware
-// signs it.
+// breaking that nonce: AWS's hardware signs the document.
+//
+// The host CAN get the same guest to make a document on a nonce of its own
+// choosing, so the binding alone proves nothing. The guest's agent attests
+// any nonce the host sends (cmd/toolboxd POST /admin/identity/attest, which
+// the host may call with the toolbox token), and before the hand-off the
+// guest's init does too (cmd/aerolvm-guest-init ATTEST). A host could
+// compute Binding(nonce, made-up results) and have it signed. What tells
+// the probe's document apart is CheckDocumentFields and PCR20. The agent's
+// documents always carry the public key it made for its token. The init's
+// are made before the hand-off, so they never show PCR20's hand-off value,
+// and it answers the host no more once it has started the agent. After the
+// hand-off, the only code that can ask the NSM for a document with no
+// public key is the sandbox's own program, which PCR16 names: the probe.
 //
 // Both sides import the standard library only from here, so the program
 // stays small and the CLI takes nothing new.
@@ -249,6 +261,27 @@ func Binding(nonce, results []byte) []byte {
 	h.Write(nonce)
 	h.Write(results)
 	return h.Sum(nil)
+}
+
+// The ways a document's own fields show it is not the probe's.
+var (
+	ErrDocumentPublicKey = errors.New("the document carries a public key: the probe asks for none, and the guest's agent puts one in every document it makes on a nonce the host sends")
+	ErrDocumentUserData  = errors.New("the document carries user data: the probe asks for none")
+)
+
+// CheckDocumentFields is the rule for a probe's document: its request's
+// optional fields, public_key and user_data, are both empty (the program
+// asks the NSM with neither; cmd/aerolvm-netprobe attestNSM). verify takes
+// a document only if this passes, after the document checks out (see the
+// package comment for why). Both sides use this one rule.
+func CheckDocumentFields(publicKey, userData []byte) error {
+	if len(publicKey) != 0 {
+		return ErrDocumentPublicKey
+	}
+	if len(userData) != 0 {
+		return ErrDocumentUserData
+	}
+	return nil
 }
 
 // KeyDigest is the SHA-256 of a run's key, in lower-case hex: what the

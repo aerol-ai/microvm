@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/netprobe"
+	"github.com/aerol-ai/microvm/pkg/nitroattest/nitroattesttest"
+	"github.com/aerol-ai/microvm/pkg/nsm"
 )
 
 // fakeConn is a connected socket whose read answers what the test says.
@@ -404,6 +407,62 @@ func TestAttestNSMWithNoNSM(t *testing.T) {
 	}
 	if _, err := attestNSM(make([]byte, 32)); !errors.Is(err, errNoNSM) {
 		t.Fatalf("attestNSM = %v, want errNoNSM", err)
+	}
+}
+
+// The probe asks the NSM with no public key and no user data, so its
+// document passes netprobe.CheckDocumentFields, and verify can tell it
+// from the agent's documents (which always carry a key).
+func TestAttestNSMAsksForNoKeyAndNoUserData(t *testing.T) {
+	saved := nsmAttest
+	t.Cleanup(func() { nsmAttest = saved })
+	nonce := bytes.Repeat([]byte{9}, 32)
+	cases := []struct {
+		name    string
+		answer  []byte
+		err     error
+		want    string
+		wantErr error
+	}{
+		{name: "a document", answer: nitroattesttest.NSMAnswer([]byte("the-doc")), want: "the-doc"},
+		{name: "no NSM", err: nsm.ErrUnavailable, wantErr: errNoNSM},
+		{name: "the NSM fails", err: errors.New("ioctl: bad"), wantErr: errors.New("ioctl: bad")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotNonce, gotKey []byte
+			called := false
+			nsmAttest = func(n, pub []byte) ([]byte, error) {
+				called, gotNonce, gotKey = true, n, pub
+				return tc.answer, tc.err
+			}
+			doc, err := attestNSM(nonce)
+			if !called || !bytes.Equal(gotNonce, nonce) {
+				t.Fatalf("NSM asked %v with nonce %x, want %x", called, gotNonce, nonce)
+			}
+			if err := netprobe.CheckDocumentFields(gotKey, nil); err != nil {
+				t.Errorf("the probe asks with a public key: %v", err)
+			}
+			// What pkg/nsm sends for it: both optional fields null.
+			req := nsm.AttestationRequest(gotNonce, gotKey)
+			if !bytes.HasSuffix(req, append(append([]byte{0x6A}, "public_key"...), 0xF6)) || !bytes.Contains(req, append(append([]byte{0x69}, "user_data"...), 0xF6)) {
+				t.Errorf("the NSM request has a public key or user data: %x", req)
+			}
+			switch {
+			case tc.wantErr == nil:
+				if err != nil || string(doc) != tc.want {
+					t.Errorf("attestNSM = %q, %v; want %q", doc, err, tc.want)
+				}
+			case errors.Is(tc.wantErr, errNoNSM):
+				if !errors.Is(err, errNoNSM) {
+					t.Errorf("attestNSM err = %v, want errNoNSM", err)
+				}
+			default:
+				if err == nil || err.Error() != tc.wantErr.Error() {
+					t.Errorf("attestNSM err = %v, want %v", err, tc.wantErr)
+				}
+			}
+		})
 	}
 }
 

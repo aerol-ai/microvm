@@ -155,3 +155,28 @@ func TestTargetString(t *testing.T) {
 		t.Fatalf("String = %q", got)
 	}
 }
+
+// A probe's document has neither optional field. The agent's documents
+// always carry a public key, so this is what keeps a document the host had
+// the agent make (on Binding of results it made up) from passing as the
+// probe's.
+func TestCheckDocumentFields(t *testing.T) {
+	cases := []struct {
+		name          string
+		pub, userData []byte
+		want          error
+	}{
+		{name: "the probe's: neither", want: nil},
+		{name: "empty, not nil", pub: []byte{}, userData: []byte{}, want: nil},
+		{name: "the agent's: a public key", pub: []byte("spki"), want: ErrDocumentPublicKey},
+		{name: "user data", userData: []byte("x"), want: ErrDocumentUserData},
+		{name: "both: the key is named", pub: []byte("spki"), userData: []byte("x"), want: ErrDocumentPublicKey},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CheckDocumentFields(tc.pub, tc.userData); !errors.Is(got, tc.want) || (tc.want == nil) != (got == nil) {
+				t.Errorf("CheckDocumentFields = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

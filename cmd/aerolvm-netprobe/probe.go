@@ -47,12 +47,19 @@ func realProber() *prober {
 	}
 }
 
+// nsmAttest is the NSM's attestation call (pkg/nsm, which sends no user
+// data); a seam for tests.
+var nsmAttest = nsm.Attest
+
 // attestNSM asks the guest's NSM for a document on nonce, with no public
-// key: the document vouches for the results, it seals nothing. It runs as
+// key: the document vouches for the results, it seals nothing. That is
+// also what tells it from the agent's documents, which always carry a key
+// (netprobe.CheckDocumentFields, the rule verify holds it to). It runs as
 // the image's user, root (the device is root's), after the hand-off, so the
 // document shows PCR20 locked, as any document sandbox code makes does.
 func attestNSM(nonce []byte) ([]byte, error) {
-	answer, err := nsm.Attest(nonce, nil)
+	var publicKey []byte // none: netprobe.CheckDocumentFields
+	answer, err := nsmAttest(nonce, publicKey)
 	if errors.Is(err, nsm.ErrUnavailable) {
 		return nil, errNoNSM
 	}
