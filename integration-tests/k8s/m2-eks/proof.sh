@@ -1075,53 +1075,89 @@ canary_put() {
   echo ""
 }
 # audit_read <id>: the sandbox's whole audit log as one JSON object,
-# {"events": [...], "coverage": {...}, "capped": true|false}: every page of
-# GET .../audit (limit=1000, the most a page holds, then next_cursor), at
-# most 20. A page holds 100 by default, oldest first, so a later node's
-# records (a moved sandbox's) may not be on the first. The coverage is the
-# first page's. capped is true when the 20th page still named a next page:
-# records were left unread, so a check that did not find what it needs
-# cannot say they are not there (audit_capped).
+# {"events": [...], "coverage": {...}, "complete": true|false, "why": "..."}:
+# every page of GET .../audit (limit=1000, the most a page holds), following
+# next_cursor until a page names none, as the SDKs page it. A busy
+# sandbox's log runs past any small fixed count (an earlier cap of 20 pages
+# left every record after the 20,000th unread, and the check graded on
+# that); AUDIT_MAX_PAGES (10,000 pages, ten million records) is only a
+# backstop against a server that names a new cursor on every page, so a
+# live run cannot hang there with its cluster up. A page
+# holds 100 by default, oldest first, so a later node's records (a moved
+# sandbox's) may be on any page. The coverage is the first page's.
+#
+# complete is false, with why, when a page did not come back whole: an
+# answer other than 200, a body with no list of records, a next cursor
+# already read (a server that would loop), or AUDIT_MAX_PAGES pages read
+# with the log not yet ended. The read stops there, so the
+# records after it were not read, and a check can neither say a record is
+# missing nor grade on a part of the log (audit_incomplete). Before, a
+# failed page ended the read as if it were the last, and a check could
+# FAIL on records it never read.
+AUDIT_MAX_PAGES=10000
 audit_read() {
-  local cur="" body n=0 pages capped=false
+  local cur="" out code body err n=0 pages why=""
+  local -A seen=()
   pages="$(mktemp "$sd/.audit.XXXXXX")"
-  while (( n < 20 )); do
-    body="$(body_of "$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")")"
-    [[ -n "$body" ]] || body='{}'
-    printf '%s\n' "$body" >> "$pages"
-    cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null || true)"
+  while :; do
+    out="$(api GET "/v1/sandboxes/$1/audit?limit=1000${cur:+&cursor=$cur}")"
+    code="$(code_of "$out")"
+    body="$(body_of "$out")"
     n=$((n + 1))
+    if [[ "$code" != 200 ]]; then
+      err="$(jq -r '.error // empty | tostring | gsub("\\s+"; " ")' <<<"$body" 2>/dev/null | masked | cut -c1-200 || true)"
+      why="page $n answered $code${err:+: $err}"
+      break
+    fi
+    if ! jq -e 'type == "object" and ((.events // []) | type == "array")' >/dev/null 2>&1 <<<"$body"; then
+      why="page $n answered 200 with no list of records"
+      break
+    fi
+    printf '%s\n' "$body" >> "$pages"
+    cur="$(jq -r '.next_cursor // "" | @uri' <<<"$body" 2>/dev/null)" || { why="page $n named a next cursor that could not be read"; break; }
     [[ -n "$cur" ]] || break
+    if [[ -n "${seen[$cur]:-}" ]]; then
+      why="page $n named a next cursor already read"
+      break
+    fi
+    seen[$cur]=1
+    if (( n >= AUDIT_MAX_PAGES )); then
+      why="read $n pages and the log had not ended"
+      break
+    fi
   done
-  [[ -z "$cur" ]] || capped=true
-  jq -sc --argjson capped "$capped" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), capped: $capped}' "$pages" 2>/dev/null || echo '{}'
+  jq -sc --arg why "$why" '{events: [.[].events[]?], coverage: (.[0].coverage // {}), complete: ($why == ""), why: $why}' "$pages" 2>/dev/null ||
+    jq -nc --arg why "${why:-the pages could not be read back}" '{events: [], coverage: {}, complete: false, why: $why}'
   rm -f "$pages"
 }
-# audit_capped <item>: reads audit_read's object; prints true, and says a
-# NOTE, when the read stopped at its cap with records left; else false.
-audit_capped() {
-  if [[ "$(jq -r '.capped // false' 2>/dev/null || true)" == true ]]; then
-    say "NOTE: $1: the audit read stopped at 20 pages of 1000 records; later records were not read"
-    echo true
-  else
-    echo false
-  fi
+# audit_incomplete <item>: reads audit_read's object; prints why the read
+# was cut short, and says it in a NOTE, or prints nothing when it read
+# every page.
+audit_incomplete() {
+  local o why
+  o="$(cat)"
+  [[ "$(jq -r '.complete // false' <<<"$o" 2>/dev/null || true)" == true ]] && return 0
+  why="$(jq -r '.why // ""' <<<"$o" 2>/dev/null || true)"
+  why="${why:-the read gave no answer}"
+  say "NOTE: $1: the audit read was cut short ($why); the records after it were not read"
+  echo "$why"
 }
 # audited <item> <id> <n>: the sandbox's audit log (GET .../audit) has at
 # least n verified guest_attestation records and at least n tokens released
 # after an attestation (identity.token_issued, release=attested). More is
 # normal: the guest's token is refreshed, each time after an attestation.
-# Fewer, when the read stopped at its cap, is NOT-PROVEN: the rest may be
-# in the records left unread.
+# A read cut short is NOT-PROVEN, whatever it found: the grade is on the
+# whole log or on none of it.
 audited() {
-  local body att rel capped what
+  local body att rel short what
   body="$(audit_read "$2")"
-  capped="$(audit_capped "$1" <<<"$body")"
+  short="$(audit_incomplete "$1" <<<"$body")"
   att="$(jq '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success")] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq '[.events[]? | select(.kind == "identity.token_issued" and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
   what="$2: $att verified attestations, $rel tokens released after one (want at least $3 of each)"
-  if [[ "$dry" == 1 ]] || [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then result PASS "$1" "$what"
-  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  if [[ "$dry" == 1 ]]; then result PASS "$1" "$what"
+  elif [[ -n "$short" ]]; then result NOT-PROVEN "$1" "$what; the audit read was cut short ($short), and the records after it were not read"
+  elif [[ "${att:-0}" -ge "$3" && "${rel:-0}" -ge "$3" ]]; then result PASS "$1" "$what"
   else result FAIL "$1" "$what"; fi
 }
 # audited_on <item> <id> <node>: after a move, the sandbox's audit log has
@@ -1131,21 +1167,22 @@ audited() {
 # (internal/service/secret_audit_query.go), and a move carries none: once
 # the drained worker is gone its records are coverage.missing, so the
 # earlier ones cannot be counted. The read's coverage goes to evidence.
-# None found, when the read stopped at its cap, is NOT-PROVEN. No target
-# (the placement named no owner after the move) is a FAIL, cap or not: no
+# A read cut short is NOT-PROVEN, whatever it found. No target (the
+# placement named no owner after the move) is a FAIL, cut short or not: no
 # record can be the new worker's when there is none, so the unread pages
 # cannot hold what the check needs.
 audited_on() {
-  local body att rel cov capped what
+  local body att rel cov short what
   body="$(audit_read "$2")"
-  capped="$(audit_capped "$1" <<<"$body")"
+  short="$(audit_incomplete "$1" <<<"$body")"
   cov="$(jq -c '.coverage // {}' <<<"$body" 2>/dev/null || echo '{}')"
   echo "$cov" | ev "$sd/evidence/$1-coverage.json"
   att="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "guest_attestation" and .reason == "verified" and .result == "success" and .node_id == $n)] | length' <<<"$body" 2>/dev/null || echo 0)"
   rel="$(jq --arg n "${3:-}" '[.events[]? | select(.kind == "identity.token_issued" and .node_id == $n and ((.reason // "") | split(" ") | index("release=attested")))] | length' <<<"$body" 2>/dev/null || echo 0)"
   what="$att verified attestations, $rel tokens released after one there (want at least 1 of each; the read's coverage $(masked <<<"$cov"))"
-  if [[ "$dry" == 1 ]] || [[ -n "${3:-}" && "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
+  if [[ "$dry" == 1 ]]; then result PASS "$1" "$2 on the target ${3:-}: $what"
   elif [[ -z "${3:-}" ]]; then result FAIL "$1" "$2 has no target worker (the placement named no owner after the move), so no record can be from one; the read's coverage $(masked <<<"$cov")"
-  elif [[ "$capped" == true ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read stopped at 20 pages of 1000 records, and the rest were not read"
+  elif [[ -n "$short" ]]; then result NOT-PROVEN "$1" "$2 on the target $3: $what; the audit read was cut short ($short), and the records after it were not read"
+  elif [[ "${att:-0}" -ge 1 && "${rel:-0}" -ge 1 ]]; then result PASS "$1" "$2 on the target $3: $what"
   else result FAIL "$1" "$2 on the target $3: $what"; fi
 }

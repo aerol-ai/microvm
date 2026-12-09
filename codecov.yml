@@ -1,0 +1,9 @@
+# Codecov settings. One upload reaches Codecov: go-tests' coverage profile,
+# flag go-main (.github/workflows/test.yml), for the daemon's code: ./cmd,
+# ./internal, ./pkg and ./images. go-tests also runs the live suite's harness
+# (integration-tests/suite/harness) for its offline tests, so the harness's
+# lines are in that profile too. They are left out here, so go-main and the
+# patch check grade only the daemon's code. Everything else stays at
+# Codecov's defaults.
+ignore:
+  - "integration-tests/**"

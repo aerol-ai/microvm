@@ -118,12 +118,9 @@ func TestAuthoritativePlacementsByIDsFollowerPath(t *testing.T) {
 	defer cleanupF()
 	waitForLeader(t, leader, 10*time.Second)
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
-	waitForLeader(t, follower, 10*time.Second)
+	recordPlacementAfterVoterJoins(t, follower, leader, "sb-auth-fol", &models.CreateSandboxRequest{Image: "alpine"})
 
 	ctx := context.Background()
-	if err := leader.RecordPlacement(ctx, "sb-auth-fol", &models.CreateSandboxRequest{Image: "alpine"}, PlacementSecrets{}); err != nil {
-		t.Fatalf("RecordPlacement: %v", err)
-	}
 	if follower.Leader() == follower.nodeID {
 		t.Fatal("follower unexpectedly became raft leader")
 	}
