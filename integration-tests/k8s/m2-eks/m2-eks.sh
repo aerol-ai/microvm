@@ -84,7 +84,11 @@
 # themselves, and the preflight does not judge their expiry),
 # M2E_CREDS_SOURCE (unset|imds: imds says the CLI's credentials are this
 # machine's EC2 instance credentials, which renew, when no profile or
-# environment setting gives others).
+# environment setting gives others), M2E_SPA_DIAG (0|1: kvm-n1 also runs
+# the warm phase before pause/resume, and samples each worker's disk,
+# page cache and memory every second, as INFO evidence), M2E_SPA_WAL_WARM
+# (0|1: kvm-n1 reads each worker's store WAL in its agent container just
+# before each warm phase, INFO).
 set -euo pipefail
 [[ "${BASH_VERSINFO[0]}" -ge 4 ]] || { echo "m2-eks.sh: needs bash 4 or newer; this is bash $BASH_VERSION" >&2; exit 2; }
 # ME: this file's folder (the checkout's m2-eks/, or .state/<name>/ for the
@@ -124,7 +128,7 @@ done
 for v in M2E_CEILING M2E_COST_LIMIT; do
   [[ -z "${!v:-}" || "${!v}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad "$v is a number"
 done
-for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW; do
+for v in M2E_KEEP M2E_TEARDOWN_ON_EXIT M2E_CREDS_RENEW M2E_SPA_DIAG M2E_SPA_WAL_WARM; do
   case "${!v:-0}" in 0|1) ;; *) bad "$v must be 0 or 1" ;; esac
 done
 case "${M2E_CREDS_SOURCE:-}" in ""|imds) ;; *) bad "M2E_CREDS_SOURCE must be imds or unset" ;; esac
@@ -1055,11 +1059,140 @@ worker_cgroup() {
   # The script expands in the container, not here.
   # shellcheck disable=SC2016
   { bounded 60 kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$1" -c agent -- sh -c '
-      for d in $(find /sys/fs/cgroup -maxdepth 8 -type d -name aerolvm-vmm 2>/dev/null); do
+      for d in $(find "$r/sys/fs/cgroup" -maxdepth 8 -type d -name aerolvm-vmm 2>/dev/null); do
         n=0; p=0
         for c in "$d"/*/; do [ -f "${c}cgroup.procs" ] || continue; n=$((n+1)); p=$((p+$(wc -l <"${c}cgroup.procs"))); done
         echo "$d: $n groups, $p VM processes, $(grep -E "^nr_(dying_)?descendants" "$d/cgroup.stat" | tr "\n" " ")"
       done' 2>&1 || true; } | head -n 4 | sed "s|^|$1: VMs' cgroup after the bench: |" || true
+}
+# IO_SAMPLER: what io_sampler_start runs in each worker's runtime container
+# (M2E_SPA_DIAG): every second until $1 seconds have passed, one line of the
+# node's Dirty and Writeback (/proc/meminfo), its io pressure
+# (/proc/pressure/io, avg10), the state volume's disk (/proc/diskstats: the
+# device of /var/lib/sandboxd from mountinfo; reads, ms reading, writes, ms
+# writing, in flight), the agent container's memory cgroup (its ID is $2:
+# memory.current, memory.max, memory.stat's file, file_dirty and
+# file_writeback, memory.pressure avg10) and how much of the store's WAL is
+# in the page cache (fincore, if the image has it). A warm KVM create's row
+# insert took 7.1 ms against 0.4 ms cold in m2e-1209b, about 0.5 ms for
+# each WAL frame it wrote, and only after the pause/resume phase: these say
+# whether the WAL's pages were out of memory, the disk busy, or neither.
+# The runtime container, not the agent: the agent's 500m limit is part of
+# what is measured, and the sampler's few processes a second would take
+# from it. Plain sh and awk (Debian's, both images); $3, empty in a run,
+# roots every path it reads (the kit's tests). The loop ends by
+# itself; a closed stream ends it at its next line.
+IO_SAMPLER='secs=$1 id=$2 r=${3:-} wal=${3:-}/var/lib/sandboxd/state.db-wal
+end=$(( $(date +%s) + secs ))
+mi=$(awk '"'"'$5 == "/var/lib/sandboxd" { print $3; exit }'"'"' "$r/proc/self/mountinfo")
+maj=${mi%%:*} min=${mi#*:}
+cg=""
+[ -n "$id" ] && cg=$(find "$r/sys/fs/cgroup" -maxdepth 8 -type d -name "cri-containerd-$id.scope" 2>/dev/null | head -n 1)
+echo "# each second: time, node dirty/writeback kB, node io pressure, state volume disk ($mi), agent cgroup memory, WAL bytes cached"
+while [ "$(date +%s)" -lt "$end" ]; do
+  m=$(awk '"'"'/^Dirty:/ { d = $2 } /^Writeback:/ { w = $2 } END { printf "dirty_kb=%s writeback_kb=%s", d, w }'"'"' "$r/proc/meminfo")
+  p=$(awk '"'"'{ for (i = 2; i <= NF; i++) if ($i ~ /^avg10=/) { sub(/avg10=/, "", $i); printf "io_%s_avg10=%s ", $1, $i } }'"'"' "$r/proc/pressure/io" 2>/dev/null)
+  d=$(awk -v a="$maj" -v b="$min" '"'"'$1 == a && $2 == b { printf "disk=%s reads=%s read_ms=%s writes=%s write_ms=%s inflight=%s", $3, $4, $7, $8, $11, $12 }'"'"' "$r/proc/diskstats")
+  g=""
+  if [ -n "$cg" ]; then
+    g=$(awk '"'"'$1 == "file" || $1 == "file_dirty" || $1 == "file_writeback" { printf "agent_%s=%s ", $1, $2 }'"'"' "$cg/memory.stat")
+    g="agent_mem=$(cat "$cg/memory.current") agent_max=$(cat "$cg/memory.max") ${g}agent_mem_some_avg10=$(awk '"'"'$1 == "some" { sub(/avg10=/, "", $2); print $2 }'"'"' "$cg/memory.pressure" 2>/dev/null)"
+  fi
+  if command -v fincore >/dev/null 2>&1; then
+    f=$(fincore --bytes --noheadings --output RES,SIZE "$wal" 2>/dev/null | awk '"'"'{ printf "wal_res=%s wal_size=%s", $1, $2 }'"'"')
+  else f="wal_res=no-fincore"; fi
+  echo "$(date +%s) $m ${p:-io_psi=none} ${d:-disk=unknown} ${g:-agent_cgroup=unknown} ${f:-wal_res=unknown}" || exit 0
+  sleep 1
+done'
+# io_sampler_start <secs>: IO_SAMPLER in each worker's runtime container,
+# in the background, its lines to $sd/io-<pod>.raw (io_sampler_stop moves
+# them, masked, into the evidence). kubectl itself is the background job, so
+# stopping it is a kill of the kit's own child; the loop's own end bounds
+# it if the kit is gone.
+io_samplers=()
+io_sampler_start() {
+  local p id
+  for p in $(worker_pods); do
+    if [[ "$dry" == 1 ]]; then
+      echo "dry-run: kubectl exec $p -c runtime -- sh: IO_SAMPLER for up to $1 s (dirty/writeback, io pressure, the state volume's disk, the agent cgroup's memory, the WAL's cached bytes) -> evidence/kvm-n1/io-$p.txt" >&2
+      continue
+    fi
+    id="$(kr -n "$workers" get pod "$p" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].containerID}' 2>/dev/null || true)"
+    id="${id#*://}"
+    [[ "$id" =~ ^[0-9a-f]{12,64}$ ]] || id=""
+    kubectl --kubeconfig "$sd/kubeconfig" -n "$workers" exec "$p" -c runtime -- sh -c "$IO_SAMPLER" sh "$1" "$id" > "$sd/io-$p.raw" 2>&1 &
+    io_samplers+=("$!:$p")
+  done
+}
+# io_sampler_stop <dir>: stops each sampler (the kit's own kubectl PIDs)
+# and writes its lines, masked, to <dir>/io-<pod>.txt.
+io_sampler_stop() {
+  local e pid p
+  for e in "${io_samplers[@]}"; do
+    pid="${e%%:*}" p="${e#*:}"
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    ev "$1/io-$p.txt" < "$sd/io-$p.raw"
+    rm -f "$sd/io-$p.raw"
+  done
+  io_samplers=()
+}
+# io_brief <dir>: one INFO line's worth per worker from its io-<pod>.txt:
+# samples, the most Dirty, the most io pressure, the agent cgroup's most
+# memory and the least of the WAL in the page cache.
+io_brief() {
+  local f
+  for f in "$1"/io-*.txt; do
+    [[ -f "$f" ]] || continue
+    awk -v w="${f##*/io-}" '
+      /^#/ { next }
+      { n++
+        for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
+        if (v["dirty_kb"] + 0 > dirty) dirty = v["dirty_kb"] + 0
+        if (v["io_some_avg10"] + 0 > psi) psi = v["io_some_avg10"] + 0
+        if (v["agent_mem"] + 0 > mem) mem = v["agent_mem"] + 0
+        if ("wal_res" in v && v["wal_res"] ~ /^[0-9]+$/ && (minres == "" || v["wal_res"] + 0 < minres + 0)) { minres = v["wal_res"]; size = v["wal_size"] }
+        delete v }
+      END { sub(/\.txt$/, "", w)
+        printf "%s: %d samples, most Dirty %d kB, most io some avg10 %.2f, agent memory up to %d MiB, WAL in cache at least %s of %s bytes; ",
+          w, n, dirty, psi, mem / 1048576, (minres == "" ? "unknown" : minres), (size == "" ? "unknown" : size) }' "$f"
+  done
+}
+# warm_wal_script <file>: writes the script spa-pod.sh --before-warm runs
+# (M2E_SPA_WAL_WARM): each worker's agent container reads the store's WAL,
+# in sandboxd's own cgroup, all workers at once, each call cut at 20 s.
+warm_wal_script() {
+  local p
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# m2-eks.sh M2E_SPA_WAL_WARM: the WAL into the page cache, before a warm phase.'
+    for p in $(worker_pods); do
+      printf '( r=$(kubectl --kubeconfig %q --request-timeout=20s -n %q exec %q -c agent -- sh -c %q 2>&1 | tail -n 1); echo "%s: $r" ) &\n' \
+        "$sd/kubeconfig" "$workers" "$p" 'f=/var/lib/sandboxd/state.db-wal; if [ -f "$f" ]; then cat "$f" > /dev/null && echo "$(wc -c < "$f") bytes read"; else echo "no WAL"; fi' "$p"
+    done
+    echo 'wait'
+  } > "$1"
+}
+# phase_order_brief <spa.txt>: the phase-order control in one line: the
+# warm phase before pause/resume ("SPA EARLY warm ...") and after it, each
+# with its client p50, its row insert p50 (svc_persist_insert) and the
+# insert's parts (store_insert_wait, _exec, _commit; #1716), "?" for a
+# stage the bench did not print.
+phase_order_brief() {
+  awk '
+    function p50(line) { if (match(line, /p50=[0-9.]+/)) return substr(line, RSTART + 4, RLENGTH - 4); return "?" }
+    { tag = ""; rest = $0
+      if (rest ~ /^SPA EARLY warm /) { tag = "e"; sub(/^SPA EARLY warm /, "", rest) }
+      else if (rest ~ /^SPA warm /) { tag = "l"; sub(/^SPA warm /, "", rest) }
+      if (tag == "") next
+      if (rest ~ /^client round trip p50=/) v[tag, "client"] = p50(rest)
+      split(rest, w, " ")
+      if (w[1] == "stage" && (w[2] == "svc_persist_insert" || w[2] ~ /^store_insert_(wait|exec|commit)$/)) v[tag, w[2]] = p50(rest) }
+    function g(t, k) { return ((t, k) in v) ? v[t, k] : "?" }
+    function one(t, label) {
+      return sprintf("%s: client p50 %s ms, insert p50 %s ms (wait %s, exec %s, commit %s)", label, g(t, "client"),
+        g(t, "svc_persist_insert"), g(t, "store_insert_wait"), g(t, "store_insert_exec"), g(t, "store_insert_commit")) }
+    END { printf "warm phase %s; %s\n", one("e", "before pause/resume"), one("l", "after pause/resume") }' "$1"
 }
 step_kvm_n1() {
   gate
@@ -1074,23 +1207,52 @@ step_kvm_n1() {
   # how much the cluster's. Around it, each worker's CPU counters
   # (workers_cpu: the agent's throttling goes on the kvm-n1-spa line) and,
   # after it, its cgroup setup (worker_cgroup), as evidence.
+  #
+  # Opt-in diagnostics for the warm insert wait (INFO only; neither changes
+  # a verdict). M2E_SPA_DIAG=1: the warm phase also runs right after the
+  # template creates, before pause/resume (spa-pod.sh --phase-control 1:
+  # its lines "SPA EARLY", not graded), and each worker's disk, page cache
+  # and memory are sampled every second over the bench (io_sampler_start,
+  # evidence/kvm-n1/io-<pod>.txt). M2E_SPA_WAL_WARM=1: each worker's WAL is
+  # read just before each warm phase (spa-pod.sh --before-warm). The early
+  # warm phase adds about a minute to the step's 30-minute budget.
+  local diag="${M2E_SPA_DIAG:-0}" walwarm="${M2E_SPA_WAL_WARM:-0}" extra=() early
+  [[ "$diag" == 1 ]] && extra+=(--phase-control 1)
+  if [[ "$walwarm" == 1 ]]; then
+    warm_wal_script "$sd/warm-wal.sh"
+    extra+=(--before-warm "$sd/warm-wal.sh")
+  fi
   if [[ "$dry" == 1 ]]; then
     workers_cpu >/dev/null
+    [[ "$diag" == 1 ]] && io_sampler_start 5700
     x env "KUBECTL=kubectl --kubeconfig $sd/kubeconfig" bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
-      --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90
+      --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90 \
+      ${extra[@]+"${extra[@]}"}
     workers_cpu >/dev/null
     for p in $(worker_pods); do worker_cgroup "$p"; done
   else
     cpu0="$(workers_cpu)"
+    # The bench's own deadline is 90 minutes; the samplers stop by
+    # themselves 5 minutes after it.
+    [[ "$diag" == 1 ]] && io_sampler_start 5700
     KUBECTL="kubectl --kubeconfig $sd/kubeconfig" bounded 6000 bash "$K8S/m2/spa-pod.sh" --api "http://aerolvm-gateway.$ns:21212" \
       --token "$ns/$cname-admin/token" --samples 20 --cycles "$ncyc" --idle-cycles "$nidle" --depth 4 --leg eks-kvm --timeout-min 90 \
-      2>&1 | masked > "$out/spa.txt" || rc=$?
+      ${extra[@]+"${extra[@]}"} 2>&1 | masked > "$out/spa.txt" || rc=$?
+    [[ "$diag" == 1 ]] && io_sampler_stop "$out"
     cpu="$(cpu_over_bench "$out" "$cpu0" "$(workers_cpu)")"
     for p in $(worker_pods); do worker_cgroup "$p"; done | ev "$out/cgroup.txt"
     if [[ "$rc" == 0 ]]; then result PASS kvm-n1-spa "$(grep -E '^SPA VERDICT ' "$out/spa.txt" | tr '\n' ';')$cpu"
-    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | head -4 | tr '\n' ';')$cpu"; fi
+    else result FAIL kvm-n1-spa "spa-pod.sh exited $rc: $(grep -E '^SPA VERDICT|FAIL' "$out/spa.txt" | grep -v '^SPA EARLY ' | head -4 | tr '\n' ';')$cpu"; fi
     split="$(awk '/^SPA INFO / { sub(/^SPA INFO /, ""); print; exit }' "$out/spa.txt")"
     result INFO kvm-n1-spa-split "${split:-the bench printed no INFO line}"
+    if [[ "$diag" == 1 ]]; then
+      early="$(phase_order_brief "$out/spa.txt")"
+      result INFO kvm-n1-diag-order "$early"
+      result INFO kvm-n1-diag-io "$(io_brief "$out")"
+    fi
+    if [[ "$walwarm" == 1 ]]; then
+      result INFO kvm-n1-wal-warm "$(grep '^SPA-POD before-warm' "$out/spa.txt" | tr '\n' ';' || true)"
+    fi
   fi
   bench_up firecracker
   : > "$out/bench.log"
