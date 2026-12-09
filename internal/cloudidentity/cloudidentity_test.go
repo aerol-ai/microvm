@@ -446,6 +446,194 @@ func privateJWK(t *testing.T, k *rsa.PrivateKey, kid string) json.RawMessage {
 
 func withRetired(r KeyRecord, at int64) KeyRecord { r.RetiredUnixNano = at; return r }
 func withID(r KeyRecord, id string) KeyRecord     { r.ID = id; return r }
+func withNotBefore(r KeyRecord, at time.Time) KeyRecord {
+	r.NotBeforeUnixNano = at.UnixNano()
+	return r
+}
+
+// firstUnretired is the key a reader from before next keys signs with: the
+// first one not retired.
+func firstUnretired(s KeySet) string {
+	for _, k := range s.Keys {
+		if k.RetiredUnixNano == 0 {
+			return k.ID
+		}
+	}
+	return ""
+}
+
+// The next key is published but never counted as the active key, wherever
+// it sits in the set; a set holds at most one, and one that is also retired,
+// or the only unretired key, is refused. A record written before next keys
+// existed decodes as it always did.
+func TestKeySetNextKeyValidate(t *testing.T) {
+	k := keys(t, 3)
+	now := time.Unix(1_800_000_000, 0)
+	a, n, m := record(t, k[0], now), record(t, k[1], now), record(t, k[2], now)
+	next := withNotBefore(n, now.Add(DefaultNextKeyLead))
+	for _, tc := range []struct {
+		name   string
+		keys   []KeyRecord
+		ok     bool
+		active string
+	}{
+		{"active then next", []KeyRecord{a, next}, true, a.ID},
+		{"next listed first", []KeyRecord{next, a}, true, a.ID},
+		{"next and a retired key", []KeyRecord{withRetired(m, now.UnixNano()), a, next}, true, a.ID},
+		{"only a next key", []KeyRecord{next}, false, ""},
+		{"two next keys", []KeyRecord{a, next, withNotBefore(m, now)}, false, ""},
+		{"next and retired at once", []KeyRecord{a, withRetired(next, 1)}, false, ""},
+		{"negative not-before", []KeyRecord{a, withNotBefore(n, time.Unix(0, -1))}, false, ""},
+	} {
+		set := KeySet{Keys: tc.keys}
+		err := set.Validate()
+		if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, ErrKeySetInvalid)) {
+			t.Errorf("%s: Validate = %v, want ok=%v", tc.name, err, tc.ok)
+			continue
+		}
+		if !tc.ok {
+			continue
+		}
+		if active, _ := set.Active(); active.ID != tc.active {
+			t.Errorf("%s: active = %s, want %s: the next key must never sign", tc.name, active.ID, tc.active)
+		}
+		if pending, ok := set.Pending(); !ok || pending.ID != n.ID || !set.HasPending() {
+			t.Errorf("%s: next = %s %v", tc.name, pending.ID, ok)
+		}
+		if pub := set.Published(now); len(pub) != len(tc.keys) || pub[0].ID != a.ID || pub[1].ID != n.ID {
+			t.Errorf("%s: published = %v, want the active key then the next key", tc.name, ids(pub))
+		}
+	}
+	// An old record (no not_before_unix_nano) is the active key, as before.
+	raw, err := json.Marshal(struct {
+		ID              string          `json:"kid"`
+		SealedPrivate   []byte          `json:"sealed_private"`
+		PublicJWK       json.RawMessage `json:"public_jwk"`
+		CreatedUnixNano int64           `json:"created_unix_nano"`
+	}{a.ID, a.SealedPrivate, a.PublicJWK, a.CreatedUnixNano})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old KeyRecord
+	if err := json.Unmarshal(raw, &old); err != nil || !old.Active() || old.Pending() || !old.PublishedAt(now) {
+		t.Fatalf("old record = %+v %v", old, err)
+	}
+	if out, _ := json.Marshal(a); bytes.Contains(out, []byte("not_before")) {
+		t.Fatalf("an active key writes a field older builds do not know: %s", out)
+	}
+	if (KeySet{Keys: []KeyRecord{a}}).HasPending() {
+		t.Fatal("a set with no next key has one")
+	}
+}
+
+// Promote makes the next key sign only from its not-before time: before
+// it, the set is refused unchanged; at it, the next key becomes active, the
+// active key is retired then, and the key after it is the new next key.
+// The order keeps a reader from before next keys on the right key.
+func TestKeySetPromoteWaitsForTheLead(t *testing.T) {
+	k := keys(t, 4)
+	t0 := time.Unix(1_800_000_000, 0)
+	from := t0.Add(DefaultNextKeyLead)
+	a, n := record(t, k[0], t0), withNotBefore(record(t, k[1], t0), from)
+	set := KeySet{Generation: 3, Keys: []KeyRecord{a, n}}
+	after := withNotBefore(record(t, k[2], from), from.Add(DefaultNextKeyLead))
+
+	_, err := set.Promote(after, from.Add(-time.Nanosecond))
+	if !errors.Is(err, ErrNextKeyNotReady) || !strings.Contains(err.Error(), from.UTC().Format(time.RFC3339)) {
+		t.Fatalf("promote one tick early = %v, want ErrNextKeyNotReady naming %s", err, from)
+	}
+	if active, _ := set.Active(); active.ID != a.ID || set.Keys[1].NotBeforeUnixNano == 0 {
+		t.Fatal("a refused promote changed the set")
+	}
+	out, err := set.Promote(after, from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := out.Active(); active.ID != n.ID || active.NotBeforeUnixNano != 0 {
+		t.Fatalf("active after promote = %s (not before %d)", active.ID, active.NotBeforeUnixNano)
+	}
+	if pending, _ := out.Pending(); pending.ID != after.ID || out.Generation != 3 {
+		t.Fatalf("next after promote = %s, generation %d", pending.ID, out.Generation)
+	}
+	if out.Keys[0].ID != a.ID || out.Keys[0].RetiredUnixNano != from.UnixNano() {
+		t.Fatalf("the old active key = %+v, want retired at the promote", out.Keys[0])
+	}
+	if pub := out.Published(from); len(pub) != 3 || pub[0].ID != n.ID || pub[1].ID != after.ID || pub[2].ID != a.ID {
+		t.Fatalf("published = %v, want active, next, retired", ids(pub))
+	}
+	if firstUnretired(out) != n.ID {
+		t.Fatalf("an old reader would sign with %s", firstUnretired(out))
+	}
+	if set.Keys[0].RetiredUnixNano != 0 || set.Keys[1].NotBeforeUnixNano == 0 {
+		t.Fatal("Promote changed the set it was given")
+	}
+	// Two hours on, the next rotation drops the retired key.
+	later := from.Add(RetiredKeyPublishedFor)
+	last := withNotBefore(record(t, k[3], later), later.Add(DefaultNextKeyLead))
+	again, err := out.Promote(last, later)
+	if err != nil || len(again.Keys) != 3 || again.Keys[0].ID != n.ID {
+		t.Fatalf("second promote = %v %v", ids(again.Keys), err)
+	}
+
+	for name, tc := range map[string]struct {
+		set   KeySet
+		after KeyRecord
+	}{
+		"no next key":         {KeySet{Keys: []KeyRecord{a}}, after},
+		"after is not marked": {set, record(t, k[2], from)},
+		"after is the next":   {set, n},
+	} {
+		if _, err := tc.set.Promote(tc.after, from); !errors.Is(err, ErrKeySetInvalid) {
+			t.Errorf("%s: Promote = %v, want ErrKeySetInvalid", name, err)
+		}
+	}
+}
+
+// WithPending sets the next key, dropping one it replaces (it never
+// signed); Rotate makes a key active at once and keeps the next key last.
+func TestKeySetWithPendingAndRotateKeepTheNextKey(t *testing.T) {
+	k := keys(t, 4)
+	t0 := time.Unix(1_800_000_000, 0)
+	a := record(t, k[0], t0)
+	old := withRetired(record(t, k[3], t0), t0.Add(-RetiredKeyPublishedFor).UnixNano())
+	n := withNotBefore(record(t, k[1], t0), t0.Add(DefaultNextKeyLead))
+	set, err := KeySet{Keys: []KeyRecord{old, a}}.WithPending(n, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(set.Keys) != 2 || set.Keys[0].ID != a.ID || set.Keys[1].ID != n.ID {
+		t.Fatalf("with a next key = %v, want the expired key dropped", ids(set.Keys))
+	}
+	m := withNotBefore(record(t, k[2], t0), t0.Add(DefaultNextKeyLead))
+	replaced, err := set.WithPending(m, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending, _ := replaced.Pending(); pending.ID != m.ID || len(replaced.Keys) != 2 {
+		t.Fatalf("replaced next key = %v", ids(replaced.Keys))
+	}
+	if active, _ := replaced.Active(); active.ID != a.ID {
+		t.Fatal("a new next key changed the active key")
+	}
+	if _, err := set.WithPending(record(t, k[2], t0), t0); !errors.Is(err, ErrKeySetInvalid) {
+		t.Fatalf("an unmarked next key = %v", err)
+	}
+
+	b := record(t, k[2], t0)
+	rotated, err := set.Rotate(b, t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, _ := rotated.Active(); active.ID != b.ID {
+		t.Fatalf("active after an immediate rotation = %s", active.ID)
+	}
+	if pending, _ := rotated.Pending(); pending.ID != n.ID || rotated.Keys[len(rotated.Keys)-1].ID != n.ID {
+		t.Fatalf("the next key after an immediate rotation = %v", ids(rotated.Keys))
+	}
+	if firstUnretired(rotated) != b.ID {
+		t.Fatalf("an old reader would sign with %s", firstUnretired(rotated))
+	}
+}
 
 func ids(keys []KeyRecord) []string {
 	out := make([]string, len(keys))

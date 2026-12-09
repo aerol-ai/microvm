@@ -67,4 +67,9 @@ type IdentityRoleList struct {
 type IdentityKeyRotation struct {
 	ActiveKeyID    string   `json:"active_key_id"`
 	PublishedKeyID []string `json:"published_key_ids"`
+	// NextKeyID is the key the JWKS lists to sign next, when there is one:
+	// the next rotation makes it the active key, but not before
+	// NextKeyFrom, so every copy of the JWKS holds it before it signs.
+	NextKeyID   string     `json:"next_key_id,omitempty"`
+	NextKeyFrom *time.Time `json:"next_key_from,omitempty"`
 }

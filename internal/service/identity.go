@@ -199,6 +199,22 @@ func (s *Service) EnsureIdentityKeysReady(ctx context.Context) error {
 	if _, err := s.loadIdentitySigner(ctx, true); err != nil {
 		return err
 	}
+	if !s.cfg.EnableCluster {
+		// A single node has no leader to keep the next key published
+		// (UpkeepServerIdentityKeys): it adds one here, once per start, and
+		// each rotation adds the one after. A failure is not the latch's:
+		// the key that signs exists, and the next rotation adds the key.
+		added, err := s.ensureIdentityNextKey(ctx)
+		switch {
+		case err != nil && s.logger != nil:
+			s.logger.Warn("identity: could not publish the next signing key; the next rotation does", "error", err)
+		case added:
+			// The write dropped the set read above; the bootstrap leaves one
+			// loaded, as it did before next keys. A failed read only means
+			// the next caller reads it.
+			_, _ = s.loadIdentitySigner(ctx, false)
+		}
+	}
 	s.identity.keysReady.Store(true)
 	return nil
 }
@@ -358,6 +374,115 @@ func (s *Service) newIdentityKeyRecord() (cloudidentity.KeyRecord, error) {
 	return cloudidentity.NewKeyRecord(key, s.identityNow(), s.cipher.EncryptWithAAD)
 }
 
+// The next key (cloudidentity.KeyRecord.NotBeforeUnixNano). Every change of
+// the signing key used to make a key that signed at once, and a cloud that
+// read the JWKS in the last ~330 s (the 30 s re-read here plus max-age=300)
+// or a copy of it the operator hosts refused its tokens. Now the set also
+// holds the next key, in the JWKS from the write that adds it, and a
+// rotation makes it sign only once it has been there for the lead time:
+//
+//	add      a single node's start, or the leader's upkeep in a cluster:
+//	         next key, may sign from now + lead
+//	rotate   next key old enough: it signs, the active key retires, and a
+//	         new next key is added in the same write
+//	         next key too new: nothing changes, ErrNextKeyNotReady (409)
+//	         no next key, or one this node cannot use: one is added, and
+//	         the rotation answers ErrNextKeyNotReady with its time
+//
+// Two changes still make a key that signs at once, because nothing else can
+// sign: the deployment's first key, and a key no server can open (the
+// servers lost their seed). A cluster below the version that knows next
+// keys also rotates at once, as before.
+
+// identityKeyLead is how long the next key is in the JWKS before a rotation
+// may make it sign (SB_IDENTITY_KEY_LEAD; config refuses one too short).
+func (s *Service) identityKeyLead() time.Duration {
+	if s.cfg.IdentityKeyLead > 0 {
+		return s.cfg.IdentityKeyLead
+	}
+	return cloudidentity.DefaultNextKeyLead
+}
+
+// identityPendingKeysAllowed reports whether this node may write a next key
+// into cur: always on a single node; in a cluster once every member runs a
+// build that knows it (cluster.IdentityPendingKeyGate), or once cur holds
+// one, which the FSM took only at that version, and that version never
+// moves back. A node that cannot say (a worker, or no client attached)
+// reads "no" and rotates as before.
+func (s *Service) identityPendingKeysAllowed(cur cloudidentity.KeySet) bool {
+	if !s.cfg.EnableCluster || cur.HasPending() {
+		return true
+	}
+	gate, ok := s.Cluster().(cluster.IdentityPendingKeyGate)
+	return ok && gate.IdentityPendingKeysAllowed()
+}
+
+// newIdentityNextKeyRecord makes a next key: sealed like any new key, and
+// marked to sign no earlier than the lead time from now.
+func (s *Service) newIdentityNextKeyRecord() (cloudidentity.KeyRecord, error) {
+	rec, err := s.newIdentityKeyRecord()
+	if err != nil {
+		return cloudidentity.KeyRecord{}, err
+	}
+	rec.NotBeforeUnixNano = s.identityNow().Add(s.identityKeyLead()).UnixNano()
+	return rec, nil
+}
+
+// identityNextKeyUsable reports whether this node may make rec the signing
+// key: it opens here, and once servers sign, it is one only servers hold. A
+// next key that fails either (sealed with the ring before servers signed,
+// or with a seed the servers lost) is replaced, never made active.
+func (s *Service) identityNextKeyUsable(rec cloudidentity.KeyRecord) bool {
+	if rec.Seal != cloudidentity.SealServer {
+		if sealer, err := s.identityServerSealer(); err != nil || sealer != nil {
+			return false
+		}
+	}
+	_, err := s.openIdentityKey(rec)
+	return err == nil
+}
+
+// ensureIdentityNextKey adds the next key when the set has an active key and
+// no next key this node could make active. It changes nothing while next
+// keys are not allowed, and reports whether it wrote.
+func (s *Service) ensureIdentityNextKey(ctx context.Context) (bool, error) {
+	if !s.mayMakeIdentityKeys() {
+		return false, nil
+	}
+	cur, err := s.identityBackend().ReadIdentityKeys(ctx)
+	if err != nil {
+		return false, fmt.Errorf("%w: read signing keys: %v", ErrIdentityUnavailable, err)
+	}
+	var added cloudidentity.KeyRecord
+	_, err = s.writeIdentityKeys(ctx, func(cur cloudidentity.KeySet) (cloudidentity.KeySet, bool, error) {
+		added = cloudidentity.KeyRecord{}
+		if _, ok := cur.Active(); !ok || !s.identityPendingKeysAllowed(cur) {
+			return cur, false, nil
+		}
+		if pending, ok := cur.Pending(); ok && s.identityNextKeyUsable(pending) {
+			return cur, false, nil
+		}
+		rec, err := s.newIdentityNextKeyRecord()
+		if err != nil {
+			return cur, false, err
+		}
+		next, err := cur.WithPending(rec, s.identityNow())
+		if err != nil {
+			return cur, false, err
+		}
+		added = rec
+		return next, true, nil
+	}, cur)
+	if err != nil {
+		return false, err
+	}
+	if added.ID != "" && s.logger != nil {
+		s.logger.Info("identity: the next signing key is in the JWKS; a rotation can make it sign once it has been there for the lead time",
+			"next_key_id", added.ID, "signs_from", time.Unix(0, added.NotBeforeUnixNano).UTC())
+	}
+	return added.ID != "", nil
+}
+
 func (s *Service) openIdentityKey(rec cloudidentity.KeyRecord) (*rsa.PrivateKey, error) {
 	if s.cipher == nil && rec.Seal != cloudidentity.SealServer {
 		return nil, fmt.Errorf("%w: no server key to open the signing key with", ErrIdentityUnavailable)
@@ -422,21 +547,43 @@ func (s *Service) IdentityJWKS(ctx context.Context) ([]byte, error) {
 	return cloudidentity.JWKS(signer.set.Published(s.identityNow()))
 }
 
-// RotateIdentityKey makes a new active signing key; the old one stays in the
-// JWKS for two hours (section 4). ifActive, when set, makes the call
-// idempotent under retries: it rotates only while that key is still the
-// active one, and otherwise answers with the current state.
+// RotateIdentityKey makes the next key the active signing key and publishes
+// the one after it; the old key stays in the JWKS for two hours (section
+// 4). The next key signs only once it has been in the JWKS for the lead
+// time: before then the call changes nothing and answers
+// cloudidentity.ErrNextKeyNotReady (409) with the time to rotate again. A
+// cluster whose members do not all know next keys yet makes a new key that
+// signs at once, as before. ifActive, when set, makes the call idempotent
+// under retries: it rotates only while that key is still the active one,
+// and otherwise answers with the current state.
 func (s *Service) RotateIdentityKey(ctx context.Context, ifActive string) (*models.IdentityKeyRotation, error) {
+	set, rotated, _, err := s.rotateIdentityKey(ctx, ifActive, false)
+	if err != nil {
+		return nil, err
+	}
+	out := s.identityKeyRotationView(set)
+	if rotated {
+		s.logger.Info("identity: signing key rotated", "active_key_id", out.ActiveKeyID, "published_key_ids", out.PublishedKeyID, "next_key_id", out.NextKeyID)
+	}
+	return out, nil
+}
+
+// rotateIdentityKey is RotateIdentityKey's decision. now makes a new key
+// active at once, for a key no server can open (UpkeepServerIdentityKeys):
+// nothing else can sign then, so waiting out the lead would only stop
+// every token. rotated reports a new active key; published reports a new
+// next key the rotation had to add first, with ErrNextKeyNotReady.
+func (s *Service) rotateIdentityKey(ctx context.Context, ifActive string, now bool) (set cloudidentity.KeySet, rotated, published bool, err error) {
 	if !s.IdentityEnabled() {
-		return nil, ErrIdentityDisabled
+		return set, false, false, ErrIdentityDisabled
 	}
 	if err := s.EnsureIdentityKeysReady(ctx); err != nil {
-		return nil, err
+		return set, false, false, err
 	}
 	backend := s.identityBackend()
 	cur, err := backend.ReadIdentityKeys(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read signing keys: %v", ErrIdentityUnavailable, err)
+		return set, false, false, fmt.Errorf("%w: read signing keys: %v", ErrIdentityUnavailable, err)
 	}
 	// The rotation replaces the key that is active now (or the one the
 	// caller named). A lost CAS re-reads: if that key is no longer active,
@@ -448,30 +595,97 @@ func (s *Service) RotateIdentityKey(ctx context.Context, ifActive string) (*mode
 		active, _ := cur.Active()
 		want = active.ID
 	}
-	set, err := s.writeIdentityKeys(ctx, func(cur cloudidentity.KeySet) (cloudidentity.KeySet, bool, error) {
-		if active, ok := cur.Active(); ok && active.ID != want {
+	var notReady cloudidentity.KeyRecord
+	set, err = s.writeIdentityKeys(ctx, func(cur cloudidentity.KeySet) (cloudidentity.KeySet, bool, error) {
+		notReady, rotated, published = cloudidentity.KeyRecord{}, false, false
+		active, hasActive := cur.Active()
+		if hasActive && active.ID != want {
 			return cur, false, nil
 		}
-		rec, err := s.newIdentityKeyRecord()
+		at := s.identityNow()
+		if now || !hasActive || !s.identityPendingKeysAllowed(cur) {
+			next, err := s.rotateIdentityKeyNow(cur, at)
+			rotated = err == nil
+			return next, rotated, err
+		}
+		pending, ok := cur.Pending()
+		if ok && s.identityNextKeyUsable(pending) {
+			if at.UnixNano() < pending.NotBeforeUnixNano {
+				notReady = pending
+				return cur, false, nil
+			}
+			after, err := s.newIdentityNextKeyRecord()
+			if err != nil {
+				return cur, false, err
+			}
+			next, err := cur.Promote(after, at)
+			if err != nil {
+				return cur, false, fmt.Errorf("%w: %w", ErrIdentityInvalid, err)
+			}
+			rotated = true
+			return next, true, nil
+		}
+		// No next key, or one this node may not make active: publish one,
+		// and the rotation waits its lead out like any other.
+		rec, err := s.newIdentityNextKeyRecord()
 		if err != nil {
 			return cur, false, err
 		}
-		next, err := cur.Rotate(rec, s.identityNow())
+		next, err := cur.WithPending(rec, at)
 		if err != nil {
 			return cur, false, fmt.Errorf("%w: %w", ErrIdentityInvalid, err)
 		}
+		notReady, published = rec, true
 		return next, true, nil
 	}, cur)
 	if err != nil {
-		return nil, err
+		return cloudidentity.KeySet{}, false, false, err
 	}
+	if notReady.ID != "" {
+		from := time.Unix(0, notReady.NotBeforeUnixNano).UTC()
+		return set, false, published, fmt.Errorf("%w: key %s is in the JWKS and may sign from %s (in %s); rotate again then",
+			cloudidentity.ErrNextKeyNotReady, notReady.ID, from.Format(time.RFC3339), from.Sub(s.identityNow()).Round(time.Second))
+	}
+	return set, rotated, false, nil
+}
+
+// rotateIdentityKeyNow makes a new key active at once, keeping a next key
+// this node could make active later and replacing one it could not (when
+// next keys are allowed).
+func (s *Service) rotateIdentityKeyNow(cur cloudidentity.KeySet, at time.Time) (cloudidentity.KeySet, error) {
+	rec, err := s.newIdentityKeyRecord()
+	if err != nil {
+		return cur, err
+	}
+	next, err := cur.Rotate(rec, at)
+	if err != nil {
+		return cur, fmt.Errorf("%w: %w", ErrIdentityInvalid, err)
+	}
+	if pending, ok := next.Pending(); ok && !s.identityNextKeyUsable(pending) {
+		after, err := s.newIdentityNextKeyRecord()
+		if err != nil {
+			return cur, err
+		}
+		if next, err = next.WithPending(after, at); err != nil {
+			return cur, fmt.Errorf("%w: %w", ErrIdentityInvalid, err)
+		}
+	}
+	return next, nil
+}
+
+// identityKeyRotationView is the rotate route's answer for set: key ids and
+// times only.
+func (s *Service) identityKeyRotationView(set cloudidentity.KeySet) *models.IdentityKeyRotation {
 	active, _ := set.Active()
 	out := &models.IdentityKeyRotation{ActiveKeyID: active.ID, PublishedKeyID: []string{}}
 	for _, k := range set.Published(s.identityNow()) {
 		out.PublishedKeyID = append(out.PublishedKeyID, k.ID)
 	}
-	s.logger.Info("identity: signing key rotated", "active_key_id", active.ID, "published_key_ids", out.PublishedKeyID)
-	return out, nil
+	if pending, ok := set.Pending(); ok {
+		from := time.Unix(0, pending.NotBeforeUnixNano).UTC()
+		out.NextKeyID, out.NextKeyFrom = pending.ID, &from
+	}
+	return out
 }
 
 // identityRoleOwner resolves the owner a roles call acts on, from the

@@ -365,14 +365,19 @@ func Classify(err error) Classification {
 			Message: "warm pools are unavailable right now (no cluster leader, a rolling upgrade in progress, or the server tier out of reach); retry shortly"}
 	// Cloud identity per sandbox (plans/sandbox-cloud-identity.md): a tag
 	// not on the allow list, or a caller below its role, is 403 (D1.5);
-	// too many rotations inside the JWKS window is 409; a bad option, or
-	// identity on a deployment that is no issuer, is 400. The denial is the
-	// service's own words, sent whole; the invalid and unavailable ones wrap
-	// errors from the cluster and the store, so they keep the 200-byte cut.
+	// too many rotations inside the JWKS window is 409, and so is a rotation
+	// before the next key has been in the JWKS for the lead time (nothing
+	// changed; the text says when to rotate again); a bad option, or
+	// identity on a deployment that is no issuer, is 400. The denial and the
+	// too-early rotation are the service's own words, sent whole; the
+	// invalid and unavailable ones wrap errors from the cluster and the
+	// store, so they keep the 200-byte cut.
 	case errors.Is(err, service.ErrIdentityRoleDenied):
 		return Classification{Status: http.StatusForbidden, Message: refusalMessage(err.Error())}
 	case errors.Is(err, cloudidentity.ErrTooManyKeys):
 		return Classification{Status: http.StatusConflict, Message: cloudidentity.ErrTooManyKeys.Error()}
+	case errors.Is(err, cloudidentity.ErrNextKeyNotReady):
+		return Classification{Status: http.StatusConflict, Message: refusalMessage(err.Error())}
 	case errors.Is(err, service.ErrIdentityInvalid), errors.Is(err, service.ErrIdentityDisabled):
 		return Classification{Status: http.StatusBadRequest, Message: truncate(err.Error())}
 	case errors.Is(err, service.ErrIdentityRoleNotFound):
