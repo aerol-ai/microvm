@@ -437,10 +437,10 @@ result INFO canary "$([[ -e "$sd/kms/canary" ]] && echo left || echo gone)"`)
 func TestM2EKSAuditReadsEveryPage(t *testing.T) {
 	got, out := m2eProof(t, `api() {
   echo "API $1 $2" >> "$sd/api.log"
-  local a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}' r='{"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"}'
+  local a='"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"' r='"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"'
   case "$2" in
-    *"/audit?limit=1000&cursor=c%2F1%2B%3D") echo 200; echo '{"events":[{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w2"},{"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w2"}]}' ;;
-    *"/audit?limit=1000") echo 200; echo "{\"events\":[$a,$a,$r,$r],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true},\"next_cursor\":\"c/1+=\"}" ;;
+    *"/audit?limit=1000&cursor=c%2F1%2B%3D") echo 200; echo '{"events":[{"event_id":"e5","kind":"guest_attestation","reason":"verified","result":"success","node_id":"w2"},{"event_id":"e6","kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w2"}]}' ;;
+    *"/audit?limit=1000") echo 200; echo "{\"events\":[{\"event_id\":\"e1\",$a},{\"event_id\":\"e2\",$a},{\"event_id\":\"e3\",$r},{\"event_id\":\"e4\",$r}],\"coverage\":{\"answered\":[\"w2\"],\"missing\":[\"w1\"],\"partial\":true},\"next_cursor\":\"c/1+=\"}" ;;
     *) echo 404; echo '{}' ;;
   esac
 }
@@ -456,9 +456,11 @@ result INFO api "$(tr '\n' '|' < "$sd/api.log")"`)
 }
 
 // m2eAuditPages is a stand-in audit API of PAGES pages, one record of each
-// kind from w1 a page; the last page also holds the target's (w2). Page k
-// names "p<k>" as its next cursor (with LOOP, every page after the first
-// names p1 again). Page FAILAT answers FAILCODE with FAILBODY instead.
+// kind from w1 a page, each its own (event_id k-a, k-r; with DUP the same
+// two on every page, as a server that sends a record again would); page
+// W2AT (the last by default) also holds the target's (w2). Page k names
+// "p<k>" as its next cursor (from page LOOP on, p1 again). Page FAILAT
+// answers FAILCODE with FAILBODY instead.
 // Every call goes to api.log; reads <what> counts them and starts again.
 // A read past MAXCALLS calls (10) gets 599, so a read that would never end
 // (a guard missing) fails its case at once instead of hanging it.
@@ -470,12 +472,14 @@ api() {
   c="${2##*cursor=}"
   [[ "$c" == "$2" ]] || k=$(( ${c#p} + 1 ))
   if [[ "$k" == "${FAILAT:-0}" ]]; then echo "$FAILCODE"; echo "$FAILBODY"; return 0; fi
-  a='{"kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
-  r='{"kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"}'
+  local id="$k"
+  [[ -z "${DUP:-}" ]] || id=dup
+  a='{"event_id":"'$id'-a","kind":"guest_attestation","reason":"verified","result":"success","node_id":"w1"}'
+  r='{"event_id":"'$id'-r","kind":"identity.token_issued","reason":"release=attested","result":"success","node_id":"w1"}'
   ev="$a,$r"
-  (( k < PAGES )) || ev+=",${a/w1/w2},${r/w1/w2}"
+  (( k != ${W2AT:-$PAGES} )) || ev+=",${a/w1/w2},${r/w1/w2}"
   next="p$k"
-  [[ -z "${LOOP:-}" || $k -lt 2 ]] || next=p1
+  [[ -z "${LOOP:-}" || $k -lt $LOOP ]] || next=p1
   echo 200
   if (( k == 1 && k < PAGES )); then echo "{\"events\":[$ev],\"coverage\":{\"answered\":[\"w1\",\"w2\"]},\"next_cursor\":\"$next\"}"
   elif (( k < PAGES )); then echo "{\"events\":[$ev],\"next_cursor\":\"$next\"}"
@@ -532,8 +536,22 @@ func TestM2EKSAuditReadCutShortIsNotProven(t *testing.T) {
 			[]string{"(page 2 answered 200 with no list of records)", "INFO reads-x 2"}},
 		{"an error page with no error text", `PAGES=5 FAILAT=2 FAILCODE=502 FAILBODY='<html>bad gateway</html>'`, "audited conf-x sb-e 1",
 			[]string{"cut short (page 2 answered 502), and the records after it were not read"}},
-		{"a cursor that loops", `PAGES=50 LOOP=1`, "audited conf-x sb-e 1",
+		{"a cursor that loops", `PAGES=50 LOOP=2`, "audited conf-x sb-e 1",
 			[]string{"NOT-PROVEN conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 1 of each); the audit read was cut short (page 2 named a next cursor already read)", "INFO reads-x 2"}},
+		// c1, c2, then c1 again: every cursor read is kept, not only the last.
+		{"a cursor that comes back after another", `PAGES=50 LOOP=3`, "audited conf-x sb-e 1",
+			[]string{"NOT-PROVEN conf-x sb-e: 3 verified attestations, 3 tokens released after one (want at least 1 of each); the audit read was cut short (page 3 named a next cursor already read)", "INFO reads-x 3"}},
+		// The target's records on page 1, then a failed page: the move's
+		// check is NOT-PROVEN, never PASS, though it found what it needs.
+		{"a page fails after the target's records", `PAGES=5 W2AT=1 FAILAT=2 FAILCODE=503 FAILBODY='{"error":"busy"}'`, "audited_on conf-move-release sb-e w2",
+			[]string{`NOT-PROVEN conf-move-release sb-e on the target w2: 1 verified attestations, 1 tokens released after one there (want at least 1 of each; the read's coverage {"answered":["w1","w2"]}); the audit read was cut short (page 2 answered 503: busy)`, "INFO reads-x 2"}},
+		// The same records sent again under new cursors count once.
+		{"records sent again count once", `PAGES=3 DUP=1`, "audited conf-x sb-e 3",
+			[]string{"FAIL conf-x sb-e: 2 verified attestations, 2 tokens released after one (want at least 3 of each)", "INFO reads-x 3"}},
+		// A read that runs past its time limit (AUDIT_MAX_SECONDS, 900 in a
+		// run; 0 here) is cut short too.
+		{"a read past its time limit", `PAGES=5 AUDIT_MAX_SECONDS=0`, "audited conf-x sb-e 1",
+			[]string{"the audit read was cut short (read 1 pages in ", "s and the log had not ended)", "INFO reads-x 1"}},
 		// A server that names a new cursor on every page: the backstop ends the
 		// read (AUDIT_MAX_PAGES, 10,000 in a run; 6 here).
 		{"a log that never ends", `PAGES=1000000 AUDIT_MAX_PAGES=6`, "audited conf-x sb-e 1",
