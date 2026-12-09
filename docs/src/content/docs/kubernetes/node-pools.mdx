@@ -170,6 +170,8 @@ cluster:
       maxWorkers: 30
 ```
 
+Give the sandbox machines enough disk. Each sandbox pod asks its machine for its whole disk, its `disk_gb` (10 GiB by default), and so does each parked warm-pool pod. So size each machine's disk (with Karpenter, the NodeClass's ephemeral storage) at about 10 GiB for each sandbox and parked pod it should hold, plus room for the container images and what the kubelet keeps free (Kubernetes' default is a tenth of the disk). If the disk is too small, it fills before the CPU does, and a new create waits for a new machine. For example, a 4-CPU machine holds about 14 sandboxes of 0.25 CPU, but only about 5 on a 60 GiB disk. On 200 GiB the CPU fills first.
+
 [Pod mode](/kubernetes/pod-mode/) covers the RuntimeClasses, capacity and zones.
 
 ## How big each worker is
