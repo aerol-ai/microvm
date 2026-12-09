@@ -46,6 +46,7 @@ feature is still mid-rollout.
 | `SB_FIRECRACKER_SNAPSHOT_ENABLED` | true |
 | `SB_FIRECRACKER_SNAPSHOT_VERIFY_ON_LOAD` | true |
 | `SB_FIRECRACKER_OVERLAY_ENABLED` | true |
+| `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` | false — `true` lets a KVM create with `container_command` take a template's warm-pool VM or snapshot (the command goes over vsock after the claim) instead of booting the template's disks. Such a create runs with the template's CPU and memory, as one without a command does. The Nitro backend ignores it. |
 | `SB_SECRET_FANOUT_MIN_ACK_WAIT` | `2s` — sync wait on HA create for ≥1 peer ACK before return. Cluster mode requires a positive value; remaining peers stay async. |
 | `SB_EGRESS_ATTRIBUTION_ENABLED` | true — host-mediated egress destinations (wasm + isolate) into audit JSONL; dial-path only, never create. Set false to disable. |
 | `SB_EGRESS_FQDN_ENABLED` | true — hostname entries in `network_allow_out` (plans/egress-domain-filtering.md, CEO D25). Inert until a sandbox uses one: no per-sandbox state otherwise. Needs the `aerolvm-egress-gateway` unit for container runtimes; without it (or on a privileged node) hostname creates get 501. `false` refuses them everywhere. |

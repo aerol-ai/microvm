@@ -290,6 +290,7 @@ This section lists the server settings that control Firecracker and the warm poo
 | **Warm pool on or off** | `SB_FIRECRACKER_VMM_POOL_ENABLED` | Off by default. When it is off, every `Create` takes the snapshot-load path. |
 | Warm pool default depth | `SB_FIRECRACKER_VMM_POOL_DEPTH_DEFAULT` | How many slots to keep ready per template. Default `0`. A per-template override is planned but not shipping. |
 | Warm pool refill interval | `SB_FIRECRACKER_VMM_POOL_REFILL_INTERVAL` | How often the refill goroutine tops slots up. Default 5s. |
+| Commands from the warm pool or a snapshot | `SB_FIRECRACKER_COMMAND_FROM_SNAPSHOT` | Off by default: a create with `container_command` boots. On, it takes a warm-pool VM or the template's snapshot, and the command goes to the agent over vsock. Such a sandbox runs with the template's CPU and memory. See [The start command](/firecracker-architecture/#the-start-command). |
 | Warm pool cleanup interval | `SB_FIRECRACKER_VMM_POOL_GC_INTERVAL` | How often the cleanup sweep walks released rows. Default 5m. |
 | Warm pool cleanup TTL | `SB_FIRECRACKER_VMM_POOL_GC_TTL` | How long a released row waits before the sweep drops it. Default 1h. |
 
