@@ -744,7 +744,7 @@ jq() { printf '%s\n' "$*" >> "$sd/jq-args"; command jq "$@"; }
 ecr_auth_file "$sd/a.json"
 unset -f jq
 result INFO auth "$(jq -c . "$sd/a.json")"
-result INFO mode "$(stat -f %Lp "$sd/a.json" 2>/dev/null || stat -c %a "$sd/a.json")"
+result INFO mode "$(stat -c %a "$sd/a.json" 2>/dev/null || stat -f %Lp "$sd/a.json")"
 result INFO pass-in-args "$(cat "$sd/aws-args" "$sd/jq-args" | grep -c THE-ECR-PASS || true) of $(cat "$sd/jq-args" | wc -l | tr -d ' ') jq calls"
 aws() { return 1; }
 if ecr_auth_file "$sd/b.json"; then result INFO no-login made; else result INFO no-login refused; fi`)

@@ -1357,7 +1357,7 @@ cli() {
     printf '%s\n' "$*" > "$sd/wall-args"
     local a prev=""
     for a in "$@"; do
-      if [[ "$prev" == --sealed-probe-registry-auth-file ]]; then cp "$a" "$sd/wall-auth"; { stat -f %Lp "$a" 2>/dev/null || stat -c %a "$a"; } > "$sd/wall-auth-mode"; fi
+      if [[ "$prev" == --sealed-probe-registry-auth-file ]]; then cp "$a" "$sd/wall-auth"; { stat -c %a "$a" 2>/dev/null || stat -f %Lp "$a"; } > "$sd/wall-auth-mode"; fi
       prev="$a"
     done
     case "${WALL:-pass}" in
