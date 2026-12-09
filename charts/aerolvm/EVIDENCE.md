@@ -743,24 +743,26 @@ Gateway rules run when the chart made Gateway API routes
 (`cluster.gateways.gatewayRef`); the probe runs once per runtime.
 
 The probe skips a runtime, and never passes it, in two cases: the create
-policy does not allow it, or its pool runs only sealed confidential
-sandboxes. The host cannot run a command in a sealed sandbox, so no probe
-can run there. verify finds a sealed pool in the workers' settings, by
-sandboxd's own rules (the Nitro backend in confidential mode, with the
-sealed profile named, or by default with the customer's KMS key), and then
-makes no probe sandbox. It skips there only when every worker that offers
-the runtime is sealed. A setting the pod spec does not show (set from a
-Secret or a ConfigMap, through `valueFrom` or `envFrom`) is not guessed:
-verify makes the probe sandbox, and the API's answer decides instead. That
-is the create's error code (`confidential_refused`) with the fixed phrase
-a node gives for a missing AWS role, while every confidential node runs
-the sealed profile (`GET /v1/confidential`), or the sandbox's own profile.
-Any other refusal fails the rule. So does a probe that lands on a sealed
-node while the workers' settings show another pool a probe can run in:
-that pool's walls went untested. When it lands on a sealed node and some
-pools' settings are hidden, the skip names those pools, as one may be a
-plain pool left untested. The other runtimes are still probed. If no
-runtime was probed, the rule fails.
+policy does not allow it, or every worker that offers it runs it only as
+confidential sandboxes, sealed or open. Such a node takes only creates
+with `confidential` set, and the probe is a plain create. verify finds
+such a pool in the workers' settings, by sandboxd's own rule (the Nitro
+backend in confidential mode), and then makes no probe sandbox. It skips
+there only when every worker that offers the runtime is confidential. A
+setting the pod spec does not show (set from a Secret or a ConfigMap,
+through `valueFrom` or `envFrom`) is not guessed: verify makes the probe
+sandbox, and the API's answer decides instead. That is the create's 409
+`placement_unsatisfiable` with the fixed phrase that a confidential node
+takes only creates with confidential set, or, from a server on an older
+build, `confidential_refused` with the fixed phrase a node gives for a
+missing AWS role, while every confidential node runs the sealed profile
+(`GET /v1/confidential`). Any other refusal fails the rule. So does such
+an answer while the workers' settings show a pool in direct mode, or a
+probe that an older server puts on a sealed node while they show one:
+that pool's walls went untested. When some pools' settings are hidden,
+the skip names those pools, as one may be a plain pool left untested.
+The other runtimes are still probed. If no runtime was probed, the rule
+fails.
 
 With `--sealed-probe`, verify also tests a sealed pool from inside one,
 reported under the same rule as `a sealed firecracker-nitro sandbox`. The
