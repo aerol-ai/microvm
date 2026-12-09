@@ -41,7 +41,11 @@ Your steps:
    with the EKS add-on delivery option. AWS gives you ECR repositories.
 2. Copy the release's four images (`aerolvm`, `aerolvm-runtime`,
    `aerolvm-edge`, `aerolvm-operator`) into those repositories, and the chart
-   with `image.registry` set to them.
+   with `image.registry` set to them. The release's fifth image,
+   `aerolvm-netprobe`, is not part of the package: the chart never runs it.
+   It is the probe `aerolvm k8s verify --sealed-probe` starts in a sealed
+   confidential sandbox. Copy it too only if customers will run that check
+   against your registry.
 3. Run `aws-eks-addon/check.sh <your Marketplace ECR registry>`.
 4. Submit the chart, `configuration-schema.json` and the values.
 

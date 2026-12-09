@@ -155,6 +155,13 @@ func (s *Service) pushIdentityTokenSoon(id, why string) {
 	}()
 }
 
+// identityPushInFlight reports whether a push is running for the sandbox
+// now: the first token's, a start's, or the refresher's.
+func (s *Service) identityPushInFlight(id string) bool {
+	_, busy := s.identity.inflight.Load(id)
+	return busy
+}
+
 // programHoldAfterStart is how long a started sandbox's agent may hold its
 // program, and so the ports the program opens, after the start has
 // answered: a confidential guest with a cloud identity starts its program

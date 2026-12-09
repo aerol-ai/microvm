@@ -300,6 +300,23 @@ func TestClassifyLeaderChangeHidesTheInternalAddress(t *testing.T) {
 	}
 }
 
+// A TLS failure to another node is a misconfiguration, not an election: a
+// 500 in fixed words, logged at Error, with no Retry-After, and not the
+// leader-change 503. The error's host and reason stay in the log.
+func TestClassifyClusterTLSIsNotALeaderChange(t *testing.T) {
+	err := fmt.Errorf("%w: leader-forward apply: tls: failed to verify certificate: x509: certificate is valid for node-7.internal, not 10.42.1.198", cluster.ErrClusterTLS)
+	c := Classify(err)
+	if c.Status != http.StatusInternalServerError || c.RetryAfter != 0 || !c.Log || c.LogLevel != slog.LevelError {
+		t.Fatalf("classification = %+v, want a logged 500 with no Retry-After", c)
+	}
+	if strings.Contains(c.Message, "10.42.1.198") || strings.Contains(c.Message, "node-7") || strings.Contains(c.Message, "x509") {
+		t.Fatalf("message leaks the TLS details: %q", c.Message)
+	}
+	if leader := Classify(cluster.ErrNotLeader); leader.Message == c.Message || leader.Status == c.Status {
+		t.Fatalf("a TLS failure reads like a leader change: %+v vs %+v", c, leader)
+	}
+}
+
 // A network policy the node's firewall can't enforce reaches the client as
 // 501 with its stable code and the service's message, which names the
 // refused field and the flag that fixes the node.

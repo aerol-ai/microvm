@@ -119,10 +119,9 @@ func (s *Service) WakeAwareL4PortTarget(ctx context.Context, id string, port int
 }
 
 // wakeL4Target is WakeAwareL4PortTarget, with how much longer than
-// l4WakeUpstreamReadyTimeout the dial may need: the time the sandbox's
-// agent may hold the program that listens (programHoldAfterStart).
+// l4WakeUpstreamReadyTimeout the dial may need (l4WakeHold).
 func (s *Service) wakeL4Target(ctx context.Context, id string, port int) (string, time.Duration, error) {
-	sandbox, err := s.EnsureSandboxAwakeForHTTP(ctx, id)
+	sandbox, wasRunning, err := s.ensureSandboxAwake(ctx, id)
 	if err != nil {
 		return "", 0, err
 	}
@@ -140,7 +139,27 @@ func (s *Service) wakeL4Target(ctx context.Context, id string, port int) (string
 	if exposure == nil || exposure.Protocol == "" || exposure.Protocol == models.ExposedPortProtocolHTTP {
 		return "", 0, fmt.Errorf("sandbox %s does not expose L4 port %d", id, port)
 	}
-	return net.JoinHostPort(sandbox.ContainerIP, strconv.Itoa(port)), s.programHoldAfterStart(sandbox), nil
+	return net.JoinHostPort(sandbox.ContainerIP, strconv.Itoa(port)), s.l4WakeHold(sandbox, wasRunning), nil
+}
+
+// l4WakeHold is how much longer than l4WakeUpstreamReadyTimeout a TCP wake
+// dials sb: the time its agent may hold the program that listens
+// (programHoldAfterStart). It applies when this connection found the
+// sandbox not running, as the HTTP wake waits only then (ingressproxy
+// handlers.go, !started), and also when sb was already running but a
+// token push is still in flight for it: a connection that comes just
+// after another one's wake, or just after an API start or a restart, may
+// meet a program the agent still holds. A connection to a sandbox that has
+// its token gets the usual budget, so a closed port there does not hold
+// the client and an active slot 65 s longer. The push record is in
+// memory: no store read. The refresher sets it too, so a closed port
+// during a refresh push waits longer; that push is short and rare.
+func (s *Service) l4WakeHold(sb *models.Sandbox, wasRunning bool) time.Duration {
+	hold := s.programHoldAfterStart(sb)
+	if hold == 0 || !wasRunning || s.identityPushInFlight(sb.ID) {
+		return hold
+	}
+	return 0
 }
 
 // dialL4Upstream connects to addr with retry on any transient dial
