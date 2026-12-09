@@ -22,4 +22,7 @@
 //     tag that ValidateRoleTag accepted; neither can carry ':' unescaped,
 //     so one owner's subject can never be read as another's (point 6).
 //   - Lifetime is fixed: nbf = issue - 60 s, exp = issue + 1 h (point 7).
+//   - No token names a key the JWKS has not listed for the lead time: a
+//     rotation makes the next key active (KeySet.Promote) only once it has
+//     been published that long, and the next key never signs before then.
 package cloudidentity

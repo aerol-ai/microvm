@@ -468,3 +468,91 @@ func TestClearLogReach(t *testing.T) {
 		t.Fatal("past the log's reach it must say yes")
 	}
 }
+
+// markRunningLikeFirecracker makes sb's runtime answer Inspect as the
+// Firecracker driver does for a VM it runs: started, with no address.
+func markRunningLikeFirecracker(t *testing.T, svc *Service, sb *models.Sandbox) {
+	t.Helper()
+	rt, err := svc.runtimeForSandbox(sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := rt.(interface{ setRunning(ref, id, ip string) })
+	if !ok {
+		t.Fatalf("runtime %T cannot be told a VM runs", rt)
+	}
+	r.setRunning(svc.runtimeRef(sb), sb.ID, "")
+}
+
+// newFCPolicyHarness is the policy harness with a firewalled Firecracker
+// runtime.
+func newFCPolicyHarness(t *testing.T) (*Service, *policyRuntime) {
+	t.Helper()
+	svc, _, rt := newPolicyHarness(t)
+	svc.cfg.EnableFirecracker = true
+	svc.admitter = nil
+	svc.SetFirecrackerRuntime(firewalledFC{rt})
+	return svc, rt
+}
+
+// The supervisor's policy retry (about every 5 s) still fixes a Firecracker
+// sandbox whose policy change failed on a busy firewall. The retry acts
+// only where the runtime has the sandbox running at its address, and the
+// Firecracker driver's Inspect reports no address: "started" with none
+// counts. A VM that is held or gone answers an error or nil, and is still
+// skipped (TestPolicyChangeOnAStuckVMNeverReachesTheNextSandbox).
+func TestHeldPolicyIsRetriedForAFirecrackerSandbox(t *testing.T) {
+	ctx := context.Background()
+	svc, rt := newFCPolicyHarness(t)
+	sb := seedPolicySandbox(t, svc, models.Sandbox{Runtime: models.RuntimeFirecracker, NetworkAllowOut: []string{"1.1.1.0/24"}})
+	markRunningLikeFirecracker(t, svc, sb)
+	rt.applyErr = errors.New("iptables busy")
+	if _, err := svc.UpdateNetworkPolicy(ctx, sb.ID, models.NetworkPolicyRequest{NetworkAllowOut: []string{"8.8.8.0/24"}}); !errors.Is(err, ErrEgressApplyFailedHeld) {
+		t.Fatalf("err = %v", err)
+	}
+	if rt.lifted(policyIP) {
+		t.Fatal("setup: the swap block must stay while the rules are missing")
+	}
+	rt.applyErr = nil
+	svc.retryUnappliedPolicies(ctx)
+	if st, _ := svc.store.GetEgressState(ctx, sb.ID); st.HoldReason != "" || st.Installed != nil {
+		t.Fatalf("the first retry must apply the stored policy: %+v", st)
+	}
+	if last := rt.applied[len(rt.applied)-1]; !slices.Equal(last, []string{"8.8.8.0/24"}) || !rt.lifted(policyIP) {
+		t.Fatalf("applied %v, lifted %v", rt.applied, rt.lifted(policyIP))
+	}
+}
+
+// The rebuild of an address's holder works for a Firecracker holder too:
+// a sandbox leaving the address finds the holder, whose own change has not
+// finished, and the rebuild completes that change. The holder's runtime
+// reports it started with no address, as the Firecracker driver does.
+func TestRebuildHolderCompletesAFirecrackerHolder(t *testing.T) {
+	ctx := context.Background()
+	svc, rt := newFCPolicyHarness(t)
+	leaving := seedPolicySandbox(t, svc, models.Sandbox{ID: "leaving", Runtime: models.RuntimeFirecracker, NetworkAllowOut: []string{"9.9.9.0/24"}})
+	holder := seedPolicySandbox(t, svc, models.Sandbox{ID: "holder", Runtime: models.RuntimeFirecracker, NetworkAllowOut: []string{"8.8.8.0/24"}})
+	markRunningLikeFirecracker(t, svc, holder)
+	// The holder's change to 1.1.1.0/24 is stored, not yet applied.
+	next := *holder
+	next.NetworkAllowOut = []string{"1.1.1.0/24"}
+	st, _ := svc.store.GetEgressState(ctx, holder.ID)
+	if err := svc.markTransition(ctx, holder, &next, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.WriteNetworkPolicy(ctx, holder.ID, store.NetworkPolicyWrite{AllowOut: next.NetworkAllowOut, Inline: next.NetworkAllowOut}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.teardownSandboxEgress(ctx, leaving, policyIP); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := svc.store.GetEgressState(ctx, holder.ID); st.Installed != nil {
+		t.Fatalf("the holder's rebuild must complete its change: %+v", st.Installed)
+	}
+	rt.pmu.Lock()
+	applied := slices.Clone(rt.applied)
+	rt.pmu.Unlock()
+	if !slices.ContainsFunc(applied, func(v []string) bool { return slices.Equal(v, []string{"1.1.1.0/24"}) }) {
+		t.Fatalf("the holder's stored policy was not applied: %v", applied)
+	}
+}

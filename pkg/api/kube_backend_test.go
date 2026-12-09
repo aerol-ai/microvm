@@ -232,3 +232,48 @@ func TestKubeBackendConfidentialNodeRefusesPlainEnv(t *testing.T) {
 		t.Fatalf("a refused create left %v (%v)", rows, err)
 	}
 }
+
+// TestKubeBackendPlainNitro: the agent-sandbox API cannot set the
+// confidential field, so a kubectl Sandbox on the firecracker-nitro
+// runtime class is a plain Nitro create. A command or args on it gets the
+// API's 400 container_command_unsupported as a Kubernetes BadRequest,
+// with a fix it can follow (the KVM runtime); without one, a node whose
+// Nitro guests are confidential refuses it with 409 placement_unsatisfiable
+// as a Conflict. Neither makes anything.
+func TestKubeBackendPlainNitro(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		confidential bool
+		cmd          []string
+		code         int
+		reason, text string
+	}{
+		{"a command", false, []string{"python", "-m", "http.server"}, http.StatusBadRequest, "BadRequest", `runtime "firecracker" (KVM)`},
+		{"a command on a confidential node", true, []string{"python"}, http.StatusBadRequest, "BadRequest", models.ErrorCodeContainerCommandUnsupported},
+		{"no command on a confidential node", true, nil, http.StatusConflict, "Conflict", models.NitroConfidentialOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			st, err := store.Open(filepath.Join(t.TempDir(), "kube.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			cfg := config.Config{Runtime: models.RuntimeDocker, EnableFirecracker: true}
+			svc := service.New(cfg, logger, st, nil, nil, nil, nil, nil, nil)
+			if tc.confidential {
+				svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
+			}
+			b := NewServer(logger, svc, nil, nil, cfg, "pat-token", nil).KubeBackend()
+			_, err = b.Create(kubeCtx(), "team:a", models.CreateSandboxRequest{Name: "web", Runtime: models.RuntimeFirecrackerNitro,
+				Image: "python@sha256:" + strings.Repeat("a", 64), ContainerCommand: tc.cmd}, "kubeapi/a/web")
+			var se *kubeapi.StatusError
+			if !errors.As(err, &se) || se.Code != tc.code || se.Reason != tc.reason || !strings.Contains(se.Message, tc.text) {
+				t.Fatalf("create = %#v, want %d %s naming %q", err, tc.code, tc.reason, tc.text)
+			}
+			if rows, err := st.List(context.Background()); err != nil || len(rows) != 0 {
+				t.Fatalf("a refused create left %v (%v)", rows, err)
+			}
+		})
+	}
+}

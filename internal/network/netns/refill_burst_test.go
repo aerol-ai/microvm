@@ -191,15 +191,16 @@ const (
 // one every streamGap, with no tick at all. The queue serves it warm only
 // if each create's wake gets a slot rebuilt before the next few creates
 // empty the queue. A refiller that takes 30 ms more per slot (7 of 20
-// built inline), or waits 250 ms before it answers a wake (12 of 20),
-// fails here; TestBurstIsServedFromTheWarmQueue's 2 s wait lets both pass.
+// built inline, with no CPU limit), or waits 250 ms before it answers a
+// wake (12 of 20, with no CPU limit), fails here;
+// TestBurstIsServedFromTheWarmQueue's 2 s wait lets both pass.
 //
 // The stream is paced by completion: one create at a time, each sent one
 // gap after the last one returned, never at a due time on the clock. A
 // frozen test process then only delays the stream; it never fires a
-// backlog of creates at once, which made the clock-paced test flaky. With
-// one create in flight, the refiller's writes never queue behind other
-// creates for the store's one writer either.
+// backlog of creates at once, which made the clock-paced test flaky. And
+// the refiller's writes never queue for the store's one writer behind more
+// than the one create in flight.
 func TestStreamIsServedFromTheWarmQueue(t *testing.T) {
 	ctx := context.Background()
 	p := testPool(t, 64)

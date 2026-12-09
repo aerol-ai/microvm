@@ -763,6 +763,7 @@ func TestK8sSealedProbe(t *testing.T) {
 		made   bool
 	}{
 		{"no sealed pool", []k8sPod{k8sWorkerPod("g-0", "general", "SB_HOST_RUNTIMES", "gvisor")}, o, nil, k8sSkip, "no worker pool runs sealed", false},
+		{"an open pool only", []k8sPod{sealedWorker(t, "o-0", "open", "node-o", "10.0.1.9", "SB_FIRECRACKER_NITRO_PROFILE", "open")}, o, nil, k8sSkip, "no worker pool runs sealed", false},
 		{"a KMS pool and no role", pods, k8sVerifyOptions{sealedProbe: true}, nil, k8sFail, "needs an AWS role: pass --role-tag and --aws-role-arn", false},
 		{"the proxy does not reach the port yet", pods, o, func(k8sSealedSpec) (k8sSealedRun, error) {
 			return k8sSealedRun{SandboxID: "sb-np", DestroyErr: errors.New("api 503")}, k8sNotProven{"this server's toolbox port proxy did not reach the probe's port 8790 (403 port not exposed)"}
@@ -790,6 +791,46 @@ func TestK8sSealedProbe(t *testing.T) {
 	}
 }
 
+// The sealed probe's pools, by sandboxd's own profile rule: a sealed
+// pool, or one whose deciding setting the pod spec hides. An open pool
+// and a pool in direct mode are not its own.
+func TestK8sSealedPoolsFor(t *testing.T) {
+	conf := []string{"SB_HOST_RUNTIMES", "gvisor", "SB_ENABLE_FIRECRACKER", "true", "SB_FIRECRACKER_BACKEND", "nitro", "SB_FIRECRACKER_NITRO_MODE", "confidential"}
+	with := func(base []string, env ...string) []string { return append(slices.Clone(base), env...) }
+	kms := with(conf, "SB_CONFIDENTIAL_KMS_KEY_ARN", sealedKey)
+	server := k8sWorkerPod("srv-0", "", kms...)
+	server.Metadata.Labels[k8sComponent] = "server"
+	for _, tc := range []struct {
+		name string
+		pods []k8sPod
+		want string
+	}{
+		{"KMS, so sealed by default", []k8sPod{k8sWorkerPod("c-0", "conf", kms...)}, "sealed [conf], unknown []"},
+		{"sealed by name, without KMS", []k8sPod{k8sWorkerPod("c-0", "conf", with(conf, "SB_FIRECRACKER_NITRO_PROFILE", " Sealed ")...)}, "sealed [conf], unknown []"},
+		{"KMS with the open profile", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...)}, "sealed [], unknown []"},
+		{"confidential without KMS is open", []k8sPod{k8sWorkerPod("c-0", "conf", conf...)}, "sealed [], unknown []"},
+		{"direct mode", []k8sPod{k8sWorkerPod("n-0", "nitro", with(kms, "SB_FIRECRACKER_NITRO_MODE", "direct")...)}, "sealed [], unknown []"},
+		{"no Nitro", []k8sPod{k8sWorkerPod("g-0", "general", "SB_HOST_RUNTIMES", "docker,gvisor")}, "sealed [], unknown []"},
+		{"a server's settings are not a pool's", []k8sPod{server}, "sealed [], unknown []"},
+		{"single mode", []k8sPod{k8sWorkerPod("w", "", kms...)}, "sealed [(single mode)], unknown []"},
+		{"the switch from a Secret", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_ENABLE_FIRECRACKER", k8sFromSecret)...)}, "sealed [], unknown [conf]"},
+		{"the mode from a Secret", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_MODE", k8sFromSecret)...)}, "sealed [], unknown [conf]"},
+		{"the profile from a Secret", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...)}, "sealed [], unknown [conf]"},
+		{"the KMS key from a Secret", []k8sPod{k8sWorkerPod("c-0", "conf", with(conf, "SB_CONFIDENTIAL_KMS_KEY_ARN", k8sFromSecret)...)}, "sealed [], unknown [conf]"},
+		{"no profile in env, and envFrom", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, k8sEnvFrom, "worker-settings")...)}, "sealed [], unknown [conf]"},
+		{"plain values win over envFrom", []k8sPod{k8sWorkerPod("c-0", "conf", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "sealed", k8sEnvFrom, "worker-settings")...)}, "sealed [conf], unknown []"},
+		{"sealed, open and hidden pools", []k8sPod{k8sWorkerPod("a-0", "a", kms...), k8sWorkerPod("b-0", "b", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", "open")...),
+			k8sWorkerPod("c-0", "c", with(kms, "SB_FIRECRACKER_NITRO_PROFILE", k8sFromSecret)...), k8sWorkerPod("a-1", "a", kms...)}, "sealed [a], unknown [c]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sealed, unknown := k8sSealedPoolsFor(tc.pods)
+			if got := fmt.Sprintf("sealed %v, unknown %v", sealed, unknown); got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // In k8sProbe: the address probe's skip of a sealed pool says what to do,
 // the sealed row joins the checks, and its pass counts as a runtime
 // probed, so a run that probes only firecracker-nitro on a sealed pool
@@ -805,10 +846,21 @@ func TestK8sProbeRunsTheSealedProbe(t *testing.T) {
 	// no other runtime nothing was probed, which fails as before.
 	checks := k8sProbe(context.Background(), f.env(), pods, base)
 	if len(checks) != 2 || checks[0].Name != nitro || checks[0].Result != k8sSkip ||
-		!strings.HasPrefix(checks[0].Detail, "worker pool conf runs only sealed") ||
+		!strings.HasPrefix(checks[0].Detail, "worker pool conf runs only confidential") ||
 		!strings.HasSuffix(checks[0].Detail, "; pass --sealed-probe to test it from inside a sealed sandbox") ||
 		checks[1].Detail != k8sNothingProbed {
 		t.Fatalf("without the flag: %+v", checks)
+	}
+	// An open pool is skipped too, but the sealed probe never lands there,
+	// so its skip says nothing of it, with the flag or without.
+	open := []k8sPod{sealedWorker(t, "o-0", "open", "node-o", "10.0.1.9", "SB_FIRECRACKER_NITRO_PROFILE", "open")}
+	for _, sealed := range []bool{false, true} {
+		o := base
+		o.sealedProbe = sealed
+		checks := k8sProbe(context.Background(), f.env(), open, o)
+		if checks[0].Name != nitro || checks[0].Result != k8sSkip || !strings.HasSuffix(checks[0].Detail, "(read from the workers' settings; no probe sandbox was made)") {
+			t.Fatalf("an open pool, --sealed-probe %v: %+v", sealed, checks)
+		}
 	}
 
 	with := base
@@ -960,6 +1012,10 @@ func TestK8sSealedProbeOtherWays(t *testing.T) {
 		{"no KMS key for the control's region", []k8sPod{plain}, k8sVerifyOptions{sealedProbe: true}, nil,
 			k8sFail, "pass --sealed-probe-control host:port"},
 		{"a pool without KMS", []k8sPod{plain}, k8sVerifyOptions{sealedProbe: true, sealedProbeControl: "198.51.100.7:443"},
+			func(t *testing.T) func(k8sSealedSpec) (k8sSealedRun, error) { return answer(t, true) }, k8sPass, "no server checked the guest's agent"},
+		// An open pool's KMS key is not the sealed pool's: no role asked.
+		{"a pool without KMS beside an open pool with KMS", []k8sPod{plain, sealedWorker(t, "o-0", "open", "node-o", "10.0.1.9", "SB_FIRECRACKER_NITRO_PROFILE", "open")},
+			k8sVerifyOptions{sealedProbe: true, sealedProbeControl: "198.51.100.7:443"},
 			func(t *testing.T) func(k8sSealedSpec) (k8sSealedRun, error) { return answer(t, true) }, k8sPass, "no server checked the guest's agent"},
 		{"a cell too big for one run", append(many, sealedWorker(t, "c-0", "conf", "node-a", "10.0.1.5")),
 			k8sVerifyOptions{sealedProbe: true, sealedProbeRoleTag: "confidential", sealedProbeRoleARN: sealedRole},

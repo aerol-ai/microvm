@@ -89,7 +89,9 @@ func (c *Cluster) CheckIdentityWriter(peerID string, leaf *x509.Certificate, req
 // (internal/service identity.go and identity_push.go): the deployment's
 // first signing key when cur has no active key, and a reseal, which keeps
 // every key, its id, public key and times, and changes only the sealed
-// private part. Anything else, and every role write, is refused.
+// private part. Anything else, and every role write, is refused. The times
+// include the next key's not-before time: a reseal that cleared it would
+// make the next key sign before its lead time, which is a rotation.
 func identityKeyUpkeep(cur cloudidentity.KeySet, req IdentityWriteRequest) error {
 	if req.Keys == nil || req.Role != nil || req.DeleteRole {
 		return fmt.Errorf("%w: this node may not write identity roles", ErrIdentityWriterRefused)
@@ -110,7 +112,8 @@ func identityKeyUpkeep(cur cloudidentity.KeySet, req IdentityWriteRequest) error
 	for i, k := range next {
 		was := cur.Keys[i]
 		if k.ID != was.ID || !bytes.Equal(k.PublicJWK, was.PublicJWK) ||
-			k.CreatedUnixNano != was.CreatedUnixNano || k.RetiredUnixNano != was.RetiredUnixNano {
+			k.CreatedUnixNano != was.CreatedUnixNano || k.RetiredUnixNano != was.RetiredUnixNano ||
+			k.NotBeforeUnixNano != was.NotBeforeUnixNano {
 			return fmt.Errorf("%w: this node may only reseal the signing keys", ErrIdentityWriterRefused)
 		}
 	}
