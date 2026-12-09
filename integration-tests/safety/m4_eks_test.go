@@ -190,6 +190,8 @@ func TestM4KitDryRunPrintsEveryCallAndMakesNone(t *testing.T) {
 		"bash /bench/n1-run.sh pm-burst 10", "bash /bench/n1-run.sh pm-exec 20",
 		// Every N1 phase must keep half its count.
 		"--need pm-cold=30,pm-warm=30,pm-burst=10,pm-exec=20",
+		// n1-stats.py ran for real on the preflight's sample, stages and all.
+		"preflight: n1-stats.py read the sample: pm-cold stages p50 ms (n=2): create=5490.0 svc_validate=0.2",
 		"API POST /v1/cluster/nodes/aerolvm-worker-b/cordon", "API POST /v1/cluster/nodes/aerolvm-worker-b/uncordon",
 		// Before the proof: what N1 left is freed, then room is waited for.
 		"API GET /v1/sandboxes", "-n m4-bench delete pod m4-bench --ignore-not-found --wait=false",
@@ -1537,6 +1539,7 @@ refresh_credentials() { :; }
 teardown_detached() { log "teardown $*"; step_down; }
 bad() { echo "bad: $*" >&2; exit 2; }
 plan() { :; }
+n1_preflight() { :; }
 behave() { log "start $1"; if [[ "${FAIL_STEP:-}" == "$1" ]]; then false; fi; log "end $1"; }
 step_down() { log down-start; [[ -z "${DOWN_FAILS:-}" ]] || down_failed=1; log down-done; }
 # up makes the cluster: on_exit tears down only what this process made.

@@ -36,7 +36,9 @@
 #   verify    aerolvm k8s verify (pod mode's own walls)
 #   n1        N1 from a pod in the cluster (n1/bench.sh pm-*), one worker
 #             open: cold creates, warm-pool creates, a burst, exec round
-#             trips, and the Kubernetes writes per create; n1-stats.py
+#             trips, and the Kubernetes writes per create; n1-stats.py,
+#             with each phase's per-stage p50s (tried on a sample before
+#             anything is made: n1_preflight)
 #   proof     first frees what N1 left (its sandboxes, the bench pod) and
 #             waits for room for a sandbox in every zone (proof_room); then
 #             podmode-cluster.sh on this cluster (AEROL_PODCLUSTER_EKS=1): a
@@ -526,10 +528,36 @@ step_n1() {
   local need="pm-cold=$ncold,pm-warm=$nwarm,pm-burst=${M4_N1_BURST:-10},pm-exec=${M4_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $need" >&2; return 0; }
   if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$need" > "$out/stats.txt" 2>&1; then
-    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:|writes by aerolvm:|writes not counted:' "$out/stats.txt" | tr '\n' ';')"
+    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|^pm-cold stages p50 |writes:|writes by aerolvm:|writes not counted:' "$out/stats.txt" | tr '\n' ';')"
   else
     result FAIL n1 "$(grep -E '^pm-|VERDICT|NO DATA' "$out/stats.txt" | tr '\n' ';')"
   fi
+}
+# n1_preflight: n1-stats.py, the local tool step_n1 runs on what the bench
+# pod measured, run for real on a sample log before anything is made or
+# paid for, in a dry run too. A tool that could not read the bench's lines
+# would lose N1's numbers after the spend. The sample has the shapes of the
+# bench's own lines (n1/bench.sh pm_one), with a cold create's
+# Server-Timing stages, and one create that failed. Run only for a run
+# whose steps include n1: never a guard on down or teardown alone.
+n1_preflight() {
+  local log="$sd/n1-preflight.log" out st
+  st="engine;desc=kubepod, svc_validate;dur=0.2, kubepod_spec;dur=0.1, kubepod_fence;dur=4.0, kubepod_api_create;dur=9.0"
+  st="$st, kubepod_wait_schedule;dur=40.0, kubepod_wait_init;dur=3000.0, kubepod_wait_run;dur=2360.0, kubepod_wait;dur=5400.0"
+  st="$st, kube_schedule;dur=0.0, kube_init_run;dur=1000.0, kube_pod;dur=5000.0, kubepod_handover;dur=12.0, svc_persist;dur=0.8"
+  {
+    echo "N1 pm-cold 1: 5500 ms"
+    echo "N1T pm-cold 1 code=201 id=sb-preflight-1 pool=none t0=1796555553207 t1=1796555558707 create;dur=5490.0, $st, kubepod_driver;dur=5440.0,"
+    echo "N1 pm-cold 2: 5600 ms"
+    echo "N1T pm-cold 2 code=201 id=sb-preflight-2 pool=none t0=1796555560000 t1=1796555565600 create;dur=5590.0, $st, kubepod_driver;dur=5540.0,"
+    echo "N1 pm-cold 3: -1 ms"
+    echo "N1T pm-cold 3 code=500 id=none pool=none t0=1796555570000 t1=1796555570100 "
+  } > "$log"
+  if ! out="$(python3 -I "$HERE/n1-stats.py" "$log" --need pm-cold=2 2>&1)" ||
+    ! grep -q '^pm-cold stages p50 ms (n=2): create=5490.0 .*kubepod_wait=5400.0 .*kube_pod=5000.0 .*kubepod_driver=5440.0$' <<<"$out"; then
+    bad "n1-stats.py cannot read the bench's lines (the preflight's sample is $log): $(tr '\n' ' ' <<<"$out" | cut -c1-400)"
+  fi
+  say "preflight: n1-stats.py read the sample: $(grep '^pm-cold stages p50 ' <<<"$out" | cut -c1-120)..."
 }
 
 # --- room for the proof -------------------------------------------------------------
@@ -851,6 +879,7 @@ done
 if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
   "$K8S/m1/leak-check.sh" --cli-check || bad "the leak check after down needs a newer AWS CLI (above)"
 fi
+[[ " ${steps[*]} " != *" n1 "* ]] || n1_preflight
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0
