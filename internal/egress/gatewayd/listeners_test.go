@@ -98,8 +98,15 @@ func TestBridgeListenersTapPool(t *testing.T) {
 // makes. The race is rare per move (a probe under -race on half a CPU lost
 // it 94 times in 20,000), so it takes many: with a shutdown that does not
 // wait for its servers, 500 rounds failed 18 runs in 20 on Linux under
-// -race, and these 1,500 fail nearly every run. About 3 s under -race.
-const rebindRounds = 1500
+// -race, and these 1,500 fail nearly every run. The time depends on the
+// machine: the whole package took about 1 s on CI without -race, 3 to 6 s
+// per run of this test on a laptop, and 3.3 to 55 s per run on Linux
+// under -race with other work on the machine. With -short it makes
+// rebindRoundsShort, which still caught the break most of the time.
+const (
+	rebindRounds      = 1500
+	rebindRoundsShort = 500
+)
 
 // A move to or from the wildcard rebinds the same ports right after the
 // old set's DNS servers stop. A running UDP server closes its own socket
@@ -136,7 +143,11 @@ func TestBridgeListenersRebindTheSamePortsAfterServing(t *testing.T) {
 	}
 	loBridge := egress.Bridge{Name: "lo", GatewayIP: lo}
 	pool := egress.TapPoolBridge(netip.MustParsePrefix("172.16.9.5/24"))
-	for round := range rebindRounds {
+	rounds := rebindRounds
+	if testing.Short() {
+		rounds = rebindRoundsShort
+	}
+	for round := range rounds {
 		if err := b.Set([]egress.Bridge{loBridge}); err != nil {
 			t.Fatalf("round %d, back to the bridge address: %v", round, err)
 		}
