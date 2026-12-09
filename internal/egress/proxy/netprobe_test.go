@@ -1,0 +1,116 @@
+package proxy
+
+import (
+	"bytes"
+	"crypto/rand"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/egress"
+	"github.com/aerol-ai/microvm/internal/netprobe"
+	"github.com/aerol-ai/microvm/pkg/egresspolicy"
+)
+
+// The network probe of `aerolvm k8s verify --sealed-probe`
+// (cmd/aerolvm-netprobe, internal/netprobe) takes one step past the
+// connection on the ports this proxy takes for itself, and counts a target
+// as blocked only on this proxy's own refusal, byte for byte. These tests
+// send the probe's own request and ClientHello through the proxy, and hold
+// the probe's copy of each refusal to what the proxy writes. If a refusal
+// here changes, they fail, and internal/netprobe/gateway.go must follow.
+func TestNetprobeReadsTheProxysRefusals(t *testing.T) {
+	// exchange sends b and reads all of the answer, up to the end.
+	exchange := func(t *testing.T, addr string, b []byte) ([]byte, bool) {
+		t.Helper()
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write(b); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(io.LimitReader(c, 64<<10))
+		return got, err == nil
+	}
+	random := make([]byte, 32)
+	_, _ = rand.Read(random)
+	const host = "10.0.3.3"
+
+	t.Run("http: no rule allows the address", func(t *testing.T) {
+		r := newRig(t, 80, allowSpec("pypi.org"), Config{})
+		got, eof := exchange(t, r.addr, netprobe.StepHTTPRequest(host))
+		if !bytes.Equal(got, netprobe.GatewayHTTPRefusal(egresspolicy.DenyMessage(host, ""))) {
+			t.Fatalf("the proxy wrote %q, the probe expects %q", got, netprobe.GatewayHTTPRefusal(egresspolicy.DenyMessage(host, "")))
+		}
+		if step, said := netprobe.HTTPStep(got, eof, host); step != netprobe.StepGatewayRefused {
+			t.Fatalf("%s: %s", step, said)
+		}
+	})
+	t.Run("http: the address on the deny floor, in deny-list mode", func(t *testing.T) {
+		r := newRig(t, 80, egress.Spec{ID: "sb", DenyOut: []string{"203.0.113.0/24"}}, Config{})
+		got, eof := exchange(t, r.addr, netprobe.StepHTTPRequest(host))
+		if step, said := netprobe.HTTPStep(got, eof, host); step != netprobe.StepGatewayRefused {
+			t.Fatalf("%s: %s (the proxy wrote %q)", step, said, got)
+		}
+	})
+	t.Run("http: an answer the proxy carries is the target's", func(t *testing.T) {
+		r := newRig(t, 80, allowSpec("pypi.org"), Config{})
+		r.dialer.resolve["pypi.org"] = "151.101.0.223"
+		r.dialer.backend["pypi.org"] = httpBackend(t)
+		got, eof := exchange(t, r.addr, netprobe.StepHTTPRequest("pypi.org"))
+		if step, said := netprobe.HTTPStep(got, eof, "pypi.org"); step != netprobe.StepAnswered {
+			t.Fatalf("%s: %s (the proxy wrote %q)", step, said, got)
+		}
+	})
+	t.Run("http: a dial that failed proves nothing", func(t *testing.T) {
+		r := newRig(t, 80, allowSpec("dead.example"), Config{})
+		r.dialer.resolve["dead.example"] = "198.51.100.9"
+		got, eof := exchange(t, r.addr, netprobe.StepHTTPRequest("dead.example"))
+		if step, said := netprobe.HTTPStep(got, eof, "dead.example"); step != netprobe.StepUnclear {
+			t.Fatalf("%s: %s (the proxy wrote %q)", step, said, got)
+		}
+	})
+	t.Run("tls: no rule allows a hello with no name", func(t *testing.T) {
+		r := newRig(t, 443, allowSpec("pypi.org"), Config{HelloTimeout: 500 * time.Millisecond})
+		got, eof := exchange(t, r.addr, netprobe.StepTLSHello(random))
+		if step, said := netprobe.TLSStep(got, eof); step != netprobe.StepGatewayRefused {
+			t.Fatalf("%s: %s (the proxy wrote %x)", step, said, got)
+		}
+	})
+	t.Run("tls: an answer the proxy carries is the target's", func(t *testing.T) {
+		r := newRig(t, 443, egress.Spec{ID: "sb", DenyOut: []string{"203.0.113.0/24"}}, Config{HelloTimeout: 500 * time.Millisecond})
+		r.dialer.backend["93.184.216.34"] = tlsBackend(t)
+		got, eof := exchange(t, r.addr, netprobe.StepTLSHello(random))
+		if step, said := netprobe.TLSStep(got, eof); step != netprobe.StepAnswered {
+			t.Fatalf("%s: %s (the proxy carried %x)", step, said, got)
+		}
+	})
+
+	// Each body the probe knows, as this proxy writes it.
+	if !bytes.Equal(tlsAccessDenied, netprobe.GatewayTLSAlert) {
+		t.Errorf("the proxy's TLS refusal is %x, the probe expects %x", tlsAccessDenied, netprobe.GatewayTLSAlert)
+	}
+	want := []string{
+		egresspolicy.DenyMessage(host, ""),
+		egresspolicy.DenyMessage(host, egresspolicy.RuleBlockAll),
+		fmt.Sprintf("aerolvm egress policy: %s: %s", host, ReasonBlockedIP),
+		egresspolicy.DenyMessage(host, "deny-pods"),
+	}
+	if got := netprobe.GatewayHTTPRefusalBodies(host, "deny-pods"); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("the probe knows the bodies %q, the proxy writes %q", got, want)
+	}
+	for _, body := range want {
+		a, b := net.Pipe()
+		go func() { writeHTTPError(a, http.StatusForbidden, body); _ = a.Close() }()
+		got, _ := io.ReadAll(b)
+		if !bytes.Equal(got, netprobe.GatewayHTTPRefusal(body)) {
+			t.Errorf("the proxy wrote %q, the probe expects %q", got, netprobe.GatewayHTTPRefusal(body))
+		}
+	}
+}

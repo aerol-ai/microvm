@@ -60,8 +60,9 @@ import (
 // at once proves nothing. One thing the cross-worker probe never meets: a
 // guest behind the egress gateway, whose NAT answers DNS, and TCP to 80
 // and 443, for every address (k8sSealedCanaryAddr). Canaries show where it
-// does; an answer on such a port may be the gateway's, so it proves
-// nothing either way.
+// does. There the probe takes one step past the connection (netprobe.Step):
+// the gateway's own refusal, byte for byte, counts as blocked; an answer
+// the gateway never makes itself fails; anything else proves nothing.
 //
 // What it cannot prove: the worker is the wall. A worker that is not
 // honest can keep the wall up for this one guest. A pass says the wall
@@ -112,23 +113,16 @@ var k8sSealedPollEvery = time.Second
 // open must not hold the wait past its own limit.
 var k8sSealedPollTimeout = 10 * time.Second
 
-// k8sSealedCanaryAddr is TEST-NET-1 (RFC 5737): routed nowhere, so no host
-// answers at it. Something in the guest's path that answers for every
-// address does: the egress gateway, whose NAT sends every DNS packet, and
-// every TCP packet to 80 or 443 its allow list does not name, to its own
-// DNS filter and proxy (internal/egress nft_linux.go, prerouting). A KMS
-// guest is always behind it (its create allow-lists STS and KMS), and so
+// k8sSealedCanaryAddr and k8sSealedCanaries are the probe's canaries
+// (netprobe.CanaryAddr, netprobe.Canaries): TEST-NET-1, routed nowhere, at
+// the ports the egress gateway's NAT takes for itself. A KMS guest is
+// always behind the gateway (its create allow-lists STS and KMS), and so
 // is any guest of a chart with blockPrivateByDefault. Where the canary
-// answers, an answer at that port may be the gateway's, not the target's.
-const k8sSealedCanaryAddr = "192.0.2.1"
+// answers, an answer at that port may be the gateway's; the probe's step
+// past the connection (netprobe.Step) says whose.
+const k8sSealedCanaryAddr = netprobe.CanaryAddr
 
-// k8sSealedCanaries are the ports the gateway's NAT takes for itself.
-var k8sSealedCanaries = []netprobe.Target{
-	{Addr: k8sSealedCanaryAddr, Port: 53, Proto: netprobe.ProtoUDP},
-	{Addr: k8sSealedCanaryAddr, Port: 53, Proto: netprobe.ProtoTCP},
-	{Addr: k8sSealedCanaryAddr, Port: 80, Proto: netprobe.ProtoTCP},
-	{Addr: k8sSealedCanaryAddr, Port: 443, Proto: netprobe.ProtoTCP},
-}
+var k8sSealedCanaries = netprobe.Canaries()
 
 // k8sNitroRoot is the root a document must chain to: "" is AWS's
 // (nitroattest.RootG1SHA256). Only tests set it.
@@ -774,10 +768,13 @@ func k8sSealedTrust(want k8sSealedWant, agent string, pinned bool) string {
 }
 
 // k8sGradeSealed grades the tries (see the top of this file). An answer
-// fails, unless it came on a port where the canary answered too: then it
-// may be the egress gateway's, and it proves nothing. A group passes only
-// when every one of its tries timed out, as the cross-worker probe needs
-// every port of a unit to time out.
+// fails, unless it came on a port where the canary answered too: there the
+// egress gateway took the connection, and the probe's step past it
+// (netprobe.Step) decides. The gateway's own refusal counts as blocked, an
+// answer the gateway never makes itself fails, and anything else proves
+// nothing. A group passes only when every one of its tries timed out or
+// was refused by the gateway, as the cross-worker probe needs every port of
+// a unit to time out.
 func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget) k8sCheck {
 	gatewayAnswers := map[string]bool{}
 	for i, t := range res.Tries {
@@ -788,6 +785,7 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 	var answered, intercepted, refused, notRun []string
 	tries := map[k8sSealedGroup]int{}
 	timedOut := map[k8sSealedGroup]int{}
+	blocked := map[k8sSealedGroup]int{}
 	ownResolver := 0
 	for i, t := range res.Tries {
 		group := targets[i].group
@@ -802,11 +800,17 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		tries[group]++
 		switch t.Kind {
 		case netprobe.KindAnswered:
-			said := fmt.Sprintf("%s (%s)", t.Target, cmp.Or(t.Said, "answered"))
-			if gatewayAnswers[fmt.Sprintf("%d/%s", t.Port, t.Proto)] {
-				intercepted = append(intercepted, said)
-			} else {
-				answered = append(answered, said)
+			if !gatewayAnswers[fmt.Sprintf("%d/%s", t.Port, t.Proto)] {
+				answered = append(answered, fmt.Sprintf("%s (%s)", t.Target, cmp.Or(t.Said, "answered")))
+				break
+			}
+			switch t.Step {
+			case netprobe.StepGatewayRefused:
+				blocked[group]++
+			case netprobe.StepAnswered:
+				answered = append(answered, fmt.Sprintf("%s through the egress gateway (%s)", t.Target, cmp.Or(t.StepSaid, "answered")))
+			default:
+				intercepted = append(intercepted, fmt.Sprintf("%s (%s)", t.Target, cmp.Or(t.StepSaid, t.Said, "answered")))
 			}
 		case netprobe.KindTimedOut:
 			timedOut[group]++
@@ -822,12 +826,15 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 	}
 	var proven, unproven []string
 	for _, g := range k8sSealedGroups {
+		walled := timedOut[g] + blocked[g]
 		switch {
 		case tries[g] == 0:
-		case timedOut[g] == tries[g]:
+		case walled == tries[g] && blocked[g] == 0:
 			proven = append(proven, fmt.Sprintf("%s (%d timed out)", g, timedOut[g]))
+		case walled == tries[g]:
+			proven = append(proven, fmt.Sprintf("%s (%d timed out, %d refused by the egress gateway)", g, timedOut[g], blocked[g]))
 		default:
-			unproven = append(unproven, fmt.Sprintf("%s (%d of %d)", g, timedOut[g], tries[g]))
+			unproven = append(unproven, fmt.Sprintf("%s (%d of %d)", g, walled, tries[g]))
 		}
 	}
 	var why []string
@@ -835,10 +842,10 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		why = append(why, fmt.Sprintf("the control %s did not answer (dns %s, tcp %s%s), so every timeout may be the guest's own network", ctl, res.Control.DNS, res.Control.TCP, k8sSaid(res.Control.Said)))
 	}
 	if len(unproven) > 0 {
-		why = append(why, "a group passes only if every try at it timed out, and not every one did at "+strings.Join(unproven, ", "))
+		why = append(why, "a group passes only if every try at it timed out or was refused by the egress gateway, and not every one did at "+strings.Join(unproven, ", "))
 	}
 	if len(intercepted) > 0 {
-		why = append(why, strings.Join(intercepted, ", ")+" answered on a port where the egress gateway answers for every address (the canary "+k8sSealedCanaryAddr+" answered there too), so the answer may be the gateway's, not the target's")
+		why = append(why, strings.Join(intercepted, ", ")+" answered on a port where the egress gateway answers for every address (the canary "+k8sSealedCanaryAddr+" answered there too), and the step past the connection did not show the gateway's refusal or the target's answer")
 	}
 	if len(refused) > 0 {
 		r := strings.Join(refused, ", ") + " " + k8sCrossRefused

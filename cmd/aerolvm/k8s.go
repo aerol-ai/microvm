@@ -1723,9 +1723,11 @@ public key is the agent's, not the probe's, and fails). A connection or a
 DNS reply fails; each kind of target passes only when every try at it
 timed out, and only while the control target (--sealed-probe-control; by
 default STS in the KMS key's region) answered. Behind the egress gateway,
-which answers DNS and TCP 80 and 443 for every address, an answer on a
-port where 192.0.2.1 (an address no host uses) answers too may be the
-gateway's: "not proven". A refusal at once is "not proven", and so is a
+which answers DNS and TCP 80 and 443 for every address, the probe takes
+one more step on a port where 192.0.2.1 (an address no host uses) answers
+too: the gateway's own refusal, byte for byte, counts as closed; a web or
+TLS answer the gateway never gives itself fails; anything else is "not
+proven". A refusal at once is "not proven", and so is a
 guest that gives no document. On a pool with a KMS key the sandbox needs an AWS role:
 --role-tag and --aws-role-arn name the role your key policy names, and a
 role tag your token may use. For a probe image in a private registry,

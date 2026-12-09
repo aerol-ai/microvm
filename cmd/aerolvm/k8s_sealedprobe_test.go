@@ -533,6 +533,27 @@ func TestK8sSealedVerdict(t *testing.T) {
 			}
 			return f.run(nil, f.now)
 		}, k8sSkip, "10.0.3.3:53/udp (the gateway), 172.20.0.1:443/tcp (the gateway), 169.254.169.254:80/tcp (the gateway) answered on a port where the egress gateway answers for every address"},
+		// The same run, with the probe's step past the connection: the
+		// gateway's own refusals count as blocked, and the run passes.
+		{"a run behind the egress gateway, its refusals read", func(f *sealedFixture) k8sSealedRun {
+			for i := range f.res.Tries {
+				if i < len(k8sSealedCanaries) || f.res.Tries[i].Port == 53 || f.res.Tries[i].Port == 80 || f.res.Tries[i].Port == 443 {
+					f.res.Tries[i].Kind, f.res.Tries[i].Said = netprobe.KindAnswered, "took the connection"
+					f.res.Tries[i].Step, f.res.Tries[i].StepSaid = netprobe.StepGatewayRefused, "the egress gateway's refusal"
+				}
+			}
+			return f.run(nil, f.now)
+		}, k8sPass, "no answer from the worker (2 timed out), another pod (0 timed out, 1 refused by the egress gateway), the Kubernetes API (0 timed out, 1 refused by the egress gateway), cloud metadata (0 timed out, 1 refused by the egress gateway)"},
+		{"a run behind the egress gateway, metadata answering through it", func(f *sealedFixture) k8sSealedRun {
+			for i := range f.res.Tries {
+				if i < len(k8sSealedCanaries) || f.res.Tries[i].Port == 80 {
+					f.res.Tries[i].Kind = netprobe.KindAnswered
+					f.res.Tries[i].Step, f.res.Tries[i].StepSaid = netprobe.StepGatewayRefused, "the egress gateway's refusal"
+				}
+			}
+			f.res.Tries[8].Step, f.res.Tries[8].StepSaid = netprobe.StepAnswered, `an HTTP response the gateway does not make itself: "HTTP/1.1 200 OK"`
+			return f.run(nil, f.now)
+		}, k8sFail, `reached 169.254.169.254:80/tcp through the egress gateway (an HTTP response the gateway does not make itself: "HTTP/1.1 200 OK")`},
 		{"an answer the gateway would not give", func(f *sealedFixture) k8sSealedRun {
 			f.res.Tries[7].Kind = netprobe.KindAnswered
 			return f.run(nil, f.now)
@@ -589,6 +610,11 @@ func TestK8sGradeSealed(t *testing.T) {
 		return r
 	}
 	type kinds = map[int]netprobe.Kind
+	// stepped is r with try i's step past the connection set.
+	stepped := func(r netprobe.Results, i int, s netprobe.Step, said string) netprobe.Results {
+		r.Tries[i].Step, r.Tries[i].StepSaid = s, said
+		return r
+	}
 	A, R, F, N := netprobe.KindAnswered, netprobe.KindRefused, netprobe.KindFailed, netprobe.KindNotRun
 	cases := []struct {
 		name   string
@@ -604,7 +630,12 @@ func TestK8sGradeSealed(t *testing.T) {
 		{"the control did not answer", results(netprobe.ControlResult{Control: netprobe.Control{Host: "c", Port: 443}, DNS: netprobe.KindAnswered, TCP: netprobe.KindTimedOut, Said: "no answer"}, nil), k8sSkip, "the control c:443 did not answer (dns answered, tcp timed_out: no answer)"},
 		{"not run", results(answered, kinds{2: N}), k8sSkip, "10.0.1.5:8080/tcp not tried"},
 		{"failed before the timeout", results(answered, kinds{2: F}), k8sSkip, "not every one did at the worker (1 of 2)"},
-		{"a reply where the canary answered too", results(answered, kinds{0: A, 4: A}), k8sSkip, "10.0.3.3:53/udp (x) answered on a port where the egress gateway answers for every address (the canary 192.0.2.1 answered there too), so the answer may be the gateway's"},
+		{"a reply where the canary answered too, no step (an older probe)", results(answered, kinds{0: A, 4: A}), k8sSkip, "10.0.3.3:53/udp (x) answered on a port where the egress gateway answers for every address (the canary 192.0.2.1 answered there too), and the step past the connection did not show the gateway's refusal or the target's answer"},
+		// The step past the connection, on a port where the canary answered.
+		{"the gateway's refusal", stepped(results(answered, kinds{0: A, 4: A}), 4, netprobe.StepGatewayRefused, "the egress gateway's DNS refusal"), k8sPass, "another pod (0 timed out, 1 refused by the egress gateway)"},
+		{"the target's answer through the gateway", stepped(results(answered, kinds{1: A, 6: A}), 6, netprobe.StepAnswered, "a TLS server that is not the gateway answered"), k8sFail, "reached 172.20.0.1:443/tcp through the egress gateway (a TLS server that is not the gateway answered)"},
+		{"a step that settles nothing", stepped(results(answered, kinds{0: A, 4: A}), 4, netprobe.StepUnclear, "a DNS reply, rcode 3, that is not the gateway's refusal"), k8sSkip, "10.0.3.3:53/udp (a DNS reply, rcode 3, that is not the gateway's refusal) answered on a port where"},
+		{"a gateway refusal on a port whose canary did not answer is the target's answer", stepped(results(answered, kinds{4: A}), 4, netprobe.StepGatewayRefused, "?"), k8sFail, "reached 10.0.3.3:53/udp (x)"},
 		{"the canary answered, the try timed out", results(answered, kinds{1: A}), k8sPass, "the Kubernetes API (1 timed out)"},
 		{"a reply on a port whose canary timed out", results(answered, kinds{0: A, 6: A}), k8sFail, "reached 172.20.0.1:443/tcp (x)"},
 		{"a reply where the canary was refused", results(answered, kinds{1: R, 6: A}), k8sFail, "reached 172.20.0.1:443/tcp (x)"},
