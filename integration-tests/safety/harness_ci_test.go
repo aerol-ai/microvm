@@ -1,6 +1,10 @@
 package safety
 
 import (
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -363,4 +367,123 @@ func TestSuiteHarnessTestsRunOnPullRequests(t *testing.T) {
 			t.Errorf("test.yml's %s filter does not match %s: a change there alone would not run the harness tests", c.filter, c.path)
 		}
 	}
+}
+
+// An advisory step (continue-on-error) cannot fail a job, but a hung one
+// still holds it: a job has a 6-hour limit, and a test process that cannot
+// exit outlives go test's own timeout and kill (TODOS.md "The FUSE test can
+// leave a test process that never exits"). Once "Confined WASM worker as
+// root (advisory)" held go-tests for over 40 minutes. So every advisory
+// step in every workflow has a timeout-minutes of its own.
+func TestAdvisoryStepsHaveATimeout(t *testing.T) {
+	dir := filepath.Join(repoRoot(t), ".github", "workflows")
+	files, err := filepath.Glob(filepath.Join(dir, "*.yml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no workflows in %s: %v", dir, err)
+	}
+	advisory := 0
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, missing, err := advisoryStepsWithoutTimeout(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", filepath.Base(f), err)
+		}
+		advisory += n
+		for _, m := range missing {
+			t.Errorf("%s: advisory step %s has no timeout-minutes: a hang in it holds the job for up to 6 hours", filepath.Base(f), m)
+		}
+	}
+	if advisory == 0 {
+		t.Fatal("found no advisory step: the check reads nothing (test.yml has one)")
+	}
+}
+
+// advisoryStepsWithoutTimeout counts the steps of a workflow that may fail
+// without failing their job, and names those of them with no positive
+// timeout-minutes. An expression (${{ ... }}) counts as set, for both.
+func advisoryStepsWithoutTimeout(raw []byte) (int, []string, error) {
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name            string `yaml:"name"`
+				ContinueOnError any    `yaml:"continue-on-error"`
+				TimeoutMinutes  any    `yaml:"timeout-minutes"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		return 0, nil, err
+	}
+	set := func(v any) bool {
+		switch v := v.(type) {
+		case bool:
+			return v
+		case int:
+			return v > 0
+		case float64:
+			return v > 0
+		case string:
+			return strings.HasPrefix(strings.TrimSpace(v), "${{")
+		}
+		return false
+	}
+	n := 0
+	var missing []string
+	for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
+		for i, s := range wf.Jobs[id].Steps {
+			if !set(s.ContinueOnError) {
+				continue
+			}
+			n++
+			if !set(s.TimeoutMinutes) {
+				missing = append(missing, fmt.Sprintf("%s step %d %q", id, i+1, s.Name))
+			}
+		}
+	}
+	return n, missing, nil
+}
+
+func TestAdvisoryStepsWithoutTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		steps   string
+		n       int
+		missing int
+	}{
+		{name: "advisory with a timeout", steps: "- name: a\n  continue-on-error: true\n  timeout-minutes: 5\n", n: 1},
+		{name: "advisory with no timeout", steps: "- name: a\n  continue-on-error: true\n", n: 1, missing: 1},
+		{name: "advisory with a zero timeout", steps: "- name: a\n  continue-on-error: true\n  timeout-minutes: 0\n", n: 1, missing: 1},
+		{name: "advisory by expression, no timeout", steps: "- name: a\n  continue-on-error: ${{ matrix.experimental }}\n", n: 1, missing: 1},
+		{name: "advisory, timeout by expression", steps: "- name: a\n  continue-on-error: true\n  timeout-minutes: ${{ inputs.minutes }}\n", n: 1},
+		{name: "continue-on-error false", steps: "- name: a\n  continue-on-error: false\n"},
+		{name: "a gating step with no timeout", steps: "- name: a\n  run: go test ./...\n"},
+		{name: "two advisory, one without", steps: "- name: a\n  continue-on-error: true\n  timeout-minutes: 3\n- name: b\n  continue-on-error: true\n", n: 2, missing: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "jobs:\n  j:\n    steps:\n" + indentYAML(tc.steps, "      ")
+			n, missing, err := advisoryStepsWithoutTimeout([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != tc.n || len(missing) != tc.missing {
+				t.Fatalf("advisory %d, missing %v; want %d and %d missing", n, missing, tc.n, tc.missing)
+			}
+		})
+	}
+	if _, _, err := advisoryStepsWithoutTimeout([]byte("jobs: [")); err == nil {
+		t.Fatal("bad YAML parsed")
+	}
+}
+
+func indentYAML(s, pre string) string {
+	lines := strings.SplitAfter(s, "\n")
+	for i, l := range lines {
+		if l != "" {
+			lines[i] = pre + l
+		}
+	}
+	return strings.Join(lines, "")
 }
