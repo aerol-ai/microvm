@@ -1834,6 +1834,10 @@ on_exit() {
     : > "$sd/.teardown-next"
   fi
   stop_check
+  # conf_wall's files that live only while verify runs (proof.sh): the
+  # run's ECR login, and verify's output before masking. A run stopped
+  # there leaves neither.
+  rm -f "$sd/ecr-auth.json" "$sd/conf-wall.raw.json" "$sd/conf-wall.raw.err" 2>/dev/null || true
   mask_tree "$sd/evidence" || true
   continue_agent 2>/dev/null || true
   gw_keeper_stop

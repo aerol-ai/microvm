@@ -1344,7 +1344,10 @@ ecr_auth_file() {
 # are verify's own shapes (k8sSealedProbe): every one after a create names
 # the sandbox. WALL=none plays a verify that died after its create: no
 # line, only the note. WALL=dead died before it: no line, no note. WALL=long
-# is a FAIL whose line is longer than a pipe holds.
+# is a FAIL whose line is longer than a pipe holds. WALL_ID is the
+# sandbox's ID (sb-w, or sb-v for the note): one with 12 digits in a row
+# is what the mask would change. The note goes to the masked evidence and,
+# as the real cli writes it, to $cli_raw_err when the caller asks for it.
 cli() {
   if [[ "$1 $2" == "k8s verify" ]]; then
     printf '%s\n' "$*" > "$sd/wall-args"
@@ -1354,7 +1357,9 @@ cli() {
       prev="$a"
     done
     case "${WALL:-pass}" in
-      none) echo "aerolvm: sealed probe: sandbox sb-v made; it deletes itself within 20m0s if this run stops" >> "$sd/evidence/cli.err"
+      none) note="aerolvm: sealed probe: sandbox ${WALL_ID:-sb-v} made; it deletes itself within 20m0s if this run stops"
+        [[ -z "${cli_raw_err:-}" ]] || echo "$note" >> "$cli_raw_err"
+        masked <<<"$note" >> "$sd/evidence/cli.err"
         echo '{"ok":false,"checks":[]}'; return 1 ;;
       dead) echo '{"ok":false,"checks":[]}'; return 1 ;;
       long) wall_line fail "reached 10.0.1.5:8080/tcp (took the connection), $(head -c 100000 /dev/zero | tr '\0' x)"; return 1 ;;
@@ -1367,7 +1372,7 @@ cli() {
   echo '{"id":"sb-a","confidential":{"profile":"sealed"}}'
 }
 wall_line() {
-  jq -cn --arg r "$1" --arg d "the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): $2" --arg n "$conf_wall_rule" \
+  jq -cn --arg r "$1" --arg d "the probe sandbox ${WALL_ID:-sb-w}, on worker aerolvm-worker-a (pool conf): $2" --arg n "$conf_wall_rule" \
     '{ok: ($r != "fail"), checks: [{name: "a gvisor sandbox cannot reach the worker, another pod or the Kubernetes API", result: "pass"}, {name: $n, result: $r, detail: $d}]}'
 }
 presign_put() { echo "https://bkt.s3.amazonaws.com/k?X-Amz-Signature=t"; }

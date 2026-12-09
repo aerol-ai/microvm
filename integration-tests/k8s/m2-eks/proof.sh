@@ -740,14 +740,20 @@ conf_wall_rule="a sealed firecracker-nitro sandbox cannot reach the worker, anot
 # is NOT-PROVEN, a FAIL is a FAIL; verify exits 1 on any failed rule, which
 # ends nothing here. verify deletes its sandbox; the kit deletes it again
 # (drop_made) by the ID verify's line names, or, when verify printed no
-# line, by the ID of its stderr note (evidence/cli.err). Expect NOT-PROVEN
+# line, by the ID of its stderr note, both read before the mask. Expect NOT-PROVEN
 # today: a server before #1704 does not push a Firecracker sandbox's exposed
 # ports to its agent ("403 port not exposed"), and this run's KMS guest is
 # behind the egress gateway, which answers DNS and 80/443 for every address
 # and refuses what its allow list does not name (verify's canaries).
 conf_wall() {
-  local img out auth line res detail sid
+  local img out auth raw line res rawdetail detail sid
   out="$sd/evidence/conf-wall.json"
+  # verify's output before the mask, which would turn a run of 12 digits
+  # in the sandbox's ID into <account>: the backstop's ID comes from it.
+  # Readable by this user only, outside evidence/, and gone once read
+  # (on_exit removes it, and the ECR login, if the run stops here).
+  raw="$sd/conf-wall.raw.json"
+  local cli_raw_err="$sd/conf-wall.raw.err"
   if ! img="$(probe_image)"; then
     result FAIL conf-wall "no aerolvm-netprobe image tagged ${T1:-} in the run's ECR (build-job.yaml builds it)"
     return 0
@@ -758,19 +764,23 @@ conf_wall() {
     result FAIL conf-wall "no ECR login for the probe image (aws ecr get-login-password failed)"
     return 0
   fi
+  (umask 077 && : > "$raw" && : > "$cli_raw_err")
   KUBECONFIG="$sd/kubeconfig" cli k8s verify --namespace "$ns" --worker-namespace "$workers" --release "$release" --cluster "$cname" \
     --skip-signatures --probe-runtimes gvisor --probe-image "$ALPINE" \
     --sealed-probe --sealed-probe-image "$img" --sealed-probe-registry-auth-file "$auth" \
-    --role-tag kms --aws-role-arn "$1" --json | masked > "$out" || true
+    --role-tag kms --aws-role-arn "$1" --json > "$raw" || true
   rm -f "$auth"
-  line="$(jq -c --arg n "$conf_wall_rule" '[.checks[]? | select(.name == $n)] | first // empty' "$out" 2>/dev/null || true)"
+  masked < "$raw" > "$out" || true
+  line="$(jq -c --arg n "$conf_wall_rule" '[.checks[]? | select(.name == $n)] | first // empty' "$raw" 2>/dev/null || true)"
   res="$(jq -r '.result // empty' <<<"$line" 2>/dev/null || true)"
   # Each pipe ends in || true: pipefail is on, and head closing the pipe on
-  # a long line, or no cli.err (verify wrote nothing to stderr), would
+  # a long line, or no stderr file (verify wrote nothing to it), would
   # otherwise end the whole proof here.
-  detail="$(jq -r '.detail // empty' <<<"$line" 2>/dev/null | masked | head -c 600 || true)"
-  sid="$(sed -n 's/^the probe sandbox \([^ ,]*\),.*/\1/p' <<<"$detail")"
-  [[ -n "$sid" ]] || sid="$(sed -n 's/.*aerolvm: sealed probe: sandbox \([^ ]*\) made.*/\1/p' "$sd/evidence/cli.err" 2>/dev/null | tail -n 1 || true)"
+  rawdetail="$(jq -r '.detail // empty' <<<"$line" 2>/dev/null || true)"
+  detail="$(masked <<<"$rawdetail" | head -c 600 || true)"
+  sid="$(sed -n 's/^the probe sandbox \([^ ,]*\),.*/\1/p' <<<"$rawdetail")"
+  [[ -n "$sid" ]] || sid="$(sed -n 's/.*aerolvm: sealed probe: sandbox \([^ ]*\) made.*/\1/p' "$cli_raw_err" 2>/dev/null | tail -n 1 || true)"
+  rm -f "$raw" "$cli_raw_err"
   made "$sid"
   case "$res" in
     pass) result PASS conf-wall "$detail" ;;
@@ -957,7 +967,14 @@ cli() {
   if [[ "$dry" == 1 ]]; then x aerolvm "$@"; echo '{}'; return 0; fi
   [[ -x "$sd/aerolvm" ]] || { echo "cli: no $sd/aerolvm: the preflight builds it before anything is paid for" >&2; return 1; }
   gw_up || true
-  SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(masked >> "$sd/evidence/cli.err")
+  if [[ -n "${cli_raw_err:-}" ]]; then
+    # A caller that reads an ID from the CLI's stderr (conf_wall) gets it
+    # before the mask: the mask can turn a run of 12 digits in an ID into
+    # <account>. The evidence copy is masked as ever.
+    SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(tee -a "$cli_raw_err" | masked >> "$sd/evidence/cli.err")
+  else
+    SB_API_URL="http://127.0.0.1:$gw_lport" SB_PAT_TOKEN="$(cat "$(token_file)")" "$sd/aerolvm" "$@" 2> >(masked >> "$sd/evidence/cli.err")
+  fi
 }
 # seal_env <public key> <key ARN> <image digest> <owner> <command JSON>:
 # the env on stdin sealed as the SDKs seal it (pkg/envbox), for the sealed

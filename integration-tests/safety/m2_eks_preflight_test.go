@@ -225,6 +225,18 @@ func TestM2EKSPreflightRefuses(t *testing.T) {
 		{name: "a probe that does not run", steps: "conf-proof", dry: "1", code: 2,
 			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": "#!/bin/sh\necho 'aerolvm-netprobe: exec format error' >&2\nexit 1\n"},
 			want:  []string{seal + "ok", probe + "FAILED", "no answer from the probe on port", bad}},
+		// A probe that runs, but reads the loopback wrong, or answers with
+		// a document where there is no NSM: the preflight must refuse both.
+		// The honest fake is the control: it is what the checks accept.
+		{name: "a fake probe that reads right", steps: "conf-proof", dry: "1", code: 0,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": fakeNetprobe("honest")},
+			want:  []string{probe + "ok (one run on loopback"}},
+		{name: "a probe that reads the silent port as an answer", steps: "conf-proof", dry: "1", code: 2,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": fakeNetprobe("misread")},
+			want:  []string{probe + "FAILED", "the probe read the loopback wrong", bad}},
+		{name: "a probe that gives a document with no NSM", steps: "conf-proof", dry: "1", code: 2,
+			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": read("envbox-seal"), "aerolvm-netprobe": fakeNetprobe("document")},
+			want:  []string{probe + "FAILED", "the answer is not one with no NSM", bad}},
 		{name: "a box that does not open", steps: "conf-proof", dry: "1", code: 2,
 			tools: map[string]string{"aerolvm": read("aerolvm"), "envbox-seal": "#!/bin/sh\ncase \"$1\" in -new-key) echo cHVi ;; -open) exit 1 ;; *) cat > /dev/null; echo Ym94 ;; esac\n"},
 			want:  []string{seal + "FAILED", bad}},
@@ -915,4 +927,45 @@ func m2eRoleChain(n int) string {
 	}
 	fmt.Fprintf(&b, "[profile r%d]\naws_access_key_id = A\naws_secret_access_key = S\n", n-1)
 	return b.String()
+}
+
+// fakeNetprobe is an aerolvm-netprobe for the preflight's one run on
+// loopback, in python3: it serves /health and one POST /run, and answers
+// the way mode says. "honest" answers as the real probe does on a machine
+// with no NSM; "misread" reads the silent UDP port (the third try) as an
+// answer; "document" answers with a document, which no NSM here could
+// have made.
+func fakeNetprobe(mode string) string {
+	return `#!/usr/bin/env python3
+import base64, http.server, json, sys
+port = int(sys.argv[sys.argv.index("-port") + 1])
+MODE = "` + mode + `"
+done = []
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def answer(self, body):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self.answer(b'{"ready":true}')
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        kinds = ["answered", "refused", "answered" if MODE == "misread" else "timed_out"]
+        tries = [dict(t, kind=k, ms=1) for t, k in zip(req["targets"], kinds)]
+        res = {"version": "fake", "self": {"port": port}, "tries": tries,
+               "control": dict(req["control"], dns="skipped", tcp="answered")}
+        ans = {"results": base64.b64encode(json.dumps(res).encode()).decode()}
+        if MODE == "document":
+            ans["document"] = base64.b64encode(b"a document").decode()
+        else:
+            ans["no_document"] = "no Nitro Security Module answered in this guest"
+        self.answer(json.dumps(ans).encode())
+        done.append(1)
+s = http.server.HTTPServer(("0.0.0.0", port), H)
+while not done:
+    s.handle_request()
+`
 }

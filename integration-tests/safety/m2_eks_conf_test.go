@@ -680,7 +680,18 @@ result INFO deleted-after-a-dead-verify "$(cat "$sd/deleted" 2>/dev/null)"
 WALL=dead conf_wall the-run-role
 result INFO after-a-silent-verify "went on, deleted [$(cat "$sd/deleted" 2>/dev/null)]"
 WALL=long conf_wall the-run-role
-result INFO after-a-long-line "went on, deleted [$(cat "$sd/deleted" 2>/dev/null)]"`)
+result INFO after-a-long-line "went on, deleted [$(cat "$sd/deleted" 2>/dev/null)]"
+# An ID with 12 digits in a row: the mask would make it <account>, so the
+# backstop reads it before the mask, from the line and from the note.
+: > "$sd/deleted"
+WALL_ID=sb-123456789012x conf_wall the-run-role
+result INFO a-12-digit-id-from-the-line "$(cat "$sd/deleted")"
+result INFO the-evidence-masks-it "$(grep -c 123456789012 "$sd/evidence/conf-wall.json" || true)"
+: > "$sd/deleted"
+WALL=none WALL_ID=sb-x210987654321 conf_wall the-run-role
+result INFO a-12-digit-id-from-the-note "$(cat "$sd/deleted")"
+result INFO the-note-in-evidence-is-masked "$(grep -c 210987654321 "$sd/evidence/cli.err" || true)"
+result INFO raw-files-left "$(ls "$sd"/conf-wall.raw.* "$sd/ecr-auth.json" 2>/dev/null | wc -l | tr -d ' ')"`)
 	for _, w := range []string{
 		"PASS conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): no answer from",
 		"INFO args k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --cluster aerolvm --skip-signatures" +
@@ -695,13 +706,15 @@ result INFO after-a-long-line "went on, deleted [$(cat "$sd/deleted" 2>/dev/null
 		"INFO after-a-silent-verify went on, deleted []",
 		"FAIL conf-wall the probe sandbox sb-w, on worker aerolvm-worker-a (pool conf): reached 10.0.1.5:8080/tcp (took the connection), xxx",
 		"INFO after-a-long-line went on, deleted [sb-w]",
+		"INFO a-12-digit-id-from-the-line sb-123456789012x", "INFO the-evidence-masks-it 0",
+		"INFO a-12-digit-id-from-the-note sb-x210987654321", "INFO the-note-in-evidence-is-masked 0", "INFO raw-files-left 0",
 	} {
 		if !strings.Contains(got, w) {
 			t.Errorf("results lack %q:\n%s\n%s", w, got, out)
 		}
 	}
-	if n := len(regexp.MustCompile(`(?m)^(PASS|FAIL|NOT-PROVEN) conf-wall `).FindAllString(got, -1)); n != 4 {
-		t.Errorf("%d conf-wall lines, want one a run (four):\n%s", n, got)
+	if n := len(regexp.MustCompile(`(?m)^(PASS|FAIL|NOT-PROVEN) conf-wall `).FindAllString(got, -1)); n != 6 {
+		t.Errorf("%d conf-wall lines, want one a run (six):\n%s", n, got)
 	}
 }
 
