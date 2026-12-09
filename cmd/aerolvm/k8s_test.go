@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1330,10 +1331,21 @@ func k8sRealProbes(t *testing.T, kubectl func(ctx context.Context, next func(con
 
 // k8sSlowStopping writes to w, but holds the "stopping" note back for a
 // while first, so a note that does not wait for it gets written before it.
-type k8sSlowStopping struct{ w io.Writer }
+// started, when set, hears when the "stopping" note begins: Ctrl-C has
+// stopped the run by then.
+type k8sSlowStopping struct {
+	w       io.Writer
+	started chan struct{}
+}
 
 func (s k8sSlowStopping) Write(p []byte) (int, error) {
 	if bytes.HasPrefix(p, []byte("aerolvm: stopping")) {
+		if s.started != nil {
+			select {
+			case s.started <- struct{}{}:
+			default:
+			}
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return s.w.Write(p)
@@ -1345,7 +1357,8 @@ func (s k8sSlowStopping) Write(p []byte) (int, error) {
 // first, with how many probe sandboxes it deletes (none: no count), and the
 // final note names any that may be left. The "stopping" note is written
 // slowly (k8sSlowStopping), and still comes before every other note: the
-// final note and a probe sandbox's warning wait for it.
+// final note and each probe sandbox warning (a failed delete, a create that
+// failed after Ctrl-C) wait for it.
 func TestK8sVerifyInterrupted(t *testing.T) {
 	const left = "; delete each with: aerolvm destroy <name> (the server deletes each after 30 idle minutes anyway)"
 	for _, c := range []struct {
@@ -1355,23 +1368,62 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 		// beforeProbes: Ctrl-C comes during the first kubectl read, before
 		// any probe sandbox is asked for.
 		beforeProbes bool
-		wantStopping string
-		wantFinal    string // with NAME for the probe sandbox's
-		wantCreates  int
+		// failCreate: Ctrl-C comes while the create is under way, and the
+		// create then fails (500): with nothing made, or (made) after the
+		// server made the sandbox.
+		failCreate, made bool
+		wantStopping     string
+		// wantWarning, wantFinal: with NAME for the probe sandbox's.
+		wantWarning string
+		wantFinal   string
+		// wantCreates: creates the server saw; each made one runs a probe
+		// command, unless its create failed.
+		wantCreates int
 	}{
 		{name: "the probe sandbox is deleted", wantCreates: 1,
 			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them",
 			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left"},
 		{name: "its delete fails", failDestroy: true, wantCreates: 1,
 			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantWarning:  "aerolvm: warning: the probe sandbox NAME (",
 			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these probe sandboxes may be left: NAME" + left},
 		{name: "before any probe sandbox", beforeProbes: true,
 			wantStopping: "aerolvm: stopping (interrupt)\n",
 			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left"},
+		{name: "its create fails after Ctrl-C", failCreate: true,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantWarning:  "aerolvm: warning: the probe sandbox NAME was not made before verify stopped, but its create may still finish",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these may still appear, as their create may finish after verify stopped: NAME" + left},
+		{name: "its create fails after Ctrl-C, and the delete of what it made fails", failCreate: true, made: true, failDestroy: true, wantCreates: 1,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantWarning:  "aerolvm: warning: the probe sandbox NAME may be left (",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these probe sandboxes may be left: NAME" + left},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.app.stderr = k8sSlowStopping{h.stderr}
+			started := make(chan struct{}, 1)
+			h.app.stderr = k8sSlowStopping{w: h.stderr, started: started}
+			if c.failCreate {
+				// The create waits at the proxy. Ctrl-C, then, once the
+				// "stopping" note has begun (so the run is stopped), the
+				// create's 500: the warning comes while that note is still
+				// being written.
+				p := &k8sCreateProxy{forward: c.made, status: http.StatusInternalServerError, gate: make(chan struct{}), posted: make(chan struct{}, 1)}
+				h.env["SB_API_URL"] = p.start(t, h.fake.URL)
+				go func() {
+					defer close(p.gate)
+					select {
+					case <-p.posted:
+					case <-time.After(10 * time.Second):
+						return
+					}
+					h.interrupt <- os.Interrupt
+					select {
+					case <-started:
+					case <-time.After(10 * time.Second):
+					}
+				}()
+			}
 			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
 			if c.beforeProbes {
 				var once sync.Once
@@ -1405,16 +1457,35 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 			creates, execs := 0, 0
 			h.fake.Observe(func(s *agenttoolstest.Server) {
 				name, creates, execs = s.LastCreate.Name, s.CreatePosts, len(s.ExecCommands)
+				if c.failCreate {
+					// The server never saw the create: the name is the
+					// one GetOrCreate looked up first.
+					for _, q := range s.ListQueries {
+						if v, _ := url.ParseQuery(q); v.Get("name") != "" {
+							name = v.Get("name")
+						}
+					}
+				}
 			})
 			stderr := h.stderr.String()
 			final := strings.ReplaceAll(c.wantFinal, "NAME", name)
 			stopping, ended := strings.Index(stderr, c.wantStopping), strings.Index(stderr, final)
 			if code != signalExit(os.Interrupt) || strings.Contains(h.stdout.String(), "RESULT") || stopping != 0 || ended < stopping ||
-				(c.beforeProbes && strings.Contains(stderr, "deleting")) {
+				(c.beforeProbes && strings.Contains(stderr, "deleting")) || (name == "" && !c.beforeProbes) {
 				t.Fatalf("exit %d\nstdout %q\nstderr %q\nwant %q, then %q", code, h.stdout.String(), stderr, c.wantStopping, final)
 			}
-			if creates != c.wantCreates || execs != c.wantCreates {
-				t.Errorf("%d create(s) and %d exec(s), want %d of each", creates, execs, c.wantCreates)
+			if c.wantWarning != "" {
+				warning := strings.ReplaceAll(c.wantWarning, "NAME", name)
+				if w := strings.Index(stderr, warning); w <= stopping || w > ended {
+					t.Fatalf("stderr %q\nwant %q, then %q, then %q", stderr, c.wantStopping, warning, final)
+				}
+			}
+			wantExecs := c.wantCreates
+			if c.failCreate {
+				wantExecs = 0
+			}
+			if creates != c.wantCreates || execs != wantExecs {
+				t.Errorf("%d create(s) and %d exec(s), want %d and %d", creates, execs, c.wantCreates, wantExecs)
 			}
 			if want := map[bool]int{false: 0, true: 1}[c.failDestroy]; h.fake.Count() != want {
 				t.Fatalf("%d sandbox(es) left on the server, want %d", h.fake.Count(), want)
@@ -1493,6 +1564,28 @@ func TestK8sVerifyInterruptedTwice(t *testing.T) {
 				t.Fatalf("exit %d, stderr %q, want %q", code, h.stderr.String(), want)
 			}
 		})
+	}
+}
+
+// With no Ctrl-C, a probe sandbox warning waits for nothing: each failed
+// delete is named, and verify runs on to its table. A warning that waited
+// for a "stopping" note no signal will ever print would hang verify for
+// good; the test gives up after 20 s, so a hang fails it, not CI.
+func TestK8sVerifyWarnsWithoutCtrlC(t *testing.T) {
+	h := newHarness(t)
+	k8sRealProbes(t, nil)
+	h.fake.Observe(func(s *agenttoolstest.Server) { s.FailDestroy = true })
+	done := make(chan int, 1)
+	go func() { done <- h.run("k8s", "verify") }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("verify hung on a warning with no Ctrl-C\nstderr %q", h.stderr.String())
+	}
+	stderr := h.stderr.String()
+	if !strings.Contains(stderr, "was not deleted") || strings.Contains(stderr, "aerolvm: stopping") ||
+		!strings.Contains(h.stdout.String(), "RESULT") {
+		t.Fatalf("stdout %q\nstderr %q", h.stdout.String(), stderr)
 	}
 }
 
