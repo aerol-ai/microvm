@@ -32,7 +32,7 @@ if [ "$n" -le ` + strconv.Itoa(first) + ` ]; then printf '%s\n' '` + errs + `' >
 }
 
 // applies counts the terraform applies a run made.
-func applies(r apiProbeResult) int { return strings.Count(r.log, " apply -input=false") }
+func applies(r apiProbeResult) int { return strings.Count(r.log, " apply -state=") }
 
 // sdkNoAnswer is how the AWS provider reports a request that got no
 // answer: the SDK's StatusCode 0 and "request send failed", then the
@@ -82,7 +82,7 @@ func TestClusterUpRetriesATransientApplyFailureOnce(t *testing.T) {
 			}
 			var lines []string
 			for _, l := range strings.Split(r.log, "\n") {
-				if strings.Contains(l, " apply -input=false") {
+				if strings.Contains(l, " apply -state=") {
 					lines = append(lines, l)
 				}
 			}
@@ -101,6 +101,56 @@ func TestClusterUpRetriesATransientApplyFailureOnce(t *testing.T) {
 	p.apply = applyFails(1, m2e1209a)
 	if r := runClusterUp(t, p); r.code != 0 || !strings.Contains(r.out, "(no such host); Terraform keeps its state, so it applies once more in 1s") {
 		t.Fatalf("a 1 s wait: exit %d\n%s", r.code, r.out)
+	}
+	// While the apply runs, its errors go to a file in the run's state
+	// folder, never in $TMPDIR.
+	p = applyWorld()
+	p.apply = `s=$(echo "$*" | sed -n 's/.*-state=\([^ ]*\).*/\1/p')
+ls -a "$(dirname "$s")" > "$STUB_DIR/statedir"
+` + applyFails(1, m2e1209a)
+	r := runClusterUp(t, p)
+	listing, _ := os.ReadFile(filepath.Join(r.world, "statedir"))
+	if r.code != 0 || !strings.Contains(string(listing), ".apply-errors.") {
+		t.Fatalf("exit %d; the state folder during the apply:\n%s\n%s", r.code, listing, r.out)
+	}
+}
+
+// interruptOnce starts the run in a process group of its own and, once the
+// stub has made the file mark in its world, waits after, then sends SIGINT
+// to the whole group, as a terminal's Ctrl-C does.
+func interruptOnce(mark string, after time.Duration) func(t *testing.T, cmd *exec.Cmd, world string) {
+	return func(t *testing.T, cmd *exec.Cmd, world string) {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			if _, err := os.Stat(filepath.Join(world, mark)); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no %s in the stubs' world", mark)
+			}
+		}
+		time.Sleep(after)
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Ctrl-C during the wait before the second apply: up stops there, and the
+// second apply never starts.
+func TestClusterUpStopsAfterCtrlCInTheWait(t *testing.T) {
+	p := applyWorld()
+	p.env = []string{"CLUSTER_APPLY_RETRY_WAIT=20"}
+	p.apply = applyFails(1, m2e1209a)
+	// The first apply has failed by then, and up waits its 20 s.
+	p.start = interruptOnce("applies", 2*time.Second)
+	r := runClusterUp(t, p)
+	if r.code == 0 || applies(r) != 1 || !strings.Contains(r.out, "applies once more in 20s") ||
+		!strings.Contains(r.out, "up: stopped by Ctrl-C during terraform apply; it is not applied again") {
+		t.Fatalf("exit %d, %d applies, want a stop in the wait\n%s\n%s", r.code, applies(r), r.out, r.log)
 	}
 }
 
@@ -127,6 +177,19 @@ echo '` + accessDenied + `' >&2; exit 1`, 2, "AccessDeniedException"},
 			"lookup registry.terraform.io: no such host"},
 		{"a network error with a tainted resource", tainted + applyFails(1, m2e1209a), 1,
 			"up: terraform apply failed with a network error (no such host), but its state holds 1 tainted resource(s), which a second apply would delete and make again; stopping"},
+		// One real error beside a network error: the real one would come
+		// again, so no retry.
+		{"a network error and a real error in one apply", applyFails(1, m2e1209a+"\n"+accessDenied), 1, "AccessDeniedException"},
+		// A state Terraform could not save, beside a network error: a
+		// second apply would make again what the first made.
+		{"a network error and a state not saved", applyFails(1, m2e1209a+"\nError: Failed to save state: open terraform.tfstate: permission denied"), 1,
+			"Error: Failed to save state"},
+		// A state that cannot be read: tainted resources cannot be ruled
+		// out, so no retry.
+		{"a network error and a state that cannot be read", `s=$(echo "$*" | sed -n 's/.*-state=\([^ ]*\).*/\1/p')
+printf '%s\n' '{"version":4,"resources":[' > "$s"
+` + applyFails(1, m2e1209a), 1,
+			"up: terraform apply failed with a network error (no such host), but its state could not be read, so a second apply might make again what the first made; stopping"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := applyWorld()
@@ -170,24 +233,7 @@ sp=$!
 trap 'kill $sp 2>/dev/null; sleep 1; echo "Interrupt received. Gracefully shutting down..." >&2; cat "$STUB_DIR/interrupt-errs" >&2; echo saved > "$STUB_DIR/saved"; exit 1' INT
 : > "$STUB_DIR/applying"
 wait`
-	p.start = func(t *testing.T, cmd *exec.Cmd, world string) {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-			if _, err := os.Stat(filepath.Join(world, "applying")); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the apply never started")
-			}
-		}
-		// As a terminal does: the whole process group.
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
-			t.Fatal(err)
-		}
-	}
+	p.start = interruptOnce("applying", 0)
 	r := runClusterUp(t, p)
 	if r.code == 0 || applies(r) != 1 || strings.Contains(r.out, "applies once more") ||
 		!strings.Contains(r.out, "up: stopped by Ctrl-C during terraform apply; it is not applied again") {
