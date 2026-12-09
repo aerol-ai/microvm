@@ -9390,14 +9390,15 @@ func (s *Service) syncAllowedPorts(ctx context.Context, sandbox *models.Sandbox)
 		s.syncIsolateAllowedPorts(ctx, sandbox)
 		return
 	}
-	cr, err := s.containerRuntimeForSandbox(sandbox)
-	if err != nil {
+	push, ok := s.allowedPortsPush(ctx, sandbox)
+	if !ok {
 		return
 	}
 	unlock := s.allowlistLocks.lock(sandbox.ID)
 	defer unlock()
 	exposed := sandbox.ExposedPorts
 	if s.store != nil {
+		var err error
 		if exposed, err = s.store.ListPorts(ctx, sandbox.ID); err != nil {
 			// Push nothing rather than the old copy; the next push fixes it.
 			s.logger.Warn("allowed ports not synced: could not read the exposed ports", "sandbox_id", sandbox.ID, "error", err)
@@ -9405,9 +9406,33 @@ func (s *Service) syncAllowedPorts(ctx context.Context, sandbox *models.Sandbox)
 		}
 	}
 	s.afterRouteGateRead(gateReadAllowlist)
-	if err := cr.PushAllowedPorts(ctx, sandbox.ContainerIP, sandbox.ToolboxToken, toolboxProxyPorts(exposed)); err != nil {
+	if err := push(toolboxProxyPorts(exposed)); err != nil {
 		s.logger.Warn("failed to sync allowed ports", "sandbox_id", sandbox.ID, "error", err)
 	}
+}
+
+// allowedPortsPush is how the sandbox's runtime takes its toolbox's port
+// list: by sandbox for one whose toolbox answers only on a channel of its
+// own (pod mode, runtime.SandboxPortsPusher), else by container address.
+// A runtime with neither takes none.
+func (s *Service) allowedPortsPush(ctx context.Context, sandbox *models.Sandbox) (func([]int) error, bool) {
+	rt, err := s.runtimeForSandbox(sandbox)
+	if err != nil {
+		return nil, false
+	}
+	if p, ok := runtime.AsSandboxPortsPusher(rt); ok {
+		ref := s.runtimeRef(sandbox)
+		return func(ports []int) error {
+			return p.PushSandboxAllowedPorts(ctx, ref, sandbox.ToolboxToken, ports)
+		}, true
+	}
+	cr, ok := runtime.AsContainerRuntime(rt)
+	if !ok {
+		return nil, false
+	}
+	return func(ports []int) error {
+		return cr.PushAllowedPorts(ctx, sandbox.ContainerIP, sandbox.ToolboxToken, ports)
+	}, true
 }
 
 // maxMaskRequestHostLen bounds the stored value at the DNS name maximum so a
