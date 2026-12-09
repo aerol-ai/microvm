@@ -213,6 +213,9 @@ type Cluster struct {
 	evacuateViewReadHook func()
 	// denyHits counts and logs refusals of deleted nodes (gossip_deny.go).
 	denyHits *denyHitRecorder
+	// lastLeaderTLSLogUnix is when this node last logged a leader forward
+	// that failed in TLS (peer_tls_error.go): those lines are spaced out.
+	lastLeaderTLSLogUnix atomic.Int64
 	// runcDefaults remembers, briefly, that no worker gives runc by default
 	// (placement.go runcDefaultMemo), so a create that names no runtime
 	// under a runc floor does not pay a full scan to find none each time.
@@ -2020,6 +2023,20 @@ func (c *Cluster) doLeaderApply(ctx context.Context, client *http.Client, endpoi
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// A TLS failure (the leader's certificate does not verify, or it
+		// refused this node's) is not a leader change: every retry fails
+		// the same way until an operator fixes the certificates. It is
+		// ErrClusterTLS, answered at once, and logged here with the
+		// endpoint; the error carries the TLS reason, not the address.
+		if isPeerTLSFailure(err) {
+			c.logLeaderTLSFailure(endpoint, err)
+			reason := err
+			var ue *url.Error
+			if errors.As(err, &ue) && ue.Err != nil {
+				reason = ue.Err
+			}
+			return fmt.Errorf("%w: leader-forward apply: %v", ErrClusterTLS, reason)
+		}
 		// The node this one took for the leader did not answer: it stopped,
 		// or lost the leadership along with its listener. That is a leader
 		// change in progress, which callers retry (IsLeaderUnavailable). It

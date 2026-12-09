@@ -527,6 +527,12 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.InvalidTopologyRetryAfterSeconds, Message: err.Error()}
 	case errors.Is(err, cluster.ErrNoPlacementTarget):
 		return Classification{Status: http.StatusServiceUnavailable, Message: err.Error()}
+	// This node's TLS to another node failed (a certificate that does not
+	// verify, or one the peer refused): a misconfiguration, not an
+	// election, so no Retry-After. A 500 worded without the error, which can
+	// name an internal address or host; the error goes to this node's log.
+	case errors.Is(err, cluster.ErrClusterTLS):
+		return Classification{Status: http.StatusInternalServerError, Message: "internal error: this node's TLS connection to another cluster node failed; an operator must check the cluster certificates", Log: true, LogLevel: slog.LevelError}
 	// A write that found no reachable leader: an election is in flight.
 	// Retryable, and worded without the error itself, which names the old
 	// leader's internal address.
