@@ -115,14 +115,6 @@ func (d *Driver) clearsOnRelease() bool {
 	return cr != nil && cr.ClearsOnRelease()
 }
 
-func (d *Driver) PushAllowedPorts(ctx context.Context, containerIP, toolboxToken string, ports []int) error {
-	_ = ctx
-	_ = toolboxToken
-	_ = ports
-	// Toolbox allowlist push is toolboxd-local today; docker path is best-effort HTTP.
-	return nil
-}
-
 func (d *Driver) ClearNetworkRules(containerIP string) error {
 	if d.networkRules == nil {
 		return nil
