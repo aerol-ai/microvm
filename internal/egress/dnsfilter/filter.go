@@ -187,6 +187,11 @@ func (f *Filter) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	src := remoteAddr(w)
 	s, ok := f.src.Source(src)
 	if !ok {
+		// No sandbox this gateway serves has this address: in pod mode a
+		// pod this worker did not attach (another worker's, or one a
+		// restarted gateway does not know yet). Observed with no sandbox,
+		// as the proxy does it, so the refusal is counted by reason.
+		f.observe(Decision{Reason: ReasonUnknownSrc})
 		f.reply(w, r, failure(r, dns.RcodeRefused, ""))
 		return
 	}
