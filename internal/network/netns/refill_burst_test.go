@@ -52,7 +52,9 @@ type burst struct {
 // run fires the claims at an even pace, each on its own goroutine like a
 // create, and returns how many missed the queue. A miss is a create whose
 // namespace is named after itself: it built one inline instead of taking a
-// warm slot (named after the slot).
+// warm slot (named after the slot). The pace is the wall clock's: after a
+// stall, run fires every claim that came due at once. That suits the
+// benchmark, which reports a rate, but not a pass/fail test.
 func (c burst) run(tb testing.TB) (misses int) {
 	tb.Helper()
 	ctx := context.Background()
@@ -122,15 +124,50 @@ func BenchmarkRefillUnderBurst(b *testing.B) {
 	}
 }
 
-// TestBurstIsServedFromTheWarmQueue is the burst at a tenth of the time
-// scale, so it runs in make test: 20 creates 15 ms apart against a 1 ms
-// build and no tick at all. Main serves the first 4 from the queue and
-// builds the other 16 inline. With refill on claim the queue keeps up; the
-// bound leaves room for a few scheduler stalls on a loaded CI box.
+// TestBurstIsServedFromTheWarmQueue: 20 creates against a 1 ms build and
+// no tick at all, in bursts of burstDepth creates at once. Each burst fits
+// the queue, so every create in it must get a warm slot. Before each burst
+// the test waits for the queue to be full again, and with no tick only
+// refill on claim fills it. Main served the first burst and then never
+// refilled, so its other 16 creates built their namespace inline.
+//
+// The bursts wait for the queue, not the clock. This test used to fire the
+// creates 15 ms apart, each at its due time. A CPU-starved CI runner can
+// freeze the test process for tens of ms; after that the test fired every
+// create that had come due at once, more creates than warm slots, and the
+// extra ones built inline (6 of 20 on PR #1687). How fast the queue
+// refills under a steady stream is a question for BenchmarkRefillUnderBurst.
 func TestBurstIsServedFromTheWarmQueue(t *testing.T) {
-	c := burst{perSecond: 1000.0 / 15, claims: burstClaims, tick: refillTick, realize: time.Millisecond, refillOnClaim: true}
-	if misses := c.run(t); misses > burstClaims/4 {
-		t.Fatalf("%d of %d creates built their namespace inline; want at most %d", misses, burstClaims, burstClaims/4)
+	ctx := context.Background()
+	p := testPool(t, 64)
+	host := delayHost{FakeHost: NewFakeHost(), delay: time.Millisecond}
+	startRefiller(t, p, host, burstDepth)
+	h := NewRuntimeHandoff(p, host)
+	for b := 0; b < burstClaims/burstDepth; b++ {
+		waitPooled(t, p, burstDepth)
+		var (
+			wg     sync.WaitGroup
+			missed atomic.Int32
+		)
+		for i := 0; i < burstDepth; i++ {
+			id := fmt.Sprintf("burst-%02d", b*burstDepth+i)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				path, _, err := h.Provision(ctx, id)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if !strings.HasPrefix(filepath.Base(path), slotNamePrefix) {
+					missed.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if n := missed.Load(); n > 0 {
+			t.Fatalf("burst %d: %d of %d creates built their namespace inline; a burst the queue has room for must all be served warm", b, n, burstDepth)
+		}
 	}
 }
 
