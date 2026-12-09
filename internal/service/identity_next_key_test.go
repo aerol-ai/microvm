@@ -235,9 +235,10 @@ func TestUpkeepLostSeedMakesAKeyThatSignsAtOnce(t *testing.T) {
 	}
 }
 
-// A rotation never makes a next key active that this node cannot open: it
-// publishes a new one in its place and waits that one's lead out. A set
-// with no next key at all (written before next keys) is the same.
+// A rotation never makes a next key active that this node cannot open, or
+// whose time lies further ahead than any lead allows: it publishes a new
+// one in its place and waits that one's lead out. A set with no next key at
+// all (written before next keys) is the same.
 func TestRotateIdentityKeyPublishesAMissingNextKey(t *testing.T) {
 	h := newIdentityHarness(t)
 	h.svc.cfg.IdentityKeyLead = cloudidentity.DefaultNextKeyLead
@@ -261,9 +262,21 @@ func TestRotateIdentityKeyPublishesAMissingNextKey(t *testing.T) {
 	if _, err := h.st.WriteIdentityKeys(ctx, set.Generation, withForeign.Keys); err != nil {
 		t.Fatal(err)
 	}
+	// A next key that opens, stamped by a node whose clock ran a day and
+	// more ahead: it would hold every rotation off until then.
+	farAhead, err := cloudidentity.NewKeyRecord(mustRSAKey(t), now, h.svc.cipher.EncryptWithAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	farAhead.NotBeforeUnixNano = now.Add(cloudidentity.MaxNextKeyLead + time.Hour).UnixNano()
+	withFarAhead, err := set.WithPending(farAhead, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, keys := range map[string][]cloudidentity.KeyRecord{
-		"a next key this node cannot open": withForeign.Keys,
-		"no next key":                      {active},
+		"a next key this node cannot open":       withForeign.Keys,
+		"no next key":                            {active},
+		"a next key further ahead than any lead": withFarAhead.Keys,
 	} {
 		cur, _ := h.st.ReadIdentityKeys(ctx)
 		if _, err := h.st.WriteIdentityKeys(ctx, cur.Generation, keys); err != nil {
@@ -277,8 +290,8 @@ func TestRotateIdentityKeyPublishesAMissingNextKey(t *testing.T) {
 		got, _ := h.st.ReadIdentityKeys(ctx)
 		stillActive, _ := got.Active()
 		next, ok := got.Pending()
-		if stillActive.ID != active.ID || !ok || next.ID == foreign.ID || next.NotBeforeUnixNano != now.Add(cloudidentity.DefaultNextKeyLead).UnixNano() {
-			t.Fatalf("%s: active %s, next %+v; want the same active key and a new next key", name, stillActive.ID, next)
+		if stillActive.ID != active.ID || !ok || next.ID == foreign.ID || next.ID == farAhead.ID || next.NotBeforeUnixNano != now.Add(cloudidentity.DefaultNextKeyLead).UnixNano() {
+			t.Fatalf("%s: active %s, next %s (not before %d); want the same active key and a new next key", name, stillActive.ID, next.ID, next.NotBeforeUnixNano)
 		}
 		if signer, _ := h.svc.currentIdentitySigner(ctx); signer.signer.KeyID != active.ID {
 			t.Fatalf("%s: signing with %s", name, signer.signer.KeyID)

@@ -353,7 +353,9 @@ AerolVM keeps two keys ready: the **active key**, which signs every token, and t
 
 An operator rotates the key with `POST /v1/identity/keys/rotate`. The rotation makes the next key the active key, and adds a new next key to the list. The old key stays in the public key list for two hours, so tokens it signed keep working until they expire. The answer names the active key (`active_key_id`), the new next key (`next_key_id`), and the earliest time a rotation can make it sign (`next_key_from`).
 
-A next key can sign only after it has been in the list for the **lead time**: 15 minutes by default. If you rotate sooner, nothing changes. The call answers 409 and says when you can rotate again. This happens right after a rotation, and after you first install or upgrade AerolVM, when the first next key is added. The operator can set the lead time with `SB_IDENTITY_KEY_LEAD`, from `6m` to `24h`. Set the same value on every node.
+A next key can sign only after it has been in the list for the **lead time**: 15 minutes by default. If you rotate sooner, the active key does not change. The call answers 409 and says when you can rotate again. This happens right after a rotation, and after you first install or upgrade AerolVM, when the first next key is added. If there is no next key the rotation can use, for example one this node cannot open, the call first adds a new next key, then answers 409 with that key's time.
+
+The operator can set the lead time with `SB_IDENTITY_KEY_LEAD`, from `6m` to `24h`. Set the same value on every node. A new lead applies from the next key added after the change: a next key already in the list keeps its time. A long lead also delays an urgent rotation by up to that long, for example after you think a key leaked. So choose the shortest lead your copies allow.
 
 The lead time covers how long an old copy of the list can last. Each AerolVM node reads the keys again every 30 seconds, and the API lets clouds and proxies keep a copy of the list for up to five minutes. Fifteen minutes is that, with room to spare.
 
@@ -380,6 +382,7 @@ Some changes still make a key that signs at once, because nothing else can sign.
 | The servers lose their signing seed | The cluster went back to an older release, then forward again. No server can open the key, so the leader makes a new key that signs at once. |
 | You restore a backup made before the last key change | The backup's key comes back and signs at once. This happens on a single node too. A backup from before the switch to server signing changes the key twice: its old key comes back, then the cluster switches again and the leader makes another new key. |
 | You reinstall AerolVM, or its data is wiped | The new install makes a new key, which signs at once. |
+| You turn a single node into a cluster | The single node's keys stay in its own store. The cluster makes its first key, which signs at once. |
 
 A copy you make right after you install a new cluster can also go stale within minutes. Below cluster version 26 the switch to server signing replaces the first key at once. You cannot easily tell whether that will happen, so keep the copy schedule above: it covers that case within a few minutes.
 
@@ -392,7 +395,7 @@ A copy you make right after you install a new cluster can also go stale within m
 | 400 on `env` | `env` sets one of the identity variables to a different value. Remove it. |
 | 403 `not on this team's identity allow list` | Ask an admin to add the tag for your team. |
 | 403 `needs role admin or higher` | The tag needs an admin to create the sandbox. |
-| 409 `the next signing key has not been published long enough to sign` | A rotation came before the next key had been in the public key list for the lead time. Nothing changed. Rotate again after the time the message gives. |
+| 409 `the next signing key has not been published long enough to sign` | A rotation came before the next key had been in the public key list for the lead time. The active key did not change. Rotate again after the time the message gives. |
 | 503 | A cluster node runs an older AerolVM version, or the cluster cannot be reached right now. Try again. |
 
 <Aside type="note">

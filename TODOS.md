@@ -1084,6 +1084,31 @@ the skip.
 
 ---
 
+## A node cut off from the servers serves an old JWKS for up to 30 minutes (cloud identity, cluster)
+
+- **What:** a node keeps the key set it read last for up to 30 minutes
+  when it cannot read a new one (`identitySignerMaxStale` in
+  `internal/service/identity.go`), and serves the JWKS from it. That is
+  longer than the next key's lead time (15 minutes by default,
+  `SB_IDENTITY_KEY_LEAD`). If a rotation makes the next key sign while a
+  node is cut off, and a cloud reads the JWKS from that node, the cloud
+  can get a list without a key added since the node's last read. Tokens
+  that key signs then fail at the cloud for up to the cache time.
+- **Why it waits:** it needs a node cut off from every server long enough
+  for a next key to be added and then made active, and a cloud whose
+  JWKS fetch reaches that node (behind the same load balancer as the
+  others). The next key closed the common gap; this one was there before.
+- **Fix ideas:** the JWKS route answers 503 once its set is older than the
+  lead time minus 330 s (the 30 s re-read plus the 300 s cache), so a
+  cloud or proxy tries another node, and token signing keeps its own
+  30-minute window. Or cap `identitySignerMaxStale` for the JWKS at that
+  age only.
+- **Where to start:** `Service.IdentityJWKS` and `currentIdentityKeys` in
+  `internal/service/identity.go`; the route in `pkg/api/cloud_identity.go`.
+- **Effort:** human S / CC S. **Priority:** P3.
+
+---
+
 ## KVM Firecracker warm create on EKS sits at the 100 ms bar (Firecracker, EKS)
 
 - **What:** the go bar for KVM Firecracker on EKS machines with nested

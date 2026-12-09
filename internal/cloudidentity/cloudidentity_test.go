@@ -462,10 +462,11 @@ func firstUnretired(s KeySet) string {
 	return ""
 }
 
-// The next key is published but never counted as the active key, wherever
-// it sits in the set; a set holds at most one, and one that is also retired,
-// or the only unretired key, is refused. A record written before next keys
-// existed decodes as it always did.
+// The next key is published but never counted as the active key. A set
+// holds at most one, listed after the active key, since a build from before
+// next keys signs with the first key not retired. One that is also
+// retired, or the only unretired key, is refused too. A record written
+// before next keys existed decodes as it always did.
 func TestKeySetNextKeyValidate(t *testing.T) {
 	k := keys(t, 3)
 	now := time.Unix(1_800_000_000, 0)
@@ -478,7 +479,8 @@ func TestKeySetNextKeyValidate(t *testing.T) {
 		active string
 	}{
 		{"active then next", []KeyRecord{a, next}, true, a.ID},
-		{"next listed first", []KeyRecord{next, a}, true, a.ID},
+		{"next listed before the active key", []KeyRecord{next, a}, false, ""},
+		{"a retired key, the next key, then the active key", []KeyRecord{withRetired(m, now.UnixNano()), next, a}, false, ""},
 		{"next and a retired key", []KeyRecord{withRetired(m, now.UnixNano()), a, next}, true, a.ID},
 		{"only a next key", []KeyRecord{next}, false, ""},
 		{"two next keys", []KeyRecord{a, next, withNotBefore(m, now)}, false, ""},

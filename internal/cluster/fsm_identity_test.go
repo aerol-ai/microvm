@@ -355,6 +355,10 @@ func TestFSMIdentityNextKeyNeedsTheClusterVersion(t *testing.T) {
 		}
 	}
 	l.apply(activeCmd(identityPendingKeyFSMOpsVersion, identityPendingKeyFSMOpsVersion-1, "", 2))
+	// Listed before the active key, an older reader would sign with it.
+	if err := asApplyErr(l.putKeys(1, n, a)); !errors.Is(err, ErrIdentityInvalid) {
+		t.Fatalf("the next key listed first = %v, want ErrIdentityInvalid", err)
+	}
 	res, ok := l.putKeys(1, a, n).(identityKeysApplyResult)
 	if !ok || res.Keys.Generation != 2 {
 		t.Fatalf("a next key at version %d = %+v", identityPendingKeyFSMOpsVersion, res)

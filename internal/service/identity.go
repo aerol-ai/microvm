@@ -429,10 +429,15 @@ func (s *Service) newIdentityNextKeyRecord() (cloudidentity.KeyRecord, error) {
 }
 
 // identityNextKeyUsable reports whether this node may make rec the signing
-// key: it opens here, and once servers sign, it is one only servers hold. A
-// next key that fails either (sealed with the ring before servers signed,
-// or with a seed the servers lost) is replaced, never made active.
+// key: it opens here, once servers sign it is one only servers hold, and
+// its time is no further ahead than the longest lead. A next key that fails
+// any of these (sealed with the ring before servers signed, or with a seed
+// the servers lost, or stamped by a node whose clock had jumped ahead, which
+// would hold every rotation off until then) is replaced, never made active.
 func (s *Service) identityNextKeyUsable(rec cloudidentity.KeyRecord) bool {
+	if time.Unix(0, rec.NotBeforeUnixNano).Sub(s.identityNow()) > cloudidentity.MaxNextKeyLead {
+		return false
+	}
 	if rec.Seal != cloudidentity.SealServer {
 		if sealer, err := s.identityServerSealer(); err != nil || sealer != nil {
 			return false

@@ -178,10 +178,12 @@ func (s KeySet) Published(now time.Time) []KeyRecord {
 }
 
 // Validate checks the invariants every writer and the FSM apply rely on:
-// exactly one active key, at most one next key, and a next key is never
-// also retired (one that is not wanted is dropped: it never signed). An
-// empty set is valid: it is the state before the first key. A set written
-// before next keys existed has none, so it gets the same answer as it did.
+// exactly one active key, at most one next key, listed after the active
+// key, and a next key is never also retired (one that is not wanted is
+// dropped: it never signed). An empty set is valid: it is the state before
+// the first key. A set written before next keys existed has none, so it
+// gets the same answer as it did; and no writer has ever put a next key
+// before the active key, so refusing that order changes no old entry.
 func (s KeySet) Validate() error {
 	if len(s.Keys) > MaxKeys {
 		return ErrTooManyKeys
@@ -211,6 +213,11 @@ func (s KeySet) Validate() error {
 		case k.Active():
 			active++
 		case k.Pending():
+			// A build from before next keys signs with the first key not
+			// retired, so the next key must come after the active key.
+			if active == 0 {
+				return fmt.Errorf("%w: next key %s is listed before the active key", ErrKeySetInvalid, k.ID)
+			}
 			pending++
 		}
 	}

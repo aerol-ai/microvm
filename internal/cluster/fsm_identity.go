@@ -47,10 +47,6 @@ const (
 // older log, which holds no next key, applies as it always did.
 const identityPendingKeyFSMOpsVersion = 26
 
-// IdentityPendingKeyFSMOpsVersion is identityPendingKeyFSMOpsVersion for
-// other packages.
-const IdentityPendingKeyFSMOpsVersion = identityPendingKeyFSMOpsVersion
-
 var (
 	// ErrIdentityKeysConflict is a key-set write whose expected generation
 	// is stale: another node wrote first. Re-read and decide again.
