@@ -744,8 +744,8 @@ func TestExplicitDialFailure(t *testing.T) {
 		t.Fatalf("CONNECT = %d", code)
 	}
 	err := tls.Client(c, &tls.Config{ServerName: "pypi.org", InsecureSkipVerify: true}).Handshake() //nolint:gosec // test
-	if err == nil || !strings.Contains(err.Error(), "access denied") {
-		t.Fatalf("a failed :443 dial err = %v, want access_denied", err)
+	if err == nil || !strings.Contains(err.Error(), "internal error") {
+		t.Fatalf("a failed :443 dial err = %v, want internal_error: the policy allowed it, the dial failed", err)
 	}
 }
 

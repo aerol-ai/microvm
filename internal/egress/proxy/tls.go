@@ -12,10 +12,32 @@ import (
 
 // tlsAccessDenied is a fatal TLS alert record (level 2, description 49
 // access_denied), written by hand: the proxy never runs a TLS server, so a
-// denied client sees "access denied" instead of a reset (CEO D4/D10).
+// denied client sees "access denied" instead of a reset (CEO D4/D10). It
+// is for a policy refusal only: the network probe of `aerolvm k8s verify
+// --sealed-probe` counts exactly this alert as the target blocked
+// (internal/netprobe GatewayTLSAlert).
 var tlsAccessDenied = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x31}
 
-func writeTLSAlert(c net.Conn) { _, _ = c.Write(tlsAccessDenied) }
+// tlsInternalError is a fatal internal_error alert (description 80): the
+// policy let the connection through, but the proxy could not carry it (a
+// dial that failed, the upstream proxy, the connection cap, the inspector
+// gone). A client sees "internal error", not "access denied", and the
+// probe does not read it as a refusal: a dial that failed may be the
+// target's own reset, so it proves nothing.
+var tlsInternalError = []byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50}
+
+// writeTLSAlert writes the alert for reason: internal_error for a
+// connection the policy allowed and the proxy could not carry,
+// access_denied for every refusal.
+func writeTLSAlert(c net.Conn, reason string) { _, _ = c.Write(tlsAlertFor(reason)) }
+
+func tlsAlertFor(reason string) []byte {
+	switch reason {
+	case ReasonDialFailed, ReasonUpstreamProxy, ReasonConnCap, ReasonInspectUnavailable:
+		return tlsInternalError
+	}
+	return tlsAccessDenied
+}
 
 // serveTLS handles a redirected :443 connection.
 func (p *Proxy) serveTLS(c net.Conn, src egress.Source, dst netip.AddrPort) {
@@ -26,7 +48,7 @@ func (p *Proxy) serveTLS(c net.Conn, src egress.Source, dst netip.AddrPort) {
 	}
 	deny := func(reason, host string) {
 		p.observe(Decision{SandboxID: id, Host: host, Port: 443, Reason: reason, Mode: src.Mode})
-		writeTLSAlert(c)
+		writeTLSAlert(c, reason)
 		_ = c.Close()
 	}
 

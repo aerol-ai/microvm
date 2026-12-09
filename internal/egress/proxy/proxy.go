@@ -330,7 +330,7 @@ func (p *Proxy) handle(c net.Conn) {
 		// in-memory belt for races and failed nft writes (S3).
 		p.observe(Decision{SandboxID: id, Port: dst.Port(), Reason: ReasonBlocked, Mode: src.Mode})
 		if dst.Port() == 443 {
-			writeTLSAlert(c)
+			writeTLSAlert(c, ReasonBlocked)
 		}
 		_ = c.Close()
 		return
@@ -446,7 +446,7 @@ func (p *Proxy) overCapClose(c net.Conn, src egress.Source, port uint16) {
 		defer func() { <-p.overCap }()
 		_ = c.SetWriteDeadline(time.Now().Add(time.Second))
 		if port == 443 {
-			writeTLSAlert(c)
+			writeTLSAlert(c, ReasonConnCap)
 		} else {
 			_, _ = io.WriteString(c, "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\naerolvm egress policy: connection cap reached for this sandbox\n")
 		}
