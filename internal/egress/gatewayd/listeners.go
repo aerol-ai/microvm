@@ -113,8 +113,9 @@ func (b *bridgeListeners) bind(ip netip.Addr) (*bound, error) {
 	}
 	udp := &dns.Server{PacketConn: pc, Handler: b.dns}
 	tcp := &dns.Server{Listener: tcpLn, Handler: b.dns}
-	go func() { _ = udp.ActivateAndServe() }()
-	go func() { _ = tcp.ActivateAndServe() }()
+	udpDone, tcpDone := make(chan struct{}), make(chan struct{})
+	go func() { defer close(udpDone); _ = udp.ActivateAndServe() }()
+	go func() { defer close(tcpDone); _ = tcp.ActivateAndServe() }()
 	go b.serve(proxyLn)
 	bd := &bound{ip: ip, dnsUDP: udp, dnsTCP: tcp, proxyLn: proxyLn,
 		addrs: []string{"udp:" + pc.LocalAddr().String(), "tcp:" + tcpLn.Addr().String(), "proxy:" + proxyLn.Addr().String()}}
@@ -127,6 +128,17 @@ func (b *bridgeListeners) bind(ip netip.Addr) (*bound, error) {
 		_ = pc.Close()
 		_ = tcpLn.Close()
 		_ = proxyLn.Close()
+		// The closes above do not prove the socket is gone. A stopped UDP
+		// server's own goroutine closes its socket too, last (miekg/dns
+		// serveUDP), and of several Close calls on one socket only the
+		// first waits until it is closed; the others return at once
+		// (internal/poll FD.Close). When the server's close came first,
+		// this one returned while 127.0.0.1:port was still bound, and a
+		// move to the wildcard on the same port failed with "address
+		// already in use" (CI run 48222796354). The goroutines end
+		// promptly: the servers are stopped and their sockets closed.
+		<-udpDone
+		<-tcpDone
 	}
 	b.log.Info("egress: listeners bound", "ip", ip, "dns_port", b.dnsPort, "proxy_port", b.proxyPort)
 	return bd, nil
