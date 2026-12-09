@@ -225,6 +225,13 @@ func (d *Driver) tryAcquireWarm(
 			d.logger.Warn("firecracker create: warm acquire rollback after tap transfer failure (handle shutdown)",
 				"sandbox_id", sandboxID, "slot_id", slot.ID, "error", sErr)
 		}
+		// The transfer refuses an ID that holds a slot already: a VM that
+		// did not stop may hold it (vm_hold.go). Say so, as the cold path
+		// does (a capacity error: retry shortly), not as a plain error.
+		// Only here, on a failed transfer: a warm hit pays nothing for it.
+		if held := d.heldIDError(sandboxID); held != nil {
+			return nil, false, held
+		}
 		return nil, false, fmt.Errorf("firecracker runtime: warm tap transfer %s -> %s: %w", slot.ID, sandboxID, err)
 	}
 	tapSlot = transferredSlot

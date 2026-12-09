@@ -140,9 +140,15 @@ func k8sSealedRuleName() string {
 	return strings.Replace(k8sRuleProbe, "<runtime>", k8sSealedRuntime, 1)
 }
 
-// k8sSealedProbeHint ends the address probe's skip of a sealed pool: what
-// to do about it, or where the sealed probe's answer is.
-func k8sSealedProbeHint(o k8sVerifyOptions) string {
+// k8sSealedProbeHint ends the address probe's skip of confidential pools
+// when one of them runs the sealed profile, or may (k8sSealedPoolsFor):
+// what to do about it, or where the sealed probe's answer is. A skip of
+// open pools only gets none, as the sealed probe's create never lands
+// there.
+func k8sSealedProbeHint(o k8sVerifyOptions, pods []k8sPod) string {
+	if sealed, unknown := k8sSealedPoolsFor(pods); len(sealed) == 0 && len(unknown) == 0 {
+		return ""
+	}
 	if o.sealedProbe {
 		return "; the sealed probe tests it from inside a sealed sandbox (" + k8sSealedRuleName() + ")"
 	}
@@ -455,6 +461,64 @@ func k8sSealedImage(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 	return repo + "@" + signed, nil
 }
 
+// k8sSealedPoolsFor is which worker pools the sealed probe can test, by
+// the workers' settings, each list sorted: pools whose workers run
+// firecracker-nitro only as sealed confidential sandboxes, and pools
+// whose settings the pod spec does not show (k8sAgentSettingRead). A node
+// runs one profile, and a create's profile only steers placement
+// (models.ConfidentialRequest), so the probe's sealed create lands only
+// on a sealed pool. k8sProbePoolsFor does not split confidential pools by
+// profile, as the address probe's plain create lands on neither.
+func k8sSealedPoolsFor(pods []k8sPod) (sealed, unknown []string) {
+	s, u := map[string]bool{}, map[string]bool{}
+	for _, p := range pods {
+		if p.Metadata.Labels[k8sComponent] != "worker" {
+			continue
+		}
+		pool := cmp.Or(p.Metadata.Labels["aerolvm.io/pool"], "(single mode)")
+		if offers, known := p.k8sOffersNitro(); !known {
+			u[pool] = true
+			continue
+		} else if !offers {
+			continue
+		}
+		if conf, known := p.k8sConfidentialNitro(); !known {
+			u[pool] = true
+			continue
+		} else if !conf {
+			continue
+		}
+		switch isSealed, known := p.k8sSealedProfile(); {
+		case !known:
+			u[pool] = true
+		case isSealed:
+			s[pool] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(s)), slices.Sorted(maps.Keys(u))
+}
+
+// k8sSealedProfile reports a confidential Nitro worker that runs the
+// sealed profile, by sandboxd's own rule: SB_FIRECRACKER_NITRO_PROFILE,
+// or without it sealed on a node with the customer's KMS key
+// (confidential.DefaultNodeProfile). known is false when a setting that
+// decides it is not in the pod spec: then the sealed probe is still made,
+// and the server's answer decides.
+func (p k8sPod) k8sSealedProfile() (sealed, known bool) {
+	profile, ok := p.k8sAgentSettingRead(confidential.EnvNitroProfile)
+	if !ok {
+		return false, false
+	}
+	if profile = strings.ToLower(strings.TrimSpace(profile)); profile == "" {
+		kms, ok := p.k8sAgentSettingRead(confidential.EnvKMSKeyARN)
+		if !ok {
+			return false, false
+		}
+		profile = confidential.DefaultNodeProfile(kms)
+	}
+	return profile == confidential.ProfileSealed, true
+}
+
 // k8sSealedPoolKMS is what the sealed pools' settings say of their KMS key
 // and issuer, for PCR19: known only when the settings show both, the same
 // in every sealed pool (the probe may land in any). kms is whether any
@@ -518,13 +582,13 @@ func k8sSealedProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyO
 		return k8sCheck{Name: name, Result: k8sFail, Detail: fmt.Sprintf(format, args...)}
 	}
 	notProven := func(why string) k8sCheck { return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + why} }
-	pools := k8sProbePoolsFor(pods, models.RuntimeFirecrackerNitro)
-	if len(pools.sealed) == 0 && len(pools.unknown) == 0 {
+	sealed, unknown := k8sSealedPoolsFor(pods)
+	if len(sealed) == 0 && len(unknown) == 0 {
 		return k8sCheck{Name: name, Result: k8sSkip, Detail: "no worker pool runs sealed confidential firecracker-nitro sandboxes (read from the workers' settings), so there is nothing for the sealed probe to test"}
 	}
-	key, issuer, kmsKnown, kms := k8sSealedPoolKMS(pods, pools.sealed)
+	key, issuer, kmsKnown, kms := k8sSealedPoolKMS(pods, sealed)
 	if kms && o.sealedProbeRoleARN == "" {
-		return fail("%s gets its disk keys from KMS, so the probe's sandbox needs an AWS role: pass --role-tag and --aws-role-arn (the role your key policy names, with a role tag your token may use)", k8sPoolNames(pools.sealed, "runs"))
+		return fail("%s gets its disk keys from KMS, so the probe's sandbox needs an AWS role: pass --role-tag and --aws-role-arn (the role your key policy names, with a role tag your token may use)", k8sPoolNames(sealed, "runs"))
 	}
 	image, err := k8sSealedImage(ctx, env, pods, o)
 	if err != nil {

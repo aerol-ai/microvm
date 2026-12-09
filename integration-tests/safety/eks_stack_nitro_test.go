@@ -148,7 +148,9 @@ func TestEKSStackNitroPool(t *testing.T) {
 	if show < 0 || apply < 0 || show > apply {
 		t.Errorf("the chart is not checked for Nitro before the Nitro NodePool (show at %d, apply at %d)", show, apply)
 	}
-	if !strings.Contains(run.log, "-f /tmp/values.yaml -f /tmp/values-nitro.yaml --wait") {
+	// The stack's own values, the default RaftLogDisk's, then Nitro's: its
+	// workerPools list replaces the stack's.
+	if !strings.Contains(run.log, "-f /tmp/values.yaml -f /tmp/values-raft-log.yaml -f /tmp/values-nitro.yaml --wait") {
 		t.Errorf("helm is not given the Nitro values after the stack's own:\n%s", run.log)
 	}
 	nv := eksHelmValues(t, run.log, "/tmp/values-nitro.yaml")

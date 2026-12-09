@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -96,8 +98,14 @@ func newReapHarness(t *testing.T) *reapHarness {
 // capacity reservation: the three things a reap releases.
 func (h *reapHarness) seed(t *testing.T, sb *models.Sandbox, hostPort int) {
 	t.Helper()
+	h.seedAt(t, sb, hostPort, time.Now().UTC())
+}
+
+// seedAt is seed with the row created at now: reconcile walks rows newest
+// first (store.List).
+func (h *reapHarness) seedAt(t *testing.T, sb *models.Sandbox, hostPort int, now time.Time) {
+	t.Helper()
 	ctx := context.Background()
-	now := time.Now().UTC()
 	sb.Image = "ubuntu:22.04"
 	sb.CPU, sb.MemoryMB = 1, 512
 	sb.AuditIncarnationID = "inc-" + sb.ID
@@ -286,6 +294,55 @@ func TestReconcileReapsOnDefinitiveNotFound(t *testing.T) {
 				t.Fatalf("runtime Destroy calls = %v, want destroy=%v", tc.rt.destroyIDs, tc.wantDestroy)
 			}
 		})
+	}
+}
+
+// A Firecracker VM that will not stop must not stop reconcile for the rest
+// of the node. The driver answers Inspect for a held VM with an error (its
+// errVMStuck, a capacity error), not "gone": that row is kept and never
+// reaped. A teardown that fails anyway (here an older driver's (nil, nil)
+// answer, then a Destroy that fails while the VM may run) keeps only its
+// own row. Before, that Destroy's error ended the pass: the rows after it,
+// every runtime's orphan sweep and the mount sweep did not run.
+func TestReconcileGoesOnPastAVMThatWillNotStop(t *testing.T) {
+	ctx := context.Background()
+	h := newReapHarness(t)
+	stuck := fmt.Errorf("firecracker runtime: the sandbox's microVM did not stop and still holds its TAP slot (fake): %w", capacity.ErrCapacityExceeded)
+	fc := &fakeReconcileRuntime{
+		managed:      map[string]*models.SandboxRuntimeState{},
+		registryMiss: true,
+		allowDestroy: true,
+		inspectErrs:  map[string]error{"sb-held": stuck},
+		destroyErrs:  map[string]error{"sb-failing": stuck},
+	}
+	h.svc.firecracker = fc
+	h.docker.allowDestroy = true
+	h.docker.managed["sb-orphan"] = &models.SandboxRuntimeState{SandboxID: "sb-orphan", ContainerID: "ctr-orphan", Status: models.SandboxStatusStarted}
+	// Newest first: the failing teardown and the held VM come before the
+	// row that is really gone.
+	base := time.Now().UTC()
+	for i, id := range []string{"sb-gone", "sb-held", "sb-failing"} {
+		sb := &models.Sandbox{ID: id, Runtime: models.RuntimeFirecracker, Status: models.SandboxStatusStarted, ContainerIP: fmt.Sprintf("172.16.%d.2", i+1)}
+		h.seedAt(t, sb, 22800+i, base.Add(time.Duration(i-3)*time.Minute))
+	}
+
+	if err := h.svc.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	for _, id := range []string{"sb-held", "sb-failing"} {
+		if got, err := h.st.Get(ctx, id); err != nil || got.Status != models.SandboxStatusStarted {
+			t.Fatalf("%s: row %+v, err %v; want it kept as it was", id, got, err)
+		}
+	}
+	if _, err := h.st.Get(ctx, "sb-gone"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the gone sandbox after the stuck ones was not reaped: %v", err)
+	}
+	if !slices.Contains(fc.destroyIDs, "sb-gone") || slices.Contains(fc.destroyIDs, "sb-held") {
+		t.Fatalf("Firecracker destroys %v: want sb-gone, and never the held VM", fc.destroyIDs)
+	}
+	if !slices.Contains(h.docker.destroyIDs, "sb-orphan") {
+		t.Fatalf("the orphan sweep did not run: docker destroys %v", h.docker.destroyIDs)
 	}
 }
 
