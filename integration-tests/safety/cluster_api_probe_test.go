@@ -29,6 +29,11 @@ type apiProbe struct {
 	// allow-list ("" = ip/32).
 	ip, later, cidr string
 	wait, round     string
+	// roundClock makes `date +%s` count the probe's rounds, not seconds
+	// (the dig stub counts a round per A query): a round then lasts one
+	// "second" however long its stubs take, so the number of rounds that
+	// fit in wait is the same on a loaded machine as on an idle one.
+	roundClock bool
 	// helm replaces the stub Helm's body (after its version answer);
 	// env adds to cluster.sh's environment.
 	helm string
@@ -125,6 +130,12 @@ case "$*" in *"--tls-server-name ABCD1234.yl4.us-east-1.eks.amazonaws.com"*"get 
 		"helm": `case "$1" in version) echo v3.20.2+g8fb76d6; exit 0 ;; esac
 echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 	}
+	if p.roundClock {
+		stubs["date"] = `case "$*" in
+  +%s) echo $(( 1000000000 + $(cat "$STUB_DIR/round" 2>/dev/null || echo 0) )) ;;
+  *) exec /bin/date "$@" ;;
+esac`
+	}
 	for n, b := range stubs {
 		if err := os.WriteFile(filepath.Join(bin, n), []byte("#!/bin/sh\n"+b+"\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -201,7 +212,10 @@ func TestClusterUpWaitsForEveryAPIAddress(t *testing.T) {
 		}
 	})
 	t.Run("one address never answers", func(t *testing.T) {
-		r := runClusterUp(t, apiProbe{dns: "1 " + a + " " + b, tcp: a + " 1", api: a + " 1", wait: "3"})
+		// The round clock: three rounds in a wait of 3, however slow the
+		// machine. On wall time a round slower than 1 s left room for two
+		// only, and the "round 3" line never came (a CI flake).
+		r := runClusterUp(t, apiProbe{dns: "1 " + a + " " + b, tcp: a + " 1", api: a + " 1", wait: "3", roundClock: true})
 		failedNaming(t, r, b)
 		if !strings.Contains(r.out, "(waited 3s") || !strings.Contains(r.out, "round 3: answers: "+a+"; does not answer: "+b+" (no TCP connect on 443); clean rounds in a row: 0 of 3") {
 			t.Errorf("it did not keep trying, or did not log each round:\n%s", r.out)
