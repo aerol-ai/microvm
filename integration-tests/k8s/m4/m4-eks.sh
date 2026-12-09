@@ -83,7 +83,7 @@
 # Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M4_CEILING (8),
 # M4_COST_LIMIT (5.5), M4_TTL_HOURS (4), M4_KEEP (0|1), M4_TEARDOWN_ON_EXIT
 # (0|1), HELM (a Helm 3.8+), M4_RUNTIME_CLASS (isolated-sandbox), M4_TYPES
-# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (60),
+# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (200),
 # M4_N1_COLD (30), M4_N1_WARM (30), M4_N1_BURST (10), M4_N1_EXEC (20),
 # M4_N1_COLD_CPU (1), M4_N1_MEMORY_MB (512), M4_N1_PHASE_WAIT (1500),
 # M4_PROOF_MEMORY_MB (512), M4_ROOM_WAIT (600, seconds), M4_GW_PORT (21420,
@@ -120,7 +120,14 @@ types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
 # m4p-1205b (16 CPUs) and m4p-1205d (20) N1's parked pods held machines,
 # and a create in the zone with no room got no pod.
 max_cpu="${M4_MAX_CPU:-20}"
-disk="${M4_DISK_GIB:-60}"
+# Each machine's disk (nodes.yaml), in GiB. A sandbox pod asks for its
+# whole disk (10 GiB by default), and so does each parked warm-pool pod,
+# so at 60 GiB about 5 fit on a machine whose 4 CPUs hold about 14 to 15
+# at 0.25 CPU. In run m4p-1205f a burst then waited about 45 s for a new
+# machine with CPU to spare ("Insufficient ephemeral-storage"), and so did
+# the pool's refill pod. At 200 about 17 fit (the kubelet keeps back a
+# tenth and 1 GiB on Amazon Linux 2023), so CPU still runs out first.
+disk="${M4_DISK_GIB:-200}"
 ttl_h="${M4_TTL_HOURS:-4}"
 [[ "$class" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || bad "M4_RUNTIME_CLASS \"$class\" is not a RuntimeClass name"
 [[ "$types" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large(,[a-z][a-z0-9-]*\.[0-9]*x?large)*$ ]] ||
@@ -239,7 +246,7 @@ plan() {
 
 # --- estimate and up ---------------------------------------------------------------
 step_estimate() {
-  python3 -I "$HERE/cost.py" --ceiling "${M4_CEILING:-8}" --ttl-hours "$ttl_h" --types "$types" --max-cpu "$max_cpu" \
+  python3 -I "$HERE/cost.py" --ceiling "${M4_CEILING:-8}" --ttl-hours "$ttl_h" --types "$types" --max-cpu "$max_cpu" --disk-gib "$disk" \
     --json "$sd/estimate.json" | tee "$sd/estimate.txt"
 }
 step_up() {
@@ -786,7 +793,7 @@ cost_check() {
   [[ "$dry" == 1 ]] && { echo "dry-run: (cost check after $1)" >&2; return 0; }
   echo "$1" >> "$sd/done-steps"
   local out rc=0
-  out="$(python3 -I "$HERE/cost.py" --running --limit "${M4_COST_LIMIT:-5.5}" --types "$types" --max-cpu "$max_cpu" \
+  out="$(python3 -I "$HERE/cost.py" --running --limit "${M4_COST_LIMIT:-5.5}" --types "$types" --max-cpu "$max_cpu" --disk-gib "$disk" \
     --cell-start "$(cat "$sd/cost-start" 2>/dev/null || echo 0)" --cell-end "$(cat "$sd/cost-end" 2>/dev/null || echo 0)" \
     --done "$(paste -sd, "$sd/done-steps")" --plan "$(IFS=,; echo "${steps[*]}")")" || rc=$?
   say "after $1: $out"

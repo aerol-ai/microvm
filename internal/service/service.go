@@ -2356,6 +2356,16 @@ func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxReq
 	if err := s.checkConfidentialCreate(&req, idOverride); err != nil {
 		return nil, err
 	}
+	// A firecracker-nitro create without the field: no command, and not on
+	// a confidential node (confidential.go). Field reads only. A failover
+	// recreate or a move replays a spec whose node placement chose (a
+	// sandbox a server recorded as confidential goes back to a
+	// confidential node): refusing it would only lose the sandbox.
+	if !isStoredSpecReplay(ctx) {
+		if err := s.refuseNitroPlainCreate(&req); err != nil {
+			return nil, err
+		}
+	}
 	clock.Mark("svc_validate")
 
 	// Owner attribution: a validated user token stamps its account onto the
@@ -7545,7 +7555,18 @@ func (s *Service) Reconcile(ctx context.Context) error {
 					return err
 				}
 				if err := rt.Destroy(s.gatewayReleaserCtx(ctx, sandbox, false), sandbox); err != nil {
-					return err
+					// One sandbox's failed teardown keeps its own row for the
+					// next pass and ends nothing else: returning here ended
+					// the pass, so the later rows, every runtime's orphan
+					// sweep and the mount sweep never ran while it failed (a
+					// Firecracker VM that will not stop fails every Destroy
+					// until it is gone).
+					if ctx.Err() != nil {
+						return err
+					}
+					s.logger.Warn("reconcile: teardown of a gone sandbox failed; row kept for the next pass",
+						"sandbox_id", sandbox.ID, "error", err)
+					continue
 				}
 			}
 			if s.mounts != nil {
