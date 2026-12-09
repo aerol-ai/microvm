@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
@@ -554,5 +555,83 @@ func TestRebuildHolderCompletesAFirecrackerHolder(t *testing.T) {
 	rt.pmu.Unlock()
 	if !slices.ContainsFunc(applied, func(v []string) bool { return slices.Equal(v, []string{"1.1.1.0/24"}) }) {
 		t.Fatalf("the holder's stored policy was not applied: %v", applied)
+	}
+}
+
+// inspectErrFC is the Firecracker-shaped runtime whose Inspect fails, as
+// the driver's does for a held VM.
+type inspectErrFC struct {
+	firewalledFC
+	err error
+}
+
+func (f inspectErrFC) Inspect(context.Context, string) (*models.SandboxRuntimeState, error) {
+	return nil, f.err
+}
+
+// runningAt is what the policy retry and the holder rebuild trust before
+// they act on an address: started, at that address. Only a runtime whose
+// Inspect never reports an address (the Firecracker driver) counts
+// "started" with none as running there. A stopped container, which a
+// Docker-shaped runtime reports with no address, never counts, and neither
+// does a stopped, gone or held VM.
+func TestRunningAt(t *testing.T) {
+	ctx := context.Background()
+	state := func(st models.SandboxStatus, ip string) *models.SandboxRuntimeState {
+		return &models.SandboxRuntimeState{Status: st, ContainerIP: ip}
+	}
+	started, stopped := models.SandboxStatusStarted, models.SandboxStatusStopped
+	for _, tc := range []struct {
+		name string
+		fc   bool
+		// answer is Inspect's state; nil: the runtime does not have it.
+		answer *models.SandboxRuntimeState
+		err    error
+		// noRowIP: the row records no address either.
+		noRowIP bool
+		// noDriver: a Firecracker sandbox, with no Firecracker driver registered.
+		noDriver bool
+		want     bool
+	}{
+		{name: "started at its address", answer: state(started, policyIP), want: true},
+		{name: "started at another address", answer: state(started, "10.0.0.99")},
+		{name: "stopped, no address (a stopped container)", answer: state(stopped, "")},
+		{name: "stopped at its address", answer: state(stopped, policyIP)},
+		{name: "started, no address, from a runtime that reports addresses", answer: state(started, "")},
+		{name: "started, no address, and the row has none either", answer: state(started, ""), noRowIP: true, want: true},
+		{name: "gone"},
+		{name: "no driver registered for its runtime", noDriver: true, answer: state(started, policyIP)},
+		{name: "firecracker: started, no address", fc: true, answer: state(started, ""), want: true},
+		{name: "firecracker: stopped, no address", fc: true, answer: state(stopped, "")},
+		{name: "firecracker: started at another address", fc: true, answer: state(started, "10.0.0.99")},
+		{name: "firecracker: gone", fc: true},
+		{name: "firecracker: held (an error)", fc: true, err: errFakeStuck},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, rt := newPolicyHarness(t)
+			sbRuntime := models.RuntimeDocker
+			if tc.noDriver {
+				sbRuntime = models.RuntimeFirecracker
+			}
+			if tc.fc {
+				svc.cfg.EnableFirecracker = true
+				sbRuntime = models.RuntimeFirecracker
+				var fc runtime.Runtime = firewalledFC{rt}
+				if tc.err != nil {
+					fc = inspectErrFC{firewalledFC{rt}, tc.err}
+				}
+				svc.SetFirecrackerRuntime(fc)
+			}
+			sb := seedPolicySandbox(t, svc, models.Sandbox{Runtime: sbRuntime})
+			if tc.noRowIP {
+				sb.ContainerIP = ""
+			}
+			if tc.answer != nil {
+				rt.setInspect(svc.runtimeRef(sb), tc.answer)
+			}
+			if got := svc.runningAt(ctx, sb); got != tc.want {
+				t.Fatalf("runningAt = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
