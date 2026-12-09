@@ -337,6 +337,55 @@ func TestFirecrackerVMMPool(t *testing.T) {
 		}
 	})
 
+	t.Run("release_by_id_releases_that_row_only", func(t *testing.T) {
+		st := newTestStore(t)
+		now := time.Now().UTC()
+		seedSlot(t, st, "vmms-a", "tpl-a", now)
+		loadSlot(t, st, "vmms-a", 3, now)
+		seedSlot(t, st, "vmms-b", "tpl-a", now)
+		loadSlot(t, st, "vmms-b", 4, now)
+		a, err := st.AllocateFirecrackerVMMSlot(ctx, "tpl-a", "sb1", now)
+		if err != nil {
+			t.Fatalf("allocate sb1: %v", err)
+		}
+		b, err := st.AllocateFirecrackerVMMSlot(ctx, "tpl-a", "sb2", now)
+		if err != nil {
+			t.Fatalf("allocate sb2: %v", err)
+		}
+		if err := st.ReleaseFirecrackerVMMSlotByID(ctx, "", "sb1", now); err == nil {
+			t.Fatal("release with no slot id succeeded")
+		}
+		if err := st.ReleaseFirecrackerVMMSlotByID(ctx, a.ID, "", now); err == nil {
+			t.Fatal("release with no sandbox id succeeded")
+		}
+		// Another sandbox's ID never releases the row.
+		if err := st.ReleaseFirecrackerVMMSlotByID(ctx, a.ID, "sb2", now); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := st.GetFirecrackerVMMSlotByID(ctx, a.ID); got == nil || got.Status != FirecrackerVMMSlotStatusAllocated {
+			t.Fatalf("%s after a release under another sandbox = %+v, want allocated", a.ID, got)
+		}
+		if err := st.ReleaseFirecrackerVMMSlotByID(ctx, a.ID, "sb1", now); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := st.GetFirecrackerVMMSlotByID(ctx, a.ID); got == nil || got.Status != FirecrackerVMMSlotStatusReleased || got.SandboxID != "" {
+			t.Fatalf("%s after its release = %+v, want released with no sandbox", a.ID, got)
+		}
+		if got, _ := st.GetFirecrackerVMMSlotByID(ctx, b.ID); got == nil || got.Status != FirecrackerVMMSlotStatusAllocated {
+			t.Fatalf("the other row %s = %+v, want still allocated", b.ID, got)
+		}
+		// Idempotent: the row is released already.
+		if err := st.ReleaseFirecrackerVMMSlotByID(ctx, a.ID, "sb1", now); err != nil {
+			t.Fatalf("a second release: %v", err)
+		}
+		// A store that cannot write says so.
+		closed := newTestStore(t)
+		_ = closed.Close()
+		if err := closed.ReleaseFirecrackerVMMSlotByID(ctx, a.ID, "sb1", now); err == nil {
+			t.Fatal("a release on a closed store succeeded")
+		}
+	})
+
 	t.Run("release_is_idempotent_and_status_gated", func(t *testing.T) {
 		st := newTestStore(t)
 		now := time.Now().UTC()

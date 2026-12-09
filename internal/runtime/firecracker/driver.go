@@ -315,6 +315,11 @@ type Config struct {
 	// internal/config.Config.FirecrackerOverlayEnabled. When false,
 	// Create rejects any request with OverlaySizeGB > 0.
 	OverlayEnabled bool
+	// CommandFromSnapshot lets a KVM create with a container_command take
+	// the warm pool or the template's snapshot, sending the command over
+	// vsock after the claim (guest_command.go). Off: such a create boots.
+	// Mirrors internal/config.Config.FirecrackerCommandFromSnapshot.
+	CommandFromSnapshot bool
 	// OverlayMkfs makes the driver run mkfs.ext4 -F on each per-
 	// sandbox overlay.ext4 right after sparse allocation. Mirrors
 	// internal/config.Config.FirecrackerOverlayMkfs. Off by default —
@@ -393,6 +398,7 @@ func FromDaemonConfig(c config.Config) Config {
 		SnapshotVerifyOnLoad:  c.FirecrackerSnapshotVerifyOnLoad,
 		SnapshotVerifyMode:    c.FirecrackerSnapshotVerifyMode,
 		OverlayEnabled:        c.FirecrackerOverlayEnabled,
+		CommandFromSnapshot:   c.FirecrackerCommandFromSnapshot,
 		OverlayMkfs:           c.FirecrackerOverlayMkfs,
 		Mkfs4Bin:              c.FirecrackerMkfs4Bin,
 		TemplateOverlayGB:     c.FirecrackerTemplateOverlayGB,
@@ -609,8 +615,10 @@ func methodNotImplemented(method string) error {
 // A KVM request with a container_command cold-boots (no warm pool, no
 // snapshot load; a template with a snapshot boots its snapshot VM's disks)
 // and adds one more round trip, start_command (the fc_command stage), and
-// for a template's writable root one more, root_overlay; a request without
-// one adds nothing (guest_command.go).
+// for a template's writable root one more, root_overlay. With
+// CommandFromSnapshot on it takes the warm pool or the snapshot instead, and
+// adds only start_command, carrying the argv. A request without one adds
+// nothing, on either setting (guest_command.go).
 // Every successful create records that its agent holds no port list
 // (allowed_ports.go): one map write under its own lock, no I/O.
 func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sandboxID, toolboxToken string, binds []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
@@ -783,13 +791,14 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 		if err != nil {
 			return nil, fmt.Errorf("firecracker runtime: template %q resolve: %w", req.TemplateID, err)
 		}
-		// The snapshot's toolboxd started without this command, and only a
-		// boot can hand it one: boot the template's disks as its snapshot
-		// VM had them (Step 3, guest_command.go). The warm pool, which
-		// holds the same snapshot, is skipped too (tryAcquireWarm). The
-		// stale-template note is about the snapshot's CPU, which a boot
-		// does not use.
-		templateBooted = runCommand && earlySnap != nil && earlySnap.HasSnapshot
+		// The snapshot's toolboxd started without this command. With
+		// CommandFromSnapshot off, only a boot hands it one: boot the
+		// template's disks as its snapshot VM had them (Step 3,
+		// guest_command.go), and skip the warm pool, which holds the same
+		// snapshot (tryAcquireWarm). On, the snapshot is loaded and the
+		// command goes over vsock (Step 8e). The stale-template note is
+		// about the snapshot's CPU, which a boot does not use.
+		templateBooted = d.bootsForCommand(req) && earlySnap != nil && earlySnap.HasSnapshot
 		if !templateBooted {
 			d.noteStaleTemplate(earlySnap)
 		}
@@ -1310,9 +1319,17 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	// device is fully visible.
 	postCtx, cancel := context.WithTimeout(ctx, d.cfg.PostResumeTimeout)
 	postResumeStart := time.Now()
-	postErr := d.sendVsockOp(postCtx, vsockPath, handshakeCID, "post_resume", postResumeData(slot))
+	postErr := d.sendPostResume(postCtx, vsockPath, handshakeCID, postResumeData(slot), snapshotLoadPath && d.runsGuestCommand(req))
 	timing.RecordStage("fc_post_resume", time.Since(postResumeStart))
 	cancel()
+	if postErr != nil && snapshotLoadPath && d.runsGuestCommand(req) {
+		// A snapshot clone that runs the sandbox's command must have been
+		// reseeded first (sent and acked: sendPostResume), or the program
+		// starts on the template's clock and RNG state, with no new clone
+		// generation: the create fails and the deferred cleanups end the
+		// VM. A cold boot, or a clone with no command, goes on as before.
+		return nil, fmt.Errorf("firecracker runtime: post_resume before the sandbox's command: %w", postErr)
+	}
 	if postErr != nil {
 		d.logger.Warn("firecracker create: post_resume send failed (continuing)",
 			"sandbox_id", allocID, "snapshot_load", snapshotLoadPath, "error", postErr)
@@ -1339,16 +1356,17 @@ func (d *Driver) create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if err := d.adoptGuest(ctx, vsockPath, handshakeCID, allocID, toolboxToken, adoptRemedyCreate); err != nil {
 		return nil, err
 	}
-	// Step 8e: the create's container_command, which the agent has held
-	// since boot, starts now that the agent has the env and the identity
-	// (guest_command.go). Nothing is sent without one. A template boot
-	// first makes sure the guest's root is writable, as a snapshot
-	// clone's is, so the command never runs on a read-only root.
+	// Step 8e: the create's container_command starts now that the agent has
+	// the env and the identity (guest_command.go). Nothing is sent without
+	// one. A booted guest has held it since boot; a template boot first
+	// makes sure the guest's root is writable, as a snapshot clone's is, so
+	// the command never runs on a read-only root. A snapshot clone
+	// (CommandFromSnapshot on) gets it in the op.
 	if runCommand {
 		if err := d.checkTemplateRoot(ctx, vsockPath, handshakeCID, boot); err != nil {
 			return nil, err
 		}
-		if err := d.startGuestCommand(ctx, vsockPath, handshakeCID, allocID, req.ContainerCommand); err != nil {
+		if err := d.startGuestCommand(ctx, vsockPath, handshakeCID, allocID, req.ContainerCommand, !snapshotLoadPath); err != nil {
 			return nil, err
 		}
 	}
@@ -2154,6 +2172,11 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 func (d *Driver) Resize(_ context.Context, _ string, _ models.ResizeSandboxRequest) error {
 	return methodNotImplemented("Resize")
 }
+
+// InspectReportsAddress implements runtime.InspectAddressReporter: Inspect
+// never reports the guest IP (the TAP slot holds it, in the store). Its
+// "started" is the VM registered under that sandbox ID.
+func (d *Driver) InspectReportsAddress() bool { return false }
 
 // Inspect returns the runtime state of a single VMM. Cheap: one GET /
 // against the API socket. Returns nil/nil when the sandbox isn't in

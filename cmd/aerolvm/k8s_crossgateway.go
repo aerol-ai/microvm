@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -32,10 +33,18 @@ import (
 //
 // It stays bounded on a large cell. One read of the AerolNodes ranks the
 // workers by the sandboxes they report; at most k8sCrossMaxWorkers of them
-// are tried; the two reads of sandbox pods (before and after) ask for
-// those workers' pods only. The tries run at the same time in one probe
-// sandbox, so the probe takes about one DNS timeout (5 s, k8sCrossTryBound
-// at most).
+// are tried; the reads of sandbox pods (before and after) ask for those
+// workers' pods only. The tries run at the same time in one probe sandbox,
+// so the probe takes about one DNS timeout (5 s, k8sCrossTryBound at most).
+//
+// On a quiet cluster no other worker runs a sandbox, so nothing could be
+// proven. Then verify makes a second probe sandbox on another worker
+// (k8sCrossSecond) and holds it through the probe, so the wall has a
+// sandbox to be proven against. That costs one more create and delete, a
+// read of each of the two probe pods, and one more read of the tried
+// workers' sandbox pods. Where another worker already runs a sandbox, no
+// second one is made: with one busy worker, the probe's pod is read to
+// tell it is not that one; with two, not even that.
 
 const (
 	k8sRuleCrossGateway = "in pod mode, a sandbox reaches its own worker's egress gateway and no other worker's"
@@ -59,6 +68,14 @@ const (
 	k8sWarmPoolLabel = "aerolvm.io/warm-pool"
 	// k8sCrossRefused is what a refused try reports.
 	k8sCrossRefused = "refused at once; the network may reject rather than drop"
+	// k8sCrossSecondTries bounds the creates of the second probe sandbox
+	// when it cannot be placed by zone (the workers share one zone): one
+	// that lands on the probe's own worker proves nothing, so it is deleted
+	// and made once more.
+	k8sCrossSecondTries = 2
+	// k8sZoneEnv is a worker's zone (the operator copies the machine's
+	// zone into it), the label a create's placement zone matches.
+	k8sZoneEnv = "SB_NODE_ZONE"
 )
 
 // k8sGatewayPort is one port a worker's egress gateway serves (its egress
@@ -137,8 +154,11 @@ func k8sCrossPodSelector(nodes []string) string {
 
 // k8sSandboxPodsByWorker counts, for each of the given workers, its sandbox
 // pods that its own gateway policy selects: running, not being removed,
-// not parked in a warm pool. One read, of those workers' pods.
-func k8sSandboxPodsByWorker(ctx context.Context, env k8sEnv, ns string, selectors map[string]*k8sLabelSelector, nodes []string) (map[string]int, error) {
+// not parked in a warm pool. One read, of those workers' pods. The pod
+// named held is verify's own second probe sandbox: it counts even with the
+// warm-pool label, which a pod the warm pool made keeps once a create
+// claims it, as verify knows a sandbox runs in it.
+func k8sSandboxPodsByWorker(ctx context.Context, env k8sEnv, ns string, selectors map[string]*k8sLabelSelector, nodes []string, held string) (map[string]int, error) {
 	out := map[string]int{}
 	if len(nodes) == 0 {
 		return out, nil
@@ -152,7 +172,8 @@ func k8sSandboxPodsByWorker(ctx context.Context, env k8sEnv, ns string, selector
 		return nil, fmt.Errorf("kubectl output: %w", err)
 	}
 	for _, p := range list.Items {
-		if p.Status.Phase != "Running" || p.Metadata.DeletionTimestamp != "" || p.Metadata.Labels[k8sWarmPoolLabel] == "true" {
+		parked := p.Metadata.Labels[k8sWarmPoolLabel] == "true" && p.Metadata.Name != held
+		if p.Status.Phase != "Running" || p.Metadata.DeletionTimestamp != "" || parked {
 			continue
 		}
 		// A pod counts only for the worker it runs on: a policy that also
@@ -163,6 +184,62 @@ func k8sSandboxPodsByWorker(ctx context.Context, env k8sEnv, ns string, selector
 		}
 	}
 	return out, nil
+}
+
+// k8sPodWorker is the worker whose sandbox pod is named pod (its
+// aerolvm.io/node label): one read of that one pod. In pod mode a
+// sandbox's container_id is its pod's name.
+func k8sPodWorker(ctx context.Context, env k8sEnv, ns, pod string) (string, error) {
+	if pod == "" {
+		return "", errors.New("the server named no pod for it")
+	}
+	raw, err := env.kubectl(ctx, "get", "pod", pod, "-n", ns, "-o", "json")
+	if err != nil {
+		return "", err
+	}
+	var p k8sPod
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return "", fmt.Errorf("kubectl output: %w", err)
+	}
+	if node := p.Metadata.Labels[k8sNodeLabel]; node != "" {
+		return node, nil
+	}
+	return "", fmt.Errorf("pod %s has no %s label", pod, k8sNodeLabel)
+}
+
+// k8sCrossSecond makes the second probe sandbox, of runtime, on another
+// worker than home (the probe's own), and finds which worker took it. With
+// zone set it goes there, and a worker in another zone than home's is
+// another worker for sure. Without one, the cell places it: one that lands
+// on home is deleted and made again, up to k8sCrossSecondTries times in
+// all, so at most one waits at a time. It returns the sandbox (the caller
+// releases it) and its worker, or why there is none. A create the server
+// refuses (no room, a quota, a placement no worker meets) is a why, so the
+// rule says "not proven" with the server's words.
+func k8sCrossSecond(ctx context.Context, env k8sEnv, image, runtime, ns, home, zone string) (*k8sHeld, string, string) {
+	for try := 1; ; try++ {
+		h, err := env.hold(ctx, image, runtime, zone)
+		if err != nil {
+			return nil, "", "verify's second probe sandbox, for another worker, could not be made: " + err.Error()
+		}
+		node, err := k8sPodWorker(ctx, env, ns, h.pod)
+		switch {
+		case err != nil:
+			h.release()
+			return nil, "", "verify's second probe sandbox was made, but its worker could not be read, so it was deleted: " + err.Error()
+		case node != home:
+			return h, node, ""
+		}
+		h.release()
+		switch {
+		case zone != "":
+			// The workers' zone settings disagree with where the cell
+			// put it: trying again would land it the same way.
+			return nil, "", fmt.Sprintf("verify's second probe sandbox, placed in zone %s, landed on %s, the probe's own worker", zone, home)
+		case try == k8sCrossSecondTries:
+			return nil, "", fmt.Sprintf("verify's second probe sandbox landed on %s, the probe's own worker, %d time(s): all workers share one zone, so verify cannot place it on another", home, try)
+		}
+	}
 }
 
 // k8sCrossCommand is the probe's shell command (busybox): it prints its
@@ -269,13 +346,13 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 		return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + why}
 	}
 	type worker struct {
-		node, addr string
-		ports      []k8sGatewayPort
+		node, addr, zone string
+		ports            []k8sGatewayPort
 	}
 	var workers []worker
 	for _, w := range pm.workers {
 		if node := w.Metadata.Labels[k8sNodeLabel]; node != "" && k8sIPv4(w.Status.PodIP) {
-			workers = append(workers, worker{node: node, addr: w.Status.PodIP, ports: w.k8sGatewayPorts()})
+			workers = append(workers, worker{node: node, addr: w.Status.PodIP, zone: strings.TrimSpace(w.agentEnv(k8sZoneEnv)), ports: w.k8sGatewayPorts()})
 		}
 	}
 	if len(workers) < 2 {
@@ -304,48 +381,110 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 		}
 		return 0
 	}
-	slices.SortStableFunc(workers, func(a, b worker) int {
-		return cmp.Or(cmp.Compare(hasPolicy(b), hasPolicy(a)), cmp.Compare(sandboxes[b.node], sandboxes[a.node]), cmp.Compare(a.node, b.node))
-	})
-	tried := workers[:min(len(workers), k8sCrossMaxWorkers)]
-	var counted []string // the tried workers whose sandbox pods are read
+	// plan picks the workers to try, first (the second probe sandbox's
+	// worker, when there is one) ahead of the rest, and what to read and
+	// try for them.
+	var tried []worker
+	var counted, targets []string // the tried workers whose sandbox pods are read; the ports to try
 	ownPort := 0
-	var targets []string
-	for _, w := range tried {
-		if selectors[w.node] != nil {
-			counted = append(counted, w.node)
-		}
-		for _, p := range w.ports {
-			if p.proto == "tcp" && ownPort == 0 {
-				ownPort = p.port
+	plan := func(first string) {
+		isFirst := func(w worker) int {
+			if w.node == first {
+				return 1
 			}
-			targets = append(targets, fmt.Sprintf("%s:%d:%s", w.addr, p.port, p.proto))
+			return 0
+		}
+		slices.SortStableFunc(workers, func(a, b worker) int {
+			return cmp.Or(cmp.Compare(isFirst(b), isFirst(a)), cmp.Compare(hasPolicy(b), hasPolicy(a)),
+				cmp.Compare(sandboxes[b.node], sandboxes[a.node]), cmp.Compare(a.node, b.node))
+		})
+		tried = workers[:min(len(workers), k8sCrossMaxWorkers)]
+		counted, targets, ownPort = nil, nil, 0
+		for _, w := range tried {
+			if selectors[w.node] != nil {
+				counted = append(counted, w.node)
+			}
+			for _, p := range w.ports {
+				if p.proto == "tcp" && ownPort == 0 {
+					ownPort = p.port
+				}
+				targets = append(targets, fmt.Sprintf("%s:%d:%s", w.addr, p.port, p.proto))
+			}
 		}
 	}
+	plan("")
 	if ownPort == 0 {
 		return notProven("the worker pods' egress containers list no TCP port to try")
 	}
-	before, err := k8sSandboxPodsByWorker(ctx, env, pm.sandboxNS, selectors, counted)
+	before, err := k8sSandboxPodsByWorker(ctx, env, pm.sandboxNS, selectors, counted, "")
 	if err != nil {
 		return notProven("the sandbox pods could not be read: " + err.Error())
 	}
-	command := k8sCrossCommand(ownPort, targets)
-	out, ran := "", false
+	// The probe sandbox is held, not run at once: where it runs decides
+	// whether a second one is needed, and where that one goes.
+	var probe *k8sHeld
+	runtime := ""
 	for _, rt := range o.probeRuntimes {
-		got, err := env.probe(ctx, o.probeImage, rt, command)
+		h, err := env.hold(ctx, o.probeImage, rt, "")
 		if err != nil {
 			if k8sProbeMoot(rt, err) != "" {
 				continue
 			}
 			return notProven("the probe sandbox did not run: " + err.Error())
 		}
-		out, ran = got, true
+		probe, runtime = h, rt
 		break
 	}
-	if !ran {
+	if probe == nil {
 		return notProven(k8sNothingProbed)
 	}
-	after, err := k8sSandboxPodsByWorker(ctx, env, pm.sandboxNS, selectors, counted)
+	defer probe.release()
+
+	// A second probe sandbox, when no worker but the probe's own may run
+	// one. With two busy workers, one of them is another worker wherever
+	// the probe runs, so its pod is not even read.
+	var busy []string
+	for _, n := range counted {
+		if before[n] > 0 {
+			busy = append(busy, n)
+		}
+	}
+	var second *k8sHeld
+	var secondNode, secondWhy string
+	if len(busy) < 2 {
+		probeNode, err := k8sPodWorker(ctx, env, pm.sandboxNS, probe.pod)
+		switch {
+		case err != nil:
+			secondWhy = "verify could not tell which worker its probe sandbox runs on, so it made no second one: " + err.Error()
+		case len(busy) == 0 || busy[0] == probeNode:
+			// Another zone than the probe's is another worker for sure:
+			// the first such zone of a worker that could prove the wall.
+			zone := ""
+			if i := slices.IndexFunc(workers, func(w worker) bool { return w.node == probeNode }); i >= 0 {
+				if j := slices.IndexFunc(workers, func(w worker) bool {
+					return w.node != probeNode && selectors[w.node] != nil && w.zone != "" && w.zone != workers[i].zone
+				}); j >= 0 {
+					zone = workers[j].zone
+				}
+			}
+			second, secondNode, secondWhy = k8sCrossSecond(ctx, env, o.probeImage, runtime, pm.sandboxNS, probeNode, zone)
+		}
+	}
+	heldPod := ""
+	if second != nil {
+		defer second.release()
+		// Its worker is tried first, and read again now that it runs there.
+		heldPod = second.pod
+		plan(secondNode)
+		if before, err = k8sSandboxPodsByWorker(ctx, env, pm.sandboxNS, selectors, counted, heldPod); err != nil {
+			return notProven("the sandbox pods could not be read with verify's second probe sandbox: " + err.Error())
+		}
+	}
+	out, err := probe.run(ctx, k8sCrossCommand(ownPort, targets))
+	if err != nil {
+		return notProven("the probe sandbox did not run: " + err.Error())
+	}
+	after, err := k8sSandboxPodsByWorker(ctx, env, pm.sandboxNS, selectors, counted, heldPod)
 	if err != nil {
 		return notProven("the sandbox pods could not be read after the probe: " + err.Error())
 	}
@@ -421,6 +560,10 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 			why = append(why, strings.Join(refused, ", ")+" "+k8sCrossRefused)
 		}
 		counts := fmt.Sprintf("%d sandbox pod(s) before, %d after", before[w.node], after[w.node])
+		mark := ""
+		if second != nil && w.node == secondNode {
+			mark = ", verify's second probe sandbox among them"
+		}
 		switch {
 		case len(hit) > 0:
 			answered = append(answered, fmt.Sprintf("%s (%s) answered: %s", w.node, w.addr, strings.Join(hit, "; ")))
@@ -434,7 +577,7 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 			needSandbox = true
 			unproven = append(unproven, fmt.Sprintf("%s: it ran no sandbox pod both before and after (%s), so its gateway policy selected nothing", w.node, counts))
 		default:
-			proven = append(proven, fmt.Sprintf("%s (%s: %s timed out; %s)", w.node, w.addr, strings.Join(quiet, ", "), counts))
+			proven = append(proven, fmt.Sprintf("%s (%s: %s timed out; %s%s)", w.node, w.addr, strings.Join(quiet, ", "), counts, mark))
 		}
 	}
 	if skipped := len(workers) - len(tried); skipped > 0 {
@@ -462,6 +605,9 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 			detail += "; not proven: " + strings.Join(unproven, "; ")
 		}
 		return k8sCheck{Name: name, Result: k8sPass, Detail: detail}
+	}
+	if secondWhy != "" {
+		unproven = append(unproven, secondWhy)
 	}
 	detail := lead + "; " + strings.Join(unproven, "; ")
 	if needSandbox {

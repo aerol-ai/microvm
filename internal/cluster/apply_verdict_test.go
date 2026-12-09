@@ -224,10 +224,12 @@ func TestLeaderForwardMembershipRefusalIsRetryable(t *testing.T) {
 // already names it. Before, the client read the sentinel twice. A text
 // without the sentinel's words keeps them all.
 func TestForwardedRefusalsNameTheirSentinelOnce(t *testing.T) {
-	// The refusals as the leader's admission writes them: the quota check's
-	// own text, and the placement check's with the worker in front
-	// (admitReservationCommands). Rebuilt, each must read exactly as its
-	// check wrote it.
+	// The quota refusal as the leader's admission writes it (the check's own
+	// text), and a placement refusal as a leader on an older build still
+	// writes it, with the worker in front: this build's leader names no
+	// worker (reservation_refusal.go), and the cut drops what an older one
+	// puts before the sentinel. Rebuilt, each must read exactly as its check
+	// wrote it.
 	quotaCheck := models.CheckTeamQuota("risk", models.TeamQuotaRequest{MaxSandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1}, models.TeamQuotaUsage{Sandboxes: 1})
 	placementCheck := models.PlacementUnsatisfiableError(map[string]string{"zone": "z1"})
 	quota := quotaCheck

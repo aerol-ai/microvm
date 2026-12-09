@@ -136,7 +136,7 @@ func TestStartHeldCommand(t *testing.T) {
 			mu.Unlock()
 			tc.srv.logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 			for i := 0; i < max(len(tc.wantStarted), 1); i++ {
-				started, err := tc.srv.startHeldCommand()
+				started, err := tc.srv.startHeldCommand(nil)
 				if tc.wantErr != "" {
 					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 						t.Fatalf("err = %v, want %q", err, tc.wantErr)
@@ -355,7 +355,7 @@ func TestMainHoldsTheBootCommand(t *testing.T) {
 		heldAtServe = len(held) > 0 || bootStarts > 0
 		_, envLeft = os.LookupEnv(heldCommandEnv)
 		for range 2 {
-			startErrs = append(startErrs, handler.(vsockCommandHandler).OnStartCommand(context.Background()))
+			startErrs = append(startErrs, handler.(vsockCommandHandler).OnStartCommand(context.Background(), nil))
 		}
 		_ = ln.Close()
 		return http.ErrServerClosed

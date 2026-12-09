@@ -140,8 +140,17 @@ case "$*" in *"--tls-server-name ABCD1234.yl4.us-east-1.eks.amazonaws.com"*"get 
 echo "helm $*" >> "$STUB_LOG"` + "\n" + p.helm,
 	}
 	if p.roundClock {
+		// It counts its own +%s calls too. The probe reads the clock once
+		// for its deadline and once a round, so calls run one ahead of the
+		// rounds; more than three ahead means the probe stopped resolving
+		// each round, and so stopped the clock. Then it jumps far past any
+		// wait: the loop ends at once instead of running until go test's
+		// own timeout, and the extra rounds show in the output.
 		stubs["date"] = `case "$*" in
-  +%s) echo $(( 1000000000 + $(cat "$STUB_DIR/round" 2>/dev/null || echo 0) )) ;;
+  +%s) c=$(( $(cat "$STUB_DIR/datecalls" 2>/dev/null || echo 0) + 1 )); echo $c > "$STUB_DIR/datecalls"
+    r=$(cat "$STUB_DIR/round" 2>/dev/null || echo 0); far=0
+    [ "$c" -le $(( r + 3 )) ] || far=1000000
+    echo $(( 1000000000 + far + r )) ;;
   *) exec /bin/date "$@" ;;
 esac`
 	}
@@ -236,6 +245,11 @@ func TestClusterUpWaitsForEveryAPIAddress(t *testing.T) {
 		failedNaming(t, r, b)
 		if !strings.Contains(r.out, "(waited 3s") || !strings.Contains(r.out, "round 3: answers: "+a+"; does not answer: "+b+" (no TCP connect on 443); clean rounds in a row: 0 of 3") {
 			t.Errorf("it did not keep trying, or did not log each round:\n%s", r.out)
+		}
+		// Exactly the three rounds a wait of 3 holds: one more means the
+		// probe kept going without resolving (the round clock stopped).
+		if strings.Contains(r.out, "round 4:") {
+			t.Errorf("more rounds than the wait holds:\n%s", r.out)
 		}
 	})
 	// Review of #1357: one clean round passed. Here round 1 gives only a;

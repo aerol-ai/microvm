@@ -9224,11 +9224,21 @@ func (s *Store) MarkFirecrackerVMMSlotFailed(ctx context.Context, slotID, errMsg
 // loaded slot and refuses when the sandbox already owns one, so concurrent
 // creates cannot collide on a slot.
 func (s *Store) AllocateFirecrackerVMMSlot(ctx context.Context, templateID, sandboxID string, now time.Time) (*FirecrackerVMMSlot, error) {
+	slot, _, err := s.ClaimFirecrackerVMMSlot(ctx, templateID, sandboxID, now)
+	return slot, err
+}
+
+// ClaimFirecrackerVMMSlot is AllocateFirecrackerVMMSlot that also says
+// whether this call claimed the slot it returns (claimed), or returned the
+// one sandboxID already owned. A caller that gives the slot back on a
+// failure gives back only one it claimed: the sandbox's earlier slot may
+// be a VM still in use, or one held because it did not stop.
+func (s *Store) ClaimFirecrackerVMMSlot(ctx context.Context, templateID, sandboxID string, now time.Time) (*FirecrackerVMMSlot, bool, error) {
 	if strings.TrimSpace(templateID) == "" {
-		return nil, errors.New("allocate firecracker vmm slot: template_id is required")
+		return nil, false, errors.New("allocate firecracker vmm slot: template_id is required")
 	}
 	if strings.TrimSpace(sandboxID) == "" {
-		return nil, errors.New("allocate firecracker vmm slot: sandbox_id is required")
+		return nil, false, errors.New("allocate firecracker vmm slot: sandbox_id is required")
 	}
 	var slot FirecrackerVMMSlot
 	var loadedAt sql.NullTime
@@ -9252,17 +9262,17 @@ func (s *Store) AllocateFirecrackerVMMSlot(ctx context.Context, templateID, sand
 		}
 		slot.SandboxID = sandboxID
 		slot.AllocatedAt = now.UTC()
-		return &slot, nil
+		return &slot, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("allocate firecracker vmm slot: %w", err)
+		return nil, false, fmt.Errorf("allocate firecracker vmm slot: %w", err)
 	}
 	// Nothing was claimed: the sandbox already owns a slot, or none is loaded.
 	existing, err := s.GetFirecrackerVMMSlotBySandbox(ctx, sandboxID)
 	if err != nil || existing != nil {
-		return existing, err
+		return existing, false, err
 	}
-	return nil, ErrNoFreeFirecrackerVMMSlot
+	return nil, false, ErrNoFreeFirecrackerVMMSlot
 }
 
 // ReleaseFirecrackerVMMSlot moves a sandbox's slot from 'allocated' to
@@ -9282,6 +9292,26 @@ func (s *Store) ReleaseFirecrackerVMMSlot(ctx context.Context, sandboxID string,
 	`, FirecrackerVMMSlotStatusReleased, now.UTC(), sandboxID, FirecrackerVMMSlotStatusAllocated)
 	if err != nil {
 		return fmt.Errorf("release firecracker vmm slot: %w", err)
+	}
+	return nil
+}
+
+// ReleaseFirecrackerVMMSlotByID is ReleaseFirecrackerVMMSlot for one row:
+// slotID's, and only while sandboxID holds it. A failed claim's rollback
+// releases the row of the VM it rolls back, never another row under the
+// same sandbox ID (a VM an earlier claim held because it did not stop).
+// Idempotent and status-gated as ReleaseFirecrackerVMMSlot is.
+func (s *Store) ReleaseFirecrackerVMMSlotByID(ctx context.Context, slotID, sandboxID string, now time.Time) error {
+	if strings.TrimSpace(slotID) == "" || strings.TrimSpace(sandboxID) == "" {
+		return errors.New("release firecracker vmm slot: slot id and sandbox_id are required")
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE firecracker_vmm_pool
+		SET status = ?, sandbox_id = NULL, released_at = ?
+		WHERE id = ? AND sandbox_id = ? AND status = ?
+	`, FirecrackerVMMSlotStatusReleased, now.UTC(), slotID, sandboxID, FirecrackerVMMSlotStatusAllocated)
+	if err != nil {
+		return fmt.Errorf("release firecracker vmm slot %s: %w", slotID, err)
 	}
 	return nil
 }
