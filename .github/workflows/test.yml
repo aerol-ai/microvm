@@ -388,8 +388,10 @@ jobs:
       # own timeout and kill, which a process that cannot exit outlives
       # (TODOS.md: "The FUSE test can leave a test process that never
       # exits"). The job itself may run 6 hours, so the step timeout is
-      # what ends such a hang. -timeout 2m makes a stuck test print its
-      # goroutines first, so the log names it.
+      # what ends such a hang. With -timeout 2m a stuck test's goroutines
+      # are in the log by 3 minutes, so it names the test: from the test's
+      # own alarm, or from go test's SIGQUIT a minute later when a GC
+      # stop-the-world keeps the alarm from running.
       - name: Confined WASM worker as root (advisory)
         if: matrix.group == 'rest'
         continue-on-error: true

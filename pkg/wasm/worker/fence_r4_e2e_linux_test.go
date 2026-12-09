@@ -294,8 +294,9 @@ func fuseAttrOut(ino uint64, mode uint32) []byte {
 }
 
 // stalledFuse mounts the stand-in at dir. It returns how many FLUSH requests
-// wait, and an abort that ends every waiting request.
-func stalledFuse(t *testing.T, dir string) (*atomic.Int64, func()) {
+// wait, how many POLL requests came (answered ENOSYS), and an abort that
+// ends every waiting request.
+func stalledFuse(t *testing.T, dir string) (*atomic.Int64, *atomic.Int64, func()) {
 	t.Helper()
 	fd, err := unix.Open("/dev/fuse", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -306,7 +307,7 @@ func stalledFuse(t *testing.T, dir string) (*atomic.Int64, func()) {
 		_ = unix.Close(fd)
 		t.Skipf("mount fuse: %v", err)
 	}
-	var flushes atomic.Int64
+	var flushes, polls atomic.Int64
 	reply := func(unique uint64, errno int32, payload []byte) {
 		out := fuseLE(nil, uint32(16+len(payload)), uint32(errno), unique)
 		_, _ = unix.Write(fd, append(out, payload...))
@@ -347,6 +348,9 @@ func stalledFuse(t *testing.T, dir string) (*atomic.Int64, func()) {
 				reply(unique, 0, fuseLE(nil, uint64(7), uint32(0), uint32(0)))
 			case 25: // FLUSH: never answered
 				flushes.Add(1)
+			case 40: // POLL
+				polls.Add(1)
+				reply(unique, -int32(unix.ENOSYS), nil)
 			case 18, 29: // RELEASE, RELEASEDIR
 				reply(unique, 0, nil)
 			case 2, 42, 36: // FORGET, BATCH_FORGET, INTERRUPT: no reply
@@ -365,7 +369,7 @@ func stalledFuse(t *testing.T, dir string) (*atomic.Int64, func()) {
 		_ = unix.Close(fd) // aborts the connection: every waiting request ends
 	}
 	t.Cleanup(abort)
-	return &flushes, abort
+	return &flushes, &polls, abort
 }
 
 func osThreads() int {
@@ -390,12 +394,27 @@ func TestFuseFileFromWorkerHoldsNoSandboxdThread(t *testing.T) {
 		t.Skip("needs root to mount FUSE")
 	}
 	mnt := t.TempDir()
-	flushes, abort := stalledFuse(t, mnt)
-	file, err := os.Open(filepath.Join(mnt, "f"))
+	flushes, polls, abort := stalledFuse(t, mnt)
+	// Not os.Open: it adds the file to the netpoller, and epoll_ctl on a
+	// FUSE file asks the server (FUSE_POLL) and waits, from a thread the Go
+	// runtime still counts as running. The server is this process. A GC
+	// stop-the-world in that moment waits for the opener, while the server
+	// waits for the world to restart to answer: the test hangs, and its own
+	// -timeout alarm cannot fire. A plain open(2) asks nothing more.
+	ffd, err := unix.Open(filepath.Join(mnt, "f"), unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("open the file on the FUSE mount: %v", err)
 	}
+	file := os.NewFile(uintptr(ffd), "f")
 	defer file.Close()
+	// Deferred after the close, so it runs first: the close's FLUSH then
+	// finds the connection gone. On a failure before the explicit abort
+	// below, the close would otherwise wait forever, since t.Cleanup's
+	// abort runs only after this function returns.
+	defer abort()
+	if n := polls.Load(); n != 0 {
+		t.Fatalf("opening the file sent the in-process FUSE server %d POLL requests: a GC stop-the-world then can deadlock with it", n)
+	}
 	sock := filepath.Join(t.TempDir(), "w.sock")
 	ul, err := net.Listen("unix", sock)
 	if err != nil {
