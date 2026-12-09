@@ -64,8 +64,9 @@ func confidentialGuest() bool { return toolboxProfile != "" }
 // measured profile is set). Its settings come from its measured init
 // alone, which never passes an image's SB_ or AEROLVM_ names
 // (cmd/aerolvm-guest-init reservedEnv), and it starts the program BOOT
-// measured at once. So it never starts parked, in pod mode or as an
-// export helper, whatever its environment says.
+// measured itself: at once, or, with a cloud identity, once its first
+// token is written (first_token.go). So it never starts parked, in pod
+// mode or as an export helper, whatever its environment says.
 func agentSettingsFromInit(getenv func(string) string) bool {
 	return strings.TrimSpace(getenv(toolboxProfileEnv)) != ""
 }
@@ -300,5 +301,7 @@ func (s *server) handleSealedToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "identity token not written")
 		return
 	}
+	// A program held for its first token starts now (first_token.go).
+	firstToken.written()
 	w.WriteHeader(http.StatusNoContent)
 }

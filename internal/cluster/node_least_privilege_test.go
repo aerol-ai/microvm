@@ -546,7 +546,10 @@ func TestSettingsWriters(t *testing.T) {
 	keys := func(gen int64, ks ...cloudidentity.KeyRecord) IdentityWriteRequest {
 		return IdentityWriteRequest{Keys: &IdentityKeysWrite{ExpectedGeneration: gen, Keys: ks}}
 	}
-	// No key yet: a worker may make the first one, and nothing else.
+	// No key yet: a worker may make the first one, and nothing else. A
+	// next key alone is no first key: it never signs.
+	loneNext := first.Clone()
+	loneNext.NotBeforeUnixNano = 1
 	for _, tc := range []struct {
 		name string
 		peer string
@@ -559,6 +562,7 @@ func TestSettingsWriters(t *testing.T) {
 		{"gateway first key", "gw-1", keys(0, first), nil},
 		{"worker first key", "wkr-1", keys(0, first), nil},
 		{"worker two first keys", "wkr-1", keys(0, first, identityKeyRec(t, 1, now)), ErrIdentityWriterRefused},
+		{"worker first key that is a next key", "wkr-1", keys(0, loneNext), ErrIdentityWriterRefused},
 		{"worker stale generation", "wkr-1", keys(3, first), ErrIdentityKeysConflict},
 		{"unknown role first key", "old-1", keys(0, first), nil},
 	} {
@@ -598,6 +602,35 @@ func TestSettingsWriters(t *testing.T) {
 	}
 	if err := (*Cluster)(nil).CheckIdentityWriter("wkr-1", nil, keys(0, first)); !errors.Is(err, ErrIdentityWriterRefused) {
 		t.Errorf("a node with no FSM: %v", err)
+	}
+	// The next key's time is part of the record: a worker's reseal keeps
+	// it. One that clears it would make the next key sign before its lead
+	// time, which is a rotation, and one that moves it changes when it may.
+	l.apply(activeCmd(identityPendingKeyFSMOpsVersion, 0, "", 1))
+	next := identityKeyRec(t, 2, now)
+	next.NotBeforeUnixNano = now.Add(time.Hour).UnixNano()
+	if _, ok := l.apply(command{Op: opPutIdentityKeys, IdentityKeys: &IdentityKeysWrite{ExpectedGeneration: gen, Keys: []cloudidentity.KeyRecord{first, next}}}).(identityKeysApplyResult); !ok {
+		t.Fatal("put the next key")
+	}
+	nextGen := l.f.identityKeys().Generation
+	resealedNext := next.Clone()
+	resealedNext.SealedPrivate = append([]byte("resealed:"), next.SealedPrivate...)
+	signsNow, moved := resealedNext.Clone(), resealedNext.Clone()
+	signsNow.NotBeforeUnixNano = 0
+	moved.NotBeforeUnixNano = now.UnixNano()
+	for _, tc := range []struct {
+		name string
+		req  IdentityWriteRequest
+		want error
+	}{
+		{"reseal with a next key", keys(nextGen, resealed, resealedNext), nil},
+		{"make the next key active", keys(nextGen, resealed, signsNow), ErrIdentityWriterRefused},
+		{"move the next key's time", keys(nextGen, resealed, moved), ErrIdentityWriterRefused},
+		{"drop the next key", keys(nextGen, resealed), ErrIdentityWriterRefused},
+	} {
+		if err := c.CheckIdentityWriter("wkr-1", roleCert("wkr-1", ""), tc.req); !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+			t.Errorf("worker %s: %v, want %v", tc.name, err, tc.want)
+		}
 	}
 	// Once servers sign (fsm_server_signing.go), only a server keeps the
 	// keys: not even a reseal comes from anyone else.

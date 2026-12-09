@@ -36,7 +36,9 @@
 #   verify    aerolvm k8s verify (pod mode's own walls)
 #   n1        N1 from a pod in the cluster (n1/bench.sh pm-*), one worker
 #             open: cold creates, warm-pool creates, a burst, exec round
-#             trips, and the Kubernetes writes per create; n1-stats.py
+#             trips, and the Kubernetes writes per create; n1-stats.py,
+#             with each phase's per-stage p50s (tried on a sample before
+#             anything is made: n1_preflight)
 #   proof     first frees what N1 left (its sandboxes, the bench pod) and
 #             waits for room for a sandbox in every zone (proof_room); then
 #             podmode-cluster.sh on this cluster (AEROL_PODCLUSTER_EKS=1): a
@@ -81,7 +83,7 @@
 # Settings: DRY_RUN (0|1), AEROL_BUILD_REF (default HEAD), M4_CEILING (8),
 # M4_COST_LIMIT (5.5), M4_TTL_HOURS (4), M4_KEEP (0|1), M4_TEARDOWN_ON_EXIT
 # (0|1), HELM (a Helm 3.8+), M4_RUNTIME_CLASS (isolated-sandbox), M4_TYPES
-# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (60),
+# (m7i.xlarge,m6i.xlarge,m5.xlarge), M4_MAX_CPU (20), M4_DISK_GIB (200),
 # M4_N1_COLD (30), M4_N1_WARM (30), M4_N1_BURST (10), M4_N1_EXEC (20),
 # M4_N1_COLD_CPU (1), M4_N1_MEMORY_MB (512), M4_N1_PHASE_WAIT (1500),
 # M4_PROOF_MEMORY_MB (512), M4_ROOM_WAIT (600, seconds), M4_GW_PORT (21420,
@@ -118,7 +120,14 @@ types="${M4_TYPES:-m7i.xlarge,m6i.xlarge,m5.xlarge}"
 # m4p-1205b (16 CPUs) and m4p-1205d (20) N1's parked pods held machines,
 # and a create in the zone with no room got no pod.
 max_cpu="${M4_MAX_CPU:-20}"
-disk="${M4_DISK_GIB:-60}"
+# Each machine's disk (nodes.yaml), in GiB. A sandbox pod asks for its
+# whole disk (10 GiB by default), and so does each parked warm-pool pod,
+# so at 60 GiB about 5 fit on a machine whose 4 CPUs hold about 14 to 15
+# at 0.25 CPU. In run m4p-1205f a burst then waited about 45 s for a new
+# machine with CPU to spare ("Insufficient ephemeral-storage"), and so did
+# the pool's refill pod. At 200 about 17 fit (the kubelet keeps back a
+# tenth and 1 GiB on Amazon Linux 2023), so CPU still runs out first.
+disk="${M4_DISK_GIB:-200}"
 ttl_h="${M4_TTL_HOURS:-4}"
 [[ "$class" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || bad "M4_RUNTIME_CLASS \"$class\" is not a RuntimeClass name"
 [[ "$types" =~ ^[a-z][a-z0-9-]*\.[0-9]*x?large(,[a-z][a-z0-9-]*\.[0-9]*x?large)*$ ]] ||
@@ -237,7 +246,7 @@ plan() {
 
 # --- estimate and up ---------------------------------------------------------------
 step_estimate() {
-  python3 -I "$HERE/cost.py" --ceiling "${M4_CEILING:-8}" --ttl-hours "$ttl_h" --types "$types" --max-cpu "$max_cpu" \
+  python3 -I "$HERE/cost.py" --ceiling "${M4_CEILING:-8}" --ttl-hours "$ttl_h" --types "$types" --max-cpu "$max_cpu" --disk-gib "$disk" \
     --json "$sd/estimate.json" | tee "$sd/estimate.txt"
 }
 step_up() {
@@ -526,10 +535,36 @@ step_n1() {
   local need="pm-cold=$ncold,pm-warm=$nwarm,pm-burst=${M4_N1_BURST:-10},pm-exec=${M4_N1_EXEC:-20}"
   [[ "$dry" == 1 ]] && { echo "dry-run: python3 -I n1-stats.py $out/bench.log --need $need" >&2; return 0; }
   if python3 -I "$HERE/n1-stats.py" "$out/bench.log" --need "$need" > "$out/stats.txt" 2>&1; then
-    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|writes:|writes by aerolvm:|writes not counted:' "$out/stats.txt" | tr '\n' ';')"
+    result PASS n1 "$(grep -E '^pm-(cold|warm|burst|exec):|^pm-cold stages (p50|mean) |writes:|writes by aerolvm:|writes not counted:' "$out/stats.txt" | tr '\n' ';')"
   else
     result FAIL n1 "$(grep -E '^pm-|VERDICT|NO DATA' "$out/stats.txt" | tr '\n' ';')"
   fi
+}
+# n1_preflight: n1-stats.py, the local tool step_n1 runs on what the bench
+# pod measured, run for real on a sample log before anything is made or
+# paid for, in a dry run too. A tool that could not read the bench's lines
+# would lose N1's numbers after the spend. The sample has the shapes of the
+# bench's own lines (n1/bench.sh pm_one), with a cold create's
+# Server-Timing stages, and one create that failed. Run only for a run
+# whose steps include n1: never a guard on down or teardown alone.
+n1_preflight() {
+  local log="$sd/n1-preflight.log" out st
+  st="engine;desc=kubepod, svc_validate;dur=0.2, kubepod_spec;dur=0.1, kubepod_fence;dur=4.0, kubepod_api_create;dur=9.0"
+  st="$st, kubepod_wait_schedule;dur=40.0, kubepod_wait_init;dur=3000.0, kubepod_wait_run;dur=2360.0, kubepod_wait;dur=5400.0"
+  st="$st, kube_schedule;dur=0.0, kube_init_run;dur=1000.0, kube_pod;dur=5000.0, kubepod_handover;dur=12.0, svc_persist;dur=0.8"
+  {
+    echo "N1 pm-cold 1: 5500 ms"
+    echo "N1T pm-cold 1 code=201 id=sb-preflight-1 pool=none t0=1796555553207 t1=1796555558707 create;dur=5490.0, $st, kubepod_driver;dur=5440.0,"
+    echo "N1 pm-cold 2: 5600 ms"
+    echo "N1T pm-cold 2 code=201 id=sb-preflight-2 pool=none t0=1796555560000 t1=1796555565600 create;dur=5590.0, $st, kubepod_driver;dur=5540.0,"
+    echo "N1 pm-cold 3: -1 ms"
+    echo "N1T pm-cold 3 code=500 id=none pool=none t0=1796555570000 t1=1796555570100 "
+  } > "$log"
+  if ! out="$(python3 -I "$HERE/n1-stats.py" "$log" --need pm-cold=2 2>&1)" ||
+    ! grep -q '^pm-cold stages p50 ms (n=2): create=5490.0 .*kubepod_wait=5400.0 .*kube_pod=5000.0 .*kubepod_driver=5440.0$' <<<"$out"; then
+    bad "n1-stats.py cannot read the bench's lines (the preflight's sample is $log): $(tr '\n' ' ' <<<"$out" | cut -c1-400)"
+  fi
+  say "preflight: n1-stats.py read the sample: $(grep '^pm-cold stages p50 ' <<<"$out" | cut -c1-120)..."
 }
 
 # --- room for the proof -------------------------------------------------------------
@@ -758,7 +793,7 @@ cost_check() {
   [[ "$dry" == 1 ]] && { echo "dry-run: (cost check after $1)" >&2; return 0; }
   echo "$1" >> "$sd/done-steps"
   local out rc=0
-  out="$(python3 -I "$HERE/cost.py" --running --limit "${M4_COST_LIMIT:-5.5}" --types "$types" --max-cpu "$max_cpu" \
+  out="$(python3 -I "$HERE/cost.py" --running --limit "${M4_COST_LIMIT:-5.5}" --types "$types" --max-cpu "$max_cpu" --disk-gib "$disk" \
     --cell-start "$(cat "$sd/cost-start" 2>/dev/null || echo 0)" --cell-end "$(cat "$sd/cost-end" 2>/dev/null || echo 0)" \
     --done "$(paste -sd, "$sd/done-steps")" --plan "$(IFS=,; echo "${steps[*]}")")" || rc=$?
   say "after $1: $out"
@@ -851,6 +886,7 @@ done
 if [[ "$dry" != 1 && " ${steps[*]} " == *" up "* ]]; then
   "$K8S/m1/leak-check.sh" --cli-check || bad "the leak check after down needs a newer AWS CLI (above)"
 fi
+[[ " ${steps[*]} " != *" n1 "* ]] || n1_preflight
 [[ "$dry" != 1 ]] || plan
 torn=0
 stop_teardown=0

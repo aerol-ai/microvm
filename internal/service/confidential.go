@@ -302,6 +302,30 @@ func (s *Service) checkConfidentialCreate(req *models.CreateSandboxRequest, sand
 	return nil
 }
 
+// refuseNitroPlainCreate is this node's check of a firecracker-nitro create
+// without the confidential field (owner decision, 9 Dec 2026). Such a
+// create runs only on a node in direct mode, so it is refused when it sets
+// container_command (400 container_command_unsupported: a direct-mode
+// guest starts none), and on a node whose guests are confidential (409
+// placement_unsatisfiable: such a node takes only creates with the field).
+// On a single node this is the whole check. In a cluster the router
+// refused the command and placement kept the create off confidential
+// nodes; this catches a router or a leader on an older build. The create
+// names its runtime: a node's default is never firecracker-nitro
+// (config.Load refuses it). Field reads and one interface check, in memory.
+func (s *Service) refuseNitroPlainCreate(req *models.CreateSandboxRequest) error {
+	if req.Confidential != nil || strings.TrimSpace(req.Runtime) != models.RuntimeFirecrackerNitro {
+		return nil
+	}
+	if err := models.RefuseNitroDirectCommand(req); err != nil {
+		return err
+	}
+	if s.firecrackerConfidential() {
+		return models.NitroDirectUnavailableError(true)
+	}
+	return nil
+}
+
 // confidentialSealedEnv reports whether this node's guests open a create's
 // sealed env (confidential.OpensSealedEnv; the daemon advertises the same
 // as capacity.Snapshot.SealedEnv).
@@ -341,7 +365,10 @@ func (s *Service) checkSealedEnvKey(box []byte, sandboxID string) error {
 // node records in Sandbox.Confidential: its guest's profile on a
 // confidential node, nil on any other, and whether req gave it a sealed
 // env, by the box's digest (never the box, nor the env). Every Firecracker
-// create here is confidential, with the field or without it.
+// sandbox made here is confidential: a new create needs the field
+// (refuseNitroPlainCreate), and placement sends a replayed spec without it
+// here only when a server recorded its sandbox as confidential (a leader
+// on an older build may send any).
 func (s *Service) sandboxConfidential(req *models.CreateSandboxRequest) *models.SandboxConfidential {
 	profile, ok := s.confidentialProfile()
 	if !ok {
@@ -368,6 +395,11 @@ func requestEnvDigest(req *models.CreateSandboxRequest) string {
 // reads the request, the node's mode and its operator file only (the
 // sandbox ID is checked at the create, which knows it).
 func (s *Service) RefuseConfidentialCreate(req models.CreateSandboxRequest) error {
+	// First, as in the local create: a plain firecracker-nitro create here
+	// is refused for that, not for the secret it carries.
+	if err := s.refuseNitroPlainCreate(&req); err != nil {
+		return err
+	}
 	if !s.firecrackerCreate(&req) || !s.firecrackerConfidential() {
 		return nil
 	}

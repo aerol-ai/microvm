@@ -56,6 +56,9 @@ func newIdentityHarness(t *testing.T) *identityHarness {
 	rt := &recordingRuntime{}
 	svc, st, _ := newServiceRuntimeHarness(t, rt)
 	svc.cfg.IdentityIssuerURL = testIssuer
+	// A next key may sign a moment after it is published, so a rotation in
+	// most tests takes effect at once; the tests of the lead time set it.
+	svc.cfg.IdentityKeyLead = time.Nanosecond
 	h := &identityHarness{svc: svc, st: st, rt: rt, sink: &memSecretAuditSink{}, delivered: map[string][]string{}}
 	svc.secretAudit = h.sink
 	svc.secretAuditOnce.Do(func() {})
@@ -167,16 +170,19 @@ func TestEnsureIdentityKeysReadyLatch(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// One first key and, on a single node, one next key in a second write.
 	set, err := h.st.ReadIdentityKeys(ctx)
-	if err != nil || set.Generation != 1 || len(set.Keys) != 1 {
+	if err != nil || set.Generation != 2 || len(set.Keys) != 2 || !set.HasPending() {
 		t.Fatalf("after racing bootstraps = gen %d, %d keys, %v", set.Generation, len(set.Keys), err)
 	}
-	// Point 1: the key is sealed at rest; the stored bytes are not DER.
-	if strings.Contains(string(set.Keys[0].SealedPrivate), "\x30\x82") && len(set.Keys[0].SealedPrivate) < 1200 {
-		t.Fatal("the stored private key looks unsealed")
-	}
-	if _, err := cloudidentity.ParsePrivateKey(set.Keys[0].SealedPrivate); err == nil {
-		t.Fatal("the stored private key parses without opening the seal")
+	// Point 1: the keys are sealed at rest; the stored bytes are not DER.
+	for _, k := range set.Keys {
+		if strings.Contains(string(k.SealedPrivate), "\x30\x82") && len(k.SealedPrivate) < 1200 {
+			t.Fatal("the stored private key looks unsealed")
+		}
+		if _, err := cloudidentity.ParsePrivateKey(k.SealedPrivate); err == nil {
+			t.Fatal("the stored private key parses without opening the seal")
+		}
 	}
 	if !h.svc.identity.keysReady.Load() {
 		t.Fatal("the latch is unset after a bootstrap")
@@ -197,10 +203,12 @@ func TestEnsureIdentityKeysAdoptsAConcurrentFirstKey(t *testing.T) {
 	if err := h.svc.EnsureIdentityKeysReady(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// other wrote its first key and its next key; h adopted both and wrote
+	// neither again.
 	set, _ := other.st.ReadIdentityKeys(context.Background())
 	active, _ := set.Active()
-	if set.Generation != 1 || h.svc.identity.signer.Load().signer.KeyID != active.ID {
-		t.Fatalf("did not adopt the other node's key: gen %d", set.Generation)
+	if set.Generation != 2 || len(set.Keys) != 2 || h.svc.identity.signer.Load().signer.KeyID != active.ID {
+		t.Fatalf("did not adopt the other node's key: gen %d, %d keys", set.Generation, len(set.Keys))
 	}
 }
 
@@ -233,25 +241,35 @@ func TestIdentityDocumentsAndSignedToken(t *testing.T) {
 		t.Fatalf("discovery = %s", raw)
 	}
 	jwks := h.jwks(t)
-	// Point 4: public keys only.
+	// Point 4: public keys only. A single node lists its active key and
+	// the next key.
 	var set struct {
 		Keys []map[string]any `json:"keys"`
 	}
-	if err := json.Unmarshal(jwks, &set); err != nil || len(set.Keys) != 1 {
+	if err := json.Unmarshal(jwks, &set); err != nil || len(set.Keys) != 2 {
 		t.Fatalf("jwks = %s %v", jwks, err)
 	}
-	for _, private := range []string{"d", "p", "q", "dp", "dq", "qi"} {
-		if _, ok := set.Keys[0][private]; ok {
-			t.Fatalf("JWKS carries private member %q", private)
+	for _, k := range set.Keys {
+		for _, private := range []string{"d", "p", "q", "dp", "dq", "qi"} {
+			if _, ok := k[private]; ok {
+				t.Fatalf("JWKS carries private member %q", private)
+			}
 		}
-	}
-	if set.Keys[0]["alg"] != "RS256" || set.Keys[0]["use"] != "sig" || set.Keys[0]["kty"] != "RSA" {
-		t.Fatalf("jwk = %v", set.Keys[0])
+		if k["alg"] != "RS256" || k["use"] != "sig" || k["kty"] != "RSA" {
+			t.Fatalf("jwk = %v", k)
+		}
 	}
 }
 
+// A single node publishes the next key at its start; it is in the JWKS from
+// then on but signs nothing until a rotation at or after the lead time
+// makes it the active key. A rotation before then changes nothing (409). A
+// rotation makes the next key active, retires the old one, and publishes
+// the one after it, in one write; the old key's tokens verify for its two
+// hours.
 func TestRotateIdentityKeyOverlapAndIdempotency(t *testing.T) {
 	h := newIdentityHarness(t)
+	h.svc.cfg.IdentityKeyLead = cloudidentity.DefaultNextKeyLead
 	ctx := adminCtx()
 	now := time.Now()
 	h.svc.identity.now = func() time.Time { return now }
@@ -263,23 +281,47 @@ func TestRotateIdentityKeyOverlapAndIdempotency(t *testing.T) {
 	if h.svc.identity.signer.Load().signer.Key != nil {
 		t.Fatal("the bootstrap opened the private key")
 	}
+	set, _ := h.st.ReadIdentityKeys(ctx)
+	next, ok := set.Pending()
+	if !ok || next.NotBeforeUnixNano != now.Add(cloudidentity.DefaultNextKeyLead).UnixNano() {
+		t.Fatalf("the next key after the start = %+v %v, want one that signs from the lead time on", next, ok)
+	}
+	// It is in the JWKS before it signs: a cloud has it before any token.
+	if !strings.Contains(string(h.jwks(t)), next.ID) {
+		t.Fatal("the next key is not in the JWKS")
+	}
 	signer, err := h.svc.currentIdentitySigner(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || signer.signer.KeyID != first {
+		t.Fatalf("signing with %s, want %s: %v", signer.signer.KeyID, first, err)
 	}
 	old, err := signer.signer.Issue(cloudidentity.IssueRequest{Issuer: testIssuer, SandboxID: "sb", RoleTag: "r", Audience: "a", Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// One tick before the lead time is up, a rotation changes nothing.
+	now = now.Add(cloudidentity.DefaultNextKeyLead - time.Nanosecond)
+	if _, err := h.svc.RotateIdentityKey(ctx, ""); !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || !strings.Contains(err.Error(), next.ID) {
+		t.Fatalf("an early rotation = %v, want ErrNextKeyNotReady naming %s", err, next.ID)
+	}
+	if again, _ := h.st.ReadIdentityKeys(ctx); again.Generation != set.Generation {
+		t.Fatal("an early rotation wrote the key set")
+	}
+	h.svc.identity.signer.Store(nil)
+	if signer, _ := h.svc.currentIdentitySigner(ctx); signer.signer.KeyID != first {
+		t.Fatalf("the next key signed %s before its lead time", signer.signer.KeyID)
+	}
+	now = now.Add(time.Nanosecond)
 	out, err := h.svc.RotateIdentityKey(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.ActiveKeyID == first || len(out.PublishedKeyID) != 2 || out.PublishedKeyID[1] != first {
-		t.Fatalf("rotation = %+v", out)
+	if out.ActiveKeyID != next.ID || len(out.PublishedKeyID) != 3 || out.PublishedKeyID[0] != next.ID || out.PublishedKeyID[2] != first ||
+		out.NextKeyID == "" || out.NextKeyID != out.PublishedKeyID[1] || !out.NextKeyFrom.Equal(now.Add(cloudidentity.DefaultNextKeyLead)) {
+		t.Fatalf("rotation = %+v, want the next key active, a new next key, then the old key", out)
 	}
-	// The new key signs at once; the old key's tokens verify for the overlap.
-	if signer, _ := h.svc.currentIdentitySigner(ctx); signer.signer.KeyID != out.ActiveKeyID {
+	// The next key signs from the rotation on; the old key's tokens verify
+	// for the overlap.
+	if signer, _ := h.svc.currentIdentitySigner(ctx); signer.signer.KeyID != next.ID {
 		t.Fatalf("signing with %s after rotation", signer.signer.KeyID)
 	}
 	if _, err := cloudidentity.Verify(old.Raw, h.jwks(t), now.Add(30*time.Minute)); err != nil {
@@ -300,6 +342,7 @@ func TestRotateIdentityKeyOverlapAndIdempotency(t *testing.T) {
 	}
 	// Past MaxKeys inside the window, a rotation is refused (409).
 	for i := 0; ; i++ {
+		now = now.Add(cloudidentity.DefaultNextKeyLead)
 		_, err := h.svc.RotateIdentityKey(ctx, "")
 		if errors.Is(err, cloudidentity.ErrTooManyKeys) {
 			break
@@ -392,9 +435,7 @@ func TestIdentitySignerRefreshAndStaleness(t *testing.T) {
 	}
 	// A set with no active key cannot sign.
 	h.svc.identity.backend = h.st
-	if _, err := h.st.WriteIdentityKeys(ctx, 1, nil); err != nil {
-		t.Fatal(err)
-	}
+	clearIdentityKeys(t, h.st)
 	if _, err := h.svc.loadIdentitySigner(ctx, false); !errors.Is(err, ErrIdentityUnavailable) {
 		t.Fatalf("no active key = %v", err)
 	}
@@ -419,6 +460,19 @@ func TestIdentitySignerRefreshAndStaleness(t *testing.T) {
 	h.svc.cipher = nil
 	if _, err := h.svc.openIdentityKey(rec); !errors.Is(err, ErrIdentityUnavailable) {
 		t.Fatalf("no cipher = %v", err)
+	}
+}
+
+// clearIdentityKeys empties the stored key set at whatever generation it is.
+func clearIdentityKeys(t *testing.T, st *storepkg.Store) {
+	t.Helper()
+	ctx := context.Background()
+	cur, err := st.ReadIdentityKeys(ctx)
+	if err == nil {
+		_, err = st.WriteIdentityKeys(ctx, cur.Generation, nil)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -909,8 +963,9 @@ func TestResealIdentityKeys(t *testing.T) {
 	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// One key in the ring: counted, not moved.
-	if err := h.svc.resealIdentityKeys(ctx, count, func() { unopenable++ }); err != nil || counts[0] != 1 || moved != 0 {
+	// One ring key (the active key and the next key both use it): counted,
+	// not moved.
+	if err := h.svc.resealIdentityKeys(ctx, count, func() { unopenable++ }); err != nil || counts[0] != 2 || moved != 0 {
 		t.Fatalf("one ring key = %v %v moved=%d", err, counts, moved)
 	}
 	oldKey := secretsTestKey(t, 1)
@@ -922,18 +977,25 @@ func TestResealIdentityKeys(t *testing.T) {
 	h.svc.cipher = ring
 	h.svc.identity.signer.Store(nil)
 	h.svc.identity.keysReady.Store(false)
-	if _, err := h.st.WriteIdentityKeys(ctx, 1, nil); err != nil {
-		t.Fatal(err)
-	}
+	clearIdentityKeys(t, h.st)
 	if err := h.svc.EnsureIdentityKeysReady(ctx); err != nil {
 		t.Fatal(err)
 	}
+	before, _ := h.st.ReadIdentityKeys(ctx)
 	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 7, Key: newKey, Current: true}}); err != nil {
 		t.Fatal(err)
 	}
 	moved = 0
-	if err := h.svc.resealIdentityKeys(ctx, count, func() { unopenable++ }); err != nil || moved != 1 {
+	if err := h.svc.resealIdentityKeys(ctx, count, func() { unopenable++ }); err != nil || moved != 2 {
 		t.Fatalf("reseal = %v moved=%d", err, moved)
+	}
+	// A reseal keeps the next key's time: it changes which key opens a
+	// record, never when the record may sign.
+	after, _ := h.st.ReadIdentityKeys(ctx)
+	was, _ := before.Pending()
+	is, ok := after.Pending()
+	if !ok || is.ID != was.ID || is.NotBeforeUnixNano != was.NotBeforeUnixNano {
+		t.Fatalf("the reseal moved the next key: %+v", after.Keys)
 	}
 	// After the retire the key still opens and still signs.
 	if err := ring.SetRing([]secrets.RingKey{{ID: 7, Current: true}}); err != nil {

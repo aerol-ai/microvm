@@ -64,6 +64,30 @@ parameters:
 kubectl apply -f storageclass-gp3.yaml
 ```
 
+### An io2 class for the Raft log
+
+Only a busy cluster needs this (around 1,000 creates a second). Every change to the cluster waits for two writes to the servers' Raft log, so a separate low-latency disk for the log makes changes faster. On the cell bench, a 40 GiB io2 disk with 6,000 IOPS was the only layout that met AerolVM's goal of 99% of Raft commits within 25 ms; a gp3 disk of its own was no faster than sharing.
+
+```yaml title="storageclass-io2.yaml"
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: io2
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+parameters:
+  type: io2
+  iops: "6000"
+  encrypted: "true"
+```
+
+```bash title="Your machine"
+kubectl apply -f storageclass-io2.yaml
+```
+
+Then add `logStorage: { size: 40Gi, storageClassName: io2 }` under `servers` in [the values file](#step-2-write-the-values-file), before you install. A server keeps the disks it was made with, so setting it later reaches only servers made after. In us-east-1, one such disk costs about $395 a month, almost all of it for the IOPS ([Amazon EBS pricing](https://aws.amazon.com/ebs/pricing/), December 2026).
+
 ## Step 1: Prepare the worker machines
 
 Workers need machines of their own. Give them a label and a taint, so only worker pods land there. This guide uses the label `aerolvm.io/pool: gvisor-general` and a taint with the same key.
@@ -194,7 +218,7 @@ cluster:
 What each part does:
 
 - **`zones`**: servers go one per zone, and gateways and workers spread over them.
-- **`servers`**: 3 or 5. Each gets its own disk. For a busy cluster (around 1,000 creates a second), use fast disks and a separate Raft log disk: see [`cluster.servers.logStorage`](/kubernetes/values/#cluster).
+- **`servers`**: 3 or 5. Each gets its own disk. For a busy cluster (around 1,000 creates a second), use fast disks and a separate Raft log disk on io2: see [an io2 class for the Raft log](#an-io2-class-for-the-raft-log) and [`cluster.servers.logStorage`](/kubernetes/values/#cluster).
 - **`gateways.service`**: the default is a public `LoadBalancer`. Without HTTPS, the gateways serve the API over plain HTTP on port 21212, so keep it `ClusterIP` until you [turn on HTTPS](/kubernetes/networking/#https-for-the-api-and-sandbox-links), or use an internal load balancer.
 - **`workerPools`**: one entry per kind of worker machine. `machine` is the size of one machine, and the worker pod asks for nearly all of it. `runtimes` lists the only runtimes its workers run. The operator keeps `headroomPercent` of each zone free, between `minWorkers` and `maxWorkers`.
 

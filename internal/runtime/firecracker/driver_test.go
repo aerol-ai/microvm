@@ -167,7 +167,6 @@ func TestSkeletonMethodsReturnNotImplemented(t *testing.T) {
 		}},
 		{"Resize", func() error { return d.Resize(ctx, "id", models.ResizeSandboxRequest{}) }},
 		{"RemoveImage", func() error { return d.RemoveImage(ctx, "img") }},
-		{"PushAllowedPorts", func() error { return d.PushAllowedPorts(ctx, "1.2.3.4", "tok", nil) }},
 		{"ClearNetworkRules", func() error { return d.ClearNetworkRules("1.2.3.4") }},
 		{"ApplyNetworkBlockAll", func() error { return d.ApplyNetworkBlockAll("1.2.3.4") }},
 		{"ApplyNetworkBlockIngress", func() error { return d.ApplyNetworkBlockIngress("1.2.3.4") }},

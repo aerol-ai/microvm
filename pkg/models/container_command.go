@@ -20,9 +20,8 @@ import (
 // and the reservation, and the node runs again; the driver checks them
 // once more (internal/runtime/firecracker nitro_guest.go
 // checkConfidentialCreate). A firecracker-nitro create without the field
-// gets them only from a confidential node's driver: only the node knows
-// whether its guests are confidential, and a direct-mode Nitro guest runs
-// no command.
+// runs only on a node in direct mode, whose guest runs no command, so a
+// command on it is refused (RefuseNitroDirectCommand).
 
 // MaxFirecrackerCommandJSONBytes caps container_command on the KVM
 // Firecracker runtime, as JSON. The kernel's command line holds 2048 bytes
@@ -75,10 +74,10 @@ func FirecrackerCommandJSON(argv []string) ([]byte, error) {
 
 // ValidateFirecrackerCommand applies FirecrackerCommandJSON's rules to a
 // create for runtime. Only the KVM Firecracker runtime has them here. Every
-// other runtime takes the command as it is, except the Nitro backend's
-// confidential guests: NormalizeConfidentialCreate applies the same rules
-// to a create with the confidential field, and the driver to the rest
-// (see above).
+// other runtime takes the command as it is, except the Nitro backend:
+// NormalizeConfidentialCreate applies the same rules to a create with the
+// confidential field, and RefuseNitroDirectCommand refuses a command on
+// any other firecracker-nitro create.
 // A create that names a template and no runtime runs on KVM Firecracker
 // (the service picks it), so it gets the rules too. An empty runtime
 // without a template is the node's default, which only the node knows:
@@ -90,4 +89,37 @@ func ValidateFirecrackerCommand(runtime, templateID string, argv []string) error
 	}
 	_, err := FirecrackerCommandJSON(argv)
 	return err
+}
+
+// ErrorCodeContainerCommandUnsupported is the API code of a create whose
+// container_command its sandbox would never run (HTTP 400): a
+// firecracker-nitro create without the confidential field.
+const ErrorCodeContainerCommandUnsupported = "container_command_unsupported"
+
+// ErrContainerCommandUnsupported is that refusal (400,
+// ErrorCodeContainerCommandUnsupported).
+var ErrContainerCommandUnsupported = errors.New(ErrorCodeContainerCommandUnsupported)
+
+// errNitroDirectCommand is RefuseNitroDirectCommand's refusal. It names
+// the two ways to run the command, in words that fit every surface: the
+// agent-sandbox API (kubectl) cannot set confidential, and only its KVM
+// way applies there.
+var errNitroDirectCommand = fmt.Errorf("%w: a %s sandbox without confidential runs no container_command, because its guest in direct mode starts none. Use a confidential create, whose measured guest runs the command, or runtime %q (KVM)",
+	ErrContainerCommandUnsupported, RuntimeFirecrackerNitro, RuntimeFirecracker)
+
+// RefuseNitroDirectCommand refuses a firecracker-nitro create without the
+// confidential field that sets container_command (owner decision, 9 Dec
+// 2026). Such a create runs only on a node in direct mode (placement keeps
+// it off confidential nodes), and a direct-mode guest starts no command:
+// the create used to answer 201 and the program never ran. A
+// firecracker-nitro create names its runtime, since a node's default is
+// never firecracker-nitro (config.Load refuses it), so the request alone
+// decides. It reads req only: the router before placement and the node
+// give the same answer.
+func RefuseNitroDirectCommand(req *CreateSandboxRequest) error {
+	if req == nil || len(req.ContainerCommand) == 0 || req.Confidential != nil ||
+		strings.TrimSpace(req.Runtime) != RuntimeFirecrackerNitro {
+		return nil
+	}
+	return errNitroDirectCommand
 }

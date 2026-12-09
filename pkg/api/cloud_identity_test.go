@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,14 @@ import (
 
 func newIssuerServer(t *testing.T, issuer string, withCipher bool) http.Handler {
 	t.Helper()
+	h, _ := newIssuerServerWithStore(t, issuer, withCipher)
+	return h
+}
+
+// newIssuerServerWithStore is newIssuerServer and the store it keeps the
+// signing keys in.
+func newIssuerServerWithStore(t *testing.T, issuer string, withCipher bool) (http.Handler, *store.Store) {
+	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -31,13 +40,14 @@ func newIssuerServer(t *testing.T, issuer string, withCipher bool) http.Handler 
 	}
 	cfg := config.Config{IdentityIssuerURL: issuer}
 	svc := service.New(cfg, discardLogger(), st, nil, nil, nil, cipher, nil, nil)
-	return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil).Handler()
+	return NewServer(discardLogger(), svc, nil, nil, cfg, "pat-token", nil).Handler(), st
 }
 
 // Point 4: discovery and the JWKS are public (no credential), read-only, and
-// hold public keys only.
+// hold public keys only. A single node lists its active key, then the next
+// key, which signs nothing yet.
 func TestIssuerDocumentsArePublic(t *testing.T) {
-	h := newIssuerServer(t, "https://api.example.com", true)
+	h, st := newIssuerServerWithStore(t, "https://api.example.com", true)
 	get := func(path string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
@@ -55,11 +65,24 @@ func TestIssuerDocumentsArePublic(t *testing.T) {
 	var jwks struct {
 		Keys []map[string]any `json:"keys"`
 	}
-	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &jwks) != nil || len(jwks.Keys) != 1 {
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &jwks) != nil || len(jwks.Keys) != 2 {
 		t.Fatalf("jwks = %d %s", rr.Code, rr.Body.String())
 	}
-	if _, private := jwks.Keys[0]["d"]; private {
-		t.Fatal("the JWKS publishes a private exponent")
+	set, err := st.ReadIdentityKeys(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, _ := set.Active()
+	next, ok := set.Pending()
+	if !ok || jwks.Keys[0]["kid"] != active.ID || jwks.Keys[1]["kid"] != next.ID {
+		t.Fatalf("jwks kids = %v, %v; want the active key %s, then the next key %s", jwks.Keys[0]["kid"], jwks.Keys[1]["kid"], active.ID, next.ID)
+	}
+	for i, k := range jwks.Keys {
+		for _, private := range []string{"d", "p", "q", "dp", "dq", "qi"} {
+			if _, has := k[private]; has {
+				t.Fatalf("JWKS key %d publishes private member %q", i, private)
+			}
+		}
 	}
 	// Read-only: no other method is served.
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {

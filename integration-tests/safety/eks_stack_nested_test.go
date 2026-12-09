@@ -335,7 +335,7 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	step := nestedStackPart(t, script, "NestedVirtSandboxes install step", nestedDispatch)
 	funcs := nestedStackPart(t, script, "nested_workers", nestedWorkersFunc) + "\n" + nestedStackPart(t, script, "nested_values", nestedValuesFunc)
-	if !strings.Contains(script, `-f /tmp/values.yaml ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait`) {
+	if !strings.Contains(script, `-f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait`) {
 		t.Error("helm is not given the nested values file after the stack's own")
 	}
 	if !strings.Contains(script, `--probe-runtimes "$probe_runtimes"`) {

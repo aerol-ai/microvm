@@ -20,27 +20,33 @@ import (
 // TestCreateOnSelectedNodeRefusesConfidentialSecrets: on a confidential
 // node, the facades' shared create refuses a create with env, or one that
 // asks to stop, before it seals and sends its secrets to peers, reserved
-// or not; the same create of another runtime goes on.
+// or not; the same create of another runtime goes on. A firecracker-nitro
+// create without the confidential field is refused there for that first
+// (409 placement_unsatisfiable): such a node takes only confidential
+// creates.
 func TestCreateOnSelectedNodeRefusesConfidentialSecrets(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	stub := &clusterStub{Noop: cluster.NewNoop("node-a", "http://node-a", "")}
 	svc, _ := newCreateService(t, stub, false)
 	svc.SetFirecrackerRuntime(runtimetest.ConfidentialFirecracker{})
+	image := "alpine@sha256:" + strings.Repeat("a", 64)
+	env := map[string]string{"TOKEN": "secret-value"}
+	field := &models.ConfidentialRequest{}
 	for _, tc := range []struct {
 		name string
 		req  models.CreateSandboxRequest
 		res  string
+		want error
 	}{
-		{"env, unreserved", models.CreateSandboxRequest{Image: "alpine@sha256:" + strings.Repeat("a", 64), Runtime: models.RuntimeFirecrackerNitro,
-			Env: map[string]string{"TOKEN": "secret-value"}}, ""},
-		{"env, reserved", models.CreateSandboxRequest{Image: "alpine@sha256:" + strings.Repeat("a", 64), Runtime: models.RuntimeFirecrackerNitro,
-			Env: map[string]string{"TOKEN": "secret-value"}}, "res-1"},
-		{"a stop timer", models.CreateSandboxRequest{Image: "alpine@sha256:" + strings.Repeat("a", 64), Runtime: models.RuntimeFirecracker,
-			Lifecycle: &models.Lifecycle{StopAtAge: 3600e9}}, ""},
+		{"env, unreserved", models.CreateSandboxRequest{Image: image, Runtime: models.RuntimeFirecrackerNitro, Env: env, Confidential: field}, "", service.ErrConfidentialRefused},
+		{"env, reserved", models.CreateSandboxRequest{Image: image, Runtime: models.RuntimeFirecrackerNitro, Env: env, Confidential: field}, "res-1", service.ErrConfidentialRefused},
+		{"a stop timer", models.CreateSandboxRequest{Image: image, Runtime: models.RuntimeFirecracker,
+			Lifecycle: &models.Lifecycle{StopAtAge: 3600e9}}, "", service.ErrConfidentialRefused},
+		{"env, without the field", models.CreateSandboxRequest{Image: image, Runtime: models.RuntimeFirecrackerNitro, Env: env}, "res-1", models.ErrPlacementUnsatisfiable},
 	} {
 		_, err := CreateOnSelectedNode(context.Background(), svc, logger, tc.req, tc.res, CreateOptions{})
-		if !errors.Is(err, service.ErrConfidentialRefused) || strings.Contains(err.Error(), "secret-value") {
-			t.Errorf("%s: %v, want the confidential refusal", tc.name, err)
+		if !errors.Is(err, tc.want) || strings.Contains(err.Error(), "secret-value") {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
 		}
 	}
 	if list, err := svc.ListSandboxes(context.Background(), nil); err != nil || len(list) != 0 {
