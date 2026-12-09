@@ -334,6 +334,14 @@ type candidateScan struct {
 	// and the two say what is missing.
 	confidentialSeen    bool
 	confidentialMatched bool
+	// confidentialOnlySeen records that some live, role-eligible worker
+	// turned a plain firecracker-nitro create away because its guests are
+	// confidential (plainNitroOnConfidential), and directNitroSeen that
+	// one runs the runtime in direct mode, busy, drained or stale
+	// included. With the first and not the second the create is refused
+	// (409 placement_unsatisfiable): it never goes to a confidential node.
+	confidentialOnlySeen bool
+	directNitroSeen      bool
 	// profileMatched: some node runs the profile, whether or not it opens
 	// a sealed env, so a create with one names the sealed env as missing.
 	profileMatched bool
@@ -375,6 +383,37 @@ func confidentialFits(req capacity.Request, m Member) bool {
 	return models.ConfidentialFits(req.ConfidentialProfile, m.Capacity.ConfidentialProfile) &&
 		(!req.NeedsSealedEnv || m.Capacity.SealedEnv) &&
 		(!req.NeedsSealedEnv || req.SealedEnvKey == "" || m.Capacity.ConfidentialEnvKey == req.SealedEnvKey)
+}
+
+// plainNitroOnConfidential reports a firecracker-nitro create without the
+// confidential field that m must not take: m's Nitro guests are
+// confidential (Snapshot.ConfidentialGuests, which an older build that
+// runs them reports too). A confidential node takes only confidential
+// creates (owner decision, 9 Dec 2026). Before, a plain create landed on
+// either kind of Nitro node: on a confidential one it became a
+// confidential sandbox, which refuses plain env and a tagged image, and on
+// a direct-mode one its guest ran no command, and the caller could not
+// tell ahead of time which it got. Such a create names its runtime: a
+// node's default is never firecracker-nitro. A recreate or a move follows
+// its spec the same way: no released build made a confidential sandbox
+// without the field, so none needs another rule.
+func plainNitroOnConfidential(req capacity.Request, m Member) bool {
+	return plainNitroRequest(req) && m.Capacity.ConfidentialGuests
+}
+
+// plainNitroRequest reports a firecracker-nitro request that must run on a
+// node in direct mode (plainNitroOnConfidential).
+func plainNitroRequest(req capacity.Request) bool {
+	return !req.NeedsConfidential && req.Runtime == models.RuntimeFirecrackerNitro
+}
+
+// noteDirectNitro records a node in direct mode for a plain
+// firecracker-nitro create: it offers the runtime and its guests are not
+// confidential.
+func (r *candidateScan) noteDirectNitro(req capacity.Request, m Member) {
+	if plainNitroRequest(req) && !m.Capacity.ConfidentialGuests && offersRuntime(m.Capacity, models.RuntimeFirecrackerNitro) {
+		r.directNitroSeen = true
+	}
 }
 
 // noteConfidential records what m says for a confidential create.
@@ -432,6 +471,10 @@ func (f placementFilter) scan(members []Member) candidateScan {
 			if f.req.NeedsConfidential && hasCapacitySnapshot(m.Capacity) {
 				r.noteConfidential(f.req, m)
 			}
+			// And a node in direct mode, for a plain Nitro create.
+			if hasCapacitySnapshot(m.Capacity) {
+				r.noteDirectNitro(f.req, m)
+			}
 			r.rejects["capacity_heartbeat"]++
 			continue
 		}
@@ -464,6 +507,15 @@ func (f placementFilter) scan(members []Member) candidateScan {
 				continue
 			}
 		}
+		// The other side of the split, at the same point: a plain Nitro
+		// create goes only to a node in direct mode, so an empty set tells
+		// "no node runs it in direct mode" (409) from "they are busy" (503).
+		if plainNitroOnConfidential(f.req, m) {
+			r.confidentialOnlySeen = true
+			r.rejects["confidential_only"]++
+			continue
+		}
+		r.noteDirectNitro(f.req, m)
 		if f.denied[m.NodeID] {
 			r.rejects["denied"]++
 			f.c.denyHits.hit(denyHitPlacement, m.NodeID)
@@ -754,6 +806,11 @@ func nodeFitVerdict(m Member, req capacity.Request, extraReserved capacity.Reque
 	// that need to name the rule check it first; this keeps every other
 	// caller (failover scoring, reservation re-admission) from forgetting.
 	if !models.LabelsSatisfy(cap.Labels, req.Labels) {
+		return fitIncompatible
+	}
+	// Nor can a node whose Nitro guests are confidential run a plain Nitro
+	// create, for the same callers (the recreate scan's own loop included).
+	if plainNitroOnConfidential(req, m) {
 		return fitIncompatible
 	}
 	// A create that names no runtime runs the peer's own default; it must
@@ -1131,8 +1188,36 @@ func (c *Cluster) admitReservationCommand(cmd command) error {
 		}
 	}
 	err := admitReservationCommands(members, pending, pendingRuntimes, pendingCounts, c.cfg.ClusterCreateMaxPendingPerWorker, reservations)
+	var onConfidential *plainNitroOwnerError
+	if errors.As(err, &onConfidential) {
+		return c.plainNitroOwnerRefusal(onConfidential)
+	}
 	c.reportReservationRefusal(err)
 	return err
+}
+
+// plainNitroOwnerError is admitReservationCommands' refusal of a plain
+// firecracker-nitro create reserved on a worker whose Nitro guests are
+// confidential: a router on an older build of main picked it.
+type plainNitroOwnerError struct{ worker string }
+
+func (e *plainNitroOwnerError) Error() string {
+	return "worker " + e.worker + " runs firecracker-nitro only as confidential guests"
+}
+
+// plainNitroOwnerRefusal is the leader's answer to a plainNitroOwnerError.
+// With a node in direct mode in the fleet, the create could run there, so
+// it is a retryable no-target (503): the router places it again. With none
+// it is the 409 placement gives, since waiting does not change a node's
+// mode. One fleet read, on this refusal only.
+func (c *Cluster) plainNitroOwnerRefusal(e *plainNitroOwnerError) error {
+	for _, m := range c.membersWithCapacity() {
+		if m.Alive && CanOwnSandboxRole(m.Role) && hasCapacitySnapshot(m.Capacity) && !m.Capacity.ConfidentialGuests &&
+			offersRuntime(m.Capacity, models.RuntimeFirecrackerNitro) {
+			return fmt.Errorf("%w: %v; a node in direct mode can take the create: retry", ErrNoPlacementTarget, e)
+		}
+	}
+	return models.NitroDirectUnavailableError(false)
 }
 
 // withCatalogueTemplateHolders adds each templateID to the ready-template
@@ -1235,6 +1320,12 @@ func admitReservationCommands(members []Member, pending map[string]capacity.Requ
 		// excludes, so a mixed-version cluster fails closed.
 		if !models.LabelsSatisfy(m.Capacity.Labels, req.Labels) {
 			return refuseOnWorker(reservationRefusedPlacementRule, r, req.Labels, models.PlacementUnsatisfiableError(req.Labels))
+		}
+		// The same for a plain Nitro create on a node whose guests are
+		// confidential, which a router on an older build of main may still
+		// pick. The leader decides 503 or 409 (plainNitroOwnerRefusal).
+		if plainNitroOnConfidential(req, m) {
+			return &plainNitroOwnerError{worker: r.OwnerNodeID}
 		}
 		extra := pending[r.OwnerNodeID]
 		batchExtra := batchPending[r.OwnerNodeID]
@@ -1361,7 +1452,10 @@ func gatewayMissing(req capacity.Request, m Member) bool {
 // A confidential create that no live worker can take (none runs
 // confidential guests on a build that takes the field, or none runs the
 // profile) fails the same way, as ErrConfidentialUnavailable naming what is
-// missing: never a fallback to an ordinary node.
+// missing: never a fallback to an ordinary node. A plain firecracker-nitro
+// create that only confidential nodes turned away, with no node in direct
+// mode seen, is the mirror case: ErrPlacementUnsatisfiable
+// (models.NitroDirectUnavailableError), never a confidential node.
 //
 // A create that names no runtime and is bound to one node (a built image,
 // a snapshot only it holds) whose own default is weaker than the floor
@@ -1393,6 +1487,9 @@ func noPlacementTargetError(req capacity.Request, r candidateScan) error {
 			return models.SealedEnvUnavailableError()
 		}
 		return models.ConfidentialUnavailableError(req.ConfidentialProfile, r.confidentialSeen)
+	}
+	if r.confidentialOnlySeen && !r.directNitroSeen {
+		return models.NitroDirectUnavailableError(false)
 	}
 	if (req.NeedsEgressGateway || req.NeedsEgressGatewayIfConfidential) && r.rejects["egress_gateway"] > 0 {
 		return ErrNoEgressGatewayTarget

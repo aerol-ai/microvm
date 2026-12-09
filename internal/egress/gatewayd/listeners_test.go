@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -90,6 +91,60 @@ func TestBridgeListenersTapPool(t *testing.T) {
 	}
 	if len(binds) == 0 {
 		t.Fatal("no binds recorded")
+	}
+}
+
+// rebindRounds is how many moves to the wildcard and back the rebind test
+// makes. The race is rare per move (a probe under -race on half a CPU lost
+// it 94 times in 20,000), so it takes many: with a shutdown that does not
+// wait for its servers, 500 rounds failed 18 runs in 20 on Linux under
+// -race, and these 1,500 fail nearly every run. About 3 s under -race.
+const rebindRounds = 1500
+
+// A move to or from the wildcard rebinds the same ports right after the
+// old set's DNS servers stop. A running UDP server closes its own socket
+// as it stops, and a Close that loses that race returns before the socket
+// is gone, so the rebind found the port still bound now and then ("bind:
+// address already in use", CI run 48222796354). Each round here waits
+// until the DNS server has answered, so it is running when it stops, as
+// in production.
+func TestBridgeListenersRebindTheSamePortsAfterServing(t *testing.T) {
+	dnsPort, proxyPort := freePort(t), freePort(t)
+	answer := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) { _ = w.WriteMsg(new(dns.Msg).SetReply(r)) })
+	b := newBridgeListeners(dnsPort, proxyPort, answer, func(ln net.Listener) {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}, listenFreebind, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer b.Close()
+	serving := func(round int, phase string) {
+		t.Helper()
+		m := new(dns.Msg).SetQuestion("pypi.org.", dns.TypeA)
+		c := &dns.Client{Timeout: 200 * time.Millisecond}
+		addr := net.JoinHostPort(lo.String(), strconv.Itoa(int(dnsPort)))
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			if _, _, err := c.Exchange(m, addr); err == nil {
+				return
+			} else if time.Now().After(deadline) {
+				t.Fatalf("round %d, %s: the DNS server never answered: %v", round, phase, err)
+			}
+		}
+	}
+	loBridge := egress.Bridge{Name: "lo", GatewayIP: lo}
+	pool := egress.TapPoolBridge(netip.MustParsePrefix("172.16.9.5/24"))
+	for round := range rebindRounds {
+		if err := b.Set([]egress.Bridge{loBridge}); err != nil {
+			t.Fatalf("round %d, back to the bridge address: %v", round, err)
+		}
+		serving(round, "per-bridge")
+		if err := b.Set([]egress.Bridge{loBridge, pool}); err != nil {
+			t.Fatalf("round %d, to the wildcard: %v", round, err)
+		}
+		serving(round, "wildcard")
 	}
 }
 
