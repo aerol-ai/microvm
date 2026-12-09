@@ -376,10 +376,20 @@ func TestProofTimesTheWaitToListen(t *testing.T) {
 	h := newHarness(t)
 	h.f.setKubelet(steppingKubelet(time.Now(), "127.0.0.1"))
 	h.tb.stop()
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		h.tb.serve(h.pool)
-	}()
+	// toolboxd listens 150 ms after the hand-over starts, not after the
+	// create does: on a busy machine the create can take longer than that
+	// to reach the hand-over, and toolboxd would listen already (review of
+	// #1694: 4 of 10 runs failed under -race at load 30). The pod create
+	// answers 200 ms late, as on that busy machine, so a timer started
+	// before the create would fire before the hand-over every time.
+	h.f.setCreateDelay(200 * time.Millisecond)
+	h.d.handOverFn = func(ctx context.Context, p *Pod, ip, sandboxID, token string, env map[string]string) error {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			h.tb.serve(h.pool)
+		}()
+		return h.d.handOver(ctx, p, ip, sandboxID, token, env)
+	}
 	ctx, timing := createtiming.With(context.Background())
 	if _, err := h.d.Create(ctx, testReq, testID, secretToken, nil); err != nil {
 		t.Fatalf("Create: %v", err)
