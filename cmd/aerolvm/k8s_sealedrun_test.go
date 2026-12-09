@@ -69,6 +69,9 @@ type sealedHealth struct {
 	err    string
 }
 
+// sealedAttestedAt is the fake's verified guest_attestation record's time.
+var sealedAttestedAt = time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
 func newSealedAPI() *sealedAPI {
 	return &sealedAPI{
 		profiles:     []string{confidential.ProfileSealed},
@@ -173,7 +176,7 @@ func (s *sealedAPI) handler(t *testing.T) http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(sdktypes.AuditPage{Events: []sdktypes.AuditEvent{
 			{Kind: "guest_attestation", Result: "failure", Reason: "pcr", Actor: "node-old"},
-			{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: "node-a"},
+			{Kind: "guest_attestation", Result: "success", Reason: "verified", Actor: "node-a", Time: sealedAttestedAt},
 		}})
 	})
 	mux.HandleFunc("DELETE /v1/sandboxes/sb-probe", func(w http.ResponseWriter, _ *http.Request) {
@@ -237,7 +240,7 @@ func TestK8sRunSealedProbe(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if run.SandboxID != "sb-probe" || run.Owner != "team:payments" || run.Profile != confidential.ProfileSealed || run.Node != "node-a" ||
+		if run.SandboxID != "sb-probe" || run.Owner != "team:payments" || run.Profile != confidential.ProfileSealed || run.Node != "node-a" || !run.AttestedAt.Equal(sealedAttestedAt) ||
 			string(run.Answer.Document) != "doc" || run.Got.Before(run.Sent) || run.DestroyErr != nil {
 			t.Fatalf("run %+v", run)
 		}

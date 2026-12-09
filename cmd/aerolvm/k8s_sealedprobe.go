@@ -247,8 +247,11 @@ type k8sSealedRun struct {
 	// Node is the node that wrote the guest's verified guest_attestation
 	// record: the worker that booted it ("" on a single node, or when no
 	// such record could be read).
-	Node   string
-	Answer netprobe.Answer
+	Node string
+	// AttestedAt is that record's time, on the worker's clock (zero when
+	// none was read).
+	AttestedAt time.Time
+	Answer     netprobe.Answer
 	// Sent and Got bound the run's request: the document's time must fall
 	// between them.
 	Sent, Got time.Time
@@ -849,6 +852,10 @@ func k8sSealedTrust(want k8sSealedWant, agent string, pinned bool) string {
 // a unit to time out.
 // A try refused or failed at once counts as refused by the gateway only with
 // the gateway's own record of it (recs, k8s_sealedrejects.go).
+// A record names an address and port, not a protocol, so it vouches only
+// for an address and port the probe tried once, and over TCP: a refusal at
+// once over UDP (an ICMP port unreachable) is the target's own answer as
+// often as not, and never counts.
 func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget, recs k8sSealedRecords) k8sCheck {
 	gatewayAnswers := map[string]bool{}
 	for i, t := range res.Tries {
@@ -856,7 +863,13 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 			gatewayAnswers[fmt.Sprintf("%d/%s", t.Port, t.Proto)] = true
 		}
 	}
-	var answered, intercepted, refused, notRun []string
+	tried := map[string]int{}
+	for i, t := range res.Tries {
+		if targets[i].group != k8sGroupCanary {
+			tried[k8sRejectKey(t.Target)]++
+		}
+	}
+	var answered, intercepted, refused, notRun, unvouched []string
 	tries := map[k8sSealedGroup]int{}
 	timedOut := map[k8sSealedGroup]int{}
 	blocked := map[k8sSealedGroup]int{}
@@ -889,10 +902,13 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		case netprobe.KindTimedOut:
 			timedOut[group]++
 		case netprobe.KindRefused, netprobe.KindFailed:
-			if recs.refused[k8sRejectKey(t.Target)] {
-				blocked[group]++
-				recorded++
-				break
+			if key := k8sRejectKey(t.Target); recs.refused[key] {
+				if t.Proto == netprobe.ProtoTCP && tried[key] == 1 {
+					blocked[group]++
+					recorded++
+					break
+				}
+				unvouched = append(unvouched, t.Target.String())
 			}
 			refused = append(refused, t.Target.String())
 		default:
@@ -931,7 +947,14 @@ func k8sGradeSealed(name string, res netprobe.Results, targets []k8sSealedTarget
 		if len(gatewayAnswers) > 0 {
 			r += " (this guest is behind the egress gateway, which refuses what its allow list does not name)"
 		}
-		why = append(why, r+recs.unrecorded())
+		if len(unvouched) > 0 {
+			r += "; a gateway record names no protocol, so it counts only for an address and port the probe tried once, over TCP, and not for " + strings.Join(unvouched, ", ")
+		}
+		// The sentence on missing records is for refusals that have none.
+		if len(unvouched) < len(refused) || recs.why != "" {
+			r += recs.unrecorded()
+		}
+		why = append(why, r)
 	}
 	if len(notRun) > 0 {
 		why = append(why, strings.Join(notRun, ", ")+" not tried")
@@ -1068,7 +1091,7 @@ func k8sRunSealedProbe(ctx context.Context, client *microvm.Client, spec k8sSeal
 	if err := json.Unmarshal(raw, &run.Answer); err != nil {
 		return run, fmt.Errorf("the probe's answer is not JSON: %w", err)
 	}
-	run.Node = k8sSealedAttestedNode(ctx, sb)
+	run.Node, run.AttestedAt = k8sSealedAttestedNode(ctx, sb)
 	// The egress gateway's records of its refusals at once
 	// (k8s_sealedrejects.go): read only when a try was refused or failed at
 	// once, after the gateway has had time to record it.
@@ -1128,20 +1151,22 @@ func k8sSealedReady(ctx context.Context, sb *microvm.Sandbox, port int) error {
 }
 
 // k8sSealedAttestedNode is the node that wrote the guest's verified
-// attestation record: the worker that booted it. "" when none could be
-// read; the probe's grade does not depend on it.
-func k8sSealedAttestedNode(ctx context.Context, sb *microvm.Sandbox) string {
+// guest_attestation record (the worker that booted it), and that record's
+// time, on the worker's clock: the start of the window for the egress
+// gateway's records (k8s_sealedrejects.go). Both are zero when no such
+// record could be read: then the worker goes unnamed, and no gateway
+// record counts.
+func k8sSealedAttestedNode(ctx context.Context, sb *microvm.Sandbox) (node string, at time.Time) {
 	actx, cancel := context.WithTimeout(ctx, k8sSealedAuditTimeout)
 	defer cancel()
 	page, err := sb.Audit(actx, sdktypes.AuditOptions{Kind: "guest_attestation", Limit: 100})
 	if err != nil {
-		return ""
+		return "", time.Time{}
 	}
-	node := ""
 	for _, e := range page.Events {
 		if e.Result == "success" && e.Reason == "verified" {
-			node = e.Actor
+			node, at = e.Actor, e.Time
 		}
 	}
-	return node
+	return node, at
 }

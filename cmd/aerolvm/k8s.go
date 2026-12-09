@@ -1843,7 +1843,8 @@ too: the gateway's own refusal, byte for byte, counts as closed; a web or
 TLS answer the gateway never gives itself fails; anything else is "not
 proven". A refusal at once is "not proven" unless the probe sandbox's own
 audit log holds the egress gateway's record of it for that address and
-port (egress attribution, on by default; this trusts the worker, which
+port, since the probe sandbox booted, for a TCP try at an address and
+port tried once (a record names no protocol; egress attribution, on by default; this trusts the worker, which
 is the wall already); so is a guest that gives no document. On a pool with a KMS key the sandbox needs an AWS role:
 --role-tag and --aws-role-arn name the role your key policy names, and a
 role tag your token may use. For a probe image in a private registry,

@@ -192,12 +192,24 @@ type k8sSealedRecords struct {
 }
 
 // k8sSealedRecordsOf is the run's records for the grade: those in the
-// probe's window, from the request's start to the read, with the clock
-// skew a document gets either side (the records carry the server's clock).
+// probe's window. It starts at the probe sandbox's own guest_attestation
+// record, which the same worker wrote on the same clock as the gateway's
+// records, once the guest had booted. An earlier start could take in a
+// record of the address's last holder: the gateway credits a refusal to
+// whoever holds the source address when it reads its reject list
+// (gatewayd readFlows), and a detach does not clear that list. With no
+// such record, no gateway record counts. The window ends at the read, with
+// the clock skew a document gets (that bound is on this machine's clock).
 func k8sSealedRecordsOf(run k8sSealedRun) k8sSealedRecords {
-	from := run.Sent.Add(-nitroattest.MaxClockSkew)
-	to := run.Got.Add(k8sSealedRejectWait + nitroattest.MaxClockSkew)
-	return k8sSealedRecords{refused: run.Rejects.recorded(from, to), read: run.Rejects.Read, why: run.Rejects.Why}
+	recs := k8sSealedRecords{read: run.Rejects.Read, why: run.Rejects.Why}
+	if run.AttestedAt.IsZero() {
+		if recs.why == "" && recs.read {
+			recs.why = "the probe sandbox's guest_attestation record could not be read, so the records' window has no start: a record of the address's last holder could fall in it"
+		}
+		return recs
+	}
+	recs.refused = run.Rejects.recorded(run.AttestedAt, run.Got.Add(k8sSealedRejectWait+nitroattest.MaxClockSkew))
+	return recs
 }
 
 // unrecorded is what the grade says of refusals at once that no record

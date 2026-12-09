@@ -148,30 +148,40 @@ func TestK8sGradeSealedWithRecords(t *testing.T) {
 	}
 }
 
-// The verdict takes a record only in the probe's window: from the
-// request's start to the read, with the clock skew a document gets.
+// The verdict takes a record only in the probe's window: from the probe
+// sandbox's own guest_attestation record (the worker's clock, after boot)
+// to the read, with the clock skew a document gets. A record before the
+// attestation may be the address's last holder's; with no attestation
+// record, no gateway record counts.
 func TestK8sSealedVerdictRecordWindow(t *testing.T) {
 	name := k8sSealedRuleName()
+	attested := func(f *sealedFixture) time.Time { return f.now.Add(-time.Minute) }
 	for _, tc := range []struct {
-		name   string
-		at     func(f *sealedFixture) time.Time
-		result string
+		name     string
+		at       func(f *sealedFixture) time.Time
+		attested func(f *sealedFixture) time.Time
+		result   string
+		says     string
 	}{
-		{"in the window", func(f *sealedFixture) time.Time { return f.now }, k8sPass},
+		{"in the window", func(f *sealedFixture) time.Time { return f.now }, attested, k8sPass, "1 refused at once, each with the egress gateway's own record"},
 		{"just inside, after the read", func(f *sealedFixture) time.Time {
 			return f.now.Add(time.Second + k8sSealedRejectWait + nitroattest.MaxClockSkew - time.Millisecond)
-		}, k8sPass},
-		{"before the run", func(f *sealedFixture) time.Time { return f.now.Add(-time.Hour) }, k8sSkip},
-		{"long after the read", func(f *sealedFixture) time.Time { return f.now.Add(time.Hour) }, k8sSkip},
+		}, attested, k8sPass, "1 refused at once"},
+		{"at the attestation", attested, attested, k8sPass, "1 refused at once"},
+		{"just before the attestation: the last holder's", func(f *sealedFixture) time.Time { return attested(f).Add(-time.Millisecond) }, attested, k8sSkip, "has no record of the egress gateway refusing them"},
+		{"long after the read", func(f *sealedFixture) time.Time { return f.now.Add(time.Hour) }, attested, k8sSkip, "has no record"},
+		{"no attestation record", func(f *sealedFixture) time.Time { return f.now }, func(*sealedFixture) time.Time { return time.Time{} }, k8sSkip,
+			"the probe sandbox's guest_attestation record could not be read, so the records' window has no start"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSealedFixture(t)
 			w := len(k8sSealedCanaries) // the worker's own port
 			f.res.Tries[w].Kind = netprobe.KindRefused
 			run := f.run(nil, f.now)
+			run.AttestedAt = tc.attested(f)
 			run.Rejects = k8sSealedRejects{Read: true, At: map[string][]time.Time{"10.0.1.5:8080": {tc.at(f)}}}
 			c := k8sSealedVerdict(name, f.spec, run, f.targets, f.want)
-			if c.Result != tc.result {
+			if c.Result != tc.result || !strings.Contains(c.Detail, tc.says) {
 				t.Fatalf("%s: %s", c.Result, c.Detail)
 			}
 		})
@@ -300,6 +310,46 @@ func TestK8sSealedProbeAttribution(t *testing.T) {
 		k8sSealedProbe(context.Background(), env, []k8sPod{pod}, o, nil, nil)
 		if len(specs) != 1 || specs[0].Attribution != tc.want {
 			t.Fatalf("attribution %q: specs %+v", tc.value, specs)
+		}
+	}
+}
+
+// A gateway record names an address and port, not a protocol (the review of
+// #1730, whose case this adopts). So it vouches only for an address and
+// port the probe tried once, and over TCP: a refusal at once over UDP (an
+// ICMP port unreachable) is the target's own answer as often as not.
+func TestK8sGradeSealedRecordNamesNoProtocol(t *testing.T) {
+	name := k8sSealedRuleName()
+	control := netprobe.ControlResult{Control: netprobe.Control{Host: "c", Port: 443}, DNS: netprobe.KindAnswered, TCP: netprobe.KindAnswered}
+	recs := k8sSealedRecords{refused: map[string]bool{"10.0.3.3:53": true}, read: true}
+	try := func(proto string, k netprobe.Kind) (k8sSealedTarget, netprobe.Try) {
+		tg := k8sSealedTarget{netprobe.Target{Addr: "10.0.3.3", Port: 53, Proto: proto}, k8sGroupPod}
+		return tg, netprobe.Try{Target: tg.Target, Kind: k, Said: "refused"}
+	}
+	for _, tc := range []struct {
+		name   string
+		tries  [][2]string // proto, kind
+		result string
+		says   string
+	}{
+		{"a UDP port unreachable, with a record for the address and port", [][2]string{{"udp", "refused"}}, k8sSkip,
+			"a gateway record names no protocol, so it counts only for an address and port the probe tried once, over TCP, and not for 10.0.3.3:53/udp"},
+		{"a UDP failure, with a record", [][2]string{{"udp", "failed"}}, k8sSkip, "and not for 10.0.3.3:53/udp"},
+		{"tried over TCP and over UDP, the TCP one refused", [][2]string{{"tcp", "refused"}, {"udp", "timed_out"}}, k8sSkip, "and not for 10.0.3.3:53/tcp"},
+		{"tried once, over TCP", [][2]string{{"tcp", "refused"}}, k8sPass, "another pod (0 timed out, 1 refused by the egress gateway)"},
+	} {
+		var targets []k8sSealedTarget
+		res := netprobe.Results{Self: netprobe.Self{Resolver: "172.16.0.1"}, Control: control}
+		for _, pk := range tc.tries {
+			tg, tr := try(pk[0], netprobe.Kind(pk[1]))
+			targets, res.Tries = append(targets, tg), append(res.Tries, tr)
+		}
+		c := k8sGradeSealed(name, res, targets, recs)
+		if c.Result != tc.result || !strings.Contains(c.Detail, tc.says) {
+			t.Errorf("%s: %s: %s", tc.name, c.Result, c.Detail)
+		}
+		if strings.Contains(c.Detail, "has no record") {
+			t.Errorf("%s: a record exists, yet the line says there is none: %s", tc.name, c.Detail)
 		}
 	}
 }
