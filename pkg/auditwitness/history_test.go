@@ -139,3 +139,38 @@ func TestReaderHistoryHiddenPriorDay(t *testing.T) {
 		t.Fatal("a prior head naming another node must fail")
 	}
 }
+
+// HeadsOn reads one day key and stops there: what the verifier needs to
+// find a move's pinned head, without reading the node's whole window.
+func TestReaderHeadsOnReadsOneDay(t *testing.T) {
+	f := newFixture(t, lockedCompliance)
+	r := newReader(f.w.api, testConfig(f.fake.URL).S3)
+	put := func(day time.Time, i int) {
+		f.fake.SetClock(func() time.Time { return day })
+		f.fake.Put(testBucket, HeadKey("witness/", testNode, day), []byte(fmt.Sprintf(`{"node_id":%q,"head_hex":%q}`, testNode, headHex(i))))
+	}
+	day := time.Date(2026, 10, 10, 9, 0, 0, 0, time.UTC)
+	put(day.AddDate(0, 0, -1), 1)
+	put(day, 2)
+	put(day.Add(time.Hour), 3)
+	put(day.AddDate(0, 0, 1), 4)
+	before := f.fake.Ops()["GetObject"]
+	heads, err := r.HeadsOn(context.Background(), testNode, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, h := range heads {
+		got = append(got, h.HeadHex[len(h.HeadHex)-1:]+"@"+h.Day)
+	}
+	if strings.Join(got, ",") != "2@2026-10-10,3@2026-10-10" {
+		t.Fatalf("heads = %v", got)
+	}
+	// Two bodies of the day, and the day before's head as the prior.
+	if reads := f.fake.Ops()["GetObject"] - before; reads != 3 {
+		t.Fatalf("reads = %d, want 3: the next day's head is not read", reads)
+	}
+	if none, err := r.HeadsOn(context.Background(), testNode, day.AddDate(0, 0, 5)); err != nil || len(none) != 0 {
+		t.Fatalf("an empty day = %v, %v", none, err)
+	}
+}

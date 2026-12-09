@@ -330,6 +330,16 @@ type Config struct {
 	// turns it on for workers, and off again is the kill switch (D-1): the
 	// sandbox then takes the next §10.5 row. SB_GVISOR_CHECKPOINT_MOVES.
 	GvisorCheckpointMoves bool
+	// MoveCarriesAuditRecords makes every snapshot move (KVM Firecracker,
+	// gVisor checkpoint) carry the sandbox's evidence records to its target:
+	// attestation, token release, secret opens and the rest of the list in
+	// pkg/auditlog (IsCarriedKind), so they outlive this node without an
+	// audit export. A confidential sandbox's disk move always carries them;
+	// this turns it on for the others. It costs each move one more durable
+	// write, a witness ship and a few KB of bundle. The source decides; a
+	// target imports whatever a bundle carries. SB_MOVE_CARRIES_AUDIT_RECORDS.
+	// Default false.
+	MoveCarriesAuditRecords bool
 	// ContainerdNetnsPoolDepth is the number of slots the refiller keeps
 	// pre-realized (CNI ADD done) for a fast warm-hit create. It is the WARM
 	// target, NOT the total capacity — see ContainerdNetnsPoolSize.
@@ -2651,6 +2661,7 @@ func load(keyTool bool) (Config, error) {
 		ContainerdCgroupParent:            strings.TrimSpace(os.Getenv("SB_CONTAINERD_CGROUP_PARENT")),
 		ContainerdCgroupParentFile:        strings.TrimSpace(os.Getenv("SB_CONTAINERD_CGROUP_PARENT_FILE")),
 		GvisorCheckpointMoves:             getEnvBool("SB_GVISOR_CHECKPOINT_MOVES", false),
+		MoveCarriesAuditRecords:           getEnvBool("SB_MOVE_CARRIES_AUDIT_RECORDS", false),
 		HostProcessCgroupParent:           strings.TrimSpace(os.Getenv("SB_HOST_PROCESS_CGROUP_PARENT")),
 		ContainerdLogDir:                  strings.TrimSpace(os.Getenv("SB_CONTAINERD_LOG_DIR")),
 		ContainerdNativeNetnsPoolEnabled:  getEnvBool("SB_CONTAINERD_NATIVE_NETNS_POOL_ENABLED", false),

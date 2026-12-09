@@ -53,6 +53,10 @@ type auditVerifyOptions struct {
 	nodes     []string
 	since     time.Time
 	maxLag    time.Duration
+	// retention is the nodes' audit log retention (--retention): a carried
+	// record cut to a stub must be older than the longer of this and the
+	// retention its source pinned. Zero means the default.
+	retention time.Duration
 	s3        auditexport.S3Config
 	// fetchConcurrency is how many export batches one node's walk
 	// downloads from S3 at once.
@@ -88,11 +92,29 @@ func parseSince(raw string, now time.Time) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("--since must be an RFC3339 time, a duration such as 720h, or days such as 30d, got %q", raw)
 }
 
+// auditDefaultRetention is the server's default SB_SECRET_AUDIT_RETENTION_DAYS.
+const auditDefaultRetention = "30d"
+
+// parseRetention accepts whole days ("30d") or a Go duration ("720h").
+func parseRetention(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if days, ok := strings.CutSuffix(raw, "d"); ok {
+		if n, err := strconv.Atoi(days); err == nil && n > 0 && n <= auditlog.MaxRetentionDays {
+			return time.Duration(n) * 24 * time.Hour, nil
+		}
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d, nil
+	}
+	return 0, fmt.Errorf("--retention must be days such as 30d or a duration such as 720h, got %q", raw)
+}
+
 func runAuditVerify(ctx context.Context, a *app, args []string) int {
 	const verbName = "audit verify"
 	fs, c := a.newFlagSet(verbName)
 	var (
 		witnessURL, exportURL, exportDir, sinceRaw string
+		retentionRaw                               = auditDefaultRetention
 		region, endpoint                           string
 		pathStyle                                  bool
 		maxLag                                     = auditVerifyDefaultMaxLag
@@ -103,6 +125,7 @@ func runAuditVerify(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&exportURL, "export", "", "")
 	fs.StringVar(&exportDir, "export-dir", "", "")
 	fs.StringVar(&sinceRaw, "since", "", "")
+	fs.StringVar(&retentionRaw, "retention", retentionRaw, "")
 	fs.DurationVar(&maxLag, "max-lag", maxLag, "")
 	fs.IntVar(&fetch, "fetch-concurrency", fetch, "")
 	fs.Var(&locals, "local", "")
@@ -142,6 +165,9 @@ func runAuditVerify(ctx context.Context, a *app, args []string) int {
 		opts.export = &loc
 	}
 	if opts.since, err = parseSince(sinceRaw, now); err != nil {
+		return a.usageError(c, verbName, "%v", err)
+	}
+	if opts.retention, err = parseRetention(retentionRaw); err != nil {
 		return a.usageError(c, verbName, "%v", err)
 	}
 	if opts.local, err = parseLocals(locals, nodes); err != nil {
@@ -262,8 +288,9 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 			return report, fmt.Errorf("--local names node %q, which is not being verified", id)
 		}
 	}
+	pins := newWitnessPins(reader)
 	for _, id := range nodes {
-		rep, err := verifyAuditNode(ctx, reader, export, opts, id, now)
+		rep, err := verifyAuditNode(ctx, reader, pins, export, opts, id, now)
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
@@ -275,8 +302,8 @@ func verifyAudit(ctx context.Context, opts auditVerifyOptions, now time.Time) (a
 
 type exportFactory func() (auditlog.ExportSource, func(), error)
 
-func verifyAuditNode(ctx context.Context, reader *auditwitness.Reader, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeReport, error) {
-	in, done, err := auditNodeInput(ctx, reader, export, opts, nodeID, now)
+func verifyAuditNode(ctx context.Context, reader *auditwitness.Reader, pins *witnessPins, export exportFactory, opts auditVerifyOptions, nodeID string, now time.Time) (auditlog.NodeReport, error) {
+	in, done, err := auditNodeInput(ctx, reader, pins, export, opts, nodeID, now)
 	if err != nil {
 		return auditlog.NodeReport{}, err
 	}
@@ -322,6 +349,9 @@ func printAuditReport(w io.Writer, r auditReport) {
 				state = "waiting longer than --max-lag"
 			}
 			fmt.Fprintf(w, "  pending: head %.16s witnessed %s, %s\n", p.HeadHex, p.At.Format(time.RFC3339), state)
+		}
+		for _, imp := range n.Imports {
+			fmt.Fprintf(w, "  import: %s\n", auditlog.ImportSummary(imp))
 		}
 		for _, p := range n.Problems {
 			fmt.Fprintf(w, "  FAIL: %s\n", p)
